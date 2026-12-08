@@ -3254,6 +3254,116 @@ pub(crate) fn block_indexer_k_pool_store(
     Ok(Some((keys, plane)))
 }
 
+/// Fused block-indexer K mean-pool over `ratio` tokens + RMSNorm + partial RoPE +
+/// optional paged index-plane scatter with up to 3 prepended `[1, D]` BF16 tail
+/// rows (`mlx_qwen4_block_indexer_k_pool_store_tail`), eliminating
+/// `MxArray::concatenate_many([pre_index_tail..., ik_rows])`.
+///
+/// Returns `Ok(None)` when `tails.len() > 3` or when the C++/Metal entrypoint
+/// rejects the call (e.g., stale metallib missing
+/// `qwen4_block_indexer_k_pool_store_tail`, non-BF16 inputs, or shape mismatch)
+/// so callers fall back seamlessly to `concatenate_many` +
+/// `block_indexer_k_pool_store`.
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn block_indexer_k_pool_store_tail(
+    k_rows: &MxArray,
+    tails: &[&MxArray],
+    row_indices: Option<&MxArray>,
+    k_norm_w: &MxArray,
+    block_start_pos: Option<&MxArray>,
+    cos_tbl: Option<&MxArray>,
+    sin_tbl: Option<&MxArray>,
+    block_slots: Option<&MxArray>,
+    index_plane: Option<&MxArray>,
+    num_blocks: usize,
+    ratio: usize,
+    base_pos: i32,
+    rope_dims: usize,
+    rope_theta: f32,
+    eps: f32,
+    weight_offset: f32,
+    emit_keys: bool,
+) -> Result<Option<(Option<MxArray>, Option<MxArray>)>> {
+    if tails.len() > 3 {
+        return Ok(None);
+    }
+    let (Ok(num_blocks_i32), Ok(ratio_i32), Ok(rope_dims_i32)) = (
+        i32::try_from(num_blocks),
+        i32::try_from(ratio),
+        i32::try_from(rope_dims),
+    ) else {
+        return Ok(None);
+    };
+    let opt = |a: Option<&MxArray>| a.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let tail0 = tails
+        .first()
+        .map_or(std::ptr::null_mut(), |a| a.as_raw_ptr());
+    let tail1 = tails
+        .get(1)
+        .map_or(std::ptr::null_mut(), |a| a.as_raw_ptr());
+    let tail2 = tails
+        .get(2)
+        .map_or(std::ptr::null_mut(), |a| a.as_raw_ptr());
+    let mut out_keys: *mut sys::mlx_array = std::ptr::null_mut();
+    let mut out_plane: *mut sys::mlx_array = std::ptr::null_mut();
+    let out_keys_ptr = if emit_keys {
+        &mut out_keys as *mut *mut sys::mlx_array
+    } else {
+        std::ptr::null_mut()
+    };
+    let out_plane_ptr = if index_plane.is_some() {
+        &mut out_plane as *mut *mut sys::mlx_array
+    } else {
+        std::ptr::null_mut()
+    };
+    let ok = unsafe {
+        sys::mlx_qwen4_block_indexer_k_pool_store_tail(
+            k_rows.as_raw_ptr(),
+            tail0,
+            tail1,
+            tail2,
+            tails.len() as i32,
+            opt(row_indices),
+            k_norm_w.as_raw_ptr(),
+            opt(block_start_pos),
+            opt(cos_tbl),
+            opt(sin_tbl),
+            opt(block_slots),
+            opt(index_plane),
+            num_blocks_i32,
+            ratio_i32,
+            base_pos,
+            rope_dims_i32,
+            rope_theta,
+            eps,
+            weight_offset,
+            out_keys_ptr,
+            out_plane_ptr,
+        )
+    };
+    if !ok {
+        return Ok(None);
+    }
+    let keys = if out_keys.is_null() {
+        None
+    } else {
+        Some(MxArray::from_handle(
+            out_keys,
+            "Qwen4 block indexer K pool keys",
+        )?)
+    };
+    let plane = if out_plane.is_null() {
+        None
+    } else {
+        Some(MxArray::from_handle(
+            out_plane,
+            "Qwen4 block indexer K pool plane",
+        )?)
+    };
+    Ok(Some((keys, plane)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

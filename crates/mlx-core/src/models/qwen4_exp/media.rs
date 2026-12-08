@@ -19,6 +19,66 @@ pub const VISION_CACHE_MAX_ENTRIES: usize = 128;
 /// (`max_pixels = 262_144`, `patch_size = 16`, `merge_size = 2`: `262_144 / (16 * 16 * 4) = 256`).
 pub(super) const MAX_TOKENS_PER_IMAGE: usize = 256;
 const VALIDATED_DIGEST_CACHE_MAX_ENTRIES: usize = 512;
+/// Maximum cumulative decoded pixel bytes retained between `run_media_owned`
+/// validation and `prepare_media_suffix_embeddings` to avoid double CPU decode
+/// without bloating host RAM on large batches.
+const MAX_RETAINED_DECODED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum ViT patch count encoded in a single batched `encoder.forward` call.
+pub const VISION_ENCODE_MICROBATCH_MAX_PATCHES: usize = 8_192;
+/// Maximum tensors queued per batched `eval_arrays_with_context` call in `Vision::load`.
+const VISION_LOAD_EVAL_BATCH: usize = 32;
+/// Maximum cumulative tensor bytes queued before flushing an eval batch in `Vision::load`.
+const VISION_LOAD_EVAL_BATCH_BYTES: usize = 64 * 1024 * 1024;
+
+/// Compute `(max_patches, peak_bytes_per_patch)` for a vision microbatch given
+/// live allocator headroom. Uses a conservative `14H + 3I` simultaneously live
+/// per-patch activation estimate plus raw FP32 pixel input bytes and caps
+/// transient vision activations at `headroom_bytes / 4` (bounded above by
+/// [`VISION_ENCODE_MICROBATCH_MAX_PATCHES`]).
+pub fn vision_microbatch_budget(
+    headroom_bytes: u64,
+    cfg: &QwenVisionConfig,
+    bf16_activations: bool,
+) -> (usize, usize) {
+    let live_elements_per_patch = (cfg.hidden_size.max(1) as usize)
+        .saturating_mul(14)
+        .saturating_add((cfg.intermediate_size.max(1) as usize).saturating_mul(3));
+    let act_bytes: usize = if bf16_activations { 2 } else { 4 };
+    let patch = cfg.patch_size.max(1) as usize;
+    let raw_pixel_bytes_per_patch = 3usize
+        .saturating_mul(patch)
+        .saturating_mul(patch)
+        .saturating_mul(4);
+    let peak_bytes_per_patch = live_elements_per_patch
+        .saturating_mul(act_bytes)
+        .saturating_add(raw_pixel_bytes_per_patch)
+        .max(1);
+    let transient_budget = usize::try_from(headroom_bytes / 4).unwrap_or(usize::MAX);
+    let max_patches =
+        (transient_budget / peak_bytes_per_patch).min(VISION_ENCODE_MICROBATCH_MAX_PATCHES);
+    (max_patches, peak_bytes_per_patch)
+}
+
+/// Compute live device headroom in bytes from the model's `MemoryPlan` ceiling
+/// (covering MLX active allocations plus external registered KV pools) and
+/// MLX's allocator memory limit (covering MLX active allocations). Returns
+/// `u64::MAX` only when neither ceiling is configured/positive.
+pub fn vision_live_headroom_bytes(
+    plan_ceiling: u64,
+    mlx_limit: u64,
+    active: u64,
+    registered_pools: u64,
+) -> u64 {
+    let plan_headroom = (plan_ceiling > 0)
+        .then(|| plan_ceiling.saturating_sub(active.saturating_add(registered_pools)));
+    let mlx_headroom = (mlx_limit > 0).then(|| mlx_limit.saturating_sub(active));
+    match (plan_headroom, mlx_headroom) {
+        (Some(p), Some(m)) => p.min(m),
+        (Some(p), None) => p,
+        (None, Some(m)) => m,
+        (None, None) => u64::MAX,
+    }
+}
 
 /// Worst-case device memory reserved for the L1 vision feature cache in BF16
 /// (`VISION_CACHE_MAX_ENTRIES × MAX_TOKENS_PER_IMAGE × hidden_size × 2`).
@@ -70,6 +130,10 @@ pub struct Vision {
     #[cfg(any(test, feature = "test-hooks"))]
     encoder_forward_calls: usize,
     #[cfg(any(test, feature = "test-hooks"))]
+    encoder_microbatch_calls: usize,
+    #[cfg(any(test, feature = "test-hooks"))]
+    encoder_forced_barrier_calls: usize,
+    #[cfg(any(test, feature = "test-hooks"))]
     full_image_validations: usize,
 }
 pub struct Prepared {
@@ -77,6 +141,11 @@ pub struct Prepared {
     /// actual post-`prime_prefix_state` prefix length (`base`). Cleared once
     /// materialized or skipped when `base >= last_image_end`.
     pub raw_images: Vec<Vec<u8>>,
+    /// Already-decoded images retained from `run_media_owned` validation (under
+    /// the 64 MiB cumulative pixel-byte cap) so `prepare_media_suffix_embeddings`
+    /// skips a second CPU decode. Cleared immediately after
+    /// `prepare_media_suffix_embeddings` finishes or exits early.
+    pub decoded_images: Vec<Option<image::DynamicImage>>,
     pub grids_thw: Vec<[i32; 3]>,
     pub counts: Vec<usize>,
     /// `Some((offset, features))` holding shallow MLX refcount handles to
@@ -99,6 +168,63 @@ pub struct Prepared {
 /// `prefix_disk`.
 pub type MediaDigest = [u64; 4];
 
+/// Memoized media pass plan and block-hash chain built once during
+/// `try_prepare_cached_media_turn` and reused across `probe_stored_media_ram`,
+/// `cached_media_prefix_ready`, and `prime_prefix_state_inner`.
+///
+/// Reusing `cuts`, `ends`, `keys`, and `chain` is valid only while
+/// `tokens_guard` is still live (proving the `AdmittedPagedTurn`'s `Vec<u32>`
+/// buffer at `tokens_ptr` has not been dropped/reallocated), `tokens.len()`
+/// matches `tokens_len`, and the runtime policy inputs (`salt`, `grid`,
+/// `pass_invariant`, `vision_fingerprint`, `media_tiled_qsa`) are unchanged.
+pub(super) struct PreparedMediaPlan {
+    pub tokens_guard: std::sync::Weak<()>,
+    pub tokens_ptr: usize,
+    pub tokens_len: usize,
+    pub salt: u64,
+    pub grid: usize,
+    pub pass_invariant: bool,
+    pub vision_fingerprint: u64,
+    pub media_tiled_qsa: bool,
+    pub cuts: Vec<usize>,
+    pub ends: Vec<usize>,
+    pub keys: Vec<Vec<u64>>,
+    pub chain: Vec<u64>,
+}
+
+impl PreparedMediaPlan {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn matches(
+        &self,
+        tokens: &[u32],
+        salt: u64,
+        grid: usize,
+        pass_invariant: bool,
+        vision_fingerprint: u64,
+        media_tiled_qsa: bool,
+    ) -> bool {
+        self.tokens_guard.strong_count() > 0
+            && self.tokens_ptr == tokens.as_ptr() as usize
+            && self.tokens_len == tokens.len()
+            && self.salt == salt
+            && self.grid == grid
+            && self.pass_invariant == pass_invariant
+            && self.vision_fingerprint == vision_fingerprint
+            && self.media_tiled_qsa == media_tiled_qsa
+    }
+}
+
+/// Memoized result of probing RAM-resident media prefix states (excluding live
+/// warm continuations) against a [`PreparedMediaPlan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CachedRamProbe {
+    pub probe_gen: u64,
+    pub store_gen: u64,
+    pub allocator_id: usize,
+    pub removal_epoch: u64,
+    pub ram_depth: Option<usize>,
+}
+
 /// Per-sequence media identity for a scheduled cached-image turn whose image
 /// spans either lie strictly inside a covering cached prefix
 /// (`cached >= last_image_end`) or resume from a partial-image RAM prefix
@@ -117,6 +243,13 @@ pub struct MediaPrefixSpec {
     /// cleared once prefill reaches `last_image_end`). Empty for full-covering
     /// hits.
     pub cached_features: Vec<Option<MxArray>>,
+    /// Memoized pass plan and block-hash chain attached by
+    /// `try_prepare_cached_media_turn` and consumed in `prime_prefix_state_inner`.
+    pub(super) prepared_plan: Option<std::sync::Arc<PreparedMediaPlan>>,
+    /// Memoized RAM-only media prefix probe depth keyed by `(probe_gen,
+    /// store_gen, allocator_id, removal_epoch)` so repeated admission probes
+    /// skip re-hashing and allocator locking.
+    pub(super) cached_ram_probe: std::cell::Cell<Option<CachedRamProbe>>,
 }
 
 impl MediaPrefixSpec {
@@ -171,6 +304,8 @@ pub fn plan_cached_media_prefix(
             raw_digests,
             grids_thw,
             cached_features: Vec::new(),
+            prepared_plan: None,
+            cached_ram_probe: std::cell::Cell::new(None),
         },
     ))
 }
@@ -273,9 +408,7 @@ fn find_image_runs(tokens: &[u32], counts: &[usize]) -> Result<Vec<(usize, usize
     Ok(runs)
 }
 
-/// The vision tower is bounded as a whole, but its merger matrix is larger
-/// than one staging read. Assemble it without relaxing the store's read cap.
-pub fn load_vision_tensor(store: &mut Store, name: &str) -> Result<MxArray> {
+fn load_vision_tensor_lazy(store: &mut Store, name: &str) -> Result<MxArray> {
     let d = store.descriptor(name)?;
     let rows = d.rows()?;
     let width = d.width()?;
@@ -300,6 +433,13 @@ pub fn load_vision_tensor(store: &mut Store, name: &str) -> Result<MxArray> {
         MxArray::concatenate_many(values.iter().collect(), Some(0))?
     }
     .reshape(&shape)?;
+    Ok(value)
+}
+
+/// The vision tower is bounded as a whole, but its merger matrix is larger
+/// than one staging read. Assemble it without relaxing the store's read cap.
+pub fn load_vision_tensor(store: &mut Store, name: &str) -> Result<MxArray> {
+    let value = load_vision_tensor_lazy(store, name)?;
     MxArray::eval_arrays_with_context(&[&value], "qwen4::media::bounded_tensor")?;
     Ok(value)
 }
@@ -474,6 +614,10 @@ impl Vision {
                 #[cfg(any(test, feature = "test-hooks"))]
                 encoder_forward_calls: 0,
                 #[cfg(any(test, feature = "test-hooks"))]
+                encoder_microbatch_calls: 0,
+                #[cfg(any(test, feature = "test-hooks"))]
+                encoder_forced_barrier_calls: 0,
+                #[cfg(any(test, feature = "test-hooks"))]
                 full_image_validations: 0,
             });
         }
@@ -503,6 +647,10 @@ impl Vision {
             validated_digest_order: VecDeque::new(),
             #[cfg(any(test, feature = "test-hooks"))]
             encoder_forward_calls: 0,
+            #[cfg(any(test, feature = "test-hooks"))]
+            encoder_microbatch_calls: 0,
+            #[cfg(any(test, feature = "test-hooks"))]
+            encoder_forced_barrier_calls: 0,
             #[cfg(any(test, feature = "test-hooks"))]
             full_image_validations: 0,
         })
@@ -673,6 +821,14 @@ impl Vision {
         self.encoder_forward_calls
     }
     #[cfg(any(test, feature = "test-hooks"))]
+    pub fn encoder_microbatch_calls(&self) -> usize {
+        self.encoder_microbatch_calls
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn encoder_forced_barrier_calls(&self) -> usize {
+        self.encoder_forced_barrier_calls
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn full_image_validations(&self) -> usize {
         self.full_image_validations
     }
@@ -710,22 +866,38 @@ impl Vision {
             .cloned()
             .collect();
         names.sort();
+        let mut pending_eval: Vec<MxArray> = Vec::with_capacity(VISION_LOAD_EVAL_BATCH);
+        let mut pending_bytes: usize = 0;
         for key in names {
             let is_gguf = store.descriptor(&key)?.is_gguf();
-            let mut value = load_vision_tensor(store, &key)?;
+            let mut value = load_vision_tensor_lazy(store, &key)?;
             if key == "visual.patch_embed.proj.weight" && value.ndim()? == 5 {
                 value = value.transpose(Some(&[0, 2, 3, 4, 1]))?;
             }
             if is_gguf && value.dtype()? != crate::array::DType::BFloat16 {
                 value = value.astype(crate::array::DType::BFloat16)?;
             }
-            MxArray::eval_arrays_with_context(&[&value], "qwen4::media::value")?;
+            pending_bytes = pending_bytes.saturating_add(value.nbytes());
+            pending_eval.push(value.clone());
             params.insert(
                 key.strip_prefix("visual.").unwrap_or(&key).to_string(),
                 value,
             );
+            if pending_eval.len() >= VISION_LOAD_EVAL_BATCH
+                || pending_bytes >= VISION_LOAD_EVAL_BATCH_BYTES
+            {
+                let refs: Vec<&MxArray> = pending_eval.iter().collect();
+                MxArray::eval_arrays_with_context(&refs, "qwen4::media::load_batch")?;
+                pending_eval.clear();
+                pending_bytes = 0;
+            }
         }
-        let mut encoder = QwenVisionEncoder::new(cfg.clone())?;
+        if !pending_eval.is_empty() {
+            let refs: Vec<&MxArray> = pending_eval.iter().collect();
+            MxArray::eval_arrays_with_context(&refs, "qwen4::media::load_batch")?;
+            pending_eval.clear();
+        }
+        let mut encoder = QwenVisionEncoder::new(cfg.clone())?.with_metal_bf16_fast_path(true);
         crate::vision::qwen::weights::load_vision_weights(&mut encoder, &params, &cfg)?;
         self.encoder = Some(encoder);
         Ok(())
@@ -943,8 +1115,18 @@ impl Inner {
                 .unwrap_or(suffix[0]);
             let text_dtype = self.decoder.embed_token(sample_text_token)?.dtype()?;
 
-            let processor = image_processor();
+            struct UniqueMiss {
+                primary_idx: usize,
+                key: (u64, ImageCacheDigest, [i32; 3]),
+                patches: usize,
+                target_indices: Vec<usize>,
+            }
+
             let mut per_image_features: Vec<Option<MxArray>> = vec![None; media.image_runs.len()];
+            let mut unique_misses: Vec<UniqueMiss> = Vec::new();
+            let mut miss_positions: HashMap<(u64, ImageCacheDigest, [i32; 3]), usize> =
+                HashMap::new();
+
             for (idx, &(_, run_end)) in media.image_runs.iter().enumerate() {
                 if run_end <= base {
                     continue;
@@ -955,40 +1137,168 @@ impl Inner {
                     per_image_features[idx] = Some(cached_feat);
                     continue;
                 }
-                let raw = media.raw_images.get(idx).ok_or_else(|| {
-                    Error::from_reason("Qwen4 missing raw image payload for media prefill")
-                })?;
-                self.vision.load(&mut self.decoder.weights)?;
-                let image = processor.process_many(&[raw.as_slice()])?;
-                let grid = image.grid_thw();
-                let actual = compute_image_token_counts_per_image(&grid, 2)?;
-                if actual.first().copied() != Some(media.counts[idx]) {
+                if let Some(&pos) = miss_positions.get(&cache_key) {
+                    unique_misses[pos].target_indices.push(idx);
+                    continue;
+                }
+                if media.raw_images.get(idx).is_none() {
                     return Err(Error::from_reason(
-                        "Qwen4 vision planned token count mismatch",
+                        "Qwen4 missing raw image payload for media prefill",
                     ));
                 }
-                let encoder = self.vision.encoder.as_ref().ok_or_else(|| {
-                    Error::from_reason("Qwen4 vision encoder was not initialized")
-                })?;
-                let mut feature = encoder.forward(&image.pixel_values().expand_dims(0)?, &grid)?;
-                if feature.dtype()? != text_dtype {
-                    feature = feature.astype(text_dtype)?;
+                let [t, h, w] = media.grids_thw[idx];
+                let patches = usize::try_from(
+                    i64::from(t)
+                        .saturating_mul(i64::from(h))
+                        .saturating_mul(i64::from(w)),
+                )
+                .unwrap_or(0);
+                miss_positions.insert(cache_key, unique_misses.len());
+                unique_misses.push(UniqueMiss {
+                    primary_idx: idx,
+                    key: cache_key,
+                    patches,
+                    target_indices: vec![idx],
+                });
+            }
+
+            if !unique_misses.is_empty() {
+                let processor = image_processor();
+                self.vision.load(&mut self.decoder.weights)?;
+                let (vision_cfg, bf16_activations) = {
+                    let encoder = self.vision.encoder.as_ref().ok_or_else(|| {
+                        Error::from_reason("Qwen4 vision encoder was not initialized")
+                    })?;
+                    let bf16 = crate::accelerator::cuda_ops_available()
+                        || (encoder.metal_bf16_fast_path()
+                            && crate::accelerator::metal_ops_available());
+                    (encoder.config().clone(), bf16)
+                };
+                let mut cursor = 0usize;
+                while cursor < unique_misses.len() {
+                    self.decoder.check_cancelled()?;
+                    let headroom_bytes = vision_live_headroom_bytes(
+                        self.memory_plan.ceiling_bytes(),
+                        crate::array::memory::memory_limit_bytes(),
+                        crate::array::memory::active_memory_bytes(),
+                        crate::cache_limit::coordinator().registered_pool_bytes(),
+                    );
+                    let (batch_patch_cap, peak_bytes_per_patch) =
+                        vision_microbatch_budget(headroom_bytes, &vision_cfg, bf16_activations);
+                    let mut batch_end = cursor;
+                    let mut batch_patches = 0usize;
+                    while batch_end < unique_misses.len() {
+                        let next_patches = unique_misses[batch_end].patches;
+                        if batch_end > cursor
+                            && batch_patches.saturating_add(next_patches) > batch_patch_cap
+                        {
+                            break;
+                        }
+                        batch_patches = batch_patches.saturating_add(next_patches);
+                        batch_end += 1;
+                    }
+                    let force_per_layer_barrier = batch_patches
+                        .saturating_mul(peak_bytes_per_patch)
+                        > usize::try_from(headroom_bytes / 4).unwrap_or(usize::MAX);
+                    let batch_misses = &unique_misses[cursor..batch_end];
+                    let sliced_features = {
+                        let raw_images = &media.raw_images;
+                        let decoded_images = &mut media.decoded_images;
+                        let mut batch_inputs: Vec<(&[u8], Option<image::DynamicImage>)> =
+                            Vec::with_capacity(batch_misses.len());
+                        for miss in batch_misses {
+                            let raw = raw_images.get(miss.primary_idx).ok_or_else(|| {
+                                Error::from_reason(
+                                    "Qwen4 missing raw image payload for media prefill",
+                                )
+                            })?;
+                            let decoded = miss.target_indices.iter().find_map(|&idx| {
+                                decoded_images.get_mut(idx).and_then(Option::take)
+                            });
+                            batch_inputs.push((raw.as_slice(), decoded));
+                        }
+                        let batch = processor.process_many_with_decoded(batch_inputs)?;
+                        let grid = batch.grid_thw();
+                        let actual = compute_image_token_counts_per_image(&grid, 2)?;
+                        if actual.len() != batch_misses.len() {
+                            return Err(Error::from_reason(
+                                "Qwen4 vision planned token count mismatch",
+                            ));
+                        }
+                        for (miss, &actual_tokens) in batch_misses.iter().zip(&actual) {
+                            if actual_tokens != media.counts[miss.primary_idx] {
+                                return Err(Error::from_reason(
+                                    "Qwen4 vision planned token count mismatch",
+                                ));
+                            }
+                        }
+                        let encoder = self.vision.encoder.as_ref().ok_or_else(|| {
+                            Error::from_reason("Qwen4 vision encoder was not initialized")
+                        })?;
+                        let mut combined = encoder.forward_with_layer_barrier_override(
+                            &batch.pixel_values().expand_dims(0)?,
+                            &grid,
+                            force_per_layer_barrier,
+                        )?;
+                        if combined.dtype()? != text_dtype {
+                            combined = combined.astype(text_dtype)?;
+                        }
+                        let expected_total_tokens: usize = actual.iter().sum();
+                        if combined.shape_at(0)? as usize != expected_total_tokens {
+                            return Err(Error::from_reason("Qwen4 vision feature count mismatch"));
+                        }
+                        let mut sliced_features: Vec<MxArray> =
+                            Vec::with_capacity(batch_misses.len());
+                        if batch_misses.len() == 1 {
+                            sliced_features.push(combined);
+                        } else {
+                            let mut token_offset = 0i64;
+                            for &token_count in &actual {
+                                let end = token_offset + token_count as i64;
+                                let feat =
+                                    combined.slice_axis(0, token_offset, end)?.deep_copy()?;
+                                sliced_features.push(feat);
+                                token_offset = end;
+                            }
+                        }
+                        let eval_refs: Vec<&MxArray> = sliced_features.iter().collect();
+                        MxArray::eval_arrays_with_context(&eval_refs, "qwen4::media::feature")?;
+                        sliced_features
+                    };
+                    let should_clear = force_per_layer_barrier
+                        || if crate::accelerator::cuda_ops_available() {
+                            crate::array::get_cache_memory()
+                                > crate::accelerator::cuda_cache_clear_threshold_bytes()
+                        } else if crate::accelerator::metal_ops_available() {
+                            crate::array::get_cache_memory()
+                                > crate::accelerator::metal_cache_clear_threshold_bytes()
+                        } else {
+                            true
+                        };
+                    if should_clear {
+                        crate::array::memory::clear_cache();
+                    }
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    {
+                        self.vision.encoder_forward_calls += batch_misses.len();
+                        self.vision.encoder_microbatch_calls += 1;
+                        if force_per_layer_barrier {
+                            self.vision.encoder_forced_barrier_calls += 1;
+                        }
+                    }
+                    for (miss, feature) in batch_misses.iter().zip(sliced_features) {
+                        self.vision.insert_cached(miss.key, feature.clone());
+                        for &idx in &miss.target_indices {
+                            per_image_features[idx] = Some(feature.clone());
+                        }
+                    }
+                    cursor = batch_end;
                 }
-                MxArray::eval_arrays_with_context(&[&feature], "qwen4::media::feature")?;
-                if feature.shape_at(0)? as usize != actual[0] {
-                    return Err(Error::from_reason("Qwen4 vision feature count mismatch"));
-                }
-                #[cfg(any(test, feature = "test-hooks"))]
-                {
-                    self.vision.encoder_forward_calls += 1;
-                }
-                self.vision.insert_cached(cache_key, feature.clone());
-                per_image_features[idx] = Some(feature);
-                crate::array::memory::clear_cache();
             }
             media.encoded_features = Some((base, per_image_features));
             Ok(())
         })();
+        media.decoded_images.clear();
         self.media_prefill = Some(media);
         result
     }
@@ -1021,15 +1331,30 @@ impl Inner {
         let max_output =
             crate::engine::scheduler::context_output_budget(tokens.len(), effective_window)?;
         let digests = crate::engine::cache::compute_image_cache_keys(&images).1;
-        for (bytes, digest) in images.iter().zip(&digests) {
+        let mut decoded_images: Vec<Option<image::DynamicImage>> = Vec::with_capacity(images.len());
+        let mut retained_decoded_bytes: usize = 0;
+        for (idx, (bytes, digest)) in images.iter().zip(&digests).enumerate() {
             self.decoder.check_cancelled()?;
             if !self.vision.touch_validated_digest(digest) {
-                crate::vision::validate::validate_image_bytes_slice(bytes)?;
+                let img = crate::vision::validate::validate_and_decode_image_bytes_slice(bytes)?;
                 #[cfg(any(test, feature = "test-hooks"))]
                 {
                     self.vision.full_image_validations += 1;
                 }
                 self.vision.record_validated_digest(*digest);
+                let cache_key = (args.params.cache_salt, *digest, grids_thw[idx]);
+                let img_bytes = img.as_bytes().len();
+                if !self.vision.has_cached(&cache_key)
+                    && retained_decoded_bytes.saturating_add(img_bytes)
+                        <= MAX_RETAINED_DECODED_IMAGE_BYTES
+                {
+                    retained_decoded_bytes = retained_decoded_bytes.saturating_add(img_bytes);
+                    decoded_images.push(Some(img));
+                } else {
+                    decoded_images.push(None);
+                }
+            } else {
+                decoded_images.push(None);
             }
         }
         let explicit_max_new = args
@@ -1072,6 +1397,7 @@ impl Inner {
 
         self.media_prefill = Some(Prepared {
             raw_images: images,
+            decoded_images,
             grids_thw,
             counts,
             encoded_features: None,

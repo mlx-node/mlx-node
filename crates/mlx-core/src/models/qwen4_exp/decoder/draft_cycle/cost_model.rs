@@ -72,15 +72,20 @@ pub const COMPACT_METAL_TREE_SLOPE_RATIO: f64 =
 /// mid-context sparse QSA regime (`2049..=16384`).
 pub const COMPACT_METAL_TREE_SLOPE_RATIO_SPARSE_MID: f64 = 0.045;
 /// Cold-start solo-tree marginal-cost ratio for compact Metal MoE in the
-/// long-context sparse QSA + indexer regime (`> 16384`).
+/// long-context sparse QSA + indexer regime (`16385..=65536`).
 pub const COMPACT_METAL_TREE_SLOPE_RATIO_SPARSE_LONG: f64 = 0.060;
+/// Cold-start solo-tree marginal-cost ratio for compact Metal MoE in the
+/// very-long-context sparse QSA + indexer regime (`> 65536`, e.g. 100K-200K).
+pub const COMPACT_METAL_TREE_SLOPE_RATIO_SPARSE_XLONG: f64 = 0.055;
 /// Number of context-length regimes for lane-1 solo Metal verify-tree calibration:
 /// - Bucket 0 (`<= 2048`): dense QSA regime.
 /// - Bucket 1 (`2049..=16384`): mid-context sparse QSA regime.
-/// - Bucket 2 (`> 16384`): long-context sparse QSA + indexer regime.
-pub const NUM_TREE_CTX_BUCKETS: usize = 3;
+/// - Bucket 2 (`16385..=65536`): long-context sparse QSA + indexer regime.
+/// - Bucket 3 (`> 65536`): very-long-context sparse QSA + indexer regime.
+pub const NUM_TREE_CTX_BUCKETS: usize = 4;
 pub const TREE_CTX_DENSE_MAX: usize = 2048;
 pub const TREE_CTX_SPARSE_MID_MAX: usize = 16_384;
+pub const TREE_CTX_SPARSE_LONG_MAX: usize = 65_536;
 /// Relative latency shift threshold (`35%`) that resets stale lane-1 bucket EMAs
 /// when context length or thermal state shifts abruptly within a bucket.
 const TREE_BUCKET_SHIFT_RESET_FRAC: f64 = 0.35;
@@ -88,7 +93,7 @@ const TREE_BUCKET_SHIFT_RESET_FRAC: f64 = 0.35;
 /// fitting a live slope for `TreeCostModel`.
 const MIN_TREE_SLOPE_SPAN: usize = 4;
 
-/// Map context length (`anchor_pos = history.len()`) to one of the 3 lane-1
+/// Map context length (`anchor_pos = history.len()`) to one of the 4 lane-1
 /// solo verify-tree calibration regimes.
 #[inline]
 pub const fn tree_ctx_bucket(ctx_len: usize) -> usize {
@@ -96,8 +101,10 @@ pub const fn tree_ctx_bucket(ctx_len: usize) -> usize {
         0
     } else if ctx_len <= TREE_CTX_SPARSE_MID_MAX {
         1
-    } else {
+    } else if ctx_len <= TREE_CTX_SPARSE_LONG_MAX {
         2
+    } else {
+        3
     }
 }
 
@@ -333,7 +340,8 @@ pub struct WaveCostModel {
     obs_ema_ms: [[f64; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
     /// Direct verify observation counts at `(L, T)`.
     obs_count: [[u32; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
-    /// Context-regime-bucketed lane-1 verify EMAs (`0: <=2K`, `1: 2K..16K`, `2: >16K`).
+    /// Context-regime-bucketed lane-1 verify EMAs
+    /// (`0: <=2K`, `1: 2K..16K`, `2: 16K..64K`, `3: >64K`).
     tree_ctx_buckets: [TreeCtxBucket; NUM_TREE_CTX_BUCKETS],
     /// `propose_ms[L]` for `L in 1..=MAX_LANES`.
     propose_ms: [f64; MAX_LANES + 1],
@@ -411,7 +419,8 @@ impl WaveCostModel {
             match bucket {
                 0 => COMPACT_METAL_TREE_SLOPE_RATIO,
                 1 => COMPACT_METAL_TREE_SLOPE_RATIO_SPARSE_MID,
-                _ => COMPACT_METAL_TREE_SLOPE_RATIO_SPARSE_LONG,
+                2 => COMPACT_METAL_TREE_SLOPE_RATIO_SPARSE_LONG,
+                _ => COMPACT_METAL_TREE_SLOPE_RATIO_SPARSE_XLONG,
             }
         } else {
             DEFAULT_TREE_SLOPE_RATIO
@@ -457,8 +466,8 @@ impl WaveCostModel {
             // Cold start for this context bucket: anchor scale to
             // `verify_ms[1][1] + propose_ms[1]` with the context- and
             // geometry-calibrated cold slope/base ratio (`0.026` dense,
-            // `0.045` sparse_mid, `0.060` sparse_long for compact Metal MoE;
-            // `~0.073` for 512E Flash-Next).
+            // `0.045` sparse_mid, `0.060` sparse_long, `0.055` sparse_xlong
+            // for compact Metal MoE; `~0.073` for 512E Flash-Next).
             let total_1 = self.verify_ms[1][1] + p1;
             let base = (total_1 / (1.0 + prior_ratio)).max(1.0);
             let slope = (base * prior_ratio).max(0.05);
@@ -490,10 +499,12 @@ impl WaveCostModel {
                     s_tv += w * dt * dv;
                 }
                 let fitted_slope = if s_tt > 0.0 { s_tv / s_tt } else { prior_slope };
-                // Floor OLS slope at 40% of the context bucket's prior slope so
-                // noisy negative/flat fits cannot collapse slope to ~0 and lock
-                // trees at T=16 on sparse long contexts.
-                let min_slope = (prior_slope * 0.40).max(0.05);
+                // Floor OLS slope at 40% of the context bucket's prior slope in
+                // Buckets 0..=2 (25% in Bucket 3 > 64K so flatter optimized
+                // long-context kernels can adapt freely) so noisy negative/flat
+                // fits cannot collapse slope to ~0 and lock trees at T=16.
+                let min_slope_frac = if bucket_idx >= 3 { 0.25 } else { 0.40 };
+                let min_slope = (prior_slope * min_slope_frac).max(0.05);
                 let clamped_fitted = fitted_slope.clamp(min_slope, total_bar.max(1.0));
                 let min_end_count = bucket.obs_count[min_t].min(bucket.obs_count[max_t]);
                 let fit_weight = f64::from(min_end_count.min(2)) / 2.0;
@@ -799,9 +810,9 @@ impl WaveCostModel {
 
     /// Record an observed verify wall time (ms) for `(lanes, total_rows)` at
     /// context length `ctx_len`, bucketing lane-1 solo tree observations by
-    /// context regime (`0: <= 2048`, `1: 2049..=16384`, `2: > 16384`) and
-    /// resetting stale bucket EMAs when a new sample shifts `> 35%` from the
-    /// bucket's expected latency at `total_rows`.
+    /// context regime (`0: <= 2048`, `1: 2049..=16384`, `2: 16385..=65536`,
+    /// `3: > 65536`) and resetting stale bucket EMAs when a new sample shifts
+    /// `> 35%` from the bucket's expected latency at `total_rows`.
     pub fn observe_verify_ctx(
         &mut self,
         lanes: usize,
@@ -1368,6 +1379,83 @@ mod tests {
         assert!(
             (steep_fit.slope_ms - (20.0 / 6.0)).abs() < 0.05,
             "steep curve alternating widths must converge to 3.333 ms/node without reset ping-pong, got {steep_fit:?}"
+        );
+    }
+
+    #[test]
+    fn bucket3_long_context_isolated_from_bucket2_and_allows_flatter_ols_fit() {
+        assert_eq!(NUM_TREE_CTX_BUCKETS, 4);
+        assert_eq!(tree_ctx_bucket(TREE_CTX_SPARSE_LONG_MAX), 2);
+        assert_eq!(tree_ctx_bucket(TREE_CTX_SPARSE_LONG_MAX + 1), 3);
+        assert_eq!(tree_ctx_bucket(100_000), 3);
+        assert_eq!(tree_ctx_bucket(200_000), 3);
+
+        let mut model = WaveCostModel::with_moe(256, 8);
+
+        // Converge Bucket 2 (40K) on a steep 2.0 ms/node curve.
+        for _ in 0..6 {
+            model.observe_propose(1, 2.0);
+            model.observe_verify_ctx(1, 8, 36.0, 40_000);
+            model.observe_verify_ctx(1, 14, 48.0, 40_000);
+        }
+        let fit_40k = model.fit_tree_cost_model_for_ctx(40_000);
+        assert!(
+            (fit_40k.slope_ms - 2.0).abs() < 0.05,
+            "40K Bucket 2 should fit 2.0 ms/node, got {fit_40k:?}"
+        );
+
+        // Entering Bucket 3 (> 65_536, e.g. 128K) starts cleanly on its 0.055
+        // prior ratio with zero contamination from Bucket 2.
+        let cold_128k = model.fit_tree_cost_model_for_ctx(128_000);
+        assert!(
+            (cold_128k.slope_ms / cold_128k.base_ms - COMPACT_METAL_TREE_SLOPE_RATIO_SPARSE_XLONG)
+                .abs()
+                < 1e-6,
+            "128K Bucket 3 must start on 0.055 prior ratio without Bucket 2 contamination, got {cold_128k:?}"
+        );
+        // Bucket 3 exploration starts independently of Bucket 2's observation count.
+        assert_eq!(
+            model.tree_explore_hint_for_ctx(16, 128_000),
+            TreeExploreHint::None
+        );
+
+        // Record a flatter optimized long-context curve in Bucket 3 (slope = 0.40 ms/node,
+        // below Bucket 2's 0.40 * prior_slope ≈ 0.48 ms/node floor, above Bucket 3's
+        // 0.25 * prior_slope ≈ 0.30 ms/node floor).
+        for _ in 0..4 {
+            model.observe_verify_ctx(1, 8, 32.0, 128_000);
+            model.observe_verify_ctx(1, 14, 34.4, 128_000);
+        }
+        let fit_128k = model.fit_tree_cost_model_for_ctx(128_000);
+        assert!(
+            (fit_128k.slope_ms - 0.40).abs() < 0.05,
+            "128K Bucket 3 must adapt freely to flat 0.40 ms/node slope via 0.25 floor, got {fit_128k:?}"
+        );
+
+        // Bucket 3 observations must never contaminate Bucket 2's converged 40K fit.
+        let fit_40k_after = model.fit_tree_cost_model_for_ctx(40_000);
+        assert!(
+            (fit_40k_after.slope_ms - fit_40k.slope_ms).abs() < 1e-9,
+            "128K Bucket 3 observations must not contaminate Bucket 2: before={fit_40k:?} after={fit_40k_after:?}"
+        );
+
+        // Inverted noise in Bucket 3 still respects the 0.25 * prior_slope floor.
+        let mut noisy = WaveCostModel::with_moe(256, 8);
+        for _ in 0..3 {
+            noisy.observe_propose(1, 2.0);
+            noisy.observe_verify_ctx(1, 8, 36.0, 150_000);
+            noisy.observe_verify_ctx(1, 14, 35.0, 150_000);
+        }
+        let noisy_fit = noisy.fit_tree_cost_model_for_ctx(150_000);
+        let expected_t_bar = 11.0;
+        let expected_total_bar = 35.5 + 2.0;
+        let prior_base = expected_total_bar
+            / (1.0 + COMPACT_METAL_TREE_SLOPE_RATIO_SPARSE_XLONG * expected_t_bar);
+        let prior_slope = prior_base * COMPACT_METAL_TREE_SLOPE_RATIO_SPARSE_XLONG;
+        let expected_floor = (prior_slope * 0.25).max(0.05);
+        assert!(
+            (noisy_fit.slope_ms - expected_floor).abs() < 1e-6,
+            "Bucket 3 noisy OLS slope must clamp to 0.25 * prior_slope ({expected_floor:.4}), got {noisy_fit:?}"
         );
     }
 }

@@ -205,11 +205,14 @@ extern "C" bool mlx_test_bridge_metallib_check(const char *family,
           "qwen4_gdn_verify_batch_deferred_lanes_split",
           "qwen4_gdn_verify_tree_deferred",
           "qwen4_gdn_verify_tree_deferred_split",
-          // paged_indexer.metal (5)
+          // paged_indexer.metal (8)
           "qwen4_paged_indexer_score_nax",
+          "qwen4_paged_indexer_score_nax_m16",
           "qwen4_paged_indexer_score_simd",
           "qwen4_paged_indexer_select_radix11",
           "qwen4_paged_indexer_select_radix11_scores",
+          "qwen4_paged_indexer_select_radix11_part",
+          "qwen4_paged_indexer_select_radix11_merge",
           "qwen4_merge_sparse_tree_topk",
           // paged_qsa_attention.metal (30: 15 ungated + 15 gated)
           "qwen4_paged_qsa_attn_d128_bf16_h1",
@@ -242,7 +245,7 @@ extern "C" bool mlx_test_bridge_metallib_check(const char *family,
           "qwen4_paged_qsa_attn_splitk_h2_q8_gated",
           "qwen4_paged_qsa_attn_splitk_h4_bf16_gated",
           "qwen4_paged_qsa_attn_splitk_h4_q8_gated",
-          // qwen4_decode_ops.metal (20)
+          // qwen4_decode_ops.metal (21)
           "qwen4_gdn_ab_proj_f32",
           "qwen4_hc_down_act_q8_splitk_nax",
           "qwen4_hc_down_act_q8_splitk_simd",
@@ -260,6 +263,7 @@ extern "C" bool mlx_test_bridge_metallib_check(const char *family,
           "qwen4_moe_route_select_e256",
           "qwen4_moe_route_select_e512",
           "qwen4_moe_router_proj_f32",
+          "qwen4_moe_router_proj_f32_m16",
           "qwen4_small_dense_bf16_out_bf16",
           "qwen4_small_dense_bf16_out_f32",
           "qwen4_stream_mean_bf16",
@@ -274,10 +278,11 @@ extern "C" bool mlx_test_bridge_metallib_check(const char *family,
           "qwen4_lm_head_q6k_t64_argmax_stage1_simd",
           "qwen4_lm_head_q8_argmax_stage1_nax",
           "qwen4_lm_head_q8_argmax_stage1_simd",
-          // qwen4_moe.metal (37)
+          // qwen4_moe.metal (38)
           "qwen4_moe_group",
           "qwen4_moe_gather",
           "qwen4_moe_plan_m16",
+          "qwen4_moe_plan_m16_split",
           "qwen4_moe_combine_bf16",
           "qwen4_moe_combine_f32",
           "qwen4_moe_col_gu_q4k",
@@ -328,6 +333,7 @@ extern "C" bool mlx_test_bridge_metallib_check(const char *family,
               name.find("_nax") != std::string::npos ||
               name == "qwen4_prefill_int8_quantize" ||
               name == "qwen4_moe_plan_m16" ||
+              name == "qwen4_moe_plan_m16_split" ||
               name == "qwen4_sparse_attn_q8_split_kv2_g8_d256" ||
               name == "qwen4_sparse_attn_bf16_split_kv2_g8_d256";
           if ((!nax_ok || !apple10) && is_nax_only) continue;

@@ -75,6 +75,10 @@ pub struct AdmittedPagedTurn {
     pub thinking: ThinkingSetup,
     pub template_thinking_enabled: bool,
     pub tokens: Vec<u32>,
+    /// Optional opaque identity tag paired with `tokens` so downstream caches
+    /// (such as prompt chain hashes) can validate reuse without re-scanning
+    /// `tokens`.
+    pub(crate) tokens_identity: Option<Arc<()>>,
     pub prefix_breakpoints: Vec<u32>,
     pub images: Vec<Vec<u8>>,
     pub audio: Vec<Vec<u8>>,
@@ -1253,8 +1257,24 @@ pub(crate) fn admit_paged_turn_ref_with_prerendered<B: ChatBackend>(
     if crate::inference_trace::enabled() {
         use sha2::{Digest, Sha256};
         let mut digest = Sha256::new();
-        for token in &tokens {
-            digest.update(token.to_le_bytes());
+        #[cfg(target_endian = "little")]
+        {
+            let slice: &[u32] = &tokens;
+            // SAFETY: `u32` has no padding bytes and on little-endian targets
+            // its in-memory layout equals `token.to_le_bytes()`.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    slice.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(slice),
+                )
+            };
+            digest.update(bytes);
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            for token in &tokens {
+                digest.update(token.to_le_bytes());
+            }
         }
         let digest = digest
             .finalize()
@@ -1411,6 +1431,7 @@ impl AdmissionSetup {
             thinking: self.thinking,
             template_thinking_enabled: self.template_thinking_enabled,
             tokens,
+            tokens_identity: None,
             prefix_breakpoints,
             images,
             audio,

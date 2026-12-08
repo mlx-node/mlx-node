@@ -658,6 +658,35 @@ impl BlockAllocator {
         self.prefix_cache.contains_key(&hash)
     }
 
+    /// Whether every hash in `hashes` is currently held in the prefix cache.
+    ///
+    /// Probes `hashes.last()` first for an O(1) miss in the common case where
+    /// leaves were LRU-evicted from the tail of a chain, then verifies the
+    /// remaining ancestors.
+    pub fn all_cached(&self, hashes: &[u64]) -> bool {
+        let Some((&last, rest)) = hashes.split_last() else {
+            return true;
+        };
+        self.prefix_cache.contains_key(&last)
+            && rest.iter().all(|hash| self.prefix_cache.contains_key(hash))
+    }
+
+    /// Number of leading contiguous hashes in `hashes` currently held in the
+    /// prefix cache, starting from index 0.
+    pub fn cached_prefix_len(&self, hashes: &[u64]) -> usize {
+        hashes
+            .iter()
+            .take_while(|hash| self.prefix_cache.contains_key(hash))
+            .count()
+    }
+
+    /// Monotonic non-zero epoch bumped whenever a cached prefix entry or its
+    /// identity is removed, replaced, or moved. Normal insertions do not bump
+    /// this epoch.
+    pub fn prefix_cache_removal_epoch(&self) -> u64 {
+        self.prefix_cache_removal_epoch
+    }
+
     /// Whether `hash` is cached and only the cache holds it.
     pub fn is_cache_only(&self, hash: u64) -> bool {
         self.ref_count_of(hash) == Some(1)
@@ -1190,22 +1219,62 @@ impl BlockAllocator {
         keys: PrefixKeys<'_>,
         cache_salt: u64,
     ) -> (Vec<Arc<PhysicalBlock>>, usize) {
+        self.find_longest_cache_hit_with_keys_and_hashes(
+            token_ids, block_size, keys, cache_salt, None,
+        )
+    }
+
+    /// Like [`Self::find_longest_cache_hit_with_keys`], optionally reusing
+    /// caller-precomputed chained block hashes (`precomputed_hashes`) when the
+    /// slice covers every full block being probed.
+    pub fn find_longest_cache_hit_with_keys_and_hashes(
+        &mut self,
+        token_ids: &[u32],
+        block_size: u32,
+        keys: PrefixKeys<'_>,
+        cache_salt: u64,
+        precomputed_hashes: Option<&[u64]>,
+    ) -> (Vec<Arc<PhysicalBlock>>, usize) {
         if block_size == 0 || token_ids.is_empty() || token_ids.len() < block_size as usize {
             return (Vec::new(), 0);
         }
         let block_size_us = block_size as usize;
-        let num_full_blocks = token_ids.len() / block_size_us;
+        let mut num_full_blocks = token_ids.len() / block_size_us;
+        if let PrefixKeys::PerBlock(per_block) = keys {
+            num_full_blocks = num_full_blocks.min(per_block.len());
+        }
+        if num_full_blocks == 0 {
+            return (Vec::new(), 0);
+        }
         // A short per-block key list truncates the shared hash walk at the
         // first block without a cache identity, matching the old miss behavior.
-        let hashes = keys.chain_hashes(token_ids, block_size, cache_salt);
+        let owned_hashes: Vec<u64>;
+        let hashes: &[u64] = match precomputed_hashes {
+            Some(pre) if pre.len() >= num_full_blocks => {
+                #[cfg(debug_assertions)]
+                {
+                    let expected = keys.chain_hashes(token_ids, block_size, cache_salt);
+                    debug_assert_eq!(
+                        &pre[..num_full_blocks],
+                        expected.as_slice(),
+                        "precomputed_hashes must match PrefixKeys::chain_hashes"
+                    );
+                }
+                &pre[..num_full_blocks]
+            }
+            _ => {
+                owned_hashes = keys.chain_hashes(token_ids, block_size, cache_salt);
+                &owned_hashes
+            }
+        };
         let mut blocks = Vec::with_capacity(num_full_blocks);
         for (n, &block_hash) in hashes.iter().enumerate() {
             let start = n * block_size_us;
             let block_tokens = &token_ids[start..start + block_size_us];
             let parent_hash = if n == 0 { 0 } else { hashes[n - 1] };
-            // `hashes` was produced by `keys.chain_hashes`, so a missing key
-            // cannot occur; if it ever did, the documented "first block
-            // without a cache identity" behavior is to stop the walk.
+            // `hashes` covers at most `num_full_blocks <= keys.len()`, so a
+            // missing key cannot occur; if it ever did, the documented "first
+            // block without a cache identity" behavior is to stop the walk.
             let Some(extra_keys) = keys.get(n) else {
                 break;
             };
@@ -4697,5 +4766,96 @@ mod tests {
         allocator.free(b1);
         allocator.free(b2);
         allocator.free(b3);
+    }
+
+    #[test]
+    fn batch_prefix_queries_and_precomputed_hash_lookup_match_single_block_api() {
+        let mut allocator = BlockAllocator::new(8, 8, 4);
+        let tokens: Vec<u32> = (10..26).collect();
+        let per_block: Vec<Vec<u64>> = vec![vec![11], vec![], vec![22, 33], vec![]];
+        let salt = 77u64;
+        let blocks: Vec<Arc<PhysicalBlock>> =
+            (0..4).map(|_| allocator.allocate().unwrap()).collect();
+
+        let epoch_before = allocator.prefix_cache_removal_epoch();
+        allocator
+            .cache_full_blocks_per_block(&tokens, &blocks, 4, &per_block, salt)
+            .unwrap();
+        assert_eq!(
+            allocator.prefix_cache_removal_epoch(),
+            epoch_before,
+            "normal insertions must not bump prefix_cache_removal_epoch"
+        );
+
+        let hashes = chain_hashes_per_block(&tokens, 4, &per_block, salt);
+        assert!(allocator.all_cached(&[]));
+        assert!(allocator.all_cached(&hashes));
+        assert_eq!(allocator.cached_prefix_len(&[]), 0);
+        assert_eq!(allocator.cached_prefix_len(&hashes), 4);
+
+        // Lookup with precomputed hashes matches standard lookup bit-for-bit.
+        let (hit_pre, cached_pre) = allocator.find_longest_cache_hit_with_keys_and_hashes(
+            &tokens,
+            4,
+            PrefixKeys::PerBlock(&per_block),
+            salt,
+            Some(&hashes),
+        );
+        assert_eq!(cached_pre, 16);
+        assert_eq!(
+            hit_pre.iter().map(|b| b.block_id).collect::<Vec<_>>(),
+            blocks.iter().map(|b| b.block_id).collect::<Vec<_>>()
+        );
+        for b in hit_pre {
+            allocator.free(b);
+        }
+
+        // Shorter precomputed slice falls back to recomputing hashes.
+        let (hit_short, cached_short) = allocator.find_longest_cache_hit_with_keys_and_hashes(
+            &tokens,
+            4,
+            PrefixKeys::PerBlock(&per_block),
+            salt,
+            Some(&hashes[..2]),
+        );
+        assert_eq!(cached_short, 16);
+        for b in hit_short {
+            allocator.free(b);
+        }
+
+        // Shorter per_block keys still cap lookup at per_block.len() even when
+        // precomputed_hashes is longer.
+        let (hit_capped, cached_capped) = allocator.find_longest_cache_hit_with_keys_and_hashes(
+            &tokens,
+            4,
+            PrefixKeys::PerBlock(&per_block[..2]),
+            salt,
+            Some(&hashes),
+        );
+        assert_eq!(cached_capped, 8);
+        assert_eq!(hit_capped.len(), 2);
+        for b in hit_capped {
+            allocator.free(b);
+        }
+
+        // Removing the tail leaf bumps removal_epoch, flips all_cached to false
+        // on the first O(1) tail probe, and drops cached_prefix_len to 3.
+        let removed = allocator.forget(hashes[3]).unwrap();
+        assert!(!removed.decref());
+        assert_ne!(allocator.prefix_cache_removal_epoch(), epoch_before);
+        assert!(!allocator.all_cached(&hashes));
+        assert!(allocator.all_cached(&hashes[..3]));
+        assert_eq!(allocator.cached_prefix_len(&hashes), 3);
+
+        // Removing an interior block (block 1) also flips all_cached to false
+        // and drops cached_prefix_len to 1.
+        let removed_mid = allocator.forget(hashes[1]).unwrap();
+        assert!(!removed_mid.decref());
+        assert!(!allocator.all_cached(&hashes[..3]));
+        assert_eq!(allocator.cached_prefix_len(&hashes), 1);
+
+        for b in blocks {
+            allocator.free(b);
+        }
     }
 }

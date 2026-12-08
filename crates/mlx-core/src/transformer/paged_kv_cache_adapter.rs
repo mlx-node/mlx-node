@@ -2298,6 +2298,7 @@ impl PagedKVCacheAdapter {
                 skip_lookup,
                 Some(max_cache_hit_tokens),
                 SuffixBooking::Prompt,
+                None,
             );
             if result.is_err() {
                 let _ = self.release_request();
@@ -2800,7 +2801,36 @@ impl PagedKVCacheAdapter {
         skip_lookup: bool,
         max_cache_hit_tokens: u32,
     ) -> Result<PagedTurnPlan, String> {
-        self.prepare_turn_inner(
+        self.prepare_turn_per_block_with_max_cache_hit_tokens_and_chain(
+            seq_id,
+            prompt_tokens,
+            total_budget,
+            reuse_cache,
+            extra_keys_per_block,
+            cache_salt,
+            skip_lookup,
+            max_cache_hit_tokens,
+            None,
+        )
+    }
+
+    /// [`Self::prepare_turn_per_block_with_max_cache_hit_tokens`] with an
+    /// optional caller-precomputed block hash chain (`precomputed_chain`) to
+    /// skip re-hashing the prompt prefix during hot lookup and cold restore.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_turn_per_block_with_max_cache_hit_tokens_and_chain(
+        &mut self,
+        seq_id: u32,
+        prompt_tokens: &[u32],
+        total_budget: u32,
+        reuse_cache: bool,
+        extra_keys_per_block: &[Vec<u64>],
+        cache_salt: u64,
+        skip_lookup: bool,
+        max_cache_hit_tokens: u32,
+        precomputed_chain: Option<&[u64]>,
+    ) -> Result<PagedTurnPlan, String> {
+        self.prepare_turn_inner_with_chain(
             seq_id,
             prompt_tokens,
             total_budget,
@@ -2810,6 +2840,7 @@ impl PagedKVCacheAdapter {
             skip_lookup,
             Some(max_cache_hit_tokens),
             SuffixBooking::Prompt,
+            precomputed_chain,
         )
     }
 
@@ -2884,6 +2915,34 @@ impl PagedKVCacheAdapter {
         max_cache_hit_tokens: Option<u32>,
         booking: SuffixBooking,
     ) -> Result<PagedTurnPlan, String> {
+        self.prepare_turn_inner_with_chain(
+            seq_id,
+            prompt_tokens,
+            total_budget,
+            reuse_cache,
+            prefix_keys,
+            cache_salt,
+            skip_lookup,
+            max_cache_hit_tokens,
+            booking,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_turn_inner_with_chain(
+        &mut self,
+        seq_id: u32,
+        prompt_tokens: &[u32],
+        total_budget: u32,
+        reuse_cache: bool,
+        prefix_keys: PrefixKeys<'_>,
+        cache_salt: u64,
+        skip_lookup: bool,
+        max_cache_hit_tokens: Option<u32>,
+        booking: SuffixBooking,
+        precomputed_chain: Option<&[u64]>,
+    ) -> Result<PagedTurnPlan, String> {
         // Select only this request. Other live rows are parked in the request
         // table and must survive a prefix miss, failed continuation, or suffix
         // allocation failure on this row.
@@ -2903,6 +2962,7 @@ impl PagedKVCacheAdapter {
             skip_lookup,
             max_cache_hit_tokens,
             booking,
+            precomputed_chain,
         );
         self.state_restore = None;
         self.landed_state_chain = None;
@@ -2943,6 +3003,7 @@ impl PagedKVCacheAdapter {
         skip_lookup: bool,
         max_cache_hit_tokens: Option<u32>,
         booking: SuffixBooking,
+        precomputed_chain: Option<&[u64]>,
     ) -> Result<PagedTurnPlan, String> {
         let max_live_continue_tokens = max_cache_hit_tokens
             .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
@@ -2976,6 +3037,7 @@ impl PagedKVCacheAdapter {
                             cache_salt,
                             skip_lookup,
                             max_cache_hit_tokens,
+                            precomputed_chain,
                         )?;
                         let allocated = self.allocate_suffix_blocks(
                             booking.total(total_budget, prefix.cached_token_count),
@@ -3000,6 +3062,7 @@ impl PagedKVCacheAdapter {
                     cache_salt,
                     skip_lookup,
                     max_cache_hit_tokens,
+                    precomputed_chain,
                 )?;
                 let allocated = self.allocate_suffix_blocks(
                     booking.total(total_budget, prefix.cached_token_count),
@@ -3031,6 +3094,7 @@ impl PagedKVCacheAdapter {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn find_cached_prefix_for_prepare(
         &mut self,
         prompt_tokens: &[u32],
@@ -3038,6 +3102,7 @@ impl PagedKVCacheAdapter {
         cache_salt: u64,
         skip_lookup: bool,
         max_cache_hit_tokens: Option<u32>,
+        precomputed_chain: Option<&[u64]>,
     ) -> Result<CachedPrefix, String> {
         self.find_cached_prefix_with_keys_inner(
             prompt_tokens,
@@ -3046,6 +3111,7 @@ impl PagedKVCacheAdapter {
             skip_lookup,
             max_cache_hit_tokens,
             true,
+            precomputed_chain,
         )
     }
 
@@ -3177,9 +3243,11 @@ impl PagedKVCacheAdapter {
             skip_lookup,
             max_cache_hit_tokens,
             restore_cold,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn find_cached_prefix_with_keys_inner(
         &mut self,
         prompt_tokens: &[u32],
@@ -3188,6 +3256,7 @@ impl PagedKVCacheAdapter {
         skip_lookup: bool,
         max_cache_hit_tokens: Option<u32>,
         restore_cold: bool,
+        precomputed_chain: Option<&[u64]>,
     ) -> Result<CachedPrefix, String> {
         let op = match keys {
             PrefixKeys::Uniform(_) => "find_cached_prefix",
@@ -3251,7 +3320,13 @@ impl PagedKVCacheAdapter {
                 .allocator
                 .lock()
                 .map_err(|e| format!("BlockAllocator mutex poisoned: {e}"))?;
-            guard.find_longest_cache_hit_with_keys(lookup_tokens, self.block_size, keys, cache_salt)
+            guard.find_longest_cache_hit_with_keys_and_hashes(
+                lookup_tokens,
+                self.block_size,
+                keys,
+                cache_salt,
+                precomputed_chain,
+            )
         };
 
         // Extend the hot hit with SSD-persisted blocks (see
@@ -3372,11 +3447,30 @@ impl PagedKVCacheAdapter {
                 backing,
                 |i| keys.get(i),
                 |full_blocks| {
-                    keys.chain_hashes(
-                        &lookup_tokens[..full_blocks * block_size as usize],
-                        block_size,
-                        cache_salt,
-                    )
+                    let cap = match keys {
+                        PrefixKeys::Uniform(_) => full_blocks,
+                        PrefixKeys::PerBlock(per_block) => full_blocks.min(per_block.len()),
+                    };
+                    if let Some(pre) = precomputed_chain
+                        && pre.len() >= cap
+                    {
+                        debug_assert_eq!(
+                            &pre[..cap],
+                            keys.chain_hashes(
+                                &lookup_tokens[..full_blocks * block_size as usize],
+                                block_size,
+                                cache_salt,
+                            )
+                            .as_slice()
+                        );
+                        pre[..cap].to_vec()
+                    } else {
+                        keys.chain_hashes(
+                            &lookup_tokens[..full_blocks * block_size as usize],
+                            block_size,
+                            cache_salt,
+                        )
+                    }
                 },
             );
             cold_restored_blocks = restored.blocks.len();
@@ -3599,6 +3693,7 @@ impl PagedKVCacheAdapter {
             skip_lookup,
             max_cache_hit_tokens,
             true,
+            None,
         )
     }
 
@@ -10037,6 +10132,39 @@ impl PagedKVCacheAdapter {
     /// Whether the prefix cache holds a block under `hash`.
     pub fn prefix_cached(&self, hash: u64) -> bool {
         self.allocator_guard().is_cached(hash)
+    }
+
+    /// Whether every hash in `hashes` is currently held in the prefix cache,
+    /// checked under a single allocator lock acquisition.
+    pub fn all_prefix_cached(&self, hashes: &[u64]) -> bool {
+        self.allocator_guard().all_cached(hashes)
+    }
+
+    /// Number of leading contiguous hashes in `hashes` currently held in the
+    /// prefix cache, checked under a single allocator lock acquisition.
+    pub fn prefix_cached_len(&self, hashes: &[u64]) -> usize {
+        self.allocator_guard().cached_prefix_len(hashes)
+    }
+
+    /// Monotonic epoch bumped whenever any prefix-cache entry or its identity is
+    /// removed, replaced, or moved (normal insertions do not bump it).
+    pub fn prefix_cache_removal_epoch(&self) -> u64 {
+        self.allocator_guard().prefix_cache_removal_epoch()
+    }
+
+    /// Stable pointer identity of the underlying `BlockAllocator` for cache keys.
+    pub(crate) fn allocator_identity(&self) -> usize {
+        Arc::as_ptr(&self.allocator) as usize
+    }
+
+    /// Execute a read-only probe against the underlying `BlockAllocator` under a
+    /// single lock acquisition.
+    pub(crate) fn with_prefix_cache_probe<R>(
+        &self,
+        f: impl FnOnce(&mlx_paged_attn::BlockAllocator) -> R,
+    ) -> R {
+        let guard = self.allocator_guard();
+        f(&guard)
     }
 
     /// The block the prefix cache holds under `hash`.

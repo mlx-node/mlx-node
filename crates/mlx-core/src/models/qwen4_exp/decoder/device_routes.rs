@@ -287,7 +287,8 @@ impl Decoder {
         if windows
             .iter()
             .any(|tokens| !(min_window..=4096).contains(&tokens.len()))
-            || embeddings.is_some()
+            || (embeddings.is_some() && windows.len() > 1)
+            || embeddings.is_some_and(|e| e.dtype().ok() != Some(DType::BFloat16))
             || !self.gguf()
             || !self.weights.embedding_is_bf16()
             || self.verification.is_some()

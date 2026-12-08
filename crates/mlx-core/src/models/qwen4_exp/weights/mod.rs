@@ -1234,6 +1234,18 @@ impl Store {
             .map(|source| source.identity.as_str())
     }
 
+    /// Domain separation tag for vision execution precision so Metal BF16
+    /// patch-embed casting (`QwenVisionEncoder::forward`) invalidates prior
+    /// F32 Metal persisted image prefixes without touching CUDA/CPU or
+    /// pure-text `qwen4-prefix-v5` caches.
+    pub(super) fn vision_execution_tag(metal_bf16: bool) -> &'static [u8] {
+        if metal_bf16 {
+            b"qwen4-vision-metal-bf16-v2"
+        } else {
+            b"qwen4-vision-v1"
+        }
+    }
+
     /// Deterministic identity digest `(hex_sha256, low_u64)` of the attached
     /// vision projector (`visual.*` tensors, source file identity + bounded
     /// content samples, and `vision_config`), or `None` when no vision tensors
@@ -1241,6 +1253,34 @@ impl Store {
     pub(super) fn vision_identity_parts(
         &self,
         raw_vision_config: &serde_json::Value,
+    ) -> Option<(String, u64)> {
+        let metal_bf16 =
+            crate::accelerator::metal_ops_available() && !crate::accelerator::cuda_ops_available();
+        self.vision_identity_parts_with_tag_inner(
+            raw_vision_config,
+            Self::vision_execution_tag(metal_bf16),
+        )
+    }
+
+    /// Test-only helper exposing the vision identity digest for a specific
+    /// execution mode (`metal_bf16 = false` produces the prior `qwen4-vision-v1`
+    /// identity; `metal_bf16 = true` produces `qwen4-vision-metal-bf16-v2`).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn vision_identity_parts_for_execution_mode(
+        &self,
+        raw_vision_config: &serde_json::Value,
+        metal_bf16: bool,
+    ) -> Option<(String, u64)> {
+        self.vision_identity_parts_with_tag_inner(
+            raw_vision_config,
+            Self::vision_execution_tag(metal_bf16),
+        )
+    }
+
+    fn vision_identity_parts_with_tag_inner(
+        &self,
+        raw_vision_config: &serde_json::Value,
+        execution_tag: &[u8],
     ) -> Option<(String, u64)> {
         let mut visual: Vec<(&str, &Tensor)> = self
             .tensors
@@ -1254,7 +1294,7 @@ impl Store {
         visual.sort_unstable_by_key(|(name, _)| *name);
 
         let mut hasher = Sha256::new();
-        hasher.update(b"qwen4-vision-v1");
+        hasher.update(execution_tag);
         if let Ok(cfg_bytes) = serde_json::to_vec(raw_vision_config) {
             hasher.update((cfg_bytes.len() as u64).to_le_bytes());
             hasher.update(&cfg_bytes);

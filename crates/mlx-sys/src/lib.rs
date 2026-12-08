@@ -5586,6 +5586,30 @@ unsafe extern "C" {
         out_plane: *mut *mut mlx_array,
     ) -> bool;
 
+    pub fn mlx_qwen4_block_indexer_k_pool_store_tail(
+        k_rows: *mut mlx_array,
+        tail0: *mut mlx_array,
+        tail1: *mut mlx_array,
+        tail2: *mut mlx_array,
+        tail_len: i32,
+        row_indices: *mut mlx_array,
+        k_norm_w: *mut mlx_array,
+        block_start_pos: *mut mlx_array,
+        cos_tbl: *mut mlx_array,
+        sin_tbl: *mut mlx_array,
+        block_slots: *mut mlx_array,
+        index_plane: *mut mlx_array,
+        num_blocks: i32,
+        ratio: i32,
+        base_pos: i32,
+        rope_dims: i32,
+        rope_theta: f32,
+        eps: f32,
+        weight_offset: f32,
+        out_keys: *mut *mut mlx_array,
+        out_plane: *mut *mut mlx_array,
+    ) -> bool;
+
     // Qwen3.8-Flash-Next (qwen4_exp) CUDA primitives (`mlx_qwen4_moe_cuda.cpp`,
     // `mlx_qwen4_ops_cuda.cpp`). All return null/false on non-CUDA builds.
     pub fn mlx_qwen4_moe_routed_shared_few_cuda(

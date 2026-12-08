@@ -662,13 +662,49 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 pub(crate) fn hash_tokens(tokens: &[u32]) -> u64 {
     let mut hasher = Sha256::new();
     hasher.update((tokens.len() as u64).to_le_bytes());
-    for &t in tokens {
-        hasher.update(t.to_le_bytes());
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `u32` has no padding bytes and on little-endian targets its
+        // in-memory representation is identical to `t.to_le_bytes()`.
+        // `tokens.as_ptr()` is always non-null and valid for
+        // `size_of_val(tokens)` initialized bytes (including empty slices).
+        let bytes = unsafe {
+            std::slice::from_raw_parts(tokens.as_ptr().cast::<u8>(), std::mem::size_of_val(tokens))
+        };
+        hasher.update(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for &t in tokens {
+            hasher.update(t.to_le_bytes());
+        }
     }
     let digest = hasher.finalize();
     let mut out = [0u8; 8];
     out.copy_from_slice(&digest[..8]);
     u64::from_le_bytes(out)
+}
+
+#[derive(Clone, Copy)]
+struct StashedPromptHash {
+    history_ptr: usize,
+    tokens_ptr: usize,
+    tokens_len: usize,
+    cache_salt: u64,
+    first_token: u32,
+    mid_token: u32,
+    last_token: u32,
+    prompt_hash: u64,
+}
+
+thread_local! {
+    /// Single-slot cache of the SHA-256 prompt hash computed while stashing
+    /// `pending_prompts` inside `encode_prompt_with_history`, immediately
+    /// consumed via `.take()` on the same thread by `pin_pending_prompt` or
+    /// `register_and_pin_continuation_prompt` so long prompts are not hashed
+    /// twice.
+    static LAST_STASHED_PROMPT_HASH: std::cell::Cell<Option<StashedPromptHash>> =
+        const { std::cell::Cell::new(None) };
 }
 
 fn starts_with_combining_or_zwj(s: &str) -> bool {
@@ -1701,9 +1737,74 @@ impl Qwen3Tokenizer {
             .history_gen
     }
 
+    /// Clear this thread's stashed prompt hash slot so pooled worker threads
+    /// never retain a dangling `tokens_ptr` across tasks or early exits.
+    pub(crate) fn clear_stashed_prompt_hash() {
+        LAST_STASHED_PROMPT_HASH.with(|slot| slot.set(None));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_stashed_prompt_hash_for_test() -> bool {
+        LAST_STASHED_PROMPT_HASH
+            .with(std::cell::Cell::get)
+            .is_some()
+    }
+
+    fn stash_last_prompt_hash(
+        history: &Arc<Mutex<TurnTokenHistory>>,
+        tokens: &[u32],
+        cache_salt: u64,
+        prompt_hash: u64,
+    ) {
+        if tokens.is_empty() {
+            Self::clear_stashed_prompt_hash();
+            return;
+        }
+        let entry = StashedPromptHash {
+            history_ptr: Arc::as_ptr(history) as usize,
+            tokens_ptr: tokens.as_ptr() as usize,
+            tokens_len: tokens.len(),
+            cache_salt,
+            first_token: tokens[0],
+            mid_token: tokens[tokens.len() / 2],
+            last_token: tokens[tokens.len() - 1],
+            prompt_hash,
+        };
+        LAST_STASHED_PROMPT_HASH.with(|slot| slot.set(Some(entry)));
+    }
+
+    fn take_stashed_prompt_hash(
+        history: &Arc<Mutex<TurnTokenHistory>>,
+        tokens: &[u32],
+        cache_salt: u64,
+    ) -> Option<u64> {
+        let stashed = LAST_STASHED_PROMPT_HASH.with(std::cell::Cell::take)?;
+        if tokens.is_empty() {
+            return None;
+        }
+        if stashed.history_ptr == Arc::as_ptr(history) as usize
+            && stashed.tokens_ptr == tokens.as_ptr() as usize
+            && stashed.tokens_len == tokens.len()
+            && stashed.cache_salt == cache_salt
+            && stashed.first_token == tokens[0]
+            && stashed.mid_token == tokens[tokens.len() / 2]
+            && stashed.last_token == tokens[tokens.len() - 1]
+        {
+            debug_assert_eq!(stashed.prompt_hash, hash_tokens(tokens));
+            Some(stashed.prompt_hash)
+        } else {
+            None
+        }
+    }
     /// Clear all stored multi-turn token histories and pending prompts (called
     /// on explicit `ChatCmd::ResetCaches` / `ResetScope::Command`).
     pub(crate) fn clear_turn_token_history(&self) {
+        let history_ptr = Arc::as_ptr(&self.turn_history) as usize;
+        LAST_STASHED_PROMPT_HASH.with(|slot| {
+            if slot.get().is_some_and(|s| s.history_ptr == history_ptr) {
+                slot.set(None);
+            }
+        });
         self.turn_history
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1801,6 +1902,7 @@ impl Qwen3Tokenizer {
         full_text: &str,
         cache_salt: Option<u64>,
     ) -> Result<(Vec<u32>, Vec<(usize, usize)>)> {
+        Self::clear_stashed_prompt_hash();
         let Some(salt) = cache_salt else {
             let encoding = Self::encode_internal(&self.tokenizer, full_text, Some(false))?;
             return Ok((encoding.get_ids().to_vec(), encoding.get_offsets().to_vec()));
@@ -1975,8 +2077,9 @@ impl Qwen3Tokenizer {
             {
                 let approx_bytes =
                     full_text.len() + spliced.offsets_u32.len() * 8 + spliced.clean_split.len();
+                let prompt_hash = hash_tokens(&spliced.tokens);
                 let pending = PendingRenderedPrompt {
-                    prompt_hash: hash_tokens(&spliced.tokens),
+                    prompt_hash,
                     cache_salt: salt,
                     text_hash: hash_bytes(full_text.as_bytes()),
                     text: full_text.to_string(),
@@ -1991,6 +2094,14 @@ impl Qwen3Tokenizer {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .stash_pending(pending);
+                Self::stash_last_prompt_hash(
+                    &self.turn_history,
+                    &spliced.tokens,
+                    salt,
+                    prompt_hash,
+                );
+            } else {
+                LAST_STASHED_PROMPT_HASH.with(|slot| slot.set(None));
             }
             return Ok((spliced.tokens, spliced.offsets_usize));
         }
@@ -2004,8 +2115,9 @@ impl Qwen3Tokenizer {
             offsets_and_clean_split_from_encode(full_text, &offsets_usize, 0)
         {
             let approx_bytes = full_text.len() + offsets_u32.len() * 8 + clean_split.len();
+            let prompt_hash = hash_tokens(&tokens);
             let pending = PendingRenderedPrompt {
-                prompt_hash: hash_tokens(&tokens),
+                prompt_hash,
                 cache_salt: salt,
                 text_hash: hash_bytes(full_text.as_bytes()),
                 text: full_text.to_string(),
@@ -2020,6 +2132,9 @@ impl Qwen3Tokenizer {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .stash_pending(pending);
+            Self::stash_last_prompt_hash(&self.turn_history, &tokens, salt, prompt_hash);
+        } else {
+            LAST_STASHED_PROMPT_HASH.with(|slot| slot.set(None));
         }
 
         Ok((tokens, offsets_usize))
@@ -2034,9 +2149,12 @@ impl Qwen3Tokenizer {
         logical_prompt_tokens: &[u32],
     ) -> Option<PendingPromptPin> {
         if logical_prompt_tokens.is_empty() {
+            Self::clear_stashed_prompt_hash();
             return None;
         }
-        let prompt_hash = hash_tokens(logical_prompt_tokens);
+        let prompt_hash =
+            Self::take_stashed_prompt_hash(&self.turn_history, logical_prompt_tokens, cache_salt)
+                .unwrap_or_else(|| hash_tokens(logical_prompt_tokens));
         let key = self
             .turn_history
             .lock()
@@ -2143,10 +2261,13 @@ impl Qwen3Tokenizer {
         // `pending_prompts` once so it never lingers in the transient stash
         // (even on budget refusal) and so its raw Unicode spelling is preserved.
         let own_full_pending = if !full_tokens.is_empty() {
+            let full_hash =
+                Self::take_stashed_prompt_hash(&self.turn_history, full_tokens, cache_salt)
+                    .unwrap_or_else(|| hash_tokens(full_tokens));
             self.turn_history
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .pop_pending(hash_tokens(full_tokens), cache_salt, full_tokens.len())
+                .pop_pending(full_hash, cache_salt, full_tokens.len())
         } else {
             None
         };
@@ -5560,5 +5681,73 @@ mod tests {
             "incumbent's merged id_buke must not win over the longer seed"
         );
         assert_eq!(tok.decode_sync(&warm, false).unwrap(), query);
+    }
+
+    #[test]
+    fn contiguous_sha256_hash_tokens_and_stashed_prompt_hash_roundtrip() {
+        let reference_hash = |tokens: &[u32]| -> u64 {
+            let mut hasher = Sha256::new();
+            hasher.update((tokens.len() as u64).to_le_bytes());
+            for &t in tokens {
+                hasher.update(t.to_le_bytes());
+            }
+            let digest = hasher.finalize();
+            let mut out = [0u8; 8];
+            out.copy_from_slice(&digest[..8]);
+            u64::from_le_bytes(out)
+        };
+
+        for len in [0usize, 1, 2, 7, 64, 1025] {
+            let tokens: Vec<u32> = (0..len as u32)
+                .map(|i| i.wrapping_mul(2654435761) ^ 0xA5A5_5A5A)
+                .collect();
+            assert_eq!(
+                hash_tokens(&tokens),
+                reference_hash(&tokens),
+                "contiguous hash_tokens must match per-element reference for len={len}"
+            );
+        }
+
+        let tok = build_drift_bpe_tokenizer(SIMPLE_CHATML_TEMPLATE, &[("不", "可")]);
+        let salt = crate::engine::params::cache_salt(Some("stash-hash-test"));
+        let (tokens, _) = tok
+            .encode_prompt_with_history("<|im_start|>user\nhello<|im_end|>", Some(salt))
+            .unwrap();
+        assert!(
+            LAST_STASHED_PROMPT_HASH
+                .with(std::cell::Cell::get)
+                .is_some_and(|s| s.tokens_ptr == tokens.as_ptr() as usize
+                    && s.tokens_len == tokens.len()
+                    && s.cache_salt == salt
+                    && s.prompt_hash == hash_tokens(&tokens)),
+            "encode_prompt_with_history must stash prompt hash for the returned Vec"
+        );
+
+        let pin = tok
+            .pin_pending_prompt(salt, &tokens)
+            .expect("pin must succeed using stashed hash");
+        assert!(
+            LAST_STASHED_PROMPT_HASH
+                .with(std::cell::Cell::get)
+                .is_none(),
+            "pin_pending_prompt must consume LAST_STASHED_PROMPT_HASH via .take()"
+        );
+        drop(pin);
+
+        // Encoding again then clearing history drops the stashed slot.
+        let (_tokens2, _) = tok
+            .encode_prompt_with_history("<|im_start|>user\nworld<|im_end|>", Some(salt))
+            .unwrap();
+        assert!(
+            LAST_STASHED_PROMPT_HASH
+                .with(std::cell::Cell::get)
+                .is_some()
+        );
+        tok.clear_turn_token_history();
+        assert!(
+            LAST_STASHED_PROMPT_HASH
+                .with(std::cell::Cell::get)
+                .is_none()
+        );
     }
 }

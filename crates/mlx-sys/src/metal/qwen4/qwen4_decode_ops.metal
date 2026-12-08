@@ -1002,6 +1002,50 @@ inline void q4_moe_router_proj_nr(
   }
 }
 
+// Versioned M=1..=16 router projection (`qwen4_moe_router_proj_f32_m16`):
+// halves gate_w/shared_w DRAM reads for M = 9..=16 with identical `k8 += 64u`
+// accumulation order (0-ULP bit-exact with `qwen4_moe_router_proj_f32`).
+[[kernel, max_total_threads_per_threadgroup(128)]] void qwen4_moe_router_proj_f32_m16(
+    const device bfloat* x [[buffer(0)]],
+    const device bfloat* gate_w [[buffer(1)]],
+    const device bfloat* shared_w [[buffer(2)]],
+    device float* logits [[buffer(3)]],
+    device bfloat* shared_out [[buffer(4)]],
+    constant Qwen4FusedRouterParams& p [[buffer(5)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint2 tg_size [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  const uint sg_per_tg = tg_size.x >> 5u;
+  const uint col = group.x * sg_per_tg + sg;
+  const uint r0 = group.y * 16u;
+  if (col > p.E || r0 >= p.M) {
+    return;
+  }
+  const bool is_shared = (col == p.E);
+  const device uint4* w_u4 = reinterpret_cast<const device uint4*>(
+      is_shared ? shared_w : (gate_w + ulong(col) * ulong(p.K)));
+  const uint nr = min(16u, p.M - r0);
+  switch (nr) {
+    case 16u: q4_moe_router_proj_nr<16u>(x, w_u4, logits, shared_out, col, r0, p.K, p.E, is_shared, lane); break;
+    case 15u: q4_moe_router_proj_nr<15u>(x, w_u4, logits, shared_out, col, r0, p.K, p.E, is_shared, lane); break;
+    case 14u: q4_moe_router_proj_nr<14u>(x, w_u4, logits, shared_out, col, r0, p.K, p.E, is_shared, lane); break;
+    case 13u: q4_moe_router_proj_nr<13u>(x, w_u4, logits, shared_out, col, r0, p.K, p.E, is_shared, lane); break;
+    case 12u: q4_moe_router_proj_nr<12u>(x, w_u4, logits, shared_out, col, r0, p.K, p.E, is_shared, lane); break;
+    case 11u: q4_moe_router_proj_nr<11u>(x, w_u4, logits, shared_out, col, r0, p.K, p.E, is_shared, lane); break;
+    case 10u: q4_moe_router_proj_nr<10u>(x, w_u4, logits, shared_out, col, r0, p.K, p.E, is_shared, lane); break;
+    case 9u:  q4_moe_router_proj_nr<9u>(x, w_u4, logits, shared_out, col, r0, p.K, p.E, is_shared, lane); break;
+    case 8u:  q4_moe_router_proj_nr<8u>(x, w_u4, logits, shared_out, col, r0, p.K, p.E, is_shared, lane); break;
+    case 7u:  q4_moe_router_proj_nr<7u>(x, w_u4, logits, shared_out, col, r0, p.K, p.E, is_shared, lane); break;
+    case 6u:  q4_moe_router_proj_nr<6u>(x, w_u4, logits, shared_out, col, r0, p.K, p.E, is_shared, lane); break;
+    case 5u:  q4_moe_router_proj_nr<5u>(x, w_u4, logits, shared_out, col, r0, p.K, p.E, is_shared, lane); break;
+    case 4u:  q4_moe_router_proj_nr<4u>(x, w_u4, logits, shared_out, col, r0, p.K, p.E, is_shared, lane); break;
+    case 3u:  q4_moe_router_proj_nr<3u>(x, w_u4, logits, shared_out, col, r0, p.K, p.E, is_shared, lane); break;
+    case 2u:  q4_moe_router_proj_nr<2u>(x, w_u4, logits, shared_out, col, r0, p.K, p.E, is_shared, lane); break;
+    default:  q4_moe_router_proj_nr<1u>(x, w_u4, logits, shared_out, col, r0, p.K, p.E, is_shared, lane); break;
+  }
+}
+
 // Dispatch 2: Single-SG (32-thread) register-resident probability-first E={256,512}
 // top-k selection with ZERO threadgroup barriers and ZERO threadgroup memory!
 // Grid: (M, 1, 1), TG: (32, 1, 1) -> each lane loads E/128 float4 vectors coalesced.

@@ -1,0 +1,4321 @@
+//! Adversarial parity & regression tests for the Qwen4 long-context & Metal
+//! speculative optimization wave:
+//!
+//! 1. `paged_indexer` 2-stage parallel Top-K (`select_radix11_{part,merge}`) +
+//!    `score_nax_m16` + 393K TG SRAM dead-union scatter alias parity (`nb = 20K`,
+//!    `50K`, ragged dense/medium/long rows, ReLU-zero ties + NaNs, both
+//!    `emit_scores = false` and `true`).
+//! 2. `qwen4_moe_router_proj_f32_m16` parity across `M = 1, 7, 8, 9, 12, 16, 17`
+//!    crossing both `8 -> 9` and `16 -> 17` boundaries (vs `M = 1` bit-exact and
+//!    CPU FP32 matmul reference).
+//! 3. `qwen4_moe_plan_m16_split` (`MLX_QWEN4_MOE_SPLIT=1` vs `0`) parity across
+//!    `M = 4, 6, 8, 12, 16, 17, 19`, covering `n_light == 0`, `routed_heavy == 0`,
+//!    mixed hot+cold tiles, `M = 17..19` 2nd shared tile (`live = 1, 3`),
+//!    sentinel `E`, and both `RowMajor` and `Tiled64` K-quant banks.
+//! 4. `block_indexer_k_pool_store_tail` 0-ULP bit-exact parity across
+//!    `tail_len = 0, 1, 2, 3` with both `row_indices = Some(...)` (branched tree
+//!    verify/commit) and `row_indices = None` (contiguous commit), plus
+//!    `tail_len = 4` rejection.
+//! 5. Post-image single-pass `allow_tiled` (`4096` vs `128` at `row = 180_000`),
+//!    single-cut 3-image plan + warm-vs-cold parity, `DirectIdentity` BF16
+//!    embeddings (admits BF16 single-window, declines F32), and `paged::create`
+//!    geometric KV pool growth + tight-probe step-down.
+//! 6. `DraftStepper` Metal Solo Verify Tree on fresh-image turns
+//!    (`rope_delta != 0`, `positions.is_empty()` for both greedy and sampled),
+//!    `<4`-token post-image transition with lazy SAM `lookup_index` sync, and
+//!    clean rollback when dropping an uncommitted `Verified::TreeMetal`.
+
+use super::single_pass_ckpt_tests::{
+    OPEN, argmax, build_metal_single_pass_fixture, build_metal_single_pass_mm_fixture,
+    encode_solid_png, f32s, finish_turn, greedy_steps, open_direct_metal_inner,
+    open_direct_metal_mm_inner, prompt_tokens, rel_l2, run_media_prefill,
+};
+use super::support::{TempDir, compact_35b_config};
+use mlx_core::array::{DType, MxArray};
+use mlx_core::engine::backend::{
+    ChatBackend, DsparkStepper, PagedBackend, TurnOutput, WholeTurnArgs,
+};
+use mlx_core::engine::dspark_turn::accept_dspark_proposal;
+use mlx_core::engine::hybrid_scheduler::HybridSchedulerBackend;
+use mlx_core::engine::memory_plan::{ContextBounds, LanePlan, MemoryPlan, PoolPlan};
+use mlx_core::engine::params::extract_chat_params;
+use mlx_core::engine::plan::{
+    DecoderPlan, MediaCapabilities, MediaInputs, SpeculativeKind, TurnPlan,
+};
+use mlx_core::engine::session::session_start;
+use mlx_core::engine::types::ChatConfig;
+use mlx_core::kernels::qwen4::metal as km;
+use mlx_core::models::qwen3_5::config::Qwen3_5Config;
+use mlx_core::models::qwen3_5::dflash2::{
+    DFLASH2_DRAFT_PROPOSALS, DFlash2Model, tiny_dflash2_model_with_block,
+};
+use mlx_core::models::qwen3_5::dflash2_decode::runway_pool_extent_blocks;
+use mlx_core::models::qwen4_exp::config::Config;
+use mlx_core::models::qwen4_exp::decoder::batch::prefill_moe_fused_enabled;
+use mlx_core::models::qwen4_exp::load_plan::{SsdKvPlan, attach_auxiliary, full_attention_layers};
+use mlx_core::models::qwen4_exp::ssd_kv::{
+    SSD_KV_INDEX_PAGE_BYTES, SSD_KV_INDEX_ROWS_PER_PAGE, SSD_KV_PAGE_TOKENS, SSD_KV_RECORD_BYTES,
+};
+use mlx_core::models::qwen4_exp::weights::{Store, Weight};
+use mlx_core::models::qwen4_exp::{
+    Inner, decoder, gguf, memory, paged, prefix_disk, prefix_state, tf32_enabled,
+};
+use mlx_core::tokenizer::{ChatMessage, Qwen3Tokenizer};
+use mlx_core::transformer::KvFormat;
+use mlx_core::utils::gguf::{GgufMetaValue, GgufTensorType};
+use mlx_core::utils::gguf_test_fixtures::build_minimal_gguf;
+use mlx_core::vision::qwen::prompt::IMAGE_TOKEN_ID;
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+
+fn metal_ready() -> bool {
+    mlx_core::accelerator::host_has_metal()
+        && mlx_core::engine::persistence::compiled_forward_backend_available()
+}
+
+/// Paravirtualized macOS CI GPUs lack `Apple7` family support required by
+/// `dflash2_rows_tree_select`, so `supports_sampled_tree_verify()` mirrors
+/// `mlx_dflash2_sampled_tree_supported()` rather than always returning `true`.
+fn sampled_tree_hw_supported() -> bool {
+    unsafe { mlx_sys::mlx_dflash2_sampled_tree_supported() }
+}
+
+struct SplitMix(u64);
+
+impl SplitMix {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn next_u32(&mut self) -> u32 {
+        (self.next_u64() >> 32) as u32
+    }
+
+    fn f32(&mut self, scale: f32) -> f32 {
+        let u = ((self.next_u64() >> 40) as f32) * (1.0 / ((1u32 << 24) as f32));
+        (u * 2.0 - 1.0) * scale
+    }
+}
+
+fn assert_bits_eq(label: &str, got: &[f32], want: &[f32]) {
+    assert_eq!(got.len(), want.len(), "{label}: length mismatch");
+    for (idx, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+        assert_eq!(
+            g.to_bits(),
+            w.to_bits(),
+            "{label}: bit mismatch at {idx}: got={g} (0x{:08x}) want={w} (0x{:08x})",
+            g.to_bits(),
+            w.to_bits()
+        );
+    }
+}
+
+// ============================================================================
+// Area 1: `paged_indexer` 2-stage parallel Top-K (`select_radix11_{part,merge}`),
+// `score_nax_m16`, and 393K TG SRAM dead-union scatter alias parity
+// ============================================================================
+
+#[inline]
+fn indexer_score_key(v: f32) -> u32 {
+    if v > 0.0 { v.to_bits() } else { 0 }
+}
+
+fn cpu_indexer_row_ref(
+    q_row: &[f32],
+    plane_f32: &[f32],
+    bt_vals: &[i32],
+    rows_per_page: usize,
+    heads: usize,
+    dim: usize,
+    scale: f32,
+    nb: usize,
+    topk: usize,
+) -> (Vec<i32>, Vec<f32>, Vec<bool>) {
+    let mut scores = Vec::with_capacity(nb);
+    let mut is_nan = Vec::with_capacity(nb);
+    for blk in 0..nb {
+        let phys = bt_vals[blk / rows_per_page] as usize;
+        let slot = blk % rows_per_page;
+        let k_off = (phys * rows_per_page + slot) * dim;
+        let k = &plane_f32[k_off..k_off + dim];
+        let mut s = 0.0f32;
+        let mut saw_nan = false;
+        for h in 0..heads {
+            let q = &q_row[h * dim..(h + 1) * dim];
+            let mut dot = 0.0f32;
+            for (&qv, &kv) in q.iter().zip(k) {
+                dot += qv * kv;
+            }
+            if dot.is_nan() {
+                saw_nan = true;
+            } else if dot > 0.0 {
+                s += dot;
+            }
+        }
+        scores.push(if saw_nan { f32::NAN } else { s * scale });
+        is_nan.push(saw_nan);
+    }
+
+    if nb <= topk {
+        let mut ids = Vec::with_capacity(topk);
+        let mut out_sc = Vec::with_capacity(topk);
+        let mut out_nan = Vec::with_capacity(topk);
+        for b in 0..topk {
+            if b < nb {
+                ids.push(b as i32);
+                out_sc.push(scores[b]);
+                out_nan.push(is_nan[b]);
+            } else {
+                ids.push(-1);
+                out_sc.push(-1.0f32);
+                out_nan.push(false);
+            }
+        }
+        return (ids, out_sc, out_nan);
+    }
+
+    let mut order: Vec<usize> = (0..nb).collect();
+    order.sort_unstable_by(|&a, &b| {
+        indexer_score_key(scores[b])
+            .cmp(&indexer_score_key(scores[a]))
+            .then_with(|| a.cmp(&b))
+    });
+    order.truncate(topk);
+    order.sort_unstable();
+    let ids: Vec<i32> = order.iter().map(|&b| b as i32).collect();
+    let out_sc: Vec<f32> = order.iter().map(|&b| scores[b]).collect();
+    let out_nan: Vec<bool> = order.iter().map(|&b| is_nan[b]).collect();
+    (ids, out_sc, out_nan)
+}
+
+#[test]
+fn paged_indexer_two_stage_nax_m16_and_393k_scatter_alias_bit_exact() {
+    if !metal_ready() {
+        return;
+    }
+
+    let heads = 4usize;
+    let dim = 128usize;
+    let topk = 512usize;
+    let rows_per_page = 8usize;
+    let scale = 1.0f32 / (dim as f32).sqrt();
+
+    // 6,250 pages * 8 blocks/page = 50,000 blocks (200K tokens).
+    // Small integer entries keep 128-dim dot products exact in FP32 across NAX,
+    // SIMD, and CPU (`<= 1152 << 2^24`), enabling 100% bit-exact score parity.
+    let num_pages = 6_250usize;
+    let total_blocks = num_pages * rows_per_page;
+    let mut rng = SplitMix(0xA110_5000_2026_0001);
+    let mut plane_vals = vec![0.0f32; total_blocks * dim];
+    for b in 0..total_blocks {
+        let base = b * dim;
+        if b.is_multiple_of(3) {
+            // Deliberate negative block so all-positive Q hits ReLU-zero ties.
+            plane_vals[base..base + dim].fill(-1.0f32);
+        } else if b % 97 == 5 {
+            // Sparse high-score tier with exact ties across the full 50K span.
+            plane_vals[base..base + dim].fill(3.0f32);
+        } else {
+            for slot in &mut plane_vals[base..base + dim] {
+                *slot = ((rng.next_u32() % 5) as i32 - 2) as f32;
+            }
+        }
+    }
+
+    // Coprime page permutation: gcd(173, 6250) == 1 (6250 = 2 * 5^5, 173 prime).
+    let bt_vals: Vec<i32> = (0..num_pages)
+        .map(|p| ((p * 173 + 29) % num_pages) as i32)
+        .collect();
+    let bt = MxArray::from_int32(&bt_vals, &[1, num_pages as i64]).unwrap();
+
+    // Inject NaN into specific logical blocks (3, 777, 15_000, 49_999) via
+    // their mapped physical slots so NaN handling is tested in dense, medium,
+    // 20K, and 50K regimes without tainting finite blocks.
+    let nan_logical_blocks = [3usize, 777, 15_000, 49_999];
+    let mut plane_with_nan_vals = plane_vals.clone();
+    for &blk in &nan_logical_blocks {
+        let phys = bt_vals[blk / rows_per_page] as usize;
+        let slot = blk % rows_per_page;
+        let off = (phys * rows_per_page + slot) * dim;
+        plane_with_nan_vals[off] = f32::NAN;
+    }
+
+    let plane_clean = MxArray::from_float32(
+        &plane_vals,
+        &[num_pages as i64, rows_per_page as i64, dim as i64],
+    )
+    .unwrap()
+    .astype(DType::BFloat16)
+    .unwrap();
+    let plane_clean_f32 = plane_clean.to_float32().unwrap().to_vec();
+
+    let plane_nan = MxArray::from_float32(
+        &plane_with_nan_vals,
+        &[num_pages as i64, rows_per_page as i64, dim as i64],
+    )
+    .unwrap()
+    .astype(DType::BFloat16)
+    .unwrap();
+    let plane_nan_f32 = plane_nan.to_float32().unwrap().to_vec();
+
+    // Helper to build a patterned integer Q matrix for `rows` queries:
+    // - row 0: all +1 (many exact 3.0 high ties + ReLU-zero ties)
+    // - row 1: all 0 (100% all-zero tie row — proves Stage 2 `-1` padding never
+    //   beats valid `0.0f` blocks and earliest IDs `0..512` win!)
+    // - row 2: all -1 (flips the -1 blocks into positive ties, +3 into ReLU-zero)
+    // - remaining rows: random small integers in {-2..=2}
+    let build_q = |rows: usize, seed: u64| -> (MxArray, Vec<f32>) {
+        let mut qr = SplitMix(seed);
+        let mut q_vals = vec![0.0f32; rows * heads * dim];
+        for r in 0..rows {
+            let slice = &mut q_vals[r * heads * dim..(r + 1) * heads * dim];
+            match r % 4 {
+                0 => slice.fill(1.0f32),
+                1 => slice.fill(0.0f32),
+                2 => slice.fill(-1.0f32),
+                _ => {
+                    for v in slice.iter_mut() {
+                        *v = ((qr.next_u32() % 5) as i32 - 2) as f32;
+                    }
+                }
+            }
+        }
+        let arr = MxArray::from_float32(&q_vals, &[rows as i64, heads as i64, dim as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let host = arr.to_float32().unwrap().to_vec();
+        (arr, host)
+    };
+
+    let check_case = |label: &str,
+                      plane: &MxArray,
+                      plane_f32: &[f32],
+                      nb_per_row: &[i32],
+                      max_blocks: usize,
+                      seed: u64| {
+        let rows = nb_per_row.len();
+        let (iq, iq_f32) = build_q(rows, seed);
+        let r2l = MxArray::zeros(&[rows as i64], Some(DType::Int32)).unwrap();
+        let nb_arr = MxArray::from_int32(nb_per_row, &[rows as i64]).unwrap();
+
+        let sel_plain = km::paged_indexer_select(&iq, plane, &bt, &r2l, &nb_arr, topk, max_blocks)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{label}: paged_indexer_select returned None"));
+        let (sel_ws, scores_ws) =
+            km::paged_indexer_select_with_scores(&iq, plane, &bt, &r2l, &nb_arr, topk, max_blocks)
+                .unwrap()
+                .unwrap_or_else(|| {
+                    panic!("{label}: paged_indexer_select_with_scores returned None")
+                });
+
+        let plain_ids = sel_plain.to_int32().unwrap().to_vec();
+        let ws_ids = sel_ws.to_int32().unwrap().to_vec();
+        let ws_scores = scores_ws.to_float32().unwrap().to_vec();
+
+        // `emit_scores = false` and `emit_scores = true` must select identical IDs.
+        assert_eq!(
+            plain_ids, ws_ids,
+            "{label}: emit_scores=false vs true ID mismatch"
+        );
+
+        for (r, &nb_i32) in nb_per_row.iter().enumerate() {
+            let nb = nb_i32 as usize;
+            let q_row = &iq_f32[r * heads * dim..(r + 1) * heads * dim];
+            let (ref_ids, ref_scores, ref_nan) = cpu_indexer_row_ref(
+                q_row,
+                plane_f32,
+                &bt_vals,
+                rows_per_page,
+                heads,
+                dim,
+                scale,
+                nb,
+                topk,
+            );
+            let got_ids = &ws_ids[r * topk..(r + 1) * topk];
+            let got_scores = &ws_scores[r * topk..(r + 1) * topk];
+            assert_eq!(
+                got_ids,
+                ref_ids.as_slice(),
+                "{label}: row {r} (nb={nb}) selected IDs mismatch vs CPU reference"
+            );
+            for k in 0..topk {
+                if ref_nan[k] {
+                    assert_eq!(
+                        indexer_score_key(got_scores[k]),
+                        0,
+                        "{label}: row {r} k={k} NaN block score must map to key 0 (got {})",
+                        got_scores[k]
+                    );
+                } else {
+                    assert_eq!(
+                        got_scores[k].to_bits(),
+                        ref_scores[k].to_bits(),
+                        "{label}: row {r} (nb={nb}) k={k} blk={} score mismatch: got={} (0x{:08x}) want={} (0x{:08x})",
+                        got_ids[k],
+                        got_scores[k],
+                        got_scores[k].to_bits(),
+                        ref_scores[k],
+                        ref_scores[k].to_bits()
+                    );
+                }
+            }
+        }
+    };
+
+    // Case A: V = 12 (`> 8` -> `score_nax_m16`), max_blocks = 20_000 (80K ctx ->
+    // 2-stage parallel Top-K `num_parts = 4`), ragged dense + medium (`nb = 1500`
+    // has `chunk = 375 < 512`, padding every partition with `(-1, -1.0f)`!) + long
+    // ReLU-zero tie rows, both clean and with NaN blocks.
+    let ragged_20k = [
+        0, 128, 512, 1_500, 2_048, 8_192, 20_000, 20_000, 20_000, 20_000, 1_500, 20_000,
+    ];
+    check_case(
+        "v12_20k_ragged_clean",
+        &plane_clean,
+        &plane_clean_f32,
+        &ragged_20k,
+        20_000,
+        0x101,
+    );
+    check_case(
+        "v12_20k_ragged_nan",
+        &plane_nan,
+        &plane_nan_f32,
+        &ragged_20k,
+        20_000,
+        0x102,
+    );
+
+    // Case B: V = 12, max_blocks = 50_000 (200K ctx -> `score_nax_m16` + 2-stage
+    // `num_parts = 7`), ragged dense + medium (`nb = 2048` -> `chunk = 293 < 512`!)
+    // + 20K + 50K rows with ReLU-zero ties and NaNs.
+    let ragged_50k = [
+        128, 2_048, 20_000, 50_000, 50_000, 50_000, 50_000, 512, 2_048, 50_000, 0, 50_000,
+    ];
+    check_case(
+        "v12_50k_ragged_clean",
+        &plane_clean,
+        &plane_clean_f32,
+        &ragged_50k,
+        50_000,
+        0x201,
+    );
+    check_case(
+        "v12_50k_ragged_nan",
+        &plane_nan,
+        &plane_nan_f32,
+        &ragged_50k,
+        50_000,
+        0x202,
+    );
+
+    // Case C: V = 4, max_blocks = 50_000 -> hits max `num_parts = 16` (`8192`
+    // candidates merged in Stage 2).
+    check_case(
+        "v4_50k_num_parts_16",
+        &plane_clean,
+        &plane_clean_f32,
+        &[50_000, 50_000, 2_048, 50_000],
+        50_000,
+        0x301,
+    );
+
+    // Case D: V = 33 (`> 32` bypasses 2-stage and hits 1-stage `select_radix11`
+    // with 393K TG SRAM dead-union scatter alias `cache_pass1 = false,
+    // cache_scatter = true` AND multi-chunk `score_nax_m16` `16 + 16 + 1`!).
+    let mut ragged_33 = [20_000i32; 33];
+    ragged_33[0] = 128;
+    ragged_33[1] = 20_000; // all-zero ReLU-tie row at 20K through 1-stage scatter alias
+    ragged_33[2] = 2_048;
+    ragged_33[16] = 20_000; // chunk-1 boundary row
+    ragged_33[32] = 20_000; // tail chunk row (`rows_left = 1`)
+    check_case(
+        "v33_20k_393k_scatter_alias",
+        &plane_clean,
+        &plane_clean_f32,
+        &ragged_33,
+        20_000,
+        0x401,
+    );
+}
+
+// ============================================================================
+// Area 2: `qwen4_moe_router_proj_f32_m16` parity across `M = 1..=17`
+// ============================================================================
+
+/// Exact CPU reference matching `qwen4_moe_router_proj_f32[_m16]` +
+/// `qwen4_moe_route_select_impl`: FP32 matmul -> BF16 logit cast -> FP32
+/// softmax -> BF16 prob rounding -> `(bf16_prob desc, e desc)` top-k placed in
+/// ascending order (`slot = top_k - 1 - i`) -> sequential BF16 normalization.
+fn cpu_router_ref(
+    x_f32: &[f32],
+    gate_w_f32: &[f32],
+    shared_w_f32: &[f32],
+    m: usize,
+    e: usize,
+    k: usize,
+    top_k: usize,
+) -> (Vec<u32>, Vec<f32>, Vec<f32>) {
+    let mut out_ids = Vec::with_capacity(m * top_k);
+    let mut out_scores = Vec::with_capacity(m * top_k);
+    let mut out_shared = Vec::with_capacity(m);
+
+    for r in 0..m {
+        let xr = &x_f32[r * k..(r + 1) * k];
+        let mut shared_acc = 0.0f32;
+        for (&xv, &sv) in xr.iter().zip(shared_w_f32) {
+            shared_acc += xv * sv;
+        }
+        out_shared.push(shared_acc);
+
+        let mut logits = Vec::with_capacity(e);
+        let mut max_v = f32::NEG_INFINITY;
+        for exp in 0..e {
+            let wr = &gate_w_f32[exp * k..(exp + 1) * k];
+            let mut acc = 0.0f32;
+            for (&xv, &wv) in xr.iter().zip(wr) {
+                acc += xv * wv;
+            }
+            let v = half::bf16::from_f32(acc).to_f32();
+            max_v = max_v.max(v);
+            logits.push(v);
+        }
+
+        let mut exps = Vec::with_capacity(e);
+        let mut denom = 0.0f32;
+        for &v in &logits {
+            let ev = (v - max_v).exp();
+            denom += ev;
+            exps.push(ev);
+        }
+        let inv = 1.0f32 / denom;
+        let mut keys: Vec<(u16, usize)> = exps
+            .iter()
+            .enumerate()
+            .map(|(exp, &ev)| (half::bf16::from_f32(ev * inv).to_bits() & 0x7FFF, exp))
+            .collect();
+        keys.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let top = &keys[..top_k];
+
+        // Ascending slot order: `slot = top_k - 1 - i`.
+        let mut ids_row = vec![0u32; top_k];
+        let mut sel_bf16 = vec![half::bf16::from_f32(0.0); top_k];
+        for (i, &(bits, exp)) in top.iter().enumerate() {
+            let slot = top_k - 1 - i;
+            ids_row[slot] = exp as u32;
+            sel_bf16[slot] = half::bf16::from_bits(bits);
+        }
+        let mut norm = half::bf16::from_f32(0.0);
+        for &p in &sel_bf16 {
+            norm = half::bf16::from_f32(p.to_f32() + norm.to_f32());
+        }
+        out_ids.extend_from_slice(&ids_row);
+        for &p in &sel_bf16 {
+            let sc = half::bf16::from_f32(p.to_f32() / norm.to_f32()).to_f32();
+            out_scores.push(sc);
+        }
+    }
+    (out_ids, out_scores, out_shared)
+}
+
+#[test]
+fn moe_router_proj_f32_m16_parity_across_m_boundaries() {
+    if !metal_ready() {
+        return;
+    }
+
+    let check_config = |label: &str,
+                        e: usize,
+                        h: usize,
+                        top_k: usize,
+                        ms: &[usize],
+                        exact_int: bool| {
+        let max_m = *ms.iter().max().unwrap();
+        let mut rng = SplitMix(0xB200_0000 ^ (e as u64) ^ ((h as u64) << 16) ^ (exact_int as u64));
+
+        // Build BF16 `x [1, max_m, h]`, `gate_w [e, h]`, `shared_w [1, h]`.
+        let mut x_vals = Vec::with_capacity(max_m * h);
+        for _ in 0..max_m {
+            for c in 0..h {
+                if exact_int {
+                    if c == 0 {
+                        x_vals.push(1.0);
+                    } else {
+                        x_vals.push(((rng.next_u32() % 3) as i32 - 1) as f32 * 0.25);
+                    }
+                } else {
+                    x_vals.push(rng.f32(0.35));
+                }
+            }
+        }
+        let mut gw_vals = Vec::with_capacity(e * h);
+        for exp in 0..e {
+            for c in 0..h {
+                let v = if exact_int {
+                    if c == 0 {
+                        if exp < top_k {
+                            2.0 + 0.5 * (exp as f32)
+                        } else {
+                            -2.0
+                        }
+                    } else if c < 16 {
+                        ((rng.next_u32() % 3) as i32 - 1) as f32 * 0.25
+                    } else {
+                        0.0
+                    }
+                } else {
+                    rng.f32(0.15)
+                };
+                gw_vals.push(v);
+            }
+        }
+        let sw_vals: Vec<f32> = (0..h)
+            .map(|c| {
+                if exact_int {
+                    if c < 16 { 0.5 } else { 0.0 }
+                } else {
+                    rng.f32(0.2)
+                }
+            })
+            .collect();
+
+        let x_all = MxArray::from_float32(&x_vals, &[1, max_m as i64, h as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let gw = MxArray::from_float32(&gw_vals, &[e as i64, h as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let sw = MxArray::from_float32(&sw_vals, &[1, h as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+
+        let x_all_f32 = x_all.to_float32().unwrap().to_vec();
+        let gw_f32 = gw.to_float32().unwrap().to_vec();
+        let sw_f32 = sw.to_float32().unwrap().to_vec();
+
+        // 1. Per-row M = 1 baseline (`qwen4_moe_router_proj_f32`): m16 MUST be
+        //    0-ULP bit-exact with M = 1 across every single row.
+        let mut m1_ids = Vec::with_capacity(max_m * top_k);
+        let mut m1_scores = Vec::with_capacity(max_m * top_k);
+        let mut m1_shared = Vec::with_capacity(max_m);
+        for r in 0..max_m {
+            let xr = x_all.slice_axis(1, r as i64, (r + 1) as i64).unwrap();
+            let (ids, sc, sg) = km::fused_router(&xr, &gw, &sw, top_k)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{label}: fused_router M=1 declined"));
+            m1_ids.extend_from_slice(&ids.to_uint32().unwrap());
+            m1_scores.extend_from_slice(&sc.to_float32().unwrap());
+            m1_shared.extend_from_slice(&sg.to_float32().unwrap());
+        }
+
+        // 2. CPU FP32 matmul reference for all `max_m` rows.
+        let (ref_ids, ref_scores, ref_shared_f32) =
+            cpu_router_ref(&x_all_f32, &gw_f32, &sw_f32, max_m, e, h, top_k);
+
+        for &m in ms {
+            let xm = x_all.slice_axis(1, 0, m as i64).unwrap();
+            let (ids, sc, sg) = km::fused_router(&xm, &gw, &sw, top_k)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{label}: fused_router M={m} declined"));
+            assert_eq!(*ids.shape().unwrap(), [1, m as i64, top_k as i64]);
+            assert_eq!(*sc.shape().unwrap(), [1, m as i64, top_k as i64]);
+            assert_eq!(*sg.shape().unwrap(), [1, m as i64, 1]);
+
+            let got_ids = ids.to_uint32().unwrap().to_vec();
+            let got_scores = sc.to_float32().unwrap().to_vec();
+            let got_shared = sg.to_float32().unwrap().to_vec();
+
+            // 0-ULP bit-exact vs M = 1 across M = 1, 7, 8, 9, 12, 16, 17!
+            assert_eq!(
+                got_ids,
+                m1_ids[..m * top_k],
+                "{label} M={m}: ids diverged from M=1 baseline"
+            );
+            assert_bits_eq(
+                &format!("{label} M={m}: scores vs M=1"),
+                &got_scores,
+                &m1_scores[..m * top_k],
+            );
+            assert_bits_eq(
+                &format!("{label} M={m}: shared_gate vs M=1"),
+                &got_shared,
+                &m1_shared[..m],
+            );
+
+            // Parity against CPU FP32 matmul reference.
+            for r in 0..m {
+                let got_sg = got_shared[r];
+                let ref_sg = ref_shared_f32[r];
+                if exact_int {
+                    assert!(
+                        (got_sg - ref_sg).abs() <= 1e-5,
+                        "{label} M={m} row={r}: exact shared_gate got={got_sg} want={ref_sg}"
+                    );
+                } else {
+                    let ref_bf16 = half::bf16::from_f32(ref_sg).to_f32();
+                    let ulp_tol = (ref_bf16.abs() * (1.0 / 64.0)).max(1e-5);
+                    assert!(
+                        (got_sg - ref_bf16).abs() <= ulp_tol,
+                        "{label} M={m} row={r}: shared_gate got={got_sg} ref_bf16={ref_bf16} ref_f32={ref_sg}"
+                    );
+                }
+            }
+            if exact_int {
+                assert_eq!(
+                    got_ids,
+                    ref_ids[..m * top_k],
+                    "{label} M={m}: exact-int ids diverged from CPU FP32 ref"
+                );
+                for (i, (&g, &w)) in got_scores.iter().zip(&ref_scores[..m * top_k]).enumerate() {
+                    let tol = (w.abs() * (1.0 / 64.0)).max(1e-5);
+                    assert!(
+                        (g - w).abs() <= tol,
+                        "{label} M={m} score[{i}]: got={g} want={w}"
+                    );
+                }
+            } else {
+                // Verify scores are valid probability distributions and every
+                // selected expert's CPU FP32 logit matches the CPU top-k cutoff
+                // (avoids flaky 1-ULP `metal::fast::exp` vs `f32::exp` tie flips
+                // on dense random logits while `exact_int` enforces strict IDs).
+                for r in 0..m {
+                    let got_sum: f32 = got_scores[r * top_k..(r + 1) * top_k].iter().sum();
+                    assert!(
+                        (got_sum - 1.0).abs() < 0.05,
+                        "{label} M={m} row={r}: normalized top-k scores sum={got_sum}"
+                    );
+                    let xr = &x_all_f32[r * h..(r + 1) * h];
+                    let cpu_logit = |exp: usize| -> f32 {
+                        let wr = &gw_f32[exp * h..(exp + 1) * h];
+                        let mut acc = 0.0f32;
+                        for (&xv, &wv) in xr.iter().zip(wr) {
+                            acc += xv * wv;
+                        }
+                        acc
+                    };
+                    let ref_row_ids = &ref_ids[r * top_k..(r + 1) * top_k];
+                    let got_row_ids = &got_ids[r * top_k..(r + 1) * top_k];
+                    let cutoff = cpu_logit(ref_row_ids[0] as usize);
+                    for &exp in got_row_ids {
+                        let lv = cpu_logit(exp as usize);
+                        assert!(
+                            lv + 2e-2 >= cutoff,
+                            "{label} M={m} row={r}: selected expert {exp} logit {lv} fell below CPU top-k cutoff {cutoff}"
+                        );
+                    }
+                }
+            }
+        }
+    };
+
+    // Main 35B-A3B geometry (`E = 256, H = 2048, top_k = 8`) across M = 1..=17,
+    // crossing both `8 -> 9` (proj_f32 -> proj_f32_m16) and `16 -> 17` (2nd tile).
+    let ms_full = [1usize, 7, 8, 9, 12, 16, 17];
+    check_config("e256_h2048_exact", 256, 2048, 8, &ms_full, true);
+    check_config("e256_h2048_rand", 256, 2048, 8, &ms_full, false);
+    // Secondary E = 512 geometry (`H = 256, top_k = 10`) across boundary M values.
+    check_config("e512_h256_rand", 512, 256, 10, &[8, 9, 16, 17], false);
+}
+
+// ============================================================================
+// Area 3: `qwen4_moe_plan_m16_split` (`MLX_QWEN4_MOE_SPLIT=1` vs `0`) parity
+// ============================================================================
+
+const MOE_SPLIT_CHILD_OUT_ENV: &str = "MLX_LONGCTX_MOE_SPLIT_CHILD_OUT";
+
+fn make_kquant_or_affine_bank(
+    experts: usize,
+    n: usize,
+    k: usize,
+    mode: &str,
+    rng: &mut SplitMix,
+) -> Arc<Weight> {
+    let total_rows = experts * n;
+    let (bits, group) = match mode {
+        "q4k" => (4usize, 32i32),
+        "q6k" => (6usize, 16i32),
+        "affine" => (8usize, 32i32),
+        other => panic!("unsupported test bank mode {other}"),
+    };
+    let w_cols = k * bits / 32;
+    let words: Vec<u32> = (0..total_rows * w_cols).map(|_| rng.next_u32()).collect();
+    let target_std = 1.0 / (k as f32).sqrt();
+    let q_std = ((1u32 << bits) as f32) / 3.464;
+    let q_mid = ((1u32 << bits) - 1) as f32 * 0.5;
+
+    let (scales, biases) = match mode {
+        "affine" => {
+            let base_s = target_std / q_std;
+            let mut s_vals = Vec::with_capacity(total_rows * (k / 32));
+            let mut b_vals = Vec::with_capacity(total_rows * (k / 32));
+            for _ in 0..total_rows * (k / 32) {
+                let s = base_s * (0.5 + (rng.next_u32() % 100) as f32 / 100.0);
+                let sf = half::f16::from_f32(s);
+                let bf = half::f16::from_f32(-sf.to_f32() * q_mid);
+                s_vals.push(sf.to_bits());
+                b_vals.push(bf.to_bits());
+            }
+            (
+                MxArray::from_float16(&s_vals, &[total_rows as i64, (k / 32) as i64]).unwrap(),
+                MxArray::from_float16(&b_vals, &[total_rows as i64, (k / 32) as i64]).unwrap(),
+            )
+        }
+        "q4k" => {
+            let base_d = target_std / (q_std * 8.0);
+            let mut sm_vals = Vec::with_capacity(total_rows * (k / 16));
+            for _ in 0..total_rows * (k / 32) {
+                let sc = (rng.next_u32() % 15 + 1) as u8;
+                sm_vals.push(sc);
+                sm_vals.push(sc);
+            }
+            let mut dm_vals = Vec::with_capacity(total_rows * (k / 128));
+            for _ in 0..total_rows * (k / 256) {
+                let d = base_d * (0.5 + (rng.next_u32() % 100) as f32 / 100.0);
+                let df = half::f16::from_f32(d);
+                let dmin = half::f16::from_f32(df.to_f32() * q_mid);
+                dm_vals.push(df.to_bits());
+                dm_vals.push(dmin.to_bits());
+            }
+            (
+                MxArray::from_uint8(&sm_vals, &[total_rows as i64, (k / 16) as i64]).unwrap(),
+                MxArray::from_float16(&dm_vals, &[total_rows as i64, (k / 128) as i64]).unwrap(),
+            )
+        }
+        "q6k" => {
+            let base_d = target_std / (q_std * 8.0);
+            let sc_vals: Vec<i8> = (0..total_rows * (k / 16))
+                .map(|_| {
+                    let raw = (rng.next_u32() % 31) as i8 - 15;
+                    if raw == 0 { 1 } else { raw }
+                })
+                .collect();
+            let d_vals: Vec<u16> = (0..total_rows * (k / 256))
+                .map(|_| {
+                    let d = base_d * (0.5 + (rng.next_u32() % 100) as f32 / 100.0);
+                    half::f16::from_f32(d).to_bits()
+                })
+                .collect();
+            (
+                MxArray::from_int8(&sc_vals, &[total_rows as i64, (k / 16) as i64]).unwrap(),
+                MxArray::from_float16(&d_vals, &[total_rows as i64, (k / 256) as i64]).unwrap(),
+            )
+        }
+        _ => unreachable!(),
+    };
+
+    Arc::new(Weight {
+        values: MxArray::from_uint32(&words, &[total_rows as i64, w_cols as i64]).unwrap(),
+        dense_bf16: None,
+        scales: Some(scales),
+        biases: Some(biases),
+        group,
+        bits: bits as i32,
+        mode: mode.into(),
+        q8_symmetric_128: false,
+        qlinear: None,
+    })
+}
+
+fn tile_kquant_bank_3d(bank: &Weight, experts: usize, n: usize, k: usize) -> Arc<Weight> {
+    let tiles = (experts * n / 64) as i64;
+    let bits = bank.bits as i64;
+    let b_per_sb = if bank.mode == "q6k" { 1i64 } else { 2i64 };
+    let values = mlx_core::models::quant_dispatch::kquant_tile_rows(&bank.values, bits)
+        .unwrap()
+        .reshape(&[tiles, (k / 32) as i64, 64 * bits])
+        .unwrap();
+    let scales =
+        mlx_core::models::quant_dispatch::kquant_tile_rows(bank.scales.as_ref().unwrap(), 16)
+            .unwrap()
+            .reshape(&[tiles, (k / 256) as i64, 64 * 16])
+            .unwrap();
+    let biases =
+        mlx_core::models::quant_dispatch::kquant_tile_rows(bank.biases.as_ref().unwrap(), b_per_sb)
+            .unwrap()
+            .reshape(&[tiles, (k / 256) as i64, 64 * b_per_sb])
+            .unwrap();
+    Arc::new(Weight {
+        values,
+        dense_bf16: None,
+        scales: Some(scales),
+        biases: Some(biases),
+        group: bank.group,
+        bits: bank.bits,
+        mode: bank.mode.clone(),
+        q8_symmetric_128: false,
+        qlinear: None,
+    })
+}
+
+fn run_grouped_moe_22(
+    x: &MxArray,
+    ids: &MxArray,
+    scores: &MxArray,
+    routed: &[Arc<Weight>; 3],
+    shared: &[Arc<Weight>; 3],
+    shared_gate: &MxArray,
+) -> MxArray {
+    let [rg, ru, rd] = routed;
+    let [sg, su, sd] = shared;
+    let inputs: [&MxArray; 22] = [
+        x,
+        ids,
+        scores,
+        &rg.values,
+        rg.scales.as_ref().unwrap(),
+        rg.biases.as_ref().unwrap(),
+        &ru.values,
+        ru.scales.as_ref().unwrap(),
+        ru.biases.as_ref().unwrap(),
+        &rd.values,
+        rd.scales.as_ref().unwrap(),
+        rd.biases.as_ref().unwrap(),
+        &sg.values,
+        sg.scales.as_ref().unwrap(),
+        sg.biases.as_ref().unwrap(),
+        &su.values,
+        su.scales.as_ref().unwrap(),
+        su.biases.as_ref().unwrap(),
+        &sd.values,
+        sd.scales.as_ref().unwrap(),
+        sd.biases.as_ref().unwrap(),
+        shared_gate,
+    ];
+    km::grouped_moe(&inputs)
+        .unwrap()
+        .expect("grouped_moe must admit K-quant Q4K/Q6K MoE at M=1..=19")
+}
+
+#[derive(Clone, Copy)]
+enum SplitPattern {
+    /// All active routed experts hit `M >= 4` times (`n_light == 0`, M <= 16).
+    AllHeavy,
+    /// Every routed expert hit `<= 3` times (`routed_heavy == 0`; at M=17,19
+    /// the 2nd shared tile also has `live = 1, 3 <= 3`).
+    RoutedAllLight,
+    /// Mix of hot (all M rows — splits 16+1..3 at M=17,19), exact boundary 4
+    /// (heavy), exact boundary 3 (light), 2 (light), 1 (light), + sentinel `E`.
+    MixedWithSentinel,
+}
+
+fn build_moe_split_cases() -> Vec<(String, bool, usize, SplitPattern, bool)> {
+    // (label, tiled64, m, pattern, expect_zero_ulp_split_vs_nonsplit)
+    let mut cases = Vec::new();
+    for tiled64 in [false, true] {
+        let tag = if tiled64 { "t64" } else { "rm" };
+        for m in [4usize, 6, 8, 12, 16] {
+            cases.push((
+                format!("{tag}_all_heavy_m{m}"),
+                tiled64,
+                m,
+                SplitPattern::AllHeavy,
+                true,
+            ));
+        }
+        for m in [4usize, 6, 8, 12, 16, 17, 19] {
+            cases.push((
+                format!("{tag}_routed_light_m{m}"),
+                tiled64,
+                m,
+                SplitPattern::RoutedAllLight,
+                false,
+            ));
+            cases.push((
+                format!("{tag}_mixed_m{m}"),
+                tiled64,
+                m,
+                SplitPattern::MixedWithSentinel,
+                false,
+            ));
+        }
+    }
+    cases
+}
+
+fn run_moe_split_matrix() -> Vec<Vec<f32>> {
+    // K-quant down (`q6k`) guarantees `nax_min_rows = 4` so M = 4..=19 ALL
+    // dispatch `use_m16_nax` and `qwen4_moe_plan_m16_split` (when SPLIT=1).
+    const H: usize = 256;
+    const I: usize = 256;
+    const E: usize = 64;
+    const TOP_K: usize = 8;
+
+    let mut rng = SplitMix(0x5A17_0016_2026_0003);
+    let rm_routed = [
+        make_kquant_or_affine_bank(E, I, H, "q4k", &mut rng),
+        make_kquant_or_affine_bank(E, I, H, "q4k", &mut rng),
+        make_kquant_or_affine_bank(E, H, I, "q6k", &mut rng),
+    ];
+    let t64_routed = [
+        tile_kquant_bank_3d(&rm_routed[0], E, I, H),
+        tile_kquant_bank_3d(&rm_routed[1], E, I, H),
+        tile_kquant_bank_3d(&rm_routed[2], E, H, I),
+    ];
+    let shared = [
+        make_kquant_or_affine_bank(1, I, H, "affine", &mut rng),
+        make_kquant_or_affine_bank(1, I, H, "affine", &mut rng),
+        make_kquant_or_affine_bank(1, H, I, "affine", &mut rng),
+    ];
+
+    let cases = build_moe_split_cases();
+    let mut outputs = Vec::with_capacity(cases.len());
+
+    for (label, tiled64, m, pattern, _) in &cases {
+        let banks = if *tiled64 { &t64_routed } else { &rm_routed };
+        let x_vals: Vec<f32> = (0..m * H).map(|_| rng.f32(0.8)).collect();
+        let x = MxArray::from_float32(&x_vals, &[1, *m as i64, H as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let score_vals: Vec<f32> = (0..m * TOP_K)
+            .map(|_| (rng.next_u32() % 19 + 1) as f32 * 0.01)
+            .collect();
+        let scores = MxArray::from_float32(&score_vals, &[1, *m as i64, TOP_K as i64]).unwrap();
+        let gate_vals: Vec<f32> = (0..*m).map(|_| rng.f32(2.0)).collect();
+        let shared_gate = MxArray::from_float32(&gate_vals, &[1, *m as i64, 1])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+
+        let mut selected = vec![0u32; m * TOP_K];
+        match pattern {
+            SplitPattern::AllHeavy => {
+                for row_slots in selected.chunks_mut(TOP_K) {
+                    for (slot, dst) in row_slots.iter_mut().enumerate() {
+                        *dst = slot as u32;
+                    }
+                }
+            }
+            SplitPattern::RoutedAllLight => {
+                // 19 * 8 = 152 <= 64 * 3 = 192 -> every routed expert hit <= 3 times.
+                for (idx, dst) in selected.iter_mut().enumerate() {
+                    *dst = (idx % E) as u32;
+                }
+            }
+            SplitPattern::MixedWithSentinel => {
+                for (row, s) in selected.chunks_mut(TOP_K).enumerate() {
+                    s[0] = 0; // M hits (splits 16 heavy + 1..3 light at M=17,19)
+                    s[1] = if row < 4 { 1 } else { (5 + row) as u32 }; // exact 4 hits (heavy)
+                    s[2] = if row < 3 { 2 } else { (24 + row) as u32 }; // exact 3 hits (light)
+                    s[3] = if row < 2 { 3 } else { (43 + row) as u32 }; // 2 hits (light)
+                    s[4] = if row == 0 {
+                        4 // 1 hit (light)
+                    } else {
+                        let mut cand = (5 + (row * 7) % 59) as u32;
+                        while s[..4].contains(&cand) {
+                            cand = 5 + ((cand - 5 + 1) % 59);
+                        }
+                        cand
+                    };
+                    for slot in 5..TOP_K {
+                        let mut cand = (5 + (row * 7 + slot * 11) % 59) as u32;
+                        while s[..slot].contains(&cand) {
+                            cand = 5 + ((cand - 5 + 1) % 59);
+                        }
+                        s[slot] = cand;
+                    }
+                }
+                // Row 1 last slot carries missing-slot sentinel `E`.
+                selected[TOP_K + TOP_K - 1] = E as u32;
+            }
+        }
+        let ids = MxArray::from_uint32(&selected, &[(m * TOP_K) as i64]).unwrap();
+
+        let out = run_grouped_moe_22(&x, &ids, &scores, banks, &shared, &shared_gate);
+        assert_eq!(*out.shape().unwrap(), [1, *m as i64, H as i64]);
+        assert_eq!(out.dtype().unwrap(), DType::BFloat16);
+        let got = f32s(&out);
+
+        // Validate against per-row M = 1 reference in this same process.
+        let mut ref_m1 = Vec::with_capacity(m * H);
+        for row in 0..*m {
+            let xr = x.slice_axis(1, row as i64, (row + 1) as i64).unwrap();
+            let idr =
+                MxArray::from_uint32(&selected[row * TOP_K..(row + 1) * TOP_K], &[TOP_K as i64])
+                    .unwrap();
+            let scr = scores.slice_axis(1, row as i64, (row + 1) as i64).unwrap();
+            let sgr = shared_gate
+                .slice_axis(1, row as i64, (row + 1) as i64)
+                .unwrap();
+            let y1 = run_grouped_moe_22(&xr, &idr, &scr, banks, &shared, &sgr);
+            ref_m1.extend_from_slice(&f32s(&y1));
+        }
+        let (rel, max_abs) = rel_l2(&got, &ref_m1);
+        let max_mag = ref_m1.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let tol = (max_mag * 0.025).max(0.0625);
+        assert!(
+            max_abs <= tol && rel < 0.02,
+            "{label}: grouped_moe diverged from M=1 ref: rel_l2={rel:.5} max_abs={max_abs:.5} tol={tol:.5}"
+        );
+        outputs.push(got);
+    }
+    outputs
+}
+
+fn write_f32_matrix(path: &Path, rows: &[Vec<f32>]) {
+    let mut bytes = Vec::new();
+    for row in rows {
+        bytes.extend_from_slice(&(row.len() as u64).to_le_bytes());
+        for &v in row {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn read_f32_matrix(path: &Path) -> Vec<Vec<f32>> {
+    let data = std::fs::read(path).unwrap();
+    let mut off = 0usize;
+    let mut rows = Vec::new();
+    while off < data.len() {
+        let len = u64::from_le_bytes(data[off..off + 8].try_into().unwrap()) as usize;
+        off += 8;
+        let mut row = Vec::with_capacity(len);
+        for _ in 0..len {
+            row.push(f32::from_le_bytes(data[off..off + 4].try_into().unwrap()));
+            off += 4;
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+#[test]
+fn moe_plan_m16_split_matches_nonsplit_and_reference() {
+    if !metal_ready() {
+        return;
+    }
+
+    // `MLX_QWEN4_MOE_SPLIT` is cached once in a C++ `static const bool`, so
+    // the parent spawns two child processes with `=1` and `=0` respectively.
+    if let Some(out_path) = std::env::var_os(MOE_SPLIT_CHILD_OUT_ENV) {
+        let outputs = run_moe_split_matrix();
+        write_f32_matrix(Path::new(&out_path), &outputs);
+        return;
+    }
+
+    let tmp = TempDir::new("qwen4-moe-split-parity");
+    let exe = std::env::current_exe().unwrap();
+    let split_path = tmp.path().join("split1.bin");
+    let nonsplit_path = tmp.path().join("split0.bin");
+
+    for (val, path) in [("1", &split_path), ("0", &nonsplit_path)] {
+        let output = Command::new(&exe)
+            .args([
+                "--exact",
+                "longctx_opt_tests::moe_plan_m16_split_matches_nonsplit_and_reference",
+                "--nocapture",
+            ])
+            .env("MLX_QWEN4_MOE_SPLIT", val)
+            .env(MOE_SPLIT_CHILD_OUT_ENV, path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child MLX_QWEN4_MOE_SPLIT={val} failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let split_out = read_f32_matrix(&split_path);
+    let nonsplit_out = read_f32_matrix(&nonsplit_path);
+    let cases = build_moe_split_cases();
+    assert_eq!(split_out.len(), cases.len());
+    assert_eq!(nonsplit_out.len(), cases.len());
+
+    for (idx, (label, _, _, _, expect_zero_ulp)) in cases.iter().enumerate() {
+        let a = &split_out[idx];
+        let b = &nonsplit_out[idx];
+        if *expect_zero_ulp {
+            assert_bits_eq(&format!("{label}: SPLIT=1 vs SPLIT=0 (n_light==0)"), a, b);
+        } else {
+            let (rel, max_abs) = rel_l2(a, b);
+            let max_mag = b.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let tol = (max_mag * 0.025).max(0.0625);
+            assert!(
+                max_abs <= tol && rel < 0.02,
+                "{label}: SPLIT=1 vs SPLIT=0 diverged: rel_l2={rel:.5} max_abs={max_abs:.5} tol={tol:.5}"
+            );
+        }
+    }
+}
+
+// ============================================================================
+// Area 4: `block_indexer_k_pool_store_tail` 0-ULP bit-exact parity
+// ============================================================================
+
+fn ffi_block_indexer_k_pool_store(
+    k_rows: &MxArray,
+    row_indices: Option<&MxArray>,
+    k_norm_w: &MxArray,
+    block_start_pos: Option<&MxArray>,
+    cos_tbl: Option<&MxArray>,
+    sin_tbl: Option<&MxArray>,
+    block_slots: Option<&MxArray>,
+    index_plane: Option<&MxArray>,
+    num_blocks: usize,
+    ratio: usize,
+    base_pos: i32,
+    rope_dims: usize,
+    rope_theta: f32,
+    eps: f32,
+    weight_offset: f32,
+    emit_keys: bool,
+) -> Option<(Option<MxArray>, Option<MxArray>)> {
+    let mut out_keys_raw = std::ptr::null_mut();
+    let mut out_plane_raw = std::ptr::null_mut();
+    let ok = unsafe {
+        mlx_sys::mlx_qwen4_block_indexer_k_pool_store(
+            k_rows.as_raw_ptr(),
+            row_indices.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+            k_norm_w.as_raw_ptr(),
+            block_start_pos.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+            cos_tbl.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+            sin_tbl.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+            block_slots.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+            index_plane.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+            num_blocks as i32,
+            ratio as i32,
+            base_pos,
+            rope_dims as i32,
+            rope_theta,
+            eps,
+            weight_offset,
+            if emit_keys {
+                &mut out_keys_raw
+            } else {
+                std::ptr::null_mut()
+            },
+            if index_plane.is_some() {
+                &mut out_plane_raw
+            } else {
+                std::ptr::null_mut()
+            },
+        )
+    };
+    if !ok {
+        return None;
+    }
+    let keys = emit_keys
+        .then(|| MxArray::from_handle(out_keys_raw, "block_indexer_k_pool_store keys").unwrap());
+    let plane = index_plane
+        .is_some()
+        .then(|| MxArray::from_handle(out_plane_raw, "block_indexer_k_pool_store plane").unwrap());
+    Some((keys, plane))
+}
+
+fn ffi_block_indexer_k_pool_store_tail(
+    k_rows: &MxArray,
+    tail: &[&MxArray],
+    tail_len_override: Option<i32>,
+    row_indices: Option<&MxArray>,
+    k_norm_w: &MxArray,
+    block_start_pos: Option<&MxArray>,
+    cos_tbl: Option<&MxArray>,
+    sin_tbl: Option<&MxArray>,
+    block_slots: Option<&MxArray>,
+    index_plane: Option<&MxArray>,
+    num_blocks: usize,
+    ratio: usize,
+    base_pos: i32,
+    rope_dims: usize,
+    rope_theta: f32,
+    eps: f32,
+    weight_offset: f32,
+    emit_keys: bool,
+) -> Option<(Option<MxArray>, Option<MxArray>)> {
+    let mut out_keys_raw = std::ptr::null_mut();
+    let mut out_plane_raw = std::ptr::null_mut();
+    let tail_len = tail_len_override.unwrap_or(tail.len() as i32);
+    let ptr = |i: usize| tail.get(i).map_or(std::ptr::null_mut(), |a| a.as_raw_ptr());
+    let ok = unsafe {
+        mlx_sys::mlx_qwen4_block_indexer_k_pool_store_tail(
+            k_rows.as_raw_ptr(),
+            ptr(0),
+            ptr(1),
+            ptr(2),
+            tail_len,
+            row_indices.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+            k_norm_w.as_raw_ptr(),
+            block_start_pos.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+            cos_tbl.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+            sin_tbl.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+            block_slots.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+            index_plane.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+            num_blocks as i32,
+            ratio as i32,
+            base_pos,
+            rope_dims as i32,
+            rope_theta,
+            eps,
+            weight_offset,
+            if emit_keys {
+                &mut out_keys_raw
+            } else {
+                std::ptr::null_mut()
+            },
+            if index_plane.is_some() {
+                &mut out_plane_raw
+            } else {
+                std::ptr::null_mut()
+            },
+        )
+    };
+    if !ok {
+        return None;
+    }
+    let keys = emit_keys.then(|| {
+        MxArray::from_handle(out_keys_raw, "block_indexer_k_pool_store_tail keys").unwrap()
+    });
+    let plane = index_plane.is_some().then(|| {
+        MxArray::from_handle(out_plane_raw, "block_indexer_k_pool_store_tail plane").unwrap()
+    });
+    Some((keys, plane))
+}
+
+#[test]
+fn block_indexer_k_pool_store_tail_zero_ulp_parity() {
+    if !metal_ready() {
+        return;
+    }
+
+    let head_dim = 128usize;
+    let ratio = 4usize;
+    let rope_dims = 64usize;
+    let rope_theta = 1_000_000.0f32;
+    let eps = 1e-6f32;
+    let weight_offset = 0.0f32;
+    let num_pages = 8usize;
+    let rows_per_page = 8usize;
+
+    let mut rng = SplitMix(0x7A11_5704_2026_0004);
+    let k_norm_vals: Vec<f32> = (0..head_dim).map(|_| 1.0 + rng.f32(0.15)).collect();
+    let k_norm_w = MxArray::from_float32(&k_norm_vals, &[head_dim as i64]).unwrap();
+
+    // Non-zero sentinel plane values so untouched slots must stay bit-exact.
+    let plane_init_vals: Vec<f32> = (0..num_pages * rows_per_page * head_dim)
+        .map(|i| 0.25 + ((i % 13) as f32) * 0.03125)
+        .collect();
+    let fresh_plane = || {
+        let p = MxArray::from_float32(
+            &plane_init_vals,
+            &[num_pages as i64, rows_per_page as i64, head_dim as i64],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        p.eval();
+        p
+    };
+
+    for tail_len in 0usize..=3 {
+        let k_rows_count = 16usize;
+        let k_vals: Vec<f32> = (0..k_rows_count * head_dim).map(|_| rng.f32(0.6)).collect();
+        let k_rows = MxArray::from_float32(&k_vals, &[k_rows_count as i64, head_dim as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let tail_owned: Vec<MxArray> = (0..tail_len)
+            .map(|_| {
+                let v: Vec<f32> = (0..head_dim).map(|_| rng.f32(0.6)).collect();
+                MxArray::from_float32(&v, &[1, head_dim as i64])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap()
+            })
+            .collect();
+        let tail_refs: Vec<&MxArray> = tail_owned.iter().collect();
+
+        // Build reference concatenated input: `[tail0, ..., k_rows]`.
+        let combined_ref = if tail_len == 0 {
+            k_rows.clone()
+        } else {
+            let mut parts: Vec<&MxArray> = tail_refs.clone();
+            parts.push(&k_rows);
+            MxArray::concatenate_many(parts, Some(0)).unwrap()
+        };
+
+        // 1. Contiguous commit (`row_indices = None`), both `i32` and `i64`
+        //    slots, base_pos shift, and `emit_keys = true/false`.
+        let num_blocks_contig = (tail_len + k_rows_count) / ratio;
+        let slot_vals_i32: Vec<i32> = (0..num_blocks_contig)
+            .map(|b| ((b * 7 + 5) % (num_pages * rows_per_page)) as i32)
+            .collect();
+        let slots_i32 = MxArray::from_int32(&slot_vals_i32, &[num_blocks_contig as i64]).unwrap();
+        let slot_vals_i64: Vec<i64> = slot_vals_i32.iter().map(|&s| i64::from(s)).collect();
+        let slots_i64 = MxArray::from_int64(&slot_vals_i64, &[num_blocks_contig as i64]).unwrap();
+
+        for (slot_tag, slots) in [("i32", &slots_i32), ("i64", &slots_i64)] {
+            for emit_keys in [true, false] {
+                let plane_got = fresh_plane();
+                let plane_ref = fresh_plane();
+                let (keys_got, out_plane_got) = ffi_block_indexer_k_pool_store_tail(
+                    &k_rows,
+                    &tail_refs,
+                    None,
+                    None,
+                    &k_norm_w,
+                    None,
+                    None,
+                    None,
+                    Some(slots),
+                    Some(&plane_got),
+                    num_blocks_contig,
+                    ratio,
+                    37,
+                    rope_dims,
+                    rope_theta,
+                    eps,
+                    weight_offset,
+                    emit_keys,
+                )
+                .unwrap_or_else(|| {
+                    panic!("tail_len={tail_len} contig {slot_tag} emit={emit_keys} returned None")
+                });
+                let (keys_ref, out_plane_ref) = ffi_block_indexer_k_pool_store(
+                    &combined_ref,
+                    None,
+                    &k_norm_w,
+                    None,
+                    None,
+                    None,
+                    Some(slots),
+                    Some(&plane_ref),
+                    num_blocks_contig,
+                    ratio,
+                    37,
+                    rope_dims,
+                    rope_theta,
+                    eps,
+                    weight_offset,
+                    emit_keys,
+                )
+                .expect("reference block_indexer_k_pool_store must succeed");
+
+                if emit_keys {
+                    assert_bits_eq(
+                        &format!("tail={tail_len} contig {slot_tag}: out_keys"),
+                        &f32s(keys_got.as_ref().unwrap()),
+                        &f32s(keys_ref.as_ref().unwrap()),
+                    );
+                }
+                assert_bits_eq(
+                    &format!("tail={tail_len} contig {slot_tag} emit={emit_keys}: index_plane"),
+                    &f32s(out_plane_got.as_ref().unwrap()),
+                    &f32s(out_plane_ref.as_ref().unwrap()),
+                );
+            }
+        }
+
+        // 2. Branched tree verify/commit (`row_indices = Some(...)`) mixing
+        //    tail rows (`0..tail_len`), non-contiguous `k_rows` (`tail_len + idx`),
+        //    and `-1` invalid-row sentinels, tested with BOTH explicit
+        //    `block_start_pos` AND explicit BF16 `cos_tbl`/`sin_tbl`!
+        let num_blocks_branch = 4usize;
+        let total_rows = (tail_len + k_rows_count) as i32;
+        let mut ridx_vals = Vec::with_capacity(num_blocks_branch * ratio);
+        for b in 0..num_blocks_branch {
+            for s in 0..ratio {
+                let v = if b == 0 && s < tail_len {
+                    s as i32
+                } else if b == 2 && s == 3 {
+                    // Sentinel -1 must zero-contribute identically in tail & ref.
+                    -1i32
+                } else {
+                    let k_pick = (b * 5 + s * 3) % k_rows_count;
+                    let idx = (tail_len + k_pick) as i32;
+                    assert!(idx < total_rows);
+                    idx
+                };
+                ridx_vals.push(v);
+            }
+        }
+        let ridx =
+            MxArray::from_int32(&ridx_vals, &[num_blocks_branch as i64, ratio as i64]).unwrap();
+        let b_slots = MxArray::from_int32(&[2, 19, 41, 63], &[num_blocks_branch as i64]).unwrap();
+        let b_pos =
+            MxArray::from_int32(&[100, 104, 148, 220], &[num_blocks_branch as i64]).unwrap();
+
+        // Explicit `block_start_pos` path:
+        {
+            let plane_got = fresh_plane();
+            let plane_ref = fresh_plane();
+            let (keys_got, out_plane_got) = ffi_block_indexer_k_pool_store_tail(
+                &k_rows,
+                &tail_refs,
+                None,
+                Some(&ridx),
+                &k_norm_w,
+                Some(&b_pos),
+                None,
+                None,
+                Some(&b_slots),
+                Some(&plane_got),
+                num_blocks_branch,
+                ratio,
+                0,
+                rope_dims,
+                rope_theta,
+                eps,
+                weight_offset,
+                true,
+            )
+            .expect("branched block_start_pos tail kernel must succeed");
+            let (keys_ref, out_plane_ref) = ffi_block_indexer_k_pool_store(
+                &combined_ref,
+                Some(&ridx),
+                &k_norm_w,
+                Some(&b_pos),
+                None,
+                None,
+                Some(&b_slots),
+                Some(&plane_ref),
+                num_blocks_branch,
+                ratio,
+                0,
+                rope_dims,
+                rope_theta,
+                eps,
+                weight_offset,
+                true,
+            )
+            .expect("branched block_start_pos ref kernel must succeed");
+            assert_bits_eq(
+                &format!("tail={tail_len} branch pos: out_keys"),
+                &f32s(keys_got.as_ref().unwrap()),
+                &f32s(keys_ref.as_ref().unwrap()),
+            );
+            assert_bits_eq(
+                &format!("tail={tail_len} branch pos: index_plane"),
+                &f32s(out_plane_got.as_ref().unwrap()),
+                &f32s(out_plane_ref.as_ref().unwrap()),
+            );
+        }
+
+        // Explicit BF16 `cos_tbl`/`sin_tbl` path (M-RoPE style):
+        {
+            let half_rope = rope_dims / 2;
+            let mut cos_vals = Vec::with_capacity(num_blocks_branch * half_rope);
+            let mut sin_vals = Vec::with_capacity(num_blocks_branch * half_rope);
+            for b in 0..num_blocks_branch {
+                for d in 0..half_rope {
+                    let ang = (b as f32 * 0.7 + d as f32 * 0.13) * 0.5;
+                    cos_vals.push(ang.cos());
+                    sin_vals.push(ang.sin());
+                }
+            }
+            let cos_tbl =
+                MxArray::from_float32(&cos_vals, &[num_blocks_branch as i64, half_rope as i64])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+            let sin_tbl =
+                MxArray::from_float32(&sin_vals, &[num_blocks_branch as i64, half_rope as i64])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+
+            let plane_got = fresh_plane();
+            let plane_ref = fresh_plane();
+            let (keys_got, out_plane_got) = ffi_block_indexer_k_pool_store_tail(
+                &k_rows,
+                &tail_refs,
+                None,
+                Some(&ridx),
+                &k_norm_w,
+                None,
+                Some(&cos_tbl),
+                Some(&sin_tbl),
+                Some(&b_slots),
+                Some(&plane_got),
+                num_blocks_branch,
+                ratio,
+                0,
+                rope_dims,
+                rope_theta,
+                eps,
+                weight_offset,
+                true,
+            )
+            .expect("branched cos/sin tail kernel must succeed");
+            let (keys_ref, out_plane_ref) = ffi_block_indexer_k_pool_store(
+                &combined_ref,
+                Some(&ridx),
+                &k_norm_w,
+                None,
+                Some(&cos_tbl),
+                Some(&sin_tbl),
+                Some(&b_slots),
+                Some(&plane_ref),
+                num_blocks_branch,
+                ratio,
+                0,
+                rope_dims,
+                rope_theta,
+                eps,
+                weight_offset,
+                true,
+            )
+            .expect("branched cos/sin ref kernel must succeed");
+            assert_bits_eq(
+                &format!("tail={tail_len} branch cos/sin: out_keys"),
+                &f32s(keys_got.as_ref().unwrap()),
+                &f32s(keys_ref.as_ref().unwrap()),
+            );
+            assert_bits_eq(
+                &format!("tail={tail_len} branch cos/sin: index_plane"),
+                &f32s(out_plane_got.as_ref().unwrap()),
+                &f32s(out_plane_ref.as_ref().unwrap()),
+            );
+        }
+    }
+
+    // `tail_len = 4` (out of range `0..=3`) must gracefully return `None`.
+    let k_dummy = MxArray::zeros(&[4, head_dim as i64], Some(DType::BFloat16)).unwrap();
+    let t_dummy = MxArray::zeros(&[1, head_dim as i64], Some(DType::BFloat16)).unwrap();
+    let rejected = ffi_block_indexer_k_pool_store_tail(
+        &k_dummy,
+        &[&t_dummy, &t_dummy, &t_dummy],
+        Some(4),
+        None,
+        &k_norm_w,
+        None,
+        None,
+        None,
+        None,
+        None,
+        1,
+        ratio,
+        0,
+        rope_dims,
+        rope_theta,
+        eps,
+        weight_offset,
+        true,
+    );
+    assert!(
+        rejected.is_none(),
+        "tail_len = 4 must be rejected cleanly by mlx_qwen4_block_indexer_k_pool_store_tail"
+    );
+}
+
+// ============================================================================
+// Area 5: Post-image `allow_tiled`, single-cut multi-image plan,
+// `DirectIdentity` BF16 embeddings, and `paged::create` geometric growth
+// ============================================================================
+
+#[test]
+fn post_image_single_pass_allow_tiled_keeps_4096_at_180k() {
+    if !metal_ready() {
+        return;
+    }
+
+    memory::with_tiled_metal_prefill_scratch(true, || {
+        // 1. Direct memory-model verification on 35B-A3B geometry at row = 180_000:
+        //    budget planned with `allow_tiled = true` fits window 4096 at 184_096
+        //    tokens under `allow_tiled = true`, whereas `allow_tiled = false`
+        //    (the PR #511 regression bug) collapses all the way down to 128!
+        let mut c = compact_35b_config();
+        c.kv_format = KvFormat::Int8;
+        c.activation_bf16 = true;
+        c.ple_layer_ids = vec![1];
+        let row = 180_000usize;
+        let window = 4096usize;
+        let context = row + window;
+        let planned_budget = memory::prefill_scratch_with_tiled(&c, window, context, true);
+        let win_tiled =
+            memory::prefill_window_within_mode(&c, window, planned_budget, context, true);
+        let win_flat =
+            memory::prefill_window_within_mode(&c, window, planned_budget, context, false);
+        assert_eq!(
+            win_tiled, 4096,
+            "allow_tiled = true must keep full 4096 prefill window at row = 180_000"
+        );
+        assert_eq!(
+            win_flat, 128,
+            "allow_tiled = false must collapse to 128 under the tiled scratch budget (regression repro)"
+        );
+
+        // 2. End-to-end Decoder verification with post-image M-RoPE (`rope_delta != 0`):
+        //    `metal_media_tiled_qsa_eligible()` is true when `paged` (block_size == 32)
+        //    is attached, keeping `prefill_rows_at(180_000) == 4096`; detaching `paged`
+        //    flips eligibility to false and collapses `prefill_rows_at(180_000)` to 128!
+        let _host = memory::scoped_fixture_host();
+        let (_dir, gguf_path) = build_metal_single_pass_fixture();
+        let mut inner = open_direct_metal_inner(&gguf_path, window);
+        {
+            let cfg = Arc::make_mut(&mut inner.decoder.config);
+            cfg.hidden_size = c.hidden_size;
+            cfg.num_hidden_layers = c.num_hidden_layers;
+            cfg.num_attention_heads = c.num_attention_heads;
+            cfg.num_key_value_heads = c.num_key_value_heads;
+            cfg.head_dim = c.head_dim;
+            cfg.num_experts = c.num_experts;
+            cfg.num_experts_per_tok = c.num_experts_per_tok;
+            cfg.moe_intermediate_size = c.moe_intermediate_size;
+            cfg.shared_expert_intermediate_size = c.shared_expert_intermediate_size;
+            cfg.linear_num_value_heads = c.linear_num_value_heads;
+            cfg.ple_embed_dim = c.ple_embed_dim;
+            cfg.kv_format = KvFormat::Int8;
+            cfg.activation_bf16 = true;
+            cfg.ple_layer_ids = vec![1];
+            cfg.max_position_embeddings = 262_144;
+        }
+        let expected_chunk = mlx_core::models::qwen4_exp::prefill_chunk_for(&c);
+        assert!(
+            expected_chunk >= 1024,
+            "tiled chunk on compact 35B must stay >= 1024 (got {expected_chunk})"
+        );
+        inner.decoder.prefill_window_pin = None;
+        inner.decoder.adopt_plan(expected_chunk, context as u32);
+        inner.decoder.rope_delta = -64; // post-image M-RoPE turn (`has_media_rope() == true`)
+        assert!(
+            inner.decoder.metal_media_tiled_qsa_eligible(),
+            "Metal paged decoder with 32-token blocks must be tiled-QSA eligible on media turns"
+        );
+        assert_eq!(
+            inner.decoder.prefill_rows_at(row),
+            expected_chunk,
+            "post-image Metal decoder must keep full tiled chunk at row = 180_000"
+        );
+
+        // Dropping `paged` removes Metal tiled-QSA eligibility -> collapses far below `expected_chunk`.
+        inner.decoder.paged = None;
+        assert!(!inner.decoder.metal_media_tiled_qsa_eligible());
+        let degraded = inner.decoder.prefill_rows_at(row);
+        assert!(
+            degraded <= 128,
+            "non-tiled fallback on media turn must collapse to <= 128 at row = 180_000 (got {degraded})"
+        );
+    });
+}
+
+#[test]
+fn multi_image_single_cut_plan_warm_cold_parity_and_direct_identity_bf16_embeddings() {
+    if !metal_ready() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+
+    // Part 1: 3-image single-cut plan + warm-vs-cold parity.
+    {
+        let (_dir, gguf_path) = build_metal_single_pass_mm_fixture();
+        let images = [
+            encode_solid_png(32, 32, [210, 40, 40]),
+            encode_solid_png(32, 32, [40, 200, 60]),
+            encode_solid_png(32, 32, [50, 70, 220]),
+        ];
+
+        // 10 text + img0 (10..74, aligned 96) + 30 text + img1 (104..168, aligned 192)
+        // + 30 text + img2 (198..262, last_image_end = 262, aligned = 288)
+        // + 30 text + OPEN (292..294 -> replay 288) + 8 text -> expanded len = 302.
+        let mut t1_raw = prompt_tokens(10, 1);
+        t1_raw.push(IMAGE_TOKEN_ID as u32);
+        t1_raw.extend(prompt_tokens(30, 2));
+        t1_raw.push(IMAGE_TOKEN_ID as u32);
+        t1_raw.extend(prompt_tokens(30, 3));
+        t1_raw.push(IMAGE_TOKEN_ID as u32);
+        t1_raw.extend(prompt_tokens(30, 4));
+        t1_raw.extend_from_slice(&OPEN);
+        t1_raw.extend(prompt_tokens(8, 5));
+
+        // Turn 2 extends Turn 1 past 288 with pure text + new OPEN at 354 -> expanded len = 364.
+        let mut t2_raw = t1_raw[..t1_raw.len() - 10].to_vec(); // up to expanded 292
+        t2_raw.extend(prompt_tokens(62, 9)); // expanded 354
+        t2_raw.extend_from_slice(&OPEN); // 354..356 -> replay 352
+        t2_raw.extend(prompt_tokens(8, 11)); // expanded 364
+
+        // Cold Turn 2 reference on a fresh multimodal Inner.
+        let (cold_logits, cold_tokens) = {
+            let mut cold = open_direct_metal_mm_inner(&gguf_path, 512);
+            let (cached, expanded, logits) =
+                run_media_prefill(&mut cold, 1, &t2_raw, &images, false);
+            assert_eq!(cached, 0);
+            assert_eq!(expanded.len(), 364);
+            let toks = greedy_steps(&mut cold, &logits, 4);
+            (logits, toks)
+        };
+
+        // Warm 2-turn run: Turn 1 must emit ONLY 1 cut at 288 (`[288, 14]`),
+        // NOT 3 per-image cuts at 96, 192, 288 (`[96, 96, 96, 14]`)!
+        let mut inner = open_direct_metal_mm_inner(&gguf_path, 512);
+        inner.decoder.pass_samples.clear();
+        inner.decoder.tentative_commits.clear();
+        let (cached1, exp1, _) = run_media_prefill(&mut inner, 1, &t1_raw, &images, true);
+        assert_eq!(cached1, 0);
+        assert_eq!(exp1.len(), 302);
+        let pass_lens_t1: Vec<usize> = inner.decoder.pass_samples.iter().map(|(n, _)| *n).collect();
+        assert_eq!(
+            pass_lens_t1,
+            [288, 14],
+            "3-image pass_invariant plan must emit only 1 cut at last_image_end.next_multiple_of(32)=288 (not per-image cuts at 96, 192)"
+        );
+        assert_eq!(inner.vision.encoder_forward_calls(), 3);
+        finish_turn(&mut inner);
+
+        // Turn 2 resumes warmly at 288 in 1 single pass `[76]` with 0 new ViT calls.
+        inner.decoder.pass_samples.clear();
+        let (cached2, exp2, warm_logits) = run_media_prefill(&mut inner, 2, &t2_raw, &images, true);
+        assert_eq!(
+            cached2, 288,
+            "Turn 2 must resume at the single 3-image checkpoint row 288"
+        );
+        assert_eq!(exp2.len(), 364);
+        assert_eq!(
+            inner.vision.encoder_forward_calls(),
+            3,
+            "warm Turn 2 must perform zero additional vision encoder forwards"
+        );
+        let pass_lens_t2: Vec<usize> = inner.decoder.pass_samples.iter().map(|(n, _)| *n).collect();
+        assert_eq!(
+            pass_lens_t2,
+            [76],
+            "post-image Turn 2 single-pass must execute [288..364) in 1 pass"
+        );
+        let (rel, max_abs) = rel_l2(&warm_logits, &cold_logits);
+        let warm_tokens = greedy_steps(&mut inner, &warm_logits, 4);
+        assert!(
+            rel < 1e-2,
+            "3-image warm-vs-cold logits diverged: rel_l2={rel:.5e} max_abs={max_abs:.5e}"
+        );
+        assert_eq!(argmax(&warm_logits), argmax(&cold_logits));
+        assert_eq!(warm_tokens, cold_tokens);
+    }
+
+    // Part 2: `DirectIdentity` admits single-window BF16 embeddings (0-ULP
+    // bit-exact vs ordinary `DeviceRouteMode::Off`) and declines F32 embeddings.
+    // Re-quantize `ffn_{gate,up}_exps.weight` (`H = 256`) to `Q4_K` so
+    // `fused_bank_modes` and `prefill_device_slots_ready` are genuinely true!
+    {
+        let (_base_dir, base_gguf) = build_metal_single_pass_fixture();
+        let parsed = mlx_core::utils::gguf::parse_gguf(&base_gguf).unwrap();
+        let raw_file = std::fs::read(&base_gguf).unwrap();
+        let mut q4k_rng = SplitMix(0x4B00_D1CE_2026_0007);
+        let q4_k_bytes = |rng: &mut SplitMix, rows: usize, cols: usize| -> Vec<u8> {
+            assert!(cols.is_multiple_of(256));
+            let blocks = rows * (cols / 256);
+            let mut out = Vec::with_capacity(blocks * 144);
+            for _ in 0..blocks {
+                let d = half::f16::from_f32(0.004 + rng.f32(0.002).abs());
+                let dmin = half::f16::from_f32(0.001 + rng.f32(0.001).abs());
+                out.extend_from_slice(&d.to_bits().to_le_bytes());
+                out.extend_from_slice(&dmin.to_bits().to_le_bytes());
+                for _ in 0..12 {
+                    out.push(((rng.next_u64() % 15) as u8) + 1);
+                }
+                for _ in 0..128 {
+                    out.push((rng.next_u64() & 0xFF) as u8);
+                }
+            }
+            out
+        };
+        let mut owned_tensors: Vec<(String, Vec<u64>, GgufTensorType, Vec<u8>)> = Vec::new();
+        for t in &parsed.tensors {
+            let start = (parsed.data_offset + t.offset) as usize;
+            let len = t.data_size().unwrap() as usize;
+            if t.name.ends_with(".ffn_gate_exps.weight") || t.name.ends_with(".ffn_up_exps.weight")
+            {
+                let cols = t.dims[0] as usize;
+                let rows = t.dims[1..].iter().map(|&d| d as usize).product::<usize>();
+                owned_tensors.push((
+                    t.name.clone(),
+                    t.dims.clone(),
+                    GgufTensorType::Q4K,
+                    q4_k_bytes(&mut q4k_rng, rows, cols),
+                ));
+            } else {
+                owned_tensors.push((
+                    t.name.clone(),
+                    t.dims.clone(),
+                    t.tensor_type,
+                    raw_file[start..start + len].to_vec(),
+                ));
+            }
+        }
+        let meta_refs: Vec<(&str, GgufMetaValue)> = parsed
+            .metadata
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.clone()))
+            .collect();
+        let tensor_refs: Vec<(&str, &[u64], GgufTensorType, &[u8])> = owned_tensors
+            .iter()
+            .map(|(n, d, ty, b)| (n.as_str(), d.as_slice(), *ty, b.as_slice()))
+            .collect();
+        let kq_dir = TempDir::new("qwen4-longctx-direct-id-kquant");
+        let gguf_path = kq_dir.path().join("model.gguf");
+        std::fs::write(&gguf_path, build_minimal_gguf(&meta_refs, &tensor_refs)).unwrap();
+
+        let tokens = prompt_tokens(36, 17);
+        let mut rng = SplitMix(0xBF16_E3B0_2026_0005);
+        let h = 256usize;
+        let emb_vals: Vec<f32> = (0..tokens.len() * h).map(|_| rng.f32(0.18)).collect();
+        let f32_emb =
+            MxArray::from_float32(&emb_vals, &[1, tokens.len() as i64, h as i64]).unwrap();
+        let bf16_emb = f32_emb.astype(DType::BFloat16).unwrap();
+
+        let mut direct = open_direct_metal_inner(&gguf_path, 256);
+        assert!(
+            direct
+                .decoder
+                .weights
+                .prefill_device_slots_ready(direct.decoder.config.num_hidden_layers),
+            "Q4_K/Q8_0 direct Metal fixture must have prefill_device_slots_ready == true"
+        );
+        direct.activate_paged_seq(1).unwrap();
+        direct.decoder.tentative_commits.clear();
+        let direct_logits = f32s(
+            &direct
+                .decoder
+                .prefill_chunk(&tokens, Some(&bf16_emb), true)
+                .unwrap(),
+        );
+        if prefill_moe_fused_enabled() && tf32_enabled() {
+            assert_eq!(
+                direct.decoder.tentative_commits,
+                [1],
+                "DirectIdentity must admit single-window BF16 embeddings"
+            );
+        }
+
+        // Ordinary baseline (`plan.direct = false` raises `min_window` to 256 > 36
+        // -> forces `DeviceRouteMode::Off`).
+        let mut ordinary = open_direct_metal_inner(&gguf_path, 256);
+        ordinary.activate_paged_seq(1).unwrap();
+        ordinary.decoder.weights.plan.direct = false;
+        ordinary.decoder.tentative_commits.clear();
+        let ordinary_logits = f32s(
+            &ordinary
+                .decoder
+                .prefill_chunk(&tokens, Some(&bf16_emb), true)
+                .unwrap(),
+        );
+        assert!(
+            ordinary.decoder.tentative_commits.is_empty(),
+            "ordinary baseline must bypass DirectIdentity"
+        );
+        assert_bits_eq(
+            "DirectIdentity BF16 embeddings vs DeviceRouteMode::Off",
+            &direct_logits,
+            &ordinary_logits,
+        );
+
+        // F32 embeddings must be declined by `DirectIdentity` (`device_routes.rs:291`)
+        // on the Q4K direct fixture, and succeed cleanly on the Q8_0 fixture.
+        let mut f32_case = open_direct_metal_inner(&gguf_path, 256);
+        f32_case.activate_paged_seq(1).unwrap();
+        f32_case.decoder.tentative_commits.clear();
+        let _ = f32_case
+            .decoder
+            .prefill_chunk(&tokens, Some(&f32_emb), true);
+        assert!(
+            f32_case.decoder.tentative_commits.is_empty(),
+            "DirectIdentity must decline non-BF16 (F32) embeddings"
+        );
+        let mut f32_base = open_direct_metal_inner(&base_gguf, 256);
+        f32_base.activate_paged_seq(1).unwrap();
+        f32_base.decoder.tentative_commits.clear();
+        let f32_logits = f32s(
+            &f32_base
+                .decoder
+                .prefill_chunk(&tokens, Some(&f32_emb), true)
+                .unwrap(),
+        );
+        assert!(f32_base.decoder.tentative_commits.is_empty());
+        assert!(f32_logits.iter().all(|v| v.is_finite()));
+    }
+}
+
+#[test]
+fn paged_create_enables_geometric_growth_and_steps_down_under_tight_probe() {
+    if !metal_ready() {
+        return;
+    }
+
+    let mut c = compact_35b_config();
+    c.kv_format = KvFormat::Int8;
+    let probe_pool = paged::create_with_blocks(&c, 1, 1).unwrap();
+    let bpb = probe_pool.bytes_per_block().unwrap();
+    drop(probe_pool);
+
+    let extent = runway_pool_extent_blocks(bpb);
+    assert!(extent > 0);
+    let runway_blocks = extent * 2;
+    let max_blocks = extent * 4;
+    let plan = PoolPlan {
+        max_blocks,
+        runway_blocks,
+        bytes_per_block: bpb,
+        lane: LanePlan {
+            window: ContextBounds {
+                window: max_blocks * 32,
+                resident: max_blocks * 32,
+            },
+            lane_bytes: 0,
+            extent_pages: u64::from(extent),
+            capacity_pages: u64::from(max_blocks),
+            kv_bytes: u64::from(max_blocks) * bpb,
+            transient_bytes: 0,
+            minimum_bytes: u64::from(runway_blocks) * bpb,
+        },
+        lanes: 1,
+    };
+
+    // 1. Unconstrained probe: geometric growth doubles `2 * extent -> 4 * extent`
+    //    in one step (instead of linear `3 * extent`).
+    {
+        let mut adapter = paged::create(&c, &plan, u64::MAX).unwrap();
+        assert_eq!(adapter.block_capacity(), runway_blocks);
+        let recorded = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let rec_clone = Arc::clone(&recorded);
+        adapter.set_grow_headroom_probe_override(Some(Arc::new(move |target| {
+            rec_clone.lock().unwrap().push(target);
+            Ok(target)
+        })));
+        assert!(
+            adapter.try_grow_pool(1),
+            "unconstrained geometric growth must succeed"
+        );
+        assert_eq!(
+            adapter.block_capacity(),
+            max_blocks,
+            "paged::create must enable geometric doubling (2e -> 4e)"
+        );
+        assert_eq!(*recorded.lock().unwrap(), [max_blocks]);
+    }
+
+    // 2. Tight probe capping headroom at `3 * extent`: first probes geometric
+    //    `4 * extent`, then steps down safely to linear `3 * extent` and grows.
+    {
+        let mut adapter = paged::create(&c, &plan, u64::MAX).unwrap();
+        let cap_3e = extent * 3;
+        let recorded = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let rec_clone = Arc::clone(&recorded);
+        adapter.set_grow_headroom_probe_override(Some(Arc::new(move |target| {
+            rec_clone.lock().unwrap().push(target);
+            Ok(target.min(cap_3e))
+        })));
+        assert!(
+            adapter.try_grow_pool(1),
+            "tight headroom probe at 3e must step down from 4e and still grow"
+        );
+        assert_eq!(adapter.block_capacity(), cap_3e);
+        assert_eq!(*recorded.lock().unwrap(), [max_blocks, cap_3e]);
+    }
+
+    // 3. Zero-headroom probe capping at `2 * extent`: probes `4e -> 3e`,
+    //    refuses cleanly without mutating pool capacity.
+    {
+        let mut adapter = paged::create(&c, &plan, u64::MAX).unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let rec_clone = Arc::clone(&recorded);
+        adapter.set_grow_headroom_probe_override(Some(Arc::new(move |target| {
+            rec_clone.lock().unwrap().push(target);
+            Ok(target.min(runway_blocks))
+        })));
+        assert!(
+            !adapter.try_grow_pool(1),
+            "zero-headroom probe must decline growth cleanly"
+        );
+        assert_eq!(adapter.block_capacity(), runway_blocks);
+        assert_eq!(*recorded.lock().unwrap(), [max_blocks, extent * 3]);
+    }
+}
+
+// ============================================================================
+// Area 6: `DraftStepper` Metal Solo Verify Tree on fresh-image turns,
+// `<4`-token post-image transitions, and uncommitted `Verified::TreeMetal` Drop
+// ============================================================================
+
+fn build_matching_draft(cfg: &Config) -> Arc<DFlash2Model> {
+    let target = Qwen3_5Config {
+        rope_scaling: None,
+        qwen35_gguf_gdn_layout: None,
+        kv_format: None,
+        vocab_size: cfg.vocab_size as i32,
+        hidden_size: cfg.hidden_size as i32,
+        num_layers: cfg.num_hidden_layers as i32,
+        num_heads: cfg.num_attention_heads as i32,
+        num_kv_heads: cfg.num_key_value_heads as i32,
+        intermediate_size: 64,
+        rms_norm_eps: cfg.rms_norm_eps,
+        head_dim: 8,
+        tie_word_embeddings: false,
+        attention_bias: false,
+        max_position_embeddings: cfg.max_position_embeddings as i32,
+        pad_token_id: 0,
+        eos_token_id: 2,
+        bos_token_id: 1,
+        linear_num_value_heads: 2,
+        linear_num_key_heads: 2,
+        linear_key_head_dim: 8,
+        linear_value_head_dim: 8,
+        linear_conv_kernel_dim: 4,
+        full_attention_interval: cfg.full_attention_interval as i32,
+        partial_rotary_factor: 0.25,
+        rope_theta: cfg.rope_theta(),
+        paged_cache_memory_mb: None,
+        paged_block_size: None,
+        n_mtp_layers: 0,
+    };
+    unsafe { mlx_sys::mlx_seed(0xD2B0_6001) };
+    Arc::new(tiny_dflash2_model_with_block(&target, DFLASH2_DRAFT_PROPOSALS).unwrap())
+}
+
+fn mm_session_tokenizer(dir: &Path) -> Arc<Qwen3Tokenizer> {
+    let mut vocab = serde_json::Map::new();
+    for i in 0..64u32 {
+        let tok = match i {
+            0 => "<|im_start|>".to_string(),
+            3 => "user".to_string(),
+            4 => "assistant".to_string(),
+            5 => "describe".to_string(),
+            7 => "<unk>".to_string(),
+            _ => format!("t{i}"),
+        };
+        vocab.insert(tok, serde_json::json!(i));
+    }
+    // Keep stop tokens out of the active `0..64` logit rows so synthetic turns
+    // always run the full `max_new_tokens` budget without premature EOS.
+    vocab.insert("<|im_end|>".to_string(), serde_json::json!(60_000u32));
+    vocab.insert("<eos>".to_string(), serde_json::json!(60_001u32));
+    vocab.insert("<|image_pad|>".to_string(), serde_json::json!(248_056u32));
+    let added = serde_json::json!([
+        {"id": 0, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 60_000, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 60_001, "content": "<eos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 248_056, "content": "<|image_pad|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+    ]);
+    let tokenizer_json = serde_json::json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": added,
+        "normalizer": null,
+        "pre_tokenizer": {"type": "WhitespaceSplit"},
+        "post_processor": null,
+        "decoder": {"type": "WordPiece", "prefix": "##", "cleanup": false},
+        "model": {
+            "type": "WordLevel",
+            "vocab": vocab,
+            "unk_token": "<unk>"
+        }
+    });
+    let template = "{% for message in messages %}<|im_start|> {{ message.role }} {% if message.content is string %}{{ message.content }}{% else %}{% for item in message.content %}{% if item.type == 'image' %}<|image_pad|> {% else %}{{ item.text }} {% endif %}{% endfor %}{% endif %} <|im_end|> {% endfor %}{% if add_generation_prompt %}<|im_start|> assistant {% endif %}";
+    std::fs::write(
+        dir.join("tokenizer_config.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "chat_template": template,
+            "eos_token": "<|im_end|>"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let tok_path = dir.join("tokenizer.json");
+    std::fs::write(&tok_path, serde_json::to_vec(&tokenizer_json).unwrap()).unwrap();
+    Arc::new(Qwen3Tokenizer::load_from_file_sync(tok_path.to_str().unwrap()).unwrap())
+}
+
+fn image_user_msg(png: &[u8], text: &str) -> ChatMessage {
+    ChatMessage {
+        role: "user".into(),
+        content: text.into(),
+        tool_calls: None,
+        tool_call_id: None,
+        is_error: None,
+        reasoning_content: None,
+        thinking_enabled: None,
+        images: Some(vec![png.to_vec().into()]),
+        audio: None,
+    }
+}
+
+#[test]
+fn draft_stepper_metal_tree_fresh_image_greedy_and_sampled_parity() {
+    if !metal_ready() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+
+    // Part 1: Direct `DraftStepper` with `rope_delta != 0 && positions.is_empty()`
+    // crossing `indexer_budget = 64` (prompt len = 70 -> sparse Regime 2/3).
+    {
+        let (_dir, gguf_path) = build_metal_single_pass_fixture();
+        let prompt = prompt_tokens(70, 5);
+
+        let mut tree_inner = open_direct_metal_inner(&gguf_path, 256);
+        let draft = build_matching_draft(&tree_inner.decoder.config);
+        tree_inner.set_draft(Some(Arc::clone(&draft))).unwrap();
+        tree_inner.activate_paged_seq(1).unwrap();
+        tree_inner.decoder.draft_taps_on(&draft).unwrap();
+        let prefill_logits = f32s(
+            &tree_inner
+                .decoder
+                .prefill_chunk(&prompt, None, true)
+                .unwrap(),
+        );
+        tree_inner.decoder.positions.clear();
+        tree_inner.decoder.rope_delta = -48;
+
+        let mut ar_inner = open_direct_metal_inner(&gguf_path, 256);
+        ar_inner.activate_paged_seq(1).unwrap();
+        let ar_prefill = f32s(&ar_inner.decoder.prefill_chunk(&prompt, None, true).unwrap());
+        ar_inner.decoder.positions.clear();
+        ar_inner.decoder.rope_delta = -48;
+
+        let first_tok = argmax(&prefill_logits);
+        assert_eq!(first_tok, argmax(&ar_prefill));
+
+        let mut tree_emitted = vec![first_tok];
+        {
+            let mut stepper = tree_inner
+                .draft_stepper(decoder::DRAFT_VERIFY_ROWS)
+                .unwrap()
+                .expect("draft attached");
+            assert!(
+                stepper.supports_tree_verify(),
+                "fresh-image post-prefill stepper (rope_delta=-48, positions empty) must activate Metal Solo Verify Tree"
+            );
+            assert_eq!(
+                stepper.supports_sampled_tree_verify(),
+                sampled_tree_hw_supported(),
+                "fresh-image post-prefill stepper sampled tree support must match GPU kernel capability"
+            );
+            stepper.observe_emitted_tokens(&prompt);
+            stepper.observe_emitted_tokens(&[first_tok]);
+
+            for _ in 0..3 {
+                let anchor = *tree_emitted.last().unwrap();
+                let res = stepper.verify_tree_greedy(anchor, 8, 7).unwrap();
+                assert!(!res.emitted_tokens.is_empty());
+                assert_eq!(res.accepted_nodes[0], 0);
+                stepper
+                    .commit_tree(&res.accepted_nodes, res.is_contiguous_prefix)
+                    .unwrap();
+                stepper.observe_emitted_tokens(&res.emitted_tokens);
+                tree_emitted.extend_from_slice(&res.emitted_tokens);
+            }
+            stepper.finish().unwrap();
+        }
+        assert!(
+            !tree_inner.decoder.has_pending_tree_commit(),
+            "finish() must drain deferred tree commits cleanly"
+        );
+
+        // Run sequential AR for the exact same number of generated tokens + 1
+        // extra post-finish step to verify KV/GDN/indexer state parity.
+        let mut ar_emitted = vec![first_tok];
+        while ar_emitted.len() < tree_emitted.len() {
+            let logits = f32s(&ar_inner.decoder.step(*ar_emitted.last().unwrap()).unwrap());
+            ar_emitted.push(argmax(&logits));
+        }
+        assert_eq!(
+            tree_emitted, ar_emitted,
+            "greedy Metal Solo Verify Tree with rope_delta=-48 must match sequential AR token-for-token"
+        );
+        let last_tok = *tree_emitted.last().unwrap();
+        let tree_next = f32s(&tree_inner.decoder.step(last_tok).unwrap());
+        let ar_next = f32s(&ar_inner.decoder.step(last_tok).unwrap());
+        let (rel, max_abs) = rel_l2(&tree_next, &ar_next);
+        assert!(
+            rel < 5e-2,
+            "post-finish AR step diverged after Metal Solo Verify Tree: rel_l2={rel} max_abs={max_abs}"
+        );
+        assert_eq!(argmax(&tree_next), argmax(&ar_next));
+    }
+
+    // Part 2: End-to-end fresh-image `session_start` on multimodal Metal Inner
+    // covering BOTH greedy AND sampled (`temperature = 0.8, top_k = 4`) Metal
+    // Solo Verify Tree.
+    {
+        let (_dir, gguf_path) = build_metal_single_pass_mm_fixture();
+        let tok_dir = TempDir::new("qwen4-longctx-mm-tok");
+        let tok = mm_session_tokenizer(tok_dir.path());
+        let img = encode_solid_png(32, 32, [180, 90, 40]);
+        // 8 text tokens after 64 visual tokens -> `last_image_end = 66`,
+        // `prompt_len = 77 >= 68 = 66.next_multiple_of(4)`, so post-prefill
+        // `positions.is_empty() && rope_delta != 0` and sparse Regime 2/3 active!
+        let user_msg = image_user_msg(&img, "describe t10 t11 t12 t13 t14 t15 t16");
+        let cancelled = Arc::new(AtomicBool::new(false));
+
+        let open_mm = |with_draft: bool| {
+            let mut inner = open_direct_metal_mm_inner(&gguf_path, 512);
+            Arc::make_mut(&mut inner.decoder.config).eos_token_id = 60_001;
+            inner.tokenizer = Arc::clone(&tok);
+            if with_draft {
+                let draft = build_matching_draft(&inner.decoder.config);
+                inner.set_draft(Some(draft)).unwrap();
+            }
+            inner
+        };
+
+        // 2a. Fresh-image greedy Metal Solo Verify Tree vs plain AR `session_start`.
+        let mut greedy_tree = open_mm(true);
+        let init_propose_cost_g = greedy_tree.draft.as_ref().unwrap().propose_cost_for_test(1);
+        let greedy_res = session_start(
+            &mut greedy_tree,
+            vec![image_user_msg(&img, "describe t10 t11 t12 t13 t14 t15 t16")],
+            ChatConfig {
+                max_new_tokens: Some(8),
+                temperature: Some(0.0),
+                repetition_penalty: Some(1.0),
+                presence_penalty: Some(0.0),
+                frequency_penalty: Some(0.0),
+                enable_mtp: Some(true),
+                mtp_depth: Some(7),
+                mtp_adaptive_depth: Some(false),
+                reuse_cache: Some(true),
+                report_performance: Some(true),
+                ..Default::default()
+            },
+            &cancelled,
+        )
+        .unwrap();
+
+        let mut greedy_ar = open_mm(false);
+        let ar_res = session_start(
+            &mut greedy_ar,
+            vec![user_msg],
+            ChatConfig {
+                max_new_tokens: Some(8),
+                temperature: Some(0.0),
+                repetition_penalty: Some(1.0),
+                presence_penalty: Some(0.0),
+                frequency_penalty: Some(0.0),
+                enable_mtp: Some(false),
+                reuse_cache: Some(true),
+                ..Default::default()
+            },
+            &cancelled,
+        )
+        .unwrap();
+
+        assert_eq!(greedy_res.num_tokens, 8);
+        assert_eq!(ar_res.num_tokens, 8);
+        assert!(greedy_tree.decoder.rope_delta != 0);
+        assert!(greedy_tree.decoder.positions.is_empty());
+        assert!(!greedy_tree.decoder.has_pending_tree_commit());
+        assert!(
+            greedy_tree
+                .draft
+                .as_ref()
+                .unwrap()
+                .propose_cost_for_test(1)
+                .to_bits()
+                != init_propose_cost_g.to_bits(),
+            "fresh-image greedy session_start must run Metal Solo Verify Tree (updating propose_cost)"
+        );
+        assert_eq!(
+            greedy_tree.decoder.history, greedy_ar.decoder.history,
+            "fresh-image greedy Metal Solo Verify Tree history must match AR exactly"
+        );
+        assert_eq!(greedy_res.raw_text, ar_res.raw_text);
+        drop(greedy_tree);
+        drop(greedy_ar);
+
+        // 2b. Fresh-image SAMPLED (`temperature = 0.8, top_k = 4`) Metal Solo Verify Tree.
+        let mut sampled_tree = open_mm(true);
+        let init_propose_cost_s = sampled_tree
+            .draft
+            .as_ref()
+            .unwrap()
+            .propose_cost_for_test(1);
+        let sampled_res = session_start(
+            &mut sampled_tree,
+            vec![image_user_msg(&img, "describe t10 t11 t12 t13 t14 t15 t16")],
+            ChatConfig {
+                max_new_tokens: Some(8),
+                temperature: Some(0.8),
+                top_k: Some(4),
+                top_p: Some(1.0),
+                min_p: Some(0.0),
+                repetition_penalty: Some(1.0),
+                presence_penalty: Some(0.0),
+                frequency_penalty: Some(0.0),
+                enable_mtp: Some(true),
+                mtp_depth: Some(7),
+                mtp_adaptive_depth: Some(false),
+                reuse_cache: Some(true),
+                report_performance: Some(true),
+                ..Default::default()
+            },
+            &cancelled,
+        )
+        .unwrap();
+        assert_eq!(sampled_res.num_tokens, 8);
+        assert!(sampled_tree.decoder.rope_delta != 0);
+        assert!(sampled_tree.decoder.positions.is_empty());
+        assert!(!sampled_tree.decoder.has_pending_tree_commit());
+        assert!(
+            sampled_res
+                .performance
+                .as_ref()
+                .and_then(|p| p.mtp_cycles)
+                .unwrap_or(0)
+                > 0,
+            "sampled fresh-image turn must run speculative cycles"
+        );
+        if sampled_tree_hw_supported() {
+            assert!(
+                sampled_tree
+                    .draft
+                    .as_ref()
+                    .unwrap()
+                    .propose_cost_for_test(1)
+                    .to_bits()
+                    != init_propose_cost_s.to_bits(),
+                "fresh-image sampled session_start must execute Metal Solo Verify Tree (updating propose_cost)"
+            );
+        }
+
+        // Verify post-sampled-tree KV/GDN state matches cold AR replaying the
+        // exact same generated tokens on a fresh multimodal Inner!
+        let prompt_len = sampled_res.prompt_tokens as usize;
+        let gen_tokens = sampled_tree.decoder.history[prompt_len..].to_vec();
+        assert!(
+            gen_tokens.len() == 7 || gen_tokens.len() == 8,
+            "expected 7 or 8 forwarded tokens in decoder.history, got {}",
+            gen_tokens.len()
+        );
+        let next_tok = gen_tokens[0];
+        let mut replay_ar = open_mm(false);
+        let _ = session_start(
+            &mut replay_ar,
+            vec![image_user_msg(&img, "describe t10 t11 t12 t13 t14 t15 t16")],
+            ChatConfig {
+                max_new_tokens: Some(1),
+                temperature: Some(0.0),
+                enable_mtp: Some(false),
+                reuse_cache: Some(true),
+                ..Default::default()
+            },
+            &cancelled,
+        )
+        .unwrap();
+        assert_eq!(replay_ar.decoder.history.len(), prompt_len);
+        for &t in &gen_tokens {
+            let _ = replay_ar.decoder.step(t).unwrap();
+        }
+        let sampled_next = f32s(&sampled_tree.decoder.step(next_tok).unwrap());
+        let replay_next = f32s(&replay_ar.decoder.step(next_tok).unwrap());
+        let (rel, max_abs) = rel_l2(&sampled_next, &replay_next);
+        assert!(
+            rel < 5e-2,
+            "post-sampled-tree KV/GDN state diverged from cold AR replay: rel_l2={rel} max_abs={max_abs}"
+        );
+        assert_eq!(argmax(&sampled_next), argmax(&replay_next));
+    }
+}
+
+#[test]
+fn draft_stepper_post_image_sub4_transition_activates_metal_tree_with_sam_sync() {
+    if !metal_ready() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let (_dir, gguf_path) = build_metal_single_pass_fixture();
+
+    // Prompt len = 70 with a repeating 8-token suffix pattern (for SAM lookup),
+    // and `media_prompt_len = 70` -> `aligned = 70.next_multiple_of(4) = 72 > 70`,
+    // so `positions` stays non-empty at turn start (`<4`-token post-image window).
+    let mut prompt = prompt_tokens(54, 11);
+    let pattern = [12u32, 19, 27, 35, 41, 48, 53, 59];
+    prompt.extend_from_slice(&pattern);
+    prompt.extend_from_slice(&pattern);
+    assert_eq!(prompt.len(), 70);
+
+    let mut inner = open_direct_metal_inner(&gguf_path, 256);
+    let draft = build_matching_draft(&inner.decoder.config);
+    inner.set_draft(Some(Arc::clone(&draft))).unwrap();
+    inner.activate_paged_seq(1).unwrap();
+    inner.decoder.draft_taps_on(&draft).unwrap();
+    let prefill_logits = f32s(&inner.decoder.prefill_chunk(&prompt, None, true).unwrap());
+    inner.decoder.media_prompt_len = prompt.len(); // aligned = 72 > 70
+    inner.decoder.positions = (0..prompt.len()).map(|i| [i as i64; 3]).collect();
+    inner.decoder.rope_delta = -48;
+
+    // Matching AR reference with identical initial media_prompt_len / positions / rope_delta.
+    let mut ar = open_direct_metal_inner(&gguf_path, 256);
+    ar.activate_paged_seq(1).unwrap();
+    let ar_prefill = f32s(&ar.decoder.prefill_chunk(&prompt, None, true).unwrap());
+    ar.decoder.media_prompt_len = prompt.len();
+    ar.decoder.positions = (0..prompt.len()).map(|i| [i as i64; 3]).collect();
+    ar.decoder.rope_delta = -48;
+
+    let first_tok = argmax(&prefill_logits);
+    assert_eq!(first_tok, argmax(&ar_prefill));
+    let greedy_params = extract_chat_params(&ChatConfig {
+        temperature: Some(0.0),
+        ..Default::default()
+    });
+
+    let mut emitted = vec![first_tok];
+    {
+        let mut stepper = inner
+            .draft_stepper(decoder::DRAFT_VERIFY_ROWS)
+            .unwrap()
+            .expect("draft attached");
+        assert!(
+            !stepper.decoder().positions.is_empty(),
+            "positions must stay populated while history.len() (70) < aligned (72)"
+        );
+        assert!(
+            !stepper.supports_tree_verify(),
+            "cycle 0 with !positions.is_empty() must run linear fallback"
+        );
+        assert!(!stepper.supports_sampled_tree_verify());
+
+        // Drive linear fallback cycles WITHOUT calling `observe_emitted_tokens`
+        // (matching the engine loop when `supports_tree_verify()` is false)
+        // until `history.len() >= 72` clears `positions` and activates tree mode!
+        let mut linear_cycles = 0usize;
+        while !stepper.supports_tree_verify() {
+            let anchor = *emitted.last().unwrap();
+            let mut proposal = stepper
+                .propose(anchor, 3, &greedy_params, &mut rand::rng())
+                .unwrap();
+            let mut verify_ids = vec![anchor];
+            verify_ids.extend(proposal.draft_ids.iter().map(|&d| d as u32));
+            let logits = stepper.verify(&verify_ids).unwrap().logits;
+            let (k, boundary) = accept_dspark_proposal(
+                &logits,
+                &mut proposal,
+                &emitted,
+                &greedy_params,
+                &mut rand::rng(),
+                None,
+            )
+            .unwrap();
+            stepper.commit(1 + k, verify_ids.len()).unwrap();
+            emitted.extend_from_slice(&verify_ids[1..1 + k]);
+            emitted.push(boundary);
+            linear_cycles += 1;
+            assert!(
+                linear_cycles <= 3,
+                "post-image sub-4 transition must clear positions within <= 2 linear cycles"
+            );
+        }
+        assert!(linear_cycles >= 1);
+        assert!(
+            stepper.decoder().positions.is_empty(),
+            "crossing aligned=72 must clear decoder.positions"
+        );
+        assert!(stepper.decoder().history.len() >= 72);
+        assert!(stepper.supports_tree_verify());
+        assert_eq!(
+            stepper.supports_sampled_tree_verify(),
+            sampled_tree_hw_supported()
+        );
+
+        // Now run 2 Metal Solo Verify Tree cycles: `verify_tree_metal_impl`
+        // lazily syncs SAM `lookup_index` from `decoder.history + anchor`!
+        for _ in 0..2 {
+            let anchor = *emitted.last().unwrap();
+            let res = stepper.verify_tree_greedy(anchor, 8, 7).unwrap();
+            assert!(!res.emitted_tokens.is_empty());
+            stepper
+                .commit_tree(&res.accepted_nodes, res.is_contiguous_prefix)
+                .unwrap();
+            stepper.observe_emitted_tokens(&res.emitted_tokens);
+            emitted.extend_from_slice(&res.emitted_tokens);
+        }
+        stepper.finish().unwrap();
+    }
+    assert!(!inner.decoder.has_pending_tree_commit());
+    assert!(inner.decoder.positions.is_empty());
+
+    // Sequential AR reference must reproduce every emitted token + 2 post-finish steps.
+    let mut ar_emitted = vec![first_tok];
+    while ar_emitted.len() < emitted.len() {
+        let l = f32s(&ar.decoder.step(*ar_emitted.last().unwrap()).unwrap());
+        ar_emitted.push(argmax(&l));
+    }
+    assert_eq!(
+        emitted, ar_emitted,
+        "linear -> Metal Solo Verify Tree post-image transition must match AR exactly"
+    );
+    let mut tok = *emitted.last().unwrap();
+    for step_idx in 0..2 {
+        let l_got = f32s(&inner.decoder.step(tok).unwrap());
+        let l_ar = f32s(&ar.decoder.step(tok).unwrap());
+        let (rel, max_abs) = rel_l2(&l_got, &l_ar);
+        assert!(
+            rel < 5e-2,
+            "post-transition AR step {step_idx} diverged: rel_l2={rel} max_abs={max_abs}"
+        );
+        assert_eq!(argmax(&l_got), argmax(&l_ar));
+        tok = argmax(&l_ar);
+    }
+}
+
+#[test]
+fn draft_stepper_drop_uncommitted_tree_metal_rolls_back_cleanly() {
+    if !metal_ready() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let (_dir, gguf_path) = build_metal_single_pass_fixture();
+    let prompt = prompt_tokens(70, 23);
+
+    let mut inner = open_direct_metal_inner(&gguf_path, 256);
+    let draft = build_matching_draft(&inner.decoder.config);
+    inner.set_draft(Some(Arc::clone(&draft))).unwrap();
+    inner.activate_paged_seq(1).unwrap();
+    inner.decoder.draft_taps_on(&draft).unwrap();
+    let prefill_logits = f32s(&inner.decoder.prefill_chunk(&prompt, None, true).unwrap());
+    inner.decoder.positions.clear();
+    inner.decoder.rope_delta = -48;
+
+    // Untouched AR twin for parity after uncommitted-tree rollback.
+    let mut ar = open_direct_metal_inner(&gguf_path, 256);
+    ar.activate_paged_seq(1).unwrap();
+    let _ = f32s(&ar.decoder.prefill_chunk(&prompt, None, true).unwrap());
+    ar.decoder.positions.clear();
+    ar.decoder.rope_delta = -48;
+
+    let anchor = argmax(&prefill_logits);
+    let history_before = inner.decoder.history.clone();
+    let kv_before = inner
+        .decoder
+        .paged
+        .as_ref()
+        .unwrap()
+        .request_tokens()
+        .to_vec();
+
+    // 1. Call `verify_tree_greedy` (writes `tree_nodes` KV tokens into the
+    //    paged pool), then drop `DraftStepper` WITHOUT calling `commit_tree`
+    //    or `finish()`. `Drop` must roll back KV tokens and clear pending state.
+    {
+        let mut stepper = inner
+            .draft_stepper(decoder::DRAFT_VERIFY_ROWS)
+            .unwrap()
+            .expect("draft attached");
+        assert!(stepper.supports_tree_verify());
+        let res = stepper.verify_tree_greedy(anchor, 8, 7).unwrap();
+        assert!(res.tree_nodes >= 2);
+        let kv_during = stepper
+            .decoder()
+            .paged
+            .as_ref()
+            .unwrap()
+            .request_tokens()
+            .len();
+        assert_eq!(
+            kv_during,
+            kv_before.len() + res.tree_nodes,
+            "uncommitted verify_tree_greedy must hold tentative KV tokens until commit or drop"
+        );
+    }
+
+    assert_eq!(
+        inner.decoder.history, history_before,
+        "dropping uncommitted Verified::TreeMetal must preserve decoder.history"
+    );
+    assert_eq!(
+        inner.decoder.paged.as_ref().unwrap().request_tokens(),
+        kv_before.as_slice(),
+        "dropping uncommitted Verified::TreeMetal must roll back KV request_tokens"
+    );
+    assert!(
+        !inner.decoder.has_pending_tree_commit(),
+        "drop must not leave a pending deferred tree commit"
+    );
+    assert!(
+        inner
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .pending_pool_write_arrays_for_eval()
+            .is_empty(),
+        "drop must not leave dangling pending pool writes"
+    );
+
+    // 2. Verify decoder is completely unpoisoned: 2 AR steps match untouched AR.
+    let mut tok = anchor;
+    for step_idx in 0..2 {
+        let got_l = f32s(&inner.decoder.step(tok).unwrap());
+        let ref_l = f32s(&ar.decoder.step(tok).unwrap());
+        let (rel, max_abs) = rel_l2(&got_l, &ref_l);
+        assert!(
+            rel < 5e-2,
+            "AR step {step_idx} after uncommitted tree drop diverged: rel_l2={rel} max_abs={max_abs}"
+        );
+        assert_eq!(argmax(&got_l), argmax(&ref_l));
+        tok = argmax(&ref_l);
+    }
+
+    // 3. Also verify dropping AFTER `commit_tree` without `finish()` flushes
+    //    deferred taps and pending commits cleanly without poisoning the lane.
+    {
+        let mut stepper = inner
+            .draft_stepper(decoder::DRAFT_VERIFY_ROWS)
+            .unwrap()
+            .expect("draft attached");
+        assert!(stepper.supports_tree_verify());
+        let res = stepper.verify_tree_greedy(tok, 8, 7).unwrap();
+        stepper
+            .commit_tree(&res.accepted_nodes, res.is_contiguous_prefix)
+            .unwrap();
+        // Drop without calling `finish()`.
+    }
+    assert!(
+        !inner.decoder.has_pending_tree_commit(),
+        "dropping committed DraftStepper without finish() must drain pending tree commits"
+    );
+    let lane_ctx = inner
+        .draft_lane_context(1)
+        .expect("seq 1 draft lane must exist");
+    assert_eq!(
+        lane_ctx.token_history(),
+        inner.decoder.history.as_slice(),
+        "dropping committed DraftStepper without finish() must flush deferred taps into draft context"
+    );
+}
+
+// ============================================================================
+// Area 7: Codex Round 1 adversarial review regressions:
+// 1. Non-destructive optional Metal tree KV reservation + 1-row SSD fallback
+// 2. Checked post-eval GPU stream sync in `propose_solo_tree_metal_fused`
+// 3. Metal BF16 vision identity invalidates prior `qwen4-vision-v1` caches
+// ============================================================================
+
+fn make_longctx_ssd_plan(
+    c: &Config,
+    virtual_window_tokens: u32,
+    physical_window_tokens: u32,
+    hot_slots_per_layer: u32,
+) -> SsdKvPlan {
+    let num_layers = full_attention_layers(c);
+    let max_logical_blocks = virtual_window_tokens.div_ceil(SSD_KV_PAGE_TOKENS as u32);
+    let num_idx_pages = max_logical_blocks.div_ceil(SSD_KV_INDEX_ROWS_PER_PAGE as u32);
+    let index_bytes =
+        (num_layers as u64) * u64::from(num_idx_pages) * (SSD_KV_INDEX_PAGE_BYTES as u64);
+    let hot_bytes =
+        (num_layers as u64) * u64::from(hot_slots_per_layer) * (SSD_KV_RECORD_BYTES as u64);
+    SsdKvPlan {
+        virtual_window_tokens,
+        physical_window_tokens,
+        num_layers,
+        hot_slots_per_layer,
+        index_bytes,
+        budget_bytes: index_bytes + hot_bytes + (16 << 20),
+    }
+}
+
+fn open_direct_metal_int8_inner(
+    gguf_path: &Path,
+    initial_blocks: u32,
+    max_blocks: u32,
+    physical_window: u32,
+    ssd_kv_plan: Option<SsdKvPlan>,
+    context_window: usize,
+) -> Inner {
+    let mut inner = open_direct_metal_inner(gguf_path, context_window);
+    Arc::make_mut(&mut inner.decoder.config).kv_format = KvFormat::Int8;
+    let c = inner.decoder.config.as_ref().clone();
+    let adapter = paged::create_with_blocks(&c, initial_blocks, max_blocks).unwrap();
+    let bytes_per_block = adapter.bytes_per_block().unwrap();
+    inner.decoder.paged = Some(adapter);
+    inner.decoder.context_window = context_window;
+
+    let mut memory_plan = MemoryPlan::with_dynamic(memory::WORKING_BYTES);
+    memory_plan.pool = Some(PoolPlan {
+        max_blocks,
+        runway_blocks: initial_blocks,
+        bytes_per_block,
+        lane: LanePlan {
+            window: ContextBounds {
+                window: c.served_context_tokens().max(physical_window),
+                resident: physical_window,
+            },
+            lane_bytes: memory::row_state_bytes(&c),
+            extent_pages: 0,
+            capacity_pages: u64::from(max_blocks),
+            kv_bytes: u64::from(max_blocks) * bytes_per_block,
+            transient_bytes: 0,
+            minimum_bytes: 0,
+        },
+        lanes: 1,
+    });
+    inner.memory_plan = memory_plan;
+    inner.ssd_kv_plan = ssd_kv_plan;
+    inner.in_chat_barrier = true;
+    inner
+}
+
+#[test]
+fn draft_stepper_metal_tree_shrinks_without_evicting_or_migrating_and_falls_back_to_ssd() {
+    if !metal_ready() || mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let (_dir, gguf_path) = build_metal_single_pass_fixture();
+    let probe_inner = open_direct_metal_inner(&gguf_path, 256);
+    let mut int8_cfg = probe_inner.decoder.config.as_ref().clone();
+    int8_cfg.kv_format = KvFormat::Int8;
+    let draft = build_matching_draft(&int8_cfg);
+    drop(probe_inner);
+
+    let virtual_window = 512u32;
+    let physical_window = 320u32;
+    let ssd_plan = make_longctx_ssd_plan(&int8_cfg, virtual_window, physical_window, 36);
+
+    // ------------------------------------------------------------------
+    // Part A: Pool fits 4 rows but NOT 12 rows (idle Peer B holds blocks 4..5
+    // in a 6-block pool, Owner A is at position 124 with 4 free slots left in
+    // block 3, and `ssd_kv_plan` is armed). Optional tree reservation MUST
+    // shrink cleanly to `<= 4` rows WITHOUT evicting Peer B and WITHOUT
+    // migrating to `SsdKvPool`.
+    // ------------------------------------------------------------------
+    {
+        let mut cand = open_direct_metal_int8_inner(
+            &gguf_path,
+            6,
+            6,
+            physical_window,
+            Some(ssd_plan),
+            virtual_window as usize,
+        );
+        cand.set_draft(Some(Arc::clone(&draft))).unwrap();
+
+        let mut ar = open_direct_metal_int8_inner(
+            &gguf_path,
+            16,
+            16,
+            virtual_window,
+            None,
+            virtual_window as usize,
+        );
+
+        // Park idle Peer B (seq 2, 2 blocks = 64 tokens) in `cand.rows`.
+        let peer_prompt = prompt_tokens(64, 7);
+        cand.activate_paged_seq(2).unwrap();
+        let _ = cand
+            .decoder
+            .prefill_chunk(&peer_prompt, None, true)
+            .unwrap();
+        assert_eq!(
+            cand.decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .block_table_for(2)
+                .unwrap()
+                .num_blocks(),
+            2
+        );
+
+        // Activate Owner A (seq 1) with 124 tokens -> 4 blocks (128 slots, 4 free).
+        // Total pool usage = 2 + 4 = 6/6 blocks!
+        let owner_prompt = prompt_tokens(124, 19);
+        cand.activate_paged_seq(1).unwrap();
+        cand.decoder.draft_taps_on(&draft).unwrap();
+        assert!(cand.rows.contains_key(&2), "Peer B must be parked in rows");
+        let p_cand = f32s(
+            &cand
+                .decoder
+                .prefill_chunk(&owner_prompt, None, true)
+                .unwrap(),
+        );
+
+        ar.activate_paged_seq(1).unwrap();
+        let p_ar = f32s(&ar.decoder.prefill_chunk(&owner_prompt, None, true).unwrap());
+        let first_tok = argmax(&p_cand);
+        assert_eq!(first_tok, argmax(&p_ar));
+
+        let mut emitted = vec![first_tok];
+        {
+            let mut stepper = cand
+                .draft_stepper(decoder::DRAFT_VERIFY_ROWS)
+                .unwrap()
+                .expect("draft attached");
+            assert!(stepper.supports_tree_verify());
+            stepper.observe_emitted_tokens(&owner_prompt);
+            stepper.observe_emitted_tokens(&[first_tok]);
+
+            let res = stepper.verify_tree_greedy(first_tok, 12, 11).unwrap();
+            assert!(
+                res.tree_nodes <= 4,
+                "optional 12-node tree must shrink to <= 4 rows fitting current block, got {}",
+                res.tree_nodes
+            );
+            assert!(
+                stepper.decoder().paged.is_some() && stepper.decoder().ssd_kv.is_none(),
+                "shrinking optional wider tree must NOT trigger SSD KV migration"
+            );
+            stepper
+                .commit_tree(&res.accepted_nodes, res.is_contiguous_prefix)
+                .unwrap();
+            emitted.extend_from_slice(&res.emitted_tokens);
+            stepper.finish().unwrap();
+        }
+        assert!(
+            cand.evicted_barrier_seqs.is_empty(),
+            "shrinking optional wider tree must NOT evict idle Peer B, evicted={:?}",
+            cand.evicted_barrier_seqs
+        );
+        assert!(
+            cand.rows.contains_key(&2)
+                && cand
+                    .decoder
+                    .paged
+                    .as_ref()
+                    .unwrap()
+                    .block_table_for(2)
+                    .is_some(),
+            "idle Peer B must remain resident in rows and LayerKVPool"
+        );
+        let mut ar_emitted = vec![first_tok];
+        while ar_emitted.len() < emitted.len() {
+            let l = f32s(&ar.decoder.step(*ar_emitted.last().unwrap()).unwrap());
+            ar_emitted.push(argmax(&l));
+        }
+        assert_eq!(
+            emitted, ar_emitted,
+            "shrunk Metal verify tree must match AR token-for-token"
+        );
+
+        // Part A2: Advance Owner A to exact block boundary (128 tokens, 0 free
+        // slots while Peer B still holds blocks 4..5). Now even 1 row cannot fit,
+        // so `ensure_kv_headroom(..., 129)` evicts Peer B and runs a 1-node
+        // root-only Metal verify tree without migrating to SSD!
+        let mut tok = *emitted.last().unwrap();
+        while cand.decoder.history.len() < 128 {
+            let l_c = f32s(&cand.decoder.step(tok).unwrap());
+            let l_a = f32s(&ar.decoder.step(tok).unwrap());
+            tok = argmax(&l_a);
+            assert_eq!(argmax(&l_c), tok);
+        }
+        assert_eq!(cand.decoder.history.len(), 128);
+        assert!(cand.rows.contains_key(&2));
+        {
+            let mut stepper = cand
+                .draft_stepper(decoder::DRAFT_VERIFY_ROWS)
+                .unwrap()
+                .expect("draft attached");
+            assert!(stepper.supports_tree_verify());
+            let res = stepper.verify_tree_greedy(tok, 12, 11).unwrap();
+            assert_eq!(
+                res.tree_nodes, 1,
+                "1-row barrier reclaim must fall back to 1-node root-only Metal tree"
+            );
+            assert_eq!(res.accepted_nodes, vec![0]);
+            assert_eq!(res.emitted_tokens.len(), 1);
+            assert!(
+                stepper.decoder().paged.is_some() && stepper.decoder().ssd_kv.is_none(),
+                "evicting idle Peer B should satisfy 1 row in RAM without migrating to SSD"
+            );
+            stepper
+                .commit_tree(&res.accepted_nodes, res.is_contiguous_prefix)
+                .unwrap();
+            let l_a = f32s(&ar.decoder.step(tok).unwrap());
+            assert_eq!(res.emitted_tokens[0], argmax(&l_a));
+            stepper.finish().unwrap();
+        }
+        assert!(
+            cand.evicted_barrier_seqs.contains(&2),
+            "genuine 1-row shortage must reclaim idle Peer B"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Part B: Headroom-capped dynamic pool (`initial = 6, max = 10`, probe
+    // capped at `6` blocks = 192 tokens) with `ssd_kv_plan` active at
+    // `position = 192` (0 free slots, `192 + 16 = 208 <= physical_window = 320`
+    // so `supports_tree_verify()` is `true`). Even 1 row cannot fit -> final
+    // 1-row `ensure_kv_headroom` migrates to `SsdKvPool` -> `verify_tree_greedy`
+    // + `commit_tree` succeeds via the 1-row SSD anchor fallback (instead of
+    // aborting!), `supports_tree_verify()` flips to `false`, and subsequent
+    // linear SSD cycles match AR token-for-token!
+    // ------------------------------------------------------------------
+    {
+        let mut cand = open_direct_metal_int8_inner(
+            &gguf_path,
+            6,
+            10,
+            physical_window,
+            Some(ssd_plan),
+            virtual_window as usize,
+        );
+        {
+            let adapter = cand.decoder.paged.as_mut().unwrap();
+            adapter.set_extent_growth(1);
+            adapter.set_grow_headroom_probe_override(Some(Arc::new(|req| Ok(req.min(6)))));
+        }
+        cand.set_draft(Some(Arc::clone(&draft))).unwrap();
+
+        let mut ar = open_direct_metal_int8_inner(
+            &gguf_path,
+            16,
+            16,
+            virtual_window,
+            None,
+            virtual_window as usize,
+        );
+
+        let prompt_192 = prompt_tokens(192, 41);
+        cand.activate_paged_seq(1).unwrap();
+        cand.decoder.draft_taps_on(&draft).unwrap();
+        let p_cand = f32s(&cand.decoder.prefill_chunk(&prompt_192, None, true).unwrap());
+
+        ar.activate_paged_seq(1).unwrap();
+        let p_ar = f32s(&ar.decoder.prefill_chunk(&prompt_192, None, true).unwrap());
+        let first_tok = argmax(&p_cand);
+        assert_eq!(first_tok, argmax(&p_ar));
+        assert!(cand.decoder.paged.is_some() && cand.decoder.ssd_kv.is_none());
+
+        let greedy_params = extract_chat_params(&ChatConfig {
+            temperature: Some(0.0),
+            ..Default::default()
+        });
+        let mut emitted = vec![first_tok];
+        {
+            let mut stepper = cand
+                .draft_stepper(decoder::DRAFT_VERIFY_ROWS)
+                .unwrap()
+                .expect("draft attached");
+            assert!(
+                stepper.supports_tree_verify(),
+                "192 + 16 <= 320 starts with Metal tree verify active"
+            );
+            stepper.observe_emitted_tokens(&prompt_192);
+            stepper.observe_emitted_tokens(&[first_tok]);
+
+            let res = stepper
+                .verify_tree_greedy(first_tok, 12, 11)
+                .expect("1-row SSD migration fallback must succeed instead of aborting the turn");
+            assert_eq!(res.tree_nodes, 1);
+            assert_eq!(res.accepted_nodes, vec![0]);
+            assert_eq!(res.emitted_tokens.len(), 1);
+            assert_eq!(res.draft_count, 0);
+            assert_eq!(res.accepted_draft_count, 0);
+            assert!(res.is_contiguous_prefix);
+            assert!(
+                stepper.decoder().paged.is_none() && stepper.decoder().ssd_kv.is_some(),
+                "final 1-row ensure_kv_headroom must have migrated lane to SsdKvPool"
+            );
+
+            // Commit 1-row SSD fallback cleanly via `commit_tree`.
+            stepper
+                .commit_tree(&res.accepted_nodes, res.is_contiguous_prefix)
+                .unwrap();
+            emitted.extend_from_slice(&res.emitted_tokens);
+            assert_eq!(stepper.decoder().history.len(), 193);
+            assert_eq!(
+                stepper
+                    .decoder()
+                    .ssd_kv
+                    .as_ref()
+                    .unwrap()
+                    .request_tokens()
+                    .len(),
+                193
+            );
+            assert!(
+                !stepper.supports_tree_verify(),
+                "supports_tree_verify must flip to false once migrated to SsdKvPool"
+            );
+            assert!(
+                !stepper.supports_sampled_tree_verify(),
+                "supports_sampled_tree_verify must flip to false once migrated to SsdKvPool"
+            );
+
+            // Continue seamlessly on SSD-backed linear speculation for 2 cycles.
+            for _ in 0..2 {
+                let anchor = *emitted.last().unwrap();
+                let mut proposal = stepper
+                    .propose(anchor, 3, &greedy_params, &mut rand::rng())
+                    .unwrap();
+                let mut verify_ids = vec![anchor];
+                verify_ids.extend(proposal.draft_ids.iter().map(|&d| d as u32));
+                let logits = stepper.verify(&verify_ids).unwrap().logits;
+                let (k, boundary) = accept_dspark_proposal(
+                    &logits,
+                    &mut proposal,
+                    &emitted,
+                    &greedy_params,
+                    &mut rand::rng(),
+                    None,
+                )
+                .unwrap();
+                stepper.commit(1 + k, verify_ids.len()).unwrap();
+                emitted.extend_from_slice(&verify_ids[1..1 + k]);
+                emitted.push(boundary);
+            }
+            stepper.finish().unwrap();
+        }
+        assert!(cand.decoder.paged.is_none() && cand.decoder.ssd_kv.is_some());
+
+        let mut ar_emitted = vec![first_tok];
+        while ar_emitted.len() < emitted.len() {
+            let l = f32s(&ar.decoder.step(*ar_emitted.last().unwrap()).unwrap());
+            ar_emitted.push(argmax(&l));
+        }
+        assert_eq!(
+            emitted, ar_emitted,
+            "1-row SSD fallback + subsequent SSD linear speculative cycles must match AR exactly"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Part B2: Aborting an uncommitted 1-row SSD fallback via
+    // `commit_tree(&[], false)` must cleanly roll back `decoder.history`
+    // and `ssd_kv` to `position = 192` so subsequent linear steps match AR!
+    // ------------------------------------------------------------------
+    {
+        let mut cand = open_direct_metal_int8_inner(
+            &gguf_path,
+            6,
+            10,
+            physical_window,
+            Some(ssd_plan),
+            virtual_window as usize,
+        );
+        {
+            let adapter = cand.decoder.paged.as_mut().unwrap();
+            adapter.set_extent_growth(1);
+            adapter.set_grow_headroom_probe_override(Some(Arc::new(|req| Ok(req.min(6)))));
+        }
+        cand.set_draft(Some(Arc::clone(&draft))).unwrap();
+        let prompt_192 = prompt_tokens(192, 41);
+        cand.activate_paged_seq(1).unwrap();
+        cand.decoder.draft_taps_on(&draft).unwrap();
+        let p_cand = f32s(&cand.decoder.prefill_chunk(&prompt_192, None, true).unwrap());
+        let first_tok = argmax(&p_cand);
+
+        {
+            let mut stepper = cand
+                .draft_stepper(decoder::DRAFT_VERIFY_ROWS)
+                .unwrap()
+                .expect("draft attached");
+            let res = stepper.verify_tree_greedy(first_tok, 12, 11).unwrap();
+            assert_eq!(res.tree_nodes, 1);
+            assert!(stepper.decoder().ssd_kv.is_some());
+            // Abort the uncommitted 1-row SSD fallback via `commit_tree(&[], false)`.
+            stepper.commit_tree(&[], false).unwrap();
+            assert_eq!(
+                stepper.decoder().history.len(),
+                192,
+                "aborting 1-row SSD fallback must restore decoder.history to 192"
+            );
+            assert_eq!(
+                stepper
+                    .decoder()
+                    .ssd_kv
+                    .as_ref()
+                    .unwrap()
+                    .request_tokens()
+                    .len(),
+                192,
+                "aborting 1-row SSD fallback must roll back SsdKvPool to 192"
+            );
+            // Re-verifying `first_tok` linearly on SSD must reproduce the exact same token!
+            let logits = stepper.verify(&[first_tok]).unwrap().logits;
+            let row0 = f32s(&logits.slice_axis(1, 0, 1).unwrap());
+            assert_eq!(argmax(&row0), res.emitted_tokens[0]);
+            stepper.commit(1, 1).unwrap();
+            stepper.finish().unwrap();
+        }
+        assert_eq!(cand.decoder.history.len(), 193);
+    }
+
+    // ------------------------------------------------------------------
+    // Part C: Same headroom-capped SSD migration boundary driven end-to-end
+    // through `ChatBackend::run_paged_turn` in SAMPLED mode (`temperature = 0.8,
+    // top_k = 4`): starts at 184 tokens (`184 + 8 = 192` fits `admit_paged_speculative_decode`
+    // in RAM!), runs sampled Metal Solo Verify Tree cycles shrinking into the
+    // remaining slots up to 192, then crosses 192 inside `verify_tree_metal_impl`
+    // -> `verify_anchor_linear_ssd_sampled` + `commit_tree(&[0], true)` and
+    // finishes the remaining tokens on `SsdKvPool`!
+    // ------------------------------------------------------------------
+    {
+        let mut cand = open_direct_metal_int8_inner(
+            &gguf_path,
+            6,
+            10,
+            physical_window,
+            Some(ssd_plan),
+            virtual_window as usize,
+        );
+        {
+            let adapter = cand.decoder.paged.as_mut().unwrap();
+            adapter.set_extent_growth(1);
+            adapter.set_grow_headroom_probe_override(Some(Arc::new(|req| Ok(req.min(6)))));
+        }
+        cand.set_draft(Some(Arc::clone(&draft))).unwrap();
+        let init_propose_cost = cand.draft.as_ref().unwrap().propose_cost_for_test(1);
+        cand.activate_paged_seq(1).unwrap();
+
+        let tok_dir = TempDir::new("qwen4-longctx-ssd-sampled-tok");
+        let tok = mm_session_tokenizer(tok_dir.path());
+        cand.tokenizer = Arc::clone(&tok);
+        Arc::make_mut(&mut cand.decoder.config).eos_token_id = 60_001;
+
+        let prompt_184 = prompt_tokens(184, 53);
+        let chat_cfg = ChatConfig {
+            cache_owner_id: Some("ssd-sampled-owner".to_string()),
+            max_new_tokens: Some(16),
+            max_new_tokens_is_default: Some(true),
+            temperature: Some(0.8),
+            top_k: Some(4),
+            top_p: Some(1.0),
+            min_p: Some(0.0),
+            repetition_penalty: Some(1.0),
+            presence_penalty: Some(0.0),
+            frequency_penalty: Some(0.0),
+            enable_mtp: Some(true),
+            mtp_depth: Some(7),
+            mtp_adaptive_depth: Some(false),
+            reuse_cache: Some(true),
+            ..Default::default()
+        };
+        let mut params = cand.resolve_params(&chat_cfg);
+        params.cache_salt = 1777;
+        params.reuse_cache = true;
+        params.max_new_tokens = 16;
+        let thinking = cand.thinking_setup(&chat_cfg);
+        let plan = TurnPlan {
+            is_delta: false,
+            input_media: MediaCapabilities::NONE,
+            context_media: MediaCapabilities::NONE,
+            use_paged_attention: true,
+            decoder: DecoderPlan::Speculative(SpeculativeKind::DraftModel),
+        };
+        let mut whole_args = WholeTurnArgs {
+            tokens: &prompt_184,
+            tokenizer: &tok,
+            eos_id: 60_001,
+            config: &chat_cfg,
+            params: &params,
+            thinking,
+            plan,
+            sink: None,
+            cancelled: None,
+            media: MediaInputs {
+                images: &[],
+                audio: &[],
+            },
+        };
+        let out = ChatBackend::run_paged_turn(&mut cand, &mut whole_args)
+            .expect("sampled Metal tree hitting 1-row SSD migration must succeed");
+        let TurnOutput::Complete(res) = out else {
+            panic!("expected TurnOutput::Complete");
+        };
+        assert_eq!(res.num_tokens, 16);
+        if sampled_tree_hw_supported() {
+            assert_ne!(
+                cand.draft
+                    .as_ref()
+                    .unwrap()
+                    .propose_cost_for_test(1)
+                    .to_bits(),
+                init_propose_cost.to_bits(),
+                "sampled turn must actually execute Metal Solo Verify Tree before crossing 192 into SSD fallback"
+            );
+        }
+        assert!(
+            cand.decoder.paged.is_none() && cand.decoder.ssd_kv.is_some(),
+            "sampled turn crossing capped pool must finish migrated on SsdKvPool"
+        );
+        assert!(cand.decoder.history.len() >= 199);
+    }
+}
+
+#[test]
+fn solo_tree_propose_fused_checks_post_eval_stream_sync_and_quarantines_owner() {
+    if !metal_ready() || mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let (_dir, gguf_path) = build_metal_single_pass_fixture();
+    let prompt = prompt_tokens(70, 29);
+
+    // Part A: `eval_arrays_with_context("qwen4::solo_tree_propose_fused")`
+    // succeeds, then `synchronize_gpu_streams_checked("qwen4::solo_tree_propose_fused::sync")`
+    // returns an error (simulating a failed deferred KV write command buffer
+    // whose event was already signaled before `array::wait()`). Must fail
+    // closed, discard pending commit + pool writes, quarantine `seq = 1`, and
+    // cause `finalize_paged_turn(true, 0)` to invalidate warm cache!
+    {
+        let mut inner = open_direct_metal_inner(&gguf_path, 256);
+        let draft = build_matching_draft(&inner.decoder.config);
+        inner.set_draft(Some(Arc::clone(&draft))).unwrap();
+        inner.activate_paged_seq(1).unwrap();
+        inner.decoder.draft_taps_on(&draft).unwrap();
+        let prefill_logits = f32s(&inner.decoder.prefill_chunk(&prompt, None, true).unwrap());
+        let first_tok = argmax(&prefill_logits);
+
+        {
+            let mut stepper = inner
+                .draft_stepper(decoder::DRAFT_VERIFY_ROWS)
+                .unwrap()
+                .expect("draft attached");
+            assert!(stepper.supports_tree_verify());
+            stepper.observe_emitted_tokens(&prompt);
+            stepper.observe_emitted_tokens(&[first_tok]);
+
+            // Cycle 1: real Metal solo verify tree + deferred commit arms
+            // `has_pending_tree_commit()` for seq 1.
+            let res1 = stepper.verify_tree_greedy(first_tok, 8, 7).unwrap();
+            stepper
+                .commit_tree(&res1.accepted_nodes, res1.is_contiguous_prefix)
+                .unwrap();
+            assert!(
+                stepper.decoder().has_pending_tree_commit(),
+                "cycle 1 deferred Metal tree commit must leave pending commit armed for cycle 2 fusion"
+            );
+            assert_eq!(stepper.decoder().pending_tree_commit_owner(), Some(1));
+
+            // Cycle 2: inject a post-eval GPU stream sync failure AFTER
+            // `eval_arrays_with_context("qwen4::solo_tree_propose_fused")` returns Ok.
+            let next_anchor = *res1.emitted_tokens.last().unwrap();
+            let err = {
+                let _fail_sync = mlx_core::array::fail_native_call_at(
+                    "qwen4::solo_tree_propose_fused::sync",
+                    "injected_post_eval_metal_stream_fault",
+                );
+                stepper.verify_tree_greedy(next_anchor, 8, 7).err().expect(
+                    "post-eval GPU stream fault in propose_solo_tree_metal_fused must fail closed",
+                )
+            };
+            assert!(
+                err.reason.contains("injected_post_eval_metal_stream_fault"),
+                "unexpected error reason: {}",
+                err.reason
+            );
+            assert!(
+                !stepper.decoder().has_pending_tree_commit(),
+                "failed post-eval sync must discard pending tree commit"
+            );
+            assert!(
+                stepper
+                    .decoder()
+                    .paged
+                    .as_ref()
+                    .unwrap()
+                    .pending_pool_write_arrays_for_eval()
+                    .is_empty(),
+                "failed post-eval sync must discard dirty paged pool writes"
+            );
+            let q_err = stepper
+                .decoder()
+                .check_tree_commit_failed(1)
+                .expect_err("seq 1 must be quarantined via mark_tree_commit_failed");
+            assert!(
+                q_err
+                    .reason
+                    .contains("injected_post_eval_metal_stream_fault")
+            );
+
+            // Even with the one-shot fault guard dropped, seq 1 must fail closed!
+            let retry_err = stepper
+                .verify_tree_greedy(next_anchor, 8, 7)
+                .err()
+                .expect("quarantined seq 1 must fail closed on subsequent verify_tree_greedy");
+            assert!(
+                retry_err
+                    .reason
+                    .contains("injected_post_eval_metal_stream_fault")
+            );
+        }
+
+        // Turn close must observe the quarantine and invalidate warm reuse!
+        inner.finalize_paged_turn(true, 0);
+        assert!(
+            inner.decoder.history.is_empty(),
+            "quarantined seq 1 must invalidate warm decoder history in finalize_paged_turn"
+        );
+        assert!(
+            inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .block_table_for(1)
+                .is_none(),
+            "quarantined seq 1 must release its paged block table in finalize_paged_turn"
+        );
+    }
+
+    // Part B: If `eval_arrays_with_context("qwen4::solo_tree_propose_fused")`
+    // fails AND the rollback `eval_pending_tree_commit` ALSO fails (because
+    // the paged KV adapter hit a GPU sync fault), seq 1 must be quarantined
+    // via `mark_tree_commit_failed` rather than silently discarded.
+    {
+        let mut inner = open_direct_metal_inner(&gguf_path, 256);
+        let draft = build_matching_draft(&inner.decoder.config);
+        inner.set_draft(Some(Arc::clone(&draft))).unwrap();
+        inner.activate_paged_seq(1).unwrap();
+        inner.decoder.draft_taps_on(&draft).unwrap();
+        let prefill_logits = f32s(&inner.decoder.prefill_chunk(&prompt, None, true).unwrap());
+        let first_tok = argmax(&prefill_logits);
+
+        // Arm a pending deferred tree commit with dirty pool writes AND latch
+        // `gpu_sync_faulted` on the adapter so `eval_pending_tree_commit`
+        // inside `eval_res`'s error branch fails closed!
+        let lazy = MxArray::ones(&[2, 8], Some(DType::BFloat16))
+            .unwrap()
+            .add(&MxArray::ones(&[2, 8], Some(DType::BFloat16)).unwrap())
+            .unwrap();
+        inner.decoder.pending_tree_commit_flush.push(lazy);
+        inner.decoder.has_deferred_tree_commit_pool_writes = true;
+        inner.decoder.pending_tree_commit_seq = Some(1);
+        inner
+            .decoder
+            .paged
+            .as_mut()
+            .unwrap()
+            .mark_gpu_sync_faulted();
+
+        {
+            let mut stepper = inner
+                .draft_stepper(decoder::DRAFT_VERIFY_ROWS)
+                .unwrap()
+                .expect("draft attached");
+            let err = {
+                let _fail_eval = mlx_core::array::fail_native_call_at(
+                    "qwen4::solo_tree_propose_fused",
+                    "injected_fused_eval_fail",
+                );
+                stepper
+                    .verify_tree_greedy(first_tok, 8, 7)
+                    .err()
+                    .expect("fused eval failure must propagate")
+            };
+            assert!(err.reason.contains("injected_fused_eval_fail"));
+            assert!(
+                !stepper.decoder().has_pending_tree_commit(),
+                "failed rollback eval_pending_tree_commit must discard pending commit"
+            );
+            let q_err = stepper
+                .decoder()
+                .check_tree_commit_failed(1)
+                .expect_err("failed rollback eval_pending_tree_commit must quarantine seq 1");
+            assert!(
+                q_err.reason.contains("tree_commit_rollback"),
+                "unexpected quarantine error: {}",
+                q_err.reason
+            );
+        }
+    }
+}
+
+#[test]
+fn metal_vision_bf16_identity_invalidates_prior_v1_persisted_prefixes_preserving_text() {
+    if !metal_ready() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let (_mm_dir, mm_gguf) = build_metal_single_pass_mm_fixture();
+    let (_txt_dir, txt_gguf) = build_metal_single_pass_fixture();
+
+    // Open multimodal store to compare prior `qwen4-vision-v1` (metal_bf16 = false)
+    // against upgraded Metal BF16 `qwen4-vision-metal-bf16-v2` (metal_bf16 = true).
+    let mut store = Store::open_fixture(&mm_gguf, None).unwrap();
+    let mut cfg = gguf::config(&store).unwrap();
+    let raw = attach_auxiliary(&mut store, &mut cfg, &mm_gguf, None).unwrap();
+    let (v1_id, v1_fp) = store
+        .vision_identity_parts_for_execution_mode(&raw["vision_config"], false)
+        .expect("multimodal store must compute v1 vision identity");
+    let (v2_id, v2_fp) = store
+        .vision_identity_parts_for_execution_mode(&raw["vision_config"], true)
+        .expect("multimodal store must compute Metal BF16 v2 vision identity");
+    assert_ne!(
+        v1_id, v2_id,
+        "Metal BF16 vision execution tag must change Vision::identity()"
+    );
+    assert_ne!(
+        v1_fp, v2_fp,
+        "Metal BF16 vision execution tag must change Vision::fingerprint()"
+    );
+
+    // Live `Vision` metadata on this host must select the exact active backend tag.
+    let mm_inner = open_direct_metal_mm_inner(&mm_gguf, 256);
+    let expect_metal_bf16 = mlx_core::accelerator::metal_ops_available()
+        && !mlx_core::accelerator::cuda_ops_available();
+    if expect_metal_bf16 {
+        assert_eq!(mm_inner.vision.identity(), Some(v2_id.as_str()));
+        assert_eq!(mm_inner.vision.fingerprint(), v2_fp);
+        assert_ne!(mm_inner.vision.identity(), Some(v1_id.as_str()));
+        assert_ne!(mm_inner.vision.fingerprint(), v1_fp);
+    } else {
+        assert_eq!(mm_inner.vision.identity(), Some(v1_id.as_str()));
+        assert_eq!(mm_inner.vision.fingerprint(), v1_fp);
+    }
+
+    // 1. Persisted disk namespace (`prefix_disk::fingerprint`) must reject
+    //    prior-build `qwen4-vision-v1` media prefixes on Metal BF16 builds.
+    let pool = mm_inner.decoder.paged.as_ref().unwrap().layer_kv_pool();
+    let disk_fp_v1 = prefix_disk::fingerprint(
+        "ckpt-mm-test",
+        None,
+        Some(&v1_id),
+        &mm_inner.decoder.config,
+        pool,
+        32,
+        &[],
+        None,
+        false,
+    )
+    .unwrap();
+    let disk_fp_v2 = prefix_disk::fingerprint(
+        "ckpt-mm-test",
+        None,
+        Some(&v2_id),
+        &mm_inner.decoder.config,
+        pool,
+        32,
+        &[],
+        None,
+        false,
+    )
+    .unwrap();
+    assert_ne!(
+        disk_fp_v1, disk_fp_v2,
+        "prior-build qwen4-vision-v1 disk prefix namespace must NOT match upgraded Metal BF16 namespace"
+    );
+
+    // 2. RAM/block-key media cache (`pass_invariant_media_keys`) must also
+    //    reject prior-build `v1_fp` lookups on upgraded Metal BF16 builds.
+    let mut tokens = prompt_tokens(128, 3);
+    for t in &mut tokens[32..96] {
+        *t = IMAGE_TOKEN_ID as u32;
+    }
+    let image_spans = [(32usize, 96usize)];
+    let image_positions: Vec<(u32, u64)> = (32u32..96)
+        .map(|pos| (pos, 0xDEAD_BEEF_1234_5678u64))
+        .collect();
+    let keys_v1 =
+        prefix_state::pass_invariant_media_keys(&tokens, v1_fp, &image_spans, &image_positions);
+    let keys_v2 =
+        prefix_state::pass_invariant_media_keys(&tokens, v2_fp, &image_spans, &image_positions);
+    assert_eq!(keys_v1.len(), 4);
+    assert_eq!(keys_v2.len(), 4);
+    // Pre-image pure-text block (block 0: tokens 0..32) stays shared, while
+    // the first image-bearing block (block 1) binds `vision_fingerprint` so
+    // the entire post-image prefix-state chain diverges across v1 vs Metal BF16 v2!
+    assert_eq!(
+        keys_v1[0], keys_v2[0],
+        "pure-text block before the first image remains vision-independent"
+    );
+    assert_ne!(
+        keys_v1[1], keys_v2[1],
+        "first image-bearing block key must diverge between v1 and Metal BF16 v2"
+    );
+    assert_ne!(
+        keys_v1, keys_v2,
+        "overall pass_invariant_media_keys must diverge between v1 and Metal BF16 v2"
+    );
+
+    // 3. Pure-text models (`vision_identity == None`) remain 100% untouched on
+    //    `qwen4-prefix-v5`.
+    let txt_inner = open_direct_metal_inner(&txt_gguf, 256);
+    assert_eq!(txt_inner.vision.identity(), None);
+    assert_eq!(txt_inner.vision.fingerprint(), 0);
+    let txt_pool = txt_inner.decoder.paged.as_ref().unwrap().layer_kv_pool();
+    let txt_fp_a = prefix_disk::fingerprint(
+        "ckpt-text-only",
+        None,
+        txt_inner.vision.identity(),
+        &txt_inner.decoder.config,
+        txt_pool,
+        32,
+        &[],
+        None,
+        false,
+    )
+    .unwrap();
+    let txt_fp_b = prefix_disk::fingerprint(
+        "ckpt-text-only",
+        None,
+        None,
+        &txt_inner.decoder.config,
+        txt_pool,
+        32,
+        &[],
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        txt_fp_a, txt_fp_b,
+        "pure-text prefix_disk::fingerprint must remain unchanged when no vision projector is attached"
+    );
+}
+
+#[test]
+fn draft_stepper_linear_fallback_checks_and_quarantines_failed_metal_tree_commit() {
+    if !metal_ready() || mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let (_dir, gguf_path) = build_metal_single_pass_fixture();
+    let prompt = prompt_tokens(70, 31);
+    let params = extract_chat_params(&ChatConfig {
+        temperature: Some(0.0),
+        ..Default::default()
+    });
+
+    // Part A: Mid-turn linear `verify_greedy` fallback (e.g. final 1-token AR step)
+    // must run checked GPU stream sync on any pending deferred Metal tree commit,
+    // return an error, discard pending commit + pool writes, quarantine `seq = 1`,
+    // and prevent `finalize_paged_turn` from retaining warm cache.
+    {
+        let mut inner = open_direct_metal_inner(&gguf_path, 256);
+        let draft = build_matching_draft(&inner.decoder.config);
+        inner.set_draft(Some(Arc::clone(&draft))).unwrap();
+        inner.activate_paged_seq(1).unwrap();
+        inner.decoder.draft_taps_on(&draft).unwrap();
+        let prefill_logits = f32s(&inner.decoder.prefill_chunk(&prompt, None, true).unwrap());
+        let first_tok = argmax(&prefill_logits);
+
+        {
+            let mut stepper = inner
+                .draft_stepper(decoder::DRAFT_VERIFY_ROWS)
+                .unwrap()
+                .expect("draft attached");
+            assert!(stepper.supports_tree_verify());
+            stepper.observe_emitted_tokens(&prompt);
+            stepper.observe_emitted_tokens(&[first_tok]);
+
+            let res1 = stepper.verify_tree_greedy(first_tok, 8, 7).unwrap();
+            stepper
+                .commit_tree(&res1.accepted_nodes, res1.is_contiguous_prefix)
+                .unwrap();
+            assert!(
+                stepper.decoder().has_pending_tree_commit(),
+                "cycle 1 deferred Metal tree commit must leave pending commit armed"
+            );
+            assert_eq!(stepper.decoder().pending_tree_commit_owner(), Some(1));
+
+            let next_anchor = *res1.emitted_tokens.last().unwrap();
+            let err = {
+                let _fail_sync = mlx_core::array::fail_native_call_at(
+                    "qwen4::draft::linear_fallback::sync",
+                    "injected_linear_fallback_metal_stream_fault",
+                );
+                stepper.verify_greedy(&[next_anchor]).err().expect(
+                    "linear verify_greedy fallback must fail closed on deferred Metal tree commit sync error",
+                )
+            };
+            assert!(
+                err.reason
+                    .contains("injected_linear_fallback_metal_stream_fault"),
+                "unexpected error reason: {}",
+                err.reason
+            );
+            assert!(
+                !stepper.decoder().has_pending_tree_commit(),
+                "failed linear fallback drain must discard pending tree commit"
+            );
+            assert!(
+                stepper
+                    .decoder()
+                    .paged
+                    .as_ref()
+                    .unwrap()
+                    .pending_pool_write_arrays_for_eval()
+                    .is_empty(),
+                "failed linear fallback drain must discard dirty paged pool writes"
+            );
+            let q_err = stepper
+                .decoder()
+                .check_tree_commit_failed(1)
+                .expect_err("failed linear fallback drain must quarantine seq 1");
+            assert!(
+                q_err
+                    .reason
+                    .contains("injected_linear_fallback_metal_stream_fault")
+            );
+
+            // Even after the one-shot fault guard drops, seq 1 remains quarantined.
+            let retry_err = stepper
+                .verify_greedy(&[next_anchor])
+                .err()
+                .expect("quarantined seq 1 must fail closed on subsequent linear verify");
+            assert!(
+                retry_err
+                    .reason
+                    .contains("injected_linear_fallback_metal_stream_fault")
+            );
+        }
+
+        inner.finalize_paged_turn(true, 0);
+        assert!(
+            inner.decoder.history.is_empty(),
+            "quarantined seq 1 must invalidate warm decoder history in finalize_paged_turn"
+        );
+        assert!(
+            inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .block_table_for(1)
+                .is_none(),
+            "quarantined seq 1 must release its paged block table in finalize_paged_turn"
+        );
+    }
+
+    // Part B: Mid-turn linear `propose` fallback (`max_len = 1`) must likewise
+    // run checked sync + owner quarantine BEFORE touching draft context.
+    {
+        let mut inner = open_direct_metal_inner(&gguf_path, 256);
+        let draft = build_matching_draft(&inner.decoder.config);
+        inner.set_draft(Some(Arc::clone(&draft))).unwrap();
+        inner.activate_paged_seq(1).unwrap();
+        inner.decoder.draft_taps_on(&draft).unwrap();
+        let prefill_logits = f32s(&inner.decoder.prefill_chunk(&prompt, None, true).unwrap());
+        let first_tok = argmax(&prefill_logits);
+
+        {
+            let mut stepper = inner
+                .draft_stepper(decoder::DRAFT_VERIFY_ROWS)
+                .unwrap()
+                .expect("draft attached");
+            assert!(stepper.supports_tree_verify());
+            stepper.observe_emitted_tokens(&prompt);
+            stepper.observe_emitted_tokens(&[first_tok]);
+
+            let res1 = stepper.verify_tree_greedy(first_tok, 8, 7).unwrap();
+            stepper
+                .commit_tree(&res1.accepted_nodes, res1.is_contiguous_prefix)
+                .unwrap();
+            assert!(stepper.decoder().has_pending_tree_commit());
+            assert_eq!(stepper.decoder().pending_tree_commit_owner(), Some(1));
+
+            let next_anchor = *res1.emitted_tokens.last().unwrap();
+            let mut rng = rand::rng();
+            let err = {
+                let _fail_sync = mlx_core::array::fail_native_call_at(
+                    "qwen4::draft::linear_fallback::sync",
+                    "injected_propose_fallback_metal_stream_fault",
+                );
+                stepper
+                    .propose(next_anchor, 1, &params, &mut rng)
+                    .err()
+                    .expect("linear propose fallback must fail closed on deferred Metal tree commit sync error")
+            };
+            assert!(
+                err.reason
+                    .contains("injected_propose_fallback_metal_stream_fault"),
+                "unexpected error reason: {}",
+                err.reason
+            );
+            assert!(!stepper.decoder().has_pending_tree_commit());
+            assert!(
+                stepper
+                    .decoder()
+                    .paged
+                    .as_ref()
+                    .unwrap()
+                    .pending_pool_write_arrays_for_eval()
+                    .is_empty()
+            );
+            let q_err = stepper
+                .decoder()
+                .check_tree_commit_failed(1)
+                .expect_err("failed linear propose fallback must quarantine seq 1");
+            assert!(
+                q_err
+                    .reason
+                    .contains("injected_propose_fallback_metal_stream_fault")
+            );
+        }
+
+        inner.finalize_paged_turn(true, 0);
+        assert!(inner.decoder.history.is_empty());
+        assert!(
+            inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .block_table_for(1)
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn draft_stepper_drop_checks_and_quarantines_failed_metal_tree_commit() {
+    if !metal_ready() || mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let (_dir, gguf_path) = build_metal_single_pass_fixture();
+    let prompt = prompt_tokens(70, 37);
+
+    let mut inner = open_direct_metal_inner(&gguf_path, 256);
+    let draft = build_matching_draft(&inner.decoder.config);
+    inner.set_draft(Some(Arc::clone(&draft))).unwrap();
+    inner.activate_paged_seq(1).unwrap();
+    inner.decoder.draft_taps_on(&draft).unwrap();
+    let prefill_logits = f32s(&inner.decoder.prefill_chunk(&prompt, None, true).unwrap());
+    let first_tok = argmax(&prefill_logits);
+
+    {
+        let mut stepper = inner
+            .draft_stepper(decoder::DRAFT_VERIFY_ROWS)
+            .unwrap()
+            .expect("draft attached");
+        assert!(stepper.supports_tree_verify());
+        stepper.observe_emitted_tokens(&prompt);
+        stepper.observe_emitted_tokens(&[first_tok]);
+
+        let res1 = stepper.verify_tree_greedy(first_tok, 8, 7).unwrap();
+        stepper
+            .commit_tree(&res1.accepted_nodes, res1.is_contiguous_prefix)
+            .unwrap();
+        assert!(
+            stepper.decoder().has_pending_tree_commit(),
+            "cycle 1 deferred Metal tree commit must leave pending commit armed"
+        );
+        assert_eq!(stepper.decoder().pending_tree_commit_owner(), Some(1));
+
+        // Inject a Metal completion failure and drop `stepper` without calling `finish()`.
+        let _fail_sync = mlx_core::array::fail_native_call_at(
+            "qwen4::draft::drop::sync",
+            "injected_drop_metal_stream_fault",
+        );
+        drop(stepper);
+    }
+
+    assert!(
+        !inner.decoder.has_pending_tree_commit(),
+        "failed DraftStepper::drop drain must discard pending tree commit"
+    );
+    assert!(
+        inner
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .pending_pool_write_arrays_for_eval()
+            .is_empty(),
+        "failed DraftStepper::drop drain must discard dirty paged pool writes"
+    );
+    let q_err = inner
+        .decoder
+        .check_tree_commit_failed(1)
+        .expect_err("failed DraftStepper::drop drain must quarantine seq 1");
+    assert!(
+        q_err.reason.contains("injected_drop_metal_stream_fault"),
+        "unexpected quarantine reason: {}",
+        q_err.reason
+    );
+
+    // Turn close must observe the quarantine and invalidate warm reuse!
+    inner.finalize_paged_turn(true, 0);
+    assert!(
+        inner.decoder.history.is_empty(),
+        "quarantined seq 1 must invalidate warm decoder history in finalize_paged_turn"
+    );
+    assert!(
+        inner
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .block_table_for(1)
+            .is_none(),
+        "quarantined seq 1 must release its paged block table in finalize_paged_turn"
+    );
+}
+
+#[test]
+fn f32_embedding_checkpoint_stays_on_linear_verify_not_metal_tree() {
+    if !metal_ready() || mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let (_base_dir, base_gguf) = build_metal_single_pass_fixture();
+
+    // Part 1: On a direct-resident BF16 checkpoint, verify `metal_tree_capable()`
+    // starts `true` (caching `metal_gdn_weights_f32 = Some(true)`), and still
+    // rejects `activation_bf16 = false`, non-BF16 cached `conv`, and non-F32
+    // cached `recurrent` live on subsequent calls.
+    {
+        let mut inner = open_direct_metal_inner(&base_gguf, 256);
+        assert!(inner.decoder.weights.plan.direct);
+        assert!(inner.decoder.weights.embedding_is_bf16());
+        assert!(inner.decoder.config.activation_bf16);
+        assert!(
+            inner.decoder.metal_tree_capable(),
+            "clean BF16 direct Metal fixture must be metal_tree_capable"
+        );
+        assert_eq!(inner.decoder.metal_gdn_weights_f32, Some(true));
+
+        // 1a. `activation_bf16 = false` must immediately disable Metal tree.
+        Arc::make_mut(&mut inner.decoder.config).activation_bf16 = false;
+        assert!(
+            !inner.decoder.metal_tree_capable(),
+            "activation_bf16 = false must make metal_tree_capable() false"
+        );
+        Arc::make_mut(&mut inner.decoder.config).activation_bf16 = true;
+        assert!(inner.decoder.metal_tree_capable());
+
+        // Pick a non-zero linear layer so we also verify all linear layers are scanned.
+        let lin_layer = (1..inner.decoder.config.num_hidden_layers)
+            .find(|&l| inner.decoder.config.linear(l))
+            .expect("fixture has multiple linear layers");
+        let hist_len = (inner.decoder.config.linear_conv_kernel_dim - 1) as i64;
+        let width = 2
+            * inner.decoder.config.linear_num_key_heads as i64
+            * inner.decoder.config.linear_key_head_dim as i64
+            + inner.decoder.config.linear_num_value_heads as i64
+                * inner.decoder.config.linear_value_head_dim as i64;
+        let nh = inner.decoder.config.linear_num_value_heads as i64;
+        let vd = inner.decoder.config.linear_value_head_dim as i64;
+        let kd = inner.decoder.config.linear_key_head_dim as i64;
+
+        let conv_f32 = MxArray::zeros(&[hist_len, width], Some(DType::Float32)).unwrap();
+        let conv_bf16 = MxArray::zeros(&[hist_len, width], Some(DType::BFloat16)).unwrap();
+        let rec_f32 = MxArray::zeros(&[1, nh, vd, kd], Some(DType::Float32)).unwrap();
+        let rec_bf16 = MxArray::zeros(&[1, nh, vd, kd], Some(DType::BFloat16)).unwrap();
+
+        // 1b. Non-BF16 cached `conv` (with cached `metal_gdn_weights_f32 == Some(true)`).
+        inner.decoder.caches[lin_layer]
+            .set_gdn_state_for_test(Some(conv_f32), Some(rec_f32.clone()));
+        assert!(
+            !inner.decoder.metal_tree_capable(),
+            "F32 cached GDN conv must make metal_tree_capable() false even after weight dtype is cached"
+        );
+
+        // 1c. Non-F32 cached `recurrent` (with cached `metal_gdn_weights_f32 == Some(true)`).
+        inner.decoder.caches[lin_layer]
+            .set_gdn_state_for_test(Some(conv_bf16.clone()), Some(rec_bf16));
+        assert!(
+            !inner.decoder.metal_tree_capable(),
+            "BF16 cached GDN recurrent must make metal_tree_capable() false even after weight dtype is cached"
+        );
+
+        // 1d. Compatible BF16 `conv` + F32 `recurrent` restores eligibility.
+        inner.decoder.caches[lin_layer].set_gdn_state_for_test(Some(conv_bf16), Some(rec_f32));
+        assert!(
+            inner.decoder.metal_tree_capable(),
+            "BF16 conv + F32 recurrent must restore metal_tree_capable() == true"
+        );
+    }
+
+    // Part 2: Direct-resident Metal GGUF checkpoint whose `token_embd.weight` is
+    // `GgufTensorType::F32` (while GDN `ssm_norm.weight` and `ssm_conv1d.weight`
+    // remain F32 and `plan.direct == true`). Must stay off Metal verify tree and
+    // run speculative `DraftStepper` linear verification cleanly with exact AR parity.
+    let parsed = mlx_core::utils::gguf::parse_gguf(&base_gguf).unwrap();
+    let raw_file = std::fs::read(&base_gguf).unwrap();
+    let mut owned_tensors: Vec<(String, Vec<u64>, GgufTensorType, Vec<u8>)> = Vec::new();
+    for t in &parsed.tensors {
+        let start = (parsed.data_offset + t.offset) as usize;
+        let len = t.data_size().unwrap() as usize;
+        let bytes = &raw_file[start..start + len];
+        if t.name == "token_embd.weight" {
+            assert_eq!(t.tensor_type, GgufTensorType::BF16);
+            let mut f32_data = Vec::with_capacity(bytes.len() * 2);
+            let (chunks, rem) = bytes.as_chunks::<2>();
+            assert!(rem.is_empty());
+            for chunk in chunks {
+                let bits = u16::from_le_bytes(*chunk);
+                let val = half::bf16::from_bits(bits).to_f32();
+                f32_data.extend_from_slice(&val.to_le_bytes());
+            }
+            owned_tensors.push((
+                t.name.clone(),
+                t.dims.clone(),
+                GgufTensorType::F32,
+                f32_data,
+            ));
+        } else {
+            owned_tensors.push((
+                t.name.clone(),
+                t.dims.clone(),
+                t.tensor_type,
+                bytes.to_vec(),
+            ));
+        }
+    }
+    let meta_refs: Vec<(&str, GgufMetaValue)> = parsed
+        .metadata
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
+    let tensor_refs: Vec<(&str, &[u64], GgufTensorType, &[u8])> = owned_tensors
+        .iter()
+        .map(|(n, d, ty, b)| (n.as_str(), d.as_slice(), *ty, b.as_slice()))
+        .collect();
+    let f32_dir = TempDir::new("qwen4-longctx-f32-embd-linear-verify");
+    let f32_gguf = f32_dir.path().join("model.gguf");
+    std::fs::write(&f32_gguf, build_minimal_gguf(&meta_refs, &tensor_refs)).unwrap();
+
+    let prompt = prompt_tokens(70, 41);
+    let greedy_params = extract_chat_params(&ChatConfig {
+        temperature: Some(0.0),
+        ..Default::default()
+    });
+
+    let mut inner = open_direct_metal_inner(&f32_gguf, 256);
+    assert!(inner.decoder.weights.plan.direct);
+    assert!(
+        !inner.decoder.weights.embedding_is_bf16(),
+        "F32 token_embd.weight must report embedding_is_bf16() == false"
+    );
+    // Verify GDN norm & conv1d weights are still F32 (so rejection is solely from
+    // activation/embedding dtype, not GDN weight dtype).
+    for l in 0..inner.decoder.config.num_hidden_layers {
+        if !inner.decoder.config.linear(l) {
+            continue;
+        }
+        assert_eq!(
+            inner
+                .decoder
+                .weights
+                .dense(&format!("blk.{l}.ssm_norm.weight"))
+                .unwrap()
+                .dtype()
+                .unwrap(),
+            DType::Float32
+        );
+        assert_eq!(
+            inner
+                .decoder
+                .weights
+                .dense(&format!("blk.{l}.ssm_conv1d.weight"))
+                .unwrap()
+                .dtype()
+                .unwrap(),
+            DType::Float32
+        );
+    }
+    // Even before matching production `checkpoint_config` (`activation_bf16 = false`),
+    // `embedding_is_bf16() == false` must reject Metal tree up front.
+    assert!(
+        !inner.decoder.metal_tree_capable(),
+        "F32 token_embd.weight must make metal_tree_capable() false even if activation_bf16 is still true"
+    );
+    Arc::make_mut(&mut inner.decoder.config).activation_bf16 = false;
+    assert!(!inner.decoder.metal_tree_capable());
+
+    let draft = build_matching_draft(&inner.decoder.config);
+    inner.set_draft(Some(Arc::clone(&draft))).unwrap();
+    inner.activate_paged_seq(1).unwrap();
+    inner.decoder.draft_taps_on(&draft).unwrap();
+    let prefill_logits = f32s(&inner.decoder.prefill_chunk(&prompt, None, true).unwrap());
+    let first_tok = argmax(&prefill_logits);
+
+    // Confirm F32 prefill actually populated non-BF16 (F32) GDN conv state.
+    let (conv0, rec0) = inner.decoder.caches[0].gdn_state();
+    assert_eq!(
+        conv0
+            .expect("linear layer 0 conv populated")
+            .dtype()
+            .unwrap(),
+        DType::Float32
+    );
+    assert_eq!(
+        rec0.expect("linear layer 0 recurrent populated")
+            .dtype()
+            .unwrap(),
+        DType::Float32
+    );
+
+    let mut ar = open_direct_metal_inner(&f32_gguf, 256);
+    Arc::make_mut(&mut ar.decoder.config).activation_bf16 = false;
+    ar.activate_paged_seq(1).unwrap();
+    let ar_prefill = f32s(&ar.decoder.prefill_chunk(&prompt, None, true).unwrap());
+    assert_eq!(first_tok, argmax(&ar_prefill));
+
+    let mut emitted = vec![first_tok];
+    {
+        let mut stepper = inner
+            .draft_stepper(decoder::DRAFT_VERIFY_ROWS)
+            .unwrap()
+            .expect("draft attached");
+        assert!(
+            !stepper.supports_tree_verify(),
+            "F32-embedding checkpoint must stay on linear verification, not Metal verify tree"
+        );
+        assert!(!stepper.supports_sampled_tree_verify());
+
+        for _ in 0..3 {
+            let anchor = *emitted.last().unwrap();
+            let mut proposal = stepper
+                .propose(anchor, 3, &greedy_params, &mut rand::rng())
+                .unwrap();
+            let mut verify_ids = vec![anchor];
+            verify_ids.extend(proposal.draft_ids.iter().map(|&d| d as u32));
+            let logits = stepper.verify(&verify_ids).unwrap().logits;
+            let (k, boundary) = accept_dspark_proposal(
+                &logits,
+                &mut proposal,
+                &emitted,
+                &greedy_params,
+                &mut rand::rng(),
+                None,
+            )
+            .unwrap();
+            stepper.commit(1 + k, verify_ids.len()).unwrap();
+            emitted.extend_from_slice(&verify_ids[1..1 + k]);
+            emitted.push(boundary);
+        }
+        stepper.finish().unwrap();
+    }
+    assert!(!inner.decoder.has_pending_tree_commit());
+    assert!(emitted.len() >= 4);
+
+    let mut ar_emitted = vec![first_tok];
+    while ar_emitted.len() < emitted.len() {
+        let l = f32s(&ar.decoder.step(*ar_emitted.last().unwrap()).unwrap());
+        ar_emitted.push(argmax(&l));
+    }
+    assert_eq!(
+        emitted, ar_emitted,
+        "F32-embedding linear DraftStepper speculative decode must match sequential AR token-for-token"
+    );
+}
+
+#[test]
+fn vision_microbatch_budget_caps_patches_and_enables_layer_barrier_under_tight_headroom() {
+    use mlx_core::models::qwen4_exp::media::{
+        VISION_ENCODE_MICROBATCH_MAX_PATCHES, vision_live_headroom_bytes, vision_microbatch_budget,
+    };
+    use mlx_core::vision::qwen::encoder::QwenVisionConfig;
+
+    let cfg = QwenVisionConfig::default(); // H=1152, I=4304, patch=16
+    let expected_bf16_peak = (1152 * 14 + 4304 * 3) * 2 + 3 * 16 * 16 * 4;
+    let expected_f32_peak = (1152 * 14 + 4304 * 3) * 4 + 3 * 16 * 16 * 4;
+    let gib = 1024u64 * 1024 * 1024;
+    let mib = 1024u64 * 1024;
+
+    // 1. Ample headroom (64 GiB): keeps the full 8,192-patch microbatch cap and
+    //    does not force per-layer barriers on a full 8-image (8,192-patch) batch.
+    let (max_patches_ample, peak_bf16) = vision_microbatch_budget(64 * gib, &cfg, true);
+    assert_eq!(peak_bf16, expected_bf16_peak);
+    assert_eq!(max_patches_ample, VISION_ENCODE_MICROBATCH_MAX_PATCHES);
+    let force_ample = (VISION_ENCODE_MICROBATCH_MAX_PATCHES.saturating_mul(peak_bf16))
+        > usize::try_from((64 * gib) / 4).unwrap_or(usize::MAX);
+    assert!(
+        !force_ample,
+        "64 GiB headroom must not force per-layer barriers on an 8,192-patch batch"
+    );
+
+    let (max_patches_ample_f32, peak_f32) = vision_microbatch_budget(64 * gib, &cfg, false);
+    assert_eq!(peak_f32, expected_f32_peak);
+    assert_eq!(max_patches_ample_f32, VISION_ENCODE_MICROBATCH_MAX_PATCHES);
+
+    // 2. Tight headroom (64 MiB and 128 MiB): drops `max_patches` below a
+    //    single full-resolution image (1,024 patches) / multi-image batch,
+    //    forcing 1-image microbatches and `force_per_layer_barrier == true`.
+    for tight_headroom in [64 * mib, 128 * mib] {
+        let (max_patches_tight, peak) = vision_microbatch_budget(tight_headroom, &cfg, true);
+        assert_eq!(peak, expected_bf16_peak);
+        assert!(
+            max_patches_tight < 1_024,
+            "tight headroom ({} MiB) must drop max_patches ({max_patches_tight}) below a 1,024-patch image",
+            tight_headroom / mib
+        );
+        let force_tight = 1_024usize.saturating_mul(peak)
+            > usize::try_from(tight_headroom / 4).unwrap_or(usize::MAX);
+        assert!(
+            force_tight,
+            "tight headroom ({} MiB) must enable force_per_layer_barrier for a 1,024-patch image",
+            tight_headroom / mib
+        );
+    }
+
+    // 3. Zero headroom saturates cleanly to 0 patches and forces per-layer barriers.
+    let (max_patches_zero, peak_zero) = vision_microbatch_budget(0, &cfg, true);
+    assert_eq!(max_patches_zero, 0);
+    assert!(1usize.saturating_mul(peak_zero) > 0);
+
+    // 4. `vision_live_headroom_bytes` selects the stricter positive ceiling,
+    //    accounts for external KV pools against `plan_ceiling` without double
+    //    subtracting against `mlx_limit`, and falls back to `u64::MAX` only when
+    //    neither ceiling is positive.
+    assert_eq!(
+        vision_live_headroom_bytes(20 * gib, 96 * gib, 12 * gib, 6 * gib),
+        2 * gib
+    );
+    assert_eq!(
+        vision_live_headroom_bytes(64 * gib, 16 * gib, 14 * gib, 0),
+        2 * gib
+    );
+    assert_eq!(
+        vision_live_headroom_bytes(0, 16 * gib, 12 * gib, 4 * gib),
+        4 * gib
+    );
+    assert_eq!(
+        vision_live_headroom_bytes(16 * gib, 0, 12 * gib, 2 * gib),
+        2 * gib
+    );
+    assert_eq!(
+        vision_live_headroom_bytes(10 * gib, 96 * gib, 12 * gib, 0),
+        0
+    );
+    assert_eq!(
+        vision_live_headroom_bytes(0, 0, 12 * gib, 4 * gib),
+        u64::MAX
+    );
+}
+
+#[test]
+fn metal_tight_memory_plan_splits_multi_image_vision_microbatches_with_feature_parity() {
+    if !metal_ready() || mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let (_dir, gguf_path) = build_metal_single_pass_mm_fixture();
+
+    let images = [
+        encode_solid_png(32, 32, [220, 45, 45]),
+        encode_solid_png(32, 32, [45, 210, 65]),
+        encode_solid_png(32, 32, [55, 80, 225]),
+    ];
+    let processor = mlx_core::models::qwen4_exp::media::image_processor();
+    let image_refs: Vec<&[u8]> = images.iter().map(Vec::as_slice).collect();
+    let (grids_thw, _counts) = processor
+        .plan_grids_and_token_counts(&image_refs, 2)
+        .unwrap();
+    let digests = mlx_core::engine::cache::compute_image_cache_keys(&images).1;
+
+    let mut prompt = prompt_tokens(10, 51);
+    prompt.push(IMAGE_TOKEN_ID as u32);
+    prompt.extend(prompt_tokens(12, 52));
+    prompt.push(IMAGE_TOKEN_ID as u32);
+    prompt.extend(prompt_tokens(12, 53));
+    prompt.push(IMAGE_TOKEN_ID as u32);
+    prompt.extend(prompt_tokens(16, 54));
+
+    // 1. Ample headroom baseline: all 3 images (3 * 256 = 768 patches) encode
+    //    together in 1 batched microbatch with `force_per_layer_barrier = false`.
+    let (ample_features, ample_logits) = {
+        let mut ample = open_direct_metal_mm_inner(&gguf_path, 512);
+        let (cached, _, logits) = run_media_prefill(&mut ample, 1, &prompt, &images, false);
+        assert_eq!(cached, 0);
+        assert_eq!(ample.vision.encoder_forward_calls(), images.len());
+        assert_eq!(
+            ample.vision.encoder_microbatch_calls(),
+            1,
+            "ample headroom must batch all 3 images (768 patches) into 1 microbatch"
+        );
+        assert_eq!(
+            ample.vision.encoder_forced_barrier_calls(),
+            0,
+            "ample headroom must not force per-layer barriers"
+        );
+        let feats: Vec<(Vec<i64>, DType, Vec<f32>)> = (0..images.len())
+            .map(|i| {
+                let feat = ample
+                    .vision
+                    .peek_cached(&(0, digests[i], grids_thw[i]))
+                    .expect("ample run must cache each image feature");
+                (
+                    feat.shape().unwrap().as_ref().to_vec(),
+                    feat.dtype().unwrap(),
+                    f32s(feat),
+                )
+            })
+            .collect();
+        (feats, logits)
+    };
+
+    // 2. Tight `memory_plan` ceiling (`active + 1 MiB`): 1 MiB / 4 = 256 KiB
+    //    transient budget drops `batch_patch_cap` below 1 image (256 patches *
+    //    3,712 B/patch = ~928 KiB), forcing 3 separate 1-image microbatches AND
+    //    `force_per_layer_barrier = true` on every call, while producing
+    //    identical cached features and prefill logits.
+    let (tight_features, tight_logits) = {
+        let mut tight = open_direct_metal_mm_inner(&gguf_path, 512);
+        let active = mlx_core::array::memory::get_active_memory().max(0.0) as u64;
+        let reserves = (256u64 + 512u64) << 20;
+        let target_ceiling = active.saturating_add(1 << 20);
+        tight.memory_plan.hard_budget_bytes = target_ceiling.saturating_add(reserves);
+        assert_eq!(tight.memory_plan.ceiling_bytes(), target_ceiling);
+
+        let clears_before =
+            mlx_core::array::memory::TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get);
+        let (cached, _, logits) = run_media_prefill(&mut tight, 1, &prompt, &images, false);
+        let clears_delta = mlx_core::array::memory::TEST_CLEAR_CACHE_CALLS
+            .with(std::cell::Cell::get)
+            .saturating_sub(clears_before);
+        let num_layers = tight
+            .vision
+            .encoder()
+            .expect("vision encoder loaded")
+            .config()
+            .num_layers as u32;
+
+        assert_eq!(cached, 0);
+        assert_eq!(tight.vision.encoder_forward_calls(), images.len());
+        assert_eq!(
+            tight.vision.encoder_microbatch_calls(),
+            images.len(),
+            "tight memory_plan ceiling must split 3 images into 3 separate 1-image microbatches"
+        );
+        assert_eq!(
+            tight.vision.encoder_forced_barrier_calls(),
+            images.len(),
+            "tight memory_plan ceiling must force per-layer barriers on every 1-image microbatch"
+        );
+        assert!(
+            clears_delta >= (images.len() as u32) * (num_layers + 1),
+            "tight memory_plan ceiling must trigger per-layer + post-microbatch clear_cache (got {clears_delta}, expected >= {})",
+            (images.len() as u32) * (num_layers + 1)
+        );
+
+        let feats: Vec<(Vec<i64>, DType, Vec<f32>)> = (0..images.len())
+            .map(|i| {
+                let feat = tight
+                    .vision
+                    .peek_cached(&(0, digests[i], grids_thw[i]))
+                    .expect("tight run must cache each image feature");
+                (
+                    feat.shape().unwrap().as_ref().to_vec(),
+                    feat.dtype().unwrap(),
+                    f32s(feat),
+                )
+            })
+            .collect();
+        (feats, logits)
+    };
+
+    for i in 0..images.len() {
+        assert_eq!(
+            tight_features[i].0, ample_features[i].0,
+            "image {i} feature shape mismatch"
+        );
+        assert_eq!(
+            tight_features[i].1, ample_features[i].1,
+            "image {i} feature dtype mismatch"
+        );
+        let max_abs_diff = tight_features[i]
+            .2
+            .iter()
+            .zip(&ample_features[i].2)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_abs_diff <= 1e-4,
+            "image {i} tight 1-image microbatch features diverged from ample batched encoding: max_abs_diff={max_abs_diff}"
+        );
+    }
+
+    let (rel, max_abs) = rel_l2(&tight_logits, &ample_logits);
+    assert!(
+        rel < 1e-4,
+        "tight vs ample multi-image prefill logits diverged: rel_l2={rel:.5e} max_abs={max_abs:.5e}"
+    );
+    assert_eq!(argmax(&tight_logits), argmax(&ample_logits));
+}

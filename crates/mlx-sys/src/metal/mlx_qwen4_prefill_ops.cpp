@@ -82,6 +82,7 @@ const std::vector<std::string>& sparse_qsa_kernel_names() {
       "qwen4_qsa_qkv_prep_and_store_indexed",
       "qwen4_block_indexer_q_prep",
       "qwen4_block_indexer_k_pool_store",
+      "qwen4_block_indexer_k_pool_store_tail",
       "qwen4_sparse_block_lists",
       "qwen4_sparse_attn_q8_split_kv2_g12_d256",
       "qwen4_sparse_attn_bf16_split_kv2_g12_d256",
@@ -2151,7 +2152,8 @@ class Qwen4BlockIndexerKPoolStore final : public fast::Custom {
       bool write_out_keys,
       bool write_plane,
       float eps,
-      float weight_offset)
+      float weight_offset,
+      uint32_t tail_len = 0u)
       : Custom(
             stream,
             [](std::vector<array>) -> std::vector<array> {
@@ -2170,7 +2172,8 @@ class Qwen4BlockIndexerKPoolStore final : public fast::Custom {
         write_out_keys_(write_out_keys),
         write_plane_(write_plane),
         eps_(eps),
-        weight_offset_(weight_offset) {}
+        weight_offset_(weight_offset),
+        tail_len_(tail_len) {}
 
   DEFINE_NAME(Qwen4BlockIndexerKPoolStore)
 
@@ -2185,7 +2188,8 @@ class Qwen4BlockIndexerKPoolStore final : public fast::Custom {
         has_row_indices_ == o.has_row_indices_ &&
         has_cos_sin_ == o.has_cos_sin_ && has_positions_ == o.has_positions_ &&
         write_out_keys_ == o.write_out_keys_ && write_plane_ == o.write_plane_ &&
-        eps_ == o.eps_ && weight_offset_ == o.weight_offset_;
+        eps_ == o.eps_ && weight_offset_ == o.weight_offset_ &&
+        tail_len_ == o.tail_len_;
   }
 
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
@@ -2217,6 +2221,12 @@ class Qwen4BlockIndexerKPoolStore final : public fast::Custom {
         metal_helpers::ensure_aligned_contiguous(inputs[1], s, enc);
 
     size_t idx = 2;
+    std::vector<array> tail_arrs;
+    tail_arrs.reserve(tail_len_);
+    for (uint32_t t = 0u; t < tail_len_; ++t) {
+      tail_arrs.push_back(
+          metal_helpers::ensure_aligned_contiguous(inputs[idx++], s, enc));
+    }
     array row_indices({1}, int32, nullptr, {});
     array cos_tbl({1}, bfloat16, nullptr, {});
     array sin_tbl({1}, bfloat16, nullptr, {});
@@ -2257,7 +2267,8 @@ class Qwen4BlockIndexerKPoolStore final : public fast::Custom {
     p.ratio = ratio_;
     p.head_dim = head_dim_;
     p.rope_dims = rope_dims_;
-    p.has_row_indices = has_row_indices_ ? 1u : 0u;
+    p.has_row_indices =
+        (has_row_indices_ ? 1u : 0u) | ((tail_len_ & 7u) << 16u);
     p.has_cos_sin = has_cos_sin_ ? 1u : 0u;
     p.has_positions = has_positions_ ? 1u : 0u;
     p.norm_w_is_bf16 = (k_norm_w.dtype() == bfloat16) ? 1u : 0u;
@@ -2274,10 +2285,12 @@ class Qwen4BlockIndexerKPoolStore final : public fast::Custom {
       fill_rope_inv_freq(p.inv_freq_hi, p.inv_freq_lo, rope_dims_, rope_theta_);
     }
 
-    auto* pipe =
-        get_cached_pipe(d, "sparse_qsa", "qwen4_block_indexer_k_pool_store");
-    const uint32_t tg_threads =
-        require_tg_threads(pipe, head_dim_, "qwen4_block_indexer_k_pool_store");
+    const bool use_tail_kernel = (tail_len_ > 0u);
+    const char* kernel_name = use_tail_kernel
+        ? "qwen4_block_indexer_k_pool_store_tail"
+        : "qwen4_block_indexer_k_pool_store";
+    auto* pipe = get_cached_pipe(d, "sparse_qsa", kernel_name);
+    const uint32_t tg_threads = require_tg_threads(pipe, head_dim_, kernel_name);
     const int32_t dummy_i32 = 0;
     const uint16_t dummy_u16 = 0u;
 
@@ -2317,6 +2330,15 @@ class Qwen4BlockIndexerKPoolStore final : public fast::Custom {
       enc.set_bytes(dummy_u16, 8);
     }
     enc.set_bytes(p, 9);
+    if (use_tail_kernel) {
+      for (uint32_t t = 0u; t < 3u; ++t) {
+        if (t < tail_len_) {
+          enc.set_input_array(tail_arrs[t], static_cast<int>(10u + t));
+        } else {
+          enc.set_bytes(dummy_u16, static_cast<int>(10u + t));
+        }
+      }
+    }
     enc.dispatch_threadgroups(
         MTL::Size(num_blocks_, 1, 1), MTL::Size(tg_threads, 1, 1));
   }
@@ -2343,6 +2365,7 @@ class Qwen4BlockIndexerKPoolStore final : public fast::Custom {
   bool write_plane_;
   float eps_;
   float weight_offset_;
+  uint32_t tail_len_;
 };
 
 #endif // MLX_NODE_METAL_ENABLED
@@ -4034,8 +4057,12 @@ extern "C" mlx_array* mlx_qwen4_block_indexer_q_prep(
   return nullptr;
 }
 
-extern "C" bool mlx_qwen4_block_indexer_k_pool_store(
+static bool qwen4_block_indexer_k_pool_store_impl(
     mlx_array* k_rows_h,
+    mlx_array* tail0_h,
+    mlx_array* tail1_h,
+    mlx_array* tail2_h,
+    int32_t tail_len,
     mlx_array* row_indices_h,
     mlx_array* k_norm_w_h,
     mlx_array* block_start_pos_h,
@@ -4051,17 +4078,18 @@ extern "C" bool mlx_qwen4_block_indexer_k_pool_store(
     float eps,
     float weight_offset,
     mlx_array** out_keys,
-    mlx_array** out_plane) {
+    mlx_array** out_plane,
+    const char* log_tag) {
   if (out_keys) *out_keys = nullptr;
   if (out_plane) *out_plane = nullptr;
 #ifdef MLX_NODE_METAL_ENABLED
   try {
     using namespace mlx::core;
     using namespace mlx::core::qwen4_prefill;
-    if (!k_rows_h || !k_norm_w_h || num_blocks < 1 || num_blocks > 65535 ||
-        ratio < 1 || ratio > 16 || rope_dims < 0 || (rope_dims % 2) != 0 ||
-        !std::isfinite(eps) || eps <= 0.0f || !std::isfinite(weight_offset) ||
-        !metal_gpu_ready()) {
+    if (!k_rows_h || !k_norm_w_h || tail_len < 0 || tail_len > 3 ||
+        num_blocks < 1 || num_blocks > 65535 || ratio < 1 || ratio > 16 ||
+        rope_dims < 0 || (rope_dims % 2) != 0 || !std::isfinite(eps) ||
+        eps <= 0.0f || !std::isfinite(weight_offset) || !metal_gpu_ready()) {
       return false;
     }
     if ((cos_tbl_h != nullptr) != (sin_tbl_h != nullptr)) {
@@ -4076,7 +4104,10 @@ extern "C" bool mlx_qwen4_block_indexer_k_pool_store(
       return false;
     }
     auto& d = metal::device(Device::gpu);
-    if (!metallib_has_symbol(d, "qwen4_block_indexer_k_pool_store")) {
+    const char* req_sym = (tail_len > 0)
+        ? "qwen4_block_indexer_k_pool_store_tail"
+        : "qwen4_block_indexer_k_pool_store";
+    if (!metallib_has_symbol(d, req_sym)) {
       return false;
     }
 
@@ -4099,6 +4130,19 @@ extern "C" bool mlx_qwen4_block_indexer_k_pool_store(
         static_cast<int64_t>(k_rows.size() / static_cast<size_t>(head_dim));
 
     std::vector<array> inputs{k_rows, knw};
+    mlx_array* tail_handles[3] = {tail0_h, tail1_h, tail2_h};
+    for (int32_t t = 0; t < tail_len; ++t) {
+      if (!tail_handles[t]) {
+        return false;
+      }
+      const auto& tail_arr = *reinterpret_cast<array*>(tail_handles[t]);
+      if (tail_arr.dtype() != bfloat16 ||
+          tail_arr.size() != static_cast<size_t>(head_dim)) {
+        return false;
+      }
+      inputs.push_back(tail_arr);
+    }
+
     const bool has_row_indices = (row_indices_h != nullptr);
     if (has_row_indices) {
       const auto& ridx = *reinterpret_cast<array*>(row_indices_h);
@@ -4108,7 +4152,7 @@ extern "C" bool mlx_qwen4_block_indexer_k_pool_store(
         return false;
       }
       inputs.push_back(ridx);
-    } else if (k_in_rows < static_cast<int64_t>(num_blocks) * ratio) {
+    } else if (k_in_rows + tail_len < static_cast<int64_t>(num_blocks) * ratio) {
       return false;
     }
 
@@ -4180,7 +4224,8 @@ extern "C" bool mlx_qwen4_block_indexer_k_pool_store(
             write_out_keys,
             write_plane,
             eps,
-            weight_offset),
+            weight_offset,
+            static_cast<uint32_t>(tail_len)),
         std::move(inputs));
     size_t out_i = 0;
     if (write_out_keys) {
@@ -4193,11 +4238,14 @@ extern "C" bool mlx_qwen4_block_indexer_k_pool_store(
     }
     return true;
   } catch (const std::exception& e) {
-    std::cerr << "mlx_qwen4_block_indexer_k_pool_store: " << e.what()
-              << std::endl;
+    std::cerr << log_tag << ": " << e.what() << std::endl;
   }
 #else
   (void)k_rows_h;
+  (void)tail0_h;
+  (void)tail1_h;
+  (void)tail2_h;
+  (void)tail_len;
   (void)row_indices_h;
   (void)k_norm_w_h;
   (void)block_start_pos_h;
@@ -4212,6 +4260,97 @@ extern "C" bool mlx_qwen4_block_indexer_k_pool_store(
   (void)rope_theta;
   (void)eps;
   (void)weight_offset;
+  (void)log_tag;
 #endif
   return false;
+}
+
+extern "C" bool mlx_qwen4_block_indexer_k_pool_store(
+    mlx_array* k_rows_h,
+    mlx_array* row_indices_h,
+    mlx_array* k_norm_w_h,
+    mlx_array* block_start_pos_h,
+    mlx_array* cos_tbl_h,
+    mlx_array* sin_tbl_h,
+    mlx_array* block_slots_h,
+    mlx_array* index_plane_h,
+    int32_t num_blocks,
+    int32_t ratio,
+    int32_t base_pos,
+    int32_t rope_dims,
+    float rope_theta,
+    float eps,
+    float weight_offset,
+    mlx_array** out_keys,
+    mlx_array** out_plane) {
+  return qwen4_block_indexer_k_pool_store_impl(
+      k_rows_h,
+      nullptr,
+      nullptr,
+      nullptr,
+      0,
+      row_indices_h,
+      k_norm_w_h,
+      block_start_pos_h,
+      cos_tbl_h,
+      sin_tbl_h,
+      block_slots_h,
+      index_plane_h,
+      num_blocks,
+      ratio,
+      base_pos,
+      rope_dims,
+      rope_theta,
+      eps,
+      weight_offset,
+      out_keys,
+      out_plane,
+      "mlx_qwen4_block_indexer_k_pool_store");
+}
+
+extern "C" bool mlx_qwen4_block_indexer_k_pool_store_tail(
+    mlx_array* k_rows_h,
+    mlx_array* tail0_h,
+    mlx_array* tail1_h,
+    mlx_array* tail2_h,
+    int32_t tail_len,
+    mlx_array* row_indices_h,
+    mlx_array* k_norm_w_h,
+    mlx_array* block_start_pos_h,
+    mlx_array* cos_tbl_h,
+    mlx_array* sin_tbl_h,
+    mlx_array* block_slots_h,
+    mlx_array* index_plane_h,
+    int32_t num_blocks,
+    int32_t ratio,
+    int32_t base_pos,
+    int32_t rope_dims,
+    float rope_theta,
+    float eps,
+    float weight_offset,
+    mlx_array** out_keys,
+    mlx_array** out_plane) {
+  return qwen4_block_indexer_k_pool_store_impl(
+      k_rows_h,
+      tail0_h,
+      tail1_h,
+      tail2_h,
+      tail_len,
+      row_indices_h,
+      k_norm_w_h,
+      block_start_pos_h,
+      cos_tbl_h,
+      sin_tbl_h,
+      block_slots_h,
+      index_plane_h,
+      num_blocks,
+      ratio,
+      base_pos,
+      rope_dims,
+      rope_theta,
+      eps,
+      weight_offset,
+      out_keys,
+      out_plane,
+      "mlx_qwen4_block_indexer_k_pool_store_tail");
 }

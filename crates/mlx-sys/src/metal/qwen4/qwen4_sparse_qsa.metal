@@ -2733,6 +2733,97 @@ qwen4_block_indexer_k_pool_store(
   }
 }
 
+// Kernel 8b: Versioned tail-accepting QSA Block Indexer K-Pool + Norm + RoPE +
+// Paged Index Store (`qwen4_block_indexer_k_pool_store_tail`).
+// Eliminates `concatenate_many([pre_index_tail..., ik_rows])` by reading up to 3
+// prepended `[1, D]` BF16 tail buffers (`buffer(10..12)`), with `tail_len` (0..=3)
+// packed in bits `16..18` of `p.has_row_indices` (`p.has_row_indices & 1u` = row_indices flag).
+// Grid: (num_blocks, 1, 1), TG: (head_dim, 1, 1).
+[[kernel, max_total_threads_per_threadgroup(256)]] void
+qwen4_block_indexer_k_pool_store_tail(
+    const device bfloat* k_rows [[buffer(0)]],
+    const device int* row_indices [[buffer(1)]],
+    const device uchar* k_norm_w_raw [[buffer(2)]],
+    const device int* block_start_pos [[buffer(3)]],
+    const device bfloat* cos_tbl [[buffer(4)]],
+    const device bfloat* sin_tbl [[buffer(5)]],
+    const device uchar* block_slots_raw [[buffer(6)]],
+    device bfloat* out_keys [[buffer(7)]],
+    device bfloat* index_plane [[buffer(8)]],
+    constant Qwen4BlockIndexerKPoolParams& p [[buffer(9)]],
+    const device bfloat* tail0 [[buffer(10)]],
+    const device bfloat* tail1 [[buffer(11)]],
+    const device bfloat* tail2 [[buffer(12)]],
+    uint b [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  const uint D = p.head_dim;
+  if (b >= p.num_blocks || tid >= D) {
+    return;
+  }
+
+  threadgroup float sg_buf[8];
+  threadgroup bfloat tg_norm[256];
+
+  const bool has_row_idx = (p.has_row_indices & 1u) != 0u;
+  const uint tail_len = (p.has_row_indices >> 16u) & 7u;
+
+  float sum = 0.0f;
+  {
+    #pragma clang fp contract(off)
+    #pragma clang fp reassociate(off)
+    for (uint r = 0u; r < p.ratio; ++r) {
+      const int src_row = has_row_idx
+          ? row_indices[ulong(b) * ulong(p.ratio) + ulong(r)]
+          : int(b * p.ratio + r);
+      float v = 0.0f;
+      if (src_row >= 0) {
+        const uint urow = uint(src_row);
+        if (urow < tail_len) {
+          if (urow == 0u) {
+            v = float(tail0[tid]);
+          } else if (urow == 1u) {
+            v = float(tail1[tid]);
+          } else if (urow == 2u) {
+            v = float(tail2[tid]);
+          }
+        } else {
+          const uint k_idx = urow - tail_len;
+          if (k_idx < p.k_in_rows) {
+            v = float(k_rows[ulong(k_idx) * ulong(D) + ulong(tid)]);
+          }
+        }
+      }
+      sum = sum + v;
+    }
+  }
+  const bfloat mean_bf16 = bfloat(metal::precise::divide(sum, float(p.ratio)));
+  const bfloat nval = qwen4_qsa_rmsnorm_bf16(
+      float(mean_bf16), k_norm_w_raw, p.norm_w_is_bf16, p.eps, p.weight_offset,
+      D, sg_buf, tid, lane, sg);
+  const int pos = (p.has_cos_sin == 0u && p.rope_dims > 0u)
+      ? ((p.has_positions != 0u)
+             ? block_start_pos[b]
+             : (p.base_pos + int(b * p.ratio)))
+      : 0;
+  const bfloat out_val = qwen4_qsa_apply_rope_bf16(
+      nval, tg_norm, cos_tbl, sin_tbl, p.has_cos_sin, pos,
+      p.inv_freq_hi, p.inv_freq_lo, b, p.rope_dims, tid);
+
+  if (p.write_out_keys != 0u) {
+    out_keys[ulong(b) * ulong(D) + ulong(tid)] = out_val;
+  }
+  if (p.write_plane != 0u) {
+    const long slot = (p.slot_is_i64 != 0u)
+        ? reinterpret_cast<const device long*>(block_slots_raw)[b]
+        : long(reinterpret_cast<const device int*>(block_slots_raw)[b]);
+    if (slot >= 0l && ulong(slot) < ulong(p.plane_capacity_rows)) {
+      index_plane[ulong(slot) * ulong(D) + ulong(tid)] = out_val;
+    }
+  }
+}
+
 // Capability marker exported by metallibs whose Qwen4 sparse QSA attention
 // kernels honor dynamic `params.page_size` (including 4-token SSD KV pages)
 // rather than hardcoded 32-token pages.

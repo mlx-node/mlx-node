@@ -18,6 +18,7 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -25,6 +26,7 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -61,6 +63,78 @@ MTL::ComputePipelineState* get_cached_q4_moe_pipe(
       d, "qwen4_moe", "grouped", name);
   cache.emplace(name, pipe);
   return pipe;
+}
+
+bool metallib_has_q4_moe_symbol(metal::Device& d, const char* symbol) {
+  auto* lib = fast::paged::get_paged_attn_library(d);
+  if (!lib) {
+    return false;
+  }
+  static std::mutex mu;
+  static const MTL::Library* cached_lib = nullptr;
+  static std::unordered_map<std::string, bool> cached_syms;
+  std::lock_guard<std::mutex> lock(mu);
+  if (cached_lib != lib) {
+    cached_syms.clear();
+    cached_lib = lib;
+  }
+  auto it = cached_syms.find(symbol);
+  if (it != cached_syms.end()) {
+    return it->second;
+  }
+  bool found = false;
+  if (auto* names = lib->functionNames()) {
+    for (NS::UInteger i = 0; i < names->count(); ++i) {
+      auto* name = names->object<NS::String>(i);
+      if (name && std::strcmp(name->utf8String(), symbol) == 0) {
+        found = true;
+        break;
+      }
+    }
+  }
+  cached_syms.emplace(symbol, found);
+  return found;
+}
+
+MTL::ComputePipelineState* try_get_cached_q4_moe_pipe(
+    metal::Device& d,
+    const std::string& name) noexcept {
+  thread_local const void* cached_dev = nullptr;
+  thread_local std::unordered_map<std::string, MTL::ComputePipelineState*> cache;
+  const void* cur_dev = static_cast<const void*>(d.mtl_device());
+  if (cached_dev != cur_dev) {
+    cache.clear();
+    cached_dev = cur_dev;
+  }
+  if (auto it = cache.find(name); it != cache.end()) {
+    return it->second;
+  }
+  if (!metallib_has_q4_moe_symbol(d, name.c_str())) {
+    cache.emplace(name, nullptr);
+    return nullptr;
+  }
+  try {
+    auto* pipe = get_cached_q4_moe_pipe(d, name);
+    cache.emplace(name, pipe);
+    return pipe;
+  } catch (const std::exception&) {
+    return nullptr;
+  }
+}
+
+bool moe_split_enabled() {
+  static const bool enabled = [] {
+    const char* raw = std::getenv("MLX_QWEN4_MOE_SPLIT");
+    if (!raw || raw[0] == '\0') {
+      return true;
+    }
+    std::string v(raw);
+    std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) {
+      return static_cast<char>(std::tolower(c));
+    });
+    return !(v == "0" || v == "off" || v == "false" || v == "no");
+  }();
+  return enabled;
 }
 
 bool nax_hw_enabled(metal::Device& d) {
@@ -231,8 +305,13 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
   const uint32_t nax_min_rows = exact_legacy ? 5u : 4u;
   const bool use_m16_nax = use_nax && p.rows >= nax_min_rows;
   const bool direct_m1 = (p.rows == 1u) && !use_m16_nax;
-  const bool fast_vec = !use_m16_nax && !exact_legacy;
+  const bool fast_vec = !exact_legacy;
   const bool gu_k16 = direct_m1 && fast_vec && !gu_t64_ && (p.hidden >= 512u);
+  MTL::ComputePipelineState* split_plan_pipe =
+      (use_m16_nax && moe_split_enabled())
+          ? try_get_cached_q4_moe_pipe(d, "qwen4_moe_plan_m16_split")
+          : nullptr;
+  const bool use_split = (split_plan_pipe != nullptr);
 
   p.tile_rows = use_m16_nax ? 16u : ((p.rows >= 9u) ? 16u : 8u);
   p.col_cutoff = use_m16_nax ? 3u : p.tile_rows;
@@ -244,12 +323,14 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
   //   bit 3 (8):  gu_k16 (16 k-lanes x 2 rows/SG = 8 rows/TG for 576-TG GU saturation)
   //   bit 4 (16): gu_t64 (routed gate/up are 3D OutLayout::Tiled64)
   //   bit 5 (32): dn_t64 (routed down is 3D OutLayout::Tiled64)
+  //   bit 6 (64): split_col_nax (qwen4_moe_plan_m16_split + concurrent nax||col)
   p.flags = (use_m16_nax ? 1u : 0u) |
       (direct_m1 ? 2u : 0u) |
       (fast_vec ? 4u : 0u) |
       (gu_k16 ? 8u : 0u) |
       (gu_t64_ ? 16u : 0u) |
-      (dn_t64_ ? 32u : 0u);
+      (dn_t64_ ? 32u : 0u) |
+      (use_split ? 64u : 0u);
   p.k_part_gu = use_m16_nax ? 2u : 1u;
   p.k_part_dn = use_m16_nax ? 2u : 1u;
 
@@ -386,8 +467,12 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto inverse = scratch(3, {proj_rows}, uint32);
   auto tile_lists = scratch(4, {static_cast<int>(max_tiles)}, uint32);
 
-  // Stage 1: GPU unified planner (1 TG x 512 threads, E <= 512, optional LPT sort).
-  set_kernel("qwen4_moe_plan_m16");
+  // Stage 1: GPU unified planner (1 TG x 512 threads, E <= 512, optional LPT/split).
+  if (use_split) {
+    enc.set_compute_pipeline_state(split_plan_pipe);
+  } else {
+    set_kernel("qwen4_moe_plan_m16");
+  }
   enc.set_input_array(a[1], 0);
   enc.set_output_array(tiles, 1);
   enc.set_output_array(count, 2);
@@ -397,123 +482,169 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
   enc.set_bytes(p, 6);
   enc.dispatch_threadgroups(MTL::Size(1, 1, 1), MTL::Size(512, 1, 1));
 
-  // Stage 2: Unified Direct-Gather Gate/Up + SwiGLU (routed + shared Q8_0 in 1 dispatch!).
-  std::string gu_kernel;
-  MTL::Size gu_tg(128u, 1u, 1u);
-  size_t gu_grid_off;
-  if (use_m16_nax) {
-    switch (gu_fmt_) {
-      case GuFmt::Q4K:
-        gu_kernel = "qwen4_moe_nax_gu_q4k_m16_unified";
-        break;
-      case GuFmt::Q5K:
-        gu_kernel = "qwen4_moe_nax_gu_q5k_m16_unified";
-        break;
-      case GuFmt::Q6K:
-        gu_kernel = "qwen4_moe_nax_gu_q6k_m16_unified";
-        break;
-    }
-    gu_grid_off = offsetof(Q4MoeTileCount, nax_gu_grid);
-  } else {
-    switch (gu_fmt_) {
-      case GuFmt::Q4K:
-        gu_kernel = "qwen4_moe_col_gu_q4k_unified";
-        break;
-      case GuFmt::Q5K:
-        gu_kernel = "qwen4_moe_col_gu_q5k_unified";
-        break;
-      case GuFmt::Q6K:
-        gu_kernel = "qwen4_moe_col_gu_q6k_unified";
-        break;
-    }
-    gu_grid_off = offsetof(Q4MoeTileCount, col_gu_grid);
+  // Stage 2: Unified Direct-Gather Gate/Up + SwiGLU (routed + shared Q8_0).
+  // When `use_split`, run heavy NAX tiles and light COL tiles concurrently
+  // inside `ConcurrentContext` (0 barrier between NAX and COL, 1 barrier before/after).
+  std::string nax_gu_kernel;
+  std::string col_gu_kernel;
+  switch (gu_fmt_) {
+    case GuFmt::Q4K:
+      nax_gu_kernel = "qwen4_moe_nax_gu_q4k_m16_unified";
+      col_gu_kernel = "qwen4_moe_col_gu_q4k_unified";
+      break;
+    case GuFmt::Q5K:
+      nax_gu_kernel = "qwen4_moe_nax_gu_q5k_m16_unified";
+      col_gu_kernel = "qwen4_moe_col_gu_q5k_unified";
+      break;
+    case GuFmt::Q6K:
+      nax_gu_kernel = "qwen4_moe_nax_gu_q6k_m16_unified";
+      col_gu_kernel = "qwen4_moe_col_gu_q6k_unified";
+      break;
   }
-  set_kernel(gu_kernel);
-  enc.set_input_array(a[0], 0);
-  enc.set_input_array(routes, 1);
-  enc.set_input_array(a[22], 2);
-  enc.set_input_array(tiles, 3);
-  enc.set_input_array(tile_lists, 4);
-  bind_routed(a[3], 5);
-  bind_routed(a[4], 6);
-  bind_routed(a[5], 7);
-  bind_routed(a[6], 8);
-  bind_routed(a[7], 9);
-  bind_routed(a[8], 10);
-  enc.set_input_array(count, 11);
-  enc.set_output_array(hidden, 12);
-  enc.set_bytes(p, 13);
-  enc.set_input_array(a[12], 14);
-  enc.set_input_array(a[13], 15);
-  enc.set_input_array(a[14], 16);
-  enc.set_input_array(a[15], 17);
-  enc.set_input_array(a[16], 18);
-  enc.set_input_array(a[17], 19);
-  enc.dispatch_threadgroups_indirect(
-      static_cast<const MTL::Buffer*>(count.buffer().ptr()),
-      count.offset() + gu_grid_off,
-      gu_tg);
+  const MTL::Size gu_tg(128u, 1u, 1u);
+  if (use_split) {
+    auto concurrent_ctx = enc.start_concurrent();
+    set_kernel(nax_gu_kernel);
+    enc.set_input_array(a[0], 0);
+    enc.set_input_array(routes, 1);
+    enc.set_input_array(a[22], 2);
+    enc.set_input_array(tiles, 3);
+    enc.set_input_array(tile_lists, 4);
+    bind_routed(a[3], 5);
+    bind_routed(a[4], 6);
+    bind_routed(a[5], 7);
+    bind_routed(a[6], 8);
+    bind_routed(a[7], 9);
+    bind_routed(a[8], 10);
+    enc.set_input_array(count, 11);
+    enc.set_output_array(hidden, 12);
+    enc.set_bytes(p, 13);
+    enc.set_input_array(a[12], 14);
+    enc.set_input_array(a[13], 15);
+    enc.set_input_array(a[14], 16);
+    enc.set_input_array(a[15], 17);
+    enc.set_input_array(a[16], 18);
+    enc.set_input_array(a[17], 19);
+    enc.dispatch_threadgroups_indirect(
+        static_cast<const MTL::Buffer*>(count.buffer().ptr()),
+        count.offset() + offsetof(Q4MoeTileCount, nax_gu_grid),
+        gu_tg);
 
-  // Stage 3: Unified Direct-Gather Down (routed + shared Q8_0 in 1 dispatch!).
-  std::string dn_kernel;
-  MTL::Size dn_tg(128u, 1u, 1u);
-  size_t dn_grid_off;
-  if (use_m16_nax) {
-    switch (down_fmt_) {
-      case DownFmt::Affine5:
-        dn_kernel = "qwen4_moe_nax_dn_a5_m16_unified";
-        break;
-      case DownFmt::Affine8:
-        dn_kernel = "qwen4_moe_nax_dn_a8_m16_unified";
-        break;
-      case DownFmt::Q4K:
-        dn_kernel = "qwen4_moe_nax_dn_q4k_m16_unified";
-        break;
-      case DownFmt::Q5K:
-        dn_kernel = "qwen4_moe_nax_dn_q5k_m16_unified";
-        break;
-      case DownFmt::Q6K:
-        dn_kernel = "qwen4_moe_nax_dn_q6k_m16_unified";
-        break;
-    }
-    dn_grid_off = offsetof(Q4MoeTileCount, nax_dn_grid);
+    // Buffer slots 0..19 are identical between `nax_gu` and `col_gu` and persist
+    // on the active MTLComputeCommandEncoder, preserving `bind_routed` CB budget
+    // discounts and emitting zero barrier between `nax_gu` and `col_gu`.
+    set_kernel(col_gu_kernel);
+    enc.dispatch_threadgroups_indirect(
+        static_cast<const MTL::Buffer*>(count.buffer().ptr()),
+        count.offset() + offsetof(Q4MoeTileCount, col_gu_grid),
+        gu_tg);
   } else {
-    switch (down_fmt_) {
-      case DownFmt::Affine5:
-        dn_kernel = "qwen4_moe_col_dn_a5_unified";
-        break;
-      case DownFmt::Affine8:
-        dn_kernel = "qwen4_moe_col_dn_a8_unified";
-        break;
-      case DownFmt::Q4K:
-        dn_kernel = "qwen4_moe_col_dn_q4k_unified";
-        break;
-      case DownFmt::Q5K:
-        dn_kernel = "qwen4_moe_col_dn_q5k_unified";
-        break;
-      case DownFmt::Q6K:
-        dn_kernel = "qwen4_moe_col_dn_q6k_unified";
-        break;
-    }
-    dn_grid_off = offsetof(Q4MoeTileCount, col_dn_grid);
+    const std::string& gu_kernel = use_m16_nax ? nax_gu_kernel : col_gu_kernel;
+    const size_t gu_grid_off = use_m16_nax
+        ? offsetof(Q4MoeTileCount, nax_gu_grid)
+        : offsetof(Q4MoeTileCount, col_gu_grid);
+    set_kernel(gu_kernel);
+    enc.set_input_array(a[0], 0);
+    enc.set_input_array(routes, 1);
+    enc.set_input_array(a[22], 2);
+    enc.set_input_array(tiles, 3);
+    enc.set_input_array(tile_lists, 4);
+    bind_routed(a[3], 5);
+    bind_routed(a[4], 6);
+    bind_routed(a[5], 7);
+    bind_routed(a[6], 8);
+    bind_routed(a[7], 9);
+    bind_routed(a[8], 10);
+    enc.set_input_array(count, 11);
+    enc.set_output_array(hidden, 12);
+    enc.set_bytes(p, 13);
+    enc.set_input_array(a[12], 14);
+    enc.set_input_array(a[13], 15);
+    enc.set_input_array(a[14], 16);
+    enc.set_input_array(a[15], 17);
+    enc.set_input_array(a[16], 18);
+    enc.set_input_array(a[17], 19);
+    enc.dispatch_threadgroups_indirect(
+        static_cast<const MTL::Buffer*>(count.buffer().ptr()),
+        count.offset() + gu_grid_off,
+        gu_tg);
   }
-  set_kernel(dn_kernel);
-  enc.set_input_array(hidden, 0);
-  enc.set_input_array(tiles, 1);
-  enc.set_input_array(tile_lists, 2);
-  enc.set_input_array(count, 3);
-  bind_routed(a[9], 4);
-  bind_routed(a[10], 5);
-  bind_routed(a[11], 6);
-  enc.set_output_array(projected, 7);
-  enc.set_bytes(p, 8);
-  enc.set_input_array(a[18], 9);
-  enc.set_input_array(a[19], 10);
-  enc.set_input_array(a[20], 11);
-  enc.dispatch_threadgroups_indirect(
-      static_cast<const MTL::Buffer*>(count.buffer().ptr()),
-      count.offset() + dn_grid_off,
-      dn_tg);
+
+  // Stage 3: Unified Direct-Gather Down (routed + shared Q8_0).
+  // When `use_split`, run `nax_dn || col_dn` concurrently after the GU->DN barrier.
+  std::string nax_dn_kernel;
+  std::string col_dn_kernel;
+  switch (down_fmt_) {
+    case DownFmt::Affine5:
+      nax_dn_kernel = "qwen4_moe_nax_dn_a5_m16_unified";
+      col_dn_kernel = "qwen4_moe_col_dn_a5_unified";
+      break;
+    case DownFmt::Affine8:
+      nax_dn_kernel = "qwen4_moe_nax_dn_a8_m16_unified";
+      col_dn_kernel = "qwen4_moe_col_dn_a8_unified";
+      break;
+    case DownFmt::Q4K:
+      nax_dn_kernel = "qwen4_moe_nax_dn_q4k_m16_unified";
+      col_dn_kernel = "qwen4_moe_col_dn_q4k_unified";
+      break;
+    case DownFmt::Q5K:
+      nax_dn_kernel = "qwen4_moe_nax_dn_q5k_m16_unified";
+      col_dn_kernel = "qwen4_moe_col_dn_q5k_unified";
+      break;
+    case DownFmt::Q6K:
+      nax_dn_kernel = "qwen4_moe_nax_dn_q6k_m16_unified";
+      col_dn_kernel = "qwen4_moe_col_dn_q6k_unified";
+      break;
+  }
+  const MTL::Size dn_tg(128u, 1u, 1u);
+  if (use_split) {
+    auto concurrent_ctx = enc.start_concurrent();
+    set_kernel(nax_dn_kernel);
+    enc.set_input_array(hidden, 0);
+    enc.set_input_array(tiles, 1);
+    enc.set_input_array(tile_lists, 2);
+    enc.set_input_array(count, 3);
+    bind_routed(a[9], 4);
+    bind_routed(a[10], 5);
+    bind_routed(a[11], 6);
+    enc.set_output_array(projected, 7);
+    enc.set_bytes(p, 8);
+    enc.set_input_array(a[18], 9);
+    enc.set_input_array(a[19], 10);
+    enc.set_input_array(a[20], 11);
+    enc.dispatch_threadgroups_indirect(
+        static_cast<const MTL::Buffer*>(count.buffer().ptr()),
+        count.offset() + offsetof(Q4MoeTileCount, nax_dn_grid),
+        dn_tg);
+
+    set_kernel(col_dn_kernel);
+    enc.dispatch_threadgroups_indirect(
+        static_cast<const MTL::Buffer*>(count.buffer().ptr()),
+        count.offset() + offsetof(Q4MoeTileCount, col_dn_grid),
+        dn_tg);
+  } else {
+    const std::string& dn_kernel = use_m16_nax ? nax_dn_kernel : col_dn_kernel;
+    const size_t dn_grid_off = use_m16_nax
+        ? offsetof(Q4MoeTileCount, nax_dn_grid)
+        : offsetof(Q4MoeTileCount, col_dn_grid);
+    set_kernel(dn_kernel);
+    enc.set_input_array(hidden, 0);
+    enc.set_input_array(tiles, 1);
+    enc.set_input_array(tile_lists, 2);
+    enc.set_input_array(count, 3);
+    bind_routed(a[9], 4);
+    bind_routed(a[10], 5);
+    bind_routed(a[11], 6);
+    enc.set_output_array(projected, 7);
+    enc.set_bytes(p, 8);
+    enc.set_input_array(a[18], 9);
+    enc.set_input_array(a[19], 10);
+    enc.set_input_array(a[20], 11);
+    enc.dispatch_threadgroups_indirect(
+        static_cast<const MTL::Buffer*>(count.buffer().ptr()),
+        count.offset() + dn_grid_off,
+        dn_tg);
+  }
 
   // Stage 4: Atomic-free vectorized bfloat4 exact 8-lane fold + shared sigmoid combine.
   // M >= 2: 32 threads x bfloat4 = 128 elems/TG -> 16*M (H=2048) or 20*M (H=2560) TGs.

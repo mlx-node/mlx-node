@@ -515,6 +515,10 @@ enum Verified {
         tokens: Vec<u32>,
         states: Vec<DecoderState>,
         logits: MxArray,
+        /// Optional pre-verify snapshot captured by the 1-row SSD anchor
+        /// fallback so an abort (`commit_tree(&[], false)`) or uncommitted
+        /// `Drop` rolls `Decoder` + `SsdKvPool` back to `position` cleanly.
+        pre_state: Option<Box<DecoderState>>,
     },
     Deferred {
         position: usize,
@@ -526,6 +530,75 @@ enum Verified {
         is_chain: bool,
         ticket: TreeVerifyTicket,
     },
+    TreeMetal {
+        position: usize,
+        tree_len: usize,
+        ticket: tree_metal::MetalTreeVerifyTicket,
+    },
+}
+
+/// Clear completed 3D MRoPE media positions once `history.len()` reaches the
+/// aligned index-block boundary past the last image token, mirroring
+/// `paged.rs`'s post-image clearing rule so Metal solo verify tree can engage
+/// mid-turn after `< 4` post-image decode tokens.
+fn clear_completed_media_positions(decoder: &mut Decoder) {
+    let ratio = decoder.config.indexer_compress_ratio.max(1);
+    if !decoder.positions.is_empty()
+        && decoder.media_prompt_len > 0
+        && decoder.history.len() >= decoder.media_prompt_len.next_multiple_of(ratio)
+    {
+        decoder.positions.clear();
+    }
+}
+
+/// Append newly captured target hidden taps onto `pending`, trimming overlaps
+/// and dropping passes that have fallen behind the draft's `keep`-row ring.
+pub(super) fn push_bounded_taps(
+    pending: &mut Vec<TappedRows>,
+    passes: Vec<TappedRows>,
+    keep: usize,
+) {
+    for pass in passes {
+        while pending.last().is_some_and(|old| old.first >= pass.first) {
+            pending.pop();
+        }
+        if let Some(last) = pending.last_mut()
+            && let Ok(rows) = last.rows()
+        {
+            let overlap = pass.first.saturating_sub(last.first);
+            if rows > overlap {
+                let mut sliced = Vec::with_capacity(last.hidden.len());
+                let mut ok = true;
+                for tap in &last.hidden {
+                    match tap.slice_axis(1, 0, overlap as i64) {
+                        Ok(s) => sliced.push(s),
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    last.hidden = sliced;
+                }
+            }
+        }
+        pending.push(pass);
+    }
+    if let Some(last) = pending.last()
+        && let Ok(rows) = last.rows()
+    {
+        let end = last.first + rows;
+        let floor = end.saturating_sub(keep);
+        let mut drop_count = 0;
+        for pass in pending.iter() {
+            if pass.rows().is_ok_and(|r| pass.first + r > floor) {
+                break;
+            }
+            drop_count += 1;
+        }
+        pending.drain(..drop_count);
+    }
 }
 
 /// Calibration state either borrowed from [`DraftSlot`] (persisting across
@@ -566,6 +639,7 @@ pub struct DraftStepper<'a> {
     draft: &'a DFlash2Model,
     context: &'a mut DFlash2ContextCache,
     rows: usize,
+    seq: SeqId,
     effective_context: usize,
     verified: Option<Verified>,
     /// Optional exclusive-barrier KV reclaimer installed by
@@ -581,6 +655,17 @@ pub struct DraftStepper<'a> {
     /// Enable Wave B MoE-cost-aware `M <= 16` tree verification + SAM prompt
     /// lookup on flat CUDA fast mode (`MLX_QWEN4_TREE`, default `true`).
     tree_enabled: bool,
+    /// Enable Apple Silicon Metal solo paged verify tree (`T <= 16`, greedy
+    /// and 4-child sampled Plackett-Luce) once `decoder.positions` is empty.
+    metal_tree_enabled: bool,
+    /// Whether this stepper executed at least one Metal solo verify-tree cycle
+    /// (so `Drop` only settles `metal_pending_gdn` when this stepper touched
+    /// Metal tree state, avoiding settling scheduled 1D `metal_pending_gdn`
+    /// when `propose_draft` creates a short-lived stepper).
+    metal_tree_used: bool,
+    /// Deferred accepted hidden taps from Metal solo verify-tree commits,
+    /// fused into the next cycle's CB #1 via `follow_history_lazy`.
+    pending_metal_taps: Vec<TappedRows>,
     /// Enable suffix-automaton prompt lookup (`MLX_QWEN4_LOOKUP`, default `true`).
     lookup_enabled: bool,
     /// Optional fixed tree width (`MLX_QWEN4_TREE_MAX_NODES=N`); `None` uses
@@ -592,6 +677,7 @@ pub struct DraftStepper<'a> {
     lookup_index: LookupIndex,
     lookup_acceptance: CalibSlot<'a, LookupAcceptance>,
     verify_budget: CalibSlot<'a, VerifyBudget>,
+    wave_cost_model: CalibSlot<'a, WaveCostModel>,
     tree_cycles: usize,
     tree_nodes_sum: usize,
     tree_accepted_sum: usize,
@@ -615,10 +701,49 @@ pub struct DraftStepper<'a> {
 
 impl Drop for DraftStepper<'_> {
     fn drop(&mut self) {
-        if let Some(Verified::TreeDeferred { ticket, .. }) = self.verified.take() {
-            self.decoder.abort_tree_deferred(ticket);
+        let mut aborted_metal_tree = false;
+        match self.verified.take() {
+            Some(Verified::TreeDeferred { ticket, .. }) => {
+                self.decoder.abort_tree_deferred(ticket);
+            }
+            Some(Verified::TreeMetal { tree_len, .. }) => {
+                aborted_metal_tree = true;
+                self.decoder.abort_tree_metal(self.seq, tree_len);
+            }
+            Some(Verified::States {
+                position,
+                tokens,
+                pre_state: Some(pre),
+                ..
+            }) => {
+                crate::array::synchronize();
+                let _ = self.decoder.take_hidden_taps();
+                if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
+                    let _ = ssd_kv.rollback_to_len(position);
+                } else if let Some(adapter) = self.decoder.paged.as_mut() {
+                    let _ = adapter.rollback_last_tokens(tokens.len() as u32);
+                }
+                self.decoder.restore_state(*pre);
+            }
+            _ => {}
+        }
+        let had_pending_tree_commit = self.decoder.has_pending_tree_commit();
+        if !aborted_metal_tree && had_pending_tree_commit {
+            let _ = self
+                .decoder
+                .eval_and_quarantine_pending_tree_commit(self.seq, "qwen4::draft::drop");
         }
         let _ = self.decoder.settle_cuda_pending_gdn();
+        if self.metal_tree_used || aborted_metal_tree || had_pending_tree_commit {
+            let _ = self.decoder.settle_metal_pending_gdn();
+        }
+        if !aborted_metal_tree
+            && !self.pending_metal_taps.is_empty()
+            && self.decoder.check_tree_commit_failed(self.seq).is_ok()
+        {
+            let passes = std::mem::take(&mut self.pending_metal_taps);
+            let _ = follow_history(self.draft, self.context, &passes, &self.decoder.history);
+        }
         if super::super::cuda_qwen4_fast_enabled() {
             let _ = self.decoder.sync_cuda_pending_states();
             let _ = self.context.eval();
@@ -700,41 +825,57 @@ impl<'a> DraftStepper<'a> {
         context: &'a mut DFlash2ContextCache,
         rows: usize,
     ) -> Result<Self> {
+        let seq = decoder
+            .paged
+            .as_ref()
+            .and_then(|adapter| adapter.active_seq_id())
+            .unwrap_or(0);
+        let wave_cost_model = WaveCostModel::for_config(&decoder.config);
         Self::new_inner(
             decoder,
             draft,
             context,
             rows,
+            seq,
             CalibSlot::Owned(LookupAcceptance::new()),
             CalibSlot::Owned(VerifyBudget::new()),
+            CalibSlot::Owned(wave_cost_model),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn new_with_calibration(
         decoder: &'a mut Decoder,
         draft: &'a DFlash2Model,
         context: &'a mut DFlash2ContextCache,
         rows: usize,
+        seq: SeqId,
         lookup_acceptance: &'a mut LookupAcceptance,
         verify_budget: &'a mut VerifyBudget,
+        wave_cost_model: &'a mut WaveCostModel,
     ) -> Result<Self> {
         Self::new_inner(
             decoder,
             draft,
             context,
             rows,
+            seq,
             CalibSlot::Borrowed(lookup_acceptance),
             CalibSlot::Borrowed(verify_budget),
+            CalibSlot::Borrowed(wave_cost_model),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_inner(
         decoder: &'a mut Decoder,
         draft: &'a DFlash2Model,
         context: &'a mut DFlash2ContextCache,
         rows: usize,
+        seq: SeqId,
         lookup_acceptance: CalibSlot<'a, LookupAcceptance>,
         verify_budget: CalibSlot<'a, VerifyBudget>,
+        wave_cost_model: CalibSlot<'a, WaveCostModel>,
     ) -> Result<Self> {
         if !(1..=DRAFT_VERIFY_ROWS).contains(&rows) {
             return Err(Error::from_reason(format!(
@@ -750,10 +891,12 @@ impl<'a> DraftStepper<'a> {
             ));
         }
         decoder.draft_follow(draft, context)?;
+        clear_completed_media_positions(decoder);
         let tree_enabled = !decoder.has_media_rope()
             && decoder.ssd_kv.is_none()
             && cuda_tree_capable(decoder)
             && tree_cuda::env_flag_default("MLX_QWEN4_TREE", true);
+        let metal_tree_enabled = decoder.ssd_kv.is_none() && decoder.metal_tree_capable();
         let effective_context = decoder.context_window;
         let lookup_enabled = tree_cuda::env_flag_default("MLX_QWEN4_LOOKUP", true);
         let tree_fixed_max_nodes = tree_cuda::env_qwen4_tree_fixed_max_nodes();
@@ -764,11 +907,15 @@ impl<'a> DraftStepper<'a> {
             draft,
             context,
             rows,
+            seq,
             effective_context,
             verified: None,
             barrier: None,
             exclusive_decode_checkpoint: None,
             tree_enabled,
+            metal_tree_enabled,
+            metal_tree_used: false,
+            pending_metal_taps: Vec::new(),
             lookup_enabled,
             tree_fixed_max_nodes,
             gpu_tree_enabled,
@@ -776,6 +923,7 @@ impl<'a> DraftStepper<'a> {
             lookup_index: LookupIndex::new(),
             lookup_acceptance,
             verify_budget,
+            wave_cost_model,
             tree_cycles: 0,
             tree_nodes_sum: 0,
             tree_accepted_sum: 0,
@@ -800,6 +948,35 @@ impl<'a> DraftStepper<'a> {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn set_tree_enabled_for_test(&mut self, enabled: bool) {
         self.tree_enabled = enabled;
+        if !enabled {
+            self.metal_tree_enabled = false;
+        }
+    }
+
+    fn tree_active(&self) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if self.forced.is_some() || self.drawn.is_some() {
+            return false;
+        }
+        if self.tree_verify_blocked_by_ssd_kv() {
+            return false;
+        }
+        self.tree_enabled || (self.metal_tree_enabled && self.decoder.positions.is_empty())
+    }
+
+    /// Drain deferred Metal solo verify-tree commit writes (with checked sync
+    /// and owner quarantine) and pending taps before executing any linear
+    /// `propose`, `verify`, or `verify_greedy` step on a mid-turn fallback
+    /// (e.g. final 1-token AR step or SSD-KV boundary).
+    fn flush_pending_metal_state(&mut self, ctx: &str) -> Result<()> {
+        self.decoder.check_tree_commit_failed(self.seq)?;
+        self.decoder
+            .eval_and_quarantine_pending_tree_commit(self.seq, ctx)?;
+        if !self.pending_metal_taps.is_empty() {
+            let passes = std::mem::take(&mut self.pending_metal_taps);
+            follow_history(self.draft, self.context, &passes, &self.decoder.history)?;
+        }
+        Ok(())
     }
 
     /// Returns `true` when multi-node tree verification must stay disabled
@@ -846,12 +1023,13 @@ impl<'a> DraftStepper<'a> {
         head_limit: Option<usize>,
         keep_device_sparse: bool,
     ) -> Result<Proposed> {
-        let position = self.decoder.history.len();
         if self.verified.is_some() {
             return Err(Error::from_reason(
                 "Qwen4 draft: the last verify was not committed",
             ));
         }
+        self.flush_pending_metal_state("qwen4::draft::linear_fallback")?;
+        let position = self.decoder.history.len();
         if usize::try_from(self.context.logical_len()).ok() != Some(position) {
             return Err(Error::from_reason(format!(
                 "Qwen4 draft: the draft context ends at {}, the target at {position}",
@@ -959,6 +1137,143 @@ impl<'a> DraftStepper<'a> {
             confidence,
         })
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_verified_states(
+        &mut self,
+        position: usize,
+        tokens: Vec<u32>,
+        states: Vec<DecoderState>,
+        logits: MxArray,
+        keep: usize,
+        total_written: usize,
+    ) -> Result<()> {
+        if keep == 0 || keep > total_written || total_written != tokens.len() {
+            return Err(Error::from_reason(format!(
+                "Qwen4 draft commit keeps {keep} of {total_written} rows of a {}-row verify",
+                tokens.len()
+            )));
+        }
+        if !unsafe { mlx_sys::mlx_array_is_available(logits.as_raw_ptr()) } {
+            crate::array::synchronize();
+        }
+        let passes = self.decoder.take_hidden_taps();
+        let rows = tapped_rows(&passes, position, position + keep)?;
+        drop(passes);
+        let end_len = position + keep;
+        let stride = super::super::Inner::bf16_decode_checkpoint_stride();
+        let mut boundary_capture: Option<(usize, super::super::prefix_state::Cell)> = None;
+        if self.decoder.paged.is_some()
+            && self.exclusive_decode_checkpoint.is_some()
+            && position / stride < end_len / stride
+            && !end_len.is_multiple_of(stride)
+        {
+            let boundary = (end_len / stride) * stride;
+            let keep_b = boundary - position;
+            if let Some(boundary_state) = keep_b.checked_sub(1).and_then(|idx| states.get(idx))
+                && exclusive_checkpoint_fits_live(self.decoder, boundary)
+            {
+                let grid = self.decoder.prefill_slice_size();
+                if let Ok(Some(cell)) = Decoder::cell_from_caches(
+                    &boundary_state.caches,
+                    grid,
+                    false,
+                    0,
+                    Vec::new(),
+                    0,
+                    false,
+                ) {
+                    boundary_capture = Some((boundary, cell));
+                }
+            }
+        }
+        let state = states
+            .into_iter()
+            .nth(keep - 1)
+            .ok_or_else(|| Error::from_reason("Qwen4 draft verify returned too few states"))?;
+        if let Some(adapter) = self.decoder.paged.as_mut() {
+            adapter
+                .rollback_last_tokens((total_written - keep) as u32)
+                .map_err(Error::from_reason)?;
+        } else if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
+            ssd_kv.rollback_to_len(position + keep)?;
+        }
+        self.decoder.restore_state(state);
+        clear_completed_media_positions(self.decoder);
+        let fused = self.draft.fuse_context(&rows)?;
+        self.context
+            .append(self.draft, &fused, position as i32, &tokens[..keep])?;
+        flush_draft_context(self.context, "qwen4::draft::commit")?;
+        if self.decoder.paged.is_some()
+            && let Some((cp_seq, cp_slot)) = self.exclusive_decode_checkpoint.as_mut()
+        {
+            if let Some((boundary, cell)) = boundary_capture {
+                if cp_slot.as_ref().is_none_or(|(_, prev, _)| boundary > *prev) {
+                    **cp_slot = Some((*cp_seq, boundary, cell));
+                }
+            } else if end_len > 0
+                && end_len.is_multiple_of(stride)
+                && cp_slot.as_ref().is_none_or(|(_, prev, _)| end_len > *prev)
+                && exclusive_checkpoint_fits_live(self.decoder, end_len)
+            {
+                let grid = self.decoder.prefill_slice_size();
+                if let Ok(Some(cell)) = self.decoder.cell(grid) {
+                    **cp_slot = Some((*cp_seq, end_len, cell));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_tree_states_impl(&mut self, accepted_nodes: &[usize]) -> Result<()> {
+        let verified = self
+            .verified
+            .take()
+            .ok_or_else(|| Error::from_reason("Qwen4 draft tree commit has no verify"))?;
+        let Verified::States {
+            position,
+            tokens,
+            states,
+            logits,
+            pre_state,
+        } = verified
+        else {
+            return Err(Error::from_reason(
+                "Qwen4 draft states tree commit called on a non-states verify",
+            ));
+        };
+        let rollback = |decoder: &mut Decoder,
+                        position: usize,
+                        token_len: usize,
+                        pre_state: Option<Box<DecoderState>>|
+         -> Result<()> {
+            crate::array::synchronize();
+            let _ = decoder.take_hidden_taps();
+            if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
+                ssd_kv.rollback_to_len(position)?;
+            } else if let Some(adapter) = decoder.paged.as_mut() {
+                adapter
+                    .rollback_last_tokens(token_len as u32)
+                    .map_err(Error::from_reason)?;
+            }
+            if let Some(pre) = pre_state {
+                decoder.restore_state(*pre);
+            }
+            Ok(())
+        };
+        if accepted_nodes.is_empty() {
+            return rollback(self.decoder, position, tokens.len(), pre_state);
+        }
+        if tokens.len() != 1 || accepted_nodes != [0] {
+            let _ = rollback(self.decoder, position, tokens.len(), pre_state);
+            return Err(Error::from_reason(format!(
+                "Qwen4 draft SSD fallback tree commit invalid accepted_nodes {accepted_nodes:?} for T={}",
+                tokens.len()
+            )));
+        }
+        drop(pre_state);
+        self.commit_verified_states(position, tokens, states, logits, 1, 1)
+    }
 }
 
 impl DsparkStepper for DraftStepper<'_> {
@@ -1010,6 +1325,7 @@ impl DsparkStepper for DraftStepper<'_> {
                 verify_ids.len()
             )));
         }
+        self.flush_pending_metal_state("qwen4::draft::linear_fallback")?;
         let position = self.decoder.history.len();
         if let Some(barrier) = self.barrier.as_mut() {
             barrier.ensure_kv_headroom(self.decoder, position.saturating_add(verify_ids.len()))?;
@@ -1020,6 +1336,7 @@ impl DsparkStepper for DraftStepper<'_> {
             tokens: verify_ids.to_vec(),
             states,
             logits: argmax.clone(),
+            pre_state: None,
         });
         if argmax.dtype()? == DType::Int32 {
             Ok(argmax)
@@ -1041,6 +1358,7 @@ impl DsparkStepper for DraftStepper<'_> {
                 verify_ids.len()
             )));
         }
+        self.flush_pending_metal_state("qwen4::draft::linear_fallback")?;
         let position = self.decoder.history.len();
         if let Some(barrier) = self.barrier.as_mut() {
             barrier.ensure_kv_headroom(self.decoder, position.saturating_add(verify_ids.len()))?;
@@ -1060,6 +1378,7 @@ impl DsparkStepper for DraftStepper<'_> {
                 tokens: verify_ids.to_vec(),
                 states,
                 logits: logits.clone(),
+                pre_state: None,
             });
             logits
         };
@@ -1093,6 +1412,7 @@ impl DsparkStepper for DraftStepper<'_> {
                 drop(passes);
                 self.decoder
                     .commit_deferred_verify(ticket, keep, total_written)?;
+                clear_completed_media_positions(self.decoder);
                 let fused = self.draft.fuse_context(&rows)?;
                 self.context
                     .append(self.draft, &fused, position as i32, &tokens[..keep])?;
@@ -1106,85 +1426,17 @@ impl DsparkStepper for DraftStepper<'_> {
                 tokens,
                 states,
                 logits,
-            } => {
-                if keep == 0 || keep > total_written || total_written != tokens.len() {
-                    return Err(Error::from_reason(format!(
-                        "Qwen4 draft commit keeps {keep} of {total_written} rows of a {}-row verify",
-                        tokens.len()
-                    )));
-                }
-                if !unsafe { mlx_sys::mlx_array_is_available(logits.as_raw_ptr()) } {
-                    crate::array::synchronize();
-                }
-                let passes = self.decoder.take_hidden_taps();
-                let rows = tapped_rows(&passes, position, position + keep)?;
-                drop(passes);
-                let end_len = position + keep;
-                let stride = super::super::Inner::bf16_decode_checkpoint_stride();
-                let mut boundary_capture: Option<(usize, super::super::prefix_state::Cell)> = None;
-                if self.decoder.paged.is_some()
-                    && self.exclusive_decode_checkpoint.is_some()
-                    && position / stride < end_len / stride
-                    && !end_len.is_multiple_of(stride)
-                {
-                    let boundary = (end_len / stride) * stride;
-                    let keep_b = boundary - position;
-                    if let Some(boundary_state) =
-                        keep_b.checked_sub(1).and_then(|idx| states.get(idx))
-                        && exclusive_checkpoint_fits_live(self.decoder, boundary)
-                    {
-                        let grid = self.decoder.prefill_slice_size();
-                        if let Ok(Some(cell)) = Decoder::cell_from_caches(
-                            &boundary_state.caches,
-                            grid,
-                            false,
-                            0,
-                            Vec::new(),
-                            0,
-                            false,
-                        ) {
-                            boundary_capture = Some((boundary, cell));
-                        }
-                    }
-                }
-                let state = states.into_iter().nth(keep - 1).ok_or_else(|| {
-                    Error::from_reason("Qwen4 draft verify returned too few states")
-                })?;
-                if let Some(adapter) = self.decoder.paged.as_mut() {
-                    adapter
-                        .rollback_last_tokens((total_written - keep) as u32)
-                        .map_err(Error::from_reason)?;
-                } else if let Some(ssd_kv) = self.decoder.ssd_kv.as_mut() {
-                    ssd_kv.rollback_to_len(position + keep)?;
-                }
-                self.decoder.restore_state(state);
-                let fused = self.draft.fuse_context(&rows)?;
-                self.context
-                    .append(self.draft, &fused, position as i32, &tokens[..keep])?;
-                flush_draft_context(self.context, "qwen4::draft::commit")?;
-                if self.decoder.paged.is_some()
-                    && let Some((cp_seq, cp_slot)) = self.exclusive_decode_checkpoint.as_mut()
-                {
-                    if let Some((boundary, cell)) = boundary_capture {
-                        if cp_slot.as_ref().is_none_or(|(_, prev, _)| boundary > *prev) {
-                            **cp_slot = Some((*cp_seq, boundary, cell));
-                        }
-                    } else if end_len > 0
-                        && end_len.is_multiple_of(stride)
-                        && cp_slot.as_ref().is_none_or(|(_, prev, _)| end_len > *prev)
-                        && exclusive_checkpoint_fits_live(self.decoder, end_len)
-                    {
-                        let grid = self.decoder.prefill_slice_size();
-                        if let Ok(Some(cell)) = self.decoder.cell(grid) {
-                            **cp_slot = Some((*cp_seq, end_len, cell));
-                        }
-                    }
-                }
-                Ok(())
-            }
+                pre_state: _,
+            } => self.commit_verified_states(position, tokens, states, logits, keep, total_written),
             Verified::TreeDeferred { .. } => Err(Error::from_reason(
                 "Qwen4 draft linear commit called on a pending tree verify",
             )),
+            Verified::TreeMetal { tree_len, .. } => {
+                self.decoder.abort_tree_metal(self.seq, tree_len);
+                Err(Error::from_reason(
+                    "Qwen4 draft linear commit called on a pending tree verify",
+                ))
+            }
         }
     }
 
@@ -1205,9 +1457,17 @@ impl DsparkStepper for DraftStepper<'_> {
         Ok(adapter.reserve_rows(rows as u32).is_ok())
     }
 
-    fn finish(self) -> Result<()> {
+    fn finish(mut self) -> Result<()> {
         self.print_tree_stats();
+        self.decoder.check_tree_commit_failed(self.seq)?;
+        self.decoder
+            .eval_and_quarantine_pending_tree_commit(self.seq, "qwen4::draft::finish")?;
+        if !self.pending_metal_taps.is_empty() {
+            let passes = std::mem::take(&mut self.pending_metal_taps);
+            follow_history(self.draft, self.context, &passes, &self.decoder.history)?;
+        }
         self.decoder.settle_cuda_pending_gdn()?;
+        self.decoder.settle_metal_pending_gdn()?;
         if super::super::cuda_qwen4_fast_enabled() {
             self.decoder.sync_cuda_pending_states()?;
         }
@@ -1216,6 +1476,9 @@ impl DsparkStepper for DraftStepper<'_> {
     }
 
     fn eval_boundary(&self, token: &MxArray) {
+        if self.decoder.has_pending_tree_commit() {
+            return;
+        }
         let mut arrays: Vec<&MxArray> = self
             .decoder
             .caches
@@ -1232,25 +1495,18 @@ impl DsparkStepper for DraftStepper<'_> {
     }
 
     fn supports_tree_verify(&self) -> bool {
-        #[cfg(any(test, feature = "test-hooks"))]
-        if self.forced.is_some() || self.drawn.is_some() {
-            return false;
-        }
-        self.tree_enabled && !self.tree_verify_blocked_by_ssd_kv()
+        self.tree_active()
     }
 
     fn supports_sampled_tree_verify(&self) -> bool {
-        #[cfg(any(test, feature = "test-hooks"))]
-        if self.forced.is_some() || self.drawn.is_some() {
-            return false;
-        }
-        self.tree_enabled
-            && !self.tree_verify_blocked_by_ssd_kv()
-            && crate::models::qwen3_5::verify_tree::sampled::sampled_tree_active()
+        self.tree_active() && crate::models::qwen3_5::verify_tree::sampled::sampled_tree_active()
     }
 
     fn observe_emitted_tokens(&mut self, tokens: &[u32]) {
-        if self.tree_enabled && self.lookup_enabled && !tokens.is_empty() {
+        if (self.tree_enabled || self.metal_tree_enabled)
+            && self.lookup_enabled
+            && !tokens.is_empty()
+        {
             self.lookup_index.append(tokens);
         }
     }
@@ -1261,10 +1517,19 @@ impl DsparkStepper for DraftStepper<'_> {
         max_nodes: usize,
         max_depth: usize,
     ) -> Result<DsparkTreeGreedyResult> {
+        if self.metal_tree_enabled && self.decoder.positions.is_empty() {
+            return self.verify_tree_metal_impl(anchor, max_nodes, max_depth);
+        }
         self.verify_tree_greedy_impl(anchor, max_nodes, max_depth)
     }
 
     fn commit_tree(&mut self, accepted_nodes: &[usize], is_contiguous_prefix: bool) -> Result<()> {
+        if matches!(self.verified, Some(Verified::TreeMetal { .. })) {
+            return self.commit_tree_metal_impl(accepted_nodes, is_contiguous_prefix);
+        }
+        if matches!(self.verified, Some(Verified::States { .. })) {
+            return self.commit_tree_states_impl(accepted_nodes);
+        }
         self.commit_tree_impl(accepted_nodes, is_contiguous_prefix)
     }
 }
@@ -1400,51 +1665,7 @@ impl DraftLane {
     }
 
     fn push_taps(&mut self, passes: Vec<TappedRows>, keep: usize) {
-        for pass in passes {
-            while self
-                .pending_taps
-                .last()
-                .is_some_and(|old| old.first >= pass.first)
-            {
-                self.pending_taps.pop();
-            }
-            if let Some(last) = self.pending_taps.last_mut()
-                && let Ok(rows) = last.rows()
-            {
-                let overlap = pass.first.saturating_sub(last.first);
-                if rows > overlap {
-                    let mut sliced = Vec::with_capacity(last.hidden.len());
-                    let mut ok = true;
-                    for tap in &last.hidden {
-                        match tap.slice_axis(1, 0, overlap as i64) {
-                            Ok(s) => sliced.push(s),
-                            Err(_) => {
-                                ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if ok {
-                        last.hidden = sliced;
-                    }
-                }
-            }
-            self.pending_taps.push(pass);
-        }
-        if let Some(last) = self.pending_taps.last()
-            && let Ok(rows) = last.rows()
-        {
-            let end = last.first + rows;
-            let floor = end.saturating_sub(keep);
-            let mut drop_count = 0;
-            for pass in &self.pending_taps {
-                if pass.rows().is_ok_and(|r| pass.first + r > floor) {
-                    break;
-                }
-                drop_count += 1;
-            }
-            self.pending_taps.drain(..drop_count);
-        }
+        push_bounded_taps(&mut self.pending_taps, passes, keep);
     }
 
     fn bytes_held(&self) -> u64 {
@@ -2033,8 +2254,10 @@ impl super::super::Inner {
             &slot.model,
             context,
             rows,
+            active_seq.unwrap_or(0),
             &mut slot.lookup_acceptance,
             &mut slot.verify_budget,
+            &mut slot.cost_model,
         )?;
         stepper.effective_context = effective_context;
         if let Some(seq) = exclusive_cp_seq {

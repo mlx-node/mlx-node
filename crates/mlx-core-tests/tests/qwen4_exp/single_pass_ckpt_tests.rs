@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const OPEN: [u32; 2] = [62, 63];
+pub(crate) const OPEN: [u32; 2] = [62, 63];
 
 struct XorRng(u64);
 
@@ -61,7 +61,7 @@ fn gpu() -> Stream {
     Stream::default(DeviceType::Gpu)
 }
 
-fn f32s(a: &MxArray) -> Vec<f32> {
+pub(crate) fn f32s(a: &MxArray) -> Vec<f32> {
     a.eval();
     a.to_float32().unwrap().to_vec()
 }
@@ -100,7 +100,7 @@ fn assert_bit_exact(label: &str, got: &MxArray, want: &MxArray) {
     }
 }
 
-fn rel_l2(got: &[f32], want: &[f32]) -> (f32, f32) {
+pub(crate) fn rel_l2(got: &[f32], want: &[f32]) -> (f32, f32) {
     assert_eq!(got.len(), want.len());
     let mut num = 0.0f64;
     let mut den = 0.0f64;
@@ -120,7 +120,7 @@ fn rel_l2(got: &[f32], want: &[f32]) -> (f32, f32) {
     (rel, max_abs)
 }
 
-fn argmax(logits: &[f32]) -> u32 {
+pub(crate) fn argmax(logits: &[f32]) -> u32 {
     logits
         .iter()
         .enumerate()
@@ -129,7 +129,7 @@ fn argmax(logits: &[f32]) -> u32 {
         .unwrap()
 }
 
-fn prompt_tokens(len: usize, seed: u32) -> Vec<u32> {
+pub(crate) fn prompt_tokens(len: usize, seed: u32) -> Vec<u32> {
     (0..len as u32)
         .map(|i| 3 + (i * 7 + seed * 13) % 59)
         .collect()
@@ -629,7 +629,7 @@ fn ple_gate_conv_metal_ckpt_matches_two_pass_split() {
 // 3 & 4. Compact 8-Layer Full-Geometry Metal Direct Fixture Helpers
 // ============================================================================
 
-fn build_metal_single_pass_fixture() -> (TempDir, PathBuf) {
+pub(crate) fn build_metal_single_pass_fixture() -> (TempDir, PathBuf) {
     let mut rng = XorRng(0x2026_2A00_CAFE_F00Du64);
 
     let f32_bytes = |rng: &mut XorRng, n: usize, scale: f32, bias: f32| -> Vec<u8> {
@@ -1144,7 +1144,7 @@ fn minimal_tokenizer() -> Arc<Qwen3Tokenizer> {
     }))
 }
 
-fn open_direct_metal_inner(gguf_path: &Path, window: usize) -> Inner {
+pub(crate) fn open_direct_metal_inner(gguf_path: &Path, window: usize) -> Inner {
     open_direct_metal_inner_with_kv(gguf_path, window, mlx_core::transformer::KvFormat::Bf16)
 }
 
@@ -1269,12 +1269,12 @@ fn run_turn(inner: &mut Inner, seq: u32, tokens: &[u32], reuse: bool) -> (usize,
     (cached, f32s(&logits))
 }
 
-fn finish_turn(inner: &mut Inner) {
+pub(crate) fn finish_turn(inner: &mut Inner) {
     inner.finalize_paged_turn(true, 0);
     inner.save_paged_history(&[], &[], false, true).unwrap();
 }
 
-fn greedy_steps(inner: &mut Inner, first_logits: &[f32], steps: usize) -> Vec<u32> {
+pub(crate) fn greedy_steps(inner: &mut Inner, first_logits: &[f32], steps: usize) -> Vec<u32> {
     let mut tokens = Vec::with_capacity(steps);
     let mut tok = argmax(first_logits);
     for _ in 0..steps {
@@ -1790,7 +1790,7 @@ fn build_mmproj_gguf_for_dim(projection_dim: u32) -> Vec<u8> {
     build_minimal_gguf(&meta, &descriptors)
 }
 
-fn encode_solid_png(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
+pub(crate) fn encode_solid_png(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
     let img = image::RgbImage::from_pixel(width, height, image::Rgb(rgb));
     let mut out = Vec::new();
     img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
@@ -1801,7 +1801,7 @@ fn encode_solid_png(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
 /// Compact 8-layer full-geometry Metal direct multimodal GGUF + sibling
 /// `mmproj-BF16.gguf` (`H = 256`, `vocab = 248_064`, `context_length = 1024`,
 /// M-RoPE `dimension_sections = [11, 11, 10, 0]`).
-fn build_metal_single_pass_mm_fixture() -> (TempDir, PathBuf) {
+pub(crate) fn build_metal_single_pass_mm_fixture() -> (TempDir, PathBuf) {
     let (_base_dir, base_gguf) = build_metal_single_pass_fixture();
     let parsed = mlx_core::utils::gguf::parse_gguf(&base_gguf).unwrap();
     let raw_file = std::fs::read(&base_gguf).unwrap();
@@ -1874,7 +1874,7 @@ fn build_metal_single_pass_mm_fixture() -> (TempDir, PathBuf) {
     (dir, gguf_path)
 }
 
-fn open_direct_metal_mm_inner(gguf_path: &Path, window: usize) -> Inner {
+pub(crate) fn open_direct_metal_mm_inner(gguf_path: &Path, window: usize) -> Inner {
     let mut store = weights::Store::open_fixture(gguf_path, None).unwrap();
     let mut config = gguf::config(&store).unwrap();
     let raw = mlx_core::models::qwen4_exp::load_plan::attach_auxiliary(
@@ -1960,7 +1960,7 @@ fn open_direct_metal_mm_inner(gguf_path: &Path, window: usize) -> Inner {
 /// Prepare and execute an exclusive media prefill (`media_prefill = Some(...)`),
 /// mirroring `Inner::run_media_owned`'s exact prefill sequence and returning
 /// `(cached_tokens, expanded_tokens, prefill_logits)`.
-fn run_media_prefill(
+pub(crate) fn run_media_prefill(
     inner: &mut Inner,
     seq: u32,
     unexpanded_tokens: &[u32],
@@ -2010,6 +2010,7 @@ fn run_media_prefill(
         .collect();
     inner.media_prefill = Some(media::Prepared {
         raw_images: images.to_vec(),
+        decoded_images: Vec::new(),
         grids_thw,
         counts,
         encoded_features: None,

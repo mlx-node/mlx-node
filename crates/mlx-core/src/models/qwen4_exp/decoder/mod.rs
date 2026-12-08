@@ -275,6 +275,12 @@ impl LayerCache {
     pub fn gdn_state(&self) -> (Option<&MxArray>, Option<&MxArray>) {
         (self.conv.as_ref(), self.recurrent.as_ref())
     }
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_gdn_state_for_test(&mut self, conv: Option<MxArray>, recurrent: Option<MxArray>) {
+        self.conv = conv;
+        self.conv_origin = None;
+        self.recurrent = recurrent;
+    }
     pub fn arrays(&self) -> impl Iterator<Item = &MxArray> {
         self.conv
             .iter()
@@ -1493,6 +1499,28 @@ impl Decoder {
     /// retaining a warm cache so a GPU execution failure invalidates reuse).
     pub(in super::super) fn eval_pending_tree_commit(&mut self, ctx: &str) -> Result<()> {
         self.drain_pending_tree_commit(ctx, true)
+    }
+
+    /// Synchronously evaluate and confirm any deferred Metal solo tree-commit
+    /// writes via checked GPU stream sync. On failure, synchronizes, discards
+    /// pending commit/pool-write state, and quarantines the owning sequence
+    /// (falling back to `default_owner` if unset) before returning the error.
+    pub(in super::super) fn eval_and_quarantine_pending_tree_commit(
+        &mut self,
+        default_owner: crate::transformer::paged_kv_cache_adapter::SeqId,
+        ctx: &str,
+    ) -> Result<()> {
+        if !self.has_pending_tree_commit() {
+            return Ok(());
+        }
+        let owner = self.pending_tree_commit_owner().unwrap_or(default_owner);
+        if let Err(err) = self.eval_pending_tree_commit(ctx) {
+            crate::array::synchronize();
+            self.discard_pending_tree_commit();
+            self.mark_tree_commit_failed(owner, err.reason.clone());
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn drain_pending_tree_commit(&mut self, ctx: &str, sync_eval: bool) -> Result<()> {
