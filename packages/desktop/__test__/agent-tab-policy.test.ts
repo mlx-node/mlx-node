@@ -507,6 +507,8 @@ function heldCdp(
     read?: { html: string; text: string; url?: string; title?: string; htmlCut?: boolean; textCut?: boolean };
     /** What a key as page events did. */
     pageKey?: { done: string };
+    /** The page error a quiet answers with, read when its answer goes. */
+    quietError?: string;
   } = {},
 ) {
   const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
@@ -552,6 +554,9 @@ function heldCdp(
     }
     if (expression === '__mlx.keyStill()') return { result: { value: answers.keyStill ?? true } };
     if (expression.startsWith('__mlx.pageKey(')) return { result: { value: answers.pageKey ?? { done: 'keys' } } };
+    if (expression.startsWith('__mlx.quiet(') && answers.quietError !== undefined) {
+      return { exceptionDetails: { text: answers.quietError } };
+    }
     return { result: { value: null } };
   };
   const cdp: Cdp = {
@@ -2845,11 +2850,11 @@ describe('P-2: the deadline of an op whose input went keeps that it may have gon
 const CLICK: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com' };
 
 /** The tab manager over a real driver whose page never ends a load after the first. */
-async function slowTab() {
+async function slowTab(answers: Parameters<typeof heldCdp>[0] = {}) {
   vi.useFakeTimers();
   const h = harness();
   h.setAutoAttach(false);
-  const held = heldCdp();
+  const held = heldCdp(answers);
   let loads = 0;
   const driver = createDriver({
     cdp: held.cdp,
@@ -3038,6 +3043,56 @@ describe("S3-3: the Control Panel's abort cuts a wait already in progress to a s
     tab.h.tabs.abort('call-2');
     await vi.advanceTimersByTimeAsync(limits.HURRIED_SETTLE_MS + 100);
     expect(tab.reply()).toMatchObject({ ok: false, code: 'stopped' });
+  });
+});
+
+describe('P-2: a quiet wait that Take over cut sends nothing more to the page', () => {
+  const evaluates =
+    (start: string) =>
+    (method: string, params: Record<string, unknown>): boolean =>
+      method === 'Runtime.evaluate' && String(params.expression).startsWith(start);
+  const isQuiet = evaluates('__mlx.quiet(');
+
+  /** A click cut in its quiet wait by Take over, then Hand back; the page never answers its quiet. */
+  async function cutAndHandedBack(answers: Parameters<typeof heldCdp>[0] = {}) {
+    const tab = await slowTab(answers);
+    const releaseQuiet = tab.held.hold(isQuiet);
+    tab.start(CLICK);
+    const quietAt = (): number => tab.held.sent.findIndex((s) => isQuiet(s.method, s.params));
+    for (let i = 0; i < 100 && quietAt() === -1; i += 1) await vi.advanceTimersByTimeAsync(10);
+    expect(quietAt()).not.toBe(-1);
+    const sentAt = Date.now();
+    tab.h.tabs.userAction(tab.ticket, 'take-over');
+    await vi.advanceTimersByTimeAsync(limits.HURRIED_SETTLE_MS + 100);
+    expect(tab.reply()).toMatchObject({ ok: false, code: 'sent-taken-over' });
+    tab.h.tabs.userAction(tab.ticket, 'hand-back');
+    return { tab, releaseQuiet, sentAt };
+  }
+
+  it('P-2: the old quiet evaluate sends no Runtime.terminateExecution at its timeout while the next op evaluates', async () => {
+    const { tab, sentAt } = await cutAndHandedBack();
+    await vi.advanceTimersByTimeAsync(sentAt + 2_500 - Date.now());
+    const releaseWalk = tab.held.hold(evaluates('__mlx.walk('));
+    const next = tab.h.call('t1', snapshot);
+    const walking = (): boolean => tab.held.sent.some((s) => evaluates('__mlx.walk(')(s.method, s.params));
+    for (let i = 0; i < 20 && !walking(); i += 1) await vi.advanceTimersByTimeAsync(10);
+    expect(walking()).toBe(true);
+    await vi.advanceTimersByTimeAsync(sentAt + limits.QUIET_CAP_MS + 1_600 - Date.now());
+    expect(tab.held.was('Runtime.terminateExecution')).toBe(false);
+    releaseWalk();
+    expect(await next).toMatchObject({ ok: true });
+  });
+
+  it('P-2: the old quiet evaluate makes no new world when its document is gone after its wait ended', async () => {
+    const answers: Parameters<typeof heldCdp>[0] = {};
+    const { tab, releaseQuiet } = await cutAndHandedBack(answers);
+    const worlds = (): number => tab.held.sent.filter((s) => s.method === 'Page.createIsolatedWorld').length;
+    const before = worlds();
+    answers.quietError = 'Cannot find context with specified id';
+    releaseQuiet();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(worlds()).toBe(before);
+    expect(tab.held.sent.filter((s) => isQuiet(s.method, s.params))).toHaveLength(1);
   });
 });
 

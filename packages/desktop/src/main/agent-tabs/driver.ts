@@ -631,13 +631,26 @@ export function createDriver(deps: DriverDeps): Driver {
     return control.deadline - Date.now();
   }
 
-  /** The page's quiet, waited for like a load: Stop, Take over or an abort cuts the wait; a late answer is ignored. */
+  /**
+   * The page's quiet, waited for like a load: Stop, Take over or an abort cuts the wait; a late answer is ignored. Only
+   * a read of the world the op used, never retried, never terminated and never a new world: a cut wait lets the next
+   * op start while this evaluate is out, and a late `Runtime.terminateExecution` would stop that op's script.
+   */
   async function quiet(cap: number, control: OpControl): Promise<void> {
     const bounded = Math.max(0, Math.min(QUIET_CAP_MS, cap));
-    if (bounded <= 0) return;
-    const quieted = call(`__mlx.quiet(${QUIET_MS}, ${bounded})`, { awaitPromise: true, ms: bounded + 1_000 }).catch(
-      () => undefined,
-    );
+    const current = world;
+    if (bounded <= 0 || current === null) return;
+    const quieted = send(
+      'Runtime.evaluate',
+      {
+        expression: `__mlx.quiet(${QUIET_MS}, ${bounded})`,
+        contextId: current.context,
+        returnByValue: true,
+        awaitPromise: true,
+      },
+      bounded + 1_500,
+      true,
+    ).catch(() => undefined);
     await waitFor(quieted, left(control), control);
   }
 
