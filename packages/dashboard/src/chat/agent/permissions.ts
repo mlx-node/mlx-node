@@ -16,6 +16,7 @@ import type { TranscriptEntry } from '../../agent-sessions/types.js';
 import type { PermissionRequest, PromptResultFacts } from '../acp/messages.js';
 import { parsePages, PDF_READER_PAGES } from '../attachment-rule.js';
 import { BROWSER_TOOL_PREFIX, readBrowserArgs, type BrowserCall, type BrowserToolName } from '../browser/args.js';
+import { BROWSER_ERROR_SENTENCES } from '../browser/result-text.js';
 import { redactText } from '../redact.js';
 import type {
   BrowserInteraction,
@@ -327,6 +328,8 @@ export type BrowserDecision =
 /** What the model is told when the user did not allow a browser call; the page keeps copies. */
 export const BROWSER_OPEN_DENIED_NOTE = WEB_FETCH_DENIED_NOTE;
 export const BROWSER_TYPE_DENIED_NOTE = 'The user did not allow typing this text. Do not try it again.';
+/** A browser request of an owner the agent-bar Stop or the tab's close stopped: refused with no card. */
+export const BROWSER_STOPPED_NOTE = BROWSER_ERROR_SENTENCES.stopped;
 
 export function browserActDeniedNote(host: string): string {
   return `The user did not allow the agent to act on ${host}. Do not try again on this site in this turn.`;

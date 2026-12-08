@@ -193,6 +193,7 @@ import {
 import { appReadPdfPaths, installPdfTool, READ_PDF_WORKFLOW } from './pdf-tool.js';
 import {
   BROWSER_OPEN_DENIED_NOTE,
+  BROWSER_STOPPED_NOTE,
   BROWSER_TYPE_DENIED_NOTE,
   browserActDeniedNote,
   browserInteraction,
@@ -914,10 +915,12 @@ interface TurnRecord {
   runCommand: ReturnType<typeof workflowCommand>;
 }
 
-/** One owner's browser answers: calls decided, and each site the user allowed or refused. */
+/** One owner's browser answers: calls decided, each site the user allowed or refused, and whether MAIN stopped it. */
 interface BrowserOwnerState {
   approvals: number;
   origins: Map<string, 'allow' | 'deny'>;
+  /** The agent-bar Stop or the tab's close hit the owner: its browser requests are refused, with no card. */
+  stopped: boolean;
 }
 
 /** A browser card: the call it covers, the owner id its grant names, and the site it covers. */
@@ -2815,6 +2818,37 @@ export class AgentHost {
     const turn = session?.turn ?? null;
     if (session === null || turn === null || turn.turnId !== owner) return;
     this.holdCap(session, turn, on);
+  }
+
+  /**
+   * The agent-bar Stop or the tab's close stopped `owner`: each of its open browser cards closes, its request refused
+   * with the stop note and no grant (the turn goes on and its cap hold ends), and until the owner ends its browser
+   * requests are refused the same way, with no card.
+   */
+  browserStopped(key: string, owner: string): void {
+    const session = this.browserKeySession(key);
+    if (session === null) return;
+    this.browserOwner(session, owner).stopped = true;
+    for (const [id, open] of session.interactions) {
+      if (this.browserAsks.get(open.interaction)?.owner !== owner) continue;
+      this.settleInteraction(
+        session,
+        id,
+        noteAnswer(REJECT_ONCE_OPTION_ID, BROWSER_STOPPED_NOTE) ?? open.withdrawn,
+        'cancelled',
+      );
+      this.opts.listener?.onWebDenied?.(session.id, BROWSER_STOPPED_NOTE);
+    }
+  }
+
+  /** A browser request of an owner MAIN stopped: refused with the stop note, no grant and no card; null for others. */
+  private stoppedBrowser(session: HostSession, owner: string, req: PermissionRequest): Record<string, unknown> | null {
+    if (session.browserOwners.get(owner)?.stopped !== true) return null;
+    const canReject = req.options.some((o) => o.optionId === REJECT_ONCE_OPTION_ID && o.kind === 'reject_once');
+    const answer = canReject ? noteAnswer(REJECT_ONCE_OPTION_ID, BROWSER_STOPPED_NOTE) : null;
+    if (answer === null) return PERMISSION_CANCELLED;
+    this.opts.listener?.onWebDenied?.(session.id, BROWSER_STOPPED_NOTE);
+    return answer;
   }
 
   private browserKeySession(key: string): HostSession | null {
@@ -5340,7 +5374,7 @@ export class AgentHost {
   private browserOwner(session: HostSession, owner: string): BrowserOwnerState {
     let state = session.browserOwners.get(owner);
     if (state === undefined) {
-      state = { approvals: 0, origins: new Map() };
+      state = { approvals: 0, origins: new Map(), stopped: false };
       session.browserOwners.set(owner, state);
     }
     return state;
@@ -5376,6 +5410,8 @@ export class AgentHost {
     decision: BrowserDecision,
     call: BrowserCall | null,
   ): Record<string, unknown> | Promise<unknown> {
+    const stopped = this.stoppedBrowser(session, browserOwnerId(owner), req);
+    if (stopped !== null) return stopped;
     const canAllow = req.options.some((o) => o.optionId === ALLOW_ONCE_OPTION_ID && o.kind === 'allow_once');
     const canReject = req.options.some((o) => o.optionId === REJECT_ONCE_OPTION_ID && o.kind === 'reject_once');
     if (!canAllow) return PERMISSION_CANCELLED;
@@ -5447,6 +5483,8 @@ export class AgentHost {
     const id = browserOwnerId(owner);
     for (let round = 0; round < MODE_ROUNDS; round++) {
       if (!this.asks(proc, session, owner)) return PERMISSION_CANCELLED;
+      const stopped = this.stoppedBrowser(session, id, req);
+      if (stopped !== null) return stopped;
       const decision = decideBrowserPermission(browser.call, this.browserFacts(session, id, this.modeOf(session.id)));
       if (decision.kind !== 'bypass' || browser.call === null) {
         return this.browserDecided(session, owner, req, decision, browser.call);

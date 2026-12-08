@@ -305,17 +305,19 @@ export class BrowserBroker {
 
   /**
    * Stop or close of `conv`'s tab: the owners of its calls still waiting are stopped too, those booked but still in
-   * `mlx_browser`'s queue included.
+   * `mlx_browser`'s queue included. Returns each `[key, owner]` it stopped.
    */
-  stopWaiting(conv: string, reason: string | null): void {
-    for (const { session } of this.keys.values()) {
-      for (const queued of session.queue) {
-        if (!queued.started && queued.job.conv === conv) session.stopped.set(queued.job.owner, reason);
-      }
-      for (const booking of session.booked.values()) {
-        if (booking.conv === conv) session.stopped.set(booking.owner, reason);
-      }
+  stopWaiting(conv: string, reason: string | null): Array<[string, string]> {
+    const hit: Array<[string, string]> = [];
+    for (const { key, session } of this.keys.values()) {
+      const stop = (owner: string): void => {
+        session.stopped.set(owner, reason);
+        hit.push([key, owner]);
+      };
+      for (const queued of session.queue) if (!queued.started && queued.job.conv === conv) stop(queued.job.owner);
+      for (const booking of session.booked.values()) if (booking.conv === conv) stop(booking.owner);
     }
+    return hit;
   }
 
   /** `owner` ended: its grants, bookings, step count and stop go, and its calls waiting or running end `stopped`. */

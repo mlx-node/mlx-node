@@ -60,6 +60,11 @@ export interface BrowserHooks {
    * meanwhile. The `false` of a wait its owner's end cut short comes right after {@link BrowserService.ownerEnded}.
    */
   holdCap(key: string, owner: string, on: boolean): void;
+  /**
+   * The agent-bar Stop or the tab's close stopped `owner` until it ends. A request still on its card has no booking
+   * here: the host closes those cards with no grant and gives the owner's new requests none.
+   */
+  stopped?(key: string, owner: string): void;
 }
 
 /** What the agent hosts need from the browser. Every member but `fresh` and `close` reads or changes memory only. */
@@ -430,13 +435,19 @@ export class BrowserService implements BrowserSource {
   /**
    * MAIN stopped the conversation's owners: those that sent it ops and those whose calls wait here answer `stopped`
    * from now on, whatever grant they hold, until they end. A call already on its way to MAIN carries the generation
-   * from before, so MAIN refuses it.
+   * from before, so MAIN refuses it. The host hears each owner, for the cards it has open.
    */
   private stopOwnersOf(conv: string, reason: string | null): void {
+    const hit: Array<[string, string]> = [];
     for (const [key, byOwner] of this.used) {
-      for (const [owner, use] of byOwner) if (use.conv === conv) this.broker.stopOwner(key, owner, reason);
+      for (const [owner, use] of byOwner) {
+        if (use.conv !== conv) continue;
+        this.broker.stopOwner(key, owner, reason);
+        hit.push([key, owner]);
+      }
     }
-    this.broker.stopWaiting(conv, reason);
+    hit.push(...this.broker.stopWaiting(conv, reason));
+    for (const [key, owner] of hit) this.tell(() => this.hooks.stopped?.(key, owner));
   }
 
   private onEvent(event: AgentTabEvent): void {

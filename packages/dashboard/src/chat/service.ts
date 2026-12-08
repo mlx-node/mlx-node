@@ -781,6 +781,10 @@ export class ChatService {
         this.hosts.work.browserLedgerAdd(key, add);
       },
       holdCap: (key, owner, on) => this.hosts.chat.browserHoldCap(key, owner, on),
+      stopped: (key, owner) => {
+        this.hosts.chat.browserStopped(key, owner);
+        this.hosts.work.browserStopped(key, owner);
+      },
     });
   }
 

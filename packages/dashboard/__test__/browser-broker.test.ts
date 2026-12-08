@@ -123,6 +123,8 @@ interface Setup {
   key: string;
   images: Set<string>;
   holds: Array<{ owner: string; on: boolean }>;
+  /** Each owner a Stop or close told the host it stopped. */
+  told: Array<{ key: string; owner: string }>;
   ledger: Set<string>;
   sessions: Map<string, string>;
   issue(mode: ChatMode, conv?: string): string;
@@ -150,6 +152,7 @@ async function setup(mode: ChatMode = 'chat'): Promise<Setup> {
   const sessions = new Map<string, string>();
   const images = new Set<string>();
   const holds: Array<{ owner: string; on: boolean }> = [];
+  const told: Array<{ key: string; owner: string }> = [];
   const ledger = new Set<string>();
   service.attach({
     session: (key) => {
@@ -159,6 +162,7 @@ async function setup(mode: ChatMode = 'chat'): Promise<Setup> {
     allowsOpen: (_key, url) => ledger.has(url),
     ledgerAdd: () => {},
     holdCap: (_key, owner, on) => holds.push({ owner, on }),
+    stopped: (key, owner) => told.push({ key, owner }),
   });
   await service.fresh();
   const endpoint = service.endpoint;
@@ -181,6 +185,7 @@ async function setup(mode: ChatMode = 'chat'): Promise<Setup> {
     key,
     images,
     holds,
+    told,
     ledger,
     sessions,
     issue,
@@ -456,6 +461,31 @@ describe('browser broker: keys and grants', () => {
     s.service.ownerEnded(s.key, 't2');
     s.allow(SNAP, 't2');
     expect(code(await s.ask(SNAP))).toBe('page');
+  });
+
+  it('H-1: Stop and close tell the host each owner of the conversation they stopped: one that drove the tab, one booked', async () => {
+    const s = await setup();
+    s.allow(SNAP, 't1');
+    expect(code(await s.ask(SNAP))).toBe('page');
+    const booked = s.allow(SNAP, 't2');
+    await reserveCall({ endpoint: s.endpoint, key: s.key }, 'd'.repeat(32), booked, SNAP);
+    const other = s.issue('chat', 'c2');
+    s.allow(SNAP, 't9', 'https://example.com', other);
+    expect(code(await s.ask(SNAP, other))).toBe('page');
+    s.control.emit({ conv: 'c1', kind: 'stop', gen: 1 });
+    expect(s.told).toEqual([
+      { key: s.key, owner: 't1' },
+      { key: s.key, owner: 't2' },
+    ]);
+    s.told.length = 0;
+    s.control.emit({ conv: 'c2', kind: 'closed', gen: 1 });
+    expect(s.told).toEqual([{ key: other, owner: 't9' }]);
+    s.told.length = 0;
+    s.service.closeTab('c1');
+    expect(s.told).toEqual([
+      { key: s.key, owner: 't1' },
+      { key: s.key, owner: 't2' },
+    ]);
   });
 
   it('a stopped tab that is no Stop (the last active owner ended) keeps the grants of an owner still waiting', async () => {

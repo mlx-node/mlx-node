@@ -16,6 +16,7 @@ import type { AddressLedger } from '../src/chat/agent/address-ledger.js';
 import { AgentHost, type AgentHostOptions, type HostTimings, type TurnResult } from '../src/chat/agent/agent-host.js';
 import {
   BROWSER_OPEN_DENIED_NOTE,
+  BROWSER_STOPPED_NOTE,
   BROWSER_TYPE_DENIED_NOTE,
   CHAT_BROWSER_CALLS_PER_TURN_MAX,
   CHAT_PERMISSIONS_PER_TURN_MAX,
@@ -41,7 +42,7 @@ import { callSignature, type BrowserGrant, type BrowserJob } from '../src/chat/b
 import { BrowserService, type BrowserSource } from '../src/chat/browser-host/service.js';
 import { readBrowserArgs, type BrowserCall } from '../src/chat/browser/args.js';
 import { askBroker } from '../src/chat/browser/broker-client.js';
-import type { AgentTabReply, BrowserControl } from '../src/chat/browser/main-wire.js';
+import type { AgentTabEvent, AgentTabReply, BrowserControl } from '../src/chat/browser/main-wire.js';
 import { parseBrowserResultText } from '../src/chat/browser/result-text.js';
 import type { GmailSource } from '../src/chat/gmail-account/source.js';
 import { chatPaths, type ChatPaths } from '../src/chat/paths.js';
@@ -1472,6 +1473,190 @@ describe('grant after Stop', () => {
         }
       });
     }
+  }
+});
+
+describe('H-1: agent-bar Stop and the tab close with a browser card open', () => {
+  const CAP = 1_000;
+
+  /** MAIN whose events the test sends; it answers every op `timeout`. */
+  function stopMain(): { control: BrowserControl; emit: (event: AgentTabEvent) => void } {
+    const listeners = new Set<(event: AgentTabEvent) => void>();
+    return {
+      control: {
+        call: () => Promise.resolve({ ok: false, code: 'timeout', reason: null, page: null, walk: null }),
+        abort: () => {},
+        onEvent: (listener) => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+      },
+      emit: (event) => {
+        for (const listener of listeners) listener(event);
+      },
+    };
+  }
+
+  /** The service wired to the host as the Control Panel wires it, with `owner` already on the conversation's tab. */
+  async function drove(
+    service: BrowserService,
+    fake: Fake,
+    key: string,
+    sessionId: string,
+    owner: string,
+    mode: ChatMode = 'chat',
+  ): Promise<void> {
+    service.attach({
+      session: (k) => {
+        const found = fake.host.browserSession(k);
+        return found === null ? null : { conv: found.conv, images: false };
+      },
+      allowsOpen: () => false,
+      ledgerAdd: () => {},
+      holdCap: (k, o, on) => fake.host.browserHoldCap(k, o, on),
+      stopped: (k, o) => fake.host.browserStopped(k, o),
+    });
+    await service.run(
+      {
+        key,
+        mode,
+        conv: sessionId,
+        owner,
+        origin: null,
+        gen: 0,
+        call: { tool: 'browser_snapshot', offset: 0, find: null },
+      },
+      new AbortController().signal,
+    );
+  }
+
+  for (const kind of ['stop', 'closed'] as const) {
+    it(`${kind}: the open card closes, its request is refused with the stop note and no grant, and the cap runs on`, async () => {
+      const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-stop-card-'));
+      roots.push(gates);
+      const { source, log } = fakeBrowser();
+      const main = stopMain();
+      const service = new BrowserService({ dir: join(gates, 'browser'), control: main.control });
+      const fake = await browserFake({
+        browser: source,
+        timings: { chatTurnMaxMs: CAP },
+        scenario: () =>
+          chatScenario([
+            { match: 'go', steps: [call('browser_click', { ref: 'e3' }), { holdOn: join(gates, 'never') }, ...END] },
+          ]),
+      });
+      try {
+        const { sessionId } = await fake.host.createSession({ modelId: MODEL });
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], shouldAdvanceTime: true });
+        const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL });
+        await cardCount(fake, 1);
+        const turnId = fake.host.turnState(sessionId)!.turnId;
+        await drove(service, fake, log.issued[0]!, sessionId, turnId);
+        vi.advanceTimersByTime(CAP * 5);
+        expect(fake.host.turnState(sessionId)?.phase).toBe('running');
+        main.emit({ conv: sessionId, kind, gen: 1 });
+        expect(fake.closed).toEqual([{ sessionId, id: browserCard(fake, 0).id, reason: 'cancelled' }]);
+        await until(() => answers(fake).length === 1);
+        expect(answers(fake)).toEqual([denied(BROWSER_STOPPED_NOTE)]);
+        expect(fake.webDenied).toEqual([BROWSER_STOPPED_NOTE]);
+        expect(log.grants).toEqual([]);
+        vi.advanceTimersByTime(CAP);
+        expect((await turn.done).outcome).toBe('turn-timeout');
+      } finally {
+        vi.useRealTimers();
+        await service.close();
+        await fake.close();
+      }
+    });
+  }
+
+  it('a new browser request of the stopped owner is refused at once with no card; the next turn asks again', async () => {
+    const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-stop-card-'));
+    roots.push(gates);
+    const { source, log } = fakeBrowser();
+    const main = stopMain();
+    const service = new BrowserService({ dir: join(gates, 'browser'), control: main.control });
+    const fake = await browserFake({
+      browser: source,
+      scenario: () =>
+        chatScenario([
+          {
+            match: 'buy',
+            steps: [
+              call('browser_click', { ref: 'e3' }),
+              call('browser_press', { key: 'Enter' }),
+              call('browser_snapshot', {}),
+              ...END,
+            ],
+          },
+          { match: 'again', steps: [call('browser_click', { ref: 'e3' }), ...END] },
+        ]),
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL });
+      const first = fake.host.startTurn(sessionId, 'buy it', { modelId: MODEL });
+      await cardCount(fake, 1);
+      await drove(service, fake, log.issued[0]!, sessionId, fake.host.turnState(sessionId)!.turnId);
+      main.emit({ conv: sessionId, kind: 'stop', gen: 1 });
+      expect(fake.closed).toEqual([{ sessionId, id: browserCard(fake, 0).id, reason: 'cancelled' }]);
+      expect((await first.done).outcome).toBe('completed');
+      expect(answers(fake)).toEqual([
+        denied(BROWSER_STOPPED_NOTE),
+        denied(BROWSER_STOPPED_NOTE),
+        denied(BROWSER_STOPPED_NOTE),
+      ]);
+      expect(fake.interactions).toHaveLength(1);
+      expect(log.grants).toEqual([]);
+
+      const second = fake.host.startTurn(sessionId, 'again', { modelId: MODEL });
+      await cardCount(fake, 2);
+      expect(browserCard(fake, 1)).toMatchObject({ ask: 'act', action: 'Click "Buy now"' });
+      fake.host.answerBrowser(sessionId, browserCard(fake, 1).id, 'allow');
+      const result = await second.done;
+      expect(result.outcome).toBe('completed');
+      expect(log.grants.map((g) => [g.tool, g.owner])).toEqual([['browser_click', result.turnId]]);
+    } finally {
+      await service.close();
+      await fake.close();
+    }
+  });
+
+  for (const mode of ['ask', 'bypass'] as const) {
+    it(`Work ${mode}: a browser request of the stopped owner is refused with no card, history line or grant`, async () => {
+      const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-stop-card-'));
+      roots.push(gates);
+      const gate = join(gates, 'go');
+      const { source, log } = fakeBrowser();
+      const main = stopMain();
+      const service = new BrowserService({ dir: join(gates, 'browser'), control: main.control });
+      const fake = await browserFake({
+        mode: 'work',
+        permission: { modeOf: () => mode, watched: () => true },
+        browser: source,
+        scenario: () =>
+          scenario('work-always', [
+            { match: '', steps: [{ holdOn: gate }, call('browser_click', { ref: 'e3' }), ...END] },
+          ]),
+      });
+      try {
+        const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+        const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+        await until(() => fake.host.turnState(sessionId)?.phase === 'running');
+        const turnId = fake.host.turnState(sessionId)!.turnId;
+        await drove(service, fake, log.issued[0]!, sessionId, turnId, 'work');
+        main.emit({ conv: sessionId, kind: 'stop', gen: 1 });
+        writeFileSync(gate, '');
+        await until(() => answers(fake).length === 1 || fake.interactions.length === 1);
+        expect(fake.interactions).toEqual([]);
+        expect(answers(fake)).toEqual([denied(BROWSER_STOPPED_NOTE)]);
+        expect((await turn.done).outcome).toBe('completed');
+        expect(fake.marks).toEqual([]);
+        expect(log.grants).toEqual([]);
+      } finally {
+        await service.close();
+        await fake.close();
+      }
+    });
   }
 });
 
