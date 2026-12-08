@@ -15,9 +15,17 @@ function parseBox(text: string): Box | null {
   return { left, top, width, height };
 }
 
-/** Layout from attributes: `data-box="left,top,width,height"` (default 10,10,100,20), `data-gone`, `data-cursor`. */
+/**
+ * Layout from attributes: `data-box="left,top,width,height"` (default 10,10,100,20), `data-gone`, `data-cursor`. The
+ * element at a point is `hit`, or the one `at` keeps for that document or shadow root.
+ */
 function fakeMeasure() {
-  const state = { hit: null as Element | null, revealed: [] as Element[], scrollY: 0 };
+  const state = {
+    hit: null as Element | null,
+    at: new Map<unknown, Element>(),
+    revealed: [] as Element[],
+    scrollY: 0,
+  };
   const measure: Measure = {
     box: (el) => {
       const box = el.getAttribute('data-box');
@@ -26,7 +34,7 @@ function fakeMeasure() {
     view: () => ({ w: 1000, h: 800, x: 0, y: state.scrollY }),
     shown: (el) => !el.hasAttribute('data-gone'),
     cursor: (el) => el.getAttribute('data-cursor') ?? 'auto',
-    at: () => state.hit,
+    at: (root) => state.at.get(root) ?? state.hit,
     reveal: (el) => {
       state.revealed.push(el);
       el.setAttribute('data-box', '10,300,100,20');
@@ -429,12 +437,54 @@ describe('page agent point', () => {
     expect(agent.hits(1, 60, 20, walked.next)).toMatchObject({ ok: false, error: 'gone' });
   });
 
-  it('scrolls a target out of view to the middle first', () => {
+  it("names another site's frame or an embed at the point as the cover, even inside the target", () => {
+    for (const inner of ['<iframe title="Card"></iframe>', '<embed title="Card">', '<object title="Card"></object>']) {
+      const { agent, doc, state } = page(`<div role="button" aria-label="Pay">${inner}</div>`);
+      const walked = agent.walk(1);
+      const opaque = doc.querySelector('iframe, embed, object')!;
+      if (opaque.localName === 'iframe') Object.defineProperty(opaque, 'contentDocument', { value: null });
+      state.hit = opaque;
+      const blocked = { ok: false, error: 'covered', by: { role: 'clickable', name: 'Card' } };
+      expect(agent.point(1, walked.next)).toMatchObject(blocked);
+      expect(agent.hits(1, 60, 20, walked.next)).toMatchObject(blocked);
+    }
+  });
+
+  it('hits a target inside a frame of the same origin it can enter', () => {
+    const { agent, q, state } = page('<iframe title="f"></iframe>');
+    const inner = new Window({ url: 'https://example.com/inner' });
+    inner.document.body.innerHTML = '<button>In</button>';
+    Object.defineProperty(q('iframe'), 'contentDocument', { value: inner.document });
+    const walked = agent.walk(1);
+    expect(controls(walked.walk).map((c) => `${c.ref}:${c.role}:${c.name}`)).toEqual(['1:button:In']);
+    state.hit = q('iframe');
+    state.at.set(inner.document, inner.document.querySelector('button') as unknown as Element);
+    expect(agent.point(1, walked.next)).toMatchObject({ ok: true, target: { role: 'button', name: 'In' } });
+  });
+
+  it('measures a target out of view without scrolling; reveal scrolls it to the middle, where it is measured again', () => {
     const { agent, q, state } = page('<button data-box="10,2000,100,20">Far</button>');
     agent.walk(1);
     state.hit = q('button');
-    expect(agent.point(1, 2)).toMatchObject({ ok: true, x: 60, y: 310 });
+    expect(agent.point(1, 2)).toEqual({
+      ok: false,
+      error: 'offscreen',
+      target: { role: 'button', name: 'Far' },
+      next: 2,
+    });
+    expect(state.revealed).toEqual([]);
+    agent.reveal(1);
     expect(state.revealed).toEqual([q('button')]);
+    expect(agent.point(1, 2, true)).toMatchObject({ ok: true, x: 60, y: 310 });
+  });
+
+  it('measures the part in view of a target taller than the view, once it was revealed', () => {
+    const { agent, q, state } = page('<div role="button" aria-label="Tall" data-box="10,-100,100,1200"></div>');
+    agent.walk(1);
+    state.hit = q('div');
+    expect(agent.point(1, 2)).toMatchObject({ ok: false, error: 'offscreen' });
+    expect(agent.point(1, 2, true)).toMatchObject({ ok: true, x: 60, y: 400 });
+    expect(state.revealed).toEqual([]);
   });
 });
 
@@ -539,6 +589,38 @@ describe('page agent key target', () => {
     expect(same.agent.keyTarget()).toBe(same.field);
     const other = framed('https://other.example');
     expect(other.agent.keyTarget()).toBeNull();
+  });
+
+  it('says the focus is still where it named it, and not once it moved to another field or another site', () => {
+    const { agent, q } = page('<input id="a"><input id="b"><iframe title="x"></iframe>');
+    expect(agent.keyStill()).toBe(false);
+    q('#a').focus();
+    expect(agent.keyTarget()).toBe(q('#a'));
+    expect(agent.keyStill()).toBe(true);
+    q('#b').focus();
+    expect(agent.keyStill()).toBe(false);
+    q('#a').focus();
+    expect(agent.keyStill()).toBe(true);
+    q('iframe').focus();
+    expect(agent.keyStill()).toBe(false);
+    expect(agent.keyTarget()).toBeNull();
+    expect(agent.keyStill()).toBe(false);
+  });
+
+  it('says the focus is not still in a frame whose page moved to another site', () => {
+    const { agent, win, q } = page('<iframe title="f"></iframe>');
+    Object.defineProperty(win, 'origin', { value: 'https://example.com' });
+    const inner = new Window({ url: 'https://example.com/inner' });
+    inner.document.body.innerHTML = '<input id="in">';
+    let origin = 'https://example.com';
+    Object.defineProperty(inner, 'origin', { get: () => origin });
+    Object.defineProperty(q('iframe'), 'contentDocument', { value: inner.document });
+    (inner.document.querySelector('#in') as unknown as HTMLElement).focus();
+    q('iframe').focus();
+    expect(agent.keyTarget()).toBe(inner.document.querySelector('#in') as unknown as Element);
+    expect(agent.keyStill()).toBe(true);
+    origin = 'https://other.example';
+    expect(agent.keyStill()).toBe(false);
   });
 });
 

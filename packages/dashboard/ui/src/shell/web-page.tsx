@@ -102,33 +102,6 @@ function isEditable(node: Element | null): node is HTMLElement {
   );
 }
 
-/**
- * The key guard: while MAIN sends the agent's keys to a focused agent tab, the app's own key handlers hear none of
- * them. MAIN's keys go to whatever the window has focused, and the focus can move between the SPA's answer and the
- * keys; a key that lands outside the page is lost, never delivered to the app. Off at `key-done`, or after 2 s.
- */
-const KEY_GUARD_MS = 2_000;
-const GUARDED_EVENTS = ['keydown', 'keypress', 'keyup', 'beforeinput'] as const;
-let keyGuard: { id: string; timer: ReturnType<typeof setTimeout> } | null = null;
-
-function swallowKey(event: Event): void {
-  event.preventDefault();
-  event.stopImmediatePropagation();
-}
-
-function keyGuardOn(id: string): void {
-  if (keyGuard === null) for (const name of GUARDED_EVENTS) window.addEventListener(name, swallowKey, true);
-  else clearTimeout(keyGuard.timer);
-  keyGuard = { id, timer: setTimeout(() => keyGuardOff(id), KEY_GUARD_MS) };
-}
-
-function keyGuardOff(id: string): void {
-  if (keyGuard === null || keyGuard.id !== id) return;
-  clearTimeout(keyGuard.timer);
-  keyGuard = null;
-  for (const name of GUARDED_EVENTS) window.removeEventListener(name, swallowKey, true);
-}
-
 /** Chromium net error codes a web tab words itself; the rest read as "did not answer". */
 const ERR_TIMED_OUT = -7;
 const ERR_CONNECTION_REFUSED = -102;
@@ -485,15 +458,12 @@ function PageTabPage({
     if (ticket === null) return;
     return registerAgentFocus(ticket, {
       // The agent's next key goes to this page only when the user is not typing in a field of the app.
-      focus: (id) => {
+      focus: () => {
         const element = ref.current;
         if (element === null || isEditable(document.activeElement)) return false;
         element.focus({ preventScroll: true });
-        if (document.activeElement !== element) return false;
-        keyGuardOn(id);
-        return true;
+        return document.activeElement === element;
       },
-      keyDone: keyGuardOff,
     });
   }, [ticket]);
 

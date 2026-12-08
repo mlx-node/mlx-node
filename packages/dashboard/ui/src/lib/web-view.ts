@@ -493,13 +493,41 @@ export function readAgentTabMessage(value: unknown): AgentTabMessage | null {
   }
 }
 
-/** What an agent tab's page does with MAIN's focus ask: whether its `<webview>` took the focus, and keys done. */
+/** What an agent tab's page does with MAIN's focus ask: whether its `<webview>` took the focus. */
 export interface AgentFocusHandler {
-  focus(id: string): boolean;
-  keyDone(id: string): void;
+  focus(): boolean;
 }
 
 const focusHandlers = new Map<string, AgentFocusHandler>();
+
+/**
+ * The key guard: while MAIN sends the agent's keys to a focused agent tab, the app's own key handlers hear none of
+ * them. MAIN's keys go to whatever the window has focused, and the focus can move between the page's answer and the
+ * keys; a key that lands outside the page is lost, never delivered to the app. Off at MAIN's `key-done` for the same
+ * ask, which MAIN sends after its last key, also when the tab has closed since. The cap is only for a `key-done` that
+ * never comes: it is longer than MAIN's longest act (20 s).
+ */
+const KEY_GUARD_MAX_MS = 30_000;
+const GUARDED_EVENTS = ['keydown', 'keypress', 'keyup', 'beforeinput'] as const;
+let keyGuard: { id: string; timer: ReturnType<typeof setTimeout> } | null = null;
+
+function swallowKey(event: Event): void {
+  event.preventDefault();
+  event.stopImmediatePropagation();
+}
+
+function keyGuardOn(id: string): void {
+  if (keyGuard === null) for (const name of GUARDED_EVENTS) window.addEventListener(name, swallowKey, true);
+  else clearTimeout(keyGuard.timer);
+  keyGuard = { id, timer: setTimeout(() => keyGuardOff(id), KEY_GUARD_MAX_MS) };
+}
+
+function keyGuardOff(id: string): void {
+  if (keyGuard === null || keyGuard.id !== id) return;
+  clearTimeout(keyGuard.timer);
+  keyGuard = null;
+  for (const name of GUARDED_EVENTS) window.removeEventListener(name, swallowKey, true);
+}
 
 /** An agent tab's page answers MAIN's focus asks for its ticket. Returns the unregister. */
 export function registerAgentFocus(ticket: string, handler: AgentFocusHandler): () => void {
@@ -599,12 +627,13 @@ export function applyAgentTabMessage(message: AgentTabMessage): void {
       return;
     }
     case 'focus': {
-      const ok = tab !== null && focusHandlers.get(message.ticket)?.focus(message.id) === true;
+      const ok = tab !== null && focusHandlers.get(message.ticket)?.focus() === true;
+      if (ok) keyGuardOn(message.id);
       window.postMessage({ type: AGENT_TAB_FOCUS_MESSAGE, ticket: message.ticket, id: message.id, ok }, '*');
       return;
     }
     case 'key-done':
-      focusHandlers.get(message.ticket)?.keyDone(message.id);
+      keyGuardOff(message.id);
       return;
   }
 }

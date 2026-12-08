@@ -588,15 +588,17 @@ export function createDriver(deps: DriverDeps): Driver {
     return { ok: false as const, code, reason, page: from === null ? null : facts(from), walk: walked };
   }
 
-  /** An error the model fixes from a fresh list. */
+  /** An error the model fixes from a fresh list; as for a snapshot, none once Stop or a Take over came. */
   async function failWithList(code: AgentTabErrorCode, reason: string | null, from: Before, control: OpControl) {
+    const refused = overtaken(from, control);
+    if (refused !== null) return refused;
     let walked: Walk | null = null;
     try {
       walked = await walk(control);
     } catch {
       walked = null;
     }
-    return fail(code, reason, from, walked);
+    return overtaken(from, control) ?? fail(code, reason, from, walked);
   }
 
   /** Right before an input: why it must not go, or null. Nothing may wait between this check and the input. */
@@ -611,18 +613,19 @@ export function createDriver(deps: DriverDeps): Driver {
   /**
    * A page write. The debugger comes back and the world is found first; then the checks against `hold` (taken when
    * the op began) and the write go with nothing between. It never waits behind a recovery and never goes again into a
-   * new document.
+   * new document. `act`: the write is the op's act, not a step before it.
    */
   async function write<T>(
     expression: string,
     hold: { origin: string; at: number },
     control: OpControl,
+    act = true,
   ): Promise<{ wrote: T } | { why: AgentTabErrorCode }> {
     await cdp.ready();
     const current = await ensureWorld();
     const why = recheck({ ...hold, doc: current.doc }, control);
     if (why !== null) return { why };
-    control.acted();
+    if (act) control.acted();
     try {
       return { wrote: (await evaluateIn(current.context, expression, { now: true })) as T };
     } catch (error) {
@@ -632,23 +635,35 @@ export function createDriver(deps: DriverDeps): Driver {
   }
 
   /**
-   * Whether a real key, which goes to the focused frame, stays in a document of the page's own origin: false when the
-   * focus is in another site's frame, inside a closed shadow root (where such a frame could be), or cannot be told.
+   * Whether a real key, which goes to the focused frame, stays in a document of the page's own origin: the world that
+   * named the focused element, or null when the focus is in another site's frame, inside a closed shadow root (where
+   * such a frame could be), or cannot be told.
    */
-  async function keyStaysHere(): Promise<boolean> {
+  async function keyStaysHere(): Promise<number | null> {
     try {
       const current = await ensureWorld();
       const objectId = await evaluateIn(current.context, '__mlx.keyTarget()', { byValue: false });
-      if (typeof objectId !== 'string') return false;
+      if (typeof objectId !== 'string') return null;
       try {
         const described = await send<{ node?: { shadowRoots?: Array<{ shadowRootType?: string }> } }>(
           'DOM.describeNode',
           { objectId, depth: 0 },
         );
-        return !(described.node?.shadowRoots ?? []).some((root) => root.shadowRootType === 'closed');
+        return (described.node?.shadowRoots ?? []).some((root) => root.shadowRootType === 'closed')
+          ? null
+          : current.context;
       } finally {
         void send('Runtime.releaseObject', { objectId }).catch(() => undefined);
       }
+    } catch {
+      return null;
+    }
+  }
+
+  /** Whether the focus is still on the element {@link keyStaysHere} checked. */
+  async function keyStill(context: number): Promise<boolean> {
+    try {
+      return (await evaluateIn(context, '__mlx.keyStill()', { now: true })) === true;
     } catch {
       return false;
     }
@@ -661,12 +676,23 @@ export function createDriver(deps: DriverDeps): Driver {
       const id = await control.focus();
       if (id !== null) {
         try {
-          const here = await keyStaysHere();
-          const why = recheck(hold, control);
-          if (why !== null) return why;
-          if (!here) return 'not-clickable';
-          control.acted();
-          for (const params of keyEvents(name)) await send('Input.dispatchKeyEvent', params);
+          const context = await keyStaysHere();
+          let sent = false;
+          for (const params of keyEvents(name)) {
+            // The focus is asked again before each event. CDP cannot check and send at once: the page can still
+            // move the focus in the one round trip between this answer and the event's arrival.
+            const still = context !== null && (await keyStill(context));
+            const why = recheck(hold, control);
+            if (sent) {
+              if (why !== null || !still) break;
+            } else {
+              if (why !== null) return why;
+              if (!still) return 'not-clickable';
+              control.acted();
+            }
+            await send('Input.dispatchKeyEvent', params);
+            sent = true;
+          }
         } finally {
           control.keyDone(id);
         }
@@ -792,17 +818,30 @@ export function createDriver(deps: DriverDeps): Driver {
     return failWithList('not-clickable', point.error, from, control);
   }
 
-  /** The checks before acting on a ref: issued, same site as the grant, still there; `doc` is the measured one. */
+  /**
+   * The checks before acting on a ref: issued, same site as the grant, still there; `doc` is the measured one. A
+   * target out of view is scrolled in as a checked page write, since a measure goes again after a recovery.
+   */
   async function aim(
     ref: number,
-    origin: string,
+    hold: { origin: string; at: number },
     from: Before,
     control: OpControl,
   ): Promise<AgentTabReply | { x: number; y: number; target: Target; doc: string }> {
     if (ref >= control.next) return failWithList('unknown-ref', null, from, control);
-    if (originOf(page.url()) !== origin) return failWithList('page-changed', null, from, control);
-    const point = await call<PointResult>(`__mlx.point(${ref}, ${control.next})`);
+    if (originOf(page.url()) !== hold.origin) return failWithList('page-changed', null, from, control);
+    let point = await call<PointResult>(`__mlx.point(${ref}, ${control.next})`);
     control.next = Math.max(control.next, point.next);
+    if (!point.ok && point.error === 'offscreen') {
+      const shown = await write(`__mlx.reveal(${ref})`, hold, control, false);
+      if ('why' in shown) {
+        return shown.why === 'page-changed'
+          ? failWithList(shown.why, null, from, control)
+          : fail(shown.why, null, from);
+      }
+      point = await call<PointResult>(`__mlx.point(${ref}, ${control.next}, true)`);
+      control.next = Math.max(control.next, point.next);
+    }
     if (!point.ok) return missed(point, from, control);
     if (world === null) return failWithList('page-changed', null, from, control);
     return { x: point.x, y: point.y, target: point.target, doc: world.doc };
@@ -812,7 +851,7 @@ export function createDriver(deps: DriverDeps): Driver {
     const from = before();
     control.action('click', null);
     const at = navigations;
-    const aimed = await aim(ref, origin, from, control);
+    const aimed = await aim(ref, { origin, at }, from, control);
     if ('ok' in aimed) return aimed;
     const hold: Hold = { origin, doc: aimed.doc, at };
     const refuse = (why: AgentTabErrorCode): Promise<AgentTabReply> | AgentTabReply => {

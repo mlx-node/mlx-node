@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 
+import { Window } from 'happy-dom';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import { readAgentTabReply } from '../../dashboard/src/chat/browser-host/reply.js';
@@ -24,9 +25,11 @@ import {
   KEY_ELSEWHERE_REASON,
   netError,
   type OpControl,
+  PAGE_CAPS,
 } from '../src/main/agent-tabs/driver.js';
 import { KEY_TABLE, keyEvents, pageKeyOf, realKeyAllowed } from '../src/main/agent-tabs/keys.js';
 import * as limits from '../src/main/agent-tabs/limits.js';
+import { type Measure, type PageAgent, pageAgent } from '../src/main/agent-tabs/page-agent.js';
 import {
   admit,
   type AgentTabMessage,
@@ -478,13 +481,17 @@ describe('screenshot of a covered tab', () => {
 
 /**
  * A debugger like {@link fakeCdp} whose answers the test can hold: `hold(match)` keeps the next command `match` takes
- * until the returned release runs. Each page agent install is a new document. A real key's focus check finds the
- * element `keyTarget` (an object id, or null for none) with the shadow roots `shadowRoots`; a read gets `read`.
+ * until the returned release runs. Each page agent install is a new document. A target is measured as `point`. A real
+ * key's focus check finds the element `keyTarget` (an object id, or null for none) with the shadow roots `shadowRoots`;
+ * a read gets `read`.
  */
 function heldCdp(
   answers: {
+    point?: unknown;
     hits?: unknown;
     keyTarget?: string | null;
+    /** Whether the focus is still on the element `keyTarget` named; the test changes it as the page moves the focus. */
+    keyStill?: boolean;
     shadowRoots?: string[];
     read?: { html: string; text: string };
   } = {},
@@ -512,7 +519,7 @@ function heldCdp(
     }
     if (expression === '__mlx.info()') return { result: { value: { visibility: 'visible', dpr: 1 } } };
     if (expression.startsWith('__mlx.walk(')) return { result: { value: { walk: WALK, next: 9 } } };
-    if (expression.startsWith('__mlx.point(')) return { result: { value: point } };
+    if (expression.startsWith('__mlx.point(')) return { result: { value: answers.point ?? point } };
     if (expression.startsWith('__mlx.hits(')) return { result: { value: answers.hits ?? point } };
     if (expression.startsWith('__mlx.type(')) {
       return { result: { value: { ok: true, picked: null, target: { role: 'textbox', name: 'Search' } } } };
@@ -522,6 +529,7 @@ function heldCdp(
       const id = answers.keyTarget === undefined ? 'focus-1' : answers.keyTarget;
       return id === null ? { result: { value: null } } : { result: { objectId: id } };
     }
+    if (expression === '__mlx.keyStill()') return { result: { value: answers.keyStill ?? true } };
     return { result: { value: null } };
   };
   const cdp: Cdp = {
@@ -595,6 +603,57 @@ describe('a look checks control again before it answers', () => {
       release();
       expect(await pending).toMatchObject({ ok: false, code: 'user-control' });
     }
+  });
+});
+
+describe('a refused act shows no page once Stop or a Take over came', () => {
+  const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com' };
+  const covered = {
+    ok: false,
+    error: 'covered',
+    by: { ref: 9, role: 'button', name: 'Accept' },
+    target: { role: 'button', name: 'Go' },
+    next: 10,
+  };
+  const isPoint = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.point(');
+  const isWalk = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.walk(');
+
+  it('returns no fresh list of a failed click when Take over lands while the list is read', async () => {
+    const { cdp, sent, hold } = heldCdp({ point: covered });
+    const release = hold(isWalk);
+    let gate: 'user-control' | null = null;
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(click, fakeControl({ gate: () => gate, next: 9 }));
+    await vi.waitFor(() => expect(sent.some((s) => isWalk(s.method, s.params))).toBe(true));
+    gate = 'user-control';
+    release();
+    expect(await pending).toMatchObject({ ok: false, code: 'user-control', walk: null });
+  });
+
+  it('reads no list for a failed click once Stop landed while the target was measured', async () => {
+    const { cdp, sent, hold } = heldCdp({ point: { ok: false, error: 'gone', next: 9 } });
+    const release = hold(isPoint);
+    let gate: 'stopped' | null = null;
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(click, fakeControl({ gate: () => gate, next: 9 }));
+    await vi.waitFor(() => expect(sent.some((s) => isPoint(s.method, s.params))).toBe(true));
+    gate = 'stopped';
+    release();
+    expect(await pending).toMatchObject({ ok: false, code: 'stopped', walk: null });
+    expect(sent.some((s) => isWalk(s.method, s.params))).toBe(false);
+  });
+
+  it('still answers a failed click with a fresh list when nothing crossed it', async () => {
+    const { cdp } = heldCdp({ point: covered });
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    expect(await driver.run(click, fakeControl({ next: 9 }))).toMatchObject({
+      ok: false,
+      code: 'not-clickable',
+      reason: 'covered by [e9] button "Accept"',
+      walk: WALK,
+    });
   });
 });
 
@@ -873,6 +932,45 @@ describe('a real key goes only to a document of the page itself', () => {
     expect(was('Input.dispatchKeyEvent')).toBe(false);
   });
 
+  const isKey = (s: { method: string }): boolean => s.method === 'Input.dispatchKeyEvent';
+
+  it('presses no Enter when the focus moves into a frame of another site while the focused node is described', async () => {
+    const answers: { keyStill?: boolean } = {};
+    const { cdp, sent, hold, was } = heldCdp(answers);
+    const release = hold((method) => method === 'DOM.describeNode');
+    const keyDone = vi.fn();
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(press, fakeControl({ focus: async () => 'f-1', keyDone }));
+    await vi.waitFor(() => expect(sent.some((s) => s.method === 'DOM.describeNode')).toBe(true));
+    answers.keyStill = false;
+    release();
+    expect(await pending).toMatchObject({ ok: false, code: 'not-clickable', reason: elsewhere });
+    expect(was('Input.dispatchKeyEvent')).toBe(false);
+    expect(keyDone).toHaveBeenCalledWith('f-1');
+  });
+
+  it('sends no key up once the key down moved the focus, and answers the key as pressed', async () => {
+    const answers: { keyStill?: boolean } = {};
+    const { cdp, sent, hold } = heldCdp(answers);
+    const release = hold((method, params) => method === 'Input.dispatchKeyEvent' && params.type === 'keyDown');
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(press, fakeControl({ focus: async () => 'f-1' }));
+    await vi.waitFor(() => expect(sent.some(isKey)).toBe(true));
+    answers.keyStill = false;
+    release();
+    expect(await pending).toMatchObject({ ok: true });
+    expect(sent.filter(isKey).map((s) => s.params.type)).toEqual(['keyDown']);
+  });
+
+  it('asks where the focus is right before each key event it sends', async () => {
+    const { cdp, sent } = heldCdp();
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    expect(await driver.run(press, fakeControl({ focus: async () => 'f-1' }))).toMatchObject({ ok: true });
+    const keys = sent.flatMap((s, at) => (isKey(s) ? [at] : []));
+    expect(keys).toHaveLength(2);
+    for (const at of keys) expect(sent[at - 1]!.params.expression).toBe('__mlx.keyStill()');
+  });
+
   it('presses Enter on a field of the page itself, a field with only its own shadow root', async () => {
     const { cdp, sent } = heldCdp({ shadowRoots: ['user-agent'] });
     const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
@@ -1002,6 +1100,101 @@ describe('a debugger that comes back', () => {
     const d = await detachable({ stayDetached: true });
     expect(await d.driver.run({ kind: 'scroll', direction: 'down' }, fakeControl())).toMatchObject({ ok: false });
     expect(d.wrote('__mlx.scroll(')).toBe(false);
+  });
+
+  /**
+   * A debugger over the real page agent on a happy-dom page with one button 2,000 px down, and over it the recovery of
+   * {@link debuggerCdp}: the test detaches it, and a recovery waits for the test's `started()`. A scroll into view
+   * moves the button to 300 px and is recorded in `revealed`.
+   */
+  async function offscreenButton() {
+    const win = new Window({ url: 'https://example.com/' });
+    win.document.body.innerHTML = '<button>Far</button>';
+    const button = win.document.querySelector('button') as unknown as Element;
+    let top = 2_000;
+    const revealed: Element[] = [];
+    const measure: Measure = {
+      box: () => ({ left: 10, top, width: 100, height: 20 }),
+      view: () => ({ w: 1000, h: 800, x: 0, y: 0 }),
+      shown: () => true,
+      cursor: () => 'auto',
+      at: () => button,
+      reveal: (el) => {
+        revealed.push(el);
+        top = 300;
+      },
+      scrolls: () => false,
+    };
+    let agent: PageAgent | null = null;
+    const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const command = async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
+      sent.push({ method, params });
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+      if (method !== 'Runtime.evaluate') return {};
+      const expression = String(params.expression);
+      if (expression.includes('globalThis.__mlx =')) {
+        agent = pageAgent(win as unknown as globalThis.Window & typeof globalThis, PAGE_CAPS, measure);
+        return { result: { value: agent.doc } };
+      }
+      // oxlint-disable-next-line no-implied-eval -- runs MAIN's expression on the page agent, as the isolated world does.
+      const ran = new Function('__mlx', `return ${expression};`)(agent) as unknown;
+      const value = params.awaitPromise === true ? await ran : ran;
+      if (params.returnByValue === false) return { result: value === null ? { value: null } : { objectId: 'node-1' } };
+      return { result: { value } };
+    };
+    let attached = true;
+    let started: (() => void) | null = null;
+    const cdp = debuggerCdp(
+      {
+        attached: () => attached,
+        attach: () => {
+          attached = true;
+        },
+        command,
+      },
+      () => new Promise<void>((resolve) => (started = resolve)),
+    );
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const control = fakeControl();
+    expect(await driver.run(snapshot, control)).toMatchObject({ ok: true });
+    return {
+      driver,
+      sent,
+      revealed,
+      next: control.next,
+      detach: () => {
+        attached = false;
+      },
+      started: () => started,
+    };
+  }
+
+  const clickFar: AgentTabOp = { kind: 'click', ref: 1, origin: 'https://example.com' };
+
+  it('does not scroll an offscreen target into view when Take over lands while the debugger comes back', async () => {
+    const d = await offscreenButton();
+    d.detach();
+    let gate: 'user-control' | null = null;
+    const pending = d.driver.run(clickFar, fakeControl({ gate: () => gate, next: d.next }));
+    await vi.waitFor(() => expect(d.started()).not.toBeNull());
+    gate = 'user-control';
+    d.started()!();
+    expect(await pending).toMatchObject({ ok: false, code: 'user-control' });
+    expect(d.revealed).toEqual([]);
+    expect(d.sent.some((s) => s.params.type === 'mousePressed')).toBe(false);
+  });
+
+  it('scrolls an offscreen target into view as a checked page write, then presses where it went', async () => {
+    const d = await offscreenButton();
+    const reply = await d.driver.run(
+      clickFar,
+      fakeControl({ next: d.next, deadline: Date.now() + limits.OP_BUDGET_MS.act }),
+    );
+    expect(reply).toMatchObject({ ok: true, page: { target: { ref: 1, role: 'button', name: 'Far' } } });
+    expect(d.revealed).toHaveLength(1);
+    const press = d.sent.find((s) => s.params.type === 'mousePressed');
+    expect(press?.params).toMatchObject({ x: 60, y: 310 });
   });
 
   it('types into no other document when the checked one went away', async () => {
@@ -1661,6 +1854,46 @@ describe('agent tabs', () => {
     await vi.waitFor(() => expect(holding.size).toBe(2));
     holding.get(asks()[2]!.id)!();
     await third;
+  });
+
+  it("ends every focus ask with a key-done to the ticket it went to, so the SPA's key guard never outlives the keys", async () => {
+    vi.useFakeTimers();
+    const holding = new Map<string, () => void>();
+    const h = harness(async (op, control) => {
+      if (op.kind !== 'press') return okReply();
+      const id = await control.focus();
+      if (id === null) return okReply();
+      await new Promise<void>((resolve) => holding.set(id, resolve));
+      control.keyDone(id);
+      return okReply();
+    });
+    const opening = h.call('t1', open);
+    await vi.advanceTimersByTimeAsync(0);
+    await opening;
+    const ticket = h.ticketOf()!;
+    const enter: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+    const asks = (): Array<Extract<AgentTabMessage, { type: 'focus' }>> =>
+      h.sent.filter((m): m is Extract<AgentTabMessage, { type: 'focus' }> => m.type === 'focus');
+    const doneFor = (id: string): AgentTabMessage[] => h.sent.filter((m) => m.type === 'key-done' && m.id === id);
+
+    const late = h.call('t1', enter);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(asks()).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(limits.FOCUS_ANSWER_MS);
+    await late;
+    expect(doneFor(asks()[0]!.id)).toEqual([{ type: 'key-done', ticket, id: asks()[0]!.id }]);
+
+    const closed = h.call('t1', enter);
+    await vi.advanceTimersByTimeAsync(0);
+    const id = asks()[1]!.id;
+    h.tabs.focusAnswer(ticket, id, true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(doneFor(id)).toEqual([]);
+    h.tabs.userAction(ticket, 'close');
+    holding.get(id)!();
+    await vi.advanceTimersByTimeAsync(0);
+    await closed;
+    expect(doneFor(id)).toEqual([{ type: 'key-done', ticket, id }]);
   });
 
   it('tells the SPA and the next reply about a blocked address, and closes when the guest goes', async () => {
