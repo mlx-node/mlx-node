@@ -176,6 +176,23 @@ describe('page agent walk', () => {
     expect(list[7]!.more).toBe(2);
   });
 
+  it('hides a filled password field whatever role the page gives it', () => {
+    const { agent, doc } = page(`
+      <input type="password" role="textbox" aria-label="as textbox">
+      <input type="PASSWORD" role="searchbox" aria-label="as searchbox">
+      <input type="password" role="combobox" aria-label="as combobox">
+      <input type="password" role="spinbutton" aria-label="as spinbutton">
+    `);
+    for (const input of doc.querySelectorAll('input')) (input as HTMLInputElement).value = 'hunter2';
+    const list = controls(agent.walk(1).walk);
+    expect(list.map((c) => [c.name, c.value])).toEqual([
+      ['as textbox', '(hidden)'],
+      ['as searchbox', '(hidden)'],
+      ['as combobox', '(hidden)'],
+      ['as spinbutton', '(hidden)'],
+    ]);
+  });
+
   it('gives an unnamed control a hint of name, id, type, test id and section, at most 48 characters', () => {
     const { agent } = page(`
       <nav aria-label="Top"><input name="q" id="query" type="text" data-testid="search-box"></nav>
@@ -356,6 +373,30 @@ describe('page agent point', () => {
     expect(agent.point(2, 4)).toMatchObject({ ok: false, error: 'disabled', target: { name: 'Off' } });
     doc.querySelectorAll('button')[2]!.remove();
     expect(agent.point(3, 4)).toEqual({ ok: false, error: 'gone', next: 4 });
+  });
+
+  it('checks a measured point again with no scroll, and names a cover that came in front', () => {
+    const { agent, q, state } = page(
+      '<button data-box="10,2000,100,20">Go</button><div role="dialog" aria-label="Cookies"><button>Accept</button></div>',
+    );
+    const walked = agent.walk(1);
+    state.hit = q('button');
+    expect(agent.hits(1, 60, 20, walked.next)).toEqual({
+      ok: true,
+      x: 60,
+      y: 20,
+      target: { role: 'button', name: 'Go' },
+      next: walked.next,
+    });
+    expect(state.revealed).toEqual([]);
+    state.hit = q('div[role=dialog] button');
+    expect(agent.hits(1, 60, 20, walked.next)).toMatchObject({
+      ok: false,
+      error: 'covered',
+      by: { role: 'button', name: 'Accept' },
+    });
+    q('button').remove();
+    expect(agent.hits(1, 60, 20, walked.next)).toMatchObject({ ok: false, error: 'gone' });
   });
 
   it('scrolls a target out of view to the middle first', () => {

@@ -43,6 +43,45 @@ import { type PageCaps, pageAgent, type PointResult, type Target, type TypeResul
 /** The debugger as the driver uses it: one command at a time, answered or rejected. */
 export interface Cdp {
   send(method: string, params?: Record<string, unknown>): Promise<unknown>;
+  /** Attached with the domains on: a debugger a crashed page took is back. */
+  ready(): Promise<void>;
+}
+
+/** The guest's debugger as Electron gives it. */
+export interface DebugTarget {
+  /** Attached, or the guest is gone and every command fails on its own. */
+  attached(): boolean;
+  attach(): void;
+  command(method: string, params?: Record<string, unknown>): Promise<unknown>;
+}
+
+/**
+ * A crashed page can take the debugger with it; the next command attaches again and turns the domains back on. An
+ * input never waits for that: by the time the setup ends, the focus and the checks it went out under may be gone.
+ */
+export function debuggerCdp(target: DebugTarget, start: () => Promise<void>): Cdp {
+  let recovering: Promise<void> | null = null;
+  const ready = (): Promise<void> => {
+    if (recovering !== null) return recovering;
+    if (target.attached()) return Promise.resolve();
+    try {
+      target.attach();
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
+    recovering = start().finally(() => {
+      recovering = null;
+    });
+    return recovering;
+  };
+  return {
+    send: (method, params) => {
+      if (target.attached()) return target.command(method, params);
+      if (method.startsWith('Input.')) return Promise.reject(new Error('the debugger is not attached'));
+      return ready().then(() => target.command(method, params));
+    },
+    ready,
+  };
 }
 
 /** The guest `webContents` as the driver uses it. */
@@ -276,6 +315,13 @@ interface Before {
   url: string;
   title: string;
   doc: string | null;
+}
+
+/** The document an op checked: the site of its grant, the page agent's document id, the navigation count. */
+interface Hold {
+  origin: string;
+  doc: string;
+  at: number;
 }
 
 interface Extra {
@@ -517,19 +563,40 @@ export function createDriver(deps: DriverDeps): Driver {
     return fail(code, reason, from, walked);
   }
 
-  async function key(name: BrowserKey, control: OpControl): Promise<void> {
+  /** Right before an input: why it must not go, or null. Nothing may wait between this check and the input. */
+  function recheck(hold: Hold, control: OpControl): AgentTabErrorCode | null {
+    const gate = control.gate();
+    if (gate !== null) return gate;
+    if (left(control) <= 0) return 'timeout';
+    const same = navigations === hold.at && world !== null && world.doc === hold.doc;
+    return same && originOf(page.url()) === hold.origin ? null : 'page-changed';
+  }
+
+  /** Sends the key to the document of `hold`: null once it went, else why it did not. */
+  async function key(name: BrowserKey, hold: Hold, control: OpControl): Promise<AgentTabErrorCode | null> {
     if (realKeyAllowed(name)) {
+      await cdp.ready();
       const id = await control.focus();
       if (id !== null) {
         try {
+          const why = recheck(hold, control);
+          if (why !== null) return why;
+          control.acted();
           for (const params of keyEvents(name)) await send('Input.dispatchKeyEvent', params);
         } finally {
           control.keyDone(id);
         }
-        return;
+        return null;
       }
     }
-    await call(`__mlx.pageKey(${JSON.stringify(pageKeyOf(name))})`);
+    await cdp.ready();
+    const current = await ensureWorld();
+    const why = recheck(hold, control);
+    if (why !== null) return why;
+    control.acted();
+    // Not `call`: a retry would press on whatever document replaced this one.
+    await evaluateIn(current.context, `__mlx.pageKey(${JSON.stringify(pageKeyOf(name))})`);
+    return null;
   }
 
   function target(ref: number, t: Target): { ref: number; role: string; name: string } {
@@ -617,18 +684,8 @@ export function createDriver(deps: DriverDeps): Driver {
     };
   }
 
-  /** The checks before acting on a ref: issued, same site as the grant, still there. */
-  async function aim(
-    ref: number,
-    origin: string,
-    from: Before,
-    control: OpControl,
-  ): Promise<AgentTabReply | { x: number; y: number; target: Target }> {
-    if (ref >= control.next) return failWithList('unknown-ref', null, from, control);
-    if (originOf(page.url()) !== origin) return failWithList('page-changed', null, from, control);
-    const point = await call<PointResult>(`__mlx.point(${ref}, ${control.next})`);
-    control.next = Math.max(control.next, point.next);
-    if (point.ok) return { x: point.x, y: point.y, target: point.target };
+  /** The reply for a point that does not hit its target. */
+  function missed(point: Exclude<PointResult, { ok: true }>, from: Before, control: OpControl) {
     if (point.error === 'gone') return failWithList('stale-ref', null, from, control);
     if (point.error === 'covered') {
       return failWithList('not-clickable', coveredText(point.by.ref, point.by.role, point.by.name), from, control);
@@ -636,30 +693,52 @@ export function createDriver(deps: DriverDeps): Driver {
     return failWithList('not-clickable', point.error, from, control);
   }
 
+  /** The checks before acting on a ref: issued, same site as the grant, still there; `doc` is the measured one. */
+  async function aim(
+    ref: number,
+    origin: string,
+    from: Before,
+    control: OpControl,
+  ): Promise<AgentTabReply | { x: number; y: number; target: Target; doc: string }> {
+    if (ref >= control.next) return failWithList('unknown-ref', null, from, control);
+    if (originOf(page.url()) !== origin) return failWithList('page-changed', null, from, control);
+    const point = await call<PointResult>(`__mlx.point(${ref}, ${control.next})`);
+    control.next = Math.max(control.next, point.next);
+    if (!point.ok) return missed(point, from, control);
+    if (world === null) return failWithList('page-changed', null, from, control);
+    return { x: point.x, y: point.y, target: point.target, doc: world.doc };
+  }
+
   async function click(ref: number, origin: string, control: OpControl): Promise<AgentTabReply> {
     const from = before();
     control.action('click', null);
+    const at = navigations;
     const aimed = await aim(ref, origin, from, control);
     if ('ok' in aimed) return aimed;
+    const hold: Hold = { origin, doc: aimed.doc, at };
+    const refuse = (why: AgentTabErrorCode): Promise<AgentTabReply> | AgentTabReply => {
+      hideHighlight();
+      return why === 'page-changed' ? failWithList(why, null, from, control) : fail(why, null, from);
+    };
     control.action('click', aimed.target.name === '' ? null : aimed.target.name);
     await highlight(ref);
     await sleep(HIGHLIGHT_BEFORE_MS);
-    const gate = control.gate();
-    if (gate !== null) {
-      hideHighlight();
-      return fail(gate, null, from);
-    }
-    if (originOf(page.url()) !== origin) {
-      hideHighlight();
-      return failWithList('page-changed', null, from, control);
-    }
     const info = await call<{ visibility: string }>('__mlx.info()');
-    control.acted();
-    const at = navigations;
+    let why = recheck(hold, control);
+    if (why !== null) return refuse(why);
     const mouse = { x: aimed.x, y: aimed.y, button: 'left', clickCount: 1 };
+    // A hidden guest never answers a mouse move; press and release still land.
+    if (info.visibility !== 'hidden') await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...mouse });
+    const last = await call<PointResult>(`__mlx.hits(${ref}, ${aimed.x}, ${aimed.y}, ${control.next})`);
+    control.next = Math.max(control.next, last.next);
+    why = recheck(hold, control);
+    if (why !== null) return refuse(why);
+    if (!last.ok) {
+      hideHighlight();
+      return missed(last, from, control);
+    }
+    control.acted();
     try {
-      // A hidden guest never answers a mouse move; press and release still land.
-      if (info.visibility !== 'hidden') await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...mouse });
       await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...mouse });
       await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...mouse });
     } catch (error) {
@@ -696,6 +775,7 @@ export function createDriver(deps: DriverDeps): Driver {
     const at = navigations;
     control.acted();
     const typed = await call<TypeResult>(`__mlx.type(${ref}, ${JSON.stringify(text)})`);
+    const doc = world?.doc ?? null;
     if (!typed.ok) {
       hideHighlight();
       if (typed.error === 'gone') return failWithList('stale-ref', null, from, control);
@@ -703,10 +783,13 @@ export function createDriver(deps: DriverDeps): Driver {
       return fail(typed.error, null, from);
     }
     control.action(typed.picked === null ? 'type' : 'pick', typed.picked ?? (typed.target.name || null));
-    if (press !== null) await key(press, control);
+    // The text is in: a key that may not go is left out of the reply, never answered as an error the host would
+    // send again after Hand back.
+    let pressed = press;
+    if (press !== null && (doc === null || (await key(press, { origin, doc, at }, control)) !== null)) pressed = null;
     hideLater();
     await settle(at, control);
-    return ok(from, await walk(control), { target: target(ref, typed.target), picked: typed.picked, pressed: press });
+    return ok(from, await walk(control), { target: target(ref, typed.target), picked: typed.picked, pressed });
   }
 
   async function pressKey(name: BrowserKey, origin: string, control: OpControl): Promise<AgentTabReply> {
@@ -715,9 +798,11 @@ export function createDriver(deps: DriverDeps): Driver {
     if (originOf(page.url()) !== origin) return failWithList('page-changed', null, from, control);
     const gate = control.gate();
     if (gate !== null) return fail(gate, null, from);
-    control.acted();
     const at = navigations;
-    await key(name, control);
+    const { doc } = await ensureWorld();
+    const why = await key(name, { origin, doc, at }, control);
+    if (why === 'page-changed') return failWithList(why, null, from, control);
+    if (why !== null) return fail(why, null, from);
     await settle(at, control);
     return ok(from, await walk(control));
   }

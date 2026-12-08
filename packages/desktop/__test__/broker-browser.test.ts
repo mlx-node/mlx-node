@@ -299,7 +299,7 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
       },
       emit: (event) => broker?.sendBrowserEvent(event),
       ticket: () => (tickets++).toString(16).padStart(32, '0'),
-      clear: () => undefined,
+      clear: async () => undefined,
     });
     const h = harness(tabs);
     broker = createControlPanelBroker(h.deps, { restart: { backoffBaseMs: 10 } });

@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
-import { readText, TEXT_MAX_CHARS } from '../../dashboard/src/chat/browser/args.js';
+import { readRef, readText, TEXT_MAX_CHARS } from '../../dashboard/src/chat/browser/args.js';
 import * as wire from '../../dashboard/src/chat/browser/main-wire.js';
 import type { AgentTabEvent, AgentTabOp, AgentTabRequest } from '../../dashboard/src/chat/browser/main-wire.js';
 import {
@@ -197,6 +197,17 @@ describe('the call MAIN reads', () => {
     ).not.toBeNull();
     for (const key of wire.BROWSER_KEYS)
       expect(readAgentTabRequest(request({ kind: 'press', key, origin: ORIGIN }))).not.toBeNull();
+  });
+
+  it('takes every ref browser_click reads, e1 to e999999, as args.ts reads them', () => {
+    const clicked = (ref: number) => readAgentTabRequest(request({ kind: 'click', ref, origin: ORIGIN }));
+    for (const ref of [0, 1, 999_999, 1_000_000]) {
+      const main = clicked(ref) !== null;
+      expect(readRef(ref) !== null, `ref ${ref}`).toBe(main);
+      expect(readRef(`e${ref}`) !== null, `ref e${ref}`).toBe(main);
+    }
+    expect(clicked(0)).toBeNull();
+    expect(clicked(1)).not.toBeNull();
   });
 
   it('takes every text browser_type reads: code points, as args.ts counts them', () => {

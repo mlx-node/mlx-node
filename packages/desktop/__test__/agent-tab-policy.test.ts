@@ -17,6 +17,7 @@ import {
   captureWithin,
   coveredText,
   createDriver,
+  debuggerCdp,
   type Driver,
   type GuestPage,
   netError,
@@ -234,6 +235,27 @@ describe('owner sets', () => {
     expect(admit(s, 't1')).toEqual({ kind: 'go', front: true });
   });
 
+  it('goes back to stopped when the last active owner ends before the stopped ones, and keeps Take over', () => {
+    const s = ownerState();
+    admit(s, 'A');
+    admit(s, 'B');
+    stopAll(s);
+    admit(s, 'C');
+    expect(s.state).toBe('driving');
+    releaseOwner(s, 'C');
+    expect(s.state).toBe('stopped');
+    releaseOwner(s, 'A');
+    expect(s.state).toBe('stopped');
+    releaseOwner(s, 'B');
+    expect(s.state).toBe('idle');
+    admit(s, 'A');
+    stopAll(s);
+    admit(s, 'C');
+    takeOver(s);
+    releaseOwner(s, 'C');
+    expect(s.state).toBe('user');
+  });
+
   it('holds a new owner while the user has the tab, and hands back', () => {
     const s = ownerState();
     admit(s, 't1');
@@ -390,6 +412,7 @@ function fakeCdp() {
           return Promise.resolve({});
       }
     },
+    ready: async () => undefined,
   };
   return { cdp, calls, shots };
 }
@@ -448,6 +471,311 @@ describe('screenshot of a covered tab', () => {
   });
 });
 
+/**
+ * A debugger like {@link fakeCdp} whose answers the test can hold: `hold(match)` keeps the next command `match` takes
+ * until the returned release runs. Each page agent install is a new document.
+ */
+function heldCdp(answers: { hits?: unknown } = {}) {
+  const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const holds: Array<{ match: (method: string, params: Record<string, unknown>) => boolean; until: Promise<void> }> =
+    [];
+  let docs = 0;
+  const point = { ok: true, x: 60, y: 20, target: { role: 'button', name: 'Go' }, next: 9 };
+  const answer = (method: string, params: Record<string, unknown>): unknown => {
+    if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
+    if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+    if (method !== 'Runtime.evaluate') return {};
+    const expression = String(params.expression);
+    if (expression.includes('globalThis.__mlx =')) {
+      docs += 1;
+      return { result: { value: `doc-${docs}` } };
+    }
+    if (expression === '__mlx.info()') return { result: { value: { visibility: 'visible', dpr: 1 } } };
+    if (expression.startsWith('__mlx.walk(')) return { result: { value: { walk: WALK, next: 9 } } };
+    if (expression.startsWith('__mlx.point(')) return { result: { value: point } };
+    if (expression.startsWith('__mlx.hits(')) return { result: { value: answers.hits ?? point } };
+    if (expression.startsWith('__mlx.type(')) {
+      return { result: { value: { ok: true, picked: null, target: { role: 'textbox', name: 'Search' } } } };
+    }
+    return { result: { value: null } };
+  };
+  const cdp: Cdp = {
+    async send(method, params = {}) {
+      sent.push({ method, params });
+      const at = holds.findIndex((h) => h.match(method, params));
+      if (at !== -1) await holds.splice(at, 1)[0]!.until;
+      return answer(method, params);
+    },
+    ready: async () => undefined,
+  };
+  const hold = (match: (method: string, params: Record<string, unknown>) => boolean): (() => void) => {
+    let release!: () => void;
+    holds.push({ match, until: new Promise((resolve) => (release = resolve)) });
+    return () => release();
+  };
+  const was = (method: string, type?: string): boolean =>
+    sent.some((s) => s.method === method && (type === undefined || s.params.type === type));
+  return { cdp, sent, hold, was };
+}
+
+const isInfo = (method: string, params: Record<string, unknown>): boolean =>
+  method === 'Runtime.evaluate' && params.expression === '__mlx.info()';
+
+describe('a click checks again right before the press', () => {
+  const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com' };
+
+  it('does not press when Stop lands while the page is asked for its visibility', async () => {
+    const { cdp, sent, hold, was } = heldCdp();
+    const release = hold(isInfo);
+    let gate: 'stopped' | null = null;
+    const acted = vi.fn();
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const control = fakeControl({ gate: () => gate, acted, next: 9 });
+    const pending = driver.run(click, control);
+    await vi.waitFor(() => expect(sent.some((s) => isInfo(s.method, s.params))).toBe(true));
+    gate = 'stopped';
+    release();
+    expect(await pending).toMatchObject({ ok: false, code: 'stopped' });
+    expect(was('Input.dispatchMouseEvent', 'mousePressed')).toBe(false);
+    expect(acted).not.toHaveBeenCalled();
+  });
+
+  it('does not press on a new document that started while the mouse moved', async () => {
+    const { cdp, hold, was } = heldCdp();
+    const release = hold((method, params) => method === 'Input.dispatchMouseEvent' && params.type === 'mouseMoved');
+    let url = 'https://example.com/';
+    const driver = createDriver({ cdp, page: fakePage({ url: () => url }), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(click, fakeControl({ next: 9 }));
+    await vi.waitFor(() => expect(was('Input.dispatchMouseEvent', 'mouseMoved')).toBe(true));
+    driver.navigationStarted();
+    url = 'https://other.example/';
+    driver.message('Page.frameNavigated', { frame: { id: 'main' } });
+    release();
+    expect(await pending).toMatchObject({ ok: false, code: 'page-changed' });
+    expect(was('Input.dispatchMouseEvent', 'mousePressed')).toBe(false);
+  });
+
+  it('does not press when the point no longer hits the target', async () => {
+    const covered = {
+      ok: false,
+      error: 'covered',
+      by: { ref: 9, role: 'button', name: 'Accept' },
+      target: { role: 'button', name: 'Go' },
+      next: 10,
+    };
+    const { cdp, was } = heldCdp({ hits: covered });
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    expect(await driver.run(click, fakeControl({ next: 9 }))).toMatchObject({
+      ok: false,
+      code: 'not-clickable',
+      reason: 'covered by [e9] button "Accept"',
+    });
+    expect(was('Input.dispatchMouseEvent', 'mousePressed')).toBe(false);
+  });
+
+  it('does not press once the op is past its deadline', async () => {
+    const { cdp, sent, hold, was } = heldCdp();
+    const release = hold(isInfo);
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const control = fakeControl({ next: 9 });
+    const pending = driver.run(click, control);
+    await vi.waitFor(() => expect(sent.some((s) => isInfo(s.method, s.params))).toBe(true));
+    control.deadline = Date.now() - 1;
+    release();
+    expect(await pending).toMatchObject({ ok: false, code: 'timeout' });
+    expect(was('Input.dispatchMouseEvent', 'mousePressed')).toBe(false);
+  });
+
+  it('presses when nothing changed, and marks the act only then', async () => {
+    const { cdp, sent } = heldCdp();
+    const order: string[] = [];
+    const tracked: Cdp = {
+      send(method, params) {
+        if (method === 'Input.dispatchMouseEvent') order.push(String(params?.type));
+        return cdp.send(method, params);
+      },
+      ready: async () => undefined,
+    };
+    const driver = createDriver({ cdp: tracked, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const reply = await driver.run(click, fakeControl({ next: 9, acted: () => order.push('acted') }));
+    expect(reply).toMatchObject({ ok: true, page: { target: { ref: 3, role: 'button', name: 'Go' } } });
+    expect(order).toEqual(['mouseMoved', 'acted', 'mousePressed', 'mouseReleased']);
+    expect(sent.findIndex((s) => String(s.params.expression).startsWith('__mlx.hits('))).toBeLessThan(
+      sent.findIndex((s) => s.params.type === 'mousePressed'),
+    );
+  });
+});
+
+describe('a key checks again right before it goes', () => {
+  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+  const typeEnter: AgentTabOp = { kind: 'type', ref: 3, text: 'cats', press: 'Enter', origin: 'https://example.com' };
+  const isPageKey = (s: { method: string; params: Record<string, unknown> }): boolean =>
+    String(s.params.expression).startsWith('__mlx.pageKey(');
+
+  /** A focus request the test answers. */
+  function heldFocus() {
+    let answer!: (id: string | null) => void;
+    const asked = vi.fn(() => new Promise<string | null>((resolve) => (answer = resolve)));
+    return { asked, answer: (id: string | null) => answer(id) };
+  }
+
+  it('does not press Enter when Take over lands while the SPA focuses the tab', async () => {
+    const { cdp, was } = heldCdp();
+    const focus = heldFocus();
+    const keyDone = vi.fn();
+    let gate: 'user-control' | null = null;
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(press, fakeControl({ gate: () => gate, focus: focus.asked, keyDone }));
+    await vi.waitFor(() => expect(focus.asked).toHaveBeenCalled());
+    gate = 'user-control';
+    focus.answer('f-1');
+    expect(await pending).toMatchObject({ ok: false, code: 'user-control' });
+    expect(was('Input.dispatchKeyEvent')).toBe(false);
+    expect(keyDone).toHaveBeenCalledWith('f-1');
+  });
+
+  it('does not send a page key when Stop lands while the SPA is asked for focus', async () => {
+    const { cdp, sent } = heldCdp();
+    const focus = heldFocus();
+    let gate: 'stopped' | null = null;
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(press, fakeControl({ gate: () => gate, focus: focus.asked }));
+    await vi.waitFor(() => expect(focus.asked).toHaveBeenCalled());
+    gate = 'stopped';
+    focus.answer(null);
+    expect(await pending).toMatchObject({ ok: false, code: 'stopped' });
+    expect(sent.some(isPageKey)).toBe(false);
+  });
+
+  it('types but does not press Enter on a new page the typing started, and says so', async () => {
+    const { cdp, sent, hold, was } = heldCdp();
+    const isType = (method: string, params: Record<string, unknown>): boolean =>
+      method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.type(');
+    const release = hold(isType);
+    let url = 'https://example.com/';
+    const driver = createDriver({ cdp, page: fakePage({ url: () => url }), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(typeEnter, fakeControl({ next: 9, focus: async () => 'f-1' }));
+    await vi.waitFor(() => expect(sent.some((s) => isType(s.method, s.params))).toBe(true));
+    driver.navigationStarted();
+    url = 'https://other.example/';
+    driver.message('Page.frameNavigated', { frame: { id: 'main' } });
+    driver.loadStopped();
+    release();
+    expect(await pending).toMatchObject({
+      ok: true,
+      page: { target: { ref: 3, role: 'textbox', name: 'Search' }, pressed: null },
+    });
+    expect(was('Input.dispatchKeyEvent')).toBe(false);
+  });
+
+  it('types but does not press Enter when the typing started a navigation on the same site', async () => {
+    const { cdp, sent, hold, was } = heldCdp();
+    const isType = (method: string, params: Record<string, unknown>): boolean =>
+      method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.type(');
+    const release = hold(isType);
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(typeEnter, fakeControl({ next: 9, focus: async () => 'f-1' }));
+    await vi.waitFor(() => expect(sent.some((s) => isType(s.method, s.params))).toBe(true));
+    driver.navigationStarted();
+    driver.loadStopped();
+    release();
+    expect(await pending).toMatchObject({ ok: true, page: { pressed: null } });
+    expect(was('Input.dispatchKeyEvent')).toBe(false);
+  });
+
+  it('types but does not press Enter when Take over lands while the SPA focuses the tab', async () => {
+    const { cdp, was } = heldCdp();
+    const focus = heldFocus();
+    let gate: 'user-control' | null = null;
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(typeEnter, fakeControl({ next: 9, gate: () => gate, focus: focus.asked }));
+    await vi.waitFor(() => expect(focus.asked).toHaveBeenCalled());
+    gate = 'user-control';
+    focus.answer('f-1');
+    expect(await pending).toMatchObject({ ok: true, page: { target: { ref: 3 }, pressed: null } });
+    expect(was('Input.dispatchKeyEvent')).toBe(false);
+  });
+
+  it('presses Enter as a real key when nothing changed', async () => {
+    const { cdp, sent } = heldCdp();
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const keyDone = vi.fn();
+    const reply = await driver.run(press, fakeControl({ focus: async () => 'f-1', keyDone }));
+    expect(reply).toMatchObject({ ok: true });
+    expect(sent.filter((s) => s.method === 'Input.dispatchKeyEvent').map((s) => s.params.type)).toEqual([
+      'keyDown',
+      'keyUp',
+    ]);
+    expect(keyDone).toHaveBeenCalledWith('f-1');
+  });
+});
+
+describe('a debugger that comes back', () => {
+  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+
+  it('never sends an input that waited for the debugger to come back', async () => {
+    const held = heldCdp();
+    let attached = false;
+    let started: (() => void) | null = null;
+    const cdp = debuggerCdp(
+      {
+        attached: () => attached,
+        attach: () => {
+          attached = true;
+        },
+        command: (method, params) => held.cdp.send(method, params),
+      },
+      () => new Promise<void>((resolve) => (started = resolve)),
+    );
+    const key = cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter' }).then(
+      () => 'sent',
+      () => 'refused',
+    );
+    await Promise.resolve();
+    (started as (() => void) | null)?.();
+    expect(await key).toBe('refused');
+    expect(held.was('Input.dispatchKeyEvent')).toBe(false);
+    const back = cdp.ready();
+    expect(cdp.ready()).toBe(back);
+    (started as (() => void) | null)?.();
+    await back;
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter' });
+    expect(held.was('Input.dispatchKeyEvent')).toBe(true);
+  });
+
+  it('brings the debugger back before it asks the SPA for focus', async () => {
+    const held = heldCdp();
+    let attached = true;
+    const order: string[] = [];
+    const cdp = debuggerCdp(
+      {
+        attached: () => attached,
+        attach: () => {
+          attached = true;
+          order.push('attach');
+        },
+        command: (method, params) => {
+          order.push(method);
+          return held.cdp.send(method, params);
+        },
+      },
+      () => driver.start(),
+    );
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    expect(await driver.run(snapshot, fakeControl())).toMatchObject({ ok: true });
+    attached = false;
+    order.length = 0;
+    const focus = async (): Promise<string> => {
+      order.push('focus');
+      return 'f-1';
+    };
+    expect(await driver.run(press, fakeControl({ focus }))).toMatchObject({ ok: true });
+    expect(order.indexOf('attach')).toBe(0);
+    expect(order.indexOf('Overlay.enable')).toBeLessThan(order.indexOf('focus'));
+    expect(order.indexOf('focus')).toBeLessThan(order.indexOf('Input.dispatchKeyEvent'));
+  });
+});
+
 type ReplyOf = (op: AgentTabOp, control: OpControl) => Promise<AgentTabReply>;
 
 const okReply = (): AgentTabReply => ({
@@ -484,9 +812,13 @@ function fakeDriver(run: ReplyOf): Driver {
   };
 }
 
-/** The tab manager with a fake window: it plays the SPA by attaching a guest for each `open`. */
+/**
+ * The tab manager with a fake window: it plays the SPA by attaching a guest for each `open` and destroying the guest
+ * of each `close`. `clear` answers the session clear once the call is recorded.
+ */
 function harness(
   run: ReplyOf = async (_op, control) => (control.gate() === null ? okReply() : failed(control.gate()!)),
+  clear: (partition: string) => Promise<void> = async () => undefined,
 ) {
   const sent: AgentTabMessage[] = [];
   const bound: BoundTab[] = [];
@@ -510,10 +842,17 @@ function harness(
           if (tab !== null) bound.push(tab);
         });
       }
+      if (message.type === 'close') {
+        const guest = bound.find((tab) => tab.ticket === message.ticket);
+        if (guest !== undefined) queueMicrotask(() => guest.gone());
+      }
     },
     emit: (event) => events.push(event),
     ticket: () => (tickets++).toString(16).padStart(32, '0'),
-    clear: (partition) => cleared.push(partition),
+    clear: (partition) => {
+      cleared.push(partition);
+      return clear(partition);
+    },
   });
   let ids = 0;
   const call = (owner: string, op: AgentTabOp, conv = 'c1'): Promise<AgentTabReply> => {
@@ -639,6 +978,19 @@ describe('agent tabs', () => {
     expect(h.sent.at(-1)).toMatchObject({ type: 'state', state: 'idle', busy: false });
   });
 
+  it('frees a stopped tab for the user when its last active owner ends before the stopped ones', async () => {
+    const h = harness();
+    await h.call('A', open);
+    await h.call('B', snapshot);
+    const bound = h.bound.at(-1)!;
+    h.tabs.userAction(bound.ticket, 'stop');
+    await h.call('C', snapshot);
+    expect(bound.driving()).toBe(true);
+    await h.call('C', { kind: 'release' });
+    expect(bound.driving()).toBe(false);
+    expect(h.events.at(-1)).toEqual({ conv: 'c1', kind: 'state', state: 'stopped' });
+  });
+
   it('holds calls while the user has the tab, a new owner included', async () => {
     const h = harness();
     await h.call('t1', open);
@@ -682,12 +1034,66 @@ describe('agent tabs', () => {
     await h.call('t1', open);
     const ticket = h.ticketOf()!;
     h.tabs.userAction(ticket, 'close');
-    expect(h.cleared).toEqual([agentPartition('c1')]);
+    h.bound.at(-1)!.gone();
+    await vi.waitFor(() => expect(h.cleared).toEqual([agentPartition('c1')]));
     expect(h.events.at(-1)).toEqual({ conv: 'c1', kind: 'closed' });
     expect(await h.call('t1', open)).toMatchObject({ ok: false, code: 'stopped' });
     expect(await h.call('t2', snapshot)).toMatchObject({ ok: false, code: 'no-tab' });
     expect(await h.call('t2', open)).toMatchObject({ ok: true });
     expect(h.ticketOf()).not.toBe(ticket);
+  });
+
+  it('reopens a closed conversation only after its old guest is gone and its session is cleared', async () => {
+    const clears: Array<() => void> = [];
+    const h = harness(undefined, () => new Promise<void>((resolve) => clears.push(resolve)));
+    const opens = (): number => h.sent.filter((m) => m.type === 'open').length;
+    await h.call('t1', open);
+    const old = h.bound.at(-1)!;
+    h.tabs.userAction(old.ticket, 'close');
+    const reopening = h.call('t2', open);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(h.cleared).toEqual([]);
+    expect(opens()).toBe(1);
+    old.gone();
+    await vi.waitFor(() => expect(h.cleared).toEqual([agentPartition('c1')]));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(opens()).toBe(1);
+    clears[0]!();
+    expect(await reopening).toMatchObject({ ok: true });
+    expect(opens()).toBe(2);
+  });
+
+  it('opens no tab again in a session whose clear failed', async () => {
+    const h = harness(undefined, async () => {
+      throw new Error('clear failed');
+    });
+    await h.call('t1', open);
+    expect(await h.call('t1', { kind: 'close' })).toMatchObject({ ok: true });
+    expect(await h.call('t2', open)).toEqual({
+      ok: false,
+      code: 'failed',
+      reason: 'the tab did not start',
+      page: null,
+      walk: null,
+    });
+    expect(h.sent.filter((m) => m.type === 'open')).toHaveLength(1);
+  });
+
+  it('clears an evicted tab only after the SPA removed its guest', async () => {
+    const log: string[] = [];
+    const h = harness(undefined, async (partition) => {
+      log.push(`clear ${partition}`);
+    });
+    for (const conv of ['a', 'b', 'c', 'd']) await h.call(`t-${conv}`, open, conv);
+    await h.call('t-a', { kind: 'release' }, 'a');
+    const evicted = h.bound.find((tab) => tab.conv === 'a')!;
+    const gone = evicted.gone.bind(evicted);
+    evicted.gone = () => {
+      log.push('gone');
+      gone();
+    };
+    expect(await h.call('t-e', open, 'e')).toMatchObject({ ok: true });
+    expect(log).toEqual(['gone', `clear ${agentPartition('a')}`]);
   });
 
   it('closes the least recently used idle tab for a fifth, and refuses when four are busy', async () => {
@@ -702,6 +1108,76 @@ describe('agent tabs', () => {
     expect(await h.call('t-e', open, 'e')).toMatchObject({ ok: true });
     expect(h.cleared).toEqual([agentPartition('b')]);
     expect(h.sent.some((m) => m.type === 'close')).toBe(true);
+  });
+
+  it('opens no fifth tab when two opens wait for the attach slot together', async () => {
+    const h = harness();
+    await h.call('t-a', open, 'a');
+    await h.call('t-b', open, 'b');
+    h.setAutoAttach(false);
+    const bind = (conv: string): void => {
+      const partition = h.tabs.takeTicket(h.ticketOf(conv)!)!;
+      h.tabs.attach(
+        (p) => p === partition,
+        () => fakeDriver(async () => okReply()),
+      );
+    };
+    const c = h.call('t-c', open, 'c');
+    await vi.waitFor(() => expect(h.ticketOf('c')).not.toBeNull());
+    const d = h.call('t-d', open, 'd');
+    const e = h.call('t-e', open, 'e');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    bind('c');
+    expect(await c).toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(h.ticketOf('d')).not.toBeNull());
+    bind('d');
+    expect(await d).toMatchObject({ ok: true });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(h.ticketOf('e')).toBeNull();
+    expect(await e).toMatchObject({ ok: false, code: 'failed', reason: 'four agent tabs are busy' });
+  });
+
+  it('closes no tab and opens none for an open aborted while it waited for the attach slot', async () => {
+    const h = harness();
+    for (const conv of ['a', 'b', 'c']) {
+      await h.call(`t-${conv}`, open, conv);
+      await h.call(`t-${conv}`, { kind: 'release' }, conv);
+    }
+    h.setAutoAttach(false);
+    const bind = (conv: string): void => {
+      const partition = h.tabs.takeTicket(h.ticketOf(conv)!)!;
+      h.tabs.attach(
+        (p) => p === partition,
+        () => fakeDriver(async () => okReply()),
+      );
+    };
+    const d = h.call('t-d', open, 'd');
+    await vi.waitFor(() => expect(h.ticketOf('d')).not.toBeNull());
+    const e = h.call('t-e', open, 'e');
+    const f = h.call('t-f', open, 'f');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    h.tabs.abort('call-8');
+    bind('d');
+    expect(await d).toMatchObject({ ok: true });
+    expect(await e).toMatchObject({ ok: false, code: 'stopped' });
+    expect(h.ticketOf('e')).toBeNull();
+    await vi.waitFor(() => expect(h.ticketOf('f')).not.toBeNull());
+    expect(h.sent.filter((m) => m.type === 'close')).toEqual([{ type: 'close', ticket: h.ticketOf('a') }]);
+    bind('f');
+    expect(await f).toMatchObject({ ok: true });
+  });
+
+  it('opens no tab for an open whose budget ran out while it waited for the attach slot', async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    h.setAutoAttach(false);
+    const waits = ['c', 'd', 'e', 'f'].map((conv) => h.call(`t-${conv}`, open, conv));
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(h.ticketOf('f')).toBeNull();
+    for (const wait of waits.slice(0, 3)) {
+      expect(await wait).toMatchObject({ ok: false, code: 'failed', reason: 'the tab did not start' });
+    }
+    expect(await waits[3]).toMatchObject({ ok: false, code: 'timeout' });
   });
 
   it('sends at most one key notice per second, and holds keys only while driving', async () => {
@@ -723,6 +1199,44 @@ describe('agent tabs', () => {
     expect(bound.driving()).toBe(false);
   });
 
+  it('lets one tab of the window at a time ask the SPA for key focus', async () => {
+    const holding = new Map<string, () => void>();
+    const h = harness(async (op, control) => {
+      if (op.kind !== 'press') return okReply();
+      const id = await control.focus();
+      if (id === null) return okReply();
+      await new Promise<void>((resolve) => holding.set(id, resolve));
+      control.keyDone(id);
+      return okReply();
+    });
+    await h.call('t-a', open, 'a');
+    await h.call('t-b', open, 'b');
+    const enter: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+    const asks = (): Array<Extract<AgentTabMessage, { type: 'focus' }>> =>
+      h.sent.filter((m): m is Extract<AgentTabMessage, { type: 'focus' }> => m.type === 'focus');
+    const first = h.call('t-a', enter, 'a');
+    await vi.waitFor(() => expect(asks()).toHaveLength(1));
+    h.tabs.focusAnswer(asks()[0]!.ticket, asks()[0]!.id, true);
+    await vi.waitFor(() => expect(holding.size).toBe(1));
+    const second = h.call('t-b', enter, 'b');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(asks()).toHaveLength(1);
+    holding.get(asks()[0]!.id)!();
+    await first;
+    await vi.waitFor(() => expect(asks()).toHaveLength(2));
+    const done = h.sent.findIndex((m) => m.type === 'key-done');
+    expect(done).toBeLessThan(h.sent.indexOf(asks()[1]!));
+    expect(asks()[1]!.ticket).toBe(h.ticketOf('b'));
+    h.tabs.focusAnswer(asks()[1]!.ticket, asks()[1]!.id, false);
+    await second;
+    const third = h.call('t-a', enter, 'a');
+    await vi.waitFor(() => expect(asks()).toHaveLength(3));
+    h.tabs.focusAnswer(asks()[2]!.ticket, asks()[2]!.id, true);
+    await vi.waitFor(() => expect(holding.size).toBe(2));
+    holding.get(asks()[2]!.id)!();
+    await third;
+  });
+
   it('tells the SPA and the next reply about a blocked address, and closes when the guest goes', async () => {
     const seen: string[] = [];
     const h = harness();
@@ -734,7 +1248,7 @@ describe('agent tabs', () => {
     expect(h.sent.at(-1)).toEqual({ type: 'notice', ticket: bound.ticket, notice: 'blocked', url: 'http://10.0.0.1/' });
     bound.gone();
     expect(h.events.at(-1)).toEqual({ conv: 'c1', kind: 'closed' });
-    expect(h.cleared).toEqual([agentPartition('c1')]);
+    await vi.waitFor(() => expect(h.cleared).toEqual([agentPartition('c1')]));
     bound.blocked('http://10.0.0.2/', 'not-https');
     expect(seen).toHaveLength(1);
   });
