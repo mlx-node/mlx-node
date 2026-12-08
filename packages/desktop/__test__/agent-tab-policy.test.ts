@@ -1280,6 +1280,11 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     expect(page.pressed()).toBe(false);
   });
 
+  it('P-1: the host keeps the reason line of a click held back because the page moved, so the model reads why', () => {
+    expect(isBrowserReason('not-clickable', PAGE_MOVED_REASON)).toBe(true);
+    expect(formatErrorText('not-clickable', PAGE_MOVED_REASON).split('\n')[2]).toBe(`reason: ${PAGE_MOVED_REASON}`);
+  });
+
   it('P-1: hit tests the point and reads the layout again as the last commands before the press, and presses when both still match', async () => {
     const page = shadowTarget(null, (_held, host) => host);
     expect(await clickPay(page)).toMatchObject({ ok: true });

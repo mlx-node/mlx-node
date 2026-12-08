@@ -82,6 +82,7 @@ export const BROWSER_ERROR_REASONS: Readonly<Partial<Record<BrowserErrorCode, re
     'disabled',
     "the focus may be in another site's frame",
     "the click would land in another site's frame",
+    'the page moved',
   ],
   blocked: ['not https', 'local address', 'not from this chat', 'not a web address'],
   'load-failed': ['the page crashed'],
