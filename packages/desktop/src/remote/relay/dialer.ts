@@ -194,16 +194,19 @@ export function createRemoteDialer(opts: RemoteDialerOptions): RemoteDialer {
         }
       };
 
+      const probeCap = (): number => (timeoutMs > 0 ? Math.min(directProbeMs, remaining()) : directProbeMs);
+      let directFailed = false;
       const nearby = route.hostId !== null && opts.isNearby(route.hostId);
       if (hasDirect && (nearby || cachedPath(route.hostId) !== 'relay')) {
         // The direct try is a probe even while Bonjour sees the Mac: a firewall that drops packets to its port must
         // still leave the relay its time.
         try {
-          const secured = await tryDirect(timeoutMs > 0 ? Math.min(directProbeMs, remaining()) : directProbeMs);
+          const secured = await tryDirect(probeCap());
           remember(route.hostId, 'direct');
           return secured;
         } catch (err) {
           if (signal?.aborted === true) throw err;
+          directFailed = !cut;
         }
       }
 
@@ -213,10 +216,16 @@ export function createRemoteDialer(opts: RemoteDialerOptions): RemoteDialer {
         remember(route.hostId, 'relay');
         return secured;
       } catch (err) {
-        // A direct path that was only slow still beats a relay that is down.
-        if (cut && signal?.aborted !== true && (timeoutMs <= 0 || now() - startedAt < timeoutMs)) {
+        // A direct path that was only slow, or skipped for a cached relay, still beats a relay that is down.
+        if (
+          hasDirect &&
+          !directFailed &&
+          signal?.aborted !== true &&
+          (timeoutMs <= 0 || now() - startedAt < timeoutMs)
+        ) {
           try {
-            const secured = await tryDirect(0);
+            // A try skipped for the cached relay is still a probe: with no deadline, a dropped address would hang.
+            const secured = await tryDirect(cut ? 0 : probeCap());
             remember(route.hostId, 'direct');
             return secured;
           } catch {

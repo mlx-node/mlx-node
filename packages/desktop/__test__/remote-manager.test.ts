@@ -31,6 +31,7 @@ import { isRemoteState } from '../../dashboard/src/remote/types.js';
 import { createRpcClient } from '../../dashboard/src/rpc/client.js';
 import { serveRuntimeOverPort, type RpcRuntime } from '../../dashboard/src/rpc/host.js';
 import { createDashboardRuntime } from '../../dashboard/src/runtime.js';
+import { CLOUDFLARE_REVOKE_ENDPOINT } from '../src/remote/cloudflare/oauth.js';
 import { fetchRemoteHostInfo, PAIR_REQUEST_SECRET_HEADER, requestOverPqTls } from '../src/remote/gateway.js';
 import {
   createPairedRpcPorts,
@@ -4610,6 +4611,46 @@ describe('RemoteManager: through Cloudflare', () => {
     expect(api.uploads).toHaveLength(1);
     await waitFor(() => studio.manager.getState().cloudflare.status === 'ready', 5_000, 'the relay to connect');
     expect(studio.manager.getState().cloudflare).toMatchObject({ accountName: FAKE_ACCOUNT.name, accounts: [] });
+  });
+
+  it('quits only once the revoke of a sign-in it never saved is answered', async () => {
+    const api = createFakeCloudflare();
+    api.moreAccounts = [{ id: 'acc-other', name: 'Other team' }];
+    const probe = net.createServer();
+    const port = await new Promise<number>((resolve, reject) => {
+      probe.once('error', reject);
+      probe.listen(0, '127.0.0.1', () => {
+        const p = (probe.address() as AddressInfo).port;
+        probe.close(() => resolve(p));
+      });
+    });
+    const opened: string[] = [];
+    const studio = await createPeerHarness('Mac Studio', createMockMdnsBus(), {
+      cloudflare: { fetch: api.fetch, apiBaseUrl: FAKE_API_BASE, env: {}, loopbackPort: port },
+      cloudflareClientId: 'portato-client',
+      openExternal: async (url) => {
+        opened.push(url);
+      },
+    });
+    await startHostSharing(studio, 'control', false);
+    expect((await studio.manager.handleAction({ action: 'cloudflare-set-up' })).ok).toBe(true);
+    const state = new URL(opened[0]!).searchParams.get('state')!;
+    await (await fetch(`http://127.0.0.1:${port}/cloudflare/callback?code=the-code&state=${state}`)).text();
+    await waitFor(() => studio.manager.getState().cloudflare.status === 'pick-account', 3_000, 'the account picker');
+
+    const revoke = api.holdNext(`POST ${CLOUDFLARE_REVOKE_ENDPOINT}`);
+    let done = false;
+    const disposed = studio.manager.dispose().then(() => {
+      done = true;
+    });
+    await revoke.reached;
+    await waitFor(() => studio.sharingEvents.at(-1) === false, 3_000, 'sharing to stop');
+    for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+    expect(done).toBe(false);
+    revoke.release();
+    await disposed;
+    const revoked = api.calls.filter((call) => call.path === CLOUDFLARE_REVOKE_ENDPOINT);
+    expect(revoked.map((call) => call.form?.get('token'))).toEqual(['oauth-refresh-1']);
   });
 
   interface LanPair {

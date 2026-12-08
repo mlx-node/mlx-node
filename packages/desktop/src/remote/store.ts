@@ -934,13 +934,17 @@ export class RemoteStore {
     }
   }
 
-  private _persistConfig(configOverride?: PersistedRemoteConfig, onCommitted?: () => void): Promise<void> {
+  /** `next` builds the file from the config as it is when the write runs, so a write queued before it is never undone. */
+  private _persistConfig(
+    next?: (current: PersistedRemoteConfig) => PersistedRemoteConfig,
+    onCommitted?: () => void,
+  ): Promise<void> {
     this._lastSeenDirty = false;
     this._clearLastSeenTimer();
     return this._enqueuePersist(async () => {
       await ensurePrivateDir(this._dir);
       const pendingRevocationIds = Array.from(this._pendingRevocations.keys());
-      const serialized = `${JSON.stringify(configOverride ?? this._config, null, 2)}\n`;
+      const serialized = `${JSON.stringify(next?.(this._config) ?? this._config, null, 2)}\n`;
       await this._writePrivateFile(this._configPath, serialized);
       onCommitted?.();
       for (const id of pendingRevocationIds) {
@@ -949,11 +953,15 @@ export class RemoteStore {
     });
   }
 
-  private _persistSecrets(): Promise<void> {
+  private _persistSecrets(
+    next?: (current: PersistedRemoteSecrets) => PersistedRemoteSecrets,
+    onCommitted?: () => void,
+  ): Promise<void> {
     return this._enqueuePersist(async () => {
       await ensurePrivateDir(this._dir);
-      const serialized = `${JSON.stringify(this._secrets, null, 2)}\n`;
+      const serialized = `${JSON.stringify(next?.(this._secrets) ?? this._secrets, null, 2)}\n`;
       await this._writePrivateFile(this._secretsPath, serialized);
+      onCommitted?.();
     });
   }
 
@@ -1790,19 +1798,39 @@ export class RemoteStore {
     return this._secretBox.isAvailable() && this._secretBox.isOsBacked();
   }
 
-  /** Saves this Mac's relay and its secrets together; null for both forgets them. */
+  /**
+   * Saves this Mac's relay and its secrets; null for both forgets them. A save writes the secrets first and a forget the
+   * config first, and each is read back only once its file is written: a failed write never leaves a relay config
+   * beside secrets it was not saved with.
+   */
   async setCloudflare(config: CloudflareRelayConfig | null, secrets: CloudflareSecrets | null): Promise<void> {
     if (secrets !== null && !this.hasOsKeychain()) throw new Error(CLOUDFLARE_KEYCHAIN_TEXT);
-    if (config === null) delete this._config.cloudflare;
-    else this._config.cloudflare = { ...config };
-    if (secrets === null) {
-      const { cloudflare: _dropped, ...rest } = this._secrets;
-      this._secrets = rest;
+    const sealed = secrets === null ? null : this._sealSecret(JSON.stringify(secrets));
+    const withSecrets = (current: PersistedRemoteSecrets): PersistedRemoteSecrets => {
+      if (sealed !== null) return { ...current, cloudflare: sealed };
+      const { cloudflare: _dropped, ...rest } = current;
+      return rest;
+    };
+    const withConfig = (current: PersistedRemoteConfig): PersistedRemoteConfig => {
+      const { cloudflare: _dropped, ...rest } = current;
+      return config === null ? rest : { ...rest, cloudflare: { ...config } };
+    };
+    const writeSecrets = (): Promise<void> =>
+      this._persistSecrets(withSecrets, () => {
+        this._secrets = withSecrets(this._secrets);
+      });
+    const writeConfig = (): Promise<void> =>
+      this._persistConfig(withConfig, () => {
+        if (config === null) delete this._config.cloudflare;
+        else this._config.cloudflare = { ...config };
+      });
+    if (config === null) {
+      await writeConfig();
+      await writeSecrets();
     } else {
-      this._secrets = { ...this._secrets, cloudflare: this._sealSecret(JSON.stringify(secrets)) };
+      await writeSecrets();
+      await writeConfig();
     }
-    await this._persistConfig();
-    await this._persistSecrets();
   }
 
   async removeSavedHost(hostId: string): Promise<boolean> {
@@ -1935,10 +1963,12 @@ export class RemoteStore {
     // Build candidate config without mutating `this._config.host` until the atomic
     // file rename commits, so an uncommitted or failing privilege upgrade (e.g.
     // `inference -> control`) is never exposed to live gateway checks.
-    const candidateConfig: PersistedRemoteConfig = { ...this._config, host: nextHost };
-    await this._persistConfig(candidateConfig, () => {
-      this._config.host = nextHost;
-    });
+    await this._persistConfig(
+      (current) => ({ ...current, host: nextHost }),
+      () => {
+        this._config.host = nextHost;
+      },
+    );
     return { ...nextHost };
   }
 

@@ -10,6 +10,7 @@ import {
   createCloudflareCredentials,
   createCloudflareRelay,
   DELETE_FAILED_TEXT,
+  DISPOSE_DRAIN_MS,
   nextUtcMidnight,
   NO_OAUTH_TEXT,
   NOT_PICKING_TEXT,
@@ -27,6 +28,7 @@ import { newRelayKey, parseCloudflareAddress } from '../src/remote/relay/address
 import { connectRelaySocket } from '../src/remote/relay/connect.js';
 import { RELAY_SOURCE } from '../src/remote/relay/worker/relay-source.js';
 import {
+  atomicWritePrivateFile,
   createPlainSecretBox,
   createSafeStorageSecretBox,
   encodePairingCode,
@@ -35,6 +37,7 @@ import {
   type CloudflareRelayConfig,
   type CloudflareSecrets,
   type PairingCodePayload,
+  type PrivateFileWriter,
   type RemoteStore,
   type SecretBox,
 } from '../src/remote/store.js';
@@ -102,6 +105,7 @@ async function startRig(
     fetch?: (api: FakeCloudflare) => typeof fetch;
     /** A later run of Portato: the same disk, Cloudflare account and relay. */
     after?: Rig;
+    writePrivateFile?: PrivateFileWriter;
   } = {},
 ): Promise<Rig> {
   let store: RemoteStore;
@@ -112,7 +116,11 @@ async function startRig(
     ({ store, storeDir, api, relay } = opts.after);
   } else {
     storeDir = join(await tempDir(), 'remote');
-    const opened = await openRemoteStore({ dir: storeDir, secretBox: opts.secretBox ?? reversingSecretBox() });
+    const opened = await openRemoteStore({
+      dir: storeDir,
+      secretBox: opts.secretBox ?? reversingSecretBox(),
+      ...(opts.writePrivateFile !== undefined ? { writePrivateFile: opts.writePrivateFile } : {}),
+    });
     store = opened;
     cleanups.push(() => opened.flush());
     if (opts.seed !== undefined) await store.setCloudflare(opts.seed.config, opts.seed.secrets);
@@ -184,6 +192,13 @@ function revoked(rig: Rig): Array<string | null | undefined> {
   return rig.api.calls
     .filter((call) => call.path === CLOUDFLARE_REVOKE_ENDPOINT)
     .map((call) => call.form?.get('token'));
+}
+
+/** The deletes (by the token they carry) and the revokes, in the order they went out. */
+function deletesThenRevokes(rig: Rig): Array<string | null> {
+  return rig.api.calls
+    .filter((call) => call.method === 'DELETE' || call.path === CLOUDFLARE_REVOKE_ENDPOINT)
+    .map((call) => (call.method === 'DELETE' ? call.authorization : 'revoke'));
 }
 
 /** Calls made inside one account (its workers.dev name, scripts): none may run before the account is picked. */
@@ -283,6 +298,34 @@ describe('Cloudflare relay setup', () => {
     expect(rig.api.uploads).toHaveLength(1);
   });
 
+  it('stops the redeploy when sharing turns off before it writes, and runs it again once sharing is back', async () => {
+    for (const released of ['after sharing is back', 'while sharing is off'] as const) {
+      const rig = await startRig({ seed: seeded({ deployedVersion: 'older' }) });
+      rig.api.subdomain = 'alice';
+      rig.api.scripts.set(SCRIPT, true);
+      const sharingAtUpload: boolean[] = [];
+      const setKeys = rig.api.onUpload;
+      rig.api.onUpload = (upload) => {
+        sharingAtUpload.push(rig.sharing.on);
+        return setKeys?.(upload);
+      };
+      const lookup = rig.api.holdNext('GET /accounts?');
+      rig.cf.sync();
+      await lookup.reached;
+      rig.sharing.on = false;
+      rig.cf.sync();
+      expect(rig.cf.getState().status).toBe('sharing-off');
+      if (released === 'while sharing is off') lookup.release();
+
+      rig.sharing.on = true;
+      rig.cf.sync();
+      if (released === 'after sharing is back') lookup.release();
+      await vi.waitFor(() => expect(rig.store.getCloudflareConfig()?.deployedVersion).toBe(RELAY_VERSION));
+      expect(sharingAtUpload).toEqual([true]);
+      expect(rig.api.calls.filter((call) => call.path.startsWith('/accounts?'))).toHaveLength(2);
+    }
+  });
+
   it('uploads again without the migration when the account already has the script (code 10079)', async () => {
     const rig = await startRig();
     rig.api.subdomain = 'alice';
@@ -300,7 +343,7 @@ describe('Cloudflare relay setup', () => {
     const enable = first.api.holdNext(`POST /accounts/${FAKE_ACCOUNT.id}/workers/scripts/${SCRIPT}/subdomain`);
     const cut = first.cf.setUpWithToken('cf-api-token');
     await enable.reached;
-    first.cf.dispose();
+    void first.cf.dispose();
     enable.release();
     await cut;
     expect(first.api.scripts.get(SCRIPT)).toBe(true);
@@ -359,6 +402,50 @@ describe('Cloudflare relay setup', () => {
     await rig.cf.retry();
     const uploads = rig.api.calls.filter((call) => `${call.method} ${call.path}`.startsWith(upload));
     expect(uploads.map((call) => call.authorization)).toEqual(['Bearer list-only-token', 'Bearer old-access']);
+  });
+
+  it('ends the replaced sign-in once the secrets that drop it are on disk; a failed write leaves a pair that works', async () => {
+    for (const failing of ['secrets.json', 'config.json'] as const) {
+      const writes = { fail: null as string | null };
+      const seed = seeded(
+        { auth: 'oauth' },
+        {
+          apiToken: null,
+          oauth: { accessToken: 'old-access', refreshToken: 'old-refresh', expiresAt: NOW + 3_600_000 },
+        },
+      );
+      const rig = await startRig({
+        seed,
+        writePrivateFile: async (file, content) => {
+          if (writes.fail !== null && file.endsWith(writes.fail)) throw new Error('disk full');
+          await atomicWritePrivateFile(file, content);
+        },
+      });
+      rig.api.subdomain = 'alice';
+      rig.api.scripts.set(SCRIPT, true);
+      writes.fail = failing;
+      await expect(rig.cf.setUpWithToken('new-token')).rejects.toThrow('disk full');
+      writes.fail = null;
+      await rig.store.flush();
+      await rig.cf.dispose();
+      expect(revoked(rig)).toEqual(failing === 'secrets.json' ? [] : ['old-refresh']);
+
+      const reopened = await openRemoteStore({ dir: rig.storeDir, secretBox: reversingSecretBox() });
+      expect(reopened.getCloudflareConfig()).toEqual(seed.config);
+      const saved = createCloudflareCredentials({
+        store: reopened,
+        clientId: 'portato-client',
+        fetch: rig.api.fetch,
+        now: () => NOW,
+      });
+      expect(await saved.get()).toEqual(
+        failing === 'secrets.json'
+          ? { auth: 'oauth', oauth: seed.secrets.oauth }
+          : { auth: 'token', apiToken: 'new-token' },
+      );
+      expect(rig.store.getCloudflareConfig()).toEqual(reopened.getCloudflareConfig());
+      expect(rig.store.getCloudflareSecrets()).toEqual(reopened.getCloudflareSecrets());
+    }
   });
 
   it('picks another workers.dev name when the first is taken', async () => {
@@ -1024,13 +1111,62 @@ describe('Cloudflare account picker', () => {
     expect(revoked(rig)).toEqual(['oauth-refresh-1']);
   });
 
+  it('stops a first setup when sharing turns off while the accounts load: no picker, and the sign-in ends once', async () => {
+    for (const told of ['sync', 'not yet'] as const) {
+      const port = await freePort();
+      const rig = await startRig({ loopbackPort: port });
+      rig.api.moreAccounts = [OTHER];
+      const listing = rig.api.holdNext('GET /accounts?');
+      await browserSignIn(rig, port);
+      await listing.reached;
+
+      rig.sharing.on = false;
+      if (told === 'sync') {
+        rig.cf.sync();
+        expect(rig.cf.getState()).toMatchObject({ status: 'sharing-off', accounts: [] });
+      }
+      listing.release();
+      await vi.waitFor(() => expect(revoked(rig)).toEqual(['oauth-refresh-1']));
+      expect(rig.cf.getState()).toMatchObject({ status: 'sharing-off', error: null, accounts: [] });
+      expect(accountCalls(rig)).toEqual([]);
+      expect(rig.store.getCloudflareSecrets()).toBeNull();
+
+      rig.sharing.on = true;
+      rig.cf.sync();
+      expect(rig.cf.getState()).toMatchObject({ status: 'not-set-up', error: null, accounts: [] });
+      await expect(rig.cf.pickAccount(OTHER.id)).rejects.toThrow(NOT_PICKING_TEXT);
+      expect(revoked(rig)).toEqual(['oauth-refresh-1']);
+    }
+  });
+
+  it('stops a one-account setup when sharing turns off before it writes into the account', async () => {
+    for (const told of ['sync', 'not yet'] as const) {
+      const port = await freePort();
+      const rig = await startRig({ loopbackPort: port });
+      const subdomain = `GET /accounts/${FAKE_ACCOUNT.id}/workers/subdomain`;
+      const lookup = rig.api.holdNext(subdomain);
+      await browserSignIn(rig, port);
+      await lookup.reached;
+
+      rig.sharing.on = false;
+      if (told === 'sync') rig.cf.sync();
+      lookup.release();
+      await vi.waitFor(() => expect(revoked(rig)).toEqual(['oauth-refresh-1']));
+      expect(accountCalls(rig)).toEqual([subdomain]);
+      expect(rig.api.uploads).toEqual([]);
+      expect(rig.store.getCloudflareConfig()).toBeNull();
+      expect(rig.store.getCloudflareSecrets()).toBeNull();
+      expect(rig.cf.getState()).toMatchObject({ status: 'sharing-off', error: null });
+    }
+  });
+
   it('ends the browser sign-in once when Portato quits while it waits for a pick', async () => {
     const port = await freePort();
     const rig = await startRig({ loopbackPort: port });
     rig.api.moreAccounts = [OTHER];
     await browserSignIn(rig, port);
     await vi.waitFor(() => expect(rig.cf.getState().status).toBe('pick-account'));
-    rig.cf.dispose();
+    void rig.cf.dispose();
     await vi.waitFor(() => expect(revoked(rig)).toEqual(['oauth-refresh-1']));
     expect(rig.store.getCloudflareSecrets()).toBeNull();
   });
@@ -1070,6 +1206,39 @@ describe('Cloudflare account picker', () => {
     expect(rig.api.scripts.has(SCRIPT)).toBe(false);
     expect(rig.store.getCloudflareConfig()).toBeNull();
     await vi.waitFor(() => expect(revoked(rig)).toEqual(['oauth-refresh-1']));
+  });
+
+  it('turns off with a held sign-in past its end: refreshes it, deletes with the new token, then ends it once', async () => {
+    const clock = { t: NOW };
+    const { rig } = await heldSignIn(clock);
+    clock.t = NOW + 2 * 3_600_000;
+    rig.api.tokens = { access_token: 'oauth-access-2', refresh_token: 'oauth-refresh-2', expires_in: 3600 };
+    await rig.cf.turnOff();
+    const refresh = rig.api.calls.filter((call) => call.form?.get('grant_type') === 'refresh_token');
+    expect(refresh.map((call) => call.form?.get('refresh_token'))).toEqual(['oauth-refresh-1']);
+    await vi.waitFor(() => expect(revoked(rig)).toEqual(['oauth-refresh-2']));
+    expect(deletesThenRevokes(rig)).toEqual(['Bearer oauth-access-2', 'revoke']);
+    expect(rig.api.scripts.has(SCRIPT)).toBe(false);
+    expect(rig.store.getCloudflareConfig()).toBeNull();
+    expect(rig.cf.getState()).toMatchObject({ status: 'not-set-up', setUp: false, error: null });
+  });
+
+  it('turns off with the saved sign-in when Cloudflare refuses the held one, then ends the held one once', async () => {
+    const port = await freePort();
+    const rig = await startRig({ seed: seeded(), loopbackPort: port });
+    rig.api.subdomain = 'alice';
+    rig.api.scripts.set(SCRIPT, true);
+    rig.api.failNext(`PUT /accounts/${FAKE_ACCOUNT.id}/workers/scripts/${SCRIPT}`, 500, [10013]);
+    await browserSignIn(rig, port);
+    await vi.waitFor(() => expect(rig.cf.getState().status).toBe('error'));
+
+    rig.api.failNext('DELETE ', 403, [10000]);
+    await rig.cf.turnOff();
+    await vi.waitFor(() => expect(revoked(rig)).toEqual(['oauth-refresh-1']));
+    expect(deletesThenRevokes(rig)).toEqual(['Bearer oauth-access-1', 'Bearer cf-api-token', 'revoke']);
+    expect(rig.api.scripts.has(SCRIPT)).toBe(false);
+    expect(rig.store.getCloudflareConfig()).toBeNull();
+    expect(rig.cf.getState()).toMatchObject({ status: 'not-set-up', setUp: false, error: null });
   });
 
   it('a new sign-in ends the held one once, and never the saved one', async () => {
@@ -1172,7 +1341,7 @@ describe('Cloudflare sign-in that is never saved', () => {
         rig.cf.cancel();
         expect(rig.cf.getState()).toMatchObject({ status: 'not-set-up', error: null });
       } else {
-        rig.cf.dispose();
+        void rig.cf.dispose();
       }
       listing.release();
       await vi.waitFor(() => expect(revoked(rig)).toEqual(['oauth-refresh-1']));
@@ -1217,6 +1386,148 @@ describe('Cloudflare sign-in that is never saved', () => {
     expect(rig.cf.getState()).toMatchObject({ status: 'not-set-up', error: null });
     expect(rig.api.calls.filter((call) => call.path.startsWith('/accounts'))).toEqual([]);
   });
+
+  it('on quit, waits for the revoke of a held sign-in to be answered, or for the drain limit', async () => {
+    for (const answered of [true, false]) {
+      const port = await freePort();
+      const rig = await startRig({ loopbackPort: port });
+      rig.api.moreAccounts = [OTHER];
+      await browserSignIn(rig, port);
+      await vi.waitFor(() => expect(rig.cf.getState().status).toBe('pick-account'));
+      const revoke = rig.api.holdNext(`POST ${CLOUDFLARE_REVOKE_ENDPOINT}`);
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      let done = false;
+      const drained = rig.cf.dispose().then(() => {
+        done = true;
+      });
+      await revoke.reached;
+      await vi.advanceTimersByTimeAsync(DISPOSE_DRAIN_MS - 1);
+      expect(done).toBe(false);
+      if (answered) revoke.release();
+      else await vi.advanceTimersByTimeAsync(1);
+      await drained;
+      vi.useRealTimers();
+      expect(revoked(rig)).toEqual(['oauth-refresh-1']);
+    }
+  });
+
+  it('on quit while the new sign-in is saved, keeps it, and waits for the save and the revoke of the one it replaces', async () => {
+    const port = await freePort();
+    const writes: { hold: Promise<void> | null; reached: () => void } = { hold: null, reached: () => {} };
+    const rig = await startRig({
+      seed: seeded(
+        { auth: 'oauth' },
+        {
+          apiToken: null,
+          oauth: { accessToken: 'old-access', refreshToken: 'old-refresh', expiresAt: NOW + 3_600_000 },
+        },
+      ),
+      loopbackPort: port,
+      writePrivateFile: async (file, content) => {
+        if (writes.hold !== null && file.endsWith('secrets.json')) {
+          writes.reached();
+          await writes.hold;
+        }
+        await atomicWritePrivateFile(file, content);
+      },
+    });
+    rig.api.subdomain = 'alice';
+    rig.api.scripts.set(SCRIPT, true);
+    let release!: () => void;
+    writes.hold = new Promise<void>((resolve) => (release = resolve));
+    cleanups.push(() => release());
+    const reached = new Promise<void>((resolve) => (writes.reached = resolve));
+    await browserSignIn(rig, port);
+    await reached;
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let done = false;
+    const drained = rig.cf.dispose().then(() => {
+      done = true;
+    });
+    await vi.advanceTimersByTimeAsync(DISPOSE_DRAIN_MS - 1);
+    expect(done).toBe(false);
+    expect(revoked(rig)).toEqual([]);
+    const revoke = rig.api.holdNext(`POST ${CLOUDFLARE_REVOKE_ENDPOINT}`);
+    writes.hold = null;
+    release();
+    await revoke.reached;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(done).toBe(false);
+    revoke.release();
+    await drained;
+    vi.useRealTimers();
+    expect(revoked(rig)).toEqual(['old-refresh']);
+    await rig.store.flush();
+    const reopened = await openRemoteStore({ dir: rig.storeDir, secretBox: reversingSecretBox() });
+    expect(reopened.getCloudflareSecrets()?.oauth?.refreshToken).toBe('oauth-refresh-1');
+  });
+
+  it('on quit during a turn off, waits for the delete, the forget and the revoke of the saved sign-in', async () => {
+    const rig = await startRig({
+      seed: seeded(
+        { auth: 'oauth' },
+        {
+          apiToken: null,
+          oauth: { accessToken: 'old-access', refreshToken: 'old-refresh', expiresAt: NOW + 3_600_000 },
+        },
+      ),
+    });
+    rig.api.scripts.set(SCRIPT, true);
+    const remove = rig.api.holdNext('DELETE ');
+    const off = rig.cf.turnOff();
+    await remove.reached;
+    const revoke = rig.api.holdNext(`POST ${CLOUDFLARE_REVOKE_ENDPOINT}`);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let done = false;
+    const drained = rig.cf.dispose().then(() => {
+      done = true;
+    });
+    await vi.advanceTimersByTimeAsync(DISPOSE_DRAIN_MS - 1);
+    expect(done).toBe(false);
+    remove.release();
+    await revoke.reached;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(done).toBe(false);
+    expect(rig.store.getCloudflareSecrets()).toBeNull();
+    revoke.release();
+    await drained;
+    await off;
+    vi.useRealTimers();
+    expect(revoked(rig)).toEqual(['old-refresh']);
+    expect(rig.api.scripts.has(SCRIPT)).toBe(false);
+    const reopened = await openRemoteStore({ dir: rig.storeDir, secretBox: reversingSecretBox() });
+    expect([reopened.getCloudflareConfig(), reopened.getCloudflareSecrets()]).toEqual([null, null]);
+  });
+
+  it('on quit during the token exchange, ends the sign-in it answers with before the drain resolves', async () => {
+    const port = await freePort();
+    const rig = await startRig({ loopbackPort: port });
+    await rig.cf.setUp();
+    const state = new URL(rig.opened[0]!).searchParams.get('state')!;
+    const exchange = rig.api.holdNext(`POST ${CLOUDFLARE_TOKEN_ENDPOINT}`);
+    const page = fetch(`http://127.0.0.1:${port}/cloudflare/callback?code=the-code&state=${state}`).then(
+      (res) => res.text(),
+      () => 'cut',
+    );
+    await exchange.reached;
+    const revoke = rig.api.holdNext(`POST ${CLOUDFLARE_REVOKE_ENDPOINT}`);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let done = false;
+    const drained = rig.cf.dispose().then(() => {
+      done = true;
+    });
+    expect(await page).toBe('cut');
+    exchange.release();
+    await revoke.reached;
+    await vi.advanceTimersByTimeAsync(DISPOSE_DRAIN_MS - 1);
+    expect(done).toBe(false);
+    revoke.release();
+    await drained;
+    vi.useRealTimers();
+    expect(revoked(rig)).toEqual(['oauth-refresh-1']);
+    expect(rig.api.calls.filter((call) => call.path.startsWith('/accounts'))).toEqual([]);
+  });
 });
 
 describe('Cloudflare relay in the store and the pairing code', () => {
@@ -1256,6 +1567,50 @@ describe('Cloudflare relay in the store and the pairing code', () => {
     expect(store.getSavedHost(hostId)?.host).toBe('192.168.1.20');
     expect(store.getSavedHost(hostId)?.relay).toBeUndefined();
     expect(store.getHostRelay(hostId)).toBeNull();
+  });
+
+  it('keeps a host change made while a relay save or forget is written, on disk as in memory', async () => {
+    for (const forget of [false, true]) {
+      for (const held of ['secrets.json', 'config.json'] as const) {
+        const dir = join(await tempDir(), 'remote');
+        let hold: { file: string; reached: () => void; release: Promise<void> } | null = null;
+        const store = await openRemoteStore({
+          dir,
+          secretBox: reversingSecretBox(),
+          writePrivateFile: async (file, content) => {
+            const current = hold;
+            if (current !== null && file.endsWith(current.file)) {
+              hold = null;
+              current.reached();
+              await current.release;
+            }
+            await atomicWritePrivateFile(file, content);
+          },
+        });
+        const seed = seeded();
+        await store.updateHostConfig({ mode: 'control', hostName: 'Mac' });
+        if (forget) await store.setCloudflare(seed.config, seed.secrets);
+
+        let release!: () => void;
+        const reached = new Promise<void>((resolve) => {
+          hold = { file: held, reached: resolve, release: new Promise<void>((done) => (release = done)) };
+        });
+        cleanups.push(() => release());
+        const saved = forget ? store.setCloudflare(null, null) : store.setCloudflare(seed.config, seed.secrets);
+        await reached;
+        const renamed = store.updateHostConfig({ mode: 'off', hostName: 'Renamed Mac' });
+        release();
+        await Promise.all([saved, renamed]);
+        await store.flush();
+
+        expect(store.getHostConfig()).toMatchObject({ mode: 'off', hostName: 'Renamed Mac' });
+        expect(store.getCloudflareConfig()).toEqual(forget ? null : seed.config);
+        const reopened = await openRemoteStore({ dir, secretBox: reversingSecretBox() });
+        expect([forget, held, reopened.getHostConfig()]).toEqual([forget, held, store.getHostConfig()]);
+        expect(reopened.getCloudflareConfig()).toEqual(store.getCloudflareConfig());
+        expect(reopened.getCloudflareSecrets()).toEqual(store.getCloudflareSecrets());
+      }
+    }
   });
 
   it('keeps a saved host relay URL in config.json and its access key sealed in secrets.json', async () => {

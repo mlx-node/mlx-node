@@ -37,6 +37,7 @@ import {
 } from '../src/remote/relay/connect.js';
 import {
   createRemoteDialer,
+  DIRECT_PROBE_MS,
   RELAY_HOST_OFFLINE_TEXT,
   RelayDialer,
   type DirectConnector,
@@ -679,6 +680,89 @@ describe('relay dialer', () => {
       ),
     ).rejects.toThrow('Over the limit');
     expect(tries).toBe(1);
+  });
+
+  it('tries direct when the cache picked the relay, Bonjour does not see the host, and the relay now fails', async () => {
+    vi.useFakeTimers();
+    const pipe = (): Duplex => new Duplex({ read() {}, write: (_chunk, _encoding, callback) => callback() });
+    for (const timeoutMs of [5_000, 0]) {
+      let back = false;
+      let tries = 0;
+      const dialer = createRemoteDialer({
+        isNearby: () => false,
+        relay: {
+          openStream: () =>
+            back
+              ? Promise.reject(new RelayConnectError('network', 'Relay connection closed'))
+              : Promise.resolve(pipe()),
+          close: () => {},
+        },
+        connectDirect: () => {
+          tries += 1;
+          return back ? Promise.resolve(pipe()) : Promise.reject(new Error('connect ECONNREFUSED'));
+        },
+      });
+      const route = { hostId: 'h', host: '192.168.1.20', port: 7878, relay: endpoint };
+      const secure = (stream: Duplex, path: string): Promise<string> => {
+        stream.destroy();
+        return Promise.resolve(path);
+      };
+      await expect(dialer.connect(route, timeoutMs, secure)).resolves.toBe('relay');
+      expect(dialer.pathOf('h')).toBe('relay');
+      back = true;
+      await expect(dialer.connect(route, timeoutMs, secure)).resolves.toBe('direct');
+      expect(dialer.pathOf('h')).toBe('direct');
+      expect(tries).toBe(2);
+      dialer.close();
+    }
+  });
+
+  it('gives a direct try skipped for a cached relay only the probe time when the relay fails, with or without a deadline', async () => {
+    vi.useFakeTimers();
+    const pipe = (): Duplex => new Duplex({ read() {}, write: (_chunk, _encoding, callback) => callback() });
+    /** An address that drops packets: the try ends only at its own deadline or on abort. */
+    const dropping: DirectConnector = (_host, _port, timeoutMs, signal) =>
+      new Promise<Duplex>((_resolve, reject) => {
+        const timer =
+          timeoutMs > 0 ? setTimeout(() => reject(new Error('Direct connection timed out')), timeoutMs) : null;
+        signal?.addEventListener(
+          'abort',
+          () => {
+            if (timer !== null) clearTimeout(timer);
+            reject(new Error('Connection aborted'));
+          },
+          { once: true },
+        );
+      });
+    for (const timeoutMs of [0, 10_000]) {
+      let back = false;
+      const dialer = createRemoteDialer({
+        isNearby: () => false,
+        relay: {
+          openStream: () =>
+            back
+              ? Promise.reject(new RelayConnectError('network', 'Relay connection closed'))
+              : Promise.resolve(pipe()),
+          close: () => {},
+        },
+        connectDirect: (host, port, ms, signal) =>
+          back ? dropping(host, port, ms, signal) : Promise.reject(new Error('connect ECONNREFUSED')),
+      });
+      const route = { hostId: 'h', host: '192.168.1.20', port: 7878, relay: endpoint };
+      const secure = (stream: Duplex, path: string): Promise<string> => {
+        stream.destroy();
+        return Promise.resolve(path);
+      };
+      await expect(dialer.connect(route, timeoutMs, secure)).resolves.toBe('relay');
+      back = true;
+      const dial = track(dialer.connect(route, timeoutMs, secure));
+      await vi.advanceTimersByTimeAsync(DIRECT_PROBE_MS - 1);
+      expect([timeoutMs, dial.result]).toEqual([timeoutMs, null]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect([timeoutMs, (dial.result as Error | null)?.message]).toEqual([timeoutMs, 'Relay connection closed']);
+      expect(dialer.pathOf('h')).toBeNull();
+      dialer.close();
+    }
   });
 
   it('drops the socket of a relay upgrade that is aborted', async () => {

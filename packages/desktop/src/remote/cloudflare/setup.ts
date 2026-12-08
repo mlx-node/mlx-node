@@ -72,6 +72,8 @@ const CODE_MIGRATION_TAG_MISMATCH = 10079;
 const SUBDOMAIN_TRIES = 3;
 /** The waits before the second and third try of a turn off's revoke. */
 const REVOKE_WAITS_MS = [1_000, 3_000];
+/** On quit, the longest wait for the revokes, code exchanges and held refreshes still in flight. */
+export const DISPOSE_DRAIN_MS = 3_000;
 
 export const SHARING_OFF_TEXT = 'Pick a sharing mode first.';
 export const NO_OAUTH_TEXT = 'This build cannot sign in to Cloudflare in the browser. Use an API token instead.';
@@ -137,9 +139,7 @@ export function createCloudflareCredentials(opts: {
     const config = opts.store.getCloudflareConfig();
     const secrets = opts.store.getCloudflareSecrets();
     if (config === null || secrets === null) return null;
-    if (config.auth === 'token') {
-      return secrets.apiToken === null ? null : { auth: 'token', apiToken: secrets.apiToken };
-    }
+    if (secrets.apiToken !== null) return { auth: 'token', apiToken: secrets.apiToken };
     if (secrets.oauth === null) return null;
     if (secrets.oauth.expiresAt - TOKEN_REFRESH_MARGIN_MS > opts.now()) return { auth: 'oauth', oauth: secrets.oauth };
     if (secrets.oauth.refreshToken === null || opts.clientId === null) return null;
@@ -221,7 +221,8 @@ export interface CloudflareRelay {
   turnOff(): Promise<void>;
   /** Starts or stops the host connector for the current sharing mode; redeploys a relay of an older version. */
   sync(): void;
-  dispose(): void;
+  /** Resolves once the revokes and token calls in flight are answered, at most {@link DISPOSE_DRAIN_MS} later. */
+  dispose(): Promise<void>;
 }
 
 export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareRelay {
@@ -250,6 +251,35 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
   let staged: CloudflareCredentials | null = null;
   /** A first setup waiting for the user to pick one of these accounts, with `staged`, in deploy attempt `gen`. */
   let picking: { accounts: CloudflareAccount[]; gen: number } | null = null;
+  /** The secrets a save in flight writes: their sign-in is not ended as unsaved meanwhile. */
+  let saving: CloudflareSecrets | null = null;
+  /** Revokes, code exchanges, held refreshes and saves in flight: quit waits for them. */
+  const inFlight = new Set<Promise<unknown>>();
+  let drained: Promise<void> | null = null;
+
+  const track = <T>(work: Promise<T>): Promise<T> => {
+    inFlight.add(work);
+    const settled = (): void => {
+      inFlight.delete(work);
+    };
+    void work.then(settled, settled);
+    return work;
+  };
+
+  const drain = async (): Promise<void> => {
+    if (inFlight.size === 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const limit = new Promise<'limit'>((resolve) => {
+      timer = setTimeout(() => resolve('limit'), DISPOSE_DRAIN_MS);
+    });
+    try {
+      while (inFlight.size > 0) {
+        if ((await Promise.race([Promise.allSettled(inFlight), limit])) === 'limit') return;
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  };
 
   const changed = (): void => {
     if (!disposed) opts.onChange();
@@ -346,42 +376,53 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
     apiToken: creds.auth === 'token' ? creds.apiToken : null,
   });
 
-  /** Saves the relay with this credential, and ends the OAuth sign-in it replaces. */
+  /** Saves the relay with this credential; once the secrets that drop it are on disk, ends the OAuth sign-in it replaces. */
   const keep = async (
     config: CloudflareRelayConfig,
     secrets: CloudflareSecrets,
     replaced: CloudflareSecrets | null,
   ): Promise<void> => {
-    const old = replaced?.oauth?.refreshToken ?? null;
-    if (old !== null && old !== secrets.oauth?.refreshToken && opts.clientId !== null) {
-      void revokeCloudflareToken({
-        clientId: opts.clientId,
-        token: old,
-        ...(opts.fetch !== undefined ? { fetch: opts.fetch } : {}),
-      });
+    saving = secrets;
+    try {
+      await track(opts.store.setCloudflare(config, secrets));
+    } finally {
+      saving = null;
+      // The secrets file can be written before a failed config write: then nothing holds the replaced grant any more.
+      const old = replaced?.oauth?.refreshToken ?? null;
+      if (old !== null && opts.store.getCloudflareSecrets()?.oauth?.refreshToken !== old && opts.clientId !== null) {
+        void track(
+          revokeCloudflareToken({
+            clientId: opts.clientId,
+            token: old,
+            ...(opts.fetch !== undefined ? { fetch: opts.fetch } : {}),
+          }),
+        );
+      }
     }
-    await opts.store.setCloudflare(config, secrets);
   };
 
   /** Ends a sign-in nothing will keep: a grant left behind keeps Workers access with nothing to end it. */
   const endSignIn = async (token: string): Promise<void> => {
     if (opts.clientId === null) return;
     const revoke = { clientId: opts.clientId, token, ...(opts.fetch !== undefined ? { fetch: opts.fetch } : {}) };
-    let outcome = await revokeCloudflareToken(revoke);
+    let outcome = await track(revokeCloudflareToken(revoke));
     for (const wait of REVOKE_WAITS_MS) {
       if (outcome !== 'try-again') return;
       await new Promise<void>((resolve) => {
         setTimeout(resolve, wait);
       });
       if (disposed) return;
-      outcome = await revokeCloudflareToken(revoke);
+      outcome = await track(revokeCloudflareToken(revoke));
     }
   };
 
   /** Ends, without waiting, an OAuth sign-in held in memory; never the saved one. */
   const endUnsaved = (creds: CloudflareCredentials | null): void => {
     if (creds === null || creds.auth !== 'oauth') return;
-    if (opts.store.getCloudflareSecrets()?.oauth?.accessToken === creds.oauth.accessToken) return;
+    const access = creds.oauth.accessToken;
+    if (opts.store.getCloudflareSecrets()?.oauth?.accessToken === access || saving?.oauth?.accessToken === access) {
+      return;
+    }
     void endSignIn(creds.oauth.refreshToken ?? creds.oauth.accessToken).catch(() => {});
   };
 
@@ -399,12 +440,14 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
     const held = staged;
     if (held === null || held.auth !== 'oauth' || held.oauth.expiresAt - TOKEN_REFRESH_MARGIN_MS > now()) return held;
     if (held.oauth.refreshToken === null || opts.clientId === null) return held;
-    const oauth = await refreshCloudflareToken({
-      clientId: opts.clientId,
-      refreshToken: held.oauth.refreshToken,
-      ...(opts.fetch !== undefined ? { fetch: opts.fetch } : {}),
-      now,
-    });
+    const oauth = await track(
+      refreshCloudflareToken({
+        clientId: opts.clientId,
+        refreshToken: held.oauth.refreshToken,
+        ...(opts.fetch !== undefined ? { fetch: opts.fetch } : {}),
+        now,
+      }),
+    );
     const next: CloudflareCredentials = { auth: 'oauth', oauth };
     if (staged !== held) {
       endUnsaved(next);
@@ -416,7 +459,7 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
 
   const deployInto = async (creds: CloudflareCredentials, gen: number, account: CloudflareAccount): Promise<void> => {
     const check = (): void => {
-      if (gen !== generation || disposed) throw new Cancelled('cancelled');
+      if (gen !== generation || disposed || !opts.sharingOn()) throw new Cancelled('cancelled');
     };
     const api = apiFor(tokenOf(creds));
     const previous = opts.store.getCloudflareConfig();
@@ -485,7 +528,7 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
     };
     await keep(config, secretsFor(keys, creds), previousSecrets);
     staged = null;
-    check();
+    if (gen !== generation || disposed) throw new Cancelled('cancelled');
     needsSignIn = false;
     signInText = null;
     markFresh();
@@ -497,7 +540,7 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
 
   const deploy = async (creds: CloudflareCredentials, gen: number, signedIn: boolean): Promise<void> => {
     const check = (): void => {
-      if (gen !== generation || disposed) throw new Cancelled('cancelled');
+      if (gen !== generation || disposed || !opts.sharingOn()) throw new Cancelled('cancelled');
     };
     if (signedIn) staged = creds;
     if (!opts.store.hasOsKeychain()) throw new Error(KEYCHAIN_TEXT);
@@ -603,13 +646,15 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
         }
         let tokens: CloudflareTokens;
         try {
-          tokens = await exchangeCloudflareCode({
-            clientId,
-            code: cb.code,
-            verifier: pkce.verifier,
-            ...(opts.fetch !== undefined ? { fetch: opts.fetch } : {}),
-            now,
-          });
+          tokens = await track(
+            exchangeCloudflareCode({
+              clientId,
+              code: cb.code,
+              verifier: pkce.verifier,
+              ...(opts.fetch !== undefined ? { fetch: opts.fetch } : {}),
+              now,
+            }),
+          );
         } catch (err) {
           if (gen !== generation) return 'failed';
           phase = 'idle';
@@ -653,23 +698,44 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
   const redeployIfOld = (config: CloudflareRelayConfig): void => {
     if (config.deployedVersion === RELAY_VERSION || busy || redeployTried === RELAY_VERSION) return;
     redeployTried = RELAY_VERSION;
+    let cancelled = false;
     void run(async (gen) => {
-      const creds = (await freshHeld()) ?? (await credentials.get());
-      if (creds === null) {
-        needsSignIn = true;
-        changed();
-        return;
+      try {
+        const creds = (await freshHeld()) ?? (await credentials.get());
+        if (creds === null) {
+          needsSignIn = true;
+          changed();
+          return;
+        }
+        await deploy(creds, gen, false);
+      } catch (err) {
+        if (err instanceof Cancelled) {
+          redeployTried = '';
+          cancelled = true;
+        }
+        throw err;
       }
-      await deploy(creds, gen, false);
-    }).catch(() => {});
+    })
+      .catch(() => {})
+      .then(() => {
+        // Sharing can be back on before this run frees the lock, and its sync was turned away while it held it.
+        if (cancelled && !disposed && opts.sharingOn()) sync();
+      });
+  };
+
+  /** Ends a setup that has not finished: the browser wait, the account pick, or a deploy at its next check. */
+  const stopSetup = (): void => {
+    if (phase === 'idle') return;
+    if (phase === 'picking') dropHeld();
+    clearBrowser();
+    generation += 1;
+    phase = 'idle';
+    changed();
   };
 
   function sync(): void {
     if (disposed) return;
-    if (phase === 'picking' && !opts.sharingOn()) {
-      dropHeld();
-      changed();
-    }
+    if (!opts.sharingOn() && phase !== 'connecting') stopSetup();
     const config = opts.store.getCloudflareConfig();
     const secrets = opts.store.getCloudflareSecrets();
     if (config === null || secrets === null || !opts.sharingOn()) {
@@ -801,20 +867,11 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
       });
     },
 
-    cancel(): void {
-      if (phase === 'idle') return;
-      if (phase === 'picking') dropHeld();
-      clearBrowser();
-      generation += 1;
-      phase = 'idle';
-      changed();
-    },
+    cancel: stopSetup,
 
     async turnOff(): Promise<void> {
-      await exclusive(async () => {
+      const off = exclusive(async () => {
         clearBrowser();
-        const held = staged;
-        staged = null;
         picking = null;
         generation += 1;
         phase = 'idle';
@@ -828,20 +885,38 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
               changed();
               return new Error(SIGN_IN_TO_TURN_OFF_TEXT);
             };
-            let creds = held;
-            if (creds === null) {
+            const remove = (creds: CloudflareCredentials): Promise<void> =>
+              deleteRelayScript(apiFor(tokenOf(creds)), config.accountId, config.scriptName);
+            let held: CloudflareCredentials | null;
+            try {
+              held = await freshHeld();
+            } catch (err) {
+              if (err instanceof Cancelled) throw err;
+              held = null;
+            }
+            let deleted = false;
+            if (held !== null) {
               try {
-                creds = await credentials.get();
+                await remove(held);
+                deleted = true;
+              } catch (err) {
+                if (!(err instanceof CloudflareApiError && err.kind === 'auth')) throw new Error(DELETE_FAILED_TEXT);
+              }
+            }
+            if (!deleted) {
+              let saved: CloudflareCredentials | null;
+              try {
+                saved = await credentials.get();
               } catch {
                 throw new Error(DELETE_FAILED_TEXT);
               }
-            }
-            if (creds === null) throw signInFirst();
-            try {
-              await deleteRelayScript(apiFor(tokenOf(creds)), config.accountId, config.scriptName);
-            } catch (err) {
-              if (err instanceof CloudflareApiError && err.kind === 'auth') throw signInFirst();
-              throw new Error(DELETE_FAILED_TEXT);
+              if (saved === null) throw signInFirst();
+              try {
+                await remove(saved);
+              } catch (err) {
+                if (err instanceof CloudflareApiError && err.kind === 'auth') throw signInFirst();
+                throw new Error(DELETE_FAILED_TEXT);
+              }
             }
             ended = opts.store.getCloudflareSecrets()?.oauth?.refreshToken ?? null;
           }
@@ -855,20 +930,28 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
           changed();
           if (ended !== null) void endSignIn(ended).catch(() => {});
         } finally {
+          const held = staged;
+          staged = null;
           endUnsaved(held);
         }
       });
+      // Quit waits for it: once the relay is deleted, the saved sign-in is still to be forgotten and ended.
+      await track(off);
     },
 
     sync,
 
-    dispose(): void {
-      disposed = true;
-      dropHeld();
-      generation += 1;
-      clearFresh();
-      clearBrowser();
-      stopConnector();
+    dispose(): Promise<void> {
+      if (drained === null) {
+        disposed = true;
+        dropHeld();
+        generation += 1;
+        clearFresh();
+        clearBrowser();
+        stopConnector();
+        drained = drain();
+      }
+      return drained;
     },
   };
 }

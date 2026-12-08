@@ -3476,7 +3476,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         releaseOutgoingPair(outgoingPair);
       }
 
-      cloudflare?.dispose();
+      const cloudflareDrained = cloudflare?.dispose();
       disposePromise = (async () => {
         stopControlBridgeInternal();
         await stopEngineProxyInternal();
@@ -3504,6 +3504,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         if (store !== null) {
           await store.flush().catch(() => {});
         }
+        await cloudflareDrained;
       })();
 
       return disposePromise;
