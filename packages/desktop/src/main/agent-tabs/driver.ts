@@ -116,7 +116,7 @@ export interface OpControl {
   gate(): 'stopped' | 'user-control' | null;
   /** The input reached the page; from now on the op finishes. */
   acted(): void;
-  /** The user took over after the input: settle for at most a second. */
+  /** Stop or a Take over came since the op began, Hand back or not: its waits after the input last a second at most. */
   hurried(): boolean;
   /** What the agent is doing, for the agent bar. */
   action(verb: AgentActionVerb, target: string | null): void;
@@ -140,6 +140,8 @@ export interface Driver {
    * them, else `timeout`, which says so when the input went.
    */
   overdue(control: OpControl): AgentTabReply;
+  /** Stop or a Take over may have crossed the running op: a wait after its input that is under way ends in a second. */
+  hurry(): void;
   /** A CDP event of the guest. */
   message(method: string, params: unknown): void;
   /** The main frame started a new document. */
@@ -316,6 +318,9 @@ export const KEY_ELSEWHERE_REASON = "the focus may be in another site's frame";
 /** The `reason:` of a click held back because Chromium's hit test found a node this world cannot reach. */
 export const CLICK_ELSEWHERE_REASON = "the click would land in another site's frame";
 
+/** The `reason:` of a click held back because the page scrolled or resized while its point was checked. */
+export const PAGE_MOVED_REASON = 'the page moved';
+
 /**
  * The `reason:` of every `timeout` whose input went, the driver's own or the op's deadline; the host's
  * `BROWSER_ERROR_REASONS.timeout` holds the same words.
@@ -392,6 +397,36 @@ interface Hold {
   at: number;
 }
 
+interface Viewport {
+  pageX?: number;
+  pageY?: number;
+  clientWidth?: number;
+  clientHeight?: number;
+  scale?: number;
+}
+
+interface LayoutMetrics {
+  cssLayoutViewport: { pageX: number; pageY: number; clientWidth?: number; clientHeight?: number };
+  cssVisualViewport?: Viewport;
+}
+
+function sameViewport(a: Viewport | undefined, b: Viewport | undefined): boolean {
+  return (
+    a?.pageX === b?.pageX &&
+    a?.pageY === b?.pageY &&
+    a?.clientWidth === b?.clientWidth &&
+    a?.clientHeight === b?.clientHeight &&
+    a?.scale === b?.scale
+  );
+}
+
+/** The same document-to-viewport mapping: no scroll, resize or zoom between the two reads. */
+function sameView(a: LayoutMetrics, b: LayoutMetrics): boolean {
+  return (
+    sameViewport(a.cssLayoutViewport, b.cssLayoutViewport) && sameViewport(a.cssVisualViewport, b.cssVisualViewport)
+  );
+}
+
 interface Extra {
   target?: { ref: number; role: string; name: string } | null;
   picked?: string | null;
@@ -410,6 +445,8 @@ export function createDriver(deps: DriverDeps): Driver {
   let stopsAtNavigation = 0;
   let navigationWaiters: Array<() => void> = [];
   let loadWaiters: Array<() => void> = [];
+  /** Cuts each wait under way to {@link HURRIED_SETTLE_MS} once its op is hurried. */
+  const hurries = new Set<() => void>();
   let highlightTimer: ReturnType<typeof setTimeout> | null = null;
   /** The running op's input went out. One op runs at a time: the tab manager starts the next once this one ends. */
   let inputSent = false;
@@ -519,21 +556,34 @@ export function createDriver(deps: DriverDeps): Driver {
     for (const resolve of list) resolve();
   }
 
-  function waitFor(kind: 'navigation' | 'load', ms: number): Promise<boolean> {
+  /** True once `wake` comes, false after `ms`, or a second after Stop or a Take over crosses the op. */
+  function waitFor(wake: 'navigation' | 'load' | Promise<unknown>, ms: number, control: OpControl): Promise<boolean> {
     return new Promise((resolve) => {
       if (ms <= 0) {
         resolve(false);
         return;
       }
       let done = false;
+      let until = Date.now() + ms;
+      let timer: ReturnType<typeof setTimeout> | undefined;
       const finish = (value: boolean): void => {
         if (done) return;
         done = true;
         clearTimeout(timer);
+        hurries.delete(cut);
         resolve(value);
       };
-      const timer = setTimeout(() => finish(false), ms);
-      (kind === 'navigation' ? navigationWaiters : loadWaiters).push(() => finish(true));
+      const cut = (): void => {
+        if (!control.hurried() || until - Date.now() <= HURRIED_SETTLE_MS) return;
+        until = Date.now() + HURRIED_SETTLE_MS;
+        clearTimeout(timer);
+        timer = setTimeout(() => finish(false), HURRIED_SETTLE_MS);
+      };
+      timer = setTimeout(() => finish(false), ms);
+      hurries.add(cut);
+      if (wake === 'navigation') navigationWaiters.push(() => finish(true));
+      else if (wake === 'load') loadWaiters.push(() => finish(true));
+      else void wake.then(() => finish(true));
     });
   }
 
@@ -592,9 +642,11 @@ export function createDriver(deps: DriverDeps): Driver {
   async function settle(from: number, control: OpControl): Promise<void> {
     const end = (): number =>
       control.hurried() ? Math.min(left(control), HURRIED_SETTLE_MS) : Math.max(0, left(control) - 500);
-    if (navigations === from) await waitFor('navigation', Math.min(NAVIGATION_START_MS, end()));
+    if (navigations === from) await waitFor('navigation', Math.min(NAVIGATION_START_MS, end()), control);
     if (navigations !== from) {
-      if (stops === stopsAtNavigation || page.loading()) await waitFor('load', Math.min(LOAD_WAIT_MS, end()));
+      if (stops === stopsAtNavigation || page.loading()) {
+        await waitFor('load', Math.min(LOAD_WAIT_MS, end()), control);
+      }
       return;
     }
     await quiet(Math.min(QUIET_CAP_MS, end()));
@@ -803,7 +855,8 @@ export function createDriver(deps: DriverDeps): Driver {
       () => null,
       (error: unknown) => error,
     );
-    const outcome = await Promise.race([load, sleep(Math.min(LOAD_WAIT_MS, left(control) - 1_000)).then(() => 'slow')]);
+    const loaded = await waitFor(load, Math.min(LOAD_WAIT_MS, left(control) - 1_000), control);
+    const outcome = loaded ? await load : 'slow';
     if (blockedWhy !== null) return fail('blocked', blockReason(blockedWhy), from);
     if (outcome !== null && outcome !== 'slow') {
       const code = netError(outcome);
@@ -904,14 +957,19 @@ export function createDriver(deps: DriverDeps): Driver {
   /**
    * Where a press at `at` lands, as Chromium's own hit test finds it: past closed shadow roots, whose frames the page
    * agent cannot see. That node goes back to the page agent to be checked as a hit of the target; the press goes to
-   * the spot tested, under half a pixel from `at`, since the hit test takes whole document pixels. Null when the node
-   * is in a document this world cannot reach (another site's frame), or when a second hit test, the last command
-   * before the press, no longer finds the node checked.
+   * the spot tested, under half a pixel from `at`, since the hit test takes whole document pixels. A reason when the
+   * node is in a document this world cannot reach (another site's frame), or when the last commands before the press,
+   * a second hit test and a second layout read sent together, no longer find the node checked or find the page
+   * scrolled or resized: the hit test takes document pixels, the press viewport pixels.
    */
-  async function landing(ref: number, at: { x: number; y: number }, control: OpControl): Promise<PointResult | null> {
+  async function landing(
+    ref: number,
+    at: { x: number; y: number },
+    control: OpControl,
+  ): Promise<PointResult | typeof CLICK_ELSEWHERE_REASON | typeof PAGE_MOVED_REASON> {
     const current = world;
-    if (current === null) return null;
-    const metrics = await send<{ cssLayoutViewport: { pageX: number; pageY: number } }>('Page.getLayoutMetrics');
+    if (current === null) return CLICK_ELSEWHERE_REASON;
+    const metrics = await send<LayoutMetrics>('Page.getLayoutMetrics');
     const scrolled = metrics.cssLayoutViewport;
     const docX = Math.round(at.x + scrolled.pageX);
     const docY = Math.round(at.y + scrolled.pageY);
@@ -922,7 +980,7 @@ export function createDriver(deps: DriverDeps): Driver {
       executionContextId: current.context,
     }).catch(() => null);
     const objectId = resolved?.object?.objectId;
-    if (objectId === undefined) return null;
+    if (objectId === undefined) return CLICK_ELSEWHERE_REASON;
     let point: PointResult;
     try {
       const x = docX - scrolled.pageX;
@@ -942,9 +1000,13 @@ export function createDriver(deps: DriverDeps): Driver {
     }
     if (!point.ok) return point;
     // Chromium routes the press by coordinates: another site's frame that moved over the spot during the check above
-    // would take it.
-    const again = await send<{ backendNodeId: number; frameId?: string }>('DOM.getNodeForLocation', spot);
-    return again.backendNodeId === found.backendNodeId && again.frameId === found.frameId ? point : null;
+    // would take it. Sent together, so no answer's round trip lies between the two reads.
+    const [again, still] = await Promise.all([
+      send<{ backendNodeId: number; frameId?: string }>('DOM.getNodeForLocation', spot),
+      send<LayoutMetrics>('Page.getLayoutMetrics'),
+    ]);
+    if (again.backendNodeId !== found.backendNodeId || again.frameId !== found.frameId) return CLICK_ELSEWHERE_REASON;
+    return sameView(metrics, still) ? point : PAGE_MOVED_REASON;
   }
 
   /** The reply for a point that does not hit its target. */
@@ -1012,9 +1074,9 @@ export function createDriver(deps: DriverDeps): Driver {
     const last = seen.ok ? await landing(ref, spot, control) : seen;
     why = recheck(hold, control);
     if (why !== null) return refuse(why);
-    if (last === null) {
+    if (typeof last === 'string') {
       hideHighlight();
-      return failWithList('not-clickable', CLICK_ELSEWHERE_REASON, from, control);
+      return failWithList('not-clickable', last, from, control);
     }
     if (!last.ok) {
       hideHighlight();
@@ -1171,6 +1233,9 @@ export function createDriver(deps: DriverDeps): Driver {
     overdue(control) {
       const late = opFrom === null ? null : overtaken(opFrom, control);
       return late ?? fail('timeout', inputSent ? SENT_TIMEOUT_REASON : null, null);
+    },
+    hurry() {
+      for (const cut of hurries) cut();
     },
     message(method, params) {
       const p = (params ?? {}) as Record<string, unknown>;

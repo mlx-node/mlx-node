@@ -34,6 +34,7 @@ import {
   netError,
   type OpControl,
   PAGE_CAPS,
+  PAGE_MOVED_REASON,
   SENT_TIMEOUT_REASON,
 } from '../src/main/agent-tabs/driver.js';
 import { KEY_TABLE, keyEvents, pageKeyOf, realKeyAllowed } from '../src/main/agent-tabs/keys.js';
@@ -1180,7 +1181,12 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
       win.document.body.appendChild(frame);
       over = frame as unknown as Element;
     };
-    return { driver, sent, hold, pressed, index, cover };
+    /** The page scrolls: every element moves in the viewport and stays at its document point. */
+    const scrollTo = (x: number, y: number): void => {
+      scroll.x = x;
+      scroll.y = y;
+    };
+    return { driver, sent, hold, pressed, index, cover, scrollTo };
   }
 
   async function clickPay(page: ReturnType<typeof shadowTarget>, over: Partial<OpControl> = {}) {
@@ -1263,16 +1269,40 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     });
   }
 
-  it('P-1: hit tests the point again as the last command before the press, and presses when it still finds the target', async () => {
+  it('P-1: page moved: does not press when the page scrolls while DOM.resolveNode is pending', async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    const release = page.hold('DOM.resolveNode');
+    const pending = clickPay(page);
+    await vi.waitFor(() => expect(page.index('DOM.resolveNode')).not.toBe(-1));
+    page.scrollTo(0, 40);
+    release();
+    expect(await pending).toMatchObject({ ok: false, code: 'not-clickable', reason: PAGE_MOVED_REASON });
+    expect(page.pressed()).toBe(false);
+  });
+
+  it('P-1: hit tests the point and reads the layout again as the last commands before the press, and presses when both still match', async () => {
     const page = shadowTarget(null, (_held, host) => host);
     expect(await clickPay(page)).toMatchObject({ ok: true });
     const pressAt = page.index('Input.dispatchMouseEvent', 'mousePressed');
     const before = page.sent.slice(0, pressAt).filter((s) => s.method !== 'Runtime.releaseObject');
-    expect(before.at(-1)).toEqual({
-      method: 'DOM.getNodeForLocation',
-      params: { x: 60, y: 20, includeUserAgentShadowDOM: false },
-    });
+    expect(before.slice(-2)).toEqual([
+      { method: 'DOM.getNodeForLocation', params: { x: 60, y: 20, includeUserAgentShadowDOM: false } },
+      { method: 'Page.getLayoutMetrics', params: {} },
+    ]);
     expect(page.sent.filter((s) => s.method === 'DOM.getNodeForLocation')).toHaveLength(2);
+  });
+
+  it('P-1: page moved: sends the last hit test and layout read together, with no answer between them', async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    page.hold('DOM.getNodeForLocation')();
+    const release = page.hold('DOM.getNodeForLocation');
+    const pending = clickPay(page);
+    await vi.waitFor(() => expect(page.sent.filter((s) => s.method === 'DOM.getNodeForLocation')).toHaveLength(2));
+    const second = page.sent.findLastIndex((s) => s.method === 'DOM.getNodeForLocation');
+    await vi.waitFor(() => expect(page.sent[second + 1]?.method).toBe('Page.getLayoutMetrics'));
+    expect(page.pressed()).toBe(false);
+    release();
+    expect(await pending).toMatchObject({ ok: true });
   });
 });
 
@@ -1844,6 +1874,7 @@ function fakeDriver(run: ReplyOf): Driver {
     event: () => undefined,
     dropEvents: () => undefined,
     overdue: () => ({ ok: false, code: 'timeout', reason: null, page: null, walk: null }),
+    hurry: () => undefined,
     blocked: () => undefined,
     crashed: () => undefined,
     hideHighlight: () => undefined,
@@ -2718,6 +2749,117 @@ describe('P-2: the deadline of an op whose input went keeps that it may have gon
   it('P-2: the host keeps the reason line of a deadline timeout whose step was sent, so the model reads it may have gone through', () => {
     expect(isBrowserReason('timeout', SENT_TIMEOUT_REASON)).toBe(true);
     expect(formatErrorText('timeout', SENT_TIMEOUT_REASON).split('\n')[2]).toBe(`reason: ${SENT_TIMEOUT_REASON}`);
+  });
+});
+
+describe('P-3: Take over or Stop cuts a load wait already in progress to a second', () => {
+  const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com' };
+  const next: AgentTabOp = { kind: 'open', url: 'https://example.com/next' };
+
+  /** The tab manager over a real driver whose page never ends a load after the first. */
+  async function slowTab() {
+    vi.useFakeTimers();
+    const h = harness();
+    h.setAutoAttach(false);
+    const held = heldCdp();
+    let loads = 0;
+    const driver = createDriver({
+      cdp: held.cdp,
+      page: fakePage({
+        loading: () => loads > 1,
+        load: () => {
+          loads += 1;
+          return loads === 1 ? Promise.resolve() : new Promise<void>(() => undefined);
+        },
+      }),
+      mode: () => 'chat',
+      dark: () => false,
+    });
+    const opening = h.call('t1', open);
+    await vi.advanceTimersByTimeAsync(0);
+    const ticket = h.ticketOf()!;
+    h.tabs.takeTicket(ticket);
+    h.tabs.attach(
+      (p) => p === agentPartition('c1'),
+      () => driver,
+    );
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(await opening).toMatchObject({ ok: true });
+    let reply: AgentTabReply | null = null;
+    const start = (op: AgentTabOp): void => {
+      void h.call('t1', op).then((value) => {
+        reply = value;
+      });
+    };
+    return { h, ticket, held, driver, start, reply: () => reply };
+  }
+
+  /** A click whose press starts a navigation that never loads; the click is in its load wait. */
+  async function clickInLoadWait() {
+    const tab = await slowTab();
+    tab.start(click);
+    for (let i = 0; i < 100 && !tab.held.was('Input.dispatchMouseEvent', 'mousePressed'); i += 1) {
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    expect(tab.held.was('Input.dispatchMouseEvent', 'mousePressed')).toBe(true);
+    tab.driver.navigationStarted();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(tab.reply()).toBeNull();
+    return tab;
+  }
+
+  for (const [name, act, code] of [
+    [
+      'Take over',
+      (t: Awaited<ReturnType<typeof slowTab>>) => t.h.tabs.userAction(t.ticket, 'take-over'),
+      'sent-taken-over',
+    ],
+    [
+      'Take over and a quick Hand back',
+      (t: Awaited<ReturnType<typeof slowTab>>) => {
+        t.h.tabs.userAction(t.ticket, 'take-over');
+        t.h.tabs.userAction(t.ticket, 'hand-back');
+      },
+      'sent-taken-over',
+    ],
+    ['Stop', (t: Awaited<ReturnType<typeof slowTab>>) => t.h.tabs.userAction(t.ticket, 'stop'), 'sent-stopped'],
+  ] as const) {
+    it(`P-3: a click in its load wait answers ${code} about a second after ${name}`, async () => {
+      const tab = await clickInLoadWait();
+      act(tab);
+      await vi.advanceTimersByTimeAsync(limits.HURRIED_SETTLE_MS + 100);
+      expect(tab.reply()).toMatchObject({ ok: false, code });
+    });
+  }
+
+  it('P-3: a click whose Take over and Hand back came before its load wait answers sent-taken-over in a second', async () => {
+    const tab = await slowTab();
+    tab.start(click);
+    for (let i = 0; i < 100 && !tab.held.was('Input.dispatchMouseEvent', 'mousePressed'); i += 1) {
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    tab.h.tabs.userAction(tab.ticket, 'take-over');
+    tab.h.tabs.userAction(tab.ticket, 'hand-back');
+    tab.driver.navigationStarted();
+    await vi.advanceTimersByTimeAsync(limits.HURRIED_SETTLE_MS + 100);
+    expect(tab.reply()).toMatchObject({ ok: false, code: 'sent-taken-over' });
+  });
+
+  it('P-3: an open in its load wait answers sent-taken-over about a second after Take over', async () => {
+    const tab = await slowTab();
+    tab.start(next);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(tab.reply()).toBeNull();
+    tab.h.tabs.userAction(tab.ticket, 'take-over');
+    await vi.advanceTimersByTimeAsync(limits.HURRIED_SETTLE_MS + 100);
+    expect(tab.reply()).toMatchObject({ ok: false, code: 'sent-taken-over' });
+  });
+
+  it('P-3: a load wait no Take over or Stop crossed keeps its length', async () => {
+    const tab = await clickInLoadWait();
+    tab.h.tabs.userAction(tab.ticket, 'hand-back');
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(tab.reply()).toBeNull();
   });
 });
 
