@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::cold_tier::ShardIdentity;
 
@@ -96,8 +96,6 @@ impl RawSpan {
         (self.end_off - self.start_off) as usize
     }
 
-    #[cfg(feature = "test-hooks")]
-    #[doc(hidden)]
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.end_off <= self.start_off
@@ -198,8 +196,6 @@ impl RowLruCache {
         self.index.is_empty()
     }
 
-    #[cfg(feature = "test-hooks")]
-    #[doc(hidden)]
     #[inline]
     pub fn contains(&self, row_id: u32) -> bool {
         self.index.contains_key(&row_id)
@@ -214,8 +210,6 @@ impl RowLruCache {
     }
 
     /// Logical bytes of live entries currently stored.
-    #[cfg(feature = "test-hooks")]
-    #[doc(hidden)]
     #[inline]
     pub fn live_bytes(&self) -> usize {
         self.index
@@ -411,9 +405,7 @@ impl FileIdentityGuard {
         })
     }
 
-    #[cfg(feature = "test-hooks")]
-    #[doc(hidden)]
-    pub fn path(&self) -> &std::path::Path {
+    pub fn path(&self) -> &Path {
         &self.path
     }
 
@@ -438,8 +430,6 @@ impl FileIdentityGuard {
 
     /// Verify both the open descriptor (`fstat`) and the filesystem path
     /// (`stat`), catching atomic rename replacement as well as in-place writes.
-    #[cfg(feature = "test-hooks")]
-    #[doc(hidden)]
     pub fn verify_fd_and_path(&self, file: &File) -> io::Result<()> {
         self.verify_fd(file)?;
         let path_meta = std::fs::metadata(&self.path)?;

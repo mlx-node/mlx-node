@@ -13,8 +13,4 @@ pub mod repack;
 #[cfg_attr(not(test), allow(dead_code))]
 #[doc(hidden)]
 pub mod replay;
-#[cfg(not(feature = "test-hooks"))]
-pub(crate) mod row_io;
-#[cfg(feature = "test-hooks")]
-#[doc(hidden)]
 pub mod row_io;
