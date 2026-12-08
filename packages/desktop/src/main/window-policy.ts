@@ -691,6 +691,14 @@ export const AGENT_TAB_FOCUS_CHANNEL = 'mlx:agent-tab-focus';
 /** The page's window messages the preload turns into {@link AGENT_TAB_ACTION_CHANNEL} and {@link AGENT_TAB_FOCUS_CHANNEL}. */
 export const AGENT_TAB_ACTION_MESSAGE = 'mlx:agent-tab-action';
 export const AGENT_TAB_FOCUS_MESSAGE = 'mlx:agent-tab-focus';
+/**
+ * Renderer → MAIN: `(load)` on {@link AGENT_TAB_LOAD_CHANNEL} when the preload of a dashboard document starts, and on
+ * {@link AGENT_TAB_READY_CHANNEL} once Peek of that document listens (the page posts {@link AGENT_TAB_READY_MESSAGE}).
+ * `load` is 32 lower-case hex the preload mints for its document. MAIN holds an agent tab `open` until then.
+ */
+export const AGENT_TAB_LOAD_CHANNEL = 'mlx:agent-tab-load';
+export const AGENT_TAB_READY_CHANNEL = 'mlx:agent-tab-ready';
+export const AGENT_TAB_READY_MESSAGE = 'mlx:agent-tab-ready';
 
 /** A focus request id MAIN minted: 1-64 characters. */
 export function isFocusId(value: unknown): value is string {

@@ -40,6 +40,7 @@ import {
 import { KEY_TABLE, keyEvents, pageKeyOf, realKeyAllowed } from '../src/main/agent-tabs/keys.js';
 import * as limits from '../src/main/agent-tabs/limits.js';
 import { type Measure, type PageAgent, type PageRead, pageAgent } from '../src/main/agent-tabs/page-agent.js';
+import { createPeekLink, type PeekLink } from '../src/main/agent-tabs/peek-link.js';
 import {
   admit,
   type AgentTabMessage,
@@ -2792,6 +2793,147 @@ describe('agent tabs', () => {
     await vi.waitFor(() => expect(h.cleared).toEqual([agentPartition('c1')]));
     bound.blocked('http://10.0.0.2/', 'not-https');
     expect(seen).toHaveLength(1);
+  });
+});
+
+describe("P-5: an open waits until Peek of the dashboard's live document listens", () => {
+  const LOAD_A = 'a'.repeat(32);
+  const LOAD_B = 'b'.repeat(32);
+
+  /** The tab manager sending through a Peek link; Peek attaches a guest for each open it hears. */
+  function linked() {
+    vi.useFakeTimers();
+    const heard: AgentTabMessage[] = [];
+    let tickets = 0;
+    let link: PeekLink | null = null;
+    const tabs = createAgentTabs({
+      window: () => 'ok',
+      send: (message) => link!.send(message),
+      emit: () => undefined,
+      ticket: () => (tickets++).toString(16).padStart(32, '0'),
+      clear: async () => undefined,
+    });
+    link = createPeekLink((message) => {
+      heard.push(message);
+      if (message.type !== 'open') return;
+      queueMicrotask(() => {
+        const partition = tabs.takeTicket(message.ticket);
+        if (partition !== null) {
+          tabs.attach(
+            (p) => p === partition,
+            () => fakeDriver(async () => okReply()),
+          );
+        }
+      });
+    });
+    let ids = 0;
+    const open = (conv: string): Promise<AgentTabReply> => {
+      ids += 1;
+      return tabs.call(`call-${ids}`, {
+        conv,
+        mode: 'chat',
+        owner: 't1',
+        gen: 0,
+        op: { kind: 'open', url: 'https://example.com/' },
+      });
+    };
+    const opens = (): number => heard.filter((m) => m.type === 'open').length;
+    return { link, open, opens };
+  }
+
+  it('P-5: an open sent before Peek listens goes once Peek of that document says it listens', async () => {
+    const { link, open, opens } = linked();
+    link.loaded(LOAD_A);
+    const reply = open('c1');
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(opens()).toBe(0);
+    link.ready(LOAD_A);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opens()).toBe(1);
+    expect(await reply).toMatchObject({ ok: true });
+  });
+
+  it('P-5: an open while Peek listens goes at once', async () => {
+    const { link, open, opens } = linked();
+    link.loaded(LOAD_A);
+    link.ready(LOAD_A);
+    const reply = open('c1');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opens()).toBe(1);
+    expect(await reply).toMatchObject({ ok: true });
+  });
+
+  it('P-5: a reload makes an open wait for Peek of the new document, and a late ready of the old one does not count', async () => {
+    const { link, open, opens } = linked();
+    link.loaded(LOAD_A);
+    link.ready(LOAD_A);
+    link.leaving();
+    const reply = open('c1');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opens()).toBe(0);
+    link.committed();
+    link.ready(LOAD_A);
+    link.loaded(LOAD_B);
+    link.ready(LOAD_A);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opens()).toBe(0);
+    link.ready(LOAD_B);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opens()).toBe(1);
+    expect(await reply).toMatchObject({ ok: true });
+  });
+
+  it("P-5: the new document's load may come before the commit", async () => {
+    const { link, open, opens } = linked();
+    link.loaded(LOAD_A);
+    link.ready(LOAD_A);
+    link.leaving();
+    link.loaded(LOAD_B);
+    link.committed();
+    const reply = open('c1');
+    link.ready(LOAD_B);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opens()).toBe(1);
+    expect(await reply).toMatchObject({ ok: true });
+  });
+
+  it('P-5: a navigation of the dashboard that never commits leaves Peek listening', async () => {
+    const { link, open, opens } = linked();
+    link.loaded(LOAD_A);
+    link.ready(LOAD_A);
+    link.leaving();
+    link.stopped();
+    const reply = open('c1');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opens()).toBe(1);
+    expect(await reply).toMatchObject({ ok: true });
+  });
+
+  it('P-5: a new window waits for its own Peek', async () => {
+    const { link, open, opens } = linked();
+    link.loaded(LOAD_A);
+    link.ready(LOAD_A);
+    link.reset();
+    const reply = open('c1');
+    link.ready(LOAD_A);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opens()).toBe(0);
+    link.loaded(LOAD_B);
+    link.ready(LOAD_B);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opens()).toBe(1);
+    expect(await reply).toMatchObject({ ok: true });
+  });
+
+  it('P-5: an open that gave up while it waited is never sent later', async () => {
+    const { link, open, opens } = linked();
+    link.loaded(LOAD_A);
+    const reply = open('c1');
+    await vi.advanceTimersByTimeAsync(limits.ATTACH_WAIT_MS + 100);
+    expect(await reply).toMatchObject({ ok: false, code: 'failed', reason: 'the tab did not start' });
+    link.ready(LOAD_A);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opens()).toBe(0);
   });
 });
 

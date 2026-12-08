@@ -34,6 +34,7 @@ import {
 
 import { APP_NAME } from '../app-name.js';
 import { createDriver, debuggerCdp, type Driver } from './agent-tabs/driver.js';
+import { createPeekLink } from './agent-tabs/peek-link.js';
 import { type AgentTabs, type BoundTab, createAgentTabs, isUserAction } from './agent-tabs/tabs.js';
 import {
   createPreviewStore,
@@ -49,6 +50,8 @@ import {
   AGENT_TAB_ACTION_CHANNEL,
   AGENT_TAB_CHANNEL,
   AGENT_TAB_FOCUS_CHANNEL,
+  AGENT_TAB_LOAD_CHANNEL,
+  AGENT_TAB_READY_CHANNEL,
   agentPopup,
   applyAttachPlan,
   attachPlan,
@@ -574,11 +577,12 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
   let disposed = false;
   let external = false;
 
+  const peek = createPeekLink((message) => {
+    if (win !== null && !win.isDestroyed()) win.webContents.send(AGENT_TAB_CHANNEL, message);
+  });
   const agentTabs = createAgentTabs({
     window: () => (win === null || win.isDestroyed() ? 'none' : external ? 'external' : 'ok'),
-    send: (message) => {
-      if (win !== null && !win.isDestroyed()) win.webContents.send(AGENT_TAB_CHANNEL, message);
-    },
+    send: (message) => peek.send(message),
     emit: (event) => options.onAgentTabEvent?.(event),
     ticket: () => randomBytes(16).toString('hex'),
     clear: clearAgentSession,
@@ -628,9 +632,20 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
     if (win === null || win.isDestroyed() || event.sender !== win.webContents) return;
     if (isAgentTicket(ticket) && isFocusId(id) && typeof ok === 'boolean') agentTabs.focusAnswer(ticket, id, ok);
   };
+  // A load token has a ticket's shape: 32 lower-case hex.
+  const onAgentTabLoad = (event: IpcMainEvent, load: unknown): void => {
+    if (win === null || win.isDestroyed() || event.sender !== win.webContents) return;
+    if (isAgentTicket(load)) peek.loaded(load);
+  };
+  const onAgentTabReady = (event: IpcMainEvent, load: unknown): void => {
+    if (win === null || win.isDestroyed() || event.sender !== win.webContents) return;
+    if (isAgentTicket(load)) peek.ready(load);
+  };
   ipcMain.on(CONTROL_PANEL_READY_CHANNEL, onReady);
   ipcMain.on(AGENT_TAB_ACTION_CHANNEL, onAgentTabAction);
   ipcMain.on(AGENT_TAB_FOCUS_CHANNEL, onAgentTabFocus);
+  ipcMain.on(AGENT_TAB_LOAD_CHANNEL, onAgentTabLoad);
+  ipcMain.on(AGENT_TAB_READY_CHANNEL, onAgentTabReady);
   ipcMain.on(CONTROL_PANEL_PICK_FOLDER_CHANNEL, onPickFolder);
   ipcMain.on(CONTROL_PANEL_BROWSER_REQUEST_CHANNEL, onBrowserRequest);
   ipcMain.on(CONTROL_PANEL_PREVIEW_REQUEST_CHANNEL, onPreviewRequest);
@@ -741,6 +756,14 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
       menu.popup({ window: created });
     });
 
+    // Peek of each dashboard document says when it listens; an agent tab open waits for that (`peek-link.ts`).
+    peek.reset();
+    created.webContents.on('did-start-navigation', (details) => {
+      if (details.isMainFrame && !details.isSameDocument) peek.leaving();
+    });
+    created.webContents.on('did-navigate', () => peek.committed());
+    created.webContents.on('did-stop-loading', () => peek.stopped());
+
     created.once('ready-to-show', () => {
       reveal(created);
     });
@@ -813,6 +836,8 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
       ipcMain.removeListener(CONTROL_PANEL_READY_CHANNEL, onReady);
       ipcMain.removeListener(AGENT_TAB_ACTION_CHANNEL, onAgentTabAction);
       ipcMain.removeListener(AGENT_TAB_FOCUS_CHANNEL, onAgentTabFocus);
+      ipcMain.removeListener(AGENT_TAB_LOAD_CHANNEL, onAgentTabLoad);
+      ipcMain.removeListener(AGENT_TAB_READY_CHANNEL, onAgentTabReady);
       ipcMain.removeListener(CONTROL_PANEL_PICK_FOLDER_CHANNEL, onPickFolder);
       ipcMain.removeListener(CONTROL_PANEL_BROWSER_REQUEST_CHANNEL, onBrowserRequest);
       ipcMain.removeListener(CONTROL_PANEL_PREVIEW_REQUEST_CHANNEL, onPreviewRequest);

@@ -161,6 +161,9 @@ const AGENT_TAB_ACTION_CHANNEL = 'mlx:agent-tab-action';
 const AGENT_TAB_FOCUS_CHANNEL = 'mlx:agent-tab-focus';
 const AGENT_TAB_ACTION_MESSAGE = 'mlx:agent-tab-action';
 const AGENT_TAB_FOCUS_MESSAGE = 'mlx:agent-tab-focus';
+const AGENT_TAB_LOAD_CHANNEL = 'mlx:agent-tab-load';
+const AGENT_TAB_READY_CHANNEL = 'mlx:agent-tab-ready';
+const AGENT_TAB_READY_MESSAGE = 'mlx:agent-tab-ready';
 const AGENT_CONV_MAX_LENGTH = 128;
 const AGENT_TARGET_MAX_LENGTH = 200;
 const AGENT_NOTICE_URL_MAX_LENGTH = 2048;
@@ -266,6 +269,19 @@ function readAgentTabMessage(value: unknown): Record<string, unknown> | null {
   }
 }
 
+/**
+ * This document's name for MAIN, 32 lower-case hex, new for each document: MAIN sends an agent tab `open` only once
+ * Peek of the document it names says it listens, so an open during a reload waits for the new Peek.
+ */
+const AGENT_TAB_LOAD = (() => {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  let hex = '';
+  for (const byte of bytes) hex += byte.toString(16).padStart(2, '0');
+  return hex;
+})();
+ipcRenderer.send(AGENT_TAB_LOAD_CHANNEL, AGENT_TAB_LOAD);
+
 /** Ask MAIN for a port. Safe to call again: each request mints a fresh channel. */
 function requestPort(): void {
   ipcRenderer.send(CONTROL_PANEL_READY_CHANNEL);
@@ -342,6 +358,8 @@ window.addEventListener('message', (event: MessageEvent) => {
   if (type === PREVIEW_OPEN_MESSAGE && isPreviewId(message.previewId)) {
     ipcRenderer.send(CONTROL_PANEL_PREVIEW_OPEN_CHANNEL, message.previewId);
   }
+  // Peek listens for agent tab messages: only this document's name crosses.
+  if (type === AGENT_TAB_READY_MESSAGE) ipcRenderer.send(AGENT_TAB_READY_CHANNEL, AGENT_TAB_LOAD);
   // A ticket and one fixed word: MAIN looks up the tab and decides.
   if (type === AGENT_TAB_ACTION_MESSAGE && isAgentTicket(message.ticket) && isAgentUserAction(message.action)) {
     ipcRenderer.send(AGENT_TAB_ACTION_CHANNEL, message.ticket, message.action);

@@ -28,6 +28,7 @@ import {
   AGENT_TAB_ACTION_MESSAGE as UI_AGENT_TAB_ACTION_MESSAGE,
   AGENT_TAB_FOCUS_MESSAGE as UI_AGENT_TAB_FOCUS_MESSAGE,
   AGENT_TAB_MESSAGE as UI_AGENT_TAB_MESSAGE,
+  AGENT_TAB_READY_MESSAGE as UI_AGENT_TAB_READY_MESSAGE,
 } from '../../dashboard/ui/src/lib/web-view.js';
 import { createPreviewStore, PREVIEW_PARTITION, type Preview } from '../src/main/preview.js';
 import {
@@ -36,7 +37,10 @@ import {
   AGENT_TAB_CHANNEL,
   AGENT_TAB_FOCUS_CHANNEL,
   AGENT_TAB_FOCUS_MESSAGE,
+  AGENT_TAB_LOAD_CHANNEL,
   AGENT_TAB_MESSAGE,
+  AGENT_TAB_READY_CHANNEL,
+  AGENT_TAB_READY_MESSAGE,
   BROWSER_FALLBACK_NAME,
   BROWSER_MESSAGE,
   BROWSER_REQUEST_MESSAGE,
@@ -840,6 +844,17 @@ describe('the preload contract', () => {
     expect(UI_AGENT_TAB_FOCUS_MESSAGE).toBe(AGENT_TAB_FOCUS_MESSAGE);
   });
 
+  it('P-5: names each dashboard document to MAIN, and says so again with that name once Peek listens', () => {
+    expect(source).toContain(`const AGENT_TAB_LOAD_CHANNEL = '${AGENT_TAB_LOAD_CHANNEL}';`);
+    expect(source).toContain(`const AGENT_TAB_READY_CHANNEL = '${AGENT_TAB_READY_CHANNEL}';`);
+    expect(source).toContain(`const AGENT_TAB_READY_MESSAGE = '${AGENT_TAB_READY_MESSAGE}';`);
+    expect(source).toContain(`ipcRenderer.send(AGENT_TAB_LOAD_CHANNEL, AGENT_TAB_LOAD);`);
+    expect(source).toContain(
+      `if (type === AGENT_TAB_READY_MESSAGE) ipcRenderer.send(AGENT_TAB_READY_CHANNEL, AGENT_TAB_LOAD);`,
+    );
+    expect(UI_AGENT_TAB_READY_MESSAGE).toBe(AGENT_TAB_READY_MESSAGE);
+  });
+
   it('passes only the request id and a fixed purpose word of a folder request to MAIN', () => {
     expect(source).toContain(`ipcRenderer.send(CONTROL_PANEL_PICK_FOLDER_CHANNEL, message.requestId, message.purpose)`);
     expect(source).toContain(
@@ -854,7 +869,7 @@ describe('the preload contract', () => {
    * judges whether it is alive. The preload forwards exactly seven page requests,
    * and none carries that power.
    */
-  it('forwards only the port, folder, browser, two preview and two agent tab requests to MAIN', () => {
+  it('forwards only the port, folder, browser, two preview and four agent tab messages to MAIN', () => {
     const sends: string[] = [];
     let at = source.indexOf('ipcRenderer.send(');
     while (at >= 0) {
@@ -865,11 +880,13 @@ describe('the preload contract', () => {
       at = source.indexOf('ipcRenderer.send(', end);
     }
     expect(sends).toEqual([
+      'AGENT_TAB_LOAD_CHANNEL',
       'CONTROL_PANEL_READY_CHANNEL',
       'CONTROL_PANEL_PICK_FOLDER_CHANNEL',
       'CONTROL_PANEL_BROWSER_REQUEST_CHANNEL',
       'CONTROL_PANEL_PREVIEW_REQUEST_CHANNEL',
       'CONTROL_PANEL_PREVIEW_OPEN_CHANNEL',
+      'AGENT_TAB_READY_CHANNEL',
       'AGENT_TAB_ACTION_CHANNEL',
       'AGENT_TAB_FOCUS_CHANNEL',
     ]);
