@@ -95,6 +95,8 @@ async function startRig(
     loopbackPort?: number;
     now?: () => number;
     secretBox?: SecretBox;
+    /** Answers instead of the rig's one account, for example to send another token to another account. */
+    fetch?: (api: FakeCloudflare) => typeof fetch;
   } = {},
 ): Promise<Rig> {
   const dir = await tempDir();
@@ -124,7 +126,7 @@ async function startRig(
     clientId: opts.clientId === undefined ? 'portato-client' : opts.clientId,
     onChange: () => {},
     deviceKind: 'rtx-spark',
-    fetch: api.fetch,
+    fetch: opts.fetch?.(api) ?? api.fetch,
     apiBaseUrl: FAKE_API_BASE,
     now: opts.now ?? (() => NOW),
     env: {},
@@ -260,6 +262,41 @@ describe('Cloudflare relay setup', () => {
     second.cf.sync();
     await vi.waitFor(() => expect(second.cf.getState().status).toBe('needs-sign-in'));
     expect(second.cf.getState().setUp).toBe(true);
+  });
+
+  it("never moves the relay to another account: a sign-in that cannot see the relay's account changes nothing", async () => {
+    const bob = createFakeCloudflare({ id: 'acc4567', name: "Bob's account" });
+    const seed = seeded({ deployedVersion: 'older' });
+    const rig = await startRig({
+      seed,
+      fetch: (alice) => (input, init) =>
+        ((init?.headers as Record<string, string> | undefined)?.Authorization === 'Bearer bob-token'
+          ? bob
+          : alice
+        ).fetch(input, init),
+    });
+    rig.api.subdomain = 'alice';
+    rig.api.scripts.set(SCRIPT, true);
+    rig.api.failNext('GET /accounts?', 401, [10000]);
+    rig.cf.sync();
+    await vi.waitFor(() => expect(rig.cf.getState().status).toBe('needs-sign-in'));
+
+    const signInToAlice = "Sign in to the Cloudflare account that holds this relay (Alice's account).";
+    await expect(rig.cf.setUpWithToken('bob-token')).rejects.toThrow(signInToAlice);
+    expect(bob.calls.map((call) => `${call.method} ${call.path}`)).toEqual(['GET /accounts?per_page=50']);
+    expect(bob.uploads).toEqual([]);
+    expect(rig.api.uploads).toEqual([]);
+    expect(rig.store.getCloudflareConfig()).toEqual(seed.config);
+    expect(rig.store.getCloudflareSecrets()).toEqual(seed.secrets);
+    expect(rig.cf.getState()).toMatchObject({ status: 'needs-sign-in', setUp: true, error: signInToAlice });
+
+    await rig.cf.setUpWithToken('cf-api-token');
+    expect(rig.store.getCloudflareConfig()).toMatchObject({
+      accountId: FAKE_ACCOUNT.id,
+      deployedVersion: RELAY_VERSION,
+    });
+    expect(rig.api.uploads.map((upload) => upload.withMigration)).toEqual([false]);
+    await vi.waitFor(() => expect(rig.cf.getState()).toMatchObject({ status: 'ready', error: null }));
   });
 
   it('turns a relay that refuses this Mac into an error, but waits while a fresh deploy spreads', async () => {

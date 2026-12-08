@@ -167,7 +167,8 @@ export interface SavedRemoteHost {
  * - `ready`: the relay is connected.
  * - `reconnecting`: the relay is not reachable; trying again.
  * - `limit`: Cloudflare's free daily limit is used up until `limitResetsAt`.
- * - `needs-sign-in`: the relay needs an update and Cloudflare sign-in has expired.
+ * - `needs-sign-in`: the relay needs an update and Cloudflare sign-in has expired; `error` names the relay's account
+ *   when the last sign-in could not see it.
  * - `error`: setup failed or the relay refuses this Mac; `error` says why.
  */
 export type CloudflareStatus =

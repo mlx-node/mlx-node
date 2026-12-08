@@ -1753,6 +1753,14 @@ describe('Cloudflare row and address helpers', () => {
       label: 'Sign in',
       via: 'token',
     });
+    expect(row(cf({ status: 'needs-sign-in', setUp: true })).line.text).toBe(
+      'Sign in to Cloudflare again to update the relay.',
+    );
+    const account = 'Sign in to the Cloudflare account that holds this relay (Alice).';
+    expect(row(cf({ status: 'needs-sign-in', setUp: true, error: account })).line).toEqual({
+      text: account,
+      tone: 'warning',
+    });
     expect(row(cf({ status: 'error', setUp: true, error: 'Nope.' }))).toMatchObject({
       line: { text: 'Nope.', tone: 'error' },
       action: { kind: 'retry', label: 'Try again' },

@@ -101,8 +101,6 @@ Portato can reach the device that shares from anywhere through a small relay in 
 
 To pair a device that is already away, click **Copy address** on the device that shares, and send the address only in a private way: it holds the relay's access key. On the other device, click **Pair with an address**, paste it in **Address** and click **Send request**. On the device that shares, the pair request shows an address like **203.0.113.7 through Cloudflare**.
 
-To use an API token instead of the browser sign-in, click **Use an API token instead** under the row (**Set up** goes there on its own when browser sign-in is not available). Click **Create a token**. Cloudflare opens with the permissions filled in. Click **Continue to summary**, then **Create Token**. Paste the token in Portato and click **Set up**.
-
 Cloudflare carries only the TLS 1.3 connection that Portato already encrypts between the two devices. It sees the IP addresses of both devices, when they connect and how many bytes pass. Portato runs no server. If Cloudflare's free daily limit is used up, the row says when it resets (00:00 UTC). **Details**, then **Turn off**, deletes the relay from your Cloudflare account. Paired devices can still connect on your network.
 
 ### Two modes

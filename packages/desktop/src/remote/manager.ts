@@ -1738,11 +1738,13 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         ...(savedHost.kind === 'portato' ? { getRoute: () => routeFor(savedHost.hostId) } : {}),
         onStatus: (update) => {
           if (engineProxy !== proxy || disposed) return;
+          const recovered = update.status === 'connected' && activeStatus !== 'connected';
           activeStatus = update.status;
           activePqGroup = update.pqGroup;
           activeError = update.error;
           activeLocalProxyUrl = update.localUrl;
           emitState();
+          if (recovered) refreshSavedHostName(savedHost.hostId);
         },
       });
     } catch (err) {
@@ -2946,6 +2948,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       onReconnected: () => {
         if (disposed || controlBridge !== bridge || activeMode !== 'remote-control') return;
         opts.attachRemoteControlRenderer(createRemoteControlConnector(bridge));
+        refreshSavedHostName(savedHost.hostId);
       },
     });
 

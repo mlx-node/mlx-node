@@ -193,7 +193,8 @@ export function RemotePairDialog({ target, open, remote, refresh, onClose }: Rem
   // A Cloudflare address holds the relay's access key: only the relay's name ever shows.
   const askedRelay = asked?.host !== undefined && isCloudflareAddress(asked.host) ? relayHostName(asked.host) : null;
   const typedRelay = isCloudflareAddress(host);
-  const peerKind = saved?.deviceKind ?? peer?.deviceKind;
+  // Bonjour is unauthenticated: once paired, the kind comes only from the pinned pair reply.
+  const peerKind = saved !== undefined ? saved.deviceKind : peer?.deviceKind;
   const other = `the other ${deviceKindNoun(peerKind)}`;
   const name = saved?.name ?? out?.hostName ?? peer?.name ?? askedRelay ?? asked?.host ?? other;
   const address =
@@ -460,7 +461,7 @@ export function RemotePairDialog({ target, open, remote, refresh, onClose }: Rem
 
   let title = `Pair with ${name}`;
   let description: string | undefined =
-    address === null ? undefined : peer !== null ? `${address} · ${deviceKindLabel(peer.deviceKind)}` : address;
+    address === null ? undefined : peer !== null ? `${address} · ${deviceKindLabel(peerKind)}` : address;
   let body: ReactElement;
 
   switch (stage) {

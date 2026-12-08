@@ -83,7 +83,7 @@ interface UploadMetadata {
   migrations?: unknown;
 }
 
-export function createFakeCloudflare(): FakeCloudflare {
+export function createFakeCloudflare(owned: { id: string; name: string } = FAKE_ACCOUNT): FakeCloudflare {
   const failures: Array<{ prefix: string; status: number; codes: number[] }> = [];
   const tokenErrors: string[] = [];
   const holds: Array<{ prefix: string; arrive: () => void; released: Promise<void> }> = [];
@@ -140,8 +140,8 @@ export function createFakeCloudflare(): FakeCloudflare {
       if (url === CLOUDFLARE_REVOKE_ENDPOINT) return new NodeResponse('', { status: 200 });
       if (!url.startsWith(FAKE_API_BASE)) return new NodeResponse('not here', { status: 404 });
 
-      const account = `/accounts/${FAKE_ACCOUNT.id}`;
-      if (method === 'GET' && path.startsWith('/accounts?')) return envelope([FAKE_ACCOUNT]);
+      const account = `/accounts/${owned.id}`;
+      if (method === 'GET' && path.startsWith('/accounts?')) return envelope([owned]);
       if (path === `${account}/workers/subdomain`) {
         if (method === 'GET') {
           return fake.subdomain === null ? failure(404, [10007]) : envelope({ subdomain: fake.subdomain });

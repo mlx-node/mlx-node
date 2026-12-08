@@ -575,7 +575,7 @@ export function cloudflareRowView(state: CloudflareState, self: DeviceKind): Clo
         null,
       );
     case 'needs-sign-in':
-      return view('Sign in to Cloudflare again to update the relay.', 'warning', {
+      return view(state.error ?? 'Sign in to Cloudflare again to update the relay.', 'warning', {
         kind: 'sign-in',
         label: 'Sign in',
         via,

@@ -4561,6 +4561,85 @@ describe('RemoteManager: through Cloudflare', () => {
     expect(api.uploads).toHaveLength(1);
   });
 
+  /** Pairs on the LAN, connects, then the host turns Cloudflare on and drops off the LAN once. */
+  async function pairThenHostTurnsOnCloudflare(
+    mode: 'remote-control' | 'remote-engine',
+    air: Partial<RemoteManagerOptions>,
+  ): Promise<{ air: TestPeerHarness; hostId: string; relayUrl: string }> {
+    const api = createFakeCloudflare();
+    const relay = await startFakeRelay({ hostKey: newRelayKey(), accessKey: newRelayKey() });
+    cleanups.push(() => relay.close());
+    api.onUpload = (upload) => relay.setKeyHashes(upload);
+    const viaRelay: RelaySocketConnector = (o) =>
+      connectRelaySocket({ ...o, url: relay.url, allowInsecure: true, wsOptions: NO_KEEPALIVE });
+    const probe = http.createServer();
+    const port = await new Promise<number>((resolve, reject) => {
+      probe.once('error', reject);
+      probe.listen(0, '127.0.0.1', () => {
+        const p = (probe.address() as AddressInfo).port;
+        probe.close(() => resolve(p));
+      });
+    });
+    const sidecar = await createMockSidecar();
+    const bus = createMockMdnsBus();
+    const studio = await createPeerHarness('Mac Studio', bus, {
+      gatewayPortOverride: undefined,
+      getInferenceTarget: () => ({ url: sidecar.url, authToken: sidecar.authToken }),
+      cloudflare: { fetch: api.fetch, apiBaseUrl: FAKE_API_BASE, env: {} },
+      relayConnectSocket: viaRelay,
+    });
+    const client = await createPeerHarness('MacBook Air', bus, {
+      cloudflare: { env: {} },
+      relayConnectSocket: viaRelay,
+      ...air,
+    });
+    const on = { action: 'update-host', payload: { mode: 'control', port, advertiseMdns: false } } as const;
+    expect((await studio.manager.handleAction(on)).ok).toBe(true);
+    const hostId = studio.manager.getState().host.hostId;
+    await pairWithCode(studio, client, 'control');
+    expect((await client.manager.handleAction({ action: 'connect', payload: { mode, hostId } })).ok).toBe(true);
+    await settlePings();
+    expect(client.manager.getState().savedHosts[0]?.relay).toBeUndefined();
+
+    expect((await studio.manager.handleAction({ action: 'cloudflare-set-up-token', token: 'cf-api-token' })).ok).toBe(
+      true,
+    );
+    await waitFor(() => studio.manager.getState().cloudflare.status === 'ready', 5_000, 'the relay to connect');
+    const hostName = studio.manager.getState().cloudflare.hostName!;
+    const sent = pings.calls.length;
+
+    if (mode === 'remote-control') vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    expect((await studio.manager.handleAction({ action: 'update-host', payload: { mode: 'off' } })).ok).toBe(true);
+    await waitFor(() => client.manager.getState().active.status === 'reconnecting', 3_000, 'the client to lose it');
+    expect((await studio.manager.handleAction(on)).ok).toBe(true);
+    expect(pings.calls).toHaveLength(sent);
+    return { air: client, hostId, relayUrl: `https://${hostName}` };
+  }
+
+  it('learns a relay the host set up after pairing from the ping after Remote Control reconnects on its own', async () => {
+    const { air, hostId, relayUrl } = await pairThenHostTurnsOnCloudflare('remote-control', {
+      reconnectBaseMs: 30,
+      reconnectMaxMs: 60,
+    });
+    await vi.advanceTimersByTimeAsync(60);
+    await waitFor(() => air.manager.getState().active.status === 'connected', 3_000, 'the automatic reconnect');
+    await waitFor(
+      () => air.manager.getState().savedHosts.find((saved) => saved.hostId === hostId)?.relay?.url === relayUrl,
+      3_000,
+      'the saved host to hold the relay',
+    );
+  });
+
+  it('learns a relay the host set up after pairing from the ping after Remote Engine recovers on its own', async () => {
+    const { air, hostId, relayUrl } = await pairThenHostTurnsOnCloudflare('remote-engine', { healthIntervalMs: 40 });
+    await waitFor(() => air.manager.getState().active.status === 'connected', 3_000, 'the health poll to recover');
+    await waitFor(
+      () => air.manager.getState().savedHosts.find((saved) => saved.hostId === hostId)?.relay?.url === relayUrl,
+      3_000,
+      'the saved host to hold the relay',
+    );
+  });
+
   it('sets up the relay, pairs with a Cloudflare address, and runs both modes through it', async () => {
     const api = createFakeCloudflare();
     const relay = await startFakeRelay({ hostKey: newRelayKey(), accessKey: newRelayKey() });

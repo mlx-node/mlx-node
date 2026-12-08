@@ -80,6 +80,9 @@ export function relayKeyRefusedText(kind: DeviceKind): string {
 }
 export const DELETE_FAILED_TEXT = 'Portato could not delete the relay from Cloudflare. Try again.';
 export const SIGN_IN_TO_TURN_OFF_TEXT = 'Sign in to Cloudflare again, then turn off.';
+function relayAccountText(config: CloudflareRelayConfig): string {
+  return `Sign in to the Cloudflare account that holds this relay (${config.accountName || config.accountId}).`;
+}
 export const KEYCHAIN_TEXT = CLOUDFLARE_KEYCHAIN_TEXT;
 
 export function relayScriptName(hostId: string): string {
@@ -100,6 +103,7 @@ function errorText(err: unknown): string {
 }
 
 class Cancelled extends Error {}
+class OtherAccount extends Error {}
 
 type Phase = 'idle' | 'browser' | 'deploying' | 'connecting';
 
@@ -219,6 +223,8 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
   let phase: Phase = 'idle';
   let lastError: string | null = null;
   let needsSignIn = false;
+  /** Why a sign-in is needed, when it is not just an expired one. */
+  let signInText: string | null = null;
   let connector: RelayHostConnector | null = null;
   let connectorKey = '';
   let connectorStatus: RelayHostStatus = 'stopped';
@@ -332,8 +338,11 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
     const previousSecrets = opts.store.getCloudflareSecrets();
     const accounts = await listCloudflareAccounts(api);
     check();
-    const account = accounts.find((a) => a.id === previous?.accountId) ?? accounts[0];
-    if (account === undefined) throw new Error(NO_ACCOUNT_TEXT);
+    // Deploying anywhere else would leave the relay paired devices know running in an account nothing records.
+    const account = previous === null ? accounts[0] : accounts.find((a) => a.id === previous.accountId);
+    if (account === undefined) {
+      throw previous === null ? new Error(NO_ACCOUNT_TEXT) : new OtherAccount(relayAccountText(previous));
+    }
 
     let subdomain = await getWorkersSubdomain(api, account.id);
     check();
@@ -415,6 +424,7 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
     await opts.store.setCloudflare(config, secrets);
     check();
     needsSignIn = false;
+    signInText = null;
     markFresh();
     phase = 'connecting';
     stopConnector();
@@ -445,10 +455,12 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
           if (!(err instanceof Cancelled)) {
             lastError = errorText(err);
             if (
+              err instanceof OtherAccount ||
               (err instanceof CloudflareApiError && err.kind === 'auth') ||
               (err instanceof CloudflareOAuthError && err.kind === 'invalid-grant')
             ) {
               needsSignIn = opts.store.getCloudflareConfig() !== null;
+              signInText = err instanceof OtherAccount ? err.message : null;
             }
           }
           changed();
@@ -606,7 +618,7 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
         auth: config?.auth ?? null,
         oauthAvailable: opts.clientId !== null,
         limitResetsAt: current === 'limit' ? limitResetsAt : null,
-        error: current === 'error' ? error : null,
+        error: current === 'error' ? error : current === 'needs-sign-in' ? signInText : null,
         tokenTemplateUrl: cloudflareTokenTemplateUrl(),
       };
     },
@@ -696,6 +708,7 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
         await opts.store.setCloudflare(null, null);
         lastError = null;
         needsSignIn = false;
+        signInText = null;
         limitResetsAt = null;
         redeployTried = '';
         changed();
