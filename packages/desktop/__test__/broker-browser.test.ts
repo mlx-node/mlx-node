@@ -2,12 +2,14 @@
  * Agent tab calls through MAIN's Control Panel broker: a call runs only for the live child and its reply goes only
  * to that child; a child's exit aborts its ops and leaves every tab idle but kept; tab events reach the live child.
  * The last block runs the whole hop: the Control Panel's calls, the broker and MAIN's real tab manager, and for Stop
- * also the host's own service and its socket.
+ * also the host's own service and its socket, and the `mlx_browser` stdio server the agent starts.
  */
 
+import { spawn } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
@@ -644,6 +646,133 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
     } finally {
       second.stop();
       await two.service.close();
+    }
+  });
+
+  const BOOTSTRAP = fileURLToPath(new URL('../../dashboard/src/chat/browser/server-ts-bootstrap.ts', import.meta.url));
+
+  /** The `mlx_browser` the agent starts for one key: `call` writes a `tools/call` frame, `answer` waits for its reply. */
+  function mlxBrowser(endpoint: string, key: string) {
+    const child = spawn(process.execPath, [BOOTSTRAP], {
+      env: {
+        PATH: process.env.PATH ?? '/usr/bin:/bin',
+        NODE_NO_WARNINGS: '1',
+        MLX_BROWSER_ENDPOINT: endpoint,
+        MLX_BROWSER_KEY: key,
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    child.stdout.setEncoding('utf8').on('data', (d: string) => (stdout += d));
+    const exited = new Promise<void>((resolve) => child.on('close', () => resolve()));
+    const replyOf = (id: number) =>
+      stdout
+        .split('\n')
+        .filter((line) => line !== '')
+        .map((line) => JSON.parse(line) as { id: unknown; result?: { content: Array<{ text: string }> } })
+        .find((reply) => reply.id === id);
+    let ids = 0;
+    return {
+      call(name: string, args: Record<string, unknown>): number {
+        ids += 1;
+        const frame = { jsonrpc: '2.0', id: ids, method: 'tools/call', params: { name, arguments: args } };
+        child.stdin.write(`${JSON.stringify(frame)}\n`);
+        return ids;
+      },
+      /** The reply's error code, or its kind when it is no error. */
+      async answer(id: number): Promise<string | null> {
+        await vi.waitFor(() => expect(replyOf(id)).toBeDefined(), { timeout: 5_000 });
+        const parsed = parseBrowserResultText(replyOf(id)!.result!.content[0]!.text);
+        return parsed === null ? null : parsed.kind === 'error' ? parsed.code : parsed.kind;
+      },
+      async end(): Promise<void> {
+        child.stdin.end();
+        await exited;
+      },
+      kill: () => child.kill(),
+    };
+  }
+
+  it('Stop with a call held in Take over, a second owner queued in mlx_browser and a third on its way to MAIN: none runs, the tab shows stopped, a new call browses', async () => {
+    const ran: string[] = [];
+    const w = world(async (op, control) => {
+      ran.push(op.kind);
+      return control.gate() === null ? ok() : fail('stopped');
+    });
+    const p = w.panel();
+    const service = new BrowserService({
+      dir: join(mkdtempSync(join(tmpdir(), 'mlxbw-')), 'browser'),
+      control: p.browser.control,
+    });
+    const asked = new Map<string, number>();
+    const holds: string[] = [];
+    service.attach({
+      session: (key) => {
+        asked.set(key, (asked.get(key) ?? 0) + 1);
+        return { conv: 'c1', images: false };
+      },
+      allowsOpen: () => true,
+      ledgerAdd: () => undefined,
+      holdCap: (_key, owner, on) => holds.push(`${owner} ${on ? 'held' : 'free'}`),
+    });
+    await service.fresh();
+    // One key runs one call at a time, so the third owner asks with a second key of the same conversation.
+    const one = service.issueKey('work')!;
+    const two = service.issueKey('work')!;
+    const allow = (key: string, owner: string, call: BrowserCall): void => {
+      service.grant(key, { tool: call.tool, sig: callSignature(call), origin: 'https://example.com', owner });
+    };
+    const snap: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
+    const a = mlxBrowser(service.endpoint, one);
+    const b = mlxBrowser(service.endpoint, two);
+    try {
+      allow(one, 't1', { tool: 'browser_open', url: 'https://example.com/' });
+      expect(await a.answer(a.call('browser_open', { url: 'https://example.com/' }))).toBe('page');
+      const ticket = w.sent.find((m) => m.type === 'open')!.ticket;
+      const lastState = () => w.sent.filter((m) => m.type === 'state' && m.ticket === ticket).at(-1);
+      w.tabs.userAction(ticket, 'take-over');
+      await vi.waitFor(() => expect(p.heard).toContainEqual({ conv: 'c1', kind: 'state', state: 'user', gen: 0 }));
+
+      allow(one, 't1', { tool: 'browser_click', ref: 'e5' });
+      const held = a.call('browser_click', { ref: 'e5' });
+      await vi.waitFor(() => expect(holds).toEqual(['t1 held']), { timeout: 5_000 });
+      allow(one, 'run:r1', snap);
+      const booked = asked.get(one)!;
+      const queued = a.call('browser_snapshot', {});
+      await vi.waitFor(() => expect(asked.get(one)).toBe(booked + 1), { timeout: 5_000 });
+      allow(two, 't3', snap);
+      p.hold();
+      const transit = b.call('browser_snapshot', {});
+      await vi.waitFor(() => expect(p.transit).toHaveLength(1), { timeout: 5_000 });
+
+      w.tabs.userAction(ticket, 'stop');
+      await vi.waitFor(() => expect(p.heard).toContainEqual({ conv: 'c1', kind: 'stop', gen: 1 }));
+      await p.deliver();
+      expect(await a.answer(held)).toBe('stopped');
+      expect(await a.answer(queued)).toBe('stopped');
+      expect(await b.answer(transit)).toBe('stopped');
+      expect(holds).toEqual(['t1 held', 't1 free']);
+      expect(ran).toEqual(['open']);
+      expect(lastState()).toMatchObject({ state: 'stopped' });
+      expect(p.heard.filter((e) => e.kind === 'state').at(-1)).toMatchObject({ state: 'stopped', gen: 1 });
+
+      allow(one, 't4', snap);
+      expect(await a.answer(a.call('browser_snapshot', {}))).toBe('page');
+      expect(ran).toEqual(['open', 'snapshot']);
+      expect(lastState()).toMatchObject({ state: 'driving' });
+      expect(w.reached.map((r) => [r.owner, r.op.kind, r.gen])).toEqual([
+        ['t1', 'open', 0],
+        ['t1', 'click', 0],
+        ['t3', 'snapshot', 0],
+        ['t4', 'snapshot', 1],
+      ]);
+      await a.end();
+      await b.end();
+    } finally {
+      a.kill();
+      b.kill();
+      p.stop();
+      await service.close();
     }
   });
 });
