@@ -556,15 +556,16 @@ export function createDriver(deps: DriverDeps): Driver {
     for (const resolve of list) resolve();
   }
 
-  /** True once `wake` comes, false after `ms`, or a second after Stop or a Take over crosses the op. */
+  /** True once `wake` comes, false after `ms`, or a second at most once Stop or a Take over crossed the op. */
   function waitFor(wake: 'navigation' | 'load' | Promise<unknown>, ms: number, control: OpControl): Promise<boolean> {
     return new Promise((resolve) => {
-      if (ms <= 0) {
+      const length = control.hurried() ? Math.min(ms, HURRIED_SETTLE_MS) : ms;
+      if (length <= 0) {
         resolve(false);
         return;
       }
       let done = false;
-      let until = Date.now() + ms;
+      let until = Date.now() + length;
       let timer: ReturnType<typeof setTimeout> | undefined;
       const finish = (value: boolean): void => {
         if (done) return;
@@ -579,7 +580,7 @@ export function createDriver(deps: DriverDeps): Driver {
         clearTimeout(timer);
         timer = setTimeout(() => finish(false), HURRIED_SETTLE_MS);
       };
-      timer = setTimeout(() => finish(false), ms);
+      timer = setTimeout(() => finish(false), length);
       hurries.add(cut);
       if (wake === 'navigation') navigationWaiters.push(() => finish(true));
       else if (wake === 'load') loadWaiters.push(() => finish(true));
@@ -630,12 +631,14 @@ export function createDriver(deps: DriverDeps): Driver {
     return control.deadline - Date.now();
   }
 
-  async function quiet(cap: number): Promise<void> {
+  /** The page's quiet, waited for like a load: Stop or a Take over ends the wait, and the page's late answer is unheard. */
+  async function quiet(cap: number, control: OpControl): Promise<void> {
     const bounded = Math.max(0, Math.min(QUIET_CAP_MS, cap));
     if (bounded <= 0) return;
-    await call(`__mlx.quiet(${QUIET_MS}, ${bounded})`, { awaitPromise: true, ms: bounded + 1_000 }).catch(
+    const quieted = call(`__mlx.quiet(${QUIET_MS}, ${bounded})`, { awaitPromise: true, ms: bounded + 1_000 }).catch(
       () => undefined,
     );
+    await waitFor(quieted, left(control), control);
   }
 
   /** 300 ms to see a navigation start; a navigation waits for its load, the same page for quiet. */
@@ -649,7 +652,7 @@ export function createDriver(deps: DriverDeps): Driver {
       }
       return;
     }
-    await quiet(Math.min(QUIET_CAP_MS, end()));
+    await quiet(Math.min(QUIET_CAP_MS, end()), control);
   }
 
   async function walk(control: OpControl): Promise<Walk> {
@@ -895,7 +898,7 @@ export function createDriver(deps: DriverDeps): Driver {
     if ('why' in done) {
       return done.why === 'page-changed' ? failWithList(done.why, null, from, control) : fail(done.why, null, from);
     }
-    await quiet(Math.min(QUIET_CAP_MS, left(control) - 500));
+    await quiet(Math.min(QUIET_CAP_MS, left(control) - 500), control);
     return after(from, control);
   }
 

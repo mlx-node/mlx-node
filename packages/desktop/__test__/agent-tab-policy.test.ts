@@ -2757,61 +2757,62 @@ describe('P-2: the deadline of an op whose input went keeps that it may have gon
   });
 });
 
-describe('P-3: Take over or Stop cuts a load wait already in progress to a second', () => {
-  const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com' };
-  const next: AgentTabOp = { kind: 'open', url: 'https://example.com/next' };
+const CLICK: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com' };
 
-  /** The tab manager over a real driver whose page never ends a load after the first. */
-  async function slowTab() {
-    vi.useFakeTimers();
-    const h = harness();
-    h.setAutoAttach(false);
-    const held = heldCdp();
-    let loads = 0;
-    const driver = createDriver({
-      cdp: held.cdp,
-      page: fakePage({
-        loading: () => loads > 1,
-        load: () => {
-          loads += 1;
-          return loads === 1 ? Promise.resolve() : new Promise<void>(() => undefined);
-        },
-      }),
-      mode: () => 'chat',
-      dark: () => false,
+/** The tab manager over a real driver whose page never ends a load after the first. */
+async function slowTab() {
+  vi.useFakeTimers();
+  const h = harness();
+  h.setAutoAttach(false);
+  const held = heldCdp();
+  let loads = 0;
+  const driver = createDriver({
+    cdp: held.cdp,
+    page: fakePage({
+      loading: () => loads > 1,
+      load: () => {
+        loads += 1;
+        return loads === 1 ? Promise.resolve() : new Promise<void>(() => undefined);
+      },
+    }),
+    mode: () => 'chat',
+    dark: () => false,
+  });
+  const opening = h.call('t1', open);
+  await vi.advanceTimersByTimeAsync(0);
+  const ticket = h.ticketOf()!;
+  h.tabs.takeTicket(ticket);
+  h.tabs.attach(
+    (p) => p === agentPartition('c1'),
+    () => driver,
+  );
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(await opening).toMatchObject({ ok: true });
+  let reply: AgentTabReply | null = null;
+  const start = (op: AgentTabOp): void => {
+    void h.call('t1', op).then((value) => {
+      reply = value;
     });
-    const opening = h.call('t1', open);
-    await vi.advanceTimersByTimeAsync(0);
-    const ticket = h.ticketOf()!;
-    h.tabs.takeTicket(ticket);
-    h.tabs.attach(
-      (p) => p === agentPartition('c1'),
-      () => driver,
-    );
-    await vi.advanceTimersByTimeAsync(1_000);
-    expect(await opening).toMatchObject({ ok: true });
-    let reply: AgentTabReply | null = null;
-    const start = (op: AgentTabOp): void => {
-      void h.call('t1', op).then((value) => {
-        reply = value;
-      });
-    };
-    return { h, ticket, held, driver, start, reply: () => reply };
-  }
+  };
+  return { h, ticket, held, driver, start, reply: () => reply };
+}
 
-  /** A click whose press starts a navigation that never loads; the click is in its load wait. */
-  async function clickInLoadWait() {
-    const tab = await slowTab();
-    tab.start(click);
-    for (let i = 0; i < 100 && !tab.held.was('Input.dispatchMouseEvent', 'mousePressed'); i += 1) {
-      await vi.advanceTimersByTimeAsync(10);
-    }
-    expect(tab.held.was('Input.dispatchMouseEvent', 'mousePressed')).toBe(true);
-    tab.driver.navigationStarted();
-    await vi.advanceTimersByTimeAsync(500);
-    expect(tab.reply()).toBeNull();
-    return tab;
+/** A click whose press starts a navigation that never loads; the click is in its load wait. */
+async function clickInLoadWait() {
+  const tab = await slowTab();
+  tab.start(CLICK);
+  for (let i = 0; i < 100 && !tab.held.was('Input.dispatchMouseEvent', 'mousePressed'); i += 1) {
+    await vi.advanceTimersByTimeAsync(10);
   }
+  expect(tab.held.was('Input.dispatchMouseEvent', 'mousePressed')).toBe(true);
+  tab.driver.navigationStarted();
+  await vi.advanceTimersByTimeAsync(500);
+  expect(tab.reply()).toBeNull();
+  return tab;
+}
+
+describe('P-3: Take over or Stop cuts a load wait already in progress to a second', () => {
+  const next: AgentTabOp = { kind: 'open', url: 'https://example.com/next' };
 
   for (const [name, act, code] of [
     [
@@ -2839,7 +2840,7 @@ describe('P-3: Take over or Stop cuts a load wait already in progress to a secon
 
   it('P-3: a click whose Take over and Hand back came before its load wait answers sent-taken-over in a second', async () => {
     const tab = await slowTab();
-    tab.start(click);
+    tab.start(CLICK);
     for (let i = 0; i < 100 && !tab.held.was('Input.dispatchMouseEvent', 'mousePressed'); i += 1) {
       await vi.advanceTimersByTimeAsync(10);
     }
@@ -2864,6 +2865,68 @@ describe('P-3: Take over or Stop cuts a load wait already in progress to a secon
     const tab = await clickInLoadWait();
     tab.h.tabs.userAction(tab.ticket, 'hand-back');
     await vi.advanceTimersByTimeAsync(5_000);
+    expect(tab.reply()).toBeNull();
+  });
+});
+
+describe('S3-2: Take over or Stop cuts a same-page quiet wait already in progress to a second', () => {
+  const scroll: AgentTabOp = { kind: 'scroll', direction: 'down' };
+  const evaluates =
+    (start: string) =>
+    (method: string, params: Record<string, unknown>): boolean =>
+      method === 'Runtime.evaluate' && String(params.expression).startsWith(start);
+  const isQuiet = evaluates('__mlx.quiet(');
+
+  /** The page never goes quiet; the op waits for it once its input went. */
+  async function inQuietWait(op: AgentTabOp) {
+    const tab = await slowTab();
+    tab.held.hold(isQuiet);
+    tab.start(op);
+    const waiting = (): boolean => tab.held.sent.some((s) => isQuiet(s.method, s.params));
+    for (let i = 0; i < 100 && !waiting(); i += 1) await vi.advanceTimersByTimeAsync(10);
+    expect(waiting()).toBe(true);
+    expect(tab.reply()).toBeNull();
+    return tab;
+  }
+
+  for (const [name, op] of [
+    ['click', CLICK],
+    ['scroll', scroll],
+  ] as const) {
+    it(`S3-2: a ${name} in its quiet wait answers sent-taken-over about a second after Take over`, async () => {
+      const tab = await inQuietWait(op);
+      tab.h.tabs.userAction(tab.ticket, 'take-over');
+      await vi.advanceTimersByTimeAsync(limits.HURRIED_SETTLE_MS + 100);
+      expect(tab.reply()).toMatchObject({ ok: false, code: 'sent-taken-over' });
+    });
+  }
+
+  it('S3-2: a click in its quiet wait answers sent-stopped about a second after Stop', async () => {
+    const tab = await inQuietWait(CLICK);
+    tab.h.tabs.userAction(tab.ticket, 'stop');
+    await vi.advanceTimersByTimeAsync(limits.HURRIED_SETTLE_MS + 100);
+    expect(tab.reply()).toMatchObject({ ok: false, code: 'sent-stopped' });
+  });
+
+  it('S3-2: a scroll whose Take over came while its scroll went waits a second at most for quiet', async () => {
+    const tab = await slowTab();
+    const isScroll = evaluates('__mlx.scroll(');
+    const release = tab.held.hold(isScroll);
+    tab.held.hold(isQuiet);
+    tab.start(scroll);
+    for (let i = 0; i < 100 && !tab.held.sent.some((s) => isScroll(s.method, s.params)); i += 1) {
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    tab.h.tabs.userAction(tab.ticket, 'take-over');
+    release();
+    await vi.advanceTimersByTimeAsync(limits.HURRIED_SETTLE_MS + 100);
+    expect(tab.held.sent.some((s) => isQuiet(s.method, s.params))).toBe(true);
+    expect(tab.reply()).toMatchObject({ ok: false, code: 'sent-taken-over' });
+  });
+
+  it('S3-2: a quiet wait no Take over or Stop crossed keeps its length', async () => {
+    const tab = await inQuietWait(CLICK);
+    await vi.advanceTimersByTimeAsync(limits.HURRIED_SETTLE_MS + 1_000);
     expect(tab.reply()).toBeNull();
   });
 });
