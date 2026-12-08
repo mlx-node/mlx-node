@@ -158,7 +158,7 @@ export function readBrowserReplyMessage(value: unknown): { id: string; reply: un
 
 function readEvent(value: unknown): AgentTabEvent | null {
   const kind = fieldOf(value, 'kind');
-  if (kind === 'closed') {
+  if (kind === 'closed' || kind === 'stop') {
     const e = exact(value, ['conv', 'kind']);
     return e !== null && isText(e.conv, 1, NAME_MAX_CHARS) ? { conv: e.conv, kind } : null;
   }

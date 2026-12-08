@@ -972,6 +972,7 @@ describe('agent tabs', () => {
     expect(h.events.map((e) => (e.kind === 'state' ? e.state : e.kind))).toEqual([
       'driving',
       'stopped',
+      'stop',
       'driving',
       'idle',
     ]);
@@ -989,6 +990,21 @@ describe('agent tabs', () => {
     await h.call('C', { kind: 'release' });
     expect(bound.driving()).toBe(false);
     expect(h.events.at(-1)).toEqual({ conv: 'c1', kind: 'state', state: 'stopped' });
+  });
+
+  it('tells the Control Panel of a Stop, and of no Stop when the last active owner ends before the stopped ones', async () => {
+    const h = harness();
+    await h.call('A', open);
+    const bound = h.bound.at(-1)!;
+    h.tabs.userAction(bound.ticket, 'stop');
+    expect(h.events.slice(-2)).toEqual([
+      { conv: 'c1', kind: 'state', state: 'stopped' },
+      { conv: 'c1', kind: 'stop' },
+    ]);
+    await h.call('C', snapshot);
+    const before = h.events.length;
+    await h.call('C', { kind: 'release' });
+    expect(h.events.slice(before)).toEqual([{ conv: 'c1', kind: 'state', state: 'stopped' }]);
   });
 
   it('holds calls while the user has the tab, a new owner included', async () => {

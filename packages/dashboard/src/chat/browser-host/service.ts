@@ -408,15 +408,16 @@ export class BrowserService implements BrowserSource {
       this.tabs.delete(event.conv);
       return;
     }
+    if (event.kind === 'stop') {
+      this.endHolds(event.conv, 'stopped');
+      this.stopOwnersOf(event.conv);
+      return;
+    }
     if (tab !== undefined) {
       tab.state = event.state;
       tab.stateSeq += 1;
     }
     if (event.state === 'driving' || event.state === 'idle') this.endHolds(event.conv, 'resend');
-    else if (event.state === 'stopped') {
-      this.endHolds(event.conv, 'stopped');
-      this.stopOwnersOf(event.conv);
-    }
   }
 
   /**

@@ -154,7 +154,11 @@ export type AgentTabReply =
 
 export type AgentTabState = 'driving' | 'user' | 'stopped' | 'idle';
 
-export type AgentTabEvent = { conv: string; kind: 'state'; state: AgentTabState } | { conv: string; kind: 'closed' };
+/** `stop`: the user pressed Stop in the agent bar; a `stopped` state alone can also come from an owner's end. */
+export type AgentTabEvent =
+  | { conv: string; kind: 'state'; state: AgentTabState }
+  | { conv: string; kind: 'stop' }
+  | { conv: string; kind: 'closed' };
 
 /** MAIN's agent tabs as the dashboard runtime sees them; only the desktop app has them. */
 export type BrowserControl = {

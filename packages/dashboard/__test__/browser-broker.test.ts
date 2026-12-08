@@ -304,10 +304,30 @@ describe('browser broker: keys and grants', () => {
     s.allow(CLICK, 't2');
     s.allow(SNAP, 't3');
     s.control.emit({ conv: 'c1', kind: 'state', state: 'stopped' });
+    s.control.emit({ conv: 'c1', kind: 'stop' });
     const ran = s.control.ops().length;
     expect(code(await s.ask(CLICK))).toBe('stopped');
     expect(s.control.ops().length).toBe(ran);
     // t3 never used the tab, so Stop did not cover it.
+    expect(code(await s.ask(SNAP))).toBe('page');
+  });
+
+  it('a stopped tab that is no Stop (the last active owner ended) keeps the grants of an owner still waiting', async () => {
+    const s = await setup();
+    let answer!: (reply: AgentTabReply) => void;
+    s.control.answer = () =>
+      new Promise((resolve) => {
+        answer = resolve;
+      });
+    s.allow(SNAP, 't2');
+    s.allow(SNAP, 't2');
+    const first = s.ask(SNAP);
+    await until(() => s.control.ops().length === 1);
+    // MAIN: the last active owner ended, only stopped owners are left; t2's call still waits for the tab's turn.
+    s.control.emit({ conv: 'c1', kind: 'state', state: 'stopped' });
+    answer(PAGE);
+    expect(code(await first)).toBe('page');
+    s.control.answer = () => PAGE;
     expect(code(await s.ask(SNAP))).toBe('page');
   });
 
@@ -525,7 +545,7 @@ describe('browser broker: queue and take over', () => {
     const s = await setup();
     s.control.answer = () => USER_CONTROL;
     const ends: Array<(s: Setup) => void> = [
-      (x) => x.control.emit({ conv: 'c1', kind: 'state', state: 'stopped' }),
+      (x) => x.control.emit({ conv: 'c1', kind: 'stop' }),
       (x) => x.control.emit({ conv: 'c1', kind: 'closed' }),
       (x) => x.service.ownerEnded(x.key, 't1'),
       (x) => x.service.closeTab('c1'),

@@ -778,6 +778,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       switch (action) {
         case 'stop':
           setState(tab, stopAll);
+          host.emit({ conv: tab.conv, kind: 'stop' });
           return;
         case 'take-over':
           setState(tab, takeOver);

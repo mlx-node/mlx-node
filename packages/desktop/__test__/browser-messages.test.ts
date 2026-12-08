@@ -243,12 +243,13 @@ describe('the abort, reply and event envelopes', () => {
     expect(readBrowserReplyMessage({ type: BROWSER_CALL_MESSAGE, id: 'b-1', reply })).toBeNull();
   });
 
-  it('reads a state or closed event with exactly its keys', () => {
+  it('reads a state, stop or closed event with exactly its keys', () => {
     const events: AgentTabEvent[] = [
       { conv: 'c1', kind: 'state', state: 'driving' },
       { conv: 'c1', kind: 'state', state: 'user' },
       { conv: 'c1', kind: 'state', state: 'stopped' },
       { conv: 'c1', kind: 'state', state: 'idle' },
+      { conv: 'c1', kind: 'stop' },
       { conv: 'c'.repeat(128), kind: 'closed' },
     ];
     for (const event of events) {
@@ -258,6 +259,7 @@ describe('the abort, reply and event envelopes', () => {
       { conv: 'c1', kind: 'state', state: 'asking' },
       { conv: 'c1', kind: 'state' },
       { conv: 'c1', kind: 'closed', state: 'idle' },
+      { conv: 'c1', kind: 'stop', state: 'stopped' },
       { conv: '', kind: 'closed' },
       { conv: 'c'.repeat(129), kind: 'closed' },
       { conv: 'c1', kind: 'open' },
