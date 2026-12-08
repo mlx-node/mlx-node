@@ -352,16 +352,7 @@ export async function fakeHost(name: string, options: FakeHostOptions = {}): Pro
       onForkLanded: (sessionId, copyId) => events.forks.push({ sessionId, copyId }),
     },
   });
-  const records = (): Json[] => {
-    try {
-      return readFileSync(recordTo, 'utf8')
-        .split('\n')
-        .filter((l) => l !== '')
-        .map((l) => JSON.parse(l) as Json);
-    } catch {
-      return [];
-    }
-  };
+  const records = (): Json[] => readRecords(recordTo);
   return {
     host,
     root,
@@ -382,6 +373,24 @@ export async function fakeHost(name: string, options: FakeHostOptions = {}): Pro
       rmSync(root, { recursive: true, force: true });
     },
   };
+}
+
+/**
+ * The lines of a fake agent's record file. The agent appends while the test reads, so a last line with no newline yet
+ * is still being written and is left out.
+ */
+export function readRecords(path: string): Json[] {
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch {
+    return [];
+  }
+  return text
+    .slice(0, text.lastIndexOf('\n') + 1)
+    .split('\n')
+    .filter((l) => l !== '')
+    .map((l) => JSON.parse(l) as Json);
 }
 
 /** Waits until `check` holds, polling every 10 ms, at most `ms`. */
@@ -558,16 +567,7 @@ export function fakeService(name: string, options: FakeServiceOptions = {}): Fak
       ...(options.contextSizes === undefined ? {} : { contextSizes: options.contextSizes }),
       ...(options.gmail === undefined ? {} : { gmail: options.gmail }),
     });
-  const records = (): Json[] => {
-    try {
-      return readFileSync(recordTo, 'utf8')
-        .split('\n')
-        .filter((l) => l !== '')
-        .map((l) => JSON.parse(l) as Json);
-    } catch {
-      return [];
-    }
-  };
+  const records = (): Json[] => readRecords(recordTo);
   const fake: FakeService = {
     service: make(),
     root,
