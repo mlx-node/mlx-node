@@ -1875,6 +1875,106 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
   });
 });
 
+describe("R8 P-2: a screenshot's pixels go out only with the address of their document", () => {
+  const isShot = (method: string): boolean => method === 'Page.captureScreenshot';
+  const BIG = 'A'.repeat(Math.ceil(((limits.SHOT_MAX_BYTES + 1) * 4) / 3) + 4);
+
+  /** A page at A whose `commit()` puts B in the tab, as the guest tells MAIN; `tell: false` leaves MAIN unaware. */
+  function twoPages() {
+    const at = { url: 'https://example.com/a', title: 'A' };
+    const page = fakePage({ url: () => at.url, title: () => at.title });
+    const commit = (driver: Driver, tell = true): void => {
+      at.url = 'https://example.com/b';
+      at.title = 'B';
+      if (!tell) return;
+      driver.navigationStarted();
+      driver.committed();
+    };
+    return { page, commit };
+  }
+
+  /** {@link heldCdp} whose first capture is over the size cap, so the driver takes it again at lower quality. */
+  function bigFirst() {
+    const held = heldCdp();
+    let shots = 0;
+    const cdp: Cdp = {
+      ...held.cdp,
+      async send(method, params = {}) {
+        const answer = await held.cdp.send(method, params);
+        if (!isShot(method)) return answer;
+        shots += 1;
+        return shots === 1 ? { data: BIG } : answer;
+      },
+    };
+    return { ...held, cdp };
+  }
+
+  for (const tell of [true, false]) {
+    it(`R8 P-2: drops the picture of A when B commits while it is taken${tell ? '' : ', before MAIN hears of it'}`, async () => {
+      const { cdp, sent, hold } = heldCdp();
+      const { page, commit } = twoPages();
+      const driver = createDriver({ cdp, page, mode: () => 'chat', dark: () => false });
+      const release = hold(isShot);
+      const pending = driver.run({ kind: 'screenshot' }, fakeControl());
+      await vi.waitFor(() => expect(sent.some((s) => isShot(s.method))).toBe(true));
+      commit(driver, tell);
+      release();
+      const reply = await pending;
+      expect(reply).toMatchObject({ ok: false, code: 'page-changed' });
+      expect('image' in reply).toBe(false);
+    });
+  }
+
+  it('R8 P-2: drops the picture of a document a reload of the same address replaced while it was taken', async () => {
+    const { cdp, sent, hold } = heldCdp();
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const release = hold(isShot);
+    const pending = driver.run({ kind: 'screenshot' }, fakeControl());
+    await vi.waitFor(() => expect(sent.some((s) => isShot(s.method))).toBe(true));
+    driver.navigationStarted();
+    driver.committed();
+    release();
+    expect(await pending).toMatchObject({ ok: false, code: 'page-changed' });
+  });
+
+  it('R8 P-2: drops the smaller picture when B commits while it is taken again', async () => {
+    const { cdp, sent, hold } = bigFirst();
+    const { page, commit } = twoPages();
+    const driver = createDriver({ cdp, page, mode: () => 'chat', dark: () => false });
+    let shots = 0;
+    const release = hold((method) => isShot(method) && ++shots === 2);
+    const pending = driver.run({ kind: 'screenshot' }, fakeControl());
+    await vi.waitFor(() => expect(sent.filter((s) => isShot(s.method))).toHaveLength(2));
+    commit(driver);
+    release();
+    expect(await pending).toMatchObject({ ok: false, code: 'page-changed' });
+  });
+
+  it('R8 P-2: takes no second picture once B committed after the first', async () => {
+    const { cdp, sent, hold } = bigFirst();
+    const { page, commit } = twoPages();
+    const driver = createDriver({ cdp, page, mode: () => 'chat', dark: () => false });
+    const release = hold(isShot);
+    const pending = driver.run({ kind: 'screenshot' }, fakeControl());
+    await vi.waitFor(() => expect(sent.some((s) => isShot(s.method))).toBe(true));
+    commit(driver);
+    release();
+    expect(await pending).toMatchObject({ ok: false, code: 'page-changed' });
+    expect(sent.filter((s) => isShot(s.method))).toHaveLength(1);
+  });
+
+  it('R8 P-2: names the address and title the layout was read with', async () => {
+    const { cdp } = heldCdp();
+    const { page } = twoPages();
+    const driver = createDriver({ cdp, page, mode: () => 'chat', dark: () => false });
+    expect(await driver.run({ kind: 'screenshot' }, fakeControl())).toMatchObject({
+      ok: true,
+      page: { url: 'https://example.com/a', title: 'A' },
+      image: { data: 'AAAA' },
+    });
+  });
+});
+
 describe('C-4: the highlight keeps no handle on the page', () => {
   /** A debugger like {@link heldCdp} whose page agent hands out the element handle `el-1`; `Overlay.highlightNode` fails when `broken`. */
   function highlighting(broken: boolean) {
