@@ -934,21 +934,25 @@ export function pageAgent(
   /**
    * The dialog the list keeps to, in the page or in an open shadow root of it (a web component's dialog): null when none
    * is open, undefined when several are open and none is known on top. A closed drawer kept mounted under a hidden or
-   * inert wrapper is none.
+   * inert wrapper is none. An aria-modal confirmation inside the top modal dialog is on top of it.
    */
   function activeModal(): Element | null | undefined {
     const found = deepAll(document, 'dialog[open], [aria-modal="true"]');
-    // The open modal dialog makes the rest inert. With several, the one a hit test at its own middle lands in, since
-    // Chromium's keeps to the top one.
-    const dialogs = found.filter(isModalDialog);
-    if (dialogs.length > 0) return dialogs.length === 1 ? dialogs[0] : onTopOf(dialogs);
     const open: Element[] = [];
     for (const el of found) {
       const role = firstWord(attr(el, 'role'));
       if (attr(el, 'aria-modal') !== 'true' || (role !== 'dialog' && role !== 'alertdialog')) continue;
       if (!hiddenInTree(el) && visible(el) && m.box(el) !== null) open.push(el);
     }
-    return open.length <= 1 ? (open[0] ?? null) : onTopOf(open);
+    // The open modal dialog makes the rest inert. With several, the one a hit test at its own middle lands in, since
+    // Chromium's keeps to the top one.
+    const dialogs = found.filter(isModalDialog);
+    if (dialogs.length === 0) return open.length <= 1 ? (open[0] ?? null) : onTopOf(open);
+    const top = dialogs.length === 1 ? dialogs[0] : onTopOf(dialogs);
+    if (top === undefined) return undefined;
+    const inner = open.filter((el) => el !== top && within(top, el));
+    if (inner.length === 0) return top;
+    return inner.length === 1 ? inner[0] : onTopOf(inner);
   }
 
   /** The dialog the list keeps to ({@link activeModal}); null, so the list keeps the page, when none is known. */

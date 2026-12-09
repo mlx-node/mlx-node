@@ -5200,15 +5200,25 @@ describe('P-2: a quiet wait that Take over cut sends nothing more to the page', 
     return { tab, releaseQuiet, sentAt };
   }
 
-  it('P-2: the old quiet evaluate sends no Runtime.terminateExecution at its timeout while the next op evaluates', async () => {
+  it('P-2 T-5: the next op walks before the old quiet evaluate times out, and that timeout sends no Runtime.terminateExecution while the walk is out', async () => {
     const { tab, sentAt } = await cutAndHandedBack();
+    // The old quiet's own command cap: its whole wait plus 1.5 s, from about `sentAt`.
+    const oldTimeout = sentAt + limits.QUIET_CAP_MS + 1_500;
     await vi.advanceTimersByTimeAsync(sentAt + 2_500 - Date.now());
-    const releaseWalk = tab.held.hold(evaluates('__mlx.walk('));
-    const next = tab.h.call('t1', snapshot);
-    const walking = (): boolean => tab.held.sent.some((s) => evaluates('__mlx.walk(')(s.method, s.params));
-    for (let i = 0; i < 20 && !walking(); i += 1) await vi.advanceTimersByTimeAsync(10);
-    expect(walking()).toBe(true);
-    await vi.advanceTimersByTimeAsync(sentAt + limits.QUIET_CAP_MS + 1_600 - Date.now());
+    const isWalk = evaluates('__mlx.walk(');
+    const walks = (): number => tab.held.sent.filter((s) => isWalk(s.method, s.params)).length;
+    const before = walks();
+    const releaseWalk = tab.held.hold(isWalk);
+    let answered = false;
+    const next = tab.h.call('t1', snapshot).then((reply) => {
+      answered = true;
+      return reply;
+    });
+    for (let i = 0; i < 20 && walks() === before; i += 1) await vi.advanceTimersByTimeAsync(10);
+    expect(walks()).toBe(before + 1);
+    expect(Date.now()).toBeLessThan(oldTimeout - 1_000);
+    await vi.advanceTimersByTimeAsync(oldTimeout + 100 - Date.now());
+    expect(answered).toBe(false);
     expect(tab.held.was('Runtime.terminateExecution')).toBe(false);
     releaseWalk();
     expect(await next).toMatchObject({ ok: true });
@@ -6458,6 +6468,89 @@ describe('K-4: a pick or a type keeps to a confirmation nested in its aria-modal
 
   it("K-4: the nested confirmation's own select still picks", async () => {
     const page = await nested();
+    const control = fakeControl({ next: page.next });
+    const listed = await page.driver.run(snapshot, control);
+    const tip = listed.walk?.items.find((i) => i.t === 'c' && i.name === 'Tip');
+    if (tip === undefined || tip.t !== 'c') throw new Error('Tip is not listed');
+    const reply = await page.driver.run(typeOp(tip, '10%'), fakeControl({ next: control.next }));
+    expect(reply).toMatchObject({ ok: true, page: { picked: '10%' } });
+    expect((page.q('#tip') as HTMLSelectElement).value).toBe('10%');
+  });
+});
+
+describe('X-1: a pick or a type keeps to an aria-modal confirmation nested in a modal dialog', () => {
+  /**
+   * A checkout opened with showModal() whose shipping list and name field the model was shown, then an aria-modal
+   * confirmation opened inside it: the hit test at the checkout's middle lands in the confirmation.
+   */
+  async function nestedInNative() {
+    let hit: Element | null = null;
+    const page = livePage(
+      '<button>Page</button><dialog id="checkout" open aria-label="Checkout"><select id="s" aria-label="Shipping"><option>Standard</option><option>Express</option></select><input id="f" aria-label="Name"></dialog>',
+      () => hit,
+    );
+    Object.defineProperty(page.q('#checkout'), 'matches', { value: (selector: string) => selector === ':modal' });
+    const control = fakeControl();
+    const listed = await page.driver.run(snapshot, control);
+    const item = (name: string) => {
+      const found = listed.walk?.items.find((i) => i.t === 'c' && i.name === name);
+      if (found === undefined || found.t !== 'c') throw new Error(`${name} is not listed`);
+      return found;
+    };
+    const events: string[] = [];
+    for (const type of ['focus', 'input', 'change']) {
+      page.q('#s').addEventListener(type, () => events.push(`s:${type}`));
+      page.q('#f').addEventListener(type, () => events.push(`f:${type}`));
+    }
+    page
+      .q('#checkout')
+      .insertAdjacentHTML(
+        'beforeend',
+        '<div role="alertdialog" aria-modal="true" aria-label="Confirm order"><button id="ok">Place order</button><select id="tip" aria-label="Tip"><option>None</option><option>10%</option></select></div>',
+      );
+    hit = page.q('#ok') as unknown as Element;
+    return { ...page, next: control.next, select: item('Shipping'), field: item('Name'), events };
+  }
+
+  const typeOp = (item: { ref: number; role: string; name: string }, text: string): AgentTabOp => ({
+    kind: 'type',
+    ref: item.ref,
+    text,
+    press: null,
+    origin: 'https://example.com',
+    tab: 1,
+    seen: seenOf(item),
+  });
+
+  it('X-1: a pick or a type of a field of the modal dialog under a nested aria-modal confirmation changes no value, sends no event, and answers page-changed with the confirmation listed', async () => {
+    for (const [name, text] of [
+      ['Shipping', 'Express'],
+      ['Name', 'Ada'],
+    ] as const) {
+      const page = await nestedInNative();
+      const reply = await page.driver.run(
+        typeOp(name === 'Name' ? page.field : page.select, text),
+        fakeControl({ next: page.next }),
+      );
+      expect(reply, name).toMatchObject({
+        ok: false,
+        code: 'page-changed',
+        reason: null,
+        walk: { modal: 'Confirm order' },
+      });
+      const listed = reply.walk?.items.flatMap((i) => (i.t === 'c' ? [i.name] : []));
+      expect(listed).toEqual(['Place order', 'Tip']);
+      expect(readAgentTabReply(reply)).toEqual(reply);
+      expect([
+        (page.q('#s') as HTMLSelectElement).value,
+        (page.q('#f') as HTMLInputElement).value,
+        page.events,
+      ]).toEqual(['Standard', '', []]);
+    }
+  });
+
+  it("X-1: the nested aria-modal confirmation's own select still picks", async () => {
+    const page = await nestedInNative();
     const control = fakeControl({ next: page.next });
     const listed = await page.driver.run(snapshot, control);
     const tip = listed.walk?.items.find((i) => i.t === 'c' && i.name === 'Tip');
