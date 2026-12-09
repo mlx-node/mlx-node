@@ -40,6 +40,8 @@ import {
   type BrokerReply,
 } from '../src/chat/browser/broker-wire.js';
 import {
+  BROKER_WAIT_EXTRA_MS,
+  OP_BUDGET_MS,
   TAKE_OVER_WAIT_MS,
   type AgentTabAnswer,
   type AgentTabEvent,
@@ -739,6 +741,46 @@ describe('browser broker: keys and grants', () => {
           .slice(ran)
           .map((r) => [r.owner, r.gen]),
       ).toEqual([['run:r1', 2]]);
+    }
+  });
+
+  it("R17 H-2: MAIN's reply to a call that ended here first (cancel, client gone, the host's timer) still settles the call: a refusal leaves the run eligible at a later Stop, an admission does not", async () => {
+    for (const end of ['cancel', 'gone', 'lost'] as const) {
+      for (const admitted of [false, true]) {
+        const s = await setup('work');
+        const target = { endpoint: s.endpoint, key: s.key };
+        let answer!: (reply: AgentTabReply) => void;
+        s.control.answer = (request) =>
+          request.gen >= 1
+            ? PAGE
+            : new Promise((resolve) => {
+                answer = resolve;
+              });
+        s.control.admits = (request) => request.gen >= 1 || admitted;
+        const id = 'd'.repeat(32);
+        await reserveCall(target, id, s.allow(SNAP, 'run:r1'), SNAP);
+        if (end === 'lost') vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        const client = new AbortController();
+        const asking = runCall(target, id, client.signal);
+        await until(() => s.control.ops().length === 1);
+        if (end === 'cancel') s.service.cancelCalls(s.key, 'run:r1');
+        else if (end === 'gone') client.abort();
+        else await vi.advanceTimersByTimeAsync(OP_BUDGET_MS.look + BROKER_WAIT_EXTRA_MS);
+        vi.useRealTimers();
+        await until(() => s.control.aborted.length === 1);
+        expect(code(await asking)).toBe(end === 'cancel' ? 'stopped' : 'browser-error');
+        // MAIN dropped the call from its tab queue and answers it now.
+        answer({ ok: false, code: 'stopped', reason: null, page: null, walk: null });
+        await new Promise((resolve) => setImmediate(resolve));
+        s.control.emit({ conv: 'c1', kind: 'state', state: 'stopped', gen: 1 });
+        s.control.emit({ conv: 'c1', kind: 'stop', gen: 1, owners: [] });
+        const label = `${end}, admitted ${String(admitted)}`;
+        expect(s.told, label).toEqual(admitted ? [{ key: s.key, owner: 'run:r1' }] : []);
+        const ran = s.control.ops().length;
+        expect(code(await s.ask(SNAP, s.key, s.allow(SNAP, 'run:r1'))), label).toBe(admitted ? 'stopped' : 'page');
+        expect(s.control.ops().length - ran, label).toBe(admitted ? 0 : 1);
+        await s.service.close();
+      }
     }
   });
 

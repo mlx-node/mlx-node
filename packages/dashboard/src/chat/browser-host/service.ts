@@ -14,6 +14,7 @@ import {
   BROKER_WAIT_EXTRA_MS,
   OP_BUDGET_MS,
   TAKE_OVER_WAIT_MS,
+  type AgentTabAnswer,
   type AgentTabEvent,
   type AgentTabOp,
   type AgentTabReply,
@@ -157,9 +158,9 @@ interface Target {
 
 /**
  * An owner that sent ops for a conversation. `admitted`: MAIN answered that it holds it as an owner of the tab;
- * `sending`: the stop generation of each of its ops MAIN has not answered, on the way or never answered (aborted,
- * lost, or ended by the Control Panel with no answer of MAIN), each of which MAIN may have admitted it with unless a
- * Stop came past that generation.
+ * `sending`: the stop generation of each of its ops MAIN has not answered, on the way or never answered (lost, or
+ * ended by the Control Panel with no answer of MAIN), each of which MAIN may have admitted it with unless a Stop came
+ * past that generation. An op aborted or timed out here stays until MAIN's answer to it comes.
  */
 interface Use extends Target {
   admitted: boolean;
@@ -386,11 +387,11 @@ export class BrowserService implements BrowserSource {
       const use = this.noteOwner(job);
       const sentAt = tab.stateSeq;
       use.sending.push(job.gen);
-      const sent = await this.send({ conv: job.conv, mode: job.mode, owner: job.owner, gen: job.gen, op }, signal);
-      if (sent.kind === 'reply') {
+      const request: AgentTabRequest = { conv: job.conv, mode: job.mode, owner: job.owner, gen: job.gen, op };
+      const sent = await this.send(request, signal, (answer) => {
         use.sending.splice(use.sending.indexOf(job.gen), 1);
-        if (sent.admitted) use.admitted = true;
-      }
+        if (answer.admitted) use.admitted = true;
+      });
       if (sent.kind === 'aborted') return endedReply(signal.reason);
       if (sent.kind === 'lost') return lost();
       const reply = sent.reply;
@@ -450,8 +451,15 @@ export class BrowserService implements BrowserSource {
     return this.gens.get(conv) ?? 0;
   }
 
-  /** One op to MAIN, with the broker's timer (budget + 10 s) and the job's abort. */
-  private send(request: AgentTabRequest, signal: AbortSignal): Promise<Sent> {
+  /**
+   * One op to MAIN, with the broker's timer (budget + 10 s) and the job's abort. `answered` hears MAIN's answer
+   * whenever it comes, also after the abort or the timer ended the op here: MAIN may have refused it.
+   */
+  private send(
+    request: AgentTabRequest,
+    signal: AbortSignal,
+    answered?: (answer: AgentTabAnswer) => void,
+  ): Promise<Sent> {
     const id = this.nextId();
     return new Promise((resolve) => {
       let done = false;
@@ -476,6 +484,7 @@ export class BrowserService implements BrowserSource {
       pending.then(
         (raw) => {
           const answer = readAgentTabAnswer(raw);
+          if (answer !== null) answered?.(answer);
           finish(answer === null ? { kind: 'lost' } : { kind: 'reply', ...answer }, false);
         },
         () => finish({ kind: 'lost' }, false),
