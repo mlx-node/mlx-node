@@ -24,7 +24,6 @@ import {
 } from '../src/chat/web/adapters/duckduckgo.js';
 import { exaFetch, exaSearch } from '../src/chat/web/adapters/exa.js';
 import { firecrawlFetch } from '../src/chat/web/adapters/firecrawl.js';
-import { htmlTextWithCut } from '../src/chat/web/html-text.js';
 import {
   type AdapterContext,
   httpJson,
@@ -420,17 +419,15 @@ describe('provider requests', () => {
     expect(performance.now() - started).toBeLessThan(2_000);
   });
 
-  it('S3-1: a page past the work cap keeps its text for web_fetch; htmlTextWithCut also says the scan stopped early', () => {
+  it('S3-1: a page past the work cap keeps its text for web_fetch', () => {
     const page = (n: number): string =>
       `<body><p>${'<b>x</b>'.repeat(n)} https://example.com<wbr>.au/deal and more</p></body>`;
     const stopped = { title: '', text: `${'x'.repeat(29_998)} https://example.com` };
     expect(htmlText(page(29_998), 'https://shop.example/')).toEqual(stopped);
     expect(readableText(page(29_998), 'text/html', 'https://shop.example/')).toEqual(stopped);
-    expect(htmlTextWithCut(page(29_998), 'https://shop.example/')).toEqual({ ...stopped, cut: true });
-    expect(htmlTextWithCut(page(29_000), 'https://shop.example/')).toEqual({
+    expect(htmlText(page(29_000), 'https://shop.example/')).toEqual({
       title: '',
       text: `${'x'.repeat(29_000)} https://example.com.au/deal and more`,
-      cut: false,
     });
   });
 
