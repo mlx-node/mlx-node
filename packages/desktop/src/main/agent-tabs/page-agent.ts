@@ -271,6 +271,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
   const HINT_MAX = 48;
   const OPTIONS_SHOWN = 8;
   const FRAME_DEPTH_MAX = 2;
+  /** The elements one Tab may pass that MAIN asks Chromium about; past it the Tab is refused. */
+  const TAB_HOSTS_MAX = 128;
   /** Elements that hold a document of their own: one {@link deepHit} stops at holds a document it could not check. */
   const OPAQUE_TAGS = new Set(['iframe', 'frame', 'object', 'embed', 'fencedframe', 'portal']);
   /** The built-in elements `attachShadow` takes; custom elements take it too. */
@@ -1451,11 +1453,15 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return el !== null && el.localName === 'input' && TEXT_INPUT_TYPES.has(inputType(el));
   }
 
-  /** One place of the Tab order; `opaque`: it holds a document this world cannot read, where a Tab goes on inside. */
+  /**
+   * One place of the Tab order; `opaque`: it holds a document this world cannot read, where a Tab goes on inside;
+   * `hides`: no stop, the place of a closed shadow root `el` may hold, whose stops would come here.
+   */
   interface Stop {
     el: HTMLElement;
     at: number;
     opaque: boolean;
+    hides?: boolean;
   }
 
   interface TabWalk {
@@ -1541,7 +1547,9 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
         if (owned >= 0) add(owned, tabScope(kids(el), walk, depth + 1));
         return;
       }
-      if (tabStop(el)) add(el.tabIndex, [{ el, at, opaque: false }]);
+      const self: Stop[] = tabStop(el) ? [{ el, at, opaque: false }] : [];
+      if (owned >= 0 && mayHideRoot(el)) self.push({ el, at, opaque: false, hides: true });
+      if (self.length > 0) add(tabStop(el) ? el.tabIndex : owned, self);
       const list = el.childNodes;
       for (let i = 0; i < list.length; i += 1) visit(list[i]!);
     };
@@ -1554,17 +1562,43 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
   }
 
   /**
-   * Where Tab moves the focus from `from`, as the browser's sequential focus navigation does, through same-origin
-   * frames, open shadow roots and slots, and only inside an open modal dialog: null when the page has no stop;
-   * undefined when this world cannot work it out, since the focus or the next stop is in a document it cannot read,
-   * or the focus is in a shadow root it cannot enter. Past the page's last stop it goes round to the first.
+   * Where Tab moves the focus from `from` in `order`: null when it holds no stop, undefined when this world cannot
+   * work it out. Past the last stop it goes round to the first.
    */
-  function nextStop(from: Element | null, back: boolean): HTMLElement | null | undefined {
+  function stepFrom(order: Stop[], from: Element | null, fromAt: number, back: boolean): Stop | null | undefined {
+    if (order.length === 0) return null;
+    const wrap = back ? order[order.length - 1]! : order[0]!;
+    if (from === null || from === document.body || from === document.documentElement) return wrap;
+    const at = order.findIndex((stop) => stop.el === from && stop.hides !== true);
+    if (at !== -1) return order[at + (back ? -1 : 1)] ?? wrap;
+    const page = from === from.ownerDocument.body || from === from.ownerDocument.documentElement;
+    // A frame's document with no focus of its own: Shift+Tab goes to its last stop, which this order does not mark.
+    if (fromAt === -1 || (page && back)) return undefined;
+    // An element that cannot hold the focus itself stands for a closed shadow root that holds it.
+    if (!page && !tabKind(from) && (from as HTMLElement).isContentEditable !== true) return undefined;
+    // Focused with no stop of its own (a negative tabindex): the next stop in tree order; going back, a closed shadow
+    // root's stops come before its host's own.
+    let near: Stop | null = null;
+    for (const stop of order) {
+      const after = stop.at > fromAt;
+      if (after !== back && (near === null || (back ? stop.at >= near.at : stop.at < near.at))) near = stop;
+    }
+    return near ?? wrap;
+  }
+
+  /**
+   * Where Tab moves the focus from `from`, as the browser's sequential focus navigation does, through same-origin
+   * frames, open shadow roots and slots, and only inside an open modal dialog: `to` null when the page has no stop;
+   * undefined when this world cannot work it out, since the focus or the next stop is in a document it cannot read,
+   * or the focus is in a shadow root it cannot enter. `passed`: the elements on the way that may hold a closed shadow
+   * root, whose stops the browser's own Tab would go to first.
+   */
+  function nextStop(from: Element | null, back: boolean): { to: HTMLElement | null; passed: Element[] } | undefined {
     if (from !== null && OPAQUE_TAGS.has(from.localName)) return undefined;
     const modal = modalDialog(document);
     if (modal === undefined) return undefined;
     const start = modal ?? document.documentElement;
-    if (start === null) return null;
+    if (start === null) return { to: null, passed: [] };
     const walk: TabWalk = { from, fromAt: -1, count: 0, lost: false };
     let order: Stop[];
     try {
@@ -1574,29 +1608,22 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       return undefined;
     }
     if (walk.lost) return undefined;
-    if (order.length === 0) return null;
-    const wrap = back ? order[order.length - 1]! : order[0]!;
-    let to: Stop;
-    const at = from === null ? -1 : order.findIndex((stop) => stop.el === from);
-    if (from === null || from === document.body || from === document.documentElement) {
-      to = wrap;
-    } else if (at !== -1) {
-      to = order[at + (back ? -1 : 1)] ?? wrap;
-    } else {
-      const page = from === from.ownerDocument.body || from === from.ownerDocument.documentElement;
-      // A frame's document with no focus of its own: Shift+Tab goes to its last stop, which this order does not mark.
-      if (walk.fromAt === -1 || (page && back)) return undefined;
-      // An element that cannot hold the focus itself stands for a closed shadow root that holds it.
-      if (!page && !tabKind(from) && (from as HTMLElement).isContentEditable !== true) return undefined;
-      // Focused with no stop of its own (a negative tabindex): the next stop in tree order.
-      let near: Stop | null = null;
-      for (const stop of order) {
-        const after = stop.at > walk.fromAt;
-        if (after !== back && (near === null || (back ? stop.at > near.at : stop.at < near.at))) near = stop;
-      }
-      to = near ?? wrap;
+    const to = stepFrom(
+      order.filter((stop) => stop.hides !== true),
+      from,
+      walk.fromAt,
+      back,
+    );
+    if (to === undefined || to?.opaque === true) return undefined;
+    const passed: Element[] = [];
+    let here = stepFrom(order, from, walk.fromAt, back);
+    while (here !== null && here !== undefined && here.hides === true && passed.length <= TAB_HOSTS_MAX) {
+      passed.push(here.el);
+      here = order[order.indexOf(here) + (back ? -1 : 1)] ?? (back ? order[order.length - 1]! : order[0]!);
     }
-    return to.opaque ? undefined : to.el;
+    // Too many to ask about, or the order with them reaches another stop: the way cannot be told.
+    if (passed.length > TAB_HOSTS_MAX || here !== to) return undefined;
+    return { to: to === null ? null : to.el, passed };
   }
 
   /** An element this world sees with no shadow root that may hold a closed one: a name `attachShadow` takes. */
@@ -1608,14 +1635,15 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
 
   /**
    * A Tab from `from` as {@link nextStop} works it out, with the elements of it that may hold a closed shadow root,
-   * where the browser's own Tab would go in: the focus, which stands for one that holds it, and the next stop.
+   * where the browser's own Tab would go in: the focus, which stands for one that holds it, those passed on the way,
+   * and the next stop.
    */
   function tabPlan(from: Element | null, back: boolean): { to: HTMLElement | null; hosts: Element[] } | undefined {
-    const to = nextStop(from, back);
-    if (to === undefined) return undefined;
+    const next = nextStop(from, back);
+    if (next === undefined) return undefined;
     const hosts: Element[] = [];
-    for (const el of [from, to]) if (mayHideRoot(el) && !hosts.includes(el)) hosts.push(el);
-    return { to, hosts };
+    for (const el of [from, ...next.passed, next.to]) if (mayHideRoot(el) && !hosts.includes(el)) hosts.push(el);
+    return { to: next.to, hosts };
   }
 
   /** The elements of the last {@link tabHosts}, which MAIN found to hold no closed shadow root before the Tab. */

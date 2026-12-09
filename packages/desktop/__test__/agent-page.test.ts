@@ -59,6 +59,12 @@ function shown(role: string, name: string) {
   return { role, name, whole: expect.any(String) };
 }
 
+/** A Tab as MAIN sends it: once Chromium found no closed shadow root on the elements the page agent named for it. */
+function tabKey(agent: PageAgent, name: 'Tab' | 'Shift+Tab', typed?: number) {
+  agent.tabHosts(name === 'Shift+Tab');
+  return agent.pageKey(pageKeyOf(name), typed);
+}
+
 type Control = Extract<WalkItem, { t: 'c' }>;
 
 function controls(walk: Walk): Control[] {
@@ -1015,10 +1021,10 @@ describe('page agent keys', () => {
   it('moves focus on Tab and Shift+Tab', () => {
     const { agent, q, doc } = page('<input id="a"><a href="/x" id="b">x</a><button id="c">c</button>');
     q('#a').focus();
-    expect(agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'focus' });
+    expect(tabKey(agent, 'Tab')).toEqual({ done: 'focus' });
     expect(doc.activeElement?.id).toBe('b');
-    agent.pageKey(pageKeyOf('Shift+Tab'));
-    agent.pageKey(pageKeyOf('Shift+Tab'));
+    tabKey(agent, 'Shift+Tab');
+    tabKey(agent, 'Shift+Tab');
     expect(doc.activeElement?.id).toBe('c');
   });
 
@@ -1384,14 +1390,14 @@ describe('page agent keys', () => {
   it('R13 P-4: Tab from a field of a same-origin frame goes to its next field, never to a form outside it', () => {
     const f = framedForm('<input id="one" aria-label="Card"><input id="two" aria-label="Expiry">');
     f.focusIn('#one');
-    expect(f.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'focus' });
+    expect(tabKey(f.agent, 'Tab')).toEqual({ done: 'focus' });
     expect([f.frame.document.activeElement?.id, f.doc.activeElement?.localName]).toEqual(['two', 'iframe']);
     // Past the frame's last field the order goes on after the frame, as the browser's own does.
-    expect(f.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'focus' });
+    expect(tabKey(f.agent, 'Tab')).toEqual({ done: 'focus' });
     expect(f.doc.activeElement?.id).toBe('after');
     // The frame here is a window of its own, so its focus does not reach the top document as Chromium's does.
     f.frame.document.activeElement?.blur();
-    expect(f.agent.pageKey(pageKeyOf('Shift+Tab'))).toEqual({ done: 'focus' });
+    expect(tabKey(f.agent, 'Shift+Tab')).toEqual({ done: 'focus' });
     expect(f.frame.document.activeElement?.id).toBe('two');
   });
 
@@ -1402,7 +1408,7 @@ describe('page agent keys', () => {
     const order: string[] = [];
     (root.querySelector('#a') as HTMLElement).focus();
     for (let i = 0; i < 3; i += 1) {
-      agent.pageKey(pageKeyOf('Tab'));
+      tabKey(agent, 'Tab');
       order.push(root.activeElement?.id ?? doc.activeElement?.id ?? '');
     }
     expect(order).toEqual(['light', 'b', 'before']);
@@ -1414,10 +1420,10 @@ describe('page agent keys', () => {
     const seen: string[] = [];
     f.fq('#one').addEventListener('keydown', () => seen.push('down'));
     f.focusIn('#one');
-    expect(f.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'refused' });
+    expect(tabKey(f.agent, 'Tab')).toEqual({ done: 'refused' });
     expect([seen, f.frame.document.activeElement?.id, f.doc.activeElement?.localName]).toEqual([[], 'one', 'iframe']);
     f.q('#ad').focus();
-    expect(f.agent.pageKey(pageKeyOf('Shift+Tab'))).toEqual({ done: 'refused' });
+    expect(tabKey(f.agent, 'Shift+Tab')).toEqual({ done: 'refused' });
     expect(f.doc.activeElement?.id).toBe('ad');
   });
 
@@ -1452,6 +1458,32 @@ describe('page agent keys', () => {
     agent.pageKey(pageKeyOf('Tab'));
     expect(doc.activeElement?.id).toBe('trap');
     expect(seen).toEqual(['down:Tab']);
+  });
+
+  it('R17 M3: a Tab names each element on its way that may hold a closed shadow root, and is refused past 128 of them', () => {
+    const { agent, q } = page(
+      '<input id="a"><div id="d"><span id="s">t</span><b>x</b></div><x-card id="x"></x-card><input id="b">',
+    );
+    q('#a').focus();
+    expect(agent.tabHosts(false).map((el) => el.id)).toEqual(['d', 's', 'x']);
+    q('#b').focus();
+    expect(agent.tabHosts(true).map((el) => el.id)).toEqual(['x', 's', 'd']);
+    // One with an open shadow root is seen into, and its own stops count.
+    q('#x').attachShadow({ mode: 'open' }).innerHTML = '<input id="in">';
+    q('#a').focus();
+    expect(agent.tabHosts(false).map((el) => el.id)).toEqual(['d', 's']);
+    for (const [count, done] of [
+      [128, 'focus'],
+      [129, 'refused'],
+    ] as const) {
+      const many = page(`<input id="a">${'<span>t</span>'.repeat(count)}<input id="b">`);
+      many.q('#a').focus();
+      expect([count, tabKey(many.agent, 'Tab'), many.doc.activeElement?.id]).toEqual([
+        count,
+        { done },
+        done === 'focus' ? 'b' : 'a',
+      ]);
+    }
   });
 
   it('R17 P-3: a Tab meets only elements MAIN checked for a closed shadow root: none when the focus or the next stop changed since, or its key down moved them', () => {
@@ -1634,14 +1666,14 @@ describe('R14 M2: with several modal dialogs open, the one on top is the one a h
   it('R14 M2: Tab moves inside the dialog on top, and is refused with no event when no dialog is known on top', () => {
     const top = stackedPage('second');
     top.q('#ok').focus();
-    expect(top.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'focus' });
+    expect(tabKey(top.agent, 'Tab')).toEqual({ done: 'focus' });
     expect(top.doc.activeElement?.id).toBe('ok');
 
     const unknown = stackedPage('none');
     unknown.q('#ok').focus();
     const seen: string[] = [];
     unknown.q('#ok').addEventListener('keydown', () => seen.push('keydown'));
-    expect(unknown.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'refused' });
+    expect(tabKey(unknown.agent, 'Tab')).toEqual({ done: 'refused' });
     expect([unknown.doc.activeElement?.id, seen]).toEqual(['ok', []]);
   });
 

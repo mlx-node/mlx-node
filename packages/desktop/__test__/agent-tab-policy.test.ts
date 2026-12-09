@@ -6229,6 +6229,32 @@ describe('R17 P-3: a Tab as page events moves the focus only where MAIN sees the
     expect(page.seen).toEqual([]);
   });
 
+  const BETWEEN =
+    '<form id="f"><input id="email" aria-label="Email"><x-card id="card"></x-card><button id="pay">Pay</button></form>';
+
+  it('R17 M3: hidden stops: Tab from a field before a closed-shadow host with fields of its own is refused, and the submit button after it is not focused', async () => {
+    const page = shadowForm(BETWEEN, { '#card': '<input id="number"><input id="cvc">' });
+    page.q('#email').focus();
+    expect(await page.driver.run(tab, fakeControl())).toMatchObject({ ok: false, code: 'not-clickable' });
+    expect(page.win.document.activeElement).toBe(page.q('#email'));
+    expect(page.seen).toEqual([]);
+  });
+
+  it('R17 M3: hidden stops: Shift+Tab from the submit button over a closed-shadow host is refused', async () => {
+    const page = shadowForm(BETWEEN, { '#card': '<input id="number"><input id="cvc">' });
+    page.q('#pay').focus();
+    const back: AgentTabOp = { kind: 'press', key: 'Shift+Tab', origin: 'https://example.com' };
+    expect(await page.driver.run(back, fakeControl())).toMatchObject({ ok: false, code: 'not-clickable' });
+    expect(page.win.document.activeElement).toBe(page.q('#pay'));
+  });
+
+  it('R17 M3: Tab over a custom element Chromium finds no closed shadow root on goes to the next field', async () => {
+    const page = shadowForm(BETWEEN, {});
+    page.q('#email').focus();
+    expect(await page.driver.run(tab, fakeControl())).toMatchObject({ ok: true });
+    expect(page.win.document.activeElement).toBe(page.q('#pay'));
+  });
+
   it('R17 P-3: Tab between fields with no closed shadow root around them still moves the focus', async () => {
     const page = shadowForm(PAY, {});
     page.q('#email').focus();
