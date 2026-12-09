@@ -246,6 +246,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     'datetime-local',
     'number',
   ]);
+  /** The input types HTML clicks on Enter and Space, as it does a button. */
+  const BUTTON_INPUT_TYPES = new Set(['submit', 'reset', 'button', 'image']);
   const NAME_MAX = 200;
   const HINT_MAX = 48;
   const OPTIONS_SHOWN = 8;
@@ -1241,6 +1243,30 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return { done };
   }
 
+  /**
+   * Whether the browser clicks `el` for this key, which goes by element and never by role: Enter a link that is not
+   * being edited; Enter and Space a button, an input button or the first summary of a details; Space a checkbox or a
+   * radio. A custom control handles its keys itself, and a click here would run its action twice.
+   */
+  function activates(el: Element, key: PageKey): boolean {
+    const tag = el.localName;
+    if (key.name === 'Enter' && (tag === 'a' || tag === 'area')) {
+      return el.hasAttribute('href') && (el as HTMLElement).isContentEditable !== true;
+    }
+    if (key.name !== 'Enter' && key.name !== 'Space') return false;
+    if (tag === 'button') return true;
+    if (tag === 'input') {
+      const type = inputType(el);
+      return BUTTON_INPUT_TYPES.has(type) || (key.name === 'Space' && (type === 'checkbox' || type === 'radio'));
+    }
+    const details = el.parentElement;
+    if (tag !== 'summary' || details === null || details.localName !== 'details') return false;
+    for (let i = 0; i < details.children.length; i += 1) {
+      if (details.children[i]!.localName === 'summary') return details.children[i] === el;
+    }
+    return false;
+  }
+
   function pageKey(key: PageKey, typed?: number): { done: 'focus' | 'submit' | 'keys' | 'none' | 'refused' } {
     const active = activeDeep();
     if (typed !== undefined && !focusOn(active, typed)) return { done: 'refused' };
@@ -1264,10 +1290,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       keyEvent(target, 'keyup', key);
       if (go) {
         const tag = target.localName;
-        const role = roleOf(target);
-        if (key.name === 'Enter' && (role === 'link' || role === 'button')) (target as HTMLElement).click();
-        else if (key.name === 'Space' && (role === 'button' || role === 'checkbox' || role === 'radio'))
-          (target as HTMLElement).click();
+        if (activates(target, key)) (target as HTMLElement).click();
         else if (
           !isTextField(target) &&
           tag !== 'textarea' &&

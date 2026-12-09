@@ -840,4 +840,53 @@ describe('page agent keys', () => {
     expect(agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'keys' });
     expect(seen).toEqual(['down:Enter', 'up:Enter', 'click']);
   });
+
+  /** One element whose clicks are counted; it has the focus. */
+  function clicks(html: string) {
+    const p = page(html);
+    const el = p.q('#t');
+    let count = 0;
+    el.addEventListener('click', (event) => {
+      count += 1;
+      event.preventDefault();
+    });
+    el.focus();
+    return { ...p, el, clicks: () => count };
+  }
+
+  it('R10 P-1: Enter on a custom role=button that clicks itself on its key down runs its click once, as a real Enter', () => {
+    const { agent, el, clicks: count } = clicks('<div id="t" role="button" tabindex="0">Send</div>');
+    el.addEventListener('keydown', (event) => {
+      if ((event as KeyboardEvent).key === 'Enter') el.click();
+    });
+    expect(agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'keys' });
+    expect(count()).toBe(1);
+  });
+
+  it('R10 P-1: a key clicks only what HTML activates on it, never by role (probed on Electron 45.5.0)', () => {
+    const cases: Array<[string, 'Enter' | 'Space', number]> = [
+      ['<div id="t" role="button" tabindex="0">b</div>', 'Enter', 0],
+      ['<div id="t" role="button" tabindex="0">b</div>', 'Space', 0],
+      ['<div id="t" role="link" tabindex="0">l</div>', 'Enter', 0],
+      ['<div id="t" role="checkbox" tabindex="0">c</div>', 'Space', 0],
+      ['<a id="t" href="/x" role="button">a</a>', 'Space', 0],
+      ['<a id="t" href="/x" contenteditable="true">a</a>', 'Enter', 0],
+      ['<a id="t" href="/x" role="button">a</a>', 'Enter', 1],
+      ['<a id="t" href="/x">a</a>', 'Enter', 1],
+      ['<button id="t">b</button>', 'Enter', 1],
+      ['<button id="t">b</button>', 'Space', 1],
+      ['<input id="t" type="button" value="b">', 'Enter', 1],
+      ['<input id="t" type="checkbox">', 'Space', 1],
+      ['<input id="t" type="checkbox">', 'Enter', 0],
+      ['<input id="t" type="radio">', 'Space', 1],
+      ['<details><summary id="t">s</summary>x</details>', 'Enter', 1],
+      ['<details><summary id="t">s</summary>x</details>', 'Space', 1],
+    ];
+    const got = cases.map(([html, key]) => {
+      const p = clicks(html);
+      p.agent.pageKey(pageKeyOf(key));
+      return [html, key, p.clicks()];
+    });
+    expect(got).toEqual(cases);
+  });
 });
