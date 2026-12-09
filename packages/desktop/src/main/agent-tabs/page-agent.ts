@@ -1248,21 +1248,31 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     const view = el.ownerDocument.defaultView ?? win;
     if (tag === 'select') {
       const select = el as HTMLSelectElement;
-      const want = squash(value, NAME_MAX).toLowerCase();
-      let index = -1;
-      for (let i = 0; i < select.options.length && index === -1; i += 1) {
-        if (optionLabel(select.options[i]!).toLowerCase() === want) index = i;
+      // Whole labels: two cut ones can be equal where the options are not.
+      const want = squash(value, Infinity).toLowerCase();
+      const labels: string[] = [];
+      for (let i = 0; i < select.options.length; i += 1) {
+        const option = select.options[i]!;
+        labels.push(squash(option.label || option.text, Infinity).toLowerCase());
       }
-      for (let i = 0; i < select.options.length && index === -1 && want !== ''; i += 1) {
-        if (optionLabel(select.options[i]!).toLowerCase().startsWith(want)) index = i;
+      let matches: number[] = [];
+      for (let i = 0; i < labels.length; i += 1) if (labels[i] === want) matches.push(i);
+      if (matches.length === 0 && want !== '') {
+        for (let i = 0; i < labels.length; i += 1) if (labels[i]!.startsWith(want)) matches.push(i);
       }
-      if (index === -1) return { ok: false, error: 'no-option', target };
+      if (matches.length === 0) return { ok: false, error: 'no-option', target };
+      // The user cannot choose a disabled one, and another option in its place is not the one asked for.
+      matches = matches.filter((i) => {
+        const group = select.options[i]!.parentElement;
+        return (
+          !isDisabled(select.options[i]!) && !(group !== null && group.localName === 'optgroup' && isDisabled(group))
+        );
+      });
+      if (matches.length === 0) return { ok: false, error: 'disabled', target };
+      // Which of several the text means cannot be told.
+      if (matches.length > 1) return { ok: false, error: 'no-option', target };
+      const index = matches[0]!;
       const option = select.options[index]!;
-      // The user cannot choose it, and another option in its place is not the one asked for.
-      const group = option.parentElement;
-      if (isDisabled(option) || (group !== null && group.localName === 'optgroup' && isDisabled(group))) {
-        return { ok: false, error: 'disabled', target };
-      }
       if (select.multiple) option.selected = true;
       else select.selectedIndex = index;
       fire(el, 'input', null);

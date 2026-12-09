@@ -751,6 +751,53 @@ describe('page agent type', () => {
     expect(agent.type(1, 'Korea, N')).toMatchObject({ ok: true, picked: 'Korea, North' });
   });
 
+  describe('R17 P-2: a pick matches whole option labels, never ones cut for display', () => {
+    const long = 'a'.repeat(200);
+    function pick() {
+      const p = page(
+        `<select aria-label="Plan"><option value="none">None</option><option value="one">${long} one</option><option value="two">${long} two</option><option value="x">Other</option><option value="y">Other</option></select>`,
+      );
+      p.agent.walk(1);
+      const select = p.q<HTMLSelectElement>('select');
+      const seen: string[] = [];
+      select.addEventListener('input', () => seen.push('input'));
+      select.addEventListener('change', () => seen.push('change'));
+      return { ...p, select, seen };
+    }
+
+    it('R17 P-2: cut labels: of two labels that differ only past character 200, the one asked for is selected', () => {
+      const { agent, select, seen } = pick();
+      expect(agent.type(1, `${long} TWO`)).toMatchObject({ ok: true, picked: long });
+      expect(select.value).toBe('two');
+      expect(seen).toEqual(['input', 'change']);
+    });
+
+    it('R17 P-2: ambiguous: a text that starts more than one option is refused, with nothing selected and no event', () => {
+      const { agent, select, seen } = pick();
+      expect(agent.type(1, long)).toEqual({
+        ok: false,
+        error: 'no-option',
+        target: { role: 'combobox', name: 'Plan' },
+      });
+      expect(select.value).toBe('none');
+      expect(seen).toEqual([]);
+    });
+
+    it('R17 P-2: ambiguous: a text that is the whole label of more than one option is refused, with nothing selected and no event', () => {
+      const { agent, select, seen } = pick();
+      expect(agent.type(1, 'other')).toMatchObject({ ok: false, error: 'no-option' });
+      expect(select.value).toBe('none');
+      expect(seen).toEqual([]);
+    });
+
+    it('R17 P-2: an exact label wins over options it only starts, and one the user cannot choose does not count', () => {
+      const { agent, select, q } = pick();
+      q('option[value="y"]').setAttribute('disabled', '');
+      expect(agent.type(1, 'other')).toMatchObject({ ok: true, picked: 'Other' });
+      expect(select.value).toBe('x');
+    });
+  });
+
   it('R12 P-2: a field its own focus handler makes inert, disabled or read-only gets no text and no event', () => {
     const cases: Array<[string, (p: ReturnType<typeof typed>) => void, string]> = [
       ['inert', (p) => p.q('#step').setAttribute('inert', ''), 'hidden'],
