@@ -35,6 +35,7 @@ import {
   READ_STEPS_MAX,
   READ_VISIT_MAX,
   READ_WALK_MS,
+  REF_MAX,
   REPLY_MAX_CHARS,
   SHOT_MAX_BYTES,
   SHOT_QUALITY,
@@ -194,6 +195,7 @@ export const PAGE_CAPS: PageCaps = {
   readWalkMs: READ_WALK_MS,
   urlMaxChars: URL_MAX_CHARS,
   titleMaxChars: TITLE_MAX_CHARS,
+  refMax: REF_MAX,
 };
 
 /** Installs `globalThis.__mlx` in the isolated world and yields its document id. */

@@ -892,6 +892,30 @@ describe('page agent point', () => {
     expect(agent.point(2, 3)).toMatchObject({ ok: true, target: { role: 'textbox', name: 'Name' } });
   });
 
+  it('R29 R-1: ref past the readers: the allocator issues refs past e999999 up to e999999999 and none after it', () => {
+    expect(PAGE_CAPS.refMax).toBe(999_999_999);
+    const html = '<button>A</button><button>B</button><button>C</button>';
+    const near = page(html).agent.walk(999_999);
+    expect(controls(near.walk).map((c) => c.ref)).toEqual([999_999, 1_000_000, 1_000_001]);
+    expect(near.walk.cut).toBe(false);
+    const { agent, q, state } = page(html);
+    const last = agent.walk(999_999_998);
+    expect(controls(last.walk).map((c) => [c.name, c.ref])).toEqual([
+      ['A', 999_999_998],
+      ['B', 999_999_999],
+    ]);
+    expect(last.walk.cut).toBe(true);
+    expect(last.next).toBe(1_000_000_000);
+    // A cover with no ref to name it: the click is refused, and no ref past the bound goes out.
+    state.hit = q('button:nth-of-type(3)');
+    expect(agent.point(999_999_998, last.next)).toEqual({
+      ok: false,
+      error: 'hidden',
+      target: shown('button', 'A'),
+      next: 1_000_000_000,
+    });
+  });
+
   it('names the cover with a new ref', () => {
     const { agent, q, state } = page(
       '<button>Buy</button><div role="dialog" aria-label="Cookies"><button>Accept</button></div>',

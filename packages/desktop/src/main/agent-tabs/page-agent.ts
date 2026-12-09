@@ -77,6 +77,8 @@ export interface PageCaps {
   /** The page's address and title, cut where Chromium cuts its own. */
   urlMaxChars: number;
   titleMaxChars: number;
+  /** The last ref the page agent issues: no reader takes a later one. */
+  refMax: number;
 }
 
 /** One key for {@link PageAgent.pageKey}, from the key table in `keys.ts`. */
@@ -832,9 +834,11 @@ export function pageAgent(
   }
 
   let next = 1;
-  function assign(el: Element): number {
+  /** The element's ref, or null past the last one the readers take. */
+  function assign(el: Element): number | null {
     const known = refOf.get(el);
     if (known !== undefined) return known;
+    if (next > caps.refMax) return null;
     const ref = next;
     next += 1;
     refOf.set(el, ref);
@@ -1001,8 +1005,9 @@ export function pageAgent(
       return 'a';
     }
 
-    function push(item: WalkItem, at: number = items.length): void {
-      if (items.length >= caps.itemsMax) {
+    /** A null item is a control past the last ref: the list is cut there. */
+    function push(item: WalkItem | null, at: number = items.length): void {
+      if (item === null || items.length >= caps.itemsMax) {
         cut = true;
         return;
       }
@@ -1023,12 +1028,14 @@ export function pageAgent(
       return hint === '' ? null : hint;
     }
 
-    function control(el: Element, role: string, ctx: Ctx, pos: Pos): WalkItem {
+    function control(el: Element, role: string, ctx: Ctx, pos: Pos): WalkItem | null {
+      const ref = assign(el);
+      if (ref === null) return null;
       const name = nameOf(el, role);
       const value = valueOf(el, role);
       return {
         t: 'c',
-        ref: assign(el),
+        ref,
         role,
         name,
         hint: name === '' ? hintOf(el, ctx) : null,
@@ -1481,8 +1488,9 @@ export function pageAgent(
     const taker = claimOf(el, hit);
     if (taker === true) return { ok: true, x, y, target, next };
     const cover = taker ?? coverOf(hit);
-    const by = { ref: assign(cover), ...targetOf(cover) };
-    return { ok: false, error: 'covered', by, target, next };
+    const ref = assign(cover);
+    if (ref === null) return { ok: false, error: 'hidden', target, next };
+    return { ok: false, error: 'covered', by: { ref, ...targetOf(cover) }, target, next };
   }
 
   function reveal(ref: number): boolean {
