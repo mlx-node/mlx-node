@@ -42,7 +42,7 @@ export const BROWSER_ERROR_SENTENCES: Readonly<Record<BrowserErrorCode, string>>
   'stale-ref': 'That ref is from an older version of the page. Use a ref from the newest list below.',
   'not-clickable': 'That item cannot be used now. Read the reason. If something covers it, close that first.',
   'not-editable':
-    'That item does not take text. Use browser_type on a textbox, searchbox, password or combobox item, and browser_click on buttons and links.',
+    'That item does not take text. Use browser_type on a textbox, searchbox, password, combobox or spinbutton item, and browser_click on buttons and links.',
   'no-option': 'That dropdown has no option with this text. Use one of the options on its line.',
   blocked:
     'That address cannot be opened in the browser tab. Open an address the user gave, a search result, or a link on a page.',

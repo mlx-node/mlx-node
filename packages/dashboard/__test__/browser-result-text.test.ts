@@ -46,6 +46,7 @@ import {
   type BrowserPageInput,
   type ControlLineInput,
 } from '../src/chat/browser/result-text.js';
+import { TEXT_TOOL_DEFINITIONS } from '../src/chat/browser/tools.js';
 import { BROWSER } from '../ui/src/lib/browser-strings.js';
 import { isBrowserDeniedNote } from '../ui/src/lib/browser-tools.js';
 
@@ -580,5 +581,23 @@ describe('browser result text: page copy', () => {
     expect(BROWSER.deniedNote.act.replace('{host}', 'shop.example')).toBe(browserActDeniedNote('shop.example'));
     for (const origin of ['https://shop.example', 'http://localhost:5173', 'https://[::1]:8443'])
       expect(isBrowserDeniedNote(browserActDeniedNote(originHost(origin)))).toBe(true);
+  });
+});
+
+describe('browser result text: what browser_type takes', () => {
+  it('R20 A-2: the not-editable sentence, the browser_type ref and the skill name every role MAIN types into, number fields too', () => {
+    const tool = TEXT_TOOL_DEFINITIONS.find((t) => t.name === 'browser_type') as unknown as {
+      inputSchema: { properties: { ref: { description: string } } };
+    };
+    const skill = readFileSync(
+      fileURLToPath(new URL('../skills/own/portato/skills/browser-tools/SKILL.md', import.meta.url)),
+      'utf8',
+    )
+      .split('\n')
+      .find((line) => line.startsWith('| not-editable |'));
+    for (const text of [BROWSER_ERROR_SENTENCES['not-editable'], tool.inputSchema.properties.ref.description, skill]) {
+      for (const role of ['textbox', 'searchbox', 'password', 'combobox', 'spinbutton'])
+        expect(text, role).toContain(role);
+    }
   });
 });
