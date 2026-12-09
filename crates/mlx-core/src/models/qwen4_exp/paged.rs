@@ -3194,6 +3194,11 @@ impl Inner {
                     && crate::accelerator::cuda_ops_available()
                     && super::cuda_qwen4_fast_enabled())
         });
+        let had_turn = self.prefix_states.turns.contains_key(&seq);
+        let had_open_cursor = self
+            .disk
+            .as_ref()
+            .is_some_and(|disk| disk.has_open_cursor(seq));
         if let Some(disk) = self.disk.as_mut() {
             disk.drops(memory_drops(&self.prefix_states.counters));
             if let Some(id) = expedite {
@@ -3202,12 +3207,15 @@ impl Inner {
             disk.close(seq);
         }
         self.prefix_states.end_turn(seq);
-        if let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.decoder.paged.as_mut()) {
-            // Always run `step_now` at turn close so closed cursors, blocks
-            // beyond `MAX_PINNED_BLOCKS`, and due state points never strand or
-            // accumulate under exclusive or overlapping Metal turns. On macOS
-            // `StorageModeShared`, `PoolBlocks` pins blocks asynchronously onto
-            // `qwen4-prefix-parker` without copying KV bytes on `mlx-model`.
+        if (had_turn || had_open_cursor || expedite.is_some())
+            && let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.decoder.paged.as_mut())
+        {
+            // Run `step_now` when an active prefix turn/cursor actually closed
+            // (or a final state was expedited) so closed cursors, blocks beyond
+            // `MAX_PINNED_BLOCKS`, and due state points never strand under
+            // exclusive or overlapping Metal turns, while skipping redundant
+            // synchronous passes on fresh turn admission (`prime_prefix_state_inner`)
+            // and already-closed finalize/evict calls.
             disk.step_now(&mut self.prefix_states.store, adapter);
         }
         self.telemetry.sync(&self.prefix_states);

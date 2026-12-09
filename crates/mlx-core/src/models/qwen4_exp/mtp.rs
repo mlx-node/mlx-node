@@ -1569,6 +1569,10 @@ impl Inner {
         let mut committed_taps = Vec::new();
         let mut synced = false;
         let mut any_checkpoint_queued = false;
+        let direct_identity_ready = self
+            .decoder
+            .weights
+            .direct_identity_ready(self.decoder.config.num_hidden_layers);
         for row in rows {
             results.push((|| {
                 // Phase 1: validate pending transaction & `row.keep` BEFORE
@@ -1662,11 +1666,7 @@ impl Inner {
                         // during verify; materialize the tiny rebuilt `ple_conv` /
                         // `index_tail` slices here BEFORE mutating state or rolling
                         // back KV. Direct-mode Metal keeps them lazy (zero extra syncs!).
-                        if !self
-                            .decoder
-                            .weights
-                            .direct_identity_ready(self.decoder.config.num_hidden_layers)
-                        {
+                        if !direct_identity_ready {
                             let lazy_frontier: Vec<&MxArray> = prepared
                                 .arrays()
                                 .into_iter()

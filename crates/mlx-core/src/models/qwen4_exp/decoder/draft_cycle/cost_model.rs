@@ -1674,9 +1674,12 @@ impl WaveCostModel {
     }
 
     /// Jointly select per-lane verify row counts AFTER `propose_with_batched`
-    /// has already executed: treats `propose_ms = 0.0` (sunk cost!) so already-
-    /// computed drafts that beat `L / verify[L][L] * MINIMUM_SPEEDUP` are never
-    /// discarded back to `[1; n]`.
+    /// has already executed: sizes speculative depth against steady-state
+    /// `propose_ms[L]` (avoiding the downward sizing bias caused by inflating
+    /// `E / verify[T]` with `propose_ms = 0.0`), while falling back to sunk
+    /// `propose_ms = 0.0` whenever steady-state would discard to `[1; n]` so
+    /// already-computed drafts that beat `L / verify[L][L] * MINIMUM_SPEEDUP`
+    /// are never discarded.
     pub fn select_wave_rows_sunk_for_ctx(
         &self,
         lanes: &[WaveLaneSpec<'_>],
@@ -1696,11 +1699,7 @@ impl WaveCostModel {
             return Vec::new();
         }
         if n == 1 || n > MAX_LANES {
-            let propose_ms = if sunk_propose {
-                0.0
-            } else {
-                self.propose_ms[1]
-            };
+            let steady_propose_ms = self.propose_ms[1];
             let verify_row = self.effective_verify_row_for_ctx(1, MAX_ROWS_PER_LANE, ctx_len);
             let ar_ms = verify_row[1];
             return lanes
@@ -1715,15 +1714,29 @@ impl WaveCostModel {
                         .iter()
                         .map(|&cost| (cost > 0.0).then_some(cost))
                         .collect();
-                    choose_verification_lengths(
+                    let steady = choose_verification_lengths(
                         &[cond.as_slice()],
                         &costs,
-                        propose_ms,
+                        steady_propose_ms,
                         ar_ms,
                         MINIMUM_SPEEDUP,
                     )
                     .and_then(|lengths| lengths.first().copied())
-                    .map_or(1, |proposals| proposals + 1)
+                    .unwrap_or(0);
+                    let proposals = if steady > 0 || !sunk_propose {
+                        steady
+                    } else {
+                        choose_verification_lengths(
+                            &[cond.as_slice()],
+                            &costs,
+                            0.0,
+                            ar_ms,
+                            MINIMUM_SPEEDUP,
+                        )
+                        .and_then(|lengths| lengths.first().copied())
+                        .unwrap_or(0)
+                    };
+                    proposals + 1
                 })
                 .collect();
         }
@@ -1757,14 +1770,15 @@ impl WaveCostModel {
             .map(|spec| conditional_probs(&spec.kept, spec.confidence, spec.cap))
             .collect();
 
-        let propose_ms = if sunk_propose {
-            0.0
-        } else {
-            self.propose_ms[n]
-        };
+        let steady_propose_ms = self.propose_ms[n];
         let verify_row = self.effective_verify_row_for_ctx(n, max_t, ctx_len);
 
         // Pure adaptive wave: invoke the shared engine optimizer directly.
+        // When `sunk_propose` is true, size speculative depth against
+        // steady-state `steady_propose_ms` first so multi-wave optimal depth
+        // is not shaved down by an inflated `E / verify[T]` hurdle; only fall
+        // back to `propose_ms = 0.0` when steady-state would discard to
+        // `[1; n]`, ensuring already-computed profitable drafts are kept.
         if lanes.iter().all(|spec| spec.adaptive) {
             let cond_refs: Vec<&[f32]> = per_lane_cond.iter().map(Vec::as_slice).collect();
             let costs: Vec<Option<f64>> = verify_row[..=max_t]
@@ -1772,15 +1786,25 @@ impl WaveCostModel {
                 .map(|&cost| (cost > 0.0).then_some(cost))
                 .collect();
             let ar_ms = verify_row[n];
-            return choose_verification_lengths(
+            let steady = choose_verification_lengths(
                 &cond_refs,
                 &costs,
-                propose_ms,
+                steady_propose_ms,
                 ar_ms,
                 MINIMUM_SPEEDUP,
-            )
-            .map(|drafts| drafts.into_iter().map(|d| d + 1).collect())
-            .unwrap_or_else(|| vec![1; n]);
+            );
+            let chosen = if !sunk_propose
+                || steady
+                    .as_ref()
+                    .is_some_and(|drafts| drafts.iter().any(|&d| d > 0))
+            {
+                steady
+            } else {
+                choose_verification_lengths(&cond_refs, &costs, 0.0, ar_ms, MINIMUM_SPEEDUP)
+            };
+            return chosen
+                .map(|drafts| drafts.into_iter().map(|d| d + 1).collect())
+                .unwrap_or_else(|| vec![1; n]);
         }
 
         // Mixed wave: pin fixed-depth lanes at `cap_i + 1` rows (clamped fairly
@@ -1799,70 +1823,83 @@ impl WaveCostModel {
             })
             .collect();
 
-        let mut drafts = vec![0usize; n];
-        let mut queries = n;
+        let mut base_drafts = vec![0usize; n];
+        let mut base_queries = n;
         for (i, spec) in lanes.iter().enumerate() {
             if !spec.adaptive {
                 let fixed_drafts = spec.cap.min(MAX_ROWS_PER_LANE - 1);
-                drafts[i] = fixed_drafts;
-                queries += fixed_drafts;
+                base_drafts[i] = fixed_drafts;
+                base_queries += fixed_drafts;
             }
         }
-        while queries > max_t {
-            if let Some((idx, _)) = drafts
+        while base_queries > max_t {
+            if let Some((idx, _)) = base_drafts
                 .iter()
                 .enumerate()
                 .filter(|&(i, d)| !lanes[i].adaptive && *d > 0)
                 .max_by_key(|(_, d)| **d)
             {
-                drafts[idx] -= 1;
-                queries -= 1;
+                base_drafts[idx] -= 1;
+                base_queries -= 1;
             } else {
                 break;
             }
         }
-        let mut expected = 0.0f64;
+        let mut base_expected = 0.0f64;
         for (i, spec) in lanes.iter().enumerate() {
-            expected += 1.0;
+            base_expected += 1.0;
             if !spec.adaptive {
-                expected += survival[i][..drafts[i]].iter().sum::<f64>();
+                base_expected += survival[i][..base_drafts[i]].iter().sum::<f64>();
             }
         }
 
-        let mut best = drafts.clone();
-        let base_verify = verify_row[queries];
-        let mut best_rate = if queries == n {
-            expected / base_verify * MINIMUM_SPEEDUP
-        } else {
-            expected / (propose_ms + base_verify)
+        let solve_mixed = |propose_ms: f64| -> Vec<usize> {
+            let mut drafts = base_drafts.clone();
+            let mut queries = base_queries;
+            let mut expected = base_expected;
+            let mut best = drafts.clone();
+            let base_verify = verify_row[queries];
+            let mut best_rate = if queries == n {
+                expected / base_verify * MINIMUM_SPEEDUP
+            } else {
+                expected / (propose_ms + base_verify)
+            };
+
+            loop {
+                let next = survival
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| lanes[i].adaptive)
+                    .filter_map(|(i, s)| s.get(drafts[i]).map(|&p| (i, p)))
+                    .max_by(|(a, pa), (b, pb)| pa.total_cmp(pb).then_with(|| b.cmp(a)));
+                let Some((lane_idx, probability)) = next else {
+                    break;
+                };
+                drafts[lane_idx] += 1;
+                queries += 1;
+                expected += probability;
+                if queries > max_t {
+                    break;
+                }
+                let verify_ms = verify_row[queries];
+                if !verify_ms.is_finite() || verify_ms <= 0.0 {
+                    continue;
+                }
+                let rate = expected / (propose_ms + verify_ms);
+                if rate > best_rate {
+                    best_rate = rate;
+                    best.clone_from(&drafts);
+                }
+            }
+            best
         };
 
-        loop {
-            let next = survival
-                .iter()
-                .enumerate()
-                .filter(|&(i, _)| lanes[i].adaptive)
-                .filter_map(|(i, s)| s.get(drafts[i]).map(|&p| (i, p)))
-                .max_by(|(a, pa), (b, pb)| pa.total_cmp(pb).then_with(|| b.cmp(a)));
-            let Some((lane_idx, probability)) = next else {
-                break;
-            };
-            drafts[lane_idx] += 1;
-            queries += 1;
-            expected += probability;
-            if queries > max_t {
-                break;
-            }
-            let verify_ms = verify_row[queries];
-            if !verify_ms.is_finite() || verify_ms <= 0.0 {
-                continue;
-            }
-            let rate = expected / (propose_ms + verify_ms);
-            if rate > best_rate {
-                best_rate = rate;
-                best.clone_from(&drafts);
-            }
-        }
+        let steady = solve_mixed(steady_propose_ms);
+        let best = if !sunk_propose || steady.iter().any(|&d| d > 0) {
+            steady
+        } else {
+            solve_mixed(0.0)
+        };
 
         best.into_iter().map(|d| d + 1).collect()
     }

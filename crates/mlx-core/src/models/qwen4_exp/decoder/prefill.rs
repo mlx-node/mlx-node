@@ -9,6 +9,7 @@ pub(in super::super) struct GroupPass {
     pub(in super::super) async_window: bool,
     pub(in super::super) submit_span: usize,
     pub(in super::super) defer_final: bool,
+    pub(in super::super) metal_paced: bool,
 }
 
 /// Paused mid-layer state for a budgeted prefill pass so decoding lanes can
@@ -624,6 +625,7 @@ impl Decoder {
             async_window,
             submit_span,
             defer_final,
+            metal_paced: _,
         } = pass;
         if self.config.linear(i) {
             return Ok(());
@@ -794,6 +796,7 @@ impl Decoder {
                     i,
                     normed.as_ref(),
                     carry_next_norm,
+                    pass.metal_paced,
                 )?;
                 streams[w] = next_stream;
                 if carry_next_norm {
@@ -1089,6 +1092,7 @@ impl Decoder {
                     async_window,
                     submit_span,
                     defer_final,
+                    metal_paced: false,
                 };
                 self.group_layer(
                     i,
@@ -1418,6 +1422,7 @@ impl Decoder {
             async_window: total > 8 && self.async_device_prefill(),
             submit_span: self.decode_submit_span(),
             defer_final: false,
+            metal_paced: false,
         };
         let run = ResumablePrefill {
             start: base,
@@ -1437,9 +1442,29 @@ impl Decoder {
         self.step_resumable_prefill_pass(run, budget_ms)
     }
 
+    /// Pacing window size (in layers) for [`Self::step_resumable_prefill_pass`].
+    ///
+    /// On Metal contended prefill with a generous time budget (`>= 80 ms`) and
+    /// `<= 48` layers, doubles the pacing window from 4 to 8 layers (still
+    /// aligned to full-attention QSA boundaries) to halve mid-pass GPU window
+    /// flushes and waits; keeps 4 layers on CUDA, tight `< 80 ms` budgets, and
+    /// unbudgeted / >48-layer passes.
+    #[inline]
+    pub fn resumable_prefill_window_layers(
+        metal_paced: bool,
+        budget_ms: f64,
+        layers: usize,
+    ) -> usize {
+        if metal_paced && budget_ms >= 80.0 && layers <= 48 {
+            8
+        } else {
+            4
+        }
+    }
+
     /// Continue a paused [`ResumablePrefill`] for up to `budget_ms`, yielding at
-    /// a full-attention boundary `(i + 1) % 4 == 0` when the budget expires
-    /// before the last layer.
+    /// a full-attention boundary `(i + 1) % window_layers == 0` (4 or 8 layers)
+    /// when the budget expires before the last layer.
     pub fn step_resumable_prefill_pass(
         &mut self,
         mut run: ResumablePrefill,
@@ -1510,12 +1535,31 @@ impl Decoder {
                 decoder.device_routes = DeviceRouteMode::DirectIdentity;
             }
             let layers = run.total_layers;
+            // Contended CUDA and Metal passes (`budget_ms` positive and finite)
+            // use double-buffered 1-window overlap across 4/8-layer boundaries so
+            // `pass_started.elapsed()` reflects real GPU wall time without
+            // introducing mid-pass bubbles. Once at least one window has
+            // completed, pause at `elapsed >= budget_ms * 0.75` before launching
+            // another window so the already-in-flight window drains cleanly
+            // without double-window budget overshoot. Solo/unbudgeted passes
+            // (`budget_ms <= 0` or infinite) keep zero mid-pass barriers for peak
+            // throughput.
+            let metal_paced = crate::accelerator::supports_async_overlap()
+                && !super::super::cuda_qwen4_fast_enabled()
+                && crate::engine::persistence::compiled_forward_backend_available()
+                && budget_ms > 0.0
+                && budget_ms.is_finite();
+            let gpu_paced = (super::super::cuda_qwen4_fast_enabled() || metal_paced)
+                && budget_ms > 0.0
+                && budget_ms.is_finite();
+            let window_layers = Self::resumable_prefill_window_layers(metal_paced, budget_ms, layers);
             let pass_cfg = GroupPass {
                 base: run.start,
                 async_window: (direct_identity || run.tokens.len() > 8)
                     && decoder.async_device_prefill(),
                 submit_span: decoder.decode_submit_span(),
                 defer_final: direct_identity || super::super::cuda_qwen4_fast_enabled(),
+                metal_paced,
             };
             run.pass_cfg = pass_cfg;
             let tokens_slice: Vec<u32> = run.tokens.clone();
@@ -1535,28 +1579,11 @@ impl Decoder {
             // across pause yields; drops cleanly with `aborted = true` if paused
             // or errored).
             let mut pending_ple: Option<ple::PendingPleBatch> = None;
-            // Contended CUDA and Metal passes (`budget_ms` positive and finite)
-            // use double-buffered 1-window overlap across 4-layer boundaries so
-            // `pass_started.elapsed()` reflects real GPU wall time without
-            // introducing mid-pass bubbles. Once at least one window has
-            // completed, pause at `elapsed >= budget_ms * 0.75` before launching
-            // another 4-layer window so the already-in-flight window drains
-            // cleanly without double-window budget overshoot. Solo/unbudgeted
-            // passes (`budget_ms <= 0` or infinite) keep zero mid-pass barriers
-            // for peak throughput.
-            let metal_paced = crate::accelerator::supports_async_overlap()
-                && !super::super::cuda_qwen4_fast_enabled()
-                && crate::engine::persistence::compiled_forward_backend_available()
-                && budget_ms > 0.0
-                && budget_ms.is_finite();
-            let gpu_paced = (super::super::cuda_qwen4_fast_enabled() || metal_paced)
-                && budget_ms > 0.0
-                && budget_ms.is_finite();
             let mut prev_barrier: Option<Vec<MxArray>> = None;
             let mut completed_windows: usize = 0;
             for i in run.next_layer..layers {
                 decoder.check_cancelled()?;
-                let at_yield_boundary = (i + 1).is_multiple_of(4) && i + 1 < layers;
+                let at_yield_boundary = (i + 1).is_multiple_of(window_layers) && i + 1 < layers;
                 let pause_threshold = if gpu_paced && completed_windows >= 1 {
                     budget_ms * 0.75
                 } else {
@@ -1607,7 +1634,8 @@ impl Decoder {
                         {
                             true
                         } else {
-                            let window_start = i.saturating_sub(3).max(run.next_layer);
+                            let window_start =
+                                i.saturating_sub(window_layers - 1).max(run.next_layer);
                             let mut curr: Vec<MxArray> = Vec::new();
                             curr.extend(run.streams.iter().cloned());
                             if let Some(ref n) = run.prefill_normed {

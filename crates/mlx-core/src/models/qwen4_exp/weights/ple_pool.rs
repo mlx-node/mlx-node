@@ -13,7 +13,7 @@ use std::io;
 use std::mem::ManuallyDrop;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 
@@ -44,6 +44,171 @@ pub const PLE_AUTO_PIN_SAFETY_MARGIN_BYTES: u64 = 24u64 << 30;
 /// Maximum batch size served synchronously on the calling thread from a
 /// [`PinnedPleTable`] (zero syscalls, zero mutexes, zero worker wakeups).
 pub const PINNED_PLE_SYNC_MAX_ROWS: usize = 64;
+
+/// Process-wide host RAM bytes currently reserved by live or in-flight
+/// [`PinnedPleTable`] allocations across all loaded [`super::Store`] instances.
+static PINNED_PLE_TOTAL_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide host RAM bytes currently reserved by in-flight [`PinnedPleTable`]
+/// loads whose pages have not yet finished faulting into `host.anonymous`.
+static PINNED_PLE_IN_FLIGHT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic counter bumped whenever an in-flight PLE reservation is published
+/// or transitions to resident so host-gated admission checks can detect a
+/// mid-sample change and never pair a stale in-flight read with `host_memory()`.
+static PINNED_PLE_RESIDENCY_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Serializes host-RAM GGUF PLE admission check -> reservation publication
+/// across all callers (including direct `Store` helper calls outside
+/// `pool_growth_lock()`). Never held across buffer allocation or file reads.
+/// Lock order: `pool_growth_lock` -> `ple_pin_admission_lock` -> `coordinator`.
+pub(crate) fn ple_pin_admission_lock() -> &'static Mutex<()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    &LOCK
+}
+
+/// Total host RAM bytes currently held (or being loaded) by all
+/// [`PinnedPleTable`] instances in this process.
+#[inline]
+pub fn total_pinned_ple_bytes() -> u64 {
+    PINNED_PLE_TOTAL_BYTES.load(Ordering::Acquire)
+}
+
+/// Total host RAM bytes currently reserved by in-flight [`PinnedPleTable`]
+/// loads that have not yet finished faulting into host RAM.
+#[inline]
+pub fn in_flight_pinned_ple_bytes() -> u64 {
+    PINNED_PLE_IN_FLIGHT_BYTES.load(Ordering::Acquire)
+}
+
+/// Monotonic residency transition epoch for [`PinnedPleReservation::mark_resident`].
+#[inline]
+pub fn pinned_ple_residency_epoch() -> u64 {
+    PINNED_PLE_RESIDENCY_EPOCH.load(Ordering::Acquire)
+}
+
+/// Total pinned PLE bytes in this process that share the device's unified
+/// memory pool (`0` on discrete GPUs where host `Box<[u8]>` does not consume
+/// device VRAM).
+#[inline]
+pub fn total_pinned_ple_unified_bytes() -> u64 {
+    if crate::accelerator::caps().is_unified_memory {
+        total_pinned_ple_bytes()
+    } else {
+        0
+    }
+}
+
+/// RAII reservation keeping [`PINNED_PLE_TOTAL_BYTES`],
+/// [`PINNED_PLE_IN_FLIGHT_BYTES`], and (on unified memory)
+/// [`crate::cache_limit::CacheLimitCoordinator::register_host_pool`] accurate
+/// across in-flight loads, OOM/I/O failures, `Arc<PinnedPleTable>` clones, and
+/// final drops.
+pub(crate) struct PinnedPleReservation {
+    bytes: u64,
+    in_flight: bool,
+    // Declared after `bytes` (and inside `PinnedPleTable`, after `data`) so
+    // host memory frees before `PINNED_PLE_TOTAL_BYTES` is decremented in
+    // `Drop::drop`, and `_host_pool_guard` then drops automatically to
+    // unregister from `CacheLimitCoordinator`.
+    _host_pool_guard: Option<crate::cache_limit::HostPoolCacheLimitGuard>,
+}
+
+impl PinnedPleReservation {
+    #[inline]
+    pub(crate) fn new(bytes: u64) -> Self {
+        let in_flight = bytes > 0;
+        if in_flight {
+            PINNED_PLE_TOTAL_BYTES.fetch_add(bytes, Ordering::AcqRel);
+            PINNED_PLE_IN_FLIGHT_BYTES.fetch_add(bytes, Ordering::AcqRel);
+            PINNED_PLE_RESIDENCY_EPOCH.fetch_add(1, Ordering::AcqRel);
+        }
+        // Lock ordering (`cache_limit.rs`): callers holding `pool_growth_lock()`
+        // may safely acquire `CacheLimitCoordinator`'s mutex here
+        // (`pool_growth_lock` -> `coordinator` mutex).
+        let _host_pool_guard = (bytes > 0 && crate::accelerator::caps().is_unified_memory)
+            .then(|| crate::cache_limit::coordinator().register_host_pool(bytes));
+        Self {
+            bytes,
+            in_flight,
+            _host_pool_guard,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Transition this reservation from in-flight to resident once all table
+    /// pages have been faulted into host RAM so host-gated probes stop
+    /// subtracting it on top of `host.non_reclaimable()`.
+    #[inline]
+    pub(crate) fn mark_resident(&mut self) {
+        if self.in_flight && self.bytes > 0 {
+            PINNED_PLE_IN_FLIGHT_BYTES.fetch_sub(self.bytes, Ordering::AcqRel);
+            PINNED_PLE_RESIDENCY_EPOCH.fetch_add(1, Ordering::AcqRel);
+            self.in_flight = false;
+        }
+    }
+}
+
+impl Drop for PinnedPleReservation {
+    fn drop(&mut self) {
+        if self.in_flight && self.bytes > 0 {
+            PINNED_PLE_IN_FLIGHT_BYTES.fetch_sub(self.bytes, Ordering::AcqRel);
+            self.in_flight = false;
+        }
+        if self.bytes > 0 {
+            PINNED_PLE_TOTAL_BYTES.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Reserve `bytes` of host-pinned PLE memory up front in
+/// [`PINNED_PLE_TOTAL_BYTES`] and (on unified memory)
+/// [`crate::cache_limit::CacheLimitCoordinator`], before allocating or reading
+/// the table.
+#[inline]
+pub(crate) fn reserve_pinned_ple(bytes: u64) -> PinnedPleReservation {
+    PinnedPleReservation::new(bytes)
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+type TestBarrier = (Arc<(Mutex<bool>, Condvar)>, Arc<(Mutex<bool>, Condvar)>);
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static PLE_PIN_LOAD_BARRIER: std::cell::RefCell<Option<TestBarrier>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// RAII guard restoring the thread-local PLE pin load barrier on drop.
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct PlePinLoadBarrierGuard(Option<TestBarrier>);
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Drop for PlePinLoadBarrierGuard {
+    fn drop(&mut self) {
+        PLE_PIN_LOAD_BARRIER.with(|cell| {
+            *cell.borrow_mut() = self.0.take();
+        });
+    }
+}
+
+/// Temporarily install a deterministic barrier inside
+/// [`PinnedPleTable::load_from_file_with_reservation`] on the current thread.
+/// Right before allocating the table buffer and reading chunks, it sets
+/// `entered` to `true` (notifying its condvar) and blocks until `release`
+/// becomes `true`.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn scoped_ple_pin_load_barrier(
+    entered: Arc<(Mutex<bool>, Condvar)>,
+    release: Arc<(Mutex<bool>, Condvar)>,
+) -> PlePinLoadBarrierGuard {
+    let prev = PLE_PIN_LOAD_BARRIER.with(|cell| cell.borrow_mut().replace((entered, release)));
+    PlePinLoadBarrierGuard(prev)
+}
 
 /// Auto-size [`PleRowCache`] payload (MiB) from host physical memory:
 /// - `>= 64 GiB`: 512 MiB
@@ -122,6 +287,72 @@ pub const fn should_pin_ple(
                 && free_headroom_bytes >= ple_bytes.saturating_add(PLE_AUTO_PIN_SAFETY_MARGIN_BYTES)
         }
     }
+}
+
+/// Compute host RAM headroom (bytes) available for auto-pinning a raw
+/// quantized GGUF PLE table, aligned with `memory::direct_gate_beside` and
+/// `memory::bank_gate_beside`:
+///
+/// - `other_pinned_ple_bytes` is the total host RAM reserved by *other*
+///   stores' live or in-flight [`PinnedPleTable`] allocations not already
+///   included in `self_mlx_bytes`.
+/// - `in_flight_ple_bytes` is the subset of `own_present` reserved by in-flight
+///   [`PinnedPleTable`] loads whose pages have not yet faulted into
+///   `host.non_reclaimable()`.
+/// - When `ignores_other_apps` is `true` (live macOS Metal), other apps' host
+///   memory is not subtracted; only this process's MLX footprint, sibling
+///   pinned PLE tables, and this store's remaining `hot_bytes` load are
+///   subtracted from `host.physical`.
+/// - When `ignores_other_apps` is `false` (non-Metal / Linux / host-gated
+///   tests), `host.non_reclaimable()` already counts resident sibling pinned
+///   PLE bytes inside `host.anonymous`, so `resident_own_present`
+///   (`own_present - in_flight_ple_bytes`) is excluded from `other_anon`
+///   (preventing compression credit on our own resident footprint) without
+///   subtracting resident PLE bytes a second time, while `in_flight_ple_bytes`
+///   is subtracted explicitly on top of `non_reclaimable` so unfaulted
+///   in-flight reservations cannot be masked by other apps' `non_reclaimable`.
+/// - If `active_ceiling_unified` is already set on unified memory, headroom is
+///   also clamped to `ceiling - own_footprint`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn ple_auto_pin_headroom_bytes(
+    host: &crate::utils::host::HostMemory,
+    ignores_other_apps: bool,
+    self_mlx_bytes: u64,
+    own_resident_bytes: u64,
+    other_pinned_ple_bytes: u64,
+    in_flight_ple_bytes: u64,
+    hot_bytes: u64,
+    active_ceiling_unified: Option<u64>,
+) -> u64 {
+    let remaining_model_load = hot_bytes.saturating_sub(own_resident_bytes);
+    let own_present = self_mlx_bytes
+        .max(own_resident_bytes)
+        .saturating_add(other_pinned_ple_bytes);
+    let own_footprint = own_present.saturating_add(remaining_model_load);
+    let mut headroom = if ignores_other_apps {
+        host.physical.saturating_sub(own_footprint)
+    } else {
+        let resident_own_present = own_present.saturating_sub(in_flight_ple_bytes);
+        let other_anon = host
+            .anonymous
+            .saturating_sub(host.purgeable)
+            .saturating_sub(resident_own_present);
+        let credit = host.compressible_spare_credit_for(other_anon);
+        let non_reclaimable = host
+            .non_reclaimable()
+            .saturating_sub(credit)
+            .max(resident_own_present);
+        host.physical
+            .saturating_sub(non_reclaimable)
+            .saturating_sub(in_flight_ple_bytes)
+            .saturating_sub(remaining_model_load)
+    };
+    if let Some(ceiling) = active_ceiling_unified {
+        let cap_headroom = ceiling.saturating_sub(own_footprint);
+        headroom = headroom.min(cap_headroom);
+    }
+    headroom
 }
 
 /// Resolve [`PleRowCache`] payload budget (MiB), respecting `MLX_QWEN4_PLE_CACHE_MB`
@@ -777,25 +1008,19 @@ pub struct PinnedPleTable {
     pub row_bytes: usize,
     pub total_rows: usize,
     data: Box<[u8]>,
+    // Declared after `data` so `Box<[u8]>` is freed before the process-wide
+    // reservation counter is decremented and the host pool guard unregisters on `Drop`.
+    _reservation: PinnedPleReservation,
 }
 
 impl PinnedPleTable {
-    /// Sequentially load an entire quantized GGUF PLE table into contiguous
-    /// host RAM in `8 MiB` chunks.
-    ///
-    /// On macOS, opens a temporary same-inode descriptor with `F_NOCACHE = 1`
-    /// and `F_RDAHEAD = 0` and issues 16 KiB-aligned reads (falling back to
-    /// `file` if unavailable) so reading 5–15 GiB does not evict the OS page
-    /// cache with a duplicate copy of the file.
-    pub fn load_from_file(
-        file: &File,
-        path: PathBuf,
+    fn validate_geometry(
         table_offset: u64,
         format: InlinePleFormat,
         width: usize,
         row_bytes: usize,
         total_rows: usize,
-    ) -> io::Result<Self> {
+    ) -> io::Result<(usize, u64)> {
         if width == 0
             || !width.is_multiple_of(32)
             || row_bytes != (width / 32) * format.block_bytes()
@@ -818,6 +1043,86 @@ impl PinnedPleTable {
                     "PinnedPleTable offset overflow",
                 )
             })?;
+        Ok((total_bytes, end_off))
+    }
+
+    /// Sequentially load an entire quantized GGUF PLE table into contiguous
+    /// host RAM in `8 MiB` chunks.
+    ///
+    /// On macOS, opens a temporary same-inode descriptor with `F_NOCACHE = 1`
+    /// and `F_RDAHEAD = 0` and issues 16 KiB-aligned reads (falling back to
+    /// `file` if unavailable) so reading 5–15 GiB does not evict the OS page
+    /// cache with a duplicate copy of the file.
+    pub fn load_from_file(
+        file: &File,
+        path: PathBuf,
+        table_offset: u64,
+        format: InlinePleFormat,
+        width: usize,
+        row_bytes: usize,
+        total_rows: usize,
+    ) -> io::Result<Self> {
+        let (total_bytes, _) =
+            Self::validate_geometry(table_offset, format, width, row_bytes, total_rows)?;
+        let reservation = PinnedPleReservation::new(total_bytes as u64);
+        Self::load_from_file_with_reservation(
+            file,
+            path,
+            table_offset,
+            format,
+            width,
+            row_bytes,
+            total_rows,
+            reservation,
+        )
+    }
+
+    /// Like [`Self::load_from_file`], adopting a pre-registered
+    /// [`PinnedPleReservation`] so callers can publish the reservation under
+    /// `pool_growth_lock()` and run the multi-GiB allocation and chunk reads
+    /// after releasing `pool_growth_lock()`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_from_file_with_reservation(
+        file: &File,
+        path: PathBuf,
+        table_offset: u64,
+        format: InlinePleFormat,
+        width: usize,
+        row_bytes: usize,
+        total_rows: usize,
+        mut reservation: PinnedPleReservation,
+    ) -> io::Result<Self> {
+        let (total_bytes, end_off) =
+            Self::validate_geometry(table_offset, format, width, row_bytes, total_rows)?;
+        if reservation.bytes() != total_bytes as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "PinnedPleTable reservation ({} B) does not match table size ({total_bytes} B)",
+                    reservation.bytes()
+                ),
+            ));
+        }
+
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            let barrier = PLE_PIN_LOAD_BARRIER.with(|cell| cell.borrow_mut().take());
+            if let Some((entered, release)) = barrier {
+                {
+                    let (mu, cv) = &*entered;
+                    let mut reached = mu.lock().unwrap_or_else(|e| e.into_inner());
+                    *reached = true;
+                    cv.notify_all();
+                }
+                {
+                    let (mu, cv) = &*release;
+                    let mut go = mu.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*go {
+                        go = cv.wait(go).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+            }
+        }
 
         let mut buf: Vec<u8> = Vec::new();
         buf.try_reserve_exact(total_bytes).map_err(|e| {
@@ -900,6 +1205,7 @@ impl PinnedPleTable {
             }
         }
 
+        reservation.mark_resident();
         Ok(Self {
             path,
             table_offset,
@@ -908,6 +1214,7 @@ impl PinnedPleTable {
             row_bytes,
             total_rows,
             data: buf.into_boxed_slice(),
+            _reservation: reservation,
         })
     }
 

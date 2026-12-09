@@ -38,6 +38,57 @@ pub const fn verify_lane_max_total_rows_for(cuda_fast: bool) -> usize {
     }
 }
 
+/// Push `arr` into `out` only if its underlying MLX handle has not been queued
+/// yet (`seen`) AND it still has pending lazy work (`!mlx_array_is_available`).
+#[inline]
+fn push_unique_unevaluated<'a>(
+    arr: &'a MxArray,
+    out: &mut Vec<&'a MxArray>,
+    seen: &mut std::collections::HashSet<usize>,
+) {
+    let ptr = arr.as_raw_ptr() as usize;
+    if seen.insert(ptr) && !unsafe { mlx_sys::mlx_array_is_available(arr.as_raw_ptr()) } {
+        out.push(arr);
+    }
+}
+
+/// Push any unevaluated pre-wave cache arrays from `cache` into `out`, skipping
+/// already-materialized handles and skipping lazy per-lane `conv` views whose
+/// shared `conv_origin` batch buffer is already evaluated (reused directly via
+/// coalesced `conv_in_lane_idx` on the next wave).
+fn push_pending_cache_arrays<'a>(
+    cache: &'a LayerCache,
+    out: &mut Vec<&'a MxArray>,
+    seen: &mut std::collections::HashSet<usize>,
+) {
+    if let Some(conv) = &cache.conv {
+        let backed_by_available_origin =
+            cache
+                .conv_origin
+                .as_ref()
+                .is_some_and(|(weak_h, shared_buf, _)| {
+                    weak_h
+                        .upgrade()
+                        .is_some_and(|h| std::sync::Arc::ptr_eq(&h, &conv.handle))
+                        && unsafe { mlx_sys::mlx_array_is_available(shared_buf.as_raw_ptr()) }
+                });
+        if !backed_by_available_origin {
+            push_unique_unevaluated(conv, out, seen);
+        }
+    }
+    for arr in cache
+        .recurrent
+        .iter()
+        .chain(cache.ple_conv.iter())
+        .chain(cache.keys.iter())
+        .chain(cache.values.iter())
+        .chain(cache.index_keys.iter())
+        .chain(cache.index_tail.iter())
+    {
+        push_unique_unevaluated(arr, out, seen);
+    }
+}
+
 #[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static TEST_FAIL_LANE_START_AFTER_RECORD: std::cell::Cell<usize> =
@@ -361,12 +412,7 @@ impl Decoder {
                     }
                 }
             }
-            let mid_layer = if layers >= 8 { layers / 2 } else { 24 };
-            let should_submit = if direct_metal || direct_cuda {
-                i == 0 || (layers > 8 && i == 4) || i + 1 == mid_layer
-            } else {
-                true
-            };
+            let should_submit = self.verify_lanes_should_submit(i, direct_metal, direct_cuda);
             if should_submit {
                 if let Some(ref normed) = carried_normed {
                     let extra = Self::carried_hc_prologue_arrays(normed);
@@ -525,6 +571,49 @@ impl Decoder {
             lane.state.last_chunk_hidden = vec![x.slice_axis(1, j as i64, j as i64 + 1)?];
         }
         Ok((logits, lane_taps))
+    }
+
+    /// Pure helper deciding whether `verify_lanes_pass` should emit a mid-pass
+    /// async flush after layer `i`.
+    ///
+    /// - Direct CUDA: preserves `L0`, `L4` (when `layers > 8`), and mid-pass.
+    /// - Direct Metal: drops the mid-pass flush (matching `decode_should_submit`),
+    ///   and when PLE is host-pinned (`ple_pinned == true`, zero disk PLE I/O at
+    ///   L1), drops `L0` as well so only `L4` (when `layers > 8`) flushes mid-pass.
+    /// - Non-direct: flushes every layer.
+    #[inline]
+    pub const fn verify_lanes_should_submit_for_ple(
+        layers: usize,
+        i: usize,
+        direct_metal: bool,
+        direct_cuda: bool,
+        ple_pinned: bool,
+    ) -> bool {
+        if direct_cuda {
+            let mid_layer = if layers >= 8 { layers / 2 } else { 24 };
+            i == 0 || (layers > 8 && i == 4) || i + 1 == mid_layer
+        } else if direct_metal {
+            (!ple_pinned && i == 0) || (layers > 8 && i == 4)
+        } else {
+            true
+        }
+    }
+
+    /// Whether `verify_lanes_pass` should emit a mid-pass flush after layer `i`.
+    #[inline]
+    pub fn verify_lanes_should_submit(
+        &self,
+        i: usize,
+        direct_metal: bool,
+        direct_cuda: bool,
+    ) -> bool {
+        Self::verify_lanes_should_submit_for_ple(
+            self.config.num_hidden_layers,
+            i,
+            direct_metal,
+            direct_cuda,
+            self.weights.pinned_ple_bytes() > 0,
+        )
     }
 
     /// Batched speculative verification across `1..=LANE_ROWS` lanes (`1..=32`
@@ -1727,12 +1816,7 @@ impl Decoder {
                     }
                 }
             }
-            let mid_layer = if layers >= 8 { layers / 2 } else { 24 };
-            let should_submit = if direct_metal || direct_cuda {
-                i == 0 || (layers > 8 && i == 4) || i + 1 == mid_layer
-            } else {
-                true
-            };
+            let should_submit = self.verify_lanes_should_submit(i, direct_metal, direct_cuda);
             if should_submit {
                 if let Some(ref normed) = carried_normed {
                     let extra = Self::carried_hc_prologue_arrays(normed);
@@ -1807,53 +1891,82 @@ impl Decoder {
         let planes = self.index_planes.take().unwrap_or_default();
         if routes.is_none() && direct_metal {
             // Direct-mode Metal: ONE merged barrier flushing dirty KV/index pool
-            // writes + settled pre-wave states + tiny tapes + taps + planes +
-            // `&logits` (LAST, mirroring CUDA `verify_lanes`) so `output_hc +
-            // lm_head` co-schedule in CB #1 with zero redundant second pool-write
-            // barrier. Mark pool writes clean ONLY after submission succeeds.
+            // writes + unevaluated pre-wave states + deduplicated tiny tapes +
+            // taps + planes + `&logits` (LAST, mirroring CUDA `verify_lanes`) so
+            // `output_hc + lm_head` co-schedule in CB #1 with zero redundant
+            // second pool-write barrier. Mark pool writes clean ONLY after
+            // submission succeeds.
             let pool_writes = self
                 .paged
                 .as_ref()
                 .ok_or_else(|| Error::from_reason("Qwen4 verify_lanes has no paged cache"))?
                 .pending_pool_write_arrays_for_eval();
-            let mut state_and_taps: Vec<&MxArray> = Vec::new();
+            let include_hidden_rows = tap_layers.is_empty();
+            let mut state_and_taps: Vec<&MxArray> = Vec::with_capacity(64 + lanes.len() * 96);
+            let mut seen: std::collections::HashSet<usize> =
+                std::collections::HashSet::with_capacity(128 + lanes.len() * 192);
+            seen.insert(x.as_raw_ptr() as usize);
             state_and_taps.push(&x);
-            state_and_taps.extend(pool_writes.iter());
-            for lane in lanes.iter() {
-                state_and_taps.extend(lane.state.caches.iter().flat_map(LayerCache::arrays));
-                if let Some(ticket) = lane.ticket.as_ref() {
-                    state_and_taps.extend(ticket.arrays());
+            for a in &pool_writes {
+                if seen.insert(a.as_raw_ptr() as usize) {
+                    state_and_taps.push(a);
                 }
             }
-            state_and_taps.extend(planes.iter());
-            state_and_taps.push(&logits);
+            for lane in lanes.iter() {
+                for cache in &lane.state.caches {
+                    push_pending_cache_arrays(cache, &mut state_and_taps, &mut seen);
+                }
+                if let Some(ticket) = lane.ticket.as_ref() {
+                    ticket.push_eval_arrays(&mut state_and_taps, &mut seen, include_hidden_rows);
+                }
+            }
+            for p in &planes {
+                push_unique_unevaluated(p, &mut state_and_taps, &mut seen);
+            }
+            if seen.insert(logits.as_raw_ptr() as usize) {
+                state_and_taps.push(&logits);
+            }
             MxArray::flush_graph_barrier_with_context(&state_and_taps, finish_ctx)?;
             if let Some(adapter) = self.paged.as_mut() {
                 adapter.mark_pending_pool_writes_submitted();
             }
         } else if routes.is_none() && direct_cuda {
-            // Direct-mode CUDA: submit dirty KV/index pool writes + settled
-            // states + tiny tapes + taps + planes + logits (LAST, matching
-            // `verify_tree_deferred`) in one non-blocking async batch so
-            // `output_hc + lm_head` execute continuously without splitting into
-            // a separate GPU batch. Mark pool writes clean ONLY after
+            // Direct-mode CUDA: submit dirty KV/index pool writes + unevaluated
+            // states + deduplicated tiny tapes + taps + planes + logits (LAST,
+            // matching `verify_tree_deferred`) in one non-blocking async batch
+            // so `output_hc + lm_head` execute continuously without splitting
+            // into a separate GPU batch. Mark pool writes clean ONLY after
             // submission returns `Ok(())`.
             let pool_writes = self
                 .paged
                 .as_ref()
                 .ok_or_else(|| Error::from_reason("Qwen4 verify_lanes has no paged cache"))?
                 .pending_pool_write_arrays_for_eval();
-            let mut state_and_taps: Vec<&MxArray> = Vec::new();
+            let include_hidden_rows = tap_layers.is_empty();
+            let mut state_and_taps: Vec<&MxArray> = Vec::with_capacity(64 + lanes.len() * 96);
+            let mut seen: std::collections::HashSet<usize> =
+                std::collections::HashSet::with_capacity(128 + lanes.len() * 192);
+            seen.insert(x.as_raw_ptr() as usize);
             state_and_taps.push(&x);
-            state_and_taps.extend(pool_writes.iter());
-            for lane in lanes.iter() {
-                state_and_taps.extend(lane.state.caches.iter().flat_map(LayerCache::arrays));
-                if let Some(ticket) = lane.ticket.as_ref() {
-                    state_and_taps.extend(ticket.arrays());
+            for a in &pool_writes {
+                if seen.insert(a.as_raw_ptr() as usize) {
+                    state_and_taps.push(a);
                 }
             }
-            state_and_taps.extend(planes.iter());
-            state_and_taps.push(&logits);
+            for lane in lanes.iter() {
+                for cache in &lane.state.caches {
+                    push_pending_cache_arrays(cache, &mut state_and_taps, &mut seen);
+                }
+                if let Some(ticket) = lane.ticket.as_ref() {
+                    ticket.push_eval_arrays(&mut state_and_taps, &mut seen, include_hidden_rows);
+                }
+            }
+            for p in &planes {
+                push_unique_unevaluated(p, &mut state_and_taps, &mut seen);
+            }
+            if seen.insert(logits.as_raw_ptr() as usize) {
+                state_and_taps.push(&logits);
+            }
             MxArray::async_eval_arrays_with_context(&state_and_taps, finish_ctx)?;
             if let Some(adapter) = self.paged.as_mut() {
                 adapter.mark_pending_pool_writes_submitted();
@@ -1866,19 +1979,30 @@ impl Decoder {
                     MxArray::concatenate_many(routes.iter().map(|(_, ids)| ids).collect(), Some(0))
                 })
                 .transpose()?;
-            let mut completed: Vec<&MxArray> = Vec::new();
+            let mut completed: Vec<&MxArray> = Vec::with_capacity(64 + lanes.len() * 96);
+            let mut seen: std::collections::HashSet<usize> =
+                std::collections::HashSet::with_capacity(128 + lanes.len() * 192);
+            seen.insert(logits.as_raw_ptr() as usize);
             completed.push(&logits);
-            completed.push(&x);
+            if seen.insert(x.as_raw_ptr() as usize) {
+                completed.push(&x);
+            }
             for lane in lanes.iter() {
-                completed.extend(lane.state.caches.iter().flat_map(LayerCache::arrays));
+                for cache in &lane.state.caches {
+                    push_pending_cache_arrays(cache, &mut completed, &mut seen);
+                }
                 if let Some(ticket) = lane.ticket.as_ref() {
-                    completed.extend(ticket.arrays());
+                    ticket.push_eval_arrays(&mut completed, &mut seen, true);
                 }
             }
-            if let Some(ref t) = tape {
+            if let Some(ref t) = tape
+                && seen.insert(t.as_raw_ptr() as usize)
+            {
                 completed.push(t);
             }
-            completed.extend(planes.iter());
+            for p in &planes {
+                push_unique_unevaluated(p, &mut completed, &mut seen);
+            }
             MxArray::eval_arrays_with_context(&completed, finish_ctx)?;
             self.paged
                 .as_mut()

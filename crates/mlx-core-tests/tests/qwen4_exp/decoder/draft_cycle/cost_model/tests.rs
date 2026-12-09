@@ -1914,3 +1914,46 @@ fn wave_cost_model_supports_six_to_eight_lanes_within_32_row_cap() {
         );
     }
 }
+
+#[test]
+fn sunk_five_lane_selection_preserves_steady_state_depth_and_keeps_profitable_borderline_drafts() {
+    // 5-lane compact CUDA prior: V(T) = 40.0 + 1.7 * T, propose_ms[5] = 9.2 ms.
+    let model = WaveCostModel::with_moe_cuda(256, 8);
+
+    // Case 1: 3rd draft/lane has survival s_3 = 0.80 * 0.70 * 0.52 = 0.2912
+    // (marginal rate 0.2912 / 1.7 = 0.1713), which beats steady-state
+    // E(15)/(9.2 + 65.5) = 0.1580 -> [4,4,4,4,4], whereas myopic sunk
+    // E(15)/65.5 = 0.1802 would shave off 1 row/lane to [3,3,3,3,3].
+    let steady_wave = lanes(5, [0.80, 0.70, 0.52, 0.10, 0.10, 0.10, 0.10], 7);
+    let pre = model.select_wave_rows(&steady_wave);
+    let sunk = model.select_wave_rows_sunk(&steady_wave);
+    assert_eq!(
+        pre,
+        vec![4; 5],
+        "steady-state 5-lane pre-propose optimum must be [4; 5], got {pre:?}"
+    );
+    assert!(
+        sunk.iter().sum::<usize>() >= pre.iter().sum::<usize>(),
+        "5-lane sunk selection ({sunk:?}) must keep at least as many rows as steady-state pre ({pre:?})"
+    );
+    assert_eq!(
+        sunk, pre,
+        "5-lane sunk selection must not shave depth below steady-state optimum"
+    );
+
+    // Case 2: Borderline 5-lane wave where paying propose_ms[5] = 9.2 ms loses
+    // to 1-row AR (E(10)/66.2 = 0.1042 < (5/48.5)*1.05 = 0.1082 -> pre = [1; 5]),
+    // while already-computed drafts beat AR (E(10)/57.0 = 0.1211 > 0.1082 -> sunk = [2; 5]).
+    let borderline_wave = lanes(5, [0.38, 0.25, 0.15, 0.10, 0.05, 0.05, 0.05], 7);
+    assert_eq!(
+        model.select_wave_rows(&borderline_wave),
+        vec![1; 5],
+        "pre-propose with full propose_ms[5] must skip borderline 5-lane wave"
+    );
+    let sunk_borderline = model.select_wave_rows_sunk(&borderline_wave);
+    assert_eq!(
+        sunk_borderline,
+        vec![2; 5],
+        "5-lane sunk selection must never discard already-computed drafts that beat AR"
+    );
+}

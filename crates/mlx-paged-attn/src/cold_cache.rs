@@ -5833,14 +5833,121 @@ fn persist_sidecar(shared: &Shared, sidecar: &ColdSidecar) -> Result<(), String>
     )?)
 }
 
+/// Reusable 16 KiB-aligned bounce buffer size for streaming state objects to
+/// `F_NOCACHE` files on macOS.
+#[cfg(any(target_os = "macos", test))]
+const STATE_ALIGNED_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+
+#[cfg(any(target_os = "macos", test))]
+fn copy_from_pair(first: &[u8], second: &[u8], stream_off: usize, dst: &mut [u8]) {
+    if stream_off >= first.len() {
+        let second_off = stream_off - first.len();
+        dst.copy_from_slice(&second[second_off..second_off + dst.len()]);
+    } else {
+        let from_first = (first.len() - stream_off).min(dst.len());
+        dst[..from_first].copy_from_slice(&first[stream_off..stream_off + from_first]);
+        let from_second = dst.len() - from_first;
+        if from_second > 0 {
+            dst[from_first..].copy_from_slice(&second[..from_second]);
+        }
+    }
+}
+
+/// Streams `first` immediately followed by `second` through a reusable
+/// 16 KiB-aligned bounce buffer so `F_NOCACHE` writes keep 16 KiB-aligned file
+/// offsets, buffer addresses, and transfer lengths while preserving the exact
+/// `first || second` on-disk byte sequence and `st_size == first.len() + second.len()`.
+#[cfg(any(target_os = "macos", test))]
+fn write_pair_aligned_chunks_with_buf(
+    file: &mut File,
+    first: &[u8],
+    second: &[u8],
+    scratch: &mut Option<aligned_io::AlignedIoBuf>,
+) -> std::io::Result<()> {
+    let total = first.len().checked_add(second.len()).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "state object write size overflow",
+        )
+    })?;
+    if total == 0 {
+        return Ok(());
+    }
+    let aligned_prefix = total & !(aligned_io::IO_ALIGN - 1);
+    if aligned_prefix == 0 {
+        if !first.is_empty() {
+            file.write_all(first)?;
+        }
+        if !second.is_empty() {
+            file.write_all(second)?;
+        }
+        return Ok(());
+    }
+    let want_buf = aligned_prefix.min(STATE_ALIGNED_CHUNK_BYTES);
+    if scratch.as_ref().is_none_or(|buf| buf.len() < want_buf) {
+        *scratch = Some(aligned_io::AlignedIoBuf::new(want_buf)?);
+    }
+    let buf = scratch
+        .as_mut()
+        .ok_or_else(|| std::io::Error::other("missing aligned state scratch buffer"))?;
+    let mut off = 0usize;
+    while off < aligned_prefix {
+        let take = (aligned_prefix - off).min(buf.len());
+        copy_from_pair(first, second, off, &mut buf.as_mut_slice()[..take]);
+        file.write_all(&buf.as_slice()[..take])?;
+        off += take;
+    }
+    let tail = total - aligned_prefix;
+    if tail > 0 {
+        copy_from_pair(
+            first,
+            second,
+            aligned_prefix,
+            &mut buf.as_mut_slice()[..tail],
+        );
+        file.write_all(&buf.as_slice()[..tail])?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn write_pair_aligned_chunks(
+    file: &mut File,
+    first: &[u8],
+    second: &[u8],
+    scratch: &mut Option<aligned_io::AlignedIoBuf>,
+) -> std::io::Result<()> {
+    write_pair_aligned_chunks_with_buf(file, first, second, scratch)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn write_pair_aligned_chunks(
+    file: &mut File,
+    first: &[u8],
+    second: &[u8],
+    _scratch: &mut Option<aligned_io::AlignedIoBuf>,
+) -> std::io::Result<()> {
+    file.write_all(first).and_then(|()| file.write_all(second))
+}
+
 /// A state object streams to disk: its header, then the staging buffer as it
 /// is (no second payload buffer). The quota is charged the file's own size,
 /// payload + header (Splash `SlotFile::write` charges `slotBytesFor(payload)`,
 /// never a padded maximum).
+#[cfg_attr(not(test), allow(dead_code))]
 fn persist_state(
     shared: &Shared,
     object: &ColdStateObject,
     room: MakeRoom,
+) -> Result<(), PersistError> {
+    persist_state_with_scratch(shared, object, room, &mut None)
+}
+
+fn persist_state_with_scratch(
+    shared: &Shared,
+    object: &ColdStateObject,
+    room: MakeRoom,
+    scratch: &mut Option<aligned_io::AlignedIoBuf>,
 ) -> Result<(), PersistError> {
     object.validate()?;
     let mut hasher = state_checksum_prefix(&object.layout, &object.label);
@@ -5853,17 +5960,14 @@ fn persist_state(
         &object.label,
         &checksum,
     );
-    let size = state_object_bytes(&object.layout, &object.label);
+    let size = (header.len() as u64).saturating_add(object.payload.len() as u64);
     persist_with(
         shared,
         object.key,
         ColdGroup::DFlash2State,
         size,
         room,
-        |file| {
-            file.write_all(&header)
-                .and_then(|()| file.write_all(&object.payload))
-        },
+        |file| write_pair_aligned_chunks(file, &header, &object.payload, scratch),
     )
 }
 
@@ -9129,6 +9233,7 @@ fn writer_loop(
     #[cfg(windows)]
     let mut flush_pool: Option<WindowsFlushPool> = None;
     let mut pending = PendingJobs::default();
+    let mut state_io_scratch: Option<aligned_io::AlignedIoBuf> = None;
     // Whether any write since the last barrier failed to persist; reset after
     // each barrier so every drain reports only on its own window.
     let mut failed = false;
@@ -9147,7 +9252,9 @@ fn writer_loop(
         match next_job(shared, blocks, states, &mut pending) {
             Some(NextJob::State(StateJob::Write { object, room, done })) => {
                 let object = *object;
-                let ok = persist_tracked(shared, || persist_state(shared, &object, room));
+                let ok = persist_tracked(shared, || {
+                    persist_state_with_scratch(shared, &object, room, &mut state_io_scratch)
+                });
                 record(ok, &mut failed);
                 let _ = done.send(Landed::State {
                     key: object.key,
@@ -9411,12 +9518,36 @@ fn push_json_string(out: &mut String, value: &str) {
     out.push('"');
 }
 
+fn json_string_len(value: &str) -> u64 {
+    let mut len = 2u64;
+    for ch in value.chars() {
+        len = len.saturating_add(match ch {
+            '"' | '\\' => 2,
+            control if (control as u32) < 0x20 => 6,
+            other => other.len_utf8() as u64,
+        });
+    }
+    len
+}
+
+fn decimal_digits_u64(value: u64) -> u64 {
+    if value == 0 {
+        1
+    } else {
+        u64::from(value.ilog10()) + 1
+    }
+}
+
 fn tokens_hex(tokens: &[u32]) -> String {
-    let bytes: Vec<u8> = tokens
-        .iter()
-        .flat_map(|token| token.to_le_bytes())
-        .collect();
-    hex_encode(&bytes)
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(tokens.len().saturating_mul(8));
+    for token in tokens {
+        for byte in token.to_le_bytes() {
+            output.push(HEX[(byte >> 4) as usize] as char);
+            output.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    output
 }
 
 fn tokens_from_hex(value: &str) -> Option<Vec<u32>> {
@@ -9516,7 +9647,11 @@ fn state_header(
         ("last_used", label.last_used.to_string()),
         ("checkpoint", label.checkpoint.to_string()),
     ];
-    let mut json = String::from("{\"__metadata__\":{");
+    let est_json = usize::try_from(state_header_len(layout, label))
+        .unwrap_or(0)
+        .saturating_sub(8);
+    let mut json = String::with_capacity(est_json);
+    json.push_str("{\"__metadata__\":{");
     for (index, (name, value)) in fields.iter().enumerate() {
         if index > 0 {
             json.push(',');
@@ -9543,12 +9678,105 @@ fn state_header(
     header
 }
 
+fn state_header_len_parts(
+    layout: &ColdStateLayout,
+    token_count: usize,
+    extra_keys: &[Vec<u64>],
+    salt: u64,
+    last_used: u64,
+    checkpoint: bool,
+) -> u64 {
+    const METADATA_FIELD_NAMES: [&str; 14] = [
+        "abi",
+        "label_format",
+        "group",
+        "key",
+        "fingerprint",
+        "checksum",
+        "boundary",
+        "spans",
+        "geometry",
+        "tokens",
+        "extra_keys",
+        "salt",
+        "last_used",
+        "checkpoint",
+    ];
+    const SPAN_FIXED_LEN: u64 = (",\"".len()
+        + STATE_SPAN_PREFIX.len()
+        + "\":{\"dtype\":\"U8\",\"shape\":[".len()
+        + "],\"data_offsets\":[".len()
+        + ",".len()
+        + "]}".len()) as u64;
+
+    let mut json_len = "{\"__metadata__\":{".len() as u64;
+    // 13 commas between the 14 metadata fields + 14 colons after field names.
+    json_len = json_len.saturating_add(13 + 14);
+    for name in METADATA_FIELD_NAMES {
+        json_len = json_len.saturating_add(json_string_len(name));
+    }
+
+    json_len = json_len.saturating_add(json_string_len(CACHE_ABI));
+    json_len = json_len.saturating_add(json_string_len(STATE_LABEL_FORMAT));
+    json_len = json_len.saturating_add(json_string_len(ColdGroup::DFlash2State.label()));
+    // `key`, `fingerprint`, and `checksum` are each 64 hex chars inside quotes.
+    json_len = json_len.saturating_add(3 * (2 + 64));
+    json_len = json_len
+        .saturating_add(2u64.saturating_add(decimal_digits_u64(u64::from(layout.boundary_tokens))));
+
+    let mut spans_text_len = layout.spans.len().saturating_sub(1) as u64;
+    for &span in &layout.spans {
+        spans_text_len = spans_text_len.saturating_add(decimal_digits_u64(span));
+    }
+    json_len = json_len.saturating_add(2u64.saturating_add(spans_text_len));
+
+    json_len = json_len.saturating_add(json_string_len(&layout.geometry));
+
+    let tokens_text_len = (token_count as u64).saturating_mul(8);
+    json_len = json_len.saturating_add(2u64.saturating_add(tokens_text_len));
+
+    let mut extra_text_len = extra_keys.len().saturating_sub(1) as u64;
+    for block in extra_keys {
+        extra_text_len = extra_text_len.saturating_add((block.len() as u64).saturating_mul(16));
+    }
+    json_len = json_len.saturating_add(2u64.saturating_add(extra_text_len));
+
+    json_len = json_len.saturating_add(2u64.saturating_add(decimal_digits_u64(salt)));
+    json_len = json_len.saturating_add(2u64.saturating_add(decimal_digits_u64(last_used)));
+    json_len = json_len.saturating_add(2u64.saturating_add(if checkpoint { 4 } else { 5 }));
+
+    // Closing `}` of `__metadata__`.
+    json_len = json_len.saturating_add(1);
+
+    let mut offset = 0u64;
+    for (index, &span) in layout.spans.iter().enumerate() {
+        let end = offset.saturating_add(span);
+        json_len = json_len
+            .saturating_add(SPAN_FIXED_LEN)
+            .saturating_add(decimal_digits_u64(index as u64))
+            .saturating_add(decimal_digits_u64(span))
+            .saturating_add(decimal_digits_u64(offset))
+            .saturating_add(decimal_digits_u64(end));
+        offset = end;
+    }
+
+    // Closing `}` of the top-level JSON object.
+    json_len = json_len.saturating_add(1);
+
+    let padded = json_len.checked_next_multiple_of(8).unwrap_or(u64::MAX);
+    8u64.saturating_add(padded)
+}
+
 /// Bytes before the payload of a state object with this layout and label.
 fn state_header_len(layout: &ColdStateLayout, label: &ColdStateLabel) -> u64 {
-    let zero_key = ColdCacheKey([0; 32]);
-    let zero_fingerprint = ColdCacheFingerprint([0; 32]);
-    let checksum = hex_encode(&[0; 32]);
-    state_header(zero_key, zero_fingerprint, layout, label, &checksum).len() as u64
+    state_header_len_parts(
+        layout,
+        label.tokens.len(),
+        &label.extra_keys,
+        label.salt,
+        label.last_used,
+        label.checkpoint,
+    )
 }
 
 /// The file size of a state object, and what the quota is charged for it:
@@ -9570,14 +9798,14 @@ pub fn block_object_bytes(pool: &LayerKVPool) -> u64 {
 /// `extra_keys` can have: the read bound, with the payload, of
 /// [`ColdCacheManager::load_state`].
 fn state_header_bound(layout: &ColdStateLayout, extra_keys: &[Vec<u64>]) -> u64 {
-    let widest = ColdStateLabel {
-        tokens: vec![u32::MAX; layout.boundary_tokens as usize],
-        extra_keys: extra_keys.to_vec(),
-        salt: u64::MAX,
-        last_used: u64::MAX,
-        checkpoint: false,
-    };
-    state_header_len(layout, &widest)
+    state_header_len_parts(
+        layout,
+        layout.boundary_tokens as usize,
+        extra_keys,
+        u64::MAX,
+        u64::MAX,
+        false,
+    )
 }
 
 /// Domain, layout and label go into the checksum ahead of the payload, so a
@@ -17871,6 +18099,227 @@ mod tests {
             state_object_bytes(&big, &big_label),
             159_842_304 + state_header_len(&big, &big_label)
         );
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn state_header_len_matches_state_header_exact() {
+        let key = state_key(99);
+        let fp = fingerprint();
+        let checksum = hex_encode(&[0xab; 32]);
+        let cases: Vec<(ColdStateLayout, ColdStateLabel)> = vec![
+            // Empty tokens, empty spans, empty geometry, empty extra_keys, zeros.
+            (
+                ColdStateLayout {
+                    boundary_tokens: 0,
+                    spans: Vec::new(),
+                    geometry: String::new(),
+                },
+                ColdStateLabel {
+                    tokens: Vec::new(),
+                    extra_keys: Vec::new(),
+                    salt: 0,
+                    last_used: 0,
+                    checkpoint: false,
+                },
+            ),
+            // Special-character, control-character, and multi-byte UTF-8 geometry,
+            // multi-span layout, nested extra_keys with empty middle blocks, u64::MAX edges.
+            (
+                ColdStateLayout {
+                    boundary_tokens: 10,
+                    spans: vec![1, 9, 10, 99, 100, 153_944_064, 5_898_240, 16, 32, 64, 128],
+                    geometry: "gdn \"quoted\" \\slash\\\n\t\r\x00\x1f日本語🚀".to_string(),
+                },
+                ColdStateLabel {
+                    tokens: (0..10).collect(),
+                    extra_keys: vec![vec![], vec![0, u64::MAX], vec![], vec![42]],
+                    salt: u64::MAX,
+                    last_used: 9_999_999_999,
+                    checkpoint: true,
+                },
+            ),
+            // Large 30k-token prompt (typical live Portato context).
+            (
+                ColdStateLayout {
+                    boundary_tokens: 30_000,
+                    spans: vec![153_944_064, 5_898_240],
+                    geometry: "gdn 2 3 4 1 2 2\ndraft 1 1 2 8\ncontext 16 q4 64".to_string(),
+                },
+                ColdStateLabel {
+                    tokens: (0..30_000).collect(),
+                    extra_keys: vec![vec![1, 2], vec![], vec![3]],
+                    salt: 12_345_678,
+                    last_used: 0,
+                    checkpoint: false,
+                },
+            ),
+            // Saturating span offset sum near u64::MAX.
+            (
+                ColdStateLayout {
+                    boundary_tokens: 1,
+                    spans: vec![u64::MAX - 5, 100],
+                    geometry: "edge".to_string(),
+                },
+                ColdStateLabel {
+                    tokens: vec![u32::MAX],
+                    extra_keys: vec![vec![]],
+                    salt: 9,
+                    last_used: 10,
+                    checkpoint: true,
+                },
+            ),
+        ];
+
+        for (idx, (layout, label)) in cases.iter().enumerate() {
+            let built = state_header(key, fp, layout, label, &checksum);
+            assert_eq!(
+                state_header_len(layout, label),
+                built.len() as u64,
+                "case {idx}: arithmetic state_header_len must match state_header().len() byte-for-byte"
+            );
+        }
+
+        // Sweep every 8-byte padding residue (0..8) by varying geometry length.
+        for pad in 0..8usize {
+            let layout = ColdStateLayout {
+                boundary_tokens: 4,
+                spans: vec![96, 64],
+                geometry: "x".repeat(pad),
+            };
+            for checkpoint in [false, true] {
+                let label = ColdStateLabel {
+                    tokens: vec![1, 2, 3, 4],
+                    extra_keys: vec![vec![7]],
+                    salt: 10u64.pow(pad as u32),
+                    last_used: 10u64.pow(pad as u32).saturating_sub(1),
+                    checkpoint,
+                };
+                let built = state_header(key, fp, &layout, &label, &checksum);
+                assert_eq!(
+                    state_header_len(&layout, &label),
+                    built.len() as u64,
+                    "pad={pad} checkpoint={checkpoint}"
+                );
+                let bound = state_header_bound(&layout, &label.extra_keys);
+                let widest = ColdStateLabel {
+                    tokens: vec![u32::MAX; layout.boundary_tokens as usize],
+                    extra_keys: label.extra_keys.clone(),
+                    salt: u64::MAX,
+                    last_used: u64::MAX,
+                    checkpoint: false,
+                };
+                assert_eq!(
+                    bound,
+                    state_header(key, fp, &layout, &widest, &checksum).len() as u64,
+                    "state_header_bound mismatch for pad={pad}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn persist_state_aligned_chunks_byte_identical_across_sizes() {
+        let pair_root = temp_root("state-aligned-pairs");
+        fs::create_dir_all(&pair_root).unwrap();
+        let align = aligned_io::IO_ALIGN;
+        let mut scratch: Option<aligned_io::AlignedIoBuf> = None;
+
+        // Exercise <16 KiB, exact 16 KiB, 16 KiB + odd tail, header > 16 KiB
+        // spanning into payload, and >2 MiB multi-chunk with odd tail while
+        // reusing `scratch` across writes.
+        let pair_cases: &[(usize, usize)] = &[
+            (0, 0),
+            (512, 160),
+            (align, 0),
+            (0, align),
+            (align - 37, 37),
+            (align - 37, align + 123),
+            (align + 511, 4096),
+            (STATE_ALIGNED_CHUNK_BYTES + 17, 65_539),
+            (240_008, STATE_ALIGNED_CHUNK_BYTES + 33_333),
+        ];
+        for (idx, &(first_len, second_len)) in pair_cases.iter().enumerate() {
+            let first: Vec<u8> = (0..first_len)
+                .map(|i| ((i * 31 + idx) % 251) as u8)
+                .collect();
+            let second: Vec<u8> = (0..second_len)
+                .map(|i| ((i * 17 + idx + 7) % 241) as u8)
+                .collect();
+            let path = pair_root.join(format!("pair-{idx}.bin"));
+            {
+                let mut file = File::create(&path).unwrap();
+                write_pair_aligned_chunks_with_buf(&mut file, &first, &second, &mut scratch)
+                    .unwrap();
+            }
+            let on_disk = fs::read(&path).unwrap();
+            let mut expected = Vec::with_capacity(first_len + second_len);
+            expected.extend_from_slice(&first);
+            expected.extend_from_slice(&second);
+            assert_eq!(
+                on_disk.len(),
+                expected.len(),
+                "pair case {idx}: exact st_size"
+            );
+            assert_eq!(
+                on_disk, expected,
+                "pair case {idx}: exact byte-for-byte parity"
+            );
+        }
+        let _ = fs::remove_dir_all(pair_root);
+
+        // Full writer-thread round-trip with >16 KiB header + >64 KiB payload.
+        let root = temp_root("state-aligned-io");
+        let manager = ColdCacheManager::open_at(root.clone(), GIB, 0, 2).unwrap();
+        let key = state_key(123);
+        let tokens: Vec<u32> = (0..3_000).collect(); // 24 KB tokens_hex -> >24 KiB header
+        let layout = ColdStateLayout {
+            boundary_tokens: tokens.len() as u32,
+            spans: vec![48_000, 19_123],
+            geometry: "gdn 2 3 4 1 2 2\ndraft 1 1 2 8".to_string(),
+        };
+        let label = ColdStateLabel {
+            tokens,
+            extra_keys: vec![vec![11, 22], vec![], vec![33]],
+            salt: 77,
+            last_used: 99,
+            checkpoint: false,
+        };
+        let payload: Vec<u8> = (0..67_123).map(|i| ((i * 13 + 3) % 251) as u8).collect();
+        let expected_header = {
+            let mut hasher = state_checksum_prefix(&layout, &label);
+            hasher.update(&payload);
+            let checksum = hex_encode(&hasher.finalize());
+            state_header(key, fingerprint(), &layout, &label, &checksum)
+        };
+        let object = ColdStateObject {
+            key,
+            fingerprint: fingerprint(),
+            layout: layout.clone(),
+            label: label.clone(),
+            payload: payload.clone(),
+        };
+        let (tx, rx) = mpsc::channel();
+        manager.enqueue_state(object, MakeRoom::Evict, tx).unwrap();
+        assert!(matches!(landed(&rx), Landed::State { ok: true, .. }));
+
+        let disk_bytes =
+            fs::read(root.join(object_file_name(&key, ColdGroup::DFlash2State))).unwrap();
+        assert_eq!(disk_bytes.len() as u64, state_object_bytes(&layout, &label));
+        assert_eq!(
+            &disk_bytes[..expected_header.len()],
+            expected_header.as_slice()
+        );
+        assert_eq!(&disk_bytes[expected_header.len()..], payload.as_slice());
+
+        let mut loaded = vec![0u8; payload.len()];
+        assert_eq!(
+            manager.load_state(key, fingerprint(), &layout, &label.extra_keys, &mut loaded),
+            Some(label)
+        );
+        assert_eq!(loaded, payload);
+
         drop(manager);
         let _ = fs::remove_dir_all(root);
     }

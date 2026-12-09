@@ -9689,6 +9689,9 @@ fn prompt_over_the_plan_window_is_refused() {
 /// weight budget plus 4 GiB → red (limit 25,769,803,776).
 #[test]
 fn active_budget_follows_the_plan_ceiling() {
+    let _ple_lock = crate::support::PINNED_PLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut store = weights::Store::open_fixture(&fixture().join("bf16/paged"), None).unwrap();
     store.set_cache_limit(20 << 30);
     assert_eq!(store.active_limit(0), None);

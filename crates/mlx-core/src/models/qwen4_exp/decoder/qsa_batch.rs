@@ -142,10 +142,17 @@ impl MetalPendingGdn {
 
 /// Per-layer GDN speculative tape captured for one lane during `verify_lanes`.
 pub enum GdnVerifyTape {
-    /// Deferred Metal path: stages the settled pre-wave `(settled_state,
+    /// Deferred Metal/CUDA path: stages the settled pre-wave `(settled_state,
     /// settled_conv)` (without mutating `lane.state` before `verify_lanes_pass`
     /// completes) plus the lightweight per-row speculative tape `(qkv, k, v, g,
     /// beta)`. Zero speculative states!
+    ///
+    /// When `settled_conv_origin` is `Some((shared_conv_out_batch, lane_slot))`,
+    /// `settled_conv` holds a direct handle clone of `shared_conv_out_batch` so
+    /// `verify_lanes_pass` creates zero per-lane `slice_axis` + `reshape` ops
+    /// and evaluates `conv_out` once per layer across all lanes; `prepare_commit`
+    /// resolves the `[hist_len, width]` per-lane view lazily from the evaluated
+    /// `shared_conv_out_batch`.
     Deferred {
         settled_state: MxArray,
         settled_conv: MxArray,
@@ -238,31 +245,115 @@ impl VerifyLaneTicket {
         }
     }
 
-    pub(super) fn arrays(&self) -> Vec<&MxArray> {
-        let mut out: Vec<&MxArray> = Vec::new();
-        out.extend(self.hidden_rows.iter());
-        if let Some(taps) = &self.taps {
-            out.extend(taps.hidden.iter());
+    /// Test hook: install a `GdnVerifyTape` on `layer` to exercise ticket
+    /// deduplication and deferred `settled_conv_origin` resolution.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_gdn_tape_for_test(&mut self, layer: usize, tape: GdnVerifyTape) {
+        self.gdn_tapes[layer] = Some(tape);
+    }
+
+    /// Test hook: collect deduplicated unevaluated arrays across a slice of
+    /// verify-lane tickets using the exact production `push_eval_arrays` path.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn collect_eval_arrays_dedup_for_test(
+        tickets: &[Self],
+        include_hidden_rows: bool,
+    ) -> Vec<&MxArray> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for ticket in tickets {
+            ticket.push_eval_arrays(&mut out, &mut seen, include_hidden_rows);
         }
-        for tape in self.gdn_tapes.iter().flatten() {
-            out.extend(tape.arrays());
-        }
-        for tape in self.ple_tapes.iter().flatten() {
-            out.push(&tape.conv_in);
-            if let Some(pre) = &tape.pre_conv {
-                out.push(pre);
+        out
+    }
+
+    /// Append this ticket's unevaluated arrays into `out`, deduplicating by raw
+    /// MLX handle pointer (`seen`) so shared multi-lane GDN batch tapes
+    /// (`conv_out`, `qkv`, `k`, `v`, `g`, `beta`) and already-queued pre-wave
+    /// cache handles are submitted at most once per wave.
+    pub(super) fn push_eval_arrays<'a>(
+        &'a self,
+        out: &mut Vec<&'a MxArray>,
+        seen: &mut std::collections::HashSet<usize>,
+        include_hidden_rows: bool,
+    ) {
+        let mut push = |arr: &'a MxArray| {
+            let ptr = arr.as_raw_ptr() as usize;
+            if seen.insert(ptr) && !unsafe { mlx_sys::mlx_array_is_available(arr.as_raw_ptr()) } {
+                out.push(arr);
+            }
+        };
+        if include_hidden_rows {
+            for h in &self.hidden_rows {
+                push(h);
             }
         }
-        for tape in self.qsa_tapes.iter().flatten() {
-            out.push(&tape.ik_rows);
-            out.extend(tape.pre_index_tail.iter());
-            if let Some(flat) = &tape.flat_fallback {
-                for c in flat {
-                    out.extend(c.arrays());
+        if let Some(taps) = &self.taps {
+            for h in &taps.hidden {
+                push(h);
+            }
+        }
+        for tape in self.gdn_tapes.iter().flatten() {
+            match tape {
+                GdnVerifyTape::Deferred {
+                    settled_state,
+                    settled_conv,
+                    qkv,
+                    k,
+                    v,
+                    g,
+                    beta,
+                    ..
+                } => {
+                    push(settled_state);
+                    push(settled_conv);
+                    push(qkv);
+                    push(k);
+                    push(v);
+                    push(g);
+                    push(beta);
+                }
+                GdnVerifyTape::Fallback {
+                    pre_conv,
+                    pre_recurrent,
+                    after,
+                } => {
+                    if let Some(a) = pre_conv {
+                        push(a);
+                    }
+                    if let Some(a) = pre_recurrent {
+                        push(a);
+                    }
+                    for (c, r) in after {
+                        if let Some(a) = c {
+                            push(a);
+                        }
+                        if let Some(a) = r {
+                            push(a);
+                        }
+                    }
                 }
             }
         }
-        out
+        for tape in self.ple_tapes.iter().flatten() {
+            push(&tape.conv_in);
+            if let Some(pre) = &tape.pre_conv {
+                push(pre);
+            }
+        }
+        for tape in self.qsa_tapes.iter().flatten() {
+            push(&tape.ik_rows);
+            for a in &tape.pre_index_tail {
+                push(a);
+            }
+            if let Some(flat) = &tape.flat_fallback {
+                for c in flat {
+                    for a in c.arrays() {
+                        push(a);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1043,6 +1134,27 @@ impl VerifyLaneTicket {
                         beta,
                         shared_batch,
                     } => {
+                        let (resolved_conv, resolved_origin) =
+                            if let Some((conv_out_arc, lane_idx)) = settled_conv_origin {
+                                let hist_len =
+                                    config.linear_conv_kernel_dim.saturating_sub(1) as i64;
+                                let width = 2
+                                    * config.linear_num_key_heads as i64
+                                    * config.linear_key_head_dim as i64
+                                    + config.linear_num_value_heads as i64
+                                        * config.linear_value_head_dim as i64;
+                                let l = *lane_idx as i64;
+                                let c_l = if conv_out_arc.shape_at(0)? == 1 && l == 0 {
+                                    conv_out_arc.reshape(&[hist_len, width])?
+                                } else {
+                                    conv_out_arc
+                                        .slice_axis(0, l, l + 1)?
+                                        .reshape(&[hist_len, width])?
+                                };
+                                (c_l, Some((std::sync::Arc::clone(conv_out_arc), *lane_idx)))
+                            } else {
+                                (settled_conv.clone(), None)
+                            };
                         let pending = (keep > 0).then(|| MetalPendingGdn {
                             qkv: qkv.clone(),
                             k: k.clone(),
@@ -1054,8 +1166,8 @@ impl VerifyLaneTicket {
                         });
                         gdn.push(PreparedGdnUpdate::Deferred {
                             settled_state: settled_state.clone(),
-                            settled_conv: settled_conv.clone(),
-                            settled_conv_origin: settled_conv_origin.clone(),
+                            settled_conv: resolved_conv,
+                            settled_conv_origin: resolved_origin,
                             pending,
                         });
                     }
@@ -2018,16 +2130,13 @@ impl Decoder {
                         });
                         let mut updates = Vec::with_capacity(num_lanes);
                         for (l, s_l) in state_outs.into_iter().enumerate() {
-                            let c_l = conv_out
-                                .slice_axis(0, l as i64, l as i64 + 1)?
-                                .reshape(&[hist_len, width])?;
                             let conv_origin =
                                 Some((std::sync::Arc::clone(&conv_out_arc), l as u32));
                             let shared_batch =
                                 Some((std::sync::Arc::clone(&shared_tape), row_offsets[l]));
                             updates.push(GdnVerifyTape::Deferred {
                                 settled_state: s_l,
-                                settled_conv: c_l,
+                                settled_conv: conv_out.clone(),
                                 settled_conv_origin: conv_origin,
                                 qkv: qkv_2d.clone(),
                                 k: k_tape.clone(),
@@ -2176,16 +2285,12 @@ impl Decoder {
                             } else {
                                 res.state_out.slice_axis(0, l as i64, l as i64 + 1)?
                             };
-                            let c_l = res
-                                .conv_out
-                                .slice_axis(0, l as i64, l as i64 + 1)?
-                                .reshape(&[hist_len, width])?;
                             let conv_origin =
                                 Some((std::sync::Arc::clone(&conv_out_arc), l as u32));
                             let shared_batch = Some((std::sync::Arc::clone(&shared_tape), row_off));
                             updates.push(GdnVerifyTape::Deferred {
                                 settled_state: s_l,
-                                settled_conv: c_l,
+                                settled_conv: res.conv_out.clone(),
                                 settled_conv_origin: conv_origin,
                                 qkv: qkv_2d.clone(),
                                 k: res.k_tape.clone(),
@@ -2259,16 +2364,12 @@ impl Decoder {
                             } else {
                                 res.state_out.slice_axis(0, l as i64, l as i64 + 1)?
                             };
-                            let c_l = res
-                                .conv_out
-                                .slice_axis(0, l as i64, l as i64 + 1)?
-                                .reshape(&[hist_len, width])?;
                             let conv_origin =
                                 Some((std::sync::Arc::clone(&conv_out_arc), l as u32));
                             let shared_batch = Some((std::sync::Arc::clone(&shared_tape), row_off));
                             updates.push(GdnVerifyTape::Deferred {
                                 settled_state: s_l,
-                                settled_conv: c_l,
+                                settled_conv: res.conv_out.clone(),
                                 settled_conv_origin: conv_origin,
                                 qkv: qkv_2d.clone(),
                                 k: res.k_tape.clone(),

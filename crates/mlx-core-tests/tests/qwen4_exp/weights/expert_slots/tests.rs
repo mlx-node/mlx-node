@@ -44,6 +44,7 @@ fn one_slot(
         rows: [1; 3],
         occupants: vec![Some(occupant)],
         mapping,
+        identity_ready: false,
         device_mapping: None,
         ages: vec![0],
         tick: 0,
@@ -1379,4 +1380,55 @@ fn lazy_vision_read_uncached_succeeds_at_exact_inline_ple_direct_cap() {
             .is_err(),
         "legacy decoded-row store must still require MAX_READ_BYTES * 3 staging"
     );
+}
+
+#[test]
+fn expert_slots_identity_ready_cache_transitions() {
+    let bank = zero_bank();
+    let make_slots = |direct: bool, cap: usize, experts: usize| ExpertSlots {
+        banks: [bank.clone(), bank.clone(), bank.clone()],
+        direct,
+        names: ["gate".into(), "up".into(), "down".into()],
+        rows: [1; 3],
+        occupants: vec![None; cap],
+        mapping: vec![None; experts],
+        identity_ready: false,
+        device_mapping: None,
+        ages: vec![0; cap],
+        tick: 0,
+        readers: Vec::new(),
+    };
+
+    // Direct 1:1 slots: false -> publish_identity() -> true -> invalidate_all() -> false.
+    let mut direct_slots = make_slots(true, 4, 4);
+    assert!(!direct_slots.identity_ready());
+    direct_slots.publish_identity();
+    assert!(direct_slots.identity_ready());
+    direct_slots.invalidate_all();
+    assert!(!direct_slots.identity_ready());
+
+    // Re-publish, install into a direct Store, and verify `direct_identity_ready`
+    // plus mutation via `evict_for_test` invalidates the cached flag.
+    direct_slots.publish_identity();
+    assert!(direct_slots.identity_ready());
+    let mut store = Store::open_metadata(&mlx_core_tests::fixture("qwen4-exp"), None).unwrap();
+    store.plan.direct = true;
+    store.slots.insert(0, direct_slots);
+    assert!(store.direct_identity_ready(1));
+    store.evict_for_test(0, 1).unwrap();
+    assert!(!store.slots[&0].identity_ready());
+    assert!(!store.direct_identity_ready(1));
+
+    // Non-direct slots never become identity_ready even after publish_identity().
+    let mut non_direct = make_slots(false, 4, 4);
+    non_direct.publish_identity();
+    assert!(!non_direct.identity_ready());
+
+    // Partial-capacity (occupants.len() != mapping.len()) and empty slots stay false.
+    let mut partial = make_slots(true, 2, 4);
+    partial.publish_identity();
+    assert!(!partial.identity_ready());
+    let mut empty = make_slots(true, 0, 0);
+    empty.publish_identity();
+    assert!(!empty.identity_ready());
 }

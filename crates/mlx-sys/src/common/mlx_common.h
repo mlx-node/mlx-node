@@ -465,16 +465,33 @@ int32_t from_mlx_dtype(mlx::core::Dtype dtype) {
   }
 }
 
-// Export logical row-major values. A Contiguous primitive shares already
-// contiguous storage and expands broadcast/strided views only when necessary.
-// Adding zero here used to allocate a full tensor and dispatch an arithmetic
-// kernel on every host extraction, even for completed contiguous arrays.
+// Export logical row-major values. When `arr` already has the target dtype,
+// avoid constructing `flatten` / `astype` graph nodes: evaluate/wait on the
+// existing array handle directly and only call `contiguous()` if the
+// materialized layout is not row-contiguous.
 template <typename T>
 bool copy_to_buffer_as(const array& arr, T* out, size_t len, mlx::core::Dtype dtype) {
   if (arr.size() != len) return false;
   if (len == 0) return true;
   try {
     CudaGraphsEvalReadLock graphs_eval_lock;
+    if (arr.dtype() == dtype) {
+      array host = arr;
+      if (!host.is_available()) {
+        host.eval();
+      }
+      // Check row_contiguous after evaluation: unscheduled arrays default
+      // ArrayDesc::flags to {true, true, true} until their primitive sets the
+      // actual strides/flags. Also avoids calling contiguous() unconditionally
+      // (which would copy a small contiguous slice backed by a large parent).
+      if (!host.flags().row_contiguous) {
+        host = contiguous(host);
+        host.eval();
+      }
+      const T* data = host.data<T>();
+      std::copy(data, data + len, out);
+      return true;
+    }
     auto host = astype(flatten(arr), dtype);
     host.eval();
     // Calling contiguous unconditionally would also copy a small contiguous

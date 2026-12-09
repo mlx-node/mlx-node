@@ -113,7 +113,8 @@ pub fn ignores_other_apps_host_memory() -> bool {
     cfg!(target_os = "macos") && crate::accelerator::host_has_metal()
 }
 
-/// Our own process's active + freelist MLX memory plus registered KV pools.
+/// Our own process's active + freelist MLX memory plus registered pools
+/// (KV pools and, on unified memory, host-pinned PLE buffers via `register_host_pool`).
 pub(super) fn self_mlx_memory_bytes() -> u64 {
     let active = crate::array::memory::get_active_memory().max(0.0) as u64;
     let cache = crate::array::memory::get_cache_memory().max(0.0) as u64;
@@ -121,7 +122,8 @@ pub(super) fn self_mlx_memory_bytes() -> u64 {
     active.saturating_add(cache).saturating_add(pools)
 }
 
-/// Our own process's live (non-freelist) MLX active memory plus registered KV pools.
+/// Our own process's live (non-freelist) MLX active memory plus registered pools
+/// (KV pools and, on unified memory, host-pinned PLE buffers via `register_host_pool`).
 pub(super) fn self_active_and_pool_bytes() -> u64 {
     let active = crate::array::memory::get_active_memory().max(0.0) as u64;
     let pools = crate::cache_limit::coordinator().registered_pool_bytes();
@@ -131,6 +133,8 @@ pub(super) fn self_active_and_pool_bytes() -> u64 {
 fn admit_self_budget(bytes: u64, label: &str) -> Result<()> {
     let host = host_memory()?;
     let budget = host.physical.saturating_sub(DIRECT_MARGIN);
+    // Unified-memory pinned PLE buffers are already accounted inside
+    // `coordinator().registered_pool_bytes()` via `register_host_pool`.
     let mut own = self_mlx_memory_bytes();
     if own.saturating_add(bytes) > budget {
         let cache = crate::array::memory::cache_memory_bytes();
