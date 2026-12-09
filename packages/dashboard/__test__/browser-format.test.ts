@@ -949,6 +949,27 @@ describe('browser format: read', () => {
       expect(once.body).toBe([...inside.slice(0, 4), '…'].join('\n'));
     });
 
+    it('R26 F-2: an omission mark never pushes a matching line that fits alone past the cap, by characters or by bytes', () => {
+      const MATCH = ' error: boom';
+      const byChars = `${'a'.repeat(READ_MAX_CHARS - MATCH.length)}${MATCH}`;
+      const byBytes = `${'€'.repeat(Math.floor((READ_MAX_BYTES - bytes(MATCH)) / 3))}${MATCH}`;
+      expect([byChars.length, bytes(byBytes)]).toEqual([READ_MAX_CHARS, READ_MAX_BYTES - 1]);
+      for (const line of [byChars, byBytes]) {
+        for (const lines of [
+          ['first row', line],
+          ['first row', line, 'last row'],
+          [line, 'last row'],
+        ]) {
+          const found = readPart(preRead(lines), 0, 'boom');
+          expect(found.part).toEqual({ kind: 'find', words: 'boom', paragraphs: 1, shown: 1, cut: false });
+          expect(found.body.endsWith(MATCH) || found.body.endsWith(`${MATCH}\n…`)).toBe(true);
+          expect(found.body.includes(line)).toBe(true);
+          expect(found.body.length).toBeLessThanOrEqual(READ_MAX_CHARS);
+          expect(bytes(found.body)).toBeLessThanOrEqual(READ_MAX_BYTES);
+        }
+      }
+    });
+
     it('a short paragraph with the words is shown whole, as before', () => {
       const lines = logLines(40, new Map([[20, 'error: boom']]));
       const read = preRead(lines, p('Build output follows.'));

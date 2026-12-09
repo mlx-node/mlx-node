@@ -472,7 +472,8 @@ interface FindPiece {
  * match past the cap is shown. An excerpt is a line with every word (else, when no line holds them all, with any of
  * them) and up to {@link EXCERPT_LINES} lines before and after it, whole lines, nearest first and each only while the
  * excerpt still fits the read cap, so long lines around a match never push it out; excerpts that overlap or touch
- * merge while they fit together, and each run of lines left out is a line `…`.
+ * merge while they fit together, and each run of lines left out is a line `…` while the excerpt still fits, so a line
+ * with the words that fits the cap alone is never cut.
  */
 function findPieces(paragraph: string, words: readonly string[]): FindPiece[] {
   if (capRead(paragraph) === paragraph) return [{ text: paragraph, gap: '\n\n' }];
@@ -522,9 +523,10 @@ function findPieces(paragraph: string, words: readonly string[]): FindPiece[] {
     spans.push({ from, to });
   }
   return spans.map(({ from, to }, k) => {
-    const head = k === 0 && from > 0 ? '…\n' : '';
-    const tail = k === spans.length - 1 && to < end ? '\n…' : '';
-    return { text: `${head}${lines.slice(from, to + 1).join('\n')}${tail}`, gap: k === 0 ? '\n\n' : '\n…\n' };
+    let text = lines.slice(from, to + 1).join('\n');
+    if (k === 0 && from > 0 && capRead(`…\n${text}`) === `…\n${text}`) text = `…\n${text}`;
+    if (k === spans.length - 1 && to < end && capRead(`${text}\n…`) === `${text}\n…`) text = `${text}\n…`;
+    return { text, gap: k === 0 ? '\n\n' : '\n…\n' };
   });
 }
 
