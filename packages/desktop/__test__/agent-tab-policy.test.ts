@@ -5099,3 +5099,49 @@ describe('R13 P-3: a click is done only once its press and its release were both
     });
   });
 });
+
+describe('R13 M1: a real key is done only once each of its events was acknowledged on its page', () => {
+  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+  const typeEnter: AgentTabOp = {
+    kind: 'type',
+    ref: 3,
+    text: 'cats',
+    press: 'Enter',
+    origin: 'https://example.com',
+    tab: 1,
+  };
+
+  /** Runs `op` with real keys; the ack of its `type` key event comes after a new document committed. */
+  async function ackAfterCommit(op: AgentTabOp, type: 'keyDown' | 'keyUp') {
+    vi.useFakeTimers();
+    const { cdp, sent, hold } = heldCdp();
+    const isKey = (method: string, params: Record<string, unknown>): boolean =>
+      method === 'Input.dispatchKeyEvent' && params.type === type;
+    const ack = hold(isKey);
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(op, fakeControl({ next: 9, focus: async () => 'f-1' }));
+    for (let i = 0; i < 100 && !sent.some((s) => isKey(s.method, s.params)); i += 1) {
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    expect(sent.some((s) => isKey(s.method, s.params))).toBe(true);
+    driver.navigationStarted();
+    driver.committed();
+    ack();
+    await vi.advanceTimersByTimeAsync(20_000);
+    return pending;
+  }
+
+  for (const type of ['keyDown', 'keyUp'] as const) {
+    it(`R13 M1: a press whose ${type} is acknowledged after a new document committed answers sent, not pressed`, async () => {
+      expect(await ackAfterCommit(press, type)).toMatchObject({
+        ok: false,
+        code: 'timeout',
+        reason: SENT_TIMEOUT_REASON,
+      });
+    });
+
+    it(`R13 M1: a type whose Enter ${type} is acknowledged after a new document committed leaves the key out`, async () => {
+      expect(await ackAfterCommit(typeEnter, type)).toMatchObject({ ok: true, page: { pressed: null } });
+    });
+  }
+});

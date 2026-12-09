@@ -944,7 +944,9 @@ export function createDriver(deps: DriverDeps): Driver {
         } finally {
           control.keyDone(id);
         }
-        return null;
+        // An ack that came with another document on the page does not say the key reached this one, and a key up a
+        // new document held back leaves the key half sent: either may have gone in, neither is a pressed key.
+        return world !== null && world.doc === hold.doc ? null : 'timeout';
       }
     }
     await cdp.ready();
