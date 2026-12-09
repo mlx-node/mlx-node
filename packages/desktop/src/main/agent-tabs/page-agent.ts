@@ -109,9 +109,10 @@ export interface PageAgent {
   type(ref: number, text: string): TypeResult;
   /**
    * A key as page events. Enter in a form's text field submits as the browser's own Enter would, unless the page
-   * cancels its key down (`keys`), and `none` when the form's default button is disabled; `refused`, with no event
-   * sent, when the form has no submit button and more than one field that takes Enter, where the browser would submit
-   * nothing and the page's own key handlers decide; also when `typed` is given and the focus is no longer on it.
+   * cancels its key down or key press (`keys`), and `none` when the form's default button is disabled; `refused`, with
+   * no event sent, when the form has no submit button and more than one field that takes Enter, where the browser would
+   * submit nothing and the page's own key handlers decide; also when `typed` is given and the focus is no longer on it.
+   * Any other key clicks or scrolls only where the browser's own would, and not once the page cancelled its events.
    */
   pageKey(key: PageKey, typed?: number): { done: 'focus' | 'submit' | 'keys' | 'none' | 'refused' };
   /**
@@ -121,9 +122,10 @@ export interface PageAgent {
    */
   keyTarget(typed?: number): Element | null;
   /**
-   * Where the focus is against the element the last {@link keyTarget} named: `moved` off it; `blurred` on it in a
-   * document that lost the focus (another tab, the app or another app took it; it keeps its active element), where a
-   * real key may go elsewhere; `focused` on it, so a real key sent now reaches it.
+   * Where the focus is against the element the last {@link keyTarget} named, its typed field still in it: `moved` off
+   * it, or the typed field left it; `blurred` on it in a document that lost the focus (another tab, the app or another
+   * app took it; it keeps its active element), where a real key may go elsewhere; `focused` on it, so a real key sent
+   * now reaches it.
    */
   keyStill(): 'focused' | 'blurred' | 'moved';
   quiet(ms: number, cap: number): Promise<boolean>;
@@ -246,6 +248,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     'datetime-local',
     'number',
   ]);
+  /** The input types HTML clicks on Enter and Space, as it does a button. */
+  const BUTTON_INPUT_TYPES = new Set(['submit', 'reset', 'button', 'image']);
   const NAME_MAX = 200;
   const HINT_MAX = 48;
   const OPTIONS_SHOWN = 8;
@@ -1109,6 +1113,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
   }
 
   let keyNamed: Element | null = null;
+  let keyTyped: number | undefined;
 
   /** The focus is on the element of `ref`, or on the editing host it sits in. */
   function focusOn(active: Element | null, ref: number): boolean {
@@ -1120,12 +1125,15 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
 
   function keyTarget(typed?: number): Element | null {
     keyNamed = keyFocus();
+    keyTyped = typed;
     if (typed !== undefined && !focusOn(keyNamed, typed)) keyNamed = null;
     return keyNamed;
   }
 
   function keyStill(): 'focused' | 'blurred' | 'moved' {
-    if (keyNamed === null || keyFocus() !== keyNamed) return 'moved';
+    const at = keyFocus();
+    // The editing host can keep the focus while the page replaces or moves the typed field out of it.
+    if (keyNamed === null || at !== keyNamed || (keyTyped !== undefined && !focusOn(at, keyTyped))) return 'moved';
     return document.hasFocus() ? 'focused' : 'blurred';
   }
 
@@ -1170,13 +1178,15 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
   }
 
   /** One key event at `target`, as the browser's own key sends it: false when the page cancelled it. */
-  function keyEvent(target: Element, type: 'keydown' | 'keyup', key: PageKey): boolean {
+  function keyEvent(target: Element, type: 'keydown' | 'keypress' | 'keyup', key: PageKey): boolean {
     const view = target.ownerDocument.defaultView ?? win;
     const init = {
       key: key.key,
       code: key.code,
       keyCode: key.keyCode,
       which: key.keyCode,
+      // Only Enter and Space get a key press: the character each types is its key code.
+      charCode: type === 'keypress' ? key.keyCode : 0,
       shiftKey: key.shift,
       bubbles: true,
       cancelable: true,
@@ -1205,10 +1215,10 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
   /**
    * Enter in `field` with HTML implicit submission, as Chromium runs it: a click on the form's default button, so its
    * `formaction` and the page's click handlers apply; nothing when that button is disabled; with no submit button, a
-   * submit of the form itself only when one field takes Enter, else refused with no event sent. The submit comes
-   * between the key down and the key up, and not at all when the page cancels the key down. The key down's handlers
-   * can move the field or the button: the form and its default button are found again after it, and a field that left
-   * the form or the page is refused.
+   * submit of the form itself only when one field takes Enter, else refused with no event sent. The submit comes at
+   * the key press, between the key down and the key up, and not at all when the page cancels either. The key handlers
+   * can move the field or the button: the form and its default button are found again after them, and a field that
+   * left the form or the page is refused.
    */
   function submitImplicitly(
     field: HTMLInputElement,
@@ -1218,71 +1228,116 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     const first = defaultButton(form);
     if (first.button === null && first.fields !== 1) return { done: 'refused' };
     let done: 'submit' | 'none' | 'keys' | 'refused' = 'keys';
+    const inForm = (): boolean => field.isConnected && field.form === form;
     if (keyEvent(field, 'keydown', key)) {
-      const { button, fields } =
-        field.isConnected && field.form === form ? defaultButton(form) : { button: null, fields: 0 };
-      if (button === null && fields !== 1) {
-        done = 'refused';
-      } else if (button === null) {
-        form.requestSubmit();
-        done = 'submit';
-      } else {
-        let disabled = button.disabled;
-        try {
-          disabled = button.matches(':disabled');
-        } catch {
-          // A DOM without the selector.
+      if (!inForm()) done = 'refused';
+      // The browser sends the key press to where the key down's handlers moved the focus.
+      else if (activeDeep() === field && keyEvent(field, 'keypress', key)) {
+        const { button, fields } = inForm() ? defaultButton(form) : { button: null, fields: 0 };
+        if (button === null && fields !== 1) {
+          done = 'refused';
+        } else if (button === null) {
+          form.requestSubmit();
+          done = 'submit';
+        } else {
+          let disabled = button.disabled;
+          try {
+            disabled = button.matches(':disabled');
+          } catch {
+            // A DOM without the selector.
+          }
+          if (!disabled) button.click();
+          done = disabled ? 'none' : 'submit';
         }
-        if (!disabled) button.click();
-        done = disabled ? 'none' : 'submit';
       }
     }
     keyEvent(field, 'keyup', key);
     return { done };
   }
 
+  /**
+   * When the browser clicks `el` for this key, which goes by element and never by role: at the key down, Enter on a
+   * link that is not being edited; at the key press, Enter on a button, an input button or the first summary of a
+   * details; at the key up, Space on those and on a checkbox or a radio. A custom control handles its keys itself, and
+   * a click here would run its action twice.
+   */
+  function activation(el: Element, key: PageKey): 'down' | 'press' | 'up' | null {
+    const tag = el.localName;
+    if (key.name === 'Enter' && (tag === 'a' || tag === 'area')) {
+      return el.hasAttribute('href') && (el as HTMLElement).isContentEditable !== true ? 'down' : null;
+    }
+    if (key.name !== 'Enter' && key.name !== 'Space') return null;
+    const at = key.name === 'Enter' ? 'press' : 'up';
+    if (tag === 'button') return at;
+    if (tag === 'input') {
+      const type = inputType(el);
+      const space = key.name === 'Space' && (type === 'checkbox' || type === 'radio');
+      return BUTTON_INPUT_TYPES.has(type) || space ? at : null;
+    }
+    const details = el.parentElement;
+    if (tag !== 'summary' || details === null || details.localName !== 'details') return null;
+    for (let i = 0; i < details.children.length; i += 1) {
+      if (details.children[i]!.localName === 'summary') return details.children[i] === el ? at : null;
+    }
+    return null;
+  }
+
   function pageKey(key: PageKey, typed?: number): { done: 'focus' | 'submit' | 'keys' | 'none' | 'refused' } {
     const active = activeDeep();
     if (typed !== undefined && !focusOn(active, typed)) return { done: 'refused' };
+    const target = active ?? document.body;
     if (key.name === 'Tab' || key.name === 'Shift+Tab') {
-      const list = tabbables();
+      // A page that cancels the key down keeps the focus where it is, as a focus trap does.
+      const go = target === null || keyEvent(target, 'keydown', key);
+      const list = go ? tabbables() : [];
       if (list.length > 0) {
-        const at = active === null ? -1 : list.indexOf(active as HTMLElement);
+        const from = activeDeep();
+        const at = from === null ? -1 : list.indexOf(from as HTMLElement);
         const back = key.name === 'Shift+Tab';
         const to = at === -1 ? (back ? list.length - 1 : 0) : (at + (back ? -1 : 1) + list.length) % list.length;
         list[to]!.focus();
       }
-      return { done: 'focus' };
+      if (target !== null) keyEvent(activeDeep() ?? target, 'keyup', key);
+      return { done: go ? 'focus' : 'keys' };
     }
     if (key.name === 'Enter' && isTextField(active) && active.form !== null) {
       return submitImplicitly(active, active.form, key);
     }
-    const target = active ?? document.body;
-    if (target !== null) {
+    if (target === null) return { done: 'keys' };
+    const at = activation(target, key);
+    // The browser sends the rest of a key, and its click or scroll, to where the page's handlers moved the focus.
+    const still = (): boolean => (activeDeep() ?? document.body) === target;
+    const down = keyEvent(target, 'keydown', key) && still();
+    let go = down;
+    // Enter and Space type a character, so a key press follows, but none once a link took the Enter at its key down.
+    if (go && at !== 'down' && (key.name === 'Enter' || key.name === 'Space')) {
+      go = keyEvent(target, 'keypress', key) && still();
+    }
+    const up = keyEvent(target, 'keyup', key);
+    // Space clicks at its key up, after a key down the page let through; a cancelled key press only keeps the scroll.
+    if (at === 'up') {
+      if (down && up && still()) (target as HTMLElement).click();
+      return { done: 'keys' };
+    }
+    if (!go) return { done: 'keys' };
+    if (at !== null) {
+      (target as HTMLElement).click();
+      return { done: 'keys' };
+    }
+    const tag = target.localName;
+    const edits =
+      isTextField(target) || tag === 'textarea' || tag === 'select' || target.hasAttribute('contenteditable');
+    // Fields keep the keys they use (probed): Space in a date, time or file field; the page keys in a range.
+    const keeps = key.name === 'Space' ? tag === 'input' : inputType(target) === 'range';
+    if (!edits && !keeps) {
       const view = target.ownerDocument.defaultView ?? win;
-      const go = keyEvent(target, 'keydown', key);
-      keyEvent(target, 'keyup', key);
-      if (go) {
-        const tag = target.localName;
-        const role = roleOf(target);
-        if (key.name === 'Enter' && (role === 'link' || role === 'button')) (target as HTMLElement).click();
-        else if (key.name === 'Space' && (role === 'button' || role === 'checkbox' || role === 'radio'))
-          (target as HTMLElement).click();
-        else if (
-          !isTextField(target) &&
-          tag !== 'textarea' &&
-          tag !== 'select' &&
-          !target.hasAttribute('contenteditable')
-        ) {
-          const page = view.innerHeight * 0.85;
-          const scroller = target.ownerDocument.scrollingElement;
-          if (key.name === 'PageDown' || key.name === 'Space') view.scrollBy({ top: page, behavior: 'instant' });
-          else if (key.name === 'PageUp') view.scrollBy({ top: -page, behavior: 'instant' });
-          else if (key.name === 'Home') view.scrollTo({ top: 0, behavior: 'instant' });
-          else if (key.name === 'End' && scroller !== null)
-            view.scrollTo({ top: scroller.scrollHeight, behavior: 'instant' });
-        }
-      }
+      const page = view.innerHeight * 0.85;
+      const scroller = target.ownerDocument.scrollingElement;
+      if (key.name === 'PageDown' || key.name === 'Space') view.scrollBy({ top: page, behavior: 'instant' });
+      else if (key.name === 'PageUp') view.scrollBy({ top: -page, behavior: 'instant' });
+      else if (key.name === 'Home') view.scrollTo({ top: 0, behavior: 'instant' });
+      else if (key.name === 'End' && scroller !== null)
+        view.scrollTo({ top: scroller.scrollHeight, behavior: 'instant' });
     }
     return { done: 'keys' };
   }

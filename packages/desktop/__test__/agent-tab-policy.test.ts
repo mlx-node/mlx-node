@@ -38,6 +38,7 @@ import {
   type OpControl,
   PAGE_CAPS,
   PAGE_MOVED_REASON,
+  SENT_CRASH_REASON,
   SENT_TIMEOUT_REASON,
 } from '../src/main/agent-tabs/driver.js';
 import { KEY_TABLE, keyEvents, pageKeyOf, realKeyAllowed } from '../src/main/agent-tabs/keys.js';
@@ -2019,9 +2020,9 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
    * command `match` takes until its release runs. `blur()` takes the focus from the document and leaves its active
    * element as it was, as a page does when another tab of the window or another app takes the focus.
    */
-  function focusedField() {
+  function focusedField(html = '<form id="a"><input id="q" aria-label="Search"><button>Search</button></form>') {
     const win = new Window({ url: 'https://example.com/' });
-    win.document.body.innerHTML = '<form id="a"><input id="q" aria-label="Search"><button>Search</button></form>';
+    win.document.body.innerHTML = html;
     let owns = true;
     (win.document as unknown as { hasFocus(): boolean }).hasFocus = () => owns;
     const measure: Measure = {
@@ -2068,7 +2069,8 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
     };
     const focusField = (): void => (win.document.querySelector('#q') as unknown as HTMLElement).focus();
     const keys = (): unknown[] => sent.filter((s) => s.method === 'Input.dispatchKeyEvent').map((s) => s.params.type);
-    return { driver, sent, hold, keys, focusField, blur: () => (owns = false) };
+    const q = (selector: string): HTMLElement => win.document.querySelector(selector) as unknown as HTMLElement;
+    return { driver, sent, hold, keys, focusField, q, blur: () => (owns = false) };
   }
 
   const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
@@ -2166,6 +2168,27 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
     page.blur();
     release();
     expect(await pending).toMatchObject({ ok: true, page: { target: { name: 'Search' }, pressed: null } });
+    expect(page.keys()).toEqual([]);
+  });
+  it('R10 P-2: types but presses no Enter when the typed child of an editing host is replaced while the host is described', async () => {
+    const page = focusedField(
+      '<div contenteditable="true" id="host"><p contenteditable="true" id="inner" role="textbox" aria-label="Note">x</p></div>',
+    );
+    // As in Chromium, the editing host holds the focus of the field nested in it.
+    page.q('#inner').addEventListener('input', () => page.q('#host').focus());
+    const control = fakeControl();
+    const listed = await page.driver.run(snapshot, control);
+    const note = listed.walk?.items.find((item) => item.t === 'c' && item.name === 'Note');
+    if (note === undefined || note.t !== 'c') throw new Error('no note field');
+    const release = page.hold(described);
+    const pending = page.driver.run(
+      { kind: 'type', ref: note.ref, text: 'hi', press: 'Enter', origin: 'https://example.com', tab: 1 },
+      fakeControl({ next: control.next, focus: async () => 'f-1' }),
+    );
+    await vi.waitFor(() => expect(page.sent.some((s) => described(s.method))).toBe(true));
+    page.q('#host').innerHTML = '<p contenteditable="true">new</p>';
+    release();
+    expect(await pending).toMatchObject({ ok: true, page: { target: { name: 'Note' }, pressed: null } });
     expect(page.keys()).toEqual([]);
   });
 });
@@ -3946,6 +3969,55 @@ describe('P-2: a quiet wait that Take over cut sends nothing more to the page', 
   });
 });
 
+describe('R10 P-3: a read that outlived its wait stops no script of the page', () => {
+  const isWalk = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.walk(');
+
+  it('R10 P-3: a snapshot whose walk is held across Take over sends no Runtime.terminateExecution, and answers user-control', async () => {
+    const tab = await slowTab();
+    const release = tab.held.hold(isWalk);
+    const walks = (): number => tab.held.sent.filter((s) => isWalk(s.method, s.params)).length;
+    const before = walks();
+    tab.start(snapshot);
+    for (let i = 0; i < 100 && walks() === before; i += 1) await vi.advanceTimersByTimeAsync(10);
+    expect(walks()).toBe(before + 1);
+    tab.h.tabs.userAction(tab.ticket, 'take-over');
+    await vi.advanceTimersByTimeAsync(limits.CDP_COMMAND_MS + 1_000);
+    expect(tab.held.was('Runtime.terminateExecution')).toBe(false);
+    expect(tab.reply()).toMatchObject({ ok: false, code: 'user-control' });
+    release();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(tab.held.was('Runtime.terminateExecution')).toBe(false);
+  });
+
+  it('R10 P-3: a walk that does not answer in time is cut by its own timeout and sends no Runtime.terminateExecution', async () => {
+    vi.useFakeTimers();
+    const { cdp, hold, sent, was } = heldCdp();
+    hold(isWalk);
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(snapshot, fakeControl());
+    await vi.advanceTimersByTimeAsync(limits.CDP_COMMAND_MS + 1_000);
+    expect(await pending).toMatchObject({ ok: false, code: 'timeout', reason: null });
+    expect(sent.find((s) => isWalk(s.method, s.params))?.params.timeout).toBe(limits.CDP_COMMAND_MS);
+    expect(was('Runtime.terminateExecution')).toBe(false);
+  });
+
+  it('R10 P-3: a walk its own timeout cut in the page answers timeout, as Electron rejects it, not that the browser failed', async () => {
+    const { cdp, was } = heldCdp();
+    const cut: Cdp = {
+      send: (method, params) =>
+        method === 'Runtime.evaluate' && isWalk(method, params ?? {})
+          ? Promise.reject(new Error('Execution was terminated'))
+          : cdp.send(method, params),
+      sendNow: (method, params) => cut.send(method, params),
+      ready: () => cdp.ready(),
+    };
+    const driver = createDriver({ cdp: cut, page: fakePage(), mode: () => 'chat', dark: () => false });
+    expect(await driver.run(snapshot, fakeControl())).toMatchObject({ ok: false, code: 'timeout', reason: null });
+    expect(was('Runtime.terminateExecution')).toBe(false);
+  });
+});
+
 describe("S2-1: the driver's own timeout says the step may have gone through once its input went", () => {
   const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com', tab: 1 };
   const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
@@ -3986,6 +4058,79 @@ describe("S2-1: the driver's own timeout says the step may have gone through onc
     const late = await driver.run(open, fakeControl({ deadline: Date.now() - 1, acted }));
     expect(late).toMatchObject({ ok: false, code: 'timeout', reason: null });
     expect(acted).not.toHaveBeenCalled();
+  });
+});
+
+describe('R10 Q-1: a crash once the input went answers that the step was sent', () => {
+  const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com', tab: 1 };
+  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+  const isWalk = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.walk(');
+  const SENT_CRASH = { ok: false, code: 'timeout', reason: SENT_CRASH_REASON, page: null, walk: null };
+
+  /** Runs `op` with the first command `match` takes held; the renderer crashes once that command went. */
+  async function crashWhile(
+    op: AgentTabOp,
+    match: (method: string, params: Record<string, unknown>) => boolean,
+    control: OpControl = fakeControl({ next: 9 }),
+  ) {
+    vi.useFakeTimers();
+    const { cdp, hold, sent } = heldCdp();
+    hold(match);
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(op, control);
+    for (let i = 0; i < 100 && !sent.some((s) => match(s.method, s.params)); i += 1) {
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    expect(sent.some((s) => match(s.method, s.params))).toBe(true);
+    driver.crashed();
+    return { driver, pending };
+  }
+
+  it('R10 Q-1: a crash while the key down waits for its ack answers the sent outcome, not that the page crashed', async () => {
+    const keyDone = vi.fn();
+    const { pending } = await crashWhile(
+      press,
+      (method, params) => method === 'Input.dispatchKeyEvent' && params.type === 'keyDown',
+      fakeControl({ focus: async () => 'f-1', keyDone }),
+    );
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await pending).toEqual(SENT_CRASH);
+    expect(keyDone).toHaveBeenCalledWith('f-1');
+  });
+
+  it('R10 Q-1: a crash while the release waits for its ack answers the sent outcome and says the page crashed', async () => {
+    const { pending } = await crashWhile(
+      click,
+      (method, params) => method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased',
+    );
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await pending).toMatchObject({ ok: false, code: 'timeout', reason: SENT_CRASH_REASON });
+  });
+
+  it('R10 Q-1: a crash after the click while its list is read answers the sent outcome, not that the page crashed', async () => {
+    const { pending } = await crashWhile(click, isWalk);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await pending).toEqual(SENT_CRASH);
+  });
+
+  it('R10 Q-1: the deadline of a sent step the page crashed under says the page crashed', async () => {
+    const control = fakeControl({ next: 9 });
+    const { driver } = await crashWhile(
+      click,
+      (method, params) => method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased',
+      control,
+    );
+    expect(driver.overdue(control)).toEqual(SENT_CRASH);
+  });
+
+  it('R10 Q-1: a crash before the input still answers that the page crashed, and the host reads both reasons', async () => {
+    const { pending } = await crashWhile(click, isInfo);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await pending).toMatchObject({ ok: false, code: 'load-failed', reason: 'the page crashed' });
+    expect(readAgentTabReply(SENT_CRASH)).toEqual(SENT_CRASH);
+    expect(isBrowserReason('timeout', SENT_CRASH_REASON)).toBe(true);
+    expect(formatErrorText('timeout', SENT_CRASH_REASON).split('\n')[2]).toBe(`reason: ${SENT_CRASH_REASON}`);
   });
 });
 

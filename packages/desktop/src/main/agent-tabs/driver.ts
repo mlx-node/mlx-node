@@ -368,6 +368,12 @@ export const PAGE_MOVED_REASON = 'the page moved';
  */
 export const SENT_TIMEOUT_REASON = 'the step was sent, so it may have gone through';
 
+/**
+ * The `reason:` of a `timeout` whose input went before the page crashed, for the same reason a `timeout` is the code;
+ * the host's `BROWSER_ERROR_REASONS.timeout` holds the same words.
+ */
+export const SENT_CRASH_REASON = 'the page crashed after the step was sent, so it may have gone through';
+
 /** The `reason:` of a covered target, written the way the Control Panel reads it back. */
 export function coveredText(ref: number, role: string, name: string): string {
   const clean = cleanName(name);
@@ -506,6 +512,12 @@ export function createDriver(deps: DriverDeps): Driver {
     control.acted();
   }
 
+  /** The reason of the running op's `timeout`: that its input went, and the crash that came after it. */
+  function sentReason(): string | null {
+    if (!inputSent) return null;
+    return crashed ? SENT_CRASH_REASON : SENT_TIMEOUT_REASON;
+  }
+
   function send<T>(method: string, params: Record<string, unknown> = {}, ms = CDP_COMMAND_MS, now = false): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       let settled = false;
@@ -543,6 +555,9 @@ export function createDriver(deps: DriverDeps): Driver {
   ): Promise<unknown> {
     const ms = options.ms ?? CDP_COMMAND_MS;
     const awaitPromise = options.awaitPromise === true;
+    // The command's own `timeout` cuts this script in the page, and a reply past its wait is dropped. Never
+    // `Runtime.terminateExecution`: it stops whatever script runs then, the page's own too (probed on Electron 45.5.0),
+    // also after Stop or a Take over.
     const result = await send<EvalResult>(
       'Runtime.evaluate',
       {
@@ -555,7 +570,10 @@ export function createDriver(deps: DriverDeps): Driver {
       ms + 500,
       options.now === true,
     ).catch((error: unknown) => {
-      if (error instanceof CdpTimeout) void cdp.send('Runtime.terminateExecution').catch(() => undefined);
+      // Electron rejects a script its own timeout cut.
+      if (error instanceof Error && error.message.includes('Execution was terminated')) {
+        throw new CdpTimeout('Runtime.evaluate');
+      }
       throw error;
     });
     if (result.exceptionDetails !== undefined) {
@@ -1321,18 +1339,19 @@ export function createDriver(deps: DriverDeps): Driver {
       try {
         reply = await runOp(op, control);
       } catch (error) {
-        if (crashed) reply = fail('load-failed', 'the page crashed', null);
-        // An input answered with an error, not an ack, may have gone through as one answered with nothing.
+        // An input answered with an error, not an ack, may have gone through as one answered with nothing; so may one
+        // the page crashed after.
+        if (crashed && !inputSent) reply = fail('load-failed', 'the page crashed', null);
         else reply = fail(error instanceof CdpTimeout || inputSent ? 'timeout' : 'failed', null, null);
       }
       // Also the ways out that never ask the gate: blocked, load-failed, timeout, hidden.
       const end = overtaken(from, control) ?? reply;
       if (end.ok || end.code !== 'timeout') return fitReply(end);
-      return fitReply({ ...end, reason: inputSent ? SENT_TIMEOUT_REASON : null });
+      return fitReply({ ...end, reason: sentReason() });
     },
     overdue(control) {
       const late = opFrom === null ? null : overtaken(opFrom, control);
-      return late ?? fail('timeout', inputSent ? SENT_TIMEOUT_REASON : null, null);
+      return late ?? fail('timeout', sentReason(), null);
     },
     hurry() {
       for (const cut of hurries) cut();
