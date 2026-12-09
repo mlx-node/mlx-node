@@ -48,6 +48,8 @@ export interface FakeCloudflare {
   dropNext(prefix: string): void;
   /** The next call whose `METHOD path` starts with `prefix` is carried out, then its answer is lost: `fetch` throws. */
   loseAnswerNext(prefix: string): void;
+  /** The next call whose `METHOD path` starts with `prefix` is carried out, then answered with HTTP 200 and no JSON. */
+  unreadableAnswerNext(prefix: string): void;
   /** The token endpoint answers its next call with HTTP 400 and this OAuth `error`. */
   failNextToken(error: string): void;
   /** Holds the next call whose `METHOD path` starts with `prefix` until `release()`; `reached` settles when it arrives. */
@@ -95,6 +97,7 @@ export function createFakeCloudflare(owned: { id: string; name: string } = FAKE_
   const failures: Array<{ prefix: string; status: number; codes: number[] }> = [];
   const drops: string[] = [];
   const losses: string[] = [];
+  const unreadable: string[] = [];
   const tokenErrors: string[] = [];
   const holds: Array<{ prefix: string; arrive: () => void; released: Promise<void> }> = [];
 
@@ -220,6 +223,9 @@ export function createFakeCloudflare(owned: { id: string; name: string } = FAKE_
     loseAnswerNext(prefix) {
       losses.push(prefix);
     },
+    unreadableAnswerNext(prefix) {
+      unreadable.push(prefix);
+    },
     failNextToken(error) {
       tokenErrors.push(error);
     },
@@ -242,8 +248,11 @@ export function createFakeCloudflare(owned: { id: string; name: string } = FAKE_
       const key = `${method} ${path}`;
       const loseAt = losses.findIndex((prefix) => key.startsWith(prefix));
       if (loseAt !== -1) losses.splice(loseAt, 1);
+      const unreadableAt = unreadable.findIndex((prefix) => key.startsWith(prefix));
+      if (unreadableAt !== -1) unreadable.splice(unreadableAt, 1);
       const response = await respond(url, method, path, key, init);
       if (loseAt !== -1) throw new TypeError('fetch failed');
+      if (unreadableAt !== -1) return new NodeResponse('<html>upstream reset</html>', { status: 200 });
       return response;
     },
   };

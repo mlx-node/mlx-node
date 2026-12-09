@@ -346,8 +346,11 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
   let signInText: string | null = null;
   /** The sign-in is needed by a Turn off: the next one only finishes it, also while sharing is off. */
   let offWaits = false;
-  /** The browser sign-in in flight is for that Turn off: sharing off does not stop it. */
-  let browserForOff = false;
+  /**
+   * The deploy attempt of the browser sign-in in flight for that Turn off, from before its listener binds until it
+   * ends: sharing off does not stop it, and no redeploy runs meanwhile, since its new attempt would void the sign-in.
+   */
+  let offSignInGen: number | null = null;
   let connector: RelayHostConnector | null = null;
   let connectorKey = '';
   let connectorStatus: RelayHostStatus = 'stopped';
@@ -366,9 +369,9 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
    */
   let redeployHeld = false;
   /**
-   * The Worker a Turn off deleted in this run, or may have (a delete that got no answer): no redeploy uploads it again,
-   * even while a failed forget keeps it saved, since it would let paired devices back in with the same keys. Only a
-   * deploy the user starts clears it.
+   * The Worker a Turn off deleted in this run, or may have (a delete not answered with an HTTP error status): no
+   * redeploy uploads it again, even while a failed forget keeps it saved, since it would let paired devices back in
+   * with the same keys. Only a deploy the user starts clears it.
    */
   let turnedOff: string | null = null;
   let disposed = false;
@@ -502,7 +505,10 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
     browserTimer = null;
     loopback?.close();
     loopback = null;
+    offSignInGen = null;
   };
+
+  const offSignInOpen = (): boolean => offSignInGen === generation;
 
   const tokenOf = (creds: CloudflareCredentials): string =>
     creds.auth === 'oauth' ? creds.oauth.accessToken : creds.apiToken;
@@ -662,9 +668,10 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
       }
     }
 
-    const scriptName = relayScriptName(hostId);
+    // Paired devices dial the saved Worker, also after the host id changes: a new name would leave it unrecorded.
+    const scriptName = previous?.scriptName ?? relayScriptName(hostId);
     const keys = previousSecrets ?? { hostKey: newRelayKey(), accessKey: newRelayKey() };
-    const sameScript = previous !== null && previous.accountId === account.id && previous.scriptName === scriptName;
+    const sameScript = previous !== null && previous.accountId === account.id;
     const deleteOnce = (): Promise<'removed' | 'try-again' | 'refused'> =>
       deleteRelayScript(api, account.id, scriptName).then(
         () => 'removed' as const,
@@ -836,7 +843,7 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
   };
 
   const resumeRedeploy = (): void => {
-    if (!redeployHeld || (phase === 'browser' && browserForOff)) return;
+    if (!redeployHeld || offSignInOpen()) return;
     redeployHeld = false;
     if (opts.sharingOn()) sync();
   };
@@ -897,10 +904,10 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
     clearBrowser();
     dropHeld();
     const gen = ++generation;
-    browserForOff = forOff;
+    offSignInGen = forOff ? gen : null;
     const pkce = newCloudflarePkce();
     let redirectUri = CLOUDFLARE_REDIRECT_URI;
-    const server = await (opts.startLoopback ?? startCloudflareLoopback)(
+    const bound = (opts.startLoopback ?? startCloudflareLoopback)(
       pkce.state,
       async (cb) => {
         // Once quit begins, an exchange could answer after the drain with a grant nothing ends.
@@ -911,6 +918,7 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
         opts.focusApp?.();
         if (cb.kind === 'error') {
           phase = 'idle';
+          offSignInGen = null;
           lastError =
             cb.error === 'access_denied' ? SIGN_IN_CANCELLED_TEXT : `Cloudflare sign-in failed (${cb.error}).`;
           changed();
@@ -932,6 +940,7 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
         } catch (err) {
           if (gen !== generation) return 'failed';
           phase = 'idle';
+          offSignInGen = null;
           lastError = errorText(err);
           changed();
           resumeRedeploy();
@@ -944,6 +953,7 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
         if (busy) {
           endUnsaved({ auth: 'oauth', oauth: tokens });
           phase = 'idle';
+          offSignInGen = null;
           lastError = BUSY_TEXT;
           changed();
           resumeRedeploy();
@@ -956,6 +966,16 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
       },
       opts.loopbackPort !== undefined ? { port: opts.loopbackPort } : undefined,
     );
+    let server: CloudflareLoopback;
+    try {
+      server = await bound;
+    } catch (err) {
+      if (offSignInGen === gen) {
+        offSignInGen = null;
+        resumeRedeploy();
+      }
+      throw err;
+    }
     // A Turn off, Cancel or newer sign-in that ran during the bind owns the row now.
     if (gen !== generation || disposed) {
       server.close();
@@ -1006,8 +1026,7 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
     ) {
       return;
     }
-    // Its new generation would void the open browser sign-in that Turn off waits for.
-    if (busy || (phase === 'browser' && browserForOff)) {
+    if (busy || offSignInOpen()) {
       redeployHeld = true;
       return;
     }
@@ -1089,7 +1108,7 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
   function sync(): void {
     if (disposed) return;
     endOrphan();
-    if (!opts.sharingOn() && phase !== 'connecting' && !(phase === 'browser' && browserForOff)) stopSetup();
+    if (!opts.sharingOn() && phase !== 'connecting' && !offSignInOpen()) stopSetup();
     const config = opts.store.getCloudflareConfig();
     const secrets = opts.store.getCloudflareSecrets();
     if (config === null || secrets === null || !opts.sharingOn()) {
@@ -1183,7 +1202,7 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
             return deleteRelayScript(apiFor(tokenOf(creds)), config.accountId, config.scriptName).then(
               block,
               (err: unknown) => {
-                if (err instanceof CloudflareApiError && err.kind === 'network') block();
+                if (!(err instanceof CloudflareApiError && err.status >= 400 && err.status < 600)) block();
                 throw err;
               },
             );

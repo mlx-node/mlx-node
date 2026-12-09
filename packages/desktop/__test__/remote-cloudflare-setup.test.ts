@@ -494,6 +494,55 @@ describe('Cloudflare relay setup', () => {
     }
   });
 
+  it('redeploys and tries again into the saved Worker name when the host id now names another, keeps that name, and turns off that Worker', async () => {
+    const saved = relayScriptName('ffee0011'.padEnd(32, '0'));
+    const scripts = `/accounts/${FAKE_ACCOUNT.id}/workers/scripts/${saved}`;
+    const cases = [
+      { via: 'redeploy', worker: 'present' },
+      { via: 'redeploy', worker: 'deleted' },
+      { via: 'retry', worker: 'present' },
+    ] as const;
+    for (const { via, worker } of cases) {
+      const label = `${via}, ${worker}`;
+      const seed = seeded({
+        scriptName: saved,
+        url: `https://${saved}.alice.workers.dev`,
+        deployedVersion: via === 'redeploy' ? 'older' : RELAY_VERSION,
+      });
+      const rig = await startRig({ seed });
+      rig.api.subdomain = 'alice';
+      if (worker === 'present') rig.api.scripts.set(saved, true);
+      if (via === 'redeploy') {
+        rig.cf.sync();
+        await vi.waitFor(() =>
+          expect([label, rig.store.getCloudflareConfig()?.deployedVersion]).toEqual([label, RELAY_VERSION]),
+        );
+      } else {
+        await rig.cf.retry();
+      }
+      const keys = { hostKeySha256: sha256(seed.secrets.hostKey), accessKeySha256: sha256(seed.secrets.accessKey) };
+      const uploads = rig.api.uploads.map(({ scriptName, withMigration, hostKeySha256, accessKeySha256 }) => ({
+        scriptName,
+        withMigration,
+        hostKeySha256,
+        accessKeySha256,
+      }));
+      expect([label, uploads]).toEqual([label, [{ scriptName: saved, withMigration: worker === 'deleted', ...keys }]]);
+      expect([label, rig.api.calls.filter((call) => call.path.includes(SCRIPT))]).toEqual([label, []]);
+      expect([label, [...rig.api.scripts.keys()]]).toEqual([label, [saved]]);
+      expect([label, rig.store.getCloudflareConfig()]).toEqual([
+        label,
+        { ...seed.config, deployedVersion: RELAY_VERSION },
+      ]);
+
+      await rig.cf.turnOff();
+      const deletes = rig.api.calls.filter((call) => call.method === 'DELETE').map((call) => call.path);
+      expect([label, deletes]).toEqual([label, [`${scripts}?force=true`]]);
+      expect([label, rig.api.scripts.size, rig.store.getCloudflareConfig()]).toEqual([label, 0, null]);
+      await rig.cf.dispose();
+    }
+  });
+
   it('ends a redeploy whose check for the Worker gets no answer or a 5xx with that error, and uploads nothing', async () => {
     const lookup = `GET /accounts/${FAKE_ACCOUNT.id}/workers/scripts/${SCRIPT}/settings`;
     const cases = [
@@ -1125,10 +1174,12 @@ describe('Cloudflare relay setup', () => {
     }
   });
 
-  it('uploads no older relay a turn off delete whose answer was lost may have removed, not even the redeploy a sync held during it; a delete Cloudflare answers with a failure still redeploys, and turn off again forgets it', async () => {
+  it('uploads no older relay a turn off delete whose answer was lost or unreadable may have removed, not even the redeploy a sync held during it; a delete Cloudflare answers with an HTTP error still redeploys, and turn off again forgets it', async () => {
     for (const { answer, held } of [
       { answer: 'lost', held: true },
       { answer: 'lost', held: false },
+      { answer: 'unreadable', held: true },
+      { answer: 'unreadable', held: false },
       { answer: 'failed', held: true },
       { answer: 'failed', held: false },
     ] as const) {
@@ -1140,6 +1191,7 @@ describe('Cloudflare relay setup', () => {
       rig.sharing.on = false;
       rig.cf.sync();
       if (answer === 'lost') rig.api.loseAnswerNext('DELETE ');
+      else if (answer === 'unreadable') rig.api.unreadableAnswerNext('DELETE ');
       else rig.api.failNext('DELETE ', 500, []);
       const deleting = rig.api.holdNext('DELETE ');
       cleanups.push(() => deleting.release());
@@ -1167,6 +1219,7 @@ describe('Cloudflare relay setup', () => {
       await rig.cf.turnOff();
       expect([label, rig.store.getCloudflareConfig(), rig.store.getCloudflareSecrets()]).toEqual([label, null, null]);
       expect([label, rig.api.scripts.has(SCRIPT)]).toEqual([label, false]);
+      expect([label, rig.api.calls.filter((call) => call.method === 'DELETE').length]).toEqual([label, 2]);
       rig.cf.sync();
       await settle();
       expect([label, uploads()]).toEqual([label, uploaded]);
@@ -2040,7 +2093,7 @@ describe('Cloudflare turn off while sharing is off', () => {
    */
   async function olderOffNeedsSignIn(
     saved: 'unusable' | 'refused',
-    opts: { fetch?: (api: FakeCloudflare) => typeof fetch } = {},
+    opts: { fetch?: (api: FakeCloudflare) => typeof fetch; startLoopback?: typeof startCloudflareLoopback } = {},
   ): Promise<Rig> {
     const rig = await startRig({
       seed: seeded(
@@ -2140,6 +2193,60 @@ describe('Cloudflare turn off while sharing is off', () => {
       ]);
       expect([end, rig.cf.getState().error]).toEqual([end, null]);
       expect(['connecting', 'warming', 'ready']).toContain(rig.cf.getState().status);
+    }
+  });
+
+  it('holds the older relay redeploy while a sign-in for its turn off binds its listener: the browser opens once it binds and the turn off finishes; a failed bind runs the held redeploy', async () => {
+    for (const bind of ['binds', 'fails'] as const) {
+      const loop = loopbacks();
+      const failing: { fail: ((err: Error) => void) | null } = { fail: null };
+      const start: typeof startCloudflareLoopback =
+        bind === 'binds'
+          ? loop.start
+          : () =>
+              new Promise<CloudflareLoopback>((_, reject) => {
+                failing.fail = reject;
+              });
+      const rig = await olderOffNeedsSignIn('refused', { startLoopback: start });
+      const held = bind === 'binds' ? loop.holdNext() : null;
+      const signIn = rig.cf.signIn();
+      if (held !== null) await held.reached;
+      else await vi.waitFor(() => expect(failing.fail).not.toBeNull());
+      rig.sharing.on = true;
+      rig.cf.sync();
+      await settle();
+      await settle();
+      const uploads = (): unknown[] => rig.api.uploads.map((upload) => [upload.scriptName, upload.withMigration]);
+      expect([bind, uploads()]).toEqual([bind, []]);
+
+      if (held === null) {
+        failing.fail!(new Error('address in use'));
+        await expect(signIn).rejects.toThrow('address in use');
+        await vi.waitFor(() =>
+          expect([bind, rig.store.getCloudflareConfig()?.deployedVersion]).toEqual([bind, RELAY_VERSION]),
+        );
+        expect([bind, uploads(), rig.api.scripts.has(SCRIPT), rig.opened]).toEqual([bind, [[SCRIPT, false]], true, []]);
+        await rig.cf.dispose();
+        continue;
+      }
+      held.release();
+      await signIn;
+      expect([bind, rig.opened.length, rig.cf.getState().status, uploads()]).toEqual([bind, 1, 'browser', []]);
+      const state = new URL(rig.opened[0]!).searchParams.get('state')!;
+      const page = await fetch(`${callbackOf(rig)}?code=the-code&state=${state}`);
+      expect(await page.text()).toContain('Cloudflare is connected to Portato');
+      await vi.waitFor(() => expect([bind, rig.store.getCloudflareSecrets()]).toEqual([bind, null]));
+      await settle();
+      const deletes = rig.api.calls.filter((call) => call.method === 'DELETE').map((call) => call.authorization);
+      expect([bind, deletes]).toEqual([bind, ['Bearer cf-api-token', 'Bearer oauth-access-1']]);
+      expect([bind, rig.api.scripts.has(SCRIPT), rig.store.getCloudflareConfig(), uploads()]).toEqual([
+        bind,
+        false,
+        null,
+        [],
+      ]);
+      expect([bind, rig.cf.getState()]).toMatchObject([bind, { status: 'not-set-up', setUp: false, error: null }]);
+      await rig.cf.dispose();
     }
   });
 
