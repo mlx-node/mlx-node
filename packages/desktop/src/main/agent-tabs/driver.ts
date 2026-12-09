@@ -409,6 +409,11 @@ export function textTooLongReason(max: number, length: number): string {
   return `the field takes at most ${max} characters; the text has ${length}`;
 }
 
+/** The `reason:` of `not-editable` for a non-empty text shorter than the field's `minlength`, both in UTF-16 units. */
+export function textTooShortReason(min: number, length: number): string {
+  return `the field takes at least ${min} characters; the text has ${length}`;
+}
+
 /**
  * The `reason:` of every `timeout` whose input went, the driver's own or the op's deadline; the host's
  * `BROWSER_ERROR_REASONS.timeout` holds the same words.
@@ -1541,6 +1546,7 @@ export function createDriver(deps: DriverDeps): Driver {
       if (typed.error === 'several') return fail('no-option', OPTIONS_ALIKE_REASON, from);
       if (typed.error === 'not-taken') return fail('not-editable', TEXT_NOT_TAKEN_REASON, from);
       if (typed.error === 'too-long') return fail('not-editable', textTooLongReason(typed.max, typed.length), from);
+      if (typed.error === 'too-short') return fail('not-editable', textTooShortReason(typed.min, typed.length), from);
       return fail(typed.error, null, from);
     }
     control.action(typed.picked === null ? 'type' : 'pick', typed.picked ?? (typed.target.name || null));

@@ -106,6 +106,7 @@ export type TypeResult =
   | { ok: true; picked: string | null; target: Target }
   | { ok: false; error: 'gone' | 'renamed' | 'behind' }
   | { ok: false; error: 'too-long'; max: number; length: number; target: Target }
+  | { ok: false; error: 'too-short'; min: number; length: number; target: Target }
   | {
       ok: false;
       error: 'not-editable' | 'disabled' | 'hidden' | 'no-option' | 'several' | 'not-taken' | 'opaque';
@@ -393,7 +394,7 @@ export function pageAgent(
   const SKIP_TAGS = new Set(['script', 'style', 'template', 'noscript', 'head', 'meta', 'link']);
   const NOT_CLICKABLE_TAGS = new Set(['label', 'td', 'th', 'tr', 'table', 'thead', 'tbody', 'body', 'html']);
   const TEXT_INPUT_TYPES = new Set(['', 'text', 'email', 'tel', 'url', 'password', 'search', 'number']);
-  /** The input types HTML applies `maxlength` to. */
+  /** The input types HTML applies `maxlength` and `minlength` to. */
   const LIMITED_TYPES = new Set(['text', 'search', 'url', 'tel', 'email', 'password']);
   /** The input types of HTML's "field that blocks implicit submission". */
   const IMPLICIT_SUBMIT_TYPES = new Set([
@@ -1674,14 +1675,20 @@ export function pageAgent(
   }
 
   /**
-   * The refusal of a text past the field's `maxlength`, counted in UTF-16 units as the browser counts: a script's set
-   * passes the limit a person's typing keeps to.
+   * The refusal of a text past the field's `maxlength`, or a non-empty one short of its `minlength`, counted in UTF-16
+   * units as the browser counts: a script's set passes both limits, which the browser keeps to only for a person's edit.
    */
-  function tooLong(el: Element, value: string, target: Target): TypeResult | null {
+  function outOfLength(el: Element, value: string, target: Target): TypeResult | null {
     if (el.localName === 'input' && !LIMITED_TYPES.has((el as HTMLInputElement).type)) return null;
     const max = (el as HTMLInputElement).maxLength;
-    if (!Number.isInteger(max) || max < 0 || value.length <= max) return null;
-    return { ok: false, error: 'too-long', max, length: value.length, target };
+    if (Number.isInteger(max) && max >= 0 && value.length > max) {
+      return { ok: false, error: 'too-long', max, length: value.length, target };
+    }
+    const min = (el as HTMLInputElement).minLength;
+    if (Number.isInteger(min) && min > 0 && value !== '' && value.length < min) {
+      return { ok: false, error: 'too-short', min, length: value.length, target };
+    }
+    return null;
   }
 
   function type(ref: number, value: string, start: number, seen: { role: string; name: string }): TypeResult {
@@ -1734,15 +1741,15 @@ export function pageAgent(
     }
     if (tag === 'input' || tag === 'textarea') {
       if (!holdsAsGiven(el, value)) return { ok: false, error: 'not-taken', target };
-      const long = tooLong(el, value, target);
-      if (long !== null) return long;
+      const length = outOfLength(el, value, target);
+      if (length !== null) return length;
       (el as HTMLElement).focus({ preventScroll: true });
       // The page's focus handlers ran in the call, and can take the field away from the user, or change its type or
-      // its limit.
+      // its limits.
       const now = focused(el, ref, target);
       if (now !== null) return now;
       if (!holdsAsGiven(el, value)) return { ok: false, error: 'not-taken', target };
-      const still = tooLong(el, value, target);
+      const still = outOfLength(el, value, target);
       if (still !== null) return still;
       // A focus handler can rename the field (a placeholder cleared on focus): a key after the text checks the field
       // as the text went into it.

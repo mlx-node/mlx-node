@@ -3058,8 +3058,14 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
    * A type of `text` with Enter into the field named Note, as `focus` answers the focus ask; `seen` gets each focus,
    * input, change, keydown and submit event the page saw.
    */
-  async function typeNote(html: string, text: string, focus: () => Promise<string | null>) {
+  async function typeNote(
+    html: string,
+    text: string,
+    focus: () => Promise<string | null>,
+    ready: (page: ReturnType<typeof focusedField>) => void = () => undefined,
+  ) {
     const page = focusedField(html);
+    ready(page);
     const seen: string[] = [];
     for (const type of ['focus', 'input', 'change', 'keydown', 'submit']) {
       page.q('#a').addEventListener(
@@ -3168,6 +3174,77 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
     const typed = await typeNote(html, '125', async () => null);
     expect(typed.reply).toMatchObject({ ok: true });
     expect(typed.value).toBe('125');
+  });
+
+  it('R29 N-2: minlength bypass: a text shorter than a required minlength field takes is refused before any focus, write, key or submit, with a reason that names the limit', async () => {
+    for (const field of [
+      '<input id="q" aria-label="Note" minlength="8" required>',
+      '<textarea id="q" aria-label="Note" minlength="8" required></textarea>',
+    ]) {
+      for (const focus of focuses) {
+        const typed = await typeNote(`<form id="a">${field}<button>Send</button></form>`, 'abc', focus);
+        expect(typed.reply).toMatchObject({
+          ok: false,
+          code: 'not-editable',
+          reason: 'the field takes at least 8 characters; the text has 3',
+        });
+        expect(typed.value).toBe('');
+        expect(typed.seen).toEqual([]);
+        expect(typed.page.keys()).toEqual([]);
+      }
+    }
+  });
+
+  it('R29 N-2: minlength bypass: a text as long as the minlength types, presses Enter and submits', async () => {
+    const html = '<form id="a"><input id="q" aria-label="Note" minlength="8" required><button>Send</button></form>';
+    const real = await typeNote(html, 'abcdefgh', async () => 'f-1');
+    expect(real.reply).toMatchObject({ ok: true, page: { pressed: 'Enter' } });
+    expect(real.value).toBe('abcdefgh');
+    expect(real.page.keys()).not.toEqual([]);
+    const events = await typeNote(html, 'abcdefgh', async () => null);
+    expect(events.reply).toMatchObject({ ok: true, page: { pressed: 'Enter' } });
+    expect(events.value).toBe('abcdefgh');
+    expect(events.seen).toContain('submit');
+  });
+
+  it('R29 N-2: minlength bypass: an emoji counts as the two UTF-16 units the browser counts', async () => {
+    const html = '<form id="a"><input id="q" type="email" aria-label="Note" minlength="4"><button>Go</button></form>';
+    const short = await typeNote(html, `a${'\u{1F600}'}`, async () => null);
+    expect(short.reply).toMatchObject({
+      ok: false,
+      code: 'not-editable',
+      reason: 'the field takes at least 4 characters; the text has 3',
+    });
+    expect(short.value).toBe('');
+    expect(short.seen).toEqual([]);
+    const html2 = '<form id="a"><input id="q" aria-label="Note" minlength="4"><button>Go</button></form>';
+    const fits = await typeNote(html2, `ab${'\u{1F600}'}`, async () => null);
+    expect(fits.reply).toMatchObject({ ok: true });
+    expect(fits.value).toBe(`ab${'\u{1F600}'}`);
+  });
+
+  it('R29 N-2: minlength bypass: a minlength a focus handler sets is caught before the write', async () => {
+    for (const focus of focuses) {
+      const html = '<form id="a"><input id="q" aria-label="Note"><button>Send</button></form>';
+      const typed = await typeNote(html, 'cats', focus, (page) =>
+        page.q('#q').addEventListener('focus', () => page.q('#q').setAttribute('minlength', '8')),
+      );
+      expect(typed.reply).toMatchObject({
+        ok: false,
+        code: 'not-editable',
+        reason: 'the field takes at least 8 characters; the text has 4',
+      });
+      expect(typed.value).toBe('');
+      expect(typed.seen).toEqual(['focus']);
+      expect(typed.page.keys()).toEqual([]);
+    }
+  });
+
+  it('R29 N-2: minlength bypass: an empty text is not refused by minlength, as the browser does not check it', async () => {
+    const html = '<form id="a"><input id="q" aria-label="Note" minlength="8" value="x"><button>Send</button></form>';
+    const typed = await typeNote(html, '', async () => null);
+    expect(typed.reply).toMatchObject({ ok: true });
+    expect(typed.value).toBe('');
   });
 });
 
