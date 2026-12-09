@@ -564,6 +564,40 @@ describe('browser format: read', () => {
     expect(htmlText(`<main><p>${anchor}</p></main>`, 'https://example.com/').text).toBe(`[Q1 report](${REWRITTEN})`);
   });
 
+  it('R13 sweep H2: a read learns each href decoded and resolved as the browser does; one it cannot decode exactly is text only', () => {
+    const exact: Array<[string, string]> = [
+      ['/docs?a=1&amp;b=&quot;2&quot;&lt;&gt;', 'https://example.com/docs?a=1&b=%222%22%3C%3E'],
+      ['/nb&#160;sp', 'https://example.com/nb%C2%A0sp'],
+      ['&nbsp;/lead', 'https://example.com/%C2%A0/lead'],
+      ['/obj&amp;toString;', 'https://example.com/obj&toString;'],
+      ['/a&#10;b', 'https://example.com/ab'],
+      ['  /trim\t ', 'https://example.com/trim'],
+    ];
+    // What the tab goes to, and what a decoder that is not exact learned instead.
+    const unreadable: Array<[string, string, string]> = [
+      ['/euro&#x80;', 'https://example.com/euro%E2%82%AC', 'https://example.com/euro%C2%80'],
+      ['/space&ensp;x', 'https://example.com/space%E2%80%82x', 'https://example.com/space&ensp;x'],
+      ['/q?x=1&amp', 'https://example.com/q?x=1&', 'https://example.com/q?x=1&amp'],
+      ['/big&#1114112;', 'https://example.com/big%EF%BF%BD', 'https://example.com/big&'],
+      ['/own&toString;', 'https://example.com/own&toString;', 'https://example.com/ownfunction'],
+    ];
+    const hrefs = [...exact.map(([href]) => href), ...unreadable.map(([href]) => href)];
+    const anchors = hrefs.map((href, i) => `<a href="${href}">L${String(i)}</a>`).join(' ');
+    const page = `<html><body><main><p>${'Notes. '.repeat(40)}</p><p>${anchors}</p></main></body></html>`;
+    const text = readText(facts(), uncut(page, ''), 0, null);
+    expect(text).toContain(
+      `${exact.map(([, goes], i) => `[L${String(i)}](${goes})`).join(' ')} ` +
+        unreadable.map((_, i) => `L${String(exact.length + i)}`).join(' '),
+    );
+    const ledger = new AddressLedger();
+    for (const add of ledgerAdds(text)) if ('text' in add) ledger.addBrowserText(add.text);
+    for (const [, goes] of exact) expect(ledger.allowsBrowserOpen(goes)).toBe(true);
+    for (const [, goes, rewritten] of unreadable) {
+      expect(ledger.allowsBrowserOpen(goes)).toBe(false);
+      expect(ledger.members().some((m) => m.startsWith(rewritten))).toBe(false);
+    }
+  });
+
   it('R11 H-2: a read writes a link with ( or ) in angle brackets and one with a back-tick as text only; web_fetch keeps its links', () => {
     const hrefs = [
       'https://docs.example/export?name=Q4).csv',
