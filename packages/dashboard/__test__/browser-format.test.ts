@@ -1239,6 +1239,31 @@ describe('browser format: read', () => {
     expect(reads).toBeLessThan(40 * text.length);
     expect(ledger.has(ADDRESS)).toBe(true);
   });
+
+  const PROSE_ADDRESS_TEXTS: readonly [string, string][] = [
+    ['项目地址：https://github.com/foo/bar，欢迎star。', 'https://github.com/foo/bar'],
+    ['Docs: “https://example.com/docs”', 'https://example.com/docs'],
+    ["fetch('https://api.example.com/v1/users')", 'https://api.example.com/v1/users'],
+    ['see https://example.com/guide—it explains', 'https://example.com/guide'],
+  ];
+
+  it('R30 P-3: a prose address followed by CJK punctuation, a curly quote, a dash or a closing single quote opens without it, live and on replay', () => {
+    for (const [prose, url] of PROSE_ADDRESS_TEXTS) {
+      const text = readText(facts(), textRead(prose), 0, null);
+      const live = new AddressLedger();
+      const replay = new AddressLedger();
+      for (const ledger of [live, replay])
+        for (const add of ledgerAdds(text)) if ('text' in add) ledger.addBrowserText(add.text, add.headCut);
+      expect(replay.members(), prose).toEqual(live.members());
+      for (const ledger of [live, replay]) {
+        expect(ledger.allowsBrowserOpen(url), prose).toBe(true);
+        expect(ledger.allowsBrowserOpen(`${url}/x`), prose).toBe(false);
+      }
+      const page = new AddressLedger();
+      page.addPageText(prose);
+      expect(page.has(url), prose).toBe(false);
+    }
+  });
 });
 
 describe('browser format: read steps', () => {

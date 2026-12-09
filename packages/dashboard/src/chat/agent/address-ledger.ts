@@ -82,11 +82,45 @@ function trimUnbalanced(raw: string): string {
 }
 
 /**
- * Every `http://` or `https://` address in a text, read to the next `isEnd` (white space, `<`, `>`, `"` or back-tick
- * by default); each one also without trailing `.,;:!?)]`, and without those but a `)` or `]` that closes a bracket
- * inside it (a Markdown link to `.../Mercury_(planet)`).
+ * `raw`, and `raw` without trailing `.,;:!?)]`, and without those but a `)` or `]` that closes a bracket inside it (a
+ * Markdown link to `.../Mercury_(planet)`).
  */
-export function scanAddresses(text: string, isEnd: (ch: string) => boolean = isAddressEnd): string[] {
+function pushAddressForms(raw: string, found: string[]): void {
+  found.push(raw);
+  let trimmed = raw;
+  while (trimmed.length > 0 && TRAILING_PUNCTUATION.includes(trimmed[trimmed.length - 1]!))
+    trimmed = trimmed.slice(0, -1);
+  if (trimmed !== raw && trimmed !== '') found.push(trimmed);
+  const balanced = trimUnbalanced(raw);
+  if (balanced !== raw && balanced !== trimmed) found.push(balanced);
+}
+
+/**
+ * The forms of a prose address of a browser read ({@link pushAddressForms}) and of it cut at its first prose
+ * punctuation (`https://github.com/foo/bar，欢迎star。`), each also without one trailing `'`
+ * (`fetch('https://api.example.com/v1/users')`): prefixes of what the page wrote.
+ */
+function pushProseForms(raw: string, found: string[]): void {
+  const forms: string[] = [];
+  pushAddressForms(raw, forms);
+  let cut = 0;
+  while (cut < raw.length && !isProsePunctuation(raw.charCodeAt(cut))) cut++;
+  if (cut < raw.length) pushAddressForms(raw.slice(0, cut), forms);
+  for (const form of forms) {
+    found.push(form);
+    if (form.endsWith("'")) pushAddressForms(form.slice(0, -1), found);
+  }
+}
+
+/**
+ * Every `http://` or `https://` address in a text, read to the next `isEnd` (white space, `<`, `>`, `"` or back-tick
+ * by default), in the forms `pushForms` gives ({@link pushAddressForms} by default).
+ */
+export function scanAddresses(
+  text: string,
+  isEnd: (ch: string) => boolean = isAddressEnd,
+  pushForms: (raw: string, found: string[]) => void = pushAddressForms,
+): string[] {
   const found: string[] = [];
   let i = 0;
   while (i < text.length) {
@@ -96,17 +130,15 @@ export function scanAddresses(text: string, isEnd: (ch: string) => boolean = isA
     if (start === -1) break;
     let end = start;
     while (end < text.length && !isEnd(text[end]!)) end++;
-    const raw = text.slice(start, end);
-    found.push(raw);
-    let trimmed = raw;
-    while (trimmed.length > 0 && TRAILING_PUNCTUATION.includes(trimmed[trimmed.length - 1]!))
-      trimmed = trimmed.slice(0, -1);
-    if (trimmed !== raw && trimmed !== '') found.push(trimmed);
-    const balanced = trimUnbalanced(raw);
-    if (balanced !== raw && balanced !== trimmed) found.push(balanced);
+    pushForms(text.slice(start, end), found);
     i = end > start ? end : start + 1;
   }
   return found;
+}
+
+/** The prose addresses of a browser read ({@link pushProseForms}). */
+function scanProseAddresses(text: string): string[] {
+  return scanAddresses(text, isAddressEnd, pushProseForms);
 }
 
 /**
@@ -199,7 +231,7 @@ function unescapeRead(text: string): { plain: string; escaped: Set<number> } {
 /**
  * The addresses of a browser read's Markdown, in text order: each `http(s)` link destination (`[text](dest)` or
  * `[text](<dest>)`) and each `<http…>` exactly as written, since the tab goes to that one, and every other address by
- * the rule of {@link scanAddresses}. A `\` before `\`, `[`, `]` or `<` escapes it: the text is read without that
+ * the rule of {@link scanProseAddresses}. A `\` before `\`, `[`, `]` or `<` escapes it: the text is read without that
  * `\`, an escaped bracket pairs with none and an escaped `<` starts no address, as the read's writer escapes them in
  * a link label. A `](` closes a link only when a `[` of its line is left to match it, as CommonMark pairs brackets: a
  * `]` takes the nearest open `[`, and once a link closed no `[` before it opens one. A prose address that has started
@@ -233,7 +265,7 @@ export function scanLinkedAddresses(written: string, headCut = false): string[] 
     else if (ch === '<' && !escaped.has(i)) {
       const angle = angledAddress(text, i);
       if (angle !== null) {
-        found.push(...scanAddresses(text.slice(from, i)));
+        found.push(...scanProseAddresses(text.slice(from, i)));
         if (angle.url !== null) found.push(angle.url);
         runStart = i;
         runEnd = Math.max(runEnd, angle.end);
@@ -246,7 +278,7 @@ export function scanLinkedAddresses(written: string, headCut = false): string[] 
       const label = opener === true || (opener === undefined && firstLine);
       const dest = label && text[i + 1] === '(' ? linkDestination(text, i + 2) : null;
       if (opener === true && dest !== null && dest.url !== null) {
-        found.push(...scanAddresses(text.slice(from, i)));
+        found.push(...scanProseAddresses(text.slice(from, i)));
         found.push(dest.url);
         openers.length = 0;
         from = dest.end;
@@ -255,7 +287,7 @@ export function scanLinkedAddresses(written: string, headCut = false): string[] 
         continue;
       }
       if (dest !== null) {
-        found.push(...scanAddresses(text.slice(from, i < runEnd ? runStart : i)));
+        found.push(...scanProseAddresses(text.slice(from, i < runEnd ? runStart : i)));
         if (i >= runEnd) runStart = i;
         runEnd = Math.max(runEnd, dest.end);
         from = Math.max(from, runEnd);
@@ -263,7 +295,7 @@ export function scanLinkedAddresses(written: string, headCut = false): string[] 
     }
     i++;
   }
-  found.push(...scanAddresses(text.slice(from)));
+  found.push(...scanProseAddresses(text.slice(from)));
   return found;
 }
 
