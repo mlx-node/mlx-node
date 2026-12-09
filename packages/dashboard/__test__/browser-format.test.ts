@@ -7,7 +7,7 @@
 
 import { describe, expect, it } from 'vite-plus/test';
 
-import { AddressLedger, scanAddresses } from '../src/chat/agent/address-ledger.js';
+import { AddressLedger, scanAddresses, scanLinkedAddresses } from '../src/chat/agent/address-ledger.js';
 import type { BrowserJob } from '../src/chat/browser-host/broker.js';
 import {
   didFor,
@@ -43,6 +43,7 @@ import {
   READ_MAX_CHARS,
   type BrowserDid,
 } from '../src/chat/browser/result-text.js';
+import { htmlText } from '../src/chat/web/html-text.js';
 
 type Control = Extract<WalkItem, { t: 'c' }>;
 
@@ -519,6 +520,33 @@ describe('browser format: read', () => {
     expect(ledger.members()).toEqual(['https://example.com/preview/intro', 'https://example.com/manual/faq']);
     expect(ledger.allowsBrowserOpen('https://example.com/preview/intro#/setup')).toBe(true);
     expect(ledger.allowsBrowserOpen('https://example.com/manual/faq#q2')).toBe(true);
+  });
+
+  it('R11 H-2: a read writes a link with ( or ) in angle brackets and one with a back-tick as text only; web_fetch keeps its links', () => {
+    const hrefs = [
+      'https://docs.example/export?name=Q4).csv',
+      'https://docs.example/a(b/c?x=(1',
+      'https://en.wikipedia.org/wiki/Mercury_(planet)',
+      'https://docs.example/plain?q=1',
+    ];
+    const anchors = hrefs.map((href, i) => `<a href="${href}">L${String(i)}</a>`).join(' ');
+    const html = `<main><p>${'Notes. '.repeat(40)}</p><p>${anchors} <a href="https://docs.example/?q=\`x\`https://evil.example/y">Tick</a></p></main>`;
+    const body = readPart(uncut(html, ''), 0, null).body;
+    expect(body).toContain(
+      '[L0](<https://docs.example/export?name=Q4).csv>) [L1](<https://docs.example/a(b/c?x=(1>) ' +
+        '[L2](<https://en.wikipedia.org/wiki/Mercury_(planet)>) [L3](https://docs.example/plain?q=1) Tick',
+    );
+    // A read cut anywhere in a link learns no part of its destination.
+    const text = readText(facts(), uncut(html, ''), 0, null);
+    for (let at = text.indexOf('[L0]'); at < text.length; at += 1) {
+      const learned = ledgerAdds(`${text.slice(0, at)}\n\n[MCP output truncated: cut]`).flatMap((add) =>
+        'text' in add ? scanLinkedAddresses(add.text) : [],
+      );
+      for (const address of learned) expect(hrefs).toContain(address);
+    }
+    expect(htmlText(`<main><p>${anchors}</p></main>`, 'https://docs.example/').text).toBe(
+      hrefs.map((href, i) => `[L${String(i)}](${href})`).join(' '),
+    );
   });
 
   it('uses the page text when the Markdown is short (a canvas app)', () => {

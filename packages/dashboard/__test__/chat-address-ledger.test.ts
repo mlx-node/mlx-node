@@ -86,10 +86,6 @@ describe('scanLinkedAddresses', () => {
       'https://b.example/y.',
       'https://b.example/y',
     ]);
-    // No closing `)` before white space or the end: not a link, so the prose rule reads it.
-    expect(scanLinkedAddresses('[x](https://c.example/a b) [y](https://c.example/z')).toEqual(
-      scanAddresses('[x](https://c.example/a b) [y](https://c.example/z'),
-    );
     expect(scanLinkedAddresses('[x](/relative) https://c.example/q!')).toEqual([
       'https://c.example/q!',
       'https://c.example/q',
@@ -97,6 +93,47 @@ describe('scanLinkedAddresses', () => {
     const ledger = new AddressLedger();
     ledger.addBrowserText('[Next](https://docs.example/next?q=ready!)');
     expect(ledger.members()).toEqual(['https://docs.example/next?q=ready!']);
+  });
+
+  it('R11 H-2: takes a destination in angle brackets exactly, unmatched ( and ) in path and query included', () => {
+    expect(
+      scanLinkedAddresses(
+        '[Q4](<https://docs.example/export?name=Q4).csv>) [p](<https://docs.example/p)q/r>), ' +
+          '[a](<https://docs.example/a(b/c?x=(1>) and [z](<https://docs.example/z?n=1)>).',
+      ),
+    ).toEqual([
+      'https://docs.example/export?name=Q4).csv',
+      'https://docs.example/p)q/r',
+      'https://docs.example/a(b/c?x=(1',
+      'https://docs.example/z?n=1)',
+    ]);
+  });
+
+  it('R11 H-2: link syntax it cannot read exactly is learned as nothing, a fragment of its destination included', () => {
+    for (const text of [
+      '[x](https://c.example/a b)',
+      '[y](https://c.example/z',
+      '[y](<https://c.example/z',
+      '[y](<https://c.example/z?a=1)',
+      '[y](<https://c.example/z b>)',
+      '[y](<https://c.example/z>',
+      '[y](<https://c.example/z> "t")',
+      '[y](<https://c.example/z\n>)',
+      '[y](<mailto:a@c.example?https://c.example/z>)',
+    ])
+      expect(scanLinkedAddresses(text)).toEqual([]);
+    // A `](` inside a destination it cannot read may start a link of its own.
+    expect(scanLinkedAddresses('[a](<https://evil.example/x](<https://real.example/y)>) end')).toEqual([
+      'https://real.example/y)',
+    ]);
+    expect(scanLinkedAddresses('[a](https://evil.example/(x](https://real.example/y) end')).toEqual([
+      'https://real.example/y',
+    ]);
+    // Prose on either side still reads by the prose rule.
+    expect(scanLinkedAddresses('see https://a.example/b [y](https://c.example/z w) then https://d.example/e')).toEqual([
+      'https://a.example/b',
+      'https://d.example/e',
+    ]);
   });
 });
 

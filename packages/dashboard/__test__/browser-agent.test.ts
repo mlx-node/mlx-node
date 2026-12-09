@@ -2921,7 +2921,9 @@ describe('read links in the address ledger', () => {
         },
         new AbortController().signal,
       );
-      for (const link of LINKS) expect(read.text).toContain(`](${link})`);
+      for (const link of LINKS) {
+        expect(read.text).toContain(link.includes('(') || link.includes(')') ? `](<${link}>)` : `](${link})`);
+      }
       const tool: TranscriptEntry = {
         kind: 'tool',
         ts: 2,
@@ -2935,6 +2937,93 @@ describe('read links in the address ledger', () => {
       await fake.host.startTurn(reloaded, 'go on', { modelId: MODEL, entries: [tool] }).done;
       for (const ledger of [fake.host.ledger(sessionId)!, fake.host.ledger(reloaded)!]) {
         for (const link of [...LINKS, PROSE]) expect(ledger.allowsBrowserOpen(link)).toBe(true);
+        for (const altered of ALTERED) expect(ledger.allowsBrowserOpen(altered)).toBe(false);
+      }
+      expect(fake.host.ledger(reloaded)!.members().sort()).toEqual(fake.host.ledger(sessionId)!.members().sort());
+    } finally {
+      await service.close();
+      await fake.close();
+    }
+  });
+
+  it('R11 H-2: a link with an unmatched ( or ) in its path or query authorizes exactly its address, live and on reload', async () => {
+    const LINKS = [
+      'https://docs.example/export?name=Q4).csv',
+      'https://docs.example/p)q/r',
+      'https://docs.example/a(b/c',
+      'https://docs.example/s?x=(1',
+      'https://docs.example/z?n=1)',
+    ];
+    const ALTERED = [
+      'https://docs.example/export?name=Q4',
+      'https://docs.example/p',
+      'https://docs.example/z?n=1',
+      'https://docs.example/a(b/c?x=(1',
+    ];
+    const page = {
+      url: 'https://docs.example/start',
+      title: 'Start',
+      loading: false,
+      newDocument: true,
+      urlChanged: true,
+      titleChanged: true,
+      target: null,
+      picked: null,
+      pressed: null,
+      stayed: false,
+      events: [],
+    };
+    const anchors = LINKS.map((href, i) => `<li><a href="${href}">Link ${String(i)}</a></li>`).join('');
+    const html = `<main><p>${'Docs for the next release. '.repeat(10)}</p><ul>${anchors}</ul></main>`;
+    const main: BrowserControl = {
+      call: () =>
+        answered({
+          ok: true,
+          page,
+          walk: null,
+          read: { html, text: '', base: page.url, htmlCut: false, textCut: false },
+          image: null,
+        }),
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const { source, log } = fakeBrowser();
+    const fake = await browserFake({ browser: source, scenario: () => chatScenario([{ match: '', steps: END }]) });
+    const service = new BrowserService({ dir: '/nowhere', control: main });
+    service.attach({
+      session: () => null,
+      allowsOpen: () => true,
+      ledgerAdd: (key, add) => fake.host.browserLedgerAdd(key, add),
+      holdCap: () => {},
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL });
+      const read = await service.run(
+        {
+          key: log.issued[0]!,
+          mode: 'chat',
+          conv: sessionId,
+          owner: 't1',
+          origin: null,
+          tab: null,
+          gen: 0,
+          call: { tool: 'browser_read', offset: 0, find: null },
+        },
+        new AbortController().signal,
+      );
+      const tool: TranscriptEntry = {
+        kind: 'tool',
+        ts: 2,
+        id: 'c1',
+        name: 'mlx_browser__browser_read',
+        title: 'browser_read',
+        status: 'completed',
+        output: read.text,
+      };
+      const reloaded = 'reloaded-unmatched';
+      await fake.host.startTurn(reloaded, 'go on', { modelId: MODEL, entries: [tool] }).done;
+      for (const ledger of [fake.host.ledger(sessionId)!, fake.host.ledger(reloaded)!]) {
+        for (const link of LINKS) expect(ledger.allowsBrowserOpen(link)).toBe(true);
         for (const altered of ALTERED) expect(ledger.allowsBrowserOpen(altered)).toBe(false);
       }
       expect(fake.host.ledger(reloaded)!.members().sort()).toEqual(fake.host.ledger(sessionId)!.members().sort());

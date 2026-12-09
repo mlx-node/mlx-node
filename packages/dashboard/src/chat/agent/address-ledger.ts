@@ -90,22 +90,55 @@ function linkEnd(text: string, at: number): number | null {
   return null;
 }
 
+function isWebAddress(text: string, at = 0): boolean {
+  return text.startsWith('http://', at) || text.startsWith('https://', at);
+}
+
 /**
- * The addresses of a browser read's Markdown, in text order: each `http(s)` link destination (`[text](dest)`) exactly
- * as written, since the tab goes to that one, and every other address by the rule of {@link scanAddresses}.
+ * The link destination starting at `at` (just after its `](`), when it is `<…>` or starts with `http(s)://`: `url`
+ * is the address it names, exactly, read up to `end`; null when it names none or cannot be read exactly, `end` then
+ * being where reading stopped. `<address>)` holds no address end ({@link isAddressEnd}) inside; a plain one is read
+ * to its `)` ({@link linkEnd}). Null for any other text after `](`.
+ */
+function linkDestination(text: string, at: number): { url: string | null; end: number } | null {
+  if (text[at] === '<') {
+    let i = at + 1;
+    while (i < text.length && !isAddressEnd(text[i]!)) i++;
+    if (text[i] !== '>' || text[i + 1] !== ')') return { url: null, end: i };
+    const dest = text.slice(at + 1, i);
+    return { url: isWebAddress(dest) ? dest : null, end: i + 2 };
+  }
+  if (!isWebAddress(text, at)) return null;
+  const end = linkEnd(text, at);
+  if (end === null) {
+    let stop = at;
+    while (stop < text.length && !isAddressEnd(text[stop]!)) stop++;
+    return { url: null, end: stop };
+  }
+  return { url: text.slice(at, end), end: end + 1 };
+}
+
+/**
+ * The addresses of a browser read's Markdown, in text order: each `http(s)` link destination (`[text](dest)` or
+ * `[text](<dest>)`) exactly as written, since the tab goes to that one, and every other address by the rule of
+ * {@link scanAddresses}. A destination it cannot read exactly adds nothing, no part of it read as prose; a `](` inside
+ * it may start a link of its own.
  */
 export function scanLinkedAddresses(text: string): string[] {
   const found: string[] = [];
   let from = 0;
   let at = text.indexOf('](');
   while (at !== -1) {
-    const start = at + 2;
-    const end = text.startsWith('http://', start) || text.startsWith('https://', start) ? linkEnd(text, start) : null;
-    if (end !== null) {
-      found.push(...scanAddresses(text.slice(from, at)), text.slice(start, end));
-      from = end + 1;
+    const dest = linkDestination(text, at + 2);
+    if (dest === null) {
+      at = text.indexOf('](', at + 2);
+      continue;
     }
-    at = text.indexOf('](', end === null ? start : end + 1);
+    found.push(...scanAddresses(text.slice(from, at)));
+    if (dest.url !== null) found.push(dest.url);
+    const inner = dest.url === null ? text.indexOf('](', at + 2) : -1;
+    from = inner !== -1 && inner < dest.end ? inner : dest.end;
+    at = text.indexOf('](', from);
   }
   found.push(...scanAddresses(text.slice(from)));
   return found;

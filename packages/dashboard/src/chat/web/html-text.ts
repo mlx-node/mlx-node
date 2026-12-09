@@ -276,6 +276,21 @@ function linkAddress(href: string, base?: string, fragments = false): string | n
   }
 }
 
+/**
+ * A browser read's link destination: plain, or in angle brackets (`<address>`) when it holds a parenthesis; null
+ * when it holds white space, a control, `<`, `>`, `"` or a back-tick (no link, the text only). A word of the read
+ * ends only at those: a read cut inside a destination then cuts away the whole of what is left of it.
+ */
+function browserDestination(address: string): string | null {
+  let angle = false;
+  for (let i = 0; i < address.length; i++) {
+    const c = address.charCodeAt(i);
+    if (c <= 0x20 || c >= 0x7f || c === 0x3c || c === 0x3e || c === 0x22 || c === 0x60) return null;
+    if (c === 0x28 || c === 0x29) angle = true;
+  }
+  return angle ? `<${address}>` : address;
+}
+
 interface OpenLink {
   address: string;
   start: number;
@@ -294,11 +309,11 @@ class Blocks {
   private blockLinks: OpenLink[] = [];
   private currentLink: OpenLink | null = null;
   private readonly base?: string;
-  private readonly fragments: boolean;
+  private readonly browser: boolean;
 
-  constructor(base?: string, fragments = false) {
+  constructor(base?: string, browser = false) {
     this.base = base;
-    this.fragments = fragments;
+    this.browser = browser;
   }
 
   begin(name: string): void {
@@ -321,8 +336,9 @@ class Blocks {
 
   openLink(tag: Tag): void {
     if (tag.name !== 'a') return;
-    const address =
-      this.pre || this.code > 0 ? null : linkAddress(tag.attributes.get('href') ?? '', this.base, this.fragments);
+    const href =
+      this.pre || this.code > 0 ? null : linkAddress(tag.attributes.get('href') ?? '', this.base, this.browser);
+    const address = href !== null && this.browser ? browserDestination(href) : href;
     if (address === null) {
       this.anchors.push(null);
       return;
@@ -495,9 +511,9 @@ function scan(
   work: Work,
   range?: Container,
   base?: string,
-  fragments = false,
+  browser = false,
 ): { title: string; text: string } {
-  const blocks = new Blocks(base, fragments);
+  const blocks = new Blocks(base, browser);
   let title = '';
   let at = range?.start ?? 0;
   const end = range?.end ?? html.length;
@@ -560,19 +576,20 @@ function documentTitle(html: string): string {
 
 /**
  * {@link htmlText}, and whether the scan stopped at its work cap before the end: the text may then end inside a word.
- * `fragments`: links keep their `#` part (a browser tab goes there; a provider fetch drops it).
+ * `browser`: a browser tab's read: links keep their `#` part (the tab goes there; a provider fetch drops it), and each
+ * destination is written so a reader takes it back exactly ({@link browserDestination}).
  */
 export function htmlTextWithCut(
   html: string,
   base?: string,
-  fragments = false,
+  browser = false,
 ): { title: string; text: string; cut: boolean } {
   const work = { used: 0 };
   const regions = containers(html, work);
   const chosen =
     regions.find((region) => region.name === 'main' || region.role) ??
     regions.find((region) => region.name === 'article');
-  const content = scan(html, work, chosen, base, fragments);
+  const content = scan(html, work, chosen, base, browser);
   return { title: documentTitle(html) || content.title, text: content.text, cut: work.used > MAX_HTML_WORK };
 }
 
