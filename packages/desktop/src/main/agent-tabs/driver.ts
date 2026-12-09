@@ -287,6 +287,70 @@ export function netError(error: unknown): string {
   return code;
 }
 
+/** The Control Panel's white space (result-text.ts `isSpace`). */
+function isSpaceCode(code: number): boolean {
+  return (
+    code === 0x20 ||
+    (code >= 0x09 && code <= 0x0d) ||
+    code === 0x85 ||
+    code === 0xa0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000
+  );
+}
+
+/** The characters the Control Panel's lines leave out (result-text.ts `isRemoved`). */
+function isRemovedCode(code: number): boolean {
+  return (
+    code <= 0x1f ||
+    (code >= 0x7f && code <= 0x9f) ||
+    code === 0x061c ||
+    (code >= 0x200b && code <= 0x200f) ||
+    (code >= 0x202a && code <= 0x202e) ||
+    (code >= 0x2066 && code <= 0x2069) ||
+    code === 0xfeff ||
+    (code >= 0xd800 && code <= 0xdfff)
+  );
+}
+
+/** A name as the Control Panel's lines show it (result-text.ts `cleanLine` at 80): at most 80 code points + `…`. */
+function shownName(text: string): string {
+  const max = 80;
+  let out = '';
+  let count = 0;
+  let space = false;
+  let cut = false;
+  for (const ch of text) {
+    const code = ch.codePointAt(0)!;
+    if (isSpaceCode(code)) {
+      space = true;
+      continue;
+    }
+    if (isRemovedCode(code)) continue;
+    if (space && out !== '') {
+      if (count >= max) {
+        cut = true;
+        break;
+      }
+      out += ' ';
+      count += 1;
+    }
+    space = false;
+    if (count >= max) {
+      cut = true;
+      break;
+    }
+    out += ch;
+    count += 1;
+  }
+  return cut ? `${out.trimEnd()}…` : out;
+}
+
 const LINE_ROLES = new Set([
   'button',
   'link',
@@ -349,11 +413,12 @@ export const SENT_TIMEOUT_REASON = 'the step was sent, so it may have gone throu
 export const SENT_CRASH_REASON = 'the page crashed after the step was sent, so it may have gone through';
 
 /**
- * The `reason:` of a covered target. The cover's role and name are written whole, as its item has them, since the
- * Control Panel sends them back as the identity of a click on that ref, and a cut name would never match.
+ * The `reason:` of a covered target, as the Control Panel writes it (`coveredReason`): it shows no other form. A cover
+ * no list line names is then clicked with the name this shows, which {@link shownName} lets match.
  */
 export function coveredText(ref: number, role: string, name: string): string {
-  return `covered by [e${ref}] ${LINE_ROLES.has(role) ? role : 'clickable'} ${name === '' ? '(no name)' : JSON.stringify(name)}`;
+  const shown = shownName(name);
+  return `covered by [e${ref}] ${LINE_ROLES.has(role) ? role : 'clickable'} ${shown === '' ? '(no name)' : JSON.stringify(shown)}`;
 }
 
 function originOf(url: string): string {
@@ -1290,9 +1355,14 @@ export function createDriver(deps: DriverDeps): Driver {
     return failWithList('not-clickable', point.error, from, control);
   }
 
-  /** The control measured is not the item the model was shown for its ref: another role or name. */
+  /**
+   * The control measured is not the item the model was shown for its ref: another role, or a name that is neither its
+   * whole name (a list's item) nor that name as a line shows it (a covered reason's cover, which no list names).
+   */
   function renamed(point: PointResult, seen: RefSeen): boolean {
-    return 'target' in point && (point.target.role !== seen.role || point.target.name !== seen.name);
+    if (!('target' in point)) return false;
+    const { role, name } = point.target;
+    return role !== seen.role || (name !== seen.name && shownName(name) !== seen.name);
   }
 
   /**

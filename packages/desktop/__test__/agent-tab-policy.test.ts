@@ -24,6 +24,7 @@ import type {
   WalkItem,
 } from '../../dashboard/src/chat/browser/main-wire.js';
 import {
+  BROWSER_ERROR_SENTENCES,
   coveredReason,
   formatErrorText,
   isBrowserReason,
@@ -403,30 +404,29 @@ describe('limits and words shared with the Control Panel', () => {
     expect(limits.REPLY_MAX_CHARS).toBe(wire.REPLY_MAX_CHARS);
   });
 
-  it("writes a covered reason with the cover's role and whole name as its item has them, the Control Panel's own text for a name that fits its line", () => {
-    const fits: [number, string, string][] = [
+  it('writes a covered reason as the Control Panel does, which shows it, for every name a cover can have', () => {
+    const cases: [number, string, string][] = [
       [5, 'button', 'Accept all'],
       [7, 'dialog', ''],
       [4, 'button', 'Pay now'],
       [8, 'button', '確認 する'],
       [6, 'link', 'say "hi" \\ there'],
-    ];
-    for (const [ref, role, name] of fits) {
-      expect(coveredText(ref, role, name), name).toBe(coveredReason(ref, role, name));
-    }
-    // C-1: a name past the line's 80 characters, or with a character the line leaves out, is not cut or cleaned: the
-    // Control Panel sends it back as the cover's identity, which MAIN compares with the whole name.
-    const whole: [number, string, string][] = [
+      // Past the line's 80 characters, or with characters the line leaves out: the cut, cleaned form.
       [9, 'link', `line one [e5] button "x"${'y'.repeat(176)}`],
       [3, 'password', 'Pass\u200Bword'],
       [2, 'clickable', '🙂'.repeat(100)],
       [1, 'button', `${'a'.repeat(199)}\ud83d`],
+      [10, 'clickable', '\u200B'],
+      // A-3: every white space the Control Panel turns into one space, the narrow, thin and ideographic ones too.
+      [11, 'button', 'Pay\u202Fnow'],
+      [12, 'link', '10\u2009000 items'],
+      [13, 'button', '\u3000確認\u3000する\u3000'],
+      [14, 'button', '\u1680a\u2000b\u200Ac\u205Fd'],
     ];
-    for (const [ref, role, name] of whole) {
+    for (const [ref, role, name] of cases) {
       const reason = coveredText(ref, role, name);
-      const head = `covered by [e${ref}] ${role} `;
-      expect(reason.startsWith(head), name).toBe(true);
-      expect(JSON.parse(reason.slice(head.length)), name).toBe(name);
+      expect(reason, JSON.stringify(name)).toBe(coveredReason(ref, role, name));
+      expect(isBrowserReason('not-clickable', reason), JSON.stringify(name)).toBe(true);
     }
   });
 
@@ -7247,7 +7247,7 @@ describe('C-1: a cover a not-clickable reason names is clicked with the role and
     };
   }
 
-  it('C-1: a click on a button a role=dialog cookie banner covers names the banner with the role and whole name its item has, and a click of that ref with them goes through, not page-changed', async () => {
+  it('C-1: a click on a button a role=dialog cookie banner covers names the banner as a line shows it, and a click of that ref with that role and name goes through, not page-changed', async () => {
     const banner =
       'We use cookies to make this site work and to see how you use it. Choose what to allow, then go on reading.';
     let hit: Element | null = null;
@@ -7264,7 +7264,8 @@ describe('C-1: a cover a not-clickable reason names is clicked with the role and
     );
     const reason = covered.ok ? '' : (covered.reason ?? '');
     const cover = coverOf(reason);
-    expect(reason).toBe(`covered by [e${cover.ref}] clickable ${JSON.stringify(banner)}`);
+    expect(reason).toBe(coveredReason(cover.ref, 'clickable', banner));
+    expect(cover.seen.name.endsWith('…')).toBe(true);
     const input = page.sent.filter((method) => method.startsWith('Input.')).length;
     const clicked = await page.driver.run(
       { kind: 'click', ref: cover.ref, origin: 'https://example.com', tab: 1, seen: cover.seen },
@@ -7272,5 +7273,80 @@ describe('C-1: a cover a not-clickable reason names is clicked with the role and
     );
     expect(clicked).toMatchObject({ ok: true, page: { target: { ref: cover.ref, role: 'clickable', name: banner } } });
     expect(page.sent.filter((method) => method.startsWith('Input.')).length - input).toBe(3);
+  });
+});
+
+describe('R21 M-1: a cover the host shows in a covered reason is clicked through the host with the identity it showed', () => {
+  it('R21 M-1: a role=dialog banner with a long name and a zero-width space covers a button; the host shows the reason MAIN wrote, names the cover from it, and a click of that ref reaches MAIN with that seen and goes through', async () => {
+    const ORIGIN = 'https://example.com';
+    const banner =
+      'We use cookies​ to make this site work and to see how you use it. Choose what to allow, then go on reading.';
+    let hit: Element | null = null;
+    const page = livePage(`<button id="b">Pay</button><div id="d" role="dialog">${banner}</div>`, () => hit);
+    hit = page.q('#d') as unknown as Element;
+    const shared = fakeControl();
+    const reached: AgentTabOp[] = [];
+    const control: BrowserControl = {
+      call: async (_id, request) => {
+        const read = readAgentTabRequest(JSON.parse(JSON.stringify(request)));
+        if (read === null) throw new Error('MAIN refuses the call');
+        reached.push(read.op);
+        const reply = await page.driver.run(read.op, shared);
+        return readAgentTabAnswer(JSON.parse(JSON.stringify({ reply, admitted: true, tab: 1 })));
+      },
+      abort: () => undefined,
+      onEvent: () => () => undefined,
+    };
+    const service = new BrowserService({ dir: join(mkdtempSync(join(tmpdir(), 'mlxr21m1-')), 'browser'), control });
+    service.attach({
+      session: () => ({ conv: 'c1', images: false }),
+      allowsOpen: () => true,
+      ledgerAdd: () => undefined,
+      holdCap: () => undefined,
+    });
+    try {
+      await service.fresh();
+      const key = service.issueKey('chat')!;
+      const signal = new AbortController().signal;
+      const run = async (call: BrowserCall, seen: wire.RefSeen | null): Promise<string> =>
+        (
+          await service.run(
+            {
+              key,
+              mode: 'chat',
+              conv: 'c1',
+              owner: 't1',
+              origin: ORIGIN,
+              tab: service.refTab('c1'),
+              seen,
+              gen: 0,
+              call,
+            },
+            signal,
+          )
+        ).text;
+      await run({ tool: 'browser_snapshot', offset: 0, find: null }, null);
+      const pay = service.describeRef('c1', 'e1');
+      expect(pay).toEqual({ role: 'button', name: 'Pay' });
+
+      const covered = await run({ tool: 'browser_click', ref: 'e1' }, pay);
+      const shown = coveredReason(2, 'clickable', banner);
+      expect(shown.endsWith('…"'), shown).toBe(true);
+      expect(covered.split('\n').slice(0, 3), covered).toEqual([
+        'BROWSER_ERROR not-clickable',
+        BROWSER_ERROR_SENTENCES['not-clickable'],
+        `reason: ${shown}`,
+      ]);
+      const cover = service.describeRef('c1', 'e2');
+      expect(cover).not.toBeNull();
+
+      const input = page.sent.filter((method) => method === 'Input.dispatchMouseEvent').length;
+      const clicked = await run({ tool: 'browser_click', ref: 'e2' }, cover);
+      expect(clicked.startsWith('BROWSER_PAGE'), clicked).toBe(true);
+      expect(reached.at(-1)).toEqual({ kind: 'click', ref: 2, origin: ORIGIN, tab: 1, seen: cover });
+      expect(page.sent.filter((method) => method === 'Input.dispatchMouseEvent').length - input).toBe(3);
+    } finally {
+      await service.close();
+    }
   });
 });
