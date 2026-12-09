@@ -594,6 +594,34 @@ describe('browser broker: keys and grants', () => {
     expect(reason(await s.ask(SNAP, s.key, s.allow(SNAP, 'run:r1')))).toBeNull();
   });
 
+  it('R13 H-1: a booking a paused run made is no work a Stop or close of another owner ends: the run is not stopped, and once it resumes a fresh call reaches MAIN', async () => {
+    for (const end of ['stop', 'closed', 'closeTab'] as const) {
+      const s = await setup('work');
+      const target = { endpoint: s.endpoint, key: s.key };
+      const reason = (reply: BrokerReply): string | null => {
+        const parsed = parseBrowserResultText(reply.text);
+        return parsed?.kind === 'error' && parsed.code === 'stopped' ? parsed.reason : 'not stopped';
+      };
+      const later = s.allow(SNAP, 'run:r1');
+      s.service.ownerWaits(s.key, 'run:r1');
+      await reserveCall(target, 'f'.repeat(32), later, SNAP);
+      expect(code(await s.ask(SNAP, s.key, s.allow(SNAP, 't1')))).toBe('page');
+      if (end === 'closeTab') s.service.closeTab('c1');
+      else s.control.emit({ conv: 'c1', kind: end, gen: 1, owners: ['t1'] });
+      expect(s.told).toEqual([{ key: s.key, owner: 't1' }]);
+      expect(reason(await runCall(target, 'f'.repeat(32)))).toBe('the run is paused');
+      s.service.ownerResumes(s.key, 'run:r1');
+      const ran = s.control.ops().length;
+      expect(code(await s.ask(SNAP, s.key, s.allow(SNAP, 'run:r1')))).toBe('page');
+      expect(
+        s.control
+          .ops()
+          .slice(ran)
+          .map((r) => r.owner),
+      ).toEqual(['run:r1']);
+    }
+  });
+
   it('R12 C-1 sweep: a run whose pause the host heard before the close event that names it stays stopped, saying the tab was closed', async () => {
     const s = await setup('work');
     s.allow(SNAP, 'run:r1');

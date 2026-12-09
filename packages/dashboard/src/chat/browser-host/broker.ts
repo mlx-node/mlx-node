@@ -327,7 +327,8 @@ export class BrowserBroker {
   /**
    * Stop or close of `conv`'s tab: the owners of its calls still waiting are stopped too, those booked but still in
    * `mlx_browser`'s queue included. The bookings of a key idle past {@link BOOKING_IDLE_MS} are dropped instead: no
-   * call of theirs will run. Returns each `[key, owner]` it stopped.
+   * call of theirs will run. A booking made while its owner's run waited never runs either, so it stops no one.
+   * Returns each `[key, owner]` it stopped.
    */
   stopWaiting(conv: string, reason: string | null): Array<[string, string]> {
     const hit: Array<[string, string]> = [];
@@ -340,8 +341,8 @@ export class BrowserBroker {
       const live = session.queue.length > 0 || Date.now() - session.seen <= BOOKING_IDLE_MS;
       for (const [id, booking] of session.booked) {
         if (booking.conv !== conv) continue;
-        if (live) stop(booking.owner);
-        else session.booked.delete(id);
+        if (!live) session.booked.delete(id);
+        else if (!booking.paused) stop(booking.owner);
       }
     }
     return hit;
