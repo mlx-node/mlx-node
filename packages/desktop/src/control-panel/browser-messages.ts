@@ -7,16 +7,19 @@
  * MAIN's broker and the Control Panel both import it, and a test pins the words to the wire contract.
  */
 
-import type {
-  AgentTabAnswer,
-  AgentTabEvent,
-  AgentTabOp,
-  AgentTabReply,
-  AgentTabRequest,
-  BrowserControl,
-} from '@mlx-node/dashboard';
+import type { AgentTabAnswer, AgentTabEvent, AgentTabReply, BrowserControl } from '@mlx-node/dashboard';
 
-import { AGENT_TAB_ID_MAX_CHARS, BROWSER_KEYS, EVENT_OWNERS_MAX, opBudgetMs } from '../main/agent-tabs/limits.js';
+import {
+  AGENT_TAB_ID_MAX_CHARS,
+  BROWSER_KEYS,
+  EVENT_OWNERS_MAX,
+  ITEM_NAME_MAX_CHARS,
+  ITEM_ROLE_MAX_CHARS,
+  opBudgetMs,
+  type SeenItem,
+  type TabOp,
+  type TabRequest,
+} from '../main/agent-tabs/limits.js';
 
 export const BROWSER_CALL_MESSAGE = 'mlx-browser-call';
 export const BROWSER_REPLY_MESSAGE = 'mlx-browser-reply';
@@ -96,7 +99,17 @@ function isKey(value: unknown): boolean {
   return (BROWSER_KEYS as readonly unknown[]).includes(value);
 }
 
-function readOp(value: unknown): AgentTabOp | null {
+/** The item the model was shown for a ref, or null for none; undefined for another shape. */
+function readSeen(value: unknown): SeenItem | null | undefined {
+  if (value === null) return null;
+  const seen = exact(value, ['role', 'name']);
+  if (seen === null || !isText(seen.role, 1, ITEM_ROLE_MAX_CHARS) || !isText(seen.name, 0, ITEM_NAME_MAX_CHARS)) {
+    return undefined;
+  }
+  return { role: seen.role, name: seen.name };
+}
+
+function readOp(value: unknown): TabOp | null {
   const kind = fieldOf(value, 'kind');
   switch (kind) {
     case 'snapshot':
@@ -118,21 +131,24 @@ function readOp(value: unknown): AgentTabOp | null {
         : null;
     }
     case 'click': {
-      const op = exact(value, ['kind', 'ref', 'origin', 'tab']);
+      const op = exact(value, ['kind', 'ref', 'origin', 'tab', 'seen']);
       if (op === null || !isRef(op.ref) || !isText(op.origin, 1, URL_MAX_CHARS) || !isTab(op.tab)) return null;
-      return { kind, ref: op.ref, origin: op.origin, tab: op.tab };
+      const seen = readSeen(op.seen);
+      return seen === undefined ? null : { kind, ref: op.ref, origin: op.origin, tab: op.tab, seen };
     }
     case 'type': {
-      const op = exact(value, ['kind', 'ref', 'text', 'press', 'origin', 'tab']);
+      const op = exact(value, ['kind', 'ref', 'text', 'press', 'origin', 'tab', 'seen']);
       if (op === null || !isRef(op.ref) || !isTypedText(op.text)) return null;
       if (op.press !== null && op.press !== 'Enter' && op.press !== 'Tab') return null;
       if (!isText(op.origin, 1, URL_MAX_CHARS) || !isTab(op.tab)) return null;
-      return { kind, ref: op.ref, text: op.text, press: op.press, origin: op.origin, tab: op.tab };
+      const seen = readSeen(op.seen);
+      if (seen === undefined) return null;
+      return { kind, ref: op.ref, text: op.text, press: op.press, origin: op.origin, tab: op.tab, seen };
     }
     case 'press': {
       const op = exact(value, ['kind', 'key', 'origin', 'tab']);
       if (op === null || !isKey(op.key) || !isText(op.origin, 1, URL_MAX_CHARS) || !isTab(op.tab)) return null;
-      return { kind, key: op.key as Extract<AgentTabOp, { kind: 'press' }>['key'], origin: op.origin, tab: op.tab };
+      return { kind, key: op.key as Extract<TabOp, { kind: 'press' }>['key'], origin: op.origin, tab: op.tab };
     }
     default:
       return null;
@@ -140,7 +156,7 @@ function readOp(value: unknown): AgentTabOp | null {
 }
 
 /** One op request, every field checked; null for any other shape. */
-export function readAgentTabRequest(value: unknown): AgentTabRequest | null {
+export function readAgentTabRequest(value: unknown): TabRequest | null {
   const r = exact(value, ['conv', 'mode', 'owner', 'gen', 'op']);
   if (r === null || !isText(r.conv, 1, NAME_MAX_CHARS) || !isText(r.owner, 1, NAME_MAX_CHARS)) return null;
   if ((r.mode !== 'chat' && r.mode !== 'work') || !isGen(r.gen)) return null;
@@ -149,7 +165,7 @@ export function readAgentTabRequest(value: unknown): AgentTabRequest | null {
 }
 
 /** `{type: 'mlx-browser-call', id, request}`; `invalid` for another shape of that type; null for another type. */
-export function readBrowserCallMessage(value: unknown): { id: string; request: AgentTabRequest } | 'invalid' | null {
+export function readBrowserCallMessage(value: unknown): { id: string; request: TabRequest } | 'invalid' | null {
   if (fieldOf(value, 'type') !== BROWSER_CALL_MESSAGE) return null;
   const m = exact(value, ['type', 'id', 'request']);
   if (m === null || !isBrowserCallId(m.id)) return 'invalid';

@@ -6,7 +6,6 @@
 
 import type {
   AgentTabErrorCode,
-  AgentTabOp,
   AgentTabRead,
   AgentTabReply,
   BrowserKey,
@@ -39,6 +38,8 @@ import {
   SHOT_QUALITY,
   SHOT_RETRY_QUALITY,
   SHOT_WIDTH_MAX,
+  type SeenItem,
+  type TabOp,
   TITLE_MAX_CHARS,
   URL_MAX_CHARS,
   WALK_ITEMS_MAX,
@@ -139,7 +140,7 @@ export type AgentActionVerb = 'open' | 'read' | 'click' | 'type' | 'pick' | 'pre
 export interface Driver {
   /** Turn on the CDP domains the ops use. */
   start(): Promise<void>;
-  run(op: AgentTabOp, control: OpControl): Promise<AgentTabReply>;
+  run(op: TabOp, control: OpControl): Promise<AgentTabReply>;
   /**
    * The reply of the running op at its deadline, while the op goes on: a Stop or a Take over as {@link run} answers
    * them, else `timeout`, which says so when the input went.
@@ -1324,20 +1325,28 @@ export function createDriver(deps: DriverDeps): Driver {
     return failWithList('not-clickable', point.error, from, control);
   }
 
+  /** The control measured is not the item the model was shown for its ref: another role or name. */
+  function renamed(point: PointResult, seen: SeenItem): boolean {
+    return 'target' in point && (point.target.role !== seen.role || point.target.name !== seen.name);
+  }
+
   /**
-   * The checks before acting on a ref: issued, same site as the grant, still there; `doc` is the measured one. A
-   * target out of view is scrolled in as a checked page write, since a measure goes again after a recovery.
+   * The checks before acting on a ref: issued, same site as the grant, still there, and still the item the model was
+   * shown (`seen`); `doc` is the measured one. A target out of view is scrolled in as a checked page write, since a
+   * measure goes again after a recovery.
    */
   async function aim(
     ref: number,
+    seen: SeenItem | null,
     hold: { origin: string; at: number },
     from: Before,
     control: OpControl,
   ): Promise<AgentTabReply | { x: number; y: number; target: Target; doc: string }> {
     if (ref >= control.next) return failWithList('unknown-ref', null, from, control);
-    if (originOf(page.url()) !== hold.origin) return failWithList('page-changed', null, from, control);
+    if (originOf(page.url()) !== hold.origin || seen === null) return failWithList('page-changed', null, from, control);
     let point = await call<PointResult>(`__mlx.point(${ref}, ${control.next})`);
     control.next = Math.max(control.next, point.next);
+    if (renamed(point, seen)) return failWithList('page-changed', null, from, control);
     if (!point.ok && point.error === 'offscreen') {
       const shown = await write(`__mlx.reveal(${ref})`, hold, control, false);
       if ('why' in shown) {
@@ -1347,17 +1356,18 @@ export function createDriver(deps: DriverDeps): Driver {
       }
       point = await call<PointResult>(`__mlx.point(${ref}, ${control.next}, true)`);
       control.next = Math.max(control.next, point.next);
+      if (renamed(point, seen)) return failWithList('page-changed', null, from, control);
     }
     if (!point.ok) return missed(point, from, control);
     if (world === null) return failWithList('page-changed', null, from, control);
     return { x: point.x, y: point.y, target: point.target, doc: world.doc };
   }
 
-  async function click(ref: number, origin: string, control: OpControl): Promise<AgentTabReply> {
+  async function click(ref: number, seen: SeenItem | null, origin: string, control: OpControl): Promise<AgentTabReply> {
     const from = before();
     control.action('click', null);
     const at = navigations;
-    const aimed = await aim(ref, { origin, at }, from, control);
+    const aimed = await aim(ref, seen, { origin, at }, from, control);
     if ('ok' in aimed) return aimed;
     const hold: Hold = { origin, doc: aimed.doc, at };
     const refuse = (why: AgentTabErrorCode): Promise<AgentTabReply> | AgentTabReply => {
@@ -1446,6 +1456,7 @@ export function createDriver(deps: DriverDeps): Driver {
 
   async function type(
     ref: number,
+    seen: SeenItem | null,
     text: string,
     press: 'Enter' | 'Tab' | null,
     origin: string,
@@ -1455,11 +1466,11 @@ export function createDriver(deps: DriverDeps): Driver {
     control.action('type', null);
     const at = navigations;
     if (ref >= control.next) return failWithList('unknown-ref', null, from, control);
-    if (originOf(page.url()) !== origin) return failWithList('page-changed', null, from, control);
+    if (originOf(page.url()) !== origin || seen === null) return failWithList('page-changed', null, from, control);
     await highlight(ref);
     await sleep(HIGHLIGHT_BEFORE_MS);
     const done = await write<TypeResult>(
-      `__mlx.type(${ref}, ${JSON.stringify(text)}, ${control.next})`,
+      `__mlx.type(${ref}, ${JSON.stringify(text)}, ${control.next}, ${JSON.stringify(seen)})`,
       { origin, at },
       control,
     );
@@ -1472,6 +1483,7 @@ export function createDriver(deps: DriverDeps): Driver {
     if (!typed.ok) {
       hideHighlight();
       if (typed.error === 'gone') return failWithList('stale-ref', null, from, control);
+      if (typed.error === 'renamed') return failWithList('page-changed', null, from, control);
       if (typed.error === 'covered') {
         control.next = Math.max(control.next, typed.next);
         return missed(typed, from, control);
@@ -1513,7 +1525,7 @@ export function createDriver(deps: DriverDeps): Driver {
     return after(from, control);
   }
 
-  async function runOp(op: AgentTabOp, control: OpControl): Promise<AgentTabReply> {
+  async function runOp(op: TabOp, control: OpControl): Promise<AgentTabReply> {
     switch (op.kind) {
       case 'open':
         return open(op.url, control);
@@ -1543,9 +1555,9 @@ export function createDriver(deps: DriverDeps): Driver {
       case 'back':
         return back(control);
       case 'click':
-        return click(op.ref, op.origin, control);
+        return click(op.ref, op.seen, op.origin, control);
       case 'type':
-        return type(op.ref, op.text, op.press, op.origin, control);
+        return type(op.ref, op.seen, op.text, op.press, op.origin, control);
       case 'press':
         return pressKey(op.key, op.origin, control);
       case 'release':

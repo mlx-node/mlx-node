@@ -83,7 +83,7 @@ export type PointResult =
 
 export type TypeResult =
   | { ok: true; picked: string | null; target: Target }
-  | { ok: false; error: 'gone' }
+  | { ok: false; error: 'gone' | 'renamed' }
   | { ok: false; error: 'not-editable' | 'disabled' | 'hidden' | 'no-option' | 'several' | 'not-taken'; target: Target }
   | { ok: false; error: 'covered'; by: { ref: number } & Target; target: Target; next: number };
 
@@ -127,8 +127,11 @@ export interface PageAgent {
    * watch was on. Ends the watch.
    */
   releasedAway(): boolean;
-  /** `next`: as for {@link point}, since a refusal can name what covers the field with a new ref. */
-  type(ref: number, text: string, next?: number): TypeResult;
+  /**
+   * `next`: as for {@link point}, since a refusal can name what covers the field with a new ref. `seen`: the role and
+   * name the model was shown for the ref; `renamed`, with nothing focused or written, when the field has others now.
+   */
+  type(ref: number, text: string, next: number, seen: { role: string; name: string }): TypeResult;
   /**
    * A key as page events; never a Tab, which as page events moves no focus. Enter in a form's text field submits as the
    * browser's own Enter would, unless the page cancels its key down or key press (`keys`), and `none` when the form's
@@ -1398,12 +1401,13 @@ export function pageAgent(
     }
   }
 
-  function type(ref: number, value: string, start = 0): TypeResult {
+  function type(ref: number, value: string, start: number, seen: { role: string; name: string }): TypeResult {
     next = Math.max(next, start);
     typedAs = null;
     const el = find(ref);
     if (el === null) return { ok: false, error: 'gone' };
     const target = targetOf(el);
+    if (target.role !== seen.role || target.name !== seen.name) return { ok: false, error: 'renamed' };
     const why = unusable(el);
     if (why !== null) return refusal(why, target);
     const over = underModal(el, target);
