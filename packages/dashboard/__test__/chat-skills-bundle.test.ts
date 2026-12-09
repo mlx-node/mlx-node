@@ -140,6 +140,17 @@ describe('skills bundle', () => {
     expect(flat).toContain('Before you repeat a step that sends, buys, books, posts or deletes, check whether it went');
   });
 
+  it('browser-tools: R19 B-3 a Tab goes only while the page has the focus; else a press answers not-clickable and a type leaves it out', () => {
+    const text = readFileSync(join(SKILLS, 'own/portato/skills/browser-tools/SKILL.md'), 'utf8');
+    const flat = text
+      .split('\n')
+      .map((line) => line.trim())
+      .join(' ');
+    expect(flat).toContain('Tab and Shift+Tab go only while the page has the focus.');
+    expect(flat).toContain('a press answers not-clickable');
+    expect(flat).toContain('a type leaves the key out (no "and pressed Tab")');
+  });
+
   it('the Chat prompt ends with the web-tools skill body, byte for byte', () => {
     const help = readChatHelp(SKILLS);
     const web = readChatSkill(SKILLS);

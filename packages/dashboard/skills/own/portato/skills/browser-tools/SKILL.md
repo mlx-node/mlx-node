@@ -27,6 +27,9 @@ Call them with use_tool (or directly by name). These are all of them:
 Keys for browser_press: Enter, Escape, Tab, Shift+Tab, ArrowDown, ArrowUp, ArrowLeft, ArrowRight, PageDown, PageUp,
 Home, End, Backspace, Space.
 
+Tab and Shift+Tab go only while the page has the focus. While the user is typing in Portato, a press answers
+not-clickable and a type leaves the key out (no "and pressed Tab"): click the next item instead.
+
 ## The loop
 
 ```
