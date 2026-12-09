@@ -5200,15 +5200,25 @@ describe('P-2: a quiet wait that Take over cut sends nothing more to the page', 
     return { tab, releaseQuiet, sentAt };
   }
 
-  it('P-2: the old quiet evaluate sends no Runtime.terminateExecution at its timeout while the next op evaluates', async () => {
+  it('P-2 T-5: the next op walks before the old quiet evaluate times out, and that timeout sends no Runtime.terminateExecution while the walk is out', async () => {
     const { tab, sentAt } = await cutAndHandedBack();
+    // The old quiet's own command cap: its whole wait plus 1.5 s, from about `sentAt`.
+    const oldTimeout = sentAt + limits.QUIET_CAP_MS + 1_500;
     await vi.advanceTimersByTimeAsync(sentAt + 2_500 - Date.now());
-    const releaseWalk = tab.held.hold(evaluates('__mlx.walk('));
-    const next = tab.h.call('t1', snapshot);
-    const walking = (): boolean => tab.held.sent.some((s) => evaluates('__mlx.walk(')(s.method, s.params));
-    for (let i = 0; i < 20 && !walking(); i += 1) await vi.advanceTimersByTimeAsync(10);
-    expect(walking()).toBe(true);
-    await vi.advanceTimersByTimeAsync(sentAt + limits.QUIET_CAP_MS + 1_600 - Date.now());
+    const isWalk = evaluates('__mlx.walk(');
+    const walks = (): number => tab.held.sent.filter((s) => isWalk(s.method, s.params)).length;
+    const before = walks();
+    const releaseWalk = tab.held.hold(isWalk);
+    let answered = false;
+    const next = tab.h.call('t1', snapshot).then((reply) => {
+      answered = true;
+      return reply;
+    });
+    for (let i = 0; i < 20 && walks() === before; i += 1) await vi.advanceTimersByTimeAsync(10);
+    expect(walks()).toBe(before + 1);
+    expect(Date.now()).toBeLessThan(oldTimeout - 1_000);
+    await vi.advanceTimersByTimeAsync(oldTimeout + 100 - Date.now());
+    expect(answered).toBe(false);
     expect(tab.held.was('Runtime.terminateExecution')).toBe(false);
     releaseWalk();
     expect(await next).toMatchObject({ ok: true });
