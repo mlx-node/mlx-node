@@ -1506,10 +1506,13 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     const objects = new Map<string, Element>();
     const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
     const holds: Array<{ method: string; until: Promise<void> }> = [];
+    const taps: Array<{ method: string; nth: number; run: () => void }> = [];
     /** An element of the main document that moved over the point: Chromium's hit test finds it from then on. */
     let over: Element | null = null;
     const send = async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
       sent.push({ method, params });
+      const nth = sent.filter((s) => s.method === method).length;
+      for (const tap of taps) if (tap.method === method && tap.nth === nth) tap.run();
       const at = holds.findIndex((h) => h.method === method);
       if (at !== -1) await holds.splice(at, 1)[0]!.until;
       if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
@@ -1571,8 +1574,30 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
       scroll.x = x;
       scroll.y = y;
     };
-    return { driver, sent, hold, pressed, index, cover, scrollTo };
+    /** Runs `run` as the `nth` command `method` goes out, before the commands sent after it in the same batch. */
+    const tap = (method: string, nth: number, run: () => void): void => {
+      taps.push({ method, nth, run });
+    };
+    /** The page gives the same node another name: its id, frame and box stay. */
+    const rename = (name: string): void => host.setAttribute('aria-label', name);
+    return { driver, sent, hold, pressed, index, cover, scrollTo, tap, rename };
   }
+
+  /**
+   * The last commands before each mouse event of a click on "Pay": Chromium's hit test and the layout, sent together,
+   * then the check of the target, with its role and name, against the node that hit test found.
+   */
+  const LAST_CHECKS = [
+    { method: 'DOM.getNodeForLocation', params: { x: 60, y: 20, includeUserAgentShadowDOM: false } },
+    { method: 'Page.getLayoutMetrics', params: {} },
+    {
+      method: 'Runtime.callFunctionOn',
+      params: expect.objectContaining({
+        objectId: 'hit-1',
+        arguments: [{ value: 1 }, { value: 60 }, { value: 20 }, { value: expect.any(Number) }],
+      }),
+    },
+  ];
 
   async function clickPay(page: ReturnType<typeof shadowTarget>, over: Partial<OpControl> = {}) {
     const control = fakeControl();
@@ -1676,10 +1701,7 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     const moveAt = page.index('Input.dispatchMouseEvent', 'mouseMoved');
     const pressAt = page.index('Input.dispatchMouseEvent', 'mousePressed');
     const before = page.sent.slice(moveAt + 1, pressAt).filter((s) => s.method !== 'Runtime.releaseObject');
-    expect(before.slice(-2)).toEqual([
-      { method: 'DOM.getNodeForLocation', params: { x: 60, y: 20, includeUserAgentShadowDOM: false } },
-      { method: 'Page.getLayoutMetrics', params: {} },
-    ]);
+    expect(before.slice(-3)).toEqual(LAST_CHECKS);
     expect(before.filter((s) => s.method === 'DOM.getNodeForLocation')).toHaveLength(2);
   });
 
@@ -1717,11 +1739,8 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     const pressAt = page.index('Input.dispatchMouseEvent', 'mousePressed');
     const releaseAt = page.index('Input.dispatchMouseEvent', 'mouseReleased');
     const between = page.sent.slice(pressAt + 1, releaseAt).filter((s) => s.method !== 'Runtime.releaseObject');
-    expect(between.filter((s) => s.method === 'Runtime.callFunctionOn')).toHaveLength(1);
-    expect(between.slice(-2)).toEqual([
-      { method: 'DOM.getNodeForLocation', params: { x: 60, y: 20, includeUserAgentShadowDOM: false } },
-      { method: 'Page.getLayoutMetrics', params: {} },
-    ]);
+    expect(between.filter((s) => s.method === 'Runtime.callFunctionOn')).toHaveLength(2);
+    expect(between.slice(-3)).toEqual(LAST_CHECKS);
     expect(page.sent[releaseAt]!.params).toMatchObject({ x: 60, y: 20 });
   });
 
@@ -1741,12 +1760,35 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     expect(await clickPay(page)).toMatchObject({ ok: true });
     const moveAt = page.index('Input.dispatchMouseEvent', 'mouseMoved');
     const before = page.sent.slice(0, moveAt).filter((s) => s.method !== 'Runtime.releaseObject');
-    expect(before.filter((s) => s.method === 'Runtime.callFunctionOn')).toHaveLength(1);
-    expect(before.slice(-2)).toEqual([
-      { method: 'DOM.getNodeForLocation', params: { x: 60, y: 20, includeUserAgentShadowDOM: false } },
-      { method: 'Page.getLayoutMetrics', params: {} },
-    ]);
+    expect(before.filter((s) => s.method === 'Runtime.callFunctionOn')).toHaveLength(2);
+    expect(before.slice(-3)).toEqual(LAST_CHECKS);
     expect(page.sent[moveAt]!.params).toMatchObject({ x: 60, y: 20 });
+  });
+
+  // The hit tests of a click, in order: before the move 1 and 2 (its last), before the press 3 and 4, before the
+  // release 5 and 6.
+  it('R17 P-1: stale identity: a button renamed after its role and name were read, during the last hit test before the press, gets no press, and a fresh list asks for a new click', async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    page.tap('DOM.getNodeForLocation', 4, () => page.rename('Refund'));
+    const reply = await clickPay(page);
+    expect(reply).toMatchObject({ ok: false, code: 'page-changed', reason: null });
+    expect(reply.ok ? null : reply.walk).not.toBeNull();
+    expect(page.pressed()).toBe(false);
+  });
+
+  it('R17 P-1: stale identity: a button renamed after its role and name were read, during the last hit test before the release, gets no release, and answers sent, not clicked', async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    page.tap('DOM.getNodeForLocation', 6, () => page.rename('Refund'));
+    expect(await clickPay(page)).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
+    expect(page.pressed()).toBe(true);
+    expect(page.index('Input.dispatchMouseEvent', 'mouseReleased')).toBe(-1);
+  });
+
+  it('R17 P-1: stale identity: a button renamed after its role and name were read, during the last hit test before the mouse move, gets no move', async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    page.tap('DOM.getNodeForLocation', 2, () => page.rename('Refund'));
+    expect(await clickPay(page)).toMatchObject({ ok: false, code: 'page-changed' });
+    expect(page.index('Input.dispatchMouseEvent')).toBe(-1);
   });
 });
 

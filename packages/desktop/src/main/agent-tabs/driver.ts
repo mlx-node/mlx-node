@@ -1138,7 +1138,8 @@ export function createDriver(deps: DriverDeps): Driver {
    * the spot tested, under half a pixel from `at`, since the hit test takes whole document pixels. A reason when the
    * node is in a document this world cannot reach (another site's frame), or when the last commands before the press,
    * a second hit test and a second layout read sent together, no longer find the node checked or find the page
-   * scrolled or resized: the hit test takes document pixels, the press viewport pixels.
+   * scrolled or resized: the hit test takes document pixels, the press viewport pixels. The result, with the target's
+   * role and name, is the check sent after those two.
    */
   async function landing(
     ref: number,
@@ -1161,32 +1162,41 @@ export function createDriver(deps: DriverDeps): Driver {
     }).catch(() => null);
     const objectId = resolved?.object?.objectId;
     if (objectId === undefined) return CLICK_ELSEWHERE_REASON;
-    let point: PointResult;
-    try {
-      const x = docX - scrolled.pageX;
-      const y = docY - scrolled.pageY;
+    const check = async (): Promise<PointResult> => {
       const result = await send<EvalResult>('Runtime.callFunctionOn', {
         objectId,
         functionDeclaration: 'function (ref, x, y, next) { return __mlx.hits(ref, x, y, next, this); }',
-        arguments: [{ value: ref }, { value: x }, { value: y }, { value: control.next }],
+        arguments: [
+          { value: ref },
+          { value: docX - scrolled.pageX },
+          { value: docY - scrolled.pageY },
+          { value: control.next },
+        ],
         returnByValue: true,
       });
       const value = result.result?.value as PointResult | undefined;
       if (result.exceptionDetails !== undefined || value === undefined) throw new Error('the hit check failed');
-      point = value;
-      control.next = Math.max(control.next, point.next);
+      control.next = Math.max(control.next, value.next);
+      return value;
+    };
+    try {
+      const point = await check();
+      if (!point.ok) return point;
+      // Chromium routes the press by coordinates: another site's frame that moved over the spot during the check above
+      // would take it. Sent together, so no answer's round trip lies between the reads; the check goes again last, as
+      // the page can give the same node another role or name, so another action, during the first one's round trip.
+      const [again, still, last] = await Promise.all([
+        send<{ backendNodeId: number; frameId?: string }>('DOM.getNodeForLocation', spot),
+        send<LayoutMetrics>('Page.getLayoutMetrics'),
+        check(),
+      ]);
+      if (again.backendNodeId !== found.backendNodeId || again.frameId !== found.frameId) {
+        return CLICK_ELSEWHERE_REASON;
+      }
+      return sameView(metrics, still) ? last : PAGE_MOVED_REASON;
     } finally {
       void send('Runtime.releaseObject', { objectId }).catch(() => undefined);
     }
-    if (!point.ok) return point;
-    // Chromium routes the press by coordinates: another site's frame that moved over the spot during the check above
-    // would take it. Sent together, so no answer's round trip lies between the two reads.
-    const [again, still] = await Promise.all([
-      send<{ backendNodeId: number; frameId?: string }>('DOM.getNodeForLocation', spot),
-      send<LayoutMetrics>('Page.getLayoutMetrics'),
-    ]);
-    if (again.backendNodeId !== found.backendNodeId || again.frameId !== found.frameId) return CLICK_ELSEWHERE_REASON;
-    return sameView(metrics, still) ? point : PAGE_MOVED_REASON;
   }
 
   /**
