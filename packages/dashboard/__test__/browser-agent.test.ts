@@ -44,7 +44,8 @@ import { callSignature, type BrowserGrant, type BrowserJob } from '../src/chat/b
 import { ledgerAdds } from '../src/chat/browser-host/format.js';
 import { BrowserService, type BrowserSource } from '../src/chat/browser-host/service.js';
 import { readBrowserArgs, type BrowserCall } from '../src/chat/browser/args.js';
-import { askBroker } from '../src/chat/browser/broker-client.js';
+import { askBroker, reserveCall, runCall } from '../src/chat/browser/broker-client.js';
+import type { BrokerReply } from '../src/chat/browser/broker-wire.js';
 import type { AgentTabAnswer, AgentTabEvent, AgentTabReply, BrowserControl } from '../src/chat/browser/main-wire.js';
 import { formatReadText, parseBrowserResultText } from '../src/chat/browser/result-text.js';
 import type { GmailSource } from '../src/chat/gmail-account/source.js';
@@ -150,6 +151,7 @@ function fakeBrowser(): {
     ownerWaits: (key, owner) => {
       log.waited.push({ key, owner });
     },
+    ownerResumes: () => {},
     closeTab: (conv) => {
       log.tabs.push(conv);
     },
@@ -2602,6 +2604,62 @@ describe('keys and owners', () => {
         }
       }
     }, 60_000);
+
+    it('R12 H-2: a reservation a paused run makes with a grant from before the pause never reaches MAIN, even once it resumes; a fresh call then runs', async () => {
+      const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-run-'));
+      roots.push(gates);
+      const { service, ops, attach } = mainService(gates);
+      const fake = await browserFake({
+        mode: 'work',
+        permission: { modeOf: () => 'ask', watched: () => true },
+        browser: service,
+        scenario: runScenario({
+          ask: false,
+          wake: false,
+          status: 'user_paused',
+          completeOn: join(gates, 'end'),
+          resumeOn: join(gates, 'resume'),
+        }),
+      });
+      attach(fake);
+      try {
+        const { sessionId } = await startRun(fake);
+        const key = runKey(fake);
+        const target = { endpoint: service.endpoint, key };
+        const sig = callSignature(RUN_SNAPSHOT);
+        const grant = (toolCallId: string): void => {
+          service.grant(key, {
+            toolCallId,
+            tool: 'browser_snapshot',
+            sig,
+            origin: null,
+            tab: null,
+            owner: 'run:wf_1',
+            helper: true,
+          });
+        };
+        const answer = (reply: BrokerReply): string | undefined => {
+          const read = parseBrowserResultText(reply.text);
+          return read?.kind === 'error' ? read.code : read?.kind;
+        };
+        grant('before-1');
+        grant('before-2');
+        writeFileSync(join(gates, 'end'), '');
+        await until(() => fake.host.runs(sessionId).some((r) => r.status === 'user_paused'));
+        expect(answer(await askBroker(target, RUN_SNAPSHOT, 'before-1'))).toBe('stopped');
+        await reserveCall(target, 'b'.repeat(32), 'before-2', RUN_SNAPSHOT);
+        writeFileSync(join(gates, 'resume'), '');
+        await until(() => fake.host.runs(sessionId).some((r) => r.status === 'active' && r.live));
+        expect(answer(await runCall(target, 'b'.repeat(32)))).toBe('stopped');
+        expect(ops).toEqual([]);
+        grant('after-1');
+        expect(answer(await askBroker(target, RUN_SNAPSHOT, 'after-1'))).toBe('page');
+        expect(ops).toEqual(['snapshot run:wf_1']);
+      } finally {
+        await fake.close();
+        await service.close();
+      }
+    }, 20_000);
   });
 });
 

@@ -4747,6 +4747,7 @@ export class AgentHost {
         this.emitRuns(session);
         return;
       }
+      this.opts.browser?.ownerResumes(session.browserKey, runOwnerId(update.runId));
       if (ended !== undefined) {
         clearStopTimer(ended);
         session.endedRuns.delete(update.runId);

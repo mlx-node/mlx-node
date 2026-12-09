@@ -125,6 +125,8 @@ interface Booking {
   tab: number | null;
   helper: boolean;
   gen: number;
+  /** Booked while its owner's run waited: it never runs, whatever comes after. */
+  paused: boolean;
 }
 
 interface Queued {
@@ -146,6 +148,11 @@ class KeySession {
   readonly steps = new Map<string, number>();
   /** Owners the user stopped (Stop, or the tab's close) until they end: each call of theirs answers `stopped`. */
   readonly stopped = new Map<string, string | null>();
+  /**
+   * Owners whose run waits (paused, failed, cancelled) until it is active again or ends: a call they book meanwhile
+   * answers `stopped`. Apart from {@link stopped}: neither clears the other.
+   */
+  readonly paused = new Set<string>();
   /** By booking id: calls whose frames arrived and that have not run yet. */
   readonly booked = new Map<string, Booking>();
   /** When a line of this key arrived or a call of it ended last. */
@@ -351,7 +358,25 @@ export class BrowserBroker {
     this.abortJobs(session, (job) => job.owner === owner, 'stopped');
   }
 
-  /** `owner` ended: its grants, bookings, step count and stop go, and its calls waiting or running end `stopped`. */
+  /**
+   * `owner`'s run waits (paused, failed, cancelled): as {@link cancelCalls}, and until {@link resumeOwner} or its end
+   * a call it books, with a grant from before too, answers `stopped` and never runs.
+   */
+  pauseOwner(key: string, owner: string): void {
+    const session = this.keys.get(keyHash(key))?.session;
+    if (session === undefined) return;
+    session.paused.add(owner);
+    this.cancelCalls(key, owner);
+  }
+
+  /** `owner`'s run is active again: its new bookings may run. A stop stays. */
+  resumeOwner(key: string, owner: string): void {
+    this.keys.get(keyHash(key))?.session.paused.delete(owner);
+  }
+
+  /**
+   * `owner` ended: its grants, bookings, step count, stop and pause go, and its calls waiting or running end `stopped`.
+   */
   endOwner(key: string, owner: string): void {
     const session = this.keys.get(keyHash(key))?.session;
     if (session === undefined) return;
@@ -359,6 +384,7 @@ export class BrowserBroker {
     for (const [id, booking] of session.booked) if (booking.owner === owner) session.booked.delete(id);
     session.steps.delete(owner);
     session.stopped.delete(owner);
+    session.paused.delete(owner);
     this.abortJobs(session, (job) => job.owner === owner, 'stopped');
   }
 
@@ -427,8 +453,8 @@ export class BrowserBroker {
   }
 
   /**
-   * The checks of one call in order: key, session, booking, stop, steps, vision, ledger, queue. A booking or a drop
-   * answers nothing (null).
+   * The checks of one call in order: key, session, booking, stop, pause, steps, vision, ledger, queue. A booking or a
+   * drop answers nothing (null).
    */
   private async answer(line: string, gone: AbortSignal): Promise<BrokerReply | null> {
     const ask = parseAsk(line);
@@ -452,6 +478,7 @@ export class BrowserBroker {
     session.booked.delete(ask.run);
     const { owner } = booking;
     if (session.stopped.has(owner)) return errorReply('stopped', session.stopped.get(owner) ?? null);
+    if (booking.paused) return errorReply('stopped');
     const steps = (session.steps.get(owner) ?? 0) + 1;
     session.steps.set(owner, steps);
     if (steps > STEPS_MAX[session.mode]) return errorReply('step-limit');
@@ -505,6 +532,7 @@ export class BrowserBroker {
       tab: grant.tab,
       helper: grant.helper === true,
       gen: grant.gen,
+      paused: session.paused.has(grant.owner),
     });
   }
 

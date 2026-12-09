@@ -542,6 +542,37 @@ describe('browser broker: keys and grants', () => {
     expect(code(await s.ask(SNAP))).toBe('page');
   });
 
+  it('R12 H-2: a reservation a paused run makes with a grant from before the pause binds nothing: it never reaches MAIN', async () => {
+    const s = await setup('work');
+    const target = { endpoint: s.endpoint, key: s.key };
+    s.allow(SNAP, 'run:r1');
+    expect(code(await s.ask(SNAP))).toBe('page');
+    const now = s.allow(CLICK, 'run:r1');
+    const later = s.allow(SNAP, 'run:r1');
+    s.service.ownerWaits(s.key, 'run:r1');
+    await until(() => s.control.calls.some((c) => c.request.op.kind === 'release'));
+    const ran = s.control.calls.length;
+    expect(code(await s.ask(CLICK, s.key, now))).toBe('stopped');
+    await reserveCall(target, 'f'.repeat(32), later, SNAP);
+    await reserveCall(target, 'a'.repeat(32), s.allow(SNAP, 'run:r1'), SNAP);
+    s.service.ownerResumes(s.key, 'run:r1');
+    expect(code(await runCall(target, 'f'.repeat(32)))).toBe('stopped');
+    expect(code(await runCall(target, 'a'.repeat(32)))).toBe('stopped');
+    expect(s.control.calls).toHaveLength(ran);
+    // Its run active again, a fresh call runs; a request to end it (a Stop of the run) does not end the pause.
+    const fresh = (): string => s.allow(SNAP, 'run:r1');
+    expect(code(await s.ask(SNAP, s.key, fresh()))).toBe('page');
+    s.service.ownerWaits(s.key, 'run:r1');
+    s.service.cancelCalls(s.key, 'run:r1');
+    expect(code(await s.ask(SNAP, s.key, fresh()))).toBe('stopped');
+    // A stop stays through the run's resume.
+    s.control.emit({ conv: 'c1', kind: 'stop', gen: 1, owners: ['run:r1'] });
+    s.service.ownerResumes(s.key, 'run:r1');
+    expect(code(await s.ask(SNAP, s.key, fresh()))).toBe('stopped');
+    s.service.ownerEnded(s.key, 'run:r1');
+    expect(code(await s.ask(SNAP, s.key, fresh()))).toBe('page');
+  });
+
   it('R12 C-1 sweep: a run whose pause the host heard before the close event that names it stays stopped, saying the tab was closed', async () => {
     const s = await setup('work');
     s.allow(SNAP, 'run:r1');

@@ -99,9 +99,11 @@ export interface BrowserSource {
   /**
    * The owner stopped running but may run again (a paused, failed or cancelled run, which the agent can resume): its
    * waiting and running calls end `stopped` and MAIN drops it from the tab; its grants, step count and stop stay until
-   * {@link ownerEnded}, here and at MAIN.
+   * {@link ownerEnded}, here and at MAIN. Until {@link ownerResumes} or its end, a call it books answers `stopped`.
    */
   ownerWaits(key: string | null, owner: string): void;
+  /** The owner that waited runs again (its run is active again): its new calls may run. Its stop stays. */
+  ownerResumes(key: string | null, owner: string): void;
   /** The conversation was deleted: its tab closes and its data is cleared. */
   closeTab(conv: string): void;
   /** The origin of the page the conversation's tab showed last (a card's site), or null. */
@@ -310,8 +312,12 @@ export class BrowserService implements BrowserSource {
 
   ownerWaits(key: string | null, owner: string): void {
     if (key === null) return;
-    this.broker.cancelCalls(key, owner);
+    this.broker.pauseOwner(key, owner);
     this.releaseUse(key, owner);
+  }
+
+  ownerResumes(key: string | null, owner: string): void {
+    if (key !== null) this.broker.resumeOwner(key, owner);
   }
 
   /** MAIN drops `owner` of `key` from the tab it used, if it used one. */
