@@ -70,7 +70,7 @@ export type PointResult =
 export type TypeResult =
   | { ok: true; picked: string | null; target: Target }
   | { ok: false; error: 'gone' }
-  | { ok: false; error: 'not-editable' | 'disabled' | 'no-option'; target: Target };
+  | { ok: false; error: 'not-editable' | 'disabled' | 'hidden' | 'no-option'; target: Target };
 
 export interface PageRead {
   doc: string;
@@ -652,8 +652,9 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     parentCursor: string;
   }
 
-  function findModal(): Element | null {
-    const dialogs = document.querySelectorAll('dialog[open]');
+  /** The open modal dialog of a document, which makes the rest of it inert. */
+  function modalDialog(doc: Document): Element | null {
+    const dialogs = doc.querySelectorAll('dialog[open]');
     for (let i = dialogs.length - 1; i >= 0; i -= 1) {
       let modal = false;
       try {
@@ -663,6 +664,12 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       }
       if (modal) return dialogs[i]!;
     }
+    return null;
+  }
+
+  function findModal(): Element | null {
+    const dialog = modalDialog(document);
+    if (dialog !== null) return dialog;
     const marked = document.querySelectorAll('[aria-modal="true"]');
     for (let i = marked.length - 1; i >= 0; i -= 1) {
       const el = marked[i]!;
@@ -1006,7 +1013,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
 
   function reveal(ref: number): boolean {
     const el = find(ref);
-    if (el === null) return false;
+    // A target the user can no longer reach since it was measured is not worth a scroll; the measure after says why.
+    if (el === null || isDisabled(el) || inert(el) || !m.shown(el) || m.box(el) === null) return false;
     m.reveal(el);
     return true;
   }
@@ -1033,13 +1041,46 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     }
   }
 
+  /**
+   * Inert or hidden as the user meets it: the element or one around it, through shadow roots and same-origin frames,
+   * has `inert` or `hidden`, or sits outside its document's open modal dialog.
+   */
+  function inert(el: Element): boolean {
+    let node: Element | null = el;
+    for (let depth = 0; node !== null && depth < 8; depth += 1) {
+      const doc: Document = node.ownerDocument;
+      const modal = modalDialog(doc);
+      if (modal !== null && !within(modal, node)) return true;
+      for (let at: Element | null = node; at !== null; at = up(at)) {
+        if (at.hasAttribute('inert') || at.hasAttribute('hidden')) return true;
+      }
+      node = doc === document ? null : (doc.defaultView?.frameElement ?? null);
+    }
+    return false;
+  }
+
+  /** Why the field of a type cannot take text now, or null. Asked right before each write. */
+  function unusable(el: Element): 'gone' | 'not-editable' | 'disabled' | 'hidden' | null {
+    if (!el.isConnected) return 'gone';
+    const role = roleOf(el);
+    if (role === null || !EDITABLE_ROLES.has(role)) return 'not-editable';
+    if (isDisabled(el) || (el as HTMLInputElement).readOnly === true) return 'disabled';
+    const tag = el.localName;
+    if (tag !== 'select' && tag !== 'input' && tag !== 'textarea' && (el as HTMLElement).isContentEditable !== true)
+      return 'not-editable';
+    return inert(el) || !m.shown(el) || m.box(el) === null ? 'hidden' : null;
+  }
+
+  function refusal(why: 'gone' | 'not-editable' | 'disabled' | 'hidden', target: Target): TypeResult {
+    return why === 'gone' ? { ok: false, error: 'gone' } : { ok: false, error: why, target };
+  }
+
   function type(ref: number, value: string): TypeResult {
     const el = find(ref);
     if (el === null) return { ok: false, error: 'gone' };
     const target = targetOf(el);
-    const role = roleOf(el);
-    if (role === null || !EDITABLE_ROLES.has(role)) return { ok: false, error: 'not-editable', target };
-    if (isDisabled(el) || (el as HTMLInputElement).readOnly === true) return { ok: false, error: 'disabled', target };
+    const why = unusable(el);
+    if (why !== null) return refusal(why, target);
     const tag = el.localName;
     const view = el.ownerDocument.defaultView ?? win;
     if (tag === 'select') {
@@ -1054,6 +1095,11 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       }
       if (index === -1) return { ok: false, error: 'no-option', target };
       const option = select.options[index]!;
+      // The user cannot choose it, and another option in its place is not the one asked for.
+      const group = option.parentElement;
+      if (isDisabled(option) || (group !== null && group.localName === 'optgroup' && isDisabled(group))) {
+        return { ok: false, error: 'disabled', target };
+      }
       if (select.multiple) option.selected = true;
       else select.selectedIndex = index;
       fire(el, 'input', null);
@@ -1062,6 +1108,9 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     }
     if (tag === 'input' || tag === 'textarea') {
       (el as HTMLElement).focus({ preventScroll: true });
+      // The page's focus handlers ran in the call, and can take the field away from the user.
+      const now = unusable(el);
+      if (now !== null) return refusal(now, target);
       const proto = tag === 'textarea' ? view.HTMLTextAreaElement.prototype : view.HTMLInputElement.prototype;
       // The prototype's setter, not the element's own: React keeps its own `value` on the element and ignores a set
       // that goes through it.
@@ -1073,6 +1122,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     }
     if (el.hasAttribute('contenteditable')) {
       (el as HTMLElement).focus({ preventScroll: true });
+      const now = unusable(el);
+      if (now !== null) return refusal(now, target);
       const doc = el.ownerDocument;
       let done = false;
       try {
@@ -1177,6 +1228,22 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return [...positive, ...zero];
   }
 
+  /**
+   * A focused element no key of the user reaches now: natively disabled, inert or hidden. The page's own key handlers
+   * at the body take the keys of a page with no focus, a modal dialog's page too.
+   */
+  function keyBlocked(el: Element): boolean {
+    const doc = el.ownerDocument;
+    if (el === doc.body || el === doc.documentElement) return false;
+    let disabled = (el as HTMLInputElement).disabled === true;
+    try {
+      disabled = el.matches(':disabled');
+    } catch {
+      // A DOM without the selector.
+    }
+    return disabled || inert(el) || !m.shown(el);
+  }
+
   /** One key event at `target`, as the browser's own key sends it: false when the page cancelled it. */
   function keyEvent(target: Element, type: 'keydown' | 'keypress' | 'keyup', key: PageKey): boolean {
     const view = target.ownerDocument.defaultView ?? win;
@@ -1216,9 +1283,9 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
    * Enter in `field` with HTML implicit submission, as Chromium runs it: a click on the form's default button, so its
    * `formaction` and the page's click handlers apply; nothing when that button is disabled; with no submit button, a
    * submit of the form itself only when one field takes Enter, else refused with no event sent. The submit comes at
-   * the key press, between the key down and the key up, and not at all when the page cancels either. The key handlers
-   * can move the field or the button: the form and its default button are found again after them, and a field that
-   * left the form or the page is refused.
+   * the key press, between the key down and the key up, and not at all when the page cancels either or moves the
+   * focus off the field. The key handlers can move the field or the button: the form and its default button are found
+   * again after them, and a field that left the form or the page is refused.
    */
   function submitImplicitly(
     field: HTMLInputElement,
@@ -1229,10 +1296,11 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     if (first.button === null && first.fields !== 1) return { done: 'refused' };
     let done: 'submit' | 'none' | 'keys' | 'refused' = 'keys';
     const inForm = (): boolean => field.isConnected && field.form === form;
+    // The browser sends the rest of the key to where the page's handlers moved the focus, never to the field it left.
+    const still = (): boolean => activeDeep() === field && !keyBlocked(field);
     if (keyEvent(field, 'keydown', key)) {
       if (!inForm()) done = 'refused';
-      // The browser sends the key press to where the key down's handlers moved the focus.
-      else if (activeDeep() === field && keyEvent(field, 'keypress', key)) {
+      else if (still() && keyEvent(field, 'keypress', key) && still()) {
         const { button, fields } = inForm() ? defaultButton(form) : { button: null, fields: 0 };
         if (button === null && fields !== 1) {
           done = 'refused';
@@ -1251,7 +1319,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
         }
       }
     }
-    keyEvent(field, 'keyup', key);
+    if (still()) keyEvent(field, 'keyup', key);
     return { done };
   }
 
@@ -1286,6 +1354,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     const active = activeDeep();
     if (typed !== undefined && !focusOn(active, typed)) return { done: 'refused' };
     const target = active ?? document.body;
+    // `document.body` is null in a document with no body.
+    if (target !== null && keyBlocked(target)) return { done: 'refused' };
     if (key.name === 'Tab' || key.name === 'Shift+Tab') {
       // A page that cancels the key down keeps the focus where it is, as a focus trap does.
       const go = target === null || keyEvent(target, 'keydown', key);
@@ -1306,7 +1376,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     if (target === null) return { done: 'keys' };
     const at = activation(target, key);
     // The browser sends the rest of a key, and its click or scroll, to where the page's handlers moved the focus.
-    const still = (): boolean => (activeDeep() ?? document.body) === target;
+    const still = (): boolean => (activeDeep() ?? document.body) === target && !keyBlocked(target);
     const down = keyEvent(target, 'keydown', key) && still();
     let go = down;
     // The click comes in its own phase, before the key up, whose handlers could change where it goes.
@@ -1316,7 +1386,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       go = keyEvent(target, 'keypress', key) && still();
       if (go && at === 'press') (target as HTMLElement).click();
     }
-    const up = keyEvent(target, 'keyup', key);
+    const up = still() && keyEvent(target, 'keyup', key);
     // Space clicks at its key up, after a key down the page let through; a cancelled key press only keeps the scroll.
     if (at === 'up') {
       if (down && up && still()) (target as HTMLElement).click();

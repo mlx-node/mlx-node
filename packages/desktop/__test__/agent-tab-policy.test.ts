@@ -4831,3 +4831,210 @@ describe("R12 C-1: a pause's release never erases a browser-bar Stop", () => {
     expect(h.events.at(-1)).toEqual({ conv: 'c1', kind: 'closed', gen: 1, owners: ['run:r1', 't1'] });
   });
 });
+
+/** A real driver over the real page agent on a happy-dom page with `html`; every element measures as in view. */
+function livePage(html: string) {
+  const win = new Window({ url: 'https://example.com/' });
+  win.document.body.innerHTML = html;
+  const measure: Measure = {
+    box: (el) => (el.hasAttribute('data-gone') ? null : { left: 10, top: 10, width: 100, height: 20 }),
+    view: () => ({ w: 1000, h: 800, x: 0, y: 0 }),
+    shown: (el) => !el.hasAttribute('data-gone'),
+    cursor: () => 'auto',
+    at: () => null,
+    reveal: () => undefined,
+    scrolls: () => false,
+  };
+  let agent: PageAgent | null = null;
+  const sent: string[] = [];
+  const send = async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
+    sent.push(method);
+    if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
+    if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+    if (method !== 'Runtime.evaluate') return {};
+    const expression = String(params.expression);
+    if (expression.includes('globalThis.__mlx =')) {
+      agent = pageAgent(win as unknown as globalThis.Window & typeof globalThis, PAGE_CAPS, measure);
+      return { result: { value: agent.doc } };
+    }
+    if (expression.startsWith('__mlx.quiet(')) return { result: { value: true } };
+    // oxlint-disable-next-line no-implied-eval -- runs MAIN's expression on the page agent, as the isolated world does.
+    const ran = new Function('__mlx', `return ${expression};`)(agent) as unknown;
+    return { result: { value: ran } };
+  };
+  const driver = createDriver({
+    cdp: { send, sendNow: send, ready: async () => undefined },
+    page: fakePage({ url: () => win.location.href, title: () => win.document.title }),
+    mode: () => 'chat',
+    dark: () => false,
+  });
+  const q = (selector: string): HTMLElement => win.document.querySelector(selector) as unknown as HTMLElement;
+  return { win, driver, q, sent };
+}
+
+describe('R12 P-2: a type revalidates its field right before it writes', () => {
+  it('R12 P-2: a listed field whose form became inert gets no text, and the type answers not-clickable hidden with a list', async () => {
+    const { driver, q } = livePage('<form id="step"><input id="f" aria-label="Name"></form>');
+    const control = fakeControl();
+    const listed = await driver.run(snapshot, control);
+    const field = listed.walk?.items.find((item) => item.t === 'c' && item.name === 'Name');
+    if (field === undefined || field.t !== 'c') throw new Error('no field');
+    const seen: string[] = [];
+    q('#f').addEventListener('input', () => seen.push('input'));
+    q('#step').setAttribute('inert', '');
+    const reply = await driver.run(
+      { kind: 'type', ref: field.ref, text: 'Ada', press: 'Enter', origin: 'https://example.com', tab: 1 },
+      fakeControl({ next: control.next }),
+    );
+    expect(reply).toMatchObject({ ok: false, code: 'not-clickable', reason: 'hidden' });
+    expect(reply.walk).not.toBeNull();
+    expect(readAgentTabReply(reply)).toEqual(reply);
+    expect((q('#f') as HTMLInputElement).value).toBe('');
+    expect(seen).toEqual([]);
+  });
+});
+
+describe('R12 P-3: every reply says the page crashed before the input, also one whose last check answered', () => {
+  const isHitCheck = (method: string): boolean => method === 'Runtime.callFunctionOn';
+
+  it('R12 P-3: a click whose last hit check answers after a crash and the reload says the page crashed, with no press', async () => {
+    vi.useFakeTimers();
+    const { cdp, hold, sent } = heldCdp();
+    const release = hold(isHitCheck);
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(CLICK, fakeControl({ next: 9 }));
+    for (let i = 0; i < 100 && !sent.some((s) => isHitCheck(s.method)); i += 1) {
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    expect(sent.some((s) => isHitCheck(s.method))).toBe(true);
+    driver.crashed();
+    driver.navigationStarted();
+    driver.committed();
+    driver.loadStopped();
+    release();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(sent.some((s) => s.method === 'Input.dispatchMouseEvent' && s.params.type === 'mousePressed')).toBe(false);
+    expect(await pending).toEqual({
+      ok: false,
+      code: 'load-failed',
+      reason: 'the page crashed',
+      page: null,
+      walk: null,
+    });
+  });
+
+  it('R12 P-3: a snapshot whose walk answers on the reloaded page after a crash says the page crashed', async () => {
+    vi.useFakeTimers();
+    const { cdp, hold, sent } = heldCdp();
+    const isWalk = (method: string, params: Record<string, unknown>): boolean =>
+      method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.walk(');
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    await driver.run(snapshot, fakeControl());
+    const release = hold(isWalk);
+    const pending = driver.run(snapshot, fakeControl({ next: 9 }));
+    for (let i = 0; i < 100 && sent.filter((s) => isWalk(s.method, s.params)).length < 2; i += 1) {
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    driver.crashed();
+    driver.navigationStarted();
+    driver.committed();
+    driver.loadStopped();
+    release();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await pending).toEqual({
+      ok: false,
+      code: 'load-failed',
+      reason: 'the page crashed',
+      page: null,
+      walk: null,
+    });
+  });
+});
+
+describe("R12 P-4: MAIN's state message says how a step ended, never done for one it refused or could not confirm", () => {
+  type Step = { acted: boolean; reply: AgentTabReply };
+  const notClickable: AgentTabReply = {
+    ok: false,
+    code: 'not-clickable',
+    reason: 'covered by [e9] dialog "Sale"',
+    page: null,
+    walk: null,
+  };
+  const timeout: AgentTabReply = { ok: false, code: 'timeout', reason: null, page: null, walk: null };
+
+  /** The final state message of one click on "Pay" whose driver answers `step`, after the tab opened. */
+  async function lastState(step: Step) {
+    const h = harness(async (op, control) => {
+      if (op.kind !== 'click') return okReply();
+      control.action('click', 'Pay');
+      if (step.acted) control.acted();
+      return step.reply;
+    });
+    await h.call('t1', open);
+    const mark = h.sent.length;
+    await h.call('t1', { kind: 'click', ref: 3, origin: 'https://example.com', tab: h.bound.at(-1)!.tab });
+    await vi.waitFor(() => expect(h.sent.at(-1)).toMatchObject({ type: 'state', busy: false }));
+    const states = h.sent.slice(mark).filter((m) => m.type === 'state');
+    return { states, last: states.at(-1)! };
+  }
+
+  it('R12 P-4: a click MAIN refused ends with outcome refused, and the running step said none', async () => {
+    const { states, last } = await lastState({ acted: false, reply: notClickable });
+    expect(last).toMatchObject({ busy: false, action: { verb: 'click', target: 'Pay' }, outcome: 'refused' });
+    for (const state of states) if (state.type === 'state' && state.busy) expect(state.outcome).toBeNull();
+  });
+
+  it('R12 P-4: a click whose input went and was not acknowledged ends with outcome unconfirmed', async () => {
+    expect((await lastState({ acted: true, reply: timeout })).last).toMatchObject({
+      busy: false,
+      outcome: 'unconfirmed',
+    });
+    const sentStopped: AgentTabReply = { ok: false, code: 'sent-taken-over', reason: null, page: null, walk: null };
+    expect((await lastState({ acted: true, reply: sentStopped })).last).toMatchObject({ outcome: 'unconfirmed' });
+  });
+
+  it('R12 P-4: a click the Control Panel aborted after its input went ends with outcome unconfirmed, not refused', async () => {
+    let finish!: () => void;
+    const h = harness(async (op, control) => {
+      if (op.kind !== 'click') return okReply();
+      control.action('click', 'Pay');
+      control.acted();
+      await new Promise<void>((resolve) => (finish = resolve));
+      return okReply();
+    });
+    await h.call('t1', open);
+    const clicking = h.call('t1', { kind: 'click', ref: 3, origin: 'https://example.com', tab: h.bound.at(-1)!.tab });
+    await vi.waitFor(() =>
+      expect(h.sent.at(-1)).toMatchObject({ type: 'state', busy: true, action: { verb: 'click' } }),
+    );
+    h.tabs.abort('call-2');
+    finish();
+    expect(await clicking).toMatchObject({ ok: false, code: 'stopped' });
+    await vi.waitFor(() => expect(h.sent.at(-1)).toMatchObject({ type: 'state', busy: false, outcome: 'unconfirmed' }));
+  });
+
+  it("R12 P-4: an op that ends before it names a step leaves the last step's outcome as it was", async () => {
+    const crashed: AgentTabReply = {
+      ok: false,
+      code: 'load-failed',
+      reason: 'the page crashed',
+      page: null,
+      walk: null,
+    };
+    const h = harness(async (op, control) => {
+      if (op.kind === 'snapshot') return crashed;
+      if (op.kind === 'click') control.action('click', 'Pay');
+      return okReply();
+    });
+    await h.call('t1', open);
+    await h.call('t1', { kind: 'click', ref: 3, origin: 'https://example.com', tab: h.bound.at(-1)!.tab });
+    expect(await h.call('t1', snapshot)).toMatchObject({ ok: false, code: 'load-failed' });
+    await vi.waitFor(() => expect(h.sent.at(-1)).toMatchObject({ type: 'state', busy: false }));
+    expect(h.sent.at(-1)).toMatchObject({ action: { verb: 'click', target: 'Pay' }, outcome: 'done' });
+  });
+
+  it('R12 P-4: only a confirmed click ends with outcome done; a timeout before any input is failed', async () => {
+    expect((await lastState({ acted: true, reply: okReply() })).last).toMatchObject({ outcome: 'done' });
+    expect((await lastState({ acted: false, reply: timeout })).last).toMatchObject({ outcome: 'failed' });
+  });
+});

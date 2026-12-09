@@ -10,7 +10,7 @@ import { BROWSER } from '../lib/browser-strings';
 import { fill } from '../lib/chat-strings';
 import { isLoopbackHost } from '../lib/web-address';
 import { oneLine } from '../lib/web-tools';
-import type { AgentAction, AgentLive } from '../lib/web-view';
+import { type AgentAction, type AgentLive, type AgentOutcome, captionForm } from '../lib/web-view';
 import styles from './agent-bar.module.css';
 import pane from './web-pane.module.css';
 
@@ -47,11 +47,12 @@ function cutName(text: string): string {
   return n <= NAME_CHARS ? line : `${kept}…`;
 }
 
-/** The caption of a step: present tense while it runs, past tense once it returned. */
-export function actionCaption(action: AgentAction | null, busy: boolean): string {
+/** The caption of a step, in the form {@link captionForm} picks. */
+export function actionCaption(action: AgentAction | null, busy: boolean, outcome: AgentOutcome | null): string {
   if (action === null) return BROWSER.busyTab;
   const c = BROWSER.caption;
-  const pick = (words: { busy: string; done: string }): string => (busy ? words.busy : words.done);
+  const form = captionForm(busy, outcome);
+  const pick = (words: Record<typeof form, string>): string => words[form];
   const target = action.target === null ? null : cutName(action.target);
   switch (action.verb) {
     case 'open':
@@ -79,7 +80,7 @@ function captionOf(view: AgentView, live: AgentLive): string {
   if (view === 'asking') return BROWSER.bar.asking;
   if (view === 'user') return BROWSER.bar.user;
   if (view === 'stopped') return BROWSER.bar.stopped;
-  return actionCaption(live.action, live.busy);
+  return actionCaption(live.action, live.busy, live.outcome);
 }
 
 /** The line said when control changes hands; null for no change worth saying. */

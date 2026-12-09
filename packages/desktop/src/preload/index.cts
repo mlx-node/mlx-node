@@ -215,6 +215,11 @@ function isAgentVerb(value: unknown): value is string {
   );
 }
 
+/** Keep in sync with `AgentOutcome` in `src/main/agent-tabs/tabs.ts`; null while the step runs. */
+function isAgentOutcome(value: unknown): value is string | null {
+  return value === null || value === 'done' || value === 'refused' || value === 'unconfirmed' || value === 'failed';
+}
+
 /** What the agent does, for the agent bar: a fixed verb and a short target, or null. */
 function readAgentAction(value: unknown): { verb: string; target: string | null } | null | undefined {
   if (value === null) return null;
@@ -247,10 +252,11 @@ function readAgentTabMessage(value: unknown): Record<string, unknown> | null {
       if (!hasOnlyKeys(m, ['type', 'ticket', 'conv']) || !isAgentText(m.conv, AGENT_CONV_MAX_LENGTH)) return null;
       return { type: 'front', ticket, conv: m.conv };
     case 'state': {
-      if (!hasOnlyKeys(m, ['type', 'ticket', 'state', 'action', 'busy'])) return null;
-      if (!isAgentTabState(m.state) || typeof m.busy !== 'boolean') return null;
+      if (!hasOnlyKeys(m, ['type', 'ticket', 'state', 'action', 'busy', 'outcome'])) return null;
+      if (!isAgentTabState(m.state) || typeof m.busy !== 'boolean' || !isAgentOutcome(m.outcome)) return null;
       const action = readAgentAction(m.action);
-      return action === undefined ? null : { type: 'state', ticket, state: m.state, action, busy: m.busy };
+      if (action === undefined) return null;
+      return { type: 'state', ticket, state: m.state, action, busy: m.busy, outcome: m.outcome };
     }
     case 'close':
       return hasOnlyKeys(m, ['type', 'ticket']) ? { type: 'close', ticket } : null;
