@@ -386,6 +386,13 @@ describe('page agent read', () => {
     expect(cut).toMatchObject({ html: whole.html.slice(0, 40), text: 'Best deal: https://example.com', htmlCut: true });
     expect(cut.textCut).toBe(true);
   });
+
+  it("R9 H-1: names the document's base, which a base element moves off the page address", () => {
+    expect(page('<p>x</p>').agent.html().base).toBe('https://example.com/');
+    expect(page('<base href="/preview/"><a href="intro#/setup">Intro</a>').agent.html().base).toBe(
+      'https://example.com/preview/',
+    );
+  });
 });
 
 describe('page agent point', () => {

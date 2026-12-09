@@ -544,7 +544,15 @@ function heldCdp(
     keyStill?: 'focused' | 'blurred' | 'moved';
     shadowRoots?: string[];
     /** The page agent's read of the document it runs in; its address and title default to the fake page's. */
-    read?: { html: string; text: string; url?: string; title?: string; htmlCut?: boolean; textCut?: boolean };
+    read?: {
+      html: string;
+      text: string;
+      url?: string;
+      title?: string;
+      base?: string;
+      htmlCut?: boolean;
+      textCut?: boolean;
+    };
     /** What a key as page events did. */
     pageKey?: { done: string };
     /** The page error a quiet answers with, read when its answer goes. */
@@ -586,7 +594,14 @@ function heldCdp(
     }
     if (expression === '__mlx.html()') {
       if (answers.read === undefined) return { result: { value: null } };
-      const read = { url: 'https://example.com/', title: 'Example', htmlCut: false, textCut: false, ...answers.read };
+      const read = {
+        url: 'https://example.com/',
+        title: 'Example',
+        base: 'https://example.com/',
+        htmlCut: false,
+        textCut: false,
+        ...answers.read,
+      };
       return { result: { value: { ...read, doc: `doc-${docs}` } } };
     }
     if (expression.startsWith('__mlx.keyTarget(')) {
@@ -884,7 +899,9 @@ describe("a read fits the Control Panel's reply limit", () => {
     if (!reply.ok || reply.read === null) throw new Error('no read');
     expect(reply.page.url).toBe(url);
     expect(reply.read.text.length).toBe(limits.READ_TEXT_MAX_CHARS);
-    expect(reply.read.html.length).toBe(limits.REPLY_MAX_CHARS - url.length - 'Example'.length - read.text.length);
+    expect(reply.read.html.length).toBe(
+      limits.REPLY_MAX_CHARS - url.length - 'Example'.length - 'https://example.com/'.length - read.text.length,
+    );
     expect(reply.read).toMatchObject({ htmlCut: true, textCut: false });
   });
 
@@ -899,7 +916,8 @@ describe("a read fits the Control Panel's reply limit", () => {
     if (!reply.ok || reply.read === null) throw new Error('no read');
     expect(reply.read).toEqual({
       html: '',
-      text: 't'.repeat(limits.REPLY_MAX_CHARS - url.length - 'Example'.length),
+      text: 't'.repeat(limits.REPLY_MAX_CHARS - url.length - 'Example'.length - 'https://example.com/'.length),
+      base: 'https://example.com/',
       htmlCut: true,
       textCut: true,
     });
@@ -955,7 +973,7 @@ describe('C-1: a read MAIN cut inside an address teaches the ledger no part of i
   it('C-1: a read MAIN cut to fit the reply learns no prefix of the address the cut split', async () => {
     const read = pageRead();
     const room = splitAt(read.html) + read.text.length;
-    const url = `https://example.com/?${'q'.repeat(limits.REPLY_MAX_CHARS - room - read.title.length - 'https://example.com/?'.length)}`;
+    const url = `https://example.com/?${'q'.repeat(limits.REPLY_MAX_CHARS - room - read.title.length - read.base.length - 'https://example.com/?'.length)}`;
     const reply = await run({ ...read, url });
     const { addresses, parts } = learned(reply);
     expect(addresses).toContain(WHOLE);

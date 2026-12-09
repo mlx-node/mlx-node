@@ -258,12 +258,11 @@ function readWalk(value: unknown, budget: Budget): Walk | null | undefined {
 
 function readRead(value: unknown, budget: Budget): AgentTabRead | null | undefined {
   if (value === null) return null;
-  const r = exact(value, ['html', 'text', 'htmlCut', 'textCut']);
-  if (r === null || !str(r.html, budget) || !str(r.text, budget) || !bool(r.htmlCut) || !bool(r.textCut)) {
-    return undefined;
-  }
+  const r = exact(value, ['html', 'text', 'base', 'htmlCut', 'textCut']);
+  if (r === null || !str(r.html, budget) || !str(r.text, budget) || !str(r.base, budget)) return undefined;
+  if (!bool(r.htmlCut) || !bool(r.textCut)) return undefined;
   if (r.html.length > READ_HTML_MAX_CHARS || r.text.length > READ_TEXT_MAX_CHARS) return undefined;
-  return { html: r.html, text: r.text, htmlCut: r.htmlCut, textCut: r.textCut };
+  return { html: r.html, text: r.text, base: r.base, htmlCut: r.htmlCut, textCut: r.textCut };
 }
 
 function readImage(value: unknown, budget: Budget): { data: string; width: number; height: number } | null | undefined {

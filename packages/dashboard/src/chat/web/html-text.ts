@@ -264,11 +264,11 @@ const BREAK = new Set([
 ]);
 const HEADING = new Set(['h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
 
-function linkAddress(href: string, base?: string): string | null {
+function linkAddress(href: string, base?: string, fragments = false): string | null {
   if (base === undefined) return null;
   try {
     const url = new URL(decodeHtmlEntities(href), base);
-    url.hash = '';
+    if (!fragments) url.hash = '';
     const address = url.href;
     return fetchAllowed(address) ? address : null;
   } catch {
@@ -294,9 +294,11 @@ class Blocks {
   private blockLinks: OpenLink[] = [];
   private currentLink: OpenLink | null = null;
   private readonly base?: string;
+  private readonly fragments: boolean;
 
-  constructor(base?: string) {
+  constructor(base?: string, fragments = false) {
     this.base = base;
+    this.fragments = fragments;
   }
 
   begin(name: string): void {
@@ -319,7 +321,8 @@ class Blocks {
 
   openLink(tag: Tag): void {
     if (tag.name !== 'a') return;
-    const address = this.pre || this.code > 0 ? null : linkAddress(tag.attributes.get('href') ?? '', this.base);
+    const address =
+      this.pre || this.code > 0 ? null : linkAddress(tag.attributes.get('href') ?? '', this.base, this.fragments);
     if (address === null) {
       this.anchors.push(null);
       return;
@@ -487,8 +490,14 @@ function matchingClose(
   return null;
 }
 
-function scan(html: string, work: Work, range?: Container, base?: string): { title: string; text: string } {
-  const blocks = new Blocks(base);
+function scan(
+  html: string,
+  work: Work,
+  range?: Container,
+  base?: string,
+  fragments = false,
+): { title: string; text: string } {
+  const blocks = new Blocks(base, fragments);
   let title = '';
   let at = range?.start ?? 0;
   const end = range?.end ?? html.length;
@@ -549,14 +558,21 @@ function documentTitle(html: string): string {
     .trim();
 }
 
-/** {@link htmlText}, and whether the scan stopped at its work cap before the end: the text may then end inside a word. */
-export function htmlTextWithCut(html: string, base?: string): { title: string; text: string; cut: boolean } {
+/**
+ * {@link htmlText}, and whether the scan stopped at its work cap before the end: the text may then end inside a word.
+ * `fragments`: links keep their `#` part (a browser tab goes there; a provider fetch drops it).
+ */
+export function htmlTextWithCut(
+  html: string,
+  base?: string,
+  fragments = false,
+): { title: string; text: string; cut: boolean } {
   const work = { used: 0 };
   const regions = containers(html, work);
   const chosen =
     regions.find((region) => region.name === 'main' || region.role) ??
     regions.find((region) => region.name === 'article');
-  const content = scan(html, work, chosen, base);
+  const content = scan(html, work, chosen, base, fragments);
   return { title: documentTitle(html) || content.title, text: content.text, cut: work.used > MAX_HTML_WORK };
 }
 

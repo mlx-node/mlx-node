@@ -393,17 +393,16 @@ function capRead(text: string): string {
 
 /**
  * The page as Markdown, cleaned and cut like a `web_fetch` page: its part from `offset`, or the paragraphs with `find`.
- * A text cut before the end of the page (MAIN cut the HTML or text it came from, the converter stopped at its work cap,
- * or it passed `PAGE_MAX_CHARS`) ends before the word the cut may have split, and its last part says the rest was not
- * read.
+ * Its links are the addresses the tab goes to: resolved against the document's base, fragment kept. A text cut before
+ * the end of the page (MAIN cut the HTML or text it came from, the converter stopped at its work cap, or it passed
+ * `PAGE_MAX_CHARS`) ends before the word the cut may have split, and its last part says the rest was not read.
  */
 export function readPart(
   read: AgentTabRead,
-  url: string,
   offset: number,
   find: string | null,
 ): { part: BrowserTextPart; body: string } {
-  const converted = htmlTextWithCut(read.html, url);
+  const converted = htmlTextWithCut(read.html, read.base, true);
   let markdown = converted.text;
   let cut = read.htmlCut || converted.cut;
   if (markdown.trim().length < READ_FALLBACK_CHARS) {
@@ -443,7 +442,7 @@ export function readPart(
 
 /** BROWSER_TEXT: the read part the model reads. */
 export function readText(facts: PageFacts, read: AgentTabRead, offset: number, find: string | null): string {
-  const { part, body } = readPart(read, facts.url, offset, find);
+  const { part, body } = readPart(read, offset, find);
   return formatReadText({ url: facts.url, title: facts.title, part, body });
 }
 

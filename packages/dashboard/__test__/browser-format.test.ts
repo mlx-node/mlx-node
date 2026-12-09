@@ -7,7 +7,7 @@
 
 import { describe, expect, it } from 'vite-plus/test';
 
-import { scanAddresses } from '../src/chat/agent/address-ledger.js';
+import { AddressLedger, scanAddresses } from '../src/chat/agent/address-ledger.js';
 import type { BrowserJob } from '../src/chat/browser-host/broker.js';
 import {
   didFor,
@@ -429,7 +429,7 @@ describe('browser format: changed', () => {
 
 /** A read MAIN cut nowhere. */
 function uncut(html: string, text: string) {
-  return { html, text, htmlCut: false, textCut: false };
+  return { html, text, base: 'https://example.com/', htmlCut: false, textCut: false };
 }
 
 describe('browser format: read', () => {
@@ -439,18 +439,18 @@ describe('browser format: read', () => {
   ).join('')}<p><a href="https://example.com/next">Next page</a></p></main></body></html>`;
 
   it('cuts the Markdown at 12,000 characters and 16,000 bytes and pages by offset', () => {
-    const first = readPart(uncut(html, ''), 'https://example.com/', 0, null);
+    const first = readPart(uncut(html, ''), 0, null);
     expect(first.part.kind).toBe('chars');
     expect(first.body.length).toBeLessThanOrEqual(READ_MAX_CHARS);
     expect(bytes(first.body)).toBeLessThanOrEqual(READ_MAX_BYTES);
     expect(first.body.startsWith('# Guide')).toBe(true);
     if (first.part.kind !== 'chars') throw new Error('chars');
-    const second = readPart(uncut(html, ''), 'https://example.com/', first.part.end, null);
+    const second = readPart(uncut(html, ''), first.part.end, null);
     expect(second.part).toMatchObject({ kind: 'chars', start: first.part.end });
   });
 
   it('keeps only the paragraphs with every word when find is given', () => {
-    const found = readPart(uncut(html, ''), 'https://example.com/', 0, 'PEARS paragraph 13');
+    const found = readPart(uncut(html, ''), 0, 'PEARS paragraph 13');
     expect(found.part).toEqual({ kind: 'find', words: 'PEARS paragraph 13', paragraphs: 9, shown: 9 });
     expect(found.body.split('\n\n')[0]).toContain('Paragraph 13 about pears');
   });
@@ -473,7 +473,7 @@ describe('browser format: read', () => {
       '',
     );
     const whole = `${'x'.repeat(29_998)} `;
-    expect(readPart(read, 'https://shop.example/', 24_000, null)).toEqual({
+    expect(readPart(read, 24_000, null)).toEqual({
       part: { kind: 'chars', start: 24_000, end: whole.length, total: whole.length, cut: true },
       body: whole.slice(24_000),
     });
@@ -484,25 +484,36 @@ describe('browser format: read', () => {
     expect(ledgerAdds(text).flatMap((add) => ('text' in add ? scanAddresses(add.text) : []))).toEqual([]);
   });
 
+  it('R9 H-1: a read learns each link as the browser goes to it: against the document base, fragment kept', () => {
+    const page = `<html><head><base href="/preview/"></head><body><main><p>${'Setup notes. '.repeat(20)}</p><p><a href="intro#/setup">Intro</a> and <a href="https://example.com/manual/faq#q2">FAQ</a></p></main></body></html>`;
+    const read = { ...uncut(page, ''), base: 'https://example.com/preview/' };
+    const text = readText(facts({ url: 'https://example.com/manual/index.html' }), read, 0, null);
+    const ledger = new AddressLedger();
+    for (const add of ledgerAdds(text)) if ('text' in add) ledger.addPageText(add.text);
+    expect(ledger.members()).toEqual(['https://example.com/preview/intro', 'https://example.com/manual/faq']);
+    expect(ledger.allowsBrowserOpen('https://example.com/preview/intro#/setup')).toBe(true);
+    expect(ledger.allowsBrowserOpen('https://example.com/manual/faq#q2')).toBe(true);
+  });
+
   it('uses the page text when the Markdown is short (a canvas app)', () => {
     const inner = 'x'.repeat(READ_FALLBACK_CHARS + 10);
-    expect(readPart(uncut('<body><canvas></canvas></body>', inner), 'https://e.com/', 0, null).body).toBe(inner);
+    expect(readPart(uncut('<body><canvas></canvas></body>', inner), 0, null).body).toBe(inner);
   });
 
   it('C-1: a text MAIN cut ends before the word the cut split and says the rest was not read; an uncut one says end of page', () => {
     const canvas = '<body><canvas></canvas></body>';
     const inner = `${'word '.repeat(50)}see https://shop.example/a\n\nBest deal: https://example.com`;
-    const cut = readPart({ html: canvas, text: inner, htmlCut: false, textCut: true }, 'https://e.com/', 0, null);
+    const cut = readPart({ ...uncut(canvas, inner), textCut: true }, 0, null);
     expect(cut.body).toBe(inner.slice(0, -'https://example.com'.length));
     expect(cut.part).toEqual({ kind: 'chars', start: 0, end: cut.body.length, total: cut.body.length, cut: true });
-    const text = readText(facts(), { html: canvas, text: inner, htmlCut: false, textCut: true }, 0, null);
+    const text = readText(facts(), { ...uncut(canvas, inner), textCut: true }, 0, null);
     expect(text.split('\n')[3]).toBe(
       `part: characters 0-${String(cut.body.length)} of ${String(cut.body.length)}; rest of page not read`,
     );
     const learned = ledgerAdds(text).flatMap((add) => ('text' in add ? scanAddresses(add.text) : []));
     expect(learned).toEqual(['https://shop.example/a']);
     // The HTML MAIN cut gave too little Markdown: the whole text is read, and its last word stands.
-    const whole = readPart({ html: canvas, text: inner, htmlCut: true, textCut: false }, 'https://e.com/', 0, null);
+    const whole = readPart({ ...uncut(canvas, inner), htmlCut: true }, 0, null);
     expect(whole).toEqual({
       part: { kind: 'chars', start: 0, end: inner.length, total: inner.length, cut: false },
       body: inner,
@@ -528,7 +539,7 @@ describe('browser reply reader', () => {
     ).not.toBeNull();
     const shot = { ...ok, walk: null, image: { data: 'AAAA', width: 10, height: 5 } };
     expect(readAgentTabReply(shot)).toEqual(shot);
-    const read = { ...ok, walk: null, read: { html: '<p>a</p>', text: 'a', htmlCut: true, textCut: false } };
+    const read = { ...ok, walk: null, read: { ...uncut('<p>a</p>', 'a'), htmlCut: true } };
     expect(readAgentTabReply(read)).toEqual(read);
     // Exactly 1 MiB of JPEG.
     const full = { ...ok, walk: null, image: { data: `${'A'.repeat(1_398_100)}AA==`, width: 1, height: 1 } };
@@ -543,10 +554,12 @@ describe('browser reply reader', () => {
       { ...ok, walk: { ...ok.walk!, items: [{ ...c(1, 'x'), ref: -1 }] } },
       { ...ok, walk: { ...ok.walk!, items: [{ t: 'h', level: 7, text: 'x', pos: 'v', sec: 0 }] } },
       { ...ok, walk: { ...ok.walk!, items: Array.from({ length: 3001 }, (_, i) => c(i, 'x')) } },
-      { ...ok, read: { html: 'x'.repeat(2_000_001), text: '', htmlCut: true, textCut: false } },
+      { ...ok, read: { ...uncut('x'.repeat(2_000_001), ''), htmlCut: true } },
       { ...ok, read: { html: '', text: '' } },
-      { ...ok, read: { html: '', text: '', htmlCut: 1, textCut: false } },
-      { ...ok, read: { html: '', text: '', htmlCut: false, textCut: null } },
+      { ...ok, read: { ...uncut('', ''), htmlCut: 1 } },
+      { ...ok, read: { ...uncut('', ''), textCut: null } },
+      { ...ok, read: { ...uncut('', ''), base: null } },
+      { ...ok, read: { html: '', text: '', htmlCut: false, textCut: false } },
       { ...ok, image: { data: 'not base64!', width: 1, height: 1 } },
       { ...ok, image: { data: 'A'.repeat(1_398_104), width: 1, height: 1 } },
       { ...ok, image: { data: `${'A'.repeat(1_398_100)}AAA=`, width: 1, height: 1 } },

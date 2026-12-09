@@ -1230,6 +1230,7 @@ describe('browser links in the address ledger', () => {
                 read: {
                   html: `<main><p>${'Your orders this year. '.repeat(20)}</p><p><a href="${ORDER}">Order 42</a></p></main>`,
                   text: '',
+                  base: facts.url,
                   htmlCut: false,
                   textCut: false,
                 },
@@ -1345,6 +1346,7 @@ describe('browser links in the address ledger', () => {
           read: {
             html: `<main><p>${'Your orders this year. '.repeat(20)}</p><p><a href="${ORDER}">Order 42</a></p></main>`,
             text: '',
+            base: page.url,
             htmlCut: false,
             textCut: false,
           },
@@ -1446,7 +1448,7 @@ describe('browser read cuts in the address ledger', () => {
           ok: true,
           page: facts,
           walk: null,
-          read: { html: '', text, htmlCut: false, textCut: false },
+          read: { html: '', text, base: facts.url, htmlCut: false, textCut: false },
           image: null,
         }),
       abort: () => {},
@@ -1532,7 +1534,7 @@ describe('a read MAIN cut in the address ledger', () => {
           ok: true,
           page: facts,
           walk: null,
-          read: { html, text: '', htmlCut: true, textCut: false },
+          read: { html, text: '', base: facts.url, htmlCut: true, textCut: false },
           image: null,
         }),
       abort: () => {},
@@ -1620,7 +1622,7 @@ describe('a read MAIN cut in the address ledger', () => {
           ok: true,
           page: facts,
           walk: null,
-          read: { html, text: '', htmlCut: false, textCut: false },
+          read: { html, text: '', base: facts.url, htmlCut: false, textCut: false },
           image: null,
         }),
       abort: () => {},
@@ -1671,6 +1673,85 @@ describe('a read MAIN cut in the address ledger', () => {
       const reloaded = 'reloaded-converter-cut';
       await fake.host.startTurn(reloaded, 'go on', { modelId: MODEL, entries }).done;
       expect(fake.host.ledger(reloaded)!.members().sort()).toEqual(live.members().sort());
+    } finally {
+      await service.close();
+      await fake.close();
+    }
+  });
+});
+
+describe('a read with a base element in the address ledger', () => {
+  it('R9 H-1: a read learns its link where the tab goes, against the document base with its fragment, live and on reload', async () => {
+    const GOES = 'https://shop.example/preview/intro#/setup';
+    const html = `<html><head><base href="/preview/"></head><body><main><p>${'Setup notes. '.repeat(20)}</p><p><a href="intro#/setup">Intro</a></p></main></body></html>`;
+    const facts = {
+      url: 'https://shop.example/manual/index.html',
+      title: 'Manual',
+      loading: false,
+      newDocument: true,
+      urlChanged: true,
+      titleChanged: true,
+      target: null,
+      picked: null,
+      pressed: null,
+      stayed: false,
+      events: [],
+    };
+    const main: BrowserControl = {
+      call: () =>
+        answered({
+          ok: true,
+          page: facts,
+          walk: null,
+          read: { html, text: '', base: 'https://shop.example/preview/', htmlCut: false, textCut: false },
+          image: null,
+        }),
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const { source, log } = fakeBrowser();
+    const fake = await browserFake({ browser: source, scenario: () => chatScenario([{ match: '', steps: END }]) });
+    const service = new BrowserService({ dir: '/nowhere', control: main });
+    service.attach({
+      session: () => null,
+      allowsOpen: () => true,
+      ledgerAdd: (key, add) => fake.host.browserLedgerAdd(key, add),
+      holdCap: () => {},
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL });
+      const result = await service.run(
+        {
+          key: log.issued[0]!,
+          mode: 'chat',
+          conv: sessionId,
+          owner: 't1',
+          origin: null,
+          tab: null,
+          gen: 0,
+          call: { tool: 'browser_read', offset: 0, find: null },
+        },
+        new AbortController().signal,
+      );
+      const live = fake.host.ledger(sessionId)!;
+      expect(live.allowsBrowserOpen(GOES)).toBe(true);
+      expect(live.has('https://shop.example/manual/intro')).toBe(false);
+      const entries: TranscriptEntry[] = [
+        {
+          kind: 'tool',
+          ts: 2,
+          id: 'c0',
+          name: 'mlx_browser__browser_read',
+          title: 'browser_read',
+          status: 'completed',
+          output: result.text,
+        },
+      ];
+      const reloaded = 'reloaded-base';
+      await fake.host.startTurn(reloaded, 'go on', { modelId: MODEL, entries }).done;
+      const replayed = fake.host.ledger(reloaded)!;
+      expect(replayed.members().sort()).toEqual(live.members().sort());
+      expect(replayed.allowsBrowserOpen(GOES)).toBe(true);
     } finally {
       await service.close();
       await fake.close();

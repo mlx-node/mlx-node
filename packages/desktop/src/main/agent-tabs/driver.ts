@@ -203,17 +203,18 @@ function factsChars(page: PageFacts): number {
 }
 
 /**
- * A read cut to the reply's room beside its facts: a URL can take up to 2 MiB of it. The text goes whole first, since
+ * A read cut to the reply's room beside its facts and base: each URL can take up to 2 MiB of it. The text goes whole first, since
  * it is what the Control Panel falls back to when the HTML gives little; the HTML gets the rest. A string cut here or
  * at the page agent's cap is flagged, so the Control Panel does not read its end as the end of the page.
  */
 function fitRead(read: PageRead, page: PageFacts): AgentTabRead {
-  const room = Math.max(0, REPLY_MAX_CHARS - factsChars(page));
+  const room = Math.max(0, REPLY_MAX_CHARS - factsChars(page) - read.base.length);
   const text = read.text.slice(0, room);
   const html = read.html.slice(0, room - text.length);
   return {
     html,
     text,
+    base: read.base,
     htmlCut: read.htmlCut || html.length < read.html.length,
     textCut: read.textCut || text.length < read.text.length,
   };

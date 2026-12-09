@@ -157,10 +157,15 @@ export type AgentTabErrorCode =
   | 'sent-taken-over'
   | 'sent-stopped';
 
-/** A read's HTML and text; a `…Cut` flag says MAIN cut that string at its cap or to fit the reply. */
+/**
+ * A read's HTML and text; a `…Cut` flag says MAIN cut that string at its cap or to fit the reply. `base`: the
+ * document's base URL (`document.baseURI`) as the read saw it, which a `<base>` element can move off the page address:
+ * the links of `html` go where they resolve against it.
+ */
 export interface AgentTabRead {
   html: string;
   text: string;
+  base: string;
   htmlCut: boolean;
   textCut: boolean;
 }
