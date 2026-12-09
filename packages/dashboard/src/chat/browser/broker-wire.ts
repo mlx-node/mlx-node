@@ -4,8 +4,9 @@
  * the moment it arrives (`reserve`: the session's key, a booking id, the tool call id the agent's permission request
  * named, and one canonical call, `args.ts`); in its turn it runs by that booking id (`run`), and the reply line is the
  * tool's result text and, for a screenshot, one JPEG; a booked call the agent cancelled before its turn, or whose run
- * got no reply line, is dropped by its booking id (`drop`). The only import is a type, which the build removes: both
- * sides use this file.
+ * got no reply line, is dropped by its booking id (`drop`); a call the agent cancelled before its booking was sent
+ * books nothing: it spends its grant by its tool call id (`retire`). The only import is a type, which the build
+ * removes: both sides use this file.
  */
 
 import type { BrowserCall } from './args.js';
@@ -59,6 +60,16 @@ export interface BrokerDrop {
   drop: string;
 }
 
+/**
+ * Sent in place of the booking of a call the agent cancelled before it was booked: the host spends the grant minted
+ * under `retire` (a tool call id) and books nothing, so no Stop counts the call. It answers nothing.
+ */
+export interface BrokerRetire {
+  v: 1;
+  key: string;
+  retire: string;
+}
+
 export interface BrokerImage {
   mimeType: 'image/jpeg';
   /** Base64. */
@@ -108,6 +119,12 @@ export function askLine(key: string, id: string): string {
 export function dropLine(key: string, id: string): string {
   const drop: BrokerDrop = { v: 1, key, drop: id };
   return `${JSON.stringify(drop)}\n`;
+}
+
+/** The line a client writes for a call it cancelled before its booking was sent. */
+export function retireLine(key: string, toolCallId: string): string {
+  const retire: BrokerRetire = { v: 1, key, retire: toolCallId };
+  return `${JSON.stringify(retire)}\n`;
 }
 
 /** The reply line the host writes. */

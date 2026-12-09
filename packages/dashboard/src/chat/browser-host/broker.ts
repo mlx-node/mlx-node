@@ -7,7 +7,8 @@
  * takes the grant minted under it only when the grant's tool and signature are the frame's call, so it names the
  * owner (turn, wake or run) the call belongs to and carries the grant's stop generation; no other grant is ever
  * matched. A Stop after the allow therefore refuses the call at MAIN however late its booking comes. In its turn the
- * call runs by its booking only; a cancel drops exactly that booking. A call with no grant is refused: a saved allow
+ * call runs by its booking only; a cancel drops exactly that booking, and a cancel before the booking was sent books
+ * nothing and spends the grant (`retire`). A call with no grant is refused: a saved allow
  * rule (no ACP request reached the host) or a process that read the key from `ps eww` drives nothing.
  *
  * One endpoint per Control Panel run: a Unix domain socket `b-<random>.sock` in a 0700 folder of the app data, or, when
@@ -179,11 +180,13 @@ function exactKeys(value: Record<string, unknown>, keys: readonly string[]): boo
 export type BrokerLine =
   | { key: string; reserve: string; toolCallId: string; call: BrowserCall }
   | { key: string; run: string }
-  | { key: string; drop: string };
+  | { key: string; drop: string }
+  | { key: string; retire: string };
 
 /**
  * A request line as the host takes it, exactly: its key and a booking id, with a tool call id and one canonical call
- * to book (`reserve`), or to run (`run`) or drop (`drop`) that booking; null for anything else.
+ * to book (`reserve`), or to run (`run`) or drop (`drop`) that booking; or its key and the tool call id whose grant a
+ * cancelled call spends (`retire`); null for anything else.
  */
 export function parseAsk(line: string): BrokerLine | null {
   let parsed: unknown;
@@ -196,6 +199,8 @@ export function parseAsk(line: string): BrokerLine | null {
   if (ask === null || ask.v !== 1 || !isKeyText(ask.key)) return null;
   if (exactKeys(ask, ['v', 'key', 'run'])) return isBookingId(ask.run) ? { key: ask.key, run: ask.run } : null;
   if (exactKeys(ask, ['v', 'key', 'drop'])) return isBookingId(ask.drop) ? { key: ask.key, drop: ask.drop } : null;
+  if (exactKeys(ask, ['v', 'key', 'retire']))
+    return isToolCallId(ask.retire) ? { key: ask.key, retire: ask.retire } : null;
   if (!exactKeys(ask, ['v', 'key', 'reserve', 'toolCallId', 'request']) || !isBookingId(ask.reserve)) return null;
   if (!isToolCallId(ask.toolCallId)) return null;
   const request = plain(ask.request);
@@ -454,8 +459,8 @@ export class BrowserBroker {
   }
 
   /**
-   * The checks of one call in order: key, session, booking, stop, pause, steps, vision, ledger, queue. A booking or a
-   * drop answers nothing (null).
+   * The checks of one call in order: key, session, booking, stop, pause, steps, vision, ledger, queue. A booking, a
+   * drop or a retire answers nothing (null).
    */
   private async answer(line: string, gone: AbortSignal): Promise<BrokerReply | null> {
     const ask = parseAsk(line);
@@ -470,6 +475,10 @@ export class BrowserBroker {
     }
     if ('drop' in ask) {
       session.booked.delete(ask.drop);
+      return null;
+    }
+    if ('retire' in ask) {
+      session.grants.delete(ask.retire);
       return null;
     }
     const facts = this.facts(ask.key);

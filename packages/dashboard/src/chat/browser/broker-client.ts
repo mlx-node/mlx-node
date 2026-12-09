@@ -16,6 +16,7 @@ import {
   readReplyLine,
   REPLY_MAX_BYTES,
   reserveLine,
+  retireLine,
   type BrokerReply,
 } from './broker-wire.js';
 import { formatErrorText } from './result-text.js';
@@ -65,6 +66,11 @@ export function reserveCall(target: BrokerTarget, id: string, toolCallId: string
 /** Drops the booking `id`, so the grant bound to it covers nothing; a booking that is gone stays gone. */
 export function dropCall(target: BrokerTarget, id: string): Promise<void> {
   return tell(target, dropLine(target.key, id));
+}
+
+/** Spends the grant the request `toolCallId` minted, booking nothing: the agent cancelled the call before it booked. */
+export function retireCall(target: BrokerTarget, toolCallId: string): Promise<void> {
+  return tell(target, retireLine(target.key, toolCallId));
 }
 
 /** One call at once: booked under the request `toolCallId`, then run. */

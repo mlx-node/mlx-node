@@ -6,7 +6,15 @@
  */
 
 import { readBrowserArgs, type BrowserCall } from './args.js';
-import { dropCall, lostReply, newBookingId, reserveCall, runCall, type BrokerTarget } from './broker-client.js';
+import {
+  dropCall,
+  lostReply,
+  newBookingId,
+  reserveCall,
+  retireCall,
+  runCall,
+  type BrokerTarget,
+} from './broker-client.js';
 import { isKeyText, isToolCallId, type BrokerReply } from './broker-wire.js';
 import { AGENT_UPDATE_REASON, formatErrorText } from './result-text.js';
 
@@ -199,12 +207,15 @@ export interface BrowserDeps {
   run: (target: BrokerTarget, id: string, signal: AbortSignal) => Promise<BrokerReply>;
   /** Drops the booking `id` at the host. */
   drop: (target: BrokerTarget, id: string) => Promise<void>;
+  /** Spends the grant of `toolCallId` at the host, booking nothing. */
+  retire: (target: BrokerTarget, toolCallId: string) => Promise<void>;
 }
 
 export const PRODUCTION_DEPS: BrowserDeps = {
   reserve: (target, id, toolCallId, call) => reserveCall(target, id, toolCallId, call),
   run: (target, id, signal) => runCall(target, id, signal),
   drop: (target, id) => dropCall(target, id),
+  retire: (target, toolCallId) => retireCall(target, toolCallId),
 };
 
 function errorReply(code: 'bad-request' | 'off', reason: string | null = null): BrokerReply {
@@ -233,18 +244,25 @@ export class BrowserTools {
    * A `tools/call` frame arrived: the call is booked with the host now, before it waits its turn, under the tool call
    * id of the permission request that allowed it. A frame that names none comes from an agent older than the app: it
    * is refused, there is no other way to bind it. A screenshot is booked even when it is not listed: the host checks
-   * the model.
+   * the model. A call the agent cancelled before its booking was sent (an earlier one is slow) books nothing: it only
+   * spends its grant, so no Stop meanwhile counts it.
    */
   reserve(name: string, args: unknown, toolCallId: string | null): BrowserBooking {
     const call = readBrowserArgs(name, args);
     if (call === null || name !== call.tool) return { reply: errorReply('bad-request') };
     if (this.config.endpoint === '' || this.config.key === '') return { reply: errorReply('off') };
     if (!isToolCallId(toolCallId)) return { reply: errorReply('off', AGENT_UPDATE_REASON) };
-    const id = newBookingId();
     const target = this.target();
-    const booked = this.booking.then(() => this.deps.reserve(target, id, toolCallId, call)).catch(() => {});
-    this.booking = booked;
-    return { id, booked };
+    const booking: { id: string; booked: Promise<void>; dropped?: true } = { id: newBookingId(), booked: this.booking };
+    booking.booked = this.booking
+      .then(() =>
+        booking.dropped === true
+          ? this.deps.retire(target, toolCallId)
+          : this.deps.reserve(target, booking.id, toolCallId, call),
+      )
+      .catch(() => {});
+    this.booking = booking.booked;
+    return booking;
   }
 
   /**

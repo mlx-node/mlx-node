@@ -35,6 +35,7 @@ import {
   dropLine,
   REQUEST_MAX_BYTES,
   reserveLine,
+  retireLine,
   TOOL_CALL_ID_MAX_CHARS,
   type BrokerReply,
 } from '../src/chat/browser/broker-wire.js';
@@ -348,6 +349,20 @@ describe('browser broker: keys and grants', () => {
     expect(code(await raw(s.endpoint, askLine(s.key, three)).then(readReply))).toBe('consent-needed');
     expect(code(await raw(s.endpoint, askLine(s.key, two)).then(readReply))).toBe('page');
     expect(s.control.ops().map((r) => r.owner)).toEqual(['t2']);
+  });
+
+  it('R14 H-1: a retire spends the grant of its tool call id and books nothing, so a Stop counts no one', async () => {
+    const s = await setup('work');
+    const target = { endpoint: s.endpoint, key: s.key };
+    const id = '4'.repeat(32);
+    const callId = s.allow(SNAP, 'run:r1');
+    expect(parseAsk(retireLine(s.key, callId))).toEqual({ key: s.key, retire: callId });
+    expect(await raw(s.endpoint, retireLine(s.key, callId))).toBe('');
+    s.control.emit({ conv: 'c1', kind: 'stop', gen: 1, owners: [] });
+    expect(s.told).toEqual([]);
+    await reserveCall(target, id, callId, SNAP);
+    expect(code(await raw(s.endpoint, askLine(s.key, id)).then(readReply))).toBe('consent-needed');
+    expect(s.control.ops()).toEqual([]);
   });
 
   it('keeps a grant with no timer, drops the oldest past 64, binds by tool call id and the exact call, carries origin and owner', async () => {
