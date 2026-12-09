@@ -2644,3 +2644,97 @@ describe('R9 C-1: a click or type card is good only on the agent tab its ref cam
     }
   });
 });
+
+describe('a screenshot result as the agent keeps it', () => {
+  it('R10 H-2: a reload learns the address of a screenshot kept by use_tool or a direct call, as the live call did', async () => {
+    const page = {
+      url: 'https://shop.example/cart?step=2',
+      title: 'Cart',
+      loading: false,
+      newDocument: false,
+      urlChanged: false,
+      titleChanged: false,
+      target: null,
+      picked: null,
+      pressed: null,
+      stayed: false,
+      events: [],
+    };
+    const jpeg = Buffer.alloc(30_000, 0x46).toString('base64');
+    const main: BrowserControl = {
+      call: () => answered({ ok: true, page, walk: null, read: null, image: { data: jpeg, width: 1280, height: 800 } }),
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const { source, log } = fakeBrowser();
+    const fake = await browserFake({ browser: source, scenario: () => chatScenario([{ match: '', steps: END }]) });
+    const service = new BrowserService({ dir: '/nowhere', control: main });
+    service.attach({
+      session: () => null,
+      allowsOpen: () => true,
+      ledgerAdd: (key, add) => fake.host.browserLedgerAdd(key, add),
+      holdCap: () => {},
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL });
+      const shot = await service.run(
+        {
+          key: log.issued[0]!,
+          mode: 'chat',
+          conv: sessionId,
+          owner: 't1',
+          origin: null,
+          tab: null,
+          gen: 0,
+          call: { tool: 'browser_screenshot' },
+        },
+        new AbortController().signal,
+      );
+      expect(shot.image?.data).toBe(jpeg);
+      const live = fake.host.ledger(sessionId)!;
+      expect(live.members()).toEqual([page.url]);
+      const line = (n: number, update: Json): string =>
+        JSON.stringify({ timestamp: 1_700_000_000 + n, method: 'session/update', params: { sessionId, update } });
+      // `call_result.rs` joins the text and the image data URI with a newline; `use_tool` swaps the URI for a stand-in.
+      const kept = (name: string, text: string): TranscriptEntry[] =>
+        parseUpdates(
+          `${[
+            line(0, {
+              sessionUpdate: 'tool_call',
+              toolCallId: 'c1',
+              title: name,
+              status: 'pending',
+              rawInput: { tool_name: 'mlx_browser__browser_screenshot', tool_input: {} },
+              _meta: { 'x.ai/tool': { name } },
+            }),
+            line(1, {
+              sessionUpdate: 'tool_call_update',
+              toolCallId: 'c1',
+              status: 'completed',
+              rawOutput: {
+                type: 'MCP',
+                tool_name: 'browser_screenshot',
+                server_name: 'mlx_browser',
+                output: { OkayOutput: text },
+              },
+            }),
+          ].join('\n')}\n`,
+        ).transcript;
+      const shapes = {
+        use_tool: kept('use_tool', `${shot.text}\n[image content will be provided separately]`),
+        direct: kept('mlx_browser__browser_screenshot', `${shot.text}\ndata:image/jpeg;base64,${jpeg}`),
+      };
+      for (const [shape, entries] of Object.entries(shapes)) {
+        expect(entries).toMatchObject([{ kind: 'tool', output: shot.text }]);
+        const reloaded = `reloaded-shot-${shape}`;
+        await fake.host.startTurn(reloaded, 'go on', { modelId: MODEL, entries }).done;
+        expect(fake.host.ledger(reloaded)!.members()).toEqual(live.members());
+        fake.host.rebuildLedger(reloaded, entries);
+        expect(fake.host.ledger(reloaded)!.allowsBrowserOpen(page.url)).toBe(true);
+      }
+    } finally {
+      await service.close();
+      await fake.close();
+    }
+  });
+});
