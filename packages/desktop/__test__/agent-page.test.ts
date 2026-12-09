@@ -690,6 +690,40 @@ describe('page agent read', () => {
     );
   });
 
+  it('K-1: a skipped nav, footer or iframe laid out as a block keeps the texts on either side apart, as innerText does; one not shown or inline adds no break', () => {
+    const tail = (html: string): string | undefined =>
+      stepsText(page(`<p>${NOTES}</p>${html}`).agent.read().steps)
+        .split('\n\n')
+        .slice(1)
+        .join('|');
+    expect(tail('<div>https://docs.example.org/guide<nav><a href="/home">Home</a></nav>/setup</div>')).toBe(
+      'https://docs.example.org/guide|/setup',
+    );
+    expect(tail('<div>https://docs.example.org/guide<footer>Contact</footer>/setup</div>')).toBe(
+      'https://docs.example.org/guide|/setup',
+    );
+    expect(tail('<div>https://example.com/docs<iframe data-display="block"></iframe>Beta</div>')).toBe(
+      'https://example.com/docs|Beta',
+    );
+    const steps = stepsOf(page(`<p>${NOTES}</p><div>a<nav><a href="/home">Home</a></nav>b</div>`).agent.read());
+    expect(steps.slice(steps.indexOf('close:p'))).toEqual([
+      'close:p',
+      'open:div',
+      'text:a',
+      'open:div',
+      'close:div',
+      'text:b',
+      'close:div',
+    ]);
+    expect(tail('<pre>https://example.com/docs<nav>Menu</nav>Beta</pre>')).toBe('https://example.com/docs\nBeta');
+    expect(tail('<p>See https://example.com/<svg><text>icon</text></svg>docs now</p>')).toBe(
+      'See https://example.com/docs now',
+    );
+    expect(tail('<div>https://example.com/docs<nav data-gone>Menu</nav>Beta</div>')).toBe(
+      'https://example.com/docsBeta',
+    );
+  });
+
   it('reads the first main part, else the first article, else the body; a part with too little text gives the body', () => {
     const body = (part: string): string => `<p>Header ${NOTES}</p>${part}<p>Tail</p>`;
     const texts = (html: string): string[] =>
@@ -1585,6 +1619,38 @@ describe('page agent type', () => {
       return [name, reply.ok ? 'ok' : reply.error, p.seen, p.unchanged()];
     });
     expect(got).toEqual(cases.map(([name, , error]) => [name, error, ['focus'], true]));
+  });
+
+  it('M-1: a field or select outside an aria-modal dialog with no inert, opened before the type or in its focus handler, gets no text and no event; one inside it does', () => {
+    const DIALOG =
+      '<div role="dialog" aria-modal="true" aria-label="Confirm"><button>OK</button><input id="in" aria-label="Code"></div>';
+    const open = (p: ReturnType<typeof typed>): void => p.q('body').insertAdjacentHTML('beforeend', DIALOG);
+    const fields = [
+      '<input id="f" aria-label="Name">',
+      '<select id="f" aria-label="Size"><option>M</option><option>S</option></select>',
+      '<div id="f" contenteditable="true" aria-label="Body">x</div>',
+    ];
+    const before = fields.map((html) => {
+      const p = typed(html);
+      open(p);
+      const reply = p.agent.type(p.ref, 'S', 0, p.item);
+      return [html, reply.ok ? 'ok' : reply.error, p.seen, p.unchanged()];
+    });
+    expect(before).toEqual(fields.map((html) => [html, 'behind', [], true]));
+
+    const during = [fields[0]!, fields[2]!];
+    const late = during.map((html) => {
+      const p = typed(html);
+      p.field.addEventListener('focus', () => open(p));
+      const reply = p.agent.type(p.ref, 'Ada', 0, p.item);
+      return [html, reply.ok ? 'ok' : reply.error, p.seen, p.unchanged()];
+    });
+    expect(late).toEqual(during.map((html) => [html, 'behind', ['focus'], true]));
+
+    const p = page(`<input aria-label="Name">${DIALOG}`);
+    const code = controls(p.agent.walk(1).walk).find((c) => c.name === 'Code')!;
+    expect(p.agent.type(code.ref, '42', 0, { role: code.role, name: code.name })).toMatchObject({ ok: true });
+    expect((p.q('#in') as HTMLInputElement).value).toBe('42');
   });
 
   it('R13 P-2: a field CSS hid with visibility, before the type or in its focus handler, gets no text and no event', () => {

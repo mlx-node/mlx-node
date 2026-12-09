@@ -1523,7 +1523,8 @@ export function createDriver(deps: DriverDeps): Driver {
     if (!typed.ok) {
       hideHighlight();
       if (typed.error === 'gone') return failWithList('stale-ref', null, from, control);
-      if (typed.error === 'renamed') return failWithList('page-changed', null, from, control);
+      if (typed.error === 'renamed' || typed.error === 'behind')
+        return failWithList('page-changed', null, from, control);
       if (typed.error === 'covered') {
         control.next = Math.max(control.next, typed.next);
         return missed(typed, from, control);

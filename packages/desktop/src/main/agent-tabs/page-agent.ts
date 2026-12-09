@@ -99,7 +99,7 @@ export type PointResult =
 
 export type TypeResult =
   | { ok: true; picked: string | null; target: Target }
-  | { ok: false; error: 'gone' | 'renamed' }
+  | { ok: false; error: 'gone' | 'renamed' | 'behind' }
   | {
       ok: false;
       error: 'not-editable' | 'disabled' | 'hidden' | 'no-option' | 'several' | 'not-taken' | 'opaque';
@@ -151,6 +151,7 @@ export interface PageAgent {
   /**
    * `next`: as for {@link point}, since a refusal can name what covers the field with a new ref. `seen`: the role and
    * name the model was shown for the ref; `renamed`, with nothing focused or written, when the field has others now.
+   * `behind`, with nothing written, when the field is outside the dialog the list keeps to.
    */
   type(ref: number, text: string, next: number, seen: { role: string; name: string }): TypeResult;
   /**
@@ -1596,12 +1597,28 @@ export function pageAgent(
     return point !== null && point.error === 'covered' ? point : refusal('hidden', target);
   }
 
+  /**
+   * The element is outside the dialog the list keeps to ({@link findModal}): an aria-modal one makes nothing inert, and
+   * the user meets the dialog first.
+   */
+  function behindModal(el: Element): boolean {
+    const modal = findModal();
+    if (modal === null) return false;
+    let node: Element | null = el;
+    for (let depth = 0; node !== null && depth < 8; depth += 1) {
+      if (node.ownerDocument === document) return !within(modal, node);
+      node = node.ownerDocument.defaultView?.frameElement ?? null;
+    }
+    return true;
+  }
+
   /** Why the field cannot take text once its focus ran, or null: the focus must be on it. */
   function focused(el: Element, ref: number, target: Target): TypeResult | null {
     const why = unusable(el);
     if (why !== null) return refusal(why, target);
     const over = underModal(el, target);
     if (over !== null) return over;
+    if (behindModal(el)) return { ok: false, error: 'behind' };
     // Chromium leaves the focus where it was for an inert field, and the page's focus handlers can move it on.
     return focusOn(deepActive(el.ownerDocument), ref) ? null : refusal('hidden', target);
   }
@@ -1641,6 +1658,7 @@ export function pageAgent(
     if (why !== null) return refusal(why, target);
     const over = underModal(el, target);
     if (over !== null) return over;
+    if (behindModal(el)) return { ok: false, error: 'behind' };
     const tag = el.localName;
     const view = el.ownerDocument.defaultView ?? win;
     if (tag === 'select') {
@@ -2097,7 +2115,8 @@ export function pageAgent(
    * The page as steps for the Control Panel's Markdown, from the live flat tree as this world sees it: each text node
    * Chromium lays out (white space where its parent lays out), the start and end of each {@link READ_TAGS} element,
    * and each HTML `a` with an `href` as this world's `href` getter reads it, the address the tab goes to. An element of
-   * {@link READ_SKIP}, or one not shown, is left out with all inside it; so are closed shadow roots, frames, and what a
+   * {@link READ_SKIP} (an empty `div` when its box is block-level), or one not shown, is left out with all inside it;
+   * so are closed shadow roots, frames, and what a
    * `content-visibility: hidden` part (a closed details past its summary, `hidden=until-found`) skips. The steps are
    * those of the first main part (`main` or `role="main"`), else the first `article`, else the body; one with too
    * little text gives the body's.
@@ -2153,8 +2172,18 @@ export function pageAgent(
         return;
       }
       const tag = el.localName;
-      if (!open || READ_SKIP.has(tag) || !m.shown(el)) return;
+      if (!open || !m.shown(el)) return;
       const style = m.style(el);
+      // A table cell of CSS is read as a `td`: innerText puts a tab after it, not a line break.
+      const boxTag = style.display === 'table-cell' ? 'td' : 'div';
+      if (READ_SKIP.has(tag)) {
+        // Left out with what it holds, its block-level box still keeps the words on either side apart.
+        if (blockLevel(style.display)) {
+          if (pres > 0) preBreak = true;
+          else if (push({ t: 'open', tag: boxTag }, 0)) push({ t: 'close', tag: boxTag }, 0);
+        }
+        return;
+      }
       // With no box, its `content-visibility` does nothing: it lays out its children where its parent does.
       const boxless = style.display === 'contents';
       const lays = boxless || style.contentVisibility !== 'hidden';
@@ -2166,8 +2195,6 @@ export function pageAgent(
       }
       const readTag = READ_TAGS.has(tag) ? (tag as ReadTag) : null;
       const blockBox = !boxless && blockLevel(style.display);
-      // A table cell of CSS is read as a `td`: innerText puts a tab after it, not a line break.
-      const boxTag = style.display === 'table-cell' ? 'td' : 'div';
       const block = readTag ?? (blockBox && pres === 0 && el !== start ? boxTag : null);
       if (block !== null && !push({ t: 'open', tag: block }, 0)) return;
       if (pres > 0 && blockBox) preBreak = true;
