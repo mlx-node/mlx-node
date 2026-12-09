@@ -1915,6 +1915,86 @@ describe('a read with a base element in the address ledger', () => {
       await fake.close();
     }
   });
+
+  it('R13 H-2: a read learns a link whose href holds &nbsp; where the tab goes, not with a plain space, live and on reload', async () => {
+    const GOES = 'https://shop.example/docs/Q1%C2%A0report';
+    const REWRITTEN = 'https://shop.example/docs/Q1%20report';
+    const html = `<html><body><main><p>${'Quarter notes. '.repeat(20)}</p><p><a href="/docs/Q1&nbsp;report">Q1&nbsp;report</a></p></main></body></html>`;
+    const facts = {
+      url: 'https://shop.example/docs/',
+      title: 'Docs',
+      loading: false,
+      newDocument: true,
+      urlChanged: true,
+      titleChanged: true,
+      target: null,
+      picked: null,
+      pressed: null,
+      stayed: false,
+      events: [],
+    };
+    const main: BrowserControl = {
+      call: () =>
+        answered({
+          ok: true,
+          page: facts,
+          walk: null,
+          read: { html, text: '', base: 'https://shop.example/docs/', htmlCut: false, textCut: false },
+          image: null,
+        }),
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const { source, log } = fakeBrowser();
+    const fake = await browserFake({ browser: source, scenario: () => chatScenario([{ match: '', steps: END }]) });
+    const service = new BrowserService({ dir: '/nowhere', control: main });
+    service.attach({
+      session: () => null,
+      allowsOpen: () => true,
+      ledgerAdd: (key, add) => fake.host.browserLedgerAdd(key, add),
+      holdCap: () => {},
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL });
+      const result = await service.run(
+        {
+          key: log.issued[0]!,
+          mode: 'chat',
+          conv: sessionId,
+          owner: 't1',
+          origin: null,
+          tab: null,
+          gen: 0,
+          call: { tool: 'browser_read', offset: 0, find: null },
+        },
+        new AbortController().signal,
+      );
+      expect(result.text).toContain(`[Q1 report](${GOES})`);
+      const live = fake.host.ledger(sessionId)!;
+      expect(live.allowsBrowserOpen(GOES)).toBe(true);
+      expect(live.allowsBrowserOpen(REWRITTEN)).toBe(false);
+      const entries: TranscriptEntry[] = [
+        {
+          kind: 'tool',
+          ts: 2,
+          id: 'c0',
+          name: 'mlx_browser__browser_read',
+          title: 'browser_read',
+          status: 'completed',
+          output: result.text,
+        },
+      ];
+      const reloaded = 'reloaded-nbsp';
+      await fake.host.startTurn(reloaded, 'go on', { modelId: MODEL, entries }).done;
+      const replayed = fake.host.ledger(reloaded)!;
+      expect(replayed.members().sort()).toEqual(live.members().sort());
+      expect(replayed.allowsBrowserOpen(GOES)).toBe(true);
+      expect(replayed.allowsBrowserOpen(REWRITTEN)).toBe(false);
+    } finally {
+      await service.close();
+      await fake.close();
+    }
+  });
 });
 
 describe('grant after Stop', () => {

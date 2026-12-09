@@ -550,6 +550,20 @@ describe('browser format: read', () => {
     expect(ledger.allowsBrowserOpen('https://example.com/manual/faq#q2')).toBe(true);
   });
 
+  it('R13 H-2: a read learns a link whose href holds &nbsp; where the tab goes (U+00A0), never with a plain space; web_fetch is unchanged', () => {
+    const GOES = 'https://example.com/docs/Q1%C2%A0report';
+    const REWRITTEN = 'https://example.com/docs/Q1%20report';
+    const anchor = '<a href="/docs/Q1&nbsp;report">Q1&nbsp;report</a>';
+    const page = `<html><body><main><p>${'Quarter notes. '.repeat(20)}</p><p>${anchor}</p></main></body></html>`;
+    const text = readText(facts(), uncut(page, ''), 0, null);
+    expect(text).toContain(`[Q1 report](${GOES})`);
+    const ledger = new AddressLedger();
+    for (const add of ledgerAdds(text)) if ('text' in add) ledger.addBrowserText(add.text);
+    expect(ledger.allowsBrowserOpen(GOES)).toBe(true);
+    expect(ledger.allowsBrowserOpen(REWRITTEN)).toBe(false);
+    expect(htmlText(`<main><p>${anchor}</p></main>`, 'https://example.com/').text).toBe(`[Q1 report](${REWRITTEN})`);
+  });
+
   it('R11 H-2: a read writes a link with ( or ) in angle brackets and one with a back-tick as text only; web_fetch keeps its links', () => {
     const hrefs = [
       'https://docs.example/export?name=Q4).csv',

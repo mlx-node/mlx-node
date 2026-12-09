@@ -264,11 +264,40 @@ const BREAK = new Set([
 ]);
 const HEADING = new Set(['h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
 
-function linkAddress(href: string, base?: string, fragments = false): string | null {
+/**
+ * An attribute value of a browser read as the page holds it: each character reference decoded to its exact code point
+ * (`&nbsp;` is U+00A0, not the space prose gets); null when one is not in the table, has no `;`, or is a number the
+ * HTML parser maps to another code point (past U+10FFFF, 0x80-0x9F). MAIN's `outerHTML` writes every `&` of a value as
+ * `&amp;`, so a page's own value never holds such a `&`.
+ */
+function exactAttributeValue(raw: string): string | null {
+  let out = '';
+  let copied = 0;
+  for (let amp = raw.indexOf('&'); amp !== -1; amp = raw.indexOf('&', copied)) {
+    const semi = raw.indexOf(';', amp + 1);
+    if (semi === -1) return null;
+    const name = raw.slice(amp + 1, semi);
+    let decoded: string | null = null;
+    if (name[0] === '#') {
+      const point = entityCodePoint(name.slice(1));
+      if (point !== null && (point < 0x80 || point > 0x9f)) decoded = String.fromCodePoint(point);
+    } else if (name === 'nbsp') decoded = ' ';
+    else if (Object.hasOwn(ENTITIES, name)) decoded = ENTITIES[name]!;
+    if (decoded === null) return null;
+    out += raw.slice(copied, amp) + decoded;
+    copied = semi + 1;
+  }
+  return out + raw.slice(copied);
+}
+
+/** `browser`: decoded exactly ({@link exactAttributeValue}) and with its fragment, as the tab goes to it. */
+function linkAddress(href: string, base?: string, browser = false): string | null {
   if (base === undefined) return null;
+  const value = browser ? exactAttributeValue(href) : decodeHtmlEntities(href);
+  if (value === null) return null;
   try {
-    const url = new URL(decodeHtmlEntities(href), base);
-    if (!fragments) url.hash = '';
+    const url = new URL(value, base);
+    if (!browser) url.hash = '';
     const address = url.href;
     return fetchAllowed(address) ? address : null;
   } catch {
