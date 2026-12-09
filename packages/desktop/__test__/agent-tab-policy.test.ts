@@ -4893,3 +4893,60 @@ describe('R12 P-2: a type revalidates its field right before it writes', () => {
     expect(seen).toEqual([]);
   });
 });
+
+describe('R12 P-3: every reply says the page crashed before the input, also one whose last check answered', () => {
+  const isHitCheck = (method: string): boolean => method === 'Runtime.callFunctionOn';
+
+  it('R12 P-3: a click whose last hit check answers after a crash and the reload says the page crashed, with no press', async () => {
+    vi.useFakeTimers();
+    const { cdp, hold, sent } = heldCdp();
+    const release = hold(isHitCheck);
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(CLICK, fakeControl({ next: 9 }));
+    for (let i = 0; i < 100 && !sent.some((s) => isHitCheck(s.method)); i += 1) {
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    expect(sent.some((s) => isHitCheck(s.method))).toBe(true);
+    driver.crashed();
+    driver.navigationStarted();
+    driver.committed();
+    driver.loadStopped();
+    release();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(sent.some((s) => s.method === 'Input.dispatchMouseEvent' && s.params.type === 'mousePressed')).toBe(false);
+    expect(await pending).toEqual({
+      ok: false,
+      code: 'load-failed',
+      reason: 'the page crashed',
+      page: null,
+      walk: null,
+    });
+  });
+
+  it('R12 P-3: a snapshot whose walk answers on the reloaded page after a crash says the page crashed', async () => {
+    vi.useFakeTimers();
+    const { cdp, hold, sent } = heldCdp();
+    const isWalk = (method: string, params: Record<string, unknown>): boolean =>
+      method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.walk(');
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    await driver.run(snapshot, fakeControl());
+    const release = hold(isWalk);
+    const pending = driver.run(snapshot, fakeControl({ next: 9 }));
+    for (let i = 0; i < 100 && sent.filter((s) => isWalk(s.method, s.params)).length < 2; i += 1) {
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    driver.crashed();
+    driver.navigationStarted();
+    driver.committed();
+    driver.loadStopped();
+    release();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await pending).toEqual({
+      ok: false,
+      code: 'load-failed',
+      reason: 'the page crashed',
+      page: null,
+      walk: null,
+    });
+  });
+});

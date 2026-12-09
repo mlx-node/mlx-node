@@ -1365,15 +1365,16 @@ export function createDriver(deps: DriverDeps): Driver {
         reply = await runOp(op, control);
       } catch (error) {
         // An input answered with an error, not an ack, may have gone through as one answered with nothing; so may one
-        // the page crashed after. A crash before it stays the answer when the user reloaded the page since.
-        if (!inputSent && crashes !== crashesAtStart) reply = fail('load-failed', 'the page crashed', null);
-        else reply = fail(error instanceof CdpTimeout || inputSent ? 'timeout' : 'failed', null, null);
+        // the page crashed after.
+        reply = fail(error instanceof CdpTimeout || inputSent ? 'timeout' : 'failed', null, null);
       }
       // Also the ways out that never ask the gate: blocked, load-failed, timeout, hidden.
       const end = overtaken(from, control);
       if (end !== null) return fitReply(end);
-      // A reload of the crashed page can let the rest of the op go through on the new document.
+      // A reload of the crashed page can let the rest of the op go through on the new document, and its checks answer
+      // as if the page had only changed: the crash stays the answer, whatever the op's last reply said.
       if (crashedAfterInput()) return fail('timeout', SENT_CRASH_REASON, null);
+      if (!inputSent && crashes !== crashesAtStart) return fail('load-failed', 'the page crashed', null);
       if (reply.ok || reply.code !== 'timeout') return fitReply(reply);
       return fitReply({ ...reply, reason: sentReason() });
     },
