@@ -28,10 +28,12 @@ import type {
   AgentTabRequest,
   BrowserControl,
 } from '../src/chat/browser/main-wire.js';
-import { SERVER_INSTRUCTIONS } from '../src/chat/browser/mcp.js';
+import { answerFrame, CallQueue, SERVER_INSTRUCTIONS } from '../src/chat/browser/mcp.js';
 import { formatErrorText, parseBrowserResultText } from '../src/chat/browser/result-text.js';
 import {
+  BrowserTools,
   IMAGE_TOOL_DEFINITIONS,
+  PRODUCTION_DEPS,
   readBrowserConfig,
   scrubEnv,
   TEXT_TOOL_DEFINITIONS,
@@ -891,6 +893,143 @@ describe('mlx_browser and Stop', () => {
       ]);
     } finally {
       server.kill();
+      await new Promise<void>((resolve) => proxy.close(() => resolve()));
+      await host.close();
+    }
+  });
+
+  it('R15 H-3: the queue head cancelled while its booking connection opens sends a retire in its place, never a booking, so Stop leaves its owner eligible', async () => {
+    const STOPPED: AgentTabReply = { ok: false, code: 'stopped', reason: null, page: null, walk: null };
+    const seen: AgentTabRequest[] = [];
+    const listeners = new Set<(event: AgentTabEvent) => void>();
+    let mainGen = 0;
+    const main: BrowserControl = {
+      call: (_id, request) => {
+        if (request.op.kind === 'release' || request.op.kind === 'end' || request.op.kind === 'close')
+          return answered(PAGE);
+        seen.push(request);
+        if (request.gen < mainGen) return answered(STOPPED, false);
+        return answered(PAGE);
+      },
+      abort: () => {},
+      onEvent: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    };
+    const told: string[] = [];
+    const host = new BrowserService({ dir: join(ROOT, 'stop-connecting'), control: main });
+    host.attach({
+      session: () => ({ conv: 'c1', images: false }),
+      allowsOpen: () => true,
+      ledgerAdd: () => {},
+      holdCap: () => {},
+      stopped: (_key, owner) => told.push(owner),
+    });
+    await host.fresh();
+    const connectingKey = host.issueKey('work')!;
+    // Between mlx_browser and the host: each line it passes, once the host closed that connection; drops wait.
+    const proxyPath = join(mkdtempSync(join(tmpdir(), 'mlxbp-')), 'p.sock');
+    const passed: string[] = [];
+    let releaseDrops = (): void => {};
+    const dropGate = new Promise<void>((resolve) => (releaseDrops = resolve));
+    const proxy = createServer((socket: Socket) => {
+      let line = '';
+      socket.setEncoding('utf8');
+      const onData = (d: string): void => {
+        line += d;
+        if (!line.includes('\n')) return;
+        socket.off('data', onData);
+        const first = line;
+        const forward = (): void => {
+          const up = connect(host.endpoint, () => up.write(first));
+          up.on('data', (b: Buffer) => socket.write(b));
+          up.on('close', () => {
+            passed.push(first);
+            socket.end();
+          });
+          up.on('error', () => socket.destroy());
+          socket.on('close', () => up.destroy());
+        };
+        if (first.includes('"drop"')) void dropGate.then(forward);
+        else forward();
+      };
+      socket.on('data', onData);
+      socket.on('error', () => {});
+    });
+    await new Promise<void>((resolve) => proxy.listen(proxyPath, resolve));
+    const snap: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
+    const grant = (toolCallId: string): void => {
+      host.grant(connectingKey, {
+        toolCallId,
+        tool: snap.tool,
+        sig: callSignature(snap),
+        origin: 'https://example.com',
+        tab: 1,
+        owner: 'run:r1',
+      });
+    };
+    const request = (id: number, toolCallId: string) => ({
+      jsonrpc: '2.0',
+      id,
+      method: 'tools/call',
+      params: { name: 'browser_snapshot', arguments: {}, _meta: { 'x.ai/toolCallId': toolCallId } },
+    });
+    let opened = 0;
+    const tools = new BrowserTools(
+      { endpoint: proxyPath, key: connectingKey, images: false },
+      {
+        ...PRODUCTION_DEPS,
+        reserve: (...args) => {
+          opened += 1;
+          return PRODUCTION_DEPS.reserve(...args);
+        },
+      },
+    );
+    const queue = new CallQueue();
+    // As `server.ts` takes a `tools/call` frame.
+    const take = (id: number, toolCallId: string, done: () => void): (() => boolean) => {
+      const booking = tools.reserve('browser_snapshot', {}, toolCallId);
+      let started = false;
+      queue.push(
+        id,
+        async (signal) => {
+          started = true;
+          const out = await answerFrame(request(id, toolCallId), tools, signal, booking);
+          if (out !== null && !signal.aborted) replies.set(id, out);
+          done();
+        },
+        () => tools.drop(booking),
+      );
+      return () => started;
+    };
+    const replies = new Map<number, Record<string, unknown>>();
+    const lines = (word: string, toolCallId: string): number =>
+      passed.filter((l) => l.includes(`"${word}"`) && l.includes(`"${toolCallId}"`)).length;
+    try {
+      grant('call_2');
+      let cancelledDone = false;
+      const started = take(2, 'call_2', () => (cancelledDone = true));
+      // Microtasks only: the head starts and its booking's connection opens, but no I/O event ran, so no line went out.
+      for (let i = 0; i < 100 && !(started() && opened === 1); i++) await Promise.resolve();
+      expect([started(), opened]).toEqual([true, 1]);
+      queue.cancel(2);
+      await settle(() => passed.some((l) => l.includes('"call_2"')), 2_000);
+      mainGen = 1;
+      for (const listener of listeners) listener({ conv: 'c1', kind: 'stop', gen: 1, owners: [] });
+      expect(told).toEqual([]);
+      expect([lines('reserve', 'call_2'), lines('retire', 'call_2')]).toEqual([0, 1]);
+      releaseDrops();
+      await settle(() => cancelledDone, 5_000);
+      grant('call_3');
+      let freshDone = false;
+      take(3, 'call_3', () => (freshDone = true));
+      await settle(() => freshDone, 5_000);
+      expect([...replies.keys()]).toEqual([3]);
+      expect(codeOf(replies.get(3))).toBe('page');
+      expect(seen.map((r) => [r.op.kind, r.owner, r.gen])).toEqual([['snapshot', 'run:r1', 1]]);
+    } finally {
+      releaseDrops();
       await new Promise<void>((resolve) => proxy.close(() => resolve()));
       await host.close();
     }

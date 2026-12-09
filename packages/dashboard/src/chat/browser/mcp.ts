@@ -129,24 +129,22 @@ export async function answerFrame<Booking>(
 
 interface QueuedTask {
   abort: AbortController;
-  started: boolean;
-  waitingCancelled: (() => void) | undefined;
+  cancelled: (() => void) | undefined;
 }
 
 /**
- * Runs tasks one at a time, in the order they were pushed; a task that fails does not stop the next. A task cancelled
- * before it started calls its `waitingCancelled` at once, and still runs in its turn with its signal aborted; one that
- * runs sees its signal abort.
+ * Runs tasks one at a time, in the order they were pushed; a task that fails does not stop the next. A cancelled task
+ * sees its signal abort and calls its `cancelled` at once, whether it waits or runs (the task's wire state, not this
+ * queue, says what a cancel undoes); one that waits still runs in its turn with its signal aborted.
  */
 export class CallQueue {
   private tail: Promise<void> = Promise.resolve();
   private readonly live = new Map<JsonRpcId, QueuedTask>();
 
-  push(id: JsonRpcId, task: (signal: AbortSignal) => Promise<void>, waitingCancelled?: () => void): void {
-    const entry: QueuedTask = { abort: new AbortController(), started: false, waitingCancelled };
+  push(id: JsonRpcId, task: (signal: AbortSignal) => Promise<void>, cancelled?: () => void): void {
+    const entry: QueuedTask = { abort: new AbortController(), cancelled };
     this.live.set(id, entry);
     const run = async (): Promise<void> => {
-      entry.started = true;
       try {
         await task(entry.abort.signal);
       } finally {
@@ -160,7 +158,7 @@ export class CallQueue {
     const entry = this.live.get(id);
     if (entry === undefined || entry.abort.signal.aborted) return;
     entry.abort.abort();
-    if (!entry.started) entry.waitingCancelled?.();
+    entry.cancelled?.();
   }
 }
 

@@ -201,8 +201,17 @@ export function scrubEnv(env: NodeJS.ProcessEnv): void {
 }
 
 export interface BrowserDeps {
-  /** Books one call with the host as `id`, under the request `toolCallId`. Tests pass a fake. */
-  reserve: (target: BrokerTarget, id: string, toolCallId: string, call: BrowserCall) => Promise<void>;
+  /**
+   * Books one call with the host as `id`, under the request `toolCallId`; `live` is read as the line goes out (false:
+   * a retire of `toolCallId` goes in its place). Resolves to whether the booking went out. Tests pass a fake.
+   */
+  reserve: (
+    target: BrokerTarget,
+    id: string,
+    toolCallId: string,
+    call: BrowserCall,
+    live: () => boolean,
+  ) => Promise<boolean>;
   /** Runs the call booked as `id`; `signal` closes the connection. */
   run: (target: BrokerTarget, id: string, signal: AbortSignal) => Promise<BrokerReply>;
   /** Drops the booking `id` at the host. */
@@ -212,7 +221,7 @@ export interface BrowserDeps {
 }
 
 export const PRODUCTION_DEPS: BrowserDeps = {
-  reserve: (target, id, toolCallId, call) => reserveCall(target, id, toolCallId, call),
+  reserve: (target, id, toolCallId, call, live) => reserveCall(target, id, toolCallId, call, live),
   run: (target, id, signal) => runCall(target, id, signal),
   drop: (target, id) => dropCall(target, id),
   retire: (target, toolCallId) => retireCall(target, toolCallId),
@@ -222,8 +231,20 @@ function errorReply(code: 'bad-request' | 'off', reason: string | null = null): 
   return { text: formatErrorText(code, reason), image: null };
 }
 
-/** A call as its frame arrived: its reply, when it never reaches the host, or its booking (`dropped` once cancelled). */
-export type BrowserBooking = { reply: BrokerReply } | { id: string; booked: Promise<void>; dropped?: true };
+/**
+ * A call booked as its frame arrived, and where it is on the wire: `reserved` once its booking line went out (the host
+ * may hold it), `running` once its run was asked; `dropped` once the agent cancelled it.
+ */
+interface Booked {
+  id: string;
+  booked: Promise<void>;
+  reserved?: true;
+  running?: true;
+  dropped?: true;
+}
+
+/** A call as its frame arrived: its reply, when it never reaches the host, or its booking. */
+export type BrowserBooking = { reply: BrokerReply } | Booked;
 
 export class BrowserTools {
   private readonly config: BrowserConfig;
@@ -244,8 +265,8 @@ export class BrowserTools {
    * A `tools/call` frame arrived: the call is booked with the host now, before it waits its turn, under the tool call
    * id of the permission request that allowed it. A frame that names none comes from an agent older than the app: it
    * is refused, there is no other way to bind it. A screenshot is booked even when it is not listed: the host checks
-   * the model. A call the agent cancelled before its booking was sent (an earlier one is slow) books nothing: it only
-   * spends its grant, so no Stop meanwhile counts it.
+   * the model. A call the agent cancelled before its booking line went out (an earlier one is slow, or its connection
+   * was still opening) books nothing: a retire spends its grant in its place, so no Stop meanwhile counts it.
    */
   reserve(name: string, args: unknown, toolCallId: string | null): BrowserBooking {
     const call = readBrowserArgs(name, args);
@@ -253,12 +274,16 @@ export class BrowserTools {
     if (this.config.endpoint === '' || this.config.key === '') return { reply: errorReply('off') };
     if (!isToolCallId(toolCallId)) return { reply: errorReply('off', AGENT_UPDATE_REASON) };
     const target = this.target();
-    const booking: { id: string; booked: Promise<void>; dropped?: true } = { id: newBookingId(), booked: this.booking };
+    const booking: Booked = { id: newBookingId(), booked: this.booking };
     booking.booked = this.booking
       .then(() =>
         booking.dropped === true
           ? this.deps.retire(target, toolCallId)
-          : this.deps.reserve(target, booking.id, toolCallId, call),
+          : this.deps
+              .reserve(target, booking.id, toolCallId, call, () => booking.dropped !== true)
+              .then((sent) => {
+                if (sent) booking.reserved = true;
+              }),
       )
       .catch(() => {});
     this.booking = booking.booked;
@@ -266,14 +291,19 @@ export class BrowserTools {
   }
 
   /**
-   * The agent cancelled a call that waits its turn: its booking is dropped as soon as it reached the host, not when
-   * the call's turn comes, so a Stop meanwhile does not count it as its owner's. In its turn it then asks nothing.
+   * The agent cancelled the call, waiting or in its turn; where its booking is on the wire decides. Not sent yet: a
+   * retire goes in its place ({@link reserve}). Sent: dropped as soon as its line was answered, not when the call's
+   * turn comes, so a Stop meanwhile does not count it as its owner's. Running: its signal closes the run, which drops
+   * it. A call that was not running then asks nothing in its turn.
    */
   drop(booking: BrowserBooking): void {
     if ('reply' in booking || booking.dropped === true) return;
     booking.dropped = true;
+    if (booking.running === true) return;
     const target = this.target();
-    void booking.booked.then(() => this.deps.drop(target, booking.id)).catch(() => {});
+    void booking.booked
+      .then(() => (booking.reserved === true ? this.deps.drop(target, booking.id) : undefined))
+      .catch(() => {});
   }
 
   /** The booked call in its turn, once its booking reached the host; `signal` aborts when the agent cancels it. */
@@ -281,6 +311,7 @@ export class BrowserTools {
     if ('reply' in booking) return booking.reply;
     await booking.booked;
     if (booking.dropped === true) return lostReply();
+    booking.running = true;
     try {
       return await this.deps.run(this.target(), booking.id, signal);
     } catch {

@@ -38,11 +38,11 @@ export function newBookingId(): string {
 }
 
 /**
- * Writes one line the host answers by closing; resolves then, or after {@link BOOK_WAIT_MS}; never rejects. A line the
- * host writes first (`off` for a key it does not know) is read and dropped: unread, the close never comes, and the
- * run that follows gets the same answer.
+ * Writes one line the host answers by closing; resolves then, or after {@link BOOK_WAIT_MS}; never rejects. `line` is
+ * read when the connection opens. A line the host writes first (`off` for a key it does not know) is read and
+ * dropped: unread, the close never comes, and the run that follows gets the same answer.
  */
-function tell(target: BrokerTarget, line: string): Promise<void> {
+function tell(target: BrokerTarget, line: () => string): Promise<void> {
   return new Promise((resolve) => {
     const socket = connect(target.endpoint);
     const done = (): void => {
@@ -51,26 +51,40 @@ function tell(target: BrokerTarget, line: string): Promise<void> {
       resolve();
     };
     const timer = setTimeout(done, BOOK_WAIT_MS);
-    socket.on('connect', () => socket.write(line));
+    socket.on('connect', () => socket.write(line()));
     socket.on('error', done);
     socket.on('close', done);
     socket.resume();
   });
 }
 
-/** Books `call` as `id`: the host binds the grant the request `toolCallId` minted, when it is for this call. */
-export function reserveCall(target: BrokerTarget, id: string, toolCallId: string, call: BrowserCall): Promise<void> {
-  return tell(target, reserveLine(target.key, id, toolCallId, call));
+/**
+ * Books `call` as `id`: the host binds the grant the request `toolCallId` minted, when it is for this call. `live` is
+ * read as the line goes out: false sends a retire of `toolCallId` in its place (the agent cancelled the call while
+ * the connection opened), so the host books nothing. Resolves to whether the booking went out.
+ */
+export function reserveCall(
+  target: BrokerTarget,
+  id: string,
+  toolCallId: string,
+  call: BrowserCall,
+  live: () => boolean = () => true,
+): Promise<boolean> {
+  let sent = false;
+  return tell(target, () => {
+    sent = live();
+    return sent ? reserveLine(target.key, id, toolCallId, call) : retireLine(target.key, toolCallId);
+  }).then(() => sent);
 }
 
 /** Drops the booking `id`, so the grant bound to it covers nothing; a booking that is gone stays gone. */
 export function dropCall(target: BrokerTarget, id: string): Promise<void> {
-  return tell(target, dropLine(target.key, id));
+  return tell(target, () => dropLine(target.key, id));
 }
 
 /** Spends the grant the request `toolCallId` minted, booking nothing: the agent cancelled the call before it booked. */
 export function retireCall(target: BrokerTarget, toolCallId: string): Promise<void> {
-  return tell(target, retireLine(target.key, toolCallId));
+  return tell(target, () => retireLine(target.key, toolCallId));
 }
 
 /** One call at once: booked under the request `toolCallId`, then run. */
