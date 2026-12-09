@@ -1309,9 +1309,12 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     const still = (): boolean => (activeDeep() ?? document.body) === target;
     const down = keyEvent(target, 'keydown', key) && still();
     let go = down;
+    // The click comes in its own phase, before the key up, whose handlers could change where it goes.
+    if (go && at === 'down') (target as HTMLElement).click();
     // Enter and Space type a character, so a key press follows, but none once a link took the Enter at its key down.
     if (go && at !== 'down' && (key.name === 'Enter' || key.name === 'Space')) {
       go = keyEvent(target, 'keypress', key) && still();
+      if (go && at === 'press') (target as HTMLElement).click();
     }
     const up = keyEvent(target, 'keyup', key);
     // Space clicks at its key up, after a key down the page let through; a cancelled key press only keeps the scroll.
@@ -1319,11 +1322,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       if (down && up && still()) (target as HTMLElement).click();
       return { done: 'keys' };
     }
-    if (!go) return { done: 'keys' };
-    if (at !== null) {
-      (target as HTMLElement).click();
-      return { done: 'keys' };
-    }
+    if (!go || at !== null) return { done: 'keys' };
     const tag = target.localName;
     const edits =
       isTextField(target) || tag === 'textarea' || tag === 'select' || target.hasAttribute('contenteditable');

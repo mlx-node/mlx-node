@@ -398,6 +398,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     // What the page did before the user took the tab and while they had it is never told to the agent.
     if ((before === 'user') !== (tab.owners.state === 'user')) tab.bound?.driver.dropEvents();
     if (tab.owners.state === 'idle' || tab.owners.state === 'stopped') tab.bound?.driver.hideHighlight();
+    tab.bound?.driver.agentDrives(tab.owners.state === 'driving');
     tab.bound?.driver.hurry();
     sendState(tab);
   }
@@ -868,6 +869,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       const tab = tabs.get(pending.conv);
       if (tab === undefined || tab.ticket !== pending.ticket) return null;
       const driver = bind(pending);
+      driver.agentDrives(tab.owners.state === 'driving');
       let destroyed!: () => void;
       const guestGone = new Promise<void>((resolve) => {
         destroyed = resolve;

@@ -2191,6 +2191,34 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
     expect(await pending).toMatchObject({ ok: true, page: { target: { name: 'Note' }, pressed: null } });
     expect(page.keys()).toEqual([]);
   });
+
+  it('R11 P-3: a pick on a select that already holds the focus sends no Enter or Tab, as a real key or as page events', async () => {
+    const got: unknown[] = [];
+    for (const press of ['Enter', 'Tab'] as const) {
+      for (const focus of [async () => 'f-1', async () => null]) {
+        const page = focusedField(
+          '<select id="size" aria-label="Size"><option>Small</option><option>Large</option></select><input id="next" aria-label="Next">',
+        );
+        const seen: string[] = [];
+        for (const type of ['keydown', 'keyup']) page.q('#size').addEventListener(type, () => seen.push(type));
+        page.q('#next').addEventListener('focus', () => seen.push('next focused'));
+        const control = fakeControl();
+        const listed = await page.driver.run(snapshot, control);
+        const size = listed.walk?.items.find((item) => item.t === 'c' && item.name === 'Size');
+        if (size === undefined || size.t !== 'c') throw new Error('no select');
+        page.q('#size').focus();
+        const reply = await page.driver.run(
+          { kind: 'type', ref: size.ref, text: 'Large', press, origin: 'https://example.com', tab: 1 },
+          fakeControl({ next: control.next, focus }),
+        );
+        got.push([press, reply.ok && reply.page, page.keys(), seen]);
+      }
+    }
+    const none = { picked: 'Large', pressed: null };
+    expect(got).toEqual(
+      ['Enter', 'Enter', 'Tab', 'Tab'].map((press) => [press, expect.objectContaining(none), [], []]),
+    );
+  });
 });
 
 describe("R8 P-2: a screenshot's pixels go out only with the address of their document", () => {
@@ -2646,6 +2674,7 @@ function fakeDriver(run: ReplyOf): Driver {
     blocked: () => undefined,
     crashed: () => undefined,
     hideHighlight: () => undefined,
+    agentDrives: () => undefined,
   };
 }
 
@@ -3597,6 +3626,50 @@ describe('S-2: what happens while the user has the tab never reaches the agent',
   });
 });
 
+describe("R11 Q-b: the file picker is caught only while the agent drives, so the user's own picker shows", () => {
+  it('R11 Q-b: turns the file picker interception off when the user may use the tab and on when the agent drives it again (probed on Electron 45.5.0)', async () => {
+    const h = harness();
+    h.setAutoAttach(false);
+    const held = heldCdp();
+    const driver = createDriver({ cdp: held.cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const caught = (): unknown =>
+      held.sent.filter((s) => s.method === 'Page.setInterceptFileChooserDialog').at(-1)?.params.enabled;
+    const opening = h.call('t1', open);
+    await vi.waitFor(() => expect(h.ticketOf()).not.toBeNull());
+    const ticket = h.ticketOf()!;
+    h.tabs.takeTicket(ticket);
+    h.tabs.attach(
+      (p) => p === agentPartition('c1'),
+      () => driver,
+    );
+    expect(await opening).toMatchObject({ ok: true });
+    const got: Array<[string, unknown]> = [['open', caught()]];
+    h.tabs.userAction(ticket, 'take-over');
+    got.push(['take-over', caught()]);
+    // A debugger the crashed page took comes back with the user's setting.
+    await driver.start();
+    got.push(['setup while the user has the tab', caught()]);
+    h.tabs.userAction(ticket, 'hand-back');
+    got.push(['hand-back', caught()]);
+    h.tabs.userAction(ticket, 'stop');
+    got.push(['stop', caught()]);
+    expect(await h.call('t2', snapshot)).toMatchObject({ ok: true });
+    got.push(['a new owner', caught()]);
+    await h.call('t2', { kind: 'release' });
+    await h.call('t1', { kind: 'release' });
+    got.push(['the last owner ended', caught()]);
+    expect(got).toEqual([
+      ['open', true],
+      ['take-over', false],
+      ['setup while the user has the tab', false],
+      ['hand-back', true],
+      ['stop', false],
+      ['a new owner', true],
+      ['the last owner ended', false],
+    ]);
+  });
+});
+
 describe('P-2: the deadline of an op whose input went keeps that it may have gone through', () => {
   const isWalk = (method: string, params: Record<string, unknown>): boolean =>
     method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.walk(');
@@ -4131,6 +4204,65 @@ describe('R10 Q-1: a crash once the input went answers that the step was sent', 
     expect(readAgentTabReply(SENT_CRASH)).toEqual(SENT_CRASH);
     expect(isBrowserReason('timeout', SENT_CRASH_REASON)).toBe(true);
     expect(formatErrorText('timeout', SENT_CRASH_REASON).split('\n')[2]).toBe(`reason: ${SENT_CRASH_REASON}`);
+  });
+});
+
+describe("R11 P-2: the user's reload after a crash does not erase the crash of a step that was sent", () => {
+  const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com', tab: 1 };
+  const isQuiet = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.quiet(');
+  const SENT_CRASH = { ok: false, code: 'timeout', reason: SENT_CRASH_REASON, page: null, walk: null };
+
+  /** A click whose settle the renderer crashes under; the user reloads the page and the list after it is read. */
+  async function crashThenReload(control: OpControl) {
+    vi.useFakeTimers();
+    const { cdp, hold, sent } = heldCdp();
+    const release = hold(isQuiet);
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(click, control);
+    for (let i = 0; i < 100 && !sent.some((s) => isQuiet(s.method, s.params)); i += 1) {
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    expect(sent.some((s) => s.method === 'Input.dispatchMouseEvent' && s.params.type === 'mouseReleased')).toBe(true);
+    driver.crashed();
+    driver.navigationStarted();
+    driver.committed();
+    driver.loadStopped();
+    return { driver, pending, release, sent };
+  }
+
+  it('R11 P-2: a crash during the settle after a click answers the sent crash outcome, though the reload let the list be read', async () => {
+    const { pending, release, sent } = await crashThenReload(fakeControl({ next: 9 }));
+    release();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(sent.filter((s) => s.method === 'Page.createIsolatedWorld')).toHaveLength(2);
+    expect(await pending).toEqual(SENT_CRASH);
+  });
+
+  it('R11 P-2: the deadline of a sent click the page crashed under says the page crashed, though the user reloaded it', async () => {
+    const control = fakeControl({ next: 9 });
+    const { driver } = await crashThenReload(control);
+    expect(driver.overdue(control)).toEqual(SENT_CRASH);
+  });
+
+  it('R11 M1: a click the page crashed under before its press still says the page crashed, though the user reloaded it', async () => {
+    vi.useFakeTimers();
+    const { cdp, hold, sent } = heldCdp();
+    hold(isInfo);
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const control = fakeControl({ next: 9 });
+    const pending = driver.run(click, control);
+    for (let i = 0; i < 100 && !sent.some((s) => isInfo(s.method, s.params)); i += 1) {
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    driver.crashed();
+    driver.navigationStarted();
+    driver.committed();
+    driver.loadStopped();
+    expect(driver.overdue(control)).toMatchObject({ ok: false, code: 'load-failed', reason: 'the page crashed' });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(sent.some((s) => s.method === 'Input.dispatchMouseEvent' && s.params.type === 'mousePressed')).toBe(false);
+    expect(await pending).toMatchObject({ ok: false, code: 'load-failed', reason: 'the page crashed' });
   });
 });
 
