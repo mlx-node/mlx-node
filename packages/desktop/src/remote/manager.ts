@@ -128,6 +128,8 @@ const OUTGOING_PAIR_CLEAR_MS = 60_000;
 const PAIR_NOTICE_INTERVAL_MS = 10_000;
 const MAX_OUTGOING_PAIR_ID_LENGTH = 256;
 const MAX_CLOUDFLARE_ACCOUNT_ID_LENGTH = 256;
+/** A connection that stays up asks its host again for its Name and relay once the last ask is this old. */
+const HOST_REFRESH_MS = 60_000;
 
 const STATUS_BY_CODE: Readonly<Record<ApiErrorCode, number>> = {
   E_BAD_REQUEST: 400,
@@ -964,9 +966,22 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     onPathChange: () => emitState(),
   });
 
-  /** How every dial to a saved host goes: direct, or through its relay when it has one. */
-  const routeFor = (hostId: string): RemoteRoute => ({
-    dialer: remoteDialer,
+  /**
+   * How every dial to a saved host goes: direct, or through its relay when it has one. A dial of the connection that is
+   * up (`isLive`) may ask the host again once it gets through; a new connection's dials before it commits must not.
+   */
+  const routeFor = (hostId: string, isLive?: () => boolean): RemoteRoute => ({
+    dialer:
+      isLive === undefined
+        ? remoteDialer
+        : {
+            ...remoteDialer,
+            connect: async (route, timeoutMs, secure, signal) => {
+              const secured = await remoteDialer.connect(route, timeoutMs, secure, signal);
+              if (isLive()) refreshConnectedHost(hostId);
+              return secured;
+            },
+          },
     hostId,
     relay: store?.getHostRelay(hostId) ?? null,
   });
@@ -1011,6 +1026,8 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   const hostNamePings = new Set<string>();
   /** Hosts asked again while their ping was in flight: that ping may have started before the link came back. */
   const hostNamePingsAgain = new Set<string>();
+  const hostAskedAt = new Map<string, number>();
+  let controlRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   /** Moves when a pairing writes a saved host or it is forgotten: a reply to a ping sent before must not change it. */
   const hostPairings = new Map<string, number>();
   const pairingOf = (hostId: string): number => hostPairings.get(hostId) ?? 0;
@@ -1675,6 +1692,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     const hadBridge = controlBridge !== null || activeMode === 'remote-control';
     const bridge = controlBridge;
     controlBridge = null;
+    stopControlRefresh();
 
     if (bridge !== null) {
       bridge.stop();
@@ -1747,6 +1765,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   };
 
   const refreshSavedHostName = (hostId: string): void => {
+    hostAskedAt.set(hostId, Date.now());
     if (hostNamePings.has(hostId)) {
       hostNamePingsAgain.add(hostId);
       return;
@@ -1760,6 +1779,39 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         hostNamePings.delete(hostId);
         if (hostNamePingsAgain.delete(hostId) && !disposed) refreshSavedHostName(hostId);
       });
+  };
+
+  /**
+   * Asks the host of the connection that is up again once the last ask is {@link HOST_REFRESH_MS} old: its reply is how
+   * the client learns of a relay set up since, which it needs to reach the host once it leaves the LAN.
+   */
+  const refreshConnectedHost = (hostId: string): void => {
+    if (disposed || activeHostId !== hostId || activeStatus !== 'connected') return;
+    const askedAt = hostAskedAt.get(hostId);
+    const now = Date.now();
+    if (askedAt !== undefined && now >= askedAt && now - askedAt < HOST_REFRESH_MS) return;
+    refreshSavedHostName(hostId);
+  };
+
+  const stopControlRefresh = (): void => {
+    if (controlRefreshTimer !== null) clearTimeout(controlRefreshTimer);
+    controlRefreshTimer = null;
+  };
+
+  /** Remote Control dials only to connect: while it stays up, this stands in for the Remote Engine's health polls. */
+  const scheduleControlRefresh = (bridge: RemoteControlBridge, hostId: string): void => {
+    stopControlRefresh();
+    const left = (hostAskedAt.get(hostId) ?? Date.now()) + HOST_REFRESH_MS - Date.now();
+    controlRefreshTimer = setTimeout(
+      () => {
+        controlRefreshTimer = null;
+        if (disposed || controlBridge !== bridge) return;
+        refreshConnectedHost(hostId);
+        scheduleControlRefresh(bridge, hostId);
+      },
+      left > 0 && left <= HOST_REFRESH_MS ? left : HOST_REFRESH_MS,
+    );
+    controlRefreshTimer.unref();
   };
 
   const startRemoteEngineForHost = async (
@@ -1818,7 +1870,9 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         ...(opts.healthIntervalMs !== undefined ? { healthIntervalMs: opts.healthIntervalMs } : {}),
         ...(opts.probeTimeoutMs !== undefined ? { probeTimeoutMs: opts.probeTimeoutMs } : {}),
         getDeviceLabels,
-        ...(savedHost.kind === 'portato' ? { getRoute: () => routeFor(savedHost.hostId) } : {}),
+        ...(savedHost.kind === 'portato'
+          ? { getRoute: () => routeFor(savedHost.hostId, () => engineProxy === proxy) }
+          : {}),
         onStatus: (update) => {
           if (engineProxy !== proxy || disposed) return;
           const recovered = update.status === 'connected' && activeStatus !== 'connected';
@@ -1930,6 +1984,8 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     const retiringProxy = engineProxy;
     const wasRemoteControl = stopControlBridgeInternal();
     engineProxy = proxy;
+    // The connect ping at the end asks the host; the polls until then must not ask too.
+    hostAskedAt.set(savedHost.hostId, Date.now());
 
     const snap = proxy.getSnapshot();
     activeMode = 'remote-engine';
@@ -3094,7 +3150,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       connectTimeoutMs: pairTimeoutMs,
       ...(opts.wsOptions !== undefined ? { wsOptions: opts.wsOptions } : {}),
       getDeviceLabels,
-      getRoute: () => routeFor(savedHost.hostId),
+      getRoute: () => routeFor(savedHost.hostId, () => controlBridge === bridge),
       onStatus: (update) => {
         statusBox.latest = update;
         if (controlBridge !== bridge || disposed) return;
@@ -3165,6 +3221,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     opts.attachRemoteControlRenderer(createRemoteControlConnector(bridge));
     emitState();
     refreshSavedHostName(savedHost.hostId);
+    scheduleControlRefresh(bridge, savedHost.hostId);
     return okResponse(nextState);
   };
 

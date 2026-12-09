@@ -638,16 +638,13 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
   /** The saved sign-in; quit waits for a refresh of it until its new tokens are on disk. */
   const savedCredentials = (): Promise<CloudflareCredentials | null> => track(credentials.get(), rotations);
 
-  const deployInto = async (creds: CloudflareCredentials, gen: number, account: CloudflareAccount): Promise<void> => {
+  const deployOnce = async (creds: CloudflareCredentials, gen: number, account: CloudflareAccount): Promise<void> => {
     const check = (): void => {
       if (gen !== generation || disposed || !opts.sharingOn()) throw new Cancelled('cancelled');
     };
     const api = apiFor(tokenOf(creds));
     const previous = opts.store.getCloudflareConfig();
     const previousSecrets = opts.store.getCloudflareSecrets();
-    needsSignIn = false;
-    signInText = null;
-    offWaits = false;
     // New keys would lock out every paired device away from home, and the sign-in on disk could not be ended.
     if (previous !== null && previousSecrets === null) throw new Error(KEYS_UNREADABLE_TEXT);
 
@@ -792,14 +789,33 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
       throw failure;
     }
     staged = null;
-    if (gen !== generation || disposed) throw new Cancelled('cancelled');
+    // A save that started finishes: after a Cancel during it, the saved relay must still connect.
+    if (disposed) throw new Cancelled('cancelled');
     needsSignIn = false;
     signInText = null;
+    offWaits = false;
     markFresh();
     phase = 'connecting';
     stopConnector();
     changed();
     sync();
+  };
+
+  /**
+   * A sign-in that reached the relay's account is not what failed, so a later failure shows its own error. Cancel or
+   * sharing off changes nothing: the saved sign-in is still the one Cloudflare refused.
+   */
+  const deployInto = async (creds: CloudflareCredentials, gen: number, account: CloudflareAccount): Promise<void> => {
+    try {
+      await deployOnce(creds, gen, account);
+    } catch (err) {
+      if (gen === generation && !(err instanceof Cancelled)) {
+        needsSignIn = false;
+        signInText = null;
+        offWaits = false;
+      }
+      throw err;
+    }
   };
 
   const deploy = async (creds: CloudflareCredentials, gen: number, signedIn: boolean): Promise<void> => {

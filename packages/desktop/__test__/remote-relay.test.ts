@@ -1270,6 +1270,76 @@ describe('relay dialer', () => {
     expect(relay.calls[0]!.opts.signal?.aborted).toBe(true);
     expect(dialer.sessionCount).toBe(0);
   });
+
+  /** Relay sockets that open at once; the relay end of each reads nothing, a close included, until the test starts it. */
+  function quietRelay(): {
+    sockets: Array<{ client: RemoteWebSocket; relay: RemoteWebSocket; relayEnd: Duplex; messages: Buffer[] }>;
+    connectSocket: RelaySocketConnector;
+  } {
+    const sockets: Array<{ client: RemoteWebSocket; relay: RemoteWebSocket; relayEnd: Duplex; messages: Buffer[] }> =
+      [];
+    const connectSocket: RelaySocketConnector = () => {
+      const [near, relayEnd] = duplexPair();
+      const relay = new RemoteWebSocket(relayEnd, false, NO_KEEPALIVE, undefined, true);
+      const messages: Buffer[] = [];
+      relay.on('message', (data) => {
+        if (Buffer.isBuffer(data)) messages.push(data);
+      });
+      const client = new RemoteWebSocket(near, true, NO_KEEPALIVE, undefined, true);
+      sockets.push({ client, relay, relayEnd, messages });
+      return Promise.resolve(client);
+    };
+    return { sockets, connectSocket };
+  }
+
+  const dataSent = (messages: Buffer[]): string =>
+    Buffer.concat(
+      messages
+        .flatMap((message) => decodeFrames('client', message))
+        .filter((frame) => frame.type === FRAME_DATA)
+        .map((frame) => Buffer.from(frame.payload)),
+    ).toString('utf8');
+
+  it("opens a new relay socket for a dial while the idle one waits for its close answer, and the new stream's bytes arrive", async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const relay = quietRelay();
+    const dialer = new RelayDialer({ allowInsecure: () => false, connectSocket: relay.connectSocket, idleMs: 1_000 });
+    cleanups.push(() => dialer.close());
+    (await dialer.openStream(endpoint, 0)).destroy();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(relay.sockets[0]!.client.readyState).toBe('closing');
+    expect(dialer.sessionCount).toBe(0);
+
+    const stream = await dialer.openStream(endpoint, 0);
+    expect(relay.sockets).toHaveLength(2);
+    relay.sockets[1]!.relay.start();
+    stream.write('hello');
+    await vi.advanceTimersByTimeAsync(10);
+    await vi.waitFor(() => expect(dataSent(relay.sockets[1]!.messages)).toBe('hello'));
+    expect(relay.sockets[0]!.client.readyState).toBe('closing');
+    stream.destroy();
+  });
+
+  it("opens a new relay socket for a dial while the relay closes the old one, and the new stream's bytes arrive", async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const relay = quietRelay();
+    const dialer = new RelayDialer({ allowInsecure: () => false, connectSocket: relay.connectSocket });
+    cleanups.push(() => dialer.close());
+    const first = await dialer.openStream(endpoint, 0);
+    // A bare close frame (1001), with the relay's side of the socket left open: the close answer never completes.
+    relay.sockets[0]!.relayEnd.write(Buffer.from([0x88, 0x02, 0x03, 0xe9]));
+    await vi.waitFor(() => expect(relay.sockets[0]!.client.readyState).toBe('closing'));
+    expect(dialer.sessionCount).toBe(1);
+
+    const stream = await dialer.openStream(endpoint, 0);
+    expect(relay.sockets).toHaveLength(2);
+    relay.sockets[1]!.relay.start();
+    stream.write('hello');
+    await vi.advanceTimersByTimeAsync(10);
+    await vi.waitFor(() => expect(dataSent(relay.sockets[1]!.messages)).toBe('hello'));
+    first.destroy();
+    stream.destroy();
+  });
 });
 
 describe('relay host connector', () => {

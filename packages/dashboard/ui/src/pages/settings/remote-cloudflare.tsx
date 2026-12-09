@@ -57,11 +57,24 @@ function TokenDialog({ open, templateUrl, relaySaved, onClose }: TokenDialogProp
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const closed = useRef(false);
+  /** The setup this dialog sent may still run in the app: also after the panel stopped waiting for its answer. */
+  const running = useRef(false);
 
   const close = (): void => {
     if (closed.current) return;
     closed.current = true;
     onClose();
+  };
+
+  /** Cancel, Escape and the outside click also stop a setup still running: hiding the dialog alone deploys anyway. */
+  const dismiss = (): void => {
+    if (closed.current) return;
+    if (running.current) {
+      cancelCloudflare().catch((err: unknown) => {
+        toast.error('Could not cancel Cloudflare setup', { description: errMessage(err) });
+      });
+    }
+    close();
   };
 
   const submit = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
@@ -74,10 +87,14 @@ function TokenDialog({ open, templateUrl, relaySaved, onClose }: TokenDialogProp
     }
     setBusy(true);
     setError(null);
+    running.current = true;
     try {
       await setUpCloudflareWithToken(value);
+      running.current = false;
       close();
     } catch (err) {
+      // A timeout ends only the wait: the app keeps deploying.
+      if (!(err instanceof DashboardApiError && err.code === 'E_TIMEOUT')) running.current = false;
       if (!closed.current) setError(errMessage(err));
     } finally {
       setBusy(false);
@@ -88,7 +105,7 @@ function TokenDialog({ open, templateUrl, relaySaved, onClose }: TokenDialogProp
     <Dialog
       open={open}
       onOpenChange={(nextOpen) => {
-        if (!nextOpen) close();
+        if (!nextOpen) dismiss();
       }}
     >
       <DialogContent
@@ -129,7 +146,7 @@ function TokenDialog({ open, templateUrl, relaySaved, onClose }: TokenDialogProp
             </Alert>
           ) : null}
           <div className={styles.footer}>
-            <Button type="button" variant="ghost" size="sm" onClick={close}>
+            <Button type="button" variant="ghost" size="sm" onClick={dismiss}>
               Cancel
             </Button>
             <Button type="submit" variant="primary" size="sm" loading={busy}>

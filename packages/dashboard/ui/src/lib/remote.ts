@@ -381,7 +381,10 @@ export function pickCloudflareAccount(accountId: string): Promise<RemoteState> {
   return mutateRemote<RemoteState>('POST', '/remote/host/cloudflare/pick-account', { accountId });
 }
 
-/** `POST /api/remote/host/cloudflare/cancel`: stops waiting for the browser or for an account pick. */
+/**
+ * `POST /api/remote/host/cloudflare/cancel`: stops waiting for the browser or for an account pick, or a deploy before
+ * its upload.
+ */
 export function cancelCloudflare(): Promise<RemoteState> {
   return mutateRemote<RemoteState>('POST', '/remote/host/cloudflare/cancel');
 }

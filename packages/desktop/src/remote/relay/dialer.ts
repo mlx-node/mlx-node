@@ -347,6 +347,11 @@ export class RelayDialer implements RelayStreamOpener {
     if (signal?.aborted === true) throw abortError();
     const key = `${endpoint.url}#${endpoint.accessKey}`;
     let entry = this._sessions.get(key);
+    // A closing socket drops what is sent on it: a stream there would stall.
+    if (entry !== undefined && entry.session !== null && entry.session.ws.readyState !== 'open') {
+      this._sessions.delete(key);
+      entry = undefined;
+    }
     if (entry === undefined) {
       entry = this._start(key, endpoint);
       this._sessions.set(key, entry);
@@ -423,6 +428,7 @@ export class RelayDialer implements RelayStreamOpener {
       if (entry.idleTimer !== null) return;
       entry.idleTimer = setTimeout(() => {
         entry.idleTimer = null;
+        drop();
         writer.flush();
         ws.close(1000, 'idle');
       }, this._idleMs);

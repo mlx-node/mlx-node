@@ -4872,6 +4872,167 @@ describe('RemoteManager: through Cloudflare', () => {
     expect(pings.calls).toHaveLength(sent + 1);
   });
 
+  /** Mac Studio shares Control on the port it binds, without Cloudflare yet; the Air pairs on the LAN and reaches it there until `leaveLan`. */
+  async function pairOnLanUntilLeft(air: Partial<RemoteManagerOptions>): Promise<{
+    air: TestPeerHarness;
+    studio: TestPeerHarness;
+    sidecar: MockSidecar;
+    connect: (mode: 'remote-control' | 'remote-engine') => Promise<void>;
+    turnOnCloudflare: () => Promise<string>;
+    relayOfSaved: () => string | undefined;
+    pathOfSaved: () => string | null | undefined;
+    leaveLan: () => void;
+  }> {
+    const api = createFakeCloudflare();
+    const relay = await startFakeRelay({ hostKey: newRelayKey(), accessKey: newRelayKey() });
+    cleanups.push(() => relay.close());
+    api.onUpload = (upload) => relay.setKeyHashes(upload);
+    const viaRelay: RelaySocketConnector = (o) =>
+      connectRelaySocket({ ...o, url: relay.url, allowInsecure: true, wsOptions: NO_KEEPALIVE });
+    const sidecar = await createMockSidecar();
+    const bus = createMockMdnsBus();
+    const studio = await createPeerHarness('Mac Studio', bus, {
+      getInferenceTarget: () => ({ url: sidecar.url, authToken: sidecar.authToken }),
+      cloudflare: { fetch: api.fetch, apiBaseUrl: FAKE_API_BASE, env: {} },
+      relayConnectSocket: viaRelay,
+    });
+    let away = false;
+    const client = await createPeerHarness('MacBook Air', bus, {
+      cloudflare: { env: {} },
+      relayConnectSocket: viaRelay,
+      connectDirect: (host, port, timeoutMs, signal) =>
+        away ? Promise.reject(new Error('No route to host')) : connectDirectTcp(host, port, timeoutMs, signal),
+      ...air,
+    });
+    const { hostId } = await startHostSharing(studio, 'control', false);
+    await pairWithCode(studio, client, 'control');
+    const saved = (): SavedRemoteHost | undefined =>
+      client.manager.getState().savedHosts.find((host) => host.hostId === hostId);
+    return {
+      air: client,
+      studio,
+      sidecar,
+      connect: async (mode) => {
+        expect((await client.manager.handleAction({ action: 'connect', payload: { mode, hostId } })).ok).toBe(true);
+      },
+      turnOnCloudflare: async () => {
+        const res = await studio.manager.handleAction({ action: 'cloudflare-set-up-token', token: 'cf-api-token' });
+        expect(res.ok).toBe(true);
+        await waitFor(() => studio.manager.getState().cloudflare.status === 'ready', 5_000, 'the relay to connect');
+        return `https://${studio.manager.getState().cloudflare.hostName!}`;
+      },
+      relayOfSaved: () => saved()?.relay?.url,
+      pathOfSaved: () => saved()?.path,
+      leaveLan: () => {
+        away = true;
+      },
+    };
+  }
+
+  it('learns a relay the host set up while Remote Engine stays connected from the first health poll a minute after the last ping, and polls through it once the Air leaves the LAN', async () => {
+    const lan = await pairOnLanUntilLeft({ healthIntervalMs: 40 });
+    await lan.connect('remote-engine');
+    await settlePings();
+    const relayUrl = await lan.turnOnCloudflare();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const polls = (): number => lan.sidecar.receivedPaths.filter((path) => path === '/v1/models').length;
+    const sent = pings.calls.length;
+    const before = polls();
+    await waitFor(() => polls() >= before + 5, 5_000, 'five health polls');
+    expect(pings.calls).toHaveLength(sent);
+    expect(lan.relayOfSaved()).toBeUndefined();
+
+    vi.setSystemTime(Date.now() + 60_000);
+    const at = polls();
+    let pollsAtPing = -1;
+    await waitFor(
+      () => {
+        if (pings.calls.length > sent) pollsAtPing = polls();
+        return pollsAtPing >= 0;
+      },
+      5_000,
+      'the ping a minute later',
+    );
+    expect(pollsAtPing - at).toBeLessThanOrEqual(1);
+    await waitFor(() => lan.relayOfSaved() === relayUrl, 5_000, 'the saved host to hold the relay');
+    const afterPing = polls();
+    await waitFor(() => polls() >= afterPing + 5, 5_000, 'five more health polls');
+    expect(pings.calls).toHaveLength(sent + 1);
+    expect(lan.pathOfSaved()).toBe('direct');
+
+    lan.leaveLan();
+    await waitFor(() => lan.pathOfSaved() === 'relay', 5_000, 'a health poll through the relay');
+    const throughRelay = polls();
+    await waitFor(() => polls() >= throughRelay + 2, 5_000, 'two more health polls through the relay');
+    expect(lan.air.manager.getState().active.status).toBe('connected');
+  });
+
+  it('pings once when Remote Engine connects again a minute after the last ping, though health polls get through before the connect is done', async () => {
+    let hold: (() => Promise<void>) | null = null;
+    const lan = await pairOnLanUntilLeft({
+      healthIntervalMs: 40,
+      onRemoteEngineModeChange: (active) => (active && hold !== null ? hold() : undefined),
+    });
+    const polls = (): number => lan.sidecar.receivedPaths.filter((path) => path === '/v1/models').length;
+    await lan.connect('remote-engine');
+    await settlePings();
+    expect((await lan.air.manager.handleAction({ action: 'connect', payload: { mode: 'local' } })).ok).toBe(true);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() + 60_000);
+    const sent = pings.calls.length;
+    const probes = polls() + 1;
+    hold = () => waitFor(() => polls() >= probes + 2, 5_000, 'two health polls while the connect is not done');
+    await lan.connect('remote-engine');
+    await settlePings();
+    expect(pings.calls).toHaveLength(sent + 1);
+  });
+
+  it.each([
+    ['remote-control', 'remote-engine'],
+    ['remote-engine', 'remote-control'],
+    ['remote-engine', 'remote-engine'],
+    ['remote-control', 'remote-control'],
+  ] as const)(
+    'pings once when the Air connects %s and then %s to the same host a minute after the last ping',
+    async (from, to) => {
+      const lan = await pairOnLanUntilLeft({});
+      await lan.connect(from);
+      await settlePings();
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(Date.now() + 60_000);
+      const sent = pings.calls.length;
+      await lan.connect(to);
+      await settlePings();
+      await settlePings();
+      expect(lan.air.manager.getState().active).toMatchObject({ mode: to, status: 'connected' });
+      expect(pings.calls).toHaveLength(sent + 1);
+    },
+  );
+
+  it('learns a relay the host set up while Remote Control stays connected from a ping a minute after the last one, and reconnects through it once the Air leaves the LAN', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const lan = await pairOnLanUntilLeft({ reconnectBaseMs: 30, reconnectMaxMs: 60 });
+    await lan.connect('remote-control');
+    await settlePings();
+    const relayUrl = await lan.turnOnCloudflare();
+    const sent = pings.calls.length;
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(pings.calls).toHaveLength(sent);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(pings.calls).toHaveLength(sent + 1);
+    await waitFor(() => lan.relayOfSaved() === relayUrl, 5_000, 'the saved host to hold the relay');
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(pings.calls).toHaveLength(sent + 1);
+
+    vi.useRealTimers();
+    lan.leaveLan();
+    expect((await lan.studio.manager.handleAction({ action: 'update-host', payload: { mode: 'off' } })).ok).toBe(true);
+    await waitFor(() => lan.air.manager.getState().active.status === 'reconnecting', 3_000, 'the Air to lose it');
+    await startHostSharing(lan.studio, 'control', false);
+    await waitFor(() => lan.air.manager.getState().active.status === 'connected', 5_000, 'the reconnect');
+    expect(lan.pathOfSaved()).toBe('relay');
+  });
+
   interface RelayStepGate {
     writePrivateFile: NonNullable<RemoteManagerOptions['writePrivateFile']>;
     /** From now on a pair's own two writes (the saved host, then its token) go through and every later one fails. */

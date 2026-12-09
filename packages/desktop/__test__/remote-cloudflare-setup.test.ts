@@ -418,6 +418,138 @@ describe('Cloudflare relay setup', () => {
     expect(rig.cf.getRelay()).toEqual({ url: config!.url, accessKey: secrets.accessKey });
   });
 
+  it('Cancel stops a token setup at each step before its upload: no upload, no token saved, and the row is not set up', async () => {
+    const account = `/accounts/${FAKE_ACCOUNT.id}`;
+    const steps = [
+      'GET /accounts?',
+      `GET ${account}/workers/subdomain`,
+      `PUT ${account}/workers/subdomain`,
+      `GET ${account}/workers/scripts/${SCRIPT}/settings`,
+    ];
+    for (const step of steps) {
+      const rig = await startRig();
+      const held = rig.api.holdNext(step);
+      cleanups.push(() => held.release());
+      const setUp = rig.cf.setUpWithToken('cf-api-token');
+      await held.reached;
+      expect([step, rig.cf.getState().status]).toEqual([step, 'deploying']);
+      rig.cf.cancel();
+      expect([step, rig.cf.getState()]).toMatchObject([step, { status: 'not-set-up', setUp: false, error: null }]);
+      held.release();
+      await setUp;
+      await settle();
+      expect([step, rig.api.uploads, rig.api.scripts.has(SCRIPT)]).toEqual([step, [], false]);
+      expect([step, rig.store.getCloudflareConfig(), rig.store.getCloudflareSecrets()]).toEqual([step, null, null]);
+      expect([step, rig.cf.getState()]).toMatchObject([step, { status: 'not-set-up', setUp: false, error: null }]);
+      expect([step, rig.dials.count]).toEqual([step, 0]);
+      await rig.cf.dispose();
+    }
+  });
+
+  it('Cancel once a token setup uploads: the first setup removes the Worker it created; once its save started, it saves and connects', async () => {
+    for (const stop of ['upload', 'save'] as const) {
+      const writes: { hold: { arrive: () => void; released: Promise<void> } | null } = { hold: null };
+      const rig = await startRig({
+        writePrivateFile: async (file, content) => {
+          const hold = writes.hold;
+          if (hold !== null && file.endsWith('secrets.json')) {
+            writes.hold = null;
+            hold.arrive();
+            await hold.released;
+          }
+          await atomicWritePrivateFile(file, content);
+        },
+      });
+      let release!: () => void;
+      let reached: Promise<void>;
+      if (stop === 'upload') {
+        const held = rig.api.holdNext(`PUT /accounts/${FAKE_ACCOUNT.id}/workers/scripts/${SCRIPT}`);
+        ({ reached, release } = held);
+      } else {
+        let arrive!: () => void;
+        reached = new Promise<void>((resolve) => (arrive = resolve));
+        const released = new Promise<void>((resolve) => (release = resolve));
+        writes.hold = { arrive, released };
+      }
+      cleanups.push(() => release());
+      const setUp = rig.cf.setUpWithToken('cf-api-token');
+      await reached;
+      rig.cf.cancel();
+      release();
+      await setUp;
+      if (stop === 'upload') {
+        await settle();
+        expect(rig.api.uploads).toHaveLength(1);
+        expect(rig.api.calls.filter((call) => call.method === 'DELETE')).toHaveLength(1);
+        expect(rig.api.scripts.has(SCRIPT)).toBe(false);
+        expect(rig.store.getCloudflareConfig()).toBeNull();
+        expect(rig.store.getCloudflareSecrets()).toBeNull();
+        expect(rig.cf.getState()).toMatchObject({ status: 'not-set-up', setUp: false, error: null });
+        expect(rig.dials.count).toBe(0);
+      } else {
+        expect(rig.store.getCloudflareConfig()?.deployedVersion).toBe(RELAY_VERSION);
+        expect(rig.store.getCloudflareSecrets()?.apiToken).toBe('cf-api-token');
+        await vi.waitFor(() => expect(rig.cf.getState()).toMatchObject({ status: 'ready', setUp: true, error: null }));
+        expect(rig.relay.socketCount('host')).toBe(1);
+        expect(rig.api.calls.filter((call) => call.method === 'DELETE')).toEqual([]);
+      }
+      await rig.cf.dispose();
+    }
+  });
+
+  it('Cancel or sharing off during a token sign-in that updates the saved relay keeps asking to sign in, also when the step then fails: the saved sign-in is still the refused one', async () => {
+    const account = `/accounts/${FAKE_ACCOUNT.id}`;
+    const steps = [
+      'GET /accounts?',
+      `GET ${account}/workers/subdomain`,
+      `GET ${account}/workers/scripts/${SCRIPT}/settings`,
+      `PUT ${account}/workers/scripts/${SCRIPT}`,
+      `POST ${account}/workers/scripts/${SCRIPT}/subdomain`,
+    ];
+    const cases = steps.flatMap((step) => [
+      { step, stop: 'cancel', answer: 'ok' },
+      { step, stop: 'cancel', answer: 'fails' },
+      { step, stop: 'sharing-off', answer: 'ok' },
+    ]);
+    for (const { step, stop, answer } of cases) {
+      const at = `${step} / ${stop} / ${answer}`;
+      const seed = seeded({ deployedVersion: 'older' });
+      const rig = await startRig({ seed });
+      rig.api.subdomain = 'alice';
+      rig.api.scripts.set(SCRIPT, true);
+      rig.api.failNext('GET /accounts?', 401, [10000]);
+      rig.cf.sync();
+      await vi.waitFor(() => expect(rig.cf.getState().status).toBe('needs-sign-in'));
+      const held = rig.api.holdNext(step);
+      cleanups.push(() => held.release());
+      const signIn = rig.cf.setUpWithToken('new-token');
+      await held.reached;
+      if (stop === 'cancel') {
+        rig.cf.cancel();
+        expect([at, rig.cf.getState()]).toMatchObject([at, { status: 'needs-sign-in', setUp: true, error: null }]);
+      } else {
+        rig.sharing.on = false;
+      }
+      if (answer === 'fails') rig.api.failNext(step, 500, [10013]);
+      held.release();
+      if (answer === 'fails') await expect(signIn).rejects.toThrow('code 10013');
+      else await signIn;
+      if (stop === 'sharing-off') {
+        expect([at, rig.cf.getState().status]).toEqual([at, 'sharing-off']);
+        rig.sharing.on = true;
+        rig.cf.sync();
+      }
+      await settle();
+      expect([at, rig.store.getCloudflareConfig(), rig.store.getCloudflareSecrets()]).toEqual([
+        at,
+        seed.config,
+        seed.secrets,
+      ]);
+      expect([at, rig.cf.getState()]).toMatchObject([at, { status: 'needs-sign-in', setUp: true, error: null }]);
+      await rig.cf.dispose();
+    }
+  });
+
   it('saves an account name the store reads back: none as the account id, no control characters, at most 256', async () => {
     const names: Array<[string, string]> = [
       ['', FAKE_ACCOUNT.id],
