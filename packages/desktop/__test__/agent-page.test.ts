@@ -797,6 +797,67 @@ describe('page agent type', () => {
     });
     expect(late).toEqual(during.map((html) => [html, 'hidden', ['focus'], true]));
   });
+
+  /** A `<dialog open>` that matches `:modal`, which happy-dom does not know. */
+  function modal(el: Element): Element {
+    Object.defineProperty(el, 'matches', { value: (selector: string) => selector === ':modal' });
+    return el;
+  }
+
+  it('R14 P-1: a field of a modal dialog that another modal dialog opened over, earlier in the page, gets no text and no event', () => {
+    const p = page(
+      '<button>Page</button><dialog id="a" open aria-label="First"><input id="f" aria-label="Name"></dialog>',
+    );
+    modal(p.q('#a'));
+    const ref = controls(p.agent.walk(1).walk).find((c) => c.name === 'Name')!.ref;
+    const field = p.q<HTMLInputElement>('#f');
+    const seen: string[] = [];
+    for (const type of ['focus', 'input', 'change']) field.addEventListener(type, () => seen.push(type));
+    const second = p.doc.createElement('dialog');
+    second.setAttribute('open', '');
+    second.setAttribute('aria-label', 'Second');
+    second.innerHTML = '<button>OK</button>';
+    p.doc.body.prepend(modal(second));
+    // Chromium's hit test keeps to the top layer: the field's point is in the second dialog's backdrop.
+    p.state.hit = second;
+    const reply = p.agent.type(ref, 'Ada');
+    expect([reply.ok ? 'ok' : reply.error, seen, field.value]).toEqual(['covered', [], '']);
+    expect(reply).toMatchObject({ by: { name: 'Second' } });
+    // Where the hit lands in the field, it takes the text.
+    p.state.hit = field;
+    expect(p.agent.type(ref, 'Ada')).toMatchObject({ ok: true });
+    expect(field.value).toBe('Ada');
+  });
+
+  it('R14 P-1: a field the focus does not reach (inert to the browser, or moved on by the page) gets no text and no event', () => {
+    const cases: Array<[string, string, (p: ReturnType<typeof typed>) => void, string[]]> = [
+      [
+        'focus ignored',
+        '<input id="f" aria-label="Name">',
+        (p) => Object.defineProperty(p.field, 'focus', { value: () => undefined }),
+        [],
+      ],
+      [
+        'focus moved on',
+        '<input id="f" aria-label="Name">',
+        (p) => p.field.addEventListener('focus', () => p.q('#next').focus()),
+        ['focus'],
+      ],
+      [
+        'editing host, focus ignored',
+        '<div id="f" contenteditable="true" aria-label="Body">x</div>',
+        (p) => Object.defineProperty(p.field, 'focus', { value: () => undefined }),
+        [],
+      ],
+    ];
+    const got = cases.map(([name, html, change]) => {
+      const p = typed(html);
+      change(p);
+      const reply = p.agent.type(p.ref, 'Ada');
+      return [name, reply.ok ? 'ok' : reply.error, p.seen, p.unchanged()];
+    });
+    expect(got).toEqual(cases.map(([name, , , seen]) => [name, 'hidden', seen, true]));
+  });
 });
 
 describe('page agent key target', () => {

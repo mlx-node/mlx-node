@@ -70,7 +70,8 @@ export type PointResult =
 export type TypeResult =
   | { ok: true; picked: string | null; target: Target }
   | { ok: false; error: 'gone' }
-  | { ok: false; error: 'not-editable' | 'disabled' | 'hidden' | 'no-option'; target: Target };
+  | { ok: false; error: 'not-editable' | 'disabled' | 'hidden' | 'no-option'; target: Target }
+  | { ok: false; error: 'covered'; by: { ref: number } & Target; target: Target; next: number };
 
 export interface PageRead {
   doc: string;
@@ -108,7 +109,8 @@ export interface PageAgent {
    * test found there, past closed shadow roots this world cannot enter.
    */
   hits(ref: number, x: number, y: number, next: number, node?: Node): PointResult;
-  type(ref: number, text: string): TypeResult;
+  /** `next`: as for {@link point}, since a refusal can name what covers the field with a new ref. */
+  type(ref: number, text: string, next?: number): TypeResult;
   /**
    * A key as page events. Enter in a form's text field submits as the browser's own Enter would, unless the page
    * cancels its key down or key press (`keys`), and `none` when the form's default button is disabled; `refused`, with
@@ -655,14 +657,17 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     parentCursor: string;
   }
 
-  /** The open modal dialog of a document, in it or in an open shadow root of it, which makes the rest of it inert. */
-  function modalDialog(doc: Document): Element | null {
-    let found: Element | null = null;
+  /**
+   * The open modal dialogs of a document, in it or in an open shadow root of it. The one on top makes the rest of the
+   * document inert, the others too; the page does not say which one that is.
+   */
+  function modals(doc: Document): Element[] {
+    const found: Element[] = [];
     const look = (root: Document | ShadowRoot, depth: number): void => {
       const dialogs = root.querySelectorAll('dialog[open]');
       for (let i = 0; i < dialogs.length; i += 1) {
         try {
-          if (dialogs[i]!.matches(':modal')) found = dialogs[i]!;
+          if (dialogs[i]!.matches(':modal')) found.push(dialogs[i]!);
         } catch {
           // A DOM without the selector.
         }
@@ -676,6 +681,23 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     };
     look(doc, 0);
     return found;
+  }
+
+  /** The open modal dialog of a document, which makes the rest of it inert. */
+  function modalDialog(doc: Document): Element | null {
+    const open = modals(doc);
+    return open[open.length - 1] ?? null;
+  }
+
+  /** The element or a frame around it is in a document with more than one open modal dialog. */
+  function stacked(el: Element): boolean {
+    let node: Element | null = el;
+    for (let depth = 0; node !== null && depth < 8; depth += 1) {
+      const doc: Document = node.ownerDocument;
+      if (modals(doc).length > 1) return true;
+      node = doc === document ? null : (doc.defaultView?.frameElement ?? null);
+    }
+    return false;
   }
 
   function findModal(): Element | null {
@@ -1055,12 +1077,22 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       b.left + off.x + b.width <= view.w &&
       b.top + off.y + b.height <= view.h;
     if (!inView && !revealed) return { ok: false, error: 'offscreen', target, next };
+    const at = middle(el);
+    if (at === null) return { ok: false, error: 'hidden', target, next };
+    return pointAt(el, target, at.x, at.y);
+  }
+
+  /** The middle of the element's part in the view, in the top document's viewport; null when no part is in it. */
+  function middle(el: Element): { x: number; y: number } | null {
+    const b = m.box(el);
+    if (b === null) return null;
+    const view = m.view(document);
+    const off = frameOffset(el);
     const left = Math.max(0, b.left + off.x);
     const top = Math.max(0, b.top + off.y);
     const right = Math.min(view.w, b.left + off.x + b.width);
     const bottom = Math.min(view.h, b.top + off.y + b.height);
-    if (right <= left || bottom <= top) return { ok: false, error: 'hidden', target, next };
-    return pointAt(el, target, (left + right) / 2, (top + bottom) / 2);
+    return right <= left || bottom <= top ? null : { x: (left + right) / 2, y: (top + bottom) / 2 };
   }
 
   function pointAt(el: Element, target: Target, x: number, y: number, hit = deepHit(x, y)): PointResult {
@@ -1112,8 +1144,10 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     let node: Element | null = el;
     for (let depth = 0; node !== null && depth < 8; depth += 1) {
       const doc: Document = node.ownerDocument;
-      const modal = modalDialog(doc);
-      if (modal !== null && !within(modal, node)) return true;
+      const open = modals(doc);
+      const here = node;
+      // Inside one of several, it is inert unless that one is on top, which only a hit test can tell.
+      if (open.length > 0 && !open.some((modal) => within(modal, here))) return true;
       for (let at: Element | null = node; at !== null; at = up(at)) {
         if (at.hasAttribute('inert') || at.hasAttribute('hidden')) return true;
       }
@@ -1155,12 +1189,37 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return why === 'gone' ? { ok: false, error: 'gone' } : { ok: false, error: why, target };
   }
 
-  function type(ref: number, value: string): TypeResult {
+  /**
+   * Why the field of a type is not the user's to type into now, past {@link unusable}: in a document with several
+   * open modal dialogs, a hit test at its middle (Chromium's keeps to the top one) that does not land in it.
+   */
+  function underModal(el: Element, target: Target): TypeResult | null {
+    if (!stacked(el)) return null;
+    const at = middle(el);
+    const point = at === null ? null : pointAt(el, target, at.x, at.y);
+    if (point !== null && point.ok) return null;
+    return point !== null && point.error === 'covered' ? point : refusal('hidden', target);
+  }
+
+  /** Why the field cannot take text once its focus ran, or null: the focus must be on it. */
+  function focused(el: Element, ref: number, target: Target): TypeResult | null {
+    const why = unusable(el);
+    if (why !== null) return refusal(why, target);
+    const over = underModal(el, target);
+    if (over !== null) return over;
+    // Chromium leaves the focus where it was for an inert field, and the page's focus handlers can move it on.
+    return focusOn(deepActive(el.ownerDocument), ref) ? null : refusal('hidden', target);
+  }
+
+  function type(ref: number, value: string, start = 0): TypeResult {
+    next = Math.max(next, start);
     const el = find(ref);
     if (el === null) return { ok: false, error: 'gone' };
     const target = targetOf(el);
     const why = unusable(el);
     if (why !== null) return refusal(why, target);
+    const over = underModal(el, target);
+    if (over !== null) return over;
     const tag = el.localName;
     const view = el.ownerDocument.defaultView ?? win;
     if (tag === 'select') {
@@ -1189,8 +1248,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     if (tag === 'input' || tag === 'textarea') {
       (el as HTMLElement).focus({ preventScroll: true });
       // The page's focus handlers ran in the call, and can take the field away from the user.
-      const now = unusable(el);
-      if (now !== null) return refusal(now, target);
+      const now = focused(el, ref, target);
+      if (now !== null) return now;
       const proto = tag === 'textarea' ? view.HTMLTextAreaElement.prototype : view.HTMLInputElement.prototype;
       // The prototype's setter, not the element's own: React keeps its own `value` on the element and ignores a set
       // that goes through it.
@@ -1202,8 +1261,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     }
     if (el.hasAttribute('contenteditable')) {
       (el as HTMLElement).focus({ preventScroll: true });
-      const now = unusable(el);
-      if (now !== null) return refusal(now, target);
+      const now = focused(el, ref, target);
+      if (now !== null) return now;
       const doc = el.ownerDocument;
       let done = false;
       try {

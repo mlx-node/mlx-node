@@ -1262,7 +1262,11 @@ export function createDriver(deps: DriverDeps): Driver {
     if (originOf(page.url()) !== origin) return failWithList('page-changed', null, from, control);
     await highlight(ref);
     await sleep(HIGHLIGHT_BEFORE_MS);
-    const done = await write<TypeResult>(`__mlx.type(${ref}, ${JSON.stringify(text)})`, { origin, at }, control);
+    const done = await write<TypeResult>(
+      `__mlx.type(${ref}, ${JSON.stringify(text)}, ${control.next})`,
+      { origin, at },
+      control,
+    );
     if ('why' in done) {
       hideHighlight();
       return done.why === 'page-changed' ? failWithList(done.why, null, from, control) : fail(done.why, null, from);
@@ -1272,6 +1276,10 @@ export function createDriver(deps: DriverDeps): Driver {
     if (!typed.ok) {
       hideHighlight();
       if (typed.error === 'gone') return failWithList('stale-ref', null, from, control);
+      if (typed.error === 'covered') {
+        control.next = Math.max(control.next, typed.next);
+        return missed(typed, from, control);
+      }
       if (typed.error === 'disabled' || typed.error === 'hidden') {
         return failWithList('not-clickable', typed.error, from, control);
       }

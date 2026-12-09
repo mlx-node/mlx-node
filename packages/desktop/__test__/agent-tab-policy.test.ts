@@ -4844,7 +4844,7 @@ describe("R12 C-1: a pause's release never erases a browser-bar Stop", () => {
 });
 
 /** A real driver over the real page agent on a happy-dom page with `html`; every element measures as in view. */
-function livePage(html: string) {
+function livePage(html: string, hit: () => Element | null = () => null) {
   const win = new Window({ url: 'https://example.com/' });
   win.document.body.innerHTML = html;
   const measure: Measure = {
@@ -4852,7 +4852,7 @@ function livePage(html: string) {
     view: () => ({ w: 1000, h: 800, x: 0, y: 0 }),
     shown: (el) => !el.hasAttribute('data-gone'),
     cursor: () => 'auto',
-    at: () => null,
+    at: () => hit(),
     reveal: () => undefined,
     scrolls: () => false,
   };
@@ -4902,6 +4902,44 @@ describe('R12 P-2: a type revalidates its field right before it writes', () => {
     expect(readAgentTabReply(reply)).toEqual(reply);
     expect((q('#f') as HTMLInputElement).value).toBe('');
     expect(seen).toEqual([]);
+  });
+});
+
+describe('R14 P-1: a type into a modal dialog another one opened over is refused, naming what covers it', () => {
+  it('R14 P-1: a field of the lower dialog gets no text, and the type answers not-clickable covered with a ref it can use', async () => {
+    let hit: Element | null = null;
+    const { driver, q, win } = livePage(
+      '<button>Page</button><dialog id="a" open aria-label="First"><input id="f" aria-label="Name"></dialog>',
+      () => hit,
+    );
+    const modal = (el: Element): void => {
+      Object.defineProperty(el, 'matches', { value: (selector: string) => selector === ':modal' });
+    };
+    modal(q('#a'));
+    const control = fakeControl();
+    const listed = await driver.run(snapshot, control);
+    const field = listed.walk?.items.find((item) => item.t === 'c' && item.name === 'Name');
+    if (field === undefined || field.t !== 'c') throw new Error('no field');
+    const seen: string[] = [];
+    for (const type of ['focus', 'input', 'change']) q('#f').addEventListener(type, () => seen.push(type));
+    const second = win.document.createElement('dialog');
+    second.setAttribute('open', '');
+    second.setAttribute('aria-label', 'Second');
+    modal(second as unknown as Element);
+    win.document.body.prepend(second);
+    hit = second as unknown as Element;
+    const after = fakeControl({ next: control.next });
+    const reply = await driver.run(
+      { kind: 'type', ref: field.ref, text: 'Ada', press: null, origin: 'https://example.com', tab: 1 },
+      after,
+    );
+    expect(reply).toMatchObject({ ok: false, code: 'not-clickable' });
+    const reason = reply.ok ? '' : (reply.reason ?? '');
+    const by = Number(reason.slice('covered by [e'.length, reason.indexOf(']')));
+    expect(reason).toBe(`covered by [e${by}] clickable "Second"`);
+    expect(by).toBeLessThan(after.next);
+    expect(readAgentTabReply(reply)).toEqual(reply);
+    expect([(q('#f') as HTMLInputElement).value, seen]).toEqual(['', []]);
   });
 });
 
