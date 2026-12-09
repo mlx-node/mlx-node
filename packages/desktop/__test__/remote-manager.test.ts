@@ -4905,6 +4905,9 @@ describe('RemoteManager: through Cloudflare', () => {
 
   const PAIR_FLOWS = ['code', 'request'] as const;
 
+  const relayNotSaved = (message: string): ApiResponse => ({ ok: false, code: 'E_INTERNAL', status: 500, message });
+  const RELAY_NOT_UPDATED = 'Portato could not update how to reach this device through Cloudflare.';
+
   it('keeps the route of a host paired again with the same relay, with nothing for the relay step to write', async () => {
     const gate = createRelayStepGate();
     let directDown = false;
@@ -4944,7 +4947,7 @@ describe('RemoteManager: through Cloudflare', () => {
 
     for (const flow of PAIR_FLOWS) {
       gate.failRelayStep();
-      expect([flow, (await lan.repair(flow)).ok]).toEqual([flow, false]);
+      expect([flow, await lan.repair(flow)]).toEqual([flow, relayNotSaved(RELAY_NOT_UPDATED)]);
       expect([flow, gate.files]).toEqual([flow, ['config.json', 'secrets.json', 'secrets.json']]);
       expect([flow, lan.relayOfSaved()]).toEqual([flow, relayUrl]);
       expect([flow, await lan.savedRoute()]).toEqual([flow, before]);
@@ -4968,7 +4971,7 @@ describe('RemoteManager: through Cloudflare', () => {
 
     for (const flow of PAIR_FLOWS) {
       gate.failRelayStep();
-      expect([flow, (await lan.repair(flow)).ok]).toEqual([flow, false]);
+      expect([flow, await lan.repair(flow)]).toEqual([flow, relayNotSaved(RELAY_NOT_UPDATED)]);
       expect([flow, gate.files]).toEqual([flow, ['config.json', 'secrets.json', 'config.json']]);
       expect([flow, lan.relayOfSaved()]).toEqual([flow, relayUrl]);
       expect([flow, await lan.savedRoute()]).toEqual([flow, route]);
@@ -4978,6 +4981,59 @@ describe('RemoteManager: through Cloudflare', () => {
     expect((await lan.repair('request')).ok).toBe(true);
     expect(lan.relayOfSaved()).toBeUndefined();
     expect(await lan.savedRoute()).toBeNull();
+  });
+
+  it('tells the user to pair again when a pairing through the relay alone cannot write its relay key or URL, and keeps the saved host', async () => {
+    let failAt = 0;
+    const files: string[] = [];
+    const lan = await pairOnLan({
+      writePrivateFile: async (filePath, content) => {
+        if (failAt > 0) {
+          files.push(basename(filePath));
+          if (files.length === failAt) throw new Error('disk full');
+        }
+        await atomicWritePrivateFile(filePath, content);
+      },
+    });
+    await lan.turnOnCloudflare();
+    cleanups.push(() => {
+      pairs.edit = null;
+    });
+
+    const cases = [
+      ['code', 'key', 3],
+      ['code', 'url', 4],
+      ['relay', 'key', 3],
+      ['relay', 'url', 4],
+    ] as const;
+    for (const [flow, step, at] of cases) {
+      const label = [flow, step];
+      const forgot = await lan.air.manager.handleAction({ action: 'forget-host', hostId: lan.hostId });
+      expect([...label, forgot.ok]).toEqual([...label, true]);
+      const pairingCode = flow === 'code' ? await codeWith(lan, [], true) : '';
+      const token = editNextPairReply((result) => result);
+      files.length = 0;
+      failAt = at;
+      const res =
+        flow === 'code'
+          ? await lan.air.manager.handleAction({ action: 'pair-host', payload: { pairingCode } })
+          : await lan.repair('relay');
+      failAt = 0;
+
+      const again = flow === 'code' ? 'Pair again with a new code.' : 'Send a new request to pair again.';
+      expect([...label, res]).toEqual([
+        ...label,
+        relayNotSaved(`Portato could not save how to reach this device. ${again}`),
+      ]);
+      const written = ['config.json', 'secrets.json', 'secrets.json', ...(step === 'url' ? ['config.json'] : [])];
+      expect([...label, files]).toEqual([...label, written]);
+      const saved = lan.air.manager.getState().savedHosts.find((host) => host.hostId === lan.hostId);
+      expect([...label, saved?.host, saved?.port, saved?.relay]).toEqual([...label, '', 0, undefined]);
+      expect([...label, await savedOnDisk(lan)]).toEqual([
+        ...label,
+        { route: null, relay: undefined, token: await token },
+      ]);
+    }
   });
 
   it("keeps the route of a host paired again while the host cannot read the relay's keys", async () => {

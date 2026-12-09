@@ -161,6 +161,8 @@ export interface CloudflareCredentialSource {
    * refresh token on disk is spent, else the ones in these secrets read from the store.
    */
   savedOAuth(secrets: CloudflareSecrets | null): CloudflareTokens | null;
+  /** Writes rotated tokens whose write failed, with no call to Cloudflare; rejects as that write does. */
+  saveRotation(): Promise<void>;
 }
 
 /** The saved relay and its secrets, with the store revision they were read at. */
@@ -245,19 +247,24 @@ export function createCloudflareCredentials(opts: {
     return { auth: 'oauth', oauth: tokens };
   };
 
+  const saveRotation = async (): Promise<void> => {
+    const pending = unwritten;
+    if (pending === null) return;
+    if (pending.into.revision !== opts.store.getCloudflareRevision()) {
+      unwritten = null;
+      return;
+    }
+    rewriting ??= write(pending.into, pending.oauth).finally(() => {
+      rewriting = null;
+    });
+    await rewriting;
+  };
+
   return {
+    saveRotation,
+
     async get(): Promise<CloudflareCredentials | null> {
-      const pending = unwritten;
-      if (pending !== null) {
-        if (pending.into.revision !== opts.store.getCloudflareRevision()) {
-          unwritten = null;
-        } else {
-          rewriting ??= write(pending.into, pending.oauth).finally(() => {
-            rewriting = null;
-          });
-          await rewriting;
-        }
-      }
+      await saveRotation();
       const current = read();
       if (current === null || 'auth' in current) return current;
       if (refreshing === null) {
@@ -1137,6 +1144,9 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
         let keepSecrets = false;
         let forget = true;
         if (config !== null) {
+          // A forget that removes only the relay leaves the sign-in on disk for the left-behind cleanup to end: that must
+          // be the live grant, not the refresh token a rotation whose write failed has spent.
+          await track(credentials.saveRotation(), rotations);
           // Nothing is forgotten here until Cloudflare has deleted the relay, or answers that it is gone.
           const signInFirst = (): Error => {
             needsSignIn = true;
@@ -1210,9 +1220,14 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
           forget = orphan !== null ? await endSignIn(orphan) : opts.store.getCloudflareSecrets() !== null;
         }
         stopConnector();
+        /** The relay is forgotten but not its secrets: the left-behind cleanup ends the sign-in they hold. */
+        let removedOnly: { err: unknown } | null = null;
         if (forget) {
           try {
             await (keepSecrets ? opts.store.forgetCloudflareRelay() : opts.store.setCloudflare(null, null));
+          } catch (err) {
+            if (config === null || opts.store.getCloudflareConfig() !== null) throw err;
+            removedOnly = { err };
           } finally {
             // A sync during the write still saw the relay saved and dialed the deleted Worker.
             if (opts.store.getCloudflareConfig() === null) stopConnector();
@@ -1225,6 +1240,7 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
         limitResetsAt = null;
         redeployTried = '';
         changed();
+        if (removedOnly !== null) throw removedOnly.err;
         if (ended !== null) endLater(ended, closing);
       } catch (err) {
         if (

@@ -2355,6 +2355,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   const savePairedHost = (
     pairResult: PairCompletionResult,
     otherRelay: RelayEndpoint | null,
+    pairAgain: string,
     build: (existing: SavedRemoteHost | undefined) => SavedRemoteHost,
   ): Promise<SavedRemoteHost> => {
     const hostId = pairResult.hostId;
@@ -2366,7 +2367,15 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       await store.upsertSavedHost(savedHost, pairResult.deviceToken);
       const pairedRelay = pairResult.relay === undefined ? otherRelay : pairResult.relay;
       if ((pairedRelay !== null || pairResult.relay === null) && hostRelayPings.get(hostId) !== pairing) {
-        await store.setHostRelay(hostId, pairedRelay, () => forgetsOf(hostId) === forgets);
+        await store
+          .setHostRelay(hostId, pairedRelay, () => forgetsOf(hostId) === forgets)
+          .catch(() => {
+            throw new Error(
+              savedHost.host.length > 0
+                ? 'Portato could not update how to reach this device through Cloudflare.'
+                : `Portato could not save how to reach this device. ${pairAgain}`,
+            );
+          });
       }
       return savedHost;
     };
@@ -2490,7 +2499,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         return mapPairingError(lastError ?? new Error('Failed to reach remote host.'));
       }
 
-      const savedHost = await savePairedHost(pairResult, codeRelay, (existing) => ({
+      const savedHost = await savePairedHost(pairResult, codeRelay, 'Pair again with a new code.', (existing) => ({
         hostId: pairResult.hostId,
         name: pairResult.name,
         kind: 'portato',
@@ -2579,7 +2588,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       return mapPairingError(err);
     }
 
-    const savedHost = await savePairedHost(pairResult, relay, (existing) => {
+    const savedHost = await savePairedHost(pairResult, relay, 'Send a new request to pair again.', (existing) => {
       const discoveredMatch = discoveredPeers.find((peer) => peer.hostId === pairResult.hostId);
       const knownAddresses = dedupeStrings([
         host,
