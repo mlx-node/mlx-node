@@ -1068,7 +1068,7 @@ export function pageAgent(
           continue;
         }
       }
-      if (hit.localName === 'iframe') {
+      if (hit.localName === 'iframe' || hit.localName === 'frame') {
         let doc: Document | null = null;
         try {
           doc = (hit as HTMLIFrameElement).contentDocument;

@@ -828,6 +828,33 @@ describe('page agent point', () => {
     expect(agent.point(1, walked.next)).toMatchObject({ ok: true, target: { role: 'button', name: 'In' } });
   });
 
+  it('F-1: hits a link inside a same-origin frame of a frameset, not the frame; a frame itself is never hit', () => {
+    const win = new Window({ url: 'https://example.com/' });
+    const doc = win.document as unknown as Document;
+    const frameset = doc.createElement('frameset');
+    frameset.innerHTML = '<frame title="f"><frame title="ads">';
+    doc.documentElement.replaceChild(frameset, doc.body);
+    const [own, ads] = Array.from(frameset.querySelectorAll('frame'));
+    const inner = new Window({ url: 'https://example.com/inner' });
+    inner.document.body.innerHTML = '<a href="/x">Classes</a>';
+    const link = inner.document.querySelector('a') as unknown as Element;
+    Object.defineProperty(own, 'contentDocument', { value: inner.document });
+    Object.defineProperty(ads, 'contentDocument', { value: null });
+    const { state, measure } = fakeMeasure();
+    const agent = pageAgent(win as unknown as PageWindow, PAGE_CAPS, measure);
+    const walked = agent.walk(1);
+    expect(controls(walked.walk).map((c) => `${c.ref}:${c.role}:${c.name}`)).toEqual(['1:link:Classes']);
+    state.hit = own!;
+    state.at.set(inner.document, link);
+    const hit = { ok: true, x: 60, y: 20, target: shown('link', 'Classes'), next: walked.next };
+    expect(agent.point(1, walked.next)).toEqual(hit);
+    expect(agent.hits(1, 60, 20, walked.next)).toEqual(hit);
+    expect(agent.hits(1, 60, 20, walked.next, link as unknown as Node)).toEqual(hit);
+    state.hit = ads!;
+    expect(agent.point(1, walked.next)).toMatchObject({ ok: false, error: 'covered', by: { ref: 2, name: 'ads' } });
+    expect(agent.point(2, 3)).toMatchObject({ ok: false, error: 'opaque', target: shown('clickable', 'ads') });
+  });
+
   it('measures a target out of view without scrolling; reveal scrolls it to the middle, where it is measured again', () => {
     const { agent, q, state } = page('<button data-box="10,2000,100,20">Far</button>');
     agent.walk(1);
