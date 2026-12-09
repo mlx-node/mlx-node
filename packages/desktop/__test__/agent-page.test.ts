@@ -393,6 +393,12 @@ describe('page agent read', () => {
       'https://example.com/preview/',
     );
   });
+
+  it('R9 merge: names no base past the URL cap, since links against a cut base go elsewhere', () => {
+    const long = `<base href="/p/${'b'.repeat(100)}/"><a href="x">x</a>`;
+    expect(page(long, { urlMaxChars: 100 }).agent.html().base).toBe('');
+    expect(page(long, { urlMaxChars: 200 }).agent.html().base).toBe(`https://example.com/p/${'b'.repeat(100)}/`);
+  });
 });
 
 describe('page agent point', () => {

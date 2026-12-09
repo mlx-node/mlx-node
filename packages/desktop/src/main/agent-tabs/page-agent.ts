@@ -78,7 +78,10 @@ export interface PageRead {
   title: string;
   html: string;
   text: string;
-  /** `document.baseURI`: where the links of `html` go. */
+  /**
+   * `document.baseURI`: where the links of `html` go. Empty past the URL cap, since links against a cut one go
+   * elsewhere.
+   */
   base: string;
   /** The HTML or text went past its cap and was cut there. */
   htmlCut: boolean;
@@ -1310,13 +1313,14 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     const all = document.documentElement?.outerHTML ?? '';
     const body = document.body;
     const inner = body === null ? '' : (body.innerText ?? body.textContent ?? '');
+    const base = document.baseURI;
     return {
       doc: agent.doc,
       url: win.location.href.slice(0, caps.urlMaxChars),
       title: document.title.slice(0, caps.titleMaxChars),
       html: all.slice(0, caps.htmlMaxChars),
       text: inner.slice(0, caps.textMaxChars),
-      base: document.baseURI,
+      base: base.length > caps.urlMaxChars ? '' : base,
       htmlCut: all.length > caps.htmlMaxChars,
       textCut: inner.length > caps.textMaxChars,
     };

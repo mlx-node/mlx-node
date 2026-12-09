@@ -1010,6 +1010,16 @@ describe("R9 P-4: a page's own title or address never makes the Control Panel dr
     expect(reply.walk).not.toBeNull();
   });
 
+  it('R9 merge: a read whose address and base are both near 2 MiB answers a result the Control Panel reads, with no base', async () => {
+    const { win, driver } = titledPage();
+    win.history.pushState(null, '', `/?${'q'.repeat(2 * 1024 * 1024 - 'https://example.com/?'.length)}`);
+    const reply = await driver.run({ kind: 'read' }, fakeControl());
+    expect(readAgentTabReply(reply)).toEqual(reply);
+    if (!reply.ok || reply.read === null) throw new Error('no read');
+    expect(reply.page.url.length).toBe(2 * 1024 * 1024);
+    expect(reply.read).toMatchObject({ base: '', text: 'Results' });
+  });
+
   it('R9 P-4: MAIN cuts a list past the room its facts leave from its end, and marks it cut', async () => {
     const url = `https://example.com/?${'q'.repeat(2 * 1024 * 1024 - 'https://example.com/?'.length)}`;
     const item = (ref: number): WalkItem => ({
