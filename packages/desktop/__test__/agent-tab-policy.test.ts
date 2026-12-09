@@ -2811,6 +2811,22 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
     }
   });
 
+  it("B-3: a type into a field named only by its placeholder, which the field's focus handler clears, writes the text and presses Enter, as a real key and as page events", async () => {
+    for (const focus of [async () => 'f-1', async () => null]) {
+      const page = focusedField('<form id="a"><input id="q" placeholder="Search"><button>Go</button></form>');
+      page.q('#q').addEventListener('focus', () => page.q('#q').setAttribute('placeholder', ''));
+      expect(await typeSearch(page, focus)).toMatchObject({
+        ok: true,
+        page: { target: { name: 'Search' }, pressed: 'Enter' },
+      });
+      expect((page.q('#q') as HTMLInputElement).value).toBe('cats');
+      const note = focusedField('<div id="q" contenteditable="true" role="textbox" aria-placeholder="Search"></div>');
+      note.q('#q').addEventListener('focus', () => note.q('#q').removeAttribute('aria-placeholder'));
+      expect(await typeSearch(note, focus)).toMatchObject({ ok: true, page: { pressed: 'Enter' } });
+      expect(note.q('#q').textContent).toBe('cats');
+    }
+  });
+
   it('R18 P-4: a type of a text an optional number field would drop is refused, with no input or change event and no Enter', async () => {
     for (const focus of [async () => 'f-1', async () => null]) {
       const page = focusedField(
