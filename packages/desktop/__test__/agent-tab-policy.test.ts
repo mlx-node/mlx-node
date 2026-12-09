@@ -7222,6 +7222,31 @@ describe('S-1: an act goes to its ref only while the ref has the role and name t
   });
 });
 
+describe('R25 N-1: a slotted button is named from the text its slot shows', () => {
+  it('R25 N-1: a click on a slotted button whose assigned text changed since the list sends no input, and answers page-changed', async () => {
+    let hit: Element | null = null;
+    const page = livePage('<x-btn id="h">Keep account</x-btn>', () => hit);
+    const root = page.q('#h').attachShadow({ mode: 'open' });
+    root.innerHTML = '<button><slot>Continue</slot></button>';
+    hit = root.querySelector('button') as unknown as Element;
+    const control = fakeControl();
+    const listed = await page.driver.run(snapshot, control);
+    const button = listed.walk?.items.find((i) => i.t === 'c' && i.role === 'button');
+    if (button === undefined || button.t !== 'c') throw new Error('no button');
+    expect(button.name).toBe('Keep account');
+    const clicks: string[] = [];
+    root.querySelector('button')!.addEventListener('click', () => clicks.push('click'));
+    page.q('#h').textContent = 'Delete account';
+    const reply = await page.driver.run(
+      { kind: 'click', ref: button.ref, origin: 'https://example.com', tab: 1, seen: seenOf(button) },
+      fakeControl({ next: control.next }),
+    );
+    expect(reply).toMatchObject({ ok: false, code: 'page-changed', reason: null });
+    expect(reply.walk?.items).toContainEqual(expect.objectContaining({ ref: button.ref, name: 'Delete account' }));
+    expect([page.sent.filter((method) => method.startsWith('Input.')), clicks]).toEqual([[], []]);
+  });
+});
+
 describe('M-1: the Control Panel and MAIN agree on the item a click or type carries', () => {
   it('M-1: a click and a type the host builds from its newest list reach MAIN as sent and go through, names at the walk cap included; an op without its seen key is no call', async () => {
     const ORIGIN = 'https://example.com';

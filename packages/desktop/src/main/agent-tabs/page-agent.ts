@@ -501,12 +501,12 @@ export function pageAgent(
     return out;
   }
 
-  /** The flat-tree children: an open shadow root's, a slot's assigned elements, else the element's own. */
+  /** The flat-tree children: an open shadow root's, a slot's assigned nodes (text too), else the element's own. */
   function kids(el: Element): ArrayLike<Node> {
     const root = el.shadowRoot;
     if (root !== null) return root.childNodes;
     if (el.localName === 'slot') {
-      const assigned = (el as HTMLSlotElement).assignedElements({ flatten: true });
+      const assigned = (el as HTMLSlotElement).assignedNodes({ flatten: true });
       if (assigned.length > 0) return assigned;
     }
     return el.childNodes;
@@ -2141,16 +2141,6 @@ export function pageAgent(
       }
     }
 
-    function readKids(el: Element): ArrayLike<Node> {
-      const root = el.shadowRoot;
-      if (root !== null) return root.childNodes;
-      if (el.localName === 'slot') {
-        const assigned = (el as HTMLSlotElement).assignedNodes({ flatten: true });
-        if (assigned.length > 0) return assigned;
-      }
-      return el.childNodes;
-    }
-
     /**
      * `open`: the element's flat-tree parent lays out its children. Chromium lays out a part `content-visibility` skips
      * for a Range all the same, so a node with no box of its own (text, `display: contents`) is read only where it is
@@ -2206,7 +2196,7 @@ export function pageAgent(
         part ??= { from: steps.length, to: null, whole: false };
         parts.article = part;
       }
-      const list = readKids(el);
+      const list = kids(el);
       let summary = tag === 'details';
       for (let i = 0; i < list.length && !cut; i += 1) {
         const node = list[i]!;
