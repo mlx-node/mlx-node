@@ -1567,9 +1567,9 @@ export function pageAgent(
   function unusable(el: Element): 'gone' | 'not-editable' | 'disabled' | 'hidden' | null {
     if (!el.isConnected) return 'gone';
     const role = roleOf(el);
-    if (role === null || !EDITABLE_ROLES.has(role)) return 'not-editable';
-    if (isDisabled(el) || (el as HTMLInputElement).readOnly === true) return 'disabled';
     const tag = el.localName;
+    if (role === null || !(EDITABLE_ROLES.has(role) || (role === 'listbox' && tag === 'select'))) return 'not-editable';
+    if (isDisabled(el) || (el as HTMLInputElement).readOnly === true) return 'disabled';
     if (tag !== 'select' && tag !== 'input' && tag !== 'textarea' && (el as HTMLElement).isContentEditable !== true)
       return 'not-editable';
     return inert(el) || !visible(el) || m.box(el) === null ? 'hidden' : null;

@@ -1421,6 +1421,28 @@ describe('page agent type', () => {
     expect(agent.type(1, 'Korea, N', 0, country)).toMatchObject({ ok: true, picked: 'Korea, North' });
   });
 
+  it('L-1: a native select listed as a listbox (multiple, or size over 1) takes a pick by label; a disabled one refuses', () => {
+    const { agent, q } = page(
+      '<select multiple aria-label="Fruits"><option>Apple</option><option selected>Pear</option><option>Plum</option></select><select size="4" aria-label="Size"><option>Small</option><option>Large</option></select><select multiple disabled aria-label="Off"><option>One</option></select>',
+    );
+    const walk = agent.walk(1).walk;
+    expect(controls(walk).map((c) => `${c.role}:${c.name}`)).toEqual(['listbox:Fruits', 'listbox:Size', 'listbox:Off']);
+    const fruits = q<HTMLSelectElement>('select[multiple]');
+    const changes: string[] = [];
+    fruits.addEventListener('change', () => changes.push('change'));
+    expect(agent.type(1, 'plum', 0, seenOf(walk, 1))).toMatchObject({ ok: true, picked: 'Plum' });
+    expect(Array.from(fruits.selectedOptions).map((o) => o.text)).toEqual(['Pear', 'Plum']);
+    expect(changes).toEqual(['change']);
+    expect(agent.type(2, 'Lar', 0, seenOf(walk, 2))).toMatchObject({ ok: true, picked: 'Large' });
+    expect(q<HTMLSelectElement>('select[size]').value).toBe('Large');
+    expect(agent.type(3, 'One', 0, seenOf(walk, 3))).toEqual({
+      ok: false,
+      error: 'disabled',
+      target: shown('listbox', 'Off'),
+    });
+    expect(q<HTMLSelectElement>('select[disabled]').selectedIndex).toBe(-1);
+  });
+
   describe('R17 P-2: a pick matches whole option labels, never ones cut for display', () => {
     const long = 'a'.repeat(200);
     function pick() {
