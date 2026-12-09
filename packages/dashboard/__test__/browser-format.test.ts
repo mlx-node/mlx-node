@@ -481,6 +481,18 @@ describe('browser format: read', () => {
     expect(learned(stored)).toEqual([]);
   });
 
+  it('R10 sweep H1: a read the agent cut at its MCP output cap learns no prefix of the address its cut split', () => {
+    const text = readText(facts(), uncut('', `${'word '.repeat(200)}https://example.com.au/deal and more`), 0, null);
+    expect(text.split('\n')[3]!.endsWith('; end of page')).toBe(true);
+    // `mcp_truncate.rs`: the text cut at the cap (bytes), then the agent's note; the part line still says end of page.
+    const cap = text.indexOf('https://example.com.au') + 'https://example.com'.length;
+    const stored = `${text.slice(0, cap)}\n\n[MCP output truncated: showing first 1.5 KB of 1.6 KB. Full output written to: /s/mcp/c1.txt.]`;
+    expect(ledgerAdds(stored).flatMap((add) => ('text' in add ? scanAddresses(add.text) : []))).toEqual([]);
+    expect(ledgerAdds(text).flatMap((add) => ('text' in add ? scanAddresses(add.text) : []))).toContain(
+      'https://example.com.au/deal',
+    );
+  });
+
   it('S3-1: Markdown the converter stopped at its work cap ends before the word the stop split and says the rest was not read', () => {
     const read = uncut(
       `<body><p>${'<b>x</b>'.repeat(29_998)} https://example.com<wbr>.au/deal and more</p></body>`,

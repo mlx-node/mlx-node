@@ -452,6 +452,12 @@ export function readText(facts: PageFacts, read: AgentTabRead, offset: number, f
 export type LedgerAdd = { url: string } | { text: string };
 
 /**
+ * What the agent's `use_tool` writes after a result it cut at its MCP output cap (`mcp_truncate.rs`), the stored
+ * result's only mark of that cut: the part line still names the end it had.
+ */
+const AGENT_CUT_NOTE = '\n\n[MCP output truncated: ';
+
+/**
  * Whether a read part's body was cut out of the page text at its start or its end. A page part names its start, and
  * says `next offset` only before the end of the text, which itself ends before a word a cut of the page split; a find
  * body ends before the word its cut split ({@link readPart}).
@@ -466,9 +472,10 @@ function readCuts(part: string): { head: boolean; tail: boolean } {
 
 /**
  * What one result text adds to the session's address ledger: the page address it shows whole (a cut one ends with
- * `…`), and a read part's body without a word a cut touches; nothing for a step sent before the user took over or
- * stopped. The live call and a reload or rewind both read the text the model got through this, so a ledger rebuilt
- * from the kept results holds exactly what the live one did.
+ * `…`), and a read part's body without a word a cut touches, the agent's cut of a kept result too
+ * ({@link AGENT_CUT_NOTE}); nothing for a step sent before the user took over or stopped. The live call and a reload or
+ * rewind both read the text the model got through this, so a ledger rebuilt from the kept results holds exactly what
+ * the live one did.
  */
 export function ledgerAdds(text: string): LedgerAdd[] {
   const result = parseBrowserResultText(text);
@@ -478,7 +485,9 @@ export function ledgerAdds(text: string): LedgerAdd[] {
   if (url !== null && !url.endsWith('…')) adds.push({ url });
   if (result.kind === 'text') {
     const cuts = readCuts(result.part);
-    const body = withoutEdgeWords(result.body, cuts.head, cuts.tail);
+    const agentCut = result.body.indexOf(AGENT_CUT_NOTE);
+    const kept = agentCut === -1 ? result.body : result.body.slice(0, agentCut);
+    const body = withoutEdgeWords(kept, cuts.head, cuts.tail || agentCut !== -1);
     if (body !== '') adds.push({ text: body });
   }
   return adds;
