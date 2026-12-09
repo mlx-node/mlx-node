@@ -2674,6 +2674,7 @@ function fakeDriver(run: ReplyOf): Driver {
     blocked: () => undefined,
     crashed: () => undefined,
     hideHighlight: () => undefined,
+    agentDrives: () => undefined,
   };
 }
 
@@ -3622,6 +3623,50 @@ describe('S-2: what happens while the user has the tab never reaches the agent',
     bound.window('https://example.com/pop', 'load');
     release();
     expect(await look).toMatchObject({ ok: true, page: { events: [WINDOW] } });
+  });
+});
+
+describe("R11 Q-b: the file picker is caught only while the agent drives, so the user's own picker shows", () => {
+  it('R11 Q-b: turns the file picker interception off when the user may use the tab and on when the agent drives it again (probed on Electron 45.5.0)', async () => {
+    const h = harness();
+    h.setAutoAttach(false);
+    const held = heldCdp();
+    const driver = createDriver({ cdp: held.cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const caught = (): unknown =>
+      held.sent.filter((s) => s.method === 'Page.setInterceptFileChooserDialog').at(-1)?.params.enabled;
+    const opening = h.call('t1', open);
+    await vi.waitFor(() => expect(h.ticketOf()).not.toBeNull());
+    const ticket = h.ticketOf()!;
+    h.tabs.takeTicket(ticket);
+    h.tabs.attach(
+      (p) => p === agentPartition('c1'),
+      () => driver,
+    );
+    expect(await opening).toMatchObject({ ok: true });
+    const got: Array<[string, unknown]> = [['open', caught()]];
+    h.tabs.userAction(ticket, 'take-over');
+    got.push(['take-over', caught()]);
+    // A debugger the crashed page took comes back with the user's setting.
+    await driver.start();
+    got.push(['setup while the user has the tab', caught()]);
+    h.tabs.userAction(ticket, 'hand-back');
+    got.push(['hand-back', caught()]);
+    h.tabs.userAction(ticket, 'stop');
+    got.push(['stop', caught()]);
+    expect(await h.call('t2', snapshot)).toMatchObject({ ok: true });
+    got.push(['a new owner', caught()]);
+    await h.call('t2', { kind: 'release' });
+    await h.call('t1', { kind: 'release' });
+    got.push(['the last owner ended', caught()]);
+    expect(got).toEqual([
+      ['open', true],
+      ['take-over', false],
+      ['setup while the user has the tab', false],
+      ['hand-back', true],
+      ['stop', false],
+      ['a new owner', true],
+      ['the last owner ended', false],
+    ]);
   });
 });
 

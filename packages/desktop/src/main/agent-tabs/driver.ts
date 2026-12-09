@@ -164,6 +164,8 @@ export interface Driver {
   blocked(url: string, why: Exclude<AgentNavigation, 'allow'>): void;
   crashed(): void;
   hideHighlight(): void;
+  /** The agent drives the tab: only then is the page's file picker caught, so the user's own picker shows. */
+  agentDrives(on: boolean): void;
 }
 
 export interface DriverDeps {
@@ -510,6 +512,13 @@ export function createDriver(deps: DriverDeps): Driver {
   let crashesAtInput = 0;
   /** The page as the running op found it. */
   let opFrom: Before | null = null;
+  let drives = false;
+  let started = false;
+
+  /** Sent in order before the op's later commands, which is enough: Chromium applies it as it comes (probed). */
+  function catchPicker(): Promise<unknown> {
+    return send('Page.setInterceptFileChooserDialog', { enabled: drives });
+  }
 
   function acted(control: OpControl): void {
     if (!inputSent) crashesAtInput = crashes;
@@ -1333,8 +1342,9 @@ export function createDriver(deps: DriverDeps): Driver {
 
   return {
     async start() {
+      started = true;
       await send('Page.enable');
-      await send('Page.setInterceptFileChooserDialog', { enabled: true });
+      await catchPicker();
       await send('DOM.enable');
       await send('Overlay.enable');
     },
@@ -1416,5 +1426,10 @@ export function createDriver(deps: DriverDeps): Driver {
       world = null;
     },
     hideHighlight,
+    agentDrives(on) {
+      if (on === drives) return;
+      drives = on;
+      if (started) void catchPicker().catch(() => undefined);
+    },
   };
 }
