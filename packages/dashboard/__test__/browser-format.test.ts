@@ -467,6 +467,20 @@ describe('browser format: read', () => {
     expect(learned(0, 'deal')).toEqual([]);
   });
 
+  it('R10 H-1: a find body cut at the read cap holds no cut word, so a stored copy the agent shortened learns no prefix of the cut address', () => {
+    const pdf = `data:application/pdf;base64,${'A'.repeat(3_002)}`;
+    const head = `Deal ${pdf} ${'word '.repeat(1_789)}`;
+    expect(head.length + 'https://example.com'.length).toBe(READ_MAX_CHARS);
+    const text = readText(facts(), uncut('', `${head}https://example.com.au/deal and more`), 0, 'deal');
+    // The agent's `use_tool` keeps the result with each PDF data URI swapped for a shorter stand-in.
+    const stored = text.replace(pdf, '[PDF attachment removed — 2 KB]');
+    expect(stored.length).toBeLessThan(text.length - 2_900);
+    const learned = (t: string): string[] =>
+      ledgerAdds(t).flatMap((add) => ('text' in add ? scanAddresses(add.text) : []));
+    expect(learned(text)).toEqual([]);
+    expect(learned(stored)).toEqual([]);
+  });
+
   it('S3-1: Markdown the converter stopped at its work cap ends before the word the stop split and says the rest was not read', () => {
     const read = uncut(
       `<body><p>${'<b>x</b>'.repeat(29_998)} https://example.com<wbr>.au/deal and more</p></body>`,

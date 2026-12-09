@@ -1631,7 +1631,7 @@ describe('browser read cuts in the address ledger', () => {
       expect(first.text.endsWith(`\n${head}https://example.com`)).toBe(true);
       const nested = await read(text.indexOf('https://evil'), null);
       const found = await read(0, 'word');
-      expect(found.text.endsWith('https://example.com')).toBe(true);
+      expect(found.text.endsWith(`\n\n${head}`)).toBe(true);
       const note = await read(0, 'note');
       const live = fake.host.ledger(sessionId)!;
       for (const cut of ['https://example.com', 'https://evil.example/x']) expect(live.has(cut)).toBe(false);

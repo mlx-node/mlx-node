@@ -395,7 +395,9 @@ function capRead(text: string): string {
  * The page as Markdown, cleaned and cut like a `web_fetch` page: its part from `offset`, or the paragraphs with `find`.
  * Its links are the addresses the tab goes to: resolved against the document's base, fragment kept. A text cut before
  * the end of the page (MAIN cut the HTML or text it came from, the converter stopped at its work cap, or it passed
- * `PAGE_MAX_CHARS`) ends before the word the cut may have split, and its last part says the rest was not read.
+ * `PAGE_MAX_CHARS`) ends before the word the cut may have split, and its last part says the rest was not read. So does
+ * a find body whose one paragraph passed the read cap: the agent may keep the result shortened, so no reader of it can
+ * tell the cut from its length.
  */
 export function readPart(
   read: AgentTabRead,
@@ -422,7 +424,7 @@ export function readPart(
       const next = body === '' ? p : `${body}\n\n${p}`;
       if (capRead(next) !== next) {
         if (shown === 0) {
-          body = capRead(p);
+          body = withoutEdgeWords(capRead(p), false, true);
           shown = 1;
         }
         break;
@@ -451,14 +453,11 @@ export type LedgerAdd = { url: string } | { text: string };
 
 /**
  * Whether a read part's body was cut out of the page text at its start or its end. A page part names its start, and
- * says `next offset` only before the end of the text, which itself ends before a word a cut of the page split
- * ({@link readPart}); a find body is cut only when its one paragraph passed the read cap, so a body at the cap counts as
- * cut.
+ * says `next offset` only before the end of the text, which itself ends before a word a cut of the page split; a find
+ * body ends before the word its cut split ({@link readPart}).
  */
-function readCuts(part: string, body: string): { head: boolean; tail: boolean } {
-  if (!part.startsWith('characters ')) {
-    return { head: false, tail: body.length >= READ_MAX_CHARS - 1 || byteLength(body) >= READ_MAX_BYTES - 3 };
-  }
+function readCuts(part: string): { head: boolean; tail: boolean } {
+  if (!part.startsWith('characters ')) return { head: false, tail: false };
   return {
     head: !part.startsWith('characters 0-'),
     tail: !part.endsWith('; end of page') && !part.endsWith('; rest of page not read'),
@@ -478,7 +477,7 @@ export function ledgerAdds(text: string): LedgerAdd[] {
   const adds: LedgerAdd[] = [];
   if (url !== null && !url.endsWith('…')) adds.push({ url });
   if (result.kind === 'text') {
-    const cuts = readCuts(result.part, result.body);
+    const cuts = readCuts(result.part);
     const body = withoutEdgeWords(result.body, cuts.head, cuts.tail);
     if (body !== '') adds.push({ text: body });
   }
