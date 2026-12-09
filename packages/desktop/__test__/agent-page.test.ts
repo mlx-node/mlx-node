@@ -1475,3 +1475,69 @@ describe('page agent keys', () => {
     expect(seen).toEqual([]);
   });
 });
+
+describe('R14 M2: with several modal dialogs open, the one on top is the one a hit test finds, or none is picked', () => {
+  /**
+   * Two open modal dialogs: `First` (`#a`, a field and a button) last in the page, `Second` (`#b`, OK) opened over it
+   * earlier in the page, which the page's order does not show. `hit` is what the hit test finds at any point.
+   */
+  function stackedPage(hit: 'first' | 'second' | 'none') {
+    const p = page(
+      '<button id="page">Page</button><dialog id="b" open aria-label="Second"><button id="ok">OK</button></dialog><dialog id="a" open aria-label="First"><input id="f" aria-label="Name"><button id="go">Go</button></dialog>',
+    );
+    for (const id of ['#a', '#b']) {
+      Object.defineProperty(p.q(id), 'matches', { value: (selector: string) => selector === ':modal' });
+    }
+    p.state.hit = hit === 'none' ? null : p.q(hit === 'first' ? '#go' : '#ok');
+    return p;
+  }
+
+  it('R14 M2: the list keeps to the dialog the hit test finds on top, and to the page when it finds none', () => {
+    const got = (['second', 'first', 'none'] as const).map((hit) => {
+      const walk = stackedPage(hit).agent.walk(1).walk;
+      return [hit, walk.modal, controls(walk).map((c) => c.name)];
+    });
+    expect(got).toEqual([
+      ['second', 'Second', ['OK']],
+      ['first', 'First', ['Name', 'Go']],
+      ['none', null, ['Page', 'OK', 'Name', 'Go']],
+    ]);
+  });
+
+  it('R14 M2: of several aria-modal dialogs, the list keeps to the one the hit test finds on top', () => {
+    const p = page(
+      '<button>Page</button><div role="dialog" aria-modal="true" aria-label="Top"><button id="t">Yes</button></div><div role="dialog" aria-modal="true" aria-label="Under"><button>No</button></div>',
+    );
+    p.state.hit = p.q('#t');
+    const walk = p.agent.walk(1).walk;
+    expect([walk.modal, controls(walk).map((c) => c.name)]).toEqual(['Top', ['Yes']]);
+    p.state.hit = null;
+    expect(p.agent.walk(1).walk.modal).toBeNull();
+  });
+
+  it('R14 M2: Tab moves inside the dialog on top, and is refused with no event when no dialog is known on top', () => {
+    const top = stackedPage('second');
+    top.q('#ok').focus();
+    expect(top.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'focus' });
+    expect(top.doc.activeElement?.id).toBe('ok');
+
+    const unknown = stackedPage('none');
+    unknown.q('#ok').focus();
+    const seen: string[] = [];
+    unknown.q('#ok').addEventListener('keydown', () => seen.push('keydown'));
+    expect(unknown.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'refused' });
+    expect([unknown.doc.activeElement?.id, seen]).toEqual(['ok', []]);
+  });
+
+  it('R14 M2: a key sends no event to a focused control of the dialog under the one on top', () => {
+    const p = stackedPage('second');
+    p.q('#go').focus();
+    const seen: string[] = [];
+    for (const type of ['keydown', 'keyup', 'click']) p.q('#go').addEventListener(type, () => seen.push(type));
+    expect(p.agent.pageKey(pageKeyOf('Space'))).toEqual({ done: 'refused' });
+    expect(seen).toEqual([]);
+    p.state.hit = p.q('#go');
+    expect(p.agent.pageKey(pageKeyOf('Space'))).toEqual({ done: 'keys' });
+    expect(seen).toEqual(['keydown', 'keyup', 'click']);
+  });
+});

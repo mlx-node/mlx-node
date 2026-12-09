@@ -116,8 +116,9 @@ export interface PageAgent {
    * cancels its key down or key press (`keys`), and `none` when the form's default button is disabled; `refused`, with
    * no event sent, when the form has no submit button and more than one field that takes Enter, where the browser would
    * submit nothing and the page's own key handlers decide; also when `typed` is given and the focus is no longer on it,
-   * and for a Tab whose focus or next stop is in a document or shadow root this world cannot read. Any other key clicks
-   * or scrolls only where the browser's own would, and not once the page cancelled its events.
+   * for a Tab whose focus or next stop is in a document or shadow root this world cannot read, or whose page has several
+   * modal dialogs open and none known on top, and for a focused element a hit test does not find on top of several.
+   * Any other key clicks or scrolls only where the browser's own would, and not once the page cancelled its events.
    */
   pageKey(key: PageKey, typed?: number): { done: 'focus' | 'submit' | 'keys' | 'none' | 'refused' };
   /**
@@ -683,10 +684,31 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return found;
   }
 
-  /** The open modal dialog of a document, which makes the rest of it inert. */
-  function modalDialog(doc: Document): Element | null {
+  /**
+   * The open modal dialog that makes the rest of a document inert. With several, the one a hit test at its own middle
+   * lands in, since Chromium's keeps to the top one; undefined when that names not one.
+   */
+  function modalDialog(doc: Document): Element | null | undefined {
     const open = modals(doc);
-    return open[open.length - 1] ?? null;
+    return open.length <= 1 ? (open[0] ?? null) : onTopOf(open);
+  }
+
+  /** Of several dialogs, the only one a hit test at its own middle lands in; undefined when not one. */
+  function onTopOf(list: Element[]): Element | undefined {
+    let top: Element | undefined;
+    for (const el of list) {
+      if (!landsIn(el)) continue;
+      if (top !== undefined) return undefined;
+      top = el;
+    }
+    return top;
+  }
+
+  /** A hit test at the middle of the element's part in view lands in it or in what it holds. */
+  function landsIn(el: Element): boolean {
+    const at = middle(el);
+    const hit = at === null ? null : deepHit(at.x, at.y);
+    return hit !== null && within(el, hit);
   }
 
   /** The element or a frame around it is in a document with more than one open modal dialog. */
@@ -700,17 +722,19 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return false;
   }
 
+  /** The dialog the list keeps to; null, so the list keeps the page, when several are open and none is known on top. */
   function findModal(): Element | null {
     const dialog = modalDialog(document);
-    if (dialog !== null) return dialog;
+    if (dialog !== null) return dialog ?? null;
     const marked = document.querySelectorAll('[aria-modal="true"]');
-    for (let i = marked.length - 1; i >= 0; i -= 1) {
+    const open: Element[] = [];
+    for (let i = 0; i < marked.length; i += 1) {
       const el = marked[i]!;
       const role = firstWord(attr(el, 'role'));
       if ((role === 'dialog' || role === 'alertdialog') && !hiddenByAttr(el) && visible(el) && m.box(el) !== null)
-        return el;
+        open.push(el);
     }
-    return null;
+    return open.length <= 1 ? (open[0] ?? null) : (onTopOf(open) ?? null);
   }
 
   function walk(start: number): { walk: Walk; next: number; url: string; title: string } {
@@ -1423,8 +1447,11 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
           add(el.tabIndex, [{ el, at, opaque: true }]);
           return;
         }
-        const inner = modalDialog(doc) ?? doc.documentElement;
-        if (inner !== null) add(el.tabIndex, tabScope([inner], walk, depth + 1));
+        const modal = modalDialog(doc);
+        // Several dialogs open and none known on top: the order cannot be worked out.
+        if (modal === undefined) walk.lost = true;
+        const inner = modal ?? doc.documentElement;
+        if (inner !== null && !walk.lost) add(el.tabIndex, tabScope([inner], walk, depth + 1));
         return;
       }
       const root = el.shadowRoot;
@@ -1459,7 +1486,9 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
    */
   function nextStop(from: Element | null, back: boolean): HTMLElement | null | undefined {
     if (from !== null && OPAQUE_TAGS.has(from.localName)) return undefined;
-    const start = modalDialog(document) ?? document.documentElement;
+    const modal = modalDialog(document);
+    if (modal === undefined) return undefined;
+    const start = modal ?? document.documentElement;
     if (start === null) return null;
     const walk: TabWalk = { from, fromAt: -1, count: 0, lost: false };
     let order: Stop[];
@@ -1508,7 +1537,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     } catch {
       // A DOM without the selector.
     }
-    return disabled || inert(el) || !visible(el);
+    // Under one of several open modal dialogs it is inert, which only a hit test tells.
+    return disabled || inert(el) || !visible(el) || (stacked(el) && !landsIn(el));
   }
 
   /** One key event at `target`, as the browser's own key sends it: false when the page cancelled it. */
