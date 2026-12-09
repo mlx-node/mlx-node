@@ -168,12 +168,15 @@ export type AgentTabErrorCode =
  * A read's HTML and text; a `…Cut` flag says MAIN cut that string at its cap or to fit the reply. `base`: the
  * document's base URL (`document.baseURI`) as the read saw it, which a `<base>` element can move off the page address:
  * the links of `html` go where they resolve against it. Empty when it is past Chromium's URL cap or does not fit beside
- * the facts, since a cut one sends links elsewhere: then no link of the read resolves.
+ * the facts, since a cut one sends links elsewhere: then no link of the read resolves. `utf8`: the document's encoding
+ * (`document.characterSet`) is UTF-8. On any other page the tab writes the non-ASCII characters of a link's query in
+ * that encoding, which the Control Panel cannot, so such a link is text only.
  */
 export interface AgentTabRead {
   html: string;
   text: string;
   base: string;
+  utf8: boolean;
   htmlCut: boolean;
   textCut: boolean;
 }

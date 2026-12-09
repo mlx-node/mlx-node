@@ -551,6 +551,7 @@ function heldCdp(
       url?: string;
       title?: string;
       base?: string;
+      utf8?: boolean;
       htmlCut?: boolean;
       textCut?: boolean;
     };
@@ -599,6 +600,7 @@ function heldCdp(
         url: 'https://example.com/',
         title: 'Example',
         base: 'https://example.com/',
+        utf8: true,
         htmlCut: false,
         textCut: false,
         ...answers.read,
@@ -919,6 +921,7 @@ describe("a read fits the Control Panel's reply limit", () => {
       html: '',
       text: 't'.repeat(limits.REPLY_MAX_CHARS - url.length - 'Example'.length - 'https://example.com/'.length),
       base: 'https://example.com/',
+      utf8: true,
       htmlCut: true,
       textCut: true,
     });
@@ -1019,6 +1022,14 @@ describe("R9 P-4: a page's own title or address never makes the Control Panel dr
     if (!reply.ok || reply.read === null) throw new Error('no read');
     expect(reply.page.url.length).toBe(2 * 1024 * 1024);
     expect(reply.read).toMatchObject({ base: '', text: 'Results' });
+  });
+
+  it('R13 H-2 charset: a read of a page not in UTF-8 says so, in a result the Control Panel reads', async () => {
+    const { win, driver } = titledPage();
+    win.document.body.insertAdjacentHTML('afterbegin', '<meta charset="windows-1252">');
+    const reply = await driver.run({ kind: 'read' }, fakeControl());
+    expect(readAgentTabReply(reply)).toEqual(reply);
+    expect(reply).toMatchObject({ ok: true, read: { utf8: false, text: 'Results' } });
   });
 
   it('R9 P-4: MAIN cuts a list past the room its facts leave from its end, and marks it cut', async () => {

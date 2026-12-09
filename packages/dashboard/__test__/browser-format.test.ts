@@ -458,7 +458,7 @@ describe('browser format: changed', () => {
 
 /** A read MAIN cut nowhere. */
 function uncut(html: string, text: string) {
-  return { html, text, base: 'https://example.com/', htmlCut: false, textCut: false };
+  return { html, text, base: 'https://example.com/', utf8: true, htmlCut: false, textCut: false };
 }
 
 describe('browser format: read', () => {
@@ -598,6 +598,31 @@ describe('browser format: read', () => {
     }
   });
 
+  it('R13 H-2 charset: on a page not in UTF-8 a read writes a link whose query holds non-ASCII as text only; other links and UTF-8 pages keep theirs', () => {
+    // The tab writes the query in the page's encoding (windows-1252: é is %E9); the URL parser here writes UTF-8.
+    const UTF8_FORM = 'https://example.com/s?q=caf%C3%A9';
+    const kept: Array<[string, string]> = [
+      ['/s?q=cafe', 'https://example.com/s?q=cafe'],
+      ['/café?q=1', 'https://example.com/caf%C3%A9?q=1'],
+      ['/s?q=1#café', 'https://example.com/s?q=1#caf%C3%A9'],
+      ['/s?q=caf%C3%A9', UTF8_FORM],
+    ];
+    const anchors = [...kept.map(([href]) => href), '/s?q=café']
+      .map((href, i) => `<a href="${href}">L${String(i)}</a>`)
+      .join(' ');
+    const page = `<html><body><main><p>${'Notes. '.repeat(40)}</p><p>${anchors}</p></main></body></html>`;
+    const links = kept.map(([, goes], i) => `[L${String(i)}](${goes})`).join(' ');
+    const latin = readText(facts(), { ...uncut(page, ''), utf8: false }, 0, null);
+    expect(latin).toContain(`${links} L${String(kept.length)}`);
+    const ledger = new AddressLedger();
+    for (const add of ledgerAdds(latin.replace(`[L3](${UTF8_FORM})`, 'L3'))) {
+      if ('text' in add) ledger.addBrowserText(add.text);
+    }
+    expect(ledger.allowsBrowserOpen(UTF8_FORM)).toBe(false);
+    const utf8 = readText(facts(), uncut(page, ''), 0, null);
+    expect(utf8).toContain(`${links} [L${String(kept.length)}](${UTF8_FORM})`);
+  });
+
   it('R11 H-2: a read writes a link with ( or ) in angle brackets and one with a back-tick as text only; web_fetch keeps its links', () => {
     const hrefs = [
       'https://docs.example/export?name=Q4).csv',
@@ -696,6 +721,8 @@ describe('browser reply reader', () => {
       { ...ok, read: { ...uncut('', ''), htmlCut: 1 } },
       { ...ok, read: { ...uncut('', ''), textCut: null } },
       { ...ok, read: { ...uncut('', ''), base: null } },
+      { ...ok, read: { ...uncut('', ''), utf8: 'UTF-8' } },
+      { ...ok, read: { html: '', text: '', base: '', htmlCut: false, textCut: false } },
       { ...ok, read: { html: '', text: '', htmlCut: false, textCut: false } },
       { ...ok, image: { data: 'not base64!', width: 1, height: 1 } },
       { ...ok, image: { data: 'A'.repeat(1_398_104), width: 1, height: 1 } },

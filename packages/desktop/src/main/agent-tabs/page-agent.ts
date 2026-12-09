@@ -83,6 +83,8 @@ export interface PageRead {
    * elsewhere.
    */
   base: string;
+  /** `document.characterSet` is UTF-8: on any other page the non-ASCII characters of a link's query go out in it. */
+  utf8: boolean;
   /** The HTML or text went past its cap and was cut there. */
   htmlCut: boolean;
   textCut: boolean;
@@ -1650,6 +1652,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       html: all.slice(0, caps.htmlMaxChars),
       text: inner.slice(0, caps.textMaxChars),
       base: base.length > caps.urlMaxChars ? '' : base,
+      utf8: document.characterSet === 'UTF-8',
       htmlCut: all.length > caps.htmlMaxChars,
       textCut: inner.length > caps.textMaxChars,
     };

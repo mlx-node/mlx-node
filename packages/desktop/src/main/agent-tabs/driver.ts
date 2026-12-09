@@ -255,6 +255,7 @@ function fitRead(read: PageRead, page: PageFacts): AgentTabRead {
     html,
     text,
     base,
+    utf8: read.utf8,
     htmlCut: read.htmlCut || html.length < read.html.length,
     textCut: read.textCut || text.length < read.text.length,
   };

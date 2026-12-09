@@ -290,14 +290,35 @@ function exactAttributeValue(raw: string): string | null {
   return out + raw.slice(copied);
 }
 
-/** `browser`: decoded exactly ({@link exactAttributeValue}) and with its fragment, as the tab goes to it. */
-function linkAddress(href: string, base?: string, browser = false): string | null {
+/** A browser tab's read; `utf8`: the page's encoding is UTF-8, the one the URL parser here writes a query in. */
+interface BrowserRead {
+  utf8: boolean;
+}
+
+/**
+ * Whether an href's query (from its first `?` to its first `#`) holds a character past ASCII: the tab writes those in
+ * the page's encoding.
+ */
+function queryPastAscii(value: string): boolean {
+  const mark = value.indexOf('?');
+  const hash = value.indexOf('#');
+  if (mark === -1 || (hash !== -1 && hash < mark)) return false;
+  const end = hash === -1 ? value.length : hash;
+  for (let i = mark + 1; i < end; i++) if (value.charCodeAt(i) > 0x7f) return true;
+  return false;
+}
+
+/**
+ * `browser`: decoded exactly ({@link exactAttributeValue}) and with its fragment, as the tab goes to it; null when the
+ * page is not in UTF-8 and the query holds a character past ASCII.
+ */
+function linkAddress(href: string, base?: string, browser: BrowserRead | null = null): string | null {
   if (base === undefined) return null;
-  const value = browser ? exactAttributeValue(href) : decodeHtmlEntities(href);
-  if (value === null) return null;
+  const value = browser !== null ? exactAttributeValue(href) : decodeHtmlEntities(href);
+  if (value === null || (browser !== null && !browser.utf8 && queryPastAscii(value))) return null;
   try {
     const url = new URL(value, base);
-    if (!browser) url.hash = '';
+    if (browser === null) url.hash = '';
     const address = url.href;
     return fetchAllowed(address) ? address : null;
   } catch {
@@ -338,9 +359,9 @@ class Blocks {
   private blockLinks: OpenLink[] = [];
   private currentLink: OpenLink | null = null;
   private readonly base?: string;
-  private readonly browser: boolean;
+  private readonly browser: BrowserRead | null;
 
-  constructor(base?: string, browser = false) {
+  constructor(base?: string, browser: BrowserRead | null = null) {
     this.base = base;
     this.browser = browser;
   }
@@ -367,7 +388,7 @@ class Blocks {
     if (tag.name !== 'a') return;
     const href =
       this.pre || this.code > 0 ? null : linkAddress(tag.attributes.get('href') ?? '', this.base, this.browser);
-    const address = href !== null && this.browser ? browserDestination(href) : href;
+    const address = href !== null && this.browser !== null ? browserDestination(href) : href;
     if (address === null) {
       this.anchors.push(null);
       return;
@@ -540,7 +561,7 @@ function scan(
   work: Work,
   range?: Container,
   base?: string,
-  browser = false,
+  browser: BrowserRead | null = null,
 ): { title: string; text: string } {
   const blocks = new Blocks(base, browser);
   let title = '';
@@ -611,7 +632,7 @@ function documentTitle(html: string): string {
 export function htmlTextWithCut(
   html: string,
   base?: string,
-  browser = false,
+  browser: BrowserRead | null = null,
 ): { title: string; text: string; cut: boolean } {
   const work = { used: 0 };
   const regions = containers(html, work);

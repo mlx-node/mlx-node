@@ -404,6 +404,11 @@ describe('page agent read', () => {
     );
   });
 
+  it("R13 H-2 charset: says whether the document's encoding is UTF-8, the one a link's query goes out in", () => {
+    expect(page('<p>x</p>').agent.html().utf8).toBe(true);
+    expect(page('<meta charset="windows-1252"><a href="/s?q=café">x</a>').agent.html().utf8).toBe(false);
+  });
+
   it('R9 merge: names no base past the URL cap, since links against a cut base go elsewhere', () => {
     const long = `<base href="/p/${'b'.repeat(100)}/"><a href="x">x</a>`;
     expect(page(long, { urlMaxChars: 100 }).agent.html().base).toBe('');

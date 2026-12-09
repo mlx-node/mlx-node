@@ -406,7 +406,7 @@ export function readPart(
   offset: number,
   find: string | null,
 ): { part: BrowserTextPart; body: string } {
-  const converted = htmlTextWithCut(read.html, read.base, true);
+  const converted = htmlTextWithCut(read.html, read.base, { utf8: read.utf8 });
   let markdown = converted.text;
   let cut = read.htmlCut || converted.cut;
   if (markdown.trim().length < READ_FALLBACK_CHARS) {
