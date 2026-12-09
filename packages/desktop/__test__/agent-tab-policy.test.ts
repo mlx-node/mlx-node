@@ -10,6 +10,7 @@ import { AddressLedger, scanAddresses } from '../../dashboard/src/chat/agent/add
 import { ledgerAdds, type LedgerAdd, readText } from '../../dashboard/src/chat/browser-host/format.js';
 import { readAgentTabAnswer, readAgentTabReply } from '../../dashboard/src/chat/browser-host/reply.js';
 import { BrowserService } from '../../dashboard/src/chat/browser-host/service.js';
+import type { BrowserCall } from '../../dashboard/src/chat/browser/args.js';
 import * as wire from '../../dashboard/src/chat/browser/main-wire.js';
 import type {
   AgentTabAnswer,
@@ -7049,5 +7050,98 @@ describe('S-1: an act goes to its ref only while the ref has the role and name t
     );
     expect(typed).toMatchObject({ ok: true, page: { target: { ref: page.field.ref, name: 'Comment' } } });
     expect((page.q('#t') as HTMLTextAreaElement).value).toBe('Done');
+  });
+});
+
+describe('M-1: the Control Panel and MAIN agree on the item a click or type carries', () => {
+  it('M-1: a click and a type the host builds from its newest list reach MAIN as sent and go through, names at the walk cap included; an op without its seen key is no call', async () => {
+    const ORIGIN = 'https://example.com';
+    let hit: Element | null = null;
+    // 300 UTF-16 units, cut at 200 by the walk; the label's cut splits its last character.
+    const page = livePage(
+      `<button id="b">${'🙂'.repeat(150)}</button><textarea id="t" aria-label="${'a'.repeat(199)}🙂"></textarea>`,
+      () => hit,
+    );
+    hit = page.q('#b') as unknown as Element;
+    const shared = fakeControl();
+    const reached: AgentTabOp[] = [];
+    const control: BrowserControl = {
+      call: async (_id, request) => {
+        const read = readAgentTabRequest(JSON.parse(JSON.stringify(request)));
+        if (read === null) throw new Error('MAIN refuses the call');
+        reached.push(read.op);
+        const reply = await page.driver.run(read.op, shared);
+        return readAgentTabAnswer(JSON.parse(JSON.stringify({ reply, admitted: true, tab: 1 })));
+      },
+      abort: () => undefined,
+      onEvent: () => () => undefined,
+    };
+    const service = new BrowserService({ dir: join(mkdtempSync(join(tmpdir(), 'mlxm1-')), 'browser'), control });
+    service.attach({
+      session: () => ({ conv: 'c1', images: false }),
+      allowsOpen: () => true,
+      ledgerAdd: () => undefined,
+      holdCap: () => undefined,
+    });
+    try {
+      await service.fresh();
+      const key = service.issueKey('chat')!;
+      const signal = new AbortController().signal;
+      const run = async (call: BrowserCall, seen: wire.RefSeen | null): Promise<string> =>
+        (
+          await service.run(
+            {
+              key,
+              mode: 'chat',
+              conv: 'c1',
+              owner: 't1',
+              origin: ORIGIN,
+              tab: service.refTab('c1'),
+              seen,
+              gen: 0,
+              call,
+            },
+            signal,
+          )
+        ).text;
+      await run({ tool: 'browser_snapshot', offset: 0, find: null }, null);
+      // As the agent host reads a ref's item when it allows the call.
+      const seenAt = (role: string): { ref: string; seen: wire.RefSeen } => {
+        for (let n = 1; n < 10; n += 1) {
+          const info = service.describeRef('c1', `e${n}`);
+          if (info?.role === role) return { ref: `e${n}`, seen: { role: info.role, name: info.name } };
+        }
+        throw new Error(`no ${role} listed`);
+      };
+      const button = seenAt('button');
+      const field = seenAt('textbox');
+      expect([button.seen.name, field.seen.name]).toEqual(['🙂'.repeat(100), `${'a'.repeat(199)}\ud83d`]);
+
+      const clicked = await run({ tool: 'browser_click', ref: button.ref }, button.seen);
+      expect(clicked.startsWith('BROWSER_ERROR'), clicked).toBe(false);
+      expect(page.sent.filter((method) => method === 'Input.dispatchMouseEvent')).toHaveLength(3);
+      const typed = await run({ tool: 'browser_type', ref: field.ref, text: 'Done', press: null }, field.seen);
+      expect(typed.startsWith('BROWSER_ERROR'), typed).toBe(false);
+      expect((page.q('#t') as HTMLTextAreaElement).value).toBe('Done');
+      expect(reached.slice(1)).toEqual([
+        { kind: 'click', ref: Number(button.ref.slice(1)), origin: ORIGIN, tab: 1, seen: button.seen },
+        {
+          kind: 'type',
+          ref: Number(field.ref.slice(1)),
+          text: 'Done',
+          press: null,
+          origin: ORIGIN,
+          tab: 1,
+          seen: field.seen,
+        },
+      ]);
+
+      for (const op of reached.slice(1)) {
+        const { seen: _, ...bare } = op as Extract<AgentTabOp, { kind: 'click' | 'type' }>;
+        expect(readAgentTabRequest({ conv: 'c1', mode: 'chat', owner: 't1', gen: 0, op: bare }), op.kind).toBeNull();
+      }
+    } finally {
+      await service.close();
+    }
   });
 });
