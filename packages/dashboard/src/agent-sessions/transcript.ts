@@ -2869,6 +2869,8 @@ function finishTool(acc: ToolAcc): void {
         : mcp !== null
           ? fieldText(mcp.text)
           : fieldText(acc.rawOutput);
+  if (mcp !== null) acc.entry.server = mcp.server;
+  else delete acc.entry.server;
   if (bash !== null && bash.exitCode !== null && bash.exitCode !== 0) acc.entry.exitCode = bash.exitCode;
   else delete acc.entry.exitCode;
   if (bash !== null && bash.signal !== null && bash.signal !== '') acc.entry.signal = bash.signal;

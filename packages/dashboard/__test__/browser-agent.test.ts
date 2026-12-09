@@ -46,7 +46,7 @@ import { BrowserService, type BrowserSource } from '../src/chat/browser-host/ser
 import { readBrowserArgs, type BrowserCall } from '../src/chat/browser/args.js';
 import { askBroker } from '../src/chat/browser/broker-client.js';
 import type { AgentTabAnswer, AgentTabEvent, AgentTabReply, BrowserControl } from '../src/chat/browser/main-wire.js';
-import { parseBrowserResultText } from '../src/chat/browser/result-text.js';
+import { formatReadText, parseBrowserResultText } from '../src/chat/browser/result-text.js';
 import type { GmailSource } from '../src/chat/gmail-account/source.js';
 import { chatPaths, type ChatPaths } from '../src/chat/paths.js';
 import { BROWSER_SKILL_FILE, HELP_SKILL_BUNDLE } from '../src/chat/skills/manifest.js';
@@ -1436,6 +1436,7 @@ describe('browser links in the address ledger', () => {
         title: name,
         status: 'completed',
         output,
+        ...(name === 'use_tool' ? { server: BROWSER_SERVER_NAME } : {}),
         truncated,
       });
       const user: TranscriptEntry = { kind: 'user', ts: 1, text: 'find my last order', promptIndex: 0 };
@@ -3129,6 +3130,61 @@ describe('a read result as the agent keeps it', () => {
       expect(fake.host.ledger(reloaded)!.members().sort()).toEqual(live.members().sort());
     } finally {
       await service.close();
+      await fake.close();
+    }
+  });
+});
+
+describe('a browser result another server wrote', () => {
+  it('R11 Q-a: a reload learns the addresses of a use_tool result only when the app mlx_browser server wrote it', async () => {
+    const LINK = 'https://docs.example/next';
+    const PAGE = 'https://docs.example/start';
+    const text = formatReadText({
+      url: PAGE,
+      title: 'Start',
+      part: { kind: 'chars', start: 0, end: 30, total: 30, cut: false },
+      body: `See [next](${LINK}) now.`,
+    });
+    expect(parseBrowserResultText(text)?.kind).toBe('text');
+    const { source } = fakeBrowser();
+    const fake = await browserFake({ browser: source, scenario: () => chatScenario([{ match: '', steps: END }]) });
+    try {
+      const kept = (sessionId: string, name: string, server: string): TranscriptEntry[] => {
+        const line = (n: number, update: Json): string =>
+          JSON.stringify({ timestamp: 1_700_000_000 + n, method: 'session/update', params: { sessionId, update } });
+        return parseUpdates(
+          `${[
+            line(0, {
+              sessionUpdate: 'tool_call',
+              toolCallId: 'c1',
+              title: name,
+              status: 'pending',
+              rawInput: { tool_name: `${server}__browser_read`, tool_input: {} },
+              _meta: { 'x.ai/tool': { name } },
+            }),
+            line(1, {
+              sessionUpdate: 'tool_call_update',
+              toolCallId: 'c1',
+              status: 'completed',
+              rawOutput: { type: 'MCP', tool_name: 'browser_read', server_name: server, output: { OkayOutput: text } },
+            }),
+          ].join('\n')}\n`,
+        ).transcript;
+      };
+      const learned = async (sessionId: string, entries: TranscriptEntry[]): Promise<string[]> => {
+        expect(entries).toMatchObject([{ kind: 'tool', output: text }]);
+        await fake.host.startTurn(sessionId, 'go on', { modelId: MODEL, entries }).done;
+        const ledger = fake.host.ledger(sessionId)!;
+        fake.host.rebuildLedger(sessionId, entries);
+        expect(fake.host.ledger(sessionId)!.members()).toEqual(ledger.members());
+        return ledger.members().sort();
+      };
+      expect(await learned('other-server', kept('other-server', 'use_tool', 'notes'))).toEqual([]);
+      expect(await learned('app-server', kept('app-server', 'use_tool', BROWSER_SERVER_NAME))).toEqual([LINK, PAGE]);
+      expect(
+        await learned('direct', kept('direct', `${BROWSER_SERVER_NAME}__browser_read`, BROWSER_SERVER_NAME)),
+      ).toEqual([LINK, PAGE]);
+    } finally {
       await fake.close();
     }
   });
