@@ -3467,14 +3467,11 @@ impl LayerKVPool {
         inner.layers.iter().any(|layer| {
             layer.planes().any(|(plane, buffer)| {
                 let expected = bytes.of(plane).saturating_mul(blocks);
-                if buffer.length() > expected {
-                    return true;
-                }
                 #[cfg(not(target_os = "macos"))]
                 if buffer.has_reclaimable_vmm_tail(expected) {
                     return true;
                 }
-                false
+                buffer.length() > expected
             })
         })
     }
