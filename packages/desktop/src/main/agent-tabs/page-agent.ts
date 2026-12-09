@@ -947,11 +947,62 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return false;
   }
 
-  function isLabelOf(hit: Element, el: Element): boolean {
-    const labels = (el as HTMLInputElement).labels;
-    if (labels === null || labels === undefined) return false;
-    for (let i = 0; i < labels.length; i += 1) if (within(labels[i]!, hit)) return true;
+  /** An element that takes a click as its own: a control, a field, a frame, or a focusable or scripted element. */
+  function interactive(el: Element): boolean {
+    const tag = el.localName;
+    if (OPAQUE_TAGS.has(tag) || tag === 'button' || tag === 'select' || tag === 'textarea' || tag === 'label')
+      return true;
+    if (tag === 'summary') return true;
+    if (tag === 'input') return inputType(el) !== 'hidden';
+    if ((tag === 'a' || tag === 'area') && el.hasAttribute('href')) return true;
+    if ((tag === 'video' || tag === 'audio') && el.hasAttribute('controls')) return true;
+    if (tag === 'img' && el.hasAttribute('usemap')) return true;
+    const role = roleOf(el);
+    if (role !== null && CONTROL_ROLES.has(role)) return true;
+    return el.hasAttribute('onclick') || (el.hasAttribute('tabindex') && (el as HTMLElement).tabIndex >= 0);
+  }
+
+  /**
+   * `el` sits in `top`'s own shadow tree, at any depth: how `top` is built, not a control of its own. A frame there
+   * still sends the click into its own document.
+   */
+  function builtInto(el: Element, top: Element): boolean {
+    if (OPAQUE_TAGS.has(el.localName)) return false;
+    let root = el.getRootNode();
+    for (let guard = 0; root.nodeType === 11 && guard < 32; guard += 1) {
+      const host = (root as ShadowRoot).host;
+      if (host === top) return true;
+      root = host.getRootNode();
+    }
     return false;
+  }
+
+  /**
+   * Whose click a hit is against `top`: true when the hit is `top` or a plain part of it; the innermost control between
+   * them when there is one, since that control takes the click; null when the hit is not inside `top`.
+   */
+  function claim(top: Element, hit: Element): true | Element | null {
+    let taker: Element | null = null;
+    let node: Element | null = hit;
+    for (let guard = 0; node !== null && guard < 4096; guard += 1) {
+      if (node === top) return taker ?? true;
+      if (taker === null && interactive(node) && !builtInto(node, top)) taker = node;
+      node = up(node);
+    }
+    return null;
+  }
+
+  /** As {@link claim}, for the target and then each of its labels: a label's click goes to the target. */
+  function claimOf(el: Element, hit: Element): true | Element | null {
+    let taker = claim(el, hit);
+    if (taker === true) return true;
+    const labels = (el as HTMLInputElement).labels;
+    for (let i = 0; labels !== null && labels !== undefined && i < labels.length; i += 1) {
+      const own = claim(labels[i]!, hit);
+      if (own === true) return true;
+      taker ??= own;
+    }
+    return taker;
   }
 
   function targetOf(el: Element): Target {
@@ -1003,10 +1054,11 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
 
   function pointAt(el: Element, target: Target, x: number, y: number, hit = deepHit(x, y)): PointResult {
     if (hit === null) return { ok: false, error: 'hidden', target, next };
-    // A click there goes into the frame's own document, maybe another site's, even when the frame is inside the target.
-    const opaque = OPAQUE_TAGS.has(hit.localName);
-    if (!opaque && (within(el, hit) || isLabelOf(hit, el))) return { ok: true, x, y, target, next };
-    const cover = opaque ? hit : coverOf(hit);
+    // A control inside the target or its label takes the click as its own: a link in a checkbox's label opens the
+    // link. A frame inside them sends it into its own document, maybe another site's.
+    const taker = claimOf(el, hit);
+    if (taker === true) return { ok: true, x, y, target, next };
+    const cover = taker ?? coverOf(hit);
     const by = { ref: assign(cover), ...targetOf(cover) };
     return { ok: false, error: 'covered', by, target, next };
   }

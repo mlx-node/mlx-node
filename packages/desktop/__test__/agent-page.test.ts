@@ -504,6 +504,60 @@ describe('page agent point', () => {
     expect(agent.point(1, 2, true)).toMatchObject({ ok: true, x: 60, y: 310 });
   });
 
+  it('R13 P-1: a control inside the label at the click point is a cover, never a hit of the label', () => {
+    const cases: Array<[string, string]> = [
+      ['<a href="/terms">terms</a>', 'link:terms'],
+      // happy-dom lists a wrapping label among a button's labels whatever its `for`.
+      ['<button type="button" aria-label="terms">terms</button>', 'button:terms'],
+      ['<span role="button">terms</span>', 'button:terms'],
+      ['<span tabindex="0">terms</span>', 'clickable:terms'],
+      ['<input type="date" aria-label="When">', 'clickable:When'],
+      ['<span contenteditable="true" aria-label="Note">x</span>', 'textbox:Note'],
+    ];
+    const got = cases.map(([inner]) => {
+      const { agent, q, state } = page(
+        `<label for="c">I agree to the ${inner}<b>now</b></label><input type="checkbox" id="c" aria-label="Agree">`,
+      );
+      const walked = agent.walk(1).walk;
+      const box = controls(walked).find((c) => c.role === 'checkbox')!.ref;
+      const control = q('label > :first-child');
+      state.hit = control;
+      const point = agent.point(box, 9);
+      const hits = agent.hits(box, 60, 20, 9, control);
+      state.hit = q('b');
+      const plain = agent.point(box, 9).ok;
+      const cover = (r: ReturnType<PageAgent['point']>): string =>
+        !r.ok && r.error === 'covered' ? `${r.by.role}:${r.by.name}` : r.ok ? 'ok' : r.error;
+      return [inner, cover(point), cover(hits), plain];
+    });
+    expect(got).toEqual(cases.map(([inner, by]) => [inner, by, by, true]));
+  });
+
+  it("R13 M4: a control of its own inside the target is a cover; the target's own shadow tree is the target", () => {
+    const { agent, q, state } = page(
+      '<div role="tab" aria-label="Doc"><b>Doc</b><button aria-label="Close">x</button></div><div id="h"></div>',
+    );
+    const host = q('#h');
+    host.setAttribute('role', 'button');
+    host.setAttribute('aria-label', 'Pay');
+    host.innerHTML = '<a href="/terms">terms</a>';
+    const root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = '<button id="own">Pay now</button><slot></slot>';
+    const walked = agent.walk(1).walk;
+    const ref = (name: string): number => controls(walked).find((c) => c.name === name)!.ref;
+    const hit = (target: string, at: Element): string => {
+      state.hit = at;
+      const r = agent.point(ref(target), 9);
+      return !r.ok && r.error === 'covered' ? `${r.by.role}:${r.by.name}` : r.ok ? 'ok' : r.error;
+    };
+    expect([
+      hit('Doc', q('b')),
+      hit('Doc', q('button')),
+      hit('Pay', root.querySelector('#own')!),
+      hit('Pay', q('a')),
+    ]).toEqual(['ok', 'button:Close', 'ok', 'link:terms']);
+  });
+
   it('R12 M2: reveal scrolls nothing for a target that became inert, hidden or disabled since it was measured', () => {
     const cases: Array<[string, (q: (selector: string) => HTMLElement) => void]> = [
       ['inert', (q) => q('#box').setAttribute('inert', '')],
