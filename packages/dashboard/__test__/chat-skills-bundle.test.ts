@@ -151,6 +151,18 @@ describe('skills bundle', () => {
     expect(flat).toContain('a type leaves the key out (no "and pressed Tab")');
   });
 
+  it('browser-tools: R22 T-1 a Tab is declined whenever the app cannot give the tab the keyboard, not only while the user types', () => {
+    const text = readFileSync(join(SKILLS, 'own/portato/skills/browser-tools/SKILL.md'), 'utf8');
+    const flat = text
+      .split('\n')
+      .map((line) => line.trim())
+      .join(' ');
+    expect(flat).not.toContain('While the user is typing in Portato, a press');
+    expect(flat).toContain(
+      'When Portato cannot give the tab the keyboard (the user is typing in the app, or the tab is not in front), a press answers not-clickable',
+    );
+  });
+
   it('browser-tools: R22 A-1 a ref from an older page answers page-changed or stale-ref, and the item is picked again from the fresh list', () => {
     const text = readFileSync(join(SKILLS, 'own/portato/skills/browser-tools/SKILL.md'), 'utf8');
     const lines = text.split('\n');

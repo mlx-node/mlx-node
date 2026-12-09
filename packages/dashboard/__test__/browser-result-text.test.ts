@@ -160,11 +160,14 @@ describe('browser result text: errors', () => {
     expect(parseBrowserResultText(net)).toMatchObject({ code: 'load-failed', reason: 'ERR_NAME_NOT_RESOLVED' });
   });
 
-  it('R19 A-4: a Tab refused because the user is typing in the app keeps its reason line', () => {
-    const reason = 'the user is typing in the app; click the next item instead';
+  it('R22 T-1: a Tab the app cannot give the keyboard for (user typing, tab not in front, Peek hidden) keeps its reason line, which does not say the user is typing', () => {
+    const reason = 'the app cannot give this tab the keyboard now; click the next item instead';
     const text = formatErrorText('not-clickable', reason);
     expect(text.split('\n')[2]).toBe(`reason: ${reason}`);
     expect(parseBrowserResultText(text)).toMatchObject({ kind: 'error', code: 'not-clickable', reason });
+    expect(BROWSER_ERROR_REASONS['not-clickable']).not.toContain(
+      'the user is typing in the app; click the next item instead',
+    );
   });
 
   it('leaves out a reason the code may not carry, and a page for a code with no fresh list', () => {
