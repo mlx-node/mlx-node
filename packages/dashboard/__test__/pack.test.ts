@@ -60,6 +60,8 @@ const JS_URL_PREFIXES = [
   'https://api-dashboard.search.brave.com',
   'https://www.firecrawl.dev/app',
   'https://cli.github.com',
+  // Settings › Integrations › 1Password: Get the app.
+  'https://1password.com/downloads/',
   // What's new: Full changelog.
   'https://portato.si/changelog',
   // What's new 0.0.32: the web search demo's example page, shown as text.
@@ -71,6 +73,8 @@ const JS_URL_PREFIXES = [
   // Gmail: Open in Gmail on a sent draft and Check in Gmail (Sent mail) of a draft whose delivery is unknown, in the
   // draft's account (`/mail/u/<address>/`): links the person opens, not requests.
   'https://mail.google.com/mail/u/',
+  // Password book: the text of a login whose only website is http, never a request.
+  'http://{host}',
 ];
 
 function endsWith(name: string, suffix: string): boolean {
@@ -207,6 +211,7 @@ const DEPENDENCIES = [
   '@mlx-node/server',
   '@napi-rs/keyring',
   'drizzle-orm',
+  'tldts',
 ];
 const DEV_DEPENDENCIES = [
   '@fontsource-variable/geist',

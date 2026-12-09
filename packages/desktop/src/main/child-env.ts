@@ -176,3 +176,69 @@ function modelsDirEnv(modelsDir: string | null): Record<string, string> {
   // indistinguishable from a bug at every point in between.
   return modelsDir === null ? {} : { [MODELS_DIR]: modelsDir };
 }
+
+/** What the 1Password helper keeps of MAIN's environment: where home is, and how the OS finds its session. */
+const ONEPASSWORD_PASSED: Readonly<Record<'darwin' | 'linux' | 'win32', readonly string[]>> = {
+  darwin: ['HOME', 'USER', 'LOGNAME', 'TMPDIR', 'LANG'],
+  linux: [
+    'HOME',
+    'USER',
+    'LOGNAME',
+    'TMPDIR',
+    'LANG',
+    'XDG_RUNTIME_DIR',
+    'DBUS_SESSION_BUS_ADDRESS',
+    'DISPLAY',
+    'WAYLAND_DISPLAY',
+  ],
+  win32: [
+    'USERPROFILE',
+    'APPDATA',
+    'LOCALAPPDATA',
+    'SystemRoot',
+    'windir',
+    'SystemDrive',
+    'HOMEDRIVE',
+    'HOMEPATH',
+    'TEMP',
+    'TMP',
+    'ProgramFiles',
+    'ProgramFiles(x86)',
+    'USERNAME',
+  ],
+};
+
+/**
+ * The 1Password helper's complete environment, built from nothing: the process that may load another team's library
+ * gets no `NODE_OPTIONS`, no `DYLD_*` / `LD_*` and no key of the user's shell. `PATH` is the system one, and `version`
+ * is the app version the SDK names to 1Password.
+ */
+export function onePasswordHelperEnv(
+  base: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+  version: string,
+  versionKey: string,
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  const passed =
+    platform === 'win32'
+      ? ONEPASSWORD_PASSED.win32
+      : platform === 'linux'
+        ? ONEPASSWORD_PASSED.linux
+        : ONEPASSWORD_PASSED.darwin;
+  for (const name of passed) {
+    const value =
+      platform === 'win32'
+        ? Object.entries(base).find(([key]) => key.toUpperCase() === name.toUpperCase())?.[1]
+        : base[name];
+    if (value !== undefined && value !== '') env[name] = value;
+  }
+  if (platform === 'win32') {
+    const root = env.SystemRoot ?? env.windir ?? 'C:\\Windows';
+    env.PATH = `${root}\\System32;${root}`;
+  } else {
+    env.PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
+  }
+  env[versionKey] = version;
+  return env;
+}

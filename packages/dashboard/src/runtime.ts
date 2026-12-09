@@ -68,6 +68,13 @@ import { hostNames, type ScrubSystem } from './export/scrub.js';
 import { GithubService, type GithubDeps } from './github/service.js';
 import { createLiveWatcher, type LiveEvent, type LiveWatcher, type RuntimeLive } from './live.js';
 import { defaultModelsDir } from './models.js';
+import { AccountStore } from './onepassword/accounts.js';
+import { AgentLogins } from './onepassword/agent-logins.js';
+import { PasswordBookService } from './onepassword/book-service.js';
+import { PeekService } from './onepassword/peek-service.js';
+import type { PeekKept, PeekRequest } from './onepassword/peek-types.js';
+import { type AccountList, OnePasswordService, type OnePasswordDeps } from './onepassword/service.js';
+import type { OnePasswordHelperRequest } from './onepassword/types.js';
 import {
   dashboardDbPath,
   desktopSupervisorStatePath,
@@ -255,6 +262,18 @@ export interface DashboardRuntimeOptions {
   gmailControl?: (message: { action: 'open'; url: string } | { action: 'focus' }) => void;
   /** Remote access control handler in MAIN. Without it mutating `/api/remote/*` routes answer 503. */
   remoteControl?: RemoteControlHandler;
+  /**
+   * The 1Password helper, through MAIN: one call, one reply. `signal` aborting tells MAIN nobody waits for it, which
+   * drops a `resolve-key` the helper has not started. Without it the 1Password row still finds the app, and Connect
+   * answers 503.
+   */
+  onePasswordControl?: (request: OnePasswordHelperRequest, signal?: AbortSignal) => Promise<unknown>;
+  /** MAIN's Peek sign-in coordinator: one call, one reply. Without it Peek fills nothing and its routes answer 503. */
+  peekControl?: (request: PeekRequest) => Promise<unknown>;
+  /** Tells MAIN the Password book is done with a login MAIN said 1Password saved; see `PeekServiceDeps.kept`. */
+  peekKept?: (place: PeekKept) => void;
+  /** Tests: the 1Password detection, `op`, the clock and the waits. */
+  onePassword?: Partial<Omit<OnePasswordDeps, 'storePath' | 'control' | 'onRemove'>>;
 }
 
 /** One API call, addressed the way `fetch` would address it. */
@@ -289,10 +308,10 @@ export interface DashboardRuntime {
    */
   call(call: ApiCall, signal?: AbortSignal): Promise<ApiResponse>;
   /**
-   * Answer one API call using only this host's local telemetry and SQLite database
-   * (ignoring any active `remote-engine` override). Used for incoming remote peers.
+   * Answer one API call a paired Remote Control peer sent (`remote/scope.ts`): only this host's local telemetry and
+   * SQLite database (any active `remote-engine` override ignored), and every main-thread handler sees `ApiRequest.peer`.
    */
-  callLocal(call: ApiCall, signal?: AbortSignal): Promise<ApiResponse>;
+  callPeer(call: ApiCall, signal?: AbortSignal): Promise<ApiResponse>;
   /** Subscribe to a download job's progress events; returns the unsubscribe. */
   subscribe(jobId: string, listener: (event: DownloadEvent) => void): () => void;
   /**
@@ -319,6 +338,11 @@ export interface DashboardRuntime {
    * False, and nothing kept, when `state` is not a valid `RemoteState`.
    */
   setRemoteState(state: unknown): boolean;
+  /**
+   * Puts in the Password book the Saves and Makes 1Password finished whose login no Control Panel's book took, as MAIN
+   * kept them (`{account, saved}` each); one it cannot read is skipped.
+   */
+  addPeekSaves(saves: readonly unknown[]): Promise<void>;
   /** The conversations with a turn running, both modes. Synchronous: no worker, no fs. */
   busyConversations(): string[];
   /** The running turns a close would stop: those not already stopping for another cause. Synchronous. */
@@ -607,10 +631,35 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
   const workLoginPath = needsLoginPath(workBase)
     ? resolveLoginPath({ base: workBase, home: workHome, shell: chatOpts.loginShell })
     : undefined;
+  // One account list for both: the book reads the accounts Remove changes.
+  const onePasswordAccounts = opts.onePassword?.accounts ?? new AccountStore(paths.onePassword);
+  const passwordBook = new PasswordBookService({
+    storePath: paths.passwordBook,
+    control: opts.onePasswordControl,
+    accounts: () => onePasswordAccounts.list(),
+    onKeysChanged: (added) => void providers.linksChanged(added?.kind === 'provider' ? added.provider : null),
+    remoteControl: opts.remoteControl,
+  });
+  // The Password book is the one record of a server's token link: on the first state and on each change of the saved
+  // servers or their links, it drops the key of a forgotten server, sends MAIN a link it missed, and clears in MAIN a
+  // link no key names.
+  let savedHostLinks: string | null = null;
+  const stopSavedHostsWatch = remoteFeed.subscribe((state) => {
+    if (!state.available) return;
+    const hosts = state.savedHosts.map(({ hostId, kind, tokenLink }) => ({ hostId, kind, tokenLink }));
+    const seen = JSON.stringify(hosts);
+    if (seen === savedHostLinks) return;
+    savedHostLinks = seen;
+    void passwordBook.keepHosts(hosts).catch(() => {});
+  });
   const providers = new ProvidersService({
     paths,
     secrets: chatOpts.secrets ?? new KeyringSecretStore(),
     baseUrls: chatOpts.providerBaseUrls,
+    links: {
+      linked: () => passwordBook.providerLinks(),
+      resolve: (id, signal) => passwordBook.resolveKey(id, signal),
+    },
   });
   const gmailOpts = chatOpts.gmail ?? {};
   const gmailControl = opts.gmailControl;
@@ -630,6 +679,46 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
   });
   void gmail.start().catch(() => {});
   const github = new GithubService({ base: workBase, home: workHome, loginPath: workLoginPath, ...opts.github });
+  // Capture in MAIN follows the saved accounts: each Connect save and Remove tells the book.
+  const watchedAccounts: AccountList = {
+    list: () => onePasswordAccounts.list(),
+    put: async (account) => {
+      try {
+        return await onePasswordAccounts.put(account);
+      } finally {
+        passwordBook.accountsChanged();
+      }
+    },
+    remove: async (id) => {
+      try {
+        return await onePasswordAccounts.remove(id);
+      } finally {
+        passwordBook.accountsChanged();
+      }
+    },
+  };
+  const onePassword = new OnePasswordService({
+    base: workBase,
+    home: workHome,
+    loginPath: workLoginPath,
+    ...opts.onePassword,
+    storePath: paths.onePassword,
+    accounts: watchedAccounts,
+    control: opts.onePasswordControl,
+    onRemove: (id) => passwordBook.forgetAccount(id),
+  });
+  const peek = new PeekService({ book: passwordBook, control: opts.peekControl, kept: opts.peekKept });
+  peek.start();
+  const agentLogins = new AgentLogins({
+    book: passwordBook,
+    brokerDir: paths.loginsBroker,
+    peek,
+    // `chat` is made below; a call reaches this only once a session holds a key, after it exists.
+    ask: (session, ask, signal) => chat.askLogin(session.mode, session.key, ask, signal),
+    peerLed: (session) => chat.loginsPeerLed(session.mode, session.key),
+    stops: (session) => chat.loginStop(session.mode, session.key),
+    ended: (sessionId, end) => chat.loginEnded(sessionId, end),
+  });
   const readEndpoint = chatOpts.readEndpoint ?? (() => readDesktopEndpoint());
   const chat = new ChatService({
     paths,
@@ -650,6 +739,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     contextSizes: chatOpts.contextSizes ?? metricsContextDir(),
     providers,
     gmail,
+    logins: agentLogins,
     live: localReadLive,
     clientVersion: dashboardVersion(),
     webServer: { command: chatOpts.node?.command ?? webServerCommand(), script: webServerScript() },
@@ -698,6 +788,9 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     gmail,
     systemone,
     github,
+    onePassword,
+    passwordBook,
+    peek,
     hostGpu,
     engineControl: opts.engineControl,
     whatsNew,
@@ -755,6 +848,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     draining ??= (async () => {
       clearInterval(ingestTimer);
       stopRemoteEngineWatch();
+      stopSavedHostsWatch();
       hostGpuAbort.abort();
       exportChecks.close();
       live.close();
@@ -764,8 +858,9 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
       // orphan a partial, potentially multi-GB `.staging` tree, nor let a
       // background job publish a model after the runtime is considered closed.
       await Promise.all([downloads.shutdown(), codingAgents.close(), chat.close(), systemone.close()]);
-      // After the agents: the token file goes with the app, and no provider step (the skill sync) is left writing.
-      await Promise.all([gmail.close(), providers.close()]);
+      // After the agents: the token file and the sign-in socket go with the app, and no provider step (the skill sync) is
+      // left writing.
+      await Promise.all([gmail.close(), providers.close(), agentLogins.close()]);
       // `clearInterval` only stops FUTURE ticks: a rescan already in flight kept
       // running while the database closed underneath it, which only ever looked
       // harmless because the ingest catch swallowed the resulting "database is
@@ -775,7 +870,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     return draining;
   };
 
-  async function executeCall(c: ApiCall, signal: AbortSignal | undefined, localOnly: boolean): Promise<ApiResponse> {
+  async function executeCall(c: ApiCall, signal: AbortSignal | undefined, peer: boolean): Promise<ApiResponse> {
     if (signal?.aborted) {
       return failure('E_UNAVAILABLE', 'Dashboard request was cancelled before it started');
     }
@@ -850,14 +945,14 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
         if (!response.ok) return response;
         return { ...response, body: { ...(response.body as object), canReveal: opts.revealControl !== undefined } };
       }
-      if (localOnly && route?.pattern === RUNTIME_LIVE_ROUTE) {
+      if (peer && route?.pattern === RUNTIME_LIVE_ROUTE) {
         if (signal?.aborted) {
           return failure('E_UNAVAILABLE', 'Dashboard request was cancelled before it started');
         }
         return { ok: true, status: 200, body: await live.readLocalNow() };
       }
       if (route?.pattern === RUNTIME_SERIES_ROUTE && c.method === 'GET') {
-        if (localOnly) {
+        if (peer) {
           const parsed = validateRuntimeSeriesQuery(url.searchParams);
           if (!parsed.ok) return parsed.response;
           // Commit freshly-written local JSONL samples before reading SQLite so headless hosts return up-to-date series.
@@ -906,6 +1001,8 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
         query: url.searchParams,
         body: c.body,
         ...(c.bodyError !== undefined ? { bodyError: c.bodyError } : {}),
+        ...(signal !== undefined ? { signal } : {}),
+        ...(peer ? { peer: true as const } : {}),
       });
     } catch (err) {
       // `dispatchMain` converts handler throws itself; this catches a fault in
@@ -926,7 +1023,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     call(c: ApiCall, signal?: AbortSignal): Promise<ApiResponse> {
       return executeCall(c, signal, false);
     },
-    callLocal(c: ApiCall, signal?: AbortSignal): Promise<ApiResponse> {
+    callPeer(c: ApiCall, signal?: AbortSignal): Promise<ApiResponse> {
       return executeCall(c, signal, true);
     },
     subscribe(jobId: string, listener: (event: DownloadEvent) => void): () => void {
@@ -963,6 +1060,9 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     },
     setRemoteState(value: unknown): boolean {
       return remoteFeed.update(value);
+    },
+    addPeekSaves(saves: readonly unknown[]): Promise<void> {
+      return peek.addLateSaves(saves);
     },
     watchChat(scope: ChatScope, send: (event: ChatHostEvent | ConversationEvent) => void): () => void {
       return chat.watch(scope, send);

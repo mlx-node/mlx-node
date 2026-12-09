@@ -102,6 +102,7 @@ export function asksSentence(interaction: Interaction): string {
     });
   }
   if (interaction.kind === 'web') return GMAIL.webAsk.status;
+  if (interaction.kind === 'login') return fill(CHAT.login.status, { site: interaction.site });
   switch (interaction.access) {
     case 'bash':
       return CHAT.status.asksRun;

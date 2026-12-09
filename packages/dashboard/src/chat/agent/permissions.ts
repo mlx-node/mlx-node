@@ -1,9 +1,10 @@
 /**
  * Permission answers. A "reject" answer ends the agent's whole turn, so Chat approves every call that can only reach
- * the `mlx_web` and `mlx_gmail` servers and rejects only what must stop the answer. Once a Chat or Work conversation
- * has read mail, each of its `mlx_web` calls waits for the user ({@link WebAsk}) while the Gmail setting asks before
- * web search: an email is untrusted text, and a call could carry mail text to a provider. Work allows `mlx_gmail`
- * reads and drafts ({@link gmailCall}) and valid `mlx_web` calls ({@link decideWorkWebPermission}) with no card.
+ * the `mlx_web`, `mlx_gmail` and `mlx_logins` servers and rejects only what must stop the answer. Once a Chat or Work
+ * conversation has read mail, each of its `mlx_web` calls waits for the user ({@link WebAsk}) while the Gmail setting
+ * asks before web search: an email is untrusted text, and a call could carry mail text to a provider. Work allows
+ * `mlx_gmail` reads and drafts ({@link gmailCall}), `mlx_logins` calls ({@link workLoginsAnswer}) and valid `mlx_web`
+ * calls ({@link decideWorkWebPermission}) with no card.
  * Options are always chosen by exact `optionId`, never by kind: the agent offers `enable-always-approve` with kind
  * `allow_once`.
  */
@@ -31,6 +32,7 @@ import {
   ALWAYS_ALLOW_OPTION_ID,
   ENABLE_ALWAYS_APPROVE_OPTION_ID,
   GMAIL_TOOL_KEYS,
+  LOGINS_TOOL_KEYS,
   REJECT_ONCE_OPTION_ID,
   isWorkGuardHook,
   WEB_TOOL_KEYS,
@@ -157,13 +159,13 @@ function toolInputOf(shape: WebCallShape['shape'], toolName: string, raw: unknow
   return read.kind === 'not-object' ? { kind: 'none' } : { kind: 'unreadable' };
 }
 
-/** The tools a direct call may name: the two web tools and the three Gmail tools. */
-const DIRECT_TOOL_KEYS: readonly string[] = [...WEB_TOOL_KEYS, ...GMAIL_TOOL_KEYS];
+/** The tools a direct call may name: the two web tools, the three Gmail tools and the two sign-in tools. */
+const DIRECT_TOOL_KEYS: readonly string[] = [...WEB_TOOL_KEYS, ...GMAIL_TOOL_KEYS, ...LOGINS_TOOL_KEYS];
 
 /**
- * Call shape A (through `use_tool`) or B (a direct `mlx_web__…` or `mlx_gmail__…` call) with what its tool receives,
- * or null for anything else: a shell or edit request, any non-MCP tool, the `tool_input_file` / `file` forms, any
- * extra key.
+ * Call shape A (through `use_tool`) or B (a direct `mlx_web__…`, `mlx_gmail__…` or `mlx_logins__…` call) with what
+ * its tool receives, or null for anything else: a shell or edit request, any non-MCP tool, the `tool_input_file` /
+ * `file` forms, any extra key.
  */
 export function webCallShape(req: PermissionRequest): WebCallShape | null {
   const raw = req.rawInput;
@@ -264,6 +266,27 @@ export function workGmailAnswer(req: PermissionRequest, sessionHasGmail: boolean
   if (!sessionHasGmail || gmailCall(req) === null) return null;
   const once = req.options.some((o) => o.optionId === ALLOW_ONCE_OPTION_ID && o.kind === 'allow_once');
   return once ? { outcome: 'selected', optionId: ALLOW_ONCE_OPTION_ID } : null;
+}
+
+/** A call, in either shape, of one of the two `mlx_logins` tools; null for anything else. */
+export function loginsCall(req: PermissionRequest): WebCallShape | null {
+  const call = webCallShape(req);
+  return call !== null && (LOGINS_TOOL_KEYS as readonly string[]).includes(call.toolName) ? call : null;
+}
+
+/**
+ * Work: the answer to an `mlx_logins` call of a session that has the server, with no card: `allow-once`, else
+ * `reject-once`, else cancelled. Never an "always" option, so no grant is saved: the user approves each fill on
+ * Portato's own card. Null when it is no such call, for a helper's call (a custom helper can shadow `mlx_logins` with
+ * its own MCP server) and for a user hook's ask: the Work card then decides, with no "always" option.
+ */
+export function workLoginsAnswer(req: PermissionRequest, sessionHasLogins: boolean): PermissionAnswer | null {
+  if (!sessionHasLogins || req.requester !== null || loginsCall(req) === null) return null;
+  if (req.hookAsk !== undefined && !isOwnWorkGuardAsk(req)) return null;
+  if (req.options.some((o) => o.optionId === ALLOW_ONCE_OPTION_ID && o.kind === 'allow_once')) {
+    return selected(ALLOW_ONCE_OPTION_ID);
+  }
+  return req.options.some((o) => o.optionId === REJECT_ONCE_OPTION_ID) ? selected(REJECT_ONCE_OPTION_ID) : CANCELLED;
 }
 
 export interface WorkWebPermissionContext {

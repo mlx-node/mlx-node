@@ -210,7 +210,9 @@ it('its status re-read is the one timer in the SPA, and the docs say so', () => 
     'components/arc-x/load-card/load-card.tsx',
     'components/send-countdown.tsx',
     'components/wait-clock.tsx',
+    'lib/onepassword-switch.ts',
     'pages/coding-agents.tsx',
+    'pages/settings/onepassword-row.tsx',
   ]);
   for (const clock of [
     'components/arc-x/load-card/load-card.tsx',
@@ -225,5 +227,7 @@ it('its status re-read is the one timer in the SPA, and the docs say so', () => 
     expect(text).not.toContain('never polls');
     expect(text).toContain('Coding Agents');
     expect(text).toContain('30 s');
+    expect(text).toContain('Waiting for 1Password');
+    expect(text).toContain('1Password switch guide');
   }
 });

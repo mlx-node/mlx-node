@@ -252,6 +252,35 @@ is not vendored: most of the file changed, and it follows the app's rules (CSS m
 | `otp-input.tsx` | `code-field.tsx` | Kept: one input per cell with transparent text and a copy of the character that rises in and unblurs, the wave of a paste, the one focus border that glides between cells, one shake on a new error, the helper and error rows that spring open word by word, the labelled `role=group`, arrow keys, Backspace and Delete, the reduced-motion branch. Changed: `inputMode` is replaced by `charset` (`digits`, or `hex` that turns lower case to upper case); the `/\D/g` strip is a hand-written scanner that keeps only the charset's characters, so a paste of `a1b2 c3d4` or `482-913` fills the cells; a focused filled cell selects its character so typing replaces it; a cell emptied by Backspace or Delete keeps its place instead of the later characters moving left (upstream joins the cells into one string, so `123456` less its third digit became `12456`), and the value reaches `length` only when every cell holds a character; the shake's duration is `standard + instant` from the tokens (0.36 s, as upstream). Added: `groups` (cells per group, drawn with a gap), `separator` (a decorative character between groups), `readOnly` (the same cells with no inputs, read out as the label and the characters, rising in one after another), `size` (`sm`, `md`, `lg`), and a `ref` handle with `focus(index)`. |
 | `otp-input.module.css` | `code-field.module.css` | Cell size and type size as custom properties per `size`; group, separator and read-only box rules; mono tabular characters; the description in `--text-secondary`; tokens for every space and color. |
 
+`components/arc-x/check-steps/` is adapted from the free Arc item `onboarding-checklist` (MIT, like the vendored items
+above). It is not vendored: only the check's motion and the step row are taken, and it follows the app's rules (CSS
+modules, tokens, durations from `arc/motion-tokens.ts`, `useStaticMotion`).
+
+| | |
+|---|---|
+| Source | Arc item `onboarding-checklist` (https://uiarc.dev/r/onboarding-checklist.json): `onboarding-checklist.tsx`, `onboarding-checklist.module.css` |
+| Taken | 2026-12-09 |
+| License | MIT |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `onboarding-checklist.tsx` | `check-steps.tsx` | Kept: `CheckButton`'s fill that grows from the centre (scale .6 to 1) and the tick that draws after it, unchecking that fades both, the reduced-motion branch. Gone: the card, its title, progress ring and count, the collapsing completed group, hide, the per-step panels and actions, and checking by hand (the app checks a step when it sees it done). Changed: the fill is 160 ms on the standard ease instead of a spring, the tick 240 ms on the enter ease 60 ms after the fill, and steps that check at once start 60 ms apart. Added: a vertical `<ol>` of 20 px numbered dots in three states (done, current with `aria-current="step"`, todo), a hidden "done" after a done step's title, a sub line, and an `extra` slot that checks a mark of its own at the same moment as its step; `CheckMark` is exported for that mark, in a success or control tone. |
+| `onboarding-checklist.module.css` | `check-steps.module.css` | The dot and fill rules only: a `--surface` dot with a 1 px `--border-strong` ring, 1.5 px `--foreground` when current, a `--success` fill (or `--control-on`) with a `--background` tick; tokens and `var()` durations. |
+
+`components/arc-x/kbd/` is adapted from the free Arc item `shortcut-recorder` (MIT, like the vendored items above). Only
+its `ShortcutKbd` keycap is taken, smaller, for keys named in running text.
+
+| | |
+|---|---|
+| Source | Arc item `shortcut-recorder` (https://uiarc.dev/r/shortcut-recorder.json): `shortcut-recorder.tsx`, `shortcut-recorder.module.css` |
+| Taken | 2026-12-09 |
+| License | MIT |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `shortcut-recorder.tsx` | `kbd.tsx` | Kept: a `<kbd>` per key. Gone: the recorder, its conflict warnings, the pressed state, sizes and the cheatsheet. Added: `KbdKeys`, the caps of one shortcut read as one label. |
+| `shortcut-recorder.module.css` | `kbd.module.css` | The `.kbd` look at 18 px: mono 11 px, a 1 px `--border` with a 2 px bottom, 5 px radius, `--surface`; no transitions. |
+
 `components/arc-x/agent-timeline/` is adapted from the Arc Pro component `agent-timeline`. Like `update-card` it is
 Arc Pro source, licensed with the owner's Arc Pro plan, not MIT, and not vendored here; it follows the app's rules (CSS
 modules, tokens, springs from `arc-x/motion/motion.ts`).

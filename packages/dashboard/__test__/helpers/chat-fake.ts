@@ -135,6 +135,8 @@ export interface FakeHostOptions {
   onWebDenied?: AgentHostListener['onWebDenied'];
   /** Gmail: the source the host asks whether a session gets `mlx_gmail` (its server then is `gmailServer`). */
   gmail?: AgentHostOptions['gmail'];
+  /** Sign-in: the source the host asks whether a session gets `mlx_logins` (its server then is `loginsServer`). */
+  logins?: AgentHostOptions['logins'];
   /** Added to the Work environment (`CDPATH`, …). */
   env?: Record<string, string>;
   loginPath?: AgentHostOptions['loginPath'];
@@ -184,6 +186,7 @@ export function noProviders(overrides: Partial<ProviderSource> = {}): ProviderSo
     markKeyCheck: () => {},
     settled: () => Promise.resolve(),
     chatSkillReady: () => Promise.resolve(true),
+    resolveLinked: () => Promise.resolve(),
     summary: () => ({ search: null, searchCheck: null, firecrawl: false, fetch: null, applyPending: false }),
     ...overrides,
   };
@@ -288,6 +291,9 @@ export async function fakeHost(name: string, options: FakeHostOptions = {}): Pro
     ...(options.gmail === undefined
       ? {}
       : { gmail: options.gmail, gmailServer: { command: process.execPath, script: join(root, 'no-gmail.js') } }),
+    ...(options.logins === undefined
+      ? {}
+      : { logins: options.logins, loginsServer: { command: process.execPath, script: join(root, 'no-logins.js') } }),
     ...(options.spawn === undefined ? {} : { spawn: options.spawn }),
     ...(options.loginPath === undefined ? {} : { loginPath: options.loginPath }),
     tempRoots: options.tempRoots ?? [],
@@ -431,6 +437,8 @@ export async function storedWhen(
 export interface FakeServiceOptions {
   /** Gmail of the service (default: none, Gmail reads as unavailable). */
   gmail?: ChatServiceOptions['gmail'];
+  /** The sign-in tools of the service (default: none, no session gets `mlx_logins`). */
+  logins?: ChatServiceOptions['logins'];
   mutate?: (scenario: Json) => void;
   /** Built over the service's own paths; default: the memory store with no key. */
   providers?: (paths: ChatPaths) => ProvidersService;
@@ -566,6 +574,7 @@ export function fakeService(name: string, options: FakeServiceOptions = {}): Fak
       ...(options.readTraceCalls === undefined ? {} : { readTraceCalls: options.readTraceCalls }),
       ...(options.contextSizes === undefined ? {} : { contextSizes: options.contextSizes }),
       ...(options.gmail === undefined ? {} : { gmail: options.gmail }),
+      ...(options.logins === undefined ? {} : { logins: options.logins }),
     });
   const records = (): Json[] => readRecords(recordTo);
   const fake: FakeService = {

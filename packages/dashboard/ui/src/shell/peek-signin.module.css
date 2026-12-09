@@ -1,0 +1,430 @@
+/* Sign in with 1Password in a Peek tab: the key button at the end of the address pill, its picker, the approval sheet
+   that hangs from the toolbar, and the line under the toolbar after a fill. */
+
+/* The address pill and the key button over its end. */
+.addressGroup {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  align-items: center;
+}
+
+/* Room at the pill's end for the key and its inset. */
+.addressWithKey.addressWithKey {
+  padding-inline-end: var(--control-height-sm);
+}
+
+.keySlot {
+  position: absolute;
+  top: 50%;
+  display: flex;
+  inset-inline-end: calc(var(--space-1) * 2);
+  translate: 0 -50%;
+  transition: opacity var(--duration-fast) var(--ease-enter);
+}
+
+@starting-style {
+  .keySlot {
+    opacity: 0;
+  }
+}
+
+.keySlot .key.key {
+  width: calc(var(--control-height-sm) - var(--space-2));
+  height: calc(var(--control-height-sm) - var(--space-2));
+  min-height: 0;
+  border-radius: var(--radius-pill);
+}
+
+.keySlot .key[aria-expanded='true'] {
+  background: var(--row-active);
+  color: var(--foreground);
+}
+
+.keyIcon {
+  position: relative;
+  display: inline-flex;
+}
+
+/* A book login matches the page. */
+.keyDot {
+  position: absolute;
+  top: -2px;
+  right: -3px;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--success);
+}
+
+/* The picker: the header line, a row per book login, Search all of 1Password and the Password book link; or the
+   search field and what it found. */
+.picker.picker {
+  display: grid;
+  width: min(21.25rem, calc(100vw - 20px));
+  max-width: min(21.25rem, calc(100vw - 20px));
+  gap: 2px;
+  padding: var(--space-2);
+}
+
+.pickHead,
+.pickHint {
+  margin: 0;
+  padding: var(--space-2) 10px 6px;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  text-wrap: pretty;
+}
+
+.pickHead {
+  font-size: var(--text-xs);
+}
+
+.pickRow,
+.pickLink {
+  box-sizing: border-box;
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  align-items: center;
+  gap: 10px;
+  padding: var(--space-2) 10px;
+  border: 0;
+  border-radius: calc(var(--radius-panel) - var(--space-2));
+  background: transparent;
+  color: var(--foreground);
+  font: inherit;
+  font-size: var(--text-sm);
+  text-align: start;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color var(--duration-fast) var(--ease-standard);
+}
+
+/* foundation.css keeps the ring for keyboard focus; this fill is the highlight, as in a menu. */
+.pickRow:focus,
+.pickLink:focus {
+  background: var(--row-hover);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .pickRow:not([data-dimmed]):hover,
+  .pickLink:hover {
+    background: var(--row-hover);
+  }
+}
+
+.pickRow:not([data-dimmed]):active,
+.pickLink:active {
+  background: var(--row-active);
+}
+
+/* A login that cannot be picked: gone from 1Password, or saved for another site. */
+.pickRow[data-dimmed] {
+  cursor: default;
+  opacity: 0.62;
+}
+
+.pickGroup {
+  display: grid;
+  gap: 2px;
+}
+
+.pickActions {
+  display: flex;
+  gap: var(--space-2);
+  padding: var(--space-1) 10px 6px;
+}
+
+.searchField {
+  padding: var(--space-1) var(--space-1) 6px;
+}
+
+/* The query reads as typed: a name or a host. */
+.searchInput.searchInput {
+  font-family: var(--font-code);
+  font-size: var(--text-code);
+}
+
+.pickLink > svg {
+  flex: none;
+  color: var(--text-secondary);
+}
+
+.pickText,
+.wellText {
+  display: grid;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.pickTitle,
+.wellTitle {
+  min-width: 0;
+  font-weight: 500;
+  line-height: var(--leading-body);
+}
+
+.pickLine,
+.wellLine {
+  min-width: 0;
+  color: var(--text-secondary);
+  font-family: var(--font-code);
+  font-size: var(--text-code);
+  line-height: var(--leading-code);
+}
+
+/* A picker row is one line of a list. */
+.pickTitle,
+.pickLine {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Inside `.pickTitle`, after the title: its ellipsis cuts the username before the title. */
+.pickUser {
+  color: var(--text-secondary);
+  font-weight: 400;
+}
+
+/* The login the sheet approves: never cut, its username is how two logins tell apart. */
+.wellTitle,
+.wellLine {
+  overflow-wrap: anywhere;
+}
+
+/* The second line of Make a strong password: words, not a value. */
+.pickNote {
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: 18px;
+  text-wrap: pretty;
+}
+
+.pickRow > svg {
+  flex: none;
+}
+
+.pickMethods {
+  flex: none;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+
+/* Everything under the toolbar; the sheet's layer covers it and never the toolbar. */
+.below {
+  position: relative;
+  display: flex;
+  min-height: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+}
+
+/* Above the loading bar (1) and the failed page (2). The sheet slides out from under the toolbar's edge. */
+.sheetLayer {
+  position: absolute;
+  z-index: 3;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.scrim {
+  position: absolute;
+  inset: 0;
+  background: color-mix(in oklab, var(--scrim) 40%, transparent);
+  pointer-events: auto;
+}
+
+/* No top edge: it hangs from the toolbar's bottom border, where a page cannot draw. */
+.sheet {
+  position: relative;
+  box-sizing: border-box;
+  display: flex;
+  width: min(25rem, calc(100% - var(--space-4)));
+  flex-direction: column;
+  gap: 14px;
+  margin-inline: auto;
+  padding: var(--space-5);
+  border: 1px solid var(--border);
+  border-top: 0;
+  border-radius: 0 0 22px 22px;
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-floating);
+  color: var(--foreground);
+  pointer-events: auto;
+}
+
+.sheetTitle {
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: 500;
+  line-height: var(--leading-body);
+}
+
+.well {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: var(--surface-muted);
+}
+
+.well[data-dimmed] .wellText,
+.well[data-dimmed] > :first-child {
+  opacity: 0.62;
+}
+
+.sheetBody {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  text-wrap: pretty;
+}
+
+.strong {
+  color: var(--foreground);
+  font-weight: 500;
+}
+
+.sheetError {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  margin: 0;
+  color: var(--danger);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+}
+
+.sheetError > svg {
+  flex: none;
+  margin-top: 3px;
+}
+
+/* Under the error's words, past its icon, closer to them than the sheet's gap. */
+.sheetHowTo {
+  display: flex;
+  margin-top: calc(var(--space-2) * -1);
+  padding-inline-start: calc(14px + var(--space-2));
+}
+
+.sheetActions {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+/* The live region of the sheet's waiting and note line. */
+.sheetSlot {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.sheetNote {
+  min-width: 0;
+  flex: 1 1 auto;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: var(--leading-body);
+}
+
+.sheetWait {
+  min-width: 0;
+  flex: 1 1 auto;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}
+
+/* The line under the toolbar after a fill, and after the page's answer to the sign-in. */
+.notice {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2) var(--space-1) var(--space-4);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-muted);
+}
+
+.noticeIcon {
+  flex: none;
+}
+
+.notice[data-tone='success'] .noticeIcon {
+  color: var(--success);
+}
+
+.notice[data-tone='danger'] .noticeIcon {
+  color: var(--danger);
+}
+
+.noticeText {
+  min-width: 0;
+  flex: 1 1 auto;
+  margin: 0;
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+}
+
+.noticeActions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+/* The save line (a select and three buttons) and the sign-in line (two buttons): in a narrow pane they go under the
+   words. */
+.notice[data-wrap] {
+  flex-wrap: wrap;
+}
+
+.notice[data-wrap] .noticeText {
+  min-width: 13.75rem;
+}
+
+.noticeMono {
+  color: var(--text-secondary);
+  font-family: var(--font-code);
+  font-size: var(--text-code);
+  overflow-wrap: anywhere;
+}
+
+.vaultButton.vaultButton {
+  gap: var(--space-1);
+}
+
+.vaultButton > svg {
+  flex: none;
+  color: var(--text-secondary);
+}
+
+/* Read by a screen reader, not shown. */
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .keySlot,
+  .pickRow,
+  .pickLink {
+    transition: none;
+  }
+}

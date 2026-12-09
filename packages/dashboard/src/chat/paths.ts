@@ -5,8 +5,11 @@
  * the commands the user never allows in a Work folder, `scratch-folders.json`, which holds the paths of the folders
  * Work without a folder made, `pdf-stage/` and `work-pdf/`, which hold the page images of the PDFs the PDF tool
  * reads, `gmail.json`, which holds the Gmail account address, and `gmail-drafts/`, which holds the To line of each
- * draft the user sent, with what was sent; any other chat text is written only by the agent, into its own home
- * `chat-agent/`. No Google token is ever written here: `gmail/` holds only the local socket `mlx_gmail` asks.
+ * draft the user sent, with what was sent, `onepassword.json`, which holds the names, UUIDs and sign-in addresses of
+ * the 1Password accounts Portato connects to, and `password-book.json`, which holds the titles, usernames, vault titles
+ * and websites of the 1Password logins in the Password book (never a value); any other chat text is written only by
+ * the agent, into its own home `chat-agent/`. No Google token is ever written here: `gmail/` holds only the local
+ * socket `mlx_gmail` asks, and `logins/` only the local socket `mlx_logins` asks.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -75,6 +78,12 @@ export interface ChatPaths {
   gmailBroker: string;
   /** Gmail: one file per conversation with what became of its drafts (`gmail-account/drafts.ts`), mode 0600. */
   gmailDrafts: string;
+  /** 1Password: the accounts Portato connects to (`onepassword/accounts.ts`): names, UUIDs, addresses; no secret. */
+  onePassword: string;
+  /** 1Password: the Password book (`onepassword/book.ts`): item references, titles, usernames, websites; no value. */
+  passwordBook: string;
+  /** The 0700 folder of the local socket `mlx_logins` asks (`onepassword/login-broker.ts`); no value. */
+  loginsBroker: string;
 }
 
 export function chatPaths(root: string = defaultChatRoot()): ChatPaths {
@@ -106,6 +115,9 @@ export function chatPaths(root: string = defaultChatRoot()): ChatPaths {
     gmail: join(root, 'gmail.json'),
     gmailBroker: join(root, 'gmail'),
     gmailDrafts: join(root, 'gmail-drafts'),
+    onePassword: join(root, 'onepassword.json'),
+    passwordBook: join(root, 'password-book.json'),
+    loginsBroker: join(root, 'logins'),
   };
 }
 

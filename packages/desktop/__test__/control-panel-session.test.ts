@@ -40,6 +40,9 @@ function channel(): { host: MessagePort; peer: MessagePort } {
 
 interface StubRuntime extends ControlPanelSessionRuntime {
   calls: ApiCall[];
+  /** The calls a remote port sent, through the peer entry. */
+  peerCalls: ApiCall[];
+  callPeer(call: ApiCall): Promise<ApiResponse>;
   /** One entry per `subscribe`, flipped to true when its unsubscribe runs. */
   released: boolean[];
   emit(index: number, event: DownloadEvent): void;
@@ -50,10 +53,15 @@ function stubRuntime(): StubRuntime {
   const listeners: ((event: DownloadEvent) => void)[] = [];
   const runtime: StubRuntime = {
     calls: [],
+    peerCalls: [],
     released: [],
     closed: 0,
     call(call: ApiCall): Promise<ApiResponse> {
       runtime.calls.push(call);
+      return Promise.resolve({ ok: true, status: 200, body: { path: call.path } });
+    },
+    callPeer(call: ApiCall): Promise<ApiResponse> {
+      runtime.peerCalls.push(call);
       return Promise.resolve({ ok: true, status: 200, body: { path: call.path } });
     },
     subscribe(_jobId: string, listener: (event: DownloadEvent) => void): () => void {
@@ -296,6 +304,9 @@ describe('attachRemote', () => {
     expect(localReply).toMatchObject({ kind: 'response', id: 1, response: { ok: true, status: 200 } });
     expect(replyA).toMatchObject({ kind: 'response', id: 2, response: { ok: true, status: 200 } });
     expect(replyB).toMatchObject({ kind: 'response', id: 3, response: { ok: true, status: 200 } });
+    // A remote port's calls reach the runtime only through its peer entry, which marks them as a peer's.
+    expect(runtime.calls.map((call) => call.path)).toEqual(['/api/remote/state']);
+    expect(runtime.peerCalls.map((call) => call.path).sort()).toEqual(['/api/models', '/api/remote/fs']);
     // Scoped remote runtime blocks host remote-access management endpoints on remote ports.
     expect(blockedRemote).toMatchObject({
       kind: 'response',

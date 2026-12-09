@@ -82,6 +82,7 @@ async function openDisk(): Promise<Disk> {
       pqVerified: true,
       lastConnectedAt: null,
       addedAt: 1,
+      tokenLink: null,
     },
     'device-token',
   );

@@ -23,7 +23,7 @@ export interface ConnectorLine {
 }
 
 /** One crossfade between keyed contents stacked in one grid cell: the old one leaves fast, the new one rises 2px. */
-function Swap({
+export function Swap({
   swapKey,
   children,
   className,

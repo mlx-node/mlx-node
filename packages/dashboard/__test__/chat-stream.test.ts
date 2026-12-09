@@ -12,7 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 import { parseRunState } from '../src/agent-sessions/run-state.js';
 import type { UpdateLine } from '../src/agent-sessions/transcript.js';
 import type { TranscriptEntry } from '../src/agent-sessions/types.js';
-import { CHAT_FLUSH_MS, Conversation, mergeTextOps, type HostView } from '../src/chat/conversation.js';
+import { CHAT_FLUSH_MS, Conversation, LOGIN_ENDS_KEPT, mergeTextOps, type HostView } from '../src/chat/conversation.js';
 import type { ConversationEvent, ConversationInfo } from '../src/chat/types.js';
 import { applyConversationEvent, type ConversationState } from '../ui/src/lib/chat-store.js';
 
@@ -496,6 +496,24 @@ describe('conversation stream', () => {
     const b: ConversationEvent[] = [];
     conv.attach((e) => b.push(e), HOST);
     expect(fold(b).notices).toEqual([]);
+  });
+
+  // Mutations: `loginEnd` sends no event, `sync` leaves the ends out, or the cap keeps the oldest → a line below fails.
+  it('a sign-in end reaches every page as its event and in later syncs, the newest LOGIN_ENDS_KEPT only', () => {
+    const conv = new Conversation(INFO, { needles: () => [] });
+    conv.seed([], [], null);
+    const a: ConversationEvent[] = [];
+    conv.attach((e) => a.push(e), HOST);
+    expect(a[0]).not.toHaveProperty('loginEnds');
+    conv.loginEnd({ at: 5, login: 'pb_0000c10d', cause: 'link-off' });
+    expect(a.map((e) => e.type)).toEqual(['sync', 'login-end']);
+    expect(fold(a).loginEnds).toEqual([{ at: 5, login: 'pb_0000c10d', cause: 'link-off' }]);
+    for (let n = 0; n < LOGIN_ENDS_KEPT; n++) conv.loginEnd({ at: 10 + n, login: 'pb_0000beef', cause: 'link-off' });
+    const b: ConversationEvent[] = [];
+    conv.attach((e) => b.push(e), HOST);
+    const ends = fold(b).loginEnds;
+    expect(ends).toHaveLength(LOGIN_ENDS_KEPT);
+    expect(ends[0]).toEqual({ at: 10, login: 'pb_0000beef', cause: 'link-off' });
   });
 
   it('ends the stream with gone', () => {

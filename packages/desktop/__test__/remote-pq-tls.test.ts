@@ -624,6 +624,7 @@ describe('remote dashboard types and guards', () => {
           pqVerified: true,
           lastConnectedAt: Date.now(),
           addedAt: Date.now(),
+          tokenLink: null,
         },
       ],
       discovering: false,

@@ -20,6 +20,7 @@ import Engine from '../pages/engine';
 import Metrics from '../pages/metrics';
 import Models from '../pages/models';
 import Overview from '../pages/overview';
+import PasswordBook from '../pages/password-book';
 import Providers from '../pages/providers';
 import SessionDetail from '../pages/session-detail';
 import Sessions from '../pages/sessions';
@@ -41,7 +42,8 @@ export interface AppRoute {
     | 'models'
     | 'coding-agents'
     | 'providers'
-    | 'settings';
+    | 'settings'
+    | 'password-book';
   path: string;
   label: string;
   /** Present on nav items only. */
@@ -68,6 +70,13 @@ export const APP_ROUTES: readonly AppRoute[] = [
   { id: 'coding-agents', path: '/coding-agents', label: 'Coding Agents', element: CodingAgents },
   { id: 'providers', path: '/providers', label: 'Web Search', icon: Globe, section: 'manage', element: Providers },
   { id: 'settings', path: '/settings', label: 'Settings', icon: SettingsIcon, section: 'manage', element: Settings },
+  {
+    id: 'password-book',
+    path: '/settings/password-book',
+    label: 'Password book',
+    parent: 'settings',
+    element: PasswordBook,
+  },
 ];
 
 export const NAV_SECTIONS: ReadonlyArray<{ id: NavSection; label: string | null }> = [

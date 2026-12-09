@@ -38,7 +38,14 @@ describe('resolveAppPaths', () => {
   });
   it('starts only files the staged app holds', () => {
     const paths = resolveAppPaths(PACKAGED);
-    for (const entry of [paths.cliEntry, paths.sidecarEntry, paths.controlPanelEntry, paths.controlPanelPreload]) {
+    for (const entry of [
+      paths.cliEntry,
+      paths.sidecarEntry,
+      paths.controlPanelEntry,
+      paths.onePasswordEntry,
+      paths.controlPanelPreload,
+      paths.framePreload,
+    ]) {
       expect(APP_RUNTIME_FILES).toContain(relative(PACKAGED.appPath, entry).split(sep).join('/'));
     }
   });
@@ -80,6 +87,12 @@ describe('resolveAppPaths', () => {
     // Two entries, never one file doing both jobs: the whole point of CONTROL PANEL is
     // that it does not load what INFERENCE loads.
     expect(resolveAppPaths(DEV).controlPanelEntry).not.toBe(resolveAppPaths(DEV).sidecarEntry);
+  });
+
+  it('finds the 1Password helper entry beside them', () => {
+    for (const layout of [DEV, PACKAGED]) {
+      expect(resolveAppPaths(layout).onePasswordEntry).toBe(join(layout.appPath, 'dist/onepassword/index.js'));
+    }
   });
 
   // `packages/core/index.cjs` checks `NAPI_RS_NATIVE_LIBRARY_PATH` first in
@@ -151,6 +164,11 @@ describe('resolveAppPaths', () => {
     const { controlPanelPreload } = resolveAppPaths(DEV);
     expect(controlPanelPreload.endsWith('.cjs')).toBe(true);
     expect(controlPanelPreload).toBe(join(DEV.appPath, 'dist/preload/index.cjs'));
+  });
+
+  it('points the web sessions at the CommonJS frame preload beside it', () => {
+    expect(resolveAppPaths(DEV).framePreload).toBe(join(DEV.appPath, 'dist/preload/frame.cjs'));
+    expect(resolveAppPaths(PACKAGED).framePreload).toBe(join(PACKAGED.appPath, 'dist/preload/frame.cjs'));
   });
 
   // `nativeImage` finds `iconTemplate@2x.png` by name, and the `Template` suffix

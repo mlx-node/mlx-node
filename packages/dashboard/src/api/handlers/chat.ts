@@ -125,7 +125,7 @@ export function handleChatState(ctx: MainApiContext, req: ApiRequest): Promise<u
 }
 
 export function handleChatCreate(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {
-  return guarded('chat', () => service(ctx).create(createConversationInput(requireBody(req))));
+  return guarded('chat', () => service(ctx).create(createConversationInput(requireBody(req)), req.peer === true));
 }
 
 export function handleChatPrompt(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {
@@ -133,8 +133,11 @@ export function handleChatPrompt(ctx: MainApiContext, req: ApiRequest): Promise<
     const id = idParam(req.params.id);
     const input = promptInput(requireBody(req));
     const chat = service(ctx);
-    if (input.whenBusy === undefined) return chat.prompt(id, input.text, input.attachments, input.plan);
-    return chat.prompt(id, input.text, input.attachments, input.plan, input.whenBusy);
+    const peer = req.peer === true;
+    if (input.whenBusy === undefined) {
+      return chat.prompt(id, input.text, input.attachments, input.plan, undefined, peer);
+    }
+    return chat.prompt(id, input.text, input.attachments, input.plan, input.whenBusy, peer);
   });
 }
 
@@ -143,7 +146,7 @@ export function handleChatQueueEdit(ctx: MainApiContext, req: ApiRequest): Promi
   return guarded('chat', () => {
     const id = idParam(req.params.id);
     const rowId = queueRowParam(req.params.qid);
-    return service(ctx).queueEdit(id, rowId, queuePatchInput(requireBody(req)));
+    return service(ctx).queueEdit(id, rowId, queuePatchInput(requireBody(req)), req.peer === true);
   });
 }
 
@@ -152,7 +155,7 @@ export function handleChatQueueRemove(ctx: MainApiContext, req: ApiRequest): Pro
     const id = idParam(req.params.id);
     const rowId = queueRowParam(req.params.qid);
     noBody(req.body);
-    return service(ctx).queueRemove(id, rowId);
+    return service(ctx).queueRemove(id, rowId, req.peer === true);
   });
 }
 
@@ -162,7 +165,7 @@ export function handleChatQueueSend(ctx: MainApiContext, req: ApiRequest): Promi
     const id = idParam(req.params.id);
     const rowId = queueRowParam(req.params.qid);
     queueSendInput(requireBody(req));
-    return service(ctx).queueSend(id, rowId);
+    return service(ctx).queueSend(id, rowId, req.peer === true);
   });
 }
 
@@ -180,7 +183,7 @@ export function handleChatQueueRelease(ctx: MainApiContext, req: ApiRequest): Pr
   return guarded('chat', () => {
     const id = idParam(req.params.id);
     noBody(req.body);
-    return service(ctx).queueRelease(id);
+    return service(ctx).queueRelease(id, req.peer === true);
   });
 }
 
@@ -200,7 +203,7 @@ export function handleChatCompact(ctx: MainApiContext, req: ApiRequest): Promise
   return guarded('chat', () => {
     const id = idParam(req.params.id);
     noBody(req.body);
-    return service(ctx).compact(id);
+    return service(ctx).compact(id, req.peer === true);
   });
 }
 
@@ -212,7 +215,7 @@ export function handleChatCompact(ctx: MainApiContext, req: ApiRequest): Promise
 export function handleChatGoal(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {
   return guarded('chat', () => {
     const id = idParam(req.params.id);
-    return service(ctx).goal(id, goalInput(requireBody(req)).action);
+    return service(ctx).goal(id, goalInput(requireBody(req)).action, req.peer === true);
   });
 }
 
@@ -240,7 +243,7 @@ export function handleChatPdfStageDelete(ctx: MainApiContext, req: ApiRequest): 
 export function handleChatPdfRead(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {
   return guarded('chat', () => {
     const id = idParam(req.params.id);
-    return service(ctx).readPdf(id, pdfReadInput(requireBody(req)).pdf);
+    return service(ctx).readPdf(id, pdfReadInput(requireBody(req)).pdf, req.peer === true);
   });
 }
 
@@ -253,7 +256,7 @@ export function handleChatRecap(ctx: MainApiContext, req: ApiRequest): Promise<u
   return guarded('chat', () => {
     const id = idParam(req.params.id);
     noBody(req.body);
-    return service(ctx).recap(id);
+    return service(ctx).recap(id, req.peer === true);
   });
 }
 
@@ -266,7 +269,7 @@ export function handleChatRewindPlan(ctx: MainApiContext, req: ApiRequest): Prom
   return guarded('chat', () => {
     const id = idParam(req.params.id);
     const input = rewindPlanInput(requireBody(req));
-    return service(ctx).rewindPlan(id, input.entry, input.ts);
+    return service(ctx).rewindPlan(id, input.entry, input.ts, req.peer === true);
   });
 }
 
@@ -277,7 +280,7 @@ export function handleChatRewindPlan(ctx: MainApiContext, req: ApiRequest): Prom
 export function handleChatRewind(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {
   return guarded('chat', () => {
     const id = idParam(req.params.id);
-    return service(ctx).rewind(id, rewindInput(requireBody(req)));
+    return service(ctx).rewind(id, rewindInput(requireBody(req)), req.peer === true);
   });
 }
 
@@ -290,7 +293,7 @@ export function handleChatFork(ctx: MainApiContext, req: ApiRequest): Promise<un
   return guarded('chat', () => {
     const id = idParam(req.params.id);
     const input = forkInput(requireBody(req));
-    return service(ctx).fork(id, input.at);
+    return service(ctx).fork(id, input.at, req.peer === true);
   });
 }
 
@@ -356,7 +359,7 @@ export function handleChatMessageSubagent(ctx: MainApiContext, req: ApiRequest):
     const id = idParam(req.params.id);
     const childId = subagentParam(req.params.childId);
     const { text } = subagentMessageInput(requireBody(req));
-    return service(ctx).messageSubagent(id, childId, text);
+    return service(ctx).messageSubagent(id, childId, text, req.peer === true);
   });
 }
 
@@ -398,7 +401,7 @@ export function handleChatDeleteSchedule(ctx: MainApiContext, req: ApiRequest): 
     const id = idParam(req.params.id);
     const scheduleId = scheduleParam(req.params.scheduleId);
     noBody(req.body);
-    return service(ctx).deleteSchedule(id, scheduleId);
+    return service(ctx).deleteSchedule(id, scheduleId, req.peer === true);
   });
 }
 
@@ -406,7 +409,7 @@ export function handleChatInteraction(ctx: MainApiContext, req: ApiRequest): Pro
   return guarded('chat', () => {
     const id = idParam(req.params.id);
     const interactionId = idParam(req.params.iid);
-    return service(ctx).answer(id, interactionId, interactionInput(requireBody(req)));
+    return service(ctx).answer(id, interactionId, interactionInput(requireBody(req)), req.peer === true);
   });
 }
 
@@ -443,7 +446,7 @@ export function handleChatPermissionMode(ctx: MainApiContext, req: ApiRequest): 
   return guarded('chat', () => {
     const id = idParam(req.params.id);
     const input = permissionModeInput(requireBody(req));
-    return service(ctx).setPermissionMode(id, input.mode, input.up, input.temp);
+    return service(ctx).setPermissionMode(id, input.mode, input.up, input.temp, req.peer === true);
   });
 }
 

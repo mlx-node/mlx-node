@@ -30,6 +30,7 @@ import {
   assertDarwinAppRuntimeAssets,
   bundledAddonPath,
   codesignArgs,
+  entitlementsFor,
   findStagedNativeAddons,
   NATIVE_FILES,
   needsDylibIdRewrite,
@@ -294,7 +295,12 @@ run('plutil', [
 
 if (sign) {
   const identity = process.env.SIGN_IDENTITY ?? findIdentity();
-  const entitlements = join(APP_DIR, 'build', 'entitlements.mac.plist');
+  // The plugin helper alone may load a library another team signed: the 1Password app's, for the 1Password helper.
+  const plists = {
+    main: join(APP_DIR, 'build', 'entitlements.mac.plist'),
+    plugin: join(APP_DIR, 'build', 'entitlements.plugin.mac.plist'),
+  };
+  const entitlements = (file: string): string => entitlementsFor(file, APP_NAME, plists);
 
   // Signed explicitly rather than with @electron/osx-sign. That library decides
   // what to sign by SNIFFING FILE CONTENT (isBinaryFile), and with `asar: false`
@@ -323,7 +329,7 @@ if (sign) {
     // The addon carries `Identifier=libmlx_core.dylib`, a build-artifact name that
     // would otherwise become this app's identity for its largest binary.
     const identifier = file.endsWith(NATIVE_FILES[0]) ? `${BUNDLE_ID}.mlx-core` : undefined;
-    run('codesign', codesignArgs({ file, identity, entitlements, identifier }));
+    run('codesign', codesignArgs({ file, identity, entitlements: entitlements(file), identifier }));
   }
 
   // Nested .app bundles (the Electron helpers) then the outer bundle, same order.
@@ -337,9 +343,9 @@ if (sign) {
     .filter(Boolean)
     .filter((bundle) => bundle !== appPath);
   for (const bundle of bundles.sort(byDepth)) {
-    run('codesign', codesignArgs({ file: bundle, identity, entitlements }));
+    run('codesign', codesignArgs({ file: bundle, identity, entitlements: entitlements(bundle) }));
   }
-  run('codesign', codesignArgs({ file: appPath, identity, entitlements }));
+  run('codesign', codesignArgs({ file: appPath, identity, entitlements: plists.main }));
 
   console.log(`signed ${machO.length} Mach-O + ${bundles.length + 1} bundles.`);
 } else {

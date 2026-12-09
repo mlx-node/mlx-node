@@ -37,6 +37,7 @@ function seedRepo(): void {
   write(`packages/dashboard/web/${pdfjsBase()}/${PDFJS_WORKER}`);
   write('packages/desktop/dist/main/index.js');
   write('packages/desktop/dist/preload/index.cjs');
+  write('packages/desktop/dist/preload/frame.cjs');
 }
 
 function seedAppRuntime(appDir: string): void {
@@ -99,7 +100,7 @@ describe('resolveLinuxPayload', () => {
     expect(() => resolveLinuxPayload(root)).toThrow(/Dashboard SPA not built/);
   });
 
-  it.each(['main/index.js', 'preload/index.cjs'])('refuses a missing dist/%s', (rel) => {
+  it.each(['main/index.js', 'preload/index.cjs', 'preload/frame.cjs'])('refuses a missing dist/%s', (rel) => {
     seedRepo();
     rmSync(join(root, 'packages', 'desktop', 'dist', rel));
     expect(() => resolveLinuxPayload(root)).toThrow(PayloadError);

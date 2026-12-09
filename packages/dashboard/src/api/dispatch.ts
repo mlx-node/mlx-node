@@ -25,6 +25,10 @@ export interface ApiRequestInput {
   body?: unknown;
   /** Set when the transport could not parse the payload (see `requireBody`). */
   bodyError?: string;
+  /** The call's own signal (see `ApiRequest.signal`). */
+  signal?: AbortSignal;
+  /** A paired peer sent the call (see `ApiRequest.peer`). */
+  peer?: true;
 }
 
 /**
@@ -127,6 +131,8 @@ async function dispatchWith(run: RouteRunner, input: ApiRequestInput): Promise<A
       params,
       body: input.body ?? null,
       ...(input.bodyError !== undefined ? { bodyError: input.bodyError } : {}),
+      ...(input.signal !== undefined ? { signal: input.signal } : {}),
+      ...(input.peer === true ? { peer: true as const } : {}),
     };
     try {
       return { ok: true, status: r.successStatus ?? 200, body: await run(r, req) };

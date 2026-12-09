@@ -102,6 +102,25 @@ export function chatLines(data: ProvidersResponse): Line[] {
   return lines;
 }
 
+/** The key row of a key linked from 1Password, with its place there once the Password book was read. */
+export function linkedKeyText(path: string | null): string {
+  return path === null ? PROVIDERS.fromOnePassword : fill(PROVIDERS.fromOnePasswordAt, { path });
+}
+
+/** Whether the Keychain being down locks a provider's card: a key linked from 1Password is read without it. */
+export function keychainLocks(p: Pick<ProviderState, 'auth' | 'linked'>, keychainDown: boolean): boolean {
+  return keychainDown && p.auth === 'key' && !p.linked;
+}
+
+/** Whether Check all checks a provider: one with a key the Keychain can give, or a linked one off a remote window. */
+export function checkAllTakes(
+  p: Pick<ProviderState, 'auth' | 'configured' | 'linked'>,
+  keychainDown: boolean,
+  remote: boolean,
+): boolean {
+  return p.configured && !keychainLocks(p, keychainDown) && !(remote && p.linked);
+}
+
 export type BadgeState = 'no-key' | 'ready' | 'checking' | 'valid' | 'unverified' | 'rejected' | 'no-credit';
 
 /** The status badge of a provider card. `checking` while a save or a check of this provider is in flight. */

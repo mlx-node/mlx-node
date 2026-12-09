@@ -29,6 +29,9 @@ import type { SnapshotStore } from '../export/export.js';
 import type { ModelChecks } from '../export/model-check.js';
 import type { GithubService } from '../github/service.js';
 import type { LiveWatcher } from '../live.js';
+import type { PasswordBookService } from '../onepassword/book-service.js';
+import type { PeekService } from '../onepassword/peek-service.js';
+import type { OnePasswordService } from '../onepassword/service.js';
 import type { RemoteFeed } from '../remote/feed.js';
 import type { SystemOneService } from '../systemone.js';
 import type { WhatsNewStore } from '../whats-new.js';
@@ -106,6 +109,12 @@ export interface MainApiContext extends ApiPaths {
   systemone?: SystemOneService;
   /** The GitHub CLI: sign-in state and link lookups, in memory only. */
   github?: GithubService;
+  /** 1Password: where the app is, the saved accounts, and Connect through the helper. */
+  onePassword?: OnePasswordService;
+  /** The Password book: the 1Password logins Portato may ask for, by reference, and its two switches. */
+  passwordBook?: PasswordBookService;
+  /** Peek sign-in: the book's logins for a page, and the fill through MAIN. */
+  peek?: PeekService;
   /** Host GPU capability probe (cached per runtime; absent in bare unit-test stubs). */
   hostGpu?: () => Promise<CatalogGpuInfo | undefined>;
   /** Starts or stops the desktop app's engine. Absent outside the desktop app: the engine routes then answer 503. */
@@ -150,6 +159,16 @@ export interface ApiRequest {
    * body — preserving handlers whose identity/ownership checks run first.
    */
   bodyError?: string;
+  /**
+   * Aborts once the caller withdrew the call: its deadline passed, or its connection was retired or closed. A handler
+   * whose work goes on outside this process (a Peek fill in MAIN) stops it here; the rest ignore it.
+   */
+  signal?: AbortSignal;
+  /**
+   * A paired Remote Control peer sent the call. Set only by the runtime's peer entry (`DashboardRuntime.callPeer`, which
+   * `remote/scope.ts` uses for every peer call), never from anything the call carries; main-thread routes only.
+   */
+  peer?: true;
 }
 
 /**

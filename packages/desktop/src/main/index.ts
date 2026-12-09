@@ -48,6 +48,7 @@ import { createCliLauncher, type DesktopCliConfig } from '../cli-launcher.js';
 import { CLOUDFLARE_CLIENT_FILE, cloudflareClientFromEnv, parseCloudflareClientFile } from '../cloudflare-client.js';
 import { DESKTOP_QUIT_DEADLINE_MS } from '../control-panel/shutdown-timings.js';
 import { GOOGLE_CLIENT_FILE, googleClientEnv, parseGoogleClientFile } from '../google-client.js';
+import { INTEGRATION_VERSION_ENV } from '../onepassword/protocol.js';
 import { createPanelLedger, ledgerFileName, sweepLedger, type PanelLedger } from '../panel-ledger.js';
 import { deviceKindNoun } from '../remote/device-kind.js';
 import { createRemoteManager, type RemoteManager } from '../remote/manager.js';
@@ -61,11 +62,16 @@ import {
 } from './agent-updates.js';
 import { decideAutoStart } from './auto-start.js';
 import { bindMainPort, createControlPanelBroker, type ControlPanelBroker } from './broker.js';
-import { buildControlPanelEnv, sidecarEnvOverrides } from './child-env.js';
+import { buildControlPanelEnv, onePasswordHelperEnv, sidecarEnvOverrides } from './child-env.js';
 import { electronBrokerDeps } from './control-panel-child.js';
 import { createLaunchVisibility } from './launch-visibility.js';
 import { viewMenuTemplate } from './menu-policy.js';
+import { electronOnePasswordSpawn } from './onepassword-child.js';
+import { createOnePasswordHost, type OnePasswordHost } from './onepassword-host.js';
+import { createSwitchProbe, runLaunchctl } from './onepassword-switch.js';
 import { resolveAppPaths, type AppPaths } from './paths.js';
+import { openOnePasswordApp, pushSnapshot } from './peek-signin-electron.js';
+import { createPeekSignin } from './peek-signin.js';
 import { installAppProtocol, registerSchemes } from './protocol.js';
 import { createQuitHandler } from './quit.js';
 import {
@@ -142,6 +148,8 @@ let tray: TrayController | null = null;
 let controlPanel: ControlPanelWindowManager | null = null;
 let broker: ControlPanelBroker<WebContents> | null = null;
 let remoteManager: RemoteManager | null = null;
+/** The 1Password helper, started at the first Connect and kept while the app runs. */
+let onePassword: OnePasswordHost | null = null;
 let hostPowerSaveBlockerId: number | null = null;
 let panelLedger: PanelLedger | null = null;
 let updates: DesktopUpdater | null = null;
@@ -815,6 +823,40 @@ async function bootstrap(): Promise<void> {
   panelLedger = ledger;
   void sweepLedger(ledgerDir, Date.now(), ledgerFileName(startMs, process.pid));
 
+  const helperEnv = onePasswordHelperEnv(process.env, process.platform, app.getVersion(), INTEGRATION_VERSION_ENV);
+  const onePasswordHost = createOnePasswordHost({
+    spawn: electronOnePasswordSpawn({
+      entry: paths.onePasswordEntry,
+      env: helperEnv,
+      onLog: (line) => console.error(`[mlx] 1password helper: ${line}`),
+    }),
+    now: () => Date.now(),
+    delay: (fn, ms) => {
+      const timer = setTimeout(fn, ms);
+      return () => clearTimeout(timer);
+    },
+    log: (line) => console.error(line),
+    // A Remove: the account's Peek fills end before the host ends its reveals.
+    forgot: (account) => peekSignin.forgot(account),
+    probeSwitch: createSwitchProbe({
+      platform: process.platform,
+      uid: process.getuid?.bind(process),
+      run: runLaunchctl,
+    }),
+  });
+  onePassword = onePasswordHost;
+  const peekSignin = createPeekSignin({
+    helper: (request, cancel) => onePasswordHost.call(request, cancel),
+    now: () => Date.now(),
+    delay: (fn, ms) => {
+      const timer = setTimeout(fn, ms);
+      return () => clearTimeout(timer);
+    },
+    push: pushSnapshot,
+    log: (line) => console.error(line),
+    openApp: () => openOnePasswordApp((url) => shell.openExternal(url)),
+  });
+
   broker = createControlPanelBroker<WebContents>({
     ...electronBrokerDeps({
       entry: paths.controlPanelEntry,
@@ -888,6 +930,10 @@ async function bootstrap(): Promise<void> {
       }
       return remoteManager.handleAction(request as RemoteActionRequest);
     },
+    onePassword: (request, cancel) => onePasswordHost.call(request, cancel),
+    tokenLinks: () =>
+      remoteManager?.getState().savedHosts.flatMap((host) => (host.tokenLink === null ? [] : [host.tokenLink])) ?? [],
+    peek: (request) => peekSignin.call(request),
     record: (row) => ledger.record(row),
   });
 
@@ -899,6 +945,7 @@ async function bootstrap(): Promise<void> {
       if (!quitting) controlPanel?.show();
     },
     cloudflareClientId: cloudflareClientId(),
+    onePassword: (request, cancel) => onePasswordHost.call(request, cancel),
     getInferenceTarget: () => {
       const snap = supervisor?.snapshot();
       const authToken = supervisor?.connectionToken();
@@ -966,6 +1013,8 @@ async function bootstrap(): Promise<void> {
 
   controlPanel = createControlPanelWindowManager({
     preload: paths.controlPanelPreload,
+    framePreload: paths.framePreload,
+    peekSignin,
     windowIcon: paths.windowIcon,
     bounds: () => settings.controlPanelWindow,
     workAreas: () => screen.getAllDisplays().map((display): Rect => display.workArea),
@@ -1319,6 +1368,7 @@ async function shutdown(): Promise<void> {
   setHostPowerSaveBlocked(false);
   controlPanel?.dispose();
   tray?.dispose();
+  onePassword?.dispose();
   // All awaited, and in parallel: CONTROL PANEL's shutdown drains in-flight downloads
   // so a partial multi-GB `.staging` tree is not orphaned, INFERENCE's frees its temp
   // root, and Remote Manager closes the PQ TLS gateway, mDNS sockets, and remote proxy.
