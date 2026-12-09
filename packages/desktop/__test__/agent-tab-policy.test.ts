@@ -3797,3 +3797,80 @@ describe('an open past its budget starts no page', () => {
     expect(acted).not.toHaveBeenCalled();
   });
 });
+
+describe('R8 P-3: a tab closed while it starts answers that it was closed', () => {
+  const closed = { ok: false, code: 'stopped', reason: TAB_CLOSED_REASON };
+
+  /** An open whose guest the test attaches with a driver whose setup ends when `start` settles. */
+  async function starting(start: () => Promise<void>) {
+    const h = harness();
+    h.setAutoAttach(false);
+    const opening = h.call('t1', open);
+    await vi.waitFor(() => expect(h.ticketOf()).not.toBeNull());
+    const ticket = h.ticketOf()!;
+    const attach = (): BoundTab | null => {
+      const partition = h.tabs.takeTicket(ticket);
+      if (partition === null) return null;
+      return h.tabs.attach(
+        (p) => p === partition,
+        () => ({ ...fakeDriver(async () => okReply()), start }),
+      );
+    };
+    return { h, opening, ticket, attach };
+  }
+
+  it('R8 P-3: answers stopped, the tab was closed, when the user closes it before its guest binds', async () => {
+    const { h, opening, ticket } = await starting(async () => undefined);
+    h.tabs.userAction(ticket, 'close');
+    expect(await opening).toMatchObject(closed);
+  });
+
+  for (const ends of ['works', 'fails'] as const) {
+    it(`R8 P-3: answers stopped, the tab was closed, when the user closes it while its setup runs and the setup ${ends}`, async () => {
+      let done!: () => void;
+      let broke!: (error: Error) => void;
+      const start = (): Promise<void> =>
+        new Promise<void>((resolve, reject) => {
+          done = resolve;
+          broke = reject;
+        });
+      const { h, opening, ticket, attach } = await starting(start);
+      expect(attach()).not.toBeNull();
+      await vi.waitFor(() => expect(done).toBeDefined());
+      h.tabs.userAction(ticket, 'close');
+      if (ends === 'works') done();
+      else broke(new Error('the debugger is not attached'));
+      expect(await opening).toMatchObject(closed);
+    });
+  }
+
+  it('R8 P-3: answers stopped, the tab was closed, when its setup outlives the budget after the user closed it', async () => {
+    vi.useFakeTimers();
+    let started = false;
+    const { h, opening, ticket, attach } = await starting(() => {
+      started = true;
+      return new Promise<void>(() => undefined);
+    });
+    expect(attach()).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(started).toBe(true);
+    h.tabs.userAction(ticket, 'close');
+    await vi.advanceTimersByTimeAsync(limits.OP_BUDGET_MS.open);
+    expect(await opening).toMatchObject(closed);
+  });
+
+  it('R8 P-3: answers stopped, the tab was closed, when the user closes it right after its guest binds', async () => {
+    const { h, opening, ticket, attach } = await starting(async () => undefined);
+    expect(attach()).not.toBeNull();
+    h.tabs.userAction(ticket, 'close');
+    expect(await opening).toMatchObject(closed);
+  });
+
+  it('R8 P-3: still answers that the tab did not start when its own setup fails', async () => {
+    const { opening, attach } = await starting(async () => {
+      throw new Error('Page.enable failed');
+    });
+    expect(attach()).not.toBeNull();
+    expect(await opening).toMatchObject({ ok: false, code: 'failed', reason: 'the tab did not start' });
+  });
+});

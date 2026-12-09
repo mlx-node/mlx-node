@@ -490,6 +490,11 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     return [...tabs.values()].filter((tab) => tab.ticket !== null);
   }
 
+  /** The call's owner ended, was stopped or lost its tab to a close, or the Control Panel aborted the call. */
+  function halted(tab: Tab, turn: Turn): boolean {
+    return turn.aborted || tab.owners.stopped.has(turn.owner) || !tab.owners.owners.has(turn.owner);
+  }
+
   /** Whether `wait` settled before `deadline`. */
   function until(wait: Promise<void>, deadline: number): Promise<boolean> {
     return new Promise((resolve) => {
@@ -555,19 +560,25 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
         tab.ticket = null;
         host.send({ type: 'close', ticket });
       }
+      // A close or Stop that came while the tab started is the answer, not the start it cut short.
+      if (halted(tab, turn)) return fail('stopped');
       return budgetFirst && Date.now() >= deadline ? fail('timeout') : fail('failed', 'the tab did not start');
     }
     attachDone();
     return tab.bound;
   }
 
-  /** Turns on the bound guest's CDP domains: false when that failed, and the tab is closed. */
-  function setUp(tab: Tab, bound: BoundTab): Promise<boolean> {
+  /**
+   * Turns on the bound guest's CDP domains: `failed` when that failed, and the tab is closed; `stopped` when the call
+   * was stopped or its tab closed first, whatever the setup did.
+   */
+  function setUp(tab: Tab, turn: Turn, bound: BoundTab): Promise<'on' | 'failed' | 'stopped'> {
     return bound.driver.start().then(
-      () => true,
+      () => (halted(tab, turn) ? 'stopped' : 'on'),
       () => {
+        const stopped = halted(tab, turn);
         if (tab.bound === bound) closeTab(tab, true, false);
-        return false;
+        return stopped ? 'stopped' : 'failed';
       },
     );
   }
@@ -731,11 +742,13 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       if (tab.ticket === null) {
         const opened = await openTab(tab, turn, deadline);
         if ('ok' in opened) return opened;
-        const setup = setUp(tab, opened);
+        const setup = setUp(tab, turn, opened);
         // Past the budget the reply goes, and the tab's next op waits for the setup to end.
         done = setup.then(() => undefined);
-        if (!(await until(done, deadline))) return fail('timeout');
-        if (!(await setup)) return fail('failed', 'the tab did not start');
+        if (!(await until(done, deadline))) return fail(halted(tab, turn) ? 'stopped' : 'timeout');
+        const set = await setup;
+        if (set === 'stopped') return fail('stopped');
+        if (set === 'failed') return fail('failed', 'the tab did not start');
         if (tab.ticket !== null) host.send({ type: 'front', ticket: tab.ticket, conv });
       } else if (admission.front) {
         host.send({ type: 'front', ticket: tab.ticket, conv });
