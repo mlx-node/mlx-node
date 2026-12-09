@@ -983,6 +983,9 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
         if (method === 'Page.getLayoutMetrics') return { cssLayoutViewport: { pageX: 0, pageY: 0 } };
         if (method === 'DOM.getNodeForLocation') return { backendNodeId: 1, frameId: 'main' };
         if (method === 'DOM.resolveNode') return { object: { type: 'object', objectId: 'hit-1' } };
+        if (method === 'Runtime.callFunctionOn' && String(params.functionDeclaration).includes('capturedAway')) {
+          return { result: { value: false } };
+        }
         if (method === 'Runtime.callFunctionOn') return { result: { value: point } };
         if (method !== 'Runtime.evaluate') return {};
         const expression = String(params.expression);

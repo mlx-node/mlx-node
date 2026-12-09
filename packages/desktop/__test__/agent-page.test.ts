@@ -624,6 +624,48 @@ describe('page agent point', () => {
   });
 });
 
+describe('R18 P-1: the pointer capture a press handler takes', () => {
+  type Capturing = { setPointerCapture(id: number): void };
+
+  it('is away from the target only when an element that is neither the target nor a plain part of it holds it', () => {
+    const html =
+      '<label for="c">Agree <a href="/terms">terms</a></label><input id="c" type="checkbox">' +
+      '<button id="pay"><span id="inner">Pay</span></button><div id="other"></div><div id="host"></div>';
+    const cases: Array<[string, (q: (selector: string) => HTMLElement) => Capturing | null, string, boolean]> = [
+      ['no capture', () => null, 'Pay', false],
+      ['the target', (q) => q('#pay') as unknown as Capturing, 'Pay', false],
+      ['a part of it', (q) => q('#inner') as unknown as Capturing, 'Pay', false],
+      ['its label', (q) => q('label') as unknown as Capturing, 'Agree terms', false],
+      ['a link in its label', (q) => q('a') as unknown as Capturing, 'Agree terms', true],
+      ['another element', (q) => q('#other') as unknown as Capturing, 'Pay', true],
+      [
+        'one in an open shadow root',
+        (q) => {
+          const root = q('#host').attachShadow({ mode: 'open' });
+          root.innerHTML = '<span id="deep"></span>';
+          return root.querySelector('#deep') as unknown as Capturing;
+        },
+        'Pay',
+        true,
+      ],
+    ];
+    const got = cases.map(([name, taker, target]) => {
+      const p = page(html);
+      const ref = controls(p.agent.walk(1).walk).find((c) => c.name === target)!.ref;
+      taker(p.q)?.setPointerCapture(1);
+      return [name, p.agent.capturedAway(ref)];
+    });
+    expect(got).toEqual(cases.map(([name, , , away]) => [name, away]));
+  });
+
+  it('cannot be told for a target that is gone', () => {
+    const p = page('<button>Pay</button>');
+    p.agent.walk(1);
+    p.q('button').remove();
+    expect(p.agent.capturedAway(1)).toBe(true);
+  });
+});
+
 describe('page agent type', () => {
   it('sets the value with the native setter and fires input and change', () => {
     const { agent, q, win } = page('<input aria-label="Email">');

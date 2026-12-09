@@ -112,6 +112,12 @@ export interface PageAgent {
    * test found there, past closed shadow roots this world cannot enter.
    */
   hits(ref: number, x: number, y: number, next: number, node?: Node): PointResult;
+  /**
+   * Whether the mouse's release would go elsewhere than the target: an element this world reads, other than the target
+   * or a plain part of it, holds the mouse's pointer capture, which a press handler can give to any element and which
+   * Chromium sends the release and the click to wherever the pointer is; true also when that cannot be told.
+   */
+  capturedAway(ref: number): boolean;
   /** `next`: as for {@link point}, since a refusal can name what covers the field with a new ref. */
   type(ref: number, text: string, next?: number): TypeResult;
   /**
@@ -273,6 +279,10 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
   const FRAME_DEPTH_MAX = 2;
   /** The elements one Tab may pass that MAIN asks Chromium about; past it the Tab is refused. */
   const TAB_HOSTS_MAX = 128;
+  /** Chromium's pointer id of the mouse, which CDP's mouse events move (probed on Electron 45.5.0). */
+  const MOUSE_POINTER = 1;
+  /** Elements one pointer capture scan reads at most: past it, where a release goes cannot be told. */
+  const CAPTURE_SCAN_MAX = 400_000;
   /** Elements that hold a document of their own: one {@link deepHit} stops at holds a document it could not check. */
   const OPAQUE_TAGS = new Set(['iframe', 'frame', 'object', 'embed', 'fencedframe', 'portal']);
   /** The built-in elements `attachShadow` takes; custom elements take it too. */
@@ -1195,6 +1205,32 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return pointAt(el, target, x, y, node.nodeType === 1 ? (node as Element) : up(node));
   }
 
+  function capturedAway(ref: number): boolean {
+    const el = find(ref);
+    if (el === null) return true;
+    const scopes: Array<Document | ShadowRoot> = [document];
+    let count = 0;
+    for (let i = 0; i < scopes.length; i += 1) {
+      const all = scopes[i]!.querySelectorAll('*');
+      count += all.length;
+      if (count > CAPTURE_SCAN_MAX) return true;
+      for (let j = 0; j < all.length; j += 1) {
+        const node = all[j]!;
+        // One element at most holds it.
+        if (node.hasPointerCapture(MOUSE_POINTER)) return claimOf(el, node) !== true;
+        if (node.shadowRoot !== null) scopes.push(node.shadowRoot);
+        if (!OPAQUE_TAGS.has(node.localName)) continue;
+        try {
+          const inner = (node as HTMLIFrameElement).contentDocument ?? null;
+          if (inner !== null) scopes.push(inner);
+        } catch {
+          // Another site's frame: the press of this document's target is not its pointer.
+        }
+      }
+    }
+    return false;
+  }
+
   function fire(el: Element, type: 'input' | 'change', textValue: string | null): void {
     const view = el.ownerDocument.defaultView ?? win;
     if (type === 'input') {
@@ -1930,6 +1966,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     point,
     reveal,
     hits,
+    capturedAway,
     type,
     pageKey,
     tabHosts,
