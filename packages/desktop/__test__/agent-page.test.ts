@@ -801,7 +801,7 @@ describe('page agent type', () => {
       const { agent, select, seen } = pick();
       expect(agent.type(1, long)).toEqual({
         ok: false,
-        error: 'no-option',
+        error: 'several',
         target: shown('combobox', 'Plan'),
       });
       expect(select.value).toBe('none');
@@ -810,7 +810,7 @@ describe('page agent type', () => {
 
     it('R17 P-2: ambiguous: a text that is the whole label of more than one option is refused, with nothing selected and no event', () => {
       const { agent, select, seen } = pick();
-      expect(agent.type(1, 'other')).toMatchObject({ ok: false, error: 'no-option' });
+      expect(agent.type(1, 'other')).toMatchObject({ ok: false, error: 'several' });
       expect(select.value).toBe('none');
       expect(seen).toEqual([]);
     });

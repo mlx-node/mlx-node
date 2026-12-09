@@ -73,7 +73,7 @@ export type PointResult =
 export type TypeResult =
   | { ok: true; picked: string | null; target: Target }
   | { ok: false; error: 'gone' }
-  | { ok: false; error: 'not-editable' | 'disabled' | 'hidden' | 'no-option'; target: Target }
+  | { ok: false; error: 'not-editable' | 'disabled' | 'hidden' | 'no-option' | 'several'; target: Target }
   | { ok: false; error: 'covered'; by: { ref: number } & Target; target: Target; next: number };
 
 export interface PageRead {
@@ -1318,7 +1318,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       });
       if (matches.length === 0) return { ok: false, error: 'disabled', target };
       // Which of several the text means cannot be told.
-      if (matches.length > 1) return { ok: false, error: 'no-option', target };
+      if (matches.length > 1) return { ok: false, error: 'several', target };
       const index = matches[0]!;
       const option = select.options[index]!;
       if (select.multiple) option.selected = true;

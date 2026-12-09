@@ -36,6 +36,7 @@ import {
   KEY_ELSEWHERE_REASON,
   netError,
   type OpControl,
+  OPTIONS_ALIKE_REASON,
   PAGE_CAPS,
   PAGE_MOVED_REASON,
   SENT_CRASH_REASON,
@@ -2440,6 +2441,28 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
     expect(got).toEqual(
       ['Enter', 'Enter', 'Tab', 'Tab'].map((press) => [press, expect.objectContaining(none), [], []]),
     );
+  });
+
+  it('R17 M-2: ambiguous pick: a dropdown text more than one option fits answers no-option with its reason, which the host prints', async () => {
+    const alike = 'more than one option has this text';
+    const page = focusedField(
+      '<select id="size" aria-label="Size"><option>None</option><option>Other</option><option>Other</option></select>',
+    );
+    const control = fakeControl();
+    const listed = await page.driver.run(snapshot, control);
+    const size = listed.walk?.items.find((item) => item.t === 'c' && item.name === 'Size');
+    if (size === undefined || size.t !== 'c') throw new Error('no select');
+    const pick = (text: string): Promise<AgentTabReply> =>
+      page.driver.run(
+        { kind: 'type', ref: size.ref, text, press: null, origin: 'https://example.com', tab: 1 },
+        fakeControl({ next: control.next }),
+      );
+    expect(await pick('other')).toMatchObject({ ok: false, code: 'no-option', reason: alike });
+    expect(await pick('France')).toMatchObject({ ok: false, code: 'no-option', reason: null });
+    expect((page.q('#size') as unknown as HTMLSelectElement).value).toBe('None');
+    expect(OPTIONS_ALIKE_REASON).toBe(alike);
+    expect(isBrowserReason('no-option', alike)).toBe(true);
+    expect(formatErrorText('no-option', alike).split('\n')[2]).toBe(`reason: ${alike}`);
   });
 });
 

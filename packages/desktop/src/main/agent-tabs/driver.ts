@@ -365,6 +365,9 @@ export const CLICK_ELSEWHERE_REASON = "the click would land in another site's fr
 /** The `reason:` of a click held back because the page scrolled or resized while its point was checked. */
 export const PAGE_MOVED_REASON = 'the page moved';
 
+/** The `reason:` of a pick whose text fits more than one option; the host's `BROWSER_ERROR_REASONS['no-option']` holds the same words. */
+export const OPTIONS_ALIKE_REASON = 'more than one option has this text';
+
 /**
  * The `reason:` of every `timeout` whose input went, the driver's own or the op's deadline; the host's
  * `BROWSER_ERROR_REASONS.timeout` holds the same words.
@@ -1431,6 +1434,7 @@ export function createDriver(deps: DriverDeps): Driver {
       if (typed.error === 'disabled' || typed.error === 'hidden') {
         return failWithList('not-clickable', typed.error, from, control);
       }
+      if (typed.error === 'several') return fail('no-option', OPTIONS_ALIKE_REASON, from);
       return fail(typed.error, null, from);
     }
     control.action(typed.picked === null ? 'type' : 'pick', typed.picked ?? (typed.target.name || null));
