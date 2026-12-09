@@ -64,9 +64,11 @@ export function BrowserAskCard(props: {
 
   const rows = [];
   if (ask !== 'open') {
-    rows.push({ key: 'site', label: BROWSER.ask.site, value: oneLine(interaction.origin), mono: true });
+    // Whole and wrapped: a string value would end in an ellipsis, and the action's end says Enter can send the form.
+    const value = (text: string): ReactElement => <span className={styles.value}>{oneLine(text)}</span>;
+    rows.push({ key: 'site', label: BROWSER.ask.site, value: value(interaction.origin), mono: true });
     const label = ask === 'act' ? BROWSER.ask.firstAction : BROWSER.ask.action;
-    rows.push({ key: 'action', label, value: oneLine(interaction.action) });
+    rows.push({ key: 'action', label, value: value(interaction.action) });
   }
   const exact = interaction.exact;
   const exactLabel = ask === 'open' ? BROWSER.ask.address : BROWSER.ask.text;
