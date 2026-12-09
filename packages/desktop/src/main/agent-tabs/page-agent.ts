@@ -653,19 +653,27 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     parentCursor: string;
   }
 
-  /** The open modal dialog of a document, which makes the rest of it inert. */
+  /** The open modal dialog of a document, in it or in an open shadow root of it, which makes the rest of it inert. */
   function modalDialog(doc: Document): Element | null {
-    const dialogs = doc.querySelectorAll('dialog[open]');
-    for (let i = dialogs.length - 1; i >= 0; i -= 1) {
-      let modal = false;
-      try {
-        modal = dialogs[i]!.matches(':modal');
-      } catch {
-        // A DOM without the selector.
+    let found: Element | null = null;
+    const look = (root: Document | ShadowRoot, depth: number): void => {
+      const dialogs = root.querySelectorAll('dialog[open]');
+      for (let i = 0; i < dialogs.length; i += 1) {
+        try {
+          if (dialogs[i]!.matches(':modal')) found = dialogs[i]!;
+        } catch {
+          // A DOM without the selector.
+        }
       }
-      if (modal) return dialogs[i]!;
-    }
-    return null;
+      if (depth >= 32) return;
+      const all = root.querySelectorAll('*');
+      for (let i = 0; i < all.length; i += 1) {
+        const inner = all[i]!.shadowRoot;
+        if (inner !== null) look(inner, depth + 1);
+      }
+    };
+    look(doc, 0);
+    return found;
   }
 
   function findModal(): Element | null {
@@ -1217,18 +1225,19 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return { ok: false, error: 'not-editable', target };
   }
 
+  /** The focused element, through open shadow roots and same-origin frames; a frame or embed it cannot read stops it. */
   function activeDeep(): Element | null {
     let active = deepActive(document);
-    for (let guard = 0; active !== null && active.localName === 'iframe' && guard < 4; guard += 1) {
+    for (let guard = 0; active !== null && OPAQUE_TAGS.has(active.localName) && guard < 8; guard += 1) {
       let doc: Document | null = null;
       try {
-        doc = (active as HTMLIFrameElement).contentDocument;
+        doc = (active as HTMLIFrameElement).contentDocument ?? null;
       } catch {
         doc = null;
       }
-      if (doc === null) break;
-      active = deepActive(doc) ?? active;
-      if (active.localName !== 'iframe') break;
+      const inner = doc === null ? null : deepActive(doc);
+      if (inner === null) break;
+      active = inner;
     }
     return active;
   }
@@ -1551,8 +1560,9 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     const active = activeDeep();
     if (typed !== undefined && !focusOn(active, typed)) return { done: 'refused' };
     const target = active ?? document.body;
-    // `document.body` is null in a document with no body.
-    if (target !== null && keyBlocked(target)) return { done: 'refused' };
+    // `document.body` is null in a document with no body. The focus in a document this world cannot read takes the
+    // key there; page events here would go to the frame's element in this one.
+    if (target !== null && (keyBlocked(target) || OPAQUE_TAGS.has(target.localName))) return { done: 'refused' };
     if (key.name === 'Tab' || key.name === 'Shift+Tab') {
       const back = key.name === 'Shift+Tab';
       // A Tab whose next stop this world cannot work out goes nowhere: its events alone would move nothing.

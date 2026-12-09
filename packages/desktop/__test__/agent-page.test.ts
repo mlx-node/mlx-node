@@ -712,6 +712,20 @@ describe('page agent type', () => {
     expect(got).toEqual(cases.map(([name, , , error]) => [name, error, [], true]));
   });
 
+  it('R13 M3: a field outside a modal dialog in an open shadow root gets no text, and the list keeps to that dialog', () => {
+    const p = typed('<input id="f" aria-label="Name">');
+    const host = p.doc.createElement('div');
+    p.doc.body.append(host);
+    const root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = '<dialog open aria-label="Confirm"><button>OK</button></dialog>';
+    const dialog = root.querySelector('dialog')!;
+    Object.defineProperty(dialog, 'matches', { value: (selector: string) => selector === ':modal' });
+    const reply = p.agent.type(p.ref, 'Ada');
+    expect([reply.ok ? 'ok' : reply.error, p.seen, p.unchanged()]).toEqual(['hidden', [], true]);
+    const walk = p.agent.walk(1).walk;
+    expect([walk.modal, controls(walk).map((c) => c.name)]).toEqual(['Confirm', ['OK']]);
+  });
+
   it('R12 M2: a pick refuses an option the user cannot choose, and picks no other in its place', () => {
     const { agent, q } = page(
       '<select aria-label="Country"><option>Japan</option><option disabled>Korea</option><option>Korea, North</option><optgroup label="Far" disabled><option>Fiji</option></optgroup></select>',
@@ -1248,6 +1262,24 @@ describe('page agent keys', () => {
     f.q('#ad').focus();
     expect(f.agent.pageKey(pageKeyOf('Shift+Tab'))).toEqual({ done: 'refused' });
     expect(f.doc.activeElement?.id).toBe('ad');
+  });
+
+  it('R13 M3: a key goes to the focused field inside a same-origin object, and none goes while the focus is in a frame this world cannot read', () => {
+    const p = page('<object title="Form"></object><iframe id="ad" title="Ad"></iframe>');
+    const inner = new Window({ url: 'https://example.com/form' });
+    inner.document.body.innerHTML = '<input id="in">';
+    Object.defineProperty(p.q('object'), 'contentDocument', { value: inner.document });
+    Object.defineProperty(p.q('#ad'), 'contentDocument', { value: null });
+    const field = inner.document.querySelector('#in') as unknown as HTMLElement;
+    const seen: string[] = [];
+    field.addEventListener('keydown', () => seen.push('field'));
+    p.doc.addEventListener('keydown', () => seen.push('page'));
+    field.focus();
+    p.q('object').focus();
+    p.agent.pageKey(pageKeyOf('Escape'));
+    p.q('#ad').focus();
+    expect(p.agent.pageKey(pageKeyOf('Escape'))).toEqual({ done: 'refused' });
+    expect(seen).toEqual(['field']);
   });
 
   it('R10 M2: Tab keeps the focus where the page cancels its key down, as a focus trap does (probed on Electron 45.5.0)', () => {
