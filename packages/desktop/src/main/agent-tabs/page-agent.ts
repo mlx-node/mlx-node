@@ -922,9 +922,16 @@ export function pageAgent(
     return false;
   }
 
+  /** The element or one around it in the flat tree has `hidden`, `aria-hidden` or `inert`: the walk skips it. */
+  function hiddenInTree(el: Element): boolean {
+    for (let at: Element | null = el; at !== null; at = up(at)) if (hiddenByAttr(at)) return true;
+    return false;
+  }
+
   /**
    * The dialog the list keeps to, in the page or in an open shadow root of it (a web component's dialog); null, so the
-   * list keeps the page, when several are open and none is known on top.
+   * list keeps the page, when several are open and none is known on top. A closed drawer kept mounted under a hidden or
+   * inert wrapper is none.
    */
   function findModal(): Element | null {
     const found = deepAll(document, 'dialog[open], [aria-modal="true"]');
@@ -937,7 +944,7 @@ export function pageAgent(
     for (const el of found) {
       const role = firstWord(attr(el, 'role'));
       if (attr(el, 'aria-modal') !== 'true' || (role !== 'dialog' && role !== 'alertdialog')) continue;
-      if (!hiddenByAttr(el) && visible(el) && m.box(el) !== null) open.push(el);
+      if (!hiddenInTree(el) && visible(el) && m.box(el) !== null) open.push(el);
     }
     return open.length <= 1 ? (open[0] ?? null) : (onTopOf(open) ?? null);
   }
