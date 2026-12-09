@@ -1,4 +1,4 @@
-// AOT Metal 4 NAX dense Q8_0 primitive for Qwen3.8-Flash-Next (R <= 16).
+// AOT Metal 4 NAX dense Q8_0 primitive for Qwen3.8-Flash-Next (R <= 32).
 // Loads prebuilt kernels from `paged_attn.metallib` (0 JIT).
 #include "mlx_common.h"
 #include "mlx_qwen4_precision.h"
@@ -14,6 +14,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -21,7 +22,6 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -40,24 +40,44 @@ struct Qwen4DenseNaxParams {
 static_assert(sizeof(Qwen4DenseNaxParams) == 16, "Qwen4DenseNaxParams ABI");
 
 #ifdef MLX_NODE_METAL_ENABLED
+enum class DenseNaxKernel : uint8_t {
+  Q8M16 = 0,
+  Q8SymM16,
+  SplitReduce,
+  Count,
+};
+
+constexpr const char* dense_nax_kernel_symbol(DenseNaxKernel k) {
+  switch (k) {
+    case DenseNaxKernel::Q8M16:
+      return "qwen4_q8_nax_m16";
+    case DenseNaxKernel::Q8SymM16:
+      return "qwen4_q8_sym_nax_m16";
+    case DenseNaxKernel::SplitReduce:
+      return "qwen4_q8_nax_split_reduce";
+    case DenseNaxKernel::Count:
+      return "";
+  }
+  return "";
+}
+
 MTL::ComputePipelineState* get_cached_dense_nax_pipe(
     metal::Device& d,
-    const std::string& name) {
+    DenseNaxKernel k) {
+  static constexpr size_t kCount = static_cast<size_t>(DenseNaxKernel::Count);
   thread_local const void* cached_dev = nullptr;
-  thread_local std::unordered_map<std::string, MTL::ComputePipelineState*> cache;
+  thread_local std::array<MTL::ComputePipelineState*, kCount> cache{};
   const void* cur_dev = static_cast<const void*>(d.mtl_device());
   if (cached_dev != cur_dev) {
-    cache.clear();
+    cache.fill(nullptr);
     cached_dev = cur_dev;
   }
-  auto it = cache.find(name);
-  if (it != cache.end()) {
-    return it->second;
+  auto& slot = cache[static_cast<size_t>(k)];
+  if (!slot) {
+    slot = fast::paged::get_prebuilt_kernel(
+        d, "qwen4_dense_nax", "dense_nax", dense_nax_kernel_symbol(k));
   }
-  auto* pipe = fast::paged::get_prebuilt_kernel(
-      d, "qwen4_dense_nax", "dense_nax", name);
-  cache.emplace(name, pipe);
-  return pipe;
+  return slot;
 }
 
 uint32_t choose_splits_for_tiles(uint32_t tiles, uint32_t k, uint32_t cores) {
@@ -112,41 +132,46 @@ void Qwen4DenseNax::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto& enc = metal::get_command_encoder(s);
 
   // Normalize all inputs strictly BEFORE binding pipelines/buffers.
-  const array x = metal_helpers::ensure_aligned_contiguous(inputs[0], s, enc);
-  const array w = metal_helpers::ensure_aligned_contiguous(inputs[1], s, enc);
-  const array scales = metal_helpers::ensure_aligned_contiguous(inputs[2], s, enc);
+  std::vector<array> scratch;
+  const auto& bound =
+      metal_helpers::ensure_aligned_contiguous_ref(inputs, scratch, s, enc);
+  const array& x = bound[0];
+  const array& w = bound[1];
+  const array& scales = bound[2];
 
   const uint32_t k = static_cast<uint32_t>(x.shape(-1));
   const uint32_t m = static_cast<uint32_t>(x.size() / k);
   const uint32_t n = static_cast<uint32_t>(w.shape(0));
+  const uint32_t grid_z = (m + 15u) / 16u;
   if (symmetric_) {
-    if (m < 1u || m > 16u || k < 64u || (k % 64u) != 0u || n < 1u) {
+    if (m < 1u || m > 32u || k < 64u || (k % 64u) != 0u || n < 1u) {
       throw std::invalid_argument("Qwen4DenseSymNax replay shape out of range");
     }
     out.set_data(allocator::malloc(out.nbytes()));
 
     const uint32_t cores = static_cast<uint32_t>(std::max(1, mlx_gpu_core_count()));
     const uint32_t grid_x = (n + 127u) / 128u;
-    const uint32_t splits = choose_splits_for_tiles(grid_x, k, cores);
+    const uint32_t splits = choose_splits_for_tiles(grid_x * grid_z, k, cores);
     const Qwen4DenseNaxParams params{m, n, k, splits};
-    const std::string kname = "qwen4_q8_sym_nax_m16";
     const float dummy_f32 = 0.0f;
 
     if (splits == 1u) {
-      enc.set_compute_pipeline_state(get_cached_dense_nax_pipe(d, kname));
+      enc.set_compute_pipeline_state(
+          get_cached_dense_nax_pipe(d, DenseNaxKernel::Q8SymM16));
       enc.set_input_array_with_budget(w, 0, 0);
       enc.set_input_array_with_budget(scales, 1, 0);
       enc.set_input_array(x, 2);
       enc.set_output_array(out, 3);
       enc.set_bytes(dummy_f32, 4);
       enc.set_bytes(params, 5);
-      enc.dispatch_threadgroups(MTL::Size(grid_x, 1u, 1u), MTL::Size(128u, 1u, 1u));
+      enc.dispatch_threadgroups(MTL::Size(grid_x, 1u, grid_z), MTL::Size(128u, 1u, 1u));
     } else {
       array partials({static_cast<int>(splits * m * n)}, float32, nullptr, {});
       partials.set_data(allocator::malloc(partials.nbytes()));
       enc.add_temporary(partials);
 
-      enc.set_compute_pipeline_state(get_cached_dense_nax_pipe(d, kname));
+      enc.set_compute_pipeline_state(
+          get_cached_dense_nax_pipe(d, DenseNaxKernel::Q8SymM16));
       enc.set_input_array_with_budget(w, 0, 0);
       enc.set_input_array_with_budget(scales, 1, 0);
       enc.set_input_array(x, 2);
@@ -154,10 +179,10 @@ void Qwen4DenseNax::eval_gpu(const std::vector<array>& inputs, array& out) {
       enc.set_output_array(partials, 4);
       enc.set_bytes(params, 5);
       enc.dispatch_threadgroups(
-          MTL::Size(grid_x, splits, 1u), MTL::Size(128u, 1u, 1u));
+          MTL::Size(grid_x, splits, grid_z), MTL::Size(128u, 1u, 1u));
 
       enc.set_compute_pipeline_state(
-          get_cached_dense_nax_pipe(d, "qwen4_q8_nax_split_reduce"));
+          get_cached_dense_nax_pipe(d, DenseNaxKernel::SplitReduce));
       enc.set_input_array(partials, 0);
       enc.set_output_array(out, 1);
       enc.set_bytes(params, 2);
@@ -168,8 +193,8 @@ void Qwen4DenseNax::eval_gpu(const std::vector<array>& inputs, array& out) {
     return;
   }
 
-  const array biases = metal_helpers::ensure_aligned_contiguous(inputs[3], s, enc);
-  if (m < 1u || m > 16u || k < 64u || (k % 64u) != 0u ||
+  const array& biases = bound[3];
+  if (m < 1u || m > 32u || k < 64u || (k % 64u) != 0u ||
       n < 64u || (n % 64u) != 0u) {
     throw std::invalid_argument("Qwen4DenseNax replay shape out of range");
   }
@@ -177,17 +202,13 @@ void Qwen4DenseNax::eval_gpu(const std::vector<array>& inputs, array& out) {
   out.set_data(allocator::malloc(out.nbytes()));
 
   const uint32_t cores = static_cast<uint32_t>(std::max(1, mlx_gpu_core_count()));
-  const uint32_t splits = choose_splits_for_tiles(n / 64u, k, cores);
+  const uint32_t splits = choose_splits_for_tiles((n / 64u) * grid_z, k, cores);
   const Qwen4DenseNaxParams params{m, n, k, splits};
-  // Always route M in 1..=16 to `qwen4_q8_nax_m16`: native `matmul2d(16, 32, 32)`
-  // is 30-45% faster than `matmul2d(8, 32, 32)` on M5 Max and already bounds-
-  // checks `a_row < M` and `r < M` (keeping `qwen4_q8_nax_m8` exported in the
-  // metallib for any direct references).
-  const std::string kname = "qwen4_q8_nax_m16";
   const float dummy_f32 = 0.0f;
 
   if (splits == 1u) {
-    enc.set_compute_pipeline_state(get_cached_dense_nax_pipe(d, kname));
+    enc.set_compute_pipeline_state(
+        get_cached_dense_nax_pipe(d, DenseNaxKernel::Q8M16));
     enc.set_input_array_with_budget(w, 0, 0);
     enc.set_input_array_with_budget(scales, 1, 0);
     enc.set_input_array_with_budget(biases, 2, 0);
@@ -195,13 +216,14 @@ void Qwen4DenseNax::eval_gpu(const std::vector<array>& inputs, array& out) {
     enc.set_output_array(out, 4);
     enc.set_bytes(dummy_f32, 5);
     enc.set_bytes(params, 6);
-    enc.dispatch_threadgroups(MTL::Size(n / 64u, 1u, 1u), MTL::Size(64u, 1u, 1u));
+    enc.dispatch_threadgroups(MTL::Size(n / 64u, 1u, grid_z), MTL::Size(64u, 1u, 1u));
   } else {
     array partials({static_cast<int>(splits * m * n)}, float32, nullptr, {});
     partials.set_data(allocator::malloc(partials.nbytes()));
     enc.add_temporary(partials);
 
-    enc.set_compute_pipeline_state(get_cached_dense_nax_pipe(d, kname));
+    enc.set_compute_pipeline_state(
+        get_cached_dense_nax_pipe(d, DenseNaxKernel::Q8M16));
     enc.set_input_array_with_budget(w, 0, 0);
     enc.set_input_array_with_budget(scales, 1, 0);
     enc.set_input_array_with_budget(biases, 2, 0);
@@ -210,10 +232,10 @@ void Qwen4DenseNax::eval_gpu(const std::vector<array>& inputs, array& out) {
     enc.set_output_array(partials, 5);
     enc.set_bytes(params, 6);
     enc.dispatch_threadgroups(
-        MTL::Size(n / 64u, splits, 1u), MTL::Size(64u, 1u, 1u));
+        MTL::Size(n / 64u, splits, grid_z), MTL::Size(64u, 1u, 1u));
 
     enc.set_compute_pipeline_state(
-        get_cached_dense_nax_pipe(d, "qwen4_q8_nax_split_reduce"));
+        get_cached_dense_nax_pipe(d, DenseNaxKernel::SplitReduce));
     enc.set_input_array(partials, 0);
     enc.set_output_array(out, 1);
     enc.set_bytes(params, 2);
@@ -265,7 +287,7 @@ extern "C" mlx_array* mlx_qwen4_dense_nax(
     }
     const int k = x.shape(-1);
     const int rows = static_cast<int>(x.size() / k);
-    if (rows < 1 || rows > 16 || k < 64 || (k % 64) != 0) {
+    if (rows < 1 || rows > 32 || k < 64 || (k % 64) != 0) {
       return nullptr;
     }
     if (w.ndim() != 2 || w.dtype() != mlx::core::uint32 ||
@@ -318,7 +340,7 @@ extern "C" mlx_array* mlx_qwen4_dense_sym_nax(
     }
     const int k = x.shape(-1);
     const int rows = static_cast<int>(x.size() / k);
-    if (rows < 1 || rows > 16 || k < 64 || (k % 64) != 0) {
+    if (rows < 1 || rows > 32 || k < 64 || (k % 64) != 0) {
       return nullptr;
     }
     if (w.ndim() != 2 || w.dtype() != mlx::core::uint32 ||

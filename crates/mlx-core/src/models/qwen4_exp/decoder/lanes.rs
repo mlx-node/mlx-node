@@ -1,6 +1,6 @@
-//! One decode or speculative-verify pass over 2-4 sequences on the row-exact
+//! One decode or speculative-verify pass over 2-8 sequences on the row-exact
 //! kernels: projections, mixers, router, experts and head read their weights
-//! once for all rows (up to 16 total rows), and row `j` carries the bits of
+//! once for all rows (up to 32 total rows), and row `j` carries the bits of
 //! its sequence's one-row step / one-lane `verify_chunk`. The per-row part
 //! (PLE mix, GDN state, attention with its page write) runs with that lane's
 //! own state and page table. On Metal direct mode, KV pool writes and states
@@ -9,19 +9,19 @@
 use super::*;
 use crate::transformer::paged_kv_cache_adapter::SeqId;
 
-/// The most sequences one lane step takes.
-pub const LANE_ROWS: usize = 4;
+/// The most sequences one lane step takes (`MAX_LANES = 8`).
+pub const LANE_ROWS: usize = super::super::MAX_LANES;
 
 /// Maximum total rows stacked into one multi-lane `verify_lanes` pass on CUDA
 /// (also the compile-time array capacity bound for `WaveCostModel`).
 pub const VERIFY_LANE_MAX_TOTAL_ROWS: usize = 32;
 
 /// Maximum total rows stacked into one multi-lane `verify_lanes` pass on Metal,
-/// matching Metal `dense_nax` / `hc_down_act` / `lm_head_*_argmax` (`M <= 16`) caps.
-pub const VERIFY_LANE_MAX_TOTAL_ROWS_METAL: usize = 16;
+/// matching Metal `dense_nax` / `hc_down_act` / `lm_head_*_argmax` (`M <= 32`) caps.
+pub const VERIFY_LANE_MAX_TOTAL_ROWS_METAL: usize = 32;
 
 /// Runtime maximum total rows for `verify_lanes`: `32` on CUDA fast mode
-/// (`4` lanes × up to `8` rows/lane), `16` on Metal/CPU.
+/// and Metal (e.g. `4` lanes × up to `8` rows/lane, or `8` lanes × `4` rows/lane).
 #[inline]
 pub fn verify_lane_max_total_rows() -> usize {
     verify_lane_max_total_rows_for(super::super::cuda_qwen4_fast_enabled())
@@ -363,13 +363,22 @@ impl Decoder {
             }
             let mid_layer = if layers >= 8 { layers / 2 } else { 24 };
             let should_submit = if direct_metal || direct_cuda {
-                i == 0 || i + 1 == mid_layer
+                i == 0 || (layers > 8 && i == 4) || i + 1 == mid_layer
             } else {
                 true
             };
             if should_submit {
                 if let Some(ref normed) = carried_normed {
-                    self.submit(&[&next, normed], "qwen4::decoder::lanes_layer")?;
+                    let extra = Self::carried_hc_prologue_arrays(normed);
+                    if extra.is_empty() {
+                        self.submit(&[&next, normed], "qwen4::decoder::lanes_layer")?;
+                    } else {
+                        let mut submit_refs: Vec<&MxArray> = Vec::with_capacity(2 + extra.len());
+                        submit_refs.push(&next);
+                        submit_refs.push(normed);
+                        submit_refs.extend(extra.iter());
+                        self.submit(&submit_refs, "qwen4::decoder::lanes_layer")?;
+                    }
                 } else {
                     self.submit(&[&next], "qwen4::decoder::lanes_layer")?;
                 }
@@ -377,7 +386,6 @@ impl Decoder {
             x = next;
             next_normed = carried_normed;
         }
-        super::super::memory::maintain_freelist(self.weights.plan.physical_bytes);
         let (mixed, _) = self.hyper_rows(
             &x,
             "hyper_connection_mixer",
@@ -519,7 +527,7 @@ impl Decoder {
         Ok((logits, lane_taps))
     }
 
-    /// Batched speculative verification across `1..=LANE_ROWS` lanes (`1..=16`
+    /// Batched speculative verification across `1..=LANE_ROWS` lanes (`1..=32`
     /// total rows): reads weights once, runs batched PLE pre-conv (1 call),
     /// batched deferred-fold GDN (36 dispatches/wave, zero speculative state
     /// DRAM writes), and batched paged QSA (12 dispatches/wave, zero
@@ -1721,13 +1729,22 @@ impl Decoder {
             }
             let mid_layer = if layers >= 8 { layers / 2 } else { 24 };
             let should_submit = if direct_metal || direct_cuda {
-                i == 0 || i + 1 == mid_layer
+                i == 0 || (layers > 8 && i == 4) || i + 1 == mid_layer
             } else {
                 true
             };
             if should_submit {
                 if let Some(ref normed) = carried_normed {
-                    self.submit(&[&next, normed], layer_ctx)?;
+                    let extra = Self::carried_hc_prologue_arrays(normed);
+                    if extra.is_empty() {
+                        self.submit(&[&next, normed], layer_ctx)?;
+                    } else {
+                        let mut submit_refs: Vec<&MxArray> = Vec::with_capacity(2 + extra.len());
+                        submit_refs.push(&next);
+                        submit_refs.push(normed);
+                        submit_refs.extend(extra.iter());
+                        self.submit(&submit_refs, layer_ctx)?;
+                    }
                 } else {
                     self.submit(&[&next], layer_ctx)?;
                 }
@@ -1735,7 +1752,6 @@ impl Decoder {
             x = next;
             next_normed = carried_normed;
         }
-        super::super::memory::maintain_freelist(self.weights.plan.physical_bytes);
         let (mixed, _) = self.hyper_rows(
             &x,
             "hyper_connection_mixer",

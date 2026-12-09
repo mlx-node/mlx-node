@@ -100,6 +100,7 @@ fn fixture_inner() -> Inner {
         preserve_warm_paged_on_abort: false,
         preserve_warm_ssd_on_abort: None,
         turn_explicit_max_new_tokens: None,
+        max_lanes: mlx_core::models::qwen4_exp::LANES,
     }
 }
 
@@ -959,6 +960,7 @@ fn make_inner_from_gguf(
         preserve_warm_paged_on_abort: false,
         preserve_warm_ssd_on_abort: None,
         turn_explicit_max_new_tokens: None,
+        max_lanes: mlx_core::models::qwen4_exp::LANES,
     }
 }
 

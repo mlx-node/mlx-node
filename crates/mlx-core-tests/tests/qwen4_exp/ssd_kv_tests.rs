@@ -25,7 +25,8 @@ use mlx_core::models::qwen4_exp::ssd_kv::{
     scoped_swap_free_space_override, test_swap_file_create,
 };
 use mlx_core::models::qwen4_exp::{
-    Inner, SavedHistory, config, decoder, media, memory, paged, prefix_disk, prefix_state, weights,
+    Inner, LANES, SavedHistory, config, decoder, media, memory, paged, prefix_disk, prefix_state,
+    weights,
 };
 use mlx_core::stream::{DeviceType, Stream};
 use mlx_core::tokenizer::{ChatMessage, Qwen3Tokenizer};
@@ -308,6 +309,7 @@ fn build_inner(
     memory_plan.pool = Some(PoolPlan {
         max_blocks,
         runway_blocks: initial_blocks,
+        initial_blocks,
         bytes_per_block,
         lane: LanePlan {
             window: ContextBounds {
@@ -359,6 +361,7 @@ fn build_inner(
         preserve_warm_paged_on_abort: false,
         preserve_warm_ssd_on_abort: None,
         turn_explicit_max_new_tokens: None,
+        max_lanes: LANES,
     }
 }
 

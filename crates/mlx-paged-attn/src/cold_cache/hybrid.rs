@@ -72,17 +72,28 @@ impl ColdCacheManager {
     pub fn touch(&self, keys: &[ColdCacheKey]) {
         let tick = now_tick();
         if let Ok(mut index) = self.shared.index.lock() {
+            let mut last_seg: Option<u64> = None;
+            let mut seg_ids: Vec<u64> = Vec::new();
             for key in keys {
                 if let Some(entry) = index.entries.get_mut(key) {
                     entry.last_access = tick;
+                    if let Some(loc) = entry.segment
+                        && last_seg != Some(loc.seg_id)
+                    {
+                        last_seg = Some(loc.seg_id);
+                        seg_ids.push(loc.seg_id);
+                    }
                 }
+            }
+            for seg_id in seg_ids {
+                index.segments.touch_segment(seg_id, tick);
             }
         }
     }
 
     /// Atomically verifies that every `(key, group)` in `checks` is indexed
-    /// AND backed by a live regular file on disk, refreshing LRU recency on
-    /// all of them when the full set is intact.
+    /// AND backed by a live regular file (or live `.coldseg` segment) on disk,
+    /// refreshing LRU recency on all of them when the full set is intact.
     ///
     /// Returns a [`VerifyLiveOutcome`] separating confirmed-missing keys
     /// (pruning confirmed-missing stale index entries) from temporarily
@@ -96,10 +107,14 @@ impl ColdCacheManager {
             return outcome;
         }
         // Hold every key first so the writer cannot quota-evict any member
-        // between index lookup, backing-file stat, and LRU touch.
+        // (per-object file or `.coldseg` segment) between index lookup,
+        // backing-file stat, and LRU touch.
         let _hold = self.hold_keys(checks.iter().map(|(key, _)| *key).collect());
 
-        let mut to_stat: Vec<(ColdCacheKey, String)> = Vec::with_capacity(checks.len());
+        type SegmentMember = (ColdCacheKey, segment::SegmentLocation);
+        let mut to_stat: Vec<(ColdCacheKey, String)> = Vec::new();
+        let mut to_stat_segments: HashMap<u64, (String, Arc<File>, Vec<SegmentMember>)> =
+            HashMap::new();
         {
             let Ok(mut index) = self.shared.index.lock() else {
                 for &(key, _) in checks {
@@ -109,10 +124,28 @@ impl ColdCacheManager {
                 }
                 return outcome;
             };
+            let mut orphan_seg_keys: Vec<ColdCacheKey> = Vec::new();
             for &(key, group) in checks {
                 match index.entries.get(&key) {
                     Some(entry) if entry.group == group => {
-                        to_stat.push((key, entry.file_name.clone()));
+                        if let Some(loc) = entry.segment {
+                            if let Some(seg) = index.segments.segments.get(&loc.seg_id) {
+                                to_stat_segments
+                                    .entry(loc.seg_id)
+                                    .or_insert_with(|| {
+                                        (seg.file_name.clone(), Arc::clone(&seg.file), Vec::new())
+                                    })
+                                    .2
+                                    .push((key, loc));
+                            } else {
+                                orphan_seg_keys.push(key);
+                                if !outcome.missing.contains(&key) {
+                                    outcome.missing.push(key);
+                                }
+                            }
+                        } else {
+                            to_stat.push((key, entry.file_name.clone()));
+                        }
                     }
                     _ => {
                         if !outcome.missing.contains(&key) {
@@ -121,12 +154,18 @@ impl ColdCacheManager {
                     }
                 }
             }
+            for key in orphan_seg_keys {
+                index.entries.remove(&key);
+            }
             if outcome.missing.is_empty() {
                 let tick = now_tick();
                 for &(key, _) in checks {
                     if let Some(entry) = index.entries.get_mut(&key) {
                         entry.last_access = tick;
                     }
+                }
+                for &seg_id in to_stat_segments.keys() {
+                    index.segments.touch_segment(seg_id, tick);
                 }
             }
         }
@@ -153,17 +192,65 @@ impl ColdCacheManager {
             }
         }
 
-        if !needs_recheck.is_empty() {
+        let mut needs_recheck_segments: Vec<(u64, String, Vec<SegmentMember>)> = Vec::new();
+        let mut needs_recheck_truncated: Vec<SegmentMember> = Vec::new();
+        for (seg_id, (file_name, seg_file, members)) in to_stat_segments {
+            match self.shared.root.stat_identity_result(&file_name) {
+                Ok((path_id, EntryKind::Regular)) => {
+                    let intact = aligned_io::file_is_still_linked(&seg_file)
+                        && open_identity(&seg_file).is_none_or(|open_id| open_id == path_id);
+                    if !intact {
+                        needs_recheck_segments.push((seg_id, file_name, members));
+                    } else {
+                        match seg_file.metadata() {
+                            Ok(meta) => {
+                                let file_len = meta.len();
+                                for (key, loc) in members {
+                                    if loc.offset.saturating_add(loc.slot_bytes) > file_len {
+                                        needs_recheck_truncated.push((key, loc));
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                for (key, _) in members {
+                                    if !outcome.missing.contains(&key)
+                                        && !outcome.unverified.contains(&key)
+                                    {
+                                        outcome.unverified.push(key);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok((_, EntryKind::Directory | EntryKind::Other)) => {
+                    needs_recheck_segments.push((seg_id, file_name, members));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    needs_recheck_segments.push((seg_id, file_name, members));
+                }
+                Err(_) => {
+                    for (key, _) in members {
+                        if !outcome.missing.contains(&key) && !outcome.unverified.contains(&key) {
+                            outcome.unverified.push(key);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !needs_recheck.is_empty()
+            || !needs_recheck_segments.is_empty()
+            || !needs_recheck_truncated.is_empty()
+        {
             if let Ok(mut index) = self.shared.index.lock() {
                 for (key, file_name) in needs_recheck {
                     match self.shared.root.stat_identity_result(&file_name) {
                         Ok((_, EntryKind::Regular)) => {}
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                            if index
-                                .entries
-                                .get(&key)
-                                .is_some_and(|entry| entry.file_name == file_name)
-                                && let Some(entry) = index.entries.remove(&key)
+                            if index.entries.get(&key).is_some_and(|entry| {
+                                entry.segment.is_none() && entry.file_name == file_name
+                            }) && let Some(entry) = index.entries.remove(&key)
                             {
                                 index.total_bytes = index.total_bytes.saturating_sub(entry.size);
                             }
@@ -174,11 +261,9 @@ impl ColdCacheManager {
                         }
                         Ok((_, kind)) => {
                             if clear_entry(&self.shared.root, &file_name, kind) {
-                                if index
-                                    .entries
-                                    .get(&key)
-                                    .is_some_and(|entry| entry.file_name == file_name)
-                                    && let Some(entry) = index.entries.remove(&key)
+                                if index.entries.get(&key).is_some_and(|entry| {
+                                    entry.segment.is_none() && entry.file_name == file_name
+                                }) && let Some(entry) = index.entries.remove(&key)
                                 {
                                     index.total_bytes =
                                         index.total_bytes.saturating_sub(entry.size);
@@ -201,8 +286,188 @@ impl ColdCacheManager {
                         }
                     }
                 }
+
+                for (seg_id, file_name, members) in needs_recheck_segments {
+                    let Some(seg_file) = index
+                        .segments
+                        .segments
+                        .get(&seg_id)
+                        .map(|seg| Arc::clone(&seg.file))
+                    else {
+                        for (key, loc) in members {
+                            if index
+                                .entries
+                                .get(&key)
+                                .is_some_and(|e| e.segment == Some(loc))
+                            {
+                                index.entries.remove(&key);
+                            }
+                            outcome.unverified.retain(|&k| k != key);
+                            if !outcome.missing.contains(&key) {
+                                outcome.missing.push(key);
+                            }
+                        }
+                        continue;
+                    };
+                    match self.shared.root.stat_identity_result(&file_name) {
+                        Ok((path_id, EntryKind::Regular)) => {
+                            let intact = aligned_io::file_is_still_linked(&seg_file)
+                                && open_identity(&seg_file)
+                                    .is_none_or(|open_id| open_id == path_id);
+                            if intact {
+                                match seg_file.metadata() {
+                                    Ok(meta) => {
+                                        let file_len = meta.len();
+                                        for (key, loc) in members {
+                                            if loc.offset.saturating_add(loc.slot_bytes) > file_len
+                                            {
+                                                if index
+                                                    .entries
+                                                    .get(&key)
+                                                    .is_some_and(|e| e.segment == Some(loc))
+                                                {
+                                                    index.entries.remove(&key);
+                                                    let reclaimed = index
+                                                        .segments
+                                                        .remove_live_key_and_reap_dead(
+                                                            loc.seg_id,
+                                                            &key,
+                                                            |seg| {
+                                                                try_unlink_verified_segment(
+                                                                    Some(&self.shared),
+                                                                    &self.shared.root,
+                                                                    seg,
+                                                                )
+                                                            },
+                                                        );
+                                                    index.total_bytes =
+                                                        index.total_bytes.saturating_sub(reclaimed);
+                                                }
+                                                outcome.unverified.retain(|&k| k != key);
+                                                if !outcome.missing.contains(&key) {
+                                                    outcome.missing.push(key);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(_) => {
+                                        for (key, _) in members {
+                                            if !outcome.missing.contains(&key)
+                                                && !outcome.unverified.contains(&key)
+                                            {
+                                                outcome.unverified.push(key);
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                // Never drop a segment while the writer holds
+                                // `active_seg_busy` for an in-flight append;
+                                // the writer will detect the unlinked segment
+                                // and abandon it cleanly upon re-acquiring the
+                                // index lock.
+                                if !index.segments.is_busy_active(seg_id) {
+                                    drop_missing_segment(&mut index, seg_id);
+                                }
+                                for (key, _) in members {
+                                    outcome.unverified.retain(|&k| k != key);
+                                    if !outcome.missing.contains(&key) {
+                                        outcome.missing.push(key);
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            if !index.segments.is_busy_active(seg_id) {
+                                drop_missing_segment(&mut index, seg_id);
+                            }
+                            for (key, _) in members {
+                                outcome.unverified.retain(|&k| k != key);
+                                if !outcome.missing.contains(&key) {
+                                    outcome.missing.push(key);
+                                }
+                            }
+                        }
+                        Ok((_, kind)) => {
+                            if !index.segments.is_busy_active(seg_id)
+                                && clear_entry(&self.shared.root, &file_name, kind)
+                            {
+                                drop_missing_segment(&mut index, seg_id);
+                                for (key, _) in members {
+                                    outcome.unverified.retain(|&k| k != key);
+                                    if !outcome.missing.contains(&key) {
+                                        outcome.missing.push(key);
+                                    }
+                                }
+                            } else {
+                                for (key, _) in members {
+                                    if !outcome.missing.contains(&key)
+                                        && !outcome.unverified.contains(&key)
+                                    {
+                                        outcome.unverified.push(key);
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            for (key, _) in members {
+                                if !outcome.missing.contains(&key)
+                                    && !outcome.unverified.contains(&key)
+                                {
+                                    outcome.unverified.push(key);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for (key, loc) in needs_recheck_truncated {
+                    if !index
+                        .entries
+                        .get(&key)
+                        .is_some_and(|e| e.segment == Some(loc))
+                    {
+                        continue;
+                    }
+                    let truncated = index.segments.segments.get(&loc.seg_id).is_none_or(|seg| {
+                        seg.file
+                            .metadata()
+                            .ok()
+                            .is_some_and(|m| m.len() < loc.offset.saturating_add(loc.slot_bytes))
+                    });
+                    if truncated {
+                        index.entries.remove(&key);
+                        let reclaimed =
+                            index
+                                .segments
+                                .remove_live_key_and_reap_dead(loc.seg_id, &key, |seg| {
+                                    try_unlink_verified_segment(
+                                        Some(&self.shared),
+                                        &self.shared.root,
+                                        seg,
+                                    )
+                                });
+                        index.total_bytes = index.total_bytes.saturating_sub(reclaimed);
+                        outcome.unverified.retain(|&k| k != key);
+                        if !outcome.missing.contains(&key) {
+                            outcome.missing.push(key);
+                        }
+                    }
+                }
             } else {
                 for (key, _) in needs_recheck {
+                    if !outcome.missing.contains(&key) && !outcome.unverified.contains(&key) {
+                        outcome.unverified.push(key);
+                    }
+                }
+                for (_, _, members) in needs_recheck_segments {
+                    for (key, _) in members {
+                        if !outcome.missing.contains(&key) && !outcome.unverified.contains(&key) {
+                            outcome.unverified.push(key);
+                        }
+                    }
+                }
+                for (key, _) in needs_recheck_truncated {
                     if !outcome.missing.contains(&key) && !outcome.unverified.contains(&key) {
                         outcome.unverified.push(key);
                     }
@@ -243,23 +508,50 @@ impl ColdCacheManager {
             ColdObject::Block(block) => block.validate()?,
             ColdObject::Sidecar(sidecar) => sidecar.validate()?,
         }
-        let mut job = object.into_job();
+        let mut job = match self
+            .try_send_block_lane_detailed(object.into_job())
+            .map_err(|refused| *refused)
+        {
+            Ok(()) => {
+                self.shared.stats.enqueued.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            }
+            Err(BlockLaneSendErr::Disconnected(_)) => {
+                return Err("cold-cache writer stopped".to_string());
+            }
+            Err(
+                BlockLaneSendErr::StagingFull(returned) | BlockLaneSendErr::ChannelFull(returned),
+            ) => {
+                if deadline.saturating_duration_since(Instant::now()).is_zero() {
+                    return Ok(ColdObject::from_job(returned));
+                }
+                returned
+            }
+        };
         loop {
-            match self.try_send_block_lane(job).map_err(|refused| *refused) {
+            let seen = self.shared.slot_epochs();
+            match self
+                .try_send_block_lane_detailed(job)
+                .map_err(|refused| *refused)
+            {
                 Ok(()) => {
                     self.shared.stats.enqueued.fetch_add(1, Ordering::Relaxed);
                     return Ok(None);
                 }
-                Err(TrySendError::Disconnected(_)) => {
+                Err(BlockLaneSendErr::Disconnected(_)) => {
                     return Err("cold-cache writer stopped".to_string());
                 }
-                Err(TrySendError::Full(returned)) => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
+                Err(BlockLaneSendErr::StagingFull(returned)) => {
+                    if !self.shared.wait_staging_freed_since(seen, deadline) {
                         return Ok(ColdObject::from_job(returned));
                     }
                     job = returned;
-                    std::thread::sleep(Duration::from_millis(1).min(remaining));
+                }
+                Err(BlockLaneSendErr::ChannelFull(returned)) => {
+                    if !self.shared.wait_channel_freed_since(seen, deadline) {
+                        return Ok(ColdObject::from_job(returned));
+                    }
+                    job = returned;
                 }
             }
         }
@@ -375,6 +667,118 @@ mod tests {
         assert!(!manager.contains_in(&third, ColdGroup::HybridDraft));
         assert!(manager.total_bytes() < before);
         assert!(manager.contains_in(&other, ColdGroup::ConvState));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn verify_live_and_touch_handles_segmented_entries_and_missing_segment() {
+        let dir = root("seg-verify");
+        let mode = ColdStorageMode::Segmented {
+            segment_bytes: 1 << 20,
+        };
+        let manager = ColdCacheManager::open_at_with_mode(dir.clone(), 1 << 30, 0, 8, mode)
+            .expect("open segmented manager");
+        let fp = ColdCacheFingerprint::from_components([b"hybrid-seg".as_slice()]);
+        let layout = ColdCacheLayout {
+            block_size: 16,
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_size: 8,
+            cache_dtype: "Int8".to_string(),
+            key_bytes_per_layer: 160,
+            value_bytes_per_layer: 144,
+        };
+        let make_kv = |seed: u32| {
+            let tokens: Vec<u32> = (0..16).map(|i| seed * 16 + i).collect();
+            ColdCacheBlock {
+                key: ColdCacheKey::chain(ColdGroup::Kv, fp, None, &tokens, &[], 0, seed as usize),
+                fingerprint: fp,
+                tokens,
+                layout: layout.clone(),
+                layers: vec![ColdLayerBlock {
+                    keys: vec![seed as u8; 160],
+                    values: vec![!(seed as u8); 144],
+                }],
+            }
+        };
+
+        let kv0 = make_kv(1);
+        let kv1 = make_kv(2);
+        let (k0, k1) = (kv0.key, kv1.key);
+        assert_eq!(manager.enqueue(kv0), Ok(true));
+        assert_eq!(manager.enqueue(kv1), Ok(true));
+        let sidecar_key = state(&manager, ColdGroup::HybridDraft, 7, 128);
+        assert!(manager.drain(Duration::from_secs(10)));
+
+        let (seg_id, seg_name, sidecar_bytes) = {
+            let idx = manager.shared.index.lock().unwrap();
+            let loc = idx.entries.get(&k0).unwrap().segment.expect("segmented kv");
+            let seg = idx.segments.segments.get(&loc.seg_id).unwrap();
+            let sc_size = idx.entries.get(&sidecar_key).unwrap().size;
+            (loc.seg_id, seg.file_name.clone(), sc_size)
+        };
+        assert!(manager.total_bytes() > sidecar_bytes);
+
+        let checks = [
+            (k0, ColdGroup::Kv),
+            (k1, ColdGroup::Kv),
+            (sidecar_key, ColdGroup::HybridDraft),
+        ];
+        let before_seg_ts = manager
+            .shared
+            .index
+            .lock()
+            .unwrap()
+            .segments
+            .segments
+            .get(&seg_id)
+            .unwrap()
+            .max_last_access;
+        let outcome = manager.verify_live_and_touch(&checks);
+        assert!(
+            outcome.is_live(),
+            "all entries must verify live: {outcome:?}"
+        );
+        let after_seg_ts = manager
+            .shared
+            .index
+            .lock()
+            .unwrap()
+            .segments
+            .segments
+            .get(&seg_id)
+            .unwrap()
+            .max_last_access;
+        assert!(
+            after_seg_ts >= before_seg_ts,
+            "verify_live_and_touch must touch containing segment"
+        );
+
+        // Externally unlink the `.coldseg` file; verify_live_and_touch must
+        // report both KV keys missing, drop the dead segment, keep the sidecar,
+        // and leave `total_bytes()` equal to the sidecar's exact byte size.
+        fs::remove_file(dir.join(&seg_name)).unwrap();
+        let after = manager.verify_live_and_touch(&checks);
+        assert!(!after.is_live());
+        assert!(after.unverified.is_empty());
+        assert!(after.missing.contains(&k0));
+        assert!(after.missing.contains(&k1));
+        assert!(!after.missing.contains(&sidecar_key));
+        assert!(!manager.contains(&k0));
+        assert!(!manager.contains(&k1));
+        assert!(manager.contains_in(&sidecar_key, ColdGroup::HybridDraft));
+        assert_eq!(manager.total_bytes(), sidecar_bytes);
+        assert!(
+            manager
+                .shared
+                .index
+                .lock()
+                .unwrap()
+                .segments
+                .segments
+                .is_empty()
+        );
+
         let _ = fs::remove_dir_all(dir);
     }
 }

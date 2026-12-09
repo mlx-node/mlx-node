@@ -43,24 +43,24 @@ pub(in super::super) fn cuda_q8_prefill_mode() -> CudaQ8PrefillMode {
 }
 
 /// Whether AOT `qwen4_q8_nax_m16` outperforms register-promoted
-/// `dense_decode_rows` for an `(N, rows)` affine Q8_0 projection:
+/// `dense_decode_rows` for an `(N, rows)` affine Q8_0 projection (`M = 5..=32`):
 /// skip `N < 1024` (e.g. `gate_inp` `N=512`) and `N <= 1024 && rows <= 8`
 /// (e.g. `attn_kv` `N=1024` at `R <= 8`).
 #[inline]
 fn dense_nax_worthwhile(n: i64, rows: i64) -> bool {
     super::super::precision::Plan::current().allow_nax_accum()
-        && (5..=16).contains(&rows)
+        && (5..=32).contains(&rows)
         && (n > 1024 || (n == 1024 && rows > 8))
 }
 
 /// Whether AOT `qwen4_q8_sym_nax_m16` (4-SG, 128 cols/TG, zero biases read,
 /// zero K-loop threadgroup barriers) outperforms `dense_decode_rows` for a
-/// symmetric Q8_0 projection such as `output.weight` (`M = 3..=16`, covering
+/// symmetric Q8_0 projection such as `output.weight` (`M = 3..=32`, covering
 /// `M = 4` for `B = 1` verify).
 #[inline]
 fn dense_sym_nax_worthwhile(n: i64, rows: i64) -> bool {
     super::super::precision::Plan::current().allow_nax_accum()
-        && (3..=16).contains(&rows)
+        && (3..=32).contains(&rows)
         && n > 1024
 }
 
@@ -864,9 +864,9 @@ impl Store {
             {
                 // `small_dense_bf16` accumulates each output element independently
                 // in FP32 and rounds to BF16 (0-ULP bit-exact with `M=1` GEMV),
-                // cutting 32 serial `M=1` BF16 matmuls down to 2 dispatches (1 when
-                // `count <= 16`).
-                const METAL_BF16_STEP: i64 = 16;
+                // cutting 32 serial `M=1` BF16 matmuls down to 1 dispatch when
+                // `count <= 32`.
+                const METAL_BF16_STEP: i64 = 32;
                 if count <= METAL_BF16_STEP {
                     if let Some(out) =
                         crate::kernels::qwen4::metal::small_dense_bf16(&window, w_bf16, false)?
@@ -1029,7 +1029,7 @@ impl Store {
             }
             if !crate::accelerator::cuda_ops_available()
                 && w.mode == "q6k@t64"
-                && (2..=16).contains(&count)
+                && (2..=32).contains(&count)
                 && x.dtype()? == DType::BFloat16
             {
                 return w.linear(x);
@@ -1143,12 +1143,7 @@ impl Store {
             } else if (bank.scales.is_none()
                 && (!(first.ends_with(".indexer.q_proj.weight")
                     && second.ends_with(".indexer.k_proj.weight"))
-                    || count
-                        <= if crate::accelerator::cuda_ops_available() {
-                            32
-                        } else {
-                            16
-                        })
+                    || count <= 32)
                 && (count >= 5
                     || (!crate::accelerator::cuda_ops_available()
                         && crate::engine::persistence::compiled_forward_backend_available()
@@ -1192,7 +1187,7 @@ impl Store {
         }) || (!crate::accelerator::cuda_ops_available()
             && first.ends_with(".indexer.q_proj.weight")
             && second.ends_with(".indexer.k_proj.weight")
-            && (2..=16).contains(&count)
+            && (2..=32).contains(&count)
             && x.dtype()? == DType::BFloat16)
         {
             return self.linear_pair(x, first, second);
@@ -1338,7 +1333,7 @@ impl Store {
     }
 
     /// Fused Metal `gdn_ab_proj_f32` for paired small dense BF16->F32 projections
-    /// (`ssm_alpha` + `ssm_beta`) when `M in 1..=16`.
+    /// (`ssm_alpha` + `ssm_beta`) when `M in 1..=32`.
     pub(in crate::models::qwen4_exp) fn linear_pair_f32_few(
         &self,
         x: &MxArray,

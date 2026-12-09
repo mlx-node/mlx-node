@@ -2857,6 +2857,11 @@ mod tests {
         if !mlx_core::engine::persistence::paged_kv_backend_available() {
             return;
         }
+        // Step 4 checks synchronous `MakeRoom::Evict` refusal when volume
+        // headroom hits `reserve`, relying on PerObject KV footprint math
+        // (16 KiB segment padding + tombstones inflate evictable bytes above
+        // the tiny fixture's state blob).
+        let _storage_mode = StorageModeGuard::set(mlx_paged_attn::ColdStorageMode::PerObject);
         let fx = StateDiskTestFixture::new(
             "r7-patient-repair-backoff",
             b"patient-repair-backoff-v1",
@@ -7715,6 +7720,20 @@ mod tests {
         }
     }
 
+    struct StorageModeGuard(Option<mlx_paged_attn::ColdStorageMode>);
+
+    impl StorageModeGuard {
+        fn set(mode: mlx_paged_attn::ColdStorageMode) -> Self {
+            Self(mlx_core::disk_tier::TEST_STORAGE_MODE.with(|cell| cell.replace(Some(mode))))
+        }
+    }
+
+    impl Drop for StorageModeGuard {
+        fn drop(&mut self) {
+            mlx_core::disk_tier::TEST_STORAGE_MODE.with(|cell| cell.set(self.0));
+        }
+    }
+
     /// Codex R5-1: `ColdKeyHold` for an in-flight off-thread `LabelPromote` lives on
     /// `PendingRelabel` (not `InFlightDiskUpgrade`), so `clear_ram_and_checkpoints()` does not
     /// drop the eviction hold while the relabel is queued/running on the writer thread. Under
@@ -7726,6 +7745,7 @@ mod tests {
         if !mlx_core::engine::persistence::paged_kv_backend_available() {
             return;
         }
+        let _storage_mode = StorageModeGuard::set(mlx_paged_attn::ColdStorageMode::PerObject);
         use mlx_paged_attn::Landed;
 
         let fx = StateDiskTestFixture::new(
@@ -7974,6 +7994,7 @@ mod tests {
         if !mlx_core::engine::persistence::paged_kv_backend_available() {
             return;
         }
+        let _storage_mode = StorageModeGuard::set(mlx_paged_attn::ColdStorageMode::PerObject);
         use mlx_paged_attn::Landed;
 
         let fx = StateDiskTestFixture::new(

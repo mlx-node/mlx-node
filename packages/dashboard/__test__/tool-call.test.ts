@@ -7,6 +7,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it } from 'vite-plus/test';
 
 import { ToolCall, ToolCallGroup, type ToolCallProps } from '../ui/src/components/arc-x/tool-call/tool-call.js';
+import { cssRules, cssValue } from './helpers/css-rules.js';
 import { byRole, waitFor } from './render.js';
 
 let mounted: { root: Root; container: HTMLElement } | undefined;
@@ -157,5 +158,34 @@ describe('ToolCallGroup', () => {
     });
     expect((document.activeElement as HTMLElement).getAttribute('aria-label')).toBe('run, done');
     expect(toggles().filter((button) => button.tabIndex === 0)).toHaveLength(1);
+  });
+
+  it('renders marks and total duration in card mode, keeping flush baseline shift scoped to flush look', () => {
+    const container = mount(
+      createElement(ToolCallGroup, {
+        count: 2,
+        failed: 0,
+        running: 0,
+        marks: [
+          { key: 'a', icon: createElement('svg', { 'data-mark': 'a' }) },
+          { key: 'b', icon: createElement('svg', { 'data-mark': 'b' }) },
+        ],
+        totalMs: 1250,
+        children: [
+          call({ name: 'read_file', title: 'a.ts', input: '{}' }),
+          call({ name: 'grep', title: '"foo"', input: '{}' }),
+        ],
+      }),
+    );
+    const toggle = container.querySelector('[data-tool-group] > div > button[aria-expanded]')!;
+    expect(toggle.querySelector('svg[data-mark="a"]')).not.toBeNull();
+    expect(toggle.querySelector('svg[data-mark="b"]')).not.toBeNull();
+    expect(toggle.textContent).toContain('1.25 s');
+
+    const rules = cssRules('components/arc-x/tool-call/tool-call.module.css');
+    expect(cssValue(rules, '.stack', 'height')).toBeUndefined();
+    expect(cssValue(rules, '.stack', 'translate')).toBeUndefined();
+    expect(cssValue(rules, ".group[data-look='flush'] .stack", 'height')).toBe('0');
+    expect(cssValue(rules, ".group[data-look='flush'] .stack", 'align-self')).toBe('baseline');
   });
 });

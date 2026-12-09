@@ -989,7 +989,7 @@ pub struct GdnVerifyBatchLanesOutputs {
     pub beta_tape: MxArray,
 }
 
-/// Zero-concat multi-lane (`1..=4` lanes) AOT Metal deferred-fold GDN kernel
+/// Zero-concat multi-lane (`1..=8` lanes) AOT Metal deferred-fold GDN kernel
 /// (`mlx_qwen4_gdn_verify_batch_deferred_lanes`).
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -1017,7 +1017,7 @@ pub fn gdn_verify_batch_deferred_lanes(
     tiled_heads: bool,
 ) -> Result<Option<GdnVerifyBatchLanesOutputs>> {
     let num_lanes = state_ins.len();
-    if !(1..=4).contains(&num_lanes)
+    if !(1..=8).contains(&num_lanes)
         || row_offsets.len() != num_lanes + 1
         || prev_row_offsets.len() != num_lanes
         || prev_masks.len() != num_lanes
@@ -1025,11 +1025,11 @@ pub fn gdn_verify_batch_deferred_lanes(
     {
         return Ok(None);
     }
-    let mut state_ptrs = [std::ptr::null::<sys::mlx_array>(); 4];
+    let mut state_ptrs = [std::ptr::null::<sys::mlx_array>(); 8];
     for (dst, s) in state_ptrs.iter_mut().zip(state_ins.iter()) {
         *dst = s.as_raw_ptr() as *const sys::mlx_array;
     }
-    let mut raw = [std::ptr::null_mut(); 10];
+    let mut raw = [std::ptr::null_mut(); 14];
     let ok = unsafe {
         sys::mlx_qwen4_gdn_verify_batch_deferred_lanes(
             qkv.as_raw_ptr(),
@@ -1838,6 +1838,99 @@ pub fn sparse_qsa_qkv_prep_store(
     }))
 }
 
+/// AOT Metal fused Q/K RMSNorm + partial RoPE + Q staging + write-before-attention
+/// paged KV pool store (`mlx_qwen4_sparse_qsa_qkv_prep_store_v2`).
+///
+/// Accepts `cos_tbl = None, sin_tbl = None` with `rope_theta > 0.0` for analytical
+/// 1D RoPE (`pos = base + t`) and zero-copy 2D/3D row-strided `qg`/`k_in`/`v_in` views.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn sparse_qsa_qkv_prep_store_v2(
+    qg: &MxArray,
+    k_in: &MxArray,
+    v_in: &MxArray,
+    q_norm_w: &MxArray,
+    k_norm_w: &MxArray,
+    cos_tbl: Option<&MxArray>,
+    sin_tbl: Option<&MxArray>,
+    block_table: &MxArray,
+    k_pool: &MxArray,
+    v_pool: &MxArray,
+    k_scales: Option<&MxArray>,
+    v_scales: Option<&MxArray>,
+    base: usize,
+    page_size: usize,
+    rope_dims: usize,
+    rope_theta: f32,
+    eps: f32,
+    weight_offset: f32,
+) -> Result<Option<SparseQsaPrepOutputs>> {
+    let (mut out_q, mut out_kp, mut out_vp, mut out_ks, mut out_vs) = (
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+    );
+    let cos_ptr = cos_tbl.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let sin_ptr = sin_tbl.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let ks_ptr = k_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let vs_ptr = v_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let ok = unsafe {
+        sys::mlx_qwen4_sparse_qsa_qkv_prep_store_v2(
+            qg.as_raw_ptr(),
+            k_in.as_raw_ptr(),
+            v_in.as_raw_ptr(),
+            q_norm_w.as_raw_ptr(),
+            k_norm_w.as_raw_ptr(),
+            cos_ptr,
+            sin_ptr,
+            block_table.as_raw_ptr(),
+            k_pool.as_raw_ptr(),
+            v_pool.as_raw_ptr(),
+            ks_ptr,
+            vs_ptr,
+            base as i32,
+            page_size as i32,
+            rope_dims as i32,
+            rope_theta,
+            eps,
+            weight_offset,
+            &mut out_q,
+            &mut out_kp,
+            &mut out_vp,
+            &mut out_ks,
+            &mut out_vs,
+        )
+    };
+    if !ok {
+        return Ok(None);
+    }
+    let k_scales = if out_ks.is_null() {
+        None
+    } else {
+        Some(MxArray::from_handle(
+            out_ks,
+            "Qwen4 sparse QSA prep v2 k_scales",
+        )?)
+    };
+    let v_scales = if out_vs.is_null() {
+        None
+    } else {
+        Some(MxArray::from_handle(
+            out_vs,
+            "Qwen4 sparse QSA prep v2 v_scales",
+        )?)
+    };
+    Ok(Some(SparseQsaPrepOutputs {
+        q_staged: MxArray::from_handle(out_q, "Qwen4 sparse QSA prep v2 q_staged")?,
+        k_pool: MxArray::from_handle(out_kp, "Qwen4 sparse QSA prep v2 k_pool")?,
+        v_pool: MxArray::from_handle(out_vp, "Qwen4 sparse QSA prep v2 v_pool")?,
+        k_scales,
+        v_scales,
+    }))
+}
+
 /// AOT Metal MPP (with non-NAX SIMD fallback) paged sparse/dense QSA prefill
 /// attention with optional fused `sigmoid(gate)` epilogue
 /// (`mlx_qwen4_sparse_qsa_prefill_with_split_window`), computing the MPP
@@ -2625,7 +2718,7 @@ pub struct FusedDecodeHcOutput {
     pub inject_out: Option<MxArray>,
 }
 
-/// Single-dispatch decode (`M == 1`) fused `inject_norm` + `hc_down` (Tiled64
+/// Single-dispatch decode/verify (`M = 1..=32`) fused `inject_norm` + `hc_down` (Tiled64
 /// or row-major Q8_0) + optional BF16 `hc_inject` (`mlx_qwen4_inject_norm_hc_down_inject`).
 ///
 /// Keeps `normed` in threadgroup SRAM across Phase 1 -> Phase 2 while writing

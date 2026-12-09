@@ -307,6 +307,7 @@
 }
 
 .groupMeta {
+  flex: none;
   color: var(--text-muted);
   font-size: var(--text-xs);
   font-variant-numeric: tabular-nums;
@@ -317,13 +318,17 @@
   color: var(--text-muted);
 }
 
-/* No height, so the 20 px pills never make the line taller; its baseline is the first pill's bottom edge (its mark is
-   out of flow), 10 px under the pills' middle, which the translate lifts to the cap-height middle. */
 .stack {
   display: inline-flex;
   min-width: 0;
-  height: 0;
+  flex: none;
   align-items: center;
+}
+
+/* Flush: no height, so the 20 px pills never make the line taller; its baseline is the first pill's bottom edge (its
+   mark is out of flow), 10 px under the pills' middle, which the translate lifts to the cap-height middle. */
+.group[data-look='flush'] .stack {
+  height: 0;
   align-self: baseline;
   translate: 0 calc(10px - 0.5cap);
 }

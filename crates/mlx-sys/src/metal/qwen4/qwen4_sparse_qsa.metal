@@ -56,14 +56,18 @@ struct Qwen4QsaQkvPrepIndexedParams {
   uint32_t q_norm_is_bf16;  // 1 = q_norm_w is bfloat, 0 = float
   uint32_t k_norm_is_bf16;  // 1 = k_norm_w is bfloat, 0 = float
   uint32_t pool_blocks;     // k_pool.shape(0) bounds guard
-  uint32_t qg_stride;       // row stride of qg in elements (= num_q_heads * 2 * head_dim)
+  uint32_t qg_stride;       // row stride of qg in elements (>= num_q_heads * 2 * head_dim)
   float eps;                // rms_norm_eps
   float weight_offset;      // 0.0f (GGUF) or 1.0f (HF centered)
   uint32_t pad0;
   float inv_freq_hi[128];   // double-float high part of 1.0 / theta^(2*j/rope_dims)
   float inv_freq_lo[128];   // double-float low part
+  uint32_t k_stride;        // row stride of k_in in elements (0 defaults to num_kv_heads * head_dim)
+  uint32_t v_stride;        // row stride of v_in in elements (0 defaults to num_kv_heads * head_dim)
+  uint32_t pad1;
+  uint32_t pad2;
 };
-static_assert(sizeof(Qwen4QsaQkvPrepIndexedParams) == 1088, "Qwen4QsaQkvPrepIndexedParams ABI");
+static_assert(sizeof(Qwen4QsaQkvPrepIndexedParams) == 1104, "Qwen4QsaQkvPrepIndexedParams ABI");
 
 struct Qwen4BlockIndexerQPrepParams {
   uint32_t rows;            // M
@@ -76,7 +80,8 @@ struct Qwen4BlockIndexerQPrepParams {
   int32_t base_pos;         // used when has_cos_sin == 0 && has_positions == 0
   float eps;                // rms_norm_eps
   float weight_offset;      // 0.0f (GGUF) or 1.0f (HF centered)
-  uint32_t pad[2];
+  uint32_t iq_stride;       // row stride of iq_raw in elements (0 defaults to num_heads * head_dim)
+  uint32_t pad0;
   float inv_freq_hi[128];
   float inv_freq_lo[128];
 };
@@ -101,14 +106,17 @@ struct Qwen4BlockIndexerKPoolParams {
   float weight_offset;          // 0.0f (GGUF) or 1.0f (HF centered)
   float inv_freq_hi[128];
   float inv_freq_lo[128];
+  uint32_t k_stride;            // row stride of k_rows in elements (0 defaults to head_dim)
+  uint32_t pad[3];
 };
-static_assert(sizeof(Qwen4BlockIndexerKPoolParams) == 1088, "Qwen4BlockIndexerKPoolParams ABI");
+static_assert(sizeof(Qwen4BlockIndexerKPoolParams) == 1104, "Qwen4BlockIndexerKPoolParams ABI");
 
 namespace {
 
 #if __METAL_VERSION__ >= 400
 constant constexpr uint kSparseNoEntry = 0xffffffffu;
 #endif
+constant constexpr uint kSparseTileIndep = 0xffffffffu;
 constant constexpr uint kSparseBlockTokens = 4u;
 constant constexpr uint kSparseTileRows = 8u;
 constant constexpr uint kSparseKvHeads = 2u;
@@ -157,7 +165,11 @@ __attribute__((always_inline)) inline uint qwen4_sparse_tile_count(
     uint active_rows) {
   const uint tile_history =
       min(p.total_blocks, (p.base + tile_row0 + active_rows + 3u) / 4u);
-  return (p.block_stride == 0u) ? tile_history : min(counts[tile], p.block_stride);
+  if (p.block_stride == 0u) {
+    return tile_history;
+  }
+  const uint raw = counts[tile];
+  return (raw == kSparseTileIndep) ? 0u : min(raw, p.block_stride);
 }
 
 #if __METAL_VERSION__ >= 400
@@ -185,7 +197,7 @@ struct Qwen4SparseScratch {
   atomic_uint rescale;
 };
 
-template <typename CacheElement, uint Tokens>
+template <typename CacheElement, uint Tokens, uint Threads = 256u>
 inline void qwen4_sparse_gather_kv(
     threadgroup CacheElement* stage,
     threadgroup const uint* entries,
@@ -197,7 +209,7 @@ inline void qwen4_sparse_gather_kv(
   constexpr uint D = kSparseHeadDim;
   constexpr uint RowChunks = D * sizeof(CacheElement) / 16u;
   const uint page_mask = (page_size >> 2u) - 1u;
-  for (uint chunk = thread_index; chunk < Tokens * RowChunks; chunk += 256u) {
+  for (uint chunk = thread_index; chunk < Tokens * RowChunks; chunk += Threads) {
     const uint token = chunk / RowChunks;
     const uint slot = token / kSparseBlockTokens;
     uint4 data = uint4(0u);
@@ -353,6 +365,9 @@ inline void qwen4_sparse_attn_split_impl(
 
   const uint tile_row0 = tile * kSparseTileRows;
   if (tile_row0 >= p.rows) {
+    return;
+  }
+  if (p.block_stride > 0u && counts_buf[tile] == kSparseTileIndep) {
     return;
   }
   const uint active_rows = min(kSparseTileRows, p.rows - tile_row0);
@@ -750,6 +765,9 @@ __attribute__((always_inline)) inline void qwen4_sparse_attn_q8_g8_nax_impl(
   }
   const uint tile_row0 = tile * kSparseG8TileRows;
   if (tile_row0 >= p.rows) {
+    return;
+  }
+  if (p.block_stride > 0u && counts_buf[tile] == kSparseTileIndep) {
     return;
   }
   const uint active_rows = min(kSparseG8TileRows, p.rows - tile_row0);
@@ -1215,6 +1233,9 @@ __attribute__((always_inline)) inline void qwen4_sparse_attn_bf16_g8_nax_impl(
   if (tile_row0 >= p.rows) {
     return;
   }
+  if (p.block_stride > 0u && counts_buf[tile] == kSparseTileIndep) {
+    return;
+  }
   const uint active_rows = min(kSparseG8TileRows, p.rows - tile_row0);
   const uint first_position = p.base + tile_row0;
   const uint tile_history =
@@ -1562,6 +1583,269 @@ __attribute__((always_inline)) inline void qwen4_sparse_attn_bf16_g8_nax_impl(
     statistics[(slot * ulong(kSparseG8M) + ulong(row1_fused)) * 2ul + 1ul] = rsum1;
   }
 }
+
+template <typename CacheElement, uint Group>
+struct Qwen4SparseIndepScratch {
+  static constexpr constant uint Blocks = Qwen4SparseStep<CacheElement>::Blocks;
+  static constexpr constant uint Tokens = Qwen4SparseStep<CacheElement>::Tokens;
+  static constexpr constant uint M = (Group <= 8u) ? 8u : 16u;
+  uint entries[Blocks];
+  uint pages[Blocks];
+  alignas(16) bfloat q_stage[M * kSparseHeadDim];
+  alignas(16) CacheElement stage[Tokens * kSparseHeadDim];
+  alignas(16) float key_scales[Tokens];
+  alignas(16) float value_scales[Tokens];
+  alignas(16) float scores[M * Tokens];
+  alignas(16) bfloat probabilities[M * Tokens];
+  float row_max[M];
+  float row_sum[M];
+  float previous_scale[M];
+  atomic_uint rescale;
+  atomic_uint tail_seen;
+  atomic_uint step_valid;
+};
+
+template <typename CacheElement, uint Group, uint TileRows>
+inline void qwen4_sparse_attn_indep_impl(
+    device bfloat* q_staged,
+    device const CacheElement* k_pool,
+    device const CacheElement* v_pool,
+    device const float* k_scales,
+    device const float* v_scales,
+    device const int* block_table,
+    device const int* selected_buf,
+    device const uint* counts_buf,
+    device const bfloat* qg,
+    device bfloat* out,
+    device const int* query_ends,
+    constant Qwen4SparseAttnParams& p,
+    threadgroup Qwen4SparseIndepScratch<CacheElement, Group>& scratch,
+    uint2 group,
+    uint thread_index) {
+  constexpr ushort M = ushort((Group <= 8u) ? 8u : 16u);
+  constexpr ushort N = Qwen4SparseStep<CacheElement>::Tokens;
+  constexpr uint Blocks = Qwen4SparseStep<CacheElement>::Blocks;
+  constexpr ushort D = kSparseHeadDim;
+  constexpr bool Quantized = is_same<CacheElement, int8_t>::value;
+  constexpr uint Threads = 128u;
+
+  const uint kv_head = group.x;
+  const uint row = group.y;
+  if (kv_head >= p.kv_heads || row >= p.rows) {
+    return;
+  }
+  const uint tile = row / TileRows;
+  if (tile >= p.total_tiles || counts_buf[tile] != kSparseTileIndep) {
+    return;
+  }
+
+  const uint causal_end = p.base + row + 1u;
+  const uint row_history = min(p.total_blocks, (causal_end + 3u) / 4u);
+  const int qe_raw = query_ends[row];
+  const bool has_tail =
+      (qe_raw > 0) && ((uint(qe_raw) % kSparseBlockTokens) != 0u);
+  const uint tail_block =
+      has_tail ? ((uint(qe_raw) - 1u) / kSparseBlockTokens) : kSparseNoEntry;
+
+  if (thread_index < M) {
+    scratch.row_max[thread_index] = -INFINITY;
+    scratch.row_sum[thread_index] = 0.0f;
+  }
+  if (thread_index == 0u) {
+    atomic_store_explicit(&scratch.tail_seen, 0u, memory_order_relaxed);
+  }
+
+  // Stage this single row's Q `[Group, D]` into threadgroup SRAM (zero-pad rows Group..M-1).
+  device const bfloat* q_row = q_staged +
+      (ulong(kv_head) * ulong(p.chunk_stride) + ulong(row)) * ulong(Group) * ulong(D);
+  constexpr uint QRowChunks = D * sizeof(bfloat) / 16u; // 32
+  for (uint chunk = thread_index; chunk < uint(M) * QRowChunks; chunk += Threads) {
+    const uint h = chunk / QRowChunks;
+    const uint c = chunk % QRowChunks;
+    const uint4 data = (h < Group)
+        ? reinterpret_cast<device const uint4*>(q_row + ulong(h) * ulong(D))[c]
+        : uint4(0u);
+    reinterpret_cast<threadgroup uint4*>(scratch.q_stage + h * D)[c] = data;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> q_tg(
+      scratch.q_stage, dextents<int, 2>{D, M}, array<int, 2>{1, D});
+  auto st = tensor(scratch.scores, dextents<int, 2>{N, M}, array<int, 2>{1, N});
+  auto pt = tensor(scratch.probabilities, dextents<int, 2>{N, M}, array<int, 2>{1, N});
+  tensor<threadgroup CacheElement, dextents<int, 2>, tensor_inline> kv_stage(
+      scratch.stage, dextents<int, 2>{D, N}, array<int, 2>{1, D});
+  auto q0 = q_tg.template slice<D, M>(0, 0);
+  auto p0 = pt.template slice<N, M>(0, 0);
+  auto stage0 = kv_stage.template slice<D, N>(0, 0);
+
+  constexpr auto qk_desc = matmul2d_descriptor(
+      M, N, D, false, true, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto pv_desc = matmul2d_descriptor(
+      M, D, N, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<qk_desc, execution_simdgroups<4>> qk;
+  matmul2d<pv_desc, execution_simdgroups<4>> pv;
+
+  auto running = pv.template get_destination_cooperative_tensor<
+      decltype(p0), decltype(stage0), float>();
+  const bool running_full = (uint(running.get_capacity()) * Threads) == (uint(M) * uint(D));
+  #pragma unroll
+  for (ushort index = 0; index < running.get_capacity(); ++index) {
+    if (running_full || running.is_valid_element(index)) {
+      running[index] = 0.0f;
+    }
+  }
+
+  const uint page_blocks = p.page_size >> 2u;
+  const uint page_shift = metal::ctz(page_blocks);
+  const uint page_mask = page_blocks - 1u;
+  device const int* row_sel = selected_buf + ulong(row) * ulong(p.topk);
+
+  const uint num_sel_steps = (p.topk + Blocks - 1u) / Blocks;
+  const uint total_steps = num_sel_steps + (has_tail ? 1u : 0u);
+
+  for (uint pass = 0u; pass < total_steps; ++pass) {
+    const bool is_tail_pass = (pass == num_sel_steps);
+    if (is_tail_pass) {
+      if (tail_block >= row_history ||
+          atomic_load_explicit(&scratch.tail_seen, memory_order_relaxed) != 0u) {
+        break;
+      }
+    }
+    if (thread_index == 0u) {
+      atomic_store_explicit(&scratch.rescale, 0u, memory_order_relaxed);
+      atomic_store_explicit(&scratch.step_valid, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (thread_index < Blocks) {
+      uint entry = kSparseNoEntry;
+      if (is_tail_pass) {
+        if (thread_index == 0u) {
+          entry = (tail_block << 8u) | 1u;
+        }
+      } else {
+        const uint idx = pass * Blocks + thread_index;
+        if (idx < p.topk) {
+          const int b_raw = row_sel[idx];
+          if (b_raw >= 0) {
+            const uint b = uint(b_raw);
+            if (b < row_history) {
+              if (has_tail && b == tail_block) {
+                atomic_store_explicit(&scratch.tail_seen, 1u, memory_order_relaxed);
+              }
+              entry = (b << 8u) | 1u;
+            }
+          }
+        }
+      }
+      uint phys_page = 0u;
+      if (entry != kSparseNoEntry) {
+        const uint block = entry >> 8u;
+        const uint page_idx = block >> page_shift;
+        if (page_idx >= p.max_pages) {
+          entry = kSparseNoEntry;
+        } else {
+          const int pp = block_table[page_idx];
+          if (pp < 0 || uint(pp) >= p.pool_blocks) {
+            entry = kSparseNoEntry;
+          } else {
+            phys_page = uint(pp);
+            atomic_store_explicit(&scratch.step_valid, 1u, memory_order_relaxed);
+          }
+        }
+      }
+      scratch.entries[thread_index] = entry;
+      scratch.pages[thread_index] = phys_page;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (atomic_load_explicit(&scratch.step_valid, memory_order_relaxed) == 0u) {
+      continue;
+    }
+
+    qwen4_sparse_gather_kv<CacheElement, N, Threads>(
+        scratch.stage, scratch.entries, scratch.pages, k_pool, kv_head, p.page_size, thread_index);
+    if constexpr (Quantized) {
+      if (thread_index < N) {
+        const uint slot_idx = thread_index / kSparseBlockTokens;
+        const uint entry = scratch.entries[slot_idx];
+        float ks = 0.0f;
+        float vs = 0.0f;
+        if (entry != kSparseNoEntry) {
+          const uint block = entry >> 8u;
+          const uint page_token =
+              (block & page_mask) * kSparseBlockTokens +
+              (thread_index % kSparseBlockTokens);
+          const ulong sc_idx =
+              (ulong(scratch.pages[slot_idx]) * ulong(kSparseKvHeads) + ulong(kv_head)) *
+                  ulong(p.page_size) +
+              ulong(page_token);
+          ks = k_scales[sc_idx];
+          vs = v_scales[sc_idx];
+        }
+        scratch.key_scales[thread_index] = ks;
+        scratch.value_scales[thread_index] = vs;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    auto step_scores = qk.template get_destination_cooperative_tensor<
+        decltype(q0), decltype(stage0), float>();
+    qk.run(q0, stage0, step_scores);
+    step_scores.store(st.template slice<N, M>(0, 0));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    qwen4_sparse_gather_kv<CacheElement, N, Threads>(
+        scratch.stage, scratch.entries, scratch.pages, v_pool, kv_head, p.page_size, thread_index);
+    if (thread_index < uint(M) * uint(N) / 8u) {
+      qwen4_sparse_softmax_lane<N, Quantized, Group>(
+          scratch.scores, scratch.probabilities, scratch.row_max, scratch.row_sum,
+          scratch.previous_scale, &scratch.rescale, scratch.key_scales,
+          scratch.value_scales, scratch.entries, p.base + row, 1u,
+          p.scale, thread_index);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (atomic_load_explicit(&scratch.rescale, memory_order_relaxed) != 0u) {
+      #pragma unroll
+      for (ushort index = 0; index < running.get_capacity(); ++index) {
+        if (!running_full && !running.is_valid_element(index)) {
+          continue;
+        }
+        auto coords = running.get_multidimensional_index(index);
+        running[index] *= scratch.previous_scale[uint(coords[1])];
+      }
+    }
+    pv.run(p0, stage0, running);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const uint query_heads = p.kv_heads * Group;
+  const bool has_gate = (p.has_gate != 0u);
+  #pragma unroll
+  for (ushort index = 0; index < running.get_capacity(); ++index) {
+    if (!running_full && !running.is_valid_element(index)) {
+      continue;
+    }
+    auto coords = running.get_multidimensional_index(index);
+    const uint d = uint(coords[0]);
+    const uint fused_row = uint(coords[1]);
+    if (fused_row >= Group) {
+      continue;
+    }
+    const float denom = scratch.row_sum[fused_row];
+    bfloat out_val = bfloat(denom > 0.0f ? (running[index] / denom) : 0.0f);
+    const uint q_head = kv_head * Group + fused_row;
+    if (has_gate) {
+      const ulong gate_idx = ulong(row) * ulong(p.gate_stride) +
+          ulong(q_head) * 512ul + 256ul + ulong(d);
+      const bfloat g_sig = qwen4_qsa_sigmoid_bf16(qg[gate_idx]);
+      out_val = bfloat(float(out_val) * float(g_sig));
+    }
+    out[(ulong(row) * ulong(query_heads) + ulong(q_head)) * ulong(D) + ulong(d)] = out_val;
+  }
+}
 #endif // __METAL_VERSION__ >= 400
 
 template <uint Group, uint TileRows>
@@ -1588,6 +1872,9 @@ inline void qwen4_sparse_attn_reduce_impl(
   const uint local_row = fused_row / Group;
   const uint row = tile_row0 + local_row;
   if (row >= p.rows) {
+    return;
+  }
+  if (p.block_stride > 0u && counts[tile] == kSparseTileIndep) {
     return;
   }
 
@@ -1891,6 +2178,25 @@ inline bfloat qwen4_qsa_rmsnorm_bf16(
   return bfloat(metal::precise::divide(val, denom) * w);
 }
 
+inline float qwen4_qsa_rope_angle_u32(uint u, float inv_hi, float inv_lo) {
+  #pragma clang fp reassociate(off)
+  #pragma clang fp contract(off)
+  // Exact 8+24 bit split: both parts are exact in float32 for ALL u in [0, 2^32-1],
+  // preserving low position bits above 2^24 while staying bit-identical for u < 2^24.
+  const float p_hi = float(u & 0xFF000000u);
+  const float p_lo = float(u & 0x00FFFFFFu);
+  const float lo_term = metal::fma(p_lo, inv_hi, p_lo * inv_lo);
+  const float corr = metal::fma(p_hi, inv_lo, lo_term);
+  return metal::fma(p_hi, inv_hi, corr);
+}
+
+inline float qwen4_qsa_rope_angle_i32(int pos, float inv_hi, float inv_lo) {
+  const bool neg = (pos < 0);
+  const uint u = neg ? (0u - uint(pos)) : uint(pos);
+  const float a = qwen4_qsa_rope_angle_u32(u, inv_hi, inv_lo);
+  return neg ? -a : a;
+}
+
 inline bfloat qwen4_qsa_apply_rope_bf16(
     bfloat nval,
     threadgroup bfloat* tg_norm,
@@ -1921,8 +2227,7 @@ inline bfloat qwen4_qsa_apply_rope_bf16(
     c_v = cos_tbl[cs_idx];
     s_v = sin_tbl[cs_idx];
   } else {
-    const float p_f = float(pos);
-    const float angle = metal::fma(p_f, inv_freq_hi[j], p_f * inv_freq_lo[j]);
+    const float angle = qwen4_qsa_rope_angle_i32(pos, inv_freq_hi[j], inv_freq_lo[j]);
     c_v = bfloat(metal::precise::cos(angle));
     s_v = bfloat(metal::precise::sin(angle));
   }
@@ -2026,6 +2331,9 @@ qwen4_qsa_qkv_prep_and_store(
 
   const uint rope_dims = p.rope_dims;
   const uint half_rope = rope_dims >> 1u;
+  const uint k_stride = (p.k_stride != 0u) ? p.k_stride : 512u;
+  const uint v_stride = (p.v_stride != 0u) ? p.v_stride : 512u;
+  const int rope_pos = int(p.base + t);
 
   if (head < num_q_heads) {
     const float val =
@@ -2054,8 +2362,17 @@ qwen4_qsa_qkv_prep_and_store(
       const uint j = (d < half_rope) ? d : (d - half_rope);
       const bfloat a_v = tg_norm[j];
       const bfloat b_v = tg_norm[j + half_rope];
-      const bfloat c_v = cos_tbl[ulong(t) * ulong(half_rope) + ulong(j)];
-      const bfloat s_v = sin_tbl[ulong(t) * ulong(half_rope) + ulong(j)];
+      bfloat c_v;
+      bfloat s_v;
+      if (p.has_cos_sin != 0u) {
+        c_v = cos_tbl[ulong(t) * ulong(half_rope) + ulong(j)];
+        s_v = sin_tbl[ulong(t) * ulong(half_rope) + ulong(j)];
+      } else {
+        const float angle =
+            qwen4_qsa_rope_angle_u32(rope_pos, p.inv_freq_hi[j], p.inv_freq_lo[j]);
+        c_v = bfloat(metal::precise::cos(angle));
+        s_v = bfloat(metal::precise::sin(angle));
+      }
       out_val = (d < half_rope) ? (a_v * c_v - b_v * s_v) : (b_v * c_v + a_v * s_v);
     }
     const uint kv_h = head / group_size;
@@ -2087,7 +2404,7 @@ qwen4_qsa_qkv_prep_and_store(
 
   bfloat kv_val;
   if (!is_value) {
-    const float val = float(k_in[ulong(t) * 512ul + ulong(kv) * 256ul + ulong(d)]);
+    const float val = float(k_in[ulong(t) * ulong(k_stride) + ulong(kv) * 256ul + ulong(d)]);
     float sq = simd_sum(val * val);
     if (lane == 0u) {
       sg_buf[sg] = sq;
@@ -2112,12 +2429,21 @@ qwen4_qsa_qkv_prep_and_store(
       const uint j = (d < half_rope) ? d : (d - half_rope);
       const bfloat a_v = tg_norm[j];
       const bfloat b_v = tg_norm[j + half_rope];
-      const bfloat c_v = cos_tbl[ulong(t) * ulong(half_rope) + ulong(j)];
-      const bfloat s_v = sin_tbl[ulong(t) * ulong(half_rope) + ulong(j)];
+      bfloat c_v;
+      bfloat s_v;
+      if (p.has_cos_sin != 0u) {
+        c_v = cos_tbl[ulong(t) * ulong(half_rope) + ulong(j)];
+        s_v = sin_tbl[ulong(t) * ulong(half_rope) + ulong(j)];
+      } else {
+        const float angle =
+            qwen4_qsa_rope_angle_u32(rope_pos, p.inv_freq_hi[j], p.inv_freq_lo[j]);
+        c_v = bfloat(metal::precise::cos(angle));
+        s_v = bfloat(metal::precise::sin(angle));
+      }
       kv_val = (d < half_rope) ? (a_v * c_v - b_v * s_v) : (b_v * c_v + a_v * s_v);
     }
   } else {
-    kv_val = v_in[ulong(t) * 512ul + ulong(kv) * 256ul + ulong(d)];
+    kv_val = v_in[ulong(t) * ulong(v_stride) + ulong(kv) * 256ul + ulong(d)];
   }
 
   device uchar* dst_raw = is_value ? v_pool_raw : k_pool_raw;
@@ -2172,6 +2498,10 @@ qwen4_qsa_qkv_prep_and_store(
 
   threadgroup atomic_uint tg_mask[kSparseSlabWords];
   threadgroup uint sg_totals[8];
+  threadgroup atomic_uint has_dup;
+  if (tid == 0u) {
+    atomic_store_explicit(&has_dup, 0u, memory_order_relaxed);
+  }
 
   uint out_base = 0u;
   device uint* dst = entries + ulong(tile) * ulong(p.block_stride);
@@ -2194,14 +2524,19 @@ qwen4_qsa_qkv_prep_and_store(
           const uint b = uint(b_raw);
           if (b >= slab_start && b < slab_end) {
             const uint local_b = b - slab_start;
-            atomic_fetch_or_explicit(
+            const uint bit = 1u << (((local_b & 3u) * 8u) + r);
+            const uint prev = atomic_fetch_or_explicit(
                 &tg_mask[local_b >> 2u],
-                1u << (((local_b & 3u) * 8u) + r),
+                bit,
                 memory_order_relaxed);
+            if ((prev & bit) != 0u) {
+              atomic_store_explicit(&has_dup, 1u, memory_order_relaxed);
+            }
           }
         }
       }
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Tail block parity: include incomplete tail block when `query_end % ratio != 0`.
     if (tid < rows_in_tile) {
@@ -2252,6 +2587,19 @@ qwen4_qsa_qkv_prep_and_store(
     uint slab_total = 0u;
     for (uint g = 0u; g < 8u; ++g) {
       slab_total += sg_totals[g];
+    }
+
+    // Only emit `kSparseTileIndep` on the final slab when all slabs are verified
+    // duplicate-free per row; tiles with duplicate selected IDs stay on the
+    // deduplicated union path so softmax weights remain exact.
+    if (p.indep_threshold > 0u &&
+        slab_end == p.total_blocks &&
+        (out_base + slab_total) > p.indep_threshold &&
+        atomic_load_explicit(&has_dup, memory_order_relaxed) == 0u) {
+      if (tid == 0u) {
+        counts[tile] = kSparseTileIndep;
+      }
+      return;
     }
 
     if (local_cnt != 0u) {
@@ -2392,6 +2740,97 @@ qwen4_sparse_attn_bf16_split_kv2_g8_d256(
   qwen4_sparse_attn_bf16_g8_nax_impl(
       q_staged, k_pool, v_pool, block_table, entries, counts,
       qg, out, partials, statistics, p, scratch, group, thread_index, sg, lane);
+}
+
+// Kernel 3C: Per-tile independent-row fallback (MPP 128-thread, 1 TG per (kv_head, row))
+// for sparse tiles whose multi-row union exceeded `p.indep_threshold`.
+// Grid: (kv_heads=2, rows, 1), TG: (128, 1, 1).
+[[kernel, max_total_threads_per_threadgroup(128)]] void
+qwen4_sparse_attn_q8_indep_kv2_g8_d256(
+    device bfloat* q_staged [[buffer(0)]],
+    device const int8_t* k_pool [[buffer(1)]],
+    device const int8_t* v_pool [[buffer(2)]],
+    device const float* k_scales [[buffer(3)]],
+    device const float* v_scales [[buffer(4)]],
+    device const int* block_table [[buffer(5)]],
+    device const int* selected [[buffer(6)]],
+    device const uint* counts [[buffer(7)]],
+    device const bfloat* qg [[buffer(8)]],
+    device bfloat* out [[buffer(9)]],
+    device const int* query_ends [[buffer(10)]],
+    constant Qwen4SparseAttnParams& p [[buffer(11)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]]) {
+  threadgroup Qwen4SparseIndepScratch<int8_t, 8u> scratch;
+  qwen4_sparse_attn_indep_impl<int8_t, 8u, 4u>(
+      q_staged, k_pool, v_pool, k_scales, v_scales, block_table, selected, counts,
+      qg, out, query_ends, p, scratch, group, thread_index);
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void
+qwen4_sparse_attn_bf16_indep_kv2_g8_d256(
+    device bfloat* q_staged [[buffer(0)]],
+    device const bfloat* k_pool [[buffer(1)]],
+    device const bfloat* v_pool [[buffer(2)]],
+    device const float* k_scales [[buffer(3)]],
+    device const float* v_scales [[buffer(4)]],
+    device const int* block_table [[buffer(5)]],
+    device const int* selected [[buffer(6)]],
+    device const uint* counts [[buffer(7)]],
+    device const bfloat* qg [[buffer(8)]],
+    device bfloat* out [[buffer(9)]],
+    device const int* query_ends [[buffer(10)]],
+    constant Qwen4SparseAttnParams& p [[buffer(11)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]]) {
+  threadgroup Qwen4SparseIndepScratch<bfloat, 8u> scratch;
+  qwen4_sparse_attn_indep_impl<bfloat, 8u, 4u>(
+      q_staged, k_pool, v_pool, k_scales, v_scales, block_table, selected, counts,
+      qg, out, query_ends, p, scratch, group, thread_index);
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void
+qwen4_sparse_attn_q8_indep_kv2_g12_d256(
+    device bfloat* q_staged [[buffer(0)]],
+    device const int8_t* k_pool [[buffer(1)]],
+    device const int8_t* v_pool [[buffer(2)]],
+    device const float* k_scales [[buffer(3)]],
+    device const float* v_scales [[buffer(4)]],
+    device const int* block_table [[buffer(5)]],
+    device const int* selected [[buffer(6)]],
+    device const uint* counts [[buffer(7)]],
+    device const bfloat* qg [[buffer(8)]],
+    device bfloat* out [[buffer(9)]],
+    device const int* query_ends [[buffer(10)]],
+    constant Qwen4SparseAttnParams& p [[buffer(11)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]]) {
+  threadgroup Qwen4SparseIndepScratch<int8_t, 12u> scratch;
+  qwen4_sparse_attn_indep_impl<int8_t, 12u, 8u>(
+      q_staged, k_pool, v_pool, k_scales, v_scales, block_table, selected, counts,
+      qg, out, query_ends, p, scratch, group, thread_index);
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void
+qwen4_sparse_attn_bf16_indep_kv2_g12_d256(
+    device bfloat* q_staged [[buffer(0)]],
+    device const bfloat* k_pool [[buffer(1)]],
+    device const bfloat* v_pool [[buffer(2)]],
+    device const float* k_scales [[buffer(3)]],
+    device const float* v_scales [[buffer(4)]],
+    device const int* block_table [[buffer(5)]],
+    device const int* selected [[buffer(6)]],
+    device const uint* counts [[buffer(7)]],
+    device const bfloat* qg [[buffer(8)]],
+    device bfloat* out [[buffer(9)]],
+    device const int* query_ends [[buffer(10)]],
+    constant Qwen4SparseAttnParams& p [[buffer(11)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]]) {
+  threadgroup Qwen4SparseIndepScratch<bfloat, 12u> scratch;
+  qwen4_sparse_attn_indep_impl<bfloat, 12u, 8u>(
+      q_staged, k_pool, v_pool, k_scales, v_scales, block_table, selected, counts,
+      qg, out, query_ends, p, scratch, group, thread_index);
 }
 #endif // __METAL_VERSION__ >= 400
 
@@ -2602,11 +3041,12 @@ qwen4_qsa_qkv_prep_and_store_indexed(
   const ulong scale_idx =
       (phys_page * ulong(p.num_kv_heads) + ulong(kv)) * ulong(p.page_size) +
       page_off;
-  const ulong in_idx =
-      (ulong(t) * ulong(p.num_kv_heads) + ulong(kv)) * ulong(D) + ulong(tid);
+  const uint k_stride = (p.k_stride != 0u) ? p.k_stride : (p.num_kv_heads * D);
+  const uint v_stride = (p.v_stride != 0u) ? p.v_stride : (p.num_kv_heads * D);
 
   bfloat kv_val;
   if (!is_value) {
+    const ulong in_idx = ulong(t) * ulong(k_stride) + ulong(kv) * ulong(D) + ulong(tid);
     const float val = float(k_in[in_idx]);
     const bfloat nval = qwen4_qsa_rmsnorm_bf16(
         val, k_norm_w_raw, p.k_norm_is_bf16, p.eps, p.weight_offset, D,
@@ -2615,6 +3055,7 @@ qwen4_qsa_qkv_prep_and_store_indexed(
         nval, tg_norm, cos_tbl, sin_tbl, p.has_cos_sin, pos,
         p.inv_freq_hi, p.inv_freq_lo, t, p.rope_dims, tid);
   } else {
+    const ulong in_idx = ulong(t) * ulong(v_stride) + ulong(kv) * ulong(D) + ulong(tid);
     kv_val = v_in[in_idx];
   }
 
@@ -2651,15 +3092,17 @@ qwen4_block_indexer_q_prep(
   threadgroup float sg_buf[8];
   threadgroup bfloat tg_norm[256];
 
-  const ulong idx = (ulong(t) * ulong(p.num_heads) + ulong(h)) * ulong(D) + ulong(tid);
-  const float val = float(iq_raw[idx]);
+  const uint iq_stride = (p.iq_stride != 0u) ? p.iq_stride : (p.num_heads * D);
+  const ulong in_idx = ulong(t) * ulong(iq_stride) + ulong(h) * ulong(D) + ulong(tid);
+  const ulong out_idx = (ulong(t) * ulong(p.num_heads) + ulong(h)) * ulong(D) + ulong(tid);
+  const float val = float(iq_raw[in_idx]);
   const bfloat nval = qwen4_qsa_rmsnorm_bf16(
       val, q_norm_w_raw, p.norm_w_is_bf16, p.eps, p.weight_offset, D,
       sg_buf, tid, lane, sg);
   const int pos = (p.has_cos_sin == 0u && p.rope_dims > 0u)
       ? ((p.has_positions != 0u) ? positions[t] : (p.base_pos + int(t)))
       : 0;
-  iq_out[idx] = qwen4_qsa_apply_rope_bf16(
+  iq_out[out_idx] = qwen4_qsa_apply_rope_bf16(
       nval, tg_norm, cos_tbl, sin_tbl, p.has_cos_sin, pos,
       p.inv_freq_hi, p.inv_freq_lo, t, p.rope_dims, tid);
 }
@@ -2693,6 +3136,7 @@ qwen4_block_indexer_k_pool_store(
   threadgroup float sg_buf[8];
   threadgroup bfloat tg_norm[256];
 
+  const uint k_stride = (p.k_stride != 0u) ? p.k_stride : D;
   float sum = 0.0f;
   {
     #pragma clang fp contract(off)
@@ -2702,7 +3146,7 @@ qwen4_block_indexer_k_pool_store(
           ? row_indices[ulong(b) * ulong(p.ratio) + ulong(r)]
           : int(b * p.ratio + r);
       const float v = (src_row >= 0 && uint(src_row) < p.k_in_rows)
-          ? float(k_rows[ulong(src_row) * ulong(D) + ulong(tid)])
+          ? float(k_rows[ulong(src_row) * ulong(k_stride) + ulong(tid)])
           : 0.0f;
       sum = sum + v;
     }
@@ -2768,6 +3212,7 @@ qwen4_block_indexer_k_pool_store_tail(
 
   const bool has_row_idx = (p.has_row_indices & 1u) != 0u;
   const uint tail_len = (p.has_row_indices >> 16u) & 7u;
+  const uint k_stride = (p.k_stride != 0u) ? p.k_stride : D;
 
   float sum = 0.0f;
   {
@@ -2791,7 +3236,7 @@ qwen4_block_indexer_k_pool_store_tail(
         } else {
           const uint k_idx = urow - tail_len;
           if (k_idx < p.k_in_rows) {
-            v = float(k_rows[ulong(k_idx) * ulong(D) + ulong(tid)]);
+            v = float(k_rows[ulong(k_idx) * ulong(k_stride) + ulong(tid)]);
           }
         }
       }

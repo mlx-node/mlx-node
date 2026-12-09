@@ -53,14 +53,14 @@ impl DFlash2TargetView for TargetView<'_> {
 
     fn logits(&mut self, hidden: &MxArray) -> Result<MxArray> {
         let shape = hidden.shape()?;
-        if shape.len() == 3 && shape[0] == 1 && (1..=16).contains(&shape[1]) {
+        if shape.len() == 3 && shape[0] == 1 && (1..=32).contains(&shape[1]) {
             let key = self.decoder.key("lm_head.weight", "output.weight");
             return self.decoder.weights.linear_rows(&key, hidden);
         }
         if shape.len() == 3 && shape[0] > 1 {
             let rows = shape[0] * shape[1];
             let flat = hidden.reshape(&[1, rows, shape[2]])?;
-            let out = if (1..=16).contains(&rows) {
+            let out = if (1..=32).contains(&rows) {
                 let key = self.decoder.key("lm_head.weight", "output.weight");
                 self.decoder.weights.linear_rows(&key, &flat)?
             } else {

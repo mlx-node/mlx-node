@@ -1663,13 +1663,16 @@ impl DecodeStep for Step<'_> {
         if (step + 1) % 256 != 0 {
             return;
         }
-        if crate::accelerator::cuda_ops_available()
-            && crate::array::get_cache_memory()
+        if crate::accelerator::cuda_ops_available() {
+            if crate::array::get_cache_memory()
                 <= crate::accelerator::cuda_cache_clear_threshold_bytes()
-        {
-            return;
+            {
+                return;
+            }
+            crate::array::clear_cache();
+        } else {
+            crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Decode);
         }
-        crate::array::clear_cache();
     }
 }
 

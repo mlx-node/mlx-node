@@ -66,10 +66,10 @@ pub enum ColdStorageMode {
 
 impl ColdStorageMode {
     /// Default mode for [`super::ColdCacheManager::open_default`] /
-    /// [`super::ColdCacheManager::open_default_at`]: `Segmented` with 256 MiB
-    /// segments, overridable via `MLX_COLD_CACHE_MODE=per_object` and
-    /// `MLX_COLD_CACHE_SEGMENT_BYTES=<bytes>`.
-    pub(super) fn from_env_default() -> Self {
+    /// [`super::ColdCacheManager::open_default_at`] and `DiskTier`: `Segmented`
+    /// with 256 MiB segments, overridable via `MLX_COLD_CACHE_MODE=per_object`
+    /// and `MLX_COLD_CACHE_SEGMENT_BYTES=<bytes>`.
+    pub fn from_env_default() -> Self {
         if let Ok(mode) = std::env::var("MLX_COLD_CACHE_MODE") {
             let trimmed = mode.trim();
             if trimmed.eq_ignore_ascii_case("per_object")
@@ -122,6 +122,10 @@ pub(super) struct SegmentMeta {
     /// Used when compacting a tombstone cycle so carried-forward tombstones
     /// preserve each deletion's original causal timestamp.
     pub tombstone_ts: HashMap<ColdCacheKey, u128>,
+    /// Keys that have more than one on-disk data record within this segment
+    /// (same-segment overwrite), used by `set_modified` to reject backdating a
+    /// live record below an earlier surviving duplicate in the same segment.
+    pub duplicate_data_keys: HashSet<ColdCacheKey>,
 }
 
 impl SegmentMeta {
@@ -224,17 +228,42 @@ impl SegmentTable {
     }
 
     pub(super) fn record_data_key(&mut self, seg_id: u64, key: ColdCacheKey) {
-        self.data_segs_by_key.entry(key).or_default().insert(seg_id);
+        let inserted = self.data_segs_by_key.entry(key).or_default().insert(seg_id);
+        if !inserted && let Some(seg) = self.segments.get_mut(&seg_id) {
+            seg.duplicate_data_keys.insert(key);
+        }
     }
 
-    pub(super) fn record_live_key(&mut self, seg_id: u64, key: ColdCacheKey, last_access: u128) {
-        self.record_data_key(seg_id, key);
+    /// Returns `true` if any surviving on-disk data record for `key` exists
+    /// besides the single live record in `live_seg_id` (either an older copy
+    /// in another surviving segment or a superseded copy earlier in
+    /// `live_seg_id` itself).
+    pub(super) fn has_earlier_data_record(&self, key: &ColdCacheKey, live_seg_id: u64) -> bool {
+        if self
+            .segments
+            .get(&live_seg_id)
+            .is_some_and(|seg| seg.duplicate_data_keys.contains(key))
+        {
+            return true;
+        }
+        self.data_segs_by_key.get(key).is_some_and(|segs| {
+            segs.iter()
+                .any(|&id| id != live_seg_id && self.segments.contains_key(&id))
+        })
+    }
+
+    pub(super) fn mark_live_key(&mut self, seg_id: u64, key: ColdCacheKey, last_access: u128) {
         if let Some(seg) = self.segments.get_mut(&seg_id) {
             seg.live_keys.insert(key);
             if last_access > seg.max_last_access {
                 seg.max_last_access = last_access;
             }
         }
+    }
+
+    pub(super) fn record_live_key(&mut self, seg_id: u64, key: ColdCacheKey, last_access: u128) {
+        self.record_data_key(seg_id, key);
+        self.mark_live_key(seg_id, key, last_access);
     }
 
     /// Returns `true` if any surviving `.coldseg` segment still carries an
@@ -516,7 +545,10 @@ pub(super) fn decode_segment_header(page0: &[u8]) -> Option<(u64, u128)> {
     Some((seg_id, created_ns))
 }
 
-/// Encode a single KV block payload into a 16 KiB-aligned segment record buffer.
+/// Encode a single KV block payload into a legacy v1 16 KiB-aligned segment
+/// record buffer (`REC_FLAG_DATA = 0`, 128-byte header with 8-byte SHA-256
+/// prefix digest). Retained for backward-compatibility tests.
+#[cfg(test)]
 pub(super) fn encode_record_aligned(
     key: ColdCacheKey,
     fingerprint: ColdCacheFingerprint,
@@ -543,6 +575,61 @@ pub(super) fn encode_record_aligned(
     dst[120..128].copy_from_slice(&pay_digest);
     dst[RECORD_HEADER_BYTES..RECORD_HEADER_BYTES + payload.len()].copy_from_slice(payload);
     Ok((buf, slot_bytes))
+}
+
+/// Encode a single KV block payload directly into a 16 KiB-aligned v1 segment
+/// record buffer (`REC_FLAG_DATA = 0`, 128-byte header). `write_payload`
+/// writes the exact `payload_len` bytes straight into `[128..128 + payload_len)`,
+/// eliminating any intermediate `Vec<u8>` allocation or second full memcpy
+/// while keeping 100% rollback compatibility with older binaries.
+pub(super) fn encode_record_aligned_in_place(
+    key: ColdCacheKey,
+    fingerprint: ColdCacheFingerprint,
+    last_access: u128,
+    payload_len: usize,
+    write_payload: impl FnOnce(&mut [u8]),
+) -> io::Result<(AlignedIoBuf, u64)> {
+    let slot_bytes = record_slot_bytes(payload_len)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "segment record overflow"))?;
+    let slot_usize = usize::try_from(slot_bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "segment record size overflow"))?;
+    let mut buf = AlignedIoBuf::new(slot_usize)?;
+    let dst = buf.as_mut_slice();
+    let payload_end = RECORD_HEADER_BYTES + payload_len;
+    write_payload(&mut dst[RECORD_HEADER_BYTES..payload_end]);
+    let pay_digest = sha256_prefix8(&dst[RECORD_HEADER_BYTES..payload_end]);
+    dst[0..8].copy_from_slice(REC_MAGIC);
+    dst[8..12].copy_from_slice(&REC_FLAG_DATA.to_le_bytes());
+    dst[12..16].copy_from_slice(&0u32.to_le_bytes()); // reserved
+    dst[16..48].copy_from_slice(key.as_bytes());
+    dst[48..80].copy_from_slice(fingerprint.as_bytes());
+    dst[80..88].copy_from_slice(&(payload_len as u64).to_le_bytes());
+    dst[88..96].copy_from_slice(&slot_bytes.to_le_bytes());
+    dst[96..112].copy_from_slice(&last_access.to_le_bytes());
+    let hdr_digest = sha256_prefix8(&dst[0..112]);
+    dst[112..120].copy_from_slice(&hdr_digest);
+    dst[120..128].copy_from_slice(&pay_digest);
+    Ok((buf, slot_bytes))
+}
+
+/// Rewrite `last_access` and recompute `hdr_digest` in place on the first
+/// 16 KiB page of a validated v1 data record (leaving payload bytes and
+/// `pay_digest` untouched). Returns `false` if `page` does not begin with a
+/// valid non-tombstone header.
+pub(super) fn rewrite_record_header_last_access(page: &mut [u8], new_last_access: u128) -> bool {
+    if page.len() < RECORD_HEADER_BYTES {
+        return false;
+    }
+    let Some(hdr) = parse_record_header(page) else {
+        return false;
+    };
+    if hdr.is_tombstone {
+        return false;
+    }
+    page[96..112].copy_from_slice(&new_last_access.to_le_bytes());
+    let hdr_digest = sha256_prefix8(&page[0..112]);
+    page[112..120].copy_from_slice(&hdr_digest);
+    true
 }
 
 /// Encode a 16 KiB-aligned durable tombstone record (`REC_FLAG_TOMBSTONE = 1`,
@@ -594,6 +681,8 @@ pub(super) fn parse_record_header(buf: &[u8]) -> Option<ParsedRecordHeader> {
     if buf[112..120] != expected_hdr {
         return None;
     }
+    let mut payload_digest = [0u8; 8];
+    payload_digest.copy_from_slice(&buf[120..128]);
     let mut key_bytes = [0u8; 32];
     key_bytes.copy_from_slice(&buf[16..48]);
     let mut fp_bytes = [0u8; 32];
@@ -601,8 +690,6 @@ pub(super) fn parse_record_header(buf: &[u8]) -> Option<ParsedRecordHeader> {
     let payload_len = u64::from_le_bytes(buf[80..88].try_into().ok()?);
     let slot_bytes = u64::from_le_bytes(buf[88..96].try_into().ok()?);
     let last_access = u128::from_le_bytes(buf[96..112].try_into().ok()?);
-    let mut payload_digest = [0u8; 8];
-    payload_digest.copy_from_slice(&buf[120..128]);
 
     if is_tombstone && (payload_len != 0 || slot_bytes != TOMBSTONE_SLOT_BYTES) {
         return None;

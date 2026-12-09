@@ -736,6 +736,38 @@ impl RotaryWindowCache {
         apply_rotary_window(x, dims, &cos, &sin)
     }
 
+    /// Return `[count, dims / 2]` `(cos, sin)` tables in `dtype` directly from
+    /// the rotary window cache (no dummy probe tensors or `apply_rotary_window`
+    /// graph).
+    #[allow(clippy::too_many_arguments)]
+    pub fn cos_sin_tables(
+        &mut self,
+        positions: Vec<[i64; 3]>,
+        dims: usize,
+        theta: f64,
+        sections: [usize; 3],
+        interleaved: bool,
+        yarn: Option<&Yarn>,
+        dtype: DType,
+    ) -> Result<(MxArray, MxArray)> {
+        let count = positions.len() as i64;
+        let half = (dims / 2) as i64;
+        if count == 0 || half == 0 {
+            let empty = MxArray::zeros(&[count, half], Some(dtype))?;
+            return Ok((empty.clone(), empty));
+        }
+        let key = RotaryKey {
+            positions,
+            dims,
+            theta: theta.to_bits(),
+            sections,
+            interleaved,
+            dtype,
+        };
+        let (cos, sin) = self.tables(key, yarn)?;
+        Ok((cos.reshape(&[count, half])?, sin.reshape(&[count, half])?))
+    }
+
     /// The YaRN of a decoder is fixed for its life, so it is not in the key.
     fn tables(&mut self, key: RotaryKey, yarn: Option<&Yarn>) -> Result<(MxArray, MxArray)> {
         if let Some((_, cos, sin)) = self.tables.iter().find(|(old, _, _)| *old == key) {
@@ -758,6 +790,178 @@ impl RotaryWindowCache {
     }
 }
 
+/// Largest integer `n` such that every integer in `[-n, n]` is represented
+/// with 0-ULP exactness in IEEE 754 `f32` (`2^24`).
+const MAX_EXACT_F32_INT: u64 = 16_777_216;
+
+#[derive(Clone, PartialEq, Eq)]
+struct RopeInvFreqKey {
+    dims: usize,
+    theta_bits: u64,
+    yarn: Option<YarnCacheKey>,
+}
+
+/// Cached GPU `[1, 1, 1, dims / 2]` F32 inverse-frequency tables split into
+/// exact 12-bit Dekker limbs `(inv_h12, inv_m12, inv_lo)` so multiplying by an
+/// integer position split into 12-bit `(pos_hi, pos_lo)` with `FastTwoSum`
+/// achieves exact `f64 -> f32` rounding without needing GPU FP64 or fused FMA.
+fn cached_gpu_inv_freq(
+    dims: usize,
+    theta: f64,
+    yarn: Option<&Yarn>,
+) -> Result<(MxArray, MxArray, Option<MxArray>)> {
+    let theta_bits = theta.to_bits();
+    let yarn_lookup = yarn.map(|y| {
+        (
+            y.factor.to_bits(),
+            yarn_inverse_hash(&y.inverse),
+            y.inverse.as_ref(),
+        )
+    });
+    thread_local! {
+        static INV_FREQ_CACHE: std::cell::RefCell<
+            Vec<(RopeInvFreqKey, MxArray, MxArray, Option<MxArray>)>,
+        > = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    INV_FREQ_CACHE.with(|cache| {
+        {
+            let entries = cache.borrow();
+            if let Some((_, h12, m12, lo)) = entries.iter().find(|(k, _, _, _)| {
+                k.dims == dims
+                    && k.theta_bits == theta_bits
+                    && yarn_key_matches(k.yarn.as_ref(), yarn_lookup)
+            }) {
+                return Ok((h12.clone(), m12.clone(), lo.clone()));
+            }
+        }
+        let half = dims / 2;
+        let split_12 = |v: f64| -> (f32, f64) {
+            let truncated = f32::from_bits((v as f32).to_bits() & 0xFFFF_F000);
+            (truncated, v - f64::from(truncated))
+        };
+        let mut h12_vals = Vec::with_capacity(half);
+        let mut m12_vals = Vec::with_capacity(half);
+        let mut lo_vals = if yarn.is_some() {
+            Vec::new()
+        } else {
+            Vec::with_capacity(half)
+        };
+        match yarn {
+            Some(yarn) => {
+                for &inv_f32 in &yarn.inverse[..half] {
+                    let (h12, rem) = split_12(f64::from(inv_f32));
+                    h12_vals.push(h12);
+                    m12_vals.push(rem as f32);
+                }
+            }
+            None => {
+                for j in 0..half {
+                    let inv = 1.0 / theta.powf((2 * j) as f64 / dims as f64);
+                    let (h12, r1) = split_12(inv);
+                    let (m12, r2) = split_12(r1);
+                    h12_vals.push(h12);
+                    m12_vals.push(m12);
+                    lo_vals.push(r2 as f32);
+                }
+            }
+        }
+        let inv_h12 = MxArray::from_float32(&h12_vals, &[1, 1, 1, half as i64])?;
+        let inv_m12 = MxArray::from_float32(&m12_vals, &[1, 1, 1, half as i64])?;
+        let inv_lo = if lo_vals.is_empty() {
+            None
+        } else {
+            Some(MxArray::from_float32(&lo_vals, &[1, 1, 1, half as i64])?)
+        };
+        let key = RopeInvFreqKey {
+            dims,
+            theta_bits,
+            yarn: yarn.map(YarnCacheKey::of),
+        };
+        let mut entries = cache.borrow_mut();
+        if entries.len() >= 8 {
+            entries.remove(0);
+        }
+        entries.push((key, inv_h12.clone(), inv_m12.clone(), inv_lo.clone()));
+        Ok((inv_h12, inv_m12, inv_lo))
+    })
+}
+
+fn uniform_1d_stride(positions: &[[i64; 3]]) -> Option<(i64, i64)> {
+    let first = positions.first()?[0];
+    if positions.len() == 1 {
+        return Some((first, 1));
+    }
+    let stride = positions[1][0].checked_sub(first)?;
+    if stride <= 0 {
+        return None;
+    }
+    let ok = positions.iter().enumerate().all(|(k, &p)| {
+        i64::try_from(k)
+            .ok()
+            .and_then(|ki| ki.checked_mul(stride))
+            .and_then(|off| first.checked_add(off))
+            == Some(p[0])
+    });
+    ok.then_some((first, stride))
+}
+
+fn can_gpu_f32_progression(p0: i64, stride: i64, count: usize) -> bool {
+    if stride <= 0 || count == 0 {
+        return false;
+    }
+    let Some(span) = (count as u64).checked_mul(stride as u64) else {
+        return false;
+    };
+    let Some(bound) = p0.unsigned_abs().checked_add(span) else {
+        return false;
+    };
+    bound <= MAX_EXACT_F32_INT
+}
+
+fn gpu_1d_cos_sin_progression(
+    p0: i64,
+    stride: i64,
+    count: usize,
+    dims: usize,
+    theta: f64,
+    dtype: DType,
+    yarn: Option<&Yarn>,
+) -> Result<(MxArray, MxArray)> {
+    let mut pos_f = MxArray::arange(0.0, count as f64, None, Some(DType::Float32))?.reshape(&[
+        1,
+        1,
+        count as i64,
+        1,
+    ])?;
+    if stride != 1 {
+        pos_f = pos_f.mul_scalar(stride as f64)?;
+    }
+    if p0 != 0 {
+        pos_f = pos_f.add_scalar(p0 as f64)?;
+    }
+    let (inv_h12, inv_m12, inv_lo) = cached_gpu_inv_freq(dims, theta, yarn)?;
+    // Split `pos_f` into exact 12-bit integer limbs (`pos_hi` multiple of 4096,
+    // `pos_lo` in `[0, 4096)`). Each 12-bit × 12-bit F32 product is exact, and
+    // FastTwoSum (`a = pos_hi * inv_h12`, `b = pos_lo * inv_h12`, `|a| >= |b|`
+    // or `a == 0`) eliminates intermediate rounding before summing the tail.
+    let pos_hi = pos_f
+        .mul_scalar(1.0 / 4096.0)?
+        .floor()?
+        .mul_scalar(4096.0)?;
+    let pos_lo = pos_f.sub(&pos_hi)?;
+    let a = pos_hi.mul(&inv_h12)?;
+    let b = pos_lo.mul(&inv_h12)?;
+    let s = a.add(&b)?;
+    let err = b.sub(&s.sub(&a)?)?;
+    let mid = pos_hi.mul(&inv_m12)?.add(&pos_lo.mul(&inv_m12)?)?;
+    let tail = match inv_lo {
+        Some(ref lo) => mid.add(&pos_f.mul(lo)?)?,
+        None => mid,
+    };
+    let angles = s.add(&err.add(&tail)?)?;
+    cos_sin(&angles, yarn, dtype)
+}
+
 pub fn rotary_tables(
     positions: &[[i64; 3]],
     dims: usize,
@@ -767,138 +971,203 @@ pub fn rotary_tables(
     dtype: DType,
     yarn: Option<&Yarn>,
 ) -> Result<(MxArray, MxArray)> {
-    let half = dims as i64 / 2;
+    let half_usize = dims / 2;
+    let half = half_usize as i64;
     let count = positions.len();
-    if count > 0
-        && positions
-            .iter()
-            .all(|&p| p[0] == p[1] && p[1] == p[2] && p[0] >= 0)
-    {
-        let first = positions[0][0] as usize;
-        let is_contiguous = positions
-            .iter()
-            .enumerate()
-            .all(|(t, &p)| p[0] == positions[0][0] + t as i64);
-        if is_contiguous {
-            let start_chunk = first / ROPE_CHUNK_SIZE;
-            let end_pos = first + count - 1;
-            let end_chunk = end_pos / ROPE_CHUNK_SIZE;
-            if start_chunk == end_chunk {
-                let offset = (first % ROPE_CHUNK_SIZE) as i64;
-                let (cos_chunk, sin_chunk) =
-                    cached_1d_cos_sin_chunk(start_chunk, dims, theta, dtype, yarn)?;
-                let cos = cos_chunk
-                    .slice_axis(0, offset, offset + count as i64)?
+    if count == 0 || half_usize == 0 {
+        let empty = MxArray::zeros(&[1, 1, count as i64, half], Some(dtype))?;
+        return Ok((empty.clone(), empty));
+    }
+    let gpu_rope =
+        crate::accelerator::metal_ops_available() || crate::accelerator::cuda_ops_available();
+    if positions.iter().all(|&p| p[0] == p[1] && p[1] == p[2]) {
+        if positions.iter().all(|&p| p[0] >= 0) {
+            let first = positions[0][0] as usize;
+            let is_contiguous = positions
+                .iter()
+                .enumerate()
+                .all(|(t, &p)| positions[0][0].checked_add(t as i64) == Some(p[0]));
+            if is_contiguous {
+                let start_chunk = first / ROPE_CHUNK_SIZE;
+                let end_pos = first + count - 1;
+                let end_chunk = end_pos / ROPE_CHUNK_SIZE;
+                if start_chunk == end_chunk {
+                    let offset = (first % ROPE_CHUNK_SIZE) as i64;
+                    let (cos_chunk, sin_chunk) =
+                        cached_1d_cos_sin_chunk(start_chunk, dims, theta, dtype, yarn)?;
+                    let cos = cos_chunk
+                        .slice_axis(0, offset, offset + count as i64)?
+                        .reshape(&[1, 1, count as i64, half])?;
+                    let sin = sin_chunk
+                        .slice_axis(0, offset, offset + count as i64)?
+                        .reshape(&[1, 1, count as i64, half])?;
+                    return Ok((cos, sin));
+                } else if end_chunk == start_chunk + 1 {
+                    let offset = (first % ROPE_CHUNK_SIZE) as i64;
+                    let first_len = ROPE_CHUNK_SIZE as i64 - offset;
+                    let second_len = count as i64 - first_len;
+                    let (cos0, sin0) =
+                        cached_1d_cos_sin_chunk(start_chunk, dims, theta, dtype, yarn)?;
+                    let (cos1, sin1) =
+                        cached_1d_cos_sin_chunk(end_chunk, dims, theta, dtype, yarn)?;
+                    let cos = MxArray::concatenate(
+                        &cos0.slice_axis(0, offset, ROPE_CHUNK_SIZE as i64)?,
+                        &cos1.slice_axis(0, 0, second_len)?,
+                        0,
+                    )?
                     .reshape(&[1, 1, count as i64, half])?;
-                let sin = sin_chunk
-                    .slice_axis(0, offset, offset + count as i64)?
+                    let sin = MxArray::concatenate(
+                        &sin0.slice_axis(0, offset, ROPE_CHUNK_SIZE as i64)?,
+                        &sin1.slice_axis(0, 0, second_len)?,
+                        0,
+                    )?
                     .reshape(&[1, 1, count as i64, half])?;
-                return Ok((cos, sin));
-            } else if end_chunk == start_chunk + 1 {
-                let offset = (first % ROPE_CHUNK_SIZE) as i64;
-                let first_len = ROPE_CHUNK_SIZE as i64 - offset;
-                let second_len = count as i64 - first_len;
-                let (cos0, sin0) = cached_1d_cos_sin_chunk(start_chunk, dims, theta, dtype, yarn)?;
-                let (cos1, sin1) = cached_1d_cos_sin_chunk(end_chunk, dims, theta, dtype, yarn)?;
-                let cos = MxArray::concatenate(
-                    &cos0.slice_axis(0, offset, ROPE_CHUNK_SIZE as i64)?,
-                    &cos1.slice_axis(0, 0, second_len)?,
-                    0,
-                )?
-                .reshape(&[1, 1, count as i64, half])?;
-                let sin = MxArray::concatenate(
-                    &sin0.slice_axis(0, offset, ROPE_CHUNK_SIZE as i64)?,
-                    &sin1.slice_axis(0, 0, second_len)?,
-                    0,
-                )?
-                .reshape(&[1, 1, count as i64, half])?;
-                return Ok((cos, sin));
-            }
-        } else {
-            // Non-contiguous 1D positions (e.g. speculative verify trees with
-            // duplicate sibling depths `base + tree.depth[j]` or multi-lane
-            // batches): slice/gather directly on GPU from cached 1D cos/sin
-            // chunks instead of CPU `f64::powf` + H2D `from_float32` (exact
-            // bit-for-bit parity for both standard RoPE and YaRN).
-            let mut min_pos = usize::MAX;
-            let mut max_pos = 0usize;
-            for &p in positions {
-                let pos = p[0] as usize;
-                min_pos = min_pos.min(pos);
-                max_pos = max_pos.max(pos);
-            }
-            let start_chunk = min_pos / ROPE_CHUNK_SIZE;
-            let end_chunk = max_pos / ROPE_CHUNK_SIZE;
-            if start_chunk == end_chunk {
-                let (cos_chunk, sin_chunk) =
-                    cached_1d_cos_sin_chunk(start_chunk, dims, theta, dtype, yarn)?;
-                let min_off = (min_pos % ROPE_CHUNK_SIZE) as i64;
-                let span = (max_pos - min_pos + 1) as i64;
-                let cos_win = cos_chunk.slice_axis(0, min_off, min_off + span)?;
-                let sin_win = sin_chunk.slice_axis(0, min_off, min_off + span)?;
-                let rel_idx: Vec<i32> = positions
-                    .iter()
-                    .map(|&p| (p[0] as usize - min_pos) as i32)
-                    .collect();
-                let idx_arr = MxArray::from_int32(&rel_idx, &[count as i64])?;
-                let cos = cos_win
-                    .take(&idx_arr, 0)?
-                    .reshape(&[1, 1, count as i64, half])?;
-                let sin = sin_win
-                    .take(&idx_arr, 0)?
-                    .reshape(&[1, 1, count as i64, half])?;
-                return Ok((cos, sin));
-            } else if end_chunk == start_chunk + 1 {
-                let (cos0, sin0) = cached_1d_cos_sin_chunk(start_chunk, dims, theta, dtype, yarn)?;
-                let (cos1, sin1) = cached_1d_cos_sin_chunk(end_chunk, dims, theta, dtype, yarn)?;
-                let min_off = (min_pos % ROPE_CHUNK_SIZE) as i64;
-                let max_off = (max_pos % ROPE_CHUNK_SIZE) as i64 + 1;
-                let cos_win = MxArray::concatenate(
-                    &cos0.slice_axis(0, min_off, ROPE_CHUNK_SIZE as i64)?,
-                    &cos1.slice_axis(0, 0, max_off)?,
-                    0,
-                )?;
-                let sin_win = MxArray::concatenate(
-                    &sin0.slice_axis(0, min_off, ROPE_CHUNK_SIZE as i64)?,
-                    &sin1.slice_axis(0, 0, max_off)?,
-                    0,
-                )?;
-                let rel_idx: Vec<i32> = positions
-                    .iter()
-                    .map(|&p| (p[0] as usize - min_pos) as i32)
-                    .collect();
-                let idx_arr = MxArray::from_int32(&rel_idx, &[count as i64])?;
-                let cos = cos_win
-                    .take(&idx_arr, 0)?
-                    .reshape(&[1, 1, count as i64, half])?;
-                let sin = sin_win
-                    .take(&idx_arr, 0)?
-                    .reshape(&[1, 1, count as i64, half])?;
-                return Ok((cos, sin));
-            } else if count <= 16 {
-                let mut cos_rows = Vec::with_capacity(count);
-                let mut sin_rows = Vec::with_capacity(count);
+                    return Ok((cos, sin));
+                } else if gpu_rope && can_gpu_f32_progression(positions[0][0], 1, count) {
+                    return gpu_1d_cos_sin_progression(
+                        positions[0][0],
+                        1,
+                        count,
+                        dims,
+                        theta,
+                        dtype,
+                        yarn,
+                    );
+                }
+            } else {
+                // Non-contiguous 1D positions (e.g. speculative verify trees with
+                // duplicate sibling depths `base + tree.depth[j]`, stride-4 inline
+                // MTP block positions, or multi-lane batches): slice/gather directly
+                // on GPU from cached 1D cos/sin chunks, or compute uniformly-strided
+                // progressions directly on GPU via `arange * inv_freq`.
+                let mut min_pos = usize::MAX;
+                let mut max_pos = 0usize;
                 for &p in positions {
                     let pos = p[0] as usize;
-                    let chunk_id = pos / ROPE_CHUNK_SIZE;
-                    let offset = (pos % ROPE_CHUNK_SIZE) as i64;
-                    let (cos_c, sin_c) =
-                        cached_1d_cos_sin_chunk(chunk_id, dims, theta, dtype, yarn)?;
-                    cos_rows.push(cos_c.slice_axis(0, offset, offset + 1)?);
-                    sin_rows.push(sin_c.slice_axis(0, offset, offset + 1)?);
+                    min_pos = min_pos.min(pos);
+                    max_pos = max_pos.max(pos);
                 }
-                let cos = MxArray::concatenate_many(cos_rows.iter().collect(), Some(0))?
-                    .reshape(&[1, 1, count as i64, half])?;
-                let sin = MxArray::concatenate_many(sin_rows.iter().collect(), Some(0))?
-                    .reshape(&[1, 1, count as i64, half])?;
-                return Ok((cos, sin));
+                let start_chunk = min_pos / ROPE_CHUNK_SIZE;
+                let end_chunk = max_pos / ROPE_CHUNK_SIZE;
+                if start_chunk == end_chunk {
+                    let (cos_chunk, sin_chunk) =
+                        cached_1d_cos_sin_chunk(start_chunk, dims, theta, dtype, yarn)?;
+                    let min_off = (min_pos % ROPE_CHUNK_SIZE) as i64;
+                    let span = (max_pos - min_pos + 1) as i64;
+                    let cos_win = cos_chunk.slice_axis(0, min_off, min_off + span)?;
+                    let sin_win = sin_chunk.slice_axis(0, min_off, min_off + span)?;
+                    let rel_idx: Vec<i32> = positions
+                        .iter()
+                        .map(|&p| (p[0] as usize - min_pos) as i32)
+                        .collect();
+                    let idx_arr = MxArray::from_int32(&rel_idx, &[count as i64])?;
+                    let cos = cos_win
+                        .take(&idx_arr, 0)?
+                        .reshape(&[1, 1, count as i64, half])?;
+                    let sin = sin_win
+                        .take(&idx_arr, 0)?
+                        .reshape(&[1, 1, count as i64, half])?;
+                    return Ok((cos, sin));
+                } else if end_chunk == start_chunk + 1 {
+                    let (cos0, sin0) =
+                        cached_1d_cos_sin_chunk(start_chunk, dims, theta, dtype, yarn)?;
+                    let (cos1, sin1) =
+                        cached_1d_cos_sin_chunk(end_chunk, dims, theta, dtype, yarn)?;
+                    let min_off = (min_pos % ROPE_CHUNK_SIZE) as i64;
+                    let max_off = (max_pos % ROPE_CHUNK_SIZE) as i64 + 1;
+                    let cos_win = MxArray::concatenate(
+                        &cos0.slice_axis(0, min_off, ROPE_CHUNK_SIZE as i64)?,
+                        &cos1.slice_axis(0, 0, max_off)?,
+                        0,
+                    )?;
+                    let sin_win = MxArray::concatenate(
+                        &sin0.slice_axis(0, min_off, ROPE_CHUNK_SIZE as i64)?,
+                        &sin1.slice_axis(0, 0, max_off)?,
+                        0,
+                    )?;
+                    let rel_idx: Vec<i32> = positions
+                        .iter()
+                        .map(|&p| (p[0] as usize - min_pos) as i32)
+                        .collect();
+                    let idx_arr = MxArray::from_int32(&rel_idx, &[count as i64])?;
+                    let cos = cos_win
+                        .take(&idx_arr, 0)?
+                        .reshape(&[1, 1, count as i64, half])?;
+                    let sin = sin_win
+                        .take(&idx_arr, 0)?
+                        .reshape(&[1, 1, count as i64, half])?;
+                    return Ok((cos, sin));
+                } else if gpu_rope
+                    && let Some((p0, stride)) = uniform_1d_stride(positions)
+                    && can_gpu_f32_progression(p0, stride, count)
+                {
+                    return gpu_1d_cos_sin_progression(p0, stride, count, dims, theta, dtype, yarn);
+                } else if count <= 32 {
+                    let mut cos_rows = Vec::with_capacity(count);
+                    let mut sin_rows = Vec::with_capacity(count);
+                    for &p in positions {
+                        let pos = p[0] as usize;
+                        let chunk_id = pos / ROPE_CHUNK_SIZE;
+                        let offset = (pos % ROPE_CHUNK_SIZE) as i64;
+                        let (cos_c, sin_c) =
+                            cached_1d_cos_sin_chunk(chunk_id, dims, theta, dtype, yarn)?;
+                        cos_rows.push(cos_c.slice_axis(0, offset, offset + 1)?);
+                        sin_rows.push(sin_c.slice_axis(0, offset, offset + 1)?);
+                    }
+                    let cos = MxArray::concatenate_many(cos_rows.iter().collect(), Some(0))?
+                        .reshape(&[1, 1, count as i64, half])?;
+                    let sin = MxArray::concatenate_many(sin_rows.iter().collect(), Some(0))?
+                        .reshape(&[1, 1, count as i64, half])?;
+                    return Ok((cos, sin));
+                }
+            }
+        } else if gpu_rope
+            && let Some((p0, stride)) = uniform_1d_stride(positions)
+            && can_gpu_f32_progression(p0, stride, count)
+        {
+            return gpu_1d_cos_sin_progression(p0, stride, count, dims, theta, dtype, yarn);
+        }
+    }
+    let axis_map: Vec<usize> = (0..half_usize)
+        .map(|j| {
+            if interleaved {
+                if j % 3 == 1 && j < sections[1] * 3 {
+                    1
+                } else if j % 3 == 2 && j < sections[2] * 3 {
+                    2
+                } else {
+                    0
+                }
+            } else if j < sections[0] {
+                0
+            } else if j < sections[0] + sections[1] {
+                1
+            } else {
+                2
+            }
+        })
+        .collect();
+    let mut angles = Vec::with_capacity(count * half_usize);
+    match yarn {
+        Some(yarn) => {
+            let inv = &yarn.inverse[..half_usize];
+            for p in positions {
+                for (&axis, &inv_j) in axis_map.iter().zip(inv.iter()) {
+                    angles.push((p[axis] as f64 * f64::from(inv_j)) as f32);
+                }
+            }
+        }
+        None => {
+            let denoms: Vec<f64> = (0..half_usize)
+                .map(|j| theta.powf((2 * j) as f64 / dims as f64))
+                .collect();
+            for p in positions {
+                for (&axis, &denom) in axis_map.iter().zip(denoms.iter()) {
+                    angles.push((p[axis] as f64 / denom) as f32);
+                }
             }
         }
     }
-    let angles: Vec<f32> = positions
-        .iter()
-        .flat_map(|&p| rotary_angles(p, dims, theta, sections, interleaved, yarn))
-        .collect();
     let angles = MxArray::from_float32(&angles, &[1, 1, count as i64, half])?;
     cos_sin(&angles, yarn, dtype)
 }

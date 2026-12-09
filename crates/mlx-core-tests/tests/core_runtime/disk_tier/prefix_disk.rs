@@ -549,12 +549,9 @@ fn pool_blocks_begin_aborts_on_stream_sync_failure() {
         num_layers: 1,
         ..mlx_paged_attn::PagedAttentionConfig::default()
     };
-    let Ok(pool) = mlx_paged_attn::LayerKVPool::new_for_validation_only(
-        cfg,
-        4,
-        1,
-        mlx_paged_attn::metal::MetalDtype::Float16,
-    ) else {
+    let Ok(pool) =
+        mlx_paged_attn::LayerKVPool::new(cfg, 4, 4, mlx_paged_attn::metal::MetalDtype::Float16)
+    else {
         return;
     };
     let allocator = Arc::new(std::sync::Mutex::new(mlx_paged_attn::BlockAllocator::new(
@@ -563,26 +560,83 @@ fn pool_blocks_begin_aborts_on_stream_sync_failure() {
     let mut adapter = PagedKVCacheAdapter::new(allocator, Arc::new(pool), 8).expect("adapter");
     let mut blocks = PoolBlocks(&mut adapter);
 
-    for ctx in [
-        "prefix_disk_pool_blocks_begin",
-        "prefix_disk_pool_blocks_begin_post_flush",
-    ] {
-        {
-            let _armed = mlx_core::array::fail_native_call_at(ctx, "synthetic gpu write failure");
-            assert!(
-                !blocks.begin(&[]),
-                "PoolBlocks::begin must return false when {ctx} fails"
-            );
-        }
+    {
+        let _armed = mlx_core::array::fail_native_call_at(
+            "prefix_disk_pool_blocks_begin",
+            "synthetic gpu write failure",
+        );
         assert!(
             !blocks.begin(&[]),
-            "PoolBlocks::begin must stay latched after {ctx} failure until cache reset"
+            "PoolBlocks::begin must return false when prefix_disk_pool_blocks_begin fails"
         );
-        blocks
-            .0
-            .release_request_and_purge_prefix_cache()
-            .expect("purge clears fault latch");
     }
+    assert!(
+        !blocks.begin(&[]),
+        "PoolBlocks::begin must stay latched after prefix_disk_pool_blocks_begin failure until cache reset"
+    );
+    blocks
+        .0
+        .release_request_and_purge_prefix_cache()
+        .expect("purge clears fault latch");
+
+    // Wave 1.3 invariant: with no pending pool writes, the redundant second
+    // post-flush GPU sync is skipped and no fault is latched.
+    assert!(blocks.0.pending_pool_write_arrays_for_eval().is_empty());
+    {
+        let _armed = mlx_core::array::fail_native_call_at(
+            "prefix_disk_pool_blocks_begin_post_flush",
+            "synthetic gpu write failure",
+        );
+        assert!(
+            blocks.begin(&[]),
+            "PoolBlocks::begin must skip post-flush sync when no pending pool writes exist"
+        );
+    }
+    assert!(
+        blocks.begin(&[]),
+        "PoolBlocks::begin must not latch a fault when post-flush sync was skipped"
+    );
+
+    // Stage lazy unevaluated pool writes so `begin()` flushes them and runs the
+    // post-flush GPU stream sync.
+    let k_shape = blocks
+        .0
+        .layer_kv_pool()
+        .key_view_shape()
+        .expect("key view shape");
+    let v_shape = blocks.0.layer_kv_pool().value_view_shape();
+    let k_base = mlx_core::array::MxArray::zeros(&k_shape, Some(mlx_core::array::DType::Float16))
+        .expect("k zeros");
+    let v_base = mlx_core::array::MxArray::zeros(&v_shape, Some(mlx_core::array::DType::Float16))
+        .expect("v zeros");
+    let lazy_k = k_base.add(&k_base).expect("lazy k");
+    let lazy_v = v_base.add(&v_base).expect("lazy v");
+    blocks
+        .0
+        .commit_native_fused_kv_planes(0, lazy_k, lazy_v)
+        .expect("stage lazy pool write");
+    assert!(
+        !blocks.0.pending_pool_write_arrays_for_eval().is_empty(),
+        "staged lazy pool write must be pending before begin()"
+    );
+    {
+        let _armed = mlx_core::array::fail_native_call_at(
+            "prefix_disk_pool_blocks_begin_post_flush",
+            "synthetic gpu write failure",
+        );
+        assert!(
+            !blocks.begin(&[]),
+            "PoolBlocks::begin must return false when prefix_disk_pool_blocks_begin_post_flush fails"
+        );
+    }
+    assert!(
+        !blocks.begin(&[]),
+        "PoolBlocks::begin must stay latched after prefix_disk_pool_blocks_begin_post_flush failure until cache reset"
+    );
+    blocks
+        .0
+        .release_request_and_purge_prefix_cache()
+        .expect("purge clears fault latch");
     assert!(
         blocks.begin(&[]),
         "PoolBlocks::begin must succeed after cache purge/reset"

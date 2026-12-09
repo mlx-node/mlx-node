@@ -848,7 +848,12 @@ impl QianfanOCRInner {
 
         // Eval prefill logits -- caches materialize through dependency graph
         prefill_logits.eval();
-        synchronize_and_clear_cache();
+        if crate::accelerator::cuda_ops_available() {
+            synchronize_and_clear_cache();
+        } else {
+            crate::array::synchronize();
+            crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
+        }
         ensure_qianfan_turn_not_cancelled(cancelled)?;
 
         // Get last logits for first token sampling
@@ -971,9 +976,13 @@ impl QianfanOCRInner {
             token.eval();
             ensure_qianfan_turn_not_cancelled(cancelled)?;
 
-            // Periodic cache clearing to prevent memory accumulation
+            // Periodic cache maintenance to prevent memory accumulation
             if (_step + 1) % 256 == 0 {
-                synchronize_and_clear_cache();
+                if crate::accelerator::cuda_ops_available() {
+                    synchronize_and_clear_cache();
+                } else {
+                    crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Decode);
+                }
             }
         }
 
@@ -1184,7 +1193,12 @@ impl QianfanOCRInner {
             let prefill_logits = prefill_result?;
 
             prefill_logits.eval();
-            synchronize_and_clear_cache();
+            if crate::accelerator::cuda_ops_available() {
+                synchronize_and_clear_cache();
+            } else {
+                crate::array::synchronize();
+                crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
+            }
 
             let seq_len = prefill_logits.shape()?[1];
             let mut last_logits = prefill_logits
@@ -1359,7 +1373,11 @@ impl QianfanOCRInner {
                 token.eval();
 
                 if (step + 1) % 256 == 0 {
-                    synchronize_and_clear_cache();
+                    if crate::accelerator::cuda_ops_available() {
+                        synchronize_and_clear_cache();
+                    } else {
+                        crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Decode);
+                    }
                 }
             }
 
@@ -1682,7 +1700,12 @@ impl QianfanOCRInner {
 
         // Eval prefill logits -- caches materialize through dependency graph
         logits.eval();
-        synchronize_and_clear_cache();
+        if crate::accelerator::cuda_ops_available() {
+            synchronize_and_clear_cache();
+        } else {
+            crate::array::synchronize();
+            crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
+        }
 
         let seq_len = logits.shape()?[1];
         let last_logits = logits
@@ -1718,7 +1741,11 @@ impl QianfanOCRInner {
             token.eval();
 
             if (step + 1) % 256 == 0 {
-                synchronize_and_clear_cache();
+                if crate::accelerator::cuda_ops_available() {
+                    synchronize_and_clear_cache();
+                } else {
+                    crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Decode);
+                }
             }
         }
 

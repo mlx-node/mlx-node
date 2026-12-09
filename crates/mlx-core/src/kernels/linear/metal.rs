@@ -21,7 +21,7 @@ pub(super) fn bf16_matmul_few(
     }
     let k = input.shape_at(ndim - 1)?;
     let rows = if k > 0 { input.size()? as i64 / k } else { 0 };
-    if !(1..=16).contains(&rows)
+    if !(1..=32).contains(&rows)
         || k < 64
         || k % 64 != 0
         || out_features < 1
@@ -52,7 +52,7 @@ pub(super) fn bf16_gemm_few_pair(
     }
     let k = x.shape_at(ndim - 1)?;
     let rows = if k > 0 { x.size()? as i64 / k } else { 0 };
-    if !(1..=16).contains(&rows)
+    if !(1..=32).contains(&rows)
         || k < 64
         || k % 64 != 0
         || w0.shape_at(1)? != k

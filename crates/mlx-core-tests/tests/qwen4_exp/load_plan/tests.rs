@@ -2989,6 +2989,7 @@ fn ssd_kv_refused_when_metallib_lacks_varpage_capability() {
     let pool = PoolPlan {
         max_blocks: 1,
         runway_blocks: 1,
+        initial_blocks: 1,
         bytes_per_block: budget_bytes,
         lane: LanePlan {
             window: ContextBounds {
@@ -3057,6 +3058,7 @@ fn ssd_kv_admission_enforces_full_native_query_tile_hot_slot_floor() {
         PoolPlan {
             max_blocks: 1,
             runway_blocks: 1,
+            initial_blocks: 1,
             bytes_per_block: budget_bytes,
             lane: LanePlan {
                 window: ContextBounds {
@@ -3284,4 +3286,378 @@ fn nvfp4_kv_format_respects_exact_and_strict_precision_plans() {
             }
         });
     });
+}
+
+#[test]
+fn qwen4_lane_ceiling_and_plan_max_lanes_scale_by_memory_tier_and_budget() {
+    use mlx_core::models::qwen4_exp::{
+        HIGH_RAM_LANES_PHYSICAL_BYTES, LANES, MAX_LANES, lane_ceiling_for,
+    };
+
+    assert_eq!(LANES, 4);
+    assert_eq!(MAX_LANES, 8);
+    assert_eq!(HIGH_RAM_LANES_PHYSICAL_BYTES, 96 * GIB);
+
+    // Host-tier ceiling: <= 64 GiB stays at 4; >= 96 GiB Metal unlocks 8; CUDA/CPU stay at 4.
+    assert_eq!(lane_ceiling_for(Some(32 * GIB), true, None), 4);
+    assert_eq!(lane_ceiling_for(Some(64 * GIB), true, None), 4);
+    assert_eq!(lane_ceiling_for(Some(96 * GIB), true, None), 8);
+    assert_eq!(lane_ceiling_for(Some(128 * GIB), true, None), 8);
+    assert_eq!(lane_ceiling_for(Some(192 * GIB), true, None), 8);
+    assert_eq!(lane_ceiling_for(None, true, None), 4);
+    assert_eq!(lane_ceiling_for(Some(128 * GIB), false, None), 4);
+
+    // Explicit `MLX_QWEN4_MAX_LANES` override clamps to 1..=8 on Metal and 1..=4 on CUDA/CPU.
+    assert_eq!(lane_ceiling_for(Some(128 * GIB), true, Some(4)), 4);
+    assert_eq!(lane_ceiling_for(Some(64 * GIB), true, Some(6)), 6);
+    assert_eq!(lane_ceiling_for(Some(128 * GIB), true, Some(16)), 8);
+    assert_eq!(lane_ceiling_for(Some(128 * GIB), false, Some(2)), 2);
+    assert_eq!(lane_ceiling_for(Some(128 * GIB), false, Some(6)), 4);
+    assert_eq!(lane_ceiling_for(Some(128 * GIB), false, Some(8)), 4);
+
+    // Plan-aware headroom check on Qwen4-35B-A3B and Flash-Next with a DFlash2 draft.
+    let c35b = qwen4_35b_ud_q4_k_xl_config();
+    let cfn = int8_config();
+    let draft = DraftPrice {
+        weights: 512 * MIB,
+        ring: 41 * MIB,
+        pass_taps: 320 * MIB,
+        kept_taps: 150 * MIB,
+    };
+
+    // 1. 64 GiB Mac (working_set ~48 GiB, Qwen4-35B ~22 GiB active): ceiling=4 -> stays at 4.
+    let live_64 = LiveMemory {
+        working_set_bytes: 48 * GIB,
+        active_bytes: 22 * GIB,
+        registered_pool_bytes: 0,
+    };
+    let plan_64 = plan_engine(
+        "Qwen4Exp",
+        &c35b,
+        live_64,
+        0,
+        None,
+        false,
+        true,
+        draft,
+        states_reserve(&c35b, false, 65_536),
+    )
+    .expect("64 GiB 35B plan must succeed");
+    assert_eq!(
+        plan_max_lanes(
+            &c35b,
+            &plan_64,
+            draft,
+            false,
+            lane_ceiling_for(Some(64 * GIB), true, None),
+            false,
+        ),
+        4,
+        "64 GiB host must stay at 4 lanes"
+    );
+
+    // 2. 128 GiB Mac (working_set ~96 GiB): both Qwen4-35B (~22 GiB) and
+    //    Flash-Next (~65 GiB) with DFlash2 draft unlock all 8 lanes!
+    let live_128_35b = LiveMemory {
+        working_set_bytes: 96 * GIB,
+        active_bytes: 22 * GIB,
+        registered_pool_bytes: 0,
+    };
+    let plan_128_35b = plan_engine(
+        "Qwen4Exp",
+        &c35b,
+        live_128_35b,
+        0,
+        None,
+        false,
+        true,
+        draft,
+        states_reserve(&c35b, false, 65_536),
+    )
+    .expect("128 GiB 35B plan must succeed");
+    assert_eq!(
+        plan_max_lanes(
+            &c35b,
+            &plan_128_35b,
+            draft,
+            false,
+            lane_ceiling_for(Some(128 * GIB), true, None),
+            false,
+        ),
+        8,
+        "128 GiB Mac with ample headroom must unlock 8 lanes for Qwen4-35B"
+    );
+
+    let live_128_fn = LiveMemory {
+        working_set_bytes: 96 * GIB,
+        active_bytes: 65 * GIB,
+        registered_pool_bytes: 0,
+    };
+    let plan_128_fn = plan_engine(
+        "Qwen4Exp",
+        &cfn,
+        live_128_fn,
+        0,
+        None,
+        false,
+        true,
+        draft,
+        states_reserve(&cfn, false, 65_536),
+    )
+    .expect("128 GiB Flash-Next plan must succeed");
+    assert_eq!(
+        plan_max_lanes(
+            &cfn,
+            &plan_128_fn,
+            draft,
+            false,
+            lane_ceiling_for(Some(128 * GIB), true, None),
+            false,
+        ),
+        8,
+        "128 GiB Mac with ample headroom must unlock 8 lanes for Flash-Next"
+    );
+
+    // 3. 128 GiB Mac with tight explicit `--max-memory 32 GiB` (< 64 GiB) stays safely at 4.
+    let plan_128_tight_cap = plan_engine(
+        "Qwen4Exp",
+        &c35b,
+        live_128_35b,
+        0,
+        Some(32 * GIB),
+        false,
+        true,
+        draft,
+        states_reserve(&c35b, false, 65_536),
+    )
+    .expect("128 GiB 35B plan with 32 GiB max-memory must succeed");
+    assert_eq!(
+        plan_max_lanes(
+            &c35b,
+            &plan_128_tight_cap,
+            draft,
+            false,
+            lane_ceiling_for(Some(128 * GIB), true, None),
+            false,
+        ),
+        4,
+        "tight --max-memory (< 64 GiB) on 128 GiB host must stay safely at 4 lanes"
+    );
+
+    // 4. 128 GiB Mac with `--max-memory 69 GiB` on 65 GiB Flash-Next (tight post-transient
+    //    dynamic headroom) must automatically step down from 8 to 4 lanes!
+    let plan_128_tight_dyn = plan_engine(
+        "Qwen4Exp",
+        &cfn,
+        live_128_fn,
+        0,
+        Some(69 * GIB),
+        false,
+        true,
+        draft,
+        states_reserve(&cfn, false, 65_536),
+    )
+    .expect("128 GiB Flash-Next tight dynamic plan must succeed");
+    assert_eq!(
+        plan_max_lanes(
+            &cfn,
+            &plan_128_tight_dyn,
+            draft,
+            false,
+            lane_ceiling_for(Some(128 * GIB), true, None),
+            false,
+        ),
+        4,
+        "tight post-transient dynamic budget on 128 GiB host must step down to 4 lanes"
+    );
+
+    // 5. Explicit `MLX_QWEN4_MAX_LANES` override (`explicit_override == true`) is preserved.
+    assert_eq!(
+        plan_max_lanes(&c35b, &plan_128_tight_cap, draft, false, 6, true),
+        6,
+        "explicit MLX_QWEN4_MAX_LANES override must be preserved"
+    );
+
+    // 6. Cutoff accounting matches live admission (`paged.rs:2821` + `paged.rs:5890`):
+    //    (a) 1-layer pool growth copy reserve when `needed_kv_blocks < max_blocks`,
+    //    (b) native-MTP draft caches + draft index keys for ALL `lanes`,
+    //    (c) DFlash2 per-lane `verify_wave_scratch_bytes`.
+    let base_pool = plan_128_fn.pool.expect("128 GiB Flash-Next has pool");
+    let kv_tokens = u64::from(base_pool.lane.window.maximum().min(4_096));
+    let kv_blocks_per_lane = kv_tokens.div_ceil(32);
+    let full_layers = full_attention_layers(&cfn).max(1) as u64;
+    let needed_8_blocks = (8 * kv_blocks_per_lane).max(u64::from(base_pool.runway_blocks));
+    assert!(
+        needed_8_blocks < u64::from(base_pool.max_blocks),
+        "test requires a growable pool above 8-lane KV working set"
+    );
+    let total_kv_8 = needed_8_blocks * base_pool.bytes_per_block;
+    let growth_copy_8 = total_kv_8 / full_layers;
+    assert!(growth_copy_8 > 0);
+
+    // 6a. Plain target-only: exact budget without growth copy steps down below 8
+    //     when `needed_8_blocks < max_blocks`, while adding the growth copy OR
+    //     capping `max_blocks == needed_8_blocks` unlocks 8 lanes.
+    let plain_state_8 = 8 * row_state_bytes(&cfn);
+    // Size the synthetic runway so KV + state > 2 * state, isolating the exact
+    // 1-layer growth-copy boundary (`required <= avail`).
+    let growth_runway_blocks =
+        (plain_state_8.div_ceil(base_pool.bytes_per_block) + 64).max(needed_8_blocks) as u32;
+    let growth_kv = u64::from(growth_runway_blocks) * base_pool.bytes_per_block;
+    let growth_copy = growth_kv / full_layers;
+    assert!(growth_copy > 0);
+    let without_growth = growth_kv + plain_state_8;
+    let with_growth = without_growth + growth_copy;
+    assert!(
+        without_growth >= plain_state_8 * 2,
+        "KV + state dominates 2*state so growth-copy boundary is directly exercised"
+    );
+    let mut plan_no_growth = plan_128_fn.clone();
+    plan_no_growth.pool.as_mut().unwrap().runway_blocks = growth_runway_blocks;
+    plan_no_growth.pool.as_mut().unwrap().max_blocks = growth_runway_blocks * 2;
+    plan_no_growth.dynamic_budget_bytes = base_pool.lane.transient_bytes + without_growth;
+    assert!(
+        plan_max_lanes(
+            &cfn,
+            &plan_no_growth,
+            DraftPrice::default(),
+            false,
+            8,
+            false
+        ) < 8,
+        "omitting 1-layer growth copy reserve below max_blocks must step down below 8 lanes"
+    );
+    let mut plan_with_growth = plan_no_growth.clone();
+    plan_with_growth.dynamic_budget_bytes = base_pool.lane.transient_bytes + with_growth;
+    assert_eq!(
+        plan_max_lanes(
+            &cfn,
+            &plan_with_growth,
+            DraftPrice::default(),
+            false,
+            8,
+            false
+        ),
+        8,
+        "exact 1-layer growth copy headroom must unlock 8 lanes"
+    );
+    let mut plan_at_ceiling = plan_no_growth.clone();
+    plan_at_ceiling.pool.as_mut().unwrap().max_blocks = growth_runway_blocks;
+    assert_eq!(
+        plan_max_lanes(
+            &cfn,
+            &plan_at_ceiling,
+            DraftPrice::default(),
+            false,
+            8,
+            false
+        ),
+        8,
+        "at pool max_blocks ceiling (no growth copy needed), exact budget unlocks 8 lanes"
+    );
+
+    // 6b. Native MTP charges draft K/V + draft index keys for ALL 8 lanes (not 7).
+    let mtp_per_lane = row_state_bytes(&cfn)
+        + draft_state_bytes(&cfn, kv_tokens)
+        + kv_tokens * memory::draft_index_bytes_per_token(&cfn);
+    let mtp_state_8 = 8 * mtp_per_lane;
+    let mtp_avail_8 = (mtp_state_8 * 2).max(mtp_state_8 + total_kv_8 + growth_copy_8);
+    let mut plan_mtp_edge = plan_128_fn.clone();
+    plan_mtp_edge.dynamic_budget_bytes = base_pool.lane.transient_bytes + mtp_avail_8;
+    assert_eq!(
+        plan_max_lanes(&cfn, &plan_mtp_edge, DraftPrice::default(), true, 8, false),
+        8,
+        "native MTP must admit 8 lanes at the exact all-lanes cutoff"
+    );
+    plan_mtp_edge.dynamic_budget_bytes -= 2;
+    assert!(
+        plan_max_lanes(&cfn, &plan_mtp_edge, DraftPrice::default(), true, 8, false) < 8,
+        "dropping below native-MTP all-lanes cutoff must step down below 8 lanes"
+    );
+
+    // 6c. DFlash2 charges per-lane `verify_wave_scratch_bytes` for all 8 lanes.
+    let dflash_verify_scratch = memory::verify_wave_scratch_bytes(
+        &cfn,
+        mlx_core::models::qwen4_exp::decoder::DRAFT_VERIFY_ROWS,
+    );
+    let dflash_state_8 = draft.lane()
+        + 8 * (row_state_bytes(&cfn) + dflash_verify_scratch)
+        + 7 * (draft.ring + draft.kept_taps);
+    let dflash_avail_8 = (dflash_state_8 * 2).max(dflash_state_8 + total_kv_8 + growth_copy_8);
+    let mut plan_dflash_edge = plan_128_fn.clone();
+    plan_dflash_edge.dynamic_budget_bytes = base_pool.lane.transient_bytes + dflash_avail_8;
+    assert_eq!(
+        plan_max_lanes(&cfn, &plan_dflash_edge, draft, false, 8, false),
+        8,
+        "DFlash2 must admit 8 lanes at the exact per-lane verify-scratch cutoff"
+    );
+    plan_dflash_edge.dynamic_budget_bytes -= 2;
+    assert!(
+        plan_max_lanes(&cfn, &plan_dflash_edge, draft, false, 8, false) < 8,
+        "dropping below DFlash2 per-lane verify-scratch cutoff must step down below 8 lanes"
+    );
+}
+
+#[test]
+fn fit_initial_pool_plan_falls_back_to_runway_blocks_when_upfront_exceeds_resident_budget() {
+    use mlx_core::models::qwen4_exp::load_plan::{
+        check_initial_pool_resident_budget, fit_initial_pool_plan,
+        projected_initial_pool_resident_bytes,
+    };
+
+    let cfn = int8_config();
+    let draft = DraftPrice {
+        weights: 512 * MIB,
+        ring: 41 * MIB,
+        pass_taps: 320 * MIB,
+        kept_taps: 150 * MIB,
+    };
+    let live_128_fn = LiveMemory {
+        working_set_bytes: 96 * GIB,
+        active_bytes: 65 * GIB,
+        registered_pool_bytes: 0,
+    };
+    let mut plan = plan_engine(
+        "Qwen4Exp",
+        &cfn,
+        live_128_fn,
+        0,
+        None,
+        false,
+        true,
+        draft,
+        states_reserve(&cfn, false, 65_536),
+    )
+    .expect("128 GiB Flash-Next plan must succeed");
+    let pool = plan.pool.expect("plan has pool");
+    assert!(
+        pool.initial_blocks > pool.runway_blocks,
+        "large host must scale upfront initial_blocks ({}) above runway_blocks ({})",
+        pool.initial_blocks,
+        pool.runway_blocks
+    );
+
+    // Abundant dynamic budget keeps the scaled upfront `initial_blocks`.
+    let kept = fit_initial_pool_plan("Qwen4Exp", &cfn, &plan).expect("pool");
+    assert_eq!(kept.initial_blocks, pool.initial_blocks);
+
+    // Tighten dynamic budget so `runway_blocks` fits, while scaled `initial_blocks`
+    // exceeds `check_initial_pool_resident_budget`: `fit_initial_pool_plan` must
+    // step cleanly back to `runway_blocks`.
+    let runway_projected =
+        projected_initial_pool_resident_bytes(&cfn, pool.runway_blocks, pool.max_blocks);
+    let initial_projected =
+        projected_initial_pool_resident_bytes(&cfn, pool.initial_blocks, pool.max_blocks);
+    assert!(initial_projected > runway_projected);
+    let budgeted_runway = u64::from(pool.runway_blocks) * pool.bytes_per_block;
+    let runway_extra = runway_projected.saturating_sub(budgeted_runway);
+    plan.dynamic_budget_bytes = pool.lane.minimum_bytes + runway_extra;
+    assert!(check_initial_pool_resident_budget("Qwen4Exp", &cfn, &plan, runway_projected).is_ok());
+    assert!(
+        check_initial_pool_resident_budget("Qwen4Exp", &cfn, &plan, initial_projected).is_err()
+    );
+    let stepped = fit_initial_pool_plan("Qwen4Exp", &cfn, &plan).expect("pool");
+    assert_eq!(stepped.initial_blocks, pool.runway_blocks);
+    assert_eq!(stepped.runway_blocks, pool.runway_blocks);
+    assert_eq!(stepped.max_blocks, pool.max_blocks);
 }

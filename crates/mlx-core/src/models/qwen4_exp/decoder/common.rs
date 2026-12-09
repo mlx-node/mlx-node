@@ -1064,7 +1064,7 @@ impl Decoder {
                     ),
                 )?
             } else if metal_fast
-                && (1..=16).contains(&rows)
+                && (1..=32).contains(&rows)
                 && let Some(pair) = self.weights.linear_pair_f32_few(x, &a_key, &b_key)?
             {
                 pair

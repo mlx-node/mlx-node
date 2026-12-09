@@ -14,7 +14,7 @@ import {
 } from 'react';
 
 import { getJson, mutate } from '../lib/api';
-import { fill } from '../lib/chat-strings';
+import { CHAT, fill } from '../lib/chat-strings';
 import { formatClock } from '../lib/format';
 import { startGmailSignIn } from '../lib/gmail-connect';
 import type { GmailResult, GmailSearchItem } from '../lib/gmail-result-text';
@@ -47,6 +47,7 @@ import { ButtonLink } from './arc-x/button-link/button-link';
 import { CodePanel } from './arc-x/code-panel/code-panel';
 import { CompactField } from './arc-x/compact-field/compact-field';
 import { InteractionCard } from './arc-x/interaction-card/interaction-card';
+import { KeyValue, type KeyValueItem } from './arc-x/key-value/key-value';
 import { MorphLoader } from './arc-x/morph-loader/morph-loader';
 import { ToolCall, type ToolStatus } from './arc-x/tool-call/tool-call';
 import { Badge } from './arc/badge/badge';
@@ -54,17 +55,13 @@ import { Button } from './arc/button/button';
 import { Select } from './arc/select/select';
 import styles from './gmail-thread.module.css';
 import { SendCountdown } from './send-countdown';
-import { toolStatus } from './transcript';
+import { BlockedText, durationOf, toolStatus } from './tool-rows';
 
 type ToolEntry = Extract<TranscriptEntry, { kind: 'tool' }>;
 
 function countText(n: number, many: string, one: string, none?: string): string {
   if (n === 0 && none !== undefined) return none;
   return n === 1 ? one : fill(many, { n });
-}
-
-function durationOf(entry: ToolEntry): number | null {
-  return entry.endTs !== undefined && entry.ts > 0 ? entry.endTs - entry.ts : null;
 }
 
 function MailList({ items }: { items: readonly GmailSearchItem[] }): ReactElement {
@@ -145,7 +142,25 @@ function ErrorBody({ code }: { code: Extract<GmailResult, { kind: 'error' }>['co
   );
 }
 
-/** A Gmail search or read as an activity row, like a web search: "Searched Gmail · words · 9 emails". */
+function DraftBody({ draft, from }: { draft: GmailDraftFields; from: string | null }): ReactElement {
+  const items: KeyValueItem[] = [];
+  if (from !== null) items.push({ key: 'from', label: GMAIL.from, value: from });
+  items.push({ key: 'to', label: GMAIL.to, value: draft.to });
+  if (draft.cc.trim() !== '') items.push({ key: 'cc', label: GMAIL.cc, value: draft.cc });
+  items.push({
+    key: 'subject',
+    label: GMAIL.subject,
+    value: draft.subject === '' ? GMAIL.noSubject : draft.subject,
+  });
+  return (
+    <div className="grid gap-2">
+      <KeyValue layout="rows" items={items} />
+      {draft.body !== '' ? <CodePanel code={draft.body} label={GMAIL.body} maxLines={8} wrap /> : null}
+    </div>
+  );
+}
+
+/** A Gmail search, read or draft as an activity row, like a web search: "Searched Gmail · words · 9 emails". */
 export function GmailActivityRow(props: {
   entry: ToolEntry;
   call: GmailCall;
@@ -159,7 +174,11 @@ export function GmailActivityRow(props: {
       ? { running: GMAIL.searching, done: GMAIL.searched, failed: GMAIL.searchFailed }
       : call.kind === 'read'
         ? { running: GMAIL.reading, done: GMAIL.read, failed: GMAIL.readFailed }
-        : { running: GMAIL.drafting, done: GMAIL.drafting, failed: GMAIL.draftFailed };
+        : {
+            running: GMAIL.drafting,
+            done: call.draft.threadId !== null ? GMAIL.draftReply : GMAIL.draftNew,
+            failed: GMAIL.draftFailed,
+          };
   const icon =
     call.kind === 'search' ? (
       <Search size={14} strokeWidth={1.75} />
@@ -168,24 +187,46 @@ export function GmailActivityRow(props: {
     ) : (
       <PenLine size={14} strokeWidth={1.75} />
     );
-  let title = call.kind === 'search' ? call.query : call.kind === 'read' ? GMAIL.threadFallback : call.draft.subject;
+  let title =
+    call.kind === 'search'
+      ? call.query
+      : call.kind === 'read'
+        ? GMAIL.threadFallback
+        : call.draft.subject === ''
+          ? GMAIL.noSubject
+          : call.draft.subject;
   let status: ToolStatus = mapped.status;
+  let statusText: string | undefined;
   let name: string = words.done;
   let detail: string | undefined;
   let body: ReactNode = undefined;
   if (result?.kind === 'thread' && result.subject !== '') title = result.subject;
   if (mapped.status === 'running' || mapped.status === 'pending') {
-    name = words.running;
+    if (props.live) {
+      name = words.running;
+    } else {
+      status = 'other';
+      statusText = 'not finished';
+    }
+  } else if (entry.blocked !== undefined) {
+    status = 'failed';
+    name = CHAT.hook.blockedWord;
+    detail = CHAT.hook.blockedBy;
+    body = <BlockedText text={entry.blocked} />;
   } else if (result?.kind === 'error') {
     status = 'failed';
     name = words.failed;
     detail = GMAIL.errors[result.code];
     body = <ErrorBody code={result.code} />;
-  } else if (mapped.status === 'failed' || mapped.status === 'other' || result === null) {
+  } else if (mapped.status === 'failed' || mapped.status === 'other' || (result === null && entry.truncated !== true)) {
     status = 'failed';
     name = words.failed;
     detail = GMAIL.callFailed;
-    if (entry.output !== undefined) body = <CodePanel code={entry.output} label={name} maxLines={8} wrap />;
+    if (entry.output !== undefined && entry.output !== '')
+      body = <CodePanel code={entry.output} label={name} maxLines={8} wrap />;
+  } else if (result === null) {
+    if (entry.output !== undefined && entry.output !== '')
+      body = <CodePanel code={entry.output} label={name} maxLines={8} wrap />;
   } else if (result.kind === 'search') {
     detail = countText(result.results.length, GMAIL.emails, GMAIL.oneEmail, GMAIL.noEmails);
     if (result.results.length > 0 || result.unsearched.length > 0) body = <SearchBody result={result} />;
@@ -195,6 +236,9 @@ export function GmailActivityRow(props: {
         ? fill(GMAIL.messagesShown, { shown: result.messages.length, n: result.total })
         : countText(result.total, GMAIL.messages, GMAIL.oneMessage);
     body = <ThreadBody result={result} />;
+  } else if (result.kind === 'draft' && call.kind === 'draft') {
+    detail = call.draft.to.trim() !== '' ? call.draft.to : undefined;
+    body = <DraftBody draft={call.draft} from={result.from} />;
   }
   return (
     <ToolCall
@@ -203,10 +247,12 @@ export function GmailActivityRow(props: {
       icon={icon}
       title={title}
       status={status}
+      statusText={statusText}
       detail={detail}
       durationMs={status === 'running' || status === 'pending' ? null : durationOf(entry)}
       ts={entry.ts}
       body={body}
+      truncated={entry.truncated}
       defaultOpen={false}
       live={props.live && status === 'running'}
     />

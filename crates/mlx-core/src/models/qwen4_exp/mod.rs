@@ -24,8 +24,64 @@ pub mod ssd_kv;
 pub mod weights;
 
 pub const MAX_PREFILL_CHUNK: usize = 1024;
-/// Sequences the continuous-batching scheduler runs at once.
+/// Default sequences the continuous-batching scheduler runs at once on
+/// `<= 64 GiB` hosts, non-Metal backends, and bounded test fixtures.
 pub const LANES: usize = 4;
+
+/// Maximum concurrent sequences supported across Qwen4 Metal kernels,
+/// `DraftSlot`, and `WaveCostModel` (unlocked on `>= 96 GiB` Metal hosts
+/// when memory headroom supports it, or via `MLX_QWEN4_MAX_LANES`).
+pub const MAX_LANES: usize = 8;
+
+/// Host physical RAM threshold (`96 GiB`) from which Metal Qwen4 loads unlock
+/// up to [`MAX_LANES`] (`8`) concurrent scheduler lanes when the memory plan
+/// headroom comfortably supports them.
+pub const HIGH_RAM_LANES_PHYSICAL_BYTES: u64 = 96 << 30;
+
+/// Optional explicit override for Qwen4's concurrent lane ceiling via
+/// `MLX_QWEN4_MAX_LANES` (positive integer, clamped to `1..=MAX_LANES`).
+pub(crate) fn env_max_lanes() -> Option<usize> {
+    std::env::var("MLX_QWEN4_MAX_LANES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .map(|v| v.clamp(1, MAX_LANES))
+}
+
+/// Pure host-tier ceiling for Qwen4 concurrent lanes:
+/// - Explicit `env_override` (`MLX_QWEN4_MAX_LANES`) clamps to `1..=MAX_LANES`
+///   on Metal (`metal_only == true`), or `1..=LANES` (`4`) on non-Metal
+///   backends (CUDA/CPU) where multi-lane `VerifyTree` and CUDA GDN cap at
+///   [`LANES`].
+/// - On Metal (`metal_only == true`) with `>= 96 GiB` physical RAM: [`MAX_LANES`] (`8`).
+/// - Otherwise (`<= 64 GiB` hosts, unreadable RAM, CUDA, CPU): [`LANES`] (`4`).
+pub fn lane_ceiling_for(
+    physical_bytes: Option<u64>,
+    metal_only: bool,
+    env_override: Option<usize>,
+) -> usize {
+    let backend_cap = if metal_only { MAX_LANES } else { LANES };
+    if let Some(explicit) = env_override.filter(|&v| v > 0) {
+        return explicit.clamp(1, backend_cap);
+    }
+    if metal_only && physical_bytes.is_some_and(|bytes| bytes >= HIGH_RAM_LANES_PHYSICAL_BYTES) {
+        MAX_LANES
+    } else {
+        LANES
+    }
+}
+
+/// Host lane ceiling for the current machine and backend before per-load
+/// memory-budget clamping (`load_plan::plan_max_lanes`).
+pub fn host_lane_ceiling() -> usize {
+    let metal_only =
+        crate::accelerator::host_has_metal() && !crate::accelerator::cuda_ops_available();
+    lane_ceiling_for(
+        crate::utils::host::physical_memory(),
+        metal_only,
+        env_max_lanes(),
+    )
+}
 
 /// Preferred prefill chunk size for checkpoint `c`: honours
 /// `MLX_QWEN4_PREFILL_CHUNK` (`256..=4096`, multiple of 32) and defaults to
@@ -443,6 +499,8 @@ pub struct Inner {
     /// 1:1 (migrating explicit-output-crossing turns at prime before prefill
     /// mutates a warm prefix) without forcing omitted-budget turns onto SSD KV.
     pub turn_explicit_max_new_tokens: Option<usize>,
+    /// Resolved concurrent scheduler lane capacity for this load (`1..=MAX_LANES`).
+    pub max_lanes: usize,
 }
 
 impl Drop for Inner {
@@ -661,14 +719,14 @@ impl DecodeStep for Step<'_> {
     }
     fn maintain_cache(&mut self, step: i32) {
         if (step + 1) % 256 == 0 {
-            let should_clear = if crate::accelerator::cuda_ops_available() {
-                crate::array::get_cache_memory()
+            if crate::accelerator::cuda_ops_available() {
+                if crate::array::get_cache_memory()
                     > crate::accelerator::cuda_cache_clear_threshold_bytes()
+                {
+                    crate::array::clear_cache();
+                }
             } else {
-                true
-            };
-            if should_clear {
-                crate::array::clear_cache();
+                crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Decode);
             }
         }
     }
@@ -729,18 +787,17 @@ impl PagedStepModel for Step<'_> {
     }
 
     fn maintain_cache(&mut self, step: i32) {
-        // The bare paged impl inherited the FLAT every-256-step
-        // `clear_cache` default — preserve that cadence on Metal, and use the
-        // CUDA threshold gate on CUDA to avoid unnecessary cache churn.
+        // Every-256-step cache maintenance: soft-trim LRU buffers on Metal
+        // (preserving warm working set), threshold-gated clear on CUDA.
         if (step + 1) % 256 == 0 {
-            let should_clear = if crate::accelerator::cuda_ops_available() {
-                crate::array::get_cache_memory()
+            if crate::accelerator::cuda_ops_available() {
+                if crate::array::get_cache_memory()
                     > crate::accelerator::cuda_cache_clear_threshold_bytes()
+                {
+                    crate::array::clear_cache();
+                }
             } else {
-                true
-            };
-            if should_clear {
-                crate::array::clear_cache();
+                crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Decode);
             }
         }
         if !cfg!(any(test, feature = "test-hooks"))
@@ -1542,6 +1599,8 @@ pub struct Qwen4ExpModel {
     pub state_tier: crate::disk_tier::TierHandle,
     #[napi(skip)]
     pub live_pool: Arc<crate::engine::hybrid_scheduler::LivePoolSnapshot>,
+    #[napi(skip)]
+    pub max_lanes: usize,
 }
 #[napi]
 impl Qwen4ExpModel {
@@ -1740,6 +1799,7 @@ impl Qwen4ExpModel {
                         context_limits,
                         effective_has_mtp,
                         ssd_kv_plan,
+                        planned_lanes,
                     ),
                     draft,
                 ) = load_target_with_auto_draft_fallback(
@@ -2054,7 +2114,7 @@ impl Qwen4ExpModel {
                                 )?;
                                 Ok((plan, ssd_kv_plan))
                             };
-                            let (plan, ssd_kv_plan) = match resolve_plan(&mut decoder.weights) {
+                            let (mut plan, ssd_kv_plan) = match resolve_plan(&mut decoder.weights) {
                                 Ok(ok) => ok,
                                 Err(first_err) => {
                                     if decoder.weights.unpin_safe_embed_tokens() {
@@ -2064,23 +2124,58 @@ impl Qwen4ExpModel {
                                     }
                                 }
                             };
-                            let pool_plan = plan.pool.ok_or_else(|| {
-                                Error::from_reason(format!(
-                                    "{LABEL} memory plan: the load planned no pool"
-                                ))
-                            })?;
+                            let pool_plan = load_plan::fit_initial_pool_plan(LABEL, &config, &plan)
+                                .ok_or_else(|| {
+                                    Error::from_reason(format!(
+                                        "{LABEL} memory plan: the load planned no pool"
+                                    ))
+                                })?;
                             if use_paged {
-                                let adapter =
-                                    paged::create(&config, &pool_plan, plan.ceiling_bytes())?;
-                                let pool_bytes =
-                                    adapter.pool_allocated_bytes().map_err(Error::from_reason)?;
-                                let pool_resident_bytes = adapter.pool_resident_bytes();
-                                load_plan::check_initial_pool_resident_budget(
-                                    LABEL,
-                                    &config,
-                                    &plan,
-                                    pool_resident_bytes,
-                                )?;
+                                let create_checked =
+                                    |candidate: &crate::engine::memory_plan::PoolPlan| -> Result<(
+                                        crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter,
+                                        u64,
+                                        u64,
+                                    )> {
+                                        let adapter = paged::create(
+                                            &config,
+                                            candidate,
+                                            plan.ceiling_bytes(),
+                                        )?;
+                                        let pool_bytes = adapter
+                                            .pool_allocated_bytes()
+                                            .map_err(Error::from_reason)?;
+                                        let pool_resident_bytes = adapter.pool_resident_bytes();
+                                        load_plan::check_initial_pool_resident_budget(
+                                            LABEL,
+                                            &config,
+                                            &plan,
+                                            pool_resident_bytes,
+                                        )?;
+                                        Ok((adapter, pool_bytes, pool_resident_bytes))
+                                    };
+                                let (used_pool_plan, (adapter, pool_bytes, pool_resident_bytes)) =
+                                    match create_checked(&pool_plan) {
+                                        Ok(ready) => (pool_plan, ready),
+                                        Err(first_err)
+                                            if pool_plan.initial_blocks
+                                                > pool_plan.runway_blocks =>
+                                        {
+                                            tracing::warn!(
+                                                "{LABEL} pool: upfront initial_blocks={} exceeded budget or allocation ({first_err}); retrying at runway_blocks={}",
+                                                pool_plan.initial_blocks,
+                                                pool_plan.runway_blocks
+                                            );
+                                            let fallback_plan =
+                                                crate::engine::memory_plan::PoolPlan {
+                                                    initial_blocks: pool_plan.runway_blocks,
+                                                    ..pool_plan
+                                                };
+                                            (fallback_plan, create_checked(&fallback_plan)?)
+                                        }
+                                        Err(first_err) => return Err(first_err),
+                                    };
+                                plan.pool = Some(used_pool_plan);
                                 tracing::info!(
                                     "{LABEL} pool: kv_format={}, {} B blocks",
                                     config.kv_format.as_str(),
@@ -2149,6 +2244,26 @@ impl Qwen4ExpModel {
                         // pool planning, creation, and audit settle so transient
                         // direct-fill staging buffers do not inflate `live_memory()`.
                         decoder.weights.start_direct_fill()?;
+                        let lane_env = env_max_lanes();
+                        let lane_ceiling = lane_ceiling_for(
+                            crate::utils::host::physical_memory(),
+                            crate::accelerator::host_has_metal()
+                                && !crate::accelerator::cuda_ops_available(),
+                            lane_env,
+                        );
+                        let planned_lanes = load_plan::plan_max_lanes(
+                            &config,
+                            &memory_plan,
+                            draft_price,
+                            effective_has_mtp,
+                            lane_ceiling,
+                            lane_env.is_some(),
+                        );
+                        tracing::info!(
+                            "{LABEL} scheduler: max_lanes={} (host_ceiling={})",
+                            planned_lanes,
+                            lane_ceiling
+                        );
                         Ok(TargetLoadOutcome::Ready((
                             decoder,
                             pool_guard,
@@ -2157,6 +2272,7 @@ impl Qwen4ExpModel {
                             context_limits,
                             effective_has_mtp,
                             ssd_kv_plan,
+                            planned_lanes,
                         )))
                     },
                     |dropped| {
@@ -2207,6 +2323,7 @@ impl Qwen4ExpModel {
                     preserve_warm_paged_on_abort: false,
                     preserve_warm_ssd_on_abort: None,
                     turn_explicit_max_new_tokens: None,
+                    max_lanes: planned_lanes,
                 };
                 let has_draft = draft.is_some();
                 inner.set_draft(draft)?;
@@ -2257,6 +2374,7 @@ impl Qwen4ExpModel {
                         prefix_closer,
                         state_tier,
                         live_pool,
+                        planned_lanes,
                     ),
                 ))
             },
@@ -2278,6 +2396,7 @@ impl Qwen4ExpModel {
             prefix_closer,
             state_tier,
             live_pool,
+            max_lanes,
         ) = match ready.await {
             Ok(Ok(init)) => init,
             Ok(Err(error)) => {
@@ -2331,6 +2450,7 @@ impl Qwen4ExpModel {
             prefix_closer,
             state_tier,
             live_pool,
+            max_lanes,
         })
     }
     /// Closes the stored states' SSD cache at a clean stop: on a persistent
@@ -2523,7 +2643,7 @@ impl Qwen4ExpModel {
     #[napi]
     pub fn max_concurrent_sequences(&self) -> u32 {
         if self.has_paged_cache {
-            scheduler_capacity()
+            scheduler_capacity_for(self.max_lanes)
         } else {
             1
         }
@@ -2557,10 +2677,16 @@ impl Qwen4ExpModel {
     }
 }
 
-pub fn scheduler_capacity() -> u32 {
+pub fn scheduler_capacity_for(physical_capacity: usize) -> u32 {
     if crate::engine::hybrid_scheduler::HybridSchedulerState::<Inner>::force_serial() {
         1
     } else {
-        crate::engine::hybrid_scheduler::scheduler_max_num_seqs_for(4) as u32
+        crate::engine::hybrid_scheduler::scheduler_max_num_seqs_for(
+            physical_capacity.clamp(1, MAX_LANES),
+        ) as u32
     }
+}
+
+pub fn scheduler_capacity() -> u32 {
+    scheduler_capacity_for(host_lane_ceiling())
 }

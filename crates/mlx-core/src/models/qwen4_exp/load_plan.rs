@@ -1064,6 +1064,30 @@ pub fn validate_initial_pool_vmm_budget(label: &str, c: &Config, plan: &MemoryPl
     check_initial_pool_resident_budget(label, c, plan, projected)
 }
 
+/// Resolve the upfront [`crate::engine::memory_plan::PoolPlan`] to allocate for
+/// `plan`: keeps scaled `initial_blocks` when its projected resident footprint
+/// fits [`check_initial_pool_resident_budget`], otherwise steps back cleanly to
+/// `runway_blocks` (which [`validate_initial_pool_vmm_budget`] already cleared).
+pub fn fit_initial_pool_plan(
+    label: &str,
+    c: &Config,
+    plan: &MemoryPlan,
+) -> Option<crate::engine::memory_plan::PoolPlan> {
+    let pool = plan.pool?;
+    if pool.initial_blocks <= pool.runway_blocks {
+        return Some(pool);
+    }
+    let projected = projected_initial_pool_resident_bytes(c, pool.initial_blocks, pool.max_blocks);
+    if check_initial_pool_resident_budget(label, c, plan, projected).is_ok() {
+        Some(pool)
+    } else {
+        Some(crate::engine::memory_plan::PoolPlan {
+            initial_blocks: pool.runway_blocks,
+            ..pool
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn plan_engine_with_margin(
     label: &str,
@@ -1108,6 +1132,111 @@ pub fn plan_engine_with_margin(
     }
     validate_initial_pool_vmm_budget(label, c, &plan)?;
     Ok(plan)
+}
+
+/// Minimum explicit `--max-memory` cap (`64 GiB`) required for automatic
+/// unlocking above [`super::LANES`] (`4`) concurrent lanes on `>= 96 GiB`
+/// Metal hosts. Tighter explicit budgets stay at [`super::LANES`] unless
+/// `MLX_QWEN4_MAX_LANES` is explicitly set.
+pub const AUTO_HIGH_LANES_MIN_MAX_MEMORY_BYTES: u64 = 64 << 30;
+
+/// Resolve a Qwen4 load's concurrent scheduler lane capacity (`1..=MAX_LANES`)
+/// from the host/env ceiling and settled [`MemoryPlan`].
+///
+/// - `<= 64 GiB` hosts, non-Metal backends (`ceiling <= LANES`), and explicit
+///   `MLX_QWEN4_MAX_LANES` overrides return `ceiling` directly.
+/// - On `>= 96 GiB` Metal hosts (when `MLX_QWEN4_MAX_LANES` is unset):
+///   - Tight explicit `--max-memory` budgets below `64 GiB` stay safely at
+///     [`super::LANES`] (`4`).
+///   - Otherwise steps down from `ceiling` (`8`) toward [`super::LANES`] (`4`)
+///     until `lanes` concurrent recurrent states, speculative state (DFlash2
+///     lane + extra rings/taps + per-lane verify scratch, or native-MTP draft
+///     caches + draft index keys for all `lanes`), and per-lane KV working room
+///     (up to 4,096 tokens/lane, floored at `pool.runway_blocks`, plus the
+///     one-layer pool growth copy reserve when below `pool.max_blocks`) fit
+///     comfortably within post-transient `dynamic_budget_bytes` while keeping
+///     at least half of post-transient dynamic memory free for KV cache and
+///     prefix states.
+pub fn plan_max_lanes(
+    c: &Config,
+    plan: &MemoryPlan,
+    draft: DraftPrice,
+    has_mtp: bool,
+    ceiling: usize,
+    explicit_override: bool,
+) -> usize {
+    let ceiling = ceiling.clamp(1, super::MAX_LANES);
+    if ceiling <= super::LANES || explicit_override {
+        return ceiling;
+    }
+    if plan
+        .footprint
+        .max_memory_bytes
+        .is_some_and(|cap| cap < AUTO_HIGH_LANES_MIN_MAX_MEMORY_BYTES)
+    {
+        return super::LANES;
+    }
+    let Some(pool) = plan.pool else {
+        return super::LANES;
+    };
+    let avail = plan
+        .dynamic_budget_bytes
+        .saturating_sub(pool.lane.transient_bytes);
+    let kv_tokens_per_lane = u64::from(pool.lane.window.maximum().min(4_096));
+    let kv_blocks_per_lane = kv_tokens_per_lane.div_ceil(32);
+    let full_layers = full_attention_layers(c).max(1) as u64;
+
+    let has_draft = draft != DraftPrice::default();
+    let per_lane_spec = if has_draft {
+        // Matches `paged.rs::scheduled_state_candidate_bytes` on Metal:
+        // every concurrent DFlash2 turn charges per-lane verify wave scratch.
+        super::memory::verify_wave_scratch_bytes(c, super::decoder::DRAFT_VERIFY_ROWS)
+    } else if has_mtp {
+        // Matches `paged.rs::scheduled_state_candidate_bytes` for native MTP:
+        // all `lanes` concurrent turns hold draft K/V + pooled draft index keys.
+        draft_state_bytes(c, kv_tokens_per_lane).saturating_add(
+            kv_tokens_per_lane.saturating_mul(super::memory::draft_index_bytes_per_token(c)),
+        )
+    } else {
+        0
+    };
+    let reserved_draft = if has_draft { draft.lane() } else { 0 };
+    let extra_draft = if has_draft {
+        draft.ring.saturating_add(draft.kept_taps)
+    } else {
+        0
+    };
+    let per_lane_state = row_state_bytes(c).saturating_add(per_lane_spec);
+
+    for lanes in (super::LANES + 1..=ceiling).rev() {
+        let lanes_u64 = lanes as u64;
+        let extra = (lanes - 1) as u64;
+        let total_state = reserved_draft
+            .saturating_add(lanes_u64.saturating_mul(per_lane_state))
+            .saturating_add(extra.saturating_mul(extra_draft));
+        let needed_kv_blocks = lanes_u64
+            .saturating_mul(kv_blocks_per_lane)
+            .max(u64::from(pool.runway_blocks));
+        let total_kv = needed_kv_blocks.saturating_mul(pool.bytes_per_block);
+        // Matches `paged.rs::build_pool_charge` + `PoolCharge::bytes()`:
+        // whenever the pool sits below `max_blocks`, live admission charges a
+        // one-layer growth copy reserve (`total_kv / full_layers`).
+        let growth_copy = if needed_kv_blocks < u64::from(pool.max_blocks) {
+            total_kv / full_layers
+        } else {
+            0
+        };
+        let required = total_state
+            .saturating_add(total_kv)
+            .saturating_add(growth_copy);
+        if needed_kv_blocks <= u64::from(pool.max_blocks)
+            && total_state <= avail / 2
+            && required <= avail
+        {
+            return lanes;
+        }
+    }
+    super::LANES
 }
 
 /// Splash plans the stores again with their loaded sizes (`storesPlan`): an

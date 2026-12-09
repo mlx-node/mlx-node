@@ -614,7 +614,12 @@ impl K2Inner {
                 // Materialize the residual stream so MLX releases every
                 // upstream node before the next chunk's graph builds.
                 hidden.eval();
-                crate::array::memory::synchronize_and_clear_cache();
+                if crate::accelerator::cuda_ops_available() {
+                    crate::array::memory::synchronize_and_clear_cache();
+                } else {
+                    crate::array::synchronize();
+                    crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
+                }
             }
         }
         let hidden_states = last_hidden

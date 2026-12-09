@@ -1,8 +1,8 @@
 //! Concurrency-aware per-`L` MoE verification cost model and joint ragged row
-//! selection for scheduled multi-lane DFlash2 waves (`L in 1..=4`).
+//! selection for scheduled multi-lane DFlash2 waves (`L in 1..=8`).
 //!
 //! At `L = 1` the standalone verify timings (`VERIFY_COST`) match single-lane
-//! execution; at `L = 2..=4` the 512-expert top-10 MoE weight read grows with
+//! execution; at `L = 2..=8` the 512-expert top-10 MoE weight read grows with
 //! the coupon-collector unique-expert count `E_unique(T) = 512 * (1 - (502/512)^T)`,
 //! making wasteful speculative rows on uncertain lanes sharply more expensive
 //! for peer lanes. `WaveCostModel` seeds a cold-start analytical prior anchored
@@ -15,7 +15,7 @@ use std::time::Instant;
 use super::{CONFIDENCE_WEIGHT, DRAFT_VERIFY_ROWS, MINIMUM_SPEEDUP, PROPOSE_COST, VERIFY_COST};
 use crate::engine::verification_budget::choose_verification_lengths;
 
-pub const MAX_LANES: usize = super::super::super::LANES;
+pub const MAX_LANES: usize = super::super::super::MAX_LANES;
 pub const MAX_ROWS_PER_LANE: usize = DRAFT_VERIFY_ROWS;
 pub const MAX_WAVE_ROWS: usize = super::super::VERIFY_LANE_MAX_TOTAL_ROWS;
 
@@ -100,9 +100,38 @@ pub const NUM_TREE_CTX_BUCKETS: usize = 4;
 pub const TREE_CTX_DENSE_MAX: usize = 2048;
 pub const TREE_CTX_SPARSE_MID_MAX: usize = 16_384;
 pub const TREE_CTX_SPARSE_LONG_MAX: usize = 65_536;
+/// Number of context-length regimes for multi-lane (and solo) wave verify-cost
+/// tables (`WaveCtxBucket`), splitting `> 64K` into `64K..96K`, `96K..128K`, and
+/// `> 128K` so KV-length latency climbs across 70K -> 120K+ never cross-contaminate
+/// wide-width EMAs and lock waves into depth 7.
+pub const NUM_WAVE_CTX_BUCKETS: usize = 6;
+pub const WAVE_CTX_96K_MAX: usize = 98_304;
+pub const WAVE_CTX_128K_MAX: usize = 131_072;
 /// Relative latency shift threshold (`35%`) that resets stale lane-1 bucket EMAs
 /// when context length or thermal state shifts abruptly within a bucket.
 const TREE_BUCKET_SHIFT_RESET_FRAC: f64 = 0.35;
+/// Relative latency shift threshold (`35%`) that invalidates stale sibling widths
+/// inside a `WaveCtxBucket` lane row when context drifts inside an unbounded
+/// bucket (e.g. `> 128K`) or thermal/load regime shifts abruptly.
+const WAVE_BUCKET_SHIFT_RESET_FRAC: f64 = 0.35;
+/// Number of consecutive narrower-and-slower observations required to invalidate
+/// a stale wider width whose frozen EMA sits below current narrower latency
+/// (2 waves filters single-sample stalls while breaking inversion lock-in fast).
+const WAVE_STALE_INVERSION_HITS: u32 = 2;
+/// Grace period (in waves for the same lane count & bucket) before unobserved
+/// cell weights decay smoothly toward [`WAVE_STALENESS_MIN_WEIGHT`].
+const WAVE_STALENESS_GRACE_STEPS: u64 = 24;
+/// Half-life (in waves past [`WAVE_STALENESS_GRACE_STEPS`]) for gentle staleness
+/// weight decay so old measurements never lock in OLS or `cell_w` forever.
+const WAVE_STALENESS_HALF_LIFE: f64 = 32.0;
+/// Floor for staleness weight decay (never zeros out a measurement on its own).
+const WAVE_STALENESS_MIN_WEIGHT: f64 = 0.10;
+/// Consecutive high-width waves (`L >= 2`) without recent narrower observations
+/// before firing a 1-wave narrow-width re-probe.
+const WAVE_HIGH_WIDTH_PROBE_STREAK: u32 = 16;
+/// Minimum row delta for a narrow-width re-probe (exceeds `MIN_WAVE_SLOPE_SPAN`
+/// so a single probe produces a clean OLS slope span).
+const WAVE_PROBE_MIN_DELTA: usize = 4;
 /// Minimum span (`max_t - min_t`) between observed lane-1 verify widths before
 /// fitting a live slope for `TreeCostModel`.
 const MIN_TREE_SLOPE_SPAN: usize = 4;
@@ -120,6 +149,45 @@ pub const fn tree_ctx_bucket(ctx_len: usize) -> usize {
     } else {
         3
     }
+}
+
+/// Map context length (`max_ctx_len`) to one of the 6 wave verify-cost
+/// calibration regimes:
+/// - `0`: `<= 2_048` (dense)
+/// - `1`: `2_049..=16_384` (sparse short)
+/// - `2`: `16_385..=65_536` (sparse long)
+/// - `3`: `65_537..=98_304` (`64K..96K`)
+/// - `4`: `98_305..=131_072` (`96K..128K`)
+/// - `5`: `> 131_072` (`> 128K`)
+#[inline]
+pub const fn wave_ctx_bucket(ctx_len: usize) -> usize {
+    if ctx_len <= TREE_CTX_DENSE_MAX {
+        0
+    } else if ctx_len <= TREE_CTX_SPARSE_MID_MAX {
+        1
+    } else if ctx_len <= TREE_CTX_SPARSE_LONG_MAX {
+        2
+    } else if ctx_len <= WAVE_CTX_96K_MAX {
+        3
+    } else if ctx_len <= WAVE_CTX_128K_MAX {
+        4
+    } else {
+        5
+    }
+}
+
+/// Smooth staleness decay multiplier in `[WAVE_STALENESS_MIN_WEIGHT, 1.0]` for a
+/// cell last observed at `obs_step` when the lane's bucket clock is `wave_step`.
+#[inline]
+fn wave_staleness_factor(wave_step: u64, obs_step: u64) -> f64 {
+    let age = wave_step.saturating_sub(obs_step);
+    if age <= WAVE_STALENESS_GRACE_STEPS {
+        return 1.0;
+    }
+    let excess = (age - WAVE_STALENESS_GRACE_STEPS) as f64;
+    (-excess / WAVE_STALENESS_HALF_LIFE)
+        .exp2()
+        .max(WAVE_STALENESS_MIN_WEIGHT)
 }
 
 /// Lightweight early-cycle width probe directive for solo Metal verify trees so
@@ -292,18 +360,36 @@ struct PendingVerifyWave {
 }
 
 /// Per-context-bucket wave verify cost & observation EMAs for `L in 1..=MAX_LANES`
-/// so shifting from `<=2K` -> `2K..16K` -> `16K..64K` -> `>64K` context never
-/// poisons multi-lane (or solo) verify curves across regimes.
+/// so shifting across `<=2K` -> `2K..16K` -> `16K..64K` -> `64K..96K` -> `96K..128K`
+/// -> `>128K` context never poisons multi-lane (or solo) verify curves across regimes.
 #[derive(Clone, Copy, Debug)]
 struct WaveCtxBucket {
     /// `verify_ms[L][T]` for `L in 1..=MAX_LANES`, `T in 1..=MAX_WAVE_ROWS`.
     verify_ms: [[f64; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
-    /// Whether `(L, T)` has ever been directly observed in this context bucket.
+    /// Whether `(L, T)` has ever been directly observed (and not invalidated) in this bucket.
     observed: [[bool; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
     /// Prior-free per-`(L, T)` observation EMA (ms) in this context bucket.
     obs_ema_ms: [[f64; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
+    /// Clean (non-outlier-clamped) EMA baseline (ms) used for >=35% regime-shift
+    /// detection so a single Winsorized spike cannot lift the baseline and make
+    /// the next normal sample look like a downward shift.
+    shift_ref_ms: [[f64; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
+    /// Count of clean (non-outlier-clamped) observations contributing to
+    /// `shift_ref_ms` so clamped samples never satisfy the `>= 2` clean-sample
+    /// regime-shift reset gate.
+    shift_ref_count: [[u32; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
     /// Direct verify observation counts at `(L, T)` in this context bucket.
     obs_count: [[u32; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
+    /// Monotonic wave observation counter per lane count `L` in this bucket.
+    wave_step: [u64; MAX_LANES + 1],
+    /// `wave_step[L]` at which `(L, T)` was last directly observed.
+    obs_step: [[u64; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
+    /// Consecutive narrower-width observations slower than stale wider cell `(L, T)`.
+    stale_inversion_hits: [[u32; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
+    /// Consecutive high-width waves observed at lane count `L`.
+    consecutive_high_width: [u32; MAX_LANES + 1],
+    /// Remaining cooldown waves after a narrow-width re-probe fired for lane count `L`.
+    probe_cooldown: [u32; MAX_LANES + 1],
 }
 
 /// Per-context-bucket prior-free lane-1 verify observation EMAs so dense
@@ -312,6 +398,8 @@ struct WaveCtxBucket {
 #[derive(Clone, Copy, Debug)]
 struct TreeCtxBucket {
     obs_ema_ms: [f64; MAX_WAVE_ROWS + 1],
+    /// Clean (non-outlier-clamped) EMA baseline (ms) for >35% regime-shift detection.
+    shift_ref_ms: [f64; MAX_WAVE_ROWS + 1],
     obs_count: [u32; MAX_WAVE_ROWS + 1],
 }
 
@@ -319,12 +407,14 @@ impl TreeCtxBucket {
     const fn empty() -> Self {
         Self {
             obs_ema_ms: [0.0; MAX_WAVE_ROWS + 1],
+            shift_ref_ms: [0.0; MAX_WAVE_ROWS + 1],
             obs_count: [0; MAX_WAVE_ROWS + 1],
         }
     }
 
     fn reset(&mut self) {
         self.obs_ema_ms.fill(0.0);
+        self.shift_ref_ms.fill(0.0);
         self.obs_count.fill(0);
     }
 }
@@ -397,16 +487,17 @@ impl TreeCostEnvOverrides {
     }
 }
 
-/// Per-`L` (`L in 1..=4`) verify & proposal wall-time cost model owned by
-/// [`super::DraftSlot`].
+/// Per-`L` (`L in 1..=MAX_LANES`) verify & proposal wall-time cost model owned
+/// by [`super::DraftSlot`].
 #[derive(Clone, Debug)]
 pub struct WaveCostModel {
     num_experts: usize,
     top_k: usize,
     cuda: bool,
     /// Context-regime-bucketed verify tables for `L in 1..=MAX_LANES`
-    /// (`0: <=2K`, `1: 2K..16K`, `2: 16K..64K`, `3: >64K`).
-    wave_ctx_buckets: [WaveCtxBucket; NUM_TREE_CTX_BUCKETS],
+    /// (`0: <=2K`, `1: 2K..16K`, `2: 16K..64K`, `3: 64K..96K`, `4: 96K..128K`, `5: >128K`).
+    /// Heap-boxed (`NUM_WAVE_CTX_BUCKETS` entries) to keep `WaveCostModel` small on stack.
+    wave_ctx_buckets: Box<[WaveCtxBucket]>,
     /// Context-regime-bucketed lane-1 solo verify-tree EMAs
     /// (`0: <=2K`, `1: 2K..16K`, `2: 16K..64K`, `3: >64K`).
     tree_ctx_buckets: [TreeCtxBucket; NUM_TREE_CTX_BUCKETS],
@@ -444,10 +535,16 @@ impl WaveCostModel {
         }
     }
 
-    /// Runtime wave row ceiling for this model's backend (`32` on CUDA, `16` on Metal).
+    /// Runtime wave row ceiling for this model's backend.
     #[inline]
     pub fn max_wave_rows(&self) -> usize {
         super::super::lanes::verify_lane_max_total_rows_for(self.cuda)
+    }
+
+    #[inline]
+    fn high_width_threshold(&self, lanes: usize) -> usize {
+        let lane_max = (lanes * MAX_ROWS_PER_LANE).min(self.max_wave_rows());
+        lane_max.min(lanes.saturating_mul(4).saturating_add(4))
     }
 
     pub fn new() -> Self {
@@ -488,13 +585,20 @@ impl WaveCostModel {
             verify_ms,
             observed: [[false; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
             obs_ema_ms: [[0.0; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
+            shift_ref_ms: [[0.0; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
+            shift_ref_count: [[0; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
             obs_count: [[0; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
+            wave_step: [0; MAX_LANES + 1],
+            obs_step: [[0; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
+            stale_inversion_hits: [[0; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
+            consecutive_high_width: [0; MAX_LANES + 1],
+            probe_cooldown: [0; MAX_LANES + 1],
         };
         Self {
             num_experts,
             top_k,
             cuda,
-            wave_ctx_buckets: [initial_bucket; NUM_TREE_CTX_BUCKETS],
+            wave_ctx_buckets: vec![initial_bucket; NUM_WAVE_CTX_BUCKETS].into_boxed_slice(),
             tree_ctx_buckets: [TreeCtxBucket::empty(); NUM_TREE_CTX_BUCKETS],
             propose_ms,
             propose_count: [0; MAX_LANES + 1],
@@ -567,7 +671,7 @@ impl WaveCostModel {
             // geometry-calibrated cold slope/base ratio (`0.026` dense,
             // `0.045` sparse_mid, `0.060` sparse_long, `0.055` sparse_xlong
             // for compact Metal MoE; `~0.073` for 512E Flash-Next).
-            let total_1 = self.wave_ctx_buckets[bucket_idx].verify_ms[1][1] + p1;
+            let total_1 = self.wave_ctx_buckets[wave_ctx_bucket(ctx_len)].verify_ms[1][1] + p1;
             let base = (total_1 / (1.0 + prior_ratio)).max(1.0);
             let slope = (base * prior_ratio).max(0.05);
             (base, slope)
@@ -745,7 +849,7 @@ impl WaveCostModel {
 
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn verify_cost_for_ctx(&self, lanes: usize, total_rows: usize, ctx_len: usize) -> f64 {
-        let bucket = &self.wave_ctx_buckets[tree_ctx_bucket(ctx_len)];
+        let bucket = &self.wave_ctx_buckets[wave_ctx_bucket(ctx_len)];
         bucket
             .verify_ms
             .get(lanes)
@@ -838,19 +942,21 @@ impl WaveCostModel {
         }
     }
 
-    /// Fit a 2-parameter live linear curve `(obs_base, slope, fit_weight, mean_ratio)`
-    /// across directly observed widths for `lanes` inside `bucket_idx` once
-    /// observed widths span at least [`MIN_WAVE_SLOPE_SPAN`] rows.
+    /// Fit a 2-parameter live linear curve
+    /// `(obs_base, slope, fit_weight, mean_ratio, min_slope)` across directly
+    /// observed widths for `lanes` inside wave `bucket_idx` once observed widths
+    /// span at least [`MIN_WAVE_SLOPE_SPAN`] rows.
     fn fit_wave_line_for_bucket(
         &self,
         bucket_idx: usize,
         lanes: usize,
         max_rows: usize,
-    ) -> Option<(f64, f64, f64, f64)> {
+    ) -> Option<(f64, f64, f64, f64, f64)> {
         if !(1..=MAX_LANES).contains(&lanes) {
             return None;
         }
         let bucket = &self.wave_ctx_buckets[bucket_idx];
+        let step = bucket.wave_step[lanes];
         let mut min_t = usize::MAX;
         let mut max_t = 0usize;
         let mut w_sum = 0.0f64;
@@ -864,7 +970,8 @@ impl WaveCostModel {
             }
             min_t = min_t.min(t);
             max_t = max_t.max(t);
-            let w = f64::from(count.min(8));
+            let staleness = wave_staleness_factor(step, bucket.obs_step[lanes][t]);
+            let w = f64::from(count.min(8)) * staleness;
             w_sum += w;
             wt_sum += w * (t as f64);
             wv_sum += w * bucket.obs_ema_ms[lanes][t];
@@ -889,7 +996,8 @@ impl WaveCostModel {
             if count == 0 {
                 continue;
             }
-            let w = f64::from(count.min(8));
+            let staleness = wave_staleness_factor(step, bucket.obs_step[lanes][t]);
+            let w = f64::from(count.min(8)) * staleness;
             let dt = (t as f64) - t_bar;
             let dv = bucket.obs_ema_ms[lanes][t] - obs_v_bar;
             s_tt += w * dt * dt;
@@ -903,7 +1011,15 @@ impl WaveCostModel {
         } else {
             scaled_prior_slope
         };
-        let min_slope = (obs_v_bar / t_bar.max(1.0) * 0.01).max(0.05);
+        // Long-context regimes (`> 64K`, wave buckets 3..=5) anchor the minimum
+        // marginal slope to 20% of `scaled_prior_slope` so KV-drift jitter or
+        // stale wide observations cannot collapse slope near zero and lock waves
+        // into depth 7. Shorter contexts keep the 1% floor for exact flat-curve fits.
+        let min_slope = if bucket_idx >= 3 {
+            (0.20 * scaled_prior_slope).max(0.05)
+        } else {
+            (obs_v_bar / t_bar.max(1.0) * 0.01).max(0.05)
+        };
         let mut max_slope = (0.75 * obs_v_bar / t_bar.max(1.0)).max(min_slope);
         let ar_observed = bucket.obs_count[lanes][lanes] >= MIN_AR_OBS_FOR_UNANCHORED_SLOPE;
         if !ar_observed && t_bar > (lanes as f64) && prior_bar > MIN_SAMPLE_MS {
@@ -933,31 +1049,70 @@ impl WaveCostModel {
         let slope_weight = fit_weight * span_weight;
         let slope = (slope_weight * clamped_fitted
             + (1.0 - slope_weight) * scaled_prior_slope.min(max_slope))
-        .max(0.05);
+        .max(min_slope);
         let obs_base = (obs_v_bar - slope * t_bar)
             .max(0.25 * obs_v_bar)
             .max(MIN_SAMPLE_MS);
-        Some((obs_base, slope, fit_weight, mean_ratio))
+        Some((obs_base, slope, fit_weight, mean_ratio, min_slope))
+    }
+
+    /// Fallback positive marginal step (ms/row) when `fit_wave_line_for_bucket`
+    /// has fewer than `MIN_WAVE_SLOPE_SPAN` distinct observed widths.
+    fn fallback_min_step(
+        &self,
+        bucket_idx: usize,
+        lanes: usize,
+        max_rows: usize,
+        row: &[f64; MAX_WAVE_ROWS + 1],
+    ) -> f64 {
+        if bucket_idx < 3 || max_rows <= 1 {
+            return 0.05;
+        }
+        let lo = lanes.clamp(1, max_rows.saturating_sub(1));
+        let hi = max_rows;
+        let prior_lo = self.base_prior(lanes, lo);
+        let prior_hi = self.base_prior(lanes, hi);
+        let prior_slope = ((prior_hi - prior_lo) / ((hi - lo) as f64)).max(0.05);
+        let load_ratio = if prior_lo > MIN_SAMPLE_MS && row[lo] > MIN_SAMPLE_MS {
+            (row[lo] / prior_lo).clamp(PROPAGATE_MIN_RATIO, PROPAGATE_MAX_RATIO)
+        } else {
+            1.0
+        };
+        (0.20 * prior_slope * load_ratio).max(0.05)
     }
 
     /// Effective monotonic verify cost vector for `lanes` (`1..=max_rows`) in
-    /// `ctx_len`'s bucket. Once observed widths span `>= MIN_WAVE_SLOPE_SPAN`,
+    /// `ctx_len`'s wave bucket. Once observed widths span `>= MIN_WAVE_SLOPE_SPAN`,
     /// blends directly observed widths toward their prior-free `obs_ema_ms`
-    /// weighted by each cell's own sample count and interpolates unvisited
-    /// widths smoothly along the live `(base, slope)` fit.
+    /// weighted by each cell's own sample count and staleness, interpolates
+    /// unvisited widths smoothly along the live `(base, slope)` fit, and enforces
+    /// a strictly positive marginal step floor (never a `0 ms` flat shelf).
     fn effective_verify_row_for_ctx(
         &self,
         lanes: usize,
         max_rows: usize,
         ctx_len: usize,
     ) -> [f64; MAX_WAVE_ROWS + 1] {
-        let bucket_idx = tree_ctx_bucket(ctx_len);
+        let bucket_idx = wave_ctx_bucket(ctx_len);
         let bucket = &self.wave_ctx_buckets[bucket_idx];
-        let Some((obs_base, slope, fit_weight, mean_ratio)) =
+        let Some((obs_base, slope, fit_weight, mean_ratio, min_slope)) =
             self.fit_wave_line_for_bucket(bucket_idx, lanes, max_rows)
         else {
-            return bucket.verify_ms[lanes];
+            let mut row = bucket.verify_ms[lanes];
+            let min_step = self.fallback_min_step(bucket_idx, lanes, max_rows, &row);
+            for t in (lanes + 1).max(2)..=max_rows {
+                if row[t] < row[t - 1] + min_step {
+                    row[t] = (row[t - 1] + min_step).min(MAX_SAMPLE_MS);
+                }
+            }
+            for t in (1..lanes.min(max_rows)).rev() {
+                if row[t] > row[t + 1] {
+                    row[t] = row[t + 1];
+                }
+            }
+            return row;
         };
+        let step = bucket.wave_step[lanes];
         let mut row = [0.0f64; MAX_WAVE_ROWS + 1];
         for t in 1..=max_rows {
             let fitted = obs_base + slope * (t as f64);
@@ -967,21 +1122,28 @@ impl WaveCostModel {
             let val = if count > 0 {
                 // Smooth low-count cells (`count == 1` -> `0.0`, `count == 2` -> `0.5`,
                 // `count >= 3` -> `1.0`, capped by `fit_weight`) toward the fitted line
-                // so a single noisy interior sample (e.g. a WDDM/KV-grow stall) cannot
-                // punch a fake cliff and drag all wider widths up via the monotonic clamp.
-                let cell_w = (f64::from(count.saturating_sub(1).min(2)) / 2.0).min(fit_weight);
+                // and decay weight smoothly for stale cells so neither a single stall
+                // nor an ancient observation can pin wider widths.
+                let staleness = wave_staleness_factor(step, bucket.obs_step[lanes][t]);
+                let cell_w =
+                    (f64::from(count.saturating_sub(1).min(2)) / 2.0).min(fit_weight) * staleness;
                 cell_w * bucket.obs_ema_ms[lanes][t] + (1.0 - cell_w) * line_val
             } else {
                 line_val
             };
             row[t] = val.clamp(MIN_SAMPLE_MS, MAX_SAMPLE_MS);
         }
-        // Enforce monotonicity across valid wave widths `lanes..=max_rows`
-        // without letting impossible `t < lanes` line extrapolations overwrite
-        // the measured AR (`t == lanes`) cost, then clamp `t < lanes` downward.
+        // Enforce strictly positive monotonicity across valid wave widths
+        // `lanes..=max_rows` (never a `0 ms` flat shelf) without letting
+        // impossible `t < lanes` line extrapolations overwrite the measured
+        // AR (`t == lanes`) cost, then clamp `t < lanes` downward.
+        let invert_step = slope.max(min_slope).max(0.05);
+        let floor_step = min_slope.max(0.05);
         for t in (lanes + 1).max(2)..=max_rows {
-            if row[t] < row[t - 1] {
-                row[t] = row[t - 1];
+            if row[t] <= row[t - 1] {
+                row[t] = (row[t - 1] + invert_step).min(MAX_SAMPLE_MS);
+            } else if row[t] < row[t - 1] + floor_step {
+                row[t] = (row[t - 1] + floor_step).min(MAX_SAMPLE_MS);
             }
         }
         for t in (1..lanes.min(max_rows)).rev() {
@@ -1021,9 +1183,10 @@ impl WaveCostModel {
     }
 
     /// Record an observed verify wall time (ms) for `(lanes, total_rows)` at
-    /// context length `ctx_len`, bucketing BOTH lane-1 solo tree observations
-    /// and `L = 1..=4` wave verify tables by context regime (`0: <= 2048`,
-    /// `1: 2049..=16384`, `2: 16385..=65536`, `3: > 65536`).
+    /// context length `ctx_len`, bucketing lane-1 solo tree observations into
+    /// [`NUM_TREE_CTX_BUCKETS`] (4 regimes) and `L = 1..=4` wave verify tables
+    /// into [`NUM_WAVE_CTX_BUCKETS`] (6 regimes: `<=2K`, `2K..16K`, `16K..64K`,
+    /// `64K..96K`, `96K..128K`, `>128K`).
     pub fn observe_verify_ctx(
         &mut self,
         lanes: usize,
@@ -1041,10 +1204,11 @@ impl WaveCostModel {
         if !(1..=max_rows).contains(&total_rows) {
             return;
         }
-        let bucket_idx = tree_ctx_bucket(ctx_len);
+        let tree_bucket_idx = tree_ctx_bucket(ctx_len);
+        let wave_bucket_idx = wave_ctx_bucket(ctx_len);
         let prior_obs = self.base_prior(lanes, total_rows);
         let (cell_count, cell_ema, expected_from_bucket, any_peer_observed) = {
-            let bucket = &self.wave_ctx_buckets[bucket_idx];
+            let bucket = &self.wave_ctx_buckets[wave_bucket_idx];
             let count = bucket.obs_count[lanes][total_rows];
             let ema = bucket.obs_ema_ms[lanes][total_rows];
             let expected = bucket.verify_ms[lanes][total_rows];
@@ -1052,7 +1216,7 @@ impl WaveCostModel {
                 (1..=max_rows).any(|t| t != total_rows && bucket.obs_count[lanes][t] > 0);
             (count, ema, expected, any_peer)
         };
-        let elapsed_ms = if cell_count >= 1 {
+        let (elapsed_ms, outlier_clamped) = if cell_count >= 1 {
             let ref_ms = if cell_count >= 3 {
                 cell_ema
             } else {
@@ -1062,28 +1226,38 @@ impl WaveCostModel {
             if elapsed_ms > VERIFY_OUTLIER_REJECT_RATIO * ref_ms {
                 return;
             }
-            elapsed_ms.min(VERIFY_OUTLIER_CLAMP_RATIO * ref_ms)
+            let clamp_cap = VERIFY_OUTLIER_CLAMP_RATIO * ref_ms;
+            if elapsed_ms > clamp_cap {
+                (clamp_cap, true)
+            } else {
+                (elapsed_ms, false)
+            }
         } else if any_peer_observed {
             let ref_ms = expected_from_bucket.max(MIN_SAMPLE_MS);
             if elapsed_ms > VERIFY_OUTLIER_REJECT_RATIO * ref_ms {
                 return;
             }
-            elapsed_ms.min(VERIFY_OUTLIER_CLAMP_RATIO * ref_ms)
+            let clamp_cap = VERIFY_OUTLIER_CLAMP_RATIO * ref_ms;
+            if elapsed_ms > clamp_cap {
+                (clamp_cap, true)
+            } else {
+                (elapsed_ms, false)
+            }
         } else {
             let ref_ms = prior_obs.max(MIN_SAMPLE_MS);
             if elapsed_ms > PROPAGATE_MAX_RATIO * ref_ms {
                 return;
             }
-            elapsed_ms
+            (elapsed_ms, false)
         };
         if lanes == 1 {
-            let bucket = &mut self.tree_ctx_buckets[bucket_idx];
-            // Only trigger a >35% regime-shift reset against an already-measured
-            // width EMA; comparing a first observation at a new exploratory width
-            // against a cold prior extrapolation can erase valid measurements on
-            // steep cost curves.
-            if bucket.obs_count[total_rows] > 0 {
-                let expected_ms = bucket.obs_ema_ms[total_rows];
+            let bucket = &mut self.tree_ctx_buckets[tree_bucket_idx];
+            // Only trigger a >35% regime-shift reset against a clean (unclamped)
+            // width EMA on non-outlier samples; Winsorized single-step spikes
+            // must blend smoothly via EMA without erasing sibling widths on
+            // either the spike itself or the first clean sample after it.
+            if !outlier_clamped && bucket.obs_count[total_rows] > 0 {
+                let expected_ms = bucket.shift_ref_ms[total_rows];
                 if expected_ms > MIN_SAMPLE_MS
                     && ((elapsed_ms - expected_ms).abs() / expected_ms)
                         > TREE_BUCKET_SHIFT_RESET_FRAC
@@ -1098,29 +1272,140 @@ impl WaveCostModel {
             } else {
                 (1.0 - b_alpha) * bucket.obs_ema_ms[total_rows] + b_alpha * elapsed_ms
             };
+            if !outlier_clamped {
+                let prev_ref = bucket.shift_ref_ms[total_rows];
+                bucket.shift_ref_ms[total_rows] = if b_count == 0 || prev_ref <= MIN_SAMPLE_MS {
+                    elapsed_ms
+                } else {
+                    (1.0 - b_alpha) * prev_ref + b_alpha * elapsed_ms
+                };
+            }
             bucket.obs_count[total_rows] = b_count.saturating_add(1);
         }
 
+        let high_threshold = self.high_width_threshold(lanes);
         let updated = {
-            let bucket = &mut self.wave_ctx_buckets[bucket_idx];
+            let bucket = &mut self.wave_ctx_buckets[wave_bucket_idx];
+            let step = bucket.wave_step[lanes].saturating_add(1);
+            bucket.wave_step[lanes] = step;
+            if total_rows >= high_threshold {
+                bucket.consecutive_high_width[lanes] =
+                    bucket.consecutive_high_width[lanes].saturating_add(1);
+            } else {
+                bucket.consecutive_high_width[lanes] = 0;
+            }
+            bucket.probe_cooldown[lanes] = bucket.probe_cooldown[lanes].saturating_sub(1);
+
             let count = bucket.obs_count[lanes][total_rows];
-            let alpha = (1.0 / f64::from(count.saturating_add(1))).max(EMA_ALPHA);
-            // Prior-free initialization on the first direct observation of
-            // `(lanes, total_rows)` in this context bucket (`count == 0` ->
-            // `alpha = 1.0`), decaying smoothly to `EMA_ALPHA` (0.15).
-            let next_val = if count == 0 {
+            let prev_ema = bucket.obs_ema_ms[lanes][total_rows];
+            let prev_shift_ref = bucket.shift_ref_ms[lanes][total_rows];
+            let prev_shift_count = bucket.shift_ref_count[lanes][total_rows];
+            // Abrupt >=35% latency shift on an established cell (`>= 2` clean
+            // observations, e.g. context growth inside an unbounded >128K bucket):
+            // reset the entire lane row (including `total_rows` itself, mirroring
+            // `TreeCtxBucket`) so outdated EMAs cannot poison OLS and subsequent
+            // samples in the new regime do not re-trigger sibling erasures.
+            // Compare against the clean (`!outlier_clamped`) baseline and clean
+            // observation count so neither a Winsorized WDDM/OS spike nor the
+            // first clean sample after a spike wipes sibling widths.
+            let shifted = !outlier_clamped
+                && prev_shift_count >= 2
+                && prev_shift_ref > MIN_SAMPLE_MS
+                && ((elapsed_ms - prev_shift_ref).abs() / prev_shift_ref)
+                    >= WAVE_BUCKET_SHIFT_RESET_FRAC;
+            if shifted {
+                for t in 1..=max_rows {
+                    bucket.observed[lanes][t] = false;
+                    bucket.obs_count[lanes][t] = 0;
+                    bucket.obs_ema_ms[lanes][t] = 0.0;
+                    bucket.shift_ref_ms[lanes][t] = 0.0;
+                    bucket.shift_ref_count[lanes][t] = 0;
+                    bucket.obs_step[lanes][t] = 0;
+                    bucket.stale_inversion_hits[lanes][t] = 0;
+                }
+            }
+
+            let eff_count = if shifted { 0 } else { count };
+            let alpha = (1.0 / f64::from(eff_count.saturating_add(1))).max(EMA_ALPHA);
+            // Prior-free initialization on the first direct observation (or
+            // regime-shift reset) of `(lanes, total_rows)` in this context
+            // bucket (`eff_count == 0` -> `alpha = 1.0`), decaying smoothly to
+            // `EMA_ALPHA` (0.15).
+            let next_val = if eff_count == 0 {
                 elapsed_ms
             } else {
                 (1.0 - alpha) * bucket.verify_ms[lanes][total_rows] + alpha * elapsed_ms
             };
-            bucket.obs_ema_ms[lanes][total_rows] = if count == 0 {
+            let next_ema = if eff_count == 0 {
                 elapsed_ms
             } else {
-                (1.0 - alpha) * bucket.obs_ema_ms[lanes][total_rows] + alpha * elapsed_ms
+                (1.0 - alpha) * prev_ema + alpha * elapsed_ms
             };
-            bucket.obs_count[lanes][total_rows] = count.saturating_add(1);
+            bucket.obs_ema_ms[lanes][total_rows] = next_ema;
+            if !outlier_clamped {
+                let clean_eff_count = if shifted { 0 } else { prev_shift_count };
+                let clean_alpha =
+                    (1.0 / f64::from(clean_eff_count.saturating_add(1))).max(EMA_ALPHA);
+                bucket.shift_ref_ms[lanes][total_rows] =
+                    if clean_eff_count == 0 || prev_shift_ref <= MIN_SAMPLE_MS {
+                        elapsed_ms
+                    } else {
+                        (1.0 - clean_alpha) * prev_shift_ref + clean_alpha * elapsed_ms
+                    };
+                bucket.shift_ref_count[lanes][total_rows] = clean_eff_count.saturating_add(1);
+            }
+            bucket.obs_count[lanes][total_rows] = eff_count.saturating_add(1);
             bucket.verify_ms[lanes][total_rows] = next_val;
             bucket.observed[lanes][total_rows] = true;
+            bucket.obs_step[lanes][total_rows] = step;
+
+            // Any wave at `total_rows >= t` is NOT a narrower-and-slower
+            // inversion of `t`, so reset its consecutive inversion counter so
+            // isolated spikes separated by normal waves can never accumulate.
+            bucket.stale_inversion_hits[lanes][1..=total_rows].fill(0);
+
+            // Detect stale wider inversions using clean (non-outlier-clamped)
+            // baselines: when narrower width `total_rows` has clean latency
+            // `>=` wider cell `t > total_rows` across `WAVE_STALE_INVERSION_HITS`
+            // consecutive clean waves without `t` refreshing (or non-inverting
+            // waves intervening), invalidate the frozen wider cell so it
+            // interpolates upward cleanly instead of pinning a 0 ms flat shelf.
+            // Never count Winsorized spikes or spike-inflated EMAs as inversions.
+            if !outlier_clamped {
+                let clean_cur = bucket.shift_ref_ms[lanes][total_rows];
+                for t in (total_rows + 1)..=max_rows {
+                    if bucket.obs_count[lanes][t] == 0 {
+                        continue;
+                    }
+                    // Prefer the wider cell's clean baseline once one exists;
+                    // if `t` has only ever seen clamped samples (`shift_ref_ms == 0`),
+                    // fall back to its provisional `obs_ema_ms` so repeated clean
+                    // narrower samples above it can still evict it.
+                    let wider_ref = if bucket.shift_ref_ms[lanes][t] > MIN_SAMPLE_MS {
+                        bucket.shift_ref_ms[lanes][t]
+                    } else {
+                        bucket.obs_ema_ms[lanes][t]
+                    };
+                    if clean_cur > MIN_SAMPLE_MS
+                        && wider_ref > MIN_SAMPLE_MS
+                        && clean_cur >= wider_ref
+                    {
+                        bucket.stale_inversion_hits[lanes][t] =
+                            bucket.stale_inversion_hits[lanes][t].saturating_add(1);
+                        if bucket.stale_inversion_hits[lanes][t] >= WAVE_STALE_INVERSION_HITS {
+                            bucket.observed[lanes][t] = false;
+                            bucket.obs_count[lanes][t] = 0;
+                            bucket.obs_ema_ms[lanes][t] = 0.0;
+                            bucket.shift_ref_ms[lanes][t] = 0.0;
+                            bucket.shift_ref_count[lanes][t] = 0;
+                            bucket.obs_step[lanes][t] = 0;
+                            bucket.stale_inversion_hits[lanes][t] = 0;
+                        }
+                    } else {
+                        bucket.stale_inversion_hits[lanes][t] = 0;
+                    }
+                }
+            }
             next_val
         };
         let load_ratio = if prior_obs > MIN_SAMPLE_MS {
@@ -1129,14 +1414,14 @@ impl WaveCostModel {
             1.0
         };
 
-        let live_fit = self.fit_wave_line_for_bucket(bucket_idx, lanes, max_rows);
+        let live_fit = self.fit_wave_line_for_bucket(wave_bucket_idx, lanes, max_rows);
         for t in 1..=max_rows {
-            if t == total_rows || self.wave_ctx_buckets[bucket_idx].observed[lanes][t] {
+            if t == total_rows || self.wave_ctx_buckets[wave_bucket_idx].observed[lanes][t] {
                 continue;
             }
             let prior_t = self.base_prior(lanes, t);
-            self.wave_ctx_buckets[bucket_idx].verify_ms[lanes][t] =
-                if let Some((obs_base, slope, fit_weight, mean_ratio)) = live_fit {
+            self.wave_ctx_buckets[wave_bucket_idx].verify_ms[lanes][t] =
+                if let Some((obs_base, slope, fit_weight, mean_ratio, _)) = live_fit {
                     let fitted = obs_base + slope * (t as f64);
                     let prior_scaled = prior_t * mean_ratio;
                     (fit_weight * fitted + (1.0 - fit_weight) * prior_scaled)
@@ -1145,7 +1430,7 @@ impl WaveCostModel {
                     (prior_t * load_ratio).clamp(MIN_SAMPLE_MS, MAX_SAMPLE_MS)
                 };
         }
-        let row = &mut self.wave_ctx_buckets[bucket_idx].verify_ms[lanes];
+        let row = &mut self.wave_ctx_buckets[wave_bucket_idx].verify_ms[lanes];
         for t in (total_rows + 1)..=max_rows {
             if row[t] < row[t - 1] {
                 row[t] = row[t - 1];
@@ -1155,6 +1440,92 @@ impl WaveCostModel {
             if row[t] > row[t + 1] {
                 row[t] = row[t + 1];
             }
+        }
+    }
+
+    /// Gentle periodic narrow-width re-probe for multi-lane waves (`lanes >= 2`)
+    /// stuck at high verify width (`consecutive_high_width >= 16`) without any
+    /// recent observation at narrower widths (`t <= chosen_total - MIN_WAVE_SLOPE_SPAN`)
+    /// wide enough to form a valid OLS slope span.
+    ///
+    /// Delegates to [`Self::wave_explore_cap_for_ctx_with_floor`] with `min_total_rows = lanes`.
+    pub fn wave_explore_cap_for_ctx(
+        &mut self,
+        lanes: usize,
+        chosen_total: usize,
+        ctx_len: usize,
+    ) -> Option<usize> {
+        self.wave_explore_cap_for_ctx_with_floor(lanes, chosen_total, lanes, ctx_len)
+    }
+
+    /// Floor-aware variant of [`Self::wave_explore_cap_for_ctx`] for mixed
+    /// fixed+adaptive waves where fixed-depth lanes pin `min_total_rows`
+    /// (`fixed_rows_sum + adaptive_lane_count`).
+    ///
+    /// Requires `chosen_total - min_total_rows.max(lanes) >= MIN_WAVE_SLOPE_SPAN`
+    /// BEFORE arming cooldown so an un-trimmable mixed wave never wastes a probe
+    /// or arms cooldown without acquiring a valid OLS slope span.
+    pub fn wave_explore_cap_for_ctx_with_floor(
+        &mut self,
+        lanes: usize,
+        chosen_total: usize,
+        min_total_rows: usize,
+        ctx_len: usize,
+    ) -> Option<usize> {
+        if !(2..=MAX_LANES).contains(&lanes) {
+            return None;
+        }
+        let floor = min_total_rows.max(lanes);
+        let high_threshold = self.high_width_threshold(lanes);
+        if chosen_total < high_threshold || chosen_total.saturating_sub(floor) < MIN_WAVE_SLOPE_SPAN
+        {
+            return None;
+        }
+        let bucket = &mut self.wave_ctx_buckets[wave_ctx_bucket(ctx_len)];
+        if bucket.probe_cooldown[lanes] > 0
+            || bucket.consecutive_high_width[lanes] < WAVE_HIGH_WIDTH_PROBE_STREAK
+        {
+            return None;
+        }
+        let step = bucket.wave_step[lanes];
+        let narrow_upper = chosen_total.saturating_sub(MIN_WAVE_SLOPE_SPAN);
+        let has_fresh_narrow = (lanes..=narrow_upper).any(|t| {
+            bucket.obs_count[lanes][t] > 0
+                && step.saturating_sub(bucket.obs_step[lanes][t])
+                    < u64::from(WAVE_HIGH_WIDTH_PROBE_STREAK)
+        });
+        if has_fresh_narrow {
+            return None;
+        }
+        let delta = lanes.max(WAVE_PROBE_MIN_DELTA);
+        let min_probe_total = (lanes * 2)
+            .min(chosen_total.saturating_sub(MIN_WAVE_SLOPE_SPAN))
+            .max(floor);
+        let target = chosen_total.saturating_sub(delta).max(min_probe_total);
+        if chosen_total.saturating_sub(target) < MIN_WAVE_SLOPE_SPAN {
+            return None;
+        }
+        bucket.consecutive_high_width[lanes] = 0;
+        bucket.probe_cooldown[lanes] = WAVE_HIGH_WIDTH_PROBE_STREAK;
+        Some(target)
+    }
+
+    /// Trim adaptive lanes in `rows` down to at most `target_total` total rows,
+    /// removing rows from the widest adaptive lanes first (never dropping below
+    /// 1 row per lane and never altering fixed-depth lanes).
+    pub fn trim_adaptive_wave_rows(rows: &mut [usize], adaptive: &[bool], target_total: usize) {
+        let mut total: usize = rows.iter().sum();
+        while total > target_total {
+            let Some((idx, _)) = rows
+                .iter()
+                .enumerate()
+                .filter(|&(i, r)| adaptive.get(i).copied().unwrap_or(false) && *r > 1)
+                .max_by_key(|(_, r)| **r)
+            else {
+                break;
+            };
+            rows[idx] -= 1;
+            total -= 1;
         }
     }
 
@@ -1604,6 +1975,137 @@ mod tests {
             "moderate stall at new width must clamp to <= 2.5x peer estimate: got {:.2} vs {:.2}",
             model.verify_cost_for_ctx(4, 10, ctx),
             2.5 * before_10
+        );
+
+        // 6. Clamped 3x WDDM spike on an established cell (200ms vs 66ms EMA, count=4)
+        //    must blend smoothly via EMA (~85.8ms) instead of triggering the >=35%
+        //    regime-shift reset and wiping sibling widths (T=8 at 50ms).
+        let mut spike_model = WaveCostModel::with_moe_cuda(256, 8);
+        for _ in 0..4 {
+            spike_model.observe_verify_ctx(4, 8, 50.0, ctx);
+            spike_model.observe_verify_ctx(4, 16, 66.0, ctx);
+        }
+        spike_model.observe_verify_ctx(4, 16, 200.0, ctx);
+        let expected_blend = 0.80 * 66.0 + 0.20 * (VERIFY_OUTLIER_CLAMP_RATIO * 66.0);
+        assert!(
+            (spike_model.verify_cost_for_ctx(4, 16, ctx) - expected_blend).abs() < 1e-6,
+            "clamped 3x spike must EMA-blend to {expected_blend:.2}ms instead of snapping, got {:.2}ms",
+            spike_model.verify_cost_for_ctx(4, 16, ctx)
+        );
+        let w_idx = wave_ctx_bucket(ctx);
+        assert!(
+            spike_model.wave_ctx_buckets[w_idx].observed[4][8],
+            "clamped 3x spike must not wipe sibling width T=8"
+        );
+        assert!(
+            (spike_model.verify_cost_for_ctx(4, 8, ctx) - 50.0).abs() < 1e-6,
+            "sibling width T=8 EMA must remain 50.0ms, got {:.2}ms",
+            spike_model.verify_cost_for_ctx(4, 8, ctx)
+        );
+
+        // 7. Same guard on solo lane-1 `TreeCtxBucket`: clamped 3x spike blends via EMA
+        //    without erasing sibling width T=8 on either the spike or the first clean
+        //    sample immediately following the spike.
+        let mut solo_spike = WaveCostModel::with_moe(256, 8);
+        for _ in 0..2 {
+            solo_spike.observe_verify_ctx(1, 8, 22.0, ctx);
+            solo_spike.observe_verify_ctx(1, 14, 28.0, ctx);
+        }
+        solo_spike.observe_verify_ctx(1, 14, 85.0, ctx); // >2.5x -> clamped
+        solo_spike.observe_verify_ctx(1, 14, 28.0, ctx); // first clean sample after spike
+        let t_idx = tree_ctx_bucket(ctx);
+        assert_eq!(
+            solo_spike.tree_ctx_buckets[t_idx].obs_count[8], 2,
+            "clamped solo spike + clean follow-up must not reset sibling width T=8 in TreeCtxBucket"
+        );
+        assert_eq!(
+            solo_spike.tree_ctx_buckets[t_idx].obs_count[14], 4,
+            "clamped solo spike + clean follow-up must increment obs_count instead of resetting"
+        );
+
+        // 8. Post-spike clean sample on `WaveCtxBucket` (2x 50ms -> 190ms clamped to
+        //    159.25ms, lifting obs_ema to 86.42ms -> next normal 50ms looks like -42%
+        //    vs obs_ema, but 0% vs clean shift_ref_ms): must NOT erase sibling T=8!
+        let mut recovery_model = WaveCostModel::with_moe_cuda(256, 8);
+        for _ in 0..2 {
+            recovery_model.observe_verify_ctx(4, 8, 40.0, ctx);
+            recovery_model.observe_verify_ctx(4, 16, 50.0, ctx);
+        }
+        recovery_model.observe_verify_ctx(4, 16, 190.0, ctx);
+        recovery_model.observe_verify_ctx(4, 16, 50.0, ctx);
+        assert!(
+            recovery_model.wave_ctx_buckets[w_idx].observed[4][8],
+            "first clean sample after a clamped spike must not wipe sibling width T=8"
+        );
+        assert!(
+            (recovery_model.verify_cost_for_ctx(4, 8, ctx) - 40.0).abs() < 1e-6,
+            "sibling width T=8 EMA must remain 40.0ms after post-spike clean recovery, got {:.2}ms",
+            recovery_model.verify_cost_for_ctx(4, 8, ctx)
+        );
+
+        // 9. Narrow-width clamped spike + clean follow-up (T=8: 4x 50ms -> 150ms
+        //    clamped to 125ms lifting obs_ema to 65ms -> clean 50ms leaves obs_ema
+        //    at 62.5ms > wider T=16 at 60ms): stale-inversion check uses clean
+        //    `shift_ref_ms` (50ms < 60ms), so wider T=16 survives intact!
+        let mut narrow_spike = WaveCostModel::with_moe_cuda(256, 8);
+        for _ in 0..4 {
+            narrow_spike.observe_verify_ctx(4, 8, 50.0, ctx);
+            narrow_spike.observe_verify_ctx(4, 16, 60.0, ctx);
+        }
+        narrow_spike.observe_verify_ctx(4, 8, 150.0, ctx); // 3x -> clamped to 125ms
+        narrow_spike.observe_verify_ctx(4, 8, 50.0, ctx); // 1st clean recovery (obs_ema still > 60ms)
+        narrow_spike.observe_verify_ctx(4, 8, 50.0, ctx); // 2nd clean recovery (obs_ema still > 60ms)
+        assert!(
+            narrow_spike.wave_ctx_buckets[w_idx].observed[4][16],
+            "narrow-width clamped spike + clean follow-ups must not invalidate wider T=16"
+        );
+        assert_eq!(
+            narrow_spike.wave_ctx_buckets[w_idx].obs_count[4][16], 4,
+            "wider width T=16 obs_count must remain 4"
+        );
+        assert!(
+            (narrow_spike.wave_ctx_buckets[w_idx].obs_ema_ms[4][16] - 60.0).abs() < 1e-6,
+            "wider width T=16 obs_ema_ms must remain 60.0ms, got {:.2}ms",
+            narrow_spike.wave_ctx_buckets[w_idx].obs_ema_ms[4][16]
+        );
+
+        // 10. A clamped-only first sample at wider T=16 (`shift_ref_ms == 0`) can
+        //     still be evicted by two consecutive clean narrower samples at T=12
+        //     that exceed its provisional EMA.
+        let mut clamped_wider = WaveCostModel::with_moe_cuda(256, 8);
+        for _ in 0..4 {
+            clamped_wider.observe_verify_ctx(4, 8, 50.0, ctx);
+        }
+        clamped_wider.observe_verify_ctx(4, 16, 200.0, ctx); // clamped-only wider sample (~159ms)
+        assert!(clamped_wider.wave_ctx_buckets[w_idx].observed[4][16]);
+        assert_eq!(
+            clamped_wider.wave_ctx_buckets[w_idx].shift_ref_ms[4][16],
+            0.0
+        );
+        clamped_wider.observe_verify_ctx(4, 12, 165.0, ctx); // clean narrower > provisional T=16
+        clamped_wider.observe_verify_ctx(4, 12, 165.0, ctx); // 2nd clean inversion -> evict T=16
+        assert!(
+            !clamped_wider.wave_ctx_buckets[w_idx].observed[4][16],
+            "two clean narrower waves above a clamped-only wider cell must evict T=16"
+        );
+
+        // 11. Clamped first sample must NOT satisfy the `>= 2` clean-sample gate
+        //     for wave-row shift resets: [200ms (clamped), 120ms (1st clean),
+        //     165ms (+37.5% vs single clean)] must preserve sibling width T=8!
+        let mut clamped_first = WaveCostModel::with_moe_cuda(256, 8);
+        for _ in 0..4 {
+            clamped_first.observe_verify_ctx(4, 8, 50.0, ctx);
+        }
+        clamped_first.observe_verify_ctx(4, 16, 200.0, ctx); // clamped (~159ms), shift_ref_count=0
+        clamped_first.observe_verify_ctx(4, 16, 120.0, ctx); // 1st clean, shift_ref_count=1
+        clamped_first.observe_verify_ctx(4, 16, 165.0, ctx); // 2nd clean, must not reset siblings
+        assert!(
+            clamped_first.wave_ctx_buckets[w_idx].observed[4][8],
+            "clamped first sample must not let a single clean sample trigger a sibling-wiping reset"
+        );
+        assert_eq!(
+            clamped_first.wave_ctx_buckets[w_idx].shift_ref_count[4][16],
+            2
         );
     }
 

@@ -343,6 +343,145 @@ mod rotary_window_tests {
         cache.clear();
         assert!(cache.tables.is_empty());
     }
+
+    #[test]
+    fn gpu_1d_progression_and_cos_sin_tables_match_cpu_reference() {
+        let dims = 64usize;
+        let half = dims / 2;
+        let theta = 10_000_000.0f64;
+
+        let mut config = mlx_core::models::qwen4_exp::memory::flash_next_config();
+        mlx_core::models::qwen4_exp::load_plan::serve_context(
+            "Qwen4Exp",
+            &mut config,
+            Some(409_600),
+        )
+        .unwrap();
+        let yarn = Yarn::of(&config).unwrap().expect("YaRN enabled");
+        let yarn_inverse = mlx_core::nn::rope_scaling::rotary_inverse_frequencies(
+            theta as f32,
+            half as u32,
+            &config.rope_scaling,
+        )
+        .unwrap();
+        let yarn_factor = f64::from(config.rope_scaling.attention_factor());
+
+        // Exercise both contiguous prefill (`count = 4096`, `stride = 1`) and
+        // stride-4 inline MTP blocks (`count = 256`, `stride = 4`), spanning > 2
+        // chunks so the GPU `arange * inv_freq` progression fast path runs.
+        for (base, count, stride) in [(0i64, 4096usize, 1i64), (1024, 256, 4), (65_536, 520, 1)] {
+            let positions: Vec<[i64; 3]> =
+                (0..count).map(|k| [base + k as i64 * stride; 3]).collect();
+            for use_yarn in [false, true] {
+                let yarn_ref = use_yarn.then_some(&yarn);
+                let ref_angles: Vec<f32> = positions
+                    .iter()
+                    .flat_map(|p| {
+                        (0..half).map(|j| {
+                            if use_yarn {
+                                (p[0] as f64 * f64::from(yarn_inverse[j])) as f32
+                            } else {
+                                (p[0] as f64 / theta.powf((2 * j) as f64 / dims as f64)) as f32
+                            }
+                        })
+                    })
+                    .collect();
+                let ref_angles =
+                    MxArray::from_float32(&ref_angles, &[count as i64, half as i64]).unwrap();
+                let mut ref_cos = ref_angles.cos().unwrap();
+                let mut ref_sin = ref_angles.sin().unwrap();
+                if use_yarn {
+                    ref_cos = ref_cos.mul_scalar(yarn_factor).unwrap();
+                    ref_sin = ref_sin.mul_scalar(yarn_factor).unwrap();
+                }
+
+                for dtype in [DType::BFloat16, DType::Float32] {
+                    let want_cos = ref_cos.astype(dtype).unwrap();
+                    let want_sin = ref_sin.astype(dtype).unwrap();
+
+                    let (got_cos, got_sin) =
+                        rotary_tables(&positions, dims, theta, [0; 3], true, dtype, yarn_ref)
+                            .unwrap();
+                    let got_cos = got_cos.reshape(&[count as i64, half as i64]).unwrap();
+                    let got_sin = got_sin.reshape(&[count as i64, half as i64]).unwrap();
+
+                    let max_cos = got_cos
+                        .astype(DType::Float32)
+                        .unwrap()
+                        .sub(&want_cos.astype(DType::Float32).unwrap())
+                        .unwrap()
+                        .abs()
+                        .unwrap()
+                        .max(None, Some(false))
+                        .unwrap()
+                        .to_float32()
+                        .unwrap()[0];
+                    let max_sin = got_sin
+                        .astype(DType::Float32)
+                        .unwrap()
+                        .sub(&want_sin.astype(DType::Float32).unwrap())
+                        .unwrap()
+                        .abs()
+                        .unwrap()
+                        .max(None, Some(false))
+                        .unwrap()
+                        .to_float32()
+                        .unwrap()[0];
+                    let tol = if dtype == DType::BFloat16 { 1e-2 } else { 1e-4 };
+                    assert!(
+                        max_cos <= tol && max_sin <= tol,
+                        "base={base} count={count} stride={stride} yarn={use_yarn} dtype={dtype:?}: max_cos={max_cos} max_sin={max_sin}"
+                    );
+
+                    // Also verify `RotaryWindowCache::cos_sin_tables` matches bit-for-bit.
+                    let mut cache = RotaryWindowCache::default();
+                    let (tbl_cos, tbl_sin) = cache
+                        .cos_sin_tables(
+                            positions.clone(),
+                            dims,
+                            theta,
+                            [0; 3],
+                            true,
+                            yarn_ref,
+                            dtype,
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        tbl_cos.shape().unwrap().as_ref(),
+                        &[count as i64, half as i64]
+                    );
+                    assert_eq!(
+                        tbl_sin.shape().unwrap().as_ref(),
+                        &[count as i64, half as i64]
+                    );
+                    assert_eq!(
+                        &*tbl_cos
+                            .astype(DType::Float32)
+                            .unwrap()
+                            .to_float32()
+                            .unwrap(),
+                        &*got_cos
+                            .astype(DType::Float32)
+                            .unwrap()
+                            .to_float32()
+                            .unwrap(),
+                    );
+                    assert_eq!(
+                        &*tbl_sin
+                            .astype(DType::Float32)
+                            .unwrap()
+                            .to_float32()
+                            .unwrap(),
+                        &*got_sin
+                            .astype(DType::Float32)
+                            .unwrap()
+                            .to_float32()
+                            .unwrap(),
+                    );
+                }
+            }
+        }
+    }
 }
 
 mod attention_gate_tests {

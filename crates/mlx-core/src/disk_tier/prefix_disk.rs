@@ -19,9 +19,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use mlx_paged_attn::{
-    ColdCacheBlock, ColdCacheFingerprint, ColdCacheKey, ColdCacheLayout, ColdCacheManager,
-    ColdGroup, ColdLayerBlock, ColdObject, ColdSidecar, ColdStateLayout, ColdStateObject,
-    EnqueueRefused, Landed, MakeRoom, state_object_bytes,
+    BlockAllocator, ColdCacheBlock, ColdCacheFingerprint, ColdCacheKey, ColdCacheLayout,
+    ColdCacheManager, ColdGroup, ColdLayerBlock, ColdObject, ColdSidecar, ColdStateLayout,
+    ColdStateObject, EnqueueRefused, Landed, LayerKVPool, MakeRoom, PhysicalBlock,
+    state_object_bytes,
 };
 use napi::{Error, Result};
 
@@ -55,6 +56,9 @@ pub const SLOT_WAIT: Duration = Duration::from_secs(2);
 pub const STEP_TOP_UP: Duration = Duration::from_millis(250);
 /// Host copies of blocks and segments waiting for the writer.
 pub const QUEUE_BYTES: u64 = 128 << 20;
+/// Maximum `PhysicalBlock`s pinned in the parker queue at once for
+/// off-model-thread `StorageModeShared` reads, bounding KV-pool pressure.
+pub const MAX_PINNED_BLOCKS: usize = 64;
 
 /// Extract up to two token-deterministic, block-aligned structural prefix
 /// anchors (`BP1`, `BP2`) from `tokens`:
@@ -220,11 +224,254 @@ pub struct Plan {
     pub next_step: Option<Instant>,
 }
 
+/// RAII logical pin (`incref`) on one [`PhysicalBlock`] handed to the parker
+/// thread for off-model-thread `StorageModeShared` reads. Dropping releases
+/// the pin via `BlockAllocator::free_at(block, Some(0))` so hot-cache LRU
+/// recency is untouched while blocks evicted by `purge_prefix_cache` still
+/// return cleanly to `free_blocks`.
+pub struct PinnedPoolBlock {
+    block: Option<Arc<PhysicalBlock>>,
+    allocator: Arc<Mutex<BlockAllocator>>,
+}
+
+impl PinnedPoolBlock {
+    fn block_id(&self) -> Option<u32> {
+        self.block.as_ref().map(|block| block.block_id)
+    }
+}
+
+impl Drop for PinnedPoolBlock {
+    fn drop(&mut self) {
+        if let Some(block) = self.block.take() {
+            let mut allocator = self
+                .allocator
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            allocator.free_at(block, Some(0));
+        }
+    }
+}
+
+/// Lightweight descriptor produced on the model thread for a
+/// `StorageModeShared` KV block so the parker thread copies its bytes via
+/// [`LayerKVPool::read_block_all_layers_into`] off the model thread.
+pub struct PinnedBlockSource {
+    pinned: PinnedPoolBlock,
+    pool: Arc<LayerKVPool>,
+    layout: ColdCacheLayout,
+    bytes: u64,
+}
+
+/// Queued shared-memory block read owned by the parker thread until copied and
+/// unpinned.
+pub struct PinnedBlockJob {
+    pinned: PinnedPoolBlock,
+    pool: Arc<LayerKVPool>,
+    key: ColdCacheKey,
+    fingerprint: ColdCacheFingerprint,
+    tokens: Vec<u32>,
+    layout: ColdCacheLayout,
+    bytes: u64,
+}
+
+/// Maximum single `ColdCacheManager::offer` wait slice on the parker thread
+/// under SSD backpressure so newly queued `ParkerItem::Pinned` blocks are
+/// materialized and unpinned promptly instead of holding foreground KV pool
+/// blocks across multi-second stalls.
+const OFFER_BACKPRESSURE_SLICE: Duration = Duration::from_millis(25);
+
+/// One queued parker work item: either an already-materialized host object
+/// (draft sidecar or host block copy), a pinned `StorageModeShared` block
+/// descriptor waiting to be copied off the model thread, or an in-place
+/// placeholder while the parker copies that pinned block outside `Slot`'s lock.
+pub enum ParkerItem {
+    Ready(ColdObject),
+    Pinned(PinnedBlockJob),
+    Copying { id: u64, bytes: u64 },
+}
+
+fn parker_item_bytes(item: &ParkerItem) -> u64 {
+    match item {
+        ParkerItem::Ready(object) => object_bytes(object),
+        ParkerItem::Pinned(job) => job.bytes,
+        ParkerItem::Copying { bytes, .. } => *bytes,
+    }
+}
+
+/// Eagerly materialize the first queued `ParkerItem::Pinned` item into an
+/// owned host `ParkerItem::Ready` copy (releasing `Slot`'s lock around the
+/// host memcpy and immediately dropping its `PinnedPoolBlock`). Returns
+/// `(reacquired_slot, materialized_one)`.
+fn materialize_next_pinned<'a>(
+    parker: &'a Parker,
+    mut slot: MutexGuard<'a, Slot>,
+    telemetry: &DiskTelemetry,
+    read_scratch: &mut Vec<u8>,
+) -> (MutexGuard<'a, Slot>, bool) {
+    if slot.pinned_blocks == 0 {
+        return (slot, false);
+    }
+    let Some(pos) = slot
+        .items
+        .iter()
+        .position(|item| matches!(item, ParkerItem::Pinned(_)))
+    else {
+        return (slot, false);
+    };
+    slot.copy_seq = slot.copy_seq.wrapping_add(1);
+    let copy_id = slot.copy_seq;
+    let placeholder_bytes = slot.items.get(pos).map_or(0, parker_item_bytes);
+    let taken = slot.items.get_mut(pos).map(|entry| {
+        std::mem::replace(
+            entry,
+            ParkerItem::Copying {
+                id: copy_id,
+                bytes: placeholder_bytes,
+            },
+        )
+    });
+    let Some(ParkerItem::Pinned(job)) = taken else {
+        return (slot, false);
+    };
+    let bytes = job.bytes;
+    drop(slot);
+    let copied = materialize_pinned_job(job, read_scratch);
+    let mut slot = parker.lock();
+    if let Some(cur_pos) = slot
+        .items
+        .iter()
+        .position(|item| matches!(item, ParkerItem::Copying { id, .. } if *id == copy_id))
+    {
+        slot.pinned_blocks = slot.pinned_blocks.saturating_sub(1);
+        match copied {
+            Some(object) => {
+                if let Some(slot_entry) = slot.items.get_mut(cur_pos) {
+                    *slot_entry = ParkerItem::Ready(object);
+                }
+            }
+            None => {
+                let _ = slot.items.remove(cur_pos);
+                slot.item_bytes = slot.item_bytes.saturating_sub(bytes);
+                telemetry.owed.fetch_sub(1, Ordering::Relaxed);
+                DiskTelemetry::bump(&telemetry.refused);
+            }
+        }
+    }
+    (slot, true)
+}
+
+/// Drain the cold writer up to `deadline` by submitting AT MOST ONE
+/// [`mlx_paged_attn::DrainBarrier`] and waiting on it in
+/// `<= OFFER_BACKPRESSURE_SLICE` increments, eagerly materializing & unpinning
+/// any newly queued `ParkerItem::Pinned` blocks between slices so a slow drain
+/// neither queues orphan barriers nor holds foreground KV pool blocks pinned.
+fn drain_sliced_unpinning(
+    parker: &Parker,
+    manager: &ColdCacheManager,
+    telemetry: &DiskTelemetry,
+    deadline: Instant,
+    read_scratch: &mut Vec<u8>,
+) {
+    let drain_pinned = |read_scratch: &mut Vec<u8>| -> bool {
+        let mut slot = parker.lock();
+        if slot.stop {
+            return true;
+        }
+        loop {
+            let (next_slot, did_one) =
+                materialize_next_pinned(parker, slot, telemetry, read_scratch);
+            slot = next_slot;
+            if !did_one {
+                return false;
+            }
+        }
+    };
+
+    // Phase 1: admit ONE barrier onto the writer lane (slicing admission only
+    // if the channel itself is full).
+    let barrier = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        let slice = remaining.min(OFFER_BACKPRESSURE_SLICE);
+        if let Some(barrier) = manager.begin_drain(slice) {
+            break barrier;
+        }
+        if drain_pinned(read_scratch) {
+            return;
+        }
+    };
+
+    // Phase 2: wait for that single barrier in short slices, unpinning newly
+    // queued `Pinned` items between slices without enqueueing any new barrier.
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let slice = remaining.min(OFFER_BACKPRESSURE_SLICE);
+        if barrier.wait_timeout(slice).is_some() {
+            break;
+        }
+        if drain_pinned(read_scratch) {
+            break;
+        }
+    }
+}
+
+fn materialize_pinned_job(job: PinnedBlockJob, read_scratch: &mut Vec<u8>) -> Option<ColdObject> {
+    let copied = match job.pinned.block_id() {
+        Some(block_id) => {
+            let k = job.layout.key_bytes_per_layer;
+            let v = job.layout.value_bytes_per_layer;
+            let num_layers = job.layout.num_layers as usize;
+            match k.checked_add(v).and_then(|s| s.checked_mul(num_layers)) {
+                Some(total_len) if k > 0 || v > 0 => {
+                    read_scratch.resize(total_len, 0);
+                    job.pool
+                        .read_block_all_layers_into(block_id, read_scratch)
+                        .ok()
+                        .map(|()| {
+                            let stride = k + v;
+                            let layers = read_scratch
+                                .chunks_exact(stride)
+                                .map(|chunk| ColdLayerBlock {
+                                    keys: chunk[..k].to_vec(),
+                                    values: chunk[k..].to_vec(),
+                                })
+                                .collect();
+                            ColdObject::Block(ColdCacheBlock {
+                                key: job.key,
+                                fingerprint: job.fingerprint,
+                                tokens: job.tokens,
+                                layout: job.layout,
+                                layers,
+                            })
+                        })
+                }
+                _ => None,
+            }
+        }
+        None => None,
+    };
+    // Always drop/decref the physical block right after the host memcpy so no
+    // downstream SSD backpressure can keep foreground KV pool blocks pinned.
+    drop(job.pinned);
+    copied
+}
+
 #[derive(Default)]
 pub struct Slot {
-    /// Block and segment copies, first in line first.
-    pub items: VecDeque<ColdObject>,
+    /// Block copies, pinned shared-block descriptors, and draft segments,
+    /// first in line first.
+    pub items: VecDeque<ParkerItem>,
     pub item_bytes: u64,
+    /// Live `PhysicalBlock` pins currently held by queued or in-flight
+    /// `ParkerItem::Pinned` jobs.
+    pinned_blocks: usize,
+    /// Monotonic id for in-place `ParkerItem::Copying` placeholders.
+    copy_seq: u64,
     flush: u64,
     flushed: u64,
     flush_until: Option<Instant>,
@@ -387,6 +634,7 @@ pub(crate) fn run(
     read_waiters: Arc<AtomicU32>,
 ) {
     let manager = Arc::clone(&tier.manager);
+    let mut read_scratch: Vec<u8> = Vec::new();
     let mut slot = parker.lock();
     loop {
         if slot.stop {
@@ -402,6 +650,19 @@ pub(crate) fn run(
             }
             continue;
         }
+        // Always materialize queued `ParkerItem::Pinned` descriptors into
+        // owned host `ParkerItem::Ready` copies FIRST (even while SSD writes
+        // are paused by `read_waiters > 0` or backed up in `manager.offer`),
+        // dropping every `PinnedPoolBlock` promptly so SSD backpressure or
+        // restores never starve foreground KV block allocation.
+        if slot.pinned_blocks > 0 {
+            let (next_slot, did_one) =
+                materialize_next_pinned(&parker, slot, &telemetry, &mut read_scratch);
+            slot = next_slot;
+            if did_one {
+                continue;
+            }
+        }
         let now = Instant::now();
         let flushing = slot.flush > slot.flushed;
         let until = slot.flush_until.filter(|_| flushing);
@@ -416,17 +677,35 @@ pub(crate) fn run(
         let held = false;
         let paused = held
             || (!flushing && slot.flushing_points == 0 && read_waiters.load(Ordering::Acquire) > 0);
-        if !paused && let Some(object) = slot.items.pop_front() {
-            let bytes = object_bytes(&object);
-            let wait = now + slot.slot_wait();
+        if !paused && let Some(item) = slot.items.pop_front() {
+            let bytes = parker_item_bytes(&item);
+            let wait = now + slot.slot_wait().min(OFFER_BACKPRESSURE_SLICE);
             drop(slot);
+            let object = match item {
+                ParkerItem::Ready(object) => Some(object),
+                ParkerItem::Pinned(job) => {
+                    let copied = materialize_pinned_job(job, &mut read_scratch);
+                    let mut s = parker.lock();
+                    s.pinned_blocks = s.pinned_blocks.saturating_sub(1);
+                    copied
+                }
+                ParkerItem::Copying { .. } => None,
+            };
+            let Some(object) = object else {
+                slot = parker.lock();
+                slot.item_bytes = slot.item_bytes.saturating_sub(bytes);
+                telemetry.owed.fetch_sub(1, Ordering::Relaxed);
+                DiskTelemetry::bump(&telemetry.refused);
+                continue;
+            };
             let deadline = until.map_or(wait, |until| until.min(wait));
             let sent = manager.offer(object, deadline);
             slot = parker.lock();
             match sent {
-                // No writer slot freed: it stays first in line, so the chain
-                // keeps no hole.
-                Ok(Some(object)) => slot.items.push_front(object),
+                // No writer slot freed: it stays first in line (already
+                // materialized on the host, with no GPU block pinned), so the
+                // chain keeps no hole.
+                Ok(Some(object)) => slot.items.push_front(ParkerItem::Ready(object)),
                 Ok(None) => {
                     slot.item_bytes = slot.item_bytes.saturating_sub(bytes);
                     telemetry.owed.fetch_sub(1, Ordering::Relaxed);
@@ -444,7 +723,7 @@ pub(crate) fn run(
                 slot.drained = slot.flush;
                 drop(slot);
                 if let Some(until) = until {
-                    manager.drain(until.saturating_duration_since(Instant::now()));
+                    drain_sliced_unpinning(&parker, &manager, &telemetry, until, &mut read_scratch);
                 }
                 slot = parker.lock();
                 continue;
@@ -456,7 +735,13 @@ pub(crate) fn run(
         if !paused && slot.items.is_empty() && plan.owing && slot.drained_epoch != plan.epoch {
             slot.drained_epoch = plan.epoch;
             drop(slot);
-            manager.drain(SLOT_WAIT);
+            drain_sliced_unpinning(
+                &parker,
+                &manager,
+                &telemetry,
+                Instant::now() + SLOT_WAIT,
+                &mut read_scratch,
+            );
             slot = parker.lock();
             continue;
         }
@@ -679,10 +964,74 @@ pub trait Blocks {
     fn layout(&self, _layers: &[ColdLayerBlock]) -> Option<ColdCacheLayout> {
         None
     }
+    /// Returns `true` when this source supports zero-copy `StorageModeShared`
+    /// pinning so the parker thread copies block bytes off the model thread.
+    fn supports_shared_pin(&self) -> bool {
+        false
+    }
+    /// Maximum number of pinned blocks allowed in flight on the parker thread.
+    fn max_pinned_blocks(&self) -> usize {
+        0
+    }
+    /// Pin block `i` (hot hash `hot`) via `incref` and return a lightweight
+    /// descriptor for the parker thread to copy via
+    /// [`LayerKVPool::read_block_all_layers_into`].
+    fn pin_shared_block(&mut self, _i: usize, _hot: u64) -> Option<PinnedBlockSource> {
+        None
+    }
 }
 
 /// The paged KV pool's cached blocks.
 pub struct PoolBlocks<'a>(pub &'a mut PagedKVCacheAdapter);
+
+impl PoolBlocks<'_> {
+    /// Pin a `StorageModeShared` cached block (`incref`) for off-model-thread
+    /// copy on the parker thread. Returns `None` if the pool is not all-shared
+    /// or `hot` is no longer in the hot prefix cache.
+    pub fn pin_block(&mut self, hot: u64) -> Option<PinnedBlockSource> {
+        if !self.0.layer_kv_pool().is_all_shared() {
+            return None;
+        }
+        let pool = Arc::clone(self.0.layer_kv_pool());
+        let (key_bytes, value_bytes) = pool.block_blob_bytes().ok()?;
+        let key_bytes_per_layer = usize::try_from(key_bytes).ok()?;
+        let value_bytes_per_layer = usize::try_from(value_bytes).ok()?;
+        let num_layers = u32::try_from(pool.num_layers()).ok()?;
+        if num_layers == 0 {
+            return None;
+        }
+        let bytes = key_bytes
+            .checked_add(value_bytes)?
+            .checked_mul(u64::from(num_layers))?;
+        let layout = ColdCacheLayout {
+            block_size: pool.block_size(),
+            num_layers,
+            num_kv_heads: pool.config().num_kv_heads,
+            head_size: pool.config().head_size,
+            cache_dtype: format!("{:?}", pool.cache_dtype()),
+            key_bytes_per_layer,
+            value_bytes_per_layer,
+        };
+        let allocator = Arc::clone(self.0.allocator());
+        let block = {
+            let guard = allocator
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let block = guard.cached_block(hot)?;
+            block.incref();
+            block
+        };
+        Some(PinnedBlockSource {
+            pinned: PinnedPoolBlock {
+                block: Some(block),
+                allocator,
+            },
+            pool,
+            layout,
+            bytes,
+        })
+    }
+}
 
 impl Blocks for PoolBlocks<'_> {
     fn begin(&mut self, _: &[u32]) -> bool {
@@ -699,6 +1048,7 @@ impl Blocks for PoolBlocks<'_> {
             );
             return false;
         }
+        let had_pending_writes = !self.0.pending_pool_write_arrays_for_eval().is_empty();
         if let Err(e) = self.0.eval_pending_pool_writes() {
             self.0.mark_gpu_sync_faulted();
             tracing::warn!(
@@ -707,9 +1057,15 @@ impl Blocks for PoolBlocks<'_> {
             );
             return false;
         }
-        if let Err(e) = crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
-            "prefix_disk_pool_blocks_begin_post_flush",
-        ) {
+        // Only issue the second GPU sync when `eval_pending_pool_writes()`
+        // actually submitted lazy native pool writes; otherwise the first sync
+        // above already completed all GPU work visible in shared memory.
+        if had_pending_writes
+            && let Err(e) =
+                crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                    "prefix_disk_pool_blocks_begin_post_flush",
+                )
+        {
             self.0.mark_gpu_sync_faulted();
             tracing::warn!(
                 target: "mlx_core::disk_tier",
@@ -747,6 +1103,22 @@ impl Blocks for PoolBlocks<'_> {
             key_bytes_per_layer: first.keys.len(),
             value_bytes_per_layer: first.values.len(),
         })
+    }
+
+    fn supports_shared_pin(&self) -> bool {
+        self.0.layer_kv_pool().is_all_shared()
+    }
+
+    fn max_pinned_blocks(&self) -> usize {
+        if !self.supports_shared_pin() {
+            return 0;
+        }
+        let pool_blocks = self.0.layer_kv_pool().num_blocks() as usize;
+        MAX_PINNED_BLOCKS.min((pool_blocks / 4).max(1))
+    }
+
+    fn pin_shared_block(&mut self, _: usize, hot: u64) -> Option<PinnedBlockSource> {
+        self.pin_block(hot)
     }
 }
 
@@ -1223,6 +1595,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         let dropped = slot.items.len() as u64;
         slot.items.clear();
         slot.item_bytes = 0;
+        slot.pinned_blocks = 0;
         self.telemetry.owed.fetch_sub(dropped, Ordering::Relaxed);
     }
 
@@ -1483,10 +1856,56 @@ impl<C: PrefixCodec> PrefixDisk<C> {
     }
 
     pub(crate) fn top_up(&mut self, seq: SeqId, source: &mut dyn Blocks) {
-        self.top_up_inner(seq, source, false);
+        self.top_up_inner(seq, source, false, false);
     }
 
-    fn top_up_inner(&mut self, seq: SeqId, source: &mut dyn Blocks, force: bool) {
+    /// Zero-blocking `StorageModeShared` top-up helper for callers on the
+    /// model thread (macOS unified memory): pins `Arc<PhysicalBlock>`
+    /// descriptors (`incref`, capped at [`MAX_PINNED_BLOCKS`]) and hands them
+    /// to the parker thread so `LayerKVPool::read_block_all_layers_into` runs
+    /// off `mlx-model`. When `gpu_already_synced` is `true`, the adapter is
+    /// not GPU-sync-faulted, no lazy pool writes are pending, and the pool is
+    /// all-shared, skips the redundant GPU synchronize in `PoolBlocks::begin`.
+    /// Falls back cleanly to the synchronous path on non-shared pools.
+    #[cfg(not(feature = "test-hooks"))]
+    #[allow(dead_code)]
+    pub(crate) fn top_up_shared(
+        &mut self,
+        seq: SeqId,
+        adapter: &mut PagedKVCacheAdapter,
+        gpu_already_synced: bool,
+    ) {
+        self.top_up_shared_inner(seq, adapter, gpu_already_synced);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn top_up_shared(
+        &mut self,
+        seq: SeqId,
+        adapter: &mut PagedKVCacheAdapter,
+        gpu_already_synced: bool,
+    ) {
+        self.top_up_shared_inner(seq, adapter, gpu_already_synced);
+    }
+
+    fn top_up_shared_inner(
+        &mut self,
+        seq: SeqId,
+        adapter: &mut PagedKVCacheAdapter,
+        gpu_already_synced: bool,
+    ) {
+        if adapter.is_gpu_sync_faulted() {
+            return;
+        }
+        let skip_begin = gpu_already_synced
+            && adapter.layer_kv_pool().is_all_shared()
+            && adapter.pending_pool_write_arrays_for_eval().is_empty();
+        let mut source = PoolBlocks(adapter);
+        self.top_up_inner(seq, &mut source, false, skip_begin);
+    }
+
+    fn top_up_inner(&mut self, seq: SeqId, source: &mut dyn Blocks, force: bool, skip_begin: bool) {
         if (!force && self.has_read_waiters())
             || !self.closer.tier.is_open()
             || !self.copying()
@@ -1495,29 +1914,62 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             return;
         }
         let queue_bytes = self.queue_bytes();
-        let mut bytes = self.parker.lock().item_bytes;
+        let (mut bytes, mut pinned) = {
+            let slot = self.parker.lock();
+            (slot.item_bytes, slot.pinned_blocks)
+        };
         if bytes >= queue_bytes {
             return;
         }
         let fp = self.fingerprint;
         let fixed_layout = self.codec.block_layout();
+        let use_shared_pin = source.supports_shared_pin();
+        let max_pinned = source.max_pinned_blocks();
         let Some(cursor) = self.cursors.get_mut(&seq) else {
             return;
         };
         let target = (cursor.registered / C::BLOCK_ROWS).min(cursor.cold.len());
-        let mut items = Vec::new();
-        let mut begun = false;
+        let mut items: Vec<ParkerItem> = Vec::new();
+        let mut begun = skip_begin;
         while cursor.blocks < target && bytes < queue_bytes {
             let i = cursor.blocks;
             if self.manager.contains(&cursor.cold[i]) {
                 cursor.blocks += 1;
                 continue;
             }
+            if use_shared_pin && pinned >= max_pinned && !force {
+                // Pinned-block cap reached during normal top-up: leave the
+                // remaining blocks on the cursor so the parker wakes us once
+                // pinned slots free, keeping `mlx-model` zero-copy.
+                break;
+            }
             if !begun {
                 if !source.begin(&cursor.lineage) {
                     return;
                 }
                 begun = true;
+            }
+            if use_shared_pin && pinned < max_pinned {
+                let Some(pinned_src) = source.pin_shared_block(i, cursor.hot[i]) else {
+                    cursor.broken = true;
+                    break;
+                };
+                let layout = fixed_layout.clone().unwrap_or(pinned_src.layout);
+                let item_bytes = pinned_src.bytes;
+                let item = ParkerItem::Pinned(PinnedBlockJob {
+                    pinned: pinned_src.pinned,
+                    pool: pinned_src.pool,
+                    key: cursor.cold[i],
+                    fingerprint: fp,
+                    tokens: cursor.lineage[i * C::BLOCK_ROWS..(i + 1) * C::BLOCK_ROWS].to_vec(),
+                    layout,
+                    bytes: item_bytes,
+                });
+                bytes += item_bytes;
+                pinned += 1;
+                items.push(item);
+                cursor.blocks += 1;
+                continue;
             }
             let Some(layers) = source.block(i, cursor.hot[i]) else {
                 cursor.broken = true;
@@ -1527,14 +1979,14 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                 cursor.broken = true;
                 break;
             };
-            let item = ColdObject::Block(ColdCacheBlock {
+            let item = ParkerItem::Ready(ColdObject::Block(ColdCacheBlock {
                 key: cursor.cold[i],
                 fingerprint: fp,
                 tokens: cursor.lineage[i * C::BLOCK_ROWS..(i + 1) * C::BLOCK_ROWS].to_vec(),
                 layout,
                 layers,
-            });
-            bytes += object_bytes(&item);
+            }));
+            bytes += parker_item_bytes(&item);
             items.push(item);
             cursor.blocks += 1;
         }
@@ -1578,8 +2030,8 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                     cursor.broken = true;
                     break;
                 };
-                let item = ColdObject::Sidecar(object);
-                bytes += object_bytes(&item);
+                let item = ParkerItem::Ready(ColdObject::Sidecar(object));
+                bytes += parker_item_bytes(&item);
                 items.push(item);
             }
             cursor.segments += 1;
@@ -1589,7 +2041,10 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         }
         let mut slot = self.parker.lock();
         for item in items {
-            slot.item_bytes += object_bytes(&item);
+            slot.item_bytes += parker_item_bytes(&item);
+            if matches!(item, ParkerItem::Pinned(_)) {
+                slot.pinned_blocks += 1;
+            }
             slot.items.push_back(item);
             self.telemetry.owed.fetch_add(1, Ordering::Relaxed);
         }
@@ -1642,7 +2097,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             .filter(|&seq| self.owes(seq))
             .collect();
         for seq in owing {
-            self.top_up_inner(seq, source, force);
+            self.top_up_inner(seq, source, force, false);
         }
         let open = self.closer.tier.is_open() && self.copying();
         let done: Vec<SeqId> = self
@@ -2529,5 +2984,12 @@ impl<C: PrefixCodec> Drop for PrefixDisk<C> {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        // Release any unconsumed `PinnedPoolBlock` handles before returning so
+        // no `PhysicalBlock` refcount outlives `PrefixDisk` even if an
+        // external `Arc<Closer>` still holds `self.parker`.
+        let mut slot = self.parker.lock();
+        slot.items.clear();
+        slot.item_bytes = 0;
+        slot.pinned_blocks = 0;
     }
 }

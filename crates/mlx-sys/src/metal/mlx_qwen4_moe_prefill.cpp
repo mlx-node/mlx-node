@@ -277,67 +277,135 @@ const array& dummy_metal_buffer() {
   return buf;
 }
 
-bool metallib_has_symbol(metal::Device& d, const char* symbol) {
+enum class PrefillMoeKernel : uint8_t {
+  RouteGroup = 0,
+  Gather,
+  CombineF32,
+  CombineBf16,
+  GuSimdAny,
+  DnSimdAny,
+  GuNaxQ4k,
+  GuNaxQ5k,
+  GuNaxQ6k,
+  GuNaxAny,
+  DnNaxA5,
+  DnNaxA8,
+  DnNaxQ4k,
+  DnNaxQ5k,
+  DnNaxQ6k,
+  DnNaxAny,
+  GuNaxBm64Q4k,
+  GuNaxBm64Q5k,
+  GuNaxBm64Q6k,
+  GuNaxBm64Any,
+  DnNaxBm64A5,
+  DnNaxBm64A8,
+  DnNaxBm64Q4k,
+  DnNaxBm64Q5k,
+  DnNaxBm64Q6k,
+  DnNaxBm64Any,
+  Count,
+};
+
+constexpr const char* prefill_moe_kernel_symbol(PrefillMoeKernel k) {
+  switch (k) {
+    case PrefillMoeKernel::RouteGroup: return "qwen4_prefill_moe_route_group";
+    case PrefillMoeKernel::Gather: return "qwen4_prefill_moe_gather";
+    case PrefillMoeKernel::CombineF32: return "qwen4_prefill_moe_combine_f32";
+    case PrefillMoeKernel::CombineBf16: return "qwen4_prefill_moe_combine_bf16";
+    case PrefillMoeKernel::GuSimdAny: return "qwen4_prefill_moe_gu_simd_any";
+    case PrefillMoeKernel::DnSimdAny: return "qwen4_prefill_moe_dn_simd_any";
+    case PrefillMoeKernel::GuNaxQ4k: return "qwen4_prefill_moe_gu_nax_q4k";
+    case PrefillMoeKernel::GuNaxQ5k: return "qwen4_prefill_moe_gu_nax_q5k";
+    case PrefillMoeKernel::GuNaxQ6k: return "qwen4_prefill_moe_gu_nax_q6k";
+    case PrefillMoeKernel::GuNaxAny: return "qwen4_prefill_moe_gu_nax_any";
+    case PrefillMoeKernel::DnNaxA5: return "qwen4_prefill_moe_dn_nax_a5";
+    case PrefillMoeKernel::DnNaxA8: return "qwen4_prefill_moe_dn_nax_a8";
+    case PrefillMoeKernel::DnNaxQ4k: return "qwen4_prefill_moe_dn_nax_q4k";
+    case PrefillMoeKernel::DnNaxQ5k: return "qwen4_prefill_moe_dn_nax_q5k";
+    case PrefillMoeKernel::DnNaxQ6k: return "qwen4_prefill_moe_dn_nax_q6k";
+    case PrefillMoeKernel::DnNaxAny: return "qwen4_prefill_moe_dn_nax_any";
+    case PrefillMoeKernel::GuNaxBm64Q4k: return "qwen4_prefill_moe_gu_nax_bm64_q4k";
+    case PrefillMoeKernel::GuNaxBm64Q5k: return "qwen4_prefill_moe_gu_nax_bm64_q5k";
+    case PrefillMoeKernel::GuNaxBm64Q6k: return "qwen4_prefill_moe_gu_nax_bm64_q6k";
+    case PrefillMoeKernel::GuNaxBm64Any: return "qwen4_prefill_moe_gu_nax_bm64_any";
+    case PrefillMoeKernel::DnNaxBm64A5: return "qwen4_prefill_moe_dn_nax_bm64_a5";
+    case PrefillMoeKernel::DnNaxBm64A8: return "qwen4_prefill_moe_dn_nax_bm64_a8";
+    case PrefillMoeKernel::DnNaxBm64Q4k: return "qwen4_prefill_moe_dn_nax_bm64_q4k";
+    case PrefillMoeKernel::DnNaxBm64Q5k: return "qwen4_prefill_moe_dn_nax_bm64_q5k";
+    case PrefillMoeKernel::DnNaxBm64Q6k: return "qwen4_prefill_moe_dn_nax_bm64_q6k";
+    case PrefillMoeKernel::DnNaxBm64Any: return "qwen4_prefill_moe_dn_nax_bm64_any";
+    case PrefillMoeKernel::Count: return "";
+  }
+  return "";
+}
+
+struct PrefillMoeCaps {
+  bool nax_hw = false;
+  bool nax_bm64 = false;
+};
+
+const PrefillMoeCaps& get_prefill_moe_caps(metal::Device& d) {
+  thread_local const MTL::Library* cached_lib = nullptr;
+  thread_local PrefillMoeCaps caps{};
   auto* lib = fast::paged::get_paged_attn_library(d);
-  if (!lib) {
-    return false;
+  if (cached_lib == lib) {
+    return caps;
   }
-  static std::mutex mu;
-  static const MTL::Library* cached_lib = nullptr;
-  static std::unordered_map<std::string, bool> cached_syms;
-  std::lock_guard<std::mutex> lock(mu);
-  if (cached_lib != lib) {
-    cached_syms.clear();
-    cached_lib = lib;
-  }
-  auto it = cached_syms.find(symbol);
-  if (it != cached_syms.end()) {
-    return it->second;
-  }
-  bool found = false;
-  if (auto* names = lib->functionNames()) {
-    for (NS::UInteger i = 0; i < names->count(); ++i) {
-      auto* name = names->object<NS::String>(i);
-      if (name && std::strcmp(name->utf8String(), symbol) == 0) {
-        found = true;
-        break;
+  caps = {};
+  bool has_gu_nax = false;
+  bool has_dn_nax = false;
+  bool has_gu_bm64 = false;
+  bool has_dn_bm64 = false;
+  if (lib) {
+    if (auto* names = lib->functionNames()) {
+      for (NS::UInteger i = 0; i < names->count(); ++i) {
+        auto* name = names->object<NS::String>(i);
+        if (!name) continue;
+        const char* s = name->utf8String();
+        if (std::strcmp(s, "qwen4_prefill_moe_gu_nax_q4k") == 0) has_gu_nax = true;
+        else if (std::strcmp(s, "qwen4_prefill_moe_dn_nax_a5") == 0) has_dn_nax = true;
+        else if (std::strcmp(s, "qwen4_prefill_moe_gu_nax_bm64_q4k") == 0) has_gu_bm64 = true;
+        else if (std::strcmp(s, "qwen4_prefill_moe_dn_nax_bm64_a5") == 0) has_dn_bm64 = true;
       }
     }
   }
-  cached_syms.emplace(symbol, found);
-  return found;
+  caps.nax_hw = metal::is_nax_available() &&
+      d.get_architecture_gen() >= 17 && has_gu_nax && has_dn_nax;
+  caps.nax_bm64 = has_gu_bm64 && has_dn_bm64;
+  cached_lib = lib;
+  return caps;
 }
 
-MTL::ComputePipelineState* get_cached_pipe(
+struct PrefillMoePipeEntry {
+  MTL::ComputePipelineState* pipe = nullptr;
+  uint32_t max_tg_threads = 0u;
+  bool initialized = false;
+};
+
+const PrefillMoePipeEntry& get_cached_pipe(
     metal::Device& d,
-    const std::string& name) {
+    PrefillMoeKernel k) {
+  static constexpr size_t kCount = static_cast<size_t>(PrefillMoeKernel::Count);
   thread_local const void* cached_dev = nullptr;
-  thread_local std::unordered_map<std::string, MTL::ComputePipelineState*> cache;
+  thread_local std::array<PrefillMoePipeEntry, kCount> cache{};
   const void* cur_dev = static_cast<const void*>(d.mtl_device());
   if (cached_dev != cur_dev) {
-    cache.clear();
+    cache = {};
     cached_dev = cur_dev;
   }
-  auto it = cache.find(name);
-  if (it != cache.end()) {
-    return it->second;
+  auto& entry = cache[static_cast<size_t>(k)];
+  if (!entry.initialized) {
+    auto* pipe = fast::paged::get_prebuilt_kernel(
+        d, "qwen4_prefill_moe", "prefill_moe", prefill_moe_kernel_symbol(k));
+    entry.pipe = pipe;
+    if (pipe) {
+      entry.max_tg_threads =
+          static_cast<uint32_t>(pipe->maxTotalThreadsPerThreadgroup());
+    }
+    entry.initialized = true;
   }
-  auto* pipe = fast::paged::get_prebuilt_kernel(
-      d, "qwen4_prefill_moe", "prefill_moe", name);
-  cache.emplace(name, pipe);
-  return pipe;
-}
-
-bool nax_hw_enabled(metal::Device& d) {
-  return metal::is_nax_available() &&
-      d.get_architecture_gen() >= 17 &&
-      metallib_has_symbol(d, "qwen4_prefill_moe_gu_nax_q4k") &&
-      metallib_has_symbol(d, "qwen4_prefill_moe_dn_nax_a5");
-}
-
-bool nax_bm64_available(metal::Device& d) {
-  return metallib_has_symbol(d, "qwen4_prefill_moe_gu_nax_bm64_q4k") &&
-      metallib_has_symbol(d, "qwen4_prefill_moe_dn_nax_bm64_a5");
+  return entry;
 }
 
 bool select_bm64(
@@ -346,7 +414,7 @@ bool select_bm64(
     uint32_t R,
     bool use_nax,
     int bm64_policy) {
-  if (!use_nax || !nax_bm64_available(d)) {
+  if (!use_nax || !get_prefill_moe_caps(d).nax_bm64) {
     return false;
   }
   if (bm64_policy == 0) {
@@ -360,32 +428,26 @@ bool select_bm64(
   return (p.rows >= 64u) && (R >= p.physical_experts * 16u);
 }
 
-inline void require_tg_threads(
-    MTL::ComputePipelineState* pipe,
-    uint32_t desired,
-    const std::string& name) {
-  const uint32_t max_t =
-      static_cast<uint32_t>(pipe->maxTotalThreadsPerThreadgroup());
-  if (max_t < desired) {
+inline MTL::ComputePipelineState* require_pipe(
+    metal::Device& d,
+    PrefillMoeKernel k,
+    uint32_t desired) {
+  const auto& entry = get_cached_pipe(d, k);
+  if (entry.max_tg_threads < desired) {
     throw std::runtime_error(
-        "Qwen4PrefillMoe: pipeline " + name +
-        " maxTotalThreadsPerThreadgroup (" + std::to_string(max_t) +
+        std::string("Qwen4PrefillMoe: pipeline ") + prefill_moe_kernel_symbol(k) +
+        " maxTotalThreadsPerThreadgroup (" + std::to_string(entry.max_tg_threads) +
         ") < required " + std::to_string(desired));
   }
+  return entry.pipe;
 }
 
-// Discount persistent expert weights by /32 in MLX's command-buffer budget so
-// routed + shared MoE prefill never triggers mid-layer `reason="size"` CB splits.
+// Persistent static expert weights do not need to consume CB size budget.
 inline void bind_weight_budget(
     metal::CommandEncoder& enc,
     const array& weight,
     int slot) {
-  const size_t units = std::max<size_t>(1u, weight.data_size() / 32u);
-  if (units < weight.data_size()) {
-    enc.set_input_array_with_budget(weight, slot, units);
-  } else {
-    enc.set_input_array(weight, slot);
-  }
+  enc.set_input_array_with_budget(weight, slot, 0);
 }
 
 // 3D Tiled64 has w: [E*(N/64), K/32, 64*bits] and s: [E*(N/64), K/256, 1024],
@@ -609,7 +671,8 @@ void Qwen4PrefillMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   // Normalize all inputs to 16-byte-aligned row-contiguous buffers BEFORE
   // binding any compute pipeline (copy_gpu can rebind the encoder's pipeline).
-  auto a = metal_helpers::ensure_aligned_contiguous(inputs, s, enc);
+  std::vector<array> scratch;
+  const auto& a = metal_helpers::ensure_aligned_contiguous_ref(inputs, scratch, s, enc);
 
   Q4PrefillMoeParams p = p_;
   const array& x_arr = a[slots_.x];
@@ -622,7 +685,7 @@ void Qwen4PrefillMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   const uint32_t R = p.rows * p.top_k;
   const bool has_shared = (p.flags & Q4_PF_FLAG_HAS_SHARED) != 0u;
-  const bool use_nax = allow_nax_ && nax_hw_enabled(d);
+  const bool use_nax = allow_nax_ && get_prefill_moe_caps(d).nax_hw;
   const bool use_bm64 = select_bm64(d, p, R, use_nax, bm64_policy_);
   if (use_bm64) {
     p.flags |= kQ4PfFlagBm64;
@@ -660,9 +723,7 @@ void Qwen4PrefillMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   // ---- Dispatch 1A: Route grouping + LPT tile table + indirect args ----
   {
-    const std::string kname = "qwen4_prefill_moe_route_group";
-    auto* pipe = get_cached_pipe(d, kname);
-    require_tg_threads(pipe, 512u, kname);
+    auto* pipe = require_pipe(d, PrefillMoeKernel::RouteGroup, 512u);
     enc.set_compute_pipeline_state(pipe);
     enc.set_input_array(a[slots_.route_indices], 0);
     bind_opt_input(slots_.slot_table, 1);
@@ -676,9 +737,7 @@ void Qwen4PrefillMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   // ---- Dispatch 1B: Indirect coalesced gather (routed rows + shared tail) ----
   {
-    const std::string kname = "qwen4_prefill_moe_gather";
-    auto* pipe = get_cached_pipe(d, kname);
-    require_tg_threads(pipe, 256u, kname);
+    auto* pipe = require_pipe(d, PrefillMoeKernel::Gather, 256u);
     enc.set_compute_pipeline_state(pipe);
     enc.set_input_array(a[slots_.x], 0);
     enc.set_input_array(slab, 1, static_cast<int64_t>(layout.off_sorted_tok));
@@ -699,27 +758,23 @@ void Qwen4PrefillMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   // ---- Dispatch 2: Indirect Unified Gate/Up + SwiGLU ----
   {
-    std::string gu_name;
+    PrefillMoeKernel gu_k = PrefillMoeKernel::GuSimdAny;
     if (use_nax) {
-      const char* prefix = use_bm64 ? "qwen4_prefill_moe_gu_nax_bm64_" : "qwen4_prefill_moe_gu_nax_";
       if (p.routed_gu_fmt == Q4_PF_FMT_Q4K && shared_is_a8_f16_gu) {
-        gu_name = std::string(prefix) + "q4k";
+        gu_k = use_bm64 ? PrefillMoeKernel::GuNaxBm64Q4k : PrefillMoeKernel::GuNaxQ4k;
       } else if (p.routed_gu_fmt == Q4_PF_FMT_Q5K && shared_is_a8_f16_gu) {
-        gu_name = std::string(prefix) + "q5k";
+        gu_k = use_bm64 ? PrefillMoeKernel::GuNaxBm64Q5k : PrefillMoeKernel::GuNaxQ5k;
       } else if (p.routed_gu_fmt == Q4_PF_FMT_Q6K && shared_is_a8_f16_gu) {
-        gu_name = std::string(prefix) + "q6k";
+        gu_k = use_bm64 ? PrefillMoeKernel::GuNaxBm64Q6k : PrefillMoeKernel::GuNaxQ6k;
       } else {
-        gu_name = std::string(prefix) + "any";
+        gu_k = use_bm64 ? PrefillMoeKernel::GuNaxBm64Any : PrefillMoeKernel::GuNaxAny;
       }
-    } else {
-      gu_name = "qwen4_prefill_moe_gu_simd_any";
     }
-    auto* pipe = get_cached_pipe(d, gu_name);
-    require_tg_threads(pipe, expert_tg_threads, gu_name);
+    auto* pipe = require_pipe(d, gu_k, expert_tg_threads);
     enc.set_compute_pipeline_state(pipe);
     enc.set_input_array(a[slots_.x], 0);
     enc.set_input_array(slab, 1, static_cast<int64_t>(layout.off_x_or_down));
-    enc.set_input_array(a[slots_.sigmoid_table], 2);
+    enc.set_input_array_with_budget(a[slots_.sigmoid_table], 2, 0);
     enc.set_buffer(slab_buf, 3, static_cast<int64_t>(slab.offset() + layout.off_tiles));
     enc.set_buffer(slab_buf, 4, static_cast<int64_t>(slab.offset() + layout.off_count));
     bind_opt_weight(slots_.rg_w, 5);
@@ -745,27 +800,23 @@ void Qwen4PrefillMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   // ---- Dispatch 3: Indirect Unified Down (aliases down_routed onto dead grouped_x) ----
   {
-    std::string dn_name;
+    PrefillMoeKernel dn_k = PrefillMoeKernel::DnSimdAny;
     if (use_nax) {
-      const char* prefix = use_bm64 ? "qwen4_prefill_moe_dn_nax_bm64_" : "qwen4_prefill_moe_dn_nax_";
       if (p.routed_dn_fmt == Q4_PF_FMT_AFFINE_Q5_G32 && shared_is_a8_f16_dn) {
-        dn_name = std::string(prefix) + "a5";
+        dn_k = use_bm64 ? PrefillMoeKernel::DnNaxBm64A5 : PrefillMoeKernel::DnNaxA5;
       } else if (p.routed_dn_fmt == Q4_PF_FMT_AFFINE_Q8_G32 && shared_is_a8_f16_dn) {
-        dn_name = std::string(prefix) + "a8";
+        dn_k = use_bm64 ? PrefillMoeKernel::DnNaxBm64A8 : PrefillMoeKernel::DnNaxA8;
       } else if (p.routed_dn_fmt == Q4_PF_FMT_Q4K && shared_is_a8_f16_dn) {
-        dn_name = std::string(prefix) + "q4k";
+        dn_k = use_bm64 ? PrefillMoeKernel::DnNaxBm64Q4k : PrefillMoeKernel::DnNaxQ4k;
       } else if (p.routed_dn_fmt == Q4_PF_FMT_Q5K && shared_is_a8_f16_dn) {
-        dn_name = std::string(prefix) + "q5k";
+        dn_k = use_bm64 ? PrefillMoeKernel::DnNaxBm64Q5k : PrefillMoeKernel::DnNaxQ5k;
       } else if (p.routed_dn_fmt == Q4_PF_FMT_Q6K && shared_is_a8_f16_dn) {
-        dn_name = std::string(prefix) + "q6k";
+        dn_k = use_bm64 ? PrefillMoeKernel::DnNaxBm64Q6k : PrefillMoeKernel::DnNaxQ6k;
       } else {
-        dn_name = std::string(prefix) + "any";
+        dn_k = use_bm64 ? PrefillMoeKernel::DnNaxBm64Any : PrefillMoeKernel::DnNaxAny;
       }
-    } else {
-      dn_name = "qwen4_prefill_moe_dn_simd_any";
     }
-    auto* pipe = get_cached_pipe(d, dn_name);
-    require_tg_threads(pipe, expert_tg_threads, dn_name);
+    auto* pipe = require_pipe(d, dn_k, expert_tg_threads);
     enc.set_compute_pipeline_state(pipe);
     enc.set_input_array(slab, 0, static_cast<int64_t>(layout.off_mid_routed));
     enc.set_buffer(slab_buf, 1, static_cast<int64_t>(slab.offset() + layout.off_mid_shared));
@@ -788,17 +839,16 @@ void Qwen4PrefillMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   // ---- Dispatch 4: Vectorized bfloat4 8-lane weighted combine + inline shared sigmoid add ----
   {
-    const std::string comb_name =
-        scores_f32_ ? "qwen4_prefill_moe_combine_f32" : "qwen4_prefill_moe_combine_bf16";
-    auto* pipe = get_cached_pipe(d, comb_name);
-    require_tg_threads(pipe, 256u, comb_name);
+    const PrefillMoeKernel comb_k =
+        scores_f32_ ? PrefillMoeKernel::CombineF32 : PrefillMoeKernel::CombineBf16;
+    auto* pipe = require_pipe(d, comb_k, 256u);
     enc.set_compute_pipeline_state(pipe);
     enc.set_input_array(slab, 0, static_cast<int64_t>(layout.off_x_or_down));
     enc.set_buffer(slab_buf, 1, static_cast<int64_t>(slab.offset() + layout.off_down_shared));
     enc.set_buffer(slab_buf, 2, static_cast<int64_t>(slab.offset() + layout.off_tok_to_sorted));
     enc.set_input_array(a[slots_.route_weights], 3);
     bind_opt_input(slots_.shared_gate, 4);
-    enc.set_input_array(a[slots_.sigmoid_table], 5);
+    enc.set_input_array_with_budget(a[slots_.sigmoid_table], 5, 0);
     enc.set_output_array(out, 6);
     enc.set_bytes(p, 7);
     enc.dispatch_threadgroups(

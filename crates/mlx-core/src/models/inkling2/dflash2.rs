@@ -1805,11 +1805,14 @@ impl Inkling2Inner {
                             "inkling2_dflash2_prefill_chunk",
                         )?;
                     }
-                    if !crate::accelerator::cuda_ops_available()
-                        || crate::array::get_cache_memory()
+                    if crate::accelerator::cuda_ops_available() {
+                        if crate::array::get_cache_memory()
                             > crate::accelerator::cuda_cache_clear_threshold_bytes()
-                    {
-                        crate::array::clear_cache();
+                        {
+                            crate::array::clear_cache();
+                        }
+                    } else {
+                        crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
                     }
                 }
                 abs_sub_start = abs_sub_end;

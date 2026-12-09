@@ -1790,7 +1790,11 @@ impl Model {
                 stale |= b.residency_stale(Duration::from_secs(1));
             }
             if from_prefill {
-                crate::array::clear_cache();
+                if crate::accelerator::cuda_ops_available() {
+                    crate::array::clear_cache();
+                } else {
+                    crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
+                }
             }
             if from_prefill || stale {
                 for b in &self.banks {
@@ -2037,7 +2041,11 @@ impl Model {
             && wave.kind() == RowKind::Prefill
             && (0..wave.owners()).any(|i| owners.want(i).logits != Logits::None)
         {
-            crate::array::clear_cache();
+            if crate::accelerator::cuda_ops_available() {
+                crate::array::clear_cache();
+            } else {
+                crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
+            }
         }
         Ok(outs)
     }

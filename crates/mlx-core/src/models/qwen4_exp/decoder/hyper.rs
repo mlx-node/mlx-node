@@ -113,7 +113,7 @@ impl Decoder {
         }
         let rows = x.shape_at(1)?;
         let width = c.hc_count * c.hidden_size;
-        if !(17..=65535).contains(&rows) || x.shape_at(2)? != width as i64 {
+        if !(33..=65535).contains(&rows) || x.shape_at(2)? != width as i64 {
             return Ok(None);
         }
         let down_key = self.key(
@@ -174,8 +174,9 @@ impl Decoder {
         Ok(Some((prologue, down_key, matched_inj_key)))
     }
 
-    /// Single-dispatch Metal decode (`M == 1`) fused `inject_norm` + `hc_down`
-    /// + optional BF16 `hc_inject` keeping `normed` in threadgroup SRAM (0-ULP).
+    /// Single-dispatch Metal decode/verify (`M = 1..=32`) fused `inject_norm`,
+    /// `hc_down`, and optional BF16 `hc_inject` keeping `normed` in threadgroup
+    /// SRAM (0-ULP).
     fn try_metal_hc_decode_prologue(
         &mut self,
         x: &MxArray,
@@ -201,13 +202,21 @@ impl Decoder {
             || !c.hidden_size.is_multiple_of(128)
             || x.ndim()? != 3
             || x.shape_at(0)? != 1
-            || x.shape_at(1)? != 1
             || x.dtype()? != DType::BFloat16
         {
             return Ok(None);
         }
+        let rows = x.shape_at(1)?;
         let width = c.hc_count * c.hidden_size;
-        if x.shape_at(2)? != width as i64 {
+        if !(1..=32).contains(&rows) || x.shape_at(2)? != width as i64 {
+            return Ok(None);
+        }
+        if let Some((branch, prev_inj)) = branch_gate
+            && (branch.dtype()? != DType::BFloat16
+                || prev_inj.dtype()? != DType::BFloat16
+                || *branch.shape()? != [1, rows, c.hidden_size as i64]
+                || *prev_inj.shape()? != [1, rows, 4])
+        {
             return Ok(None);
         }
         let down_key = self.key(
@@ -342,7 +351,7 @@ impl Decoder {
     }
 
     /// Single-dispatch Metal AOT `hc_down + silu(/hc_count)` fused with optional
-    /// BF16 `hc_inject + 2*sigmoid(/hc_count)` for decode and verify (`M <= 16`).
+    /// BF16 `hc_inject + 2*sigmoid(/hc_count)` for decode and verify (`M <= 32`).
     ///
     /// Returns `Ok(Some((down_act, gate_opt, gate_ready)))` when handled.
     fn metal_hc_down_inject(
@@ -362,7 +371,7 @@ impl Decoder {
             return Ok(None);
         }
         let rows = n.shape_at(1)?;
-        if !(1..=16).contains(&rows) {
+        if !(1..=32).contains(&rows) {
             return Ok(None);
         }
         let Some(down_bank) = self.weights.resident_bank(down_key) else {
@@ -456,7 +465,7 @@ impl Decoder {
         let mut pre_down: Option<MxArray> = None;
         let mut pre_inject: Option<MxArray> = None;
         let n = if let Some(normed) = normed {
-            if (rows == 1 || rows >= 17)
+            if rows >= 1
                 && self.gguf()
                 && c.hc_count == 4
                 && !crate::accelerator::cuda_ops_available()
@@ -470,7 +479,7 @@ impl Decoder {
                 }
             }
             normed.clone()
-        } else if rows == 1
+        } else if (1..=32).contains(&rows)
             && let Some((fused, _, matched_inj_key)) =
                 self.try_metal_hc_decode_prologue(x, None, hf, gg, inject)?
         {
@@ -848,10 +857,11 @@ impl Decoder {
         )
     }
 
-    /// Fuses residual injection with the next hyper-connection's prefill
-    /// prologue (`inject_norm` + BF16 `hc_inject + scale`, plus per-64 INT8
-    /// quantize when `M > 64`) for `M >= 17` on Metal, falling back seamlessly
-    /// to [`Self::inject_for_hyper`].
+    /// Fuses residual injection with the next hyper-connection's Metal
+    /// prologue: decode/verify (`M = 1..=32`, `inject_norm + hc_down +
+    /// hc_inject`) or prefill (`M >= 33`, `inject_norm` + BF16 `hc_inject +
+    /// scale`, plus per-64 INT8 quantize when `M > 64`), falling back
+    /// seamlessly to [`Self::inject_for_hyper`].
     #[allow(clippy::too_many_arguments)]
     pub(super) fn inject_for_hc_prologue(
         &mut self,
@@ -1029,22 +1039,60 @@ impl Decoder {
             )
             && (c.hidden_size == 2560 || (down_bank.is_tiled64_q8() && up_bank.is_tiled64_q8()))
         {
+            let mut pre_down: Option<MxArray> = None;
+            let mut pre_inject: Option<MxArray> = None;
             let n = match normed {
-                Some(normed) => normed.clone(),
-                None => self.norm(
-                    x,
-                    &format!("{hf}.hc_norm.weight"),
-                    &format!("{gg}_norm.weight"),
-                    c.hidden_size,
-                    true,
-                )?,
+                Some(normed) => {
+                    if !crate::accelerator::cuda_ops_available()
+                        && crate::engine::persistence::compiled_forward_backend_available()
+                        && let Some(carried) = take_carried_hc_prologue(normed, &down_key)
+                    {
+                        pre_down = carried.down_out;
+                        if inject && carried.inj_key.as_deref() == Some(inj_key.as_str()) {
+                            pre_inject = carried.inject_out;
+                        }
+                    }
+                    normed.clone()
+                }
+                None => {
+                    if (1..=32).contains(&rows)
+                        && let Some((fused, _, matched_inj_key)) =
+                            self.try_metal_hc_decode_prologue(x, None, hf, gg, inject)?
+                    {
+                        pre_down = Some(fused.down);
+                        if inject && matched_inj_key.as_deref() == Some(inj_key.as_str()) {
+                            pre_inject = fused.inject_out;
+                        }
+                        fused.normed
+                    } else {
+                        self.norm(
+                            x,
+                            &format!("{hf}.hc_norm.weight"),
+                            &format!("{gg}_norm.weight"),
+                            c.hidden_size,
+                            true,
+                        )?
+                    }
+                }
             };
-            let down_and_gate = if let Some((down, fused_gate, ready)) =
+            let down_and_gate = if let Some(down) = pre_down {
+                if inject && let Some(fused_gate) = pre_inject {
+                    Some((down, Some(fused_gate), true))
+                } else {
+                    Some((down, None, false))
+                }
+            } else if let Some((down, fused_gate, ready)) =
                 self.metal_hc_down_inject(&n, &down_key, &inj_key, inject, c.hc_count)?
             {
                 Some((down, fused_gate, ready))
             } else {
-                math::rows::mixer_act(&down_bank, &n)?.map(|down| (down, None, false))
+                math::rows::mixer_act(&down_bank, &n)?.map(|down| {
+                    if inject && let Some(fused_gate) = pre_inject {
+                        (down, Some(fused_gate), true)
+                    } else {
+                        (down, None, false)
+                    }
+                })
             };
             if let Some((down, fused_gate, gate_ready)) = down_and_gate {
                 let injection = if !inject {
@@ -1064,8 +1112,29 @@ impl Decoder {
                     } else {
                         up_bank.hyper_up(&down, &n)?
                     }
-                } else {
+                } else if rows <= math::rows::MAX_ROWS {
                     math::rows::hyper_up(&up_bank, &down, &n)?
+                } else {
+                    let step = math::rows::MAX_ROWS;
+                    let mut parts = Vec::with_capacity(((rows + step - 1) / step) as usize);
+                    let mut ok = true;
+                    for start in (0..rows).step_by(step as usize) {
+                        let end = (start + step).min(rows);
+                        let d_slice = down.slice_axis(1, start, end)?;
+                        let n_slice = n.slice_axis(1, start, end)?;
+                        match math::rows::hyper_up(&up_bank, &d_slice, &n_slice)? {
+                            Some(part) => parts.push(part),
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok && !parts.is_empty() {
+                        Some(MxArray::concatenate_many(parts.iter().collect(), Some(1))?)
+                    } else {
+                        None
+                    }
                 };
                 if let Some(mixed) = mixed {
                     let gate = if gate_ready {

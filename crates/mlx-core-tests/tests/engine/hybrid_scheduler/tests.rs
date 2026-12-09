@@ -8503,6 +8503,37 @@ fn admission_holds_a_start_its_unit_would_not_serve() {
     assert!(prepared.claim.is_none());
 }
 
+/// Regression for Codex Finding 1 via `HybridSchedulerState::admission_waits`:
+/// beside an exact-pinned 2,500-row leader with `chunk_rows = 4096`, a
+/// 5,000-row candidate is evaluated using its leading exact slice (not its
+/// 904-row tail), so `admission_waits` holds it in `SlotPrefillOrder` while
+/// a 1,500-row candidate that fits within 4,096 rows is admitted immediately.
+#[cfg(target_os = "macos")]
+#[test]
+fn admission_waits_for_exact_candidate_first_slice_with_4096_chunks() {
+    let (mut state, _governor) = state_prefilling(2_500);
+    state.scheduler = state.scheduler.with_measured_chunk_rows(4_096);
+    {
+        let leader = state
+            .scheduler
+            .turns_mut()
+            .find(|t| t.seq_id == 1)
+            .expect("leader turn");
+        leader.exact_prefill_breaks = true;
+        leader.pinned_prefill_breaks = vec![2_500];
+    }
+    let (cand_5000, _r1) = prepared_turn(&mut state, 2, vec![1; 5_000]);
+    assert!(
+        state.admission_waits(&cand_5000),
+        "exact 5,000-row candidate must wait behind 2,500-row exact leader instead of probing its 904-row tail"
+    );
+    let (cand_1500, _r2) = prepared_turn(&mut state, 3, vec![1; 1_500]);
+    assert!(
+        !state.admission_waits(&cand_1500),
+        "1,500-row candidate fits beside 2,500-row leader within 4,096 chunk rows"
+    );
+}
+
 /// Splash `Engine::admitQueued` queues a start the scheduler does not
 /// want, and it holds back nothing: beside a 40,000 token prefill a held
 /// 50,000 token start leaves a later short start to be admitted at once.
@@ -9115,7 +9146,7 @@ fn synchronize_and_maybe_clear_cache_checked_fails_generation_stream_without_cle
 #[cfg(target_os = "macos")]
 #[test]
 fn synchronize_and_maybe_clear_cache_checked_gates_metal_clear_on_threshold() {
-    use mlx_core::array::memory::TEST_CLEAR_CACHE_CALLS;
+    use mlx_core::array::memory::{TEST_CLEAR_CACHE_CALLS, TEST_TRIM_CACHE_CALLS};
 
     if !mlx_core::accelerator::metal_ops_available() {
         return;
@@ -9129,12 +9160,18 @@ fn synchronize_and_maybe_clear_cache_checked_gates_metal_clear_on_threshold() {
         "freshly cleared Metal cache must be below clear threshold"
     );
     let clears_before = TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get);
+    let trims_before = TEST_TRIM_CACHE_CALLS.with(std::cell::Cell::get);
     synchronize_and_maybe_clear_cache_checked(default_stream, "test_metal_below_threshold")
         .expect("below-threshold Metal sync succeeds");
     assert_eq!(
         TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get),
         clears_before,
         "below-threshold Metal sync must keep warm freelist without calling clear_cache"
+    );
+    assert_eq!(
+        TEST_TRIM_CACHE_CALLS.with(std::cell::Cell::get),
+        trims_before,
+        "below-threshold Metal sync must skip trim_cache on the fast path"
     );
 
     // A failing default-stream sync must still clear cache on error.
@@ -10929,6 +10966,16 @@ mod pre_evict_budget_tests {
                 err.to_string().contains("working memory"),
                 "expected scheduled_state_exceeded error, got: {err}"
             );
+            let grown_capacity = state.inner.adapter.block_capacity();
+            assert!(
+                grown_capacity > 8,
+                "final grow must have resized pool before state error, got {grown_capacity}"
+            );
+            assert_eq!(
+                state.scheduler.stats().block_capacity,
+                grown_capacity,
+                "post-grow scheduled_state_exceeded error must update scheduler memory telemetry"
+            );
         }
 
         // Subcase 2c: Final grow path reclaims RAM prefix state -> Admitted (and FallbackExclusive when media prefix is dropped).
@@ -10988,6 +11035,11 @@ mod pre_evict_budget_tests {
                     plan.outcome,
                     MemoryReserveOutcome::FallbackExclusive
                 ));
+                assert_eq!(
+                    state.scheduler.stats().block_capacity,
+                    state.inner.adapter.block_capacity(),
+                    "post-grow FallbackExclusive must update scheduler memory telemetry"
+                );
             } else {
                 assert!(matches!(plan.outcome, MemoryReserveOutcome::Admitted));
                 assert_eq!(state.inner.adapter.block_capacity(), 12);
@@ -11358,5 +11410,322 @@ mod pre_evict_budget_tests {
             ),
             ScheduledStateFit::Fits
         );
+    }
+
+    #[test]
+    fn pre_growth_probe_admitting_after_try_grow_pool_does_not_count_as_deferred() {
+        if mlx_paged_attn::metal::MetalState::get().is_err() {
+            return;
+        }
+        for may_wait in [false, true] {
+            let recency = Arc::new(mlx_paged_attn::CacheRecency::new());
+            let mut adapter = tiny_paged_adapter_with(recency, 6, 12);
+            adapter.set_extent_growth(4);
+            adapter.set_grow_headroom_probe_override(Some(Arc::new(Ok)));
+            let bpb = adapter.bytes_per_block().expect("bytes per block");
+
+            let backend = GrowthCopyStateBudgetBackend {
+                adapter,
+                base_budget_bytes: 100u64.saturating_mul(bpb),
+                base_held_state_bytes: 0,
+                reclaimable_prefix_state_bytes: 0,
+                peer_held_state: HashMap::new(),
+                full_layers: 4,
+                allow_extent_reclaim: false,
+                reclaim_drops_media_prefix: false,
+                media_prefix_ready: true,
+                snapshot_total_cap: None,
+                reclaim_calls: 0,
+                cached_history: Vec::new(),
+            };
+            let mut state = HybridSchedulerState::new(backend).expect("scheduler state");
+            let snapshot = state
+                .inner
+                .scheduler_cache_snapshot()
+                .expect("snapshot")
+                .expect("some snapshot");
+            assert_eq!(snapshot.blocks.total_blocks, 6);
+            assert_eq!(snapshot.blocks.free_blocks, 6);
+
+            let plan = state
+                .try_reserve_with_policy_inner(
+                    1,
+                    8,
+                    0,
+                    0,
+                    snapshot,
+                    may_wait,
+                    true,
+                    0,
+                    None,
+                    None,
+                    GrowthCopyStateBudgetBackend::release_scheduled_cache,
+                )
+                .expect("grow-and-admit reserve outcome");
+            assert!(matches!(plan.outcome, MemoryReserveOutcome::Admitted));
+            assert_eq!(state.inner.adapter.block_capacity(), 10);
+            assert_eq!(state.scheduler.stats().admission_deferred_state, 0);
+            assert_eq!(state.scheduler.stats().admission_deferred_blocks, 0);
+            assert_eq!(state.scheduler.stats().block_capacity, 10);
+        }
+    }
+
+    #[test]
+    fn genuine_block_and_state_deferrals_increment_distinct_counters() {
+        if mlx_paged_attn::metal::MetalState::get().is_err() {
+            return;
+        }
+        let make_fixed_state = |base_budget_blocks: u64, base_held_blocks: u64| {
+            let recency = Arc::new(mlx_paged_attn::CacheRecency::new());
+            let adapter = tiny_paged_adapter_with(recency, 6, 6);
+            let bpb = adapter.bytes_per_block().expect("bytes per block");
+            let backend = GrowthCopyStateBudgetBackend {
+                adapter,
+                base_budget_bytes: base_budget_blocks.saturating_mul(bpb),
+                base_held_state_bytes: base_held_blocks.saturating_mul(bpb),
+                reclaimable_prefix_state_bytes: 0,
+                peer_held_state: HashMap::new(),
+                full_layers: 4,
+                allow_extent_reclaim: false,
+                reclaim_drops_media_prefix: false,
+                media_prefix_ready: true,
+                snapshot_total_cap: None,
+                reclaim_calls: 0,
+                cached_history: Vec::new(),
+            };
+            let state = HybridSchedulerState::new(backend).expect("scheduler state");
+            let snapshot = state
+                .inner
+                .scheduler_cache_snapshot()
+                .expect("snapshot")
+                .expect("some snapshot");
+            (state, snapshot, bpb)
+        };
+
+        // Case 1: Genuine KV block shortfall -> `admission_deferred_blocks == 1`.
+        {
+            let (mut state, snapshot, _bpb) = make_fixed_state(100, 0);
+            let plan = state
+                .try_reserve_with_policy_inner(
+                    2,
+                    8,
+                    0,
+                    0,
+                    snapshot,
+                    true,
+                    true,
+                    0,
+                    None,
+                    None,
+                    GrowthCopyStateBudgetBackend::release_scheduled_cache,
+                )
+                .expect("block defer");
+            assert!(matches!(plan.outcome, MemoryReserveOutcome::Defer));
+            assert_eq!(state.scheduler.stats().admission_deferred_blocks, 1);
+            assert_eq!(state.scheduler.stats().admission_deferred_state, 0);
+        }
+
+        // Case 2: Genuine scheduled-state shortfall -> `admission_deferred_state == 1`.
+        // Pool charge is 6*bpb (at max), so budget = 16*bpb - 6*bpb = 10*bpb;
+        // held (7*bpb) + candidate (5*bpb) > 10*bpb while candidate <= 10*bpb.
+        {
+            let (mut state, snapshot, bpb) = make_fixed_state(16, 7);
+            let plan = state
+                .try_reserve_with_policy_inner(
+                    2,
+                    2,
+                    0,
+                    5u64.saturating_mul(bpb),
+                    snapshot,
+                    true,
+                    true,
+                    0,
+                    None,
+                    None,
+                    GrowthCopyStateBudgetBackend::release_scheduled_cache,
+                )
+                .expect("scheduled-state defer");
+            assert!(matches!(plan.outcome, MemoryReserveOutcome::Defer));
+            assert_eq!(state.scheduler.stats().admission_deferred_state, 1);
+            assert_eq!(state.scheduler.stats().admission_deferred_blocks, 0);
+        }
+
+        // Case 3: Unified-memory candidate_state_bytes pushes total over while
+        // KV blocks alone fit -> `admission_deferred_state == 1`.
+        {
+            let (mut state, snapshot, bpb) = make_fixed_state(100, 0);
+            let plan = state
+                .try_reserve_with_policy_inner(
+                    2,
+                    2,
+                    5u64.saturating_mul(bpb),
+                    0,
+                    snapshot,
+                    true,
+                    true,
+                    0,
+                    None,
+                    None,
+                    GrowthCopyStateBudgetBackend::release_scheduled_cache,
+                )
+                .expect("unified-state defer");
+            assert!(matches!(plan.outcome, MemoryReserveOutcome::Defer));
+            assert_eq!(state.scheduler.stats().admission_deferred_state, 1);
+            assert_eq!(state.scheduler.stats().admission_deferred_blocks, 0);
+        }
+
+        // Case 4: Reject (`may_wait = false`) does not increment either deferral counter.
+        {
+            let (mut state, snapshot, _bpb) = make_fixed_state(100, 0);
+            let plan = state
+                .try_reserve_with_policy_inner(
+                    2,
+                    8,
+                    0,
+                    0,
+                    snapshot,
+                    false,
+                    true,
+                    0,
+                    None,
+                    None,
+                    GrowthCopyStateBudgetBackend::release_scheduled_cache,
+                )
+                .expect("reject");
+            assert!(matches!(
+                plan.outcome,
+                MemoryReserveOutcome::Reject { total_blocks: 6 }
+            ));
+            assert_eq!(state.scheduler.stats().admission_deferred_blocks, 0);
+            assert_eq!(state.scheduler.stats().admission_deferred_state, 0);
+        }
+    }
+
+    /// Regression for Codex Finding 3: when `project_own_stale_release` computes
+    /// a non-zero `own_transfer` (cached blocks on the owner's idle stale table
+    /// colliding with `stored_credit`) and the reservation ALREADY fits without
+    /// releasing that stale table (`release_own_stale == false`), telemetry must
+    /// record the actual unprojected `reservation_blocks` (not overstated by
+    /// `own_transfer`) on both the main-loop and post-grow admission paths.
+    #[test]
+    fn admission_telemetry_uses_actual_reservation_when_own_stale_not_released() {
+        if mlx_paged_attn::metal::MetalState::get().is_err() {
+            return;
+        }
+        // Helper: seed idle seq 1 with 1 uncached block (newly_free = 1) + 2 cached
+        // blocks (newly_cache_only = 2) so releasing seq 1 yields `net_gain >= 1`
+        // AND `own_transfer = min(2, stored_credit) = 2`.
+        let make_stale_owner_state = |initial_blocks: u32, max_blocks: u32| {
+            let recency = Arc::new(mlx_paged_attn::CacheRecency::new());
+            let mut adapter = tiny_paged_adapter_with(recency, initial_blocks, max_blocks);
+            adapter.set_extent_growth(4);
+            let bpb = adapter.bytes_per_block().expect("bytes per block");
+            let tokens: Vec<u32> = (100..136).collect(); // 2 full blocks (32 tok) + 1 partial (4 tok)
+            adapter.reset_for_new_request(1).expect("seq 1");
+            assert_eq!(
+                adapter.allocate_suffix_blocks(tokens.len() as u32).unwrap(),
+                3
+            );
+            adapter.record_tokens(&tokens).unwrap();
+            assert_eq!(adapter.register_full_blocks_for_reuse(&[], 0).unwrap(), 2);
+            // Seq 1 stays allocated/idle (3 held blocks: 2 cached + 1 uncached).
+            let (newly_free, newly_cache_only) = adapter.releasable_block_counts_of(&[1]);
+            assert_eq!((newly_free, newly_cache_only), (1, 2));
+
+            let backend = GrowthCopyStateBudgetBackend {
+                adapter,
+                base_budget_bytes: 1_000u64.saturating_mul(bpb),
+                base_held_state_bytes: 0,
+                reclaimable_prefix_state_bytes: 0,
+                peer_held_state: HashMap::new(),
+                full_layers: 4,
+                allow_extent_reclaim: false,
+                reclaim_drops_media_prefix: false,
+                media_prefix_ready: true,
+                snapshot_total_cap: None,
+                reclaim_calls: 0,
+                cached_history: Vec::new(),
+            };
+            let state = HybridSchedulerState::new(backend).expect("scheduler state");
+            let snapshot = state
+                .inner
+                .scheduler_cache_snapshot()
+                .expect("snapshot")
+                .expect("some snapshot");
+            (state, snapshot, bpb)
+        };
+
+        // 1. Main-loop Admitted path: pool has 10 total, 7 free (3 held by idle seq 1).
+        //    `reservation_blocks = 3`, `stored_credit = 2` -> `own_transfer = 2`
+        //    (projected reservation = 5), fits WITHOUT releasing seq 1 (`3 <= 7`).
+        {
+            let (mut state, snapshot, bpb) = make_stale_owner_state(10, 10);
+            assert_eq!(snapshot.blocks.free_blocks, 7);
+            let plan = state
+                .try_reserve_with_policy_inner(
+                    1,
+                    3,
+                    0,
+                    0,
+                    snapshot,
+                    false,
+                    true,
+                    2,
+                    None,
+                    None,
+                    GrowthCopyStateBudgetBackend::release_scheduled_cache,
+                )
+                .expect("main-loop admit");
+            assert!(matches!(plan.outcome, MemoryReserveOutcome::Admitted));
+            assert!(
+                !plan.release_own_stale,
+                "must fit without releasing idle seq 1's stale table"
+            );
+            assert_eq!(state.scheduler.stats().free_blocks, 7);
+            assert_eq!(
+                state.scheduler.stats().reserved_blocks,
+                3,
+                "reserved_blocks must reflect actual reservation (3), not projected 3 + own_transfer(2)"
+            );
+            assert_eq!(state.scheduler.stats().reserved_block_bytes, 3 * bpb);
+        }
+
+        // 2. Post-grow Admitted path: pool starts at 6 total, 3 free (3 held by idle seq 1),
+        //    max = 12, extent = 4. Request wants `reservation_blocks = 5`, `stored_credit = 2`
+        //    (`own_transfer = 2`, projected = 7 > 3+3). Pool grows 6 -> 10 (7 free), after which
+        //    actual reservation `5 <= 7` fits WITHOUT releasing seq 1!
+        {
+            let (mut state, snapshot, bpb) = make_stale_owner_state(6, 12);
+            assert_eq!(snapshot.blocks.free_blocks, 3);
+            let plan = state
+                .try_reserve_with_policy_inner(
+                    1,
+                    5,
+                    0,
+                    0,
+                    snapshot,
+                    false,
+                    true,
+                    2,
+                    None,
+                    None,
+                    GrowthCopyStateBudgetBackend::release_scheduled_cache,
+                )
+                .expect("post-grow admit");
+            assert!(matches!(plan.outcome, MemoryReserveOutcome::Admitted));
+            assert!(
+                !plan.release_own_stale,
+                "post-grow pool (7 free) must fit 5 blocks without releasing stale table"
+            );
+            assert_eq!(state.inner.adapter.block_capacity(), 10);
+            assert_eq!(state.scheduler.stats().block_capacity, 10);
+            assert_eq!(state.scheduler.stats().free_blocks, 7);
+            assert_eq!(
+                state.scheduler.stats().reserved_blocks,
+                5,
+                "post-grow reserved_blocks must reflect actual reservation (5), not projected 5 + own_transfer(2)"
+            );
+            assert_eq!(state.scheduler.stats().reserved_block_bytes, 5 * bpb);
+        }
     }
 }

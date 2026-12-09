@@ -859,13 +859,13 @@ impl Inner {
         })
     }
 
-    /// Batched inline MTP proposal for `W = 2..=4` concurrent lanes at
+    /// Batched inline MTP proposal for `W = 2..=8` concurrent lanes at
     /// `depth = 1..=3`.
     ///
     /// Runs step 0 batched across all `W` lanes (ONE `blk.40` + `lm_head_greedy`
     /// pass + ONE GPU sync), applies per-lane `CopyHistory` short-circuiting
     /// capped so total verify rows stay within `VERIFY_LANE_MAX_TOTAL_ROWS`
-    /// (`16`), and runs steps `1..max_neural_steps` batched across only the
+    /// (`32`), and runs steps `1..max_neural_steps` batched across only the
     /// subset of lanes that still need further neural drafts (or solo
     /// `draft_step_greedy_window` when 1 lane remains). Falls back cleanly to
     /// per-lane [`Self::propose_mtp_owner`] for mixed/sampled/confidence waves
@@ -1386,8 +1386,8 @@ impl Inner {
         }
 
         // Fast path 2 (Wave 2): unified batched multi-lane & solo speculative
-        // verify (`L = 1..=4`, `total_rows <= 16`) -> ONE 48-layer `verify_lanes`
-        // pass with deferred-fold GDN (36 dispatches/wave), batched PLE (1 pre-conv),
+        // verify (`L = 1..=8`, `total_rows <= 32`) -> ONE 48-layer `verify_lanes`
+        // pass with deferred-fold GDN, batched PLE (1 pre-conv),
         // batched paged QSA (12 dispatches/wave, 0 gather copies), and zero-clone
         // `VerifyLaneTicket` (zero `DecoderState` clones!).
         if !rows.is_empty()

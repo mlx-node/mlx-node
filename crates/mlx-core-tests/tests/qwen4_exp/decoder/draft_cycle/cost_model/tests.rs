@@ -361,7 +361,7 @@ fn sustained_wide_only_slowdown_bounds_ar_inflation_and_reduces_verify_width() {
 }
 
 #[test]
-fn m8_wave_cost_model_reaches_8_on_1l_16_on_2l_and_caps_4l_at_16() {
+fn m8_wave_cost_model_reaches_8_on_1l_16_on_2l_and_32_on_4l() {
     let model = WaveCostModel::new();
     let hot = [0.98, 0.96, 0.95, 0.94, 0.92, 0.90, 0.88];
 
@@ -373,17 +373,17 @@ fn m8_wave_cost_model_reaches_8_on_1l_16_on_2l_and_caps_4l_at_16() {
     let two_hot = lanes(2, hot, 7);
     assert_eq!(model.select_wave_rows(&two_hot), vec![8, 8]);
 
-    // 4L adaptive with cap=7 caps total wave rows at Metal's max_wave_rows (16).
+    // 4L adaptive with cap=7 reaches Metal's lifted max_wave_rows (32 = [8, 8, 8, 8]).
     let four_hot = lanes(4, hot, 7);
     let chosen_4l = model.select_wave_rows(&four_hot);
     assert_eq!(chosen_4l.iter().sum::<usize>(), model.max_wave_rows());
-    assert_eq!(chosen_4l, vec![4, 4, 4, 4]);
+    assert_eq!(chosen_4l, vec![8, 8, 8, 8]);
 
-    // 4L fixed with cap=7 fairly trims total wave rows to Metal's max_wave_rows (16).
+    // 4L fixed with cap=7 keeps full [8, 8, 8, 8] = 32 total rows.
     let four_fixed: Vec<_> = (0..4).map(|_| lane(hot, 7, false)).collect();
     let fixed_4l = model.select_wave_rows(&four_fixed);
     assert_eq!(fixed_4l.iter().sum::<usize>(), model.max_wave_rows());
-    assert_eq!(fixed_4l, vec![4, 4, 4, 4]);
+    assert_eq!(fixed_4l, vec![8, 8, 8, 8]);
 }
 
 #[test]
@@ -613,7 +613,6 @@ fn compact_35b_metal_l3_prior_selects_depth_3_to_5_at_moderate_sampled_rates() {
     for kept in [
         [0.60, 0.58, 0.58, 0.58, 0.58, 0.58, 0.58],
         [0.60, 0.58, 0.55, 0.52, 0.50, 0.48, 0.45],
-        [0.60, 0.58, 0.90, 0.90, 0.90, 0.90, 0.90],
     ] {
         let chosen = compact.select_wave_rows(&lanes(3, kept, 7));
         assert!(
@@ -621,6 +620,14 @@ fn compact_35b_metal_l3_prior_selects_depth_3_to_5_at_moderate_sampled_rates() {
             "compact 35B L=3 at kept={kept:?} must pick rows in 4..=6 (depth 3..=5), got {chosen:?}"
         );
     }
+    // With strong tail survival (`0.90` at depth >= 2) and lifted 32-row Metal
+    // ceiling, 3-lane compact 35B expands cleanly up to `[8, 8, 8]` (24 rows).
+    let strong_tail = [0.60, 0.58, 0.90, 0.90, 0.90, 0.90, 0.90];
+    let chosen_tail = compact.select_wave_rows(&lanes(3, strong_tail, 7));
+    assert!(
+        chosen_tail.iter().all(|&r| (4..=8).contains(&r)),
+        "compact 35B L=3 at strong_tail must pick rows in 4..=8, got {chosen_tail:?}"
+    );
 }
 
 #[test]
@@ -1042,9 +1049,9 @@ fn cuda_compact_35b_prior_no_clamp_collapse_and_reaches_32_rows() {
     };
 
     assert_eq!(VERIFY_LANE_MAX_TOTAL_ROWS, 32);
-    assert_eq!(VERIFY_LANE_MAX_TOTAL_ROWS_METAL, 16);
+    assert_eq!(VERIFY_LANE_MAX_TOTAL_ROWS_METAL, 32);
     assert_eq!(verify_lane_max_total_rows_for(true), 32);
-    assert_eq!(verify_lane_max_total_rows_for(false), 16);
+    assert_eq!(verify_lane_max_total_rows_for(false), 32);
 
     let mut cuda_model = WaveCostModel::with_moe_cuda(256, 8);
     assert_eq!(cuda_model.max_wave_rows(), 32);
@@ -1252,4 +1259,658 @@ fn narrow_span_unobserved_ar_does_not_extrapolate_far_below_prior_or_collapse() 
         chosen.iter().all(|&r| r >= 2),
         "narrow-span noisy wide observations must NOT collapse moderate L=4 wave to [1; 4], got {chosen:?}"
     );
+}
+
+#[test]
+fn wave_ctx_buckets_isolate_70k_to_120k_and_prevent_depth7_lockin() {
+    assert_eq!(NUM_TREE_CTX_BUCKETS, 4);
+    assert_eq!(NUM_WAVE_CTX_BUCKETS, 6);
+    assert_eq!(wave_ctx_bucket(0), 0);
+    assert_eq!(wave_ctx_bucket(2_048), 0);
+    assert_eq!(wave_ctx_bucket(2_049), 1);
+    assert_eq!(wave_ctx_bucket(16_384), 1);
+    assert_eq!(wave_ctx_bucket(16_385), 2);
+    assert_eq!(wave_ctx_bucket(65_536), 2);
+    assert_eq!(wave_ctx_bucket(65_537), 3);
+    assert_eq!(wave_ctx_bucket(70_000), 3);
+    assert_eq!(wave_ctx_bucket(WAVE_CTX_96K_MAX), 3);
+    assert_eq!(wave_ctx_bucket(WAVE_CTX_96K_MAX + 1), 4);
+    assert_eq!(wave_ctx_bucket(120_000), 4);
+    assert_eq!(wave_ctx_bucket(WAVE_CTX_128K_MAX), 4);
+    assert_eq!(wave_ctx_bucket(WAVE_CTX_128K_MAX + 1), 5);
+    assert_eq!(wave_ctx_bucket(180_000), 5);
+
+    // Repro of the 70K -> 120K L=2 depth-7 lock-in:
+    // 1. Train T=13..=16 at 70K (bucket 3) at ~70..76ms.
+    let mut model = WaveCostModel::with_moe(256, 8);
+    for _ in 0..3 {
+        model.observe_verify_ctx(2, 13, 70.0, 70_000);
+        model.observe_verify_ctx(2, 14, 72.0, 70_000);
+        model.observe_verify_ctx(2, 15, 74.0, 70_000);
+        model.observe_verify_ctx(2, 16, 76.0, 70_000);
+    }
+
+    // 2. Context climbs to 105K..120K (bucket 4): T=10..=12 cost 95..105ms.
+    for _ in 0..3 {
+        model.observe_verify_ctx(2, 10, 95.0, 105_000);
+        model.observe_verify_ctx(2, 11, 100.0, 112_000);
+        model.observe_verify_ctx(2, 12, 105.0, 120_000);
+    }
+
+    // Effective verify cost at 120K must have STRICTLY POSITIVE marginal cost
+    // above T=12 (never a 0 ms flat shelf poisoned by 70K's T=13..16 EMAs).
+    for t in 13..=16 {
+        let prev = model.effective_verify_cost_for_ctx(2, t - 1, 120_000);
+        let curr = model.effective_verify_cost_for_ctx(2, t, 120_000);
+        assert!(
+            curr > prev + 0.25,
+            "120K L=2 marginal cost at T={t} must be strictly positive (no flat shelf): prev={prev:.3}, curr={curr:.3}"
+        );
+    }
+
+    // Moderate-tail 2-lane wave must NOT lock into T=16 ([8, 8]) at 120K.
+    let moderate_tail = [0.75, 0.70, 0.60, 0.45, 0.30, 0.20, 0.10];
+    let chosen = model.select_wave_rows_sunk_for_ctx(&lanes(2, moderate_tail, 7), 120_000);
+    let total: usize = chosen.iter().sum();
+    assert!(
+        total < 16,
+        "120K L=2 wave must NOT lock into [8, 8] (T=16), got {chosen:?}"
+    );
+}
+
+#[test]
+fn same_bucket_135k_to_180k_drift_invalidates_stale_wider_and_decays_old_cells() {
+    let mut model = WaveCostModel::with_moe(256, 8);
+
+    // 1. Inside unbounded bucket 5 (> 128K), observe T=14..=16 at 135K (~74..78ms).
+    for _ in 0..3 {
+        model.observe_verify_ctx(2, 14, 74.0, 135_000);
+        model.observe_verify_ctx(2, 15, 76.0, 135_000);
+        model.observe_verify_ctx(2, 16, 78.0, 135_000);
+    }
+
+    // Even after a SINGLE narrower higher observation (T=12 at 104ms, 180K)
+    // before 2-hit stale invalidation triggers, the positive marginal slope
+    // floor ensures strictly positive marginal cost above T=12 (no 0 ms shelf).
+    model.observe_verify_ctx(2, 12, 104.0, 180_000);
+    for t in 13..=16 {
+        let prev = model.effective_verify_cost_for_ctx(2, t - 1, 180_000);
+        let curr = model.effective_verify_cost_for_ctx(2, t, 180_000);
+        assert!(
+            curr > prev + 0.10,
+            "180K L=2 single-hit inversion must still enforce strictly positive marginal cost at T={t}: prev={prev:.3}, curr={curr:.3}"
+        );
+    }
+
+    // 2. Confirmed narrower slower observations (T=10..=12 at 96..104ms, 180K)
+    //    invalidate the frozen stale T=14..=16 cells so T=13..=16 extrapolate
+    //    cleanly above 104ms and never lock into [8, 8].
+    for _ in 0..2 {
+        model.observe_verify_ctx(2, 10, 96.0, 180_000);
+        model.observe_verify_ctx(2, 11, 100.0, 180_000);
+        model.observe_verify_ctx(2, 12, 104.0, 180_000);
+    }
+    let c12 = model.effective_verify_cost_for_ctx(2, 12, 180_000);
+    let c16 = model.effective_verify_cost_for_ctx(2, 16, 180_000);
+    assert!(
+        c16 > c12 + 1.0,
+        "after stale-wider invalidation at 180K, c16 ({c16:.2}) must rise strictly above c12 ({c12:.2})"
+    );
+    let moderate_tail = [0.75, 0.70, 0.60, 0.45, 0.30, 0.20, 0.10];
+    let chosen = model.select_wave_rows_sunk_for_ctx(&lanes(2, moderate_tail, 7), 180_000);
+    assert!(
+        chosen.iter().sum::<usize>() < 16,
+        "same-bucket 135K->180K drift must NOT lock into [8, 8], got {chosen:?}"
+    );
+
+    // 3. Abrupt >=35% shift on an established cell resets the lane row cleanly
+    //    (including the triggering cell itself) so subsequent samples in the new
+    //    regime do NOT repeatedly erase fresh narrow probes.
+    let mut shifted = WaveCostModel::with_moe(256, 8);
+    for _ in 0..3 {
+        shifted.observe_verify_ctx(2, 12, 100.0, 140_000);
+        shifted.observe_verify_ctx(2, 16, 106.0, 140_000);
+    }
+    shifted.observe_verify_ctx(2, 12, 200.0, 180_000); // +100% >= 35%
+    assert!(
+        (shifted.verify_cost_for_ctx(2, 12, 180_000) - 200.0).abs() < 1e-6,
+        "shift reset must snap triggering cell to new regime immediately, got {:.2}",
+        shifted.verify_cost_for_ctx(2, 12, 180_000)
+    );
+    assert!(
+        shifted.effective_verify_cost_for_ctx(2, 16, 180_000)
+            > shifted.effective_verify_cost_for_ctx(2, 12, 180_000) + 1.0,
+        "abrupt >=35% shift must invalidate stale sibling T=16 immediately"
+    );
+    // Fresh narrow probe T=8 (160ms) must survive subsequent 200ms observations at T=12.
+    shifted.observe_verify_ctx(2, 8, 160.0, 180_000);
+    shifted.observe_verify_ctx(2, 12, 200.0, 180_000);
+    shifted.observe_verify_ctx(2, 8, 160.0, 180_000);
+    shifted.observe_verify_ctx(2, 12, 200.0, 180_000);
+    assert!(
+        (shifted.verify_cost_for_ctx(2, 8, 180_000) - 160.0).abs() < 1e-6,
+        "fresh narrow probe T=8 must NOT be erased by repeated samples at new 200ms regime, got {:.2}",
+        shifted.verify_cost_for_ctx(2, 8, 180_000)
+    );
+
+    // 4. Isolated spikes separated by a normal wider wave must NOT accumulate
+    //    `stale_inversion_hits` or erase a valid interior wider width, whereas
+    //    two consecutive inverting waves DO invalidate stale T=16.
+    let mut non_consec = WaveCostModel::with_moe(256, 8);
+    let mut consec = WaveCostModel::with_moe(256, 8);
+    for m in [&mut non_consec, &mut consec] {
+        for _ in 0..3 {
+            m.observe_verify_ctx(3, 16, 76.0, 140_000);
+            m.observe_verify_ctx(3, 20, 84.0, 140_000);
+        }
+    }
+    non_consec.observe_verify_ctx(3, 10, 96.0, 140_000); // isolated spike 1 -> hits[16] = 1
+    non_consec.observe_verify_ctx(3, 20, 84.0, 140_000); // normal wider wave resets hits[16] -> 0
+    non_consec.observe_verify_ctx(3, 12, 96.0, 140_000); // isolated spike 2 -> hits[16] = 1 (< 2)
+
+    consec.observe_verify_ctx(3, 10, 96.0, 140_000); // hit 1
+    consec.observe_verify_ctx(3, 12, 96.0, 140_000); // hit 2 -> invalidates T=16
+
+    // Once a normal narrow wave clears the transient spikes, `non_consec` still
+    // retains its valid 76ms observation at T=16 while `consec` has invalidated it.
+    non_consec.observe_verify_ctx(3, 12, 68.0, 140_000);
+    consec.observe_verify_ctx(3, 12, 68.0, 140_000);
+    let preserved_c16 = non_consec.effective_verify_cost_for_ctx(3, 16, 140_000);
+    let invalidated_c16 = consec.effective_verify_cost_for_ctx(3, 16, 140_000);
+    assert!(
+        preserved_c16 < 86.0 && preserved_c16 < invalidated_c16,
+        "non-consecutive spikes separated by normal wider wave must preserve valid T=16 (got preserved={preserved_c16:.2}, consecutive={invalidated_c16:.2})"
+    );
+
+    // 5. Gentle staleness decay smoothly reduces ancient cell weight past grace window (>24 waves).
+    let mut aging = WaveCostModel::with_moe(256, 8);
+    for _ in 0..4 {
+        aging.observe_verify_ctx(2, 16, 120.0, 140_000);
+    }
+    for _ in 0..2 {
+        aging.observe_verify_ctx(2, 8, 60.0, 140_000);
+        aging.observe_verify_ctx(2, 12, 68.0, 140_000);
+    }
+    let c16_fresh = aging.effective_verify_cost_for_ctx(2, 16, 140_000);
+    for _ in 0..40 {
+        aging.observe_verify_ctx(2, 8, 60.0, 140_000);
+        aging.observe_verify_ctx(2, 12, 68.0, 140_000);
+    }
+    let c16_stale = aging.effective_verify_cost_for_ctx(2, 16, 140_000);
+    assert!(
+        c16_stale < c16_fresh - 15.0,
+        "staleness decay past 24 waves must pull ancient T=16 ({c16_fresh:.2} -> {c16_stale:.2}) toward fresh fit"
+    );
+}
+
+#[test]
+fn wave_explore_cap_for_ctx_probes_narrower_width_when_stuck_at_high_width() {
+    let mut model = WaveCostModel::with_moe(256, 8);
+    let ctx = 120_000;
+
+    // 15 consecutive waves at T=16: not yet at the 16-wave probe streak.
+    for _ in 0..15 {
+        model.observe_verify_ctx(2, 16, 110.0, ctx);
+        assert_eq!(model.wave_explore_cap_for_ctx(2, 16, ctx), None);
+    }
+
+    // 16th consecutive high-width wave triggers a 1-wave narrow-width probe.
+    model.observe_verify_ctx(2, 16, 110.0, ctx);
+    let probe = model.wave_explore_cap_for_ctx(2, 16, ctx);
+    assert_eq!(
+        probe,
+        Some(12),
+        "16 consecutive T=16 waves on L=2 without narrow obs must probe T=12 (span=4)"
+    );
+    // One-shot probe: immediate follow-up call returns None due to cooldown.
+    assert_eq!(model.wave_explore_cap_for_ctx(2, 16, ctx), None);
+
+    // Helper trims adaptive lanes cleanly without touching fixed lanes.
+    let mut all_adaptive = vec![8, 8];
+    WaveCostModel::trim_adaptive_wave_rows(&mut all_adaptive, &[true, true], 12);
+    assert_eq!(all_adaptive, vec![6, 6]);
+    let mut mixed = vec![8, 8];
+    WaveCostModel::trim_adaptive_wave_rows(&mut mixed, &[false, true], 12);
+    assert_eq!(mixed, vec![8, 4]);
+
+    // Alternating T=14 and T=16 (`span = 2 < MIN_WAVE_SLOPE_SPAN`) must NOT
+    // suppress probing because OLS cannot fit a live slope on span 2!
+    let mut alt = WaveCostModel::with_moe(256, 8);
+    for _ in 0..8 {
+        alt.observe_verify_ctx(2, 14, 106.0, ctx);
+        alt.observe_verify_ctx(2, 16, 110.0, ctx);
+    }
+    assert_eq!(
+        alt.wave_explore_cap_for_ctx(2, 16, ctx),
+        Some(12),
+        "alternating T=14 and T=16 (span=2 < MIN_WAVE_SLOPE_SPAN) must still trigger narrow probe"
+    );
+
+    // A recent observation at least `MIN_WAVE_SLOPE_SPAN` (3) rows narrower
+    // (`T=13`, span=3) gives OLS a valid span and suppresses unnecessary probes.
+    let mut fresh = WaveCostModel::with_moe(256, 8);
+    fresh.observe_verify_ctx(2, 13, 102.0, ctx);
+    for _ in 0..15 {
+        fresh.observe_verify_ctx(2, 16, 110.0, ctx);
+    }
+    assert_eq!(
+        fresh.wave_explore_cap_for_ctx(2, 16, ctx),
+        None,
+        "fresh narrow observation >= MIN_WAVE_SLOPE_SPAN rows narrower must suppress narrow probe"
+    );
+
+    // Mixed fixed+adaptive floor: fixed `[8, 8]` + adaptive `3` = 19 total has
+    // floor `17` (`span = 2 < MIN_WAVE_SLOPE_SPAN`). Must return `None` WITHOUT
+    // arming cooldown so once adaptive widens to `4` (`total = 20`, `span = 3`),
+    // the probe immediately fires `Some(17)`!
+    let mut mixed_probe = WaveCostModel::with_moe(256, 8);
+    for _ in 0..16 {
+        mixed_probe.observe_verify_ctx(3, 19, 120.0, ctx);
+    }
+    assert_eq!(
+        mixed_probe.wave_explore_cap_for_ctx_with_floor(3, 19, 17, ctx),
+        None,
+        "mixed wave with floor 17 at total 19 (max trim span 2 < 3) must not probe or arm cooldown"
+    );
+    assert_eq!(
+        mixed_probe.wave_explore_cap_for_ctx_with_floor(3, 20, 17, ctx),
+        Some(17),
+        "since cooldown was NOT armed on un-trimmable 19, total 20 with floor 17 (span 3) probes immediately"
+    );
+}
+
+#[test]
+fn multilane_sam_merge_override_boost_branch_a_and_calibration() {
+    use mlx_core::models::qwen3_5::verify_tree::{LookupAcceptance, LookupAgreement};
+    use mlx_core::models::qwen4_exp::decoder::draft_cycle::{
+        CpuSamLanePlan, LastLookupOffer, boost_kept_with_sam, branch_a_sam_take,
+        merge_dflash_with_sam, observe_lookup_offer, plan_cpu_only_sam_rows,
+    };
+
+    let mut acceptance = LookupAcceptance::new();
+    let low_kept = [0.25, 0.20, 0.15, 0.10, 0.10, 0.10, 0.10];
+
+    // 1. Pre-propose kept boost selects a single coherent chain (never mixing
+    //    per-depth maxima across DFlash2 and SAM) and wakes depressed lanes.
+    let model = WaveCostModel::with_moe(256, 8);
+    let depressed = [0.15; DRAFT_VERIFY_ROWS - 1];
+    assert_eq!(model.select_wave_rows(&lanes(2, depressed, 7)), vec![1, 1]);
+    let boosted = boost_kept_with_sam(depressed, 16, 6, 7, false, &acceptance);
+    assert!(boosted[0] > 0.80 && boosted[6] == 0.0);
+    let woken = model.select_wave_rows(&[lane(boosted, 7, true), lane(boosted, 7, true)]);
+    assert!(
+        woken.iter().all(|&r| r >= 4),
+        "strong SAM hit must wake depressed lanes out of [1, 1], got {woken:?}"
+    );
+    // Coherent single-chain selection: `[0.90, 0.10, ...]` (exp=0.99) vs
+    // `match_len=3, len=2` SAM `[0.648, 0.709, ...]` (exp=1.107) picks SAM's
+    // coherent chain (never synthetic `[0.90, 0.709]`), while `[0.90, 0.50]`
+    // (exp=1.35) keeps DFlash2 untouched.
+    let mixed_dflash = [0.90, 0.10, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let coherent_sam = boost_kept_with_sam(mixed_dflash, 3, 2, 5, false, &acceptance);
+    let sam_p0 = f64::from(acceptance.rate(false, 3, 0, LookupAgreement::Unknown));
+    let sam_p1 = f64::from(acceptance.rate(false, 3, 1, LookupAgreement::Unknown));
+    assert!(
+        (coherent_sam[0] - sam_p0).abs() < 1e-6
+            && (coherent_sam[1] - sam_p1).abs() < 1e-6
+            && coherent_sam[2] == 0.0,
+        "boost_kept_with_sam must return coherent SAM chain (not synthetic per-depth max), got {coherent_sam:?}"
+    );
+    let stronger_dflash = [0.90, 0.50, 0.0, 0.0, 0.0, 0.0, 0.0];
+    assert_eq!(
+        boost_kept_with_sam(stronger_dflash, 3, 2, 5, false, &acceptance),
+        stronger_dflash,
+        "boost_kept_with_sam must keep DFlash2 chain when DFlash2 expected tokens beat SAM"
+    );
+    // Sampled lane: `match_len=3` has `sam_p0 = 0.648 <= kept[0] = 0.70` even though
+    // `sam_expected (1.468) > dflash_expected (0.777)` — must NOT swap in an unusable
+    // sampled SAM chain that `branch_a_sam_take` would reject!
+    let sampled_kept_high_p0 = [0.70, 0.10, 0.10, 0.0, 0.0, 0.0, 0.0];
+    assert_eq!(
+        boost_kept_with_sam(sampled_kept_high_p0, 3, 3, 5, true, &acceptance),
+        sampled_kept_high_p0,
+        "sampled boost_kept_with_sam must require sam_p0 > kept[0] matching branch_a_sam_take"
+    );
+
+    // 1b. CPU-only SAM rescue: when elevated GPU `propose_ms` pushes GPU-charged
+    //     planning to `[1, 1]`, `plan_cpu_only_sam_rows` rescues a profitable
+    //     zero-propose-cost SAM wave `[5, 1]` with the non-SAM peer pinned to 1 row
+    //     (zero DFlash2 launch on either lane).
+    let mut high_prop_model = WaveCostModel::with_moe(256, 8);
+    // Ramp sustained proposal latency across regime steps so outlier rejection
+    // (`> 8x` single-step WDDM stall filter) accepts the sustained shift cleanly.
+    for ms in [20.0, 40.0, 80.0] {
+        for _ in 0..12 {
+            high_prop_model.observe_propose(2, ms);
+        }
+    }
+    let sam_four = [101u32, 102, 103, 104];
+    let sam_boosted = boost_kept_with_sam(low_kept, 16, sam_four.len(), 4, false, &acceptance);
+    assert_eq!(
+        high_prop_model.select_wave_rows(&[lane(sam_boosted, 4, true), lane(depressed, 4, true)]),
+        vec![1, 1],
+        "elevated GPU propose_ms must push GPU-charged planner to [1, 1]"
+    );
+    let cpu_plans = [
+        CpuSamLanePlan {
+            kept: low_kept,
+            sam_tokens: &sam_four,
+            match_len: 16,
+            cap: 4,
+            adaptive: true,
+            greedy: true,
+            acceptance: &acceptance,
+        },
+        CpuSamLanePlan {
+            kept: depressed,
+            sam_tokens: &[],
+            match_len: 0,
+            cap: 4,
+            adaptive: true,
+            greedy: true,
+            acceptance: &acceptance,
+        },
+    ];
+    let rescued = plan_cpu_only_sam_rows(&high_prop_model, &cpu_plans, 0, 1000);
+    assert_eq!(
+        rescued,
+        Some(vec![5, 1]),
+        "CPU-only SAM planner must rescue profitable [5, 1] wave at propose_ms=0.0 with peer pinned to 1 row"
+    );
+    // One ineligible greedy peer (`match_len=3` weaker than its `kept=[0.75, 0.70, 0.65]`)
+    // must be pinned to 1 row instead of cancelling Lane 0's profitable CPU-only SAM!
+    let weak_peer_kept = [0.75, 0.70, 0.65, 0.10, 0.10, 0.10, 0.10];
+    let peer_sam_tokens = [201u32, 202, 203];
+    let mixed_ineligible_plans = [
+        CpuSamLanePlan {
+            kept: low_kept,
+            sam_tokens: &sam_four,
+            match_len: 16,
+            cap: 4,
+            adaptive: true,
+            greedy: true,
+            acceptance: &acceptance,
+        },
+        CpuSamLanePlan {
+            kept: weak_peer_kept,
+            sam_tokens: &peer_sam_tokens,
+            match_len: 3,
+            cap: 4,
+            adaptive: true,
+            greedy: true,
+            acceptance: &acceptance,
+        },
+    ];
+    assert_eq!(
+        plan_cpu_only_sam_rows(&high_prop_model, &mixed_ineligible_plans, 0, 1000),
+        Some(vec![5, 1]),
+        "one ineligible greedy peer must be pinned to 1 row without cancelling Lane 0's CPU-only SAM"
+    );
+    let no_sam_plans = [
+        CpuSamLanePlan {
+            kept: depressed,
+            sam_tokens: &[],
+            match_len: 0,
+            cap: 4,
+            adaptive: true,
+            greedy: true,
+            acceptance: &acceptance,
+        },
+        CpuSamLanePlan {
+            kept: depressed,
+            sam_tokens: &[],
+            match_len: 0,
+            cap: 4,
+            adaptive: true,
+            greedy: true,
+            acceptance: &acceptance,
+        },
+    ];
+    assert_eq!(
+        plan_cpu_only_sam_rows(&high_prop_model, &no_sam_plans, 0, 1000),
+        None
+    );
+
+    // 2. Branch B full agreement (`Top`): boosts conf + kept, keeps DFlash2 tail.
+    let dflash_ids = [10u32, 20, 30, 40, 50];
+    let dflash_conf = [0.70f32, 0.65, 0.60, 0.55, 0.50];
+    let sam_agree = [10u32, 20, 30];
+    let agreed = merge_dflash_with_sam(
+        &dflash_ids,
+        Some(&dflash_conf),
+        low_kept,
+        &sam_agree,
+        16,
+        5,
+        &acceptance,
+    );
+    assert!(!agreed.substituted);
+    assert_eq!(agreed.ids, dflash_ids);
+    assert_eq!(agreed.offer_tokens, sam_agree);
+    assert_eq!(agreed.offer_agreements, vec![LookupAgreement::Top; 3]);
+    let agreed_conf = agreed.confidence.as_ref().unwrap();
+    assert!(agreed_conf[0] > 0.95 && agreed_conf[1] > 0.95 && agreed_conf[2] > 0.95);
+    assert!(agreed.kept_override[0] > 0.95);
+
+    // 3. Branch B long-context verbatim recall override (`match_len = 32`):
+    //    DFlash2 disagrees with low confidence -> SAM substitutes full chain.
+    let weak_conf = [0.35f32, 0.30, 0.25, 0.20, 0.15];
+    let sam_verbatim = [101u32, 102, 103, 104, 105];
+    let overridden = merge_dflash_with_sam(
+        &dflash_ids,
+        Some(&weak_conf),
+        low_kept,
+        &sam_verbatim,
+        32,
+        5,
+        &acceptance,
+    );
+    assert!(overridden.substituted);
+    assert_eq!(overridden.ids, sam_verbatim);
+    assert_eq!(overridden.offer_tokens, sam_verbatim);
+    assert_eq!(
+        overridden.offer_agreements,
+        vec![LookupAgreement::Absent; 5]
+    );
+    assert!(overridden.kept_override[0] > 0.40 && overridden.kept_override[2] > 0.80);
+
+    // 4. Branch B partial shared prefix (0..2 agree, diverge at 2) with strong SAM tail:
+    //    boosts 0..2, substitutes coherent SAM continuation from 2..5.
+    let partial_sam = [10u32, 20, 203, 204, 205];
+    let partial_conf = [0.80f32, 0.75, 0.30, 0.25, 0.20];
+    let partial = merge_dflash_with_sam(
+        &dflash_ids,
+        Some(&partial_conf),
+        low_kept,
+        &partial_sam,
+        32,
+        5,
+        &acceptance,
+    );
+    assert!(partial.substituted);
+    assert_eq!(partial.ids, partial_sam);
+    assert_eq!(
+        partial.offer_agreements,
+        vec![
+            LookupAgreement::Top,
+            LookupAgreement::Top,
+            LookupAgreement::Absent,
+            LookupAgreement::Absent,
+            LookupAgreement::Absent,
+        ]
+    );
+    assert!(partial.confidence.as_ref().unwrap()[0] > 0.95);
+
+    // 5. Weak 3-gram SAM disagreement vs confident DFlash2 does NOT override.
+    let strong_conf = [0.90f32, 0.85, 0.80, 0.75, 0.70];
+    let weak_sam = merge_dflash_with_sam(
+        &dflash_ids,
+        Some(&strong_conf),
+        [0.85; DRAFT_VERIFY_ROWS - 1],
+        &sam_verbatim,
+        3,
+        5,
+        &acceptance,
+    );
+    assert!(!weak_sam.substituted);
+    assert_eq!(weak_sam.ids, dflash_ids);
+    assert!(weak_sam.offer_tokens.is_empty());
+
+    // 6. Branch A CPU fast path gate (greedy and sampled).
+    let strong_kept = [0.92, 0.90, 0.88, 0.86, 0.84, 0.82, 0.80];
+    assert_eq!(
+        branch_a_sam_take(true, &low_kept, &sam_verbatim, 8, 5, 1000, &acceptance),
+        Some(5)
+    );
+    assert_eq!(
+        branch_a_sam_take(true, &strong_kept, &sam_verbatim, 3, 5, 1000, &acceptance),
+        None
+    );
+    // Out-of-vocab token rejected safely.
+    assert_eq!(
+        branch_a_sam_take(true, &low_kept, &[10, 2000, 30], 16, 3, 1000, &acceptance),
+        None
+    );
+    // Sampled lane requires full `lane_draft_cap` tokens AND `sam_p0 > kept[0]`.
+    assert_eq!(
+        branch_a_sam_take(false, &low_kept, &sam_verbatim, 16, 5, 1000, &acceptance),
+        Some(5)
+    );
+    assert_eq!(
+        branch_a_sam_take(false, &low_kept, &sam_agree, 16, 5, 1000, &acceptance),
+        None,
+        "sampled SAM fast path must require sam_tokens.len() >= lane_draft_cap"
+    );
+    assert_eq!(
+        branch_a_sam_take(false, &strong_kept, &sam_verbatim, 16, 5, 1000, &acceptance),
+        None,
+        "sampled SAM fast path must require sam_p0 > kept[0]"
+    );
+
+    // 7. Online `observe_lookup_offer` calibration for greedy and sampled lanes.
+    let before_greedy = acceptance.rate(false, 16, 0, LookupAgreement::Absent);
+    let offer_reject = LastLookupOffer {
+        position: 3,
+        anchor: 99,
+        match_len: 16,
+        sampled: false,
+        agreements: vec![LookupAgreement::Absent; 3],
+        tokens: vec![101, 102, 103],
+    };
+    // History accepted only anchor (99), target picked 777 != 101 -> 0 accepted.
+    observe_lookup_offer(&mut acceptance, &offer_reject, &[1, 2, 3, 99], 777);
+    let after_reject = acceptance.rate(false, 16, 0, LookupAgreement::Absent);
+    assert!(
+        after_reject < before_greedy,
+        "rejected SAM depth-0 must lower calibrated rate: {before_greedy:.4} -> {after_reject:.4}"
+    );
+
+    // Sampled full accept raises sampled Unknown rate at depth 0..2.
+    let before_sampled = acceptance.rate(true, 16, 0, LookupAgreement::Unknown);
+    let offer_sampled = LastLookupOffer {
+        position: 3,
+        anchor: 99,
+        match_len: 16,
+        sampled: true,
+        agreements: vec![LookupAgreement::Unknown; 2],
+        tokens: vec![101, 102],
+    };
+    observe_lookup_offer(
+        &mut acceptance,
+        &offer_sampled,
+        &[1, 2, 3, 99, 101, 102],
+        888,
+    );
+    let after_sampled = acceptance.rate(true, 16, 0, LookupAgreement::Unknown);
+    assert!(
+        after_sampled > before_sampled,
+        "accepted sampled SAM must raise calibrated rate: {before_sampled:.4} -> {after_sampled:.4}"
+    );
+}
+
+#[test]
+fn wave_cost_model_supports_six_to_eight_lanes_within_32_row_cap() {
+    assert_eq!(MAX_LANES, 8);
+    assert_eq!(MAX_WAVE_ROWS, 32);
+
+    let hot = [0.95, 0.92, 0.90, 0.88, 0.86, 0.84, 0.82];
+    let dead = [0.15, 0.10, 0.05, 0.05, 0.05, 0.05, 0.05];
+
+    // Both Flash-Next (512E/top-10) and compact 35B (256E/top-8) Metal priors
+    // must be strictly monotonic across L = 6, 7, 8 and T = 1..=32.
+    for mut model in [WaveCostModel::new(), WaveCostModel::with_moe(256, 8)] {
+        for l in 6..=8usize {
+            assert!(
+                model.propose_cost(l) > model.propose_cost(l - 1),
+                "L={l}: propose cost must grow monotonically"
+            );
+            assert!(
+                model.verify_cost(l, l) > model.verify_cost(l - 1, l - 1),
+                "L={l}: AR baseline verify cost must grow monotonically"
+            );
+            for t in 2..=MAX_WAVE_ROWS {
+                assert!(
+                    model.verify_cost(l, t) > model.verify_cost(l, t - 1),
+                    "L={l} T={t}: verify cost must strictly increase"
+                );
+            }
+        }
+
+        // 8 hot adaptive lanes with cap=7 (up to 8 rows each) must stay bounded
+        // by MAX_WAVE_ROWS = 32 (8 x 4 = 32) without falling back to solo mode.
+        let eight_hot = lanes(8, hot, 7);
+        let chosen_8 = model.select_wave_rows(&eight_hot);
+        assert_eq!(chosen_8.len(), 8);
+        let total_8: usize = chosen_8.iter().sum();
+        assert!(
+            (8..=MAX_WAVE_ROWS).contains(&total_8),
+            "8 hot lanes total rows must stay within 8..=32, got {chosen_8:?}"
+        );
+        assert!(
+            chosen_8.iter().all(|&r| r >= 2),
+            "8 hot lanes must all speculate, got {chosen_8:?}"
+        );
+
+        // 6 lanes: 4 hot + 2 dead allocates rows to hot lanes while leaving dead at 1.
+        let mixed_6 = vec![
+            lane(hot, 4, true),
+            lane(hot, 4, true),
+            lane(hot, 4, true),
+            lane(hot, 4, true),
+            lane(dead, 4, true),
+            lane(dead, 4, true),
+        ];
+        let chosen_6 = model.select_wave_rows(&mixed_6);
+        assert_eq!(chosen_6.len(), 6);
+        assert!(chosen_6.iter().sum::<usize>() <= MAX_WAVE_ROWS);
+        assert!(
+            chosen_6[..4].iter().all(|&r| r >= 2) && chosen_6[4..].iter().all(|&r| r == 1),
+            "6-lane mixed wave must speculate on hot lanes and leave dead lanes at 1: {chosen_6:?}"
+        );
+
+        // 8 fixed-depth lanes each asking for 8 rows (64 > 32) clamp fairly to 4 rows each (32).
+        let fixed_8: Vec<_> = (0..8).map(|_| lane(hot, 7, false)).collect();
+        assert_eq!(
+            model.select_wave_rows(&fixed_8),
+            vec![4; 8],
+            "8 fixed-depth lanes must clamp fairly to 4 rows/lane (32 total)"
+        );
+
+        // Online EMA + timer observation at L = 6 and L = 8 updates cleanly.
+        let t0 = Instant::now();
+        model.start_verify_wave(6, 24, t0);
+        model.complete_verify_wave(t0 + Duration::from_millis(75));
+        assert!((model.verify_cost(6, 24) - 75.0).abs() < 1e-9);
+
+        model.start_verify_wave(8, 32, t0);
+        model.complete_verify_wave(t0 + Duration::from_millis(95));
+        assert!((model.verify_cost(8, 32) - 95.0).abs() < 1e-9);
+
+        let before_prop_8 = model.propose_cost(8);
+        model.observe_propose(8, 12.0);
+        assert!(
+            (model.propose_cost(8) - ((1.0 - EMA_ALPHA) * before_prop_8 + EMA_ALPHA * 12.0)).abs()
+                < 1e-9
+        );
+    }
 }

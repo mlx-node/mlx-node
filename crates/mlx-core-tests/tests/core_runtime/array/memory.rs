@@ -1,8 +1,9 @@
 use mlx_core::array::memory::{
     FreeReleasedSources, PAGED_PREFILL_CHUNK_SIZE_DEFAULT,
-    PRIVACY_FILTER_CACHE_CLEAR_INTERVAL_DEFAULT, TEST_CLEAR_CACHE_CALLS, materialize_weights,
-    parse_chunk_size, parse_privacy_filter_cache_clear_interval,
-    should_clear_for_privacy_filter_call,
+    PRIVACY_FILTER_CACHE_CLEAR_INTERVAL_DEFAULT, SoftTrimPhase, TEST_CLEAR_CACHE_CALLS,
+    TEST_SOFT_TRIM_CALLS, TEST_TRIM_CACHE_CALLS, materialize_weights,
+    metal_soft_trim_bounds_for_cap, parse_chunk_size, parse_privacy_filter_cache_clear_interval,
+    should_clear_for_privacy_filter_call, soft_trim_metal_cache, trim_cache, trim_cache_if_above,
 };
 use mlx_core::array::{DType, MxArray};
 
@@ -232,4 +233,155 @@ fn should_clear_for_privacy_filter_call_never_fires_for_nonpositive_interval() {
         assert!(!should_clear_for_privacy_filter_call(call, 0));
         assert!(!should_clear_for_privacy_filter_call(call, -1));
     }
+}
+
+#[test]
+fn metal_soft_trim_bounds_for_cap_enforces_2x_hysteresis_and_ceilings() {
+    const MIB: u64 = 1u64 << 20;
+    const GIB: u64 = 1u64 << 30;
+
+    // Zero cap drains immediately in both phases.
+    assert_eq!(
+        metal_soft_trim_bounds_for_cap(SoftTrimPhase::Decode, 0),
+        (0, 0)
+    );
+    assert_eq!(
+        metal_soft_trim_bounds_for_cap(SoftTrimPhase::Prefill, 0),
+        (0, 0)
+    );
+
+    // Tiny odd cap never violates target <= high_water.
+    for cap in [1, 2, 3, 7, 15] {
+        for phase in [SoftTrimPhase::Decode, SoftTrimPhase::Prefill] {
+            let (hi, lo) = metal_soft_trim_bounds_for_cap(phase, cap);
+            assert!(lo <= hi, "phase={phase:?} cap={cap}: lo={lo} > hi={hi}");
+        }
+    }
+
+    // Small decode-scoped cap (128 MiB): half / quarter.
+    assert_eq!(
+        metal_soft_trim_bounds_for_cap(SoftTrimPhase::Decode, 128 * MIB),
+        (64 * MIB, 32 * MIB)
+    );
+    assert_eq!(
+        metal_soft_trim_bounds_for_cap(SoftTrimPhase::Prefill, 128 * MIB),
+        (64 * MIB, 32 * MIB)
+    );
+
+    // 1 GiB tight-fit cap.
+    assert_eq!(
+        metal_soft_trim_bounds_for_cap(SoftTrimPhase::Decode, GIB),
+        (512 * MIB, 256 * MIB)
+    );
+    assert_eq!(
+        metal_soft_trim_bounds_for_cap(SoftTrimPhase::Prefill, GIB),
+        (512 * MIB, 256 * MIB)
+    );
+
+    // 2 GiB cap: Decode hits its (1 GiB, 512 MiB) ceiling.
+    assert_eq!(
+        metal_soft_trim_bounds_for_cap(SoftTrimPhase::Decode, 2 * GIB),
+        (GIB, 512 * MIB)
+    );
+    assert_eq!(
+        metal_soft_trim_bounds_for_cap(SoftTrimPhase::Prefill, 2 * GIB),
+        (GIB, 512 * MIB)
+    );
+
+    // 4 GiB steady-state cap: Decode stays at (1 GiB, 512 MiB), Prefill reaches (2 GiB, 1 GiB).
+    assert_eq!(
+        metal_soft_trim_bounds_for_cap(SoftTrimPhase::Decode, 4 * GIB),
+        (GIB, 512 * MIB)
+    );
+    assert_eq!(
+        metal_soft_trim_bounds_for_cap(SoftTrimPhase::Prefill, 4 * GIB),
+        (2 * GIB, GIB)
+    );
+
+    // 6 GiB (< 8 GiB): Prefill still caps at 2 GiB high-water.
+    assert_eq!(
+        metal_soft_trim_bounds_for_cap(SoftTrimPhase::Prefill, 6 * GIB),
+        (2 * GIB, GIB)
+    );
+
+    // >= 8 GiB explicit cap: Prefill lifts to (4 GiB, 2 GiB), Decode stays at (1 GiB, 512 MiB).
+    assert_eq!(
+        metal_soft_trim_bounds_for_cap(SoftTrimPhase::Decode, 8 * GIB),
+        (GIB, 512 * MIB)
+    );
+    assert_eq!(
+        metal_soft_trim_bounds_for_cap(SoftTrimPhase::Prefill, 8 * GIB),
+        (4 * GIB, 2 * GIB)
+    );
+    assert_eq!(
+        metal_soft_trim_bounds_for_cap(SoftTrimPhase::Prefill, 64 * GIB),
+        (4 * GIB, 2 * GIB)
+    );
+}
+
+#[test]
+fn trim_cache_and_trim_cache_if_above_exercise_fast_path_and_eviction() {
+    // Seed MLX's caching allocator with materialized buffers that drop into the freelist.
+    {
+        let a = MxArray::zeros(&[1024 * 1024], Some(DType::Float32)).expect("4 MiB zeros");
+        let b = a.add(&a).expect("4 MiB add");
+        b.eval();
+    }
+
+    // Fast path: high_water == u64::MAX is always >= process cache, so it must
+    // return 0 without calling `trim_cache` regardless of concurrent test activity.
+    let trims_before = TEST_TRIM_CACHE_CALLS.with(std::cell::Cell::get);
+    let freed_noop = trim_cache_if_above(u64::MAX, 0);
+    assert_eq!(freed_noop, 0);
+    assert_eq!(
+        TEST_TRIM_CACHE_CALLS.with(std::cell::Cell::get),
+        trims_before,
+        "trim_cache_if_above below high-water must not invoke trim_cache"
+    );
+
+    // Direct `trim_cache(0)` always invokes FFI and increments the thread-local
+    // counter without calling nuclear `clear_cache`.
+    let clears_before = TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get);
+    let _freed = trim_cache(0);
+    assert_eq!(
+        TEST_TRIM_CACHE_CALLS.with(std::cell::Cell::get),
+        trims_before + 1
+    );
+    assert_eq!(
+        TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get),
+        clears_before
+    );
+
+    // `trim_cache_if_above(0, 0)` only invokes `trim_cache` when cached bytes > 0,
+    // and never calls nuclear `clear_cache`. (Use a race-tolerant assertion in
+    // case a parallel test drained the process-wide cache between eval and trim.)
+    {
+        let a = MxArray::zeros(&[1024 * 1024], Some(DType::Float32)).expect("4 MiB zeros");
+        let b = a.add(&a).expect("4 MiB add");
+        b.eval();
+    }
+    let trims_before_above = TEST_TRIM_CACHE_CALLS.with(std::cell::Cell::get);
+    let freed_above = trim_cache_if_above(0, 0);
+    let trims_after_above = TEST_TRIM_CACHE_CALLS.with(std::cell::Cell::get);
+    if freed_above > 0 {
+        assert_eq!(trims_after_above, trims_before_above + 1);
+    } else {
+        assert!(trims_after_above <= trims_before_above + 1);
+    }
+    assert_eq!(
+        TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get),
+        clears_before
+    );
+
+    // `soft_trim_metal_cache` records its check counter without calling nuclear `clear_cache`.
+    let checks_before = TEST_SOFT_TRIM_CALLS.with(std::cell::Cell::get);
+    let _ = soft_trim_metal_cache(SoftTrimPhase::Decode);
+    assert_eq!(
+        TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get),
+        clears_before
+    );
+    assert_eq!(
+        TEST_SOFT_TRIM_CALLS.with(std::cell::Cell::get),
+        checks_before + 1
+    );
 }

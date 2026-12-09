@@ -660,9 +660,9 @@ inline int add_gather_strides_and_shapes(metal::CommandEncoder &enc,
 
 void set_weights(metal::CommandEncoder &enc, const array &w,
                  const array &scales, const array &biases) {
-  enc.set_input_array(w, 0);
-  enc.set_input_array(scales, 1);
-  enc.set_input_array(biases, 2);
+  enc.set_input_array_with_budget(w, 0, 0);
+  enc.set_input_array_with_budget(scales, 1, 0);
+  enc.set_input_array_with_budget(biases, 2, 0);
 }
 
 struct Operands {
@@ -926,7 +926,7 @@ int gpu_core_count(metal::Device &d) {
 bool staged_decode_spread(metal::Device& d) {
   const char* option = std::getenv("MLX_KQUANT_STAGED_SPREAD");
   return option && std::string_view(option) == "1" &&
-      d.mtl_device()->supportsFamily(MTL::GPUFamilyApple10) && gpu_core_count(d) >= 16;
+      metal_helpers::supports_apple10_cached(d) && gpu_core_count(d) >= 16;
 }
 
 // K splits of a tensor-op dispatch (Splash LinearGguf.cpp decodeSplits,
@@ -1466,9 +1466,9 @@ void gather_qmm_rhs(const array &x_, const array &w_, const array &scales_,
     enc.set_compute_pipeline_state(kernel);
     int c = 0;
     enc.set_input_array(x, c++);
-    enc.set_input_array(w, c++);
-    enc.set_input_array(scales, c++);
-    enc.set_input_array(biases, c++);
+    enc.set_input_array_with_budget(w, c++, 0);
+    enc.set_input_array_with_budget(scales, c++, 0);
+    enc.set_input_array_with_budget(biases, c++, 0);
     enc.set_input_array(offsets, c++);
     enc.set_output_array(out, c++);
     enc.set_bytes(M, c++);
@@ -1512,9 +1512,9 @@ void gather_qmm_rhs(const array &x_, const array &w_, const array &scales_,
 
   int c = 0;
   enc.set_input_array(x, c++);
-  enc.set_input_array(w, c++);
-  enc.set_input_array(scales, c++);
-  enc.set_input_array(biases, c++);
+  enc.set_input_array_with_budget(w, c++, 0);
+  enc.set_input_array_with_budget(scales, c++, 0);
+  enc.set_input_array_with_budget(biases, c++, 0);
   enc.set_input_array(indices, c++);
   enc.set_output_array(out, c++);
   enc.set_bytes(M, c++);

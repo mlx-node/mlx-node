@@ -123,7 +123,7 @@ export interface ThreadBarProps {
    * The open conversation; null on the New screen. `deleteOff`: why Delete is off (an answer, a workflow run, a
    * subagent, a command), or null; rename is off only while an answer runs.
    */
-  open: { id: string; running: boolean; deleteOff: string | null; remove: ConfirmContent } | null;
+  open: { id: string; confirmKey?: string; running: boolean; deleteOff: string | null; remove: ConfirmContent } | null;
   onRename: () => void;
   /** The New button when the list is a drawer (it sits last in the bar). */
   trailing?: ReactNode;
@@ -180,6 +180,7 @@ export function ThreadBar({
             <IconButton label={CHAT.rename} icon={<Pencil size={16} strokeWidth={1.75} />} onClick={onRename} />
           )}
           <ConfirmPopover
+            key={open.confirmKey ?? open.id}
             trigger={{ kind: 'icon', label: CHAT.remove, icon: <Trash2 size={16} strokeWidth={1.75} /> }}
             align="end"
             disabled={open.deleteOff !== null}

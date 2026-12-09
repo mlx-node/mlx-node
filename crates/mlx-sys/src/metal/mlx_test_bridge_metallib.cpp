@@ -327,7 +327,11 @@ extern "C" bool mlx_test_bridge_metallib_check(const char *family,
         for (const auto& name : names) {
           const bool is_mpp_sparse_qsa =
               name == "qwen4_sparse_attn_q8_split_kv2_g12_d256" ||
-              name == "qwen4_sparse_attn_bf16_split_kv2_g12_d256";
+              name == "qwen4_sparse_attn_bf16_split_kv2_g12_d256" ||
+              name == "qwen4_sparse_attn_q8_indep_kv2_g8_d256" ||
+              name == "qwen4_sparse_attn_bf16_indep_kv2_g8_d256" ||
+              name == "qwen4_sparse_attn_q8_indep_kv2_g12_d256" ||
+              name == "qwen4_sparse_attn_bf16_indep_kv2_g12_d256";
           if (lacks && is_mpp_sparse_qsa) continue;
           const bool is_nax_only =
               name.find("_nax") != std::string::npos ||

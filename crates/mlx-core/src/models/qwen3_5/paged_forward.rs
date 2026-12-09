@@ -424,6 +424,14 @@ fn synchronize_and_maybe_clear_cache_checked(context: &str) -> Result<()> {
             crate::array::clear_cache();
         }
         res
+    } else if crate::accelerator::metal_ops_available() {
+        let res = crate::array::memory::synchronize_checked(context);
+        if res.is_err() {
+            crate::array::clear_cache();
+        } else {
+            crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
+        }
+        res
     } else {
         crate::array::memory::synchronize_and_clear_cache_checked(context)
     }
@@ -436,6 +444,9 @@ fn synchronize_and_maybe_clear_cache() {
         {
             crate::array::clear_cache();
         }
+    } else if crate::accelerator::metal_ops_available() {
+        crate::array::synchronize();
+        crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
     } else {
         crate::array::synchronize_and_clear_cache();
     }
@@ -916,7 +927,12 @@ pub fn run_gdn_only_prefill_materialized_with_chunk_size(
         }
         run_gdn_only_prefill(chunk, embed, layers, caches)?;
         materialize_linear_layer_caches(caches)?;
-        crate::array::synchronize_and_clear_cache();
+        if crate::accelerator::cuda_ops_available() {
+            crate::array::synchronize_and_clear_cache();
+        } else {
+            crate::array::synchronize();
+            crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
+        }
     }
     Ok(())
 }

@@ -35,6 +35,7 @@ import { isoMs, sessionTitle } from '../lib/sessions';
 import { SETTINGS } from '../lib/settings-strings';
 import type { LocalModel, SessionRow } from '../lib/types';
 import { WHATS_NEW } from '../lib/whats-new-strings';
+import { pinOpenWorkFolder } from '../pages/chat/drafts';
 import type { ThemePreference } from '../theme/theme';
 import { NAV_ROUTES } from './routes';
 
@@ -191,7 +192,10 @@ export function globalCommands(deps: GlobalCommandDeps): AppCommand[] {
       group: 'Actions',
       keywords: ['work', 'agent', 'folder'],
       icon: glyph(SquareTerminal),
-      run: () => deps.navigate('/chat?mode=work'),
+      run: () => {
+        pinOpenWorkFolder();
+        deps.navigate('/chat?mode=work');
+      },
     },
     {
       id: 'act:refresh',

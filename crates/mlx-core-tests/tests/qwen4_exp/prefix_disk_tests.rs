@@ -10,9 +10,29 @@ use super::*;
 use mlx_core::disk_tier::DiskTierOptions;
 use mlx_core::engine::backend::PagedBackend;
 use mlx_core::engine::hybrid_scheduler::HybridSchedulerBackend;
-use mlx_paged_attn::{ColdCacheFingerprint, ColdCacheManager, ColdGroup};
+use mlx_paged_attn::{
+    ColdCacheFingerprint, ColdCacheManager, ColdGroup, ColdSourceReader, ColdStorageMode,
+};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+struct StorageModeGuard(Option<ColdStorageMode>);
+
+impl StorageModeGuard {
+    fn set(mode: ColdStorageMode) -> Self {
+        Self(mlx_core::disk_tier::TEST_STORAGE_MODE.with(|cell| cell.replace(Some(mode))))
+    }
+}
+
+impl Drop for StorageModeGuard {
+    fn drop(&mut self) {
+        mlx_core::disk_tier::TEST_STORAGE_MODE.with(|cell| cell.set(self.0));
+    }
+}
+
+fn is_object_file(name: &str) -> bool {
+    name.ends_with(".safetensors") || name.ends_with(".coldseg")
+}
 
 /// A cache root for the tier's namespaces and a temporary root that must
 /// stay empty.
@@ -52,12 +72,7 @@ impl Root {
         self.namespaces()
             .iter()
             .flat_map(|dir| std::fs::read_dir(dir).unwrap().flatten())
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .ends_with(".safetensors")
-            })
+            .filter(|entry| is_object_file(&entry.file_name().to_string_lossy()))
             .map(|entry| entry.metadata().unwrap().len())
             .sum()
     }
@@ -277,12 +292,7 @@ fn objects(root: &Root) -> usize {
     root.namespaces()
         .iter()
         .flat_map(|dir| std::fs::read_dir(dir).unwrap().flatten())
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .ends_with(".safetensors")
-        })
+        .filter(|entry| is_object_file(&entry.file_name().to_string_lossy()))
         .count()
 }
 
@@ -312,7 +322,7 @@ fn copy_namespace(from: &Root, to: &Root) {
     std::fs::create_dir_all(&dst).unwrap();
     for entry in std::fs::read_dir(&src).unwrap().flatten() {
         let name = entry.file_name();
-        if name.to_string_lossy().ends_with(".safetensors") {
+        if is_object_file(&name.to_string_lossy()) {
             std::fs::copy(entry.path(), dst.join(&name)).unwrap();
         }
     }
@@ -489,6 +499,7 @@ fn a_turn_never_waits_for_the_writer() {
 /// refused).
 #[test]
 fn states_share_the_tier_quota() {
+    let _storage_mode = StorageModeGuard::set(ColdStorageMode::PerObject);
     let _host = memory::scoped_fixture_host();
     let without_head = || {
         let mut inner = reuse_inner();
@@ -752,6 +763,7 @@ fn the_switch_decides_the_tier() {
         assert_eq!(root.temp_is_empty(), persistent, "{case}");
         assert_eq!(root.temp_dirs().len(), usize::from(!persistent), "{case}");
         assert!(root.temp_objects(".safetensors").is_empty(), "{case}");
+        assert!(root.temp_objects(".coldseg").is_empty(), "{case}");
         assert_eq!(
             count(&inner.telemetry.disk_enabled),
             if persistent { 1 } else { 2 },
@@ -1191,6 +1203,7 @@ fn a_temporary_tier_writes_only_on_demand() {
     }
     assert!(store(&inner).drain(Duration::from_secs(20)));
     assert!(root.temp_objects(".safetensors").is_empty());
+    assert!(root.temp_objects(".coldseg").is_empty());
     assert_eq!(disk(&inner).encoded, 0);
     inner.prefix_states.counters.dropped_memory += 1;
     let a = prompt(100, 2);
@@ -1584,13 +1597,18 @@ fn close_cache_writes_waiting_points_newest_first() {
     assert_eq!(disk(&inner).landed_states, want);
     assert_eq!(files(&root, "dflash2_state").len(), 2);
     assert_eq!(count(&inner.telemetry.disk_enabled), 0);
-    let (encoded, written) = (disk(&inner).encoded, objects(&root));
+    let (encoded, written, total_bytes) = (
+        disk(&inner).encoded,
+        objects(&root),
+        store(&inner).total_bytes(),
+    );
     turn(&mut inner, 3, &prompt(100, 3));
     finish(&mut inner);
     inner.step_disk_now();
     assert_eq!(disk(&inner).encoded, encoded);
     assert_eq!(count(&inner.telemetry.owed), 0);
     assert_eq!(objects(&root), written);
+    assert_eq!(store(&inner).total_bytes(), total_bytes);
 
     let root = Root::new();
     let mut inner = on_disk(reuse_inner(), &root);
@@ -1612,11 +1630,18 @@ fn close_cache_writes_waiting_points_newest_first() {
         "closeCache reported true with its waiting state unwritten"
     );
     let namespace = root.namespace();
+    let entries = ColdSourceReader::open(&namespace)
+        .unwrap()
+        .entries()
+        .unwrap();
     for key in keys_of(&inner, &a, ColdGroup::Kv, 3) {
         assert!(
-            namespace
-                .join(format!("{}.safetensors", key.to_hex()))
-                .exists()
+            entries
+                .iter()
+                .any(|entry| entry.key == key && entry.group == ColdGroup::Kv),
+            "expected KV block {} in namespace {}",
+            key.to_hex(),
+            namespace.display()
         );
     }
 }
@@ -1879,13 +1904,9 @@ fn a_restart_adopts_states_with_whole_chains() {
         }
         settle(&mut inner);
         assert_eq!(files(&root, "dflash2_state").len(), 2);
+        let lost = keys_of(&inner, &b, ColdGroup::Kv, 3)[1];
+        assert!(store(&inner).remove(&lost));
     }
-    let lost = keys_of(&reuse_inner(), &b, ColdGroup::Kv, 3)[1];
-    std::fs::remove_file(
-        root.namespace()
-            .join(format!("{}.safetensors", lost.to_hex())),
-    )
-    .unwrap();
     let inner = on_disk(reuse_inner(), &root);
     assert_eq!(count(&inner.telemetry.adopted), 1);
     let entries: Vec<_> = inner.prefix_states.store.entries().collect();
@@ -1950,8 +1971,16 @@ fn a_half_written_state_is_never_read() {
                 0
             }
             _ => {
-                std::fs::remove_file(namespace.join(format!("{}.safetensors", kv[2].to_hex())))
-                    .unwrap();
+                let mgr = ColdCacheManager::open_at_with_mode(
+                    namespace.clone(),
+                    1 << 30,
+                    0,
+                    8,
+                    ColdStorageMode::from_env_default(),
+                )
+                .unwrap();
+                assert!(mgr.remove(&kv[2]));
+                assert!(mgr.close(Duration::from_secs(10)));
                 0
             }
         };
@@ -2064,12 +2093,14 @@ fn an_evicted_state_leaves_the_store() {
         let mut inner = on_disk(reuse_inner(), &root);
         written_state_first(&mut inner, &a);
         let kv = keys_of(&inner, &a, ColdGroup::Kv, 1)[0];
-        let block = std::fs::metadata(
-            root.namespace()
-                .join(format!("{}.safetensors", kv.to_hex())),
-        )
-        .unwrap()
-        .len();
+        let block = ColdSourceReader::open(&root.namespace())
+            .unwrap()
+            .entries()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.key == kv && entry.group == ColdGroup::Kv)
+            .unwrap()
+            .bytes;
         (store(&inner).total_bytes(), block)
     };
     for disk_only in [false, true] {
@@ -3153,11 +3184,15 @@ fn poll_landings_dispatches_queued_expedited_checkpoint_when_staging_returns() {
     // Wait until Turn 1's state + both KV blocks have finished writing to disk so
     // releasing `hold_landings` delivers Turn 1's landing cleanly.
     let kv_deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < kv_deadline && objects(&root) < 3 {
+    while Instant::now() < kv_deadline
+        && (files(&root, "dflash2_state").is_empty()
+            || store(&inner).keys_in(ColdGroup::Kv).len() < 2)
+    {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(
-        objects(&root) >= 3,
+        !files(&root, "dflash2_state").is_empty()
+            && store(&inner).keys_in(ColdGroup::Kv).len() >= 2,
         "expected Turn 1 state + 2 KV blocks on disk before releasing landing"
     );
 

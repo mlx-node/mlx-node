@@ -388,10 +388,10 @@ impl<'a> ClairicEngine<'a> {
         self.media_grids.clear();
         self.prefix_caches.clear();
         self.text_prefix_tokens.clear();
-        let cache_bytes = crate::array::get_cache_memory();
-        let should_clear = if crate::accelerator::cuda_ops_available() {
+        if crate::accelerator::cuda_ops_available() {
+            let cache_bytes = crate::array::get_cache_memory();
             let caps = crate::accelerator::caps();
-            if caps.is_unified_memory {
+            let should_clear = if caps.is_unified_memory {
                 let active_plus_cache = crate::array::get_active_memory() + cache_bytes;
                 let exceeds_cap = self
                     .options
@@ -402,12 +402,15 @@ impl<'a> ClairicEngine<'a> {
                 exceeds_cap || exceeds_host_fraction
             } else {
                 cache_bytes > crate::accelerator::cuda_cache_clear_threshold_bytes()
+            };
+            if should_clear {
+                crate::array::clear_cache();
             }
         } else {
-            cache_bytes > CLEAR_CACHE_THRESHOLD_BYTES as f64
-        };
-        if should_clear {
-            crate::array::clear_cache();
+            crate::array::trim_cache_if_above(
+                CLEAR_CACHE_THRESHOLD_BYTES,
+                CLEAR_CACHE_THRESHOLD_BYTES / 2,
+            );
         }
         if let Some(start) = t_clear {
             self.timings.clear_cache_ms += elapsed_ms(start);

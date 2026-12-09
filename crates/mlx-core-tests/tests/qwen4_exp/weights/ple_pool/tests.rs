@@ -327,12 +327,17 @@ fn ple_row_cache_auto_size_and_disabled_mode() {
     assert_eq!(ple_cache_mb_for_physical_bytes(16 * GIB), 0);
     assert_eq!(ple_cache_mb_for_physical_bytes(18 * GIB), 0);
     assert_eq!(ple_cache_mb_for_physical_bytes(24 * GIB), 16);
-    assert_eq!(ple_cache_mb_for_physical_bytes(32 * GIB), 32);
-    assert_eq!(ple_cache_mb_for_physical_bytes(128 * GIB), 32);
+    assert_eq!(ple_cache_mb_for_physical_bytes(32 * GIB), 256);
+    assert_eq!(ple_cache_mb_for_physical_bytes(48 * GIB), 256);
+    assert_eq!(ple_cache_mb_for_physical_bytes(64 * GIB), 512);
+    assert_eq!(ple_cache_mb_for_physical_bytes(96 * GIB), 512);
+    assert_eq!(ple_cache_mb_for_physical_bytes(128 * GIB), 512);
 
     let full = PleRowCache::new(32);
     assert!(full.is_enabled());
     assert_eq!(full.capacity_rows(), 131_072);
+    assert_eq!(PleRowCache::new(256).capacity_rows(), 1_048_576);
+    assert_eq!(PleRowCache::new(512).capacity_rows(), 2_097_152);
 
     let disabled = PleRowCache::new(0);
     assert!(!disabled.is_enabled());
@@ -608,4 +613,518 @@ fn ple_pool_coalesces_32k_gap_spans_with_exact_decode_parity() {
         .join()
         .unwrap();
     assert_eq!(got, got2);
+}
+
+#[test]
+fn pinned_ple_table_lookup_parity_small_large_dups_and_width_160() {
+    for format in [InlinePleFormat::Iq4Nl, InlinePleFormat::Q8_0] {
+        for width in [128usize, 160usize] {
+            let total_rows = 320usize;
+            // Use an intentionally non-16KiB-aligned offset to exercise macOS
+            // F_NOCACHE aligned chunk framing and head-offset slicing.
+            let offset = 96usize;
+            let (raw, row_bytes) = build_synthetic_table(format, total_rows, width, offset);
+            let tmp = TempBin::new(&raw);
+            let file = Arc::new(File::open(&tmp.path).unwrap());
+            let table = TableIdentity {
+                path: tmp.path.clone(),
+                table_offset: offset as u64,
+                format,
+                width,
+                row_bytes,
+            };
+
+            let pinned = Arc::new(
+                PinnedPleTable::load_from_file(
+                    &file,
+                    tmp.path.clone(),
+                    offset as u64,
+                    format,
+                    width,
+                    row_bytes,
+                    total_rows,
+                )
+                .unwrap(),
+            );
+            assert!(pinned.matches(&table));
+            assert_eq!(pinned.bytes(), total_rows * row_bytes);
+
+            // Mismatched TableIdentity checks.
+            let mut wrong_off = table.clone();
+            wrong_off.table_offset += 32;
+            assert!(!pinned.matches(&wrong_off));
+            let mut wrong_fmt = table.clone();
+            wrong_fmt.format = match format {
+                InlinePleFormat::Iq4Nl => InlinePleFormat::Q8_0,
+                InlinePleFormat::Q8_0 => InlinePleFormat::Iq4Nl,
+            };
+            assert!(!pinned.matches(&wrong_fmt));
+
+            let pool = PlePool::new_with_cache_mb(4, 1).unwrap();
+
+            // 1. Small sync batch (<= 64 rows) with duplicates and unsorted IDs.
+            let small_ids: Vec<usize> = vec![
+                319, 0, 17, 17, 255, 4, 319, 128, 63, 64, 0, 99, 12, 12, 12, 200,
+            ];
+            let disk_small = pool
+                .submit_decode(Arc::clone(&file), table.clone(), &small_ids)
+                .unwrap()
+                .join()
+                .unwrap();
+            let sync_small = pinned.decode_rows_sync(&small_ids).unwrap();
+            let pinned_small_handle = pool
+                .submit_decode_pinned(Arc::clone(&pinned), &small_ids)
+                .unwrap();
+            assert!(
+                pinned_small_handle.is_done(),
+                "<= 64 row pinned lookup must complete synchronously"
+            );
+            let pinned_small = pinned_small_handle.join().unwrap();
+            assert_eq!(
+                sync_small, disk_small,
+                "decode_rows_sync small batch mismatch ({format:?}, width={width})"
+            );
+            assert_eq!(
+                pinned_small, disk_small,
+                "submit_decode_pinned small batch mismatch ({format:?}, width={width})"
+            );
+
+            // 2. Large parallel batch (> 64 unique rows + heavy duplicates + unsorted).
+            let mut large_ids = Vec::with_capacity(340);
+            for k in 0..220usize {
+                large_ids.push((k * 43 + 11) % total_rows);
+            }
+            for k in 0..120usize {
+                large_ids.push(large_ids[(k * 5) % 220]);
+            }
+            let disk_large = pool
+                .submit_decode(Arc::clone(&file), table.clone(), &large_ids)
+                .unwrap()
+                .join()
+                .unwrap();
+            let sync_large = pinned.decode_rows_sync(&large_ids).unwrap();
+            let pinned_large = pool
+                .submit_decode_pinned(Arc::clone(&pinned), &large_ids)
+                .unwrap()
+                .join()
+                .unwrap();
+            assert_eq!(
+                sync_large, disk_large,
+                "decode_rows_sync large batch mismatch ({format:?}, width={width})"
+            );
+            assert_eq!(
+                pinned_large, disk_large,
+                "submit_decode_pinned large parallel batch mismatch ({format:?}, width={width})"
+            );
+
+            // 3. Large input (> 64 total) collapsing to <= 64 unique rows completes synchronously.
+            let dup_heavy: Vec<usize> = (0..100).map(|i| (i * 3) % 10).collect();
+            let dup_handle = pool
+                .submit_decode_pinned(Arc::clone(&pinned), &dup_heavy)
+                .unwrap();
+            assert!(dup_handle.is_done());
+            assert_eq!(
+                dup_handle.join().unwrap(),
+                reference_decode(format, &raw, offset, row_bytes, width, &dup_heavy)
+            );
+
+            // 4. Zero-worker pool parity.
+            let zero_pool = PlePool::new_with_cache_mb(0, 0).unwrap();
+            let zero_got = zero_pool
+                .submit_decode_pinned(Arc::clone(&pinned), &large_ids)
+                .unwrap()
+                .join()
+                .unwrap();
+            assert_eq!(zero_got, disk_large);
+
+            // 5. Early drop cancellation and bounds checks.
+            let dropped = pool
+                .submit_decode_pinned(Arc::clone(&pinned), &large_ids)
+                .unwrap();
+            drop(dropped);
+            let mut row_dst = vec![0u16; width];
+            assert!(pinned.decode_row_into(total_rows, &mut row_dst).is_err());
+            let mut bad_dst = vec![0u16; width - 1];
+            assert!(pinned.decode_row_into(0, &mut bad_dst).is_err());
+            assert!(
+                pool.submit_decode_pinned(Arc::clone(&pinned), &[0, total_rows])
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn should_pin_ple_headroom_gating_and_env_parsing() {
+    const GIB: u64 = 1u64 << 30;
+    let ple_7g = 7 * GIB;
+    let ple_14g = 14 * GIB;
+
+    // Auto mode (`None`): never pins on < 96 GiB hosts regardless of headroom.
+    assert!(!should_pin_ple(None, 32 * GIB, 28 * GIB, ple_7g));
+    assert!(!should_pin_ple(None, 64 * GIB, 56 * GIB, ple_7g));
+    assert!(!should_pin_ple(None, 95 * GIB, 80 * GIB, ple_7g));
+
+    // Auto mode on 96 GiB & 128 GiB hosts: requires `free_headroom >= ple + 24 GiB`.
+    let min_headroom_7g = ple_7g + PLE_AUTO_PIN_SAFETY_MARGIN_BYTES;
+    assert!(should_pin_ple(None, 96 * GIB, min_headroom_7g, ple_7g));
+    assert!(!should_pin_ple(None, 96 * GIB, min_headroom_7g - 1, ple_7g));
+    assert!(should_pin_ple(None, 128 * GIB, 64 * GIB, ple_14g));
+
+    // Concurrent model footprint reducing headroom below `ple + 24 GiB` disables auto-pin.
+    let loaded_other_model_headroom = 128 * GIB - 70 * GIB - 30 * GIB; // 28 GiB remaining
+    assert!(!should_pin_ple(
+        None,
+        128 * GIB,
+        loaded_other_model_headroom,
+        ple_7g
+    ));
+    assert!(!should_pin_ple(None, 128 * GIB, 0, ple_7g));
+
+    // Zero-byte table never pins.
+    assert!(!should_pin_ple(None, 128 * GIB, 100 * GIB, 0));
+    assert!(!should_pin_ple(Some(true), 128 * GIB, 100 * GIB, 0));
+
+    // Explicit `MLX_QWEN4_PLE_PIN=0` (`Some(false)`) always disables.
+    assert!(!should_pin_ple(Some(false), 128 * GIB, 100 * GIB, ple_7g));
+
+    // Explicit `MLX_QWEN4_PLE_PIN=1` (`Some(true)`) forces pinning even on 32/64 GiB,
+    // refusing only if `ple_bytes > phys_bytes`.
+    assert!(should_pin_ple(Some(true), 32 * GIB, 4 * GIB, ple_7g));
+    assert!(should_pin_ple(Some(true), 64 * GIB, 0, ple_14g));
+    assert!(!should_pin_ple(Some(true), 16 * GIB, 0, 20 * GIB));
+
+    // Env parser values.
+    for truthy in ["1", "true", "TRUE", " yes ", "On"] {
+        assert_eq!(parse_ple_pin_env(Some(truthy)), Some(true));
+    }
+    for falsy in ["0", "false", "FALSE", " no ", "Off"] {
+        assert_eq!(parse_ple_pin_env(Some(falsy)), Some(false));
+    }
+    for auto_val in [None, Some(""), Some("   "), Some("auto"), Some("AUTO")] {
+        assert_eq!(parse_ple_pin_env(auto_val), None);
+    }
+}
+
+#[test]
+fn ple_row_cache_width_160_flash_next_hit_miss_and_pool_parity() {
+    let width = 160usize;
+    let cache = PleRowCache::new(1);
+    assert!(cache.is_enabled());
+    assert_eq!(cache.row_width(), PLE_ROW_CACHE_WIDTH);
+
+    let t160 = dummy_table("/tmp/flash_next.gguf", 64, InlinePleFormat::Iq4Nl, width);
+    let tid = cache.register_table(&t160);
+    assert_ne!(tid, 0, "width=160 (Flash-Next) must register cleanly");
+    assert_eq!(cache.row_width(), width);
+    assert_eq!(cache.register_table(&t160), tid);
+
+    // Budget is 1 MiB at 320 B/row -> capacity_rows * 320 B <= 1 MiB.
+    assert!(cache.capacity_rows() > 0);
+    assert!(cache.capacity_rows() * width * 2 <= 1024 * 1024);
+
+    // Registering a mismatched width after width=160 is active must be rejected (`0`).
+    let t128 = dummy_table("/tmp/plus.gguf", 64, InlinePleFormat::Iq4Nl, 128);
+    assert_eq!(cache.register_table(&t128), 0);
+
+    // Exceeding PLE_ROW_CACHE_MAX_WIDTH is rejected even on a fresh cache.
+    let fresh = PleRowCache::new(1);
+    let t512 = dummy_table("/tmp/too_wide.gguf", 0, InlinePleFormat::Q8_0, 512);
+    assert_eq!(fresh.register_table(&t512), 0);
+
+    let row_a: Vec<u16> = (0..width as u16)
+        .map(|i| i.wrapping_mul(17) ^ 0x5A3C)
+        .collect();
+    let row_b: Vec<u16> = (0..width as u16)
+        .map(|i| i.wrapping_mul(29) ^ 0x1357)
+        .collect();
+    cache.insert(tid, 7, &row_a);
+    cache.insert(tid, 99, &row_b);
+
+    let mut dst = vec![0u16; width];
+    assert!(cache.get(tid, 7, &mut dst));
+    assert_eq!(dst, row_a);
+    assert!(cache.get(tid, 99, &mut dst));
+    assert_eq!(dst, row_b);
+    assert!(!cache.get(tid, 100, &mut dst));
+    let mut wrong_dst = vec![0u16; 128];
+    assert!(!cache.get(tid, 7, &mut wrong_dst));
+
+    // Evict to 0 frees backing slabs; re-insert lazily re-allocates with width=160.
+    assert!(cache.evict_to(0) > 0);
+    assert_eq!(cache.resident_bytes(), 0);
+    assert!(!cache.get(tid, 7, &mut dst));
+    cache.insert(tid, 7, &row_a);
+    assert!(cache.get(tid, 7, &mut dst));
+    assert_eq!(dst, row_a);
+
+    // End-to-end PlePool warm PleRowCache hit at width=160 completes synchronously.
+    let (raw, row_bytes) = build_synthetic_table(InlinePleFormat::Iq4Nl, 64, width, 32);
+    let tmp = TempBin::new(&raw);
+    let file = Arc::new(File::open(&tmp.path).unwrap());
+    let table = TableIdentity {
+        path: tmp.path.clone(),
+        table_offset: 32,
+        format: InlinePleFormat::Iq4Nl,
+        width,
+        row_bytes,
+    };
+    let pool = PlePool::new_with_cache_mb(2, 1).unwrap();
+    let ids = vec![5usize, 19, 0, 19, 63, 5];
+    let first = pool
+        .submit_decode(Arc::clone(&file), table.clone(), &ids)
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(pool.anchor_cache_snapshot().is_none());
+    let second_handle = pool.submit_decode(Arc::clone(&file), table, &ids).unwrap();
+    assert!(
+        second_handle.is_done(),
+        "warm width=160 PleRowCache hit must complete synchronously"
+    );
+    assert_eq!(second_handle.join().unwrap(), first);
+}
+
+#[test]
+fn store_pinned_ple_lookup_parity_stats_gating_and_evict_to_zero() {
+    use mlx_core::models::qwen4_exp::memory::{HostMemory, scoped_test_host};
+    use mlx_core::models::qwen4_exp::weights::Store;
+    use mlx_core::utils::gguf::GgufTensorType;
+
+    const GIB: u64 = 1u64 << 30;
+    const ROWS: usize = 96;
+    const WIDTH: usize = 160;
+    const NAME: &str = "per_layer_token_embd.weight";
+
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-pinned-ple-store-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+
+    for (tag, gguf_ty, format) in [
+        ("iq4_nl", GgufTensorType::IQ4NL, InlinePleFormat::Iq4Nl),
+        ("q8_0", GgufTensorType::Q8_0, InlinePleFormat::Q8_0),
+    ] {
+        let gguf_path = dir.join(format!("pinned_ple_{tag}.gguf"));
+        let (raw_table, row_bytes) = build_synthetic_table(format, ROWS, WIDTH, 0);
+        let mut b = Vec::new();
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend((s.len() as u64).to_le_bytes());
+            buf.extend(s.as_bytes());
+        };
+        b.extend(b"GGUF");
+        b.extend(3u32.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        push_str(&mut b, "general.architecture");
+        b.extend(8u32.to_le_bytes());
+        push_str(&mut b, "qwen4exp");
+        push_str(&mut b, NAME);
+        b.extend(2u32.to_le_bytes());
+        b.extend((WIDTH as u64).to_le_bytes());
+        b.extend((ROWS as u64).to_le_bytes());
+        b.extend((gguf_ty as u32).to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        let pad = (32 - (b.len() % 32)) % 32;
+        b.resize(b.len() + pad, 0);
+        b.extend(&raw_table);
+        std::fs::write(&gguf_path, &b).unwrap();
+
+        let mut unpinned = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
+        let mut pinned = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
+        assert_eq!(pinned.pinned_ple_bytes(), 0);
+        let bytes_before_pin = pinned.bytes_read;
+        assert!(pinned.pin_gguf_ple_for_test().unwrap());
+        let expected_pin_bytes = ROWS * row_bytes;
+        assert_eq!(pinned.pinned_ple_bytes(), expected_pin_bytes);
+        assert_eq!(
+            pinned.bytes_read - bytes_before_pin,
+            expected_pin_bytes as u64,
+            "{tag}: initial sequential pin read must be charged once to bytes_read"
+        );
+
+        // Retained pin reduces `active_limit` alongside registered KV pools.
+        let ceiling = 256 * GIB;
+        let pools = 256 * (1u64 << 20);
+        pinned.set_active_ceiling(ceiling);
+        assert_eq!(
+            pinned.active_limit(pools),
+            Some(ceiling - pools - expected_pin_bytes as u64),
+            "{tag}: active_limit must subtract retained pinned PLE bytes"
+        );
+
+        // Small batch (<= 64 rows): sync decode parity + exact stats + zero extra bytes_read + advise no-op.
+        let small_ids = vec![95usize, 0, 17, 17, 44, 3, 95, 12];
+        pinned.advise_mmap_rows(NAME, &small_ids);
+        let lookups_before = pinned.lookup.lookups();
+        let misses_before = pinned.lookup.misses();
+        let bytes_after_pin = pinned.bytes_read;
+
+        let p_async = pinned
+            .begin_async_ple_lookup(NAME, &small_ids)
+            .unwrap()
+            .expect("pinned begin_async_ple_lookup must arm");
+        let p_async_arr = pinned.finish_async_ple_lookup(p_async).unwrap();
+        assert_eq!(
+            pinned.lookup.lookups() - lookups_before,
+            small_ids.len() as u64
+        );
+        assert_eq!(pinned.lookup.misses(), misses_before);
+        assert_eq!(
+            pinned.bytes_read, bytes_after_pin,
+            "{tag}: in-memory pinned async lookup must not inflate bytes_read"
+        );
+        let p_sync_arr = pinned.lookup_rows(NAME, &small_ids).unwrap();
+        assert_eq!(
+            pinned.lookup.lookups() - lookups_before,
+            (small_ids.len() * 2) as u64
+        );
+        assert_eq!(
+            pinned.bytes_read, bytes_after_pin,
+            "{tag}: in-memory pinned sync lookup must not inflate bytes_read"
+        );
+        let u_sync_arr = unpinned.lookup_rows(NAME, &small_ids).unwrap();
+        assert_eq!(
+            p_async_arr.to_uint16_native().unwrap(),
+            u_sync_arr.to_uint16_native().unwrap(),
+            "{tag}: pinned async small lookup mismatch"
+        );
+        assert_eq!(
+            p_sync_arr.to_uint16_native().unwrap(),
+            u_sync_arr.to_uint16_native().unwrap(),
+            "{tag}: pinned sync small lookup mismatch"
+        );
+
+        // Large batch (> 64 rows): parallel pinned pool parity vs disk pread + zero extra bytes_read.
+        let large_ids: Vec<usize> = (0..140).map(|i| (i * 19 + 7) % ROWS).collect();
+        let p_large_pending = pinned
+            .begin_async_ple_lookup(NAME, &large_ids)
+            .unwrap()
+            .expect("pinned large lookup must arm");
+        let p_large_arr = pinned.finish_async_ple_lookup(p_large_pending).unwrap();
+        let p_large_sync = pinned.lookup_rows(NAME, &large_ids).unwrap();
+        assert_eq!(
+            pinned.bytes_read, bytes_after_pin,
+            "{tag}: large in-memory pinned lookups must not inflate bytes_read"
+        );
+        let u_large_arr = unpinned.lookup_rows(NAME, &large_ids).unwrap();
+        assert_eq!(
+            p_large_arr.to_uint16_native().unwrap(),
+            u_large_arr.to_uint16_native().unwrap(),
+            "{tag}: pinned large async lookup mismatch"
+        );
+        assert_eq!(
+            p_large_sync.to_uint16_native().unwrap(),
+            u_large_arr.to_uint16_native().unwrap(),
+            "{tag}: pinned large sync lookup mismatch"
+        );
+
+        // `clear_mapped_files_for_test()` must prevent using pinned inline path.
+        let mut unmapped = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
+        assert!(unmapped.pin_gguf_ple_for_test().unwrap());
+        unmapped.clear_mapped_files_for_test();
+        assert!(
+            unmapped
+                .begin_async_ple_lookup(NAME, &small_ids)
+                .unwrap()
+                .is_none(),
+            "{tag}: cleared mapped_files must bypass pinned inline lookup"
+        );
+
+        // `evict_to(0)` drops the pinned buffer cleanly and restores `active_limit`.
+        pinned.evict_to(0).unwrap();
+        assert_eq!(pinned.pinned_ple_bytes(), 0);
+        assert_eq!(
+            pinned.active_limit(pools),
+            Some(ceiling - pools),
+            "{tag}: evict_to(0) must restore active_limit after dropping pin"
+        );
+
+        // Auto-pin headroom gating via `scoped_test_host` + active ceiling release
+        // (skipped only if the caller explicitly set `MLX_QWEN4_PLE_PIN` in env).
+        if ple_pin_env_override().is_none() {
+            let mut gated = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
+            {
+                let _host_64g = scoped_test_host(HostMemory {
+                    physical: 64 * GIB,
+                    free: 48 * GIB,
+                    file: 8 * GIB,
+                    anonymous: 4 * GIB,
+                    wired: 4 * GIB,
+                    ..HostMemory::default()
+                });
+                gated.maybe_pin_gguf_ple_for_test();
+                assert_eq!(
+                    gated.pinned_ple_bytes(),
+                    0,
+                    "{tag}: 64 GiB must not auto-pin"
+                );
+            }
+            {
+                // 128 GiB host where incoming model's own `hot_bytes` leaves
+                // < 24 GiB headroom must refuse auto-pin.
+                let _host_128g = scoped_test_host(HostMemory {
+                    physical: 128 * GIB,
+                    free: 80 * GIB,
+                    file: 24 * GIB,
+                    anonymous: 12 * GIB,
+                    wired: 12 * GIB,
+                    ..HostMemory::default()
+                });
+                let orig_hot = gated.plan.hot_bytes;
+                gated.plan.hot_bytes = 85 * GIB;
+                gated.maybe_pin_gguf_ple_for_test();
+                assert_eq!(
+                    gated.pinned_ple_bytes(),
+                    0,
+                    "{tag}: insufficient headroom after incoming hot_bytes must not auto-pin"
+                );
+                gated.plan.hot_bytes = orig_hot;
+
+                let gated_bytes_before = gated.bytes_read;
+                gated.maybe_pin_gguf_ple_for_test();
+                assert_eq!(
+                    gated.pinned_ple_bytes(),
+                    expected_pin_bytes,
+                    "{tag}: 128 GiB with ample headroom must auto-pin"
+                );
+                assert_eq!(
+                    gated.bytes_read - gated_bytes_before,
+                    expected_pin_bytes as u64,
+                    "{tag}: auto-pin must charge sequential load bytes once"
+                );
+            }
+            gated.set_active_ceiling(1);
+            assert_eq!(
+                gated.pinned_ple_bytes(),
+                0,
+                "{tag}: tight active ceiling must release auto-pinned PLE"
+            );
+        }
+
+        // In-place checkpoint modification must fail FileIdentityGuard verification
+        // and refuse pinning rather than exposing a corrupted snapshot.
+        let mut modified = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&gguf_path)
+                .unwrap();
+            f.write_all(&[0u8; 64]).unwrap();
+            f.sync_all().unwrap();
+        }
+        assert!(
+            modified.pin_gguf_ple_for_test().is_err(),
+            "{tag}: in-place modified checkpoint must fail pin verification"
+        );
+        assert_eq!(modified.pinned_ple_bytes(), 0);
+    }
 }
