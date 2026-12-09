@@ -24,6 +24,7 @@ import { join } from 'node:path';
 
 import { canonicalText, exactBrowserCall, isLoopbackHostname, type BrowserCall } from '../browser/args.js';
 import {
+  BOOK_WAIT_MS,
   isBookingId,
   isKeyText,
   isToolCallId,
@@ -45,6 +46,11 @@ export const STEPS_MAX: Readonly<Record<ChatMode, number>> = { chat: 25, work: 5
 export const QUEUE_DEPTH_MAX = 8;
 /** Keys with a call running or waiting; a call of one more key is refused. */
 export const KEYS_IN_FLIGHT_MAX = 16;
+/**
+ * A key with no call under way, no line and no call end for this long has no live `mlx_browser` behind its bookings:
+ * a live one runs or drops its next booked call within its booking wait and the host's line wait. A Stop drops them.
+ */
+export const BOOKING_IDLE_MS = BOOK_WAIT_MS + REQUEST_ARRIVE_MS;
 const SOCKET_PREFIX = 'b-';
 const SOCKET_SUFFIX = '.sock';
 
@@ -137,6 +143,8 @@ class KeySession {
   readonly stopped = new Map<string, string | null>();
   /** By booking id: calls whose frames arrived and that have not run yet. */
   readonly booked = new Map<string, Booking>();
+  /** When a line of this key arrived or a call of it ended last. */
+  seen = 0;
   /** The first entry runs once `started`. */
   queue: Queued[] = [];
 
@@ -305,7 +313,8 @@ export class BrowserBroker {
 
   /**
    * Stop or close of `conv`'s tab: the owners of its calls still waiting are stopped too, those booked but still in
-   * `mlx_browser`'s queue included. Returns each `[key, owner]` it stopped.
+   * `mlx_browser`'s queue included. The bookings of a key idle past {@link BOOKING_IDLE_MS} are dropped instead: no
+   * call of theirs will run. Returns each `[key, owner]` it stopped.
    */
   stopWaiting(conv: string, reason: string | null): Array<[string, string]> {
     const hit: Array<[string, string]> = [];
@@ -315,7 +324,12 @@ export class BrowserBroker {
         hit.push([key, owner]);
       };
       for (const queued of session.queue) if (!queued.started && queued.job.conv === conv) stop(queued.job.owner);
-      for (const booking of session.booked.values()) if (booking.conv === conv) stop(booking.owner);
+      const live = session.queue.length > 0 || Date.now() - session.seen <= BOOKING_IDLE_MS;
+      for (const [id, booking] of session.booked) {
+        if (booking.conv !== conv) continue;
+        if (live) stop(booking.owner);
+        else session.booked.delete(id);
+      }
     }
     return hit;
   }
@@ -378,6 +392,7 @@ export class BrowserBroker {
     void ran
       .catch(() => endedReply(signal.reason))
       .then((reply) => {
+        session.seen = Date.now();
         const at = session.queue.indexOf(head);
         if (at !== -1) session.queue.splice(at, 1);
         head.done(reply);
@@ -404,6 +419,7 @@ export class BrowserBroker {
     const entry = this.keys.get(keyHash(ask.key));
     if (entry === undefined) return errorReply('off');
     const { session } = entry;
+    session.seen = Date.now();
     if ('reserve' in ask) {
       this.reserve(ask.key, session, ask.reserve, ask.toolCallId, ask.call);
       return null;

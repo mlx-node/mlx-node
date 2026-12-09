@@ -17,6 +17,7 @@ import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import { AddressLedger } from '../src/chat/agent/address-ledger.js';
 import {
+  BOOKING_IDLE_MS,
   brokerEndpoint,
   callSignature,
   GRANTS_MAX,
@@ -564,6 +565,36 @@ describe('browser broker: keys and grants', () => {
       s.allow(SNAP, owner);
       expect(code(await s.ask(SNAP)), owner).toBe('page');
     }
+  });
+
+  it('R8 H-2: a Stop drops the bookings of a key idle past the bound (no live client); a key with a call under way keeps them', async () => {
+    const s = await setup('work');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const target = { endpoint: s.endpoint, key: s.key };
+    const dead = 'a'.repeat(32);
+    await reserveCall(target, dead, s.allow(SNAP, 'run:r1'), SNAP);
+    expect(code(await s.ask(SNAP, s.key, s.allow(SNAP, 't1')))).toBe('page');
+    vi.setSystemTime(Date.now() + BOOKING_IDLE_MS + 1);
+    s.control.emit({ conv: 'c1', kind: 'stop', gen: 1 });
+    expect(s.told.map((t) => t.owner)).toEqual(['t1']);
+    expect(code(await raw(s.endpoint, askLine(s.key, dead)).then(readReply))).toBe('consent-needed');
+    expect(code(await s.ask(SNAP, s.key, s.allow(SNAP, 'run:r1')))).toBe('page');
+
+    const other = s.issue('work', 'c2');
+    let answer!: (reply: AgentTabReply) => void;
+    s.control.answer = () =>
+      new Promise((resolve) => {
+        answer = resolve;
+      });
+    const held = s.ask(SNAP, other, s.allow(SNAP, 't2', 'https://example.com', other));
+    await until(() => s.control.ops().some((r) => r.owner === 't2'));
+    await reserveCall({ endpoint: s.endpoint, key: other }, 'b'.repeat(32), s.allow(SNAP, 'run:r2', null, other), SNAP);
+    vi.setSystemTime(Date.now() + BOOKING_IDLE_MS + 1);
+    s.told.length = 0;
+    s.control.emit({ conv: 'c2', kind: 'stop', gen: 1 });
+    expect(s.told.map((t) => t.owner)).toEqual(['t2', 'run:r2']);
+    answer(PAGE);
+    await held;
   });
 
   it('R8 H-2: a run whose connection fails before the host reads it leaves no booking: a later Stop leaves its owner alone', async () => {
