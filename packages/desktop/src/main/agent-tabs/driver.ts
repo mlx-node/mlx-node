@@ -824,12 +824,16 @@ export function createDriver(deps: DriverDeps): Driver {
     return overtaken(from, control) ?? fail(code, reason, from, seen);
   }
 
-  /** Right before an input: why it must not go, or null. Nothing may wait between this check and the input. */
-  function recheck(hold: Hold, control: OpControl): AgentTabErrorCode | null {
+  /**
+   * Right before an input: why it must not go, or null. Nothing may wait between this check and the input. `begun`: a
+   * navigation that started and has not committed does not count, as for the key up of a key down that submitted a
+   * form: the key's document is still the one the key down went to.
+   */
+  function recheck(hold: Hold, control: OpControl, begun = false): AgentTabErrorCode | null {
     const gate = control.gate();
     if (gate !== null) return gate;
     if (left(control) <= 0) return 'timeout';
-    const same = navigations === hold.at && world !== null && world.doc === hold.doc;
+    const same = (begun || navigations === hold.at) && world !== null && world.doc === hold.doc;
     return same && originOf(page.url()) === hold.origin ? null : 'page-changed';
   }
 
@@ -988,7 +992,7 @@ export function createDriver(deps: DriverDeps): Driver {
             context = await keyStaysHere(undefined, frame);
             place = context === null ? null : await keyStill(context);
           }
-          const why = recheck(hold, control);
+          const why = recheck(hold, control, sent > 0);
           if (sent > 0) {
             if (why !== null || place !== 'focused' || moved()) break;
           } else {

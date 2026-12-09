@@ -6263,6 +6263,66 @@ describe('R13 M1: a real key is done only once each of its events was acknowledg
   }
 });
 
+describe('B-5: a real key whose key down starts a navigation sends its key up there, and is pressed', () => {
+  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com', tab: 1 };
+  const typeEnter: AgentTabOp = {
+    kind: 'type',
+    ref: 3,
+    text: 'cats',
+    press: 'Enter',
+    origin: 'https://example.com',
+    tab: 1,
+    seen: SEARCH,
+  };
+  const isKeyDown = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Input.dispatchKeyEvent' && params.type === 'keyDown';
+
+  /**
+   * Runs `op` with real keys; a navigation starts, and does not commit, while the command `held` takes waits: the key
+   * down's ack, or the focus check before the key up.
+   */
+  async function submits(op: AgentTabOp, held: 'ack' | 'check') {
+    vi.useFakeTimers();
+    const { cdp, sent, hold } = heldCdp();
+    const stills = (): number =>
+      sent.filter((s) => s.method === 'Runtime.evaluate' && s.params.expression === '__mlx.keyStill()').length;
+    const match =
+      held === 'ack'
+        ? isKeyDown
+        : (method: string, params: Record<string, unknown>): boolean =>
+            method === 'Runtime.evaluate' &&
+            params.expression === '__mlx.keyStill()' &&
+            sent.some((s) => isKeyDown(s.method, s.params)) &&
+            stills() === 2;
+    const ack = hold(match);
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(op, fakeControl({ next: 9, focus: async () => 'f-1' }));
+    for (let i = 0; i < 100 && !sent.some((s) => match(s.method, s.params)); i += 1) {
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    expect(sent.some((s) => match(s.method, s.params))).toBe(true);
+    driver.navigationStarted();
+    ack();
+    await vi.advanceTimersByTimeAsync(20_000);
+    const keys = sent.filter((s) => s.method === 'Input.dispatchKeyEvent').map((s) => s.params.type);
+    return { reply: await pending, keys };
+  }
+
+  for (const held of ['ack', 'check'] as const) {
+    it(`B-5: a press of Enter whose key down starts a form submit (seen at the ${held}) sends its key up, and answers pressed with the list after it`, async () => {
+      const { reply, keys } = await submits(press, held);
+      expect(keys).toEqual(['keyDown', 'keyUp']);
+      expect(reply).toMatchObject({ ok: true, walk: { items: expect.any(Array) } });
+    });
+
+    it(`B-5: a type whose Enter key down starts a form submit (seen at the ${held}) sends its key up, and names the key pressed`, async () => {
+      const { reply, keys } = await submits(typeEnter, held);
+      expect(keys).toEqual(['keyDown', 'keyUp']);
+      expect(reply).toMatchObject({ ok: true, page: { pressed: 'Enter' }, walk: { items: expect.any(Array) } });
+    });
+  }
+});
+
 describe('R15 P-1: an open is done only on the document it asked for', () => {
   const toB: AgentTabOp = { kind: 'open', url: 'https://example.com/b' };
   const isWalk = (method: string, params: Record<string, unknown>): boolean =>
