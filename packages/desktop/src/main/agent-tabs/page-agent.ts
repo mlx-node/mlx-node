@@ -1852,6 +1852,14 @@ export function pageAgent(
   ]);
   /** A main part or article with less text than this missed the page's text: the body is read instead. */
   const PART_MIN_CHARS = 200;
+  /** The starts of a computed `display` Chromium lays out as a block-level box (a flex or grid item is blockified). */
+  const BLOCK_DISPLAYS = ['block', 'flex', 'grid', 'flow-root', 'list-item', 'table'];
+
+  /** innerText puts a line break around a block-level box, where the words on either side do not join. */
+  function blockLevel(display: string): boolean {
+    for (const start of BLOCK_DISPLAYS) if (display.startsWith(start)) return true;
+    return false;
+  }
 
   /**
    * The page as steps for the Control Panel's Markdown, from the live flat tree as this world sees it: each text node
@@ -1867,6 +1875,12 @@ export function pageAgent(
     let chars = 0;
     let visits = 0;
     let cut = false;
+    const start = document.body ?? document.documentElement;
+    // Inside a pre the Control Panel writes no break at a block's start or end, so a block-level box there gives a
+    // `br` before the next text it holds, once text came before it in that pre.
+    let pres = 0;
+    let preWrote = false;
+    let preBreak = false;
     const deadline = win.performance.now() + caps.readWalkMs;
     interface Part {
       from: number;
@@ -1928,8 +1942,20 @@ export function pageAgent(
         const part = m.style(el, '::details-content');
         rest = part.display !== 'none' && part.contentVisibility !== 'hidden';
       }
-      const block = READ_TAGS.has(tag) ? (tag as ReadTag) : null;
+      const readTag = READ_TAGS.has(tag) ? (tag as ReadTag) : null;
+      const blockBox = !boxless && blockLevel(style.display);
+      // A table cell of CSS is read as a `td`: innerText puts a tab after it, not a line break.
+      const boxTag = style.display === 'table-cell' ? 'td' : 'div';
+      const block = readTag ?? (blockBox && pres === 0 && el !== start ? boxTag : null);
       if (block !== null && !push({ t: 'open', tag: block }, 0)) return;
+      if (pres > 0 && blockBox) preBreak = true;
+      if (tag === 'pre') {
+        if (pres === 0) {
+          preWrote = false;
+          preBreak = false;
+        }
+        pres += 1;
+      }
       let linked = false;
       // An `a` holds no shadow root, so a Range over it covers its flat-tree children.
       if (tag === 'a' && el.namespaceURI === XHTML && el.hasAttribute('href') && (!boxless || m.laid(el))) {
@@ -1961,9 +1987,19 @@ export function pageAgent(
         if (child !== null) visit(child, here);
         else if (node.nodeType === 3 && node.nodeValue !== null && node.nodeValue !== '' && here) {
           // White space between flex, grid or block items has no box, and holds the space between their words.
-          if (blank(node.nodeValue) || m.laid(node)) pushText(node.nodeValue);
+          const space = blank(node.nodeValue);
+          if (space || m.laid(node)) {
+            if (pres > 0 && !space) {
+              if (preBreak && preWrote) push({ t: 'open', tag: 'br' }, 0);
+              preBreak = false;
+              preWrote = true;
+            }
+            pushText(node.nodeValue);
+          }
         }
       }
+      if (tag === 'pre') pres -= 1;
+      if (pres > 0 && blockBox) preBreak = true;
       if (part !== null) {
         part.to = steps.length;
         part.whole = !cut;
@@ -1972,7 +2008,6 @@ export function pageAgent(
       if (block !== null) push({ t: 'close', tag: block }, 0);
     }
 
-    const start = document.body ?? document.documentElement;
     try {
       if (start !== null) visit(start, true);
     } catch (error) {

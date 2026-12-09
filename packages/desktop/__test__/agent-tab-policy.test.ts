@@ -1354,6 +1354,20 @@ describe('R-1: a read teaches the ledger only what the live page shows, live and
     }
     expect(reload.members()).toEqual(live.members());
   });
+
+  it('S-3: a read of a URL in a flex row beside a badge teaches only the URL shown, live and on reload', async () => {
+    // Chromium gives a flex item the computed display `block`; happy-dom keeps `inline`, so the items say it.
+    const body = `${NOTES}<div style="display:flex"><span style="display:block">https://example.com/docs</span><span style="display:block">Beta</span></div><div style="display:flex"><a style="display:block" href="/home">Home</a><a style="display:block" href="/about">About</a></div>`;
+    const { live, reload, text } = await ledgers(domDriver(body));
+    expect(text).toContain('https://example.com/docs\n');
+    for (const ledger of [live, reload]) {
+      expect(ledger.has('https://example.com/docs')).toBe(true);
+      expect(ledger.has('https://example.com/docsBeta')).toBe(false);
+      expect(ledger.has('https://shop.example/home')).toBe(true);
+      expect(ledger.has('https://shop.example/about')).toBe(true);
+    }
+    expect(reload.members()).toEqual(live.members());
+  });
 });
 
 describe('P-3: a read pairs its steps with the address of the document it came from', () => {

@@ -9,6 +9,7 @@ import {
   type Walk,
   type WalkItem,
 } from '../../dashboard/src/chat/browser/main-wire.js';
+import { stepsText } from '../../dashboard/src/chat/web/html-text.js';
 import { PAGE_CAPS } from '../src/main/agent-tabs/driver.js';
 import { pageKeyOf, type RealOnlyKey } from '../src/main/agent-tabs/keys.js';
 import {
@@ -28,12 +29,21 @@ function parseBox(text: string): Box | null {
   return { left, top, width, height };
 }
 
+/** Tags Chromium's own style sheet lays out as blocks, beside the READ_TAGS but `br` and `code`. */
+const BLOCK_TAGS = new Set(['html', 'body', 'summary', 'fieldset', 'legend', 'nav', 'form', 'footer', 'search']);
+
 /**
  * Layout from attributes: `data-box="left,top,width,height"` (default 10,10,100,20), `data-gone`, `data-cursor`,
- * `data-display`, `data-cv` (its `content-visibility`). The element at a point is `hit`, or the one `at` keeps for that
+ * `data-display` (default as Chromium's own style sheet has it), `data-cv` (its `content-visibility`). The element at a point is `hit`, or the one `at` keeps for that
  * document or shadow root. A text node in `unlaid` gets no layout; a details' content part is laid out only while the
  * details is open, as Chromium's own style sheet does it (probed on Electron 45.5.0).
  */
+function defaultDisplay(tag: string): string {
+  if (tag === 'td' || tag === 'th') return 'table-cell';
+  if (tag === 'br' || tag === 'code') return 'inline';
+  return BLOCK_TAGS.has(tag) || (READ_TAGS as readonly string[]).includes(tag) ? 'block' : 'inline';
+}
+
 function fakeMeasure() {
   const state = {
     hit: null as Element | null,
@@ -60,7 +70,7 @@ function fakeMeasure() {
     style: (el, part) =>
       part === undefined
         ? {
-            display: el.getAttribute('data-display') ?? 'block',
+            display: el.getAttribute('data-display') ?? defaultDisplay(el.localName),
             contentVisibility: el.getAttribute('data-cv') ?? 'visible',
           }
         : { display: 'block', contentVisibility: el.hasAttribute('open') ? 'visible' : 'hidden' },
@@ -578,6 +588,61 @@ describe('page agent read', () => {
       'unlink',
       'close:div',
     ]);
+  });
+
+  it('S-3: reads the items of a flex row apart, as innerText does: a URL and the badge beside it are two lines, Home and About two links', () => {
+    // Chromium gives a flex or grid item the computed display `block`.
+    const row = (items: string): string => `<p>${NOTES}</p><div data-display="flex">${items}</div>`;
+    const docs = page(
+      row('<span data-display="block">https://example.com/docs</span><span data-display="block">Beta</span>'),
+    );
+    expect(stepsText(docs.agent.read().steps).split('\n\n').slice(1)).toEqual(['https://example.com/docs', 'Beta']);
+    const links = page(row('<a data-display="block" href="/">Home</a><a data-display="block" href="/about">About</a>'));
+    const steps = stepsOf(links.agent.read());
+    expect(steps.slice(steps.indexOf('close:p') + 2)).toEqual([
+      'open:div',
+      'link:https://example.com/',
+      'text:Home',
+      'unlink',
+      'close:div',
+      'open:div',
+      'link:https://example.com/about',
+      'text:About',
+      'unlink',
+      'close:div',
+      'close:div',
+    ]);
+    expect(stepsText(links.agent.read().steps).split('\n\n').slice(1)).toEqual([
+      '[Home](https://example.com/)',
+      '[About](https://example.com/about)',
+    ]);
+  });
+
+  it('S-3: keeps a URL split by inline markup whole; an empty block-level box still breaks it, as innerText does', () => {
+    const tail = (html: string): string | undefined =>
+      stepsText(page(`<p>${NOTES}</p>${html}`).agent.read().steps)
+        .split('\n\n')
+        .slice(1)
+        .join('|');
+    expect(tail('<p>See https://example.com/<b>docs</b>/v2 now</p>')).toBe('See https://example.com/docs/v2 now');
+    expect(tail('<p>See https://example.com/docs<span data-display="block"></span>Beta</p>')).toBe(
+      'See https://example.com/docs|Beta',
+    );
+    expect(
+      tail(
+        '<div data-display="table"><span data-display="table-cell">C1</span><span data-display="table-cell">C2</span></div>',
+      ),
+    ).toBe('C1 | C2 |');
+  });
+
+  it('S-3: writes a line break inside a pre between the block-level boxes it holds, and none before the first', () => {
+    const { agent } = page(
+      `<p>${NOTES}</p><pre><span data-display="block">https://example.com/docs</span><div>Beta</div><span data-display="block">end</span></pre>`,
+    );
+    const text = stepsText(agent.read().steps);
+    expect(text.slice(text.indexOf(NOTES.trim()) + NOTES.trim().length)).toBe(
+      '\n\nhttps://example.com/docs\nBeta\nend',
+    );
   });
 
   it('reads the first main part, else the first article, else the body; a part with too little text gives the body', () => {
