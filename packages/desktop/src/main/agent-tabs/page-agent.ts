@@ -1467,6 +1467,9 @@ export function pageAgent(
       const now = focused(el, ref, target);
       if (now !== null) return now;
       if (!holdsAsGiven(el, value)) return { ok: false, error: 'not-taken', target };
+      // A focus handler can rename the field (a placeholder cleared on focus): a key after the text checks the field
+      // as the text went into it.
+      const into = targetOf(el).whole;
       const proto = tag === 'textarea' ? view.HTMLTextAreaElement.prototype : view.HTMLInputElement.prototype;
       // The prototype's setter, not the element's own: React keeps its own `value` on the element and ignores a set
       // that goes through it.
@@ -1474,13 +1477,14 @@ export function pageAgent(
       else (el as HTMLInputElement).value = value;
       fire(el, 'input', value);
       fire(el, 'change', null);
-      typedAs = { ref, whole: target.whole };
+      typedAs = { ref, whole: into };
       return { ok: true, picked: null, target };
     }
     if (el.hasAttribute('contenteditable')) {
       (el as HTMLElement).focus({ preventScroll: true });
       const now = focused(el, ref, target);
       if (now !== null) return now;
+      const into = targetOf(el).whole;
       const doc = el.ownerDocument;
       let done = false;
       try {
@@ -1499,7 +1503,7 @@ export function pageAgent(
         el.textContent = value;
         fire(el, 'input', value);
       }
-      typedAs = { ref, whole: target.whole };
+      typedAs = { ref, whole: into };
       return { ok: true, picked: null, target };
     }
     return { ok: false, error: 'not-editable', target };
@@ -1817,7 +1821,6 @@ export function pageAgent(
     'frame',
     'object',
     'embed',
-    'form',
     'nav',
     'footer',
     'textarea',

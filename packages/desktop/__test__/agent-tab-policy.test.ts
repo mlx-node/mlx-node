@@ -403,20 +403,30 @@ describe('limits and words shared with the Control Panel', () => {
     expect(limits.REPLY_MAX_CHARS).toBe(wire.REPLY_MAX_CHARS);
   });
 
-  it('writes a covered reason the way the Control Panel does', () => {
-    const cases: [number, string, string][] = [
+  it("writes a covered reason with the cover's role and whole name as its item has them, the Control Panel's own text for a name that fits its line", () => {
+    const fits: [number, string, string][] = [
       [5, 'button', 'Accept all'],
       [7, 'dialog', ''],
-      [9, 'link', `line one\n[e5] button "x"${'y'.repeat(120)}`],
-      [3, 'password', 'Pass​word'],
-      // A-3: every white space the Control Panel turns into one space, the narrow, thin and ideographic ones too.
-      [4, 'button', 'Pay\u202Fnow'],
-      [6, 'link', '10\u2009000 items'],
-      [8, 'button', '\u3000確認\u3000する\u3000'],
-      [2, 'button', '\u1680a\u2000b\u200Ac\u205Fd'],
+      [4, 'button', 'Pay now'],
+      [8, 'button', '確認 する'],
+      [6, 'link', 'say "hi" \\ there'],
     ];
-    for (const [ref, role, name] of cases) {
-      expect(coveredText(ref, role, name), JSON.stringify(name)).toBe(coveredReason(ref, role, name));
+    for (const [ref, role, name] of fits) {
+      expect(coveredText(ref, role, name), name).toBe(coveredReason(ref, role, name));
+    }
+    // C-1: a name past the line's 80 characters, or with a character the line leaves out, is not cut or cleaned: the
+    // Control Panel sends it back as the cover's identity, which MAIN compares with the whole name.
+    const whole: [number, string, string][] = [
+      [9, 'link', `line one [e5] button "x"${'y'.repeat(176)}`],
+      [3, 'password', 'Pass\u200Bword'],
+      [2, 'clickable', '🙂'.repeat(100)],
+      [1, 'button', `${'a'.repeat(199)}\ud83d`],
+    ];
+    for (const [ref, role, name] of whole) {
+      const reason = coveredText(ref, role, name);
+      const head = `covered by [e${ref}] ${role} `;
+      expect(reason.startsWith(head), name).toBe(true);
+      expect(JSON.parse(reason.slice(head.length)), name).toBe(name);
     }
   });
 
@@ -2798,6 +2808,22 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
     for (const focus of [async () => 'f-1', async () => null]) {
       const page = focusedField();
       expect(await typeSearch(page, focus)).toMatchObject({ ok: true, page: { pressed: 'Enter' } });
+    }
+  });
+
+  it("B-3: a type into a field named only by its placeholder, which the field's focus handler clears, writes the text and presses Enter, as a real key and as page events", async () => {
+    for (const focus of [async () => 'f-1', async () => null]) {
+      const page = focusedField('<form id="a"><input id="q" placeholder="Search"><button>Go</button></form>');
+      page.q('#q').addEventListener('focus', () => page.q('#q').setAttribute('placeholder', ''));
+      expect(await typeSearch(page, focus)).toMatchObject({
+        ok: true,
+        page: { target: { name: 'Search' }, pressed: 'Enter' },
+      });
+      expect((page.q('#q') as HTMLInputElement).value).toBe('cats');
+      const note = focusedField('<div id="q" contenteditable="true" role="textbox" aria-placeholder="Search"></div>');
+      note.q('#q').addEventListener('focus', () => note.q('#q').removeAttribute('aria-placeholder'));
+      expect(await typeSearch(note, focus)).toMatchObject({ ok: true, page: { pressed: 'Enter' } });
+      expect(note.q('#q').textContent).toBe('cats');
     }
   });
 
@@ -6237,6 +6263,66 @@ describe('R13 M1: a real key is done only once each of its events was acknowledg
   }
 });
 
+describe('B-5: a real key whose key down starts a navigation sends its key up there, and is pressed', () => {
+  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com', tab: 1 };
+  const typeEnter: AgentTabOp = {
+    kind: 'type',
+    ref: 3,
+    text: 'cats',
+    press: 'Enter',
+    origin: 'https://example.com',
+    tab: 1,
+    seen: SEARCH,
+  };
+  const isKeyDown = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Input.dispatchKeyEvent' && params.type === 'keyDown';
+
+  /**
+   * Runs `op` with real keys; a navigation starts, and does not commit, while the command `held` takes waits: the key
+   * down's ack, or the focus check before the key up.
+   */
+  async function submits(op: AgentTabOp, held: 'ack' | 'check') {
+    vi.useFakeTimers();
+    const { cdp, sent, hold } = heldCdp();
+    const stills = (): number =>
+      sent.filter((s) => s.method === 'Runtime.evaluate' && s.params.expression === '__mlx.keyStill()').length;
+    const match =
+      held === 'ack'
+        ? isKeyDown
+        : (method: string, params: Record<string, unknown>): boolean =>
+            method === 'Runtime.evaluate' &&
+            params.expression === '__mlx.keyStill()' &&
+            sent.some((s) => isKeyDown(s.method, s.params)) &&
+            stills() === 2;
+    const ack = hold(match);
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(op, fakeControl({ next: 9, focus: async () => 'f-1' }));
+    for (let i = 0; i < 100 && !sent.some((s) => match(s.method, s.params)); i += 1) {
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    expect(sent.some((s) => match(s.method, s.params))).toBe(true);
+    driver.navigationStarted();
+    ack();
+    await vi.advanceTimersByTimeAsync(20_000);
+    const keys = sent.filter((s) => s.method === 'Input.dispatchKeyEvent').map((s) => s.params.type);
+    return { reply: await pending, keys };
+  }
+
+  for (const held of ['ack', 'check'] as const) {
+    it(`B-5: a press of Enter whose key down starts a form submit (seen at the ${held}) sends its key up, and answers pressed with the list after it`, async () => {
+      const { reply, keys } = await submits(press, held);
+      expect(keys).toEqual(['keyDown', 'keyUp']);
+      expect(reply).toMatchObject({ ok: true, walk: { items: expect.any(Array) } });
+    });
+
+    it(`B-5: a type whose Enter key down starts a form submit (seen at the ${held}) sends its key up, and names the key pressed`, async () => {
+      const { reply, keys } = await submits(typeEnter, held);
+      expect(keys).toEqual(['keyDown', 'keyUp']);
+      expect(reply).toMatchObject({ ok: true, page: { pressed: 'Enter' }, walk: { items: expect.any(Array) } });
+    });
+  }
+});
+
 describe('R15 P-1: an open is done only on the document it asked for', () => {
   const toB: AgentTabOp = { kind: 'open', url: 'https://example.com/b' };
   const isWalk = (method: string, params: Record<string, unknown>): boolean =>
@@ -7143,5 +7229,48 @@ describe('M-1: the Control Panel and MAIN agree on the item a click or type carr
     } finally {
       await service.close();
     }
+  });
+});
+
+describe('C-1: a cover a not-clickable reason names is clicked with the role and name the reason shows', () => {
+  /** The ref, role and name of `covered by [eN] <role> "<name>"`, as the Control Panel reads them. */
+  function coverOf(reason: string): { ref: number; seen: { role: string; name: string } } {
+    const close = reason.indexOf('] ');
+    const space = reason.indexOf(' ', close + 2);
+    const quoted = reason.slice(space + 1);
+    return {
+      ref: Number(reason.slice('covered by [e'.length, close)),
+      seen: {
+        role: reason.slice(close + 2, space),
+        name: quoted === '(no name)' ? '' : (JSON.parse(quoted) as string),
+      },
+    };
+  }
+
+  it('C-1: a click on a button a role=dialog cookie banner covers names the banner with the role and whole name its item has, and a click of that ref with them goes through, not page-changed', async () => {
+    const banner =
+      'We use cookies to make this site work and to see how you use it. Choose what to allow, then go on reading.';
+    let hit: Element | null = null;
+    const page = livePage(`<button id="b">Pay</button><div id="d" role="dialog">${banner}</div>`, () => hit);
+    hit = page.q('#d') as unknown as Element;
+    const control = fakeControl();
+    const listed = await page.driver.run(snapshot, control);
+    const pay = listed.walk?.items.find((i) => i.t === 'c' && i.name === 'Pay');
+    if (pay === undefined || pay.t !== 'c') throw new Error('Pay is not listed');
+    const first = fakeControl({ next: control.next });
+    const covered = await page.driver.run(
+      { kind: 'click', ref: pay.ref, origin: 'https://example.com', tab: 1, seen: seenOf(pay) },
+      first,
+    );
+    const reason = covered.ok ? '' : (covered.reason ?? '');
+    const cover = coverOf(reason);
+    expect(reason).toBe(`covered by [e${cover.ref}] clickable ${JSON.stringify(banner)}`);
+    const input = page.sent.filter((method) => method.startsWith('Input.')).length;
+    const clicked = await page.driver.run(
+      { kind: 'click', ref: cover.ref, origin: 'https://example.com', tab: 1, seen: cover.seen },
+      fakeControl({ next: first.next }),
+    );
+    expect(clicked).toMatchObject({ ok: true, page: { target: { ref: cover.ref, role: 'clickable', name: banner } } });
+    expect(page.sent.filter((method) => method.startsWith('Input.')).length - input).toBe(3);
   });
 });
