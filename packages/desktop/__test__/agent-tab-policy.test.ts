@@ -1909,7 +1909,7 @@ describe('a real key goes only to a document of the page itself', () => {
     expect(keyDone).toHaveBeenCalledWith('f-1');
   });
 
-  it('sends no key up once the key down moved the focus, and answers the key as pressed', async () => {
+  it('R14 P-3: sends no key up once the key down moved the focus, and answers that the key was sent, not pressed', async () => {
     const answers: { keyStill?: 'focused' | 'blurred' | 'moved' } = {};
     const { cdp, sent, hold } = heldCdp(answers);
     const release = hold((method, params) => method === 'Input.dispatchKeyEvent' && params.type === 'keyDown');
@@ -1918,7 +1918,28 @@ describe('a real key goes only to a document of the page itself', () => {
     await vi.waitFor(() => expect(sent.some(isKey)).toBe(true));
     answers.keyStill = 'moved';
     release();
-    expect(await pending).toMatchObject({ ok: true });
+    expect(await pending).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
+    expect(sent.filter(isKey).map((s) => s.params.type)).toEqual(['keyDown']);
+  });
+
+  it('R14 P-3: a type whose Enter lost the focus after its key down leaves the key out', async () => {
+    const answers: { keyStill?: 'focused' | 'blurred' | 'moved' } = {};
+    const { cdp, sent, hold } = heldCdp(answers);
+    const release = hold((method, params) => method === 'Input.dispatchKeyEvent' && params.type === 'keyDown');
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const typeEnter: AgentTabOp = {
+      kind: 'type',
+      ref: 3,
+      text: 'cats',
+      press: 'Enter',
+      origin: 'https://example.com',
+      tab: 1,
+    };
+    const pending = driver.run(typeEnter, fakeControl({ next: 9, focus: async () => 'f-1' }));
+    await vi.waitFor(() => expect(sent.some(isKey)).toBe(true));
+    answers.keyStill = 'moved';
+    release();
+    expect(await pending).toMatchObject({ ok: true, page: { pressed: null } });
     expect(sent.filter(isKey).map((s) => s.params.type)).toEqual(['keyDown']);
   });
 
@@ -2121,7 +2142,7 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
     expect(page.keys()).toEqual([]);
   });
 
-  it('R8 P-1: sends no key up once the page lost the focus after the key down', async () => {
+  it('R8 P-1: sends no key up once the page lost the focus after the key down (R14 P-3: sent, not pressed)', async () => {
     const page = focusedField();
     page.focusField();
     const release = page.hold((method, params) => method === 'Input.dispatchKeyEvent' && params.type === 'keyDown');
@@ -2129,7 +2150,7 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
     await vi.waitFor(() => expect(page.keys()).toEqual(['keyDown']));
     page.blur();
     release();
-    expect(await pending).toMatchObject({ ok: true });
+    expect(await pending).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
     expect(page.keys()).toEqual(['keyDown']);
   });
 

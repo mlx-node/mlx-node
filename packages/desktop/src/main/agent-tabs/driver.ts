@@ -935,15 +935,16 @@ export function createDriver(deps: DriverDeps): Driver {
       await cdp.ready();
       const id = await control.focus();
       if (id !== null) {
+        const events = keyEvents(name);
+        let sent = 0;
         try {
           const context = await keyStaysHere(typed);
-          let sent = false;
-          for (const params of keyEvents(name)) {
+          for (const params of events) {
             // The focus is asked again before each event. CDP cannot check and send at once: the page can still
             // move the focus in the one round trip between this answer and the event's arrival.
             const still = context !== null && (await keyStill(context));
             const why = recheck(hold, control);
-            if (sent) {
+            if (sent > 0) {
               if (why !== null || !still) break;
             } else {
               if (why !== null) return why;
@@ -951,14 +952,14 @@ export function createDriver(deps: DriverDeps): Driver {
               acted(control);
             }
             await send('Input.dispatchKeyEvent', params);
-            sent = true;
+            sent += 1;
           }
         } finally {
           control.keyDone(id);
         }
-        // An ack that came with another document on the page does not say the key reached this one, and a key up a
-        // new document held back leaves the key half sent: either may have gone in, neither is a pressed key.
-        return world !== null && world.doc === hold.doc ? null : 'timeout';
+        // A key down whose key up was held back, as the focus left, or an ack that came with another document on the
+        // page, leaves the key half sent or its reach unknown: it may have done something, it is not a pressed key.
+        return sent === events.length && world !== null && world.doc === hold.doc ? null : 'timeout';
       }
     }
     await cdp.ready();
