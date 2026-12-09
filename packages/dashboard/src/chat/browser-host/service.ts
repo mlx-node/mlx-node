@@ -156,8 +156,9 @@ interface Target {
 }
 
 /**
- * An owner that sent ops for a conversation. `admitted`: MAIN answered that it holds it as an owner of the tab (or no
- * answer came, so it may); `sending`: the stop generation of each of its ops MAIN has not answered yet.
+ * An owner that sent ops for a conversation. `admitted`: MAIN answered that it holds it as an owner of the tab;
+ * `sending`: the stop generation of each of its ops MAIN has not answered, on the way or never answered (aborted,
+ * lost), each of which MAIN may have admitted it with unless a Stop came past that generation.
  */
 interface Use extends Target {
   admitted: boolean;
@@ -385,8 +386,10 @@ export class BrowserService implements BrowserSource {
       const sentAt = tab.stateSeq;
       use.sending.push(job.gen);
       const sent = await this.send({ conv: job.conv, mode: job.mode, owner: job.owner, gen: job.gen, op }, signal);
-      use.sending.splice(use.sending.indexOf(job.gen), 1);
-      if (sent.kind !== 'reply' || sent.admitted) use.admitted = true;
+      if (sent.kind === 'reply') {
+        use.sending.splice(use.sending.indexOf(job.gen), 1);
+        if (sent.admitted) use.admitted = true;
+      }
       if (sent.kind === 'aborted') return endedReply(signal.reason);
       if (sent.kind === 'lost') return lost();
       const reply = sent.reply;
@@ -533,10 +536,11 @@ export class BrowserService implements BrowserSource {
 
   /**
    * MAIN stopped the conversation's owners: those MAIN took, those it `named` (each held then, though it may have waited
-   * here since), those with an op at MAIN now and those whose calls wait here answer `stopped` from now on, whatever
-   * grant they hold, until they end. A call already on its way to MAIN carries the generation from before, so MAIN
-   * refuses it. A call below `gen` (the conversation's generation before this Stop) was allowed before an earlier one,
-   * MAIN refuses it too, so it stops no one. The host hears each owner, for the cards it has open.
+   * here since), those with an op MAIN has not answered (on its way, or its answer never came) and those whose calls
+   * wait here answer `stopped` from now on, whatever grant they hold, until they end. A call already on its way to MAIN
+   * carries the generation from before, so MAIN refuses it. A call below `gen` (the conversation's generation before
+   * this Stop) was allowed before an earlier one, MAIN refuses it too, so it stops no one. The host hears each owner,
+   * for the cards it has open.
    */
   private stopOwnersOf(conv: string, gen: number, reason: string | null, named: readonly string[] = []): void {
     const hit: Array<[string, string]> = [];

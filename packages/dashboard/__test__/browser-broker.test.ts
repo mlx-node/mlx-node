@@ -707,6 +707,41 @@ describe('browser broker: keys and grants', () => {
     }
   });
 
+  it('R15 H-2: a call allowed before an earlier Stop that MAIN never answered (its client left, or the answer was lost) is no work a later Stop ends', async () => {
+    for (const end of ['aborted', 'lost'] as const) {
+      const s = await setup('work');
+      const target = { endpoint: s.endpoint, key: s.key };
+      const early = s.allow(SNAP, 'run:r1');
+      s.control.emit({ conv: 'c1', kind: 'state', state: 'stopped', gen: 1 });
+      s.control.emit({ conv: 'c1', kind: 'stop', gen: 1, owners: [] });
+      // MAIN refuses the old generation before it admits anyone; its answer never reaches the host.
+      const never = new Promise<AgentTabReply>(() => {});
+      s.control.answer = (request) =>
+        request.gen >= 1 ? PAGE : end === 'aborted' ? never : Promise.reject(new Error('port closed'));
+      s.control.admits = (request) => request.gen >= 1;
+      await reserveCall(target, 'd'.repeat(32), early, SNAP);
+      const client = new AbortController();
+      const dead = runCall(target, 'd'.repeat(32), client.signal);
+      await until(() => s.control.ops().length === 1);
+      if (end === 'aborted') {
+        client.abort();
+        await until(() => s.control.aborted.length === 1);
+      }
+      await dead;
+      s.control.emit({ conv: 'c1', kind: 'state', state: 'stopped', gen: 2 });
+      s.control.emit({ conv: 'c1', kind: 'stop', gen: 2, owners: [] });
+      expect(s.told).toEqual([]);
+      const ran = s.control.ops().length;
+      expect(code(await s.ask(SNAP, s.key, s.allow(SNAP, 'run:r1')))).toBe('page');
+      expect(
+        s.control
+          .ops()
+          .slice(ran)
+          .map((r) => [r.owner, r.gen]),
+      ).toEqual([['run:r1', 2]]);
+    }
+  });
+
   it('R12 C-1 sweep: a run whose pause the host heard before the close event that names it stays stopped, saying the tab was closed', async () => {
     const s = await setup('work');
     s.allow(SNAP, 'run:r1');
