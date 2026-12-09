@@ -2831,3 +2831,103 @@ describe('read links in the address ledger', () => {
     }
   });
 });
+
+describe('a read result as the agent keeps it', () => {
+  it('R10 sweep H2: a read whose text holds data URIs, kept by use_tool with its stand-ins, parses and reloads its links as live', async () => {
+    const A = 'https://shop.example/a';
+    const B = 'https://shop.example/b';
+    const png = `data:image/png;base64,${'A'.repeat(2_000)}`;
+    const pdf = `data:application/pdf;base64,${'B'.repeat(100)}`;
+    const page = {
+      url: 'https://shop.example/files',
+      title: 'Files',
+      loading: false,
+      newDocument: true,
+      urlChanged: true,
+      titleChanged: true,
+      target: null,
+      picked: null,
+      pressed: null,
+      stayed: false,
+      events: [],
+    };
+    const text = `See ${A} now. Logo ${png} and file ${pdf} here.\n\nThen ${B} end.`;
+    const main: BrowserControl = {
+      call: () =>
+        answered({
+          ok: true,
+          page,
+          walk: null,
+          read: { html: '', text, base: page.url, htmlCut: false, textCut: false },
+          image: null,
+        }),
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const { source, log } = fakeBrowser();
+    const fake = await browserFake({ browser: source, scenario: () => chatScenario([{ match: '', steps: END }]) });
+    const service = new BrowserService({ dir: '/nowhere', control: main });
+    service.attach({
+      session: () => null,
+      allowsOpen: () => true,
+      ledgerAdd: (key, add) => fake.host.browserLedgerAdd(key, add),
+      holdCap: () => {},
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL });
+      const read = await service.run(
+        {
+          key: log.issued[0]!,
+          mode: 'chat',
+          conv: sessionId,
+          owner: 't1',
+          origin: null,
+          tab: null,
+          gen: 0,
+          call: { tool: 'browser_read', offset: 0, find: null },
+        },
+        new AbortController().signal,
+      );
+      const live = fake.host.ledger(sessionId)!;
+      expect(live.has(A) && live.has(B)).toBe(true);
+      // `base64_images.rs`: an image data URI (payload of 1,024 or more) and every PDF one become stand-ins.
+      const stored = read.text
+        .replace(png, '[image content will be provided separately]')
+        .replace(pdf, '[PDF attachment removed — 0 KB]');
+      expect(stored).not.toBe(read.text);
+      const line = (n: number, update: Json): string =>
+        JSON.stringify({ timestamp: 1_700_000_000 + n, method: 'session/update', params: { sessionId, update } });
+      const entries = parseUpdates(
+        `${[
+          line(0, {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'c1',
+            title: 'use_tool',
+            status: 'pending',
+            rawInput: { tool_name: 'mlx_browser__browser_read', tool_input: {} },
+            _meta: { 'x.ai/tool': { name: 'use_tool' } },
+          }),
+          line(1, {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'c1',
+            status: 'completed',
+            rawOutput: {
+              type: 'MCP',
+              tool_name: 'browser_read',
+              server_name: 'mlx_browser',
+              output: { OkayOutput: stored },
+            },
+          }),
+        ].join('\n')}\n`,
+      ).transcript;
+      expect(entries).toMatchObject([{ kind: 'tool', output: stored }]);
+      expect(parseBrowserResultText(stored)?.kind).toBe('text');
+      const reloaded = 'reloaded-stand-ins';
+      await fake.host.startTurn(reloaded, 'go on', { modelId: MODEL, entries }).done;
+      expect(fake.host.ledger(reloaded)!.members().sort()).toEqual(live.members().sort());
+    } finally {
+      await service.close();
+      await fake.close();
+    }
+  });
+});
