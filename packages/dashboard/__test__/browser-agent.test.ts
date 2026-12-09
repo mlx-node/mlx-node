@@ -536,6 +536,28 @@ describe('session params', () => {
     );
   });
 
+  it('R30 O-1: the rules and the skill never send the user to take over for an OK/Cancel box, which is answered Cancel then too', () => {
+    const lines = (text: string): string =>
+      text
+        .split('\n')
+        .map((line) => line.trim())
+        .join(' ');
+    const rule =
+      "- A page's OK/Cancel box is always answered Cancel, also while the user has the tab. If a step needs OK there, stop and tell the user this step cannot be done in the agent tab.";
+    const skill = lines(
+      readFileSync(join(import.meta.dirname, '..', 'skills', 'own', 'portato', BROWSER_SKILL_FILE), 'utf8'),
+    );
+    for (const text of [
+      lines(browserChatRules(true)),
+      lines(browserChatRules(false)),
+      lines(browserWorkRules(true, null)),
+      skill,
+    ]) {
+      expect(text).toContain(rule);
+      expect(text).not.toContain('ask the user to take over');
+    }
+  });
+
   it('no browser source, or one not listening yet, gives no mlx_browser and no key', async () => {
     const { source, log } = fakeBrowser();
     const down: BrowserSource = { ...source, endpoint: '' };
