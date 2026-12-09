@@ -25,10 +25,12 @@
     "winget:manifests": "oxnode scripts/winget-manifest.ts"
   },
   "dependencies": {
+    "@1password/sdk": "0.6.0",
     "@mlx-node/dashboard": "workspace:*",
     "@mlx-node/lm": "workspace:*",
     "@mlx-node/server": "workspace:*",
-    "electron-updater": "6.8.11"
+    "electron-updater": "6.8.11",
+    "tldts": "7.6.6"
   },
   "devDependencies": {
     "@electron/packager": "20.3.1",

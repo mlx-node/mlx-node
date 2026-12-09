@@ -42,7 +42,7 @@ export function handleProviderValidate(ctx: MainApiContext, req: ApiRequest): Pr
   return guarded('provider-validate', () => {
     const id = providerIdParam(req.params.id);
     noBody(req.body);
-    return service(ctx).validate(id);
+    return service(ctx).validate(id, req.peer === true ? { unlinkedOnly: true } : {});
   });
 }
 

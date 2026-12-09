@@ -174,3 +174,184 @@
   text-underline-offset: 2px;
   cursor: pointer;
 }
+
+/* 1Password: the setup steps, numbered, in the body tone. */
+.steps {
+  display: grid;
+  margin: 0;
+  padding-inline-start: 18px;
+  gap: 6px;
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  line-height: 20px;
+  text-wrap: pretty;
+}
+
+/* The account name field and Connect on one line; Connect lines up with the field, not its label. */
+.form {
+  display: grid;
+  gap: 12px;
+}
+
+.nameRow {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.nameField {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.nameSubmit {
+  flex: none;
+  margin-top: 26px;
+}
+
+/* The accounts 1Password CLI lists: one quiet button each, wrapping. */
+.picks {
+  display: grid;
+  gap: 6px;
+}
+
+.pickRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* Kept accounts: one head row each, a hairline closing each. */
+.opAccounts {
+  display: grid;
+}
+
+/* One line per account: a hairline between accounts, no space after the last, so Add account sits one gap below. */
+.opAccount {
+  display: grid;
+  padding-block: 6px;
+}
+
+.opAccount:first-child {
+  padding-top: 0;
+}
+
+.opAccount:last-child {
+  padding-bottom: 0;
+}
+
+.opAccount + .opAccount {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.opAccountText {
+  display: grid;
+  min-width: 0;
+}
+
+.opAccountUrl {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-family: var(--font-code);
+  font-size: var(--text-code);
+  line-height: var(--leading-code);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.statusOk {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.statusOk svg {
+  flex: none;
+  color: var(--success);
+}
+
+/* The SDK's own words when 1Password did not answer: shown as given, never an item value. */
+.sdkMessage {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text-secondary);
+}
+
+.sdkMessage svg {
+  flex: none;
+  margin-top: 4px;
+  color: var(--danger);
+}
+
+.sdkMessage code {
+  min-width: 0;
+  font-family: var(--font-code);
+  font-size: var(--text-code);
+  line-height: 20px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+/* 1Password: the Password book link under the switches, a quiet surface that opens the book's page. */
+.bookLink {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  border-radius: var(--radius-panel);
+  background: var(--surface-muted);
+  color: var(--foreground);
+  text-decoration: none;
+  transition: background-color var(--duration-fast) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .bookLink:hover {
+    background: color-mix(in oklab, var(--surface-muted) 80%, var(--border));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bookLink {
+    transition: none;
+  }
+}
+
+.bookIcon {
+  flex: none;
+  color: var(--text-secondary);
+}
+
+.bookText {
+  min-width: 0;
+  flex: 1 1 auto;
+  font-size: var(--text-sm);
+  line-height: 20px;
+}
+
+.bookName {
+  font-weight: 500;
+}
+
+.bookCount {
+  color: var(--text-secondary);
+}
+
+/* The guide's fold: clipped while the height springs, with room for a focus ring at its edges. */
+.fold {
+  overflow: clip;
+  overflow-clip-margin: 4px;
+}

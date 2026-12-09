@@ -22,6 +22,7 @@ import type {
   PairingSessionInfo,
   PairRequestStatus,
   RemoteScope,
+  RemoteTokenLink,
   SavedRemoteHost,
   UpdateHostConfigRequest,
 } from '@mlx-node/dashboard';
@@ -29,6 +30,7 @@ import type {
 import { parseDeviceKindField } from './device-kind.js';
 import { computePairingPinProof, fingerprintsEqual, normalizeFingerprint } from './pq-tls.js';
 import { isRelayKey, parseRelayUrl, type RelayEndpoint } from './relay/address.js';
+import { readRemoteTokenLink } from './token-link.js';
 
 export const DEFAULT_REMOTE_PORT = 8443;
 export const CLOUDFLARE_KEYCHAIN_TEXT = 'Portato needs the system keychain to keep your Cloudflare sign-in safe.';
@@ -456,6 +458,12 @@ function constantTimeEqualUtf8(a: string, b: string): boolean {
   return timingSafeEqual(digestA, digestB);
 }
 
+function cloneTokenLink(link: RemoteTokenLink | null): RemoteTokenLink | null {
+  if (link === null) return null;
+  const { account, vaultId, itemId, sectionId, fieldId } = link;
+  return { account, vaultId, itemId, sectionId, fieldId };
+}
+
 function cloneSavedHost(host: SavedRemoteHost): SavedRemoteHost {
   const copy: SavedRemoteHost = {
     hostId: host.hostId,
@@ -468,6 +476,7 @@ function cloneSavedHost(host: SavedRemoteHost): SavedRemoteHost {
     pqVerified: host.pqVerified,
     lastConnectedAt: host.lastConnectedAt,
     addedAt: host.addedAt,
+    tokenLink: cloneTokenLink(host.tokenLink),
   };
   if (host.baseUrl !== undefined) copy.baseUrl = host.baseUrl;
   if (host.certFingerprint256 !== undefined) copy.certFingerprint256 = host.certFingerprint256;
@@ -640,6 +649,9 @@ function parseDeviceRecord(raw: unknown): StoredDeviceRecord | null {
 
 function parseSavedHostRecord(raw: unknown): SavedRemoteHost | null {
   if (!isRecord(raw)) return null;
+  // No `tokenLink` key means no link (hosts saved before links existed); a bad one drops the host like any bad field.
+  const tokenLink = raw.tokenLink === undefined ? null : readRemoteTokenLink(raw.tokenLink);
+  if (tokenLink === 'invalid') return null;
   if (
     typeof raw.hostId !== 'string' ||
     raw.hostId.length === 0 ||
@@ -676,6 +688,7 @@ function parseSavedHostRecord(raw: unknown): SavedRemoteHost | null {
     pqVerified: raw.pqVerified,
     lastConnectedAt: raw.lastConnectedAt,
     addedAt: raw.addedAt,
+    tokenLink,
   };
   if (raw.baseUrl !== undefined) host.baseUrl = raw.baseUrl;
   if (raw.certFingerprint256 !== undefined) host.certFingerprint256 = raw.certFingerprint256;
@@ -1732,6 +1745,26 @@ export class RemoteStore {
     if (secretsChanged) {
       await this._persistSecrets();
     }
+  }
+
+  /**
+   * Sets or clears where a saved host's token lives in 1Password; false when no saved host has that id. Only the
+   * reference is written: the token itself is never stored. Memory takes the link only once `config.json` has it, so a
+   * failed write leaves no link a connect would read and a later write would save.
+   */
+  async setSavedHostTokenLink(hostId: string, link: RemoteTokenLink | null): Promise<boolean> {
+    if (!this._config.savedHosts.some((entry) => entry.hostId === hostId)) return false;
+    const withLink = (current: PersistedRemoteConfig): PersistedRemoteConfig => ({
+      ...current,
+      savedHosts: current.savedHosts.map((entry) =>
+        entry.hostId === hostId ? { ...entry, tokenLink: cloneTokenLink(link) } : entry,
+      ),
+    });
+    await this._persistConfig(withLink, () => {
+      const host = this._config.savedHosts.find((entry) => entry.hostId === hostId);
+      if (host !== undefined) host.tokenLink = cloneTokenLink(link);
+    });
+    return true;
   }
 
   getHostToken(hostId: string): string | null {

@@ -284,10 +284,13 @@ export function WebPane({ sidebar }: { sidebar: number }): ReactElement | null {
   const [shield, setShield] = useState(false);
   /** The pane is out of sight and still: its surface is hidden and out of reach. */
   const [away, setAway] = useState(!shown);
-  // The tabs of a pane that closed its last tab, kept while it slides away.
+  // The tab row of a pane that closed its last tab, kept while it slides away. Its page is not: the page goes with its
+  // tab, so MAIN, which learns a page is gone only when its guest is destroyed, fills nothing into a closed tab.
   const [held, setHeld] = useState<WebPaneState>(pane);
   if (pane.tabs.length > 0 && held !== pane) setHeld(pane);
   const view = pane.tabs.length > 0 ? pane : held;
+  const closedLast = useRef(false);
+  closedLast.current = pane.tabs.length === 0 && held.tabs.length > 0;
 
   const aside = useRef<HTMLElement | null>(null);
   const runners = useRef(new Map<number, TabRunner>());
@@ -313,7 +316,9 @@ export function WebPane({ sidebar }: { sidebar: number }): ReactElement | null {
       const controls = animate(reveal, 1, motionX.spring.glide);
       return () => controls.stop();
     }
-    if (aside.current?.contains(document.activeElement) === true) focusMain();
+    // The last tab's page went at once, and the focus it held with it.
+    const dropped = closedLast.current && document.activeElement === document.body;
+    if (dropped || aside.current?.contains(document.activeElement) === true) focusMain();
     const done = (): void => {
       setAway(true);
       size.jump(targetRef.current);
@@ -419,12 +424,12 @@ export function WebPane({ sidebar }: { sidebar: number }): ReactElement | null {
         >
           <TabStrip pane={view} mac={mac} />
           <div className={styles.body}>
-            {view.tabs.map((tab) => (
+            {pane.tabs.map((tab) => (
               <TabPage
                 key={`${tab.id}:${tab.kind}:${tab.kind === 'empty' ? 0 : tab.mount}`}
                 tab={tab}
-                active={tab.id === view.active}
-                focusSerial={view.focus?.tab === tab.id ? view.focus.serial : null}
+                active={tab.id === pane.active}
+                focusSerial={pane.focus?.tab === tab.id ? pane.focus.serial : null}
                 register={register}
               />
             ))}

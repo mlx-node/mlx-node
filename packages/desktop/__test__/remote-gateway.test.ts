@@ -284,6 +284,7 @@ describe('RemoteStore, pairing code codec, and SecretBox persistence', () => {
       pqVerified: false,
       lastConnectedAt: 1700000000000,
       addedAt: 1700000000000,
+      tokenLink: null,
     };
     const rawToken = 'super-secret-bearer-token-xyz-987654321';
     await store.upsertSavedHost(savedHost, rawToken);
@@ -411,6 +412,7 @@ describe('RemoteStore, pairing code codec, and SecretBox persistence', () => {
         pqVerified: false,
         lastConnectedAt: null,
         addedAt: Date.now(),
+        tokenLink: null,
       },
       'plain-token-abc',
     );
@@ -3287,6 +3289,7 @@ describe("a saved host's Name", () => {
       pqVerified: true,
       lastConnectedAt: null,
       addedAt: 1700000000000,
+      tokenLink: null,
     };
     await store.upsertSavedHost(saved, 'device-token');
 
@@ -3366,6 +3369,7 @@ describe("a host's device kind", () => {
       pqVerified: true,
       lastConnectedAt: null,
       addedAt: 1700000000000,
+      tokenLink: null,
     };
     await store.upsertSavedHost(saved, 'device-token');
     expect(await store.setHostDeviceKind(saved.hostId, 'dgx-spark')).toBe(true);

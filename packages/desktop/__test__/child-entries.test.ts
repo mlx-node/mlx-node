@@ -279,6 +279,42 @@ describe('CONTROL PANEL never links the native addon', () => {
   });
 });
 
+describe('the 1PASSWORD HELPER loads only the SDK', () => {
+  const graph = walk(src('onepassword/index.ts'));
+
+  it('reaches no workspace package at all', () => {
+    // It runs in the one helper bundle signed to load another team's library; nothing of the app belongs there.
+    expect(graph.unresolved).toEqual([]);
+    expect(graph.packages).toEqual([]);
+    expect(graph.typeOnlyPackages).toEqual([]);
+    expect(graph.files).toEqual(
+      [
+        'packages/desktop/src/onepassword/codes.ts',
+        'packages/desktop/src/onepassword/helper.ts',
+        'packages/desktop/src/onepassword/index.ts',
+        'packages/desktop/src/onepassword/protocol.ts',
+        'packages/desktop/src/onepassword/site-match.ts',
+      ].sort(),
+    );
+  });
+
+  it('imports node:fs, its own two modules, and the SDK (its value only at the first Connect)', () => {
+    expect(specifiersOf(src('onepassword/index.ts')).sort()).toEqual(
+      ['./helper.js', './protocol.js', '@1password/sdk', '@1password/sdk', 'node:fs'].sort(),
+    );
+    expect(typeOnlySpecifiersOf(src('onepassword/index.ts'))).toEqual(['@1password/sdk']);
+    expect(readFileSync(src('onepassword/index.ts'), 'utf-8')).toContain("await import('@1password/sdk')");
+  });
+
+  it('is not imported by MAIN or the Control Panel', () => {
+    for (const entry of ['main/index.ts', 'control-panel/index.ts']) {
+      const files = walk(src(entry)).files;
+      expect(files).not.toContain('packages/desktop/src/onepassword/index.ts');
+      expect(files).not.toContain('packages/desktop/src/onepassword/helper.ts');
+    }
+  });
+});
+
 describe('INFERENCE is the one that does', () => {
   const graph = walk(src('inference/index.ts'));
 

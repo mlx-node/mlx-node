@@ -1,11 +1,13 @@
 import {
   Ban,
   BellRing,
+  Book,
   CircleHelp,
   Cpu,
   FilePen,
   FileText,
   Folder,
+  KeyRound,
   MailOpen,
   PenLine,
   RotateCw,
@@ -97,6 +99,7 @@ import type {
   ConversationNotice,
   HookRunState,
   LiveActivity,
+  LoginEnd,
   ModelSwitch,
   RecapState,
   RetryLive,
@@ -111,6 +114,7 @@ import { formatBytes, formatClock, formatCount, formatNumber } from '../lib/form
 import { draftOf, gmailCallOf } from '../lib/gmail-tools';
 import { type RowWords, rowWords } from '../lib/helper-words';
 import { truncateMiddle } from '../lib/labels';
+import { type LoginLine, loginThread } from '../lib/login-tools';
 import { hostStartWords, pdfNames, pdfRunName, pdfUnread } from '../lib/pdf-run';
 import {
   type AllowedMark,
@@ -191,6 +195,7 @@ import { GmailActivityRow, GmailDraftCard, GmailDraftsContext, useThreadDrafts }
 import { RecapRow } from './history-mark';
 import { NoteRow } from './note-row';
 import { NoticeRow } from './notice-row';
+import { ShowMeHowButton, showSwitchGuide, useShowMeHow } from './onepassword-switch-guide';
 import { PdfUnreadRow } from './pdf-unread-row';
 import { PlanModeLine } from './plan-mode-line';
 import { RuleRow } from './rule-row';
@@ -261,6 +266,8 @@ export interface ChatThreadProps {
   askCalls?: ReadonlySet<string>;
   /** Work: the permission marks of the conversation, oldest first. */
   marks?: readonly PermissionMark[];
+  /** The sign-in fills 1Password refused with its SDK switch off (`ConversationState.loginEnds`). */
+  loginEnds?: readonly LoginEnd[];
   /** The agent compacts the conversation now: its line takes the place of the wait line. */
   compaction?: CompactionState | null;
   /** The agent waits on a batch of hooks: its line shows at the thread end once the batch is 1 s old. */
@@ -432,6 +439,9 @@ const SubagentRowsContext = createContext<ReadonlyMap<string, AgentRowData>>(new
 const NO_RUNS_AT: RunsAt = { runs: new Map(), blocks: new Map(), dataOnly: new Map(), names: new Map() };
 /** Where each run's block stands and what it reads ({@link runsAt}). */
 const RunsAtContext = createContext<RunsAt>(NO_RUNS_AT);
+const NO_LOGIN_ENDS: readonly LoginEnd[] = [];
+/** The conversation's sign-in fills refused with 1Password's SDK switch off; read by each turn's sign-in lines. */
+const LoginEndsContext = createContext<readonly LoginEnd[]>(NO_LOGIN_ENDS);
 
 interface ThreadJump {
   to: ((at: number) => void) | undefined;
@@ -1410,11 +1420,26 @@ interface ToolRowProps {
   asking: boolean;
   /** The runs' names ({@link RunsAt}). */
   names: ReadonlyMap<string, string>;
+  /** A sign-in call: its line ({@link loginThread}). */
+  login: LoginLine | null;
+}
+
+function sameLogin(a: LoginLine | null, b: LoginLine | null): boolean {
+  return (
+    a === b ||
+    (a !== null &&
+      b !== null &&
+      a.kind === b.kind &&
+      a.text === b.text &&
+      a.status === b.status &&
+      a.linkOff === b.linkOff)
+  );
 }
 
 function sameToolRow(a: ToolRowProps, b: ToolRowProps): boolean {
   return (
     a.entry === b.entry &&
+    sameLogin(a.login, b.login) &&
     a.at === b.at &&
     a.mode === b.mode &&
     a.live === b.live &&
@@ -1442,6 +1467,12 @@ const ToolRow = memo(function ToolRow(props: ToolRowProps): ReactElement {
     return (
       <EntryAnchor at={at}>
         <WorkflowToolRow entry={entry} form={form} />
+      </EntryAnchor>
+    );
+  if (props.login !== null)
+    return (
+      <EntryAnchor at={at}>
+        <LoginRow entry={entry} line={props.login} live={props.live} />
       </EntryAnchor>
     );
   if (gmail !== null)
@@ -1491,6 +1522,33 @@ const ToolRow = memo(function ToolRow(props: ToolRowProps): ReactElement {
   );
 }, sameToolRow);
 
+/**
+ * A sign-in call as one line: what the Password book had for the site, or how the sign-in went. The line holds the
+ * site, the login's title and a reason word only: the call never saw a value. A fill refused with 1Password's SDK
+ * switch off offers the guide, in the app's one dialog: the thread's keys never reach it.
+ */
+function LoginRow({ entry, line, live }: { entry: Entry<'tool'>; line: LoginLine; live: boolean }): ReactElement {
+  const status: ToolStatus = line.status;
+  const howTo = useShowMeHow() && line.linkOff === true;
+  return (
+    <ToolCall
+      name={line.text}
+      nameStyle="word"
+      icon={LOGIN_MARKS[line.kind]}
+      status={status}
+      durationMs={status === 'running' ? null : durationOf(entry)}
+      ts={entry.ts}
+      defaultOpen={false}
+      live={live && status === 'running'}
+      aside={howTo ? <ShowMeHowButton onPress={() => showSwitchGuide()} /> : undefined}
+    />
+  );
+}
+
+const LOGIN_MARKS = {
+  list: <Book size={14} strokeWidth={1.75} />,
+  fill: <KeyRound size={14} strokeWidth={1.75} />,
+} as const;
 const GENERIC_MARK = <Wrench size={14} strokeWidth={1.75} />;
 const WORKFLOW_MARK = <Workflow size={14} strokeWidth={1.75} />;
 const MAIL_MARKS = {
@@ -1506,6 +1564,7 @@ function toolMark(row: ToolRowProps): { key: string; icon: ReactNode } {
     const form = workflowFormOf(entry, row.names);
     if (form !== null && form.form === 'row') return { key: 'workflow', icon: WORKFLOW_MARK };
   }
+  if (row.login !== null) return { key: `login:${row.login.kind}`, icon: LOGIN_MARKS[row.login.kind] };
   const gmail = gmailCallOf(entry);
   if (gmail !== null) {
     const kind = gmail.call.kind === 'search' ? 'search' : gmail.call.kind === 'read' ? 'read' : 'draft';
@@ -1876,9 +1935,12 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
   const places = useContext(RunsAtContext);
   const pdfThread = useContext(PdfContext);
   const folds = useMemo(() => pictureFolds(turn.entries, turn.start), [turn.entries, turn.start]);
+  const loginEnds = useContext(LoginEndsContext);
+  const logins = useMemo(() => loginThread(turn.entries, loginEnds), [turn.entries, loginEnds]);
   // Each drawn entry with its index in the conversation's entries.
   const all: Array<{ entry: TranscriptEntry; at: number }> = [];
   turn.entries.forEach((entry, k) => {
+    if (entry.kind === 'tool' && logins.merged.has(entry)) return;
     if (isDrawn(entry, turn.start + k, mode, places)) all.push({ entry, at: turn.start + k });
   });
   let cut = all.length;
@@ -1939,6 +2001,7 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
     denied: props.turnMarks?.denied.get(tool.id),
     asking: props.askCalls?.has(tool.id) === true,
     names: places.names,
+    login: logins.lines.get(tool) ?? null,
   });
   let i = 0;
   while (i < drawn.length) {
@@ -3199,7 +3262,9 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
           <SubagentRowsContext.Provider value={subagentsById}>
             <RunHelpersContext.Provider value={helpersByRun}>
               <PdfContext.Provider value={threadPdf}>
-                <GmailDraftsContext.Provider value={threadDrafts}>{thread}</GmailDraftsContext.Provider>
+                <LoginEndsContext.Provider value={props.loginEnds ?? NO_LOGIN_ENDS}>
+                  <GmailDraftsContext.Provider value={threadDrafts}>{thread}</GmailDraftsContext.Provider>
+                </LoginEndsContext.Provider>
               </PdfContext.Provider>
             </RunHelpersContext.Provider>
           </SubagentRowsContext.Provider>

@@ -1718,7 +1718,10 @@ describe('the queue routes', () => {
     expect(queuePatchInput({ text: 'new words' })).toEqual({ text: 'new words' });
     expect(queuePatchInput({ editing: true })).toEqual({ editing: true });
     expect(queuePatchInput({ editing: false })).toEqual({ editing: false });
+    // Who sent it is the request's, never the body's.
     const refused: unknown[] = [
+      { text: 'new words', unlinkedOnly: true },
+      { editing: true, unlinkedOnly: true },
       {},
       { text: 'a', editing: true },
       { editing: 'yes' },

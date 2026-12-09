@@ -65,6 +65,30 @@
  * once the sign-in is done, `{type: 'mlx-gmail', action: 'focus'}`. Handed to {@link BrokerDeps.gmail} only from the
  * live child; anything else is reported and dropped.
  *
+ * ## 1Password
+ *
+ * The panel's `{type: 'mlx-onepassword', id, request}` goes to {@link BrokerDeps.onePassword} (the 1Password helper,
+ * which outlives any one panel) and its reply comes back as `{type: 'mlx-onepassword-reply', id, reply}` to the same
+ * live child. Absent, or a message of another shape: the call is answered `stopped` or reported and dropped. Only the
+ * relay ops pass, and only a reply of a kind {@link RELAY_REPLY_KINDS} lists for the op goes back; any other reply
+ * goes back as `{kind: 'code', code: 'failed'}`, so no login value reaches the panel. A `resolve-key` of a saved
+ * server's token link ({@link BrokerDeps.tokenLinks}) is answered `not-allowed` and never reaches the helper: that token
+ * lives only in MAIN's engine target. The panel's `{type: 'mlx-onepassword-cancel', id}` aborts that call's `cancel`
+ * (the helper then drops a reveal or a `resolve-key` it has not started); the call is still answered.
+ *
+ * ## Peek sign-in
+ *
+ * The panel's `{type: 'mlx-peek', id, request}` goes to {@link BrokerDeps.peek} (MAIN's Peek sign-in coordinator) and
+ * its reply comes back as `{type: 'mlx-peek-reply', id, reply}` to the same live child. Absent, or a throw, answers
+ * `{kind: 'refused', code: 'failed'}`, never the error's text; a message of another shape is reported and dropped.
+ * A Save or Make that 1Password finished is not lost with the reply: MAIN keeps where the login went (`{account,
+ * saved}`, no password) until a child says `{type: 'mlx-peek-kept', account, vaultId, itemId}` (its Password book took
+ * it). One whose child was gone, or had said `mlx-closing`, or went before its book said so, goes to the live child, or
+ * the next one, as `{type: 'mlx-peek-saves', saves}`, so its Password book still lists the login. A child's fills and Makes MAIN has not
+ * answered are cancelled once it says `mlx-closing` or exits: no one is left to cancel them, so a fill sends nothing
+ * (or MAIN empties what it sent), and a Make only skips its fill, as its 1Password write still finishes. Its relay
+ * calls' `cancel`s abort then too.
+ *
  * Electron-free by construction: `MessageChannelMain`, `utilityProcess` and
  * `WebContents` all arrive through {@link BrokerDeps}, so every rule below is
  * reachable from a plain Node test. `control-panel-child.ts` is the Electron half and
@@ -73,13 +97,20 @@
 
 import { basename, dirname, isAbsolute, normalize, resolve } from 'node:path';
 
+import type { RemoteTokenLink } from '@mlx-node/dashboard';
+
 import {
   IDLE_SILENT_TICKS,
+  PEEK_SAVES_MAX,
   PING_INTERVAL_MS,
   readAppUpdateMessage,
   readEngineMessage,
   readGmailMessage,
+  readOnePasswordCallMessage,
+  readOnePasswordCancelMessage,
   readPanelMessage,
+  readPeekCallMessage,
+  readPeekKeptMessage,
   readRemoteCallMessage,
   readRemotePortReadyMessage,
   readRevealMessage,
@@ -90,11 +121,15 @@ import {
   type AppUpdateAction,
   type EngineAction,
   type PanelMessage,
+  type PeekKeptMessage,
   type SlowCall,
 } from '../control-panel/liveness.js';
 import { CONTROL_PANEL_BROKER_KILL_GRACE_MS } from '../control-panel/shutdown-timings.js';
 import { EXIT_STARTUP_FAILED } from '../inference/exit-codes.js';
+import type { PeekReply, PeekRequest } from '../onepassword/peek-protocol.js';
+import { relayReply } from '../onepassword/protocol.js';
 import type { LedgerRow, StopCause } from '../panel-ledger.js';
+import { readsTokenLink } from '../remote/token-link.js';
 import {
   backoffDoublings,
   DEFAULT_RESTART_POLICY,
@@ -193,6 +228,12 @@ export interface ControlPanelChild {
   sendRemoteReply?(id: string, response: unknown): void;
   /** Transfer a Remote Control client port to the CONTROL PANEL process. Throws if the channel is gone. */
   sendRemotePort?(port: BrokerPort, portId: string): void;
+  /** Post `{type: 'mlx-onepassword-reply', id, reply}` on the parent port. Throws if the channel is gone. */
+  sendOnePasswordReply?(id: string, reply: unknown): void;
+  /** Post `{type: 'mlx-peek-reply', id, reply}` on the parent port. Throws if the channel is gone. */
+  sendPeekReply?(id: string, reply: unknown): void;
+  /** Post `{type: 'mlx-peek-saves', saves}` on the parent port. Throws if the channel is gone. */
+  sendPeekSaves?(saves: unknown[]): void;
   /** The OS pid once the process started, else null. */
   pid(): number | null;
 }
@@ -216,7 +257,11 @@ export type BrokerEvent =
   /** An `mlx-remote-call` message whose shape or action is not known. Nothing was dispatched. */
   | { type: 'remote-call-message-ignored' }
   /** An `mlx-remote-port-ready` message whose shape is not known. Nothing was settled. */
-  | { type: 'remote-port-ready-message-ignored' };
+  | { type: 'remote-port-ready-message-ignored' }
+  /** An `mlx-onepassword` message whose shape or request is not known. Nothing reached the 1Password helper. */
+  | { type: 'onepassword-message-ignored' }
+  /** An `mlx-peek` message whose shape or request is not known. Nothing reached the Peek sign-in coordinator. */
+  | { type: 'peek-message-ignored' };
 
 /**
  * Everything that touches Electron. `Target` is the renderer handle — a
@@ -248,6 +293,15 @@ export interface BrokerDeps<Target> {
   gmail?: { open(url: string): void; focus(): void };
   /** Remote access action handler in MAIN. Absent: every `mlx-remote-call` receives a 503 `E_UNAVAILABLE` reply. */
   remoteCall?: (request: unknown) => Promise<unknown>;
+  /**
+   * The 1Password helper (`onepassword-host.ts`). Never rejects. `cancel` aborts when the panel says nobody waits for
+   * the call. Absent: every call is answered `stopped`.
+   */
+  onePassword?: (request: unknown, cancel?: AbortSignal) => Promise<unknown>;
+  /** The token links of the saved mlx serve servers (`remote/manager.ts`), read on each relay `resolve-key`. */
+  tokenLinks?: () => readonly RemoteTokenLink[];
+  /** Peek sign-in (`peek-signin.ts`). Absent: every call is answered `{kind: 'refused', code: 'failed'}`. */
+  peek?: (request: PeekRequest) => Promise<unknown>;
   /** Append one ledger row and return its row id. Never throws; a failed write changes nothing here. */
   record(row: LedgerRow): string | null;
   now(): number;
@@ -360,6 +414,72 @@ export function createControlPanelBroker<Target>(
       target.sendAppUpdate(appUpdateState);
     } catch {
       // A channel that is gone means an exit is on its way; the next child gets the state after its fork.
+    }
+  }
+
+  /**
+   * Saves and Makes 1Password finished, oldest first, `{account, saved}` (never a password), each kept until a child
+   * says its book took it (`mlx-peek-kept`): a child can go after its reply was posted and before its book wrote the
+   * login. `sentTo` is the child last given it, which is not given it again.
+   */
+  const unkept: Array<{ account: string; saved: unknown; sentTo: ControlPanelChild | null }> = [];
+
+  function keepSave(request: PeekRequest, reply: unknown): (typeof unkept)[number] | null {
+    if (request.op !== 'save' && request.op !== 'make') return null;
+    if (typeof reply !== 'object' || reply === null) return null;
+    const { kind, saved } = reply as { kind?: unknown; saved?: unknown };
+    if (kind !== 'saved' && kind !== 'made') return null;
+    if (unkept.length === PEEK_SAVES_MAX) unkept.shift();
+    const entry = { account: request.account, saved, sentTo: null };
+    unkept.push(entry);
+    return entry;
+  }
+
+  /** A child's book took this login: MAIN keeps it for no later child. */
+  function forgetSave(kept: PeekKeptMessage): void {
+    const at = unkept.findIndex(({ account, saved }) => {
+      if (account !== kept.account || typeof saved !== 'object' || saved === null) return false;
+      const { vaultId, itemId } = saved as { vaultId?: unknown; itemId?: unknown };
+      return vaultId === kept.vaultId && itemId === kept.itemId;
+    });
+    if (at !== -1) unkept.splice(at, 1);
+  }
+
+  /** The child that may take Peek replies and late saves: the live one, unless it said it is closing. */
+  function peekChild(): ControlPanelChild | null {
+    return child !== null && watch !== null && watch.child === child && !closing(watch) ? child : null;
+  }
+
+  /** Stops in MAIN each fill and Make `w`'s child is still waiting for: once per guest, as `cancel` is per guest. */
+  function cancelPeekJobs(w: Watch): void {
+    const guests = new Set([...w.peekJobs].map((job) => job.guest));
+    w.peekJobs.clear();
+    const invoke = deps.peek;
+    if (invoke === undefined) return;
+    for (const guest of guests) {
+      try {
+        void invoke({ op: 'cancel', guest }).catch(() => {});
+      } catch {
+        // A coordinator that throws has nothing of this guest's left to stop.
+      }
+    }
+  }
+
+  /** Aborts every 1Password call `w`'s child still waits for: once it is closing or gone, no one cancels them. */
+  function cancelOnePasswordCalls(w: Watch): void {
+    const calls = [...w.onePasswordCalls.values()];
+    w.onePasswordCalls.clear();
+    for (const call of calls) call.abort();
+  }
+
+  function sendLateSaves(target: ControlPanelChild): void {
+    const due = unkept.filter((entry) => entry.sentTo !== target);
+    if (due.length === 0 || target.sendPeekSaves === undefined) return;
+    try {
+      target.sendPeekSaves(due.map(({ account, saved }) => ({ account, saved })));
+      for (const entry of due) entry.sentTo = target;
+    } catch {
+      // A channel that is gone means an exit is on its way; the next child gets them after its fork.
     }
   }
 
@@ -500,6 +620,89 @@ export function createControlPanelBroker<Target>(
         );
       return;
     }
+    const onePassword = readOnePasswordCallMessage(value);
+    if (onePassword !== null) {
+      if (onePassword === 'invalid') {
+        deps.report({ type: 'onepassword-message-ignored' });
+        return;
+      }
+      const targetChild = w.child;
+      const replyIfLive = (reply: unknown): void => {
+        if (disposed || watch !== w || child !== targetChild) return;
+        try {
+          targetChild.sendOnePasswordReply?.(onePassword.id, relayReply(onePassword.request.op, reply));
+        } catch {
+          // Channel closed while 1Password was asked; exit handling owns what follows.
+        }
+      };
+      if (readsTokenLink(onePassword.request, deps.tokenLinks?.() ?? [])) {
+        replyIfLive({ kind: 'code', code: 'not-allowed' });
+        return;
+      }
+      const invoke = deps.onePassword;
+      if (invoke === undefined) {
+        replyIfLive({ kind: 'stopped', message: '1Password is not available in this session.' });
+        return;
+      }
+      const cancel = new AbortController();
+      w.onePasswordCalls.set(onePassword.id, cancel);
+      const settled = (): void => {
+        if (w.onePasswordCalls.get(onePassword.id) === cancel) w.onePasswordCalls.delete(onePassword.id);
+      };
+      void Promise.resolve()
+        .then(() => invoke(onePassword.request, cancel.signal))
+        .then(replyIfLive, (error: unknown) => replyIfLive({ kind: 'stopped', message: describe(error) }))
+        .finally(settled);
+      return;
+    }
+    const onePasswordCancel = readOnePasswordCancelMessage(value);
+    if (onePasswordCancel !== null) {
+      if (onePasswordCancel === 'invalid') deps.report({ type: 'onepassword-message-ignored' });
+      else w.onePasswordCalls.get(onePasswordCancel.id)?.abort();
+      return;
+    }
+    const peek = readPeekCallMessage(value);
+    if (peek !== null) {
+      if (peek === 'invalid') {
+        deps.report({ type: 'peek-message-ignored' });
+        return;
+      }
+      const targetChild = w.child;
+      const job = peek.request.op === 'fill' || peek.request.op === 'make' ? { guest: peek.request.guest } : null;
+      const replyIfLive = (reply: unknown): void => {
+        if (job !== null) w.peekJobs.delete(job);
+        if (disposed) return;
+        const save = keepSave(peek.request, reply);
+        if (peekChild() !== targetChild) {
+          const live = peekChild();
+          if (live !== null) sendLateSaves(live);
+          return;
+        }
+        try {
+          targetChild.sendPeekReply?.(peek.id, reply);
+          if (save !== null) save.sentTo = targetChild;
+        } catch {
+          // Channel closed while the call ran; exit handling owns what follows, and the next child gets a save.
+        }
+      };
+      const failed: PeekReply = { kind: 'refused', code: 'failed' };
+      const invoke = deps.peek;
+      if (invoke === undefined) {
+        replyIfLive(failed);
+        return;
+      }
+      if (job !== null) w.peekJobs.add(job);
+      void Promise.resolve()
+        .then(() => invoke(peek.request))
+        .then(replyIfLive, () => replyIfLive(failed));
+      return;
+    }
+    const kept = readPeekKeptMessage(value);
+    if (kept !== null) {
+      if (kept === 'invalid') deps.report({ type: 'peek-message-ignored' });
+      else forgetSave(kept);
+      return;
+    }
     const remotePortReady = readRemotePortReadyMessage(value);
     if (remotePortReady !== null) {
       if (remotePortReady === 'invalid') {
@@ -519,6 +722,8 @@ export function createControlPanelBroker<Target>(
   function onPanelMessage(w: Watch, message: PanelMessage): void {
     if (message.type === 'mlx-closing') {
       w.cancelled = message.convs;
+      cancelPeekJobs(w);
+      cancelOnePasswordCalls(w);
       return;
     }
     if (message.type === 'mlx-worker') {
@@ -713,11 +918,14 @@ export function createControlPanelBroker<Target>(
       slowLoopSince: null,
       cancelled: null,
       intent: null,
+      peekJobs: new Set(),
+      onePasswordCalls: new Map(),
     };
     watch = w;
     armTick(w);
     sendAppUpdate(child);
     pushRemoteState(child);
+    sendLateSaves(child);
     return child;
   }
 
@@ -731,6 +939,8 @@ export function createControlPanelBroker<Target>(
       watch = null;
       exitedWatch.cancelTick?.();
       exitedWatch.cancelTick = null;
+      cancelPeekJobs(exitedWatch);
+      cancelOnePasswordCalls(exitedWatch);
     }
     if (recovery?.target === exited) {
       recovery.cancelEscalation();
@@ -1322,6 +1532,15 @@ interface Watch {
   /** The conversations the dying panel said it cancels; null until it says so. */
   cancelled: string[] | null;
   intent: Intent | null;
+  /** The child's Peek fills and Makes MAIN has not answered yet, each with its guest. */
+  peekJobs: Set<{ guest: number }>;
+  /** The child's 1Password calls MAIN has not answered yet, by id: its `mlx-onepassword-cancel` aborts one. */
+  onePasswordCalls: Map<string, AbortController>;
+}
+
+/** The child said `mlx-closing`: its pending calls are already answered, so a reply to it reaches no one. */
+function closing(w: Watch): boolean {
+  return w.cancelled !== null;
 }
 
 /** The `action` of a refused engine or app update message, for the log: at most 40 characters. */

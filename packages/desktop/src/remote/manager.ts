@@ -33,6 +33,7 @@ import type {
   RemoteConnectionStatus,
   RemoteScope,
   RemoteState,
+  RemoteTokenLink,
   RequestPairRequest,
   RpcPort,
   RpcPortEvents,
@@ -110,6 +111,16 @@ import {
   type RemoteStore,
   type SecretBox,
 } from './store.js';
+import {
+  readLinkedToken,
+  readRemoteTokenLink,
+  sameTokenLink,
+  TOKEN_LINK_TEXT,
+  TOKEN_LINK_WAIT_MS,
+  tokenLinkFailure,
+  type TokenLinkFailure,
+  type TokenRead,
+} from './token-link.js';
 import type { WsOptions } from './ws.js';
 
 const DEFAULT_PAIR_TIMEOUT_MS = 5_000;
@@ -174,6 +185,11 @@ export interface RemoteManagerOptions {
   focusApp?: () => void;
   /** Portato's public Cloudflare OAuth client; null or absent in a build without one. */
   cloudflareClientId?: string | null;
+  /**
+   * The 1Password helper (`OnePasswordHost.call`): a connect to an mlx serve server whose token is linked reads it here.
+   * Absent, such a connect fails and nothing is sent. `cancel` aborts once the connect no longer waits for the token.
+   */
+  onePassword?: (request: unknown, cancel: AbortSignal) => Promise<unknown>;
 
   // Optional host metadata & test seams
   mdnsSocketFactory?: () => Promise<MdnsSocket>;
@@ -1088,6 +1104,10 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   let activeLocalProxyUrl: string | null = null;
 
   let connectGeneration = 0;
+  /** Bumped by each `connect` request as it arrives, before it queues: a later one supersedes a token read. */
+  let connectRequests = 0;
+  /** The token read the latest connect waits on, outside the connect queue. */
+  let tokenRead: { payload: ConnectRemoteRequest; link: RemoteTokenLink; stop: AbortController } | null = null;
   let hostOpChain: Promise<void> = Promise.resolve();
   let connectOpChain: Promise<void> = Promise.resolve();
   let discoveryOpChain: Promise<void> = Promise.resolve();
@@ -2622,6 +2642,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         addedAt: existing?.addedAt ?? Date.now(),
         ...savedDeviceKind(pairResult, existing),
         ...(existing?.relay !== undefined ? { relay: existing.relay } : {}),
+        tokenLink: null,
       }));
       emitState();
       return okResponse(store.getSavedHost(savedHost.hostId) ?? savedHost);
@@ -2728,6 +2749,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         addedAt: existing?.addedAt ?? Date.now(),
         ...savedDeviceKind(pairResult, existing),
         ...(existing?.relay !== undefined ? { relay: existing.relay } : {}),
+        tokenLink: null,
       };
     });
     if (bound !== null && outgoingPair === bound) {
@@ -3042,11 +3064,116 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       pqVerified: false,
       lastConnectedAt: null,
       addedAt: Date.now(),
+      tokenLink: null,
     };
 
     await store.upsertSavedHost(savedHost, token);
     emitState();
     return okResponse(savedHost);
+  };
+
+  /**
+   * Sets or clears where an mlx serve server's token lives in 1Password. A connection already up keeps the token it
+   * has; the next connect reads the new link, or the token saved on this Mac when there is none.
+   */
+  const handleSetTokenLink = async (hostId: unknown, rawLink: unknown): Promise<ApiResponse> => {
+    if (store === null) {
+      return failResponse('E_UNAVAILABLE', 'Remote manager is not initialized.');
+    }
+    const link = readRemoteTokenLink(rawLink);
+    if (typeof hostId !== 'string' || hostId.length === 0 || link === 'invalid') {
+      return failResponse('E_BAD_REQUEST', 'Name a saved server and where its token lives in 1Password.');
+    }
+    const saved = store.getSavedHost(hostId);
+    if (saved === undefined) {
+      return failResponse('E_NOT_FOUND', `Saved host "${hostId}" not found.`);
+    }
+    if (saved.kind !== 'mlx-serve') {
+      return failResponse('E_BAD_REQUEST', 'Only an mlx serve server takes a token from 1Password.');
+    }
+    let set: boolean;
+    try {
+      set = await store.setSavedHostTokenLink(hostId, link);
+    } catch (err) {
+      emitState();
+      return failResponse('E_INTERNAL', `Failed to save the token link: ${errorMessage(err)}`);
+    }
+    if (!set) return failResponse('E_NOT_FOUND', `Saved host "${hostId}" not found.`);
+    stopMovedTokenRead();
+    emitState();
+    return okResponse(getState());
+  };
+
+  /** A server's token link, read from 1Password, what 1Password answered, and the `performance.now()` it is good until. */
+  interface LinkedTokenRead {
+    link: RemoteTokenLink;
+    read: TokenRead;
+    until: number;
+  }
+
+  /**
+   * Reads the token link of `payload`'s server within what is left until `until` (`performance.now()`); past it asks
+   * 1Password nothing. Null when the read was stopped: a later connect request, the manager's dispose, or the server's
+   * link moved or went ({@link stopMovedTokenRead}).
+   */
+  const readTokenLink = async (
+    payload: ConnectRemoteRequest,
+    link: RemoteTokenLink,
+    until: number,
+  ): Promise<LinkedTokenRead | null> => {
+    const call = opts.onePassword;
+    if (call === undefined) return { link, read: { code: 'failed' }, until };
+    const waitMs = until - performance.now();
+    if (waitMs <= 0) return { link, read: { code: 'timed-out' }, until };
+    const current = { payload, link, stop: new AbortController() };
+    tokenRead = current;
+    const read = await readLinkedToken(call, link, waitMs, current.stop.signal);
+    if (tokenRead === current) tokenRead = null;
+    return current.stop.signal.aborted ? null : { link, read, until };
+  };
+
+  /** Stops the token read a connect waits on once its server's link is no longer the one it reads. */
+  const stopMovedTokenRead = (): void => {
+    if (tokenRead === null) return;
+    const link = connectTokenLink(tokenRead.payload);
+    if (link === null || !sameTokenLink(link, tokenRead.link)) tokenRead.stop.abort();
+  };
+
+  /** The token link of the server a remote-engine connect names, as saved now; null for any other connect. */
+  const connectTokenLink = (payload: ConnectRemoteRequest): RemoteTokenLink | null => {
+    const hostId = payload.mode === 'remote-engine' && typeof payload.hostId === 'string' ? payload.hostId.trim() : '';
+    const saved = hostId === '' ? undefined : store?.getSavedHost(hostId);
+    return saved?.kind === 'mlx-serve' ? saved.tokenLink : null;
+  };
+
+  /**
+   * The token a connect sends: the linked one as `early` read it before the connect queued, while the 2 minutes from the
+   * connect's arrival last, or `'link-moved'` when the link is not the one read (the connect leaves the queue to read
+   * it); the one saved on this Mac when there is no link.
+   */
+  const engineTokenOf = (
+    savedHost: SavedRemoteHost,
+    early: LinkedTokenRead | null,
+  ): { ok: true; token: string | null } | { ok: false; response: ApiResponse } | 'link-moved' => {
+    const link: RemoteTokenLink | null = savedHost.kind === 'mlx-serve' ? savedHost.tokenLink : null;
+    if (link === null) return { ok: true, token: store?.getHostToken(savedHost.hostId) ?? null };
+    if (early === null || !sameTokenLink(early.link, link)) return 'link-moved';
+    const { read } = early;
+    if ('token' in read && performance.now() < early.until) return { ok: true, token: read.token };
+    const failure: TokenLinkFailure =
+      'token' in read
+        ? { code: 'E_TIMEOUT', message: TOKEN_LINK_TEXT.late, reason: 'timed-out' }
+        : tokenLinkFailure(read.code);
+    return {
+      ok: false,
+      response: {
+        ok: false,
+        code: failure.code,
+        status: STATUS_BY_CODE[failure.code],
+        message: failure.message,
+        reason: failure.reason,
+      },
+    };
   };
 
   const disconnectToLocalInternal = async (): Promise<Error | null> => {
@@ -3106,6 +3233,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       return failResponse('E_INTERNAL', `Failed to persist host removal: ${errorMessage(err)}`);
     }
     remoteDialer.forget(trimmed);
+    stopMovedTokenRead();
     emitState();
     if (disconnectPersistError !== null) {
       return failResponse(
@@ -3116,7 +3244,10 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     return okResponse(getState());
   };
 
-  const handleConnect = async (payload: ConnectRemoteRequest): Promise<ApiResponse> => {
+  const handleConnect = async (
+    payload: ConnectRemoteRequest,
+    early: LinkedTokenRead | null,
+  ): Promise<ApiResponse | 'link-moved'> => {
     if (store === null) {
       return failResponse('E_UNAVAILABLE', 'Remote manager is not initialized.');
     }
@@ -3146,11 +3277,12 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       return failResponse('E_NOT_FOUND', `Saved host "${hostId}" not found.`);
     }
 
-    const token = store.getHostToken(hostId);
-
     if (payload.mode === 'remote-engine') {
+      const engineToken = engineTokenOf(savedHost, early);
+      if (engineToken === 'link-moved') return engineToken;
       const gen = ++connectGeneration;
-      const res = await startRemoteEngineForHost(savedHost, token, gen, true, false);
+      if (!engineToken.ok) return engineToken.response;
+      const res = await startRemoteEngineForHost(savedHost, engineToken.token, gen, true, false);
       if (!res.ok) {
         return failResponse(res.code, res.message);
       }
@@ -3158,6 +3290,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     }
 
     // Mode 1: remote-control
+    const token = store.getHostToken(hostId);
     if (
       savedHost.kind !== 'portato' ||
       savedHost.scope !== 'control' ||
@@ -3271,6 +3404,37 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     return okResponse(nextState);
   };
 
+  /**
+   * A connect, in arrival order. A server whose token is linked has it read from 1Password outside the connect queue,
+   * again whenever the link moved meanwhile, all within one 2-minute wait from arrival, so a wait for Touch ID holds no
+   * Forget or other connect behind it; a connect request that arrives meanwhile supersedes this one, which then sends
+   * the server nothing. A read nobody waits for any more is stopped, so the helper reads no item for it.
+   */
+  const handleConnectRequest = async (payload: ConnectRemoteRequest): Promise<ApiResponse> => {
+    const request = ++connectRequests;
+    tokenRead?.stop.abort();
+    const until = performance.now() + TOKEN_LINK_WAIT_MS;
+    let early: LinkedTokenRead | null = null;
+    for (;;) {
+      const link = connectTokenLink(payload);
+      if (link !== null && (early === null || !sameTokenLink(early.link, link))) {
+        early = await readTokenLink(payload, link, until);
+        if (disposed || request !== connectRequests) {
+          return failResponse('E_CONFLICT', 'Connection request was superseded.');
+        }
+        continue;
+      }
+      const read = early;
+      const answer = await enqueueConnectOp(async () => {
+        if (read !== null && (disposed || request !== connectRequests)) {
+          return failResponse('E_CONFLICT', 'Connection request was superseded.');
+        }
+        return handleConnect(payload, read);
+      });
+      if (answer !== 'link-moved') return answer;
+    }
+  };
+
   const handleAction = async (request: RemoteActionRequest): Promise<ApiResponse> => {
     if (disposed) {
       return failResponse('E_UNAVAILABLE', 'Remote manager has been disposed.');
@@ -3324,8 +3488,11 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         case 'forget-host':
           return await enqueueConnectOp(() => handleForgetHost(request.hostId));
 
+        case 'set-token-link':
+          return await handleSetTokenLink(request.hostId, request.link);
+
         case 'connect':
-          return await enqueueConnectOp(() => handleConnect(request.payload));
+          return await handleConnectRequest(request.payload);
 
         case 'remote-engine-live': {
           if (activeMode !== 'remote-engine') {
@@ -3595,11 +3762,12 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
           }
 
           // Auto-resume ONLY Mode 2 (remote-engine) on boot — never auto-enter
-          // Mode 1 (remote-control) so an unreachable host never traps boot.
+          // Mode 1 (remote-control) so an unreachable host never traps boot. A server whose
+          // token comes from 1Password is not resumed: reading it may ask for Touch ID at app start.
           const pref = store.getActivePreference();
           if (pref.mode === 'remote-engine' && pref.hostId !== null) {
             const savedHost = store.getSavedHost(pref.hostId);
-            if (savedHost !== undefined) {
+            if (savedHost !== undefined && savedHost.tokenLink === null) {
               const token = store.getHostToken(savedHost.hostId);
               const gen = ++connectGeneration;
               const fallbackAddress =
@@ -3709,6 +3877,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       if (disposePromise !== null) return disposePromise;
       disposed = true;
       connectGeneration += 1;
+      tokenRead?.stop.abort();
       clearPairingTimer();
       if (pairRequestTimer !== null) {
         clearTimeout(pairRequestTimer);

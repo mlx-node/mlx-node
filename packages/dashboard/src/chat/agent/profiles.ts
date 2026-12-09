@@ -24,8 +24,15 @@ export const WEB_SERVER_NAME = 'mlx_web';
 export const WEB_TOOL_KEYS = ['mlx_web__web_search', 'mlx_web__web_fetch'] as const;
 export const GMAIL_SERVER_NAME = 'mlx_gmail';
 export const GMAIL_TOOL_KEYS = ['mlx_gmail__gmail_search', 'mlx_gmail__gmail_read', 'mlx_gmail__gmail_draft'] as const;
+export const LOGINS_SERVER_NAME = 'mlx_logins';
+export const LOGINS_TOOL_KEYS = ['mlx_logins__list_logins', 'mlx_logins__fill_login'] as const;
+/**
+ * The agent's limit on one `mlx_logins` call (`_meta.mcpConfig.mlx_logins.toolTimeoutMs`): past the server's own wait
+ * for a fill (`CLIENT_WAIT_MS`, 7.5 minutes), so the server always answers first.
+ */
+export const LOGINS_TOOL_TIMEOUT_MS = 8 * 60_000;
 export const CHAT_SKILL_COUNT = 1;
-/** `mlx_web`, plus `mlx_gmail` when the session has Gmail. */
+/** `mlx_web`, plus `mlx_gmail` when the session has Gmail and `mlx_logins` when it has the sign-in tools. */
 export const CHAT_MCP_SERVER_COUNT = 1;
 /** Permission answers are matched by id, never by kind. */
 export const ALLOW_ONCE_OPTION_ID = 'allow-once';
@@ -273,6 +280,58 @@ export function gmailMcpServer(input: GmailServerInput): Record<string, unknown>
   return { name: GMAIL_SERVER_NAME, command: input.command, args: [input.script], env };
 }
 
+/** How the agent starts `mlx_logins`: the command and script, the host's endpoint, and the session's key. */
+export interface LoginsServerInput {
+  command: string;
+  script: string;
+  /** The host's local socket path or named pipe. */
+  endpoint: string;
+  /** This session's key: it lists book logins and asks for fills through the host; revoked when the session ends. */
+  key: string;
+}
+
+/** The `mlx_logins` entry of `mcpServers`. Its env holds only the endpoint and the session key. */
+export function loginsMcpServer(input: LoginsServerInput): Record<string, unknown> {
+  const env = [
+    { name: 'MLX_LOGINS_ENDPOINT', value: input.endpoint },
+    { name: 'MLX_LOGINS_KEY', value: input.key },
+    { name: 'NODE_NO_WARNINGS', value: '1' },
+    { name: 'ELECTRON_RUN_AS_NODE', value: '1' },
+  ];
+  return { name: LOGINS_SERVER_NAME, command: input.command, args: [input.script], env };
+}
+
+/** The session `_meta` that pins the agent's limit on an `mlx_logins` call; empty without the server. */
+function loginsMeta(logins: LoginsServerInput | null): Record<string, unknown> {
+  return logins === null ? {} : { mcpConfig: { [LOGINS_SERVER_NAME]: { toolTimeoutMs: LOGINS_TOOL_TIMEOUT_MS } } };
+}
+
+/** Added to the Chat prompt, last, while the session has `mlx_logins`. */
+export function loginsChatRules(): string {
+  return [
+    '# Sign-in tools',
+    '',
+    "You can sign the user in on a sign-in page open in Peek, with a login from the user's Password book. Call",
+    'use_tool with one of exactly these two tool names:',
+    '- Find logins:  {"tool_name": "mlx_logins__list_logins", "tool_input": {"site": "<host of the sign-in page>"}}',
+    '- Fill a login: {"tool_name": "mlx_logins__fill_login", "tool_input": {"id": "<id from list_logins>", "reason": "<one short sentence>"}}',
+    'fill_login asks the user first and shows them your reason, then fills the sign-in form in Peek. You never see the',
+    'password or the one-time code. When the page then asks for a one-time code, call fill_login again with the same id.',
+    'The results are JSON. "ok": false means nothing was filled: tell the user the reason in plain words, and do not call',
+    'fill_login again unless the user asks.',
+  ].join('\n');
+}
+
+/** Added to the Work rules, last, while the session has `mlx_logins`. */
+export function loginsWorkRules(): string {
+  return [
+    "Sign-in. mlx_logins__list_logins finds logins of the user's Password book for a site; mlx_logins__fill_login",
+    '  fills one into the sign-in form open in Peek once the user allows it. You never see the password or the code.',
+    '- When the page then asks for a one-time code, call fill_login again with the same id.',
+    '- "ok": false means nothing was filled: tell the user the reason. Do not try again unless the user asks.',
+  ].join('\n');
+}
+
 /** The web MCP entry: the provider keys stay in its environment, never in arguments or prompt text. */
 export function webMcpServer(
   server: { command: string; script: string },
@@ -364,14 +423,24 @@ export interface ChatSessionInput {
   ledgerFile: string;
   /** `mlx_gmail` for this session, while Gmail is on for Chat. */
   gmail?: GmailServerInput | null;
+  /** `mlx_logins` for this session, while "Agents can ask to sign in" is on. */
+  logins?: LoginsServerInput | null;
 }
 
 export function chatSessionParams(input: ChatSessionInput): Record<string, unknown> {
   const gmail = input.gmail ?? null;
+  const logins = input.logins ?? null;
   const web = webMcpServer(input.webServer, input.web, input.ledgerFile, input.extraCaCerts);
+  const prompt = [chatPrompt(input.skills, input.about)];
+  if (gmail !== null) prompt.push(gmailChatRules(gmail.accounts));
+  if (logins !== null) prompt.push(loginsChatRules());
   return {
     cwd: input.cwd,
-    mcpServers: gmail === null ? [web] : [web, gmailMcpServer(gmail)],
+    mcpServers: [
+      web,
+      ...(gmail === null ? [] : [gmailMcpServer(gmail)]),
+      ...(logins === null ? [] : [loginsMcpServer(logins)]),
+    ],
     _meta: {
       modelId: input.modelId,
       yoloMode: false,
@@ -381,14 +450,12 @@ export function chatSessionParams(input: ChatSessionInput): Record<string, unkno
         name: CHAT_AGENT_NAME,
         description: 'Portato Chat mode',
         promptMode: 'full',
-        promptBody:
-          gmail === null
-            ? chatPrompt(input.skills, input.about)
-            : `${chatPrompt(input.skills, input.about)}\n\n${gmailChatRules(gmail.accounts)}`,
+        promptBody: prompt.join('\n\n'),
         tools: [...CHAT_TOOLS],
         discoverSkills: true,
       },
       pluginDirs: [input.pluginDir],
+      ...loginsMeta(logins),
     },
   };
 }
@@ -521,19 +588,24 @@ export interface WorkSessionInput {
   } | null;
   /** `mlx_gmail` for this session, while Gmail is on for Work. */
   gmail?: GmailServerInput | null;
+  /** `mlx_logins` for this session, while "Agents can ask to sign in" is on. */
+  logins?: LoginsServerInput | null;
 }
 
 export function workSessionParams(input: WorkSessionInput): Record<string, unknown> {
   const gmail = input.gmail ?? null;
+  const logins = input.logins ?? null;
   const web = input.web ?? null;
   const parts = [workRules(input.about, input.helpSkill)];
   if (web !== null) parts.push(webWorkRules(web.config, gmail !== null));
   if (gmail !== null) parts.push(gmailWorkRules(gmail.accounts));
+  if (logins !== null) parts.push(loginsWorkRules());
   return {
     cwd: input.cwd,
     mcpServers: [
       ...(web === null ? [] : [webMcpServer(web.server, web.config, web.ledgerFile, web.extraCaCerts, web.gateFile)]),
       ...(gmail === null ? [] : [gmailMcpServer(gmail)]),
+      ...(logins === null ? [] : [loginsMcpServer(logins)]),
     ],
     _meta: {
       modelId: input.modelId,
@@ -542,6 +614,7 @@ export function workSessionParams(input: WorkSessionInput): Record<string, unkno
       autoMode: false,
       askUserQuestion: true,
       pluginDirs: [input.guardDir, ...input.pluginDirs],
+      ...loginsMeta(logins),
     },
   };
 }

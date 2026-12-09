@@ -13,6 +13,7 @@ import {
   deviceKindNoun,
   isRemoteState,
   PQ_TLS_GROUP,
+  REMOTE_CONNECT_CALL_MS,
   type ActiveConnectionMode,
   type ActiveRemoteConnection,
   type AddManualServerRequest,
@@ -273,10 +274,10 @@ function maybePublish(value: unknown, startedGen: number, startedLiveSeq: number
   if (isRemoteState(value)) setAuthoritative(value, startedGen);
 }
 
-async function mutateRemote<T>(method: HttpMutation, path: string, body?: unknown): Promise<T> {
+async function mutateRemote<T>(method: HttpMutation, path: string, body?: unknown, timeoutMs?: number): Promise<T> {
   const startedGen = getConnectionGeneration();
   const startedLiveSeq = liveSeq;
-  const result = await mutate<T>(method, path, body);
+  const result = await mutate<T>(method, path, body, timeoutMs === undefined ? {} : { timeoutMs });
   maybePublish(result, startedGen, startedLiveSeq);
   return result;
 }
@@ -348,9 +349,9 @@ export function forgetRemoteHost(hostId: string): Promise<RemoteState> {
   return mutateRemote<RemoteState>('DELETE', `/remote/hosts/${encodeURIComponent(hostId)}`);
 }
 
-/** `POST /api/remote/connect` */
+/** `POST /api/remote/connect`: a server whose token comes from 1Password may wait for Touch ID first. */
 export function connectRemoteHost(payload: ConnectRemoteRequest): Promise<RemoteState> {
-  return mutateRemote<RemoteState>('POST', '/remote/connect', payload);
+  return mutateRemote<RemoteState>('POST', '/remote/connect', payload, REMOTE_CONNECT_CALL_MS);
 }
 
 /** `POST /api/remote/host/cloudflare/set-up`: answers once the browser is open; the rest arrives as state. */

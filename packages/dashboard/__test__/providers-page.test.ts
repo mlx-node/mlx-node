@@ -10,10 +10,12 @@ import type { ProviderId, ProviderState, ProvidersResponse } from '../ui/src/lib
 import {
   BILLING_PAGES,
   chatLines,
+  checkAllTakes,
   checkKeyFormat,
   crawlerOffNote,
   fill,
   KEY_PAGES,
+  keychainLocks,
   progressOf,
 } from '../ui/src/lib/providers-view.js';
 import { toast } from '../ui/src/lib/toast.js';
@@ -43,6 +45,7 @@ function provider(id: ProviderId, over: Partial<ProviderState> = {}): ProviderSt
     auth: id === 'duckduckgo' ? 'none' : 'key',
     role: id === 'firecrawl' ? 'crawl' : 'search',
     configured,
+    linked: false,
     check: configured ? 'ok' : null,
     checkedAt: configured ? Date.now() - 120_000 : null,
     selected,
@@ -183,6 +186,26 @@ const crawlerRadio = (title: string): HTMLElement => {
   if (found === undefined) throw new Error(`no crawler option ${title}`);
   return found;
 };
+
+describe('the Keychain lock and Check all', () => {
+  it('locks a Keychain key while the Keychain is down, never a key linked from 1Password', () => {
+    expect(keychainLocks(provider('exa', { configured: true }), true)).toBe(true);
+    expect(keychainLocks(provider('exa', { configured: true }), false)).toBe(false);
+    expect(keychainLocks(provider('exa', { configured: true, linked: true }), true)).toBe(false);
+    expect(keychainLocks(provider('duckduckgo'), true)).toBe(false);
+  });
+
+  it('checks a linked key with the Keychain down, skips it in a remote window, and skips a key with none', () => {
+    const exa = provider('exa', { configured: true, linked: true });
+    const brave = provider('brave', { configured: true });
+    expect(checkAllTakes(exa, true, false)).toBe(true);
+    expect(checkAllTakes(exa, false, true)).toBe(false);
+    expect(checkAllTakes(brave, true, false)).toBe(false);
+    expect(checkAllTakes(brave, false, true)).toBe(true);
+    expect(checkAllTakes(provider('deepseek'), false, false)).toBe(false);
+    expect(checkAllTakes(provider('duckduckgo', { configured: true }), true, false)).toBe(true);
+  });
+});
 
 describe('Now sentences', () => {
   it('reads every row of the Chat and Work table', () => {

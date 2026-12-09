@@ -339,6 +339,7 @@ describe('TitleBar HostSwitcher', () => {
       pqVerified: true,
       lastConnectedAt: null,
       addedAt: Date.now(),
+      tokenLink: null,
     };
     const localSharing = makeRemoteState({
       host: { ...makeRemoteState().host, mode: 'inference', running: true, boundPort: 8443 },
@@ -1792,6 +1793,7 @@ describe('Cloudflare row and address helpers', () => {
       pqVerified: true,
       lastConnectedAt: null,
       addedAt: 1,
+      tokenLink: null,
     };
     expect(savedHostPathLine({ ...host, path: 'relay' })).toBe('Connected through Cloudflare');
     expect(savedHostPathLine({ ...host, path: 'direct' })).toBeNull();

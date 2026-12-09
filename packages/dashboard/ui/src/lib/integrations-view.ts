@@ -6,6 +6,8 @@ import { GMAIL } from './gmail-strings';
 import type { GmailAccount, GmailSignInPurpose, GmailState } from './gmail-types';
 import { accountsText, attentionText, type ConnectFlow, type FlowOrigin, outcomeText } from './gmail-view';
 import { INTEGRATIONS } from './integrations-strings';
+import type { OnePasswordAttempt, OnePasswordState } from './onepassword-types';
+import type { HostOs } from './platform';
 import { SETTINGS } from './settings-strings';
 
 export type RowTone = 'quiet' | 'live' | 'warning' | 'error';
@@ -329,4 +331,157 @@ export function githubRowModel(state: GhAuthState | undefined, loadFailed: boole
     action: 'recheck',
     details: 'fix',
   };
+}
+
+// ── 1Password ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+const OP = INTEGRATIONS.onePassword;
+
+/**
+ * reload: the first read failed. setup: Set up, which opens the steps. check: Check again. cancel: ends the wait in
+ * Portato. retry: Connect again with the same account. toggle: Connected, which opens the accounts.
+ */
+export type OnePasswordAction = 'none' | 'reload' | 'setup' | 'check' | 'cancel' | 'retry' | 'toggle';
+
+/**
+ * none: nothing under the row. setup: the steps, behind Set up. too-old and outcome: what to do, open on their own.
+ * form: the account name field, open on its own. accounts: the account list, behind Connected (open on its own while a
+ * Connect waits or just ended here).
+ */
+export type OnePasswordDetails = 'none' | 'setup' | 'too-old' | 'form' | 'outcome' | 'accounts';
+
+export interface OnePasswordRowModel {
+  key: string;
+  line: RowLine;
+  action: OnePasswordAction;
+  progress: number | null;
+  details: OnePasswordDetails;
+  /** The Connect that waits now, or the one this window saw waiting and how it ended; null for none. */
+  attempt: OnePasswordAttempt | null;
+}
+
+/** "1Password for Mac 8.12.48", or the name alone when the version is not known. */
+export function onePasswordAppName(version: string | null, os: HostOs): string {
+  const app = OP.app[os];
+  return version === null ? app : fill(OP.appVersion, { app, version });
+}
+
+function row(
+  key: string,
+  line: RowLine,
+  action: OnePasswordAction,
+  details: OnePasswordDetails,
+  attempt: OnePasswordAttempt | null = null,
+): OnePasswordRowModel {
+  return { key, line, action, progress: null, details, attempt };
+}
+
+/** While the window controls another Mac: a plain line, no action, and nothing is read or sent. */
+export function onePasswordRemoteModel(): OnePasswordRowModel {
+  return row('remote', { text: OP.remoteOnly, tone: 'quiet' }, 'none', 'none');
+}
+
+/** A state the row got on one connection, kept with that connection's generation. */
+export interface OnePasswordKept {
+  generation: number;
+  state: OnePasswordState;
+}
+
+/** The kept state while the window is still on the connection that read it; after a switch, nothing. */
+export function onePasswordCurrent(
+  kept: OnePasswordKept | undefined,
+  generation: number,
+): OnePasswordState | undefined {
+  return kept !== undefined && kept.generation === generation ? kept.state : undefined;
+}
+
+/**
+ * The 1Password row. `loadFailed`: the first read did not answer. `watched`: the Connect this window saw waiting, so
+ * only its ending shows here (another window's or an old one stays out). `checking`: Check again is in flight.
+ */
+export function onePasswordRowModel(
+  state: OnePasswordState | undefined,
+  loadFailed: boolean,
+  watched: number | null,
+  checking: boolean,
+  os: HostOs,
+): OnePasswordRowModel {
+  if (state === undefined) {
+    return loadFailed
+      ? row('load-failed', { text: OP.loadError, tone: 'error' }, 'reload', 'none')
+      : row('loading', { text: INTEGRATIONS.checking, tone: 'live' }, 'none', 'none');
+  }
+  if (!state.available) return row('unavailable', { text: OP.unavailable, tone: 'quiet' }, 'none', 'none');
+  const app = onePasswordAppName(state.app.version, os);
+  const checkingLine: RowLine = { text: OP.checking, tone: 'live' };
+  if (state.app.state === 'not-found')
+    return row('not-found', checking ? checkingLine : { text: OP.notFound, tone: 'quiet' }, 'setup', 'setup');
+  if (state.app.state === 'too-old')
+    return row(
+      'too-old',
+      checking ? checkingLine : { text: fill(OP.tooOld, { app }), tone: 'warning' },
+      'check',
+      'too-old',
+    );
+
+  const attempt = state.attempt;
+  const hasAccounts = state.accounts.length > 0;
+  if (attempt !== null && attempt.phase === 'waiting')
+    return {
+      key: 'waiting',
+      line: { text: OP.waiting, tone: 'live' },
+      action: 'cancel',
+      progress: PROGRESS_WAITING,
+      details: hasAccounts ? 'accounts' : 'form',
+      attempt,
+    };
+
+  const ended = attempt !== null && attempt.seq === watched ? attempt : null;
+  if (ended !== null) {
+    const label = ended.label;
+    switch (ended.phase) {
+      case 'wrong-name':
+        return row(
+          'wrong-name',
+          { text: fill(OP.wrongName, { label }), tone: 'error' },
+          'none',
+          hasAccounts ? 'accounts' : 'form',
+          ended,
+        );
+      case 'denied':
+        return row('denied', { text: OP.denied, tone: 'warning' }, 'retry', 'outcome', ended);
+      case 'link-off':
+        return row('link-off', { text: OP.linkOff, tone: 'warning' }, 'retry', 'outcome', ended);
+      case 'no-answer':
+        return row('no-answer', { text: OP.noAnswer, tone: 'error' }, 'retry', 'outcome', ended);
+      case 'cancelled':
+        return row(
+          'cancelled',
+          { text: OP.cancelled, tone: 'quiet' },
+          hasAccounts ? 'toggle' : 'none',
+          hasAccounts ? 'accounts' : 'form',
+          ended,
+        );
+      case 'allowed':
+      case 'expired':
+        if (hasAccounts)
+          return row(
+            'accounts',
+            { text: fill(ended.phase === 'allowed' ? OP.allowedLine : OP.expiredLine, { label }), tone: 'quiet' },
+            'toggle',
+            'accounts',
+            ended,
+          );
+        break;
+    }
+  }
+  if (!hasAccounts) return row('no-account', { text: fill(OP.noAccount, { app }), tone: 'quiet' }, 'none', 'form');
+  const count = state.accounts.length;
+  const summary = count === 1 ? fill(OP.oneAccount, { app }) : fill(OP.manyAccounts, { app, count });
+  return row('accounts', { text: summary, tone: 'quiet' }, 'toggle', 'accounts');
+}
+
+/** What one account says beside its name. */
+export function onePasswordStatusText(status: 'allowed' | 'asks' | 'waiting'): string {
+  return status === 'allowed' ? OP.allowed : status === 'asks' ? OP.asks : OP.waiting;
 }

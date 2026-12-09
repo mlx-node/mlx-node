@@ -504,3 +504,130 @@ describe('the idle stop and background work (H-a)', () => {
     }
   }, 20_000);
 });
+
+// A provider key that changes while a conversation is being made (a linked key's late 1Password answer, or another
+// session's turn ending under a stale mark) must not stop the process under that `session/new` or its guard.
+describe('a stale restart while a session is being created', () => {
+  const newCalls = (fake: FakeHost): number => methods(fake).filter((m) => m === 'session/new').length;
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  // Mutation: drop the create from `hasWork` → the stale mark stops the process under `session/new` (agent-crashed).
+  it('a stale mark during `session/new` lets the create finish, then restarts the process', async () => {
+    await withFake(
+      'chat-basic',
+      async (fake) => {
+        const created = fake.host.createSession({ modelId: MODEL });
+        await until(() => newCalls(fake) === 1, 5_000);
+        fake.host.markStale();
+        const { sessionId } = await created;
+        await until(() => fake.host.modeState().state === 'stopped', 5_000);
+        expect(fake.host.modeState().stale).toBe(false);
+        expect((await fake.host.startTurn(sessionId, 'hi', { modelId: MODEL }).done).outcome).toBe('completed');
+        expect(pids(fake)).toHaveLength(2);
+        expect(methods(fake)).toContain('session/load');
+      },
+      {
+        mutate: (s) => {
+          s.faults = { delayMs: { 'session/new': 600 } };
+        },
+      },
+    );
+  }, 15_000);
+
+  // Mutation: drop the create from `hasWork` → the stale mark stops the process under the guard.
+  it('a stale mark during the create guard lets the guard pass, then restarts the process', async () => {
+    await withFake(
+      'chat-basic',
+      async (fake) => {
+        const created = fake.host.createSession({ modelId: MODEL });
+        await until(() => newCalls(fake) === 1, 5_000);
+        await sleep(200);
+        fake.host.markStale();
+        const { sessionId } = await created;
+        expect(sessionId).not.toBe('');
+        await until(() => fake.host.modeState().state === 'stopped', 5_000);
+        expect(pids(fake)).toHaveLength(1);
+      },
+      {
+        timings: { mcpReadyMs: 5_000 },
+        mutate: (s) => {
+          (s.session as Json).mcpReadyAfterMs = 800;
+        },
+      },
+    );
+  }, 15_000);
+
+  // Mutation: drop the create from `hasWork` → the turn's end stops the stale process under the second create.
+  it("another session's turn ending under a stale mark waits for a create in flight", async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mlx-stale-create-'));
+    const gate = join(dir, 'gate');
+    try {
+      await withFake(
+        'chat-basic',
+        async (fake) => {
+          const first = await fake.host.createSession({ modelId: MODEL });
+          const turn = fake.host.startTurn(first.sessionId, 'hold', { modelId: MODEL });
+          await until(() => methods(fake).includes('session/prompt'), 5_000);
+          fake.host.markStale();
+          expect(fake.host.modeState()).toMatchObject({ state: 'ready', stale: true });
+          const created = fake.host.createSession({ modelId: MODEL });
+          await until(() => newCalls(fake) === 2, 5_000);
+          writeFileSync(gate, '');
+          expect((await turn.done).outcome).toBe('completed');
+          const { sessionId } = await created;
+          await until(() => fake.host.modeState().state === 'stopped', 5_000);
+          expect(fake.host.modeState().stale).toBe(false);
+          expect((await fake.host.startTurn(sessionId, 'hi', { modelId: MODEL }).done).outcome).toBe('completed');
+          expect(pids(fake)).toHaveLength(2);
+        },
+        {
+          mutate: (s) => {
+            s.faults = { delayMs: { 'session/new': 600 } };
+            s.prompts = [
+              { match: 'hold', steps: [{ holdOn: gate }, { text: 'Done.' }, { end: { stopReason: 'end_turn' } }] },
+              ...(s.prompts as Json[]),
+            ];
+          },
+        },
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  // Mutation: drop the create from `holdsIdle` → the idle timer the turn's end arms stops the process under the create.
+  it("the idle timer another session's turn end arms does not stop the process under a create", async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mlx-idle-create-'));
+    const gate = join(dir, 'gate');
+    try {
+      await withFake(
+        'chat-basic',
+        async (fake) => {
+          const first = await fake.host.createSession({ modelId: MODEL });
+          const turn = fake.host.startTurn(first.sessionId, 'hold', { modelId: MODEL });
+          await until(() => methods(fake).includes('session/prompt'), 5_000);
+          const created = fake.host.createSession({ modelId: MODEL });
+          await until(() => newCalls(fake) === 2, 5_000);
+          writeFileSync(gate, '');
+          expect((await turn.done).outcome).toBe('completed');
+          const { sessionId } = await created;
+          expect(fake.host.modeState().state).toBe('ready');
+          expect((await fake.host.startTurn(sessionId, 'hi', { modelId: MODEL }).done).outcome).toBe('completed');
+          expect(pids(fake)).toHaveLength(1);
+        },
+        {
+          timings: { idleStopMs: 200 },
+          mutate: (s) => {
+            s.faults = { delayMs: { 'session/new': 600 } };
+            s.prompts = [
+              { match: 'hold', steps: [{ holdOn: gate }, { text: 'Done.' }, { end: { stopReason: 'end_turn' } }] },
+              ...(s.prompts as Json[]),
+            ];
+          },
+        },
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+});

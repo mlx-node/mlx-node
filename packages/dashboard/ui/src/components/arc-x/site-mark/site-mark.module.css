@@ -24,3 +24,15 @@
   width: 10px;
   height: 10px;
 }
+
+.root[data-size='28'] {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  font-size: var(--text-xs);
+}
+
+.root[data-size='28'] .globe {
+  width: 14px;
+  height: 14px;
+}
