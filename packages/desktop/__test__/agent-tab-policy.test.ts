@@ -5878,8 +5878,11 @@ describe('M-1: a pick or a type keeps to the aria-modal dialog the list keeps to
   const DIALOG =
     '<div role="dialog" aria-modal="true" aria-label="Confirm address"><button>OK</button><select id="in" aria-label="Country"><option>NZ</option><option>AU</option></select></div>';
 
-  /** A checkout whose shipping list and name field the model was shown, then an aria-modal dialog with no `inert` opened. */
-  async function checkout() {
+  /**
+   * A checkout whose shipping list and name field the model was shown, then an aria-modal dialog with no `inert` opened:
+   * in the page's own DOM, or (`shadow`) as a web component draws it, in its open shadow root around the slotted parts.
+   */
+  async function checkout(shadow = false) {
     const page = livePage(
       '<select id="s" aria-label="Shipping"><option>Standard</option><option>Express</option></select><input id="f" aria-label="Name">',
     );
@@ -5895,7 +5898,21 @@ describe('M-1: a pick or a type keeps to the aria-modal dialog the list keeps to
       page.q('#s').addEventListener(type, () => events.push(`s:${type}`));
       page.q('#f').addEventListener(type, () => events.push(`f:${type}`));
     }
-    page.q('body').insertAdjacentHTML('beforeend', DIALOG);
+    if (shadow) {
+      page
+        .q('body')
+        .insertAdjacentHTML(
+          'beforeend',
+          '<x-dialog id="host"><select id="in" aria-label="Country"><option>NZ</option><option>AU</option></select></x-dialog>',
+        );
+      const root = page.q('#host').attachShadow({ mode: 'open' });
+      root.innerHTML =
+        '<div part="panel" role="dialog" aria-modal="true" aria-label="Confirm address"><button>OK</button><input id="code" aria-label="Code"><slot></slot></div>';
+      // As Chromium has it; happy-dom has no `assignedSlot`.
+      Object.defineProperty(page.q('#in'), 'assignedSlot', { value: root.querySelector('slot') });
+    } else {
+      page.q('body').insertAdjacentHTML('beforeend', DIALOG);
+    }
     return { ...page, next: control.next, select: item('Shipping'), field: item('Name'), events };
   }
 
@@ -5934,6 +5951,51 @@ describe('M-1: a pick or a type keeps to the aria-modal dialog the list keeps to
     const reply = await page.driver.run(typeOp(country, 'AU'), fakeControl({ next: control.next }));
     expect(reply).toMatchObject({ ok: true, page: { picked: 'AU' } });
     expect((page.q('#in') as HTMLSelectElement).value).toBe('AU');
+  });
+
+  it('S-1: a pick or a type behind an aria-modal dialog a web component opened in its open shadow root after the list sends no event, and answers page-changed with only the dialog listed', async () => {
+    for (const [name, text] of [
+      ['Shipping', 'Express'],
+      ['Name', 'Ada'],
+    ] as const) {
+      const page = await checkout(true);
+      const reply = await page.driver.run(
+        typeOp(name === 'Name' ? page.field : page.select, text),
+        fakeControl({ next: page.next }),
+      );
+      expect(reply).toMatchObject({
+        ok: false,
+        code: 'page-changed',
+        reason: null,
+        walk: { modal: 'Confirm address' },
+      });
+      const listed = reply.walk?.items.flatMap((i) => (i.t === 'c' ? [i.name] : [])).sort();
+      expect(listed).toEqual(['Code', 'Country', 'OK']);
+      expect(readAgentTabReply(reply)).toEqual(reply);
+      expect([
+        (page.q('#s') as HTMLSelectElement).value,
+        (page.q('#f') as HTMLInputElement).value,
+        page.events,
+      ]).toEqual(['Standard', '', []]);
+    }
+  });
+
+  it('S-1: a select slotted into, and a field inside, an aria-modal dialog in an open shadow root still pick and type', async () => {
+    const page = await checkout(true);
+    const control = fakeControl({ next: page.next });
+    const listed = await page.driver.run(snapshot, control);
+    const item = (name: string) => {
+      const found = listed.walk?.items.find((i) => i.t === 'c' && i.name === name);
+      if (found === undefined || found.t !== 'c') throw new Error(`${name} is not listed`);
+      return found;
+    };
+    const picked = await page.driver.run(typeOp(item('Country'), 'AU'), fakeControl({ next: control.next }));
+    expect(picked).toMatchObject({ ok: true, page: { picked: 'AU' } });
+    expect((page.q('#in') as HTMLSelectElement).value).toBe('AU');
+    const typed = await page.driver.run(typeOp(item('Code'), '42'), fakeControl({ next: control.next }));
+    expect(typed).toMatchObject({ ok: true });
+    const code = page.q('#host').shadowRoot!.querySelector('#code') as HTMLInputElement;
+    expect(code.value).toBe('42');
   });
 });
 

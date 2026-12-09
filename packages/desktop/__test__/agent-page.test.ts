@@ -1516,6 +1516,24 @@ describe('page agent type', () => {
     expect([walk.modal, controls(walk).map((c) => c.name)]).toEqual(['Confirm', ['OK']]);
   });
 
+  it('S-1: a field outside an aria-modal dialog in an open shadow root gets no text and no event, and the list keeps to that dialog', () => {
+    const p = typed('<input id="f" aria-label="Name">');
+    const host = p.doc.createElement('x-dialog');
+    host.innerHTML = '<input id="in" aria-label="Code">';
+    p.doc.body.append(host);
+    const root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = '<div role="dialog" aria-modal="true" aria-label="Confirm"><button>OK</button><slot></slot></div>';
+    // As Chromium has it; happy-dom has no `assignedSlot`.
+    Object.defineProperty(p.q('#in'), 'assignedSlot', { value: root.querySelector('slot') });
+    const reply = p.agent.type(p.ref, 'Ada', 0, p.item);
+    expect([reply.ok ? 'ok' : reply.error, p.seen, p.unchanged()]).toEqual(['behind', [], true]);
+    const walk = p.agent.walk(1).walk;
+    expect([walk.modal, controls(walk).map((c) => c.name)]).toEqual(['Confirm', ['OK', 'Code']]);
+    const code = controls(walk).find((c) => c.name === 'Code')!;
+    expect(p.agent.type(code.ref, '42', 0, { role: code.role, name: code.name })).toMatchObject({ ok: true });
+    expect(p.q<HTMLInputElement>('#in').value).toBe('42');
+  });
+
   it('R12 M2: a pick refuses an option the user cannot choose, and picks no other in its place', () => {
     const { agent, q } = page(
       '<select aria-label="Country"><option>Japan</option><option disabled>Korea</option><option>Korea, North</option><optgroup label="Far" disabled><option>Fiji</option></optgroup></select>',

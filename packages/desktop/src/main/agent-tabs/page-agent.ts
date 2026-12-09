@@ -835,21 +835,12 @@ export function pageAgent(
     parentCursor: string;
   }
 
-  /**
-   * The open modal dialogs of a document, in it or in an open shadow root of it. The one on top makes the rest of the
-   * document inert, the others too; the page does not say which one that is.
-   */
-  function modals(doc: Document): Element[] {
+  /** The elements of a document, and of the open shadow roots in it, that match `selector`. */
+  function deepAll(doc: Document, selector: string): Element[] {
     const found: Element[] = [];
     const look = (root: Document | ShadowRoot, depth: number): void => {
-      const dialogs = root.querySelectorAll('dialog[open]');
-      for (let i = 0; i < dialogs.length; i += 1) {
-        try {
-          if (dialogs[i]!.matches(':modal')) found.push(dialogs[i]!);
-        } catch {
-          // A DOM without the selector.
-        }
-      }
+      const matched = root.querySelectorAll(selector);
+      for (let i = 0; i < matched.length; i += 1) found.push(matched[i]!);
       if (depth >= 32) return;
       const all = root.querySelectorAll('*');
       for (let i = 0; i < all.length; i += 1) {
@@ -861,13 +852,22 @@ export function pageAgent(
     return found;
   }
 
+  function isModalDialog(el: Element): boolean {
+    if (el.localName !== 'dialog' || !el.hasAttribute('open')) return false;
+    try {
+      return el.matches(':modal');
+    } catch {
+      // A DOM without the selector.
+      return false;
+    }
+  }
+
   /**
-   * The open modal dialog that makes the rest of a document inert. With several, the one a hit test at its own middle
-   * lands in, since Chromium's keeps to the top one; undefined when that names not one.
+   * The open modal dialogs of a document, in it or in an open shadow root of it. The one on top makes the rest of the
+   * document inert, the others too; the page does not say which one that is.
    */
-  function modalDialog(doc: Document): Element | null | undefined {
-    const open = modals(doc);
-    return open.length <= 1 ? (open[0] ?? null) : onTopOf(open);
+  function modals(doc: Document): Element[] {
+    return deepAll(doc, 'dialog[open]').filter(isModalDialog);
   }
 
   /** Of several dialogs, the only one a hit test at its own middle lands in; undefined when not one. */
@@ -899,17 +899,22 @@ export function pageAgent(
     return false;
   }
 
-  /** The dialog the list keeps to; null, so the list keeps the page, when several are open and none is known on top. */
+  /**
+   * The dialog the list keeps to, in the page or in an open shadow root of it (a web component's dialog); null, so the
+   * list keeps the page, when several are open and none is known on top.
+   */
   function findModal(): Element | null {
-    const dialog = modalDialog(document);
+    const found = deepAll(document, 'dialog[open], [aria-modal="true"]');
+    // The open modal dialog makes the rest inert. With several, the one a hit test at its own middle lands in, since
+    // Chromium's keeps to the top one; undefined when that names not one.
+    const dialogs = found.filter(isModalDialog);
+    const dialog = dialogs.length <= 1 ? (dialogs[0] ?? null) : onTopOf(dialogs);
     if (dialog !== null) return dialog ?? null;
-    const marked = document.querySelectorAll('[aria-modal="true"]');
     const open: Element[] = [];
-    for (let i = 0; i < marked.length; i += 1) {
-      const el = marked[i]!;
+    for (const el of found) {
       const role = firstWord(attr(el, 'role'));
-      if ((role === 'dialog' || role === 'alertdialog') && !hiddenByAttr(el) && visible(el) && m.box(el) !== null)
-        open.push(el);
+      if (attr(el, 'aria-modal') !== 'true' || (role !== 'dialog' && role !== 'alertdialog')) continue;
+      if (!hiddenByAttr(el) && visible(el) && m.box(el) !== null) open.push(el);
     }
     return open.length <= 1 ? (open[0] ?? null) : (onTopOf(open) ?? null);
   }
