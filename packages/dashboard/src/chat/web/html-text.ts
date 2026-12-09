@@ -290,6 +290,13 @@ function exactAttributeValue(raw: string): string | null {
   return out + raw.slice(copied);
 }
 
+/**
+ * Characters the URL parser may read for the links of one browser read, the base and the href of each: MAIN sends a
+ * base up to Chromium's 2 MiB URL cap, so a long base times many links would hold the Control Panel's thread for
+ * seconds. A link past it is its label only.
+ */
+export const BROWSER_LINK_CHARS_MAX = 16_000_000;
+
 /** A browser tab's read; `utf8`: the page's encoding is UTF-8, the one the URL parser here writes a query in. */
 interface BrowserRead {
   utf8: boolean;
@@ -360,6 +367,8 @@ class Blocks {
   private currentLink: OpenLink | null = null;
   private readonly base?: string;
   private readonly browser: BrowserRead | null;
+  /** URL parser characters this browser read's links took ({@link BROWSER_LINK_CHARS_MAX}). */
+  private linkChars = 0;
 
   constructor(base?: string, browser: BrowserRead | null = null) {
     this.base = base;
@@ -386,8 +395,8 @@ class Blocks {
 
   openLink(tag: Tag): void {
     if (tag.name !== 'a') return;
-    const href =
-      this.pre || this.code > 0 ? null : linkAddress(tag.attributes.get('href') ?? '', this.base, this.browser);
+    const raw = tag.attributes.get('href') ?? '';
+    const href = this.pre || this.code > 0 || !this.charge(raw) ? null : linkAddress(raw, this.base, this.browser);
     const address = href !== null && this.browser !== null ? browserDestination(href) : href;
     if (address === null) {
       this.anchors.push(null);
@@ -399,6 +408,13 @@ class Blocks {
     this.anchors.push(link);
     this.blockLinks.push(link);
     this.currentLink = link;
+  }
+
+  /** A browser read charges each link it resolves before the URL parser reads it; false past the cap. */
+  private charge(href: string): boolean {
+    if (this.browser === null) return true;
+    this.linkChars += (this.base?.length ?? 0) + href.length;
+    return this.linkChars <= BROWSER_LINK_CHARS_MAX;
   }
 
   closeLink(name: string): void {

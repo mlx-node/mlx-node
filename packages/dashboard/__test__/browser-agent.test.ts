@@ -52,6 +52,7 @@ import type { GmailSource } from '../src/chat/gmail-account/source.js';
 import { chatPaths, type ChatPaths } from '../src/chat/paths.js';
 import { BROWSER_SKILL_FILE, HELP_SKILL_BUNDLE } from '../src/chat/skills/manifest.js';
 import type { BrowserInteraction, ChatMode, Interaction, TurnState } from '../src/chat/types.js';
+import { BROWSER_LINK_CHARS_MAX } from '../src/chat/web/html-text.js';
 import {
   endpointModel,
   FAKE_AGENT,
@@ -1992,6 +1993,108 @@ describe('a read with a base element in the address ledger', () => {
       expect(replayed.members().sort()).toEqual(live.members().sort());
       expect(replayed.allowsBrowserOpen(GOES)).toBe(true);
       expect(replayed.allowsBrowserOpen(REWRITTEN)).toBe(false);
+    } finally {
+      await service.close();
+      await fake.close();
+    }
+  });
+
+  it('R15 H-1: a long document base and many links parse a bounded number of URL characters; links past it are labels, live and on reload', async () => {
+    const BASE = `https://shop.example/${'p'.repeat(1 << 20)}`;
+    const LINKS = 1_000;
+    const anchors = Array.from({ length: LINKS }, (_, i) => `<a href="/x${String(i)}">L${String(i)}</a>`).join(' ');
+    const html = `<html><body><main><p>${'Notes. '.repeat(40)}</p><p>${anchors}</p></main></body></html>`;
+    const facts = {
+      url: 'https://shop.example/docs/',
+      title: 'Docs',
+      loading: false,
+      newDocument: true,
+      urlChanged: true,
+      titleChanged: true,
+      target: null,
+      picked: null,
+      pressed: null,
+      stayed: false,
+      events: [],
+    };
+    const main: BrowserControl = {
+      call: () =>
+        answered({
+          ok: true,
+          page: facts,
+          walk: null,
+          read: { html, text: '', base: BASE, utf8: true, htmlCut: false, textCut: false },
+          image: null,
+        }),
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const { source, log } = fakeBrowser();
+    const fake = await browserFake({ browser: source, scenario: () => chatScenario([{ match: '', steps: END }]) });
+    const service = new BrowserService({ dir: '/nowhere', control: main });
+    service.attach({
+      session: () => null,
+      allowsOpen: () => true,
+      ledgerAdd: (key, add) => fake.host.browserLedgerAdd(key, add),
+      holdCap: () => {},
+    });
+    // Each character the URL parser reads against the long base.
+    let parsed = 0;
+    const RealUrl = globalThis.URL;
+    class CountingUrl extends RealUrl {
+      constructor(input: string | URL, base?: string | URL) {
+        if (base === BASE) parsed += String(input).length + BASE.length;
+        super(input, base);
+      }
+    }
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL });
+      globalThis.URL = CountingUrl;
+      let result: { text: string };
+      try {
+        result = await service.run(
+          {
+            key: log.issued[0]!,
+            mode: 'chat',
+            conv: sessionId,
+            owner: 't1',
+            origin: null,
+            tab: null,
+            gen: 0,
+            call: { tool: 'browser_read', offset: 0, find: null },
+          },
+          new AbortController().signal,
+        );
+      } finally {
+        globalThis.URL = RealUrl;
+      }
+      expect(parsed).toBeLessThanOrEqual(BROWSER_LINK_CHARS_MAX);
+      expect(result.text).toContain('[L0](https://shop.example/x0) ');
+      expect(result.text).toContain(` L${String(LINKS - 1)}`);
+      expect(result.text).not.toContain(`[L${String(LINKS - 1)}]`);
+      const linked: number[] = [];
+      for (let at = result.text.indexOf('[L'); at !== -1; at = result.text.indexOf('[L', at + 1)) {
+        linked.push(Number(result.text.slice(at + 2, result.text.indexOf(']', at))));
+      }
+      expect(linked.length).toBeGreaterThan(0);
+      expect(linked).toEqual(linked.map((_, i) => i));
+      const live = fake.host.ledger(sessionId)!;
+      expect(live.allowsBrowserOpen('https://shop.example/x0')).toBe(true);
+      expect(live.allowsBrowserOpen(`https://shop.example/x${String(LINKS - 1)}`)).toBe(false);
+      const entries: TranscriptEntry[] = [
+        {
+          kind: 'tool',
+          ts: 2,
+          id: 'c0',
+          name: 'mlx_browser__browser_read',
+          title: 'browser_read',
+          status: 'completed',
+          output: result.text,
+        },
+      ];
+      const reloaded = 'reloaded-long-base';
+      await fake.host.startTurn(reloaded, 'go on', { modelId: MODEL, entries }).done;
+      expect(fake.host.ledger(reloaded)!.members().sort()).toEqual(live.members().sort());
     } finally {
       await service.close();
       await fake.close();
