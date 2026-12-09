@@ -4134,6 +4134,45 @@ describe('R10 Q-1: a crash once the input went answers that the step was sent', 
   });
 });
 
+describe("R11 P-2: the user's reload after a crash does not erase the crash of a step that was sent", () => {
+  const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com', tab: 1 };
+  const isQuiet = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.quiet(');
+  const SENT_CRASH = { ok: false, code: 'timeout', reason: SENT_CRASH_REASON, page: null, walk: null };
+
+  /** A click whose settle the renderer crashes under; the user reloads the page and the list after it is read. */
+  async function crashThenReload(control: OpControl) {
+    vi.useFakeTimers();
+    const { cdp, hold, sent } = heldCdp();
+    const release = hold(isQuiet);
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(click, control);
+    for (let i = 0; i < 100 && !sent.some((s) => isQuiet(s.method, s.params)); i += 1) {
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    expect(sent.some((s) => s.method === 'Input.dispatchMouseEvent' && s.params.type === 'mouseReleased')).toBe(true);
+    driver.crashed();
+    driver.navigationStarted();
+    driver.committed();
+    driver.loadStopped();
+    return { driver, pending, release, sent };
+  }
+
+  it('R11 P-2: a crash during the settle after a click answers the sent crash outcome, though the reload let the list be read', async () => {
+    const { pending, release, sent } = await crashThenReload(fakeControl({ next: 9 }));
+    release();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(sent.filter((s) => s.method === 'Page.createIsolatedWorld')).toHaveLength(2);
+    expect(await pending).toEqual(SENT_CRASH);
+  });
+
+  it('R11 P-2: the deadline of a sent click the page crashed under says the page crashed, though the user reloaded it', async () => {
+    const control = fakeControl({ next: 9 });
+    const { driver } = await crashThenReload(control);
+    expect(driver.overdue(control)).toEqual(SENT_CRASH);
+  });
+});
+
 describe('an open past its budget starts no page', () => {
   /** A real driver over a fake debugger; it records each address it loads, and its setup waits for `setup`. */
   function loadingDriver(loads: string[], setup: Promise<void> | null = null): Driver {

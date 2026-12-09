@@ -494,6 +494,8 @@ export function createDriver(deps: DriverDeps): Driver {
   let events: PageEvent[] = [];
   let blockedWhy: Exclude<AgentNavigation, 'allow'> | null = null;
   let crashed = false;
+  /** Renderer crashes so far: the user's reload clears `crashed`, never this. */
+  let crashes = 0;
   let navigations = 0;
   let stops = 0;
   let stopsAtNavigation = 0;
@@ -504,18 +506,26 @@ export function createDriver(deps: DriverDeps): Driver {
   let highlightTimer: ReturnType<typeof setTimeout> | null = null;
   /** The running op's input went out. One op runs at a time: the tab manager starts the next once this one ends. */
   let inputSent = false;
+  /** {@link crashes} when the running op's input went. */
+  let crashesAtInput = 0;
   /** The page as the running op found it. */
   let opFrom: Before | null = null;
 
   function acted(control: OpControl): void {
+    if (!inputSent) crashesAtInput = crashes;
     inputSent = true;
     control.acted();
+  }
+
+  /** The page crashed after the running op's input went, whatever the user did with the tab since. */
+  function crashedAfterInput(): boolean {
+    return inputSent && crashes !== crashesAtInput;
   }
 
   /** The reason of the running op's `timeout`: that its input went, and the crash that came after it. */
   function sentReason(): string | null {
     if (!inputSent) return null;
-    return crashed ? SENT_CRASH_REASON : SENT_TIMEOUT_REASON;
+    return crashedAfterInput() ? SENT_CRASH_REASON : SENT_TIMEOUT_REASON;
   }
 
   function send<T>(method: string, params: Record<string, unknown> = {}, ms = CDP_COMMAND_MS, now = false): Promise<T> {
@@ -1345,9 +1355,12 @@ export function createDriver(deps: DriverDeps): Driver {
         else reply = fail(error instanceof CdpTimeout || inputSent ? 'timeout' : 'failed', null, null);
       }
       // Also the ways out that never ask the gate: blocked, load-failed, timeout, hidden.
-      const end = overtaken(from, control) ?? reply;
-      if (end.ok || end.code !== 'timeout') return fitReply(end);
-      return fitReply({ ...end, reason: sentReason() });
+      const end = overtaken(from, control);
+      if (end !== null) return fitReply(end);
+      // A reload of the crashed page can let the rest of the op go through on the new document.
+      if (crashedAfterInput()) return fail('timeout', SENT_CRASH_REASON, null);
+      if (reply.ok || reply.code !== 'timeout') return fitReply(reply);
+      return fitReply({ ...reply, reason: sentReason() });
     },
     overdue(control) {
       const late = opFrom === null ? null : overtaken(opFrom, control);
@@ -1399,6 +1412,7 @@ export function createDriver(deps: DriverDeps): Driver {
     },
     crashed() {
       crashed = true;
+      crashes += 1;
       world = null;
     },
     hideHighlight,
