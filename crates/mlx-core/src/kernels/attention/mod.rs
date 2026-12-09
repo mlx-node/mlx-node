@@ -337,6 +337,7 @@ fn sdpa_draft_masked_batched_cuda(
 ///   running ONE split + ONE reduce dispatch across all `N` lanes with per-lane
 ///   KV pointers/lengths/splits and optional bool masks, returning token-major
 ///   `[N, Q, HQ * D]` directly (zero slice, zero transpose, zero cross-lane concat).
+///
 /// Returns `Ok(None)` when unsupported or on CPU so callers fall back cleanly.
 #[inline]
 pub fn sdpa_draft_masked_batched(

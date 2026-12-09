@@ -2092,7 +2092,7 @@ impl Decoder {
                             beta: res.beta_tape.clone(),
                         });
                         let mut updates = Vec::with_capacity(num_lanes);
-                        for l in 0..num_lanes {
+                        for (l, &row_off) in row_offsets.iter().take(num_lanes).enumerate() {
                             let s_l = if num_lanes == 1 {
                                 res.state_out.clone()
                             } else {
@@ -2104,8 +2104,7 @@ impl Decoder {
                                 .reshape(&[hist_len, width])?;
                             let conv_origin =
                                 Some((std::sync::Arc::clone(&conv_out_arc), l as u32));
-                            let shared_batch =
-                                Some((std::sync::Arc::clone(&shared_tape), row_offsets[l]));
+                            let shared_batch = Some((std::sync::Arc::clone(&shared_tape), row_off));
                             updates.push(GdnVerifyTape::Deferred {
                                 settled_state: s_l,
                                 settled_conv: c_l,
@@ -2176,7 +2175,7 @@ impl Decoder {
                             beta: res.beta_tape.clone(),
                         });
                         let mut updates = Vec::with_capacity(num_lanes);
-                        for l in 0..num_lanes {
+                        for (l, &row_off) in row_offsets.iter().take(num_lanes).enumerate() {
                             let s_l = if num_lanes == 1 {
                                 res.state_out.clone()
                             } else {
@@ -2188,8 +2187,7 @@ impl Decoder {
                                 .reshape(&[hist_len, width])?;
                             let conv_origin =
                                 Some((std::sync::Arc::clone(&conv_out_arc), l as u32));
-                            let shared_batch =
-                                Some((std::sync::Arc::clone(&shared_tape), row_offsets[l]));
+                            let shared_batch = Some((std::sync::Arc::clone(&shared_tape), row_off));
                             updates.push(GdnVerifyTape::Deferred {
                                 settled_state: s_l,
                                 settled_conv: c_l,
