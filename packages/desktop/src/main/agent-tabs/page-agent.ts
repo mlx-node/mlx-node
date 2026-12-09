@@ -15,6 +15,19 @@ export interface Box {
   height: number;
 }
 
+/** How an element bounds what it holds, as {@link Measure.pane} reads it. */
+export interface Pane {
+  /**
+   * Where it hides what it holds, in its own document's viewport: its padding box less scroll bars, on each axis whose
+   * `overflow` is not `visible` (unbounded on the others); null when it hides nothing (no box, or an inline one).
+   */
+  clip: { left: number; top: number; right: number; bottom: number } | null;
+  /** The computed `position`. */
+  position: string;
+  /** In the top layer (an open modal dialog or popover, the fullscreen element): nothing around it clips it. */
+  top: boolean;
+}
+
 /** Layout reads. The page uses the real ones; tests pass a fake, since a DOM without layout has no boxes. */
 export interface Measure {
   /** The first client rect with a size, or null. */
@@ -38,6 +51,9 @@ export interface Measure {
   laid(node: Node): boolean;
   /** The computed `display` and `content-visibility` of the element, or of its `part`. */
   style(el: Element, part?: '::details-content'): { display: string; contentVisibility: string };
+  pane(el: Element): Pane;
+  /** The element is the containing block of its `fixed` descendants: a `transform`, `filter` or the like. */
+  holdsFixed(el: Element): boolean;
 }
 
 /** The caps MAIN passes in from `limits.ts`. */
@@ -107,8 +123,9 @@ export interface PageAgent {
   walk(next: number): { walk: Walk; next: number; url: string; title: string };
   el(ref: number): Element | null;
   /**
-   * The point to click the target at, measured with no scroll: `offscreen` when it is not wholly in view, unless
-   * `revealed` (after {@link reveal}), which takes the middle of the part in view.
+   * The point to click the target at, measured with no scroll: the middle of the part the user sees, inside the view
+   * and every pane and frame that holds it; `offscreen` when it is not wholly in the view or a pane hides it all,
+   * unless `revealed` (after {@link reveal}).
    */
   point(ref: number, next: number, revealed?: boolean): PointResult;
   /** Scrolls the target to the middle of the view: a page write. False when the ref is gone. */
@@ -236,6 +253,64 @@ export function pageAgent(
       if (w === null) return { display: 'none', contentVisibility: 'hidden' };
       const style = w.getComputedStyle(el, part ?? null);
       return { display: style.display, contentVisibility: style.contentVisibility };
+    },
+    pane(el) {
+      const doc = el.ownerDocument;
+      const w = doc.defaultView;
+      if (w === null) return { clip: null, position: 'static', top: false };
+      const style = w.getComputedStyle(el);
+      let layer = doc.fullscreenElement === el;
+      try {
+        layer ||=
+          (el.localName === 'dialog' && el.matches(':modal')) ||
+          (el.hasAttribute('popover') && el.matches(':popover-open'));
+      } catch {
+        // A DOM without the selector.
+      }
+      const clips = (value: string): boolean =>
+        value === 'hidden' || value === 'clip' || value === 'auto' || value === 'scroll' || value === 'overlay';
+      const x = clips(style.overflowX);
+      const y = clips(style.overflowY);
+      const display = style.display;
+      if ((!x && !y) || display === 'inline' || display === 'contents' || display === 'none')
+        return { clip: null, position: style.position, top: layer };
+      const r = el.getBoundingClientRect();
+      const left = r.left + el.clientLeft;
+      const top = r.top + el.clientTop;
+      return {
+        clip: {
+          left: x ? left : -Infinity,
+          top: y ? top : -Infinity,
+          right: x ? left + el.clientWidth : Infinity,
+          bottom: y ? top + el.clientHeight : Infinity,
+        },
+        position: style.position,
+        top: layer,
+      };
+    },
+    holdsFixed(el) {
+      const w = el.ownerDocument.defaultView;
+      if (w === null) return false;
+      const s = w.getComputedStyle(el);
+      const contain = s.contain;
+      const will = s.willChange;
+      return (
+        s.transform !== 'none' ||
+        s.translate !== 'none' ||
+        s.rotate !== 'none' ||
+        s.scale !== 'none' ||
+        s.perspective !== 'none' ||
+        s.filter !== 'none' ||
+        s.backdropFilter !== 'none' ||
+        s.containerType !== 'normal' ||
+        contain === 'strict' ||
+        contain === 'content' ||
+        contain.includes('paint') ||
+        contain.includes('layout') ||
+        will.includes('transform') ||
+        will.includes('perspective') ||
+        will.includes('filter')
+      );
     },
   };
   const m: Measure = { ...real, ...measure };
@@ -840,6 +915,7 @@ export function pageAgent(
     const vh = view.h;
     const items: WalkItem[] = [];
     const sections: Walk['sections'] = [];
+    const reads = paneReads();
     let visited = 0;
     let cut = false;
     let chars = 0;
@@ -875,10 +951,12 @@ export function pageAgent(
       const b = m.box(el);
       if (b === null || b.width < 2 || b.height < 2) return null;
       if (b.left + ctx.sx + b.width <= 0 || b.top + ctx.sy + b.height <= 0) return null;
-      const left = b.left + ctx.dx;
-      const top = b.top + ctx.dy;
-      if (left < vw && top < vh && left + b.width > 0 && top + b.height > 0) return 'v';
-      if (top >= vh || left >= vw) return 'b';
+      const clip = clipOf(el, reads);
+      const part = partIn(clip, b.left + ctx.dx, b.top + ctx.dy, b.width, b.height);
+      // A pane around it hides it all: it shows once that pane scrolls to it.
+      if (part === null) return b.top + ctx.dy + b.height > clip.b || b.left + ctx.dx + b.width > clip.r ? 'b' : 'a';
+      if (part.l < vw && part.t < vh && part.r > 0 && part.b > 0) return 'v';
+      if (part.t >= vh || part.l >= vw) return 'b';
       return 'a';
     }
 
@@ -1055,6 +1133,128 @@ export function pageAgent(
     return { x, y };
   }
 
+  /** A part of the top document's viewport; unbounded sides are infinite. */
+  interface Rect {
+    l: number;
+    t: number;
+    r: number;
+    b: number;
+  }
+
+  /** The panes one list or one measure read, each read once. */
+  interface PaneReads {
+    panes: Map<Element, Pane>;
+    fixed: Map<Element, boolean>;
+    /** Where an element hides what it holds, with every pane and frame around it. */
+    inside: Map<Element, Rect>;
+  }
+
+  function paneReads(): PaneReads {
+    return { panes: new Map(), fixed: new Map(), inside: new Map() };
+  }
+
+  function paneOf(el: Element, reads: PaneReads): Pane {
+    let pane = reads.panes.get(el);
+    if (pane === undefined) {
+      pane = m.pane(el);
+      reads.panes.set(el, pane);
+    }
+    return pane;
+  }
+
+  function holdsFixed(el: Element, reads: PaneReads): boolean {
+    let holds = reads.fixed.get(el);
+    if (holds === undefined) {
+      holds = m.holdsFixed(el);
+      reads.fixed.set(el, holds);
+    }
+    return holds;
+  }
+
+  /**
+   * The element whose inside holds the element: its parent in the flat tree, or for an `absolute` or `fixed` one the
+   * nearest that is its containing block; the frame around its document for one in the top layer or with none of
+   * those, null in the top document.
+   */
+  function holderOf(el: Element, reads: PaneReads): Element | null {
+    const doc = el.ownerDocument;
+    const frame = doc === document ? null : (doc.defaultView?.frameElement ?? null);
+    const own = paneOf(el, reads);
+    if (own.top) return frame;
+    const position = own.position;
+    let at = up(el);
+    for (let guard = 0; at !== null && guard < 4096; guard += 1) {
+      if (position !== 'absolute' && position !== 'fixed') return at;
+      if (position === 'absolute' && paneOf(at, reads).position !== 'static') return at;
+      if (holdsFixed(at, reads)) return at;
+      at = up(at);
+    }
+    return frame;
+  }
+
+  function cut(a: Rect, b: Rect): Rect {
+    return { l: Math.max(a.l, b.l), t: Math.max(a.t, b.t), r: Math.min(a.r, b.r), b: Math.min(a.b, b.b) };
+  }
+
+  /**
+   * Where the element hides what it holds: a frame's own view, else its pane's clip. The page's root and body clip
+   * nothing: their `overflow` is the view's.
+   */
+  function ownClip(el: Element, reads: PaneReads): Rect {
+    const open = { l: -Infinity, t: -Infinity, r: Infinity, b: Infinity };
+    const doc = el.ownerDocument;
+    if (el === doc.documentElement || el === doc.body) return open;
+    const off = frameOffset(el);
+    if (el.localName === 'iframe' || el.localName === 'frame') {
+      let inner: Document | null = null;
+      try {
+        inner = (el as HTMLIFrameElement).contentDocument;
+      } catch {
+        inner = null;
+      }
+      const b = m.box(el);
+      if (inner === null || b === null) return open;
+      const view = m.view(inner);
+      const l = b.left + el.clientLeft + off.x;
+      const t = b.top + el.clientTop + off.y;
+      return { l, t, r: l + view.w, b: t + view.h };
+    }
+    const clip = paneOf(el, reads).clip;
+    return clip === null
+      ? open
+      : { l: clip.left + off.x, t: clip.top + off.y, r: clip.right + off.x, b: clip.bottom + off.y };
+  }
+
+  /**
+   * Where the panes and same-origin frames that hold the element hide it, through open shadow roots: the part of the
+   * top document's viewport it shows in once in view.
+   */
+  function clipOf(el: Element, reads: PaneReads): Rect {
+    const chain: Element[] = [];
+    let rect: Rect = { l: -Infinity, t: -Infinity, r: Infinity, b: Infinity };
+    let at = holderOf(el, reads);
+    for (let guard = 0; at !== null && guard < 4096; guard += 1) {
+      const known = reads.inside.get(at);
+      if (known !== undefined) {
+        rect = known;
+        break;
+      }
+      chain.push(at);
+      at = holderOf(at, reads);
+    }
+    for (let i = chain.length - 1; i >= 0; i -= 1) {
+      rect = cut(rect, ownClip(chain[i]!, reads));
+      reads.inside.set(chain[i]!, rect);
+    }
+    return rect;
+  }
+
+  /** The part of a box inside `rect`; null when under a pixel of it is. */
+  function partIn(rect: Rect, left: number, top: number, width: number, height: number): Rect | null {
+    const part = cut(rect, { l: left, t: top, r: left + width, b: top + height });
+    return part.r - part.l < 1 || part.b - part.t < 1 ? null : part;
+  }
+
   function deepHit(x: number, y: number): Element | null {
     let hit = m.at(document, x, y);
     let dx = 0;
@@ -1206,28 +1406,31 @@ export function pageAgent(
     const b = m.box(el);
     const off = frameOffset(el);
     if (b === null) return { ok: false, error: 'hidden', target, next };
+    const at = middle(el);
+    // A pane may clip a target in the view in part, which is clicked where it shows, or all, which waits on a reveal.
     const inView =
+      at !== null &&
       b.left + off.x >= 0 &&
       b.top + off.y >= 0 &&
       b.left + off.x + b.width <= view.w &&
       b.top + off.y + b.height <= view.h;
     if (!inView && !revealed) return { ok: false, error: 'offscreen', target, next };
-    const at = middle(el);
     if (at === null) return { ok: false, error: 'hidden', target, next };
     return pointAt(el, target, at.x, at.y);
   }
 
-  /** The middle of the element's part in the view, in the top document's viewport; null when no part is in it. */
+  /**
+   * The middle of the element's part the user sees, in the top document's viewport: in the view and inside every pane
+   * and frame that holds it; null when no part is.
+   */
   function middle(el: Element): { x: number; y: number } | null {
     const b = m.box(el);
     if (b === null) return null;
     const view = m.view(document);
     const off = frameOffset(el);
-    const left = Math.max(0, b.left + off.x);
-    const top = Math.max(0, b.top + off.y);
-    const right = Math.min(view.w, b.left + off.x + b.width);
-    const bottom = Math.min(view.h, b.top + off.y + b.height);
-    return right <= left || bottom <= top ? null : { x: (left + right) / 2, y: (top + bottom) / 2 };
+    const shown = cut(clipOf(el, paneReads()), { l: 0, t: 0, r: view.w, b: view.h });
+    const part = partIn(shown, b.left + off.x, b.top + off.y, b.width, b.height);
+    return part === null ? null : { x: (part.l + part.r) / 2, y: (part.t + part.b) / 2 };
   }
 
   function pointAt(el: Element, target: Target, x: number, y: number, hit = deepHit(x, y)): PointResult {
