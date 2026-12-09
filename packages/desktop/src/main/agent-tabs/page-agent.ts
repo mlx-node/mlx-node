@@ -130,24 +130,21 @@ export interface PageAgent {
   /** `next`: as for {@link point}, since a refusal can name what covers the field with a new ref. */
   type(ref: number, text: string, next?: number): TypeResult;
   /**
-   * A key as page events. Enter in a form's text field submits as the browser's own Enter would, unless the page
-   * cancels its key down or key press (`keys`), and `none` when the form's default button is disabled; `refused`, with
-   * no event sent, when the form has no submit button and more than one field that takes Enter, where the browser would
-   * submit nothing and the page's own key handlers decide; also when `typed` is given and the focus is no longer on it,
-   * for a Tab whose focus or next stop is in a document or shadow root this world cannot read, or meets an element
-   * {@link keyHosts} did not name, or whose page has several modal dialogs open and none known on top, for any key whose
-   * focused element may hold a closed shadow root and was not named by the last {@link keyHosts}, and for a focused
-   * element a hit test does not find on top of several.
+   * A key as page events; never a Tab, which as page events moves no focus. Enter in a form's text field submits as the
+   * browser's own Enter would, unless the page cancels its key down or key press (`keys`), and `none` when the form's
+   * default button is disabled; `refused`, with no event sent, when the form has no submit button and more than one
+   * field that takes Enter, where the browser would submit nothing and the page's own key handlers decide; also when
+   * `typed` is given and the focus is no longer on it, for a focused element that may hold a closed shadow root and was
+   * not named by the last {@link keyHosts}, and for a focused element a hit test does not find on top of several.
    * Any other key clicks or scrolls only where the browser's own would, and not once the page cancelled its events.
    */
-  pageKey(key: PageKey, typed?: number): { done: 'focus' | 'submit' | 'keys' | 'none' | 'refused' };
+  pageKey(key: PageKey, typed?: number): { done: 'submit' | 'keys' | 'none' | 'refused' };
   /**
-   * The elements the key `name` (a key of `keys.ts`) as page events would meet that may hold a closed shadow root,
-   * which this world sees as none, where the browser's own key would go in: the focused element, and for a Tab those it
-   * passes and its next stop. MAIN asks Chromium about each, and sends the key only when none holds one. {@link pageKey}
-   * refuses a key that meets an element the last call did not name.
+   * The focused element when it may hold a closed shadow root, which this world sees as none, where the browser's own
+   * key would go in. MAIN asks Chromium about it, and sends a key as page events only when it holds none.
+   * {@link pageKey} refuses a key whose focused element the last call did not name.
    */
-  keyHosts(name: string): Element[];
+  keyHosts(): Element[];
   /**
    * The element a real key reaches, in this document or a frame of its own origin; null when the focus is in a frame
    * or embed this world cannot read, which a real key would reach instead. {@link keyStill} checks against it.
@@ -309,8 +306,6 @@ export function pageAgent(
   const HINT_MAX = 48;
   const OPTIONS_SHOWN = 8;
   const FRAME_DEPTH_MAX = 2;
-  /** The elements one Tab may pass that MAIN asks Chromium about; past it the Tab is refused. */
-  const TAB_HOSTS_MAX = 128;
   /** Chromium's pointer id of the mouse, which CDP's mouse events move (probed on Electron 45.5.0). */
   const MOUSE_POINTER = 1;
   /** Elements one pointer capture scan reads at most: past it, where a release goes cannot be told. */
@@ -1573,179 +1568,6 @@ export function pageAgent(
     return el !== null && el.localName === 'input' && TEXT_INPUT_TYPES.has(inputType(el));
   }
 
-  /**
-   * One place of the Tab order; `opaque`: it holds a document this world cannot read, where a Tab goes on inside;
-   * `hides`: no stop, the place of a closed shadow root `el` may hold, whose stops would come here.
-   */
-  interface Stop {
-    el: HTMLElement;
-    at: number;
-    opaque: boolean;
-    hides?: boolean;
-  }
-
-  interface TabWalk {
-    from: Element | null;
-    /** `from`'s place in flat tree order; -1 when the walk did not meet it. */
-    fromAt: number;
-    count: number;
-    /** The order could not be worked out: too deep or too large. */
-    lost: boolean;
-  }
-
-  const TAB_KINDS =
-    'a[href], area[href], button, input, select, textarea, iframe, summary, [tabindex], [contenteditable]';
-
-  function tabKind(el: Element): boolean {
-    try {
-      return el.matches(TAB_KINDS);
-    } catch {
-      return false;
-    }
-  }
-
-  /** Tab stops at the element itself. */
-  function tabStop(el: Element): boolean {
-    const tab = (el as HTMLElement).tabIndex;
-    return (
-      tabKind(el) && tab >= 0 && inputType(el) !== 'hidden' && !isDisabled(el) && visible(el) && m.box(el) !== null
-    );
-  }
-
-  /**
-   * The Tab order of one focus scope (a document, an open shadow root, a slot's elements), from its top nodes: stops
-   * with a positive tabindex first, ascending, then the rest in tree order; each nested scope's own order in its
-   * owner's place, a shadow root right after its host. Inert, hidden and `display: none` subtrees hold no stop.
-   */
-  function tabScope(tops: ArrayLike<Node>, walk: TabWalk, depth: number): Stop[] {
-    const first: Array<{ tab: number; stops: Stop[] }> = [];
-    const rest: Stop[][] = [];
-    const add = (tab: number, stops: Stop[]): void => {
-      if (stops.length === 0) return;
-      if (tab > 0) first.push({ tab, stops });
-      else rest.push(stops);
-    };
-    const visit = (node: Node): void => {
-      if (node.nodeType !== 1 || walk.lost) return;
-      const el = node as HTMLElement;
-      const at = walk.count;
-      walk.count += 1;
-      if (at > caps.visitMax || depth > 32) walk.lost = true;
-      if (el === walk.from) walk.fromAt = at;
-      const tag = el.localName;
-      if (walk.lost || SKIP_TAGS.has(tag) || el.hasAttribute('inert') || el.hasAttribute('hidden') || !m.shown(el))
-        return;
-      const owned = el.hasAttribute('tabindex') ? el.tabIndex : 0;
-      if (OPAQUE_TAGS.has(tag)) {
-        if (el.tabIndex < 0 || !visible(el) || m.box(el) === null) return;
-        let doc: Document | null = null;
-        try {
-          doc = (el as HTMLIFrameElement).contentDocument ?? null;
-        } catch {
-          doc = null;
-        }
-        if (doc === null) {
-          add(el.tabIndex, [{ el, at, opaque: true }]);
-          return;
-        }
-        const modal = modalDialog(doc);
-        // Several dialogs open and none known on top: the order cannot be worked out.
-        if (modal === undefined) walk.lost = true;
-        const inner = modal ?? doc.documentElement;
-        if (inner !== null && !walk.lost) add(el.tabIndex, tabScope([inner], walk, depth + 1));
-        return;
-      }
-      const root = el.shadowRoot;
-      if (root !== null) {
-        // A host with a negative tabindex keeps its shadow tree out of the order.
-        if (owned < 0) return;
-        const self: Stop[] = tabStop(el) && root.delegatesFocus !== true ? [{ el, at, opaque: false }] : [];
-        add(owned, self.concat(tabScope(root.childNodes, walk, depth + 1)));
-        return;
-      }
-      if (tag === 'slot') {
-        if (owned >= 0) add(owned, tabScope(kids(el), walk, depth + 1));
-        return;
-      }
-      const self: Stop[] = tabStop(el) ? [{ el, at, opaque: false }] : [];
-      if (owned >= 0 && mayHideRoot(el)) self.push({ el, at, opaque: false, hides: true });
-      if (self.length > 0) add(tabStop(el) ? el.tabIndex : owned, self);
-      const list = el.childNodes;
-      for (let i = 0; i < list.length; i += 1) visit(list[i]!);
-    };
-    for (let i = 0; i < tops.length; i += 1) visit(tops[i]!);
-    first.sort((a, b) => a.tab - b.tab);
-    const out: Stop[] = [];
-    for (const entry of first) for (const stop of entry.stops) out.push(stop);
-    for (const stops of rest) for (const stop of stops) out.push(stop);
-    return out;
-  }
-
-  /**
-   * Where Tab moves the focus from `from` in `order`: null when it holds no stop, undefined when this world cannot
-   * work it out. Past the last stop it goes round to the first.
-   */
-  function stepFrom(order: Stop[], from: Element | null, fromAt: number, back: boolean): Stop | null | undefined {
-    if (order.length === 0) return null;
-    const wrap = back ? order[order.length - 1]! : order[0]!;
-    if (from === null || from === document.body || from === document.documentElement) return wrap;
-    const at = order.findIndex((stop) => stop.el === from && stop.hides !== true);
-    if (at !== -1) return order[at + (back ? -1 : 1)] ?? wrap;
-    const page = from === from.ownerDocument.body || from === from.ownerDocument.documentElement;
-    // A frame's document with no focus of its own: Shift+Tab goes to its last stop, which this order does not mark.
-    if (fromAt === -1 || (page && back)) return undefined;
-    // An element that cannot hold the focus itself stands for a closed shadow root that holds it.
-    if (!page && !tabKind(from) && (from as HTMLElement).isContentEditable !== true) return undefined;
-    // Focused with no stop of its own (a negative tabindex): the next stop in tree order; going back, a closed shadow
-    // root's stops come before its host's own.
-    let near: Stop | null = null;
-    for (const stop of order) {
-      const after = stop.at > fromAt;
-      if (after !== back && (near === null || (back ? stop.at >= near.at : stop.at < near.at))) near = stop;
-    }
-    return near ?? wrap;
-  }
-
-  /**
-   * Where Tab moves the focus from `from`, as the browser's sequential focus navigation does, through same-origin
-   * frames, open shadow roots and slots, and only inside an open modal dialog: `to` null when the page has no stop;
-   * undefined when this world cannot work it out, since the focus or the next stop is in a document it cannot read,
-   * or the focus is in a shadow root it cannot enter. `passed`: the elements on the way that may hold a closed shadow
-   * root, whose stops the browser's own Tab would go to first.
-   */
-  function nextStop(from: Element | null, back: boolean): { to: HTMLElement | null; passed: Element[] } | undefined {
-    if (from !== null && OPAQUE_TAGS.has(from.localName)) return undefined;
-    const modal = modalDialog(document);
-    if (modal === undefined) return undefined;
-    const start = modal ?? document.documentElement;
-    if (start === null) return { to: null, passed: [] };
-    const walk: TabWalk = { from, fromAt: -1, count: 0, lost: false };
-    let order: Stop[];
-    try {
-      order = tabScope([start], walk, 0);
-    } catch (error) {
-      if (!(error instanceof RangeError)) throw error;
-      return undefined;
-    }
-    if (walk.lost) return undefined;
-    const to = stepFrom(
-      order.filter((stop) => stop.hides !== true),
-      from,
-      walk.fromAt,
-      back,
-    );
-    if (to === undefined || to?.opaque === true) return undefined;
-    const passed: Element[] = [];
-    let here = stepFrom(order, from, walk.fromAt, back);
-    while (here !== null && here !== undefined && here.hides === true && passed.length <= TAB_HOSTS_MAX) {
-      passed.push(here.el);
-      here = order[order.indexOf(here) + (back ? -1 : 1)] ?? (back ? order[order.length - 1]! : order[0]!);
-    }
-    // Too many to ask about, or the order with them reaches another stop: the way cannot be told.
-    if (passed.length > TAB_HOSTS_MAX || here !== to) return undefined;
-    return { to: to === null ? null : to.el, passed };
-  }
-
   /** An element this world sees with no shadow root that may hold a closed one: a name `attachShadow` takes. */
   function mayHideRoot(el: Element | null): el is Element {
     if (el === null || el.shadowRoot !== null) return false;
@@ -1753,29 +1575,12 @@ export function pageAgent(
     return SHADOW_HOST_TAGS.has(tag) || tag.includes('-');
   }
 
-  /**
-   * A Tab from `from` as {@link nextStop} works it out, with the elements of it that may hold a closed shadow root,
-   * where the browser's own Tab would go in: the focus, which stands for one that holds it, those passed on the way,
-   * and the next stop.
-   */
-  function tabPlan(from: Element | null, back: boolean): { to: HTMLElement | null; hosts: Element[] } | undefined {
-    const next = nextStop(from, back);
-    if (next === undefined) return undefined;
-    const hosts: Element[] = [];
-    for (const el of [from, ...next.passed, next.to]) if (mayHideRoot(el) && !hosts.includes(el)) hosts.push(el);
-    return { to: next.to, hosts };
-  }
-
   /** The elements of the last {@link keyHosts}, which MAIN found to hold no closed shadow root before the key. */
   let keyChecked: Element[] | null = null;
 
-  function keyHosts(name: string): Element[] {
-    const active = activeDeep();
-    const target = active ?? document.body;
+  function keyHosts(): Element[] {
+    const target = activeDeep() ?? document.body;
     const hosts = mayHideRoot(target) ? [target] : [];
-    if (name === 'Tab' || name === 'Shift+Tab') {
-      for (const el of tabPlan(active, name === 'Shift+Tab')?.hosts ?? []) if (!hosts.includes(el)) hosts.push(el);
-    }
     keyChecked = hosts;
     return hosts;
   }
@@ -1905,7 +1710,7 @@ export function pageAgent(
     return null;
   }
 
-  function pageKey(key: PageKey, typed?: number): { done: 'focus' | 'submit' | 'keys' | 'none' | 'refused' } {
+  function pageKey(key: PageKey, typed?: number): { done: 'submit' | 'keys' | 'none' | 'refused' } {
     const checked = keyChecked;
     keyChecked = null;
     const active = activeDeep();
@@ -1918,22 +1723,6 @@ export function pageAgent(
     if (target !== null && (keyBlocked(target) || OPAQUE_TAGS.has(target.localName))) return { done: 'refused' };
     // Focus inside a closed shadow root shows here as its host, where page events would go instead.
     if (mayHideRoot(target) && (checked === null || !checked.includes(target))) return { done: 'refused' };
-    if (key.name === 'Tab' || key.name === 'Shift+Tab') {
-      const back = key.name === 'Shift+Tab';
-      // Only a plan whose elements MAIN checked for a closed shadow root this world cannot see into.
-      const seen = (plan: ReturnType<typeof tabPlan>): plan is NonNullable<typeof plan> =>
-        plan !== undefined && plan.hosts.every((el) => checked !== null && checked.includes(el));
-      // A Tab whose next stop this world cannot work out goes nowhere: its events alone would move nothing.
-      if (!seen(tabPlan(active, back))) return { done: 'refused' };
-      // A page that cancels the key down keeps the focus where it is, as a focus trap does.
-      const go = target === null || keyEvent(target, 'keydown', key);
-      // Asked again: the key down's handlers can move the focus or change the page.
-      const plan = go ? tabPlan(activeDeep(), back) : undefined;
-      const to = seen(plan) ? plan.to : undefined;
-      if (to !== null && to !== undefined) to.focus();
-      if (target !== null) keyEvent(activeDeep() ?? target, 'keyup', key);
-      return { done: go && to !== undefined ? 'focus' : 'keys' };
-    }
     if (key.name === 'Enter' && isTextField(active) && active.form !== null) {
       return submitImplicitly(active, active.form, key, same);
     }

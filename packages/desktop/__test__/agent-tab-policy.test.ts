@@ -47,9 +47,10 @@ import {
   PAGE_MOVED_REASON,
   SENT_CRASH_REASON,
   SENT_TIMEOUT_REASON,
+  TAB_IN_APP_REASON,
   TEXT_NOT_TAKEN_REASON,
 } from '../src/main/agent-tabs/driver.js';
-import { KEY_TABLE, keyEvents, pageKeyOf, realKeyAllowed } from '../src/main/agent-tabs/keys.js';
+import { KEY_TABLE, keyEvents } from '../src/main/agent-tabs/keys.js';
 import * as limits from '../src/main/agent-tabs/limits.js';
 import { type Measure, type PageAgent, type PageRead, pageAgent } from '../src/main/agent-tabs/page-agent.js';
 import { createPeekLink, type PeekLink } from '../src/main/agent-tabs/peek-link.js';
@@ -384,12 +385,6 @@ describe('keys', () => {
     expect(keyEvents('Space')[0]).toMatchObject({ key: ' ', code: 'Space', text: ' ' });
     expect(keyEvents('Shift+Tab')[0]).toMatchObject({ key: 'Tab', modifiers: 8 });
     expect(keyEvents('Escape')[0]).not.toHaveProperty('text');
-  });
-
-  it('sends Tab and Shift+Tab as page events only', () => {
-    for (const name of wire.BROWSER_KEYS)
-      expect(realKeyAllowed(name), name).toBe(name !== 'Tab' && name !== 'Shift+Tab');
-    expect(pageKeyOf('Shift+Tab')).toEqual({ name: 'Shift+Tab', key: 'Tab', code: 'Tab', keyCode: 9, shift: true });
   });
 });
 
@@ -6500,7 +6495,7 @@ describe('R16 M1: each mouse event of a click goes only where a hit test right b
   });
 });
 
-describe('R17 P-3: a Tab as page events moves the focus only where MAIN sees the focus and the next stop', () => {
+describe('R17 P-3: a key as page events goes only where MAIN sees the focus; a Tab goes only as a real key', () => {
   /**
    * A real driver over the real page agent on a happy-dom page with `html`; each element of `closed` gets a closed
    * shadow root holding `inner`. The debugger answers as Chromium's: an object of the world for a script that returns
@@ -6586,26 +6581,12 @@ describe('R17 P-3: a Tab as page events moves the focus only where MAIN sees the
       event.preventDefault();
       seen.push('submit');
     });
-    return { win, driver, q, inner, keys, seen };
+    return { win, driver, q, inner, keys, seen, sent };
   }
 
-  const tab: AgentTabOp = { kind: 'press', key: 'Tab', origin: 'https://example.com', tab: 1 };
   const enter: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com', tab: 1 };
   const PAY =
     '<form id="f"><input id="email" aria-label="Email"><x-card id="card" tabindex="0"></x-card><button id="pay">Pay</button></form>';
-
-  it('R17 P-3: opaque focus: Tab from the first field of a focusable closed-shadow host is refused, the submit button is not focused, and Enter is not sent', async () => {
-    const page = shadowForm(PAY, { '#card': '<input id="number"><input id="cvc">' });
-    page.inner('#card', '#number').focus();
-    // The page and this world see only the host as focused.
-    expect(page.win.document.activeElement).toBe(page.q('#card'));
-    expect(await page.driver.run(tab, fakeControl())).toMatchObject({ ok: false, code: 'not-clickable', reason: null });
-    expect(page.win.document.activeElement).not.toBe(page.q('#pay'));
-    expect(page.seen).toEqual([]);
-    expect(await page.driver.run(enter, fakeControl({ focus: async () => 'f-1' }))).toMatchObject({ ok: false });
-    expect(page.keys()).toEqual([]);
-    expect(page.seen).toEqual([]);
-  });
 
   it('R18 P-3: opaque focus: a key as page events while the focus is inside a closed shadow root is refused before its key down', async () => {
     for (const key of ['Enter', 'Space', 'Escape', 'ArrowDown'] as const) {
@@ -6630,47 +6611,55 @@ describe('R17 P-3: a Tab as page events moves the focus only where MAIN sees the
     expect(page.seen).toEqual(['keydown:Enter']);
   });
 
-  it('R17 P-3: opaque next stop: Tab whose next stop is a closed-shadow host is refused, with no event', async () => {
-    const page = shadowForm(PAY, { '#card': '<input id="number"><input id="cvc">' });
-    page.q('#email').focus();
-    expect(await page.driver.run(tab, fakeControl())).toMatchObject({ ok: false, code: 'not-clickable' });
-    expect(page.win.document.activeElement).toBe(page.q('#email'));
-    expect(page.seen).toEqual([]);
-  });
-
   const BETWEEN =
     '<form id="f"><input id="email" aria-label="Email"><x-card id="card"></x-card><button id="pay">Pay</button></form>';
 
-  it('R17 M3: hidden stops: Tab from a field before a closed-shadow host with fields of its own is refused, and the submit button after it is not focused', async () => {
-    const page = shadowForm(BETWEEN, { '#card': '<input id="number"><input id="cvc">' });
-    page.q('#email').focus();
-    expect(await page.driver.run(tab, fakeControl())).toMatchObject({ ok: false, code: 'not-clickable' });
+  it('R19 B-3: a Tab or Shift+Tab the app declined the focus for sends no key event, keeps the focus, and says the user is typing in the app', async () => {
+    expect(TAB_IN_APP_REASON).toBe('the user is typing in the app; click the next item instead');
+    for (const key of ['Tab', 'Shift+Tab'] as const) {
+      const page = shadowForm(BETWEEN, {});
+      page.q('#email').focus();
+      const op: AgentTabOp = { kind: 'press', key, origin: 'https://example.com', tab: 1 };
+      expect([key, await page.driver.run(op, fakeControl())]).toMatchObject([
+        key,
+        { ok: false, code: 'not-clickable', reason: TAB_IN_APP_REASON },
+      ]);
+      expect(page.win.document.activeElement).toBe(page.q('#email'));
+      expect(page.seen).toEqual([]);
+      expect(page.keys()).toEqual([]);
+    }
+  });
+
+  it("R19 B-3: a type's Tab the app declined the focus for is left out: no key event, the focus kept, pressed null", async () => {
+    const page = shadowForm(BETWEEN, {});
+    const control = fakeControl();
+    const listed = await page.driver.run(snapshot, control);
+    const email = listed.walk?.items.find((item) => item.t === 'c' && item.name === 'Email');
+    if (email === undefined || email.t !== 'c') throw new Error('no email field');
+    const reply = await page.driver.run(
+      { kind: 'type', ref: email.ref, text: 'a@example.com', press: 'Tab', origin: 'https://example.com', tab: 1 },
+      fakeControl({ next: control.next }),
+    );
+    expect(reply).toMatchObject({ ok: true, page: { target: { name: 'Email' }, pressed: null } });
     expect(page.win.document.activeElement).toBe(page.q('#email'));
     expect(page.seen).toEqual([]);
+    expect(page.keys()).toEqual([]);
   });
 
-  it('R17 M3: hidden stops: Shift+Tab from the submit button over a closed-shadow host is refused', async () => {
-    const page = shadowForm(BETWEEN, { '#card': '<input id="number"><input id="cvc">' });
-    page.q('#pay').focus();
-    const back: AgentTabOp = { kind: 'press', key: 'Shift+Tab', origin: 'https://example.com', tab: 1 };
-    expect(await page.driver.run(back, fakeControl())).toMatchObject({ ok: false, code: 'not-clickable' });
-    expect(page.win.document.activeElement).toBe(page.q('#pay'));
-  });
-
-  it('R17 M3: Tab over a custom element Chromium finds no closed shadow root on goes to the next field', async () => {
-    const page = shadowForm(BETWEEN, {});
-    page.q('#email').focus();
-    expect(await page.driver.run(tab, fakeControl())).toMatchObject({ ok: true });
-    expect(page.win.document.activeElement).toBe(page.q('#pay'));
-  });
-
-  it('R17 P-3: Tab between fields with no closed shadow root around them still moves the focus', async () => {
-    const page = shadowForm(PAY, {});
-    page.q('#email').focus();
-    expect(await page.driver.run(tab, fakeControl())).toMatchObject({ ok: true });
-    expect(page.win.document.activeElement).toBe(page.q('#card'));
-    expect(await page.driver.run(tab, fakeControl())).toMatchObject({ ok: true });
-    expect(page.win.document.activeElement).toBe(page.q('#pay'));
-    expect(page.seen).toEqual(['keydown:Tab', 'keydown:Tab']);
+  it('R19 B-3: a Tab or Shift+Tab with the focus on the tab goes as a real key, Shift held for Shift+Tab', async () => {
+    for (const [key, modifiers] of [
+      ['Tab', 0],
+      ['Shift+Tab', 8],
+    ] as const) {
+      const page = shadowForm(BETWEEN, {});
+      page.q('#email').focus();
+      const op: AgentTabOp = { kind: 'press', key, origin: 'https://example.com', tab: 1 };
+      expect(await page.driver.run(op, fakeControl({ focus: async () => 'f-1' }))).toMatchObject({ ok: true });
+      expect(page.sent.filter((s) => s.method === 'Input.dispatchKeyEvent').map((s) => s.params)).toEqual([
+        { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, modifiers },
+        { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, modifiers },
+      ]);
+      expect(page.seen).toEqual([]);
+    }
   });
 });
