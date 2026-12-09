@@ -1804,7 +1804,7 @@ describe('browser read cuts in the address ledger', () => {
           new AbortController().signal,
         );
       const first = await read(0, null);
-      expect(first.text.endsWith(`\n${head}https://example.com`)).toBe(true);
+      expect(first.text.endsWith(`\n${head.slice(0, -1)}`)).toBe(true);
       const nested = await read(text.indexOf('https://evil'), null);
       const found = await read(0, 'word');
       expect(found.text.endsWith(`\n\n${head}`)).toBe(true);
@@ -1896,7 +1896,8 @@ describe('a read MAIN cut in the address ledger', () => {
       const first = await read(0, null);
       const firstPart = parseBrowserResultText(first.text);
       if (firstPart?.kind !== 'text') throw new Error('not a read');
-      expect(firstPart.part.endsWith('; next offset 12000')).toBe(true);
+      expect(firstPart.body.endsWith(' word')).toBe(true);
+      expect(firstPart.part.endsWith(`; next offset ${String(firstPart.body.length)}`)).toBe(true);
       const last = await read(12_000, null);
       const lastPart = parseBrowserResultText(last.text);
       if (lastPart?.kind !== 'text') throw new Error('not a read');

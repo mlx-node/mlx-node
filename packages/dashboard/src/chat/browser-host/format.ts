@@ -7,7 +7,7 @@
  * line.
  */
 
-import { withoutEdgeWords } from '../agent/address-ledger.js';
+import { isAddressEnd, withoutEdgeWords } from '../agent/address-ledger.js';
 import type { BrowserCall } from '../browser/args.js';
 import type { AgentTabRead, PageEvent, PageFacts, Walk, WalkItem } from '../browser/main-wire.js';
 import {
@@ -534,7 +534,9 @@ function findPieces(paragraph: string, words: readonly string[]): FindPiece[] {
  * end of the page (MAIN cut its walk, or it passed `PAGE_MAX_CHARS`) ends before the word the cut may have split, and
  * its last part, and a find in it, say the rest was not read. A find body whose one paragraph passed the read cap
  * ends before the word its cut split too: the agent may keep the result shortened, so no reader of it can tell the cut
- * from its length.
+ * from its length. A part the read cap shortens ends at the last address end its cap reaches, so it ends on a whole
+ * word and the next part starts on that address end; only a part with no address end past its first character (one
+ * word longer than the cap) is cut inside a word.
  */
 export function readPart(
   read: AgentTabRead,
@@ -571,7 +573,13 @@ export function readPart(
   const at = whole.charCodeAt(start);
   // An offset the model chose may fall inside a surrogate pair.
   if (start > 0 && at >= 0xdc00 && at <= 0xdfff) start -= 1;
-  const body = capRead(whole.slice(start));
+  const rest = whole.slice(start);
+  let body = capRead(rest);
+  if (body.length < rest.length) {
+    let edge = body.length;
+    while (edge > 0 && !isAddressEnd(rest[edge]!)) edge -= 1;
+    if (edge > 0) body = rest.slice(0, edge);
+  }
   return { part: { kind: 'chars', start, end: start + body.length, total: whole.length, cut }, body };
 }
 
@@ -594,15 +602,18 @@ export type LedgerAdd = { url: string } | { text: string; headCut: boolean };
 const AGENT_CUT_NOTE = '\n\n[MCP output truncated: ';
 
 /**
- * Whether a read part's body was cut out of the page text at its start or its end. A page part names its start, and
- * says `next offset` only before the end of the text, which itself ends before a word a cut of the page split; a find
- * body ends before the word its cut split ({@link readPart}).
+ * Whether a read part's body was cut out of the page text at its start or inside a word at its end. A page part names
+ * its start; one that says `next offset` ends on a whole word unless it holds no address end past its first character
+ * ({@link readPart}), and the text itself ends before a word a cut of the page split; a find body ends before the word
+ * its cut split.
  */
-function readCuts(part: string): { head: boolean; tail: boolean } {
+function readCuts(part: string, body: string): { head: boolean; tail: boolean } {
   if (!part.startsWith('characters ')) return { head: false, tail: false };
+  let edge = body.length - 1;
+  while (edge > 0 && !isAddressEnd(body[edge]!)) edge -= 1;
   return {
     head: !part.startsWith('characters 0-'),
-    tail: !part.endsWith('; end of page') && !part.endsWith('; rest of page not read'),
+    tail: edge === 0 && !part.endsWith('; end of page') && !part.endsWith('; rest of page not read'),
   };
 }
 
@@ -620,9 +631,9 @@ export function ledgerAdds(text: string): LedgerAdd[] {
   const adds: LedgerAdd[] = [];
   if (url !== null && !url.endsWith('…')) adds.push({ url });
   if (result.kind === 'text') {
-    const cuts = readCuts(result.part);
     const agentCut = result.body.indexOf(AGENT_CUT_NOTE);
     const kept = agentCut === -1 ? result.body : result.body.slice(0, agentCut);
+    const cuts = readCuts(result.part, kept);
     const body = withoutEdgeWords(kept, cuts.head, cuts.tail || agentCut !== -1);
     if (body !== '') adds.push({ text: body, headCut: cuts.head });
   }

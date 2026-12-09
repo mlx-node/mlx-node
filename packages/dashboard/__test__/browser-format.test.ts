@@ -669,11 +669,13 @@ describe('browser format: read', () => {
       cut: true,
     };
     const whole = `Build output follows.\n\n${log}\nline 2000 of the `;
+    let edge = READ_MAX_CHARS;
+    while (whole[edge] !== ' ' && whole[edge] !== '\n') edge -= 1;
     const first = readPart(read, 0, null);
-    expect(first.body).toBe(whole.slice(0, READ_MAX_CHARS));
-    expect(first.part).toEqual({ kind: 'chars', start: 0, end: READ_MAX_CHARS, total: whole.length, cut: true });
+    expect(first.body).toBe(whole.slice(0, edge));
+    expect(first.part).toEqual({ kind: 'chars', start: 0, end: edge, total: whole.length, cut: true });
     expect(readText(facts(), read, 0, null).split('\n')[3]).toBe(
-      `part: characters 0-${String(READ_MAX_CHARS)} of ${String(whole.length)}; next offset ${String(READ_MAX_CHARS)}`,
+      `part: characters 0-${String(edge)} of ${String(whole.length)}; next offset ${String(edge)}`,
     );
     const last = readPart(read, whole.length - 30, null);
     expect(last.body).toBe(whole.slice(-30));
@@ -682,6 +684,79 @@ describe('browser format: read', () => {
         .split('\n')[3]!
         .endsWith('; rest of page not read'),
     ).toBe(true);
+  });
+
+  it('R25 E-1: paging a link list by next offset learns every link it shows outside a cut label, one ending or starting at a part edge too', () => {
+    const br: ReadStep[] = [
+      { t: 'open', tag: 'br' },
+      { t: 'close', tag: 'br' },
+    ];
+    const dest = (i: number): string => `https://docs.example/p/${String(i)}`;
+    const rows: Array<{ text: string; steps: ReadStep[]; dest: string | null }> = [];
+    let at = 0;
+    const push = (text: string, steps: ReadStep[], d: string | null): void => {
+      rows.push({ text, steps, dest: d });
+      at += text.length + 1;
+    };
+    const linkRow = (i: number): void =>
+      push(`[Doc ${String(i)}](${dest(i)})`, a(dest(i), `Doc ${String(i)}`), dest(i));
+    const filler = (n: number): void => {
+      const text = `${'word '.repeat(Math.ceil(n / 5)).slice(0, n - 1)}.`;
+      push(text, [{ t: 'text', s: text }], null);
+    };
+    let n = 0;
+    // The first edge of a 12,000-character cut falls just after a link, the second just before one.
+    while (at < READ_MAX_CHARS - 200) linkRow(n++);
+    filler(READ_MAX_CHARS - at - 1 - `[Doc ${String(n)}](${dest(n)})`.length);
+    linkRow(n++);
+    while (at < 2 * READ_MAX_CHARS - 200) linkRow(n++);
+    filler(2 * READ_MAX_CHARS - at - 1);
+    while (at < 5 * READ_MAX_CHARS) linkRow(n++);
+    const steps: ReadStep[] = [{ t: 'open', tag: 'div' }];
+    rows.forEach((row, i) => steps.push(...(i === 0 ? [] : br), ...row.steps));
+    steps.push({ t: 'close', tag: 'div' });
+    const read: AgentTabRead = { steps, cut: false };
+    const whole = rows.map((row) => row.text).join('\n');
+    expect(readPart(read, 0, 'zzz').part).toMatchObject({ kind: 'find', paragraphs: 0 });
+    expect(whole.slice(READ_MAX_CHARS - 1, READ_MAX_CHARS + 1)).toBe(')\n');
+    expect(whole.slice(2 * READ_MAX_CHARS - 1, 2 * READ_MAX_CHARS + 1)).toBe('\n[');
+    const learn = (text: string): string[] => {
+      const ledger = new AddressLedger();
+      for (const add of ledgerAdds(text)) if ('text' in add) ledger.addBrowserText(add.text, add.headCut);
+      return ledger.members();
+    };
+    const learned = new Set<string>();
+    const edges: number[] = [];
+    for (let offset = 0; ;) {
+      const { part, body } = readPart(read, offset, null);
+      if (part.kind !== 'chars') throw new Error('chars');
+      expect(body).toBe(whole.slice(part.start, part.end));
+      for (const address of learn(readText(facts(), read, offset, null))) learned.add(address);
+      if (part.end >= part.total) break;
+      edges.push(part.end);
+      offset = part.end;
+    }
+    expect(edges.length).toBeGreaterThan(3);
+    const shown: string[] = [];
+    let from = 0;
+    for (const row of rows) {
+      const cut = edges.some((edge) => edge > from && edge < from + row.text.length);
+      if (row.dest !== null && !cut) shown.push(row.dest);
+      from += row.text.length + 1;
+    }
+    expect([...learned].sort()).toEqual(shown.sort());
+    // An offset the model picks inside a word learns nothing partial.
+    const inside = whole.indexOf(dest(5)) + 'https://docs.example/p'.length;
+    expect(learn(readText(facts(), read, inside, null)).every((address) => shown.includes(address))).toBe(true);
+    expect(learn(readText(facts(), read, inside, null))).not.toContain(dest(5));
+    // Past its first character a part holds no address end only when one word passes the cap: it is cut inside that
+    // word and learns nothing.
+    const long = textRead(`Intro ${'x'.repeat(11_980)}https://example.com.au/deal more`);
+    expect(readPart(long, 0, null).part).toMatchObject({ start: 0, end: 5 });
+    const word = readPart(long, 5, null);
+    expect(word.part).toMatchObject({ start: 5, end: 5 + READ_MAX_CHARS });
+    expect(word.body.endsWith('xhttps://example.com')).toBe(true);
+    for (const offset of [0, 5, 5 + READ_MAX_CHARS]) expect(learn(readText(facts(), long, offset, null))).toEqual([]);
   });
 
   describe('R23 R-1: find in a paragraph past the read cap shows the lines with the words, not its first part', () => {

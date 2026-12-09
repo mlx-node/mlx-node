@@ -17,7 +17,7 @@ import { ledgerFileText, normalizeAddress } from '../web/ledger-file.js';
 
 const TRAILING_PUNCTUATION = '.,;:!?)]';
 
-function isAddressEnd(ch: string): boolean {
+export function isAddressEnd(ch: string): boolean {
   const c = ch.charCodeAt(0);
   if (ch === '<' || ch === '>' || ch === '"' || ch === '`') return true;
   return (
