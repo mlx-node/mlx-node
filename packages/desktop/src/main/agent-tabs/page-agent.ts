@@ -99,7 +99,7 @@ export type PointResult =
 
 export type TypeResult =
   | { ok: true; picked: string | null; target: Target }
-  | { ok: false; error: 'gone' | 'renamed' }
+  | { ok: false; error: 'gone' | 'renamed' | 'behind' }
   | {
       ok: false;
       error: 'not-editable' | 'disabled' | 'hidden' | 'no-option' | 'several' | 'not-taken' | 'opaque';
@@ -151,6 +151,7 @@ export interface PageAgent {
   /**
    * `next`: as for {@link point}, since a refusal can name what covers the field with a new ref. `seen`: the role and
    * name the model was shown for the ref; `renamed`, with nothing focused or written, when the field has others now.
+   * `behind`, with nothing written, when the field is outside the dialog the list keeps to.
    */
   type(ref: number, text: string, next: number, seen: { role: string; name: string }): TypeResult;
   /**
@@ -1596,12 +1597,28 @@ export function pageAgent(
     return point !== null && point.error === 'covered' ? point : refusal('hidden', target);
   }
 
+  /**
+   * The element is outside the dialog the list keeps to ({@link findModal}): an aria-modal one makes nothing inert, and
+   * the user meets the dialog first.
+   */
+  function behindModal(el: Element): boolean {
+    const modal = findModal();
+    if (modal === null) return false;
+    let node: Element | null = el;
+    for (let depth = 0; node !== null && depth < 8; depth += 1) {
+      if (node.ownerDocument === document) return !within(modal, node);
+      node = node.ownerDocument.defaultView?.frameElement ?? null;
+    }
+    return true;
+  }
+
   /** Why the field cannot take text once its focus ran, or null: the focus must be on it. */
   function focused(el: Element, ref: number, target: Target): TypeResult | null {
     const why = unusable(el);
     if (why !== null) return refusal(why, target);
     const over = underModal(el, target);
     if (over !== null) return over;
+    if (behindModal(el)) return { ok: false, error: 'behind' };
     // Chromium leaves the focus where it was for an inert field, and the page's focus handlers can move it on.
     return focusOn(deepActive(el.ownerDocument), ref) ? null : refusal('hidden', target);
   }
@@ -1641,6 +1658,7 @@ export function pageAgent(
     if (why !== null) return refusal(why, target);
     const over = underModal(el, target);
     if (over !== null) return over;
+    if (behindModal(el)) return { ok: false, error: 'behind' };
     const tag = el.localName;
     const view = el.ownerDocument.defaultView ?? win;
     if (tag === 'select') {

@@ -5874,6 +5874,69 @@ describe('R12 P-2: a type revalidates its field right before it writes', () => {
   });
 });
 
+describe('M-1: a pick or a type keeps to the aria-modal dialog the list keeps to', () => {
+  const DIALOG =
+    '<div role="dialog" aria-modal="true" aria-label="Confirm address"><button>OK</button><select id="in" aria-label="Country"><option>NZ</option><option>AU</option></select></div>';
+
+  /** A checkout whose shipping list and name field the model was shown, then an aria-modal dialog with no `inert` opened. */
+  async function checkout() {
+    const page = livePage(
+      '<select id="s" aria-label="Shipping"><option>Standard</option><option>Express</option></select><input id="f" aria-label="Name">',
+    );
+    const control = fakeControl();
+    const listed = await page.driver.run(snapshot, control);
+    const item = (name: string) => {
+      const found = listed.walk?.items.find((i) => i.t === 'c' && i.name === name);
+      if (found === undefined || found.t !== 'c') throw new Error(`${name} is not listed`);
+      return found;
+    };
+    const events: string[] = [];
+    for (const type of ['focus', 'input', 'change']) {
+      page.q('#s').addEventListener(type, () => events.push(`s:${type}`));
+      page.q('#f').addEventListener(type, () => events.push(`f:${type}`));
+    }
+    page.q('body').insertAdjacentHTML('beforeend', DIALOG);
+    return { ...page, next: control.next, select: item('Shipping'), field: item('Name'), events };
+  }
+
+  const typeOp = (item: { ref: number; role: string; name: string }, text: string): AgentTabOp => ({
+    kind: 'type',
+    ref: item.ref,
+    text,
+    press: null,
+    origin: 'https://example.com',
+    tab: 1,
+    seen: seenOf(item),
+  });
+
+  it('M-1: a pick of a select behind an aria-modal dialog that opened after the list sends no input or change, and answers page-changed with the dialog listed', async () => {
+    const page = await checkout();
+    const reply = await page.driver.run(typeOp(page.select, 'Express'), fakeControl({ next: page.next }));
+    expect(reply).toMatchObject({ ok: false, code: 'page-changed', reason: null, walk: { modal: 'Confirm address' } });
+    expect(reply.walk?.items).toContainEqual(expect.objectContaining({ role: 'button', name: 'OK' }));
+    expect(readAgentTabReply(reply)).toEqual(reply);
+    expect([(page.q('#s') as HTMLSelectElement).value, page.events]).toEqual(['Standard', []]);
+  });
+
+  it('M-1: a type into a field behind an aria-modal dialog that opened after the list gets no focus and no text, and answers page-changed with the dialog listed', async () => {
+    const page = await checkout();
+    const reply = await page.driver.run(typeOp(page.field, 'Ada'), fakeControl({ next: page.next }));
+    expect(reply).toMatchObject({ ok: false, code: 'page-changed', reason: null, walk: { modal: 'Confirm address' } });
+    expect([(page.q('#f') as HTMLInputElement).value, page.events]).toEqual(['', []]);
+  });
+
+  it('M-1: a select inside the open aria-modal dialog still picks', async () => {
+    const page = await checkout();
+    const control = fakeControl({ next: page.next });
+    const listed = await page.driver.run(snapshot, control);
+    const country = listed.walk?.items.find((i) => i.t === 'c' && i.name === 'Country');
+    if (country === undefined || country.t !== 'c') throw new Error('Country is not listed');
+    const reply = await page.driver.run(typeOp(country, 'AU'), fakeControl({ next: control.next }));
+    expect(reply).toMatchObject({ ok: true, page: { picked: 'AU' } });
+    expect((page.q('#in') as HTMLSelectElement).value).toBe('AU');
+  });
+});
+
 describe('R14 P-1: a type into a modal dialog another one opened over is refused, naming what covers it', () => {
   it('R14 P-1: a field of the lower dialog gets no text, and the type answers not-clickable covered with a ref it can use', async () => {
     let hit: Element | null = null;

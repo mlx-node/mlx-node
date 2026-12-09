@@ -1621,6 +1621,38 @@ describe('page agent type', () => {
     expect(got).toEqual(cases.map(([name, , error]) => [name, error, ['focus'], true]));
   });
 
+  it('M-1: a field or select outside an aria-modal dialog with no inert, opened before the type or in its focus handler, gets no text and no event; one inside it does', () => {
+    const DIALOG =
+      '<div role="dialog" aria-modal="true" aria-label="Confirm"><button>OK</button><input id="in" aria-label="Code"></div>';
+    const open = (p: ReturnType<typeof typed>): void => p.q('body').insertAdjacentHTML('beforeend', DIALOG);
+    const fields = [
+      '<input id="f" aria-label="Name">',
+      '<select id="f" aria-label="Size"><option>M</option><option>S</option></select>',
+      '<div id="f" contenteditable="true" aria-label="Body">x</div>',
+    ];
+    const before = fields.map((html) => {
+      const p = typed(html);
+      open(p);
+      const reply = p.agent.type(p.ref, 'S', 0, p.item);
+      return [html, reply.ok ? 'ok' : reply.error, p.seen, p.unchanged()];
+    });
+    expect(before).toEqual(fields.map((html) => [html, 'behind', [], true]));
+
+    const during = [fields[0]!, fields[2]!];
+    const late = during.map((html) => {
+      const p = typed(html);
+      p.field.addEventListener('focus', () => open(p));
+      const reply = p.agent.type(p.ref, 'Ada', 0, p.item);
+      return [html, reply.ok ? 'ok' : reply.error, p.seen, p.unchanged()];
+    });
+    expect(late).toEqual(during.map((html) => [html, 'behind', ['focus'], true]));
+
+    const p = page(`<input aria-label="Name">${DIALOG}`);
+    const code = controls(p.agent.walk(1).walk).find((c) => c.name === 'Code')!;
+    expect(p.agent.type(code.ref, '42', 0, { role: code.role, name: code.name })).toMatchObject({ ok: true });
+    expect((p.q('#in') as HTMLInputElement).value).toBe('42');
+  });
+
   it('R13 P-2: a field CSS hid with visibility, before the type or in its focus handler, gets no text and no event', () => {
     const hide = (el: HTMLElement, how = 'hidden'): void => el.style.setProperty('visibility', how);
     const before: Array<[string, string, (p: ReturnType<typeof typed>) => void]> = [
