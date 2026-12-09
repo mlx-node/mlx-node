@@ -795,7 +795,10 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
     });
 
     created.on('closed', () => {
-      if (win === created) win = null;
+      if (win !== created) return;
+      win = null;
+      // Its document went with it: an agent tab open waiting for its `<webview>` ends now.
+      peek.reset();
     });
 
     created.webContents.setWindowOpenHandler(({ url }) => {

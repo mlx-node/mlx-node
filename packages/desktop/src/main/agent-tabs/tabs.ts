@@ -289,7 +289,7 @@ export interface AgentTabs {
   ): BoundTab | null;
   /**
    * The dashboard document `doc` is gone. An attach it claimed and never bound goes on with a fresh ticket, posted to
-   * the next document: the guest it asked for went with it.
+   * the next document: the guest it asked for went with it. With the window gone, the attach waiting ends now.
    */
   documentGone(doc: string): void;
   /** The work mode of the conversation that owns a partition, or null. */
@@ -668,6 +668,8 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       }
       // A close or Stop that came while the tab started is the answer, not the start it cut short.
       if (halted(tab, turn)) return fail('stopped');
+      const refused = windowRefusal();
+      if (refused !== null) return refused;
       return budgetFirst && Date.now() >= deadline ? fail('timeout') : fail('failed', 'the tab did not start');
     }
     attachDone();
@@ -950,9 +952,14 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     },
     documentGone(doc) {
       const pending = attachQueue.pending();
-      if (pending === null || pending.claim === null || pending.claim.doc !== doc) return;
-      const tab = tabs.get(pending.conv);
-      if (tab === undefined || tab.ticket !== pending.ticket) return;
+      const tab = pending === null ? undefined : tabs.get(pending.conv);
+      if (pending === null || tab === undefined || tab.ticket !== pending.ticket) return;
+      // No next document takes the open while the window is gone or shows a paired computer.
+      if (host.window() !== 'ok') {
+        tab.attached?.(false);
+        return;
+      }
+      if (pending.claim === null || pending.claim.doc !== doc) return;
       attachQueue.cancel(pending.ticket);
       const ticket = host.ticket();
       attachQueue.begin({ ticket, partition: pending.partition, conv: pending.conv });

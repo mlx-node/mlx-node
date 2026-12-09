@@ -4599,8 +4599,9 @@ describe('R8 P-4: an open posted to a dashboard document a reload replaced goes 
     let doc: string | null = null;
     let tickets = 0;
     let link: PeekLink | null = null;
+    let where: 'ok' | 'none' | 'external' = 'ok';
     const tabs = createAgentTabs({
-      window: () => 'ok',
+      window: () => where,
       send: (message) => link!.send(message),
       emit: () => undefined,
       ticket: () => (tickets++).toString(16).padStart(32, '0'),
@@ -4667,7 +4668,10 @@ describe('R8 P-4: an open posted to a dashboard document a reload replaced goes 
     const at = (load: string): void => {
       doc = load;
     };
-    return { tabs, link: link!, at, open, opensIn, take, bind, consume, reload, first, heard };
+    const windowIs = (now: 'ok' | 'none' | 'external'): void => {
+      where = now;
+    };
+    return { tabs, link: link!, at, windowIs, open, opensIn, take, bind, consume, reload, first, heard };
   }
 
   it('R8 P-4: the new document gets the open its document before never took, and the tab opens at once', async () => {
@@ -4763,6 +4767,27 @@ describe('R8 P-4: an open posted to a dashboard document a reload replaced goes 
       consume(LOAD_B);
       await vi.advanceTimersByTimeAsync(100);
       expect(await one).toMatchObject({ ok: true });
+    }
+  });
+
+  it('R14 M3: an open waiting for its guest answers no-window at once when the window is destroyed, taken or not, and frees the slot', async () => {
+    for (const taken of [false, true]) {
+      const { open, take, first, link, windowIs } = reloading();
+      first(LOAD_A);
+      const settled: Array<AgentTabReply | null> = [null, null];
+      void open('c1').then((reply) => (settled[0] = reply));
+      await vi.advanceTimersByTimeAsync(0);
+      if (taken) expect(take(LOAD_A)).not.toBeNull();
+      void open('c2').then((reply) => (settled[1] = reply));
+      await vi.advanceTimersByTimeAsync(0);
+      // The window code on `closed`: the dashboard document went with its window.
+      windowIs('none');
+      link.reset();
+      await vi.advanceTimersByTimeAsync(100);
+      expect([taken, settled.map((reply) => reply?.ok === false && reply.code)]).toEqual([
+        taken,
+        ['no-window', 'no-window'],
+      ]);
     }
   });
 
