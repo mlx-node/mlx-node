@@ -3538,7 +3538,8 @@ describe('a debugger that comes back', () => {
    * {@link debuggerCdp}: the test detaches it, and a recovery waits for the test's `started()`. A scroll into view
    * moves the button to 300 px and is recorded in `revealed`.
    */
-  async function offscreenButton() {
+  /** A button `Far` out of view, which its reveal scrolls in, renaming it to `rename` when given. */
+  async function offscreenButton(rename?: string) {
     const win = new Window({ url: 'https://example.com/' });
     win.document.body.innerHTML = '<button>Far</button>';
     const button = win.document.querySelector('button') as unknown as Element;
@@ -3553,6 +3554,7 @@ describe('a debugger that comes back', () => {
       reveal: (el) => {
         revealed.push(el);
         top = 300;
+        if (rename !== undefined) button.textContent = rename;
       },
       scrolls: () => false,
     };
@@ -3642,6 +3644,19 @@ describe('a debugger that comes back', () => {
     expect(d.revealed).toHaveLength(1);
     const press = d.sent.find((s) => s.params.type === 'mousePressed');
     expect(press?.params).toMatchObject({ x: 60, y: 310 });
+  });
+
+  it('V-1: a target its reveal scroll renamed answers page-changed with a fresh list naming it, and gets no mouse event', async () => {
+    const d = await offscreenButton('Delete');
+    const reply = await d.driver.run(
+      clickFar,
+      fakeControl({ next: d.next, deadline: Date.now() + limits.OP_BUDGET_MS.act }),
+    );
+    expect(reply).toMatchObject({ ok: false, code: 'page-changed', reason: null });
+    const listed = reply.walk?.items.flatMap((i) => (i.t === 'c' ? [`${i.role}:${i.name}`] : []));
+    expect(listed).toEqual(['button:Delete']);
+    expect(d.revealed).toHaveLength(1);
+    expect(d.sent.filter((s) => s.method === 'Input.dispatchMouseEvent')).toEqual([]);
   });
 
   it('types into no other document when the checked one went away', async () => {
