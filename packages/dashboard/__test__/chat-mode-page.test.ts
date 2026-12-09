@@ -17,6 +17,7 @@ import type { ApiCall } from '../src/runtime.js';
 import { CHAT, fill } from '../ui/src/lib/chat-strings.js';
 import type {
   AutoAsk,
+  BrowserInteraction,
   ChatHostState,
   ConversationInfo,
   ConversationRow,
@@ -887,6 +888,27 @@ describe('the chip', () => {
     text = shown(view);
     expect(text).toContain(fill(P.bypass.cardsOpen, { n: 2 }));
     expect(text).not.toContain('key, as in');
+  });
+
+  it('R30 Y-1: the Bypass confirm counts an open browser act card, not an open or type card', async () => {
+    const browser = (id: string, ask: BrowserInteraction['ask']): BrowserInteraction => ({
+      id,
+      kind: 'browser',
+      toolCallId: `call-${id}`,
+      openedAt: NOW,
+      ask,
+      origin: 'https://github.com',
+      action: ask === 'open' ? 'Open https://github.com/a' : 'Click "Sign in"',
+      exact: ask === 'act' ? null : 'x',
+    });
+    await openIn('pm-b-browser', 'ask', {
+      conversations: {
+        'pm-b-browser': sync('pm-b-browser', {
+          interactions: [permission(), browser('b1', 'act'), browser('b2', 'open'), browser('b3', 'type')],
+        }),
+      },
+    });
+    expect(shown(await openConfirm('bypass'))).toContain(fill(P.bypass.cardsOpen, { n: 2 }));
   });
 
   it('the action counts only a trusted press made after the arm time, and posts once', async () => {
