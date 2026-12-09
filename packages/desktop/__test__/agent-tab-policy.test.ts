@@ -5817,3 +5817,50 @@ describe('R16 P-1: a release goes only where a hit test right before it finds th
     expect(sent.some((s) => isRelease(s.method, s.params))).toBe(true);
   });
 });
+
+describe('R16 P-2: a click presses only the control it measured, by role and name', () => {
+  const at = { ok: true, x: 60, y: 20, next: 9 };
+  const preview = { ...at, target: { role: 'button', name: 'Preview' } };
+  const publish = { ...at, target: { role: 'button', name: 'Publish' } };
+  const isPress = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed';
+
+  it('R16 P-2: a button renamed from Preview to Publish during the highlight gets no press, and a fresh list asks for a new click', async () => {
+    const { cdp, sent } = heldCdp({ point: preview, hits: publish });
+    const acted = vi.fn();
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const reply = await driver.run(CLICK, fakeControl({ next: 9, acted }));
+    expect(reply).toMatchObject({ ok: false, code: 'page-changed', reason: null, walk: { doc: 'doc-1' } });
+    expect(sent.some((s) => isPress(s.method, s.params))).toBe(false);
+    expect(acted).not.toHaveBeenCalled();
+  });
+
+  it('R16 P-2: a control whose role changed during the highlight gets no press', async () => {
+    const { cdp, sent } = heldCdp({ point: preview, hits: { ...at, target: { role: 'link', name: 'Preview' } } });
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    expect(await driver.run(CLICK, fakeControl({ next: 9 }))).toMatchObject({ ok: false, code: 'page-changed' });
+    expect(sent.some((s) => isPress(s.method, s.params))).toBe(false);
+  });
+
+  it('R16 P-2: the agent bar does not say Clicked for a renamed button it did not press', async () => {
+    const tab = await slowTab({ point: preview, hits: publish });
+    tab.start(CLICK);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(tab.reply()).toMatchObject({ ok: false, code: 'page-changed' });
+    expect(tab.h.sent.filter((m) => m.type === 'state').at(-1)).toMatchObject({
+      busy: false,
+      action: { verb: 'click', target: 'Preview' },
+      outcome: 'refused',
+    });
+  });
+
+  it('R16 P-2: a control with the role and name measured is pressed and named in the reply', async () => {
+    const { cdp, sent } = heldCdp({ point: preview, hits: preview });
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    expect(await driver.run(CLICK, fakeControl({ next: 9 }))).toMatchObject({
+      ok: true,
+      page: { target: { ref: 3, role: 'button', name: 'Preview' } },
+    });
+    expect(sent.some((s) => isPress(s.method, s.params))).toBe(true);
+  });
+});

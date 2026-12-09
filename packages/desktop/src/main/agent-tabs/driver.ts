@@ -1291,6 +1291,11 @@ export function createDriver(deps: DriverDeps): Driver {
       }
       // The frame the target was found in committed another document since: the press would go there.
       if (frame.moved) return refuse('page-changed');
+      // The page may give the control another action under the same node since it was measured: the bar and the reply
+      // name the measured one.
+      if (last.target.role !== aimed.target.role || last.target.name !== aimed.target.name) {
+        return refuse('page-changed');
+      }
       const mouse = { x: last.x, y: last.y, button: 'left', clickCount: 1 };
       acted(control);
       const acked = await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...mouse }).then(
