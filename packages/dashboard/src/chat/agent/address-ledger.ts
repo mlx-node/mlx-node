@@ -26,6 +26,30 @@ export function isAddressEnd(ch: string): boolean {
 }
 
 /**
+ * Prose punctuation no address holds raw: dashes, curly quotes and the ellipsis, CJK punctuation and brackets, and
+ * full-width punctuation. Not ideographs, kana, Hangul or full-width letters and digits:
+ * `https://zh.wikipedia.org/wiki/中文` is one address.
+ */
+function isProsePunctuation(c: number): boolean {
+  return (
+    (c >= 0x2010 && c <= 0x2027) ||
+    (c >= 0x3000 && c <= 0x3003) ||
+    (c >= 0x3008 && c <= 0x3011) ||
+    (c >= 0x3014 && c <= 0x301f) ||
+    (c >= 0xff00 && c <= 0xff0f) ||
+    (c >= 0xff1a && c <= 0xff20) ||
+    (c >= 0xff3b && c <= 0xff40) ||
+    (c >= 0xff5b && c <= 0xff65) ||
+    (c >= 0xffe0 && c <= 0xffef)
+  );
+}
+
+/** An address end in a user message: {@link isAddressEnd}, or prose punctuation (`打开“https://example.com/docs”`). */
+function isUserAddressEnd(ch: string): boolean {
+  return isAddressEnd(ch) || isProsePunctuation(ch.charCodeAt(0));
+}
+
+/**
  * Without trailing `.,;:!?)]`, except a `)` or `]` that closes a `(` or `[` inside the address. The brackets are
  * counted once: an address can end in thousands of `)`.
  */
@@ -58,11 +82,11 @@ function trimUnbalanced(raw: string): string {
 }
 
 /**
- * Every `http://` or `https://` address in a text, read to the next white space, `<`, `>`, `"` or back-tick; each one
- * also without trailing `.,;:!?)]`, and without those but a `)` or `]` that closes a bracket inside it (a Markdown link
- * to `.../Mercury_(planet)`).
+ * Every `http://` or `https://` address in a text, read to the next `isEnd` (white space, `<`, `>`, `"` or back-tick
+ * by default); each one also without trailing `.,;:!?)]`, and without those but a `)` or `]` that closes a bracket
+ * inside it (a Markdown link to `.../Mercury_(planet)`).
  */
-export function scanAddresses(text: string): string[] {
+export function scanAddresses(text: string, isEnd: (ch: string) => boolean = isAddressEnd): string[] {
   const found: string[] = [];
   let i = 0;
   while (i < text.length) {
@@ -71,7 +95,7 @@ export function scanAddresses(text: string): string[] {
     const start = http === -1 ? https : https === -1 ? http : Math.min(http, https);
     if (start === -1) break;
     let end = start;
-    while (end < text.length && !isAddressEnd(text[end]!)) end++;
+    while (end < text.length && !isEnd(text[end]!)) end++;
     const raw = text.slice(start, end);
     found.push(raw);
     let trimmed = raw;
@@ -355,7 +379,7 @@ export class AddressLedger {
 
   /** The addresses of one user message, and the sites it names. */
   addUserText(text: string): void {
-    for (const address of scanAddresses(text)) {
+    for (const address of scanAddresses(text, isUserAddressEnd)) {
       this.add(address);
       const normal = normalizeAddress(address);
       if (normal !== null) this.addUserHost(new URL(normal).hostname);

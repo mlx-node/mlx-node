@@ -359,6 +359,44 @@ describe('browser_open and the ledger', () => {
     }
   });
 
+  const QUOTED_ADDRESS_TEXTS: readonly [string, string, string][] = [
+    ['打开“https://example.com/docs”', 'https://example.com/docs', 'https://example.com/docs”'],
+    ['「https://a.example/x」', 'https://a.example/x', 'https://a.example/x」'],
+    ['https://a.example/x。', 'https://a.example/x', 'https://a.example/x。'],
+    ['https://a.example/x，', 'https://a.example/x', 'https://a.example/x，'],
+    ['see https://a.example/x—or not', 'https://a.example/x', 'https://a.example/x—or'],
+    [
+      '看 https://zh.wikipedia.org/wiki/中文。',
+      'https://zh.wikipedia.org/wiki/中文',
+      'https://zh.wikipedia.org/wiki/中文。',
+    ],
+  ];
+
+  it('R29 Q-1: a typed address ends at a closing curly quote or CJK punctuation, live and on replay', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mlx-ledger-'));
+    const path = join(dir, 'l.json');
+    for (const [text, url, suffixed] of QUOTED_ADDRESS_TEXTS) {
+      const live = new AddressLedger();
+      live.addUserText(text);
+      writeLedgerFile(path, live.members());
+      const replay = new AddressLedger();
+      replay.addUserText(text);
+      expect(replay.members(), text).toEqual(live.members());
+      for (const ledger of [live, replay]) {
+        expect(ledger.allowsBrowserOpen(url), text).toBe(true);
+        expect(ledger.has(url), text).toBe(true);
+        expect(ledger.allowsBrowserOpen(suffixed), text).toBe(false);
+        expect(ledger.has(suffixed), text).toBe(false);
+      }
+      expect(readLedgerFile(path)?.has(normalizeAddress(url)!), text).toBe(true);
+    }
+    const iri = new AddressLedger();
+    iri.addUserText('https://zh.wikipedia.org/wiki/中文');
+    expect(iri.members()).toEqual(['https://zh.wikipedia.org/wiki/%E4%B8%AD%E6%96%87']);
+    expect(iri.allowsBrowserOpen('https://zh.wikipedia.org/wiki/中文')).toBe(true);
+    expect(iri.allowsBrowserOpen('https://zh.wikipedia.org/wiki/')).toBe(false);
+  });
+
   it('a page address joins the members; bare names leave the members and the ledger file as they were', () => {
     const dir = mkdtempSync(join(tmpdir(), 'mlx-ledger-'));
     const path = join(dir, 'l.json');
