@@ -1543,7 +1543,7 @@ describe('a click checks again right before the press', () => {
   it('R9 M4: answers that the key was sent when its key down fails with no ack', async () => {
     const { cdp } = failingCdp('Input.dispatchKeyEvent', 'keyDown');
     const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
-    const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+    const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com', tab: 1 };
     expect(await driver.run(press, fakeControl({ focus: async () => 'f-1' }))).toMatchObject({
       ok: false,
       code: 'timeout',
@@ -2049,7 +2049,7 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
 });
 
 describe('a key checks again right before it goes', () => {
-  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com', tab: 1 };
   const typeEnter: AgentTabOp = {
     kind: 'type',
     ref: 3,
@@ -2166,7 +2166,7 @@ describe('P-4: an Enter the page agent cannot send as the browser would is not r
   it('P-4: answers not-clickable with a fresh list, and no reason, to a press of Enter the page agent refused', async () => {
     const { cdp } = heldCdp({ pageKey: refused });
     const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
-    const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+    const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com', tab: 1 };
     const reply = await driver.run(press, fakeControl({ next: 9 }));
     expect(reply).toMatchObject({ ok: false, code: 'not-clickable', reason: null, walk: { ...WALK, doc: 'doc-1' } });
   });
@@ -2203,7 +2203,7 @@ describe('P-4: an Enter the page agent cannot send as the browser would is not r
 });
 
 describe('a real key goes only to a document of the page itself', () => {
-  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com', tab: 1 };
   const typeEnter: AgentTabOp = {
     kind: 'type',
     ref: 3,
@@ -2480,7 +2480,7 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
     return { driver, sent, hold, keys, focusField, q, blur: () => (owns = false) };
   }
 
-  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com', tab: 1 };
   const described = (method: string): boolean => method === 'DOM.describeNode';
 
   it('R8 P-1: presses no Enter when the page lost the focus while the focused node was described', async () => {
@@ -2900,7 +2900,7 @@ describe('C-3: a page the user reloads after a crash', () => {
 });
 
 describe('a debugger that comes back', () => {
-  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com', tab: 1 };
 
   it('never sends an input that waited for the debugger to come back', async () => {
     const held = heldCdp();
@@ -3805,15 +3805,15 @@ describe('agent tabs', () => {
       return okReply();
     });
     await h.call('t-a', open, 'a');
-    await h.call('t-b', open, 'b');
-    const enter: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+    const onB = (await h.answer('t-b', open, 'b')).tab!;
+    const enter: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com', tab: 1 };
     const asks = (): Array<Extract<AgentTabMessage, { type: 'focus' }>> =>
       h.sent.filter((m): m is Extract<AgentTabMessage, { type: 'focus' }> => m.type === 'focus');
     const first = h.call('t-a', enter, 'a');
     await vi.waitFor(() => expect(asks()).toHaveLength(1));
     h.tabs.focusAnswer(asks()[0]!.ticket, asks()[0]!.id, true);
     await vi.waitFor(() => expect(holding.size).toBe(1));
-    const second = h.call('t-b', enter, 'b');
+    const second = h.call('t-b', { ...enter, tab: onB }, 'b');
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(asks()).toHaveLength(1);
     holding.get(asks()[0]!.id)!();
@@ -3843,15 +3843,15 @@ describe('agent tabs', () => {
       return okReply();
     });
     await h.call('t-a', open, 'a');
-    await h.call('t-b', open, 'b');
-    const enter: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+    const onB = (await h.answer('t-b', open, 'b')).tab!;
+    const enter: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com', tab: 1 };
     const asks = (): Array<Extract<AgentTabMessage, { type: 'focus' }>> =>
       h.sent.filter((m): m is Extract<AgentTabMessage, { type: 'focus' }> => m.type === 'focus');
     const first = h.call('t-a', enter, 'a');
     await vi.waitFor(() => expect(asks()).toHaveLength(1));
     h.tabs.focusAnswer(asks()[0]!.ticket, asks()[0]!.id, true);
     await vi.waitFor(() => expect(holding.size).toBe(1));
-    const second = h.call('t-b', enter, 'b');
+    const second = h.call('t-b', { ...enter, tab: onB }, 'b');
     await new Promise((resolve) => setTimeout(resolve, 20));
     h.tabs.userAction(h.ticketOf('b')!, 'stop');
     holding.get(asks()[0]!.id)!();
@@ -3880,7 +3880,7 @@ describe('agent tabs', () => {
     await vi.advanceTimersByTimeAsync(0);
     await opening;
     const ticket = h.ticketOf()!;
-    const enter: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+    const enter: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com', tab: 1 };
     const asks = (): Array<Extract<AgentTabMessage, { type: 'focus' }>> =>
       h.sent.filter((m): m is Extract<AgentTabMessage, { type: 'focus' }> => m.type === 'focus');
     const doneFor = (id: string): AgentTabMessage[] => h.sent.filter((m) => m.type === 'key-done' && m.id === id);
@@ -4633,7 +4633,7 @@ describe('R10 P-3: a read that outlived its wait stops no script of the page', (
 
 describe("S2-1: the driver's own timeout says the step may have gone through once its input went", () => {
   const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com', tab: 1 };
-  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com', tab: 1 };
 
   it('S2-1: answers a click whose press lost its ack timeout, with the reason that the step was sent', async () => {
     vi.useFakeTimers();
@@ -4676,7 +4676,7 @@ describe("S2-1: the driver's own timeout says the step may have gone through onc
 
 describe('R10 Q-1: a crash once the input went answers that the step was sent', () => {
   const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com', tab: 1 };
-  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com', tab: 1 };
   const isWalk = (method: string, params: Record<string, unknown>): boolean =>
     method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.walk(');
   const SENT_CRASH = { ok: false, code: 'timeout', reason: SENT_CRASH_REASON, page: null, walk: null };
@@ -5413,6 +5413,26 @@ describe('R9 C-1: a ref is good only on the tab whose list it came from', () => 
     expect(ops).toEqual(['snapshot', 'click']);
   });
 
+  it('R18 H-1 dispatch: a press granted on a closed tab sends no key to the same-origin tab that replaced it; one granted on the new tab goes', async () => {
+    const ops: string[] = [];
+    const h = harness(async (op, control) => {
+      ops.push(op.kind);
+      return control.gate() === null ? okReply() : failed(control.gate()!);
+    });
+    const first = await h.answer('run:r1', open);
+    h.tabs.userAction(h.ticketOf()!, 'close');
+    h.bound.at(-1)!.gone();
+    expect(await h.call('run:r1', { kind: 'end' })).toMatchObject({ ok: true });
+    const reopened = await h.answer('run:r2', open);
+    expect(reopened.tab).not.toBe(first.tab);
+    ops.length = 0;
+    const press = { kind: 'press', key: 'Enter', origin: at } as const;
+    expect(await h.answer('t-parent', { ...press, tab: first.tab! })).toEqual(replaced);
+    expect(ops).toEqual([]);
+    expect(await h.call('t-parent', { ...press, tab: reopened.tab! })).toMatchObject({ ok: true });
+    expect(ops).toEqual(['press']);
+  });
+
   it('R9 C-1: each tab gets a number never used before, in a kept record too, and each answer that ran names it', async () => {
     const h = harness();
     expect(await h.answer('t1', open)).toMatchObject({ reply: { ok: true }, tab: 1 });
@@ -5881,7 +5901,7 @@ describe('R14 P-2: a click in a frame is done only once its press and release we
 });
 
 describe('R14 M1: a real key into a same-origin frame is done only on acks from that frame document', () => {
-  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com', tab: 1 };
   const typeEnter: AgentTabOp = {
     kind: 'type',
     ref: 3,
@@ -5943,7 +5963,7 @@ describe('R14 M1: a real key into a same-origin frame is done only on acks from 
 });
 
 describe('R13 M1: a real key is done only once each of its events was acknowledged on its page', () => {
-  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com', tab: 1 };
   const typeEnter: AgentTabOp = {
     kind: 'type',
     ref: 3,
@@ -6499,8 +6519,8 @@ describe('R17 P-3: a Tab as page events moves the focus only where MAIN sees the
     return { win, driver, q, inner, keys, seen };
   }
 
-  const tab: AgentTabOp = { kind: 'press', key: 'Tab', origin: 'https://example.com' };
-  const enter: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+  const tab: AgentTabOp = { kind: 'press', key: 'Tab', origin: 'https://example.com', tab: 1 };
+  const enter: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com', tab: 1 };
   const PAY =
     '<form id="f"><input id="email" aria-label="Email"><x-card id="card" tabindex="0"></x-card><button id="pay">Pay</button></form>';
 
@@ -6523,7 +6543,7 @@ describe('R17 P-3: a Tab as page events moves the focus only where MAIN sees the
       page.inner('#card', '#number').focus();
       expect(page.win.document.activeElement).toBe(page.q('#card'));
       // Peek declines the focus: the key goes as page events.
-      const op: AgentTabOp = { kind: 'press', key, origin: 'https://example.com' };
+      const op: AgentTabOp = { kind: 'press', key, origin: 'https://example.com', tab: 1 };
       expect([key, await page.driver.run(op, fakeControl())]).toMatchObject([
         key,
         { ok: false, code: 'not-clickable' },
@@ -6562,7 +6582,7 @@ describe('R17 P-3: a Tab as page events moves the focus only where MAIN sees the
   it('R17 M3: hidden stops: Shift+Tab from the submit button over a closed-shadow host is refused', async () => {
     const page = shadowForm(BETWEEN, { '#card': '<input id="number"><input id="cvc">' });
     page.q('#pay').focus();
-    const back: AgentTabOp = { kind: 'press', key: 'Shift+Tab', origin: 'https://example.com' };
+    const back: AgentTabOp = { kind: 'press', key: 'Shift+Tab', origin: 'https://example.com', tab: 1 };
     expect(await page.driver.run(back, fakeControl())).toMatchObject({ ok: false, code: 'not-clickable' });
     expect(page.win.document.activeElement).toBe(page.q('#pay'));
   });

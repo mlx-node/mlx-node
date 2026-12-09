@@ -1057,7 +1057,7 @@ describe('browser service: one result', () => {
     await service.close();
   });
 
-  it('sends refs as numbers, the grant origin with every act, and the tab of the ref with a click or type', async () => {
+  it('sends refs as numbers, the grant origin with every act, and the tab of the ref with a click or type, and the tab of the grant with a press', async () => {
     const control = new FakeControl();
     const service = new BrowserService({ dir: '/nowhere', control });
     const signal = new AbortController().signal;
@@ -1077,7 +1077,7 @@ describe('browser service: one result', () => {
         mode: 'chat',
         owner: 't1',
         gen: 0,
-        op: { kind: 'press', key: 'Shift+Tab', origin: 'https://a.example' },
+        op: { kind: 'press', key: 'Shift+Tab', origin: 'https://a.example', tab: 1 },
       },
       { conv: 'c1', mode: 'chat', owner: 't1', gen: 0, op: { kind: 'scroll', direction: 'up' } },
     ]);

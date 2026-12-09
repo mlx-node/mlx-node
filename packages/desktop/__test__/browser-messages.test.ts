@@ -57,7 +57,7 @@ const OPS: AgentTabOp[] = [
   { kind: 'click', ref: 12, origin: ORIGIN, tab: 1 },
   { kind: 'type', ref: 3, text: 'usb c cable', press: 'Enter', origin: ORIGIN, tab: 4 },
   { kind: 'type', ref: 3, text: '', press: null, origin: ORIGIN, tab: Number.MAX_SAFE_INTEGER },
-  { kind: 'press', key: 'Shift+Tab', origin: ORIGIN },
+  { kind: 'press', key: 'Shift+Tab', origin: ORIGIN, tab: 2 },
   { kind: 'release' },
   { kind: 'close' },
 ];
@@ -223,7 +223,7 @@ describe('the call MAIN reads', () => {
       ),
     ).not.toBeNull();
     for (const key of wire.BROWSER_KEYS)
-      expect(readAgentTabRequest(request({ kind: 'press', key, origin: ORIGIN }))).not.toBeNull();
+      expect(readAgentTabRequest(request({ kind: 'press', key, origin: ORIGIN, tab: 1 }))).not.toBeNull();
   });
 
   it('R9 C-1: takes a click or type only with the number of the tab its ref came from, a whole number from 1', () => {
@@ -246,10 +246,16 @@ describe('the call MAIN reads', () => {
       origin: ORIGIN,
       tab: 7,
     });
-    // A press names no ref, so no tab.
+  });
+
+  it('R18 H-1 dispatch: takes a press only with the number of the tab its grant named, a whole number from 1', () => {
+    for (const tab of [undefined, null, 0, -1, 1.5, '1', Number.MAX_SAFE_INTEGER + 1]) {
+      const press = { kind: 'press', key: 'Enter', origin: ORIGIN, ...(tab === undefined ? {} : { tab }) };
+      expect(readAgentTabRequest(request(press as AgentTabOp)), `press ${String(tab)}`).toBeNull();
+    }
     expect(
-      readAgentTabRequest(request({ kind: 'press', key: 'Enter', origin: ORIGIN, tab: 1 } as AgentTabOp)),
-    ).toBeNull();
+      readAgentTabRequest(request({ kind: 'press', key: 'Enter', origin: ORIGIN, tab: 7 } as AgentTabOp))?.op,
+    ).toEqual({ kind: 'press', key: 'Enter', origin: ORIGIN, tab: 7 });
   });
 
   it('takes every ref browser_click reads, e1 to e999999, as args.ts reads them', () => {

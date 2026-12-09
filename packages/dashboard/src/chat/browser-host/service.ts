@@ -4,8 +4,8 @@
  * MAIN owns the tab state (driving, user, stopped, idle); this service follows its events: a call MAIN answers
  * `user-control` (the user took the tab over) waits here until Hand back re-sends it, Stop or close ends it
  * (`stopped`), its owner ends, or 10 minutes pass (`taken-over`). Per conversation it keeps the last list (for the
- * next `changed:`), the names of its refs (for `did:` lines and cards), the tab they came from (for a click or type
- * grant) and the page address (for a card's origin).
+ * next `changed:`), the names of its refs (for `did:` lines and cards), the tab they came from (for a click, type or
+ * press grant) and the page address (for a card's origin).
  */
 
 import { readRef, type BrowserCall } from '../browser/args.js';
@@ -111,7 +111,9 @@ export interface BrowserSource {
   pageOrigin(conv: string): string | null;
   /** The role and name of a ref (`e12`) of the conversation's current page, or null. */
   describeRef(conv: string, ref: string): RefInfo | null;
-  /** The agent tab the conversation's refs came from, or null: a click or type grant names it, and MAIN checks it. */
+  /**
+   * The agent tab the conversation's refs came from, or null: a click, type or press grant names it, and MAIN checks it.
+   */
   refTab(conv: string): number | null;
   /** Redaction needles: the live keys. */
   secretNeedles(): string[];
@@ -187,8 +189,8 @@ function refNumber(ref: string): number {
 }
 
 /**
- * The op of a call; null for an act with no origin (no page was known when it was allowed), or a click or type with no
- * tab (no list of the page was known).
+ * The op of a call; null for an act with no origin (no page was known when it was allowed), or a click, type or press
+ * with no tab (no list of the page was known).
  */
 export function opOf(call: BrowserCall, origin: string | null, tab: number | null): AgentTabOp | null {
   switch (call.tool) {
@@ -211,7 +213,7 @@ export function opOf(call: BrowserCall, origin: string | null, tab: number | nul
         ? null
         : { kind: 'type', ref: refNumber(call.ref), text: call.text, press: call.press, origin, tab };
     case 'browser_press':
-      return origin === null ? null : { kind: 'press', key: call.key, origin };
+      return origin === null || tab === null ? null : { kind: 'press', key: call.key, origin, tab };
   }
 }
 

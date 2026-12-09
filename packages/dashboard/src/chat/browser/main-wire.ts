@@ -53,10 +53,13 @@ export type AgentTabOp =
   | { kind: 'screenshot' }
   | { kind: 'scroll'; direction: 'down' | 'up' }
   | { kind: 'back' }
-  /** `tab`: the agent tab the ref came from ({@link AgentTabAnswer.tab}); MAIN acts on no other. */
+  /**
+   * `tab`: the agent tab the ref came from ({@link AgentTabAnswer.tab}), for a press the one its grant named; MAIN acts
+   * on no other.
+   */
   | { kind: 'click'; ref: number; origin: string; tab: number }
   | { kind: 'type'; ref: number; text: string; press: 'Enter' | 'Tab' | null; origin: string; tab: number }
-  | { kind: 'press'; key: BrowserKey; origin: string }
+  | { kind: 'press'; key: BrowserKey; origin: string; tab: number }
   /**
    * The request's owner waits (a paused run, which may run again): drop it from the tab; with no owners left the tab
    * goes idle and the highlight goes off. A stop MAIN holds for it stays.

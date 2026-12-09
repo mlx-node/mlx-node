@@ -1472,6 +1472,21 @@ describe('R9 C-1: a ref is good only on the agent tab its list came from', () =>
     expect(s.control.calls).toEqual([]);
   });
 
+  it('R18 H-1 dispatch: sends no press whose grant names no tab; a press whose grant names one takes that tab to MAIN', async () => {
+    const s = await setup();
+    const press: BrowserCall = { tool: 'browser_press', key: 'Enter' };
+    const grant = { tool: press.tool, sig: callSignature(press), origin: 'https://example.com', owner: 't1' };
+    expect(s.service.grant(s.key, { ...grant, toolCallId: 'call_press_none', tab: null })).toBe(true);
+    const parsed = parseBrowserResultText((await s.ask(press, s.key, 'call_press_none')).text);
+    expect(parsed).toMatchObject({ kind: 'error', code: 'page-changed', reason: TAB_REPLACED_REASON, page: null });
+    expect(s.control.calls).toEqual([]);
+    expect(s.service.grant(s.key, { ...grant, toolCallId: 'call_press_tab', tab: 4 })).toBe(true);
+    expect(code(await s.ask(press, s.key, 'call_press_tab'))).toBe('page');
+    expect(s.control.ops().map((r) => r.op)).toEqual([
+      { kind: 'press', key: 'Enter', origin: 'https://example.com', tab: 4 },
+    ]);
+  });
+
   it('R9 C-1: keeps the tab its refs came from beside them; a list of another tab or the close starts them over', async () => {
     const s = await setup();
     s.control.answer = () => listing([item(1, 'Buy now')]);

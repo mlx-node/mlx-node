@@ -896,8 +896,9 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       const away = windowRefusal();
       if (away !== null) return away;
       if (tab.ticket === null && op.kind !== 'open') return fail('no-tab');
-      // A ref is good only on the tab whose list it came from: nothing goes to another tab.
-      if ((op.kind === 'click' || op.kind === 'type') && op.tab !== tab.bound?.tab) {
+      // A ref is good only on the tab whose list it came from, a press on the tab it was allowed on: nothing goes to
+      // another tab.
+      if ((op.kind === 'click' || op.kind === 'type' || op.kind === 'press') && op.tab !== tab.bound?.tab) {
         return fail('page-changed', TAB_REPLACED);
       }
       if (op.kind === 'open') {

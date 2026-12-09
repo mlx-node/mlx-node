@@ -130,9 +130,9 @@ function readOp(value: unknown): AgentTabOp | null {
       return { kind, ref: op.ref, text: op.text, press: op.press, origin: op.origin, tab: op.tab };
     }
     case 'press': {
-      const op = exact(value, ['kind', 'key', 'origin']);
-      if (op === null || !isKey(op.key) || !isText(op.origin, 1, URL_MAX_CHARS)) return null;
-      return { kind, key: op.key as Extract<AgentTabOp, { kind: 'press' }>['key'], origin: op.origin };
+      const op = exact(value, ['kind', 'key', 'origin', 'tab']);
+      if (op === null || !isKey(op.key) || !isText(op.origin, 1, URL_MAX_CHARS) || !isTab(op.tab)) return null;
+      return { kind, key: op.key as Extract<AgentTabOp, { kind: 'press' }>['key'], origin: op.origin, tab: op.tab };
     }
     default:
       return null;
