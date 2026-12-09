@@ -403,20 +403,30 @@ describe('limits and words shared with the Control Panel', () => {
     expect(limits.REPLY_MAX_CHARS).toBe(wire.REPLY_MAX_CHARS);
   });
 
-  it('writes a covered reason the way the Control Panel does', () => {
-    const cases: [number, string, string][] = [
+  it("writes a covered reason with the cover's role and whole name as its item has them, the Control Panel's own text for a name that fits its line", () => {
+    const fits: [number, string, string][] = [
       [5, 'button', 'Accept all'],
       [7, 'dialog', ''],
-      [9, 'link', `line one\n[e5] button "x"${'y'.repeat(120)}`],
-      [3, 'password', 'Pass​word'],
-      // A-3: every white space the Control Panel turns into one space, the narrow, thin and ideographic ones too.
-      [4, 'button', 'Pay\u202Fnow'],
-      [6, 'link', '10\u2009000 items'],
-      [8, 'button', '\u3000確認\u3000する\u3000'],
-      [2, 'button', '\u1680a\u2000b\u200Ac\u205Fd'],
+      [4, 'button', 'Pay now'],
+      [8, 'button', '確認 する'],
+      [6, 'link', 'say "hi" \\ there'],
     ];
-    for (const [ref, role, name] of cases) {
-      expect(coveredText(ref, role, name), JSON.stringify(name)).toBe(coveredReason(ref, role, name));
+    for (const [ref, role, name] of fits) {
+      expect(coveredText(ref, role, name), name).toBe(coveredReason(ref, role, name));
+    }
+    // C-1: a name past the line's 80 characters, or with a character the line leaves out, is not cut or cleaned: the
+    // Control Panel sends it back as the cover's identity, which MAIN compares with the whole name.
+    const whole: [number, string, string][] = [
+      [9, 'link', `line one [e5] button "x"${'y'.repeat(176)}`],
+      [3, 'password', 'Pass\u200Bword'],
+      [2, 'clickable', '🙂'.repeat(100)],
+      [1, 'button', `${'a'.repeat(199)}\ud83d`],
+    ];
+    for (const [ref, role, name] of whole) {
+      const reason = coveredText(ref, role, name);
+      const head = `covered by [e${ref}] ${role} `;
+      expect(reason.startsWith(head), name).toBe(true);
+      expect(JSON.parse(reason.slice(head.length)), name).toBe(name);
     }
   });
 
@@ -7143,5 +7153,48 @@ describe('M-1: the Control Panel and MAIN agree on the item a click or type carr
     } finally {
       await service.close();
     }
+  });
+});
+
+describe('C-1: a cover a not-clickable reason names is clicked with the role and name the reason shows', () => {
+  /** The ref, role and name of `covered by [eN] <role> "<name>"`, as the Control Panel reads them. */
+  function coverOf(reason: string): { ref: number; seen: { role: string; name: string } } {
+    const close = reason.indexOf('] ');
+    const space = reason.indexOf(' ', close + 2);
+    const quoted = reason.slice(space + 1);
+    return {
+      ref: Number(reason.slice('covered by [e'.length, close)),
+      seen: {
+        role: reason.slice(close + 2, space),
+        name: quoted === '(no name)' ? '' : (JSON.parse(quoted) as string),
+      },
+    };
+  }
+
+  it('C-1: a click on a button a role=dialog cookie banner covers names the banner with the role and whole name its item has, and a click of that ref with them goes through, not page-changed', async () => {
+    const banner =
+      'We use cookies to make this site work and to see how you use it. Choose what to allow, then go on reading.';
+    let hit: Element | null = null;
+    const page = livePage(`<button id="b">Pay</button><div id="d" role="dialog">${banner}</div>`, () => hit);
+    hit = page.q('#d') as unknown as Element;
+    const control = fakeControl();
+    const listed = await page.driver.run(snapshot, control);
+    const pay = listed.walk?.items.find((i) => i.t === 'c' && i.name === 'Pay');
+    if (pay === undefined || pay.t !== 'c') throw new Error('Pay is not listed');
+    const first = fakeControl({ next: control.next });
+    const covered = await page.driver.run(
+      { kind: 'click', ref: pay.ref, origin: 'https://example.com', tab: 1, seen: seenOf(pay) },
+      first,
+    );
+    const reason = covered.ok ? '' : (covered.reason ?? '');
+    const cover = coverOf(reason);
+    expect(reason).toBe(`covered by [e${cover.ref}] clickable ${JSON.stringify(banner)}`);
+    const input = page.sent.filter((method) => method.startsWith('Input.')).length;
+    const clicked = await page.driver.run(
+      { kind: 'click', ref: cover.ref, origin: 'https://example.com', tab: 1, seen: cover.seen },
+      fakeControl({ next: first.next }),
+    );
+    expect(clicked).toMatchObject({ ok: true, page: { target: { ref: cover.ref, role: 'clickable', name: banner } } });
+    expect(page.sent.filter((method) => method.startsWith('Input.')).length - input).toBe(3);
   });
 });
