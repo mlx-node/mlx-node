@@ -1307,15 +1307,21 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     const at = activation(target, key);
     // The browser sends the rest of a key, and its click or scroll, to where the page's handlers moved the focus.
     const still = (): boolean => (activeDeep() ?? document.body) === target;
-    let go = keyEvent(target, 'keydown', key) && still();
+    const down = keyEvent(target, 'keydown', key) && still();
+    let go = down;
     // Enter and Space type a character, so a key press follows, but none once a link took the Enter at its key down.
     if (go && at !== 'down' && (key.name === 'Enter' || key.name === 'Space')) {
       go = keyEvent(target, 'keypress', key) && still();
     }
     const up = keyEvent(target, 'keyup', key);
+    // Space clicks at its key up, after a key down the page let through; a cancelled key press only keeps the scroll.
+    if (at === 'up') {
+      if (down && up && still()) (target as HTMLElement).click();
+      return { done: 'keys' };
+    }
     if (!go) return { done: 'keys' };
     if (at !== null) {
-      if (at !== 'up' || (up && still())) (target as HTMLElement).click();
+      (target as HTMLElement).click();
       return { done: 'keys' };
     }
     const tag = target.localName;

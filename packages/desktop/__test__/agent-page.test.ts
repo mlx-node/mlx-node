@@ -913,6 +913,15 @@ describe('page agent keys', () => {
     expect(submits).toEqual([]);
   });
 
+  it('R10 M2: a cancelled key press does not keep a button from Space, which clicks at its key up (probed on Electron 45.5.0)', () => {
+    const button = clicks('<button id="t">Send</button>');
+    const scrolled = scrolls(button);
+    button.el.addEventListener('keypress', (event) => event.preventDefault());
+    button.agent.pageKey(pageKeyOf('Space'));
+    expect(button.clicks()).toBe(1);
+    expect(scrolled()).toEqual([]);
+  });
+
   it('R10 M2: a cancelled key up keeps a button from Space, and scrolls nothing (probed on Electron 45.5.0)', () => {
     const button = clicks('<button id="t">Send</button>');
     const scrolled = scrolls(button);
