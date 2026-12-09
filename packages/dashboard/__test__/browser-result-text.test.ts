@@ -412,7 +412,11 @@ describe('browser result text: text and shot', () => {
         { kind: 'chars', start: 24000, end: 30411, total: 30411, cut: true },
         'characters 24000-30411 of 30411; rest of page not read',
       ],
-      [{ kind: 'find', words: 'M4', paragraphs: 7, shown: 7 }, 'find "M4": 7 paragraphs; 7 shown'],
+      [{ kind: 'find', words: 'M4', paragraphs: 7, shown: 7, cut: false }, 'find "M4": 7 paragraphs; 7 shown'],
+      [
+        { kind: 'find', words: 'M4', paragraphs: 0, shown: 0, cut: true },
+        'find "M4": 0 paragraphs; 0 shown; rest of page not read',
+      ],
     ] as const;
     for (const [part, words] of cases) {
       const text = formatReadText({ ...read, part });

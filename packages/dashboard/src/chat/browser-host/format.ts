@@ -497,8 +497,9 @@ function findPieces(paragraph: string, words: readonly string[]): FindPiece[] {
  * The page as Markdown, cleaned and cut like a `web_fetch` page: its part from `offset`, or the paragraphs with `find`.
  * MAIN walked the text and links from the live page; each link is the address the tab goes to. A text cut before the
  * end of the page (MAIN cut its walk, or it passed `PAGE_MAX_CHARS`) ends before the word the cut may have split, and
- * its last part says the rest was not read. So does a find body whose one paragraph passed the read cap: the agent may
- * keep the result shortened, so no reader of it can tell the cut from its length.
+ * its last part, and a find in it, say the rest was not read. A find body whose one paragraph passed the read cap
+ * ends before the word its cut split too: the agent may keep the result shortened, so no reader of it can tell the cut
+ * from its length.
  */
 export function readPart(
   read: AgentTabRead,
@@ -529,7 +530,7 @@ export function readPart(
       body = next;
       shown += 1;
     }
-    return { part: { kind: 'find', words: find, paragraphs: kept.length, shown }, body };
+    return { part: { kind: 'find', words: find, paragraphs: kept.length, shown, cut }, body };
   }
   let start = Math.min(Math.max(0, Math.trunc(offset)), whole.length);
   const at = whole.charCodeAt(start);

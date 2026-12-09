@@ -272,11 +272,11 @@ export type BrowserPagePart =
 
 /**
  * `start` is 0-based, `end` exclusive, both in characters of the cleaned page text. `cut`: the text read ends before the
- * page does, so its last part says so in place of `end of page`.
+ * page does, so its last part, and a find, which searched only the text read, say so in place of `end of page`.
  */
 export type BrowserTextPart =
   | { kind: 'chars'; start: number; end: number; total: number; cut: boolean }
-  | { kind: 'find'; words: string; paragraphs: number; shown: number };
+  | { kind: 'find'; words: string; paragraphs: number; shown: number; cut: boolean };
 
 export interface BrowserPageInput {
   did: BrowserDid;
@@ -585,13 +585,17 @@ export function pagePartText(part: BrowserPagePart): string {
   }
 }
 
+const NOT_READ = 'rest of page not read';
+
 export function textPartText(part: BrowserTextPart): string {
   if (part.kind === 'find') {
-    return `find ${quote(cleanLine(part.words, FIND_WORDS_MAX_CHARS))}: ${count(part.paragraphs)} paragraphs; ${count(part.shown)} shown`;
+    const words = quote(cleanLine(part.words, FIND_WORDS_MAX_CHARS));
+    const rest = part.cut ? `; ${NOT_READ}` : '';
+    return `find ${words}: ${count(part.paragraphs)} paragraphs; ${count(part.shown)} shown${rest}`;
   }
   const end = count(part.end);
   const total = count(part.total);
-  const rest = end < total ? `next offset ${end}` : part.cut ? 'rest of page not read' : 'end of page';
+  const rest = end < total ? `next offset ${end}` : part.cut ? NOT_READ : 'end of page';
   return `characters ${count(part.start)}-${end} of ${total}; ${rest}`;
 }
 
@@ -1028,7 +1032,7 @@ function readTextPart(text: string): string | null {
     const e = readCount(end);
     const n = readCount(total);
     if (s !== null && e !== null && n !== null && s <= e && e <= n)
-      part = { kind: 'chars', start: s, end: e, total: n, cut: text.endsWith('; rest of page not read') };
+      part = { kind: 'chars', start: s, end: e, total: n, cut: text.endsWith(`; ${NOT_READ}`) };
   } else if (text.startsWith('find ')) {
     const words = readQuoted(text, 5);
     const rest = words === null ? '' : text.slice(words.end);
@@ -1038,7 +1042,9 @@ function readTextPart(text: string): string | null {
       const shown = tail.startsWith(' paragraphs; ') ? digitsAt(tail, ' paragraphs; '.length) : '';
       const p = readCount(paragraphs);
       const s = readCount(shown);
-      if (p !== null && s !== null && s <= p) part = { kind: 'find', words: words.value, paragraphs: p, shown: s };
+      if (p !== null && s !== null && s <= p) {
+        part = { kind: 'find', words: words.value, paragraphs: p, shown: s, cut: text.endsWith(`; ${NOT_READ}`) };
+      }
     }
   }
   return part !== null && textPartText(part) === text ? text : null;

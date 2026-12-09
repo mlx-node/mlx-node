@@ -550,7 +550,7 @@ describe('browser format: read', () => {
 
   it('keeps only the paragraphs with every word when find is given', () => {
     const found = readPart(page, 0, 'PEARS paragraph 13');
-    expect(found.part).toEqual({ kind: 'find', words: 'PEARS paragraph 13', paragraphs: 9, shown: 9 });
+    expect(found.part).toEqual({ kind: 'find', words: 'PEARS paragraph 13', paragraphs: 9, shown: 9, cut: false });
     expect(found.body.split('\n\n')[0]).toContain('Paragraph 13 about pears');
   });
 
@@ -564,6 +564,38 @@ describe('browser format: read', () => {
       );
     expect(learned(499_975, null)).toEqual([]);
     expect(learned(0, 'deal')).toEqual([]);
+  });
+
+  it('R24 H-1: a find on a page cut at 500,000 characters, or by MAIN, says the rest of the page was not searched', () => {
+    const log = Array.from({ length: 30_000 }, (_, i) => `line ${String(i)} of the build log`).join('\n');
+    expect(log.length).toBeGreaterThan(500_000);
+    const read: AgentTabRead = {
+      steps: [
+        { t: 'open', tag: 'pre' },
+        { t: 'text', s: `${log}\nerror: boom` },
+        { t: 'close', tag: 'pre' },
+      ],
+      cut: false,
+    };
+    const missed = readText(facts(), read, 0, 'error');
+    expect(missed.split('\n')[3]).toBe('part: find "error": 0 paragraphs; 0 shown; rest of page not read');
+    expect(parseBrowserResultText(missed)).toMatchObject({
+      kind: 'text',
+      part: 'find "error": 0 paragraphs; 0 shown; rest of page not read',
+    });
+    expect(readPart(read, 0, 'line 12 of').part).toMatchObject({ kind: 'find', cut: true });
+    const byMain = readPart({ steps: p('error: boom'), cut: true }, 0, 'error');
+    expect(byMain.part).toEqual({ kind: 'find', words: 'error', paragraphs: 1, shown: 1, cut: true });
+    expect(readPart({ steps: p('error: boom'), cut: false }, 0, 'error').part).toEqual({
+      kind: 'find',
+      words: 'error',
+      paragraphs: 1,
+      shown: 1,
+      cut: false,
+    });
+    const text = readText(facts(), { steps: p('error: boom here'), cut: true }, 0, 'error');
+    expect(text.split('\n')[3]).toBe('part: find "error": 1 paragraphs; 1 shown; rest of page not read');
+    expect(ledgerAdds(text)).toEqual([{ url: 'https://example.com/' }, { text: 'error: boom ', headCut: false }]);
   });
 
   it('R10 H-1: a find body cut at the read cap holds no cut word, so a stored copy the agent shortened learns no prefix of the cut address', () => {
@@ -632,7 +664,7 @@ describe('browser format: read', () => {
       expect(lines.join('\n').length).toBeGreaterThan(40_000);
       expect(lines.slice(0, 1_000).join('\n').length).toBeGreaterThan(READ_MAX_CHARS);
       const found = readPart(read, 0, 'error: boom');
-      expect(found.part).toEqual({ kind: 'find', words: 'error: boom', paragraphs: 1, shown: 1 });
+      expect(found.part).toEqual({ kind: 'find', words: 'error: boom', paragraphs: 1, shown: 1, cut: false });
       expect(found.body).toBe(['…', ...lines.slice(998, 1_003), '…'].join('\n'));
       expect(readText(facts(), read, 0, 'error: boom').split('\n')[3]).toBe(
         'part: find "error: boom": 1 paragraphs; 1 shown',
@@ -651,7 +683,7 @@ describe('browser format: read', () => {
       );
       const read = preRead(lines, p('Build output follows. error: boom in short.'));
       const found = readPart(read, 0, 'boom error:');
-      expect(found.part).toEqual({ kind: 'find', words: 'boom error:', paragraphs: 3, shown: 3 });
+      expect(found.part).toEqual({ kind: 'find', words: 'boom error:', paragraphs: 3, shown: 3, cut: false });
       expect(found.body).toBe(
         [
           'Build output follows. error: boom in short.',
@@ -667,7 +699,7 @@ describe('browser format: read', () => {
       expect(last.body).toBe(['…', ...lines.slice(1_597)].join('\n'));
       // No line holds both words: the lines with either are shown.
       const apart = readPart(read, 0, 'boom failed');
-      expect(apart.part).toEqual({ kind: 'find', words: 'boom failed', paragraphs: 3, shown: 3 });
+      expect(apart.part).toEqual({ kind: 'find', words: 'boom failed', paragraphs: 3, shown: 3, cut: false });
       expect(apart.body).toBe(
         ['…', ...lines.slice(998, 1_006), '…', ...lines.slice(1_498, 1_503), '…', ...lines.slice(1_597)].join('\n'),
       );
@@ -677,7 +709,7 @@ describe('browser format: read', () => {
       const lines = logLines(40, new Map([[20, 'error: boom']]));
       const read = preRead(lines, p('Build output follows.'));
       const found = readPart(read, 0, 'error: boom');
-      expect(found.part).toEqual({ kind: 'find', words: 'error: boom', paragraphs: 1, shown: 1 });
+      expect(found.part).toEqual({ kind: 'find', words: 'error: boom', paragraphs: 1, shown: 1, cut: false });
       expect(found.body).toBe(lines.join('\n'));
     });
 
