@@ -20,6 +20,7 @@ import {
   MAX_SKILL_FILE_BYTES,
   readChatHelp,
   readChatSkill,
+  readHelpSkill,
 } from '../src/chat/skills/manifest.js';
 
 const SKILLS = defaultSkillsDir();
@@ -172,6 +173,25 @@ describe('skills bundle', () => {
     expect(lines).toContain('  pick the item again from the fresh list in that result.');
     const row = lines.find((line) => line.startsWith('| page-changed | '));
     expect(row).toBe('| page-changed | The page changed. Read the new list and pick the item again from it. |');
+  });
+
+  it('portato-help: R28 H-1 the help names the browser tab in Peek, its first ask, Take over, Hand back and Stop', () => {
+    const chat = readChatHelp(SKILLS).split('\n');
+    expect(chat.some((line) => line.includes('sees only attachments'))).toBe(false);
+    expect(chat).toContain(
+      "- Browser tab: Chat can open, click, type and read web pages in a tab the user watches in Peek, the side pane. The first click, typing or key on a site in a turn asks the user first. The bar under the tab's toolbar has Take over (the user uses the page and the agent waits), Hand back (the agent goes on from that page) and Stop (the agent stops browsing for this turn).",
+    );
+    const help = readHelpSkill(SKILLS).split('\n');
+    expect(help.some((line) => line.includes('You see only what the user attaches'))).toBe(false);
+    expect(help).toContain(
+      '- Chat: no shell, no file access. You see what the user attaches and the pages you open in a browser tab. You can search the web only when the user turned on a provider.',
+    );
+    expect(help).toContain(
+      '- Work: you run in a folder the user chose. You can read and edit files, run commands, use MCP servers and use a browser tab, as the permission mode allows.',
+    );
+    expect(help).toContain(
+      "- Browser tab, in Chat and Work: you open, click, type and read web pages in a tab the user watches in Peek, the side pane. The first click, typing or key on a site in a turn asks the user first; in Work's Bypass mode it does not ask. The bar under the tab's toolbar has Take over (the user uses the page and you wait), Hand back (you go on from that page) and Stop (you stop browsing for this turn).",
+    );
   });
 
   it('the Chat prompt ends with the web-tools skill body, byte for byte', () => {
