@@ -637,6 +637,76 @@ describe('browser broker: keys and grants', () => {
     }
   });
 
+  it('R14 sweep H1: a booking allowed before an earlier Stop is no work a later Stop or close ends: its owner is not stopped, and a fresh call of it reaches MAIN', async () => {
+    for (const end of ['stop', 'closed', 'closeTab'] as const) {
+      const s = await setup('work');
+      const target = { endpoint: s.endpoint, key: s.key };
+      await reserveCall(target, 'a'.repeat(32), s.allow(SNAP, 't1'), SNAP);
+      const early = s.allow(SNAP, 'run:r1');
+      // As MAIN sends them: the raised generation's state event, then the stop.
+      s.control.emit({ conv: 'c1', kind: 'state', state: 'stopped', gen: 1 });
+      s.control.emit({ conv: 'c1', kind: 'stop', gen: 1, owners: [] });
+      expect(s.told).toEqual([{ key: s.key, owner: 't1' }]);
+      s.told.length = 0;
+      // Booked after that Stop with the generation of its allow: MAIN refuses it.
+      await reserveCall(target, 'e'.repeat(32), early, SNAP);
+      if (end === 'closeTab') s.service.closeTab('c1');
+      else {
+        s.control.emit({ conv: 'c1', kind: 'state', state: 'stopped', gen: 2 });
+        s.control.emit({ conv: 'c1', kind: end, gen: 2, owners: [] });
+      }
+      expect(s.told).toEqual([]);
+      const ran = s.control.ops().length;
+      expect(code(await s.ask(SNAP, s.key, s.allow(SNAP, 'run:r1')))).toBe('page');
+      expect(
+        s.control
+          .ops()
+          .slice(ran)
+          .map((r) => r.owner),
+      ).toEqual(['run:r1']);
+    }
+  });
+
+  it('R14 sweep H1: a call allowed before an earlier Stop, queued here or on its way to MAIN, is no work a later Stop ends', async () => {
+    for (const where of ['queued', 'sending'] as const) {
+      const s = await setup('work');
+      const early = s.allow(SNAP, 'run:r1');
+      s.control.emit({ conv: 'c1', kind: 'stop', gen: 1, owners: [] });
+      let release = (): void => {};
+      const gate = new Promise<AgentTabReply>((resolve) => (release = () => resolve(PAGE)));
+      const holder = where === 'queued' ? 't1' : 'run:r1';
+      s.control.answer = (request) => (request.owner === holder ? gate : PAGE);
+      s.control.admits = (request) => request.gen >= 1;
+      const first = where === 'queued' ? s.ask(SNAP, s.key, s.allow(SNAP, 't1')) : null;
+      if (first !== null) await until(() => s.control.ops().length === 1);
+      const target = { endpoint: s.endpoint, key: s.key };
+      await reserveCall(target, 'd'.repeat(32), early, SNAP);
+      // The host reads a run's session right before it queues the call.
+      let asked = 0;
+      const get = s.sessions.get.bind(s.sessions);
+      s.sessions.get = (key: string) => {
+        asked += 1;
+        return get(key);
+      };
+      const dead = runCall(target, 'd'.repeat(32));
+      await until(() => asked === 1);
+      if (where === 'sending') await until(() => s.control.ops().length === 1);
+      s.control.emit({ conv: 'c1', kind: 'stop', gen: 2, owners: [] });
+      expect(s.told.map((t) => t.owner)).toEqual(where === 'queued' ? ['t1'] : []);
+      release();
+      await dead;
+      if (first !== null) await first;
+      const ran = s.control.ops().length;
+      expect(code(await s.ask(SNAP, s.key, s.allow(SNAP, 'run:r1')))).toBe('page');
+      expect(
+        s.control
+          .ops()
+          .slice(ran)
+          .map((r) => r.owner),
+      ).toEqual(['run:r1']);
+    }
+  });
+
   it('R12 C-1 sweep: a run whose pause the host heard before the close event that names it stays stopped, saying the tab was closed', async () => {
     const s = await setup('work');
     s.allow(SNAP, 'run:r1');
@@ -685,10 +755,13 @@ describe('browser broker: keys and grants', () => {
     s.control.emit({ conv: 'c2', kind: 'closed', gen: 1, owners: [] });
     expect(s.told).toEqual([{ key: other, owner: 't9' }]);
     s.told.length = 0;
+    // t2's booking was allowed before the Stop, which ended it: the close counts only work allowed since.
+    const since = s.allow(SNAP, 't3');
+    await reserveCall({ endpoint: s.endpoint, key: s.key }, 'e'.repeat(32), since, SNAP);
     s.service.closeTab('c1');
     expect(s.told).toEqual([
       { key: s.key, owner: 't1' },
-      { key: s.key, owner: 't2' },
+      { key: s.key, owner: 't3' },
     ]);
   });
 

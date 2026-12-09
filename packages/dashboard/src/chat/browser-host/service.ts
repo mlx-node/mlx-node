@@ -157,11 +157,11 @@ interface Target {
 
 /**
  * An owner that sent ops for a conversation. `admitted`: MAIN answered that it holds it as an owner of the tab (or no
- * answer came, so it may); `sending`: its ops MAIN has not answered yet.
+ * answer came, so it may); `sending`: the stop generation of each of its ops MAIN has not answered yet.
  */
 interface Use extends Target {
   admitted: boolean;
-  sending: number;
+  sending: number[];
 }
 
 const NO_HOOKS: BrowserHooks = {
@@ -332,7 +332,7 @@ export class BrowserService implements BrowserSource {
 
   closeTab(conv: string): void {
     this.endHolds(conv, 'closed');
-    this.stopOwnersOf(conv, TAB_CLOSED_REASON);
+    this.stopOwnersOf(conv, this.genOf(conv), TAB_CLOSED_REASON);
     const mode = this.tabs.get(conv)?.mode ?? 'chat';
     this.tabs.delete(conv);
     this.fireAndForget({ conv, mode, owner: 'none', gen: this.genOf(conv), op: { kind: 'close' } });
@@ -383,9 +383,9 @@ export class BrowserService implements BrowserSource {
       if (signal.aborted) return endedReply(signal.reason);
       const use = this.noteOwner(job);
       const sentAt = tab.stateSeq;
-      use.sending += 1;
+      use.sending.push(job.gen);
       const sent = await this.send({ conv: job.conv, mode: job.mode, owner: job.owner, gen: job.gen, op }, signal);
-      use.sending -= 1;
+      use.sending.splice(use.sending.indexOf(job.gen), 1);
       if (sent.kind !== 'reply' || sent.admitted) use.admitted = true;
       if (sent.kind === 'aborted') return endedReply(signal.reason);
       if (sent.kind === 'lost') return lost();
@@ -431,7 +431,7 @@ export class BrowserService implements BrowserSource {
     }
     let use = byOwner.get(job.owner);
     if (use === undefined) {
-      use = { conv: job.conv, mode: job.mode, admitted: false, sending: 0 };
+      use = { conv: job.conv, mode: job.mode, admitted: false, sending: [] };
       byOwner.set(job.owner, use);
     }
     return use;
@@ -535,13 +535,14 @@ export class BrowserService implements BrowserSource {
    * MAIN stopped the conversation's owners: those MAIN took, those it `named` (each held then, though it may have waited
    * here since), those with an op at MAIN now and those whose calls wait here answer `stopped` from now on, whatever
    * grant they hold, until they end. A call already on its way to MAIN carries the generation from before, so MAIN
-   * refuses it. The host hears each owner, for the cards it has open.
+   * refuses it. A call below `gen` (the conversation's generation before this Stop) was allowed before an earlier one,
+   * MAIN refuses it too, so it stops no one. The host hears each owner, for the cards it has open.
    */
-  private stopOwnersOf(conv: string, reason: string | null, named: readonly string[] = []): void {
+  private stopOwnersOf(conv: string, gen: number, reason: string | null, named: readonly string[] = []): void {
     const hit: Array<[string, string]> = [];
     for (const [key, byOwner] of this.used) {
       for (const [owner, use] of byOwner) {
-        if (use.conv !== conv || (!use.admitted && use.sending === 0)) continue;
+        if (use.conv !== conv || (!use.admitted && !use.sending.some((sent) => sent >= gen))) continue;
         this.broker.stopOwner(key, owner, reason);
         hit.push([key, owner]);
       }
@@ -553,23 +554,25 @@ export class BrowserService implements BrowserSource {
         hit.push([key, owner]);
       }
     }
-    hit.push(...this.broker.stopWaiting(conv, reason));
+    hit.push(...this.broker.stopWaiting(conv, reason, gen));
     for (const [key, owner] of hit) this.tell(() => this.hooks.stopped?.(key, owner));
   }
 
   private onEvent(event: AgentTabEvent): void {
+    // MAIN raises the generation by one at each Stop or close and sends the raised one, its `state` event first.
+    const gen = event.gen - 1;
     this.gens.set(event.conv, event.gen);
     const tab = this.tabs.get(event.conv);
     if (event.kind === 'closed') {
       this.endHolds(event.conv, 'closed');
-      this.stopOwnersOf(event.conv, TAB_CLOSED_REASON, event.owners);
+      this.stopOwnersOf(event.conv, gen, TAB_CLOSED_REASON, event.owners);
       this.tabs.delete(event.conv);
       this.tell(() => this.hooks.tabClosed?.(event.conv));
       return;
     }
     if (event.kind === 'stop') {
       this.endHolds(event.conv, 'stopped');
-      this.stopOwnersOf(event.conv, null, event.owners);
+      this.stopOwnersOf(event.conv, gen, null, event.owners);
       return;
     }
     if (tab !== undefined) {
