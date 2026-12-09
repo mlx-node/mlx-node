@@ -31,6 +31,13 @@ export interface Measure {
   reveal(el: Element): void;
   /** The element scrolls on the y axis. */
   scrolls(el: Element): boolean;
+  /**
+   * Chromium laid out what the node holds: a Range over its contents has a client rect. Light nodes a closed shadow
+   * root has no slot for get none; a part `content-visibility: hidden` skips gets one for the Range all the same.
+   */
+  laid(node: Node): boolean;
+  /** The computed `display` and `content-visibility` of the element, or of its `part`. */
+  style(el: Element, part?: '::details-content'): { display: string; contentVisibility: string };
 }
 
 /** The caps MAIN passes in from `limits.ts`. */
@@ -103,10 +110,17 @@ export interface PageAgent {
   /** Scrolls the target to the middle of the view: a page write. False when the ref is gone. */
   reveal(ref: number): boolean;
   /**
-   * As {@link point} at a point it gave: the target is still the element there. `node`: the element Chromium's own hit
-   * test found there, past closed shadow roots this world cannot enter.
+   * As {@link point} at a point it gave: the target is still the element there. `node`: the node Chromium's own hit
+   * test found there, past closed shadow roots this world cannot enter; with it, each element of the last
+   * {@link hitHosts} that `held` does not say is clear (false at its index) is taken for a control on its way.
    */
-  hits(ref: number, x: number, y: number, next: number, node?: Node): PointResult;
+  hits(ref: number, x: number, y: number, next: number, node?: Node, held?: readonly boolean[] | null): PointResult;
+  /**
+   * The elements on the way up from `node`, a hit Chromium found, to the target or a label of it, that may hold a
+   * closed shadow root this world sees as none: one that does slots the part below in, maybe under a control of its
+   * own, which takes the click. MAIN asks Chromium about each; null when there is none.
+   */
+  hitHosts(ref: number, node: Node): Element[] | null;
   /**
    * Whether the mouse's release would go elsewhere than the target: an element this world reads, other than the target
    * or a plain part of it, holds the mouse's pointer capture, which a press handler can give to any element and which
@@ -116,31 +130,28 @@ export interface PageAgent {
   capturedAway(ref: number): boolean;
   /**
    * After the release: whether Chromium handed the capture to an element other than the target or a plain part of it
-   * (one in a closed shadow root, or one taken since {@link capturedAway}), so the release went there; true when no
-   * watch was on. Ends the watch.
+   * (one in a shadow root but the target's own, which its host stands for, or one taken since {@link capturedAway}),
+   * so the release went there; true when no watch was on. Ends the watch.
    */
   releasedAway(): boolean;
   /** `next`: as for {@link point}, since a refusal can name what covers the field with a new ref. */
   type(ref: number, text: string, next?: number): TypeResult;
   /**
-   * A key as page events. Enter in a form's text field submits as the browser's own Enter would, unless the page
-   * cancels its key down or key press (`keys`), and `none` when the form's default button is disabled; `refused`, with
-   * no event sent, when the form has no submit button and more than one field that takes Enter, where the browser would
-   * submit nothing and the page's own key handlers decide; also when `typed` is given and the focus is no longer on it,
-   * for a Tab whose focus or next stop is in a document or shadow root this world cannot read, or meets an element
-   * {@link keyHosts} did not name, or whose page has several modal dialogs open and none known on top, for any key whose
-   * focused element may hold a closed shadow root and was not named by the last {@link keyHosts}, and for a focused
-   * element a hit test does not find on top of several.
+   * A key as page events; never a Tab, which as page events moves no focus. Enter in a form's text field submits as the
+   * browser's own Enter would, unless the page cancels its key down or key press (`keys`), and `none` when the form's
+   * default button is disabled; `refused`, with no event sent, when the form has no submit button and more than one
+   * field that takes Enter, where the browser would submit nothing and the page's own key handlers decide; also when
+   * `typed` is given and the focus is no longer on it, for a focused element that may hold a closed shadow root and was
+   * not named by the last {@link keyHosts}, and for a focused element a hit test does not find on top of several.
    * Any other key clicks or scrolls only where the browser's own would, and not once the page cancelled its events.
    */
-  pageKey(key: PageKey, typed?: number): { done: 'focus' | 'submit' | 'keys' | 'none' | 'refused' };
+  pageKey(key: PageKey, typed?: number): { done: 'submit' | 'keys' | 'none' | 'refused' };
   /**
-   * The elements the key `name` (a key of `keys.ts`) as page events would meet that may hold a closed shadow root,
-   * which this world sees as none, where the browser's own key would go in: the focused element, and for a Tab those it
-   * passes and its next stop. MAIN asks Chromium about each, and sends the key only when none holds one. {@link pageKey}
-   * refuses a key that meets an element the last call did not name.
+   * The focused element when it may hold a closed shadow root, which this world sees as none, where the browser's own
+   * key would go in. MAIN asks Chromium about it, and sends a key as page events only when it holds none.
+   * {@link pageKey} refuses a key whose focused element the last call did not name.
    */
-  keyHosts(name: string): Element[];
+  keyHosts(): Element[];
   /**
    * The element a real key reaches, in this document or a frame of its own origin; null when the focus is in a frame
    * or embed this world cannot read, which a real key would reach instead. {@link keyStill} checks against it.
@@ -165,8 +176,14 @@ export interface PageAgent {
 /**
  * Self-contained: every helper and constant lives in this body. `measure` defaults to the page's own layout.
  */
-export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measure?: Measure | null): PageAgent {
+export function pageAgent(
+  win: Window & typeof globalThis,
+  caps: PageCaps,
+  measure?: Partial<Measure> | null,
+): PageAgent {
   const document = win.document;
+  /** One Range for {@link Measure.laid}: a new one per node costs a read about twice the time. */
+  let range: Range | null = null;
   const real: Measure = {
     box(el) {
       const rects = el.getClientRects();
@@ -205,8 +222,23 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       const y = w.getComputedStyle(el).overflowY;
       return y === 'auto' || y === 'scroll' || y === 'overlay';
     },
+    laid(node) {
+      const doc = node.ownerDocument;
+      if (doc === null) return false;
+      const over = doc === document ? (range ??= document.createRange()) : doc.createRange();
+      over.selectNodeContents(node);
+      // The first Range into a part `content-visibility: auto` skips can answer no rect, and the next one answers it
+      // (probed on Electron 45.5.0).
+      return over.getClientRects().length > 0 || over.getClientRects().length > 0;
+    },
+    style(el, part) {
+      const w = el.ownerDocument.defaultView;
+      if (w === null) return { display: 'none', contentVisibility: 'hidden' };
+      const style = w.getComputedStyle(el, part ?? null);
+      return { display: style.display, contentVisibility: style.contentVisibility };
+    },
   };
-  const m: Measure = measure ?? real;
+  const m: Measure = { ...real, ...measure };
 
   const CONTROL_ROLES = new Set([
     'button',
@@ -281,8 +313,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
   const HINT_MAX = 48;
   const OPTIONS_SHOWN = 8;
   const FRAME_DEPTH_MAX = 2;
-  /** The elements one Tab may pass that MAIN asks Chromium about; past it the Tab is refused. */
-  const TAB_HOSTS_MAX = 128;
+  /** The elements of one hit's way MAIN asks Chromium about at most; past it MAIN asks about none, so none is clear. */
+  const HIT_HOSTS_MAX = 128;
   /** Chromium's pointer id of the mouse, which CDP's mouse events move (probed on Electron 45.5.0). */
   const MOUSE_POINTER = 1;
   /** Elements one pointer capture scan reads at most: past it, where a release goes cannot be told. */
@@ -326,6 +358,11 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
 
   function isSpace(code: number): boolean {
     return code === 32 || (code >= 9 && code <= 13) || code === 0xa0 || code === 0x2028 || code === 0x2029;
+  }
+
+  function blank(text: string): boolean {
+    for (let i = 0; i < text.length; i += 1) if (!isSpace(text.charCodeAt(i))) return false;
+    return true;
   }
 
   /** White space runs become one space, the ends are trimmed, and the text is cut at `max` characters. */
@@ -1083,31 +1120,78 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
   }
 
   /**
-   * Whose click a hit is against `top`: true when the hit is `top` or a plain part of it; the innermost control between
-   * them when there is one, since that control takes the click; null when the hit is not inside `top`.
+   * `node`'s flat-tree parent `parent` may hold a closed shadow root that slots `node` in: this world sees `node` as a
+   * light child of an element that can hold one and shows none, outside `top`'s own shadow tree.
    */
-  function claim(top: Element, hit: Element): true | Element | null {
+  function mayHideAbove(node: Node, parent: Element | null, top: Element): parent is Element {
+    return (
+      parent !== null && parent !== top && node.parentNode === parent && mayHideRoot(parent) && !builtInto(parent, top)
+    );
+  }
+
+  /**
+   * Whose click a hit is against `top`: true when the hit is `top` or a plain part of it; the innermost control between
+   * them when there is one, since that control takes the click; null when the hit is not inside `top`. `clear`: when
+   * given, an element on the way that may slot the part below it in ({@link mayHideAbove}) is taken for such a
+   * control, unless it is in `clear`.
+   */
+  function claim(top: Element, hit: Node, clear: readonly Element[] | null): true | Element | null {
     let taker: Element | null = null;
-    let node: Element | null = hit;
+    let node: Node | null = hit;
     for (let guard = 0; node !== null && guard < 4096; guard += 1) {
       if (node === top) return taker ?? true;
-      if (taker === null && interactive(node) && !builtInto(node, top)) taker = node;
-      node = up(node);
+      if (taker === null && node.nodeType === 1 && interactive(node as Element) && !builtInto(node as Element, top)) {
+        taker = node as Element;
+      }
+      const parent = up(node);
+      if (taker === null && clear !== null && mayHideAbove(node, parent, top) && !clear.includes(parent))
+        taker = parent;
+      node = parent;
     }
     return null;
   }
 
-  /** As {@link claim}, for the target and then each of its labels: a label's click goes to the target. */
-  function claimOf(el: Element, hit: Element): true | Element | null {
-    let taker = claim(el, hit);
-    if (taker === true) return true;
+  function labelsOf(el: Element): Element[] {
     const labels = (el as HTMLInputElement).labels;
-    for (let i = 0; labels !== null && labels !== undefined && i < labels.length; i += 1) {
-      const own = claim(labels[i]!, hit);
+    return labels === null || labels === undefined ? [] : Array.from(labels);
+  }
+
+  /** As {@link claim}, for the target and then each of its labels: a label's click goes to the target. */
+  function claimOf(el: Element, hit: Node, clear: readonly Element[] | null): true | Element | null {
+    let taker = claim(el, hit, clear);
+    if (taker === true) return true;
+    for (const label of labelsOf(el)) {
+      const own = claim(label, hit, clear);
       if (own === true) return true;
       taker ??= own;
     }
     return taker;
+  }
+
+  /** The elements of the last {@link hitHosts}, and those of them MAIN found clear for the last {@link hits}. */
+  let hitPending: Element[] = [];
+  let hitClear: Element[] = [];
+
+  function hitHosts(ref: number, node: Node): Element[] | null {
+    hitPending = [];
+    const el = find(ref);
+    if (el === null) return null;
+    const tops = [el, ...labelsOf(el)];
+    const found: Element[] = [];
+    let at: Node | null = node;
+    for (let guard = 0; at !== null && guard < 4096; guard += 1) {
+      if (tops.includes(at as Element)) {
+        hitPending = found;
+        return found.length === 0 ? null : found;
+      }
+      const parent = up(at);
+      if (parent !== null && !tops.includes(parent) && at.parentNode === parent && mayHideRoot(parent)) {
+        if (found.length >= HIT_HOSTS_MAX) break;
+        found.push(parent);
+      }
+      at = parent;
+    }
+    return null;
   }
 
   function targetOf(el: Element): Target {
@@ -1180,11 +1264,18 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return right <= left || bottom <= top ? null : { x: (left + right) / 2, y: (top + bottom) / 2 };
   }
 
-  function pointAt(el: Element, target: Target, x: number, y: number, hit = deepHit(x, y)): PointResult {
+  function pointAt(
+    el: Element,
+    target: Target,
+    x: number,
+    y: number,
+    hit = deepHit(x, y),
+    from: Node | null = null,
+  ): PointResult {
     if (hit === null) return { ok: false, error: 'hidden', target, next };
     // A control inside the target or its label takes the click as its own: a link in a checkbox's label opens the
     // link. A frame inside them sends it into its own document, maybe another site's.
-    const taker = claimOf(el, hit);
+    const taker = from === null ? claimOf(el, hit, null) : claimOf(el, from, hitClear);
     if (taker === true) return { ok: true, x, y, target, next };
     const cover = taker ?? coverOf(hit);
     const by = { ref: assign(cover), ...targetOf(cover) };
@@ -1199,14 +1290,22 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return true;
   }
 
-  function hits(ref: number, x: number, y: number, start: number, node?: Node): PointResult {
+  function hits(
+    ref: number,
+    x: number,
+    y: number,
+    start: number,
+    node?: Node,
+    held?: readonly boolean[] | null,
+  ): PointResult {
     next = Math.max(next, start);
     const el = find(ref);
     if (el === null) return { ok: false, error: 'gone', next };
     const target = targetOf(el);
     if (isDisabled(el)) return { ok: false, error: 'disabled', target, next };
     if (node === undefined) return pointAt(el, target, x, y);
-    return pointAt(el, target, x, y, node.nodeType === 1 ? (node as Element) : up(node));
+    hitClear = hitPending.filter((_, i) => held?.length === hitPending.length && held[i] === false);
+    return pointAt(el, target, x, y, node.nodeType === 1 ? (node as Element) : up(node), node);
   }
 
   /** The capture handed over at the release of the click under way, as {@link capturedAway} started to watch it. */
@@ -1232,7 +1331,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       if (count > CAPTURE_SCAN_MAX) return true;
       for (let j = 0; j < all.length; j += 1) {
         const node = all[j]!;
-        if (node.hasPointerCapture(MOUSE_POINTER) && claimOf(el, node) !== true) return true;
+        if (node.hasPointerCapture(MOUSE_POINTER) && claimOf(el, node, hitClear) !== true) return true;
         if (node.shadowRoot !== null) scopes.push(node.shadowRoot);
         if (!OPAQUE_TAGS.has(node.localName)) continue;
         try {
@@ -1244,7 +1343,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       }
     }
     // Chromium fires `gotpointercapture` right before the release's pointerup, at the element it hands the capture to:
-    // seen at its host when that sits in a closed shadow root.
+    // seen at its host, which holds no capture itself, when that sits in a shadow root. Only the target's own shadow
+    // tree is the target; another's may hide a control that took the release.
     const view = el.ownerDocument.defaultView;
     if (view === null) return true;
     const watch = {
@@ -1252,7 +1352,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       away: false,
       listener: (event: Event): void => {
         const at = event.target as Element | null;
-        if (at === null || at.nodeType !== 1 || claimOf(el, at) !== true) watch.away = true;
+        if (at === null || at.nodeType !== 1 || claimOf(el, at, hitClear) !== true) watch.away = true;
+        else if (at !== el && !at.hasPointerCapture(MOUSE_POINTER)) watch.away = true;
       },
     };
     view.addEventListener('gotpointercapture', watch.listener, true);
@@ -1543,179 +1644,6 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return el !== null && el.localName === 'input' && TEXT_INPUT_TYPES.has(inputType(el));
   }
 
-  /**
-   * One place of the Tab order; `opaque`: it holds a document this world cannot read, where a Tab goes on inside;
-   * `hides`: no stop, the place of a closed shadow root `el` may hold, whose stops would come here.
-   */
-  interface Stop {
-    el: HTMLElement;
-    at: number;
-    opaque: boolean;
-    hides?: boolean;
-  }
-
-  interface TabWalk {
-    from: Element | null;
-    /** `from`'s place in flat tree order; -1 when the walk did not meet it. */
-    fromAt: number;
-    count: number;
-    /** The order could not be worked out: too deep or too large. */
-    lost: boolean;
-  }
-
-  const TAB_KINDS =
-    'a[href], area[href], button, input, select, textarea, iframe, summary, [tabindex], [contenteditable]';
-
-  function tabKind(el: Element): boolean {
-    try {
-      return el.matches(TAB_KINDS);
-    } catch {
-      return false;
-    }
-  }
-
-  /** Tab stops at the element itself. */
-  function tabStop(el: Element): boolean {
-    const tab = (el as HTMLElement).tabIndex;
-    return (
-      tabKind(el) && tab >= 0 && inputType(el) !== 'hidden' && !isDisabled(el) && visible(el) && m.box(el) !== null
-    );
-  }
-
-  /**
-   * The Tab order of one focus scope (a document, an open shadow root, a slot's elements), from its top nodes: stops
-   * with a positive tabindex first, ascending, then the rest in tree order; each nested scope's own order in its
-   * owner's place, a shadow root right after its host. Inert, hidden and `display: none` subtrees hold no stop.
-   */
-  function tabScope(tops: ArrayLike<Node>, walk: TabWalk, depth: number): Stop[] {
-    const first: Array<{ tab: number; stops: Stop[] }> = [];
-    const rest: Stop[][] = [];
-    const add = (tab: number, stops: Stop[]): void => {
-      if (stops.length === 0) return;
-      if (tab > 0) first.push({ tab, stops });
-      else rest.push(stops);
-    };
-    const visit = (node: Node): void => {
-      if (node.nodeType !== 1 || walk.lost) return;
-      const el = node as HTMLElement;
-      const at = walk.count;
-      walk.count += 1;
-      if (at > caps.visitMax || depth > 32) walk.lost = true;
-      if (el === walk.from) walk.fromAt = at;
-      const tag = el.localName;
-      if (walk.lost || SKIP_TAGS.has(tag) || el.hasAttribute('inert') || el.hasAttribute('hidden') || !m.shown(el))
-        return;
-      const owned = el.hasAttribute('tabindex') ? el.tabIndex : 0;
-      if (OPAQUE_TAGS.has(tag)) {
-        if (el.tabIndex < 0 || !visible(el) || m.box(el) === null) return;
-        let doc: Document | null = null;
-        try {
-          doc = (el as HTMLIFrameElement).contentDocument ?? null;
-        } catch {
-          doc = null;
-        }
-        if (doc === null) {
-          add(el.tabIndex, [{ el, at, opaque: true }]);
-          return;
-        }
-        const modal = modalDialog(doc);
-        // Several dialogs open and none known on top: the order cannot be worked out.
-        if (modal === undefined) walk.lost = true;
-        const inner = modal ?? doc.documentElement;
-        if (inner !== null && !walk.lost) add(el.tabIndex, tabScope([inner], walk, depth + 1));
-        return;
-      }
-      const root = el.shadowRoot;
-      if (root !== null) {
-        // A host with a negative tabindex keeps its shadow tree out of the order.
-        if (owned < 0) return;
-        const self: Stop[] = tabStop(el) && root.delegatesFocus !== true ? [{ el, at, opaque: false }] : [];
-        add(owned, self.concat(tabScope(root.childNodes, walk, depth + 1)));
-        return;
-      }
-      if (tag === 'slot') {
-        if (owned >= 0) add(owned, tabScope(kids(el), walk, depth + 1));
-        return;
-      }
-      const self: Stop[] = tabStop(el) ? [{ el, at, opaque: false }] : [];
-      if (owned >= 0 && mayHideRoot(el)) self.push({ el, at, opaque: false, hides: true });
-      if (self.length > 0) add(tabStop(el) ? el.tabIndex : owned, self);
-      const list = el.childNodes;
-      for (let i = 0; i < list.length; i += 1) visit(list[i]!);
-    };
-    for (let i = 0; i < tops.length; i += 1) visit(tops[i]!);
-    first.sort((a, b) => a.tab - b.tab);
-    const out: Stop[] = [];
-    for (const entry of first) for (const stop of entry.stops) out.push(stop);
-    for (const stops of rest) for (const stop of stops) out.push(stop);
-    return out;
-  }
-
-  /**
-   * Where Tab moves the focus from `from` in `order`: null when it holds no stop, undefined when this world cannot
-   * work it out. Past the last stop it goes round to the first.
-   */
-  function stepFrom(order: Stop[], from: Element | null, fromAt: number, back: boolean): Stop | null | undefined {
-    if (order.length === 0) return null;
-    const wrap = back ? order[order.length - 1]! : order[0]!;
-    if (from === null || from === document.body || from === document.documentElement) return wrap;
-    const at = order.findIndex((stop) => stop.el === from && stop.hides !== true);
-    if (at !== -1) return order[at + (back ? -1 : 1)] ?? wrap;
-    const page = from === from.ownerDocument.body || from === from.ownerDocument.documentElement;
-    // A frame's document with no focus of its own: Shift+Tab goes to its last stop, which this order does not mark.
-    if (fromAt === -1 || (page && back)) return undefined;
-    // An element that cannot hold the focus itself stands for a closed shadow root that holds it.
-    if (!page && !tabKind(from) && (from as HTMLElement).isContentEditable !== true) return undefined;
-    // Focused with no stop of its own (a negative tabindex): the next stop in tree order; going back, a closed shadow
-    // root's stops come before its host's own.
-    let near: Stop | null = null;
-    for (const stop of order) {
-      const after = stop.at > fromAt;
-      if (after !== back && (near === null || (back ? stop.at >= near.at : stop.at < near.at))) near = stop;
-    }
-    return near ?? wrap;
-  }
-
-  /**
-   * Where Tab moves the focus from `from`, as the browser's sequential focus navigation does, through same-origin
-   * frames, open shadow roots and slots, and only inside an open modal dialog: `to` null when the page has no stop;
-   * undefined when this world cannot work it out, since the focus or the next stop is in a document it cannot read,
-   * or the focus is in a shadow root it cannot enter. `passed`: the elements on the way that may hold a closed shadow
-   * root, whose stops the browser's own Tab would go to first.
-   */
-  function nextStop(from: Element | null, back: boolean): { to: HTMLElement | null; passed: Element[] } | undefined {
-    if (from !== null && OPAQUE_TAGS.has(from.localName)) return undefined;
-    const modal = modalDialog(document);
-    if (modal === undefined) return undefined;
-    const start = modal ?? document.documentElement;
-    if (start === null) return { to: null, passed: [] };
-    const walk: TabWalk = { from, fromAt: -1, count: 0, lost: false };
-    let order: Stop[];
-    try {
-      order = tabScope([start], walk, 0);
-    } catch (error) {
-      if (!(error instanceof RangeError)) throw error;
-      return undefined;
-    }
-    if (walk.lost) return undefined;
-    const to = stepFrom(
-      order.filter((stop) => stop.hides !== true),
-      from,
-      walk.fromAt,
-      back,
-    );
-    if (to === undefined || to?.opaque === true) return undefined;
-    const passed: Element[] = [];
-    let here = stepFrom(order, from, walk.fromAt, back);
-    while (here !== null && here !== undefined && here.hides === true && passed.length <= TAB_HOSTS_MAX) {
-      passed.push(here.el);
-      here = order[order.indexOf(here) + (back ? -1 : 1)] ?? (back ? order[order.length - 1]! : order[0]!);
-    }
-    // Too many to ask about, or the order with them reaches another stop: the way cannot be told.
-    if (passed.length > TAB_HOSTS_MAX || here !== to) return undefined;
-    return { to: to === null ? null : to.el, passed };
-  }
-
   /** An element this world sees with no shadow root that may hold a closed one: a name `attachShadow` takes. */
   function mayHideRoot(el: Element | null): el is Element {
     if (el === null || el.shadowRoot !== null) return false;
@@ -1723,29 +1651,12 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return SHADOW_HOST_TAGS.has(tag) || tag.includes('-');
   }
 
-  /**
-   * A Tab from `from` as {@link nextStop} works it out, with the elements of it that may hold a closed shadow root,
-   * where the browser's own Tab would go in: the focus, which stands for one that holds it, those passed on the way,
-   * and the next stop.
-   */
-  function tabPlan(from: Element | null, back: boolean): { to: HTMLElement | null; hosts: Element[] } | undefined {
-    const next = nextStop(from, back);
-    if (next === undefined) return undefined;
-    const hosts: Element[] = [];
-    for (const el of [from, ...next.passed, next.to]) if (mayHideRoot(el) && !hosts.includes(el)) hosts.push(el);
-    return { to: next.to, hosts };
-  }
-
   /** The elements of the last {@link keyHosts}, which MAIN found to hold no closed shadow root before the key. */
   let keyChecked: Element[] | null = null;
 
-  function keyHosts(name: string): Element[] {
-    const active = activeDeep();
-    const target = active ?? document.body;
+  function keyHosts(): Element[] {
+    const target = activeDeep() ?? document.body;
     const hosts = mayHideRoot(target) ? [target] : [];
-    if (name === 'Tab' || name === 'Shift+Tab') {
-      for (const el of tabPlan(active, name === 'Shift+Tab')?.hosts ?? []) if (!hosts.includes(el)) hosts.push(el);
-    }
     keyChecked = hosts;
     return hosts;
   }
@@ -1875,7 +1786,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return null;
   }
 
-  function pageKey(key: PageKey, typed?: number): { done: 'focus' | 'submit' | 'keys' | 'none' | 'refused' } {
+  function pageKey(key: PageKey, typed?: number): { done: 'submit' | 'keys' | 'none' | 'refused' } {
     const checked = keyChecked;
     keyChecked = null;
     const active = activeDeep();
@@ -1888,22 +1799,6 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     if (target !== null && (keyBlocked(target) || OPAQUE_TAGS.has(target.localName))) return { done: 'refused' };
     // Focus inside a closed shadow root shows here as its host, where page events would go instead.
     if (mayHideRoot(target) && (checked === null || !checked.includes(target))) return { done: 'refused' };
-    if (key.name === 'Tab' || key.name === 'Shift+Tab') {
-      const back = key.name === 'Shift+Tab';
-      // Only a plan whose elements MAIN checked for a closed shadow root this world cannot see into.
-      const seen = (plan: ReturnType<typeof tabPlan>): plan is NonNullable<typeof plan> =>
-        plan !== undefined && plan.hosts.every((el) => checked !== null && checked.includes(el));
-      // A Tab whose next stop this world cannot work out goes nowhere: its events alone would move nothing.
-      if (!seen(tabPlan(active, back))) return { done: 'refused' };
-      // A page that cancels the key down keeps the focus where it is, as a focus trap does.
-      const go = target === null || keyEvent(target, 'keydown', key);
-      // Asked again: the key down's handlers can move the focus or change the page.
-      const plan = go ? tabPlan(activeDeep(), back) : undefined;
-      const to = seen(plan) ? plan.to : undefined;
-      if (to !== null && to !== undefined) to.focus();
-      if (target !== null) keyEvent(activeDeep() ?? target, 'keyup', key);
-      return { done: go && to !== undefined ? 'focus' : 'keys' };
-    }
     if (key.name === 'Enter' && isTextField(active) && active.form !== null) {
       return submitImplicitly(active, active.form, key, same);
     }
@@ -2027,11 +1922,13 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
   const PART_MIN_CHARS = 200;
 
   /**
-   * The page as steps for the Control Panel's Markdown, from the live flat tree as this world sees it: each shown text
-   * node's data, the start and end of each {@link READ_TAGS} element, and each HTML `a` with an `href` as this world's
-   * `href` getter reads it, the address the tab goes to. An element of {@link READ_SKIP}, or one not shown, is left out
-   * with all inside it; so are closed shadow roots and frames. The steps are those of the first main part (`main` or
-   * `role="main"`), else the first `article`, else the body; one with too little text gives the body's.
+   * The page as steps for the Control Panel's Markdown, from the live flat tree as this world sees it: each text node
+   * Chromium lays out (white space where its parent lays out), the start and end of each {@link READ_TAGS} element,
+   * and each HTML `a` with an `href` as this world's `href` getter reads it, the address the tab goes to. An element of
+   * {@link READ_SKIP}, or one not shown, is left out with all inside it; so are closed shadow roots, frames, and what a
+   * `content-visibility: hidden` part (a closed details past its summary, `hidden=until-found`) skips. The steps are
+   * those of the first main part (`main` or `role="main"`), else the first `article`, else the body; one with too
+   * little text gives the body's.
    */
   function read(): PageRead {
     const steps: ReadStep[] = [];
@@ -2076,18 +1973,34 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       return el.childNodes;
     }
 
-    function visit(el: Element): void {
+    /**
+     * `open`: the element's flat-tree parent lays out its children. Chromium lays out a part `content-visibility` skips
+     * for a Range all the same, so a node with no box of its own (text, `display: contents`) is read only where it is
+     * open, and laid out.
+     */
+    function visit(el: Element, open: boolean): void {
       visits += 1;
       if (visits > caps.readVisitMax || (visits % 512 === 0 && win.performance.now() > deadline)) {
         cut = true;
         return;
       }
       const tag = el.localName;
-      if (READ_SKIP.has(tag) || !m.shown(el)) return;
+      if (!open || READ_SKIP.has(tag) || !m.shown(el)) return;
+      const style = m.style(el);
+      // With no box, its `content-visibility` does nothing: it lays out its children where its parent does.
+      const boxless = style.display === 'contents';
+      const lays = boxless || style.contentVisibility !== 'hidden';
+      // A details lays out its first summary child itself, and the rest in its content part.
+      let rest = lays;
+      if (tag === 'details' && lays) {
+        const part = m.style(el, '::details-content');
+        rest = part.display !== 'none' && part.contentVisibility !== 'hidden';
+      }
       const block = READ_TAGS.has(tag) ? (tag as ReadTag) : null;
       if (block !== null && !push({ t: 'open', tag: block }, 0)) return;
       let linked = false;
-      if (tag === 'a' && el.namespaceURI === XHTML && el.hasAttribute('href')) {
+      // An `a` holds no shadow root, so a Range over it covers its flat-tree children.
+      if (tag === 'a' && el.namespaceURI === XHTML && el.hasAttribute('href') && (!boxless || m.laid(el))) {
         const href = (el as HTMLAnchorElement).href;
         if (href.length <= caps.urlMaxChars) {
           if (!push({ t: 'link', href }, href.length)) return;
@@ -2104,10 +2017,20 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
         parts.article = part;
       }
       const list = readKids(el);
+      let summary = tag === 'details';
       for (let i = 0; i < list.length && !cut; i += 1) {
         const node = list[i]!;
-        if (node.nodeType === 1) visit(node as Element);
-        else if (node.nodeType === 3 && node.nodeValue !== null && node.nodeValue !== '') pushText(node.nodeValue);
+        let here = rest;
+        const child = node.nodeType === 1 ? (node as Element) : null;
+        if (summary && child !== null && child.localName === 'summary' && child.namespaceURI === XHTML) {
+          here = lays;
+          summary = false;
+        }
+        if (child !== null) visit(child, here);
+        else if (node.nodeType === 3 && node.nodeValue !== null && node.nodeValue !== '' && here) {
+          // White space between flex, grid or block items has no box, and holds the space between their words.
+          if (blank(node.nodeValue) || m.laid(node)) pushText(node.nodeValue);
+        }
       }
       if (part !== null) {
         part.to = steps.length;
@@ -2119,7 +2042,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
 
     const start = document.body ?? document.documentElement;
     try {
-      if (start !== null) visit(start);
+      if (start !== null) visit(start, true);
     } catch (error) {
       if (!(error instanceof RangeError)) throw error;
       cut = true;
@@ -2188,6 +2111,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     point,
     reveal,
     hits,
+    hitHosts,
     capturedAway,
     releasedAway,
     type,

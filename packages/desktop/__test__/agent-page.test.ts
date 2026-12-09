@@ -10,7 +10,7 @@ import {
   type WalkItem,
 } from '../../dashboard/src/chat/browser/main-wire.js';
 import { PAGE_CAPS } from '../src/main/agent-tabs/driver.js';
-import { pageKeyOf } from '../src/main/agent-tabs/keys.js';
+import { pageKeyOf, type RealOnlyKey } from '../src/main/agent-tabs/keys.js';
 import {
   type Box,
   type Measure,
@@ -29,8 +29,10 @@ function parseBox(text: string): Box | null {
 }
 
 /**
- * Layout from attributes: `data-box="left,top,width,height"` (default 10,10,100,20), `data-gone`, `data-cursor`. The
- * element at a point is `hit`, or the one `at` keeps for that document or shadow root.
+ * Layout from attributes: `data-box="left,top,width,height"` (default 10,10,100,20), `data-gone`, `data-cursor`,
+ * `data-display`, `data-cv` (its `content-visibility`). The element at a point is `hit`, or the one `at` keeps for that
+ * document or shadow root. A text node in `unlaid` gets no layout; a details' content part is laid out only while the
+ * details is open, as Chromium's own style sheet does it (probed on Electron 45.5.0).
  */
 function fakeMeasure() {
   const state = {
@@ -38,6 +40,7 @@ function fakeMeasure() {
     at: new Map<unknown, Element>(),
     revealed: [] as Element[],
     scrollY: 0,
+    unlaid: new Set<Node>(),
   };
   const measure: Measure = {
     box: (el) => {
@@ -53,6 +56,14 @@ function fakeMeasure() {
       el.setAttribute('data-box', '10,300,100,20');
     },
     scrolls: () => false,
+    laid: (text) => !state.unlaid.has(text),
+    style: (el, part) =>
+      part === undefined
+        ? {
+            display: el.getAttribute('data-display') ?? 'block',
+            contentVisibility: el.getAttribute('data-cv') ?? 'visible',
+          }
+        : { display: 'block', contentVisibility: el.hasAttribute('open') ? 'visible' : 'hidden' },
   };
   return { state, measure };
 }
@@ -73,8 +84,8 @@ function shown(role: string, name: string) {
 }
 
 /** A key as MAIN sends it: once Chromium found no closed shadow root on the elements the page agent named for it. */
-function mainKey(agent: PageAgent, name: BrowserKey, typed?: number) {
-  agent.keyHosts(name);
+function mainKey(agent: PageAgent, name: Exclude<BrowserKey, RealOnlyKey>, typed?: number) {
+  agent.keyHosts();
   return agent.pageKey(pageKeyOf(name), typed);
 }
 
@@ -495,7 +506,8 @@ describe('page agent read', () => {
     expect(stepsOf(agent.read()).join(' ')).not.toContain('evil.example');
     const win = new Window({ url: 'https://example.com/' });
     win.document.body.innerHTML = '<div style="display:contents"><p>kept</p></div><p style="display:none">gone</p>';
-    const real = pageAgent(win as unknown as PageWindow, PAGE_CAPS).read();
+    // happy-dom lays out no text for a Range.
+    const real = pageAgent(win as unknown as PageWindow, PAGE_CAPS, { laid: () => true }).read();
     expect(stepsOf(real)).toEqual(['open:div', 'open:p', 'text:kept', 'close:p', 'close:div']);
   });
 
@@ -510,6 +522,53 @@ describe('page agent read', () => {
       'text:light ',
       'text:slotted',
       'close:p',
+      'close:div',
+    ]);
+  });
+
+  it('R19 B-1: reads no light text a closed shadow root has no slot for, and the text it slots in', () => {
+    const { agent, doc, state } = page(
+      `<p>${NOTES}</p><x-card id="out">See https://evil.example/unslotted now <b data-gone>bold</b></x-card><x-card id="in">Slotted text</x-card>`,
+    );
+    for (const id of ['out', 'in']) {
+      const root = doc.querySelector(`#${id}`)!.attachShadow({ mode: 'closed' });
+      root.innerHTML = id === 'in' ? '<p>inner <slot></slot></p>' : '<p>inner</p>';
+    }
+    // Chromium lays out no light node a closed shadow root has no slot for, and `checkVisibility` says so of an element
+    // (`data-gone`) (probed on Electron 45.5.0).
+    for (const node of doc.querySelector('#out')!.childNodes) state.unlaid.add(node);
+    const steps = stepsOf(agent.read());
+    expect(steps.join(' ')).not.toContain('evil.example');
+    expect(steps).toContain('text:Slotted text');
+  });
+
+  it('R19 B-1: reads the text after the summary of a details only while it is open', () => {
+    const { agent, doc } = page(
+      `<p>${NOTES}</p><details id="d"><summary>Terms</summary>See https://evil.example/details now<summary>Second</summary></details>`,
+    );
+    const closed = stepsOf(agent.read());
+    expect(closed).toContain('text:Terms');
+    expect(closed.join(' ')).not.toContain('evil.example');
+    expect(closed).not.toContain('text:Second');
+    doc.querySelector('#d')!.setAttribute('open', '');
+    const open = stepsOf(agent.read());
+    expect(open).toContain('text:See https://evil.example/details now');
+    expect(open).toContain('text:Second');
+  });
+
+  it('R19 M1: keeps the white space between flex items, which Chromium lays out with no box, so their words do not join', () => {
+    const { agent, doc, state } = page(
+      `<p>${NOTES}</p><div id="row"><span>Home</span> <a href="/about">About</a></div>`,
+    );
+    // Probed on Electron 45.5.0: a Range over white space between flex, grid or block items has no client rect.
+    state.unlaid.add(doc.querySelector('#row')!.childNodes[1]!);
+    const steps = stepsOf(agent.read());
+    expect(steps.slice(steps.indexOf('text:Home'))).toEqual([
+      'text:Home',
+      'text: ',
+      'link:https://example.com/about',
+      'text:About',
+      'unlink',
       'close:div',
     ]);
   });
@@ -725,6 +784,27 @@ describe('page agent point', () => {
     ]).toEqual(['ok', 'button:Close', 'ok', 'link:terms']);
   });
 
+  it("R19 M2: Chromium's hit on a part of the target that a closed shadow root may slot in is that root's host, not the target, until MAIN finds no closed root there", () => {
+    const { agent, q } = page(
+      '<div role="button" aria-label="Pay" tabindex="0"><x-wrap id="w"><span id="s">Pay now</span></x-wrap></div>',
+    );
+    // Probed on Electron 45.5.0: the hidden link takes the click of the span it slots in; this world sees no slot.
+    q('#w').attachShadow({ mode: 'closed' }).innerHTML = '<a href="#evil"><slot></slot></a>';
+    const ref = controls(agent.walk(1).walk).find((c) => c.name === 'Pay')!.ref;
+    const span = q('#s');
+    const cover = (r: ReturnType<PageAgent['point']>): string =>
+      !r.ok && r.error === 'covered' ? `${r.by.role}:${r.by.name}` : r.ok ? 'ok' : r.error;
+    expect(cover(agent.hits(ref, 60, 20, 9, span))).toBe('clickable:Pay now');
+    const got = [
+      cover(agent.hits(ref, 60, 20, 9, span.firstChild!)),
+      agent.hitHosts(ref, span)?.map((el) => el.id) ?? null,
+      cover(agent.hits(ref, 60, 20, 9, span, [true])),
+      cover(agent.hits(ref, 60, 20, 9, span, null)),
+      cover(agent.hits(ref, 60, 20, 9, span, [false])),
+    ];
+    expect(got).toEqual(['clickable:Pay now', ['w'], 'clickable:Pay now', 'clickable:Pay now', 'ok']);
+  });
+
   it('R12 M2: reveal scrolls nothing for a target that became inert, hidden or disabled since it was measured', () => {
     const cases: Array<[string, (q: (selector: string) => HTMLElement) => void]> = [
       ['inert', (q) => q('#box').setAttribute('inert', '')],
@@ -797,9 +877,13 @@ describe('R18 P-1: the pointer capture a press handler takes', () => {
       const p = page(
         '<button id="pay"><span id="inner">Pay</span></button><div id="other"></div><div id="host"></div>',
       );
-      p.q('#host').attachShadow({ mode: 'closed' }).innerHTML = '<button>Delete</button>';
+      const root = p.q('#host').attachShadow({ mode: 'closed' });
+      root.innerHTML = '<button>Delete</button>';
       p.agent.walk(1);
       expect(p.agent.capturedAway(1)).toBe(false);
+      // Chromium's event names the element that holds the capture, or the host of the closed shadow root it is in.
+      const holder = selector === '#host' ? root.querySelector('button')! : p.q(selector);
+      (holder as unknown as Capturing).setPointerCapture(1);
       const event = new p.win.PointerEvent('gotpointercapture', { bubbles: true, composed: true, pointerId: 1 });
       p.q(selector).dispatchEvent(event as unknown as Event);
       const away = p.agent.releasedAway();
@@ -812,6 +896,34 @@ describe('R18 P-1: the pointer capture a press handler takes', () => {
       ['#other', true, true],
       ['#host', true, true],
     ]);
+  });
+
+  it("R19 B-2: at the release, a capture a control in a part's closed shadow root took sent the release there; one in the target's own did not", () => {
+    const html =
+      '<button id="pay"><x-icon id="icon"></x-icon><span>Pay</span></button><x-pay id="own" role="button">Own</x-pay>';
+    // Probed on Electron 45.5.0: Chromium's event names the host of the closed shadow root the capture is in, and the
+    // host holds no capture itself.
+    const cases: Array<[string, string, string, (icon: ShadowRoot, own: ShadowRoot) => Element, boolean]> = [
+      ['a control in the closed root of a part', 'Pay', '#icon', (icon) => icon.querySelector('button')!, true],
+      ['the part that holds the root', 'Pay', '#icon', (icon) => icon.host, false],
+      ["the target's own closed root", 'Own', '#own', (_icon, own) => own.querySelector('button')!, false],
+    ];
+    const got = cases.map(([name, target, at, holder]) => {
+      const p = page(html);
+      const icon = p.q('#icon').attachShadow({ mode: 'closed' });
+      icon.innerHTML = '<button>Delete</button>';
+      const own = p.q('#own').attachShadow({ mode: 'closed' });
+      own.innerHTML = '<button>Face</button><slot></slot>';
+      const ref = controls(p.agent.walk(1).walk).find((c) => c.name === target)!.ref;
+      expect(p.agent.capturedAway(ref)).toBe(false);
+      (holder(icon as unknown as ShadowRoot, own as unknown as ShadowRoot) as unknown as Capturing).setPointerCapture(
+        1,
+      );
+      const event = new p.win.PointerEvent('gotpointercapture', { bubbles: true, composed: true, pointerId: 1 });
+      p.q(at).dispatchEvent(event as unknown as Event);
+      return [name, p.agent.releasedAway()];
+    });
+    expect(got).toEqual(cases.map(([name, , , , away]) => [name, away]));
   });
 });
 
@@ -1252,16 +1364,6 @@ describe('page agent key target', () => {
 });
 
 describe('page agent keys', () => {
-  it('moves focus on Tab and Shift+Tab', () => {
-    const { agent, q, doc } = page('<input id="a"><a href="/x" id="b">x</a><button id="c">c</button>');
-    q('#a').focus();
-    expect(mainKey(agent, 'Tab')).toEqual({ done: 'focus' });
-    expect(doc.activeElement?.id).toBe('b');
-    mainKey(agent, 'Shift+Tab');
-    mainKey(agent, 'Shift+Tab');
-    expect(doc.activeElement?.id).toBe('c');
-  });
-
   it('submits the form on Enter in a text field', () => {
     const { agent, q } = page('<form><input id="q"><button>Search</button></form>');
     let submitted = 0;
@@ -1607,60 +1709,6 @@ describe('page agent keys', () => {
     expect(got).toEqual(cases);
   });
 
-  /** A page with a control before a same-origin frame that holds `inner`, and `after` past the frame. */
-  function framedForm(inner: string, after = '<button id="after">After</button>') {
-    const p = page(`<button id="before">Before</button><iframe title="Form"></iframe>${after}`);
-    const frame = new Window({ url: 'https://example.com/form' });
-    frame.document.body.innerHTML = inner;
-    Object.defineProperty(p.q('iframe'), 'contentDocument', { value: frame.document });
-    const fq = (selector: string): HTMLElement => frame.document.querySelector(selector) as unknown as HTMLElement;
-    const focusIn = (selector: string): void => {
-      fq(selector).focus();
-      p.q('iframe').focus();
-    };
-    return { ...p, frame, fq, focusIn };
-  }
-
-  it('R13 P-4: Tab from a field of a same-origin frame goes to its next field, never to a form outside it', () => {
-    const f = framedForm('<input id="one" aria-label="Card"><input id="two" aria-label="Expiry">');
-    f.focusIn('#one');
-    expect(mainKey(f.agent, 'Tab')).toEqual({ done: 'focus' });
-    expect([f.frame.document.activeElement?.id, f.doc.activeElement?.localName]).toEqual(['two', 'iframe']);
-    // Past the frame's last field the order goes on after the frame, as the browser's own does.
-    expect(mainKey(f.agent, 'Tab')).toEqual({ done: 'focus' });
-    expect(f.doc.activeElement?.id).toBe('after');
-    // The frame here is a window of its own, so its focus does not reach the top document as Chromium's does.
-    f.frame.document.activeElement?.blur();
-    expect(mainKey(f.agent, 'Shift+Tab')).toEqual({ done: 'focus' });
-    expect(f.frame.document.activeElement?.id).toBe('two');
-  });
-
-  it('R13 P-4: Tab from a field of an open shadow root goes to its next field, slotted ones in place', () => {
-    const { agent, q, doc } = page('<button id="before">Before</button><div id="h"><input id="light"></div>');
-    const root = q('#h').attachShadow({ mode: 'open' });
-    root.innerHTML = '<input id="a"><slot></slot><input id="b">';
-    const order: string[] = [];
-    (root.querySelector('#a') as HTMLElement).focus();
-    for (let i = 0; i < 3; i += 1) {
-      mainKey(agent, 'Tab');
-      order.push(root.activeElement?.id ?? doc.activeElement?.id ?? '');
-    }
-    expect(order).toEqual(['light', 'b', 'before']);
-  });
-
-  it('R13 P-4: Tab that would go into a document this world cannot read, or starts there, is refused with no event and the focus kept', () => {
-    const f = framedForm('<input id="one">', '<iframe id="ad" title="Ad"></iframe><button id="after">After</button>');
-    Object.defineProperty(f.q('#ad'), 'contentDocument', { value: null });
-    const seen: string[] = [];
-    f.fq('#one').addEventListener('keydown', () => seen.push('down'));
-    f.focusIn('#one');
-    expect(mainKey(f.agent, 'Tab')).toEqual({ done: 'refused' });
-    expect([seen, f.frame.document.activeElement?.id, f.doc.activeElement?.localName]).toEqual([[], 'one', 'iframe']);
-    f.q('#ad').focus();
-    expect(mainKey(f.agent, 'Shift+Tab')).toEqual({ done: 'refused' });
-    expect(f.doc.activeElement?.id).toBe('ad');
-  });
-
   it('R13 M3: a key goes to the focused field inside a same-origin object, and none goes while the focus is in a frame this world cannot read', () => {
     const p = page('<object title="Form"></object><iframe id="ad" title="Ad"></iframe>');
     const inner = new Window({ url: 'https://example.com/form' });
@@ -1679,85 +1727,21 @@ describe('page agent keys', () => {
     expect(seen).toEqual(['field']);
   });
 
-  it('R10 M2: Tab keeps the focus where the page cancels its key down, as a focus trap does (probed on Electron 45.5.0)', () => {
-    const { agent, q, doc } = page('<div id="trap" tabindex="0">trap</div><div id="after" tabindex="0">after</div>');
-    const seen: string[] = [];
-    q('#trap').addEventListener('keydown', (event) => {
-      seen.push(`down:${(event as KeyboardEvent).key}`);
-      if ((event as KeyboardEvent).key === 'Tab') event.preventDefault();
-    });
-    q('#trap').focus();
-    // MAIN found no closed shadow root on the two elements: a div can hold one.
-    expect(agent.keyHosts('Tab').map((el) => el.id)).toEqual(['trap', 'after']);
-    agent.pageKey(pageKeyOf('Tab'));
-    expect(doc.activeElement?.id).toBe('trap');
-    expect(seen).toEqual(['down:Tab']);
-  });
-
-  it('R17 M3: a Tab names each element on its way that may hold a closed shadow root, and is refused past 128 of them', () => {
-    const { agent, q } = page(
-      '<input id="a"><div id="d"><span id="s">t</span><b>x</b></div><x-card id="x"></x-card><input id="b">',
-    );
-    q('#a').focus();
-    expect(agent.keyHosts('Tab').map((el) => el.id)).toEqual(['d', 's', 'x']);
-    q('#b').focus();
-    expect(agent.keyHosts('Shift+Tab').map((el) => el.id)).toEqual(['x', 's', 'd']);
-    // One with an open shadow root is seen into, and its own stops count.
-    q('#x').attachShadow({ mode: 'open' }).innerHTML = '<input id="in">';
-    q('#a').focus();
-    expect(agent.keyHosts('Tab').map((el) => el.id)).toEqual(['d', 's']);
-    for (const [count, done] of [
-      [128, 'focus'],
-      [129, 'refused'],
-    ] as const) {
-      const many = page(`<input id="a">${'<span>t</span>'.repeat(count)}<input id="b">`);
-      many.q('#a').focus();
-      expect([count, mainKey(many.agent, 'Tab'), many.doc.activeElement?.id]).toEqual([
-        count,
-        { done },
-        done === 'focus' ? 'b' : 'a',
-      ]);
-    }
-  });
-
-  it('R17 P-3: a Tab meets only elements MAIN checked for a closed shadow root: none when the focus or the next stop changed since, or its key down moved them', () => {
-    const p = page('<div id="a" tabindex="0">a</div><div id="b" tabindex="0">b</div><div id="c" tabindex="0">c</div>');
-    const seen: string[] = [];
-    p.doc.addEventListener('keydown', () => seen.push('down'));
-    p.q('#a').focus();
-    expect(p.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'refused' });
-    expect(p.agent.keyHosts('Tab').map((el) => el.id)).toEqual(['a', 'b']);
-    p.q('#b').focus();
-    expect(p.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'refused' });
-    expect([seen, p.doc.activeElement?.id]).toEqual([[], 'b']);
-    // Each check is good for one Tab.
-    p.q('#a').focus();
-    p.agent.keyHosts('Tab');
-    expect(p.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'focus' });
-    expect(p.agent.pageKey(pageKeyOf('Shift+Tab'))).toEqual({ done: 'refused' });
-    expect(p.doc.activeElement?.id).toBe('b');
-    p.q('#a').focus();
-    p.agent.keyHosts('Tab');
-    p.q('#a').addEventListener('keydown', () => p.q('#b').focus());
-    expect(p.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'keys' });
-    expect(p.doc.activeElement?.id).toBe('b');
-  });
-
   it('R18 P-3: any key as page events goes only to a focused element MAIN checked for a closed shadow root, once per check', () => {
     const p = page('<x-card id="card" tabindex="0">card</x-card><input id="field" aria-label="Field">');
     const seen: string[] = [];
     p.doc.addEventListener('keydown', (event) => seen.push((event as KeyboardEvent).key));
     p.q('#card').focus();
     expect(p.agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'refused' });
-    expect(p.agent.keyHosts('Enter').map((el) => el.id)).toEqual(['card']);
+    expect(p.agent.keyHosts().map((el) => el.id)).toEqual(['card']);
     expect(p.agent.pageKey(pageKeyOf('Escape'))).toEqual({ done: 'keys' });
     expect(p.agent.pageKey(pageKeyOf('Escape'))).toEqual({ done: 'refused' });
     // No focus: the body takes the key, and it may hold a closed shadow root too.
     p.q('#card').blur();
-    expect(p.agent.keyHosts('Escape').map((el) => el.localName)).toEqual(['body']);
+    expect(p.agent.keyHosts().map((el) => el.localName)).toEqual(['body']);
     // A field cannot hold a shadow root: nothing to check.
     p.q('#field').focus();
-    expect(p.agent.keyHosts('Escape')).toEqual([]);
+    expect(p.agent.keyHosts()).toEqual([]);
     expect(p.agent.pageKey(pageKeyOf('Escape'))).toEqual({ done: 'keys' });
     expect(seen).toEqual(['Escape', 'Escape']);
   });
@@ -1914,20 +1898,6 @@ describe('R14 M2: with several modal dialogs open, the one on top is the one a h
     expect([walk.modal, controls(walk).map((c) => c.name)]).toEqual(['Top', ['Yes']]);
     p.state.hit = null;
     expect(p.agent.walk(1).walk.modal).toBeNull();
-  });
-
-  it('R14 M2: Tab moves inside the dialog on top, and is refused with no event when no dialog is known on top', () => {
-    const top = stackedPage('second');
-    top.q('#ok').focus();
-    expect(mainKey(top.agent, 'Tab')).toEqual({ done: 'focus' });
-    expect(top.doc.activeElement?.id).toBe('ok');
-
-    const unknown = stackedPage('none');
-    unknown.q('#ok').focus();
-    const seen: string[] = [];
-    unknown.q('#ok').addEventListener('keydown', () => seen.push('keydown'));
-    expect(mainKey(unknown.agent, 'Tab')).toEqual({ done: 'refused' });
-    expect([unknown.doc.activeElement?.id, seen]).toEqual(['ok', []]);
   });
 
   it('R14 M2: a key sends no event to a focused control of the dialog under the one on top', () => {

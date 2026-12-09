@@ -17,7 +17,7 @@ import type {
 } from '@mlx-node/dashboard';
 
 import { type AgentNavigation, classifyAgentNavigation } from '../window-policy.js';
-import { keyEvents, pageKeyOf, realKeyAllowed } from './keys.js';
+import { keyEvents, pageKeyOf } from './keys.js';
 import {
   AGENT_WORLD,
   CAPTURE_WAIT_MS,
@@ -361,6 +361,14 @@ const LINE_ROLES = new Set([
 
 /** The `reason:` of a real key held back; the host's `BROWSER_ERROR_REASONS['not-clickable']` holds the same words. */
 export const KEY_ELSEWHERE_REASON = "the focus may be in another site's frame";
+
+/**
+ * The `reason:` of a Tab with the app's focus elsewhere, which goes only as a real key; the host's
+ * `BROWSER_ERROR_REASONS['not-clickable']` holds the same words.
+ */
+export const TAB_IN_APP_REASON = 'the user is typing in the app; click the next item instead';
+/** A Tab held back as the app keeps its focus; never a reply's reason. */
+const IN_APP = 'in-app';
 
 /** The `reason:` of a click held back because Chromium's hit test found a node this world cannot reach. */
 export const CLICK_ELSEWHERE_REASON = "the click would land in another site's frame";
@@ -952,97 +960,128 @@ export function createDriver(deps: DriverDeps): Driver {
   }
 
   /**
-   * Whether a key as page events may go: Chromium finds no closed shadow root, which the page agent cannot see into, on
-   * any element the page agent names for it ({@link PageAgent.keyHosts}); false when that cannot be told.
+   * For each element of the page agent's list `listId`, whether Chromium finds a closed shadow root on it, which the
+   * page agent cannot see into; null when that cannot be told. Releases the list.
    */
-  async function keyClear(context: number, name: BrowserKey): Promise<boolean> {
+  async function closedRoots(listId: string): Promise<boolean[] | null> {
+    const ids: string[] = [];
     try {
-      const listId = await evaluateIn(context, `__mlx.keyHosts(${JSON.stringify(name)})`, { byValue: false });
-      if (typeof listId !== 'string') return false;
-      const ids: string[] = [];
-      try {
-        const listed = await send<{ result?: Array<{ name: string; value?: { objectId?: string; value?: unknown } }> }>(
-          'Runtime.getProperties',
-          { objectId: listId, ownProperties: true },
-        );
-        let length = -1;
-        for (const property of listed.result ?? []) {
-          const id = property.value?.objectId;
-          if (property.name === 'length') length = Number(property.value?.value);
-          else if (id !== undefined && property.name === String(ids.length)) ids.push(id);
-        }
-        if (ids.length !== length) return false;
-        const nodes = await Promise.all(
-          ids.map((objectId) =>
-            send<{ node?: { shadowRoots?: Array<{ shadowRootType?: string }> } }>('DOM.describeNode', {
-              objectId,
-              depth: 0,
-            }),
-          ),
-        );
-        return nodes.every(
-          (described) => !(described.node?.shadowRoots ?? []).some((root) => root.shadowRootType === 'closed'),
-        );
-      } finally {
-        for (const objectId of [listId, ...ids])
-          void send('Runtime.releaseObject', { objectId }).catch(() => undefined);
+      const listed = await send<{ result?: Array<{ name: string; value?: { objectId?: string; value?: unknown } }> }>(
+        'Runtime.getProperties',
+        { objectId: listId, ownProperties: true },
+      );
+      let length = -1;
+      for (const property of listed.result ?? []) {
+        const id = property.value?.objectId;
+        if (property.name === 'length') length = Number(property.value?.value);
+        else if (id !== undefined && property.name === String(ids.length)) ids.push(id);
       }
+      if (ids.length !== length) return null;
+      const nodes = await Promise.all(
+        ids.map((objectId) =>
+          send<{ node?: { shadowRoots?: Array<{ shadowRootType?: string }> } }>('DOM.describeNode', {
+            objectId,
+            depth: 0,
+          }),
+        ),
+      );
+      return nodes.map((described) =>
+        (described.node?.shadowRoots ?? []).some((root) => root.shadowRootType === 'closed'),
+      );
+    } catch {
+      return null;
+    } finally {
+      for (const objectId of [listId, ...ids]) void send('Runtime.releaseObject', { objectId }).catch(() => undefined);
+    }
+  }
+
+  /**
+   * Whether a key as page events may go: Chromium finds no closed shadow root on the focused element the page agent
+   * names for it ({@link PageAgent.keyHosts}); false when that cannot be told.
+   */
+  async function keyClear(context: number): Promise<boolean> {
+    try {
+      const listId = await evaluateIn(context, '__mlx.keyHosts()', { byValue: false });
+      if (typeof listId !== 'string') return false;
+      return (await closedRoots(listId))?.every((closed) => !closed) === true;
     } catch {
       return false;
     }
   }
 
   /**
+   * For each element the page agent names on the way from Chromium's hit `objectId` to the target `ref`
+   * ({@link PageAgent.hitHosts}), whether Chromium finds a closed shadow root on it; empty when it names none, null
+   * when that cannot be told.
+   */
+  async function hitRoots(objectId: string, ref: number): Promise<boolean[] | null> {
+    try {
+      const listed = await send<EvalResult>('Runtime.callFunctionOn', {
+        objectId,
+        functionDeclaration: 'function (ref) { return __mlx.hitHosts(ref, this); }',
+        arguments: [{ value: ref }],
+        returnByValue: false,
+      });
+      if (listed.exceptionDetails !== undefined) return null;
+      const listId = listed.result?.objectId;
+      if (listId === undefined) return listed.result?.value === null ? [] : null;
+      return await closedRoots(listId);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * Sends the key to the document of `hold`: null once it went, else why it did not; `refused` when the page events
-   * could not send it the way the browser's own key would. `typed`: the ref a type wrote into, which the focus must
-   * still be on, since the page's input handlers can move it into another form.
+   * could not send it the way the browser's own key would, and {@link IN_APP} for a Tab the app declined the focus
+   * for. `typed`: the ref a type wrote into, which the focus must still be on, since the page's input handlers can move
+   * it into another form.
    */
   async function key(
     name: BrowserKey,
     hold: Hold,
     control: OpControl,
     typed?: number,
-  ): Promise<AgentTabErrorCode | 'refused' | null> {
+  ): Promise<AgentTabErrorCode | 'refused' | typeof IN_APP | null> {
     const ref = typed === undefined ? '' : `, ${typed}`;
-    if (realKeyAllowed(name)) {
-      await cdp.ready();
-      const id = await control.focus();
-      if (id !== null) {
-        const events = keyEvents(name);
-        const frame: FrameWatch = { id: null, moved: false };
-        watched.add(frame);
-        let sent = 0;
-        try {
-          const context = await keyStaysHere(typed, frame);
-          for (const params of events) {
-            // The focus is asked again before each event. CDP cannot check and send at once: the page can still
-            // move the focus in the one round trip between this answer and the event's arrival.
-            const still = context !== null && (await keyStill(context));
-            const why = recheck(hold, control);
-            if (sent > 0) {
-              if (why !== null || !still || frame.moved) break;
-            } else {
-              if (why !== null) return why;
-              if (!still) return 'not-clickable';
-              if (frame.moved) return 'page-changed';
-              acted(control);
-            }
-            await send('Input.dispatchKeyEvent', params);
-            sent += 1;
+    await cdp.ready();
+    const id = await control.focus();
+    if (id !== null) {
+      const events = keyEvents(name);
+      const frame: FrameWatch = { id: null, moved: false };
+      watched.add(frame);
+      let sent = 0;
+      try {
+        const context = await keyStaysHere(typed, frame);
+        for (const params of events) {
+          // The focus is asked again before each event. CDP cannot check and send at once: the page can still
+          // move the focus in the one round trip between this answer and the event's arrival.
+          const still = context !== null && (await keyStill(context));
+          const why = recheck(hold, control);
+          if (sent > 0) {
+            if (why !== null || !still || frame.moved) break;
+          } else {
+            if (why !== null) return why;
+            if (!still) return 'not-clickable';
+            if (frame.moved) return 'page-changed';
+            acted(control);
           }
-        } finally {
-          watched.delete(frame);
-          control.keyDone(id);
+          await send('Input.dispatchKeyEvent', params);
+          sent += 1;
         }
-        // A key down whose key up was held back, as the focus left, or an ack that came with another document on the
-        // page or in the focused frame, leaves the key half sent or its reach unknown: it may have done something, it
-        // is not a pressed key.
-        return sent === events.length && world !== null && world.doc === hold.doc && !frame.moved ? null : 'timeout';
+      } finally {
+        watched.delete(frame);
+        control.keyDone(id);
       }
+      // A key down whose key up was held back, as the focus left, or an ack that came with another document on the
+      // page or in the focused frame, leaves the key half sent or its reach unknown: it may have done something, it
+      // is not a pressed key.
+      return sent === events.length && world !== null && world.doc === hold.doc && !frame.moved ? null : 'timeout';
     }
+    if (name === 'Tab' || name === 'Shift+Tab') return IN_APP;
     await cdp.ready();
     const current = await ensureWorld();
-    if (!(await keyClear(current.context, name))) return 'refused';
+    if (!(await keyClear(current.context))) return 'refused';
     const why = recheck(hold, control);
     if (why !== null) return why;
     acted(control);
@@ -1224,15 +1263,18 @@ export function createDriver(deps: DriverDeps): Driver {
     }).catch(() => null);
     const objectId = resolved?.object?.objectId;
     if (objectId === undefined) return CLICK_ELSEWHERE_REASON;
+    // A closed shadow root on the way up to the target may slot the node in under a control of its own.
+    const roots = await hitRoots(objectId, ref);
     const check = async (): Promise<PointResult> => {
       const result = await send<EvalResult>('Runtime.callFunctionOn', {
         objectId,
-        functionDeclaration: 'function (ref, x, y, next) { return __mlx.hits(ref, x, y, next, this); }',
+        functionDeclaration: 'function (ref, x, y, next, held) { return __mlx.hits(ref, x, y, next, this, held); }',
         arguments: [
           { value: ref },
           { value: docX - scrolled.pageX },
           { value: docY - scrolled.pageY },
           { value: control.next },
+          { value: roots },
         ],
         returnByValue: true,
       });
@@ -1497,6 +1539,7 @@ export function createDriver(deps: DriverDeps): Driver {
     const { doc } = await ensureWorld();
     const why = await key(name, { origin, doc, at }, control);
     if (why === 'refused') return failWithList('not-clickable', null, from, control);
+    if (why === IN_APP) return failWithList('not-clickable', TAB_IN_APP_REASON, from, control);
     if (why === 'not-clickable') return failWithList(why, KEY_ELSEWHERE_REASON, from, control);
     if (why === 'page-changed') return failWithList(why, null, from, control);
     if (why !== null) return fail(why, null, from);

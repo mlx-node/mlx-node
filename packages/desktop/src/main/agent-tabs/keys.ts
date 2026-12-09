@@ -1,8 +1,8 @@
 /**
  * The keys `browser_press` and `browser_type … press` send. CDP keys go to whatever the embedder has focused, so a real
  * key goes only while the SPA holds its key guard with the agent tab focused; otherwise the page gets events from the
- * page agent instead. Tab and Shift+Tab always go as page events: a real Tab on the page's last field moves the app's
- * focus out of the tab.
+ * page agent instead, but for Tab and Shift+Tab, which go only as real keys: as page events they move no focus. A real
+ * Tab on the page's last field moves the app's focus out of the tab, as the user's own does.
  */
 
 import type { BrowserKey } from '@mlx-node/dashboard';
@@ -46,13 +46,11 @@ export function keyEvents(name: BrowserKey): [Record<string, unknown>, Record<st
   ];
 }
 
-/** True when the key may go as a real key; false sends it as page events. */
-export function realKeyAllowed(name: BrowserKey): boolean {
-  return name !== 'Tab' && name !== 'Shift+Tab';
-}
+/** A key that goes only as a real key. */
+export type RealOnlyKey = 'Tab' | 'Shift+Tab';
 
 /** The key as the page agent dispatches it. */
-export function pageKeyOf(name: BrowserKey): PageKey {
+export function pageKeyOf(name: Exclude<BrowserKey, RealOnlyKey>): PageKey {
   const k = KEY_TABLE[name];
   return { name, key: k.key, code: k.code, keyCode: k.windowsVirtualKeyCode, shift: (k.modifiers & 8) !== 0 };
 }

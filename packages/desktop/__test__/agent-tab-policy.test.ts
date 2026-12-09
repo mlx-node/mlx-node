@@ -47,9 +47,10 @@ import {
   PAGE_MOVED_REASON,
   SENT_CRASH_REASON,
   SENT_TIMEOUT_REASON,
+  TAB_IN_APP_REASON,
   TEXT_NOT_TAKEN_REASON,
 } from '../src/main/agent-tabs/driver.js';
-import { KEY_TABLE, keyEvents, pageKeyOf, realKeyAllowed } from '../src/main/agent-tabs/keys.js';
+import { KEY_TABLE, keyEvents } from '../src/main/agent-tabs/keys.js';
 import * as limits from '../src/main/agent-tabs/limits.js';
 import { type Measure, type PageAgent, type PageRead, pageAgent } from '../src/main/agent-tabs/page-agent.js';
 import { createPeekLink, type PeekLink } from '../src/main/agent-tabs/peek-link.js';
@@ -384,12 +385,6 @@ describe('keys', () => {
     expect(keyEvents('Space')[0]).toMatchObject({ key: ' ', code: 'Space', text: ' ' });
     expect(keyEvents('Shift+Tab')[0]).toMatchObject({ key: 'Tab', modifiers: 8 });
     expect(keyEvents('Escape')[0]).not.toHaveProperty('text');
-  });
-
-  it('sends Tab and Shift+Tab as page events only', () => {
-    for (const name of wire.BROWSER_KEYS)
-      expect(realKeyAllowed(name), name).toBe(name !== 'Tab' && name !== 'Shift+Tab');
-    expect(pageKeyOf('Shift+Tab')).toEqual({ name: 'Shift+Tab', key: 'Tab', code: 'Tab', keyCode: 9, shift: true });
   });
 });
 
@@ -980,7 +975,7 @@ describe("R9 P-4: a page's own title or address never makes the Control Panel dr
     win.document.querySelector('#q')!.addEventListener('input', () => {
       win.document.title = 'T'.repeat(HUGE);
     });
-    const measure: Measure = {
+    const measure: Partial<Measure> = {
       box: () => ({ left: 10, top: 10, width: 100, height: 20 }),
       view: () => ({ w: 1000, h: 800, x: 0, y: 0 }),
       shown: () => true,
@@ -988,6 +983,7 @@ describe("R9 P-4: a page's own title or address never makes the Control Panel dr
       at: () => null,
       reveal: () => undefined,
       scrolls: () => false,
+      laid: () => true,
     };
     let agent: PageAgent | null = null;
     const send = async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
@@ -1109,7 +1105,12 @@ describe('C-1: a read MAIN cut inside an address teaches the ledger no part of i
   function pageRead(readCharsMax = PAGE_CAPS.readCharsMax): PageRead {
     const win = new Window({ url: 'https://example.com/' });
     win.document.body.innerHTML = BODY;
-    const agent = pageAgent(win as unknown as globalThis.Window & typeof globalThis, { ...PAGE_CAPS, readCharsMax });
+    // happy-dom lays out no text for a Range.
+    const agent = pageAgent(
+      win as unknown as globalThis.Window & typeof globalThis,
+      { ...PAGE_CAPS, readCharsMax },
+      { laid: () => true },
+    );
     return agent.read();
   }
 
@@ -1180,12 +1181,18 @@ describe('R-1: a read teaches the ledger only what the live page shows, live and
 
   /**
    * MAIN's read of a happy-dom page with `body`, by the real page agent and driver, its caps `caps`; `[hidden]` hides
-   * as Chromium's own style sheet makes it.
+   * as Chromium's own style sheet makes it. happy-dom lays out no text for a Range: `measure` says what is laid out.
    */
-  function domDriver(body: string, caps: Partial<typeof PAGE_CAPS> = {}): Driver {
+  function domDriver(
+    body: string,
+    caps: Partial<typeof PAGE_CAPS> = {},
+    measure: Partial<Measure> = { laid: () => true },
+    ready?: (doc: Document) => void,
+  ): Driver {
     const win = new Window({ url: 'https://shop.example/notes' });
     win.document.head.innerHTML = '<style>[hidden]{display:none}</style>';
     win.document.body.innerHTML = body;
+    ready?.(win.document as unknown as Document);
     let agent: PageAgent | null = null;
     const send = async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
       if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
@@ -1193,7 +1200,7 @@ describe('R-1: a read teaches the ledger only what the live page shows, live and
       if (method !== 'Runtime.evaluate') return {};
       const expression = String(params.expression);
       if (expression.includes('globalThis.__mlx =')) {
-        agent = pageAgent(win as unknown as globalThis.Window & typeof globalThis, { ...PAGE_CAPS, ...caps });
+        agent = pageAgent(win as unknown as globalThis.Window & typeof globalThis, { ...PAGE_CAPS, ...caps }, measure);
         return { result: { value: agent.doc } };
       }
       // oxlint-disable-next-line no-implied-eval -- runs MAIN's expression on the page agent, as the isolated world does.
@@ -1282,6 +1289,37 @@ describe('R-1: a read teaches the ledger only what the live page shows, live and
       expect(ledger.has(SHOWN)).toBe(true);
       expect(ledger.has('https://evil.example/hidden-link')).toBe(false);
       expect(ledger.has('https://evil.example/hidden-text')).toBe(false);
+    }
+    expect(reload.members()).toEqual(live.members());
+  });
+
+  it('R19 B-1: a read teaches no address of light text a closed shadow root has no slot for, or of a closed details past its summary, live and on reload', async () => {
+    const body = `${NOTES}<p><a href="${SHOWN}">Shop</a></p><x-card>See https://evil.example/unslotted today.</x-card><details><summary>Terms</summary>See https://evil.example/details today.</details>`;
+    // Chromium (probed on Electron 45.5.0): no layout for light text a closed shadow root has no slot for; a closed
+    // details' content part is `content-visibility: hidden`, which a Range over its text still gets a layout in.
+    const measure: Partial<Measure> = {
+      box: () => ({ left: 10, top: 10, width: 100, height: 20 }),
+      view: () => ({ w: 1000, h: 800, x: 0, y: 0 }),
+      shown: (el) => el.checkVisibility(),
+      cursor: () => 'auto',
+      at: () => null,
+      reveal: () => undefined,
+      scrolls: () => false,
+      laid: (text) => text.parentElement?.localName !== 'x-card',
+      style: (el, part) => ({
+        display: 'block',
+        contentVisibility: part === undefined || el.hasAttribute('open') ? 'visible' : 'hidden',
+      }),
+    };
+    const closeCard = (doc: Document): void => {
+      doc.querySelector('x-card')!.attachShadow({ mode: 'closed' }).innerHTML = '<p>Card</p>';
+    };
+    const { live, reload, text } = await ledgers(domDriver(body, {}, measure, closeCard));
+    expect(text).toContain('Terms');
+    for (const ledger of [live, reload]) {
+      expect(ledger.has(SHOWN)).toBe(true);
+      expect(ledger.has('https://evil.example/unslotted')).toBe(false);
+      expect(ledger.has('https://evil.example/details')).toBe(false);
     }
     expect(reload.members()).toEqual(live.members());
   });
@@ -1617,16 +1655,24 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
    * A happy-dom page whose listed button "Pay" may hold `inner` in a closed shadow root, under the real page agent.
    * The page agent's `elementFromPoint` stops at the host, as Chromium's does; `DOM.getNodeForLocation` is Chromium's
    * own hit test and finds `truth(inner, host)`: an element, or null for a node in another site's frame, which this
-   * world cannot resolve. The page is scrolled by `scroll`.
+   * world cannot resolve. The page is scrolled by `scroll`. `light`: the button's light children, and the closed shadow
+   * root each of its elements named holds, which `DOM.describeNode` finds as Chromium does.
    */
   function shadowTarget(
     inner: string | null,
     truth: (inner: Element | null, host: Element) => Element | null,
     scroll = { x: 0, y: 0 },
+    light: { html: string; closed: Record<string, string> } = { html: '', closed: {} },
   ) {
     const win = new Window({ url: 'https://example.com/' });
-    win.document.body.innerHTML = '<div role="button" aria-label="Pay" tabindex="0"></div>';
+    win.document.body.innerHTML = `<div role="button" aria-label="Pay" tabindex="0">${light.html}</div>`;
     const host = win.document.querySelector('div') as unknown as Element;
+    const closedHosts = new Set<unknown>();
+    for (const [selector, html] of Object.entries(light.closed)) {
+      const el = host.querySelector(selector) as unknown as HTMLElement;
+      el.attachShadow({ mode: 'closed' }).innerHTML = html;
+      closedHosts.add(el);
+    }
     let held: Element | null = null;
     if (inner !== null) {
       const root = (
@@ -1636,7 +1682,7 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
       held = root.firstElementChild;
     }
     const found = truth(held, host);
-    const measure: Measure = {
+    const measure: Partial<Measure> = {
       box: () => ({ left: 10, top: 10, width: 100, height: 20 }),
       view: () => ({ w: 1000, h: 800, x: scroll.x, y: scroll.y }),
       shown: () => true,
@@ -1646,7 +1692,7 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
       scrolls: () => false,
     };
     let agent: PageAgent | null = null;
-    const objects = new Map<string, Element>();
+    const objects = new Map<string, unknown>();
     const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
     const holds: Array<{ method: string; until: Promise<void> }> = [];
     const taps: Array<{ method: string; nth: number; run: () => void }> = [];
@@ -1681,7 +1727,25 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
         const fn = new Function('__mlx', `return (${String(params.functionDeclaration)});`)(agent) as (
           ...a: unknown[]
         ) => unknown;
-        return { result: { value: fn.apply(self, args) } };
+        const ran = fn.apply(self, args);
+        if (params.returnByValue !== false || ran === null || typeof ran !== 'object')
+          return { result: { value: ran } };
+        const objectId = `obj-${objects.size + 1}`;
+        objects.set(objectId, ran);
+        return { result: { objectId } };
+      }
+      if (method === 'Runtime.getProperties') {
+        const list = objects.get(String(params.objectId)) as unknown[];
+        const items = list.map((value, i) => {
+          const objectId = `obj-${objects.size + 1}`;
+          objects.set(objectId, value);
+          return { name: String(i), value: { type: 'object', objectId } };
+        });
+        return { result: [...items, { name: 'length', value: { type: 'number', value: list.length } }] };
+      }
+      if (method === 'DOM.describeNode') {
+        const node = objects.get(String(params.objectId));
+        return { node: { shadowRoots: closedHosts.has(node) ? [{ shadowRootType: 'closed' }] : [] } };
       }
       if (method !== 'Runtime.evaluate') return {};
       const expression = String(params.expression);
@@ -1737,13 +1801,15 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     /**
      * Chromium hands the capture to `to` as the release comes, before its pointerup: `gotpointercapture` there, which
      * listeners outside a closed shadow root see at its host. `to`: an element in a closed shadow root of another
-     * element, taken at the press; another element, taken after the last check before the release; or the target.
+     * element, taken at the press; another element, taken after the last check before the release; the target; or a
+     * button in the closed shadow root of a part of the target, taken at the press.
      */
-    const captureAtRelease = (to: 'closed' | 'late' | 'self'): void => {
-      const outside = win.document.createElement('div');
-      win.document.body.appendChild(outside);
+    const captureAtRelease = (to: 'closed' | 'late' | 'self' | 'part'): void => {
+      const outside = win.document.createElement(to === 'part' ? 'x-icon' : 'div');
+      if (to === 'part') host.appendChild(outside as unknown as Element);
+      else win.document.body.appendChild(outside);
       let taker = to === 'self' ? host : (outside as unknown as Element);
-      if (to === 'closed') {
+      if (to === 'closed' || to === 'part') {
         const root = (
           outside as unknown as {
             attachShadow(init: { mode: string }): { innerHTML: string; firstElementChild: Element };
@@ -1756,7 +1822,8 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
       if (to !== 'late') tap('Input.dispatchMouseEvent', 2, grab);
       tap('Input.dispatchMouseEvent', 3, () => {
         if (to === 'late') grab();
-        taker.dispatchEvent(
+        // happy-dom does not retarget: the event goes out at the host, as the page agent's listener sees it.
+        (to === 'part' ? (outside as unknown as Element) : taker).dispatchEvent(
           new win.PointerEvent('gotpointercapture', {
             bubbles: true,
             composed: true,
@@ -1770,7 +1837,8 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
 
   /**
    * The last commands before each mouse event of a click on "Pay": Chromium's hit test and the layout, sent together,
-   * then the check of the target, with its role and name, against the node that hit test found.
+   * then the check of the target, with its role and name, against the node that hit test found, with what Chromium
+   * found on the elements on its way that may hold a closed shadow root (none here).
    */
   const LAST_CHECKS = [
     { method: 'DOM.getNodeForLocation', params: { x: 60, y: 20, includeUserAgentShadowDOM: false } },
@@ -1779,7 +1847,7 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
       method: 'Runtime.callFunctionOn',
       params: expect.objectContaining({
         objectId: 'hit-1',
-        arguments: [{ value: 1 }, { value: 60 }, { value: 20 }, { value: expect.any(Number) }],
+        arguments: [{ value: 1 }, { value: 60 }, { value: 20 }, { value: expect.any(Number) }, { value: [] }],
       }),
     },
   ];
@@ -1930,7 +1998,8 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     const pressAt = page.index('Input.dispatchMouseEvent', 'mousePressed');
     const releaseAt = page.index('Input.dispatchMouseEvent', 'mouseReleased');
     const between = page.sent.slice(pressAt + 1, releaseAt).filter((s) => s.method !== 'Runtime.releaseObject');
-    expect(between.filter((s) => s.method === 'Runtime.callFunctionOn')).toHaveLength(3);
+    // The page agent names the elements on the hit's way, the first check, the last one, the capture check.
+    expect(between.filter((s) => s.method === 'Runtime.callFunctionOn')).toHaveLength(4);
     expect(between.slice(-4)).toEqual([...LAST_CHECKS, CAPTURE_CHECK]);
     expect(page.sent[releaseAt]!.params).toMatchObject({ x: 60, y: 20 });
   });
@@ -1951,7 +2020,7 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     expect(await clickPay(page)).toMatchObject({ ok: true });
     const moveAt = page.index('Input.dispatchMouseEvent', 'mouseMoved');
     const before = page.sent.slice(0, moveAt).filter((s) => s.method !== 'Runtime.releaseObject');
-    expect(before.filter((s) => s.method === 'Runtime.callFunctionOn')).toHaveLength(2);
+    expect(before.filter((s) => s.method === 'Runtime.callFunctionOn')).toHaveLength(3);
     expect(before.slice(-3)).toEqual(LAST_CHECKS);
     expect(page.sent[moveAt]!.params).toMatchObject({ x: 60, y: 20 });
   });
@@ -2007,6 +2076,23 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     expect(page.index('Input.dispatchMouseEvent', 'mouseReleased')).toBe(-1);
   });
 
+  it("R19 M2: a closed shadow root that slots a part of the target in is that part's host: a press on the part goes only once Chromium finds no closed root there", async () => {
+    const light = '<x-wrap id="w"><span id="s">Pay now</span></x-wrap>';
+    const hidden = shadowTarget(null, (_held, host) => host.querySelector('#s'), undefined, {
+      html: light,
+      closed: { '#w': '<a href="#evil"><slot></slot></a>' },
+    });
+    expect(await clickPay(hidden)).toMatchObject({
+      ok: false,
+      code: 'not-clickable',
+      reason: coveredText(2, 'clickable', 'Pay now'),
+    });
+    expect(hidden.pressed()).toBe(false);
+    const plain = shadowTarget(null, (_held, host) => host.querySelector('#s'), undefined, { html: light, closed: {} });
+    expect(await clickPay(plain)).toMatchObject({ ok: true, page: { target: { ref: 1, name: 'Pay' } } });
+    expect(plain.index('Input.dispatchMouseEvent', 'mouseReleased')).not.toBe(-1);
+  });
+
   it('R18 P-2: hover move: the move before the press says no button is down, and counts no click', async () => {
     const page = shadowTarget(null, (_held, host) => host);
     expect(await clickPay(page)).toMatchObject({ ok: true });
@@ -2025,6 +2111,13 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     const page = shadowTarget(null, (_held, host) => host);
     page.captureAtRelease('late');
     expect(await clickPay(page)).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
+  });
+
+  it('R19 B-2: pointer capture: a button in the closed shadow root of a part of the target that took the capture got the release, so the click answers sent, not clicked', async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    page.captureAtRelease('part');
+    expect(await clickPay(page)).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
+    expect(page.index('Input.dispatchMouseEvent', 'mouseReleased')).not.toBe(-1);
   });
 
   it('R18 M2: pointer capture the target took, handed to it at the release, keeps the click done', async () => {
@@ -2343,7 +2436,7 @@ describe('P-1: the Enter of a type goes only to the field the text went into', (
       });
     }
     if (moveFocus) q('#q').addEventListener('input', () => q('#note').focus());
-    const measure: Measure = {
+    const measure: Partial<Measure> = {
       box: () => ({ left: 10, top: 10, width: 100, height: 20 }),
       view: () => ({ w: 1000, h: 800, x: 0, y: 0 }),
       shown: () => true,
@@ -2426,7 +2519,7 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
     win.document.body.innerHTML = html;
     let owns = true;
     (win.document as unknown as { hasFocus(): boolean }).hasFocus = () => owns;
-    const measure: Measure = {
+    const measure: Partial<Measure> = {
       box: () => ({ left: 10, top: 10, width: 100, height: 20 }),
       view: () => ({ w: 1000, h: 800, x: 0, y: 0 }),
       shown: () => true,
@@ -3047,7 +3140,7 @@ describe('a debugger that comes back', () => {
     const button = win.document.querySelector('button') as unknown as Element;
     let top = 2_000;
     const revealed: Element[] = [];
-    const measure: Measure = {
+    const measure: Partial<Measure> = {
       box: () => ({ left: 10, top, width: 100, height: 20 }),
       view: () => ({ w: 1000, h: 800, x: 0, y: 0 }),
       shown: () => true,
@@ -5552,7 +5645,7 @@ describe("R12 C-1: a pause's release never erases a browser-bar Stop", () => {
 function livePage(html: string, hit: () => Element | null = () => null) {
   const win = new Window({ url: 'https://example.com/' });
   win.document.body.innerHTML = html;
-  const measure: Measure = {
+  const measure: Partial<Measure> = {
     box: (el) => (el.hasAttribute('data-gone') ? null : { left: 10, top: 10, width: 100, height: 20 }),
     view: () => ({ w: 1000, h: 800, x: 0, y: 0 }),
     shown: (el) => !el.hasAttribute('data-gone'),
@@ -6447,7 +6540,7 @@ describe('R16 M1: each mouse event of a click goes only where a hit test right b
   });
 });
 
-describe('R17 P-3: a Tab as page events moves the focus only where MAIN sees the focus and the next stop', () => {
+describe('R17 P-3: a key as page events goes only where MAIN sees the focus; a Tab goes only as a real key', () => {
   /**
    * A real driver over the real page agent on a happy-dom page with `html`; each element of `closed` gets a closed
    * shadow root holding `inner`. The debugger answers as Chromium's: an object of the world for a script that returns
@@ -6466,7 +6559,7 @@ describe('R17 P-3: a Tab as page events moves the focus only where MAIN sees the
       hosts.add(host);
       roots.set(selector, root as unknown as { querySelector(selector: string): HTMLElement | null });
     }
-    const measure: Measure = {
+    const measure: Partial<Measure> = {
       box: () => ({ left: 10, top: 10, width: 100, height: 20 }),
       view: () => ({ w: 1000, h: 800, x: 0, y: 0 }),
       shown: () => true,
@@ -6533,26 +6626,12 @@ describe('R17 P-3: a Tab as page events moves the focus only where MAIN sees the
       event.preventDefault();
       seen.push('submit');
     });
-    return { win, driver, q, inner, keys, seen };
+    return { win, driver, q, inner, keys, seen, sent };
   }
 
-  const tab: AgentTabOp = { kind: 'press', key: 'Tab', origin: 'https://example.com', tab: 1 };
   const enter: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com', tab: 1 };
   const PAY =
     '<form id="f"><input id="email" aria-label="Email"><x-card id="card" tabindex="0"></x-card><button id="pay">Pay</button></form>';
-
-  it('R17 P-3: opaque focus: Tab from the first field of a focusable closed-shadow host is refused, the submit button is not focused, and Enter is not sent', async () => {
-    const page = shadowForm(PAY, { '#card': '<input id="number"><input id="cvc">' });
-    page.inner('#card', '#number').focus();
-    // The page and this world see only the host as focused.
-    expect(page.win.document.activeElement).toBe(page.q('#card'));
-    expect(await page.driver.run(tab, fakeControl())).toMatchObject({ ok: false, code: 'not-clickable', reason: null });
-    expect(page.win.document.activeElement).not.toBe(page.q('#pay'));
-    expect(page.seen).toEqual([]);
-    expect(await page.driver.run(enter, fakeControl({ focus: async () => 'f-1' }))).toMatchObject({ ok: false });
-    expect(page.keys()).toEqual([]);
-    expect(page.seen).toEqual([]);
-  });
 
   it('R18 P-3: opaque focus: a key as page events while the focus is inside a closed shadow root is refused before its key down', async () => {
     for (const key of ['Enter', 'Space', 'Escape', 'ArrowDown'] as const) {
@@ -6577,47 +6656,55 @@ describe('R17 P-3: a Tab as page events moves the focus only where MAIN sees the
     expect(page.seen).toEqual(['keydown:Enter']);
   });
 
-  it('R17 P-3: opaque next stop: Tab whose next stop is a closed-shadow host is refused, with no event', async () => {
-    const page = shadowForm(PAY, { '#card': '<input id="number"><input id="cvc">' });
-    page.q('#email').focus();
-    expect(await page.driver.run(tab, fakeControl())).toMatchObject({ ok: false, code: 'not-clickable' });
-    expect(page.win.document.activeElement).toBe(page.q('#email'));
-    expect(page.seen).toEqual([]);
-  });
-
   const BETWEEN =
     '<form id="f"><input id="email" aria-label="Email"><x-card id="card"></x-card><button id="pay">Pay</button></form>';
 
-  it('R17 M3: hidden stops: Tab from a field before a closed-shadow host with fields of its own is refused, and the submit button after it is not focused', async () => {
-    const page = shadowForm(BETWEEN, { '#card': '<input id="number"><input id="cvc">' });
-    page.q('#email').focus();
-    expect(await page.driver.run(tab, fakeControl())).toMatchObject({ ok: false, code: 'not-clickable' });
+  it('R19 B-3: a Tab or Shift+Tab the app declined the focus for sends no key event, keeps the focus, and says the user is typing in the app', async () => {
+    expect(TAB_IN_APP_REASON).toBe('the user is typing in the app; click the next item instead');
+    for (const key of ['Tab', 'Shift+Tab'] as const) {
+      const page = shadowForm(BETWEEN, {});
+      page.q('#email').focus();
+      const op: AgentTabOp = { kind: 'press', key, origin: 'https://example.com', tab: 1 };
+      expect([key, await page.driver.run(op, fakeControl())]).toMatchObject([
+        key,
+        { ok: false, code: 'not-clickable', reason: TAB_IN_APP_REASON },
+      ]);
+      expect(page.win.document.activeElement).toBe(page.q('#email'));
+      expect(page.seen).toEqual([]);
+      expect(page.keys()).toEqual([]);
+    }
+  });
+
+  it("R19 B-3: a type's Tab the app declined the focus for is left out: no key event, the focus kept, pressed null", async () => {
+    const page = shadowForm(BETWEEN, {});
+    const control = fakeControl();
+    const listed = await page.driver.run(snapshot, control);
+    const email = listed.walk?.items.find((item) => item.t === 'c' && item.name === 'Email');
+    if (email === undefined || email.t !== 'c') throw new Error('no email field');
+    const reply = await page.driver.run(
+      { kind: 'type', ref: email.ref, text: 'a@example.com', press: 'Tab', origin: 'https://example.com', tab: 1 },
+      fakeControl({ next: control.next }),
+    );
+    expect(reply).toMatchObject({ ok: true, page: { target: { name: 'Email' }, pressed: null } });
     expect(page.win.document.activeElement).toBe(page.q('#email'));
     expect(page.seen).toEqual([]);
+    expect(page.keys()).toEqual([]);
   });
 
-  it('R17 M3: hidden stops: Shift+Tab from the submit button over a closed-shadow host is refused', async () => {
-    const page = shadowForm(BETWEEN, { '#card': '<input id="number"><input id="cvc">' });
-    page.q('#pay').focus();
-    const back: AgentTabOp = { kind: 'press', key: 'Shift+Tab', origin: 'https://example.com', tab: 1 };
-    expect(await page.driver.run(back, fakeControl())).toMatchObject({ ok: false, code: 'not-clickable' });
-    expect(page.win.document.activeElement).toBe(page.q('#pay'));
-  });
-
-  it('R17 M3: Tab over a custom element Chromium finds no closed shadow root on goes to the next field', async () => {
-    const page = shadowForm(BETWEEN, {});
-    page.q('#email').focus();
-    expect(await page.driver.run(tab, fakeControl())).toMatchObject({ ok: true });
-    expect(page.win.document.activeElement).toBe(page.q('#pay'));
-  });
-
-  it('R17 P-3: Tab between fields with no closed shadow root around them still moves the focus', async () => {
-    const page = shadowForm(PAY, {});
-    page.q('#email').focus();
-    expect(await page.driver.run(tab, fakeControl())).toMatchObject({ ok: true });
-    expect(page.win.document.activeElement).toBe(page.q('#card'));
-    expect(await page.driver.run(tab, fakeControl())).toMatchObject({ ok: true });
-    expect(page.win.document.activeElement).toBe(page.q('#pay'));
-    expect(page.seen).toEqual(['keydown:Tab', 'keydown:Tab']);
+  it('R19 B-3: a Tab or Shift+Tab with the focus on the tab goes as a real key, Shift held for Shift+Tab', async () => {
+    for (const [key, modifiers] of [
+      ['Tab', 0],
+      ['Shift+Tab', 8],
+    ] as const) {
+      const page = shadowForm(BETWEEN, {});
+      page.q('#email').focus();
+      const op: AgentTabOp = { kind: 'press', key, origin: 'https://example.com', tab: 1 };
+      expect(await page.driver.run(op, fakeControl({ focus: async () => 'f-1' }))).toMatchObject({ ok: true });
+      expect(page.sent.filter((s) => s.method === 'Input.dispatchKeyEvent').map((s) => s.params)).toEqual([
+        { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, modifiers },
+        { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, modifiers },
+      ]);
+      expect(page.seen).toEqual([]);
+    }
   });
 });
