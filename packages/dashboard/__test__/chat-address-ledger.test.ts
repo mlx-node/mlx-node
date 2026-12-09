@@ -351,6 +351,34 @@ describe('browser_open and the ledger', () => {
     }
   });
 
+  const CJK_TYPED_ADDRESS_TEXTS: readonly [string, string][] = [
+    ['https://www.coupang.com에서 USB 케이블 찾아줘', 'www.coupang.com'],
+    ['https://amazon.co.jpで検索して', 'amazon.co.jp'],
+    ['打开https://www.jd.com搜索耳机', 'www.jd.com'],
+    ['쿠팡(https://www.coupang.com)에서 찾아줘', 'www.coupang.com'],
+  ];
+
+  it('R30 H-2: a typed https address with CJK letters right after its host opens as its front page, live and on replay', () => {
+    for (const [text, host] of CJK_TYPED_ADDRESS_TEXTS) {
+      const live = new AddressLedger();
+      live.addUserText(text);
+      const replay = new AddressLedger();
+      replay.addUserText(text);
+      expect(replay.members(), text).toEqual(live.members());
+      for (const ledger of [live, replay]) {
+        expect(ledger.allowsBrowserOpen(`https://${host}`), text).toBe(true);
+        expect(ledger.allowsBrowserOpen(`https://${host}/`), text).toBe(true);
+        expect(ledger.allowsBrowserOpen(`https://${host}/s?k=x`), text).toBe(false);
+      }
+    }
+    const iri = new AddressLedger();
+    iri.addUserText('https://zh.wikipedia.org/wiki/中文');
+    expect(iri.members()).toEqual(['https://zh.wikipedia.org/wiki/%E4%B8%AD%E6%96%87']);
+    const userInfo = new AddressLedger();
+    userInfo.addUserText('打开https://me@www.jd.com搜索');
+    expect(userInfo.allowsBrowserOpen('https://jd.com/')).toBe(false);
+  });
+
   it('CJK site name: a non-ASCII letter inside a word still splits nothing', () => {
     expect(scanBareHosts('open münchen.de and café.example')).toEqual([]);
     const ledger = new AddressLedger();

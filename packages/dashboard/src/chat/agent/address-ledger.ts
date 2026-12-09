@@ -333,12 +333,17 @@ function isSiteName(host: string): boolean {
   return last.length >= 2 && isLetters(last);
 }
 
-/** One word of a text as a site name (`amazon.com`, `(docs.github.com/x).`), lower case; null when it is none. */
+/**
+ * One word of a text as a site name (`amazon.com`, `(docs.github.com/x).`), lower case; null when it is none. A word
+ * starting with `http://` or `https://` is read without it: the scan cut `https://www.coupang.com에서` at its Hangul.
+ */
 function bareHost(token: string): string | null {
   let from = 0;
   let to = token.length;
   while (from < to && '([{'.includes(token[from]!)) from++;
   while (to > from && '.,;:!?)]}'.includes(token[to - 1]!)) to--;
+  if (token.startsWith('http://', from)) from += 'http://'.length;
+  else if (token.startsWith('https://', from)) from += 'https://'.length;
   const word = token.slice(from, to);
   if (word === '' || word.includes('://') || word.includes('@')) return null;
   const slash = word.indexOf('/');
@@ -353,9 +358,9 @@ function bareHost(token: string): string | null {
 }
 
 /**
- * The site names written in a text with no scheme: each word (split at white space, `<`, `>`, `"`, `'`, back-tick
- * and {@link isWideWordEnd}) without leading `([{` and trailing `.,;:!?)]}`, up to its first `/` and without a `:`
- * port. A word with `://` or `@` is none (an address, an email).
+ * The site names written in a text: each word (split at white space, `<`, `>`, `"`, `'`, back-tick and
+ * {@link isWideWordEnd}) without leading `([{`, trailing `.,;:!?)]}` and a leading `http://` or `https://`, up to its
+ * first `/` and without a `:` port. A word with `://` left or `@` is none (another scheme, an email, user info).
  */
 export function scanBareHosts(text: string): string[] {
   const found: string[] = [];
