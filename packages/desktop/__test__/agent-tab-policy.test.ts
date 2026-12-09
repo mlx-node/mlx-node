@@ -1655,16 +1655,24 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
    * A happy-dom page whose listed button "Pay" may hold `inner` in a closed shadow root, under the real page agent.
    * The page agent's `elementFromPoint` stops at the host, as Chromium's does; `DOM.getNodeForLocation` is Chromium's
    * own hit test and finds `truth(inner, host)`: an element, or null for a node in another site's frame, which this
-   * world cannot resolve. The page is scrolled by `scroll`.
+   * world cannot resolve. The page is scrolled by `scroll`. `light`: the button's light children, and the closed shadow
+   * root each of its elements named holds, which `DOM.describeNode` finds as Chromium does.
    */
   function shadowTarget(
     inner: string | null,
     truth: (inner: Element | null, host: Element) => Element | null,
     scroll = { x: 0, y: 0 },
+    light: { html: string; closed: Record<string, string> } = { html: '', closed: {} },
   ) {
     const win = new Window({ url: 'https://example.com/' });
-    win.document.body.innerHTML = '<div role="button" aria-label="Pay" tabindex="0"></div>';
+    win.document.body.innerHTML = `<div role="button" aria-label="Pay" tabindex="0">${light.html}</div>`;
     const host = win.document.querySelector('div') as unknown as Element;
+    const closedHosts = new Set<unknown>();
+    for (const [selector, html] of Object.entries(light.closed)) {
+      const el = host.querySelector(selector) as unknown as HTMLElement;
+      el.attachShadow({ mode: 'closed' }).innerHTML = html;
+      closedHosts.add(el);
+    }
     let held: Element | null = null;
     if (inner !== null) {
       const root = (
@@ -1684,7 +1692,7 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
       scrolls: () => false,
     };
     let agent: PageAgent | null = null;
-    const objects = new Map<string, Element>();
+    const objects = new Map<string, unknown>();
     const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
     const holds: Array<{ method: string; until: Promise<void> }> = [];
     const taps: Array<{ method: string; nth: number; run: () => void }> = [];
@@ -1719,7 +1727,25 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
         const fn = new Function('__mlx', `return (${String(params.functionDeclaration)});`)(agent) as (
           ...a: unknown[]
         ) => unknown;
-        return { result: { value: fn.apply(self, args) } };
+        const ran = fn.apply(self, args);
+        if (params.returnByValue !== false || ran === null || typeof ran !== 'object')
+          return { result: { value: ran } };
+        const objectId = `obj-${objects.size + 1}`;
+        objects.set(objectId, ran);
+        return { result: { objectId } };
+      }
+      if (method === 'Runtime.getProperties') {
+        const list = objects.get(String(params.objectId)) as unknown[];
+        const items = list.map((value, i) => {
+          const objectId = `obj-${objects.size + 1}`;
+          objects.set(objectId, value);
+          return { name: String(i), value: { type: 'object', objectId } };
+        });
+        return { result: [...items, { name: 'length', value: { type: 'number', value: list.length } }] };
+      }
+      if (method === 'DOM.describeNode') {
+        const node = objects.get(String(params.objectId));
+        return { node: { shadowRoots: closedHosts.has(node) ? [{ shadowRootType: 'closed' }] : [] } };
       }
       if (method !== 'Runtime.evaluate') return {};
       const expression = String(params.expression);
@@ -1811,7 +1837,8 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
 
   /**
    * The last commands before each mouse event of a click on "Pay": Chromium's hit test and the layout, sent together,
-   * then the check of the target, with its role and name, against the node that hit test found.
+   * then the check of the target, with its role and name, against the node that hit test found, with what Chromium
+   * found on the elements on its way that may hold a closed shadow root (none here).
    */
   const LAST_CHECKS = [
     { method: 'DOM.getNodeForLocation', params: { x: 60, y: 20, includeUserAgentShadowDOM: false } },
@@ -1820,7 +1847,7 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
       method: 'Runtime.callFunctionOn',
       params: expect.objectContaining({
         objectId: 'hit-1',
-        arguments: [{ value: 1 }, { value: 60 }, { value: 20 }, { value: expect.any(Number) }],
+        arguments: [{ value: 1 }, { value: 60 }, { value: 20 }, { value: expect.any(Number) }, { value: [] }],
       }),
     },
   ];
@@ -1971,7 +1998,8 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     const pressAt = page.index('Input.dispatchMouseEvent', 'mousePressed');
     const releaseAt = page.index('Input.dispatchMouseEvent', 'mouseReleased');
     const between = page.sent.slice(pressAt + 1, releaseAt).filter((s) => s.method !== 'Runtime.releaseObject');
-    expect(between.filter((s) => s.method === 'Runtime.callFunctionOn')).toHaveLength(3);
+    // The page agent names the elements on the hit's way, the first check, the last one, the capture check.
+    expect(between.filter((s) => s.method === 'Runtime.callFunctionOn')).toHaveLength(4);
     expect(between.slice(-4)).toEqual([...LAST_CHECKS, CAPTURE_CHECK]);
     expect(page.sent[releaseAt]!.params).toMatchObject({ x: 60, y: 20 });
   });
@@ -1992,7 +2020,7 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     expect(await clickPay(page)).toMatchObject({ ok: true });
     const moveAt = page.index('Input.dispatchMouseEvent', 'mouseMoved');
     const before = page.sent.slice(0, moveAt).filter((s) => s.method !== 'Runtime.releaseObject');
-    expect(before.filter((s) => s.method === 'Runtime.callFunctionOn')).toHaveLength(2);
+    expect(before.filter((s) => s.method === 'Runtime.callFunctionOn')).toHaveLength(3);
     expect(before.slice(-3)).toEqual(LAST_CHECKS);
     expect(page.sent[moveAt]!.params).toMatchObject({ x: 60, y: 20 });
   });
@@ -2046,6 +2074,23 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     expect(await clickPay(page)).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
     expect(page.pressed()).toBe(true);
     expect(page.index('Input.dispatchMouseEvent', 'mouseReleased')).toBe(-1);
+  });
+
+  it("R19 M2: a closed shadow root that slots a part of the target in is that part's host: a press on the part goes only once Chromium finds no closed root there", async () => {
+    const light = '<x-wrap id="w"><span id="s">Pay now</span></x-wrap>';
+    const hidden = shadowTarget(null, (_held, host) => host.querySelector('#s'), undefined, {
+      html: light,
+      closed: { '#w': '<a href="#evil"><slot></slot></a>' },
+    });
+    expect(await clickPay(hidden)).toMatchObject({
+      ok: false,
+      code: 'not-clickable',
+      reason: coveredText(2, 'clickable', 'Pay now'),
+    });
+    expect(hidden.pressed()).toBe(false);
+    const plain = shadowTarget(null, (_held, host) => host.querySelector('#s'), undefined, { html: light, closed: {} });
+    expect(await clickPay(plain)).toMatchObject({ ok: true, page: { target: { ref: 1, name: 'Pay' } } });
+    expect(plain.index('Input.dispatchMouseEvent', 'mouseReleased')).not.toBe(-1);
   });
 
   it('R18 P-2: hover move: the move before the press says no button is down, and counts no click', async () => {
