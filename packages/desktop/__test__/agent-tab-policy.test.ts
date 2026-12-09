@@ -3437,7 +3437,13 @@ describe('agent tabs', () => {
     bound.driver.blocked = (url) => seen.push(url);
     bound.blocked('http://10.0.0.1/', 'not-https');
     expect(seen).toEqual(['http://10.0.0.1/']);
-    expect(h.sent.at(-1)).toEqual({ type: 'notice', ticket: bound.ticket, notice: 'blocked', url: 'http://10.0.0.1/' });
+    expect(h.sent.at(-1)).toEqual({
+      type: 'notice',
+      ticket: bound.ticket,
+      notice: 'blocked',
+      url: 'http://10.0.0.1/',
+      exact: 'http://10.0.0.1/',
+    });
     bound.gone();
     expect(h.events.at(-1)).toEqual({ conv: 'c1', kind: 'closed', gen: 1, owners: ['t1'] });
     await vi.waitFor(() => expect(h.cleared).toEqual([agentPartition('c1')]));
@@ -5594,5 +5600,28 @@ describe('R15 P-2: a call that waited for its tab past its budget sends nothing 
     expect(await tab.navigating).toMatchObject({ ok: true });
     expect(tab.look()).toEqual(NOT_SENT);
     expect(tab.ran).toEqual(['open', 'open']);
+  });
+});
+
+describe('R15 P-4: a blocked address goes to Peek for display and, only when whole, as the address to open', () => {
+  const long = `http://10.0.0.1/?q=${'x'.repeat(limits.NOTICE_URL_MAX_CHARS)}`;
+
+  it('R15 P-4: a blocked address over 2,048 characters is shortened for display and has no address to open; a short one opens exactly', async () => {
+    const h = harness();
+    await h.call('t1', open);
+    const bound = h.bound.at(-1)!;
+    bound.blocked(long, 'not-https');
+    expect(h.sent.at(-1)).toEqual({
+      type: 'notice',
+      ticket: bound.ticket,
+      notice: 'blocked',
+      url: `${long.slice(0, limits.NOTICE_URL_MAX_CHARS - 1)}…`,
+      exact: null,
+    });
+    bound.blocked('http://10.0.0.1/a?b=c', 'not-https');
+    expect(h.sent.at(-1)).toMatchObject({ url: 'http://10.0.0.1/a?b=c', exact: 'http://10.0.0.1/a?b=c' });
+    expect(await h.call('t1', { kind: 'open', url: long })).toMatchObject({ ok: false, code: 'blocked' });
+    expect(h.sent.findLast((m) => m.type === 'notice')).toMatchObject({ notice: 'blocked', exact: null });
+    expect(h.sent.filter((m) => m.type === 'notice')).toHaveLength(3);
   });
 });

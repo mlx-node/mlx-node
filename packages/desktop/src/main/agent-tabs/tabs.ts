@@ -80,7 +80,15 @@ export type AgentTabMessage =
       outcome: AgentOutcome | null;
     }
   | { type: 'close'; ticket: string }
-  | { type: 'notice'; ticket: string; notice: 'blocked' | 'key-blocked' | 'crashed'; url: string | null }
+  | {
+      type: 'notice';
+      ticket: string;
+      notice: 'blocked' | 'key-blocked' | 'crashed';
+      /** For display only: cut when long. */
+      url: string | null;
+      /** The address itself, the only one Peek may open: null when `url` was cut. */
+      exact: string | null;
+    }
   | { type: 'focus'; ticket: string; id: string }
   | { type: 'key-done'; ticket: string; id: string };
 
@@ -345,8 +353,9 @@ function cut(text: string, max: number): string {
 }
 
 /** The SPA shows only a web address; a `file:` or `javascript:` one goes as null. */
-function noticeUrl(url: string): string | null {
-  return url.startsWith('https://') || url.startsWith('http://') ? cut(url, NOTICE_URL_MAX_CHARS) : null;
+function noticeUrl(url: string): { url: string | null; exact: string | null } {
+  if (!url.startsWith('https://') && !url.startsWith('http://')) return { url: null, exact: null };
+  return { url: cut(url, NOTICE_URL_MAX_CHARS), exact: url.length > NOTICE_URL_MAX_CHARS ? null : url };
 }
 
 function blankFacts(url: string): PageFacts {
@@ -869,12 +878,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
         const verdict = classifyAgentNavigation(op.url, tab.mode);
         if (verdict !== 'allow') {
           if (tab.ticket !== null) {
-            host.send({
-              type: 'notice',
-              ticket: tab.ticket,
-              notice: 'blocked',
-              url: noticeUrl(op.url),
-            });
+            host.send({ type: 'notice', ticket: tab.ticket, notice: 'blocked', ...noticeUrl(op.url) });
           }
           return fail('blocked', blockReason(verdict));
         }
@@ -1021,7 +1025,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
         blocked(url, why) {
           if (tab.bound !== bound) return;
           driver.blocked(url, why);
-          host.send({ type: 'notice', ticket: bound.ticket, notice: 'blocked', url: noticeUrl(url) });
+          host.send({ type: 'notice', ticket: bound.ticket, notice: 'blocked', ...noticeUrl(url) });
         },
         window(url, popup) {
           if (tab.bound !== bound || tab.owners.state === 'user') return;
@@ -1041,12 +1045,12 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
           const now = Date.now();
           if (now - tab.keyNoticeAt < KEY_NOTICE_GAP_MS) return;
           tab.keyNoticeAt = now;
-          host.send({ type: 'notice', ticket: bound.ticket, notice: 'key-blocked', url: null });
+          host.send({ type: 'notice', ticket: bound.ticket, notice: 'key-blocked', url: null, exact: null });
         },
         crashed() {
           if (tab.bound !== bound) return;
           driver.crashed();
-          host.send({ type: 'notice', ticket: bound.ticket, notice: 'crashed', url: null });
+          host.send({ type: 'notice', ticket: bound.ticket, notice: 'crashed', url: null, exact: null });
         },
         gone() {
           destroyed();

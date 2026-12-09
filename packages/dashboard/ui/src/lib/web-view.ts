@@ -87,8 +87,8 @@ export interface AgentLive {
   busy: boolean;
   /** How the last step ended; null while it runs. */
   outcome: AgentOutcome | null;
-  /** An address MAIN did not open, until the user dismisses it. */
-  blocked: { url: string | null; serial: number } | null;
+  /** An address MAIN did not open, until the user dismisses it: `url` to show, `exact` to open. */
+  blocked: { url: string | null; exact: string | null; serial: number } | null;
   /** Changes on each key the page did not take because the agent drives. */
   nudge: number;
   /** Changes each time MAIN says the page crashed. */
@@ -440,7 +440,15 @@ export type AgentTabMessage =
       outcome: AgentOutcome | null;
     }
   | { type: 'close'; ticket: string }
-  | { type: 'notice'; ticket: string; notice: 'blocked' | 'key-blocked' | 'crashed'; url: string | null }
+  | {
+      type: 'notice';
+      ticket: string;
+      notice: 'blocked' | 'key-blocked' | 'crashed';
+      /** For display only: MAIN cuts a long one. */
+      url: string | null;
+      /** The address itself, the only one to open: null when `url` was cut. */
+      exact: string | null;
+    }
   | { type: 'focus'; ticket: string; id: string }
   | { type: 'key-done'; ticket: string; id: string };
 
@@ -516,11 +524,13 @@ export function readAgentTabMessage(value: unknown): AgentTabMessage | null {
     case 'close':
       return hasOnly(r, ['type', 'ticket']) ? { type: 'close', ticket } : null;
     case 'notice': {
-      if (!hasOnly(r, ['type', 'ticket', 'notice', 'url'])) return null;
+      if (!hasOnly(r, ['type', 'ticket', 'notice', 'url', 'exact'])) return null;
       const notice = r.notice;
       if (notice !== 'blocked' && notice !== 'key-blocked' && notice !== 'crashed') return null;
       const url = readNoticeUrl(r.url);
-      return url === undefined ? null : { type: 'notice', ticket, notice, url };
+      const exact = readNoticeUrl(r.exact);
+      if (url === undefined || exact === undefined || (exact !== null && exact !== url)) return null;
+      return { type: 'notice', ticket, notice, url, exact };
     }
     case 'focus':
     case 'key-done':
@@ -662,7 +672,10 @@ export function applyAgentTabMessage(message: AgentTabMessage): void {
       if (tab === null) return;
       const was = state.agents[tab.id] ?? freshLive();
       if (message.notice === 'blocked') {
-        setLive(tab.id, { ...was, blocked: { url: message.url, serial: (was.blocked?.serial ?? 0) + 1 } });
+        setLive(tab.id, {
+          ...was,
+          blocked: { url: message.url, exact: message.exact, serial: (was.blocked?.serial ?? 0) + 1 },
+        });
       } else if (message.notice === 'key-blocked') {
         setLive(tab.id, { ...was, nudge: was.nudge + 1 });
       } else {
