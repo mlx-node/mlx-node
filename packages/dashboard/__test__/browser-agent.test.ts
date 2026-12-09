@@ -487,6 +487,18 @@ describe('session params', () => {
     }
   });
 
+  it('R18 H-2: the Chat rules do not read "changed: nothing" as a failed step; a step that sends is checked before it is repeated', () => {
+    for (const images of [true, false]) {
+      const rules = browserChatRules(images)
+        .split('\n')
+        .map((line) => line.trim())
+        .join(' ');
+      expect(rules).not.toContain('says what happened');
+      expect(rules).toContain('"changed: nothing" does not mean the step failed');
+      expect(rules).toContain('Before you repeat a step that sends, buys, posts or deletes, check whether it went');
+    }
+  });
+
   it('no browser source, or one not listening yet, gives no mlx_browser and no key', async () => {
     const { source, log } = fakeBrowser();
     const down: BrowserSource = { ...source, endpoint: '' };

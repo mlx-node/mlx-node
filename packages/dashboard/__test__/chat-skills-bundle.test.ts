@@ -128,6 +128,18 @@ describe('skills bundle', () => {
     expect(row).not.toContain('another site');
   });
 
+  it('browser-tools: R18 H-2 "changed: nothing" is no change seen, not a failed step; a step that sends is checked before it is repeated', () => {
+    const text = readFileSync(join(SKILLS, 'own/portato/skills/browser-tools/SKILL.md'), 'utf8');
+    const flat = text
+      .split('\n')
+      .map((line) => line.trim())
+      .join(' ');
+    expect(flat).not.toContain('did not work');
+    expect(flat).toContain('"nothing" means no change was seen in the address, title, items or messages.');
+    expect(flat).toContain('It does not mean the step failed');
+    expect(flat).toContain('Before you repeat a step that sends, buys, books, posts or deletes, check whether it went');
+  });
+
   it('the Chat prompt ends with the web-tools skill body, byte for byte', () => {
     const help = readChatHelp(SKILLS);
     const web = readChatSkill(SKILLS);
