@@ -816,6 +816,26 @@ describe('page agent point', () => {
     }
   });
 
+  it('R22 M1: an embed or object the list names as a control is refused as opaque, never hit or typed into', () => {
+    for (const html of [
+      '<object role="button" aria-label="Play" data="https://video.example/"></object>',
+      '<embed tabindex="0" title="Play" src="https://video.example/">',
+      '<object role="textbox" aria-label="Play" contenteditable="true"></object>',
+    ]) {
+      const { agent, doc, state } = page(html);
+      const walked = agent.walk(1);
+      const listed = controls(walked.walk)[0]!;
+      expect([html, listed.ref, listed.name]).toEqual([html, 1, 'Play']);
+      const opaque = doc.querySelector('object, embed')!;
+      state.hit = opaque;
+      const refused = { ok: false, error: 'opaque', target: { role: listed.role, name: 'Play' } };
+      expect([html, agent.point(1, walked.next)]).toMatchObject([html, refused]);
+      expect([html, agent.hits(1, 60, 20, walked.next, opaque as unknown as Node)]).toMatchObject([html, refused]);
+      expect([html, agent.type(1, 'x', walked.next, seenOf(walked.walk, 1))]).toMatchObject([html, refused]);
+      expect(doc.activeElement).not.toBe(opaque);
+    }
+  });
+
   it('hits a target inside a frame of the same origin it can enter', () => {
     const { agent, q, state } = page('<iframe title="f"></iframe>');
     const inner = new Window({ url: 'https://example.com/inner' });
