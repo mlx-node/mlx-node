@@ -856,6 +856,30 @@ describe('browser format: read steps', () => {
       ).toEqual({ body: `### [Array.prototype.map()](${href})\n\nCreates a new array.\n\nAfter`, learned: [href] });
     });
 
+    it('RULE H2 sweep: a label that moved past a block opens at code text; a label past two blocks closes at the first', () => {
+      expect(
+        read([
+          { t: 'link', href },
+          { t: 'open', tag: 'div' },
+          ...code('x[0]'),
+          { t: 'close', tag: 'div' },
+          { t: 'unlink' },
+        ]),
+      ).toEqual({ body: `[x\\[0\\]](${href})`, learned: [href] });
+      expect(
+        read([
+          { t: 'link', href },
+          { t: 'open', tag: 'div' },
+          { t: 'close', tag: 'div' },
+          { t: 'text', s: 'C:\\' },
+          ...para({ t: 'text', s: 'two' }),
+          ...para({ t: 'text', s: 'three' }),
+          { t: 'unlink' },
+          ...para({ t: 'text', s: 'C:\\' }, ...link(other, 'filter')),
+        ]),
+      ).toEqual({ body: `[C:\\\\](${href})\n\ntwo\n\nthree\n\nC:\\ [filter](${other})`, learned: [href, other] });
+    });
+
     it('<a><div>T</div></a> items of a flex row', () => {
       const card = (to: string, title: string): ReadStep[] => [
         { t: 'link', href: to },
