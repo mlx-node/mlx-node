@@ -2529,6 +2529,91 @@ describe('R14 M2: with several modal dialogs open, the one on top is the one a h
   });
 });
 
+describe('K-4: a confirmation nested in a modal dialog is the one on top', () => {
+  const CONFIRM =
+    '<div role="dialog" aria-modal="true" aria-label="Confirm"><button id="ok">OK</button><input id="code" aria-label="Code"></div>';
+
+  /**
+   * A checkout dialog whose shipping select and name field the model was shown, then a confirmation opened inside it.
+   * Both dialogs' middles land in the confirmation, drawn over its parent.
+   */
+  function nested() {
+    const p = page(
+      '<button>Page</button><div id="checkout" role="dialog" aria-modal="true" aria-label="Checkout"><select id="s" aria-label="Shipping"><option>Standard</option><option>Express</option></select><input id="f" aria-label="Name"></div>',
+    );
+    const listed = p.agent.walk(1).walk;
+    const events: string[] = [];
+    for (const type of ['focus', 'input', 'change']) {
+      p.q('#s').addEventListener(type, () => events.push(`s:${type}`));
+      p.q('#f').addEventListener(type, () => events.push(`f:${type}`));
+    }
+    p.q('#checkout').insertAdjacentHTML('beforeend', CONFIRM);
+    p.state.hit = p.q('#ok');
+    const item = (name: string) => controls(listed).find((c) => c.name === name)!;
+    return { ...p, events, shipping: item('Shipping'), name: item('Name') };
+  }
+
+  it('K-4: the list keeps to the confirmation nested in an aria-modal dialog, or in a modal dialog', () => {
+    const walk = nested().agent.walk(1).walk;
+    expect([walk.modal, controls(walk).map((c) => c.name)]).toEqual(['Confirm', ['OK', 'Code']]);
+
+    const p = page(
+      '<dialog id="a" open aria-label="Checkout"><input aria-label="Name"><dialog id="b" open aria-label="Confirm"><button id="ok">OK</button></dialog></dialog>',
+    );
+    for (const id of ['#a', '#b']) {
+      Object.defineProperty(p.q(id), 'matches', { value: (selector: string) => selector === ':modal' });
+    }
+    p.state.hit = p.q('#ok');
+    const native = p.agent.walk(1).walk;
+    expect([native.modal, controls(native).map((c) => c.name)]).toEqual(['Confirm', ['OK']]);
+  });
+
+  it('K-4: a pick or type of a field of the dialog under a nested confirmation changes no value and sends no event', () => {
+    const p = nested();
+    const picked = p.agent.type(p.shipping.ref, 'Express', 0, { role: p.shipping.role, name: p.shipping.name });
+    const typed = p.agent.type(p.name.ref, 'Ada', 0, { role: p.name.role, name: p.name.name });
+    expect([picked, typed]).toEqual([
+      { ok: false, error: 'behind' },
+      { ok: false, error: 'behind' },
+    ]);
+    expect([p.q<HTMLSelectElement>('#s').value, p.q<HTMLInputElement>('#f').value, p.events]).toEqual([
+      'Standard',
+      '',
+      [],
+    ]);
+  });
+
+  it("K-4: the nested confirmation's own field still takes text", () => {
+    const p = nested();
+    const code = controls(p.agent.walk(1).walk).find((c) => c.name === 'Code')!;
+    expect(p.agent.type(code.ref, '42', 0, { role: code.role, name: code.name })).toMatchObject({ ok: true });
+    expect(p.q<HTMLInputElement>('#code').value).toBe('42');
+  });
+
+  it('K-4: with several aria-modal dialogs and none known on top, the list keeps the page and a pick or type refuses', () => {
+    const p = page(
+      '<select id="s" aria-label="Shipping"><option>Standard</option><option>Express</option></select><div role="dialog" aria-modal="true" aria-label="Top"><input id="t" aria-label="Code"></div><div role="dialog" aria-modal="true" aria-label="Under"><button>No</button></div>',
+    );
+    const walk = p.agent.walk(1).walk;
+    expect(walk.modal).toBeNull();
+    const events: string[] = [];
+    for (const id of ['#s', '#t']) {
+      for (const type of ['focus', 'input', 'change']) p.q(id).addEventListener(type, () => events.push(type));
+    }
+    const got = ['Shipping', 'Code'].map((name) => {
+      const c = controls(walk).find((item) => item.name === name)!;
+      const reply = p.agent.type(c.ref, name === 'Code' ? '42' : 'Express', 0, { role: c.role, name: c.name });
+      return reply.ok ? 'ok' : reply.error;
+    });
+    expect(got).toEqual(['behind', 'behind']);
+    expect([p.q<HTMLSelectElement>('#s').value, p.q<HTMLInputElement>('#t').value, events]).toEqual([
+      'Standard',
+      '',
+      [],
+    ]);
+  });
+});
+
 describe('R25 N-1: a slotted control is named from the nodes its slot shows, text included', () => {
   /** A custom element `host` (light content `light`) whose shadow root is `shadow`. */
   function slotted(light: string, shadow: string) {
