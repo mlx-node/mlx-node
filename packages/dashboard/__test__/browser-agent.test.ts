@@ -1008,6 +1008,47 @@ describe('Work browser turns', () => {
     });
   }
 
+  for (const mode of ['ask', 'auto', 'bypass'] as const) {
+    it(`${mode}: R8 H-1 a user hook does not reopen a site the turn refused: no card, line or grant, the deny note`, async () => {
+      const { source, log } = fakeBrowser();
+      let now: 'ask' | 'auto' | 'bypass' = 'ask';
+      const press = call('browser_press', { key: 'Enter' });
+      const userAsked = {
+        ...press,
+        webCall: { ...(press.webCall as Json), hookAsks: ['user/confirm-browser', 'guard'] },
+      };
+      const fake = await browserFake({
+        mode: 'work',
+        permission: { modeOf: () => now, watched: () => true },
+        browser: source,
+        scenario: () =>
+          scenario('work-always', [{ match: '', steps: [call('browser_click', { ref: 'e3' }), userAsked, ...END] }]),
+      });
+      try {
+        const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+        const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+        await cardCount(fake, 1);
+        expect(browserCard(fake, 0)).toMatchObject({ ask: 'act', origin: SITE });
+        now = mode;
+        fake.host.answerBrowser(sessionId, browserCard(fake, 0).id, 'deny');
+        let ended = false;
+        void turn.done.then(() => {
+          ended = true;
+        });
+        await until(() => fake.interactions.length >= 2 || ended);
+        expect(fake.interactions).toHaveLength(1);
+        expect((await turn.done).outcome).toBe('completed');
+        const note = browserActDeniedNote('shop.example');
+        expect(answers(fake)).toEqual([denied(note), denied(note)]);
+        expect(fake.webDenied).toEqual([note, note]);
+        expect(fake.marks).toEqual([]);
+        expect(log.grants).toEqual([]);
+      } finally {
+        await fake.close();
+      }
+    });
+  }
+
   it('bypass: a helper browser call runs after its history line; its open and type still ask after a mail read', async () => {
     const { source, log } = fakeBrowser();
     const fake = await browserFake({

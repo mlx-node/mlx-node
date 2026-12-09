@@ -2855,6 +2855,25 @@ export class AgentHost {
     return answer;
   }
 
+  /**
+   * A click, type or press of `owner` on a site the user refused for it in this turn: refused again with the deny
+   * note and no card, as {@link browserDecided} refuses it; null for any other call.
+   */
+  private refusedSite(
+    session: HostSession,
+    owner: string,
+    req: PermissionRequest,
+    call: BrowserCall | null,
+  ): Record<string, unknown> | null {
+    const decision = decideBrowserPermission(call, this.browserFacts(session, owner, 'ask'));
+    if (decision.kind !== 'deny') return null;
+    const canReject = req.options.some((o) => o.optionId === REJECT_ONCE_OPTION_ID && o.kind === 'reject_once');
+    const answer = canReject ? noteAnswer(REJECT_ONCE_OPTION_ID, decision.note) : null;
+    if (answer === null) return PERMISSION_CANCELLED;
+    this.opts.listener?.onWebDenied?.(session.id, decision.note);
+    return answer;
+  }
+
   private browserKeySession(key: string): HostSession | null {
     for (const session of this.sessions.values()) if (session.browserKey === key) return session;
     return null;
@@ -5576,6 +5595,8 @@ export class AgentHost {
       }
       const stopped = this.stoppedBrowser(session, browserOwnerId(owner), req);
       if (stopped !== null) return Promise.resolve(stopped);
+      const refused = this.refusedSite(session, browserOwnerId(owner), req, browser.call);
+      if (refused !== null) return Promise.resolve(refused);
     }
     const mailRead = session.mailRead || (this.opts.gmail?.hasReadMail?.(session.gmailKey) ?? false);
     if (mailRead && !session.mailRead) this.markMailRead(session);
