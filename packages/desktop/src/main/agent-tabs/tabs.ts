@@ -601,9 +601,24 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     next.go();
   }
 
-  function attachSlot(): Promise<void> {
-    if (attachQueue.pending() === null) return Promise.resolve();
-    return new Promise((resolve) => attachWaiters.push(resolve));
+  /** True once the attach slot may be free; false at `deadline`, when the wait leaves the queue. */
+  function attachSlot(deadline: number): Promise<boolean> {
+    if (attachQueue.pending() === null) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const woken = (): void => {
+        clearTimeout(timer);
+        resolve(true);
+      };
+      const timer = setTimeout(
+        () => {
+          const at = attachWaiters.indexOf(woken);
+          if (at !== -1) attachWaiters.splice(at, 1);
+          resolve(false);
+        },
+        Math.max(0, deadline - Date.now()),
+      );
+      attachWaiters.push(woken);
+    });
   }
 
   function attachDone(): void {
@@ -657,7 +672,8 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
         continue;
       }
       if (attachQueue.pending() === null) break;
-      await attachSlot();
+      // Not woken for the slot: nothing to hand on.
+      if (!(await attachSlot(deadline))) return halted(tab, turn) ? fail('stopped') : fail('timeout');
     }
     // No await from the count to the reservation: two opens that waited together must not both see room.
     if (turn.aborted || tab.owners.stopped.has(turn.owner) || !tab.owners.owners.has(turn.owner)) {

@@ -5703,3 +5703,26 @@ describe('R15 M2: an open or a back is done only on the document it went to', ()
     expect((await within.run({ kind: 'back' })).reply).toMatchObject({ ok: true, walk: { doc: 'doc-1' } });
   });
 });
+
+describe('R15 M1: an open that waits for the attach slot answers at its deadline', () => {
+  it('R15 M1: an open still waiting for the slot of a later open at its deadline answers then that nothing was sent', async () => {
+    vi.useFakeTimers();
+    let cleared!: () => void;
+    const h = harness(undefined, (partition) =>
+      partition === agentPartition('c1') ? new Promise<void>((resolve) => (cleared = resolve)) : Promise.resolve(),
+    );
+    expect(await h.call('t1', open)).toMatchObject({ ok: true });
+    h.tabs.userAction(h.ticketOf()!, 'close');
+    h.bound.at(-1)!.gone();
+    h.setAutoAttach(false);
+    let one: AgentTabReply | null = null;
+    void h.call('t2', open).then((reply) => (one = reply));
+    await vi.advanceTimersByTimeAsync(24_000);
+    void h.call('t3', open, 'c2');
+    await vi.advanceTimersByTimeAsync(1_000);
+    cleared();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(one).toEqual({ ok: false, code: 'timeout', reason: null, page: null, walk: null });
+    expect(h.sent.filter((m) => m.type === 'open' && m.conv === 'c1')).toHaveLength(1);
+  });
+});
