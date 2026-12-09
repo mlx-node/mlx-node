@@ -545,14 +545,37 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     }
   }
 
-  /** The tab's turn for one call: null once it has it, or the reply of a call dropped while it waited. */
-  function acquire(tab: Tab, id: string, owner: string): Promise<AgentTabReply | null> {
+  /**
+   * The tab's turn for one call: null once it has it, or the reply of a call dropped while it waited. At `deadline` a
+   * call still waiting leaves the queue: nothing of it went to the page.
+   */
+  function acquire(tab: Tab, id: string, owner: string, deadline: number): Promise<AgentTabReply | null> {
     if (!tab.busy && tab.waiting.length === 0) {
       tab.busy = true;
       return Promise.resolve(null);
     }
     return new Promise((resolve) => {
-      tab.waiting.push({ id, owner, go: () => resolve(null), drop: resolve });
+      const waiting: Waiting = {
+        id,
+        owner,
+        go: () => {
+          clearTimeout(timer);
+          resolve(null);
+        },
+        drop: (reply) => {
+          clearTimeout(timer);
+          resolve(reply);
+        },
+      };
+      const timer = setTimeout(
+        () => {
+          const at = tab.waiting.indexOf(waiting);
+          if (at !== -1) tab.waiting.splice(at, 1);
+          resolve(fail('timeout'));
+        },
+        Math.max(0, deadline - Date.now()),
+      );
+      tab.waiting.push(waiting);
     });
   }
 
@@ -821,7 +844,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     tab.mode = request.mode;
     calls.set(id, tab);
     const deadline = Date.now() + opBudgetMs(op);
-    const dropped = await acquire(tab, id, owner);
+    const dropped = await acquire(tab, id, owner, deadline);
     if (dropped !== null) {
       calls.delete(id);
       forgetIfEmpty(tab);
@@ -854,6 +877,8 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
           return fail('blocked', blockReason(verdict));
         }
       }
+      // The turn may come at the deadline: the call takes no owner and sends nothing then.
+      if (Date.now() >= deadline) return fail('timeout');
       const admission = admitAndTell(tab, owner);
       if (admission.kind === 'stopped') return fail('stopped');
       if (admission.kind === 'held') return fail('user-control');
@@ -875,6 +900,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
         host.send({ type: 'front', ticket: tab.ticket, conv });
       }
       if (turn.aborted) return fail('stopped');
+      if (Date.now() >= deadline) return fail(halted(tab, turn) ? 'stopped' : 'timeout');
       sendState(tab);
       ran.tab = tab.bound?.tab ?? null;
       const shown = tab.action;

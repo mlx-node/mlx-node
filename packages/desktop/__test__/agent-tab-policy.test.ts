@@ -5511,3 +5511,60 @@ describe('R15 P-1: an open is done only on the document it asked for', () => {
     expect(tab.reply()).toMatchObject({ ok: true, page: { loading: true }, walk: { doc: 'doc-2' } });
   });
 });
+
+describe('R15 P-2: a call that waited for its tab past its budget sends nothing to the page', () => {
+  const toB: AgentTabOp = { kind: 'open', url: 'https://example.com/b' };
+  const NOT_SENT: AgentTabReply = { ok: false, code: 'timeout', reason: null, page: null, walk: null };
+
+  /** A tab whose second open runs until `finish`, or for `ms`; `ran` lists the ops its driver got. */
+  async function busyTab(ms: number | null = null) {
+    vi.useFakeTimers();
+    let finish!: () => void;
+    const ran: string[] = [];
+    const h = harness(async (op, control) => {
+      ran.push(op.kind);
+      if (op.kind === 'open' && ran.length > 1) {
+        control.acted();
+        await new Promise<void>((resolve) => {
+          finish = resolve;
+          if (ms !== null) setTimeout(resolve, ms);
+        });
+      }
+      return okReply();
+    });
+    const opening = h.call('t1', open);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await opening).toMatchObject({ ok: true });
+    const navigating = h.call('t1', toB);
+    let look: AgentTabReply | null = null;
+    void h.call('t1', snapshot).then((reply) => {
+      look = reply;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    return { h, ran, navigating, finish: () => finish(), look: () => look };
+  }
+
+  it('R15 P-2: a look queued behind a navigation that outlasts its budget answers at its deadline that nothing was sent, never runs, and holds up no later call', async () => {
+    const tab = await busyTab();
+    await vi.advanceTimersByTimeAsync(limits.OP_BUDGET_MS.look);
+    expect(tab.look()).toEqual(NOT_SENT);
+    await vi.advanceTimersByTimeAsync(2_000);
+    let next: AgentTabReply | null = null;
+    void tab.h.call('t1', snapshot).then((reply) => {
+      next = reply;
+    });
+    tab.finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await tab.navigating).toMatchObject({ ok: true });
+    expect(next).toMatchObject({ ok: true });
+    expect(tab.ran).toEqual(['open', 'open', 'snapshot']);
+  });
+
+  it('R15 P-2: a look that gets the tab right at its deadline answers that nothing was sent and never runs', async () => {
+    const tab = await busyTab(limits.OP_BUDGET_MS.look);
+    await vi.advanceTimersByTimeAsync(limits.OP_BUDGET_MS.look);
+    expect(await tab.navigating).toMatchObject({ ok: true });
+    expect(tab.look()).toEqual(NOT_SENT);
+    expect(tab.ran).toEqual(['open', 'open']);
+  });
+});
