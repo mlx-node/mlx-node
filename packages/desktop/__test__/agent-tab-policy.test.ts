@@ -6918,6 +6918,61 @@ describe('R17 P-3: a key as page events goes only where MAIN sees the focus; a T
     }
   });
 
+  it('R22 M-1: the host keeps the reason line of a Tab MAIN declined because the app could not give the tab the keyboard', async () => {
+    const page = shadowForm(BETWEEN, {});
+    page.q('#email').focus();
+    const shared = fakeControl();
+    const control: BrowserControl = {
+      call: async (_id, request) => {
+        const read = readAgentTabRequest(JSON.parse(JSON.stringify(request)));
+        if (read === null) throw new Error('MAIN refuses the call');
+        const reply = await page.driver.run(read.op, shared);
+        return readAgentTabAnswer(JSON.parse(JSON.stringify({ reply, admitted: true, tab: 1 })));
+      },
+      abort: () => undefined,
+      onEvent: () => () => undefined,
+    };
+    const service = new BrowserService({ dir: join(mkdtempSync(join(tmpdir(), 'mlxr22m1-')), 'browser'), control });
+    service.attach({
+      session: () => ({ conv: 'c1', images: false }),
+      allowsOpen: () => true,
+      ledgerAdd: () => undefined,
+      holdCap: () => undefined,
+    });
+    try {
+      await service.fresh();
+      const key = service.issueKey('chat')!;
+      const signal = new AbortController().signal;
+      const run = async (call: BrowserCall): Promise<string> =>
+        (
+          await service.run(
+            {
+              key,
+              mode: 'chat',
+              conv: 'c1',
+              owner: 't1',
+              origin: 'https://example.com',
+              tab: service.refTab('c1'),
+              seen: null,
+              gen: 0,
+              call,
+            },
+            signal,
+          )
+        ).text;
+      await run({ tool: 'browser_snapshot', offset: 0, find: null });
+      const declined = await run({ tool: 'browser_press', key: 'Tab' });
+      expect(declined.split('\n').slice(0, 3), declined).toEqual([
+        'BROWSER_ERROR not-clickable',
+        BROWSER_ERROR_SENTENCES['not-clickable'],
+        `reason: ${TAB_IN_APP_REASON}`,
+      ]);
+      expect(page.keys()).toEqual([]);
+    } finally {
+      await service.close();
+    }
+  });
+
   it("R19 B-3: a type's Tab the app declined the focus for is left out: no key event, the focus kept, pressed null", async () => {
     const page = shadowForm(BETWEEN, {});
     const control = fakeControl();
