@@ -838,7 +838,48 @@ describe('page agent keys', () => {
     button.addEventListener('click', () => seen.push('click'));
     button.focus();
     expect(agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'keys' });
-    expect(seen).toEqual(['down:Enter', 'up:Enter', 'click']);
+    expect(seen).toEqual(['down:Enter', 'click', 'up:Enter']);
+  });
+
+  it('R11 P-1: Enter clicks a link at its key down and a button at its key press, before the key up (probed on Electron 45.5.0)', () => {
+    const cases: Array<[string, 'Enter' | 'Space', string[]]> = [
+      ['<a id="t" href="/x">a</a>', 'Enter', ['keydown', 'click', 'keyup']],
+      ['<button id="t">b</button>', 'Enter', ['keydown', 'keypress', 'click', 'keyup']],
+      ['<input id="t" type="button" value="b">', 'Enter', ['keydown', 'keypress', 'click', 'keyup']],
+      ['<details><summary id="t">s</summary>x</details>', 'Enter', ['keydown', 'keypress', 'click', 'keyup']],
+      ['<button id="t">b</button>', 'Space', ['keydown', 'keypress', 'keyup', 'click']],
+    ];
+    const got = cases.map(([html, key]) => {
+      const p = clicks(html);
+      const seen: string[] = [];
+      for (const type of ['keydown', 'keypress', 'keyup', 'click']) p.el.addEventListener(type, () => seen.push(type));
+      p.agent.pageKey(pageKeyOf(key));
+      return [html, key, seen];
+    });
+    expect(got).toEqual(cases);
+  });
+
+  it("R11 P-1: a key up that changes a focused button's formaction does not change where its Enter submits (probed on Electron 45.5.0)", () => {
+    const { agent, q } = page(
+      '<form action="/x"><button id="pub" formaction="/preview">Publish</button></form><a id="link" href="#one">a</a>',
+    );
+    const sent: string[] = [];
+    q('form').addEventListener('submit', (event) => {
+      event.preventDefault();
+      sent.push(new URL(((event as SubmitEvent).submitter as HTMLButtonElement).formAction).pathname);
+    });
+    q('#pub').addEventListener('keyup', () => q('#pub').setAttribute('formaction', '/publish'));
+    q('#pub').focus();
+    agent.pageKey(pageKeyOf('Enter'));
+    expect(sent).toEqual(['/preview']);
+    q('#link').addEventListener('click', (event) => {
+      event.preventDefault();
+      sent.push(q('#link').getAttribute('href') ?? '');
+    });
+    q('#link').addEventListener('keyup', () => q('#link').setAttribute('href', '#two'));
+    q('#link').focus();
+    agent.pageKey(pageKeyOf('Enter'));
+    expect(sent).toEqual(['/preview', '#one']);
   });
 
   /** One element whose clicks are counted; it has the focus. */
