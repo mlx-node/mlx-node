@@ -7,7 +7,7 @@
  * Same split as `child-utility.ts` vs `supervisor/state.ts`.
  */
 
-import type { AgentTabEvent, AgentTabReply } from '@mlx-node/dashboard';
+import type { AgentTabAnswer, AgentTabEvent } from '@mlx-node/dashboard';
 import { MessageChannelMain, utilityProcess, type WebContents } from 'electron';
 
 import { BROWSER_EVENT_MESSAGE, BROWSER_REPLY_MESSAGE } from '../control-panel/browser-messages.js';
@@ -80,8 +80,8 @@ export function electronBrokerDeps(options: ControlPanelChildOptions): BrokerDep
         sendRemotePort(port: BrokerPort, portId: string): void {
           child.postMessage({ type: REMOTE_PORT_MESSAGE, portId }, [port as unknown as Electron.MessagePortMain]);
         },
-        sendBrowserReply(id: string, reply: AgentTabReply): void {
-          child.postMessage({ type: BROWSER_REPLY_MESSAGE, id, reply });
+        sendBrowserReply(id: string, answer: AgentTabAnswer): void {
+          child.postMessage({ type: BROWSER_REPLY_MESSAGE, id, reply: answer.reply, admitted: answer.admitted });
         },
         sendBrowserEvent(event: AgentTabEvent): void {
           child.postMessage({ type: BROWSER_EVENT_MESSAGE, event });

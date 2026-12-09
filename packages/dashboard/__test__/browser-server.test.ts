@@ -21,7 +21,13 @@ import { BrowserService } from '../src/chat/browser-host/service.js';
 import type { BrowserCall } from '../src/chat/browser/args.js';
 import { replyLine } from '../src/chat/browser/broker-wire.js';
 import { STDERR_LINES } from '../src/chat/browser/errors.js';
-import type { AgentTabEvent, AgentTabReply, AgentTabRequest, BrowserControl } from '../src/chat/browser/main-wire.js';
+import type {
+  AgentTabAnswer,
+  AgentTabEvent,
+  AgentTabReply,
+  AgentTabRequest,
+  BrowserControl,
+} from '../src/chat/browser/main-wire.js';
 import { SERVER_INSTRUCTIONS } from '../src/chat/browser/mcp.js';
 import { formatErrorText, parseBrowserResultText } from '../src/chat/browser/result-text.js';
 import {
@@ -77,14 +83,19 @@ const PAGE: AgentTabReply = {
   image: null,
 };
 
+/** MAIN's answer: `admitted` unless MAIN refused the call before it took the owner. */
+function answered(reply: AgentTabReply, admitted = true): Promise<AgentTabAnswer> {
+  return Promise.resolve({ reply, admitted });
+}
+
 const ops: AgentTabRequest[] = [];
 const control: BrowserControl = {
   call: (_id, request) => {
     ops.push(request);
     if (request.op.kind === 'screenshot') {
-      return Promise.resolve({ ...PAGE, walk: null, image: { data: 'AAECAw==', width: 1280, height: 720 } });
+      return answered({ ...PAGE, walk: null, image: { data: 'AAECAw==', width: 1280, height: 720 } });
     }
-    return Promise.resolve(PAGE);
+    return answered(PAGE);
   },
   abort: () => {},
   onEvent: (_listener: (event: AgentTabEvent) => void) => () => {},
@@ -395,9 +406,9 @@ describe('mlx_browser cancellation', () => {
         seen.push(request);
         if (request.op.kind === 'click' && firstClick) {
           firstClick = false;
-          return Promise.resolve(USER_CONTROL);
+          return answered(USER_CONTROL);
         }
-        return Promise.resolve(PAGE);
+        return answered(PAGE);
       },
       abort: () => {},
       onEvent: (listener) => {
@@ -478,9 +489,9 @@ describe('mlx_browser cancellation', () => {
     const gated: BrowserControl = {
       call: (_id, request) => {
         seen.push(request);
-        if (request.op.kind !== 'click') return Promise.resolve(PAGE);
+        if (request.op.kind !== 'click') return answered(PAGE);
         return new Promise((resolve) => {
-          release = () => resolve(PAGE);
+          release = () => resolve({ reply: PAGE, admitted: true });
         });
       },
       abort: () => {},
@@ -594,10 +605,10 @@ describe('mlx_browser and Stop', () => {
     let mainGen = 0;
     const main: BrowserControl = {
       call: (_id, request) => {
-        if (request.op.kind === 'release' || request.op.kind === 'close') return Promise.resolve(PAGE);
+        if (request.op.kind === 'release' || request.op.kind === 'close') return answered(PAGE);
         seen.push(request);
-        if (request.gen < mainGen) return Promise.resolve(STOPPED);
-        return Promise.resolve(request.owner === 't1' ? USER_CONTROL : PAGE);
+        if (request.gen < mainGen) return answered(STOPPED, false);
+        return answered(request.owner === 't1' ? USER_CONTROL : PAGE);
       },
       abort: () => {},
       onEvent: (listener) => {
@@ -660,10 +671,10 @@ describe('mlx_browser and Stop', () => {
     let mainGen = 0;
     const main: BrowserControl = {
       call: (_id, request) => {
-        if (request.op.kind === 'release' || request.op.kind === 'close') return Promise.resolve(PAGE);
+        if (request.op.kind === 'release' || request.op.kind === 'close') return answered(PAGE);
         seen.push(request);
-        if (request.gen < mainGen) return Promise.resolve(STOPPED);
-        return Promise.resolve(request.owner === 't1' ? USER_CONTROL : PAGE);
+        if (request.gen < mainGen) return answered(STOPPED, false);
+        return answered(request.owner === 't1' ? USER_CONTROL : PAGE);
       },
       abort: () => {},
       onEvent: (listener) => {
@@ -754,12 +765,12 @@ describe('mlx_browser and Stop', () => {
     let mainGen = 0;
     const main: BrowserControl = {
       call: (_id, request) => {
-        if (request.op.kind === 'release' || request.op.kind === 'close') return Promise.resolve(PAGE);
+        if (request.op.kind === 'release' || request.op.kind === 'close') return answered(PAGE);
         seen.push(request);
         // As MAIN: a call stamped below the tab's stop generation is refused before it is admitted.
-        if (request.gen < mainGen) return Promise.resolve(STOPPED);
+        if (request.gen < mainGen) return answered(STOPPED, false);
         ran.push(request);
-        return Promise.resolve(PAGE);
+        return answered(PAGE);
       },
       abort: () => {},
       onEvent: (listener) => {
@@ -847,12 +858,12 @@ describe('mlx_browser grant binding', () => {
     const seen: AgentTabRequest[] = [];
     const shooting: BrowserControl = {
       call: (_id, request) => {
-        if (request.op.kind === 'release' || request.op.kind === 'close') return Promise.resolve(PAGE);
+        if (request.op.kind === 'release' || request.op.kind === 'close') return answered(PAGE);
         seen.push(request);
         if (request.op.kind === 'screenshot') {
-          return Promise.resolve({ ...PAGE, walk: null, image: { data: 'AAECAw==', width: 1280, height: 720 } });
+          return answered({ ...PAGE, walk: null, image: { data: 'AAECAw==', width: 1280, height: 720 } });
         }
-        return Promise.resolve(PAGE);
+        return answered(PAGE);
       },
       abort: () => {},
       onEvent: () => () => {},
@@ -915,7 +926,7 @@ describe('mlx_browser grant binding', () => {
     const main: BrowserControl = {
       call: (_id, request) => {
         if (request.op.kind !== 'release' && request.op.kind !== 'close') seen.push(request);
-        return Promise.resolve(PAGE);
+        return answered(PAGE);
       },
       abort: () => {},
       onEvent: () => () => {},
@@ -962,11 +973,11 @@ describe('mlx_browser late cancel', () => {
     let release = (): void => {};
     const gated: BrowserControl = {
       call: (_id, request) => {
-        if (request.op.kind === 'release' || request.op.kind === 'close') return Promise.resolve(PAGE);
+        if (request.op.kind === 'release' || request.op.kind === 'close') return answered(PAGE);
         seen.push(request);
-        if (request.op.kind !== 'click') return Promise.resolve(PAGE);
+        if (request.op.kind !== 'click') return answered(PAGE);
         return new Promise((resolve) => {
-          release = () => resolve(PAGE);
+          release = () => resolve({ reply: PAGE, admitted: true });
         });
       },
       abort: () => {},

@@ -878,7 +878,10 @@ async function bootstrap(): Promise<void> {
     agentTabs: {
       call: (id, request) =>
         controlPanel === null
-          ? Promise.resolve({ ok: false, code: 'no-window', reason: null, page: null, walk: null })
+          ? Promise.resolve({
+              reply: { ok: false, code: 'no-window', reason: null, page: null, walk: null },
+              admitted: false,
+            })
           : controlPanel.agentTabs.call(id, request),
       abort: (id) => controlPanel?.agentTabs.abort(id),
       childGone: () => controlPanel?.agentTabs.childGone(),

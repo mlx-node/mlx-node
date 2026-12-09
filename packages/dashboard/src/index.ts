@@ -133,6 +133,7 @@ export {
   TAKE_OVER_WAIT_MS,
   WALK_ITEMS_MAX,
   WALK_SECTIONS_MAX,
+  type AgentTabAnswer,
   type AgentTabErrorCode,
   type AgentTabEvent,
   type AgentTabOp,

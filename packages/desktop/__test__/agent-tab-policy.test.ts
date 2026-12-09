@@ -8,6 +8,7 @@ import { ledgerAdds, readText } from '../../dashboard/src/chat/browser-host/form
 import { readAgentTabReply } from '../../dashboard/src/chat/browser-host/reply.js';
 import * as wire from '../../dashboard/src/chat/browser/main-wire.js';
 import type {
+  AgentTabAnswer,
   AgentTabEvent,
   AgentTabOp,
   AgentTabReply,
@@ -2159,11 +2160,14 @@ function harness(
   let ids = 0;
   /** The generation of the conversation's newest event, as the Control Panel stamps a call it takes now. */
   const heard = (conv: string): number => events.findLast((event) => event.conv === conv)?.gen ?? 0;
-  const call = (owner: string, op: AgentTabOp, conv = 'c1', gen = heard(conv)): Promise<AgentTabReply> => {
+  /** MAIN's whole answer: the reply and `admitted`. */
+  const answer = (owner: string, op: AgentTabOp, conv = 'c1', gen = heard(conv)): Promise<AgentTabAnswer> => {
     const request: AgentTabRequest = { conv, mode: 'chat', owner, gen, op };
     ids += 1;
     return tabs.call(`call-${ids}`, request);
   };
+  const call = (owner: string, op: AgentTabOp, conv = 'c1', gen = heard(conv)): Promise<AgentTabReply> =>
+    answer(owner, op, conv, gen).then((a) => a.reply);
   return {
     tabs,
     sent,
@@ -2171,6 +2175,7 @@ function harness(
     events,
     cleared,
     call,
+    answer,
     setWindow: (value: typeof where) => {
       where = value;
     },
@@ -2260,6 +2265,37 @@ describe('agent tabs', () => {
       reason: 'local address',
     });
     expect(h.sent).toEqual([]);
+  });
+
+  it('R8 C-1: answers admitted only for an owner it holds: no for a refusal before admission, yes once admitted', async () => {
+    const h = harness();
+    const said = async (owner: string, op: AgentTabOp, gen?: number): Promise<[string, boolean]> => {
+      const { reply, admitted } = await h.answer(owner, op, 'c1', gen);
+      return [reply.ok ? 'ok' : reply.code, admitted];
+    };
+    const privateOpen: AgentTabOp = { kind: 'open', url: 'https://192.168.1.1/' };
+    h.setWindow('none');
+    expect(await said('t1', open)).toEqual(['no-window', false]);
+    h.setWindow('ok');
+    expect(await said('t1', snapshot)).toEqual(['no-tab', false]);
+    expect(await said('t1', privateOpen)).toEqual(['blocked', false]);
+    expect(await said('t2', open)).toEqual(['ok', true]);
+    // The tab is open, but the policy refused t3's address before MAIN took t3.
+    expect(await said('t3', privateOpen)).toEqual(['blocked', false]);
+    expect(await said('t2', privateOpen)).toEqual(['blocked', true]);
+    const ticket = h.ticketOf()!;
+    h.tabs.userAction(ticket, 'take-over');
+    expect(await said('t4', snapshot)).toEqual(['user-control', true]);
+    h.tabs.userAction(ticket, 'hand-back');
+    h.tabs.userAction(ticket, 'stop');
+    expect(await said('t5', snapshot, 0)).toEqual(['stopped', false]);
+    expect(await said('t2', snapshot, 0)).toEqual(['stopped', true]);
+    expect(await said('t2', snapshot)).toEqual(['stopped', true]);
+    h.setWindow('none');
+    expect(await said('t2', snapshot)).toEqual(['no-window', true]);
+    expect(await said('t3', snapshot)).toEqual(['no-window', false]);
+    h.setWindow('ok');
+    expect(await said('t2', { kind: 'release' })).toEqual(['ok', false]);
   });
 
   it('stops every owner on Stop, drives for a third, and goes idle when the last owner ends', async () => {
@@ -2829,13 +2865,15 @@ describe("P-5: an open waits until Peek of the dashboard's live document listens
     let ids = 0;
     const open = (conv: string): Promise<AgentTabReply> => {
       ids += 1;
-      return tabs.call(`call-${ids}`, {
-        conv,
-        mode: 'chat',
-        owner: 't1',
-        gen: 0,
-        op: { kind: 'open', url: 'https://example.com/' },
-      });
+      return tabs
+        .call(`call-${ids}`, {
+          conv,
+          mode: 'chat',
+          owner: 't1',
+          gen: 0,
+          op: { kind: 'open', url: 'https://example.com/' },
+        })
+        .then((a) => a.reply);
     };
     const opens = (): number => heard.filter((m) => m.type === 'open').length;
     return { link, open, opens };

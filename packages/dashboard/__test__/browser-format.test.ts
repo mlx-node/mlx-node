@@ -24,6 +24,7 @@ import { readAgentTabReply } from '../src/chat/browser-host/reply.js';
 import { BrowserService } from '../src/chat/browser-host/service.js';
 import type { BrowserCall } from '../src/chat/browser/args.js';
 import type {
+  AgentTabAnswer,
   AgentTabEvent,
   AgentTabReply,
   AgentTabRequest,
@@ -571,9 +572,9 @@ class FakeControl implements BrowserControl {
     image: null,
   });
 
-  call(id: string, request: AgentTabRequest): Promise<AgentTabReply> {
+  call(id: string, request: AgentTabRequest): Promise<AgentTabAnswer> {
     this.calls.push({ id, request });
-    return Promise.resolve(this.answer(request) as AgentTabReply);
+    return Promise.resolve({ reply: this.answer(request) as AgentTabReply, admitted: true });
   }
 
   abort(id: string): void {

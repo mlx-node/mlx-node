@@ -6,6 +6,7 @@
  */
 
 import type {
+  AgentTabAnswer,
   AgentTabErrorCode,
   AgentTabEvent,
   AgentTabOp,
@@ -206,8 +207,11 @@ export interface AgentTabsHost {
 }
 
 export interface AgentTabs {
-  /** One op of the Control Panel. Always answers, `stopped` for an op the Control Panel aborted. */
-  call(id: string, request: AgentTabRequest): Promise<AgentTabReply>;
+  /**
+   * One op of the Control Panel. Always answers, `stopped` for an op the Control Panel aborted; `admitted` when the
+   * request's owner is an owner of the conversation's tab as it answers.
+   */
+  call(id: string, request: AgentTabRequest): Promise<AgentTabAnswer>;
   abort(id: string): void;
   /** The Control Panel exited: in-flight ops end, every tab goes idle and stays for the next one. */
   childGone(): void;
@@ -764,7 +768,9 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
 
   return {
     call(id, request) {
-      return run(id, request).catch(() => fail('failed'));
+      return run(id, request)
+        .catch(() => fail('failed'))
+        .then((reply) => ({ reply, admitted: tabs.get(request.conv)?.owners.owners.has(request.owner) === true }));
     },
     abort(id) {
       const tab = calls.get(id);

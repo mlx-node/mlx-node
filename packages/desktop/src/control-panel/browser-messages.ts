@@ -2,12 +2,19 @@
  * The agent-tab envelopes on the Control Panel's parent port (`dashboard/src/chat/browser/main-wire.ts`): the Control
  * Panel calls an op and may abort it, MAIN replies and tells tab state changes. Each reader takes exactly its keys.
  * MAIN reads a call field by field, since its agent tabs trust the request; a reply passes through unread, for the
- * Control Panel's own reply reader. Also the Control Panel's half of the calls ({@link createPanelBrowser}): a timer
- * per call and an answer for each. Electron-free and free of dashboard values: MAIN's broker and the Control Panel
- * both import it, and a test pins the words to the wire contract.
+ * Control Panel's own reply reader, beside MAIN's `admitted`. Also the Control Panel's half of the calls
+ * ({@link createPanelBrowser}): a timer per call and an answer for each. Electron-free and free of dashboard values:
+ * MAIN's broker and the Control Panel both import it, and a test pins the words to the wire contract.
  */
 
-import type { AgentTabEvent, AgentTabOp, AgentTabReply, AgentTabRequest, BrowserControl } from '@mlx-node/dashboard';
+import type {
+  AgentTabAnswer,
+  AgentTabEvent,
+  AgentTabOp,
+  AgentTabReply,
+  AgentTabRequest,
+  BrowserControl,
+} from '@mlx-node/dashboard';
 
 import { AGENT_TAB_ID_MAX_CHARS, BROWSER_KEYS, opBudgetMs } from '../main/agent-tabs/limits.js';
 
@@ -152,13 +159,16 @@ export function readBrowserAbortMessage(value: unknown): { id: string } | 'inval
 }
 
 /**
- * `{type: 'mlx-browser-reply', id, reply}`, the reply unread; `invalid` for another shape of that type; null for
- * another type.
+ * `{type: 'mlx-browser-reply', id, reply, admitted}`, the reply unread; `invalid` for another shape of that type; null
+ * for another type.
  */
-export function readBrowserReplyMessage(value: unknown): { id: string; reply: unknown } | 'invalid' | null {
+export function readBrowserReplyMessage(
+  value: unknown,
+): { id: string; reply: unknown; admitted: boolean } | 'invalid' | null {
   if (fieldOf(value, 'type') !== BROWSER_REPLY_MESSAGE) return null;
-  const m = exact(value, ['type', 'id', 'reply']);
-  return m !== null && isBrowserCallId(m.id) ? { id: m.id, reply: m.reply } : 'invalid';
+  const m = exact(value, ['type', 'id', 'reply', 'admitted']);
+  if (m === null || !isBrowserCallId(m.id) || typeof m.admitted !== 'boolean') return 'invalid';
+  return { id: m.id, reply: m.reply, admitted: m.admitted };
 }
 
 function readEvent(value: unknown): AgentTabEvent | null {
@@ -183,7 +193,7 @@ export function readBrowserEventMessage(value: unknown): { event: AgentTabEvent 
   return event === null ? 'invalid' : { event };
 }
 
-/** The answer for a call MAIN never answered: the channel closed, the timer ran out, or the panel is closing. */
+/** The reply for a call MAIN never answered: the channel closed, the timer ran out, or the panel is closing. */
 export const NO_ANSWER: AgentTabReply = {
   ok: false,
   code: 'failed',
@@ -192,23 +202,31 @@ export const NO_ANSWER: AgentTabReply = {
   walk: null,
 };
 
+/** A call that never reached MAIN: no owner was taken for it. */
+export const UNSENT: AgentTabAnswer = { reply: NO_ANSWER, admitted: false };
+/** A call MAIN got and did not answer: it may have taken the owner. */
+export const UNANSWERED: AgentTabAnswer = { reply: NO_ANSWER, admitted: true };
+
 export interface PanelBrowser {
   /** For the dashboard runtime's `browserControl`. */
   control: BrowserControl;
   /** MAIN's reply: ends the call of that id; an id with no open call is dropped. */
-  reply(id: string, reply: unknown): void;
+  reply(id: string, reply: unknown, admitted: boolean): void;
   event(event: AgentTabEvent): void;
-  /** The panel is closing: every open call and every later one gets {@link NO_ANSWER}. */
+  /** The panel is closing: every open call gets {@link UNANSWERED} and every later one {@link UNSENT}. */
   close(): void;
 }
 
 /**
  * The Control Panel's calls to MAIN's agent tabs. `post` sends one envelope on the parent port and throws when the
  * channel is gone. Each call waits for its reply for MAIN's budget plus {@link PANEL_WAIT_EXTRA_MS}; past it MAIN is
- * told to abort the op and the call gets {@link NO_ANSWER}. `abort` only tells MAIN, which answers `stopped`.
+ * told to abort the op and the call gets {@link UNANSWERED}. `abort` only tells MAIN, which answers `stopped`.
  */
 export function createPanelBrowser(post: (message: unknown) => void): PanelBrowser {
-  const pending = new Map<string, { resolve: (reply: AgentTabReply) => void; timer: ReturnType<typeof setTimeout> }>();
+  const pending = new Map<
+    string,
+    { resolve: (answer: AgentTabAnswer) => void; timer: ReturnType<typeof setTimeout> }
+  >();
   const listeners = new Set<(event: AgentTabEvent) => void>();
   let closed = false;
 
@@ -223,13 +241,13 @@ export function createPanelBrowser(post: (message: unknown) => void): PanelBrows
 
   const control: BrowserControl = {
     call(id, request) {
-      if (closed || !isBrowserCallId(id) || pending.has(id)) return Promise.resolve(NO_ANSWER);
-      return new Promise<AgentTabReply>((resolve) => {
+      if (closed || !isBrowserCallId(id) || pending.has(id)) return Promise.resolve(UNSENT);
+      return new Promise<AgentTabAnswer>((resolve) => {
         const timer = setTimeout(
           () => {
             if (!pending.delete(id)) return;
             tryPost({ type: BROWSER_ABORT_MESSAGE, id });
-            resolve(NO_ANSWER);
+            resolve(UNANSWERED);
           },
           opBudgetMs(request.op) + PANEL_WAIT_EXTRA_MS,
         );
@@ -237,7 +255,7 @@ export function createPanelBrowser(post: (message: unknown) => void): PanelBrows
         pending.set(id, { resolve, timer });
         if (!tryPost({ type: BROWSER_CALL_MESSAGE, id, request }) && pending.delete(id)) {
           clearTimeout(timer);
-          resolve(NO_ANSWER);
+          resolve(UNSENT);
         }
       });
     },
@@ -254,12 +272,12 @@ export function createPanelBrowser(post: (message: unknown) => void): PanelBrows
 
   return {
     control,
-    reply(id, reply) {
+    reply(id, reply, admitted) {
       const open = pending.get(id);
       if (open === undefined) return;
       pending.delete(id);
       clearTimeout(open.timer);
-      open.resolve(reply as AgentTabReply);
+      open.resolve({ reply: reply as AgentTabReply, admitted });
     },
     event(event) {
       for (const listener of listeners) {
@@ -276,7 +294,7 @@ export function createPanelBrowser(post: (message: unknown) => void): PanelBrows
       pending.clear();
       for (const call of open) {
         clearTimeout(call.timer);
-        call.resolve(NO_ANSWER);
+        call.resolve(UNANSWERED);
       }
     },
   };

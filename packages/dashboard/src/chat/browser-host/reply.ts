@@ -10,6 +10,7 @@ import {
   SHOT_MAX_BYTES,
   WALK_ITEMS_MAX,
   WALK_SECTIONS_MAX,
+  type AgentTabAnswer,
   type AgentTabErrorCode,
   type AgentTabRead,
   type AgentTabReply,
@@ -303,4 +304,12 @@ export function readAgentTabReply(value: unknown): AgentTabReply | null {
     return { ok, code: r.code as AgentTabErrorCode, reason: r.reason as string | null, page, walk };
   }
   return null;
+}
+
+/** An answer exactly as `main-wire.ts` shapes it: a reply {@link readAgentTabReply} reads, and a boolean `admitted`. */
+export function readAgentTabAnswer(value: unknown): AgentTabAnswer | null {
+  const r = exact(value, ['reply', 'admitted']);
+  if (r === null || !bool(r.admitted)) return null;
+  const reply = readAgentTabReply(r.reply);
+  return reply === null ? null : { reply, admitted: r.admitted };
 }

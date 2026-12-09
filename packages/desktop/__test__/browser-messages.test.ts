@@ -26,6 +26,8 @@ import {
   readBrowserCallMessage,
   readBrowserEventMessage,
   readBrowserReplyMessage,
+  UNANSWERED,
+  UNSENT,
 } from '../src/control-panel/browser-messages.js';
 import * as limits from '../src/main/agent-tabs/limits.js';
 
@@ -244,17 +246,27 @@ describe('the abort, reply and event envelopes', () => {
     expect(readBrowserAbortMessage({ type: BROWSER_REPLY_MESSAGE, id: 'b-3' })).toBeNull();
   });
 
-  it('passes a reply through unread, with exactly its keys', () => {
+  it('passes a reply through unread beside a boolean admitted, with exactly its keys', () => {
     const reply = { anything: ['the service reads it'] };
-    expect(readBrowserReplyMessage({ type: BROWSER_REPLY_MESSAGE, id: 'b-1', reply })).toEqual({ id: 'b-1', reply });
-    expect(readBrowserReplyMessage({ type: BROWSER_REPLY_MESSAGE, id: 'b-1', reply: null })).toEqual({
+    const m = (extra: Record<string, unknown>): Record<string, unknown> => ({
+      type: BROWSER_REPLY_MESSAGE,
+      id: 'b-1',
+      ...extra,
+    });
+    expect(readBrowserReplyMessage(m({ reply, admitted: true }))).toEqual({ id: 'b-1', reply, admitted: true });
+    expect(readBrowserReplyMessage(m({ reply: null, admitted: false }))).toEqual({
       id: 'b-1',
       reply: null,
+      admitted: false,
     });
-    expect(readBrowserReplyMessage({ type: BROWSER_REPLY_MESSAGE, id: 'b-1' })).toBe('invalid');
-    expect(readBrowserReplyMessage({ type: BROWSER_REPLY_MESSAGE, id: 'b-1', reply, more: 1 })).toBe('invalid');
-    expect(readBrowserReplyMessage({ type: BROWSER_REPLY_MESSAGE, id: 'b 1', reply })).toBe('invalid');
-    expect(readBrowserReplyMessage({ type: BROWSER_CALL_MESSAGE, id: 'b-1', reply })).toBeNull();
+    expect(readBrowserReplyMessage(m({ admitted: true }))).toBe('invalid');
+    expect(readBrowserReplyMessage(m({ reply }))).toBe('invalid');
+    for (const admitted of [null, 0, 1, 'true', undefined]) {
+      expect(readBrowserReplyMessage(m({ reply, admitted })), String(admitted)).toBe('invalid');
+    }
+    expect(readBrowserReplyMessage(m({ reply, admitted: true, more: 1 }))).toBe('invalid');
+    expect(readBrowserReplyMessage({ type: BROWSER_REPLY_MESSAGE, id: 'b 1', reply, admitted: true })).toBe('invalid');
+    expect(readBrowserReplyMessage({ type: BROWSER_CALL_MESSAGE, id: 'b-1', reply, admitted: true })).toBeNull();
   });
 
   it('reads a state, stop or closed event with exactly its keys', () => {
@@ -319,10 +331,10 @@ describe("the Control Panel's calls", () => {
     const pending = p.browser.control.call('b-1', snapshot);
     expect(p.posted).toEqual([{ type: BROWSER_CALL_MESSAGE, id: 'b-1', request: snapshot }]);
     expect(readBrowserCallMessage(p.posted[0])).toEqual({ id: 'b-1', request: snapshot });
-    p.browser.reply('b-2', { ok: false });
-    p.browser.reply('b-1', ok);
-    p.browser.reply('b-1', { ok: false });
-    expect(await pending).toEqual(ok);
+    p.browser.reply('b-2', { ok: false }, true);
+    p.browser.reply('b-1', ok, false);
+    p.browser.reply('b-1', { ok: false }, true);
+    expect(await pending).toEqual({ reply: ok, admitted: false });
   });
 
   it('waits the op budget plus five seconds, then tells MAIN to abort and answers no answer', async () => {
@@ -339,14 +351,14 @@ describe("the Control Panel's calls", () => {
     await vi.advanceTimersByTimeAsync(wire.OP_BUDGET_MS.look + wire.PANEL_WAIT_EXTRA_MS - 1);
     expect(look).toBeUndefined();
     await vi.advanceTimersByTimeAsync(1);
-    expect(look).toEqual(NO_ANSWER);
+    expect(look).toEqual(UNANSWERED);
     expect(p.posted.at(-1)).toEqual({ type: BROWSER_ABORT_MESSAGE, id: 'b-2' });
-    p.browser.reply('b-2', ok);
-    expect(look).toEqual(NO_ANSWER);
+    p.browser.reply('b-2', ok, false);
+    expect(look).toEqual(UNANSWERED);
     await vi.advanceTimersByTimeAsync(wire.OP_BUDGET_MS.open - wire.OP_BUDGET_MS.look - 1);
     expect(open).toBeUndefined();
     await vi.advanceTimersByTimeAsync(1);
-    expect(open).toEqual(NO_ANSWER);
+    expect(open).toEqual(UNANSWERED);
     expect(NO_ANSWER).toEqual({
       ok: false,
       code: 'failed',
@@ -354,6 +366,8 @@ describe("the Control Panel's calls", () => {
       page: null,
       walk: null,
     });
+    // MAIN may have taken the owner of a call it got and never answered.
+    expect(UNANSWERED).toEqual({ reply: NO_ANSWER, admitted: true });
   });
 
   it('tells MAIN to abort only an open call, and keeps waiting for its answer', async () => {
@@ -364,30 +378,31 @@ describe("the Control Panel's calls", () => {
     p.browser.control.abort('b-1');
     expect(p.posted.at(-1)).toEqual({ type: BROWSER_ABORT_MESSAGE, id: 'b-1' });
     const stopped = { ok: false, code: 'stopped', reason: null, page: null, walk: null };
-    p.browser.reply('b-1', stopped);
-    expect(await pending).toEqual(stopped);
+    p.browser.reply('b-1', stopped, true);
+    expect(await pending).toEqual({ reply: stopped, admitted: true });
   });
 
-  it('answers no answer at once for a closed channel, a bad id or an id already open', async () => {
+  it('answers unsent, not admitted, at once for a closed channel, a bad id or an id already open', async () => {
     const p = panel();
     const first = p.browser.control.call('b-1', snapshot);
-    expect(await p.browser.control.call('b-1', snapshot)).toEqual(NO_ANSWER);
-    expect(await p.browser.control.call('b 2', snapshot)).toEqual(NO_ANSWER);
+    expect(await p.browser.control.call('b-1', snapshot)).toEqual(UNSENT);
+    expect(await p.browser.control.call('b 2', snapshot)).toEqual(UNSENT);
     expect(p.posted).toHaveLength(1);
     p.refuse();
-    expect(await p.browser.control.call('b-3', snapshot)).toEqual(NO_ANSWER);
-    p.browser.reply('b-1', ok);
-    expect(await first).toEqual(ok);
+    expect(await p.browser.control.call('b-3', snapshot)).toEqual(UNSENT);
+    expect(UNSENT).toEqual({ reply: NO_ANSWER, admitted: false });
+    p.browser.reply('b-1', ok, true);
+    expect(await first).toEqual({ reply: ok, admitted: true });
   });
 
-  it('answers every open call and every later one with no answer once it closes', async () => {
+  it('answers every open call unanswered and every later one unsent once it closes', async () => {
     const p = panel();
     const a = p.browser.control.call('b-1', snapshot);
     const b = p.browser.control.call('b-2', request({ kind: 'release' }));
     p.browser.close();
-    expect(await a).toEqual(NO_ANSWER);
-    expect(await b).toEqual(NO_ANSWER);
-    expect(await p.browser.control.call('b-3', snapshot)).toEqual(NO_ANSWER);
+    expect(await a).toEqual(UNANSWERED);
+    expect(await b).toEqual(UNANSWERED);
+    expect(await p.browser.control.call('b-3', snapshot)).toEqual(UNSENT);
     expect(p.posted).toHaveLength(2);
   });
 

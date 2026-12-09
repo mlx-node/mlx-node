@@ -44,7 +44,7 @@ import { ledgerAdds } from '../src/chat/browser-host/format.js';
 import { BrowserService, type BrowserSource } from '../src/chat/browser-host/service.js';
 import { readBrowserArgs, type BrowserCall } from '../src/chat/browser/args.js';
 import { askBroker } from '../src/chat/browser/broker-client.js';
-import type { AgentTabEvent, AgentTabReply, BrowserControl } from '../src/chat/browser/main-wire.js';
+import type { AgentTabAnswer, AgentTabEvent, AgentTabReply, BrowserControl } from '../src/chat/browser/main-wire.js';
 import { parseBrowserResultText } from '../src/chat/browser/result-text.js';
 import type { GmailSource } from '../src/chat/gmail-account/source.js';
 import { chatPaths, type ChatPaths } from '../src/chat/paths.js';
@@ -95,6 +95,11 @@ function helperCall(tool: string, input: unknown, cwd: string, runId: string | n
       hookAsk: null,
     },
   };
+}
+
+/** MAIN's answer for a reply of an owner it admitted. */
+function answered(reply: AgentTabReply): Promise<AgentTabAnswer> {
+  return Promise.resolve({ reply, admitted: true });
 }
 
 function signed(tool: BrowserCall['tool'], input: unknown): string {
@@ -1080,7 +1085,7 @@ describe('helper screenshots', () => {
     const main: BrowserControl = {
       call: (_id, request) => {
         owners.push(request.owner);
-        return Promise.resolve(SHOT);
+        return answered(SHOT);
       },
       abort: () => {},
       onEvent: () => () => {},
@@ -1164,7 +1169,7 @@ describe('browser links in the address ledger', () => {
     };
     const main: BrowserControl = {
       call: (_id, request) =>
-        Promise.resolve(
+        answered(
           request.op.kind === 'read'
             ? {
                 ok: true,
@@ -1280,7 +1285,7 @@ describe('browser links in the address ledger', () => {
     };
     const main: BrowserControl = {
       call: () =>
-        Promise.resolve({
+        answered({
           ok: true,
           page,
           walk: null,
@@ -1383,7 +1388,7 @@ describe('browser read cuts in the address ledger', () => {
     };
     const main: BrowserControl = {
       call: () =>
-        Promise.resolve({
+        answered({
           ok: true,
           page: facts,
           walk: null,
@@ -1468,7 +1473,7 @@ describe('a read MAIN cut in the address ledger', () => {
     };
     const main: BrowserControl = {
       call: () =>
-        Promise.resolve({
+        answered({
           ok: true,
           page: facts,
           walk: null,
@@ -1555,7 +1560,7 @@ describe('a read MAIN cut in the address ledger', () => {
     };
     const main: BrowserControl = {
       call: () =>
-        Promise.resolve({
+        answered({
           ok: true,
           page: facts,
           walk: null,
@@ -1669,7 +1674,7 @@ describe('H-1: agent-bar Stop and the tab close with a browser card open', () =>
     const listeners = new Set<(event: AgentTabEvent) => void>();
     return {
       control: {
-        call: () => Promise.resolve({ ok: false, code: 'timeout', reason: null, page: null, walk: null }),
+        call: () => answered({ ok: false, code: 'timeout', reason: null, page: null, walk: null }),
         abort: () => {},
         onEvent: (listener) => {
           listeners.add(listener);

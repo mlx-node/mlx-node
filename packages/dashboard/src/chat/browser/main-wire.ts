@@ -174,6 +174,17 @@ export type AgentTabReply =
     }
   | { ok: false; code: AgentTabErrorCode; reason: string | null; page: PageFacts | null; walk: Walk | null };
 
+/**
+ * MAIN's answer to one call: its reply, and whether MAIN holds the call's owner as an owner of the tab as it answers
+ * (this call admitted it, an earlier one did, or a Stop caught its call waiting for the tab). The Control Panel takes
+ * an owner for tab use only from `admitted`: a refusal before admission (no window, no tab, a stop generation, an
+ * address the policy blocks) is not.
+ */
+export interface AgentTabAnswer {
+  reply: AgentTabReply;
+  admitted: boolean;
+}
+
 export type AgentTabState = 'driving' | 'user' | 'stopped' | 'idle';
 
 /**
@@ -188,7 +199,7 @@ export type AgentTabEvent =
 
 /** MAIN's agent tabs as the dashboard runtime sees them; only the desktop app has them. */
 export type BrowserControl = {
-  call(id: string, request: AgentTabRequest): Promise<AgentTabReply>;
+  call(id: string, request: AgentTabRequest): Promise<AgentTabAnswer>;
   abort(id: string): void;
   onEvent(listener: (event: AgentTabEvent) => void): () => void;
 };
@@ -208,6 +219,7 @@ export interface BrowserReplyEnvelope {
   type: typeof BROWSER_REPLY_TYPE;
   id: string;
   reply: AgentTabReply;
+  admitted: boolean;
 }
 export interface BrowserEventEnvelope {
   type: typeof BROWSER_EVENT_TYPE;

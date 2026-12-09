@@ -39,6 +39,7 @@ import {
 } from '../src/chat/browser/broker-wire.js';
 import {
   TAKE_OVER_WAIT_MS,
+  type AgentTabAnswer,
   type AgentTabEvent,
   type AgentTabReply,
   type AgentTabRequest,
@@ -82,10 +83,13 @@ class FakeControl implements BrowserControl {
   readonly aborted: string[] = [];
   private readonly listeners = new Set<(event: AgentTabEvent) => void>();
   answer: (request: AgentTabRequest) => AgentTabReply | Promise<AgentTabReply> = () => PAGE;
+  /** MAIN's `admitted` for a call: whether it holds the call's owner as an owner of the tab. */
+  admits: (request: AgentTabRequest) => boolean = () => true;
 
-  call(id: string, request: AgentTabRequest): Promise<AgentTabReply> {
+  async call(id: string, request: AgentTabRequest): Promise<AgentTabAnswer> {
     this.calls.push({ id, request });
-    return Promise.resolve(this.answer(request));
+    const reply = await this.answer(request);
+    return { reply, admitted: this.admits(request) };
   }
 
   abort(id: string): void {
@@ -492,6 +496,7 @@ describe('browser broker: keys and grants', () => {
     const s = await setup('work');
     const NO_TAB: AgentTabReply = { ok: false, code: 'no-tab', reason: null, page: null, walk: null };
     s.control.answer = (request) => (request.owner === 't1' ? NO_TAB : PAGE);
+    s.control.admits = (request) => request.owner !== 't1';
     s.allow(SNAP, 't1');
     expect(code(await s.ask(SNAP))).toBe('no-tab');
     s.allow(SNAP, 'run:r1');
@@ -504,6 +509,80 @@ describe('browser broker: keys and grants', () => {
     s.control.answer = () => PAGE;
     s.allow(SNAP, 't1');
     expect(code(await s.ask(SNAP))).toBe('page');
+  });
+
+  it('R8 C-1: a blocked open MAIN refused before it admitted the owner is no tab use: Stop and close leave that owner alone', async () => {
+    const s = await setup('work');
+    const private10: BrowserCall = { tool: 'browser_open', url: 'https://10.0.0.5/admin' };
+    s.ledger.add('https://10.0.0.5/admin');
+    const BLOCKED: AgentTabReply = { ok: false, code: 'blocked', reason: 'a private address', page: null, walk: null };
+    s.control.answer = (request) => (request.owner === 'run:h1' ? BLOCKED : PAGE);
+    s.control.admits = (request) => request.owner !== 'run:h1';
+    s.allow(private10, 'run:h1');
+    expect(code(await s.ask(private10))).toBe('blocked');
+    s.allow(SNAP, 't1');
+    expect(code(await s.ask(SNAP))).toBe('page');
+    s.control.emit({ conv: 'c1', kind: 'stop', gen: 1 });
+    expect(s.told).toEqual([{ key: s.key, owner: 't1' }]);
+    s.told.length = 0;
+    s.service.closeTab('c1');
+    expect(s.told).toEqual([{ key: s.key, owner: 't1' }]);
+    s.control.answer = () => PAGE;
+    s.allow(SNAP, 'run:h1');
+    expect(code(await s.ask(SNAP))).toBe('page');
+  });
+
+  it("R8 C-1: tab use is only MAIN's admitted: a refusal it admitted counts whatever its code, one it did not admit does not", async () => {
+    const s = await setup('work');
+    const refused = (c: 'blocked' | 'no-tab' | 'no-window' | 'stopped'): AgentTabReply => ({
+      ok: false,
+      code: c,
+      reason: null,
+      page: null,
+      walk: null,
+    });
+    const said: Record<string, AgentTabAnswer> = {
+      'run:a': { reply: refused('blocked'), admitted: true },
+      'run:b': { reply: refused('no-tab'), admitted: false },
+      'run:c': { reply: refused('no-window'), admitted: false },
+      'run:d': { reply: refused('stopped'), admitted: false },
+      'run:e': { reply: refused('stopped'), admitted: true },
+      'run:f': { reply: refused('no-tab'), admitted: true },
+      'run:g': { reply: refused('blocked'), admitted: false },
+    };
+    s.control.answer = (request) => said[request.owner]!.reply;
+    s.control.admits = (request) => said[request.owner]!.admitted;
+    for (const owner of Object.keys(said)) {
+      s.allow(SNAP, owner);
+      expect(code(await s.ask(SNAP)), owner).not.toBe('page');
+    }
+    s.control.emit({ conv: 'c1', kind: 'stop', gen: 1 });
+    expect(s.told.map((t) => t.owner)).toEqual(['run:a', 'run:e', 'run:f']);
+    s.control.answer = () => PAGE;
+    s.control.admits = () => true;
+    for (const owner of ['run:b', 'run:c', 'run:d', 'run:g']) {
+      s.allow(SNAP, owner);
+      expect(code(await s.ask(SNAP)), owner).toBe('page');
+    }
+  });
+
+  it('R8 C-1: an answer the host cannot read, or a call whose client left before MAIN answered, still counts as maybe admitted', async () => {
+    const s = await setup('work');
+    s.control.admits = () => false;
+    s.control.answer = (request) =>
+      request.owner === 'run:u' ? ({ ok: 'yes' } as unknown as AgentTabReply) : new Promise(() => {});
+    s.allow(SNAP, 'run:u');
+    expect(code(await s.ask(SNAP))).toBe('browser-error');
+    const callId = s.allow(SNAP, 'run:g');
+    const id = 'e'.repeat(32);
+    await reserveCall({ endpoint: s.endpoint, key: s.key }, id, callId, SNAP);
+    const socket = connect(s.endpoint, () => socket.write(askLine(s.key, id)));
+    socket.on('error', () => {});
+    await until(() => s.control.ops().some((r) => r.owner === 'run:g'));
+    socket.destroy();
+    await until(() => s.control.aborted.length === 1);
+    s.control.emit({ conv: 'c1', kind: 'stop', gen: 1 });
+    expect(s.told.map((t) => t.owner)).toEqual(['run:u', 'run:g']);
   });
 
   it('a stopped tab that is no Stop (the last active owner ended) keeps the grants of an owner still waiting', async () => {

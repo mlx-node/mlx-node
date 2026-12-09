@@ -13,7 +13,6 @@ import {
   BROKER_WAIT_EXTRA_MS,
   OP_BUDGET_MS,
   TAKE_OVER_WAIT_MS,
-  type AgentTabErrorCode,
   type AgentTabEvent,
   type AgentTabOp,
   type AgentTabReply,
@@ -43,7 +42,7 @@ import {
   type LedgerAdd,
   type RefInfo,
 } from './format.js';
-import { readAgentTabReply } from './reply.js';
+import { readAgentTabAnswer } from './reply.js';
 
 /** Ref names kept per conversation (the refs of one document); past it only the newest list's stay. */
 export const REFS_KEPT_MAX = 10_000;
@@ -124,11 +123,11 @@ interface Hold {
   end(how: HoldEnd): void;
 }
 
-type Sent = { kind: 'reply'; reply: AgentTabReply } | { kind: 'lost' } | { kind: 'aborted' };
+type Sent = { kind: 'reply'; reply: AgentTabReply; admitted: boolean } | { kind: 'lost' } | { kind: 'aborted' };
 
 /**
- * An owner that sent ops for a conversation. `admitted`: a reply showed MAIN took it as an owner of the tab (or no reply
- * came, so it may have); `sending`: its ops MAIN has not answered yet.
+ * An owner that sent ops for a conversation. `admitted`: MAIN answered that it holds it as an owner of the tab (or no
+ * answer came, so it may); `sending`: its ops MAIN has not answered yet.
  */
 interface Use {
   conv: string;
@@ -136,12 +135,6 @@ interface Use {
   admitted: boolean;
   sending: number;
 }
-
-/**
- * MAIN answers these before it takes the call's owner: no tab or window, or a stop (an owner it took and then stopped
- * was hit by that Stop or close while its call waited here, or was taken by an earlier reply).
- */
-const NOT_ADMITTED: readonly AgentTabErrorCode[] = ['no-tab', 'no-window', 'stopped'];
 
 const NO_HOOKS: BrowserHooks = {
   session: () => null,
@@ -324,7 +317,7 @@ export class BrowserService implements BrowserSource {
       use.sending += 1;
       const sent = await this.send({ conv: job.conv, mode: job.mode, owner: job.owner, gen: job.gen, op }, signal);
       use.sending -= 1;
-      if (sent.kind !== 'reply' || sent.reply.ok || !NOT_ADMITTED.includes(sent.reply.code)) use.admitted = true;
+      if (sent.kind !== 'reply' || sent.admitted) use.admitted = true;
       if (sent.kind === 'aborted') return endedReply(signal.reason);
       if (sent.kind === 'lost') return lost();
       const reply = sent.reply;
@@ -403,8 +396,8 @@ export class BrowserService implements BrowserSource {
       }
       pending.then(
         (raw) => {
-          const reply = readAgentTabReply(raw);
-          finish(reply === null ? { kind: 'lost' } : { kind: 'reply', reply }, false);
+          const answer = readAgentTabAnswer(raw);
+          finish(answer === null ? { kind: 'lost' } : { kind: 'reply', ...answer }, false);
         },
         () => finish({ kind: 'lost' }, false),
       );

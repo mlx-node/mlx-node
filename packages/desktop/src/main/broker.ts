@@ -82,7 +82,7 @@
 
 import { basename, dirname, isAbsolute, normalize, resolve } from 'node:path';
 
-import type { AgentTabEvent, AgentTabReply, AgentTabRequest } from '@mlx-node/dashboard';
+import type { AgentTabAnswer, AgentTabEvent, AgentTabRequest } from '@mlx-node/dashboard';
 
 import { readBrowserAbortMessage, readBrowserCallMessage } from '../control-panel/browser-messages.js';
 import {
@@ -205,8 +205,8 @@ export interface ControlPanelChild {
   sendRemoteReply?(id: string, response: unknown): void;
   /** Transfer a Remote Control client port to the CONTROL PANEL process. Throws if the channel is gone. */
   sendRemotePort?(port: BrokerPort, portId: string): void;
-  /** Post `{type: 'mlx-browser-reply', id, reply}` on the parent port. Throws if the channel is gone. */
-  sendBrowserReply?(id: string, reply: AgentTabReply): void;
+  /** Post `{type: 'mlx-browser-reply', id, reply, admitted}` on the parent port. Throws if the channel is gone. */
+  sendBrowserReply?(id: string, answer: AgentTabAnswer): void;
   /** Post `{type: 'mlx-browser-event', event}` on the parent port. Throws if the channel is gone. */
   sendBrowserEvent?(event: AgentTabEvent): void;
   /** The OS pid once the process started, else null. */
@@ -239,7 +239,7 @@ export type BrokerEvent =
 /** MAIN's agent tabs, as the broker hands them the Control Panel's ops. */
 export interface BrokerAgentTabs {
   /** Always answers. */
-  call(id: string, request: AgentTabRequest): Promise<AgentTabReply>;
+  call(id: string, request: AgentTabRequest): Promise<AgentTabAnswer>;
   abort(id: string): void;
   /** The Control Panel exited: its ops end and every tab goes idle. */
   childGone(): void;
@@ -549,22 +549,25 @@ export function createControlPanelBroker<Target>(
         return;
       }
       const targetChild = w.child;
-      const replyIfLive = (reply: AgentTabReply): void => {
+      const replyIfLive = (answer: AgentTabAnswer): void => {
         if (disposed || watch !== w || child !== targetChild) return;
         try {
-          targetChild.sendBrowserReply?.(browserCall.id, reply);
+          targetChild.sendBrowserReply?.(browserCall.id, answer);
         } catch {
           // Channel closed while the op ran; exit handling owns what follows.
         }
       };
       const tabs = deps.agentTabs;
       if (tabs === undefined) {
-        replyIfLive({ ok: false, code: 'no-window', reason: null, page: null, walk: null });
+        replyIfLive({ reply: { ok: false, code: 'no-window', reason: null, page: null, walk: null }, admitted: false });
         return;
       }
+      // Tabs that threw may have taken the owner first.
       void Promise.resolve()
         .then(() => tabs.call(browserOpId(w, browserCall.id), browserCall.request))
-        .then(replyIfLive, () => replyIfLive({ ok: false, code: 'failed', reason: null, page: null, walk: null }));
+        .then(replyIfLive, () =>
+          replyIfLive({ reply: { ok: false, code: 'failed', reason: null, page: null, walk: null }, admitted: true }),
+        );
       return;
     }
     const browserAbort = readBrowserAbortMessage(value);
