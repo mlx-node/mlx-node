@@ -1223,15 +1223,17 @@ export function createDriver(deps: DriverDeps): Driver {
       },
     );
     // The release pairs a press that went out, acked or not, while its document is the page: else the pointer stays
-    // down. A new document starts with none down, and must not get a lone release.
-    let released = true;
+    // down. A new document starts with none down, and must not get a lone release. The click is done only once both
+    // were acknowledged with that document still the page: with no release, or one a new document met, no click event
+    // may have run.
+    let released = false;
     if (world !== null && world.doc === hold.doc) {
       try {
         await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...mouse });
+        released = world !== null && world.doc === hold.doc;
       } catch (error) {
         // A click handler that runs long holds the release's answer: the click may or may not have gone in.
         if (!(error instanceof CdpTimeout)) throw error;
-        released = false;
       }
     }
     if (!acked || !released) {
