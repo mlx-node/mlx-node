@@ -18,6 +18,12 @@
   line-height: var(--leading-body);
 }
 
+.value {
+  display: block;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
 .warn {
   color: var(--warning);
 }

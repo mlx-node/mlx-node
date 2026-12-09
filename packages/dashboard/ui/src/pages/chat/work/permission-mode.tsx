@@ -45,7 +45,7 @@ export interface PermissionFacts {
   userHooks: boolean | null;
   /** The New screen: the mode is for the conversation its first message makes. */
   draft: boolean;
-  /** Open permission cards that offer "Allow once": a move to Bypass answers them. */
+  /** Open permission cards that offer "Allow once", and open browser act cards: a move to Bypass answers them. */
   openAllowOnce: number;
   /** The temp folder Auto covers beside the Work folder, as people type it (`/tmp`); null when none. */
   temp: string | null;

@@ -897,15 +897,14 @@ export function pageAgent(
     return deepAll(doc, 'dialog[open]').filter(isModalDialog);
   }
 
-  /** Of several dialogs, the only one a hit test at its own middle lands in; undefined when not one. */
+  /**
+   * Of several dialogs, the only one a hit test at its own middle lands in; of nested ones it lands in, the innermost,
+   * since a hit in a confirmation is in the dialog around it too. Undefined when that names not one.
+   */
   function onTopOf(list: Element[]): Element | undefined {
-    let top: Element | undefined;
-    for (const el of list) {
-      if (!landsIn(el)) continue;
-      if (top !== undefined) return undefined;
-      top = el;
-    }
-    return top;
+    const landed = list.filter(landsIn);
+    const inner = landed.filter((el) => !landed.some((other) => other !== el && within(el, other)));
+    return inner.length === 1 ? inner[0] : undefined;
   }
 
   /** A hit test at the middle of the element's part in view lands in it or in what it holds. */
@@ -933,24 +932,28 @@ export function pageAgent(
   }
 
   /**
-   * The dialog the list keeps to, in the page or in an open shadow root of it (a web component's dialog); null, so the
-   * list keeps the page, when several are open and none is known on top. A closed drawer kept mounted under a hidden or
+   * The dialog the list keeps to, in the page or in an open shadow root of it (a web component's dialog): null when none
+   * is open, undefined when several are open and none is known on top. A closed drawer kept mounted under a hidden or
    * inert wrapper is none.
    */
-  function findModal(): Element | null {
+  function activeModal(): Element | null | undefined {
     const found = deepAll(document, 'dialog[open], [aria-modal="true"]');
     // The open modal dialog makes the rest inert. With several, the one a hit test at its own middle lands in, since
-    // Chromium's keeps to the top one; undefined when that names not one.
+    // Chromium's keeps to the top one.
     const dialogs = found.filter(isModalDialog);
-    const dialog = dialogs.length <= 1 ? (dialogs[0] ?? null) : onTopOf(dialogs);
-    if (dialog !== null) return dialog ?? null;
+    if (dialogs.length > 0) return dialogs.length === 1 ? dialogs[0] : onTopOf(dialogs);
     const open: Element[] = [];
     for (const el of found) {
       const role = firstWord(attr(el, 'role'));
       if (attr(el, 'aria-modal') !== 'true' || (role !== 'dialog' && role !== 'alertdialog')) continue;
       if (!hiddenInTree(el) && visible(el) && m.box(el) !== null) open.push(el);
     }
-    return open.length <= 1 ? (open[0] ?? null) : (onTopOf(open) ?? null);
+    return open.length <= 1 ? (open[0] ?? null) : onTopOf(open);
+  }
+
+  /** The dialog the list keeps to ({@link activeModal}); null, so the list keeps the page, when none is known. */
+  function findModal(): Element | null {
+    return activeModal() ?? null;
   }
 
   function walk(start: number): { walk: Walk; next: number; url: string; title: string } {
@@ -1641,12 +1644,13 @@ export function pageAgent(
   }
 
   /**
-   * The element is outside the dialog the list keeps to ({@link findModal}): an aria-modal one makes nothing inert, and
-   * the user meets the dialog first.
+   * The element is outside the dialog the list keeps to ({@link activeModal}), or several are open and none is known on
+   * top: an aria-modal one makes nothing inert, and the user meets the dialog first.
    */
   function behindModal(el: Element): boolean {
-    const modal = findModal();
+    const modal = activeModal();
     if (modal === null) return false;
+    if (modal === undefined) return true;
     let node: Element | null = el;
     for (let depth = 0; node !== null && depth < 8; depth += 1) {
       if (node.ownerDocument === document) return !within(modal, node);
@@ -2167,8 +2171,11 @@ export function pageAgent(
   ]);
   /** A main part or article with less text than this missed the page's text: the body is read instead. */
   const PART_MIN_CHARS = 200;
-  /** The starts of a computed `display` Chromium lays out as a block-level box (a flex or grid item is blockified). */
-  const BLOCK_DISPLAYS = ['block', 'flex', 'grid', 'flow-root', 'list-item', 'table'];
+  /**
+   * The starts of a computed `display` Chromium lays out as a block-level box (a flex or grid item is blockified);
+   * `-webkit-box` is a line clamp's, and `-webkit-inline-box` does not start with it.
+   */
+  const BLOCK_DISPLAYS = ['block', 'flex', 'grid', 'flow-root', 'list-item', 'table', '-webkit-box'];
 
   /** innerText puts a line break around a block-level box, where the words on either side do not join. */
   function blockLevel(display: string): boolean {

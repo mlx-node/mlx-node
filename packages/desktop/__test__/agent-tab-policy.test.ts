@@ -3538,7 +3538,8 @@ describe('a debugger that comes back', () => {
    * {@link debuggerCdp}: the test detaches it, and a recovery waits for the test's `started()`. A scroll into view
    * moves the button to 300 px and is recorded in `revealed`.
    */
-  async function offscreenButton() {
+  /** A button `Far` out of view, which its reveal scrolls in, renaming it to `rename` when given. */
+  async function offscreenButton(rename?: string) {
     const win = new Window({ url: 'https://example.com/' });
     win.document.body.innerHTML = '<button>Far</button>';
     const button = win.document.querySelector('button') as unknown as Element;
@@ -3553,6 +3554,7 @@ describe('a debugger that comes back', () => {
       reveal: (el) => {
         revealed.push(el);
         top = 300;
+        if (rename !== undefined) button.textContent = rename;
       },
       scrolls: () => false,
     };
@@ -3642,6 +3644,19 @@ describe('a debugger that comes back', () => {
     expect(d.revealed).toHaveLength(1);
     const press = d.sent.find((s) => s.params.type === 'mousePressed');
     expect(press?.params).toMatchObject({ x: 60, y: 310 });
+  });
+
+  it('V-1: a target its reveal scroll renamed answers page-changed with a fresh list naming it, and gets no mouse event', async () => {
+    const d = await offscreenButton('Delete');
+    const reply = await d.driver.run(
+      clickFar,
+      fakeControl({ next: d.next, deadline: Date.now() + limits.OP_BUDGET_MS.act }),
+    );
+    expect(reply).toMatchObject({ ok: false, code: 'page-changed', reason: null });
+    const listed = reply.walk?.items.flatMap((i) => (i.t === 'c' ? [`${i.role}:${i.name}`] : []));
+    expect(listed).toEqual(['button:Delete']);
+    expect(d.revealed).toHaveLength(1);
+    expect(d.sent.filter((s) => s.method === 'Input.dispatchMouseEvent')).toEqual([]);
   });
 
   it('types into no other document when the checked one went away', async () => {
@@ -6368,6 +6383,88 @@ describe('M-1: a pick or a type keeps to the aria-modal dialog the list keeps to
     expect(typed).toMatchObject({ ok: true });
     const code = page.q('#host').shadowRoot!.querySelector('#code') as HTMLInputElement;
     expect(code.value).toBe('42');
+  });
+});
+
+describe('K-4: a pick or a type keeps to a confirmation nested in its aria-modal dialog', () => {
+  /**
+   * A checkout dialog whose shipping list and name field the model was shown, then a confirmation opened inside it:
+   * the hit test at either dialog's middle lands in the confirmation.
+   */
+  async function nested() {
+    let hit: Element | null = null;
+    const page = livePage(
+      '<div id="checkout" role="dialog" aria-modal="true" aria-label="Checkout"><select id="s" aria-label="Shipping"><option>Standard</option><option>Express</option></select><input id="f" aria-label="Name"></div>',
+      () => hit,
+    );
+    const control = fakeControl();
+    const listed = await page.driver.run(snapshot, control);
+    const item = (name: string) => {
+      const found = listed.walk?.items.find((i) => i.t === 'c' && i.name === name);
+      if (found === undefined || found.t !== 'c') throw new Error(`${name} is not listed`);
+      return found;
+    };
+    const events: string[] = [];
+    for (const type of ['focus', 'input', 'change']) {
+      page.q('#s').addEventListener(type, () => events.push(`s:${type}`));
+      page.q('#f').addEventListener(type, () => events.push(`f:${type}`));
+    }
+    page
+      .q('#checkout')
+      .insertAdjacentHTML(
+        'beforeend',
+        '<div role="dialog" aria-modal="true" aria-label="Confirm order"><button id="ok">Place order</button><select id="tip" aria-label="Tip"><option>None</option><option>10%</option></select></div>',
+      );
+    hit = page.q('#ok') as unknown as Element;
+    return { ...page, next: control.next, select: item('Shipping'), field: item('Name'), events };
+  }
+
+  const typeOp = (item: { ref: number; role: string; name: string }, text: string): AgentTabOp => ({
+    kind: 'type',
+    ref: item.ref,
+    text,
+    press: null,
+    origin: 'https://example.com',
+    tab: 1,
+    seen: seenOf(item),
+  });
+
+  it('K-4: a pick or a type of a field of the dialog under a nested confirmation changes no value, sends no event, and answers page-changed with the confirmation listed', async () => {
+    for (const [name, text] of [
+      ['Shipping', 'Express'],
+      ['Name', 'Ada'],
+    ] as const) {
+      const page = await nested();
+      const reply = await page.driver.run(
+        typeOp(name === 'Name' ? page.field : page.select, text),
+        fakeControl({ next: page.next }),
+      );
+      expect(reply, name).toMatchObject({
+        ok: false,
+        code: 'page-changed',
+        reason: null,
+        walk: { modal: 'Confirm order' },
+      });
+      const listed = reply.walk?.items.flatMap((i) => (i.t === 'c' ? [i.name] : []));
+      expect(listed).toEqual(['Place order', 'Tip']);
+      expect(readAgentTabReply(reply)).toEqual(reply);
+      expect([
+        (page.q('#s') as HTMLSelectElement).value,
+        (page.q('#f') as HTMLInputElement).value,
+        page.events,
+      ]).toEqual(['Standard', '', []]);
+    }
+  });
+
+  it("K-4: the nested confirmation's own select still picks", async () => {
+    const page = await nested();
+    const control = fakeControl({ next: page.next });
+    const listed = await page.driver.run(snapshot, control);
+    const tip = listed.walk?.items.find((i) => i.t === 'c' && i.name === 'Tip');
+    if (tip === undefined || tip.t !== 'c') throw new Error('Tip is not listed');
+    const reply = await page.driver.run(typeOp(tip, '10%'), fakeControl({ next: control.next }));
+    expect(reply).toMatchObject({ ok: true, page: { picked: '10%' } });
+    expect((page.q('#tip') as HTMLSelectElement).value).toBe('10%');
   });
 });
 
