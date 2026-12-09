@@ -121,9 +121,10 @@ export interface PageAgent {
    */
   keyTarget(typed?: number): Element | null;
   /**
-   * Where the focus is against the element the last {@link keyTarget} named: `moved` off it; `blurred` on it in a
-   * document that lost the focus (another tab, the app or another app took it; it keeps its active element), where a
-   * real key may go elsewhere; `focused` on it, so a real key sent now reaches it.
+   * Where the focus is against the element the last {@link keyTarget} named, its typed field still in it: `moved` off
+   * it, or the typed field left it; `blurred` on it in a document that lost the focus (another tab, the app or another
+   * app took it; it keeps its active element), where a real key may go elsewhere; `focused` on it, so a real key sent
+   * now reaches it.
    */
   keyStill(): 'focused' | 'blurred' | 'moved';
   quiet(ms: number, cap: number): Promise<boolean>;
@@ -1111,6 +1112,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
   }
 
   let keyNamed: Element | null = null;
+  let keyTyped: number | undefined;
 
   /** The focus is on the element of `ref`, or on the editing host it sits in. */
   function focusOn(active: Element | null, ref: number): boolean {
@@ -1122,12 +1124,15 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
 
   function keyTarget(typed?: number): Element | null {
     keyNamed = keyFocus();
+    keyTyped = typed;
     if (typed !== undefined && !focusOn(keyNamed, typed)) keyNamed = null;
     return keyNamed;
   }
 
   function keyStill(): 'focused' | 'blurred' | 'moved' {
-    if (keyNamed === null || keyFocus() !== keyNamed) return 'moved';
+    const at = keyFocus();
+    // The editing host can keep the focus while the page replaces or moves the typed field out of it.
+    if (keyNamed === null || at !== keyNamed || (keyTyped !== undefined && !focusOn(at, keyTyped))) return 'moved';
     return document.hasFocus() ? 'focused' : 'blurred';
   }
 

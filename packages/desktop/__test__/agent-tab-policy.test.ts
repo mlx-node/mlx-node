@@ -2019,9 +2019,9 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
    * command `match` takes until its release runs. `blur()` takes the focus from the document and leaves its active
    * element as it was, as a page does when another tab of the window or another app takes the focus.
    */
-  function focusedField() {
+  function focusedField(html = '<form id="a"><input id="q" aria-label="Search"><button>Search</button></form>') {
     const win = new Window({ url: 'https://example.com/' });
-    win.document.body.innerHTML = '<form id="a"><input id="q" aria-label="Search"><button>Search</button></form>';
+    win.document.body.innerHTML = html;
     let owns = true;
     (win.document as unknown as { hasFocus(): boolean }).hasFocus = () => owns;
     const measure: Measure = {
@@ -2068,7 +2068,8 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
     };
     const focusField = (): void => (win.document.querySelector('#q') as unknown as HTMLElement).focus();
     const keys = (): unknown[] => sent.filter((s) => s.method === 'Input.dispatchKeyEvent').map((s) => s.params.type);
-    return { driver, sent, hold, keys, focusField, blur: () => (owns = false) };
+    const q = (selector: string): HTMLElement => win.document.querySelector(selector) as unknown as HTMLElement;
+    return { driver, sent, hold, keys, focusField, q, blur: () => (owns = false) };
   }
 
   const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
@@ -2166,6 +2167,27 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
     page.blur();
     release();
     expect(await pending).toMatchObject({ ok: true, page: { target: { name: 'Search' }, pressed: null } });
+    expect(page.keys()).toEqual([]);
+  });
+  it('R10 P-2: types but presses no Enter when the typed child of an editing host is replaced while the host is described', async () => {
+    const page = focusedField(
+      '<div contenteditable="true" id="host"><p contenteditable="true" id="inner" role="textbox" aria-label="Note">x</p></div>',
+    );
+    // As in Chromium, the editing host holds the focus of the field nested in it.
+    page.q('#inner').addEventListener('input', () => page.q('#host').focus());
+    const control = fakeControl();
+    const listed = await page.driver.run(snapshot, control);
+    const note = listed.walk?.items.find((item) => item.t === 'c' && item.name === 'Note');
+    if (note === undefined || note.t !== 'c') throw new Error('no note field');
+    const release = page.hold(described);
+    const pending = page.driver.run(
+      { kind: 'type', ref: note.ref, text: 'hi', press: 'Enter', origin: 'https://example.com', tab: 1 },
+      fakeControl({ next: control.next, focus: async () => 'f-1' }),
+    );
+    await vi.waitFor(() => expect(page.sent.some((s) => described(s.method))).toBe(true));
+    page.q('#host').innerHTML = '<p contenteditable="true">new</p>';
+    release();
+    expect(await pending).toMatchObject({ ok: true, page: { target: { name: 'Note' }, pressed: null } });
     expect(page.keys()).toEqual([]);
   });
 });
