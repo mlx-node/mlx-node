@@ -503,15 +503,28 @@ describe('page agent read', () => {
     expect(new Set(opened)).toEqual(new Set(READ_TAGS));
   });
 
-  it('reads no script, style, template, noscript, nav, footer, form, svg or frame text, and no link a script string holds', () => {
+  it('reads no script, style, template, noscript, nav, footer, textarea, select, svg or frame text, and no link a script string holds', () => {
     const { agent, doc } = page(
-      `<p>${NOTES}</p><script type="text/plain">var a = "<a href='https://evil.example/s'>s</a>";</script><style>p{}</style><template><p>https://evil.example/t</p></template><noscript>https://evil.example/n</noscript><nav>https://evil.example/nav</nav><footer>https://evil.example/f</footer><form><p>https://evil.example/form</p><textarea>https://evil.example/ta</textarea></form><svg><a href="https://evil.example/svg"><text>x</text></a></svg><iframe></iframe>`,
+      `<p>${NOTES}</p><script type="text/plain">var a = "<a href='https://evil.example/s'>s</a>";</script><style>p{}</style><template><p>https://evil.example/t</p></template><noscript>https://evil.example/n</noscript><nav>https://evil.example/nav</nav><footer>https://evil.example/f</footer><form><textarea>https://evil.example/ta</textarea><select><option>https://evil.example/opt</option></select></form><svg><a href="https://evil.example/svg"><text>x</text></a></svg><iframe></iframe>`,
     );
     const script = doc.createElement('script');
     script.type = 'text/plain';
     script.textContent = '</script><a href="https://evil.example/end">end</a>';
     doc.body.append(script);
     expect(stepsOf(agent.read()).join(' ')).not.toContain('evil.example');
+  });
+
+  it('B-2: reads the text and links inside a form, finds a main inside a form as the part, and still reads no textarea or select text', () => {
+    const { agent } = page(
+      `<form id="form1"><header>Site name</header><main><h1>Order 42</h1><p>${NOTES}</p><p>Total: <a href="/pay">$12.50</a></p><textarea>https://evil.example/ta</textarea><select><option>https://evil.example/opt</option></select></main></form>`,
+    );
+    const steps = stepsOf(agent.read());
+    expect(steps).toContain('text:Order 42');
+    expect(steps).toContain(`text:${NOTES}`);
+    expect(steps).toContain('link:https://example.com/pay');
+    expect(steps).toContain('text:$12.50');
+    expect(steps).not.toContain('text:Site name');
+    expect(steps.join(' ')).not.toContain('evil.example');
   });
 
   it('gives no link for an a of another namespace or one with no href; an empty href goes to the base', () => {

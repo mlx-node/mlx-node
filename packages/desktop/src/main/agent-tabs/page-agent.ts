@@ -1817,7 +1817,6 @@ export function pageAgent(
     'frame',
     'object',
     'embed',
-    'form',
     'nav',
     'footer',
     'textarea',
