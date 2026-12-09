@@ -509,6 +509,8 @@ export function createDriver(deps: DriverDeps): Driver {
   /** Renderer crashes so far: the user's reload clears `crashed`, never this. */
   let crashes = 0;
   let navigations = 0;
+  /** Main-frame commits so far. */
+  let commits = 0;
   let stops = 0;
   let stopsAtNavigation = 0;
   let navigationWaiters: Array<() => void> = [];
@@ -1006,6 +1008,7 @@ export function createDriver(deps: DriverDeps): Driver {
     blockedWhy = null;
     crashed = false;
     world = null;
+    const at = commits;
     const load = page.load(url).then(
       () => null,
       (error: unknown) => error,
@@ -1013,6 +1016,8 @@ export function createDriver(deps: DriverDeps): Driver {
     const loaded = await waitFor(load, Math.min(LOAD_WAIT_MS, left(control) - 1_000), control);
     const outcome = loaded ? await load : 'slow';
     if (blockedWhy !== null) return fail('blocked', blockReason(blockedWhy), from);
+    // The page is still the one before: its list is not the address asked for, which may still come.
+    if (outcome === 'slow' && commits === at) return fail('timeout', null, from);
     if (outcome !== null && outcome !== 'slow') {
       const code = netError(outcome);
       if (code !== 'ERR_ABORTED') return fail('load-failed', code, from);
@@ -1452,7 +1457,10 @@ export function createDriver(deps: DriverDeps): Driver {
         pushEvent({ kind: 'file-picker' });
       } else if (method === 'Page.frameNavigated') {
         const frame = p.frame as { id?: unknown; parentId?: unknown } | undefined;
-        if (frame !== undefined && frame.parentId === undefined) world = null;
+        if (frame !== undefined && frame.parentId === undefined) {
+          world = null;
+          commits += 1;
+        }
         for (const watch of watched) if (frame !== undefined && watch.id === frame.id) watch.moved = true;
       } else if (method === 'Page.frameDetached') {
         // Also a frame that went to another site: its new document is in another process.
@@ -1469,6 +1477,7 @@ export function createDriver(deps: DriverDeps): Driver {
     committed() {
       crashed = false;
       world = null;
+      commits += 1;
     },
     loadStopped() {
       stops += 1;

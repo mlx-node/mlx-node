@@ -5477,3 +5477,37 @@ describe('R13 M1: a real key is done only once each of its events was acknowledg
     });
   }
 });
+
+describe('R15 P-1: an open is done only on the document it asked for', () => {
+  const toB: AgentTabOp = { kind: 'open', url: 'https://example.com/b' };
+  const isWalk = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.walk(');
+
+  it('R15 P-1: an open of B that has not committed when its load wait ends answers sent timeout, with no list of A, and the bar does not say opened', async () => {
+    const tab = await slowTab();
+    const walks = (): number => tab.held.sent.filter((s) => isWalk(s.method, s.params)).length;
+    const before = walks();
+    tab.start(toB);
+    await vi.advanceTimersByTimeAsync(500);
+    tab.driver.navigationStarted();
+    await vi.advanceTimersByTimeAsync(limits.LOAD_WAIT_MS);
+    expect(tab.reply()).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON, walk: null });
+    expect(walks()).toBe(before);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(tab.h.sent.filter((m) => m.type === 'state').at(-1)).toMatchObject({
+      action: { verb: 'open' },
+      busy: false,
+      outcome: 'unconfirmed',
+    });
+  });
+
+  it('R15 P-1: an open of B that committed and still loads when its load wait ends lists B, loading', async () => {
+    const tab = await slowTab();
+    tab.start(toB);
+    await vi.advanceTimersByTimeAsync(500);
+    tab.driver.navigationStarted();
+    tab.driver.committed();
+    await vi.advanceTimersByTimeAsync(limits.LOAD_WAIT_MS);
+    expect(tab.reply()).toMatchObject({ ok: true, page: { loading: true }, walk: { doc: 'doc-2' } });
+  });
+});
