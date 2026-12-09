@@ -1744,7 +1744,7 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
       view: () => ({ w: 1000, h: 800, x: scroll.x, y: scroll.y }),
       shown: () => true,
       cursor: () => 'pointer',
-      at: () => host,
+      at: () => over ?? host,
       reveal: () => undefined,
       scrolls: () => false,
     };
@@ -1808,10 +1808,15 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     const pressed = (): boolean => sent.some((s) => s.params.type === 'mousePressed');
     const index = (method: string, type?: string): number =>
       sent.findIndex((s) => s.method === method && (type === undefined || s.params.type === type));
-    /** Another site's frame moves over the target: an iframe of the main document, its contents out of reach. */
-    const cover = (): void => {
+    /**
+     * Another site's frame moves over the target: an iframe of the main document, its contents out of reach, which the
+     * page agent's hit test also stops at.
+     */
+    const cover = (title?: string): void => {
       const frame = win.document.createElement('iframe');
       frame.setAttribute('src', 'https://ads.example/');
+      if (title !== undefined) frame.setAttribute('title', title);
+      Object.defineProperty(frame, 'contentDocument', { value: null });
       win.document.body.appendChild(frame);
       over = frame as unknown as Element;
     };
@@ -1926,6 +1931,29 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     expect(reply).toMatchObject({ ok: false, code: 'not-clickable', reason: CLICK_ELSEWHERE_REASON });
     expect(reply.ok ? null : reply.walk).not.toBeNull();
     expect(page.pressed()).toBe(false);
+  });
+
+  it("O-1: a click or type on another site's full-page frame, by the ref and name its covered reason showed, sends no input and answers not-clickable", async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    page.cover('SP Consent Message');
+    const covered = await clickPay(page);
+    expect(covered).toMatchObject({
+      ok: false,
+      code: 'not-clickable',
+      reason: coveredReason(2, 'clickable', 'SP Consent Message'),
+    });
+    const seen = { role: 'clickable', name: 'SP Consent Message' };
+    const origin = 'https://example.com';
+    const clicked = await page.driver.run({ kind: 'click', ref: 2, origin, tab: 1, seen }, fakeControl({ next: 3 }));
+    expect(clicked).toMatchObject({ ok: false, code: 'not-clickable', reason: CLICK_ELSEWHERE_REASON });
+    expect(clicked.ok ? null : clicked.walk).not.toBeNull();
+    const typed = await page.driver.run(
+      { kind: 'type', ref: 2, text: 'yes', press: 'Enter', origin, tab: 1, seen },
+      fakeControl({ next: 3 }),
+    );
+    expect(typed).toMatchObject({ ok: false, code: 'not-clickable', reason: CLICK_ELSEWHERE_REASON });
+    expect([readAgentTabReply(clicked), readAgentTabReply(typed)]).toEqual([clicked, typed]);
+    expect(page.sent.filter((s) => s.method.startsWith('Input.'))).toEqual([]);
   });
 
   it("C-1: the host keeps the reason line of a click held back from another site's frame, so the model reads why", () => {
@@ -6874,8 +6902,8 @@ describe('R17 P-3: a key as page events goes only where MAIN sees the focus; a T
   const BETWEEN =
     '<form id="f"><input id="email" aria-label="Email"><x-card id="card"></x-card><button id="pay">Pay</button></form>';
 
-  it('R19 B-3: a Tab or Shift+Tab the app declined the focus for sends no key event, keeps the focus, and says the user is typing in the app', async () => {
-    expect(TAB_IN_APP_REASON).toBe('the user is typing in the app; click the next item instead');
+  it('R19 B-3, T-1: a Tab or Shift+Tab the app declined the focus for sends no key event, keeps the focus, and says the app cannot give the tab the keyboard now', async () => {
+    expect(TAB_IN_APP_REASON).toBe('the app cannot give this tab the keyboard now; click the next item instead');
     for (const key of ['Tab', 'Shift+Tab'] as const) {
       const page = shadowForm(BETWEEN, {});
       page.q('#email').focus();

@@ -88,7 +88,7 @@ export const BROWSER_ERROR_REASONS: Readonly<Partial<Record<BrowserErrorCode, re
     "the focus may be in another site's frame",
     "the click would land in another site's frame",
     'the page moved',
-    'the user is typing in the app; click the next item instead',
+    'the app cannot give this tab the keyboard now; click the next item instead',
   ],
   'not-editable': ['the field does not take this text'],
   'no-option': ['more than one option has this text'],

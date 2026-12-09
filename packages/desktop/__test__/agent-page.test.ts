@@ -799,6 +799,43 @@ describe('page agent point', () => {
     }
   });
 
+  it("O-1: refuses a click or type on the ref of another site's frame or an embed a covered reason named, as opaque", () => {
+    for (const inner of ['<iframe title="Card"></iframe>', '<embed title="Card">', '<object title="Card"></object>']) {
+      const { agent, doc, state } = page(`<div role="button" aria-label="Pay">${inner}</div>`);
+      const walked = agent.walk(1);
+      const opaque = doc.querySelector('iframe, embed, object')!;
+      if (opaque.localName === 'iframe') Object.defineProperty(opaque, 'contentDocument', { value: null });
+      state.hit = opaque;
+      expect(agent.point(1, walked.next)).toMatchObject({ ok: false, error: 'covered', by: { ref: 2 } });
+      const refused = { ok: false, error: 'opaque', target: shown('clickable', 'Card') };
+      expect([inner, agent.point(2, 3)]).toMatchObject([inner, refused]);
+      expect([inner, agent.hits(2, 60, 20, 3)]).toMatchObject([inner, refused]);
+      expect([inner, agent.hits(2, 60, 20, 3, opaque as unknown as Node)]).toMatchObject([inner, refused]);
+      expect([inner, agent.type(2, 'x', 3, { role: 'clickable', name: 'Card' })]).toMatchObject([inner, refused]);
+      expect(doc.activeElement).not.toBe(opaque);
+    }
+  });
+
+  it('R22 M1: an embed or object the list names as a control is refused as opaque, never hit or typed into', () => {
+    for (const html of [
+      '<object role="button" aria-label="Play" data="https://video.example/"></object>',
+      '<embed tabindex="0" title="Play" src="https://video.example/">',
+      '<object role="textbox" aria-label="Play" contenteditable="true"></object>',
+    ]) {
+      const { agent, doc, state } = page(html);
+      const walked = agent.walk(1);
+      const listed = controls(walked.walk)[0]!;
+      expect([html, listed.ref, listed.name]).toEqual([html, 1, 'Play']);
+      const opaque = doc.querySelector('object, embed')!;
+      state.hit = opaque;
+      const refused = { ok: false, error: 'opaque', target: { role: listed.role, name: 'Play' } };
+      expect([html, agent.point(1, walked.next)]).toMatchObject([html, refused]);
+      expect([html, agent.hits(1, 60, 20, walked.next, opaque as unknown as Node)]).toMatchObject([html, refused]);
+      expect([html, agent.type(1, 'x', walked.next, seenOf(walked.walk, 1))]).toMatchObject([html, refused]);
+      expect(doc.activeElement).not.toBe(opaque);
+    }
+  });
+
   it('hits a target inside a frame of the same origin it can enter', () => {
     const { agent, q, state } = page('<iframe title="f"></iframe>');
     const inner = new Window({ url: 'https://example.com/inner' });
@@ -809,6 +846,33 @@ describe('page agent point', () => {
     state.hit = q('iframe');
     state.at.set(inner.document, inner.document.querySelector('button') as unknown as Element);
     expect(agent.point(1, walked.next)).toMatchObject({ ok: true, target: { role: 'button', name: 'In' } });
+  });
+
+  it('F-1: hits a link inside a same-origin frame of a frameset, not the frame; a frame itself is never hit', () => {
+    const win = new Window({ url: 'https://example.com/' });
+    const doc = win.document as unknown as Document;
+    const frameset = doc.createElement('frameset');
+    frameset.innerHTML = '<frame title="f"><frame title="ads">';
+    doc.documentElement.replaceChild(frameset, doc.body);
+    const [own, ads] = Array.from(frameset.querySelectorAll('frame'));
+    const inner = new Window({ url: 'https://example.com/inner' });
+    inner.document.body.innerHTML = '<a href="/x">Classes</a>';
+    const link = inner.document.querySelector('a') as unknown as Element;
+    Object.defineProperty(own, 'contentDocument', { value: inner.document });
+    Object.defineProperty(ads, 'contentDocument', { value: null });
+    const { state, measure } = fakeMeasure();
+    const agent = pageAgent(win as unknown as PageWindow, PAGE_CAPS, measure);
+    const walked = agent.walk(1);
+    expect(controls(walked.walk).map((c) => `${c.ref}:${c.role}:${c.name}`)).toEqual(['1:link:Classes']);
+    state.hit = own!;
+    state.at.set(inner.document, link);
+    const hit = { ok: true, x: 60, y: 20, target: shown('link', 'Classes'), next: walked.next };
+    expect(agent.point(1, walked.next)).toEqual(hit);
+    expect(agent.hits(1, 60, 20, walked.next)).toEqual(hit);
+    expect(agent.hits(1, 60, 20, walked.next, link as unknown as Node)).toEqual(hit);
+    state.hit = ads!;
+    expect(agent.point(1, walked.next)).toMatchObject({ ok: false, error: 'covered', by: { ref: 2, name: 'ads' } });
+    expect(agent.point(2, 3)).toMatchObject({ ok: false, error: 'opaque', target: shown('clickable', 'ads') });
   });
 
   it('measures a target out of view without scrolling; reveal scrolls it to the middle, where it is measured again', () => {
