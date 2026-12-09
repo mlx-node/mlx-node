@@ -1,0 +1,72 @@
+/* The card and the token dialog share one box. */
+.block {
+  display: grid;
+  min-width: 0;
+}
+
+.copied {
+  color: var(--success);
+}
+
+.form {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-5);
+}
+
+.create {
+  display: grid;
+  min-width: 0;
+  justify-items: start;
+  gap: var(--space-2);
+}
+
+.note {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  text-wrap: pretty;
+}
+
+.footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.pickNote {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: 18px;
+  text-wrap: pretty;
+}
+
+.choices {
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+}
+
+.search {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-2);
+}
+
+.search > :first-child {
+  min-width: 0;
+  flex: 1 1 14rem;
+}
+
+/* The row's details clip their content for the disclosure; an open account menu must reach past them. */
+[role='region']:has(.search [aria-expanded='true']) {
+  overflow: visible;
+}

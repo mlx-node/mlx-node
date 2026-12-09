@@ -30,7 +30,7 @@ export function createRemoteScopedRuntime(runtime: RpcRuntime): RpcRuntime {
       if (segments[0] === 'api' && segments[1] === 'remote') {
         const isRemoteFs = segments.length === 3 && segments[2] === 'fs';
         if (!isRemoteFs) {
-          return failure('E_FORBIDDEN', 'Remote access settings can only be changed on the host Mac.');
+          return failure('E_FORBIDDEN', 'Remote access settings can only be changed on the host device.');
         }
       }
 

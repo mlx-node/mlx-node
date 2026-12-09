@@ -1312,7 +1312,8 @@ fn the_head_and_a_draft_do_not_load_together() {
 
 #[test]
 fn auto_draft_discovery_pairs_qwen4_35b_without_cross_pairing_flash_next() {
-    let root = std::env::temp_dir().join(format!("mlx-qwen4-disc-{}", uuid::Uuid::new_v4()));
+    // No "qwen" in the root's name: with "qwen4" a uuid holding "35b" made the root a Qwen4-35B repo (case 4 failed).
+    let root = std::env::temp_dir().join(format!("mlx-draft-disc-{}", uuid::Uuid::new_v4()));
     let make_draft = |dir: &Path| {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join("config.json"), "{}").unwrap();

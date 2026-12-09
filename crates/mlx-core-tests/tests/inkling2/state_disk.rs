@@ -9794,9 +9794,9 @@ mod tests {
 
     /// Codex Round 2 Finding 1 regression:
     /// - When an earlier write holds `staging` (writer paused), an `Ordinary` scheduled capture
-    ///   (`allow_staging_wait: false`) returns `Ok(None)` immediately (< 50ms, never waiting
-    ///   250ms) so unrelated active decode lanes can advance without stalling the model thread.
-    /// - `StateClass::Checkpoint` ALSO returns immediately (< 50ms) even if `allow_staging_wait`
+    ///   (`allow_staging_wait: false`) returns `Ok(None)` without waiting so unrelated active
+    ///   decode lanes can advance without stalling the model thread.
+    /// - `StateClass::Checkpoint` ALSO returns without waiting even if `allow_staging_wait`
     ///   were `true`.
     /// - Uncontended turn-end (`allow_staging_wait: true`, `StateClass::Ordinary`) waits briefly
     ///   for a fast-completing write (~30ms) to return `staging` and succeeds!
@@ -9810,6 +9810,17 @@ mod tests {
         use mlx_core::engine::governor::governor::{Governor, ModelRegistration};
 
         const ACTIVE: u64 = 16 << 20;
+        // The writer stays paused through parts 2 and 3, so a capture that waited would return
+        // only at this limit; part 4's write lands far inside it however slow the disk is.
+        const STAGING_WAIT: Duration = Duration::from_secs(10);
+        struct StagingWaitGuard(Option<Duration>);
+        impl Drop for StagingWaitGuard {
+            fn drop(&mut self) {
+                STAGING_WAIT_OVERRIDE.with(|cell| cell.set(self.0));
+            }
+        }
+        let _staging_wait =
+            StagingWaitGuard(STAGING_WAIT_OVERRIDE.with(|cell| cell.replace(Some(STAGING_WAIT))));
         let fx = StateDiskTestFixture::new("r2-f1-staging", b"r2-f1-staging-v1", Some(10.0));
         let mut s = fx.open(64u64 << 20, None);
         let hc = Arc::new(CacheLimitCoordinator::new_for_test());
@@ -9863,8 +9874,7 @@ mod tests {
         assert!(!s.disk().staging_free());
 
         // 2. Scheduled `Ordinary` capture (`allow_staging_wait: false`) MUST return `Ok(None)`
-        //    immediately (< 50ms, never waiting 250ms), allowing unrelated decode lane 10 to
-        //    advance tokens with zero stall!
+        //    without waiting, allowing unrelated decode lane 10 to advance tokens with zero stall!
         let t_sched = Instant::now();
         let sched_res = s
             .store
@@ -9893,8 +9903,8 @@ mod tests {
             "scheduled Ordinary capture must skip immediately when staging is busy"
         );
         assert!(
-            sched_elapsed < Duration::from_millis(50),
-            "scheduled Ordinary capture must never stall waiting 250ms (elapsed={sched_elapsed:?})"
+            sched_elapsed < STAGING_WAIT,
+            "scheduled Ordinary capture must never stall waiting for staging (elapsed={sched_elapsed:?})"
         );
         // Unrelated decode lane advances immediately without blocking.
         s.coord.record_tokens_all(10, &[9999]).unwrap();
@@ -9903,7 +9913,7 @@ mod tests {
             toks_decode_lane.len() as u32 + 1
         );
 
-        // 3. `StateClass::Checkpoint` ALSO returns immediately (< 50ms) even with
+        // 3. `StateClass::Checkpoint` ALSO returns without waiting even with
         //    `allow_staging_wait: true` (wait is strictly for uncontended Ordinary turn-end).
         let t_cp = Instant::now();
         let cp_res = s
@@ -9927,7 +9937,7 @@ mod tests {
         let cp_elapsed = t_cp.elapsed();
         assert!(cp_res.is_none());
         assert!(
-            cp_elapsed < Duration::from_millis(50),
+            cp_elapsed < STAGING_WAIT,
             "Checkpoint capture must never wait for staging (elapsed={cp_elapsed:?})"
         );
 

@@ -48,6 +48,7 @@ function sampleRemoteState(overrides: Partial<RemoteState> = {}): RemoteState {
   return {
     ...base,
     available: true,
+    deviceKind: 'mac',
     host: {
       ...base.host,
       mode: 'control',
@@ -91,6 +92,14 @@ describe('remote routes — thread ownership', () => {
     ['DELETE', '/api/remote/hosts/host-1'],
     ['POST', '/api/remote/connect'],
     ['GET', '/api/remote/fs'],
+    ['POST', '/api/remote/host/cloudflare/set-up'],
+    ['POST', '/api/remote/host/cloudflare/token'],
+    ['POST', '/api/remote/host/cloudflare/sign-in'],
+    ['POST', '/api/remote/host/cloudflare/retry'],
+    ['POST', '/api/remote/host/cloudflare/pick-account'],
+    ['POST', '/api/remote/host/cloudflare/cancel'],
+    ['DELETE', '/api/remote/host/cloudflare'],
+    ['GET', '/api/remote/host/cloudflare/address'],
   ])('owns %s %s on the transport (main) thread', (method, path) => {
     expect(routeThreadFor(method, path)).toBe('main');
   });
@@ -113,6 +122,34 @@ describe('RemoteFeed & defaultUnavailableRemoteState', () => {
     expect(isRemoteState(fallback)).toBe(true);
     // Returns a fresh object on each call.
     expect(defaultUnavailableRemoteState()).not.toBe(fallback);
+  });
+
+  it('accepts a Cloudflare state that waits for an account pick, and turns down a bad account list', () => {
+    const base = defaultUnavailableRemoteState();
+    const withCloudflare = (cloudflare: Record<string, unknown>): unknown => ({
+      ...base,
+      cloudflare: { ...base.cloudflare, ...cloudflare },
+    });
+    const accounts = [
+      { id: 'acc1', name: 'Alice' },
+      { id: 'acc2', name: '' },
+    ];
+    expect(isRemoteState(withCloudflare({ status: 'pick-account', accounts }))).toBe(true);
+    expect(isRemoteState(withCloudflare({ accounts: [] }))).toBe(true);
+    const { accounts: _dropped, ...withoutAccounts } = base.cloudflare;
+    expect(isRemoteState({ ...base, cloudflare: withoutAccounts })).toBe(false);
+    for (const bad of [
+      null,
+      { id: 'acc1' },
+      [{ id: '', name: 'Alice' }],
+      [{ id: 'acc1', name: 7 }],
+      [{ id: 7, name: 'Alice' }],
+      [{ name: 'Alice' }],
+      ['acc1'],
+      [null],
+    ]) {
+      expect(isRemoteState(withCloudflare({ status: 'pick-account', accounts: bad }))).toBe(false);
+    }
   });
 
   it('validates updates, deduplicates identical JSON snapshots, and replays on subscribe', () => {
@@ -643,7 +680,7 @@ describe('remote routes — runtime integration', () => {
       ok: false,
       code: 'E_BAD_REQUEST',
       status: 400,
-      message: 'Verification code (XXXX-XXXX) shown on the host Mac is required to pair safely.',
+      message: 'Verification code (XXXX-XXXX) shown on the other device is required to pair safely.',
     });
 
     // Unhyphenated lowercase 8-hex expectedShortCode normalizes to canonical XXXX-XXXX.
@@ -659,6 +696,67 @@ describe('remote routes — runtime integration', () => {
         payload: { host: '192.168.1.2', pin: '123456', expectedShortCode: 'AB12-CD34' },
       },
     ]);
+  });
+
+  it('forwards the Cloudflare endpoints and checks the pasted token', async () => {
+    const received: RemoteActionRequest[] = [];
+    const rt = start(async (request) => {
+      received.push(request);
+      if (request.action === 'cloudflare-address') {
+        return { ok: true, status: 200, body: { address: 'https://r.alice.workers.dev/#k=key' } };
+      }
+      return { ok: true, status: 200, body: { handled: request.action } };
+    });
+
+    for (const path of ['set-up', 'sign-in', 'retry', 'cancel']) {
+      expect(await rt.call({ method: 'POST', path: `/api/remote/host/cloudflare/${path}` })).toMatchObject({
+        ok: true,
+      });
+    }
+    expect(
+      await rt.call({ method: 'POST', path: '/api/remote/host/cloudflare/token', body: { token: '  cf-Token_1  ' } }),
+    ).toMatchObject({ ok: true });
+    expect(
+      await rt.call({ method: 'POST', path: '/api/remote/host/cloudflare/pick-account', body: { accountId: 'acc2' } }),
+    ).toMatchObject({ ok: true });
+    expect(await rt.call({ method: 'DELETE', path: '/api/remote/host/cloudflare' })).toMatchObject({ ok: true });
+    expect(await rt.call({ method: 'GET', path: '/api/remote/host/cloudflare/address' })).toEqual({
+      ok: true,
+      status: 200,
+      body: { address: 'https://r.alice.workers.dev/#k=key' },
+    });
+    expect(received).toEqual([
+      { action: 'cloudflare-set-up' },
+      { action: 'cloudflare-sign-in' },
+      { action: 'cloudflare-retry' },
+      { action: 'cloudflare-cancel' },
+      { action: 'cloudflare-set-up-token', token: 'cf-Token_1' },
+      { action: 'cloudflare-pick-account', accountId: 'acc2' },
+      { action: 'cloudflare-turn-off' },
+      { action: 'cloudflare-address' },
+    ]);
+
+    received.length = 0;
+    const bad: ApiCall[] = [
+      { method: 'POST', path: '/api/remote/host/cloudflare/token' },
+      { method: 'POST', path: '/api/remote/host/cloudflare/token', body: { token: '   ' } },
+      { method: 'POST', path: '/api/remote/host/cloudflare/token', body: { token: 'two words' } },
+      { method: 'POST', path: '/api/remote/host/cloudflare/token', body: { token: 'x'.repeat(513) } },
+      { method: 'POST', path: '/api/remote/host/cloudflare/token', body: { token: 'abc', extra: 1 } },
+      { method: 'POST', path: '/api/remote/host/cloudflare/set-up', body: { extra: true } },
+      { method: 'POST', path: '/api/remote/host/cloudflare/pick-account' },
+      { method: 'POST', path: '/api/remote/host/cloudflare/pick-account', body: { accountId: '' } },
+      { method: 'POST', path: '/api/remote/host/cloudflare/pick-account', body: { accountId: 7 } },
+      { method: 'POST', path: '/api/remote/host/cloudflare/pick-account', body: { accountId: 'a'.repeat(257) } },
+      { method: 'POST', path: '/api/remote/host/cloudflare/pick-account', body: { accountId: 'acc2', extra: 1 } },
+    ];
+    for (const call of bad) {
+      expect(await rt.call(call)).toMatchObject({ ok: false, code: 'E_BAD_REQUEST', status: 400 });
+    }
+    expect(received).toEqual([]);
+    expect(
+      await rt.call({ method: 'POST', path: '/api/remote/host/cloudflare/token', body: { token: 'two words' } }),
+    ).toMatchObject({ message: 'Paste the whole Cloudflare API token.' });
   });
 
   it('pushes remote state updates to watchLive and replays current state to late watchers', () => {
@@ -713,6 +811,18 @@ describe('remote routes — runtime integration', () => {
       { method: 'DELETE', path: '/api/remote/hosts/%' },
     );
     expect(badEscape).toMatchObject({ ok: false, code: 'E_BAD_REQUEST', status: 400 });
+
+    const received: unknown[] = [];
+    const remoteControl: RemoteControlHandler = async (request) => {
+      received.push(request);
+      return { ok: true, status: 200, body: {} };
+    };
+    const pick = await handleRemoteApiCall(
+      { remoteFeed: feed, remoteControl },
+      { method: 'POST', path: '/api/remote/host/cloudflare/pick-account', body: { accountId: 'acc2' } },
+    );
+    expect(pick).toMatchObject({ ok: true, status: 200 });
+    expect(received).toEqual([{ action: 'cloudflare-pick-account', accountId: 'acc2' }]);
   });
 
   it('returns 409 remote-engine-active for POST /api/engine/start in remote-engine mode and allows it in local mode', async () => {
@@ -839,6 +949,8 @@ describe('createRemoteScopedRuntime', () => {
       '/api/remote/host/pair/requests/req-1/approve',
       '/api/remote/host/pair/requests/req-1/deny',
       '/api/remote/pair/request',
+      '/api/remote/host/cloudflare/set-up',
+      '/api/remote/host/cloudflare/token',
     ]) {
       expect(await scoped.call({ method: 'POST', path, body: { scope: 'control' } })).toMatchObject({
         ok: false,
@@ -846,6 +958,11 @@ describe('createRemoteScopedRuntime', () => {
         status: 403,
       });
     }
+    expect(await scoped.call({ method: 'GET', path: '/api/remote/host/cloudflare/address' })).toMatchObject({
+      ok: false,
+      code: 'E_FORBIDDEN',
+      status: 403,
+    });
     // Normalized path traversal attempts must also be blocked.
     expect(await scoped.call({ method: 'GET', path: '/api//remote/state' })).toMatchObject({
       ok: false,

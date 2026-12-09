@@ -15,6 +15,7 @@ import { join } from 'node:path';
 
 import type {
   ActiveConnectionMode,
+  DeviceKind,
   HostSharingMode,
   IncomingPairRequest,
   PairedClientDevice,
@@ -25,9 +26,12 @@ import type {
   UpdateHostConfigRequest,
 } from '@mlx-node/dashboard';
 
+import { parseDeviceKindField } from './device-kind.js';
 import { computePairingPinProof, fingerprintsEqual, normalizeFingerprint } from './pq-tls.js';
+import { isRelayKey, parseRelayUrl, type RelayEndpoint } from './relay/address.js';
 
 export const DEFAULT_REMOTE_PORT = 8443;
+export const CLOUDFLARE_KEYCHAIN_TEXT = 'Portato needs the system keychain to keep your Cloudflare sign-in safe.';
 export const PAIRING_TTL_MS = 120_000;
 export const MAX_PAIRING_ATTEMPTS = 5;
 export const PAIRING_CODE_PREFIX = 'portato-pair-v1:';
@@ -71,6 +75,8 @@ const ACTIVE_MODES: readonly ActiveConnectionMode[] = ['local', 'remote-engine',
 
 export interface SecretBox {
   isAvailable(): boolean;
+  /** The key is held by the OS keychain (macOS Keychain, Windows DPAPI, a Linux Secret Service or KWallet). */
+  isOsBacked(): boolean;
   encrypt(plaintext: string): Buffer;
   decrypt(ciphertext: Buffer): string;
 }
@@ -80,12 +86,17 @@ export interface SafeStorageLike {
   isEncryptionAvailable(): boolean;
   encryptString(plainText: string): Buffer;
   decryptString(encrypted: Buffer): string;
+  /** Linux only: the password store Electron picked. */
+  getSelectedStorageBackend?(): string;
 }
 
 /** Fallback SecretBox for headless or non-Electron test environments (stores unencrypted in 0o600 files). */
 export function createPlainSecretBox(): SecretBox {
   return {
     isAvailable(): boolean {
+      return false;
+    },
+    isOsBacked(): boolean {
       return false;
     },
     encrypt(plaintext: string): Buffer {
@@ -98,11 +109,26 @@ export function createPlainSecretBox(): SecretBox {
 }
 
 /** Adapt Electron's `safeStorage` into a {@link SecretBox}. */
-export function createSafeStorageSecretBox(safeStorage: SafeStorageLike): SecretBox {
+export function createSafeStorageSecretBox(
+  safeStorage: SafeStorageLike,
+  platform: NodeJS.Platform = process.platform,
+): SecretBox {
+  const isAvailable = (): boolean => {
+    try {
+      return safeStorage.isEncryptionAvailable();
+    } catch {
+      return false;
+    }
+  };
   return {
-    isAvailable(): boolean {
+    isAvailable,
+    isOsBacked(): boolean {
+      if (!isAvailable()) return false;
+      if (platform !== 'linux') return true;
+      // `basic_text` encrypts with a key built into Chromium; `unknown` is the answer before the app is ready.
       try {
-        return safeStorage.isEncryptionAvailable();
+        const backend = safeStorage.getSelectedStorageBackend?.();
+        return backend !== undefined && backend !== 'basic_text' && backend !== 'unknown';
       } catch {
         return false;
       }
@@ -166,6 +192,48 @@ export interface PairingCodePayload {
   pin: string;
   scope: RemoteScope;
   expiresAt: number;
+  /** The host's Cloudflare relay, when it has one. */
+  relay?: RelayEndpoint;
+}
+
+/** This Mac's Cloudflare relay, as deployed. */
+export interface CloudflareRelayConfig {
+  accountId: string;
+  accountName: string;
+  scriptName: string;
+  subdomain: string;
+  /** `https://<script>.<subdomain>.workers.dev` */
+  url: string;
+  /** The relay source version last deployed; null until a deploy finishes. */
+  deployedVersion: string | null;
+  auth: 'oauth' | 'token';
+}
+
+export interface CloudflareOAuthSecret {
+  accessToken: string;
+  refreshToken: string | null;
+  expiresAt: number;
+}
+
+/** Kept encrypted in secrets.json. */
+export interface CloudflareSecrets {
+  hostKey: string;
+  accessKey: string;
+  oauth: CloudflareOAuthSecret | null;
+  apiToken: string | null;
+}
+
+/** A Cloudflare save or forget that failed, with the files it wrote before it failed. */
+export class CloudflareWriteError extends Error {
+  readonly secretsWritten: boolean;
+  readonly configWritten: boolean;
+
+  constructor(cause: unknown, written: { secrets: boolean; config: boolean }) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.name = 'CloudflareWriteError';
+    this.secretsWritten = written.secrets;
+    this.configWritten = written.config;
+  }
 }
 
 export interface StartPairingOptions {
@@ -176,6 +244,8 @@ export interface StartPairingOptions {
   port: number;
   certFingerprint256: string;
   shortCode: string;
+  /** Carried in the pairing code so a Mac away from this network can pair through the relay. */
+  relay?: RelayEndpoint | null;
 }
 
 export interface ConsumePairingPinOptions {
@@ -238,6 +308,7 @@ interface PersistedRemoteConfig {
   devices: StoredDeviceRecord[];
   savedHosts: SavedRemoteHost[];
   activePreference: ActiveRemotePreference;
+  cloudflare?: CloudflareRelayConfig;
 }
 
 interface StoredSecretEntry {
@@ -248,6 +319,10 @@ interface StoredSecretEntry {
 interface PersistedRemoteSecrets {
   version: 1;
   tokens: Record<string, StoredSecretEntry>;
+  /** Client side: the relay access key of each saved host that has a relay. */
+  relayKeys?: Record<string, StoredSecretEntry>;
+  /** Host side: {@link CloudflareSecrets} as JSON. */
+  cloudflare?: StoredSecretEntry;
 }
 
 interface ActivePairingInternal extends Omit<PairingSessionInfo, 'requestId' | 'deviceName'> {
@@ -327,7 +402,7 @@ export function defaultHostName(): string {
     .trim()
     .replace(/\.local\.?$/i, '')
     .trim();
-  return cleaned.length > 0 ? cleaned.slice(0, MAX_HOST_NAME_LENGTH) : 'Portato Mac';
+  return cleaned.length > 0 ? cleaned.slice(0, MAX_HOST_NAME_LENGTH) : 'Portato';
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -398,7 +473,90 @@ function cloneSavedHost(host: SavedRemoteHost): SavedRemoteHost {
   if (host.certFingerprint256 !== undefined) copy.certFingerprint256 = host.certFingerprint256;
   if (host.identityPubKeyPem !== undefined) copy.identityPubKeyPem = host.identityPubKeyPem;
   if (host.shortCode !== undefined) copy.shortCode = host.shortCode;
+  if (host.relay !== undefined) copy.relay = { url: host.relay.url };
+  if (host.deviceKind !== undefined) copy.deviceKind = host.deviceKind;
   return copy;
+}
+
+/** A relay URL kept on disk; whether an insecure dev relay may be used is decided when dialing. */
+function parseStoredRelayUrl(value: unknown): string | null {
+  return parseRelayUrl(value, true)?.url ?? null;
+}
+
+const MAX_CLOUDFLARE_NAME_CHARS = 256;
+
+function boundedText(value: unknown, maxChars: number): string | null {
+  if (typeof value !== 'string' || value.length === 0 || value.length > maxChars || hasControlChar(value)) {
+    return null;
+  }
+  return value;
+}
+
+function parseCloudflareConfig(raw: unknown): CloudflareRelayConfig | null {
+  if (!isRecord(raw)) return null;
+  const accountId = boundedText(raw.accountId, 64);
+  const accountName = boundedText(raw.accountName, MAX_CLOUDFLARE_NAME_CHARS);
+  const scriptName = boundedText(raw.scriptName, 63);
+  const subdomain = boundedText(raw.subdomain, 63);
+  const url = parseStoredRelayUrl(raw.url);
+  const deployedVersion = raw.deployedVersion === null ? null : boundedText(raw.deployedVersion, 128);
+  if (
+    accountId === null ||
+    accountName === null ||
+    scriptName === null ||
+    subdomain === null ||
+    url === null ||
+    (raw.deployedVersion !== null && deployedVersion === null) ||
+    (raw.auth !== 'oauth' && raw.auth !== 'token')
+  ) {
+    return null;
+  }
+  return { accountId, accountName, scriptName, subdomain, url, deployedVersion, auth: raw.auth };
+}
+
+function parseCloudflareSecrets(text: string): CloudflareSecrets | null {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!isRecord(raw) || !isRelayKey(raw.hostKey) || !isRelayKey(raw.accessKey)) return null;
+  let oauth: CloudflareOAuthSecret | null = null;
+  if (raw.oauth !== null && raw.oauth !== undefined) {
+    const o = raw.oauth;
+    if (
+      !isRecord(o) ||
+      boundedText(o.accessToken, MAX_TOKEN_LENGTH * 8) === null ||
+      (o.refreshToken !== null && boundedText(o.refreshToken, MAX_TOKEN_LENGTH * 8) === null) ||
+      typeof o.expiresAt !== 'number' ||
+      !Number.isFinite(o.expiresAt)
+    ) {
+      return null;
+    }
+    oauth = {
+      accessToken: o.accessToken as string,
+      refreshToken: o.refreshToken as string | null,
+      expiresAt: o.expiresAt,
+    };
+  }
+  const apiToken =
+    raw.apiToken === null || raw.apiToken === undefined ? null : boundedText(raw.apiToken, MAX_TOKEN_LENGTH);
+  if (raw.apiToken !== null && raw.apiToken !== undefined && apiToken === null) return null;
+  return { hostKey: raw.hostKey, accessKey: raw.accessKey, oauth, apiToken };
+}
+
+function parseSecretEntries(raw: unknown): Record<string, StoredSecretEntry> {
+  const out: Record<string, StoredSecretEntry> = {};
+  if (!isRecord(raw)) return out;
+  for (const [key, value] of Object.entries(raw)) {
+    if (key.length > 0 && isStoredSecretEntry(value)) out[key] = { encrypted: value.encrypted, data: value.data };
+  }
+  return out;
+}
+
+function isStoredSecretEntry(value: unknown): value is StoredSecretEntry {
+  return isRecord(value) && typeof value.encrypted === 'boolean' && typeof value.data === 'string';
 }
 
 function isEnoent(error: unknown): boolean {
@@ -505,6 +663,8 @@ function parseSavedHostRecord(raw: unknown): SavedRemoteHost | null {
   ) {
     return null;
   }
+  const relayUrl = isRecord(raw.relay) ? parseStoredRelayUrl(raw.relay.url) : null;
+  const deviceKind = parseDeviceKindField(raw.deviceKind);
   const host: SavedRemoteHost = {
     hostId: raw.hostId,
     name: raw.name,
@@ -521,6 +681,8 @@ function parseSavedHostRecord(raw: unknown): SavedRemoteHost | null {
   if (raw.certFingerprint256 !== undefined) host.certFingerprint256 = raw.certFingerprint256;
   if (raw.identityPubKeyPem !== undefined) host.identityPubKeyPem = raw.identityPubKeyPem;
   if (raw.shortCode !== undefined) host.shortCode = raw.shortCode;
+  if (relayUrl !== null) host.relay = { url: relayUrl };
+  if (deviceKind !== null) host.deviceKind = deviceKind;
   return host;
 }
 
@@ -578,6 +740,7 @@ function parsePersistedConfig(rawText: string): PersistedRemoteConfig {
         ? prefRaw.hostId
         : null;
 
+  const cloudflare = parseCloudflareConfig(parsed.cloudflare);
   return {
     version: 1,
     host,
@@ -587,6 +750,7 @@ function parsePersistedConfig(rawText: string): PersistedRemoteConfig {
       mode: prefMode,
       hostId: prefHostId,
     },
+    ...(cloudflare !== null ? { cloudflare } : {}),
   };
 }
 
@@ -601,18 +765,14 @@ function parsePersistedSecrets(rawText: string): PersistedRemoteSecrets {
   if (!isRecord(parsed) || parsed.version !== 1 || !isRecord(parsed.tokens)) {
     return empty;
   }
-  const tokens: Record<string, StoredSecretEntry> = {};
-  for (const [hostId, value] of Object.entries(parsed.tokens)) {
-    if (
-      hostId.length > 0 &&
-      isRecord(value) &&
-      typeof value.encrypted === 'boolean' &&
-      typeof value.data === 'string'
-    ) {
-      tokens[hostId] = { encrypted: value.encrypted, data: value.data };
-    }
-  }
-  return { version: 1, tokens };
+  const tokens = parseSecretEntries(parsed.tokens);
+  const relayKeys = parseSecretEntries(parsed.relayKeys);
+  return {
+    version: 1,
+    tokens,
+    ...(Object.keys(relayKeys).length > 0 ? { relayKeys } : {}),
+    ...(isStoredSecretEntry(parsed.cloudflare) ? { cloudflare: { ...parsed.cloudflare } } : {}),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -684,6 +844,13 @@ export function parsePairingCode(input: string): PairingCodePayload | null {
     return null;
   }
 
+  let relay: RelayEndpoint | undefined;
+  if (parsed.relay !== undefined) {
+    const url = isRecord(parsed.relay) ? parseStoredRelayUrl(parsed.relay.url) : null;
+    if (url === null || !isRecord(parsed.relay) || !isRelayKey(parsed.relay.accessKey)) return null;
+    relay = { url, accessKey: parsed.relay.accessKey };
+  }
+
   return {
     version: 1,
     hostId: parsed.hostId,
@@ -695,6 +862,7 @@ export function parsePairingCode(input: string): PairingCodePayload | null {
     pin: parsed.pin,
     scope: parsed.scope,
     expiresAt: parsed.expiresAt,
+    ...(relay !== undefined ? { relay } : {}),
   };
 }
 
@@ -729,6 +897,9 @@ export class RemoteStore {
   private _notifyingPairRequests = false;
 
   private _persistChain: Promise<void> = Promise.resolve();
+  /** Host relay changes, each read against what the one before it wrote. */
+  private _relayChain: Promise<unknown> = Promise.resolve();
+  private _cloudflareRevision = 0;
   private _lastSeenDirty = false;
   private _lastSeenTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -779,13 +950,17 @@ export class RemoteStore {
     }
   }
 
-  private _persistConfig(configOverride?: PersistedRemoteConfig, onCommitted?: () => void): Promise<void> {
+  /** `next` builds the file from the config as it is when the write runs, so a write queued before it is never undone. */
+  private _persistConfig(
+    next?: (current: PersistedRemoteConfig) => PersistedRemoteConfig,
+    onCommitted?: () => void,
+  ): Promise<void> {
     this._lastSeenDirty = false;
     this._clearLastSeenTimer();
     return this._enqueuePersist(async () => {
       await ensurePrivateDir(this._dir);
       const pendingRevocationIds = Array.from(this._pendingRevocations.keys());
-      const serialized = `${JSON.stringify(configOverride ?? this._config, null, 2)}\n`;
+      const serialized = `${JSON.stringify(next?.(this._config) ?? this._config, null, 2)}\n`;
       await this._writePrivateFile(this._configPath, serialized);
       onCommitted?.();
       for (const id of pendingRevocationIds) {
@@ -794,11 +969,15 @@ export class RemoteStore {
     });
   }
 
-  private _persistSecrets(): Promise<void> {
+  private _persistSecrets(
+    next?: (current: PersistedRemoteSecrets) => PersistedRemoteSecrets,
+    onCommitted?: () => void,
+  ): Promise<void> {
     return this._enqueuePersist(async () => {
       await ensurePrivateDir(this._dir);
-      const serialized = `${JSON.stringify(this._secrets, null, 2)}\n`;
+      const serialized = `${JSON.stringify(next?.(this._secrets) ?? this._secrets, null, 2)}\n`;
       await this._writePrivateFile(this._secretsPath, serialized);
+      onCommitted?.();
     });
   }
 
@@ -854,6 +1033,7 @@ export class RemoteStore {
       pin,
       scope: opts.scope,
       expiresAt,
+      ...(opts.relay !== undefined && opts.relay !== null ? { relay: opts.relay } : {}),
     });
 
     this._endActivePairing('denied');
@@ -1130,15 +1310,15 @@ export class RemoteStore {
         if (record.address === opts.address) openFromAddress = true;
       }
       if (openFromAddress) {
-        return { ok: false, status: 429, error: 'This device already has a pair request open on this Mac.' };
+        return { ok: false, status: 429, error: 'This device already has a pair request open on this host.' };
       }
       if (openCount >= MAX_OPEN_PAIR_REQUESTS) {
-        return { ok: false, status: 429, error: 'Too many pair requests are open on this Mac. Try again later.' };
+        return { ok: false, status: 429, error: 'Too many pair requests are open on this host. Try again later.' };
       }
       const now = this._now();
       const deniedAt = this._deniedAddresses.get(opts.address);
       if (deniedAt !== undefined && now - deniedAt < PAIR_REQUEST_DENY_COOLDOWN_MS) {
-        return { ok: false, status: 429, error: 'This Mac declined a moment ago. Try again later.' };
+        return { ok: false, status: 429, error: 'This host declined a moment ago. Try again later.' };
       }
       let fromAddress = 0;
       for (const admitted of this._admittedPairRequests) {
@@ -1555,7 +1735,10 @@ export class RemoteStore {
   }
 
   getHostToken(hostId: string): string | null {
-    const entry = this._secrets.tokens[hostId];
+    return this._openSecret(this._secrets.tokens[hostId]);
+  }
+
+  private _openSecret(entry: StoredSecretEntry | undefined): string | null {
     if (entry === undefined) return null;
     if (!entry.encrypted) {
       return entry.data;
@@ -1567,6 +1750,212 @@ export class RemoteStore {
       return this._secretBox.decrypt(Buffer.from(entry.data, 'base64'));
     } catch {
       return null;
+    }
+  }
+
+  private _sealSecret(plaintext: string): StoredSecretEntry {
+    if (this._secretBox.isAvailable()) {
+      return { encrypted: true, data: this._secretBox.encrypt(plaintext).toString('base64') };
+    }
+    return { encrypted: false, data: plaintext };
+  }
+
+  /** A host's sealed relay key with the URL it was saved for, or null when there is none or it cannot be read. */
+  private _openRelayKey(hostId: string): RelayEndpoint | null {
+    const text = this._openSecret(this._secrets.relayKeys?.[hostId]);
+    if (text === null) return null;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return null;
+    }
+    if (!isRecord(parsed) || typeof parsed.url !== 'string' || !isRelayKey(parsed.accessKey)) return null;
+    return { url: parsed.url, accessKey: parsed.accessKey };
+  }
+
+  /** A saved host's relay with its access key, or null when it has none (or the key is gone). */
+  getHostRelay(hostId: string): RelayEndpoint | null {
+    const host = this._config.savedHosts.find((entry) => entry.hostId === hostId);
+    if (host?.relay === undefined) return null;
+    // The sealed record holds the URL with its key: it is the relay to dial, also while config.json still shows the old URL.
+    return this._openRelayKey(hostId);
+  }
+
+  /**
+   * Sets or drops a saved host's relay. A host known only by its relay is kept as it is when the relay goes, so it
+   * still shows; it cannot be reached until it has a relay or an address again. True when anything changed.
+   *
+   * Changes run one at a time, in the order sent. A set writes the key (sealed with its URL) first and a drop the URL
+   * first, and each is read back only once its file is written: the same relay sent again after a failed write writes
+   * what that write left out.
+   *
+   * `current` is asked as the change starts, and again before and after each of its file writes; once it says no, the
+   * change stops there, leaves memory as it is and reports false. Bytes it wrote that memory never took stay on disk
+   * until that file is next written from memory, so whatever makes `current` say no must write both files after it
+   * (a pairing and a removal do). A set stopped after its key is taken leaves that key beside the URL the host had;
+   * with none, the host reads as having no relay. The host's next set replaces the key and its next drop or removal
+   * deletes it.
+   */
+  setHostRelay(hostId: string, relay: RelayEndpoint | null, current?: () => boolean): Promise<boolean> {
+    const run = (): Promise<boolean> => this._applyHostRelay(hostId, relay, current ?? (() => true));
+    const next = this._relayChain.then(run, run);
+    this._relayChain = next.catch(() => {});
+    return next;
+  }
+
+  private async _applyHostRelay(hostId: string, relay: RelayEndpoint | null, current: () => boolean): Promise<boolean> {
+    if (!current()) return false;
+    const host = this._config.savedHosts.find((entry) => entry.hostId === hostId);
+    if (host === undefined) return false;
+    const url = relay === null ? null : parseStoredRelayUrl(relay.url);
+    if (relay !== null && (url === null || !isRelayKey(relay.accessKey))) return false;
+    const saved = this._openRelayKey(hostId);
+    const keyStale =
+      relay === null
+        ? this._secrets.relayKeys?.[hostId] !== undefined
+        : saved === null || saved.url !== url || saved.accessKey !== relay.accessKey;
+    const urlStale = (host.relay?.url ?? null) !== url;
+    if (!keyStale && !urlStale) return false;
+
+    const sealed = relay === null ? null : this._sealSecret(JSON.stringify({ url, accessKey: relay.accessKey }));
+    const withKey = (current: PersistedRemoteSecrets): PersistedRemoteSecrets => {
+      if (sealed !== null && !this._config.savedHosts.some((entry) => entry.hostId === hostId)) return current;
+      const relayKeys = { ...current.relayKeys };
+      if (sealed === null) delete relayKeys[hostId];
+      else relayKeys[hostId] = sealed;
+      return { ...current, relayKeys };
+    };
+    const withUrl = (current: PersistedRemoteConfig): PersistedRemoteConfig => ({
+      ...current,
+      savedHosts: current.savedHosts.map((entry) => {
+        if (entry.hostId !== hostId) return entry;
+        const { relay: _dropped, ...rest } = entry;
+        return url === null ? rest : { ...rest, relay: { url } };
+      }),
+    });
+    const writeKey = async (): Promise<boolean> => {
+      let applies = false;
+      await this._persistSecrets(
+        (file) => {
+          applies = current();
+          return applies ? withKey(file) : file;
+        },
+        () => {
+          applies = applies && current();
+          if (applies) this._secrets = withKey(this._secrets);
+        },
+      );
+      return applies;
+    };
+    const writeUrl = async (): Promise<boolean> => {
+      let applies = false;
+      await this._persistConfig(
+        (file) => {
+          applies = current();
+          return applies ? withUrl(file) : file;
+        },
+        () => {
+          applies = applies && current();
+          const live = this._config.savedHosts.find((entry) => entry.hostId === hostId);
+          if (!applies || live === undefined) return;
+          if (url === null) delete live.relay;
+          else live.relay = { url };
+        },
+      );
+      return applies;
+    };
+    const [first, second] =
+      relay === null
+        ? [urlStale ? writeUrl : null, keyStale ? writeKey : null]
+        : [keyStale ? writeKey : null, urlStale ? writeUrl : null];
+    if (first !== null && !(await first())) return false;
+    if (second !== null && (!current() || !(await second()))) return false;
+    return true;
+  }
+
+  getCloudflareConfig(): CloudflareRelayConfig | null {
+    const config = this._config.cloudflare;
+    return config === undefined ? null : { ...config };
+  }
+
+  getCloudflareSecrets(): CloudflareSecrets | null {
+    const text = this._openSecret(this._secrets.cloudflare);
+    return text === null ? null : parseCloudflareSecrets(text);
+  }
+
+  /** Moves on each Cloudflare config or secrets file a save or forget writes. */
+  getCloudflareRevision(): number {
+    return this._cloudflareRevision;
+  }
+
+  /** Cloudflare sign-ins and relay keys are kept only where the OS keychain holds the key. */
+  hasOsKeychain(): boolean {
+    return this._secretBox.isAvailable() && this._secretBox.isOsBacked();
+  }
+
+  /**
+   * Saves this Mac's relay and its secrets; null for both forgets them. A save writes the secrets first and a forget the
+   * config first, and each is read back only once its file is written: a failed write never leaves a relay config
+   * beside secrets it was not saved with. A failure rejects with a {@link CloudflareWriteError}.
+   */
+  async setCloudflare(config: CloudflareRelayConfig | null, secrets: CloudflareSecrets | null): Promise<void> {
+    const written = { secrets: false, config: false };
+    try {
+      if (secrets !== null && !this.hasOsKeychain()) throw new Error(CLOUDFLARE_KEYCHAIN_TEXT);
+      const sealed = secrets === null ? null : this._sealSecret(JSON.stringify(secrets));
+      const withSecrets = (current: PersistedRemoteSecrets): PersistedRemoteSecrets => {
+        if (sealed !== null) return { ...current, cloudflare: sealed };
+        const { cloudflare: _dropped, ...rest } = current;
+        return rest;
+      };
+      const withConfig = (current: PersistedRemoteConfig): PersistedRemoteConfig => {
+        const { cloudflare: _dropped, ...rest } = current;
+        return config === null ? rest : { ...rest, cloudflare: { ...config } };
+      };
+      const writeSecrets = (): Promise<void> =>
+        this._persistSecrets(withSecrets, () => {
+          this._secrets = withSecrets(this._secrets);
+          this._cloudflareRevision += 1;
+          written.secrets = true;
+        });
+      const writeConfig = (): Promise<void> =>
+        this._persistConfig(withConfig, () => {
+          if (config === null) delete this._config.cloudflare;
+          else this._config.cloudflare = { ...config };
+          this._cloudflareRevision += 1;
+          written.config = true;
+        });
+      if (config === null) {
+        await writeConfig();
+        await writeSecrets();
+      } else {
+        await writeSecrets();
+        await writeConfig();
+      }
+    } catch (err) {
+      throw new CloudflareWriteError(err, { ...written });
+    }
+  }
+
+  /**
+   * Forgets this Mac's relay and keeps its sealed secrets, which the keychain cannot read now: once it can, their
+   * sign-in reads as left behind and is ended. A failure rejects with a {@link CloudflareWriteError}.
+   */
+  async forgetCloudflareRelay(): Promise<void> {
+    try {
+      await this._persistConfig(
+        (current) => {
+          const { cloudflare: _dropped, ...rest } = current;
+          return rest;
+        },
+        () => {
+          delete this._config.cloudflare;
+          this._cloudflareRevision += 1;
+        },
+      );
+    } catch (err) {
+      throw new CloudflareWriteError(err, { secrets: false, config: false });
     }
   }
 
@@ -1583,9 +1972,13 @@ export class RemoteStore {
       prefChanged = true;
     }
 
-    const hadSecret = hostId in this._secrets.tokens;
+    let hadSecret = hostId in this._secrets.tokens;
     if (hadSecret) {
       delete this._secrets.tokens[hostId];
+    }
+    if (this._secrets.relayKeys !== undefined && hostId in this._secrets.relayKeys) {
+      delete this._secrets.relayKeys[hostId];
+      hadSecret = true;
     }
 
     if (!hadHost && !hadSecret && !prefChanged) {
@@ -1610,6 +2003,8 @@ export class RemoteStore {
     if (port !== undefined && !isValidPort(port, false)) {
       throw new RangeError(`Invalid remote host port: ${String(port)}`);
     }
+    // A host paired through its relay has no port until it is seen with one.
+    if (host.port === 0 && port === undefined) return false;
 
     const addressesChanged =
       sanitized.length !== host.addresses.length || sanitized.some((addr, i) => host.addresses[i] !== addr);
@@ -1640,6 +2035,16 @@ export class RemoteStore {
     if (host === undefined || nextName === null || nextName === host.name) return false;
 
     host.name = nextName;
+    await this._persistConfig();
+    return true;
+  }
+
+  /** True when the saved host's kind changed. */
+  async setHostDeviceKind(hostId: string, kind: DeviceKind): Promise<boolean> {
+    const host = this._config.savedHosts.find((entry) => entry.hostId === hostId);
+    if (host === undefined || host.deviceKind === kind) return false;
+
+    host.deviceKind = kind;
     await this._persistConfig();
     return true;
   }
@@ -1684,10 +2089,12 @@ export class RemoteStore {
     // Build candidate config without mutating `this._config.host` until the atomic
     // file rename commits, so an uncommitted or failing privilege upgrade (e.g.
     // `inference -> control`) is never exposed to live gateway checks.
-    const candidateConfig: PersistedRemoteConfig = { ...this._config, host: nextHost };
-    await this._persistConfig(candidateConfig, () => {
-      this._config.host = nextHost;
-    });
+    await this._persistConfig(
+      (current) => ({ ...current, host: nextHost }),
+      () => {
+        this._config.host = nextHost;
+      },
+    );
     return { ...nextHost };
   }
 

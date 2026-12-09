@@ -22,7 +22,7 @@ export default function PrivacyPage() {
         <div className={`${c.column} ${s.column}`}>
           <header className={c.header}>
             <h1 className={c.heading}>Privacy policy</h1>
-            <p className={c.lead}>Last updated: December 6, 2026</p>
+            <p className={c.lead}>Last updated: December 8, 2026</p>
           </header>
           <div className={s.body}>
             <section className={s.section}>
@@ -111,7 +111,12 @@ export default function PrivacyPage() {
                 <li>Google, if you connect Gmail. The next section tells what Portato does with Gmail.</li>
                 <li>
                   Your other Macs. Portato looks for Macs that share on your local network with Bonjour. If you pair two
-                  Macs, prompts and replies go between them directly, with no server of ours between.
+                  Macs, prompts and replies go between them with no server of ours between.
+                </li>
+                <li>
+                  Cloudflare, only if you set it up in Settings › Remote. The relay runs in your own Cloudflare account;
+                  Portato runs no server. Cloudflare carries your Macs' encrypted connection and sees their IP
+                  addresses, the timing and the byte counts, never the content.
                 </li>
                 <li>
                   An mlx serve server, only if you add one and use its engine. Your prompts, the replies and the token

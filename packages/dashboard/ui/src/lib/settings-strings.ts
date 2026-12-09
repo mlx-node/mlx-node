@@ -115,7 +115,8 @@ export const SETTINGS = {
   },
   goToRemote: {
     label: 'Remote Access settings',
-    description: 'Share this Mac or connect to another Mac',
+    /** `self` is this device mid-sentence: `Mac`, `RTX Spark`, `DGX Spark` or `device`. */
+    description: (self: string) => `Share this ${self} or connect to another device`,
     keywords: ['remote', 'lan', 'bonjour', 'pair', 'pin', 'host', 'network', 'mlx serve'],
   },
 } as const;

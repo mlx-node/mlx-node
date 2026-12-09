@@ -164,18 +164,26 @@
   justify-content: space-between;
 }
 
-/* The request dialog: a raised layer a little wider than the card's body, its corners concentric with the card's. */
+/* The request dialog: a raised layer inside the card's body, its corners concentric with the card's. */
 .dialog {
   position: absolute;
-  top: calc(var(--space-1) * -1);
-  right: calc(var(--space-1-5) * -1);
-  left: calc(var(--space-1-5) * -1);
+  top: 0;
+  right: 0;
+  left: 0;
   z-index: 1;
-  padding: var(--space-2);
+  padding: var(--space-1-5);
   border: 1px solid var(--border);
-  border-radius: calc(var(--radius-inset) - var(--space-1));
+  border-radius: calc(var(--radius-inset) - var(--space-2-5));
   background: var(--surface-raised);
   box-shadow: var(--shadow-raised);
+}
+
+/* The app's buttons at the stage's size: 22 px, the PIN cells' height, beside the stage's 12 px text. */
+.panel .button {
+  --space-4: var(--space-3);
+  min-height: 22px;
+  padding-inline: var(--space-2-5);
+  font-size: var(--text-xs);
 }
 
 .dialogTitle {
@@ -223,7 +231,7 @@
 /* The PIN's time left, as Settings › Remote draws it. */
 .track {
   display: block;
-  height: 2px;
+  height: 1.5px;
   margin-top: var(--space-1);
   overflow: hidden;
   border-radius: var(--radius-pill);
@@ -296,10 +304,9 @@
   right: -3px;
 }
 
-.seal {
+.seal,
+.relaySeal {
   position: absolute;
-  top: 0;
-  left: 10px;
   display: grid;
   width: 16px;
   height: 16px;
@@ -309,6 +316,11 @@
   border-radius: 50%;
   background: color-mix(in oklab, var(--info) 10%, var(--surface));
   color: var(--info);
+}
+
+.seal {
+  top: 0;
+  left: 10px;
 }
 
 /* Switching: a small window with the title bar's host pill, the switcher under it and the chat. */
@@ -758,6 +770,181 @@
   color: var(--text-muted);
 }
 
+/* Private on every path: the two Macs and the paths between them. Every word of a card stays whole, so a card is never
+   narrower than its longest line; the other card gives way. */
+.awayRow {
+  display: grid;
+  min-width: 0;
+  flex: 1 1 auto;
+  grid-template-columns: minmax(min-content, 1fr) auto minmax(min-content, 1fr);
+}
+
+.awayBody {
+  display: flex;
+  min-height: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.network {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-1-5);
+}
+
+.network > svg {
+  flex: none;
+  color: var(--text-secondary);
+}
+
+.networkPath {
+  padding-left: calc(12px + var(--space-1-5));
+  color: var(--text-secondary);
+}
+
+.promptCell {
+  display: grid;
+  min-height: 22px;
+}
+
+.prompt {
+  margin: 0;
+  padding: 3px var(--space-2-5);
+  border-radius: var(--radius-control);
+  background: var(--surface-muted);
+}
+
+.promptCell > .prompt {
+  grid-area: 1 / 1;
+  justify-self: start;
+}
+
+.prompt[data-sent] {
+  align-self: flex-end;
+}
+
+.relay {
+  position: relative;
+}
+
+.relayLines {
+  position: absolute;
+  top: 0;
+  left: 0;
+  overflow: visible;
+}
+
+.quietLine,
+.liveLine {
+  fill: none;
+  stroke-width: 1;
+}
+
+.quietLine {
+  stroke: var(--border);
+  stroke-dasharray: 3 3;
+}
+
+.liveLine {
+  stroke: var(--success);
+}
+
+.relayPort,
+.relaySeal,
+.lock,
+.cloud {
+  translate: -50% -50%;
+}
+
+.relayPort {
+  position: absolute;
+  width: 7px;
+  height: 7px;
+  box-sizing: border-box;
+  border: 1px solid var(--text-muted);
+  border-radius: 50%;
+  background: var(--surface);
+}
+
+.relaySeal {
+  z-index: 2;
+}
+
+.lock {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 1;
+  display: grid;
+  width: 14px;
+  height: 14px;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--info);
+  color: var(--background);
+}
+
+/* Over the lock: the lock hides in the tile while the tile shows the encrypted bytes. */
+.cloud {
+  position: absolute;
+  z-index: 3;
+  display: inline-flex;
+  box-sizing: border-box;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 0 var(--space-1-5);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-chip);
+  color: var(--text-secondary);
+  font-weight: 500;
+  white-space: nowrap;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.cloud > svg {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.cloud[data-active] {
+  border-style: solid;
+  background: var(--surface);
+  color: var(--foreground);
+}
+
+.cloud[data-active] > svg {
+  color: var(--text-secondary);
+}
+
+.cipherNote {
+  position: absolute;
+  z-index: 3;
+  display: flex;
+  width: max-content;
+  max-width: 100%;
+  box-sizing: border-box;
+  flex-direction: column;
+  align-items: center;
+  translate: -50% 0;
+  text-align: center;
+}
+
+.cipher {
+  color: var(--text-secondary);
+  font-family: var(--font-code);
+  line-height: 14px;
+}
+
+.cannotRead {
+  color: var(--text-muted);
+  line-height: 13px;
+  text-wrap: balance;
+}
+
 /* Wider, on the website: the line between the Macs gets longer. */
 @container (min-width: 480px) {
   .wire {
@@ -774,7 +961,8 @@
   .hostRow,
   .answer > span,
   .send,
-  .modelChip {
+  .modelChip,
+  .cloud {
     transition: none;
   }
 }

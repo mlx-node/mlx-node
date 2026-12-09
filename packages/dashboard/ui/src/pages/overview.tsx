@@ -62,7 +62,7 @@ import {
 import { modelSeries } from '../lib/model-colors';
 import { findLocalModel } from '../lib/model-usage';
 import { alignedRange } from '../lib/range';
-import { useRemoteSnapshot, type ActiveRemoteConnection } from '../lib/remote';
+import { activeHostName, deviceKindNoun, useRemoteSnapshot, type ActiveRemoteConnection } from '../lib/remote';
 import { OTHER_KEY, otherLabel, pivotByModel, topModels } from '../lib/timeseries';
 import type {
   CacheResponse,
@@ -189,12 +189,18 @@ function usePageAtLeastMd(ref: RefObject<Element | null>): boolean {
 function EnginePanel({
   live,
   remoteEngine,
+  remoteHostLabel,
+  device,
   latest,
   locals,
   history,
 }: {
   live: RuntimeLive | undefined;
   remoteEngine: ActiveRemoteConnection | null;
+  /** The remote engine's host by name; null on the local engine. */
+  remoteHostLabel: string | null;
+  /** This device mid-sentence. */
+  device: string;
   latest: TurnRow | undefined;
   locals: ModelsResponse | undefined;
   history: ReturnType<typeof useLiveHistory>;
@@ -219,8 +225,6 @@ function EnginePanel({
   const dot = STATUS_DOT[live.status];
   const failedTitle = FAILED_TITLE[live.status];
   const shimmer = live.status === 'loading' || live.status === 'starting' || live.status === 'restarting';
-  const remoteHostLabel =
-    remoteEngine === null ? null : (remoteEngine.hostName ?? remoteEngine.hostAddress ?? 'Remote Mac');
   const statusRow = (
     <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
       <LiveDot tone={dot.tone} pulse={dot.pulse} label={dot.label} showLabel shimmer={shimmer} />
@@ -273,7 +277,7 @@ function EnginePanel({
       body = (
         <div className="grid gap-1">
           <p className="text-body">{`Inference is not running on ${remoteHostLabel}.`}</p>
-          <p className="text-body text-secondary">Start it on the host Mac, or switch back to This Mac.</p>
+          <p className="text-body text-secondary">{`Start it on ${remoteHostLabel}, or switch back to This ${device}.`}</p>
         </div>
       );
     } else {
@@ -639,6 +643,8 @@ export default function Overview(): ReactElement {
         <EnginePanel
           live={live}
           remoteEngine={remoteEngine}
+          remoteHostLabel={remoteEngine === null || remote === null ? null : activeHostName(remote)}
+          device={deviceKindNoun(remote?.deviceKind)}
           latest={remoteEngine !== null ? undefined : turns.data?.rows[0]}
           locals={models.data}
           history={history}

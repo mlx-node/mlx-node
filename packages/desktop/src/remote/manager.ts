@@ -19,7 +19,9 @@ import type {
   ApiCall,
   ApiErrorCode,
   ApiResponse,
+  CloudflareState,
   ConnectRemoteRequest,
+  DeviceKind,
   DiscoveredPeer,
   HostSharingMode,
   IncomingPairRequest,
@@ -39,11 +41,15 @@ import type {
   UpdateHostConfigRequest,
 } from '@mlx-node/dashboard';
 
+import { cloudflareTokenTemplateUrl } from './cloudflare/oauth.js';
+import { createCloudflareRelay, type CloudflareRelay, type CloudflareRelayOptions } from './cloudflare/setup.js';
 import {
   createRemoteControlBridge,
   type RemoteControlBridge,
   type RemoteControlBridgeStatusUpdate,
 } from './control-bridge.js';
+import { deviceKindFromLabel, deviceKindLabel, deviceKindNoun, detectDeviceKind } from './device-kind.js';
+import { PqTlsDialError, type RemoteRoute } from './dial.js';
 import {
   createRemoteEngineProxy,
   type DesktopEndpointPublisher,
@@ -84,6 +90,16 @@ import {
   PQ_TLS_GROUP,
   type HostIdentity,
 } from './pq-tls.js';
+import { allowInsecureRelay, parseCloudflareAddress, relayHostName, type RelayEndpoint } from './relay/address.js';
+import type { RelaySocketConnector } from './relay/connect.js';
+import {
+  createRemoteDialer,
+  DIRECT_PROBE_MS,
+  RelayDialer,
+  type DirectConnector,
+  type RemoteDialer,
+  type RemotePath,
+} from './relay/dialer.js';
 import {
   DEFAULT_REMOTE_PORT,
   defaultHostName,
@@ -112,6 +128,9 @@ const OUTGOING_PAIR_CLEAR_MS = 60_000;
 /** One system notice covers every request that arrives within this long; the in-app popup lists them all. */
 const PAIR_NOTICE_INTERVAL_MS = 10_000;
 const MAX_OUTGOING_PAIR_ID_LENGTH = 256;
+const MAX_CLOUDFLARE_ACCOUNT_ID_LENGTH = 256;
+/** A connection that stays up asks its host again for its Name and relay once the last ask is this old. */
+const HOST_REFRESH_MS = 60_000;
 
 const STATUS_BY_CODE: Readonly<Record<ApiErrorCode, number>> = {
   E_BAD_REQUEST: 400,
@@ -149,6 +168,12 @@ export interface RemoteManagerOptions {
   onStateChange?: (state: RemoteState) => void;
   /** Called for a new pending pair request from another device, at most once per 10 s. */
   onPairRequest?: (request: IncomingPairRequest) => void;
+  /** Opens a URL in the system browser (Cloudflare sign-in). */
+  openExternal?: (url: string) => Promise<void>;
+  /** Brings Portato to the front after the Cloudflare sign-in answers. */
+  focusApp?: () => void;
+  /** Portato's public Cloudflare OAuth client; null or absent in a build without one. */
+  cloudflareClientId?: string | null;
 
   // Optional host metadata & test seams
   mdnsSocketFactory?: () => Promise<MdnsSocket>;
@@ -158,7 +183,8 @@ export interface RemoteManagerOptions {
   bindHost?: string;
   gatewayPortOverride?: number;
   deviceName?: string;
-  hardwareLabel?: string;
+  /** What this device is; detected when absent. */
+  deviceKind?: DeviceKind;
   healthIntervalMs?: number;
   probeTimeoutMs?: number;
   pairTimeoutMs?: number;
@@ -171,6 +197,9 @@ export interface RemoteManagerOptions {
   reconnectBaseMs?: number;
   reconnectMaxMs?: number;
   wsOptions?: WsOptions;
+  cloudflare?: Pick<CloudflareRelayOptions, 'fetch' | 'apiBaseUrl' | 'now' | 'env' | 'loopbackPort'>;
+  relayConnectSocket?: RelaySocketConnector;
+  connectDirect?: DirectConnector;
 }
 
 export interface RemoteManager {
@@ -181,6 +210,8 @@ export interface RemoteManager {
   getRemoteEngineSnapshot(): RemoteEngineSnapshot | null;
   attachRemoteControlPort(port: RpcPort): boolean;
   refreshNetwork(): void;
+  /** Quit has begun, before {@link dispose}: the Cloudflare relay sends no new delete from now on. */
+  beginQuit(): void;
   dispose(): Promise<void>;
 }
 
@@ -239,6 +270,37 @@ function formatHostAddress(host: string, port: number): string {
   return bare.includes(':') ? `[${bare}]:${String(port)}` : `${bare}:${String(port)}`;
 }
 
+/** host:port, or the relay's host name for a Mac known only by its relay. */
+function savedHostAddress(host: Pick<SavedRemoteHost, 'host' | 'port' | 'relay'>): string {
+  if (host.host.length === 0 && host.relay !== undefined) return relayHostName(host.relay.url);
+  return formatHostAddress(host.host, host.port);
+}
+
+/** The host's kind from its pair reply, else what was saved before; a host that sends none stays without one. */
+function savedDeviceKind(
+  reply: Pick<PairCompletionResult, 'deviceKind'>,
+  existing: Pick<SavedRemoteHost, 'deviceKind'> | undefined,
+): { deviceKind?: DeviceKind } {
+  const kind = reply.deviceKind ?? existing?.deviceKind;
+  return kind === undefined ? {} : { deviceKind: kind };
+}
+
+function noCloudflareState(): CloudflareState {
+  return {
+    status: 'not-set-up',
+    setUp: false,
+    progress: null,
+    hostName: null,
+    accountName: null,
+    auth: null,
+    oauthAvailable: false,
+    limitResetsAt: null,
+    error: null,
+    tokenTemplateUrl: cloudflareTokenTemplateUrl(),
+    accounts: [],
+  };
+}
+
 function capabilitiesForMode(mode: HostSharingMode): MdnsCapability[] {
   if (mode === 'control') return ['inference', 'control'];
   if (mode === 'inference') return ['inference'];
@@ -289,6 +351,10 @@ function isSecurityOrProtocolPairingError(err: unknown): boolean {
 
 function isOutgoingPairId(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= MAX_OUTGOING_PAIR_ID_LENGTH;
+}
+
+function isCloudflareAccountId(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= MAX_CLOUDFLARE_ACCOUNT_ID_LENGTH;
 }
 
 /** The host is not verified by the typed code yet, so its own error text is never shown or kept. */
@@ -652,6 +718,9 @@ function parseConnectPayload(
  * - `POST   /api/remote/hosts/manual`
  * - `DELETE /api/remote/hosts/:id`
  * - `POST   /api/remote/connect`
+ * - `POST   /api/remote/host/cloudflare/{set-up,token,sign-in,retry,pick-account,cancel}`
+ * - `DELETE /api/remote/host/cloudflare`
+ * - `GET    /api/remote/host/cloudflare/address`
  */
 export async function dispatchLocalRemoteCall(
   call: ApiCall,
@@ -798,6 +867,48 @@ export async function dispatchLocalRemoteCall(
     return await handleAction({ action: 'connect', payload: parsed.payload });
   }
 
+  // /api/remote/host/cloudflare[/...]
+  if (segs.length >= 4 && segs.length <= 5 && segs[2] === 'host' && segs[3] === 'cloudflare') {
+    const notAllowed = (): ApiResponse =>
+      failResponse('E_METHOD_NOT_ALLOWED', `Method ${method} not allowed for ${pathname}`);
+    if (segs.length === 4) {
+      return method === 'DELETE' ? await handleAction({ action: 'cloudflare-turn-off' }) : notAllowed();
+    }
+    const step = segs[4];
+    if (step === 'address') {
+      return method === 'GET' ? await handleAction({ action: 'cloudflare-address' }) : notAllowed();
+    }
+    if (step === 'token') {
+      if (method !== 'POST') return notAllowed();
+      if (call.bodyError !== undefined) return failResponse('E_BAD_REQUEST', call.bodyError);
+      const token = isRecord(call.body) ? call.body.token : undefined;
+      if (typeof token !== 'string' || token.trim().length === 0) {
+        return failResponse('E_BAD_REQUEST', 'Field "token" must be a non-empty string.');
+      }
+      return await handleAction({ action: 'cloudflare-set-up-token', token });
+    }
+    if (step === 'pick-account') {
+      if (method !== 'POST') return notAllowed();
+      if (call.bodyError !== undefined) return failResponse('E_BAD_REQUEST', call.bodyError);
+      const accountId = isRecord(call.body) ? call.body.accountId : undefined;
+      if (!isCloudflareAccountId(accountId)) {
+        return failResponse('E_BAD_REQUEST', 'Field "accountId" must be a non-empty string.');
+      }
+      return await handleAction({ action: 'cloudflare-pick-account', accountId });
+    }
+    const simple =
+      step === 'set-up'
+        ? 'cloudflare-set-up'
+        : step === 'sign-in'
+          ? 'cloudflare-sign-in'
+          : step === 'retry'
+            ? 'cloudflare-retry'
+            : step === 'cancel'
+              ? 'cloudflare-cancel'
+              : null;
+    if (simple !== null) return method === 'POST' ? await handleAction({ action: simple }) : notAllowed();
+  }
+
   return failResponse('E_NOT_FOUND', `No route matches ${method} ${pathname}`);
 }
 
@@ -808,6 +919,8 @@ export async function dispatchLocalRemoteCall(
 interface OutgoingPairEntry {
   view: OutgoingPairRequest;
   port: number;
+  /** Set when the request goes through the host's relay (a Cloudflare address). */
+  relay: RelayEndpoint | null;
   /** The address the host accepted the request on; null until then. */
   host: string | null;
   /** Pinned from the verified `/remote/info` of that address. */
@@ -819,10 +932,18 @@ interface OutgoingPairEntry {
   clearTimer: ReturnType<typeof setTimeout> | null;
 }
 
+/** The paths of one Remote Control bridge's dials (null for a host with no relay). */
+interface ControlPaths {
+  /** Of its last dial that got through. */
+  dialed: RemotePath | null;
+  /** Of the dial its last connect went through. */
+  connected: RemotePath | null;
+}
+
 export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   const bindHost = opts.bindHost ?? '::';
   const localDeviceName = (opts.deviceName?.trim() || defaultHostName()).slice(0, MAX_HOST_NAME_LENGTH);
-  const hardwareLabel = opts.hardwareLabel ?? (process.platform === 'darwin' ? 'Mac' : process.platform);
+  const deviceKind = opts.deviceKind ?? detectDeviceKind();
   const pairTimeoutMs = opts.pairTimeoutMs ?? DEFAULT_PAIR_TIMEOUT_MS;
 
   const getLanAddressesFn: () => LocalLanAddresses =
@@ -840,6 +961,76 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   let mdnsBrowser: MdnsBrowser | null = null;
   let engineProxy: RemoteEngineProxy | null = null;
   let controlBridge: RemoteControlBridge | null = null;
+  /** Of `controlBridge`: while it is connected, its host's row shows the path it connected through, not a later ping's. */
+  let controlPaths: ControlPaths | null = null;
+  let cloudflare: CloudflareRelay | null = null;
+
+  const relayDialer = new RelayDialer({
+    allowInsecure: () => allowInsecureRelay(opts.cloudflare?.env),
+    ...(opts.relayConnectSocket !== undefined ? { connectSocket: opts.relayConnectSocket } : {}),
+    ...(opts.wsOptions !== undefined ? { wsOptions: opts.wsOptions } : {}),
+  });
+  const remoteDialer: RemoteDialer = createRemoteDialer({
+    isNearby: (hostId) => discoveredPeers.some((peer) => peer.hostId === hostId),
+    relay: relayDialer,
+    ...(opts.connectDirect !== undefined ? { connectDirect: opts.connectDirect } : {}),
+    onPathChange: () => emitState(),
+  });
+
+  /**
+   * How every dial to a saved host goes: direct, or through its relay when it has one. A dial of the connection that is
+   * up (`isLive`) may ask the host again once it gets through; a new connection's dials before it commits must not.
+   * `onDialed` hears the path of each of its dials that gets through.
+   */
+  const routeFor = (
+    hostId: string,
+    isLive?: () => boolean,
+    onDialed?: (path: RemotePath | null) => void,
+  ): RemoteRoute => ({
+    dialer:
+      isLive === undefined
+        ? remoteDialer
+        : {
+            ...remoteDialer,
+            connect: async (route, timeoutMs, secure, signal) => {
+              const secured = await remoteDialer.connect(
+                route,
+                timeoutMs,
+                onDialed === undefined
+                  ? secure
+                  : async (stream, path, ms) => {
+                      const out = await secure(stream, path, ms);
+                      onDialed(route.relay === null ? null : path);
+                      return out;
+                    },
+                signal,
+              );
+              if (isLive()) refreshConnectedHost(hostId);
+              return secured;
+            },
+          },
+    hostId,
+    relay: store?.getHostRelay(hostId) ?? null,
+  });
+
+  /** A dial to a Mac that is not saved yet (pairing). */
+  const routeVia = (relay: RelayEndpoint | null): RemoteRoute => ({ dialer: remoteDialer, hostId: null, relay });
+
+  /** A pairing dial to the address alone; its TCP and TLS get the direct probe's time, so dead addresses leave the relay time. */
+  const probeVia: RemoteRoute = {
+    dialer: {
+      ...remoteDialer,
+      connect: (route, timeoutMs, secure, signal) =>
+        remoteDialer.connect(
+          route,
+          timeoutMs > 0 ? Math.min(timeoutMs, DIRECT_PROBE_MS) : DIRECT_PROBE_MS,
+          secure,
+          signal,
+        ),
+    },
+    hostId: null,
+    relay: null,
+  };
 
   let initialized = false;
   let initPromise: Promise<RemoteState> | null = null;
@@ -860,6 +1051,32 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   let discovering = false;
   let discoveredPeers: DiscoveredMdnsPeer[] = [];
   const hostNamePings = new Set<string>();
+  /** Hosts asked again while their ping was in flight: that ping may have started before the link came back. */
+  const hostNamePingsAgain = new Set<string>();
+  const hostAskedAt = new Map<string, number>();
+  let controlRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Moves when a pairing writes a saved host or it is forgotten: a reply to a ping sent before must not change it. */
+  const hostPairings = new Map<string, number>();
+  const pairingOf = (hostId: string): number => hostPairings.get(hostId) ?? 0;
+  const nextPairing = (hostId: string): number => {
+    const next = pairingOf(hostId) + 1;
+    hostPairings.set(hostId, next);
+    return next;
+  };
+  /**
+   * The pairing a ping last set a host's relay under, with its write (false once it failed): that reply is newer than
+   * the pairing's own relay.
+   */
+  const hostRelayPings = new Map<string, { pairing: number; written: Promise<boolean> }>();
+  /**
+   * Moves only when a host is forgotten: a pairing's or a ping's relay write stops there, not at a newer pairing, which
+   * may say nothing about a relay and so must keep the one this pairing or ping brought. A newer pairing's own relay
+   * is queued after it.
+   */
+  const hostForgets = new Map<string, number>();
+  const forgetsOf = (hostId: string): number => hostForgets.get(hostId) ?? 0;
+  /** Pairings of one host save one at a time, so the pairing counted later is also the one saved later. */
+  const hostSaves = new Map<string, Promise<void>>();
 
   let activeMode: ActiveConnectionMode = 'local';
   let activeStatus: RemoteConnectionStatus = 'disconnected';
@@ -1203,6 +1420,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       return {
         available: false,
         isRemoteSession: false,
+        deviceKind,
         host: {
           mode: 'off',
           running: false,
@@ -1236,6 +1454,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         savedHosts: [],
         discovering: false,
         outgoingPair: null,
+        cloudflare: noCloudflareState(),
       };
     }
 
@@ -1248,7 +1467,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       port: peer.port,
       certFpPrefix: peer.certFpPrefix,
       capabilities: [...peer.capabilities],
-      ...(peer.hardware !== undefined ? { hardware: peer.hardware } : {}),
+      deviceKind: deviceKindFromLabel(peer.hardware),
       ...(peer.pairingOpen !== undefined ? { pairingOpen: peer.pairingOpen } : {}),
       lastSeenAt: peer.lastSeenAt,
     }));
@@ -1256,6 +1475,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     return {
       available: true,
       isRemoteSession: activeMode === 'remote-control',
+      deviceKind,
       host: {
         mode: hostConfig.mode,
         running: hostRunning,
@@ -1286,9 +1506,19 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         localProxyUrl: activeLocalProxyUrl,
       },
       discovered,
-      savedHosts: store.listSavedHosts(),
+      savedHosts: store.listSavedHosts().map((saved) => ({
+        ...saved,
+        path:
+          controlBridge !== null &&
+          controlPaths !== null &&
+          activeHostId === saved.hostId &&
+          activeStatus === 'connected'
+            ? controlPaths.connected
+            : remoteDialer.pathOf(saved.hostId),
+      })),
       discovering,
       outgoingPair: outgoingPair === null ? null : { ...outgoingPair.view },
+      cloudflare: cloudflare?.getState() ?? noCloudflareState(),
     };
   };
 
@@ -1367,7 +1597,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       port: boundPort,
       certFpPrefix: normalizeFingerprint(identity.certFingerprint256).slice(0, 16),
       capabilities,
-      hardware: hardwareLabel,
+      hardware: deviceKindLabel(deviceKind),
       pairingOpen,
       ...(opts.mdnsSocketFactory !== undefined ? { socketFactory: opts.mdnsSocketFactory } : {}),
       getAddresses: getReachableLanAddresses,
@@ -1401,6 +1631,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     }
     closeHostTelemetryPort();
     notifyHostSharingChange(false);
+    cloudflare?.sync();
   };
 
   const bindCandidateHostGateway = async (
@@ -1434,6 +1665,8 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         }
       },
       ...(opts.wsOptions !== undefined ? { wsOptions: opts.wsOptions } : {}),
+      getRelay: () => cloudflare?.getRelay() ?? null,
+      getDeviceKind: () => deviceKind,
     });
 
     try {
@@ -1471,6 +1704,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     hostError = null;
     notifyHostSharingChange(true);
     await reconcileMdnsAdvertiser();
+    cloudflare?.sync();
     return { ok: true };
   };
 
@@ -1494,6 +1728,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     const hadBridge = controlBridge !== null || activeMode === 'remote-control';
     const bridge = controlBridge;
     controlBridge = null;
+    stopControlRefresh();
 
     if (bridge !== null) {
       bridge.stop();
@@ -1520,12 +1755,30 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     activeLocalProxyUrl = null;
   };
 
-  const followHostName = async (hostId: string, reply: RemotePingResponse): Promise<void> => {
-    if (disposed || store === null || reply.hostId !== hostId) return;
+  const followHostReply = async (hostId: string, pairing: number, reply: RemotePingResponse): Promise<void> => {
+    if (disposed || store === null || reply.hostId !== hostId || pairingOf(hostId) !== pairing) return;
     const before = store.getSavedHost(hostId)?.name;
+    let relayWrite: Promise<boolean> = Promise.resolve(false);
+    if (reply.relay !== undefined) {
+      const forgets = forgetsOf(hostId);
+      const write = store.setHostRelay(hostId, reply.relay, () => forgetsOf(hostId) === forgets);
+      hostRelayPings.set(hostId, {
+        pairing,
+        written: write.then(
+          () => true,
+          () => false,
+        ),
+      });
+      relayWrite = write.catch(() => false);
+    }
     await store.renameSavedHost(hostId, reply.name).catch(() => false);
+    const relayChanged = await relayWrite;
+    const kindChanged =
+      reply.deviceKind !== undefined &&
+      pairingOf(hostId) === pairing &&
+      (await store.setHostDeviceKind(hostId, reply.deviceKind).catch(() => false));
     const name = store.getSavedHost(hostId)?.name;
-    if (disposed || name === undefined || name === before) return;
+    if (disposed || name === undefined || (name === before && !relayChanged && !kindChanged)) return;
     if (activeHostId === hostId) activeHostName = name;
     emitState();
   };
@@ -1535,6 +1788,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     const saved = store.getSavedHost(hostId);
     const token = store.getHostToken(hostId);
     if (saved?.kind !== 'portato' || saved.certFingerprint256 === undefined || token === null) return null;
+    const pairing = pairingOf(hostId);
     return pingRemoteHost({
       host: saved.host,
       port: saved.port,
@@ -1542,11 +1796,16 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       deviceToken: token,
       labels: getDeviceLabels(),
       timeoutMs: pairTimeoutMs,
-    }).then((reply) => followHostName(hostId, reply));
+      via: routeFor(hostId),
+    }).then((reply) => followHostReply(hostId, pairing, reply));
   };
 
   const refreshSavedHostName = (hostId: string): void => {
-    if (hostNamePings.has(hostId)) return;
+    hostAskedAt.set(hostId, Date.now());
+    if (hostNamePings.has(hostId)) {
+      hostNamePingsAgain.add(hostId);
+      return;
+    }
     const ping = pingSavedHost(hostId);
     if (ping === null) return;
     hostNamePings.add(hostId);
@@ -1554,7 +1813,41 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       .catch(() => {})
       .finally(() => {
         hostNamePings.delete(hostId);
+        if (hostNamePingsAgain.delete(hostId) && !disposed) refreshSavedHostName(hostId);
       });
+  };
+
+  /**
+   * Asks the host of the connection that is up again once the last ask is {@link HOST_REFRESH_MS} old: its reply is how
+   * the client learns of a relay set up since, which it needs to reach the host once it leaves the LAN.
+   */
+  const refreshConnectedHost = (hostId: string): void => {
+    if (disposed || activeHostId !== hostId || activeStatus !== 'connected') return;
+    const askedAt = hostAskedAt.get(hostId);
+    const now = Date.now();
+    if (askedAt !== undefined && now >= askedAt && now - askedAt < HOST_REFRESH_MS) return;
+    refreshSavedHostName(hostId);
+  };
+
+  const stopControlRefresh = (): void => {
+    if (controlRefreshTimer !== null) clearTimeout(controlRefreshTimer);
+    controlRefreshTimer = null;
+  };
+
+  /** Remote Control dials only to connect: while it stays up, this stands in for the Remote Engine's health polls. */
+  const scheduleControlRefresh = (bridge: RemoteControlBridge, hostId: string): void => {
+    stopControlRefresh();
+    const left = (hostAskedAt.get(hostId) ?? Date.now()) + HOST_REFRESH_MS - Date.now();
+    controlRefreshTimer = setTimeout(
+      () => {
+        controlRefreshTimer = null;
+        if (disposed || controlBridge !== bridge) return;
+        refreshConnectedHost(hostId);
+        scheduleControlRefresh(bridge, hostId);
+      },
+      left > 0 && left <= HOST_REFRESH_MS ? left : HOST_REFRESH_MS,
+    );
+    controlRefreshTimer.unref();
   };
 
   const startRemoteEngineForHost = async (
@@ -1592,7 +1885,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         certFingerprint256: savedHost.certFingerprint256,
         deviceToken: token,
       };
-      displayAddress = formatHostAddress(savedHost.host, savedHost.port);
+      displayAddress = savedHostAddress(savedHost);
     } else {
       const baseUrl = savedHost.baseUrl ?? `http://${formatHostAddress(savedHost.host, savedHost.port)}`;
       target = {
@@ -1613,13 +1906,18 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         ...(opts.healthIntervalMs !== undefined ? { healthIntervalMs: opts.healthIntervalMs } : {}),
         ...(opts.probeTimeoutMs !== undefined ? { probeTimeoutMs: opts.probeTimeoutMs } : {}),
         getDeviceLabels,
+        ...(savedHost.kind === 'portato'
+          ? { getRoute: () => routeFor(savedHost.hostId, () => engineProxy === proxy) }
+          : {}),
         onStatus: (update) => {
           if (engineProxy !== proxy || disposed) return;
+          const recovered = update.status === 'connected' && activeStatus !== 'connected';
           activeStatus = update.status;
           activePqGroup = update.pqGroup;
           activeError = update.error;
           activeLocalProxyUrl = update.localUrl;
           emitState();
+          if (recovered) refreshSavedHostName(savedHost.hostId);
         },
       });
     } catch (err) {
@@ -1722,6 +2020,8 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     const retiringProxy = engineProxy;
     const wasRemoteControl = stopControlBridgeInternal();
     engineProxy = proxy;
+    // The connect ping at the end asks the host; the polls until then must not ask too.
+    hostAskedAt.set(savedHost.hostId, Date.now());
 
     const snap = proxy.getSnapshot();
     activeMode = 'remote-engine';
@@ -1807,13 +2107,13 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       }
 
       // Bonjour is unauthenticated: a different name only prompts the pinned ping, whose reply renames.
-      if (peer.name !== saved.name) refreshSavedHostName(peer.hostId);
+      if (peer.name !== saved.name || saved.deviceKind === undefined) refreshSavedHostName(peer.hostId);
 
       // `store.updateHostAddresses` mutates the in-memory savedHost before awaiting
       // disk persistence; sync active transport immediately so state never diverges.
       const updated = store.getSavedHost(peer.hostId);
       if (updated !== undefined && activeHostId === peer.hostId) {
-        const nextDisplay = formatHostAddress(updated.host, updated.port);
+        const nextDisplay = savedHostAddress(updated);
         if (nextDisplay !== activeHostAddress) {
           activeHostAddress = nextDisplay;
           if (activeMode === 'remote-engine' && engineProxy !== null) {
@@ -1850,7 +2150,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
 
   const announceNameToActiveHost = (): void => {
     if (activeMode === 'local' || activeStatus !== 'connected' || activeHostId === null) return;
-    void pingSavedHost(activeHostId)?.catch(() => {});
+    refreshSavedHostName(activeHostId);
   };
 
   const handleUpdateHost = async (payload: UpdateHostConfigRequest): Promise<ApiResponse> => {
@@ -2022,6 +2322,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     }
 
     await reconcileMdnsAdvertiser();
+    cloudflare?.sync();
     emitState();
     return okResponse(getState());
   };
@@ -2051,6 +2352,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       port: boundPort,
       certFingerprint256: identity.certFingerprint256,
       shortCode: identity.shortCode,
+      relay: cloudflare?.getRelay() ?? null,
     });
 
     mdnsAdvertiser?.update({ pairingOpen: isPairingOpen() });
@@ -2152,6 +2454,48 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     return okResponse(getState());
   };
 
+  const savePairedHost = (
+    pairResult: PairCompletionResult,
+    otherRelay: RelayEndpoint | null,
+    /** How to pair again when the saved address is not known to reach the host; null when it is. */
+    pairAgain: (saved: SavedRemoteHost) => string | null,
+    build: (existing: SavedRemoteHost | undefined) => SavedRemoteHost,
+  ): Promise<SavedRemoteHost> => {
+    const hostId = pairResult.hostId;
+    const save = async (): Promise<SavedRemoteHost> => {
+      if (store === null) throw new Error('Remote manager is not initialized.');
+      const savedHost = build(store.getSavedHost(hostId));
+      const pairing = nextPairing(hostId);
+      const forgets = forgetsOf(hostId);
+      await store.upsertSavedHost(savedHost, pairResult.deviceToken);
+      const pairedRelay = pairResult.relay === undefined ? otherRelay : pairResult.relay;
+      const ping = hostRelayPings.get(hostId);
+      if ((pairedRelay !== null || pairResult.relay === null) && !(ping?.pairing === pairing && (await ping.written))) {
+        await store
+          .setHostRelay(hostId, pairedRelay, () => forgetsOf(hostId) === forgets)
+          .catch(() => {
+            const again = pairAgain(savedHost);
+            throw new Error(
+              again === null
+                ? 'Portato could not update how to reach this device through Cloudflare.'
+                : `Portato could not save how to reach this device. ${again}`,
+            );
+          });
+      }
+      return savedHost;
+    };
+    const saving = (hostSaves.get(hostId) ?? Promise.resolve()).then(save);
+    const idle = saving.then(
+      () => {},
+      () => {},
+    );
+    hostSaves.set(hostId, idle);
+    void idle.then(() => {
+      if (hostSaves.get(hostId) === idle) hostSaves.delete(hostId);
+    });
+    return saving;
+  };
+
   const handlePairHost = async (payload: PairHostRequest): Promise<ApiResponse> => {
     if (store === null) {
       return failResponse('E_UNAVAILABLE', 'Remote manager is not initialized.');
@@ -2178,27 +2522,48 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       const deadline = Date.now() + totalBudgetMs;
 
       const discoveredMatch = discoveredPeers.find((peer) => peer.hostId === parsed.hostId);
-      const candidates = dedupeStrings([
+      const codeRelay = parsed.relay ?? null;
+      const listed = dedupeStrings([
         ...parsed.addresses,
         ...(discoveredMatch?.addresses ?? []),
         ...(typeof payload.host === 'string' ? [payload.host] : []),
       ]).slice(0, MAX_PAIR_CANDIDATES);
-      if (candidates.length === 0) {
+      if (listed.length === 0 && codeRelay === null) {
         return failResponse('E_BAD_REQUEST', 'Pairing code contains no reachable addresses.');
       }
+
+      // Each address alone first, the relay once after: an address the relay stood in for is not known to work here.
+      // A handshake an address fails says only that it is not the host; a failed relay leaves each address an equal
+      // share of the time left, quickest to fail alone first so the time those do not use goes to slow ones, and its
+      // error is the one shown.
+      const tries: Array<{ addr: string; via: RemoteRoute }> = listed.map((addr) => ({
+        addr,
+        via: codeRelay === null ? routeVia(null) : probeVia,
+      }));
+      if (codeRelay !== null) tries.push({ addr: '', via: routeVia(codeRelay) });
 
       let matchedAddress: string | null = null;
       let pairResult: PairCompletionResult | null = null;
       let lastError: unknown = null;
+      let relayError: unknown = null;
+      let retriesLeft = 0;
+      const failedIn = new Map<string, number>();
+      const timedOut = (): ApiResponse =>
+        relayError !== null
+          ? mapPairingError(relayError)
+          : failResponse('E_TIMEOUT', `Pairing timed out after ${String(totalBudgetMs)} ms.`);
 
-      for (const addr of candidates) {
+      for (const { addr, via } of tries) {
         if (disposed) {
           return failResponse('E_UNAVAILABLE', 'Remote manager has been disposed.');
         }
         const remaining = deadline - Date.now();
         if (remaining <= 0) {
-          return failResponse('E_TIMEOUT', `Pairing timed out after ${String(totalBudgetMs)} ms.`);
+          return timedOut();
         }
+        const share = retriesLeft > 0 ? Math.ceil(remaining / retriesLeft) : remaining;
+        if (retriesLeft > 0) retriesLeft -= 1;
+        const startedAt = Date.now();
         try {
           const labels = getDeviceLabels();
           pairResult = await pairWithRemoteHost({
@@ -2211,17 +2576,26 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
             expectedShortCode: parsed.shortCode,
             expectedHostId: parsed.hostId,
             expectedFingerprint256: parsed.certFingerprint256,
-            timeoutMs: Math.min(pairTimeoutMs, remaining),
+            timeoutMs: Math.min(pairTimeoutMs, share),
+            via,
           });
-          matchedAddress = addr;
+          matchedAddress = addr.length > 0 ? addr : (listed[0] ?? '');
           break;
         } catch (err) {
-          lastError = err;
+          lastError = relayError ?? err;
+          failedIn.set(addr, Date.now() - startedAt);
+          if (codeRelay !== null && via.relay === null && err instanceof PqTlsDialError) continue;
           if (isSecurityOrProtocolPairingError(err)) {
             return mapPairingError(err);
           }
           if (Date.now() >= deadline) {
-            return failResponse('E_TIMEOUT', `Pairing timed out after ${String(totalBudgetMs)} ms.`);
+            return timedOut();
+          }
+          if (via.relay !== null) {
+            relayError = err;
+            retriesLeft = listed.length;
+            const quickestFirst = [...listed].sort((a, b) => (failedIn.get(a) ?? 0) - (failedIn.get(b) ?? 0));
+            tries.push(...quickestFirst.map((again) => ({ addr: again, via: routeVia(null) })));
           }
         }
       }
@@ -2230,14 +2604,15 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         return mapPairingError(lastError ?? new Error('Failed to reach remote host.'));
       }
 
-      const existing = store.getSavedHost(pairResult.hostId);
-      const savedHost: SavedRemoteHost = {
+      // Through the relay, the saved address is one the direct tries could not reach.
+      const pairAgain = (): string | null => (pairResult.path === 'relay' ? 'Pair again with a new code.' : null);
+      const savedHost = await savePairedHost(pairResult, codeRelay, pairAgain, (existing) => ({
         hostId: pairResult.hostId,
         name: pairResult.name,
         kind: 'portato',
         host: matchedAddress,
-        port: parsed.port,
-        addresses: dedupeStrings([matchedAddress, ...candidates]),
+        port: matchedAddress.length > 0 ? parsed.port : 0,
+        addresses: dedupeStrings([matchedAddress, ...listed]),
         certFingerprint256: pairResult.certFingerprint256,
         identityPubKeyPem: pairResult.identityPubKeyPem,
         shortCode: pairResult.shortCode,
@@ -2245,27 +2620,33 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         pqVerified: true,
         lastConnectedAt: existing?.lastConnectedAt ?? null,
         addedAt: existing?.addedAt ?? Date.now(),
-      };
-
-      await store.upsertSavedHost(savedHost, pairResult.deviceToken);
+        ...savedDeviceKind(pairResult, existing),
+        ...(existing?.relay !== undefined ? { relay: existing.relay } : {}),
+      }));
       emitState();
-      return okResponse(savedHost);
+      return okResponse(store.getSavedHost(savedHost.hostId) ?? savedHost);
     }
 
     const requestedHost = typeof payload.host === 'string' ? payload.host.trim() : '';
+    const requestedRelay = parseCloudflareAddress(requestedHost, allowInsecureRelay(opts.cloudflare?.env));
     const pin = typeof payload.pin === 'string' ? payload.pin.trim() : '';
     const approved = outgoingPair;
+    const matchesApproved = (entry: OutgoingPairEntry): boolean => {
+      if (requestedHost.length === 0) return true;
+      if (requestedRelay !== null) return entry.relay !== null && entry.relay.url === requestedRelay.url;
+      return requestedHost === entry.host && (payload.port ?? entry.port) === entry.port;
+    };
     const bound =
       approved !== null &&
       approved.view.status === 'approved' &&
       approved.host !== null &&
       approved.certFingerprint256 !== null &&
-      (requestedHost.length === 0 ||
-        (requestedHost === approved.host && (payload.port ?? approved.port) === approved.port))
+      matchesApproved(approved)
         ? approved
         : null;
-    const host = bound?.host ?? requestedHost;
-    if (host.length === 0) {
+    const relay = bound !== null ? bound.relay : requestedRelay;
+    const host = bound?.host ?? (requestedRelay !== null ? '' : requestedHost);
+    if (host.length === 0 && relay === null) {
       return failResponse('E_BAD_REQUEST', 'Either "pairingCode" or "host" and "pin" are required.');
     }
     if (pin.length === 0) {
@@ -2276,11 +2657,11 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     if (normalizedShortCode === null) {
       return failResponse(
         'E_BAD_REQUEST',
-        'Verification code (XXXX-XXXX) shown on the host Mac is required to pair safely.',
+        'Verification code (XXXX-XXXX) shown on the other device is required to pair safely.',
       );
     }
-    const port = bound?.port ?? payload.port ?? DEFAULT_REMOTE_PORT;
-    if (!isValidPort(port, false)) {
+    const port = host.length === 0 ? 0 : (bound?.port ?? payload.port ?? DEFAULT_REMOTE_PORT);
+    if (host.length > 0 && !isValidPort(port, false)) {
       return failResponse('E_BAD_REQUEST', 'Port must be an integer between 1 and 65535.');
     }
 
@@ -2301,6 +2682,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         ...(payload.scope !== undefined ? { scope: payload.scope } : {}),
         expectedShortCode: normalizedShortCode,
         timeoutMs: Math.min(pairTimeoutMs, totalBudgetMs),
+        via: routeVia(relay),
         ...(bound !== null
           ? {
               requestSecret: bound.secret,
@@ -2313,31 +2695,47 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       return mapPairingError(err);
     }
 
-    const discoveredMatch = discoveredPeers.find((peer) => peer.hostId === pairResult.hostId);
-    const existing = store.getSavedHost(pairResult.hostId);
-    const savedHost: SavedRemoteHost = {
-      hostId: pairResult.hostId,
-      name: pairResult.name,
-      kind: 'portato',
-      host,
-      port,
-      addresses: dedupeStrings([host, ...(discoveredMatch?.addresses ?? []), ...(existing?.addresses ?? [])]),
-      certFingerprint256: pairResult.certFingerprint256,
-      identityPubKeyPem: pairResult.identityPubKeyPem,
-      shortCode: pairResult.shortCode,
-      scope: pairResult.scope,
-      pqVerified: true,
-      lastConnectedAt: existing?.lastConnectedAt ?? null,
-      addedAt: existing?.addedAt ?? Date.now(),
-    };
-
-    await store.upsertSavedHost(savedHost, pairResult.deviceToken);
+    const pairAgain = (saved: SavedRemoteHost): string | null =>
+      saved.host.length > 0 ? null : 'Send a new request to pair again.';
+    const savedHost = await savePairedHost(pairResult, relay, pairAgain, (existing) => {
+      const discoveredMatch = discoveredPeers.find((peer) => peer.hostId === pairResult.hostId);
+      const knownAddresses = dedupeStrings([
+        host,
+        ...(discoveredMatch?.addresses ?? []),
+        ...(existing?.addresses ?? []),
+      ]);
+      const savedAddress =
+        host.length > 0
+          ? { host, port }
+          : discoveredMatch !== undefined && knownAddresses.length > 0
+            ? { host: knownAddresses[0]!, port: discoveredMatch.port }
+            : existing !== undefined && existing.host.length > 0
+              ? { host: existing.host, port: existing.port }
+              : { host: '', port: 0 };
+      return {
+        hostId: pairResult.hostId,
+        name: pairResult.name,
+        kind: 'portato',
+        host: savedAddress.host,
+        port: savedAddress.port,
+        addresses: knownAddresses,
+        certFingerprint256: pairResult.certFingerprint256,
+        identityPubKeyPem: pairResult.identityPubKeyPem,
+        shortCode: pairResult.shortCode,
+        scope: pairResult.scope,
+        pqVerified: true,
+        lastConnectedAt: existing?.lastConnectedAt ?? null,
+        addedAt: existing?.addedAt ?? Date.now(),
+        ...savedDeviceKind(pairResult, existing),
+        ...(existing?.relay !== undefined ? { relay: existing.relay } : {}),
+      };
+    });
     if (bound !== null && outgoingPair === bound) {
       bound.view.savedHostId = savedHost.hostId;
       setOutgoingPairStatus(bound, 'paired', null);
     }
     emitState();
-    return okResponse(savedHost);
+    return okResponse(store.getSavedHost(savedHost.hostId) ?? savedHost);
   };
 
   const setOutgoingPairStatus = (entry: OutgoingPairEntry, status: OutgoingPairStatus, error: string | null): void => {
@@ -2379,6 +2777,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         certFingerprint256: entry.certFingerprint256,
         requestSecret: entry.secret,
         timeoutMs: pairTimeoutMs,
+        via: routeVia(entry.relay),
       });
     } catch {
       // The host may be gone; nothing else to withdraw.
@@ -2401,6 +2800,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
           knownStatus: entry.view.status === 'approved' ? 'approved' : 'pending',
           timeoutMs: MAX_PAIR_REQUEST_WAIT_S * 1000 + PAIR_REQUEST_POLL_SLACK_MS,
           signal: controller.signal,
+          via: routeVia(entry.relay),
         });
       } catch (err) {
         if (entry.poll === controller) entry.poll = null;
@@ -2454,10 +2854,11 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     let candidates: string[];
     let port: number;
     let hostName: string;
+    let relay: RelayEndpoint | null = null;
     if (hostId.length > 0) {
       const peer = discoveredPeers.find((candidate) => candidate.hostId === hostId);
       if (peer === undefined) {
-        return failResponse('E_NOT_FOUND', `Mac "${hostId}" is not nearby.`);
+        return failResponse('E_NOT_FOUND', `Device "${hostId}" is not nearby.`);
       }
       candidates = dedupeStrings(peer.addresses).slice(0, MAX_PAIR_CANDIDATES);
       port = peer.port;
@@ -2467,11 +2868,12 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       if (host.length === 0) {
         return failResponse('E_BAD_REQUEST', 'Either "hostId" or "host" is required.');
       }
-      candidates = [host];
-      port = payload.port ?? DEFAULT_REMOTE_PORT;
-      hostName = host;
+      relay = parseCloudflareAddress(host, allowInsecureRelay(opts.cloudflare?.env));
+      candidates = [relay !== null ? '' : host];
+      port = relay !== null ? 0 : (payload.port ?? DEFAULT_REMOTE_PORT);
+      hostName = relay !== null ? relayHostName(relay.url) : host;
     }
-    if (!isValidPort(port, false)) {
+    if (relay === null && !isValidPort(port, false)) {
       return failResponse('E_BAD_REQUEST', 'Port must be an integer between 1 and 65535.');
     }
     if (candidates.length === 0) {
@@ -2486,13 +2888,14 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         id: payload.id,
         hostId: hostId.length > 0 ? hostId : null,
         hostName,
-        address: formatHostAddress(candidates[0]!, port),
+        address: relay !== null ? hostName : formatHostAddress(candidates[0]!, port),
         status: 'requesting',
         pinExpiresAt: null,
         error: null,
         savedHostId: null,
       },
       port,
+      relay,
       host: null,
       certFingerprint256: null,
       secret: randomBytes(16).toString('hex'),
@@ -2524,6 +2927,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
           requestSecret: entry.secret,
           ...(hostId.length > 0 ? { expectedHostId: hostId } : {}),
           timeoutMs: Math.min(pairTimeoutMs, remaining),
+          via: routeVia(relay),
           onSend: (certFingerprint256) => {
             entry.host = addr;
             entry.certFingerprint256 = certFingerprint256;
@@ -2551,7 +2955,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
 
     entry.view.hostId = accepted.hostId;
     entry.view.hostName = accepted.name;
-    entry.view.address = formatHostAddress(entry.host, port);
+    entry.view.address = entry.host.length > 0 ? formatHostAddress(entry.host, port) : entry.view.address;
     setOutgoingPairStatus(entry, 'waiting', null);
     void pollOutgoingPair(entry).catch((err: unknown) => {
       if (!disposed && outgoingPair === entry && isOutgoingPairOpen(entry.view.status)) {
@@ -2693,12 +3097,15 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       disconnectPersistError = await disconnectToLocalInternal();
     }
 
+    nextPairing(trimmed);
+    hostForgets.set(trimmed, forgetsOf(trimmed) + 1);
     try {
       await store.removeSavedHost(trimmed);
     } catch (err) {
       emitState();
       return failResponse('E_INTERNAL', `Failed to persist host removal: ${errorMessage(err)}`);
     }
+    remoteDialer.forget(trimmed);
     emitState();
     if (disconnectPersistError !== null) {
       return failResponse(
@@ -2765,6 +3172,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
 
     const gen = ++connectGeneration;
     const statusBox: { latest: RemoteControlBridgeStatusUpdate | null } = { latest: null };
+    const paths: ControlPaths = { dialed: null, connected: null };
 
     const bridge = createRemoteControlBridge({
       host: savedHost.host,
@@ -2779,8 +3187,17 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       connectTimeoutMs: pairTimeoutMs,
       ...(opts.wsOptions !== undefined ? { wsOptions: opts.wsOptions } : {}),
       getDeviceLabels,
+      getRoute: () =>
+        routeFor(
+          savedHost.hostId,
+          () => controlBridge === bridge,
+          (path) => {
+            paths.dialed = path;
+          },
+        ),
       onStatus: (update) => {
         statusBox.latest = update;
+        if (update.status === 'connected') paths.connected = paths.dialed;
         if (controlBridge !== bridge || disposed) return;
         activeStatus = update.status;
         activePqGroup = update.pqGroup;
@@ -2790,6 +3207,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       onReconnected: () => {
         if (disposed || controlBridge !== bridge || activeMode !== 'remote-control') return;
         opts.attachRemoteControlRenderer(createRemoteControlConnector(bridge));
+        refreshSavedHostName(savedHost.hostId);
       },
     });
 
@@ -2832,13 +3250,14 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     await stopEngineProxyInternal();
 
     controlBridge = bridge;
+    controlPaths = paths;
 
     const finalStatus = statusBox.latest;
     activeMode = 'remote-control';
     activeStatus = finalStatus?.status ?? 'connected';
     activeHostId = savedHost.hostId;
     activeHostName = savedHost.name;
-    activeHostAddress = formatHostAddress(savedHost.host, savedHost.port);
+    activeHostAddress = savedHostAddress(savedHost);
     activePqGroup = finalStatus?.pqGroup ?? PQ_TLS_GROUP;
     activeError = finalStatus?.error ?? null;
     activeLocalProxyUrl = null;
@@ -2848,6 +3267,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     opts.attachRemoteControlRenderer(createRemoteControlConnector(bridge));
     emitState();
     refreshSavedHostName(savedHost.hostId);
+    scheduleControlRefresh(bridge, savedHost.hostId);
     return okResponse(nextState);
   };
 
@@ -2998,12 +3418,65 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
           });
         }
 
+        case 'cloudflare-set-up':
+        case 'cloudflare-set-up-token':
+        case 'cloudflare-sign-in':
+        case 'cloudflare-retry':
+        case 'cloudflare-pick-account':
+        case 'cloudflare-cancel':
+        case 'cloudflare-turn-off':
+        case 'cloudflare-address':
+          return await handleCloudflareAction(request);
+
         default:
           return failResponse('E_BAD_REQUEST', 'Unknown remote action.');
       }
     } catch (err) {
       return failResponse('E_INTERNAL', errorMessage(err));
     }
+  };
+
+  const handleCloudflareAction = async (
+    request: Extract<RemoteActionRequest, { action: `cloudflare-${string}` }>,
+  ): Promise<ApiResponse> => {
+    const relay = cloudflare;
+    if (relay === null) return failResponse('E_UNAVAILABLE', 'Remote manager is not initialized.');
+    if (request.action === 'cloudflare-address') {
+      const address = relay.getAddress();
+      return address === null
+        ? failResponse('E_NOT_FOUND', `Cloudflare is not set up on this ${deviceKindNoun(deviceKind)}.`)
+        : okResponse({ address });
+    }
+    try {
+      switch (request.action) {
+        case 'cloudflare-set-up':
+          await relay.setUp();
+          break;
+        case 'cloudflare-sign-in':
+          await relay.signIn();
+          break;
+        case 'cloudflare-set-up-token':
+          await relay.setUpWithToken(request.token);
+          break;
+        case 'cloudflare-retry':
+          await relay.retry();
+          break;
+        case 'cloudflare-pick-account':
+          await relay.pickAccount(request.accountId);
+          break;
+        case 'cloudflare-cancel':
+          relay.cancel();
+          break;
+        case 'cloudflare-turn-off':
+          await relay.turnOff();
+          break;
+      }
+    } catch (err) {
+      emitState();
+      return failResponse('E_BAD_REQUEST', errorMessage(err));
+    }
+    emitState();
+    return okResponse(getState());
   };
 
   const handleLocalRemoteApiCall = async (call: ApiCall): Promise<ApiResponse> => {
@@ -3045,6 +3518,25 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
           if (disposed) {
             return getState();
           }
+          const hostIdentity = loadedIdentity;
+          cloudflare = createCloudflareRelay({
+            store: loadedStore,
+            hostId: () => hostIdentity.hostId,
+            sharingOn: () => hostRunning && getEffectiveHostMode() !== 'off',
+            acceptConnection: (stream, meta) => {
+              if (gateway === null) stream.destroy();
+              else gateway.acceptConnection(stream, meta);
+            },
+            openExternal:
+              opts.openExternal ??
+              (() => Promise.reject(new Error('This build cannot open the browser for Cloudflare sign-in.'))),
+            clientId: opts.cloudflareClientId ?? null,
+            ...(opts.focusApp !== undefined ? { focusApp: opts.focusApp } : {}),
+            onChange: () => emitState(),
+            deviceKind,
+            ...(opts.relayConnectSocket !== undefined ? { connectSocket: opts.relayConnectSocket } : {}),
+            ...opts.cloudflare,
+          });
           initialized = true;
           unsubscribePairRequests = loadedStore.subscribePairRequests(handlePairRequestsChange);
 
@@ -3113,7 +3605,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
               const fallbackAddress =
                 savedHost.kind === 'mlx-serve'
                   ? (savedHost.baseUrl ?? formatHostAddress(savedHost.host, savedHost.port))
-                  : formatHostAddress(savedHost.host, savedHost.port);
+                  : savedHostAddress(savedHost);
               try {
                 const res = await startRemoteEngineForHost(savedHost, token, gen, false, true);
                 if (!res.ok && !disposed && gen === connectGeneration) {
@@ -3209,6 +3701,10 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       emitState();
     },
 
+    beginQuit(): void {
+      cloudflare?.beginQuit();
+    },
+
     dispose(): Promise<void> {
       if (disposePromise !== null) return disposePromise;
       disposed = true;
@@ -3224,9 +3720,11 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         releaseOutgoingPair(outgoingPair);
       }
 
+      const cloudflareDrained = cloudflare?.dispose();
       disposePromise = (async () => {
         stopControlBridgeInternal();
         await stopEngineProxyInternal();
+        remoteDialer.close();
         await stopMdnsAdvertiser();
         closeHostTelemetryPort();
 
@@ -3250,6 +3748,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         if (store !== null) {
           await store.flush().catch(() => {});
         }
+        await cloudflareDrained;
       })();
 
       return disposePromise;

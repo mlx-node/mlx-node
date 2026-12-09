@@ -55,3 +55,8 @@ export interface GithubMarkProps {
 export function GithubMark({ size = 16 }: GithubMarkProps): ReactElement {
   return <BrandSvg brand="github" size={size} className={styles.provider} />;
 }
+
+/** The Cloudflare cloud, in Cloudflare orange, 20 px wide. */
+export function CloudflareMark(): ReactElement {
+  return <BrandSvg brand="cloudflare" size={20} className={styles.provider} />;
+}

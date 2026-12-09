@@ -86,6 +86,8 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     pub static WRITE_BEHIND_DELAY_OVERRIDE: std::cell::Cell<Option<f64>> =
         const { std::cell::Cell::new(None) };
+    pub static STAGING_WAIT_OVERRIDE: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
 }
 
 pub fn checkpoint_interval_tokens() -> u32 {
@@ -120,6 +122,17 @@ fn spill_backoff_secs() -> f64 {
 
 fn upgrade_retry_after() -> Instant {
     Instant::now() + Duration::from_secs_f64(spill_backoff_secs().max(0.0))
+}
+
+/// Longest an uncontended turn-end capture waits for an in-flight write to return `staging`.
+const INKLING2_STAGING_WAIT: Duration = Duration::from_millis(250);
+
+fn staging_wait_limit() -> Duration {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(v) = STAGING_WAIT_OVERRIDE.with(std::cell::Cell::get) {
+        return v;
+    }
+    INKLING2_STAGING_WAIT
 }
 
 /// True when any per-block `extra_keys` entry carries multimodal image digests.
@@ -3900,7 +3913,7 @@ impl Inkling2StateStore {
         // prompt-junction write. Scheduled prefill captures, checkpoints, and contended turns
         // (`allow_staging_wait == false`) return immediately without stalling the model thread.
         if opts.allow_staging_wait && class == StateClass::Ordinary {
-            let wait_deadline = Instant::now() + Duration::from_millis(250);
+            let wait_deadline = Instant::now() + staging_wait_limit();
             loop {
                 let should_wait = self.disk.as_ref().is_some_and(|d| {
                     d.writable() && !d.has_read_waiters() && d.writing() && !d.staging_free()

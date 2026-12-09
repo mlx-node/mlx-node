@@ -30,11 +30,12 @@ import type net from 'node:net';
 import type { Duplex } from 'node:stream';
 import tls from 'node:tls';
 
-import type { HostSharingMode, PairRequestStatus, RemoteScope, RpcPort } from '@mlx-node/dashboard';
+import type { DeviceKind, HostSharingMode, PairRequestStatus, RemoteScope, RpcPort } from '@mlx-node/dashboard';
 
+import { parseDeviceKindField } from './device-kind.js';
+import { dialVerifiedPqTls, hostHeaderFor, type RemoteRoute } from './dial.js';
 import {
   computePairingPinProof,
-  createPqTlsClientOptions,
   createPqTlsServerOptions,
   fingerprintsEqual,
   formatShortCode,
@@ -42,9 +43,10 @@ import {
   PQ_TLS_GROUP,
   verifyCertBinding,
   verifyPqServerSocket,
-  verifyPqSocket,
   type HostIdentity,
 } from './pq-tls.js';
+import { allowInsecureRelay, isRelayKey, parseRelayUrl, type RelayEndpoint } from './relay/address.js';
+import type { RemotePath } from './relay/dialer.js';
 import type { AuthenticatedDevice, PairRequestClientView, RemoteStore } from './store.js';
 import { acceptWebSocketUpgrade, createWsRpcPort, rejectHttpUpgrade, type WsOptions } from './ws.js';
 
@@ -131,6 +133,11 @@ export interface PairCompletionResult {
   certBindingSignature: string;
   shortCode: string;
   pqGroup: string;
+  /** The host's relay; null when it has none, absent when it cannot read it. */
+  relay?: RelayEndpoint | null;
+  /** Null from a host that does not send one (Portato 0.0.31). */
+  deviceKind: DeviceKind | null;
+  path: RemotePath;
 }
 
 export interface RemotePingResponse {
@@ -140,6 +147,17 @@ export interface RemotePingResponse {
   scope: RemoteScope;
   pqGroup: string;
   engineRunning: boolean;
+  /**
+   * The host's relay; null when it has none. Absent while it has one whose keys it cannot read now, so a client keeps
+   * the relay it saved: a client paired only through the relay would have no way back to learn it again.
+   */
+  relay?: RelayEndpoint | null;
+  /** Absent from a host that does not send one (Portato 0.0.31). */
+  deviceKind?: DeviceKind;
+}
+
+export interface RemotePingResult extends RemotePingResponse {
+  path: RemotePath;
 }
 
 export interface RemoteGatewayOptions {
@@ -155,7 +173,18 @@ export interface RemoteGatewayOptions {
   getEngineSeries?: (query: { from: number; to: number; bucketMs: number }) => Promise<unknown>;
   onConnectionsChange?: (connectedDeviceIds: ReadonlySet<string>, count: number) => void;
   wsOptions?: WsOptions;
+  /** The relay paired devices are told about in pair and ping replies. */
+  getRelay?: () => RelayEndpoint | null;
+  /** What this host is, told to paired devices in pair and ping replies. */
+  getDeviceKind?: () => DeviceKind;
 }
+
+export interface AcceptedConnectionMeta {
+  /** How the Approve dialog, the notification and the per-address pair-request limits name the peer. */
+  peerLabel: string;
+}
+
+const RELAY_HANDSHAKE_TIMEOUT_MS = 30_000;
 
 export type GatewayBoundFamily = 'dual' | 'ipv4' | 'ipv6';
 
@@ -168,6 +197,8 @@ export interface RemoteGateway {
   getActiveConnectionCount(): number;
   getBoundPort(): number | null;
   getBoundFamily(): GatewayBoundFamily | null;
+  /** Serves a byte stream that did not come in over the TCP listener (a stream through the relay). */
+  acceptConnection(stream: Duplex, meta: AcceptedConnectionMeta): void;
 }
 
 export interface VerifiedPqTlsConnection {
@@ -175,14 +206,18 @@ export interface VerifiedPqTlsConnection {
   protocol: string;
   pqGroup: string;
   fingerprint256: string;
+  path: RemotePath;
 }
 
 export interface PqTlsSocketOptions {
+  /** Empty when the host is known only by its relay. */
   host: string;
   port: number;
   expectedFingerprint256?: string;
   servername?: string;
   timeoutMs?: number;
+  signal?: AbortSignal;
+  via?: RemoteRoute | null;
 }
 
 export interface PqTlsHttpRequestOptions {
@@ -197,6 +232,7 @@ export interface PqTlsHttpRequestOptions {
   timeoutMs?: number;
   maxResponseBytes?: number;
   signal?: AbortSignal;
+  via?: RemoteRoute | null;
 }
 
 export interface PqTlsHttpResponse {
@@ -205,6 +241,7 @@ export interface PqTlsHttpResponse {
   body: Buffer;
   pqGroup: string;
   fingerprint256: string;
+  path: RemotePath;
 }
 
 export interface FetchRemoteHostInfoOptions {
@@ -212,6 +249,7 @@ export interface FetchRemoteHostInfoOptions {
   port: number;
   expectedFingerprint256?: string;
   timeoutMs?: number;
+  via?: RemoteRoute | null;
 }
 
 export interface PairWithRemoteHostOptions {
@@ -227,6 +265,7 @@ export interface PairWithRemoteHostOptions {
   timeoutMs?: number;
   /** The secret of the approved pair request the PIN was shown for. */
   requestSecret?: string;
+  via?: RemoteRoute | null;
 }
 
 export interface RequestRemotePairingOptions {
@@ -239,6 +278,7 @@ export interface RequestRemotePairingOptions {
   timeoutMs?: number;
   /** Called with the verified certificate just before the request is sent, so a lost answer can still be withdrawn. */
   onSend?: (certFingerprint256: string) => void;
+  via?: RemoteRoute | null;
 }
 
 /** A verified host that accepted the request. Carries no verification code: the user must type it. */
@@ -257,6 +297,7 @@ export interface RemotePairRequestTarget {
   requestSecret: string;
   timeoutMs?: number;
   signal?: AbortSignal;
+  via?: RemoteRoute | null;
 }
 
 export interface RemotePairRequestStatusResponse {
@@ -271,6 +312,7 @@ export interface PingRemoteHostOptions {
   deviceToken: string;
   labels: DeviceLabels;
   timeoutMs?: number;
+  via?: RemoteRoute | null;
 }
 
 export class RemoteGatewayHttpError extends Error {
@@ -535,9 +577,11 @@ function sanitizeEngineLivePayload(payload: Record<string, unknown>): Record<str
   return sanitized;
 }
 
-function formatHostHeader(host: string, port: number): string {
-  const formattedHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
-  return port === 443 ? formattedHost : `${formattedHost}:${String(port)}`;
+/** A relay reply field, or null when it is missing or not a relay this Mac may use. */
+function parseRelayField(value: unknown): RelayEndpoint | null {
+  if (!isRecord(value) || !isRelayKey(value.accessKey)) return null;
+  const relay = parseRelayUrl(value.url, allowInsecureRelay());
+  return relay === null ? null : { url: relay.url, accessKey: value.accessKey };
 }
 
 function parseErrorMessageFromBody(body: Buffer, fallback: string): string {
@@ -586,6 +630,16 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
   const listenHost = opts.host ?? '::';
 
   const activeSockets = new Set<net.Socket>();
+  const peerLabels = new WeakMap<object, string>();
+  const relayReplyField = (): { relay?: RelayEndpoint | null } => {
+    const relay = opts.getRelay?.() ?? null;
+    if (relay !== null) return { relay: { url: relay.url, accessKey: relay.accessKey } };
+    return store.getCloudflareConfig() === null ? { relay: null } : {};
+  };
+  const deviceKindReplyField = (): { deviceKind?: DeviceKind } => {
+    const deviceKind = opts.getDeviceKind?.();
+    return deviceKind === undefined ? {} : { deviceKind };
+  };
   const activeSessions = new Set<ActiveControlSession>();
   const pendingUpgrades = new Set<PendingControlUpgrade>();
   const activeProxyCalls = new Set<ActiveProxyCall>();
@@ -734,6 +788,8 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       identityPubKeyPem: identity.identityPubKeyPem,
       certBindingSignature: identity.certBindingSignature,
       shortCode: identity.shortCode,
+      ...relayReplyField(),
+      ...deviceKindReplyField(),
     });
   };
 
@@ -780,7 +836,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       requestSecret,
       deviceName,
       deviceHostId,
-      address: formatPeerAddress(req.socket.remoteAddress),
+      address: peerLabels.get(req.socket) ?? formatPeerAddress(req.socket.remoteAddress),
     });
     if (!created.ok) {
       const type = created.status === 429 ? 'rate_limited' : created.status === 409 ? 'conflict' : 'invalid_request';
@@ -919,6 +975,8 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       scope: authed.device.scope,
       pqGroup: PQ_TLS_GROUP,
       engineRunning: getInferenceTarget() !== null,
+      ...relayReplyField(),
+      ...deviceKindReplyField(),
     };
     sendJson(res, 200, payload);
   };
@@ -1092,7 +1150,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       sendJson(res, 503, {
         error: {
           type: 'engine_unavailable',
-          message: 'Inference engine is not running on this Mac.',
+          message: 'Inference engine is not running on this host.',
         },
       });
       return;
@@ -1580,7 +1638,9 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       );
   };
 
-  const server = https.createServer(createPqTlsServerOptions(identity), handleRequest);
+  const serverOptions = createPqTlsServerOptions(identity);
+  const server = https.createServer(serverOptions, handleRequest);
+  let relaySecureContext: tls.SecureContext | null = null;
   server.requestTimeout = 0;
   server.headersTimeout = SERVER_HEADERS_TIMEOUT_MS;
 
@@ -1730,6 +1790,36 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
     getBoundFamily(): GatewayBoundFamily | null {
       return boundFamily;
     },
+
+    acceptConnection(stream: Duplex, meta: AcceptedConnectionMeta): void {
+      if (!started || stopping) {
+        stream.destroy();
+        return;
+      }
+      relaySecureContext ??= tls.createSecureContext(serverOptions);
+      // Built here rather than through server.emit('connection') so the label can be keyed by the socket the
+      // request handlers see.
+      const socket = new tls.TLSSocket(stream, {
+        isServer: true,
+        secureContext: relaySecureContext,
+        server: server as unknown as tls.Server,
+      });
+      peerLabels.set(socket, meta.peerLabel);
+      const tracked = socket as unknown as net.Socket;
+      activeSockets.add(tracked);
+      const handshakeTimer = setTimeout(() => socket.destroy(), RELAY_HANDSHAKE_TIMEOUT_MS);
+      handshakeTimer.unref();
+      socket.once('secure', () => clearTimeout(handshakeTimer));
+      socket.on('error', () => {
+        if (!socket.destroyed) socket.destroy();
+      });
+      socket.once('close', () => {
+        clearTimeout(handshakeTimer);
+        activeSockets.delete(tracked);
+        if (!stream.destroyed) stream.destroy();
+      });
+      server.emit('secureConnection', socket);
+    },
   };
 }
 
@@ -1742,78 +1832,23 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
  * negotiated PQ group and optional pinned leaf certificate fingerprint BEFORE any
  * application bytes are transmitted.
  */
-export function openVerifiedPqTlsSocket(opts: PqTlsSocketOptions): Promise<VerifiedPqTlsConnection> {
-  return new Promise<VerifiedPqTlsConnection>((resolve, reject) => {
-    const timeoutMs = opts.timeoutMs ?? DEFAULT_CLIENT_TIMEOUT_MS;
-    const tlsOptions = createPqTlsClientOptions({
-      host: opts.host,
-      port: opts.port,
-      expectedFingerprint256: opts.expectedFingerprint256,
-      servername: opts.servername,
-    });
-
-    const socket = tls.connect(tlsOptions);
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-
-    const cleanup = (): void => {
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      socket.off('secureConnect', onSecureConnect);
-      socket.off('error', onError);
-      socket.off('close', onClose);
-    };
-
-    const fail = (err: Error): void => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      socket.once('error', () => {
-        // Swallow secondary socket errors during destroy().
-      });
-      if (!socket.destroyed) {
-        socket.destroy();
-      }
-      reject(err);
-    };
-
-    const onError = (err: Error): void => {
-      fail(err);
-    };
-
-    const onClose = (): void => {
-      fail(new Error('TLS socket closed before handshake completed'));
-    };
-
-    const onSecureConnect = (): void => {
-      const check = verifyPqSocket(socket, opts.expectedFingerprint256);
-      if (!check.ok) {
-        fail(new Error(`PQ TLS verification failed: ${check.reason}`));
-        return;
-      }
-      settled = true;
-      cleanup();
-      resolve({
-        socket,
-        protocol: check.protocol,
-        pqGroup: check.pqGroup,
-        fingerprint256: check.fingerprint256,
-      });
-    };
-
-    if (timeoutMs > 0) {
-      timer = setTimeout(() => {
-        fail(new Error(`PQ TLS connection timed out after ${String(timeoutMs)} ms`));
-      }, timeoutMs);
-      timer.unref();
-    }
-
-    socket.once('secureConnect', onSecureConnect);
-    socket.on('error', onError);
-    socket.once('close', onClose);
+export async function openVerifiedPqTlsSocket(opts: PqTlsSocketOptions): Promise<VerifiedPqTlsConnection> {
+  const dialed = await dialVerifiedPqTls({
+    host: opts.host,
+    port: opts.port,
+    expectedFingerprint256: opts.expectedFingerprint256,
+    servername: opts.servername,
+    timeoutMs: opts.timeoutMs ?? DEFAULT_CLIENT_TIMEOUT_MS,
+    ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+    via: opts.via ?? null,
   });
+  return {
+    socket: dialed.socket,
+    protocol: dialed.protocol,
+    pqGroup: dialed.pqGroup,
+    fingerprint256: dialed.fingerprint256,
+    path: dialed.path,
+  };
 }
 
 /**
@@ -1836,6 +1871,8 @@ export async function requestOverPqTls(opts: PqTlsHttpRequestOptions): Promise<P
     expectedFingerprint256: opts.expectedFingerprint256,
     servername: opts.servername,
     timeoutMs,
+    ...(signal !== undefined ? { signal } : {}),
+    via: opts.via ?? null,
   });
 
   if (verified.socket.destroyed) {
@@ -1853,7 +1890,7 @@ export async function requestOverPqTls(opts: PqTlsHttpRequestOptions): Promise<P
       opts.body === undefined ? null : Buffer.isBuffer(opts.body) ? opts.body : Buffer.from(opts.body, 'utf8');
 
     const headers: OutgoingHttpHeaders = {
-      Host: formatHostHeader(opts.host, opts.port),
+      Host: hostHeaderFor(opts.host, opts.port, 443),
       Connection: 'close',
       ...opts.headers,
     };
@@ -1945,6 +1982,7 @@ export async function requestOverPqTls(opts: PqTlsHttpRequestOptions): Promise<P
           body: Buffer.concat(chunks, total),
           pqGroup: verified.pqGroup,
           fingerprint256: verified.fingerprint256,
+          path: verified.path,
         });
       });
     });
@@ -2038,6 +2076,7 @@ export async function fetchRemoteHostInfo(
     expectedFingerprint256: opts.expectedFingerprint256,
     timeoutMs: opts.timeoutMs,
     maxResponseBytes: MAX_CLIENT_INFO_BYTES,
+    via: opts.via ?? null,
   });
 
   if (response.statusCode !== 200) {
@@ -2081,6 +2120,7 @@ export async function pairWithRemoteHost(opts: PairWithRemoteHostOptions): Promi
     port: opts.port,
     expectedFingerprint256: rawExpectedFingerprint.length > 0 ? rawExpectedFingerprint : undefined,
     timeoutMs: opts.timeoutMs,
+    via: opts.via ?? null,
   });
 
   if (opts.expectedHostId !== undefined && info.hostId !== opts.expectedHostId) {
@@ -2125,6 +2165,7 @@ export async function pairWithRemoteHost(opts: PairWithRemoteHostOptions): Promi
     expectedFingerprint256: info.certFingerprint256,
     timeoutMs: pairRequestTimeoutMs,
     maxResponseBytes: MAX_CLIENT_INFO_BYTES,
+    via: opts.via ?? null,
   });
 
   if (response.statusCode !== 200) {
@@ -2189,6 +2230,9 @@ export async function pairWithRemoteHost(opts: PairWithRemoteHostOptions): Promi
     certBindingSignature: parsed.certBindingSignature,
     shortCode: info.shortCode,
     pqGroup: info.verifiedPqGroup,
+    ...(parsed.relay !== undefined ? { relay: parseRelayField(parsed.relay) } : {}),
+    deviceKind: parseDeviceKindField(parsed.deviceKind),
+    path: response.path,
   };
 }
 
@@ -2198,7 +2242,12 @@ export async function pairWithRemoteHost(opts: PairWithRemoteHostOptions): Promi
  */
 export async function requestRemotePairing(opts: RequestRemotePairingOptions): Promise<RemotePairRequestAccepted> {
   const startedAt = Date.now();
-  const info = await fetchRemoteHostInfo({ host: opts.host, port: opts.port, timeoutMs: opts.timeoutMs });
+  const info = await fetchRemoteHostInfo({
+    host: opts.host,
+    port: opts.port,
+    timeoutMs: opts.timeoutMs,
+    via: opts.via ?? null,
+  });
   if (opts.expectedHostId !== undefined && info.hostId !== opts.expectedHostId) {
     throw new Error('Remote host ID does not match expected host ID');
   }
@@ -2226,6 +2275,7 @@ export async function requestRemotePairing(opts: RequestRemotePairingOptions): P
     expectedFingerprint256: info.certFingerprint256,
     timeoutMs: remainingMs,
     maxResponseBytes: MAX_CLIENT_INFO_BYTES,
+    via: opts.via ?? null,
   });
   if (response.statusCode !== 202) {
     const message = parseErrorMessageFromBody(
@@ -2271,6 +2321,7 @@ export async function pollRemotePairRequest(
     timeoutMs: opts.timeoutMs,
     maxResponseBytes: MAX_CLIENT_INFO_BYTES,
     ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+    via: opts.via ?? null,
   });
   if (response.statusCode !== 200) {
     const message = parseErrorMessageFromBody(
@@ -2311,6 +2362,7 @@ export async function cancelRemotePairRequest(opts: RemotePairRequestTarget): Pr
     timeoutMs: opts.timeoutMs,
     maxResponseBytes: MAX_CLIENT_INFO_BYTES,
     ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+    via: opts.via ?? null,
   });
   if (response.statusCode !== 200 && response.statusCode !== 404) {
     const message = parseErrorMessageFromBody(
@@ -2322,7 +2374,7 @@ export async function cancelRemotePairRequest(opts: RemotePairRequestTarget): Pr
 }
 
 /** One authenticated `GET /remote/ping`: the host reads this Mac's current labels, and answers with its own id and Name. */
-export async function pingRemoteHost(opts: PingRemoteHostOptions): Promise<RemotePingResponse> {
+export async function pingRemoteHost(opts: PingRemoteHostOptions): Promise<RemotePingResult> {
   const response = await requestOverPqTls({
     host: opts.host,
     port: opts.port,
@@ -2332,6 +2384,7 @@ export async function pingRemoteHost(opts: PingRemoteHostOptions): Promise<Remot
     expectedFingerprint256: opts.certFingerprint256,
     timeoutMs: opts.timeoutMs,
     maxResponseBytes: MAX_CLIENT_INFO_BYTES,
+    via: opts.via ?? null,
   });
   if (response.statusCode !== 200) {
     throw new RemoteGatewayHttpError(
@@ -2359,6 +2412,11 @@ export async function pingRemoteHost(opts: PingRemoteHostOptions): Promise<Remot
   ) {
     throw new Error('Remote host /remote/ping response is missing required fields');
   }
+  const relay = parsed.relay === undefined || parsed.relay === null ? parsed.relay : parseRelayField(parsed.relay);
+  if (relay === null && parsed.relay !== null) {
+    throw new Error('Remote host /remote/ping response has a relay this Mac cannot use');
+  }
+  const deviceKind = parseDeviceKindField(parsed.deviceKind);
   return {
     ok: true,
     hostId: parsed.hostId,
@@ -2366,5 +2424,8 @@ export async function pingRemoteHost(opts: PingRemoteHostOptions): Promise<Remot
     scope: parsed.scope,
     pqGroup: parsed.pqGroup,
     engineRunning: parsed.engineRunning,
+    ...(relay !== undefined ? { relay } : {}),
+    ...(deviceKind !== null ? { deviceKind } : {}),
+    path: response.path,
   };
 }

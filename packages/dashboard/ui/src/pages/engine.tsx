@@ -12,7 +12,7 @@ import { useHost } from '../lib/host';
 import { useDataVersion, useRuntimeLive } from '../lib/live';
 import { useLiveHistory } from '../lib/live-history';
 import { ENGINE_RANGE_OPTIONS, engineRange, isEngineRangeKey, type EngineRangeKey } from '../lib/range';
-import { useRemoteSnapshot, type ActiveRemoteConnection } from '../lib/remote';
+import { activeHostName, useRemoteSnapshot, type ActiveRemoteConnection } from '../lib/remote';
 import type { ModelsResponse, RuntimeSeries } from '../lib/types';
 import { LIVE_REFETCH_FAST_MS, useJson } from '../lib/use-api';
 import { Page, PageHeader } from '../shell/page';
@@ -168,7 +168,7 @@ function EngineContent({
         ) : (
           <EmptyState
             title={`Inference is not running on ${remoteHostLabel}`}
-            description="Start the engine on the host Mac to see live metrics here."
+            description={`Start the engine on ${remoteHostLabel} to see live metrics here.`}
           />
         )
       ) : (
@@ -217,8 +217,7 @@ function EngineContent({
 export default function Engine(): ReactElement {
   const remote = useRemoteSnapshot();
   const remoteEngine = remote?.active.mode === 'remote-engine' ? remote.active : null;
-  const remoteHostLabel =
-    remoteEngine === null ? null : (remoteEngine.hostName ?? remoteEngine.hostAddress ?? 'Remote Mac');
+  const remoteHostLabel = remoteEngine === null || remote === null ? null : activeHostName(remote);
   const remoteHostKind =
     remoteEngine === null
       ? null

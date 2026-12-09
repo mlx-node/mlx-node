@@ -10,7 +10,10 @@ import { getTransportUp, subscribeConnection } from '../lib/connection';
 import { errMessage } from '../lib/errors';
 import {
   type ActiveConnectionMode,
+  activeHostName,
   connectRemoteHost,
+  deviceKindLabel,
+  deviceKindNoun,
   formatHostPort,
   pairedPeerHostIds,
   PQ_TLS_GROUP,
@@ -45,8 +48,9 @@ function pillSummary(remote: RemoteState): {
   isRemote: boolean;
 } {
   const { active, host } = remote;
+  const self = deviceKindNoun(remote.deviceKind);
   if (active.mode === 'remote-control') {
-    const name = active.hostName ?? active.hostAddress ?? 'Remote Mac';
+    const name = activeHostName(remote);
     return {
       label: `${name} · Remote`,
       tone: statusDotTone(active.status),
@@ -56,7 +60,7 @@ function pillSummary(remote: RemoteState): {
     };
   }
   if (active.mode === 'remote-engine') {
-    const name = active.hostName ?? active.hostAddress ?? 'Remote Mac';
+    const name = activeHostName(remote);
     return {
       label: `${name} · Engine`,
       tone: statusDotTone(active.status),
@@ -67,18 +71,18 @@ function pillSummary(remote: RemoteState): {
   }
   if (host.running) {
     return {
-      label: 'This Mac · Sharing',
+      label: `This ${self} · Sharing`,
       tone: 'accent',
       pulse: false,
-      dotLabel: 'Sharing this Mac',
+      dotLabel: `Sharing this ${self}`,
       isRemote: false,
     };
   }
   return {
-    label: 'This Mac',
+    label: `This ${self}`,
     tone: 'neutral',
     pulse: false,
-    dotLabel: 'This Mac',
+    dotLabel: `This ${self}`,
     isRemote: false,
   };
 }
@@ -86,16 +90,14 @@ function pillSummary(remote: RemoteState): {
 function headerLabel(remote: RemoteState): { title: string; subtitle: string } {
   const { active, host } = remote;
   if (active.mode === 'remote-control') {
-    const name = active.hostName ?? active.hostAddress ?? 'Remote Mac';
-    return { title: name, subtitle: `Remote control · ${active.status}` };
+    return { title: activeHostName(remote), subtitle: `Remote control · ${active.status}` };
   }
   if (active.mode === 'remote-engine') {
-    const name = active.hostName ?? active.hostAddress ?? 'Remote Mac';
-    return { title: name, subtitle: `Remote engine · ${active.status}` };
+    return { title: activeHostName(remote), subtitle: `Remote engine · ${active.status}` };
   }
   const port = host.boundPort ?? host.port;
   return {
-    title: host.hostName.length > 0 ? host.hostName : 'This Mac',
+    title: host.hostName.length > 0 ? host.hostName : `This ${deviceKindNoun(remote.deviceKind)}`,
     subtitle: host.running ? `Sharing on :${port}` : 'Local engine',
   };
 }
@@ -188,7 +190,7 @@ function HostSwitcherView({ remote, pathname, search, navigate, onRefresh }: Hos
             >
               <Laptop size={15} strokeWidth={1.75} className={styles.rowIcon} aria-hidden="true" />
               <span className={styles.rowText}>
-                <span className={styles.rowName}>This Mac</span>
+                <span className={styles.rowName}>{`This ${deviceKindNoun(remote.deviceKind)}`}</span>
                 <span className={styles.rowSub}>
                   {remote.host.running ? `Sharing on :${remote.host.boundPort ?? remote.host.port}` : 'Local engine'}
                 </span>
@@ -210,7 +212,9 @@ function HostSwitcherView({ remote, pathname, search, navigate, onRefresh }: Hos
                   const address =
                     host.kind === 'mlx-serve'
                       ? (host.baseUrl ?? formatHostPort(host.host, host.port))
-                      : formatHostPort(host.host, host.port);
+                      : host.deviceKind !== undefined
+                        ? `${deviceKindLabel(host.deviceKind)} · ${formatHostPort(host.host, host.port)}`
+                        : formatHostPort(host.host, host.port);
                   const nearby = host.kind === 'portato' && discoveredIds.has(host.hostId);
                   return (
                     <li key={host.hostId} className={styles.hostRow} data-active={isActiveHost ? '' : undefined}>
@@ -258,14 +262,15 @@ function HostSwitcherView({ remote, pathname, search, navigate, onRefresh }: Hos
 
           {unpairedPeers.length > 0 ? (
             <div className={styles.section}>
-              <p className={styles.sectionLabel}>Nearby Macs</p>
+              <p className={styles.sectionLabel}>Nearby devices</p>
               <ul className={styles.list}>
                 {unpairedPeers.map((peer) => {
                   const addr =
                     peer.addresses[0] !== undefined ? formatHostPort(peer.addresses[0], peer.port) : `:${peer.port}`;
-                  const base =
-                    peer.hardware !== undefined && peer.hardware.length > 0 ? `${peer.hardware} · ${addr}` : addr;
-                  const line = clientIds.has(peer.hostId) ? `${base} · Uses this Mac` : base;
+                  const base = `${deviceKindLabel(peer.deviceKind)} · ${addr}`;
+                  const line = clientIds.has(peer.hostId)
+                    ? `${base} · Uses this ${deviceKindNoun(remote.deviceKind)}`
+                    : base;
                   return (
                     <li key={peer.hostId} className={styles.hostRow}>
                       <Radio size={15} strokeWidth={1.75} className={styles.rowIcon} aria-hidden="true" />

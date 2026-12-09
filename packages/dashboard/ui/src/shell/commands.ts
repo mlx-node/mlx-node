@@ -86,6 +86,8 @@ export function usePageCommands(): readonly AppCommand[] {
 
 export interface GlobalCommandDeps {
   navigate: (to: string) => void;
+  /** This device mid-sentence, for the Remote settings line. */
+  device: string;
   /** Where Go to Chat leads; absent: the Chat start. */
   chatPath?: () => string;
   refresh(): void | Promise<void>;
@@ -158,7 +160,7 @@ export function globalCommands(deps: GlobalCommandDeps): AppCommand[] {
   goTo.push({
     id: 'go:remote-settings',
     label: SETTINGS.goToRemote.label,
-    description: SETTINGS.goToRemote.description,
+    description: SETTINGS.goToRemote.description(deps.device),
     group: 'Go to',
     keywords: [...SETTINGS.goToRemote.keywords],
     icon: glyph(Radio),
