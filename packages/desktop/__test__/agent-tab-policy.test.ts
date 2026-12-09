@@ -38,6 +38,7 @@ import {
   type OpControl,
   PAGE_CAPS,
   PAGE_MOVED_REASON,
+  SENT_CRASH_REASON,
   SENT_TIMEOUT_REASON,
 } from '../src/main/agent-tabs/driver.js';
 import { KEY_TABLE, keyEvents, pageKeyOf, realKeyAllowed } from '../src/main/agent-tabs/keys.js';
@@ -4057,6 +4058,79 @@ describe("S2-1: the driver's own timeout says the step may have gone through onc
     const late = await driver.run(open, fakeControl({ deadline: Date.now() - 1, acted }));
     expect(late).toMatchObject({ ok: false, code: 'timeout', reason: null });
     expect(acted).not.toHaveBeenCalled();
+  });
+});
+
+describe('R10 Q-1: a crash once the input went answers that the step was sent', () => {
+  const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com', tab: 1 };
+  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+  const isWalk = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.walk(');
+  const SENT_CRASH = { ok: false, code: 'timeout', reason: SENT_CRASH_REASON, page: null, walk: null };
+
+  /** Runs `op` with the first command `match` takes held; the renderer crashes once that command went. */
+  async function crashWhile(
+    op: AgentTabOp,
+    match: (method: string, params: Record<string, unknown>) => boolean,
+    control: OpControl = fakeControl({ next: 9 }),
+  ) {
+    vi.useFakeTimers();
+    const { cdp, hold, sent } = heldCdp();
+    hold(match);
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(op, control);
+    for (let i = 0; i < 100 && !sent.some((s) => match(s.method, s.params)); i += 1) {
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    expect(sent.some((s) => match(s.method, s.params))).toBe(true);
+    driver.crashed();
+    return { driver, pending };
+  }
+
+  it('R10 Q-1: a crash while the key down waits for its ack answers the sent outcome, not that the page crashed', async () => {
+    const keyDone = vi.fn();
+    const { pending } = await crashWhile(
+      press,
+      (method, params) => method === 'Input.dispatchKeyEvent' && params.type === 'keyDown',
+      fakeControl({ focus: async () => 'f-1', keyDone }),
+    );
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await pending).toEqual(SENT_CRASH);
+    expect(keyDone).toHaveBeenCalledWith('f-1');
+  });
+
+  it('R10 Q-1: a crash while the release waits for its ack answers the sent outcome and says the page crashed', async () => {
+    const { pending } = await crashWhile(
+      click,
+      (method, params) => method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased',
+    );
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await pending).toMatchObject({ ok: false, code: 'timeout', reason: SENT_CRASH_REASON });
+  });
+
+  it('R10 Q-1: a crash after the click while its list is read answers the sent outcome, not that the page crashed', async () => {
+    const { pending } = await crashWhile(click, isWalk);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await pending).toEqual(SENT_CRASH);
+  });
+
+  it('R10 Q-1: the deadline of a sent step the page crashed under says the page crashed', async () => {
+    const control = fakeControl({ next: 9 });
+    const { driver } = await crashWhile(
+      click,
+      (method, params) => method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased',
+      control,
+    );
+    expect(driver.overdue(control)).toEqual(SENT_CRASH);
+  });
+
+  it('R10 Q-1: a crash before the input still answers that the page crashed, and the host reads both reasons', async () => {
+    const { pending } = await crashWhile(click, isInfo);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await pending).toMatchObject({ ok: false, code: 'load-failed', reason: 'the page crashed' });
+    expect(readAgentTabReply(SENT_CRASH)).toEqual(SENT_CRASH);
+    expect(isBrowserReason('timeout', SENT_CRASH_REASON)).toBe(true);
+    expect(formatErrorText('timeout', SENT_CRASH_REASON).split('\n')[2]).toBe(`reason: ${SENT_CRASH_REASON}`);
   });
 });
 

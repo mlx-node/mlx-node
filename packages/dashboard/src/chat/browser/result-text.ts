@@ -88,7 +88,10 @@ export const BROWSER_ERROR_REASONS: Readonly<Partial<Record<BrowserErrorCode, re
   ],
   blocked: ['not https', 'local address', 'not from this chat', 'not a web address'],
   'load-failed': ['the page crashed'],
-  timeout: ['the step was sent, so it may have gone through'],
+  timeout: [
+    'the step was sent, so it may have gone through',
+    'the page crashed after the step was sent, so it may have gone through',
+  ],
   'page-changed': [TAB_REPLACED_REASON],
   hidden: ['the tab is covered'],
   stopped: [TAB_CLOSED_REASON],
