@@ -193,6 +193,11 @@ describe('browser result text: errors', () => {
     }
   });
 
+  it('R8 page-changed wording: the sentence does not say another site, since a reload of the same site also answers it', () => {
+    expect(BROWSER_ERROR_SENTENCES['page-changed']).not.toContain('another site');
+    expect(BROWSER_ERROR_SENTENCES['page-changed']).toContain('so nothing was done');
+  });
+
   it('T-1: a step sent before Take over or Stop shows the page it started on and never a list', () => {
     expect([...SENT_CODES].sort()).toEqual(['sent-stopped', 'sent-taken-over']);
     for (const code of SENT_CODES) {

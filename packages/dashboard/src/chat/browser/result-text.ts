@@ -60,7 +60,7 @@ export const BROWSER_ERROR_SENTENCES: Readonly<Record<BrowserErrorCode, string>>
   'no-window':
     'The Portato window is closed, so the browser is not available. Tell the user. Do not call the browser tools again in this answer.',
   'page-changed':
-    'The page moved to another site before this step, so nothing was done. Read the new list below, then try the step again.',
+    'The page changed before this step, so nothing was done. Read the new list below, then try the step again.',
   'browser-error':
     'The browser failed. Tell the user that the browser step failed. Do not call the browser tools again in this answer.',
   'sent-taken-over':

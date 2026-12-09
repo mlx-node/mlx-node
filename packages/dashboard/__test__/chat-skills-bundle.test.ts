@@ -121,6 +121,13 @@ describe('skills bundle', () => {
     for (const code of SENT_CODES) expect([code, codes.includes(code)]).toEqual([code, true]);
   });
 
+  it('browser-tools: R8 page-changed wording: the row does not say another site, since a reload also answers it', () => {
+    const text = readFileSync(join(SKILLS, 'own/portato/skills/browser-tools/SKILL.md'), 'utf8');
+    const row = text.split('\n').find((line) => line.startsWith('| page-changed | '));
+    expect(row).toBeDefined();
+    expect(row).not.toContain('another site');
+  });
+
   it('the Chat prompt ends with the web-tools skill body, byte for byte', () => {
     const help = readChatHelp(SKILLS);
     const web = readChatSkill(SKILLS);

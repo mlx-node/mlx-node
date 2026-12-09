@@ -105,7 +105,7 @@ A result that starts with BROWSER_ERROR has one sentence after the code. Do what
 | not-clickable | Read the reason line. If something covers the item (often a cookie banner), close it first. |
 | not-editable | Use browser_type only on textbox, searchbox, combobox or password items. |
 | blocked | Do not open that address. Use one the user gave or one from a page. |
-| page-changed | The page moved to another site. Read the new list, then try again. |
+| page-changed | The page changed. Read the new list, then try again. |
 | stopped, taken-over | Stop now. Tell the user where you stopped. |
 | sent-taken-over | The user took over after your step went out, so it may have gone through. Call browser_snapshot before you try it again. |
 | sent-stopped | The user stopped you after your step went out, so it may have gone through. Stop now. Tell the user where you stopped. |
