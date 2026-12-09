@@ -633,6 +633,7 @@ function heldCdp(
     }
     if (expression === '__mlx.keyStill()') return { result: { value: answers.keyStill ?? 'focused' } };
     if (expression.startsWith('__mlx.keyHosts(')) return { result: { objectId: 'hosts-1' } };
+    if (expression === '__mlx.releasedAway()') return { result: { value: false } };
     if (expression.startsWith('__mlx.pageKey(')) return { result: { value: answers.pageKey ?? { done: 'keys' } } };
     if (expression.startsWith('__mlx.quiet(') && answers.quietError !== undefined) {
       return { exceptionDetails: { text: answers.quietError } };
@@ -1607,7 +1608,38 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
       const taker = (to === 'other' ? other : host) as unknown as { setPointerCapture(id: number): void };
       tap('Input.dispatchMouseEvent', 2, () => taker.setPointerCapture(1));
     };
-    return { driver, sent, hold, pressed, index, cover, scrollTo, tap, rename, captureOnPress };
+    /**
+     * Chromium hands the capture to `to` as the release comes, before its pointerup: `gotpointercapture` there, which
+     * listeners outside a closed shadow root see at its host. `to`: an element in a closed shadow root of another
+     * element, taken at the press; another element, taken after the last check before the release; or the target.
+     */
+    const captureAtRelease = (to: 'closed' | 'late' | 'self'): void => {
+      const outside = win.document.createElement('div');
+      win.document.body.appendChild(outside);
+      let taker = to === 'self' ? host : (outside as unknown as Element);
+      if (to === 'closed') {
+        const root = (
+          outside as unknown as {
+            attachShadow(init: { mode: string }): { innerHTML: string; firstElementChild: Element };
+          }
+        ).attachShadow({ mode: 'closed' });
+        root.innerHTML = '<button>Delete</button>';
+        taker = root.firstElementChild;
+      }
+      const grab = (): void => (taker as unknown as { setPointerCapture(id: number): void }).setPointerCapture(1);
+      if (to !== 'late') tap('Input.dispatchMouseEvent', 2, grab);
+      tap('Input.dispatchMouseEvent', 3, () => {
+        if (to === 'late') grab();
+        taker.dispatchEvent(
+          new win.PointerEvent('gotpointercapture', {
+            bubbles: true,
+            composed: true,
+            pointerId: 1,
+          }) as unknown as Event,
+        );
+      });
+    };
+    return { driver, sent, hold, pressed, index, cover, scrollTo, tap, rename, captureOnPress, captureAtRelease };
   }
 
   /**
@@ -1854,6 +1886,25 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     expect(await clickPay(page)).toMatchObject({ ok: true });
     const moveAt = page.index('Input.dispatchMouseEvent', 'mouseMoved');
     expect(page.sent[moveAt]!.params).toEqual({ type: 'mouseMoved', x: 60, y: 20, button: 'none', buttons: 0 });
+  });
+
+  it('R18 M2: pointer capture: an element in a closed shadow root that took the capture got the release, so the click answers sent, not clicked', async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    page.captureAtRelease('closed');
+    expect(await clickPay(page)).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
+    expect(page.index('Input.dispatchMouseEvent', 'mouseReleased')).not.toBe(-1);
+  });
+
+  it('R18 M2: pointer capture: another element that took the capture after the last check before the release got it, so the click answers sent, not clicked', async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    page.captureAtRelease('late');
+    expect(await clickPay(page)).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
+  });
+
+  it('R18 M2: pointer capture the target took, handed to it at the release, keeps the click done', async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    page.captureAtRelease('self');
+    expect(await clickPay(page)).toMatchObject({ ok: true, page: { target: { ref: 1, name: 'Pay' } } });
   });
 
   it('R18 P-1: pointer capture the target takes for itself keeps the release on it, so the click goes', async () => {

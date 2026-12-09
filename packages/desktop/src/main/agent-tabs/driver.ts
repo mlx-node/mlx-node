@@ -1287,6 +1287,20 @@ export function createDriver(deps: DriverDeps): Driver {
     }
   }
 
+  /**
+   * After a release: no element but the target took the pointer capture as it came, which a capture in a closed shadow
+   * root, or one taken after the last check, would; false when that cannot be told.
+   */
+  async function captureKept(): Promise<boolean> {
+    const current = world;
+    if (current === null) return false;
+    try {
+      return (await evaluateIn(current.context, '__mlx.releasedAway()')) === false;
+    } catch {
+      return false;
+    }
+  }
+
   /** The reply for a point that does not hit its target. */
   function missed(point: Exclude<PointResult, { ok: true }>, from: Before, control: OpControl) {
     if (point.error === 'gone') return failWithList('stale-ref', null, from, control);
@@ -1402,6 +1416,8 @@ export function createDriver(deps: DriverDeps): Driver {
           if (!(error instanceof CdpTimeout)) throw error;
         }
       }
+      // Also ends the page agent's watch of a release that did not go.
+      if (!(await captureKept())) released = false;
       if (!acked || !released) {
         hideHighlight();
         return fail('timeout', null, from);

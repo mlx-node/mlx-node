@@ -664,6 +664,28 @@ describe('R18 P-1: the pointer capture a press handler takes', () => {
     p.q('button').remove();
     expect(p.agent.capturedAway(1)).toBe(true);
   });
+
+  it('R18 M2: at the release, a capture handed to an element but the target or a part of it sent the release there', () => {
+    const got = (['#inner', '#pay', '#other', '#host'] as const).map((selector) => {
+      const p = page(
+        '<button id="pay"><span id="inner">Pay</span></button><div id="other"></div><div id="host"></div>',
+      );
+      p.q('#host').attachShadow({ mode: 'closed' }).innerHTML = '<button>Delete</button>';
+      p.agent.walk(1);
+      expect(p.agent.capturedAway(1)).toBe(false);
+      const event = new p.win.PointerEvent('gotpointercapture', { bubbles: true, composed: true, pointerId: 1 });
+      p.q(selector).dispatchEvent(event as unknown as Event);
+      const away = p.agent.releasedAway();
+      // The read ends the watch: a second read has none, and cannot tell.
+      return [selector, away, p.agent.releasedAway()];
+    });
+    expect(got).toEqual([
+      ['#inner', false, true],
+      ['#pay', false, true],
+      ['#other', true, true],
+      ['#host', true, true],
+    ]);
+  });
 });
 
 describe('page agent type', () => {

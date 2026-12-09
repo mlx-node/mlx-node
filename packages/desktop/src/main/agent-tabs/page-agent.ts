@@ -115,9 +115,16 @@ export interface PageAgent {
   /**
    * Whether the mouse's release would go elsewhere than the target: an element this world reads, other than the target
    * or a plain part of it, holds the mouse's pointer capture, which a press handler can give to any element and which
-   * Chromium sends the release and the click to wherever the pointer is; true also when that cannot be told.
+   * Chromium sends the release and the click to wherever the pointer is; true also when that cannot be told. When
+   * false, it watches the capture Chromium hands over as the release comes, for {@link releasedAway}.
    */
   capturedAway(ref: number): boolean;
+  /**
+   * After the release: whether Chromium handed the capture to an element other than the target or a plain part of it
+   * (one in a closed shadow root, or one taken since {@link capturedAway}), so the release went there; true when no
+   * watch was on. Ends the watch.
+   */
+  releasedAway(): boolean;
   /** `next`: as for {@link point}, since a refusal can name what covers the field with a new ref. */
   type(ref: number, text: string, next?: number): TypeResult;
   /**
@@ -1207,7 +1214,19 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return pointAt(el, target, x, y, node.nodeType === 1 ? (node as Element) : up(node));
   }
 
+  /** The capture handed over at the release of the click under way, as {@link capturedAway} started to watch it. */
+  let releaseWatch: { view: Window; listener: (event: Event) => void; away: boolean } | null = null;
+
+  function releasedAway(): boolean {
+    const watch = releaseWatch;
+    releaseWatch = null;
+    if (watch === null) return true;
+    watch.view.removeEventListener('gotpointercapture', watch.listener, true);
+    return watch.away;
+  }
+
   function capturedAway(ref: number): boolean {
+    releasedAway();
     const el = find(ref);
     if (el === null) return true;
     const scopes: Array<Document | ShadowRoot> = [document];
@@ -1218,8 +1237,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       if (count > CAPTURE_SCAN_MAX) return true;
       for (let j = 0; j < all.length; j += 1) {
         const node = all[j]!;
-        // One element at most holds it.
-        if (node.hasPointerCapture(MOUSE_POINTER)) return claimOf(el, node) !== true;
+        if (node.hasPointerCapture(MOUSE_POINTER) && claimOf(el, node) !== true) return true;
         if (node.shadowRoot !== null) scopes.push(node.shadowRoot);
         if (!OPAQUE_TAGS.has(node.localName)) continue;
         try {
@@ -1230,6 +1248,20 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
         }
       }
     }
+    // Chromium fires `gotpointercapture` right before the release's pointerup, at the element it hands the capture to:
+    // seen at its host when that sits in a closed shadow root.
+    const view = el.ownerDocument.defaultView;
+    if (view === null) return true;
+    const watch = {
+      view,
+      away: false,
+      listener: (event: Event): void => {
+        const at = event.target as Element | null;
+        if (at === null || at.nodeType !== 1 || claimOf(el, at) !== true) watch.away = true;
+      },
+    };
+    view.addEventListener('gotpointercapture', watch.listener, true);
+    releaseWatch = watch;
     return false;
   }
 
@@ -2001,6 +2033,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     reveal,
     hits,
     capturedAway,
+    releasedAway,
     type,
     pageKey,
     keyHosts,
