@@ -939,6 +939,47 @@ export function createDriver(deps: DriverDeps): Driver {
   }
 
   /**
+   * Whether a Tab as page events may go: Chromium finds no closed shadow root, which the page agent cannot see into, on
+   * any element the page agent names for it ({@link PageAgent.tabHosts}); false when that cannot be told.
+   */
+  async function tabClear(context: number, back: boolean): Promise<boolean> {
+    try {
+      const listId = await evaluateIn(context, `__mlx.tabHosts(${back})`, { byValue: false });
+      if (typeof listId !== 'string') return false;
+      const ids: string[] = [];
+      try {
+        const listed = await send<{ result?: Array<{ name: string; value?: { objectId?: string; value?: unknown } }> }>(
+          'Runtime.getProperties',
+          { objectId: listId, ownProperties: true },
+        );
+        let length = -1;
+        for (const property of listed.result ?? []) {
+          const id = property.value?.objectId;
+          if (property.name === 'length') length = Number(property.value?.value);
+          else if (id !== undefined && property.name === String(ids.length)) ids.push(id);
+        }
+        if (ids.length !== length) return false;
+        const nodes = await Promise.all(
+          ids.map((objectId) =>
+            send<{ node?: { shadowRoots?: Array<{ shadowRootType?: string }> } }>('DOM.describeNode', {
+              objectId,
+              depth: 0,
+            }),
+          ),
+        );
+        return nodes.every(
+          (described) => !(described.node?.shadowRoots ?? []).some((root) => root.shadowRootType === 'closed'),
+        );
+      } finally {
+        for (const objectId of [listId, ...ids])
+          void send('Runtime.releaseObject', { objectId }).catch(() => undefined);
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * Sends the key to the document of `hold`: null once it went, else why it did not; `refused` when the page events
    * could not send it the way the browser's own key would. `typed`: the ref a type wrote into, which the focus must
    * still be on, since the page's input handlers can move it into another form.
@@ -988,6 +1029,9 @@ export function createDriver(deps: DriverDeps): Driver {
     }
     await cdp.ready();
     const current = await ensureWorld();
+    if ((name === 'Tab' || name === 'Shift+Tab') && !(await tabClear(current.context, name === 'Shift+Tab'))) {
+      return 'refused';
+    }
     const why = recheck(hold, control);
     if (why !== null) return why;
     acted(control);
@@ -1000,6 +1044,11 @@ export function createDriver(deps: DriverDeps): Driver {
 
   function target(ref: number, t: Target): { ref: number; role: string; name: string } {
     return { ref, role: t.role, name: t.name };
+  }
+
+  /** The same control by role and whole name: the name shown is cut, and two cut names can match. */
+  function sameTarget(a: Target, b: Target): boolean {
+    return a.role === b.role && a.name === b.name && a.whole === b.whole;
   }
 
   async function open(url: string, control: OpControl): Promise<AgentTabReply> {
@@ -1138,7 +1187,8 @@ export function createDriver(deps: DriverDeps): Driver {
    * the spot tested, under half a pixel from `at`, since the hit test takes whole document pixels. A reason when the
    * node is in a document this world cannot reach (another site's frame), or when the last commands before the press,
    * a second hit test and a second layout read sent together, no longer find the node checked or find the page
-   * scrolled or resized: the hit test takes document pixels, the press viewport pixels.
+   * scrolled or resized: the hit test takes document pixels, the press viewport pixels. The result, with the target's
+   * role and name, is the check sent after those two.
    */
   async function landing(
     ref: number,
@@ -1161,32 +1211,41 @@ export function createDriver(deps: DriverDeps): Driver {
     }).catch(() => null);
     const objectId = resolved?.object?.objectId;
     if (objectId === undefined) return CLICK_ELSEWHERE_REASON;
-    let point: PointResult;
-    try {
-      const x = docX - scrolled.pageX;
-      const y = docY - scrolled.pageY;
+    const check = async (): Promise<PointResult> => {
       const result = await send<EvalResult>('Runtime.callFunctionOn', {
         objectId,
         functionDeclaration: 'function (ref, x, y, next) { return __mlx.hits(ref, x, y, next, this); }',
-        arguments: [{ value: ref }, { value: x }, { value: y }, { value: control.next }],
+        arguments: [
+          { value: ref },
+          { value: docX - scrolled.pageX },
+          { value: docY - scrolled.pageY },
+          { value: control.next },
+        ],
         returnByValue: true,
       });
       const value = result.result?.value as PointResult | undefined;
       if (result.exceptionDetails !== undefined || value === undefined) throw new Error('the hit check failed');
-      point = value;
-      control.next = Math.max(control.next, point.next);
+      control.next = Math.max(control.next, value.next);
+      return value;
+    };
+    try {
+      const point = await check();
+      if (!point.ok) return point;
+      // Chromium routes the press by coordinates: another site's frame that moved over the spot during the check above
+      // would take it. Sent together, so no answer's round trip lies between the reads; the check goes again last, as
+      // the page can give the same node another role or name, so another action, during the first one's round trip.
+      const [again, still, last] = await Promise.all([
+        send<{ backendNodeId: number; frameId?: string }>('DOM.getNodeForLocation', spot),
+        send<LayoutMetrics>('Page.getLayoutMetrics'),
+        check(),
+      ]);
+      if (again.backendNodeId !== found.backendNodeId || again.frameId !== found.frameId) {
+        return CLICK_ELSEWHERE_REASON;
+      }
+      return sameView(metrics, still) ? last : PAGE_MOVED_REASON;
     } finally {
       void send('Runtime.releaseObject', { objectId }).catch(() => undefined);
     }
-    if (!point.ok) return point;
-    // Chromium routes the press by coordinates: another site's frame that moved over the spot during the check above
-    // would take it. Sent together, so no answer's round trip lies between the two reads.
-    const [again, still] = await Promise.all([
-      send<{ backendNodeId: number; frameId?: string }>('DOM.getNodeForLocation', spot),
-      send<LayoutMetrics>('Page.getLayoutMetrics'),
-    ]);
-    if (again.backendNodeId !== found.backendNodeId || again.frameId !== found.frameId) return CLICK_ELSEWHERE_REASON;
-    return sameView(metrics, still) ? point : PAGE_MOVED_REASON;
   }
 
   /**
@@ -1205,9 +1264,7 @@ export function createDriver(deps: DriverDeps): Driver {
     try {
       const point = await landing(ref, at, control, frame);
       if (typeof point === 'string' || !point.ok || frame.id !== frameId) return null;
-      return point.target.role === pressed.role && point.target.name === pressed.name
-        ? { x: point.x, y: point.y }
-        : null;
+      return sameTarget(point.target, pressed) ? { x: point.x, y: point.y } : null;
     } catch {
       return null;
     }
@@ -1286,9 +1343,7 @@ export function createDriver(deps: DriverDeps): Driver {
       if (frame.moved) return refuse('page-changed');
       // The page may give the control another action under the same node since it was measured: the bar and the reply
       // name the measured one.
-      if (last.target.role !== aimed.target.role || last.target.name !== aimed.target.name) {
-        return refuse('page-changed');
-      }
+      if (!sameTarget(last.target, aimed.target)) return refuse('page-changed');
       return { x: last.x, y: last.y };
     };
     watched.add(frame);

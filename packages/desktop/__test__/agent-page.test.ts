@@ -54,6 +54,17 @@ function page(html: string, caps: Partial<PageCaps> = {}) {
   return { win, doc, agent, state, q };
 }
 
+/** A target as the page agent names it; `whole` prints its role and uncut name. */
+function shown(role: string, name: string) {
+  return { role, name, whole: expect.any(String) };
+}
+
+/** A Tab as MAIN sends it: once Chromium found no closed shadow root on the elements the page agent named for it. */
+function tabKey(agent: PageAgent, name: 'Tab' | 'Shift+Tab', typed?: number) {
+  agent.tabHosts(name === 'Shift+Tab');
+  return agent.pageKey(pageKeyOf(name), typed);
+}
+
 type Control = Extract<WalkItem, { t: 'c' }>;
 
 function controls(walk: Walk): Control[] {
@@ -417,11 +428,25 @@ describe('page agent read', () => {
 });
 
 describe('page agent point', () => {
+  it('R17 M2: two names cut alike past 200 characters keep different prints, and one name keeps its print', () => {
+    const long = 'a'.repeat(300);
+    const { agent } = page(`<button>${long} one</button><button>${long} two</button><button>${long} one</button>`);
+    agent.walk(1);
+    const [one, two, again] = [1, 2, 3].map((ref) => {
+      const point = agent.point(ref, 4);
+      if (!('target' in point)) throw new Error('no target');
+      return point.target;
+    });
+    expect([one!.name, two!.name]).toEqual(['a'.repeat(200), 'a'.repeat(200)]);
+    expect(one!.whole).not.toBe(two!.whole);
+    expect(again!.whole).toBe(one!.whole);
+  });
+
   it('answers the middle of the target when the point hits it, its child or its label', () => {
     const { agent, q, state } = page('<button><span>Go</span></button><label for="f">Name</label><input id="f">');
     agent.walk(1);
     state.hit = q('span');
-    expect(agent.point(1, 3)).toEqual({ ok: true, x: 60, y: 20, target: { role: 'button', name: 'Go' }, next: 3 });
+    expect(agent.point(1, 3)).toEqual({ ok: true, x: 60, y: 20, target: shown('button', 'Go'), next: 3 });
     state.hit = q('label');
     expect(agent.point(2, 3)).toMatchObject({ ok: true, target: { role: 'textbox', name: 'Name' } });
   });
@@ -464,7 +489,7 @@ describe('page agent point', () => {
       ok: true,
       x: 60,
       y: 20,
-      target: { role: 'button', name: 'Go' },
+      target: shown('button', 'Go'),
       next: walked.next,
     });
     expect(state.revealed).toEqual([]);
@@ -510,7 +535,7 @@ describe('page agent point', () => {
     expect(agent.point(1, 2)).toEqual({
       ok: false,
       error: 'offscreen',
-      target: { role: 'button', name: 'Far' },
+      target: shown('button', 'Far'),
       next: 2,
     });
     expect(state.revealed).toEqual([]);
@@ -619,7 +644,7 @@ describe('page agent type', () => {
     expect(agent.type(1, 'me@example.com')).toEqual({
       ok: true,
       picked: null,
-      target: { role: 'textbox', name: 'Email' },
+      target: shown('textbox', 'Email'),
     });
     expect(input.value).toBe('me@example.com');
     expect(tracked).toBeNull();
@@ -640,14 +665,14 @@ describe('page agent type', () => {
     expect(agent.type(1, 'France')).toEqual({
       ok: false,
       error: 'no-option',
-      target: { role: 'combobox', name: 'Country' },
+      target: shown('combobox', 'Country'),
     });
   });
 
   it('refuses what is not editable, a disabled field, and a gone ref', () => {
     const { agent, q } = page('<button>Go</button><input aria-label="Off" disabled><input aria-label="Read" readonly>');
     agent.walk(1);
-    expect(agent.type(1, 'x')).toEqual({ ok: false, error: 'not-editable', target: { role: 'button', name: 'Go' } });
+    expect(agent.type(1, 'x')).toEqual({ ok: false, error: 'not-editable', target: shown('button', 'Go') });
     expect(agent.type(2, 'x')).toMatchObject({ ok: false, error: 'disabled' });
     expect(agent.type(3, 'x')).toMatchObject({ ok: false, error: 'disabled' });
     q('button').remove();
@@ -743,12 +768,59 @@ describe('page agent type', () => {
     expect(agent.type(1, 'Korea')).toEqual({
       ok: false,
       error: 'disabled',
-      target: { role: 'combobox', name: 'Country' },
+      target: shown('combobox', 'Country'),
     });
     expect(agent.type(1, 'Fiji')).toMatchObject({ ok: false, error: 'disabled' });
     expect(select.value).toBe('Japan');
     expect(seen).toEqual([]);
     expect(agent.type(1, 'Korea, N')).toMatchObject({ ok: true, picked: 'Korea, North' });
+  });
+
+  describe('R17 P-2: a pick matches whole option labels, never ones cut for display', () => {
+    const long = 'a'.repeat(200);
+    function pick() {
+      const p = page(
+        `<select aria-label="Plan"><option value="none">None</option><option value="one">${long} one</option><option value="two">${long} two</option><option value="x">Other</option><option value="y">Other</option></select>`,
+      );
+      p.agent.walk(1);
+      const select = p.q<HTMLSelectElement>('select');
+      const seen: string[] = [];
+      select.addEventListener('input', () => seen.push('input'));
+      select.addEventListener('change', () => seen.push('change'));
+      return { ...p, select, seen };
+    }
+
+    it('R17 P-2: cut labels: of two labels that differ only past character 200, the one asked for is selected', () => {
+      const { agent, select, seen } = pick();
+      expect(agent.type(1, `${long} TWO`)).toMatchObject({ ok: true, picked: long });
+      expect(select.value).toBe('two');
+      expect(seen).toEqual(['input', 'change']);
+    });
+
+    it('R17 P-2: ambiguous: a text that starts more than one option is refused, with nothing selected and no event', () => {
+      const { agent, select, seen } = pick();
+      expect(agent.type(1, long)).toEqual({
+        ok: false,
+        error: 'no-option',
+        target: shown('combobox', 'Plan'),
+      });
+      expect(select.value).toBe('none');
+      expect(seen).toEqual([]);
+    });
+
+    it('R17 P-2: ambiguous: a text that is the whole label of more than one option is refused, with nothing selected and no event', () => {
+      const { agent, select, seen } = pick();
+      expect(agent.type(1, 'other')).toMatchObject({ ok: false, error: 'no-option' });
+      expect(select.value).toBe('none');
+      expect(seen).toEqual([]);
+    });
+
+    it('R17 P-2: an exact label wins over options it only starts, and one the user cannot choose does not count', () => {
+      const { agent, select, q } = pick();
+      q('option[value="y"]').setAttribute('disabled', '');
+      expect(agent.type(1, 'other')).toMatchObject({ ok: true, picked: 'Other' });
+      expect(select.value).toBe('x');
+    });
   });
 
   it('R12 P-2: a field its own focus handler makes inert, disabled or read-only gets no text and no event', () => {
@@ -949,10 +1021,10 @@ describe('page agent keys', () => {
   it('moves focus on Tab and Shift+Tab', () => {
     const { agent, q, doc } = page('<input id="a"><a href="/x" id="b">x</a><button id="c">c</button>');
     q('#a').focus();
-    expect(agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'focus' });
+    expect(tabKey(agent, 'Tab')).toEqual({ done: 'focus' });
     expect(doc.activeElement?.id).toBe('b');
-    agent.pageKey(pageKeyOf('Shift+Tab'));
-    agent.pageKey(pageKeyOf('Shift+Tab'));
+    tabKey(agent, 'Shift+Tab');
+    tabKey(agent, 'Shift+Tab');
     expect(doc.activeElement?.id).toBe('c');
   });
 
@@ -1097,7 +1169,7 @@ describe('page agent keys', () => {
     );
     const ref = (name: string): number => controls(agent.walk(1).walk).find((c) => c.name === name)!.ref;
     const search = ref('Search');
-    q('#q').focus();
+    expect(agent.type(search, 'cats')).toMatchObject({ ok: true });
     expect(agent.keyTarget(search)).toBe(q('#q'));
     q('#other').focus();
     expect(agent.keyTarget(search)).toBeNull();
@@ -1108,8 +1180,33 @@ describe('page agent keys', () => {
     expect(agent.pageKey(pageKeyOf('Enter'), search)).toEqual({ done: 'submit' });
     q('#inner').setAttribute('aria-label', 'Inner');
     q('#inner').setAttribute('role', 'textbox');
+    const inner = ref('Inner');
+    expect(agent.type(inner, 'y')).toMatchObject({ ok: true });
     q('#host').focus();
-    expect(agent.keyTarget(ref('Inner'))).toBe(q('#host'));
+    expect(agent.keyTarget(inner)).toBe(q('#host'));
+  });
+
+  it('R17 M1: a key after a type goes only to the field it typed into by role and whole name, and to no other ref', () => {
+    const { agent, q, submits } = form(
+      '<form><input id="q" aria-label="Search"><input id="r" aria-label="Name"><button>Go</button></form>',
+    );
+    const ref = (name: string): number => controls(agent.walk(1).walk).find((c) => c.name === name)!.ref;
+    const search = ref('Search');
+    const name = ref('Name');
+    expect(agent.type(search, 'cats')).toMatchObject({ ok: true });
+    q('#q').setAttribute('aria-label', 'Search all');
+    expect(agent.keyTarget(search)).toBeNull();
+    expect(agent.pageKey(pageKeyOf('Enter'), search)).toEqual({ done: 'refused' });
+    q('#q').setAttribute('aria-label', 'Search');
+    expect(agent.keyTarget(search)).toBe(q('#q'));
+    expect(agent.keyStill()).toBe('focused');
+    q('#q').setAttribute('role', 'combobox');
+    expect(agent.keyStill()).toBe('moved');
+    q('#q').removeAttribute('role');
+    // A ref the last type did not write into takes no key of a type.
+    q('#r').focus();
+    expect(agent.keyTarget(name)).toBeNull();
+    expect(submits).toEqual([]);
   });
 
   it('sends key events to the focused element, and Enter clicks a focused button', () => {
@@ -1293,14 +1390,14 @@ describe('page agent keys', () => {
   it('R13 P-4: Tab from a field of a same-origin frame goes to its next field, never to a form outside it', () => {
     const f = framedForm('<input id="one" aria-label="Card"><input id="two" aria-label="Expiry">');
     f.focusIn('#one');
-    expect(f.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'focus' });
+    expect(tabKey(f.agent, 'Tab')).toEqual({ done: 'focus' });
     expect([f.frame.document.activeElement?.id, f.doc.activeElement?.localName]).toEqual(['two', 'iframe']);
     // Past the frame's last field the order goes on after the frame, as the browser's own does.
-    expect(f.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'focus' });
+    expect(tabKey(f.agent, 'Tab')).toEqual({ done: 'focus' });
     expect(f.doc.activeElement?.id).toBe('after');
     // The frame here is a window of its own, so its focus does not reach the top document as Chromium's does.
     f.frame.document.activeElement?.blur();
-    expect(f.agent.pageKey(pageKeyOf('Shift+Tab'))).toEqual({ done: 'focus' });
+    expect(tabKey(f.agent, 'Shift+Tab')).toEqual({ done: 'focus' });
     expect(f.frame.document.activeElement?.id).toBe('two');
   });
 
@@ -1311,7 +1408,7 @@ describe('page agent keys', () => {
     const order: string[] = [];
     (root.querySelector('#a') as HTMLElement).focus();
     for (let i = 0; i < 3; i += 1) {
-      agent.pageKey(pageKeyOf('Tab'));
+      tabKey(agent, 'Tab');
       order.push(root.activeElement?.id ?? doc.activeElement?.id ?? '');
     }
     expect(order).toEqual(['light', 'b', 'before']);
@@ -1323,10 +1420,10 @@ describe('page agent keys', () => {
     const seen: string[] = [];
     f.fq('#one').addEventListener('keydown', () => seen.push('down'));
     f.focusIn('#one');
-    expect(f.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'refused' });
+    expect(tabKey(f.agent, 'Tab')).toEqual({ done: 'refused' });
     expect([seen, f.frame.document.activeElement?.id, f.doc.activeElement?.localName]).toEqual([[], 'one', 'iframe']);
     f.q('#ad').focus();
-    expect(f.agent.pageKey(pageKeyOf('Shift+Tab'))).toEqual({ done: 'refused' });
+    expect(tabKey(f.agent, 'Shift+Tab')).toEqual({ done: 'refused' });
     expect(f.doc.activeElement?.id).toBe('ad');
   });
 
@@ -1356,9 +1453,60 @@ describe('page agent keys', () => {
       if ((event as KeyboardEvent).key === 'Tab') event.preventDefault();
     });
     q('#trap').focus();
+    // MAIN found no closed shadow root on the two elements: a div can hold one.
+    expect(agent.tabHosts(false).map((el) => el.id)).toEqual(['trap', 'after']);
     agent.pageKey(pageKeyOf('Tab'));
     expect(doc.activeElement?.id).toBe('trap');
     expect(seen).toEqual(['down:Tab']);
+  });
+
+  it('R17 M3: a Tab names each element on its way that may hold a closed shadow root, and is refused past 128 of them', () => {
+    const { agent, q } = page(
+      '<input id="a"><div id="d"><span id="s">t</span><b>x</b></div><x-card id="x"></x-card><input id="b">',
+    );
+    q('#a').focus();
+    expect(agent.tabHosts(false).map((el) => el.id)).toEqual(['d', 's', 'x']);
+    q('#b').focus();
+    expect(agent.tabHosts(true).map((el) => el.id)).toEqual(['x', 's', 'd']);
+    // One with an open shadow root is seen into, and its own stops count.
+    q('#x').attachShadow({ mode: 'open' }).innerHTML = '<input id="in">';
+    q('#a').focus();
+    expect(agent.tabHosts(false).map((el) => el.id)).toEqual(['d', 's']);
+    for (const [count, done] of [
+      [128, 'focus'],
+      [129, 'refused'],
+    ] as const) {
+      const many = page(`<input id="a">${'<span>t</span>'.repeat(count)}<input id="b">`);
+      many.q('#a').focus();
+      expect([count, tabKey(many.agent, 'Tab'), many.doc.activeElement?.id]).toEqual([
+        count,
+        { done },
+        done === 'focus' ? 'b' : 'a',
+      ]);
+    }
+  });
+
+  it('R17 P-3: a Tab meets only elements MAIN checked for a closed shadow root: none when the focus or the next stop changed since, or its key down moved them', () => {
+    const p = page('<div id="a" tabindex="0">a</div><div id="b" tabindex="0">b</div><div id="c" tabindex="0">c</div>');
+    const seen: string[] = [];
+    p.doc.addEventListener('keydown', () => seen.push('down'));
+    p.q('#a').focus();
+    expect(p.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'refused' });
+    expect(p.agent.tabHosts(false).map((el) => el.id)).toEqual(['a', 'b']);
+    p.q('#b').focus();
+    expect(p.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'refused' });
+    expect([seen, p.doc.activeElement?.id]).toEqual([[], 'b']);
+    // Each check is good for one Tab.
+    p.q('#a').focus();
+    p.agent.tabHosts(false);
+    expect(p.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'focus' });
+    expect(p.agent.pageKey(pageKeyOf('Shift+Tab'))).toEqual({ done: 'refused' });
+    expect(p.doc.activeElement?.id).toBe('b');
+    p.q('#a').focus();
+    p.agent.tabHosts(false);
+    p.q('#a').addEventListener('keydown', () => p.q('#b').focus());
+    expect(p.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'keys' });
+    expect(p.doc.activeElement?.id).toBe('b');
   });
 
   it('R10 M3: a key whose key down moved the focus does not click the button it was sent to (probed on Electron 45.5.0)', () => {
@@ -1518,14 +1666,14 @@ describe('R14 M2: with several modal dialogs open, the one on top is the one a h
   it('R14 M2: Tab moves inside the dialog on top, and is refused with no event when no dialog is known on top', () => {
     const top = stackedPage('second');
     top.q('#ok').focus();
-    expect(top.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'focus' });
+    expect(tabKey(top.agent, 'Tab')).toEqual({ done: 'focus' });
     expect(top.doc.activeElement?.id).toBe('ok');
 
     const unknown = stackedPage('none');
     unknown.q('#ok').focus();
     const seen: string[] = [];
     unknown.q('#ok').addEventListener('keydown', () => seen.push('keydown'));
-    expect(unknown.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'refused' });
+    expect(tabKey(unknown.agent, 'Tab')).toEqual({ done: 'refused' });
     expect([unknown.doc.activeElement?.id, seen]).toEqual(['ok', []]);
   });
 

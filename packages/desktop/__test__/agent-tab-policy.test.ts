@@ -1506,10 +1506,13 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     const objects = new Map<string, Element>();
     const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
     const holds: Array<{ method: string; until: Promise<void> }> = [];
+    const taps: Array<{ method: string; nth: number; run: () => void }> = [];
     /** An element of the main document that moved over the point: Chromium's hit test finds it from then on. */
     let over: Element | null = null;
     const send = async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
       sent.push({ method, params });
+      const nth = sent.filter((s) => s.method === method).length;
+      for (const tap of taps) if (tap.method === method && tap.nth === nth) tap.run();
       const at = holds.findIndex((h) => h.method === method);
       if (at !== -1) await holds.splice(at, 1)[0]!.until;
       if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
@@ -1571,8 +1574,30 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
       scroll.x = x;
       scroll.y = y;
     };
-    return { driver, sent, hold, pressed, index, cover, scrollTo };
+    /** Runs `run` as the `nth` command `method` goes out, before the commands sent after it in the same batch. */
+    const tap = (method: string, nth: number, run: () => void): void => {
+      taps.push({ method, nth, run });
+    };
+    /** The page gives the same node another name: its id, frame and box stay. */
+    const rename = (name: string): void => host.setAttribute('aria-label', name);
+    return { driver, sent, hold, pressed, index, cover, scrollTo, tap, rename };
   }
+
+  /**
+   * The last commands before each mouse event of a click on "Pay": Chromium's hit test and the layout, sent together,
+   * then the check of the target, with its role and name, against the node that hit test found.
+   */
+  const LAST_CHECKS = [
+    { method: 'DOM.getNodeForLocation', params: { x: 60, y: 20, includeUserAgentShadowDOM: false } },
+    { method: 'Page.getLayoutMetrics', params: {} },
+    {
+      method: 'Runtime.callFunctionOn',
+      params: expect.objectContaining({
+        objectId: 'hit-1',
+        arguments: [{ value: 1 }, { value: 60 }, { value: 20 }, { value: expect.any(Number) }],
+      }),
+    },
+  ];
 
   async function clickPay(page: ReturnType<typeof shadowTarget>, over: Partial<OpControl> = {}) {
     const control = fakeControl();
@@ -1676,10 +1701,7 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     const moveAt = page.index('Input.dispatchMouseEvent', 'mouseMoved');
     const pressAt = page.index('Input.dispatchMouseEvent', 'mousePressed');
     const before = page.sent.slice(moveAt + 1, pressAt).filter((s) => s.method !== 'Runtime.releaseObject');
-    expect(before.slice(-2)).toEqual([
-      { method: 'DOM.getNodeForLocation', params: { x: 60, y: 20, includeUserAgentShadowDOM: false } },
-      { method: 'Page.getLayoutMetrics', params: {} },
-    ]);
+    expect(before.slice(-3)).toEqual(LAST_CHECKS);
     expect(before.filter((s) => s.method === 'DOM.getNodeForLocation')).toHaveLength(2);
   });
 
@@ -1717,11 +1739,8 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     const pressAt = page.index('Input.dispatchMouseEvent', 'mousePressed');
     const releaseAt = page.index('Input.dispatchMouseEvent', 'mouseReleased');
     const between = page.sent.slice(pressAt + 1, releaseAt).filter((s) => s.method !== 'Runtime.releaseObject');
-    expect(between.filter((s) => s.method === 'Runtime.callFunctionOn')).toHaveLength(1);
-    expect(between.slice(-2)).toEqual([
-      { method: 'DOM.getNodeForLocation', params: { x: 60, y: 20, includeUserAgentShadowDOM: false } },
-      { method: 'Page.getLayoutMetrics', params: {} },
-    ]);
+    expect(between.filter((s) => s.method === 'Runtime.callFunctionOn')).toHaveLength(2);
+    expect(between.slice(-3)).toEqual(LAST_CHECKS);
     expect(page.sent[releaseAt]!.params).toMatchObject({ x: 60, y: 20 });
   });
 
@@ -1741,12 +1760,59 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     expect(await clickPay(page)).toMatchObject({ ok: true });
     const moveAt = page.index('Input.dispatchMouseEvent', 'mouseMoved');
     const before = page.sent.slice(0, moveAt).filter((s) => s.method !== 'Runtime.releaseObject');
-    expect(before.filter((s) => s.method === 'Runtime.callFunctionOn')).toHaveLength(1);
-    expect(before.slice(-2)).toEqual([
-      { method: 'DOM.getNodeForLocation', params: { x: 60, y: 20, includeUserAgentShadowDOM: false } },
-      { method: 'Page.getLayoutMetrics', params: {} },
-    ]);
+    expect(before.filter((s) => s.method === 'Runtime.callFunctionOn')).toHaveLength(2);
+    expect(before.slice(-3)).toEqual(LAST_CHECKS);
     expect(page.sent[moveAt]!.params).toMatchObject({ x: 60, y: 20 });
+  });
+
+  // The hit tests of a click, in order: before the move 1 and 2 (its last), before the press 3 and 4, before the
+  // release 5 and 6.
+  it('R17 P-1: stale identity: a button renamed after its role and name were read, during the last hit test before the press, gets no press, and a fresh list asks for a new click', async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    page.tap('DOM.getNodeForLocation', 4, () => page.rename('Refund'));
+    const reply = await clickPay(page);
+    expect(reply).toMatchObject({ ok: false, code: 'page-changed', reason: null });
+    expect(reply.ok ? null : reply.walk).not.toBeNull();
+    expect(page.pressed()).toBe(false);
+  });
+
+  it('R17 P-1: stale identity: a button renamed after its role and name were read, during the last hit test before the release, gets no release, and answers sent, not clicked', async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    page.tap('DOM.getNodeForLocation', 6, () => page.rename('Refund'));
+    expect(await clickPay(page)).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
+    expect(page.pressed()).toBe(true);
+    expect(page.index('Input.dispatchMouseEvent', 'mouseReleased')).toBe(-1);
+  });
+
+  const long = 'p'.repeat(240);
+
+  it('R17 M2: cut name: a button renamed past the 200 characters a name is cut to, at the last hit test before the press, gets no press', async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    page.rename(`${long} preview`);
+    page.tap('DOM.getNodeForLocation', 4, () => page.rename(`${long} publish`));
+    expect(await clickPay(page)).toMatchObject({ ok: false, code: 'page-changed' });
+    expect(page.pressed()).toBe(false);
+  });
+
+  it('R17 M2: cut name: a button renamed past the 200 characters a name is cut to, at the last hit test before the release, gets no release', async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    page.rename(`${long} preview`);
+    page.tap('DOM.getNodeForLocation', 6, () => page.rename(`${long} publish`));
+    expect(await clickPay(page)).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
+    expect(page.index('Input.dispatchMouseEvent', 'mouseReleased')).toBe(-1);
+  });
+
+  it('R17 M2: a long name that stays the same is pressed and released', async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    page.rename(`${long} preview`);
+    expect(await clickPay(page)).toMatchObject({ ok: true, page: { target: { name: 'p'.repeat(200) } } });
+  });
+
+  it('R17 P-1: stale identity: a button renamed after its role and name were read, during the last hit test before the mouse move, gets no move', async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    page.tap('DOM.getNodeForLocation', 2, () => page.rename('Refund'));
+    expect(await clickPay(page)).toMatchObject({ ok: false, code: 'page-changed' });
+    expect(page.index('Input.dispatchMouseEvent')).toBe(-1);
   });
 });
 
@@ -2287,6 +2353,65 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
     release();
     expect(await pending).toMatchObject({ ok: true, page: { target: { name: 'Note' }, pressed: null } });
     expect(page.keys()).toEqual([]);
+  });
+
+  /** A type of "cats" with Enter into the search field, as `focus` answers the focus ask; `renamed` its new name. */
+  async function typeSearch(page: ReturnType<typeof focusedField>, focus: () => Promise<string | null>) {
+    const control = fakeControl();
+    const listed = await page.driver.run(snapshot, control);
+    const search = listed.walk?.items.find((item) => item.t === 'c' && item.name === 'Search');
+    if (search === undefined || search.t !== 'c') throw new Error('no search field');
+    return page.driver.run(
+      { kind: 'type', ref: search.ref, text: 'cats', press: 'Enter', origin: 'https://example.com', tab: 1 },
+      fakeControl({ next: control.next, focus }),
+    );
+  }
+  const rename = (page: ReturnType<typeof focusedField>): void =>
+    page.q('#q').setAttribute('aria-label', 'Delete account');
+
+  it('R17 M1: stale identity: a type presses no Enter into its field renamed while the focused node was described', async () => {
+    const page = focusedField();
+    const release = page.hold(described);
+    const pending = typeSearch(page, async () => 'f-1');
+    await vi.waitFor(() => expect(page.sent.some((s) => described(s.method))).toBe(true));
+    rename(page);
+    release();
+    expect(await pending).toMatchObject({ ok: true, page: { target: { name: 'Search' }, pressed: null } });
+    expect(page.keys()).toEqual([]);
+  });
+
+  it('R17 M1: stale identity: a type sends no key up to its field renamed after the key down, and leaves the key out', async () => {
+    const page = focusedField();
+    const release = page.hold((method, params) => method === 'Input.dispatchKeyEvent' && params.type === 'keyDown');
+    const pending = typeSearch(page, async () => 'f-1');
+    await vi.waitFor(() => expect(page.keys()).toEqual(['keyDown']));
+    rename(page);
+    release();
+    expect(await pending).toMatchObject({ ok: true, page: { target: { name: 'Search' }, pressed: null } });
+    expect(page.keys()).toEqual(['keyDown']);
+  });
+
+  it('R17 M1: stale identity: a type sends no Enter as page events to its field its own input handler renamed', async () => {
+    const page = focusedField();
+    const seen: string[] = [];
+    page.q('#q').addEventListener('input', () => rename(page));
+    page.q('#q').addEventListener('keydown', () => seen.push('keydown'));
+    page.q('#a').addEventListener('submit', (event) => {
+      event.preventDefault();
+      seen.push('submit');
+    });
+    expect(await typeSearch(page, async () => null)).toMatchObject({
+      ok: true,
+      page: { target: { name: 'Search' }, pressed: null },
+    });
+    expect(seen).toEqual([]);
+  });
+
+  it('R17 M1: a type into a field that keeps its role and name presses Enter, as a real key and as page events', async () => {
+    for (const focus of [async () => 'f-1', async () => null]) {
+      const page = focusedField();
+      expect(await typeSearch(page, focus)).toMatchObject({ ok: true, page: { pressed: 'Enter' } });
+    }
   });
 
   it('R11 P-3: a pick on a select that already holds the focus sends no Enter or Tab, as a real key or as page events', async () => {
@@ -5986,5 +6111,157 @@ describe('R16 M1: each mouse event of a click goes only where a hit test right b
       reason: CLICK_ELSEWHERE_REASON,
     });
     expect(sent.some(isMove)).toBe(false);
+  });
+});
+
+describe('R17 P-3: a Tab as page events moves the focus only where MAIN sees the focus and the next stop', () => {
+  /**
+   * A real driver over the real page agent on a happy-dom page with `html`; each element of `closed` gets a closed
+   * shadow root holding `inner`. The debugger answers as Chromium's: an object of the world for a script that returns
+   * one, its own properties, and a node's shadow roots, closed ones included, which this world cannot see.
+   */
+  function shadowForm(html: string, closed: Record<string, string>) {
+    const win = new Window({ url: 'https://example.com/' });
+    win.document.body.innerHTML = html;
+    (win.document as unknown as { hasFocus(): boolean }).hasFocus = () => true;
+    const hosts = new Set<unknown>();
+    const roots = new Map<string, { querySelector(selector: string): HTMLElement | null }>();
+    for (const [selector, inner] of Object.entries(closed)) {
+      const host = win.document.querySelector(selector) as unknown as HTMLElement;
+      const root = host.attachShadow({ mode: 'closed' });
+      root.innerHTML = inner;
+      hosts.add(host);
+      roots.set(selector, root as unknown as { querySelector(selector: string): HTMLElement | null });
+    }
+    const measure: Measure = {
+      box: () => ({ left: 10, top: 10, width: 100, height: 20 }),
+      view: () => ({ w: 1000, h: 800, x: 0, y: 0 }),
+      shown: () => true,
+      cursor: () => 'auto',
+      at: () => null,
+      reveal: () => undefined,
+      scrolls: () => false,
+    };
+    let agent: PageAgent | null = null;
+    const objects = new Map<string, unknown>();
+    const wrap = (value: unknown): { objectId: string } | { value: null } => {
+      if (value === null || value === undefined) return { value: null };
+      const objectId = `obj-${objects.size + 1}`;
+      objects.set(objectId, value);
+      return { objectId };
+    };
+    const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const send = async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
+      sent.push({ method, params });
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+      if (method === 'DOM.describeNode') {
+        const node = objects.get(String(params.objectId));
+        return { node: hosts.has(node) ? { shadowRoots: [{ shadowRootType: 'closed' }] } : {} };
+      }
+      if (method === 'Runtime.getProperties') {
+        const list = objects.get(String(params.objectId)) as unknown[];
+        const indexes = list.map((value, i) => ({ name: String(i), value: wrap(value) }));
+        return { result: [...indexes, { name: 'length', value: { type: 'number', value: list.length } }] };
+      }
+      if (method === 'Runtime.callFunctionOn') {
+        const self = objects.get(String(params.objectId));
+        // oxlint-disable-next-line no-implied-eval -- runs MAIN's function on the node, as the isolated world does.
+        const fn = new Function(`return (${String(params.functionDeclaration)});`)() as (...a: unknown[]) => unknown;
+        const ran = fn.apply(self, []);
+        return { result: params.returnByValue === false ? wrap(ran) : { value: ran } };
+      }
+      if (method !== 'Runtime.evaluate') return {};
+      const expression = String(params.expression);
+      if (expression.includes('globalThis.__mlx =')) {
+        agent = pageAgent(win as unknown as globalThis.Window & typeof globalThis, PAGE_CAPS, measure);
+        return { result: { value: agent.doc } };
+      }
+      if (expression.startsWith('__mlx.quiet(')) return { result: { value: true } };
+      // oxlint-disable-next-line no-implied-eval -- runs MAIN's expression on the page agent, as the isolated world does.
+      const ran = new Function('__mlx', `return ${expression};`)(agent) as unknown;
+      return { result: params.returnByValue === false ? wrap(ran) : { value: ran } };
+    };
+    const driver = createDriver({
+      cdp: { send, sendNow: send, ready: async () => undefined },
+      page: fakePage(),
+      mode: () => 'chat',
+      dark: () => false,
+    });
+    const q = (selector: string): HTMLElement => win.document.querySelector(selector) as unknown as HTMLElement;
+    const inner = (host: string, selector: string): HTMLElement => roots.get(host)!.querySelector(selector)!;
+    const keys = (): unknown[] => sent.filter((s) => s.method === 'Input.dispatchKeyEvent').map((s) => s.params.type);
+    /** The key events the page saw, and its submits. */
+    const seen: string[] = [];
+    win.document.addEventListener('keydown', (event) =>
+      seen.push(`keydown:${(event as unknown as { key: string }).key}`),
+    );
+    win.document.addEventListener('submit', (event) => {
+      event.preventDefault();
+      seen.push('submit');
+    });
+    return { win, driver, q, inner, keys, seen };
+  }
+
+  const tab: AgentTabOp = { kind: 'press', key: 'Tab', origin: 'https://example.com' };
+  const enter: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+  const PAY =
+    '<form id="f"><input id="email" aria-label="Email"><x-card id="card" tabindex="0"></x-card><button id="pay">Pay</button></form>';
+
+  it('R17 P-3: opaque focus: Tab from the first field of a focusable closed-shadow host is refused, the submit button is not focused, and Enter is not sent', async () => {
+    const page = shadowForm(PAY, { '#card': '<input id="number"><input id="cvc">' });
+    page.inner('#card', '#number').focus();
+    // The page and this world see only the host as focused.
+    expect(page.win.document.activeElement).toBe(page.q('#card'));
+    expect(await page.driver.run(tab, fakeControl())).toMatchObject({ ok: false, code: 'not-clickable', reason: null });
+    expect(page.win.document.activeElement).not.toBe(page.q('#pay'));
+    expect(page.seen).toEqual([]);
+    expect(await page.driver.run(enter, fakeControl({ focus: async () => 'f-1' }))).toMatchObject({ ok: false });
+    expect(page.keys()).toEqual([]);
+    expect(page.seen).toEqual([]);
+  });
+
+  it('R17 P-3: opaque next stop: Tab whose next stop is a closed-shadow host is refused, with no event', async () => {
+    const page = shadowForm(PAY, { '#card': '<input id="number"><input id="cvc">' });
+    page.q('#email').focus();
+    expect(await page.driver.run(tab, fakeControl())).toMatchObject({ ok: false, code: 'not-clickable' });
+    expect(page.win.document.activeElement).toBe(page.q('#email'));
+    expect(page.seen).toEqual([]);
+  });
+
+  const BETWEEN =
+    '<form id="f"><input id="email" aria-label="Email"><x-card id="card"></x-card><button id="pay">Pay</button></form>';
+
+  it('R17 M3: hidden stops: Tab from a field before a closed-shadow host with fields of its own is refused, and the submit button after it is not focused', async () => {
+    const page = shadowForm(BETWEEN, { '#card': '<input id="number"><input id="cvc">' });
+    page.q('#email').focus();
+    expect(await page.driver.run(tab, fakeControl())).toMatchObject({ ok: false, code: 'not-clickable' });
+    expect(page.win.document.activeElement).toBe(page.q('#email'));
+    expect(page.seen).toEqual([]);
+  });
+
+  it('R17 M3: hidden stops: Shift+Tab from the submit button over a closed-shadow host is refused', async () => {
+    const page = shadowForm(BETWEEN, { '#card': '<input id="number"><input id="cvc">' });
+    page.q('#pay').focus();
+    const back: AgentTabOp = { kind: 'press', key: 'Shift+Tab', origin: 'https://example.com' };
+    expect(await page.driver.run(back, fakeControl())).toMatchObject({ ok: false, code: 'not-clickable' });
+    expect(page.win.document.activeElement).toBe(page.q('#pay'));
+  });
+
+  it('R17 M3: Tab over a custom element Chromium finds no closed shadow root on goes to the next field', async () => {
+    const page = shadowForm(BETWEEN, {});
+    page.q('#email').focus();
+    expect(await page.driver.run(tab, fakeControl())).toMatchObject({ ok: true });
+    expect(page.win.document.activeElement).toBe(page.q('#pay'));
+  });
+
+  it('R17 P-3: Tab between fields with no closed shadow root around them still moves the focus', async () => {
+    const page = shadowForm(PAY, {});
+    page.q('#email').focus();
+    expect(await page.driver.run(tab, fakeControl())).toMatchObject({ ok: true });
+    expect(page.win.document.activeElement).toBe(page.q('#card'));
+    expect(await page.driver.run(tab, fakeControl())).toMatchObject({ ok: true });
+    expect(page.win.document.activeElement).toBe(page.q('#pay'));
+    expect(page.seen).toEqual(['keydown:Tab', 'keydown:Tab']);
   });
 });

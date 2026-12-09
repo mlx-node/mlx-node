@@ -58,7 +58,10 @@ export interface PageKey {
 
 export interface Target {
   role: string;
+  /** Cut for the list and the reply. */
   name: string;
+  /** A print of the role and the whole name, uncut: what MAIN compares to tell the same control. */
+  whole: string;
 }
 
 export type PointResult =
@@ -116,15 +119,23 @@ export interface PageAgent {
    * cancels its key down or key press (`keys`), and `none` when the form's default button is disabled; `refused`, with
    * no event sent, when the form has no submit button and more than one field that takes Enter, where the browser would
    * submit nothing and the page's own key handlers decide; also when `typed` is given and the focus is no longer on it,
-   * for a Tab whose focus or next stop is in a document or shadow root this world cannot read, or whose page has several
-   * modal dialogs open and none known on top, and for a focused element a hit test does not find on top of several.
+   * for a Tab whose focus or next stop is in a document or shadow root this world cannot read, or meets an element
+   * {@link tabHosts} did not name, or whose page has several modal dialogs open and none known on top, and for a focused
+   * element a hit test does not find on top of several.
    * Any other key clicks or scrolls only where the browser's own would, and not once the page cancelled its events.
    */
   pageKey(key: PageKey, typed?: number): { done: 'focus' | 'submit' | 'keys' | 'none' | 'refused' };
   /**
+   * The elements a Tab from the focus would meet that may hold a closed shadow root, which this world sees as none:
+   * MAIN asks Chromium about each, and sends the Tab only when none holds one. {@link pageKey} refuses a Tab that
+   * meets an element the last call did not name.
+   */
+  tabHosts(back: boolean): Element[];
+  /**
    * The element a real key reaches, in this document or a frame of its own origin; null when the focus is in a frame
    * or embed this world cannot read, which a real key would reach instead. {@link keyStill} checks against it.
-   * `typed`: the ref a type just wrote into; null, and `pageKey` refuses, once the page moved the focus off it.
+   * `typed`: the ref a type just wrote into; null, and `pageKey` refuses, once the page moved the focus off it or gave it
+   * another role or name.
    */
   keyTarget(typed?: number): Element | null;
   /**
@@ -260,8 +271,31 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
   const HINT_MAX = 48;
   const OPTIONS_SHOWN = 8;
   const FRAME_DEPTH_MAX = 2;
+  /** The elements one Tab may pass that MAIN asks Chromium about; past it the Tab is refused. */
+  const TAB_HOSTS_MAX = 128;
   /** Elements that hold a document of their own: one {@link deepHit} stops at holds a document it could not check. */
   const OPAQUE_TAGS = new Set(['iframe', 'frame', 'object', 'embed', 'fencedframe', 'portal']);
+  /** The built-in elements `attachShadow` takes; custom elements take it too. */
+  const SHADOW_HOST_TAGS = new Set([
+    'article',
+    'aside',
+    'blockquote',
+    'body',
+    'div',
+    'footer',
+    'h1',
+    'h2',
+    'h3',
+    'h4',
+    'h5',
+    'h6',
+    'header',
+    'main',
+    'nav',
+    'p',
+    'section',
+    'span',
+  ]);
 
   const refOf = new WeakMap<Element, number>();
   const byRef = new Map<number, WeakRef<Element>>();
@@ -359,8 +393,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
   }
 
   /** The text of a subtree for a name: alt of images, title of svg, nothing hidden, `skip` left out. */
-  function textOf(node: Node, skip: Element | null, out: { s: string }): void {
-    if (out.s.length > NAME_MAX * 2) return;
+  function textOf(node: Node, skip: Element | null, out: { s: string }, max: number): void {
+    if (out.s.length > max * 2) return;
     if (node.nodeType === 3) {
       out.s += node.nodeValue ?? '';
       return;
@@ -382,15 +416,15 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
     out.s += ' ';
     const list = kids(el);
-    for (let i = 0; i < list.length; i += 1) textOf(list[i]!, skip, out);
+    for (let i = 0; i < list.length; i += 1) textOf(list[i]!, skip, out, max);
     out.s += ' ';
   }
 
-  function text(el: Element, skip: Element | null = null): string {
+  function text(el: Element, skip: Element | null = null, max = NAME_MAX): string {
     const out = { s: '' };
     const list = kids(el);
-    for (let i = 0; i < list.length; i += 1) textOf(list[i]!, skip, out);
-    return squash(out.s, NAME_MAX);
+    for (let i = 0; i < list.length; i += 1) textOf(list[i]!, skip, out, max);
+    return squash(out.s, max);
   }
 
   function roleOf(el: Element): string | null {
@@ -488,43 +522,43 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
   }
 
   /** A small accessible-name subset, first non-empty: labelledby, aria-label, labels, alt, content, title, placeholder, button value. */
-  function nameOf(el: Element, role: string): string {
+  function nameOf(el: Element, role: string, max = NAME_MAX): string {
     const by = attr(el, 'aria-labelledby');
     if (by !== '') {
       let joined = '';
       for (const id of words(by)) {
         const target = byId(el, id);
-        if (target !== null) joined += ` ${text(target)}`;
+        if (target !== null) joined += ` ${text(target, null, max)}`;
       }
-      const name = squash(joined, NAME_MAX);
+      const name = squash(joined, max);
       if (name !== '') return name;
     }
-    const label = squash(attr(el, 'aria-label'), NAME_MAX);
+    const label = squash(attr(el, 'aria-label'), max);
     if (label !== '') return label;
     const labels = (el as HTMLInputElement).labels;
     if (labels !== null && labels !== undefined && labels.length > 0) {
       let joined = '';
-      for (let i = 0; i < labels.length; i += 1) joined += ` ${text(labels[i]!, el)}`;
-      const name = squash(joined, NAME_MAX);
+      for (let i = 0; i < labels.length; i += 1) joined += ` ${text(labels[i]!, el, max)}`;
+      const name = squash(joined, max);
       if (name !== '') return name;
     }
     const tag = el.localName;
     if (tag === 'img' || tag === 'area' || (tag === 'input' && inputType(el) === 'image')) {
-      const alt = squash(attr(el, 'alt'), NAME_MAX);
+      const alt = squash(attr(el, 'alt'), max);
       if (alt !== '') return alt;
     }
     if (FROM_CONTENT.has(role)) {
-      const content = text(el);
+      const content = text(el, null, max);
       if (content !== '') return content;
     }
-    const title = squash(attr(el, 'title'), NAME_MAX);
+    const title = squash(attr(el, 'title'), max);
     if (title !== '') return title;
-    const placeholder = squash(attr(el, 'placeholder') || attr(el, 'aria-placeholder'), NAME_MAX);
+    const placeholder = squash(attr(el, 'placeholder') || attr(el, 'aria-placeholder'), max);
     if (placeholder !== '') return placeholder;
     if (tag === 'input') {
       const type = inputType(el);
       if (type === 'submit' || type === 'button' || type === 'reset') {
-        const value = squash(attr(el, 'value'), NAME_MAX);
+        const value = squash(attr(el, 'value'), max);
         if (value !== '') return value;
         if (type === 'submit') return 'Submit';
       }
@@ -1065,7 +1099,20 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
   function targetOf(el: Element): Target {
     const role = roleOf(el);
     const shown = role !== null && CONTROL_ROLES.has(role) ? role : 'clickable';
-    return { role: shown, name: nameOf(el, shown) };
+    return { role: shown, name: nameOf(el, shown), whole: printOf(`${shown} ${nameOf(el, shown, Infinity)}`) };
+  }
+
+  /** A short print of a text that changes when any part of the text does, so MAIN compares uncut names. */
+  function printOf(value: string): string {
+    let a = 0x811c9dc5;
+    let b = 0x9e3779b9;
+    for (let i = 0; i < value.length; i += 1) {
+      const code = value.charCodeAt(i);
+      a = Math.imul(a ^ code, 0x01000193);
+      b = Math.imul(b ^ code, 0x5bd1e995);
+      b ^= b >>> 15;
+    }
+    return `${value.length}.${(a >>> 0).toString(16)}.${(b >>> 0).toString(16)}`;
   }
 
   function coverOf(hit: Element): Element {
@@ -1237,6 +1284,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
 
   function type(ref: number, value: string, start = 0): TypeResult {
     next = Math.max(next, start);
+    typedAs = null;
     const el = find(ref);
     if (el === null) return { ok: false, error: 'gone' };
     const target = targetOf(el);
@@ -1248,21 +1296,31 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     const view = el.ownerDocument.defaultView ?? win;
     if (tag === 'select') {
       const select = el as HTMLSelectElement;
-      const want = squash(value, NAME_MAX).toLowerCase();
-      let index = -1;
-      for (let i = 0; i < select.options.length && index === -1; i += 1) {
-        if (optionLabel(select.options[i]!).toLowerCase() === want) index = i;
+      // Whole labels: two cut ones can be equal where the options are not.
+      const want = squash(value, Infinity).toLowerCase();
+      const labels: string[] = [];
+      for (let i = 0; i < select.options.length; i += 1) {
+        const option = select.options[i]!;
+        labels.push(squash(option.label || option.text, Infinity).toLowerCase());
       }
-      for (let i = 0; i < select.options.length && index === -1 && want !== ''; i += 1) {
-        if (optionLabel(select.options[i]!).toLowerCase().startsWith(want)) index = i;
+      let matches: number[] = [];
+      for (let i = 0; i < labels.length; i += 1) if (labels[i] === want) matches.push(i);
+      if (matches.length === 0 && want !== '') {
+        for (let i = 0; i < labels.length; i += 1) if (labels[i]!.startsWith(want)) matches.push(i);
       }
-      if (index === -1) return { ok: false, error: 'no-option', target };
+      if (matches.length === 0) return { ok: false, error: 'no-option', target };
+      // The user cannot choose a disabled one, and another option in its place is not the one asked for.
+      matches = matches.filter((i) => {
+        const group = select.options[i]!.parentElement;
+        return (
+          !isDisabled(select.options[i]!) && !(group !== null && group.localName === 'optgroup' && isDisabled(group))
+        );
+      });
+      if (matches.length === 0) return { ok: false, error: 'disabled', target };
+      // Which of several the text means cannot be told.
+      if (matches.length > 1) return { ok: false, error: 'no-option', target };
+      const index = matches[0]!;
       const option = select.options[index]!;
-      // The user cannot choose it, and another option in its place is not the one asked for.
-      const group = option.parentElement;
-      if (isDisabled(option) || (group !== null && group.localName === 'optgroup' && isDisabled(group))) {
-        return { ok: false, error: 'disabled', target };
-      }
       if (select.multiple) option.selected = true;
       else select.selectedIndex = index;
       fire(el, 'input', null);
@@ -1281,6 +1339,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       else (el as HTMLInputElement).value = value;
       fire(el, 'input', value);
       fire(el, 'change', null);
+      typedAs = { ref, whole: target.whole };
       return { ok: true, picked: null, target };
     }
     if (el.hasAttribute('contenteditable')) {
@@ -1305,6 +1364,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
         el.textContent = value;
         fire(el, 'input', value);
       }
+      typedAs = { ref, whole: target.whole };
       return { ok: true, picked: null, target };
     }
     return { ok: false, error: 'not-editable', target };
@@ -1329,6 +1389,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
 
   let keyNamed: Element | null = null;
   let keyTyped: number | undefined;
+  /** The field the last type wrote text into, with the role and whole name the reply names it by. */
+  let typedAs: { ref: number; whole: string } | null = null;
 
   /** The focus is on the element of `ref`, or on the editing host it sits in. */
   function focusOn(active: Element | null, ref: number): boolean {
@@ -1338,17 +1400,32 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return active.hasAttribute('contenteditable') && el.hasAttribute('contenteditable') && active.contains(el);
   }
 
+  /**
+   * As {@link focusOn} for the field of a type's key, which is also still the control the text went into by role and
+   * whole name: the page can give it another one after the text went in.
+   */
+  function onTyped(active: Element | null, ref: number): boolean {
+    const el = find(ref);
+    return (
+      focusOn(active, ref) &&
+      el !== null &&
+      typedAs !== null &&
+      typedAs.ref === ref &&
+      targetOf(el).whole === typedAs.whole
+    );
+  }
+
   function keyTarget(typed?: number): Element | null {
     keyNamed = keyFocus();
     keyTyped = typed;
-    if (typed !== undefined && !focusOn(keyNamed, typed)) keyNamed = null;
+    if (typed !== undefined && !onTyped(keyNamed, typed)) keyNamed = null;
     return keyNamed;
   }
 
   function keyStill(): 'focused' | 'blurred' | 'moved' {
     const at = keyFocus();
     // The editing host can keep the focus while the page replaces or moves the typed field out of it.
-    if (keyNamed === null || at !== keyNamed || (keyTyped !== undefined && !focusOn(at, keyTyped))) return 'moved';
+    if (keyNamed === null || at !== keyNamed || (keyTyped !== undefined && !onTyped(at, keyTyped))) return 'moved';
     return document.hasFocus() ? 'focused' : 'blurred';
   }
 
@@ -1376,11 +1453,15 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return el !== null && el.localName === 'input' && TEXT_INPUT_TYPES.has(inputType(el));
   }
 
-  /** One place of the Tab order; `opaque`: it holds a document this world cannot read, where a Tab goes on inside. */
+  /**
+   * One place of the Tab order; `opaque`: it holds a document this world cannot read, where a Tab goes on inside;
+   * `hides`: no stop, the place of a closed shadow root `el` may hold, whose stops would come here.
+   */
   interface Stop {
     el: HTMLElement;
     at: number;
     opaque: boolean;
+    hides?: boolean;
   }
 
   interface TabWalk {
@@ -1466,7 +1547,9 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
         if (owned >= 0) add(owned, tabScope(kids(el), walk, depth + 1));
         return;
       }
-      if (tabStop(el)) add(el.tabIndex, [{ el, at, opaque: false }]);
+      const self: Stop[] = tabStop(el) ? [{ el, at, opaque: false }] : [];
+      if (owned >= 0 && mayHideRoot(el)) self.push({ el, at, opaque: false, hides: true });
+      if (self.length > 0) add(tabStop(el) ? el.tabIndex : owned, self);
       const list = el.childNodes;
       for (let i = 0; i < list.length; i += 1) visit(list[i]!);
     };
@@ -1479,17 +1562,43 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
   }
 
   /**
-   * Where Tab moves the focus from `from`, as the browser's sequential focus navigation does, through same-origin
-   * frames, open shadow roots and slots, and only inside an open modal dialog: null when the page has no stop;
-   * undefined when this world cannot work it out, since the focus or the next stop is in a document it cannot read,
-   * or the focus is in a shadow root it cannot enter. Past the page's last stop it goes round to the first.
+   * Where Tab moves the focus from `from` in `order`: null when it holds no stop, undefined when this world cannot
+   * work it out. Past the last stop it goes round to the first.
    */
-  function nextStop(from: Element | null, back: boolean): HTMLElement | null | undefined {
+  function stepFrom(order: Stop[], from: Element | null, fromAt: number, back: boolean): Stop | null | undefined {
+    if (order.length === 0) return null;
+    const wrap = back ? order[order.length - 1]! : order[0]!;
+    if (from === null || from === document.body || from === document.documentElement) return wrap;
+    const at = order.findIndex((stop) => stop.el === from && stop.hides !== true);
+    if (at !== -1) return order[at + (back ? -1 : 1)] ?? wrap;
+    const page = from === from.ownerDocument.body || from === from.ownerDocument.documentElement;
+    // A frame's document with no focus of its own: Shift+Tab goes to its last stop, which this order does not mark.
+    if (fromAt === -1 || (page && back)) return undefined;
+    // An element that cannot hold the focus itself stands for a closed shadow root that holds it.
+    if (!page && !tabKind(from) && (from as HTMLElement).isContentEditable !== true) return undefined;
+    // Focused with no stop of its own (a negative tabindex): the next stop in tree order; going back, a closed shadow
+    // root's stops come before its host's own.
+    let near: Stop | null = null;
+    for (const stop of order) {
+      const after = stop.at > fromAt;
+      if (after !== back && (near === null || (back ? stop.at >= near.at : stop.at < near.at))) near = stop;
+    }
+    return near ?? wrap;
+  }
+
+  /**
+   * Where Tab moves the focus from `from`, as the browser's sequential focus navigation does, through same-origin
+   * frames, open shadow roots and slots, and only inside an open modal dialog: `to` null when the page has no stop;
+   * undefined when this world cannot work it out, since the focus or the next stop is in a document it cannot read,
+   * or the focus is in a shadow root it cannot enter. `passed`: the elements on the way that may hold a closed shadow
+   * root, whose stops the browser's own Tab would go to first.
+   */
+  function nextStop(from: Element | null, back: boolean): { to: HTMLElement | null; passed: Element[] } | undefined {
     if (from !== null && OPAQUE_TAGS.has(from.localName)) return undefined;
     const modal = modalDialog(document);
     if (modal === undefined) return undefined;
     const start = modal ?? document.documentElement;
-    if (start === null) return null;
+    if (start === null) return { to: null, passed: [] };
     const walk: TabWalk = { from, fromAt: -1, count: 0, lost: false };
     let order: Stop[];
     try {
@@ -1499,29 +1608,50 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       return undefined;
     }
     if (walk.lost) return undefined;
-    if (order.length === 0) return null;
-    const wrap = back ? order[order.length - 1]! : order[0]!;
-    let to: Stop;
-    const at = from === null ? -1 : order.findIndex((stop) => stop.el === from);
-    if (from === null || from === document.body || from === document.documentElement) {
-      to = wrap;
-    } else if (at !== -1) {
-      to = order[at + (back ? -1 : 1)] ?? wrap;
-    } else {
-      const page = from === from.ownerDocument.body || from === from.ownerDocument.documentElement;
-      // A frame's document with no focus of its own: Shift+Tab goes to its last stop, which this order does not mark.
-      if (walk.fromAt === -1 || (page && back)) return undefined;
-      // An element that cannot hold the focus itself stands for a closed shadow root that holds it.
-      if (!page && !tabKind(from) && (from as HTMLElement).isContentEditable !== true) return undefined;
-      // Focused with no stop of its own (a negative tabindex): the next stop in tree order.
-      let near: Stop | null = null;
-      for (const stop of order) {
-        const after = stop.at > walk.fromAt;
-        if (after !== back && (near === null || (back ? stop.at > near.at : stop.at < near.at))) near = stop;
-      }
-      to = near ?? wrap;
+    const to = stepFrom(
+      order.filter((stop) => stop.hides !== true),
+      from,
+      walk.fromAt,
+      back,
+    );
+    if (to === undefined || to?.opaque === true) return undefined;
+    const passed: Element[] = [];
+    let here = stepFrom(order, from, walk.fromAt, back);
+    while (here !== null && here !== undefined && here.hides === true && passed.length <= TAB_HOSTS_MAX) {
+      passed.push(here.el);
+      here = order[order.indexOf(here) + (back ? -1 : 1)] ?? (back ? order[order.length - 1]! : order[0]!);
     }
-    return to.opaque ? undefined : to.el;
+    // Too many to ask about, or the order with them reaches another stop: the way cannot be told.
+    if (passed.length > TAB_HOSTS_MAX || here !== to) return undefined;
+    return { to: to === null ? null : to.el, passed };
+  }
+
+  /** An element this world sees with no shadow root that may hold a closed one: a name `attachShadow` takes. */
+  function mayHideRoot(el: Element | null): el is Element {
+    if (el === null || el.shadowRoot !== null) return false;
+    const tag = el.localName;
+    return SHADOW_HOST_TAGS.has(tag) || tag.includes('-');
+  }
+
+  /**
+   * A Tab from `from` as {@link nextStop} works it out, with the elements of it that may hold a closed shadow root,
+   * where the browser's own Tab would go in: the focus, which stands for one that holds it, those passed on the way,
+   * and the next stop.
+   */
+  function tabPlan(from: Element | null, back: boolean): { to: HTMLElement | null; hosts: Element[] } | undefined {
+    const next = nextStop(from, back);
+    if (next === undefined) return undefined;
+    const hosts: Element[] = [];
+    for (const el of [from, ...next.passed, next.to]) if (mayHideRoot(el) && !hosts.includes(el)) hosts.push(el);
+    return { to: next.to, hosts };
+  }
+
+  /** The elements of the last {@link tabHosts}, which MAIN found to hold no closed shadow root before the Tab. */
+  let tabChecked: Element[] | null = null;
+
+  function tabHosts(back: boolean): Element[] {
+    tabChecked = tabPlan(activeDeep(), back)?.hosts ?? [];
+    return tabChecked;
   }
 
   /**
@@ -1581,20 +1711,22 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
    * `formaction` and the page's click handlers apply; nothing when that button is disabled; with no submit button, a
    * submit of the form itself only when one field takes Enter, else refused with no event sent. The submit comes at
    * the key press, between the key down and the key up, and not at all when the page cancels either or moves the
-   * focus off the field. The key handlers can move the field or the button: the form and its default button are found
-   * again after them, and a field that left the form or the page is refused.
+   * focus off the field, or `same` says a type's field is no longer the control it typed into. The key handlers can
+   * move the field or the button: the form and its default button are found again after them, and a field that left
+   * the form or the page is refused.
    */
   function submitImplicitly(
     field: HTMLInputElement,
     form: HTMLFormElement,
     key: PageKey,
+    same: () => boolean,
   ): { done: 'submit' | 'none' | 'keys' | 'refused' } {
     const first = defaultButton(form);
     if (first.button === null && first.fields !== 1) return { done: 'refused' };
     let done: 'submit' | 'none' | 'keys' | 'refused' = 'keys';
     const inForm = (): boolean => field.isConnected && field.form === form;
     // The browser sends the rest of the key to where the page's handlers moved the focus, never to the field it left.
-    const still = (): boolean => activeDeep() === field && !keyBlocked(field);
+    const still = (): boolean => activeDeep() === field && !keyBlocked(field) && same();
     if (keyEvent(field, 'keydown', key)) {
       if (!inForm()) done = 'refused';
       else if (still() && keyEvent(field, 'keypress', key) && still()) {
@@ -1649,30 +1781,38 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
 
   function pageKey(key: PageKey, typed?: number): { done: 'focus' | 'submit' | 'keys' | 'none' | 'refused' } {
     const active = activeDeep();
-    if (typed !== undefined && !focusOn(active, typed)) return { done: 'refused' };
+    if (typed !== undefined && !onTyped(active, typed)) return { done: 'refused' };
+    // The page's handlers between the events can give the typed field another role or name.
+    const same = (): boolean => typed === undefined || onTyped(activeDeep(), typed);
     const target = active ?? document.body;
     // `document.body` is null in a document with no body. The focus in a document this world cannot read takes the
     // key there; page events here would go to the frame's element in this one.
     if (target !== null && (keyBlocked(target) || OPAQUE_TAGS.has(target.localName))) return { done: 'refused' };
     if (key.name === 'Tab' || key.name === 'Shift+Tab') {
       const back = key.name === 'Shift+Tab';
+      const checked = tabChecked;
+      tabChecked = null;
+      // Only a plan whose elements MAIN checked for a closed shadow root this world cannot see into.
+      const seen = (plan: ReturnType<typeof tabPlan>): plan is NonNullable<typeof plan> =>
+        plan !== undefined && plan.hosts.every((el) => checked !== null && checked.includes(el));
       // A Tab whose next stop this world cannot work out goes nowhere: its events alone would move nothing.
-      if (nextStop(active, back) === undefined) return { done: 'refused' };
+      if (!seen(tabPlan(active, back))) return { done: 'refused' };
       // A page that cancels the key down keeps the focus where it is, as a focus trap does.
       const go = target === null || keyEvent(target, 'keydown', key);
       // Asked again: the key down's handlers can move the focus or change the page.
-      const to = go ? nextStop(activeDeep(), back) : undefined;
+      const plan = go ? tabPlan(activeDeep(), back) : undefined;
+      const to = seen(plan) ? plan.to : undefined;
       if (to !== null && to !== undefined) to.focus();
       if (target !== null) keyEvent(activeDeep() ?? target, 'keyup', key);
       return { done: go && to !== undefined ? 'focus' : 'keys' };
     }
     if (key.name === 'Enter' && isTextField(active) && active.form !== null) {
-      return submitImplicitly(active, active.form, key);
+      return submitImplicitly(active, active.form, key, same);
     }
     if (target === null) return { done: 'keys' };
     const at = activation(target, key);
     // The browser sends the rest of a key, and its click or scroll, to where the page's handlers moved the focus.
-    const still = (): boolean => (activeDeep() ?? document.body) === target && !keyBlocked(target);
+    const still = (): boolean => (activeDeep() ?? document.body) === target && !keyBlocked(target) && same();
     const down = keyEvent(target, 'keydown', key) && still();
     let go = down;
     // The click comes in its own phase, before the key up, whose handlers could change where it goes.
@@ -1792,6 +1932,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     hits,
     type,
     pageKey,
+    tabHosts,
     keyTarget,
     keyStill,
     quiet,
