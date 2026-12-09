@@ -944,12 +944,12 @@ export function createDriver(deps: DriverDeps): Driver {
   }
 
   /**
-   * Whether a Tab as page events may go: Chromium finds no closed shadow root, which the page agent cannot see into, on
-   * any element the page agent names for it ({@link PageAgent.tabHosts}); false when that cannot be told.
+   * Whether a key as page events may go: Chromium finds no closed shadow root, which the page agent cannot see into, on
+   * any element the page agent names for it ({@link PageAgent.keyHosts}); false when that cannot be told.
    */
-  async function tabClear(context: number, back: boolean): Promise<boolean> {
+  async function keyClear(context: number, name: BrowserKey): Promise<boolean> {
     try {
-      const listId = await evaluateIn(context, `__mlx.tabHosts(${back})`, { byValue: false });
+      const listId = await evaluateIn(context, `__mlx.keyHosts(${JSON.stringify(name)})`, { byValue: false });
       if (typeof listId !== 'string') return false;
       const ids: string[] = [];
       try {
@@ -1034,9 +1034,7 @@ export function createDriver(deps: DriverDeps): Driver {
     }
     await cdp.ready();
     const current = await ensureWorld();
-    if ((name === 'Tab' || name === 'Shift+Tab') && !(await tabClear(current.context, name === 'Shift+Tab'))) {
-      return 'refused';
-    }
+    if (!(await keyClear(current.context, name))) return 'refused';
     const why = recheck(hold, control);
     if (why !== null) return why;
     acted(control);

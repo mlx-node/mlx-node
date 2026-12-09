@@ -597,6 +597,10 @@ function heldCdp(
     if (method === 'DOM.describeNode') {
       return { node: { shadowRoots: (answers.shadowRoots ?? []).map((type) => ({ shadowRootType: type })) } };
     }
+    // The page agent names no element that may hold a closed shadow root for a key as page events.
+    if (method === 'Runtime.getProperties' && params.objectId === 'hosts-1') {
+      return { result: [{ name: 'length', value: { type: 'number', value: 0 } }] };
+    }
     if (method !== 'Runtime.evaluate') return {};
     const expression = String(params.expression);
     if (expression.includes('globalThis.__mlx =')) {
@@ -627,6 +631,7 @@ function heldCdp(
       return id === null ? { result: { value: null } } : { result: { objectId: id } };
     }
     if (expression === '__mlx.keyStill()') return { result: { value: answers.keyStill ?? 'focused' } };
+    if (expression.startsWith('__mlx.keyHosts(')) return { result: { objectId: 'hosts-1' } };
     if (expression.startsWith('__mlx.pageKey(')) return { result: { value: answers.pageKey ?? { done: 'keys' } } };
     if (expression.startsWith('__mlx.quiet(') && answers.quietError !== undefined) {
       return { exceptionDetails: { text: answers.quietError } };
@@ -660,6 +665,12 @@ function heldCdp(
   const was = (method: string, type?: string): boolean =>
     sent.some((s) => s.method === method && (type === undefined || s.params.type === type));
   return { cdp, sent, hold, was };
+}
+
+/** `Runtime.getProperties` of the list `keyHosts` gave: one object per element, then its length. */
+function listedHosts(list: readonly unknown[]) {
+  const indexes = list.map((_el, i) => ({ name: String(i), value: { type: 'object', objectId: `host-${i}` } }));
+  return { result: [...indexes, { name: 'length', value: { type: 'number', value: list.length } }] };
 }
 
 const isInfo = (method: string, params: Record<string, unknown>): boolean =>
@@ -2164,11 +2175,13 @@ describe('P-1: the Enter of a type goes only to the field the text went into', (
       scrolls: () => false,
     };
     let agent: PageAgent | null = null;
+    let hosts: unknown[] = [];
     const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
     const send = async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
       sent.push({ method, params });
       if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
       if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+      if (method === 'Runtime.getProperties') return listedHosts(hosts);
       if (method !== 'Runtime.evaluate') return {};
       const expression = String(params.expression);
       if (expression.includes('globalThis.__mlx =')) {
@@ -2178,6 +2191,10 @@ describe('P-1: the Enter of a type goes only to the field the text went into', (
       if (expression.startsWith('__mlx.quiet(')) return { result: { value: true } };
       // oxlint-disable-next-line no-implied-eval -- runs MAIN's expression on the page agent, as the isolated world does.
       const ran = new Function('__mlx', `return ${expression};`)(agent) as unknown;
+      if (expression.startsWith('__mlx.keyHosts(')) {
+        hosts = ran as unknown[];
+        return { result: { objectId: 'hosts-1' } };
+      }
       if (params.returnByValue === false) return { result: ran === null ? { value: null } : { objectId: 'node-1' } };
       return { result: { value: ran } };
     };
@@ -2241,6 +2258,7 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
       scrolls: () => false,
     };
     let agent: PageAgent | null = null;
+    let hosts: unknown[] = [];
     const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
     const holds: Array<{ match: (method: string, params: Record<string, unknown>) => boolean; until: Promise<void> }> =
       [];
@@ -2250,6 +2268,7 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
       if (at !== -1) await holds.splice(at, 1)[0]!.until;
       if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
       if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+      if (method === 'Runtime.getProperties') return listedHosts(hosts);
       if (method !== 'Runtime.evaluate') return {};
       const expression = String(params.expression);
       if (expression.includes('globalThis.__mlx =')) {
@@ -2259,6 +2278,10 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
       if (expression.startsWith('__mlx.quiet(')) return { result: { value: true } };
       // oxlint-disable-next-line no-implied-eval -- runs MAIN's expression on the page agent, as the isolated world does.
       const ran = new Function('__mlx', `return ${expression};`)(agent) as unknown;
+      if (expression.startsWith('__mlx.keyHosts(')) {
+        hosts = ran as unknown[];
+        return { result: { objectId: 'hosts-1' } };
+      }
       if (params.returnByValue === false) return { result: ran === null ? { value: null } : { objectId: 'node-1' } };
       return { result: { value: ran } };
     };
@@ -6287,6 +6310,29 @@ describe('R17 P-3: a Tab as page events moves the focus only where MAIN sees the
     expect(await page.driver.run(enter, fakeControl({ focus: async () => 'f-1' }))).toMatchObject({ ok: false });
     expect(page.keys()).toEqual([]);
     expect(page.seen).toEqual([]);
+  });
+
+  it('R18 P-3: opaque focus: a key as page events while the focus is inside a closed shadow root is refused before its key down', async () => {
+    for (const key of ['Enter', 'Space', 'Escape', 'ArrowDown'] as const) {
+      const page = shadowForm(PAY, { '#card': '<iframe title="Card"></iframe><input id="number">' });
+      page.inner('#card', '#number').focus();
+      expect(page.win.document.activeElement).toBe(page.q('#card'));
+      // Peek declines the focus: the key goes as page events.
+      const op: AgentTabOp = { kind: 'press', key, origin: 'https://example.com' };
+      expect([key, await page.driver.run(op, fakeControl())]).toMatchObject([
+        key,
+        { ok: false, code: 'not-clickable' },
+      ]);
+      expect(page.seen).toEqual([]);
+      expect(page.keys()).toEqual([]);
+    }
+  });
+
+  it('R18 P-3: a key as page events on a custom element Chromium finds no closed shadow root on still goes', async () => {
+    const page = shadowForm(PAY, {});
+    page.q('#card').focus();
+    expect(await page.driver.run(enter, fakeControl())).toMatchObject({ ok: true });
+    expect(page.seen).toEqual(['keydown:Enter']);
   });
 
   it('R17 P-3: opaque next stop: Tab whose next stop is a closed-shadow host is refused, with no event', async () => {

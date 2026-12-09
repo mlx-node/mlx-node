@@ -126,17 +126,19 @@ export interface PageAgent {
    * no event sent, when the form has no submit button and more than one field that takes Enter, where the browser would
    * submit nothing and the page's own key handlers decide; also when `typed` is given and the focus is no longer on it,
    * for a Tab whose focus or next stop is in a document or shadow root this world cannot read, or meets an element
-   * {@link tabHosts} did not name, or whose page has several modal dialogs open and none known on top, and for a focused
+   * {@link keyHosts} did not name, or whose page has several modal dialogs open and none known on top, for any key whose
+   * focused element may hold a closed shadow root and was not named by the last {@link keyHosts}, and for a focused
    * element a hit test does not find on top of several.
    * Any other key clicks or scrolls only where the browser's own would, and not once the page cancelled its events.
    */
   pageKey(key: PageKey, typed?: number): { done: 'focus' | 'submit' | 'keys' | 'none' | 'refused' };
   /**
-   * The elements a Tab from the focus would meet that may hold a closed shadow root, which this world sees as none:
-   * MAIN asks Chromium about each, and sends the Tab only when none holds one. {@link pageKey} refuses a Tab that
-   * meets an element the last call did not name.
+   * The elements the key `name` (a key of `keys.ts`) as page events would meet that may hold a closed shadow root,
+   * which this world sees as none, where the browser's own key would go in: the focused element, and for a Tab those it
+   * passes and its next stop. MAIN asks Chromium about each, and sends the key only when none holds one. {@link pageKey}
+   * refuses a key that meets an element the last call did not name.
    */
-  tabHosts(back: boolean): Element[];
+  keyHosts(name: string): Element[];
   /**
    * The element a real key reaches, in this document or a frame of its own origin; null when the focus is in a frame
    * or embed this world cannot read, which a real key would reach instead. {@link keyStill} checks against it.
@@ -1682,12 +1684,18 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return { to: next.to, hosts };
   }
 
-  /** The elements of the last {@link tabHosts}, which MAIN found to hold no closed shadow root before the Tab. */
-  let tabChecked: Element[] | null = null;
+  /** The elements of the last {@link keyHosts}, which MAIN found to hold no closed shadow root before the key. */
+  let keyChecked: Element[] | null = null;
 
-  function tabHosts(back: boolean): Element[] {
-    tabChecked = tabPlan(activeDeep(), back)?.hosts ?? [];
-    return tabChecked;
+  function keyHosts(name: string): Element[] {
+    const active = activeDeep();
+    const target = active ?? document.body;
+    const hosts = mayHideRoot(target) ? [target] : [];
+    if (name === 'Tab' || name === 'Shift+Tab') {
+      for (const el of tabPlan(active, name === 'Shift+Tab')?.hosts ?? []) if (!hosts.includes(el)) hosts.push(el);
+    }
+    keyChecked = hosts;
+    return hosts;
   }
 
   /**
@@ -1816,6 +1824,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
   }
 
   function pageKey(key: PageKey, typed?: number): { done: 'focus' | 'submit' | 'keys' | 'none' | 'refused' } {
+    const checked = keyChecked;
+    keyChecked = null;
     const active = activeDeep();
     if (typed !== undefined && !onTyped(active, typed)) return { done: 'refused' };
     // The page's handlers between the events can give the typed field another role or name.
@@ -1824,10 +1834,10 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     // `document.body` is null in a document with no body. The focus in a document this world cannot read takes the
     // key there; page events here would go to the frame's element in this one.
     if (target !== null && (keyBlocked(target) || OPAQUE_TAGS.has(target.localName))) return { done: 'refused' };
+    // Focus inside a closed shadow root shows here as its host, where page events would go instead.
+    if (mayHideRoot(target) && (checked === null || !checked.includes(target))) return { done: 'refused' };
     if (key.name === 'Tab' || key.name === 'Shift+Tab') {
       const back = key.name === 'Shift+Tab';
-      const checked = tabChecked;
-      tabChecked = null;
       // Only a plan whose elements MAIN checked for a closed shadow root this world cannot see into.
       const seen = (plan: ReturnType<typeof tabPlan>): plan is NonNullable<typeof plan> =>
         plan !== undefined && plan.hosts.every((el) => checked !== null && checked.includes(el));
@@ -1969,7 +1979,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     capturedAway,
     type,
     pageKey,
-    tabHosts,
+    keyHosts,
     keyTarget,
     keyStill,
     quiet,

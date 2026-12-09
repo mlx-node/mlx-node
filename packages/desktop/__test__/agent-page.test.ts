@@ -2,7 +2,7 @@ import { Window } from 'happy-dom';
 import { describe, expect, it } from 'vite-plus/test';
 
 import { readAgentTabReply } from '../../dashboard/src/chat/browser-host/reply.js';
-import type { Walk, WalkItem } from '../../dashboard/src/chat/browser/main-wire.js';
+import type { BrowserKey, Walk, WalkItem } from '../../dashboard/src/chat/browser/main-wire.js';
 import { PAGE_CAPS } from '../src/main/agent-tabs/driver.js';
 import { pageKeyOf } from '../src/main/agent-tabs/keys.js';
 import { type Box, type Measure, type PageAgent, type PageCaps, pageAgent } from '../src/main/agent-tabs/page-agent.js';
@@ -59,9 +59,9 @@ function shown(role: string, name: string) {
   return { role, name, whole: expect.any(String) };
 }
 
-/** A Tab as MAIN sends it: once Chromium found no closed shadow root on the elements the page agent named for it. */
-function tabKey(agent: PageAgent, name: 'Tab' | 'Shift+Tab', typed?: number) {
-  agent.tabHosts(name === 'Shift+Tab');
+/** A key as MAIN sends it: once Chromium found no closed shadow root on the elements the page agent named for it. */
+function mainKey(agent: PageAgent, name: BrowserKey, typed?: number) {
+  agent.keyHosts(name);
   return agent.pageKey(pageKeyOf(name), typed);
 }
 
@@ -1063,10 +1063,10 @@ describe('page agent keys', () => {
   it('moves focus on Tab and Shift+Tab', () => {
     const { agent, q, doc } = page('<input id="a"><a href="/x" id="b">x</a><button id="c">c</button>');
     q('#a').focus();
-    expect(tabKey(agent, 'Tab')).toEqual({ done: 'focus' });
+    expect(mainKey(agent, 'Tab')).toEqual({ done: 'focus' });
     expect(doc.activeElement?.id).toBe('b');
-    tabKey(agent, 'Shift+Tab');
-    tabKey(agent, 'Shift+Tab');
+    mainKey(agent, 'Shift+Tab');
+    mainKey(agent, 'Shift+Tab');
     expect(doc.activeElement?.id).toBe('c');
   });
 
@@ -1078,7 +1078,7 @@ describe('page agent keys', () => {
       submitted += 1;
     });
     q('#q').focus();
-    expect(agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'submit' });
+    expect(mainKey(agent, 'Enter')).toEqual({ done: 'submit' });
     expect(submitted).toBe(1);
   });
 
@@ -1101,7 +1101,7 @@ describe('page agent keys', () => {
     const clicked: string[] = [];
     q('#preview').addEventListener('click', () => clicked.push('preview'));
     q('#q').focus();
-    expect(agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'submit' });
+    expect(mainKey(agent, 'Enter')).toEqual({ done: 'submit' });
     expect(submits).toEqual([q('#preview')]);
     expect(clicked).toEqual(['preview']);
     expect((submits[0] as HTMLButtonElement).formAction).toBe('https://example.com/preview');
@@ -1112,7 +1112,7 @@ describe('page agent keys', () => {
       '<form><input id="q"><button disabled>Send</button><button>Other</button></form>',
     );
     q('#q').focus();
-    expect(agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'none' });
+    expect(mainKey(agent, 'Enter')).toEqual({ done: 'none' });
     expect(submits).toEqual([]);
   });
 
@@ -1121,13 +1121,13 @@ describe('page agent keys', () => {
       '<form><input id="user"><input id="pass" type="password"><button type="button">Go</button></form>',
     );
     two.q('#user').focus();
-    expect(two.agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'refused' });
+    expect(mainKey(two.agent, 'Enter')).toEqual({ done: 'refused' });
     expect(two.submits).toEqual([]);
     const one = form(
       '<form><input id="q" type="search"><input type="checkbox"><button type="reset">Clear</button></form>',
     );
     one.q('#q').focus();
-    expect(one.agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'submit' });
+    expect(mainKey(one.agent, 'Enter')).toEqual({ done: 'submit' });
     expect(one.submits).toEqual([null]);
   });
 
@@ -1136,7 +1136,7 @@ describe('page agent keys', () => {
       '<button form="f" id="outside">Outside</button><form id="f"><input id="q"><button id="inside">Inside</button></form>',
     );
     q('#q').focus();
-    expect(agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'submit' });
+    expect(mainKey(agent, 'Enter')).toEqual({ done: 'submit' });
     expect(submits).toEqual([q('#outside')]);
   });
 
@@ -1157,18 +1157,18 @@ describe('page agent keys', () => {
     q('#q').addEventListener('keydown', (event) => {
       if ((event as KeyboardEvent).key === 'Enter') event.preventDefault();
     });
-    expect(agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'keys' });
+    expect(mainKey(agent, 'Enter')).toEqual({ done: 'keys' });
     expect(submits).toEqual([]);
     expect(seen).toEqual(['down:Enter', 'up:Enter']);
   });
 
   it('S2-2: Enter in a field sends its key down first, then submits as before, then its key up', () => {
     const { agent, q, submits, seen } = keyed('<form><input id="q"><button id="go">Search</button></form>');
-    expect(agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'submit' });
+    expect(mainKey(agent, 'Enter')).toEqual({ done: 'submit' });
     expect(submits).toEqual([q('#go')]);
     expect(seen).toEqual(['down:Enter', 'click', 'up:Enter']);
     const refused = keyed('<form><input id="q"><input id="other"></form>');
-    expect(refused.agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'refused' });
+    expect(mainKey(refused.agent, 'Enter')).toEqual({ done: 'refused' });
     expect(refused.seen).toEqual([]);
   });
 
@@ -1192,16 +1192,16 @@ describe('page agent keys', () => {
 
   it("P-2: Enter does not submit another form when the page's key down moves the default button to it", () => {
     const { agent, submits } = twoForms((q) => q('#b').prepend(q('#go')));
-    expect(agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'submit' });
+    expect(mainKey(agent, 'Enter')).toEqual({ done: 'submit' });
     expect(submits).toEqual(['#a:none']);
   });
 
   it("P-2: Enter is refused when the page's key down moves the field to another form or out of the page", () => {
     const moved = twoForms((q) => q('#b').append(q('#q')));
-    expect(moved.agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'refused' });
+    expect(mainKey(moved.agent, 'Enter')).toEqual({ done: 'refused' });
     expect(moved.submits).toEqual([]);
     const gone = twoForms((q) => q('#q').remove());
-    expect(gone.agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'refused' });
+    expect(mainKey(gone.agent, 'Enter')).toEqual({ done: 'refused' });
     expect(gone.submits).toEqual([]);
   });
 
@@ -1216,10 +1216,10 @@ describe('page agent keys', () => {
     q('#other').focus();
     expect(agent.keyTarget(search)).toBeNull();
     expect(agent.keyTarget()).toBe(q('#other'));
-    expect(agent.pageKey(pageKeyOf('Enter'), search)).toEqual({ done: 'refused' });
+    expect(mainKey(agent, 'Enter', search)).toEqual({ done: 'refused' });
     expect(submits).toEqual([]);
     q('#q').focus();
-    expect(agent.pageKey(pageKeyOf('Enter'), search)).toEqual({ done: 'submit' });
+    expect(mainKey(agent, 'Enter', search)).toEqual({ done: 'submit' });
     q('#inner').setAttribute('aria-label', 'Inner');
     q('#inner').setAttribute('role', 'textbox');
     const inner = ref('Inner');
@@ -1238,7 +1238,7 @@ describe('page agent keys', () => {
     expect(agent.type(search, 'cats')).toMatchObject({ ok: true });
     q('#q').setAttribute('aria-label', 'Search all');
     expect(agent.keyTarget(search)).toBeNull();
-    expect(agent.pageKey(pageKeyOf('Enter'), search)).toEqual({ done: 'refused' });
+    expect(mainKey(agent, 'Enter', search)).toEqual({ done: 'refused' });
     q('#q').setAttribute('aria-label', 'Search');
     expect(agent.keyTarget(search)).toBe(q('#q'));
     expect(agent.keyStill()).toBe('focused');
@@ -1259,7 +1259,7 @@ describe('page agent keys', () => {
     button.addEventListener('keyup', (event) => seen.push(`up:${(event as KeyboardEvent).key}`));
     button.addEventListener('click', () => seen.push('click'));
     button.focus();
-    expect(agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'keys' });
+    expect(mainKey(agent, 'Enter')).toEqual({ done: 'keys' });
     expect(seen).toEqual(['down:Enter', 'click', 'up:Enter']);
   });
 
@@ -1275,7 +1275,7 @@ describe('page agent keys', () => {
       const p = clicks(html);
       const seen: string[] = [];
       for (const type of ['keydown', 'keypress', 'keyup', 'click']) p.el.addEventListener(type, () => seen.push(type));
-      p.agent.pageKey(pageKeyOf(key));
+      mainKey(p.agent, key);
       return [html, key, seen];
     });
     expect(got).toEqual(cases);
@@ -1292,7 +1292,7 @@ describe('page agent keys', () => {
     });
     q('#pub').addEventListener('keyup', () => q('#pub').setAttribute('formaction', '/publish'));
     q('#pub').focus();
-    agent.pageKey(pageKeyOf('Enter'));
+    mainKey(agent, 'Enter');
     expect(sent).toEqual(['/preview']);
     q('#link').addEventListener('click', (event) => {
       event.preventDefault();
@@ -1300,7 +1300,7 @@ describe('page agent keys', () => {
     });
     q('#link').addEventListener('keyup', () => q('#link').setAttribute('href', '#two'));
     q('#link').focus();
-    agent.pageKey(pageKeyOf('Enter'));
+    mainKey(agent, 'Enter');
     expect(sent).toEqual(['/preview', '#one']);
   });
 
@@ -1322,7 +1322,7 @@ describe('page agent keys', () => {
     el.addEventListener('keydown', (event) => {
       if ((event as KeyboardEvent).key === 'Enter') el.click();
     });
-    expect(agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'keys' });
+    expect(mainKey(agent, 'Enter')).toEqual({ done: 'keys' });
     expect(count()).toBe(1);
   });
 
@@ -1347,7 +1347,7 @@ describe('page agent keys', () => {
     ];
     const got = cases.map(([html, key]) => {
       const p = clicks(html);
-      p.agent.pageKey(pageKeyOf(key));
+      mainKey(p.agent, key);
       return [html, key, p.clicks()];
     });
     expect(got).toEqual(cases);
@@ -1365,14 +1365,14 @@ describe('page agent keys', () => {
   it('R10 M2: a cancelled key press keeps a button and a form from Enter, as a real Enter (probed on Electron 45.5.0)', () => {
     const button = clicks('<button id="t">Send</button>');
     button.el.addEventListener('keypress', (event) => event.preventDefault());
-    button.agent.pageKey(pageKeyOf('Enter'));
+    mainKey(button.agent, 'Enter');
     expect(button.clicks()).toBe(0);
     const { agent, q, submits } = form('<form><input id="q"><button>Search</button></form>');
     q('#q').addEventListener('keypress', (event) => {
       if ((event as KeyboardEvent).key === 'Enter') event.preventDefault();
     });
     q('#q').focus();
-    expect(agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'keys' });
+    expect(mainKey(agent, 'Enter')).toEqual({ done: 'keys' });
     expect(submits).toEqual([]);
   });
 
@@ -1380,7 +1380,7 @@ describe('page agent keys', () => {
     const button = clicks('<button id="t">Send</button>');
     const scrolled = scrolls(button);
     button.el.addEventListener('keypress', (event) => event.preventDefault());
-    button.agent.pageKey(pageKeyOf('Space'));
+    mainKey(button.agent, 'Space');
     expect(button.clicks()).toBe(1);
     expect(scrolled()).toEqual([]);
   });
@@ -1389,7 +1389,7 @@ describe('page agent keys', () => {
     const button = clicks('<button id="t">Send</button>');
     const scrolled = scrolls(button);
     button.el.addEventListener('keyup', (event) => event.preventDefault());
-    button.agent.pageKey(pageKeyOf('Space'));
+    mainKey(button.agent, 'Space');
     expect(button.clicks()).toBe(0);
     expect(scrolled()).toEqual([]);
   });
@@ -1409,7 +1409,7 @@ describe('page agent keys', () => {
     const got = cases.map(([html, key]) => {
       const p = clicks(html);
       const scrolled = scrolls(p);
-      p.agent.pageKey(pageKeyOf(key));
+      mainKey(p.agent, key);
       return [html, key, scrolled()];
     });
     expect(got).toEqual(cases);
@@ -1432,14 +1432,14 @@ describe('page agent keys', () => {
   it('R13 P-4: Tab from a field of a same-origin frame goes to its next field, never to a form outside it', () => {
     const f = framedForm('<input id="one" aria-label="Card"><input id="two" aria-label="Expiry">');
     f.focusIn('#one');
-    expect(tabKey(f.agent, 'Tab')).toEqual({ done: 'focus' });
+    expect(mainKey(f.agent, 'Tab')).toEqual({ done: 'focus' });
     expect([f.frame.document.activeElement?.id, f.doc.activeElement?.localName]).toEqual(['two', 'iframe']);
     // Past the frame's last field the order goes on after the frame, as the browser's own does.
-    expect(tabKey(f.agent, 'Tab')).toEqual({ done: 'focus' });
+    expect(mainKey(f.agent, 'Tab')).toEqual({ done: 'focus' });
     expect(f.doc.activeElement?.id).toBe('after');
     // The frame here is a window of its own, so its focus does not reach the top document as Chromium's does.
     f.frame.document.activeElement?.blur();
-    expect(tabKey(f.agent, 'Shift+Tab')).toEqual({ done: 'focus' });
+    expect(mainKey(f.agent, 'Shift+Tab')).toEqual({ done: 'focus' });
     expect(f.frame.document.activeElement?.id).toBe('two');
   });
 
@@ -1450,7 +1450,7 @@ describe('page agent keys', () => {
     const order: string[] = [];
     (root.querySelector('#a') as HTMLElement).focus();
     for (let i = 0; i < 3; i += 1) {
-      tabKey(agent, 'Tab');
+      mainKey(agent, 'Tab');
       order.push(root.activeElement?.id ?? doc.activeElement?.id ?? '');
     }
     expect(order).toEqual(['light', 'b', 'before']);
@@ -1462,10 +1462,10 @@ describe('page agent keys', () => {
     const seen: string[] = [];
     f.fq('#one').addEventListener('keydown', () => seen.push('down'));
     f.focusIn('#one');
-    expect(tabKey(f.agent, 'Tab')).toEqual({ done: 'refused' });
+    expect(mainKey(f.agent, 'Tab')).toEqual({ done: 'refused' });
     expect([seen, f.frame.document.activeElement?.id, f.doc.activeElement?.localName]).toEqual([[], 'one', 'iframe']);
     f.q('#ad').focus();
-    expect(tabKey(f.agent, 'Shift+Tab')).toEqual({ done: 'refused' });
+    expect(mainKey(f.agent, 'Shift+Tab')).toEqual({ done: 'refused' });
     expect(f.doc.activeElement?.id).toBe('ad');
   });
 
@@ -1481,9 +1481,9 @@ describe('page agent keys', () => {
     p.doc.addEventListener('keydown', () => seen.push('page'));
     field.focus();
     p.q('object').focus();
-    p.agent.pageKey(pageKeyOf('Escape'));
+    mainKey(p.agent, 'Escape');
     p.q('#ad').focus();
-    expect(p.agent.pageKey(pageKeyOf('Escape'))).toEqual({ done: 'refused' });
+    expect(mainKey(p.agent, 'Escape')).toEqual({ done: 'refused' });
     expect(seen).toEqual(['field']);
   });
 
@@ -1496,7 +1496,7 @@ describe('page agent keys', () => {
     });
     q('#trap').focus();
     // MAIN found no closed shadow root on the two elements: a div can hold one.
-    expect(agent.tabHosts(false).map((el) => el.id)).toEqual(['trap', 'after']);
+    expect(agent.keyHosts('Tab').map((el) => el.id)).toEqual(['trap', 'after']);
     agent.pageKey(pageKeyOf('Tab'));
     expect(doc.activeElement?.id).toBe('trap');
     expect(seen).toEqual(['down:Tab']);
@@ -1507,20 +1507,20 @@ describe('page agent keys', () => {
       '<input id="a"><div id="d"><span id="s">t</span><b>x</b></div><x-card id="x"></x-card><input id="b">',
     );
     q('#a').focus();
-    expect(agent.tabHosts(false).map((el) => el.id)).toEqual(['d', 's', 'x']);
+    expect(agent.keyHosts('Tab').map((el) => el.id)).toEqual(['d', 's', 'x']);
     q('#b').focus();
-    expect(agent.tabHosts(true).map((el) => el.id)).toEqual(['x', 's', 'd']);
+    expect(agent.keyHosts('Shift+Tab').map((el) => el.id)).toEqual(['x', 's', 'd']);
     // One with an open shadow root is seen into, and its own stops count.
     q('#x').attachShadow({ mode: 'open' }).innerHTML = '<input id="in">';
     q('#a').focus();
-    expect(agent.tabHosts(false).map((el) => el.id)).toEqual(['d', 's']);
+    expect(agent.keyHosts('Tab').map((el) => el.id)).toEqual(['d', 's']);
     for (const [count, done] of [
       [128, 'focus'],
       [129, 'refused'],
     ] as const) {
       const many = page(`<input id="a">${'<span>t</span>'.repeat(count)}<input id="b">`);
       many.q('#a').focus();
-      expect([count, tabKey(many.agent, 'Tab'), many.doc.activeElement?.id]).toEqual([
+      expect([count, mainKey(many.agent, 'Tab'), many.doc.activeElement?.id]).toEqual([
         count,
         { done },
         done === 'focus' ? 'b' : 'a',
@@ -1534,28 +1534,47 @@ describe('page agent keys', () => {
     p.doc.addEventListener('keydown', () => seen.push('down'));
     p.q('#a').focus();
     expect(p.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'refused' });
-    expect(p.agent.tabHosts(false).map((el) => el.id)).toEqual(['a', 'b']);
+    expect(p.agent.keyHosts('Tab').map((el) => el.id)).toEqual(['a', 'b']);
     p.q('#b').focus();
     expect(p.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'refused' });
     expect([seen, p.doc.activeElement?.id]).toEqual([[], 'b']);
     // Each check is good for one Tab.
     p.q('#a').focus();
-    p.agent.tabHosts(false);
+    p.agent.keyHosts('Tab');
     expect(p.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'focus' });
     expect(p.agent.pageKey(pageKeyOf('Shift+Tab'))).toEqual({ done: 'refused' });
     expect(p.doc.activeElement?.id).toBe('b');
     p.q('#a').focus();
-    p.agent.tabHosts(false);
+    p.agent.keyHosts('Tab');
     p.q('#a').addEventListener('keydown', () => p.q('#b').focus());
     expect(p.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'keys' });
     expect(p.doc.activeElement?.id).toBe('b');
+  });
+
+  it('R18 P-3: any key as page events goes only to a focused element MAIN checked for a closed shadow root, once per check', () => {
+    const p = page('<x-card id="card" tabindex="0">card</x-card><input id="field" aria-label="Field">');
+    const seen: string[] = [];
+    p.doc.addEventListener('keydown', (event) => seen.push((event as KeyboardEvent).key));
+    p.q('#card').focus();
+    expect(p.agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'refused' });
+    expect(p.agent.keyHosts('Enter').map((el) => el.id)).toEqual(['card']);
+    expect(p.agent.pageKey(pageKeyOf('Escape'))).toEqual({ done: 'keys' });
+    expect(p.agent.pageKey(pageKeyOf('Escape'))).toEqual({ done: 'refused' });
+    // No focus: the body takes the key, and it may hold a closed shadow root too.
+    p.q('#card').blur();
+    expect(p.agent.keyHosts('Escape').map((el) => el.localName)).toEqual(['body']);
+    // A field cannot hold a shadow root: nothing to check.
+    p.q('#field').focus();
+    expect(p.agent.keyHosts('Escape')).toEqual([]);
+    expect(p.agent.pageKey(pageKeyOf('Escape'))).toEqual({ done: 'keys' });
+    expect(seen).toEqual(['Escape', 'Escape']);
   });
 
   it('R10 M3: a key whose key down moved the focus does not click the button it was sent to (probed on Electron 45.5.0)', () => {
     for (const key of ['Enter', 'Space'] as const) {
       const p = clicks('<button id="t">Next</button><input id="field">');
       p.el.addEventListener('keydown', () => p.q('#field').focus());
-      p.agent.pageKey(pageKeyOf(key));
+      mainKey(p.agent, key);
       expect([key, p.clicks()]).toEqual([key, 0]);
     }
   });
@@ -1566,7 +1585,7 @@ describe('page agent keys', () => {
     );
     q('#q').addEventListener('keydown', () => q('textarea').focus());
     q('#q').focus();
-    expect(agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'keys' });
+    expect(mainKey(agent, 'Enter')).toEqual({ done: 'keys' });
     expect(submits).toEqual([]);
   });
 
@@ -1600,7 +1619,7 @@ describe('page agent keys', () => {
         seen.push('submit');
       });
       el.focus();
-      p.agent.pageKey(pageKeyOf(key));
+      mainKey(p.agent, key);
       return [html, key, moves, seen];
     });
     expect(got).toEqual(cases);
@@ -1613,8 +1632,8 @@ describe('page agent keys', () => {
     typedInto.q('#q').addEventListener('keydown', () => keys.push('down'));
     typedInto.q('#q').focus();
     typedInto.q('#step').setAttribute('inert', '');
-    expect(typedInto.agent.pageKey(pageKeyOf('Enter'), ref)).toEqual({ done: 'refused' });
-    expect(typedInto.agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'refused' });
+    expect(mainKey(typedInto.agent, 'Enter', ref)).toEqual({ done: 'refused' });
+    expect(mainKey(typedInto.agent, 'Enter')).toEqual({ done: 'refused' });
     expect([keys, typedInto.submits]).toEqual([[], []]);
 
     const during: Array<[string, (el: HTMLElement) => void]> = [
@@ -1628,7 +1647,7 @@ describe('page agent keys', () => {
       for (const type of ['keydown', 'keypress', 'keyup', 'click']) el.addEventListener(type, () => seen.push(type));
       el.addEventListener('keydown', () => change(el));
       el.focus();
-      p.agent.pageKey(pageKeyOf('Enter'));
+      mainKey(p.agent, 'Enter');
       return [name, seen];
     });
     expect(got).toEqual(during.map(([name]) => [name, ['keydown']]));
@@ -1641,7 +1660,7 @@ describe('page agent keys', () => {
       before.q('#t').addEventListener(type, () => seen.push(type));
     before.q('#t').focus();
     before.q('#box').style.setProperty('visibility', 'hidden');
-    expect(before.agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'refused' });
+    expect(mainKey(before.agent, 'Enter')).toEqual({ done: 'refused' });
     expect(seen).toEqual([]);
 
     const during = page('<div id="box"><button id="t">b</button></div>');
@@ -1650,7 +1669,7 @@ describe('page agent keys', () => {
       during.q('#t').addEventListener(type, () => got.push(type));
     during.q('#t').addEventListener('keydown', () => during.q('#box').style.setProperty('visibility', 'hidden'));
     during.q('#t').focus();
-    during.agent.pageKey(pageKeyOf('Enter'));
+    mainKey(during.agent, 'Enter');
     expect(got).toEqual(['keydown']);
   });
 
@@ -1660,7 +1679,7 @@ describe('page agent keys', () => {
     q('#q').addEventListener('keyup', () => seen.push('up'));
     q('form').addEventListener('submit', () => q('#r').focus());
     q('#q').focus();
-    expect(agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'submit' });
+    expect(mainKey(agent, 'Enter')).toEqual({ done: 'submit' });
     expect(submits).toEqual([q('#go')]);
     expect(seen).toEqual([]);
   });
@@ -1708,14 +1727,14 @@ describe('R14 M2: with several modal dialogs open, the one on top is the one a h
   it('R14 M2: Tab moves inside the dialog on top, and is refused with no event when no dialog is known on top', () => {
     const top = stackedPage('second');
     top.q('#ok').focus();
-    expect(tabKey(top.agent, 'Tab')).toEqual({ done: 'focus' });
+    expect(mainKey(top.agent, 'Tab')).toEqual({ done: 'focus' });
     expect(top.doc.activeElement?.id).toBe('ok');
 
     const unknown = stackedPage('none');
     unknown.q('#ok').focus();
     const seen: string[] = [];
     unknown.q('#ok').addEventListener('keydown', () => seen.push('keydown'));
-    expect(tabKey(unknown.agent, 'Tab')).toEqual({ done: 'refused' });
+    expect(mainKey(unknown.agent, 'Tab')).toEqual({ done: 'refused' });
     expect([unknown.doc.activeElement?.id, seen]).toEqual(['ok', []]);
   });
 
@@ -1724,10 +1743,10 @@ describe('R14 M2: with several modal dialogs open, the one on top is the one a h
     p.q('#go').focus();
     const seen: string[] = [];
     for (const type of ['keydown', 'keyup', 'click']) p.q('#go').addEventListener(type, () => seen.push(type));
-    expect(p.agent.pageKey(pageKeyOf('Space'))).toEqual({ done: 'refused' });
+    expect(mainKey(p.agent, 'Space')).toEqual({ done: 'refused' });
     expect(seen).toEqual([]);
     p.state.hit = p.q('#go');
-    expect(p.agent.pageKey(pageKeyOf('Space'))).toEqual({ done: 'keys' });
+    expect(mainKey(p.agent, 'Space')).toEqual({ done: 'keys' });
     expect(seen).toEqual(['keydown', 'keyup', 'click']);
   });
 });
