@@ -1403,9 +1403,34 @@ describe('page agent keys', () => {
       if ((event as KeyboardEvent).key === 'Tab') event.preventDefault();
     });
     q('#trap').focus();
+    // MAIN found no closed shadow root on the two elements: a div can hold one.
+    expect(agent.tabHosts(false).map((el) => el.id)).toEqual(['trap', 'after']);
     agent.pageKey(pageKeyOf('Tab'));
     expect(doc.activeElement?.id).toBe('trap');
     expect(seen).toEqual(['down:Tab']);
+  });
+
+  it('R17 P-3: a Tab meets only elements MAIN checked for a closed shadow root: none when the focus or the next stop changed since, or its key down moved them', () => {
+    const p = page('<div id="a" tabindex="0">a</div><div id="b" tabindex="0">b</div><div id="c" tabindex="0">c</div>');
+    const seen: string[] = [];
+    p.doc.addEventListener('keydown', () => seen.push('down'));
+    p.q('#a').focus();
+    expect(p.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'refused' });
+    expect(p.agent.tabHosts(false).map((el) => el.id)).toEqual(['a', 'b']);
+    p.q('#b').focus();
+    expect(p.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'refused' });
+    expect([seen, p.doc.activeElement?.id]).toEqual([[], 'b']);
+    // Each check is good for one Tab.
+    p.q('#a').focus();
+    p.agent.tabHosts(false);
+    expect(p.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'focus' });
+    expect(p.agent.pageKey(pageKeyOf('Shift+Tab'))).toEqual({ done: 'refused' });
+    expect(p.doc.activeElement?.id).toBe('b');
+    p.q('#a').focus();
+    p.agent.tabHosts(false);
+    p.q('#a').addEventListener('keydown', () => p.q('#b').focus());
+    expect(p.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'keys' });
+    expect(p.doc.activeElement?.id).toBe('b');
   });
 
   it('R10 M3: a key whose key down moved the focus does not click the button it was sent to (probed on Electron 45.5.0)', () => {

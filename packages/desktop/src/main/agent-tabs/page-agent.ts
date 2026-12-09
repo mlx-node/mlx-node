@@ -116,11 +116,18 @@ export interface PageAgent {
    * cancels its key down or key press (`keys`), and `none` when the form's default button is disabled; `refused`, with
    * no event sent, when the form has no submit button and more than one field that takes Enter, where the browser would
    * submit nothing and the page's own key handlers decide; also when `typed` is given and the focus is no longer on it,
-   * for a Tab whose focus or next stop is in a document or shadow root this world cannot read, or whose page has several
-   * modal dialogs open and none known on top, and for a focused element a hit test does not find on top of several.
+   * for a Tab whose focus or next stop is in a document or shadow root this world cannot read, or meets an element
+   * {@link tabHosts} did not name, or whose page has several modal dialogs open and none known on top, and for a focused
+   * element a hit test does not find on top of several.
    * Any other key clicks or scrolls only where the browser's own would, and not once the page cancelled its events.
    */
   pageKey(key: PageKey, typed?: number): { done: 'focus' | 'submit' | 'keys' | 'none' | 'refused' };
+  /**
+   * The elements a Tab from the focus would meet that may hold a closed shadow root, which this world sees as none:
+   * MAIN asks Chromium about each, and sends the Tab only when none holds one. {@link pageKey} refuses a Tab that
+   * meets an element the last call did not name.
+   */
+  tabHosts(back: boolean): Element[];
   /**
    * The element a real key reaches, in this document or a frame of its own origin; null when the focus is in a frame
    * or embed this world cannot read, which a real key would reach instead. {@link keyStill} checks against it.
@@ -262,6 +269,27 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
   const FRAME_DEPTH_MAX = 2;
   /** Elements that hold a document of their own: one {@link deepHit} stops at holds a document it could not check. */
   const OPAQUE_TAGS = new Set(['iframe', 'frame', 'object', 'embed', 'fencedframe', 'portal']);
+  /** The built-in elements `attachShadow` takes; custom elements take it too. */
+  const SHADOW_HOST_TAGS = new Set([
+    'article',
+    'aside',
+    'blockquote',
+    'body',
+    'div',
+    'footer',
+    'h1',
+    'h2',
+    'h3',
+    'h4',
+    'h5',
+    'h6',
+    'header',
+    'main',
+    'nav',
+    'p',
+    'section',
+    'span',
+  ]);
 
   const refOf = new WeakMap<Element, number>();
   const byRef = new Map<number, WeakRef<Element>>();
@@ -1534,6 +1562,33 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return to.opaque ? undefined : to.el;
   }
 
+  /** An element this world sees with no shadow root that may hold a closed one: a name `attachShadow` takes. */
+  function mayHideRoot(el: Element | null): el is Element {
+    if (el === null || el.shadowRoot !== null) return false;
+    const tag = el.localName;
+    return SHADOW_HOST_TAGS.has(tag) || tag.includes('-');
+  }
+
+  /**
+   * A Tab from `from` as {@link nextStop} works it out, with the elements of it that may hold a closed shadow root,
+   * where the browser's own Tab would go in: the focus, which stands for one that holds it, and the next stop.
+   */
+  function tabPlan(from: Element | null, back: boolean): { to: HTMLElement | null; hosts: Element[] } | undefined {
+    const to = nextStop(from, back);
+    if (to === undefined) return undefined;
+    const hosts: Element[] = [];
+    for (const el of [from, to]) if (mayHideRoot(el) && !hosts.includes(el)) hosts.push(el);
+    return { to, hosts };
+  }
+
+  /** The elements of the last {@link tabHosts}, which MAIN found to hold no closed shadow root before the Tab. */
+  let tabChecked: Element[] | null = null;
+
+  function tabHosts(back: boolean): Element[] {
+    tabChecked = tabPlan(activeDeep(), back)?.hosts ?? [];
+    return tabChecked;
+  }
+
   /**
    * A focused element no key of the user reaches now: natively disabled, inert or hidden. The page's own key handlers
    * at the body take the keys of a page with no focus, a modal dialog's page too.
@@ -1666,12 +1721,18 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     if (target !== null && (keyBlocked(target) || OPAQUE_TAGS.has(target.localName))) return { done: 'refused' };
     if (key.name === 'Tab' || key.name === 'Shift+Tab') {
       const back = key.name === 'Shift+Tab';
+      const checked = tabChecked;
+      tabChecked = null;
+      // Only a plan whose elements MAIN checked for a closed shadow root this world cannot see into.
+      const seen = (plan: ReturnType<typeof tabPlan>): plan is NonNullable<typeof plan> =>
+        plan !== undefined && plan.hosts.every((el) => checked !== null && checked.includes(el));
       // A Tab whose next stop this world cannot work out goes nowhere: its events alone would move nothing.
-      if (nextStop(active, back) === undefined) return { done: 'refused' };
+      if (!seen(tabPlan(active, back))) return { done: 'refused' };
       // A page that cancels the key down keeps the focus where it is, as a focus trap does.
       const go = target === null || keyEvent(target, 'keydown', key);
       // Asked again: the key down's handlers can move the focus or change the page.
-      const to = go ? nextStop(activeDeep(), back) : undefined;
+      const plan = go ? tabPlan(activeDeep(), back) : undefined;
+      const to = seen(plan) ? plan.to : undefined;
       if (to !== null && to !== undefined) to.focus();
       if (target !== null) keyEvent(activeDeep() ?? target, 'keyup', key);
       return { done: go && to !== undefined ? 'focus' : 'keys' };
@@ -1802,6 +1863,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     hits,
     type,
     pageKey,
+    tabHosts,
     keyTarget,
     keyStill,
     quiet,

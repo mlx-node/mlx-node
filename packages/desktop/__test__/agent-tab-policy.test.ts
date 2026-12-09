@@ -6030,3 +6030,129 @@ describe('R16 M1: each mouse event of a click goes only where a hit test right b
     expect(sent.some(isMove)).toBe(false);
   });
 });
+
+describe('R17 P-3: a Tab as page events moves the focus only where MAIN sees the focus and the next stop', () => {
+  /**
+   * A real driver over the real page agent on a happy-dom page with `html`; each element of `closed` gets a closed
+   * shadow root holding `inner`. The debugger answers as Chromium's: an object of the world for a script that returns
+   * one, its own properties, and a node's shadow roots, closed ones included, which this world cannot see.
+   */
+  function shadowForm(html: string, closed: Record<string, string>) {
+    const win = new Window({ url: 'https://example.com/' });
+    win.document.body.innerHTML = html;
+    (win.document as unknown as { hasFocus(): boolean }).hasFocus = () => true;
+    const hosts = new Set<unknown>();
+    const roots = new Map<string, { querySelector(selector: string): HTMLElement | null }>();
+    for (const [selector, inner] of Object.entries(closed)) {
+      const host = win.document.querySelector(selector) as unknown as HTMLElement;
+      const root = host.attachShadow({ mode: 'closed' });
+      root.innerHTML = inner;
+      hosts.add(host);
+      roots.set(selector, root as unknown as { querySelector(selector: string): HTMLElement | null });
+    }
+    const measure: Measure = {
+      box: () => ({ left: 10, top: 10, width: 100, height: 20 }),
+      view: () => ({ w: 1000, h: 800, x: 0, y: 0 }),
+      shown: () => true,
+      cursor: () => 'auto',
+      at: () => null,
+      reveal: () => undefined,
+      scrolls: () => false,
+    };
+    let agent: PageAgent | null = null;
+    const objects = new Map<string, unknown>();
+    const wrap = (value: unknown): { objectId: string } | { value: null } => {
+      if (value === null || value === undefined) return { value: null };
+      const objectId = `obj-${objects.size + 1}`;
+      objects.set(objectId, value);
+      return { objectId };
+    };
+    const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const send = async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
+      sent.push({ method, params });
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+      if (method === 'DOM.describeNode') {
+        const node = objects.get(String(params.objectId));
+        return { node: hosts.has(node) ? { shadowRoots: [{ shadowRootType: 'closed' }] } : {} };
+      }
+      if (method === 'Runtime.getProperties') {
+        const list = objects.get(String(params.objectId)) as unknown[];
+        const indexes = list.map((value, i) => ({ name: String(i), value: wrap(value) }));
+        return { result: [...indexes, { name: 'length', value: { type: 'number', value: list.length } }] };
+      }
+      if (method === 'Runtime.callFunctionOn') {
+        const self = objects.get(String(params.objectId));
+        // oxlint-disable-next-line no-implied-eval -- runs MAIN's function on the node, as the isolated world does.
+        const fn = new Function(`return (${String(params.functionDeclaration)});`)() as (...a: unknown[]) => unknown;
+        const ran = fn.apply(self, []);
+        return { result: params.returnByValue === false ? wrap(ran) : { value: ran } };
+      }
+      if (method !== 'Runtime.evaluate') return {};
+      const expression = String(params.expression);
+      if (expression.includes('globalThis.__mlx =')) {
+        agent = pageAgent(win as unknown as globalThis.Window & typeof globalThis, PAGE_CAPS, measure);
+        return { result: { value: agent.doc } };
+      }
+      if (expression.startsWith('__mlx.quiet(')) return { result: { value: true } };
+      // oxlint-disable-next-line no-implied-eval -- runs MAIN's expression on the page agent, as the isolated world does.
+      const ran = new Function('__mlx', `return ${expression};`)(agent) as unknown;
+      return { result: params.returnByValue === false ? wrap(ran) : { value: ran } };
+    };
+    const driver = createDriver({
+      cdp: { send, sendNow: send, ready: async () => undefined },
+      page: fakePage(),
+      mode: () => 'chat',
+      dark: () => false,
+    });
+    const q = (selector: string): HTMLElement => win.document.querySelector(selector) as unknown as HTMLElement;
+    const inner = (host: string, selector: string): HTMLElement => roots.get(host)!.querySelector(selector)!;
+    const keys = (): unknown[] => sent.filter((s) => s.method === 'Input.dispatchKeyEvent').map((s) => s.params.type);
+    /** The key events the page saw, and its submits. */
+    const seen: string[] = [];
+    win.document.addEventListener('keydown', (event) =>
+      seen.push(`keydown:${(event as unknown as { key: string }).key}`),
+    );
+    win.document.addEventListener('submit', (event) => {
+      event.preventDefault();
+      seen.push('submit');
+    });
+    return { win, driver, q, inner, keys, seen };
+  }
+
+  const tab: AgentTabOp = { kind: 'press', key: 'Tab', origin: 'https://example.com' };
+  const enter: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+  const PAY =
+    '<form id="f"><input id="email" aria-label="Email"><x-card id="card" tabindex="0"></x-card><button id="pay">Pay</button></form>';
+
+  it('R17 P-3: opaque focus: Tab from the first field of a focusable closed-shadow host is refused, the submit button is not focused, and Enter is not sent', async () => {
+    const page = shadowForm(PAY, { '#card': '<input id="number"><input id="cvc">' });
+    page.inner('#card', '#number').focus();
+    // The page and this world see only the host as focused.
+    expect(page.win.document.activeElement).toBe(page.q('#card'));
+    expect(await page.driver.run(tab, fakeControl())).toMatchObject({ ok: false, code: 'not-clickable', reason: null });
+    expect(page.win.document.activeElement).not.toBe(page.q('#pay'));
+    expect(page.seen).toEqual([]);
+    expect(await page.driver.run(enter, fakeControl({ focus: async () => 'f-1' }))).toMatchObject({ ok: false });
+    expect(page.keys()).toEqual([]);
+    expect(page.seen).toEqual([]);
+  });
+
+  it('R17 P-3: opaque next stop: Tab whose next stop is a closed-shadow host is refused, with no event', async () => {
+    const page = shadowForm(PAY, { '#card': '<input id="number"><input id="cvc">' });
+    page.q('#email').focus();
+    expect(await page.driver.run(tab, fakeControl())).toMatchObject({ ok: false, code: 'not-clickable' });
+    expect(page.win.document.activeElement).toBe(page.q('#email'));
+    expect(page.seen).toEqual([]);
+  });
+
+  it('R17 P-3: Tab between fields with no closed shadow root around them still moves the focus', async () => {
+    const page = shadowForm(PAY, {});
+    page.q('#email').focus();
+    expect(await page.driver.run(tab, fakeControl())).toMatchObject({ ok: true });
+    expect(page.win.document.activeElement).toBe(page.q('#card'));
+    expect(await page.driver.run(tab, fakeControl())).toMatchObject({ ok: true });
+    expect(page.win.document.activeElement).toBe(page.q('#pay'));
+    expect(page.seen).toEqual(['keydown:Tab', 'keydown:Tab']);
+  });
+});

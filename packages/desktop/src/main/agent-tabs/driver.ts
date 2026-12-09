@@ -939,6 +939,47 @@ export function createDriver(deps: DriverDeps): Driver {
   }
 
   /**
+   * Whether a Tab as page events may go: Chromium finds no closed shadow root, which the page agent cannot see into, on
+   * any element the page agent names for it ({@link PageAgent.tabHosts}); false when that cannot be told.
+   */
+  async function tabClear(context: number, back: boolean): Promise<boolean> {
+    try {
+      const listId = await evaluateIn(context, `__mlx.tabHosts(${back})`, { byValue: false });
+      if (typeof listId !== 'string') return false;
+      const ids: string[] = [];
+      try {
+        const listed = await send<{ result?: Array<{ name: string; value?: { objectId?: string; value?: unknown } }> }>(
+          'Runtime.getProperties',
+          { objectId: listId, ownProperties: true },
+        );
+        let length = -1;
+        for (const property of listed.result ?? []) {
+          const id = property.value?.objectId;
+          if (property.name === 'length') length = Number(property.value?.value);
+          else if (id !== undefined && property.name === String(ids.length)) ids.push(id);
+        }
+        if (ids.length !== length) return false;
+        const nodes = await Promise.all(
+          ids.map((objectId) =>
+            send<{ node?: { shadowRoots?: Array<{ shadowRootType?: string }> } }>('DOM.describeNode', {
+              objectId,
+              depth: 0,
+            }),
+          ),
+        );
+        return nodes.every(
+          (described) => !(described.node?.shadowRoots ?? []).some((root) => root.shadowRootType === 'closed'),
+        );
+      } finally {
+        for (const objectId of [listId, ...ids])
+          void send('Runtime.releaseObject', { objectId }).catch(() => undefined);
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * Sends the key to the document of `hold`: null once it went, else why it did not; `refused` when the page events
    * could not send it the way the browser's own key would. `typed`: the ref a type wrote into, which the focus must
    * still be on, since the page's input handlers can move it into another form.
@@ -988,6 +1029,9 @@ export function createDriver(deps: DriverDeps): Driver {
     }
     await cdp.ready();
     const current = await ensureWorld();
+    if ((name === 'Tab' || name === 'Shift+Tab') && !(await tabClear(current.context, name === 'Shift+Tab'))) {
+      return 'refused';
+    }
     const why = recheck(hold, control);
     if (why !== null) return why;
     acted(control);
