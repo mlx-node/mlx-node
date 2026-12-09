@@ -675,7 +675,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     for (let i = marked.length - 1; i >= 0; i -= 1) {
       const el = marked[i]!;
       const role = firstWord(attr(el, 'role'));
-      if ((role === 'dialog' || role === 'alertdialog') && !hiddenByAttr(el) && m.shown(el) && m.box(el) !== null)
+      if ((role === 'dialog' || role === 'alertdialog') && !hiddenByAttr(el) && visible(el) && m.box(el) !== null)
         return el;
     }
     return null;
@@ -1438,7 +1438,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     } catch {
       // A DOM without the selector.
     }
-    return disabled || inert(el) || !m.shown(el);
+    return disabled || inert(el) || !visible(el);
   }
 
   /** One key event at `target`, as the browser's own key sends it: false when the page cancelled it. */

@@ -349,6 +349,16 @@ describe('page agent walk', () => {
     expect(controls(walk).map((c) => c.name)).toEqual(['Close', 'Email']);
   });
 
+  it('R13 M2: a modal CSS visibility hid is no modal, and the list keeps the page', () => {
+    const { agent } = page(`
+      <button>Behind</button>
+      <div role="dialog" aria-modal="true" aria-label="Sign in" style="visibility: hidden"><button>Close</button></div>
+    `);
+    const walk = agent.walk(1).walk;
+    expect(walk.modal).toBeNull();
+    expect(controls(walk).map((c) => c.name)).toContain('Behind');
+  });
+
   it('keeps refs across walks, never reuses one, and starts at the tab next ref', () => {
     const { agent, doc } = page('<button id="a">A</button><button id="b">B</button>');
     const first = agent.walk(40);
@@ -1334,6 +1344,26 @@ describe('page agent keys', () => {
       return [name, seen];
     });
     expect(got).toEqual(during.map(([name]) => [name, ['keydown']]));
+  });
+
+  it('R13 M2: a key sends no page event to a focused control CSS visibility hid, before or during the key', () => {
+    const before = page('<div id="box"><button id="t">b</button></div>');
+    const seen: string[] = [];
+    for (const type of ['keydown', 'keypress', 'keyup', 'click'])
+      before.q('#t').addEventListener(type, () => seen.push(type));
+    before.q('#t').focus();
+    before.q('#box').style.setProperty('visibility', 'hidden');
+    expect(before.agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'refused' });
+    expect(seen).toEqual([]);
+
+    const during = page('<div id="box"><button id="t">b</button></div>');
+    const got: string[] = [];
+    for (const type of ['keydown', 'keypress', 'keyup', 'click'])
+      during.q('#t').addEventListener(type, () => got.push(type));
+    during.q('#t').addEventListener('keydown', () => during.q('#box').style.setProperty('visibility', 'hidden'));
+    during.q('#t').focus();
+    during.agent.pageKey(pageKeyOf('Enter'));
+    expect(got).toEqual(['keydown']);
   });
 
   it("R12 P-1: Enter in a field sends no key up to it once its form's submit moved the focus", () => {
