@@ -1451,7 +1451,7 @@ describe('browser links in the address ledger', () => {
       const other = read.text.replace(ORDER, 'https://shop.example/orders/43');
       const cut = other.replace('Your orders', `${'w'.repeat(MAX_FIELD_CHARS - other.length - 1)} Your orders`);
       expect(cut).toHaveLength(MAX_FIELD_CHARS);
-      expect(ledgerAdds(cut)).toContainEqual({ text: expect.stringContaining('orders/43') });
+      expect(ledgerAdds(cut)).toContainEqual({ text: expect.stringContaining('orders/43'), headCut: false });
       const entries = [
         user,
         tool('c1', 'mlx_browser__browser_open', opened.text),

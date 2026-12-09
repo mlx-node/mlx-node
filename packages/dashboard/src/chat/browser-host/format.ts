@@ -450,8 +450,11 @@ export function readText(facts: PageFacts, read: AgentTabRead, offset: number, f
   return formatReadText({ url: facts.url, title: facts.title, part, body });
 }
 
-/** One address-ledger add of a browser result. */
-export type LedgerAdd = { url: string } | { text: string };
+/**
+ * One address-ledger add of a browser result: a page address, or a read part's body; `headCut` when the part starts
+ * past character 0, so its first line may begin inside a link's label.
+ */
+export type LedgerAdd = { url: string } | { text: string; headCut: boolean };
 
 /**
  * What the agent's `use_tool` writes after a result it cut at its MCP output cap (`mcp_truncate.rs`), the stored
@@ -490,7 +493,7 @@ export function ledgerAdds(text: string): LedgerAdd[] {
     const agentCut = result.body.indexOf(AGENT_CUT_NOTE);
     const kept = agentCut === -1 ? result.body : result.body.slice(0, agentCut);
     const body = withoutEdgeWords(kept, cuts.head, cuts.tail || agentCut !== -1);
-    if (body !== '') adds.push({ text: body });
+    if (body !== '') adds.push({ text: body, headCut: cuts.head });
   }
   return adds;
 }

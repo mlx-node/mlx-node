@@ -6850,7 +6850,7 @@ function isBrowserResult(entry: Extract<TranscriptEntry, { kind: 'tool' }>): boo
 /** One ledger add of a browser result, live or replayed. */
 function learnBrowser(ledger: AddressLedger, add: LedgerAdd): void {
   if ('url' in add) ledger.addPageUrl(add.url);
-  else ledger.addBrowserText(add.text);
+  else ledger.addBrowserText(add.text, add.headCut);
 }
 
 /** Child session ids referenced by subagent rows or subagent wakes in `entries`. */

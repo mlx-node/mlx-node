@@ -144,9 +144,11 @@ function proseEnd(text: string, at: number): number {
  * CommonMark pairs brackets: a `]` takes the nearest open `[`, and once a link closed no `[` before it opens one. A
  * prose address that has started runs whole to its address end: a `[` inside it opens no link, so a `](` inside it
  * ends it only when a `[` before it opened a label. Link syntax it cannot read exactly adds nothing, nor does a prose
- * address that runs into it; a `]` inside it may close a label opened before it.
+ * address that runs into it; a `]` inside it may close a label opened before it. `headCut`: the text starts where a
+ * read part was cut out of the page, so a `](` of its first line that no `[` matches may close a label whose `[` the
+ * cut took: it is read as link syntax it cannot read.
  */
-export function scanLinkedAddresses(text: string): string[] {
+export function scanLinkedAddresses(text: string, headCut = false): string[] {
   const found: string[] = [];
   // Each `[` not matched yet: false for one inside a prose address or unread link syntax, which opens no link.
   const openers: boolean[] = [];
@@ -154,6 +156,7 @@ export function scanLinkedAddresses(text: string): string[] {
   // The prose address or unread link syntax running at `i`, from `runStart` to `runEnd`.
   let runStart = 0;
   let runEnd = 0;
+  let firstLine = headCut;
   let i = 0;
   while (i < text.length) {
     if (i >= runEnd && isWebAddress(text, i)) {
@@ -161,8 +164,10 @@ export function scanLinkedAddresses(text: string): string[] {
       runEnd = proseEnd(text, i);
     }
     const ch = text[i]!;
-    if (ch === '\n') openers.length = 0;
-    else if (ch === '[') openers.push(i >= runEnd);
+    if (ch === '\n') {
+      openers.length = 0;
+      firstLine = false;
+    } else if (ch === '[') openers.push(i >= runEnd);
     else if (ch === '<') {
       const angle = angledAddress(text, i);
       if (angle !== null) {
@@ -174,9 +179,11 @@ export function scanLinkedAddresses(text: string): string[] {
         i = angle.url !== null ? angle.end : i + 1;
         continue;
       }
-    } else if (ch === ']' && openers.pop() === true && text[i + 1] === '(') {
-      const dest = linkDestination(text, i + 2);
-      if (dest !== null && dest.url !== null) {
+    } else if (ch === ']') {
+      const opener = openers.pop();
+      const label = opener === true || (opener === undefined && firstLine);
+      const dest = label && text[i + 1] === '(' ? linkDestination(text, i + 2) : null;
+      if (opener === true && dest !== null && dest.url !== null) {
         found.push(...scanAddresses(text.slice(from, i)));
         found.push(dest.url);
         openers.length = 0;
@@ -318,8 +325,8 @@ export class AddressLedger {
   }
 
   /** The addresses in the body of one browser read ({@link scanLinkedAddresses}). */
-  addBrowserText(text: string): void {
-    for (const address of scanLinkedAddresses(text)) this.add(address);
+  addBrowserText(text: string, headCut = false): void {
+    for (const address of scanLinkedAddresses(text, headCut)) this.add(address);
   }
 
   /** The normal forms, in the order they were added. */

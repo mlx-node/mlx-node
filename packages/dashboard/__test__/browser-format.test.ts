@@ -657,6 +657,31 @@ describe('browser format: read', () => {
     );
   });
 
+  it('R14 sweep H2: a part cut inside a link label whose text holds an address learns no address the label and its destination join into', () => {
+    const html = `<main><p>${'Notes. '.repeat(40)}</p><p><a href="https://b.example/next">see https://a.example/q here</a> or <a href="https://e.example/go">open https://d.example/s</a> and https://c.example/r end</p></main>`;
+    const body = readPart(uncut(html, ''), 0, null).body;
+    expect(body).toContain(
+      '[see https://a.example/q here](https://b.example/next) or [open https://d.example/s](https://e.example/go) and https://c.example/r end',
+    );
+    const shown = [
+      'https://a.example/q',
+      'https://b.example/next',
+      'https://d.example/s',
+      'https://e.example/go',
+      'https://c.example/r',
+    ];
+    const learn = (text: string): string[] => {
+      const ledger = new AddressLedger();
+      for (const add of ledgerAdds(text)) if ('text' in add) ledger.addBrowserText(add.text, add.headCut);
+      return ledger.members();
+    };
+    for (let offset = body.indexOf('[see'); offset < body.indexOf('https://c.example'); offset += 1) {
+      const learned = learn(readText(facts(), uncut(html, ''), offset, null));
+      for (const address of learned) expect(shown).toContain(address);
+      expect(learned).toContain('https://c.example/r');
+    }
+  });
+
   it('uses the page text when the Markdown is short (a canvas app)', () => {
     const inner = 'x'.repeat(READ_FALLBACK_CHARS + 10);
     expect(readPart(uncut('<body><canvas></canvas></body>', inner), 0, null).body).toBe(inner);
