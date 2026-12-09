@@ -4321,8 +4321,8 @@ export class ChatService {
 
   /**
    * Whether a served model takes images, as {@link computeState} answers it, from the endpoint and the heartbeat only:
-   * the state waits on the size of every served model, and a sleeping drive must not hold a session start. Past
-   * {@link IMAGES_WAIT_MS}: the last state's answer, else false.
+   * the state waits on the size of every served model, and a sleeping drive must not hold a session start. The answer
+   * is kept for the broker's check of each screenshot. Past {@link IMAGES_WAIT_MS}: the last answer kept, else false.
    */
   private async servedImages(modelId: string): Promise<boolean> {
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -4342,7 +4342,9 @@ export class ChatService {
         const model = process.models.find((m) => m.name === modelId);
         if (model !== undefined) images = model.images;
       }
-      return images ?? served.images ?? false;
+      const answer = images ?? served.images ?? false;
+      this.modelImages.set(modelId, answer);
+      return answer;
     };
     try {
       return (await Promise.race([read(), late])) ?? this.modelImages.get(modelId) === true;

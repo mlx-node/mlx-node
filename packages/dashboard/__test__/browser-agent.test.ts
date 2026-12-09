@@ -42,7 +42,7 @@ import {
 } from '../src/chat/agent/profiles.js';
 import { callSignature, type BrowserGrant, type BrowserJob } from '../src/chat/browser-host/broker.js';
 import { ledgerAdds } from '../src/chat/browser-host/format.js';
-import { BrowserService, type BrowserSource } from '../src/chat/browser-host/service.js';
+import { BrowserService, type BrowserHooks, type BrowserSource } from '../src/chat/browser-host/service.js';
 import { readBrowserArgs, type BrowserCall } from '../src/chat/browser/args.js';
 import { askBroker, reserveCall, runCall } from '../src/chat/browser/broker-client.js';
 import type { BrokerReply } from '../src/chat/browser/broker-wire.js';
@@ -4076,6 +4076,13 @@ describe('R25 P-1: the screenshot check of a session start', () => {
       const chat = await fake.service.create({ mode: 'chat', text: 'hello', modelId: MODEL });
       const work = await fake.service.create({ mode: 'work', text: 'hello', modelId: MODEL, cwd: project });
       expect(images('session/new')).toEqual(['1', '1']);
+      // The broker's check of each screenshot reads the answer the start read, though no state was ever read.
+      const hooks = (browser as unknown as { hooks: BrowserHooks }).hooks;
+      const keys = fake
+        .sent()
+        .filter((m) => m.method === 'session/new')
+        .map((m) => envOf(mcpServers(m).find((server) => server.name === BROWSER_SERVER_NAME)!).MLX_BROWSER_KEY!);
+      expect(keys.map((key) => hooks.session(key)?.images)).toEqual([true, true]);
       const id = chat.conversation.id;
       await until(() => !fake.service.busyConversations().includes(id), 5_000);
       await until(() => !fake.service.busyConversations().includes(work.conversation.id), 5_000);
