@@ -3,7 +3,8 @@
  * page loads, so a message sent before that, or to a document a reload is replacing, is lost; a lost `open` leaves its
  * call waiting for an attach that never comes. An `open` therefore waits until Peek of the live document says it
  * listens. Each document's preload names it with a new token, so a late word from the document before never counts.
- * An open the document took no ticket of before a reload replaced it goes again to the next document that listens.
+ * An open the document took no ticket of before a reload replaced it goes again to the next document that listens; one
+ * it took a ticket of and never bound goes again with a fresh ticket, which `gone` asks the tab manager for.
  * Electron-free: the window code feeds it the dashboard's navigation events and the preload's two messages.
  */
 
@@ -23,14 +24,20 @@ export interface PeekLink {
   stopped(): void;
   /** A new window: nothing of the one before listens. */
   reset(): void;
+  /** The token of the live document, which a `<webview>` asking to attach now belongs to; null between two. */
+  live(): string | null;
 }
 
 type OpenMessage = Extract<AgentTabMessage, { type: 'open' }>;
 
-/** `unclaimed(ticket)`: the ticket's open still waits for a `<webview>` to ask to attach with it. */
+/**
+ * `unclaimed(ticket)`: the ticket's open still waits for a `<webview>` to ask to attach with it. `gone(load)`: the
+ * document of that token is gone, and so is any `<webview>` it made.
+ */
 export function createPeekLink(
   post: (message: AgentTabMessage) => void,
   unclaimed: (ticket: string) => boolean,
+  gone: (load: string) => void,
 ): PeekLink {
   /** The token of the live document; null from a commit until the new document's preload names itself. */
   let live: string | null = null;
@@ -73,9 +80,11 @@ export function createPeekLink(
       // The opens the document before took no ticket of go to this one once it listens.
       waiting = [...posted, ...waiting];
       posted = [];
+      const was = live;
       live = load;
       ready = false;
       leaving = null;
+      if (was !== null && was !== load) gone(was);
     },
     ready(load) {
       if (load !== live) return;
@@ -87,11 +96,14 @@ export function createPeekLink(
     },
     committed() {
       // The new document's preload may already have named itself; only the document from before is gone.
-      if (leaving !== null && leaving.from === live) {
+      const was = live;
+      const replaced = leaving !== null && leaving.from === live;
+      if (replaced) {
         live = null;
         ready = false;
       }
       leaving = null;
+      if (replaced && was !== null) gone(was);
       flush();
     },
     stopped() {
@@ -100,9 +112,12 @@ export function createPeekLink(
       flush();
     },
     reset() {
+      const was = live;
       live = null;
       ready = false;
       leaving = null;
+      if (was !== null) gone(was);
     },
+    live: () => live,
   };
 }

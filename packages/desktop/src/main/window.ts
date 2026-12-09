@@ -582,6 +582,7 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
       if (win !== null && !win.isDestroyed()) win.webContents.send(AGENT_TAB_CHANNEL, message);
     },
     (ticket) => agentTabs.unclaimed(ticket),
+    (load) => agentTabs.documentGone(load),
   );
   const agentTabs = createAgentTabs({
     window: () => (win === null || win.isDestroyed() ? 'none' : external ? 'external' : 'ok'),
@@ -719,7 +720,13 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
       prefs.webSecurity = true;
       const plan = attachPlan(
         params,
-        (ticket) => agentTabs.takeTicket(ticket),
+        (ticket) => {
+          const doc = peek.live();
+          if (doc === null) return null;
+          // The guest is made after this handler, with a higher id than any web contents now.
+          const floor = Math.max(0, ...webContents.getAllWebContents().map((contents) => contents.id));
+          return agentTabs.takeTicket(ticket, { doc, floor });
+        },
         (id) => previews.get(id) !== null,
       );
       if (plan.kind === 'refuse') {
@@ -738,6 +745,7 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
         return;
       }
       const bound = agentTabs.attach(
+        guest.id,
         (pending) => guest.session === session.fromPartition(pending),
         (pending) => startDriver(guest, () => agentMode(pending.partition) ?? 'chat'),
       );
@@ -787,7 +795,10 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
     });
 
     created.on('closed', () => {
-      if (win === created) win = null;
+      if (win !== created) return;
+      win = null;
+      // Its document went with it: an agent tab open waiting for its `<webview>` ends now.
+      peek.reset();
     });
 
     created.webContents.setWindowOpenHandler(({ url }) => {

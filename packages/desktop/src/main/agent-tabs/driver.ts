@@ -440,6 +440,15 @@ interface Before {
   doc: string | null;
 }
 
+/**
+ * A frame a gesture touched, as Chromium's hit test named it: `moved` once that frame commits another document or
+ * goes, which no navigation count of the page shows.
+ */
+interface FrameWatch {
+  id: string | null;
+  moved: boolean;
+}
+
 /** The document an op checked: the site of its grant, the page agent's document id, the navigation count. */
 interface Hold {
   origin: string;
@@ -516,6 +525,8 @@ export function createDriver(deps: DriverDeps): Driver {
   let opFrom: Before | null = null;
   let drives = false;
   let started = false;
+  /** The frames of the gestures under way. */
+  const watched = new Set<FrameWatch>();
 
   /** Sent in order before the op's later commands, which is enough: Chromium applies it as it comes (probed). */
   function catchPicker(): Promise<unknown> {
@@ -870,9 +881,10 @@ export function createDriver(deps: DriverDeps): Driver {
   /**
    * Whether a real key, which goes to the focused frame, stays in a document of the page's own origin: the world that
    * named the focused element, or null when the focus is in another site's frame, inside a closed shadow root (where
-   * such a frame could be), cannot be told, or is no longer on `typed`.
+   * such a frame could be), cannot be told, or is no longer on `typed`. A focus in a same-origin frame names that
+   * frame in `frame`, whose document the key must keep.
    */
-  async function keyStaysHere(typed: number | undefined): Promise<number | null> {
+  async function keyStaysHere(typed: number | undefined, frame: FrameWatch): Promise<number | null> {
     try {
       const current = await ensureWorld();
       const objectId = await evaluateIn(current.context, `__mlx.keyTarget(${typed ?? ''})`, { byValue: false });
@@ -882,9 +894,21 @@ export function createDriver(deps: DriverDeps): Driver {
           'DOM.describeNode',
           { objectId, depth: 0 },
         );
-        return (described.node?.shadowRoots ?? []).some((root) => root.shadowRootType === 'closed')
-          ? null
-          : current.context;
+        if ((described.node?.shadowRoots ?? []).some((root) => root.shadowRootType === 'closed')) return null;
+        const owner = await send<EvalResult>('Runtime.callFunctionOn', {
+          objectId,
+          functionDeclaration: 'function () { return this.ownerDocument.defaultView.frameElement; }',
+          returnByValue: false,
+        });
+        const ownerId = owner.result?.objectId;
+        if (ownerId === undefined) return current.context;
+        try {
+          const node = await send<{ node?: { frameId?: string } }>('DOM.describeNode', { objectId: ownerId, depth: 0 });
+          frame.id = node.node?.frameId ?? null;
+          return frame.id === null ? null : current.context;
+        } finally {
+          void send('Runtime.releaseObject', { objectId: ownerId }).catch(() => undefined);
+        }
       } finally {
         void send('Runtime.releaseObject', { objectId }).catch(() => undefined);
       }
@@ -924,30 +948,36 @@ export function createDriver(deps: DriverDeps): Driver {
       await cdp.ready();
       const id = await control.focus();
       if (id !== null) {
+        const events = keyEvents(name);
+        const frame: FrameWatch = { id: null, moved: false };
+        watched.add(frame);
+        let sent = 0;
         try {
-          const context = await keyStaysHere(typed);
-          let sent = false;
-          for (const params of keyEvents(name)) {
+          const context = await keyStaysHere(typed, frame);
+          for (const params of events) {
             // The focus is asked again before each event. CDP cannot check and send at once: the page can still
             // move the focus in the one round trip between this answer and the event's arrival.
             const still = context !== null && (await keyStill(context));
             const why = recheck(hold, control);
-            if (sent) {
-              if (why !== null || !still) break;
+            if (sent > 0) {
+              if (why !== null || !still || frame.moved) break;
             } else {
               if (why !== null) return why;
               if (!still) return 'not-clickable';
+              if (frame.moved) return 'page-changed';
               acted(control);
             }
             await send('Input.dispatchKeyEvent', params);
-            sent = true;
+            sent += 1;
           }
         } finally {
+          watched.delete(frame);
           control.keyDone(id);
         }
-        // An ack that came with another document on the page does not say the key reached this one, and a key up a
-        // new document held back leaves the key half sent: either may have gone in, neither is a pressed key.
-        return world !== null && world.doc === hold.doc ? null : 'timeout';
+        // A key down whose key up was held back, as the focus left, or an ack that came with another document on the
+        // page or in the focused frame, leaves the key half sent or its reach unknown: it may have done something, it
+        // is not a pressed key.
+        return sent === events.length && world !== null && world.doc === hold.doc && !frame.moved ? null : 'timeout';
       }
     }
     await cdp.ready();
@@ -1100,6 +1130,7 @@ export function createDriver(deps: DriverDeps): Driver {
     ref: number,
     at: { x: number; y: number },
     control: OpControl,
+    frame: FrameWatch,
   ): Promise<PointResult | typeof CLICK_ELSEWHERE_REASON | typeof PAGE_MOVED_REASON> {
     const current = world;
     if (current === null) return CLICK_ELSEWHERE_REASON;
@@ -1109,6 +1140,7 @@ export function createDriver(deps: DriverDeps): Driver {
     const docY = Math.round(at.y + scrolled.pageY);
     const spot = { x: docX, y: docY, includeUserAgentShadowDOM: false };
     const found = await send<{ backendNodeId: number; frameId?: string }>('DOM.getNodeForLocation', spot);
+    frame.id = found.frameId ?? null;
     const resolved = await send<{ object?: { objectId?: string } }>('DOM.resolveNode', {
       backendNodeId: found.backendNodeId,
       executionContextId: current.context,
@@ -1203,45 +1235,54 @@ export function createDriver(deps: DriverDeps): Driver {
     if (info.visibility !== 'hidden') {
       await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...spot, button: 'left', clickCount: 1 });
     }
-    const seen = await call<PointResult>(`__mlx.hits(${ref}, ${spot.x}, ${spot.y}, ${control.next})`);
-    control.next = Math.max(control.next, seen.next);
-    const last = seen.ok ? await landing(ref, spot, control) : seen;
-    why = recheck(hold, control);
-    if (why !== null) return refuse(why);
-    if (typeof last === 'string') {
-      hideHighlight();
-      return failWithList('not-clickable', last, from, control);
-    }
-    if (!last.ok) {
-      hideHighlight();
-      return missed(last, from, control);
-    }
-    const mouse = { x: last.x, y: last.y, button: 'left', clickCount: 1 };
-    acted(control);
-    const acked = await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...mouse }).then(
-      () => true,
-      (error: unknown) => {
-        if (error instanceof CdpTimeout) return false;
-        throw error;
-      },
-    );
-    // The release pairs a press that went out, acked or not, while its document is the page: else the pointer stays
-    // down. A new document starts with none down, and must not get a lone release. The click is done only once both
-    // were acknowledged with that document still the page: with no release, or one a new document met, no click event
-    // may have run.
-    let released = false;
-    if (world !== null && world.doc === hold.doc) {
-      try {
-        await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...mouse });
-        released = world !== null && world.doc === hold.doc;
-      } catch (error) {
-        // A click handler that runs long holds the release's answer: the click may or may not have gone in.
-        if (!(error instanceof CdpTimeout)) throw error;
+    const frame: FrameWatch = { id: null, moved: false };
+    watched.add(frame);
+    try {
+      const seen = await call<PointResult>(`__mlx.hits(${ref}, ${spot.x}, ${spot.y}, ${control.next})`);
+      control.next = Math.max(control.next, seen.next);
+      const last = seen.ok ? await landing(ref, spot, control, frame) : seen;
+      why = recheck(hold, control);
+      if (why !== null) return refuse(why);
+      if (typeof last === 'string') {
+        hideHighlight();
+        return failWithList('not-clickable', last, from, control);
       }
-    }
-    if (!acked || !released) {
-      hideHighlight();
-      return fail('timeout', null, from);
+      if (!last.ok) {
+        hideHighlight();
+        return missed(last, from, control);
+      }
+      // The frame the target was found in committed another document since: the press would go there.
+      if (frame.moved) return refuse('page-changed');
+      const mouse = { x: last.x, y: last.y, button: 'left', clickCount: 1 };
+      acted(control);
+      const acked = await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...mouse }).then(
+        () => true,
+        (error: unknown) => {
+          if (error instanceof CdpTimeout) return false;
+          throw error;
+        },
+      );
+      // The release pairs a press that went out, acked or not, while its document is the page and its frame's
+      // document is the one pressed: else the pointer stays down. A new document starts with none down, and must not
+      // get a lone release. The click is done only once both were acknowledged with those documents still there: with
+      // no release, or one a new document met, no click event may have run.
+      const here = (): boolean => world !== null && world.doc === hold.doc && !frame.moved;
+      let released = false;
+      if (here()) {
+        try {
+          await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...mouse });
+          released = here();
+        } catch (error) {
+          // A click handler that runs long holds the release's answer: the click may or may not have gone in.
+          if (!(error instanceof CdpTimeout)) throw error;
+        }
+      }
+      if (!acked || !released) {
+        hideHighlight();
+        return fail('timeout', null, from);
+      }
+    } finally {
+      watched.delete(frame);
     }
     hideLater();
     await settle(at, control);
@@ -1262,7 +1303,11 @@ export function createDriver(deps: DriverDeps): Driver {
     if (originOf(page.url()) !== origin) return failWithList('page-changed', null, from, control);
     await highlight(ref);
     await sleep(HIGHLIGHT_BEFORE_MS);
-    const done = await write<TypeResult>(`__mlx.type(${ref}, ${JSON.stringify(text)})`, { origin, at }, control);
+    const done = await write<TypeResult>(
+      `__mlx.type(${ref}, ${JSON.stringify(text)}, ${control.next})`,
+      { origin, at },
+      control,
+    );
     if ('why' in done) {
       hideHighlight();
       return done.why === 'page-changed' ? failWithList(done.why, null, from, control) : fail(done.why, null, from);
@@ -1272,6 +1317,10 @@ export function createDriver(deps: DriverDeps): Driver {
     if (!typed.ok) {
       hideHighlight();
       if (typed.error === 'gone') return failWithList('stale-ref', null, from, control);
+      if (typed.error === 'covered') {
+        control.next = Math.max(control.next, typed.next);
+        return missed(typed, from, control);
+      }
       if (typed.error === 'disabled' || typed.error === 'hidden') {
         return failWithList('not-clickable', typed.error, from, control);
       }
@@ -1402,8 +1451,12 @@ export function createDriver(deps: DriverDeps): Driver {
       } else if (method === 'Page.fileChooserOpened') {
         pushEvent({ kind: 'file-picker' });
       } else if (method === 'Page.frameNavigated') {
-        const frame = p.frame as { parentId?: unknown } | undefined;
+        const frame = p.frame as { id?: unknown; parentId?: unknown } | undefined;
         if (frame !== undefined && frame.parentId === undefined) world = null;
+        for (const watch of watched) if (frame !== undefined && watch.id === frame.id) watch.moved = true;
+      } else if (method === 'Page.frameDetached') {
+        // Also a frame that went to another site: its new document is in another process.
+        for (const watch of watched) if (watch.id === p.frameId) watch.moved = true;
       }
     },
     navigationStarted() {

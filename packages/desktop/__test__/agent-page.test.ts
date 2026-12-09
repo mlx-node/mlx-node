@@ -797,6 +797,67 @@ describe('page agent type', () => {
     });
     expect(late).toEqual(during.map((html) => [html, 'hidden', ['focus'], true]));
   });
+
+  /** A `<dialog open>` that matches `:modal`, which happy-dom does not know. */
+  function modal(el: Element): Element {
+    Object.defineProperty(el, 'matches', { value: (selector: string) => selector === ':modal' });
+    return el;
+  }
+
+  it('R14 P-1: a field of a modal dialog that another modal dialog opened over, earlier in the page, gets no text and no event', () => {
+    const p = page(
+      '<button>Page</button><dialog id="a" open aria-label="First"><input id="f" aria-label="Name"></dialog>',
+    );
+    modal(p.q('#a'));
+    const ref = controls(p.agent.walk(1).walk).find((c) => c.name === 'Name')!.ref;
+    const field = p.q<HTMLInputElement>('#f');
+    const seen: string[] = [];
+    for (const type of ['focus', 'input', 'change']) field.addEventListener(type, () => seen.push(type));
+    const second = p.doc.createElement('dialog');
+    second.setAttribute('open', '');
+    second.setAttribute('aria-label', 'Second');
+    second.innerHTML = '<button>OK</button>';
+    p.doc.body.prepend(modal(second));
+    // Chromium's hit test keeps to the top layer: the field's point is in the second dialog's backdrop.
+    p.state.hit = second;
+    const reply = p.agent.type(ref, 'Ada');
+    expect([reply.ok ? 'ok' : reply.error, seen, field.value]).toEqual(['covered', [], '']);
+    expect(reply).toMatchObject({ by: { name: 'Second' } });
+    // Where the hit lands in the field, it takes the text.
+    p.state.hit = field;
+    expect(p.agent.type(ref, 'Ada')).toMatchObject({ ok: true });
+    expect(field.value).toBe('Ada');
+  });
+
+  it('R14 P-1: a field the focus does not reach (inert to the browser, or moved on by the page) gets no text and no event', () => {
+    const cases: Array<[string, string, (p: ReturnType<typeof typed>) => void, string[]]> = [
+      [
+        'focus ignored',
+        '<input id="f" aria-label="Name">',
+        (p) => Object.defineProperty(p.field, 'focus', { value: () => undefined }),
+        [],
+      ],
+      [
+        'focus moved on',
+        '<input id="f" aria-label="Name">',
+        (p) => p.field.addEventListener('focus', () => p.q('#next').focus()),
+        ['focus'],
+      ],
+      [
+        'editing host, focus ignored',
+        '<div id="f" contenteditable="true" aria-label="Body">x</div>',
+        (p) => Object.defineProperty(p.field, 'focus', { value: () => undefined }),
+        [],
+      ],
+    ];
+    const got = cases.map(([name, html, change]) => {
+      const p = typed(html);
+      change(p);
+      const reply = p.agent.type(p.ref, 'Ada');
+      return [name, reply.ok ? 'ok' : reply.error, p.seen, p.unchanged()];
+    });
+    expect(got).toEqual(cases.map(([name, , , seen]) => [name, 'hidden', seen, true]));
+  });
 });
 
 describe('page agent key target', () => {
@@ -1412,5 +1473,71 @@ describe('page agent keys', () => {
     expect(agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'submit' });
     expect(submits).toEqual([q('#go')]);
     expect(seen).toEqual([]);
+  });
+});
+
+describe('R14 M2: with several modal dialogs open, the one on top is the one a hit test finds, or none is picked', () => {
+  /**
+   * Two open modal dialogs: `First` (`#a`, a field and a button) last in the page, `Second` (`#b`, OK) opened over it
+   * earlier in the page, which the page's order does not show. `hit` is what the hit test finds at any point.
+   */
+  function stackedPage(hit: 'first' | 'second' | 'none') {
+    const p = page(
+      '<button id="page">Page</button><dialog id="b" open aria-label="Second"><button id="ok">OK</button></dialog><dialog id="a" open aria-label="First"><input id="f" aria-label="Name"><button id="go">Go</button></dialog>',
+    );
+    for (const id of ['#a', '#b']) {
+      Object.defineProperty(p.q(id), 'matches', { value: (selector: string) => selector === ':modal' });
+    }
+    p.state.hit = hit === 'none' ? null : p.q(hit === 'first' ? '#go' : '#ok');
+    return p;
+  }
+
+  it('R14 M2: the list keeps to the dialog the hit test finds on top, and to the page when it finds none', () => {
+    const got = (['second', 'first', 'none'] as const).map((hit) => {
+      const walk = stackedPage(hit).agent.walk(1).walk;
+      return [hit, walk.modal, controls(walk).map((c) => c.name)];
+    });
+    expect(got).toEqual([
+      ['second', 'Second', ['OK']],
+      ['first', 'First', ['Name', 'Go']],
+      ['none', null, ['Page', 'OK', 'Name', 'Go']],
+    ]);
+  });
+
+  it('R14 M2: of several aria-modal dialogs, the list keeps to the one the hit test finds on top', () => {
+    const p = page(
+      '<button>Page</button><div role="dialog" aria-modal="true" aria-label="Top"><button id="t">Yes</button></div><div role="dialog" aria-modal="true" aria-label="Under"><button>No</button></div>',
+    );
+    p.state.hit = p.q('#t');
+    const walk = p.agent.walk(1).walk;
+    expect([walk.modal, controls(walk).map((c) => c.name)]).toEqual(['Top', ['Yes']]);
+    p.state.hit = null;
+    expect(p.agent.walk(1).walk.modal).toBeNull();
+  });
+
+  it('R14 M2: Tab moves inside the dialog on top, and is refused with no event when no dialog is known on top', () => {
+    const top = stackedPage('second');
+    top.q('#ok').focus();
+    expect(top.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'focus' });
+    expect(top.doc.activeElement?.id).toBe('ok');
+
+    const unknown = stackedPage('none');
+    unknown.q('#ok').focus();
+    const seen: string[] = [];
+    unknown.q('#ok').addEventListener('keydown', () => seen.push('keydown'));
+    expect(unknown.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'refused' });
+    expect([unknown.doc.activeElement?.id, seen]).toEqual(['ok', []]);
+  });
+
+  it('R14 M2: a key sends no event to a focused control of the dialog under the one on top', () => {
+    const p = stackedPage('second');
+    p.q('#go').focus();
+    const seen: string[] = [];
+    for (const type of ['keydown', 'keyup', 'click']) p.q('#go').addEventListener(type, () => seen.push(type));
+    expect(p.agent.pageKey(pageKeyOf('Space'))).toEqual({ done: 'refused' });
+    expect(seen).toEqual([]);
+    p.state.hit = p.q('#go');
+    expect(p.agent.pageKey(pageKeyOf('Space'))).toEqual({ done: 'keys' });
+    expect(seen).toEqual(['keydown', 'keyup', 'click']);
   });
 });

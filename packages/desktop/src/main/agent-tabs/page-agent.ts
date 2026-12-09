@@ -70,7 +70,8 @@ export type PointResult =
 export type TypeResult =
   | { ok: true; picked: string | null; target: Target }
   | { ok: false; error: 'gone' }
-  | { ok: false; error: 'not-editable' | 'disabled' | 'hidden' | 'no-option'; target: Target };
+  | { ok: false; error: 'not-editable' | 'disabled' | 'hidden' | 'no-option'; target: Target }
+  | { ok: false; error: 'covered'; by: { ref: number } & Target; target: Target; next: number };
 
 export interface PageRead {
   doc: string;
@@ -108,14 +109,16 @@ export interface PageAgent {
    * test found there, past closed shadow roots this world cannot enter.
    */
   hits(ref: number, x: number, y: number, next: number, node?: Node): PointResult;
-  type(ref: number, text: string): TypeResult;
+  /** `next`: as for {@link point}, since a refusal can name what covers the field with a new ref. */
+  type(ref: number, text: string, next?: number): TypeResult;
   /**
    * A key as page events. Enter in a form's text field submits as the browser's own Enter would, unless the page
    * cancels its key down or key press (`keys`), and `none` when the form's default button is disabled; `refused`, with
    * no event sent, when the form has no submit button and more than one field that takes Enter, where the browser would
    * submit nothing and the page's own key handlers decide; also when `typed` is given and the focus is no longer on it,
-   * and for a Tab whose focus or next stop is in a document or shadow root this world cannot read. Any other key clicks
-   * or scrolls only where the browser's own would, and not once the page cancelled its events.
+   * for a Tab whose focus or next stop is in a document or shadow root this world cannot read, or whose page has several
+   * modal dialogs open and none known on top, and for a focused element a hit test does not find on top of several.
+   * Any other key clicks or scrolls only where the browser's own would, and not once the page cancelled its events.
    */
   pageKey(key: PageKey, typed?: number): { done: 'focus' | 'submit' | 'keys' | 'none' | 'refused' };
   /**
@@ -655,14 +658,17 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     parentCursor: string;
   }
 
-  /** The open modal dialog of a document, in it or in an open shadow root of it, which makes the rest of it inert. */
-  function modalDialog(doc: Document): Element | null {
-    let found: Element | null = null;
+  /**
+   * The open modal dialogs of a document, in it or in an open shadow root of it. The one on top makes the rest of the
+   * document inert, the others too; the page does not say which one that is.
+   */
+  function modals(doc: Document): Element[] {
+    const found: Element[] = [];
     const look = (root: Document | ShadowRoot, depth: number): void => {
       const dialogs = root.querySelectorAll('dialog[open]');
       for (let i = 0; i < dialogs.length; i += 1) {
         try {
-          if (dialogs[i]!.matches(':modal')) found = dialogs[i]!;
+          if (dialogs[i]!.matches(':modal')) found.push(dialogs[i]!);
         } catch {
           // A DOM without the selector.
         }
@@ -678,17 +684,57 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return found;
   }
 
+  /**
+   * The open modal dialog that makes the rest of a document inert. With several, the one a hit test at its own middle
+   * lands in, since Chromium's keeps to the top one; undefined when that names not one.
+   */
+  function modalDialog(doc: Document): Element | null | undefined {
+    const open = modals(doc);
+    return open.length <= 1 ? (open[0] ?? null) : onTopOf(open);
+  }
+
+  /** Of several dialogs, the only one a hit test at its own middle lands in; undefined when not one. */
+  function onTopOf(list: Element[]): Element | undefined {
+    let top: Element | undefined;
+    for (const el of list) {
+      if (!landsIn(el)) continue;
+      if (top !== undefined) return undefined;
+      top = el;
+    }
+    return top;
+  }
+
+  /** A hit test at the middle of the element's part in view lands in it or in what it holds. */
+  function landsIn(el: Element): boolean {
+    const at = middle(el);
+    const hit = at === null ? null : deepHit(at.x, at.y);
+    return hit !== null && within(el, hit);
+  }
+
+  /** The element or a frame around it is in a document with more than one open modal dialog. */
+  function stacked(el: Element): boolean {
+    let node: Element | null = el;
+    for (let depth = 0; node !== null && depth < 8; depth += 1) {
+      const doc: Document = node.ownerDocument;
+      if (modals(doc).length > 1) return true;
+      node = doc === document ? null : (doc.defaultView?.frameElement ?? null);
+    }
+    return false;
+  }
+
+  /** The dialog the list keeps to; null, so the list keeps the page, when several are open and none is known on top. */
   function findModal(): Element | null {
     const dialog = modalDialog(document);
-    if (dialog !== null) return dialog;
+    if (dialog !== null) return dialog ?? null;
     const marked = document.querySelectorAll('[aria-modal="true"]');
-    for (let i = marked.length - 1; i >= 0; i -= 1) {
+    const open: Element[] = [];
+    for (let i = 0; i < marked.length; i += 1) {
       const el = marked[i]!;
       const role = firstWord(attr(el, 'role'));
       if ((role === 'dialog' || role === 'alertdialog') && !hiddenByAttr(el) && visible(el) && m.box(el) !== null)
-        return el;
+        open.push(el);
     }
-    return null;
+    return open.length <= 1 ? (open[0] ?? null) : (onTopOf(open) ?? null);
   }
 
   function walk(start: number): { walk: Walk; next: number; url: string; title: string } {
@@ -1055,12 +1101,22 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       b.left + off.x + b.width <= view.w &&
       b.top + off.y + b.height <= view.h;
     if (!inView && !revealed) return { ok: false, error: 'offscreen', target, next };
+    const at = middle(el);
+    if (at === null) return { ok: false, error: 'hidden', target, next };
+    return pointAt(el, target, at.x, at.y);
+  }
+
+  /** The middle of the element's part in the view, in the top document's viewport; null when no part is in it. */
+  function middle(el: Element): { x: number; y: number } | null {
+    const b = m.box(el);
+    if (b === null) return null;
+    const view = m.view(document);
+    const off = frameOffset(el);
     const left = Math.max(0, b.left + off.x);
     const top = Math.max(0, b.top + off.y);
     const right = Math.min(view.w, b.left + off.x + b.width);
     const bottom = Math.min(view.h, b.top + off.y + b.height);
-    if (right <= left || bottom <= top) return { ok: false, error: 'hidden', target, next };
-    return pointAt(el, target, (left + right) / 2, (top + bottom) / 2);
+    return right <= left || bottom <= top ? null : { x: (left + right) / 2, y: (top + bottom) / 2 };
   }
 
   function pointAt(el: Element, target: Target, x: number, y: number, hit = deepHit(x, y)): PointResult {
@@ -1112,8 +1168,10 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     let node: Element | null = el;
     for (let depth = 0; node !== null && depth < 8; depth += 1) {
       const doc: Document = node.ownerDocument;
-      const modal = modalDialog(doc);
-      if (modal !== null && !within(modal, node)) return true;
+      const open = modals(doc);
+      const here = node;
+      // Inside one of several, it is inert unless that one is on top, which only a hit test can tell.
+      if (open.length > 0 && !open.some((modal) => within(modal, here))) return true;
       for (let at: Element | null = node; at !== null; at = up(at)) {
         if (at.hasAttribute('inert') || at.hasAttribute('hidden')) return true;
       }
@@ -1155,12 +1213,37 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return why === 'gone' ? { ok: false, error: 'gone' } : { ok: false, error: why, target };
   }
 
-  function type(ref: number, value: string): TypeResult {
+  /**
+   * Why the field of a type is not the user's to type into now, past {@link unusable}: in a document with several
+   * open modal dialogs, a hit test at its middle (Chromium's keeps to the top one) that does not land in it.
+   */
+  function underModal(el: Element, target: Target): TypeResult | null {
+    if (!stacked(el)) return null;
+    const at = middle(el);
+    const point = at === null ? null : pointAt(el, target, at.x, at.y);
+    if (point !== null && point.ok) return null;
+    return point !== null && point.error === 'covered' ? point : refusal('hidden', target);
+  }
+
+  /** Why the field cannot take text once its focus ran, or null: the focus must be on it. */
+  function focused(el: Element, ref: number, target: Target): TypeResult | null {
+    const why = unusable(el);
+    if (why !== null) return refusal(why, target);
+    const over = underModal(el, target);
+    if (over !== null) return over;
+    // Chromium leaves the focus where it was for an inert field, and the page's focus handlers can move it on.
+    return focusOn(deepActive(el.ownerDocument), ref) ? null : refusal('hidden', target);
+  }
+
+  function type(ref: number, value: string, start = 0): TypeResult {
+    next = Math.max(next, start);
     const el = find(ref);
     if (el === null) return { ok: false, error: 'gone' };
     const target = targetOf(el);
     const why = unusable(el);
     if (why !== null) return refusal(why, target);
+    const over = underModal(el, target);
+    if (over !== null) return over;
     const tag = el.localName;
     const view = el.ownerDocument.defaultView ?? win;
     if (tag === 'select') {
@@ -1189,8 +1272,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     if (tag === 'input' || tag === 'textarea') {
       (el as HTMLElement).focus({ preventScroll: true });
       // The page's focus handlers ran in the call, and can take the field away from the user.
-      const now = unusable(el);
-      if (now !== null) return refusal(now, target);
+      const now = focused(el, ref, target);
+      if (now !== null) return now;
       const proto = tag === 'textarea' ? view.HTMLTextAreaElement.prototype : view.HTMLInputElement.prototype;
       // The prototype's setter, not the element's own: React keeps its own `value` on the element and ignores a set
       // that goes through it.
@@ -1202,8 +1285,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     }
     if (el.hasAttribute('contenteditable')) {
       (el as HTMLElement).focus({ preventScroll: true });
-      const now = unusable(el);
-      if (now !== null) return refusal(now, target);
+      const now = focused(el, ref, target);
+      if (now !== null) return now;
       const doc = el.ownerDocument;
       let done = false;
       try {
@@ -1364,8 +1447,11 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
           add(el.tabIndex, [{ el, at, opaque: true }]);
           return;
         }
-        const inner = modalDialog(doc) ?? doc.documentElement;
-        if (inner !== null) add(el.tabIndex, tabScope([inner], walk, depth + 1));
+        const modal = modalDialog(doc);
+        // Several dialogs open and none known on top: the order cannot be worked out.
+        if (modal === undefined) walk.lost = true;
+        const inner = modal ?? doc.documentElement;
+        if (inner !== null && !walk.lost) add(el.tabIndex, tabScope([inner], walk, depth + 1));
         return;
       }
       const root = el.shadowRoot;
@@ -1400,7 +1486,9 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
    */
   function nextStop(from: Element | null, back: boolean): HTMLElement | null | undefined {
     if (from !== null && OPAQUE_TAGS.has(from.localName)) return undefined;
-    const start = modalDialog(document) ?? document.documentElement;
+    const modal = modalDialog(document);
+    if (modal === undefined) return undefined;
+    const start = modal ?? document.documentElement;
     if (start === null) return null;
     const walk: TabWalk = { from, fromAt: -1, count: 0, lost: false };
     let order: Stop[];
@@ -1449,7 +1537,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     } catch {
       // A DOM without the selector.
     }
-    return disabled || inert(el) || !visible(el);
+    // Under one of several open modal dialogs it is inert, which only a hit test tells.
+    return disabled || inert(el) || !visible(el) || (stacked(el) && !landsIn(el));
   }
 
   /** One key event at `target`, as the browser's own key sends it: false when the page cancelled it. */

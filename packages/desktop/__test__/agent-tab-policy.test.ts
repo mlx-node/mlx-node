@@ -195,17 +195,19 @@ describe('agent partition and attach', () => {
     });
   });
 
-  it('pairs a guest with the pending ticket only when it is in the ticket session', () => {
+  it('pairs a guest with the pending ticket only when it is in the ticket session and was made for its claim', () => {
     const queue = createAttachQueue();
+    const claim = { doc: 'd'.repeat(32), floor: 4 };
     expect(queue.begin({ ticket, partition: 'agent-1111111111111111', conv: 'c' })).toBe(true);
     expect(queue.begin({ ticket: 'cd'.repeat(16), partition: 'agent-2222222222222222', conv: 'd' })).toBe(false);
-    expect(queue.pair(() => true)).toBeNull();
-    expect(queue.take('cd'.repeat(16))).toBeNull();
-    expect(queue.take(ticket)).toBe('agent-1111111111111111');
-    expect(queue.take(ticket)).toBeNull();
-    expect(queue.pair((partition) => partition === WEB_PARTITION)).toBeNull();
+    expect(queue.pair(5, () => true)).toBeNull();
+    expect(queue.take('cd'.repeat(16), claim)).toBeNull();
+    expect(queue.take(ticket, claim)).toBe('agent-1111111111111111');
+    expect(queue.take(ticket, claim)).toBeNull();
+    expect(queue.pair(5, (partition) => partition === WEB_PARTITION)).toBeNull();
+    expect(queue.pair(4, () => true)).toBeNull();
     expect(queue.pending()?.ticket).toBe(ticket);
-    expect(queue.pair((partition) => partition === 'agent-1111111111111111')?.conv).toBe('c');
+    expect(queue.pair(5, (partition) => partition === 'agent-1111111111111111')?.conv).toBe('c');
     expect(queue.pending()).toBeNull();
   });
 
@@ -540,6 +542,10 @@ function heldCdp(
   answers: {
     point?: unknown;
     hits?: unknown;
+    /** The frame Chromium's hit test finds the target in. */
+    hitFrame?: string;
+    /** The frame of the focused element `keyTarget` names, when it is in a same-origin frame. */
+    keyFrame?: string;
     keyTarget?: string | null;
     /** Where the focus is against the element `keyTarget` named; the test changes it as the page moves the focus. */
     keyStill?: 'focused' | 'blurred' | 'moved';
@@ -576,9 +582,13 @@ function heldCdp(
       return { cssLayoutViewport: view, cssVisualViewport: view };
     }
     if (method === 'Page.captureScreenshot') return { data: 'AAAA' };
-    if (method === 'DOM.getNodeForLocation') return { backendNodeId: 1, frameId: 'main' };
+    if (method === 'DOM.getNodeForLocation') return { backendNodeId: 1, frameId: answers.hitFrame ?? 'main' };
     if (method === 'DOM.resolveNode') return { object: { type: 'object', objectId: 'hit-1' } };
+    if (method === 'Runtime.callFunctionOn' && String(params.functionDeclaration).includes('frameElement')) {
+      return answers.keyFrame === undefined ? { result: { value: null } } : { result: { objectId: 'frame-el' } };
+    }
     if (method === 'Runtime.callFunctionOn') return { result: { value: answers.hits ?? point } };
+    if (method === 'DOM.describeNode' && params.objectId === 'frame-el') return { node: { frameId: answers.keyFrame } };
     if (method === 'DOM.describeNode') {
       return { node: { shadowRoots: (answers.shadowRoots ?? []).map((type) => ({ shadowRootType: type })) } };
     }
@@ -1907,7 +1917,7 @@ describe('a real key goes only to a document of the page itself', () => {
     expect(keyDone).toHaveBeenCalledWith('f-1');
   });
 
-  it('sends no key up once the key down moved the focus, and answers the key as pressed', async () => {
+  it('R14 P-3: sends no key up once the key down moved the focus, and answers that the key was sent, not pressed', async () => {
     const answers: { keyStill?: 'focused' | 'blurred' | 'moved' } = {};
     const { cdp, sent, hold } = heldCdp(answers);
     const release = hold((method, params) => method === 'Input.dispatchKeyEvent' && params.type === 'keyDown');
@@ -1916,7 +1926,28 @@ describe('a real key goes only to a document of the page itself', () => {
     await vi.waitFor(() => expect(sent.some(isKey)).toBe(true));
     answers.keyStill = 'moved';
     release();
-    expect(await pending).toMatchObject({ ok: true });
+    expect(await pending).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
+    expect(sent.filter(isKey).map((s) => s.params.type)).toEqual(['keyDown']);
+  });
+
+  it('R14 P-3: a type whose Enter lost the focus after its key down leaves the key out', async () => {
+    const answers: { keyStill?: 'focused' | 'blurred' | 'moved' } = {};
+    const { cdp, sent, hold } = heldCdp(answers);
+    const release = hold((method, params) => method === 'Input.dispatchKeyEvent' && params.type === 'keyDown');
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const typeEnter: AgentTabOp = {
+      kind: 'type',
+      ref: 3,
+      text: 'cats',
+      press: 'Enter',
+      origin: 'https://example.com',
+      tab: 1,
+    };
+    const pending = driver.run(typeEnter, fakeControl({ next: 9, focus: async () => 'f-1' }));
+    await vi.waitFor(() => expect(sent.some(isKey)).toBe(true));
+    answers.keyStill = 'moved';
+    release();
+    expect(await pending).toMatchObject({ ok: true, page: { pressed: null } });
     expect(sent.filter(isKey).map((s) => s.params.type)).toEqual(['keyDown']);
   });
 
@@ -2119,7 +2150,7 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
     expect(page.keys()).toEqual([]);
   });
 
-  it('R8 P-1: sends no key up once the page lost the focus after the key down', async () => {
+  it('R8 P-1: sends no key up once the page lost the focus after the key down (R14 P-3: sent, not pressed)', async () => {
     const page = focusedField();
     page.focusField();
     const release = page.hold((method, params) => method === 'Input.dispatchKeyEvent' && params.type === 'keyDown');
@@ -2127,7 +2158,7 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
     await vi.waitFor(() => expect(page.keys()).toEqual(['keyDown']));
     page.blur();
     release();
-    expect(await pending).toMatchObject({ ok: true });
+    expect(await pending).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
     expect(page.keys()).toEqual(['keyDown']);
   });
 
@@ -2689,6 +2720,10 @@ function fakeDriver(run: ReplyOf): Driver {
   };
 }
 
+/** The claim of a `<webview>` of the live dashboard document, and the guest made for it. */
+const CLAIM = { doc: 'd'.repeat(32), floor: 0 };
+const GUEST = 1;
+
 /**
  * The tab manager with a fake window: it plays the SPA by attaching a guest for each `open` and destroying the guest
  * of each `close`. `clear` answers the session clear once the call is recorded.
@@ -2710,9 +2745,10 @@ function harness(
       sent.push(message);
       if (message.type === 'open' && autoAttach) {
         queueMicrotask(() => {
-          const partition = tabs.takeTicket(message.ticket);
+          const partition = tabs.takeTicket(message.ticket, CLAIM);
           if (partition === null) return;
           const tab = tabs.attach(
+            GUEST,
             (p) => p === partition,
             () => fakeDriver(run),
           );
@@ -2777,14 +2813,16 @@ describe('agent tabs', () => {
     const opening = h.call('t1', open);
     await vi.waitFor(() => expect(h.ticketOf()).not.toBeNull());
     const ticket = h.ticketOf()!;
-    expect(h.tabs.takeTicket(ticket)).toBe(agentPartition('c1'));
+    expect(h.tabs.takeTicket(ticket, CLAIM)).toBe(agentPartition('c1'));
     expect(
       h.tabs.attach(
+        GUEST,
         (p) => p === WEB_PARTITION,
         () => fakeDriver(async () => okReply()),
       ),
     ).toBeNull();
     const bound = h.tabs.attach(
+      GUEST,
       (p) => p === agentPartition('c1'),
       () => fakeDriver(async () => okReply()),
     );
@@ -2810,7 +2848,7 @@ describe('agent tabs', () => {
       walk: null,
     });
     expect(h.sent.at(-1)).toEqual({ type: 'close', ticket: h.ticketOf() });
-    expect(h.tabs.takeTicket(h.ticketOf()!)).toBeNull();
+    expect(h.tabs.takeTicket(h.ticketOf()!, CLAIM)).toBeNull();
   });
 
   it('answers no-window with no window or a paired computer, and no-tab before open', async () => {
@@ -3195,8 +3233,9 @@ describe('agent tabs', () => {
     await h.call('t-b', open, 'b');
     h.setAutoAttach(false);
     const bind = (conv: string): void => {
-      const partition = h.tabs.takeTicket(h.ticketOf(conv)!)!;
+      const partition = h.tabs.takeTicket(h.ticketOf(conv)!, CLAIM)!;
       h.tabs.attach(
+        GUEST,
         (p) => p === partition,
         () => fakeDriver(async () => okReply()),
       );
@@ -3224,8 +3263,9 @@ describe('agent tabs', () => {
     }
     h.setAutoAttach(false);
     const bind = (conv: string): void => {
-      const partition = h.tabs.takeTicket(h.ticketOf(conv)!)!;
+      const partition = h.tabs.takeTicket(h.ticketOf(conv)!, CLAIM)!;
       h.tabs.attach(
+        GUEST,
         (p) => p === partition,
         () => fakeDriver(async () => okReply()),
       );
@@ -3428,9 +3468,10 @@ describe("P-5: an open waits until Peek of the dashboard's live document listens
         heard.push(message);
         if (message.type !== 'open') return;
         queueMicrotask(() => {
-          const partition = tabs.takeTicket(message.ticket);
+          const partition = tabs.takeTicket(message.ticket, CLAIM);
           if (partition !== null) {
             tabs.attach(
+              GUEST,
               (p) => p === partition,
               () => fakeDriver(async () => okReply()),
             );
@@ -3438,6 +3479,7 @@ describe("P-5: an open waits until Peek of the dashboard's live document listens
         });
       },
       (ticket) => tabs.unclaimed(ticket),
+      (gone) => tabs.documentGone(gone),
     );
     let ids = 0;
     const open = (conv: string): Promise<AgentTabReply> => {
@@ -3569,8 +3611,9 @@ describe('S-2: what happens while the user has the tab never reaches the agent',
     const opening = h.call('t1', open);
     await vi.waitFor(() => expect(h.ticketOf()).not.toBeNull());
     const ticket = h.ticketOf()!;
-    h.tabs.takeTicket(ticket);
+    h.tabs.takeTicket(ticket, CLAIM);
     const bound = h.tabs.attach(
+      GUEST,
       (p) => p === agentPartition('c1'),
       () => driver,
     )!;
@@ -3648,8 +3691,9 @@ describe("R11 Q-b: the file picker is caught only while the agent drives, so the
     const opening = h.call('t1', open);
     await vi.waitFor(() => expect(h.ticketOf()).not.toBeNull());
     const ticket = h.ticketOf()!;
-    h.tabs.takeTicket(ticket);
+    h.tabs.takeTicket(ticket, CLAIM);
     h.tabs.attach(
+      GUEST,
       (p) => p === agentPartition('c1'),
       () => driver,
     );
@@ -3728,8 +3772,9 @@ describe('P-2: the deadline of an op whose input went keeps that it may have gon
     const opening = h.call('t1', open);
     await vi.advanceTimersByTimeAsync(0);
     const ticket = h.ticketOf()!;
-    h.tabs.takeTicket(ticket);
+    h.tabs.takeTicket(ticket, CLAIM);
     h.tabs.attach(
+      GUEST,
       (p) => p === agentPartition('c1'),
       () => driver,
     );
@@ -3828,8 +3873,9 @@ async function slowTab(answers: Parameters<typeof heldCdp>[0] = {}) {
   const opening = h.call('t1', open);
   await vi.advanceTimersByTimeAsync(0);
   const ticket = h.ticketOf()!;
-  h.tabs.takeTicket(ticket);
+  h.tabs.takeTicket(ticket, CLAIM);
   h.tabs.attach(
+    GUEST,
     (p) => p === agentPartition('c1'),
     () => driver,
   );
@@ -4322,9 +4368,10 @@ describe('an open past its budget starts no page', () => {
     expect(reply()).toMatchObject({ ok: false, code: 'timeout' });
     await vi.advanceTimersByTimeAsync(1_000);
     const loads: string[] = [];
-    const partition = h.tabs.takeTicket(ticket);
+    const partition = h.tabs.takeTicket(ticket, CLAIM);
     if (partition !== null) {
       h.tabs.attach(
+        GUEST,
         (p) => p === partition,
         () => loadingDriver(loads),
       );
@@ -4340,9 +4387,10 @@ describe('an open past its budget starts no page', () => {
     const setup = new Promise<void>((resolve) => (setupDone = resolve));
     const loads: string[] = [];
     await vi.advanceTimersByTimeAsync(500);
-    const partition = h.tabs.takeTicket(ticket)!;
+    const partition = h.tabs.takeTicket(ticket, CLAIM)!;
     expect(
       h.tabs.attach(
+        GUEST,
         (p) => p === partition,
         () => loadingDriver(loads, setup),
       ),
@@ -4395,9 +4443,10 @@ describe('R8 P-3: a tab closed while it starts answers that it was closed', () =
     await vi.waitFor(() => expect(h.ticketOf()).not.toBeNull());
     const ticket = h.ticketOf()!;
     const attach = (): BoundTab | null => {
-      const partition = h.tabs.takeTicket(ticket);
+      const partition = h.tabs.takeTicket(ticket, CLAIM);
       if (partition === null) return null;
       return h.tabs.attach(
+        GUEST,
         (p) => p === partition,
         () => ({ ...fakeDriver(async () => okReply()), start }),
       );
@@ -4473,9 +4522,10 @@ describe('R9 P-2: a call that waited starts nothing once the window shows anothe
     const h = harness();
     h.setAutoAttach(false);
     const attach = (conv: string): BoundTab | null => {
-      const partition = h.tabs.takeTicket(h.ticketOf(conv)!);
+      const partition = h.tabs.takeTicket(h.ticketOf(conv)!, CLAIM);
       if (partition === null) return null;
       return h.tabs.attach(
+        GUEST,
         (p) => p === partition,
         () =>
           fakeDriver(async (op) => {
@@ -4549,8 +4599,9 @@ describe('R8 P-4: an open posted to a dashboard document a reload replaced goes 
     let doc: string | null = null;
     let tickets = 0;
     let link: PeekLink | null = null;
+    let where: 'ok' | 'none' | 'external' = 'ok';
     const tabs = createAgentTabs({
-      window: () => 'ok',
+      window: () => where,
       send: (message) => link!.send(message),
       emit: () => undefined,
       ticket: () => (tickets++).toString(16).padStart(32, '0'),
@@ -4559,21 +4610,34 @@ describe('R8 P-4: an open posted to a dashboard document a reload replaced goes 
     link = createPeekLink(
       (message) => heard.push({ message, doc }),
       (ticket) => tabs.unclaimed(ticket),
+      (gone) => tabs.documentGone(gone),
     );
     const opensIn = (load: string): Array<Extract<AgentTabMessage, { type: 'open' }>> =>
       heard.flatMap(({ message, doc: at }) => (message.type === 'open' && at === load ? [message] : []));
-    /** The document's `<webview>` asks to attach: `will-attach-webview` takes the ticket. */
-    const take = (load: string): string | null => {
+    /** The id of the newest guest; each `<webview>` that asks to attach gets the next one. */
+    let made = 0;
+    /**
+     * The document's `<webview>` asks to attach: `will-attach-webview` takes the ticket, and its guest is made with the
+     * next id.
+     */
+    const take = (load: string): { partition: string; guest: number } | null => {
       const ticket = opensIn(load).at(-1)?.ticket;
-      return ticket === undefined ? null : tabs.takeTicket(ticket);
+      if (ticket === undefined) return null;
+      const partition = tabs.takeTicket(ticket, { doc: load, floor: made });
+      if (partition === null) return null;
+      made += 1;
+      return { partition, guest: made };
     };
-    const consume = (load: string): void => {
-      const partition = take(load);
-      if (partition === null) return;
+    /** `did-attach-webview` of the guest `took` made. */
+    const bind = (took: { partition: string; guest: number }): BoundTab | null =>
       tabs.attach(
-        (p) => p === partition,
+        took.guest,
+        (p) => p === took.partition,
         () => fakeDriver(async () => okReply()),
       );
+    const consume = (load: string): void => {
+      const took = take(load);
+      if (took !== null) bind(took);
     };
     const reload = (load: string): void => {
       link!.leaving();
@@ -4600,7 +4664,14 @@ describe('R8 P-4: an open posted to a dashboard document a reload replaced goes 
       link!.loaded(load);
       link!.ready(load);
     };
-    return { tabs, open, opensIn, take, consume, reload, first, heard };
+    /** The document `load` is the one Peek posts reach from now on. */
+    const at = (load: string): void => {
+      doc = load;
+    };
+    const windowIs = (now: 'ok' | 'none' | 'external'): void => {
+      where = now;
+    };
+    return { tabs, link: link!, at, windowIs, open, opensIn, take, bind, consume, reload, first, heard };
   }
 
   it('R8 P-4: the new document gets the open its document before never took, and the tab opens at once', async () => {
@@ -4635,12 +4706,99 @@ describe('R8 P-4: an open posted to a dashboard document a reload replaced goes 
     expect(await two).toMatchObject({ ok: true });
   });
 
-  it('R8 P-4: an open whose ticket the document before took is not posted again', async () => {
-    const { open, opensIn, take, reload, first } = reloading();
+  it('R14 P-4: an open whose ticket the document before took and never bound goes to the next document as a fresh ticket at once', async () => {
+    const { open, opensIn, take, bind, consume, reload, first } = reloading();
     first(LOAD_A);
-    void open('c1');
+    const one = open('c1');
     await vi.advanceTimersByTimeAsync(0);
-    expect(take(LOAD_A)).not.toBeNull();
+    const old = take(LOAD_A);
+    expect(old).not.toBeNull();
+    reload(LOAD_B);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opensIn(LOAD_B).map((m) => m.conv)).toEqual(['c1']);
+    expect(opensIn(LOAD_B)[0]!.ticket).not.toBe(opensIn(LOAD_A)[0]!.ticket);
+    // The old document's guest binding late takes nothing: its ticket is dead.
+    expect(bind(old!)).toBeNull();
+    // Another conversation's open waits for no stranded slot.
+    const two = open('c2');
+    await vi.advanceTimersByTimeAsync(0);
+    consume(LOAD_B);
+    await vi.advanceTimersByTimeAsync(0);
+    consume(LOAD_B);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await one).toMatchObject({ ok: true });
+    expect(await two).toMatchObject({ ok: true });
+  });
+
+  it('R14 P-4: a guest of the document before that binds after the next document took the fresh ticket is not the tab', async () => {
+    const { open, take, bind, reload, first } = reloading();
+    first(LOAD_A);
+    const one = open('c1');
+    await vi.advanceTimersByTimeAsync(0);
+    const old = take(LOAD_A)!;
+    reload(LOAD_B);
+    await vi.advanceTimersByTimeAsync(0);
+    const fresh = take(LOAD_B)!;
+    expect(bind(old)).toBeNull();
+    expect(bind(fresh)).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await one).toMatchObject({ ok: true });
+  });
+
+  it("R14 P-4: the fresh ticket also goes when the next document's preload names itself before the commit, or the window is new", async () => {
+    for (const swap of ['early preload', 'new window'] as const) {
+      const { link, at, opensIn, take, consume, first, open } = reloading();
+      first(LOAD_A);
+      const one = open('c1');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(take(LOAD_A)).not.toBeNull();
+      at(LOAD_B);
+      if (swap === 'early preload') {
+        link.leaving();
+        link.loaded(LOAD_B);
+        link.committed();
+      } else {
+        link.reset();
+        link.loaded(LOAD_B);
+      }
+      link.ready(LOAD_B);
+      await vi.advanceTimersByTimeAsync(0);
+      expect([swap, opensIn(LOAD_B).map((m) => m.conv)]).toEqual([swap, ['c1']]);
+      consume(LOAD_B);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(await one).toMatchObject({ ok: true });
+    }
+  });
+
+  it('R14 M3: an open waiting for its guest answers no-window at once when the window is destroyed, taken or not, and frees the slot', async () => {
+    for (const taken of [false, true]) {
+      const { open, take, first, link, windowIs } = reloading();
+      first(LOAD_A);
+      const settled: Array<AgentTabReply | null> = [null, null];
+      void open('c1').then((reply) => (settled[0] = reply));
+      await vi.advanceTimersByTimeAsync(0);
+      if (taken) expect(take(LOAD_A)).not.toBeNull();
+      void open('c2').then((reply) => (settled[1] = reply));
+      await vi.advanceTimersByTimeAsync(0);
+      // The window code on `closed`: the dashboard document went with its window.
+      windowIs('none');
+      link.reset();
+      await vi.advanceTimersByTimeAsync(100);
+      expect([taken, settled.map((reply) => reply?.ok === false && reply.code)]).toEqual([
+        taken,
+        ['no-window', 'no-window'],
+      ]);
+    }
+  });
+
+  it('R14 P-4: a reload after the guest bound posts no new open', async () => {
+    const { open, opensIn, consume, reload, first } = reloading();
+    first(LOAD_A);
+    const one = open('c1');
+    await vi.advanceTimersByTimeAsync(0);
+    consume(LOAD_A);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await one).toMatchObject({ ok: true });
     reload(LOAD_B);
     await vi.advanceTimersByTimeAsync(0);
     expect(opensIn(LOAD_B)).toEqual([]);
@@ -4844,7 +5002,7 @@ describe("R12 C-1: a pause's release never erases a browser-bar Stop", () => {
 });
 
 /** A real driver over the real page agent on a happy-dom page with `html`; every element measures as in view. */
-function livePage(html: string) {
+function livePage(html: string, hit: () => Element | null = () => null) {
   const win = new Window({ url: 'https://example.com/' });
   win.document.body.innerHTML = html;
   const measure: Measure = {
@@ -4852,7 +5010,7 @@ function livePage(html: string) {
     view: () => ({ w: 1000, h: 800, x: 0, y: 0 }),
     shown: (el) => !el.hasAttribute('data-gone'),
     cursor: () => 'auto',
-    at: () => null,
+    at: () => hit(),
     reveal: () => undefined,
     scrolls: () => false,
   };
@@ -4902,6 +5060,44 @@ describe('R12 P-2: a type revalidates its field right before it writes', () => {
     expect(readAgentTabReply(reply)).toEqual(reply);
     expect((q('#f') as HTMLInputElement).value).toBe('');
     expect(seen).toEqual([]);
+  });
+});
+
+describe('R14 P-1: a type into a modal dialog another one opened over is refused, naming what covers it', () => {
+  it('R14 P-1: a field of the lower dialog gets no text, and the type answers not-clickable covered with a ref it can use', async () => {
+    let hit: Element | null = null;
+    const { driver, q, win } = livePage(
+      '<button>Page</button><dialog id="a" open aria-label="First"><input id="f" aria-label="Name"></dialog>',
+      () => hit,
+    );
+    const modal = (el: Element): void => {
+      Object.defineProperty(el, 'matches', { value: (selector: string) => selector === ':modal' });
+    };
+    modal(q('#a'));
+    const control = fakeControl();
+    const listed = await driver.run(snapshot, control);
+    const field = listed.walk?.items.find((item) => item.t === 'c' && item.name === 'Name');
+    if (field === undefined || field.t !== 'c') throw new Error('no field');
+    const seen: string[] = [];
+    for (const type of ['focus', 'input', 'change']) q('#f').addEventListener(type, () => seen.push(type));
+    const second = win.document.createElement('dialog');
+    second.setAttribute('open', '');
+    second.setAttribute('aria-label', 'Second');
+    modal(second as unknown as Element);
+    win.document.body.prepend(second);
+    hit = second as unknown as Element;
+    const after = fakeControl({ next: control.next });
+    const reply = await driver.run(
+      { kind: 'type', ref: field.ref, text: 'Ada', press: null, origin: 'https://example.com', tab: 1 },
+      after,
+    );
+    expect(reply).toMatchObject({ ok: false, code: 'not-clickable' });
+    const reason = reply.ok ? '' : (reply.reason ?? '');
+    const by = Number(reason.slice('covered by [e'.length, reason.indexOf(']')));
+    expect(reason).toBe(`covered by [e${by}] clickable "Second"`);
+    expect(by).toBeLessThan(after.next);
+    expect(readAgentTabReply(reply)).toEqual(reply);
+    expect([(q('#f') as HTMLInputElement).value, seen]).toEqual(['', []]);
   });
 });
 
@@ -5108,6 +5304,131 @@ describe('R13 P-3: a click is done only once its press and its release were both
       busy: false,
       outcome: 'unconfirmed',
     });
+  });
+});
+
+describe('R14 P-2: a click in a frame is done only once its press and release were acknowledged on that frame document', () => {
+  const isPress = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed';
+  const isRelease = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased';
+  const changes: Array<[string, (driver: ReturnType<typeof createDriver>) => void]> = [
+    [
+      'commits a new document',
+      (driver) => driver.message('Page.frameNavigated', { frame: { id: 'child', parentId: 'main', loaderId: 'L2' } }),
+    ],
+    ['goes to another site', (driver) => driver.message('Page.frameDetached', { frameId: 'child', reason: 'swap' })],
+  ];
+
+  /** Clicks with the `nth` command `held` takes held, and changes the frame before its answer goes. */
+  async function clickWhile(
+    held: (method: string, params: Record<string, unknown>) => boolean,
+    change: (driver: ReturnType<typeof createDriver>) => void,
+    nth = 1,
+  ) {
+    vi.useFakeTimers();
+    const { cdp, sent, hold } = heldCdp({ hitFrame: 'child' });
+    const count = (): number => sent.filter((s) => held(s.method, s.params)).length;
+    const ack = hold((method, params) => held(method, params) && count() === nth);
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(CLICK, fakeControl({ next: 9 }));
+    for (let i = 0; i < 100 && count() < nth; i += 1) {
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    expect(count()).toBe(nth);
+    change(driver);
+    ack();
+    await vi.advanceTimersByTimeAsync(20_000);
+    return { reply: await pending, sent };
+  }
+
+  for (const [name, change] of changes) {
+    it(`R14 P-2: a press in a same-origin frame that ${name} before its ack answers sent, not clicked, and sends no release`, async () => {
+      const { reply, sent } = await clickWhile(isPress, change);
+      expect(reply).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
+      expect(sent.some((s) => isRelease(s.method, s.params))).toBe(false);
+    });
+
+    it(`R14 P-2: a release in a same-origin frame that ${name} before its ack answers sent, not clicked`, async () => {
+      const { reply } = await clickWhile(isRelease, change);
+      expect(reply).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
+    });
+
+    it(`R14 P-2: a frame that ${name} during the last hit check gets no press, and nothing was done`, async () => {
+      const isHit = (method: string): boolean => method === 'DOM.getNodeForLocation';
+      const { reply, sent } = await clickWhile(isHit, change, 2);
+      expect(reply).toMatchObject({ ok: false, code: 'page-changed' });
+      expect(sent.some((s) => isPress(s.method, s.params))).toBe(false);
+    });
+  }
+
+  it('R14 P-2: a commit of another frame leaves the click done', async () => {
+    const { reply } = await clickWhile(isRelease, (driver) =>
+      driver.message('Page.frameNavigated', { frame: { id: 'ad', parentId: 'main', loaderId: 'L3' } }),
+    );
+    expect(reply).toMatchObject({ ok: true });
+  });
+});
+
+describe('R14 M1: a real key into a same-origin frame is done only on acks from that frame document', () => {
+  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+  const typeEnter: AgentTabOp = {
+    kind: 'type',
+    ref: 3,
+    text: 'cats',
+    press: 'Enter',
+    origin: 'https://example.com',
+    tab: 1,
+  };
+  const isKey = (type: string) => (method: string, params: Record<string, unknown>) =>
+    method === 'Input.dispatchKeyEvent' && params.type === type;
+  const isStill = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Runtime.evaluate' && params.expression === '__mlx.keyStill()';
+
+  /** Runs `op` with the focus in frame `child`; the frame commits while the `nth` command `held` takes waits. */
+  async function frameMoves(
+    op: AgentTabOp,
+    held: (method: string, params: Record<string, unknown>) => boolean,
+    frame = 'child',
+  ) {
+    vi.useFakeTimers();
+    const { cdp, sent, hold } = heldCdp({ keyFrame: 'child' });
+    const ack = hold(held);
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(op, fakeControl({ next: 9, focus: async () => 'f-1' }));
+    for (let i = 0; i < 100 && !sent.some((s) => held(s.method, s.params)); i += 1) {
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    expect(sent.some((s) => held(s.method, s.params))).toBe(true);
+    driver.message('Page.frameNavigated', { frame: { id: frame, parentId: 'main', loaderId: 'L2' } });
+    ack();
+    await vi.advanceTimersByTimeAsync(20_000);
+    const keys = sent.filter((s) => s.method === 'Input.dispatchKeyEvent').map((s) => s.params.type);
+    return { reply: await pending, keys };
+  }
+
+  for (const type of ['keyDown', 'keyUp']) {
+    it(`R14 M1: a press whose ${type} is acknowledged after the focused frame committed answers sent, not pressed`, async () => {
+      const { reply } = await frameMoves(press, isKey(type));
+      expect(reply).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
+    });
+
+    it(`R14 M1: a type whose Enter ${type} is acknowledged after the focused frame committed leaves the key out`, async () => {
+      const { reply } = await frameMoves(typeEnter, isKey(type));
+      expect(reply).toMatchObject({ ok: true, page: { pressed: null } });
+    });
+  }
+
+  it('R14 M1: a press whose focused frame commits right before the key down sends no key, and nothing was done', async () => {
+    const { reply, keys } = await frameMoves(press, isStill);
+    expect(reply).toMatchObject({ ok: false, code: 'page-changed' });
+    expect(keys).toEqual([]);
+  });
+
+  it('R14 M1: a commit of another frame leaves the key pressed', async () => {
+    const { reply, keys } = await frameMoves(press, isKey('keyUp'), 'ad');
+    expect(reply).toMatchObject({ ok: true });
+    expect(keys).toEqual(['keyDown', 'keyUp']);
   });
 });
 
