@@ -2191,6 +2191,34 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
     expect(await pending).toMatchObject({ ok: true, page: { target: { name: 'Note' }, pressed: null } });
     expect(page.keys()).toEqual([]);
   });
+
+  it('R11 P-3: a pick on a select that already holds the focus sends no Enter or Tab, as a real key or as page events', async () => {
+    const got: unknown[] = [];
+    for (const press of ['Enter', 'Tab'] as const) {
+      for (const focus of [async () => 'f-1', async () => null]) {
+        const page = focusedField(
+          '<select id="size" aria-label="Size"><option>Small</option><option>Large</option></select><input id="next" aria-label="Next">',
+        );
+        const seen: string[] = [];
+        for (const type of ['keydown', 'keyup']) page.q('#size').addEventListener(type, () => seen.push(type));
+        page.q('#next').addEventListener('focus', () => seen.push('next focused'));
+        const control = fakeControl();
+        const listed = await page.driver.run(snapshot, control);
+        const size = listed.walk?.items.find((item) => item.t === 'c' && item.name === 'Size');
+        if (size === undefined || size.t !== 'c') throw new Error('no select');
+        page.q('#size').focus();
+        const reply = await page.driver.run(
+          { kind: 'type', ref: size.ref, text: 'Large', press, origin: 'https://example.com', tab: 1 },
+          fakeControl({ next: control.next, focus }),
+        );
+        got.push([press, reply.ok && reply.page, page.keys(), seen]);
+      }
+    }
+    const none = { picked: 'Large', pressed: null };
+    expect(got).toEqual(
+      ['Enter', 'Enter', 'Tab', 'Tab'].map((press) => [press, expect.objectContaining(none), [], []]),
+    );
+  });
 });
 
 describe("R8 P-2: a screenshot's pixels go out only with the address of their document", () => {

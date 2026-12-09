@@ -1262,9 +1262,9 @@ export function createDriver(deps: DriverDeps): Driver {
     }
     control.action(typed.picked === null ? 'type' : 'pick', typed.picked ?? (typed.target.name || null));
     // The text is in: a key that may not go is left out of the reply, never answered as an error the host would
-    // send again after Hand back.
-    let pressed = press;
-    if (press !== null && (doc === null || (await key(press, { origin, doc, at }, control, ref)) !== null)) {
+    // send again after Hand back. A pick sends none, also to a select that already held the focus.
+    let pressed = typed.picked === null ? press : null;
+    if (pressed !== null && (doc === null || (await key(pressed, { origin, doc, at }, control, ref)) !== null)) {
       pressed = null;
     }
     hideLater();
