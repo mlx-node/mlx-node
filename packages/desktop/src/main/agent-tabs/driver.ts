@@ -881,9 +881,10 @@ export function createDriver(deps: DriverDeps): Driver {
   /**
    * Whether a real key, which goes to the focused frame, stays in a document of the page's own origin: the world that
    * named the focused element, or null when the focus is in another site's frame, inside a closed shadow root (where
-   * such a frame could be), cannot be told, or is no longer on `typed`.
+   * such a frame could be), cannot be told, or is no longer on `typed`. A focus in a same-origin frame names that
+   * frame in `frame`, whose document the key must keep.
    */
-  async function keyStaysHere(typed: number | undefined): Promise<number | null> {
+  async function keyStaysHere(typed: number | undefined, frame: FrameWatch): Promise<number | null> {
     try {
       const current = await ensureWorld();
       const objectId = await evaluateIn(current.context, `__mlx.keyTarget(${typed ?? ''})`, { byValue: false });
@@ -893,9 +894,21 @@ export function createDriver(deps: DriverDeps): Driver {
           'DOM.describeNode',
           { objectId, depth: 0 },
         );
-        return (described.node?.shadowRoots ?? []).some((root) => root.shadowRootType === 'closed')
-          ? null
-          : current.context;
+        if ((described.node?.shadowRoots ?? []).some((root) => root.shadowRootType === 'closed')) return null;
+        const owner = await send<EvalResult>('Runtime.callFunctionOn', {
+          objectId,
+          functionDeclaration: 'function () { return this.ownerDocument.defaultView.frameElement; }',
+          returnByValue: false,
+        });
+        const ownerId = owner.result?.objectId;
+        if (ownerId === undefined) return current.context;
+        try {
+          const node = await send<{ node?: { frameId?: string } }>('DOM.describeNode', { objectId: ownerId, depth: 0 });
+          frame.id = node.node?.frameId ?? null;
+          return frame.id === null ? null : current.context;
+        } finally {
+          void send('Runtime.releaseObject', { objectId: ownerId }).catch(() => undefined);
+        }
       } finally {
         void send('Runtime.releaseObject', { objectId }).catch(() => undefined);
       }
@@ -936,30 +949,35 @@ export function createDriver(deps: DriverDeps): Driver {
       const id = await control.focus();
       if (id !== null) {
         const events = keyEvents(name);
+        const frame: FrameWatch = { id: null, moved: false };
+        watched.add(frame);
         let sent = 0;
         try {
-          const context = await keyStaysHere(typed);
+          const context = await keyStaysHere(typed, frame);
           for (const params of events) {
             // The focus is asked again before each event. CDP cannot check and send at once: the page can still
             // move the focus in the one round trip between this answer and the event's arrival.
             const still = context !== null && (await keyStill(context));
             const why = recheck(hold, control);
             if (sent > 0) {
-              if (why !== null || !still) break;
+              if (why !== null || !still || frame.moved) break;
             } else {
               if (why !== null) return why;
               if (!still) return 'not-clickable';
+              if (frame.moved) return 'page-changed';
               acted(control);
             }
             await send('Input.dispatchKeyEvent', params);
             sent += 1;
           }
         } finally {
+          watched.delete(frame);
           control.keyDone(id);
         }
         // A key down whose key up was held back, as the focus left, or an ack that came with another document on the
-        // page, leaves the key half sent or its reach unknown: it may have done something, it is not a pressed key.
-        return sent === events.length && world !== null && world.doc === hold.doc ? null : 'timeout';
+        // page or in the focused frame, leaves the key half sent or its reach unknown: it may have done something, it
+        // is not a pressed key.
+        return sent === events.length && world !== null && world.doc === hold.doc && !frame.moved ? null : 'timeout';
       }
     }
     await cdp.ready();

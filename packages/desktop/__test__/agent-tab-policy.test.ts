@@ -544,6 +544,8 @@ function heldCdp(
     hits?: unknown;
     /** The frame Chromium's hit test finds the target in. */
     hitFrame?: string;
+    /** The frame of the focused element `keyTarget` names, when it is in a same-origin frame. */
+    keyFrame?: string;
     keyTarget?: string | null;
     /** Where the focus is against the element `keyTarget` named; the test changes it as the page moves the focus. */
     keyStill?: 'focused' | 'blurred' | 'moved';
@@ -582,7 +584,11 @@ function heldCdp(
     if (method === 'Page.captureScreenshot') return { data: 'AAAA' };
     if (method === 'DOM.getNodeForLocation') return { backendNodeId: 1, frameId: answers.hitFrame ?? 'main' };
     if (method === 'DOM.resolveNode') return { object: { type: 'object', objectId: 'hit-1' } };
+    if (method === 'Runtime.callFunctionOn' && String(params.functionDeclaration).includes('frameElement')) {
+      return answers.keyFrame === undefined ? { result: { value: null } } : { result: { objectId: 'frame-el' } };
+    }
     if (method === 'Runtime.callFunctionOn') return { result: { value: answers.hits ?? point } };
+    if (method === 'DOM.describeNode' && params.objectId === 'frame-el') return { node: { frameId: answers.keyFrame } };
     if (method === 'DOM.describeNode') {
       return { node: { shadowRoots: (answers.shadowRoots ?? []).map((type) => ({ shadowRootType: type })) } };
     }
@@ -5336,6 +5342,68 @@ describe('R14 P-2: a click in a frame is done only once its press and release we
       driver.message('Page.frameNavigated', { frame: { id: 'ad', parentId: 'main', loaderId: 'L3' } }),
     );
     expect(reply).toMatchObject({ ok: true });
+  });
+});
+
+describe('R14 M1: a real key into a same-origin frame is done only on acks from that frame document', () => {
+  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+  const typeEnter: AgentTabOp = {
+    kind: 'type',
+    ref: 3,
+    text: 'cats',
+    press: 'Enter',
+    origin: 'https://example.com',
+    tab: 1,
+  };
+  const isKey = (type: string) => (method: string, params: Record<string, unknown>) =>
+    method === 'Input.dispatchKeyEvent' && params.type === type;
+  const isStill = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Runtime.evaluate' && params.expression === '__mlx.keyStill()';
+
+  /** Runs `op` with the focus in frame `child`; the frame commits while the `nth` command `held` takes waits. */
+  async function frameMoves(
+    op: AgentTabOp,
+    held: (method: string, params: Record<string, unknown>) => boolean,
+    frame = 'child',
+  ) {
+    vi.useFakeTimers();
+    const { cdp, sent, hold } = heldCdp({ keyFrame: 'child' });
+    const ack = hold(held);
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(op, fakeControl({ next: 9, focus: async () => 'f-1' }));
+    for (let i = 0; i < 100 && !sent.some((s) => held(s.method, s.params)); i += 1) {
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    expect(sent.some((s) => held(s.method, s.params))).toBe(true);
+    driver.message('Page.frameNavigated', { frame: { id: frame, parentId: 'main', loaderId: 'L2' } });
+    ack();
+    await vi.advanceTimersByTimeAsync(20_000);
+    const keys = sent.filter((s) => s.method === 'Input.dispatchKeyEvent').map((s) => s.params.type);
+    return { reply: await pending, keys };
+  }
+
+  for (const type of ['keyDown', 'keyUp']) {
+    it(`R14 M1: a press whose ${type} is acknowledged after the focused frame committed answers sent, not pressed`, async () => {
+      const { reply } = await frameMoves(press, isKey(type));
+      expect(reply).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
+    });
+
+    it(`R14 M1: a type whose Enter ${type} is acknowledged after the focused frame committed leaves the key out`, async () => {
+      const { reply } = await frameMoves(typeEnter, isKey(type));
+      expect(reply).toMatchObject({ ok: true, page: { pressed: null } });
+    });
+  }
+
+  it('R14 M1: a press whose focused frame commits right before the key down sends no key, and nothing was done', async () => {
+    const { reply, keys } = await frameMoves(press, isStill);
+    expect(reply).toMatchObject({ ok: false, code: 'page-changed' });
+    expect(keys).toEqual([]);
+  });
+
+  it('R14 M1: a commit of another frame leaves the key pressed', async () => {
+    const { reply, keys } = await frameMoves(press, isKey('keyUp'), 'ad');
+    expect(reply).toMatchObject({ ok: true });
+    expect(keys).toEqual(['keyDown', 'keyUp']);
   });
 });
 
