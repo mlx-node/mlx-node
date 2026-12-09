@@ -876,8 +876,31 @@ describe('browser format: read steps', () => {
   it('R19 A-1: escapes \\ [ ] in a label and a \\ before them or at a text end, so the ledger reads each destination back exactly', () => {
     const href = 'https://a.example/[x]';
     const written = stepsText(para({ t: 'text', s: 'C:\\dir\\' }, ...link(href, 'a [b] c \\ d]')));
-    expect(written).toBe('C:\\dir\\\\[a \\[b\\] c \\ d\\]](https://a.example/[x])');
+    expect(written).toBe('C:\\dir\\ [a \\[b\\] c \\ d\\]](https://a.example/[x])');
     expect(scanLinkedAddresses(written)).toEqual([href]);
+  });
+
+  it('R20 A-5: writes pre, code and plain text exactly as the page holds it; a link after a \\ still reads back exactly', () => {
+    const href = 'https://docs.example/re';
+    // Highlighted code: an escape token is a text node of its own.
+    const code = ['path = "C:\\Users\\', '\\\\', '"', '\n', 'r"\\[(\\d+)\\]" \\'];
+    const pre = stepsText([
+      { t: 'open', tag: 'pre' },
+      ...code.map((s): ReadStep => ({ t: 'text', s })),
+      { t: 'close', tag: 'pre' },
+    ]);
+    expect(pre).toBe(code.join(''));
+    expect(scanLinkedAddresses(pre)).toEqual([]);
+    const prose = 'Run C:\\tools\\x.exe or match \\[a\\] with \\\\';
+    expect(stepsText(para({ t: 'text', s: prose }))).toBe(prose);
+    expect(stepsText(para({ t: 'open', tag: 'code' }, { t: 'text', s: 'a\\\\b\\' }, { t: 'close', tag: 'code' }))).toBe(
+      'a\\\\b\\',
+    );
+    for (const before of ['C:\\dir\\', 'C:\\dir\\\\', 'x \\\\\\']) {
+      const written = stepsText(para({ t: 'text', s: before }, ...link(href, 'Regex')));
+      expect(written.startsWith(before), written).toBe(true);
+      expect(scanLinkedAddresses(written), written).toEqual([href]);
+    }
   });
 
   describe('RULE A1 sweep: the ledger reads back exactly the destination of each link the read writes', () => {

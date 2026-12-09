@@ -296,15 +296,15 @@ function escapes(next: string | undefined): boolean {
 }
 
 /**
- * A text of a browser read as written: each `\` before a {@link READ_ESCAPED} character, or at the end where the next
- * one is not known yet, doubled; in a link label each `[`, `]` and `<` escaped too, so the label pairs only with its own
- * brackets and no `<http…>` in it reads on past them.
+ * A link label of a browser read as written: each `[`, `]` and `<` escaped, so the label pairs only with its own
+ * brackets and no `<http…>` in it reads on past them, and each `\` before a {@link READ_ESCAPED} character, or at the
+ * end where the next one is not known yet, doubled. Any other text is written as the page holds it.
  */
-function escapeReadText(text: string, label: boolean): string {
+function escapeLabel(text: string): string {
   let out = '';
   for (let i = 0; i < text.length; i++) {
     const c = text[i]!;
-    if (c === '\\' ? i + 1 === text.length || escapes(text[i + 1]) : label && READ_ESCAPED.includes(c)) out += '\\';
+    if (c === '\\' ? i + 1 === text.length || escapes(text[i + 1]) : READ_ESCAPED.includes(c)) out += '\\';
     out += c;
   }
   return out;
@@ -445,13 +445,13 @@ class Blocks {
     else this.block += text.replace(/\s+/gu, ' ');
   }
 
-  /** A text of a browser read ({@link escapeReadText}); the first one past a block a link's label moved to opens it. */
+  /** A text of a browser read ({@link escapeLabel}); the first one past a block a link's label moved to opens it. */
   addReadText(text: string): void {
     if (this.carry !== null && !this.pre && text.trim() !== '') {
       this.startLink(this.carry);
       this.carry = null;
     }
-    this.addText(escapeReadText(text, !this.pre && this.currentLink !== null));
+    this.addText(!this.pre && this.currentLink !== null ? escapeLabel(text) : text);
   }
 
   /** An element of a browser read starts: an open link keeps a code's text in its label. */
@@ -487,7 +487,8 @@ class Blocks {
   /**
    * A link of a browser read starts. Its `[` goes after a space when the word before it holds an address: the ledger
    * reads a started address on to the next address end, and a `[` inside one opens no label. Every `[` is left out of
-   * the word, since the `[` of a link not written in the end is gone from the text.
+   * the word, since the `[` of a link not written in the end is gone from the text. So it does after an odd run of
+   * `\`, which the page's text ends with as the page holds it: the last one would escape the `[`.
    */
   openReadLink(address: string | null): void {
     this.carry = null;
@@ -500,7 +501,9 @@ class Blocks {
           if (this.word.tail.endsWith('http://') || this.word.tail.endsWith('https://')) this.word.address = true;
         }
       }
-      if (this.word.address) this.block += ' ';
+      let slashes = 0;
+      while (this.block[this.block.length - 1 - slashes] === '\\') slashes++;
+      if (this.word.address || slashes % 2 === 1) this.block += ' ';
     }
     this.openAddress(address);
   }
