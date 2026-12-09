@@ -31,6 +31,13 @@ export interface Measure {
   reveal(el: Element): void;
   /** The element scrolls on the y axis. */
   scrolls(el: Element): boolean;
+  /**
+   * Chromium laid out what the node holds: a Range over its contents has a client rect. Light nodes a closed shadow
+   * root has no slot for get none; a part `content-visibility: hidden` skips gets one for the Range all the same.
+   */
+  laid(node: Node): boolean;
+  /** The computed `display` and `content-visibility` of the element, or of its `part`. */
+  style(el: Element, part?: '::details-content'): { display: string; contentVisibility: string };
 }
 
 /** The caps MAIN passes in from `limits.ts`. */
@@ -165,8 +172,14 @@ export interface PageAgent {
 /**
  * Self-contained: every helper and constant lives in this body. `measure` defaults to the page's own layout.
  */
-export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measure?: Measure | null): PageAgent {
+export function pageAgent(
+  win: Window & typeof globalThis,
+  caps: PageCaps,
+  measure?: Partial<Measure> | null,
+): PageAgent {
   const document = win.document;
+  /** One Range for {@link Measure.laid}: a new one per node costs a read about twice the time. */
+  let range: Range | null = null;
   const real: Measure = {
     box(el) {
       const rects = el.getClientRects();
@@ -205,8 +218,23 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       const y = w.getComputedStyle(el).overflowY;
       return y === 'auto' || y === 'scroll' || y === 'overlay';
     },
+    laid(node) {
+      const doc = node.ownerDocument;
+      if (doc === null) return false;
+      const over = doc === document ? (range ??= document.createRange()) : doc.createRange();
+      over.selectNodeContents(node);
+      // The first Range into a part `content-visibility: auto` skips can answer no rect, and the next one answers it
+      // (probed on Electron 45.5.0).
+      return over.getClientRects().length > 0 || over.getClientRects().length > 0;
+    },
+    style(el, part) {
+      const w = el.ownerDocument.defaultView;
+      if (w === null) return { display: 'none', contentVisibility: 'hidden' };
+      const style = w.getComputedStyle(el, part ?? null);
+      return { display: style.display, contentVisibility: style.contentVisibility };
+    },
   };
-  const m: Measure = measure ?? real;
+  const m: Measure = { ...real, ...measure };
 
   const CONTROL_ROLES = new Set([
     'button',
@@ -2027,11 +2055,12 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
   const PART_MIN_CHARS = 200;
 
   /**
-   * The page as steps for the Control Panel's Markdown, from the live flat tree as this world sees it: each shown text
-   * node's data, the start and end of each {@link READ_TAGS} element, and each HTML `a` with an `href` as this world's
-   * `href` getter reads it, the address the tab goes to. An element of {@link READ_SKIP}, or one not shown, is left out
-   * with all inside it; so are closed shadow roots and frames. The steps are those of the first main part (`main` or
-   * `role="main"`), else the first `article`, else the body; one with too little text gives the body's.
+   * The page as steps for the Control Panel's Markdown, from the live flat tree as this world sees it: each text node
+   * Chromium lays out, the start and end of each {@link READ_TAGS} element, and each HTML `a` with an `href` as this
+   * world's `href` getter reads it, the address the tab goes to. An element of {@link READ_SKIP}, or one not shown, is
+   * left out with all inside it; so are closed shadow roots, frames, and what a `content-visibility: hidden` part (a
+   * closed details past its summary, `hidden=until-found`) skips. The steps are those of the first main part (`main`
+   * or `role="main"`), else the first `article`, else the body; one with too little text gives the body's.
    */
   function read(): PageRead {
     const steps: ReadStep[] = [];
@@ -2076,18 +2105,34 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       return el.childNodes;
     }
 
-    function visit(el: Element): void {
+    /**
+     * `open`: the element's flat-tree parent lays out its children. Chromium lays out a part `content-visibility` skips
+     * for a Range all the same, so a node with no box of its own (text, `display: contents`) is read only where it is
+     * open, and laid out.
+     */
+    function visit(el: Element, open: boolean): void {
       visits += 1;
       if (visits > caps.readVisitMax || (visits % 512 === 0 && win.performance.now() > deadline)) {
         cut = true;
         return;
       }
       const tag = el.localName;
-      if (READ_SKIP.has(tag) || !m.shown(el)) return;
+      if (!open || READ_SKIP.has(tag) || !m.shown(el)) return;
+      const style = m.style(el);
+      // With no box, its `content-visibility` does nothing: it lays out its children where its parent does.
+      const boxless = style.display === 'contents';
+      const lays = boxless || style.contentVisibility !== 'hidden';
+      // A details lays out its first summary child itself, and the rest in its content part.
+      let rest = lays;
+      if (tag === 'details' && lays) {
+        const part = m.style(el, '::details-content');
+        rest = part.display !== 'none' && part.contentVisibility !== 'hidden';
+      }
       const block = READ_TAGS.has(tag) ? (tag as ReadTag) : null;
       if (block !== null && !push({ t: 'open', tag: block }, 0)) return;
       let linked = false;
-      if (tag === 'a' && el.namespaceURI === XHTML && el.hasAttribute('href')) {
+      // An `a` holds no shadow root, so a Range over it covers its flat-tree children.
+      if (tag === 'a' && el.namespaceURI === XHTML && el.hasAttribute('href') && (!boxless || m.laid(el))) {
         const href = (el as HTMLAnchorElement).href;
         if (href.length <= caps.urlMaxChars) {
           if (!push({ t: 'link', href }, href.length)) return;
@@ -2104,10 +2149,19 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
         parts.article = part;
       }
       const list = readKids(el);
+      let summary = tag === 'details';
       for (let i = 0; i < list.length && !cut; i += 1) {
         const node = list[i]!;
-        if (node.nodeType === 1) visit(node as Element);
-        else if (node.nodeType === 3 && node.nodeValue !== null && node.nodeValue !== '') pushText(node.nodeValue);
+        let here = rest;
+        const child = node.nodeType === 1 ? (node as Element) : null;
+        if (summary && child !== null && child.localName === 'summary' && child.namespaceURI === XHTML) {
+          here = lays;
+          summary = false;
+        }
+        if (child !== null) visit(child, here);
+        else if (node.nodeType === 3 && node.nodeValue !== null && node.nodeValue !== '' && here && m.laid(node)) {
+          pushText(node.nodeValue);
+        }
       }
       if (part !== null) {
         part.to = steps.length;
@@ -2119,7 +2173,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
 
     const start = document.body ?? document.documentElement;
     try {
-      if (start !== null) visit(start);
+      if (start !== null) visit(start, true);
     } catch (error) {
       if (!(error instanceof RangeError)) throw error;
       cut = true;

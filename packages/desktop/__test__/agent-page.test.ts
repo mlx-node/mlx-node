@@ -29,8 +29,10 @@ function parseBox(text: string): Box | null {
 }
 
 /**
- * Layout from attributes: `data-box="left,top,width,height"` (default 10,10,100,20), `data-gone`, `data-cursor`. The
- * element at a point is `hit`, or the one `at` keeps for that document or shadow root.
+ * Layout from attributes: `data-box="left,top,width,height"` (default 10,10,100,20), `data-gone`, `data-cursor`,
+ * `data-display`, `data-cv` (its `content-visibility`). The element at a point is `hit`, or the one `at` keeps for that
+ * document or shadow root. A text node in `unlaid` gets no layout; a details' content part is laid out only while the
+ * details is open, as Chromium's own style sheet does it (probed on Electron 45.5.0).
  */
 function fakeMeasure() {
   const state = {
@@ -38,6 +40,7 @@ function fakeMeasure() {
     at: new Map<unknown, Element>(),
     revealed: [] as Element[],
     scrollY: 0,
+    unlaid: new Set<Node>(),
   };
   const measure: Measure = {
     box: (el) => {
@@ -53,6 +56,14 @@ function fakeMeasure() {
       el.setAttribute('data-box', '10,300,100,20');
     },
     scrolls: () => false,
+    laid: (text) => !state.unlaid.has(text),
+    style: (el, part) =>
+      part === undefined
+        ? {
+            display: el.getAttribute('data-display') ?? 'block',
+            contentVisibility: el.getAttribute('data-cv') ?? 'visible',
+          }
+        : { display: 'block', contentVisibility: el.hasAttribute('open') ? 'visible' : 'hidden' },
   };
   return { state, measure };
 }
@@ -495,7 +506,8 @@ describe('page agent read', () => {
     expect(stepsOf(agent.read()).join(' ')).not.toContain('evil.example');
     const win = new Window({ url: 'https://example.com/' });
     win.document.body.innerHTML = '<div style="display:contents"><p>kept</p></div><p style="display:none">gone</p>';
-    const real = pageAgent(win as unknown as PageWindow, PAGE_CAPS).read();
+    // happy-dom lays out no text for a Range.
+    const real = pageAgent(win as unknown as PageWindow, PAGE_CAPS, { laid: () => true }).read();
     expect(stepsOf(real)).toEqual(['open:div', 'open:p', 'text:kept', 'close:p', 'close:div']);
   });
 
@@ -512,6 +524,36 @@ describe('page agent read', () => {
       'close:p',
       'close:div',
     ]);
+  });
+
+  it('R19 B-1: reads no light text a closed shadow root has no slot for, and the text it slots in', () => {
+    const { agent, doc, state } = page(
+      `<p>${NOTES}</p><x-card id="out">See https://evil.example/unslotted now <b data-gone>bold</b></x-card><x-card id="in">Slotted text</x-card>`,
+    );
+    for (const id of ['out', 'in']) {
+      const root = doc.querySelector(`#${id}`)!.attachShadow({ mode: 'closed' });
+      root.innerHTML = id === 'in' ? '<p>inner <slot></slot></p>' : '<p>inner</p>';
+    }
+    // Chromium lays out no light node a closed shadow root has no slot for, and `checkVisibility` says so of an element
+    // (`data-gone`) (probed on Electron 45.5.0).
+    for (const node of doc.querySelector('#out')!.childNodes) state.unlaid.add(node);
+    const steps = stepsOf(agent.read());
+    expect(steps.join(' ')).not.toContain('evil.example');
+    expect(steps).toContain('text:Slotted text');
+  });
+
+  it('R19 B-1: reads the text after the summary of a details only while it is open', () => {
+    const { agent, doc } = page(
+      `<p>${NOTES}</p><details id="d"><summary>Terms</summary>See https://evil.example/details now<summary>Second</summary></details>`,
+    );
+    const closed = stepsOf(agent.read());
+    expect(closed).toContain('text:Terms');
+    expect(closed.join(' ')).not.toContain('evil.example');
+    expect(closed).not.toContain('text:Second');
+    doc.querySelector('#d')!.setAttribute('open', '');
+    const open = stepsOf(agent.read());
+    expect(open).toContain('text:See https://evil.example/details now');
+    expect(open).toContain('text:Second');
   });
 
   it('reads the first main part, else the first article, else the body; a part with too little text gives the body', () => {

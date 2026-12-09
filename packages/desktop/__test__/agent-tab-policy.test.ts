@@ -980,7 +980,7 @@ describe("R9 P-4: a page's own title or address never makes the Control Panel dr
     win.document.querySelector('#q')!.addEventListener('input', () => {
       win.document.title = 'T'.repeat(HUGE);
     });
-    const measure: Measure = {
+    const measure: Partial<Measure> = {
       box: () => ({ left: 10, top: 10, width: 100, height: 20 }),
       view: () => ({ w: 1000, h: 800, x: 0, y: 0 }),
       shown: () => true,
@@ -988,6 +988,7 @@ describe("R9 P-4: a page's own title or address never makes the Control Panel dr
       at: () => null,
       reveal: () => undefined,
       scrolls: () => false,
+      laid: () => true,
     };
     let agent: PageAgent | null = null;
     const send = async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
@@ -1109,7 +1110,12 @@ describe('C-1: a read MAIN cut inside an address teaches the ledger no part of i
   function pageRead(readCharsMax = PAGE_CAPS.readCharsMax): PageRead {
     const win = new Window({ url: 'https://example.com/' });
     win.document.body.innerHTML = BODY;
-    const agent = pageAgent(win as unknown as globalThis.Window & typeof globalThis, { ...PAGE_CAPS, readCharsMax });
+    // happy-dom lays out no text for a Range.
+    const agent = pageAgent(
+      win as unknown as globalThis.Window & typeof globalThis,
+      { ...PAGE_CAPS, readCharsMax },
+      { laid: () => true },
+    );
     return agent.read();
   }
 
@@ -1180,12 +1186,18 @@ describe('R-1: a read teaches the ledger only what the live page shows, live and
 
   /**
    * MAIN's read of a happy-dom page with `body`, by the real page agent and driver, its caps `caps`; `[hidden]` hides
-   * as Chromium's own style sheet makes it.
+   * as Chromium's own style sheet makes it. happy-dom lays out no text for a Range: `measure` says what is laid out.
    */
-  function domDriver(body: string, caps: Partial<typeof PAGE_CAPS> = {}): Driver {
+  function domDriver(
+    body: string,
+    caps: Partial<typeof PAGE_CAPS> = {},
+    measure: Partial<Measure> = { laid: () => true },
+    ready?: (doc: Document) => void,
+  ): Driver {
     const win = new Window({ url: 'https://shop.example/notes' });
     win.document.head.innerHTML = '<style>[hidden]{display:none}</style>';
     win.document.body.innerHTML = body;
+    ready?.(win.document as unknown as Document);
     let agent: PageAgent | null = null;
     const send = async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
       if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
@@ -1193,7 +1205,7 @@ describe('R-1: a read teaches the ledger only what the live page shows, live and
       if (method !== 'Runtime.evaluate') return {};
       const expression = String(params.expression);
       if (expression.includes('globalThis.__mlx =')) {
-        agent = pageAgent(win as unknown as globalThis.Window & typeof globalThis, { ...PAGE_CAPS, ...caps });
+        agent = pageAgent(win as unknown as globalThis.Window & typeof globalThis, { ...PAGE_CAPS, ...caps }, measure);
         return { result: { value: agent.doc } };
       }
       // oxlint-disable-next-line no-implied-eval -- runs MAIN's expression on the page agent, as the isolated world does.
@@ -1282,6 +1294,37 @@ describe('R-1: a read teaches the ledger only what the live page shows, live and
       expect(ledger.has(SHOWN)).toBe(true);
       expect(ledger.has('https://evil.example/hidden-link')).toBe(false);
       expect(ledger.has('https://evil.example/hidden-text')).toBe(false);
+    }
+    expect(reload.members()).toEqual(live.members());
+  });
+
+  it('R19 B-1: a read teaches no address of light text a closed shadow root has no slot for, or of a closed details past its summary, live and on reload', async () => {
+    const body = `${NOTES}<p><a href="${SHOWN}">Shop</a></p><x-card>See https://evil.example/unslotted today.</x-card><details><summary>Terms</summary>See https://evil.example/details today.</details>`;
+    // Chromium (probed on Electron 45.5.0): no layout for light text a closed shadow root has no slot for; a closed
+    // details' content part is `content-visibility: hidden`, which a Range over its text still gets a layout in.
+    const measure: Partial<Measure> = {
+      box: () => ({ left: 10, top: 10, width: 100, height: 20 }),
+      view: () => ({ w: 1000, h: 800, x: 0, y: 0 }),
+      shown: (el) => el.checkVisibility(),
+      cursor: () => 'auto',
+      at: () => null,
+      reveal: () => undefined,
+      scrolls: () => false,
+      laid: (text) => text.parentElement?.localName !== 'x-card',
+      style: (el, part) => ({
+        display: 'block',
+        contentVisibility: part === undefined || el.hasAttribute('open') ? 'visible' : 'hidden',
+      }),
+    };
+    const closeCard = (doc: Document): void => {
+      doc.querySelector('x-card')!.attachShadow({ mode: 'closed' }).innerHTML = '<p>Card</p>';
+    };
+    const { live, reload, text } = await ledgers(domDriver(body, {}, measure, closeCard));
+    expect(text).toContain('Terms');
+    for (const ledger of [live, reload]) {
+      expect(ledger.has(SHOWN)).toBe(true);
+      expect(ledger.has('https://evil.example/unslotted')).toBe(false);
+      expect(ledger.has('https://evil.example/details')).toBe(false);
     }
     expect(reload.members()).toEqual(live.members());
   });
@@ -1636,7 +1679,7 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
       held = root.firstElementChild;
     }
     const found = truth(held, host);
-    const measure: Measure = {
+    const measure: Partial<Measure> = {
       box: () => ({ left: 10, top: 10, width: 100, height: 20 }),
       view: () => ({ w: 1000, h: 800, x: scroll.x, y: scroll.y }),
       shown: () => true,
@@ -2343,7 +2386,7 @@ describe('P-1: the Enter of a type goes only to the field the text went into', (
       });
     }
     if (moveFocus) q('#q').addEventListener('input', () => q('#note').focus());
-    const measure: Measure = {
+    const measure: Partial<Measure> = {
       box: () => ({ left: 10, top: 10, width: 100, height: 20 }),
       view: () => ({ w: 1000, h: 800, x: 0, y: 0 }),
       shown: () => true,
@@ -2426,7 +2469,7 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
     win.document.body.innerHTML = html;
     let owns = true;
     (win.document as unknown as { hasFocus(): boolean }).hasFocus = () => owns;
-    const measure: Measure = {
+    const measure: Partial<Measure> = {
       box: () => ({ left: 10, top: 10, width: 100, height: 20 }),
       view: () => ({ w: 1000, h: 800, x: 0, y: 0 }),
       shown: () => true,
@@ -3047,7 +3090,7 @@ describe('a debugger that comes back', () => {
     const button = win.document.querySelector('button') as unknown as Element;
     let top = 2_000;
     const revealed: Element[] = [];
-    const measure: Measure = {
+    const measure: Partial<Measure> = {
       box: () => ({ left: 10, top, width: 100, height: 20 }),
       view: () => ({ w: 1000, h: 800, x: 0, y: 0 }),
       shown: () => true,
@@ -5552,7 +5595,7 @@ describe("R12 C-1: a pause's release never erases a browser-bar Stop", () => {
 function livePage(html: string, hit: () => Element | null = () => null) {
   const win = new Window({ url: 'https://example.com/' });
   win.document.body.innerHTML = html;
-  const measure: Measure = {
+  const measure: Partial<Measure> = {
     box: (el) => (el.hasAttribute('data-gone') ? null : { left: 10, top: 10, width: 100, height: 20 }),
     view: () => ({ w: 1000, h: 800, x: 0, y: 0 }),
     shown: (el) => !el.hasAttribute('data-gone'),
@@ -6466,7 +6509,7 @@ describe('R17 P-3: a Tab as page events moves the focus only where MAIN sees the
       hosts.add(host);
       roots.set(selector, root as unknown as { querySelector(selector: string): HTMLElement | null });
     }
-    const measure: Measure = {
+    const measure: Partial<Measure> = {
       box: () => ({ left: 10, top: 10, width: 100, height: 20 }),
       view: () => ({ w: 1000, h: 800, x: 0, y: 0 }),
       shown: () => true,
