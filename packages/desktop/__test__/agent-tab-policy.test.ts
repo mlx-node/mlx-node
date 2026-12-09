@@ -41,6 +41,7 @@ import {
   PAGE_MOVED_REASON,
   SENT_CRASH_REASON,
   SENT_TIMEOUT_REASON,
+  TEXT_NOT_TAKEN_REASON,
 } from '../src/main/agent-tabs/driver.js';
 import { KEY_TABLE, keyEvents, pageKeyOf, realKeyAllowed } from '../src/main/agent-tabs/keys.js';
 import * as limits from '../src/main/agent-tabs/limits.js';
@@ -2477,6 +2478,33 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
     for (const focus of [async () => 'f-1', async () => null]) {
       const page = focusedField();
       expect(await typeSearch(page, focus)).toMatchObject({ ok: true, page: { pressed: 'Enter' } });
+    }
+  });
+
+  it('R18 P-4: a type of a text an optional number field would drop is refused, with no input or change event and no Enter', async () => {
+    for (const focus of [async () => 'f-1', async () => null]) {
+      const page = focusedField(
+        '<form id="a"><input id="q" type="number" aria-label="Amount"><button>Pay</button></form>',
+      );
+      const seen: string[] = [];
+      for (const type of ['input', 'change', 'keydown', 'submit']) {
+        page.q('#a').addEventListener(type, (event) => {
+          if (type === 'submit') event.preventDefault();
+          seen.push(type);
+        });
+      }
+      const control = fakeControl();
+      const listed = await page.driver.run(snapshot, control);
+      const amount = listed.walk?.items.find((item) => item.t === 'c' && item.name === 'Amount');
+      if (amount === undefined || amount.t !== 'c') throw new Error('no amount field');
+      const reply = await page.driver.run(
+        { kind: 'type', ref: amount.ref, text: 'twelve', press: 'Enter', origin: 'https://example.com', tab: 1 },
+        fakeControl({ next: control.next, focus }),
+      );
+      expect(reply).toMatchObject({ ok: false, code: 'not-editable', reason: TEXT_NOT_TAKEN_REASON });
+      expect((page.q('#q') as HTMLInputElement).value).toBe('');
+      expect(seen).toEqual([]);
+      expect(page.keys()).toEqual([]);
     }
   });
 

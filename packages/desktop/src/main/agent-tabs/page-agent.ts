@@ -73,7 +73,7 @@ export type PointResult =
 export type TypeResult =
   | { ok: true; picked: string | null; target: Target }
   | { ok: false; error: 'gone' }
-  | { ok: false; error: 'not-editable' | 'disabled' | 'hidden' | 'no-option' | 'several'; target: Target }
+  | { ok: false; error: 'not-editable' | 'disabled' | 'hidden' | 'no-option' | 'several' | 'not-taken'; target: Target }
   | { ok: false; error: 'covered'; by: { ref: number } & Target; target: Target; next: number };
 
 export interface PageRead {
@@ -1320,6 +1320,29 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return focusOn(deepActive(el.ownerDocument), ref) ? null : refusal('hidden', target);
   }
 
+  /**
+   * Whether the field would hold `value` as given: the browser sanitizes a set value by the field's type (a number
+   * field drops "1,25", a text field drops line breaks). Asked of a field of the same kind outside the page, so the
+   * live one is not touched.
+   */
+  function holdsAsGiven(el: Element, value: string): boolean {
+    const doc = el.ownerDocument;
+    try {
+      const probe = doc.createElement(el.localName === 'textarea' ? 'textarea' : 'input') as HTMLInputElement;
+      if (el.localName !== 'textarea') {
+        probe.type = (el as HTMLInputElement).type;
+        for (const name of ['multiple', 'min', 'max', 'step']) {
+          const given = el.getAttribute(name);
+          if (given !== null) probe.setAttribute(name, given);
+        }
+      }
+      probe.value = value;
+      return probe.value === value;
+    } catch {
+      return false;
+    }
+  }
+
   function type(ref: number, value: string, start = 0): TypeResult {
     next = Math.max(next, start);
     typedAs = null;
@@ -1366,6 +1389,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       return { ok: true, picked: optionLabel(option), target };
     }
     if (tag === 'input' || tag === 'textarea') {
+      if (!holdsAsGiven(el, value)) return { ok: false, error: 'not-taken', target };
       (el as HTMLElement).focus({ preventScroll: true });
       // The page's focus handlers ran in the call, and can take the field away from the user.
       const now = focused(el, ref, target);

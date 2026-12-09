@@ -693,6 +693,35 @@ describe('page agent type', () => {
     expect(seen).toEqual(['input:insertReplacementText', 'change']);
   });
 
+  it('R18 P-4: refuses a text the field would change or drop, before any focus, input or change event, and keeps its value', () => {
+    const cases: Array<[string, string, boolean]> = [
+      ['<input id="f" type="number" value="7" aria-label="F">', 'twelve', false],
+      ['<input id="f" type="number" value="7" aria-label="F">', '12.5', true],
+      ['<input id="f" value="old" aria-label="F">', 'two\nlines', false],
+      ['<input id="f" type="email" value="old" aria-label="F">', ' me@example.com ', false],
+      ['<input id="f" type="email" value="old" aria-label="F">', 'me@example.com', true],
+      ['<textarea id="f" aria-label="F">old</textarea>', 'two\nlines', true],
+    ];
+    const got = cases.map(([html, text]) => {
+      const p = page(html);
+      p.agent.walk(1);
+      const field = p.q<HTMLInputElement>('#f');
+      const before = field.value;
+      const seen: string[] = [];
+      for (const type of ['focus', 'input', 'change']) field.addEventListener(type, () => seen.push(type));
+      const result = p.agent.type(1, text);
+      return [html, text, result.ok, result.ok ? seen : [result.error, seen, field.value === before]];
+    });
+    expect(got).toEqual(
+      cases.map(([html, text, takes]) => [
+        html,
+        text,
+        takes,
+        takes ? ['focus', 'input', 'change'] : ['not-taken', [], true],
+      ]),
+    );
+  });
+
   it('picks a select option by its label, exact first, then by start', () => {
     const { agent, q } = page(
       '<select aria-label="Country"><option>Korea, North</option><option>Korea</option><option>Japan</option></select>',

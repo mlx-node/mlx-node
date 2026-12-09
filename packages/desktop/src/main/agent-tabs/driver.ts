@@ -369,6 +369,8 @@ const CAPTURED = 'captured';
 
 /** The `reason:` of a pick whose text fits more than one option; the host's `BROWSER_ERROR_REASONS['no-option']` holds the same words. */
 export const OPTIONS_ALIKE_REASON = 'more than one option has this text';
+/** The reason of `not-editable` for a text the field would change or drop, as a number field drops "1,25". */
+export const TEXT_NOT_TAKEN_REASON = 'the field does not take this text';
 
 /**
  * The `reason:` of every `timeout` whose input went, the driver's own or the op's deadline; the host's
@@ -1448,6 +1450,7 @@ export function createDriver(deps: DriverDeps): Driver {
         return failWithList('not-clickable', typed.error, from, control);
       }
       if (typed.error === 'several') return fail('no-option', OPTIONS_ALIKE_REASON, from);
+      if (typed.error === 'not-taken') return fail('not-editable', TEXT_NOT_TAKEN_REASON, from);
       return fail(typed.error, null, from);
     }
     control.action(typed.picked === null ? 'type' : 'pick', typed.picked ?? (typed.target.name || null));
