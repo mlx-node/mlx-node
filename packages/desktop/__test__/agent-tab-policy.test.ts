@@ -4244,6 +4244,26 @@ describe("R11 P-2: the user's reload after a crash does not erase the crash of a
     const { driver } = await crashThenReload(control);
     expect(driver.overdue(control)).toEqual(SENT_CRASH);
   });
+
+  it('R11 M1: a click the page crashed under before its press still says the page crashed, though the user reloaded it', async () => {
+    vi.useFakeTimers();
+    const { cdp, hold, sent } = heldCdp();
+    hold(isInfo);
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const control = fakeControl({ next: 9 });
+    const pending = driver.run(click, control);
+    for (let i = 0; i < 100 && !sent.some((s) => isInfo(s.method, s.params)); i += 1) {
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    driver.crashed();
+    driver.navigationStarted();
+    driver.committed();
+    driver.loadStopped();
+    expect(driver.overdue(control)).toMatchObject({ ok: false, code: 'load-failed', reason: 'the page crashed' });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(sent.some((s) => s.method === 'Input.dispatchMouseEvent' && s.params.type === 'mousePressed')).toBe(false);
+    expect(await pending).toMatchObject({ ok: false, code: 'load-failed', reason: 'the page crashed' });
+  });
 });
 
 describe('an open past its budget starts no page', () => {

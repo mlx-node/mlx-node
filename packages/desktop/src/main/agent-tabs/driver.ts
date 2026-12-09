@@ -508,7 +508,8 @@ export function createDriver(deps: DriverDeps): Driver {
   let highlightTimer: ReturnType<typeof setTimeout> | null = null;
   /** The running op's input went out. One op runs at a time: the tab manager starts the next once this one ends. */
   let inputSent = false;
-  /** {@link crashes} when the running op's input went. */
+  /** {@link crashes} when the running op began, and when its input went. */
+  let crashesAtStart = 0;
   let crashesAtInput = 0;
   /** The page as the running op found it. */
   let opFrom: Before | null = null;
@@ -1351,6 +1352,7 @@ export function createDriver(deps: DriverDeps): Driver {
     async run(op, control) {
       if (highlightTimer !== null) hideHighlight();
       inputSent = false;
+      crashesAtStart = crashes;
       opFrom = null;
       if (crashed && op.kind !== 'open') return fail('load-failed', 'the page crashed', null);
       const from = before();
@@ -1360,8 +1362,8 @@ export function createDriver(deps: DriverDeps): Driver {
         reply = await runOp(op, control);
       } catch (error) {
         // An input answered with an error, not an ack, may have gone through as one answered with nothing; so may one
-        // the page crashed after.
-        if (crashed && !inputSent) reply = fail('load-failed', 'the page crashed', null);
+        // the page crashed after. A crash before it stays the answer when the user reloaded the page since.
+        if (!inputSent && crashes !== crashesAtStart) reply = fail('load-failed', 'the page crashed', null);
         else reply = fail(error instanceof CdpTimeout || inputSent ? 'timeout' : 'failed', null, null);
       }
       // Also the ways out that never ask the gate: blocked, load-failed, timeout, hidden.
@@ -1374,7 +1376,9 @@ export function createDriver(deps: DriverDeps): Driver {
     },
     overdue(control) {
       const late = opFrom === null ? null : overtaken(opFrom, control);
-      return late ?? fail('timeout', sentReason(), null);
+      if (late !== null) return late;
+      if (!inputSent && crashes !== crashesAtStart) return fail('load-failed', 'the page crashed', null);
+      return fail('timeout', sentReason(), null);
     },
     hurry() {
       for (const cut of hurries) cut();
