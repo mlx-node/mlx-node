@@ -4133,4 +4133,35 @@ describe('R9 C-1: a ref is good only on the tab whose list it came from', () => 
     });
     expect(await h.answer('t2', { kind: 'click', ref: 1, origin: at, tab: 2 })).toMatchObject({ tab: 2 });
   });
+
+  it('R9 C-1 sweep: a ref of a closed tab whose record MAIN forgot names no control of the new tab, though the act names the new tab', async () => {
+    // As the page agent: a list numbers its controls from the tab's next ref; a click finds only a ref of its page.
+    const starts: number[] = [];
+    let minted = new Set<number>();
+    const clicked: number[] = [];
+    const h = harness(async (op, control) => {
+      if (op.kind === 'open') minted = new Set();
+      if (op.kind === 'open' || op.kind === 'snapshot') {
+        starts.push(control.next);
+        for (let i = 0; i < 3; i++) minted.add(control.next + i);
+        control.next += 3;
+      }
+      if (op.kind === 'click') {
+        if (!minted.has(op.ref)) return { ok: false, code: 'stale-ref', reason: null, page: null, walk: null };
+        clicked.push(op.ref);
+      }
+      return okReply();
+    });
+    expect(await h.call('run:r1', open)).toMatchObject({ ok: true });
+    expect(await h.call('run:r1', snapshot)).toMatchObject({ ok: true });
+    h.tabs.userAction(h.ticketOf()!, 'close');
+    h.bound.at(-1)!.gone();
+    expect(await h.call('run:r1', { kind: 'release' })).toMatchObject({ ok: true });
+    const reopened = await h.answer('run:r2', open);
+    // A Bypass grant names the tab the host knows now: the new one.
+    const act = await h.answer('run:r2', { kind: 'click', ref: 1, origin: at, tab: reopened.tab! });
+    expect(act.reply).toMatchObject({ ok: false, code: 'stale-ref' });
+    expect(clicked).toEqual([]);
+    expect(starts).toEqual([1, 4, 7]);
+  });
 });

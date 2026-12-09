@@ -314,6 +314,11 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
   let focusSeq = 0;
   /** The number of the last tab bound. */
   let tabSeq = 0;
+  /**
+   * Each conversation's next ref, kept when its record goes: a new tab numbers its refs past every earlier tab's, so a
+   * ref of an old list names nothing in it.
+   */
+  const nexts = new Map<string, number>();
   /** One real key at a time in the window: the SPA has one key guard, and a key goes to whatever has focus. */
   let keysFree: Promise<void> = Promise.resolve();
   /**
@@ -351,7 +356,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
         ticket: null,
         bound: null,
         owners: ownerState(),
-        next: 1,
+        next: nexts.get(conv) ?? 1,
         usedAt: Date.now(),
         busy: false,
         turn: null,
@@ -671,6 +676,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     const ctl = control(tab, turn, deadline);
     const running = bound.driver.run(op, ctl).finally(() => {
       tab.next = Math.max(tab.next, ctl.next);
+      nexts.set(tab.conv, tab.next);
     });
     let timer: ReturnType<typeof setTimeout> | null = null;
     const late = new Promise<AgentTabReply>((resolve) => {
