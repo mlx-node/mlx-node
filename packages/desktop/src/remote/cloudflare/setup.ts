@@ -365,6 +365,12 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
    * once it is over.
    */
   let redeployHeld = false;
+  /**
+   * The Worker a Turn off deleted in this run, or may have (a delete that got no answer): no redeploy uploads it again,
+   * even while a failed forget keeps it saved, since it would let paired devices back in with the same keys. Only a
+   * deploy the user starts clears it.
+   */
+  let turnedOff: string | null = null;
   let disposed = false;
   /** A new sign-in, held from the start of its deploy; saved, and the one it replaces ended, only by a deploy that ends. */
   let staged: CloudflareCredentials | null = null;
@@ -709,6 +715,7 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
       accessKeySha256: sha256Hex(keys.accessKey),
       withMigration,
     };
+    turnedOff = null;
     try {
       try {
         await uploadRelayScript(api, upload);
@@ -992,7 +999,13 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
   };
 
   const redeployIfOld = (config: CloudflareRelayConfig): void => {
-    if (config.deployedVersion === RELAY_VERSION || redeployTried === RELAY_VERSION) return;
+    if (
+      config.deployedVersion === RELAY_VERSION ||
+      redeployTried === RELAY_VERSION ||
+      config.scriptName === turnedOff
+    ) {
+      return;
+    }
     // Its new generation would void the open browser sign-in that Turn off waits for.
     if (busy || (phase === 'browser' && browserForOff)) {
       redeployHeld = true;
@@ -1163,7 +1176,17 @@ export function createCloudflareRelay(opts: CloudflareRelayOptions): CloudflareR
             if (disposed) throw new Cancelled('cancelled');
             closing = rotations;
             void track(off, rotations);
-            return deleteRelayScript(apiFor(tokenOf(creds)), config.accountId, config.scriptName);
+            const block = (): void => {
+              turnedOff = config.scriptName;
+              redeployHeld = false;
+            };
+            return deleteRelayScript(apiFor(tokenOf(creds)), config.accountId, config.scriptName).then(
+              block,
+              (err: unknown) => {
+                if (err instanceof CloudflareApiError && err.kind === 'network') block();
+                throw err;
+              },
+            );
           };
           let held: CloudflareCredentials | null = null;
           if (owned !== null) {

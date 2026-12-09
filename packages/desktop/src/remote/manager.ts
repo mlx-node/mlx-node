@@ -1019,8 +1019,11 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     hostPairings.set(hostId, next);
     return next;
   };
-  /** The pairing a ping last set a host's relay under: that reply is newer than the pairing's own relay. */
-  const hostRelayPings = new Map<string, number>();
+  /**
+   * The pairing a ping last set a host's relay under, with its write (false once it failed): that reply is newer than
+   * the pairing's own relay.
+   */
+  const hostRelayPings = new Map<string, { pairing: number; written: Promise<boolean> }>();
   /**
    * Moves only when a host is forgotten: a pairing's or a ping's relay write stops there, not at a newer pairing, which
    * may say nothing about a relay and so must keep the one this pairing or ping brought. A newer pairing's own relay
@@ -1703,9 +1706,16 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     const before = store.getSavedHost(hostId)?.name;
     let relayWrite: Promise<boolean> = Promise.resolve(false);
     if (reply.relay !== undefined) {
-      hostRelayPings.set(hostId, pairing);
       const forgets = forgetsOf(hostId);
-      relayWrite = store.setHostRelay(hostId, reply.relay, () => forgetsOf(hostId) === forgets).catch(() => false);
+      const write = store.setHostRelay(hostId, reply.relay, () => forgetsOf(hostId) === forgets);
+      hostRelayPings.set(hostId, {
+        pairing,
+        written: write.then(
+          () => true,
+          () => false,
+        ),
+      });
+      relayWrite = write.catch(() => false);
     }
     await store.renameSavedHost(hostId, reply.name).catch(() => false);
     const relayChanged = await relayWrite;
@@ -2355,7 +2365,8 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   const savePairedHost = (
     pairResult: PairCompletionResult,
     otherRelay: RelayEndpoint | null,
-    pairAgain: string,
+    /** How to pair again when the saved address is not known to reach the host; null when it is. */
+    pairAgain: (saved: SavedRemoteHost) => string | null,
     build: (existing: SavedRemoteHost | undefined) => SavedRemoteHost,
   ): Promise<SavedRemoteHost> => {
     const hostId = pairResult.hostId;
@@ -2366,14 +2377,16 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       const forgets = forgetsOf(hostId);
       await store.upsertSavedHost(savedHost, pairResult.deviceToken);
       const pairedRelay = pairResult.relay === undefined ? otherRelay : pairResult.relay;
-      if ((pairedRelay !== null || pairResult.relay === null) && hostRelayPings.get(hostId) !== pairing) {
+      const ping = hostRelayPings.get(hostId);
+      if ((pairedRelay !== null || pairResult.relay === null) && !(ping?.pairing === pairing && (await ping.written))) {
         await store
           .setHostRelay(hostId, pairedRelay, () => forgetsOf(hostId) === forgets)
           .catch(() => {
+            const again = pairAgain(savedHost);
             throw new Error(
-              savedHost.host.length > 0
+              again === null
                 ? 'Portato could not update how to reach this device through Cloudflare.'
-                : `Portato could not save how to reach this device. ${pairAgain}`,
+                : `Portato could not save how to reach this device. ${again}`,
             );
           });
       }
@@ -2499,7 +2512,9 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         return mapPairingError(lastError ?? new Error('Failed to reach remote host.'));
       }
 
-      const savedHost = await savePairedHost(pairResult, codeRelay, 'Pair again with a new code.', (existing) => ({
+      // Through the relay, the saved address is one the direct tries could not reach.
+      const pairAgain = (): string | null => (pairResult.path === 'relay' ? 'Pair again with a new code.' : null);
+      const savedHost = await savePairedHost(pairResult, codeRelay, pairAgain, (existing) => ({
         hostId: pairResult.hostId,
         name: pairResult.name,
         kind: 'portato',
@@ -2588,7 +2603,9 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       return mapPairingError(err);
     }
 
-    const savedHost = await savePairedHost(pairResult, relay, 'Send a new request to pair again.', (existing) => {
+    const pairAgain = (saved: SavedRemoteHost): string | null =>
+      saved.host.length > 0 ? null : 'Send a new request to pair again.';
+    const savedHost = await savePairedHost(pairResult, relay, pairAgain, (existing) => {
       const discoveredMatch = discoveredPeers.find((peer) => peer.hostId === pairResult.hostId);
       const knownAddresses = dedupeStrings([
         host,

@@ -4944,13 +4944,16 @@ describe('RemoteManager: through Cloudflare', () => {
     expect(before?.url).toBe(relayUrl);
     await lan.turnOffCloudflare();
     expect(await lan.turnOnCloudflare()).toBe(relayUrl);
+    const saved = lan.air.manager.getState().savedHosts.find((host) => host.hostId === lan.hostId);
 
-    for (const flow of PAIR_FLOWS) {
+    for (const flow of [...PAIR_FLOWS, 'relay'] as const) {
       gate.failRelayStep();
       expect([flow, await lan.repair(flow)]).toEqual([flow, relayNotSaved(RELAY_NOT_UPDATED)]);
       expect([flow, gate.files]).toEqual([flow, ['config.json', 'secrets.json', 'secrets.json']]);
       expect([flow, lan.relayOfSaved()]).toEqual([flow, relayUrl]);
       expect([flow, await lan.savedRoute()]).toEqual([flow, before]);
+      const now = lan.air.manager.getState().savedHosts.find((host) => host.hostId === lan.hostId);
+      expect([flow, now?.host, now?.port]).toEqual([flow, saved?.host, saved?.port]);
     }
 
     gate.open();
@@ -5033,6 +5036,50 @@ describe('RemoteManager: through Cloudflare', () => {
         ...label,
         { route: null, relay: undefined, token: await token },
       ]);
+    }
+  });
+
+  it('tells the user to pair again when a code reached the host only through its relay and the relay cannot be written, though the code lists addresses', async () => {
+    const gate = createRelayStepGate();
+    const dead = ['192.0.2.1', '192.0.2.2'];
+    const live = '127.0.0.1';
+    const lan = await pairOnLan({
+      writePrivateFile: gate.writePrivateFile,
+      connectDirect: (host, port, timeoutMs, signal) =>
+        dead.includes(host)
+          ? Promise.reject(new Error('No route to host'))
+          : connectDirectTcp(host, port, timeoutMs, signal),
+    });
+    await lan.turnOnCloudflare();
+    const paths: string[] = [];
+    pairs.edit = (result) => {
+      paths.push(result.path);
+      return result;
+    };
+    cleanups.push(() => {
+      pairs.edit = null;
+    });
+
+    const cases = [
+      ['relay', dead, dead[0], 'Portato could not save how to reach this device. Pair again with a new code.'],
+      ['direct', [dead[0]!, live], live, RELAY_NOT_UPDATED],
+    ] as const;
+    for (const [path, addresses, host, message] of cases) {
+      const pairingCode = await codeWith(lan, [...addresses], true);
+      gate.failRelayStep();
+      const res = await lan.air.manager.handleAction({ action: 'pair-host', payload: { pairingCode } });
+      gate.open();
+      expect([path, res]).toEqual([path, relayNotSaved(message)]);
+      expect([path, paths.splice(0)]).toEqual([path, [path]]);
+      expect([path, gate.files]).toEqual([path, ['config.json', 'secrets.json', 'secrets.json']]);
+      const saved = lan.air.manager.getState().savedHosts.find((entry) => entry.hostId === lan.hostId);
+      expect([path, saved?.host, saved?.port, saved?.relay]).toEqual([
+        path,
+        host,
+        parsePairingCode(pairingCode)!.port,
+        undefined,
+      ]);
+      expect([path, await lan.savedRoute()]).toEqual([path, null]);
     }
   });
 
@@ -5658,6 +5705,81 @@ describe('RemoteManager: through Cloudflare', () => {
 
       await waitFor(() => lan.relayOfSaved() === pinged.url, 3_000, 'the relay of the ping under the newer token');
       expect([...label, await savedOnDisk(lan)]).toEqual([...label, { route: pinged, relay: pinged.url, token }]);
+    }
+  });
+
+  it("writes the pairing's own relay when a ping under its token answered while it was saving could not write the ping's relay", async () => {
+    const holds = createWriteHolds();
+    let hostId = '';
+    let keyFailures = 0;
+    const writesRelayKey = (file: string, content: string): boolean =>
+      file === 'secrets.json' &&
+      (JSON.parse(content) as { relayKeys?: Record<string, unknown> }).relayKeys?.[hostId] !== undefined;
+    const lan = await pairOnLan({
+      writePrivateFile: async (filePath, content) => {
+        if (keyFailures > 0 && writesRelayKey(basename(filePath), content)) {
+          keyFailures -= 1;
+          throw new Error('disk full');
+        }
+        await holds.writePrivateFile(filePath, content);
+      },
+    });
+    hostId = lan.hostId;
+    const relayUrl = await lan.turnOnCloudflare();
+    const answers: Array<Promise<RemotePingResult>> = [];
+    pings.answer = () => answers.shift() ?? Promise.reject(new Error('No answer for this ping.'));
+    cleanups.push(() => {
+      pings.answer = null;
+      pairs.edit = null;
+    });
+
+    const cases = [
+      ['code', 'ping'],
+      ['request', 'ping'],
+      ['code', 'both'],
+      ['request', 'both'],
+      ['code', 'none'],
+    ] as const;
+    for (const [index, [flow, failing]] of cases.entries()) {
+      const label = [flow, failing];
+      await dropSavedRelay(lan, label);
+      const stale = await holdPingAskedAgain(
+        lan,
+        answers,
+        pingReplyOf(lan, relayFor('portato-relay-old'), 'Mac Studio'),
+      );
+
+      let writes = 0;
+      const upsert = holds.hold(() => (writes += 1) === 1);
+      let paired: RelayEndpoint | null | undefined;
+      const token = editNextPairReply((result) => {
+        paired = result.relay;
+        return result;
+      });
+      const repaired = lan.repair(flow);
+      expect([...label, await upsert.reached]).toEqual([...label, 'config.json']);
+
+      const pinged = relayFor(`portato-relay-ping-${String(index)}`);
+      answers.push(Promise.resolve(pingReplyOf(lan, pinged, 'Mac Studio')));
+      keyFailures = failing === 'both' ? 2 : failing === 'ping' ? 1 : 0;
+      stale.release();
+      await waitFor(() => pings.calls.length === stale.sent + 2, 3_000, 'the ping asked again');
+      expect([...label, pings.calls.at(-1)!.token]).toEqual([...label, await token]);
+      await pings.calls.at(-1)!.settled;
+      await settleTurns();
+      upsert.release();
+      const res = await repaired;
+      expect([...label, keyFailures]).toEqual([...label, 0]);
+
+      if (failing === 'both') expect([...label, res]).toEqual([...label, relayNotSaved(RELAY_NOT_UPDATED)]);
+      else expect([...label, res.ok]).toEqual([...label, true]);
+      expect([...label, paired?.url]).toEqual([...label, relayUrl]);
+      const kept = failing === 'none' ? pinged : failing === 'ping' ? paired : undefined;
+      await waitFor(() => lan.relayOfSaved() === kept?.url, 3_000, 'the saved host to hold the relay that was written');
+      expect([...label, await savedOnDisk(lan)]).toEqual([
+        ...label,
+        { route: kept ?? null, relay: kept?.url, token: await token },
+      ]);
     }
   });
 

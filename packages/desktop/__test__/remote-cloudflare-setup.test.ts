@@ -1033,6 +1033,147 @@ describe('Cloudflare relay setup', () => {
     }
   });
 
+  it('uploads no older relay a turn off deleted: not the redeploy a sync held during the delete, nor a later sync, also when the forget fails; turn off again forgets it, Try again and Set up still deploy', async () => {
+    const scripts = `/accounts/${FAKE_ACCOUNT.id}/workers/scripts/${SCRIPT}`;
+    for (const { forget, next } of [
+      { forget: 'fails', next: 'turn off' },
+      { forget: 'fails', next: 'try again' },
+      { forget: 'succeeds', next: 'set up' },
+    ] as const) {
+      const label = `${forget}, ${next}`;
+      const writes = { failConfig: false };
+      const seed = seeded({ deployedVersion: 'older' });
+      const rig = await startRig({
+        seed,
+        writePrivateFile: async (file, content) => {
+          if (writes.failConfig && file.endsWith('config.json')) throw new Error('disk full');
+          await atomicWritePrivateFile(file, content);
+        },
+      });
+      rig.api.subdomain = 'alice';
+      rig.api.scripts.set(SCRIPT, true);
+      rig.sharing.on = false;
+      rig.cf.sync();
+      const deleting = rig.api.holdNext('DELETE ');
+      cleanups.push(() => deleting.release());
+      const off = rig.cf.turnOff();
+      await deleting.reached;
+      rig.sharing.on = true;
+      rig.cf.sync();
+      const dials = rig.dials.count;
+      writes.failConfig = forget === 'fails';
+      deleting.release();
+      if (forget === 'fails') await expect(off).rejects.toThrow('disk full');
+      else await off;
+      writes.failConfig = false;
+      await settle();
+      await settle();
+      expect([label, rig.api.uploads, rig.api.scripts.has(SCRIPT), rig.dials.count]).toEqual([label, [], false, dials]);
+      expect([label, rig.store.getCloudflareConfig()]).toEqual([label, forget === 'fails' ? seed.config : null]);
+      expect([label, rig.cf.getState().setUp]).toEqual([label, forget === 'fails']);
+      rig.cf.sync();
+      await settle();
+      await settle();
+      expect([label, rig.api.uploads]).toEqual([label, []]);
+
+      const keys = { hostKeySha256: sha256(seed.secrets.hostKey), accessKeySha256: sha256(seed.secrets.accessKey) };
+      if (next === 'try again') {
+        rig.api.failNext(`POST ${scripts}/subdomain`, 500, [10013]);
+        await expect(rig.cf.retry()).rejects.toThrow();
+        expect([label, rig.store.getCloudflareConfig()?.deployedVersion]).toEqual([label, 'older']);
+        rig.cf.sync();
+        await vi.waitFor(() =>
+          expect([label, rig.store.getCloudflareConfig()?.deployedVersion]).toEqual([label, RELAY_VERSION]),
+        );
+        const uploads = rig.api.uploads.map(({ withMigration, hostKeySha256, accessKeySha256 }) => ({
+          withMigration,
+          hostKeySha256,
+          accessKeySha256,
+        }));
+        expect([label, uploads]).toEqual([
+          label,
+          [
+            { withMigration: true, ...keys },
+            { withMigration: false, ...keys },
+          ],
+        ]);
+        expect([label, rig.api.scripts.get(SCRIPT)]).toEqual([label, true]);
+        await rig.cf.dispose();
+        continue;
+      }
+      if (next === 'turn off') {
+        await rig.cf.turnOff();
+        const deletes = rig.api.calls.filter((call) => call.method === 'DELETE').map((call) => call.authorization);
+        expect([label, deletes]).toEqual([label, ['Bearer cf-api-token', 'Bearer cf-api-token']]);
+        expect([label, rig.store.getCloudflareConfig(), rig.store.getCloudflareSecrets()]).toEqual([label, null, null]);
+        rig.cf.sync();
+        await settle();
+        expect([label, rig.api.uploads]).toEqual([label, []]);
+      }
+      expect([label, rig.cf.getState()]).toMatchObject([label, { status: 'not-set-up', setUp: false, error: null }]);
+      await rig.cf.setUpWithToken('cf-api-token');
+      expect([label, rig.api.uploads.map((upload) => [upload.scriptName, upload.withMigration])]).toEqual([
+        label,
+        [[SCRIPT, true]],
+      ]);
+      expect([label, rig.store.getCloudflareConfig()?.deployedVersion, rig.api.scripts.get(SCRIPT)]).toEqual([
+        label,
+        RELAY_VERSION,
+        true,
+      ]);
+      await rig.cf.dispose();
+    }
+  });
+
+  it('uploads no older relay a turn off delete whose answer was lost may have removed, not even the redeploy a sync held during it; a delete Cloudflare answers with a failure still redeploys, and turn off again forgets it', async () => {
+    for (const { answer, held } of [
+      { answer: 'lost', held: true },
+      { answer: 'lost', held: false },
+      { answer: 'failed', held: true },
+      { answer: 'failed', held: false },
+    ] as const) {
+      const label = `${answer}${held ? ', held' : ''}`;
+      const seed = seeded({ deployedVersion: 'older' });
+      const rig = await startRig({ seed });
+      rig.api.subdomain = 'alice';
+      rig.api.scripts.set(SCRIPT, true);
+      rig.sharing.on = false;
+      rig.cf.sync();
+      if (answer === 'lost') rig.api.loseAnswerNext('DELETE ');
+      else rig.api.failNext('DELETE ', 500, []);
+      const deleting = rig.api.holdNext('DELETE ');
+      cleanups.push(() => deleting.release());
+      const off = rig.cf.turnOff();
+      await deleting.reached;
+      rig.sharing.on = held;
+      rig.cf.sync();
+      deleting.release();
+      await expect(off).rejects.toThrow(DELETE_FAILED_TEXT);
+      rig.sharing.on = true;
+      rig.cf.sync();
+      await settle();
+      await settle();
+      const uploaded = answer === 'failed' ? [[SCRIPT, false]] : [];
+      if (answer === 'failed') {
+        await vi.waitFor(() =>
+          expect([label, rig.store.getCloudflareConfig()?.deployedVersion]).toEqual([label, RELAY_VERSION]),
+        );
+      } else {
+        expect([label, rig.store.getCloudflareConfig()]).toEqual([label, seed.config]);
+      }
+      const uploads = (): unknown[] => rig.api.uploads.map((upload) => [upload.scriptName, upload.withMigration]);
+      expect([label, uploads(), rig.api.scripts.has(SCRIPT)]).toEqual([label, uploaded, answer === 'failed']);
+
+      await rig.cf.turnOff();
+      expect([label, rig.store.getCloudflareConfig(), rig.store.getCloudflareSecrets()]).toEqual([label, null, null]);
+      expect([label, rig.api.scripts.has(SCRIPT)]).toEqual([label, false]);
+      rig.cf.sync();
+      await settle();
+      expect([label, uploads()]).toEqual([label, uploaded]);
+      await rig.cf.dispose();
+    }
+  });
+
   it('ends, then forgets, a saved sign-in a failed forget left without its relay: at launch, at sync, or on turn off again', async () => {
     for (const next of ['launch', 'sync', 'turn off'] as const) {
       const { rig } = await leftBehind();
