@@ -1678,7 +1678,7 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
       { method: 'DOM.getNodeForLocation', params: { x: 60, y: 20, includeUserAgentShadowDOM: false } },
       { method: 'Page.getLayoutMetrics', params: {} },
     ]);
-    expect(page.sent.filter((s) => s.method === 'DOM.getNodeForLocation')).toHaveLength(2);
+    expect(before.filter((s) => s.method === 'DOM.getNodeForLocation')).toHaveLength(2);
   });
 
   it('P-1: page moved: sends the last hit test and layout read together, with no answer between them', async () => {
@@ -1692,6 +1692,35 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     expect(page.pressed()).toBe(false);
     release();
     expect(await pending).toMatchObject({ ok: true });
+  });
+
+  it("R16 P-1: a press that moves another site's frame under the pointer gets no release there, and answers sent, not clicked", async () => {
+    vi.useFakeTimers();
+    const page = shadowTarget(null, (_held, host) => host);
+    page.hold('Input.dispatchMouseEvent')();
+    const release = page.hold('Input.dispatchMouseEvent');
+    const pending = clickPay(page);
+    for (let i = 0; i < 100 && !page.pressed(); i += 1) await vi.advanceTimersByTimeAsync(10);
+    expect(page.pressed()).toBe(true);
+    page.cover();
+    release();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await pending).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
+    expect(page.index('Input.dispatchMouseEvent', 'mouseReleased')).toBe(-1);
+  });
+
+  it('R16 P-1: the release goes right after a hit test of its point finds the target pressed, at that point', async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    expect(await clickPay(page)).toMatchObject({ ok: true });
+    const pressAt = page.index('Input.dispatchMouseEvent', 'mousePressed');
+    const releaseAt = page.index('Input.dispatchMouseEvent', 'mouseReleased');
+    const between = page.sent.slice(pressAt + 1, releaseAt).filter((s) => s.method !== 'Runtime.releaseObject');
+    expect(between.filter((s) => s.method === 'Runtime.callFunctionOn')).toHaveLength(1);
+    expect(between.slice(-2)).toEqual([
+      { method: 'DOM.getNodeForLocation', params: { x: 60, y: 20, includeUserAgentShadowDOM: false } },
+      { method: 'Page.getLayoutMetrics', params: {} },
+    ]);
+    expect(page.sent[releaseAt]!.params).toMatchObject({ x: 60, y: 20 });
   });
 });
 
@@ -5724,5 +5753,67 @@ describe('R15 M1: an open that waits for the attach slot answers at its deadline
     await vi.advanceTimersByTimeAsync(5_000);
     expect(one).toEqual({ ok: false, code: 'timeout', reason: null, page: null, walk: null });
     expect(h.sent.filter((m) => m.type === 'open' && m.conv === 'c1')).toHaveLength(1);
+  });
+});
+
+describe('R16 P-1: a release goes only where a hit test right before it finds the target pressed, in its frame', () => {
+  const isPress = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed';
+  const isRelease = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased';
+
+  async function pressSent(sent: Array<{ method: string; params: Record<string, unknown> }>): Promise<void> {
+    for (let i = 0; i < 100 && !sent.some((s) => isPress(s.method, s.params)); i += 1) {
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    expect(sent.some((s) => isPress(s.method, s.params))).toBe(true);
+  }
+
+  it('R16 P-1: a press that moves another frame under the pointer gets no release there, and answers sent, not clicked', async () => {
+    vi.useFakeTimers();
+    const answers: Parameters<typeof heldCdp>[0] = {};
+    const { cdp, sent, hold } = heldCdp(answers);
+    const ack = hold(isPress);
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(CLICK, fakeControl({ next: 9 }));
+    await pressSent(sent);
+    answers.hitFrame = 'ad';
+    ack();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await pending).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
+    expect(sent.some((s) => isRelease(s.method, s.params))).toBe(false);
+  });
+
+  it('R16 P-1: a press whose target no longer takes the point gets no release, and the bar does not say clicked', async () => {
+    const answers: Parameters<typeof heldCdp>[0] = {};
+    const tab = await slowTab(answers);
+    const ack = tab.held.hold(isPress);
+    tab.start(CLICK);
+    await pressSent(tab.held.sent);
+    answers.hits = {
+      ok: false,
+      error: 'covered',
+      by: { ref: 10, role: 'clickable', name: 'Ad' },
+      target: { role: 'button', name: 'Go' },
+      next: 11,
+    };
+    ack();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(tab.reply()).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
+    expect(tab.held.sent.some((s) => isRelease(s.method, s.params))).toBe(false);
+    expect(tab.h.sent.filter((m) => m.type === 'state').at(-1)).toMatchObject({ busy: false, outcome: 'unconfirmed' });
+  });
+
+  it('R16 P-1: a press that leaves the target and its frame in place is released and done', async () => {
+    vi.useFakeTimers();
+    const { cdp, sent, hold } = heldCdp({ hitFrame: 'child' });
+    const ack = hold(isPress);
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(CLICK, fakeControl({ next: 9 }));
+    await pressSent(sent);
+    ack();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await pending).toMatchObject({ ok: true, page: { target: { ref: 3, role: 'button', name: 'Go' } } });
+    expect(sent.some((s) => isRelease(s.method, s.params))).toBe(true);
   });
 });
