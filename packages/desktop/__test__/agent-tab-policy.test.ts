@@ -60,6 +60,7 @@ import {
 } from '../src/main/agent-tabs/tabs.js';
 import { PREVIEW_PARTITION } from '../src/main/preview.js';
 import {
+  agentMenu,
   agentPartition,
   agentPopup,
   applyAttachPlan,
@@ -5862,5 +5863,69 @@ describe('R16 P-2: a click presses only the control it measured, by role and nam
       page: { target: { ref: 3, role: 'button', name: 'Preview' } },
     });
     expect(sent.some((s) => isPress(s.method, s.params))).toBe(true);
+  });
+});
+
+describe('R16 P-3: the right-click menu of an agent tab does nothing once the agent drives the tab', () => {
+  /** Pops the menu as the window code does: its Reload, its close, and whether it showed. */
+  function popMenu(bound: BoundTab) {
+    const reload = vi.fn();
+    const close = vi.fn();
+    let pick: (() => void) | null = null;
+    let closed: (() => void) | null = null;
+    agentMenu(bound, (item, onClosed) => {
+      pick = item(reload);
+      closed = onClosed;
+      return close;
+    });
+    return { reload, close, shown: () => pick !== null, pick: () => pick?.(), dismiss: () => closed?.() };
+  }
+
+  it('R16 P-3: a menu opened on an idle agent tab closes when an op is admitted, and its Reload picked then does nothing', async () => {
+    let menu: ReturnType<typeof popMenu> | null = null;
+    let closedWhenRun: number | null = null;
+    const h = harness(async (op) => {
+      if (op.kind === 'snapshot') closedWhenRun = menu!.close.mock.calls.length;
+      return okReply();
+    });
+    expect(await h.call('t1', open)).toMatchObject({ ok: true });
+    expect(await h.call('t1', { kind: 'end' })).toMatchObject({ ok: true });
+    const bound = h.bound.at(-1)!;
+    menu = popMenu(bound);
+    expect(menu.shown()).toBe(true);
+    expect(await h.call('t2', snapshot)).toMatchObject({ ok: true });
+    expect(closedWhenRun).toBe(1);
+    menu.pick();
+    expect(menu.reload).not.toHaveBeenCalled();
+  });
+
+  it('R16 P-3: no menu opens while the agent drives the tab', async () => {
+    const h = harness();
+    expect(await h.call('t1', open)).toMatchObject({ ok: true });
+    expect(popMenu(h.bound.at(-1)!).shown()).toBe(false);
+  });
+
+  it('R16 P-3: an item picked while no agent drives the tab runs, and a menu the user closed is not closed again', async () => {
+    const h = harness();
+    expect(await h.call('t1', open)).toMatchObject({ ok: true });
+    expect(await h.call('t1', { kind: 'end' })).toMatchObject({ ok: true });
+    const menu = popMenu(h.bound.at(-1)!);
+    menu.pick();
+    expect(menu.reload).toHaveBeenCalledTimes(1);
+    menu.dismiss();
+    expect(await h.call('t2', snapshot)).toMatchObject({ ok: true });
+    expect(menu.close).not.toHaveBeenCalled();
+  });
+
+  it('R16 P-3: a menu opened while the user holds the tab closes at Hand back, when the agent drives again', async () => {
+    const h = harness();
+    expect(await h.call('t1', open)).toMatchObject({ ok: true });
+    h.tabs.userAction(h.ticketOf()!, 'take-over');
+    const menu = popMenu(h.bound.at(-1)!);
+    expect(menu.shown()).toBe(true);
+    h.tabs.userAction(h.ticketOf()!, 'hand-back');
+    expect(menu.close).toHaveBeenCalledTimes(1);
+    menu.pick();
+    expect(menu.reload).not.toHaveBeenCalled();
   });
 });

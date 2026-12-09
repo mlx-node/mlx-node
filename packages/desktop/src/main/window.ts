@@ -52,6 +52,7 @@ import {
   AGENT_TAB_FOCUS_CHANNEL,
   AGENT_TAB_LOAD_CHANNEL,
   AGENT_TAB_READY_CHANNEL,
+  agentMenu,
   agentPopup,
   applyAttachPlan,
   attachPlan,
@@ -484,22 +485,30 @@ function guardAgentGuest(
     if (input.type === 'keyDown') bound.keyBlocked();
   });
   guest.on('context-menu', (_event, params) => {
-    if (bound?.driving() === true) return;
-    const items = webContextMenu({
-      ...params,
-      canGoBack: guest.navigationHistory.canGoBack(),
-      canGoForward: guest.navigationHistory.canGoForward(),
-      devtools: process.env.MLX_DEVTOOLS === '1',
-      kind: 'agent',
+    agentMenu(bound, (item, closed) => {
+      const items = webContextMenu({
+        ...params,
+        canGoBack: guest.navigationHistory.canGoBack(),
+        canGoForward: guest.navigationHistory.canGoForward(),
+        devtools: process.env.MLX_DEVTOOLS === '1',
+        kind: 'agent',
+      });
+      const menu = Menu.buildFromTemplate(
+        items.map((entry) =>
+          entry === 'separator'
+            ? { type: 'separator' as const }
+            : {
+                label: entry.label,
+                enabled: entry.enabled,
+                click: item(() => runWebMenu(guest, 'agent', entry.action, params)),
+              },
+        ),
+      );
+      menu.popup({ window: owner, callback: closed });
+      return () => {
+        if (!owner.isDestroyed()) menu.closePopup(owner);
+      };
     });
-    const menu = Menu.buildFromTemplate(
-      items.map((item) =>
-        item === 'separator'
-          ? { type: 'separator' as const }
-          : { label: item.label, enabled: item.enabled, click: () => runWebMenu(guest, 'agent', item.action, params) },
-      ),
-    );
-    menu.popup({ window: owner });
   });
   guest.on('render-process-gone', () => bound?.crashed());
   guest.once('destroyed', () => bound?.gone());
