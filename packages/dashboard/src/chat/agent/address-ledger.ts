@@ -119,26 +119,46 @@ function linkDestination(text: string, at: number): { url: string | null; end: n
 }
 
 /**
+ * An address in angle brackets at `at` (`<http…>`: a page's own, or a link destination whose `](` a cut took), read
+ * exactly to its `>`; `url` null when an address end or the end comes first, `end` then being where reading stopped.
+ * Null when `at` starts none.
+ */
+function angledAddress(text: string, at: number): { url: string | null; end: number } | null {
+  if (text[at] !== '<' || !isWebAddress(text, at + 1)) return null;
+  let i = at + 1;
+  while (i < text.length && !isAddressEnd(text[i]!)) i++;
+  return text[i] === '>' ? { url: text.slice(at + 1, i), end: i + 1 } : { url: null, end: i };
+}
+
+/** Where the next `](` or `<http(s)://` is, from `from`; -1 when none. */
+function nextLinkStart(text: string, from: number): number {
+  const link = text.indexOf('](', from);
+  let angle = text.indexOf('<', from);
+  while (angle !== -1 && !isWebAddress(text, angle + 1)) angle = text.indexOf('<', angle + 1);
+  return link === -1 ? angle : angle === -1 ? link : Math.min(link, angle);
+}
+
+/**
  * The addresses of a browser read's Markdown, in text order: each `http(s)` link destination (`[text](dest)` or
- * `[text](<dest>)`) exactly as written, since the tab goes to that one, and every other address by the rule of
- * {@link scanAddresses}. A destination it cannot read exactly adds nothing, no part of it read as prose; a `](` inside
- * it may start a link of its own.
+ * `[text](<dest>)`) and each `<http…>` exactly as written, since the tab goes to that one, and every other address by
+ * the rule of {@link scanAddresses}. One it cannot read exactly adds nothing, no part of it read as prose; a `](` or
+ * `<http` inside it may start one of its own.
  */
 export function scanLinkedAddresses(text: string): string[] {
   const found: string[] = [];
   let from = 0;
-  let at = text.indexOf('](');
+  let at = nextLinkStart(text, 0);
   while (at !== -1) {
-    const dest = linkDestination(text, at + 2);
+    const dest = text.startsWith('](', at) ? linkDestination(text, at + 2) : angledAddress(text, at);
     if (dest === null) {
-      at = text.indexOf('](', at + 2);
+      at = nextLinkStart(text, at + 1);
       continue;
     }
     found.push(...scanAddresses(text.slice(from, at)));
     if (dest.url !== null) found.push(dest.url);
-    const inner = dest.url === null ? text.indexOf('](', at + 2) : -1;
+    const inner = dest.url === null ? nextLinkStart(text, at + 1) : -1;
     from = inner !== -1 && inner < dest.end ? inner : dest.end;
-    at = text.indexOf('](', from);
+    at = nextLinkStart(text, from);
   }
   found.push(...scanAddresses(text.slice(from)));
   return found;

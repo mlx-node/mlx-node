@@ -116,12 +116,15 @@ describe('scanLinkedAddresses', () => {
       '[y](<https://c.example/z',
       '[y](<https://c.example/z?a=1)',
       '[y](<https://c.example/z b>)',
-      '[y](<https://c.example/z>',
-      '[y](<https://c.example/z> "t")',
       '[y](<https://c.example/z\n>)',
+      '<https://c.example/z',
+      '<https://c.example/z b>',
       '[y](<mailto:a@c.example?https://c.example/z>)',
     ])
       expect(scanLinkedAddresses(text)).toEqual([]);
+    // `<address>` names exactly that address: a page's own, or a destination whose `](` a read's cut took.
+    for (const text of ['[y](<https://c.example/z>', '[y](<https://c.example/z> "t")', '<https://c.example/z)>).'])
+      expect(scanLinkedAddresses(text)).toEqual([text.includes('z)') ? 'https://c.example/z)' : 'https://c.example/z']);
     // A `](` inside a destination it cannot read may start a link of its own.
     expect(scanLinkedAddresses('[a](<https://evil.example/x](<https://real.example/y)>) end')).toEqual([
       'https://real.example/y)',

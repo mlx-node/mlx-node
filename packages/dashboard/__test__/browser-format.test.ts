@@ -544,6 +544,13 @@ describe('browser format: read', () => {
       );
       for (const address of learned) expect(hrefs).toContain(address);
     }
+    const start = body.indexOf('[L0]');
+    for (let offset = start; offset < body.length; offset += 1) {
+      const learned = ledgerAdds(readText(facts(), uncut(html, ''), offset, null)).flatMap((add) =>
+        'text' in add ? scanLinkedAddresses(add.text) : [],
+      );
+      for (const address of learned) expect(hrefs).toContain(address);
+    }
     expect(htmlText(`<main><p>${anchors}</p></main>`, 'https://docs.example/').text).toBe(
       hrefs.map((href, i) => `[L${String(i)}](${href})`).join(' '),
     );
