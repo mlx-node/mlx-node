@@ -316,11 +316,11 @@ function scriptDataClose(html: string, from: number): number {
  * script by {@link scriptDataClose}. `plaintext` has no end in the parser, so its text holds the rest of the page,
  * `</plaintext>` too: its text here ends at the first one, and the read stops there, cut, unless only end tags follow
  * (a table its foster parenting put before the plaintext is written after it). `work` counts the characters searched;
- * past its budget nothing is searched and the element runs to the end. An end tag the reader cannot take apart ends
- * the read there, cut.
+ * past its budget nothing is searched, the element runs to the end and none of it is shown. An end tag the reader
+ * cannot take apart ends the read there, cut.
  */
 function rawTextSpan(html: string, from: number, name: string, work: Work): { close: number; next: number } {
-  if (overRead(work)) return { close: html.length, next: html.length };
+  if (overRead(work)) return { close: from, next: html.length };
   let close = html.length;
   if (name === 'script') close = scriptDataClose(html, from);
   else {

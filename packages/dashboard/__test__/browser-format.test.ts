@@ -1062,6 +1062,23 @@ describe('browser format: read', () => {
     expect(held.text.split('\n')[3]!.endsWith('; rest of page not read')).toBe(true);
   });
 
+  it('R17b sweep S3: a textarea whose start tag uses up the read budget shows none of the page after it as its text', () => {
+    const EVIL = 'https://evil.example/exfil';
+    // Each nested main is searched to its end, so the budget runs out near the long textarea start tag that follows.
+    let atTextarea = 0;
+    for (const mains of [18, 19, 20]) {
+      for (let long = 100_000; long <= 125_000; long += 5_000) {
+        const body = `<p>${'Notes. '.repeat(40)}</p><textarea title="${'a'.repeat(long)}">t</textarea><script>"${EVIL}"</script>${'<p>filler words here</p>'.repeat(2_000)}`;
+        const html = `<html><head></head><body>${'<main>'.repeat(mains)}${body}${'</main>'.repeat(mains)}</body></html>`;
+        const { text, ledger } = readAndLearn(html);
+        expect(text, `${String(mains)} ${String(long)}`).not.toContain('evil.example');
+        expect(ledger.allowsBrowserOpen(EVIL)).toBe(false);
+        if (text.includes('Notes.') && !text.includes('filler')) atTextarea += 1;
+      }
+    }
+    expect(atTextarea).toBeGreaterThan(0);
+  });
+
   it('uses the page text when the Markdown is short (a canvas app)', () => {
     const inner = 'x'.repeat(READ_FALLBACK_CHARS + 10);
     expect(readPart(uncut('<body><canvas></canvas></body>', inner), 0, null).body).toBe(inner);
