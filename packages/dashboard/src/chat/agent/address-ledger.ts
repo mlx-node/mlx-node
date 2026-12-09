@@ -26,8 +26,8 @@ export function isAddressEnd(ch: string): boolean {
 }
 
 /**
- * Prose punctuation no address holds raw: dashes, curly quotes and the ellipsis, CJK punctuation and brackets, and
- * full-width punctuation. Not ideographs, kana, Hangul or full-width letters and digits:
+ * Prose punctuation that may end an address in text: dashes, curly quotes and the ellipsis, CJK punctuation and
+ * brackets, and full-width punctuation. Not ideographs, kana, Hangul or full-width letters and digits:
  * `https://zh.wikipedia.org/wiki/中文` is one address.
  */
 function isProsePunctuation(c: number): boolean {
@@ -378,9 +378,12 @@ export class AddressLedger {
   /** Hosts the user wrote, bare or in an address, each also with `www.`: `browser_open` may open their front page. */
   private readonly userHosts = new Set<string>();
 
-  /** The addresses of one user message, and the sites it names. */
+  /**
+   * The addresses of one user message, each read both to prose punctuation and to {@link isAddressEnd}
+   * (`https://en.wikipedia.org/wiki/Navier–Stokes_equations`), and the sites it names.
+   */
   addUserText(text: string): void {
-    for (const address of scanAddresses(text, isUserAddressEnd)) {
+    for (const address of new Set([...scanAddresses(text, isUserAddressEnd), ...scanAddresses(text)])) {
       this.add(address);
       const normal = normalizeAddress(address);
       if (normal !== null) this.addUserHost(new URL(normal).hostname);

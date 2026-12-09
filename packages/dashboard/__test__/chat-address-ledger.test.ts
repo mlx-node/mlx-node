@@ -377,37 +377,48 @@ describe('browser_open and the ledger', () => {
     }
   });
 
-  const QUOTED_ADDRESS_TEXTS: readonly [string, string, string][] = [
-    ['打开“https://example.com/docs”', 'https://example.com/docs', 'https://example.com/docs”'],
-    ['「https://a.example/x」', 'https://a.example/x', 'https://a.example/x」'],
-    ['https://a.example/x。', 'https://a.example/x', 'https://a.example/x。'],
-    ['https://a.example/x，', 'https://a.example/x', 'https://a.example/x，'],
-    ['see https://a.example/x—or not', 'https://a.example/x', 'https://a.example/x—or'],
-    [
-      '看 https://zh.wikipedia.org/wiki/中文。',
-      'https://zh.wikipedia.org/wiki/中文',
-      'https://zh.wikipedia.org/wiki/中文。',
-    ],
+  const QUOTED_ADDRESS_TEXTS: readonly [string, string][] = [
+    ['打开“https://example.com/docs”', 'https://example.com/docs'],
+    ['「https://a.example/x」', 'https://a.example/x'],
+    ['https://a.example/x。', 'https://a.example/x'],
+    ['https://a.example/x，', 'https://a.example/x'],
+    ['see https://a.example/x—or not', 'https://a.example/x'],
+    ['看 https://zh.wikipedia.org/wiki/中文。', 'https://zh.wikipedia.org/wiki/中文'],
   ];
 
-  it('R29 Q-1: a typed address ends at a closing curly quote or CJK punctuation, live and on replay', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'mlx-ledger-'));
-    const path = join(dir, 'l.json');
-    for (const [text, url, suffixed] of QUOTED_ADDRESS_TEXTS) {
-      const live = new AddressLedger();
-      live.addUserText(text);
-      writeLedgerFile(path, live.members());
-      const replay = new AddressLedger();
-      replay.addUserText(text);
-      expect(replay.members(), text).toEqual(live.members());
-      for (const ledger of [live, replay]) {
-        expect(ledger.allowsBrowserOpen(url), text).toBe(true);
-        expect(ledger.has(url), text).toBe(true);
-        expect(ledger.allowsBrowserOpen(suffixed), text).toBe(false);
-        expect(ledger.has(suffixed), text).toBe(false);
-      }
-      expect(readLedgerFile(path)?.has(normalizeAddress(url)!), text).toBe(true);
+  const EN_DASH_ADDRESS_TEXTS: readonly [string, string][] = [
+    [
+      'Summarize https://en.wikipedia.org/wiki/Navier–Stokes_equations',
+      'https://en.wikipedia.org/wiki/Navier–Stokes_equations',
+    ],
+    ['https://en.wikipedia.org/wiki/2024–25_Premier_League', 'https://en.wikipedia.org/wiki/2024–25_Premier_League'],
+  ];
+
+  function expectTypedAddressAllowed(text: string, url: string, path: string): void {
+    const live = new AddressLedger();
+    live.addUserText(text);
+    writeLedgerFile(path, live.members());
+    const replay = new AddressLedger();
+    replay.addUserText(text);
+    expect(replay.members(), text).toEqual(live.members());
+    for (const ledger of [live, replay]) {
+      expect(ledger.allowsBrowserOpen(url), text).toBe(true);
+      expect(ledger.has(url), text).toBe(true);
     }
+    expect(readLedgerFile(path)?.has(normalizeAddress(url)!), text).toBe(true);
+  }
+
+  it('R30 E-2: a typed decoded address with a raw en dash is learned whole, live and on replay', () => {
+    const path = join(mkdtempSync(join(tmpdir(), 'mlx-ledger-')), 'l.json');
+    for (const [text, url] of EN_DASH_ADDRESS_TEXTS) expectTypedAddressAllowed(text, url, path);
+    const ledger = new AddressLedger();
+    ledger.addUserText(EN_DASH_ADDRESS_TEXTS[0]![0]);
+    expect(ledger.has('https://en.wikipedia.org/wiki/Navier%E2%80%93Stokes_equations')).toBe(true);
+  });
+
+  it('R29 Q-1: a typed address ends at a closing curly quote or CJK punctuation, live and on replay', () => {
+    const path = join(mkdtempSync(join(tmpdir(), 'mlx-ledger-')), 'l.json');
+    for (const [text, url] of QUOTED_ADDRESS_TEXTS) expectTypedAddressAllowed(text, url, path);
     const iri = new AddressLedger();
     iri.addUserText('https://zh.wikipedia.org/wiki/中文');
     expect(iri.members()).toEqual(['https://zh.wikipedia.org/wiki/%E4%B8%AD%E6%96%87']);
