@@ -55,7 +55,7 @@ export const TEXT_MAX_CHARS = 2000;
 export const FIND_MAX_CHARS = 100;
 export const SNAPSHOT_OFFSET_MAX = 3000;
 export const READ_OFFSET_MAX = 500_000;
-const REF_DIGITS_MAX = 6;
+const REF_DIGITS_MAX = 9;
 
 const REF_KEYS = ['ref', 'element', 'target', 'id'] as const;
 const URL_KEYS = ['url', 'address', 'href', 'link'] as const;
@@ -156,7 +156,7 @@ function cutCodePoints(text: string, max: number): string {
 
 /**
  * `"e12"`, `"E12"`, `"@e12"`, `"[e12]"`, `"ref=e12"`, `"12"` or `12` as `"e12"`; else null. Refs run from e1 to
- * e999999, as MAIN reads them: MAIN drops a call with any other ref unanswered.
+ * e999999999, as MAIN reads them: MAIN drops a call with any other ref unanswered.
  */
 export function readRef(value: unknown): string | null {
   if (typeof value === 'number') {

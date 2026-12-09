@@ -52,23 +52,52 @@ describe('browser args: ref', () => {
     expect(readRef('e999999')).toBe('e999999');
   });
 
-  it('zero ref: refused at once (bad-request), since MAIN reads only refs 1 to 999999 and never answers e0', () => {
+  it('R29 R-1h: a ref reads up to e999999999, the bound MAIN shares; e1000000000 is refused', () => {
+    for (const value of ['e999999999', 'E999999999', '999999999', 999_999_999, '[e999999999]', 'ref=e999999999']) {
+      expect(readRef(value), String(value)).toBe('e999999999');
+    }
+    expect(readRef('e1000000')).toBe('e1000000');
+    for (const value of ['e1000000000', '1000000000', 1_000_000_000, 'e9999999999']) {
+      expect(readRef(value), String(value)).toBeNull();
+    }
+    expect(readBrowserArgs('browser_click', { ref: 'e999999999' })).toEqual({
+      tool: 'browser_click',
+      ref: 'e999999999',
+    });
+    expect(readBrowserArgs('browser_click', { ref: 'e1000000000' })).toBeNull();
+  });
+
+  it('zero ref: refused at once (bad-request), since MAIN reads only refs 1 to 999999999 and never answers e0', () => {
     for (const value of ['e0', 'E0', '0', 0, '@e0', '[e0]', 'ref=e0']) {
       expect(readRef(value), String(value)).toBeNull();
     }
     expect(readBrowserArgs('browser_click', { ref: 0 })).toBeNull();
     expect(readBrowserArgs('browser_type', { ref: 'e0', text: 'x' })).toBeNull();
     expect(exactBrowserCall({ tool: 'browser_click', ref: 'e0' })).toBeNull();
-    // MAIN's request reader (desktop `control-panel/browser-messages.ts` `isRef`): a safe integer from 1 to 999999.
-    const mainTakes = (n: number): boolean => Number.isSafeInteger(n) && n >= 1 && n <= 999_999;
-    for (const n of [-1, 0, 1, 2, 10, 999_998, 999_999, 1_000_000]) {
+    // MAIN's request reader (desktop `control-panel/browser-messages.ts` `isRef`): a safe integer from 1 to 999999999.
+    const mainTakes = (n: number): boolean => Number.isSafeInteger(n) && n >= 1 && n <= 999_999_999;
+    for (const n of [-1, 0, 1, 2, 10, 999_999, 1_000_000, 999_999_998, 999_999_999, 1_000_000_000]) {
       expect([n, readRef(n) !== null], 'number').toEqual([n, mainTakes(n)]);
       expect([n, readRef(`e${String(n)}`) !== null], 'text').toEqual([n, mainTakes(n)]);
     }
   });
 
   it('refuses a leading zero, too many digits, other words and other types', () => {
-    for (const value of ['e012', 'e1234567', 1_000_000, 'e', '', 'e1x', 'button e5', 'e-1', -1, 1.5, true, null, {}]) {
+    for (const value of [
+      'e012',
+      'e1234567890',
+      1_000_000_000,
+      'e',
+      '',
+      'e1x',
+      'button e5',
+      'e-1',
+      -1,
+      1.5,
+      true,
+      null,
+      {},
+    ]) {
       expect(readRef(value), JSON.stringify(value)).toBeNull();
     }
   });
