@@ -14,6 +14,7 @@ void clear_inkling2_ops_scratch();
 #endif
 
 #ifdef MLX_NODE_CUDA_ENABLED
+#include "cuda/cuda_workspace_registry.h"
 extern "C" void mlx_cuda_release_kv_staging() noexcept;
 #endif
 
@@ -69,10 +70,11 @@ void mlx_clear_streams() {
   mlx::core::fast::paged::clear_inkling2_v2_scratch();
   mlx::core::inkling2_ops::clear_inkling2_ops_scratch();
 #endif
+  mlx::core::clear_streams();
 #ifdef MLX_NODE_CUDA_ENABLED
+  mlx_cuda_release_static_workspaces();
   mlx_cuda_release_kv_staging();
 #endif
-  mlx::core::clear_streams();
 }
 
 // Clear the compiler cache (traced computation graphs)

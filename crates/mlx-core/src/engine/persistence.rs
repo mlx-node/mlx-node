@@ -1371,13 +1371,37 @@ pub(crate) fn register_loaded_weights_and_pool(
     }
 }
 
+/// Attach a weak live physical-bytes reader for `adapter`'s underlying
+/// [`mlx_paged_attn::LayerKVPool`] to `guard`'s coordinator entry so delayed
+/// physical unmaps (such as CUDA VMM tail chunks pinned by an external view
+/// past `shrink_to`) drop the coordinator charge the instant the last view is
+/// destroyed, without extending the pool's lifetime past model unload.
+pub(crate) fn attach_pool_live_reader(
+    adapter: &crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter,
+    guard: &crate::cache_limit::PoolCacheLimitGuard,
+) {
+    let pool_weak = std::sync::Arc::downgrade(adapter.layer_kv_pool());
+    crate::cache_limit::coordinator().set_pool_live_reader(
+        guard.id(),
+        Some(std::sync::Arc::new(move || {
+            pool_weak.upgrade().map(|pool| pool.resident_bytes())
+        })),
+    );
+}
+
 /// Wire a dynamic (grow-on-demand) paged KV adapter so every pool growth
-/// updates its registered `PoolCacheLimitGuard` entry.
+/// updates its registered `PoolCacheLimitGuard` entry and any delayed physical
+/// VMM tail unmap reconciles immediately on read.
 pub(crate) fn attach_pool_growth_notifier(
     adapter: &mut crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter,
     guard: &crate::cache_limit::PoolCacheLimitGuard,
 ) {
     let pool_id = guard.id();
+    // Keep the coordinator entry aligned with the adapter's physical resident
+    // footprint (`pool_resident_bytes()`), matching subsequent grow/shrink
+    // notifications and `grow_headroom_probe`.
+    attach_pool_live_reader(adapter, guard);
+    crate::cache_limit::coordinator().update_pool(pool_id, adapter.pool_resident_bytes());
     adapter.set_pool_growth_notifier(Some(std::sync::Arc::new(move |bytes| {
         crate::cache_limit::coordinator().update_pool(pool_id, bytes);
     })));

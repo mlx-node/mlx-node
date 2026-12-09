@@ -471,6 +471,58 @@ impl Decoder {
         self.weights.prefetch_rows(&keys)
     }
 
+    /// Prefetch tree-aware PLE rows across multiple `(history, tokens, parent)`
+    /// lanes before Layer 0 runs.
+    pub(super) fn prefetch_tree_ple_rows_lanes(
+        &mut self,
+        lanes: &[(&[u32], &[u32], &[i32])],
+    ) -> Result<()> {
+        if self.config.ple_layer_ids.is_empty() || lanes.is_empty() {
+            return Ok(());
+        }
+        if self.gguf() {
+            let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
+            let total_tokens: usize = lanes.iter().map(|(_, toks, _)| toks.len()).sum();
+            if total_tokens == 0 {
+                return Ok(());
+            }
+            let mut rows = Vec::with_capacity(
+                total_tokens
+                    .saturating_mul(per_tok)
+                    .saturating_mul(self.config.ple_layer_ids.len()),
+            );
+            for &layer in &self.config.ple_layer_ids {
+                let Some(i) = layer.checked_sub(1) else {
+                    continue;
+                };
+                for &(history, tokens, parent) in lanes {
+                    self.emit_ple_hash_ids_tree(i, history, tokens, parent, |id| {
+                        rows.push(id as usize);
+                    })?;
+                }
+            }
+            self.weights.advise_mmap_rows(GGUF_PLE_KEY, &rows);
+            if !self.weights.skips_row_prefetch(GGUF_PLE_KEY) {
+                self.weights.prefetch_table_rows(GGUF_PLE_KEY, &rows)?;
+            }
+            return Ok(());
+        }
+        if self.skips_safe_ple_prefetch() {
+            return Ok(());
+        }
+        let mut keys = Vec::new();
+        for &layer in &self.config.ple_layer_ids {
+            let Some(i) = layer.checked_sub(1) else {
+                continue;
+            };
+            for &(history, tokens, parent) in lanes {
+                let ids = self.ple_hash_ids_tree(i, history, tokens, parent)?;
+                keys.extend(self.ple_row_keys(i, &ids)?);
+            }
+        }
+        self.weights.prefetch_rows(&keys)
+    }
+
     /// The table row behind each hash id: the one GGUF table, or the
     /// safetensors shard that holds it.
     fn ple_row_keys(&self, i: usize, ids: &[u64]) -> Result<Vec<(String, usize)>> {
@@ -1126,6 +1178,42 @@ impl Decoder {
         }
         let ids = self.ple_hash_ids_tree(i, &self.history, tokens, parent)?;
         self.ple_embeddings_for_ids(&ids, tokens.len() as i64, i, dtype)
+    }
+
+    /// Flattened tree-aware `[1, total_rows, ple_embed_dim]` PLE embeddings
+    /// across multiple `(history, tokens, parent)` lanes in ONE table lookup +
+    /// ONE reshape.
+    pub(super) fn ple_embeddings_tree_lanes(
+        &mut self,
+        lanes: &[(&[u32], &[u32], &[i32])],
+        i: usize,
+        dtype: DType,
+    ) -> Result<MxArray> {
+        let total_tokens: usize = lanes.iter().map(|(_, toks, _)| toks.len()).sum();
+        let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
+        if self.gguf() {
+            let mut rows = Vec::with_capacity(total_tokens.saturating_mul(per_tok));
+            for &(history, tokens, parent) in lanes {
+                self.emit_ple_hash_ids_tree(i, history, tokens, parent, |id| {
+                    rows.push(id as usize);
+                })?;
+            }
+            let reshaped = self.weights.lookup_rows(GGUF_PLE_KEY, &rows)?.reshape(&[
+                1,
+                total_tokens as i64,
+                self.config.ple_embed_dim as i64,
+            ])?;
+            return if reshaped.dtype()? == dtype {
+                Ok(reshaped)
+            } else {
+                reshaped.astype(dtype)
+            };
+        }
+        let mut ids = Vec::with_capacity(total_tokens.saturating_mul(per_tok));
+        for &(history, tokens, parent) in lanes {
+            self.emit_ple_hash_ids_tree(i, history, tokens, parent, |id| ids.push(id))?;
+        }
+        self.ple_embeddings_for_ids(&ids, total_tokens as i64, i, dtype)
     }
 
     fn ple_embeddings_for_ids(

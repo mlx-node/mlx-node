@@ -1504,18 +1504,28 @@ impl Decoder {
             // Contended CUDA passes (`budget_ms` positive and finite) use
             // double-buffered 1-window overlap across 4-layer boundaries so
             // `pass_started.elapsed()` reflects real GPU wall time without
-            // introducing mid-pass bubbles. Solo/unbudgeted passes (`budget_ms
-            // <= 0` or infinite) keep zero mid-pass barriers for peak throughput.
+            // introducing mid-pass bubbles. Once at least one window has
+            // completed, pause at `elapsed >= budget_ms * 0.75` before launching
+            // another 4-layer window so the already-in-flight window drains
+            // cleanly without double-window budget overshoot. Solo/unbudgeted
+            // passes (`budget_ms <= 0` or infinite) keep zero mid-pass barriers
+            // for peak throughput.
             let cuda_paced = super::super::cuda_qwen4_fast_enabled()
                 && budget_ms > 0.0
                 && budget_ms.is_finite();
             let mut prev_barrier: Option<Vec<MxArray>> = None;
+            let mut completed_windows: usize = 0;
             for i in run.next_layer..layers {
                 decoder.check_cancelled()?;
                 let at_yield_boundary = (i + 1).is_multiple_of(4) && i + 1 < layers;
+                let pause_threshold = if cuda_paced && completed_windows >= 1 {
+                    budget_ms * 0.75
+                } else {
+                    budget_ms
+                };
                 let will_yield_immediately = at_yield_boundary
                     && budget_ms > 0.0
-                    && pass_started.elapsed().as_secs_f64() * 1000.0 >= budget_ms;
+                    && pass_started.elapsed().as_secs_f64() * 1000.0 >= pause_threshold;
                 if can_async_ple
                     && !will_yield_immediately
                     && decoder.ple_meta_for(i + 1).is_some()
@@ -1611,8 +1621,19 @@ impl Decoder {
                                     &prev_refs,
                                     "qwen4::prefill::cuda_window_wait",
                                 )?;
+                                completed_windows += 1;
                             }
-                            if pass_started.elapsed().as_secs_f64() * 1000.0 >= budget_ms {
+                            // Only apply the 0.75 early-pause threshold once at
+                            // least one window has completed so every pass makes
+                            // forward progress; pausing here drains the already
+                            // in-flight `curr` window without launching another
+                            // overshooting 4-layer window.
+                            let next_threshold = if completed_windows >= 1 {
+                                budget_ms * 0.75
+                            } else {
+                                budget_ms
+                            };
+                            if pass_started.elapsed().as_secs_f64() * 1000.0 >= next_threshold {
                                 extra_pause_arrays = curr;
                                 true
                             } else {

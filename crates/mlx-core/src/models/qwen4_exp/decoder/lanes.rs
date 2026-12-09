@@ -106,6 +106,20 @@ pub struct VerifyLane {
     pub ticket: Option<VerifyLaneTicket>,
 }
 
+/// One sequence's slice of a batched multi-lane CUDA VerifyTree wave
+/// (`L in 1..=LANE_ROWS`, `1 <= tree.len() <= 16`, `sum(tree.len()) <= 32`).
+/// Populates a standard [`TreeVerifyTicket`] per lane so commit, compaction,
+/// PLE/GDN conv rebuild, Design-B checkpointing, and abort reuse the exact
+/// solo tree commit machinery.
+pub struct VerifyTreeLane<'a> {
+    pub seq: SeqId,
+    pub tree: &'a crate::models::qwen3_5::verify_tree::VerifyTree,
+    pub views: &'a crate::models::qwen3_5::verify_tree::TreeDeviceViews,
+    pub state: DecoderState,
+    pub ticket: Option<TreeVerifyTicket>,
+    pub taps: Option<TappedRows>,
+}
+
 impl Decoder {
     fn swap_lane(&mut self, state: &mut DecoderState) {
         std::mem::swap(&mut self.caches, &mut state.caches);
@@ -525,6 +539,603 @@ impl Decoder {
         capture_taps: bool,
     ) -> Result<MxArray> {
         self.verify_lanes_inner(lanes, capture_taps, true)
+    }
+
+    /// Batched multi-lane paged BF16 CUDA deferred-GDN tree verification pass
+    /// (`L in 1..=LANE_ROWS`, each lane `1 <= tree.len() <= 16`,
+    /// `total_rows = sum(tree.len()) <= 32`):
+    /// - ONE concatenated 48L mHC + NVFP4 MoE + LM head pass over `[T_tot]` rows
+    /// - Layer-1 PLE via tree-aware batched embeddings + `ple_mix_tree_cuda` per lane
+    /// - 36× GDN via existing solo `cuda_verify_gdn_tree` per lane (folding each
+    ///   lane's own `cuda_pending_gdn` in-register; settling any incompatible
+    ///   `metal_pending_gdn` from a prior linear wave cleanly before starting)
+    /// - 12× QSA via ONE batched `paged_qk_norm_rope_kv_write_cuda` + ONE batched
+    ///   `paged_qsa_attention_batch_lanes_tree_cuda` across all `T_tot` rows
+    /// - Returns lazy `[T_tot]` Int32 argmax (when `greedy_argmax && supports_lm_head_greedy`)
+    ///   or lazy `[T_tot, vocab]` BF16 logits, submitted in one CUDA async batch.
+    pub fn verify_lanes_tree_deferred(
+        &mut self,
+        lanes: &mut [VerifyTreeLane<'_>],
+        capture_taps: bool,
+        greedy_argmax: bool,
+    ) -> Result<MxArray> {
+        let total_rows: usize = lanes.iter().map(|l| l.tree.len()).sum();
+        let max_total_rows = verify_lane_max_total_rows();
+        if lanes.is_empty()
+            || lanes.len() > LANE_ROWS
+            || !(1..=max_total_rows).contains(&total_rows)
+            || lanes.iter().any(|l| {
+                let t = l.tree.len();
+                !(1..=crate::models::qwen3_5::verify_tree::MAX_TREE_NODES).contains(&t)
+                    || l.views.tree_len != t
+            })
+        {
+            return Err(Error::from_reason(format!(
+                "Qwen4 multi-lane tree verify requires 1-{LANE_ROWS} lanes, 1-16 nodes/lane, and 1-{max_total_rows} total rows (got {} lanes, {total_rows} rows)",
+                lanes.len()
+            )));
+        }
+        if !super::super::cuda_qwen4_fast_enabled()
+            || self.paged.is_none()
+            || self.config.kv_format != crate::transformer::KvFormat::Bf16
+        {
+            return Err(Error::from_reason(
+                "Qwen4 multi-lane deferred CUDA tree verification requires paged BF16 CUDA fast mode",
+            ));
+        }
+        for lane in lanes.iter() {
+            self.check_tree_commit_failed(lane.seq)?;
+        }
+        self.flush_pending_tree_commit("qwen4::decoder::verify_lanes_tree")?;
+        // Settle any pending 1D linear (`metal_pending_gdn` / `SharedGdnBatchTape`)
+        // deferred GDN state before entering tree GDN mode; keep each lane's
+        // `cuda_pending_gdn` armed so `cuda_verify_gdn_tree` folds it in-register!
+        self.settle_metal_pending_gdn()?;
+        for lane in lanes.iter_mut() {
+            if lane.state.metal_pending_gdn.iter().any(Option::is_some) {
+                self.as_seq_state(
+                    lane.seq,
+                    &mut lane.state,
+                    false,
+                    Decoder::settle_metal_pending_gdn,
+                )?;
+            }
+        }
+        self.rotary_tables.get_mut().clear();
+        let started = std::time::Instant::now();
+        self.verification = Some(Vec::new());
+        if self.verify_routes_on_device() {
+            self.device_routes = DeviceRouteMode::DirectIdentity;
+        }
+        self.index_planes = Some(Vec::new());
+        let pass = std::mem::replace(&mut self.decode_pass, true);
+        let mut recorded: Vec<(SeqId, usize)> = Vec::with_capacity(lanes.len());
+        let result = (|| {
+            self.check_verify_forward_headroom()?;
+            self.verify_lanes_tree_pass(
+                lanes,
+                total_rows,
+                capture_taps,
+                greedy_argmax,
+                &mut recorded,
+            )
+        })();
+        self.decode_pass = pass;
+        self.verification = None;
+        self.device_routes = DeviceRouteMode::Off;
+        self.index_planes = None;
+        self.rotary_tables.get_mut().clear();
+        if result.is_ok() {
+            self.observe_pass(total_rows, started.elapsed());
+            if lanes.len() >= 2 {
+                #[cfg(any(test, feature = "test-hooks"))]
+                {
+                    self.verify_lane_waves += 1;
+                    self.verify_lane_tree_waves += 1;
+                }
+            }
+        } else {
+            crate::array::synchronize();
+            for lane in lanes.iter_mut() {
+                if let Some(mut ticket) = lane.ticket.take() {
+                    for i in 0..lane.state.caches.len() {
+                        if let Some(tape) = ticket.gdn_tapes.get_mut(i).and_then(Option::take) {
+                            lane.state.caches[i].conv = tape.pre_conv;
+                        }
+                    }
+                }
+                lane.taps = None;
+            }
+            if let Some(adapter) = &mut self.paged {
+                adapter.discard_pending_pool_writes();
+                for (seq, count) in recorded {
+                    if adapter.activate_request(seq).is_ok() {
+                        let _ = adapter.rollback_last_tokens(count as u32);
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    fn verify_lanes_tree_pass(
+        &mut self,
+        lanes: &mut [VerifyTreeLane<'_>],
+        total_rows: usize,
+        capture_taps: bool,
+        greedy_argmax: bool,
+        recorded: &mut Vec<(SeqId, usize)>,
+    ) -> Result<MxArray> {
+        let layers = self.config.num_hidden_layers;
+        let is_solo = lanes.len() == 1;
+        let (tap_layers, tap_mode): (Vec<usize>, hidden_taps::TapMode) = if capture_taps {
+            (
+                self.hidden_tap_layers()
+                    .map(<[usize]>::to_vec)
+                    .unwrap_or_default(),
+                self.hidden_tap_mode()
+                    .unwrap_or(hidden_taps::TapMode::StreamMean),
+            )
+        } else {
+            (Vec::new(), hidden_taps::TapMode::StreamMean)
+        };
+        let mut tap_buffers: Vec<Vec<Option<MxArray>>> = if tap_layers.is_empty() {
+            Vec::new()
+        } else {
+            vec![vec![None; tap_layers.len()]; lanes.len()]
+        };
+        let base_positions: Vec<usize> = lanes.iter().map(|l| l.state.history.len()).collect();
+        let mut all_token_rows: Vec<usize> = Vec::with_capacity(total_rows);
+        for lane in lanes.iter_mut() {
+            let base = lane.state.history.len();
+            let t_l = lane.tree.len();
+            if base + t_l > self.context_window
+                || lane
+                    .tree
+                    .tokens
+                    .iter()
+                    .any(|&t| t as usize >= self.config.vocab_size)
+            {
+                return Err(Error::from_reason(
+                    "Qwen4 multi-lane tree tokens exceed vocabulary/context",
+                ));
+            }
+            if !lane.state.positions.is_empty() || lane.state.rope_delta != 0 {
+                return Err(Error::from_reason(
+                    "Qwen4 multi-lane tree verify does not support MRoPE lanes",
+                ));
+            }
+            self.paged_chunk_start = base;
+            let adapter = self
+                .paged
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 multi-lane tree has no paged cache"))?;
+            adapter
+                .activate_request(lane.seq)
+                .map_err(Error::from_reason)?;
+            if adapter.request_tokens() != lane.state.history.as_slice() {
+                return Err(Error::from_reason(
+                    "Qwen4 multi-lane tree frontier mismatch",
+                ));
+            }
+            adapter
+                .record_tokens(&lane.tree.tokens)
+                .map_err(Error::from_reason)?;
+            recorded.push((lane.seq, t_l));
+            all_token_rows.extend(lane.tree.tokens.iter().map(|&t| t as usize));
+            lane.ticket = Some(TreeVerifyTicket {
+                base_history_len: base,
+                tree_tokens: lane.tree.tokens.clone(),
+                gdn_tapes: vec![None; layers],
+                ple_tapes: vec![None; layers],
+                attn_tapes: vec![None; layers],
+            });
+            lane.taps = None;
+        }
+
+        let emb_key = self.key("embed_tokens.weight", "token_embd.weight");
+        self.weights.advise_mmap_rows(&emb_key, &all_token_rows);
+        if !self.weights.skips_row_prefetch(&emb_key) {
+            self.weights
+                .prefetch_table_rows(&emb_key, &all_token_rows)?;
+        }
+        if !self.config.ple_layer_ids.is_empty() {
+            let mut ple_specs = [(&[][..], &[][..], &[][..]); LANE_ROWS];
+            let n = lanes.len();
+            for (slot, lane) in ple_specs[..n].iter_mut().zip(lanes.iter()) {
+                *slot = (
+                    lane.state.history.as_slice(),
+                    lane.tree.tokens.as_slice(),
+                    lane.tree.parent.as_slice(),
+                );
+            }
+            self.prefetch_tree_ple_rows_lanes(&ple_specs[..n])?;
+        }
+        let ple_taps_per_lane: Vec<Option<MxArray>> = if self.config.ple_layer_ids.is_empty() {
+            vec![None; lanes.len()]
+        } else {
+            lanes
+                .iter()
+                .map(|l| l.tree.ple_conv_taps_i32().map(Some))
+                .collect::<Result<Vec<_>>>()?
+        };
+
+        let emb = self
+            .weights
+            .lookup_rows(&emb_key, &all_token_rows)?
+            .reshape(&[1, total_rows as i64, self.config.hidden_size as i64])?;
+        let emb = if emb.dtype()? == DType::BFloat16 {
+            emb
+        } else {
+            emb.astype(DType::BFloat16)?
+        };
+        let mut x = MxArray::tile(&emb, &[1, 1, self.config.hc_count as i32])?;
+        let paged_tree_plan = self.build_paged_multi_lane_tree_qsa_plan(lanes)?;
+        let direct_cuda =
+            self.weights.direct_identity_ready(layers) && super::super::cuda_qwen4_fast_enabled();
+        let mut next_normed: Option<MxArray> = None;
+
+        for i in 0..layers {
+            self.check_cancelled()?;
+            let want_mix = !tap_layers.is_empty()
+                && tap_mode == hidden_taps::TapMode::NextAttnMix
+                && i > 0
+                && tap_layers.contains(&(i - 1));
+            let (next, carried_normed, tapped_mix) = self.verify_lanes_tree_layer(
+                &x,
+                lanes,
+                i,
+                &paged_tree_plan,
+                &ple_taps_per_lane,
+                next_normed.as_ref(),
+                want_mix,
+            )?;
+            if !tap_layers.is_empty() {
+                match tap_mode {
+                    hidden_taps::TapMode::StreamMean => {
+                        if let Some(slot) = tap_layers.iter().position(|&l| l == i) {
+                            let mean = hidden_taps::stream_mean(
+                                &next,
+                                self.config.hc_count,
+                                self.config.hidden_size,
+                            )?;
+                            let mut offset = 0i64;
+                            for (lane_idx, lane) in lanes.iter().enumerate() {
+                                let len = lane.tree.len() as i64;
+                                tap_buffers[lane_idx][slot] = if is_solo {
+                                    Some(mean.clone())
+                                } else {
+                                    Some(mean.slice_axis(1, offset, offset + len)?)
+                                };
+                                offset += len;
+                            }
+                        }
+                    }
+                    hidden_taps::TapMode::NextAttnMix => {
+                        if let Some(mixed) = tapped_mix
+                            && i > 0
+                            && let Some(slot) = tap_layers.iter().position(|&l| l + 1 == i)
+                        {
+                            let mixed_bf16 = hidden_taps::to_bf16(&mixed)?;
+                            let mut offset = 0i64;
+                            for (lane_idx, lane) in lanes.iter().enumerate() {
+                                let len = lane.tree.len() as i64;
+                                tap_buffers[lane_idx][slot] = if is_solo {
+                                    Some(mixed_bf16.clone())
+                                } else {
+                                    Some(mixed_bf16.slice_axis(1, offset, offset + len)?)
+                                };
+                                offset += len;
+                            }
+                        }
+                    }
+                }
+            }
+            let mid_layer = if layers >= 8 { layers / 2 } else { 24 };
+            let should_submit = if direct_cuda {
+                i == 0 || i + 1 == mid_layer
+            } else {
+                true
+            };
+            if should_submit {
+                if let Some(ref normed) = carried_normed {
+                    self.submit(&[&next, normed], "qwen4::decoder::verify_lanes_tree_layer")?;
+                } else {
+                    self.submit(&[&next], "qwen4::decoder::verify_lanes_tree_layer")?;
+                }
+            }
+            x = next;
+            next_normed = carried_normed;
+        }
+        super::super::memory::maintain_freelist(self.weights.plan.physical_bytes);
+        let (mixed, _) = self.hyper_rows(
+            &x,
+            "hyper_connection_mixer",
+            "output_hc",
+            false,
+            next_normed.as_ref(),
+        )?;
+        let logits = if greedy_argmax {
+            if let Some(ids) = self.lm_head_greedy(&mixed)? {
+                ids
+            } else {
+                self.linear_rows(&mixed, "lm_head.weight", "output.weight")?
+                    .reshape(&[total_rows as i64, -1])?
+                    .argmax(-1, Some(false))?
+            }
+        } else {
+            self.linear_rows(&mixed, "lm_head.weight", "output.weight")?
+                .reshape(&[total_rows as i64, -1])?
+        };
+        if !tap_layers.is_empty() {
+            for (lane_idx, lane) in lanes.iter_mut().enumerate() {
+                let hidden = tap_buffers[lane_idx]
+                    .iter_mut()
+                    .zip(&tap_layers)
+                    .map(|(t, &layer)| {
+                        t.take().ok_or_else(|| {
+                            Error::from_reason(format!(
+                                "Qwen4 verify_lanes_tree tap at layer {layer} was not taken"
+                            ))
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                lane.taps = Some(TappedRows {
+                    first: base_positions[lane_idx],
+                    hidden,
+                });
+            }
+        }
+        let routes = self.device_routes.take_tentative();
+        let planes = self.index_planes.take().unwrap_or_default();
+        if routes.is_none() && direct_cuda {
+            let pool_writes = self
+                .paged
+                .as_ref()
+                .ok_or_else(|| Error::from_reason("Qwen4 verify_lanes_tree has no paged cache"))?
+                .pending_pool_write_arrays_for_eval();
+            let mut completed: Vec<&MxArray> = Vec::new();
+            completed.push(&x);
+            completed.extend(pool_writes.iter());
+            for lane in lanes.iter() {
+                completed.extend(lane.state.caches.iter().flat_map(LayerCache::arrays));
+                if let Some(ticket) = lane.ticket.as_ref() {
+                    for tape in ticket.gdn_tapes.iter().flatten() {
+                        completed.push(&tape.qkv);
+                        completed.push(&tape.k);
+                        completed.push(&tape.v);
+                        completed.push(&tape.g);
+                        completed.push(&tape.beta);
+                    }
+                    for tape in ticket.ple_tapes.iter().flatten() {
+                        completed.push(&tape.conv_in);
+                    }
+                    for tape in ticket.attn_tapes.iter().flatten() {
+                        completed.push(&tape.ik_rows);
+                    }
+                }
+                if let Some(taps) = lane.taps.as_ref() {
+                    completed.extend(taps.hidden.iter());
+                }
+            }
+            completed.extend(planes.iter());
+            completed.push(&logits);
+            MxArray::async_eval_arrays_with_context(
+                &completed,
+                "qwen4::decoder::verify_lanes_tree",
+            )?;
+            if let Some(adapter) = self.paged.as_mut() {
+                adapter.mark_pending_pool_writes_submitted();
+            }
+        } else {
+            let tape = routes
+                .as_ref()
+                .filter(|routes| !routes.is_empty())
+                .map(|routes| {
+                    MxArray::concatenate_many(routes.iter().map(|(_, ids)| ids).collect(), Some(0))
+                })
+                .transpose()?;
+            let mut completed: Vec<&MxArray> = Vec::new();
+            completed.push(&logits);
+            completed.push(&x);
+            for lane in lanes.iter() {
+                completed.extend(lane.state.caches.iter().flat_map(LayerCache::arrays));
+                if let Some(ticket) = lane.ticket.as_ref() {
+                    for tape in ticket.gdn_tapes.iter().flatten() {
+                        completed.push(&tape.qkv);
+                        completed.push(&tape.k);
+                        completed.push(&tape.v);
+                        completed.push(&tape.g);
+                        completed.push(&tape.beta);
+                    }
+                    for tape in ticket.ple_tapes.iter().flatten() {
+                        completed.push(&tape.conv_in);
+                    }
+                    for tape in ticket.attn_tapes.iter().flatten() {
+                        completed.push(&tape.ik_rows);
+                    }
+                }
+                if let Some(taps) = lane.taps.as_ref() {
+                    completed.extend(taps.hidden.iter());
+                }
+            }
+            if let Some(ref t) = tape {
+                completed.push(t);
+            }
+            completed.extend(planes.iter());
+            MxArray::eval_arrays_with_context(&completed, "qwen4::decoder::verify_lanes_tree")?;
+            self.paged
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 verify_lanes_tree has no paged cache"))?
+                .eval_pending_pool_writes()
+                .map_err(Error::from_reason)?;
+            if let (Some(routes), Some(tape)) = (routes, tape) {
+                let layers: Vec<_> = routes.iter().map(|(layer, _)| *layer).collect();
+                if !self.weights.commit_device_routes(
+                    &layers,
+                    &tape.to_uint32()?,
+                    total_rows * self.config.num_experts_per_tok,
+                )? {
+                    return Err(Error::from_reason(
+                        "Qwen4 verify_lanes_tree routes lost their expert banks",
+                    ));
+                }
+            }
+        }
+        Ok(logits)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_lanes_tree_layer(
+        &mut self,
+        x: &MxArray,
+        lanes: &mut [VerifyTreeLane<'_>],
+        i: usize,
+        paged_tree_plan: &attention_window::PagedMultiLaneTreeQsaPlan,
+        ple_taps_per_lane: &[Option<MxArray>],
+        attn_normed: Option<&MxArray>,
+        want_mix: bool,
+    ) -> Result<(MxArray, Option<MxArray>, Option<MxArray>)> {
+        let is_solo = lanes.len() == 1;
+        let has_ple = self.config.ple_layer_ids.contains(&(i + 1));
+        let x = if has_ple {
+            let dtype = x.dtype()?;
+            let ple_emb = {
+                let mut specs = [(&[][..], &[][..], &[][..]); LANE_ROWS];
+                let n = lanes.len();
+                for (slot, lane) in specs[..n].iter_mut().zip(lanes.iter()) {
+                    *slot = (
+                        lane.state.history.as_slice(),
+                        lane.tree.tokens.as_slice(),
+                        lane.tree.parent.as_slice(),
+                    );
+                }
+                self.ple_embeddings_tree_lanes(&specs[..n], i, dtype)?
+            };
+            let (pk, pv) = self.ple_projections(&ple_emb, i)?;
+            let mut parts = Vec::with_capacity(lanes.len());
+            let mut offset = 0i64;
+            for (lane_idx, lane) in lanes.iter_mut().enumerate() {
+                let r_l = lane.tree.len() as i64;
+                let lo = offset;
+                let hi = offset + r_l;
+                let (lane_x, lane_pk, lane_pv) = if is_solo {
+                    (x.clone(), pk.clone(), pv.clone())
+                } else {
+                    (
+                        x.slice_axis(1, lo, hi)?,
+                        pk.slice_axis(1, lo, hi)?,
+                        pv.slice_axis(1, lo, hi)?,
+                    )
+                };
+                let pre_ple_conv = lane.state.caches[i].ple_conv.clone();
+                let taps = ple_taps_per_lane[lane_idx].as_ref().ok_or_else(|| {
+                    Error::from_reason("Qwen4 multi-lane tree PLE missing ple_conv_taps_i32")
+                })?;
+                let (out_x, conv_in) = self.ple_mix_tree_cuda(
+                    &lane_x,
+                    &lane_pk,
+                    &lane_pv,
+                    i,
+                    pre_ple_conv.as_ref(),
+                    taps,
+                )?;
+                if let Some(ticket) = lane.ticket.as_mut() {
+                    ticket.ple_tapes[i] = Some(VerifyPleLayerTape {
+                        pre_conv: pre_ple_conv,
+                        conv_in,
+                    });
+                }
+                parts.push(out_x);
+                offset = hi;
+            }
+            if parts.len() == 1 {
+                parts.remove(0)
+            } else {
+                MxArray::concatenate_many(parts.iter().collect(), Some(1))?
+            }
+        } else {
+            x.clone()
+        };
+        let (mixed, gate) = self.hyper_rows(
+            &x,
+            &format!("layers.{i}.attn_hyper_connection"),
+            &format!("blk.{i}.hc_attn"),
+            true,
+            if has_ple { None } else { attn_normed },
+        )?;
+        let tapped_mix = want_mix.then(|| mixed.clone());
+        let branch = if self.config.linear(i) {
+            let p = format!("layers.{i}.linear_attn");
+            let g = format!("blk.{i}");
+            let projections = self.gdn_projections(&mixed, &p, &g)?;
+            let mut outputs = Vec::with_capacity(lanes.len());
+            let mut offset = 0usize;
+            for lane in lanes.iter_mut() {
+                let r_l = lane.tree.len();
+                let lane_proj = if is_solo {
+                    GdnProjections {
+                        qkv: projections.qkv.clone(),
+                        z: projections.z.clone(),
+                        a: projections.a.clone(),
+                        b: projections.b.clone(),
+                    }
+                } else {
+                    projections.slice_rows(offset, offset + r_l)?
+                };
+                let views = lane.views;
+                let (out_l, tape) = self.as_seq_state(lane.seq, &mut lane.state, false, |d| {
+                    let mut cache = std::mem::take(&mut d.caches[i]);
+                    let res = d.cuda_verify_gdn_tree(&lane_proj, i, &mut cache, views);
+                    d.caches[i] = cache;
+                    res
+                })?;
+                if let Some(ticket) = lane.ticket.as_mut() {
+                    ticket.gdn_tapes[i] = Some(tape);
+                }
+                outputs.push(out_l);
+                offset += r_l;
+            }
+            let out = if outputs.len() == 1 {
+                outputs.remove(0)
+            } else {
+                MxArray::concatenate_many(outputs.iter().collect(), Some(1))?
+            };
+            self.linear_rows(
+                &out,
+                &format!("{p}.out_proj.weight"),
+                &format!("{g}.ssm_out.weight"),
+            )?
+        } else {
+            let projections = self.attention_projections(&mixed, i)?;
+            let out = self.cuda_verify_attention_lanes_tree(
+                &mixed,
+                i,
+                &projections,
+                lanes,
+                paged_tree_plan,
+            )?;
+            self.linear_rows(
+                &out,
+                &format!("layers.{i}.self_attn.o_proj.weight"),
+                &format!("blk.{i}.attn_output.weight"),
+            )?
+        };
+        let gate =
+            gate.ok_or_else(|| Error::from_reason("Qwen4 multi-lane tree attention missing gate"))?;
+        let (x, normed) = self.inject_for_mlp(&x, &branch, &gate, i, true)?;
+        let (mixed, gate) = self.hyper_rows(
+            &x,
+            &format!("layers.{i}.mlp_hyper_connection"),
+            &format!("blk.{i}.hc_ffn"),
+            true,
+            normed.as_ref(),
+        )?;
+        let branch = self.moe_rows(&mixed, i)?;
+        let gate =
+            gate.ok_or_else(|| Error::from_reason("Qwen4 multi-lane tree MLP missing gate"))?;
+        let (next, next_normed) = self.inject_for_next_layer_or_output(&x, &branch, &gate, i)?;
+        Ok((next, next_normed, tapped_mix))
     }
 
     fn verify_lanes_inner(

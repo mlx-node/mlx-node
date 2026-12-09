@@ -5,6 +5,7 @@ use super::*;
 impl Decoder {
     pub(in super::super) fn scheduled_start(&mut self, token: u32) -> Result<MxArray> {
         self.check_cancelled()?;
+        self.settle_cuda_pending_gdn()?;
         self.settle_metal_pending_gdn()?;
         if token as usize >= self.config.vocab_size || self.history.len() >= self.context_window {
             return Err(Error::from_reason(
@@ -34,6 +35,7 @@ impl Decoder {
         layer: usize,
     ) -> Result<MxArray> {
         self.check_cancelled()?;
+        self.settle_cuda_pending_gdn()?;
         self.settle_metal_pending_gdn()?;
         self.paged_chunk_start = self.history.len();
         let mut cache = std::mem::take(&mut self.caches[layer]);

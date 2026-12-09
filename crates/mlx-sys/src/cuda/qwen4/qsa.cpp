@@ -1,6 +1,7 @@
 #include "cuda/qwen4/common.h"
 
 #ifdef MLX_NODE_CUDA_ENABLED
+#include "cuda/cuda_workspace_registry.h"
 
 #include <algorithm>
 #include <cmath>
@@ -201,6 +202,25 @@ struct Qwen4QsaWorkspace {
 Qwen4QsaWorkspace& get_qsa_workspace(int dev, int stream_idx) {
   static std::mutex mu;
   static auto* map = new std::unordered_map<uint64_t, Qwen4QsaWorkspace>();
+  static const bool registered = []() {
+    mlx_cuda_register_workspace_cleaner([]() {
+      std::vector<Qwen4QsaWorkspace*> entries;
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        entries.reserve(map->size());
+        for (auto& kv : *map) {
+          entries.push_back(&kv.second);
+        }
+      }
+      for (auto* ws : entries) {
+        std::lock_guard<std::mutex> lk(ws->mu);
+        ++ws->use_gen;
+        ws->reset_locked();
+      }
+    });
+    return true;
+  }();
+  (void)registered;
   uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 32) |
       static_cast<uint32_t>(stream_idx);
   std::lock_guard<std::mutex> lk(mu);
@@ -342,6 +362,20 @@ class Qwen4QsaSparseSdpaCuda final : public UnaryPrimitive {
 
     const array& block_ids = *block_ids_ref;
     const array& num_selected = *num_selected_ref;
+    encoder.add_temporary(block_ids);
+    encoder.add_temporary(num_selected);
+    if (scores_dec_ref) encoder.add_temporary(*scores_dec_ref);
+    if (partial_o_ref) {
+      encoder.add_temporary(*partial_o_ref);
+      encoder.add_temporary(*partial_m_ref);
+      encoder.add_temporary(*partial_l_ref);
+    }
+    if (scores_pre_ref) encoder.add_temporary(*scores_pre_ref);
+    if (tile_blks_ref) {
+      encoder.add_temporary(*tile_blks_ref);
+      encoder.add_temporary(*tile_cmask_ref);
+      encoder.add_temporary(*tile_counts_ref);
+    }
 
     auto mark_ws_outputs = [&]() {
       encoder.set_output_array(block_ids);

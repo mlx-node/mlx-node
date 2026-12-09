@@ -1830,10 +1830,11 @@ mod tests {
         assert_eq!(spans(&plan), vec![(2, 4, 5), (1, 0, 2048)]);
         assert_eq!(running_mut(&mut scheduler, 1).num_computed_tokens, 0);
         assert_eq!(running_mut(&mut scheduler, 1).prefill_unit, Some((0, 2048)));
-        // A short lane without passes leads once the decoder is gone; the
+        // An overdue lane without passes leads once the decoder is gone; the
         // started unit waits and does not join.
         running_mut(&mut scheduler, 2).status = TurnStatus::Draining;
         push_prefill(&mut scheduler, 3, 300, 0);
+        running_mut(&mut scheduler, 3).overtaken = mlx_core::engine::scheduler::MAX_OVERTAKES;
         let plan = scheduler.build_plan_for_test(None);
         assert!(!plan.contended);
         assert_eq!(spans(&plan), vec![(3, 0, 300)]);
@@ -2527,6 +2528,69 @@ mod tests {
                 .iter()
                 .any(|r| r.seq_id == 1 && r.cancel_snapshot),
             "cancelled paused lane must be planned immediately for finalization"
+        );
+    }
+
+    /// A paused pass unit (`started_rows.is_some()`) holds GPU tensors and a
+    /// ticking prefill timer, so a shorter unstarted non-overdue newcomer must
+    /// not overtake it mid-unit; once the unit finishes, the shorter lane leads
+    /// next, and an overdue lane still takes priority over a non-overdue started
+    /// lane.
+    #[test]
+    fn paused_started_prefill_is_not_overtaken_by_shorter_newcomer() {
+        let mut scheduler = measured_scheduler(262_144, 0.0);
+        push_decoder(&mut scheduler, 1);
+        push_pass_prefill(&mut scheduler, 2, 40_000, 0);
+        let mut executor = passes(3, &[40_000], 95_000);
+
+        // Pass 1 starts lane 2's 2048-row unit and pauses mid-layer (`prefill_unit = Some((0, 2048))`).
+        let plan1 = step(&mut scheduler, &mut executor);
+        assert_eq!(spans(&plan1), vec![(1, 4, 5), (2, 0, 2048)]);
+        assert_eq!(running_mut(&mut scheduler, 2).prefill_unit, Some((0, 2048)));
+        assert_eq!(running_mut(&mut scheduler, 2).num_computed_tokens, 0);
+
+        // A shorter non-overdue candidate must not be served ahead of paused lane 2.
+        assert!(!scheduler.serves_candidate(9, 0, 300, None, 0, true));
+
+        // Even once admitted as a running lane, shorter newcomer lane 3 must NOT
+        // overtake paused lane 2 mid-unit.
+        push_pass_prefill(&mut scheduler, 3, 300, 0);
+        let plan2 = step(&mut scheduler, &mut executor);
+        assert_eq!(
+            spans(&plan2),
+            vec![(1, 5, 6), (2, 0, 2048)],
+            "paused started_rows lane must continue before shorter newcomer"
+        );
+        assert_eq!(running_mut(&mut scheduler, 2).prefill_unit, Some((0, 2048)));
+
+        // Pass 3 finishes lane 2's started unit and clears `prefill_unit`.
+        let plan3 = step(&mut scheduler, &mut executor);
+        assert_eq!(spans(&plan3), vec![(1, 6, 7), (2, 0, 2048)]);
+        assert_eq!(running_mut(&mut scheduler, 2).prefill_unit, None);
+        assert_eq!(running_mut(&mut scheduler, 2).num_computed_tokens, 2048);
+
+        // Now that lane 2 is no longer mid-unit, shorter lane 3 leads normally.
+        let plan4 = scheduler.build_plan_for_test(None);
+        assert_eq!(spans(&plan4), vec![(1, 7, 8), (3, 0, 300)]);
+
+        // Starvation safety: an overdue unstarted lane still leads ahead of a
+        // non-overdue started lane.
+        let mut scheduler2 = measured_scheduler(262_144, 0.0);
+        push_decoder(&mut scheduler2, 1);
+        push_pass_prefill(&mut scheduler2, 2, 40_000, 0);
+        let mut exec2 = passes(3, &[40_000], 95_000);
+        step(&mut scheduler2, &mut exec2);
+        assert_eq!(
+            running_mut(&mut scheduler2, 2).prefill_unit,
+            Some((0, 2048))
+        );
+        push_pass_prefill(&mut scheduler2, 3, 50_000, 0);
+        running_mut(&mut scheduler2, 3).overtaken = mlx_core::engine::scheduler::MAX_OVERTAKES;
+        let overdue_plan = scheduler2.build_plan_for_test(None);
+        assert_eq!(
+            spans(&overdue_plan),
+            vec![(1, 5, 6), (3, 0, 2048)],
+            "overdue lane must still take priority over non-overdue started lane"
         );
     }
 }

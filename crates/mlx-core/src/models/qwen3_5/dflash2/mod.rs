@@ -1671,6 +1671,18 @@ impl DFlash2Model {
             return Ok(super::verify_tree::DraftLattice::empty());
         }
         MxArray::eval_arrays(&[candidates, scores])?;
+        self.lattice_from_evaluated_arrays(candidates, scores, max_len)
+    }
+
+    fn lattice_from_evaluated_arrays(
+        &self,
+        candidates: &MxArray,
+        scores: &MxArray,
+        max_len: usize,
+    ) -> Result<super::verify_tree::DraftLattice> {
+        if max_len == 0 {
+            return Ok(super::verify_tree::DraftLattice::empty());
+        }
         let cand_i32 = candidates.to_int32()?;
         let scores_f32 = scores.to_float32()?;
         let top_k = self.selector.top_k;
@@ -2342,5 +2354,247 @@ impl DFlash2Model {
             return run_per_lane(target, lanes, rngs);
         }
         out
+    }
+
+    /// Batched multi-lane tree lattice arrays over a [`DFlash2TargetView`]:
+    /// runs ONE `[N, block_len + 1]` embed, ONE batched 5-layer draft pass
+    /// (compiled when eligible, with exact per-lane KV windows & RoPE offsets),
+    /// ONE `[N, block_len, valid_vocab]` `lm_head` matmul, and ONE batched
+    /// `topk16` + `hidden_projection` + edge scoring pass, returning lazy
+    /// per-lane `(candidates [1, L, K] Int32, scores [L, K, K] Float32)` pairs
+    /// matching [`Self::propose_tree_lattice_arrays_embedded`].
+    ///
+    /// Keeps `N == 1` on [`Self::propose_tree_lattice_arrays_embedded`]
+    /// (preserving the compiled solo lattice graph), and falls back per-lane
+    /// cleanly if the shared batched forward or selector stage errors.
+    #[cfg(not(feature = "test-hooks"))]
+    #[allow(dead_code)]
+    pub(crate) fn propose_tree_lattice_arrays_batched(
+        &self,
+        target: &mut dyn DFlash2TargetView,
+        contexts: &mut [&mut DFlash2ContextCache],
+        anchors: &[u32],
+        block_len: usize,
+    ) -> Vec<Result<(MxArray, MxArray)>> {
+        self.propose_tree_lattice_arrays_batched_inner(target, contexts, anchors, block_len)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn propose_tree_lattice_arrays_batched(
+        &self,
+        target: &mut dyn DFlash2TargetView,
+        contexts: &mut [&mut DFlash2ContextCache],
+        anchors: &[u32],
+        block_len: usize,
+    ) -> Vec<Result<(MxArray, MxArray)>> {
+        self.propose_tree_lattice_arrays_batched_inner(target, contexts, anchors, block_len)
+    }
+
+    fn propose_tree_lattice_arrays_batched_inner(
+        &self,
+        target: &mut dyn DFlash2TargetView,
+        contexts: &mut [&mut DFlash2ContextCache],
+        anchors: &[u32],
+        block_len: usize,
+    ) -> Vec<Result<(MxArray, MxArray)>> {
+        if contexts.len() != anchors.len() {
+            let reason = format!(
+                "DFlash2 propose_tree_lattice_arrays_batched contexts ({}) != anchors ({})",
+                contexts.len(),
+                anchors.len()
+            );
+            return (0..contexts.len())
+                .map(|_| Err(Error::from_reason(reason.clone())))
+                .collect();
+        }
+        if block_len == 0 {
+            return (0..contexts.len())
+                .map(|_| {
+                    Err(Error::from_reason(
+                        "DFlash2 propose_tree_lattice_arrays_batched requires block_len > 0",
+                    ))
+                })
+                .collect();
+        }
+        if contexts.is_empty() {
+            return Vec::new();
+        }
+        let run_per_lane = |target: &mut dyn DFlash2TargetView,
+                            contexts: &mut [&mut DFlash2ContextCache],
+                            anchors: &[u32]| {
+            contexts
+                .iter_mut()
+                .zip(anchors.iter().copied())
+                .map(|(ctx, anchor)| {
+                    self.propose_tree_lattice_arrays_embedded(target, ctx, anchor, block_len)
+                })
+                .collect::<Vec<_>>()
+        };
+        if contexts.len() == 1 {
+            return run_per_lane(target, contexts, anchors);
+        }
+
+        for (ctx, &anchor) in contexts.iter_mut().zip(anchors.iter()) {
+            ctx.observe_token(anchor);
+            ctx.save_pre_propose_handles();
+        }
+
+        let shared = (|| -> Result<Vec<(MxArray, MxArray)>> {
+            let draft_head_source = EmbeddedLmHead::from_target(target).or_else(|| {
+                target
+                    .traced()
+                    .and_then(|(_, head)| head.map(EmbeddedLmHead::Proj))
+            });
+            let any_wide_vocab = (crate::accelerator::cuda_ops_available()
+                || self.has_spanned_metal_head())
+                && contexts
+                    .iter()
+                    .zip(anchors.iter())
+                    .any(|(ctx, &anchor)| self.context_wide_vocab(ctx, anchor));
+            let draft_head = self.resolve_draft_head(draft_head_source, any_wide_vocab)?;
+
+            let embedded = self.embed_query_blocks(target, anchors, block_len)?;
+            let compile_batched = block_len == self.config.block_size
+                && unsafe { sys::mlx_default_device() } == 1
+                && self.execution_policy.compile_draft()
+                && (self.compiled.prepared.load(Ordering::Relaxed)
+                    || self.body_weights_materialized());
+            let compiled_hidden = if compile_batched {
+                match self.forward_embedded_compiled_batched(&embedded, contexts) {
+                    Ok(h) => h,
+                    Err(error) => {
+                        self.compiled.disabled.store(true, Ordering::Relaxed);
+                        return Err(error);
+                    }
+                }
+            } else {
+                None
+            };
+            let hidden = match compiled_hidden {
+                Some(h) => h,
+                None => self.forward_embedded_batched(&embedded, contexts)?,
+            };
+
+            let rows = block_len as i64 + 1;
+            let draft_hidden = hidden.slice_axis(1, 1, rows)?;
+            let (draft_logits, spanned_layout) = if let Some(head) = draft_head.as_ref() {
+                (
+                    head.forward_proposal_logits(&hidden, &draft_hidden, 1, rows)?,
+                    head.spanned_layout(),
+                )
+            } else if target.project_proposals_only() || crate::accelerator::cuda_ops_available() {
+                (target.logits(&draft_hidden)?, None)
+            } else {
+                let logits = target.logits(&hidden)?;
+                (logits.slice_axis(1, 1, rows)?, None)
+            };
+            self.selector.select_lattice_arrays_batched(
+                &draft_hidden,
+                &draft_logits,
+                anchors,
+                spanned_layout,
+            )
+        })();
+
+        match shared {
+            Ok(pairs) => pairs.into_iter().map(Ok).collect(),
+            Err(_) => {
+                for ctx in contexts.iter_mut() {
+                    ctx.restore_pre_propose_handles();
+                }
+                run_per_lane(target, contexts, anchors)
+            }
+        }
+    }
+
+    /// Batched multi-lane tree lattice proposal returning materialized host
+    /// [`super::verify_tree::DraftLattice`]s across all `N` lanes in ONE
+    /// single `MxArray::eval_arrays` sync (ready for
+    /// `build_verify_tree_cost_aware` / `build_sampled_verify_tree_with_budget`).
+    #[cfg(not(feature = "test-hooks"))]
+    #[allow(dead_code)]
+    pub(crate) fn propose_tree_lattice_batched(
+        &self,
+        target: &mut dyn DFlash2TargetView,
+        contexts: &mut [&mut DFlash2ContextCache],
+        anchors: &[u32],
+        block_len: usize,
+    ) -> Vec<Result<super::verify_tree::DraftLattice>> {
+        self.propose_tree_lattice_batched_inner(target, contexts, anchors, block_len)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn propose_tree_lattice_batched(
+        &self,
+        target: &mut dyn DFlash2TargetView,
+        contexts: &mut [&mut DFlash2ContextCache],
+        anchors: &[u32],
+        block_len: usize,
+    ) -> Vec<Result<super::verify_tree::DraftLattice>> {
+        self.propose_tree_lattice_batched_inner(target, contexts, anchors, block_len)
+    }
+
+    fn propose_tree_lattice_batched_inner(
+        &self,
+        target: &mut dyn DFlash2TargetView,
+        contexts: &mut [&mut DFlash2ContextCache],
+        anchors: &[u32],
+        block_len: usize,
+    ) -> Vec<Result<super::verify_tree::DraftLattice>> {
+        if contexts.len() != anchors.len() {
+            let reason = format!(
+                "DFlash2 propose_tree_lattice_batched contexts ({}) != anchors ({})",
+                contexts.len(),
+                anchors.len()
+            );
+            return (0..contexts.len())
+                .map(|_| Err(Error::from_reason(reason.clone())))
+                .collect();
+        }
+        if contexts.is_empty() {
+            return Vec::new();
+        }
+        if block_len == 0 {
+            return (0..contexts.len())
+                .map(|_| Ok(super::verify_tree::DraftLattice::empty()))
+                .collect();
+        }
+        let pairs =
+            self.propose_tree_lattice_arrays_batched_inner(target, contexts, anchors, block_len);
+        let eval_refs: Vec<&MxArray> = pairs
+            .iter()
+            .filter_map(|r| r.as_ref().ok())
+            .flat_map(|(cands, scores)| [cands, scores])
+            .collect();
+        if !eval_refs.is_empty()
+            && let Err(err) = MxArray::eval_arrays(&eval_refs)
+        {
+            drop(eval_refs);
+            drop(pairs);
+            if contexts.len() > 1 {
+                for ctx in contexts.iter_mut() {
+                    ctx.restore_pre_propose_handles();
+                }
+                return contexts
+                    .iter_mut()
+                    .zip(anchors.iter().copied())
+                    .map(|(ctx, anchor)| {
+                        let (cands, scores) = self
+                            .propose_tree_lattice_arrays_embedded(target, ctx, anchor, block_len)?;
+                        self.lattice_from_arrays(&cands, &scores, block_len)
+                    })
+                    .collect();
+            }
+            return vec![Err(err)];
+        }
+        pairs
+            .into_iter()
+            .map(|res| {
+                let (cands, scores) = res?;
+                self.lattice_from_evaluated_arrays(&cands, &scores, block_len)
+            })
+            .collect()
     }
 }

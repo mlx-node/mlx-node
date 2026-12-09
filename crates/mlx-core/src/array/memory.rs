@@ -132,6 +132,7 @@ pub fn synchronize_and_clear_cache() {
     let watch = super::data::host_waits::begin_always("synchronize_and_clear_cache");
     unsafe {
         sys::mlx_synchronize();
+        sys::mlx_cuda_release_static_workspaces();
         sys::mlx_clear_cache();
     }
     #[cfg(any(test, feature = "test-hooks"))]
@@ -198,7 +199,10 @@ fn synchronize_and_clear_cache_checked_inner(context: &str) -> napi::Result<()> 
                 .unwrap_or_else(|| "unknown native MLX exception".to_owned()),
         )
     };
-    unsafe { sys::mlx_clear_cache() };
+    unsafe {
+        sys::mlx_cuda_release_static_workspaces();
+        sys::mlx_clear_cache();
+    }
     match detail {
         None => Ok(()),
         Some(detail) => Err(Error::from_reason(format!(
@@ -682,6 +686,7 @@ pub fn compile_clear_cache() -> bool {
 pub fn heavy_cleanup() {
     unsafe {
         sys::mlx_synchronize();
+        sys::mlx_cuda_release_static_workspaces();
         sys::mlx_clear_cache();
         let _ = sys::mlx_compile_clear_cache(); // ignore result, errors logged to stderr
         let _ = sys::mlx_reset_peak_memory(); // best-effort; -1 on degraded-Metal

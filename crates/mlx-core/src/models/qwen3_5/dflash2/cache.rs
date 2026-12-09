@@ -365,6 +365,17 @@ impl DraftKvWindow {
                 let (context_keys, context_values) = self
                     .view()
                     .ok_or_else(|| Error::from_reason("DFlash2 draft window lost its rows"))?;
+                if context_keys.shape_at(0)? != keys.shape_at(0)?
+                    || context_keys.shape_at(1)? != keys.shape_at(1)?
+                    || context_keys.shape_at(3)? != keys.shape_at(3)?
+                    || context_values.shape_at(0)? != values.shape_at(0)?
+                    || context_values.shape_at(1)? != values.shape_at(1)?
+                    || context_values.shape_at(3)? != values.shape_at(3)?
+                {
+                    return Err(Error::from_reason(
+                        "DFlash2 draft window buffer shape mismatch in with_block",
+                    ));
+                }
                 return Ok((
                     MxArray::concatenate(&context_keys, keys, 2)?,
                     MxArray::concatenate(&context_values, values, 2)?,

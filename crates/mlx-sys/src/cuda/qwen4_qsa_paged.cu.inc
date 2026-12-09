@@ -948,22 +948,51 @@ __device__ __forceinline__ void pqsa_radix_topk_row(
   for (int i = 0; i < 8; ++i) hist[tid + i * 256] = 0u;
   __syncthreads();
 
+  // ReLU indexer scores produce huge numbers of exact 0.0f entries (which all
+  // map to u == 0x80000000u, bkt1 == 1024). Accumulate exact +-0.0f in a
+  // thread-local counter to eliminate shared-memory atomic contention on
+  // hist[1024], and retain the exact zero count so spills into 0.0f emit in a
+  // single pass (staying bit-exact even if tiny positive subnormals share
+  // bkt1 == 1024).
+  constexpr unsigned int ZERO_ORD = 0x80000000u;
+  constexpr int ZERO_BKT = 1024;
+  unsigned int local_zero = 0u;
   for (int b0 = 0; b0 < complete; b0 += 1024) {
     const int b = b0 + tid * 4;
     if (b + 3 < complete) {
       const float4 fv = *reinterpret_cast<const float4*>(srow + b);
-      atomicAdd(&hist[pqsa_score_to_u32(fv.x) >> 21], 1u);
-      atomicAdd(&hist[pqsa_score_to_u32(fv.y) >> 21], 1u);
-      atomicAdd(&hist[pqsa_score_to_u32(fv.z) >> 21], 1u);
-      atomicAdd(&hist[pqsa_score_to_u32(fv.w) >> 21], 1u);
+      if (fv.x == 0.0f) local_zero++; else atomicAdd(&hist[pqsa_score_to_u32(fv.x) >> 21], 1u);
+      if (fv.y == 0.0f) local_zero++; else atomicAdd(&hist[pqsa_score_to_u32(fv.y) >> 21], 1u);
+      if (fv.z == 0.0f) local_zero++; else atomicAdd(&hist[pqsa_score_to_u32(fv.z) >> 21], 1u);
+      if (fv.w == 0.0f) local_zero++; else atomicAdd(&hist[pqsa_score_to_u32(fv.w) >> 21], 1u);
     } else if (b < complete) {
       const float4 fv = *reinterpret_cast<const float4*>(srow + b);
-      atomicAdd(&hist[pqsa_score_to_u32(fv.x) >> 21], 1u);
-      if (b + 1 < complete) atomicAdd(&hist[pqsa_score_to_u32(fv.y) >> 21], 1u);
-      if (b + 2 < complete) atomicAdd(&hist[pqsa_score_to_u32(fv.z) >> 21], 1u);
+      if (fv.x == 0.0f) local_zero++; else atomicAdd(&hist[pqsa_score_to_u32(fv.x) >> 21], 1u);
+      if (b + 1 < complete) {
+        if (fv.y == 0.0f) local_zero++; else atomicAdd(&hist[pqsa_score_to_u32(fv.y) >> 21], 1u);
+      }
+      if (b + 2 < complete) {
+        if (fv.z == 0.0f) local_zero++; else atomicAdd(&hist[pqsa_score_to_u32(fv.z) >> 21], 1u);
+      }
     }
   }
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+#pragma unroll
+  for (int d = 16; d > 0; d >>= 1) {
+    local_zero += __shfl_down_sync(0xffffffffu, local_zero, d);
+  }
+  if (lane == 0) s_warp[warp] = local_zero;
   __syncthreads();
+  if (tid == 0) {
+    unsigned int total_zero = 0u;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) total_zero += s_warp[w];
+    s_res[2] = static_cast<int>(total_zero);
+    if (total_zero > 0u) hist[ZERO_BKT] += total_zero;
+  }
+  __syncthreads();
+  const int n_zero = s_res[2];
 
   int bkt1 = 0, gt1 = 0;
   pqsa_hist_find_thr<2048>(hist, topk, s_warp, s_res, tid, bkt1, gt1);
@@ -971,6 +1000,53 @@ __device__ __forceinline__ void pqsa_radix_topk_row(
   __syncthreads();
   const int need1 = topk - gt1;
   const unsigned int b1_u = static_cast<unsigned int>(bkt1);
+
+  const int n_sub1024 = (bkt1 == ZERO_BKT) ? (n_tie1 - n_zero) : 0;
+  if (bkt1 == ZERO_BKT && need1 > n_sub1024) {
+    // Threshold is exact 0.0f (u_thr == ZERO_ORD): emit all (gt1 + n_sub1024)
+    // strictly positive scores plus the earliest (need1 - n_sub1024) exact
+    // zero-scored blocks in one pass, avoiding the 4-pass degenerate fallback.
+    const int gt_total = gt1 + n_sub1024;
+    const int need_eq = need1 - n_sub1024;
+    int cur_gt = 0;
+    int cur_eq = 0;
+    for (int b0 = 0; b0 < complete; b0 += 1024) {
+      const int b = b0 + tid * 4;
+      unsigned int u0 = 0u, u1 = 0u, u2 = 0u, u3 = 0u;
+      const bool v0 = (b + 0 < complete), v1 = (b + 1 < complete);
+      const bool v2 = (b + 2 < complete), v3 = (b + 3 < complete);
+      if (v0) {
+        const float4 fv = *reinterpret_cast<const float4*>(srow + b);
+        u0 = pqsa_score_to_u32(fv.x);
+        u1 = pqsa_score_to_u32(fv.y);
+        u2 = pqsa_score_to_u32(fv.z);
+        u3 = pqsa_score_to_u32(fv.w);
+      }
+      const bool g0 = v0 && (u0 > ZERO_ORD), g1 = v1 && (u1 > ZERO_ORD);
+      const bool g2 = v2 && (u2 > ZERO_ORD), g3 = v3 && (u3 > ZERO_ORD);
+      const bool e0 = v0 && (u0 == ZERO_ORD), e1 = v1 && (u1 == ZERO_ORD);
+      const bool e2 = v2 && (u2 == ZERO_ORD), e3 = v3 && (u3 == ZERO_ORD);
+      const unsigned int cG = (unsigned int)g0 + g1 + g2 + g3;
+      const unsigned int cE = (unsigned int)e0 + e1 + e2 + e3;
+      unsigned int tot_p = 0u;
+      const unsigned int off_p = pqsa_block_excl_scan_256(
+          (cE << 16) | cG, s_warp, tid, tot_p);
+      int gb = cur_gt + static_cast<int>(off_p & 0xffffu);
+      int eb = cur_eq + static_cast<int>(off_p >> 16);
+      if (g0) { out_ids[gb + (eb < need_eq ? eb : need_eq)] = b + 0; gb++; }
+      else if (e0) { if (eb < need_eq) out_ids[gb + eb] = b + 0; eb++; }
+      if (g1) { out_ids[gb + (eb < need_eq ? eb : need_eq)] = b + 1; gb++; }
+      else if (e1) { if (eb < need_eq) out_ids[gb + eb] = b + 1; eb++; }
+      if (g2) { out_ids[gb + (eb < need_eq ? eb : need_eq)] = b + 2; gb++; }
+      else if (e2) { if (eb < need_eq) out_ids[gb + eb] = b + 2; eb++; }
+      if (g3) { out_ids[gb + (eb < need_eq ? eb : need_eq)] = b + 3; gb++; }
+      else if (e3) { if (eb < need_eq) out_ids[gb + eb] = b + 3; eb++; }
+      cur_gt += static_cast<int>(tot_p & 0xffffu);
+      cur_eq += static_cast<int>(tot_p >> 16);
+      if (cur_gt == gt_total && cur_eq >= need_eq) break;
+    }
+    return;
+  }
 
   if (n_tie1 <= 1024) {
     int cur_A = 0;
@@ -2303,20 +2379,24 @@ __device__ __forceinline__ int pqsa_batch_row_complete(
     const int* __restrict__ query_ends,
     const int* __restrict__ lane_num_blocks,
     const int* __restrict__ row_extra_cnt,
+    const int* __restrict__ lane_tree_base_pos,
     int q,
     int num_lanes,
     int max_pages,
-    int mask_mode,
-    int tree_base_pos) {
+    int mask_mode) {
   const int lane = row_to_lane[q];
   const int lane_nb = (lane >= 0 && lane < num_lanes)
       ? min(max(0, lane_num_blocks[lane]), max_pages * 8)
       : 0;
+  const int tbase =
+      (mask_mode == 1 && lane_tree_base_pos != nullptr && lane >= 0 && lane < num_lanes)
+          ? max(0, lane_tree_base_pos[lane])
+          : 0;
   if (mask_mode == 1 && row_extra_cnt != nullptr) {
     const int rc = min(4, max(0, row_extra_cnt[q]));
-    return lane_nb + rc;
+    return (rc > 0) ? (lane_nb + rc) : min(tbase >> 2, lane_nb);
   }
-  const int eff_end = (mask_mode == 1) ? tree_base_pos : query_ends[q];
+  const int eff_end = (mask_mode == 1) ? tbase : query_ends[q];
   return min(max(0, eff_end) >> 2, lane_nb);
 }
 
@@ -2331,6 +2411,7 @@ __global__ __launch_bounds__(256, 4) void qwen4_qsa_paged_batch_topk_cuda(
     const int* __restrict__ query_ends,
     const int* __restrict__ lane_num_blocks,
     const int* __restrict__ row_extra_cnt,
+    const int* __restrict__ lane_tree_base_pos,
     int* __restrict__ block_ids,
     int* __restrict__ num_selected,
     int* __restrict__ row_is_dense,
@@ -2338,13 +2419,12 @@ __global__ __launch_bounds__(256, 4) void qwen4_qsa_paged_batch_topk_cuda(
     int max_pages,
     int score_stride,
     int topk,
-    int mask_mode,
-    int tree_base_pos) {
+    int mask_mode) {
   const int q = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const int complete = pqsa_batch_row_complete(
       row_to_lane, query_ends, lane_num_blocks, row_extra_cnt,
-      q, num_lanes, max_pages, mask_mode, tree_base_pos);
+      lane_tree_base_pos, q, num_lanes, max_pages, mask_mode);
   if (complete <= topk) {
     if (tid == 0) {
       row_is_dense[q] = 1;
@@ -2374,6 +2454,7 @@ __global__ __launch_bounds__(256, 4) void qwen4_qsa_paged_batch_topk_split_stage
     const int* __restrict__ query_ends,
     const int* __restrict__ lane_num_blocks,
     const int* __restrict__ row_extra_cnt,
+    const int* __restrict__ lane_tree_base_pos,
     float* __restrict__ cand_scores,
     int* __restrict__ cand_ids,
     int num_lanes,
@@ -2382,15 +2463,14 @@ __global__ __launch_bounds__(256, 4) void qwen4_qsa_paged_batch_topk_split_stage
     int cand_row_stride,
     int topk,
     int num_splits,
-    int mask_mode,
-    int tree_base_pos) {
+    int mask_mode) {
   const int split = static_cast<int>(blockIdx.x);
   const int q = static_cast<int>(blockIdx.y);
   const int tid = static_cast<int>(threadIdx.x);
 
   const int complete = pqsa_batch_row_complete(
       row_to_lane, query_ends, lane_num_blocks, row_extra_cnt,
-      q, num_lanes, max_pages, mask_mode, tree_base_pos);
+      lane_tree_base_pos, q, num_lanes, max_pages, mask_mode);
   const int min_split_complete = max(2048, num_splits * topk);
   if (complete <= min_split_complete) return;
 
@@ -2439,6 +2519,7 @@ __global__ __launch_bounds__(256, 4) void qwen4_qsa_paged_batch_topk_split_stage
     const int* __restrict__ query_ends,
     const int* __restrict__ lane_num_blocks,
     const int* __restrict__ row_extra_cnt,
+    const int* __restrict__ lane_tree_base_pos,
     int* __restrict__ block_ids,
     int* __restrict__ num_selected,
     int* __restrict__ row_is_dense,
@@ -2448,14 +2529,13 @@ __global__ __launch_bounds__(256, 4) void qwen4_qsa_paged_batch_topk_split_stage
     int cand_row_stride,
     int topk,
     int num_splits,
-    int mask_mode,
-    int tree_base_pos) {
+    int mask_mode) {
   const int q = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
 
   const int complete = pqsa_batch_row_complete(
       row_to_lane, query_ends, lane_num_blocks, row_extra_cnt,
-      q, num_lanes, max_pages, mask_mode, tree_base_pos);
+      lane_tree_base_pos, q, num_lanes, max_pages, mask_mode);
   if (complete <= topk) {
     if (tid == 0) {
       row_is_dense[q] = 1;
@@ -2592,6 +2672,8 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_batch_sdpa_cuda(
     const int* __restrict__ num_selected,
     const int* __restrict__ row_is_dense,
     const unsigned int* __restrict__ tree_mask,
+    const int* __restrict__ lane_tree_base_pos,
+    const int* __restrict__ lane_tree_len,
     const int* __restrict__ extra_kv_slots,
     const int* __restrict__ row_extra_ids,
     const int* __restrict__ row_extra_cnt,
@@ -2607,7 +2689,6 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_batch_sdpa_cuda(
     int num_pool_blocks,
     int num_extra,
     int topk,
-    int tree_base_pos,
     float scale_log2,
     int num_splits) {
   constexpr int D = 256;
@@ -2630,10 +2711,22 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_batch_sdpa_cuda(
   const int q_end = lane_valid ? min(max(0, query_ends[q]), max_kv) : 0;
   const int is_dense = ALL_DENSE ? 1 : row_is_dense[q];
   const unsigned int tmask = (MASK_MODE == 1) ? tree_mask[q] : 0u;
+  const int lane_tbase =
+      (MASK_MODE == 1 && lane_valid && lane_tree_base_pos != nullptr)
+          ? max(0, lane_tree_base_pos[req_lane])
+          : 0;
+  const int lane_tlen =
+      (MASK_MODE == 1 && lane_valid && lane_tree_len != nullptr)
+          ? min(32, max(0, lane_tree_len[req_lane]))
+          : 0;
   const bool has_extra =
       (MASK_MODE == 1) && (!ALL_DENSE) && (extra_kv_slots != nullptr);
   const int extra_cnt = has_extra ? min(4, max(0, row_extra_cnt[q])) : 0;
   const unsigned int eff_tail_mask = has_extra ? tail_mask[q] : tmask;
+  const unsigned int valid_tmask =
+      (lane_tlen >= 32)
+          ? eff_tail_mask
+          : ((lane_tlen > 0) ? (eff_tail_mask & ((1u << lane_tlen) - 1u)) : 0u);
   const int lane_nb =
       lane_valid ? min(max(0, lane_num_blocks[req_lane]), max_pages * 8) : 0;
 
@@ -2652,9 +2745,9 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_batch_sdpa_cuda(
       num_blk_tiles = (prefix_len + 31) >> 5;
       total_tiles = num_blk_tiles;
     } else {
-      prefix_len = min(max(0, tree_base_pos), max_kv);
+      prefix_len = min(lane_tbase, max_kv);
       num_blk_tiles = (prefix_len + 31) >> 5;
-      total_tiles = num_blk_tiles + 1;
+      total_tiles = num_blk_tiles + (lane_tlen > 0 ? 1 : 0);
     }
   } else {
     num_sel = num_selected[q];
@@ -2666,7 +2759,7 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_batch_sdpa_cuda(
       num_comm_tail_tiles = (comm_tail_len + 31) >> 5;
       total_tiles = num_blk_tiles + num_comm_tail_tiles;
     } else {
-      prefix_len = min(max(0, tree_base_pos), max_kv);
+      prefix_len = min(lane_tbase, max_kv);
       if (has_extra && extra_cnt > 0) {
         tail_start = prefix_len;
         comm_tail_len = 0;
@@ -2676,8 +2769,8 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_batch_sdpa_cuda(
         comm_tail_len = max(0, prefix_len - tail_start);
       }
       const bool has_tail =
-          !(has_extra && comm_tail_len == 0 && eff_tail_mask == 0u);
-      fused_tree_tail = has_tail && (comm_tail_len + T_tot <= 32);
+          !(has_extra && comm_tail_len == 0 && valid_tmask == 0u);
+      fused_tree_tail = has_tail && (comm_tail_len + lane_tlen <= 32);
       num_comm_tail_tiles =
           (!has_tail || fused_tree_tail) ? 0 : ((comm_tail_len + 31) >> 5);
       total_tiles = num_blk_tiles + num_comm_tail_tiles + (has_tail ? 1 : 0);
@@ -2736,8 +2829,8 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_batch_sdpa_cuda(
           const int cand = tile_idx * 32 + tid;
           if (cand < prefix_len) kp = cand;
         } else if constexpr (MASK_MODE == 1) {
-          if (tid < T_tot && ((tmask >> tid) & 1u)) {
-            const int cand = tree_base_pos + tid;
+          if (tid < lane_tlen && ((tmask >> tid) & 1u)) {
+            const int cand = lane_tbase + tid;
             if (cand >= 0 && cand < q_end) kp = cand;
           }
         }
@@ -2783,14 +2876,14 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_batch_sdpa_cuda(
               kp = tail_start + tid;
             } else {
               const int j = tid - comm_tail_len;
-              if (j < T_tot && ((eff_tail_mask >> j) & 1u)) {
-                const int cand = tree_base_pos + j;
+              if (j < lane_tlen && ((valid_tmask >> j) & 1u)) {
+                const int cand = lane_tbase + j;
                 if (cand >= 0 && cand < q_end) kp = cand;
               }
             }
           } else {
-            if (tid < T_tot && ((eff_tail_mask >> tid) & 1u)) {
-              const int cand = tree_base_pos + tid;
+            if (tid < lane_tlen && ((valid_tmask >> tid) & 1u)) {
+              const int cand = lane_tbase + tid;
               if (cand >= 0 && cand < q_end) kp = cand;
             }
           }

@@ -1381,3 +1381,145 @@ fn a_draft_without_the_cold_history_names_the_draft() {
     assert_eq!(inner.prefix_states.counters.refused_draft, 1);
     only(&inner, "refusedDraft", 1.0);
 }
+
+/// `States::prune()` skips full re-scans when `store_gen` advances without
+/// `prefix_cache_removal_epoch` advancing (checking only newly inserted RAM
+/// entries), exits in O(1) when neither changed, and still performs a full
+/// prune when `removal_epoch` advances after KV block eviction.
+#[test]
+fn prune_skips_historical_rescan_until_removal_epoch_advances() {
+    let _host = memory::scoped_fixture_host();
+    let mut inner = reuse_inner();
+    let config = inner.decoder.config.clone();
+    // 16 blocks total: enough to keep seq 1 + seq 2 resident simultaneously
+    // without eviction, then evict seq 1 once seq 3 + seq 4 consume the pool.
+    inner.decoder.paged =
+        Some(mlx_core::models::qwen4_exp::paged::create_with_blocks(&config, 16, 16).unwrap());
+
+    let a = prompt(100, 1);
+    turn(&mut inner, 1, &a);
+    finish(&mut inner);
+    assert_eq!(depths(&inner), [(64, true), (96, false)]);
+
+    // First prune verifies all 2 initial entries (or only those inserted since
+    // turn's internal prune). Reset counter after priming `last_pruned`.
+    inner
+        .prefix_states
+        .prune(inner.decoder.paged.as_ref().unwrap(), GRID);
+    let checked_after_first = inner.prefix_states.prune_checked_entries;
+
+    // Repeated prune with no store or allocator changes exits in O(1).
+    inner
+        .prefix_states
+        .prune(inner.decoder.paged.as_ref().unwrap(), GRID);
+    assert_eq!(
+        inner.prefix_states.prune_checked_entries, checked_after_first,
+        "unchanged store and removal_epoch must exit in O(1)"
+    );
+
+    // Release seq 1's active request handle (blocks stay cached in prefix cache
+    // because pool has 16 blocks), then run seq 2 which inserts 2 new RAM states
+    // WITHOUT evicting seq 1's blocks (removal_epoch unchanged!).
+    inner.release_scheduled_recurrent_for(1);
+    inner
+        .decoder
+        .paged
+        .as_mut()
+        .unwrap()
+        .release_request_for(1)
+        .unwrap();
+
+    let epoch_before = inner
+        .decoder
+        .paged
+        .as_ref()
+        .unwrap()
+        .prefix_cache_removal_epoch();
+
+    let b = prompt(100, 2);
+    turn(&mut inner, 2, &b);
+    finish(&mut inner);
+    let total_entries = inner.prefix_states.store.bytes().entries;
+    assert_eq!(
+        total_entries, 4,
+        "both conversations' states should be resident"
+    );
+
+    let epoch_after = inner
+        .decoder
+        .paged
+        .as_ref()
+        .unwrap()
+        .prefix_cache_removal_epoch();
+    assert_eq!(
+        epoch_after, epoch_before,
+        "inserting seq 2 into a 16-block pool must not advance removal_epoch"
+    );
+
+    // Directly check incremental prune behavior when new RAM states were added
+    // without removal_epoch advancing: seq 2 publishes 3 states across the turn
+    // (row 32 rolling checkpoint later retired, row 64 rolling checkpoint, row
+    // 96 replay), so incremental pruning checks each new RAM state once (3) and
+    // never re-scans seq 1's 2 historical entries (which would total 14 checks).
+    inner
+        .prefix_states
+        .prune(inner.decoder.paged.as_ref().unwrap(), GRID);
+    let newly_checked = inner.prefix_states.prune_checked_entries - checked_after_first;
+    assert_eq!(
+        newly_checked, 3,
+        "expected incremental check of only seq 2's 3 published states when removal_epoch is unchanged, got {newly_checked} (total entries={total_entries})"
+    );
+    let before_noop_prune = inner.prefix_states.prune_checked_entries;
+    inner
+        .prefix_states
+        .prune(inner.decoder.paged.as_ref().unwrap(), GRID);
+    assert_eq!(
+        inner.prefix_states.prune_checked_entries - before_noop_prune,
+        0,
+        "subsequent prune after incremental check must be O(1)"
+    );
+
+    // Now force KV eviction so `removal_epoch` advances and seq 1's blocks leave the pool.
+    inner.release_scheduled_recurrent_for(2);
+    inner
+        .decoder
+        .paged
+        .as_mut()
+        .unwrap()
+        .release_request_for(2)
+        .unwrap();
+    for (seq, seed) in [(3, 5), (4, 6), (5, 7), (6, 8)] {
+        turn(&mut inner, seq, &prompt(120, seed));
+        finish(&mut inner);
+        inner.release_scheduled_recurrent_for(seq);
+        inner
+            .decoder
+            .paged
+            .as_mut()
+            .unwrap()
+            .release_request_for(seq)
+            .unwrap();
+    }
+    let epoch_evicted = inner
+        .decoder
+        .paged
+        .as_ref()
+        .unwrap()
+        .prefix_cache_removal_epoch();
+    assert_ne!(
+        epoch_evicted, epoch_before,
+        "pool pressure must advance prefix_cache_removal_epoch"
+    );
+    inner
+        .prefix_states
+        .prune(inner.decoder.paged.as_ref().unwrap(), GRID);
+    assert!(
+        inner
+            .prefix_states
+            .store
+            .entries()
+            .all(|entry| !a.starts_with(entry.tokens())),
+        "evicted conversation's states must still be pruned when removal_epoch advances"
+    );
+    assert!(inner.prefix_states.counters.dropped_kv > 0);
+}

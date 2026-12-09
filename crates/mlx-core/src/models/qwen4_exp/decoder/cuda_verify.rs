@@ -497,11 +497,35 @@ impl Decoder {
     ///   `index_keys` & `index_tail` along the accepted branch.
     pub fn commit_tree_deferred(
         &mut self,
-        mut ticket: TreeVerifyTicket,
+        ticket: TreeVerifyTicket,
         accepted_nodes: &[usize],
         is_contiguous_prefix: bool,
         is_chain: bool,
     ) -> Result<()> {
+        self.commit_tree_deferred_inner(
+            ticket,
+            accepted_nodes,
+            is_contiguous_prefix,
+            is_chain,
+            false,
+        )
+        .map(|_| ())
+    }
+
+    /// Internal [`Self::commit_tree_deferred`] supporting deferred WAR pool
+    /// sync for multi-lane commits: when `defer_war_eval` is `true`, returns
+    /// `Ok(true)` if a non-contiguous rollback crossed a KV block boundary so
+    /// the caller can perform ONE batched `eval` after all lanes commit instead
+    /// of blocking per lane (while shared/cached COW rewinds still drain
+    /// synchronously inside `rollback_last_tokens`).
+    pub(in super::super) fn commit_tree_deferred_inner(
+        &mut self,
+        mut ticket: TreeVerifyTicket,
+        accepted_nodes: &[usize],
+        is_contiguous_prefix: bool,
+        is_chain: bool,
+        defer_war_eval: bool,
+    ) -> Result<bool> {
         let keep = accepted_nodes.len();
         let total = ticket.tree_tokens.len();
         if keep == 0
@@ -540,7 +564,7 @@ impl Decoder {
             })
             .collect();
 
-        let commit_res: Result<()> = (|| {
+        let commit_res: Result<bool> = (|| {
             for &node in accepted_nodes {
                 self.history.push(ticket.tree_tokens[node]);
             }
@@ -687,6 +711,7 @@ impl Decoder {
                     res?;
                 }
             }
+            let mut needs_war_eval = false;
             if let Some(adapter) = self.paged.as_mut() {
                 let drop_tokens = total - keep;
                 if !is_contiguous_prefix {
@@ -703,11 +728,15 @@ impl Decoder {
                             || cur_len.saturating_sub(drop_tokens).div_ceil(block_size)
                                 < cur_len.div_ceil(block_size);
                         if frees_block {
-                            // WAR safety: finish in-place pool compaction reads from trailing
-                            // slots BEFORE rollback_last_tokens can recycle their blocks.
-                            adapter
-                                .eval_pending_pool_writes()
-                                .map_err(Error::from_reason)?;
+                            if defer_war_eval {
+                                needs_war_eval = true;
+                            } else {
+                                // WAR safety: finish in-place pool compaction reads from trailing
+                                // slots BEFORE rollback_last_tokens can recycle their blocks.
+                                adapter
+                                    .eval_pending_pool_writes()
+                                    .map_err(Error::from_reason)?;
+                            }
                         }
                     }
                 }
@@ -717,38 +746,40 @@ impl Decoder {
                         .map_err(Error::from_reason)?;
                 }
             }
-            Ok(())
+            Ok(needs_war_eval)
         })();
 
-        if let Err(err) = commit_res {
-            crate::array::synchronize();
-            self.history.truncate(pre_len);
-            self.caches = saved_caches;
-            for (i, pre_conv) in pre_gdn_convs.into_iter().enumerate() {
-                if let Some(conv) = pre_conv
-                    && i < self.caches.len()
-                {
-                    self.caches[i].conv = conv;
+        match commit_res {
+            Ok(needs_war_eval) => Ok(needs_war_eval),
+            Err(err) => {
+                crate::array::synchronize();
+                self.history.truncate(pre_len);
+                self.caches = saved_caches;
+                for (i, pre_conv) in pre_gdn_convs.into_iter().enumerate() {
+                    if let Some(conv) = pre_conv
+                        && i < self.caches.len()
+                    {
+                        self.caches[i].conv = conv;
+                    }
                 }
-            }
-            for (i, pre_kv_len) in pre_attn_lens.into_iter().enumerate() {
-                if let Some(kv_len) = pre_kv_len
-                    && i < self.caches.len()
-                {
-                    self.caches[i].flat_kv_rows = Some(kv_len);
+                for (i, pre_kv_len) in pre_attn_lens.into_iter().enumerate() {
+                    if let Some(kv_len) = pre_kv_len
+                        && i < self.caches.len()
+                    {
+                        self.caches[i].flat_kv_rows = Some(kv_len);
+                    }
                 }
-            }
-            self.cuda_pending_gdn = saved_pending_gdn;
-            if let Some(adapter) = self.paged.as_mut() {
-                adapter.discard_pending_pool_writes();
-                let excess = adapter.request_tokens().len().saturating_sub(pre_len);
-                if excess > 0 {
-                    let _ = adapter.rollback_last_tokens(excess as u32);
+                self.cuda_pending_gdn = saved_pending_gdn;
+                if let Some(adapter) = self.paged.as_mut() {
+                    adapter.discard_pending_pool_writes();
+                    let excess = adapter.request_tokens().len().saturating_sub(pre_len);
+                    if excess > 0 {
+                        let _ = adapter.rollback_last_tokens(excess as u32);
+                    }
                 }
+                Err(err)
             }
-            return Err(err);
         }
-        Ok(())
     }
 
     /// Capture a standalone `prefix_state::Cell` at a 32-token block boundary

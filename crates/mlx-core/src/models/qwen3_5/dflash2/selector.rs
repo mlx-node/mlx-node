@@ -415,25 +415,27 @@ impl CandidateSelector {
         Ok((SelectorPath::Host(path), rows))
     }
 
-    /// Batched candidate selection across `N` lanes (`hidden: [N, L, H]`,
-    /// `logits: [N, L, V]`): runs ONE batched `topk16` / `argpartition`, ONE
-    /// batched `hidden_projection`, batched edge scoring (using fused
-    /// `selector_edges` per lane when eligible, else ONE batched codebook
-    /// lookup + matmul across all `N` lanes), lazy device selection for
-    /// device-path lanes, and ONE single `MxArray::eval_arrays` across all
-    /// host-walk lanes (1 sync instead of `N`), preserving exact lane-order
-    /// RNG draws.
-    pub fn select_batched_spanned(
+    /// Batched lattice array extraction across `N` lanes (`hidden: [N, L, H]`,
+    /// `logits: [N, L, V]`, `anchors: &[u32]`): runs ONE batched `topk16` /
+    /// `argpartition`, ONE batched `hidden_projection`, and batched edge
+    /// scoring, returning unevaluated per-lane `(candidates [1, L, K] Int32,
+    /// scores [L, K, K] Float32)` pairs matching [`Self::select_lattice_arrays`].
+    pub fn select_lattice_arrays_batched(
         &self,
         hidden: &MxArray,
         logits: &MxArray,
-        lanes: &[super::DFlash2BatchProposalLane<'_>],
+        anchors: &[u32],
         spanned_layout: Option<SpannedVocabLayout>,
-        rngs: &mut [&mut dyn Rng],
-    ) -> Result<Vec<Result<(SelectorPath, Vec<SparseDistribution>, Option<MxArray>)>>> {
-        let n = lanes.len();
+    ) -> Result<Vec<(MxArray, MxArray)>> {
+        let n = anchors.len();
         if n == 0 {
             return Ok(Vec::new());
+        }
+        let batch = hidden.shape_at(0)? as usize;
+        if batch != n {
+            return Err(Error::from_reason(format!(
+                "DFlash2 select_lattice_arrays_batched batch {batch} != anchors len {n}"
+            )));
         }
         let length = hidden.shape_at(1)? as usize;
         let logits_vocab = logits.shape_at(2)? as usize;
@@ -464,13 +466,46 @@ impl CandidateSelector {
         };
         let all_projected = self.hidden_projection.forward(hidden)?; // [N, L, rank]
 
-        let per_lane_scores =
-            self.edge_scores_batched(&all_candidates, &all_unary, &all_projected, lanes, length)?;
-        let mut per_lane_cands = Vec::with_capacity(n);
-        for i in 0..n {
+        let per_lane_scores = self.edge_scores_batched_anchors(
+            &all_candidates,
+            &all_unary,
+            &all_projected,
+            anchors,
+            length,
+        )?;
+        let mut pairs = Vec::with_capacity(n);
+        for (i, scores) in per_lane_scores.into_iter().enumerate() {
             let bi = i as i64;
-            per_lane_cands.push(all_candidates.slice_axis(0, bi, bi + 1)?);
+            let cands = all_candidates.slice_axis(0, bi, bi + 1)?;
+            pairs.push((cands, scores));
         }
+        Ok(pairs)
+    }
+
+    /// Batched candidate selection across `N` lanes (`hidden: [N, L, H]`,
+    /// `logits: [N, L, V]`): runs ONE batched `topk16` / `argpartition`, ONE
+    /// batched `hidden_projection`, batched edge scoring (using fused
+    /// `selector_edges` per lane when eligible, else ONE batched codebook
+    /// lookup + matmul across all `N` lanes), lazy device selection for
+    /// device-path lanes, and ONE single `MxArray::eval_arrays` across all
+    /// host-walk lanes (1 sync instead of `N`), preserving exact lane-order
+    /// RNG draws.
+    pub fn select_batched_spanned(
+        &self,
+        hidden: &MxArray,
+        logits: &MxArray,
+        lanes: &[super::DFlash2BatchProposalLane<'_>],
+        spanned_layout: Option<SpannedVocabLayout>,
+        rngs: &mut [&mut dyn Rng],
+    ) -> Result<Vec<Result<(SelectorPath, Vec<SparseDistribution>, Option<MxArray>)>>> {
+        let n = lanes.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let length = hidden.shape_at(1)? as usize;
+        let anchors: Vec<u32> = lanes.iter().map(|lane| lane.anchor).collect();
+        let per_lane =
+            self.select_lattice_arrays_batched(hidden, logits, &anchors, spanned_layout)?;
 
         let effective_vocab = self.effective_valid_vocab_size();
         let mut results: Vec<
@@ -481,36 +516,29 @@ impl CandidateSelector {
         // Phase 1: build lazy device paths in exact lane order (zero syncs);
         // defer host-walk lanes so they evaluate together in ONE GPU sync.
         for (i, (lane, rng)) in lanes.iter().zip(rngs.iter_mut()).enumerate() {
+            let (cands_i, scores_i) = &per_lane[i];
             let greedy = is_greedy_temperature(lane.temperature);
             if greedy && lane.device_path {
                 let lane_res = (|| {
                     let mut conf = None;
                     if lane.want_confidence
-                        && let Some((path, probabilities)) = self
-                            .fused_greedy_path_confidence(&per_lane_cands[i], &per_lane_scores[i])
+                        && let Some((path, probabilities)) =
+                            self.fused_greedy_path_confidence(cands_i, scores_i)
                     {
                         conf = Some(probabilities);
                         return Ok((SelectorPath::Device(path), Vec::new(), conf));
                     }
-                    let path = match self.fused_greedy_path(&per_lane_cands[i], &per_lane_scores[i])
-                    {
+                    let path = match self.fused_greedy_path(cands_i, scores_i) {
                         Some(path) => path,
-                        None => {
-                            self.lazy_greedy_path(&per_lane_cands[i], &per_lane_scores[i], length)?
-                        }
+                        None => self.lazy_greedy_path(cands_i, scores_i, length)?,
                     };
                     Ok((SelectorPath::Device(path), Vec::new(), conf))
                 })();
                 results[i] = Some(lane_res);
             } else if !greedy
                 && lane.device_path
-                && let Some(path) = device_sampled_path(
-                    &per_lane_cands[i],
-                    &per_lane_scores[i],
-                    effective_vocab,
-                    lane.temperature,
-                    *rng,
-                )
+                && let Some(path) =
+                    device_sampled_path(cands_i, scores_i, effective_vocab, lane.temperature, *rng)
             {
                 results[i] = Some(Ok((path, Vec::new(), None)));
             } else {
@@ -523,8 +551,8 @@ impl CandidateSelector {
         if !host_indices.is_empty() {
             let mut eval_refs: Vec<&MxArray> = Vec::with_capacity(host_indices.len() * 2);
             for &i in &host_indices {
-                eval_refs.push(&per_lane_cands[i]);
-                eval_refs.push(&per_lane_scores[i]);
+                eval_refs.push(&per_lane[i].0);
+                eval_refs.push(&per_lane[i].1);
             }
             // `all_candidates`, `all_projected`, and `per_lane_scores` are shared across
             // both device-path and host-walk lanes. Propagate any shared eval failure so
@@ -535,8 +563,8 @@ impl CandidateSelector {
                 let lane = &lanes[i];
                 let greedy = is_greedy_temperature(lane.temperature);
                 let lane_res = (|| {
-                    let candidate_ids = per_lane_cands[i].to_int32()?;
-                    let edge_scores = per_lane_scores[i].to_float32()?;
+                    let candidate_ids = per_lane[i].0.to_int32()?;
+                    let edge_scores = per_lane[i].1.to_float32()?;
                     let mut path = Vec::with_capacity(length);
                     let mut rows = Vec::with_capacity(if greedy { 0 } else { length });
                     let mut predecessor_index = 0usize;
@@ -579,15 +607,15 @@ impl CandidateSelector {
             .collect())
     }
 
-    fn edge_scores_batched(
+    fn edge_scores_batched_anchors(
         &self,
         candidates: &MxArray,
         unary: &MxArray,
         projected: &MxArray,
-        lanes: &[super::DFlash2BatchProposalLane<'_>],
+        anchors: &[u32],
         length: usize,
     ) -> Result<Vec<MxArray>> {
-        let n = lanes.len();
+        let n = anchors.len();
         let n_i64 = n as i64;
         let len_i64 = length as i64;
         let k_i64 = self.top_k as i64;
@@ -610,14 +638,14 @@ impl CandidateSelector {
             };
             let mut fused = Vec::with_capacity(n);
             let mut all_ok = true;
-            for (i, lane) in lanes.iter().enumerate() {
+            for (i, &anchor) in anchors.iter().enumerate() {
                 let bi = i as i64;
                 let cand_i = candidates.slice_axis(0, bi, bi + 1)?;
                 let unary_i = unary_ref.slice_axis(0, bi, bi + 1)?;
                 let proj_i = projected
                     .slice_axis(0, bi, bi + 1)?
                     .reshape(&[len_i64, 1, rank_i64])?;
-                let anchor_i = MxArray::from_int32(&[lane.anchor as i32], &[1])?;
+                let anchor_i = MxArray::from_int32(&[anchor as i32], &[1])?;
                 if let Some(scores) = crate::kernels::dflash2::selector_edges(
                     &cand_i,
                     &unary_i,
@@ -645,7 +673,7 @@ impl CandidateSelector {
             .successor_codebook
             .forward(&candidate_flat)?
             .reshape(&[n_i64, len_i64, k_i64, rank_i64])?;
-        let anchor_vals: Vec<i32> = lanes.iter().map(|lane| lane.anchor as i32).collect();
+        let anchor_vals: Vec<i32> = anchors.iter().map(|&anchor| anchor as i32).collect();
         let anchor_ids = MxArray::from_int32(&anchor_vals, &[n_i64])?;
         let anchor_embeddings = self
             .predecessor_codebook

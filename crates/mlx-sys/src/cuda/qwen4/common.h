@@ -87,6 +87,10 @@ inline void ensure_dynamic_smem(CUfunction fn, int smem_bytes) {
 // duplicated across translation units.
 std::string_view qwen4_q8_prefill_source();
 
+// Releases all resident paged QSA workspaces across all (device, stream) keys.
+// Intended for explicit model unload / workspace cleaner registry hooks.
+void release_qsa_paged_workspaces();
+
 }  // namespace mlx_node::qwen4_cuda
 
 #endif  // MLX_NODE_CUDA_ENABLED

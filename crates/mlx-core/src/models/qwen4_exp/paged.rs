@@ -7,8 +7,9 @@ use crate::array::MxArray;
 use crate::engine::backend::{PagedBackend, PagedPrefix};
 use crate::engine::hybrid_scheduler::{
     CachedMediaPrefixOutcome, HybridSchedulerBackend, HybridStepExecutor, NoRestoreTicket,
-    ScheduledPrefillPass, ScheduledPrefixAdmission, ScheduledSoloTreeVerifyRequest,
-    ScheduledSoloTreeVerifyResult, ScheduledStateCapacity,
+    ScheduledMultiLaneTreeCommit, ScheduledMultiLaneTreeLaneRequest, ScheduledPrefillPass,
+    ScheduledPrefixAdmission, ScheduledSoloTreeVerifyRequest, ScheduledSoloTreeVerifyResult,
+    ScheduledStateCapacity,
 };
 use crate::engine::paged_stepper::PagedStepper;
 use crate::engine::scheduler::MeasuredConfig;
@@ -800,6 +801,47 @@ impl Inner {
         None
     }
 
+    fn scheduled_prefix_probe_text(
+        &self,
+        tokens: &[u32],
+        tokens_identity: Option<&Arc<()>>,
+        cache_salt: u64,
+    ) -> u32 {
+        if tokens.len() < prefix_state::BLOCK_ROWS
+            || self.prefix_states.store.entries().next().is_none()
+            || tokens.contains(&(IMAGE_TOKEN_ID as u32))
+        {
+            return 0;
+        }
+        let Some(adapter) = self.decoder.paged.as_ref() else {
+            return 0;
+        };
+        let grid = self.decoder.prefill_slice_size();
+        let pass_invariant = self.pass_invariant_text_keys_enabled();
+        let keys = if pass_invariant {
+            prefix_state::bf16_text_keys(tokens)
+        } else {
+            let cuts = prefix_state::boundaries(tokens, &self.prefix_states.open);
+            let anchors = self.prefix_states.structural_anchors(tokens);
+            let pass_cuts = prefix_state::merge_cuts(&cuts, &anchors);
+            let ends = prefix_state::pass_ends(tokens.len(), &pass_cuts, |row| {
+                self.decoder.prefill_rows_at(row)
+            });
+            prefix_state::pass_keys(tokens, &ends, grid)
+        };
+        self.prefix_states
+            .match_ram_cached(
+                adapter,
+                tokens,
+                tokens_identity,
+                &keys,
+                cache_salt,
+                grid,
+                pass_invariant,
+            )
+            .map_or(0, |hit| hit.depth as u32)
+    }
+
     fn probe_stored_media_ram(
         &self,
         tokens: &[u32],
@@ -1181,6 +1223,13 @@ impl Inner {
         // prefill of it does. Image turns use only prompt-prefix-invariant
         // boundaries (assistant openings plus each image run's block-aligned
         // end strictly below `tokens.len()`), never a length-dependent tail.
+        // Single-pass text cuts omit `<|im_start|>assistant` from `ends` and
+        // rely on in-kernel interior `replay` checkpoint capture (`gdn_prefill_fused_ckpt`
+        // + `ple_gate_conv_metal_ckpt`). Keep gated on `metal_single_pass_prefix_enabled()`:
+        // CUDA Design B has pass-invariant keys, but CUDA GDN/PLE do not yet
+        // implement `ckpt_row` capture (GDN clears `prefill_ckpt` fail-closed
+        // and PLE falls off `ple_gate_conv_cuda`), which would miss `replay_row`
+        // publication.
         let text_single_pass_eligible = text && self.metal_single_pass_prefix_enabled();
         let mut precomputed_chain: Option<Vec<u64>> = None;
         let (cuts, anchors, mut ends, keys) = if text {
@@ -1197,13 +1246,23 @@ impl Inner {
                     self.decoder.prefill_rows_at(row)
                 })
             };
+            let pass_invariant = self.pass_invariant_text_keys_enabled();
             let keys = if !publish {
                 Vec::new()
-            } else if self.pass_invariant_text_keys_enabled() {
+            } else if pass_invariant {
                 prefix_state::bf16_text_keys(tokens)
             } else {
                 prefix_state::pass_keys(tokens, &ends, grid)
             };
+            if publish {
+                precomputed_chain = self.prefix_states.take_probed_text_chain(
+                    tokens,
+                    salt,
+                    grid,
+                    pass_invariant,
+                    &keys,
+                );
+            }
             (cuts, anchors, ends, keys)
         } else if is_media {
             let matched_plan = if publish && self.media_prefill.is_none() {
@@ -1983,6 +2042,7 @@ impl Inner {
                 .decoder
                 .flush_pending_tree_commit("qwen4::ssd_kv::reset")
                 .and_then(|()| self.decoder.settle_metal_pending_gdn())
+                .and_then(|()| self.decoder.settle_cuda_pending_gdn())
             {
                 return Err((err, false));
             }
@@ -2158,7 +2218,11 @@ impl Inner {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             self.decoder.check_cancelled()?;
-            check_paged_restore_headroom_parts(&self.memory_plan, &self._pool_guard)?;
+            check_paged_restore_headroom_parts(
+                &self.decoder.config,
+                &self.memory_plan,
+                &self._pool_guard,
+            )?;
             let old_ssd = self.decoder.ssd_kv.take();
             if let Some(ssd_kv) = old_ssd.as_ref() {
                 log_ssd_kv_deactivating(ssd_kv.stats());
@@ -4897,10 +4961,36 @@ impl HybridSchedulerBackend for Inner {
         self.abort_scheduled_solo_verify_tree_impl(seq_id);
         self.abort_scheduled_solo_verify_tree_metal(seq_id);
     }
+    fn try_verify_scheduled_multi_lane_tree(
+        &mut self,
+        lanes: &mut [ScheduledMultiLaneTreeLaneRequest<'_>],
+    ) -> Result<Option<Vec<Result<ScheduledSoloTreeVerifyResult>>>> {
+        if crate::accelerator::host_has_metal() {
+            Ok(None)
+        } else {
+            self.try_verify_scheduled_multi_lane_tree_impl(lanes)
+        }
+    }
+    fn commit_scheduled_multi_lane_verify_tree(
+        &mut self,
+        commits: &[ScheduledMultiLaneTreeCommit<'_>],
+    ) -> Result<Vec<Result<()>>> {
+        if crate::accelerator::host_has_metal() {
+            Err(Error::from_reason(
+                "scheduled multi-lane verify tree is unavailable on Metal",
+            ))
+        } else {
+            self.commit_scheduled_multi_lane_verify_tree_impl(commits)
+        }
+    }
+    fn abort_scheduled_multi_lane_verify_tree(&mut self, seq_ids: &[SeqId]) {
+        self.abort_scheduled_multi_lane_verify_tree_impl(seq_ids);
+    }
     fn release_scheduled_speculation(&mut self, seq: SeqId) {
         self.clear_pending_propose();
         self.abort_scheduled_solo_verify_tree_impl(seq);
         self.abort_scheduled_solo_verify_tree_metal(seq);
+        self.abort_scheduled_multi_lane_verify_tree_impl(&[seq]);
         self.end_draft_turn(seq);
         self.mtp.finish(
             seq,
@@ -4951,38 +5041,24 @@ impl HybridSchedulerBackend for Inner {
         self.prefix_states.probe_generation
     }
     fn scheduled_prefix_probe(&self, tokens: &[u32], cache_salt: u64) -> u32 {
-        if tokens.len() < prefix_state::BLOCK_ROWS
-            || self.prefix_states.store.entries().next().is_none()
-            || tokens.contains(&(IMAGE_TOKEN_ID as u32))
-        {
-            return 0;
-        }
-        let Some(adapter) = self.decoder.paged.as_ref() else {
-            return 0;
-        };
-        let grid = self.decoder.prefill_slice_size();
-        let keys = if self.pass_invariant_text_keys_enabled() {
-            prefix_state::bf16_text_keys(tokens)
-        } else {
-            let cuts = prefix_state::boundaries(tokens, &self.prefix_states.open);
-            let anchors = self.prefix_states.structural_anchors(tokens);
-            let pass_cuts = prefix_state::merge_cuts(&cuts, &anchors);
-            let ends = prefix_state::pass_ends(tokens.len(), &pass_cuts, |row| {
-                self.decoder.prefill_rows_at(row)
-            });
-            prefix_state::pass_keys(tokens, &ends, grid)
-        };
-        self.prefix_states
-            .match_ram(adapter, tokens, &keys, cache_salt, grid)
-            .map_or(0, |hit| hit.depth as u32)
+        self.scheduled_prefix_probe_text(tokens, None, cache_salt)
     }
     fn scheduled_prefix_probe_for(&self, seq: SeqId, tokens: &[u32], cache_salt: u64) -> u32 {
+        self.scheduled_prefix_probe_with_identity(seq, tokens, None, cache_salt)
+    }
+    fn scheduled_prefix_probe_with_identity(
+        &self,
+        seq: SeqId,
+        tokens: &[u32],
+        tokens_identity: Option<&Arc<()>>,
+        cache_salt: u64,
+    ) -> u32 {
         if let Some(spec) = self.media_specs.get(&seq) {
             return self
                 .probe_stored_media_ram(tokens, cache_salt, spec)
                 .map_or(0, |depth| depth as u32);
         }
-        self.scheduled_prefix_probe(tokens, cache_salt)
+        self.scheduled_prefix_probe_text(tokens, tokens_identity, cache_salt)
     }
     fn supports_scheduled_cached_media(&self) -> bool {
         self.vision.available() && self.decoder.paged.is_some()
@@ -5637,8 +5713,20 @@ impl HybridSchedulerBackend for Inner {
     fn scheduled_state_capacity(&self) -> Option<ScheduledStateCapacity> {
         let c = &self.decoder.config;
         let row = super::memory::row_state_bytes(c);
+        let pool = self.pool_charge();
+        let extra_vmm_pinned = self
+            .decoder
+            .paged
+            .as_ref()
+            .map(|p| {
+                p.pool_resident_bytes()
+                    .saturating_sub(pool.total_blocks.saturating_mul(pool.physical_block_bytes))
+            })
+            .unwrap_or(0);
         Some(ScheduledStateCapacity {
-            budget: self.scheduled_state_budget_for_pool(&self.pool_charge()),
+            budget: self
+                .scheduled_state_budget_for_pool(&pool)
+                .saturating_sub(extra_vmm_pinned),
             held: (self.rows.len() + usize::from(self.active_seq.is_some())) as u64 * row
                 + self.mtp.held_bytes(c)
                 + self.extra_draft_state_bytes()
@@ -6319,10 +6407,11 @@ fn log_ssd_kv_deactivating(stats: &super::ssd_kv::SsdKvStats) {
 }
 
 /// Verify `memory_plan.pool` exists and projected GPU memory for restoring
-/// `LayerKVPool` at runway (`active_bytes + sibling_pools + runway_bytes +
+/// `LayerKVPool` at runway (`active_bytes + sibling_pools + projected_runway +
 /// RESTORE_STAGING_BYTES`) fits within `memory_plan.ceiling_bytes()`.
 /// Caller MUST hold `crate::cache_limit::pool_growth_lock()`.
 fn check_paged_restore_headroom_parts(
+    config: &super::config::Config,
     memory_plan: &crate::engine::memory_plan::MemoryPlan,
     pool_guard: &Option<crate::cache_limit::PoolCacheLimitGuard>,
 ) -> Result<()> {
@@ -6335,9 +6424,15 @@ fn check_paged_restore_headroom_parts(
     if ceiling > 0
         && let Some(live) = super::memory::live_memory()
     {
-        let runway_bytes = u64::from(pool_plan.runway_blocks)
-            .saturating_mul(pool_plan.bytes_per_block)
-            .saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES);
+        let logical_runway =
+            u64::from(pool_plan.runway_blocks).saturating_mul(pool_plan.bytes_per_block);
+        let projected_runway = super::load_plan::projected_initial_pool_resident_bytes(
+            config,
+            pool_plan.runway_blocks,
+            pool_plan.max_blocks,
+        )
+        .max(logical_runway);
+        let runway_bytes = projected_runway.saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES);
         let sibling_pools = crate::cache_limit::coordinator()
             .registered_pool_bytes_excluding(pool_guard.as_ref().map(|g| g.id()));
         let projected = live
@@ -6367,7 +6462,7 @@ fn restore_paged_pool_locked_parts(
     disk: &Option<super::prefix_disk::Disk>,
     paged_restore_pending: &mut bool,
 ) -> Result<()> {
-    check_paged_restore_headroom_parts(memory_plan, pool_guard)?;
+    check_paged_restore_headroom_parts(&decoder.config, memory_plan, pool_guard)?;
     let Some(pool_plan) = memory_plan.pool else {
         return Err(Error::from_reason(
             "Qwen4 paged KV pool plan missing; cannot restore LayerKVPool after SSD KV teardown",
@@ -6375,12 +6470,6 @@ fn restore_paged_pool_locked_parts(
     };
     let ceiling = memory_plan.ceiling_bytes();
     let mut adapter = create(&decoder.config, &pool_plan, ceiling)?;
-    if let Some(guard) = pool_guard.as_ref() {
-        let pool_id = guard.id();
-        adapter.set_pool_growth_notifier(Some(Arc::new(move |bytes| {
-            crate::cache_limit::coordinator().update_pool(pool_id, bytes);
-        })));
-    }
     adapter
         .layer_kv_pool()
         .hold_resident()
@@ -6388,9 +6477,8 @@ fn restore_paged_pool_locked_parts(
     if let Some(disk) = disk {
         disk.attach(&mut adapter);
     }
-    let pool_bytes = adapter.pool_allocated_bytes().map_err(Error::from_reason)?;
     if let Some(guard) = pool_guard.as_ref() {
-        crate::cache_limit::coordinator().update_pool(guard.id(), pool_bytes);
+        crate::engine::persistence::attach_pool_growth_notifier(&mut adapter, guard);
     }
     decoder.paged = Some(adapter);
     *paged_restore_pending = false;

@@ -1,6 +1,7 @@
 #include "cuda/qwen4/common.h"
 
 #ifdef MLX_NODE_CUDA_ENABLED
+#include "cuda/cuda_workspace_registry.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -95,6 +96,25 @@ struct Qwen4PleWorkspace {
 Qwen4PleWorkspace& get_ple_workspace(int dev, int stream_idx) {
   static std::mutex mu;
   static auto* map = new std::unordered_map<uint64_t, Qwen4PleWorkspace>();
+  static const bool registered = []() {
+    mlx_cuda_register_workspace_cleaner([]() {
+      std::vector<Qwen4PleWorkspace*> entries;
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        entries.reserve(map->size());
+        for (auto& kv : *map) {
+          entries.push_back(&kv.second);
+        }
+      }
+      for (auto* ws : entries) {
+        std::lock_guard<std::mutex> lk(ws->mu);
+        ++ws->use_gen;
+        ws->reset_locked();
+      }
+    });
+    return true;
+  }();
+  (void)registered;
   uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 32) |
       static_cast<uint32_t>(stream_idx);
   std::lock_guard<std::mutex> lk(mu);
@@ -175,6 +195,10 @@ class Qwen4PleGateConvCuda final : public Primitive {
     }
 
     const array& gated_val = *gated_val_ref;
+    encoder.add_temporary(gated_val);
+    if (conv_in_ws_ref) {
+      encoder.add_temporary(*conv_in_ws_ref);
+    }
     auto& out_x = outputs[0];
     out_x.set_data(cu::malloc_async(out_x.nbytes(), encoder));
     size_t next_out = 1;

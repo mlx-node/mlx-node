@@ -1331,7 +1331,13 @@ pub(crate) fn admit_paged_turn_ref_with_prerendered<B: ChatBackend>(
 
     let usable_prerendered = prerendered.filter(|pre| {
         Arc::ptr_eq(&setup.tokenizer, &pre.tokenizer)
-            && setup.tokenizer.turn_history_generation() == pre.turn_history_gen
+            && pre.cache_salt == setup.params.cache_salt
+            && setup.tokenizer.is_prerender_history_fresh(
+                pre.cache_salt,
+                pre.is_inkling2,
+                pre.turn_history_snapshot,
+                pre.pending_pin.as_ref(),
+            )
     });
     let (full_tokens, mut prefix_breakpoints, prompt_parts, pre_continuation, pre_pin) =
         if let Some(pre) = usable_prerendered {
@@ -1554,7 +1560,7 @@ impl AdmissionSetup {
             thinking: self.thinking,
             template_thinking_enabled: self.template_thinking_enabled,
             tokens,
-            tokens_identity: None,
+            tokens_identity: Some(Arc::new(())),
             prefix_breakpoints,
             images,
             audio,

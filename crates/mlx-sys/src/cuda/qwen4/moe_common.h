@@ -3,6 +3,7 @@
 #include "cuda/qwen4/common.h"
 
 #ifdef MLX_NODE_CUDA_ENABLED
+#include "cuda/cuda_workspace_registry.h"
 
 #include <cuda.h>
 
@@ -11,6 +12,7 @@
 #include <mutex>
 #include <optional>
 #include <unordered_map>
+#include <vector>
 
 namespace mlx_node::qwen4_cuda {
 
@@ -239,6 +241,25 @@ inline Qwen4MoePrefillWorkspace& get_prefill_workspace(int dev, int stream_idx) 
   static std::mutex mu;
   // Intentionally leaked so GPU buffers are not destroyed during process teardown.
   static auto* map = new std::unordered_map<uint64_t, Qwen4MoePrefillWorkspace>();
+  static const bool registered = []() {
+    mlx_cuda_register_workspace_cleaner([]() {
+      std::vector<Qwen4MoePrefillWorkspace*> entries;
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        entries.reserve(map->size());
+        for (auto& kv : *map) {
+          entries.push_back(&kv.second);
+        }
+      }
+      for (auto* ws : entries) {
+        std::lock_guard<std::mutex> lk(ws->mu);
+        ++ws->use_gen;
+        ws->reset_locked();
+      }
+    });
+    return true;
+  }();
+  (void)registered;
   uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 32) |
       static_cast<uint32_t>(stream_idx);
   std::lock_guard<std::mutex> lk(mu);
@@ -391,6 +412,25 @@ struct Qwen4MoeFewWorkspace {
 inline Qwen4MoeFewWorkspace& get_few_workspace(int dev, int stream_idx) {
   static std::mutex mu;
   static auto* map = new std::unordered_map<uint64_t, Qwen4MoeFewWorkspace>();
+  static const bool registered = []() {
+    mlx_cuda_register_workspace_cleaner([]() {
+      std::vector<Qwen4MoeFewWorkspace*> entries;
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        entries.reserve(map->size());
+        for (auto& kv : *map) {
+          entries.push_back(&kv.second);
+        }
+      }
+      for (auto* ws : entries) {
+        std::lock_guard<std::mutex> lk(ws->mu);
+        ++ws->use_gen;
+        ws->reset_locked();
+      }
+    });
+    return true;
+  }();
+  (void)registered;
   uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 32) |
       static_cast<uint32_t>(stream_idx);
   std::lock_guard<std::mutex> lk(mu);

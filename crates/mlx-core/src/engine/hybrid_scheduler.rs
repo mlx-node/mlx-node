@@ -384,6 +384,29 @@ pub struct ScheduledSoloTreeVerifyRequest<'a> {
     pub rng: &'a mut dyn rand::Rng,
 }
 
+/// Per-lane request inside [`HybridSchedulerBackend::try_verify_scheduled_multi_lane_tree`].
+pub struct ScheduledMultiLaneTreeLaneRequest<'a> {
+    pub seq_id: SeqId,
+    pub anchor: u32,
+    pub first_position: u32,
+    pub max_nodes: usize,
+    pub max_depth: usize,
+    pub speculative: bool,
+    pub token_history: &'a [u32],
+    pub params: &'a engine::params::ChatParams,
+    pub suppressed_open_token: Option<u32>,
+    pub stop_tokens: &'a [u32],
+    pub rng: Option<&'a mut dyn rand::Rng>,
+}
+
+/// Per-lane commit payload for [`HybridSchedulerBackend::commit_scheduled_multi_lane_verify_tree`].
+pub struct ScheduledMultiLaneTreeCommit<'a> {
+    pub seq_id: SeqId,
+    pub keep_nodes: &'a [usize],
+    pub is_contiguous_prefix: bool,
+    pub emitted_tokens: &'a [u32],
+}
+
 /// Output of [`HybridSchedulerBackend::try_verify_scheduled_solo_tree`].
 pub struct ScheduledSoloTreeVerifyResult {
     pub tree: engine::backend::DsparkTreeGreedyResult,
@@ -900,6 +923,19 @@ pub trait HybridSchedulerBackend: PagedBackend + Sized {
     fn scheduled_prefix_probe_for(&self, _seq_id: SeqId, tokens: &[u32], cache_salt: u64) -> u32 {
         self.scheduled_prefix_probe(tokens, cache_salt)
     }
+    /// Variant of [`Self::scheduled_prefix_probe_for`] that also passes the
+    /// live `tokens_identity` guard paired with `tokens` so backends can safely
+    /// memoize the prompt block-hash chain across admission probe and
+    /// `prime_prefix_state` without cloning `tokens` or risking ABA staleness.
+    fn scheduled_prefix_probe_with_identity(
+        &self,
+        seq_id: SeqId,
+        tokens: &[u32],
+        _tokens_identity: Option<&Arc<()>>,
+        cache_salt: u64,
+    ) -> u32 {
+        self.scheduled_prefix_probe_for(seq_id, tokens, cache_salt)
+    }
     /// Unchanged between two reads only when
     /// [`Self::scheduled_prefix_probe`]'s answers are.
     fn scheduled_prefix_probe_generation(&self) -> u64 {
@@ -1113,6 +1149,33 @@ pub trait HybridSchedulerBackend: PagedBackend + Sized {
     /// Abort and retract an uncommitted solo verify-tree cycle opened by
     /// [`Self::try_verify_scheduled_solo_tree`].
     fn abort_scheduled_solo_verify_tree(&mut self, _seq_id: SeqId) {}
+    /// Attempt a multi-lane (`L in 2..=4`, `total_rows <= 32`) verify-tree step
+    /// across concurrent speculative and/or AR lanes in ONE batched forward pass
+    /// and ONE GPU acceptance sync.
+    ///
+    /// Returning `Ok(None)` falls back seamlessly to the existing 1D speculative
+    /// wave without consuming any lane's RNG or mutating KV/GDN state.
+    /// Per-lane walk errors (such as an empty sampled root row) are returned in
+    /// that lane's `Err` slot after rolling back only that lane, while whole-wave
+    /// `Err` is reserved for shared forward / GPU evaluation failures.
+    fn try_verify_scheduled_multi_lane_tree(
+        &mut self,
+        _lanes: &mut [ScheduledMultiLaneTreeLaneRequest<'_>],
+    ) -> Result<Option<Vec<Result<ScheduledSoloTreeVerifyResult>>>> {
+        Ok(None)
+    }
+    /// Commit the clamped accepted paths from
+    /// [`Self::try_verify_scheduled_multi_lane_tree`].
+    fn commit_scheduled_multi_lane_verify_tree(
+        &mut self,
+        _commits: &[ScheduledMultiLaneTreeCommit<'_>],
+    ) -> Result<Vec<Result<()>>> {
+        Err(Error::from_reason(
+            "scheduled multi-lane verify tree is unavailable",
+        ))
+    }
+    /// Abort and retract uncommitted multi-lane verify-tree cycles for `seq_ids`.
+    fn abort_scheduled_multi_lane_verify_tree(&mut self, _seq_ids: &[SeqId]) {}
     fn release_scheduled_speculation(&mut self, _seq_id: SeqId) {}
 
     fn replace_cached_token_history(&mut self, history: Vec<u32>);
@@ -9487,9 +9550,10 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         {
             return probed.tokens;
         }
-        let tokens = self.inner.scheduled_prefix_probe_for(
+        let tokens = self.inner.scheduled_prefix_probe_with_identity(
             prepared.seq_id,
             &prepared.admitted.tokens,
+            prepared.admitted.tokens_identity.as_ref(),
             prepared.admitted.params.cache_salt,
         );
         prepared
@@ -12949,7 +13013,7 @@ pub fn admitted_paged_turn_for_test(
         thinking,
         template_thinking_enabled,
         tokens,
-        tokens_identity: None,
+        tokens_identity: Some(Arc::new(())),
         prefix_breakpoints,
         images,
         audio,
