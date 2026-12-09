@@ -49,6 +49,7 @@ import type { BrokerReply } from '../src/chat/browser/broker-wire.js';
 import type {
   AgentTabAnswer,
   AgentTabEvent,
+  AgentTabOp,
   AgentTabRead,
   AgentTabReply,
   BrowserControl,
@@ -687,7 +688,7 @@ describe('Chat browser turns', () => {
       expect(fake.interactions).toHaveLength(1);
       const key = log.issued[0]!;
       // Each grant is bound to the tool call id of the request it answered (the card's too); a click or type names
-      // the tab its ref came from.
+      // the tab its ref came from and the ref's role and name as shown.
       expect(log.grants).toEqual([
         {
           key,
@@ -696,6 +697,7 @@ describe('Chat browser turns', () => {
           sig: signed('browser_snapshot', {}),
           origin: null,
           tab: null,
+          seen: null,
           owner: turnId,
         },
         {
@@ -705,6 +707,7 @@ describe('Chat browser turns', () => {
           sig: signed('browser_read', { find: 'price' }),
           origin: null,
           tab: null,
+          seen: null,
           owner: turnId,
         },
         {
@@ -714,6 +717,7 @@ describe('Chat browser turns', () => {
           sig: signed('browser_click', { ref: 'e3' }),
           origin: SITE,
           tab: 1,
+          seen: { role: 'button', name: 'Buy now' },
           owner: turnId,
         },
         {
@@ -723,6 +727,7 @@ describe('Chat browser turns', () => {
           sig: signed('browser_type', { ref: 'e5', text: 'dana@example.com' }),
           origin: SITE,
           tab: 1,
+          seen: { role: 'textbox', name: 'Email' },
           owner: turnId,
         },
       ]);
@@ -1458,6 +1463,7 @@ describe('browser links in the address ledger', () => {
         owner: 't1',
         origin: null,
         tab: null,
+        seen: null,
         gen: 0,
         call,
       });
@@ -1564,6 +1570,7 @@ describe('browser links in the address ledger', () => {
           owner: 't1',
           origin: null,
           tab: null,
+          seen: null,
           gen: 0,
           call: { tool: 'browser_read', offset: 0, find: null },
         },
@@ -1665,6 +1672,7 @@ describe('browser read cuts in the address ledger', () => {
             owner: 't1',
             origin: null,
             tab: null,
+            seen: null,
             gen: 0,
             call: { tool: 'browser_read', offset, find },
           },
@@ -1754,6 +1762,7 @@ describe('a read MAIN cut in the address ledger', () => {
             owner: 't1',
             origin: null,
             tab: null,
+            seen: null,
             gen: 0,
             call: { tool: 'browser_read', offset, find },
           },
@@ -1844,6 +1853,7 @@ describe('a read link MAIN read in the address ledger', () => {
           owner: 't1',
           origin: null,
           tab: null,
+          seen: null,
           gen: 0,
           call: { tool: 'browser_read', offset: 0, find: null },
         },
@@ -1925,6 +1935,7 @@ describe('a read link MAIN read in the address ledger', () => {
           owner: 't1',
           origin: null,
           tab: null,
+          seen: null,
           gen: 0,
           call: { tool: 'browser_read', offset: 0, find: null },
         },
@@ -2051,6 +2062,7 @@ describe('H-1: agent-bar Stop and the tab close with a browser card open', () =>
         owner,
         origin: null,
         tab: null,
+        seen: null,
         gen: 0,
         call: { tool: 'browser_snapshot', offset: 0, find: null },
       },
@@ -2560,6 +2572,7 @@ describe('keys and owners', () => {
         sig: callSignature(snap),
         origin: null,
         tab: null,
+        seen: null,
         owner: 'run:wf_1',
         helper: true,
       });
@@ -2588,7 +2601,16 @@ describe('keys and owners', () => {
       try {
         const { sessionId } = await startRun(fake);
         const key = runKey(fake);
-        const job = { key, mode: 'work' as const, conv: sessionId, owner: 'run:wf_1', origin: null, tab: null, gen: 0 };
+        const job = {
+          key,
+          mode: 'work' as const,
+          conv: sessionId,
+          owner: 'run:wf_1',
+          origin: null,
+          tab: null,
+          seen: null,
+          gen: 0,
+        };
         await service.run({ ...job, call: RUN_SNAPSHOT }, new AbortController().signal);
         barStop(sessionId);
         expect(await fake.host.stopRun(sessionId, 'wf_1')).toBe('rejected');
@@ -2628,6 +2650,7 @@ describe('keys and owners', () => {
             owner: 'run:wf_1',
             origin: null,
             tab: null,
+            seen: null,
             gen: 0,
           };
           await service.run({ ...job, call: RUN_SNAPSHOT }, new AbortController().signal);
@@ -2675,6 +2698,7 @@ describe('keys and owners', () => {
             sig,
             origin: null,
             tab: null,
+            seen: null,
             owner: 'run:wf_1',
             helper: true,
           });
@@ -2792,10 +2816,19 @@ describe('R9 C-1: a click or type card is good only on the agent tab its ref cam
   const NAMES = ['', 'Buy now', 'Delete account'];
   const CLICK: BrowserCall = { tool: 'browser_click', ref: 'e1' };
 
-  /** MAIN with one live tab at a time. It clicks e1 of the live tab whatever tab a click names: the host is on test. */
+  /**
+   * MAIN with one live tab at a time. It clicks e1 of the live tab whatever tab a click names: the host is on test.
+   * `names`: what e1 is on each tab now; `ops`: each click, type and press it got.
+   */
   function tabsMain() {
     const listeners = new Set<(event: AgentTabEvent) => void>();
-    const state = { live: 1, clicks: [] as string[], presses: [] as string[] };
+    const state = {
+      live: 1,
+      clicks: [] as string[],
+      presses: [] as string[],
+      names: [...NAMES],
+      ops: [] as AgentTabOp[],
+    };
     const listed = (tab: number): AgentTabReply => ({
       ok: true,
       page: PAGE,
@@ -2811,7 +2844,7 @@ describe('R9 C-1: a click or type card is good only on the agent tab its ref cam
             t: 'c',
             ref: 1,
             role: 'button',
-            name: NAMES[tab]!,
+            name: state.names[tab]!,
             hint: null,
             states: [],
             value: null,
@@ -2832,8 +2865,11 @@ describe('R9 C-1: a click or type card is good only on the agent tab its ref cam
         if (request.op.kind === 'release' || request.op.kind === 'end' || request.op.kind === 'close') {
           return said({ ...listed(state.live), walk: null }, null);
         }
-        if (request.op.kind === 'click') state.clicks.push(NAMES[state.live]!);
-        if (request.op.kind === 'press') state.presses.push(NAMES[state.live]!);
+        if (request.op.kind === 'click') state.clicks.push(state.names[state.live]!);
+        if (request.op.kind === 'press') state.presses.push(state.names[state.live]!);
+        if (request.op.kind === 'click' || request.op.kind === 'type' || request.op.kind === 'press') {
+          state.ops.push(request.op);
+        }
         return said(listed(state.live), state.live);
       },
       abort: () => {},
@@ -2889,7 +2925,7 @@ describe('R9 C-1: a click or type card is good only on the agent tab its ref cam
     const key = envOf(mcpServers(created).find((s) => s.name === BROWSER_SERVER_NAME)!).MLX_BROWSER_KEY!;
     /** A call another owner (a run) made, as the service runs it. */
     const ran = async (owner: string, gen: number, made: BrowserCall): Promise<string | null> => {
-      const job = { key, mode, conv: sessionId, owner, origin: null, tab: null, gen, call: made };
+      const job = { key, mode, conv: sessionId, owner, origin: null, tab: null, seen: null, gen, call: made };
       const parsed = parseBrowserResultText((await service.run(job, new AbortController().signal)).text);
       return parsed === null ? null : parsed.kind === 'error' ? parsed.code : parsed.kind;
     };
@@ -3103,6 +3139,79 @@ describe('R9 C-1: a click or type card is good only on the agent tab its ref cam
       }
     });
   }
+
+  /** The grants the host mints on `service`, as it mints them. */
+  function grantsOf(service: BrowserService): BrowserGrant[] {
+    const grants: BrowserGrant[] = [];
+    const grant = service.grant.bind(service);
+    service.grant = (key, made) => {
+      grants.push(made);
+      return grant(key, made);
+    };
+    return grants;
+  }
+
+  it('S-1: a card shows Click "Resolve" and a newer list renames that ref "Reopen" before Allow: the click carries the role and name the card showed; a later click with no card carries the newest list\'s', async () => {
+    const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-tab-'));
+    roots.push(gates);
+    const main = tabsMain();
+    main.state.names[1] = 'Resolve';
+    const { service, fake, sessionId, cwd, ran, clicked } = await hostOn(main, 'chat', gates);
+    const grants = grantsOf(service);
+    try {
+      expect(await ran('run:r1', 0, snap)).toBe('page');
+      fake.host.startTurn(sessionId, 'go', { modelId: MODEL, ...cwd });
+      await cardCount(fake, 1);
+      const card = browserCard(fake, 0);
+      expect(card).toMatchObject({ ask: 'act', action: 'Click "Resolve"' });
+      main.state.names[1] = 'Reopen';
+      expect(await ran('run:r2', 0, snap)).toBe('page');
+      fake.host.answerBrowser(sessionId, card.id, 'allow');
+      expect(await clicked(card.toolCallId)).toBe('page');
+      expect(main.state.ops).toEqual([
+        { kind: 'click', ref: 1, origin: SITE, tab: 1, seen: { role: 'button', name: 'Resolve' } },
+      ]);
+
+      writeFileSync(join(gates, 'again'), '');
+      await until(() => grants.length === 2);
+      expect(await clicked(grants[1]!.toolCallId)).toBe('page');
+      expect(main.state.ops.at(-1)).toEqual({
+        kind: 'click',
+        ref: 1,
+        origin: SITE,
+        tab: 1,
+        seen: { role: 'button', name: 'Reopen' },
+      });
+    } finally {
+      await fake.close();
+      await service.close();
+    }
+  });
+
+  it('S-1: a click or type of a ref no list showed carries no identity', async () => {
+    const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-tab-'));
+    roots.push(gates);
+    const main = tabsMain();
+    const { service, fake, sessionId, cwd, ran, clicked } = await hostOn(main, 'chat', gates, () =>
+      call('browser_type', { ref: 'e9', text: 'hi' }),
+    );
+    const grants = grantsOf(service);
+    try {
+      expect(await ran('run:r1', 0, snap)).toBe('page');
+      fake.host.startTurn(sessionId, 'go', { modelId: MODEL, ...cwd });
+      await cardCount(fake, 1);
+      const card = browserCard(fake, 0);
+      fake.host.answerBrowser(sessionId, card.id, 'allow');
+      expect(await clicked(card.toolCallId, { tool: 'browser_type', ref: 'e9', text: 'hi', press: null })).toBe('page');
+      expect(main.state.ops).toEqual([
+        { kind: 'type', ref: 9, text: 'hi', press: null, origin: SITE, tab: 1, seen: null },
+      ]);
+      expect(grants.map((g) => g.seen)).toEqual([null]);
+    } finally {
+      await fake.close();
+      await service.close();
+    }
+  });
 });
 
 describe('a screenshot result as the agent keeps it', () => {
@@ -3145,6 +3254,7 @@ describe('a screenshot result as the agent keeps it', () => {
           owner: 't1',
           origin: null,
           tab: null,
+          seen: null,
           gen: 0,
           call: { tool: 'browser_screenshot' },
         },
@@ -3276,6 +3386,7 @@ describe('read links in the address ledger', () => {
           owner: 't1',
           origin: null,
           tab: null,
+          seen: null,
           gen: 0,
           call: { tool: 'browser_read', offset: 0, find: null },
         },
@@ -3378,6 +3489,7 @@ describe('read links in the address ledger', () => {
           owner: 't1',
           origin: null,
           tab: null,
+          seen: null,
           gen: 0,
           call: { tool: 'browser_read', offset: 0, find: null },
         },
@@ -3455,6 +3567,7 @@ describe('read links in the address ledger', () => {
           owner: 't1',
           origin: null,
           tab: null,
+          seen: null,
           gen: 0,
           call: { tool: 'browser_read', offset: 0, find: null },
         },
@@ -3541,6 +3654,7 @@ async function readLiveAndReloaded(
         owner: 't1',
         origin: null,
         tab: null,
+        seen: null,
         gen: 0,
         call: { tool: 'browser_read', offset: 0, find: null },
       },
@@ -3614,6 +3728,7 @@ describe('a read result as the agent keeps it', () => {
           owner: 't1',
           origin: null,
           tab: null,
+          seen: null,
           gen: 0,
           call: { tool: 'browser_read', offset: 0, find: null },
         },

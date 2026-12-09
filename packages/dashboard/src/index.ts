@@ -153,6 +153,7 @@ export {
   type Pos,
   type ReadStep,
   type ReadTag,
+  type RefSeen,
   type Walk,
   type WalkItem,
 } from './chat/browser/main-wire.js';

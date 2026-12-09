@@ -695,6 +695,7 @@ describe('the move to Bypass with open cards (D6)', () => {
               owner: 'lister',
               origin: null,
               tab: null,
+              seen: null,
               gen: 0,
               call: { tool: 'browser_snapshot', offset: 0, find: null },
             },

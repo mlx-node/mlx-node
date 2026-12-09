@@ -209,7 +209,7 @@ async function setup(mode: ChatMode = 'chat'): Promise<Setup> {
     allow: (call, owner = 't1', origin = 'https://example.com', k = key, id = newId()) => {
       const sig = callSignature(call);
       const tab = call.tool === 'browser_click' || call.tool === 'browser_type' ? 1 : null;
-      service.grant(k, { toolCallId: id, tool: call.tool, sig, origin, tab, owner });
+      service.grant(k, { toolCallId: id, tool: call.tool, sig, origin, tab, seen: null, owner });
       allowed.set(k, [...(allowed.get(k) ?? []), { sig, id }]);
       return id;
     },
@@ -266,7 +266,7 @@ describe('browser broker: keys and grants', () => {
     const unbound = s.service.issueKey('chat')!;
     s.allow(SNAP, 't1', null, unbound);
     expect(code(await s.ask(SNAP, unbound))).toBe('off');
-    const back = { tool: 'browser_back' as const, sig: 'x', origin: null, tab: null, owner: 't1' };
+    const back = { tool: 'browser_back' as const, sig: 'x', origin: null, tab: null, seen: null, owner: 't1' };
     expect(s.service.grant('d'.repeat(64), { toolCallId: 'call_x', ...back })).toBe(false);
     expect(s.service.grant(s.key, { toolCallId: '', ...back })).toBe(false);
     expect(s.control.ops()).toHaveLength(1);
@@ -394,7 +394,7 @@ describe('browser broker: keys and grants', () => {
       mode: 'work',
       owner: 'run:r1',
       gen: 0,
-      op: { kind: 'click', ref: 5, origin: 'https://a.example', tab: 1 },
+      op: { kind: 'click', ref: 5, origin: 'https://a.example', tab: 1, seen: null },
     });
     // A frame naming a grant's id with another call runs nothing, and the grant is spent.
     const typed = s.allow(CLICK);
@@ -420,7 +420,14 @@ describe('browser broker: keys and grants', () => {
     ]);
     // A second allow under one id while the first is unused: a frame could not tell them apart, so neither runs.
     s.allow(SNAP, 't1', null, s.key, 'call_twice');
-    const twice = { toolCallId: 'call_twice', tool: SNAP.tool, sig: callSignature(SNAP), origin: null, tab: null };
+    const twice = {
+      toolCallId: 'call_twice',
+      tool: SNAP.tool,
+      sig: callSignature(SNAP),
+      origin: null,
+      tab: null,
+      seen: null,
+    };
     expect(s.service.grant(s.key, { ...twice, owner: 'run:r1', helper: true })).toBe(false);
     const ran = s.control.ops().length;
     expect(code(await s.ask(SNAP, s.key, 'call_twice'))).toBe('consent-needed');
@@ -1067,6 +1074,7 @@ describe('browser broker: keys and grants', () => {
       sig: callSignature(shot),
       origin: null,
       tab: null,
+      seen: null,
       owner: 'run:r1',
       helper: true,
     });
@@ -1435,6 +1443,7 @@ describe('the browser endpoint folder and path', () => {
       sig: callSignature({ tool: 'browser_back' }),
       origin: null,
       tab: null,
+      seen: null,
       owner: 't',
     });
     expect(code(await askBroker({ endpoint, key }, { tool: 'browser_back' }, 'call_back'))).toBe('page');
@@ -1465,7 +1474,7 @@ describe('R9 C-1: a ref is good only on the agent tab its list came from', () =>
     for (const made of [CLICK, typing]) {
       const id = `call_r9_${made.tool}`;
       const grant = { toolCallId: id, tool: made.tool, sig: callSignature(made), origin: 'https://example.com' };
-      expect(s.service.grant(s.key, { ...grant, tab: null, owner: 't1' })).toBe(true);
+      expect(s.service.grant(s.key, { ...grant, tab: null, seen: null, owner: 't1' })).toBe(true);
       const parsed = parseBrowserResultText((await s.ask(made, s.key, id)).text);
       expect(parsed).toMatchObject({ kind: 'error', code: 'page-changed', reason: TAB_REPLACED_REASON, page: null });
     }
@@ -1476,11 +1485,11 @@ describe('R9 C-1: a ref is good only on the agent tab its list came from', () =>
     const s = await setup();
     const press: BrowserCall = { tool: 'browser_press', key: 'Enter' };
     const grant = { tool: press.tool, sig: callSignature(press), origin: 'https://example.com', owner: 't1' };
-    expect(s.service.grant(s.key, { ...grant, toolCallId: 'call_press_none', tab: null })).toBe(true);
+    expect(s.service.grant(s.key, { ...grant, toolCallId: 'call_press_none', tab: null, seen: null })).toBe(true);
     const parsed = parseBrowserResultText((await s.ask(press, s.key, 'call_press_none')).text);
     expect(parsed).toMatchObject({ kind: 'error', code: 'page-changed', reason: TAB_REPLACED_REASON, page: null });
     expect(s.control.calls).toEqual([]);
-    expect(s.service.grant(s.key, { ...grant, toolCallId: 'call_press_tab', tab: 4 })).toBe(true);
+    expect(s.service.grant(s.key, { ...grant, toolCallId: 'call_press_tab', tab: 4, seen: null })).toBe(true);
     expect(code(await s.ask(press, s.key, 'call_press_tab'))).toBe('page');
     expect(s.control.ops().map((r) => r.op)).toEqual([
       { kind: 'press', key: 'Enter', origin: 'https://example.com', tab: 4 },
@@ -1517,7 +1526,13 @@ describe('R9 C-1: a ref is good only on the agent tab its list came from', () =>
     // The click of an owner the close did not stop goes to MAIN with the tab it came from, and MAIN decides.
     const clickId = s.allow(CLICK, 't2');
     await s.ask(CLICK, s.key, clickId);
-    expect(s.control.ops().at(-1)?.op).toEqual({ kind: 'click', ref: 5, origin: 'https://example.com', tab: 1 });
+    expect(s.control.ops().at(-1)?.op).toEqual({
+      kind: 'click',
+      ref: 5,
+      origin: 'https://example.com',
+      tab: 1,
+      seen: null,
+    });
   });
 
   it('R9 C-1: an answer whose list names no tab, or a tab that is no whole number from 1, is not an answer', async () => {

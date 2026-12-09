@@ -82,6 +82,7 @@ import { callSignature } from '../browser-host/broker.js';
 import { ledgerAdds, type LedgerAdd } from '../browser-host/format.js';
 import type { BrowserSource } from '../browser-host/service.js';
 import type { BrowserCall } from '../browser/args.js';
+import type { RefSeen } from '../browser/main-wire.js';
 import {
   allowedCommands,
   checkCommand,
@@ -932,6 +933,8 @@ interface BrowserAsk {
   origin: string;
   /** A click, type or press: the agent tab it acts on, as the card opened; null when none was known. */
   tab: number | null;
+  /** A click or type: its ref as the card showed it; null for any other call, or a ref no list showed. */
+  seen: RefSeen | null;
   /** The request's tool call id: the grant an allow mints is bound to it. */
   toolCallId: string;
   /** The request: the move to Bypass writes its history line as for a new one. */
@@ -2208,7 +2211,7 @@ export class AgentHost {
       this.replacedBrowser(session, interactionId, open, 'cancelled');
       return false;
     }
-    this.grantBrowser(session, ask.owner, ask.toolCallId, ask.call, now.origin, ask.tab);
+    this.grantBrowser(session, ask.owner, ask.toolCallId, ask.call, now.origin, ask.tab, ask.seen);
     this.settleInteraction(session, interactionId, ALLOW_ONCE_ANSWER, 'answered');
     this.opts.listener?.onModeMarked?.(session.id, mark);
     return true;
@@ -2357,7 +2360,15 @@ export class AgentHost {
     }
     const kind = open.interaction.ask;
     if (kind === 'act') this.browserOwner(session, ask.owner).origins.set(ask.origin, 'allow');
-    this.grantBrowser(session, ask.owner, ask.toolCallId, ask.call, kind === 'open' ? null : ask.origin, ask.tab);
+    this.grantBrowser(
+      session,
+      ask.owner,
+      ask.toolCallId,
+      ask.call,
+      kind === 'open' ? null : ask.origin,
+      ask.tab,
+      ask.seen,
+    );
     this.settleInteraction(session, interactionId, ALLOW_ONCE_ANSWER, 'answered');
   }
 
@@ -5509,6 +5520,16 @@ export class AgentHost {
     return call !== null && isBrowserAct(call) ? (this.opts.browser?.refTab(session.id) ?? null) : null;
   }
 
+  /**
+   * A click's or type's ref as the newest list of the host's tab showed it, now (the tab of {@link actTab}); null for
+   * any other call, or a ref no list showed.
+   */
+  private actSeen(session: HostSession, call: BrowserCall | null): RefSeen | null {
+    if (call === null || (call.tool !== 'browser_click' && call.tool !== 'browser_type')) return null;
+    const ref = this.opts.browser?.describeRef(session.id, call.ref) ?? null;
+    return ref === null ? null : { role: ref.role, name: ref.name };
+  }
+
   private browserOwner(session: HostSession, owner: string): BrowserOwnerState {
     let state = session.browserOwners.get(owner);
     if (state === undefined) {
@@ -5521,7 +5542,8 @@ export class AgentHost {
   /**
    * One allowed browser call may run, once, for `owner`: its grant is in the broker before the agent hears the allow,
    * bound to `toolCallId`, the id of the request the allow answers. `tab`: the agent tab a click, type or press acts
-   * on. A `helper`'s grant gets no screenshot: the app does not know the helper's model.
+   * on; `seen`: a click's or type's ref as the model's list or the user's card showed it. A `helper`'s grant gets no
+   * screenshot: the app does not know the helper's model.
    */
   private grantBrowser(
     session: HostSession,
@@ -5530,10 +5552,11 @@ export class AgentHost {
     call: BrowserCall | null,
     origin: string | null,
     tab: number | null,
+    seen: RefSeen | null,
     helper = false,
   ): void {
     if (call === null || session.browserKey === null) return;
-    const grant = { toolCallId, tool: call.tool, sig: callSignature(call), origin, tab, owner };
+    const grant = { toolCallId, tool: call.tool, sig: callSignature(call), origin, tab, seen, owner };
     this.opts.browser?.grant(session.browserKey, helper ? { ...grant, helper: true } : grant);
   }
 
@@ -5564,6 +5587,7 @@ export class AgentHost {
           call,
           decision.origin,
           this.actTab(session, call),
+          this.actSeen(session, call),
         );
         return ALLOW_ONCE_ANSWER;
       case 'deny': {
@@ -5596,6 +5620,7 @@ export class AgentHost {
       call.tool === 'browser_click' || call.tool === 'browser_type'
         ? (this.opts.browser?.describeRef(session.id, call.ref) ?? null)
         : null;
+    const seen = ref === null ? null : { role: ref.role, name: ref.name };
     const interaction: BrowserInteraction = {
       ...browserInteraction(randomUUID(), req.toolCallId, ask, origin, call, ref, needles),
       openedAt: this.now(),
@@ -5605,6 +5630,7 @@ export class AgentHost {
       owner: browserOwnerId(owner),
       origin,
       tab: this.actTab(session, call),
+      seen,
       toolCallId: req.toolCallId,
       req,
     });
@@ -5679,7 +5705,15 @@ export class AgentHost {
       if (written) this.withdraw(session, mark);
       return MOVED;
     }
-    this.grantBrowser(session, id, req.toolCallId, call, now.origin, this.actTab(session, call));
+    this.grantBrowser(
+      session,
+      id,
+      req.toolCallId,
+      call,
+      now.origin,
+      this.actTab(session, call),
+      this.actSeen(session, call),
+    );
     this.opts.listener?.onModeMarked?.(session.id, mark);
     return ALLOW_ONCE_ANSWER;
   }
@@ -5771,6 +5805,7 @@ export class AgentHost {
         ? (this.opts.browser?.pageOrigin(session.id) ?? null)
         : null;
     const tab = this.actTab(session, helperBrowser);
+    const seenRef = this.actSeen(session, helperBrowser);
     const ask: Ask = {
       proc,
       session,
@@ -5825,6 +5860,7 @@ export class AgentHost {
             helperBrowser,
             origin,
             tab,
+            seenRef,
             requester !== null,
           );
         return answer;

@@ -1,7 +1,7 @@
 /**
  * The host's side of `mlx_browser`: a local socket that runs a browser call for a live session key only when the
  * host allowed that exact call. Every allow (no card, a card, Bypass) mints a single-use grant `{toolCallId, tool,
- * sig, origin, tab, owner}` here before the agent hears it, under the tool call id of the ACP permission request it
+ * sig, origin, tab, seen, owner}` here before the agent hears it, under the tool call id of the ACP permission request it
  * answered, stamped with the conversation's stop generation of that moment. The moment the call's frame reaches
  * `mlx_browser` the call is booked: the frame names that tool call id (`_meta["x.ai/toolCallId"]`), and the booking
  * takes the grant minted under it only when the grant's tool and signature are the frame's call, so it names the
@@ -36,6 +36,7 @@ import {
   replyLine,
   type BrokerReply,
 } from '../browser/broker-wire.js';
+import type { RefSeen } from '../browser/main-wire.js';
 import { formatErrorText, RUN_PAUSED_REASON, type BrowserErrorCode } from '../browser/result-text.js';
 import type { ChatMode } from '../types.js';
 
@@ -82,6 +83,11 @@ export interface BrowserGrant {
    * on no other tab.
    */
   tab: number | null;
+  /**
+   * For a click or type: its ref's control as the list the model saw showed it, or the card the user allowed; null for
+   * any other call, or a ref no list showed. MAIN acts only while the control still has this role and name.
+   */
+  seen: RefSeen | null;
   /** The turn id of a turn or wake, or `run:<runId>`. */
   owner: string;
   /**
@@ -100,6 +106,8 @@ export interface BrowserJob {
   origin: string | null;
   /** The agent tab a click, type or press acts on (its grant's). */
   tab: number | null;
+  /** A click's or type's ref as its grant names it. */
+  seen: RefSeen | null;
   /** The conversation's stop generation when the call was allowed (its grant minted): MAIN refuses it past that. */
   gen: number;
   call: BrowserCall;
@@ -129,6 +137,7 @@ interface Booking {
   owner: string;
   origin: string | null;
   tab: number | null;
+  seen: RefSeen | null;
   helper: boolean;
   gen: number;
   /** Booked while its owner's run waited: it never runs, whatever comes after. */
@@ -318,6 +327,7 @@ export class BrowserBroker {
       sig: grant.sig,
       origin: grant.origin,
       tab: grant.tab,
+      seen: grant.seen,
       owner: grant.owner,
       ...(grant.helper === true ? { helper: true as const } : {}),
       gen: this.opts.gen(facts.conv),
@@ -520,6 +530,7 @@ export class BrowserBroker {
       owner,
       origin: booking.origin,
       tab: booking.tab,
+      seen: booking.seen,
       gen: booking.gen,
       call,
     };
@@ -548,6 +559,7 @@ export class BrowserBroker {
       owner: grant.owner,
       origin: grant.origin,
       tab: grant.tab,
+      seen: grant.seen,
       helper: grant.helper === true,
       gen: grant.gen,
       paused: session.paused.has(grant.owner),

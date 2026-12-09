@@ -46,6 +46,16 @@ export const BROWSER_KEYS = [
 ] as const;
 export type BrowserKey = (typeof BROWSER_KEYS)[number];
 
+/**
+ * A ref's control as the model saw it: the role and name, unchanged, of the ref's `c` item in the newest list of its
+ * tab and document the host showed (a result's list or an error's fresh list); for a call allowed on a card, the one
+ * the card showed when it opened.
+ */
+export interface RefSeen {
+  role: string;
+  name: string;
+}
+
 export type AgentTabOp =
   | { kind: 'open'; url: string }
   | { kind: 'snapshot' }
@@ -55,10 +65,19 @@ export type AgentTabOp =
   | { kind: 'back' }
   /**
    * `tab`: the agent tab the ref came from ({@link AgentTabAnswer.tab}), for a press the one its grant named; MAIN acts
-   * on no other.
+   * on no other. `seen`: null when the host showed no item for the ref. Before the first input event MAIN builds the
+   * ref's item as its walk does: null or another role or name answers `page-changed` with a fresh list, no input sent.
    */
-  | { kind: 'click'; ref: number; origin: string; tab: number }
-  | { kind: 'type'; ref: number; text: string; press: 'Enter' | 'Tab' | null; origin: string; tab: number }
+  | { kind: 'click'; ref: number; origin: string; tab: number; seen: RefSeen | null }
+  | {
+      kind: 'type';
+      ref: number;
+      text: string;
+      press: 'Enter' | 'Tab' | null;
+      origin: string;
+      tab: number;
+      seen: RefSeen | null;
+    }
   | { kind: 'press'; key: BrowserKey; origin: string; tab: number }
   /**
    * The request's owner waits (a paused run, which may run again): drop it from the tab; with no owners left the tab

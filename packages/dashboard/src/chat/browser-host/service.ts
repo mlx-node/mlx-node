@@ -21,6 +21,7 @@ import {
   type AgentTabRequest,
   type AgentTabState,
   type BrowserControl,
+  type RefSeen,
   type Walk,
 } from '../browser/main-wire.js';
 import {
@@ -190,9 +191,14 @@ function refNumber(ref: string): number {
 
 /**
  * The op of a call; null for an act with no origin (no page was known when it was allowed), or a click, type or press
- * with no tab (no list of the page was known).
+ * with no tab (no list of the page was known). A click or type carries `seen`, its ref as its grant names it.
  */
-export function opOf(call: BrowserCall, origin: string | null, tab: number | null): AgentTabOp | null {
+export function opOf(
+  call: BrowserCall,
+  origin: string | null,
+  tab: number | null,
+  seen: RefSeen | null,
+): AgentTabOp | null {
   switch (call.tool) {
     case 'browser_open':
       return { kind: 'open', url: call.url };
@@ -207,11 +213,11 @@ export function opOf(call: BrowserCall, origin: string | null, tab: number | nul
     case 'browser_back':
       return { kind: 'back' };
     case 'browser_click':
-      return origin === null || tab === null ? null : { kind: 'click', ref: refNumber(call.ref), origin, tab };
+      return origin === null || tab === null ? null : { kind: 'click', ref: refNumber(call.ref), origin, tab, seen };
     case 'browser_type':
       return origin === null || tab === null
         ? null
-        : { kind: 'type', ref: refNumber(call.ref), text: call.text, press: call.press, origin, tab };
+        : { kind: 'type', ref: refNumber(call.ref), text: call.text, press: call.press, origin, tab, seen };
     case 'browser_press':
       return origin === null || tab === null ? null : { kind: 'press', key: call.key, origin, tab };
   }
@@ -377,7 +383,7 @@ export class BrowserService implements BrowserSource {
 
   /** One call the broker let through: sent to MAIN, held while the user has the tab, then written as text. */
   async run(job: BrowserJob, signal: AbortSignal): Promise<BrokerReply> {
-    const op = opOf(job.call, job.origin, job.tab);
+    const op = opOf(job.call, job.origin, job.tab, job.seen);
     if (op === null) {
       return textReply(
         job.origin === null ? formatErrorText('no-tab') : formatErrorText('page-changed', TAB_REPLACED_REASON),

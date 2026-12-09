@@ -129,6 +129,7 @@ function allow(call: BrowserCall, toolCallId: string): void {
     sig: callSignature(call),
     origin: 'https://example.com',
     tab: 1,
+    seen: null,
     owner: 't1',
   });
 }
@@ -273,7 +274,7 @@ describe('mlx_browser over stdio', () => {
     expect(parseBrowserResultText(shot.content[0]!.text!)).toMatchObject({ kind: 'shot', image: '1280x720' });
     expect(ops.map((r) => r.op)).toEqual([
       { kind: 'open', url: 'https://example.com/' },
-      { kind: 'click', ref: 5, origin: 'https://example.com', tab: 1 },
+      { kind: 'click', ref: 5, origin: 'https://example.com', tab: 1, seen: null },
       { kind: 'screenshot' },
     ]);
   });
@@ -443,6 +444,7 @@ describe('mlx_browser cancellation', () => {
         sig: callSignature(c),
         origin: 'https://example.com',
         tab: 1,
+        seen: null,
         owner: 'run:r1',
       });
     }
@@ -519,6 +521,7 @@ describe('mlx_browser cancellation', () => {
         sig: callSignature(c),
         origin: 'https://example.com',
         tab: 1,
+        seen: null,
         owner,
       });
     };
@@ -649,6 +652,7 @@ describe('mlx_browser and Stop', () => {
         sig: callSignature(c),
         origin: 'https://example.com',
         tab: 1,
+        seen: null,
         owner,
       });
     };
@@ -743,6 +747,7 @@ describe('mlx_browser and Stop', () => {
         sig: callSignature(c),
         origin: 'https://example.com',
         tab: 1,
+        seen: null,
         owner,
       });
     };
@@ -857,6 +862,7 @@ describe('mlx_browser and Stop', () => {
         sig: callSignature(c),
         origin: 'https://example.com',
         tab: 1,
+        seen: null,
         owner,
       });
     };
@@ -966,6 +972,7 @@ describe('mlx_browser and Stop', () => {
         sig: callSignature(snap),
         origin: 'https://example.com',
         tab: 1,
+        seen: null,
         owner: 'run:r1',
       });
     };
@@ -1108,6 +1115,7 @@ describe('mlx_browser and Stop', () => {
       sig: callSignature(click),
       origin: 'https://example.com',
       tab: 1,
+      seen: null,
       owner: 'run:r1',
       helper: true,
     });
@@ -1167,6 +1175,7 @@ describe('mlx_browser grant binding', () => {
         sig: callSignature(c),
         origin: 'https://example.com',
         tab: 1,
+        seen: null,
         owner,
         ...(helper ? { helper: true as const } : {}),
       });
@@ -1230,6 +1239,7 @@ describe('mlx_browser grant binding', () => {
       sig: callSignature(snap),
       origin: null,
       tab: null,
+      seen: null,
       owner: 't1',
     });
     const server = serve(host, idKey);
@@ -1295,6 +1305,7 @@ describe('mlx_browser late cancel', () => {
         sig: callSignature(c),
         origin: 'https://example.com',
         tab: 1,
+        seen: null,
         owner,
       });
     };
