@@ -768,10 +768,17 @@ function containers(html: string, work: Work, browser: boolean): Container[] {
   return found;
 }
 
+/** Where the comment or other `<!`/`<?` declaration at `start` ends, as {@link scan} skips it. */
+function declarationEnd(html: string, start: number): number {
+  const marker = html.startsWith('<!--', start) ? '-->' : '>';
+  const close = html.indexOf(marker, start + 2);
+  return close === -1 ? html.length : close + marker.length;
+}
+
 /**
- * `open`: a browser read's foreign content inside `name` ({@link Open}), where a raw-text element ends only by
- * {@link rawTextSpan}; undefined for a `web_fetch` read. `name` is never a raw-text element. One frame per nested
- * skipped element: keep its locals few, or a shallower nesting overflows the stack.
+ * `open`: a browser read's foreign content inside `name` ({@link Open}), where a comment holds no markup and a raw-text
+ * element ends only by {@link rawTextSpan}; undefined for a `web_fetch` read. `name` is never a raw-text element. One
+ * frame per nested skipped element: keep its locals few, or a shallower nesting overflows the stack.
  */
 function matchingClose(
   html: string,
@@ -787,6 +794,10 @@ function matchingClose(
   while (at < html.length && at < work.stop && spend(work)) {
     const start = html.indexOf('<', at);
     if (start === -1) return null;
+    if (open !== undefined && (html.startsWith('<!', start) || html.startsWith('<?', start))) {
+      at = declarationEnd(html, start);
+      continue;
+    }
     const tag = tagAt(html, start, true, work);
     if (tag === null || tag.name === '') {
       at = start + 1;

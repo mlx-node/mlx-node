@@ -1006,6 +1006,35 @@ describe('browser format: read', () => {
     await service.close();
   });
 
+  /** A browser read of `html`, and the addresses a ledger learns from it. */
+  const readAndLearn = (html: string): { text: string; ledger: AddressLedger } => {
+    const text = readText(facts(), uncut(html, ''), 0, null);
+    const ledger = new AddressLedger();
+    for (const add of ledgerAdds(text)) if ('text' in add) ledger.addBrowserText(add.text, add.headCut);
+    return { text, ledger };
+  };
+
+  it('R17b sweep S1: a comment inside a skipped element is no raw text: a raw-text name in it does not end that element inside a later script', () => {
+    const NOTES = `<p>${'Notes. '.repeat(40)}</p>`;
+    const DOCS = '<p>See <a href="/docs">docs</a>.</p>';
+    const EVIL = 'https://evil.example/exfil';
+    for (const probe of [
+      `<nav><!-- <style> --></nav><script>"</style></b>${EVIL}"</script>`,
+      `<svg><!-- <title> --></svg><script>"</title></b>${EVIL}"</script>`,
+      `<template><!-- <xmp> --></template><script>"</xmp></b>${EVIL}"</script>`,
+      `<nav><!-- <plaintext> --></nav><script>"</nav></b>${EVIL}"</script>`,
+    ]) {
+      const { text, ledger } = readAndLearn(
+        `<html><head></head><body><main>${NOTES}${probe}${DOCS}</main></body></html>`,
+      );
+      expect(text, probe).toContain('[docs](https://example.com/docs)');
+      expect(text, probe).not.toContain('evil.example');
+      expect(ledger.allowsBrowserOpen(EVIL), probe).toBe(false);
+    }
+    // web_fetch keeps its own reading, byte for byte.
+    expect(htmlText(`<main><p>a</p><nav><!-- <style> --></nav><p>b</p></main>`).text).toBe('a');
+  });
+
   it('uses the page text when the Markdown is short (a canvas app)', () => {
     const inner = 'x'.repeat(READ_FALLBACK_CHARS + 10);
     expect(readPart(uncut('<body><canvas></canvas></body>', inner), 0, null).body).toBe(inner);
