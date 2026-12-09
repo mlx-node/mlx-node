@@ -195,17 +195,19 @@ describe('agent partition and attach', () => {
     });
   });
 
-  it('pairs a guest with the pending ticket only when it is in the ticket session', () => {
+  it('pairs a guest with the pending ticket only when it is in the ticket session and was made for its claim', () => {
     const queue = createAttachQueue();
+    const claim = { doc: 'd'.repeat(32), floor: 4 };
     expect(queue.begin({ ticket, partition: 'agent-1111111111111111', conv: 'c' })).toBe(true);
     expect(queue.begin({ ticket: 'cd'.repeat(16), partition: 'agent-2222222222222222', conv: 'd' })).toBe(false);
-    expect(queue.pair(() => true)).toBeNull();
-    expect(queue.take('cd'.repeat(16))).toBeNull();
-    expect(queue.take(ticket)).toBe('agent-1111111111111111');
-    expect(queue.take(ticket)).toBeNull();
-    expect(queue.pair((partition) => partition === WEB_PARTITION)).toBeNull();
+    expect(queue.pair(5, () => true)).toBeNull();
+    expect(queue.take('cd'.repeat(16), claim)).toBeNull();
+    expect(queue.take(ticket, claim)).toBe('agent-1111111111111111');
+    expect(queue.take(ticket, claim)).toBeNull();
+    expect(queue.pair(5, (partition) => partition === WEB_PARTITION)).toBeNull();
+    expect(queue.pair(4, () => true)).toBeNull();
     expect(queue.pending()?.ticket).toBe(ticket);
-    expect(queue.pair((partition) => partition === 'agent-1111111111111111')?.conv).toBe('c');
+    expect(queue.pair(5, (partition) => partition === 'agent-1111111111111111')?.conv).toBe('c');
     expect(queue.pending()).toBeNull();
   });
 
@@ -2712,6 +2714,10 @@ function fakeDriver(run: ReplyOf): Driver {
   };
 }
 
+/** The claim of a `<webview>` of the live dashboard document, and the guest made for it. */
+const CLAIM = { doc: 'd'.repeat(32), floor: 0 };
+const GUEST = 1;
+
 /**
  * The tab manager with a fake window: it plays the SPA by attaching a guest for each `open` and destroying the guest
  * of each `close`. `clear` answers the session clear once the call is recorded.
@@ -2733,9 +2739,10 @@ function harness(
       sent.push(message);
       if (message.type === 'open' && autoAttach) {
         queueMicrotask(() => {
-          const partition = tabs.takeTicket(message.ticket);
+          const partition = tabs.takeTicket(message.ticket, CLAIM);
           if (partition === null) return;
           const tab = tabs.attach(
+            GUEST,
             (p) => p === partition,
             () => fakeDriver(run),
           );
@@ -2800,14 +2807,16 @@ describe('agent tabs', () => {
     const opening = h.call('t1', open);
     await vi.waitFor(() => expect(h.ticketOf()).not.toBeNull());
     const ticket = h.ticketOf()!;
-    expect(h.tabs.takeTicket(ticket)).toBe(agentPartition('c1'));
+    expect(h.tabs.takeTicket(ticket, CLAIM)).toBe(agentPartition('c1'));
     expect(
       h.tabs.attach(
+        GUEST,
         (p) => p === WEB_PARTITION,
         () => fakeDriver(async () => okReply()),
       ),
     ).toBeNull();
     const bound = h.tabs.attach(
+      GUEST,
       (p) => p === agentPartition('c1'),
       () => fakeDriver(async () => okReply()),
     );
@@ -2833,7 +2842,7 @@ describe('agent tabs', () => {
       walk: null,
     });
     expect(h.sent.at(-1)).toEqual({ type: 'close', ticket: h.ticketOf() });
-    expect(h.tabs.takeTicket(h.ticketOf()!)).toBeNull();
+    expect(h.tabs.takeTicket(h.ticketOf()!, CLAIM)).toBeNull();
   });
 
   it('answers no-window with no window or a paired computer, and no-tab before open', async () => {
@@ -3218,8 +3227,9 @@ describe('agent tabs', () => {
     await h.call('t-b', open, 'b');
     h.setAutoAttach(false);
     const bind = (conv: string): void => {
-      const partition = h.tabs.takeTicket(h.ticketOf(conv)!)!;
+      const partition = h.tabs.takeTicket(h.ticketOf(conv)!, CLAIM)!;
       h.tabs.attach(
+        GUEST,
         (p) => p === partition,
         () => fakeDriver(async () => okReply()),
       );
@@ -3247,8 +3257,9 @@ describe('agent tabs', () => {
     }
     h.setAutoAttach(false);
     const bind = (conv: string): void => {
-      const partition = h.tabs.takeTicket(h.ticketOf(conv)!)!;
+      const partition = h.tabs.takeTicket(h.ticketOf(conv)!, CLAIM)!;
       h.tabs.attach(
+        GUEST,
         (p) => p === partition,
         () => fakeDriver(async () => okReply()),
       );
@@ -3451,9 +3462,10 @@ describe("P-5: an open waits until Peek of the dashboard's live document listens
         heard.push(message);
         if (message.type !== 'open') return;
         queueMicrotask(() => {
-          const partition = tabs.takeTicket(message.ticket);
+          const partition = tabs.takeTicket(message.ticket, CLAIM);
           if (partition !== null) {
             tabs.attach(
+              GUEST,
               (p) => p === partition,
               () => fakeDriver(async () => okReply()),
             );
@@ -3461,6 +3473,7 @@ describe("P-5: an open waits until Peek of the dashboard's live document listens
         });
       },
       (ticket) => tabs.unclaimed(ticket),
+      (gone) => tabs.documentGone(gone),
     );
     let ids = 0;
     const open = (conv: string): Promise<AgentTabReply> => {
@@ -3592,8 +3605,9 @@ describe('S-2: what happens while the user has the tab never reaches the agent',
     const opening = h.call('t1', open);
     await vi.waitFor(() => expect(h.ticketOf()).not.toBeNull());
     const ticket = h.ticketOf()!;
-    h.tabs.takeTicket(ticket);
+    h.tabs.takeTicket(ticket, CLAIM);
     const bound = h.tabs.attach(
+      GUEST,
       (p) => p === agentPartition('c1'),
       () => driver,
     )!;
@@ -3671,8 +3685,9 @@ describe("R11 Q-b: the file picker is caught only while the agent drives, so the
     const opening = h.call('t1', open);
     await vi.waitFor(() => expect(h.ticketOf()).not.toBeNull());
     const ticket = h.ticketOf()!;
-    h.tabs.takeTicket(ticket);
+    h.tabs.takeTicket(ticket, CLAIM);
     h.tabs.attach(
+      GUEST,
       (p) => p === agentPartition('c1'),
       () => driver,
     );
@@ -3751,8 +3766,9 @@ describe('P-2: the deadline of an op whose input went keeps that it may have gon
     const opening = h.call('t1', open);
     await vi.advanceTimersByTimeAsync(0);
     const ticket = h.ticketOf()!;
-    h.tabs.takeTicket(ticket);
+    h.tabs.takeTicket(ticket, CLAIM);
     h.tabs.attach(
+      GUEST,
       (p) => p === agentPartition('c1'),
       () => driver,
     );
@@ -3851,8 +3867,9 @@ async function slowTab(answers: Parameters<typeof heldCdp>[0] = {}) {
   const opening = h.call('t1', open);
   await vi.advanceTimersByTimeAsync(0);
   const ticket = h.ticketOf()!;
-  h.tabs.takeTicket(ticket);
+  h.tabs.takeTicket(ticket, CLAIM);
   h.tabs.attach(
+    GUEST,
     (p) => p === agentPartition('c1'),
     () => driver,
   );
@@ -4345,9 +4362,10 @@ describe('an open past its budget starts no page', () => {
     expect(reply()).toMatchObject({ ok: false, code: 'timeout' });
     await vi.advanceTimersByTimeAsync(1_000);
     const loads: string[] = [];
-    const partition = h.tabs.takeTicket(ticket);
+    const partition = h.tabs.takeTicket(ticket, CLAIM);
     if (partition !== null) {
       h.tabs.attach(
+        GUEST,
         (p) => p === partition,
         () => loadingDriver(loads),
       );
@@ -4363,9 +4381,10 @@ describe('an open past its budget starts no page', () => {
     const setup = new Promise<void>((resolve) => (setupDone = resolve));
     const loads: string[] = [];
     await vi.advanceTimersByTimeAsync(500);
-    const partition = h.tabs.takeTicket(ticket)!;
+    const partition = h.tabs.takeTicket(ticket, CLAIM)!;
     expect(
       h.tabs.attach(
+        GUEST,
         (p) => p === partition,
         () => loadingDriver(loads, setup),
       ),
@@ -4418,9 +4437,10 @@ describe('R8 P-3: a tab closed while it starts answers that it was closed', () =
     await vi.waitFor(() => expect(h.ticketOf()).not.toBeNull());
     const ticket = h.ticketOf()!;
     const attach = (): BoundTab | null => {
-      const partition = h.tabs.takeTicket(ticket);
+      const partition = h.tabs.takeTicket(ticket, CLAIM);
       if (partition === null) return null;
       return h.tabs.attach(
+        GUEST,
         (p) => p === partition,
         () => ({ ...fakeDriver(async () => okReply()), start }),
       );
@@ -4496,9 +4516,10 @@ describe('R9 P-2: a call that waited starts nothing once the window shows anothe
     const h = harness();
     h.setAutoAttach(false);
     const attach = (conv: string): BoundTab | null => {
-      const partition = h.tabs.takeTicket(h.ticketOf(conv)!);
+      const partition = h.tabs.takeTicket(h.ticketOf(conv)!, CLAIM);
       if (partition === null) return null;
       return h.tabs.attach(
+        GUEST,
         (p) => p === partition,
         () =>
           fakeDriver(async (op) => {
@@ -4582,21 +4603,34 @@ describe('R8 P-4: an open posted to a dashboard document a reload replaced goes 
     link = createPeekLink(
       (message) => heard.push({ message, doc }),
       (ticket) => tabs.unclaimed(ticket),
+      (gone) => tabs.documentGone(gone),
     );
     const opensIn = (load: string): Array<Extract<AgentTabMessage, { type: 'open' }>> =>
       heard.flatMap(({ message, doc: at }) => (message.type === 'open' && at === load ? [message] : []));
-    /** The document's `<webview>` asks to attach: `will-attach-webview` takes the ticket. */
-    const take = (load: string): string | null => {
+    /** The id of the newest guest; each `<webview>` that asks to attach gets the next one. */
+    let made = 0;
+    /**
+     * The document's `<webview>` asks to attach: `will-attach-webview` takes the ticket, and its guest is made with the
+     * next id.
+     */
+    const take = (load: string): { partition: string; guest: number } | null => {
       const ticket = opensIn(load).at(-1)?.ticket;
-      return ticket === undefined ? null : tabs.takeTicket(ticket);
+      if (ticket === undefined) return null;
+      const partition = tabs.takeTicket(ticket, { doc: load, floor: made });
+      if (partition === null) return null;
+      made += 1;
+      return { partition, guest: made };
     };
-    const consume = (load: string): void => {
-      const partition = take(load);
-      if (partition === null) return;
+    /** `did-attach-webview` of the guest `took` made. */
+    const bind = (took: { partition: string; guest: number }): BoundTab | null =>
       tabs.attach(
-        (p) => p === partition,
+        took.guest,
+        (p) => p === took.partition,
         () => fakeDriver(async () => okReply()),
       );
+    const consume = (load: string): void => {
+      const took = take(load);
+      if (took !== null) bind(took);
     };
     const reload = (load: string): void => {
       link!.leaving();
@@ -4623,7 +4657,11 @@ describe('R8 P-4: an open posted to a dashboard document a reload replaced goes 
       link!.loaded(load);
       link!.ready(load);
     };
-    return { tabs, open, opensIn, take, consume, reload, first, heard };
+    /** The document `load` is the one Peek posts reach from now on. */
+    const at = (load: string): void => {
+      doc = load;
+    };
+    return { tabs, link: link!, at, open, opensIn, take, bind, consume, reload, first, heard };
   }
 
   it('R8 P-4: the new document gets the open its document before never took, and the tab opens at once', async () => {
@@ -4658,12 +4696,78 @@ describe('R8 P-4: an open posted to a dashboard document a reload replaced goes 
     expect(await two).toMatchObject({ ok: true });
   });
 
-  it('R8 P-4: an open whose ticket the document before took is not posted again', async () => {
-    const { open, opensIn, take, reload, first } = reloading();
+  it('R14 P-4: an open whose ticket the document before took and never bound goes to the next document as a fresh ticket at once', async () => {
+    const { open, opensIn, take, bind, consume, reload, first } = reloading();
     first(LOAD_A);
-    void open('c1');
+    const one = open('c1');
     await vi.advanceTimersByTimeAsync(0);
-    expect(take(LOAD_A)).not.toBeNull();
+    const old = take(LOAD_A);
+    expect(old).not.toBeNull();
+    reload(LOAD_B);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opensIn(LOAD_B).map((m) => m.conv)).toEqual(['c1']);
+    expect(opensIn(LOAD_B)[0]!.ticket).not.toBe(opensIn(LOAD_A)[0]!.ticket);
+    // The old document's guest binding late takes nothing: its ticket is dead.
+    expect(bind(old!)).toBeNull();
+    // Another conversation's open waits for no stranded slot.
+    const two = open('c2');
+    await vi.advanceTimersByTimeAsync(0);
+    consume(LOAD_B);
+    await vi.advanceTimersByTimeAsync(0);
+    consume(LOAD_B);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await one).toMatchObject({ ok: true });
+    expect(await two).toMatchObject({ ok: true });
+  });
+
+  it('R14 P-4: a guest of the document before that binds after the next document took the fresh ticket is not the tab', async () => {
+    const { open, take, bind, reload, first } = reloading();
+    first(LOAD_A);
+    const one = open('c1');
+    await vi.advanceTimersByTimeAsync(0);
+    const old = take(LOAD_A)!;
+    reload(LOAD_B);
+    await vi.advanceTimersByTimeAsync(0);
+    const fresh = take(LOAD_B)!;
+    expect(bind(old)).toBeNull();
+    expect(bind(fresh)).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await one).toMatchObject({ ok: true });
+  });
+
+  it("R14 P-4: the fresh ticket also goes when the next document's preload names itself before the commit, or the window is new", async () => {
+    for (const swap of ['early preload', 'new window'] as const) {
+      const { link, at, opensIn, take, consume, first, open } = reloading();
+      first(LOAD_A);
+      const one = open('c1');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(take(LOAD_A)).not.toBeNull();
+      at(LOAD_B);
+      if (swap === 'early preload') {
+        link.leaving();
+        link.loaded(LOAD_B);
+        link.committed();
+      } else {
+        link.reset();
+        link.loaded(LOAD_B);
+      }
+      link.ready(LOAD_B);
+      await vi.advanceTimersByTimeAsync(0);
+      expect([swap, opensIn(LOAD_B).map((m) => m.conv)]).toEqual([swap, ['c1']]);
+      consume(LOAD_B);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(await one).toMatchObject({ ok: true });
+    }
+  });
+
+  it('R14 P-4: a reload after the guest bound posts no new open', async () => {
+    const { open, opensIn, consume, reload, first } = reloading();
+    first(LOAD_A);
+    const one = open('c1');
+    await vi.advanceTimersByTimeAsync(0);
+    consume(LOAD_A);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await one).toMatchObject({ ok: true });
     reload(LOAD_B);
     await vi.advanceTimersByTimeAsync(0);
     expect(opensIn(LOAD_B)).toEqual([]);

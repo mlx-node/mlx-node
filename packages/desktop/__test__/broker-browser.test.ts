@@ -348,9 +348,10 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
         sent.push(message);
         if (message.type !== 'open') return;
         queueMicrotask(() => {
-          const partition = tabs.takeTicket(message.ticket);
+          const partition = tabs.takeTicket(message.ticket, { doc: 'd'.repeat(32), floor: 0 });
           if (partition === null) return;
           const tab = tabs.attach(
+            1,
             (p) => p === partition,
             () => driver(run),
           );

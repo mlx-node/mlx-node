@@ -157,13 +157,24 @@ export function handBack(s: OwnerState): void {
   s.state = ownersState(s);
 }
 
+/** Who asked to attach with a ticket: the dashboard document whose `<webview>` asked, and the newest guest then. */
+export interface AttachClaim {
+  /** The load token of that document. */
+  doc: string;
+  /**
+   * The highest guest id when it asked: the guest made for the ask has a higher one, and a guest made before, as for
+   * an ask of a document a reload replaced, never binds.
+   */
+  floor: number;
+}
+
 /** The one agent tab waiting for its `<webview>` to attach. */
 export interface PendingAttach {
   ticket: string;
   partition: string;
   conv: string;
-  /** `will-attach-webview` took the ticket; it is good once. */
-  taken: boolean;
+  /** `will-attach-webview` took the ticket, good once; null before. */
+  claim: AttachClaim | null;
 }
 
 /**
@@ -173,11 +184,14 @@ export interface PendingAttach {
 export interface AttachQueue {
   pending(): PendingAttach | null;
   /** Starts waiting for `ticket`; false while another attach is pending. */
-  begin(attach: Omit<PendingAttach, 'taken'>): boolean;
+  begin(attach: Omit<PendingAttach, 'claim'>): boolean;
   /** `will-attach-webview` with this ticket: its partition, once; null for any other ticket. */
-  take(ticket: string): string | null;
-  /** `did-attach-webview`: the pending attach when this guest is in its session, else null and it keeps waiting. */
-  pair(inSession: (partition: string) => boolean): PendingAttach | null;
+  take(ticket: string, claim: AttachClaim): string | null;
+  /**
+   * `did-attach-webview` of `guest`: the pending attach when the guest was made for its claim and is in its session,
+   * else null and it keeps waiting.
+   */
+  pair(guest: number, inSession: (partition: string) => boolean): PendingAttach | null;
   /** Gives up the pending attach of `ticket`. */
   cancel(ticket: string): void;
 }
@@ -188,16 +202,17 @@ export function createAttachQueue(): AttachQueue {
     pending: () => current,
     begin(attach) {
       if (current !== null) return false;
-      current = { ...attach, taken: false };
+      current = { ...attach, claim: null };
       return true;
     },
-    take(ticket) {
-      if (current === null || current.ticket !== ticket || current.taken) return null;
-      current.taken = true;
+    take(ticket, claim) {
+      if (current === null || current.ticket !== ticket || current.claim !== null) return null;
+      current.claim = claim;
       return current.partition;
     },
-    pair(inSession) {
-      if (current === null || !current.taken || !inSession(current.partition)) return null;
+    pair(guest, inSession) {
+      if (current === null || current.claim === null || guest <= current.claim.floor) return null;
+      if (!inSession(current.partition)) return null;
       const paired = current;
       current = null;
       return paired;
@@ -263,11 +278,20 @@ export interface AgentTabs {
   /** The Control Panel exited: in-flight ops end, every tab goes idle and stays for the next one. */
   childGone(): void;
   /** `will-attach-webview` for `agent:<ticket>`: the conversation's partition, once, or null. */
-  takeTicket(ticket: string): string | null;
+  takeTicket(ticket: string, claim: AttachClaim): string | null;
   /** The open of `ticket` waits for its `<webview>`, and none has asked to attach with it yet. */
   unclaimed(ticket: string): boolean;
-  /** `did-attach-webview`: binds the guest when it is in the pending ticket's session. */
-  attach(inSession: (partition: string) => boolean, bind: (pending: PendingAttach) => Driver): BoundTab | null;
+  /** `did-attach-webview` of `guest`: binds it when it was made for the pending ticket's claim, in its session. */
+  attach(
+    guest: number,
+    inSession: (partition: string) => boolean,
+    bind: (pending: PendingAttach) => Driver,
+  ): BoundTab | null;
+  /**
+   * The dashboard document `doc` is gone. An attach it claimed and never bound goes on with a fresh ticket, posted to
+   * the next document: the guest it asked for went with it.
+   */
+  documentGone(doc: string): void;
   /** The work mode of the conversation that owns a partition, or null. */
   modeOf(partition: string): 'chat' | 'work' | null;
   userAction(ticket: string, action: UserAction): void;
@@ -634,11 +658,13 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     });
     tab.attached = null;
     if (!bound || tab.bound === null) {
-      attachQueue.cancel(ticket);
+      // The open's ticket, or the fresh one a reload of the dashboard gave it.
+      const now = tab.ticket;
+      attachQueue.cancel(now ?? ticket);
       attachDone();
-      if (tab.ticket === ticket) {
+      if (now !== null) {
         tab.ticket = null;
-        host.send({ type: 'close', ticket });
+        host.send({ type: 'close', ticket: now });
       }
       // A close or Stop that came while the tab started is the answer, not the start it cut short.
       if (halted(tab, turn)) return fail('stopped');
@@ -915,15 +941,26 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
         forgetIfEmpty(tab);
       }
     },
-    takeTicket(ticket) {
-      return attachQueue.take(ticket);
+    takeTicket(ticket, claim) {
+      return attachQueue.take(ticket, claim);
     },
     unclaimed(ticket) {
       const pending = attachQueue.pending();
-      return pending !== null && pending.ticket === ticket && !pending.taken;
+      return pending !== null && pending.ticket === ticket && pending.claim === null;
     },
-    attach(inSession, bind) {
-      const pending = attachQueue.pair(inSession);
+    documentGone(doc) {
+      const pending = attachQueue.pending();
+      if (pending === null || pending.claim === null || pending.claim.doc !== doc) return;
+      const tab = tabs.get(pending.conv);
+      if (tab === undefined || tab.ticket !== pending.ticket) return;
+      attachQueue.cancel(pending.ticket);
+      const ticket = host.ticket();
+      attachQueue.begin({ ticket, partition: pending.partition, conv: pending.conv });
+      tab.ticket = ticket;
+      host.send({ type: 'open', ticket, conv: tab.conv, mode: tab.mode });
+    },
+    attach(guest, inSession, bind) {
+      const pending = attachQueue.pair(guest, inSession);
       if (pending === null) return null;
       const tab = tabs.get(pending.conv);
       if (tab === undefined || tab.ticket !== pending.ticket) return null;
