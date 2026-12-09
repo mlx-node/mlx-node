@@ -585,6 +585,61 @@ describe('browser format: read', () => {
     );
   });
 
+  it('R19 A-2: a read MAIN cut inside a pre keeps the log it read, pages it by offset and ends before the word the cut split', () => {
+    const log = Array.from({ length: 2_000 }, (_, i) => `line ${String(i)} of the build log`).join('\n');
+    const read: AgentTabRead = {
+      steps: [
+        ...p('Build output follows.'),
+        { t: 'open', tag: 'pre' },
+        { t: 'text', s: `${log}\nline 2000 of the bu` },
+      ],
+      cut: true,
+    };
+    const whole = `Build output follows.\n\n${log}\nline 2000 of the `;
+    const first = readPart(read, 0, null);
+    expect(first.body).toBe(whole.slice(0, READ_MAX_CHARS));
+    expect(first.part).toEqual({ kind: 'chars', start: 0, end: READ_MAX_CHARS, total: whole.length, cut: true });
+    expect(readText(facts(), read, 0, null).split('\n')[3]).toBe(
+      `part: characters 0-${String(READ_MAX_CHARS)} of ${String(whole.length)}; next offset ${String(READ_MAX_CHARS)}`,
+    );
+    const last = readPart(read, whole.length - 30, null);
+    expect(last.body).toBe(whole.slice(-30));
+    expect(
+      readText(facts(), read, whole.length - 30, null)
+        .split('\n')[3]!
+        .endsWith('; rest of page not read'),
+    ).toBe(true);
+  });
+
+  it('R19 A-2 sweep: a pre inside a pre keeps the text before it; a cut inside a list item, cell, heading or link label keeps its text', () => {
+    const nested: ReadStep[] = [
+      { t: 'open', tag: 'pre' },
+      { t: 'text', s: 'outer one\n' },
+      { t: 'open', tag: 'pre' },
+      { t: 'text', s: 'inner' },
+      { t: 'close', tag: 'pre' },
+      { t: 'text', s: '\nouter two' },
+      { t: 'close', tag: 'pre' },
+    ];
+    expect(stepsText(nested)).toBe('outer one\ninner\nouter two');
+    for (const [tag, written] of [
+      ['li', '- kept text'],
+      ['td', 'kept text'],
+      ['h2', '## kept text'],
+    ] as const) {
+      const read: AgentTabRead = {
+        steps: [
+          { t: 'open', tag },
+          { t: 'text', s: 'kept ' },
+          { t: 'link', href: 'https://a.example/x' },
+          { t: 'text', s: 'text cu' },
+        ],
+        cut: true,
+      };
+      expect(readPart(read, 0, null).body, tag).toBe(`${written} `);
+    }
+  });
+
   it('C-1: a read MAIN cut ends before the word the cut split and says the rest was not read; an uncut one says end of page', () => {
     const inner = `${'word '.repeat(50)}see https://shop.example/a\n\nBest deal: https://example.com`;
     const cut = readPart(textRead(inner, true), 0, null);

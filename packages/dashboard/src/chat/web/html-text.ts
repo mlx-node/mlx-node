@@ -653,15 +653,22 @@ function documentTitle(html: string): string {
  */
 export function stepsText(steps: readonly ReadStep[]): string {
   const blocks = new Blocks();
+  // A pre inside a pre is part of the outer one's text: its own start would drop the text before it.
+  let pres = 0;
   for (const step of steps) {
     switch (step.t) {
       case 'text':
         blocks.addReadText(step.s);
         break;
       case 'open':
+        if (step.tag === 'pre' && pres++ > 0) break;
         blocks.begin(step.tag);
         break;
       case 'close':
+        if (step.tag === 'pre') {
+          pres = Math.max(0, pres - 1);
+          if (pres > 0) break;
+        }
         blocks.finish(step.tag);
         break;
       case 'link':
@@ -672,7 +679,8 @@ export function stepsText(steps: readonly ReadStep[]): string {
         break;
     }
   }
-  blocks.end();
+  // A walk MAIN cut inside a pre ends with its text not yet written.
+  blocks.finish('pre');
   return blocks.text.trim();
 }
 
