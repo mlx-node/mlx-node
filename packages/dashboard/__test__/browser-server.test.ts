@@ -663,10 +663,13 @@ describe('mlx_browser and Stop', () => {
       server.write(callFor(1, 'browser_click', { ref: 'e5' }, 'call_1'));
       await settle(() => holds.length === 1, 5_000);
       expect(holds).toEqual([true]);
+      // Call 2's reserve is the next host read: once it is in, call 2 is booked before the Stop.
+      const base = asked;
       server.write(
         `${callFor(2, 'browser_click', { ref: 'e7' }, 'call_2')}${frame({ jsonrpc: '2.0', id: 9, method: 'ping' })}`,
       );
-      await settle(() => server.replies().has(9) && asked >= 2, 2_000);
+      await settle(() => server.replies().has(9) && asked > base, 2_000);
+      expect(asked).toBeGreaterThan(base);
       mainGen = 1;
       for (const listener of listeners) listener({ conv: 'c1', kind: 'stop', gen: 1, owners: [] });
       await settle(() => server.replies().has(2), 5_000);
@@ -1315,10 +1318,13 @@ describe('mlx_browser late cancel', () => {
     try {
       server.write(callFor(1, 'browser_click', { ref: 'e5' }, 'call_1'));
       await settle(() => seen.length === 1, 5_000);
+      // Call 2's reserve is the next host read: once it is in, the cancel below comes after its booking.
+      const base = asked;
       server.write(
         `${callFor(2, 'browser_snapshot', {}, 'call_2')}${frame({ jsonrpc: '2.0', id: 9, method: 'ping' })}`,
       );
-      await settle(() => server.replies().has(9) && asked >= 2, 2_000);
+      await settle(() => server.replies().has(9) && asked > base, 2_000);
+      expect(asked).toBeGreaterThan(base);
       server.write(
         frame({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2, reason: 'stopped' } }),
       );
@@ -1327,7 +1333,7 @@ describe('mlx_browser late cancel', () => {
       server.write(
         `${callFor(3, 'browser_snapshot', {}, 'call_3')}${frame({ jsonrpc: '2.0', id: 10, method: 'ping' })}`,
       );
-      await settle(() => server.replies().has(10) && asked >= 3, 2_000);
+      await settle(() => server.replies().has(10), 2_000);
       release();
       await settle(() => server.replies().has(3), 5_000);
       await server.end();
