@@ -14,6 +14,7 @@ import type {
   AgentTabReply,
   AgentTabRequest,
   Walk,
+  WalkItem,
 } from '../../dashboard/src/chat/browser/main-wire.js';
 import {
   coveredReason,
@@ -427,7 +428,6 @@ function fakePage(over: Partial<GuestPage> = {}): GuestPage {
     canGoBack: () => false,
     backUrl: () => null,
     goBack: () => undefined,
-    windowActive: () => true,
     ...over,
   };
 }
@@ -924,6 +924,130 @@ describe("a read fits the Control Panel's reply limit", () => {
   });
 });
 
+describe("R9 P-4: a page's own title or address never makes the Control Panel drop a reply", () => {
+  const HUGE = limits.REPLY_MAX_CHARS + 1;
+
+  /**
+   * A search field under the real page agent on a happy-dom page; typing into it sets the document's title to
+   * {@link HUGE} characters. The guest's own title and address are Chromium's: at most 4,096 and 2 MiB characters.
+   */
+  function titledPage() {
+    const win = new Window({ url: 'https://example.com/' });
+    win.document.title = 'Search';
+    win.document.body.innerHTML = '<input id="q" aria-label="Search"><p>Results</p>';
+    win.document.querySelector('#q')!.addEventListener('input', () => {
+      win.document.title = 'T'.repeat(HUGE);
+    });
+    const measure: Measure = {
+      box: () => ({ left: 10, top: 10, width: 100, height: 20 }),
+      view: () => ({ w: 1000, h: 800, x: 0, y: 0 }),
+      shown: () => true,
+      cursor: () => 'auto',
+      at: () => null,
+      reveal: () => undefined,
+      scrolls: () => false,
+    };
+    let agent: PageAgent | null = null;
+    const send = async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+      if (method !== 'Runtime.evaluate') return {};
+      const expression = String(params.expression);
+      if (expression.includes('globalThis.__mlx =')) {
+        agent = pageAgent(win as unknown as globalThis.Window & typeof globalThis, PAGE_CAPS, measure);
+        return { result: { value: agent.doc } };
+      }
+      if (expression.startsWith('__mlx.quiet(')) return { result: { value: true } };
+      // oxlint-disable-next-line no-implied-eval -- runs MAIN's expression on the page agent, as the isolated world does.
+      const ran = new Function('__mlx', `return ${expression};`)(agent) as unknown;
+      return { result: { value: ran } };
+    };
+    const page = fakePage({
+      url: () => win.location.href.slice(0, 2 * 1024 * 1024),
+      title: () => win.document.title.slice(0, 4_096),
+    });
+    const driver = createDriver({
+      cdp: { send, sendNow: send, ready: async () => undefined },
+      page,
+      mode: () => 'chat',
+      dark: () => false,
+    });
+    return { win, driver };
+  }
+
+  it('R9 P-4: a type whose page sets a huge title answers a result the Control Panel reads', async () => {
+    const { driver } = titledPage();
+    const control = fakeControl();
+    const listed = await driver.run(snapshot, control);
+    const search = listed.walk?.items.find((item) => item.t === 'c' && item.name === 'Search');
+    if (search === undefined || search.t !== 'c') throw new Error('no search field');
+    const reply = await driver.run(
+      { kind: 'type', ref: search.ref, text: 'cats', press: null, origin: 'https://example.com', tab: 1 },
+      fakeControl({ next: control.next }),
+    );
+    expect(reply).toMatchObject({ ok: true, page: { target: { name: 'Search' } } });
+    expect(readAgentTabReply(reply)).toEqual(reply);
+    if (!reply.ok) throw new Error('type failed');
+    expect(reply.page.title).toBe('T'.repeat(4_096));
+    expect(reply.walk).not.toBeNull();
+  });
+
+  it('R9 P-4: a read of a page with a huge title answers a result the Control Panel reads', async () => {
+    const { win, driver } = titledPage();
+    win.document.title = 'T'.repeat(HUGE);
+    const reply = await driver.run({ kind: 'read' }, fakeControl());
+    expect(readAgentTabReply(reply)).toEqual(reply);
+    expect(reply).toMatchObject({ ok: true, page: { title: 'T'.repeat(4_096) }, read: { text: 'Results' } });
+  });
+
+  it('R9 P-4: a snapshot of a page whose address grew past 2 MiB answers a result the Control Panel reads', async () => {
+    const { win, driver } = titledPage();
+    win.history.pushState(null, '', `/?${'q'.repeat(HUGE)}`);
+    const reply = await driver.run(snapshot, fakeControl());
+    expect(readAgentTabReply(reply)).toEqual(reply);
+    if (!reply.ok) throw new Error('snapshot failed');
+    expect(reply.page.url.length).toBe(2 * 1024 * 1024);
+    expect(reply.walk).not.toBeNull();
+  });
+
+  it('R9 P-4: MAIN cuts a list past the room its facts leave from its end, and marks it cut', async () => {
+    const url = `https://example.com/?${'q'.repeat(2 * 1024 * 1024 - 'https://example.com/?'.length)}`;
+    const item = (ref: number): WalkItem => ({
+      t: 'c',
+      ref,
+      role: 'button',
+      name: 'n'.repeat(200_000),
+      hint: null,
+      states: [],
+      value: null,
+      options: null,
+      more: 0,
+      pos: 'v',
+      sec: 0,
+    });
+    const walk: Walk = { ...WALK, items: Array.from({ length: 10 }, (_, i) => item(i + 1)) };
+    const { cdp } = fakeCdp();
+    const big: Cdp = {
+      ...cdp,
+      send: (method, params = {}) =>
+        method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.walk(')
+          ? Promise.resolve({ result: { value: { walk, next: 11, url, title: 'Example' } } })
+          : cdp.send(method, params),
+    };
+    const driver = createDriver({
+      cdp: big,
+      page: fakePage({ url: () => url }),
+      mode: () => 'chat',
+      dark: () => false,
+    });
+    const reply = await driver.run(snapshot, fakeControl());
+    expect(readAgentTabReply(reply)).toEqual(reply);
+    if (!reply.ok || reply.walk === null) throw new Error('no list');
+    expect(reply.walk.cut).toBe(true);
+    expect(reply.walk.items.map((i) => (i.t === 'c' ? i.ref : 0))).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  });
+});
+
 describe('C-1: a read MAIN cut inside an address teaches the ledger no part of it', () => {
   const SPLIT = 'https://example.com.au/deal';
   const WHOLE = 'https://shop.example/a';
@@ -1202,6 +1326,78 @@ describe('a click checks again right before the press', () => {
     expect(await pending).toMatchObject({ ok: false, code: 'timeout' });
     const mouse = sent.filter((s) => s.method === 'Input.dispatchMouseEvent').map((s) => s.params.type);
     expect(mouse).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
+  });
+
+  const isRelease = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased';
+
+  it('R9 P-3: answers that the click was sent, not clicked, when only the release misses its ack and the next walk works', async () => {
+    vi.useFakeTimers();
+    const { cdp, sent, hold } = heldCdp();
+    hold(isRelease);
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(click, fakeControl({ next: 9 }));
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await pending).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
+    const mouse = sent.filter((s) => s.method === 'Input.dispatchMouseEvent').map((s) => s.params.type);
+    expect(mouse).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
+  });
+
+  /** A debugger like {@link heldCdp} whose `method` of type `type` fails with an error that is not a timeout. */
+  function failingCdp(method: string, type: string) {
+    const held = heldCdp();
+    const cdp: Cdp = {
+      ...held.cdp,
+      send: (m, params = {}) =>
+        m === method && params.type === type ? Promise.reject(new Error('Target closed')) : held.cdp.send(m, params),
+    };
+    return { ...held, cdp };
+  }
+
+  it('R9 M4: answers that the click was sent when the press fails with no ack', async () => {
+    const { cdp } = failingCdp('Input.dispatchMouseEvent', 'mousePressed');
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    expect(await driver.run(click, fakeControl({ next: 9 }))).toMatchObject({
+      ok: false,
+      code: 'timeout',
+      reason: SENT_TIMEOUT_REASON,
+    });
+  });
+
+  it('R9 M4: answers that the key was sent when its key down fails with no ack', async () => {
+    const { cdp } = failingCdp('Input.dispatchKeyEvent', 'keyDown');
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+    expect(await driver.run(press, fakeControl({ focus: async () => 'f-1' }))).toMatchObject({
+      ok: false,
+      code: 'timeout',
+      reason: SENT_TIMEOUT_REASON,
+    });
+  });
+
+  it('R9 M4: still answers failed when the hover before the press fails, since nothing was pressed', async () => {
+    const { cdp, was } = failingCdp('Input.dispatchMouseEvent', 'mouseMoved');
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    expect(await driver.run(click, fakeControl({ next: 9 }))).toMatchObject({
+      ok: false,
+      code: 'failed',
+      reason: null,
+    });
+    expect(was('Input.dispatchMouseEvent', 'mousePressed')).toBe(false);
+  });
+
+  it('R9 P-3: answers sent-stopped when Stop came while the release waited for its ack', async () => {
+    vi.useFakeTimers();
+    const { cdp, sent, hold } = heldCdp();
+    hold(isRelease);
+    let gate: 'stopped' | null = null;
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(click, fakeControl({ next: 9, gate: () => gate }));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(sent.some((s) => isRelease(s.method, s.params))).toBe(true);
+    gate = 'stopped';
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await pending).toMatchObject({ ok: false, code: 'sent-stopped' });
   });
 
   it('sends no release into a new document that came while the press waited for its ack', async () => {
@@ -1811,10 +2007,9 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
   /**
    * A search form under the real page agent on a happy-dom page, its field focused. `hold(match)` keeps the next
    * command `match` takes until its release runs. `blur()` takes the focus from the document and leaves its active
-   * element as it was, as a page does when another tab of the window takes the focus. `windowActive`: what MAIN knows
-   * of the window.
+   * element as it was, as a page does when another tab of the window or another app takes the focus.
    */
-  function focusedField(windowActive: boolean) {
+  function focusedField() {
     const win = new Window({ url: 'https://example.com/' });
     win.document.body.innerHTML = '<form id="a"><input id="q" aria-label="Search"><button>Search</button></form>';
     let owns = true;
@@ -1852,7 +2047,7 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
     };
     const driver = createDriver({
       cdp: { send, sendNow: send, ready: async () => undefined },
-      page: fakePage({ windowActive: () => windowActive }),
+      page: fakePage(),
       mode: () => 'chat',
       dark: () => false,
     });
@@ -1870,7 +2065,7 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
   const described = (method: string): boolean => method === 'DOM.describeNode';
 
   it('R8 P-1: presses no Enter when the page lost the focus while the focused node was described', async () => {
-    const page = focusedField(true);
+    const page = focusedField();
     page.focusField();
     const release = page.hold(described);
     const keyDone = vi.fn();
@@ -1884,7 +2079,7 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
   });
 
   it('R8 P-1: types but presses no Enter when the page lost the focus while the typed field was described', async () => {
-    const page = focusedField(true);
+    const page = focusedField();
     const control = fakeControl();
     const listed = await page.driver.run(snapshot, control);
     const search = listed.walk?.items.find((item) => item.t === 'c' && item.name === 'Search');
@@ -1902,7 +2097,7 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
   });
 
   it('R8 P-1: sends no key up once the page lost the focus after the key down', async () => {
-    const page = focusedField(true);
+    const page = focusedField();
     page.focusField();
     const release = page.hold((method, params) => method === 'Input.dispatchKeyEvent' && params.type === 'keyDown');
     const pending = page.driver.run(press, fakeControl({ focus: async () => 'f-1' }));
@@ -1913,12 +2108,55 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
     expect(page.keys()).toEqual(['keyDown']);
   });
 
-  it('R8 P-1: still presses Enter while the window is not the active one, where no page owns the focus', async () => {
-    const page = focusedField(false);
+  it('R9 P-1: presses Enter on a page the focus ask focused, as one made in a window that is not active does', async () => {
+    const page = focusedField();
     page.focusField();
-    page.blur();
     expect(await page.driver.run(press, fakeControl({ focus: async () => 'f-1' }))).toMatchObject({ ok: true });
     expect(page.keys()).toEqual(['keyDown', 'keyUp']);
+  });
+
+  it('R9 P-1: presses no key on a page that kept its focused field but not the focus', async () => {
+    const page = focusedField();
+    page.focusField();
+    page.blur();
+    expect(await page.driver.run(press, fakeControl({ focus: async () => 'f-1' }))).toMatchObject({
+      ok: false,
+      code: 'not-clickable',
+      reason: KEY_ELSEWHERE_REASON,
+    });
+    expect(page.keys()).toEqual([]);
+  });
+
+  it('R9 P-1: presses no key after a switch to another tab and then out of the app while the node was described', async () => {
+    const page = focusedField();
+    page.focusField();
+    const release = page.hold(described);
+    const keyDone = vi.fn();
+    const pending = page.driver.run(press, fakeControl({ focus: async () => 'f-1', keyDone }));
+    await vi.waitFor(() => expect(page.sent.some((s) => described(s.method))).toBe(true));
+    page.blur();
+    release();
+    expect(await pending).toMatchObject({ ok: false, code: 'not-clickable', reason: KEY_ELSEWHERE_REASON });
+    expect(page.keys()).toEqual([]);
+    expect(keyDone).toHaveBeenCalledWith('f-1');
+  });
+
+  it('R9 P-1: types but presses no Enter after a switch to another tab and then out of the app', async () => {
+    const page = focusedField();
+    const control = fakeControl();
+    const listed = await page.driver.run(snapshot, control);
+    const search = listed.walk?.items.find((item) => item.t === 'c' && item.name === 'Search');
+    if (search === undefined || search.t !== 'c') throw new Error('no search field');
+    const release = page.hold(described);
+    const pending = page.driver.run(
+      { kind: 'type', ref: search.ref, text: 'cats', press: 'Enter', origin: 'https://example.com', tab: 1 },
+      fakeControl({ next: control.next, focus: async () => 'f-1' }),
+    );
+    await vi.waitFor(() => expect(page.sent.some((s) => described(s.method))).toBe(true));
+    page.blur();
+    release();
+    expect(await pending).toMatchObject({ ok: true, page: { target: { name: 'Search' }, pressed: null } });
+    expect(page.keys()).toEqual([]);
   });
 });
 
@@ -3922,6 +4160,80 @@ describe('R8 P-3: a tab closed while it starts answers that it was closed', () =
     });
     expect(attach()).not.toBeNull();
     expect(await opening).toMatchObject({ ok: false, code: 'failed', reason: 'the tab did not start' });
+  });
+});
+
+describe('R9 P-2: a call that waited starts nothing once the window shows another computer or is gone', () => {
+  const answers = {
+    external: { ok: false, code: 'no-window', reason: 'the window shows another computer' },
+    none: { ok: false, code: 'no-window', reason: null },
+  } as const;
+
+  /** The tab manager with guests the test attaches; `ran` lists the ops the drivers ran. */
+  function waiting() {
+    const ran: AgentTabOp[] = [];
+    const h = harness();
+    h.setAutoAttach(false);
+    const attach = (conv: string): BoundTab | null => {
+      const partition = h.tabs.takeTicket(h.ticketOf(conv)!);
+      if (partition === null) return null;
+      return h.tabs.attach(
+        (p) => p === partition,
+        () =>
+          fakeDriver(async (op) => {
+            ran.push(op);
+            return okReply();
+          }),
+      );
+    };
+    return { h, ran, attach };
+  }
+
+  for (const where of ['external', 'none'] as const) {
+    it(`R9 P-2: an open that waited for the attach slot mints no ticket once the window is ${where}`, async () => {
+      const { h, attach } = waiting();
+      const first = h.call('t1', open, 'c1');
+      await vi.waitFor(() => expect(h.ticketOf('c1')).not.toBeNull());
+      const second = h.call('t2', open, 'c2');
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      h.setWindow(where);
+      expect(attach('c1')).not.toBeNull();
+      expect(await second).toMatchObject(answers[where]);
+      expect(h.ticketOf('c2')).toBeNull();
+      await first;
+    });
+  }
+
+  it('R9 P-2: an open whose tab attached and set up after the switch to a paired computer runs no op and fronts nothing', async () => {
+    const { h, ran, attach } = waiting();
+    const opening = h.call('t1', open, 'c1');
+    await vi.waitFor(() => expect(h.ticketOf('c1')).not.toBeNull());
+    h.setWindow('external');
+    expect(attach('c1')).not.toBeNull();
+    expect(await opening).toMatchObject(answers.external);
+    expect(ran).toEqual([]);
+    expect(h.sent.filter((m) => m.type === 'front')).toEqual([]);
+  });
+
+  it('R9 P-2: a call queued behind the running op of its tab runs nothing once the window shows a paired computer', async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const ran: AgentTabOp[] = [];
+    const h = harness(async (op) => {
+      ran.push(op);
+      if (op.kind === 'scroll') await held;
+      return okReply();
+    });
+    expect(await h.call('t1', open)).toMatchObject({ ok: true });
+    const running = h.call('t1', { kind: 'scroll', direction: 'down' });
+    await vi.waitFor(() => expect(ran.map((op) => op.kind)).toEqual(['open', 'scroll']));
+    const queued = h.call('t1', snapshot);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    h.setWindow('external');
+    release();
+    expect(await running).toMatchObject({ ok: true });
+    expect(await queued).toMatchObject(answers.external);
+    expect(ran.map((op) => op.kind)).toEqual(['open', 'scroll']);
   });
 });
 

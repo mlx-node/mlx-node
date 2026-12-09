@@ -42,6 +42,9 @@ export interface PageCaps {
   walkMaxChars: number;
   htmlMaxChars: number;
   textMaxChars: number;
+  /** The page's address and title, cut where Chromium cuts its own. */
+  urlMaxChars: number;
+  titleMaxChars: number;
 }
 
 /** One key for {@link PageAgent.pageKey}, from the key table in `keys.ts`. */
@@ -116,8 +119,8 @@ export interface PageAgent {
   keyTarget(typed?: number): Element | null;
   /**
    * Where the focus is against the element the last {@link keyTarget} named: `moved` off it; `blurred` on it in a
-   * document that lost the window's focus (another tab or the app took it; it keeps its active element), where a real
-   * key goes elsewhere unless no page of the window has the focus; `focused` on it, so a real key sent now reaches it.
+   * document that lost the focus (another tab, the app or another app took it; it keeps its active element), where a
+   * real key may go elsewhere; `focused` on it, so a real key sent now reaches it.
    */
   keyStill(): 'focused' | 'blurred' | 'moved';
   quiet(ms: number, cap: number): Promise<boolean>;
@@ -864,8 +867,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return {
       walk: { doc: agent.doc, vw, vh, modal: modalName, cut, sections, items },
       next,
-      url: win.location.href,
-      title: document.title,
+      url: win.location.href.slice(0, caps.urlMaxChars),
+      title: document.title.slice(0, caps.titleMaxChars),
     };
   }
 
@@ -1309,8 +1312,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     const inner = body === null ? '' : (body.innerText ?? body.textContent ?? '');
     return {
       doc: agent.doc,
-      url: win.location.href,
-      title: document.title,
+      url: win.location.href.slice(0, caps.urlMaxChars),
+      title: document.title.slice(0, caps.titleMaxChars),
       html: all.slice(0, caps.htmlMaxChars),
       text: inner.slice(0, caps.textMaxChars),
       base: document.baseURI,

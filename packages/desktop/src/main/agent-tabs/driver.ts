@@ -13,6 +13,7 @@ import type {
   PageEvent,
   PageFacts,
   Walk,
+  WalkItem,
 } from '@mlx-node/dashboard';
 
 import { type AgentNavigation, classifyAgentNavigation } from '../window-policy.js';
@@ -36,6 +37,8 @@ import {
   SHOT_QUALITY,
   SHOT_RETRY_QUALITY,
   SHOT_WIDTH_MAX,
+  TITLE_MAX_CHARS,
+  URL_MAX_CHARS,
   WALK_ITEMS_MAX,
   WALK_MAX_CHARS,
   WALK_SECTIONS_MAX,
@@ -108,8 +111,6 @@ export interface GuestPage {
   /** The address one step back, or null. */
   backUrl(): string | null;
   goBack(): void;
-  /** The window the guest is in is the active one. */
-  windowActive(): boolean;
 }
 
 /** What the tab manager lends one op. */
@@ -183,6 +184,8 @@ export const PAGE_CAPS: PageCaps = {
   walkMaxChars: WALK_MAX_CHARS,
   htmlMaxChars: READ_HTML_MAX_CHARS,
   textMaxChars: READ_TEXT_MAX_CHARS,
+  urlMaxChars: URL_MAX_CHARS,
+  titleMaxChars: TITLE_MAX_CHARS,
 };
 
 /** Installs `globalThis.__mlx` in the isolated world and yields its document id. */
@@ -200,6 +203,38 @@ function factsChars(page: PageFacts): number {
     else if (event.kind !== 'file-picker') n += event.text.length;
   }
   return n;
+}
+
+function itemChars(item: WalkItem): number {
+  if (item.t === 'h' || item.t === 'm') return item.text.length;
+  if (item.t === 'f') return item.name.length;
+  let n = item.role.length + item.name.length + (item.hint?.length ?? 0) + (item.value?.length ?? 0);
+  for (const state of item.states) n += state.length;
+  for (const option of item.options ?? []) n += option.length;
+  return n;
+}
+
+/**
+ * The reply within the Control Panel's limit over all its strings. The page agent cuts each string it reads and its
+ * list to a share of the limit, and a read is cut to the room beside its facts; a list past the room its facts and
+ * reason leave is cut here from its end, or left out when not even its sections fit.
+ */
+function fitReply(reply: AgentTabReply): AgentTabReply {
+  const walk = reply.walk;
+  if (walk === null) return reply;
+  const room =
+    REPLY_MAX_CHARS - (reply.page === null ? 0 : factsChars(reply.page)) - (reply.ok ? 0 : (reply.reason?.length ?? 0));
+  let n = walk.doc.length + (walk.modal?.length ?? 0);
+  for (const section of walk.sections) n += section.role.length + (section.name?.length ?? 0);
+  let kept = 0;
+  for (const item of walk.items) {
+    const chars = itemChars(item);
+    if (n + chars > room) break;
+    n += chars;
+    kept += 1;
+  }
+  if (kept === walk.items.length && n <= room) return reply;
+  return { ...reply, walk: n > room ? null : { ...walk, cut: true, items: walk.items.slice(0, kept) } };
 }
 
 /**
@@ -817,14 +852,15 @@ export function createDriver(deps: DriverDeps): Driver {
   }
 
   /**
-   * Whether the focus is still on the element {@link keyStaysHere} checked, in a document that owns the window's focus:
-   * a real key goes to the tab of the window that has it, also another site's tab the user clicked into. A window that
-   * is not active gives no document the focus; its key goes where the focus ask put the window's own, this tab.
+   * Whether the focus is still on the element {@link keyStaysHere} checked, in a document that owns the focus: a real
+   * key goes to the tab the window has focused, also another site's tab the user clicked into. A document that lost
+   * the focus cannot tell where its key would go, also in a window that is not active: a switch to another tab and then
+   * out of the app leaves that tab focused (probed on Electron 45.5.0), while a focus ask made in an inactive window
+   * gives the page the focus.
    */
   async function keyStill(context: number): Promise<boolean> {
     try {
-      const still = await evaluateIn(context, '__mlx.keyStill()', { now: true });
-      return still === 'focused' || (still === 'blurred' && !page.windowActive());
+      return (await evaluateIn(context, '__mlx.keyStill()', { now: true })) === 'focused';
     } catch {
       return false;
     }
@@ -1147,15 +1183,17 @@ export function createDriver(deps: DriverDeps): Driver {
     );
     // The release pairs a press that went out, acked or not, while its document is the page: else the pointer stays
     // down. A new document starts with none down, and must not get a lone release.
+    let released = true;
     if (world !== null && world.doc === hold.doc) {
       try {
         await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...mouse });
       } catch (error) {
-        // A click handler that runs long holds the release's answer; the click went in.
+        // A click handler that runs long holds the release's answer: the click may or may not have gone in.
         if (!(error instanceof CdpTimeout)) throw error;
+        released = false;
       }
     }
-    if (!acked) {
+    if (!acked || !released) {
       hideHighlight();
       return fail('timeout', null, from);
     }
@@ -1281,12 +1319,13 @@ export function createDriver(deps: DriverDeps): Driver {
         reply = await runOp(op, control);
       } catch (error) {
         if (crashed) reply = fail('load-failed', 'the page crashed', null);
-        else reply = fail(error instanceof CdpTimeout ? 'timeout' : 'failed', null, null);
+        // An input answered with an error, not an ack, may have gone through as one answered with nothing.
+        else reply = fail(error instanceof CdpTimeout || inputSent ? 'timeout' : 'failed', null, null);
       }
       // Also the ways out that never ask the gate: blocked, load-failed, timeout, hidden.
       const end = overtaken(from, control) ?? reply;
-      if (end.ok || end.code !== 'timeout') return end;
-      return { ...end, reason: inputSent ? SENT_TIMEOUT_REASON : null };
+      if (end.ok || end.code !== 'timeout') return fitReply(end);
+      return fitReply({ ...end, reason: inputSent ? SENT_TIMEOUT_REASON : null });
     },
     overdue(control) {
       const late = opFrom === null ? null : overtaken(opFrom, control);

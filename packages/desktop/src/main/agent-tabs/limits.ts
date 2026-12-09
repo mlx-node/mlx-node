@@ -69,6 +69,12 @@ export const HURRIED_SETTLE_MS = 1_000;
 /** The highlight shows this long before the act, and goes off this long after it. */
 export const HIGHLIGHT_BEFORE_MS = 150;
 export const HIGHLIGHT_AFTER_MS = 600;
+/**
+ * Chromium's caps on a page's address and title (`kMaxURLChars`, `kMaxTitleChars`): the guest's `getURL` and `getTitle`
+ * keep to them, while the page's own `location.href` and `document.title` can be longer.
+ */
+export const URL_MAX_CHARS = 2 * 1024 * 1024;
+export const TITLE_MAX_CHARS = 4_096;
 /** Elements one walk visits at most. */
 export const WALK_VISIT_MAX = 60_000;
 /**

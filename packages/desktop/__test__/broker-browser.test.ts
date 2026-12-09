@@ -883,7 +883,6 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
       canGoBack: () => false,
       backUrl: () => null,
       goBack: () => undefined,
-      windowActive: () => true,
     };
     const real = createDriver({ cdp, page, mode: () => 'chat', dark: () => false });
     const w = world((op, control) => real.run(op, control));
