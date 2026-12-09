@@ -333,6 +333,24 @@ describe('browser_open and the ledger', () => {
     }
   });
 
+  it('R29 Q-2: a site name followed by an IME dash, ellipsis or middle dot with no space opens as its front page', () => {
+    for (const text of [
+      '帮我打开amazon.com——看看',
+      '看看amazon.com……',
+      'open amazon.com—the US store',
+      '打开amazon.com…',
+      'amazon.com·看看',
+    ]) {
+      expect(scanBareHosts(text), text).toEqual(['amazon.com']);
+      const ledger = new AddressLedger();
+      ledger.addUserText(text);
+      expect(ledger.allowsBrowserOpen('https://amazon.com/'), text).toBe(true);
+      expect(ledger.allowsBrowserOpen('https://www.amazon.com/'), text).toBe(true);
+      expect(ledger.allowsBrowserOpen('https://amazon.com/s?k=usb'), text).toBe(false);
+      expect(ledger.members(), text).toEqual([]);
+    }
+  });
+
   it('CJK site name: a non-ASCII letter inside a word still splits nothing', () => {
     expect(scanBareHosts('open münchen.de and café.example')).toEqual([]);
     const ledger = new AddressLedger();

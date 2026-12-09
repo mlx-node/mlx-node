@@ -280,13 +280,14 @@ export function withoutEdgeWords(text: string, head: boolean, tail: boolean): st
 }
 
 /**
- * Curly quotes, CJK punctuation, kana, Hangul, ideographs and full-width forms: Chinese, Japanese and Korean text
- * puts a site name between them with no space (`打开amazon.com。`). Not every non-ASCII character: `münchen.de` must
- * not read as `nchen.de`.
+ * Dashes, curly quotes, the ellipsis, the middle dot, CJK punctuation, kana, Hangul, ideographs and full-width forms:
+ * Chinese, Japanese and Korean text puts a site name between them with no space (`打开amazon.com。`,
+ * `看看amazon.com……`). Not every non-ASCII character: `münchen.de` must not read as `nchen.de`.
  */
 function isWideWordEnd(c: number): boolean {
   return (
-    (c >= 0x2018 && c <= 0x201f) ||
+    c === 0xb7 ||
+    (c >= 0x2010 && c <= 0x2027) ||
     (c >= 0x3000 && c <= 0x30ff) ||
     (c >= 0x3130 && c <= 0x318f) ||
     (c >= 0x3400 && c <= 0x9fff) ||
