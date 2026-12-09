@@ -47,7 +47,7 @@ pub(crate) const MAX_SEEDED_JINJA_ENTRIES: usize = 64;
 pub const MAX_PENDING_PROMPTS: usize = 64;
 /// Total approximate heap byte budget for completed turn history entries
 /// (`jinja_entries` + `inkling2_entries`), isolated from in-flight active turns.
-const MAX_HISTORY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HISTORY_BYTES: usize = 64 * 1024 * 1024;
 /// Total approximate heap byte budget for lazy adopted Jinja entries.
 const MAX_SEEDED_JINJA_BYTES: usize = 8 * 1024 * 1024;
 /// Total approximate heap byte budget for unpinned transient pending prompts.

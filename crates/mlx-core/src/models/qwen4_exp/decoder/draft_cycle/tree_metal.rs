@@ -53,12 +53,56 @@ use crate::models::qwen3_5::verify_tree::{
 use crate::sampling::{SamplingConfig, is_greedy_temperature};
 use crate::transformer::paged_kv_cache_adapter::SeqId;
 
+/// Push `arr` into `out` only if its underlying MLX handle has not been queued
+/// yet (`seen`) AND it still has pending lazy work (`!arr.is_available()`).
+#[inline]
+fn push_unique_unevaluated<'a>(
+    arr: &'a MxArray,
+    out: &mut Vec<&'a MxArray>,
+    seen: &mut std::collections::HashSet<usize>,
+) {
+    let ptr = arr.as_raw_ptr() as usize;
+    if seen.insert(ptr) && !arr.is_available() {
+        out.push(arr);
+    }
+}
+
+/// Pure helper deciding whether direct-Metal `verify_tree_metal_pass` should
+/// emit a mid-pass async flush after `layer_idx`.
+///
+/// - When PLE is disk-backed (`!ple_pinned`), returns `true` at Layer 0 to
+///   overlap Layer 0 GPU compute with Layer 1 disk PLE `pread`.
+/// - When PLE is host-pinned (`ple_pinned`), skips Layer 0 (zero disk PLE I/O).
+/// - For mid-pass overlap with `L4..L{num_layers-1}` CPU Metal encoding:
+///   - `num_layers >= 32`: flushes at full-attention QSA boundaries `3 | 15 | 27`
+///     (splitting 40-layer Qwen4 into 4 overlapped GPU/CPU waves: `L0..3`,
+///     `L4..15`, `L16..27`, `L28..39 + lm_head + sample`).
+///   - `9..32`: flushes at `3` and `num_layers / 2`.
+///   - `<= 8`: flushes at `3`.
+#[inline]
+pub const fn verify_tree_direct_metal_should_submit(
+    layer_idx: usize,
+    num_layers: usize,
+    ple_pinned: bool,
+) -> bool {
+    if !ple_pinned && layer_idx == 0 {
+        return true;
+    }
+    if num_layers >= 32 {
+        matches!(layer_idx, 3 | 15 | 27)
+    } else if num_layers > 8 {
+        layer_idx == 3 || layer_idx == num_layers / 2
+    } else {
+        layer_idx == 3
+    }
+}
+
 /// Zero-clone speculative tree ticket held across `try_verify_scheduled_solo_tree`
 /// -> `commit_scheduled_solo_verify_tree` (or `abort_scheduled_solo_verify_tree`).
 pub struct MetalTreeVerifyTicket {
     pub(super) base_history_len: usize,
     pub(super) tree_tokens: Vec<u32>,
-    pub(super) hidden_rows: Vec<MxArray>,
+    pub(super) hidden_x: MxArray,
     pub(super) ple_tapes: Vec<Option<PleVerifyTape>>,
     pub(super) gdn_tapes: Vec<Option<GdnVerifyTape>>,
     pub(super) qsa_tapes: Vec<Option<QsaVerifyTape>>,
@@ -67,27 +111,208 @@ pub struct MetalTreeVerifyTicket {
 }
 
 impl MetalTreeVerifyTicket {
-    fn arrays(&self) -> Vec<&MxArray> {
-        let mut out = Vec::new();
-        out.extend(self.hidden_rows.iter());
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn new_for_test(
+        hidden_x: MxArray,
+        logits: MxArray,
+        ple_tapes: Vec<Option<PleVerifyTape>>,
+        gdn_tapes: Vec<Option<GdnVerifyTape>>,
+        qsa_tapes: Vec<Option<(Vec<MxArray>, MxArray)>>,
+        taps: Option<TappedRows>,
+    ) -> Self {
+        Self {
+            base_history_len: 0,
+            tree_tokens: Vec::new(),
+            hidden_x,
+            ple_tapes,
+            gdn_tapes,
+            qsa_tapes: qsa_tapes
+                .into_iter()
+                .map(|opt| {
+                    opt.map(|(pre_index_tail, ik_rows)| QsaVerifyTape {
+                        pre_index_blocks: 0,
+                        pre_index_tail,
+                        ik_rows,
+                        flat_fallback: None,
+                    })
+                })
+                .collect(),
+            taps,
+            logits,
+        }
+    }
+
+    /// Append this ticket's unevaluated arrays into `out`, deduplicating by raw
+    /// MLX handle pointer (`seen`) and skipping already-materialized handles.
+    fn push_eval_arrays<'a>(
+        &'a self,
+        out: &mut Vec<&'a MxArray>,
+        seen: &mut std::collections::HashSet<usize>,
+    ) {
+        push_unique_unevaluated(&self.hidden_x, out, seen);
         for tape in self.ple_tapes.iter().flatten() {
             if let Some(pre) = &tape.pre_conv {
-                out.push(pre);
+                push_unique_unevaluated(pre, out, seen);
             }
-            out.push(&tape.conv_in);
+            push_unique_unevaluated(&tape.conv_in, out, seen);
         }
         for tape in self.gdn_tapes.iter().flatten() {
-            out.extend(tape.arrays());
+            for arr in tape.arrays() {
+                push_unique_unevaluated(arr, out, seen);
+            }
         }
         for tape in self.qsa_tapes.iter().flatten() {
-            out.extend(tape.pre_index_tail.iter());
-            out.push(&tape.ik_rows);
+            for arr in &tape.pre_index_tail {
+                push_unique_unevaluated(arr, out, seen);
+            }
+            push_unique_unevaluated(&tape.ik_rows, out, seen);
         }
         if let Some(taps) = &self.taps {
-            out.extend(taps.hidden.iter());
+            for arr in &taps.hidden {
+                push_unique_unevaluated(arr, out, seen);
+            }
         }
-        out
     }
+}
+
+/// Build the deduplicated direct-Metal flush list for `verify_tree_metal_pass`,
+/// skipping already-materialized cache/tape/plane handles while guaranteeing
+/// `&out_arr` is placed unconditionally LAST for MLX LIFO co-scheduling.
+fn collect_verify_tree_direct_flush_list<'a>(
+    x: &'a MxArray,
+    pool_writes: &'a [MxArray],
+    caches: &'a [LayerCache],
+    ticket: &'a MetalTreeVerifyTicket,
+    planes: &'a [MxArray],
+    out_arr: &'a MxArray,
+) -> Vec<&'a MxArray> {
+    let cap = 2 + pool_writes.len() + caches.len() * 8 + planes.len();
+    let mut flush_list: Vec<&'a MxArray> = Vec::with_capacity(cap);
+    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::with_capacity(cap);
+    // Reserve `&out_arr` up front so it cannot appear earlier and is always
+    // appended unconditionally LAST.
+    seen.insert(out_arr.as_raw_ptr() as usize);
+    if seen.insert(x.as_raw_ptr() as usize) {
+        flush_list.push(x);
+    }
+    for a in pool_writes {
+        if seen.insert(a.as_raw_ptr() as usize) {
+            flush_list.push(a);
+        }
+    }
+    for a in caches.iter().flat_map(LayerCache::arrays) {
+        push_unique_unevaluated(a, &mut flush_list, &mut seen);
+    }
+    ticket.push_eval_arrays(&mut flush_list, &mut seen);
+    for p in planes {
+        push_unique_unevaluated(p, &mut flush_list, &mut seen);
+    }
+    // Co-schedule `&out_arr` unconditionally LAST so `output_hc + lm_head`
+    // (plus any fused consumer such as `submit_sampled_tree_rows` or
+    // greedy argmax) execute in the same CB as layers + tapes + pool writes.
+    flush_list.push(out_arr);
+    flush_list
+}
+
+/// Build the deduplicated fallback eval list for `verify_tree_metal_pass`,
+/// placing `&out_arr` and `&x` first and skipping already-materialized
+/// cache/tape/plane handles.
+fn collect_verify_tree_fallback_completed_list<'a>(
+    out_arr: &'a MxArray,
+    x: &'a MxArray,
+    caches: &'a [LayerCache],
+    ticket: &'a MetalTreeVerifyTicket,
+    planes: &'a [MxArray],
+) -> Vec<&'a MxArray> {
+    let cap = 2 + caches.len() * 8 + planes.len();
+    let mut completed: Vec<&'a MxArray> = Vec::with_capacity(cap);
+    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::with_capacity(cap);
+    seen.insert(out_arr.as_raw_ptr() as usize);
+    completed.push(out_arr);
+    if seen.insert(x.as_raw_ptr() as usize) {
+        completed.push(x);
+    }
+    for a in caches.iter().flat_map(LayerCache::arrays) {
+        push_unique_unevaluated(a, &mut completed, &mut seen);
+    }
+    ticket.push_eval_arrays(&mut completed, &mut seen);
+    for p in planes {
+        push_unique_unevaluated(p, &mut completed, &mut seen);
+    }
+    completed
+}
+
+/// Build the deduplicated eval list for `propose_solo_tree_metal_fused`,
+/// collapsing duplicate deferred-commit/pool-write handles without skipping
+/// them via `is_available()` (preserving checked eval coverage), skipping
+/// already-materialized draft context handles, and placing `[&cands, &scores]`
+/// unconditionally LAST for MLX LIFO execution order.
+fn collect_propose_fused_eval_list<'a>(
+    pending_commit: &'a [MxArray],
+    pool_writes: &'a [MxArray],
+    ctx_arrays: &[&'a MxArray],
+    cands: &'a MxArray,
+    scores: &'a MxArray,
+) -> Vec<&'a MxArray> {
+    let cap = 2 + pending_commit.len() + pool_writes.len() + ctx_arrays.len();
+    let mut eval_list: Vec<&'a MxArray> = Vec::with_capacity(cap);
+    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::with_capacity(cap);
+    let cands_ptr = cands.as_raw_ptr() as usize;
+    let scores_ptr = scores.as_raw_ptr() as usize;
+    seen.insert(cands_ptr);
+    seen.insert(scores_ptr);
+    for a in pending_commit {
+        if seen.insert(a.as_raw_ptr() as usize) {
+            eval_list.push(a);
+        }
+    }
+    for a in pool_writes {
+        if seen.insert(a.as_raw_ptr() as usize) {
+            eval_list.push(a);
+        }
+    }
+    for &a in ctx_arrays {
+        push_unique_unevaluated(a, &mut eval_list, &mut seen);
+    }
+    eval_list.push(cands);
+    if scores_ptr != cands_ptr {
+        eval_list.push(scores);
+    }
+    eval_list
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn collect_verify_tree_direct_flush_list_for_test<'a>(
+    x: &'a MxArray,
+    pool_writes: &'a [MxArray],
+    caches: &'a [LayerCache],
+    ticket: &'a MetalTreeVerifyTicket,
+    planes: &'a [MxArray],
+    out_arr: &'a MxArray,
+) -> Vec<&'a MxArray> {
+    collect_verify_tree_direct_flush_list(x, pool_writes, caches, ticket, planes, out_arr)
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn collect_verify_tree_fallback_completed_list_for_test<'a>(
+    out_arr: &'a MxArray,
+    x: &'a MxArray,
+    caches: &'a [LayerCache],
+    ticket: &'a MetalTreeVerifyTicket,
+    planes: &'a [MxArray],
+) -> Vec<&'a MxArray> {
+    collect_verify_tree_fallback_completed_list(out_arr, x, caches, ticket, planes)
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn collect_propose_fused_eval_list_for_test<'a>(
+    pending_commit: &'a [MxArray],
+    pool_writes: &'a [MxArray],
+    ctx_arrays: &[&'a MxArray],
+    cands: &'a MxArray,
+    scores: &'a MxArray,
+) -> Vec<&'a MxArray> {
+    collect_propose_fused_eval_list(pending_commit, pool_writes, ctx_arrays, cands, scores)
 }
 
 /// Open uncommitted scheduled solo verify-tree cycle stored on `DraftLane`.
@@ -1013,6 +1238,7 @@ impl Decoder {
 
         let direct_metal = self.weights.direct_identity_ready(layers)
             && crate::engine::persistence::compiled_forward_backend_available();
+        let ple_pinned = self.weights.pinned_ple_bytes() > 0;
         let mut next_normed: Option<MxArray> = None;
 
         for i in 0..layers {
@@ -1127,10 +1353,17 @@ impl Decoder {
                 let mean = hidden_taps::stream_mean(&next, hc_count, hidden_size)?;
                 tap_buffers[slot] = Some(mean);
             }
-            // On direct Metal: submit early overlap flushes after L0 and L3 so
-            // Metal starts executing immediately while the CPU builds L4..L39 in
-            // parallel (skipping later mid-pass flushes).
-            if !direct_metal || matches!(i, 0 | 3) {
+            // On direct Metal: overlap GPU execution with CPU Metal encoding by
+            // flushing at early / mid-pass QSA wave boundaries (skipping L0
+            // only when PLE is host-pinned AND no Layer 1 PLE worker job is
+            // still running in the background).
+            let ple_ready_for_l0_skip = ple_pinned
+                && !pending_ple
+                    .as_ref()
+                    .is_some_and(|batch| batch.has_unfinished_for_layer(i + 1));
+            if !direct_metal
+                || verify_tree_direct_metal_should_submit(i, layers, ple_ready_for_l0_skip)
+            {
                 if let Some(ref normed) = carried_normed {
                     self.submit(&[&next, normed], "qwen4::decoder::verify_tree_layer")?;
                 } else {
@@ -1161,10 +1394,6 @@ impl Decoder {
                 .reshape(&[t as i64, -1])?
         };
 
-        let mut hidden_rows = Vec::with_capacity(t);
-        for j in 0..t {
-            hidden_rows.push(x.slice_axis(1, j as i64, j as i64 + 1)?);
-        }
         let taps = if !tap_layers.is_empty() {
             let hidden = tap_buffers
                 .into_iter()
@@ -1197,7 +1426,7 @@ impl Decoder {
         let ticket = MetalTreeVerifyTicket {
             base_history_len: base,
             tree_tokens: tree.tokens.clone(),
-            hidden_rows,
+            hidden_x: x.clone(),
             ple_tapes,
             gdn_tapes,
             qsa_tapes,
@@ -1213,16 +1442,14 @@ impl Decoder {
                 .as_ref()
                 .ok_or_else(|| Error::from_reason("Qwen4 verify_tree has no paged cache"))?
                 .pending_pool_write_arrays_for_eval();
-            let mut flush_list: Vec<&MxArray> = Vec::new();
-            flush_list.push(&x);
-            flush_list.extend(pool_writes.iter());
-            flush_list.extend(self.caches.iter().flat_map(LayerCache::arrays));
-            flush_list.extend(ticket.arrays());
-            flush_list.extend(planes.iter());
-            // Co-schedule `&out_arr` unconditionally LAST so `output_hc + lm_head`
-            // (plus any fused consumer such as `submit_sampled_tree_rows` or
-            // greedy argmax) execute in the same CB as layers + tapes + pool writes.
-            flush_list.push(&out_arr);
+            let flush_list = collect_verify_tree_direct_flush_list(
+                &x,
+                &pool_writes,
+                &self.caches,
+                &ticket,
+                &planes,
+                &out_arr,
+            );
             if let Some(eval_ctx) = sync_eval_ctx {
                 MxArray::eval_arrays_with_context(&flush_list, eval_ctx)?;
             } else {
@@ -1235,12 +1462,13 @@ impl Decoder {
                 adapter.mark_pending_pool_writes_submitted();
             }
         } else {
-            let mut completed: Vec<&MxArray> = Vec::new();
-            completed.push(&out_arr);
-            completed.push(&x);
-            completed.extend(self.caches.iter().flat_map(LayerCache::arrays));
-            completed.extend(ticket.arrays());
-            completed.extend(planes.iter());
+            let completed = collect_verify_tree_fallback_completed_list(
+                &out_arr,
+                &x,
+                &self.caches,
+                &ticket,
+                &planes,
+            );
             let eval_ctx = sync_eval_ctx.unwrap_or("qwen4::decoder::verify_tree");
             MxArray::eval_arrays_with_context(&completed, eval_ctx)?;
             self.paged
@@ -2506,12 +2734,20 @@ impl Decoder {
                     crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval,
                 )
                 .unwrap_or_default();
-            let all_refs: Vec<&MxArray> = self
+            let cap = self.pending_tree_commit_flush.len() + flush_arrays.len() + pool_writes.len();
+            let mut all_refs: Vec<&MxArray> = Vec::with_capacity(cap);
+            let mut seen: std::collections::HashSet<usize> =
+                std::collections::HashSet::with_capacity(cap);
+            for a in self
                 .pending_tree_commit_flush
                 .iter()
                 .chain(flush_arrays.iter())
                 .chain(pool_writes.iter())
-                .collect();
+            {
+                if seen.insert(a.as_raw_ptr() as usize) {
+                    all_refs.push(a);
+                }
+            }
             if !all_refs.is_empty() {
                 MxArray::flush_graph_barrier_with_context(
                     &all_refs,
@@ -2527,11 +2763,14 @@ impl Decoder {
         }
 
         // 5. Advance history & last_chunk_hidden along the accepted path.
+        let last_node = keep_nodes[keep - 1];
+        let last_hidden = ticket
+            .hidden_x
+            .slice_axis(1, last_node as i64, last_node as i64 + 1)?;
         for &node in keep_nodes {
             self.history.push(ticket.tree_tokens[node]);
         }
-        let last_node = keep_nodes[keep - 1];
-        self.last_chunk_hidden = vec![ticket.hidden_rows[last_node].clone()];
+        self.last_chunk_hidden = vec![last_hidden];
 
         // 6. Gather accepted hidden taps along `keep_nodes`.
         let accepted_taps = match ticket.taps {
@@ -2668,20 +2907,22 @@ fn propose_solo_tree_metal_fused(
         } else {
             Vec::new()
         };
-        let mut eval_list: Vec<&MxArray> = Vec::with_capacity(
-            2 + decoder.pending_tree_commit_flush.len() + pool_writes.len() + 16,
-        );
-        // Put deferred tree-commit & KV compaction pool writes FIRST and
-        // `[&cands, &scores]` LAST so MLX's LIFO `eval_impl` executes
+        let mut ctx_arrays: Vec<&MxArray> = Vec::new();
+        if follow_dirty {
+            ctx_arrays.reserve(16);
+            context.collect_arrays(&mut ctx_arrays);
+        }
+        // Put deduplicated deferred tree-commit & KV compaction pool writes
+        // FIRST and `[&cands, &scores]` LAST so MLX's LIFO `eval_impl` executes
         // `follow_history + propose` (`KQuantMatmul`) in the first CB
         // instead of stalling behind small commit ops.
-        eval_list.extend(decoder.pending_tree_commit_flush.iter());
-        eval_list.extend(pool_writes.iter());
-        if follow_dirty {
-            context.collect_arrays(&mut eval_list);
-        }
-        eval_list.push(&cands);
-        eval_list.push(&scores);
+        let eval_list = collect_propose_fused_eval_list(
+            &decoder.pending_tree_commit_flush,
+            &pool_writes,
+            &ctx_arrays,
+            &cands,
+            &scores,
+        );
         MxArray::eval_arrays_with_context(&eval_list, "qwen4::solo_tree_propose_fused")
     };
     if let Err(err) = eval_res {

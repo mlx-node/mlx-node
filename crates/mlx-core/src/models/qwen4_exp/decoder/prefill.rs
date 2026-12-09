@@ -1447,15 +1447,23 @@ impl Decoder {
     /// On Metal contended prefill with a generous time budget (`>= 80 ms`) and
     /// `<= 48` layers, doubles the pacing window from 4 to 8 layers (still
     /// aligned to full-attention QSA boundaries) to halve mid-pass GPU window
-    /// flushes and waits; keeps 4 layers on CUDA, tight `< 80 ms` budgets, and
-    /// unbudgeted / >48-layer passes.
+    /// flushes and waits; keeps 4 layers on CUDA, tight `< 80 ms` budgets,
+    /// unbudgeted / >48-layer passes, and deep-context large chunks
+    /// (`chunk_len > 2048 && end_pos >= 32_768`) where an 8-layer window can
+    /// overshoot decode pacing budgets.
     #[inline]
     pub fn resumable_prefill_window_layers(
         metal_paced: bool,
         budget_ms: f64,
         layers: usize,
+        chunk_len: usize,
+        end_pos: usize,
     ) -> usize {
-        if metal_paced && budget_ms >= 80.0 && layers <= 48 {
+        if metal_paced
+            && budget_ms >= 80.0
+            && layers <= 48
+            && !(chunk_len > 2048 && end_pos >= 32_768)
+        {
             8
         } else {
             4
@@ -1552,7 +1560,13 @@ impl Decoder {
             let gpu_paced = (super::super::cuda_qwen4_fast_enabled() || metal_paced)
                 && budget_ms > 0.0
                 && budget_ms.is_finite();
-            let window_layers = Self::resumable_prefill_window_layers(metal_paced, budget_ms, layers);
+            let window_layers = Self::resumable_prefill_window_layers(
+                metal_paced,
+                budget_ms,
+                layers,
+                run.tokens.len(),
+                run.end,
+            );
             let pass_cfg = GroupPass {
                 base: run.start,
                 async_window: (direct_identity || run.tokens.len() > 8)

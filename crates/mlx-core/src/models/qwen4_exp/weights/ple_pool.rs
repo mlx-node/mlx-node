@@ -1531,7 +1531,7 @@ impl PleDecodeHandle {
         Ok(out)
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[inline]
     pub fn is_done(&self) -> bool {
         match (&self.ready_out, &self.job) {
             (Some(_), _) => true,
