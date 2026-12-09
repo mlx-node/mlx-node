@@ -88,6 +88,7 @@ export const BROWSER_ERROR_REASONS: Readonly<Partial<Record<BrowserErrorCode, re
     "the click would land in another site's frame",
     'the page moved',
   ],
+  'not-editable': ['the field does not take this text'],
   'no-option': ['more than one option has this text'],
   blocked: ['not https', 'local address', 'not from this chat', 'not a web address'],
   'load-failed': ['the page crashed'],

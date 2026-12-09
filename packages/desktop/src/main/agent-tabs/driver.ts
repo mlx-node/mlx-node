@@ -372,7 +372,10 @@ const CAPTURED = 'captured';
 
 /** The `reason:` of a pick whose text fits more than one option; the host's `BROWSER_ERROR_REASONS['no-option']` holds the same words. */
 export const OPTIONS_ALIKE_REASON = 'more than one option has this text';
-/** The reason of `not-editable` for a text the field would change or drop, as a number field drops "1,25". */
+/**
+ * The `reason:` of `not-editable` for a text the field would change or drop, as a number field drops "1,25"; the host's
+ * `BROWSER_ERROR_REASONS['not-editable']` holds the same words.
+ */
 export const TEXT_NOT_TAKEN_REASON = 'the field does not take this text';
 
 /**

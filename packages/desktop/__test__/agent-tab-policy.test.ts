@@ -2685,6 +2685,23 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
     }
   });
 
+  it('R18 M-2: a type of a text the field does not take answers not-editable with its reason, which the host prints', async () => {
+    const taken = 'the field does not take this text';
+    const page = focusedField('<input id="q" type="number" aria-label="Amount">');
+    const control = fakeControl();
+    const listed = await page.driver.run(snapshot, control);
+    const amount = listed.walk?.items.find((item) => item.t === 'c' && item.name === 'Amount');
+    if (amount === undefined || amount.t !== 'c') throw new Error('no amount field');
+    const reply = await page.driver.run(
+      { kind: 'type', ref: amount.ref, text: 'twelve', press: null, origin: 'https://example.com', tab: 1 },
+      fakeControl({ next: control.next }),
+    );
+    expect(reply).toMatchObject({ ok: false, code: 'not-editable', reason: taken });
+    expect(TEXT_NOT_TAKEN_REASON).toBe(taken);
+    expect(isBrowserReason('not-editable', taken)).toBe(true);
+    expect(formatErrorText('not-editable', taken).split('\n')[2]).toBe(`reason: ${taken}`);
+  });
+
   it('R11 P-3: a pick on a select that already holds the focus sends no Enter or Tab, as a real key or as page events', async () => {
     const got: unknown[] = [];
     for (const press of ['Enter', 'Tab'] as const) {
