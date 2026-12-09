@@ -4012,3 +4012,40 @@ describe('R8 P-4: an open posted to a dashboard document a reload replaced goes 
     expect(opensIn(LOAD_B)).toEqual([]);
   });
 });
+
+describe('R8 M3: an open that waited for a session clear answers stopped once its call was stopped', () => {
+  /** The tab of `c1` closed and its guest gone; the clear of its session runs until the test ends it. */
+  async function clearing() {
+    const ends: Array<(ok: boolean) => void> = [];
+    const h = harness(
+      undefined,
+      () =>
+        new Promise<void>((resolve, reject) => ends.push((ok) => (ok ? resolve() : reject(new Error('clear failed'))))),
+    );
+    await h.call('t1', open);
+    const old = h.bound.at(-1)!;
+    h.tabs.userAction(old.ticket, 'close');
+    old.gone();
+    return { h, ends };
+  }
+
+  it('R8 M3: answers stopped, not that the tab did not start, when the clear failed after the call was aborted', async () => {
+    const { h, ends } = await clearing();
+    const reopening = h.call('t2', open);
+    await vi.waitFor(() => expect(ends).toHaveLength(1));
+    h.tabs.abort('call-2');
+    ends[0]!(false);
+    expect(await reopening).toMatchObject({ ok: false, code: 'stopped' });
+  });
+
+  it('R8 M3: answers stopped, not timeout, when the clear outlived the budget of an aborted call', async () => {
+    vi.useFakeTimers();
+    const { h, ends } = await clearing();
+    const reopening = h.call('t2', open);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ends).toHaveLength(1);
+    h.tabs.abort('call-2');
+    await vi.advanceTimersByTimeAsync(limits.OP_BUDGET_MS.open);
+    expect(await reopening).toMatchObject({ ok: false, code: 'stopped' });
+  });
+});

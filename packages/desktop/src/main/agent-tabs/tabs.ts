@@ -510,10 +510,13 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
 
   /** Opens a new agent tab for the conversation: an error reply, or its guest once bound, within the op's budget. */
   async function openTab(tab: Tab, turn: Turn, deadline: number): Promise<AgentTabReply | BoundTab> {
-    /** An open that gives up hands the attach slot it may have been woken for to the next one. */
+    /**
+     * An open that gives up hands the attach slot it may have been woken for to the next one; one whose call was stopped
+     * while it waited answers that.
+     */
     const leave = (reply: AgentTabReply): AgentTabReply => {
       attachDone();
-      return reply;
+      return halted(tab, turn) ? fail('stopped') : reply;
     };
     for (;;) {
       if (dirty.has(tab.partition)) return leave(fail('failed', 'the tab did not start'));
