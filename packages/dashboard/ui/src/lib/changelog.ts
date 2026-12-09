@@ -109,6 +109,11 @@ export const CHANGELOG: readonly ChangelogEntry[] = [
         pr: 527,
       },
       {
+        type: 'improved',
+        text: 'On RTX Spark, Qwen4-35B-A3B NVFP4 reads a long prompt up to 82% faster, writes 4 answers at once about 4 times faster, and keeps its cache when you restart Portato.',
+        pr: 530,
+      },
+      {
         type: 'fixed',
         text: 'The title bar pill no longer cuts the bottom of letters such as the g in Engine.',
         pr: 528,
