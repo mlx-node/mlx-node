@@ -892,6 +892,120 @@ describe('browser format: read', () => {
     ).toBe('see [M](https://evil.example/m) end');
   });
 
+  it('R17b F-1: inside math or svg a raw-text name is a MathML or SVG element whose children are markup, raw text only under an integration point: no script string after or inside it is text, live and on replay; web_fetch is unchanged', async () => {
+    const NOTES = `<p>${'Notes. '.repeat(40)}</p>`;
+    const DOCS = '<p>See <a href="/docs">docs</a>.</p>';
+    const EVIL = 'https://evil.example/exfil';
+    const control = new FakeControl();
+    const service = new BrowserService({ dir: '/nowhere', control });
+    let live = new AddressLedger();
+    const learn = (ledger: AddressLedger, add: { url: string } | { text: string; headCut: boolean }): void => {
+      if ('url' in add) ledger.addPageUrl(add.url);
+      else ledger.addBrowserText(add.text, add.headCut);
+    };
+    service.attach({
+      session: () => ({ conv: 'c1', images: false }),
+      allowsOpen: () => true,
+      ledgerAdd: (_key, add) => learn(live, add),
+      holdCap: () => {},
+    });
+    const readOf = async (html: string): Promise<{ text: string; replay: AddressLedger }> => {
+      control.answer = () => ({
+        ok: true,
+        page: facts({ url: 'https://example.com/' }),
+        walk: null,
+        read: uncut(html, ''),
+        image: null,
+      });
+      live = new AddressLedger();
+      const reply = await service.run(
+        job({ tool: 'browser_read', offset: 0, find: null }),
+        new AbortController().signal,
+      );
+      const replay = new AddressLedger();
+      for (const add of ledgerAdds(reply.text)) learn(replay, add);
+      return { text: reply.text, replay };
+    };
+    // Each page is a fixed point of the HTML parser and its serializer (parse5): what outerHTML sends for that DOM.
+    const pages: Array<[string, string]> = [
+      ['math plaintext', `<math><plaintext><mi>x</mi></plaintext></math><script>var u="${EVIL}"</script>`],
+      ['math style', `<math><style><mtext><script>"</style></b>${EVIL}"</script></mtext></style></math>`],
+      ['math title', `<math><title><mi><script>"</title></b>${EVIL}"</script></mi></title></math>`],
+      [
+        'math annotation-xml',
+        `<math><annotation-xml><xmp><mtext><script>"</xmp></b>${EVIL}"</script></mtext></xmp></annotation-xml></math>`,
+      ],
+      ['svg style', `<svg><style><foreignObject><script>"</style></b>${EVIL}"</script></foreignObject></style></svg>`],
+      ['svg title', `<svg><title><style>"</title></b>${EVIL}"</style></title></svg>`],
+      [
+        'svg math plaintext',
+        `<svg><math><plaintext><foreignObject><script>"</svg></b>${EVIL}"</script></foreignObject></plaintext></math></svg>`,
+      ],
+      [
+        'svg under annotation-xml',
+        `<math><annotation-xml><svg><style><foreignObject><script>"</style></b>${EVIL}"</script></foreignObject></style></svg></annotation-xml></math>`,
+      ],
+      [
+        'svg under mi',
+        `<math><mi><svg><style><desc><script>"</style></b>${EVIL}"</script></desc></style></svg></mi></math>`,
+      ],
+    ];
+    for (const [name, probe] of pages) {
+      const { text, replay } = await readOf(
+        `<html><head></head><body><main>${NOTES}${probe}${DOCS}</main></body></html>`,
+      );
+      expect(text, name).toContain('[docs](https://example.com/docs)');
+      expect(text, name).not.toContain('evil.example');
+      for (const ledger of [live, replay]) {
+        expect(ledger.allowsBrowserOpen(EVIL), name).toBe(false);
+        expect(ledger.allowsBrowserOpen('https://example.com/docs'), name).toBe(true);
+      }
+    }
+    expect((await readOf(`<html><body><main>${NOTES}${pages[0]![1]}${DOCS}</main></body></html>`)).text).toContain(
+      'Notes.\n\nx\n\nSee [docs](https://example.com/docs).',
+    );
+    // Under an integration point a start tag makes an HTML element again: its raw text ends only at its own end tag.
+    const html: Array<[string, string, string]> = [
+      ['mtext textarea', `<math><mtext><textarea>a &lt;/mtext&gt;</textarea> b</mtext></math>`, 'a </mtext> b'],
+      ['mtext style', `<math><mtext><style>"</mtext></math><b>${EVIL}"</style> b</mtext></math>`, 'b'],
+      [
+        'annotation-xml text/html',
+        `<math><annotation-xml encoding="TEXT/HTML"><style>"</b>${EVIL}"</style> b</annotation-xml></math>`,
+        'b',
+      ],
+      ['mi xmp', `<math><mi><xmp>"</mi><a href="/x">x</a></xmp></mi></math>`, '"</mi><a href="/x">x</a>'],
+    ];
+    for (const [name, probe, shown] of html) {
+      const { text, replay } = await readOf(
+        `<html><head></head><body><main>${NOTES}<p>${probe}</p>${DOCS}</main></body></html>`,
+      );
+      expect(text, name).toContain(`Notes.\n\n${shown}\n\nSee [docs](https://example.com/docs).`);
+      for (const ledger of [live, replay]) expect(ledger.allowsBrowserOpen(EVIL), name).toBe(false);
+    }
+    // An `mglyph` or `malignmark` right under `mi`/`mtext` is MathML from the parser but HTML from a table's foster
+    // parenting (parse5: `<math><mtext><table><mglyph><style>…`), and the two hold the text inside differently: the
+    // read ends there, cut.
+    for (const probe of [
+      `<math><mtext><mglyph><style>"</b>${EVIL}"</style></mglyph><table></table></mtext></math>`,
+      `<math><mtext><mglyph><style><mtext><script>"</style></b>${EVIL}"</script></mtext></style></mglyph></mtext></math>`,
+      `<math><mi><malignmark><b><style>"</b>${EVIL}"</style></b></malignmark><table></table></mi></math>`,
+    ]) {
+      const { text, replay } = await readOf(
+        `<html><head></head><body><main>${DOCS}${NOTES}<p>${probe}</p></main></body></html>`,
+      );
+      expect(text, probe).toContain('[docs](https://example.com/docs)');
+      expect(text, probe).not.toContain('evil.example');
+      expect(text.split('\n')[3]!.endsWith('; rest of page not read'), probe).toBe(true);
+      for (const ledger of [live, replay]) expect(ledger.allowsBrowserOpen(EVIL), probe).toBe(false);
+    }
+    // web_fetch keeps its own reading, byte for byte.
+    expect(htmlText(`<main><p>a <math><plaintext><mi>x</mi></plaintext></math> b</p></main>`).text).toBe('a x b');
+    expect(htmlText(`<main><p>a <math><style><mi>x</mi></style></math> b</p></main>`).text).toBe('a b');
+    expect(htmlText(`<main><p>a <svg><style><desc>x</desc></style></svg> b</p></main>`).text).toBe('a b');
+    expect(htmlText(`<main><p>a <math>${pages[1]![1].slice('<math>'.length)} b</p></main>`).text).toBe('a');
+    await service.close();
+  });
+
   it('uses the page text when the Markdown is short (a canvas app)', () => {
     const inner = 'x'.repeat(READ_FALLBACK_CHARS + 10);
     expect(readPart(uncut('<body><canvas></canvas></body>', inner), 0, null).body).toBe(inner);

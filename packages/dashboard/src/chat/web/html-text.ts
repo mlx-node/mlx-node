@@ -178,6 +178,87 @@ const RAW_TEXT = new Set([
 /** Raw-text elements a browser shows (as their text); the others it never draws. */
 const RAW_TEXT_SHOWN = new Set(['textarea', 'xmp', 'plaintext']);
 
+/** MathML text integration points: a start tag inside makes an HTML element, but `mglyph` and `malignmark`. */
+const MATH_TEXT_POINTS = new Set(['mi', 'mo', 'mn', 'ms', 'mtext']);
+/** SVG integration points (tag names lowercase): a start tag inside makes an HTML element. */
+const SVG_POINTS = new Set(['foreignobject', 'desc', 'title']);
+
+/**
+ * An element a browser read has open inside `math` or `svg`, as the HTML parser's stack holds it (null: none open).
+ * In that foreign content a start tag makes an element of the same namespace, so a raw-text name there holds markup,
+ * and `outerHTML` writes it as markup; under an integration point (`point`) start tags make HTML elements again.
+ */
+interface Open {
+  name: string;
+  space: 'html' | 'math' | 'svg';
+  point: boolean;
+  /**
+   * Inside an `mglyph` or `malignmark` right under a MathML text integration point: the parser makes one there MathML,
+   * a table's foster parenting HTML (`<math><mtext><table><mglyph>`), and `outerHTML` writes both alike.
+   */
+  unsure: boolean;
+  up: Open | null;
+}
+
+/** The namespace of the element a start tag where `open` is makes, by the HTML parser's tree construction dispatcher. */
+function spaceOf(open: Open | null, tag: Tag): Open['space'] {
+  if (open !== null && open.space !== 'html') {
+    const glyph = tag.name === 'mglyph' || tag.name === 'malignmark';
+    if (!open.point || (glyph && open.space === 'math' && MATH_TEXT_POINTS.has(open.name))) {
+      return tag.name === 'svg' && open.space === 'math' && open.name === 'annotation-xml' ? 'svg' : open.space;
+    }
+  }
+  return tag.name === 'math' ? 'math' : tag.name === 'svg' ? 'svg' : 'html';
+}
+
+/**
+ * Whether the start tag `tag` where `open` is makes an HTML void element, one with no end tag; `open` undefined: a
+ * `web_fetch` read, where every void name is one.
+ */
+function voidAt(open: Open | null | undefined, tag: Tag): boolean {
+  return VOID.has(tag.name) && (open === undefined || spaceOf(open, tag) === 'html');
+}
+
+/** `open` past the start tag `tag`, one that holds no raw text: HTML elements outside foreign content are not kept. */
+function opened(open: Open | null, tag: Tag): Open | null {
+  const space = spaceOf(open, tag);
+  if (space === 'html' && (open === null || VOID.has(tag.name))) return open;
+  let point = false;
+  if (space === 'svg') point = SVG_POINTS.has(tag.name);
+  else if (space === 'math' && tag.name === 'annotation-xml') {
+    const encoding = tag.attributes.get('encoding')?.toLowerCase();
+    point = encoding === 'text/html' || encoding === 'application/xhtml+xml';
+  } else if (space === 'math') point = MATH_TEXT_POINTS.has(tag.name);
+  const glyph = space === 'math' && (tag.name === 'mglyph' || tag.name === 'malignmark');
+  const unsure =
+    (open?.unsure ?? false) || (glyph && open !== null && open.space === 'math' && MATH_TEXT_POINTS.has(open.name));
+  return { name: tag.name, space, point, unsure, up: open };
+}
+
+/** `open` past the end tag `name`: the nearest open element of that name ends, and all inside it. */
+function closed(open: Open | null, name: string, work: Work): Open | null {
+  for (let at = open; at !== null; at = at.up) {
+    work.reads += 1;
+    if (at.name === name) return at.up;
+  }
+  return open;
+}
+
+/** A browser read: whether a raw-text name where `open` is holds raw text, as an HTML element there does. */
+function rawAt(open: Open | null): boolean {
+  return open === null || open.space === 'html' || open.point;
+}
+
+/**
+ * A browser read: whether a raw-text name at `at` is under an {@link Open} `unsure` element, where no reader of
+ * `outerHTML` can tell whether it holds raw text; the read then ends at `at`, cut ({@link Work} `stop`).
+ */
+function unplaced(open: Open | null, at: number, work: Work): boolean {
+  if (open === null || !open.unsure) return false;
+  work.stop = Math.min(work.stop, at);
+  return true;
+}
+
 /** `name` at `at`, any case, then white space, `/` or `>`: the HTML tokenizer's check for an end tag of `name`. */
 function nameAt(html: string, at: number, name: string): boolean {
   for (let i = 0; i < name.length; i++) {
@@ -610,6 +691,8 @@ interface Work {
   readsMax: number;
   /** The reader stopped at one of its caps before the end. */
   cut: boolean;
+  /** Where a browser read ends, cut, though no cap was reached ({@link unplaced}); else infinite. */
+  stop: number;
 }
 
 function overRead(work: Work): boolean {
@@ -634,7 +717,7 @@ function containers(html: string, work: Work, browser: boolean): Container[] {
   const found: Container[] = [];
   let level = 0;
   let at = 0;
-  while (at < html.length && spend(work)) {
+  while (at < html.length && at < work.stop && spend(work)) {
     const start = html.indexOf('<', at);
     if (start === -1) break;
     if (html.startsWith('<!--', start)) {
@@ -663,7 +746,8 @@ function containers(html: string, work: Work, browser: boolean): Container[] {
         continue;
       }
       at =
-        matchingClose(html, tag.end, tag.name, level, work, browser)?.end ?? rawTextEnd(html, tag.end, tag.name, work);
+        matchingClose(html, tag.end, tag.name, level, work, browser ? opened(null, tag) : undefined)?.end ??
+        rawTextEnd(html, tag.end, tag.name, work);
       continue;
     }
     if (tag.closing) level = Math.max(0, level - 1);
@@ -675,7 +759,7 @@ function containers(html: string, work: Work, browser: boolean): Container[] {
         end: html.length,
       };
       found.push(container);
-      const close = matchingClose(html, tag.end, tag.name, level, work, browser);
+      const close = matchingClose(html, tag.end, tag.name, level, work, browser ? null : undefined);
       if (close !== null) container.end = close.start;
     }
     if (!tag.closing && !VOID.has(tag.name)) level += 1;
@@ -684,19 +768,23 @@ function containers(html: string, work: Work, browser: boolean): Container[] {
   return found;
 }
 
-/** `browser`: a raw-text element inside ends only by {@link rawTextSpan}; `name` is never one. */
+/**
+ * `open`: a browser read's foreign content inside `name` ({@link Open}), where a raw-text element ends only by
+ * {@link rawTextSpan}; undefined for a `web_fetch` read. `name` is never a raw-text element. One frame per nested
+ * skipped element: keep its locals few, or a shallower nesting overflows the stack.
+ */
 function matchingClose(
   html: string,
   from: number,
   name: string,
   baseLevel: number,
   work: Work,
-  browser: boolean,
+  open: Open | null | undefined,
 ): { start: number; end: number } | null {
   let depth = 1;
   let level = baseLevel;
   let at = from;
-  while (at < html.length && spend(work)) {
+  while (at < html.length && at < work.stop && spend(work)) {
     const start = html.indexOf('<', at);
     if (start === -1) return null;
     const tag = tagAt(html, start, true, work);
@@ -704,25 +792,30 @@ function matchingClose(
       at = start + 1;
       continue;
     }
-    if (browser && !tag.closing && RAW_TEXT.has(tag.name)) {
-      at = rawTextSpan(html, tag.end, tag.name, work).next;
-      continue;
+    if (open !== undefined && !tag.closing && RAW_TEXT.has(tag.name)) {
+      if (unplaced(open, start, work)) return { start, end: start };
+      if (rawAt(open)) {
+        at = rawTextSpan(html, tag.end, tag.name, work).next;
+        continue;
+      }
     }
     if (tag.name === name && !VOID.has(name)) {
       depth += tag.closing ? -1 : 1;
       if (depth === 0) return { start, end: tag.end };
     }
     if (tag.closing && level === baseLevel) return { start, end: tag.end };
-    if (!tag.closing && SKIP.has(tag.name) && tag.name !== name && !VOID.has(tag.name)) {
+    if (!tag.closing && SKIP.has(tag.name) && tag.name !== name && !voidAt(open, tag)) {
       at =
-        matchingClose(html, tag.end, tag.name, level, work, browser)?.end ?? rawTextEnd(html, tag.end, tag.name, work);
+        matchingClose(html, tag.end, tag.name, level, work, open === undefined ? open : opened(open, tag))?.end ??
+        rawTextEnd(html, tag.end, tag.name, work);
       continue;
     }
     if (tag.closing) level = Math.max(0, level - 1);
-    else if (!VOID.has(tag.name)) level += 1;
+    else if (!voidAt(open, tag)) level += 1;
+    if (open !== undefined) open = tag.closing ? closed(open, tag.name, work) : opened(open, tag);
     at = tag.end;
   }
-  return null;
+  return at >= work.stop ? { start: work.stop, end: work.stop } : null;
 }
 
 function scan(
@@ -733,10 +826,11 @@ function scan(
   browser: BrowserRead | null = null,
 ): { title: string; text: string } {
   const blocks = new Blocks(base, browser);
+  let open: Open | null = null;
   let title = '';
   let at = range?.start ?? 0;
   const end = range?.end ?? html.length;
-  while (at < end && spend(work)) {
+  while (at < end && at < work.stop && spend(work)) {
     const start = html.indexOf('<', at);
     if (start === -1 || start >= end) {
       blocks.add(html.slice(at, end));
@@ -759,14 +853,19 @@ function scan(
       at = tag.end;
       continue;
     }
-    if (!tag.closing && tag.name === 'title') {
+    const rawName = browser !== null && !tag.closing && RAW_TEXT.has(tag.name);
+    if (rawName && unplaced(open, start, work)) {
+      at = start;
+      break;
+    }
+    if (!tag.closing && tag.name === 'title' && (browser === null || rawAt(open))) {
       const span = browser === null ? null : rawTextSpan(html, tag.end, 'title', work);
       const close = span?.close ?? rawTextEnd(html, tag.end, 'title');
       title = decodeHtmlEntities(html.slice(tag.end, close)).replace(/\s+/gu, ' ').trim();
       at = span?.next ?? close;
       continue;
     }
-    if (browser !== null && !tag.closing && RAW_TEXT.has(tag.name)) {
+    if (rawName && rawAt(open)) {
       const span = rawTextSpan(html, tag.end, tag.name, work);
       if (RAW_TEXT_SHOWN.has(tag.name)) blocks.add(html.slice(tag.end, Math.min(span.close, end)));
       at = span.next;
@@ -774,17 +873,19 @@ function scan(
     }
     if (SKIP.has(tag.name)) {
       if (!tag.closing && !VOID.has(tag.name)) {
-        const close = matchingClose(html, tag.end, tag.name, 0, work, browser !== null);
+        const close = matchingClose(html, tag.end, tag.name, 0, work, browser === null ? undefined : opened(open, tag));
         at = close?.end ?? rawTextEnd(html, tag.end, tag.name, work);
       } else at = tag.end;
       continue;
     }
+    if (browser !== null) open = tag.closing ? closed(open, tag.name, work) : opened(open, tag);
     if (!tag.closing && !VOID.has(tag.name)) blocks.openLink(tag);
     if (!tag.closing) blocks.begin(tag.name);
     else blocks.closeLink(tag.name);
     if (tag.closing) blocks.finish(tag.name);
     at = tag.end;
   }
+  if (at >= work.stop) work.cut = true;
   blocks.end();
   return { title, text: blocks.text.trim() };
 }
@@ -815,6 +916,7 @@ export function htmlTextWithCut(
     reads: 0,
     readsMax: Math.max(HTML_READS_MIN, html.length * HTML_READS_PER_CHAR),
     cut: false,
+    stop: Number.POSITIVE_INFINITY,
   };
   const regions = containers(html, work, browser !== null);
   const chosen =
