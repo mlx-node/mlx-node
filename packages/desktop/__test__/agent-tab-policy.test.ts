@@ -6165,9 +6165,25 @@ describe('R14 P-2: a click in a frame is done only once its press and release we
       expect(reply).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
     });
 
-    it(`R14 P-2: a frame that ${name} during the last hit check gets no press, and nothing was done`, async () => {
+    it(`R14 P-2: a frame that ${name} during the hover's hit check gets no move and no press, and nothing was done`, async () => {
       const isHit = (method: string): boolean => method === 'DOM.getNodeForLocation';
       const { reply, sent } = await clickWhile(isHit, change, 2);
+      expect(reply).toMatchObject({ ok: false, code: 'page-changed' });
+      expect(sent.some((s) => s.method === 'Input.dispatchMouseEvent')).toBe(false);
+    });
+
+    it(`R25 T-2: a frame that ${name} during the last hit check before the press, after the hover went, gets no press, and nothing was done`, async () => {
+      const isHit = (method: string): boolean => method === 'DOM.getNodeForLocation';
+      const isMove = (method: string, params: Record<string, unknown>): boolean =>
+        method === 'Input.dispatchMouseEvent' && params.type === 'mouseMoved';
+      // The hover's check sends two hit tests, the press's two more: the press's second is the last before the press.
+      const { reply, sent } = await clickWhile(isHit, change, 4);
+      const hits = sent.flatMap((s, i) => (isHit(s.method) ? [i] : []));
+      const moves = sent.flatMap((s, i) => (isMove(s.method, s.params) ? [i] : []));
+      expect(hits).toHaveLength(4);
+      expect(moves).toHaveLength(1);
+      expect(moves[0]!).toBeGreaterThan(hits[1]!);
+      expect(moves[0]!).toBeLessThan(hits[2]!);
       expect(reply).toMatchObject({ ok: false, code: 'page-changed' });
       expect(sent.some((s) => isPress(s.method, s.params))).toBe(false);
     });
@@ -7219,6 +7235,31 @@ describe('S-1: an act goes to its ref only while the ref has the role and name t
     );
     expect(typed).toMatchObject({ ok: true, page: { target: { ref: page.field.ref, name: 'Comment' } } });
     expect((page.q('#t') as HTMLTextAreaElement).value).toBe('Done');
+  });
+});
+
+describe('R25 N-1: a slotted button is named from the text its slot shows', () => {
+  it('R25 N-1: a click on a slotted button whose assigned text changed since the list sends no input, and answers page-changed', async () => {
+    let hit: Element | null = null;
+    const page = livePage('<x-btn id="h">Keep account</x-btn>', () => hit);
+    const root = page.q('#h').attachShadow({ mode: 'open' });
+    root.innerHTML = '<button><slot>Continue</slot></button>';
+    hit = root.querySelector('button') as unknown as Element;
+    const control = fakeControl();
+    const listed = await page.driver.run(snapshot, control);
+    const button = listed.walk?.items.find((i) => i.t === 'c' && i.role === 'button');
+    if (button === undefined || button.t !== 'c') throw new Error('no button');
+    expect(button.name).toBe('Keep account');
+    const clicks: string[] = [];
+    root.querySelector('button')!.addEventListener('click', () => clicks.push('click'));
+    page.q('#h').textContent = 'Delete account';
+    const reply = await page.driver.run(
+      { kind: 'click', ref: button.ref, origin: 'https://example.com', tab: 1, seen: seenOf(button) },
+      fakeControl({ next: control.next }),
+    );
+    expect(reply).toMatchObject({ ok: false, code: 'page-changed', reason: null });
+    expect(reply.walk?.items).toContainEqual(expect.objectContaining({ ref: button.ref, name: 'Delete account' }));
+    expect([page.sent.filter((method) => method.startsWith('Input.')), clicks]).toEqual([[], []]);
   });
 });
 

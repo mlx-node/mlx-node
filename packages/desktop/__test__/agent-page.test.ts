@@ -2316,3 +2316,38 @@ describe('R14 M2: with several modal dialogs open, the one on top is the one a h
     expect(seen).toEqual(['keydown', 'keyup', 'click']);
   });
 });
+
+describe('R25 N-1: a slotted control is named from the nodes its slot shows, text included', () => {
+  /** A custom element `host` (light content `light`) whose shadow root is `shadow`. */
+  function slotted(light: string, shadow: string) {
+    const p = page(`<x-btn id="h">${light}</x-btn>`);
+    const root = p.q('#h').attachShadow({ mode: 'open' });
+    root.innerHTML = shadow;
+    return { ...p, root };
+  }
+
+  it('R25 N-1: assigned text names the button, not the fallback the slot does not show', () => {
+    const { agent, root, state } = slotted('Delete account', '<button><slot>Continue</slot></button>');
+    expect(roles(agent)).toEqual(['button:Delete account']);
+    state.hit = root.querySelector('button');
+    const ref = controls(agent.walk(1).walk)[0]!.ref;
+    expect(agent.point(ref, 9)).toMatchObject({ ok: true, target: shown('button', 'Delete account') });
+  });
+
+  it('R25 N-1: assigned text names a button whose slot has no fallback', () => {
+    const { agent } = slotted('Delete', '<button part="base"><slot></slot></button>');
+    expect(roles(agent)).toEqual(['button:Delete']);
+  });
+
+  it('R25 N-1: text and elements assigned to one slot name the button in their order', () => {
+    const { agent } = slotted('Delete <b>my</b> account', '<button><slot>Continue</slot></button>');
+    expect(roles(agent)).toEqual(['button:Delete my account']);
+  });
+
+  it('R25 N-1: the fallback names the button only while nothing is assigned', () => {
+    const { agent, q } = slotted('', '<button><slot>Continue</slot></button>');
+    expect(roles(agent)).toEqual(['button:Continue']);
+    q('#h').textContent = 'Delete account';
+    expect(roles(agent)).toEqual(['button:Delete account']);
+  });
+});
