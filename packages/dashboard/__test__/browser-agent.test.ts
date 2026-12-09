@@ -4157,3 +4157,104 @@ describe('R25 P-1: the screenshot check of a session start', () => {
     }
   }, 30_000);
 });
+
+describe('R26 I-1: a state read older than the screenshot check', () => {
+  for (const hold of ['size', 'heartbeat'] as const) {
+    it(`R26 I-1: a state read held on a ${hold} read that ends after an engine restart and a new vision session keeps its screenshots`, async () => {
+      const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-images-'));
+      roots.push(gates);
+      const go = join(gates, 'go');
+      const owners: string[] = [];
+      const control: BrowserControl = {
+        call: (_id, request) => {
+          owners.push(request.owner);
+          return answered({
+            ok: true,
+            page: {
+              url: `${SITE}/`,
+              title: 'Shop',
+              loading: false,
+              newDocument: false,
+              urlChanged: false,
+              titleChanged: false,
+              target: null,
+              picked: null,
+              pressed: null,
+              stayed: false,
+              events: [],
+            },
+            walk: null,
+            read: null,
+            image: { data: 'AAECAw==', width: 1280, height: 720 },
+          });
+        },
+        abort: () => {},
+        onEvent: () => () => {},
+      };
+      const browser = new BrowserService({ dir: join(gates, 'browser'), control });
+      const grants: BrowserGrant[] = [];
+      const grant = browser.grant.bind(browser);
+      browser.grant = (key, g) => {
+        grants.push(g);
+        return grant(key, g);
+      };
+      const old = endpointModel('qwen3.5-9b', '/models/qwen3.5-9b');
+      const quiet = live({ processes: [] }) as unknown as RuntimeLive;
+      let release = (): void => {};
+      let entered = false;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let holding = false;
+      const take = <T>(value: T): Promise<T> => {
+        if (!holding) return Promise.resolve(value);
+        holding = false;
+        entered = true;
+        return held.then(() => value);
+      };
+      const fake = fakeService('chat-basic', {
+        browser,
+        endpointModels: [old],
+        modelSize: () => (hold === 'size' ? take<number | null>(1024) : Promise.resolve(1024)),
+        live: {
+          subscribe: () => () => {},
+          readNow: () => (hold === 'heartbeat' ? take(quiet) : Promise.resolve(quiet)),
+        },
+        mutate: (s) => {
+          (s.session as Json).mcpServers = 2;
+          s.prompts = [{ match: '', steps: [call('browser_screenshot', {}), { holdOn: go }, ...END] }];
+        },
+      });
+      try {
+        holding = true;
+        const stale = fake.service.state();
+        await until(() => entered, 3_000);
+        const vision = { ...endpointModel(MODEL, `/models/${MODEL}`), images: true };
+        fake.endpoint.current = { ...fake.endpoint.current!, pid: process.pid + 1, models: [old, vision] };
+        const { conversation } = await fake.service.create({ mode: 'chat', text: 'look', modelId: MODEL });
+        const created = fake.sent().find((m) => m.method === 'session/new')!;
+        const env = envOf(mcpServers(created).find((s) => s.name === BROWSER_SERVER_NAME)!);
+        expect(env.MLX_BROWSER_IMAGES).toBe('1');
+        await until(() => grants.length === 1, 5_000);
+        release();
+        expect((await stale).models.map((m) => m.id)).toEqual(['qwen3.5-9b']);
+        const reply = parseBrowserResultText(
+          (
+            await askBroker(
+              { endpoint: browser.endpoint, key: env.MLX_BROWSER_KEY! },
+              { tool: 'browser_screenshot' },
+              grants[0]!.toolCallId,
+            )
+          ).text,
+        );
+        expect(reply === null ? null : reply.kind === 'error' ? reply.code : reply.kind).toBe('shot');
+        expect(owners).toHaveLength(1);
+        writeFileSync(go, '');
+        await until(() => !fake.service.busyConversations().includes(conversation.id), 5_000);
+      } finally {
+        await fake.close();
+        await browser.close();
+      }
+    }, 30_000);
+  }
+});

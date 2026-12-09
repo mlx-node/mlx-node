@@ -548,8 +548,12 @@ export class ChatService {
   private windowsWrite: Promise<void> = Promise.resolve();
   /** The thinking levels per model from the last list an agent process gave; memory only. */
   private readonly levels = new Map<string, ModelThinking | null>();
-  /** Whether each served model takes images, as the last state read said: a browser call's screenshot check. */
-  private modelImages = new Map<string, boolean>();
+  /**
+   * Whether each served model takes images, with the number of the read that said it: a browser call's screenshot
+   * check. A read that began before another never writes over that one's answer.
+   */
+  private readonly modelImages = new Map<string, { images: boolean; read: number }>();
+  private imagesReads = 0;
   /** The last unload: a heartbeat of that engine written before `at` still names the models it dropped. */
   private unloaded: { pid: number; names: ReadonlySet<string>; at: number } | null = null;
   private closed = false;
@@ -774,7 +778,9 @@ export class ChatService {
     options.browser?.attach({
       session: (key) => {
         const found = this.hosts.chat.browserSession(key) ?? this.hosts.work.browserSession(key);
-        return found === null ? null : { conv: found.conv, images: this.modelImages.get(found.modelId) === true };
+        return found === null
+          ? null
+          : { conv: found.conv, images: this.modelImages.get(found.modelId)?.images === true };
       },
       allowsOpen: (key, url) =>
         this.hosts.chat.browserAllowsOpen(key, url) || this.hosts.work.browserAllowsOpen(key, url),
@@ -4189,8 +4195,12 @@ export class ChatService {
   }
 
   private async computeState(): Promise<ChatHostState> {
+    const read = ++this.imagesReads;
     const endpoint = await this.endpoint();
     const live = await this.readLive();
+    // Before the size reads: a sleeping drive must not hold the screenshot answers back.
+    const images = this.imagesOf(endpoint, live);
+    this.keepImages(read, images, true);
     // Only the endpoint file's engine: the app never selects on a terminal `mlx serve` or `mlx launch` engine.
     const running = live?.processes.filter((p) => p.status === 'running' && p.pid === endpoint?.pid) ?? [];
     const loading = running.flatMap((p) => p.loading).sort((a, b) => a.startedAt - b.startedAt);
@@ -4227,13 +4237,12 @@ export class ChatService {
         format: m.format,
         contextTokens: this.windows.get(m.name) ?? null,
         sizeBytes: sizes[index]!,
-        images: inMemory.get(m.name)?.images ?? m.images ?? false,
+        images: images.get(m.name) ?? false,
         family: m.modelType ?? null,
         ...(thinking === undefined ? {} : { thinking }),
         ...(catalog === undefined ? {} : catalog),
       };
     });
-    this.modelImages = new Map(models.map((m) => [m.id, m.images]));
     const resident: ChatHostState['resident'] = [];
     const answers: ChatHostState['answers'] = [];
     for (const [index, m] of served.entries()) {
@@ -4329,27 +4338,47 @@ export class ChatService {
     const late = new Promise<null>((resolve) => {
       timer = setTimeout(() => resolve(null), IMAGES_WAIT_MS);
     });
-    const read = async (): Promise<boolean> => {
+    const answer = async (): Promise<boolean> => {
+      const read = ++this.imagesReads;
       const [endpoint, live] = await Promise.all([this.endpoint(), this.readLive()]);
-      const served = endpoint?.models.find((m) => m.name === modelId && !isDecisionModel(m));
-      if (endpoint === null || served === undefined) return false;
-      const unloaded = this.unloaded;
-      let images: boolean | null | undefined;
-      for (const process of live?.processes ?? []) {
-        if (process.status !== 'running' || process.pid !== endpoint.pid) continue;
-        const stale = unloaded !== null && process.pid === unloaded.pid && process.ts < unloaded.at;
-        if (stale && unloaded.names.has(modelId)) continue;
-        const model = process.models.find((m) => m.name === modelId);
-        if (model !== undefined) images = model.images;
-      }
-      const answer = images ?? served.images ?? false;
-      this.modelImages.set(modelId, answer);
-      return answer;
+      const images = this.imagesOf(endpoint, live).get(modelId);
+      if (images === undefined) return false;
+      this.keepImages(read, new Map([[modelId, images]]), false);
+      return images;
     };
     try {
-      return (await Promise.race([read(), late])) ?? this.modelImages.get(modelId) === true;
+      return (await Promise.race([answer(), late])) ?? this.modelImages.get(modelId)?.images === true;
     } finally {
       if (timer !== null) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Whether each model the endpoint serves takes images: by its engine's heartbeat, else by the endpoint. A heartbeat
+   * written before the last unload does not name the models that unload dropped.
+   */
+  private imagesOf(endpoint: InferenceEndpoint | null, live: RuntimeLive | null): Map<string, boolean> {
+    const out = new Map<string, boolean>();
+    if (endpoint === null) return out;
+    const unloaded = this.unloaded;
+    const heard = new Map<string, boolean | null>();
+    for (const process of live?.processes ?? []) {
+      if (process.status !== 'running' || process.pid !== endpoint.pid) continue;
+      const stale = unloaded !== null && process.pid === unloaded.pid && process.ts < unloaded.at;
+      for (const model of process.models)
+        if (!stale || !unloaded.names.has(model.name)) heard.set(model.name, model.images);
+    }
+    for (const m of endpoint.models) if (!isDecisionModel(m)) out.set(m.name, heard.get(m.name) ?? m.images ?? false);
+    return out;
+  }
+
+  /** The answers of read number `read`; `whole` drops the models it did not list. A later read's answer stays. */
+  private keepImages(read: number, answers: ReadonlyMap<string, boolean>, whole: boolean): void {
+    for (const [id, kept] of this.modelImages)
+      if (whole && kept.read < read && !answers.has(id)) this.modelImages.delete(id);
+    for (const [id, images] of answers) {
+      const kept = this.modelImages.get(id);
+      if (kept === undefined || kept.read < read) this.modelImages.set(id, { images, read });
     }
   }
 
