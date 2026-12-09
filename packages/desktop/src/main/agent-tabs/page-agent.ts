@@ -1216,9 +1216,9 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
    * Enter in `field` with HTML implicit submission, as Chromium runs it: a click on the form's default button, so its
    * `formaction` and the page's click handlers apply; nothing when that button is disabled; with no submit button, a
    * submit of the form itself only when one field takes Enter, else refused with no event sent. The submit comes at
-   * the key press, between the key down and the key up, and not at all when the page cancels either. The key handlers
-   * can move the field or the button: the form and its default button are found again after them, and a field that
-   * left the form or the page is refused.
+   * the key press, between the key down and the key up, and not at all when the page cancels either or moves the
+   * focus off the field. The key handlers can move the field or the button: the form and its default button are found
+   * again after them, and a field that left the form or the page is refused.
    */
   function submitImplicitly(
     field: HTMLInputElement,
@@ -1229,10 +1229,11 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     if (first.button === null && first.fields !== 1) return { done: 'refused' };
     let done: 'submit' | 'none' | 'keys' | 'refused' = 'keys';
     const inForm = (): boolean => field.isConnected && field.form === form;
+    // The browser sends the rest of the key to where the page's handlers moved the focus, never to the field it left.
+    const still = (): boolean => activeDeep() === field;
     if (keyEvent(field, 'keydown', key)) {
       if (!inForm()) done = 'refused';
-      // The browser sends the key press to where the key down's handlers moved the focus.
-      else if (activeDeep() === field && keyEvent(field, 'keypress', key)) {
+      else if (still() && keyEvent(field, 'keypress', key) && still()) {
         const { button, fields } = inForm() ? defaultButton(form) : { button: null, fields: 0 };
         if (button === null && fields !== 1) {
           done = 'refused';
@@ -1251,7 +1252,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
         }
       }
     }
-    keyEvent(field, 'keyup', key);
+    if (still()) keyEvent(field, 'keyup', key);
     return { done };
   }
 
@@ -1316,7 +1317,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       go = keyEvent(target, 'keypress', key) && still();
       if (go && at === 'press') (target as HTMLElement).click();
     }
-    const up = keyEvent(target, 'keyup', key);
+    const up = still() && keyEvent(target, 'keyup', key);
     // Space clicks at its key up, after a key down the page let through; a cancelled key press only keeps the scroll.
     if (at === 'up') {
       if (down && up && still()) (target as HTMLElement).click();

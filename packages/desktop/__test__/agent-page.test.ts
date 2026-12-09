@@ -1024,4 +1024,51 @@ describe('page agent keys', () => {
     expect(agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'keys' });
     expect(submits).toEqual([]);
   });
+
+  it('R12 P-1: once a handler of the key moved the focus, no later event of that key goes to the control it left', () => {
+    type Moves = 'keydown' | 'keypress' | 'click';
+    const cases: Array<[string, 'Enter' | 'Space' | 'Escape', Moves, string[]]> = [
+      ['<button id="t">b</button>', 'Enter', 'keydown', ['keydown']],
+      ['<button id="t">b</button>', 'Space', 'keydown', ['keydown']],
+      ['<a id="t" href="/x">a</a>', 'Enter', 'keydown', ['keydown']],
+      ['<div id="t" tabindex="0">d</div>', 'Escape', 'keydown', ['keydown']],
+      ['<button id="t">b</button>', 'Enter', 'keypress', ['keydown', 'keypress']],
+      ['<a id="t" href="/x">a</a>', 'Enter', 'click', ['keydown', 'click']],
+      ['<button id="t">b</button>', 'Enter', 'click', ['keydown', 'keypress', 'click']],
+      ['<form><input id="t"><button>Go</button></form>', 'Enter', 'keydown', ['keydown']],
+      ['<form><input id="t"><button>Go</button></form>', 'Enter', 'keypress', ['keydown', 'keypress']],
+    ];
+    const got = cases.map(([html, key, moves]) => {
+      const p = page(`${html}<input id="other">`);
+      const el = p.q('#t');
+      const seen: string[] = [];
+      for (const type of ['keydown', 'keypress', 'keyup', 'click']) {
+        el.addEventListener(type, (event) => {
+          seen.push(type);
+          if (type === 'click') event.preventDefault();
+          if (type === moves) p.q('#other').focus();
+        });
+      }
+      const form = p.doc.querySelector('form');
+      form?.addEventListener('submit', (event) => {
+        event.preventDefault();
+        seen.push('submit');
+      });
+      el.focus();
+      p.agent.pageKey(pageKeyOf(key));
+      return [html, key, moves, seen];
+    });
+    expect(got).toEqual(cases);
+  });
+
+  it("R12 P-1: Enter in a field sends no key up to it once its form's submit moved the focus", () => {
+    const { agent, q, submits } = form('<form><input id="q"><input id="r"><button id="go">Go</button></form>');
+    const seen: string[] = [];
+    q('#q').addEventListener('keyup', () => seen.push('up'));
+    q('form').addEventListener('submit', () => q('#r').focus());
+    q('#q').focus();
+    expect(agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'submit' });
+    expect(submits).toEqual([q('#go')]);
+    expect(seen).toEqual([]);
+  });
 });
