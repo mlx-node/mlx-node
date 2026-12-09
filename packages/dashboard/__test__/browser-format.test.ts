@@ -741,6 +741,87 @@ describe('browser format: read', () => {
       expect(learned).toContain('https://d.example/s](https://e.example/go)');
       for (const address of learned) expect(fromStart).toContain(address);
     });
+
+    it('R24 H-3: a log of <br> rows in one block is one paragraph of lines, so find shows the row with the words past the cap', () => {
+      const lines = logLines(1_600, new Map([[1_000, 'error: boom']]));
+      const rows = (texts: readonly string[]): ReadStep[] =>
+        texts.flatMap((row, i): ReadStep[] => [
+          ...(i === 0 ? [] : [{ t: 'open', tag: 'br' } as const, { t: 'close', tag: 'br' } as const]),
+          { t: 'text', s: i === 0 ? row : `\n  ${row}` },
+        ]);
+      const read: AgentTabRead = {
+        steps: [...p('Build output follows.'), { t: 'open', tag: 'div' }, ...rows(lines), { t: 'close', tag: 'div' }],
+        cut: false,
+      };
+      expect(lines.join('\n').length).toBeGreaterThan(40_000);
+      expect(lines.slice(0, 1_000).join('\n').length).toBeGreaterThan(READ_MAX_CHARS);
+      const found = readPart(read, 0, 'error: boom');
+      expect(found.part).toEqual({ kind: 'find', words: 'error: boom', paragraphs: 1, shown: 1, cut: false });
+      expect(found.body).toBe(['…', ...lines.slice(998, 1_003), '…'].join('\n'));
+      expect(
+        readPart(read, 0, null).body.startsWith(`Build output follows.\n\n${lines.slice(0, 3).join('\n')}\n`),
+      ).toBe(true);
+      const br: ReadStep[] = [
+        { t: 'open', tag: 'br' },
+        { t: 'close', tag: 'br' },
+      ];
+      const heading: ReadStep[] = [
+        { t: 'open', tag: 'h2' },
+        ...br,
+        { t: 'text', s: 'Title' },
+        { t: 'close', tag: 'h2' },
+      ];
+      expect(stepsText([...p(br, 'a', br, br, ' b ', br), ...heading])).toBe('a\nb\n\n## Title');
+    });
+
+    it('R24 H-3: a link label never crosses a <br> line: the ledger learns its address exactly, from any offset and in a find excerpt', () => {
+      const X = 'https://e.example/go';
+      const A = 'https://a.example/x';
+      const B = 'https://b.example/y';
+      const br: ReadStep[] = [
+        { t: 'open', tag: 'br' },
+        { t: 'close', tag: 'br' },
+      ];
+      const label = (first: string | null): ReadStep[] => [
+        { t: 'link', href: X },
+        ...(first === null ? [] : [{ t: 'text', s: first } as const]),
+        ...br,
+        { t: 'text', s: B },
+        { t: 'unlink' },
+      ];
+      expect(stepsText(p(label(A)))).toBe(`[${A}](${X})\n${B}`);
+      expect(stepsText(p('before ', label(null), ' after'))).toBe(`before\n[${B}](${X}) after`);
+      expect(stepsText(p(label(null)))).toBe(`[${B}](${X})`);
+      const lines = logLines(1_600, new Map([[1_002, 'error: boom']]));
+      const steps: ReadStep[] = [{ t: 'open', tag: 'div' }];
+      lines.forEach((row, i) => {
+        if (i > 0) steps.push(...br);
+        steps.push(...(i === 1_000 ? label(A) : [{ t: 'text', s: row } as const]));
+      });
+      steps.push({ t: 'close', tag: 'div' });
+      const read: AgentTabRead = { steps, cut: false };
+      const learn = (text: string): string[] => {
+        const ledger = new AddressLedger();
+        for (const add of ledgerAdds(text)) if ('text' in add) ledger.addBrowserText(add.text, add.headCut);
+        return ledger.members();
+      };
+      const found = readText(facts(), read, 0, 'boom');
+      expect(found).toContain(`\n…\n${B}\n${lines[1_001]!}\nerror: boom\n`);
+      expect(learn(found)).toEqual([B]);
+      let whole = '';
+      for (let offset = 0; ;) {
+        const { part, body } = readPart(read, offset, null);
+        whole += body;
+        if (part.kind !== 'chars' || part.end >= part.total) break;
+        offset = part.end;
+      }
+      const at = whole.indexOf(`[${A}](${X})\n${B}\n`);
+      expect(at).toBeGreaterThan(0);
+      expect(learn(readText(facts(), read, at - 1, null)).sort()).toEqual([A, B, X]);
+      for (let offset = at - 3; offset < at + 50; offset++) {
+        for (const address of learn(readText(facts(), read, offset, null))) expect([A, X, B]).toContain(address);
+      }
+    });
   });
 
   it('R19 A-2 sweep: a pre inside a pre keeps the text before it; a cut inside a list item, cell, heading or link label keeps its text', () => {
@@ -1105,7 +1186,7 @@ describe('browser format: read steps', () => {
     ).toBe('line 1\n  line 2');
   });
 
-  it('writes headings, list items, breaks and table cells as the web_fetch Markdown does', () => {
+  it('writes headings, list items and table cells as the web_fetch Markdown does; R24 H-3: a br ends a line of a read, where web_fetch writes a space', () => {
     const steps: ReadStep[] = [
       { t: 'open', tag: 'h2' },
       { t: 'text', s: 'Title' },
@@ -1133,8 +1214,8 @@ describe('browser format: read steps', () => {
       { t: 'close', tag: 'table' },
     ];
     const html = '<h2>Title</h2><ul><li>one</li><li>two<br>more</li></ul><table><tr><td>a</td><th>b</th></tr></table>';
-    expect(stepsText(steps)).toBe(htmlText(html).text);
-    expect(stepsText(steps)).toBe('## Title\n\n- one\n\n- two more\n\na | b |');
+    expect(htmlText(html).text).toBe('## Title\n\n- one\n\n- two more\n\na | b |');
+    expect(stepsText(steps)).toBe('## Title\n\n- one\n\n- two\nmore\n\na | b |');
   });
 });
 

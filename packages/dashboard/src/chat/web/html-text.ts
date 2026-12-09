@@ -342,6 +342,31 @@ function browserDestination(address: string): string | null {
   return angle ? `<${address}>` : address;
 }
 
+/**
+ * A `br` outside a pre in a browser read: a character `cleanText` takes out of every text MAIN reads, so the block's
+ * white space runs keep it; {@link readLines} writes it as a line break.
+ */
+const READ_BREAK = '\u0000';
+
+/**
+ * A browser read's text with each run of spaces and {@link READ_BREAK}s that holds one written as one line break, so
+ * a `br` row is a line of its block, not a paragraph; at the end of a block the run is left out.
+ */
+function readLines(text: string): string {
+  let out = '';
+  let copied = 0;
+  for (let at = text.indexOf(READ_BREAK); at !== -1; at = text.indexOf(READ_BREAK, copied)) {
+    let from = at;
+    while (from > copied && text[from - 1] === ' ') from--;
+    let to = at + 1;
+    while (to < text.length && (text[to] === ' ' || text[to] === READ_BREAK)) to++;
+    out += text.slice(copied, from);
+    if (from > 0 && text[from - 1] !== '\n' && to < text.length && text[to] !== '\n') out += '\n';
+    copied = to;
+  }
+  return out + text.slice(copied);
+}
+
 interface OpenLink {
   address: string;
   start: number;
@@ -367,6 +392,9 @@ class Blocks {
   private word = { read: 0, tail: '', address: false };
   /** A browser read's link whose label had no text yet when a block started in it: its address, for the next text. */
   private carry: string | null = null;
+  /** Whether a browser read's block, and its open link's label, hold text yet: a `br` before any writes no break. */
+  private blockText = false;
+  private labelText = false;
 
   constructor(base?: string) {
     this.base = base;
@@ -411,6 +439,7 @@ class Blocks {
     this.anchors.push(link);
     this.blockLinks.push(link);
     this.currentLink = link;
+    this.labelText = false;
   }
 
   closeLink(name: string): void {
@@ -451,12 +480,17 @@ class Blocks {
       this.startLink(this.carry);
       this.carry = null;
     }
+    if (!this.pre && text.trim() !== '') {
+      this.blockText = true;
+      this.labelText = true;
+    }
     this.addText(!this.pre && this.currentLink !== null ? escapeLabel(text) : text);
   }
 
   /** An element of a browser read starts: an open link keeps a code's text in its label. */
   beginRead(name: string): void {
     if (name === 'code') this.code += 1;
+    else if (name === 'br' && !this.pre) this.breakReadLine();
     else {
       if (BREAK.has(name)) this.splitReadLink();
       this.begin(name);
@@ -482,6 +516,33 @@ class Blocks {
     this.block += `](${link.address})`;
     link.closed = true;
     this.currentLink = null;
+  }
+
+  /**
+   * A `br` outside a pre ends the line, as `innerText` does; none before the block's first text. A line break ends
+   * every label for the address ledger, so a link's label never holds one: a label with text ends here, the rest of its
+   * text plain, and one with none yet starts after the break (its `[` here goes as a link never written does). Nothing
+   * here reads the block: a log of `br` rows writes each one in constant time.
+   */
+  private breakReadLine(): void {
+    if (!this.blockText) return;
+    const link = this.currentLink;
+    if (link !== null && !link.closed && !link.cancelled && !this.labelText) {
+      // The label opened last, so its link is the block's last.
+      this.blockLinks.pop();
+      this.blockLinks.push({ address: link.address, start: link.start, closed: false, cancelled: true });
+      this.block += READ_BREAK;
+      link.start = this.block.length;
+      this.block += '[';
+      this.blockLinks.push(link);
+      return;
+    }
+    if (link !== null && !link.closed && !link.cancelled) {
+      this.block += `](${link.address})`;
+      link.closed = true;
+      this.currentLink = null;
+    }
+    this.block += READ_BREAK;
   }
 
   /**
@@ -536,6 +597,7 @@ class Blocks {
     this.block = '';
     this.mark = '';
     this.word = { read: 0, tail: '', address: false };
+    this.blockText = false;
   }
 
   private append(text: string): void {
@@ -708,7 +770,8 @@ function documentTitle(html: string): string {
 
 /**
  * A browser tab's read as Markdown: MAIN's steps of the live page, each text as the page holds it, each link to the
- * address the tab goes to, written so a reader takes it back exactly ({@link browserDestination}).
+ * address the tab goes to, written so a reader takes it back exactly ({@link browserDestination}), each `br` a line
+ * break of its block.
  */
 export function stepsText(steps: readonly ReadStep[]): string {
   const blocks = new Blocks();
@@ -740,7 +803,7 @@ export function stepsText(steps: readonly ReadStep[]): string {
   }
   // A walk MAIN cut inside a pre ends with its text not yet written.
   blocks.finish('pre');
-  return blocks.text.trim();
+  return readLines(blocks.text).trim();
 }
 
 export function htmlText(html: string, base?: string): { title: string; text: string } {
