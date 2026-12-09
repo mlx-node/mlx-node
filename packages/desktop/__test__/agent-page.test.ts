@@ -737,6 +737,37 @@ describe('page agent type', () => {
     });
     expect(got).toEqual(cases.map(([name, , error]) => [name, error, ['focus'], true]));
   });
+
+  it('R13 P-2: a field CSS hid with visibility, before the type or in its focus handler, gets no text and no event', () => {
+    const hide = (el: HTMLElement, how = 'hidden'): void => el.style.setProperty('visibility', how);
+    const before: Array<[string, string, (p: ReturnType<typeof typed>) => void]> = [
+      ['field', '<input id="f" aria-label="Name">', (p) => hide(p.field)],
+      ['form', '<input id="f" aria-label="Name">', (p) => hide(p.q('#step'))],
+      ['collapse', '<textarea id="f" aria-label="Note"></textarea>', (p) => hide(p.field, 'collapse')],
+      [
+        'select',
+        '<select id="f" aria-label="Size"><option>M</option><option>S</option></select>',
+        (p) => hide(p.field),
+      ],
+      ['editing host', '<div id="f" contenteditable="true" aria-label="Body">x</div>', (p) => hide(p.field)],
+    ];
+    const got = before.map(([name, html, change]) => {
+      const p = typed(html);
+      change(p);
+      const reply = p.agent.type(p.ref, 'S');
+      return [name, reply.ok ? 'ok' : reply.error, p.seen, p.unchanged()];
+    });
+    expect(got).toEqual(before.map(([name]) => [name, 'hidden', [], true]));
+
+    const during = ['<input id="f" aria-label="Name">', '<div id="f" contenteditable="true" aria-label="Body">x</div>'];
+    const late = during.map((html) => {
+      const p = typed(html);
+      p.field.addEventListener('focus', () => hide(p.q('#step')));
+      const reply = p.agent.type(p.ref, 'Ada');
+      return [html, reply.ok ? 'ok' : reply.error, p.seen, p.unchanged()];
+    });
+    expect(late).toEqual(during.map((html) => [html, 'hidden', ['focus'], true]));
+  });
 });
 
 describe('page agent key target', () => {

@@ -1111,6 +1111,23 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return false;
   }
 
+  /**
+   * Seen by the user: shown (`checkVisibility`, so no `display: none` or `content-visibility: hidden` around it), with a
+   * computed `visibility` of visible, which keeps its box when hidden; and so is each same-origin frame around it.
+   */
+  function visible(el: Element): boolean {
+    let node: Element | null = el;
+    for (let depth = 0; node !== null && depth < 8; depth += 1) {
+      if (!m.shown(node)) return false;
+      const doc: Document = node.ownerDocument;
+      const view = doc.defaultView;
+      const seen = view === null ? 'visible' : view.getComputedStyle(node).visibility;
+      if (seen === 'hidden' || seen === 'collapse') return false;
+      node = doc === document ? null : (view?.frameElement ?? null);
+    }
+    return true;
+  }
+
   /** Why the field of a type cannot take text now, or null. Asked right before each write. */
   function unusable(el: Element): 'gone' | 'not-editable' | 'disabled' | 'hidden' | null {
     if (!el.isConnected) return 'gone';
@@ -1120,7 +1137,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     const tag = el.localName;
     if (tag !== 'select' && tag !== 'input' && tag !== 'textarea' && (el as HTMLElement).isContentEditable !== true)
       return 'not-editable';
-    return inert(el) || !m.shown(el) || m.box(el) === null ? 'hidden' : null;
+    return inert(el) || !visible(el) || m.box(el) === null ? 'hidden' : null;
   }
 
   function refusal(why: 'gone' | 'not-editable' | 'disabled' | 'hidden', target: Target): TypeResult {
