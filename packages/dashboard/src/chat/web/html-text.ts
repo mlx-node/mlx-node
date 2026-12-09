@@ -3,8 +3,14 @@
  * from the live page. No markup is executed and no subresource is loaded.
  */
 
-import type { ReadStep } from '../browser/main-wire.js';
 import { fetchAllowed } from './url-policy.js';
+
+/** A step of a browser read as MAIN sends it: the wire's `ReadStep`, whose module is outside this server's folder. */
+type ReadStep =
+  | { t: 'text'; s: string }
+  | { t: 'open' | 'close'; tag: string }
+  | { t: 'link'; href: string }
+  | { t: 'unlink' };
 
 const ENTITIES: Readonly<Record<string, string>> = {
   amp: '&',
