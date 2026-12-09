@@ -180,6 +180,29 @@ pub(crate) fn synchronize_gpu_streams_checked(context: &str) -> napi::Result<()>
     Ok(())
 }
 
+/// Drain every relevant GPU stream (`Stream::generation()`, the base/default
+/// GPU stream, any recorded `BASE_GPU_STREAM`, and the active default stream)
+/// without short-circuiting on the first error, so recovery paths reach a
+/// completion boundary across all streams before attributing subsequent work.
+pub(crate) fn drain_gpu_streams_best_effort(context: &str) {
+    let default_dev = crate::accelerator::default_stream_device();
+    let generation = crate::stream::Stream::generation();
+    let _ = synchronize_stream_checked(generation, context);
+    let current_default = crate::stream::Stream::default(default_dev);
+    let synced_active_default = unsafe { mlx_sys::mlx_default_device() } == (default_dev as i32);
+    if current_default.inner.index != generation.inner.index {
+        BASE_GPU_STREAM.with(|slot| slot.set(Some(current_default)));
+        let _ = synchronize_stream_checked(current_default, context);
+    } else if let Some(base) = BASE_GPU_STREAM.with(std::cell::Cell::get)
+        && base.inner.index != generation.inner.index
+    {
+        let _ = synchronize_stream_checked(base, context);
+    }
+    if !synced_active_default {
+        let _ = crate::array::memory::synchronize_checked(context);
+    }
+}
+
 /// What a turn's prepare books past the prefix it reuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SuffixBooking {

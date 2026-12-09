@@ -746,19 +746,250 @@ fn check_fail_follow_batch() -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static TEST_FAIL_DEFERRED_REPLAY_SEQ: std::cell::Cell<Option<(SeqId, &'static str)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct DeferredReplayFailGuard(Option<(SeqId, &'static str)>);
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Drop for DeferredReplayFailGuard {
+    fn drop(&mut self) {
+        TEST_FAIL_DEFERRED_REPLAY_SEQ.with(|cell| cell.set(self.0));
+    }
+}
+
+/// Test-only guard: fails the next isolated deferred `follow_history` replay
+/// for `seq` so partial-failure peer isolation in deferred flush recovery can
+/// be verified deterministically.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn fail_deferred_replay_for_seq_once(
+    seq: SeqId,
+    reason: &'static str,
+) -> DeferredReplayFailGuard {
+    let prev = TEST_FAIL_DEFERRED_REPLAY_SEQ.with(|cell| cell.replace(Some((seq, reason))));
+    DeferredReplayFailGuard(prev)
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn check_fail_deferred_replay_for_seq(seq: SeqId) -> Result<()> {
+    let matched = TEST_FAIL_DEFERRED_REPLAY_SEQ.with(|cell| {
+        if let Some((target, reason)) = cell.get()
+            && target == seq
+        {
+            cell.set(None);
+            Some(reason)
+        } else {
+            None
+        }
+    });
+    if let Some(reason) = matched {
+        return Err(Error::from_reason(reason));
+    }
+    Ok(())
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static TEST_FAIL_DEFERRED_FLUSH: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct DeferredFlushFailGuard(Option<&'static str>);
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Drop for DeferredFlushFailGuard {
+    fn drop(&mut self) {
+        TEST_FAIL_DEFERRED_FLUSH.with(|cell| cell.set(self.0));
+    }
+}
+
+/// Test-only guard: fails the next batched flush inside
+/// `flush_deferred_draft_contexts` so tests can combine it with a native
+/// failure hook on `"qwen4::draft::follow_recovery"` during isolated replay.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn fail_deferred_flush_once(reason: &'static str) -> DeferredFlushFailGuard {
+    let prev = TEST_FAIL_DEFERRED_FLUSH.with(|cell| cell.replace(Some(reason)));
+    DeferredFlushFailGuard(prev)
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn check_fail_deferred_flush() -> Result<()> {
+    if let Some(reason) = TEST_FAIL_DEFERRED_FLUSH.with(|cell| cell.take()) {
+        return Err(Error::from_reason(reason));
+    }
+    Ok(())
+}
+
+/// Flush a slice of draft context arrays asynchronously via `async_eval` on
+/// CUDA and checked barrier on Metal (avoiding a blocking `context.eval()`
+/// stall).
+fn flush_draft_context_arrays(arrays: &[&MxArray], label: &str) -> Result<()> {
+    if arrays.is_empty() {
+        return Ok(());
+    }
+    if !crate::accelerator::host_has_metal() && crate::accelerator::cuda_ops_available() {
+        MxArray::async_eval_arrays_with_context(arrays, label)
+    } else {
+        MxArray::flush_graph_barrier_with_context(arrays, label)
+    }
+}
+
 /// Flush a draft context's arrays asynchronously via `async_eval` on CUDA and
 /// checked barrier on Metal (avoiding a blocking `context.eval()` stall right
 /// before `propose_with`).
 pub(super) fn flush_draft_context(context: &DFlash2ContextCache, label: &str) -> Result<()> {
     let mut arrays = Vec::new();
     context.collect_arrays(&mut arrays);
-    if arrays.is_empty() {
-        return Ok(());
+    flush_draft_context_arrays(&arrays, label)
+}
+
+/// Roll back a single deferred `append_batched` lane to its pre-append snapshot
+/// and replay `follow_history_lazy` + checked synchronous GPU completion in
+/// isolation so a batched `"qwen4::draft::follow_batch"` failure (or one
+/// lane's replay failure) never terminates healthy peer lanes or misattributes
+/// async GPU errors to a subsequent lane.
+fn replay_deferred_lane_isolated(
+    slot: &mut DraftSlot,
+    active_seq: Option<SeqId>,
+    decoder_history: &[u32],
+    rows: &std::collections::HashMap<SeqId, DecoderState>,
+    seq: SeqId,
+) -> Result<()> {
+    let model = Arc::clone(&slot.model);
+    let lane = slot
+        .lanes
+        .get_mut(&seq)
+        .ok_or_else(|| Error::from_reason("Qwen4 draft lane missing"))?;
+    if let Err(rb_err) = lane.restore_rollback() {
+        crate::transformer::paged_kv_cache_adapter::drain_gpu_streams_best_effort(
+            "qwen4::draft::follow_recovery_drain",
+        );
+        tracing::warn!(
+            "Qwen4Exp draft: skipped-lane rollback restore failed for seq {seq}: {rb_err}; clearing lane"
+        );
+        lane.last_lookup_offer = None;
+        lane.active_turn = false;
+        lane.context.clear_pre_propose_handles();
+        return Err(rb_err);
     }
-    if !crate::accelerator::host_has_metal() && crate::accelerator::cuda_ops_available() {
-        MxArray::async_eval_arrays_with_context(&arrays, label)
-    } else {
-        MxArray::flush_graph_barrier_with_context(&arrays, label)
+    let Some(history) = seq_history_ref(active_seq, decoder_history, rows, seq) else {
+        lane.pre_propose_rollback = None;
+        lane.context.clear_pre_propose_handles();
+        lane.last_lookup_offer = None;
+        lane.active_turn = false;
+        return Err(Error::from_reason(format!(
+            "Qwen4 draft proposal: unknown sequence {seq}"
+        )));
+    };
+    let passes = std::mem::take(&mut lane.pending_taps);
+    if !passes.is_empty() || usize::try_from(lane.context.logical_len()).ok() != Some(history.len())
+    {
+        let replay_res = (|| -> Result<()> {
+            #[cfg(any(test, feature = "test-hooks"))]
+            check_fail_deferred_replay_for_seq(seq)?;
+            follow_history_lazy(&model, &mut lane.context, &passes, history)?;
+            let mut arrays = Vec::new();
+            lane.context.collect_arrays(&mut arrays);
+            MxArray::eval_arrays_with_context(&arrays, "qwen4::draft::follow_recovery")?;
+            crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                "qwen4::draft::follow_recovery",
+            )
+        })();
+        if let Err(follow_err) = replay_res {
+            crate::transformer::paged_kv_cache_adapter::drain_gpu_streams_best_effort(
+                "qwen4::draft::follow_recovery_drain",
+            );
+            lane.context.reset();
+            lane.pending_taps.clear();
+            lane.pre_propose_rollback = None;
+            lane.context.clear_pre_propose_handles();
+            lane.last_lookup_offer = None;
+            lane.active_turn = false;
+            return Err(follow_err);
+        }
+    }
+    lane.pre_propose_rollback = None;
+    lane.context.clear_pre_propose_handles();
+    Ok(())
+}
+
+/// Flush deferred `append_batched` context arrays for lanes skipped on CPU or
+/// reduced to zero drafts. On batched flush failure, drain GPU streams, roll
+/// back each deferred lane, and replay its context synchronously in isolation
+/// so healthy peers keep their proposals and only lanes whose own rollback or
+/// isolated completion fails are terminated.
+fn flush_deferred_draft_contexts(
+    draft: Option<&mut DraftSlot>,
+    active_seq: Option<SeqId>,
+    decoder_history: &[u32],
+    rows: &std::collections::HashMap<SeqId, DecoderState>,
+    deferred: &[(usize, SeqId)],
+    results: &mut [Option<Result<DsparkProposal>>],
+) {
+    if deferred.is_empty() {
+        return;
+    }
+    let Some(slot) = draft else {
+        return;
+    };
+    let flush_res = {
+        let mut arrays = Vec::new();
+        for &(_, seq) in deferred {
+            if let Some(lane) = slot.lanes.get(&seq) {
+                lane.context.collect_arrays(&mut arrays);
+            }
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        let hook_res = check_fail_deferred_flush();
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let hook_res: Result<()> = Ok(());
+        hook_res.and_then(|()| flush_draft_context_arrays(&arrays, "qwen4::draft::follow_batch"))
+    };
+    match flush_res {
+        Ok(()) => {
+            for &(_, seq) in deferred {
+                if let Some(lane) = slot.lanes.get_mut(&seq) {
+                    lane.pre_propose_rollback = None;
+                    lane.context.clear_pre_propose_handles();
+                }
+            }
+        }
+        Err(_flush_err) => {
+            crate::transformer::paged_kv_cache_adapter::drain_gpu_streams_best_effort(
+                "qwen4::draft::follow_batch_drain",
+            );
+            for &(idx, seq) in deferred {
+                if matches!(results[idx], Some(Err(_))) {
+                    if let Some(lane) = slot.lanes.get_mut(&seq) {
+                        if let Err(rb_err) = lane.restore_rollback() {
+                            crate::transformer::paged_kv_cache_adapter::drain_gpu_streams_best_effort(
+                                "qwen4::draft::follow_recovery_drain",
+                            );
+                            tracing::warn!(
+                                "Qwen4Exp draft: skipped-lane rollback restore failed for seq {seq}: {rb_err}; clearing lane"
+                            );
+                            lane.last_lookup_offer = None;
+                            lane.active_turn = false;
+                        }
+                        lane.context.clear_pre_propose_handles();
+                    }
+                    continue;
+                }
+                if let Err(err) =
+                    replay_deferred_lane_isolated(slot, active_seq, decoder_history, rows, seq)
+                {
+                    results[idx] = Some(Err(Error::from_reason(format!(
+                        "qwen4_exp DFlash2 draft: the proposal failed, so the turn fails: {}",
+                        err.reason
+                    ))));
+                }
+            }
+        }
     }
 }
 
@@ -2425,6 +2656,25 @@ impl DraftSlot {
         self.cost_model.propose_cost(lanes)
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn lane_has_pre_propose_rollback(&self, seq: SeqId) -> bool {
+        self.lanes
+            .get(&seq)
+            .is_some_and(|lane| lane.pre_propose_rollback.is_some())
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_lane_kept_for_test(&mut self, seq: SeqId, kept: [f64; DRAFT_VERIFY_ROWS - 1]) {
+        if let Some(lane) = self.lanes.get_mut(&seq) {
+            lane.record = DraftRecord::with_kept(kept);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_lookup_enabled_for_test(&mut self, enabled: bool) {
+        self.lookup_enabled = enabled;
+    }
+
     /// Bound `self.lanes` to `lane_cap` by evicting an inactive lane before
     /// inserting `seq`.
     fn evict_inactive_lane_if_full(&mut self, seq: SeqId, lane_cap: usize) {
@@ -3729,31 +3979,69 @@ impl super::super::Inner {
             && follow_batch_deferred
             && let Some(slot) = self.draft.as_mut()
         {
-            let mut flush_failed = Vec::new();
-            for &seq in &batch_append_ids {
-                if let Some(lane) = slot.lanes.get_mut(&seq) {
-                    if let Err(err) =
-                        flush_draft_context(&lane.context, "qwen4::draft::follow_batch")
-                    {
-                        if let Err(rb_err) = lane.restore_rollback() {
-                            tracing::warn!(
-                                "Qwen4Exp draft: rollback restore failed for seq {seq}: {rb_err}; failing lane"
-                            );
-                            lane.active_turn = false;
-                        }
-                        flush_failed.push((seq, err));
-                    } else {
-                        lane.pre_propose_rollback = None;
+            let active_seq = self.active_seq;
+            let decoder_history = self.decoder.history.as_slice();
+            let rows = &self.rows;
+            let flush_res = {
+                let mut arrays = Vec::new();
+                for &seq in &batch_append_ids {
+                    if let Some(lane) = slot.lanes.get(&seq) {
+                        lane.context.collect_arrays(&mut arrays);
                     }
                 }
-            }
-            for (seq, err) in flush_failed {
-                if let Some(pos_in_meta) = eligible_meta.iter().position(|(_, s, ..)| *s == seq) {
-                    let (idx, ..) = eligible_meta.remove(pos_in_meta);
-                    results[idx] = Some(Err(Error::from_reason(format!(
-                        "qwen4_exp DFlash2 draft: the proposal failed, so the turn fails: {}",
-                        err.reason
-                    ))));
+                flush_draft_context_arrays(&arrays, "qwen4::draft::follow_batch")
+            };
+            match flush_res {
+                Ok(()) => {
+                    for &seq in &batch_append_ids {
+                        if let Some(lane) = slot.lanes.get_mut(&seq) {
+                            lane.pre_propose_rollback = None;
+                            lane.context.clear_pre_propose_handles();
+                        }
+                    }
+                }
+                Err(_err) => {
+                    crate::transformer::paged_kv_cache_adapter::drain_gpu_streams_best_effort(
+                        "qwen4::draft::follow_batch_drain",
+                    );
+                    for &seq in &batch_append_ids {
+                        let meta_pos = eligible_meta.iter().position(|(_, s, ..)| *s == seq);
+                        let is_eligible_healthy =
+                            meta_pos.is_some_and(|pos| {
+                                let idx = eligible_meta[pos].0;
+                                !matches!(results[idx], Some(Err(_)))
+                            }) && slot.lanes.get(&seq).is_none_or(|lane| lane.active_turn);
+                        if !is_eligible_healthy {
+                            if let Some(lane) = slot.lanes.get_mut(&seq) {
+                                if let Err(rb_err) = lane.restore_rollback() {
+                                    crate::transformer::paged_kv_cache_adapter::drain_gpu_streams_best_effort(
+                                        "qwen4::draft::follow_recovery_drain",
+                                    );
+                                    tracing::warn!(
+                                        "Qwen4Exp draft: rollback restore failed for seq {seq}: {rb_err}; failing lane"
+                                    );
+                                    lane.last_lookup_offer = None;
+                                    lane.active_turn = false;
+                                }
+                                lane.context.clear_pre_propose_handles();
+                            }
+                            continue;
+                        }
+                        if let Err(replay_err) = replay_deferred_lane_isolated(
+                            slot,
+                            active_seq,
+                            decoder_history,
+                            rows,
+                            seq,
+                        ) && let Some(pos_in_meta) = meta_pos
+                        {
+                            let (idx, ..) = eligible_meta.remove(pos_in_meta);
+                            results[idx] = Some(Err(Error::from_reason(format!(
+                                "qwen4_exp DFlash2 draft: the proposal failed, so the turn fails: {}",
+                                replay_err.reason
+                            ))));
+                        }
+                    }
                 }
             }
         }
@@ -4364,9 +4652,11 @@ impl super::super::Inner {
             // Branch A CPU fast path (`!any_lane_uses_confidence`): resolve both
             // zero-draft AR lanes (`target_row <= 1`) and lanes with strong
             // calibrated SAM matches directly on CPU without launching DFlash2
-            // for them, flushing any deferred `append_batched` context arrays on
-            // every skipped lane so unevaluated graphs never accumulate and
-            // `dflash_extracted` only retains lanes with `lane_draft_cap >= 1`.
+            // for them, deferring any `append_batched` context flushes so all
+            // skipped lanes flush together in ONE batched flush call instead of
+            // one CB flush per lane, while `dflash_extracted` only retains lanes
+            // with `lane_draft_cap >= 1`.
+            let mut deferred_ctx_flush_seqs: Vec<(usize, SeqId)> = Vec::new();
             let mut sam_used_rows = 0usize;
             let run_branch_a_cpu_partition = !any_lane_uses_confidence
                 && (lookup_enabled
@@ -4399,29 +4689,12 @@ impl super::super::Inner {
                 for (mut e, target_row) in extracted.into_iter().zip(target_rows) {
                     let lane_draft_cap = target_row.saturating_sub(1).min(e.cap);
                     if lane_draft_cap == 0 {
-                        if follow_batch_deferred
-                            && batch_append_ids.contains(&e.seq)
-                            && let Err(flush_err) =
-                                flush_draft_context(&e.lane.context, "qwen4::draft::follow_batch")
-                        {
-                            if let Err(rb_err) = e.lane.restore_rollback() {
-                                tracing::warn!(
-                                    "Qwen4Exp draft: AR skip rollback restore failed for seq {}: {rb_err}; clearing lane",
-                                    e.seq
-                                );
-                                e.lane.active_turn = false;
-                            }
-                            if let Some(slot) = self.draft.as_mut() {
-                                slot.lanes.insert(e.seq, e.lane);
-                            }
-                            results[e.idx] = Some(Err(Error::from_reason(format!(
-                                "qwen4_exp DFlash2 draft: the proposal failed, so the turn fails: {}",
-                                flush_err.reason
-                            ))));
-                            continue;
+                        if follow_batch_deferred && batch_append_ids.contains(&e.seq) {
+                            deferred_ctx_flush_seqs.push((e.idx, e.seq));
+                        } else {
+                            e.lane.pre_propose_rollback = None;
+                            e.lane.context.clear_pre_propose_handles();
                         }
-                        e.lane.pre_propose_rollback = None;
-                        e.lane.context.clear_pre_propose_handles();
                         sam_used_rows = sam_used_rows.saturating_add(1);
                         let anchor = requests[e.idx].anchor;
                         e.lane.record.offer_count(e.pos, anchor, 0);
@@ -4488,29 +4761,12 @@ impl super::super::Inner {
                             ))
                         });
                     if let Some((chosen_tokens, prop)) = sam_prop {
-                        if follow_batch_deferred
-                            && batch_append_ids.contains(&e.seq)
-                            && let Err(flush_err) =
-                                flush_draft_context(&e.lane.context, "qwen4::draft::follow_batch")
-                        {
-                            if let Err(rb_err) = e.lane.restore_rollback() {
-                                tracing::warn!(
-                                    "Qwen4Exp draft: SAM skip rollback restore failed for seq {}: {rb_err}; clearing lane",
-                                    e.seq
-                                );
-                                e.lane.active_turn = false;
-                            }
-                            if let Some(slot) = self.draft.as_mut() {
-                                slot.lanes.insert(e.seq, e.lane);
-                            }
-                            results[e.idx] = Some(Err(Error::from_reason(format!(
-                                "qwen4_exp DFlash2 draft: the proposal failed, so the turn fails: {}",
-                                flush_err.reason
-                            ))));
-                            continue;
+                        if follow_batch_deferred && batch_append_ids.contains(&e.seq) {
+                            deferred_ctx_flush_seqs.push((e.idx, e.seq));
+                        } else {
+                            e.lane.pre_propose_rollback = None;
+                            e.lane.context.clear_pre_propose_handles();
                         }
-                        e.lane.pre_propose_rollback = None;
-                        e.lane.context.clear_pre_propose_handles();
                         let draft_len = chosen_tokens.len();
                         sam_used_rows = sam_used_rows.saturating_add(draft_len + 1);
                         let anchor = requests[e.idx].anchor;
@@ -4545,6 +4801,14 @@ impl super::super::Inner {
                 }
                 extracted = dflash_extracted;
                 if extracted.is_empty() {
+                    flush_deferred_draft_contexts(
+                        self.draft.as_mut(),
+                        self.active_seq,
+                        self.decoder.history.as_slice(),
+                        &self.rows,
+                        &deferred_ctx_flush_seqs,
+                        &mut results,
+                    );
                     return results
                         .into_iter()
                         .map(|r| r.unwrap_or_else(|| Ok(empty_proposal())))
@@ -4793,26 +5057,7 @@ impl super::super::Inner {
                                 } else {
                                     lane.context.restore_pre_propose_handles();
                                     if follow_batch_deferred && batch_append_ids.contains(&seq) {
-                                        if let Err(flush_err) = flush_draft_context(
-                                            &lane.context,
-                                            "qwen4::draft::follow_batch",
-                                        ) {
-                                            if let Err(rb_err) = lane.restore_rollback() {
-                                                tracing::warn!(
-                                                    "Qwen4Exp draft: rollback restore failed for seq {seq}: {rb_err}; clearing lane"
-                                                );
-                                                lane.active_turn = false;
-                                            }
-                                            if let Some(slot) = self.draft.as_mut() {
-                                                slot.lanes.insert(seq, lane);
-                                            }
-                                            results[idx] = Some(Err(Error::from_reason(format!(
-                                                "qwen4_exp DFlash2 draft: the proposal failed, so the turn fails: {}",
-                                                flush_err.reason
-                                            ))));
-                                            continue;
-                                        }
-                                        lane.pre_propose_rollback = None;
+                                        deferred_ctx_flush_seqs.push((idx, seq));
                                     }
                                 }
                                 let sam_cap = eff_cap.min(hit.tokens.len());
@@ -4880,28 +5125,7 @@ impl super::super::Inner {
                                             if follow_batch_deferred
                                                 && batch_append_ids.contains(&seq)
                                             {
-                                                if let Err(flush_err) = flush_draft_context(
-                                                    &lane.context,
-                                                    "qwen4::draft::follow_batch",
-                                                ) {
-                                                    if let Err(rb_err) = lane.restore_rollback() {
-                                                        tracing::warn!(
-                                                            "Qwen4Exp draft: rollback restore failed for seq {seq}: {rb_err}; clearing lane"
-                                                        );
-                                                        lane.active_turn = false;
-                                                    }
-                                                    if let Some(slot) = self.draft.as_mut() {
-                                                        slot.lanes.insert(seq, lane);
-                                                    }
-                                                    results[idx] = Some(Err(Error::from_reason(
-                                                        format!(
-                                                            "qwen4_exp DFlash2 draft: the proposal failed, so the turn fails: {}",
-                                                            flush_err.reason
-                                                        ),
-                                                    )));
-                                                    continue;
-                                                }
-                                                lane.pre_propose_rollback = None;
+                                                deferred_ctx_flush_seqs.push((idx, seq));
                                             }
                                             lane.record.offer_count(pos, anchor, 0);
                                             (empty_proposal(), 0)
@@ -4937,28 +5161,7 @@ impl super::super::Inner {
                                             if follow_batch_deferred
                                                 && batch_append_ids.contains(&seq)
                                             {
-                                                if let Err(flush_err) = flush_draft_context(
-                                                    &lane.context,
-                                                    "qwen4::draft::follow_batch",
-                                                ) {
-                                                    if let Err(rb_err) = lane.restore_rollback() {
-                                                        tracing::warn!(
-                                                            "Qwen4Exp draft: rollback restore failed for seq {seq}: {rb_err}; clearing lane"
-                                                        );
-                                                        lane.active_turn = false;
-                                                    }
-                                                    if let Some(slot) = self.draft.as_mut() {
-                                                        slot.lanes.insert(seq, lane);
-                                                    }
-                                                    results[idx] = Some(Err(Error::from_reason(
-                                                        format!(
-                                                            "qwen4_exp DFlash2 draft: the proposal failed, so the turn fails: {}",
-                                                            flush_err.reason
-                                                        ),
-                                                    )));
-                                                    continue;
-                                                }
-                                                lane.pre_propose_rollback = None;
+                                                deferred_ctx_flush_seqs.push((idx, seq));
                                             }
                                             lane.record.offer_count(pos, anchor, 0);
                                             (empty_proposal(), 0)
@@ -5074,6 +5277,19 @@ impl super::super::Inner {
                     }
                     results[idx] = Some(res);
                 }
+                // Flush any batched skipped-lane deferred context arrays while
+                // keeping active lazy `device_draft_ids` / `device_draft_sparse`
+                // unevaluated until `speculative.rs`'s checked
+                // `eval_scheduled_draft_arrays` (preserving error checking and
+                // healthy-peer solo-retry recovery).
+                flush_deferred_draft_contexts(
+                    self.draft.as_mut(),
+                    self.active_seq,
+                    self.decoder.history.as_slice(),
+                    &self.rows,
+                    &deferred_ctx_flush_seqs,
+                    &mut results,
+                );
                 if let Some(slot) = self.draft.as_mut() {
                     if any_device_output {
                         // Lazy device proposals evaluate in `speculative.rs`;
@@ -5088,6 +5304,14 @@ impl super::super::Inner {
                     }
                 }
             } else {
+                flush_deferred_draft_contexts(
+                    self.draft.as_mut(),
+                    self.active_seq,
+                    self.decoder.history.as_slice(),
+                    &self.rows,
+                    &deferred_ctx_flush_seqs,
+                    &mut results,
+                );
                 // At least one lane requires adaptive-depth confidence readback
                 // (`rule == true`). Evaluate all device-path outputs in this wave
                 // together; on error, preserve healthy Host lanes untouched,

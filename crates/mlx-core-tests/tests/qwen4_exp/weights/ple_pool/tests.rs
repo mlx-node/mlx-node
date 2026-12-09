@@ -617,6 +617,9 @@ fn ple_pool_coalesces_32k_gap_spans_with_exact_decode_parity() {
 
 #[test]
 fn pinned_ple_table_lookup_parity_small_large_dups_and_width_160() {
+    let _pin_lock = crate::support::PINNED_PLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     for format in [InlinePleFormat::Iq4Nl, InlinePleFormat::Q8_0] {
         for width in [128usize, 160usize] {
             let total_rows = 320usize;
@@ -807,6 +810,218 @@ fn should_pin_ple_headroom_gating_and_env_parsing() {
 }
 
 #[test]
+fn ple_auto_pin_headroom_policy_accounts_for_metal_self_budget_and_compression_credit() {
+    use mlx_core::models::qwen4_exp::memory::HostMemory;
+
+    const GIB: u64 = 1u64 << 30;
+    const MIB: u64 = 1u64 << 20;
+
+    // Live 128 GiB Apple Silicon scenario: Qwen4-35B-A3B-UD-Q6_K (`hot = 27 GiB`,
+    // `ple = 20.27 GiB`) while other apps hold ~57.83 GiB `non_reclaimable`.
+    let hot_27g = 27 * GIB;
+    let ple_20g = 20 * GIB + 280 * MIB;
+    let live_m5 = HostMemory {
+        physical: 128 * GIB,
+        free: 10 * GIB,
+        file: 60 * GIB,
+        anonymous: 40 * GIB,
+        wired: 17 * GIB,
+        compressor: 850 * MIB,
+        ..HostMemory::default()
+    };
+
+    // Host-gated (`ignores_other_apps == false`, no compression credit):
+    // 128 - 57.83 - 27.0 = 43.17 GiB < 20.27 + 24.0 = 44.27 GiB -> skips.
+    let gated_headroom = ple_auto_pin_headroom_bytes(&live_m5, false, 0, 0, 0, 0, hot_27g, None);
+    assert!(!should_pin_ple(
+        None,
+        live_m5.physical,
+        gated_headroom,
+        ple_20g
+    ));
+
+    // Live macOS Metal (`ignores_other_apps == true`): ignores other apps' host
+    // memory, reserving only this process's MLX footprint + remaining hot_bytes
+    // (`128 - 27 = 101 GiB >= 44.27 GiB`) -> auto-pins.
+    let metal_headroom = ple_auto_pin_headroom_bytes(&live_m5, true, 0, 0, 0, 0, hot_27g, None);
+    assert_eq!(metal_headroom, 101 * GIB);
+    assert!(should_pin_ple(
+        None,
+        live_m5.physical,
+        metal_headroom,
+        ple_20g
+    ));
+
+    // Another loaded 70 GiB model in the same process still blocks auto-pinning
+    // (`128 - 70 - 27 = 31 GiB < 44.27 GiB`).
+    let two_model_headroom =
+        ple_auto_pin_headroom_bytes(&live_m5, true, 70 * GIB, 0, 0, 0, hot_27g, None);
+    assert_eq!(two_model_headroom, 31 * GIB);
+    assert!(!should_pin_ple(
+        None,
+        live_m5.physical,
+        two_model_headroom,
+        ple_20g
+    ));
+
+    // Sibling model holding a 20 GiB pinned PLE table beside 40 GiB MLX memory
+    // subtracts `other_pinned_ple_bytes` in `ignores_other_apps == true` mode
+    // (`128 - (40 + 20) - 27 = 41 GiB < 44.27 GiB` -> skips).
+    let sibling_ple_metal =
+        ple_auto_pin_headroom_bytes(&live_m5, true, 40 * GIB, 0, 20 * GIB, 0, hot_27g, None);
+    assert_eq!(sibling_ple_metal, 41 * GIB);
+    assert!(!should_pin_ple(
+        None,
+        live_m5.physical,
+        sibling_ple_metal,
+        ple_20g
+    ));
+
+    // Already-resident weights of THIS store (`own_resident`) are not
+    // double-subtracted against `self_mlx`.
+    let already_loaded_headroom =
+        ple_auto_pin_headroom_bytes(&live_m5, true, hot_27g, hot_27g, 0, 0, hot_27g, None);
+    assert_eq!(already_loaded_headroom, 101 * GIB);
+    let partial_with_sibling =
+        ple_auto_pin_headroom_bytes(&live_m5, true, 37 * GIB, 10 * GIB, 0, 0, hot_27g, None);
+    assert_eq!(partial_with_sibling, 128 * GIB - 37 * GIB - 17 * GIB);
+
+    // Host-gated (`ignores_other_apps == false`) under normal macOS pressure
+    // applies Splash's conservative `compressible_spare_credit_for(other_anon)`.
+    let compressible_host = HostMemory {
+        physical: 128 * GIB,
+        free: 20 * GIB,
+        file: 48 * GIB,
+        anonymous: 44 * GIB,
+        purgeable: 4 * GIB,
+        wired: 16 * GIB,
+        compressor: 4 * GIB,
+        compressed: 12 * GIB,
+        pressure_normal: true,
+    };
+    // Raw non_reclaimable = 16 + 4 + (44 - 4) = 60 GiB.
+    // Credit on other_anon (40 GiB) at >= 2:1 ratio is 25% = 10 GiB -> 50 GiB.
+    // Headroom = 128 - 50 - 27 = 51 GiB >= 44.27 GiB -> auto-pins.
+    let credit_headroom =
+        ple_auto_pin_headroom_bytes(&compressible_host, false, 0, 0, 0, 0, hot_27g, None);
+    assert_eq!(credit_headroom, 51 * GIB);
+    assert!(should_pin_ple(
+        None,
+        compressible_host.physical,
+        credit_headroom,
+        ple_20g
+    ));
+
+    // Own MLX memory is excluded from `other_anon` so we never credit
+    // compression of our own model weights (`other_anon = 40 - 20 = 20 GiB`,
+    // credit = 5 GiB -> non_reclaimable = 55 GiB).
+    let no_self_credit =
+        ple_auto_pin_headroom_bytes(&compressible_host, false, 20 * GIB, 0, 0, 0, hot_27g, None);
+    assert_eq!(no_self_credit, 128 * GIB - 55 * GIB - hot_27g);
+
+    // In host-gated mode (`ignores_other_apps == false`), a resident sibling
+    // pinned PLE table (`other_pinned_ple_bytes = 20 GiB`, `in_flight = 0`) is
+    // already counted once inside `host.anonymous` / `host.non_reclaimable()`:
+    // excluding it from `other_anon` removes its 25% compression credit
+    // (`credit = 5 GiB`, `non_reclaimable = 55 GiB`) without subtracting 20 GiB
+    // a second time!
+    let sibling_ple_gated =
+        ple_auto_pin_headroom_bytes(&compressible_host, false, 0, 0, 20 * GIB, 0, hot_27g, None);
+    assert_eq!(sibling_ple_gated, 128 * GIB - 55 * GIB - hot_27g);
+
+    // An unfaulted in-flight sibling reservation is subtracted on top of other
+    // apps' `host.non_reclaimable()` so neither quiet hosts nor busy hosts
+    // (`other_apps_non_reclaimable > in_flight`) can mask it.
+    let quiet_host = HostMemory {
+        physical: 128 * GIB,
+        free: 96 * GIB,
+        file: 24 * GIB,
+        anonymous: 4 * GIB,
+        wired: 4 * GIB,
+        ..HostMemory::default()
+    };
+    let inflight_sibling_gated =
+        ple_auto_pin_headroom_bytes(&quiet_host, false, 0, 0, 30 * GIB, 30 * GIB, hot_27g, None);
+    assert_eq!(
+        inflight_sibling_gated,
+        128 * GIB - 8 * GIB - 30 * GIB - hot_27g
+    );
+
+    // Busy host-gated unified-memory host: 83 GiB other apps (`45 GiB` sampled
+    // headroom on 128 GiB) + 20 GiB unfaulted in-flight reservation inside
+    // `self_mlx_bytes` -> `128 - 83 - 20 = 25 GiB < 44 GiB` -> refused.
+    let busy_host_83g = HostMemory {
+        physical: 128 * GIB,
+        free: 45 * GIB,
+        file: 0,
+        anonymous: 60 * GIB,
+        wired: 23 * GIB,
+        ..HostMemory::default()
+    };
+    let busy_inflight_headroom =
+        ple_auto_pin_headroom_bytes(&busy_host_83g, false, 20 * GIB, 0, 0, 20 * GIB, 0, None);
+    assert_eq!(busy_inflight_headroom, 25 * GIB);
+    assert!(!should_pin_ple(
+        None,
+        busy_host_83g.physical,
+        busy_inflight_headroom,
+        20 * GIB
+    ));
+
+    // Once that 20 GiB finishes faulting (`in_flight = 0`, `non_reclaimable = 103 GiB`),
+    // headroom stays 25 GiB (counted exactly once, never 2x).
+    let busy_host_103g = HostMemory {
+        physical: 128 * GIB,
+        free: 25 * GIB,
+        file: 0,
+        anonymous: 80 * GIB,
+        wired: 23 * GIB,
+        ..HostMemory::default()
+    };
+    let busy_resident_headroom =
+        ple_auto_pin_headroom_bytes(&busy_host_103g, false, 20 * GIB, 0, 0, 0, 0, None);
+    assert_eq!(busy_resident_headroom, 25 * GIB);
+
+    // Unified-memory `active_ceiling` clamps headroom in both modes and
+    // subtracts `other_pinned_ple_bytes` inside `own_footprint`.
+    let clamped = ple_auto_pin_headroom_bytes(&live_m5, true, 0, 0, 0, 0, hot_27g, Some(60 * GIB));
+    assert_eq!(clamped, 33 * GIB);
+    assert!(!should_pin_ple(None, live_m5.physical, clamped, ple_20g));
+
+    let clamped_with_sibling = ple_auto_pin_headroom_bytes(
+        &live_m5,
+        true,
+        10 * GIB,
+        0,
+        20 * GIB,
+        0,
+        hot_27g,
+        Some(80 * GIB),
+    );
+    assert_eq!(
+        clamped_with_sibling,
+        80 * GIB - 10 * GIB - 20 * GIB - hot_27g
+    );
+    assert!(!should_pin_ple(
+        None,
+        live_m5.physical,
+        clamped_with_sibling,
+        ple_20g
+    ));
+    let clamped_gated_with_sibling = ple_auto_pin_headroom_bytes(
+        &compressible_host,
+        false,
+        10 * GIB,
+        0,
+        20 * GIB,
+        0,
+        hot_27g,
+        Some(80 * GIB),
+    );
+    assert_eq!(clamped_gated_with_sibling, clamped_with_sibling);
+}
+
+#[test]
 fn ple_row_cache_width_160_flash_next_hit_miss_and_pool_parity() {
     let width = 160usize;
     let cache = PleRowCache::new(1);
@@ -887,7 +1102,12 @@ fn ple_row_cache_width_160_flash_next_hit_miss_and_pool_parity() {
 
 #[test]
 fn store_pinned_ple_lookup_parity_stats_gating_and_evict_to_zero() {
-    use mlx_core::models::qwen4_exp::memory::{HostMemory, scoped_test_host};
+    let _pin_lock = crate::support::PINNED_PLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    use mlx_core::models::qwen4_exp::memory::{
+        HostMemory, scoped_ignore_other_apps_host_memory, scoped_test_host,
+    };
     use mlx_core::models::qwen4_exp::weights::Store;
     use mlx_core::utils::gguf::GgufTensorType;
 
@@ -941,24 +1161,42 @@ fn store_pinned_ple_lookup_parity_stats_gating_and_evict_to_zero() {
         let mut unpinned = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
         let mut pinned = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
         assert_eq!(pinned.pinned_ple_bytes(), 0);
+        let registered_before_pin = mlx_core::cache_limit::coordinator().registered_pool_bytes();
         let bytes_before_pin = pinned.bytes_read;
         assert!(pinned.pin_gguf_ple_for_test().unwrap());
         let expected_pin_bytes = ROWS * row_bytes;
+        let expected_unified_pin = if mlx_core::accelerator::caps().is_unified_memory {
+            expected_pin_bytes as u64
+        } else {
+            0
+        };
         assert_eq!(pinned.pinned_ple_bytes(), expected_pin_bytes);
         assert_eq!(
             pinned.bytes_read - bytes_before_pin,
             expected_pin_bytes as u64,
             "{tag}: initial sequential pin read must be charged once to bytes_read"
         );
+        let registered_after_pin = mlx_core::cache_limit::coordinator().registered_pool_bytes();
+        assert_eq!(
+            registered_after_pin,
+            registered_before_pin + expected_unified_pin,
+            "{tag}: pinned PLE must register in CacheLimitCoordinator on unified memory"
+        );
 
-        // Retained pin reduces `active_limit` alongside registered KV pools.
+        // Retained pin reduces `active_limit` via `coordinator().registered_pool_bytes()`
+        // without double-subtracting inside `active_limit`.
         let ceiling = 256 * GIB;
         let pools = 256 * (1u64 << 20);
         pinned.set_active_ceiling(ceiling);
         assert_eq!(
+            pinned.active_limit(registered_after_pin),
+            Some(ceiling - registered_after_pin),
+            "{tag}: active_limit with registered_pool_bytes must subtract retained pinned PLE once"
+        );
+        assert_eq!(
             pinned.active_limit(pools),
-            Some(ceiling - pools - expected_pin_bytes as u64),
-            "{tag}: active_limit must subtract retained pinned PLE bytes"
+            Some(ceiling - pools),
+            "{tag}: active_limit must not double-subtract pinned PLE bytes"
         );
 
         // Small batch (<= 64 rows): sync decode parity + exact stats + zero extra bytes_read + advise no-op.
@@ -1028,23 +1266,40 @@ fn store_pinned_ple_lookup_parity_stats_gating_and_evict_to_zero() {
         );
 
         // `clear_mapped_files_for_test()` must prevent using pinned inline path.
-        let mut unmapped = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
-        assert!(unmapped.pin_gguf_ple_for_test().unwrap());
-        unmapped.clear_mapped_files_for_test();
-        assert!(
-            unmapped
-                .begin_async_ple_lookup(NAME, &small_ids)
-                .unwrap()
-                .is_none(),
-            "{tag}: cleared mapped_files must bypass pinned inline lookup"
-        );
+        // Scope `unmapped` so its pinned PLE reservation releases before checking
+        // `pinned.active_limit(pools)` after `pinned.evict_to(0)`.
+        {
+            let mut unmapped = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
+            assert!(unmapped.pin_gguf_ple_for_test().unwrap());
+            assert_eq!(
+                total_pinned_ple_bytes(),
+                (expected_pin_bytes * 2) as u64,
+                "{tag}: two pinned stores must sum in total_pinned_ple_bytes"
+            );
+            unmapped.clear_mapped_files_for_test();
+            assert!(
+                unmapped
+                    .begin_async_ple_lookup(NAME, &small_ids)
+                    .unwrap()
+                    .is_none(),
+                "{tag}: cleared mapped_files must bypass pinned inline lookup"
+            );
+        }
+        assert_eq!(total_pinned_ple_bytes(), expected_pin_bytes as u64);
 
-        // `evict_to(0)` drops the pinned buffer cleanly and restores `active_limit`.
+        // `evict_to(0)` drops the pinned buffer cleanly, unregisters from
+        // `CacheLimitCoordinator`, and restores `active_limit`.
         pinned.evict_to(0).unwrap();
         assert_eq!(pinned.pinned_ple_bytes(), 0);
+        assert_eq!(total_pinned_ple_bytes(), 0);
         assert_eq!(
-            pinned.active_limit(pools),
-            Some(ceiling - pools),
+            mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+            registered_before_pin,
+            "{tag}: evict_to(0) must unregister pinned PLE from CacheLimitCoordinator"
+        );
+        assert_eq!(
+            pinned.active_limit(mlx_core::cache_limit::coordinator().registered_pool_bytes()),
+            Some(ceiling - registered_before_pin),
             "{tag}: evict_to(0) must restore active_limit after dropping pin"
         );
 
@@ -1108,6 +1363,55 @@ fn store_pinned_ple_lookup_parity_stats_gating_and_evict_to_zero() {
                 0,
                 "{tag}: tight active ceiling must release auto-pinned PLE"
             );
+
+            // Live macOS Metal policy (`ignores_other_apps == true`): heavy
+            // other-app `non_reclaimable` (80 GiB on 128 GiB host) blocks
+            // host-gated auto-pinning when `hot_bytes = 27 GiB`, but allows
+            // auto-pinning under `scoped_ignore_other_apps_host_memory(true)`.
+            // Explicit `unpin_gguf_ple()` then drops the pin cleanly and falls
+            // back to `PlePool` pread with identical decoded output.
+            let mut metal_gated = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
+            {
+                let _host_busy_128g = scoped_test_host(HostMemory {
+                    physical: 128 * GIB,
+                    free: 12 * GIB,
+                    file: 36 * GIB,
+                    anonymous: 56 * GIB,
+                    wired: 24 * GIB,
+                    ..HostMemory::default()
+                });
+                metal_gated.plan.hot_bytes = 27 * GIB;
+                metal_gated.maybe_pin_gguf_ple_for_test();
+                assert_eq!(
+                    metal_gated.pinned_ple_bytes(),
+                    0,
+                    "{tag}: host-gated mode must refuse auto-pin under 80 GiB non_reclaimable"
+                );
+                {
+                    let _ignore_other = scoped_ignore_other_apps_host_memory(true);
+                    metal_gated.maybe_pin_gguf_ple_for_test();
+                    assert_eq!(
+                        metal_gated.pinned_ple_bytes(),
+                        expected_pin_bytes,
+                        "{tag}: Metal self-budget mode must auto-pin despite other apps' non_reclaimable"
+                    );
+                }
+                assert!(
+                    metal_gated.unpin_gguf_ple(),
+                    "{tag}: unpin_gguf_ple must return true when releasing a pinned buffer"
+                );
+                assert_eq!(metal_gated.pinned_ple_bytes(), 0);
+                assert!(
+                    !metal_gated.unpin_gguf_ple(),
+                    "{tag}: repeated unpin_gguf_ple must return false once already unpinned"
+                );
+                let after_unpin = metal_gated.lookup_rows(NAME, &small_ids).unwrap();
+                assert_eq!(
+                    after_unpin.to_uint16_native().unwrap(),
+                    u_sync_arr.to_uint16_native().unwrap(),
+                    "{tag}: lookup after unpin_gguf_ple must fall back cleanly to PlePool pread"
+                );
+            }
         }
 
         // In-place checkpoint modification must fail FileIdentityGuard verification
@@ -1126,5 +1430,729 @@ fn store_pinned_ple_lookup_parity_stats_gating_and_evict_to_zero() {
             "{tag}: in-place modified checkpoint must fail pin verification"
         );
         assert_eq!(modified.pinned_ple_bytes(), 0);
+        assert_eq!(total_pinned_ple_bytes(), 0);
     }
+}
+
+#[test]
+fn pinned_ple_total_bytes_raii_tracks_load_clone_error_and_drop() {
+    let _pin_lock = crate::support::PINNED_PLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert_eq!(total_pinned_ple_bytes(), 0);
+    let registered_base = mlx_core::cache_limit::coordinator().registered_pool_bytes();
+
+    let (raw1, row_bytes1) = build_synthetic_table(InlinePleFormat::Q8_0, 64, 128, 32);
+    let tmp1 = TempBin::new(&raw1);
+    let file1 = Arc::new(File::open(&tmp1.path).unwrap());
+    let expected1 = (64 * row_bytes1) as u64;
+
+    let pinned1 = Arc::new(
+        PinnedPleTable::load_from_file(
+            &file1,
+            tmp1.path.clone(),
+            32,
+            InlinePleFormat::Q8_0,
+            128,
+            row_bytes1,
+            64,
+        )
+        .unwrap(),
+    );
+    assert_eq!(total_pinned_ple_bytes(), expected1);
+    let expected_unified1 = if mlx_core::accelerator::caps().is_unified_memory {
+        expected1
+    } else {
+        0
+    };
+    assert_eq!(total_pinned_ple_unified_bytes(), expected_unified1);
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base + expected_unified1
+    );
+
+    // Cloning `Arc<PinnedPleTable>` must never double-count the reservation.
+    let pinned1_clone = Arc::clone(&pinned1);
+    assert_eq!(total_pinned_ple_bytes(), expected1);
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base + expected_unified1
+    );
+
+    // Second live table accumulates cleanly.
+    let (raw2, row_bytes2) = build_synthetic_table(InlinePleFormat::Iq4Nl, 32, 160, 64);
+    let tmp2 = TempBin::new(&raw2);
+    let file2 = Arc::new(File::open(&tmp2.path).unwrap());
+    let expected2 = (32 * row_bytes2) as u64;
+    let expected_unified2 = if mlx_core::accelerator::caps().is_unified_memory {
+        expected2
+    } else {
+        0
+    };
+    let pinned2 = Arc::new(
+        PinnedPleTable::load_from_file(
+            &file2,
+            tmp2.path.clone(),
+            64,
+            InlinePleFormat::Iq4Nl,
+            160,
+            row_bytes2,
+            32,
+        )
+        .unwrap(),
+    );
+    assert_eq!(total_pinned_ple_bytes(), expected1 + expected2);
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base + expected_unified1 + expected_unified2
+    );
+
+    // Failed load (EOF beyond file length) must roll back its reservation cleanly.
+    assert!(
+        PinnedPleTable::load_from_file(
+            &file1,
+            tmp1.path.clone(),
+            32,
+            InlinePleFormat::Q8_0,
+            128,
+            row_bytes1,
+            10_000,
+        )
+        .is_err()
+    );
+    assert_eq!(total_pinned_ple_bytes(), expected1 + expected2);
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base + expected_unified1 + expected_unified2
+    );
+
+    // Dropping one `Arc` handle keeps the reservation until the final handle drops.
+    drop(pinned1);
+    assert_eq!(total_pinned_ple_bytes(), expected1 + expected2);
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base + expected_unified1 + expected_unified2
+    );
+    drop(pinned1_clone);
+    assert_eq!(total_pinned_ple_bytes(), expected2);
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base + expected_unified2
+    );
+    drop(pinned2);
+    assert_eq!(total_pinned_ple_bytes(), 0);
+    assert_eq!(total_pinned_ple_unified_bytes(), 0);
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base
+    );
+}
+
+#[test]
+fn store_open_defers_ple_pin_ceiling_gate_and_multi_store_accounting() {
+    use mlx_core::models::qwen4_exp::memory::{
+        HostMemory, scoped_ignore_other_apps_host_memory, scoped_test_host,
+    };
+    use mlx_core::models::qwen4_exp::weights::Store;
+    use mlx_core::utils::gguf::GgufTensorType;
+
+    let _pin_lock = crate::support::PINNED_PLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert_eq!(total_pinned_ple_bytes(), 0);
+    let registered_base = mlx_core::cache_limit::coordinator().registered_pool_bytes();
+
+    const GIB: u64 = 1u64 << 30;
+    const ROWS: usize = 96;
+    const WIDTH: usize = 160;
+    const NAME: &str = "per_layer_token_embd.weight";
+
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-deferred-ple-store-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+
+    let gguf_path = dir.join("deferred_ple_q8_0.gguf");
+    let (raw_table, row_bytes) = build_synthetic_table(InlinePleFormat::Q8_0, ROWS, WIDTH, 0);
+    let expected_pin_bytes = ROWS * row_bytes;
+    let mut b = Vec::new();
+    let push_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend((s.len() as u64).to_le_bytes());
+        buf.extend(s.as_bytes());
+    };
+    b.extend(b"GGUF");
+    b.extend(3u32.to_le_bytes());
+    b.extend(1u64.to_le_bytes());
+    b.extend(1u64.to_le_bytes());
+    push_str(&mut b, "general.architecture");
+    b.extend(8u32.to_le_bytes());
+    push_str(&mut b, "qwen4exp");
+    push_str(&mut b, NAME);
+    b.extend(2u32.to_le_bytes());
+    b.extend((WIDTH as u64).to_le_bytes());
+    b.extend((ROWS as u64).to_le_bytes());
+    b.extend((GgufTensorType::Q8_0 as u32).to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    let pad = (32 - (b.len() % 32)) % 32;
+    b.resize(b.len() + pad, 0);
+    b.extend(&raw_table);
+    std::fs::write(&gguf_path, &b).unwrap();
+
+    let host_128g = HostMemory {
+        physical: 128 * GIB,
+        free: 96 * GIB,
+        file: 20 * GIB,
+        anonymous: 8 * GIB,
+        wired: 4 * GIB,
+        ..HostMemory::default()
+    };
+
+    // 1. `Store::open` must NOT eagerly allocate or read the pinned PLE table,
+    //    even on a 128 GiB host with `ignores_other_apps == true`.
+    {
+        let _host = scoped_test_host(host_128g);
+        let _ignore = scoped_ignore_other_apps_host_memory(true);
+        let opened = Store::open(&gguf_path).unwrap();
+        assert_eq!(
+            opened.pinned_ple_bytes(),
+            0,
+            "Store::open must not eagerly pin PLE"
+        );
+        assert_eq!(
+            opened.bytes_read, 0,
+            "Store::open must not eagerly read PLE bytes"
+        );
+        assert_eq!(total_pinned_ple_bytes(), 0);
+        if ple_pin_env_override() != Some(false) {
+            assert_eq!(
+                opened.gguf_ple_pin_candidate_bytes(),
+                expected_pin_bytes as u64
+            );
+        }
+    }
+
+    if ple_pin_env_override().is_some() {
+        return;
+    }
+
+    // 2. `maybe_pin_gguf_ple_with_ceiling(Some(tight_ceiling))` refuses without
+    //    allocating or reading, whereas an ample ceiling pins cleanly.
+    let _host = scoped_test_host(host_128g);
+    let _ignore = scoped_ignore_other_apps_host_memory(true);
+
+    let expected_unified_pin = if mlx_core::accelerator::caps().is_unified_memory {
+        expected_pin_bytes as u64
+    } else {
+        0
+    };
+
+    let mut store1 = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
+    store1.cache_bytes = 32 * GIB;
+    store1.plan.hot_bytes = 32 * GIB;
+
+    if mlx_core::accelerator::caps().is_unified_memory {
+        let tight_ceiling = 32 * GIB
+            + registered_base
+            + PLE_AUTO_PIN_SAFETY_MARGIN_BYTES
+            + (expected_pin_bytes as u64 - 1);
+        assert!(
+            !store1.can_pin_gguf_ple(Some(tight_ceiling)),
+            "tight ceiling must reject PLE pin in preflight check"
+        );
+        let bytes_before = store1.bytes_read;
+        assert!(
+            !store1.maybe_pin_gguf_ple_with_ceiling(Some(tight_ceiling)),
+            "tight ceiling must refuse without pinning"
+        );
+        assert_eq!(store1.pinned_ple_bytes(), 0);
+        assert_eq!(
+            store1.bytes_read, bytes_before,
+            "refused ceiling gate must not read PLE bytes"
+        );
+        assert_eq!(total_pinned_ple_bytes(), 0);
+        assert_eq!(
+            mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+            registered_base
+        );
+    }
+
+    let ample_ceiling = 32 * GIB
+        + registered_base
+        + PLE_AUTO_PIN_SAFETY_MARGIN_BYTES
+        + expected_pin_bytes as u64
+        + GIB;
+    assert!(store1.can_pin_gguf_ple(Some(ample_ceiling)));
+    let bytes_before = store1.bytes_read;
+    assert!(store1.maybe_pin_gguf_ple_with_ceiling(Some(ample_ceiling)));
+    assert_eq!(store1.pinned_ple_bytes(), expected_pin_bytes);
+    assert_eq!(
+        store1.bytes_read - bytes_before,
+        expected_pin_bytes as u64,
+        "ample ceiling must read PLE table once"
+    );
+    assert_eq!(total_pinned_ple_bytes(), expected_pin_bytes as u64);
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base + expected_unified_pin,
+        "pinned PLE must be reflected in coordinator().registered_pool_bytes() on unified memory"
+    );
+    assert_eq!(store1.gguf_ple_pin_candidate_bytes(), 0);
+    assert!(
+        !store1.maybe_pin_gguf_ple_with_ceiling(Some(ample_ceiling)),
+        "already-pinned store must return false without re-reading"
+    );
+    assert_eq!(store1.bytes_read - bytes_before, expected_pin_bytes as u64);
+
+    // 3. A second store sees `store1`'s reservation (via `registered_pool_bytes()`
+    //    on unified memory, or `PINNED_PLE_TOTAL_BYTES` on discrete GPU) exactly
+    //    once — staying disk-backed when `128 GiB - own2 - other_pinned_ple < ple + 24 GiB`,
+    //    then pinning cleanly once `store1` releases its pinned table.
+    let mut store2 = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
+    let own2 = 128 * GIB
+        - PLE_AUTO_PIN_SAFETY_MARGIN_BYTES
+        - expected_pin_bytes as u64
+        - (expected_pin_bytes as u64 / 2)
+        - registered_base;
+    store2.cache_bytes = own2;
+    store2.plan.hot_bytes = own2;
+
+    assert!(
+        !store2.can_pin_gguf_ple(None),
+        "second store must account for sibling pinned PLE bytes in headroom check"
+    );
+    let store2_bytes_before = store2.bytes_read;
+    assert!(!store2.maybe_pin_gguf_ple_with_ceiling(None));
+    assert_eq!(store2.pinned_ple_bytes(), 0);
+    assert_eq!(store2.bytes_read, store2_bytes_before);
+
+    // `active_limit` receives `coordinator().registered_pool_bytes()`, which
+    // already includes store1's unified pinned PLE — verify no double-subtraction.
+    let ceiling2 = 256 * GIB;
+    store2.set_active_ceiling(ceiling2);
+    let registered_with_store1 = mlx_core::cache_limit::coordinator().registered_pool_bytes();
+    assert_eq!(
+        registered_with_store1,
+        registered_base + expected_unified_pin
+    );
+    assert_eq!(
+        store2.active_limit(registered_with_store1),
+        Some(ceiling2 - registered_base - expected_unified_pin)
+    );
+    assert_eq!(
+        store2.active_limit(0),
+        Some(ceiling2),
+        "active_limit must not double-subtract unified pinned PLE bytes"
+    );
+
+    // Once store1 unpins, `registered_pool_bytes()` returns to baseline and
+    // store2 has `24 GiB + 1.5 * ple` headroom and pins cleanly.
+    assert!(store1.unpin_gguf_ple());
+    assert_eq!(total_pinned_ple_bytes(), 0);
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base
+    );
+    assert!(store2.can_pin_gguf_ple(None));
+    assert!(store2.maybe_pin_gguf_ple_with_ceiling(None));
+    assert_eq!(store2.pinned_ple_bytes(), expected_pin_bytes);
+    assert_eq!(total_pinned_ple_bytes(), expected_pin_bytes as u64);
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base + expected_unified_pin
+    );
+
+    // Releasing `store2` drops both the process-wide counter and coordinator back to baseline.
+    drop(store2);
+    assert_eq!(total_pinned_ple_bytes(), 0);
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base
+    );
+}
+
+#[test]
+fn ple_pin_releases_pool_growth_lock_while_charging_in_flight_reservation() {
+    use mlx_core::models::qwen4_exp::memory::{
+        HostMemory, scoped_ignore_other_apps_host_memory, scoped_test_host,
+    };
+    use mlx_core::models::qwen4_exp::weights::Store;
+    use mlx_core::transformer::paged_kv_cache_adapter::test_hooks::pool_growth_lock;
+    use mlx_core::utils::gguf::GgufTensorType;
+    use std::sync::{Condvar, Mutex};
+
+    if ple_pin_env_override() == Some(false) {
+        return;
+    }
+
+    let _pin_lock = crate::support::PINNED_PLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert_eq!(total_pinned_ple_bytes(), 0);
+
+    const GIB: u64 = 1u64 << 30;
+    const ROWS: usize = 96;
+    const WIDTH: usize = 160;
+    const NAME: &str = "per_layer_token_embd.weight";
+
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-ple-pin-lock-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+
+    let gguf_path = dir.join("inflight_ple_q8_0.gguf");
+    let (raw_table, row_bytes) = build_synthetic_table(InlinePleFormat::Q8_0, ROWS, WIDTH, 0);
+    let expected_pin_bytes = ROWS * row_bytes;
+    let expected_unified_pin = if mlx_core::accelerator::caps().is_unified_memory {
+        expected_pin_bytes as u64
+    } else {
+        0
+    };
+    let mut b = Vec::new();
+    let push_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend((s.len() as u64).to_le_bytes());
+        buf.extend(s.as_bytes());
+    };
+    b.extend(b"GGUF");
+    b.extend(3u32.to_le_bytes());
+    b.extend(1u64.to_le_bytes());
+    b.extend(1u64.to_le_bytes());
+    push_str(&mut b, "general.architecture");
+    b.extend(8u32.to_le_bytes());
+    push_str(&mut b, "qwen4exp");
+    push_str(&mut b, NAME);
+    b.extend(2u32.to_le_bytes());
+    b.extend((WIDTH as u64).to_le_bytes());
+    b.extend((ROWS as u64).to_le_bytes());
+    b.extend((GgufTensorType::Q8_0 as u32).to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    let pad = (32 - (b.len() % 32)) % 32;
+    b.resize(b.len() + pad, 0);
+    b.extend(&raw_table);
+    std::fs::write(&gguf_path, &b).unwrap();
+
+    let host_128g = HostMemory {
+        physical: 128 * GIB,
+        free: 96 * GIB,
+        file: 20 * GIB,
+        anonymous: 8 * GIB,
+        wired: 4 * GIB,
+        ..HostMemory::default()
+    };
+
+    let registered_base = mlx_core::cache_limit::coordinator().registered_pool_bytes();
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+
+    struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let (mu, cv) = &*self.0;
+            let mut go = mu.lock().unwrap_or_else(|e| e.into_inner());
+            *go = true;
+            cv.notify_all();
+        }
+    }
+
+    let entered_worker = Arc::clone(&entered);
+    let release_worker = Arc::clone(&release);
+    let gguf_worker = gguf_path.clone();
+    let dir_worker = dir.clone();
+
+    let worker = thread::spawn(move || {
+        let _host = scoped_test_host(host_128g);
+        let _ignore = scoped_ignore_other_apps_host_memory(true);
+        let mut store = Store::open_fixture(&gguf_worker, Some(&dir_worker)).unwrap();
+        let prepared = {
+            let _growth_guard = pool_growth_lock().lock().unwrap_or_else(|e| e.into_inner());
+            store
+                .prepare_gguf_ple_pin(None)
+                .expect("128 GiB host with ample headroom must admit prepare_gguf_ple_pin")
+        };
+        assert_eq!(prepared.reserved_bytes(), expected_pin_bytes as u64);
+        // `pool_growth_lock()` is now released; pause right before reading chunks.
+        let _barrier = scoped_ple_pin_load_barrier(entered_worker, release_worker);
+        assert!(
+            store.finish_gguf_ple_pin(prepared),
+            "finish_gguf_ple_pin must succeed outside pool_growth_lock"
+        );
+        store
+    });
+
+    {
+        let _release_guard = ReleaseOnDrop(Arc::clone(&release));
+        let (mu, cv) = &*entered;
+        let mut reached = mu.lock().unwrap_or_else(|e| e.into_inner());
+        while !*reached {
+            let (guard, timeout) = cv
+                .wait_timeout(reached, Duration::from_secs(10))
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !timeout.timed_out(),
+                "timed out waiting for finish_gguf_ple_pin to enter load barrier"
+            );
+            reached = guard;
+        }
+
+        // Thread 1 is paused inside `finish_gguf_ple_pin` before reading chunks:
+        // `pool_growth_lock()` MUST be immediately acquirable AND the in-flight
+        // reservation MUST already be charged to sibling probes.
+        let growth_guard = pool_growth_lock().try_lock();
+        assert!(
+            growth_guard.is_ok(),
+            "pool_growth_lock() must NOT be held while finish_gguf_ple_pin reads the PLE table"
+        );
+        drop(growth_guard);
+
+        assert_eq!(
+            total_pinned_ple_bytes(),
+            expected_pin_bytes as u64,
+            "in-flight PLE reservation must be reflected in total_pinned_ple_bytes()"
+        );
+        assert_eq!(
+            in_flight_pinned_ple_bytes(),
+            expected_pin_bytes as u64,
+            "in-flight PLE reservation must be reflected in in_flight_pinned_ple_bytes()"
+        );
+        assert_eq!(
+            mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+            registered_base + expected_unified_pin,
+            "in-flight unified PLE reservation must be charged in coordinator().registered_pool_bytes()"
+        );
+    }
+
+    let store = worker.join().expect("worker thread must not panic");
+    assert_eq!(store.pinned_ple_bytes(), expected_pin_bytes);
+    assert_eq!(total_pinned_ple_bytes(), expected_pin_bytes as u64);
+    assert_eq!(
+        in_flight_pinned_ple_bytes(),
+        0,
+        "in_flight_pinned_ple_bytes() must return to 0 once table is resident"
+    );
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base + expected_unified_pin
+    );
+
+    drop(store);
+    assert_eq!(total_pinned_ple_bytes(), 0);
+    assert_eq!(in_flight_pinned_ple_bytes(), 0);
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base
+    );
+
+    // Dropping an unfinished `PreparedGgufPlePin` also releases all counters cleanly.
+    let _host = scoped_test_host(host_128g);
+    let _ignore = scoped_ignore_other_apps_host_memory(true);
+    let mut abandoned = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
+    let prepared = abandoned
+        .prepare_gguf_ple_pin(None)
+        .expect("prepare_gguf_ple_pin must succeed after cleanup");
+    assert_eq!(total_pinned_ple_bytes(), expected_pin_bytes as u64);
+    assert_eq!(in_flight_pinned_ple_bytes(), expected_pin_bytes as u64);
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base + expected_unified_pin
+    );
+    drop(prepared);
+    assert_eq!(total_pinned_ple_bytes(), 0);
+    assert_eq!(in_flight_pinned_ple_bytes(), 0);
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base
+    );
+}
+
+#[test]
+fn host_gated_concurrent_ple_pin_charges_in_flight_above_other_apps_non_reclaimable() {
+    use mlx_core::models::qwen4_exp::memory::{HostMemory, scoped_test_host};
+    use mlx_core::models::qwen4_exp::weights::Store;
+    use mlx_core::transformer::paged_kv_cache_adapter::test_hooks::pool_growth_lock;
+    use mlx_core::utils::gguf::GgufTensorType;
+    use std::sync::{Condvar, Mutex};
+
+    if ple_pin_env_override().is_some() {
+        return;
+    }
+
+    let _pin_lock = crate::support::PINNED_PLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert_eq!(total_pinned_ple_bytes(), 0);
+    assert_eq!(in_flight_pinned_ple_bytes(), 0);
+
+    const GIB: u64 = 1u64 << 30;
+    const ROWS: usize = 96;
+    const WIDTH: usize = 160;
+    const NAME: &str = "per_layer_token_embd.weight";
+
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-ple-pin-host-gated-inflight-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+
+    let gguf_path = dir.join("host_gated_inflight_q8_0.gguf");
+    let (raw_table, row_bytes) = build_synthetic_table(InlinePleFormat::Q8_0, ROWS, WIDTH, 0);
+    let expected_pin_bytes = ROWS * row_bytes;
+    let mut b = Vec::new();
+    let push_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend((s.len() as u64).to_le_bytes());
+        buf.extend(s.as_bytes());
+    };
+    b.extend(b"GGUF");
+    b.extend(3u32.to_le_bytes());
+    b.extend(1u64.to_le_bytes());
+    b.extend(1u64.to_le_bytes());
+    push_str(&mut b, "general.architecture");
+    b.extend(8u32.to_le_bytes());
+    push_str(&mut b, "qwen4exp");
+    push_str(&mut b, NAME);
+    b.extend(2u32.to_le_bytes());
+    b.extend((WIDTH as u64).to_le_bytes());
+    b.extend((ROWS as u64).to_le_bytes());
+    b.extend((GgufTensorType::Q8_0 as u32).to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    let pad = (32 - (b.len() % 32)) % 32;
+    b.resize(b.len() + pad, 0);
+    b.extend(&raw_table);
+    std::fs::write(&gguf_path, &b).unwrap();
+
+    // Host-gated (`ignores_other_apps == false`) 128 GiB host where other apps'
+    // `non_reclaimable` leaves `24 GiB + 1.5 * ple` sampled headroom: ample for
+    // Thread 1 alone, but NOT for both Thread 1 and Thread 2. Because
+    // `other_nr >> ple`, Thread 1's unfaulted in-flight reservation would be
+    // masked by `non_reclaimable.max(own_present)` unless `in_flight_ple_bytes`
+    // is subtracted explicitly.
+    let other_nr = 128 * GIB
+        - PLE_AUTO_PIN_SAFETY_MARGIN_BYTES
+        - expected_pin_bytes as u64
+        - (expected_pin_bytes as u64 / 2);
+    let busy_host_128g = HostMemory {
+        physical: 128 * GIB,
+        free: 128 * GIB - other_nr,
+        file: 0,
+        anonymous: other_nr,
+        wired: 0,
+        ..HostMemory::default()
+    };
+
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+
+    struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let (mu, cv) = &*self.0;
+            let mut go = mu.lock().unwrap_or_else(|e| e.into_inner());
+            *go = true;
+            cv.notify_all();
+        }
+    }
+
+    let entered_worker = Arc::clone(&entered);
+    let release_worker = Arc::clone(&release);
+    let gguf_worker = gguf_path.clone();
+    let dir_worker = dir.clone();
+
+    let worker = thread::spawn(move || {
+        // `scoped_test_host` puts this thread in host-gated mode (`ignores_other_apps == false`).
+        let _host = scoped_test_host(busy_host_128g);
+        let mut store1 = Store::open_fixture(&gguf_worker, Some(&dir_worker)).unwrap();
+        store1.cache_bytes = 0;
+        store1.plan.hot_bytes = 0;
+        let prepared = {
+            let _growth_guard = pool_growth_lock().lock().unwrap_or_else(|e| e.into_inner());
+            store1
+                .prepare_gguf_ple_pin(None)
+                .expect("Thread 1 must pass host-gated admission before reserving")
+        };
+        let _barrier = scoped_ple_pin_load_barrier(entered_worker, release_worker);
+        assert!(
+            store1.finish_gguf_ple_pin(prepared),
+            "Thread 1 finish_gguf_ple_pin must succeed outside pool_growth_lock"
+        );
+        store1
+    });
+
+    {
+        let _release_guard = ReleaseOnDrop(Arc::clone(&release));
+        let (mu, cv) = &*entered;
+        let mut reached = mu.lock().unwrap_or_else(|e| e.into_inner());
+        while !*reached {
+            let (guard, timeout) = cv
+                .wait_timeout(reached, Duration::from_secs(10))
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !timeout.timed_out(),
+                "timed out waiting for Thread 1 to enter PLE pin load barrier"
+            );
+            reached = guard;
+        }
+
+        // Thread 1 has reserved its PLE table, dropped `pool_growth_lock()`, and
+        // paused BEFORE allocating/faulting its buffer (`host.non_reclaimable()`
+        // still reflects only other apps' `other_nr`).
+        let growth_guard = pool_growth_lock().try_lock();
+        assert!(
+            growth_guard.is_ok(),
+            "pool_growth_lock() must stay immediately acquirable while Thread 1 is paused"
+        );
+        drop(growth_guard);
+
+        assert_eq!(in_flight_pinned_ple_bytes(), expected_pin_bytes as u64);
+        assert_eq!(total_pinned_ple_bytes(), expected_pin_bytes as u64);
+
+        // Thread 2 runs host-gated admission against the same pre-fault host
+        // snapshot and MUST refuse because `in_flight_pinned_ple_bytes()` drops
+        // headroom from `24 GiB + 1.5 * ple` to `24 GiB + 0.5 * ple < 24 GiB + ple`.
+        let _host2 = scoped_test_host(busy_host_128g);
+        let mut store2 = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
+        store2.cache_bytes = 0;
+        store2.plan.hot_bytes = 0;
+        assert!(
+            !store2.can_pin_gguf_ple(None),
+            "host-gated Thread 2 must refuse while Thread 1's unfaulted reservation is in flight"
+        );
+        let store2_bytes_before = store2.bytes_read;
+        assert!(!store2.maybe_pin_gguf_ple_with_ceiling(None));
+        assert_eq!(store2.pinned_ple_bytes(), 0);
+        assert_eq!(store2.bytes_read, store2_bytes_before);
+    }
+
+    let store1 = worker.join().expect("worker thread must not panic");
+    assert_eq!(store1.pinned_ple_bytes(), expected_pin_bytes);
+    assert_eq!(
+        in_flight_pinned_ple_bytes(),
+        0,
+        "in_flight_pinned_ple_bytes() must drop to 0 once Thread 1 finishes reading"
+    );
+    assert_eq!(total_pinned_ple_bytes(), expected_pin_bytes as u64);
+
+    drop(store1);
+    assert_eq!(total_pinned_ple_bytes(), 0);
+    assert_eq!(in_flight_pinned_ple_bytes(), 0);
 }

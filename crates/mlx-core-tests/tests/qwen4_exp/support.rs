@@ -147,6 +147,11 @@ pub(crate) fn q8_sym(seed: u64, n: usize, k: usize, scale_lo: f32, scale_span: f
     }
 }
 
+/// Serializes tests that mutate or assert exact process-wide
+/// `PINNED_PLE_TOTAL_BYTES` / `Store::active_limit` values so parallel test
+/// threads cannot observe each other's temporary `PinnedPleTable` allocations.
+pub(crate) static PINNED_PLE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The largest `|a - b|`; panics on a non-finite value in either.
 pub(crate) fn max_abs_diff(a: &MxArray, b: &MxArray) -> f32 {
     let af = a.astype(DType::Float32).unwrap().to_float32().unwrap();

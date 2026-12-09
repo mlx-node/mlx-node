@@ -252,3 +252,172 @@ fn verify_lanes_metal_fused_ple_matches_unfused_b1_and_b4() {
         }
     }
 }
+
+#[test]
+fn verify_lanes_should_submit_drops_mid_layer_and_pinned_ple_l0_on_metal() {
+    let layers = 48usize;
+    let metal_unpinned: Vec<usize> = (0..layers)
+        .filter(|&i| Decoder::verify_lanes_should_submit_for_ple(layers, i, true, false, false))
+        .collect();
+    assert_eq!(
+        metal_unpinned,
+        vec![0, 4],
+        "direct Metal with unpinned disk PLE must flush only L0 and L4 (dropping mid-layer L23)"
+    );
+
+    let metal_pinned: Vec<usize> = (0..layers)
+        .filter(|&i| Decoder::verify_lanes_should_submit_for_ple(layers, i, true, false, true))
+        .collect();
+    assert_eq!(
+        metal_pinned,
+        vec![4],
+        "direct Metal with host-pinned PLE must skip L0 and flush only L4 mid-pass"
+    );
+
+    let cuda: Vec<usize> = (0..layers)
+        .filter(|&i| Decoder::verify_lanes_should_submit_for_ple(layers, i, false, true, true))
+        .collect();
+    assert_eq!(
+        cuda,
+        vec![0, 4, 23],
+        "direct CUDA mid-pass submit schedule must remain unchanged"
+    );
+
+    assert!(
+        (0..layers)
+            .all(|i| Decoder::verify_lanes_should_submit_for_ple(layers, i, false, false, true)),
+        "non-direct verify_lanes must continue submitting every layer"
+    );
+
+    // Small 4-layer fixture: no L4 flush; pinned PLE drops L0 too.
+    let small_unpinned: Vec<usize> = (0..4)
+        .filter(|&i| Decoder::verify_lanes_should_submit_for_ple(4, i, true, false, false))
+        .collect();
+    assert_eq!(small_unpinned, vec![0]);
+    let small_pinned: Vec<usize> = (0..4)
+        .filter(|&i| Decoder::verify_lanes_should_submit_for_ple(4, i, true, false, true))
+        .collect();
+    assert!(small_pinned.is_empty());
+}
+
+#[test]
+fn verify_lane_ticket_deduplicates_shared_gdn_tapes_and_resolves_conv_origin_on_commit() {
+    let path = mlx_core_tests::fixture("qwen4-exp");
+    let raw_cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path.join("config.json")).unwrap()).unwrap();
+    let cfg = mlx_core::models::qwen4_exp::config::Config::parse(&raw_cfg).unwrap();
+    let layers = cfg.num_hidden_layers;
+    let hist_len = (cfg.linear_conv_kernel_dim - 1) as i64;
+    let width = 2 * cfg.linear_num_key_heads as i64 * cfg.linear_key_head_dim as i64
+        + cfg.linear_num_value_heads as i64 * cfg.linear_value_head_dim as i64;
+    let num_lanes = 5usize;
+
+    let conv_vals: Vec<f32> = (0..(num_lanes as i64 * hist_len * width) as usize)
+        .map(|k| ((k % 97) as f32 - 48.0) * 0.05)
+        .collect();
+    let shared_conv = MxArray::from_float32(&conv_vals, &[num_lanes as i64, hist_len, width])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+    let conv_out_arc = std::sync::Arc::new(shared_conv.clone());
+    let shared_qkv = MxArray::from_float32(&[1.0f32; 4], &[4])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+    let shared_k = MxArray::from_float32(&[2.0f32; 4], &[4])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+    let shared_v = MxArray::from_float32(&[3.0f32; 4], &[4])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+    let shared_g = MxArray::from_float32(&[4.0f32; 4], &[4])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+    let shared_beta = MxArray::from_float32(&[5.0f32; 4], &[4])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+
+    let mut tickets = Vec::with_capacity(num_lanes);
+    for l in 0..num_lanes {
+        let mut ticket = VerifyLaneTicket::new(0, vec![1, 2], layers);
+        let h0 = MxArray::from_float32(&[l as f32; 4], &[1, 1, 4])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let h1 = MxArray::from_float32(&[(l + 10) as f32; 4], &[1, 1, 4])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        ticket.hidden_rows = vec![h0, h1];
+        let state_l = MxArray::from_float32(&[(l + 1) as f32; 4], &[1, 4])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        ticket.set_gdn_tape_for_test(
+            0,
+            GdnVerifyTape::Deferred {
+                settled_state: state_l,
+                settled_conv: shared_conv.clone(),
+                settled_conv_origin: Some((std::sync::Arc::clone(&conv_out_arc), l as u32)),
+                qkv: shared_qkv.clone(),
+                k: shared_k.clone(),
+                v: shared_v.clone(),
+                g: shared_g.clone(),
+                beta: shared_beta.clone(),
+                shared_batch: None,
+            },
+        );
+        tickets.push(ticket);
+    }
+
+    // Without hidden_rows (DFlash2 active): 5 unique settled_state + 6 shared
+    // (conv_out, qkv, k, v, g, beta) = 11 handles instead of 5 * 7 = 35.
+    let dedup_no_hidden = VerifyLaneTicket::collect_eval_arrays_dedup_for_test(&tickets, false);
+    assert_eq!(
+        dedup_no_hidden.len(),
+        num_lanes + 6,
+        "5 lanes sharing one GDN batch tape must deduplicate conv_out/qkv/k/v/g/beta to 11 handles"
+    );
+
+    // With hidden_rows (inline MTP without taps): adds 5 * 2 = 10 hidden rows.
+    let dedup_with_hidden = VerifyLaneTicket::collect_eval_arrays_dedup_for_test(&tickets, true);
+    assert_eq!(dedup_with_hidden.len(), num_lanes + 6 + num_lanes * 2);
+
+    // Evaluating all collected handles marks them available so re-collecting yields 0.
+    MxArray::eval_arrays(&dedup_with_hidden).unwrap();
+    assert!(
+        VerifyLaneTicket::collect_eval_arrays_dedup_for_test(&tickets, true).is_empty(),
+        "already-available arrays must be skipped"
+    );
+
+    // Committing each lane resolves its lazy `[hist_len, width]` conv slice from
+    // `settled_conv_origin` matching the shared `[5, hist_len, width]` batch bit-for-bit.
+    for (l, ticket) in tickets.into_iter().enumerate() {
+        let mut state = DecoderState::default();
+        state.caches = (0..layers).map(|_| LayerCache::default()).collect();
+        ticket.commit_into(&mut state, 1, &cfg).unwrap();
+        let committed_conv = state.caches[0]
+            .gdn_state()
+            .0
+            .expect("commit_into must populate caches[0].conv");
+        assert_eq!(
+            committed_conv.shape().unwrap().as_ref(),
+            &[hist_len, width],
+            "lane {l}: resolved settled_conv shape mismatch"
+        );
+        let expected_slice = shared_conv
+            .slice_axis(0, l as i64, l as i64 + 1)
+            .unwrap()
+            .reshape(&[hist_len, width])
+            .unwrap();
+        assert_eq!(
+            committed_conv.to_uint16_native().unwrap(),
+            expected_slice.to_uint16_native().unwrap(),
+            "lane {l}: committed settled_conv must match shared conv_out slice bit-for-bit"
+        );
+    }
+}

@@ -1936,9 +1936,11 @@ impl Qwen4ExpModel {
                         decoder.weights.prepare_hot()?;
                         decoder.weights.prepare_post_hot_banks()?;
                         let (pool_guard, memory_plan, pool_bytes, ssd_kv_plan) = {
-                            let _growth_guard = crate::cache_limit::pool_growth_lock()
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
+                            let mut growth_guard = Some(
+                                crate::cache_limit::pool_growth_lock()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()),
+                            );
                             let held_back = decoder.weights.held_back_bytes();
                             let vision_reserve =
                                 load_plan::vision_reserve_bytes(&config, &inventory);
@@ -1947,6 +1949,9 @@ impl Qwen4ExpModel {
                             // target `lm_head` is resident; auto-evict cleanly and disable
                             // opt-in if it shrinks `pool.lane.window` or threatens
                             // `max_context` / `store.whole`.
+                            // Note: unified-memory live/in-flight pinned PLE reservations
+                            // are already included in `live.registered_pool_bytes` via
+                            // `CacheLimitCoordinator::register_host_pool`.
                             if (crate::accelerator::metal_ops_available()
                                 || crate::accelerator::cuda_ops_available())
                                 && let Some(ref mut arc_draft) = *draft_opt
@@ -2073,6 +2078,8 @@ impl Qwen4ExpModel {
                                             "{LABEL} memory plan: the device working set is unreadable"
                                         ))
                                     })?;
+                                    // Unified-memory live/in-flight pinned PLE reservations are
+                                    // already inside `live.registered_pool_bytes`.
                                     load_plan::plan_engine_with_margin(
                                         LABEL,
                                         &config,
@@ -2114,23 +2121,193 @@ impl Qwen4ExpModel {
                                 )?;
                                 Ok((plan, ssd_kv_plan))
                             };
-                            let (mut plan, ssd_kv_plan) = match resolve_plan(&mut decoder.weights) {
-                                Ok(ok) => ok,
-                                Err(first_err) => {
-                                    if decoder.weights.unpin_safe_embed_tokens() {
-                                        resolve_plan(&mut decoder.weights)?
+                            let plan_needs_ple_unpin =
+                                |plan: &crate::engine::memory_plan::MemoryPlan,
+                                 ssd_kv: Option<load_plan::SsdKvPlan>| {
+                                    let Some(pool) = plan.pool.as_ref() else {
+                                        return true;
+                                    };
+                                    let Some(requested) = max_context else {
+                                        return false;
+                                    };
+                                    let effective_window = ssd_kv.map_or_else(
+                                        || pool.lane.window.maximum(),
+                                        |s| s.virtual_window_tokens.min(pool.lane.window.window),
+                                    );
+                                    effective_window < requested
+                                };
+                            let (mut plan, mut ssd_kv_plan) =
+                                match resolve_plan(&mut decoder.weights) {
+                                    Ok(ok) => ok,
+                                    Err(first_err) => {
+                                        if decoder.weights.unpin_safe_embed_tokens() {
+                                            resolve_plan(&mut decoder.weights)?
+                                        } else {
+                                            return Err(first_err);
+                                        }
+                                    }
+                                };
+                            let candidate_ple = decoder.weights.gguf_ple_pin_candidate_bytes();
+                            if candidate_ple > 0 {
+                                let is_unified = crate::accelerator::caps().is_unified_memory;
+                                let candidate_ple_unified =
+                                    if is_unified { candidate_ple } else { 0 };
+                                let plan_ceiling_unified = if is_unified {
+                                    Some(plan.ceiling_bytes())
+                                } else {
+                                    None
+                                };
+                                if decoder.weights.can_pin_gguf_ple(plan_ceiling_unified) {
+                                    let forced = weights::ple_pin_forced();
+                                    let dry_run_ok = if forced || candidate_ple_unified == 0 {
+                                        true
                                     } else {
-                                        return Err(first_err);
+                                        // Sibling unified pinned PLEs are already in
+                                        // `live_dry.registered_pool_bytes`; add only this
+                                        // store's not-yet-reserved `candidate_ple_unified`.
+                                        let dry_held_back = decoder
+                                            .weights
+                                            .held_back_bytes()
+                                            .saturating_add(vision_reserve)
+                                            .saturating_add(candidate_ple_unified);
+                                        memory::live_memory()
+                                            .and_then(|live_dry| {
+                                                load_plan::plan_engine_with_margin(
+                                                    LABEL,
+                                                    &config,
+                                                    live_dry,
+                                                    dry_held_back,
+                                                    max_memory,
+                                                    effective_has_mtp,
+                                                    disk,
+                                                    draft_price,
+                                                    decision.states,
+                                                    margin,
+                                                )
+                                                .ok()
+                                            })
+                                            .is_some_and(|dry_plan| {
+                                                let dry_ssd_kv = if use_paged {
+                                                    dry_plan.pool.as_ref().and_then(|pool_plan| {
+                                                        load_plan::SsdKvPlan::resolve(
+                                                            &config,
+                                                            pool_plan,
+                                                            effective_has_mtp,
+                                                            disk,
+                                                            max_context,
+                                                            crate::accelerator::host_has_metal(),
+                                                        )
+                                                    })
+                                                } else {
+                                                    None
+                                                };
+                                                dry_plan.pool.is_some()
+                                                    && load_plan::check_context_with_ssd_kv(
+                                                        LABEL,
+                                                        &dry_plan,
+                                                        max_context,
+                                                        dry_ssd_kv,
+                                                    )
+                                                    .is_ok()
+                                                    && !plan_needs_ple_unpin(&dry_plan, dry_ssd_kv)
+                                            })
+                                    };
+                                    if !dry_run_ok {
+                                        tracing::info!(
+                                            target: "mlx_core::qwen4_exp",
+                                            ple_mib = candidate_ple / (1 << 20),
+                                            ceiling_mib = plan.ceiling_bytes() / (1 << 20),
+                                            max_context = ?max_context,
+                                            "Host-pinned GGUF PLE skipped: memory plan or requested context needs the RAM"
+                                        );
+                                    } else if let Some(prepared) =
+                                        decoder.weights.prepare_gguf_ple_pin(plan_ceiling_unified)
+                                    {
+                                        // Release `pool_growth_lock` BEFORE allocating or reading
+                                        // the multi-GiB PLE table so sibling models can probe/grow
+                                        // concurrently while observing our reservation in
+                                        // `CacheLimitCoordinator::registered_pool_bytes()`.
+                                        drop(growth_guard.take());
+                                        let _pinned = decoder.weights.finish_gguf_ple_pin(prepared);
+                                        // Re-acquire `pool_growth_lock` and ALWAYS re-resolve the
+                                        // memory plan because a sibling model may have grown its
+                                        // KV pool while the lock was dropped.
+                                        growth_guard = Some(
+                                            crate::cache_limit::pool_growth_lock()
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner()),
+                                        );
+                                        match resolve_plan(&mut decoder.weights) {
+                                            Ok((new_plan, new_ssd_kv)) => {
+                                                if decoder.weights.has_releasable_pinned_ple()
+                                                    && plan_needs_ple_unpin(&new_plan, new_ssd_kv)
+                                                    && decoder.weights.unpin_gguf_ple()
+                                                {
+                                                    match resolve_plan(&mut decoder.weights) {
+                                                        Ok((restored_plan, restored_ssd_kv)) => {
+                                                            plan = restored_plan;
+                                                            ssd_kv_plan = restored_ssd_kv;
+                                                        }
+                                                        Err(second_err) => {
+                                                            if decoder
+                                                                .weights
+                                                                .unpin_safe_embed_tokens()
+                                                            {
+                                                                (plan, ssd_kv_plan) = resolve_plan(
+                                                                    &mut decoder.weights,
+                                                                )?;
+                                                            } else {
+                                                                return Err(second_err);
+                                                            }
+                                                        }
+                                                    }
+                                                } else {
+                                                    plan = new_plan;
+                                                    ssd_kv_plan = new_ssd_kv;
+                                                }
+                                            }
+                                            Err(pin_err) => {
+                                                if decoder.weights.has_releasable_pinned_ple()
+                                                    && decoder.weights.unpin_gguf_ple()
+                                                {
+                                                    match resolve_plan(&mut decoder.weights) {
+                                                        Ok((restored_plan, restored_ssd_kv)) => {
+                                                            plan = restored_plan;
+                                                            ssd_kv_plan = restored_ssd_kv;
+                                                        }
+                                                        Err(second_err) => {
+                                                            if decoder
+                                                                .weights
+                                                                .unpin_safe_embed_tokens()
+                                                            {
+                                                                (plan, ssd_kv_plan) = resolve_plan(
+                                                                    &mut decoder.weights,
+                                                                )?;
+                                                            } else {
+                                                                return Err(second_err);
+                                                            }
+                                                        }
+                                                    }
+                                                } else if decoder.weights.unpin_safe_embed_tokens()
+                                                {
+                                                    (plan, ssd_kv_plan) =
+                                                        resolve_plan(&mut decoder.weights)?;
+                                                } else {
+                                                    return Err(pin_err);
+                                                }
+                                            }
+                                        }
                                     }
                                 }
-                            };
+                            }
+                            debug_assert!(growth_guard.is_some());
                             let pool_plan = load_plan::fit_initial_pool_plan(LABEL, &config, &plan)
                                 .ok_or_else(|| {
                                     Error::from_reason(format!(
                                         "{LABEL} memory plan: the load planned no pool"
                                     ))
                                 })?;
-                            if use_paged {
+                            let pool_outcome = if use_paged {
                                 let create_checked =
                                     |candidate: &crate::engine::memory_plan::PoolPlan| -> Result<(
                                         crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter,
@@ -2193,7 +2370,9 @@ impl Qwen4ExpModel {
                                 );
                                 decoder.paged = None;
                                 (None, plan, 0, None)
-                            }
+                            };
+                            drop(growth_guard);
+                            pool_outcome
                         };
                         if let (Some(adapter), Some(guard)) =
                             (decoder.paged.as_mut(), pool_guard.as_ref())

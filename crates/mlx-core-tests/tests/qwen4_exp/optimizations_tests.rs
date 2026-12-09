@@ -6759,3 +6759,415 @@ fn metal_fused_follow_batch_skips_cb_split_and_recovers_via_rollback() {
         recover.release_scheduled_recurrent_for(seq);
     }
 }
+
+/// Codex R2: When the batched `"qwen4::draft::follow_batch"` flush in
+/// `flush_deferred_draft_contexts` fails across multiple deferred CPU-skipped
+/// lanes (SAM + AR, both with a concurrent DFlash2 device wave and in the
+/// all-CPU `extracted.is_empty()` exit), every healthy peer must recover cleanly
+/// via `restore_rollback()` + isolated `follow_history` while only a lane whose
+/// own isolated replay fails is terminated.
+#[test]
+fn deferred_follow_batch_failure_isolates_broken_lane_and_recovers_healthy_peers() {
+    use mlx_core::models::qwen4_exp::decoder::draft_cycle::{
+        DRAFT_VERIFY_ROWS, fail_deferred_flush_once, fail_deferred_replay_for_seq_once,
+    };
+
+    if !((mlx_core::accelerator::metal_ops_available()
+        && mlx_core::accelerator::supports_async_overlap())
+        || mlx_core::models::qwen4_exp::cuda_qwen4_fast_enabled())
+    {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let seqs = [401u32, 402, 403];
+
+    // Lane 0: 19-token prompt + anchor `17` with exact 8-token suffix repeat
+    // followed by `[41, 42, 43]`. `match_len == 8 < 16` avoids the All-SAM
+    // early exit on sampled waves while triggering Branch A CPU SAM (`sam_p0 = 0.812 > 0.50`).
+    let sam_pattern: [u32; 8] = [10, 11, 12, 13, 14, 15, 16, 17];
+    let sam_cont: [u32; 3] = [41, 42, 43];
+    let mut sam_prompt = Vec::with_capacity(19);
+    sam_prompt.extend_from_slice(&sam_pattern);
+    sam_prompt.extend_from_slice(&sam_cont);
+    sam_prompt.push(21);
+    sam_prompt.extend_from_slice(&sam_pattern[..7]);
+    let sam_anchor = sam_pattern[7];
+
+    // Lanes 1 & 2: strictly distinct tokens -> 0 SAM match.
+    let prompts: [Vec<u32>; 3] = [sam_prompt, prompt(12, 1), prompt(13, 4)];
+
+    let c = super::route_step::moe_shape_config();
+    let draft = Arc::new(moe_draft(c.hidden_size, c.vocab_size, c.num_hidden_layers));
+    let sampled_adaptive_params = mlx_core::engine::params::extract_chat_params(&ChatConfig {
+        temperature: Some(0.8),
+        enable_mtp: Some(true),
+        mtp_depth: Some(3),
+        mtp_adaptive_depth: Some(true),
+        ..Default::default()
+    });
+
+    let setup_lanes = |n: usize, configure_branch_a: bool| -> (Inner, Vec<u32>) {
+        let mut inner = direct_inner();
+        inner.set_draft(Some(Arc::clone(&draft))).unwrap();
+        inner
+            .draft_slot()
+            .unwrap()
+            .set_lookup_enabled_for_test(true);
+        let mut anchors = Vec::with_capacity(n);
+        for j in 0..n {
+            inner.scheduled_turn_opened(seqs[j]);
+            assert!(inner.begin_scheduled_speculation(seqs[j], 0).unwrap());
+            let logits = prefill_seq(&mut inner, seqs[j], &prompts[j]);
+            anchors.push(if j == 0 { sam_anchor } else { argmax(&logits) });
+        }
+        if configure_branch_a {
+            let slot = inner.draft_slot().unwrap();
+            // Lane 0: SAM CPU fast path (`sam_p0 = 0.812 > kept[0] = 0.50`).
+            slot.set_lane_kept_for_test(seqs[0], [0.50; DRAFT_VERIFY_ROWS - 1]);
+            // Lane 1: AR zero-draft CPU fast path (`kept = 0.0` -> `target_row = 1`).
+            slot.set_lane_kept_for_test(seqs[1], [0.0; DRAFT_VERIFY_ROWS - 1]);
+            if n >= 3 {
+                // Lane 2: high-kept DFlash2 GPU device wave (`target_row = 4`).
+                slot.set_lane_kept_for_test(seqs[2], [0.95; DRAFT_VERIFY_ROWS - 1]);
+            }
+        }
+        (inner, anchors)
+    };
+
+    let assert_same_draft_views = |got: &Inner, want: &Inner, seq: u32, label: &str| {
+        let got_views = got
+            .draft_lane_context(seq)
+            .expect("recovered draft lane context must exist")
+            .window_views();
+        let want_views = want
+            .draft_lane_context(seq)
+            .expect("baseline draft lane context must exist")
+            .window_views();
+        assert_eq!(got_views.len(), want_views.len(), "{label}: layer count");
+        for (layer, (g, w)) in got_views.iter().zip(&want_views).enumerate() {
+            let (gk, gv) = g.as_ref().expect("recovered view populated");
+            let (wk, wv) = w.as_ref().expect("baseline view populated");
+            assert_eq!(
+                bits_f32(gk),
+                bits_f32(wk),
+                "{label} layer {layer}: recovered K must match solo baseline bit-for-bit"
+            );
+            assert_eq!(
+                bits_f32(gv),
+                bits_f32(wv),
+                "{label} layer {layer}: recovered V must match solo baseline bit-for-bit"
+            );
+        }
+    };
+
+    // Clean solo baseline for bit-exact K/V ring verification.
+    let (mut baseline, base_anchors) = setup_lanes(3, false);
+    for j in 0..3 {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(700 + j as u64);
+        let _ = baseline
+            .propose_scheduled(
+                seqs[j],
+                base_anchors[j],
+                3,
+                &sampled_adaptive_params,
+                &mut rng,
+                false,
+            )
+            .unwrap();
+    }
+
+    // Part A: 3-lane mixed wave (SAM + AR deferred + DFlash2 device).
+    // When the batched `"qwen4::draft::follow_batch"` flush fails, both healthy
+    // deferred peers recover via isolated `follow_history` and keep their exact
+    // CPU proposals while Lane 2's device proposal also succeeds.
+    let (mut inner_a, anchors_a) = setup_lanes(3, true);
+    let mut out_a = {
+        let _fail = mlx_core::array::fail_native_call_at(
+            "qwen4::draft::follow_batch",
+            "injected_deferred_follow_batch_all_ok",
+        );
+        let mut r0 = rand::rngs::StdRng::seed_from_u64(700);
+        let mut r1 = rand::rngs::StdRng::seed_from_u64(701);
+        let mut r2 = rand::rngs::StdRng::seed_from_u64(702);
+        let mut reqs = [
+            ScheduledProposalRequest {
+                seq_id: seqs[0],
+                anchor: anchors_a[0],
+                max_drafts: 3,
+                params: &sampled_adaptive_params,
+                rng: &mut r0,
+                confidence: false,
+            },
+            ScheduledProposalRequest {
+                seq_id: seqs[1],
+                anchor: anchors_a[1],
+                max_drafts: 3,
+                params: &sampled_adaptive_params,
+                rng: &mut r1,
+                confidence: false,
+            },
+            ScheduledProposalRequest {
+                seq_id: seqs[2],
+                anchor: anchors_a[2],
+                max_drafts: 3,
+                params: &sampled_adaptive_params,
+                rng: &mut r2,
+                confidence: false,
+            },
+        ];
+        inner_a.propose_scheduled_batch(&mut reqs)
+    };
+    assert_eq!(
+        inner_a.draft_slot().unwrap().batched_propose_waves,
+        1,
+        "Part A must partition SAM + AR on CPU and launch 1 DFlash2 wave for Lane 2"
+    );
+    let prop_a0 = out_a[0]
+        .as_ref()
+        .expect("Part A healthy deferred SAM lane 0 must recover");
+    assert_eq!(prop_a0.draft_ids, vec![41, 42, 43]);
+    assert_eq!(prop_a0.draft_sparse_dists.len(), 3);
+    assert!(prop_a0.device_draft_ids.is_none());
+    let prop_a1 = out_a[1]
+        .as_ref()
+        .expect("Part A healthy deferred AR lane 1 must recover");
+    assert!(prop_a1.draft_ids.is_empty());
+    assert!(prop_a1.device_draft_ids.is_none());
+    let prop_a2 = out_a[2]
+        .as_mut()
+        .expect("Part A concurrent DFlash2 device lane 2 must succeed");
+    prop_a2.materialize_draft_ids().unwrap();
+    assert_eq!(prop_a2.draft_ids.len(), 3);
+    assert_eq!(prop_a2.draft_sparse_dists.len(), 3);
+    {
+        let slot = inner_a.draft_slot().unwrap();
+        assert!(slot.is_drafting(seqs[0]));
+        assert!(slot.is_drafting(seqs[1]));
+        assert!(slot.is_drafting(seqs[2]));
+        assert!(!slot.lane_has_pre_propose_rollback(seqs[0]));
+        assert!(!slot.lane_has_pre_propose_rollback(seqs[1]));
+    }
+    assert_same_draft_views(&inner_a, &baseline, seqs[0], "Part A SAM lane 0");
+    assert_same_draft_views(&inner_a, &baseline, seqs[1], "Part A AR lane 1");
+
+    // Part B: 3-lane mixed wave where the batched `"qwen4::draft::follow_batch"`
+    // flush fails AND Lane 1's isolated `follow_history` replay also fails.
+    // Healthy deferred peer Lane 0 (SAM) and concurrent device Lane 2 must
+    // survive cleanly; ONLY broken Lane 1 is terminated.
+    let (mut inner_b, anchors_b) = setup_lanes(3, true);
+    let mut out_b = {
+        let _fail_batch = mlx_core::array::fail_native_call_at(
+            "qwen4::draft::follow_batch",
+            "injected_deferred_follow_batch_partial",
+        );
+        let _fail_lane1 =
+            fail_deferred_replay_for_seq_once(seqs[1], "injected_ar_isolated_replay_err");
+        let mut r0 = rand::rngs::StdRng::seed_from_u64(700);
+        let mut r1 = rand::rngs::StdRng::seed_from_u64(701);
+        let mut r2 = rand::rngs::StdRng::seed_from_u64(702);
+        let mut reqs = [
+            ScheduledProposalRequest {
+                seq_id: seqs[0],
+                anchor: anchors_b[0],
+                max_drafts: 3,
+                params: &sampled_adaptive_params,
+                rng: &mut r0,
+                confidence: false,
+            },
+            ScheduledProposalRequest {
+                seq_id: seqs[1],
+                anchor: anchors_b[1],
+                max_drafts: 3,
+                params: &sampled_adaptive_params,
+                rng: &mut r1,
+                confidence: false,
+            },
+            ScheduledProposalRequest {
+                seq_id: seqs[2],
+                anchor: anchors_b[2],
+                max_drafts: 3,
+                params: &sampled_adaptive_params,
+                rng: &mut r2,
+                confidence: false,
+            },
+        ];
+        inner_b.propose_scheduled_batch(&mut reqs)
+    };
+    assert_eq!(inner_b.draft_slot().unwrap().batched_propose_waves, 1);
+    let prop_b0 = out_b[0]
+        .as_ref()
+        .expect("Part B healthy deferred SAM lane 0 must survive peer replay failure");
+    assert_eq!(prop_b0.draft_ids, vec![41, 42, 43]);
+    assert_eq!(prop_b0.draft_sparse_dists.len(), 3);
+    let err_b1 = out_b[1]
+        .as_ref()
+        .err()
+        .expect("Part B broken deferred AR lane 1 must fail closed");
+    assert!(
+        err_b1.reason.contains("injected_ar_isolated_replay_err"),
+        "Part B lane 1 error must come from isolated replay, got: {}",
+        err_b1.reason
+    );
+    let prop_b2 = out_b[2]
+        .as_mut()
+        .expect("Part B healthy DFlash2 device lane 2 must survive");
+    prop_b2.materialize_draft_ids().unwrap();
+    assert_eq!(prop_b2.draft_ids.len(), 3);
+    {
+        let slot = inner_b.draft_slot().unwrap();
+        assert!(slot.is_drafting(seqs[0]));
+        assert!(!slot.is_drafting(seqs[1]));
+        assert!(slot.is_drafting(seqs[2]));
+        assert!(!slot.lane_has_pre_propose_rollback(seqs[0]));
+        assert!(!slot.lane_has_pre_propose_rollback(seqs[1]));
+    }
+    assert_same_draft_views(&inner_b, &baseline, seqs[0], "Part B SAM lane 0");
+
+    // Part C: 2-lane all-CPU Branch A wave (`extracted.is_empty()` caller:
+    // SAM lane 0 + AR lane 1, zero DFlash2 waves). Batched flush fails and
+    // Lane 1's isolated replay fails -> Lane 0 still succeeds bit-exact while
+    // ONLY Lane 1 fails.
+    let (mut inner_c, anchors_c) = setup_lanes(2, true);
+    let out_c = {
+        let _fail_batch = mlx_core::array::fail_native_call_at(
+            "qwen4::draft::follow_batch",
+            "injected_all_cpu_follow_batch",
+        );
+        let _fail_lane1 =
+            fail_deferred_replay_for_seq_once(seqs[1], "injected_all_cpu_lane1_replay_err");
+        let mut r0 = rand::rngs::StdRng::seed_from_u64(700);
+        let mut r1 = rand::rngs::StdRng::seed_from_u64(701);
+        let mut reqs = [
+            ScheduledProposalRequest {
+                seq_id: seqs[0],
+                anchor: anchors_c[0],
+                max_drafts: 3,
+                params: &sampled_adaptive_params,
+                rng: &mut r0,
+                confidence: false,
+            },
+            ScheduledProposalRequest {
+                seq_id: seqs[1],
+                anchor: anchors_c[1],
+                max_drafts: 3,
+                params: &sampled_adaptive_params,
+                rng: &mut r1,
+                confidence: false,
+            },
+        ];
+        inner_c.propose_scheduled_batch(&mut reqs)
+    };
+    assert_eq!(
+        inner_c.draft_slot().unwrap().batched_propose_waves,
+        0,
+        "Part C must resolve both lanes on CPU (`extracted.is_empty()`)"
+    );
+    let prop_c0 = out_c[0]
+        .as_ref()
+        .expect("Part C healthy deferred SAM lane 0 must survive peer replay failure");
+    assert_eq!(prop_c0.draft_ids, vec![41, 42, 43]);
+    assert_eq!(prop_c0.draft_sparse_dists.len(), 3);
+    let err_c1 = out_c[1]
+        .as_ref()
+        .err()
+        .expect("Part C broken deferred AR lane 1 must fail closed");
+    assert!(
+        err_c1.reason.contains("injected_all_cpu_lane1_replay_err"),
+        "Part C lane 1 error must come from isolated replay, got: {}",
+        err_c1.reason
+    );
+    {
+        let slot = inner_c.draft_slot().unwrap();
+        assert!(slot.is_drafting(seqs[0]));
+        assert!(!slot.is_drafting(seqs[1]));
+        assert!(!slot.lane_has_pre_propose_rollback(seqs[0]));
+        assert!(!slot.lane_has_pre_propose_rollback(seqs[1]));
+    }
+    assert_same_draft_views(&inner_c, &baseline, seqs[0], "Part C SAM lane 0");
+
+    // Part D (Codex R3): Checked synchronous completion boundary during isolated
+    // recovery (`"qwen4::draft::follow_recovery"`). When the batched deferred
+    // flush fails and the FIRST recovered deferred lane (Lane 0, SAM) fails at
+    // `eval_arrays_with_context(..., "qwen4::draft::follow_recovery")` after
+    // `follow_history_lazy`, ONLY Lane 0 fails closed (`!is_drafting`) while
+    // the NEXT deferred lane (Lane 1, AR) still recovers bit-exact KV matching
+    // the solo baseline and concurrent Lane 2 succeeds.
+    let (mut inner_d, anchors_d) = setup_lanes(3, true);
+    let mut out_d = {
+        let _fail_batch = fail_deferred_flush_once("injected_deferred_flush_for_recovery_test");
+        let _fail_recovery = mlx_core::array::fail_native_call_at(
+            "qwen4::draft::follow_recovery",
+            "injected_follow_recovery_eval_err",
+        );
+        let mut r0 = rand::rngs::StdRng::seed_from_u64(700);
+        let mut r1 = rand::rngs::StdRng::seed_from_u64(701);
+        let mut r2 = rand::rngs::StdRng::seed_from_u64(702);
+        let mut reqs = [
+            ScheduledProposalRequest {
+                seq_id: seqs[0],
+                anchor: anchors_d[0],
+                max_drafts: 3,
+                params: &sampled_adaptive_params,
+                rng: &mut r0,
+                confidence: false,
+            },
+            ScheduledProposalRequest {
+                seq_id: seqs[1],
+                anchor: anchors_d[1],
+                max_drafts: 3,
+                params: &sampled_adaptive_params,
+                rng: &mut r1,
+                confidence: false,
+            },
+            ScheduledProposalRequest {
+                seq_id: seqs[2],
+                anchor: anchors_d[2],
+                max_drafts: 3,
+                params: &sampled_adaptive_params,
+                rng: &mut r2,
+                confidence: false,
+            },
+        ];
+        inner_d.propose_scheduled_batch(&mut reqs)
+    };
+    assert_eq!(inner_d.draft_slot().unwrap().batched_propose_waves, 1);
+    let err_d0 = out_d[0]
+        .as_ref()
+        .err()
+        .expect("Part D first recovered lane 0 must fail closed at follow_recovery");
+    assert!(
+        err_d0.reason.contains("qwen4::draft::follow_recovery")
+            && err_d0.reason.contains("injected_follow_recovery_eval_err"),
+        "Part D lane 0 error must surface from checked follow_recovery eval, got: {}",
+        err_d0.reason
+    );
+    let prop_d1 = out_d[1]
+        .as_ref()
+        .expect("Part D next deferred AR lane 1 must recover cleanly after lane 0 fails");
+    assert!(prop_d1.draft_ids.is_empty());
+    assert!(prop_d1.device_draft_ids.is_none());
+    let prop_d2 = out_d[2]
+        .as_mut()
+        .expect("Part D concurrent DFlash2 device lane 2 must survive");
+    prop_d2.materialize_draft_ids().unwrap();
+    assert_eq!(prop_d2.draft_ids.len(), 3);
+    {
+        let slot = inner_d.draft_slot().unwrap();
+        assert!(!slot.is_drafting(seqs[0]));
+        assert!(slot.is_drafting(seqs[1]));
+        assert!(slot.is_drafting(seqs[2]));
+        assert!(!slot.lane_has_pre_propose_rollback(seqs[0]));
+        assert!(!slot.lane_has_pre_propose_rollback(seqs[1]));
+    }
+    assert_same_draft_views(&inner_d, &baseline, seqs[1], "Part D AR lane 1");
+
+    for &seq in &seqs {
+        baseline.release_scheduled_recurrent_for(seq);
+        inner_a.release_scheduled_recurrent_for(seq);
+        inner_b.release_scheduled_recurrent_for(seq);
+        inner_d.release_scheduled_recurrent_for(seq);
+    }
+    for &seq in &seqs[..2] {
+        inner_c.release_scheduled_recurrent_for(seq);
+    }
+}

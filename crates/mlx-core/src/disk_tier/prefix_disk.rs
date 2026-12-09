@@ -213,7 +213,7 @@ pub fn object_bytes(object: &ColdObject) -> u64 {
 /// What the model thread last left for the disk to do.
 #[derive(Clone, Copy, Default)]
 pub struct Plan {
-    /// Bumped by every pass that stores a plan.
+    /// Bumped when the plan changes, new work is queued, or a prior wake was consumed.
     pub epoch: u64,
     /// When the next waiting point or stuck chain is due.
     pub next_due: Option<Instant>,
@@ -371,7 +371,7 @@ fn drain_sliced_unpinning(
     telemetry: &DiskTelemetry,
     deadline: Instant,
     read_scratch: &mut Vec<u8>,
-) {
+) -> bool {
     let drain_pinned = |read_scratch: &mut Vec<u8>| -> bool {
         let mut slot = parker.lock();
         if slot.stop {
@@ -392,14 +392,14 @@ fn drain_sliced_unpinning(
     let barrier = loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return;
+            return false;
         }
         let slice = remaining.min(OFFER_BACKPRESSURE_SLICE);
         if let Some(barrier) = manager.begin_drain(slice) {
             break barrier;
         }
         if drain_pinned(read_scratch) {
-            return;
+            return false;
         }
     };
 
@@ -408,14 +408,14 @@ fn drain_sliced_unpinning(
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            break;
+            return false;
         }
         let slice = remaining.min(OFFER_BACKPRESSURE_SLICE);
         if barrier.wait_timeout(slice).is_some() {
-            break;
+            return true;
         }
         if drain_pinned(read_scratch) {
-            break;
+            return false;
         }
     }
 }
@@ -496,6 +496,20 @@ pub struct Slot {
     woke: u64,
     /// The plan epoch for which the writer was drained.
     drained_epoch: u64,
+    /// Monotonic count of objects accepted by `ColdCacheManager` (`offer` or
+    /// `enqueue_state`). Paired with `drained_gen` so `drain_sliced_unpinning`
+    /// never submits redundant barriers when nothing new entered the writer.
+    submitted_gen: u64,
+    /// Latest `submitted_gen` confirmed flushed by a completed barrier drain.
+    drained_gen: u64,
+    /// `submitted_gen` at the last plan-driven drain attempt, preventing tight
+    /// re-drain loops after a `SLOT_WAIT` timeout until the next plan epoch.
+    last_drain_attempt_gen: u64,
+    /// Whether `PrefixDisk::owed` is currently non-empty (at least one written
+    /// or on-tier state is waiting for its chain to settle on disk).
+    states_owed: bool,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub drain_runs: u64,
     #[cfg(any(test, feature = "test-hooks"))]
     pub hold: bool,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -708,6 +722,7 @@ pub(crate) fn run(
                 Ok(Some(object)) => slot.items.push_front(ParkerItem::Ready(object)),
                 Ok(None) => {
                     slot.item_bytes = slot.item_bytes.saturating_sub(bytes);
+                    slot.submitted_gen = slot.submitted_gen.wrapping_add(1);
                     telemetry.owed.fetch_sub(1, Ordering::Relaxed);
                 }
                 Err(_) => {
@@ -721,21 +736,35 @@ pub(crate) fn run(
         if flushing && slot.items.is_empty() {
             if slot.drained < slot.flush {
                 slot.drained = slot.flush;
+                let target_gen = slot.submitted_gen;
                 drop(slot);
-                if let Some(until) = until {
-                    drain_sliced_unpinning(&parker, &manager, &telemetry, until, &mut read_scratch);
-                }
+                let drained = until.is_some_and(|until| {
+                    drain_sliced_unpinning(&parker, &manager, &telemetry, until, &mut read_scratch)
+                });
                 slot = parker.lock();
+                if drained {
+                    slot.drained_gen = target_gen;
+                    slot.last_drain_attempt_gen = target_gen;
+                }
                 continue;
             }
             slot.flushed = slot.flush;
             parker.done.notify_all();
         }
         let plan = slot.plan;
-        if !paused && slot.items.is_empty() && plan.owing && slot.drained_epoch != plan.epoch {
+        let need_drain = slot.drained_gen != slot.submitted_gen
+            && (slot.last_drain_attempt_gen != slot.submitted_gen
+                || slot.drained_epoch != plan.epoch);
+        if !paused && slot.items.is_empty() && plan.owing && slot.states_owed && need_drain {
             slot.drained_epoch = plan.epoch;
+            let target_gen = slot.submitted_gen;
+            slot.last_drain_attempt_gen = target_gen;
+            #[cfg(any(test, feature = "test-hooks"))]
+            {
+                slot.drain_runs += 1;
+            }
             drop(slot);
-            drain_sliced_unpinning(
+            let drained = drain_sliced_unpinning(
                 &parker,
                 &manager,
                 &telemetry,
@@ -743,6 +772,9 @@ pub(crate) fn run(
                 &mut read_scratch,
             );
             slot = parker.lock();
+            if drained {
+                slot.drained_gen = target_gen;
+            }
             continue;
         }
         let mut wait = Duration::from_secs(3600);
@@ -1334,6 +1366,7 @@ pub struct PrefixDisk<C: PrefixCodec> {
     lane: Lane,
     points: VecDeque<Point>,
     owed: Vec<Owed>,
+    work_queued_since_plan: bool,
     closing_by: Option<Instant>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub encoded: usize,
@@ -1427,6 +1460,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             lane,
             points: VecDeque::new(),
             owed: Vec::new(),
+            work_queued_since_plan: false,
             closing_by: None,
             #[cfg(any(test, feature = "test-hooks"))]
             encoded: 0,
@@ -1612,6 +1646,16 @@ impl<C: PrefixCodec> PrefixDisk<C> {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn plan_owing(&self) -> bool {
         self.parker.lock().plan.owing
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn plan_epoch(&self) -> u64 {
+        self.parker.lock().plan.epoch
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn drain_runs(&self) -> u64 {
+        self.parker.lock().drain_runs
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -2039,6 +2083,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         if items.is_empty() {
             return;
         }
+        self.work_queued_since_plan = true;
         let mut slot = self.parker.lock();
         for item in items {
             slot.item_bytes += parker_item_bytes(&item);
@@ -2072,6 +2117,11 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         if let Some(cursor) = self.cursors.get_mut(&seq) {
             cursor.closed = true;
         }
+    }
+
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn has_open_cursor(&self, seq: SeqId) -> bool {
+        self.cursors.get(&seq).is_some_and(|c| !c.closed)
     }
 
     #[cfg(feature = "test-hooks")]
@@ -2243,8 +2293,9 @@ impl<C: PrefixCodec> PrefixDisk<C> {
     }
 
     fn store_plan(&mut self) {
-        let owing = !self.owed.is_empty()
-            || (self.copying() && self.cursors.keys().any(|&seq| self.owes(seq)));
+        let states_owed = !self.owed.is_empty();
+        let owing =
+            states_owed || (self.copying() && self.cursors.keys().any(|&seq| self.owes(seq)));
         let mut next_due = None;
         if self.lane.staging.is_some() && self.copying() {
             next_due = self.points.front().map(|point| point.due);
@@ -2255,14 +2306,32 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                 next_due = Some(next_due.map_or(due, |next: Instant| next.min(due)));
             }
         }
+        let new_work_queued = std::mem::take(&mut self.work_queued_since_plan);
+        let next_step = Some(self.step_after);
         let mut slot = self.parker.lock();
-        slot.plan = Plan {
-            epoch: slot.plan.epoch + 1,
-            next_due,
-            owing,
-            next_step: Some(self.step_after),
-        };
-        self.parker.wake.notify_all();
+        let prev = slot.plan;
+        let prev_states_owed = slot.states_owed;
+        slot.states_owed = states_owed;
+
+        let has_pending_work = owing || next_due.is_some();
+        let plan_changed =
+            prev.owing != owing || prev_states_owed != states_owed || prev.next_due != next_due;
+        let need_next_wake = has_pending_work && slot.woke == prev.epoch;
+        let bump_epoch = has_pending_work && (plan_changed || new_work_queued || need_next_wake);
+
+        if bump_epoch {
+            slot.plan = Plan {
+                epoch: prev.epoch + 1,
+                next_due,
+                owing,
+                next_step,
+            };
+            self.parker.wake.notify_all();
+        } else {
+            slot.plan.next_due = next_due;
+            slot.plan.owing = owing;
+            slot.plan.next_step = next_step;
+        }
         drop(slot);
         self.sync_waiting();
     }
@@ -2500,6 +2569,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                 bytes: on_tier_bytes,
                 ..owed
             });
+            self.work_queued_since_plan = true;
             return Written::OnTier;
         }
         let Some(mut payload) = self.lane.staging.take() else {
@@ -2535,8 +2605,13 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                 self.lane.pending = Some((id, key));
                 store.set_disk(id, Some(copy(false)));
                 self.owed.push(owed);
-                self.parker.lock().measure = true;
-                self.parker.wake.notify_all();
+                self.work_queued_since_plan = true;
+                {
+                    let mut slot = self.parker.lock();
+                    slot.measure = true;
+                    slot.submitted_gen = slot.submitted_gen.wrapping_add(1);
+                    self.parker.wake.notify_all();
+                }
                 Written::Started
             }
             Err(EnqueueRefused::Busy(object)) => {
