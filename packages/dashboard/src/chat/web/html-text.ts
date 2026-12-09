@@ -313,11 +313,14 @@ function scriptDataClose(html: string, from: number): number {
 /**
  * A browser read: where the content of the raw-text element `name` that starts at `from` ends (`close`), and where its
  * end tag ends (`next`), by the HTML tokenizer's rule: at the first `</name` followed by white space, `/` or `>`;
- * script by {@link scriptDataClose}; `plaintext` never. `work` counts the characters searched; past its budget nothing
- * is searched and the element runs to the end. An end tag the reader cannot take apart ends the read there, cut.
+ * script by {@link scriptDataClose}. `plaintext` has no end in the parser, so its text holds the rest of the page,
+ * `</plaintext>` too: its text here ends at the first one, and the read stops there, cut, unless only end tags follow
+ * (a table its foster parenting put before the plaintext is written after it). `work` counts the characters searched;
+ * past its budget nothing is searched and the element runs to the end. An end tag the reader cannot take apart ends
+ * the read there, cut.
  */
 function rawTextSpan(html: string, from: number, name: string, work: Work): { close: number; next: number } {
-  if (name === 'plaintext' || overRead(work)) return { close: html.length, next: html.length };
+  if (overRead(work)) return { close: html.length, next: html.length };
   let close = html.length;
   if (name === 'script') close = scriptDataClose(html, from);
   else {
@@ -332,7 +335,23 @@ function rawTextSpan(html: string, from: number, name: string, work: Work): { cl
   if (close === html.length) return { close, next: close };
   const tag = tagAt(html, close, true, work);
   if (tag === null) work.cut = true;
-  return { close, next: tag?.end ?? html.length };
+  const next = tag?.end ?? html.length;
+  if (name === 'plaintext' && !endTagsOnly(html, next, work)) work.stop = Math.min(work.stop, next);
+  return { close, next };
+}
+
+/** Whether only end tags and white space follow `from`. */
+function endTagsOnly(html: string, from: number, work: Work): boolean {
+  let at = from;
+  while (at < html.length) {
+    if (asciiSpace(html.charCodeAt(at))) at += 1;
+    else if (html.charCodeAt(at) === 0x3c && html.charCodeAt(at + 1) === 0x2f) {
+      const tag = tagAt(html, at, false, work);
+      if (tag === null) return false;
+      at = tag.end;
+    } else return false;
+  }
+  return true;
 }
 
 function entityCodePoint(text: string): number | null {

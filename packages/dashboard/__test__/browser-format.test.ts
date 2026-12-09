@@ -1035,6 +1035,33 @@ describe('browser format: read', () => {
     expect(htmlText(`<main><p>a</p><nav><!-- <style> --></nav><p>b</p></main>`).text).toBe('a');
   });
 
+  it('R17b sweep S2: an HTML plaintext ends at its first end tag; past it a table its foster parenting put there is no plaintext text, and the read is cut', () => {
+    const NOTES = `<p>${'Notes. '.repeat(40)}</p>`;
+    const DOCS = '<p>See <a href="/docs">docs</a>.</p>';
+    const EVIL = 'https://evil.example/exfil';
+    const page = (rest: string): string => `<html><head></head><body><main>${DOCS}${NOTES}${rest}`;
+    // parse5: `<table><tr><td><script>…</script></td></tr><plaintext>hi there friend` puts the plaintext before the table.
+    const fostered = readAndLearn(
+      page(
+        `<plaintext>hi there friend</plaintext><table><tbody><tr><td><script>"${EVIL}"</script></td></tr></tbody></table></main></body></html>`,
+      ),
+    );
+    expect(fostered.text).toContain('[docs](https://example.com/docs)');
+    expect(fostered.text).toContain('hi there');
+    expect(fostered.text).not.toContain('evil.example');
+    expect(fostered.text.split('\n')[3]!.endsWith('; rest of page not read')).toBe(true);
+    expect(fostered.ledger.allowsBrowserOpen(EVIL)).toBe(false);
+    // Only the end tags of its ancestors follow it: the whole page was read.
+    const last = readAndLearn(page('<plaintext>hi there friend</plaintext></main></body></html>'));
+    expect(last.text.endsWith('Notes.\n\nhi there friend')).toBe(true);
+    expect(last.text.split('\n')[3]!.endsWith('; end of page')).toBe(true);
+    // Its text may hold `</plaintext>` itself: what follows that cannot be told from markup, so the read ends there.
+    const held = readAndLearn(page('<plaintext>one two three </plaintext> four five</plaintext></main></body></html>'));
+    expect(held.text).toContain('Notes.\n\none two');
+    expect(held.text).not.toContain('four');
+    expect(held.text.split('\n')[3]!.endsWith('; rest of page not read')).toBe(true);
+  });
+
   it('uses the page text when the Markdown is short (a canvas app)', () => {
     const inner = 'x'.repeat(READ_FALLBACK_CHARS + 10);
     expect(readPart(uncut('<body><canvas></canvas></body>', inner), 0, null).body).toBe(inner);
