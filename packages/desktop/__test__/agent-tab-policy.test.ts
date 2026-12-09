@@ -3968,6 +3968,55 @@ describe('P-2: a quiet wait that Take over cut sends nothing more to the page', 
   });
 });
 
+describe('R10 P-3: a read that outlived its wait stops no script of the page', () => {
+  const isWalk = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.walk(');
+
+  it('R10 P-3: a snapshot whose walk is held across Take over sends no Runtime.terminateExecution, and answers user-control', async () => {
+    const tab = await slowTab();
+    const release = tab.held.hold(isWalk);
+    const walks = (): number => tab.held.sent.filter((s) => isWalk(s.method, s.params)).length;
+    const before = walks();
+    tab.start(snapshot);
+    for (let i = 0; i < 100 && walks() === before; i += 1) await vi.advanceTimersByTimeAsync(10);
+    expect(walks()).toBe(before + 1);
+    tab.h.tabs.userAction(tab.ticket, 'take-over');
+    await vi.advanceTimersByTimeAsync(limits.CDP_COMMAND_MS + 1_000);
+    expect(tab.held.was('Runtime.terminateExecution')).toBe(false);
+    expect(tab.reply()).toMatchObject({ ok: false, code: 'user-control' });
+    release();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(tab.held.was('Runtime.terminateExecution')).toBe(false);
+  });
+
+  it('R10 P-3: a walk that does not answer in time is cut by its own timeout and sends no Runtime.terminateExecution', async () => {
+    vi.useFakeTimers();
+    const { cdp, hold, sent, was } = heldCdp();
+    hold(isWalk);
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(snapshot, fakeControl());
+    await vi.advanceTimersByTimeAsync(limits.CDP_COMMAND_MS + 1_000);
+    expect(await pending).toMatchObject({ ok: false, code: 'timeout', reason: null });
+    expect(sent.find((s) => isWalk(s.method, s.params))?.params.timeout).toBe(limits.CDP_COMMAND_MS);
+    expect(was('Runtime.terminateExecution')).toBe(false);
+  });
+
+  it('R10 P-3: a walk its own timeout cut in the page answers timeout, as Electron rejects it, not that the browser failed', async () => {
+    const { cdp, was } = heldCdp();
+    const cut: Cdp = {
+      send: (method, params) =>
+        method === 'Runtime.evaluate' && isWalk(method, params ?? {})
+          ? Promise.reject(new Error('Execution was terminated'))
+          : cdp.send(method, params),
+      sendNow: (method, params) => cut.send(method, params),
+      ready: () => cdp.ready(),
+    };
+    const driver = createDriver({ cdp: cut, page: fakePage(), mode: () => 'chat', dark: () => false });
+    expect(await driver.run(snapshot, fakeControl())).toMatchObject({ ok: false, code: 'timeout', reason: null });
+    expect(was('Runtime.terminateExecution')).toBe(false);
+  });
+});
+
 describe("S2-1: the driver's own timeout says the step may have gone through once its input went", () => {
   const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com', tab: 1 };
   const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };

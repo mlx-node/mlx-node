@@ -543,6 +543,9 @@ export function createDriver(deps: DriverDeps): Driver {
   ): Promise<unknown> {
     const ms = options.ms ?? CDP_COMMAND_MS;
     const awaitPromise = options.awaitPromise === true;
+    // The command's own `timeout` cuts this script in the page, and a reply past its wait is dropped. Never
+    // `Runtime.terminateExecution`: it stops whatever script runs then, the page's own too (probed on Electron 45.5.0),
+    // also after Stop or a Take over.
     const result = await send<EvalResult>(
       'Runtime.evaluate',
       {
@@ -555,7 +558,10 @@ export function createDriver(deps: DriverDeps): Driver {
       ms + 500,
       options.now === true,
     ).catch((error: unknown) => {
-      if (error instanceof CdpTimeout) void cdp.send('Runtime.terminateExecution').catch(() => undefined);
+      // Electron rejects a script its own timeout cut.
+      if (error instanceof Error && error.message.includes('Execution was terminated')) {
+        throw new CdpTimeout('Runtime.evaluate');
+      }
       throw error;
     });
     if (result.exceptionDetails !== undefined) {
