@@ -15,6 +15,8 @@ export const READ_TEXT_MAX_CHARS = 500_000;
 export const SHOT_MAX_BYTES = 1024 * 1024;
 /** All strings of one reply together. */
 export const REPLY_MAX_CHARS = 4_000_000;
+/** Owners one Stop event names. */
+export const EVENT_OWNERS_MAX = 256;
 export const BROWSER_KEYS = [
   'Enter',
   'Escape',
@@ -42,6 +44,7 @@ export function opBudgetMs(op: AgentTabOp): number {
     case 'screenshot':
       return OP_BUDGET_MS.look;
     case 'release':
+    case 'end':
     case 'close':
       return OP_BUDGET_MS.release;
     default:

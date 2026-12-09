@@ -22,6 +22,7 @@ import {
   ACTION_TARGET_MAX_CHARS,
   AGENT_TABS_MAX,
   ATTACH_WAIT_MS,
+  EVENT_OWNERS_MAX,
   FOCUS_ANSWER_MS,
   KEY_NOTICE_GAP_MS,
   NOTICE_URL_MAX_CHARS,
@@ -94,13 +95,18 @@ function ownersState(s: OwnerState): AgentTabState {
 }
 
 /**
- * The owner ended (turn, wake, run), or the composer Stop: it leaves both sets; no owner left is `idle`, only stopped
- * ones left is `stopped`; Take over stays while any owner is left.
+ * The owner waits (a paused run, which may run again): it leaves the owners and keeps its stop; no owner left is
+ * `idle`, only stopped ones left is `stopped`; Take over stays while any owner is left.
  */
 export function releaseOwner(s: OwnerState, owner: string): void {
   s.owners.delete(owner);
-  s.stopped.delete(owner);
   if (s.owners.size === 0 || s.state !== 'user') s.state = ownersState(s);
+}
+
+/** The owner ended (turn, wake, run), or its session's key did: as {@link releaseOwner}, and its stop goes too. */
+export function endOwner(s: OwnerState, owner: string): void {
+  s.stopped.delete(owner);
+  releaseOwner(s, owner);
 }
 
 export function takeOver(s: OwnerState): void {
@@ -430,14 +436,15 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
 
   /**
    * Stop or close: the generation goes up, so a call the Control Panel took before is refused when it arrives; the
-   * owners of the calls waiting for the tab are stopped too, and those calls answer now.
+   * owners of the calls waiting for the tab are stopped too, and those calls answer now. Returns the owners it stopped.
    */
-  function stopTab(tab: Tab, reason: string | null): void {
+  function stopTab(tab: Tab, reason: string | null): string[] {
     gens.set(tab.conv, { gen: genOf(tab.conv) + 1, reason });
     const queued = tab.waiting.splice(0);
     const owners = queued.map((waiting) => waiting.owner);
     setState(tab, (s) => stopAll(s, reason, owners));
     for (const waiting of queued) waiting.drop(fail('stopped', tab.owners.stopped.get(waiting.owner) ?? null));
+    return [...tab.owners.owners].slice(0, EVENT_OWNERS_MAX);
   }
 
   /** Stop, drop the binding and the session's data. The record and its stopped owners stay unless `forget`. */
@@ -719,10 +726,10 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
   async function runCall(id: string, request: AgentTabRequest, ran: { tab: number | null }): Promise<AgentTabReply> {
     const { conv, owner, op } = request;
     const existing = tabs.get(conv);
-    if (op.kind === 'release') {
+    if (op.kind === 'release' || op.kind === 'end') {
       if (existing === undefined)
         return { ok: true, page: blankFacts('about:blank'), walk: null, read: null, image: null };
-      setState(existing, (s) => releaseOwner(s, owner));
+      setState(existing, (s) => (op.kind === 'end' ? endOwner : releaseOwner)(s, owner));
       forgetIfEmpty(existing);
       return { ok: true, page: blankFacts('about:blank'), walk: null, read: null, image: null };
     }
@@ -930,10 +937,11 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       const tab = byTicket(ticket);
       if (tab === null) return;
       switch (action) {
-        case 'stop':
-          stopTab(tab, null);
-          host.emit({ conv: tab.conv, kind: 'stop', gen: genOf(tab.conv) });
+        case 'stop': {
+          const owners = stopTab(tab, null);
+          host.emit({ conv: tab.conv, kind: 'stop', gen: genOf(tab.conv), owners });
           return;
+        }
         case 'take-over':
           tab.takeOvers += 1;
           setState(tab, takeOver);

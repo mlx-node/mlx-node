@@ -53,8 +53,8 @@ import {
   createAttachQueue,
   handBack,
   ownerState,
+  endOwner,
   pickEvictable,
-  releaseOwner,
   stopAll,
   takeOver,
 } from '../src/main/agent-tabs/tabs.js';
@@ -280,10 +280,10 @@ describe('owner sets', () => {
     expect(admit(s, 't2')).toEqual({ kind: 'stopped' });
     expect(admit(s, 't3')).toEqual({ kind: 'go', front: true });
     expect(s.state).toBe('driving');
-    releaseOwner(s, 't1');
-    releaseOwner(s, 't2');
+    endOwner(s, 't1');
+    endOwner(s, 't2');
     expect(s.state).toBe('driving');
-    releaseOwner(s, 't3');
+    endOwner(s, 't3');
     expect(s.state).toBe('idle');
     expect(admit(s, 't1')).toEqual({ kind: 'go', front: true });
   });
@@ -295,17 +295,17 @@ describe('owner sets', () => {
     stopAll(s);
     admit(s, 'C');
     expect(s.state).toBe('driving');
-    releaseOwner(s, 'C');
+    endOwner(s, 'C');
     expect(s.state).toBe('stopped');
-    releaseOwner(s, 'A');
+    endOwner(s, 'A');
     expect(s.state).toBe('stopped');
-    releaseOwner(s, 'B');
+    endOwner(s, 'B');
     expect(s.state).toBe('idle');
     admit(s, 'A');
     stopAll(s);
     admit(s, 'C');
     takeOver(s);
-    releaseOwner(s, 'C');
+    endOwner(s, 'C');
     expect(s.state).toBe('user');
   });
 
@@ -328,7 +328,7 @@ describe('owner sets', () => {
     takeOver(s);
     handBack(s);
     expect(s.state).toBe('stopped');
-    releaseOwner(s, 't1');
+    endOwner(s, 't1');
     takeOver(s);
     handBack(s);
     expect(s.state).toBe('idle');
@@ -2902,7 +2902,7 @@ describe('agent tabs', () => {
     h.tabs.userAction(bound.ticket, 'stop');
     expect(h.events.slice(-2)).toEqual([
       { conv: 'c1', kind: 'state', state: 'stopped', gen: 1 },
-      { conv: 'c1', kind: 'stop', gen: 1 },
+      { conv: 'c1', kind: 'stop', gen: 1, owners: ['A'] },
     ]);
     await h.call('C', snapshot);
     const before = h.events.length;
@@ -4780,5 +4780,30 @@ describe('R9 C-1: a ref is good only on the tab whose list it came from', () => 
     expect(act.reply).toMatchObject({ ok: false, code: 'stale-ref' });
     expect(clicked).toEqual([]);
     expect(starts).toEqual([1, 4, 7]);
+  });
+});
+
+describe("R12 C-1: a pause's release never erases a browser-bar Stop", () => {
+  it('R12 C-1: Stop names the owners it stopped, each owner the tab held at that moment', async () => {
+    const h = harness();
+    await h.call('run:r1', open);
+    await h.call('t1', snapshot);
+    h.tabs.userAction(h.ticketOf()!, 'stop');
+    expect(h.events.at(-1)).toEqual({ conv: 'c1', kind: 'stop', gen: 1, owners: ['run:r1', 't1'] });
+  });
+
+  it('R12 C-1: a release that crossed the Stop keeps the stop: the resumed owner answers stopped until its real end', async () => {
+    const h = harness();
+    await h.call('run:r1', open);
+    h.tabs.userAction(h.ticketOf()!, 'stop');
+    // The run paused: the host let it go after MAIN stopped it.
+    expect(await h.call('run:r1', { kind: 'release' })).toMatchObject({ ok: true });
+    // Resumed, under a grant minted after the Stop.
+    expect(await h.answer('run:r1', snapshot)).toMatchObject({
+      reply: { ok: false, code: 'stopped' },
+      admitted: false,
+    });
+    expect(await h.call('run:r1', { kind: 'end' })).toMatchObject({ ok: true });
+    expect(await h.answer('run:r1', snapshot)).toMatchObject({ reply: { ok: true }, admitted: true });
   });
 });

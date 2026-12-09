@@ -23,6 +23,8 @@ export const READ_TEXT_MAX_CHARS = 500_000;
 export const SHOT_MAX_BYTES = 1024 * 1024;
 /** All strings of one reply together. */
 export const REPLY_MAX_CHARS = 4_000_000;
+/** Owners one Stop event names; MAIN names no more. */
+export const EVENT_OWNERS_MAX = 256;
 
 /** The keys an agent tab presses, as `browser_press` names them. */
 export const BROWSER_KEYS = [
@@ -54,8 +56,13 @@ export type AgentTabOp =
   | { kind: 'click'; ref: number; origin: string; tab: number }
   | { kind: 'type'; ref: number; text: string; press: 'Enter' | 'Tab' | null; origin: string; tab: number }
   | { kind: 'press'; key: BrowserKey; origin: string }
-  /** The request's owner ended: drop it; with no owners left the tab goes idle and the highlight goes off. */
+  /**
+   * The request's owner waits (a paused run, which may run again): drop it from the tab; with no owners left the tab
+   * goes idle and the highlight goes off. A stop MAIN holds for it stays.
+   */
   | { kind: 'release' }
+  /** The request's owner ended, or its session's key did: as `release`, and its stop goes too. */
+  | { kind: 'end' }
   /** The session was deleted: close the tab and clear its data. */
   | { kind: 'close' };
 
@@ -68,7 +75,7 @@ export interface AgentTabRequest {
   /**
    * The conversation's stop generation as the Control Panel knew it when the call was allowed (its grant minted).
    * MAIN raises its own on the agent bar's Stop and on the tab's close, and answers `stopped` to a call below it before
-   * the call touches the tab; `release` and `close` run whatever theirs.
+   * the call touches the tab; `release`, `end` and `close` run whatever theirs.
    */
   gen: number;
   op: AgentTabOp;
@@ -200,13 +207,14 @@ export interface AgentTabAnswer {
 export type AgentTabState = 'driving' | 'user' | 'stopped' | 'idle';
 
 /**
- * `stop`: the user pressed Stop in the agent bar; a `stopped` state alone can also come from an owner's end. Each event
- * carries the conversation's stop generation at MAIN; a new Control Panel gets a `state` event for each conversation
- * MAIN raised it for.
+ * `stop`: the user pressed Stop in the agent bar; a `stopped` state alone can also come from an owner's end. `owners`:
+ * those the Stop stopped, each an owner of the tab at that moment; the Control Panel stops each until it ends, though it
+ * may have let it go meanwhile. Each event carries the conversation's stop generation at MAIN; a new Control Panel gets
+ * a `state` event for each conversation MAIN raised it for.
  */
 export type AgentTabEvent =
   | { conv: string; kind: 'state'; state: AgentTabState; gen: number }
-  | { conv: string; kind: 'stop'; gen: number }
+  | { conv: string; kind: 'stop'; gen: number; owners: string[] }
   | { conv: string; kind: 'closed'; gen: number };
 
 /** MAIN's agent tabs as the dashboard runtime sees them; only the desktop app has them. */

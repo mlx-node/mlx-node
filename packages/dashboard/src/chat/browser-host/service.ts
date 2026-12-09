@@ -87,8 +87,8 @@ export interface BrowserSource {
    */
   grant(key: string, grant: BrowserGrant): boolean;
   /**
-   * The owner (turn, wake or run) ended: its waiting and running calls end `stopped`, its grants and step count go,
-   * and MAIN drops it from the tab (the tab goes idle when no owner is left).
+   * The owner (turn, wake or run) ended: its waiting and running calls end `stopped`, its grants, step count and stop
+   * go, and MAIN drops it and its stop (the tab goes idle when no owner is left).
    */
   ownerEnded(key: string | null, owner: string): void;
   /**
@@ -99,7 +99,7 @@ export interface BrowserSource {
   /**
    * The owner stopped running but may run again (a paused, failed or cancelled run, which the agent can resume): its
    * waiting and running calls end `stopped` and MAIN drops it from the tab; its grants, step count and stop stay until
-   * {@link ownerEnded}.
+   * {@link ownerEnded}, here and at MAIN.
    */
   ownerWaits(key: string | null, owner: string): void;
   /** The conversation was deleted: its tab closes and its data is cleared. */
@@ -147,13 +147,17 @@ type Sent =
   | { kind: 'lost' }
   | { kind: 'aborted' };
 
+/** Where an owner sent ops: a conversation, and the mode of its key. */
+interface Target {
+  conv: string;
+  mode: ChatMode;
+}
+
 /**
  * An owner that sent ops for a conversation. `admitted`: MAIN answered that it holds it as an owner of the tab (or no
  * answer came, so it may); `sending`: its ops MAIN has not answered yet.
  */
-interface Use {
-  conv: string;
-  mode: ChatMode;
+interface Use extends Target {
   admitted: boolean;
   sending: number;
 }
@@ -222,6 +226,7 @@ export function opBudget(op: AgentTabOp): number {
     case 'screenshot':
       return OP_BUDGET_MS.look;
     case 'release':
+    case 'end':
     case 'close':
       return OP_BUDGET_MS.release;
   }
@@ -233,8 +238,10 @@ export class BrowserService implements BrowserSource {
   private hooks: BrowserHooks = NO_HOOKS;
   private readonly tabs = new Map<string, TabView>();
   private readonly holds = new Set<Hold>();
-  /** By key, then owner: the conversation (and mode) an owner sent ops for, until it ends. */
+  /** By key, then owner: the conversation (and mode) an owner sent ops for, until it ends or waits. */
   private readonly used = new Map<string, Map<string, Use>>();
+  /** By key, then owner: each owner that sent ops, until it ends or its key does; MAIN may hold a stop of it. */
+  private readonly owners = new Map<string, Map<string, Target>>();
   /** By conversation: the stop generation MAIN's events told last. */
   private readonly gens = new Map<string, number>();
   private readonly unsubscribe: () => void;
@@ -273,10 +280,11 @@ export class BrowserService implements BrowserSource {
   revokeKey(key: string | null): void {
     if (key === null) return;
     this.broker.revoke(key);
-    const byOwner = this.used.get(key);
-    if (byOwner === undefined) return;
     this.used.delete(key);
-    for (const [owner, use] of byOwner) this.release(use.conv, use.mode, owner);
+    const byOwner = this.owners.get(key);
+    if (byOwner === undefined) return;
+    this.owners.delete(key);
+    for (const [owner, at] of byOwner) this.end(at, owner);
   }
 
   grant(key: string, grant: BrowserGrant): boolean {
@@ -286,7 +294,14 @@ export class BrowserService implements BrowserSource {
   ownerEnded(key: string | null, owner: string): void {
     if (key === null) return;
     this.broker.endOwner(key, owner);
-    this.releaseUse(key, owner);
+    const used = this.used.get(key);
+    if (used?.delete(owner) === true && used.size === 0) this.used.delete(key);
+    const byOwner = this.owners.get(key);
+    const at = byOwner?.get(owner);
+    if (byOwner === undefined || at === undefined) return;
+    byOwner.delete(owner);
+    if (byOwner.size === 0) this.owners.delete(key);
+    this.end(at, owner);
   }
 
   cancelCalls(key: string | null, owner: string): void {
@@ -397,6 +412,12 @@ export class BrowserService implements BrowserSource {
   }
 
   private noteOwner(job: BrowserJob): Use {
+    let all = this.owners.get(job.key);
+    if (all === undefined) {
+      all = new Map();
+      this.owners.set(job.key, all);
+    }
+    if (!all.has(job.owner)) all.set(job.owner, { conv: job.conv, mode: job.mode });
     let byOwner = this.used.get(job.key);
     if (byOwner === undefined) {
       byOwner = new Map();
@@ -462,6 +483,11 @@ export class BrowserService implements BrowserSource {
     this.fireAndForget({ conv, mode, owner, gen: this.genOf(conv), op: { kind: 'release' } });
   }
 
+  /** MAIN drops `owner` and its stop: the owner or its key ended. */
+  private end(at: Target, owner: string): void {
+    this.fireAndForget({ conv: at.conv, mode: at.mode, owner, gen: this.genOf(at.conv), op: { kind: 'end' } });
+  }
+
   /** A host hook that throws changes nothing here: a ledger entry it failed to add only blocks more. */
   private tell(hook: () => void): void {
     try {
@@ -500,15 +526,23 @@ export class BrowserService implements BrowserSource {
   }
 
   /**
-   * MAIN stopped the conversation's owners: those MAIN took, those with an op at MAIN now and those whose calls wait
-   * here answer `stopped` from now on, whatever grant they hold, until they end. A call already on its way to MAIN
-   * carries the generation from before, so MAIN refuses it. The host hears each owner, for the cards it has open.
+   * MAIN stopped the conversation's owners: those MAIN took, those it `named` (each held then, though it may have waited
+   * here since), those with an op at MAIN now and those whose calls wait here answer `stopped` from now on, whatever
+   * grant they hold, until they end. A call already on its way to MAIN carries the generation from before, so MAIN
+   * refuses it. The host hears each owner, for the cards it has open.
    */
-  private stopOwnersOf(conv: string, reason: string | null): void {
+  private stopOwnersOf(conv: string, reason: string | null, named: readonly string[] = []): void {
     const hit: Array<[string, string]> = [];
     for (const [key, byOwner] of this.used) {
       for (const [owner, use] of byOwner) {
         if (use.conv !== conv || (!use.admitted && use.sending === 0)) continue;
+        this.broker.stopOwner(key, owner, reason);
+        hit.push([key, owner]);
+      }
+    }
+    for (const [key, byOwner] of this.owners) {
+      for (const owner of named) {
+        if (byOwner.get(owner)?.conv !== conv || hit.some(([k, o]) => k === key && o === owner)) continue;
         this.broker.stopOwner(key, owner, reason);
         hit.push([key, owner]);
       }
@@ -529,7 +563,7 @@ export class BrowserService implements BrowserSource {
     }
     if (event.kind === 'stop') {
       this.endHolds(event.conv, 'stopped');
-      this.stopOwnersOf(event.conv, null);
+      this.stopOwnersOf(event.conv, null, event.owners);
       return;
     }
     if (tab !== undefined) {

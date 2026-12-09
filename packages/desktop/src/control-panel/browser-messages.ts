@@ -16,7 +16,7 @@ import type {
   BrowserControl,
 } from '@mlx-node/dashboard';
 
-import { AGENT_TAB_ID_MAX_CHARS, BROWSER_KEYS, opBudgetMs } from '../main/agent-tabs/limits.js';
+import { AGENT_TAB_ID_MAX_CHARS, BROWSER_KEYS, EVENT_OWNERS_MAX, opBudgetMs } from '../main/agent-tabs/limits.js';
 
 export const BROWSER_CALL_MESSAGE = 'mlx-browser-call';
 export const BROWSER_REPLY_MESSAGE = 'mlx-browser-reply';
@@ -104,6 +104,7 @@ function readOp(value: unknown): AgentTabOp | null {
     case 'screenshot':
     case 'back':
     case 'release':
+    case 'end':
     case 'close':
       return exact(value, ['kind']) === null ? null : { kind };
     case 'open': {
@@ -177,11 +178,28 @@ export function readBrowserReplyMessage(
   return { id: m.id, reply: m.reply, admitted: m.admitted, tab: m.tab };
 }
 
+/** The owners a Stop names: at most {@link EVENT_OWNERS_MAX} owner ids. */
+function readOwners(value: unknown): string[] | null {
+  if (!Array.isArray(value) || value.length > EVENT_OWNERS_MAX) return null;
+  const owners: string[] = [];
+  for (const owner of value as unknown[]) {
+    if (!isText(owner, 1, NAME_MAX_CHARS)) return null;
+    owners.push(owner);
+  }
+  return owners;
+}
+
 function readEvent(value: unknown): AgentTabEvent | null {
   const kind = fieldOf(value, 'kind');
-  if (kind === 'closed' || kind === 'stop') {
+  if (kind === 'closed') {
     const e = exact(value, ['conv', 'kind', 'gen']);
     return e !== null && isText(e.conv, 1, NAME_MAX_CHARS) && isGen(e.gen) ? { conv: e.conv, kind, gen: e.gen } : null;
+  }
+  if (kind === 'stop') {
+    const e = exact(value, ['conv', 'kind', 'gen', 'owners']);
+    if (e === null || !isText(e.conv, 1, NAME_MAX_CHARS) || !isGen(e.gen)) return null;
+    const owners = readOwners(e.owners);
+    return owners === null ? null : { conv: e.conv, kind, gen: e.gen, owners };
   }
   if (kind !== 'state') return null;
   const e = exact(value, ['conv', 'kind', 'state', 'gen']);

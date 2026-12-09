@@ -614,7 +614,8 @@ describe('mlx_browser and Stop', () => {
     let mainGen = 0;
     const main: BrowserControl = {
       call: (_id, request) => {
-        if (request.op.kind === 'release' || request.op.kind === 'close') return answered(PAGE);
+        if (request.op.kind === 'release' || request.op.kind === 'end' || request.op.kind === 'close')
+          return answered(PAGE);
         seen.push(request);
         if (request.gen < mainGen) return answered(STOPPED, false);
         return answered(request.owner === 't1' ? USER_CONTROL : PAGE);
@@ -661,7 +662,7 @@ describe('mlx_browser and Stop', () => {
       );
       await settle(() => server.replies().has(9) && asked >= 2, 2_000);
       mainGen = 1;
-      for (const listener of listeners) listener({ conv: 'c1', kind: 'stop', gen: 1 });
+      for (const listener of listeners) listener({ conv: 'c1', kind: 'stop', gen: 1, owners: [] });
       await settle(() => server.replies().has(2), 5_000);
       grant({ tool: 'browser_snapshot', offset: 0, find: null }, 't2', 'call_3');
       server.write(callFor(3, 'browser_snapshot', {}, 'call_3'));
@@ -687,7 +688,8 @@ describe('mlx_browser and Stop', () => {
     let mainGen = 0;
     const main: BrowserControl = {
       call: (_id, request) => {
-        if (request.op.kind === 'release' || request.op.kind === 'close') return answered(PAGE);
+        if (request.op.kind === 'release' || request.op.kind === 'end' || request.op.kind === 'close')
+          return answered(PAGE);
         seen.push(request);
         if (request.gen < mainGen) return answered(STOPPED, false);
         return answered(request.owner === 't1' ? USER_CONTROL : PAGE);
@@ -759,7 +761,7 @@ describe('mlx_browser and Stop', () => {
       );
       await settle(() => lines('drop') === 1, 2_000);
       mainGen = 1;
-      for (const listener of listeners) listener({ conv: 'c1', kind: 'stop', gen: 1 });
+      for (const listener of listeners) listener({ conv: 'c1', kind: 'stop', gen: 1, owners: [] });
       await settle(() => server.replies().has(1), 5_000);
       grant(snap, 'run:r1', 'call_3');
       server.write(callFor(3, 'browser_snapshot', {}, 'call_3'));
@@ -788,7 +790,8 @@ describe('mlx_browser and Stop', () => {
     let mainGen = 0;
     const main: BrowserControl = {
       call: (_id, request) => {
-        if (request.op.kind === 'release' || request.op.kind === 'close') return answered(PAGE);
+        if (request.op.kind === 'release' || request.op.kind === 'end' || request.op.kind === 'close')
+          return answered(PAGE);
         seen.push(request);
         // As MAIN: a call stamped below the tab's stop generation is refused before it is admitted.
         if (request.gen < mainGen) return answered(STOPPED, false);
@@ -862,7 +865,7 @@ describe('mlx_browser and Stop', () => {
       await settle(() => held.length === 1, 5_000);
       expect(held).toHaveLength(1);
       mainGen = 1;
-      for (const listener of listeners) listener({ conv: 'c1', kind: 'stop', gen: 1 });
+      for (const listener of listeners) listener({ conv: 'c1', kind: 'stop', gen: 1, owners: [] });
       release();
       await settle(() => server.replies().has(1), 5_000);
       await server.end();
@@ -882,7 +885,8 @@ describe('mlx_browser grant binding', () => {
     const seen: AgentTabRequest[] = [];
     const shooting: BrowserControl = {
       call: (_id, request) => {
-        if (request.op.kind === 'release' || request.op.kind === 'close') return answered(PAGE);
+        if (request.op.kind === 'release' || request.op.kind === 'end' || request.op.kind === 'close')
+          return answered(PAGE);
         seen.push(request);
         if (request.op.kind === 'screenshot') {
           return answered({ ...PAGE, walk: null, image: { data: 'AAECAw==', width: 1280, height: 720 } });
@@ -950,7 +954,8 @@ describe('mlx_browser grant binding', () => {
     const seen: AgentTabRequest[] = [];
     const main: BrowserControl = {
       call: (_id, request) => {
-        if (request.op.kind !== 'release' && request.op.kind !== 'close') seen.push(request);
+        if (request.op.kind !== 'release' && request.op.kind !== 'end' && request.op.kind !== 'close')
+          seen.push(request);
         return answered(PAGE);
       },
       abort: () => {},
@@ -1005,7 +1010,8 @@ describe('mlx_browser late cancel', () => {
     let release = (): void => {};
     const gated: BrowserControl = {
       call: (_id, request) => {
-        if (request.op.kind === 'release' || request.op.kind === 'close') return answered(PAGE);
+        if (request.op.kind === 'release' || request.op.kind === 'end' || request.op.kind === 'close')
+          return answered(PAGE);
         seen.push(request);
         if (request.op.kind !== 'click') return answered(PAGE);
         return new Promise((resolve) => {

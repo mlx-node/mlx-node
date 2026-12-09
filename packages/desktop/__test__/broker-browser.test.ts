@@ -525,7 +525,7 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
       const ticket = w.sent.find((m) => m.type === 'open')!.ticket;
       w.tabs.userAction(ticket, 'stop');
       expect(await first).toBe('stopped');
-      await vi.waitFor(() => expect(p.heard).toContainEqual({ conv: 'c1', kind: 'stop', gen: 1 }));
+      await vi.waitFor(() => expect(p.heard).toContainEqual({ conv: 'c1', kind: 'stop', gen: 1, owners: ['t2'] }));
       hold!();
 
       // The host answers t2 itself from now on: its calls no longer reach MAIN.
@@ -554,10 +554,48 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
       expect(await ask('t1', { tool: 'browser_open', url: 'https://10.0.0.5/admin' })).toBe('blocked');
       const ticket = w.sent.find((m) => m.type === 'open')!.ticket;
       w.tabs.userAction(ticket, 'stop');
-      await vi.waitFor(() => expect(p.heard).toContainEqual({ conv: 'c1', kind: 'stop', gen: 1 }));
+      await vi.waitFor(() => expect(p.heard).toContainEqual({ conv: 'c1', kind: 'stop', gen: 1, owners: ['t1'] }));
       expect(told).toEqual(['t1']);
       expect(await ask('t1', { tool: 'browser_snapshot', offset: 0, find: null })).toBe('stopped');
       expect(await ask('run:h1', { tool: 'browser_snapshot', offset: 0, find: null })).toBe('page');
+    } finally {
+      p.stop();
+      await service.close();
+    }
+  });
+
+  it("R12 C-1: a run's pause the host handles before MAIN's Stop event keeps the run stopped at the host and at MAIN once it resumes; its end clears both", async () => {
+    const w = world(async (_op, control) => (control.gate() === null ? ok() : fail('stopped')));
+    const p = w.panel();
+    const { service, key, ask, told } = await hostOver(p.browser.control);
+    try {
+      const snap: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
+      const acts = (): number =>
+        w.reached.filter((r) => r.owner === 'run:r1' && r.op.kind !== 'release' && r.op.kind !== 'end').length;
+      expect(await ask('run:r1', { tool: 'browser_open', url: 'https://example.com/' })).toBe('page');
+      const ticket = w.sent.find((m) => m.type === 'open')!.ticket;
+      w.tabs.userAction(ticket, 'stop');
+      // The run pauses before the Stop event reaches the host; the release reaches MAIN after its Stop.
+      service.ownerWaits(key, 'run:r1');
+      await vi.waitFor(() => expect(p.heard.some((e) => e.kind === 'stop')).toBe(true));
+      await vi.waitFor(() => expect(w.reached.some((r) => r.op.kind === 'release')).toBe(true));
+      expect(told).toEqual(['run:r1']);
+      const before = acts();
+      expect(await ask('run:r1', snap)).toBe('stopped');
+      expect(acts()).toBe(before);
+      // A call of it that reached MAIN with the new generation is refused there too.
+      const atMain = await w.tabs.call('direct-1', {
+        conv: 'c1',
+        mode: 'chat',
+        owner: 'run:r1',
+        gen: 1,
+        op: { kind: 'snapshot' },
+      });
+      expect(atMain.reply).toMatchObject({ ok: false, code: 'stopped' });
+
+      service.ownerEnded(key, 'run:r1');
+      await vi.waitFor(() => expect(w.reached.some((r) => r.op.kind === 'end')).toBe(true));
+      expect(await ask('run:r1', snap)).toBe('page');
     } finally {
       p.stop();
       await service.close();
@@ -583,7 +621,7 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
       await vi.waitFor(() => expect(p.transit).toHaveLength(1));
       const ticket = w.sent.find((m) => m.type === 'open')!.ticket;
       w.tabs.userAction(ticket, 'stop');
-      await vi.waitFor(() => expect(p.heard).toContainEqual({ conv: 'c1', kind: 'stop', gen: 1 }));
+      await vi.waitFor(() => expect(p.heard).toContainEqual({ conv: 'c1', kind: 'stop', gen: 1, owners: ['t1'] }));
       // MAIN gets t2's call after its Stop; the call carries the generation from before, so its op never starts.
       await p.deliver();
       expect(await first).toBe('stopped');
@@ -813,7 +851,7 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
       await vi.waitFor(() => expect(p.transit).toHaveLength(1), { timeout: 5_000 });
 
       w.tabs.userAction(ticket, 'stop');
-      await vi.waitFor(() => expect(p.heard).toContainEqual({ conv: 'c1', kind: 'stop', gen: 1 }));
+      await vi.waitFor(() => expect(p.heard).toContainEqual({ conv: 'c1', kind: 'stop', gen: 1, owners: ['t1'] }));
       await p.deliver();
       expect(await a.answer(held)).toBe('stopped');
       expect(await a.answer(queued)).toBe('stopped');

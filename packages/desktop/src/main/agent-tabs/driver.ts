@@ -1336,6 +1336,7 @@ export function createDriver(deps: DriverDeps): Driver {
       case 'press':
         return pressKey(op.key, op.origin, control);
       case 'release':
+      case 'end':
       case 'close':
         return ok(before(), null);
     }

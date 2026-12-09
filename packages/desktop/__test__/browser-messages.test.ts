@@ -316,7 +316,7 @@ describe('the abort, reply and event envelopes', () => {
       { conv: 'c1', kind: 'state', state: 'user', gen: 3 },
       { conv: 'c1', kind: 'state', state: 'stopped', gen: 1 },
       { conv: 'c1', kind: 'state', state: 'idle', gen: Number.MAX_SAFE_INTEGER },
-      { conv: 'c1', kind: 'stop', gen: 1 },
+      { conv: 'c1', kind: 'stop', gen: 1, owners: ['t1'] },
       { conv: 'c'.repeat(128), kind: 'closed', gen: 2 },
     ];
     for (const event of events) {
@@ -326,14 +326,14 @@ describe('the abort, reply and event envelopes', () => {
       { conv: 'c1', kind: 'state', state: 'asking', gen: 0 },
       { conv: 'c1', kind: 'state', gen: 0 },
       { conv: 'c1', kind: 'closed', state: 'idle', gen: 0 },
-      { conv: 'c1', kind: 'stop', state: 'stopped', gen: 0 },
+      { conv: 'c1', kind: 'stop', state: 'stopped', gen: 0, owners: [] },
       { conv: '', kind: 'closed', gen: 0 },
       { conv: 'c'.repeat(129), kind: 'closed', gen: 0 },
       { conv: 'c1', kind: 'open', gen: 0 },
       { conv: 'c1', kind: 'state', state: 'idle' },
       { conv: 'c1', kind: 'stop' },
       { conv: 'c1', kind: 'closed' },
-      { conv: 'c1', kind: 'stop', gen: -1 },
+      { conv: 'c1', kind: 'stop', gen: -1, owners: [] },
       { conv: 'c1', kind: 'closed', gen: 0.5 },
       { conv: 'c1', kind: 'state', state: 'idle', gen: '0' },
       { conv: 'c1', kind: 'state', state: 'idle', gen: Number.MAX_SAFE_INTEGER + 1 },
@@ -344,6 +344,35 @@ describe('the abort, reply and event envelopes', () => {
     }
     expect(readBrowserEventMessage({ type: BROWSER_EVENT_MESSAGE, event: events[0], x: 1 })).toBe('invalid');
     expect(readBrowserEventMessage({ type: 'mlx-pong', event: events[0] })).toBeNull();
+  });
+
+  it('R12 C-1: reads a stop event only with the owners it stopped, each an owner id, at most the cap, and an end op', () => {
+    const many = Array.from({ length: wire.EVENT_OWNERS_MAX }, (_, i) => `t${String(i)}`);
+    expect(limits.EVENT_OWNERS_MAX).toBe(wire.EVENT_OWNERS_MAX);
+    const good: AgentTabEvent[] = [
+      { conv: 'c1', kind: 'stop', gen: 1, owners: [] },
+      { conv: 'c1', kind: 'stop', gen: 2, owners: ['run:r1', 'o'.repeat(128)] },
+      { conv: 'c1', kind: 'stop', gen: 3, owners: many },
+    ];
+    for (const event of good) {
+      expect(readBrowserEventMessage({ type: BROWSER_EVENT_MESSAGE, event })).toEqual({ event });
+    }
+    const bad: unknown[] = [
+      { conv: 'c1', kind: 'stop', gen: 1 },
+      { conv: 'c1', kind: 'stop', gen: 1, owners: 'run:r1' },
+      { conv: 'c1', kind: 'stop', gen: 1, owners: [''] },
+      { conv: 'c1', kind: 'stop', gen: 1, owners: ['o'.repeat(129)] },
+      { conv: 'c1', kind: 'stop', gen: 1, owners: [7] },
+      { conv: 'c1', kind: 'stop', gen: 1, owners: [null] },
+      { conv: 'c1', kind: 'stop', gen: 1, owners: [...many, 'one-more'] },
+      { conv: 'c1', kind: 'stop', gen: 1, owners: { 0: 't1', length: 1 } },
+      { conv: 'c1', kind: 'state', state: 'stopped', gen: 1, owners: [] },
+    ];
+    for (const event of bad) {
+      expect(readBrowserEventMessage({ type: BROWSER_EVENT_MESSAGE, event }), JSON.stringify(event)).toBe('invalid');
+    }
+    expect(readAgentTabRequest(request({ kind: 'end' }))).toEqual(request({ kind: 'end' }));
+    expect(readAgentTabRequest({ ...request({ kind: 'end' }), op: { kind: 'end', owner: 't' } })).toBeNull();
   });
 });
 

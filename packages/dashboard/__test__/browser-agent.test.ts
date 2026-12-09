@@ -2039,7 +2039,7 @@ describe('H-1: agent-bar Stop and the tab close with a browser card open', () =>
         await drove(service, fake, log.issued[0]!, sessionId, turnId);
         vi.advanceTimersByTime(CAP * 5);
         expect(fake.host.turnState(sessionId)?.phase).toBe('running');
-        main.emit({ conv: sessionId, kind, gen: 1 });
+        main.emit(kind === 'stop' ? { conv: sessionId, kind, gen: 1, owners: [] } : { conv: sessionId, kind, gen: 1 });
         expect(fake.closed).toEqual([{ sessionId, id: browserCard(fake, 0).id, reason: 'cancelled' }]);
         await until(() => answers(fake).length === 1);
         expect(answers(fake)).toEqual([denied(BROWSER_STOPPED_NOTE)]);
@@ -2082,7 +2082,7 @@ describe('H-1: agent-bar Stop and the tab close with a browser card open', () =>
       const first = fake.host.startTurn(sessionId, 'buy it', { modelId: MODEL });
       await cardCount(fake, 1);
       await drove(service, fake, log.issued[0]!, sessionId, fake.host.turnState(sessionId)!.turnId);
-      main.emit({ conv: sessionId, kind: 'stop', gen: 1 });
+      main.emit({ conv: sessionId, kind: 'stop', gen: 1, owners: [] });
       expect(fake.closed).toEqual([{ sessionId, id: browserCard(fake, 0).id, reason: 'cancelled' }]);
       expect((await first.done).outcome).toBe('completed');
       expect(answers(fake)).toEqual([
@@ -2129,7 +2129,7 @@ describe('H-1: agent-bar Stop and the tab close with a browser card open', () =>
         await until(() => fake.host.turnState(sessionId)?.phase === 'running');
         const turnId = fake.host.turnState(sessionId)!.turnId;
         await drove(service, fake, log.issued[0]!, sessionId, turnId, 'work');
-        main.emit({ conv: sessionId, kind: 'stop', gen: 1 });
+        main.emit({ conv: sessionId, kind: 'stop', gen: 1, owners: [] });
         writeFileSync(gate, '');
         await until(() => answers(fake).length === 1 || fake.interactions.length === 1);
         expect(fake.interactions).toEqual([]);
@@ -2176,7 +2176,7 @@ describe('H-1: agent-bar Stop and the tab close with a browser card open', () =>
         const card = fake.interactions[0]!.interaction;
         expect(card.kind).toBe('permission');
         await drove(service, fake, log.issued[0]!, sessionId, fake.host.turnState(sessionId)!.turnId, 'work');
-        main.emit({ conv: sessionId, kind: 'stop', gen: 1 });
+        main.emit({ conv: sessionId, kind: 'stop', gen: 1, owners: [] });
         expect(fake.closed).toEqual([{ sessionId, id: card.id, reason: 'cancelled' }]);
         expect((await turn.done).outcome).toBe('completed');
         expect(answers(fake)).toEqual([denied(BROWSER_STOPPED_NOTE), denied(BROWSER_STOPPED_NOTE)]);
@@ -2221,7 +2221,7 @@ describe('H-1: agent-bar Stop and the tab close with a browser card open', () =>
       const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
       await until(() => writes === 1);
       await drove(service, fake, log.issued[0]!, sessionId, fake.host.turnState(sessionId)!.turnId, 'work');
-      main.emit({ conv: sessionId, kind: 'stop', gen: 1 });
+      main.emit({ conv: sessionId, kind: 'stop', gen: 1, owners: [] });
       write(true);
       expect((await turn.done).outcome).toBe('completed');
       expect(answers(fake)).toEqual([denied(BROWSER_STOPPED_NOTE), denied(BROWSER_STOPPED_NOTE)]);
@@ -2265,7 +2265,7 @@ describe('H-1: agent-bar Stop and the tab close with a browser card open', () =>
       const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
       await until(() => writes === 1);
       await drove(service, fake, log.issued[0]!, sessionId, fake.host.turnState(sessionId)!.turnId, 'work');
-      main.emit({ conv: sessionId, kind: 'stop', gen: 1 });
+      main.emit({ conv: sessionId, kind: 'stop', gen: 1, owners: [] });
       write(true);
       expect((await turn.done).outcome).toBe('completed');
       expect(answers(fake)).toEqual([denied(BROWSER_STOPPED_NOTE), denied(BROWSER_STOPPED_NOTE)]);
@@ -2491,7 +2491,7 @@ describe('keys and owners', () => {
         service,
         ops,
         barStop: (conv) => {
-          for (const listener of listeners) listener({ conv, kind: 'stop', gen: 1 });
+          for (const listener of listeners) listener({ conv, kind: 'stop', gen: 1, owners: [] });
         },
         attach: (fake) =>
           service.attach({
@@ -2730,7 +2730,7 @@ describe('R9 C-1: a click or type card is good only on the agent tab its ref cam
       Promise.resolve({ reply, admitted: true, tab });
     const control: BrowserControl = {
       call: (_id, request) => {
-        if (request.op.kind === 'release' || request.op.kind === 'close') {
+        if (request.op.kind === 'release' || request.op.kind === 'end' || request.op.kind === 'close') {
           return said({ ...listed(state.live), walk: null }, null);
         }
         if (request.op.kind === 'click') state.clicks.push(NAMES[state.live]!);
