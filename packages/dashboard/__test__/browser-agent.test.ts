@@ -3089,6 +3089,7 @@ describe('R9 C-1: a click or type card is good only on the agent tab its ref cam
       expect(await clicked(card.toolCallId)).toBe('consent-needed');
       expect(main.state.clicks).toEqual([]);
       expect(fake.closed).toEqual([{ sessionId, id: card.id, reason: 'answered' }]);
+      await until(() => answers(fake).length > 0);
       expect(answers(fake)).toEqual([denied(BROWSER_TAB_REPLACED_NOTE)]);
 
       writeFileSync(join(gates, 'again'), '');
@@ -3155,6 +3156,7 @@ describe('R9 C-1: a click or type card is good only on the agent tab its ref cam
       expect(await clicked(card.toolCallId, PRESS)).toBe('consent-needed');
       expect(main.state.presses).toEqual([]);
       expect(fake.closed).toEqual([{ sessionId, id: card.id, reason: 'answered' }]);
+      await until(() => answers(fake).length > 0);
       expect(answers(fake)).toEqual([denied(BROWSER_TAB_REPLACED_NOTE)]);
     } finally {
       await fake.close();
