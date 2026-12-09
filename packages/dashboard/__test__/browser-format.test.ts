@@ -39,6 +39,7 @@ import {
 import {
   ACT_LIST_MAX_BYTES,
   BROWSER_ERROR_SENTENCES,
+  coveredReason,
   LIST_MAX_BYTES,
   PAGE_NOTE,
   parseBrowserDid,
@@ -104,7 +105,7 @@ function list(
     offset: over.offset ?? 0,
     find: over.find ?? null,
     maxBytes: over.maxBytes ?? LIST_MAX_BYTES,
-  });
+  }).text;
 }
 
 function linesOf(text: string): string[] {
@@ -265,13 +266,19 @@ describe('browser format: the list', () => {
       offset: 0,
       find: null,
       maxBytes: ACT_LIST_MAX_BYTES,
-    });
+    }).text;
     expect(bytes(loud)).toBeLessThanOrEqual(ACT_LIST_MAX_BYTES);
     const alerts = changedOf(loud);
     expect(alerts.length).toBeGreaterThan(0);
     expect(alerts.length).toBeLessThan(8);
     expect(alerts[0]!.startsWith('alert "0')).toBe(true);
-    const error = errorText('stale-ref', null, { facts: facts(), walk: now, newSince: null, offset: 0, find: null });
+    const error = errorText('stale-ref', null, {
+      facts: facts(),
+      walk: now,
+      newSince: null,
+      offset: 0,
+      find: null,
+    }).text;
     expect(bytes(error)).toBeLessThanOrEqual(ACT_LIST_MAX_BYTES);
     expect(parseBrowserResultText(error)).toMatchObject({ kind: 'error', code: 'stale-ref' });
   });
@@ -348,7 +355,7 @@ describe('browser format: changed', () => {
       offset: 0,
       find: null,
       maxBytes: ACT_LIST_MAX_BYTES,
-    });
+    }).text;
     expect(changedOf(text)).toEqual([
       'same page',
       'address changed',
@@ -426,7 +433,7 @@ describe('browser format: changed', () => {
       offset: 0,
       find: null,
       maxBytes: ACT_LIST_MAX_BYTES,
-    });
+    }).text;
     expect(text).toContain('did: typed 16 characters into [e3] textbox "Email" and pressed Enter');
     expect(text).not.toContain('dana@example.com');
   });
@@ -452,7 +459,7 @@ describe('browser format: changed', () => {
       offset: 0,
       find: null,
       maxBytes: ACT_LIST_MAX_BYTES,
-    });
+    }).text;
     expect(text).toContain('did: picked "Korea" in [e8] combobox "Country" and pressed Enter');
     const parsed = parseBrowserResultText(text);
     expect(parsed?.kind === 'page' ? parseBrowserDid(parsed.did) : null).toEqual(did);
@@ -1274,6 +1281,108 @@ describe('browser service: one result', () => {
       seen,
     });
     expect(service.describeRef('c1', 'e1')).toEqual({ role: 'button', name: 'Reopen' });
+    await service.close();
+  });
+
+  it('R21 S-1: a find list or a later page that leaves a renamed ref out keeps the identity the last list that showed it gave', async () => {
+    const control = new FakeControl();
+    const service = new BrowserService({ dir: '/nowhere', control });
+    const signal = new AbortController().signal;
+    const snapshot = (find: string | null, offset = 0): Promise<string> =>
+      service.run(job({ tool: 'browser_snapshot', offset, find }), signal).then((r) => r.text);
+    control.answer = () => ({
+      ok: true,
+      page: facts(),
+      walk: walk([c(5, 'Resolve'), c(6, 'Assignee')]),
+      read: null,
+      image: null,
+    });
+    await snapshot(null);
+    expect(service.describeRef('c1', 'e5')).toEqual({ role: 'button', name: 'Resolve' });
+    control.answer = () => ({
+      ok: true,
+      page: facts(),
+      walk: walk([c(5, 'Reopen'), c(6, 'Assignee: Ann')]),
+      read: null,
+      image: null,
+    });
+    expect(linesOf(await snapshot('assignee'))).toEqual(['-- visible --', '[e6] button "Assignee: Ann"']);
+    expect(service.describeRef('c1', 'e5')).toEqual({ role: 'button', name: 'Resolve' });
+    expect(service.describeRef('c1', 'e6')).toEqual({ role: 'button', name: 'Assignee: Ann' });
+    control.answer = () => ({
+      ok: true,
+      page: facts(),
+      walk: walk([c(5, 'Close'), c(6, 'Assignee: Bo')]),
+      read: null,
+      image: null,
+    });
+    expect(linesOf(await snapshot(null, 1))).toEqual(['-- visible --', '[e6] button "Assignee: Bo"']);
+    expect(service.describeRef('c1', 'e5')).toEqual({ role: 'button', name: 'Resolve' });
+    expect(service.describeRef('c1', 'e6')).toEqual({ role: 'button', name: 'Assignee: Bo' });
+    // A list that shows it names it anew.
+    expect(linesOf(await snapshot('close'))).toEqual(['-- visible --', '[e5] button "Close"']);
+    expect(service.describeRef('c1', 'e5')).toEqual({ role: 'button', name: 'Close' });
+    await service.close();
+  });
+
+  it("R21 S-1: a page-changed answer whose 2,500-byte list leaves the renamed target out keeps the target's identity; a ref no text showed has none", async () => {
+    const control = new FakeControl();
+    const service = new BrowserService({ dir: '/nowhere', control });
+    const signal = new AbortController().signal;
+    const rows = Array.from({ length: 200 }, (_, i) => c(10 + i, `Row ${i} ${'x'.repeat(40)}`));
+    control.answer = () => ({
+      ok: true,
+      page: facts(),
+      walk: walk([c(5, 'Resolve'), ...rows]),
+      read: null,
+      image: null,
+    });
+    const listed = await service.run(job({ tool: 'browser_snapshot', offset: 0, find: null }), signal);
+    expect(linesOf(listed.text)).toContain('[e5] button "Resolve"');
+    expect(linesOf(listed.text).some((l) => l.startsWith('[e209] '))).toBe(false);
+    expect(service.describeRef('c1', 'e209')).toBeNull();
+    control.answer = () => ({
+      ok: false,
+      code: 'page-changed',
+      reason: null,
+      page: facts(),
+      walk: walk([...rows, c(5, 'Reopen', { pos: 'b' })]),
+    });
+    const seen = { role: 'button', name: 'Resolve' };
+    const reply = await service.run({ ...job({ tool: 'browser_click', ref: 'e5' }), seen }, signal);
+    const lines = linesOf(reply.text);
+    expect(lines).toContain(`[e10] button "Row 0 ${'x'.repeat(40)}"`);
+    expect(lines.some((l) => l.startsWith('[e5] '))).toBe(false);
+    expect(service.describeRef('c1', 'e5')).toEqual(seen);
+    expect(service.describeRef('c1', 'e10')).toEqual({ role: 'button', name: `Row 0 ${'x'.repeat(40)}` });
+    await service.close();
+  });
+
+  it('R21 S-1: a covered reason the text shows names its cover as shown, or as the item of the walk it was written from; a reason the text drops names nothing', async () => {
+    const control = new FakeControl();
+    const service = new BrowserService({ dir: '/nowhere', control });
+    const signal = new AbortController().signal;
+    const click = (reason: string, items: WalkItem[]): Promise<string> => {
+      control.answer = () => ({ ok: false, code: 'not-clickable', reason, page: facts(), walk: walk(items) });
+      return service.run(job({ tool: 'browser_click', ref: 'e1' }), signal).then((r) => r.text);
+    };
+    const cookies = coveredReason(9, 'clickable', 'Cookies');
+    expect(cookies).toBe('covered by [e9] clickable "Cookies"');
+    expect(parseBrowserResultText(await click(cookies, [c(1, 'Pay')]))).toMatchObject({
+      code: 'not-clickable',
+      reason: cookies,
+    });
+    expect(service.describeRef('c1', 'e9')).toEqual({ role: 'clickable', name: 'Cookies' });
+    // The reason and a list line cut a long name; the walk's item of the cover has it whole.
+    const long = `Accept all cookies${' and partners'.repeat(10)}`;
+    const rows = Array.from({ length: 80 }, (_, i) => c(10 + i, `Row ${i} ${'x'.repeat(40)}`));
+    const text = await click(coveredReason(7, 'button', long), [c(1, 'Pay'), ...rows, c(7, long, { pos: 'b' })]);
+    expect(linesOf(text).some((l) => l.startsWith('[e7] '))).toBe(false);
+    expect(service.describeRef('c1', 'e7')).toEqual({ role: 'button', name: long });
+    // A role no line prints: the text drops the reason, so it shows no cover.
+    const dropped = await click('covered by [e8] dialog "Consent"', [c(1, 'Pay')]);
+    expect(parseBrowserResultText(dropped)).toMatchObject({ code: 'not-clickable', reason: null });
+    expect(service.describeRef('c1', 'e8')).toBeNull();
     await service.close();
   });
 

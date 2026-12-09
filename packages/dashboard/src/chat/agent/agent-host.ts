@@ -5526,8 +5526,8 @@ export class AgentHost {
   }
 
   /**
-   * A click's or type's ref as the newest list of the host's tab showed it, now (the tab of {@link actTab}); null for
-   * any other call, or a ref no list showed.
+   * A click's or type's ref as the newest text of the host's tab that showed it did, now (the tab of {@link actTab});
+   * null for any other call, or a ref no text showed.
    */
   private actSeen(session: HostSession, call: BrowserCall | null): RefSeen | null {
     if (call === null || (call.tool !== 'browser_click' && call.tool !== 'browser_type')) return null;

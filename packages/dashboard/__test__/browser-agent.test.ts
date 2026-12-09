@@ -55,7 +55,7 @@ import type {
   BrowserControl,
   ReadStep,
 } from '../src/chat/browser/main-wire.js';
-import { formatReadText, parseBrowserResultText } from '../src/chat/browser/result-text.js';
+import { coveredReason, formatReadText, parseBrowserResultText } from '../src/chat/browser/result-text.js';
 import type { GmailSource } from '../src/chat/gmail-account/source.js';
 import { chatPaths, type ChatPaths } from '../src/chat/paths.js';
 import { BROWSER_SKILL_FILE, HELP_SKILL_BUNDLE } from '../src/chat/skills/manifest.js';
@@ -3297,6 +3297,86 @@ describe('R9 C-1: a click or type card is good only on the agent tab its ref cam
         { kind: 'type', ref: 9, text: 'hi', press: null, origin: SITE, tab: 1, seen: null },
       ]);
       expect(grants.map((g) => g.seen)).toEqual([null]);
+    } finally {
+      await fake.close();
+      await service.close();
+    }
+  });
+
+  it('R21 S-1: a find list that leaves a renamed ref out does not rename it: the card shows and grants the name a list last showed, and so does a later click with no card', async () => {
+    const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-tab-'));
+    roots.push(gates);
+    const main = tabsMain();
+    main.state.names[1] = 'Resolve';
+    const { service, fake, sessionId, cwd, ran, clicked } = await hostOn(main, 'chat', gates);
+    const grants = grantsOf(service);
+    const find: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: 'Assignee' };
+    try {
+      expect(await ran('run:r1', 0, snap)).toBe('page');
+      main.state.names[1] = 'Reopen';
+      expect(await ran('run:r2', 0, find)).toBe('page');
+      fake.host.startTurn(sessionId, 'go', { modelId: MODEL, ...cwd });
+      await cardCount(fake, 1);
+      const card = browserCard(fake, 0);
+      expect(card).toMatchObject({ ask: 'act', action: 'Click "Resolve"' });
+      fake.host.answerBrowser(sessionId, card.id, 'allow');
+      // The click's own list shows e1 as MAIN has it now: "Reopen".
+      expect(await clicked(card.toolCallId)).toBe('page');
+      main.state.names[1] = 'Close';
+      expect(await ran('run:r3', 0, find)).toBe('page');
+      writeFileSync(join(gates, 'again'), '');
+      await until(() => grants.length === 2);
+      expect(await clicked(grants[1]!.toolCallId)).toBe('page');
+      expect(main.state.ops).toEqual([
+        { kind: 'click', ref: 1, origin: SITE, tab: 1, seen: { role: 'button', name: 'Resolve' } },
+        { kind: 'click', ref: 1, origin: SITE, tab: 1, seen: { role: 'button', name: 'Reopen' } },
+      ]);
+    } finally {
+      await fake.close();
+      await service.close();
+    }
+  });
+
+  it('R21 S-1: a click of the ref a shown covered reason names carries the role and name the reason showed', async () => {
+    const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-tab-'));
+    roots.push(gates);
+    const main = tabsMain();
+    const { service, fake, sessionId, key, cwd, ran, clicked } = await hostOn(main, 'chat', gates, () =>
+      call('browser_click', { ref: 'e9' }),
+    );
+    const reason = coveredReason(9, 'clickable', 'Cookies');
+    const call0 = main.control.call.bind(main.control);
+    main.control.call = (id, request) =>
+      request.op.kind === 'click' && request.op.ref === 1
+        ? Promise.resolve({
+            reply: {
+              ok: false,
+              code: 'not-clickable',
+              reason,
+              page: PAGE,
+              walk: { doc: '0000000000000001', vw: 1000, vh: 800, modal: null, cut: false, sections: [], items: [] },
+            },
+            admitted: true,
+            tab: 1,
+          })
+        : call0(id, request);
+    try {
+      expect(await ran('run:r1', 0, snap)).toBe('page');
+      const job = { key, mode: 'chat' as const, conv: sessionId, owner: 'run:r1', origin: SITE, tab: 1, gen: 0 };
+      const covered = await service.run(
+        { ...job, seen: { role: 'button', name: 'Buy now' }, call: CLICK },
+        new AbortController().signal,
+      );
+      expect(parseBrowserResultText(covered.text)).toMatchObject({ code: 'not-clickable', reason });
+      fake.host.startTurn(sessionId, 'go', { modelId: MODEL, ...cwd });
+      await cardCount(fake, 1);
+      const card = browserCard(fake, 0);
+      expect(card).toMatchObject({ ask: 'act', action: 'Click "Cookies"' });
+      fake.host.answerBrowser(sessionId, card.id, 'allow');
+      expect(await clicked(card.toolCallId, { tool: 'browser_click', ref: 'e9' })).toBe('page');
+      expect(main.state.ops).toEqual([
+        { kind: 'click', ref: 9, origin: SITE, tab: 1, seen: { role: 'clickable', name: 'Cookies' } },
+      ]);
     } finally {
       await fake.close();
       await service.close();

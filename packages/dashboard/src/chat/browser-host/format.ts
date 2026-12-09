@@ -13,15 +13,18 @@ import type { AgentTabRead, PageEvent, PageFacts, Walk, WalkItem } from '../brow
 import {
   ACT_LIST_MAX_BYTES,
   controlLine,
+  coveredReason,
   formatErrorText,
   formatPageText,
   formatReadText,
   formatShotText,
   frameLine,
   headingLine,
+  isBrowserReason,
   LIST_MAX_BYTES,
   MARKER_LINES,
   messageLine,
+  parseBrowserDid,
   READ_MAX_BYTES,
   READ_MAX_CHARS,
   sectionLine,
@@ -38,6 +41,8 @@ import { capBytes, capChars, cleanText, collapseBlankLines, PAGE_MAX_CHARS } fro
 
 type Group = 'new' | 'v' | 'b' | 'a';
 
+type Control = Extract<WalkItem, { t: 'c' }>;
+
 const GROUP_MARKERS: Readonly<Record<Group, string>> = {
   new: MARKER_LINES.new,
   v: MARKER_LINES.visible,
@@ -49,6 +54,8 @@ interface Entry {
   line: string;
   group: Group;
   sec: number;
+  /** The control the line shows; null for a heading, message or frame line. */
+  control: Control | null;
 }
 
 export interface RefInfo {
@@ -56,6 +63,16 @@ export interface RefInfo {
   name: string;
   /** A list of options (a native select): `browser_type` picks one. */
   select?: true;
+}
+
+/** A result text, and the refs it showed the model: each as the walk item its line or reason was written from. */
+export interface ShownText {
+  text: string;
+  refs: ReadonlyMap<number, RefInfo>;
+}
+
+function refInfo(item: Control): RefInfo {
+  return { role: item.role, name: item.name, ...(item.options === null ? {} : { select: true }) };
 }
 
 /** The list cap of a tool's page result: open, snapshot and back list more than an act does. */
@@ -112,13 +129,15 @@ function orderedEntries(walk: Walk, since: Walk | null): Entry[] {
   const seen = sameDocument(walk, since) ? controlRefs(since) : null;
   const isNew = (item: WalkItem): boolean => seen !== null && item.t === 'c' && !seen.has(item.ref);
   const entries: Entry[] = [];
-  for (const item of walk.items) {
-    if (isNew(item)) entries.push({ line: itemLine(item, true), group: 'new', sec: item.sec });
-  }
+  const entry = (item: WalkItem, group: Group): Entry => ({
+    line: itemLine(item, group === 'new'),
+    group,
+    sec: item.sec,
+    control: item.t === 'c' ? item : null,
+  });
+  for (const item of walk.items) if (isNew(item)) entries.push(entry(item, 'new'));
   for (const pos of ['v', 'b', 'a'] as const) {
-    for (const item of walk.items) {
-      if (item.pos === pos && !isNew(item)) entries.push({ line: itemLine(item, false), group: pos, sec: item.sec });
-    }
+    for (const item of walk.items) if (item.pos === pos && !isNew(item)) entries.push(entry(item, pos));
   }
   return entries;
 }
@@ -174,10 +193,14 @@ function byteLength(text: string): number {
  * The largest count of entries (at least one) whose text fits `maxBytes`, and that text. The size grows with the
  * count, so a binary search finds it.
  */
-function fitCount(available: number, render: (count: number) => string, maxBytes: number): string {
+function fitCount(
+  available: number,
+  render: (count: number) => string,
+  maxBytes: number,
+): { text: string; count: number } {
   let low = 1;
   let best = render(1);
-  if (byteLength(best) > maxBytes) return best;
+  if (byteLength(best) > maxBytes) return { text: best, count: 1 };
   let high = available;
   while (low < high) {
     const mid = Math.ceil((low + high) / 2);
@@ -187,7 +210,14 @@ function fitCount(available: number, render: (count: number) => string, maxBytes
       best = text;
     } else high = mid - 1;
   }
-  return best;
+  return { text: best, count: low };
+}
+
+/** The controls of the first `count` entries: those the text shows. */
+function shownControls(entries: readonly Entry[], count: number): Control[] {
+  const shown: Control[] = [];
+  for (const entry of entries.slice(0, count)) if (entry.control !== null) shown.push(entry.control);
+  return shown;
 }
 
 export interface ListView {
@@ -199,11 +229,15 @@ export interface ListView {
 }
 
 /**
- * One page of the list under `maxBytes`, written by `write(part, lines)`. With `find` the items are those whose line
- * holds every word and `offset` is not used (the part line has no place for it).
+ * One page of the list under `maxBytes`, written by `write(part, lines)`, and the controls its lines show. With `find`
+ * the items are those whose line holds every word and `offset` is not used (the part line has no place for it).
  */
-function fitList(view: ListView, maxBytes: number, write: (part: BrowserPagePart, lines: string[]) => string): string {
-  if (view.walk === null) return write({ kind: 'none' }, []);
+function fitList(
+  view: ListView,
+  maxBytes: number,
+  write: (part: BrowserPagePart, lines: string[]) => string,
+): { text: string; shown: Control[] } {
+  if (view.walk === null) return { text: write({ kind: 'none' }, []), shown: [] };
   const walk = view.walk;
   let entries = orderedEntries(walk, view.newSince);
   if (view.find !== null) {
@@ -211,24 +245,31 @@ function fitList(view: ListView, maxBytes: number, write: (part: BrowserPagePart
     entries = entries.filter((e) => hasWords(e.line, words));
     const find = view.find;
     const matches = entries.length;
-    if (matches === 0) return write({ kind: 'find', words: find, matches: 0, shown: 0 }, []);
+    if (matches === 0) return { text: write({ kind: 'find', words: find, matches: 0, shown: 0 }, []), shown: [] };
     const { lines, ends } = renderEntries(entries, walk);
-    return fitCount(
+    const fit = fitCount(
       matches,
       (count) => write({ kind: 'find', words: find, matches, shown: count }, lines.slice(0, ends[count])),
       maxBytes,
     );
+    return { text: fit.text, shown: shownControls(entries, fit.count) };
   }
   const total = entries.length;
-  if (total === 0) return write({ kind: 'none' }, []);
+  if (total === 0) return { text: write({ kind: 'none' }, []), shown: [] };
   const start = Math.min(Math.max(0, Math.trunc(view.offset)), total - 1);
-  const { lines, ends } = renderEntries(entries.slice(start), walk);
-  return fitCount(
+  const page = entries.slice(start);
+  const { lines, ends } = renderEntries(page, walk);
+  const fit = fitCount(
     total - start,
     (count) =>
       write({ kind: 'items', from: start + 1, to: start + count, total, cut: walk.cut }, lines.slice(0, ends[count])),
     maxBytes,
   );
+  return { text: fit.text, shown: shownControls(page, fit.count) };
+}
+
+function shownRefs(shown: readonly Control[]): Map<number, RefInfo> {
+  return new Map(shown.map((item) => [item.ref, refInfo(item)]));
 }
 
 function eventChange(event: PageEvent): BrowserChange {
@@ -339,11 +380,11 @@ function dropEvents(changes: BrowserChange[]): BrowserChange[] | null {
 /** BROWSER_PAGE of one result under `maxBytes`; `prev`: the last list, for `changed:`. */
 export function pageText(
   input: ListView & { did: BrowserDid; facts: PageFacts; prev: Walk | null; maxBytes: number },
-): string {
+): ShownText {
   let changed = pageChanges(input.facts, input.walk, input.prev);
   for (;;) {
     const changes = changed;
-    const text = fitList(input, input.maxBytes, (part, lines) =>
+    const { text, shown } = fitList(input, input.maxBytes, (part, lines) =>
       formatPageText({
         did: input.did,
         changed: changes,
@@ -355,22 +396,49 @@ export function pageText(
       }),
     );
     const fewer = byteLength(text) > input.maxBytes ? dropEvents(changed) : null;
-    if (fewer === null) return text;
+    if (fewer === null) return { text, refs: shownRefs(shown) };
     changed = fewer;
   }
 }
 
-/** BROWSER_ERROR; the codes that end with a fresh list get one under the act cap. */
+const COVERED_BY = 'covered by ';
+
+/**
+ * The cover a `not-clickable` reason names, when the error text shows that reason: the walk's item it was written from,
+ * else the role and name the reason shows.
+ */
+function shownCover(code: BrowserErrorCode, reason: string | null, walk: Walk | null): [number, RefInfo] | null {
+  if (code !== 'not-clickable' || reason === null || !isBrowserReason(code, reason)) return null;
+  if (!reason.startsWith(COVERED_BY)) return null;
+  // What follows the reason's first words is the target a `clicked` did writes.
+  const cover = parseBrowserDid(`clicked ${reason.slice(COVERED_BY.length)}`);
+  if (cover?.kind !== 'clicked') return null;
+  for (const item of walk?.items ?? []) {
+    if (item.t === 'c' && item.ref === cover.ref && coveredReason(item.ref, item.role, item.name) === reason) {
+      return [item.ref, refInfo(item)];
+    }
+  }
+  return [cover.ref, { role: cover.role, name: cover.name }];
+}
+
+/**
+ * BROWSER_ERROR; the codes that end with a fresh list get one under the act cap. Its refs: the controls of the list
+ * part shown, and the cover a shown `covered by` reason names.
+ */
 export function errorText(
   code: BrowserErrorCode,
   reason: string | null,
   list: (ListView & { facts: PageFacts }) | null = null,
-): string {
-  if (list === null || !isWebUrl(list.facts.url)) return formatErrorText(code, reason);
+): ShownText {
+  if (list === null || !isWebUrl(list.facts.url)) return { text: formatErrorText(code, reason), refs: new Map() };
   const { facts } = list;
-  return fitList({ ...list, offset: 0, find: null }, ACT_LIST_MAX_BYTES, (part, lines) =>
+  const { text, shown } = fitList({ ...list, offset: 0, find: null }, ACT_LIST_MAX_BYTES, (part, lines) =>
     formatErrorText(code, reason, { url: facts.url, title: facts.title, part, lines }),
   );
+  const refs = shownRefs(shown);
+  const cover = shownCover(code, reason, list.walk);
+  if (cover !== null && !refs.has(cover[0])) refs.set(cover[0], cover[1]);
+  return { text, refs };
 }
 
 function paragraphs(text: string): string[] {

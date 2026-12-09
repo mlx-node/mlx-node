@@ -47,9 +47,10 @@ export const BROWSER_KEYS = [
 export type BrowserKey = (typeof BROWSER_KEYS)[number];
 
 /**
- * A ref's control as the model saw it: the role and name, unchanged, of the ref's `c` item in the newest list of its
- * tab and document the host showed (a result's list or an error's fresh list); for a call allowed on a card, the one
- * the card showed when it opened.
+ * A ref's control as the model saw it: the role and name, unchanged, of the ref's `c` item in the newest text of its
+ * tab and document whose shown part listed it (a result's list or an error's fresh list, after the byte cap, the page
+ * and `find`), or as the newest shown `covered by` reason named it; for a call allowed on a card, the one the card
+ * showed when it opened.
  */
 export interface RefSeen {
   role: string;

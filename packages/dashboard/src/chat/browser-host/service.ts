@@ -4,8 +4,8 @@
  * MAIN owns the tab state (driving, user, stopped, idle); this service follows its events: a call MAIN answers
  * `user-control` (the user took the tab over) waits here until Hand back re-sends it, Stop or close ends it
  * (`stopped`), its owner ends, or 10 minutes pass (`taken-over`). Per conversation it keeps the last list (for the
- * next `changed:`), the names of its refs (for `did:` lines and cards), the tab they came from (for a click, type or
- * press grant) and the page address (for a card's origin).
+ * next `changed:`), the names of the refs its texts showed (for `did:` lines, cards and a click's or type's `seen`),
+ * the tab they came from (for a click, type or press grant) and the page address (for a card's origin).
  */
 
 import { readRef, type BrowserCall } from '../browser/args.js';
@@ -48,7 +48,7 @@ import {
 } from './format.js';
 import { readAgentTabAnswer } from './reply.js';
 
-/** Ref names kept per conversation (the refs of one document); past it only the newest list's stay. */
+/** Ref names kept per conversation (the refs of one document); past it only the newest text's stay. */
 export const REFS_KEPT_MAX = 10_000;
 
 /** What the service asks of the agent hosts, each by session key. */
@@ -110,7 +110,10 @@ export interface BrowserSource {
   closeTab(conv: string): void;
   /** The origin of the page the conversation's tab showed last (a card's site), or null. */
   pageOrigin(conv: string): string | null;
-  /** The role and name of a ref (`e12`) of the conversation's current page, or null. */
+  /**
+   * The role and name of a ref (`e12`) of the conversation's current page as a result text last showed it (a list line
+   * or a covered reason), or null when none did.
+   */
   describeRef(conv: string, ref: string): RefInfo | null;
   /**
    * The agent tab the conversation's refs came from, or null: a click, type or press grant names it, and MAIN checks it.
@@ -605,13 +608,15 @@ export class BrowserService implements BrowserSource {
   }
 
   /**
-   * Keeps the newest list, what its new items counted from (a `find` list keeps the one before), its ref names, the tab
-   * they came from and the address; a new document or a new tab starts the ref names over.
+   * Keeps the newest list, what its new items counted from (a `find` list keeps the one before), the names of the refs
+   * its text showed (`shown`; a ref it left out keeps the name a text showed last), the tab they came from and the
+   * address; a new document or a new tab starts the ref names over.
    */
   private remember(
     tab: TabView,
     url: string,
     walk: Walk | null,
+    shown: ReadonlyMap<number, RefInfo>,
     list: { newSince: Walk | null; find: boolean },
     ranOn: number | null,
   ): void {
@@ -621,10 +626,7 @@ export class BrowserService implements BrowserSource {
       tab.refs.clear();
     }
     tab.tab = ranOn;
-    for (const item of walk.items) {
-      if (item.t !== 'c') continue;
-      tab.refs.set(item.ref, { role: item.role, name: item.name, ...(item.options === null ? {} : { select: true }) });
-    }
+    for (const [ref, info] of shown) tab.refs.set(ref, info);
     tab.walk = walk;
     if (!list.find) tab.newSince = list.newSince;
   }
@@ -657,15 +659,15 @@ export class BrowserService implements BrowserSource {
         tab.url = page.url;
         return textReply(formatErrorText(code, reply.reason));
       }
-      const text = errorText(code, reply.reason, {
+      const shown = errorText(code, reply.reason, {
         facts: page,
         walk: reply.walk,
         newSince: prev,
         offset: 0,
         find: null,
       });
-      this.remember(tab, page.url, reply.walk, { newSince: prev, find: false }, ranOn);
-      return textReply(text);
+      this.remember(tab, page.url, reply.walk, shown.refs, { newSince: prev, find: false }, ranOn);
+      return textReply(shown.text);
     }
     const facts = reply.page;
     if (!isWebUrl(facts.url)) {
@@ -690,7 +692,7 @@ export class BrowserService implements BrowserSource {
     const offset = call.tool === 'browser_snapshot' ? call.offset : 0;
     const find = call.tool === 'browser_snapshot' ? call.find : null;
     const newSince = offset > 0 && find === null ? tab.newSince : prev;
-    const text = pageText({
+    const shown = pageText({
       did,
       facts,
       walk: reply.walk,
@@ -700,7 +702,7 @@ export class BrowserService implements BrowserSource {
       find,
       maxBytes: listMaxBytes(call.tool),
     });
-    this.remember(tab, facts.url, reply.walk, { newSince, find: find !== null }, ranOn);
-    return textReply(text);
+    this.remember(tab, facts.url, reply.walk, shown.refs, { newSince, find: find !== null }, ranOn);
+    return textReply(shown.text);
   }
 }
