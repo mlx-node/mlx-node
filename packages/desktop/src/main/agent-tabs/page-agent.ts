@@ -1423,9 +1423,10 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     if (tag === 'input' || tag === 'textarea') {
       if (!holdsAsGiven(el, value)) return { ok: false, error: 'not-taken', target };
       (el as HTMLElement).focus({ preventScroll: true });
-      // The page's focus handlers ran in the call, and can take the field away from the user.
+      // The page's focus handlers ran in the call, and can take the field away from the user, or change its type.
       const now = focused(el, ref, target);
       if (now !== null) return now;
+      if (!holdsAsGiven(el, value)) return { ok: false, error: 'not-taken', target };
       const proto = tag === 'textarea' ? view.HTMLTextAreaElement.prototype : view.HTMLInputElement.prototype;
       // The prototype's setter, not the element's own: React keeps its own `value` on the element and ignores a set
       // that goes through it.

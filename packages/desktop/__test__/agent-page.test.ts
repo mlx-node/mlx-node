@@ -744,6 +744,20 @@ describe('page agent type', () => {
     );
   });
 
+  it('R18 M3: refuses a text the field would drop once its own focus handler changed its type, with no input or change event', () => {
+    const p = page('<input id="f" aria-label="Amount">');
+    p.agent.walk(1);
+    const field = p.q<HTMLInputElement>('#f');
+    const seen: string[] = [];
+    field.addEventListener('focus', () => {
+      seen.push('focus');
+      field.type = 'number';
+    });
+    for (const type of ['input', 'change']) field.addEventListener(type, () => seen.push(type));
+    expect(p.agent.type(1, 'twelve')).toEqual({ ok: false, error: 'not-taken', target: shown('textbox', 'Amount') });
+    expect([field.value, seen]).toEqual(['', ['focus']]);
+  });
+
   it('picks a select option by its label, exact first, then by start', () => {
     const { agent, q } = page(
       '<select aria-label="Country"><option>Korea, North</option><option>Korea</option><option>Japan</option></select>',
