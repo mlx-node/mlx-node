@@ -458,6 +458,41 @@ function capRead(text: string): string {
   return capBytes(capChars(text, READ_MAX_CHARS), READ_MAX_BYTES);
 }
 
+/** The lines a find excerpt keeps before and after each line with the words. */
+const EXCERPT_LINES = 2;
+
+/** A find piece: a paragraph or an excerpt of one, and what goes before it in a body after another piece. */
+interface FindPiece {
+  text: string;
+  gap: string;
+}
+
+/**
+ * A paragraph `find` kept, as the pieces of a find body: itself, or when it passes the read cap, its excerpts, so a
+ * match past the cap is shown. An excerpt is a line with every word (else, when no line holds them all, with any of
+ * them) and up to {@link EXCERPT_LINES} lines before and after it, whole lines; excerpts that overlap or touch merge,
+ * and each run of lines left out is a line `…`.
+ */
+function findPieces(paragraph: string, words: readonly string[]): FindPiece[] {
+  if (capRead(paragraph) === paragraph) return [{ text: paragraph, gap: '\n\n' }];
+  const lines = paragraph.split('\n');
+  let hits = lines.flatMap((line, i) => (hasWords(line, words) ? [i] : []));
+  if (hits.length === 0) hits = lines.flatMap((line, i) => (words.some((w) => hasWords(line, [w])) ? [i] : []));
+  const spans: Array<{ from: number; to: number }> = [];
+  for (const hit of hits) {
+    const from = Math.max(0, hit - EXCERPT_LINES);
+    const to = Math.min(lines.length - 1, hit + EXCERPT_LINES);
+    const last = spans[spans.length - 1];
+    if (last !== undefined && from <= last.to + 1) last.to = to;
+    else spans.push({ from, to });
+  }
+  return spans.map(({ from, to }, k) => {
+    const head = k === 0 && from > 0 ? '…\n' : '';
+    const tail = k === spans.length - 1 && to < lines.length - 1 ? '\n…' : '';
+    return { text: `${head}${lines.slice(from, to + 1).join('\n')}${tail}`, gap: k === 0 ? '\n\n' : '\n…\n' };
+  });
+}
+
 /**
  * The page as Markdown, cleaned and cut like a `web_fetch` page: its part from `offset`, or the paragraphs with `find`.
  * MAIN walked the text and links from the live page; each link is the address the tab goes to. A text cut before the
@@ -477,14 +512,16 @@ export function readPart(
   const whole = cut ? withoutEdgeWords(capped, false, true) : capped;
   if (find !== null) {
     const words = splitWords(find);
-    const kept = paragraphs(whole).filter((p) => hasWords(p, words));
+    const kept = paragraphs(whole)
+      .filter((p) => hasWords(p, words))
+      .flatMap((p) => findPieces(p, words));
     let body = '';
     let shown = 0;
     for (const p of kept) {
-      const next = body === '' ? p : `${body}\n\n${p}`;
+      const next = body === '' ? p.text : `${body}${p.gap}${p.text}`;
       if (capRead(next) !== next) {
         if (shown === 0) {
-          body = withoutEdgeWords(capRead(p), false, true);
+          body = withoutEdgeWords(capRead(p.text), false, true);
           shown = 1;
         }
         break;

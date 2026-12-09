@@ -618,6 +618,99 @@ describe('browser format: read', () => {
     ).toBe(true);
   });
 
+  describe('R23 R-1: find in a paragraph past the read cap shows the lines with the words, not its first part', () => {
+    const logLines = (count: number, at: ReadonlyMap<number, string>): string[] =>
+      Array.from({ length: count }, (_, i) => at.get(i) ?? `line ${String(i)} of the build log`);
+    const preRead = (lines: readonly string[], before: ReadStep[] = []): AgentTabRead => ({
+      steps: [...before, { t: 'open', tag: 'pre' }, { t: 'text', s: lines.join('\n') }, { t: 'close', tag: 'pre' }],
+      cut: false,
+    });
+
+    it('a match past 12,000 characters of a one-pre log is shown with 2 lines before and after it', () => {
+      const lines = logLines(1_600, new Map([[1_000, 'error: boom']]));
+      const read = preRead(lines, p('Build output follows.'));
+      expect(lines.join('\n').length).toBeGreaterThan(40_000);
+      expect(lines.slice(0, 1_000).join('\n').length).toBeGreaterThan(READ_MAX_CHARS);
+      const found = readPart(read, 0, 'error: boom');
+      expect(found.part).toEqual({ kind: 'find', words: 'error: boom', paragraphs: 1, shown: 1 });
+      expect(found.body).toBe(['…', ...lines.slice(998, 1_003), '…'].join('\n'));
+      expect(readText(facts(), read, 0, 'error: boom').split('\n')[3]).toBe(
+        'part: find "error: boom": 1 paragraphs; 1 shown',
+      );
+    });
+
+    it('windows that overlap merge, a gap between excerpts is a line …, and the counts count the excerpts', () => {
+      const lines = logLines(
+        1_600,
+        new Map([
+          [1_000, 'error: boom'],
+          [1_003, 'error: boom again'],
+          [1_500, 'ERROR: BOOM last'],
+          [1_599, 'build failed'],
+        ]),
+      );
+      const read = preRead(lines, p('Build output follows. error: boom in short.'));
+      const found = readPart(read, 0, 'boom error:');
+      expect(found.part).toEqual({ kind: 'find', words: 'boom error:', paragraphs: 3, shown: 3 });
+      expect(found.body).toBe(
+        [
+          'Build output follows. error: boom in short.',
+          '',
+          '…',
+          ...lines.slice(998, 1_006),
+          '…',
+          ...lines.slice(1_498, 1_503),
+          '…',
+        ].join('\n'),
+      );
+      const last = readPart(read, 0, 'failed');
+      expect(last.body).toBe(['…', ...lines.slice(1_597)].join('\n'));
+      // No line holds both words: the lines with either are shown.
+      const apart = readPart(read, 0, 'boom failed');
+      expect(apart.part).toEqual({ kind: 'find', words: 'boom failed', paragraphs: 3, shown: 3 });
+      expect(apart.body).toBe(
+        ['…', ...lines.slice(998, 1_006), '…', ...lines.slice(1_498, 1_503), '…', ...lines.slice(1_597)].join('\n'),
+      );
+    });
+
+    it('a short paragraph with the words is shown whole, as before', () => {
+      const lines = logLines(40, new Map([[20, 'error: boom']]));
+      const read = preRead(lines, p('Build output follows.'));
+      const found = readPart(read, 0, 'error: boom');
+      expect(found.part).toEqual({ kind: 'find', words: 'error: boom', paragraphs: 1, shown: 1 });
+      expect(found.body).toBe(lines.join('\n'));
+    });
+
+    it('an excerpt starts at a whole line, so it teaches only the addresses a read from the page start teaches for its lines', () => {
+      const lines = logLines(
+        1_600,
+        new Map([
+          [1_000, 'see [the guide at'],
+          [1_001, 'https://d.example/s](https://e.example/go) for more'],
+          [1_003, 'error: boom'],
+        ]),
+      );
+      const read = preRead(lines, p(a('https://docs.example/guide', 'open https://a.example/q')));
+      const learn = (text: string): string[] => {
+        const ledger = new AddressLedger();
+        for (const add of ledgerAdds(text)) if ('text' in add) ledger.addBrowserText(add.text, add.headCut);
+        return ledger.members();
+      };
+      const found = readText(facts(), read, 0, 'boom');
+      expect(found).toContain(`\n…\n${lines.slice(1_001, 1_006).join('\n')}\n…`);
+      const fromStart: string[] = [];
+      for (let offset = 0; ;) {
+        const part = readPart(read, offset, null).part;
+        fromStart.push(...learn(readText(facts(), read, offset, null)));
+        if (part.kind !== 'chars' || part.end >= part.total) break;
+        offset = part.end;
+      }
+      const learned = learn(found);
+      expect(learned).toContain('https://d.example/s](https://e.example/go)');
+      for (const address of learned) expect(fromStart).toContain(address);
+    });
+  });
+
   it('R19 A-2 sweep: a pre inside a pre keeps the text before it; a cut inside a list item, cell, heading or link label keeps its text', () => {
     const nested: ReadStep[] = [
       { t: 'open', tag: 'pre' },
