@@ -983,11 +983,15 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
         if (method === 'Page.getLayoutMetrics') return { cssLayoutViewport: { pageX: 0, pageY: 0 } };
         if (method === 'DOM.getNodeForLocation') return { backendNodeId: 1, frameId: 'main' };
         if (method === 'DOM.resolveNode') return { object: { type: 'object', objectId: 'hit-1' } };
+        if (method === 'Runtime.callFunctionOn' && String(params.functionDeclaration).includes('capturedAway')) {
+          return { result: { value: false } };
+        }
         if (method === 'Runtime.callFunctionOn') return { result: { value: point } };
         if (method !== 'Runtime.evaluate') return {};
         const expression = String(params.expression);
         if (expression.includes('globalThis.__mlx =')) return { result: { value: WALK.doc } };
         if (expression === '__mlx.info()') return { result: { value: { visibility: 'visible', dpr: 1 } } };
+        if (expression === '__mlx.releasedAway()') return { result: { value: false } };
         if (expression.startsWith('__mlx.walk(')) {
           return { result: { value: { walk: WALK, next: 9, url: at.url, title: at.title } } };
         }

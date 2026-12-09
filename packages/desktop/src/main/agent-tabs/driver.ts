@@ -367,9 +367,13 @@ export const CLICK_ELSEWHERE_REASON = "the click would land in another site's fr
 
 /** The `reason:` of a click held back because the page scrolled or resized while its point was checked. */
 export const PAGE_MOVED_REASON = 'the page moved';
+/** A release held back because another element than the target took the pointer capture; never a reply's reason. */
+const CAPTURED = 'captured';
 
 /** The `reason:` of a pick whose text fits more than one option; the host's `BROWSER_ERROR_REASONS['no-option']` holds the same words. */
 export const OPTIONS_ALIKE_REASON = 'more than one option has this text';
+/** The reason of `not-editable` for a text the field would change or drop, as a number field drops "1,25". */
+export const TEXT_NOT_TAKEN_REASON = 'the field does not take this text';
 
 /**
  * The `reason:` of every `timeout` whose input went, the driver's own or the op's deadline; the host's
@@ -945,12 +949,12 @@ export function createDriver(deps: DriverDeps): Driver {
   }
 
   /**
-   * Whether a Tab as page events may go: Chromium finds no closed shadow root, which the page agent cannot see into, on
-   * any element the page agent names for it ({@link PageAgent.tabHosts}); false when that cannot be told.
+   * Whether a key as page events may go: Chromium finds no closed shadow root, which the page agent cannot see into, on
+   * any element the page agent names for it ({@link PageAgent.keyHosts}); false when that cannot be told.
    */
-  async function tabClear(context: number, back: boolean): Promise<boolean> {
+  async function keyClear(context: number, name: BrowserKey): Promise<boolean> {
     try {
-      const listId = await evaluateIn(context, `__mlx.tabHosts(${back})`, { byValue: false });
+      const listId = await evaluateIn(context, `__mlx.keyHosts(${JSON.stringify(name)})`, { byValue: false });
       if (typeof listId !== 'string') return false;
       const ids: string[] = [];
       try {
@@ -1035,9 +1039,7 @@ export function createDriver(deps: DriverDeps): Driver {
     }
     await cdp.ready();
     const current = await ensureWorld();
-    if ((name === 'Tab' || name === 'Shift+Tab') && !(await tabClear(current.context, name === 'Shift+Tab'))) {
-      return 'refused';
-    }
+    if (!(await keyClear(current.context, name))) return 'refused';
     const why = recheck(hold, control);
     if (why !== null) return why;
     acted(control);
@@ -1194,14 +1196,16 @@ export function createDriver(deps: DriverDeps): Driver {
    * node is in a document this world cannot reach (another site's frame), or when the last commands before the press,
    * a second hit test and a second layout read sent together, no longer find the node checked or find the page
    * scrolled or resized: the hit test takes document pixels, the press viewport pixels. The result, with the target's
-   * role and name, is the check sent after those two.
+   * role and name, is the check sent after those two. `held`: the mouse is down, and the release follows: last comes
+   * the check that no other element took the pointer capture, as Chromium sends the release there.
    */
   async function landing(
     ref: number,
     at: { x: number; y: number },
     control: OpControl,
     frame: FrameWatch,
-  ): Promise<PointResult | typeof CLICK_ELSEWHERE_REASON | typeof PAGE_MOVED_REASON> {
+    held = false,
+  ): Promise<PointResult | typeof CLICK_ELSEWHERE_REASON | typeof PAGE_MOVED_REASON | typeof CAPTURED> {
     const current = world;
     if (current === null) return CLICK_ELSEWHERE_REASON;
     const metrics = await send<LayoutMetrics>('Page.getLayoutMetrics');
@@ -1240,14 +1244,23 @@ export function createDriver(deps: DriverDeps): Driver {
       // Chromium routes the press by coordinates: another site's frame that moved over the spot during the check above
       // would take it. Sent together, so no answer's round trip lies between the reads; the check goes again last, as
       // the page can give the same node another role or name, so another action, during the first one's round trip.
-      const [again, still, last] = await Promise.all([
+      const [again, still, last, away] = await Promise.all([
         send<{ backendNodeId: number; frameId?: string }>('DOM.getNodeForLocation', spot),
         send<LayoutMetrics>('Page.getLayoutMetrics'),
         check(),
+        held
+          ? send<EvalResult>('Runtime.callFunctionOn', {
+              objectId,
+              functionDeclaration: 'function (ref) { return __mlx.capturedAway(ref); }',
+              arguments: [{ value: ref }],
+              returnByValue: true,
+            })
+          : null,
       ]);
       if (again.backendNodeId !== found.backendNodeId || again.frameId !== found.frameId) {
         return CLICK_ELSEWHERE_REASON;
       }
+      if (away !== null && (away.exceptionDetails !== undefined || away.result?.value !== false)) return CAPTURED;
       return sameView(metrics, still) ? last : PAGE_MOVED_REASON;
     } finally {
       void send('Runtime.releaseObject', { objectId }).catch(() => undefined);
@@ -1256,8 +1269,9 @@ export function createDriver(deps: DriverDeps): Driver {
 
   /**
    * Where the release of a press at `at` may go: the point as a last hit test finds it, still on the target pressed and
-   * in the frame pressed; null when not, or when that cannot be told. Chromium routes the release by coordinates: a
-   * frame the press moved under the pointer would take it.
+   * in the frame pressed, with the pointer capture on no other element; null when not, or when that cannot be told.
+   * Chromium routes the release by coordinates, or to the element that holds the capture: a frame the press moved under
+   * the pointer would take it, and so would the element a press handler gave the capture to.
    */
   async function releasePoint(
     ref: number,
@@ -1268,11 +1282,25 @@ export function createDriver(deps: DriverDeps): Driver {
   ): Promise<{ x: number; y: number } | null> {
     const frame: FrameWatch = { id: null, moved: false };
     try {
-      const point = await landing(ref, at, control, frame);
+      const point = await landing(ref, at, control, frame, true);
       if (typeof point === 'string' || !point.ok || frame.id !== frameId) return null;
       return sameTarget(point.target, pressed) ? { x: point.x, y: point.y } : null;
     } catch {
       return null;
+    }
+  }
+
+  /**
+   * After a release: no element but the target took the pointer capture as it came, which a capture in a closed shadow
+   * root, or one taken after the last check, would; false when that cannot be told.
+   */
+  async function captureKept(): Promise<boolean> {
+    const current = world;
+    if (current === null) return false;
+    try {
+      return (await evaluateIn(current.context, '__mlx.releasedAway()')) === false;
+    } catch {
+      return false;
     }
   }
 
@@ -1358,7 +1386,8 @@ export function createDriver(deps: DriverDeps): Driver {
       if (info.visibility !== 'hidden') {
         const over = clear(await landing(ref, spot, control, frame));
         if (!('x' in over)) return over;
-        await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...over, button: 'left', clickCount: 1 });
+        // No button is down yet: Chromium shows the page a move's `button` as held down (probed).
+        await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...over, button: 'none', buttons: 0 });
       }
       const seen = await call<PointResult>(`__mlx.hits(${ref}, ${spot.x}, ${spot.y}, ${control.next})`);
       control.next = Math.max(control.next, seen.next);
@@ -1390,6 +1419,8 @@ export function createDriver(deps: DriverDeps): Driver {
           if (!(error instanceof CdpTimeout)) throw error;
         }
       }
+      // Also ends the page agent's watch of a release that did not go.
+      if (!(await captureKept())) released = false;
       if (!acked || !released) {
         hideHighlight();
         return fail('timeout', null, from);
@@ -1438,6 +1469,7 @@ export function createDriver(deps: DriverDeps): Driver {
         return failWithList('not-clickable', typed.error, from, control);
       }
       if (typed.error === 'several') return fail('no-option', OPTIONS_ALIKE_REASON, from);
+      if (typed.error === 'not-taken') return fail('not-editable', TEXT_NOT_TAKEN_REASON, from);
       return fail(typed.error, null, from);
     }
     control.action(typed.picked === null ? 'type' : 'pick', typed.picked ?? (typed.target.name || null));

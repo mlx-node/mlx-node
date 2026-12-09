@@ -77,7 +77,7 @@ export type PointResult =
 export type TypeResult =
   | { ok: true; picked: string | null; target: Target }
   | { ok: false; error: 'gone' }
-  | { ok: false; error: 'not-editable' | 'disabled' | 'hidden' | 'no-option' | 'several'; target: Target }
+  | { ok: false; error: 'not-editable' | 'disabled' | 'hidden' | 'no-option' | 'several' | 'not-taken'; target: Target }
   | { ok: false; error: 'covered'; by: { ref: number } & Target; target: Target; next: number };
 
 export interface PageRead {
@@ -107,6 +107,19 @@ export interface PageAgent {
    * test found there, past closed shadow roots this world cannot enter.
    */
   hits(ref: number, x: number, y: number, next: number, node?: Node): PointResult;
+  /**
+   * Whether the mouse's release would go elsewhere than the target: an element this world reads, other than the target
+   * or a plain part of it, holds the mouse's pointer capture, which a press handler can give to any element and which
+   * Chromium sends the release and the click to wherever the pointer is; true also when that cannot be told. When
+   * false, it watches the capture Chromium hands over as the release comes, for {@link releasedAway}.
+   */
+  capturedAway(ref: number): boolean;
+  /**
+   * After the release: whether Chromium handed the capture to an element other than the target or a plain part of it
+   * (one in a closed shadow root, or one taken since {@link capturedAway}), so the release went there; true when no
+   * watch was on. Ends the watch.
+   */
+  releasedAway(): boolean;
   /** `next`: as for {@link point}, since a refusal can name what covers the field with a new ref. */
   type(ref: number, text: string, next?: number): TypeResult;
   /**
@@ -115,17 +128,19 @@ export interface PageAgent {
    * no event sent, when the form has no submit button and more than one field that takes Enter, where the browser would
    * submit nothing and the page's own key handlers decide; also when `typed` is given and the focus is no longer on it,
    * for a Tab whose focus or next stop is in a document or shadow root this world cannot read, or meets an element
-   * {@link tabHosts} did not name, or whose page has several modal dialogs open and none known on top, and for a focused
+   * {@link keyHosts} did not name, or whose page has several modal dialogs open and none known on top, for any key whose
+   * focused element may hold a closed shadow root and was not named by the last {@link keyHosts}, and for a focused
    * element a hit test does not find on top of several.
    * Any other key clicks or scrolls only where the browser's own would, and not once the page cancelled its events.
    */
   pageKey(key: PageKey, typed?: number): { done: 'focus' | 'submit' | 'keys' | 'none' | 'refused' };
   /**
-   * The elements a Tab from the focus would meet that may hold a closed shadow root, which this world sees as none:
-   * MAIN asks Chromium about each, and sends the Tab only when none holds one. {@link pageKey} refuses a Tab that
-   * meets an element the last call did not name.
+   * The elements the key `name` (a key of `keys.ts`) as page events would meet that may hold a closed shadow root,
+   * which this world sees as none, where the browser's own key would go in: the focused element, and for a Tab those it
+   * passes and its next stop. MAIN asks Chromium about each, and sends the key only when none holds one. {@link pageKey}
+   * refuses a key that meets an element the last call did not name.
    */
-  tabHosts(back: boolean): Element[];
+  keyHosts(name: string): Element[];
   /**
    * The element a real key reaches, in this document or a frame of its own origin; null when the focus is in a frame
    * or embed this world cannot read, which a real key would reach instead. {@link keyStill} checks against it.
@@ -268,6 +283,10 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
   const FRAME_DEPTH_MAX = 2;
   /** The elements one Tab may pass that MAIN asks Chromium about; past it the Tab is refused. */
   const TAB_HOSTS_MAX = 128;
+  /** Chromium's pointer id of the mouse, which CDP's mouse events move (probed on Electron 45.5.0). */
+  const MOUSE_POINTER = 1;
+  /** Elements one pointer capture scan reads at most: past it, where a release goes cannot be told. */
+  const CAPTURE_SCAN_MAX = 400_000;
   /** Elements that hold a document of their own: one {@link deepHit} stops at holds a document it could not check. */
   const OPAQUE_TAGS = new Set(['iframe', 'frame', 'object', 'embed', 'fencedframe', 'portal']);
   /** The built-in elements `attachShadow` takes; custom elements take it too. */
@@ -1190,6 +1209,57 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return pointAt(el, target, x, y, node.nodeType === 1 ? (node as Element) : up(node));
   }
 
+  /** The capture handed over at the release of the click under way, as {@link capturedAway} started to watch it. */
+  let releaseWatch: { view: Window; listener: (event: Event) => void; away: boolean } | null = null;
+
+  function releasedAway(): boolean {
+    const watch = releaseWatch;
+    releaseWatch = null;
+    if (watch === null) return true;
+    watch.view.removeEventListener('gotpointercapture', watch.listener, true);
+    return watch.away;
+  }
+
+  function capturedAway(ref: number): boolean {
+    releasedAway();
+    const el = find(ref);
+    if (el === null) return true;
+    const scopes: Array<Document | ShadowRoot> = [document];
+    let count = 0;
+    for (let i = 0; i < scopes.length; i += 1) {
+      const all = scopes[i]!.querySelectorAll('*');
+      count += all.length;
+      if (count > CAPTURE_SCAN_MAX) return true;
+      for (let j = 0; j < all.length; j += 1) {
+        const node = all[j]!;
+        if (node.hasPointerCapture(MOUSE_POINTER) && claimOf(el, node) !== true) return true;
+        if (node.shadowRoot !== null) scopes.push(node.shadowRoot);
+        if (!OPAQUE_TAGS.has(node.localName)) continue;
+        try {
+          const inner = (node as HTMLIFrameElement).contentDocument ?? null;
+          if (inner !== null) scopes.push(inner);
+        } catch {
+          // Another site's frame: the press of this document's target is not its pointer.
+        }
+      }
+    }
+    // Chromium fires `gotpointercapture` right before the release's pointerup, at the element it hands the capture to:
+    // seen at its host when that sits in a closed shadow root.
+    const view = el.ownerDocument.defaultView;
+    if (view === null) return true;
+    const watch = {
+      view,
+      away: false,
+      listener: (event: Event): void => {
+        const at = event.target as Element | null;
+        if (at === null || at.nodeType !== 1 || claimOf(el, at) !== true) watch.away = true;
+      },
+    };
+    view.addEventListener('gotpointercapture', watch.listener, true);
+    releaseWatch = watch;
+    return false;
+  }
+
   function fire(el: Element, type: 'input' | 'change', textValue: string | null): void {
     const view = el.ownerDocument.defaultView ?? win;
     if (type === 'input') {
@@ -1277,6 +1347,29 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return focusOn(deepActive(el.ownerDocument), ref) ? null : refusal('hidden', target);
   }
 
+  /**
+   * Whether the field would hold `value` as given: the browser sanitizes a set value by the field's type (a number
+   * field drops "1,25", a text field drops line breaks). Asked of a field of the same kind outside the page, so the
+   * live one is not touched.
+   */
+  function holdsAsGiven(el: Element, value: string): boolean {
+    const doc = el.ownerDocument;
+    try {
+      const probe = doc.createElement(el.localName === 'textarea' ? 'textarea' : 'input') as HTMLInputElement;
+      if (el.localName !== 'textarea') {
+        probe.type = (el as HTMLInputElement).type;
+        for (const name of ['multiple', 'min', 'max', 'step']) {
+          const given = el.getAttribute(name);
+          if (given !== null) probe.setAttribute(name, given);
+        }
+      }
+      probe.value = value;
+      return probe.value === value;
+    } catch {
+      return false;
+    }
+  }
+
   function type(ref: number, value: string, start = 0): TypeResult {
     next = Math.max(next, start);
     typedAs = null;
@@ -1323,10 +1416,12 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       return { ok: true, picked: optionLabel(option), target };
     }
     if (tag === 'input' || tag === 'textarea') {
+      if (!holdsAsGiven(el, value)) return { ok: false, error: 'not-taken', target };
       (el as HTMLElement).focus({ preventScroll: true });
-      // The page's focus handlers ran in the call, and can take the field away from the user.
+      // The page's focus handlers ran in the call, and can take the field away from the user, or change its type.
       const now = focused(el, ref, target);
       if (now !== null) return now;
+      if (!holdsAsGiven(el, value)) return { ok: false, error: 'not-taken', target };
       const proto = tag === 'textarea' ? view.HTMLTextAreaElement.prototype : view.HTMLInputElement.prototype;
       // The prototype's setter, not the element's own: React keeps its own `value` on the element and ignores a set
       // that goes through it.
@@ -1641,12 +1736,18 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return { to: next.to, hosts };
   }
 
-  /** The elements of the last {@link tabHosts}, which MAIN found to hold no closed shadow root before the Tab. */
-  let tabChecked: Element[] | null = null;
+  /** The elements of the last {@link keyHosts}, which MAIN found to hold no closed shadow root before the key. */
+  let keyChecked: Element[] | null = null;
 
-  function tabHosts(back: boolean): Element[] {
-    tabChecked = tabPlan(activeDeep(), back)?.hosts ?? [];
-    return tabChecked;
+  function keyHosts(name: string): Element[] {
+    const active = activeDeep();
+    const target = active ?? document.body;
+    const hosts = mayHideRoot(target) ? [target] : [];
+    if (name === 'Tab' || name === 'Shift+Tab') {
+      for (const el of tabPlan(active, name === 'Shift+Tab')?.hosts ?? []) if (!hosts.includes(el)) hosts.push(el);
+    }
+    keyChecked = hosts;
+    return hosts;
   }
 
   /**
@@ -1775,6 +1876,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
   }
 
   function pageKey(key: PageKey, typed?: number): { done: 'focus' | 'submit' | 'keys' | 'none' | 'refused' } {
+    const checked = keyChecked;
+    keyChecked = null;
     const active = activeDeep();
     if (typed !== undefined && !onTyped(active, typed)) return { done: 'refused' };
     // The page's handlers between the events can give the typed field another role or name.
@@ -1783,10 +1886,10 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     // `document.body` is null in a document with no body. The focus in a document this world cannot read takes the
     // key there; page events here would go to the frame's element in this one.
     if (target !== null && (keyBlocked(target) || OPAQUE_TAGS.has(target.localName))) return { done: 'refused' };
+    // Focus inside a closed shadow root shows here as its host, where page events would go instead.
+    if (mayHideRoot(target) && (checked === null || !checked.includes(target))) return { done: 'refused' };
     if (key.name === 'Tab' || key.name === 'Shift+Tab') {
       const back = key.name === 'Shift+Tab';
-      const checked = tabChecked;
-      tabChecked = null;
       // Only a plan whose elements MAIN checked for a closed shadow root this world cannot see into.
       const seen = (plan: ReturnType<typeof tabPlan>): plan is NonNullable<typeof plan> =>
         plan !== undefined && plan.hosts.every((el) => checked !== null && checked.includes(el));
@@ -2085,9 +2188,11 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     point,
     reveal,
     hits,
+    capturedAway,
+    releasedAway,
     type,
     pageKey,
-    tabHosts,
+    keyHosts,
     keyTarget,
     keyStill,
     quiet,
