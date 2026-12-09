@@ -3437,7 +3437,13 @@ describe('agent tabs', () => {
     bound.driver.blocked = (url) => seen.push(url);
     bound.blocked('http://10.0.0.1/', 'not-https');
     expect(seen).toEqual(['http://10.0.0.1/']);
-    expect(h.sent.at(-1)).toEqual({ type: 'notice', ticket: bound.ticket, notice: 'blocked', url: 'http://10.0.0.1/' });
+    expect(h.sent.at(-1)).toEqual({
+      type: 'notice',
+      ticket: bound.ticket,
+      notice: 'blocked',
+      url: 'http://10.0.0.1/',
+      exact: 'http://10.0.0.1/',
+    });
     bound.gone();
     expect(h.events.at(-1)).toEqual({ conv: 'c1', kind: 'closed', gen: 1, owners: ['t1'] });
     await vi.waitFor(() => expect(h.cleared).toEqual([agentPartition('c1')]));
@@ -3480,6 +3486,7 @@ describe("P-5: an open waits until Peek of the dashboard's live document listens
       },
       (ticket) => tabs.unclaimed(ticket),
       (gone) => tabs.documentGone(gone),
+      () => tabs.windowGone(),
     );
     let ids = 0;
     const open = (conv: string): Promise<AgentTabReply> => {
@@ -4611,6 +4618,7 @@ describe('R8 P-4: an open posted to a dashboard document a reload replaced goes 
       (message) => heard.push({ message, doc }),
       (ticket) => tabs.unclaimed(ticket),
       (gone) => tabs.documentGone(gone),
+      () => tabs.windowGone(),
     );
     const opensIn = (load: string): Array<Extract<AgentTabMessage, { type: 'open' }>> =>
       heard.flatMap(({ message, doc: at }) => (message.type === 'open' && at === load ? [message] : []));
@@ -4782,13 +4790,39 @@ describe('R8 P-4: an open posted to a dashboard document a reload replaced goes 
       await vi.advanceTimersByTimeAsync(0);
       // The window code on `closed`: the dashboard document went with its window.
       windowIs('none');
-      link.reset();
+      link.closed();
       await vi.advanceTimersByTimeAsync(100);
       expect([taken, settled.map((reply) => reply?.ok === false && reply.code)]).toEqual([
         taken,
         ['no-window', 'no-window'],
       ]);
     }
+  });
+
+  it('R15 P-3: an open waiting before the preload named its document answers no-window at once when the window is destroyed, and the next window gets no old open', async () => {
+    const { open, opensIn, consume, link, at, windowIs } = reloading();
+    let one: AgentTabReply | null = null;
+    void open('c1').then((reply) => (one = reply));
+    await vi.advanceTimersByTimeAsync(0);
+    // The window code on `closed`, before the preload sent its token.
+    windowIs('none');
+    link.closed();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(one).toMatchObject({ ok: false, code: 'no-window' });
+    // A new window at once: its Peek gets no open of the window before, and the slot is free.
+    windowIs('ok');
+    link.reset();
+    at(LOAD_B);
+    link.loaded(LOAD_B);
+    link.ready(LOAD_B);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opensIn(LOAD_B)).toEqual([]);
+    const two = open('c2');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opensIn(LOAD_B).map((m) => m.conv)).toEqual(['c2']);
+    consume(LOAD_B);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await two).toMatchObject({ ok: true });
   });
 
   it('R14 P-4: a reload after the guest bound posts no new open', async () => {
@@ -5476,4 +5510,219 @@ describe('R13 M1: a real key is done only once each of its events was acknowledg
       expect(await ackAfterCommit(typeEnter, type)).toMatchObject({ ok: true, page: { pressed: null } });
     });
   }
+});
+
+describe('R15 P-1: an open is done only on the document it asked for', () => {
+  const toB: AgentTabOp = { kind: 'open', url: 'https://example.com/b' };
+  const isWalk = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.walk(');
+
+  it('R15 P-1: an open of B that has not committed when its load wait ends answers sent timeout, with no list of A, and the bar does not say opened', async () => {
+    const tab = await slowTab();
+    const walks = (): number => tab.held.sent.filter((s) => isWalk(s.method, s.params)).length;
+    const before = walks();
+    tab.start(toB);
+    await vi.advanceTimersByTimeAsync(500);
+    tab.driver.navigationStarted();
+    await vi.advanceTimersByTimeAsync(limits.LOAD_WAIT_MS);
+    expect(tab.reply()).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON, walk: null });
+    expect(walks()).toBe(before);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(tab.h.sent.filter((m) => m.type === 'state').at(-1)).toMatchObject({
+      action: { verb: 'open' },
+      busy: false,
+      outcome: 'unconfirmed',
+    });
+  });
+
+  it('R15 P-1: an open of B that committed and still loads when its load wait ends lists B, loading', async () => {
+    const tab = await slowTab();
+    tab.start(toB);
+    await vi.advanceTimersByTimeAsync(500);
+    tab.driver.navigationStarted();
+    tab.driver.committed();
+    await vi.advanceTimersByTimeAsync(limits.LOAD_WAIT_MS);
+    expect(tab.reply()).toMatchObject({ ok: true, page: { loading: true }, walk: { doc: 'doc-2' } });
+  });
+});
+
+describe('R15 P-2: a call that waited for its tab past its budget sends nothing to the page', () => {
+  const toB: AgentTabOp = { kind: 'open', url: 'https://example.com/b' };
+  const NOT_SENT: AgentTabReply = { ok: false, code: 'timeout', reason: null, page: null, walk: null };
+
+  /** A tab whose second open runs until `finish`, or for `ms`; `ran` lists the ops its driver got. */
+  async function busyTab(ms: number | null = null) {
+    vi.useFakeTimers();
+    let finish!: () => void;
+    const ran: string[] = [];
+    const h = harness(async (op, control) => {
+      ran.push(op.kind);
+      if (op.kind === 'open' && ran.length > 1) {
+        control.acted();
+        await new Promise<void>((resolve) => {
+          finish = resolve;
+          if (ms !== null) setTimeout(resolve, ms);
+        });
+      }
+      return okReply();
+    });
+    const opening = h.call('t1', open);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await opening).toMatchObject({ ok: true });
+    const navigating = h.call('t1', toB);
+    let look: AgentTabReply | null = null;
+    void h.call('t1', snapshot).then((reply) => {
+      look = reply;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    return { h, ran, navigating, finish: () => finish(), look: () => look };
+  }
+
+  it('R15 P-2: a look queued behind a navigation that outlasts its budget answers at its deadline that nothing was sent, never runs, and holds up no later call', async () => {
+    const tab = await busyTab();
+    await vi.advanceTimersByTimeAsync(limits.OP_BUDGET_MS.look);
+    expect(tab.look()).toEqual(NOT_SENT);
+    await vi.advanceTimersByTimeAsync(2_000);
+    let next: AgentTabReply | null = null;
+    void tab.h.call('t1', snapshot).then((reply) => {
+      next = reply;
+    });
+    tab.finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await tab.navigating).toMatchObject({ ok: true });
+    expect(next).toMatchObject({ ok: true });
+    expect(tab.ran).toEqual(['open', 'open', 'snapshot']);
+  });
+
+  it('R15 P-2: a look that gets the tab right at its deadline answers that nothing was sent and never runs', async () => {
+    const tab = await busyTab(limits.OP_BUDGET_MS.look);
+    await vi.advanceTimersByTimeAsync(limits.OP_BUDGET_MS.look);
+    expect(await tab.navigating).toMatchObject({ ok: true });
+    expect(tab.look()).toEqual(NOT_SENT);
+    expect(tab.ran).toEqual(['open', 'open']);
+  });
+});
+
+describe('R15 P-4: a blocked address goes to Peek for display and, only when whole, as the address to open', () => {
+  const long = `http://10.0.0.1/?q=${'x'.repeat(limits.NOTICE_URL_MAX_CHARS)}`;
+
+  it('R15 P-4: a blocked address over 2,048 characters is shortened for display and has no address to open; a short one opens exactly', async () => {
+    const h = harness();
+    await h.call('t1', open);
+    const bound = h.bound.at(-1)!;
+    bound.blocked(long, 'not-https');
+    expect(h.sent.at(-1)).toEqual({
+      type: 'notice',
+      ticket: bound.ticket,
+      notice: 'blocked',
+      url: `${long.slice(0, limits.NOTICE_URL_MAX_CHARS - 1)}…`,
+      exact: null,
+    });
+    bound.blocked('http://10.0.0.1/a?b=c', 'not-https');
+    expect(h.sent.at(-1)).toMatchObject({ url: 'http://10.0.0.1/a?b=c', exact: 'http://10.0.0.1/a?b=c' });
+    expect(await h.call('t1', { kind: 'open', url: long })).toMatchObject({ ok: false, code: 'blocked' });
+    expect(h.sent.findLast((m) => m.type === 'notice')).toMatchObject({ notice: 'blocked', exact: null });
+    expect(h.sent.filter((m) => m.type === 'notice')).toHaveLength(3);
+  });
+});
+
+describe('R15 M2: an open or a back is done only on the document it went to', () => {
+  const isWalk = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.walk(');
+  const aborted = (): Error => Object.assign(new Error('ERR_ABORTED (-3)'), { code: 'ERR_ABORTED' });
+
+  /** A real driver on a page whose `load` and `goBack` do what `on` says, with the world made first. */
+  async function drive(on: { load?: (driver: Driver) => Promise<void>; goBack?: (driver: Driver) => void }) {
+    vi.useFakeTimers();
+    const held = heldCdp();
+    let loading = false;
+    const driver: Driver = createDriver({
+      cdp: held.cdp,
+      page: fakePage({
+        loading: () => loading,
+        load: () => on.load!(driver),
+        canGoBack: () => true,
+        backUrl: () => 'https://example.com/a',
+        goBack: () => {
+          loading = true;
+          on.goBack!(driver);
+        },
+      }),
+      mode: () => 'chat',
+      dark: () => false,
+    });
+    const first = driver.run(snapshot, fakeControl({ next: 9 }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await first).toMatchObject({ ok: true });
+    const walks = (): number => held.sent.filter((s) => isWalk(s.method, s.params)).length;
+    const run = async (op: AgentTabOp): Promise<{ reply: AgentTabReply; walked: boolean }> => {
+      const before = walks();
+      const pending = driver.run(op, fakeControl({ next: 9, deadline: Date.now() + limits.OP_BUDGET_MS.act }));
+      await vi.advanceTimersByTimeAsync(limits.OP_BUDGET_MS.act);
+      return { reply: await pending, walked: walks() > before };
+    };
+    return { run, stopLoading: () => (loading = false) };
+  }
+
+  it('R15 M2: an open whose load is aborted before the page committed, as a download, answers load-failed and lists no page', async () => {
+    const { run } = await drive({ load: async () => Promise.reject(aborted()) });
+    const { reply, walked } = await run({ kind: 'open', url: 'https://example.com/file.zip' });
+    expect(reply).toMatchObject({ ok: false, code: 'load-failed', reason: 'ERR_ABORTED', walk: null });
+    expect(walked).toBe(false);
+  });
+
+  it('R15 M2: an open whose page committed and then went on to another address still lists the page', async () => {
+    const { run } = await drive({
+      load: async (driver) => {
+        driver.navigationStarted();
+        driver.committed();
+        throw aborted();
+      },
+    });
+    expect((await run({ kind: 'open', url: 'https://example.com/b' })).reply).toMatchObject({ ok: true });
+  });
+
+  it('R15 M2: a back whose entry has not committed when its load wait ends answers sent timeout, with no list of the page before', async () => {
+    const { run } = await drive({ goBack: (driver) => driver.navigationStarted() });
+    const { reply, walked } = await run({ kind: 'back' });
+    expect(reply).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON, walk: null });
+    expect(walked).toBe(false);
+  });
+
+  it('R15 M2: a back that committed, or went back within the same document, lists the page', async () => {
+    const crossed = await drive({
+      goBack: (driver) => {
+        driver.navigationStarted();
+        driver.committed();
+      },
+    });
+    expect((await crossed.run({ kind: 'back' })).reply).toMatchObject({ ok: true, walk: { doc: 'doc-2' } });
+    const within = await drive({
+      goBack: (driver) => driver.message('Page.navigatedWithinDocument', { frameId: 'main', url: 'https://x.test/' }),
+    });
+    expect((await within.run({ kind: 'back' })).reply).toMatchObject({ ok: true, walk: { doc: 'doc-1' } });
+  });
+});
+
+describe('R15 M1: an open that waits for the attach slot answers at its deadline', () => {
+  it('R15 M1: an open still waiting for the slot of a later open at its deadline answers then that nothing was sent', async () => {
+    vi.useFakeTimers();
+    let cleared!: () => void;
+    const h = harness(undefined, (partition) =>
+      partition === agentPartition('c1') ? new Promise<void>((resolve) => (cleared = resolve)) : Promise.resolve(),
+    );
+    expect(await h.call('t1', open)).toMatchObject({ ok: true });
+    h.tabs.userAction(h.ticketOf()!, 'close');
+    h.bound.at(-1)!.gone();
+    h.setAutoAttach(false);
+    let one: AgentTabReply | null = null;
+    void h.call('t2', open).then((reply) => (one = reply));
+    await vi.advanceTimersByTimeAsync(24_000);
+    void h.call('t3', open, 'c2');
+    await vi.advanceTimersByTimeAsync(1_000);
+    cleared();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(one).toEqual({ ok: false, code: 'timeout', reason: null, page: null, walk: null });
+    expect(h.sent.filter((m) => m.type === 'open' && m.conv === 'c1')).toHaveLength(1);
+  });
 });

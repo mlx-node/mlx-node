@@ -80,7 +80,15 @@ export type AgentTabMessage =
       outcome: AgentOutcome | null;
     }
   | { type: 'close'; ticket: string }
-  | { type: 'notice'; ticket: string; notice: 'blocked' | 'key-blocked' | 'crashed'; url: string | null }
+  | {
+      type: 'notice';
+      ticket: string;
+      notice: 'blocked' | 'key-blocked' | 'crashed';
+      /** For display only: cut when long. */
+      url: string | null;
+      /** The address itself, the only one Peek may open: null when `url` was cut. */
+      exact: string | null;
+    }
   | { type: 'focus'; ticket: string; id: string }
   | { type: 'key-done'; ticket: string; id: string };
 
@@ -292,6 +300,8 @@ export interface AgentTabs {
    * the next document: the guest it asked for went with it. With the window gone, the attach waiting ends now.
    */
   documentGone(doc: string): void;
+  /** The window is destroyed: the attach waiting ends now, whether a document of it took the ticket or not. */
+  windowGone(): void;
   /** The work mode of the conversation that owns a partition, or null. */
   modeOf(partition: string): 'chat' | 'work' | null;
   userAction(ticket: string, action: UserAction): void;
@@ -343,8 +353,9 @@ function cut(text: string, max: number): string {
 }
 
 /** The SPA shows only a web address; a `file:` or `javascript:` one goes as null. */
-function noticeUrl(url: string): string | null {
-  return url.startsWith('https://') || url.startsWith('http://') ? cut(url, NOTICE_URL_MAX_CHARS) : null;
+function noticeUrl(url: string): { url: string | null; exact: string | null } {
+  if (!url.startsWith('https://') && !url.startsWith('http://')) return { url: null, exact: null };
+  return { url: cut(url, NOTICE_URL_MAX_CHARS), exact: url.length > NOTICE_URL_MAX_CHARS ? null : url };
 }
 
 function blankFacts(url: string): PageFacts {
@@ -545,14 +556,37 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     }
   }
 
-  /** The tab's turn for one call: null once it has it, or the reply of a call dropped while it waited. */
-  function acquire(tab: Tab, id: string, owner: string): Promise<AgentTabReply | null> {
+  /**
+   * The tab's turn for one call: null once it has it, or the reply of a call dropped while it waited. At `deadline` a
+   * call still waiting leaves the queue: nothing of it went to the page.
+   */
+  function acquire(tab: Tab, id: string, owner: string, deadline: number): Promise<AgentTabReply | null> {
     if (!tab.busy && tab.waiting.length === 0) {
       tab.busy = true;
       return Promise.resolve(null);
     }
     return new Promise((resolve) => {
-      tab.waiting.push({ id, owner, go: () => resolve(null), drop: resolve });
+      const waiting: Waiting = {
+        id,
+        owner,
+        go: () => {
+          clearTimeout(timer);
+          resolve(null);
+        },
+        drop: (reply) => {
+          clearTimeout(timer);
+          resolve(reply);
+        },
+      };
+      const timer = setTimeout(
+        () => {
+          const at = tab.waiting.indexOf(waiting);
+          if (at !== -1) tab.waiting.splice(at, 1);
+          resolve(fail('timeout'));
+        },
+        Math.max(0, deadline - Date.now()),
+      );
+      tab.waiting.push(waiting);
     });
   }
 
@@ -567,9 +601,24 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     next.go();
   }
 
-  function attachSlot(): Promise<void> {
-    if (attachQueue.pending() === null) return Promise.resolve();
-    return new Promise((resolve) => attachWaiters.push(resolve));
+  /** True once the attach slot may be free; false at `deadline`, when the wait leaves the queue. */
+  function attachSlot(deadline: number): Promise<boolean> {
+    if (attachQueue.pending() === null) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const woken = (): void => {
+        clearTimeout(timer);
+        resolve(true);
+      };
+      const timer = setTimeout(
+        () => {
+          const at = attachWaiters.indexOf(woken);
+          if (at !== -1) attachWaiters.splice(at, 1);
+          resolve(false);
+        },
+        Math.max(0, deadline - Date.now()),
+      );
+      attachWaiters.push(woken);
+    });
   }
 
   function attachDone(): void {
@@ -623,7 +672,8 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
         continue;
       }
       if (attachQueue.pending() === null) break;
-      await attachSlot();
+      // Not woken for the slot: nothing to hand on.
+      if (!(await attachSlot(deadline))) return halted(tab, turn) ? fail('stopped') : fail('timeout');
     }
     // No await from the count to the reservation: two opens that waited together must not both see room.
     if (turn.aborted || tab.owners.stopped.has(turn.owner) || !tab.owners.owners.has(turn.owner)) {
@@ -821,7 +871,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     tab.mode = request.mode;
     calls.set(id, tab);
     const deadline = Date.now() + opBudgetMs(op);
-    const dropped = await acquire(tab, id, owner);
+    const dropped = await acquire(tab, id, owner, deadline);
     if (dropped !== null) {
       calls.delete(id);
       forgetIfEmpty(tab);
@@ -844,16 +894,13 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
         const verdict = classifyAgentNavigation(op.url, tab.mode);
         if (verdict !== 'allow') {
           if (tab.ticket !== null) {
-            host.send({
-              type: 'notice',
-              ticket: tab.ticket,
-              notice: 'blocked',
-              url: noticeUrl(op.url),
-            });
+            host.send({ type: 'notice', ticket: tab.ticket, notice: 'blocked', ...noticeUrl(op.url) });
           }
           return fail('blocked', blockReason(verdict));
         }
       }
+      // The turn may come at the deadline: the call takes no owner and sends nothing then.
+      if (Date.now() >= deadline) return fail('timeout');
       const admission = admitAndTell(tab, owner);
       if (admission.kind === 'stopped') return fail('stopped');
       if (admission.kind === 'held') return fail('user-control');
@@ -875,6 +922,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
         host.send({ type: 'front', ticket: tab.ticket, conv });
       }
       if (turn.aborted) return fail('stopped');
+      if (Date.now() >= deadline) return fail(halted(tab, turn) ? 'stopped' : 'timeout');
       sendState(tab);
       ran.tab = tab.bound?.tab ?? null;
       const shown = tab.action;
@@ -966,6 +1014,12 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       tab.ticket = ticket;
       host.send({ type: 'open', ticket, conv: tab.conv, mode: tab.mode });
     },
+    windowGone() {
+      const pending = attachQueue.pending();
+      const tab = pending === null ? undefined : tabs.get(pending.conv);
+      if (pending === null || tab === undefined || tab.ticket !== pending.ticket) return;
+      tab.attached?.(false);
+    },
     attach(guest, inSession, bind) {
       const pending = attachQueue.pair(guest, inSession);
       if (pending === null) return null;
@@ -987,7 +1041,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
         blocked(url, why) {
           if (tab.bound !== bound) return;
           driver.blocked(url, why);
-          host.send({ type: 'notice', ticket: bound.ticket, notice: 'blocked', url: noticeUrl(url) });
+          host.send({ type: 'notice', ticket: bound.ticket, notice: 'blocked', ...noticeUrl(url) });
         },
         window(url, popup) {
           if (tab.bound !== bound || tab.owners.state === 'user') return;
@@ -1007,12 +1061,12 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
           const now = Date.now();
           if (now - tab.keyNoticeAt < KEY_NOTICE_GAP_MS) return;
           tab.keyNoticeAt = now;
-          host.send({ type: 'notice', ticket: bound.ticket, notice: 'key-blocked', url: null });
+          host.send({ type: 'notice', ticket: bound.ticket, notice: 'key-blocked', url: null, exact: null });
         },
         crashed() {
           if (tab.bound !== bound) return;
           driver.crashed();
-          host.send({ type: 'notice', ticket: bound.ticket, notice: 'crashed', url: null });
+          host.send({ type: 'notice', ticket: bound.ticket, notice: 'crashed', url: null, exact: null });
         },
         gone() {
           destroyed();

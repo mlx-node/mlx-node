@@ -261,10 +261,13 @@ function readAgentTabMessage(value: unknown): Record<string, unknown> | null {
     case 'close':
       return hasOnlyKeys(m, ['type', 'ticket']) ? { type: 'close', ticket } : null;
     case 'notice': {
-      if (!hasOnlyKeys(m, ['type', 'ticket', 'notice', 'url'])) return null;
+      if (!hasOnlyKeys(m, ['type', 'ticket', 'notice', 'url', 'exact'])) return null;
       if (m.notice !== 'blocked' && m.notice !== 'key-blocked' && m.notice !== 'crashed') return null;
       const url = readNoticeUrl(m.url);
-      return url === undefined ? null : { type: 'notice', ticket, notice: m.notice, url };
+      // The address to open is the shown one whole, or none.
+      const exact = readNoticeUrl(m.exact);
+      if (url === undefined || exact === undefined || (exact !== null && exact !== url)) return null;
+      return { type: 'notice', ticket, notice: m.notice, url, exact };
     }
     case 'focus':
     case 'key-done':

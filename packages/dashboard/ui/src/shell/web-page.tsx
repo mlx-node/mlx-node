@@ -658,7 +658,7 @@ function PageTabPage({
   const local = kind === 'local';
   const busyTip = (tip: string): string => (locked ? BROWSER.busyTab : tip);
   const live = agent;
-  const [blocked, setBlocked] = useState<{ url: string | null; serial: number } | null>(null);
+  const [blocked, setBlocked] = useState<{ url: string | null; exact: string | null; serial: number } | null>(null);
   if (live !== undefined && live.blocked !== null && live.blocked !== blocked) setBlocked(live.blocked);
   const pageText = (text: string): string => (isAgent ? `${text} ${BROWSER.agentTold}` : text);
   const pageIcon = local ? (
@@ -767,9 +767,9 @@ function PageTabPage({
           mode={tab.mode}
           mac={mac}
           open={live !== undefined && live.blocked !== null}
-          browser={openIn}
+          browser={blocked.exact === null ? null : openIn}
           onOpen={() => {
-            if (blocked.url !== null) openInBrowser(blocked.url);
+            if (blocked.exact !== null) openInBrowser(blocked.exact);
           }}
           onDismiss={() => dismissAgentBlocked(tab.id)}
         />

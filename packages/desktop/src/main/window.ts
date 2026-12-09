@@ -583,6 +583,7 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
     },
     (ticket) => agentTabs.unclaimed(ticket),
     (load) => agentTabs.documentGone(load),
+    () => agentTabs.windowGone(),
   );
   const agentTabs = createAgentTabs({
     window: () => (win === null || win.isDestroyed() ? 'none' : external ? 'external' : 'ok'),
@@ -797,8 +798,9 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
     created.on('closed', () => {
       if (win !== created) return;
       win = null;
-      // Its document went with it: an agent tab open waiting for its `<webview>` ends now.
-      peek.reset();
+      // Its documents went with it, the one whose preload has not named itself too: an agent tab open waiting for its
+      // `<webview>` ends now.
+      peek.closed();
     });
 
     created.webContents.setWindowOpenHandler(({ url }) => {
