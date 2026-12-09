@@ -955,4 +955,23 @@ describe('page agent keys', () => {
     expect(doc.activeElement?.id).toBe('trap');
     expect(seen).toEqual(['down:Tab']);
   });
+
+  it('R10 M3: a key whose key down moved the focus does not click the button it was sent to (probed on Electron 45.5.0)', () => {
+    for (const key of ['Enter', 'Space'] as const) {
+      const p = clicks('<button id="t">Next</button><input id="field">');
+      p.el.addEventListener('keydown', () => p.q('#field').focus());
+      p.agent.pageKey(pageKeyOf(key));
+      expect([key, p.clicks()]).toEqual([key, 0]);
+    }
+  });
+
+  it("R10 M3: Enter does not submit a field's form once its key down moved the focus out of the field (probed on Electron 45.5.0)", () => {
+    const { agent, q, submits } = form(
+      '<form><input id="q"><input id="r"><button>Go</button></form><textarea></textarea>',
+    );
+    q('#q').addEventListener('keydown', () => q('textarea').focus());
+    q('#q').focus();
+    expect(agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'keys' });
+    expect(submits).toEqual([]);
+  });
 });

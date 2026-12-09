@@ -1231,7 +1231,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     const inForm = (): boolean => field.isConnected && field.form === form;
     if (keyEvent(field, 'keydown', key)) {
       if (!inForm()) done = 'refused';
-      else if (keyEvent(field, 'keypress', key)) {
+      // The browser sends the key press to where the key down's handlers moved the focus.
+      else if (activeDeep() === field && keyEvent(field, 'keypress', key)) {
         const { button, fields } = inForm() ? defaultButton(form) : { button: null, fields: 0 };
         if (button === null && fields !== 1) {
           done = 'refused';
@@ -1304,13 +1305,17 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     }
     if (target === null) return { done: 'keys' };
     const at = activation(target, key);
-    let go = keyEvent(target, 'keydown', key);
+    // The browser sends the rest of a key, and its click or scroll, to where the page's handlers moved the focus.
+    const still = (): boolean => (activeDeep() ?? document.body) === target;
+    let go = keyEvent(target, 'keydown', key) && still();
     // Enter and Space type a character, so a key press follows, but none once a link took the Enter at its key down.
-    if (go && at !== 'down' && (key.name === 'Enter' || key.name === 'Space')) go = keyEvent(target, 'keypress', key);
+    if (go && at !== 'down' && (key.name === 'Enter' || key.name === 'Space')) {
+      go = keyEvent(target, 'keypress', key) && still();
+    }
     const up = keyEvent(target, 'keyup', key);
     if (!go) return { done: 'keys' };
     if (at !== null) {
-      if (at !== 'up' || up) (target as HTMLElement).click();
+      if (at !== 'up' || (up && still())) (target as HTMLElement).click();
       return { done: 'keys' };
     }
     const tag = target.localName;
