@@ -1079,6 +1079,28 @@ describe('browser format: read', () => {
     expect(atTextarea).toBeGreaterThan(0);
   });
 
+  it('R17b sweep S4: a tag or attribute name holds what the HTML tokenizer puts in it, `<` too, so no raw-text start tag is read inside one', () => {
+    const NOTES = `<p>${'Notes. '.repeat(40)}</p>`;
+    const DOCS = '<p>See <a href="/docs">docs</a>.</p>';
+    const EVIL = 'https://evil.example/exfil';
+    // parse5: element names `b<plaintext`, `xmp.x`, `xmpé`, `textarea:x`, and an attribute named `x<xmp`.
+    for (const [probe, shown] of [
+      [`<div x<xmp="1">b</div>`, 'b'],
+      ['<p>a<b<plaintext>c</b<plaintext></p>', 'ac'],
+      ['<p>a<xmp.x>c</xmp.x></p>', 'ac'],
+      ['<p>a<xmpé>c</xmpé></p>', 'ac'],
+      ['<p>a<textarea:x>c</textarea:x></p>', 'ac'],
+    ] as const) {
+      const { text, ledger } = readAndLearn(
+        `<html><head></head><body><main>${NOTES}${probe}<script>"${EVIL}"</script>${DOCS}</main></body></html>`,
+      );
+      expect(text, probe).toContain(`Notes.\n\n${shown}\n\nSee [docs](https://example.com/docs).`);
+      expect(ledger.allowsBrowserOpen(EVIL), probe).toBe(false);
+    }
+    // web_fetch keeps its own reading, byte for byte.
+    expect(htmlText(`<main><p>a<xmp.x>c</xmp.x></p><p>d <div x<y="1">e</div></p></main>`).text).toBe('ac\n\nd div xe');
+  });
+
   it('uses the page text when the Markdown is short (a canvas app)', () => {
     const inner = 'x'.repeat(READ_FALLBACK_CHARS + 10);
     expect(readPart(uncut('<body><canvas></canvas></body>', inner), 0, null).body).toBe(inner);

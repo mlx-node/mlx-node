@@ -66,7 +66,11 @@ interface Tag {
 
 const EMPTY_ATTRIBUTES: ReadonlyMap<string, string> = new Map();
 
-/** The tag at `start` (its `<`), or null; `work` counts the characters read, those of a tag that never closes too. */
+/**
+ * The tag at `start` (its `<`), or null; `work` counts the characters read, those of a tag that never closes too. In
+ * a browser read a tag or attribute name runs as the HTML tokenizer's does, past `<` and any other character but white
+ * space, `/` and `>` (`=` too for an attribute): `outerHTML` writes the names the parser took that way.
+ */
 function tagAt(html: string, start: number, literal: boolean, work: Work): Tag | null {
   let at = start + 1;
   try {
@@ -78,6 +82,11 @@ function tagAt(html: string, start: number, literal: boolean, work: Work): Tag |
       return literal
         ? { name: '', literal: true, closing, end: at + (closing ? 1 : 0), attributes: EMPTY_ATTRIBUTES }
         : null;
+    }
+    while (work.browser && at < html.length) {
+      const code = html.charCodeAt(at);
+      if (asciiSpace(code) || code === 0x2f || code === 0x3e) break;
+      at += 1;
     }
     const name = html.slice(nameStart, at).toLowerCase();
     const attributes = new Map<string, string>();
@@ -91,7 +100,7 @@ function tagAt(html: string, start: number, literal: boolean, work: Work): Tag |
       while (at < html.length) {
         const code = html.charCodeAt(at);
         if (asciiSpace(code) || code === 0x3d || code === 0x3e || code === 0x2f) break;
-        if (code === 0x3c) return null;
+        if (code === 0x3c && !work.browser) return null;
         at += 1;
       }
       if (at === keyStart) {
@@ -712,6 +721,8 @@ interface Work {
   cut: boolean;
   /** Where a browser read ends, cut, though no cap was reached ({@link unplaced}); else infinite. */
   stop: number;
+  /** A browser read: MAIN's `outerHTML`, whose tags {@link tagAt} reads as the HTML tokenizer does. */
+  browser: boolean;
 }
 
 function overRead(work: Work): boolean {
@@ -947,6 +958,7 @@ export function htmlTextWithCut(
     readsMax: Math.max(HTML_READS_MIN, html.length * HTML_READS_PER_CHAR),
     cut: false,
     stop: Number.POSITIVE_INFINITY,
+    browser: browser !== null,
   };
   const regions = containers(html, work, browser !== null);
   const chosen =
