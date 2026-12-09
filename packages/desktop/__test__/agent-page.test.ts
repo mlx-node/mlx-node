@@ -46,6 +46,17 @@ function defaultDisplay(tag: string): string {
   return BLOCK_TAGS.has(tag) || (READ_TAGS as readonly string[]).includes(tag) ? 'block' : 'inline';
 }
 
+/**
+ * The element's white space keeps line breaks, as Chromium computes it: happy-dom inherits `white-space` but gives a
+ * `pre` none, and keeps `white-space-collapse` only where it is set.
+ */
+function keepsBreaks(el: Element): boolean {
+  const style = (el.ownerDocument.defaultView as unknown as PageWindow).getComputedStyle(el);
+  const collapse = style.getPropertyValue('white-space-collapse');
+  if (collapse !== '') return collapse === 'preserve' || collapse === 'preserve-breaks' || collapse === 'break-spaces';
+  return ['pre', 'pre-wrap', 'pre-line', 'break-spaces'].includes(style.whiteSpace);
+}
+
 function fakeMeasure() {
   const state = {
     hit: null as Element | null,
@@ -93,8 +104,9 @@ function fakeMeasure() {
         ? {
             display: el.getAttribute('data-display') ?? defaultDisplay(el.localName),
             contentVisibility: el.getAttribute('data-cv') ?? 'visible',
+            breaks: () => keepsBreaks(el),
           }
-        : { display: 'block', contentVisibility: el.hasAttribute('open') ? 'visible' : 'hidden' },
+        : { display: 'block', contentVisibility: el.hasAttribute('open') ? 'visible' : 'hidden', breaks: () => false },
   };
   return { state, measure };
 }
@@ -722,6 +734,35 @@ describe('page agent read', () => {
     expect(tail('<div>https://example.com/docs<nav data-gone>Menu</nav>Beta</div>')).toBe(
       'https://example.com/docsBeta',
     );
+  });
+
+  it('W-1: a text whose white space keeps line breaks keeps them outside a pre, as innerText does; one in normal white space is one line', () => {
+    const tail = (html: string): string | undefined =>
+      stepsText(page(`<p>${NOTES}</p>${html}`).agent.read().steps)
+        .split('\n\n')
+        .slice(1)
+        .join('|');
+    expect(tail('<div style="white-space: pre-wrap">12:00 start\n12:01 load\n12:02 done</div>')).toBe(
+      '12:00 start\n12:01 load\n12:02 done',
+    );
+    expect(tail('<p style="white-space: pre-line">Hello Ada,\nyour order shipped.\n\nThanks</p>')).toBe(
+      'Hello Ada,\nyour order shipped.\nThanks',
+    );
+    expect(tail('<div style="white-space: break-spaces">a\nb</div>')).toBe('a\nb');
+    expect(tail('<div style="white-space-collapse: preserve-breaks">a\nb</div>')).toBe('a\nb');
+    expect(tail('<div style="white-space-collapse: preserve">a\n<span>b</span>\n<b>c</b></div>')).toBe('a\nb\nc');
+    expect(tail('<p>one\ntwo\nthree</p>')).toBe('one two three');
+    expect(tail('<div style="white-space: nowrap">a\nb</div>')).toBe('a b');
+    expect(tail('<pre>x\n  y</pre>')).toBe('x\n  y');
+    const steps = stepsOf(page(`<p>${NOTES}</p><div style="white-space: pre-wrap">a\nb</div>`).agent.read());
+    expect(steps.slice(steps.indexOf('close:p'))).toEqual([
+      'close:p',
+      'open:div',
+      'text:a',
+      'open:br',
+      'text:b',
+      'close:div',
+    ]);
   });
 
   it('reads the first main part, else the first article, else the body; a part with too little text gives the body', () => {

@@ -49,8 +49,13 @@ export interface Measure {
    * root has no slot for get none; a part `content-visibility: hidden` skips gets one for the Range all the same.
    */
   laid(node: Node): boolean;
-  /** The computed `display` and `content-visibility` of the element, or of its `part`. */
-  style(el: Element, part?: '::details-content'): { display: string; contentVisibility: string };
+  /**
+   * The computed `display` and `content-visibility` of the element, or of its `part`; `breaks()`: its white space keeps
+   * line breaks (`white-space-collapse` preserve, preserve-breaks or break-spaces: `white-space` pre, pre-wrap,
+   * pre-line, break-spaces), so its text lays out a line break at each `\n`. Read only when asked: most elements hold
+   * no text with one.
+   */
+  style(el: Element, part?: '::details-content'): { display: string; contentVisibility: string; breaks: () => boolean };
   pane(el: Element): Pane;
   /** The element is the containing block of its `fixed` descendants: a `transform`, `filter` or the like. */
   holdsFixed(el: Element): boolean;
@@ -251,9 +256,23 @@ export function pageAgent(
     },
     style(el, part) {
       const w = el.ownerDocument.defaultView;
-      if (w === null) return { display: 'none', contentVisibility: 'hidden' };
+      if (w === null) return { display: 'none', contentVisibility: 'hidden', breaks: () => false };
       const style = w.getComputedStyle(el, part ?? null);
-      return { display: style.display, contentVisibility: style.contentVisibility };
+      const breaks = (): boolean => {
+        // A DOM with no `white-space-collapse` has the `white-space` it stands for.
+        const collapse = style.getPropertyValue('white-space-collapse');
+        const ws = collapse === '' ? style.whiteSpace : '';
+        return (
+          collapse === 'preserve' ||
+          collapse === 'preserve-breaks' ||
+          collapse === 'break-spaces' ||
+          ws === 'pre' ||
+          ws === 'pre-wrap' ||
+          ws === 'pre-line' ||
+          ws === 'break-spaces'
+        );
+      };
+      return { display: style.display, contentVisibility: style.contentVisibility, breaks };
     },
     pane(el) {
       const doc = el.ownerDocument;
@@ -2165,6 +2184,17 @@ export function pageAgent(
       }
     }
 
+    /** A text whose white space keeps line breaks, outside a pre: a `br` at each `\n`, which innerText keeps. */
+    function pushLines(s: string): void {
+      let from = 0;
+      for (let at = s.indexOf('\n'); at !== -1 && !cut; at = s.indexOf('\n', from)) {
+        if (at > from) pushText(s.slice(from, at));
+        push({ t: 'open', tag: 'br' }, 0);
+        from = at + 1;
+      }
+      if (from < s.length && !cut) pushText(s.slice(from));
+    }
+
     /**
      * `open`: the element's flat-tree parent lays out its children. Chromium lays out a part `content-visibility` skips
      * for a Range all the same, so a node with no box of its own (text, `display: contents`) is read only where it is
@@ -2229,6 +2259,7 @@ export function pageAgent(
         parts.article = part;
       }
       const list = kids(el);
+      let breaks: boolean | null = null;
       let summary = tag === 'details';
       for (let i = 0; i < list.length && !cut; i += 1) {
         const node = list[i]!;
@@ -2248,7 +2279,8 @@ export function pageAgent(
               preBreak = false;
               preWrote = true;
             }
-            pushText(node.nodeValue);
+            if (pres === 0 && node.nodeValue.includes('\n') && (breaks ??= style.breaks())) pushLines(node.nodeValue);
+            else pushText(node.nodeValue);
           }
         }
       }

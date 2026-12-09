@@ -1367,6 +1367,7 @@ describe('R-1: a read teaches the ledger only what the live page shows, live and
       style: (el, part) => ({
         display: 'block',
         contentVisibility: part === undefined || el.hasAttribute('open') ? 'visible' : 'hidden',
+        breaks: () => false,
       }),
     };
     const closeCard = (doc: Document): void => {
@@ -1396,6 +1397,20 @@ describe('R-1: a read teaches the ledger only what the live page shows, live and
     expect(reload.members()).toEqual(live.members());
   });
 
+  it('W-1: a read of a pre-wrap log learns the links of each row on its own line, live and on reload', async () => {
+    const body = `${NOTES}<div style="white-space: pre-wrap">build 41 https://ci.example.org/b/41\ndeploy <a href="/d/7">log</a> ok\nhttps://ci.example.org/b/42</div>`;
+    const { live, reload, text } = await ledgers(domDriver(body));
+    expect(text).toContain(
+      'build 41 https://ci.example.org/b/41\ndeploy [log](https://shop.example/d/7) ok\nhttps://ci.example.org/b/42',
+    );
+    for (const ledger of [live, reload]) {
+      expect(ledger.has('https://ci.example.org/b/41')).toBe(true);
+      expect(ledger.has('https://shop.example/d/7')).toBe(true);
+      expect(ledger.has('https://ci.example.org/b/42')).toBe(true);
+    }
+    expect(reload.members()).toEqual(live.members());
+  });
+
   it('K-1: a read of a URL before a skipped nav or iframe laid out as a block teaches only the URLs shown, live and on reload', async () => {
     const body = `${NOTES}<div>https://docs.example.org/guide<nav><a href="/home">Home</a></nav>/setup</div><div>https://example.com/docs<iframe style="display:block"></iframe>Beta</div>`;
     const { live, reload, text } = await ledgers(domDriver(body));
@@ -1408,6 +1423,50 @@ describe('R-1: a read teaches the ledger only what the live page shows, live and
       expect(ledger.has('https://example.com/docsBeta')).toBe(false);
     }
     expect(reload.members()).toEqual(live.members());
+  });
+});
+
+describe('W-1: a read keeps the line breaks of a text whose white space keeps them', () => {
+  const NOTES = `<p>${'Notes for the trip to the coast. '.repeat(8)}</p>`;
+
+  function domRead(body: string): Promise<AgentTabReply> {
+    const win = new Window({ url: 'https://shop.example/logs' });
+    win.document.body.innerHTML = body;
+    let agent: PageAgent | null = null;
+    const send = async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+      if (method !== 'Runtime.evaluate') return {};
+      const expression = String(params.expression);
+      if (expression.includes('globalThis.__mlx =')) {
+        agent = pageAgent(win as unknown as globalThis.Window & typeof globalThis, PAGE_CAPS, { laid: () => true });
+        return { result: { value: agent.doc } };
+      }
+      // oxlint-disable-next-line no-implied-eval -- runs MAIN's expression on the page agent, as the isolated world does.
+      const ran = new Function('__mlx', `return ${expression};`)(agent) as unknown;
+      return { result: { value: ran } };
+    };
+    const driver = createDriver({
+      cdp: { send, sendNow: send, ready: async () => undefined },
+      page: fakePage({ url: () => win.location.href, title: () => win.document.title }),
+      mode: () => 'chat',
+      dark: () => false,
+    });
+    return driver.run({ kind: 'read' }, fakeControl());
+  }
+
+  it('W-1: a find in a pre-wrap log of 600 short rows shows the one row it matches past the read cap', async () => {
+    const rows: string[] = [];
+    for (let i = 1; i <= 600; i += 1) {
+      const n = String(i).padStart(3, '0');
+      rows.push(i === 590 ? `12:09:50 ERROR job ${n} checksum mismatch` : `12:00:${n} INFO job ${n} heartbeat ok`);
+    }
+    const reply = await domRead(`${NOTES}<div style="white-space: pre-wrap">${rows.join('\n')}\n</div>`);
+    if (!reply.ok || reply.read === null) throw new Error('no read');
+    expect(readAgentTabReply(JSON.parse(JSON.stringify(reply)))).toEqual(reply);
+    const text = readText(reply.page, reply.read, 0, 'checksum mismatch');
+    expect(text).toContain('12:09:50 ERROR job 590 checksum mismatch');
+    expect(text).not.toContain('job 001');
   });
 });
 
