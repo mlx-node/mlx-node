@@ -49,8 +49,13 @@ export interface Measure {
    * root has no slot for get none; a part `content-visibility: hidden` skips gets one for the Range all the same.
    */
   laid(node: Node): boolean;
-  /** The computed `display` and `content-visibility` of the element, or of its `part`. */
-  style(el: Element, part?: '::details-content'): { display: string; contentVisibility: string };
+  /**
+   * The computed `display` and `content-visibility` of the element, or of its `part`; `breaks()`: its white space keeps
+   * line breaks (`white-space-collapse` preserve, preserve-breaks or break-spaces: `white-space` pre, pre-wrap,
+   * pre-line, break-spaces), so its text lays out a line break at each `\n`. Read only when asked: most elements hold
+   * no text with one.
+   */
+  style(el: Element, part?: '::details-content'): { display: string; contentVisibility: string; breaks: () => boolean };
   pane(el: Element): Pane;
   /** The element is the containing block of its `fixed` descendants: a `transform`, `filter` or the like. */
   holdsFixed(el: Element): boolean;
@@ -251,9 +256,23 @@ export function pageAgent(
     },
     style(el, part) {
       const w = el.ownerDocument.defaultView;
-      if (w === null) return { display: 'none', contentVisibility: 'hidden' };
+      if (w === null) return { display: 'none', contentVisibility: 'hidden', breaks: () => false };
       const style = w.getComputedStyle(el, part ?? null);
-      return { display: style.display, contentVisibility: style.contentVisibility };
+      const breaks = (): boolean => {
+        // A DOM with no `white-space-collapse` has the `white-space` it stands for.
+        const collapse = style.getPropertyValue('white-space-collapse');
+        const ws = collapse === '' ? style.whiteSpace : '';
+        return (
+          collapse === 'preserve' ||
+          collapse === 'preserve-breaks' ||
+          collapse === 'break-spaces' ||
+          ws === 'pre' ||
+          ws === 'pre-wrap' ||
+          ws === 'pre-line' ||
+          ws === 'break-spaces'
+        );
+      };
+      return { display: style.display, contentVisibility: style.contentVisibility, breaks };
     },
     pane(el) {
       const doc = el.ownerDocument;
@@ -835,21 +854,12 @@ export function pageAgent(
     parentCursor: string;
   }
 
-  /**
-   * The open modal dialogs of a document, in it or in an open shadow root of it. The one on top makes the rest of the
-   * document inert, the others too; the page does not say which one that is.
-   */
-  function modals(doc: Document): Element[] {
+  /** The elements of a document, and of the open shadow roots in it, that match `selector`. */
+  function deepAll(doc: Document, selector: string): Element[] {
     const found: Element[] = [];
     const look = (root: Document | ShadowRoot, depth: number): void => {
-      const dialogs = root.querySelectorAll('dialog[open]');
-      for (let i = 0; i < dialogs.length; i += 1) {
-        try {
-          if (dialogs[i]!.matches(':modal')) found.push(dialogs[i]!);
-        } catch {
-          // A DOM without the selector.
-        }
-      }
+      const matched = root.querySelectorAll(selector);
+      for (let i = 0; i < matched.length; i += 1) found.push(matched[i]!);
       if (depth >= 32) return;
       const all = root.querySelectorAll('*');
       for (let i = 0; i < all.length; i += 1) {
@@ -861,13 +871,22 @@ export function pageAgent(
     return found;
   }
 
+  function isModalDialog(el: Element): boolean {
+    if (el.localName !== 'dialog' || !el.hasAttribute('open')) return false;
+    try {
+      return el.matches(':modal');
+    } catch {
+      // A DOM without the selector.
+      return false;
+    }
+  }
+
   /**
-   * The open modal dialog that makes the rest of a document inert. With several, the one a hit test at its own middle
-   * lands in, since Chromium's keeps to the top one; undefined when that names not one.
+   * The open modal dialogs of a document, in it or in an open shadow root of it. The one on top makes the rest of the
+   * document inert, the others too; the page does not say which one that is.
    */
-  function modalDialog(doc: Document): Element | null | undefined {
-    const open = modals(doc);
-    return open.length <= 1 ? (open[0] ?? null) : onTopOf(open);
+  function modals(doc: Document): Element[] {
+    return deepAll(doc, 'dialog[open]').filter(isModalDialog);
   }
 
   /** Of several dialogs, the only one a hit test at its own middle lands in; undefined when not one. */
@@ -899,17 +918,22 @@ export function pageAgent(
     return false;
   }
 
-  /** The dialog the list keeps to; null, so the list keeps the page, when several are open and none is known on top. */
+  /**
+   * The dialog the list keeps to, in the page or in an open shadow root of it (a web component's dialog); null, so the
+   * list keeps the page, when several are open and none is known on top.
+   */
   function findModal(): Element | null {
-    const dialog = modalDialog(document);
+    const found = deepAll(document, 'dialog[open], [aria-modal="true"]');
+    // The open modal dialog makes the rest inert. With several, the one a hit test at its own middle lands in, since
+    // Chromium's keeps to the top one; undefined when that names not one.
+    const dialogs = found.filter(isModalDialog);
+    const dialog = dialogs.length <= 1 ? (dialogs[0] ?? null) : onTopOf(dialogs);
     if (dialog !== null) return dialog ?? null;
-    const marked = document.querySelectorAll('[aria-modal="true"]');
     const open: Element[] = [];
-    for (let i = 0; i < marked.length; i += 1) {
-      const el = marked[i]!;
+    for (const el of found) {
       const role = firstWord(attr(el, 'role'));
-      if ((role === 'dialog' || role === 'alertdialog') && !hiddenByAttr(el) && visible(el) && m.box(el) !== null)
-        open.push(el);
+      if (attr(el, 'aria-modal') !== 'true' || (role !== 'dialog' && role !== 'alertdialog')) continue;
+      if (!hiddenByAttr(el) && visible(el) && m.box(el) !== null) open.push(el);
     }
     return open.length <= 1 ? (open[0] ?? null) : (onTopOf(open) ?? null);
   }
@@ -2160,6 +2184,17 @@ export function pageAgent(
       }
     }
 
+    /** A text whose white space keeps line breaks, outside a pre: a `br` at each `\n`, which innerText keeps. */
+    function pushLines(s: string): void {
+      let from = 0;
+      for (let at = s.indexOf('\n'); at !== -1 && !cut; at = s.indexOf('\n', from)) {
+        if (at > from) pushText(s.slice(from, at));
+        push({ t: 'open', tag: 'br' }, 0);
+        from = at + 1;
+      }
+      if (from < s.length && !cut) pushText(s.slice(from));
+    }
+
     /**
      * `open`: the element's flat-tree parent lays out its children. Chromium lays out a part `content-visibility` skips
      * for a Range all the same, so a node with no box of its own (text, `display: contents`) is read only where it is
@@ -2224,6 +2259,7 @@ export function pageAgent(
         parts.article = part;
       }
       const list = kids(el);
+      let breaks: boolean | null = null;
       let summary = tag === 'details';
       for (let i = 0; i < list.length && !cut; i += 1) {
         const node = list[i]!;
@@ -2243,7 +2279,8 @@ export function pageAgent(
               preBreak = false;
               preWrote = true;
             }
-            pushText(node.nodeValue);
+            if (pres === 0 && node.nodeValue.includes('\n') && (breaks ??= style.breaks())) pushLines(node.nodeValue);
+            else pushText(node.nodeValue);
           }
         }
       }

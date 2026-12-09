@@ -750,7 +750,32 @@ export function onWebCommand(listener: (command: WebCommand) => void): () => voi
   return () => window.removeEventListener('message', onMessage);
 }
 
-/** MAIN's messages about agent tabs, as the desktop preload posts them; MAIN hears that Peek listens. Returns the unsubscribe. */
+/** Every agent tab leaves the pane; the focus moves nowhere. */
+function dropAgentTabs(): void {
+  const tabs = state.tabs.filter((tab) => tab.kind !== 'agent');
+  if (tabs.length === state.tabs.length) return;
+  if (tabs.length === 0) {
+    set(EMPTY);
+    return;
+  }
+  const meta = { ...state.meta };
+  for (const tab of state.tabs) if (tab.kind === 'agent') delete meta[tab.id];
+  const kept = (id: number | undefined): boolean => tabs.some((tab) => tab.id === id);
+  set({
+    ...state,
+    tabs,
+    meta,
+    agents: {},
+    active: kept(state.active ?? undefined) ? state.active : tabs.at(-1)!.id,
+    focus: kept(state.focus?.tab) ? state.focus : null,
+  });
+}
+
+/**
+ * MAIN's messages about agent tabs, as the desktop preload posts them; MAIN hears that Peek listens. Returns the
+ * unsubscribe, for Peek's unmount (`/welcome` has no shell): the agent tabs go with it, as their guests went with its
+ * `<webview>`s, MAIN retires them unheard, and a ticket never attaches twice.
+ */
 export function onAgentTab(listener: (message: AgentTabMessage) => void): () => void {
   const onMessage = (event: MessageEvent): void => {
     const message = windowMessage(event);
@@ -760,7 +785,10 @@ export function onAgentTab(listener: (message: AgentTabMessage) => void): () => 
   };
   window.addEventListener('message', onMessage);
   window.postMessage({ type: AGENT_TAB_READY_MESSAGE }, '*');
-  return () => window.removeEventListener('message', onMessage);
+  return () => {
+    window.removeEventListener('message', onMessage);
+    dropAgentTabs();
+  };
 }
 
 /** Peek chosen in the native link menu, as the desktop preload posts it. Returns the unsubscribe. */

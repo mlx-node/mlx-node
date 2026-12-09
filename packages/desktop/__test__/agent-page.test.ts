@@ -46,6 +46,17 @@ function defaultDisplay(tag: string): string {
   return BLOCK_TAGS.has(tag) || (READ_TAGS as readonly string[]).includes(tag) ? 'block' : 'inline';
 }
 
+/**
+ * The element's white space keeps line breaks, as Chromium computes it: happy-dom inherits `white-space` but gives a
+ * `pre` none, and keeps `white-space-collapse` only where it is set.
+ */
+function keepsBreaks(el: Element): boolean {
+  const style = (el.ownerDocument.defaultView as unknown as PageWindow).getComputedStyle(el);
+  const collapse = style.getPropertyValue('white-space-collapse');
+  if (collapse !== '') return collapse === 'preserve' || collapse === 'preserve-breaks' || collapse === 'break-spaces';
+  return ['pre', 'pre-wrap', 'pre-line', 'break-spaces'].includes(style.whiteSpace);
+}
+
 function fakeMeasure() {
   const state = {
     hit: null as Element | null,
@@ -93,8 +104,9 @@ function fakeMeasure() {
         ? {
             display: el.getAttribute('data-display') ?? defaultDisplay(el.localName),
             contentVisibility: el.getAttribute('data-cv') ?? 'visible',
+            breaks: () => keepsBreaks(el),
           }
-        : { display: 'block', contentVisibility: el.hasAttribute('open') ? 'visible' : 'hidden' },
+        : { display: 'block', contentVisibility: el.hasAttribute('open') ? 'visible' : 'hidden', breaks: () => false },
   };
   return { state, measure };
 }
@@ -722,6 +734,35 @@ describe('page agent read', () => {
     expect(tail('<div>https://example.com/docs<nav data-gone>Menu</nav>Beta</div>')).toBe(
       'https://example.com/docsBeta',
     );
+  });
+
+  it('W-1: a text whose white space keeps line breaks keeps them outside a pre, as innerText does; one in normal white space is one line', () => {
+    const tail = (html: string): string | undefined =>
+      stepsText(page(`<p>${NOTES}</p>${html}`).agent.read().steps)
+        .split('\n\n')
+        .slice(1)
+        .join('|');
+    expect(tail('<div style="white-space: pre-wrap">12:00 start\n12:01 load\n12:02 done</div>')).toBe(
+      '12:00 start\n12:01 load\n12:02 done',
+    );
+    expect(tail('<p style="white-space: pre-line">Hello Ada,\nyour order shipped.\n\nThanks</p>')).toBe(
+      'Hello Ada,\nyour order shipped.\nThanks',
+    );
+    expect(tail('<div style="white-space: break-spaces">a\nb</div>')).toBe('a\nb');
+    expect(tail('<div style="white-space-collapse: preserve-breaks">a\nb</div>')).toBe('a\nb');
+    expect(tail('<div style="white-space-collapse: preserve">a\n<span>b</span>\n<b>c</b></div>')).toBe('a\nb\nc');
+    expect(tail('<p>one\ntwo\nthree</p>')).toBe('one two three');
+    expect(tail('<div style="white-space: nowrap">a\nb</div>')).toBe('a b');
+    expect(tail('<pre>x\n  y</pre>')).toBe('x\n  y');
+    const steps = stepsOf(page(`<p>${NOTES}</p><div style="white-space: pre-wrap">a\nb</div>`).agent.read());
+    expect(steps.slice(steps.indexOf('close:p'))).toEqual([
+      'close:p',
+      'open:div',
+      'text:a',
+      'open:br',
+      'text:b',
+      'close:div',
+    ]);
   });
 
   it('reads the first main part, else the first article, else the body; a part with too little text gives the body', () => {
@@ -1514,6 +1555,24 @@ describe('page agent type', () => {
     expect([reply.ok ? 'ok' : reply.error, p.seen, p.unchanged()]).toEqual(['hidden', [], true]);
     const walk = p.agent.walk(1).walk;
     expect([walk.modal, controls(walk).map((c) => c.name)]).toEqual(['Confirm', ['OK']]);
+  });
+
+  it('S-1: a field outside an aria-modal dialog in an open shadow root gets no text and no event, and the list keeps to that dialog', () => {
+    const p = typed('<input id="f" aria-label="Name">');
+    const host = p.doc.createElement('x-dialog');
+    host.innerHTML = '<input id="in" aria-label="Code">';
+    p.doc.body.append(host);
+    const root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = '<div role="dialog" aria-modal="true" aria-label="Confirm"><button>OK</button><slot></slot></div>';
+    // As Chromium has it; happy-dom has no `assignedSlot`.
+    Object.defineProperty(p.q('#in'), 'assignedSlot', { value: root.querySelector('slot') });
+    const reply = p.agent.type(p.ref, 'Ada', 0, p.item);
+    expect([reply.ok ? 'ok' : reply.error, p.seen, p.unchanged()]).toEqual(['behind', [], true]);
+    const walk = p.agent.walk(1).walk;
+    expect([walk.modal, controls(walk).map((c) => c.name)]).toEqual(['Confirm', ['OK', 'Code']]);
+    const code = controls(walk).find((c) => c.name === 'Code')!;
+    expect(p.agent.type(code.ref, '42', 0, { role: code.role, name: code.name })).toMatchObject({ ok: true });
+    expect(p.q<HTMLInputElement>('#in').value).toBe('42');
   });
 
   it('R12 M2: a pick refuses an option the user cannot choose, and picks no other in its place', () => {

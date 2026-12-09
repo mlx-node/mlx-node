@@ -31,6 +31,13 @@ import {
   TAB_CLOSED_REASON,
   TAB_REPLACED_REASON,
 } from '../../dashboard/src/chat/browser/result-text.js';
+import {
+  AGENT_TAB_MESSAGE,
+  applyAgentTabMessage,
+  onAgentTab,
+  showAgentTab,
+  webPaneSnapshot,
+} from '../../dashboard/ui/src/lib/web-view.js';
 import { readAgentTabRequest } from '../src/control-panel/browser-messages.js';
 import {
   blockReason,
@@ -1360,6 +1367,7 @@ describe('R-1: a read teaches the ledger only what the live page shows, live and
       style: (el, part) => ({
         display: 'block',
         contentVisibility: part === undefined || el.hasAttribute('open') ? 'visible' : 'hidden',
+        breaks: () => false,
       }),
     };
     const closeCard = (doc: Document): void => {
@@ -1389,6 +1397,20 @@ describe('R-1: a read teaches the ledger only what the live page shows, live and
     expect(reload.members()).toEqual(live.members());
   });
 
+  it('W-1: a read of a pre-wrap log learns the links of each row on its own line, live and on reload', async () => {
+    const body = `${NOTES}<div style="white-space: pre-wrap">build 41 https://ci.example.org/b/41\ndeploy <a href="/d/7">log</a> ok\nhttps://ci.example.org/b/42</div>`;
+    const { live, reload, text } = await ledgers(domDriver(body));
+    expect(text).toContain(
+      'build 41 https://ci.example.org/b/41\ndeploy [log](https://shop.example/d/7) ok\nhttps://ci.example.org/b/42',
+    );
+    for (const ledger of [live, reload]) {
+      expect(ledger.has('https://ci.example.org/b/41')).toBe(true);
+      expect(ledger.has('https://shop.example/d/7')).toBe(true);
+      expect(ledger.has('https://ci.example.org/b/42')).toBe(true);
+    }
+    expect(reload.members()).toEqual(live.members());
+  });
+
   it('K-1: a read of a URL before a skipped nav or iframe laid out as a block teaches only the URLs shown, live and on reload', async () => {
     const body = `${NOTES}<div>https://docs.example.org/guide<nav><a href="/home">Home</a></nav>/setup</div><div>https://example.com/docs<iframe style="display:block"></iframe>Beta</div>`;
     const { live, reload, text } = await ledgers(domDriver(body));
@@ -1401,6 +1423,50 @@ describe('R-1: a read teaches the ledger only what the live page shows, live and
       expect(ledger.has('https://example.com/docsBeta')).toBe(false);
     }
     expect(reload.members()).toEqual(live.members());
+  });
+});
+
+describe('W-1: a read keeps the line breaks of a text whose white space keeps them', () => {
+  const NOTES = `<p>${'Notes for the trip to the coast. '.repeat(8)}</p>`;
+
+  function domRead(body: string): Promise<AgentTabReply> {
+    const win = new Window({ url: 'https://shop.example/logs' });
+    win.document.body.innerHTML = body;
+    let agent: PageAgent | null = null;
+    const send = async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+      if (method !== 'Runtime.evaluate') return {};
+      const expression = String(params.expression);
+      if (expression.includes('globalThis.__mlx =')) {
+        agent = pageAgent(win as unknown as globalThis.Window & typeof globalThis, PAGE_CAPS, { laid: () => true });
+        return { result: { value: agent.doc } };
+      }
+      // oxlint-disable-next-line no-implied-eval -- runs MAIN's expression on the page agent, as the isolated world does.
+      const ran = new Function('__mlx', `return ${expression};`)(agent) as unknown;
+      return { result: { value: ran } };
+    };
+    const driver = createDriver({
+      cdp: { send, sendNow: send, ready: async () => undefined },
+      page: fakePage({ url: () => win.location.href, title: () => win.document.title }),
+      mode: () => 'chat',
+      dark: () => false,
+    });
+    return driver.run({ kind: 'read' }, fakeControl());
+  }
+
+  it('W-1: a find in a pre-wrap log of 600 short rows shows the one row it matches past the read cap', async () => {
+    const rows: string[] = [];
+    for (let i = 1; i <= 600; i += 1) {
+      const n = String(i).padStart(3, '0');
+      rows.push(i === 590 ? `12:09:50 ERROR job ${n} checksum mismatch` : `12:00:${n} INFO job ${n} heartbeat ok`);
+    }
+    const reply = await domRead(`${NOTES}<div style="white-space: pre-wrap">${rows.join('\n')}\n</div>`);
+    if (!reply.ok || reply.read === null) throw new Error('no read');
+    expect(readAgentTabReply(JSON.parse(JSON.stringify(reply)))).toEqual(reply);
+    const text = readText(reply.page, reply.read, 0, 'checksum mismatch');
+    expect(text).toContain('12:09:50 ERROR job 590 checksum mismatch');
+    expect(text).not.toContain('job 001');
   });
 });
 
@@ -4335,6 +4401,116 @@ describe("P-5: an open waits until Peek of the dashboard's live document listens
   });
 });
 
+describe('P-1: an agent tab whose guest went with Peek leaves the store', () => {
+  it('P-1: after a return from /welcome, which unmounts Peek, the transcript chip brings up the live tab of the next open, and no tab MAIN refuses to attach stays', async () => {
+    vi.useFakeTimers();
+    const win = new Window({ url: 'https://dashboard.invalid/' });
+    vi.stubGlobal('window', win);
+    try {
+      const LOAD = 'a'.repeat(32);
+      let tickets = 0;
+      let gen = 0;
+      let link: PeekLink | null = null;
+      const tabs = createAgentTabs({
+        window: () => 'ok',
+        send: (message) => link!.send(message),
+        emit: (event) => {
+          gen = event.gen;
+        },
+        ticket: () => (tickets++).toString(16).padStart(32, '0'),
+        clear: async () => undefined,
+      });
+      /** The guests of the `<webview>`s Peek shows, by ticket; the tickets MAIN refused. */
+      const guests = new Map<string, BoundTab>();
+      const refused: string[] = [];
+      let mounted = false;
+      /** Peek renders a `<webview>` for each agent tab of the store, which asks MAIN to attach with its ticket. */
+      const render = (): void => {
+        if (!mounted) return;
+        for (const tab of webPaneSnapshot().tabs) {
+          if (tab.kind !== 'agent' || guests.has(tab.ticket) || refused.includes(tab.ticket)) continue;
+          const partition = tabs.takeTicket(tab.ticket, CLAIM);
+          const bound =
+            partition === null
+              ? null
+              : tabs.attach(
+                  GUEST,
+                  (p) => p === partition,
+                  () => fakeDriver(async () => okReply()),
+                );
+          if (bound === null) refused.push(tab.ticket);
+          else guests.set(tab.ticket, bound);
+        }
+      };
+      link = createPeekLink(
+        (message) => {
+          // The preload posts MAIN's message into the dashboard's window.
+          win.dispatchEvent(
+            new win.MessageEvent('message', { data: { type: AGENT_TAB_MESSAGE, event: message }, source: win }),
+          );
+          queueMicrotask(render);
+        },
+        (ticket) => tabs.unclaimed(ticket),
+        (load) => tabs.documentGone(load),
+        () => tabs.windowGone(),
+      );
+      /** WebPane mounts: it listens, and its tabs' `<webview>`s render. */
+      const mount = (): (() => void) => {
+        const off = onAgentTab(applyAgentTabMessage);
+        mounted = true;
+        link!.ready(LOAD);
+        render();
+        return () => {
+          off();
+          mounted = false;
+          // Their `<webview>`s went with Peek: each guest is destroyed.
+          for (const guest of guests.values()) guest.gone();
+          guests.clear();
+        };
+      };
+      let ids = 0;
+      const open = async (owner: string): Promise<AgentTabReply> => {
+        ids += 1;
+        const answer = tabs.call(`call-${ids}`, {
+          conv: 'c1',
+          mode: 'chat',
+          owner,
+          gen,
+          op: { kind: 'open', url: 'https://example.com/' },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        return (await answer).reply;
+      };
+
+      link.loaded(LOAD);
+      let unmount = mount();
+      expect(await open('t1')).toMatchObject({ ok: true });
+      const first = [...guests.keys()];
+      expect(first).toHaveLength(1);
+
+      // Choose a model: /welcome has no shell, so Peek and its `<webview>`s unmount; then back to the chat.
+      unmount();
+      unmount = mount();
+      expect(await open('t2')).toMatchObject({ ok: true });
+      const live = [...guests.keys()];
+      expect(live).toHaveLength(1);
+      expect(live).not.toEqual(first);
+
+      showAgentTab('c1');
+      const pane = webPaneSnapshot();
+      const front = pane.tabs.find((tab) => tab.id === pane.active);
+      expect(front?.kind === 'agent' ? front.ticket : null).toBe(live[0]);
+      expect(pane.tabs.flatMap((tab) => (tab.kind === 'agent' ? [tab.ticket] : []))).toEqual(live);
+      expect(refused).toEqual([]);
+      unmount();
+      expect(webPaneSnapshot().tabs).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+      await win.happyDOM.close();
+    }
+  });
+});
+
 describe('S-2: what happens while the user has the tab never reaches the agent', () => {
   const isWalk = (method: string, params: Record<string, unknown>): boolean =>
     method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.walk(');
@@ -5878,8 +6054,11 @@ describe('M-1: a pick or a type keeps to the aria-modal dialog the list keeps to
   const DIALOG =
     '<div role="dialog" aria-modal="true" aria-label="Confirm address"><button>OK</button><select id="in" aria-label="Country"><option>NZ</option><option>AU</option></select></div>';
 
-  /** A checkout whose shipping list and name field the model was shown, then an aria-modal dialog with no `inert` opened. */
-  async function checkout() {
+  /**
+   * A checkout whose shipping list and name field the model was shown, then an aria-modal dialog with no `inert` opened:
+   * in the page's own DOM, or (`shadow`) as a web component draws it, in its open shadow root around the slotted parts.
+   */
+  async function checkout(shadow = false) {
     const page = livePage(
       '<select id="s" aria-label="Shipping"><option>Standard</option><option>Express</option></select><input id="f" aria-label="Name">',
     );
@@ -5895,7 +6074,21 @@ describe('M-1: a pick or a type keeps to the aria-modal dialog the list keeps to
       page.q('#s').addEventListener(type, () => events.push(`s:${type}`));
       page.q('#f').addEventListener(type, () => events.push(`f:${type}`));
     }
-    page.q('body').insertAdjacentHTML('beforeend', DIALOG);
+    if (shadow) {
+      page
+        .q('body')
+        .insertAdjacentHTML(
+          'beforeend',
+          '<x-dialog id="host"><select id="in" aria-label="Country"><option>NZ</option><option>AU</option></select></x-dialog>',
+        );
+      const root = page.q('#host').attachShadow({ mode: 'open' });
+      root.innerHTML =
+        '<div part="panel" role="dialog" aria-modal="true" aria-label="Confirm address"><button>OK</button><input id="code" aria-label="Code"><slot></slot></div>';
+      // As Chromium has it; happy-dom has no `assignedSlot`.
+      Object.defineProperty(page.q('#in'), 'assignedSlot', { value: root.querySelector('slot') });
+    } else {
+      page.q('body').insertAdjacentHTML('beforeend', DIALOG);
+    }
     return { ...page, next: control.next, select: item('Shipping'), field: item('Name'), events };
   }
 
@@ -5934,6 +6127,51 @@ describe('M-1: a pick or a type keeps to the aria-modal dialog the list keeps to
     const reply = await page.driver.run(typeOp(country, 'AU'), fakeControl({ next: control.next }));
     expect(reply).toMatchObject({ ok: true, page: { picked: 'AU' } });
     expect((page.q('#in') as HTMLSelectElement).value).toBe('AU');
+  });
+
+  it('S-1: a pick or a type behind an aria-modal dialog a web component opened in its open shadow root after the list sends no event, and answers page-changed with only the dialog listed', async () => {
+    for (const [name, text] of [
+      ['Shipping', 'Express'],
+      ['Name', 'Ada'],
+    ] as const) {
+      const page = await checkout(true);
+      const reply = await page.driver.run(
+        typeOp(name === 'Name' ? page.field : page.select, text),
+        fakeControl({ next: page.next }),
+      );
+      expect(reply).toMatchObject({
+        ok: false,
+        code: 'page-changed',
+        reason: null,
+        walk: { modal: 'Confirm address' },
+      });
+      const listed = reply.walk?.items.flatMap((i) => (i.t === 'c' ? [i.name] : [])).sort();
+      expect(listed).toEqual(['Code', 'Country', 'OK']);
+      expect(readAgentTabReply(reply)).toEqual(reply);
+      expect([
+        (page.q('#s') as HTMLSelectElement).value,
+        (page.q('#f') as HTMLInputElement).value,
+        page.events,
+      ]).toEqual(['Standard', '', []]);
+    }
+  });
+
+  it('S-1: a select slotted into, and a field inside, an aria-modal dialog in an open shadow root still pick and type', async () => {
+    const page = await checkout(true);
+    const control = fakeControl({ next: page.next });
+    const listed = await page.driver.run(snapshot, control);
+    const item = (name: string) => {
+      const found = listed.walk?.items.find((i) => i.t === 'c' && i.name === name);
+      if (found === undefined || found.t !== 'c') throw new Error(`${name} is not listed`);
+      return found;
+    };
+    const picked = await page.driver.run(typeOp(item('Country'), 'AU'), fakeControl({ next: control.next }));
+    expect(picked).toMatchObject({ ok: true, page: { picked: 'AU' } });
+    expect((page.q('#in') as HTMLSelectElement).value).toBe('AU');
+    const typed = await page.driver.run(typeOp(item('Code'), '42'), fakeControl({ next: control.next }));
+    expect(typed).toMatchObject({ ok: true });
+    const code = page.q('#host').shadowRoot!.querySelector('#code') as HTMLInputElement;
+    expect(code.value).toBe('42');
   });
 });
 
