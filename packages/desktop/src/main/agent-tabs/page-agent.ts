@@ -275,14 +275,19 @@ export function pageAgent(
       if ((!x && !y) || display === 'inline' || display === 'contents' || display === 'none')
         return { clip: null, position: style.position, top: layer };
       const r = el.getBoundingClientRect();
-      const left = r.left + el.clientLeft;
-      const top = r.top + el.clientTop;
+      // The rect is in the view's space, past every `transform: scale()` around; the client sizes are layout px.
+      const width = (el as HTMLElement).offsetWidth;
+      const height = (el as HTMLElement).offsetHeight;
+      const sx = typeof width === 'number' && width > 0 ? r.width / width : 1;
+      const sy = typeof height === 'number' && height > 0 ? r.height / height : 1;
+      const left = r.left + el.clientLeft * sx;
+      const top = r.top + el.clientTop * sy;
       return {
         clip: {
           left: x ? left : -Infinity,
           top: y ? top : -Infinity,
-          right: x ? left + el.clientWidth : Infinity,
-          bottom: y ? top + el.clientHeight : Infinity,
+          right: x ? left + el.clientWidth * sx : Infinity,
+          bottom: y ? top + el.clientHeight * sy : Infinity,
         },
         position: style.position,
         top: layer,
@@ -1567,9 +1572,9 @@ export function pageAgent(
   function unusable(el: Element): 'gone' | 'not-editable' | 'disabled' | 'hidden' | null {
     if (!el.isConnected) return 'gone';
     const role = roleOf(el);
-    if (role === null || !EDITABLE_ROLES.has(role)) return 'not-editable';
-    if (isDisabled(el) || (el as HTMLInputElement).readOnly === true) return 'disabled';
     const tag = el.localName;
+    if (role === null || !(EDITABLE_ROLES.has(role) || (role === 'listbox' && tag === 'select'))) return 'not-editable';
+    if (isDisabled(el) || (el as HTMLInputElement).readOnly === true) return 'disabled';
     if (tag !== 'select' && tag !== 'input' && tag !== 'textarea' && (el as HTMLElement).isContentEditable !== true)
       return 'not-editable';
     return inert(el) || !visible(el) || m.box(el) === null ? 'hidden' : null;
