@@ -2171,8 +2171,11 @@ export function pageAgent(
   ]);
   /** A main part or article with less text than this missed the page's text: the body is read instead. */
   const PART_MIN_CHARS = 200;
-  /** The starts of a computed `display` Chromium lays out as a block-level box (a flex or grid item is blockified). */
-  const BLOCK_DISPLAYS = ['block', 'flex', 'grid', 'flow-root', 'list-item', 'table'];
+  /**
+   * The starts of a computed `display` Chromium lays out as a block-level box (a flex or grid item is blockified);
+   * `-webkit-box` is a line clamp's, and `-webkit-inline-box` does not start with it.
+   */
+  const BLOCK_DISPLAYS = ['block', 'flex', 'grid', 'flow-root', 'list-item', 'table', '-webkit-box'];
 
   /** innerText puts a line break around a block-level box, where the words on either side do not join. */
   function blockLevel(display: string): boolean {

@@ -738,6 +738,22 @@ describe('page agent read', () => {
     ]);
   });
 
+  it('W-2: reads two line-clamped spans (display -webkit-box) as two lines; -webkit-inline-box joins them, as innerText does', () => {
+    const tail = (display: string): string =>
+      stepsText(
+        page(
+          `<p>${NOTES}</p><a href="/q3"><span data-display="${display}">Quarterly report</span><span data-display="${display}">Revenue grew</span></a>`,
+        ).agent.read().steps,
+      )
+        .split('\n\n')
+        .slice(1)
+        .join('|');
+    // A link label never holds a break: the rest of its text goes plain, as for any block box in it.
+    expect(tail('-webkit-box')).toBe('[Quarterly report](https://example.com/q3)|Revenue grew');
+    expect(tail('-webkit-box')).toBe(tail('block'));
+    expect(tail('-webkit-inline-box')).toBe('[Quarterly reportRevenue grew](https://example.com/q3)');
+  });
+
   it('S-3: keeps a URL split by inline markup whole; an empty block-level box still breaks it, as innerText does', () => {
     const tail = (html: string): string | undefined =>
       stepsText(page(`<p>${NOTES}</p>${html}`).agent.read().steps)
