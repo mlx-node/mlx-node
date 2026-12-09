@@ -13,9 +13,10 @@
  * detectors:
  *
  *   A. `mlx_trace_native_error` (crates/mlx-sys/src/common/mlx_common.h) — appends one
- *      line to `MLX_INFERENCE_TRACE_FILE`, and ONLY when both that and
- *      `MLX_INFERENCE_TRACE` are set. Covers the eval paths: `array_eval`,
- *      `async_eval`, `eval`, `ensure_readable`'s scalar reads,
+ *      line to `MLX_INFERENCE_TRACE_FILE` whenever that path is set (no
+ *      `MLX_INFERENCE_TRACE=1` flag required, so verbose Rust `[MLX_TRACE]`
+ *      logging stays off unless explicitly requested). Covers the eval paths:
+ *      `array_eval`, `async_eval`, `eval`, `ensure_readable`'s scalar reads,
  *      `fast_scaled_dot_product_attention`, `paged_attention_*`.
  *
  *   B. `std::cerr << "[MLX] Exception in ..."` (common/mlx_misc_ops.cpp,
@@ -129,12 +130,13 @@ const DEFAULT_MAX_BYTES_PER_SCAN = 1 << 20;
 /**
  * Follow an append-only trace file from wherever it is now.
  *
- * Polls rather than using `fs.watch`. The file is appended by two independent
- * writers in another process — Rust's `OpenOptions(append)` and C++'s
- * `std::ofstream(ios::app)`, each reopening per write — and macOS's watcher
- * coalesces events, so "did anything arrive" is answered more reliably by the
- * size than by a notification. A fixed cadence also bounds how much work this
- * can do on the main process's event loop, which must never block.
+ * Polls rather than using `fs.watch`. The file may be appended by two
+ * independent writers in another process — C++'s `std::ofstream(ios::app)` for
+ * `native_error` lines and (when `MLX_INFERENCE_TRACE=1`) Rust's persistent
+ * buffered `OpenOptions(append)` sink — and macOS's watcher coalesces events,
+ * so "did anything arrive" is answered more reliably by the size than by a
+ * notification. A fixed cadence also bounds how much work this can do on the
+ * main process's event loop, which must never block.
  */
 export function watchTraceFile(path: string, opts: TraceWatcherOptions): TraceWatcher {
   const maxBytes = opts.maxBytesPerScan ?? DEFAULT_MAX_BYTES_PER_SCAN;

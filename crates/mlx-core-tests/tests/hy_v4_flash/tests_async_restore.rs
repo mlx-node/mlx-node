@@ -1063,11 +1063,22 @@ fn unusable_track_abandons_ticket_immediately_and_releases_holds() {
                     std::fs::write(&p, &data).unwrap();
                     corrupted_kv += 1;
                 }
+            } else if name.ends_with(".coldseg") {
+                let mut data = std::fs::read(&p).unwrap();
+                let mut flipped = false;
+                for off in (16_384..data.len()).step_by(16_384) {
+                    data[off] ^= 0xFF;
+                    flipped = true;
+                }
+                if flipped {
+                    std::fs::write(&p, &data).unwrap();
+                    corrupted_kv += 1;
+                }
             }
         }
         assert!(
             corrupted_kv >= 1,
-            "expected at least 1 on-disk KV .safetensors file"
+            "expected at least 1 on-disk KV .safetensors or .coldseg file"
         );
 
         // Hold Track B so it would otherwise stall forever.
@@ -1378,6 +1389,21 @@ fn preemption_async_restore_deeper_than_original_prompt_lands_and_preserves_on_k
         return;
     }
     super::exact_f32();
+
+    // Case B locks `root_dir` via `chmod 0o000` to provoke `EACCES` on KV
+    // file `open()` while Track B is held. In Segmented mode `.coldseg`
+    // segments stay open via `Arc<File>` and bypass directory permissions, so
+    // run this transient KV-open I/O test in `PerObject` mode.
+    struct StorageModeGuard(Option<mlx_paged_attn::ColdStorageMode>);
+    impl Drop for StorageModeGuard {
+        fn drop(&mut self) {
+            mlx_core::disk_tier::TEST_STORAGE_MODE.with(|m| m.set(self.0));
+        }
+    }
+    let _storage_mode = StorageModeGuard(
+        mlx_core::disk_tier::TEST_STORAGE_MODE
+            .with(|m| m.replace(Some(mlx_paged_attn::ColdStorageMode::PerObject))),
+    );
 
     let cache_root = Temp::new("hy4-preempt-deep-ssd-restore");
     let prompt_ids: Vec<u32> = (0..36u32).map(|i| 1 + ((i * 5 + 1) % 85)).collect();

@@ -421,6 +421,7 @@ unsafe extern "C-unwind" {
     /// `mlx_take_native_error`.
     pub fn mlx_synchronize() -> bool;
     pub fn mlx_clear_cache();
+    pub fn mlx_trim_cache(target_bytes: u64, out_freed_bytes: *mut u64) -> i32;
     pub fn mlx_clear_streams();
     pub fn mlx_compile_clear_cache() -> bool;
     pub fn mlx_stop_gradient(a: *mut mlx_array) -> *mut mlx_array;
@@ -5018,12 +5019,13 @@ unsafe extern "C" {
         outputs: *mut *mut mlx_array,
     ) -> bool;
 
-    /// Zero-concat multi-lane (`1..=4` lanes) AOT Metal deferred-fold GDN verify
+    /// Zero-concat multi-lane (`1..=8` lanes) AOT Metal deferred-fold GDN verify
     /// kernel taking separate per-lane `state_ins[0..num_lanes]`, indirect
     /// `conv_in_lane_idx[0..num_lanes]`, inline `row_offsets`/`prev_row_offsets`/
     /// `prev_masks`, and writing `6 + num_lanes` outputs (`out`, `conv_out`,
     /// `k_tape`, `v_tape`, `g_tape`, `beta_tape`, `state_out_0..state_out_{N-1}`)
     /// with zero-alloc aliasing for inactive (`prev_masks[l] == 0`) lanes.
+    /// Lanes `> 4` dispatch in concurrent `<= 4`-lane chunks inside one encoder.
     pub fn mlx_qwen4_gdn_verify_batch_deferred_lanes(
         qkv: *mut mlx_array,
         z: *mut mlx_array,
@@ -5261,6 +5263,32 @@ unsafe extern "C" {
         base: i32,
         page_size: i32,
         rope_dims: i32,
+        eps: f32,
+        weight_offset: f32,
+        out_q_staged: *mut *mut mlx_array,
+        out_k_pool: *mut *mut mlx_array,
+        out_v_pool: *mut *mut mlx_array,
+        out_k_scales: *mut *mut mlx_array,
+        out_v_scales: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_qwen4_sparse_qsa_qkv_prep_store_v2(
+        qg_h: *mut mlx_array,
+        k_in_h: *mut mlx_array,
+        v_in_h: *mut mlx_array,
+        q_norm_w_h: *mut mlx_array,
+        k_norm_w_h: *mut mlx_array,
+        cos_tbl_h: *mut mlx_array,
+        sin_tbl_h: *mut mlx_array,
+        block_table_h: *mut mlx_array,
+        k_pool_h: *mut mlx_array,
+        v_pool_h: *mut mlx_array,
+        k_scales_h: *mut mlx_array,
+        v_scales_h: *mut mlx_array,
+        base: i32,
+        page_size: i32,
+        rope_dims: i32,
+        rope_theta: f32,
         eps: f32,
         weight_offset: f32,
         out_q_staged: *mut *mut mlx_array,

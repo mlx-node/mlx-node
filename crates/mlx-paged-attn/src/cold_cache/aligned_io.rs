@@ -465,6 +465,7 @@ pub(super) fn pwritev_all(file: &File, offset: u64, bufs: &[&[u8]]) -> io::Resul
 /// Vectored positional read (`preadv`) filling every buffer in `bufs` starting
 /// at `offset`, handling `EINTR`, `IOV_MAX`, partial reads, and EOF.
 #[cfg(unix)]
+#[allow(dead_code)]
 pub(super) fn preadv_all(file: &File, offset: u64, bufs: &mut [&mut [u8]]) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
     let fd = file.as_raw_fd();
@@ -534,6 +535,7 @@ pub(super) fn preadv_all(file: &File, offset: u64, bufs: &mut [&mut [u8]]) -> io
 }
 
 #[cfg(not(unix))]
+#[allow(dead_code)]
 pub(super) fn preadv_all(file: &File, offset: u64, bufs: &mut [&mut [u8]]) -> io::Result<()> {
     let mut cur_off = offset;
     for buf in bufs.iter_mut() {

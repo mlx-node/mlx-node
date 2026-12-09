@@ -357,10 +357,13 @@ mod run_decode_loop_tests {
         // and NEVER `synchronize` — the redundant-stall this fix
         // removes. Thread-local counters (`array::memory`) so this is
         // race-free against other tests running concurrently.
-        use mlx_core::array::memory::{TEST_CLEAR_CACHE_CALLS, TEST_SYNCHRONIZE_CALLS};
+        use mlx_core::array::memory::{
+            TEST_CLEAR_CACHE_CALLS, TEST_SOFT_TRIM_CALLS, TEST_SYNCHRONIZE_CALLS,
+        };
 
         TEST_SYNCHRONIZE_CALLS.with(|c| c.set(0));
         TEST_CLEAR_CACHE_CALLS.with(|c| c.set(0));
+        TEST_SOFT_TRIM_CALLS.with(|c| c.set(0));
 
         let params = greedy_params(|cfg| {
             cfg.max_consecutive_tokens = Some(0);
@@ -380,11 +383,24 @@ mod run_decode_loop_tests {
              mlx_synchronize — see mlx_core::stream::StreamContext (the \
              generation stream is not the default stream at this point)"
         );
-        assert!(
-            TEST_CLEAR_CACHE_CALLS.with(|c| c.get()) >= 1,
-            "FLAT maintain_cache default should still drain the allocator \
-             cache on the 256-step cadence"
-        );
+        if mlx_core::accelerator::cuda_ops_available() {
+            assert!(
+                TEST_CLEAR_CACHE_CALLS.with(|c| c.get()) >= 1,
+                "FLAT maintain_cache default should drain the allocator \
+                 cache on the 256-step cadence on CUDA"
+            );
+        } else {
+            assert_eq!(
+                TEST_CLEAR_CACHE_CALLS.with(|c| c.get()),
+                0,
+                "FLAT maintain_cache default must not call nuclear clear_cache on Metal"
+            );
+            assert!(
+                TEST_SOFT_TRIM_CALLS.with(|c| c.get()) >= 1,
+                "FLAT maintain_cache default should run soft_trim_metal_cache \
+                 on the 256-step cadence on Metal"
+            );
+        }
     }
 
     // ---- streaming ----

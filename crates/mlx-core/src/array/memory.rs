@@ -36,6 +36,11 @@ thread_local! {
     pub static TEST_SYNCHRONIZE_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Incremented once per [`clear_cache`] call.
     pub static TEST_CLEAR_CACHE_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Incremented once per [`trim_cache`] call.
+    pub static TEST_TRIM_CACHE_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Incremented once per [`soft_trim_metal_cache`] invocation (including
+    /// fast-path skips when cached memory is at or below the high-water mark).
+    pub static TEST_SOFT_TRIM_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Clear the MLX memory cache to prevent memory pressure buildup
@@ -47,6 +52,103 @@ pub fn clear_cache() {
     unsafe {
         sys::mlx_clear_cache();
     }
+}
+
+/// Trim MLX's caching allocator down to at most `target_bytes` by evicting
+/// least-recently-used cached buffers without synchronizing GPU streams or
+/// wiping external scratch arenas.
+///
+/// Returns the number of bytes freed from the cache (0 if nothing needed
+/// eviction or the underlying FFI shim caught an exception).
+pub fn trim_cache(target_bytes: u64) -> u64 {
+    #[cfg(any(test, feature = "test-hooks"))]
+    TEST_TRIM_CACHE_CALLS.with(|c| c.set(c.get() + 1));
+    let mut freed: u64 = 0;
+    let rc = unsafe { sys::mlx_trim_cache(target_bytes, &mut freed) };
+    if rc != 0 { 0 } else { freed }
+}
+
+/// Hysteresis-gated LRU trim: returns `0` immediately when cached bytes are
+/// at or below `high_water_bytes`; otherwise trims LRU buffers down to at most
+/// `target_bytes` (clamped to `high_water_bytes`).
+///
+/// The fast-path check is race-safe: if another thread drains the cache below
+/// `target_bytes` before `trim_cache` acquires the allocator mutex,
+/// `mlx::core::trim_cache` re-checks `current <= target_bytes` under the lock
+/// and returns `0` without evicting anything.
+#[inline]
+pub fn trim_cache_if_above(high_water_bytes: u64, target_bytes: u64) -> u64 {
+    if cache_memory_bytes() <= high_water_bytes {
+        return 0;
+    }
+    trim_cache(target_bytes.min(high_water_bytes))
+}
+
+/// Workload phase for [`metal_soft_trim_bounds`] and [`soft_trim_metal_cache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoftTrimPhase {
+    /// Active token decode loop (smaller warm working-set ceiling).
+    Decode,
+    /// Prefill / chunked prompt / vision encoding (larger burst working-set ceiling).
+    Prefill,
+}
+
+/// Pure hysteresis-bound computation for [`metal_soft_trim_bounds`]: derives
+/// `(high_water_bytes, target_bytes)` with 2× hysteresis from an effective
+/// cache ceiling `cap_bytes`.
+///
+/// - `cap_bytes == 0` → `(0, 0)` (immediate drain when cache is disabled).
+/// - `Decode` → `high_water = min(cap / 2, 1 GiB)`, `target = min(cap / 4, 512 MiB)`.
+/// - `Prefill` → `max_hi = if cap >= 8 GiB { 4 GiB } else { 2 GiB }`;
+///   `high_water = min(cap / 2, max_hi)`, `target = high_water / 2`.
+pub fn metal_soft_trim_bounds_for_cap(phase: SoftTrimPhase, cap_bytes: u64) -> (u64, u64) {
+    const MIB_512: u64 = 512 << 20;
+    const GIB_1: u64 = 1u64 << 30;
+    const GIB_2: u64 = 2u64 << 30;
+    const GIB_4: u64 = 4u64 << 30;
+    const GIB_8: u64 = 8u64 << 30;
+
+    if cap_bytes == 0 {
+        return (0, 0);
+    }
+    match phase {
+        SoftTrimPhase::Decode => {
+            let high_water = (cap_bytes / 2).min(GIB_1);
+            let target = (cap_bytes / 4).min(MIB_512).min(high_water);
+            (high_water, target)
+        }
+        SoftTrimPhase::Prefill => {
+            let max_hi = if cap_bytes >= GIB_8 { GIB_4 } else { GIB_2 };
+            let high_water = (cap_bytes / 2).min(max_hi);
+            let target = high_water / 2;
+            (high_water, target)
+        }
+    }
+}
+
+/// Derive `(high_water_bytes, target_bytes)` for Metal soft-trimming from
+/// [`crate::cache_limit::CacheLimitCoordinator::active_cap_bytes`], falling
+/// back to [`crate::accelerator::caps`] `total_device_bytes` when no
+/// coordinator cap is active.
+pub fn metal_soft_trim_bounds(phase: SoftTrimPhase) -> (u64, u64) {
+    let cap = crate::cache_limit::coordinator()
+        .active_cap_bytes()
+        .map(|c| c as u64)
+        .unwrap_or_else(|| crate::accelerator::caps().total_device_bytes);
+    metal_soft_trim_bounds_for_cap(phase, cap)
+}
+
+/// Soft-trim the Metal allocator cache using 2× hysteresis bounds for `phase`.
+///
+/// Only trims when current cache memory exceeds `high_water`, evicting only
+/// LRU buffers down to `target` without synchronizing GPU streams or clearing
+/// external scratch arenas.
+#[inline]
+pub fn soft_trim_metal_cache(phase: SoftTrimPhase) -> u64 {
+    #[cfg(any(test, feature = "test-hooks"))]
+    TEST_SOFT_TRIM_CALLS.with(|c| c.set(c.get() + 1));
+    let (high_water, target) = metal_soft_trim_bounds(phase);
+    trim_cache_if_above(high_water, target)
 }
 
 thread_local! {
@@ -265,12 +367,16 @@ pub fn paged_decode_cache_clear_interval() -> i32 {
 #[inline]
 pub fn maybe_clear_cache_for_paged_step(step: i32) {
     if (step + 1) % paged_decode_cache_clear_interval() == 0 {
-        if crate::accelerator::cuda_ops_available()
-            && get_cache_memory() <= crate::accelerator::cuda_cache_clear_threshold_bytes()
-        {
-            return;
+        if crate::accelerator::cuda_ops_available() {
+            if get_cache_memory() <= crate::accelerator::cuda_cache_clear_threshold_bytes() {
+                return;
+            }
+            clear_cache();
+        } else if crate::accelerator::metal_ops_available() {
+            soft_trim_metal_cache(SoftTrimPhase::Decode);
+        } else {
+            clear_cache();
         }
-        clear_cache();
     }
 }
 
@@ -392,7 +498,11 @@ pub fn maybe_eval_clear_for_paged_prefill_layer(
     }
     if (layer_idx + 1).is_multiple_of(interval as usize) {
         super::MxArray::eval_arrays_with_context(&[hidden_states], "paged_prefill_layer_barrier")?;
-        clear_cache();
+        if crate::accelerator::metal_ops_available() {
+            soft_trim_metal_cache(SoftTrimPhase::Prefill);
+        } else {
+            clear_cache();
+        }
     }
     Ok(())
 }
@@ -504,7 +614,11 @@ pub fn maybe_clear_cache_for_privacy_filter_call() {
     static CALLS: AtomicI64 = AtomicI64::new(0);
     let n = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
     if should_clear_for_privacy_filter_call(n, privacy_filter_cache_clear_interval()) {
-        clear_cache();
+        if crate::accelerator::metal_ops_available() {
+            trim_cache_if_above(256 << 20, 64 << 20);
+        } else {
+            clear_cache();
+        }
     }
 }
 

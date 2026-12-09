@@ -170,21 +170,31 @@ import {
 } from './chat/blockers';
 import { BrowserAskCard } from './chat/browser-ask';
 import { ComposerMenu, modelBases, PlanChip, planChip, startModel } from './chat/composer-tools';
-import { conversationPath, deleteContent, RenameDialog, type RenameTarget } from './chat/conversation-actions';
+import {
+  conversationPath,
+  deleteContent,
+  type DeleteTarget,
+  RenameDialog,
+  type RenameTarget,
+} from './chat/conversation-actions';
 import {
   attachDrafts,
+  bindNewDraftFolderInScope,
   chooseFolder,
+  chooseFolderInScope,
   chosenFolder,
+  chosenFolderInScope,
+  conversationPlace,
   drawingCount,
   firstModeDraft,
   type FolderPick,
   folderTooLong,
   forgetPlace,
+  forgetPlaceInScope,
   getDraftHostScope,
   isChatMode,
   lastPlaceOf,
   NEW_PLACE,
-  newPlace,
   nextModeDraft,
   pickedVariants,
   placeBlock,
@@ -196,11 +206,18 @@ import {
   readDraftInScope,
   readFailed,
   readFailedInScope,
+  readNewDraftFolder,
+  readNewDraftFolderInScope,
   readPending,
+  readPendingInScope,
   pickPath,
   readPlan,
   recentFolders,
   rememberPlace,
+  sameFolderPick,
+  setOpenWorkPlaceInScope,
+  type SettledPlace,
+  settleNewPlace,
   storedMode,
   storedModel,
   storedThinking,
@@ -297,7 +314,12 @@ interface Resend {
 
 /** A failed message comes back only to an empty composer: no text, no files, and no file still being read. */
 function restorable(place: string, reading: ReadonlyMap<string, number>): boolean {
-  return readDraft(place) === '' && readAttachments(place).length === 0 && !reading.has(place);
+  return (
+    readDraft(place) === '' &&
+    readAttachments(place).length === 0 &&
+    readPending(place).length === 0 &&
+    !reading.has(place)
+  );
 }
 
 /**
@@ -441,13 +463,6 @@ export default function Chat(): ReactElement {
   const folderChoice = useSyncExternalStore(subscribeDrafts, chosenFolder);
   // The place of the newest Work conversation is preselected; the user's own choice in this window wins.
   const workFailed = workList.error !== undefined;
-  const newPick = useMemo(
-    () => newPlace(folderChoice, { rows: workList.data?.conversations, failed: workFailed }),
-    [folderChoice, workList.data, workFailed],
-  );
-  /** The New Work folder; null: no folder, or no place yet. */
-  const newFolder = pickPath(newPick);
-  const unplaced = newPick.kind === 'loading' || newPick.kind === 'unset' ? newPick.kind : undefined;
   const home = useHomeDir();
   const scratchRoot = scratchShown(host?.scratchRoot, home);
 
@@ -468,7 +483,13 @@ export default function Chat(): ReactElement {
   const openId = conv?.conversation.id ?? null;
   const openMode = conv?.conversation.mode ?? null;
   const openFolder = isNew || mode !== 'work' ? null : (conv?.conversation.cwd ?? rowOf(conversationId)?.cwd ?? null);
+  const openNoFolder =
+    !isNew && mode === 'work' && (conv?.conversation.noFolder ?? rowOf(conversationId)?.noFolder) === true;
   const cwdProblem = isNew || mode !== 'work' ? undefined : conv?.conversation.cwdProblem;
+  const openPlace = useMemo(
+    () => conversationPlace({ mode, folder: openFolder, noFolder: openNoFolder, cwdProblem }),
+    [mode, openFolder, openNoFolder, cwdProblem],
+  );
   useEffect(() => {
     if (openId === null || openMode === null) return;
     rememberPlace(openMode, openId);
@@ -532,6 +553,31 @@ export default function Chat(): ReactElement {
       setReading(new Map());
     }
   }, [hostScope]);
+  // Stabilize the New Work place once fresh Work data arrives so background Work list reloads (e.g. deleting the last
+  // conversation of that folder) never silently switch the active draft to another folder.
+  const draftFolderChoice = useSyncExternalStore(subscribeDrafts, readNewDraftFolder);
+  const [settledPlace, setSettledPlace] = useState<SettledPlace | null>(null);
+  const onNewWork = conversationId === null && mode === 'work' && shownHostScope === hostScope && shownPlace === place;
+  const { place: newPick, settled: nextSettled } = settleNewPlace(settledPlace, {
+    choice: folderChoice,
+    draftChoice: draftFolderChoice,
+    list: { rows: workList.data?.conversations, failed: workFailed, refreshing: workList.refreshing },
+    hostScope,
+    visit: threadKey,
+    active: onNewWork,
+  });
+  if (nextSettled !== settledPlace) setSettledPlace(nextSettled);
+  const hasNewDraft = onNewWork && (draft !== '' || held.length > 0 || drawing.length > 0 || failed !== null);
+  const settledHere = settledPlace !== null && settledPlace.hostScope === hostScope && settledPlace.visit === threadKey;
+  const listSettled = settledHere || (!workList.refreshing && !workFailed);
+  useLayoutEffect(() => {
+    if (!present || !hasNewDraft || folderChoice !== null || !listSettled) return;
+    if (newPick.kind !== 'folder' && newPick.kind !== 'none') return;
+    bindNewDraftFolderInScope(hostScope, newPick);
+  }, [present, hasNewDraft, folderChoice, listSettled, hostScope, newPick]);
+  /** The New Work folder; null: no folder, or no place yet. */
+  const newFolder = pickPath(newPick);
+  const unplaced = newPick.kind === 'loading' || newPick.kind === 'unset' ? newPick.kind : undefined;
   // The New Work screen's draft: a mode picked there is kept by the Control Panel for this id and folder only.
   const [modeDraft, setModeDraft] = useState(() =>
     firstModeDraft({ place: newPick, visit: threadKey, mode }, crypto.randomUUID()),
@@ -1027,6 +1073,15 @@ export default function Chat(): ReactElement {
     },
     [navigate],
   );
+  const openPlaceToken = useRef(Symbol('open-work-place')).current;
+  useLayoutEffect(() => {
+    if (!present) return;
+    const scope = hostScope;
+    setOpenWorkPlaceInScope(scope, openPlaceToken, openPlace);
+    return () => {
+      setOpenWorkPlaceInScope(scope, openPlaceToken, null);
+    };
+  }, [present, hostScope, openPlaceToken, openPlace]);
   useLayoutEffect(() => {
     if (!present) return;
     const handle: ActiveChatHandle = {
@@ -1284,6 +1339,8 @@ export default function Chat(): ReactElement {
         writeFailedInScope(startedScope, origin, null, forgetEpoch);
       }
     };
+    const sentPick =
+      fromNew && mode === 'work' && (newPick.kind === 'folder' || newPick.kind === 'none') ? newPick : null;
     const base = fromNew ? 0 : (conv?.entries.length ?? 0);
     const inputs = messageInputs(files, attachPlan({ ...attachFacts, text, files }));
     const next: Sending = {
@@ -1361,6 +1418,15 @@ export default function Chat(): ReactElement {
           if (draftSent.current === body.draft) draftSent.current = null;
           throw err;
         }
+        const activeDraftFolder = readNewDraftFolderInScope(startedScope);
+        const hasNewerDraft =
+          readDraftInScope(startedScope, NEW_PLACE) !== '' ||
+          readAttachmentsInScope(startedScope, NEW_PLACE).length > 0 ||
+          readPendingInScope(startedScope, NEW_PLACE).length > 0 ||
+          (activeDraftFolder !== null && sentPick !== null && !sameFolderPick(activeDraftFolder, sentPick));
+        if (sentPick !== null && chosenFolderInScope(startedScope) === null && !hasNewerDraft) {
+          chooseFolderInScope(startedScope, sentPick);
+        }
         if (getDraftHostScope() !== startedScope) {
           sent();
           drop();
@@ -1426,7 +1492,9 @@ export default function Chat(): ReactElement {
       if (getDraftHostScope() !== startedScope) {
         if (placeForgetEpochInScope(startedScope, origin) !== forgetEpoch) return;
         const restored =
-          readDraftInScope(startedScope, origin) === '' && readAttachmentsInScope(startedScope, origin).length === 0;
+          readDraftInScope(startedScope, origin) === '' &&
+          readAttachmentsInScope(startedScope, origin).length === 0 &&
+          readPendingInScope(startedScope, origin).length === 0;
         if (restored) {
           writeDraftInScope(startedScope, origin, text);
           writeAttachmentsInScope(startedScope, origin, files, forgetEpoch);
@@ -1436,6 +1504,7 @@ export default function Chat(): ReactElement {
             ? { tone: 'danger', text: outcome.toast, action: { label: CHAT.tryAgain, kind: 'retry' } }
             : outcome.strip;
         writeFailedInScope(startedScope, origin, { text, files, strip: failure, restored }, forgetEpoch);
+        if (restored && sentPick !== null) bindNewDraftFolderInScope(startedScope, sentPick);
         return;
       }
       // Text typed or files attached while the send was pending stay; the place keeps the failed message for Retry.
@@ -1445,6 +1514,7 @@ export default function Chat(): ReactElement {
         writeAttachmentsInScope(startedScope, origin, files, forgetEpoch);
       }
       if ('toast' in outcome && restored) {
+        if (sentPick !== null) bindNewDraftFolderInScope(startedScope, sentPick);
         toast.error(outcome.toast);
         return;
       }
@@ -1453,6 +1523,7 @@ export default function Chat(): ReactElement {
           ? { tone: 'danger', text: outcome.toast, action: { label: CHAT.tryAgain, kind: 'retry' } }
           : outcome.strip;
       writeFailedInScope(startedScope, origin, { text, files, strip: failure, restored }, forgetEpoch);
+      if (restored && sentPick !== null) bindNewDraftFolderInScope(startedScope, sentPick);
       if (!stillShown()) toast.error(failure.text);
     }
   };
@@ -1540,7 +1611,9 @@ export default function Chat(): ReactElement {
       if (getDraftHostScope() !== startedScope) {
         if (placeForgetEpochInScope(startedScope, origin) !== forgetEpoch) return;
         const restored =
-          readDraftInScope(startedScope, origin) === '' && readAttachmentsInScope(startedScope, origin).length === 0;
+          readDraftInScope(startedScope, origin) === '' &&
+          readAttachmentsInScope(startedScope, origin).length === 0 &&
+          readPendingInScope(startedScope, origin).length === 0;
         if (restored) {
           writeDraftInScope(startedScope, origin, text);
           writeAttachmentsInScope(startedScope, origin, files, forgetEpoch);
@@ -2052,6 +2125,15 @@ export default function Chat(): ReactElement {
 
   const onDraftChange = (text: string): void => {
     setDraft(text);
+    if (
+      onNewWork &&
+      text !== '' &&
+      folderChoice === null &&
+      listSettled &&
+      (newPick.kind === 'folder' || newPick.kind === 'none')
+    ) {
+      bindNewDraftFolderInScope(hostScope, newPick);
+    }
     if (stripError !== null) setStripError(null);
     if (failed?.restored === true) writeFailed(place, null);
     if (attachNote !== null) setAttachNote(null);
@@ -2163,19 +2245,84 @@ export default function Chat(): ReactElement {
     return composerRef.current;
   }, []);
 
-  const onDeleted = useCallback(
-    (id: string) => {
-      forgetConversation(id);
-      forgetPlace(id);
-      reloadLists();
-      if (id === conversationId) void navigate(newUrl(mode), { replace: true });
+  const liveViewRef = useRef({ hostScope, conversationId, threadKey });
+  const deleteOrigins = useRef(new Map<string, { scope: string; wasCurrent: boolean; keep: FolderPick | null }>());
+  useLayoutEffect(() => {
+    liveViewRef.current = { hostScope, conversationId, threadKey };
+    for (const [id, origin] of deleteOrigins.current) {
+      if (origin.scope === hostScope && origin.wasCurrent && id !== conversationId) {
+        origin.wasCurrent = false;
+      }
+    }
+  }, [hostScope, conversationId, threadKey]);
+  const convCwdProblem = conv?.conversation.id === conversationId ? conv.conversation.cwdProblem : undefined;
+
+  const onBeforeDelete = useCallback(
+    (deleted: DeleteTarget) => {
+      const scope = getDraftHostScope();
+      const startedThreadKey = threadKey;
+      const wasCurrent = deleted.id === conversationId;
+      const keep = conversationPlace({ ...deleted, cwdProblem: wasCurrent ? convCwdProblem : undefined });
+      deleteOrigins.current.set(deleted.id, { scope, wasCurrent, keep });
+      const pinned: FolderPick | null =
+        keep !== null &&
+        conversationId === null &&
+        mode === 'work' &&
+        folderChoice === null &&
+        listSettled &&
+        (newPick.kind === 'folder' || newPick.kind === 'none') &&
+        sameFolderPick(keep, newPick)
+          ? newPick
+          : null;
+      return (ok: boolean): void => {
+        if (!ok) {
+          deleteOrigins.current.delete(deleted.id);
+          return;
+        }
+        const stillOnNewWork =
+          getDraftHostScope() !== scope ||
+          (liveViewRef.current.conversationId === null && liveViewRef.current.threadKey === startedThreadKey);
+        const bound = readNewDraftFolderInScope(scope);
+        const boundOther = bound !== null && pinned !== null && !sameFolderPick(bound, pinned);
+        if (pinned !== null && stillOnNewWork && !boundOther && chosenFolderInScope(scope) === null) {
+          chooseFolderInScope(scope, pinned);
+        }
+      };
     },
-    [conversationId, mode, navigate, reloadLists],
+    [conversationId, convCwdProblem, mode, folderChoice, listSettled, newPick, threadKey],
+  );
+
+  const onDeleted = useCallback(
+    (deleted: DeleteTarget) => {
+      const origin = deleteOrigins.current.get(deleted.id);
+      deleteOrigins.current.delete(deleted.id);
+      const startedScope = origin?.scope ?? getDraftHostScope();
+      const canPinDeletedFolder = (keep: FolderPick | null): keep is FolderPick => {
+        if (keep === null) return false;
+        const bound = readNewDraftFolderInScope(startedScope);
+        return bound === null || sameFolderPick(bound, keep);
+      };
+      forgetPlaceInScope(startedScope, deleted.id);
+      if (getDraftHostScope() !== startedScope) {
+        if (origin?.wasCurrent === true && canPinDeletedFolder(origin.keep)) {
+          chooseFolderInScope(startedScope, origin.keep);
+        }
+        return;
+      }
+      forgetConversation(deleted.id);
+      reloadLists();
+      if (liveViewRef.current.conversationId === deleted.id && shownPlaceRef.current === deleted.id) {
+        const keep = origin !== undefined ? origin.keep : conversationPlace({ ...deleted, cwdProblem: convCwdProblem });
+        if (canPinDeletedFolder(keep)) chooseFolderInScope(startedScope, keep);
+        void navigateRef.current(newUrl(deleted.mode), { replace: true });
+      }
+    },
+    [convCwdProblem, reloadLists],
   );
 
   const [renameTarget, setRenameTarget] = useState<RenameTarget | null>(null);
   // The palette's Delete asks about the conversation it was opened in, and closes once the page shows another.
-  const [deleteTarget, setDeleteTarget] = useState<Parameters<typeof deleteContent>[0] | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
   const [deleteOpen, setDeleteOpen] = useState(false);
   if (deleteOpen && (isNew || deleteTarget?.id !== conversationId)) setDeleteOpen(false);
   const busyOf = (id: string): boolean =>
@@ -2290,7 +2437,6 @@ export default function Chat(): ReactElement {
 
   // Palette commands of this page.
   // The palette's commands keep their list while an answer streams: Copy all reads the entries when it runs.
-  const convInfo = conv?.conversation;
   const hasEntries = (conv?.entries.length ?? 0) > 0;
   const entriesNow = useRef(conv?.entries);
   useLayoutEffect(() => {
@@ -2333,8 +2479,8 @@ export default function Chat(): ReactElement {
               id,
               title,
               mode,
-              folder: convInfo?.cwd ?? null,
-              noFolder: convInfo?.noFolder === true,
+              folder: openFolder,
+              noFolder: openNoFolder,
             });
             setDeleteOpen(true);
           },
@@ -2429,7 +2575,8 @@ export default function Chat(): ReactElement {
     conversationId,
     busy,
     title,
-    convInfo,
+    openFolder,
+    openNoFolder,
     hasEntries,
     navigate,
     switchMode,
@@ -2951,6 +3098,7 @@ export default function Chat(): ReactElement {
         title: item.title,
         access: item.access,
         openedAt: item.openedAt,
+        toolCallId: item.toolCallId,
       });
     }
     return list;
@@ -3244,6 +3392,7 @@ export default function Chat(): ReactElement {
         row={row}
         place={viewPlace}
         runName={row.run === null ? null : (viewPlaces?.names.get(row.run) ?? null)}
+        folder={openFolder}
         agentLive={conv?.conversation.hot === true}
         live={conv?.live}
         asks={agentAsks}
@@ -3355,7 +3504,18 @@ export default function Chat(): ReactElement {
           type="button"
           variant="secondary"
           size="sm"
-          onClick={() => void navigate(newUrl(mode), { replace: true })}
+          onClick={() => {
+            if (gone === 'deleted' && conv?.conversation !== undefined) {
+              const keep = conversationPlace({
+                mode: conv.conversation.mode,
+                folder: conv.conversation.cwd,
+                noFolder: conv.conversation.noFolder,
+                cwdProblem: conv.conversation.cwdProblem,
+              });
+              if (keep !== null) chooseFolder(keep);
+            }
+            void navigate(newUrl(mode), { replace: true });
+          }}
         >
           {mode === 'work' ? CHAT.newWork : CHAT.newChat}
         </Button>
@@ -3452,10 +3612,11 @@ export default function Chat(): ReactElement {
             id: conversationId,
             title,
             mode,
-            folder: conv?.conversation.cwd ?? null,
-            noFolder: conv?.conversation.noFolder === true,
+            folder: openFolder,
+            noFolder: openNoFolder,
           },
           onDeleted,
+          onBeforeDelete,
         )
       : null;
 
@@ -3714,7 +3875,11 @@ export default function Chat(): ReactElement {
     />
   );
 
-  const newButton = <NewButton mode={mode} onNew={() => void navigate(newUrl(mode))} />;
+  const startNew = useCallback(() => {
+    if (mode === 'work' && openPlace !== null) chooseFolder(openPlace);
+    void navigate(newUrl(mode));
+  }, [mode, openPlace, navigate]);
+  const newButton = <NewButton mode={mode} onNew={startNew} />;
 
   return (
     <div ref={pageRef} className="min-w-0">
@@ -3730,7 +3895,13 @@ export default function Chat(): ReactElement {
             title={title}
             open={
               removeContent !== null && conversationId !== null
-                ? { id: conversationId, running: busy, deleteOff, remove: removeContent }
+                ? {
+                    id: conversationId,
+                    confirmKey: `${hostScope}:${conversationId}`,
+                    running: busy,
+                    deleteOff,
+                    remove: removeContent,
+                  }
                 : null
             }
             onRename={() => {
@@ -3754,14 +3925,7 @@ export default function Chat(): ReactElement {
                 />
               ) : null
             }
-            folder={
-              openFolder !== null ? (
-                <OpenFolderChip
-                  folder={openFolder}
-                  noFolder={(conv?.conversation.noFolder ?? rowOf(conversationId)?.noFolder) === true}
-                />
-              ) : null
-            }
+            folder={openFolder !== null ? <OpenFolderChip folder={openFolder} noFolder={openNoFolder} /> : null}
             permission={
               subject?.kind === 'conversation' && permissionMode !== 'ask' ? (
                 <PermissionModeChip
@@ -3798,6 +3962,7 @@ export default function Chat(): ReactElement {
             onOpen={openConversation}
             onRename={renameItem}
             onDeleted={onDeleted}
+            onBeforeDelete={onBeforeDelete}
             onRetry={reloadLists}
             onNewIn={newIn}
             scratchRoot={host?.scratchRoot ?? null}
@@ -4054,8 +4219,8 @@ export default function Chat(): ReactElement {
       ) : null}
       {deleteTarget !== null ? (
         <ConfirmDialog
-          key={deleteTarget.id}
-          {...deleteContent(deleteTarget, onDeleted)}
+          key={`${hostScope}:${deleteTarget.id}`}
+          {...deleteContent(deleteTarget, onDeleted, onBeforeDelete)}
           open={deleteOpen}
           onOpenChange={setDeleteOpen}
           returnFocus={returnFocus}

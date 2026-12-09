@@ -421,43 +421,123 @@ impl Decoder {
         let n = count as i64;
         let g = format!("blk.{mtp_layer}");
         let tail = cache.index_tail.len();
-        let mut raw = cache.index_tail.clone();
-        raw.push(ik.reshape(&[n, c.indexer_head_dim as i64])?);
-        let raw = MxArray::concatenate_many(raw.iter().collect(), Some(0))?;
+        let raw = if tail == 0 {
+            ik.reshape(&[n, c.indexer_head_dim as i64])?
+        } else {
+            let mut raw = cache.index_tail.clone();
+            raw.push(ik.reshape(&[n, c.indexer_head_dim as i64])?);
+            MxArray::concatenate_many(raw.iter().collect(), Some(0))?
+        };
         let ratio = c.indexer_compress_ratio;
         let used = (tail + count) / ratio * ratio;
         if used > 0 {
-            let means = raw
-                .slice_axis(0, 0, used as i64)?
-                .reshape(&[-1, ratio as i64, c.indexer_head_dim as i64])?
-                .astype(DType::Float32)?
-                .mean(Some(&[1]), Some(false))?
-                .astype(dtype)?;
-            let means = self.norm(
-                &means,
-                "layers.0.self_attn.indexer.k_layernorm.weight",
-                &format!("{g}.indexer.k_norm.weight"),
-                c.indexer_head_dim,
-                true,
-            )?;
             let num_blocks = used / ratio;
             let id = c.indexer_head_dim as i64;
-            let positions: Vec<[i64; 3]> = (0..num_blocks)
-                .map(|block| [(position - tail + block * ratio) as i64; 3])
-                .collect();
-            let keys = self
-                .rotary_tables
-                .borrow_mut()
-                .apply(
-                    &means.reshape(&[1, 1, num_blocks as i64, id])?,
-                    positions,
-                    self.config.rope_dims(),
-                    self.config.rope_theta(),
-                    [0; 3],
+            let fused_keys = if !super::super::cuda_qwen4_fast_enabled()
+                && crate::engine::persistence::compiled_forward_backend_available()
+                && dtype == DType::BFloat16
+                && ratio > 0
+                && num_blocks > 0
+            {
+                let k_norm_w = self.dense(
+                    "layers.0.self_attn.indexer.k_layernorm.weight",
+                    &format!("{g}.indexer.k_norm.weight"),
+                )?;
+                let weight_offset = if self.gguf() { 0.0 } else { 1.0 };
+                let rope_dims = c.rope_dims();
+                let start_pos = position.checked_sub(tail);
+                let analytical_1d = if self.yarn.is_none()
+                    && let Some(theta_f32) = Self::exact_f32_rope_theta(c.rope_theta())
+                    && let Some(sp) = start_pos
+                    && let Ok(base_i32) = i32::try_from(sp)
+                    && (num_blocks - 1)
+                        .checked_mul(ratio)
+                        .and_then(|span| sp.checked_add(span))
+                        .and_then(|end| i32::try_from(end).ok())
+                        .is_some()
+                {
+                    Some((base_i32, theta_f32))
+                } else {
+                    None
+                };
+                let (cos_sin, base_pos, rope_theta_f32) = if rope_dims == 0 {
+                    (None, 0, 0.0f32)
+                } else if let Some((base_i32, theta_f32)) = analytical_1d {
+                    (None, base_i32, theta_f32)
+                } else {
+                    let positions: Vec<[i64; 3]> = (0..num_blocks)
+                        .map(|block| [(position - tail + block * ratio) as i64; 3])
+                        .collect();
+                    let tables = self.rotary_tables.borrow_mut().cos_sin_tables(
+                        positions,
+                        rope_dims,
+                        c.rope_theta(),
+                        [0; 3],
+                        true,
+                        self.yarn.as_ref(),
+                        DType::BFloat16,
+                    )?;
+                    (Some(tables), 0, 0.0f32)
+                };
+                let (cos_opt, sin_opt) = match cos_sin.as_ref() {
+                    Some((cos, sin)) => (Some(cos), Some(sin)),
+                    None => (None, None),
+                };
+                crate::kernels::qwen4::metal::block_indexer_k_pool_store(
+                    &raw,
+                    None,
+                    &k_norm_w,
+                    None,
+                    cos_opt,
+                    sin_opt,
+                    None,
+                    None,
+                    num_blocks,
+                    ratio,
+                    base_pos,
+                    rope_dims,
+                    rope_theta_f32,
+                    c.rms_norm_eps as f32,
+                    weight_offset,
                     true,
-                    self.yarn.as_ref(),
                 )?
-                .reshape(&[num_blocks as i64, id])?;
+                .and_then(|(keys, _)| keys)
+            } else {
+                None
+            };
+            let keys = match fused_keys {
+                Some(keys) => keys,
+                None => {
+                    let means = raw
+                        .slice_axis(0, 0, used as i64)?
+                        .reshape(&[-1, ratio as i64, id])?
+                        .astype(DType::Float32)?
+                        .mean(Some(&[1]), Some(false))?
+                        .astype(dtype)?;
+                    let means = self.norm(
+                        &means,
+                        "layers.0.self_attn.indexer.k_layernorm.weight",
+                        &format!("{g}.indexer.k_norm.weight"),
+                        c.indexer_head_dim,
+                        true,
+                    )?;
+                    let positions: Vec<[i64; 3]> = (0..num_blocks)
+                        .map(|block| [(position - tail + block * ratio) as i64; 3])
+                        .collect();
+                    self.rotary_tables
+                        .borrow_mut()
+                        .apply(
+                            &means.reshape(&[1, 1, num_blocks as i64, id])?,
+                            positions,
+                            self.config.rope_dims(),
+                            self.config.rope_theta(),
+                            [0; 3],
+                            true,
+                            self.yarn.as_ref(),
+                        )?
+                        .reshape(&[num_blocks as i64, id])?
+                }
+            };
             cache.append_index_keys(keys)?;
         }
         cache.index_tail = (used..tail + count)

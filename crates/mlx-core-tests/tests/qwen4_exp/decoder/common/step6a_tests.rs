@@ -970,12 +970,16 @@ fn gdn_verify_batch_deferred_lanes_zero_ulp_parity_and_rollback_safety() {
         );
     };
 
-    // Part A: B=1..=4 across (16,48) kc=4, (16,32) kc=4, and (16,48) kc=3 (scalar conv1d).
+    // Part A: B=1..=8 across (16,48) kc=4, (16,32) kc=4, and (16,48) kc=3 (scalar conv1d).
+    // B=5..=8 exercises the concurrent 2-chunk (<=4 lanes/chunk) Metal dispatch path
+    // with `conv_out_lane_offset = 4` and total_rows up to 32.
     let configs: &[(i64, i64, i64, bool)] =
         &[(16, 48, 4, true), (16, 32, 4, false), (16, 48, 3, true)];
-    let lane_row_counts = [4i32, 5, 3, 6];
-    let lane_prev_counts = [5i32, 4, 6, 5];
-    let lane_prev_masks = [0b10101u32, 0u32, 0b1011u32, 0b1111u32];
+    let lane_row_counts = [4i32, 5, 3, 4, 4, 3, 5, 4];
+    let lane_prev_counts = [5i32, 4, 6, 5, 4, 5, 3, 6];
+    let lane_prev_masks = [
+        0b10101u32, 0u32, 0b1011u32, 0b1111u32, 0b1101u32, 0u32, 0b101u32, 0b10011u32,
+    ];
 
     for &(hk, hv, kc, tiled) in configs {
         let hist_len = kc - 1;
@@ -987,7 +991,7 @@ fn gdn_verify_batch_deferred_lanes_zero_ulp_parity_and_rollback_safety() {
         let norm_w = mk_f32(&[128], 104, 0.5);
         let eps = 1e-6;
 
-        for num_lanes in 1..=4usize {
+        for num_lanes in [1usize, 2, 3, 4, 6, 8] {
             let mut roffs = Vec::with_capacity(num_lanes + 1);
             let mut proffs_full = Vec::with_capacity(num_lanes + 1);
             let mut proffs_start = Vec::with_capacity(num_lanes);
@@ -1256,6 +1260,151 @@ fn gdn_verify_batch_deferred_lanes_zero_ulp_parity_and_rollback_safety() {
             .slice_axis(0, l as i64, l as i64 + 1)
             .unwrap();
         assert_f32_bits_eq(got_s, &ref_s, &format!("reorder/drop s[{l}]"));
+    }
+
+    // Part C: 6-lane and 8-lane reordered/indirect `conv_in_lane_idx` & shared
+    // prior-wave `prev_*` offsets spanning both 4-lane chunks (`0..4` and `4..8`),
+    // including inactive (`prev_mask == 0`) lanes in both chunks.
+    let shared_conv_8 = mk_bf16(&[8, hist_len, width], 605, 0.3);
+    let shared_prev_qkv_8 = mk_bf16(&[32, width], 606, 0.3);
+    let shared_prev_k_8 = mk_bf16(&[32, hk, 128], 607, 0.3);
+    let shared_prev_v_8 = mk_bf16(&[32, hv, 128], 608, 0.3);
+    let shared_prev_g_8 = mk_f32(&[32, hv], 609, 0.2);
+    let shared_prev_beta_8 = mk_f32(&[32, hv], 610, 0.3);
+    for (label, cin_idx, pmasks, shared_proffs, row_counts) in [
+        (
+            "6-lane-indirect",
+            vec![5u32, 2, 7, 0, 4, 1],
+            vec![0b1101u32, 0u32, 0b101u32, 0b11u32, 0u32, 0b1111u32],
+            vec![20i32, 0, 8, 0, 0, 24],
+            vec![4i32, 4, 3, 5, 4, 4],
+        ),
+        (
+            "8-lane-indirect-32rows",
+            vec![7u32, 5, 3, 1, 6, 4, 2, 0],
+            vec![
+                0b1011u32, 0u32, 0b111u32, 0b1u32, 0b1101u32, 0u32, 0b101u32, 0b1111u32,
+            ],
+            vec![28i32, 0, 12, 4, 20, 0, 8, 24],
+            vec![4i32; 8],
+        ),
+    ] {
+        let num_lanes = cin_idx.len();
+        let mut roffs = Vec::with_capacity(num_lanes + 1);
+        roffs.push(0i32);
+        let mut r_cur = 0i32;
+        for &r in &row_counts {
+            r_cur += r;
+            roffs.push(r_cur);
+        }
+        let t_tot = r_cur as i64;
+        let qkv8 = mk_bf16(&[1, t_tot, width], 611 + num_lanes as u64, 0.35);
+        let z8 = mk_bf16(&[1, t_tot, v_width], 612 + num_lanes as u64, 0.35);
+        let a8 = mk_bf16(&[1, t_tot, hv], 613 + num_lanes as u64, 0.25);
+        let b8 = mk_bf16(&[1, t_tot, hv], 614 + num_lanes as u64, 0.25);
+        let states8: Vec<MxArray> = (0..num_lanes)
+            .map(|l| mk_f32(&[1, hv, 128, 128], 620 + l as u64 * 13, 0.25))
+            .collect();
+        let refs8: Vec<&MxArray> = states8.iter().collect();
+
+        let got8 = km::gdn_verify_batch_deferred_lanes(
+            &qkv8,
+            &z8,
+            &a8,
+            &b8,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            &refs8,
+            &shared_conv_8,
+            &shared_prev_qkv_8,
+            &shared_prev_k_8,
+            &shared_prev_v_8,
+            &shared_prev_g_8,
+            &shared_prev_beta_8,
+            &roffs,
+            &shared_proffs,
+            &pmasks,
+            &cin_idx,
+            1e-6,
+            true,
+        )
+        .unwrap()
+        .unwrap_or_else(|| panic!("{label} deferred_lanes must succeed"));
+
+        let gather_conv_parts: Vec<MxArray> = cin_idx
+            .iter()
+            .map(|&idx| {
+                shared_conv_8
+                    .slice_axis(0, idx as i64, idx as i64 + 1)
+                    .unwrap()
+            })
+            .collect();
+        let gather_conv8 =
+            MxArray::concatenate_many(gather_conv_parts.iter().collect(), Some(0)).unwrap();
+        let mut pack_proffs = vec![0i32];
+        let mut p_cur = 0i32;
+        let mut ranges: Vec<(i64, i64)> = Vec::new();
+        for l in 0..num_lanes {
+            if pmasks[l] != 0 {
+                let start = shared_proffs[l] as i64;
+                ranges.push((start, start + 4));
+                p_cur += 4;
+            }
+            pack_proffs.push(p_cur);
+        }
+        let pack_slices = |arr: &MxArray| -> MxArray {
+            let parts: Vec<MxArray> = ranges
+                .iter()
+                .map(|&(lo, hi)| arr.slice_axis(0, lo, hi).unwrap())
+                .collect();
+            MxArray::concatenate_many(parts.iter().collect(), Some(0)).unwrap()
+        };
+        let ref_state_batch8 = MxArray::concatenate_many(refs8, Some(0)).unwrap();
+        let ref8 = km::gdn_verify_batch_deferred(
+            &qkv8,
+            &z8,
+            &a8,
+            &b8,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            &ref_state_batch8,
+            &gather_conv8,
+            &pack_slices(&shared_prev_qkv_8),
+            &pack_slices(&shared_prev_k_8),
+            &pack_slices(&shared_prev_v_8),
+            &pack_slices(&shared_prev_g_8),
+            &pack_slices(&shared_prev_beta_8),
+            &MxArray::from_int32(&roffs, &[roffs.len() as i64]).unwrap(),
+            &MxArray::from_int32(&pack_proffs, &[pack_proffs.len() as i64]).unwrap(),
+            &MxArray::from_uint32(&pmasks, &[pmasks.len() as i64]).unwrap(),
+            1e-6,
+            true,
+        )
+        .unwrap()
+        .unwrap_or_else(|| panic!("{label} reference deferred must succeed"));
+
+        assert_bf16_bits_eq(&got8.out, &ref8.out, &format!("{label} out"));
+        assert_bf16_bits_eq(&got8.conv_out, &ref8.conv_out, &format!("{label} conv_out"));
+        assert_bf16_bits_eq(&got8.k_tape, &ref8.k_tape, &format!("{label} k_tape"));
+        assert_bf16_bits_eq(&got8.v_tape, &ref8.v_tape, &format!("{label} v_tape"));
+        assert_f32_bits_eq(&got8.g_tape, &ref8.g_tape, &format!("{label} g_tape"));
+        assert_f32_bits_eq(
+            &got8.beta_tape,
+            &ref8.beta_tape,
+            &format!("{label} beta_tape"),
+        );
+        assert_eq!(got8.state_outs.len(), num_lanes);
+        for (l, got_s) in got8.state_outs.iter().enumerate() {
+            let ref_s = ref8
+                .state_out
+                .slice_axis(0, l as i64, l as i64 + 1)
+                .unwrap();
+            assert_f32_bits_eq(got_s, &ref_s, &format!("{label} s[{l}]"));
+        }
     }
 }
 

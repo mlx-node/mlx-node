@@ -24,6 +24,7 @@ import type {
   QueueState,
 } from '../ui/src/lib/chat-types.js';
 import { formatClock } from '../ui/src/lib/format.js';
+import { clearCache, writeCache } from '../ui/src/lib/json-cache.js';
 import { flagLines, folderName, NEVER_NOTE_HEAD, NEVER_NOTE_TAIL } from '../ui/src/lib/permission-text.js';
 import { FOLDER_PICKED_MESSAGE, PICK_FOLDER_MESSAGE } from '../ui/src/lib/pick-folder.js';
 import { splitWhitespace } from '../ui/src/lib/text-scan.js';
@@ -32,8 +33,15 @@ import type { TranscriptEntry } from '../ui/src/lib/types.js';
 import Chat from '../ui/src/pages/chat.js';
 import {
   chooseFolder,
+  chooseFolderInScope,
+  chosenFolder,
+  chosenFolderInScope,
   forgetPlace,
+  getDraftHostScope,
   NEW_PLACE,
+  pinOpenWorkFolder,
+  readNewDraftFolder,
+  setDraftHostScope,
   writeAttachments,
   writeDraft,
   writeFailed,
@@ -328,6 +336,9 @@ afterEach(async () => {
   writeFailed(NEW_PLACE, null);
   for (const id of used.splice(0)) forgetPlace(id);
   chooseFolder(null);
+  chooseFolderInScope('remote:studio-1', null);
+  setDraftHostScope('local');
+  clearCache();
   vi.restoreAllMocks();
   toast.dismiss();
 });
@@ -1187,6 +1198,680 @@ describe('Work folder chip: the tray on New, the bar once open', () => {
     await act(() => new Promise<void>((resolve) => setTimeout(resolve, 50)));
     expect(document.querySelector(`[role="dialog"][aria-label="${CHAT.folderPath}"]`)).toBeNull();
     expect(document.activeElement).toBe(composer());
+  });
+});
+
+describe('Work folder: pinned across deleting the last conversation in that folder', () => {
+  const KEYRING = '/Users/me/workspace/github/keyring-node';
+  const MLX = '/Users/me/workspace/github/mlx-node';
+  const keyringLabel = fill(CHAT.folderLabel, { folder: KEYRING });
+  const mlxLabel = fill(CHAT.folderLabel, { folder: MLX });
+
+  function sidebarRow(id: string): HTMLLIElement {
+    const link = page!.container.querySelector<HTMLAnchorElement>(`a[data-conversation-row="${id}"]`);
+    const li = link?.closest('li');
+    if (li === null || li === undefined) throw new Error(`no sidebar row ${id}`);
+    return li;
+  }
+
+  async function deleteSidebarRow(id: string): Promise<void> {
+    const li = sidebarRow(id);
+    click(button(CHAT.remove, li));
+    await waitFor(() => byRole(document.body, 'dialog') !== null);
+    click(button(CHAT.deleteConfirm, byRole(document.body, 'dialog')!));
+    await waitFor(() => writes().some((w) => w.method === 'DELETE' && w.path === `/chat/conversations/${id}`));
+    // Simulate the server push that triggers a Work list reload before ConfirmPopover finishes.
+    act(() => api!.emitChatHost({ type: 'conversations-changed' }));
+    await waitFor(() => page!.container.querySelector(`a[data-conversation-row="${id}"]`) === null);
+  }
+
+  it('repro: New Work from the only keyring-node conversation stays pinned to keyring-node after deleting it, sends cwd=keyring-node, and survives mode/page switches', async () => {
+    const keyringRow = row('c-keyring', { cwd: KEYRING, updatedAt: NOW - 1_000, title: 'Old keyring task' });
+    const mlxRow = row('c-mlx', { cwd: MLX, updatedAt: NOW - 10_000, title: 'Older mlx task' });
+    const createdInfo = info('c-new-keyring', { cwd: KEYRING, updatedAt: NOW, title: 'Fresh keyring task' });
+    await open('/chat?c=c-keyring', (text) => text.includes('Hi there'), {
+      routes: {
+        '/chat/conversations': sequence(
+          { conversations: [keyringRow, mlxRow] },
+          { conversations: [keyringRow, mlxRow] },
+          { conversations: [mlxRow] },
+          { conversations: [mlxRow] },
+          { conversations: [mlxRow] },
+          { conversations: [mlxRow] },
+          { conversations: [createdInfo, mlxRow] },
+        ),
+        'DELETE /chat/conversations/c-keyring': {},
+        'POST /chat/conversations': { conversation: createdInfo, turnId: 't1' },
+      },
+      conversations: {
+        'c-keyring': sync('c-keyring', { turn: null }, { cwd: KEYRING, title: 'Old keyring task' }),
+        'c-new-keyring': sync('c-new-keyring', { turn: null }, { cwd: KEYRING, title: 'Fresh keyring task' }),
+      },
+    });
+    await waitFor(() => page!.container.querySelector('a[data-conversation-row="c-keyring"]') !== null);
+    expect(chosenFolder()).toBeNull();
+
+    // Step 2: Start a new Work conversation from c-keyring.
+    click(button(CHAT.newWork, page!.container));
+    await waitFor(() => where.search === '?mode=work');
+    await waitFor(() => folderChips(tray()).includes(keyringLabel));
+    expect(composer().placeholder).toBe(fill(CHAT.placeholderWork, { folder: 'keyring-node' }));
+
+    // Step 3: Delete the only keyring-node conversation from the sidebar.
+    await deleteSidebarRow('c-keyring');
+
+    // The active New Work draft MUST still point to keyring-node, NOT silently flip to mlx-node.
+    expect(folderChips(tray())).toEqual([keyringLabel]);
+    expect(composer().placeholder).toBe(fill(CHAT.placeholderWork, { folder: 'keyring-node' }));
+
+    // Switching away to Chat and back to Work keeps the pinned keyring-node folder.
+    click(button(CHAT.modeChat, page!.container));
+    await waitFor(() => where.search === '?mode=chat');
+    click(button(CHAT.modeWork, page!.container));
+    await waitFor(() => where.search === '?mode=work');
+    await waitFor(() => folderChips(tray()).includes(keyringLabel));
+    expect(folderChips(tray())).toEqual([keyringLabel]);
+
+    // Step 4: Send the first message -> POST /chat/conversations must send cwd = KEYRING.
+    type('Build the keyring bindings');
+    act(() => sendFace().click());
+    await waitFor(() => writes().some((w) => w.method === 'POST' && w.path === '/chat/conversations'));
+    const createCall = writes().find((w) => w.method === 'POST' && w.path === '/chat/conversations')!;
+    expect(createCall.body).toMatchObject({
+      mode: 'work',
+      text: 'Build the keyring bindings',
+      cwd: KEYRING,
+    });
+    await waitFor(() => where.search === '?c=c-new-keyring');
+    await waitFor(() => folderChips(bar()).includes(keyringLabel));
+    // The new conversation must be grouped under keyring-node in the sidebar, NOT mlx-node.
+    await waitFor(() => page!.container.querySelector('a[data-conversation-row="c-new-keyring"]') !== null);
+    const newGroupKey = sidebarRow('c-new-keyring').closest('[data-group]')?.getAttribute('data-group');
+    expect(newGroupKey).toBe(KEYRING);
+
+    // Switching away to Chat (no chat conversation -> New Chat) and back to Work keeps keyring-node in tray and sidebar.
+    click(button(CHAT.modeChat, page!.container));
+    await waitFor(() => where.search === '?mode=chat');
+    click(button(CHAT.modeWork, page!.container));
+    await waitFor(() => where.search === '?mode=work');
+    await waitFor(() => folderChips(tray()).includes(keyringLabel));
+    expect(sidebarRow('c-new-keyring').closest('[data-group]')?.getAttribute('data-group')).toBe(KEYRING);
+  });
+
+  it('direct New Work draft (no explicit pick) stays pinned to keyring-node when its last conversation is deleted, even across page unmount/remount', async () => {
+    const keyringRow = row('c-k-direct', { cwd: KEYRING, updatedAt: NOW - 1_000, title: 'Only keyring chat' });
+    const mlxRow = row('c-m-direct', { cwd: MLX, updatedAt: NOW - 10_000, title: 'Older mlx chat' });
+    await open('/chat?mode=work', (text) => text.includes(CHAT.heroWorkTitle), {
+      routes: {
+        '/chat/conversations': sequence(
+          { conversations: [keyringRow, mlxRow] },
+          { conversations: [keyringRow, mlxRow] },
+          { conversations: [mlxRow] },
+        ),
+        'DELETE /chat/conversations/c-k-direct': {},
+        'POST /chat/conversations': { conversation: info('c-created-direct', { cwd: KEYRING }), turnId: 't1' },
+      },
+      conversations: {
+        'c-created-direct': sync('c-created-direct', { turn: null }, { cwd: KEYRING }),
+      },
+    });
+    await waitFor(() => folderChips(tray()).includes(keyringLabel));
+    await waitFor(() => page!.container.querySelector('a[data-conversation-row="c-k-direct"]') !== null);
+    expect(chosenFolder()).toBeNull();
+
+    await deleteSidebarRow('c-k-direct');
+    expect(folderChips(tray())).toEqual([keyringLabel]);
+    expect(composer().placeholder).toBe(fill(CHAT.placeholderWork, { folder: 'keyring-node' }));
+
+    // Simulate navigating to another page (unmounting Chat) and coming back to /chat?mode=work.
+    page!.unmount();
+    page = await renderPage(app('/chat?mode=work'), (text) => text.includes(CHAT.heroWorkTitle));
+    await waitFor(() => folderChips(tray()).includes(keyringLabel));
+    expect(folderChips(tray())).toEqual([keyringLabel]);
+
+    type('Check Cargo.toml');
+    act(() => sendFace().click());
+    await waitFor(() => writes().some((w) => w.method === 'POST' && w.path === '/chat/conversations'));
+    const createCall = writes().find((w) => w.method === 'POST' && w.path === '/chat/conversations')!;
+    expect(createCall.body).toMatchObject({ mode: 'work', text: 'Check Cargo.toml', cwd: KEYRING });
+  });
+
+  it('external Work list reload (without UI delete) never silently switches an active New Work draft away from its shown folder', async () => {
+    const keyringRow = row('c-k-ext', { cwd: KEYRING, updatedAt: NOW - 1_000 });
+    const mlxRow = row('c-m-ext', { cwd: MLX, updatedAt: NOW - 10_000 });
+    await open('/chat?mode=work', (text) => text.includes(CHAT.heroWorkTitle), {
+      routes: {
+        '/chat/conversations': sequence(
+          { conversations: [keyringRow, mlxRow] },
+          { conversations: [keyringRow, mlxRow] },
+          { conversations: [mlxRow] },
+        ),
+        'POST /chat/conversations': { conversation: info('c-created-ext', { cwd: KEYRING }), turnId: 't1' },
+      },
+    });
+    await waitFor(() => folderChips(tray()).includes(keyringLabel));
+    await waitFor(() => page!.container.querySelector('a[data-conversation-row="c-k-ext"]') !== null);
+
+    // Another window deletes c-k-ext and emits conversations-changed.
+    act(() => api!.emitChatHost({ type: 'conversations-changed' }));
+    await waitFor(() => page!.container.querySelector('a[data-conversation-row="c-k-ext"]') === null);
+
+    expect(folderChips(tray())).toEqual([keyringLabel]);
+    expect(composer().placeholder).toBe(fill(CHAT.placeholderWork, { folder: 'keyring-node' }));
+    type('Still keyring');
+    act(() => sendFace().click());
+    await waitFor(() => writes().length === 1);
+    expect(writes()[0]!.body).toMatchObject({ mode: 'work', text: 'Still keyring', cwd: KEYRING });
+  });
+
+  it('New Work from an older open Work conversation starts pinned to that conversation folder, not the newest other folder', async () => {
+    const mlxNewer = row('c-m-newer', { cwd: MLX, updatedAt: NOW - 1_000 });
+    const keyringOlder = row('c-k-older', { cwd: KEYRING, updatedAt: NOW - 10_000 });
+    await open('/chat?c=c-k-older', (text) => text.includes('Hi there'), {
+      rows: [mlxNewer, keyringOlder],
+      conversations: { 'c-k-older': sync('c-k-older', { turn: null }, { cwd: KEYRING }) },
+      routes: { 'POST /chat/conversations': { conversation: info('c-k-fresh', { cwd: KEYRING }), turnId: 't1' } },
+    });
+    await waitFor(() => folderChips(bar()).includes(keyringLabel));
+
+    // Also verify pinOpenWorkFolder (used by Cmd+Shift+O and Command Palette) pins keyring-node.
+    act(() => pinOpenWorkFolder());
+    expect(chosenFolder()).toEqual({ kind: 'folder', path: KEYRING });
+    chooseFolder(null);
+
+    click(button(CHAT.newWork, page!.container));
+    await waitFor(() => where.search === '?mode=work');
+    await waitFor(() => folderChips(tray()).includes(keyringLabel));
+    expect(folderChips(tray())).toEqual([keyringLabel]);
+  });
+
+  it('deleting the currently open Work conversation lands on New Work in that conversation folder, and explicit picks still override it', async () => {
+    const keyringRow = row('c-k-active', { cwd: KEYRING, updatedAt: NOW - 1_000 });
+    const mlxRow = row('c-m-other', { cwd: MLX, updatedAt: NOW - 10_000 });
+    await open('/chat?c=c-k-active', (text) => text.includes('Hi there'), {
+      routes: {
+        '/chat/conversations': sequence(
+          { conversations: [keyringRow, mlxRow] },
+          { conversations: [keyringRow, mlxRow] },
+          { conversations: [mlxRow] },
+        ),
+        'DELETE /chat/conversations/c-k-active': {},
+        'POST /chat/conversations': { conversation: info('c-after-pick', { cwd: MLX }), turnId: 't1' },
+      },
+      conversations: { 'c-k-active': sync('c-k-active', { turn: null }, { cwd: KEYRING }) },
+    });
+    await waitFor(() => folderChips(bar()).includes(keyringLabel));
+
+    click(button(CHAT.remove, bar()));
+    await waitFor(() => byRole(document.body, 'dialog') !== null);
+    click(button(CHAT.deleteConfirm, byRole(document.body, 'dialog')!));
+    await waitFor(() => writes().some((w) => w.method === 'DELETE' && w.path === '/chat/conversations/c-k-active'));
+    act(() => api!.emitChatHost({ type: 'conversations-changed' }));
+    await waitFor(() => where.search === '?mode=work');
+    await waitFor(() => folderChips(tray()).includes(keyringLabel));
+    expect(folderChips(tray())).toEqual([keyringLabel]);
+
+    // User can still explicitly switch to mlx-node or No folder via the tray chip.
+    click(button(keyringLabel, tray()));
+    await waitFor(() => document.querySelector(`[aria-label="${CHAT.folderPath}"] [role="radio"]`) !== null);
+    const radios = () => [
+      ...document.querySelectorAll<HTMLElement>(`[aria-label="${CHAT.folderPath}"] [role="radio"]`),
+    ];
+    click(radios().find((r) => (r.textContent ?? '').includes('mlx-node'))!);
+    await waitFor(() => folderChips(tray()).includes(mlxLabel));
+
+    click(button(mlxLabel, tray()));
+    await waitFor(() => radios().length > 0);
+    click(radios().find((r) => (r.textContent ?? '').includes(CHAT.folderNone))!);
+    await waitFor(() => folderChips(tray()).includes(NONE_LABEL));
+
+    type('Start with no folder');
+    act(() => sendFace().click());
+    await waitFor(() => writes().some((w) => w.method === 'POST' && w.path === '/chat/conversations'));
+    const body = writes().find((w) => w.method === 'POST' && w.path === '/chat/conversations')!.body as Record<
+      string,
+      unknown
+    >;
+    expect([body.noFolder, 'cwd' in body]).toEqual([true, false]);
+  });
+
+  it('deleting the currently open No folder Work conversation keeps No folder rather than pinning its scratch path or switching to mlx-node', async () => {
+    const scratch = '/Users/me/Portato/2026-11-26-2057';
+    const noneRow = row('c-none-active', { cwd: scratch, noFolder: true, updatedAt: NOW - 1_000 });
+    const mlxRow = row('c-m-keep', { cwd: MLX, updatedAt: NOW - 10_000 });
+    await open('/chat?c=c-none-active', (text) => text.includes('Hi there'), {
+      routes: {
+        '/chat/conversations': sequence(
+          { conversations: [noneRow, mlxRow] },
+          { conversations: [noneRow, mlxRow] },
+          { conversations: [mlxRow] },
+        ),
+        'DELETE /chat/conversations/c-none-active': {},
+      },
+      conversations: { 'c-none-active': sync('c-none-active', { turn: null }, { cwd: scratch, noFolder: true }) },
+    });
+
+    click(button(CHAT.remove, bar()));
+    await waitFor(() => byRole(document.body, 'dialog') !== null);
+    click(button(CHAT.deleteConfirm, byRole(document.body, 'dialog')!));
+    await waitFor(() => writes().some((w) => w.method === 'DELETE' && w.path === '/chat/conversations/c-none-active'));
+    act(() => api!.emitChatHost({ type: 'conversations-changed' }));
+    await waitFor(() => where.search === '?mode=work');
+    await waitFor(() => folderChips(tray()).includes(NONE_LABEL));
+    expect(chosenFolder()).toEqual({ kind: 'none' });
+  });
+
+  it('late DELETE reply from a remote host never overwrites the newly active local host Work folder', async () => {
+    const REMOTE_DIR = '/Users/studio/workspace/remote-proj';
+    const LOCAL_DIR = '/Users/me/workspace/local-proj';
+    const del = deferred({});
+
+    await open('/chat?c=c-remote-del', (text) => text.includes('Hi there'), {
+      rows: [row('c-remote-del', { cwd: REMOTE_DIR, updatedAt: NOW - 1_000 })],
+      routes: { 'DELETE /chat/conversations/c-remote-del': del.body },
+      conversations: { 'c-remote-del': sync('c-remote-del', { turn: null }, { cwd: REMOTE_DIR }) },
+    });
+    await waitFor(() => folderChips(bar()).includes(fill(CHAT.folderLabel, { folder: REMOTE_DIR })));
+
+    // Put the active page on remote:studio-1 while local holds its own chosen Work folder.
+    act(() => {
+      chooseFolderInScope('local', { kind: 'folder', path: LOCAL_DIR });
+      setDraftHostScope('remote:studio-1');
+      chooseFolderInScope('remote:studio-1', null);
+    });
+    expect(getDraftHostScope()).toBe('remote:studio-1');
+
+    // Start deleting the remote conversation.
+    click(button(CHAT.remove, bar()));
+    await waitFor(() => byRole(document.body, 'dialog') !== null);
+    click(button(CHAT.deleteConfirm, byRole(document.body, 'dialog')!));
+    await waitFor(() => writes().some((w) => w.method === 'DELETE' && w.path === '/chat/conversations/c-remote-del'));
+
+    // Switch active host to local BEFORE the remote DELETE resolves.
+    act(() => setDraftHostScope('local'));
+    expect(chosenFolder()).toEqual({ kind: 'folder', path: LOCAL_DIR });
+
+    // Now the late remote DELETE resolves.
+    await act(async () => del.release());
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 20)));
+
+    // Local host folder must NOT be overwritten by the remote deleted folder; remote bucket keeps its own folder.
+    expect(chosenFolder()).toEqual({ kind: 'folder', path: LOCAL_DIR });
+    expect(chosenFolderInScope('remote:studio-1')).toEqual({ kind: 'folder', path: REMOTE_DIR });
+    // And local must not have been navigated away from its current URL by the remote delete.
+    expect(where.search).toBe('?c=c-remote-del');
+  });
+
+  it('late sidebar DELETE on New Work from a remote host pins only that remote host bucket, never local', async () => {
+    const REMOTE_DIR = '/Users/studio/workspace/remote-proj';
+    const LOCAL_DIR = '/Users/me/workspace/local-proj';
+    const del = deferred({});
+
+    await open('/chat?mode=work', (text) => text.includes(CHAT.heroWorkTitle), {
+      rows: [row('c-remote-side', { cwd: REMOTE_DIR, updatedAt: NOW - 1_000, title: 'Remote chat' })],
+      routes: { 'DELETE /chat/conversations/c-remote-side': del.body },
+    });
+    await waitFor(() => folderChips(tray()).includes(fill(CHAT.folderLabel, { folder: REMOTE_DIR })));
+    await waitFor(() => page!.container.querySelector('a[data-conversation-row="c-remote-side"]') !== null);
+
+    act(() => {
+      chooseFolderInScope('local', { kind: 'folder', path: LOCAL_DIR });
+      setDraftHostScope('remote:studio-1');
+      chooseFolderInScope('remote:studio-1', null);
+    });
+    await waitFor(() => folderChips(tray()).includes(fill(CHAT.folderLabel, { folder: REMOTE_DIR })));
+
+    click(button(CHAT.remove, sidebarRow('c-remote-side')));
+    await waitFor(() => byRole(document.body, 'dialog') !== null);
+    click(button(CHAT.deleteConfirm, byRole(document.body, 'dialog')!));
+    await waitFor(() => writes().some((w) => w.method === 'DELETE' && w.path === '/chat/conversations/c-remote-side'));
+
+    // Switch back to local before the remote sidebar DELETE finishes.
+    act(() => setDraftHostScope('local'));
+    expect(chosenFolder()).toEqual({ kind: 'folder', path: LOCAL_DIR });
+
+    await act(async () => del.release());
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 20)));
+
+    expect(chosenFolder()).toEqual({ kind: 'folder', path: LOCAL_DIR });
+    expect(chosenFolderInScope('remote:studio-1')).toEqual({ kind: 'folder', path: REMOTE_DIR });
+  });
+
+  it('fresh New Work visit does not latch stale cached rows while initial refresh is in flight, then latches fresh folder', async () => {
+    const staleRow = row('c-stale-mlx', { cwd: MLX, updatedAt: NOW - 10_000 });
+    const freshKeyring = row('c-fresh-keyring', { cwd: KEYRING, updatedAt: NOW - 1_000 });
+    const freshList = deferred({ conversations: [freshKeyring, staleRow] });
+
+    api = stubApi(
+      {
+        '/chat/conversations': sequence(
+          { conversations: [] },
+          freshList.body,
+          { conversations: [] },
+          { conversations: [staleRow] },
+        ),
+        'POST /chat/conversations': { conversation: info('c-after-fresh', { cwd: KEYRING }), turnId: 't1' },
+      },
+      {
+        onCall: (call) => calls.push(call),
+        chat: { host: READY_CHAT_HOST, conversations: {} },
+      },
+    );
+    // Seed stale cache for /chat/conversations?mode=work right after stubApi connects.
+    writeCache('/chat/conversations?mode=work', { conversations: [staleRow] });
+
+    page = await renderPage(app('/chat?mode=work'), (text) => text.includes(CHAT.heroWorkTitle));
+    const want = JSON.stringify(READY_CHAT_HOST);
+    await waitFor(() => JSON.stringify(chatHostSnapshot().state) === want, 2_000);
+    // While initial refresh is still in flight, stale cached mlx-node is shown without flicker.
+    expect(folderChips(tray())).toEqual([mlxLabel]);
+
+    // Initial fresh response arrives with newer keyring-node -> updates to keyring-node and latches it.
+    await act(async () => freshList.release());
+    await waitFor(() => folderChips(tray()).includes(keyringLabel));
+    expect(folderChips(tray())).toEqual([keyringLabel]);
+
+    // Subsequent external reload drops keyring-node -> latched keyring-node holds!
+    act(() => api!.emitChatHost({ type: 'conversations-changed' }));
+    await waitFor(() => page!.container.querySelector('a[data-conversation-row="c-fresh-keyring"]') === null);
+    expect(folderChips(tray())).toEqual([keyringLabel]);
+  });
+
+  it('unsent New Work draft keeps its folder across remount even if another window deletes that folder last conversation', async () => {
+    const keyringRow = row('c-k-draft', { cwd: KEYRING, updatedAt: NOW - 1_000 });
+    const mlxRow = row('c-m-draft', { cwd: MLX, updatedAt: NOW - 10_000 });
+    await open('/chat?mode=work', (text) => text.includes(CHAT.heroWorkTitle), {
+      routes: {
+        '/chat/conversations': sequence(
+          { conversations: [keyringRow, mlxRow] },
+          { conversations: [keyringRow, mlxRow] },
+          { conversations: [mlxRow] },
+        ),
+        'POST /chat/conversations': { conversation: info('c-sent-draft', { cwd: KEYRING }), turnId: 't1' },
+      },
+    });
+    await waitFor(() => folderChips(tray()).includes(keyringLabel));
+
+    // User types an unsent prompt targeted at keyring-node (without touching the folder chip).
+    type('Finish keyring bindings');
+    expect(chosenFolder()).toBeNull();
+    expect(readNewDraftFolder()).toEqual({ kind: 'folder', path: KEYRING });
+
+    // User leaves Chat (unmount) while another window deletes c-k-draft, then returns to /chat?mode=work.
+    page!.unmount();
+    page = await renderPage(app('/chat?mode=work'), (text) => text.includes(CHAT.heroWorkTitle));
+    await waitFor(() => folderChips(tray()).includes(keyringLabel));
+    expect(composer().value).toBe('Finish keyring bindings');
+    expect(folderChips(tray())).toEqual([keyringLabel]);
+
+    // Sending posts cwd = KEYRING, NOT MLX.
+    act(() => sendFace().click());
+    await waitFor(() => writes().some((w) => w.method === 'POST' && w.path === '/chat/conversations'));
+    const createCall = writes().find((w) => w.method === 'POST' && w.path === '/chat/conversations')!;
+    expect(createCall.body).toMatchObject({ mode: 'work', text: 'Finish keyring bindings', cwd: KEYRING });
+  });
+
+  it('deleting an unrelated folder or a rejected DELETE on New Work does not lock chosenFolder for the window', async () => {
+    const keyringRow = row('c-k-keep', { cwd: KEYRING, updatedAt: NOW - 1_000, title: 'Keyring chat' });
+    const mlxRow = row('c-m-other-del', { cwd: MLX, updatedAt: NOW - 10_000, title: 'Mlx chat' });
+    await open('/chat?mode=work', (text) => text.includes(CHAT.heroWorkTitle), {
+      routes: {
+        '/chat/conversations': sequence(
+          { conversations: [keyringRow, mlxRow] },
+          { conversations: [keyringRow, mlxRow] },
+          { conversations: [keyringRow] },
+        ),
+        'DELETE /chat/conversations/c-m-other-del': {},
+        'DELETE /chat/conversations/c-k-keep': stubError('E_CONFLICT', 'busy', 'conversation-busy'),
+      },
+    });
+    await waitFor(() => folderChips(tray()).includes(keyringLabel));
+    await waitFor(() => page!.container.querySelector('a[data-conversation-row="c-m-other-del"]') !== null);
+    expect(chosenFolder()).toBeNull();
+
+    // 1. Deleting an unrelated folder (mlx-node while New Work defaults to keyring-node) must NOT pin chosenFolder.
+    await deleteSidebarRow('c-m-other-del');
+    expect(chosenFolder()).toBeNull();
+    expect(folderChips(tray())).toEqual([keyringLabel]);
+
+    // 2. Rejected DELETE on keyring-node must NOT pin chosenFolder either.
+    click(button(CHAT.remove, sidebarRow('c-k-keep')));
+    await waitFor(() => byRole(document.body, 'dialog') !== null);
+    click(button(CHAT.deleteConfirm, byRole(document.body, 'dialog')!));
+    await waitFor(() => writes().some((w) => w.method === 'DELETE' && w.path === '/chat/conversations/c-k-keep'));
+    await waitFor(() => (byRole(document.body, 'dialog')?.textContent ?? '').includes(CHAT.deleteBusy));
+    expect(chosenFolder()).toBeNull();
+  });
+
+  it('late header DELETE reply for thread A does not redirect away from thread B opened while DELETE was in flight', async () => {
+    const delA = deferred({});
+    const rowA = row('c-del-a', { cwd: KEYRING, updatedAt: NOW - 1_000, title: 'Thread A' });
+    const rowB = row('c-stay-b', { cwd: MLX, updatedAt: NOW - 2_000, title: 'Thread B' });
+    await open('/chat?c=c-del-a', (text) => text.includes('Hi there'), {
+      rows: [rowA, rowB],
+      routes: {
+        '/chat/conversations': sequence(
+          { conversations: [rowA, rowB] },
+          { conversations: [rowA, rowB] },
+          { conversations: [rowB] },
+        ),
+        'DELETE /chat/conversations/c-del-a': delA.body,
+      },
+      conversations: {
+        'c-del-a': sync('c-del-a', { turn: null }, { cwd: KEYRING, title: 'Thread A' }),
+        'c-stay-b': sync('c-stay-b', { turn: null }, { cwd: MLX, title: 'Thread B' }),
+      },
+    });
+    await waitFor(() => folderChips(bar()).includes(keyringLabel));
+    await waitFor(() => page!.container.querySelector('a[data-conversation-row="c-stay-b"]') !== null);
+
+    // Start deleting thread A from the header.
+    click(button(CHAT.remove, bar()));
+    await waitFor(() => byRole(document.body, 'dialog') !== null);
+    click(button(CHAT.deleteConfirm, byRole(document.body, 'dialog')!));
+    await waitFor(() => writes().some((w) => w.method === 'DELETE' && w.path === '/chat/conversations/c-del-a'));
+
+    // Navigate to thread B BEFORE thread A's DELETE resolves.
+    click(page!.container.querySelector<HTMLAnchorElement>('a[data-conversation-row="c-stay-b"]')!);
+    await waitFor(() => where.search === '?c=c-stay-b');
+    await waitFor(() => folderChips(bar()).includes(mlxLabel));
+
+    // Thread A's late DELETE resolves -> must stay on thread B and must NOT pin thread A's folder.
+    await act(async () => delA.release());
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 20)));
+    expect(where.search).toBe('?c=c-stay-b');
+    expect(chosenFolder()).toBeNull();
+  });
+
+  it('failed initial Work list refresh with stale cache does not latch the stale folder once a later refresh succeeds', async () => {
+    const staleRow = row('c-stale-fail', { cwd: MLX, updatedAt: NOW - 10_000 });
+    const freshKeyring = row('c-fresh-ok', { cwd: KEYRING, updatedAt: NOW - 1_000 });
+
+    api = stubApi(
+      {
+        '/chat/conversations': sequence(
+          { conversations: [] },
+          STUB_FAILURE,
+          { conversations: [] },
+          { conversations: [freshKeyring, staleRow] },
+        ),
+      },
+      {
+        onCall: (call) => calls.push(call),
+        chat: { host: READY_CHAT_HOST, conversations: {} },
+      },
+    );
+    writeCache('/chat/conversations?mode=work', { conversations: [staleRow] });
+
+    page = await renderPage(app('/chat?mode=work'), (text) => text.includes(CHAT.heroWorkTitle));
+    const want = JSON.stringify(READY_CHAT_HOST);
+    await waitFor(() => JSON.stringify(chatHostSnapshot().state) === want, 2_000);
+    // Initial refresh failed while cache holds stale mlx-node: wait for the failed GET to settle.
+    await waitFor(() => calls.some((c) => pathOf(c) === '/chat/conversations' && c.path.includes('mode=work')));
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 20)));
+    expect(folderChips(tray())).toEqual([mlxLabel]);
+
+    // Later refresh succeeds with newer keyring-node -> must update to keyring-node instead of sticking to stale cache.
+    act(() => api!.emitChatHost({ type: 'conversations-changed' }));
+    await waitFor(() => folderChips(tray()).includes(keyringLabel));
+    expect(folderChips(tray())).toEqual([keyringLabel]);
+  });
+
+  it('rejected New Work send of an inferred folder does not promote it to chosenFolder after discarding the draft', async () => {
+    const missingRow = row('c-k-gone', { cwd: KEYRING, updatedAt: NOW - 1_000 });
+    const mlxRow = row('c-m-live', { cwd: MLX, updatedAt: NOW - 10_000 });
+    await open('/chat?mode=work', (text) => text.includes(CHAT.heroWorkTitle), {
+      routes: {
+        '/chat/conversations': sequence(
+          { conversations: [missingRow, mlxRow] },
+          { conversations: [missingRow, mlxRow] },
+          { conversations: [mlxRow] },
+        ),
+        'POST /chat/conversations': stubError('E_NOT_FOUND', 'Folder missing', 'cwd-missing'),
+      },
+    });
+    await waitFor(() => folderChips(tray()).includes(keyringLabel));
+    expect(chosenFolder()).toBeNull();
+
+    type('Try sending in missing folder');
+    act(() => sendFace().click());
+    await waitFor(() => writes().some((w) => w.method === 'POST' && w.path === '/chat/conversations'));
+    await waitFor(() => composer().value === 'Try sending in missing folder');
+
+    // Rejected send keeps draftWorkPlace for Retry, NOT window-wide chosenFolder.
+    expect(chosenFolder()).toBeNull();
+    expect(readNewDraftFolder()).toEqual({ kind: 'folder', path: KEYRING });
+
+    // Discard the failed draft text, then revisit New Work -> falls back to the fresh default (mlx-node).
+    type('');
+    expect(readNewDraftFolder()).toBeNull();
+    expect(chosenFolder()).toBeNull();
+
+    page!.unmount();
+    page = await renderPage(app('/chat?mode=work'), (text) => text.includes(CHAT.heroWorkTitle));
+    await waitFor(() => folderChips(tray()).includes(mlxLabel));
+    expect(folderChips(tray())).toEqual([mlxLabel]);
+  });
+
+  it('late POST /chat/conversations reply (success or failure) does not override a newer draft bound to another folder', async () => {
+    const createOk = deferred({ conversation: info('c-late-ok', { cwd: KEYRING }), turnId: 't1' });
+    const keyringRow = row('c-k-late', { cwd: KEYRING, updatedAt: NOW - 1_000 });
+    const mlxRow = row('c-m-late', { cwd: MLX, updatedAt: NOW - 10_000 });
+
+    // 1. Late success does not clear or override a newer draft bound to MLX.
+    await open('/chat?mode=work', (text) => text.includes(CHAT.heroWorkTitle), {
+      routes: {
+        '/chat/conversations': sequence(
+          { conversations: [keyringRow, mlxRow] },
+          { conversations: [keyringRow, mlxRow] },
+          { conversations: [mlxRow] },
+          { conversations: [mlxRow] },
+        ),
+        'POST /chat/conversations': createOk.body,
+      },
+    });
+    await waitFor(() => folderChips(tray()).includes(keyringLabel));
+    type('First prompt for keyring');
+    act(() => sendFace().click());
+    await waitFor(() => writes().some((w) => w.method === 'POST' && w.path === '/chat/conversations'));
+
+    // User leaves and returns to New Work where the newest folder is now mlx-node, and types a newer draft for MLX.
+    page!.unmount();
+    page = await renderPage(app('/chat?mode=work'), (text) => text.includes(CHAT.heroWorkTitle));
+    await waitFor(() => folderChips(tray()).includes(mlxLabel));
+    type('Second prompt for mlx');
+    expect(readNewDraftFolder()).toEqual({ kind: 'folder', path: MLX });
+    expect(chosenFolder()).toBeNull();
+
+    // First send succeeds late -> must NOT overwrite chosenFolder or MLX's draftWorkPlace.
+    await act(async () => createOk.release());
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 20)));
+    expect(chosenFolder()).toBeNull();
+    expect(readNewDraftFolder()).toEqual({ kind: 'folder', path: MLX });
+    expect(folderChips(tray())).toEqual([mlxLabel]);
+
+    // 2. Late failure does not overwrite a newer draft bound to MLX either.
+    page!.unmount();
+    api?.();
+    writeDraft(NEW_PLACE, '');
+    chooseFolder(null);
+    const createFail = deferred(stubError('E_NOT_FOUND', 'Folder missing', 'cwd-missing'));
+    await open('/chat?mode=work', (text) => text.includes(CHAT.heroWorkTitle), {
+      routes: {
+        '/chat/conversations': sequence(
+          { conversations: [keyringRow, mlxRow] },
+          { conversations: [keyringRow, mlxRow] },
+          { conversations: [mlxRow] },
+          { conversations: [mlxRow] },
+        ),
+        'POST /chat/conversations': createFail.body,
+      },
+    });
+    await waitFor(() => folderChips(tray()).includes(keyringLabel));
+    type('First prompt that will fail');
+    act(() => sendFace().click());
+    await waitFor(() => writes().some((w) => w.method === 'POST' && w.path === '/chat/conversations'));
+
+    page!.unmount();
+    page = await renderPage(app('/chat?mode=work'), (text) => text.includes(CHAT.heroWorkTitle));
+    await waitFor(() => folderChips(tray()).includes(mlxLabel));
+    type('Newer draft for mlx');
+    expect(readNewDraftFolder()).toEqual({ kind: 'folder', path: MLX });
+
+    await act(async () => createFail.release());
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 20)));
+    expect(readNewDraftFolder()).toEqual({ kind: 'folder', path: MLX });
+    expect(composer().value).toBe('Newer draft for mlx');
+    expect(folderChips(tray())).toEqual([mlxLabel]);
+  });
+
+  it('sidebar DELETE started during an unsettled stale cache refresh does not pin the stale cached folder', async () => {
+    const staleMlx = row('c-stale-del', { cwd: MLX, updatedAt: NOW - 10_000, title: 'Stale mlx' });
+    const freshKeyring = row('c-fresh-k', { cwd: KEYRING, updatedAt: NOW - 1_000, title: 'Fresh keyring' });
+    const freshList = deferred({ conversations: [freshKeyring, staleMlx] });
+    const delStale = deferred({});
+
+    api = stubApi(
+      {
+        '/chat/conversations': sequence(
+          { conversations: [] },
+          freshList.body,
+          { conversations: [] },
+          { conversations: [freshKeyring] },
+        ),
+        'DELETE /chat/conversations/c-stale-del': delStale.body,
+      },
+      {
+        onCall: (call) => calls.push(call),
+        chat: { host: READY_CHAT_HOST, conversations: {} },
+      },
+    );
+    writeCache('/chat/conversations?mode=work', { conversations: [staleMlx] });
+
+    page = await renderPage(app('/chat?mode=work'), (text) => text.includes(CHAT.heroWorkTitle));
+    const want = JSON.stringify(READY_CHAT_HOST);
+    await waitFor(() => JSON.stringify(chatHostSnapshot().state) === want, 2_000);
+    expect(folderChips(tray())).toEqual([mlxLabel]);
+
+    // Start deleting the stale cached row BEFORE the initial Work list refresh finishes.
+    click(button(CHAT.remove, sidebarRow('c-stale-del')));
+    await waitFor(() => byRole(document.body, 'dialog') !== null);
+    click(button(CHAT.deleteConfirm, byRole(document.body, 'dialog')!));
+    await waitFor(() => writes().some((w) => w.method === 'DELETE' && w.path === '/chat/conversations/c-stale-del'));
+
+    // Fresh list arrives with keyring-node and a draft is bound to keyring-node before the stale DELETE finishes.
+    await act(async () => freshList.release());
+    await waitFor(() => folderChips(tray()).includes(keyringLabel));
+    act(() => writeDraft(NEW_PLACE, 'Draft in fresh keyring'));
+    await waitFor(() => readNewDraftFolder()?.kind === 'folder');
+    expect(readNewDraftFolder()).toEqual({ kind: 'folder', path: KEYRING });
+
+    // Stale row's DELETE finishes -> must NOT promote stale mlx-node to chosenFolder or clear keyring-node draft.
+    await act(async () => delStale.release());
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 20)));
+    expect(chosenFolder()).toBeNull();
+    expect(readNewDraftFolder()).toEqual({ kind: 'folder', path: KEYRING });
+    expect(folderChips(tray())).toEqual([keyringLabel]);
   });
 });
 

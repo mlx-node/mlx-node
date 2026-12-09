@@ -11,6 +11,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vite-plus/test';
 
 import { parseUpdates } from '../src/agent-sessions/transcript.js';
+import { formatFailureText, formatFillText, formatListText } from '../src/chat/logins/result-text.js';
 import { BRAND_PATHS } from '../ui/src/components/arc-x/brand-mark/brand-paths.js';
 import { NoticeLine } from '../ui/src/components/arc-x/notice-line/notice-line.js';
 import {
@@ -23,6 +24,8 @@ import { CHAT, fill } from '../ui/src/lib/chat-strings.js';
 import type { HelperProgress, LiveActivity, PermissionMark, RetryLive } from '../ui/src/lib/chat-types.js';
 import { formatBytes, formatClock } from '../ui/src/lib/format.js';
 import { GMAIL } from '../ui/src/lib/gmail-strings.js';
+import { INTEGRATIONS } from '../ui/src/lib/integrations-strings.js';
+import { FILL_LOGIN_TOOL, LIST_LOGINS_TOOL } from '../ui/src/lib/login-tools.js';
 import { NEVER_NOTE_HEAD, NEVER_NOTE_TAIL } from '../ui/src/lib/permission-text.js';
 import { WAKE_ENDED, WAKE_REPORTED } from '../ui/src/lib/sessions.js';
 import type { TranscriptEntry } from '../ui/src/lib/types.js';
@@ -784,6 +787,55 @@ describe('ChatThread: web calls in Work mode', () => {
     expect(text).toContain(CHAT.searched);
     expect(text).toContain('"Rust newest stable version release 2026"');
     expect(text).toContain('2 results');
+    // GenericRow renders a real wrench icon instead of an empty icon slot.
+    const searchToolRow = [...container.querySelectorAll('[data-icon]')].find((node) =>
+      (node.textContent ?? '').includes('search_tool'),
+    )!;
+    expect(searchToolRow.querySelector('.lucide-wrench')).not.toBeNull();
+  });
+
+  it('GenericRow renders a wrench icon in flush mode for generic tools and non-web MCP use_tool calls', () => {
+    const container = mount(
+      threadOf({
+        mode: 'work',
+        entries: [
+          user('Use generic tools'),
+          {
+            kind: 'tool',
+            ts: T0 + 100,
+            id: 'g1',
+            name: 'todo_write',
+            title: 'Update checklist',
+            status: 'completed',
+            input: '{"todos":[]}',
+            output: 'ok',
+            endTs: T0 + 200,
+          },
+          {
+            kind: 'tool',
+            ts: T0 + 250,
+            id: 'g2',
+            name: 'use_tool',
+            title: 'custom_mcp__ping',
+            status: 'completed',
+            input: JSON.stringify({ variant: 'UseTool', tool_name: 'custom_mcp__ping', tool_input: {} }),
+            output: 'pong',
+            endTs: T0 + 350,
+          },
+          answer('Done.'),
+          end(),
+        ],
+        turns: [metric()],
+        turn: null,
+        lastEnd: { turnId: 't1', outcome: 'completed' },
+      }),
+    );
+    openToolGroups(container);
+    const rows = [...container.querySelectorAll('[data-tool-group] [data-icon]')];
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(row.querySelector('.lucide-wrench')).not.toBeNull();
+    }
   });
 });
 
@@ -3721,5 +3773,126 @@ describe('ChatThread: a call a never-allow rule denied (#14)', () => {
   it('a turn the loop guard stopped says so in its footer', () => {
     const container = mount(threadOf(liveOutcomeSample('never-loop', 'work')));
     expect(container.textContent).toContain(CHAT.outcomes['never-loop']);
+  });
+});
+
+describe('ChatThread: sign-in rows (mlx_logins)', () => {
+  const LOGIN_ID = 'pb_0000c10d';
+  const listCall = (id: string, site: string, count: number, ts: number): TranscriptEntry => ({
+    kind: 'tool',
+    ts,
+    endTs: ts + 100,
+    id,
+    name: LIST_LOGINS_TOOL,
+    title: LIST_LOGINS_TOOL,
+    status: 'completed',
+    input: JSON.stringify({ site }),
+    output: formatListText(
+      Array.from({ length: count }, (_, k) => ({ id: `pb_0000000${k}`, title: 'Example Cloud', username: null })),
+    ),
+  });
+  const fillCall = (
+    id: string,
+    output: string | undefined,
+    ts: number,
+    endTs?: number,
+    status = 'completed',
+  ): TranscriptEntry => ({
+    kind: 'tool',
+    ts,
+    ...(endTs === undefined ? {} : { endTs }),
+    id,
+    name: 'use_tool',
+    title: FILL_LOGIN_TOOL,
+    status,
+    input: JSON.stringify({
+      variant: 'UseTool',
+      tool_name: FILL_LOGIN_TOOL,
+      tool_input: { id: LOGIN_ID, reason: 'invoice' },
+    }),
+    ...(output === undefined ? {} : { output }),
+  });
+
+  it('uses Book/KeyRound marks in collapsed ToolRunGroup, merges the code step, and offers Show me how on link-off', () => {
+    const signedIn = formatFillText({
+      ok: true,
+      filled: ['username', 'password'],
+      site: 'console.example.com',
+      title: 'Example Cloud',
+    });
+    const code = formatFillText({
+      ok: true,
+      filled: ['one-time code'],
+      site: 'console.example.com',
+      title: 'Example Cloud',
+    });
+    const container = mount(
+      threadOf(
+        {
+          mode: 'work',
+          entries: [
+            user('Sign in to Example Cloud', T0),
+            listCall('l1', 'console.example.com', 1, T0 + 100),
+            fillCall('f1', signedIn, T0 + 300, T0 + 1_300),
+            fillCall('f2', code, T0 + 5_000, T0 + 7_300),
+            answer('Signed in.', T0 + 8_000),
+            end('end_turn', T0 + 8_500),
+          ],
+          turns: [metric()],
+          turn: null,
+          lastEnd: null,
+        },
+        {},
+      ),
+    );
+    const toggle = container.querySelector('[data-tool-group] > div > button[aria-expanded]')!;
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(toggle.querySelector('.lucide-book')).not.toBeNull();
+    expect(toggle.querySelector('.lucide-key-round')).not.toBeNull();
+    expect(toggle.querySelector('.lucide-wrench')).toBeNull();
+
+    openToolGroups(container);
+    const rows = [...container.querySelectorAll('[data-tool-group] [data-icon]')];
+    // The code step merges into the password fill, so 2 rows show, not 3.
+    expect(rows).toHaveLength(2);
+    expect(container.textContent).toContain(fill(CHAT.login.foundOne, { site: 'console.example.com' }));
+    expect(container.textContent).toContain(
+      `${fill(CHAT.login.signedIn, { site: 'console.example.com', title: 'Example Cloud' })}${fill(CHAT.login.codeLater, { s: 6 })}`,
+    );
+
+    // A fill refused with 1Password's SDK switch off shows the link-off text and the "Show me how" button.
+    rerender(
+      threadOf(
+        {
+          mode: 'work',
+          entries: [
+            user('Sign in again', T0),
+            fillCall('f3', formatFailureText('onepassword_refused'), T0 + 200, T0 + 600),
+            answer('Turn on the 1Password SDK switch.', T0 + 800),
+            end('end_turn', T0 + 900),
+          ],
+          turns: [metric()],
+          turn: null,
+          lastEnd: null,
+        },
+        { loginEnds: [{ at: T0 + 500, login: LOGIN_ID, cause: 'link-off' }] },
+      ),
+    );
+    expect(container.textContent).toContain(INTEGRATIONS.onePassword.linkOff);
+    expect(byRole(container, 'button', INTEGRATIONS.onePassword.guide.showMeHow)).not.toBeNull();
+
+    // An interrupted sign-in call in an ended turn reads "not finished", not active.
+    rerender(
+      threadOf({
+        mode: 'work',
+        entries: [user('Sign in', T0), fillCall('f4', undefined, T0 + 200, undefined, 'in_progress'), end('cancelled')],
+        turns: [],
+        turn: null,
+        lastEnd: { turnId: 't1', outcome: 'cancelled' },
+      }),
+    );
+    const interrupted = container.querySelector('[data-icon]');
+    expect(interrupted?.getAttribute('data-status')).toBe('other');
+    expect(interrupted?.textContent).toContain('not finished');
   });
 });

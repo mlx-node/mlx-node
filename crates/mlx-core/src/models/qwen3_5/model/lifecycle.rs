@@ -382,7 +382,14 @@ impl Qwen35Inner {
         let pool_plan = plan.pool.ok_or_else(|| {
             Error::from_reason(format!("{label} memory plan: a paged load planned no pool"))
         })?;
-        let (num_blocks, max_num_blocks) = (pool_plan.runway_blocks, pool_plan.max_blocks);
+        let min_blocks = pool_plan.runway_blocks.min(pool_plan.max_blocks);
+        let (num_blocks, max_num_blocks) = (
+            pool_plan
+                .initial_blocks
+                .max(pool_plan.runway_blocks)
+                .min(pool_plan.max_blocks),
+            pool_plan.max_blocks,
+        );
         let pa_config = mlx_paged_attn::PagedAttentionConfig {
             block_size,
             gpu_memory_mb: pool_plan.config_mib(),
@@ -401,17 +408,17 @@ impl Qwen35Inner {
         } else {
             layout
         };
-        let initial_pool_bytes =
-            mlx_paged_attn::LayerKVPool::projected_initial_resident_bytes_with_layout(
-                &pa_config,
-                num_blocks,
-                max_num_blocks,
-                cache_dtype,
-                effective_layout,
-            )
-            .unwrap_or_else(|_| u64::from(num_blocks).saturating_mul(bytes_per_block));
-        let (registration, mut adapter) = governor
-            .load_pool(
+        let load_with_blocks = |blocks: u32| {
+            let initial_pool_bytes =
+                mlx_paged_attn::LayerKVPool::projected_initial_resident_bytes_with_layout(
+                    &pa_config,
+                    blocks,
+                    max_num_blocks,
+                    cache_dtype,
+                    effective_layout,
+                )
+                .unwrap_or_else(|_| u64::from(blocks).saturating_mul(bytes_per_block));
+            governor.load_pool(
                 crate::engine::governor::governor::ModelRegistration {
                     model_id: self.model_id,
                     hard_budget: plan.hard_budget_bytes,
@@ -422,7 +429,7 @@ impl Qwen35Inner {
                 || -> std::result::Result<PagedKVCacheAdapter, String> {
                     let allocator = Arc::new(std::sync::Mutex::new(
                         mlx_paged_attn::BlockAllocator::with_recency(
-                            num_blocks,
+                            blocks,
                             max_num_blocks,
                             block_size,
                             Arc::clone(&recency),
@@ -430,15 +437,15 @@ impl Qwen35Inner {
                     ));
                     let pool = if is_moe && !keys_token_major {
                         mlx_paged_attn::LayerKVPool::new(
-                            pa_config,
-                            num_blocks,
+                            pa_config.clone(),
+                            blocks,
                             max_num_blocks,
                             cache_dtype,
                         )
                     } else {
                         mlx_paged_attn::LayerKVPool::new_with_layout(
-                            pa_config,
-                            num_blocks,
+                            pa_config.clone(),
+                            blocks,
                             max_num_blocks,
                             cache_dtype,
                             layout,
@@ -452,12 +459,20 @@ impl Qwen35Inner {
                     Ok(adapter)
                 },
             )
-            .map_err(Error::from_reason)?;
+        };
+        let (registration, mut adapter) = match load_with_blocks(num_blocks) {
+            Ok(loaded) => loaded,
+            Err(_) if num_blocks > min_blocks => {
+                load_with_blocks(min_blocks).map_err(Error::from_reason)?
+            }
+            Err(err) => return Err(Error::from_reason(err)),
+        };
         adapter.set_admission(Arc::new(governor));
-        if num_blocks < max_num_blocks {
+        if pool_plan.runway_blocks < max_num_blocks {
             adapter.set_extent_growth(
                 crate::models::qwen3_5::dflash2_decode::runway_pool_extent_blocks(bytes_per_block),
             );
+            adapter.set_extent_runway_blocks(pool_plan.runway_blocks);
         }
         adapter.set_memory_ceiling(plan.ceiling_bytes());
         adapter.set_activations(self.activations);

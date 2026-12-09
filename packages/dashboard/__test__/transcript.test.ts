@@ -8,10 +8,23 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import { parseUpdates } from '../src/agent-sessions/transcript.js';
-import { Transcript, type TranscriptProps } from '../ui/src/components/transcript.js';
+import { formatFillText, formatListText } from '../src/chat/logins/result-text.js';
+import { AgentView } from '../ui/src/components/agent-view.js';
+import { BRAND_PATHS } from '../ui/src/components/arc-x/brand-mark/brand-paths.js';
+import { Transcript, TranscriptStream, type TranscriptProps } from '../ui/src/components/transcript.js';
+import type { AgentRow } from '../ui/src/lib/agents.js';
 import { CHAT, fill } from '../ui/src/lib/chat-strings.js';
+import {
+  formatDraftText,
+  formatMessageBlock,
+  formatSearchText as formatGmailSearchText,
+  threadHead,
+} from '../ui/src/lib/gmail-result-text.js';
+import { GMAIL } from '../ui/src/lib/gmail-strings.js';
+import { FILL_LOGIN_TOOL, LIST_LOGINS_TOOL } from '../ui/src/lib/login-tools.js';
 import { LIVE_FRESH_MS, useFreshness, WAKE_ENDED } from '../ui/src/lib/sessions.js';
 import type { TranscriptEntry, TurnMetric } from '../ui/src/lib/types.js';
+import { formatPageText, formatSearchText } from '../ui/src/lib/web-result-text.js';
 import { byRole, waitFor } from './render.js';
 
 let mounted: { root: Root; container: HTMLElement } | undefined;
@@ -496,5 +509,934 @@ describe('useFreshness', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('TranscriptStream & AgentView: formatted tool rows and icons', () => {
+  const searchOutput = formatSearchText('exa', [
+    { title: 'MLX Docs', url: 'https://docs.mlx.example/guide', date: '2026-11-01', snippet: 'Guide.' },
+  ]);
+  const fetchOutput = formatPageText('direct', {
+    url: 'https://docs.mlx.example/guide',
+    title: 'MLX Guide',
+    part: null,
+    text: 'Page contents.',
+  });
+  const gmailOutput = formatGmailSearchText('release', [
+    {
+      id: 'm1',
+      threadId: 'th1',
+      from: 'Alice <alice@example.com>',
+      to: 'me@example.com',
+      subject: 'Release notes',
+      snippet: 'Ready to ship.',
+      date: '2026-11-01 10:00',
+      unread: false,
+      account: null,
+    },
+  ]);
+
+  const sampleEntries = (): TranscriptEntry[] => [
+    {
+      kind: 'tool',
+      ts: T0 + 100,
+      id: 't-web-search',
+      name: 'use_tool',
+      title: 'mlx_web__web_search',
+      status: 'completed',
+      input: JSON.stringify({
+        variant: 'UseTool',
+        tool_name: 'mlx_web__web_search',
+        tool_input: { query: 'mlx node guide' },
+      }),
+      output: searchOutput,
+      endTs: T0 + 500,
+    },
+    {
+      kind: 'tool',
+      ts: T0 + 600,
+      id: 't-web-fetch',
+      name: 'use_tool',
+      title: 'mlx_web__web_fetch',
+      status: 'completed',
+      input: JSON.stringify({
+        variant: 'UseTool',
+        tool_name: 'mlx_web__web_fetch',
+        tool_input: { url: 'https://docs.mlx.example/guide' },
+      }),
+      output: fetchOutput,
+      endTs: T0 + 900,
+    },
+    {
+      kind: 'tool',
+      ts: T0 + 1000,
+      id: 't-run',
+      name: 'run_terminal_command',
+      title: 'git status',
+      status: 'completed',
+      input: JSON.stringify({ command: 'git status' }),
+      output: 'On branch main',
+      endTs: T0 + 1200,
+    },
+    {
+      kind: 'tool',
+      ts: T0 + 1300,
+      id: 't-read',
+      name: 'read_file',
+      title: '/work/mlx-node/src/app.ts',
+      status: 'completed',
+      input: JSON.stringify({ path: '/work/mlx-node/src/app.ts' }),
+      output: 'export const x = 1;',
+      endTs: T0 + 1400,
+    },
+    {
+      kind: 'tool',
+      ts: T0 + 1500,
+      id: 't-gmail',
+      name: 'use_tool',
+      title: 'mlx_gmail__gmail_search',
+      status: 'completed',
+      input: JSON.stringify({
+        variant: 'UseTool',
+        tool_name: 'mlx_gmail__gmail_search',
+        tool_input: { query: 'release' },
+      }),
+      output: gmailOutput,
+      endTs: T0 + 1700,
+    },
+    {
+      kind: 'tool',
+      ts: T0 + 1800,
+      id: 't-generic',
+      name: 'search_tool',
+      title: 'web search',
+      status: 'completed',
+      input: JSON.stringify({ query: 'web' }),
+      output: 'mlx_web__web_search',
+      endTs: T0 + 1900,
+    },
+  ];
+
+  it('formats use_tool mlx_web, Work, Gmail and generic rows with icons and group marks', () => {
+    const container = mount(
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(TranscriptStream, {
+          sessionId: 'child-1',
+          entries: sampleEntries(),
+          live: false,
+          model: 'qwen3.8-27b',
+          folder: '/work/mlx-node',
+        }),
+      ),
+    );
+    const text = container.textContent ?? '';
+    expect(text).toContain(CHAT.searched);
+    expect(text).toContain('"mlx node guide"');
+    expect(text).toContain('1 result');
+    expect(text).toContain(CHAT.read);
+    expect(text).toContain('docs.mlx.example');
+    expect(text).toContain(CHAT.workRun[1]);
+    expect(text).toContain('git status');
+    expect(text).toContain(CHAT.workRead[1]);
+    expect(text).toContain('src/app.ts');
+    expect(text).not.toContain('/work/mlx-node/src/app.ts');
+    expect(text).toContain(GMAIL.searched);
+    expect(text).toContain('search_tool');
+    // Must not show raw use_tool wrapper for formatted mlx_web / mlx_gmail rows.
+    expect(text).not.toContain('use_tool');
+    expect(text).not.toContain('mlx_web__web_search');
+    expect(text).not.toContain('mlx_web__web_fetch');
+    expect(text).not.toContain('mlx_gmail__gmail_search');
+
+    // Every rendered tool call row carries an icon SVG.
+    const rows = [...container.querySelectorAll('[data-tool-group] [data-icon]')];
+    expect(rows).toHaveLength(6);
+    for (const row of rows) expect(row.querySelector('svg')).not.toBeNull();
+    const genericRow = rows.find((row) => (row.textContent ?? '').includes('search_tool'))!;
+    expect(genericRow.querySelector('.lucide-wrench')).not.toBeNull();
+    const readRow = rows.find((row) => (row.textContent ?? '').includes('src/app.ts'))!;
+    expect(readRow.querySelector('.lucide-file-text')).not.toBeNull();
+    const runRow = rows.find((row) => (row.textContent ?? '').includes('git status'))!;
+    expect([...runRow.querySelectorAll('svg path')].map((p) => p.getAttribute('d'))).toContain(BRAND_PATHS.git.d);
+    const searchRow = rows.find((row) => (row.textContent ?? '').includes('"mlx node guide"'))!;
+    expect([...searchRow.querySelectorAll('svg path')].map((p) => p.getAttribute('d'))).toContain(BRAND_PATHS.exa.d);
+
+    // The ToolCallGroup header carries the deduplicated icon mark stack (+ overflow count) and total duration.
+    const toggle = container.querySelector('[data-tool-group] > div > button[aria-expanded]')!;
+    const togglePaths = [...toggle.querySelectorAll('svg path')].map((p) => p.getAttribute('d') ?? '');
+    expect(togglePaths).toContain(BRAND_PATHS.exa.d);
+    expect(togglePaths).toContain(BRAND_PATHS.git.d);
+    expect(toggle.querySelector('.lucide-file-text')).not.toBeNull();
+    expect(toggle.textContent).toContain('+2');
+    expect(toggle.textContent).toContain('1.30 s');
+  });
+
+  it('renders denied web calls as not sent and hides the denial note in TranscriptStream', () => {
+    const entries: TranscriptEntry[] = [
+      {
+        kind: 'tool',
+        ts: T0 + 100,
+        id: 'd1',
+        name: 'use_tool',
+        title: 'mlx_web__web_search',
+        status: 'failed',
+        input: JSON.stringify({
+          variant: 'UseTool',
+          tool_name: 'mlx_web__web_search',
+          tool_input: { query: 'secret query' },
+        }),
+        endTs: T0 + 200,
+      },
+      { kind: 'user', ts: T0 + 210, text: GMAIL.webDeniedNotes[0], promptIndex: null, note: true },
+    ];
+    const container = mount(
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(TranscriptStream, { sessionId: 'child-2', entries, live: false, model: null }),
+      ),
+    );
+    const text = container.textContent ?? '';
+    expect(text).toContain(CHAT.searchNotSent);
+    expect(text).toContain(CHAT.notAllowed);
+    expect(text).not.toContain(CHAT.searchFailed);
+    expect(text).not.toContain(GMAIL.webDeniedNotes[0]);
+    expect(container.querySelector('.lucide-ban')).not.toBeNull();
+  });
+
+  it('AgentView passes folder through to TranscriptStream for relative paths and formatted web rows', () => {
+    const row: AgentRow = {
+      childId: 'researcher-2',
+      label: 'researcher-2',
+      run: null,
+      phase: null,
+      attempts: ['researcher-2'],
+      at: [0],
+      roster: null,
+      rosterTs: null,
+      continues: null,
+      tokens: null,
+      durationMs: 0,
+      earlier: { turns: 0, toolCalls: 0, durationMs: 0 },
+    };
+    const container = mount(
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(AgentView, {
+          row,
+          attempt: 'researcher-2',
+          feed: {
+            childId: 'researcher-2',
+            request: 1,
+            status: 'ready',
+            live: false,
+            attempts: ['researcher-2'],
+            entries: [{ kind: 'user', ts: T0, text: 'Research MLX', promptIndex: 0 }, ...sampleEntries().slice(0, 4)],
+          },
+          onRetry: () => undefined,
+          onAttempt: () => undefined,
+          place: 'drawer',
+          runName: null,
+          folder: '/work/mlx-node',
+          agentLive: false,
+          live: undefined,
+          asks: [],
+          needs: 0,
+          marks: { allowed: 0, denied: 0 },
+          opens: false,
+          handlers: { onStop: () => undefined, onReview: () => undefined },
+          messaging: {
+            drafts: new Map(),
+            pending: new Map(),
+            onSend: async () => ({ kind: 'close' as const, clear: true }),
+          },
+          fieldTick: 0,
+          titleTick: 0,
+          onBack: () => undefined,
+          onClose: () => undefined,
+          onShowInThread: null,
+          onShowMarks: null,
+          onStep: () => undefined,
+        }),
+      ),
+    );
+    const text = container.textContent ?? '';
+    expect(text).toContain(CHAT.searched);
+    expect(text).toContain('"mlx node guide"');
+    expect(text).toContain('src/app.ts');
+    expect(text).not.toContain('/work/mlx-node/src/app.ts');
+    expect(text).not.toContain('use_tool');
+  });
+
+  it('Transcript (Sessions Detail) renders tool icons and group marks while keeping raw inspector names and inputs', () => {
+    const entries: TranscriptEntry[] = [
+      { kind: 'user', ts: T0, text: 'Inspect tools', promptIndex: 0 },
+      {
+        kind: 'tool',
+        ts: T0 + 100,
+        id: 's1',
+        name: 'read_file',
+        title: 'planner.rs',
+        status: 'completed',
+        input: '{"path":"planner.rs"}',
+        endTs: T0 + 200,
+      },
+      {
+        kind: 'tool',
+        ts: T0 + 250,
+        id: 's2',
+        name: 'run_terminal_command',
+        title: 'git diff',
+        status: 'completed',
+        input: '{"command":"git diff"}',
+        endTs: T0 + 450,
+      },
+      {
+        kind: 'tool',
+        ts: T0 + 500,
+        id: 's3',
+        name: 'use_tool',
+        title: 'mlx_web__web_search',
+        status: 'completed',
+        input: JSON.stringify({
+          variant: 'UseTool',
+          tool_name: 'mlx_web__web_search',
+          tool_input: { query: 'rust' },
+        }),
+        output: searchOutput,
+        endTs: T0 + 800,
+      },
+      {
+        kind: 'tool',
+        ts: T0 + 850,
+        id: 's4',
+        name: 'custom_tool',
+        title: 'Custom action',
+        status: 'completed',
+        input: '{"a":1}',
+        endTs: T0 + 950,
+      },
+      { kind: 'assistant', ts: T0 + 1000, text: 'Done.', endTs: T0 + 1100 },
+      { kind: 'turn-end', ts: T0 + 1100, stopReason: 'end_turn', elapsedMs: 1100 },
+    ];
+    const container = mount(transcript({ entries, turns: [metric(T0)] }));
+
+    // Raw inspector names stay intact in Sessions Detail.
+    const text = container.textContent ?? '';
+    expect(text).toContain('read_file');
+    expect(text).toContain('run_terminal_command');
+    expect(text).toContain('use_tool');
+    expect(text).toContain('custom_tool');
+
+    // Every ToolCall row renders its resolved icon.
+    const rows = [...container.querySelectorAll('[data-tool-group] [data-icon]')];
+    expect(rows).toHaveLength(4);
+    expect(rows[0]!.querySelector('.lucide-file-text')).not.toBeNull();
+    expect([...rows[1]!.querySelectorAll('svg path')].map((p) => p.getAttribute('d'))).toContain(BRAND_PATHS.git.d);
+    expect([...rows[2]!.querySelectorAll('svg path')].map((p) => p.getAttribute('d'))).toContain(BRAND_PATHS.exa.d);
+    expect(rows[3]!.querySelector('.lucide-wrench')).not.toBeNull();
+
+    // ToolCallGroup header carries marks stack and total duration.
+    const toggle = container.querySelector('[data-tool-group] > div > button[aria-expanded]')!;
+    const togglePaths = [...toggle.querySelectorAll('svg path')].map((p) => p.getAttribute('d') ?? '');
+    expect(toggle.querySelector('.lucide-file-text')).not.toBeNull();
+    expect(togglePaths).toContain(BRAND_PATHS.git.d);
+    expect(togglePaths).toContain(BRAND_PATHS.exa.d);
+    expect(toggle.querySelector('.lucide-wrench')).not.toBeNull();
+    expect(toggle.textContent).toContain('700 ms');
+
+    // Expanding read_file still reveals raw JSON input.
+    const readButton = [...container.querySelectorAll('button')].find((b) =>
+      (b.getAttribute('aria-label') ?? '').startsWith('read_file'),
+    ) as HTMLButtonElement;
+    act(() => readButton.click());
+    expect(container.textContent).toContain('{"path":"planner.rs"}');
+  });
+
+  it('ended TranscriptStream marks interrupted web and Gmail calls as not finished, not active', () => {
+    const entries: TranscriptEntry[] = [
+      {
+        kind: 'tool',
+        ts: T0 + 100,
+        id: 'w-cut',
+        name: 'use_tool',
+        title: 'mlx_web__web_search',
+        status: 'in_progress',
+        input: JSON.stringify({
+          variant: 'UseTool',
+          tool_name: 'mlx_web__web_search',
+          tool_input: { query: 'interrupted search' },
+        }),
+      },
+      {
+        kind: 'tool',
+        ts: T0 + 200,
+        id: 'g-cut',
+        name: 'use_tool',
+        title: 'mlx_gmail__gmail_search',
+        status: 'in_progress',
+        input: JSON.stringify({
+          variant: 'UseTool',
+          tool_name: 'mlx_gmail__gmail_search',
+          tool_input: { query: 'from:boss' },
+        }),
+      },
+    ];
+    const render = (live: boolean): ReactElement =>
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(TranscriptStream, { sessionId: 'child-cut', entries, live, model: null }),
+      );
+
+    // Ended stream: neither row looks active; both render data-status="other" and "not finished".
+    const container = mount(render(false));
+    const rows = [...container.querySelectorAll('[data-tool-group] [data-icon]')];
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(row.getAttribute('data-status')).toBe('other');
+      expect(row.textContent).toContain('not finished');
+    }
+    const text = container.textContent ?? '';
+    expect(text).not.toContain(CHAT.searching);
+    expect(text).not.toContain(GMAIL.searching);
+    expect(container.querySelector('[data-status="running"]')).toBeNull();
+
+    // Live stream: both rows render active running state with -ing labels.
+    rerender(render(true));
+    expect(container.querySelectorAll('[data-tool-group] [data-icon][data-status="running"]')).toHaveLength(2);
+    const liveText = container.textContent ?? '';
+    expect(liveText).toContain(CHAT.searching);
+    expect(liveText).toContain(GMAIL.searching);
+  });
+
+  it('failed mlx_web__web_fetch with a plain MCP error string is expandable and shows the error output', () => {
+    const rawError = 'MCP server mlx_web exited with code 1: ECONNRESET';
+    const entries: TranscriptEntry[] = [
+      {
+        kind: 'tool',
+        ts: T0 + 100,
+        id: 'w-err',
+        name: 'use_tool',
+        title: 'mlx_web__web_fetch',
+        status: 'failed',
+        input: JSON.stringify({
+          variant: 'UseTool',
+          tool_name: 'mlx_web__web_fetch',
+          tool_input: { url: 'https://down.example/spec' },
+        }),
+        output: rawError,
+        endTs: T0 + 350,
+      },
+    ];
+    const container = mount(
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(TranscriptStream, { sessionId: 'child-err', entries, live: false, model: null }),
+      ),
+    );
+    expect(container.textContent).toContain(CHAT.readFailed);
+    expect(container.textContent).toContain('down.example');
+    expect(container.textContent).toContain(CHAT.webErrors['provider-error']);
+    expect(container.textContent).not.toContain(rawError);
+
+    const toggle = container.querySelector('button[aria-expanded]') as HTMLButtonElement | null;
+    expect(toggle).not.toBeNull();
+    expect(toggle!.getAttribute('aria-expanded')).toBe('false');
+    act(() => toggle!.click());
+    expect(container.textContent).toContain(rawError);
+  });
+
+  it('completed gmail_draft in TranscriptStream renders draft title and expands to recipients and body', () => {
+    const entries: TranscriptEntry[] = [
+      {
+        kind: 'tool',
+        ts: T0 + 100,
+        id: 'g-draft',
+        name: 'use_tool',
+        title: 'mlx_gmail__gmail_draft',
+        status: 'completed',
+        input: JSON.stringify({
+          variant: 'UseTool',
+          tool_name: 'mlx_gmail__gmail_draft',
+          tool_input: {
+            to: 'sam@example.com',
+            cc: 'pat@example.com',
+            subject: 'Re: Design review',
+            body: 'Thursday afternoon works for me.',
+            threadId: 'th-42',
+          },
+        }),
+        output: formatDraftText('dana@example.com'),
+        endTs: T0 + 320,
+      },
+    ];
+    const container = mount(
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(TranscriptStream, { sessionId: 'child-draft', entries, live: false, model: null }),
+      ),
+    );
+    const collapsed = container.textContent ?? '';
+    expect(collapsed).toContain(GMAIL.draftReply);
+    expect(collapsed).not.toContain(GMAIL.drafting);
+    expect(collapsed).toContain('Re: Design review');
+    expect(collapsed).toContain('sam@example.com');
+    expect(collapsed).not.toContain('Thursday afternoon works for me.');
+
+    const toggle = container.querySelector('button[aria-expanded]') as HTMLButtonElement | null;
+    expect(toggle).not.toBeNull();
+    act(() => toggle!.click());
+    const expanded = container.textContent ?? '';
+    expect(expanded).toContain('dana@example.com');
+    expect(expanded).toContain('sam@example.com');
+    expect(expanded).toContain('pat@example.com');
+    expect(expanded).toContain('Thursday afternoon works for me.');
+  });
+
+  it('clipped Gmail search keeps done status, shows raw output, and renders truncation notice', () => {
+    // Incomplete GMAIL_SEARCH output clipped at transcript's 16 KB cap: parser rejects it (result === null).
+    const clippedSearch = 'GMAIL_SEARCH results=20\nquery: invoice\n\n[1] thread=th1 id=m1\nfrom: Billing';
+    const entries: TranscriptEntry[] = [
+      {
+        kind: 'tool',
+        ts: T0 + 100,
+        id: 'g-clip-search',
+        name: 'use_tool',
+        title: 'mlx_gmail__gmail_search',
+        status: 'completed',
+        input: JSON.stringify({
+          variant: 'UseTool',
+          tool_name: 'mlx_gmail__gmail_search',
+          tool_input: { query: 'invoice' },
+        }),
+        output: clippedSearch,
+        truncated: true,
+        endTs: T0 + 250,
+      },
+    ];
+    const container = mount(
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(TranscriptStream, { sessionId: 'child-clip-s', entries, live: false, model: null }),
+      ),
+    );
+    const row = container.querySelector('[data-icon]')!;
+    expect(row.getAttribute('data-status')).toBe('done');
+    expect(container.textContent).toContain(GMAIL.searched);
+    expect(container.textContent).not.toContain(GMAIL.searchFailed);
+
+    const toggle = container.querySelector('button[aria-expanded]') as HTMLButtonElement | null;
+    expect(toggle).not.toBeNull();
+    act(() => toggle!.click());
+    expect(container.textContent).toContain('from: Billing');
+    expect(container.textContent).toContain('Long fields are truncated for display.');
+  });
+
+  it('clipped Gmail thread that still parses shows the truncation notice when expanded', () => {
+    const parsedThread = `${threadHead('th9', 'Q4 Budget', 1, 1, false)}\n\n${formatMessageBlock(
+      {
+        id: 'm1',
+        from: 'Dana <dana@example.com>',
+        to: 'me@example.com',
+        cc: '',
+        date: '2026-11-01 09:00',
+        attachments: [],
+        text: 'Summary of Q4 numbers.',
+      },
+      1,
+      1,
+    )}`;
+    const entries: TranscriptEntry[] = [
+      {
+        kind: 'tool',
+        ts: T0 + 100,
+        id: 'g-clip-thread',
+        name: 'use_tool',
+        title: 'mlx_gmail__gmail_read',
+        status: 'completed',
+        input: JSON.stringify({
+          variant: 'UseTool',
+          tool_name: 'mlx_gmail__gmail_read',
+          tool_input: { threadId: 'th9' },
+        }),
+        output: parsedThread,
+        truncated: true,
+        endTs: T0 + 280,
+      },
+    ];
+    const container = mount(
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(TranscriptStream, { sessionId: 'child-clip-t', entries, live: false, model: null }),
+      ),
+    );
+    const row = container.querySelector('[data-icon]')!;
+    expect(row.getAttribute('data-status')).toBe('done');
+    expect(container.textContent).toContain(GMAIL.read);
+    expect(container.textContent).toContain('Q4 Budget');
+
+    const toggle = container.querySelector('button[aria-expanded]') as HTMLButtonElement | null;
+    expect(toggle).not.toBeNull();
+    act(() => toggle!.click());
+    expect(container.textContent).toContain('Summary of Q4 numbers.');
+    expect(container.textContent).toContain('Long fields are truncated for display.');
+  });
+
+  it('AgentView labels a child web call awaiting consent as Waiting for you, then Searching, then Searched', () => {
+    const childRow: AgentRow = {
+      childId: 'researcher-3',
+      label: 'researcher-3',
+      run: null,
+      phase: null,
+      attempts: ['researcher-3'],
+      at: [0],
+      roster: null,
+      rosterTs: null,
+      continues: null,
+      tokens: null,
+      durationMs: 0,
+      earlier: { turns: 0, toolCalls: 0, durationMs: 0 },
+    };
+    const webEntry = (status: string, output?: string): TranscriptEntry => ({
+      kind: 'tool',
+      ts: T0 + 100,
+      id: 'w-ask',
+      name: 'use_tool',
+      title: 'mlx_web__web_search',
+      status,
+      input: JSON.stringify({
+        variant: 'UseTool',
+        tool_name: 'mlx_web__web_search',
+        tool_input: { query: 'consent check' },
+      }),
+      ...(output === undefined ? {} : { output, endTs: T0 + 500 }),
+    });
+    const viewOf = (entry: TranscriptEntry, asking: boolean, live: boolean): ReactElement =>
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(AgentView, {
+          row: childRow,
+          attempt: 'researcher-3',
+          feed: {
+            childId: 'researcher-3',
+            request: 1,
+            status: 'ready',
+            live,
+            attempts: ['researcher-3'],
+            entries: [{ kind: 'user', ts: T0, text: 'Look up docs', promptIndex: 0 }, entry],
+          },
+          onRetry: () => undefined,
+          onAttempt: () => undefined,
+          place: 'drawer',
+          runName: null,
+          folder: '/work/mlx-node',
+          agentLive: live,
+          live: undefined,
+          asks: asking
+            ? [
+                {
+                  id: 'ask-1',
+                  child: 'researcher-3',
+                  run: null,
+                  label: 'researcher-3',
+                  title: 'mlx_web__web_search',
+                  access: 'mcp',
+                  openedAt: T0 + 100,
+                  toolCallId: 'w-ask',
+                },
+              ]
+            : [],
+          needs: 0,
+          marks: { allowed: 0, denied: 0 },
+          opens: false,
+          handlers: { onStop: () => undefined, onReview: () => undefined },
+          messaging: {
+            drafts: new Map(),
+            pending: new Map(),
+            onSend: async () => ({ kind: 'close' as const, clear: true }),
+          },
+          fieldTick: 0,
+          titleTick: 0,
+          onBack: () => undefined,
+          onClose: () => undefined,
+          onShowInThread: null,
+          onShowMarks: null,
+          onStep: () => undefined,
+        }),
+      );
+
+    // 1. Open permission ask -> "Waiting for you" with pending status.
+    const container = mount(viewOf(webEntry('in_progress'), true, true));
+    const stream = container.querySelector('[data-agent-stream]')!;
+    expect(stream.querySelector('[data-icon]')?.getAttribute('data-status')).toBe('pending');
+    expect(stream.textContent).toContain(CHAT.webWaiting);
+    expect(stream.textContent).not.toContain(CHAT.searching);
+
+    // 2. Ask settled while call still runs -> "Searching" with running status.
+    rerender(viewOf(webEntry('in_progress'), false, true));
+    expect(stream.querySelector('[data-icon]')?.getAttribute('data-status')).toBe('running');
+    expect(stream.textContent).toContain(CHAT.searching);
+    expect(stream.textContent).not.toContain(CHAT.webWaiting);
+
+    // 3. Call completes -> "Searched" with done status.
+    rerender(viewOf(webEntry('completed', searchOutput), false, false));
+    expect(stream.querySelector('[data-icon]')?.getAttribute('data-status')).toBe('done');
+    expect(stream.textContent).toContain(CHAT.searched);
+  });
+
+  it('reopens a collapsed ToolCallGroup in TranscriptStream when a new asking call arrives', () => {
+    const entries: TranscriptEntry[] = [
+      {
+        kind: 'tool',
+        ts: T0 + 100,
+        id: 't1',
+        name: 'read_file',
+        title: '/work/mlx-node/src/app.ts',
+        status: 'completed',
+        input: JSON.stringify({ path: '/work/mlx-node/src/app.ts' }),
+        output: 'export const x = 1;',
+        endTs: T0 + 200,
+      },
+      {
+        kind: 'tool',
+        ts: T0 + 250,
+        id: 't2',
+        name: 'use_tool',
+        title: 'mlx_web__web_search',
+        status: 'in_progress',
+        input: JSON.stringify({
+          variant: 'UseTool',
+          tool_name: 'mlx_web__web_search',
+          tool_input: { query: 'later consent' },
+        }),
+      },
+    ];
+    const render = (askingCalls?: ReadonlySet<string>): ReactElement =>
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(TranscriptStream, {
+          sessionId: 'child-reopen',
+          entries,
+          live: true,
+          model: null,
+          folder: '/work/mlx-node',
+          askingCalls,
+        }),
+      );
+
+    const container = mount(render());
+    const toggle = container.querySelector('[data-tool-group] > div > button[aria-expanded]') as HTMLButtonElement;
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+
+    // Collapse the group manually.
+    act(() => toggle.click());
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(container.textContent).not.toContain('later consent');
+
+    // A permission request opens for t2 -> the group reopens and shows "Waiting for you".
+    rerender(render(new Set(['t2'])));
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    expect(container.textContent).toContain(CHAT.webWaiting);
+    expect(container.textContent).toContain('"later consent"');
+  });
+
+  it('generic MCP tool calls in TranscriptStream render entry.pictures with detail, strip, input, and output', () => {
+    const entries: TranscriptEntry[] = [
+      {
+        kind: 'tool',
+        ts: T0 + 100,
+        id: 'mcp-img-1',
+        name: 'use_tool',
+        title: 'browser__screenshot',
+        status: 'completed',
+        input: JSON.stringify({
+          variant: 'UseTool',
+          tool_name: 'browser__screenshot',
+          tool_input: { selector: '#chart' },
+        }),
+        output: 'Captured #chart.',
+        pictures: [{ n: 0, mediaType: 'image/png', bytes: 2048 }],
+        endTs: T0 + 350,
+      },
+    ];
+    const container = mount(
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(TranscriptStream, { sessionId: 'child-mcp-pic', entries, live: false, model: null }),
+      ),
+    );
+    expect(container.textContent).toContain(CHAT.pictures.one);
+    const toggle = container.querySelector('button[aria-expanded]') as HTMLButtonElement | null;
+    expect(toggle).not.toBeNull();
+    act(() => toggle!.click());
+    expect(container.querySelector(`ul[aria-label="${CHAT.pictures.label}"]`)).not.toBeNull();
+    expect(container.textContent).toContain('browser__screenshot');
+    expect(container.textContent).toContain('Captured #chart.');
+  });
+
+  it('hook-blocked Gmail tool calls in TranscriptStream show Blocked by hook and expand to the block reason', () => {
+    const entries: TranscriptEntry[] = [
+      {
+        kind: 'tool',
+        ts: T0 + 100,
+        id: 'gmail-blocked-1',
+        name: 'use_tool',
+        title: 'mlx_gmail__gmail_search',
+        status: 'failed',
+        input: JSON.stringify({
+          variant: 'UseTool',
+          tool_name: 'mlx_gmail__gmail_search',
+          tool_input: { query: 'from:finance' },
+        }),
+        blocked: 'mail-guard hook blocked access to finance mail',
+        endTs: T0 + 150,
+      },
+    ];
+    const container = mount(
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(TranscriptStream, { sessionId: 'child-gmail-blocked', entries, live: false, model: null }),
+      ),
+    );
+    expect(container.textContent).toContain(CHAT.hook.blockedWord);
+    expect(container.textContent).toContain(CHAT.hook.blockedBy);
+    const toggle = container.querySelector('button[aria-expanded]') as HTMLButtonElement | null;
+    expect(toggle).not.toBeNull();
+    act(() => toggle!.click());
+    const reason = container.querySelector('[data-blocked]');
+    expect(reason?.textContent).toBe('mail-guard hook blocked access to finance mail');
+  });
+
+  it('truncated web tool calls in TranscriptStream show the truncation notice when expanded', () => {
+    const entries: TranscriptEntry[] = [
+      {
+        kind: 'tool',
+        ts: T0 + 100,
+        id: 'web-trunc-1',
+        name: 'use_tool',
+        title: 'mlx_web__web_fetch',
+        status: 'completed',
+        input: JSON.stringify({
+          variant: 'UseTool',
+          tool_name: 'mlx_web__web_fetch',
+          tool_input: { url: 'https://example.com/long-doc' },
+        }),
+        output: 'Raw clipped web output...',
+        truncated: true,
+        endTs: T0 + 300,
+      },
+    ];
+    const container = mount(
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(TranscriptStream, { sessionId: 'child-web-trunc', entries, live: false, model: null }),
+      ),
+    );
+    const toggle = container.querySelector('button[aria-expanded]') as HTMLButtonElement | null;
+    expect(toggle).not.toBeNull();
+    act(() => toggle!.click());
+    expect(container.textContent).toContain('Long fields are truncated for display.');
+  });
+
+  it('TranscriptStream formats mlx_logins rows with Book/KeyRound marks and Transcript keeps raw names with login icons', () => {
+    const loginId = 'pb_0000c10d';
+    const entries: TranscriptEntry[] = [
+      { kind: 'user', ts: T0, text: 'Sign in', promptIndex: 0 },
+      {
+        kind: 'tool',
+        ts: T0 + 100,
+        id: 'log-list',
+        name: LIST_LOGINS_TOOL,
+        title: LIST_LOGINS_TOOL,
+        status: 'completed',
+        input: JSON.stringify({ site: 'console.example.com' }),
+        output: formatListText([{ id: loginId, title: 'Example Cloud', username: 'alex@example.com' }]),
+        endTs: T0 + 200,
+      },
+      {
+        kind: 'tool',
+        ts: T0 + 300,
+        id: 'log-fill',
+        name: 'use_tool',
+        title: FILL_LOGIN_TOOL,
+        status: 'completed',
+        input: JSON.stringify({
+          variant: 'UseTool',
+          tool_name: FILL_LOGIN_TOOL,
+          tool_input: { id: loginId, reason: 'invoice' },
+        }),
+        output: formatFillText({
+          ok: true,
+          filled: ['username', 'password'],
+          site: 'console.example.com',
+          title: 'Example Cloud',
+        }),
+        endTs: T0 + 1_300,
+      },
+      {
+        kind: 'tool',
+        ts: T0 + 4_000,
+        id: 'log-otp',
+        name: 'use_tool',
+        title: FILL_LOGIN_TOOL,
+        status: 'completed',
+        input: JSON.stringify({
+          variant: 'UseTool',
+          tool_name: FILL_LOGIN_TOOL,
+          tool_input: { id: loginId, reason: 'otp' },
+        }),
+        output: formatFillText({
+          ok: true,
+          filled: ['one-time code'],
+          site: 'console.example.com',
+          title: 'Example Cloud',
+        }),
+        endTs: T0 + 5_300,
+      },
+      { kind: 'assistant', ts: T0 + 6_000, text: 'Signed in.', endTs: T0 + 6_200 },
+      { kind: 'turn-end', ts: T0 + 6_300, stopReason: 'end_turn', elapsedMs: 6_300 },
+    ];
+
+    // TranscriptStream (AgentView) formats LoginRow, merges OTP into fill, and shows Book/KeyRound marks.
+    const streamContainer = mount(
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(TranscriptStream, { sessionId: 'child-logins', entries, live: false, model: null }),
+      ),
+    );
+    const streamToggle = streamContainer.querySelector('[data-tool-group] > div > button[aria-expanded]')!;
+    expect(streamToggle.querySelector('.lucide-book')).not.toBeNull();
+    expect(streamToggle.querySelector('.lucide-key-round')).not.toBeNull();
+    expect(streamToggle.querySelector('.lucide-wrench')).toBeNull();
+    expect(streamContainer.querySelectorAll('[data-tool-group] [data-icon]')).toHaveLength(2);
+    expect(streamContainer.textContent).toContain(fill(CHAT.login.foundOne, { site: 'console.example.com' }));
+    expect(streamContainer.textContent).toContain(
+      `${fill(CHAT.login.signedIn, { site: 'console.example.com', title: 'Example Cloud' })}${fill(CHAT.login.codeLater, { s: 4 })}`,
+    );
+    expect(streamContainer.textContent).not.toContain('use_tool');
+
+    // Transcript (Sessions Detail) keeps raw tool names and all 3 entries, with Book/KeyRound icons.
+    rerender(transcript({ entries, turns: [metric(T0)] }));
+    const rawRows = [...streamContainer.querySelectorAll('[data-tool-group] [data-icon]')];
+    expect(rawRows).toHaveLength(3);
+    expect(rawRows[0]!.querySelector('.lucide-book')).not.toBeNull();
+    expect(rawRows[1]!.querySelector('.lucide-key-round')).not.toBeNull();
+    expect(rawRows[2]!.querySelector('.lucide-key-round')).not.toBeNull();
+    expect(streamContainer.textContent).toContain(LIST_LOGINS_TOOL);
+    expect(streamContainer.textContent).toContain('use_tool');
   });
 });

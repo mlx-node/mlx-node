@@ -26,6 +26,13 @@
 #include <iostream>
 #include <unordered_map>
 #include <mutex>
+#ifndef _WIN32
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #ifdef MLX_NODE_CUDA_ENABLED
 #include <shared_mutex>
 #endif
@@ -173,6 +180,13 @@ inline std::string& mlx_native_error_slot() {
   return slot;
 }
 
+// Process-wide lock serializing C++ `mlx_trace_native_error` size checks,
+// in-place truncations, and appends across all translation units.
+inline std::mutex& mlx_trace_native_error_mutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
 // Test-only: the next eval, read or synchronize entry on this thread throws
 // this text once (`mlx_test_fail_next_native_call`).
 inline std::string& mlx_test_native_failure() {
@@ -219,29 +233,89 @@ using mlx::core::take;
 using mlx::core::transpose;
 using mlx::core::zeros;
 
-inline bool mlx_env_flag_enabled(const char* value) {
-  if (!value) return false;
-  std::string v(value);
-  std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) {
-    return static_cast<char>(std::tolower(c));
-  });
-  return v == "1" || v == "true" || v == "yes" || v == "on";
-}
+// Upper bound on a single inference trace file before truncating in place;
+// matches `MAX_TRACE_FILE_BYTES` in `crates/mlx-core/src/inference_trace.rs`.
+constexpr std::streamoff kMaxTraceFileBytes = 64 * 1024 * 1024;
 
+// Always writes when MLX_INFERENCE_TRACE_FILE is set (even if MLX_INFERENCE_TRACE
+// is unset/off) so class-(b) swallowed C++ exceptions remain observable without
+// enabling the verbose Rust [MLX_TRACE] firehose.
 inline void mlx_trace_native_error(const char* context, const char* detail) {
-  if (!mlx_env_flag_enabled(std::getenv("MLX_INFERENCE_TRACE"))) return;
   const char* path = std::getenv("MLX_INFERENCE_TRACE_FILE");
   if (!path || !*path) return;
-  std::ofstream out(path, std::ios::app);
-  if (!out) return;
-  out << "native_error context=" << (context ? context : "unknown") << " detail=\"";
+  std::string line;
+  line.reserve(64);
+  line += "native_error context=";
+  line += (context ? context : "unknown");
+  line += " detail=\"";
   if (detail) {
     for (const char* p = detail; *p; ++p) {
       char c = *p;
-      out << ((c == '\n' || c == '\r' || c == '"') ? ' ' : c);
+      line.push_back((c == '\n' || c == '\r' || c == '"') ? ' ' : c);
     }
   }
-  out << "\"\n";
+  line += "\"\n";
+
+  std::lock_guard<std::mutex> lock(mlx_trace_native_error_mutex());
+#ifndef _WIN32
+  int fd = ::open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+  if (fd < 0) return;
+  struct FdGuard {
+    int handle;
+    bool locked;
+    ~FdGuard() {
+      if (locked) ::flock(handle, LOCK_UN);
+      ::close(handle);
+    }
+  } guard{fd, false};
+
+  int lock_rc = 0;
+  do {
+    lock_rc = ::flock(fd, LOCK_EX);
+  } while (lock_rc < 0 && errno == EINTR);
+  guard.locked = (lock_rc == 0);
+
+  struct stat st;
+  if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+      static_cast<std::streamoff>(st.st_size) >= kMaxTraceFileBytes) {
+    // Truncate the locked open fd in place (`ftruncate`): serialized under
+    // `flock` with Rust `inference_trace.rs` (`File::lock`), preserves the
+    // inode for persistent O_APPEND handles, and never truncates a replacement
+    // file at `path`.
+    if (::ftruncate(fd, 0) != 0) return;
+  }
+
+  const char* data = line.data();
+  size_t remaining = line.size();
+  while (remaining > 0) {
+    const ssize_t n = ::write(fd, data, remaining);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return;
+    }
+    data += n;
+    remaining -= static_cast<size_t>(n);
+  }
+#else
+  std::ofstream out(path, std::ios::binary | std::ios::app);
+  if (!out) return;
+  out.seekp(0, std::ios::end);
+  const std::streampos end_pos = out.tellp();
+  if (!out) {
+    // Non-seekable target (e.g. FIFO/device): clear failbit and write anyway.
+    out.clear();
+  } else if (end_pos != std::streampos(-1) &&
+             static_cast<std::streamoff>(end_pos) >= kMaxTraceFileBytes) {
+    out.close();
+    {
+      std::ofstream trunc(path, std::ios::binary | std::ios::trunc);
+      if (!trunc) return;
+    }
+    out.open(path, std::ios::binary | std::ios::app);
+    if (!out) return;
+  }
+  out.write(line.data(), static_cast<std::streamsize>(line.size()));
+#endif
 }
 
 inline void mlx_record_native_error(const char* context, const char* detail) {

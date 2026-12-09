@@ -11,18 +11,40 @@ import {
   spokenFolder,
 } from '../ui/src/lib/conversations.js';
 import {
+  bindNewDraftFolderInScope,
+  chooseFolder,
+  chooseFolderInScope,
+  chosenFolder,
+  chosenFolderInScope,
+  conversationPlace,
   defaultPick,
   firstModeDraft,
+  forgetPlaceInScope,
   type ModeDraft,
+  NEW_PLACE,
   type NewPlace,
   newPlace,
   nextModeDraft,
+  pinOpenWorkFolder,
   placeBlock,
+  readDraftInScope,
+  readNewDraftFolder,
+  readNewDraftFolderInScope,
   recentFolders,
+  setDraftHostScope,
+  setOpenWorkPlaceInScope,
+  settleNewPlace,
+  writeDraft,
+  writeDraftInScope,
+  writePending,
 } from '../ui/src/pages/chat/drafts.js';
 import { nextFolded, readFolded, revealed, toReveal, writeFolded } from '../ui/src/pages/chat/work/folds.js';
 
 afterEach(() => {
+  setDraftHostScope('local');
+  writeDraft(NEW_PLACE, '');
+  chooseFolder(null);
+  chooseFolderInScope('remote:studio-1', null);
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
@@ -281,5 +303,206 @@ describe('the place of a new Work conversation', () => {
     });
     expect(nextModeDraft(placed, at({ kind: 'folder', path: '/p/a' }, 'new:2'), id).id).toBe('d3');
     expect(nextModeDraft(placed, { ...at({ kind: 'folder', path: '/p/a' }), mode: 'chat' }, id).id).toBe('d4');
+  });
+
+  // Mutation: drop the latch on list reload → deleting the only conversation of keyring-node silently flips to mlx-node.
+  // Mutation: latch while inactive (Chat tab) → deleting in Chat freezes an unseen Work default.
+  // Mutation: ignore hostScope → switching to a remote host leaks the local latched folder.
+  it('settleNewPlace latches the first concrete default for a visit and resists list reloads, while honoring explicit picks and host switches', () => {
+    const keyring = work('/w/keyring-node', 20);
+    const mlx = work('/w/mlx-node', 10);
+    const base = { choice: null, hostScope: 'local', visit: 'new:1', active: true } as const;
+
+    // Loading and failed states never latch.
+    const loading = settleNewPlace(null, { ...base, list: { rows: undefined, failed: false } });
+    expect(loading).toEqual({ place: { kind: 'loading' }, settled: null });
+    const failed = settleNewPlace(null, { ...base, list: { rows: undefined, failed: true } });
+    expect(failed).toEqual({ place: { kind: 'unset' }, settled: null });
+
+    // Inactive (e.g. Chat screen) never starts a latch.
+    const inactive = settleNewPlace(null, { ...base, active: false, list: { rows: [keyring, mlx], failed: false } });
+    expect(inactive).toEqual({ place: { kind: 'folder', path: '/w/keyring-node' }, settled: null });
+
+    // First concrete default while active on New Work latches keyring-node.
+    const latched = settleNewPlace(null, { ...base, list: { rows: [keyring, mlx], failed: false } });
+    expect(latched.place).toEqual({ kind: 'folder', path: '/w/keyring-node' });
+    expect(latched.settled).not.toBeNull();
+
+    // Deleting the last keyring-node conversation leaves only mlx-node: the active draft keeps keyring-node.
+    const afterDelete = settleNewPlace(latched.settled, { ...base, list: { rows: [mlx], failed: false } });
+    expect(afterDelete.place).toEqual({ kind: 'folder', path: '/w/keyring-node' });
+    expect(afterDelete.settled).toBe(latched.settled);
+
+    // Switching New Work → New Chat → New Work keeps the latch for the same visit and host.
+    const onChat = settleNewPlace(latched.settled, { ...base, active: false, list: { rows: [mlx], failed: false } });
+    expect(onChat.place).toEqual({ kind: 'folder', path: '/w/keyring-node' });
+    expect(onChat.settled).toBe(latched.settled);
+
+    // An explicit choice immediately overrides and clears the latch.
+    const picked = settleNewPlace(latched.settled, {
+      ...base,
+      choice: { kind: 'none' },
+      list: { rows: [mlx], failed: false },
+    });
+    expect(picked).toEqual({ place: { kind: 'none' }, settled: null });
+
+    // A new visit or host switch drops the previous latch.
+    const nextVisit = settleNewPlace(latched.settled, {
+      ...base,
+      visit: 'new:2',
+      list: { rows: [mlx], failed: false },
+    });
+    expect(nextVisit.place).toEqual({ kind: 'folder', path: '/w/mlx-node' });
+    const otherHost = settleNewPlace(latched.settled, {
+      ...base,
+      hostScope: 'remote:studio-1',
+      list: { rows: [], failed: false },
+    });
+    expect(otherHost.place).toEqual({ kind: 'none' });
+  });
+
+  it('conversationPlace extracts reusable Work places and excludes Chat, scratch paths, and broken folders', () => {
+    expect(conversationPlace({ mode: 'work', folder: '/w/keyring-node' })).toEqual({
+      kind: 'folder',
+      path: '/w/keyring-node',
+    });
+    expect(conversationPlace({ mode: 'work', folder: '/Users/me/Portato/2026-11-26-2057', noFolder: true })).toEqual({
+      kind: 'none',
+    });
+    expect(conversationPlace({ mode: 'work', folder: '/w/missing', cwdProblem: 'missing' })).toBeNull();
+    expect(conversationPlace({ mode: 'work', folder: null })).toBeNull();
+    expect(conversationPlace({ mode: 'work', folder: '' })).toBeNull();
+    expect(conversationPlace({ mode: 'chat', folder: '/w/keyring-node' })).toBeNull();
+  });
+
+  it('open Work place pins per host scope and ignores stale cleanup tokens from exiting mounts', () => {
+    const first = Symbol('mount-1');
+    const second = Symbol('mount-2');
+    setDraftHostScope('local');
+    setOpenWorkPlaceInScope('local', first, { kind: 'folder', path: '/w/keyring-node' });
+    setOpenWorkPlaceInScope('local', second, { kind: 'folder', path: '/w/mlx-node' });
+    // Exiting mount 1 must not clear mount 2's active place.
+    setOpenWorkPlaceInScope('local', first, null);
+    pinOpenWorkFolder();
+    expect(chosenFolder()).toEqual({ kind: 'folder', path: '/w/mlx-node' });
+
+    // Switching to another host does not leak local's open place.
+    setDraftHostScope('remote:studio-1');
+    chooseFolder(null);
+    pinOpenWorkFolder();
+    expect(chosenFolder()).toBeNull();
+
+    setOpenWorkPlaceInScope('local', second, null);
+    setDraftHostScope('local');
+  });
+
+  // Mutation: latch while list.refreshing === true -> stale cached folder sticks after initial refresh returns newer folder.
+  it('settleNewPlace does not latch stale cached rows while refreshing, then latches once fresh data arrives', () => {
+    const staleA = work('/w/folder-a', 10);
+    const freshB = work('/w/folder-b', 20);
+    const base = { choice: null, draftChoice: null, hostScope: 'local', visit: 'new:1', active: true } as const;
+
+    // Initial mount serves cached [staleA] while refreshing is true: shows folder-a, does NOT latch.
+    const stale = settleNewPlace(null, { ...base, list: { rows: [staleA], failed: false, refreshing: true } });
+    expect(stale).toEqual({ place: { kind: 'folder', path: '/w/folder-a' }, settled: null });
+
+    // Initial refresh finishes with newer folder-b: updates to folder-b and latches it.
+    const fresh = settleNewPlace(stale.settled, {
+      ...base,
+      list: { rows: [freshB, staleA], failed: false, refreshing: false },
+    });
+    expect(fresh.place).toEqual({ kind: 'folder', path: '/w/folder-b' });
+    expect(fresh.settled).not.toBeNull();
+
+    // Subsequent deletion reload removes folder-b: latch holds folder-b even during and after refresh.
+    const reloading = settleNewPlace(fresh.settled, {
+      ...base,
+      list: { rows: [staleA], failed: false, refreshing: true },
+    });
+    expect(reloading.place).toEqual({ kind: 'folder', path: '/w/folder-b' });
+    const afterReload = settleNewPlace(reloading.settled, {
+      ...base,
+      list: { rows: [staleA], failed: false, refreshing: false },
+    });
+    expect(afterReload.place).toEqual({ kind: 'folder', path: '/w/folder-b' });
+  });
+
+  // Mutation: drop `!input.list.failed` in settleNewPlace -> failed initial refresh latches stale cached folder.
+  it('settleNewPlace does not latch stale cached rows after a failed initial refresh, then updates on retry', () => {
+    const staleA = work('/w/folder-a', 10);
+    const freshB = work('/w/folder-b', 20);
+    const base = { choice: null, draftChoice: null, hostScope: 'local', visit: 'new:2', active: true } as const;
+
+    // Initial refresh fails while useJson retains cached [staleA] (refreshing: false, failed: true).
+    const failedRefresh = settleNewPlace(null, { ...base, list: { rows: [staleA], failed: true, refreshing: false } });
+    expect(failedRefresh).toEqual({ place: { kind: 'folder', path: '/w/folder-a' }, settled: null });
+
+    // A later successful refresh brings newer folder-b -> updates to folder-b and latches it.
+    const recovered = settleNewPlace(failedRefresh.settled, {
+      ...base,
+      list: { rows: [freshB, staleA], failed: false, refreshing: false },
+    });
+    expect(recovered.place).toEqual({ kind: 'folder', path: '/w/folder-b' });
+    expect(recovered.settled).not.toBeNull();
+  });
+
+  it('cancelling the only pending PDF on host switch clears draftWorkPlace for the emptied NEW_PLACE', () => {
+    setDraftHostScope('local');
+    const stop = new AbortController();
+    writePending(NEW_PLACE, 'pdf-1', {
+      id: 'pdf-1',
+      name: 'spec.pdf',
+      done: 0,
+      total: 4,
+      bytes: 1024,
+      startedAt: 100,
+      at: 100,
+      thumbnail: null,
+      stop,
+    });
+    bindNewDraftFolderInScope('local', { kind: 'folder', path: '/w/keyring-node' });
+    expect(readNewDraftFolder()).toEqual({ kind: 'folder', path: '/w/keyring-node' });
+
+    // Switching hosts aborts and clears pending PDFs; NEW_PLACE is now empty so draftWorkPlace must clear too.
+    setDraftHostScope('remote:studio-1');
+    expect(stop.signal.aborted).toBe(true);
+    expect(readNewDraftFolderInScope('local')).toBeNull();
+
+    setDraftHostScope('local');
+    expect(readNewDraftFolder()).toBeNull();
+  });
+
+  it('draftWorkPlace binds to unsent NEW_PLACE content, clears when emptied or overridden, and stays scoped per host', () => {
+    setDraftHostScope('local');
+    // Cannot bind without unsent draft content.
+    bindNewDraftFolderInScope('local', { kind: 'folder', path: '/w/keyring-node' });
+    expect(readNewDraftFolder()).toBeNull();
+
+    writeDraft(NEW_PLACE, 'Fix keyring');
+    bindNewDraftFolderInScope('local', { kind: 'folder', path: '/w/keyring-node' });
+    expect(readNewDraftFolder()).toEqual({ kind: 'folder', path: '/w/keyring-node' });
+    expect(chosenFolder()).toBeNull();
+
+    // Preserved across host switch and isolated from remote host.
+    setDraftHostScope('remote:studio-1');
+    expect(readNewDraftFolder()).toBeNull();
+    chooseFolderInScope('local', { kind: 'folder', path: '/w/local-only' });
+    expect(chosenFolder()).toBeNull();
+    expect(chosenFolderInScope('local')).toEqual({ kind: 'folder', path: '/w/local-only' });
+
+    // Writing to remote scope never touches local; forgetPlaceInScope targets only its scope.
+    writeDraftInScope('remote:studio-1', 'c-r1', 'remote note');
+    forgetPlaceInScope('remote:studio-1', 'c-r1');
+    expect(readDraftInScope('remote:studio-1', 'c-r1')).toBe('');
+    expect(readDraftInScope('local', NEW_PLACE)).toBe('Fix keyring');
+
+    // Back on local: explicit chooseFolderInScope cleared draftWorkPlace; clearing text clears a newly bound one.
+    setDraftHostScope('local');
+    expect(readNewDraftFolder()).toBeNull();
+    chooseFolder(null);
+    bindNewDraftFolderInScope('local', { kind: 'folder', path: '/w/keyring-node' });
+    expect(readNewDraftFolder()).toEqual({ kind: 'folder', path: '/w/keyring-node' });
+    writeDraft(NEW_PLACE, '');
+    expect(readNewDraftFolder()).toBeNull();
   });
 });

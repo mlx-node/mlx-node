@@ -782,17 +782,31 @@ describe('fork-time environment', () => {
   // These latch through a Rust OnceLock on first read. A value absent at fork
   // time can never be supplied afterwards, and writing it later succeeds
   // silently while changing nothing.
-  it('hands the child its trace pair and the engine policy', async () => {
-    const { supervisor } = makeSupervisor();
+  it('hands the child its trace file and the engine policy without forcing verbose tracing', async () => {
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.MLX_INFERENCE_TRACE;
+    const { supervisor } = makeSupervisor({ baseEnv: cleanEnv });
     await supervisor.start();
 
     const seen = await supervisor.request<Record<string, string | null>>({
       op: 'env',
       names: ['MLX_INFERENCE_TRACE', 'MLX_INFERENCE_TRACE_FILE', 'MLX_PAGED_PREFILL_CHUNK_SIZE'],
     });
-    expect(seen.MLX_INFERENCE_TRACE).toBe('1');
+    expect(seen.MLX_INFERENCE_TRACE).toBeNull();
     expect(seen.MLX_INFERENCE_TRACE_FILE).toBe(supervisor.snapshot().traceFile);
     expect(seen.MLX_PAGED_PREFILL_CHUNK_SIZE).toBe('2048');
+  });
+
+  it('passes explicit MLX_INFERENCE_TRACE=1 through to the child while keeping the supervised trace file', async () => {
+    const { supervisor } = makeSupervisor({ baseEnv: { ...process.env, MLX_INFERENCE_TRACE: '1' } });
+    await supervisor.start();
+
+    const seen = await supervisor.request<Record<string, string | null>>({
+      op: 'env',
+      names: ['MLX_INFERENCE_TRACE', 'MLX_INFERENCE_TRACE_FILE'],
+    });
+    expect(seen.MLX_INFERENCE_TRACE).toBe('1');
+    expect(seen.MLX_INFERENCE_TRACE_FILE).toBe(supervisor.snapshot().traceFile);
   });
 
   it('never mutates the supervising process environment', async () => {

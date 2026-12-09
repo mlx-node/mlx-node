@@ -23,14 +23,31 @@ struct Spec {
 const std::vector<array> *try_workspace(Stream stream,
                                         metal::CommandEncoder &encoder,
                                         uint64_t identity,
-                                        const std::vector<Spec> &specs);
+                                        const Spec *specs,
+                                        size_t spec_count);
+
+inline const std::vector<array> *try_workspace(Stream stream,
+                                               metal::CommandEncoder &encoder,
+                                               uint64_t identity,
+                                               const std::vector<Spec> &specs) {
+  return try_workspace(stream, encoder, identity, specs.data(), specs.size());
+}
 
 // Variant with explicit byte budget cap (e.g. 16 MiB for Inkling2 T<=32 MoE).
 const std::vector<array> *try_workspace_capped(Stream stream,
                                                metal::CommandEncoder &encoder,
                                                uint64_t identity,
-                                               const std::vector<Spec> &specs,
+                                               const Spec *specs,
+                                               size_t spec_count,
                                                size_t max_bytes);
+
+inline const std::vector<array> *
+try_workspace_capped(Stream stream, metal::CommandEncoder &encoder,
+                     uint64_t identity, const std::vector<Spec> &specs,
+                     size_t max_bytes) {
+  return try_workspace_capped(stream, encoder, identity, specs.data(),
+                              specs.size(), max_bytes);
+}
 
 // Synchronize before releasing a live profile. Failed synchronization retains
 // it; a destroyed encoder has already synchronized and its profile is reaped.

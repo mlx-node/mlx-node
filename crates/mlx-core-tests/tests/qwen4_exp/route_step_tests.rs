@@ -791,6 +791,7 @@ fn records_residency_info_reads_each_counter() {
         has_mtp: false,
         mtp_banks_resident: false,
         has_draft: false,
+        max_lanes: LANES,
         has_paged_cache: false,
         context_limits: Qwen4ExpContextLimits {
             effective_window_tokens: 0,

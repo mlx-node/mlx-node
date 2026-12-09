@@ -4,8 +4,9 @@ use mlx_core::array::memory::SetCacheLimitError;
 use mlx_core::cache_limit::{
     AppliedCacheLimit, ApplyLogLevel, CACHE_LIMIT_ENV, CacheLimitCoordinator,
     DECODE_CACHE_LIMIT_FLOOR, GIB, GPU_HEADROOM_ENV, MIN_FREELIST_BYTES, ModelCacheProfile,
-    ONE_GIB, PolicyOverride, apply_limit_with, cache_policy, compute_cache_limit, coordinator,
-    decode_cache_limit, estimate_metal_overhead, estimate_user_headroom, recompute_locked_with,
+    ONE_GIB, PolicyOverride, apply_limit_with, cache_policy, compute_cache_limit,
+    compute_cache_limit_with_headroom_for_backend, coordinator, decode_cache_limit,
+    estimate_metal_overhead, estimate_user_headroom, metal_steady_cache_cap, recompute_locked_with,
 };
 
 /// Serializes tests that touch process-global env vars so one test
@@ -249,9 +250,14 @@ fn case1_96gb_wired_36gb_weights() {
     clear_headroom_env();
     // overhead = max(4, 96/20=4.8) = 4.8 GB
     // headroom = max(4, 96/10=9.6) = 9.6 GB
-    // cap = 96 - 36 - 4.8 - 9.6 = 45.6 GB
+    // budget_cap = 96 - 36 - 4.8 - 9.6 = 45.6 GB
+    // On Metal hosts, steady_cap = (96/16).clamp(1, 4) = 4.0 GB caps budget_cap downward.
     let cap = compute_cache_limit(36 * GB, 0, 96 * GB);
-    approx_eq_gb(cap, 45.6);
+    if mlx_core::accelerator::host_has_metal() {
+        approx_eq_gb(cap, 4.0);
+    } else {
+        approx_eq_gb(cap, 45.6);
+    }
 }
 
 #[test]
@@ -260,9 +266,14 @@ fn case2_48gb_wired_36gb_weights() {
     clear_headroom_env();
     // overhead = max(4, 48/20=2.4) = 4 GB (floor)
     // headroom = max(4, 48/10=4.8) = 4.8 GB
-    // cap = 48 - 36 - 4 - 4.8 = 3.2 GB
+    // budget_cap = 48 - 36 - 4 - 4.8 = 3.2 GB
+    // On Metal hosts, steady_cap = (48/16).clamp(1, 4) = 3.0 GB.
     let cap = compute_cache_limit(36 * GB, 0, 48 * GB);
-    approx_eq_gb(cap, 3.2);
+    if mlx_core::accelerator::host_has_metal() {
+        approx_eq_gb(cap, 3.0);
+    } else {
+        approx_eq_gb(cap, 3.2);
+    }
 }
 
 #[test]
@@ -282,9 +293,14 @@ fn case4_192gb_wired_36gb_weights() {
     clear_headroom_env();
     // overhead = max(4, 192/20=9.6) = 9.6 GB
     // headroom = max(4, 192/10=19.2) = 19.2 GB
-    // cap = 192 - 36 - 9.6 - 19.2 = 127.2 GB
+    // budget_cap = 192 - 36 - 9.6 - 19.2 = 127.2 GB
+    // On Metal hosts, steady_cap = (192/16).clamp(1, 4) = 4.0 GB.
     let cap = compute_cache_limit(36 * GB, 0, 192 * GB);
-    approx_eq_gb(cap, 127.2);
+    if mlx_core::accelerator::host_has_metal() {
+        approx_eq_gb(cap, 4.0);
+    } else {
+        approx_eq_gb(cap, 127.2);
+    }
 }
 
 #[test]
@@ -292,9 +308,67 @@ fn case5_192gb_wired_10gb_weights() {
     let _lock = ENV_LOCK.lock().unwrap();
     clear_headroom_env();
     // overhead = 9.6 GB, headroom = 19.2 GB
-    // cap = 192 - 10 - 9.6 - 19.2 = 153.2 GB
+    // budget_cap = 192 - 10 - 9.6 - 19.2 = 153.2 GB
+    // On Metal hosts, steady_cap = 4.0 GB.
     let cap = compute_cache_limit(10 * GB, 0, 192 * GB);
-    approx_eq_gb(cap, 153.2);
+    if mlx_core::accelerator::host_has_metal() {
+        approx_eq_gb(cap, 4.0);
+    } else {
+        approx_eq_gb(cap, 153.2);
+    }
+}
+
+#[test]
+fn non_metal_backend_keeps_full_budget_cap_without_steady_clamp() {
+    // Non-Metal (CPU-only and CUDA) hosts must keep the unclamped budget cap,
+    // while Metal hosts apply the 1..=4 GiB steady-state ceiling.
+    let headroom = 96 * GB / 10; // 9.6 GB
+    let metal_cap =
+        compute_cache_limit_with_headroom_for_backend(36 * GB, 0, 96 * GB, headroom, true);
+    let non_metal_cap =
+        compute_cache_limit_with_headroom_for_backend(36 * GB, 0, 96 * GB, headroom, false);
+    approx_eq_gb(metal_cap, 4.0);
+    approx_eq_gb(non_metal_cap, 45.6);
+}
+
+#[test]
+fn metal_steady_cache_cap_scales_and_clamps_1_to_4_gib() {
+    assert_eq!(metal_steady_cache_cap(0), GB);
+    assert_eq!(metal_steady_cache_cap(16 * GB), GB);
+    assert_eq!(metal_steady_cache_cap(24 * GB), (24 * GB) / 16);
+    assert_eq!(metal_steady_cache_cap(32 * GB), 2 * GB);
+    assert_eq!(metal_steady_cache_cap(48 * GB), 3 * GB);
+    assert_eq!(metal_steady_cache_cap(64 * GB), 4 * GB);
+    assert_eq!(metal_steady_cache_cap(96 * GB), 4 * GB);
+    assert_eq!(metal_steady_cache_cap(192 * GB), 4 * GB);
+}
+
+#[test]
+fn tight_fit_budget_below_steady_cap_is_never_raised() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    clear_headroom_env();
+    // 48 GB wired → steady_cap = 3 GB, overhead = 4 GB, headroom = 4.8 GB.
+    // With 37.5 GB weights, budget_cap = 48 - 37.5 - 4 - 4.8 = 1.7 GB (< 3 GB).
+    let cap = compute_cache_limit(37 * GB + GB / 2, 0, 48 * GB);
+    approx_eq_gb(cap, 1.7);
+}
+
+#[test]
+fn explicit_cache_limit_env_bypasses_metal_steady_cap() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let _env = EnvGuard::set(CACHE_LIMIT_ENV, "16");
+    let coord = CacheLimitCoordinator::new_for_test();
+    let mut state = coord.state_for_test().lock().unwrap();
+    state.profiles.insert(
+        1,
+        ModelCacheProfile {
+            weight_bytes: 10 * GB,
+            cache_limit: None,
+        },
+    );
+    let policy = cache_policy(&state);
+    assert_eq!(policy.limit, Some((16 * GB) as usize));
+    assert!(!policy.allow_decode_limit);
 }
 
 #[test]
@@ -310,10 +384,14 @@ fn wired_zero_falls_back_to_weights_times_one_and_a_half() {
 fn paged_pool_bytes_debit_the_same_wired_budget() {
     let _lock = ENV_LOCK.lock().unwrap();
     clear_headroom_env();
-    let without_pool = compute_cache_limit(36 * GB, 0, 96 * GB);
-    let with_pool = compute_cache_limit(36 * GB, 8 * GB, 96 * GB);
-    assert_eq!(without_pool.saturating_sub(with_pool), 8 * GB);
-    approx_eq_gb(with_pool, 37.6);
+    // Choose weights = 78 GB on 96 GB wired so budget headroom (3.6 GB) sits
+    // below the 4.0 GB Metal steady-state ceiling and pool debits are directly
+    // observable on both Metal and CUDA.
+    let without_pool = compute_cache_limit(78 * GB, 0, 96 * GB);
+    let with_pool = compute_cache_limit(78 * GB, 2 * GB, 96 * GB);
+    assert_eq!(without_pool.saturating_sub(with_pool), 2 * GB);
+    approx_eq_gb(without_pool, 3.6);
+    approx_eq_gb(with_pool, 1.6);
 }
 
 #[test]
@@ -492,39 +570,40 @@ fn registered_pool_bytes_excluding_omits_matching_id() {
 #[test]
 fn headroom_env_overrides_default() {
     let _lock = ENV_LOCK.lock().unwrap();
-    let _env = EnvGuard::set(GPU_HEADROOM_ENV, "20");
-    // overhead (96/20=4.8) = 4.8 GB, headroom forced to 20 GB
-    // cap = 96 - 36 - 4.8 - 20 = 35.2 GB
-    let cap = compute_cache_limit(36 * GB, 0, 96 * GB);
-    approx_eq_gb(cap, 35.2);
+    let _env = EnvGuard::set(GPU_HEADROOM_ENV, "11");
+    // overhead (96/20=4.8) = 4.8 GB, headroom forced to 11 GB
+    // cap = 96 - 78 - 4.8 - 11 = 2.2 GB (< 4 GB Metal steady cap)
+    let cap = compute_cache_limit(78 * GB, 0, 96 * GB);
+    approx_eq_gb(cap, 2.2);
 }
 
 #[test]
 fn headroom_env_zero_is_honoured() {
     let _lock = ENV_LOCK.lock().unwrap();
     let _env = EnvGuard::set(GPU_HEADROOM_ENV, "0");
-    // overhead = 4.8, headroom forced to 0
-    // cap = 96 - 36 - 4.8 - 0 = 55.2 GB
-    let cap = compute_cache_limit(36 * GB, 0, 96 * GB);
-    approx_eq_gb(cap, 55.2);
+    // overhead = 4.8 GB, headroom forced to 0
+    // With 88 GB weights: default 9.6 GB headroom would hit 1 GB floor;
+    // headroom=0 yields 96 - 88 - 4.8 = 3.2 GB (< 4 GB Metal steady cap).
+    let cap = compute_cache_limit(88 * GB, 0, 96 * GB);
+    approx_eq_gb(cap, 3.2);
 }
 
 #[test]
 fn headroom_env_invalid_falls_back_to_default() {
     let _lock = ENV_LOCK.lock().unwrap();
     let _env = EnvGuard::set(GPU_HEADROOM_ENV, "not-a-number");
-    // Invalid → default 10% applies → same as case 1.
-    let cap = compute_cache_limit(36 * GB, 0, 96 * GB);
-    approx_eq_gb(cap, 45.6);
+    // Invalid → default 10% (9.6 GB) applies → 96 - 78 - 4.8 - 9.6 = 3.6 GB.
+    let cap = compute_cache_limit(78 * GB, 0, 96 * GB);
+    approx_eq_gb(cap, 3.6);
 }
 
 #[test]
 fn headroom_env_negative_is_ignored() {
     let _lock = ENV_LOCK.lock().unwrap();
     let _env = EnvGuard::set(GPU_HEADROOM_ENV, "-5");
-    // Negative → rejected → default 10% applies.
-    let cap = compute_cache_limit(36 * GB, 0, 96 * GB);
-    approx_eq_gb(cap, 45.6);
+    // Negative → rejected → default 10% (9.6 GB) applies → 3.6 GB.
+    let cap = compute_cache_limit(78 * GB, 0, 96 * GB);
+    approx_eq_gb(cap, 3.6);
 }
 
 // ── decode-time ceiling policy ────────────────────────────────
@@ -676,7 +755,10 @@ fn cap_set_levels(events: &[(tracing::Level, String)]) -> Vec<tracing::Level> {
 fn apply_limit_log_levels_separate_lifecycle_from_high_frequency_updates() {
     let coord = std::sync::Arc::new(CacheLimitCoordinator::new_for_log_test());
 
-    let (model1, events) = capture_cache_limit_logs(|| coord.register(16 << 20));
+    // Seed model1 at 57 GiB on the 64 GiB wired / 4 GiB overhead test budget
+    // so headroom starts at 3 GiB (< 4 GiB Metal steady cap) and every
+    // subsequent 16 MiB mutation changes the applied cap.
+    let (model1, events) = capture_cache_limit_logs(|| coord.register(57 * GIB));
     let model1_id = model1.id();
     std::mem::forget(model1);
     assert_eq!(cap_set_levels(&events), vec![tracing::Level::INFO]);
@@ -834,7 +916,10 @@ fn live_pool_query_before_update_pool_does_not_swallow_recompute_or_governor_not
     use std::sync::atomic::{AtomicU64, Ordering};
 
     let coord = CacheLimitCoordinator::new_for_log_test();
-    let model = coord.register(4 * GIB);
+    // Seed model weights at 55.5 GiB on the 64 GiB wired / 4 GiB overhead test
+    // budget so headroom stays strictly inside `(1 GiB floor, 4 GiB Metal steady cap)`
+    // across the 1 GiB <-> 3 GiB pool transitions on both Metal and CUDA/CPU.
+    let model = coord.register(55 * GIB + (512 << 20));
     let model_id = model.id();
     std::mem::forget(model);
 
@@ -919,11 +1004,15 @@ fn recompute_reads_live_pool_once_and_recovers_after_dip_and_regrow() {
         wired: 64 * GIB,
         headroom: 0,
     });
-    const HIGH: u64 = 4 * GIB;
+    const HIGH: u64 = 3 * GIB;
     const LOW: u64 = GIB;
 
     let coord = CacheLimitCoordinator::new_for_log_test();
-    let model = coord.register(4 * GIB);
+    // Seed model weights at 55.5 GiB on the 64 GiB wired / 4 GiB overhead test
+    // budget so `cap_at_high` (~1.44..1.5 GiB) and `cap_at_low` (~3.44..3.5 GiB)
+    // both sit strictly inside `(1 GiB floor, 4 GiB Metal steady cap)` on both
+    // Metal and CUDA/CPU.
+    let model = coord.register(55 * GIB + (512 << 20));
     let model_id = model.id();
     std::mem::forget(model);
 

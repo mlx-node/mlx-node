@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use mlx_paged_attn::{ColdCacheFingerprint, ColdCacheManager, DEFAULT_QUEUE_DEPTH};
+use mlx_paged_attn::{ColdCacheFingerprint, ColdCacheManager, ColdStorageMode};
 use sha2::{Digest, Sha256};
 
 #[cfg(not(feature = "test-hooks"))]
@@ -359,12 +359,20 @@ thread_local! {
     /// opens take.
     pub static TEST_WRITER: std::cell::Cell<Option<(usize, u64)>> =
         const { std::cell::Cell::new(None) };
+    /// Storage mode override for tiers opened on this thread in tests.
+    pub static TEST_STORAGE_MODE: std::cell::Cell<Option<ColdStorageMode>> =
+        const { std::cell::Cell::new(None) };
 }
 
+/// Default cold-writer queue depth for [`DiskTier`]: `32` (`>= 2 *
+/// MAX_SEGMENT_WRITE_BATCH` = 32) so the background segmented writer can keep
+/// a full 16-block `pwritev` batch in flight while callers enqueue the next
+/// batch without stalling.
+const DEFAULT_DISK_TIER_QUEUE_DEPTH: usize = 32;
+
 /// The writer's queue depth and its free-space reserve over a volume whose
-/// floor is `floor`. `queue_depth` lets small-page families (e.g. Inkling2)
-/// opt into deeper write-behind pipelining without enlarging global staging
-/// budgets for large-page models.
+/// floor is `floor`. `queue_depth` lets families opt into custom write-behind
+/// pipelining without altering the default.
 #[cfg(not(feature = "test-hooks"))]
 fn writer_shape(queue_depth: Option<usize>, floor: u64) -> (usize, u64) {
     writer_shape_inner(queue_depth, floor)
@@ -381,7 +389,18 @@ fn writer_shape_inner(queue_depth: Option<usize>, floor: u64) -> (usize, u64) {
     if let Some(shape) = TEST_WRITER.with(std::cell::Cell::get) {
         return shape;
     }
-    (queue_depth.unwrap_or(DEFAULT_QUEUE_DEPTH).max(1), floor)
+    (
+        queue_depth.unwrap_or(DEFAULT_DISK_TIER_QUEUE_DEPTH).max(1),
+        floor,
+    )
+}
+
+fn storage_mode() -> ColdStorageMode {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(mode) = TEST_STORAGE_MODE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    ColdStorageMode::from_env_default()
 }
 
 #[cfg(target_os = "macos")]
@@ -2246,7 +2265,13 @@ fn open_temporary(
         queue_depth,
         volume.map_or(0, |volume| disk_floor_bytes(volume.size)),
     );
-    let manager = match ColdCacheManager::open_at(dir.clone(), limit, reserve, depth) {
+    let manager = match ColdCacheManager::open_at_with_mode(
+        dir.clone(),
+        limit,
+        reserve,
+        depth,
+        storage_mode(),
+    ) {
         Ok(manager) => manager,
         Err(error) => {
             remove_locked_dir(&dir, Some(lock));
@@ -2302,9 +2327,12 @@ fn open_persistent(
         volume.map_or(0, |volume| disk_floor_bytes(volume.size)),
     );
     let manager =
-        ColdCacheManager::open_at(dir.clone(), limit, reserve, depth).map_err(|error| {
-            format!("Persistent cache disabled ({error}); this process keeps a temporary cache.")
-        })?;
+        ColdCacheManager::open_at_with_mode(dir.clone(), limit, reserve, depth, storage_mode())
+            .map_err(|error| {
+                format!(
+                    "Persistent cache disabled ({error}); this process keeps a temporary cache."
+                )
+            })?;
     tracing::info!(
         "SSD cache: persistent files in {}, limit {}",
         dir.display(),

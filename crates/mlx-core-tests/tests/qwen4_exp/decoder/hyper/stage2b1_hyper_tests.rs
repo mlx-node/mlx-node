@@ -487,20 +487,87 @@ fn hc_prefill_prologue_closes_m17_to_m64_gap_with_parity() {
         (x, branch, prev_inj)
     };
 
-    // M = 16 stays on `metal_hc_down_inject` (does NOT attach carried prologue).
-    {
-        let (x16, br16, pin16) = build_inputs(16);
-        let (_, carried16) = dec.inject_for_mlp(&x16, &br16, &pin16, 0, true).unwrap();
-        let carried16 = carried16.expect("inject_for_mlp M=16 carries normed");
+    // M = 16, 17, 29, 32 run fused `InjectNormHcDownInject` (carrying
+    // `(down_out, inject_out)`) and are consumed cleanly by both `hyper_rows`
+    // and `hyper_with_norm` (and `normed = None`) with parity against `hyper_ref`.
+    for m in [16i64, 17, 29, 32] {
+        let (x, branch, prev_inj) = build_inputs(m);
+        let (ref_stream, ref_norm) =
+            mlx_core::kernels::qwen4::metal::inject_norm(&x, &branch, &prev_inj, &norm_w, eps)
+                .unwrap()
+                .expect("inject_norm admitted on Metal");
+
+        let (stream, carried_norm) = dec.inject_for_mlp(&x, &branch, &prev_inj, 0, true).unwrap();
+        let carried_norm = carried_norm.expect("inject_for_mlp in 1..=32 must carry normed");
+        let carried_extra = Decoder::carried_hc_prologue_arrays(&carried_norm);
+        assert_eq!(
+            carried_extra.len(),
+            2,
+            "M={m}: fused decode/verify prologue in 1..=32 must carry (down_out, inject_out)"
+        );
+        assert_eq!(
+            max_abs_diff(&stream, &ref_stream),
+            0.0,
+            "M={m}: fused prologue stream must match inject_norm bit-for-bit"
+        );
+        assert_eq!(
+            max_abs_diff(&carried_norm, &ref_norm),
+            0.0,
+            "M={m}: fused prologue normed must match inject_norm bit-for-bit"
+        );
+
+        let (got_mix, got_gate) = dec
+            .hyper_rows(
+                &stream,
+                "layers.0.mlp_hyper_connection",
+                "blk.0.hc_ffn",
+                true,
+                Some(&carried_norm),
+            )
+            .unwrap();
         assert!(
-            Decoder::carried_hc_prologue_arrays(&carried16).is_empty(),
-            "M=16 must stay on metal_hc_down_inject without duplicate prologue"
+            Decoder::carried_hc_prologue_arrays(&carried_norm).is_empty(),
+            "M={m}: hyper_rows must consume carried prologue entry"
+        );
+
+        let nf = ref_norm.astype(DType::Float32).unwrap();
+        let (mix_ref, g_ref) = hyper_ref(&nf, &down_dense, &up_dense, &inj_dense, m, h as i64);
+        let mix_diff = max_abs_diff(&got_mix, &mix_ref);
+        let gate_diff = max_abs_diff(got_gate.as_ref().unwrap(), &g_ref);
+        assert!(
+            mix_diff < 0.04,
+            "M={m} carried hyper_rows mix_diff={mix_diff}"
+        );
+        assert!(
+            gate_diff < 0.03,
+            "M={m} carried hyper_rows gate_diff={gate_diff}"
+        );
+
+        // Norm-only (`normed = None`) entry at M in 1..=32 also fuses `norm` + `hc_down` + `hc_inject`.
+        let (got_nb_mix, got_nb_gate) = dec
+            .hyper_rows(
+                &stream,
+                "layers.0.mlp_hyper_connection",
+                "blk.0.hc_ffn",
+                true,
+                None,
+            )
+            .unwrap();
+        let nb_mix_diff = max_abs_diff(&got_nb_mix, &mix_ref);
+        let nb_gate_diff = max_abs_diff(got_nb_gate.as_ref().unwrap(), &g_ref);
+        assert!(
+            nb_mix_diff < 0.04,
+            "M={m} norm-only hyper_rows mix_diff={nb_mix_diff}"
+        );
+        assert!(
+            nb_gate_diff < 0.03,
+            "M={m} norm-only hyper_rows gate_diff={nb_gate_diff}"
         );
     }
 
-    // M = 17, 29, 64 run fused prologue (`inject_norm` + `hc_inject` + scale,
+    // M = 33, 48, 64 run fused prefill prologue (`inject_norm` + `hc_inject` + scale,
     // without wasted INT8 quantize buffers) and match `inject_norm` + `hyper_ref`.
-    for m in [17i64, 29, 64] {
+    for m in [33i64, 48, 64] {
         let (x, branch, prev_inj) = build_inputs(m);
         let (ref_stream, ref_norm) =
             mlx_core::kernels::qwen4::metal::inject_norm(&x, &branch, &prev_inj, &norm_w, eps)
@@ -513,7 +580,7 @@ fn hc_prefill_prologue_closes_m17_to_m64_gap_with_parity() {
         assert_eq!(
             carried_extra.len(),
             1,
-            "M={m}: prologue in 17..=64 must carry only inject_out (no wasted xq/x_sa)"
+            "M={m}: prologue in 33..=64 must carry only inject_out (no wasted xq/x_sa)"
         );
         assert_eq!(
             max_abs_diff(&stream, &ref_stream),

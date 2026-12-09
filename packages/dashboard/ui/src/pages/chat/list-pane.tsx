@@ -29,7 +29,7 @@ import {
 } from '../../lib/conversations';
 import { useHomeDir } from '../../lib/home-dir';
 import { scratchShown, tildePath } from '../../lib/paths';
-import { deleteContent } from './conversation-actions';
+import { deleteContent, type DeleteTarget } from './conversation-actions';
 import type { FolderPick } from './drafts';
 import {
   nextFolded,
@@ -60,7 +60,8 @@ export interface ListPaneProps {
   searchRef: RefObject<HTMLInputElement | null>;
   onOpen: (id: string) => void;
   onRename: (item: ConversationItem) => void;
-  onDeleted: (id: string) => void;
+  onDeleted: (item: DeleteTarget) => void;
+  onBeforeDelete?: (item: DeleteTarget) => ((ok: boolean) => void) | void;
   onRetry: () => void;
   /** A folder header's "+": the New Work screen in that folder. */
   onNewIn: (pick: FolderPick) => void;
@@ -265,6 +266,7 @@ export function ListPane(props: ListPaneProps): ReactElement {
                   noFolder: item.noFolder === true,
                 },
                 props.onDeleted,
+                props.onBeforeDelete,
               )}
             />
           );

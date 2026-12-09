@@ -704,44 +704,80 @@ impl ColdTierWalk<'_> {
         // because the per-block restore cost is what decides whether reuse pays
         // at all — a block restored slower than the prefill that would have
         // recomputed it is a loss no coverage can fix.
+        // Coalesce contiguous runs of cold-hit blocks into batched segment
+        // reads (`ColdCacheManager::load_restore_run`, up to 4 MiB per read),
+        // batched pool uploads (`LayerKVPool::write_blocks_all_layers`), and
+        // batched prefix publications (`BlockAllocator::publish_restored_prefix_batch`).
+        //
+        // Derive keys in bounded windows, stopping right after the first key
+        // absent from the in-memory index (including that absent key so
+        // `restore_blocks_run` records the exact miss and handles any
+        // concurrent writer commit race without wasting key derivations on a
+        // cold prompt).
+        const RESTORE_WINDOW_BLOCKS: usize = 256;
         let restore_started = Instant::now();
-        while idx < limit {
-            let Some(extra_keys) = extra_keys_for(idx) else {
-                break;
-            };
-            let toks = &lookup_tokens[idx * bs..(idx + 1) * bs];
-            let key = mlx_paged_attn::ColdCacheKey::chain(
-                mlx_paged_attn::ColdGroup::Kv,
-                self.cold.fingerprint,
-                parent_key,
-                toks,
-                extra_keys,
-                cache_salt,
-                idx,
-            );
-            let identity = mlx_paged_attn::RestorePrefixIdentity {
-                hot_hash: hot[idx],
-                tokens: toks.to_vec(),
-                parent_hot_hash: if idx == 0 { 0 } else { hot[idx - 1] },
-                extra_keys: extra_keys.to_vec(),
-                cache_salt,
-                block_index: idx,
-            };
-            #[cfg(any(test, feature = "test-hooks"))]
-            SYNC_RESTORE_BLOCKS.with(|count| count.set(count.get() + 1));
-            match self.cold.manager.restore_block(
-                self.pool,
-                self.allocator,
-                key,
-                self.cold.fingerprint,
-                &identity,
-            ) {
-                Some(block) => {
-                    restored.push(block);
-                    parent_key = Some(key);
-                    idx += 1;
+        let mut window_keys: Vec<mlx_paged_attn::ColdCacheKey> = Vec::new();
+        let mut window_identities: Vec<mlx_paged_attn::RestorePrefixIdentity> = Vec::new();
+        'walk: while idx < limit {
+            window_keys.clear();
+            window_identities.clear();
+            let window_end = limit.min(idx.saturating_add(RESTORE_WINDOW_BLOCKS));
+            let mut next_parent = parent_key;
+            for pos in idx..window_end {
+                let Some(extra_keys) = extra_keys_for(pos) else {
+                    break;
+                };
+                let toks = &lookup_tokens[pos * bs..(pos + 1) * bs];
+                let key = mlx_paged_attn::ColdCacheKey::chain(
+                    mlx_paged_attn::ColdGroup::Kv,
+                    self.cold.fingerprint,
+                    next_parent,
+                    toks,
+                    extra_keys,
+                    cache_salt,
+                    pos,
+                );
+                window_keys.push(key);
+                window_identities.push(mlx_paged_attn::RestorePrefixIdentity {
+                    hot_hash: hot[pos],
+                    tokens: toks.to_vec(),
+                    parent_hot_hash: if pos == 0 { 0 } else { hot[pos - 1] },
+                    extra_keys: extra_keys.to_vec(),
+                    cache_salt,
+                    block_index: pos,
+                });
+                next_parent = Some(key);
+                if !self.cold.manager.contains(&key) {
+                    break;
                 }
-                None => break,
+            }
+            if window_keys.is_empty() {
+                break;
+            }
+            let mut cursor = 0usize;
+            while cursor < window_keys.len() {
+                let (batch, stopped) = self.cold.manager.restore_blocks_run(
+                    self.pool,
+                    self.allocator,
+                    &window_keys[cursor..],
+                    self.cold.fingerprint,
+                    &window_identities[cursor..],
+                );
+                let landed = batch.len();
+                #[cfg(any(test, feature = "test-hooks"))]
+                {
+                    let attempted = landed.saturating_add(usize::from(stopped));
+                    SYNC_RESTORE_BLOCKS.with(|count| count.set(count.get() + attempted as u64));
+                }
+                if landed > 0 {
+                    restored.extend(batch);
+                    parent_key = Some(window_keys[cursor + landed - 1]);
+                    idx += landed;
+                    cursor += landed;
+                }
+                if stopped || landed == 0 {
+                    break 'walk;
+                }
             }
         }
         if inference_trace_enabled() {

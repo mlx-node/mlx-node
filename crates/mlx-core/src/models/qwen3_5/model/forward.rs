@@ -102,7 +102,11 @@ pub fn chunked_prefill_with_size(
         },
         |ctx| {
             fwd::async_eval_layer_caches(&*ctx.2);
-            crate::array::clear_cache();
+            if crate::accelerator::cuda_ops_available() {
+                crate::array::clear_cache();
+            } else {
+                crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
+            }
             Ok(fwd::ChunkBarrier::Submitted)
         },
     )
@@ -852,23 +856,36 @@ impl Qwen35Inner {
         // auto-evicts the Metal pool. Keep a size gate for hosts where the
         // coordinator cap is loose.
         let cc_start = std::time::Instant::now();
-        let cache_bytes = crate::array::get_cache_memory();
-        let caps = crate::accelerator::caps();
-        let should_clear = if crate::accelerator::cuda_ops_available()
-            && caps.is_unified_memory
-            && caps.total_device_bytes > 0
-        {
-            let active_plus_cache = crate::array::get_active_memory() + cache_bytes;
-            let threshold = (caps.total_device_bytes.saturating_mul(3) / 4) as f64;
-            active_plus_cache > threshold
+        if crate::accelerator::cuda_ops_available() {
+            let cache_bytes = crate::array::get_cache_memory();
+            let caps = crate::accelerator::caps();
+            let should_clear = if caps.is_unified_memory && caps.total_device_bytes > 0 {
+                let active_plus_cache = crate::array::get_active_memory() + cache_bytes;
+                let threshold = (caps.total_device_bytes.saturating_mul(3) / 4) as f64;
+                active_plus_cache > threshold
+            } else {
+                cache_bytes > CLEF_CLEAR_CACHE_THRESHOLD_BYTES as f64
+            };
+            if should_clear {
+                crate::array::clear_cache();
+                if timing {
+                    eprintln!(
+                        "[clef] clear_cache: {:?} (pool {cache_bytes:.0}B > threshold)",
+                        cc_start.elapsed()
+                    );
+                }
+            }
         } else {
-            cache_bytes > CLEF_CLEAR_CACHE_THRESHOLD_BYTES as f64
-        };
-        if should_clear {
-            crate::array::clear_cache();
-            if timing {
+            let cache_bytes = timing.then(crate::array::get_cache_memory);
+            let freed = crate::array::trim_cache_if_above(
+                CLEF_CLEAR_CACHE_THRESHOLD_BYTES,
+                CLEF_CLEAR_CACHE_THRESHOLD_BYTES / 2,
+            );
+            if freed > 0
+                && let Some(cache_bytes) = cache_bytes
+            {
                 eprintln!(
-                    "[clef] clear_cache: {:?} (pool {cache_bytes:.0}B > threshold)",
+                    "[clef] trim_cache: {:?} (freed {freed}B, pool {cache_bytes:.0}B > threshold)",
                     cc_start.elapsed()
                 );
             }

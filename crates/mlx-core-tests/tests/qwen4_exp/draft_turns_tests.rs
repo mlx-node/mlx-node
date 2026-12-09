@@ -186,6 +186,23 @@ fn objects(root: &Root) -> Vec<(String, Vec<u8>)> {
     out
 }
 
+/// Every `.coldseg` segment file of the one namespace under `root`: name and
+/// bytes, by name.
+fn segments(root: &Root) -> Vec<(String, Vec<u8>)> {
+    let mut out: Vec<(String, Vec<u8>)> = std::fs::read_dir(root.namespace())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".coldseg"))
+        .map(|name| {
+            let bytes = std::fs::read(root.namespace().join(&name)).unwrap();
+            (name, bytes)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
 /// An object file's header (its JSON; a block's metadata map has no fixed
 /// key order) and the bytes after it.
 fn object_parts(bytes: &[u8]) -> (serde_json::Value, &[u8]) {
@@ -305,6 +322,9 @@ struct PersistentCacheBaseline {
     plain3: Turn,
     namespace: String,
     plain_files: Vec<(String, Vec<u8>)>,
+    plain_segments: Vec<(String, Vec<u8>)>,
+    kv_fingerprint: mlx_paged_attn::ColdCacheFingerprint,
+    kv_layout: mlx_paged_attn::ColdCacheLayout,
     want_b: RowsSnapshot,
     want3: RowsSnapshot,
 }
@@ -340,6 +360,25 @@ fn persistent_cache_baseline() -> &'static PersistentCacheBaseline {
         settle(&mut plain.state.inner);
         assert_eq!(b.cached as usize, RESTORED, "plain: b restores a1's state");
         assert_eq!(a2.cached as usize, h1.len(), "plain: a2 resumes its row");
+        let kv_fingerprint = disk(&plain.state.inner).tier().kv_fingerprint;
+        let pool = plain
+            .state
+            .inner
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .layer_kv_pool();
+        let (key_bytes, value_bytes) = pool.block_blob_bytes().unwrap();
+        let kv_layout = mlx_paged_attn::ColdCacheLayout {
+            block_size: pool.block_size(),
+            num_layers: pool.num_layers() as u32,
+            num_kv_heads: pool.config().num_kv_heads,
+            head_size: pool.config().head_size,
+            cache_dtype: format!("{:?}", pool.cache_dtype()),
+            key_bytes_per_layer: usize::try_from(key_bytes).unwrap(),
+            value_bytes_per_layer: usize::try_from(value_bytes).unwrap(),
+        };
         drop(plain);
 
         let namespace = plain_root
@@ -349,6 +388,7 @@ fn persistent_cache_baseline() -> &'static PersistentCacheBaseline {
             .to_string_lossy()
             .into_owned();
         let plain_files = objects(&plain_root);
+        let plain_segments = segments(&plain_root);
 
         let third = concat(&[&h1, &prompt(5, 29)]);
         let mut reference = Driver::new(on_disk(model(), &plain_root));
@@ -380,6 +420,9 @@ fn persistent_cache_baseline() -> &'static PersistentCacheBaseline {
             plain3: plain3.turn,
             namespace,
             plain_files,
+            plain_segments,
+            kv_fingerprint,
+            kv_layout,
             want_b,
             want3,
         }
@@ -660,6 +703,39 @@ fn keeps_the_persistent_cache(rule: bool, early: bool) {
 
     let plain_copy = Root::new();
     plain_copy.seed_namespace(&base.namespace, plain_files);
+    plain_copy.seed_namespace(&base.namespace, &base.plain_segments);
+    let drafted_reader = mlx_paged_attn::ColdSourceReader::open(&drafted_root.namespace()).unwrap();
+    let plain_reader = mlx_paged_attn::ColdSourceReader::open(&plain_copy.namespace()).unwrap();
+    let kv_keys = |reader: &mlx_paged_attn::ColdSourceReader| -> Vec<mlx_paged_attn::ColdCacheKey> {
+        reader
+            .entries()
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.group == mlx_paged_attn::ColdGroup::Kv)
+            .map(|entry| entry.key)
+            .collect()
+    };
+    let drafted_kv_keys = kv_keys(&drafted_reader);
+    let plain_kv_keys = kv_keys(&plain_reader);
+    assert!(!plain_kv_keys.is_empty(), "the plain turns wrote KV blocks");
+    assert_eq!(
+        drafted_kv_keys, plain_kv_keys,
+        "the drafted turns' KV blocks: keys"
+    );
+    for key in plain_kv_keys {
+        let got = drafted_reader
+            .read_block(key, base.kv_fingerprint, &base.kv_layout)
+            .unwrap_or_else(|| panic!("drafted store missing KV block {}", key.to_hex()));
+        let want = plain_reader
+            .read_block(key, base.kv_fingerprint, &base.kv_layout)
+            .unwrap_or_else(|| panic!("plain store missing KV block {}", key.to_hex()));
+        assert_eq!(
+            got,
+            want,
+            "KV block {}: drafted store must match plain store",
+            key.to_hex()
+        );
+    }
     // `early` changes only the drafted store, so the plain store's run is the
     // one `drafted_turns_keep_the_persistent_cache` already makes.
     for (name, root, attach) in [

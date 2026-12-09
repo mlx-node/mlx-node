@@ -57,6 +57,8 @@ export interface AgentAsk {
   access: 'bash' | 'edit' | 'mcp' | 'other';
   /** Host clock when the card opened. */
   openedAt: number;
+  /** The child's tool call id waiting on this request, when known. */
+  toolCallId?: string;
 }
 
 /** A row's state: `unfinished` has no end and nothing runs it any more. */

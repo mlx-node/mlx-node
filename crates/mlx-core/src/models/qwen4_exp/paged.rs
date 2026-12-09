@@ -60,26 +60,50 @@ pub fn try_lock_pool_growth_for_test() -> bool {
     crate::cache_limit::pool_growth_lock().try_lock().is_ok()
 }
 
-/// The pool of the memory plan: it starts at the runway and grows by
-/// extents to the plan's pages, each growth probed against `ceiling`.
+/// Geometric KV pool growth step cap scaled to the planned pool budget.
+///
+/// Tight pools (`< 16 GiB`) preserve the `8 * extent` (~1 GiB) step cap;
+/// high-RAM pools (`>= 16 GiB`, `>= 32 GiB`) scale up to `16 * extent`
+/// (~2 GiB) and `32 * extent` (~4 GiB) while `try_grow_pool` still clamps by
+/// `max_num_blocks` and steps down under tight memory probes.
+#[inline]
+fn geometric_max_step_blocks(extent: u32, max_blocks: u32, bytes_per_block: u64) -> u32 {
+    const GIB: u64 = 1u64 << 30;
+    let max_pool_bytes = u64::from(max_blocks).saturating_mul(bytes_per_block);
+    let mult = if max_pool_bytes >= 32 * GIB {
+        32
+    } else if max_pool_bytes >= 16 * GIB {
+        16
+    } else {
+        8
+    };
+    extent.saturating_mul(mult)
+}
+
+/// The pool of the memory plan: it starts at the planned initial blocks
+/// (at least `runway_blocks`, at most `max_blocks`), shrinks under pressure
+/// down to `runway_blocks`, and grows by extents to `max_blocks`, each growth
+/// probed against `ceiling`.
 pub fn create(
     config: &super::config::Config,
     plan: &crate::engine::memory_plan::PoolPlan,
     ceiling: u64,
 ) -> Result<PagedKVCacheAdapter> {
     let cfg = pool_config(config, plan.max_blocks)?;
-    let mut adapter = build(config, cfg, plan.runway_blocks, plan.max_blocks)?;
+    let initial = plan
+        .initial_blocks
+        .max(plan.runway_blocks)
+        .min(plan.max_blocks);
+    let mut adapter = build(config, cfg, initial, plan.max_blocks)?;
     if plan.runway_blocks < plan.max_blocks {
-        let extent = crate::models::qwen3_5::dflash2_decode::runway_pool_extent_blocks(
-            adapter.bytes_per_block().map_err(Error::from_reason)?,
-        );
-        let max_step =
-            if plan.max_blocks >= 4096 && adapter.layer_kv_pool().is_zero_copy_resizable() {
-                extent.saturating_mul(16)
-            } else {
-                extent.saturating_mul(8)
-            };
+        let bpb = adapter.bytes_per_block().map_err(Error::from_reason)?;
+        let extent = crate::models::qwen3_5::dflash2_decode::runway_pool_extent_blocks(bpb);
+        let mut max_step = geometric_max_step_blocks(extent, plan.max_blocks, bpb);
+        if plan.max_blocks >= 4096 && adapter.layer_kv_pool().is_zero_copy_resizable() {
+            max_step = max_step.max(extent.saturating_mul(16));
+        }
         adapter.set_extent_growth_geometric(extent, max_step);
+        adapter.set_extent_runway_blocks(plan.runway_blocks);
     }
     adapter.set_memory_ceiling(ceiling);
     Ok(adapter)
@@ -96,14 +120,15 @@ pub fn create_with_blocks(
     build(config, cfg, initial, max)
 }
 
-/// A fixture's pool of four sequences of its trained window (at most
-/// 32,768 tokens) within 1 GiB, at that size from the start.
+/// A fixture's pool of up to `MAX_LANES` sequences of its trained window
+/// (at most 32,768 tokens) within 1 GiB, at that size from the start.
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn create_fixture(config: &super::config::Config) -> Result<PagedKVCacheAdapter> {
     let (_, bytes_per_block) = pool_block(config)?;
-    let count = ((1u64 << 30) / bytes_per_block.max(1))
-        .min(u64::from(config.max_position_embeddings.min(32_768) as u32).div_ceil(32) * 4)
-        as u32;
+    let count = ((1u64 << 30) / bytes_per_block.max(1)).min(
+        u64::from(config.max_position_embeddings.min(32_768) as u32).div_ceil(32)
+            * super::MAX_LANES as u64,
+    ) as u32;
     create_with_blocks(config, count, count)
 }
 
@@ -181,7 +206,7 @@ fn pool_config(
         num_kv_heads: config.num_key_value_heads as u32,
         num_layers: super::load_plan::full_attention_layers(config) as u32,
         max_seq_len: Some(config.served_context_tokens()),
-        max_batch_size: Some(4),
+        max_batch_size: Some(super::MAX_LANES as u32),
     };
     cfg.validate().map_err(Error::from_reason)?;
     Ok(cfg)
@@ -223,6 +248,41 @@ fn build(
 
 thread_local! {
     static BASE_GPU_STREAM: std::cell::Cell<Option<Stream>> = const { std::cell::Cell::new(None) };
+    /// Per-`Inner` truthfulness latch for
+    /// [`HybridSchedulerBackend::prefill_slice_already_synchronized`]:
+    /// `true` ONLY when the just-finished scheduled prefill slice actually
+    /// completed a blocking GPU eval/sync with no post-eval async GPU work,
+    /// no lazy GDN state arrays, and no pending unsubmitted KV writes.
+    ///
+    /// Stores a `Weak<prefix_disk::Telemetry>` token alongside the `Inner`
+    /// address so dropping an `Inner` and allocating a fresh one at the same
+    /// address can never trigger pointer-ABA reuse.
+    static LAST_PREFILL_SLICE_SYNCHRONIZED: std::cell::RefCell<
+        std::collections::HashMap<usize, std::sync::Weak<super::prefix_disk::Telemetry>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn set_last_prefill_slice_synchronized(inner: &Inner, synchronized: bool) {
+    let key = std::ptr::from_ref(inner) as usize;
+    LAST_PREFILL_SLICE_SYNCHRONIZED.with(|map| {
+        let mut map = map.borrow_mut();
+        map.retain(|_, weak| weak.strong_count() > 0);
+        if synchronized {
+            map.insert(key, Arc::downgrade(&inner.telemetry));
+        } else {
+            map.remove(&key);
+        }
+    });
+}
+
+fn get_last_prefill_slice_synchronized(inner: &Inner) -> bool {
+    let key = std::ptr::from_ref(inner) as usize;
+    let token_ptr = Arc::as_ptr(&inner.telemetry);
+    LAST_PREFILL_SLICE_SYNCHRONIZED.with(|map| {
+        map.borrow()
+            .get(&key)
+            .is_some_and(|weak| weak.strong_count() > 0 && weak.as_ptr() == token_ptr)
+    })
 }
 
 fn record_base_gpu_stream(stream: Stream) {
@@ -488,6 +548,7 @@ impl PagedBackend for Inner {
     /// durable `StateClass::Ordinary` and extends SSD write-behind so follow-up
     /// turns after peer eviction resume through the assistant reply + tool calls.
     fn finalize_paged_turn(&mut self, reuse: bool, _salt: u64) {
+        set_last_prefill_slice_synchronized(self, false);
         self.preserve_warm_paged_on_abort = false;
         self.preserve_warm_ssd_on_abort = None;
         self.turn_explicit_max_new_tokens = None;
@@ -629,6 +690,7 @@ impl PagedBackend for Inner {
     /// once its blocks were registered. Unpromoted rolling decode checkpoints
     /// are retired without touching prefill / `BP1` / `BP2` anchors.
     fn abort_paged_turn(&mut self) {
+        set_last_prefill_slice_synchronized(self, false);
         self.turn_explicit_max_new_tokens = None;
         let seq = self.active_seq.unwrap_or(0);
         let preserve_warm_paged = std::mem::take(&mut self.preserve_warm_paged_on_abort);
@@ -3141,6 +3203,11 @@ impl Inner {
         }
         self.prefix_states.end_turn(seq);
         if let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.decoder.paged.as_mut()) {
+            // Always run `step_now` at turn close so closed cursors, blocks
+            // beyond `MAX_PINNED_BLOCKS`, and due state points never strand or
+            // accumulate under exclusive or overlapping Metal turns. On macOS
+            // `StorageModeShared`, `PoolBlocks` pins blocks asynchronously onto
+            // `qwen4-prefix-parker` without copying KV bytes on `mlx-model`.
             disk.step_now(&mut self.prefix_states.store, adapter);
         }
         self.telemetry.sync(&self.prefix_states);
@@ -3516,41 +3583,43 @@ impl Inner {
 
     /// A pass of `seq` ended at row `end`; `cut_ok` tells whether it was the
     /// pass a cold prefill runs there. A planned point there is published
-    /// while every pass so far was.
-    fn reach_prefix_point(&mut self, seq: SeqId, end: usize, cut_ok: bool) {
+    /// while every pass so far was. Returns `true` if `cell_from_caches` /
+    /// `Decoder::cell*` submitted GPU work.
+    fn reach_prefix_point(&mut self, seq: SeqId, end: usize, cut_ok: bool) -> bool {
         let Some(turn) = self.prefix_states.turns.get_mut(&seq) else {
-            return;
+            return false;
         };
         let Some(point) = turn.reach(end, cut_ok) else {
-            return;
+            return false;
         };
         if !turn.canonical {
             self.prefix_states.counters.refused_off_grid += 1;
-            return;
+            return false;
         }
-        self.publish_prefix_point(seq, point);
+        self.publish_prefix_point(seq, point)
     }
 
     /// An interior point of `seq` captured in-kernel during a single-pass
     /// Metal prefill (`row < pass_end`) is published using `ckpt_caches`.
+    /// Returns `true` if `cell_from_caches` submitted GPU work.
     fn reach_interior_prefix_point(
         &mut self,
         seq: SeqId,
         row: usize,
         cut_ok: bool,
         ckpt_caches: Vec<super::decoder::LayerCache>,
-    ) {
+    ) -> bool {
         let Some(turn) = self.prefix_states.turns.get_mut(&seq) else {
-            return;
+            return false;
         };
         let Some(point) = turn.reach(row, cut_ok) else {
-            return;
+            return false;
         };
         if !turn.canonical {
             self.prefix_states.counters.refused_off_grid += 1;
-            return;
+            return false;
         }
-        self.publish_prefix_point_with_caches(seq, point, Some(&ckpt_caches));
+        self.publish_prefix_point_with_caches(seq, point, Some(&ckpt_caches))
     }
 
     /// Splash `Engine::publishReachedStateBoundaries` for one point: the
@@ -3561,8 +3630,8 @@ impl Inner {
     /// point is in use until the turn ends. A block already cached under its
     /// pass key came from the same pass over the same tokens, so the cache
     /// keeping the first one gives this state the rows it was computed on.
-    fn publish_prefix_point(&mut self, seq: SeqId, point: prefix_state::Point) {
-        self.publish_prefix_point_with_caches(seq, point, None);
+    fn publish_prefix_point(&mut self, seq: SeqId, point: prefix_state::Point) -> bool {
+        self.publish_prefix_point_with_caches(seq, point, None)
     }
 
     fn publish_prefix_point_with_caches(
@@ -3570,25 +3639,25 @@ impl Inner {
         seq: SeqId,
         point: prefix_state::Point,
         pre_captured: Option<&[super::decoder::LayerCache]>,
-    ) {
+    ) -> bool {
         use crate::models::qwen3_5::dflash2_state::store::{Lineage, StateClass, lineage_bytes};
         let row = point.row;
         let blocks = row / prefix_state::BLOCK_ROWS;
         let grid = self.decoder.prefill_slice_size();
         let Some(adapter) = self.decoder.paged.as_ref() else {
-            return;
+            return false;
         };
         // Prune before registering: a state whose chain lost a block must
         // be gone before that hash can be registered again by another run.
         self.prefix_states.prune(adapter, grid);
         let Some(turn) = self.prefix_states.turns.get_mut(&seq) else {
-            return;
+            return false;
         };
         let is_media = turn.is_media;
         if turn.chain.len() < blocks || turn.keys.len() < blocks {
             self.prefix_states.counters.refused_register += 1;
             turn.canonical = false;
-            return;
+            return false;
         }
         // Under pass-invariant media keys, a checkpoint strictly before the
         // first image block carries pure-text `extra_keys` (all empty), so its
@@ -3603,13 +3672,13 @@ impl Inner {
         let need = cell_bytes.saturating_add(lineage_bytes(row, blocks));
         let Some((idle_victims, victims, freed)) = self.plan_state_room_victims(seq, need) else {
             self.prefix_states.counters.refused_room += 1;
-            return;
+            return false;
         };
         let net = need.saturating_sub(freed);
         let cell_net = cell_bytes.saturating_sub(freed);
         if !self.state_fits_live_for_store(net, net, cell_net) {
             self.prefix_states.counters.refused_live += 1;
-            return;
+            return false;
         }
         // On a load with the MTP head a text state never goes without the draft
         // history the cold prefill has there. Image turns do not use native MTP.
@@ -3621,7 +3690,7 @@ impl Inner {
                 Ok(Some(draft)) => Some(draft),
                 Ok(None) | Err(_) => {
                     self.prefix_states.counters.refused_draft += 1;
-                    return;
+                    return false;
                 }
             }
         } else {
@@ -3646,12 +3715,12 @@ impl Inner {
                 };
             if !valid_pre_image {
                 self.prefix_states.counters.refused_register += 1;
-                return;
+                return false;
             }
         }
         let media_meta = if cell_is_media {
             if self.media_prefill.is_none() && row < self.decoder.media_prompt_len {
-                return;
+                return false;
             }
             let meta = self
                 .media_prefill
@@ -3670,7 +3739,7 @@ impl Inner {
                 });
             let Some(meta) = meta else {
                 self.prefix_states.counters.refused_register += 1;
-                return;
+                return false;
             };
             Some(meta)
         } else {
@@ -3678,11 +3747,11 @@ impl Inner {
         };
         {
             let Some(adapter) = self.decoder.paged.as_mut() else {
-                return;
+                return false;
             };
             let states = &mut self.prefix_states;
             let Some(turn) = states.turns.get_mut(&seq) else {
-                return;
+                return false;
             };
             let registered = adapter
                 .register_committed_blocks(row, &turn.keys[..blocks], turn.salt)
@@ -3691,7 +3760,7 @@ impl Inner {
             if !registered {
                 states.counters.refused_register += 1;
                 turn.canonical = false;
-                return;
+                return false;
             }
         }
         // Commit point: room, live headroom, draft/media capture, and KV block
@@ -3703,8 +3772,9 @@ impl Inner {
         }
         let states = &mut self.prefix_states;
         let Some(turn) = states.turns.get_mut(&seq) else {
-            return;
+            return false;
         };
+        let mut submitted_cell_gpu = false;
         let cell_res = match (pre_captured, media_meta) {
             (Some(caches), None) => {
                 if self.decoder.paged.is_none()
@@ -3714,6 +3784,7 @@ impl Inner {
                 {
                     Ok(None)
                 } else {
+                    submitted_cell_gpu = true;
                     super::decoder::Decoder::cell_from_caches(
                         caches,
                         grid,
@@ -3733,6 +3804,7 @@ impl Inner {
                 {
                     Ok(None)
                 } else {
+                    submitted_cell_gpu = true;
                     super::decoder::Decoder::cell_from_caches(
                         caches,
                         grid,
@@ -3745,6 +3817,7 @@ impl Inner {
                 }
             }
             (None, Some((rope_delta, digests, media_prompt_len, media_splits_image))) => {
+                submitted_cell_gpu = true;
                 self.decoder.cell_with_media(
                     grid,
                     rope_delta,
@@ -3753,14 +3826,20 @@ impl Inner {
                     media_splits_image,
                 )
             }
-            (None, None) if pre_image_text_on_media_turn => self.decoder.cell_pre_image_text(grid),
-            (None, None) => self.decoder.cell(grid),
+            (None, None) if pre_image_text_on_media_turn => {
+                submitted_cell_gpu = true;
+                self.decoder.cell_pre_image_text(grid)
+            }
+            (None, None) => {
+                submitted_cell_gpu = true;
+                self.decoder.cell(grid)
+            }
         };
         let cell = match cell_res {
             Ok(Some(cell)) => prefix_state::Cell { draft, ..cell },
             Ok(None) | Err(_) => {
                 states.counters.refused_register += 1;
-                return;
+                return submitted_cell_gpu;
             }
         };
         let class = if point.checkpoint {
@@ -3791,7 +3870,7 @@ impl Inner {
                 Ok(inserted) => inserted.id,
                 Err(_) => {
                     states.counters.refused_register += 1;
-                    return;
+                    return submitted_cell_gpu;
                 }
             }
         };
@@ -3833,7 +3912,17 @@ impl Inner {
             disk.drops(memory_drops(&states.counters));
             let replay = (!point.checkpoint).then_some(id);
             disk.published(&states.store, seq, row, draft, replay, point.head);
-            disk.top_up(seq, adapter);
+            if adapter.layer_kv_pool().is_all_shared() {
+                // On macOS `StorageModeShared`, pin `Arc<PhysicalBlock>` descriptors
+                // and offload `read_block_all_layers_into` onto `qwen4-prefix-parker`.
+                // Pass `gpu_already_synced = false`: Metal `DirectIdentity` and
+                // `write_window_kv` use `async_eval` and clear dirty flags before GPU
+                // completion, so `PoolBlocks::begin` must run one checked stream sync
+                // whenever an uncached block is newly pinned.
+                disk.top_up_shared(seq, adapter, false);
+            } else {
+                disk.top_up(seq, adapter);
+            }
         }
         self.telemetry.sync(states);
         states.bump_probe_generation();
@@ -3848,6 +3937,7 @@ impl Inner {
             bytes = states.store.bytes().state_bytes,
             "published a stored state"
         );
+        submitted_cell_gpu
     }
 
     /// Whether Design B (pass-invariant BF16 block keys + rolling decode
@@ -5037,6 +5127,7 @@ impl HybridSchedulerBackend for Inner {
         self.abort_scheduled_multi_lane_verify_tree_impl(seq_ids);
     }
     fn release_scheduled_speculation(&mut self, seq: SeqId) {
+        set_last_prefill_slice_synchronized(self, false);
         self.clear_pending_propose();
         self.abort_scheduled_solo_verify_tree_impl(seq);
         self.abort_scheduled_solo_verify_tree_metal(seq);
@@ -5048,7 +5139,7 @@ impl HybridSchedulerBackend for Inner {
         );
     }
     fn scheduler_capacity(&self) -> usize {
-        super::LANES
+        self.max_lanes.clamp(1, super::MAX_LANES)
     }
     fn scheduled_turn_opened(&mut self, seq: SeqId) {
         self.draft_peer_opened(seq);
@@ -5057,6 +5148,7 @@ impl HybridSchedulerBackend for Inner {
         }
     }
     fn scheduled_turn_closed(&mut self, seq: SeqId) {
+        set_last_prefill_slice_synchronized(self, false);
         self.media_specs.remove(&seq);
         self.prefill_runs.remove(&seq);
         if self.active_seq == Some(seq) {
@@ -5083,9 +5175,7 @@ impl HybridSchedulerBackend for Inner {
         }
     }
     fn prefill_slice_already_synchronized(&self) -> bool {
-        !crate::accelerator::host_has_metal()
-            && !crate::engine::persistence::compiled_forward_backend_available()
-            && super::cuda_qwen4_fast_enabled()
+        get_last_prefill_slice_synchronized(self)
     }
     fn scheduled_prefix_probe_generation(&self) -> u64 {
         self.prefix_states.probe_generation
@@ -5498,18 +5588,27 @@ impl HybridSchedulerBackend for Inner {
         generation_stream: Stream,
         _first_chunk: bool,
     ) -> Result<Option<MxArray>> {
+        set_last_prefill_slice_synchronized(self, false);
         let next_end = source
             .len()
             .min(end.saturating_add(self.decoder.prefill_slice_size()));
         let next = &source[end..next_end];
         let project_final = end == source.len();
-        self.paged_prefill_with_options(
+        let res = self.paged_prefill_with_options(
             &source[start..end],
             next,
             project_final,
             source.len(),
             generation_stream,
-        )
+        );
+        if res.is_ok()
+            && !crate::accelerator::host_has_metal()
+            && !crate::engine::persistence::compiled_forward_backend_available()
+            && super::cuda_qwen4_fast_enabled()
+        {
+            set_last_prefill_slice_synchronized(self, true);
+        }
+        res
     }
     #[allow(clippy::too_many_arguments)]
     fn run_scheduled_prefill_pass(
@@ -5523,6 +5622,7 @@ impl HybridSchedulerBackend for Inner {
         first_chunk: bool,
         budget_ms: Option<f64>,
     ) -> Result<ScheduledPrefillPass> {
+        set_last_prefill_slice_synchronized(self, false);
         self.decoder
             .flush_pending_tree_commit("qwen4::decoder::scheduled_prefill")?;
         let has_paused = self.prefill_runs.contains_key(&seq);
@@ -5573,6 +5673,7 @@ impl HybridSchedulerBackend for Inner {
             Some(ms) => ms,
             None => 0.0,
         };
+        let mut post_eval_async_work = false;
         let outcome = {
             let _cuda_graphs_guard = (end.saturating_sub(start) > 16
                 && super::cuda_qwen4_fast_enabled())
@@ -5626,6 +5727,10 @@ impl HybridSchedulerBackend for Inner {
                         if self.mtp_tracking(seq) {
                             let hidden = self.decoder.last_chunk_hidden.clone();
                             self.observe_mtp_chunk(seq, chunk, &hidden)?;
+                            // `observe_mtp_chunk` -> `draft_prefill_window` may
+                            // submit `async_eval` GPU work on Metal after
+                            // `ResumablePrefill`'s blocking `eval`.
+                            post_eval_async_work = true;
                         } else if self.mtp.has_owner(seq) {
                             self.observe_mtp(seq, chunk, &[])?;
                         }
@@ -5634,10 +5739,17 @@ impl HybridSchedulerBackend for Inner {
                             .turns
                             .get(&seq)
                             .is_some_and(|turn| turn.cold_pass(start, end));
-                        if let (Some(point), Some(ckpt_caches)) = (interior, ckpt_caches) {
-                            self.reach_interior_prefix_point(seq, point.row, cut_ok, ckpt_caches);
+                        if let (Some(point), Some(ckpt_caches)) = (interior, ckpt_caches)
+                            && self.reach_interior_prefix_point(seq, point.row, cut_ok, ckpt_caches)
+                        {
+                            // `publish_prefix_point_with_caches` -> `cell_from_caches`
+                            // submits `async_eval` quantization/copy work on Metal
+                            // after `ResumablePrefill`'s blocking `eval`.
+                            post_eval_async_work = true;
                         }
-                        self.reach_prefix_point(seq, end, cut_ok);
+                        if self.reach_prefix_point(seq, end, cut_ok) {
+                            post_eval_async_work = true;
+                        }
                         self.close_prefill_owner(seq);
                         if end == source.len() {
                             Ok(ScheduledPrefillPass::Done(Some(
@@ -5666,14 +5778,89 @@ impl HybridSchedulerBackend for Inner {
                 synchronize_gpu_streams();
             }
             stream.synchronize();
-        } else if matches!(outcome, Ok(ScheduledPrefillPass::Done(_)))
-            && !crate::accelerator::host_has_metal()
-            && !crate::engine::persistence::compiled_forward_backend_available()
-            && super::cuda_qwen4_fast_enabled()
-            && crate::array::get_cache_memory()
-                > crate::accelerator::cuda_cache_clear_threshold_bytes()
-        {
-            crate::array::clear_cache();
+        } else if matches!(outcome, Ok(ScheduledPrefillPass::Done(_))) {
+            if !crate::accelerator::host_has_metal()
+                && !crate::engine::persistence::compiled_forward_backend_available()
+                && super::cuda_qwen4_fast_enabled()
+            {
+                if crate::array::get_cache_memory()
+                    > crate::accelerator::cuda_cache_clear_threshold_bytes()
+                {
+                    crate::array::clear_cache();
+                }
+                set_last_prefill_slice_synchronized(self, true);
+            } else if crate::accelerator::host_has_metal() {
+                // `ResumablePrefill` just ran blocking
+                // `MxArray::eval_arrays_with_context(&completed, "qwen4::decoder::logits")`
+                // on `stream`. Claim synchronization ONLY when:
+                // 1. No post-eval async Metal work (`observe_mtp_chunk` or
+                //    `cell_from_caches`) was submitted after `eval`;
+                // 2. Every GDN `LayerCache` state array is already materialized
+                //    (catches unbudgeted non-`DirectIdentity` resumes where
+                //    `bundle_deferred` was `false`);
+                // 3. No unsubmitted pool or SSD KV writes remain; and
+                // 4. `stream` itself plus any distinct GPU streams
+                //    (`Stream::generation()` / `Stream::default(Gpu)`) pass a
+                //    checked synchronize (so a paused non-`DirectIdentity`
+                //    unbudgeted resume whose `prefill.rs` path skipped
+                //    `synchronize_gpu_streams_checked` never misses a failed
+                //    async KV write on `stream`).
+                let no_pending_writes = self
+                    .decoder
+                    .paged
+                    .as_ref()
+                    .is_none_or(|a| a.pending_pool_write_arrays_for_eval().is_empty())
+                    && self
+                        .decoder
+                        .ssd_kv
+                        .as_ref()
+                        .is_none_or(|s| s.pending_gpu_write_arrays().is_empty());
+                let all_state_available = self
+                    .decoder
+                    .caches
+                    .iter()
+                    .flat_map(super::decoder::LayerCache::arrays)
+                    .all(MxArray::is_available);
+                if !post_eval_async_work && no_pending_writes && all_state_available {
+                    // Always checked-synchronize `stream` itself, plus any
+                    // distinct GPU stream (`Stream::generation()` or
+                    // `Stream::default(Gpu)`), propagating errors instead of
+                    // swallowing MLX's one-shot async GPU fault.
+                    let default_gpu = Stream::default(DeviceType::Gpu);
+                    let thread_gen = Stream::generation();
+                    if let Err(err) =
+                        crate::transformer::paged_kv_cache_adapter::synchronize_stream_checked(
+                            stream,
+                            "qwen4::resumable_prefill::prefill_stream",
+                        )
+                    {
+                        crate::array::clear_cache();
+                        return Err(err);
+                    }
+                    if thread_gen.inner.index != default_gpu.inner.index
+                        && thread_gen.inner.index != stream.inner.index
+                        && let Err(err) =
+                            crate::transformer::paged_kv_cache_adapter::synchronize_stream_checked(
+                                thread_gen,
+                                "qwen4::resumable_prefill::gen_stream",
+                            )
+                    {
+                        crate::array::clear_cache();
+                        return Err(err);
+                    }
+                    if stream.inner.index != default_gpu.inner.index
+                        && let Err(err) = crate::array::memory::synchronize_checked(
+                            "qwen4::resumable_prefill::default_stream",
+                        )
+                    {
+                        crate::array::clear_cache();
+                        return Err(err);
+                    }
+                    let threshold = crate::accelerator::metal_cache_clear_threshold_bytes() as u64;
+                    crate::array::trim_cache_if_above(threshold, threshold / 2);
+                    set_last_prefill_slice_synchronized(self, true);
+                }
+            }
         }
         outcome
     }
@@ -5910,6 +6097,7 @@ impl HybridSchedulerBackend for Inner {
         self.park_row()
     }
     fn release_scheduled_cache(&mut self, seq: SeqId) -> Result<()> {
+        set_last_prefill_slice_synchronized(self, false);
         self.prefill_runs.remove(&seq);
         if self.active_seq == Some(seq) {
             let _ = self.decoder.take_prefill_ckpt();
@@ -5987,6 +6175,7 @@ impl HybridSchedulerBackend for Inner {
         _: u64,
         _: crate::engine::scheduler::PreemptionMode,
     ) -> Result<()> {
+        set_last_prefill_slice_synchronized(self, false);
         self.media_specs.remove(&seq);
         self.prefill_runs.remove(&seq);
         if self.active_seq == Some(seq) {
@@ -6053,6 +6242,7 @@ impl HybridSchedulerBackend for Inner {
         Ok(())
     }
     fn release_scheduled_recurrent_for(&mut self, seq: SeqId) {
+        set_last_prefill_slice_synchronized(self, false);
         self.media_specs.remove(&seq);
         self.prefill_runs.remove(&seq);
         self.abort_scheduled_solo_verify_tree_impl(seq);
@@ -6528,7 +6718,11 @@ fn restore_paged_pool_locked_parts(
         ));
     };
     let ceiling = memory_plan.ceiling_bytes();
-    let mut adapter = create(&decoder.config, &pool_plan, ceiling)?;
+    let restore_plan = crate::engine::memory_plan::PoolPlan {
+        initial_blocks: pool_plan.runway_blocks,
+        ..pool_plan
+    };
+    let mut adapter = create(&decoder.config, &restore_plan, ceiling)?;
     adapter
         .layer_kv_pool()
         .hold_resident()
@@ -7680,7 +7874,6 @@ impl Inner {
                             .scheduled_attention(hidden[j].clone(), token, layer)?;
                 }
                 hidden = self.decoder.scheduled_mlp(&hidden, layer)?;
-                super::memory::maintain_freelist(self.decoder.weights.plan.physical_bytes);
             }
             let mut logits = Vec::with_capacity(rows.len());
             for (h, &(seq, token)) in hidden.iter().zip(rows) {

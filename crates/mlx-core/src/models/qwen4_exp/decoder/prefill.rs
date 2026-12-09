@@ -1172,7 +1172,6 @@ impl Decoder {
                 }
             }
         }
-        super::super::memory::maintain_freelist(self.weights.plan.physical_bytes);
         self.finish_taps(base)?;
         let last_tokens = windows[windows.len() - 1];
         let final_window = if carry {
@@ -1478,15 +1477,47 @@ impl Decoder {
         }
         let pass_started = std::time::Instant::now();
         let _cuda_graphs_guard = Self::cuda_prefill_graphs_guard(run.tokens.len() > 16);
-        self.rotary_tables.get_mut().clear();
-        *self.rotary_cos_sin_cache.borrow_mut() = None;
-        *self.sparse_qsa_meta_cache.borrow_mut() = None;
+        if run.next_layer == 0 {
+            self.rotary_tables.get_mut().clear();
+            *self.rotary_cos_sin_cache.borrow_mut() = None;
+            *self.sparse_qsa_meta_cache.borrow_mut() = None;
+        }
         self.paged_chunk_start = run.start;
         self.resume_taps(run.running_taps.take());
         self.prefill_ckpt = run.prefill_ckpt.take();
 
+        let direct_identity = !super::super::cuda_qwen4_fast_enabled()
+            && self.weights.direct_identity_ready(run.total_layers)
+            && !self.weights.direct_fill_pending()
+            && (2..=4096).contains(&run.tokens.len())
+            && self.gguf()
+            && self.weights.embedding_is_bf16()
+            && self.verification.is_none()
+            && self.device_routes.is_off()
+            && super::device_routes::prefill_device_routes_eligible(
+                &self.config,
+                super::batch::prefill_moe_fused_enabled(),
+                super::super::weights::residency::metal_nax_active(),
+                true,
+            )
+            && crate::engine::persistence::compiled_forward_backend_available()
+            && super::super::tf32_enabled()
+            && self.weights.prefill_device_slots_ready(run.total_layers);
+
         let result = self.count_prefill(|decoder| -> Result<ResumablePrefillOutcome> {
+            if direct_identity {
+                decoder.weights.complete_device_readers()?;
+                decoder.device_routes = DeviceRouteMode::DirectIdentity;
+            }
             let layers = run.total_layers;
+            let pass_cfg = GroupPass {
+                base: run.start,
+                async_window: (direct_identity || run.tokens.len() > 8)
+                    && decoder.async_device_prefill(),
+                submit_span: decoder.decode_submit_span(),
+                defer_final: direct_identity || super::super::cuda_qwen4_fast_enabled(),
+            };
+            run.pass_cfg = pass_cfg;
             let tokens_slice: Vec<u32> = run.tokens.clone();
             let windows: [&[u32]; 1] = [&tokens_slice];
             let can_async_ple = !decoder.in_mtp()
@@ -1504,8 +1535,8 @@ impl Decoder {
             // across pause yields; drops cleanly with `aborted = true` if paused
             // or errored).
             let mut pending_ple: Option<ple::PendingPleBatch> = None;
-            // Contended CUDA passes (`budget_ms` positive and finite) use
-            // double-buffered 1-window overlap across 4-layer boundaries so
+            // Contended CUDA and Metal passes (`budget_ms` positive and finite)
+            // use double-buffered 1-window overlap across 4-layer boundaries so
             // `pass_started.elapsed()` reflects real GPU wall time without
             // introducing mid-pass bubbles. Once at least one window has
             // completed, pause at `elapsed >= budget_ms * 0.75` before launching
@@ -1513,7 +1544,12 @@ impl Decoder {
             // cleanly without double-window budget overshoot. Solo/unbudgeted
             // passes (`budget_ms <= 0` or infinite) keep zero mid-pass barriers
             // for peak throughput.
-            let cuda_paced = super::super::cuda_qwen4_fast_enabled()
+            let metal_paced = crate::accelerator::supports_async_overlap()
+                && !super::super::cuda_qwen4_fast_enabled()
+                && crate::engine::persistence::compiled_forward_backend_available()
+                && budget_ms > 0.0
+                && budget_ms.is_finite();
+            let gpu_paced = (super::super::cuda_qwen4_fast_enabled() || metal_paced)
                 && budget_ms > 0.0
                 && budget_ms.is_finite();
             let mut prev_barrier: Option<Vec<MxArray>> = None;
@@ -1521,7 +1557,7 @@ impl Decoder {
             for i in run.next_layer..layers {
                 decoder.check_cancelled()?;
                 let at_yield_boundary = (i + 1).is_multiple_of(4) && i + 1 < layers;
-                let pause_threshold = if cuda_paced && completed_windows >= 1 {
+                let pause_threshold = if gpu_paced && completed_windows >= 1 {
                     budget_ms * 0.75
                 } else {
                     budget_ms
@@ -1546,7 +1582,7 @@ impl Decoder {
                     &windows,
                     &mut run.streams,
                     &mut run.prefill_normed,
-                    run.pass_cfg,
+                    pass_cfg,
                     pending_ple.as_mut(),
                 )?;
                 if pending_ple
@@ -1565,7 +1601,7 @@ impl Decoder {
 
                 if at_yield_boundary && budget_ms > 0.0 {
                     let mut extra_pause_arrays: Vec<MxArray> = Vec::new();
-                    let should_pause = if cuda_paced {
+                    let should_pause = if gpu_paced {
                         if prev_barrier.is_none()
                             && pass_started.elapsed().as_secs_f64() * 1000.0 >= budget_ms
                         {
@@ -1576,6 +1612,7 @@ impl Decoder {
                             curr.extend(run.streams.iter().cloned());
                             if let Some(ref n) = run.prefill_normed {
                                 curr.push(n.clone());
+                                curr.extend(Self::carried_hc_prologue_arrays(n));
                             }
                             for c in &decoder.caches[window_start..=i] {
                                 curr.extend(c.arrays().cloned());
@@ -1603,7 +1640,7 @@ impl Decoder {
                                 let curr_refs: Vec<&MxArray> = curr.iter().collect();
                                 MxArray::async_eval_arrays_with_context(
                                     &curr_refs,
-                                    "qwen4::prefill::cuda_window",
+                                    "qwen4::prefill::gpu_window",
                                 )?;
                             }
                             if had_pool_writes
@@ -1622,7 +1659,7 @@ impl Decoder {
                                 let prev_refs: Vec<&MxArray> = prev.iter().collect();
                                 MxArray::eval_arrays_with_context(
                                     &prev_refs,
-                                    "qwen4::prefill::cuda_window_wait",
+                                    "qwen4::prefill::gpu_window_wait",
                                 )?;
                                 completed_windows += 1;
                             }
@@ -1658,18 +1695,24 @@ impl Decoder {
                             .as_ref()
                             .map(super::super::ssd_kv::SsdKvPool::pending_gpu_write_arrays)
                             .unwrap_or_default();
+                        let carried_hc = run
+                            .prefill_normed
+                            .as_ref()
+                            .map(Self::carried_hc_prologue_arrays)
+                            .unwrap_or_default();
                         let paused_taps = decoder.pause_taps();
                         let paused_ckpt = decoder.prefill_ckpt.take();
                         let mut flush: Vec<&MxArray> = Vec::new();
+                        flush.extend(extra_pause_arrays.iter());
                         flush.extend(pool_writes.iter());
                         flush.extend(ssd_writes.iter());
-                        flush.extend(extra_pause_arrays.iter());
                         for s in &run.streams {
                             flush.push(s);
                         }
                         if let Some(ref n) = run.prefill_normed {
                             flush.push(n);
                         }
+                        flush.extend(carried_hc.iter());
                         for c in &decoder.caches[..=i] {
                             flush.extend(c.arrays());
                         }
@@ -1686,10 +1729,15 @@ impl Decoder {
                         if !flush.is_empty() {
                             MxArray::eval_arrays_with_context(&flush, "qwen4::prefill::pause")?;
                         }
-                        if let Some(adapter) = &mut decoder.paged {
+                        if metal_paced || direct_identity {
+                            crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                                "qwen4::prefill::pause::sync",
+                            )?;
+                        }
+                        if let Some(adapter) = decoder.paged.as_mut() {
                             adapter.mark_pending_pool_writes_submitted();
                         }
-                        if let Some(ssd_kv) = &mut decoder.ssd_kv {
+                        if let Some(ssd_kv) = decoder.ssd_kv.as_mut() {
                             ssd_kv.mark_pending_gpu_writes_submitted();
                         }
                         run.running_taps = paused_taps;
@@ -1699,7 +1747,6 @@ impl Decoder {
                     }
                 }
             }
-            super::super::memory::maintain_freelist(decoder.weights.plan.physical_bytes);
             decoder.finish_taps(run.start)?;
             let final_window = run.streams.last().cloned().ok_or_else(|| {
                 Error::from_reason("Qwen4 resumable prefill lost its final residual stream")
@@ -1751,7 +1798,9 @@ impl Decoder {
                     mixed
                 }
             };
-            let pool_writes = if super::super::cuda_qwen4_fast_enabled() {
+            let bundle_deferred =
+                super::super::cuda_qwen4_fast_enabled() || direct_identity || metal_paced;
+            let pool_writes = if bundle_deferred {
                 decoder
                     .paged
                     .as_ref()
@@ -1771,7 +1820,7 @@ impl Decoder {
             {
                 completed.extend(decoder.last_chunk_hidden.iter());
             }
-            if super::super::cuda_qwen4_fast_enabled() {
+            if bundle_deferred {
                 completed.extend(decoder.pending_state_arrays());
                 completed.extend(pool_writes.iter());
                 if let Some(ref prev) = prev_barrier {
@@ -1784,7 +1833,12 @@ impl Decoder {
                 completed.extend(taps.last_pass_arrays().iter());
             }
             MxArray::eval_arrays_with_context(&completed, "qwen4::decoder::logits")?;
-            if super::super::cuda_qwen4_fast_enabled()
+            if metal_paced || direct_identity {
+                crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
+                    "qwen4::decoder::logits::sync",
+                )?;
+            }
+            if bundle_deferred
                 && let Some(adapter) = decoder.paged.as_mut()
             {
                 adapter.mark_pending_pool_writes_submitted();
@@ -1797,9 +1851,14 @@ impl Decoder {
             Ok(ResumablePrefillOutcome::Done(logits))
         });
 
-        self.rotary_tables.get_mut().clear();
-        *self.rotary_cos_sin_cache.borrow_mut() = None;
-        *self.sparse_qsa_meta_cache.borrow_mut() = None;
+        if direct_identity {
+            self.device_routes = DeviceRouteMode::Off;
+        }
+        if !matches!(result, Ok(ResumablePrefillOutcome::Paused(_))) {
+            self.rotary_tables.get_mut().clear();
+            *self.rotary_cos_sin_cache.borrow_mut() = None;
+            *self.sparse_qsa_meta_cache.borrow_mut() = None;
+        }
         if result.is_err() {
             self.clear_prefill_ckpt();
             if let Some(adapter) = &mut self.paged {

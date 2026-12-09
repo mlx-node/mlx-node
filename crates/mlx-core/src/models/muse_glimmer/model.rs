@@ -1007,12 +1007,14 @@ impl PagedStepModel for MusePagedDecode<'_> {
     }
 
     fn maintain_cache(&mut self, step: i32) {
-        // Muse's paged stepper never overrode `maintain_cache`, so it runs
-        // the FLAT every-256-step `clear_cache` — NOT the paged cadence
-        // (`maybe_clear_cache_for_paged_step`, 1024 default) the other
-        // families use. Preserved verbatim for zero behavior change.
+        // Every-256-step cadence: soft-trim LRU buffers on Metal (preserving
+        // warm working set), full clear on CUDA.
         if (step + 1) % 256 == 0 {
-            crate::array::clear_cache();
+            if crate::accelerator::cuda_ops_available() {
+                crate::array::clear_cache();
+            } else {
+                crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Decode);
+            }
         }
     }
 

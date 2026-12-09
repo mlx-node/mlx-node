@@ -41,7 +41,7 @@ import type {
   SessionDetailResponse,
 } from '../ui/src/lib/types.js';
 import Chat from '../ui/src/pages/chat.js';
-import { forgetPlace, NEW_PLACE, readDraft } from '../ui/src/pages/chat/drafts.js';
+import { chooseFolder, chosenFolder, forgetPlace, NEW_PLACE, readDraft } from '../ui/src/pages/chat/drafts.js';
 import { historyActions } from '../ui/src/pages/chat/history-actions.js';
 import { chatHostSnapshot } from '../ui/src/pages/chat/use-chat-host.js';
 import { forgetConversation } from '../ui/src/pages/chat/use-conversation.js';
@@ -1959,6 +1959,85 @@ describe('keyboard', () => {
     });
     expect(location).toBe('/chat');
     expect(search).toBe('?mode=work');
+  });
+
+  it('⌘⇧O from an open Work conversation pins that conversation folder for New Work', async () => {
+    const id = 'shell-work-shortcut';
+    const keyring = '/Users/me/workspace/github/keyring-node';
+    const mlx = '/Users/me/workspace/github/mlx-node';
+    const now = Date.now();
+    const workInfo = (cid: string, cwd: string, updatedAt: number): ConversationInfo => ({
+      id: cid,
+      mode: 'work',
+      title: `Title ${cid}`,
+      cwd,
+      modelId: 'qwen3.5-4b',
+      createdAt: updatedAt,
+      updatedAt,
+      hot: false,
+      permissionMode: 'ask',
+    });
+    const workSync: ChatSync = {
+      type: 'sync',
+      seq: 0,
+      conversation: workInfo(id, keyring, now - 10_000),
+      entries: [user('Hello'), answer('Keyring answer'), end()],
+      turns: [metric()],
+      turn: null,
+      interactions: [],
+      notices: [],
+      transcriptError: null,
+      permissionMarks: [],
+      runs: [],
+      live: { helpers: [], agents: [], tasks: [], schedules: [], reports: [], stoppedByYou: [] },
+    };
+    onTestFinished(() => {
+      forgetPlace(id);
+      forgetConversation(id);
+      chooseFolder(null);
+    });
+    chooseFolder(null);
+    api = stubApi(
+      {
+        '/downloads': { jobs: [] },
+        '/chat/conversations': {
+          conversations: [
+            { ...workInfo('shell-work-mlx', mlx, now), turns: 1 },
+            { ...workInfo(id, keyring, now - 10_000), turns: 1 },
+          ],
+        },
+      },
+      {
+        chat: {
+          host: READY_CHAT_HOST,
+          conversations: { [id]: workSync },
+        },
+      },
+    );
+    page = await renderPage(
+      createElement(
+        MemoryRouter,
+        { initialEntries: [`/chat?c=${id}`] },
+        createElement(LocationSpy),
+        createElement(
+          Routes,
+          null,
+          createElement(
+            Route,
+            { element: createElement(AppShell) },
+            createElement(Route, { path: 'chat', element: createElement(Chat) }),
+          ),
+        ),
+      ),
+      (text) => text.includes('Keyring answer'),
+    );
+    await waitFor(() => localStorage.getItem('mlx-node:chat-mode:v1') === 'work');
+    expect(chosenFolder()).toBeNull();
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'O', metaKey: true, shiftKey: true, bubbles: true }));
+    });
+    await waitFor(() => location === '/chat' && search === '?mode=work');
+    expect(chosenFolder()).toEqual({ kind: 'folder', path: keyring });
   });
 
   it('the Chat item carries a live dot: waiting for you before running', async () => {

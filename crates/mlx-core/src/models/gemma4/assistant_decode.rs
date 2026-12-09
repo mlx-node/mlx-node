@@ -409,7 +409,13 @@ impl Gemma4Inner {
                     // chunk is covered by the post-body eval below.
                     if end < prefill_len {
                         eval_gemma4_caches(caches)?;
-                        crate::array::clear_cache();
+                        if crate::accelerator::cuda_ops_available() {
+                            crate::array::clear_cache();
+                        } else {
+                            crate::array::soft_trim_metal_cache(
+                                crate::array::SoftTrimPhase::Prefill,
+                            );
+                        }
                     }
                     offset = end;
                 }

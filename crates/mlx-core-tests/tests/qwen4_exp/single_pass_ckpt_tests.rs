@@ -22,7 +22,8 @@ use mlx_core::kernels::qwen4::metal::{
     gdn_prefill_fused_force_non_nax, ple_gate_conv_metal, ple_gate_conv_metal_ckpt,
 };
 use mlx_core::models::qwen4_exp::{
-    Inner, SavedHistory, decoder, gguf, media, memory, paged, prefix_disk, prefix_state, weights,
+    Inner, LANES, SavedHistory, decoder, gguf, media, memory, paged, prefix_disk, prefix_state,
+    weights,
 };
 use mlx_core::stream::{DeviceType, Stream};
 use mlx_core::tokenizer::Qwen3Tokenizer;
@@ -1223,6 +1224,7 @@ fn open_direct_metal_inner_with_kv(
         preserve_warm_paged_on_abort: false,
         preserve_warm_ssd_on_abort: None,
         turn_explicit_max_new_tokens: None,
+        max_lanes: LANES,
     }
 }
 
@@ -1341,6 +1343,7 @@ fn end_to_end_metal_single_pass_ckpt_ram_and_ssd_restart() {
             preserve_warm_paged_on_abort: false,
             preserve_warm_ssd_on_abort: None,
             turn_explicit_max_new_tokens: None,
+            max_lanes: LANES,
         };
         assert!(
             !legacy_inner.metal_single_pass_prefix_enabled(),
@@ -1949,6 +1952,7 @@ pub(crate) fn open_direct_metal_mm_inner(gguf_path: &Path, window: usize) -> Inn
         preserve_warm_paged_on_abort: false,
         preserve_warm_ssd_on_abort: None,
         turn_explicit_max_new_tokens: None,
+        max_lanes: LANES,
     };
     assert!(
         inner.metal_single_pass_prefix_enabled(),

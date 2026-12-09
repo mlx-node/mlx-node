@@ -245,7 +245,11 @@ impl Gemma4Inner {
             coordinator
                 .prune_sliding_all(self.active_paged_seq)
                 .map_err(Error::from_reason)?;
-            crate::array::clear_cache();
+            if crate::accelerator::cuda_ops_available() {
+                crate::array::clear_cache();
+            } else {
+                crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
+            }
             position = end;
         }
 
@@ -355,7 +359,11 @@ impl Gemma4Inner {
                 .map_err(Error::from_reason)?;
         }
         if !final_prompt_slice {
-            crate::array::clear_cache();
+            if crate::accelerator::cuda_ops_available() {
+                crate::array::clear_cache();
+            } else {
+                crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
+            }
             return Ok(None);
         }
 
@@ -971,7 +979,11 @@ impl Gemma4Inner {
                 if let Some(caches) = self.caches.as_ref() {
                     eval_gemma4_caches(caches)?;
                 }
-                crate::array::clear_cache();
+                if crate::accelerator::cuda_ops_available() {
+                    crate::array::clear_cache();
+                } else {
+                    crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
+                }
                 pass1_position = chunk_end;
             }
         }
@@ -1537,7 +1549,11 @@ impl Gemma4Inner {
             if let Some(caches) = self.caches.as_ref() {
                 eval_gemma4_caches(caches)?;
             }
-            crate::array::clear_cache();
+            if crate::accelerator::cuda_ops_available() {
+                crate::array::clear_cache();
+            } else {
+                crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
+            }
 
             if trace_enabled {
                 write_inference_trace(format_args!(

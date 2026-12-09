@@ -658,6 +658,8 @@ enum PrefillUnit {
     /// [`PREFILL_MAX_LANES`] prefill lanes, cut to the rows the last timed
     /// unit ran in G while a lane decodes (`cutRows`).
     Measured {
+        native_window: u32,
+        chunk_rows: u32,
         pair_bound: u64,
         measured: Option<MeasuredUnit>,
         decode_share: f64,
@@ -1307,16 +1309,39 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
     /// Plans prefill as Splash `Scheduler::planPrefill`; the attention-pair
     /// bound is Splash `commandLimits`' `attentionPairs`.
     pub fn with_measured_prefill_cut(mut self, config: MeasuredConfig) -> Self {
+        let chunk_rows = PREFILL_CHUNK_ROWS;
         self.prefill = PrefillUnit::Measured {
+            native_window: config.native_window,
+            chunk_rows,
             pair_bound: dense_attention_pairs(
-                u64::from(config.native_window.saturating_sub(PREFILL_CHUNK_ROWS)),
-                u64::from(PREFILL_CHUNK_ROWS),
+                u64::from(config.native_window.saturating_sub(chunk_rows)),
+                u64::from(chunk_rows),
             ),
             measured: None,
             decode_share: config.decode_share,
             decode_debt_ms: 0.0,
             last_decode_ms: 0.0,
         };
+        self
+    }
+
+    /// Sets the uncontended prefill unit size (at least [`PREFILL_CHUNK_ROWS`])
+    /// and updates the attention-pair bound for the configured native window.
+    pub fn with_measured_chunk_rows(mut self, chunk_rows: u32) -> Self {
+        if let PrefillUnit::Measured {
+            native_window,
+            chunk_rows: stored_chunk_rows,
+            pair_bound,
+            ..
+        } = &mut self.prefill
+        {
+            let clamped = chunk_rows.max(PREFILL_CHUNK_ROWS);
+            *stored_chunk_rows = clamped;
+            *pair_bound = dense_attention_pairs(
+                u64::from(native_window.saturating_sub(clamped)),
+                u64::from(clamped),
+            );
+        }
         self
     }
 
@@ -1613,8 +1638,10 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
             })
     }
 
-    pub fn try_reserve_memory(
-        &mut self,
+    /// Pure read-only unified-memory admission probe that does not mutate
+    /// scheduler telemetry or deferral counters.
+    pub fn check_reserve_memory(
+        &self,
         telemetry: MemoryTelemetry,
         candidate_blocks: u32,
         bytes_per_block: u64,
@@ -1622,7 +1649,7 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
         candidate_state_bytes: u64,
         watermark_fraction: f64,
     ) -> MemoryAdmission {
-        let decision = memory_admission_decision(
+        memory_admission_decision(
             telemetry,
             self.unallocated_reserved_blocks(),
             candidate_blocks,
@@ -1632,7 +1659,15 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
             candidate_state_bytes,
             self.has_live_turns(),
             watermark_fraction,
-        );
+        )
+    }
+
+    pub fn record_memory_telemetry(
+        &mut self,
+        telemetry: MemoryTelemetry,
+        bytes_per_block: u64,
+        decision: MemoryAdmission,
+    ) {
         self.stats.memory_capacity_bytes = telemetry.capacity_bytes;
         self.stats.memory_watermark_bytes = decision.watermark_bytes;
         self.stats.reserved_block_bytes = decision.reserved_block_bytes;
@@ -1653,9 +1688,48 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
                 .min(u64::from(u32::MAX)) as u32;
             self.stats.reserved_blocks = blocks(decision.reserved_block_bytes);
         }
+    }
+
+    pub fn record_admission_deferred_state(&mut self) {
+        self.stats.admission_deferred_state = self.stats.admission_deferred_state.saturating_add(1);
+    }
+
+    pub fn record_admission_deferred_blocks(&mut self) {
+        self.stats.admission_deferred_blocks =
+            self.stats.admission_deferred_blocks.saturating_add(1);
+    }
+
+    pub fn try_reserve_memory(
+        &mut self,
+        telemetry: MemoryTelemetry,
+        candidate_blocks: u32,
+        bytes_per_block: u64,
+        resident_state_bytes: u64,
+        candidate_state_bytes: u64,
+        watermark_fraction: f64,
+    ) -> MemoryAdmission {
+        let decision = self.check_reserve_memory(
+            telemetry,
+            candidate_blocks,
+            bytes_per_block,
+            resident_state_bytes,
+            candidate_state_bytes,
+            watermark_fraction,
+        );
+        self.record_memory_telemetry(telemetry, bytes_per_block, decision);
         if !decision.admitted {
-            self.stats.admission_deferred_state =
-                self.stats.admission_deferred_state.saturating_add(1);
+            let available = telemetry
+                .free_bytes
+                .saturating_add(telemetry.reclaimable_bytes);
+            if decision
+                .reserved_block_bytes
+                .saturating_add(decision.watermark_bytes)
+                > available
+            {
+                self.record_admission_deferred_blocks();
+            } else {
+                self.record_admission_deferred_state();
+            }
         }
         decision
     }
@@ -2248,11 +2322,66 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
             .collect()
     }
 
+    /// Whether any resident running or waiting prefill lane (excluding
+    /// `candidate`) uses exact canonical prefill breaks.
+    pub fn has_exact_prefill_lane(&self, candidate: SeqId) -> bool {
+        self.running
+            .iter()
+            .filter(|turn| {
+                turn.status == TurnStatus::Running
+                    && turn.seq_id != candidate
+                    && turn.num_computed_tokens < turn.prompt_tokens
+                    && turn.num_tokens > turn.num_computed_tokens
+                    && !turn.cancel_snapshot
+                    && !turn.stream_paused
+            })
+            .chain(self.waiting.iter().filter(|turn| {
+                turn.status == TurnStatus::Waiting
+                    && turn.seq_id != candidate
+                    && turn.num_computed_tokens < turn.prompt_tokens
+                    && turn.num_tokens > turn.num_computed_tokens
+                    && !turn.cancel_snapshot
+            }))
+            .any(|turn| turn.exact_prefill_breaks)
+    }
+
     /// Splash `Scheduler::prefillAdmissionOrder`'s resident lanes: Splash
     /// `Scheduler::admit` makes a start a Prefill lane at once, so the
     /// admitted turns not yet promoted are lanes too.
     fn admission_lanes(&self, candidate: SeqId) -> Vec<PrefillLane> {
-        let mut lanes = self.ready_lanes(&[]);
+        let chunk_rows = match self.prefill {
+            PrefillUnit::Measured { chunk_rows, .. } => chunk_rows,
+            PrefillUnit::Fixed { budget } => budget,
+        };
+        let to_admission_lane = |turn: &TurnState<P>| {
+            let mut lane = prefill_lane(turn);
+            // Admitting a candidate triggers `repin_whole_prefills`, so a lone
+            // whole-prompt/group turn gives up exclusivity and its whole-prompt
+            // break once another turn joins. If the family pins exact slices,
+            // keep the repinned first-slice width (`remaining.min(chunk_rows)`)
+            // rather than falling back to a modulo tail.
+            if lane.whole {
+                lane.whole = false;
+                lane.exact_slice_rows = if turn.exact_prefill_breaks {
+                    Some(lane.remaining.min(chunk_rows))
+                } else {
+                    None
+                };
+            }
+            lane
+        };
+        let mut lanes: Vec<PrefillLane> = self
+            .running
+            .iter()
+            .filter(|turn| {
+                turn.status == TurnStatus::Running
+                    && turn.num_computed_tokens < turn.prompt_tokens
+                    && turn.num_tokens > turn.num_computed_tokens
+                    && !turn.cancel_snapshot
+                    && !turn.stream_paused
+            })
+            .map(to_admission_lane)
+            .collect();
         lanes.extend(
             self.waiting
                 .iter()
@@ -2263,13 +2392,8 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
                         && turn.num_tokens > turn.num_computed_tokens
                         && !turn.cancel_snapshot
                 })
-                .map(prefill_lane),
+                .map(to_admission_lane),
         );
-        // Admitting a candidate triggers `repin_whole_prefills`, so a lone
-        // whole-prompt/group turn gives up exclusivity once another turn joins.
-        for lane in &mut lanes {
-            lane.whole = false;
-        }
         lanes
     }
 
@@ -2278,6 +2402,7 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
     /// that spare them one of their own units, when they fit.
     fn plan_unit(&self, mut ready: Vec<PrefillLane>, contended: bool) -> Option<PlannedUnit> {
         let PrefillUnit::Measured {
+            chunk_rows,
             pair_bound,
             measured,
             ..
@@ -2309,7 +2434,7 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
         let unit = if contended && !passes {
             cut_rows(&leader, measured)
         } else {
-            PREFILL_CHUNK_ROWS
+            chunk_rows
         };
         let (leader_rows, leader_cut) = if let Some(exact_rows) = leader.exact_slice_rows {
             // Never shave a family-pinned canonical slice under `pair_bound`
@@ -2317,7 +2442,7 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
             // `PREFILL_PASS_MS` passes bound decode latency instead.
             (exact_rows, false)
         } else {
-            let mut own = leader.remaining.min(PREFILL_CHUNK_ROWS);
+            let mut own = leader.remaining.min(chunk_rows);
             while own > PREFILL_MIN_ROWS && pairs(leader.processed, own) > pair_bound {
                 own /= 2;
             }
@@ -2335,7 +2460,7 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
             }
             let rows = lane
                 .exact_slice_rows
-                .unwrap_or_else(|| (lane.remaining - 1) % PREFILL_CHUNK_ROWS + 1);
+                .unwrap_or_else(|| (lane.remaining - 1) % chunk_rows + 1);
             let with = unit_pairs + pairs(lane.processed, rows);
             if unit_rows + rows > unit || with > pair_bound {
                 continue;
@@ -2367,24 +2492,184 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
         overtaken: u32,
         passes: bool,
     ) -> bool {
+        self.serves_candidate_with_first_slice(
+            seq_id,
+            cached,
+            prompt_tokens,
+            submitted,
+            overtaken,
+            passes,
+            None,
+        )
+    }
+
+    /// Like [`Self::serves_candidate`], but pins the candidate's first slice
+    /// to `first_slice_rows` when the family uses exact canonical prefill
+    /// breaks (`exact_prefill_breaks == true`), so the admission probe checks
+    /// the candidate's actual leading slice instead of a Splash modulo tail.
+    #[allow(clippy::too_many_arguments)]
+    pub fn serves_candidate_with_first_slice(
+        &self,
+        seq_id: SeqId,
+        cached: u32,
+        prompt_tokens: u32,
+        submitted: Option<u64>,
+        overtaken: u32,
+        passes: bool,
+        first_slice_rows: Option<u32>,
+    ) -> bool {
+        self.serves_candidate_impl(
+            seq_id,
+            cached,
+            prompt_tokens,
+            submitted,
+            overtaken,
+            passes,
+            first_slice_rows,
+            false,
+        )
+    }
+
+    /// Like [`Self::serves_candidate_with_first_slice`], but evaluates whether
+    /// the candidate will be served once any currently mid-pass peer units
+    /// (`started_rows.is_some()`) finish their active pass unit.
+    ///
+    /// Used only for cold-tier restore candidates so background SSD reads can
+    /// start and overlap with a peer's held pass unit without letting the
+    /// newcomer overtake that peer during GPU execution (`leads_before` still
+    /// pins `started_rows.is_some()` first in `plan_unit`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn serves_candidate_after_started_passes(
+        &self,
+        seq_id: SeqId,
+        cached: u32,
+        prompt_tokens: u32,
+        submitted: Option<u64>,
+        overtaken: u32,
+        passes: bool,
+        first_slice_rows: Option<u32>,
+    ) -> bool {
+        self.serves_candidate_impl(
+            seq_id,
+            cached,
+            prompt_tokens,
+            submitted,
+            overtaken,
+            passes,
+            first_slice_rows,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn serves_candidate_impl(
+        &self,
+        seq_id: SeqId,
+        cached: u32,
+        prompt_tokens: u32,
+        submitted: Option<u64>,
+        overtaken: u32,
+        passes: bool,
+        first_slice_rows: Option<u32>,
+        ignore_started_rows: bool,
+    ) -> bool {
         let processed = cached.min(prompt_tokens.saturating_sub(1));
-        if !matches!(self.prefill, PrefillUnit::Measured { .. }) || prompt_tokens == 0 {
+        let PrefillUnit::Measured { chunk_rows, .. } = self.prefill else {
+            return true;
+        };
+        if prompt_tokens == 0 {
             return true;
         }
+        let remaining = prompt_tokens - processed;
+        let mut ready = self.admission_lanes(seq_id);
+        let mut contended = self.contended();
+        if ignore_started_rows {
+            // Only project across a single held pass unit; when two or more
+            // units are simultaneously mid-pass (e.g. an overdue lane
+            // preempting a non-overdue pass), defer conservatively instead of
+            // guessing multi-unit completion order.
+            let mut started_orders = ready
+                .iter()
+                .filter(|lane| lane.started_rows.is_some())
+                .map(|lane| lane.arrival_order);
+            let (Some(youngest_started), None) = (started_orders.next(), started_orders.next())
+            else {
+                return false;
+            };
+            let mut projected = Vec::with_capacity(ready.len());
+            for mut lane in ready {
+                if let Some(started) = lane.started_rows.take() {
+                    let advanced = started.min(lane.remaining);
+                    lane.processed = lane.processed.saturating_add(advanced);
+                    lane.remaining = lane.remaining.saturating_sub(advanced);
+                    // Mirrors `Scheduler::complete` (`turn.overtaken = 0` on
+                    // the served lane once its pass unit finishes).
+                    lane.overdue = false;
+                    if lane.remaining == 0 {
+                        // Peer completes its prompt at the end of its held pass
+                        // unit and transitions to decode, so the next prefill
+                        // unit runs contended.
+                        contended = true;
+                        continue;
+                    }
+                    if lane.exact_slice_rows.is_some() {
+                        lane.exact_slice_rows = self
+                            .running
+                            .iter()
+                            .chain(self.waiting.iter())
+                            .find(|turn| turn.seq_id == lane.seq_id)
+                            .map(|turn| {
+                                if turn.whole_prompt_prefill {
+                                    lane.remaining.min(chunk_rows).max(1)
+                                } else {
+                                    turn.pinned_prefill_breaks
+                                        .iter()
+                                        .copied()
+                                        .find(|&boundary| boundary > lane.processed)
+                                        .unwrap_or(turn.prompt_tokens)
+                                        .saturating_sub(lane.processed)
+                                        .max(1)
+                                }
+                            });
+                    }
+                } else if lane.arrival_order < youngest_started {
+                    // Mirrors `Scheduler::complete`: an older unserved peer
+                    // increments `overtaken` by 1 when a younger started unit
+                    // finishes, which can promote it to overdue.
+                    if let Some(turn) = self
+                        .running
+                        .iter()
+                        .chain(self.waiting.iter())
+                        .find(|turn| turn.seq_id == lane.seq_id)
+                    {
+                        lane.overdue = turn.overtaken.saturating_add(1) >= MAX_OVERTAKES;
+                    }
+                }
+                projected.push(lane);
+            }
+            ready = projected;
+        }
+        let exact_slice_rows = first_slice_rows
+            .map(|rows| rows.min(remaining).max(1))
+            .or_else(|| {
+                ready
+                    .iter()
+                    .any(|lane| lane.exact_slice_rows.is_some())
+                    .then(|| remaining.min(chunk_rows))
+            });
         let candidate = PrefillLane {
             seq_id,
             arrival_order: submitted.unwrap_or(self.next_order),
             processed,
-            remaining: prompt_tokens - processed,
+            remaining,
             overdue: overtaken >= MAX_OVERTAKES,
             passes,
             started_rows: None,
-            exact_slice_rows: None,
+            exact_slice_rows,
             whole: false,
         };
-        let mut ready = self.admission_lanes(seq_id);
         ready.push(candidate);
-        let Some(unit) = self.plan_unit(ready.clone(), self.contended()) else {
+        let Some(unit) = self.plan_unit(ready.clone(), contended) else {
             return true;
         };
         let rows_of = |lane: &PrefillLane| {

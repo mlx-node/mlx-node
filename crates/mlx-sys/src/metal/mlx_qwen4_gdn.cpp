@@ -327,9 +327,11 @@ struct GdnVerifyBatchParams {
   uint32_t qkv_stride_t;
   uint32_t z_stride_t;
   uint32_t prev_qkv_stride_t;
+  uint32_t a_stride_t;
+  uint32_t b_stride_t;
   uint32_t _pad0;
 };
-static_assert(sizeof(GdnVerifyBatchParams) == 56, "GdnVerifyBatchParams ABI");
+static_assert(sizeof(GdnVerifyBatchParams) == 64, "GdnVerifyBatchParams ABI");
 
 struct GdnVerifyBatchLanesParams {
   uint32_t num_lanes;
@@ -350,9 +352,13 @@ struct GdnVerifyBatchLanesParams {
   int32_t prev_row_offsets[4];
   uint32_t prev_masks[4];
   uint32_t conv_in_lane_idx[4];
-  uint32_t _pad0;
+  uint32_t a_stride_t;
+  uint32_t b_stride_t;
+  uint32_t conv_out_lane_offset;
+  uint32_t _pad1;
+  uint32_t _pad2;
 };
-static_assert(sizeof(GdnVerifyBatchLanesParams) == 128,
+static_assert(sizeof(GdnVerifyBatchLanesParams) == 144,
               "GdnVerifyBatchLanesParams ABI");
 
 struct GdnReplaySettleParams {
@@ -379,9 +385,11 @@ struct GdnDecodeBatchParams {
   uint32_t hv;
   uint32_t qkv_stride_t;
   uint32_t z_stride_t;
+  uint32_t a_stride_t;
+  uint32_t b_stride_t;
   uint32_t _pad0;
 };
-static_assert(sizeof(GdnDecodeBatchParams) == 40, "GdnDecodeBatchParams ABI");
+static_assert(sizeof(GdnDecodeBatchParams) == 48, "GdnDecodeBatchParams ABI");
 
 inline uint32_t choose_gdn_v_splits(size_t max_threads, bool allow_full_1024) {
   static const int forced = [] {
@@ -460,41 +468,163 @@ inline array ensure_gdn_aligned16(const array &input,
   return ensure_gdn_aligned(input, 16u, s, enc);
 }
 
+inline array ensure_gdn_2d_or_b1(array arr, int rows, int cols) {
+  if ((arr.ndim() == 2 && arr.shape(0) == rows && arr.shape(1) == cols) ||
+      (arr.ndim() == 3 && arr.shape(0) == 1 && arr.shape(1) == rows &&
+       arr.shape(2) == cols)) {
+    return arr;
+  }
+  return mlx::core::reshape(std::move(arr), {rows, cols});
+}
+
+inline const array &ensure_gdn_strided_2d_ref(
+    const array &input, std::optional<array> &copy_slot, mlx::core::Stream s,
+    mlx::core::metal::CommandEncoder &enc, uint32_t &out_stride_t,
+    size_t align_bytes = 8u) {
+  const bool ok_rank =
+      (input.ndim() == 2) || (input.ndim() == 3 && input.shape(0) == 1);
+  if (ok_rank) {
+    const int r_dim = static_cast<int>(input.ndim()) - 2;
+    const int c_dim = static_cast<int>(input.ndim()) - 1;
+    const int rows = input.shape(r_dim);
+    const int cols = input.shape(c_dim);
+    if (input.strides(c_dim) == 1 &&
+        (rows <= 1 || input.strides(r_dim) >= cols) &&
+        (input.offset() % align_bytes) == 0u) {
+      out_stride_t = static_cast<uint32_t>(
+          rows <= 1 ? cols : input.strides(r_dim));
+      return input;
+    }
+  }
+  copy_slot.emplace(ensure_gdn_aligned(input, align_bytes, s, enc));
+  out_stride_t = static_cast<uint32_t>(copy_slot->shape(-1));
+  return *copy_slot;
+}
+
 inline array ensure_gdn_strided_2d(const array &input,
                                    mlx::core::Stream s,
                                    mlx::core::metal::CommandEncoder &enc,
                                    uint32_t &out_stride_t) {
-  if (input.ndim() == 2 && input.strides(1) == 1 &&
-      (input.shape(0) <= 1 || input.strides(0) >= input.shape(1)) &&
-      (input.offset() & 7u) == 0u) {
-    out_stride_t = static_cast<uint32_t>(
-        input.shape(0) <= 1 ? input.shape(1) : input.strides(0));
-    return input;
-  }
-  array copy = ensure_gdn_aligned8(input, s, enc);
-  out_stride_t = static_cast<uint32_t>(copy.shape(1));
-  return copy;
+  std::optional<array> tmp;
+  const array &ref =
+      ensure_gdn_strided_2d_ref(input, tmp, s, enc, out_stride_t, 8u);
+  return tmp.has_value() ? std::move(*tmp) : ref;
 }
 
-MTL::ComputePipelineState *
-get_cached_gdn_verify_pipe(mlx::core::metal::Device &d,
-                           const std::string &name) {
+inline array ensure_gdn_strided_2d_f32(const array &input,
+                                       mlx::core::Stream s,
+                                       mlx::core::metal::CommandEncoder &enc,
+                                       uint32_t &out_stride_t) {
+  std::optional<array> tmp;
+  const array &ref =
+      ensure_gdn_strided_2d_ref(input, tmp, s, enc, out_stride_t, 4u);
+  return tmp.has_value() ? std::move(*tmp) : ref;
+}
+
+inline const array &ensure_gdn_contiguous_ref(
+    const array &input, std::optional<array> &copy_slot, mlx::core::Stream s,
+    mlx::core::metal::CommandEncoder &enc) {
+  if (input.flags().row_contiguous) {
+    return input;
+  }
+  copy_slot.emplace(ensure_gdn_contiguous(input, s, enc));
+  return *copy_slot;
+}
+
+inline const array &ensure_gdn_aligned_ref(
+    const array &input, size_t align, std::optional<array> &copy_slot,
+    mlx::core::Stream s, mlx::core::metal::CommandEncoder &enc) {
+  if (input.flags().row_contiguous && (input.offset() % align) == 0u) {
+    return input;
+  }
+  copy_slot.emplace(ensure_gdn_aligned(input, align, s, enc));
+  return *copy_slot;
+}
+
+// Bind a persistent/resident GDN input (lane state or static weight) with 0 CB
+// budget charge when not freshly copied, avoiding premature CB commits.
+inline void bind_gdn_resident_input(mlx::core::metal::CommandEncoder &enc,
+                                    const array &bound, const array &raw,
+                                    int slot) {
+  if (bound.buffer().ptr() == raw.buffer().ptr()) {
+    enc.set_input_array_with_budget(bound, slot, 0);
+  } else {
+    enc.set_input_array(bound, slot);
+  }
+}
+
+enum class GdnKernel : uint8_t {
+  DecodeBatch = 0,
+  DecodeBatchSplit,
+  VerifyBatchDeferred,
+  VerifyBatchDeferredSplit,
+  VerifyBatchDeferredLanes,
+  VerifyBatchDeferredLanesSplit,
+  VerifyTreeDeferred,
+  VerifyTreeDeferredSplit,
+  ReplaySettle,
+  RmsGate,
+  Count,
+};
+
+struct GdnPipeEntry {
+  MTL::ComputePipelineState *pipe = nullptr;
+  uint32_t max_tg_threads = 0u;
+  uint32_t simd_width = 0u;
+  bool initialized = false;
+};
+
+const char *gdn_kernel_symbol(GdnKernel k) {
+  switch (k) {
+    case GdnKernel::DecodeBatch:
+      return "qwen4_gdn_decode_batch";
+    case GdnKernel::DecodeBatchSplit:
+      return "qwen4_gdn_decode_batch_split";
+    case GdnKernel::VerifyBatchDeferred:
+      return "qwen4_gdn_verify_batch_deferred";
+    case GdnKernel::VerifyBatchDeferredSplit:
+      return "qwen4_gdn_verify_batch_deferred_split";
+    case GdnKernel::VerifyBatchDeferredLanes:
+      return "qwen4_gdn_verify_batch_deferred_lanes";
+    case GdnKernel::VerifyBatchDeferredLanesSplit:
+      return "qwen4_gdn_verify_batch_deferred_lanes_split";
+    case GdnKernel::VerifyTreeDeferred:
+      return "qwen4_gdn_verify_tree_deferred";
+    case GdnKernel::VerifyTreeDeferredSplit:
+      return "qwen4_gdn_verify_tree_deferred_split";
+    case GdnKernel::ReplaySettle:
+      return "qwen4_gdn_replay_settle";
+    case GdnKernel::RmsGate:
+      return "qwen4_gdn_rms_gate";
+    case GdnKernel::Count:
+      return "";
+  }
+  return "";
+}
+
+const GdnPipeEntry &get_cached_gdn_pipe(mlx::core::metal::Device &d,
+                                        GdnKernel k) {
+  static constexpr size_t kCount = static_cast<size_t>(GdnKernel::Count);
   thread_local const void *cached_dev = nullptr;
-  thread_local std::unordered_map<std::string, MTL::ComputePipelineState *>
-      cache;
+  thread_local std::array<GdnPipeEntry, kCount> cache{};
   const void *cur_dev = static_cast<const void *>(d.mtl_device());
   if (cached_dev != cur_dev) {
-    cache.clear();
+    cache = {};
     cached_dev = cur_dev;
   }
-  auto it = cache.find(name);
-  if (it != cache.end()) {
-    return it->second;
+  auto &entry = cache[static_cast<size_t>(k)];
+  if (!entry.initialized) {
+    auto *pipe = mlx::core::fast::paged::get_prebuilt_kernel(
+        d, "qwen4_gdn_verify", "gdn_verify_batch", gdn_kernel_symbol(k));
+    entry.pipe = pipe;
+    if (pipe) {
+      entry.max_tg_threads =
+          static_cast<uint32_t>(pipe->maxTotalThreadsPerThreadgroup());
+      entry.simd_width = static_cast<uint32_t>(pipe->threadExecutionWidth());
+    }
+    entry.initialized = true;
   }
-  auto *pipe = mlx::core::fast::paged::get_prebuilt_kernel(
-      d, "qwen4_gdn_verify", "gdn_verify_batch", name);
-  cache.emplace(name, pipe);
-  return pipe;
+  return entry;
 }
 
 class Qwen4GdnDecodeBatch final : public mlx::core::fast::Custom {
@@ -547,27 +677,30 @@ public:
 
     uint32_t qkv_stride_t = 0u;
     uint32_t z_stride_t = 0u;
-    std::vector<array> bound;
-    bound.reserve(inputs.size());
-    for (size_t i = 0; i < inputs.size(); ++i) {
-      if (i == 0) {
-        bound.push_back(ensure_gdn_strided_2d(inputs[i], s, enc, qkv_stride_t));
-      } else if (i == 1) {
-        bound.push_back(ensure_gdn_strided_2d(inputs[i], s, enc, z_stride_t));
-      } else if (i == 4 || i == 8) {
-        bound.push_back(ensure_gdn_aligned16(inputs[i], s, enc));
-      } else if (i == 9) {
-        bound.push_back(ensure_gdn_aligned8(inputs[i], s, enc));
-      } else {
-        bound.push_back(ensure_gdn_contiguous(inputs[i], s, enc));
-      }
-    }
+    uint32_t a_stride_t = 0u;
+    uint32_t b_stride_t = 0u;
+    std::array<std::optional<array>, 10> copies;
+    std::array<const array *, 10> bound{};
+    bound[0] =
+        &ensure_gdn_strided_2d_ref(inputs[0], copies[0], s, enc, qkv_stride_t, 8u);
+    bound[1] =
+        &ensure_gdn_strided_2d_ref(inputs[1], copies[1], s, enc, z_stride_t, 8u);
+    bound[2] =
+        &ensure_gdn_strided_2d_ref(inputs[2], copies[2], s, enc, a_stride_t, 4u);
+    bound[3] =
+        &ensure_gdn_strided_2d_ref(inputs[3], copies[3], s, enc, b_stride_t, 4u);
+    bound[4] = &ensure_gdn_aligned_ref(inputs[4], 16u, copies[4], s, enc);
+    bound[5] = &ensure_gdn_contiguous_ref(inputs[5], copies[5], s, enc);
+    bound[6] = &ensure_gdn_contiguous_ref(inputs[6], copies[6], s, enc);
+    bound[7] = &ensure_gdn_contiguous_ref(inputs[7], copies[7], s, enc);
+    bound[8] = &ensure_gdn_aligned_ref(inputs[8], 16u, copies[8], s, enc);
+    bound[9] = &ensure_gdn_aligned_ref(inputs[9], 8u, copies[9], s, enc);
     for (auto &o : outputs) {
       o.set_data(mlx::core::allocator::malloc(o.nbytes()));
     }
 
-    const uint32_t num_lanes = static_cast<uint32_t>(bound[8].shape(0));
-    const uint32_t kc = static_cast<uint32_t>(bound[9].shape(1) + 1);
+    const uint32_t num_lanes = static_cast<uint32_t>(bound[8]->shape(0));
+    const uint32_t kc = static_cast<uint32_t>(bound[9]->shape(1) + 1);
     const GdnDecodeBatchParams params{
         num_lanes,
         kc,
@@ -578,15 +711,24 @@ public:
         hv_,
         qkv_stride_t,
         z_stride_t,
+        a_stride_t,
+        b_stride_t,
         0u,
     };
 
     if (v_splits_ == 1u) {
-      auto *pipe = get_cached_gdn_verify_pipe(d, "qwen4_gdn_decode_batch");
+      auto *pipe = get_cached_gdn_pipe(d, GdnKernel::DecodeBatch).pipe;
       enc.set_compute_pipeline_state(pipe);
-      for (int i = 0; i < 10; ++i) {
-        enc.set_input_array(bound[i], i);
-      }
+      enc.set_input_array(*bound[0], 0);
+      enc.set_input_array(*bound[1], 1);
+      enc.set_input_array(*bound[2], 2);
+      enc.set_input_array(*bound[3], 3);
+      bind_gdn_resident_input(enc, *bound[4], inputs[4], 4);
+      bind_gdn_resident_input(enc, *bound[5], inputs[5], 5);
+      bind_gdn_resident_input(enc, *bound[6], inputs[6], 6);
+      bind_gdn_resident_input(enc, *bound[7], inputs[7], 7);
+      bind_gdn_resident_input(enc, *bound[8], inputs[8], 8);
+      enc.set_input_array(*bound[9], 9);
       enc.set_output_array(outputs[0], 10);
       enc.set_output_array(outputs[1], 11);
       enc.set_output_array(outputs[2], 12);
@@ -600,16 +742,16 @@ public:
       enc.add_temporary(y_tmp);
 
       auto *pipe_split =
-          get_cached_gdn_verify_pipe(d, "qwen4_gdn_decode_batch_split");
+          get_cached_gdn_pipe(d, GdnKernel::DecodeBatchSplit).pipe;
       enc.set_compute_pipeline_state(pipe_split);
-      enc.set_input_array(bound[0], 0);
-      enc.set_input_array(bound[2], 1);
-      enc.set_input_array(bound[3], 2);
-      enc.set_input_array(bound[4], 3);
-      enc.set_input_array(bound[5], 4);
-      enc.set_input_array(bound[6], 5);
-      enc.set_input_array(bound[8], 6);
-      enc.set_input_array(bound[9], 7);
+      enc.set_input_array(*bound[0], 0);
+      enc.set_input_array(*bound[2], 1);
+      enc.set_input_array(*bound[3], 2);
+      bind_gdn_resident_input(enc, *bound[4], inputs[4], 3);
+      bind_gdn_resident_input(enc, *bound[5], inputs[5], 4);
+      bind_gdn_resident_input(enc, *bound[6], inputs[6], 5);
+      bind_gdn_resident_input(enc, *bound[8], inputs[8], 6);
+      enc.set_input_array(*bound[9], 7);
       enc.set_output_array(y_tmp, 8);
       enc.set_output_array(outputs[1], 9);
       enc.set_output_array(outputs[2], 10);
@@ -632,13 +774,15 @@ public:
           qkv_stride_t,
           z_stride_t,
           0u,
+          a_stride_t,
+          b_stride_t,
           0u,
       };
-      auto *pipe_norm = get_cached_gdn_verify_pipe(d, "qwen4_gdn_rms_gate");
+      auto *pipe_norm = get_cached_gdn_pipe(d, GdnKernel::RmsGate).pipe;
       enc.set_compute_pipeline_state(pipe_norm);
       enc.set_input_array(y_tmp, 0);
-      enc.set_input_array(bound[1], 1);
-      enc.set_input_array(bound[7], 2);
+      enc.set_input_array(*bound[1], 1);
+      bind_gdn_resident_input(enc, *bound[7], inputs[7], 2);
       enc.set_output_array(outputs[0], 3);
       enc.set_bytes(gate_params, 4);
       enc.dispatch_threadgroups(MTL::Size(1u, hv_, num_lanes),
@@ -681,7 +825,7 @@ public:
 
   std::vector<Shape>
   output_shapes(const std::vector<array> &inputs) override {
-    const int t_tot = inputs[0].shape(0);
+    const int t_tot = inputs[0].shape(-2);
     const int lanes = inputs[8].shape(0);
     const int hist_len = inputs[9].shape(1);
     const int hk = static_cast<int>(hk_);
@@ -712,21 +856,31 @@ public:
 
     uint32_t qkv_stride_t = 0u;
     uint32_t z_stride_t = 0u;
+    uint32_t a_stride_t = 0u;
+    uint32_t b_stride_t = 0u;
     uint32_t prev_qkv_stride_t = 0u;
-    std::vector<array> bound;
-    bound.reserve(inputs.size());
-    for (size_t i = 0; i < inputs.size(); ++i) {
+    std::array<std::optional<array>, 18> copies;
+    std::array<const array *, 18> bound{};
+    for (size_t i = 0; i < 18; ++i) {
       if (i == 0) {
-        bound.push_back(ensure_gdn_strided_2d(inputs[i], s, enc, qkv_stride_t));
+        bound[i] = &ensure_gdn_strided_2d_ref(
+            inputs[i], copies[i], s, enc, qkv_stride_t, 8u);
       } else if (i == 1) {
-        bound.push_back(ensure_gdn_strided_2d(inputs[i], s, enc, z_stride_t));
+        bound[i] = &ensure_gdn_strided_2d_ref(
+            inputs[i], copies[i], s, enc, z_stride_t, 8u);
+      } else if (i == 2) {
+        bound[i] = &ensure_gdn_strided_2d_ref(
+            inputs[i], copies[i], s, enc, a_stride_t, 4u);
+      } else if (i == 3) {
+        bound[i] = &ensure_gdn_strided_2d_ref(
+            inputs[i], copies[i], s, enc, b_stride_t, 4u);
       } else if (i == 8) {
-        bound.push_back(ensure_gdn_aligned16(inputs[i], s, enc));
+        bound[i] = &ensure_gdn_aligned_ref(inputs[i], 16u, copies[i], s, enc);
       } else if (i == 10) {
-        bound.push_back(
-            ensure_gdn_strided_2d(inputs[i], s, enc, prev_qkv_stride_t));
+        bound[i] = &ensure_gdn_strided_2d_ref(
+            inputs[i], copies[i], s, enc, prev_qkv_stride_t, 8u);
       } else {
-        bound.push_back(ensure_gdn_contiguous(inputs[i], s, enc));
+        bound[i] = &ensure_gdn_contiguous_ref(inputs[i], copies[i], s, enc);
       }
     }
 
@@ -734,10 +888,10 @@ public:
       o.set_data(mlx::core::allocator::malloc(o.nbytes()));
     }
 
-    const uint32_t num_lanes = static_cast<uint32_t>(bound[8].shape(0));
-    const uint32_t total_rows = static_cast<uint32_t>(bound[0].shape(0));
-    const uint32_t prev_total_rows = static_cast<uint32_t>(bound[10].shape(0));
-    const uint32_t kc = static_cast<uint32_t>(bound[9].shape(1) + 1);
+    const uint32_t num_lanes = static_cast<uint32_t>(bound[8]->shape(0));
+    const uint32_t total_rows = static_cast<uint32_t>(bound[0]->shape(-2));
+    const uint32_t prev_total_rows = static_cast<uint32_t>(bound[10]->shape(-2));
+    const uint32_t kc = static_cast<uint32_t>(bound[9]->shape(1) + 1);
     const GdnVerifyBatchParams params{
         num_lanes,
         total_rows,
@@ -752,15 +906,21 @@ public:
         qkv_stride_t,
         z_stride_t,
         prev_qkv_stride_t,
+        a_stride_t,
+        b_stride_t,
         0u,
     };
 
     if (v_splits_ == 1u) {
       auto *pipe =
-          get_cached_gdn_verify_pipe(d, "qwen4_gdn_verify_batch_deferred");
+          get_cached_gdn_pipe(d, GdnKernel::VerifyBatchDeferred).pipe;
       enc.set_compute_pipeline_state(pipe);
       for (int i = 0; i < 18; ++i) {
-        enc.set_input_array(bound[i], i);
+        if ((i >= 4 && i <= 8)) {
+          bind_gdn_resident_input(enc, *bound[i], inputs[i], i);
+        } else {
+          enc.set_input_array(*bound[i], i);
+        }
       }
       for (int i = 0; i < 7; ++i) {
         enc.set_output_array(outputs[i], 18 + i);
@@ -774,17 +934,18 @@ public:
       y_tmp.set_data(mlx::core::allocator::malloc(y_tmp.nbytes()));
       enc.add_temporary(y_tmp);
 
-      auto *pipe_split = get_cached_gdn_verify_pipe(
-          d, "qwen4_gdn_verify_batch_deferred_split");
+      auto *pipe_split =
+          get_cached_gdn_pipe(d, GdnKernel::VerifyBatchDeferredSplit).pipe;
       enc.set_compute_pipeline_state(pipe_split);
-      enc.set_input_array(bound[0], 0);
-      enc.set_input_array(bound[2], 1);
-      enc.set_input_array(bound[3], 2);
-      enc.set_input_array(bound[4], 3);
-      enc.set_input_array(bound[5], 4);
-      enc.set_input_array(bound[6], 5);
-      for (int i = 0; i < 10; ++i) {
-        enc.set_input_array(bound[8 + i], 6 + i);
+      enc.set_input_array(*bound[0], 0);
+      enc.set_input_array(*bound[2], 1);
+      enc.set_input_array(*bound[3], 2);
+      bind_gdn_resident_input(enc, *bound[4], inputs[4], 3);
+      bind_gdn_resident_input(enc, *bound[5], inputs[5], 4);
+      bind_gdn_resident_input(enc, *bound[6], inputs[6], 5);
+      bind_gdn_resident_input(enc, *bound[8], inputs[8], 6);
+      for (int i = 1; i < 10; ++i) {
+        enc.set_input_array(*bound[8 + i], 6 + i);
       }
       enc.set_output_array(y_tmp, 16);
       for (int i = 1; i < 7; ++i) {
@@ -795,11 +956,11 @@ public:
           MTL::Size(1u, v_splits_, size_t(num_lanes) * hv_),
           MTL::Size(32u, 32u / v_splits_, 1u));
 
-      auto *pipe_norm = get_cached_gdn_verify_pipe(d, "qwen4_gdn_rms_gate");
+      auto *pipe_norm = get_cached_gdn_pipe(d, GdnKernel::RmsGate).pipe;
       enc.set_compute_pipeline_state(pipe_norm);
       enc.set_input_array(y_tmp, 0);
-      enc.set_input_array(bound[1], 1);
-      enc.set_input_array(bound[7], 2);
+      enc.set_input_array(*bound[1], 1);
+      bind_gdn_resident_input(enc, *bound[7], inputs[7], 2);
       enc.set_output_array(outputs[0], 3);
       enc.set_bytes(params, 4);
       enc.dispatch_threadgroups(MTL::Size(1u, hv_, total_rows),
@@ -816,15 +977,18 @@ private:
   uint32_t hv_;
 };
 
+constexpr uint32_t kGdnDeferredLanesMaxLanes = 8u;
+constexpr uint32_t kGdnDeferredLanesChunk = 4u;
+
 class Qwen4GdnVerifyBatchDeferredLanes final : public mlx::core::fast::Custom {
 public:
   Qwen4GdnVerifyBatchDeferredLanes(
       mlx::core::Stream s, float eps, bool tiled_heads, uint32_t v_splits,
       uint32_t hk, uint32_t hv, uint32_t num_lanes,
-      std::array<int32_t, 5> row_offsets,
-      std::array<int32_t, 4> prev_row_offsets,
-      std::array<uint32_t, 4> prev_masks,
-      std::array<uint32_t, 4> conv_in_lane_idx)
+      std::array<int32_t, 9> row_offsets,
+      std::array<int32_t, 8> prev_row_offsets,
+      std::array<uint32_t, 8> prev_masks,
+      std::array<uint32_t, 8> conv_in_lane_idx)
       : Custom(s,
                [](std::vector<array>) -> std::vector<array> {
                  throw std::runtime_error(
@@ -853,7 +1017,7 @@ public:
 
   std::vector<Shape>
   output_shapes(const std::vector<array> &inputs) override {
-    const int t_tot = inputs[0].shape(0);
+    const int t_tot = inputs[0].shape(-2);
     const int lanes = static_cast<int>(num_lanes_);
     const int hist_len = inputs[8].shape(1);
     const int hk = static_cast<int>(hk_);
@@ -890,30 +1054,41 @@ public:
 
     uint32_t qkv_stride_t = 0u;
     uint32_t z_stride_t = 0u;
+    uint32_t a_stride_t = 0u;
+    uint32_t b_stride_t = 0u;
     uint32_t prev_qkv_stride_t = 0u;
-    std::vector<array> bound;
-    bound.reserve(14);
+    std::array<std::optional<array>, 14> copies;
+    std::array<const array *, 14> bound{};
     for (size_t i = 0; i < 14; ++i) {
       if (i == 0) {
-        bound.push_back(ensure_gdn_strided_2d(inputs[i], s, enc, qkv_stride_t));
+        bound[i] = &ensure_gdn_strided_2d_ref(
+            inputs[i], copies[i], s, enc, qkv_stride_t, 8u);
       } else if (i == 1) {
-        bound.push_back(ensure_gdn_strided_2d(inputs[i], s, enc, z_stride_t));
+        bound[i] = &ensure_gdn_strided_2d_ref(
+            inputs[i], copies[i], s, enc, z_stride_t, 8u);
+      } else if (i == 2) {
+        bound[i] = &ensure_gdn_strided_2d_ref(
+            inputs[i], copies[i], s, enc, a_stride_t, 4u);
+      } else if (i == 3) {
+        bound[i] = &ensure_gdn_strided_2d_ref(
+            inputs[i], copies[i], s, enc, b_stride_t, 4u);
       } else if (i == 4) {
-        bound.push_back(ensure_gdn_aligned16(inputs[i], s, enc));
+        bound[i] = &ensure_gdn_aligned_ref(inputs[i], 16u, copies[i], s, enc);
       } else if (i == 8 || i == 10 || i == 11) {
-        bound.push_back(ensure_gdn_aligned8(inputs[i], s, enc));
+        bound[i] = &ensure_gdn_aligned_ref(inputs[i], 8u, copies[i], s, enc);
       } else if (i == 9) {
-        bound.push_back(
-            ensure_gdn_strided_2d(inputs[i], s, enc, prev_qkv_stride_t));
+        bound[i] = &ensure_gdn_strided_2d_ref(
+            inputs[i], copies[i], s, enc, prev_qkv_stride_t, 8u);
       } else {
-        bound.push_back(ensure_gdn_contiguous(inputs[i], s, enc));
+        bound[i] = &ensure_gdn_contiguous_ref(inputs[i], copies[i], s, enc);
       }
     }
 
-    std::vector<array> state_in_bound;
-    state_in_bound.reserve(num_lanes_);
+    std::array<std::optional<array>, kGdnDeferredLanesMaxLanes> state_in_copies;
+    std::array<const array *, kGdnDeferredLanesMaxLanes> state_in_bound{};
     for (uint32_t l = 0u; l < num_lanes_; ++l) {
-      state_in_bound.push_back(ensure_gdn_aligned16(inputs[14 + l], s, enc));
+      state_in_bound[l] = &ensure_gdn_aligned_ref(
+          inputs[14 + l], 16u, state_in_copies[l], s, enc);
     }
 
     for (size_t i = 0; i < 6; ++i) {
@@ -921,7 +1096,7 @@ public:
     }
 
     std::optional<array> dummy_state_out;
-    auto get_dummy_state_out = [&]() -> const array & {
+    auto get_dummy_state_out = [&]() -> array & {
       if (!dummy_state_out.has_value()) {
         array dummy({4}, mlx::core::float32, nullptr, {});
         dummy.set_data(mlx::core::allocator::malloc(dummy.nbytes()));
@@ -932,116 +1107,190 @@ public:
     };
 
     uint32_t write_state_mask = 0u;
-    std::vector<array> state_out_bind;
-    state_out_bind.reserve(4);
+    std::array<array *, kGdnDeferredLanesMaxLanes> state_out_bind{};
     for (uint32_t l = 0u; l < num_lanes_; ++l) {
       const auto &raw = inputs[14 + l];
       if (prev_masks_[l] == 0u && raw.flags().row_contiguous &&
           (raw.offset() % 16u) == 0u) {
         outputs[6 + l].copy_shared_buffer(raw);
-        state_out_bind.push_back(get_dummy_state_out());
+        state_out_bind[l] = &get_dummy_state_out();
       } else {
         outputs[6 + l].set_data(
             mlx::core::allocator::malloc(outputs[6 + l].nbytes()));
-        state_out_bind.push_back(outputs[6 + l]);
+        state_out_bind[l] = &outputs[6 + l];
         write_state_mask |= (1u << l);
       }
     }
-    for (uint32_t l = num_lanes_; l < 4u; ++l) {
-      state_out_bind.push_back(get_dummy_state_out());
+    for (uint32_t l = num_lanes_; l < kGdnDeferredLanesMaxLanes; ++l) {
+      state_out_bind[l] = &get_dummy_state_out();
     }
 
-    const uint32_t total_rows = static_cast<uint32_t>(bound[0].shape(0));
-    const uint32_t prev_total_rows = static_cast<uint32_t>(bound[9].shape(0));
-    const uint32_t kc = static_cast<uint32_t>(bound[8].shape(1) + 1);
-    GdnVerifyBatchLanesParams params{};
-    params.num_lanes = num_lanes_;
-    params.total_rows = total_rows;
-    params.prev_total_rows = prev_total_rows;
-    params.kc = kc;
-    params.tiled_heads = tiled_heads_ ? 1u : 0u;
-    params.eps = eps_;
-    params.v_splits = v_splits_;
-    params.flags = 1u;
-    params.hk = hk_;
-    params.hv = hv_;
-    params.qkv_stride_t = qkv_stride_t;
-    params.z_stride_t = z_stride_t;
-    params.prev_qkv_stride_t = prev_qkv_stride_t;
-    params.write_state_mask = write_state_mask;
-    for (size_t i = 0; i < 5; ++i) {
-      params.row_offsets[i] = row_offsets_[i];
-    }
-    for (size_t i = 0; i < 4; ++i) {
-      params.prev_row_offsets[i] = prev_row_offsets_[i];
-      params.prev_masks[i] = prev_masks_[i];
-      params.conv_in_lane_idx[i] = conv_in_lane_idx_[i];
-    }
-    params._pad0 = 0u;
+    const uint32_t total_rows = static_cast<uint32_t>(bound[0]->shape(-2));
+    const uint32_t prev_total_rows = static_cast<uint32_t>(bound[9]->shape(-2));
+    const uint32_t kc = static_cast<uint32_t>(bound[8]->shape(1) + 1);
+    auto make_chunk_params = [&](uint32_t chunk_start,
+                                 uint32_t chunk_lanes) -> GdnVerifyBatchLanesParams {
+      GdnVerifyBatchLanesParams params{};
+      params.num_lanes = chunk_lanes;
+      params.total_rows = total_rows;
+      params.prev_total_rows = prev_total_rows;
+      params.kc = kc;
+      params.tiled_heads = tiled_heads_ ? 1u : 0u;
+      params.eps = eps_;
+      params.v_splits = v_splits_;
+      params.flags = 1u;
+      params.hk = hk_;
+      params.hv = hv_;
+      params.qkv_stride_t = qkv_stride_t;
+      params.z_stride_t = z_stride_t;
+      params.prev_qkv_stride_t = prev_qkv_stride_t;
+      params.write_state_mask = (write_state_mask >> chunk_start) & 0xFu;
+      for (uint32_t i = 0u; i <= chunk_lanes; ++i) {
+        params.row_offsets[i] = row_offsets_[chunk_start + i];
+      }
+      for (uint32_t i = 0u; i < chunk_lanes; ++i) {
+        params.prev_row_offsets[i] = prev_row_offsets_[chunk_start + i];
+        params.prev_masks[i] = prev_masks_[chunk_start + i];
+        params.conv_in_lane_idx[i] = conv_in_lane_idx_[chunk_start + i];
+      }
+      params.a_stride_t = a_stride_t;
+      params.b_stride_t = b_stride_t;
+      params.conv_out_lane_offset = chunk_start;
+      params._pad1 = 0u;
+      params._pad2 = 0u;
+      return params;
+    };
 
     if (v_splits_ == 1u) {
-      auto *pipe = get_cached_gdn_verify_pipe(
-          d, "qwen4_gdn_verify_batch_deferred_lanes");
+      auto *pipe =
+          get_cached_gdn_pipe(d, GdnKernel::VerifyBatchDeferredLanes).pipe;
       enc.set_compute_pipeline_state(pipe);
-      for (int i = 0; i < 8; ++i) {
-        enc.set_input_array(bound[i], i);
-      }
-      for (uint32_t l = 0u; l < 4u; ++l) {
-        enc.set_input_array(state_in_bound[l < num_lanes_ ? l : 0u],
-                            8 + static_cast<int>(l));
-      }
-      enc.set_input_array(bound[8], 12);
+      enc.set_input_array(*bound[0], 0);
+      enc.set_input_array(*bound[1], 1);
+      enc.set_input_array(*bound[2], 2);
+      enc.set_input_array(*bound[3], 3);
+      bind_gdn_resident_input(enc, *bound[4], inputs[4], 4);
+      enc.set_input_array(*bound[5], 5);
+      bind_gdn_resident_input(enc, *bound[6], inputs[6], 6);
+      bind_gdn_resident_input(enc, *bound[7], inputs[7], 7);
+      enc.set_input_array(*bound[8], 12);
       for (int i = 0; i < 5; ++i) {
-        enc.set_input_array(bound[9 + i], 13 + i);
+        enc.set_input_array(*bound[9 + i], 13 + i);
       }
-      enc.set_output_array(outputs[0], 18);
-      for (uint32_t l = 0u; l < 4u; ++l) {
-        enc.set_output_array(state_out_bind[l], 19 + static_cast<int>(l));
+      // Dispatch in <=4-lane chunks (Metal 31-buffer slot limit) inside one
+      // concurrent context so sub-waves overlap with zero redundant barriers
+      // or resident-weight budget re-charges, then stamp all outputs on exit.
+      auto dispatch_chunk = [&](uint32_t chunk_start, uint32_t chunk_lanes,
+                                bool bind_shared_outputs) {
+        // Bind persistent lane states with 0 CB budget when not copied. Use
+        // tiny `bound[5]` (`scale`, never read by inactive lanes) for unused
+        // slots `l >= chunk_lanes` so `state_in_bound[0]` is never bound twice
+        // (a second binding would trigger `restore_input_budget` in MLX!).
+        for (uint32_t l = 0u; l < kGdnDeferredLanesChunk; ++l) {
+          if (l < chunk_lanes) {
+            const uint32_t gl = chunk_start + l;
+            bind_gdn_resident_input(
+                enc, *state_in_bound[gl], inputs[14 + gl],
+                8 + static_cast<int>(l));
+          } else {
+            enc.set_input_array(*bound[5], 8 + static_cast<int>(l));
+          }
+        }
+        if (bind_shared_outputs) {
+          enc.set_output_array(outputs[0], 18);
+          enc.set_output_array(outputs[1], 23);
+          enc.set_output_array(outputs[2], 24);
+          enc.set_output_array(outputs[3], 25);
+          enc.set_output_array(outputs[4], 26);
+          enc.set_output_array(outputs[5], 27);
+        }
+        for (uint32_t l = 0u; l < kGdnDeferredLanesChunk; ++l) {
+          const uint32_t gl = chunk_start + l;
+          enc.set_output_array(
+              *(l < chunk_lanes ? state_out_bind[gl] : &get_dummy_state_out()),
+              19 + static_cast<int>(l));
+        }
+        const auto chunk_params = make_chunk_params(chunk_start, chunk_lanes);
+        enc.set_bytes(chunk_params, 28);
+        enc.dispatch_threadgroups(
+            MTL::Size(1u, 1u, size_t(chunk_lanes) * hv_),
+            MTL::Size(32u, 32u, 1u));
+      };
+      if (num_lanes_ <= kGdnDeferredLanesChunk) {
+        dispatch_chunk(0u, num_lanes_, /*bind_shared_outputs=*/true);
+      } else {
+        auto concurrent = enc.start_concurrent();
+        for (uint32_t start = 0u; start < num_lanes_;
+             start += kGdnDeferredLanesChunk) {
+          const uint32_t chunk_lanes =
+              std::min<uint32_t>(kGdnDeferredLanesChunk, num_lanes_ - start);
+          dispatch_chunk(start, chunk_lanes, /*bind_shared_outputs=*/start == 0u);
+        }
       }
-      enc.set_output_array(outputs[1], 23);
-      enc.set_output_array(outputs[2], 24);
-      enc.set_output_array(outputs[3], 25);
-      enc.set_output_array(outputs[4], 26);
-      enc.set_output_array(outputs[5], 27);
-      enc.set_bytes(params, 28);
-      enc.dispatch_threadgroups(MTL::Size(1u, 1u, size_t(num_lanes_) * hv_),
-                                MTL::Size(32u, 32u, 1u));
     } else {
       array y_tmp({static_cast<int>(total_rows), static_cast<int>(hv_), 128},
                   mlx::core::bfloat16, nullptr, {});
       y_tmp.set_data(mlx::core::allocator::malloc(y_tmp.nbytes()));
       enc.add_temporary(y_tmp);
 
-      auto *pipe_split = get_cached_gdn_verify_pipe(
-          d, "qwen4_gdn_verify_batch_deferred_lanes_split");
+      auto *pipe_split =
+          get_cached_gdn_pipe(d, GdnKernel::VerifyBatchDeferredLanesSplit).pipe;
       enc.set_compute_pipeline_state(pipe_split);
-      enc.set_input_array(bound[0], 0);
-      enc.set_input_array(bound[2], 1);
-      enc.set_input_array(bound[3], 2);
-      enc.set_input_array(bound[4], 3);
-      enc.set_input_array(bound[5], 4);
-      enc.set_input_array(bound[6], 5);
-      for (uint32_t l = 0u; l < 4u; ++l) {
-        enc.set_input_array(state_in_bound[l < num_lanes_ ? l : 0u],
-                            6 + static_cast<int>(l));
-      }
-      enc.set_input_array(bound[8], 10);
+      enc.set_input_array(*bound[0], 0);
+      enc.set_input_array(*bound[2], 1);
+      enc.set_input_array(*bound[3], 2);
+      bind_gdn_resident_input(enc, *bound[4], inputs[4], 3);
+      enc.set_input_array(*bound[5], 4);
+      bind_gdn_resident_input(enc, *bound[6], inputs[6], 5);
+      enc.set_input_array(*bound[8], 10);
       for (int i = 0; i < 5; ++i) {
-        enc.set_input_array(bound[9 + i], 11 + i);
+        enc.set_input_array(*bound[9 + i], 11 + i);
       }
-      enc.set_output_array(y_tmp, 16);
-      for (uint32_t l = 0u; l < 4u; ++l) {
-        enc.set_output_array(state_out_bind[l], 17 + static_cast<int>(l));
+      auto dispatch_split_chunk = [&](uint32_t chunk_start,
+                                      uint32_t chunk_lanes,
+                                      bool bind_shared_outputs) {
+        for (uint32_t l = 0u; l < kGdnDeferredLanesChunk; ++l) {
+          if (l < chunk_lanes) {
+            const uint32_t gl = chunk_start + l;
+            bind_gdn_resident_input(
+                enc, *state_in_bound[gl], inputs[14 + gl],
+                6 + static_cast<int>(l));
+          } else {
+            enc.set_input_array(*bound[5], 6 + static_cast<int>(l));
+          }
+        }
+        if (bind_shared_outputs) {
+          enc.set_output_array(y_tmp, 16);
+          enc.set_output_array(outputs[1], 21);
+          enc.set_output_array(outputs[2], 22);
+          enc.set_output_array(outputs[3], 23);
+          enc.set_output_array(outputs[4], 24);
+          enc.set_output_array(outputs[5], 25);
+        }
+        for (uint32_t l = 0u; l < kGdnDeferredLanesChunk; ++l) {
+          const uint32_t gl = chunk_start + l;
+          enc.set_output_array(
+              *(l < chunk_lanes ? state_out_bind[gl] : &get_dummy_state_out()),
+              17 + static_cast<int>(l));
+        }
+        const auto chunk_params = make_chunk_params(chunk_start, chunk_lanes);
+        enc.set_bytes(chunk_params, 26);
+        enc.dispatch_threadgroups(
+            MTL::Size(1u, v_splits_, size_t(chunk_lanes) * hv_),
+            MTL::Size(32u, 32u / v_splits_, 1u));
+      };
+      if (num_lanes_ <= kGdnDeferredLanesChunk) {
+        dispatch_split_chunk(0u, num_lanes_, /*bind_shared_outputs=*/true);
+      } else {
+        auto concurrent = enc.start_concurrent();
+        for (uint32_t start = 0u; start < num_lanes_;
+             start += kGdnDeferredLanesChunk) {
+          const uint32_t chunk_lanes =
+              std::min<uint32_t>(kGdnDeferredLanesChunk, num_lanes_ - start);
+          dispatch_split_chunk(start, chunk_lanes,
+                               /*bind_shared_outputs=*/start == 0u);
+        }
       }
-      enc.set_output_array(outputs[1], 21);
-      enc.set_output_array(outputs[2], 22);
-      enc.set_output_array(outputs[3], 23);
-      enc.set_output_array(outputs[4], 24);
-      enc.set_output_array(outputs[5], 25);
-      enc.set_bytes(params, 26);
-      enc.dispatch_threadgroups(
-          MTL::Size(1u, v_splits_, size_t(num_lanes_) * hv_),
-          MTL::Size(32u, 32u / v_splits_, 1u));
 
       const GdnVerifyBatchParams gate_params{
           num_lanes_,
@@ -1057,13 +1306,15 @@ public:
           qkv_stride_t,
           z_stride_t,
           prev_qkv_stride_t,
+          a_stride_t,
+          b_stride_t,
           0u,
       };
-      auto *pipe_norm = get_cached_gdn_verify_pipe(d, "qwen4_gdn_rms_gate");
+      auto *pipe_norm = get_cached_gdn_pipe(d, GdnKernel::RmsGate).pipe;
       enc.set_compute_pipeline_state(pipe_norm);
       enc.set_input_array(y_tmp, 0);
-      enc.set_input_array(bound[1], 1);
-      enc.set_input_array(bound[7], 2);
+      enc.set_input_array(*bound[1], 1);
+      bind_gdn_resident_input(enc, *bound[7], inputs[7], 2);
       enc.set_output_array(outputs[0], 3);
       enc.set_bytes(gate_params, 4);
       enc.dispatch_threadgroups(MTL::Size(1u, hv_, total_rows),
@@ -1078,10 +1329,10 @@ private:
   uint32_t hk_;
   uint32_t hv_;
   uint32_t num_lanes_;
-  std::array<int32_t, 5> row_offsets_;
-  std::array<int32_t, 4> prev_row_offsets_;
-  std::array<uint32_t, 4> prev_masks_;
-  std::array<uint32_t, 4> conv_in_lane_idx_;
+  std::array<int32_t, 9> row_offsets_;
+  std::array<int32_t, 8> prev_row_offsets_;
+  std::array<uint32_t, 8> prev_masks_;
+  std::array<uint32_t, 8> conv_in_lane_idx_;
 };
 
 class Qwen4GdnVerifyTreeDeferred final : public mlx::core::fast::Custom {
@@ -1111,7 +1362,7 @@ public:
 
   std::vector<Shape>
   output_shapes(const std::vector<array> &inputs) override {
-    const int t_tot = inputs[0].shape(0);
+    const int t_tot = inputs[0].shape(-2);
     const int hist_len = inputs[9].shape(1);
     const int hk = static_cast<int>(hk_);
     const int hv = static_cast<int>(hv_);
@@ -1140,32 +1391,42 @@ public:
 
     uint32_t qkv_stride_t = 0u;
     uint32_t z_stride_t = 0u;
+    uint32_t a_stride_t = 0u;
+    uint32_t b_stride_t = 0u;
     uint32_t prev_qkv_stride_t = 0u;
-    std::vector<array> bound;
-    bound.reserve(inputs.size());
-    for (size_t i = 0; i < inputs.size(); ++i) {
+    std::array<std::optional<array>, 18> copies;
+    std::array<const array *, 18> bound{};
+    for (size_t i = 0; i < 18; ++i) {
       if (i == 0) {
-        bound.push_back(ensure_gdn_strided_2d(inputs[i], s, enc, qkv_stride_t));
+        bound[i] = &ensure_gdn_strided_2d_ref(
+            inputs[i], copies[i], s, enc, qkv_stride_t, 8u);
       } else if (i == 1) {
-        bound.push_back(ensure_gdn_strided_2d(inputs[i], s, enc, z_stride_t));
+        bound[i] = &ensure_gdn_strided_2d_ref(
+            inputs[i], copies[i], s, enc, z_stride_t, 8u);
+      } else if (i == 2) {
+        bound[i] = &ensure_gdn_strided_2d_ref(
+            inputs[i], copies[i], s, enc, a_stride_t, 4u);
+      } else if (i == 3) {
+        bound[i] = &ensure_gdn_strided_2d_ref(
+            inputs[i], copies[i], s, enc, b_stride_t, 4u);
       } else if (i == 4 || i == 8) {
-        bound.push_back(ensure_gdn_aligned16(inputs[i], s, enc));
+        bound[i] = &ensure_gdn_aligned_ref(inputs[i], 16u, copies[i], s, enc);
       } else if (i == 9 || i == 11 || i == 12) {
-        bound.push_back(ensure_gdn_aligned8(inputs[i], s, enc));
+        bound[i] = &ensure_gdn_aligned_ref(inputs[i], 8u, copies[i], s, enc);
       } else if (i == 10) {
-        bound.push_back(
-            ensure_gdn_strided_2d(inputs[i], s, enc, prev_qkv_stride_t));
+        bound[i] = &ensure_gdn_strided_2d_ref(
+            inputs[i], copies[i], s, enc, prev_qkv_stride_t, 8u);
       } else {
-        bound.push_back(ensure_gdn_contiguous(inputs[i], s, enc));
+        bound[i] = &ensure_gdn_contiguous_ref(inputs[i], copies[i], s, enc);
       }
     }
     for (auto &o : outputs) {
       o.set_data(mlx::core::allocator::malloc(o.nbytes()));
     }
 
-    const uint32_t total_rows = static_cast<uint32_t>(bound[0].shape(0));
-    const uint32_t prev_total_rows = static_cast<uint32_t>(bound[10].shape(0));
-    const uint32_t kc = static_cast<uint32_t>(bound[9].shape(1) + 1);
+    const uint32_t total_rows = static_cast<uint32_t>(bound[0]->shape(-2));
+    const uint32_t prev_total_rows = static_cast<uint32_t>(bound[10]->shape(-2));
+    const uint32_t kc = static_cast<uint32_t>(bound[9]->shape(1) + 1);
     const uint32_t flags = 1u | (sigmoid_gate_ ? 0u : 2u);
     const GdnVerifyBatchParams params{
         1u,
@@ -1181,15 +1442,20 @@ public:
         qkv_stride_t,
         z_stride_t,
         prev_qkv_stride_t,
+        a_stride_t,
+        b_stride_t,
         0u,
     };
 
     if (v_splits_ == 1u) {
-      auto *pipe =
-          get_cached_gdn_verify_pipe(d, "qwen4_gdn_verify_tree_deferred");
+      auto *pipe = get_cached_gdn_pipe(d, GdnKernel::VerifyTreeDeferred).pipe;
       enc.set_compute_pipeline_state(pipe);
       for (int i = 0; i < 18; ++i) {
-        enc.set_input_array(bound[i], i);
+        if (i >= 4 && i <= 8) {
+          bind_gdn_resident_input(enc, *bound[i], inputs[i], i);
+        } else {
+          enc.set_input_array(*bound[i], i);
+        }
       }
       for (int i = 0; i < 7; ++i) {
         enc.set_output_array(outputs[i], 18 + i);
@@ -1204,16 +1470,17 @@ public:
       enc.add_temporary(y_tmp);
 
       auto *pipe_split =
-          get_cached_gdn_verify_pipe(d, "qwen4_gdn_verify_tree_deferred_split");
+          get_cached_gdn_pipe(d, GdnKernel::VerifyTreeDeferredSplit).pipe;
       enc.set_compute_pipeline_state(pipe_split);
-      enc.set_input_array(bound[0], 0);
-      enc.set_input_array(bound[2], 1);
-      enc.set_input_array(bound[3], 2);
-      enc.set_input_array(bound[4], 3);
-      enc.set_input_array(bound[5], 4);
-      enc.set_input_array(bound[6], 5);
-      for (int i = 0; i < 10; ++i) {
-        enc.set_input_array(bound[8 + i], 6 + i);
+      enc.set_input_array(*bound[0], 0);
+      enc.set_input_array(*bound[2], 1);
+      enc.set_input_array(*bound[3], 2);
+      bind_gdn_resident_input(enc, *bound[4], inputs[4], 3);
+      bind_gdn_resident_input(enc, *bound[5], inputs[5], 4);
+      bind_gdn_resident_input(enc, *bound[6], inputs[6], 5);
+      bind_gdn_resident_input(enc, *bound[8], inputs[8], 6);
+      for (int i = 1; i < 10; ++i) {
+        enc.set_input_array(*bound[8 + i], 6 + i);
       }
       enc.set_output_array(y_tmp, 16);
       for (int i = 1; i < 7; ++i) {
@@ -1223,11 +1490,11 @@ public:
       enc.dispatch_threadgroups(MTL::Size(1u, v_splits_, hv_),
                                 MTL::Size(32u, 32u / v_splits_, 1u));
 
-      auto *pipe_norm = get_cached_gdn_verify_pipe(d, "qwen4_gdn_rms_gate");
+      auto *pipe_norm = get_cached_gdn_pipe(d, GdnKernel::RmsGate).pipe;
       enc.set_compute_pipeline_state(pipe_norm);
       enc.set_input_array(y_tmp, 0);
-      enc.set_input_array(bound[1], 1);
-      enc.set_input_array(bound[7], 2);
+      enc.set_input_array(*bound[1], 1);
+      bind_gdn_resident_input(enc, *bound[7], inputs[7], 2);
       enc.set_output_array(outputs[0], 3);
       enc.set_bytes(params, 4);
       enc.dispatch_threadgroups(MTL::Size(1u, hv_, total_rows),
@@ -1323,9 +1590,10 @@ public:
         0u,
     };
 
-    auto *pipe = get_cached_gdn_verify_pipe(d, "qwen4_gdn_replay_settle");
+    auto *pipe = get_cached_gdn_pipe(d, GdnKernel::ReplaySettle).pipe;
     enc.set_compute_pipeline_state(pipe);
-    for (int i = 0; i < 9; ++i) {
+    bind_gdn_resident_input(enc, bound[0], inputs[0], 0);
+    for (int i = 1; i < 9; ++i) {
       enc.set_input_array(bound[i], i);
     }
     enc.set_output_array(outputs[0], 9);
@@ -1427,40 +1695,36 @@ extern "C" bool mlx_qwen4_gdn_decode_batch(
     auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
     auto &dev = mlx::core::metal::device(stream.device);
     uint32_t v_splits = 0u;
-    if (auto *pipe_full =
-            get_cached_gdn_verify_pipe(dev, "qwen4_gdn_decode_batch");
-        pipe_full && pipe_full->threadExecutionWidth() == 32 &&
-        choose_gdn_v_splits(pipe_full->maxTotalThreadsPerThreadgroup(), true) ==
-            1u) {
+    if (const auto &full_e = get_cached_gdn_pipe(dev, GdnKernel::DecodeBatch);
+        full_e.pipe && full_e.simd_width == 32u &&
+        choose_gdn_v_splits(full_e.max_tg_threads, true) == 1u) {
       v_splits = 1u;
     } else {
-      auto *pipe_split =
-          get_cached_gdn_verify_pipe(dev, "qwen4_gdn_decode_batch_split");
-      auto *pipe_norm = get_cached_gdn_verify_pipe(dev, "qwen4_gdn_rms_gate");
-      if (!pipe_split || pipe_split->threadExecutionWidth() != 32 ||
-          !pipe_norm || pipe_norm->threadExecutionWidth() != 32 ||
-          pipe_norm->maxTotalThreadsPerThreadgroup() < 32) {
+      const auto &split_e =
+          get_cached_gdn_pipe(dev, GdnKernel::DecodeBatchSplit);
+      const auto &norm_e = get_cached_gdn_pipe(dev, GdnKernel::RmsGate);
+      if (!split_e.pipe || split_e.simd_width != 32u || !norm_e.pipe ||
+          norm_e.simd_width != 32u || norm_e.max_tg_threads < 32u) {
         return false;
       }
-      v_splits = choose_gdn_v_splits(
-          pipe_split->maxTotalThreadsPerThreadgroup(), false);
+      v_splits = choose_gdn_v_splits(split_e.max_tg_threads, false);
       if (v_splits < 2u) {
         return false;
       }
     }
 
-    qkv_a = mlx::core::reshape(qkv_a, {num_lanes, width});
-    z_a = mlx::core::reshape(z_a, {num_lanes, v_width});
-    a_a = mlx::core::reshape(
+    qkv_a = ensure_gdn_2d_or_b1(std::move(qkv_a), num_lanes, width);
+    z_a = ensure_gdn_2d_or_b1(std::move(z_a), num_lanes, v_width);
+    a_a = ensure_gdn_2d_or_b1(
         a_a.dtype() == mlx::core::float32
-            ? a_a
+            ? std::move(a_a)
             : mlx::core::astype(a_a, mlx::core::float32),
-        {num_lanes, hv});
-    b_a = mlx::core::reshape(
+        num_lanes, hv);
+    b_a = ensure_gdn_2d_or_b1(
         b_a.dtype() == mlx::core::float32
-            ? b_a
+            ? std::move(b_a)
             : mlx::core::astype(b_a, mlx::core::float32),
-        {num_lanes, hv});
+        num_lanes, hv);
     conv_a = mlx::core::reshape(conv_a, {width, kc});
     scale_a = mlx::core::reshape(scale_a, {hv});
     dt_a = mlx::core::reshape(dt_a, {hv});
@@ -1630,40 +1894,37 @@ extern "C" bool mlx_qwen4_gdn_verify_batch_deferred(
     auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
     auto &dev = mlx::core::metal::device(stream.device);
     uint32_t v_splits = 0u;
-    if (auto *pipe_full =
-            get_cached_gdn_verify_pipe(dev, "qwen4_gdn_verify_batch_deferred");
-        pipe_full && pipe_full->threadExecutionWidth() == 32 &&
-        choose_gdn_v_splits(pipe_full->maxTotalThreadsPerThreadgroup(), true) ==
-            1u) {
+    if (const auto &full_e =
+            get_cached_gdn_pipe(dev, GdnKernel::VerifyBatchDeferred);
+        full_e.pipe && full_e.simd_width == 32u &&
+        choose_gdn_v_splits(full_e.max_tg_threads, true) == 1u) {
       v_splits = 1u;
     } else {
-      auto *pipe_split = get_cached_gdn_verify_pipe(
-          dev, "qwen4_gdn_verify_batch_deferred_split");
-      auto *pipe_norm = get_cached_gdn_verify_pipe(dev, "qwen4_gdn_rms_gate");
-      if (!pipe_split || pipe_split->threadExecutionWidth() != 32 ||
-          !pipe_norm || pipe_norm->threadExecutionWidth() != 32 ||
-          pipe_norm->maxTotalThreadsPerThreadgroup() < 32) {
+      const auto &split_e =
+          get_cached_gdn_pipe(dev, GdnKernel::VerifyBatchDeferredSplit);
+      const auto &norm_e = get_cached_gdn_pipe(dev, GdnKernel::RmsGate);
+      if (!split_e.pipe || split_e.simd_width != 32u || !norm_e.pipe ||
+          norm_e.simd_width != 32u || norm_e.max_tg_threads < 32u) {
         return false;
       }
-      v_splits = choose_gdn_v_splits(
-          pipe_split->maxTotalThreadsPerThreadgroup(), false);
+      v_splits = choose_gdn_v_splits(split_e.max_tg_threads, false);
       if (v_splits < 2u) {
         return false;
       }
     }
 
-    qkv_a = mlx::core::reshape(qkv_a, {t_tot, width});
-    z_a = mlx::core::reshape(z_a, {t_tot, v_width});
-    a_a = mlx::core::reshape(
+    qkv_a = ensure_gdn_2d_or_b1(std::move(qkv_a), t_tot, width);
+    z_a = ensure_gdn_2d_or_b1(std::move(z_a), t_tot, v_width);
+    a_a = ensure_gdn_2d_or_b1(
         a_a.dtype() == mlx::core::float32
-            ? a_a
+            ? std::move(a_a)
             : mlx::core::astype(a_a, mlx::core::float32),
-        {t_tot, hv});
-    b_a = mlx::core::reshape(
+        t_tot, hv);
+    b_a = ensure_gdn_2d_or_b1(
         b_a.dtype() == mlx::core::float32
-            ? b_a
+            ? std::move(b_a)
             : mlx::core::astype(b_a, mlx::core::float32),
-        {t_tot, hv});
+        t_tot, hv);
     conv_a = mlx::core::reshape(conv_a, {width, kc});
     scale_a = mlx::core::reshape(scale_a, {hv});
     dt_a = mlx::core::reshape(dt_a, {hv});
@@ -1735,7 +1996,7 @@ extern "C" bool mlx_qwen4_gdn_verify_batch_deferred_lanes(
     const int32_t *prev_row_offsets, const uint32_t *prev_masks,
     const uint32_t *conv_in_lane_idx, double eps, bool tiled_heads,
     mlx_array **outputs) {
-  if (!outputs || num_lanes < 1 || num_lanes > 4)
+  if (!outputs || num_lanes < 1 || num_lanes > 8)
     return false;
   for (int i = 0; i < 6 + num_lanes; ++i)
     outputs[i] = nullptr;
@@ -1856,10 +2117,10 @@ extern "C" bool mlx_qwen4_gdn_verify_batch_deferred_lanes(
       return false;
     }
 
-    std::array<int32_t, 5> roff_arr{0, 0, 0, 0, 0};
-    std::array<int32_t, 4> proff_arr{0, 0, 0, 0};
-    std::array<uint32_t, 4> pmask_arr{0u, 0u, 0u, 0u};
-    std::array<uint32_t, 4> cin_idx_arr{0u, 0u, 0u, 0u};
+    std::array<int32_t, 9> roff_arr{};
+    std::array<int32_t, 8> proff_arr{};
+    std::array<uint32_t, 8> pmask_arr{};
+    std::array<uint32_t, 8> cin_idx_arr{};
     if (row_offsets[0] != 0 || row_offsets[num_lanes] != t_tot) {
       return false;
     }
@@ -1886,40 +2147,37 @@ extern "C" bool mlx_qwen4_gdn_verify_batch_deferred_lanes(
     auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
     auto &dev = mlx::core::metal::device(stream.device);
     uint32_t v_splits = 0u;
-    if (auto *pipe_full = get_cached_gdn_verify_pipe(
-            dev, "qwen4_gdn_verify_batch_deferred_lanes");
-        pipe_full && pipe_full->threadExecutionWidth() == 32 &&
-        choose_gdn_v_splits(pipe_full->maxTotalThreadsPerThreadgroup(), true) ==
-            1u) {
+    if (const auto &full_e =
+            get_cached_gdn_pipe(dev, GdnKernel::VerifyBatchDeferredLanes);
+        full_e.pipe && full_e.simd_width == 32u &&
+        choose_gdn_v_splits(full_e.max_tg_threads, true) == 1u) {
       v_splits = 1u;
     } else {
-      auto *pipe_split = get_cached_gdn_verify_pipe(
-          dev, "qwen4_gdn_verify_batch_deferred_lanes_split");
-      auto *pipe_norm = get_cached_gdn_verify_pipe(dev, "qwen4_gdn_rms_gate");
-      if (!pipe_split || pipe_split->threadExecutionWidth() != 32 ||
-          !pipe_norm || pipe_norm->threadExecutionWidth() != 32 ||
-          pipe_norm->maxTotalThreadsPerThreadgroup() < 32) {
+      const auto &split_e =
+          get_cached_gdn_pipe(dev, GdnKernel::VerifyBatchDeferredLanesSplit);
+      const auto &norm_e = get_cached_gdn_pipe(dev, GdnKernel::RmsGate);
+      if (!split_e.pipe || split_e.simd_width != 32u || !norm_e.pipe ||
+          norm_e.simd_width != 32u || norm_e.max_tg_threads < 32u) {
         return false;
       }
-      v_splits = choose_gdn_v_splits(
-          pipe_split->maxTotalThreadsPerThreadgroup(), false);
+      v_splits = choose_gdn_v_splits(split_e.max_tg_threads, false);
       if (v_splits < 2u) {
         return false;
       }
     }
 
-    qkv_a = mlx::core::reshape(qkv_a, {t_tot, width});
-    z_a = mlx::core::reshape(z_a, {t_tot, v_width});
-    a_a = mlx::core::reshape(
+    qkv_a = ensure_gdn_2d_or_b1(std::move(qkv_a), t_tot, width);
+    z_a = ensure_gdn_2d_or_b1(std::move(z_a), t_tot, v_width);
+    a_a = ensure_gdn_2d_or_b1(
         a_a.dtype() == mlx::core::float32
-            ? a_a
+            ? std::move(a_a)
             : mlx::core::astype(a_a, mlx::core::float32),
-        {t_tot, hv});
-    b_a = mlx::core::reshape(
+        t_tot, hv);
+    b_a = ensure_gdn_2d_or_b1(
         b_a.dtype() == mlx::core::float32
-            ? b_a
+            ? std::move(b_a)
             : mlx::core::astype(b_a, mlx::core::float32),
-        {t_tot, hv});
+        t_tot, hv);
     conv_a = mlx::core::reshape(conv_a, {width, kc});
     scale_a = mlx::core::reshape(scale_a, {hv});
     dt_a = mlx::core::reshape(dt_a, {hv});
@@ -2136,40 +2394,37 @@ extern "C" bool mlx_qwen4_gdn_verify_tree_deferred(
     auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
     auto &dev = mlx::core::metal::device(stream.device);
     uint32_t v_splits = 0u;
-    if (auto *pipe_full =
-            get_cached_gdn_verify_pipe(dev, "qwen4_gdn_verify_tree_deferred");
-        pipe_full && pipe_full->threadExecutionWidth() == 32 &&
-        choose_gdn_v_splits(pipe_full->maxTotalThreadsPerThreadgroup(), true) ==
-            1u) {
+    if (const auto &full_e =
+            get_cached_gdn_pipe(dev, GdnKernel::VerifyTreeDeferred);
+        full_e.pipe && full_e.simd_width == 32u &&
+        choose_gdn_v_splits(full_e.max_tg_threads, true) == 1u) {
       v_splits = 1u;
     } else {
-      auto *pipe_split = get_cached_gdn_verify_pipe(
-          dev, "qwen4_gdn_verify_tree_deferred_split");
-      auto *pipe_norm = get_cached_gdn_verify_pipe(dev, "qwen4_gdn_rms_gate");
-      if (!pipe_split || pipe_split->threadExecutionWidth() != 32 ||
-          !pipe_norm || pipe_norm->threadExecutionWidth() != 32 ||
-          pipe_norm->maxTotalThreadsPerThreadgroup() < 32) {
+      const auto &split_e =
+          get_cached_gdn_pipe(dev, GdnKernel::VerifyTreeDeferredSplit);
+      const auto &norm_e = get_cached_gdn_pipe(dev, GdnKernel::RmsGate);
+      if (!split_e.pipe || split_e.simd_width != 32u || !norm_e.pipe ||
+          norm_e.simd_width != 32u || norm_e.max_tg_threads < 32u) {
         return false;
       }
-      v_splits = choose_gdn_v_splits(
-          pipe_split->maxTotalThreadsPerThreadgroup(), false);
+      v_splits = choose_gdn_v_splits(split_e.max_tg_threads, false);
       if (v_splits < 2u) {
         return false;
       }
     }
 
-    qkv_a = mlx::core::reshape(qkv_a, {t_tot, width});
-    z_a = mlx::core::reshape(z_a, {t_tot, v_width});
-    a_a = mlx::core::reshape(
+    qkv_a = ensure_gdn_2d_or_b1(std::move(qkv_a), t_tot, width);
+    z_a = ensure_gdn_2d_or_b1(std::move(z_a), t_tot, v_width);
+    a_a = ensure_gdn_2d_or_b1(
         a_a.dtype() == mlx::core::float32
-            ? a_a
+            ? std::move(a_a)
             : mlx::core::astype(a_a, mlx::core::float32),
-        {t_tot, hv});
-    b_a = mlx::core::reshape(
+        t_tot, hv);
+    b_a = ensure_gdn_2d_or_b1(
         b_a.dtype() == mlx::core::float32
-            ? b_a
+            ? std::move(b_a)
             : mlx::core::astype(b_a, mlx::core::float32),
-        {t_tot, hv});
+        t_tot, hv);
     conv_a = mlx::core::reshape(conv_a, {width, kc});
     scale_a = mlx::core::reshape(scale_a, {hv});
     dt_a = mlx::core::reshape(dt_a, {hv});
@@ -2310,12 +2565,11 @@ extern "C" bool mlx_qwen4_gdn_replay_settle(
 
     auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
     auto &dev = mlx::core::metal::device(stream.device);
-    auto *pipe = get_cached_gdn_verify_pipe(dev, "qwen4_gdn_replay_settle");
-    if (!pipe || pipe->threadExecutionWidth() != 32) {
+    const auto &settle_e = get_cached_gdn_pipe(dev, GdnKernel::ReplaySettle);
+    if (!settle_e.pipe || settle_e.simd_width != 32u) {
       return false;
     }
-    const uint32_t v_splits =
-        choose_gdn_v_splits(pipe->maxTotalThreadsPerThreadgroup(), true);
+    const uint32_t v_splits = choose_gdn_v_splits(settle_e.max_tg_threads, true);
     if (v_splits == 0u) {
       return false;
     }

@@ -922,10 +922,14 @@ pub fn encode_images_cached(
             ),
         ));
     }
-    // MLX's allocator cache is reclaimable, unlike active arrays. Drain it
-    // before taking the live snapshot and do not double-count any reported
-    // residue against headroom.
-    crate::array::clear_cache();
+    // MLX's allocator cache is reclaimable, unlike active arrays. On CUDA
+    // drain it before taking the snapshot; on Metal soft-trim above threshold
+    // (`resolve_vision_memory_budget` already discounts `allocator_cache_bytes`).
+    if crate::accelerator::cuda_ops_available() {
+        crate::array::clear_cache();
+    } else {
+        crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
+    }
     let memory_snapshot = probe_vision_memory();
     let (vision_hidden_size, vision_intermediate_size, vision_output_size) =
         vision_encoder.memory_widths();
@@ -1015,8 +1019,12 @@ pub fn encode_images_cached(
     };
     if initial_eviction.entries > 0 {
         // Dropping MLX arrays moves their buffers into the allocator cache.
-        // Release those buffers only after the mutex guard has been dropped.
-        crate::array::clear_cache();
+        // Release excess buffers only after the mutex guard has been dropped.
+        if crate::accelerator::cuda_ops_available() {
+            crate::array::clear_cache();
+        } else {
+            crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
+        }
     }
 
     // This applies even when every image is a cache hit: joining multiple
@@ -1256,9 +1264,13 @@ pub fn encode_images_cached(
             )?;
             independent_features
             // `batch_features`, `batch_pixels`, grids, and slice views all drop
-            // here, before the allocator cache is drained below.
+            // here, before the allocator cache is trimmed below.
         };
-        crate::array::clear_cache();
+        if crate::accelerator::cuda_ops_available() {
+            crate::array::clear_cache();
+        } else {
+            crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
+        }
 
         let (cache_entries, cache_bytes, batch_eviction) = {
             let mut cache = vision_cache
@@ -1281,8 +1293,12 @@ pub fn encode_images_cached(
             (cache.entries.len(), cache.retained_bytes, batch_eviction)
         };
         // Insertion may evict inactive arrays. Their buffers enter MLX's free
-        // pool when the mutex scope drops, so drain once more outside the lock.
-        crate::array::clear_cache();
+        // pool when the mutex scope drops, so trim once more outside the lock.
+        if crate::accelerator::cuda_ops_available() {
+            crate::array::clear_cache();
+        } else {
+            crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
+        }
         tracing::info!(
             target: "mlx_core::inference",
             event = "vision_feature_miss_batch_done",

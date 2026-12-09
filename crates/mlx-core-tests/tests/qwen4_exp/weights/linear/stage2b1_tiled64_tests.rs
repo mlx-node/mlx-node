@@ -1056,9 +1056,15 @@ fn linear_ple_window_bf16_small_dense_zero_ulp_parity() {
         );
         store.banks.insert(name.into(), bank.clone());
 
-        for &(count, expected_dispatches) in
-            &[(1i64, 0u64), (4, 1), (8, 1), (16, 1), (17, 2), (32, 2)]
-        {
+        for &(count, expected_dispatches) in &[
+            (1i64, 0u64),
+            (4, 1),
+            (8, 1),
+            (16, 1),
+            (17, 1),
+            (32, 1),
+            (33, 2),
+        ] {
             let x_vals: Vec<f32> = (0..(count as usize * in_dim))
                 .map(|i| (((i * 29 + 5) % 83) as f32 - 41.0) * 0.02)
                 .collect();

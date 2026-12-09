@@ -14,6 +14,7 @@ vi.mock('@mlx-node/core', () => ({
 import {
   EDGE_COALESCE_MS,
   LIVE_DEAD_AFTER_MS,
+  SAMPLE_BUSY_MS,
   SAMPLE_IDLE_MS,
   shouldSnapshotScheduler,
   startRuntimeSampler,
@@ -584,6 +585,105 @@ describe('runtime sampler', () => {
     expect(busyEdge.ts - T0).toBe(1_000 + EDGE_COALESCE_MS);
     gates[0]!();
     await turn;
+  });
+
+  it('keeps busy sample dtMs at SAMPLE_BUSY_MS after a mid-interval turn edge pulls a tick in', async () => {
+    const { traced, gates, entry } = tracedBinding();
+    const records = start([entry]);
+    await landed();
+
+    const turn1 = traced.chatSessionStart([]);
+    await vi.advanceTimersByTimeAsync(EDGE_COALESCE_MS);
+    await landed();
+    // Busy edge sample lands at T0 + 250 ms.
+    expect(samples(records)).toHaveLength(2);
+    expect(samples(records).at(-1)!.busy).toBe(true);
+    const edgeTs = samples(records).at(-1)!.ts;
+
+    // 1,735 ms later (at edgeTs + 1,735 ms), start a second turn so onEdge()->pullIn(250 ms)
+    // shifts the 1 s heartbeat phase to edgeTs + 1,985 / 2,985 / 3,985 / 4,985 ms.
+    // Without clamping the final busy tick to SAMPLE_BUSY_MS, the tick at +4,985 ms would
+    // schedule another full 1,000 ms heartbeat and emit dtMs = 5,985 ms.
+    await vi.advanceTimersByTimeAsync(1_735);
+    await landed();
+    const turn2 = traced.chatSessionStart([]);
+
+    // Intermediate heartbeats still update the live file before the 5 s sample boundary.
+    await vi.advanceTimersByTimeAsync(EDGE_COALESCE_MS);
+    await landed();
+    expect(readLive().ts - edgeTs).toBe(1_985);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await landed();
+    expect(readLive().ts - edgeTs).toBe(2_985);
+    expect(samples(records)).toHaveLength(2);
+
+    // Advance to the exact 5 s boundary from the busy edge: sample must land right on time.
+    await vi.advanceTimersByTimeAsync(2_015);
+    expect(samples(records)).toHaveLength(3);
+    expect(samples(records).at(-1)!.dtMs).toBe(SAMPLE_BUSY_MS);
+    expect(samples(records).at(-1)!.ts - edgeTs).toBe(SAMPLE_BUSY_MS);
+
+    // Subsequent busy samples stay aligned at 5,000 ms.
+    await vi.advanceTimersByTimeAsync(SAMPLE_BUSY_MS * 2);
+    expect(samples(records)).toHaveLength(5);
+    expect(samples(records)[3]!.dtMs).toBe(SAMPLE_BUSY_MS);
+    expect(samples(records)[4]!.dtMs).toBe(SAMPLE_BUSY_MS);
+
+    gates[0]!();
+    gates[1]!();
+    await Promise.all([turn1, turn2]);
+  });
+
+  it('keeps idle sample dtMs at SAMPLE_IDLE_MS after an off-phase scheduler settle wakeup', async () => {
+    const binding = fakeBinding();
+    binding.state.begun = 1;
+    binding.state.live = 1;
+    const records = start([binding.entry]);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    // Burst ends so the idle edge lands at T0 + 2,000 ms and settle wakeup runs at T0 + 2,250 ms.
+    binding.state.live = 0;
+    binding.state.lastSettleAt = Date.now() + 750;
+    await vi.advanceTimersByTimeAsync(1_000);
+    const idleEdge = samples(records).at(-1)!;
+    expect(idleEdge.busy).toBe(false);
+    const beforeCount = samples(records).length;
+
+    // Advance exactly SAMPLE_IDLE_MS from the idle edge: even though the +250 ms settle tick
+    // shifted the 5 s idle heartbeat phase, clamping keeps the idle sample at 60,000 ms.
+    await vi.advanceTimersByTimeAsync(SAMPLE_IDLE_MS);
+    expect(samples(records)).toHaveLength(beforeCount + 1);
+    expect(samples(records).at(-1)!.dtMs).toBe(SAMPLE_IDLE_MS);
+  });
+
+  it('subtracts synchronous tick collection time when clamping to the sample boundary', async () => {
+    const binding = fakeBinding();
+    binding.state.live = 1;
+    const records = start([binding.entry], {
+      registry: {
+        listResidentModels: () => {
+          vi.setSystemTime(Date.now() + 23);
+          return [binding.entry];
+        },
+      },
+    });
+    expect(samples(records)).toHaveLength(1);
+
+    // Each busy tick takes 23 ms of synchronous collection work; recomputing the remaining
+    // wait with a fresh clock right before scheduling keeps dtMs at 5,000 ms instead of 5,023 ms.
+    await vi.advanceTimersByTimeAsync(SAMPLE_BUSY_MS);
+    expect(samples(records)).toHaveLength(2);
+    expect(samples(records)[1]!.dtMs).toBe(SAMPLE_BUSY_MS);
+
+    // Same under the 60 s idle cadence (60,000 ms instead of 60,023 ms).
+    binding.state.live = 0;
+    await vi.advanceTimersByTimeAsync(1_000);
+    const idleEdgeIdx = samples(records).length - 1;
+    expect(samples(records)[idleEdgeIdx]!.busy).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(SAMPLE_IDLE_MS);
+    expect(samples(records)).toHaveLength(idleEdgeIdx + 2);
+    expect(samples(records).at(-1)!.dtMs).toBe(SAMPLE_IDLE_MS);
   });
 
   it('writes the live file atomically and removes it on stop', async () => {

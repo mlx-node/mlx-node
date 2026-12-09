@@ -430,3 +430,608 @@ fn a_write_the_queue_does_not_take_is_not_written() {
             .exists()
     );
 }
+
+#[test]
+fn segmented_read_back_set_modified_and_make_room_among_older() {
+    let dir = Dir::new("seg-moved");
+    // 64 KiB target segment size: Page 0 (16 KiB) + 3 records (16 KiB each) = 64 KiB,
+    // so writing 1 block per drained call / across 6 blocks rolls multiple segments.
+    let mode = super::super::ColdStorageMode::Segmented {
+        segment_bytes: 64 * 1024,
+    };
+    let manager = ColdCacheManager::open_at_with_mode(dir.0.clone(), 1 << 30, 0, 8, mode)
+        .expect("open segmented manager");
+
+    let blocks: Vec<ColdCacheBlock> = (0..6).map(block).collect();
+    for blk in &blocks {
+        assert!(write(&manager, blk));
+    }
+    assert!(manager.drain(Duration::from_secs(10)));
+
+    // Verify we actually created at least 2 distinct `.coldseg` segments.
+    let seg_sizes_by_id: Vec<(u64, u64, Vec<ColdCacheKey>)> = {
+        let idx = manager.shared.index.lock().unwrap();
+        let mut v: Vec<_> = idx
+            .segments
+            .segments
+            .values()
+            .map(|seg| {
+                (
+                    seg.id,
+                    seg.write_cursor,
+                    seg.live_keys.iter().copied().collect(),
+                )
+            })
+            .collect();
+        v.sort_by_key(|(id, _, _)| *id);
+        v
+    };
+    assert!(
+        seg_sizes_by_id.len() >= 2,
+        "expected >= 2 segments, got {}",
+        seg_sizes_by_id.len()
+    );
+
+    // `read_back` reads back equal without modifying `modified(&key)`.
+    let before_ts = manager.modified(&blocks[0].key).expect("indexed");
+    assert_eq!(
+        manager.read_back(blocks[0].key, fingerprint(), &layout()),
+        Some(blocks[0].clone())
+    );
+    assert_eq!(manager.modified(&blocks[0].key), Some(before_ts));
+
+    // Foreign layout (same size and narrower) returns None and keeps the entry.
+    let other_same = ColdCacheLayout {
+        head_size: 16,
+        ..layout()
+    };
+    let other_narrow = ColdCacheLayout {
+        head_size: 4,
+        key_bytes_per_layer: 16,
+        value_bytes_per_layer: 16,
+        ..layout()
+    };
+    assert_eq!(
+        manager.read_back(blocks[0].key, fingerprint(), &other_same),
+        None
+    );
+    assert_eq!(
+        manager.read_back(blocks[0].key, fingerprint(), &other_narrow),
+        None
+    );
+    assert!(
+        manager.contains(&blocks[0].key),
+        "foreign layout must keep block"
+    );
+
+    // `load_with_layout` counts as a hit.
+    let hits_before = manager.stats().hits;
+    assert_eq!(
+        manager.load_with_layout(blocks[0].key, fingerprint(), &layout()),
+        Some(blocks[0].clone())
+    );
+    assert_eq!(manager.stats().hits, hits_before + 1);
+
+    // Stamp segment 0 keys as 10s, segment 1+ keys as 50s.
+    let seg0_size = seg_sizes_by_id[0].1;
+    let seg0_keys = seg_sizes_by_id[0].2.clone();
+    for (seg_idx, (_, _, seg_keys)) in seg_sizes_by_id.iter().enumerate() {
+        let ts = if seg_idx == 0 {
+            10 * SECOND
+        } else {
+            50 * SECOND
+        };
+        for key in seg_keys {
+            assert!(manager.set_modified(key, ts));
+            assert_eq!(manager.modified(key), Some(ts));
+        }
+    }
+
+    // Reopen with quota == total_bytes (tight) — `set_modified` must persist
+    // across restart in the `.coldseg` record headers without re-stamping!
+    let total = manager.total_bytes();
+    assert!(manager.close(Duration::from_secs(10)));
+    let manager = ColdCacheManager::open_at_with_mode(dir.0.clone(), total, 0, 8, mode)
+        .expect("reopen tight quota");
+    for (seg_idx, (_, _, seg_keys)) in seg_sizes_by_id.iter().enumerate() {
+        let ts = if seg_idx == 0 {
+            10 * SECOND
+        } else {
+            50 * SECOND
+        };
+        for key in seg_keys {
+            assert_eq!(
+                manager.modified(key),
+                Some(ts),
+                "segmented set_modified must persist across close and reopen"
+            );
+        }
+    }
+
+    // If a key in segment 0 is in `keep`, segment 0 cannot be evicted.
+    let keep = HashSet::from([seg0_keys[0]]);
+    assert!(
+        !manager.make_room_among_older(seg0_size, 30 * SECOND, &keep),
+        "segment containing a kept key must not be evicted"
+    );
+    for key in &seg0_keys {
+        assert!(manager.contains(key));
+    }
+
+    // If one key in segment 0 is newer than `older_than`, segment 0 cannot be evicted.
+    let none = HashSet::new();
+    assert!(manager.set_modified(&seg0_keys[0], 40 * SECOND));
+    assert!(
+        !manager.make_room_among_older(seg0_size, 30 * SECOND, &none),
+        "segment containing a key newer than older_than must not be evicted"
+    );
+    assert!(manager.set_modified(&seg0_keys[0], 10 * SECOND));
+
+    // Requesting more than segment 0's bytes fails cleanly without evicting anything.
+    assert!(!manager.make_room_among_older(seg0_size + 1, 30 * SECOND, &none));
+    assert_eq!(manager.total_bytes(), total);
+
+    // Requesting exactly segment 0's bytes evicts segment 0 cleanly and leaves newer segments intact.
+    assert!(manager.make_room_among_older(seg0_size, 30 * SECOND, &none));
+    for key in &seg0_keys {
+        assert!(
+            !manager.contains(key),
+            "evicted segment's keys must be removed"
+        );
+    }
+    for (_, _, seg_keys) in &seg_sizes_by_id[1..] {
+        for key in seg_keys {
+            assert!(manager.contains(key), "newer segment's keys must survive");
+        }
+    }
+    assert_eq!(manager.total_bytes(), total - seg0_size);
+    assert!(manager.close(Duration::from_secs(10)));
+}
+
+#[test]
+fn source_reader_reads_probes_and_removes_moved_segmented_entries() {
+    let dir = Dir::new("seg-source");
+    let mode = super::super::ColdStorageMode::Segmented {
+        segment_bytes: 1 << 20,
+    };
+    let blocks: Vec<ColdCacheBlock> = (0..4).map(block).collect();
+    let corrupt_seg_info;
+    {
+        let manager = ColdCacheManager::open_at_with_mode(dir.0.clone(), 1 << 30, 0, 8, mode)
+            .expect("open segmented manager");
+        for blk in &blocks {
+            assert!(write(&manager, blk));
+        }
+        assert!(manager.drain(Duration::from_secs(10)));
+        // Delete block[3] via tombstone so source reader must exclude it.
+        assert!(manager.remove(&blocks[3].key));
+        assert!(manager.drain(Duration::from_secs(10)));
+
+        let idx = manager.shared.index.lock().unwrap();
+        let loc = idx.entries.get(&blocks[1].key).unwrap().segment.unwrap();
+        let seg = idx.segments.segments.get(&loc.seg_id).unwrap();
+        corrupt_seg_info = (seg.file_name.clone(), loc.offset);
+        drop(idx);
+        assert!(manager.close(Duration::from_secs(10)));
+    }
+
+    // Corrupt middle record block[1]'s SafeTensors payload (block[2] + tombstone
+    // remain intact after it, so recovery keeps all records in the segment).
+    let seg_path = dir.0.join(&corrupt_seg_info.0);
+    let mut raw = fs::read(&seg_path).unwrap();
+    let payload_off = corrupt_seg_info.1 as usize + super::super::segment::RECORD_HEADER_BYTES + 16;
+    raw[payload_off] ^= 0xff;
+    fs::write(&seg_path, raw).unwrap();
+
+    let mtime_before = fs::metadata(&seg_path).unwrap().modified().unwrap();
+    let reader = ColdSourceReader::open(&dir.0).expect("open source reader");
+
+    // Listing shows blocks 0, 1, 2 (tombstoned block 3 excluded) and leaves file mtime untouched.
+    let listed = reader.entries().expect("entries");
+    assert_eq!(listed.len(), 3);
+    assert!(listed.iter().all(|e| e.key != blocks[3].key));
+    assert_eq!(
+        fs::metadata(&seg_path).unwrap().modified().unwrap(),
+        mtime_before,
+        "read-only scan must not touch segment mtime"
+    );
+
+    assert_eq!(
+        reader.read_block(blocks[0].key, fingerprint(), &layout()),
+        Some(blocks[0].clone())
+    );
+    assert_eq!(
+        reader.read_block(blocks[1].key, fingerprint(), &layout()),
+        None
+    );
+    assert_eq!(
+        reader.read_block(blocks[3].key, fingerprint(), &layout()),
+        None
+    );
+
+    assert!(matches!(
+        reader.probe_block(blocks[0].key, fingerprint(), &layout()),
+        ColdSourceBlock::Read(b) if *b == blocks[0]
+    ));
+    assert!(matches!(
+        reader.probe_block(blocks[1].key, fingerprint(), &layout()),
+        ColdSourceBlock::Damaged
+    ));
+    assert!(matches!(
+        reader.probe_block(blocks[3].key, fingerprint(), &layout()),
+        ColdSourceBlock::Absent
+    ));
+    let wider = ColdCacheLayout {
+        head_size: 16,
+        key_bytes_per_layer: 320,
+        value_bytes_per_layer: 288,
+        ..layout()
+    };
+    assert!(matches!(
+        reader.probe_block(blocks[2].key, fingerprint(), &wider),
+        ColdSourceBlock::Foreign
+    ));
+
+    // Removing one key from the shared segment leaves the segment file on disk
+    // so sibling live key block[2] still reads cleanly.
+    assert!(reader.remove_moved(blocks[0].key, ColdGroup::Kv));
+    assert!(
+        seg_path.exists(),
+        "shared segment must remain while live keys remain"
+    );
+    assert_eq!(
+        reader.read_block(blocks[2].key, fingerprint(), &layout()),
+        Some(blocks[2].clone())
+    );
+    assert!(matches!(
+        reader.probe_block(blocks[0].key, fingerprint(), &layout()),
+        ColdSourceBlock::Absent
+    ));
+
+    // Removing the remaining live keys unlinks both the original `.coldseg`
+    // and the source reader's tombstone segment cleanly.
+    assert!(reader.remove_moved(blocks[1].key, ColdGroup::Kv));
+    assert!(reader.remove_moved(blocks[2].key, ColdGroup::Kv));
+    assert!(
+        !seg_path.exists(),
+        "segment must unlink once all its live keys have been moved"
+    );
+    let remaining_segs: Vec<_> = fs::read_dir(&dir.0)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| super::super::segment::parse_segment_file_name(n).is_some())
+        })
+        .collect();
+    assert!(
+        remaining_segs.is_empty(),
+        "tombstone segment must cascade-unlink once source segment is gone"
+    );
+    assert!(reader.entries().expect("entries").is_empty());
+}
+
+#[test]
+fn source_reader_partial_move_persists_across_reopen_and_refuses_concurrent_append_unlink() {
+    // Part A (Finding 2): Partial move from a multi-key segment persists a
+    // durable tombstone so reopening `ColdSourceReader` never resurrects the
+    // already-moved block, and finishing the remaining key cleans up every segment.
+    {
+        let dir = Dir::new("seg-partial-reopen");
+        let mode = super::super::ColdStorageMode::Segmented {
+            segment_bytes: 1 << 20,
+        };
+        let b0 = block(0);
+        let b1 = block(1);
+        {
+            let manager = ColdCacheManager::open_at_with_mode(dir.0.clone(), 1 << 30, 0, 8, mode)
+                .expect("open segmented manager");
+            assert!(write(&manager, &b0));
+            assert!(write(&manager, &b1));
+            assert!(manager.close(Duration::from_secs(10)));
+        }
+
+        {
+            let reader = ColdSourceReader::open(&dir.0).expect("open source reader");
+            assert!(reader.remove_moved(b0.key, ColdGroup::Kv));
+            assert!(matches!(
+                reader.probe_block(b0.key, fingerprint(), &layout()),
+                ColdSourceBlock::Absent
+            ));
+            assert!(matches!(
+                reader.probe_block(b1.key, fingerprint(), &layout()),
+                ColdSourceBlock::Read(got) if *got == b1
+            ));
+        }
+
+        // Reopen fresh: `b0` MUST stay Absent and `b1` MUST stay Read.
+        let reopened = ColdSourceReader::open(&dir.0).expect("reopen source reader");
+        assert_eq!(reopened.entries().expect("entries").len(), 1);
+        assert!(matches!(
+            reopened.probe_block(b0.key, fingerprint(), &layout()),
+            ColdSourceBlock::Absent
+        ));
+        assert!(matches!(
+            reopened.probe_block(b1.key, fingerprint(), &layout()),
+            ColdSourceBlock::Read(got) if *got == b1
+        ));
+
+        // Moving `b1` unlinks both the original segment and the tombstone segment.
+        assert!(reopened.remove_moved(b1.key, ColdGroup::Kv));
+        assert!(reopened.entries().expect("entries").is_empty());
+        let leftover_segs: Vec<_> = fs::read_dir(&dir.0)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| super::super::segment::parse_segment_file_name(n).is_some())
+            })
+            .collect();
+        assert!(
+            leftover_segs.is_empty(),
+            "all segment and tombstone files must unlink after last key moves"
+        );
+    }
+
+    // Part B (Finding 3): If a concurrent writer appends to a segment after
+    // `ColdSourceReader::open` scanned it, `remove_moved` MUST refuse to unlink
+    // the segment (`false`) and keep unseen appended data intact!
+    {
+        let dir = Dir::new("seg-concurrent-append");
+        let mode = super::super::ColdStorageMode::Segmented {
+            segment_bytes: 1 << 20,
+        };
+        let b0 = block(10);
+        let b1 = block(11);
+        let seg_name;
+        {
+            let manager = ColdCacheManager::open_at_with_mode(dir.0.clone(), 1 << 30, 0, 8, mode)
+                .expect("open segmented manager");
+            assert!(write(&manager, &b0));
+            seg_name = {
+                let idx = manager.shared.index.lock().unwrap();
+                let loc = idx.entries.get(&b0.key).unwrap().segment.unwrap();
+                idx.segments
+                    .segments
+                    .get(&loc.seg_id)
+                    .unwrap()
+                    .file_name
+                    .clone()
+            };
+            assert!(manager.close(Duration::from_secs(10)));
+        }
+
+        let reader = ColdSourceReader::open(&dir.0).expect("open source reader");
+        assert_eq!(reader.entries().expect("entries").len(), 1);
+
+        // Simulate a concurrent writer appending a second record to the same
+        // `.coldseg` file after `reader` scanned it.
+        let seg_path = dir.0.join(&seg_name);
+        {
+            let payload = super::super::encode_block(&b1).unwrap();
+            let (rec, _) = super::super::segment::encode_record_aligned(
+                b1.key,
+                fingerprint(),
+                &payload,
+                9_999_999_999,
+            )
+            .unwrap();
+            let mut f = fs::OpenOptions::new().append(true).open(&seg_path).unwrap();
+            use std::io::Write;
+            f.write_all(rec.as_slice()).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        assert!(
+            !reader.remove_moved(b0.key, ColdGroup::Kv),
+            "remove_moved must refuse to unlink a segment that grew after scan"
+        );
+        assert!(
+            seg_path.exists(),
+            "segment with unseen appended block must stay on disk"
+        );
+        // Retry still refuses (not falsely marked removed in memory).
+        assert!(!reader.remove_moved(b0.key, ColdGroup::Kv));
+
+        let fresh = ColdSourceReader::open(&dir.0).expect("fresh source reader");
+        assert_eq!(fresh.entries().expect("entries").len(), 2);
+        assert!(matches!(
+            fresh.probe_block(b1.key, fingerprint(), &layout()),
+            ColdSourceBlock::Read(got) if *got == b1
+        ));
+    }
+}
+
+#[test]
+fn source_reader_remove_moved_suppresses_shadowed_older_segment_copies() {
+    // Case A (Finding 1a): Segment A holds older copy of K + live sibling S,
+    // Segment B holds newer winning copy of K alone. Removing K unlinks B AND
+    // persists a tombstone so reopening never resurrects A's older copy of K!
+    {
+        let dir = Dir::new("seg-shadow-seg");
+        fs::create_dir_all(&dir.0).unwrap();
+        let mut k_old = block(20);
+        k_old.layers[0].keys.fill(0x11);
+        let mut k_new = block(20);
+        k_new.layers[0].keys.fill(0x99);
+        let sibling = block(21);
+
+        // Segment 1: k_old @ 1000 + sibling @ 1000.
+        let p0_1 = super::super::segment::encode_segment_header(1, 1_000).unwrap();
+        let (r_k_old, _) = super::super::segment::encode_record_aligned(
+            k_old.key,
+            fingerprint(),
+            &super::super::encode_block(&k_old).unwrap(),
+            1_000,
+        )
+        .unwrap();
+        let (r_sib, _) = super::super::segment::encode_record_aligned(
+            sibling.key,
+            fingerprint(),
+            &super::super::encode_block(&sibling).unwrap(),
+            1_000,
+        )
+        .unwrap();
+        let mut s1 = Vec::new();
+        s1.extend_from_slice(p0_1.as_slice());
+        s1.extend_from_slice(r_k_old.as_slice());
+        s1.extend_from_slice(r_sib.as_slice());
+        fs::write(dir.0.join(super::super::segment::segment_file_name(1)), s1).unwrap();
+
+        // Segment 2: k_new @ 2000 alone.
+        let p0_2 = super::super::segment::encode_segment_header(2, 2_000).unwrap();
+        let (r_k_new, _) = super::super::segment::encode_record_aligned(
+            k_new.key,
+            fingerprint(),
+            &super::super::encode_block(&k_new).unwrap(),
+            2_000,
+        )
+        .unwrap();
+        let mut s2 = Vec::new();
+        s2.extend_from_slice(p0_2.as_slice());
+        s2.extend_from_slice(r_k_new.as_slice());
+        fs::write(dir.0.join(super::super::segment::segment_file_name(2)), s2).unwrap();
+
+        let reader = ColdSourceReader::open(&dir.0).expect("open reader");
+        assert!(matches!(
+            reader.probe_block(k_new.key, fingerprint(), &layout()),
+            ColdSourceBlock::Read(got) if *got == k_new
+        ));
+        assert!(reader.remove_moved(k_new.key, ColdGroup::Kv));
+        drop(reader);
+
+        // Reopen: K must remain Absent (A's older copy must NOT resurrect!), sibling intact.
+        let reopened = ColdSourceReader::open(&dir.0).expect("reopen reader");
+        assert!(matches!(
+            reopened.probe_block(k_new.key, fingerprint(), &layout()),
+            ColdSourceBlock::Absent
+        ));
+        assert!(matches!(
+            reopened.probe_block(sibling.key, fingerprint(), &layout()),
+            ColdSourceBlock::Read(got) if *got == sibling
+        ));
+    }
+
+    // Case B (Finding 1b): Segment A holds older copy of K + live sibling S,
+    // while a newer per-object `<K>.safetensors` file is the winning copy of K.
+    // Removing K unlinks the per-object file AND persists a tombstone so
+    // reopening never resurrects A's older segment copy!
+    {
+        let dir = Dir::new("seg-shadow-per-obj");
+        fs::create_dir_all(&dir.0).unwrap();
+        let mut k_old = block(22);
+        k_old.layers[0].keys.fill(0x22);
+        let mut k_new = block(22);
+        k_new.layers[0].keys.fill(0x88);
+        let sibling = block(23);
+
+        // Segment 1: k_old @ 1000 + sibling @ 1000.
+        let p0_1 = super::super::segment::encode_segment_header(1, 1_000).unwrap();
+        let (r_k_old, _) = super::super::segment::encode_record_aligned(
+            k_old.key,
+            fingerprint(),
+            &super::super::encode_block(&k_old).unwrap(),
+            1_000,
+        )
+        .unwrap();
+        let (r_sib, _) = super::super::segment::encode_record_aligned(
+            sibling.key,
+            fingerprint(),
+            &super::super::encode_block(&sibling).unwrap(),
+            1_000,
+        )
+        .unwrap();
+        let mut s1 = Vec::new();
+        s1.extend_from_slice(p0_1.as_slice());
+        s1.extend_from_slice(r_k_old.as_slice());
+        s1.extend_from_slice(r_sib.as_slice());
+        fs::write(dir.0.join(super::super::segment::segment_file_name(1)), s1).unwrap();
+
+        // Newer per-object file for k_new (current wall-clock mtime >> 1000 ns).
+        let legacy_path = dir.0.join(object_file_name(&k_new.key, ColdGroup::Kv));
+        fs::write(&legacy_path, super::super::encode_block(&k_new).unwrap()).unwrap();
+
+        let reader = ColdSourceReader::open(&dir.0).expect("open reader");
+        assert!(matches!(
+            reader.probe_block(k_new.key, fingerprint(), &layout()),
+            ColdSourceBlock::Read(got) if *got == k_new
+        ));
+        assert!(reader.remove_moved(k_new.key, ColdGroup::Kv));
+        assert!(!legacy_path.exists());
+        drop(reader);
+
+        let reopened = ColdSourceReader::open(&dir.0).expect("reopen reader");
+        assert!(matches!(
+            reopened.probe_block(k_new.key, fingerprint(), &layout()),
+            ColdSourceBlock::Absent
+        ));
+        assert!(matches!(
+            reopened.probe_block(sibling.key, fingerprint(), &layout()),
+            ColdSourceBlock::Read(got) if *got == sibling
+        ));
+    }
+}
+
+#[test]
+fn segmented_set_modified_refuses_tombstone_and_earlier_duplicate_backdate() {
+    let dir = Dir::new("seg-set-modified-guards");
+    let mode = super::super::ColdStorageMode::Segmented {
+        segment_bytes: 1 << 20,
+    };
+    let mut b_v1 = block(30);
+    b_v1.layers[0].keys.fill(0x33);
+    let mut b_v2 = block(30);
+    b_v2.layers[0].keys.fill(0x77);
+    let b_tomb = block(31);
+
+    let manager = ColdCacheManager::open_at_with_mode(dir.0.clone(), 1 << 30, 0, 8, mode)
+        .expect("open segmented manager");
+
+    // Case A: Write b_tomb, remove it (persists tombstone), then rewrite it.
+    // Backdating at or below the tombstone timestamp must return `false` and
+    // leave the live key's timestamp intact across reopen.
+    assert!(write(&manager, &b_tomb));
+    assert!(write(&manager, &b_v1));
+    assert!(manager.remove(&b_tomb.key));
+    assert!(write(&manager, &b_tomb));
+    let live_tomb_ts = manager.modified(&b_tomb.key).expect("indexed");
+    assert!(
+        !manager.set_modified(&b_tomb.key, 10 * SECOND),
+        "set_modified must return false when a surviving tombstone blocks backdating"
+    );
+    assert_eq!(manager.modified(&b_tomb.key), Some(live_tomb_ts));
+
+    // Case B: Overwrite `b_v1` with `b_v2` in the same segment so an earlier
+    // surviving duplicate copy exists. `set_modified` must return `false`
+    // unconditionally (both backdate and raise) so skewed clocks cannot
+    // disturb causal replay on reopen.
+    assert!(write(&manager, &b_v2));
+    let live_v2_ts = manager.modified(&b_v2.key).expect("indexed");
+    assert!(
+        !manager.set_modified(&b_v2.key, 10 * SECOND),
+        "set_modified must refuse backdating when an earlier duplicate data record survives"
+    );
+    let raised = live_v2_ts.saturating_add(5 * SECOND);
+    assert!(
+        !manager.set_modified(&b_v2.key, raised),
+        "set_modified must refuse rewriting when an earlier duplicate data record survives"
+    );
+    assert_eq!(manager.modified(&b_v2.key), Some(live_v2_ts));
+    assert!(manager.close(Duration::from_secs(10)));
+
+    // Reopen: `b_tomb` stays live and `b_v2` (not obsolete `b_v1`) wins with `live_v2_ts`!
+    let reopened = ColdCacheManager::open_at_with_mode(dir.0.clone(), 1 << 30, 0, 8, mode)
+        .expect("reopen segmented manager");
+    assert_eq!(
+        reopened.read_back(b_tomb.key, fingerprint(), &layout()),
+        Some(b_tomb)
+    );
+    assert_eq!(
+        reopened.read_back(b_v2.key, fingerprint(), &layout()),
+        Some(b_v2)
+    );
+    assert_eq!(reopened.modified(&b_v1.key), Some(live_v2_ts));
+    assert!(reopened.close(Duration::from_secs(10)));
+}

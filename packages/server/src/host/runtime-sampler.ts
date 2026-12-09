@@ -695,9 +695,9 @@ class Sampler implements RuntimeSampler {
     this.schedule(EDGE_COALESCE_MS);
   }
 
-  private schedule(delayMs: number): void {
+  private schedule(delayMs: number, now = this.now()): void {
     if (this.timer !== null) clearTimeout(this.timer);
-    this.nextTickAt = this.now() + delayMs;
+    this.nextTickAt = now + delayMs;
     const timer = setTimeout(() => {
       this.timer = null;
       this.tick();
@@ -848,6 +848,7 @@ class Sampler implements RuntimeSampler {
     if (this.stopped) return;
     let busy = this.busy;
     let settleDelay: number | null = null;
+    let tickOk = false;
     try {
       const now = this.now();
       const views = this.collect();
@@ -871,13 +872,20 @@ class Sampler implements RuntimeSampler {
       }
       this.snapshotSchedulers(now, views);
       settleDelay = this.nextSchedulerSettleDelayMs(now, views);
+      tickOk = true;
     } catch {
       // A sampler failure must never reach inference; the next tick retries.
     }
     if (!this.stopped) {
+      const scheduleNow = this.now();
       let delayMs = busy ? HEARTBEAT_BUSY_MS : HEARTBEAT_IDLE_MS;
+      if (tickOk && this.lastSampleAt !== null) {
+        const interval = busy ? SAMPLE_BUSY_MS : SAMPLE_IDLE_MS;
+        const sampleDelay = Math.max(1, interval - (scheduleNow - this.lastSampleAt));
+        if (sampleDelay < delayMs) delayMs = sampleDelay;
+      }
       if (settleDelay !== null && settleDelay < delayMs) delayMs = settleDelay;
-      this.schedule(delayMs);
+      this.schedule(delayMs, scheduleNow);
     }
   }
 

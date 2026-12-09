@@ -10851,7 +10851,7 @@ mod tests {
             max_batch_size: Some(2),
         };
         let pool = match mlx_paged_attn::LayerKVPool::new(
-            cfg,
+            cfg.clone(),
             4,
             16,
             mlx_paged_attn::metal::MetalDtype::BFloat16,
@@ -10910,6 +10910,36 @@ mod tests {
                 allocator.free(block);
             }
         }
+        // Regression for Codex Finding 2: a pool pre-allocated above its minimum
+        // runway (`initial_blocks > runway_blocks`) can still shrink idle extents
+        // down to the minimum `runway_blocks` floor once `set_extent_runway_blocks`
+        // records that floor.
+        let pool2 = match mlx_paged_attn::LayerKVPool::new(
+            cfg,
+            10,
+            16,
+            mlx_paged_attn::metal::MetalDtype::BFloat16,
+        ) {
+            Ok(p) => Arc::new(p),
+            Err(_) => return,
+        };
+        let alloc2 = Arc::new(Mutex::new(BlockAllocator::new(10, 16, 8)));
+        let mut adapter2 =
+            PagedKVCacheAdapter::new(Arc::clone(&alloc2), Arc::clone(&pool2), 8).expect("adapter2");
+        adapter2.set_extent_growth_geometric(3, 6);
+        // Without lowering the floor, the pre-allocated 10-block pool refuses shrink.
+        assert_eq!(adapter2.release_free_extents(u64::MAX / 2, false), 0);
+        // Lowering the floor to the plan's minimum runway (4 blocks) allows
+        // shrinking 10 -> 4 (2 extents = 6 blocks) under pressure while keeping
+        // the 4-block minimum runway intact.
+        adapter2.set_extent_runway_blocks(4);
+        assert_eq!(
+            adapter2.release_free_extents(u64::MAX / 2, false),
+            6 * block_bytes
+        );
+        assert_eq!(pool2.num_blocks(), 4);
+        assert_eq!(alloc2.lock().unwrap().num_blocks(), 4);
+        assert_eq!(adapter2.release_free_extents(u64::MAX / 2, false), 0);
         let totals: Vec<u64> = [10u64, 7, 4]
             .iter()
             .map(|blocks| blocks * block_bytes)
@@ -11782,7 +11812,11 @@ mod tests {
 
     /// A failed GPU stream synchronize must abort `try_grow_pool` (returning
     /// `false` without calling `grow_to`) and `release_pool_extents_above`
-    /// (returning `0` without shrinking).
+    /// (returning `0` without shrinking). When no lazy pending pool writes
+    /// exist, the redundant post-flush synchronize is skipped and grow/shrink
+    /// succeeds without latching a fault; when a lazy write IS staged, a
+    /// post-flush synchronize failure still aborts and latches the fault until
+    /// cache purge/reset.
     #[cfg(target_os = "macos")]
     #[test]
     fn test_pool_grow_and_shrink_abort_on_stream_sync_failure() {
@@ -11806,58 +11840,180 @@ mod tests {
         adapter.set_extent_growth(2);
         adapter.set_grow_headroom_probe_override(Some(Arc::new(Ok)));
 
-        // Pre-flush and post-flush sync failures must abort `try_grow_pool` without growing,
-        // and latch `gpu_sync_faulted` so a retry cannot proceed until cache purge/reset.
-        for ctx in ["paged_kv_pool_grow", "paged_kv_pool_grow_post_flush"] {
-            {
-                let _armed =
-                    mlx_core::array::fail_native_call_at(ctx, "synthetic gpu write failure");
-                assert!(
-                    !adapter.try_grow_pool(2),
-                    "try_grow_pool must abort when {ctx} fails"
-                );
-            }
+        let stage_lazy_pool_write = |adapter: &mut PagedKVCacheAdapter| {
+            let k_shape = adapter
+                .layer_kv_pool()
+                .key_view_shape()
+                .expect("key view shape");
+            let v_shape = adapter.layer_kv_pool().value_view_shape();
+            let k_base = MxArray::zeros(&k_shape, Some(DType::Float16)).expect("k zeros");
+            let v_base = MxArray::zeros(&v_shape, Some(DType::Float16)).expect("v zeros");
+            let lazy_k = k_base.add(&k_base).expect("lazy k");
+            let lazy_v = v_base.add(&v_base).expect("lazy v");
+            assert!(
+                !lazy_k.is_available() && !lazy_v.is_available(),
+                "staged K/V arrays must be lazy"
+            );
+            adapter
+                .commit_native_fused_kv_planes(0, lazy_k, lazy_v)
+                .expect("stage lazy pool write");
+            assert!(
+                !adapter.pending_pool_write_arrays_for_eval().is_empty(),
+                "staged lazy write must appear in pending_pool_write_arrays_for_eval"
+            );
+        };
+
+        // 1. Pre-flush grow sync failure aborts `try_grow_pool` and latches `gpu_sync_faulted`.
+        {
+            let _armed = mlx_core::array::fail_native_call_at(
+                "paged_kv_pool_grow",
+                "synthetic gpu write failure",
+            );
             assert!(
                 !adapter.try_grow_pool(2),
-                "try_grow_pool must stay latched after {ctx} failure until cache reset"
+                "try_grow_pool must abort when paged_kv_pool_grow fails"
             );
-            assert_eq!(
-                adapter.block_capacity(),
-                4,
-                "pool capacity must stay unchanged after {ctx} failure"
-            );
-            adapter
-                .release_request_and_purge_prefix_cache()
-                .expect("purge clears fault latch");
         }
+        assert!(
+            !adapter.try_grow_pool(2),
+            "try_grow_pool must stay latched after paged_kv_pool_grow failure until cache reset"
+        );
+        assert_eq!(
+            adapter.block_capacity(),
+            4,
+            "pool capacity must stay unchanged after paged_kv_pool_grow failure"
+        );
+        adapter
+            .release_request_and_purge_prefix_cache()
+            .expect("purge clears fault latch");
 
-        // Unarmed grow succeeds after reset: 4 -> 8 blocks.
-        assert!(adapter.try_grow_pool(4));
+        // 2. With NO pending pool writes, the redundant post-flush grow sync is skipped
+        //    so arming `paged_kv_pool_grow_post_flush` does not abort or latch a fault.
+        assert!(adapter.pending_pool_write_arrays_for_eval().is_empty());
+        {
+            let _armed = mlx_core::array::fail_native_call_at(
+                "paged_kv_pool_grow_post_flush",
+                "synthetic gpu write failure",
+            );
+            assert!(
+                adapter.try_grow_pool(2),
+                "try_grow_pool must skip redundant post-flush sync when no pending writes exist"
+            );
+        }
+        assert_eq!(adapter.block_capacity(), 6);
+        assert!(
+            adapter.try_grow_pool(2),
+            "grow without pending writes must not latch a fault"
+        );
         assert_eq!(adapter.block_capacity(), 8);
 
-        // Pre-flush and post-flush sync failures must abort `release_pool_extents_above`
-        // and keep the fault latched until cache reset.
-        for ctx in ["paged_kv_pool_shrink", "paged_kv_pool_shrink_post_flush"] {
-            {
-                let _armed =
-                    mlx_core::array::fail_native_call_at(ctx, "synthetic gpu write failure");
-                let freed = adapter.release_free_extents(u64::MAX / 2, false);
-                assert_eq!(freed, 0, "pool shrink must abort when {ctx} fails");
-            }
-            assert_eq!(
-                adapter.release_free_extents(u64::MAX / 2, false),
-                0,
-                "pool shrink must stay latched after {ctx} failure until cache reset"
+        // 3. When a lazy unevaluated pool write IS staged, arming
+        //    `paged_kv_pool_grow_post_flush` still aborts `try_grow_pool` and latches
+        //    `gpu_sync_faulted` until cache purge/reset.
+        stage_lazy_pool_write(&mut adapter);
+        {
+            let _armed = mlx_core::array::fail_native_call_at(
+                "paged_kv_pool_grow_post_flush",
+                "synthetic gpu write failure",
             );
-            assert_eq!(
-                adapter.block_capacity(),
-                8,
-                "pool capacity must stay unchanged after {ctx} failure"
+            assert!(
+                !adapter.try_grow_pool(2),
+                "try_grow_pool must abort when paged_kv_pool_grow_post_flush fails with pending writes"
             );
-            adapter
-                .release_request_and_purge_prefix_cache()
-                .expect("purge clears fault latch");
         }
+        assert!(
+            !adapter.try_grow_pool(2),
+            "try_grow_pool must stay latched after paged_kv_pool_grow_post_flush failure until cache reset"
+        );
+        assert_eq!(
+            adapter.block_capacity(),
+            8,
+            "pool capacity must stay unchanged after paged_kv_pool_grow_post_flush failure"
+        );
+        adapter
+            .release_request_and_purge_prefix_cache()
+            .expect("purge clears fault latch");
+
+        // Unarmed grow succeeds after reset: 8 -> 10 blocks.
+        assert!(adapter.try_grow_pool(2));
+        assert_eq!(adapter.block_capacity(), 10);
+
+        // 4. Pre-flush shrink sync failure aborts `release_pool_extents_above` and latches
+        //    `gpu_sync_faulted` until cache purge/reset.
+        {
+            let _armed = mlx_core::array::fail_native_call_at(
+                "paged_kv_pool_shrink",
+                "synthetic gpu write failure",
+            );
+            let freed = adapter.release_free_extents(u64::MAX / 2, false);
+            assert_eq!(
+                freed, 0,
+                "pool shrink must abort when paged_kv_pool_shrink fails"
+            );
+        }
+        assert_eq!(
+            adapter.release_free_extents(u64::MAX / 2, false),
+            0,
+            "pool shrink must stay latched after paged_kv_pool_shrink failure until cache reset"
+        );
+        assert_eq!(
+            adapter.block_capacity(),
+            10,
+            "pool capacity must stay unchanged after paged_kv_pool_shrink failure"
+        );
+        adapter
+            .release_request_and_purge_prefix_cache()
+            .expect("purge clears fault latch");
+
+        // 5. When a lazy unevaluated pool write IS staged, arming
+        //    `paged_kv_pool_shrink_post_flush` still aborts `release_pool_extents_above`
+        //    and latches `gpu_sync_faulted` until cache purge/reset.
+        stage_lazy_pool_write(&mut adapter);
+        {
+            let _armed = mlx_core::array::fail_native_call_at(
+                "paged_kv_pool_shrink_post_flush",
+                "synthetic gpu write failure",
+            );
+            let freed = adapter.release_free_extents(u64::MAX / 2, false);
+            assert_eq!(
+                freed, 0,
+                "pool shrink must abort when paged_kv_pool_shrink_post_flush fails with pending writes"
+            );
+        }
+        assert_eq!(
+            adapter.release_free_extents(u64::MAX / 2, false),
+            0,
+            "pool shrink must stay latched after paged_kv_pool_shrink_post_flush failure until cache reset"
+        );
+        assert_eq!(
+            adapter.block_capacity(),
+            10,
+            "pool capacity must stay unchanged after paged_kv_pool_shrink_post_flush failure"
+        );
+        adapter
+            .release_request_and_purge_prefix_cache()
+            .expect("purge clears fault latch");
+
+        // 6. With NO pending pool writes, the redundant post-flush shrink sync is skipped
+        //    so arming `paged_kv_pool_shrink_post_flush` does not abort or latch a fault.
+        assert!(adapter.pending_pool_write_arrays_for_eval().is_empty());
+        {
+            let _armed = mlx_core::array::fail_native_call_at(
+                "paged_kv_pool_shrink_post_flush",
+                "synthetic gpu write failure",
+            );
+            let freed = adapter.release_free_extents(u64::MAX / 2, false);
+            assert!(
+                freed > 0,
+                "pool shrink must skip redundant post-flush sync when no pending writes exist"
+            );
+        }
+        assert_eq!(adapter.block_capacity(), 4);
+        assert!(
+            adapter.try_grow_pool(2),
+            "shrink without pending writes must not latch a fault"
+        );
+        assert_eq!(adapter.block_capacity(), 6);
     }
 
     /// A grouped sliding sidecar is decoded as `[B, H, T, D]`, while the

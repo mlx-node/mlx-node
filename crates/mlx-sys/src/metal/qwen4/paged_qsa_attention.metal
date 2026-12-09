@@ -34,7 +34,7 @@ struct PagedQsaParams {
   uint32_t has_tree_mask;  // 0 = normal causal, 1 = apply tree_ancestors/tree_anchors
   uint32_t head_dim;       // 128 or 256 (used by reduce kernel)
   uint32_t _pad0;          // gated kernels only: gate row stride in elements (0 -> auto)
-  uint32_t _pad1;          // gated kernels only: 0 = interleaved qg [M, H, 2, D], 1 = packed gate [M, H, D]
+  uint32_t _pad1;          // gated kernels only: 0 = interleaved qg [M, H, 2, D], 1 = packed gate [M, H, D], 2 = sliced qg[..., D:2*D]
 };
 
 // Bit-exact match for MLX's `unary_ops.h::Sigmoid` on `bfloat16_t`
@@ -52,9 +52,13 @@ inline ulong paged_qsa_gate_index(
     uint d,
     uint D,
     constant PagedQsaParams& params) {
-  if (params._pad1 != 0u) {
+  if (params._pad1 == 1u) {
     const uint stride = (params._pad0 != 0u) ? params._pad0 : (params.num_q_heads * D);
     return ulong(row) * ulong(stride) + ulong(q_head) * ulong(D) + ulong(d);
+  }
+  if (params._pad1 == 2u) {
+    const uint stride = (params._pad0 != 0u) ? params._pad0 : (params.num_q_heads * 2u * D);
+    return ulong(row) * ulong(stride) + ulong(q_head) * ulong(2u * D) + ulong(d);
   }
   const uint stride = (params._pad0 != 0u) ? params._pad0 : (params.num_q_heads * 2u * D);
   return ulong(row) * ulong(stride) + ulong(q_head) * ulong(2u * D) + ulong(D) + ulong(d);

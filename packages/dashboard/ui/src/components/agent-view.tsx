@@ -1,6 +1,6 @@
 import { ArrowUpRight, ChevronLeft, X } from 'lucide-react';
 import { motion } from 'motion/react';
-import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactElement } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactElement } from 'react';
 import { Link } from 'react-router-dom';
 
 import { progressOf, transcriptPath } from '../lib/activity';
@@ -312,6 +312,8 @@ export interface AgentViewProps {
   place: AgentViewPlace;
   /** The name of its run; null for a Task subagent. */
   runName: string | null;
+  /** Work: the conversation's folder; paths inside it read relative. */
+  folder?: string | null;
   /** The conversation is loaded in a running agent process. */
   agentLive: boolean;
   live: LiveActivity | undefined;
@@ -363,6 +365,13 @@ export function AgentView(props: AgentViewProps): ReactElement {
   const promptAt = own.findIndex((entry) => entry.kind === 'user');
   const prompt = promptAt === -1 ? null : (own[promptAt] as Extract<TranscriptEntry, { kind: 'user' }>);
   const rest = promptAt === -1 ? own : own.filter((_entry, n) => n !== promptAt);
+  const askingCalls = useMemo(() => {
+    const ids = new Set<string>();
+    for (const ask of props.asks) {
+      if (ask.child === props.attempt && ask.toolCallId !== undefined) ids.add(ask.toolCallId);
+    }
+    return ids.size > 0 ? ids : undefined;
+  }, [props.asks, props.attempt]);
   const attemptAt = row.attempts.indexOf(props.attempt);
   const model = row.entry?.model ?? null;
   const line3 = [
@@ -480,12 +489,25 @@ export function AgentView(props: AgentViewProps): ReactElement {
           <div ref={stick.contentRef} className={styles.stream} data-agent-stream="">
             {copied.length > 0 ? (
               <Disclosure title={fill(v.copied, { n: Math.max(1, attemptAt) })} className={styles.copied}>
-                <TranscriptStream sessionId={props.attempt} entries={copied} live={false} model={model} />
+                <TranscriptStream
+                  sessionId={props.attempt}
+                  entries={copied}
+                  live={false}
+                  model={model}
+                  folder={props.folder}
+                />
               </Disclosure>
             ) : null}
             {prompt !== null ? <PromptRow entry={prompt} /> : null}
             {rest.length > 0 ? (
-              <TranscriptStream sessionId={props.attempt} entries={rest} live={feed?.live === true} model={model} />
+              <TranscriptStream
+                sessionId={props.attempt}
+                entries={rest}
+                live={feed?.live === true}
+                model={model}
+                folder={props.folder}
+                askingCalls={askingCalls}
+              />
             ) : null}
             {feed?.status === 'ready' && entries.length === 0 ? <p className={styles.empty}>{v.empty}</p> : null}
             {feed?.status === 'failed' ? (

@@ -1141,7 +1141,6 @@ impl Decoder {
             next_normed = carried_normed;
         }
 
-        super::super::super::memory::maintain_freelist(self.weights.plan.physical_bytes);
         let (mixed, _) = self.hyper_rows(
             &x,
             "hyper_connection_mixer",
