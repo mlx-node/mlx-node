@@ -2039,7 +2039,7 @@ describe('H-1: agent-bar Stop and the tab close with a browser card open', () =>
         await drove(service, fake, log.issued[0]!, sessionId, turnId);
         vi.advanceTimersByTime(CAP * 5);
         expect(fake.host.turnState(sessionId)?.phase).toBe('running');
-        main.emit(kind === 'stop' ? { conv: sessionId, kind, gen: 1, owners: [] } : { conv: sessionId, kind, gen: 1 });
+        main.emit({ conv: sessionId, kind, gen: 1, owners: [] });
         expect(fake.closed).toEqual([{ sessionId, id: browserCard(fake, 0).id, reason: 'cancelled' }]);
         await until(() => answers(fake).length === 1);
         expect(answers(fake)).toEqual([denied(BROWSER_STOPPED_NOTE)]);
@@ -2813,7 +2813,7 @@ describe('R9 C-1: a click or type card is good only on the agent tab its ref cam
         const card = browserCard(fake, 0);
         expect(card).toMatchObject({ ask: 'act', action: 'Click "Buy now"' });
         main.state.live = 2;
-        main.emit({ conv: sessionId, kind: 'closed', gen: 1 });
+        main.emit({ conv: sessionId, kind: 'closed', gen: 1, owners: [] });
         service.ownerEnded(key, 'run:r1');
         expect(await ran('run:r2', 1, { tool: 'browser_open', url: `${SITE}/` })).toBe('page');
         try {

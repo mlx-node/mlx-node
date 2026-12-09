@@ -409,8 +409,10 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     sendState(tab);
   }
 
+  /** A record that holds a stop stays until that owner or its key ends. */
   function forgetIfEmpty(tab: Tab): void {
-    if (tab.ticket === null && tab.owners.owners.size === 0 && !tab.busy && tab.waiting.length === 0) {
+    const { owners, stopped } = tab.owners;
+    if (tab.ticket === null && owners.size === 0 && stopped.size === 0 && !tab.busy && tab.waiting.length === 0) {
       tabs.delete(tab.conv);
     }
   }
@@ -449,7 +451,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
 
   /** Stop, drop the binding and the session's data. The record and its stopped owners stay unless `forget`. */
   function closeTab(tab: Tab, tellSpa: boolean, forget: boolean): void {
-    stopTab(tab, TAB_CLOSED);
+    const owners = stopTab(tab, TAB_CLOSED);
     const ticket = tab.ticket;
     if (ticket !== null) attachQueue.cancel(ticket);
     tab.attached?.(false);
@@ -463,7 +465,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     tab.guestGone = null;
     if (ticket !== null) {
       if (tellSpa) host.send({ type: 'close', ticket });
-      host.emit({ conv: tab.conv, kind: 'closed', gen: genOf(tab.conv) });
+      host.emit({ conv: tab.conv, kind: 'closed', gen: genOf(tab.conv), owners });
     }
     if (forget) {
       setState(tab, (s) => {

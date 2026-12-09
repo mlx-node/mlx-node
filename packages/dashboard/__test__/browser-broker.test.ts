@@ -542,6 +542,20 @@ describe('browser broker: keys and grants', () => {
     expect(code(await s.ask(SNAP))).toBe('page');
   });
 
+  it('R12 C-1 sweep: a run whose pause the host heard before the close event that names it stays stopped, saying the tab was closed', async () => {
+    const s = await setup('work');
+    s.allow(SNAP, 'run:r1');
+    expect(code(await s.ask(SNAP))).toBe('page');
+    s.service.ownerWaits(s.key, 'run:r1');
+    s.control.emit({ conv: 'c1', kind: 'closed', gen: 1, owners: ['run:r1'] });
+    expect(s.told).toEqual([{ key: s.key, owner: 'run:r1' }]);
+    const ran = s.control.ops().length;
+    s.allow(SNAP, 'run:r1');
+    const reply = await s.ask(SNAP);
+    expect(reply.text).toBe(formatErrorText('stopped', 'the tab was closed'));
+    expect(s.control.ops()).toHaveLength(ran);
+  });
+
   it("R12 C-1: the key's end ends at MAIN each owner of the key, one that waits included, so MAIN drops their stops", async () => {
     const s = await setup('work');
     s.allow(SNAP, 'run:r1');
@@ -573,7 +587,7 @@ describe('browser broker: keys and grants', () => {
       { key: s.key, owner: 't2' },
     ]);
     s.told.length = 0;
-    s.control.emit({ conv: 'c2', kind: 'closed', gen: 1 });
+    s.control.emit({ conv: 'c2', kind: 'closed', gen: 1, owners: [] });
     expect(s.told).toEqual([{ key: other, owner: 't9' }]);
     s.told.length = 0;
     s.service.closeTab('c1');
@@ -996,7 +1010,7 @@ describe('browser broker: queue and take over', () => {
     // A stopped owner stays stopped until it ends, so each end gets an owner of its own.
     const ends: Array<[string, (s: Setup) => void]> = [
       ['t1', (x) => x.control.emit({ conv: 'c1', kind: 'stop', gen: 1, owners: [] })],
-      ['t2', (x) => x.control.emit({ conv: 'c1', kind: 'closed', gen: 2 })],
+      ['t2', (x) => x.control.emit({ conv: 'c1', kind: 'closed', gen: 2, owners: [] })],
       ['t3', (x) => x.service.ownerEnded(x.key, 't3')],
       ['t4', (x) => x.service.closeTab('c1')],
     ];
@@ -1024,7 +1038,7 @@ describe('browser broker: queue and take over', () => {
     };
     const ends: Array<[string, (x: Setup) => void, string | null]> = [
       ['t1', (x) => x.control.emit({ conv: 'c1', kind: 'stop', gen: 1, owners: [] }), null],
-      ['t2', (x) => x.control.emit({ conv: 'c1', kind: 'closed', gen: 2 }), 'the tab was closed'],
+      ['t2', (x) => x.control.emit({ conv: 'c1', kind: 'closed', gen: 2, owners: [] }), 'the tab was closed'],
       ['t3', (x) => x.service.closeTab('c1'), 'the tab was closed'],
     ];
     for (const [owner, end, reason] of ends) {
@@ -1047,7 +1061,7 @@ describe('browser broker: queue and take over', () => {
     const events: Array<[string, AgentTabEvent]> = [
       ['t1', { conv: 'c1', kind: 'state', state: 'driving', gen: 0 }],
       ['t2', { conv: 'c1', kind: 'stop', gen: 1, owners: [] }],
-      ['t3', { conv: 'c1', kind: 'closed', gen: 2 }],
+      ['t3', { conv: 'c1', kind: 'closed', gen: 2, owners: [] }],
       ['t4', { conv: 'c1', kind: 'state', state: 'idle', gen: 5 }],
     ];
     for (const [owner, event] of events) {
@@ -1236,7 +1250,7 @@ describe('R9 C-1: a ref is good only on the agent tab its list came from', () =>
     const read: BrowserCall = { tool: 'browser_read', offset: 0, find: null };
     expect(code(await s.ask(read, s.key, s.allow(read)))).toBe('text');
     expect(s.service.refTab('c1')).toBe(2);
-    s.control.emit({ conv: 'c1', kind: 'closed', gen: 1 });
+    s.control.emit({ conv: 'c1', kind: 'closed', gen: 1, owners: [] });
     expect(s.service.refTab('c1')).toBeNull();
     expect(s.service.describeRef('c1', 'e2')).toBeNull();
     expect(s.closedTabs).toEqual(['c1']);

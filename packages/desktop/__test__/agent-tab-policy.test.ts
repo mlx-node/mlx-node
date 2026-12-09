@@ -3046,7 +3046,7 @@ describe('agent tabs', () => {
     h.tabs.userAction(ticket, 'close');
     h.bound.at(-1)!.gone();
     await vi.waitFor(() => expect(h.cleared).toEqual([agentPartition('c1')]));
-    expect(h.events.at(-1)).toEqual({ conv: 'c1', kind: 'closed', gen: 1 });
+    expect(h.events.at(-1)).toEqual({ conv: 'c1', kind: 'closed', gen: 1, owners: ['t1'] });
     expect(await h.call('t1', open)).toMatchObject({ ok: false, code: 'stopped' });
     expect(await h.call('t2', snapshot)).toMatchObject({ ok: false, code: 'no-tab' });
     expect(await h.call('t2', open)).toMatchObject({ ok: true });
@@ -3388,7 +3388,7 @@ describe('agent tabs', () => {
     expect(seen).toEqual(['http://10.0.0.1/']);
     expect(h.sent.at(-1)).toEqual({ type: 'notice', ticket: bound.ticket, notice: 'blocked', url: 'http://10.0.0.1/' });
     bound.gone();
-    expect(h.events.at(-1)).toEqual({ conv: 'c1', kind: 'closed', gen: 1 });
+    expect(h.events.at(-1)).toEqual({ conv: 'c1', kind: 'closed', gen: 1, owners: ['t1'] });
     await vi.waitFor(() => expect(h.cleared).toEqual([agentPartition('c1')]));
     bound.blocked('http://10.0.0.2/', 'not-https');
     expect(seen).toHaveLength(1);
@@ -4715,7 +4715,7 @@ describe('R9 C-1: a ref is good only on the tab whose list it came from', () => 
     h.tabs.userAction(h.ticketOf()!, 'close');
     h.bound.at(-1)!.gone();
     // The last owner ends: MAIN forgets the closed tab's record, so the next tab is a new record.
-    expect(await h.call('run:r1', { kind: 'release' })).toMatchObject({ ok: true });
+    expect(await h.call('run:r1', { kind: 'end' })).toMatchObject({ ok: true });
     expect(await h.call('run:r2', open)).toMatchObject({ ok: true });
     expect(await h.call('run:r2', snapshot)).toMatchObject({ ok: true });
     ops.length = 0;
@@ -4773,7 +4773,7 @@ describe('R9 C-1: a ref is good only on the tab whose list it came from', () => 
     expect(await h.call('run:r1', snapshot)).toMatchObject({ ok: true });
     h.tabs.userAction(h.ticketOf()!, 'close');
     h.bound.at(-1)!.gone();
-    expect(await h.call('run:r1', { kind: 'release' })).toMatchObject({ ok: true });
+    expect(await h.call('run:r1', { kind: 'end' })).toMatchObject({ ok: true });
     const reopened = await h.answer('run:r2', open);
     // A Bypass grant names the tab the host knows now: the new one.
     const act = await h.answer('run:r2', { kind: 'click', ref: 1, origin: at, tab: reopened.tab! });
@@ -4805,5 +4805,29 @@ describe("R12 C-1: a pause's release never erases a browser-bar Stop", () => {
     });
     expect(await h.call('run:r1', { kind: 'end' })).toMatchObject({ ok: true });
     expect(await h.answer('run:r1', snapshot)).toMatchObject({ reply: { ok: true }, admitted: true });
+  });
+
+  it("R12 C-1 sweep: a closed tab's record keeps the stop of an owner that waits, so its resumed open opens no tab until its end", async () => {
+    for (const barStop of [true, false]) {
+      const h = harness();
+      await h.call('run:r1', open);
+      if (barStop) h.tabs.userAction(h.ticketOf()!, 'stop');
+      h.tabs.userAction(h.ticketOf()!, 'close');
+      h.bound.at(-1)!.gone();
+      expect(await h.call('run:r1', { kind: 'release' })).toMatchObject({ ok: true });
+      const opens = h.sent.filter((m) => m.type === 'open').length;
+      expect(await h.call('run:r1', open), String(barStop)).toMatchObject({ ok: false, code: 'stopped' });
+      expect(h.sent.filter((m) => m.type === 'open')).toHaveLength(opens);
+      expect(await h.call('run:r1', { kind: 'end' })).toMatchObject({ ok: true });
+      expect(await h.call('run:r1', open)).toMatchObject({ ok: true });
+    }
+  });
+
+  it('R12 C-1 sweep: the close names the owners it stopped, as a Stop does', async () => {
+    const h = harness();
+    await h.call('run:r1', open);
+    await h.call('t1', snapshot);
+    h.tabs.userAction(h.ticketOf()!, 'close');
+    expect(h.events.at(-1)).toEqual({ conv: 'c1', kind: 'closed', gen: 1, owners: ['run:r1', 't1'] });
   });
 });

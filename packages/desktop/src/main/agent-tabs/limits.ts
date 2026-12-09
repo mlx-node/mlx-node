@@ -15,7 +15,7 @@ export const READ_TEXT_MAX_CHARS = 500_000;
 export const SHOT_MAX_BYTES = 1024 * 1024;
 /** All strings of one reply together. */
 export const REPLY_MAX_CHARS = 4_000_000;
-/** Owners one Stop event names. */
+/** Owners one Stop or close event names. */
 export const EVENT_OWNERS_MAX = 256;
 export const BROWSER_KEYS = [
   'Enter',

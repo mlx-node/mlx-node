@@ -24,7 +24,11 @@ import type {
   AgentTabReply,
   AgentTabRequest,
 } from '../../dashboard/src/chat/browser/main-wire.js';
-import { BROWSER_ERROR_SENTENCES, parseBrowserResultText } from '../../dashboard/src/chat/browser/result-text.js';
+import {
+  BROWSER_ERROR_SENTENCES,
+  formatErrorText,
+  parseBrowserResultText,
+} from '../../dashboard/src/chat/browser/result-text.js';
 import {
   BROWSER_ABORT_MESSAGE,
   BROWSER_CALL_MESSAGE,
@@ -280,8 +284,8 @@ describe('agent tab calls through the broker', () => {
     const idle: AgentTabEvent = { conv: 'c1', kind: 'state', state: 'idle', gen: 0 };
     broker.sendBrowserEvent(idle);
     broker.attach('win');
-    broker.sendBrowserEvent({ conv: 'c1', kind: 'closed', gen: 1 });
-    expect(h.spawns[0]!.events).toEqual([{ conv: 'c1', kind: 'closed', gen: 1 }]);
+    broker.sendBrowserEvent({ conv: 'c1', kind: 'closed', gen: 1, owners: [] });
+    expect(h.spawns[0]!.events).toEqual([{ conv: 'c1', kind: 'closed', gen: 1, owners: [] }]);
     h.spawns[0]!.refuseEvents = true;
     expect(() => broker.sendBrowserEvent(idle)).not.toThrow();
     h.spawns[0]!.exit(1);
@@ -596,6 +600,32 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
       service.ownerEnded(key, 'run:r1');
       await vi.waitFor(() => expect(w.reached.some((r) => r.op.kind === 'end')).toBe(true));
       expect(await ask('run:r1', snap)).toBe('page');
+    } finally {
+      p.stop();
+      await service.close();
+    }
+  });
+
+  it("R12 C-1 sweep: a run's pause the host handles before MAIN's close event keeps the run stopped at the host, saying the tab was closed", async () => {
+    const w = world(async (_op, control) => (control.gate() === null ? ok() : fail('stopped')));
+    const p = w.panel();
+    const { service, key, say, told } = await hostOver(p.browser.control);
+    try {
+      const acts = (): number =>
+        w.reached.filter((r) => r.owner === 'run:r1' && r.op.kind !== 'release' && r.op.kind !== 'end').length;
+      const opening: BrowserCall = { tool: 'browser_open', url: 'https://example.com/' };
+      expect(parseBrowserResultText(await say('run:r1', opening))?.kind).toBe('page');
+      const ticket = w.sent.find((m) => m.type === 'open')!.ticket;
+      w.tabs.userAction(ticket, 'close');
+      w.bound.at(-1)!.gone();
+      service.ownerWaits(key, 'run:r1');
+      await vi.waitFor(() => expect(p.heard.some((e) => e.kind === 'closed')).toBe(true));
+      await vi.waitFor(() => expect(w.reached.some((r) => r.op.kind === 'release')).toBe(true));
+      expect(told).toEqual(['run:r1']);
+      const before = acts();
+      expect(await say('run:r1', opening)).toBe(formatErrorText('stopped', 'the tab was closed'));
+      expect(acts()).toBe(before);
+      expect(w.sent.filter((m) => m.type === 'open')).toHaveLength(1);
     } finally {
       p.stop();
       await service.close();

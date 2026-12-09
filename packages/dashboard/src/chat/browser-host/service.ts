@@ -556,7 +556,7 @@ export class BrowserService implements BrowserSource {
     const tab = this.tabs.get(event.conv);
     if (event.kind === 'closed') {
       this.endHolds(event.conv, 'closed');
-      this.stopOwnersOf(event.conv, TAB_CLOSED_REASON);
+      this.stopOwnersOf(event.conv, TAB_CLOSED_REASON, event.owners);
       this.tabs.delete(event.conv);
       this.tell(() => this.hooks.tabClosed?.(event.conv));
       return;

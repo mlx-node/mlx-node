@@ -23,7 +23,7 @@ export const READ_TEXT_MAX_CHARS = 500_000;
 export const SHOT_MAX_BYTES = 1024 * 1024;
 /** All strings of one reply together. */
 export const REPLY_MAX_CHARS = 4_000_000;
-/** Owners one Stop event names; MAIN names no more. */
+/** Owners one Stop or close event names; MAIN names no more. */
 export const EVENT_OWNERS_MAX = 256;
 
 /** The keys an agent tab presses, as `browser_press` names them. */
@@ -207,15 +207,15 @@ export interface AgentTabAnswer {
 export type AgentTabState = 'driving' | 'user' | 'stopped' | 'idle';
 
 /**
- * `stop`: the user pressed Stop in the agent bar; a `stopped` state alone can also come from an owner's end. `owners`:
- * those the Stop stopped, each an owner of the tab at that moment; the Control Panel stops each until it ends, though it
- * may have let it go meanwhile. Each event carries the conversation's stop generation at MAIN; a new Control Panel gets
- * a `state` event for each conversation MAIN raised it for.
+ * `stop`: the user pressed Stop in the agent bar; a `stopped` state alone can also come from an owner's end. `owners`
+ * of a `stop` or `closed`: those it stopped, each an owner of the tab at that moment; the Control Panel stops each until
+ * it ends, though it may have let it go meanwhile. Each event carries the conversation's stop generation at MAIN; a new
+ * Control Panel gets a `state` event for each conversation MAIN raised it for.
  */
 export type AgentTabEvent =
   | { conv: string; kind: 'state'; state: AgentTabState; gen: number }
   | { conv: string; kind: 'stop'; gen: number; owners: string[] }
-  | { conv: string; kind: 'closed'; gen: number };
+  | { conv: string; kind: 'closed'; gen: number; owners: string[] };
 
 /** MAIN's agent tabs as the dashboard runtime sees them; only the desktop app has them. */
 export type BrowserControl = {

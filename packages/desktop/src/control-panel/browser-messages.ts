@@ -178,7 +178,7 @@ export function readBrowserReplyMessage(
   return { id: m.id, reply: m.reply, admitted: m.admitted, tab: m.tab };
 }
 
-/** The owners a Stop names: at most {@link EVENT_OWNERS_MAX} owner ids. */
+/** The owners a Stop or close names: at most {@link EVENT_OWNERS_MAX} owner ids. */
 function readOwners(value: unknown): string[] | null {
   if (!Array.isArray(value) || value.length > EVENT_OWNERS_MAX) return null;
   const owners: string[] = [];
@@ -191,11 +191,7 @@ function readOwners(value: unknown): string[] | null {
 
 function readEvent(value: unknown): AgentTabEvent | null {
   const kind = fieldOf(value, 'kind');
-  if (kind === 'closed') {
-    const e = exact(value, ['conv', 'kind', 'gen']);
-    return e !== null && isText(e.conv, 1, NAME_MAX_CHARS) && isGen(e.gen) ? { conv: e.conv, kind, gen: e.gen } : null;
-  }
-  if (kind === 'stop') {
+  if (kind === 'closed' || kind === 'stop') {
     const e = exact(value, ['conv', 'kind', 'gen', 'owners']);
     if (e === null || !isText(e.conv, 1, NAME_MAX_CHARS) || !isGen(e.gen)) return null;
     const owners = readOwners(e.owners);
