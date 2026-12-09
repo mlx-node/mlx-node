@@ -3369,6 +3369,7 @@ describe("a host's device kind", () => {
       pqVerified: true,
       lastConnectedAt: null,
       addedAt: 1700000000000,
+      tokenLink: null,
     };
     await store.upsertSavedHost(saved, 'device-token');
     expect(await store.setHostDeviceKind(saved.hostId, 'dgx-spark')).toBe(true);

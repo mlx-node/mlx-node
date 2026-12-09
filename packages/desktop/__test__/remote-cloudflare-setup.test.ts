@@ -4436,6 +4436,7 @@ describe('Cloudflare relay in the store and the pairing code', () => {
         pqVerified: true,
         lastConnectedAt: null,
         addedAt: 1,
+        tokenLink: null,
       },
       'device-token',
     );

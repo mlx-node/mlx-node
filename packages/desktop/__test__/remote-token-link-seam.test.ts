@@ -160,6 +160,7 @@ function xorBox(): SecretBox {
   const flip = (bytes: Buffer): Buffer => Buffer.from(bytes.map((byte) => byte ^ 0x5a));
   return {
     isAvailable: () => true,
+    isOsBacked: () => true,
     encrypt: (plaintext) => flip(Buffer.from(plaintext, 'utf8')),
     decrypt: (ciphertext) => flip(ciphertext).toString('utf8'),
   };
