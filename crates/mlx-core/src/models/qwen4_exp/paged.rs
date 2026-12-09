@@ -4042,13 +4042,15 @@ impl Inner {
         self.telemetry.sync(&self.prefix_states);
     }
 
-    /// Mid-decode rolling Design B checkpoint stride: 128 tokens
-    /// (`4 * BLOCK_ROWS`) on live CUDA to cut mid-decode 113.2 MiB state copies
-    /// by 4x, while tests and turn-close exact captures keep `BLOCK_ROWS = 32`.
+    /// Mid-decode rolling Design B checkpoint stride: 512 tokens
+    /// (`16 * BLOCK_ROWS`, matching one prefill slice) on live CUDA to cut
+    /// mid-decode blocking state-copy syncs by 16x vs `BLOCK_ROWS = 32`
+    /// (4x vs 128) while bounding cold post-eviction tail replay to <512
+    /// tokens. Tests and turn-close exact captures keep `BLOCK_ROWS = 32`.
     #[inline]
     pub(super) fn bf16_decode_checkpoint_stride() -> usize {
         if !cfg!(any(test, feature = "test-hooks")) && !crate::accelerator::host_has_metal() {
-            4 * prefix_state::BLOCK_ROWS
+            16 * prefix_state::BLOCK_ROWS
         } else {
             prefix_state::BLOCK_ROWS
         }

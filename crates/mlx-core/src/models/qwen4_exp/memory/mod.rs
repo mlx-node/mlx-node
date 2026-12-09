@@ -809,8 +809,24 @@ pub fn prefill_scratch_with_tiled(
         (per_tok, win)
     };
     let qsa = if tiled_cuda_qsa {
+        // Mirror `qsa_paged.cpp` (`kTargetScratchFloats = 32M`, `q_chunk` in `64..=t`,
+        // `bucket_elems(need_scores_pre, 2M, 1M)`).
+        const TARGET_SCRATCH_FLOATS: u64 = 32 * 1024 * 1024;
+        const BUCKET_MIN_FLOATS: u64 = 2 * 1024 * 1024;
+        const BUCKET_STEP_FLOATS: u64 = 1024 * 1024;
+        let full_stride = blocks.max(1).next_multiple_of(8);
+        let q_chunk = ((TARGET_SCRATCH_FLOATS / full_stride) & !63u64)
+            .max(64)
+            .min(t.max(1));
+        let need_scores = q_chunk.saturating_mul(full_stride);
+        let cap_scores = if need_scores <= BUCKET_MIN_FLOATS {
+            BUCKET_MIN_FLOATS
+        } else {
+            need_scores.next_multiple_of(BUCKET_STEP_FLOATS)
+        };
         let topk = (c.indexer_budget / c.indexer_compress_ratio.max(1)).clamp(1, 512) as u64;
-        (128u64.saturating_mul(blocks).saturating_mul(4))
+        cap_scores
+            .saturating_mul(4)
             .saturating_add(t.saturating_mul(topk).saturating_mul(4))
             .saturating_add(t.saturating_mul(4096))
     } else if tiled_metal_qsa {

@@ -7338,6 +7338,25 @@ unsafe extern "C-unwind" {
         ndim: usize,
         dtype_code: i32,
     ) -> *mut mlx_array;
+    /// Like [`mlx_array_alloc_cuda_kv_plane`], zero-initializing only the
+    /// suffix `[zero_offset_bytes .. total_bytes)` (caller overwrites
+    /// `[0 .. zero_offset_bytes)` via D2D copy before exposing the plane).
+    pub fn mlx_array_alloc_cuda_kv_plane_zero_from(
+        shape: *const i64,
+        ndim: usize,
+        dtype_code: i32,
+        zero_offset_bytes: usize,
+    ) -> *mut mlx_array;
+    /// Temporarily raise the default CUDA mempool's `ReleaseThreshold` while a
+    /// batched KV resize is in flight so freed old planes stay warm for
+    /// subsequent batches to reuse without OS/WDDM unmap/remap stalls.
+    pub fn mlx_cuda_kv_mempool_begin_resize() -> bool;
+    /// Restore the default CUDA mempool's `ReleaseThreshold` saved by
+    /// [`mlx_cuda_kv_mempool_begin_resize`].
+    pub fn mlx_cuda_kv_mempool_end_resize();
+    /// Monotonic count of `cudaErrorMemoryAllocation` retries inside
+    /// `mlx_array_alloc_cuda_kv_plane_zero_from`.
+    pub fn mlx_cuda_kv_oom_retry_count() -> u64;
     /// Synchronized device-to-device byte copy between CUDA KV plane arrays.
     pub fn mlx_cuda_kv_copy_d2d(
         dst: *mut mlx_array,

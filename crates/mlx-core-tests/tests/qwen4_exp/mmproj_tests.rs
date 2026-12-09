@@ -6544,11 +6544,15 @@ fn cold_image_at_full_lanes_reports_exclusive_while_matching_warm_image_reports_
         warm_blue_msgs.push(text_message("assistant", blue_seed.text));
         warm_blue_msgs.push(text_message("user", "followup t24 t25".into()));
         let mut warm_blue = driver.enqueue_stream_start("warm-blue", warm_blue_msgs, cfg);
+        // (c) Matching warm cached image (`blue_png`) behind 4/4 full text lanes ->
+        //     IMMEDIATELY reports `phase == "slot"` and `slot_reason == Some("lane")`
+        //     (never `"exclusive"`), and admits concurrently as soon as 1 of the 4
+        //     text lanes finishes!
         driver.assert_waits(
             &warm_blue,
-            None,
+            Some("lane"),
             true,
-            "warm matching cached image at 4/4 full lanes (plain slot wait)",
+            "warm matching cached image at 4/4 full lanes (lane slot wait)",
         );
 
         let mut all: Vec<&mut StreamCapture> = lanes.iter_mut().collect();

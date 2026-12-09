@@ -500,7 +500,7 @@ impl Weight {
             // `output.weight` and ~5.5% sidecar DRAM across all 48 layers)
             // while keeping `self.biases` intact for Metal/CPU/dequant paths.
             if self.q8_symmetric_128
-                && (1..=16).contains(&rows)
+                && (1..=32).contains(&rows)
                 && k >= 32
                 && k % 32 == 0
                 && let Some(out) = crate::kernels::linear::affine_bf16_matmul_few(
@@ -912,10 +912,10 @@ impl Store {
                     && width % 32 == 0)
                     || w.cuda_bf16_few_eligible(x.dtype()?, width)?)
             {
-                // Chunk in steps of 16 rows so CUDA stays on `mlx_affine_q8_few_cuda` /
-                // `mlx_bf16_gemm_few_cuda` (16x fewer weight reads than M=1 while
+                // Chunk in steps of 32 rows so CUDA stays on `mlx_affine_q8_few_cuda` /
+                // `mlx_bf16_gemm_few_cuda` (32x fewer weight reads than M=1 while
                 // matching singleton row rounding bit-for-bit).
-                const CUDA_FEW_STEP: i64 = 16;
+                const CUDA_FEW_STEP: i64 = 32;
                 let mut cuda_parts =
                     Vec::with_capacity(((count + CUDA_FEW_STEP - 1) / CUDA_FEW_STEP) as usize);
                 for start in (0..count).step_by(CUDA_FEW_STEP as usize) {
@@ -1057,7 +1057,7 @@ impl Store {
                 return w.linear(x);
             }
             if crate::accelerator::cuda_ops_available()
-                && (2..=16).contains(&count)
+                && (2..=32).contains(&count)
                 && (w.scales.is_some() || w.cuda_bf16_few_eligible(x.dtype()?, width as i64)?)
             {
                 return w.linear(x);
@@ -1143,7 +1143,12 @@ impl Store {
             } else if (bank.scales.is_none()
                 && (!(first.ends_with(".indexer.q_proj.weight")
                     && second.ends_with(".indexer.k_proj.weight"))
-                    || count <= 16)
+                    || count
+                        <= if crate::accelerator::cuda_ops_available() {
+                            32
+                        } else {
+                            16
+                        })
                 && (count >= 5
                     || (!crate::accelerator::cuda_ops_available()
                         && crate::engine::persistence::compiled_forward_backend_available()
@@ -1155,7 +1160,7 @@ impl Store {
                         && x.dtype()? == DType::BFloat16
                         && bank.bf16_matrix()?.is_some())))
                 || (crate::accelerator::cuda_ops_available()
-                    && (2..=16).contains(&count)
+                    && (2..=32).contains(&count)
                     && (bank.scales.is_some()
                         || bank.cuda_bf16_few_eligible(
                             x.dtype()?,
@@ -1174,7 +1179,7 @@ impl Store {
                     output.slice_axis(axis, n, output.shape()?[axis])?,
                 ));
             }
-        } else if (crate::accelerator::cuda_ops_available() && (2..=16).contains(&count) && {
+        } else if (crate::accelerator::cuda_ops_available() && (2..=32).contains(&count) && {
             let x_dtype = x.dtype()?;
             let width = x.shape_at(x.ndim()?.saturating_sub(1))?;
             let eligible = |w: &Weight| -> Result<bool> {

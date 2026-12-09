@@ -12,8 +12,31 @@ use crate::transformer::paged_kv_cache_adapter::SeqId;
 /// The most sequences one lane step takes.
 pub const LANE_ROWS: usize = 4;
 
-/// Maximum total rows stacked into one multi-lane `verify_lanes` pass.
-pub const VERIFY_LANE_MAX_TOTAL_ROWS: usize = 16;
+/// Maximum total rows stacked into one multi-lane `verify_lanes` pass on CUDA
+/// (also the compile-time array capacity bound for `WaveCostModel`).
+pub const VERIFY_LANE_MAX_TOTAL_ROWS: usize = 32;
+
+/// Maximum total rows stacked into one multi-lane `verify_lanes` pass on Metal,
+/// matching Metal `dense_nax` / `hc_down_act` / `lm_head_*_argmax` (`M <= 16`) caps.
+pub const VERIFY_LANE_MAX_TOTAL_ROWS_METAL: usize = 16;
+
+/// Runtime maximum total rows for `verify_lanes`: `32` on CUDA fast mode
+/// (`4` lanes × up to `8` rows/lane), `16` on Metal/CPU.
+#[inline]
+pub fn verify_lane_max_total_rows() -> usize {
+    verify_lane_max_total_rows_for(super::super::cuda_qwen4_fast_enabled())
+}
+
+/// Pure helper backing [`verify_lane_max_total_rows`] for deterministic tests
+/// and backend-specific `WaveCostModel` instances.
+#[inline]
+pub const fn verify_lane_max_total_rows_for(cuda_fast: bool) -> usize {
+    if cuda_fast {
+        VERIFY_LANE_MAX_TOTAL_ROWS
+    } else {
+        VERIFY_LANE_MAX_TOTAL_ROWS_METAL
+    }
+}
 
 #[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
@@ -323,10 +346,8 @@ impl Decoder {
                 }
             }
             let mid_layer = if layers >= 8 { layers / 2 } else { 24 };
-            let should_submit = if direct_metal {
+            let should_submit = if direct_metal || direct_cuda {
                 i == 0 || i + 1 == mid_layer
-            } else if direct_cuda {
-                i == 0 || i == 3 || ((i + 1).is_multiple_of(12) && i + 1 < layers)
             } else {
                 true
             };
@@ -513,15 +534,16 @@ impl Decoder {
         greedy_argmax: bool,
     ) -> Result<MxArray> {
         let total_rows: usize = lanes.iter().map(|l| l.tokens.len()).sum();
+        let max_total_rows = verify_lane_max_total_rows();
         if lanes.is_empty()
             || lanes.len() > LANE_ROWS
-            || !(1..=VERIFY_LANE_MAX_TOTAL_ROWS).contains(&total_rows)
+            || !(1..=max_total_rows).contains(&total_rows)
             || lanes
                 .iter()
                 .any(|l| l.tokens.is_empty() || l.tokens.len() > 8)
         {
             return Err(Error::from_reason(format!(
-                "Qwen4 batched verify requires 1-{LANE_ROWS} lanes and 1-{VERIFY_LANE_MAX_TOTAL_ROWS} total rows (got {} lanes, {total_rows} rows)",
+                "Qwen4 batched verify requires 1-{LANE_ROWS} lanes and 1-{max_total_rows} total rows (got {} lanes, {total_rows} rows)",
                 lanes.len()
             )));
         }
@@ -755,10 +777,8 @@ impl Decoder {
                 }
             }
             let mid_layer = if layers >= 8 { layers / 2 } else { 24 };
-            let should_submit = if direct_metal {
+            let should_submit = if direct_metal || direct_cuda {
                 i == 0 || i + 1 == mid_layer
-            } else if direct_cuda {
-                i == 0 || i == 3 || ((i + 1).is_multiple_of(12) && i + 1 < layers)
             } else {
                 true
             };
@@ -954,7 +974,7 @@ impl Decoder {
         let is_single_lane = lanes.len() == 1;
         let cuda_fused_ple = allow_fused
             && super::super::cuda_qwen4_fast_enabled()
-            && self.config.hidden_size == 2560
+            && matches!(self.config.hidden_size, 2048 | 2560)
             && self.config.hc_count == 4
             && self.config.ple_conv_kernel_size == 4
             && self.config.ngram_size == 3

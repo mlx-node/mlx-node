@@ -730,6 +730,7 @@ impl Store {
             admit(banks)?;
         }
         if self.prepare_banks(names, admit)? && admit(super::super::memory::WORKING_BYTES).is_ok() {
+            self.try_pin_safe_embed_tokens(admit)?;
             return Ok(());
         }
         // No decoder output can hold these banks during bootstrap. Release the
@@ -764,6 +765,110 @@ impl Store {
             ));
         }
         admit(super::super::memory::WORKING_BYTES)
+    }
+
+    /// Best-effort GPU/unified-RAM residency for SafeTensors
+    /// `embed_tokens.weight` (<= 1 GiB) on direct loads (e.g. NVFP4): keeps
+    /// `is_hot("embed_tokens.weight") == false` while eliminating thousands of
+    /// per-wave file reads during prefill/draft/verify whenever live headroom
+    /// comfortably holds both the unloaded direct experts and the pinned table.
+    fn try_pin_safe_embed_tokens(
+        &mut self,
+        admit: &mut impl FnMut(u64) -> Result<()>,
+    ) -> Result<()> {
+        const EMBED_NAME: &str = "embed_tokens.weight";
+        if self.gguf || !self.plan.direct || self.banks.contains_key(EMBED_NAME) {
+            return Ok(());
+        }
+        let Some(tensor) = self.tensors.get(EMBED_NAME) else {
+            return Ok(());
+        };
+        if tensor.shape.len() != 2 || tensor.is_gguf() {
+            return Ok(());
+        }
+        let size = tensor.bank_bytes(EMBED_NAME)?;
+        if size == 0 || size > (1u64 << 30) {
+            return Ok(());
+        }
+        let staging = self.import_staging_bytes()?;
+        // Ensure `self.read` inside `prepare_banks` has staging headroom so
+        // `evict_to` never trips on a tight fixture `cache_limit`.
+        if self.bank_bytes.saturating_add(staging) > self.cache_limit {
+            return Ok(());
+        }
+        // Direct NVFP4 experts load right after `prepare_hot()` in
+        // `prepare_post_hot_banks()`. Require live headroom for BOTH the
+        // unloaded direct experts AND 2x temporary duplication during
+        // `prepare_banks` plus `WORKING_BYTES`.
+        let unloaded_direct = self.plan.direct_bytes.saturating_sub(self.slot_bytes);
+        let headroom_need = unloaded_direct
+            .saturating_add(size.saturating_mul(2))
+            .saturating_add(super::super::memory::WORKING_BYTES);
+        if admit(headroom_need).is_err() {
+            tracing::debug!(
+                "qwen4 skipping GPU pin of {EMBED_NAME} ({:.1} MiB): insufficient live headroom beside unloaded direct banks",
+                size as f64 / (1024.0 * 1024.0),
+            );
+            return Ok(());
+        }
+        if !self.prepare_banks(vec![EMBED_NAME.to_owned()], admit)? {
+            return Ok(());
+        }
+        // Ensure `cache_limit` covers pinned banks + planned direct banks +
+        // import staging so subsequent cold reads (e.g. lazy vision weights)
+        // never fail `evict_to(cache_limit - import_staging_bytes)`. Because
+        // `embed_tokens.weight` is now resident in GPU RAM, `live.active_bytes`
+        // already reflects it for `plan_engine_with_margin`.
+        let required_limit = self
+            .bank_bytes
+            .saturating_add(self.slot_bytes.max(self.plan.direct_bytes))
+            .saturating_add(staging);
+        if required_limit > self.cache_limit {
+            self.cache_limit = required_limit;
+            self.plan.budget = required_limit;
+        }
+        tracing::info!(
+            "qwen4 pinned SafeTensors {EMBED_NAME} ({:.1} MiB) in resident bank",
+            size as f64 / (1024.0 * 1024.0),
+        );
+        Ok(())
+    }
+
+    /// Release an optional SafeTensors `embed_tokens.weight` bank so a tight
+    /// configured `max_memory_bytes` / `max_context_tokens` budget can replan
+    /// with streamed embeddings instead of failing to load.
+    pub fn unpin_safe_embed_tokens(&mut self) -> bool {
+        const EMBED_NAME: &str = "embed_tokens.weight";
+        if self.gguf {
+            return false;
+        }
+        let Some(removed) = self.banks.remove(EMBED_NAME) else {
+            return false;
+        };
+        let freed = removed.bytes().unwrap_or_else(|_| {
+            self.tensors
+                .get(EMBED_NAME)
+                .and_then(|t| t.bank_bytes(EMBED_NAME).ok())
+                .unwrap_or(0)
+        });
+        drop(removed);
+        self.bank_bytes = self.bank_bytes.saturating_sub(freed);
+        self.cache_bytes = self.cache_bytes.saturating_sub(freed);
+        let floor = self.cache_bytes.max(
+            self.bank_bytes
+                .saturating_add(self.slot_bytes.max(self.plan.direct_bytes)),
+        );
+        self.cache_limit = self.cache_limit.saturating_sub(freed).max(floor);
+        self.plan.budget = self.cache_limit;
+        self.plan
+            .resident_bank_bytes
+            .store(self.bank_bytes, Ordering::Relaxed);
+        crate::array::memory::synchronize_and_clear_cache();
+        tracing::info!(
+            "qwen4 evicted optional SafeTensors {EMBED_NAME} ({:.1} MiB) to fit configured budget/context",
+            freed as f64 / (1024.0 * 1024.0),
+        );
+        true
     }
 
     pub fn projection_bank_names(&self) -> Result<Vec<String>> {

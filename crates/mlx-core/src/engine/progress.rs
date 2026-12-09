@@ -35,6 +35,10 @@ const PHASE_DONE: u8 = 5;
 
 const SLOT_REASON_NONE: u8 = 0;
 const SLOT_REASON_EXCLUSIVE: u8 = 1;
+const SLOT_REASON_COALESCE: u8 = 2;
+const SLOT_REASON_PREFILL_ORDER: u8 = 3;
+const SLOT_REASON_MEMORY: u8 = 4;
+const SLOT_REASON_LANE: u8 = 5;
 
 /// `prefill_total` / `prefill_done` / `cached_tokens` before they are known.
 const UNKNOWN: u32 = u32::MAX;
@@ -48,9 +52,18 @@ mod waiting_vis {
         /// The thread runs other work.
         Queued,
         /// Lanes are full, a start ahead of it is held, or memory refused it.
+        #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
         Slot,
         /// An exclusive barrier turn drains active lanes before running.
         Drain,
+        /// Waiting for a leader turn to publish a shared cold prefix.
+        SlotCoalesce,
+        /// Waiting for prefill admission ordering (`!serves_candidate`).
+        SlotPrefillOrder,
+        /// Waiting for KV pool, recurrent state, governor, or preempted memory.
+        SlotMemory,
+        /// Waiting for a free scheduler lane or non-preemptible lane.
+        SlotLane,
         /// The thread prepares this turn.
         Prepare,
     }
@@ -66,7 +79,12 @@ impl Waiting {
     fn phase(self) -> u8 {
         match self {
             Self::Queued => PHASE_QUEUED,
-            Self::Slot | Self::Drain => PHASE_SLOT,
+            Self::Slot
+            | Self::Drain
+            | Self::SlotCoalesce
+            | Self::SlotPrefillOrder
+            | Self::SlotMemory
+            | Self::SlotLane => PHASE_SLOT,
             Self::Prepare => PHASE_PREPARE,
         }
     }
@@ -74,6 +92,10 @@ impl Waiting {
     fn slot_reason(self) -> u8 {
         match self {
             Self::Drain => SLOT_REASON_EXCLUSIVE,
+            Self::SlotCoalesce => SLOT_REASON_COALESCE,
+            Self::SlotPrefillOrder => SLOT_REASON_PREFILL_ORDER,
+            Self::SlotMemory => SLOT_REASON_MEMORY,
+            Self::SlotLane => SLOT_REASON_LANE,
             Self::Queued | Self::Slot | Self::Prepare => SLOT_REASON_NONE,
         }
     }
@@ -463,9 +485,19 @@ impl TurnProgress {
 
     pub fn snapshot(&self) -> ChatStreamProgress {
         let phase = self.phase.load(Ordering::Acquire);
-        let slot_reason = (phase == PHASE_SLOT
-            && self.slot_reason.load(Ordering::Acquire) == SLOT_REASON_EXCLUSIVE)
-            .then(|| "exclusive".to_owned());
+        let slot_reason = if phase == PHASE_SLOT {
+            match self.slot_reason.load(Ordering::Acquire) {
+                SLOT_REASON_EXCLUSIVE => Some("exclusive"),
+                SLOT_REASON_COALESCE => Some("coalesce"),
+                SLOT_REASON_PREFILL_ORDER => Some("prefill_order"),
+                SLOT_REASON_MEMORY => Some("memory"),
+                SLOT_REASON_LANE => Some("lane"),
+                _ => None,
+            }
+            .map(str::to_owned)
+        } else {
+            None
+        };
         let now_us = self.now_us();
         let known = |v: u32| (v != UNKNOWN).then_some(v);
         // Acquire before the turn start: a set prefill start comes with it.

@@ -1882,7 +1882,8 @@ R"cuda(
 R"cuda(
 // ============================================================================
 // 3D. LM Head BF16 Dense 2-Stage cp.async.cg + Tensor Core MMA (M >= 1)
-//     Grid: dim3(num_ctas, ceil(M / 16), 1), Block: dim3(32, 8, 1)
+//     Supports M_TILES in {1, 2, 3, 4} (up to 32 tokens per CTA, 16 KB SMEM)
+//     Grid: dim3(num_ctas, ceil(M / (M_TILES * 8)), 1), Block: dim3(32, 8, 1)
 // ============================================================================
 template <int M_TILES, int OUT_MODE>
 __global__ __launch_bounds__(256, M_TILES == 1 ? 4 : 2) void hy4_lm_head_bf16_mma(
@@ -1891,14 +1892,17 @@ __global__ __launch_bounds__(256, M_TILES == 1 ? 4 : 2) void hy4_lm_head_bf16_mm
     float* __restrict__ out,
     int* __restrict__ partial_idxs,
     int M, int V, int K) {
+  constexpr int M_BLK = M_TILES * 8;
+  constexpr int REDUCE_M = (M_TILES == 1) ? 8 : 16;
+
   const int lane = static_cast<int>(threadIdx.x);
   const int warp = static_cast<int>(threadIdx.y);
   const int tid = warp * 32 + lane;
   const int g = lane >> 2;
   const int t = lane & 3;
 
-  const int m_base = static_cast<int>(blockIdx.y) * 16;
-  const int m_cnt = min(16, M - m_base);
+  const int m_base = static_cast<int>(blockIdx.y) * M_BLK;
+  const int m_cnt = min(M_BLK, M - m_base);
   if (m_cnt <= 0) {
     return;
   }
@@ -1917,7 +1921,7 @@ __global__ __launch_bounds__(256, M_TILES == 1 ? 4 : 2) void hy4_lm_head_bf16_mm
 
   union SharedBuf {
     alignas(16) uint4 w[2][16][32];
-    float reduce[8][M_TILES * 8][17];
+    float reduce[8][REDUCE_M][17];
   };
   __shared__ SharedBuf sh;
 
@@ -1928,20 +1932,31 @@ __global__ __launch_bounds__(256, M_TILES == 1 ? 4 : 2) void hy4_lm_head_bf16_mm
   const int ld_swz1 = (16 + ld_col) ^ ld_rperm;
 
   const bool valid_m0 = (g < m_cnt);
-  [[maybe_unused]] const bool valid_m1 = (M_TILES == 2) && (g + 8 < m_cnt);
+  [[maybe_unused]] const bool valid_m1 = (M_TILES >= 2) && (g + 8 < m_cnt);
+  [[maybe_unused]] const bool valid_m2 = (M_TILES >= 3) && (g + 16 < m_cnt);
+  [[maybe_unused]] const bool valid_m3 = (M_TILES >= 4) && (g + 24 < m_cnt);
   const int col_u4 = warp * 4 + t;
   const int g_rperm = ((g & 1) << 2) | (g >> 1);
   const int swz_col = col_u4 ^ g_rperm;
 
-  const uint4* x0_row_u4 = reinterpret_cast<const uint4*>(x) +
+  const uint4* x_u4 = reinterpret_cast<const uint4*>(x);
+  const uint4* x0_row_u4 = x_u4 +
       static_cast<size_t>(m_base + (valid_m0 ? g : 0)) * w_stride_u4 + col_u4;
-  [[maybe_unused]] const uint4* x1_row_u4 = reinterpret_cast<const uint4*>(x) +
+  [[maybe_unused]] const uint4* x1_row_u4 = x_u4 +
       static_cast<size_t>(m_base + (valid_m1 ? (g + 8) : 0)) * w_stride_u4 + col_u4;
+  [[maybe_unused]] const uint4* x2_row_u4 = x_u4 +
+      static_cast<size_t>(m_base + (valid_m2 ? (g + 16) : 0)) * w_stride_u4 + col_u4;
+  [[maybe_unused]] const uint4* x3_row_u4 = x_u4 +
+      static_cast<size_t>(m_base + (valid_m3 ? (g + 24) : 0)) * w_stride_u4 + col_u4;
 
   [[maybe_unused]] float best_v0 = -__int_as_float(0x7f800000);
   [[maybe_unused]] int best_i0 = -1;
   [[maybe_unused]] float best_v1 = -__int_as_float(0x7f800000);
   [[maybe_unused]] int best_i1 = -1;
+  [[maybe_unused]] float best_v2 = -__int_as_float(0x7f800000);
+  [[maybe_unused]] int best_i2 = -1;
+  [[maybe_unused]] float best_v3 = -__int_as_float(0x7f800000);
+  [[maybe_unused]] int best_i3 = -1;
 
   for (int row0 = row_start; row0 < V; row0 += row_step) {
     const int ld_r = (row0 + ld_row < V) ? (row0 + ld_row) : (V - 1);
@@ -1950,6 +1965,8 @@ __global__ __launch_bounds__(256, M_TILES == 1 ? 4 : 2) void hy4_lm_head_bf16_mm
 
     float total0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     [[maybe_unused]] float total1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    [[maybe_unused]] float total2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    [[maybe_unused]] float total3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
     if (num_tiles > 0) {
       ptx_cp_async16_cg(&sh.w[0][ld_row][ld_swz0], w_load_ptr);
@@ -1978,7 +1995,7 @@ __global__ __launch_bounds__(256, M_TILES == 1 ? 4 : 2) void hy4_lm_head_bf16_mm
         ptx_mma_m16n8k16_bf16_v(
             total0[0], total0[1], total0[2], total0[3],
             w0.z, w1.z, w0.w, w1.w, xv0.z, xv0.w);
-        if constexpr (M_TILES == 2) {
+        if constexpr (M_TILES >= 2) {
           const uint4 xv1 = valid_m1 ? x1_row_u4[x_tile_off] : make_uint4(0u, 0u, 0u, 0u);
           ptx_mma_m16n8k16_bf16_v(
               total1[0], total1[1], total1[2], total1[3],
@@ -1986,6 +2003,24 @@ __global__ __launch_bounds__(256, M_TILES == 1 ? 4 : 2) void hy4_lm_head_bf16_mm
           ptx_mma_m16n8k16_bf16_v(
               total1[0], total1[1], total1[2], total1[3],
               w0.z, w1.z, w0.w, w1.w, xv1.z, xv1.w);
+        }
+        if constexpr (M_TILES >= 3) {
+          const uint4 xv2 = valid_m2 ? x2_row_u4[x_tile_off] : make_uint4(0u, 0u, 0u, 0u);
+          ptx_mma_m16n8k16_bf16_v(
+              total2[0], total2[1], total2[2], total2[3],
+              w0.x, w1.x, w0.y, w1.y, xv2.x, xv2.y);
+          ptx_mma_m16n8k16_bf16_v(
+              total2[0], total2[1], total2[2], total2[3],
+              w0.z, w1.z, w0.w, w1.w, xv2.z, xv2.w);
+        }
+        if constexpr (M_TILES >= 4) {
+          const uint4 xv3 = valid_m3 ? x3_row_u4[x_tile_off] : make_uint4(0u, 0u, 0u, 0u);
+          ptx_mma_m16n8k16_bf16_v(
+              total3[0], total3[1], total3[2], total3[3],
+              w0.x, w1.x, w0.y, w1.y, xv3.x, xv3.y);
+          ptx_mma_m16n8k16_bf16_v(
+              total3[0], total3[1], total3[2], total3[3],
+              w0.z, w1.z, w0.w, w1.w, xv3.z, xv3.w);
         }
 
         if (tile + 1 < num_tiles) {
@@ -2013,7 +2048,7 @@ __global__ __launch_bounds__(256, M_TILES == 1 ? 4 : 2) void hy4_lm_head_bf16_mm
         ptx_mma_m16n8k16_bf16_v(
             total0[0], total0[1], total0[2], total0[3],
             w0.x, w1.x, w0.y, w1.y, xb0.x, xb0.y);
-        if constexpr (M_TILES == 2) {
+        if constexpr (M_TILES >= 2) {
           const uint2 xb1 = (valid_m1 && k_off < K)
               ? *reinterpret_cast<const uint2*>(
                     x + static_cast<size_t>(m_base + g + 8) * K + k_off)
@@ -2022,15 +2057,34 @@ __global__ __launch_bounds__(256, M_TILES == 1 ? 4 : 2) void hy4_lm_head_bf16_mm
               total1[0], total1[1], total1[2], total1[3],
               w0.x, w1.x, w0.y, w1.y, xb1.x, xb1.y);
         }
+        if constexpr (M_TILES >= 3) {
+          const uint2 xb2 = (valid_m2 && k_off < K)
+              ? *reinterpret_cast<const uint2*>(
+                    x + static_cast<size_t>(m_base + g + 16) * K + k_off)
+              : make_uint2(0u, 0u);
+          ptx_mma_m16n8k16_bf16_v(
+              total2[0], total2[1], total2[2], total2[3],
+              w0.x, w1.x, w0.y, w1.y, xb2.x, xb2.y);
+        }
+        if constexpr (M_TILES >= 4) {
+          const uint2 xb3 = (valid_m3 && k_off < K)
+              ? *reinterpret_cast<const uint2*>(
+                    x + static_cast<size_t>(m_base + g + 24) * K + k_off)
+              : make_uint2(0u, 0u);
+          ptx_mma_m16n8k16_bf16_v(
+              total3[0], total3[1], total3[2], total3[3],
+              w0.x, w1.x, w0.y, w1.y, xb3.x, xb3.y);
+        }
       }
     }
     __syncthreads();
 
+    // Epilogue Pass 0: rows 0..min(16, m_cnt)-1
     sh.reduce[warp][2 * t][g] = total0[0];
     sh.reduce[warp][2 * t + 1][g] = total0[1];
     sh.reduce[warp][2 * t][g + 8] = total0[2];
     sh.reduce[warp][2 * t + 1][g + 8] = total0[3];
-    if constexpr (M_TILES == 2) {
+    if constexpr (M_TILES >= 2) {
       sh.reduce[warp][8 + 2 * t][g] = total1[0];
       sh.reduce[warp][8 + 2 * t + 1][g] = total1[1];
       sh.reduce[warp][8 + 2 * t][g + 8] = total1[2];
@@ -2064,7 +2118,7 @@ __global__ __launch_bounds__(256, M_TILES == 1 ? 4 : 2) void hy4_lm_head_bf16_mm
           hy4_lm_argmax_update(best_v0, best_i0, v, idx);
         }
       }
-      if constexpr (M_TILES == 2) {
+      if constexpr (M_TILES >= 2) {
         if (warp + 8 < m_cnt) {
           float v = -__int_as_float(0x7f800000);
           int idx = -1;
@@ -2093,7 +2147,8 @@ __global__ __launch_bounds__(256, M_TILES == 1 ? 4 : 2) void hy4_lm_head_bf16_mm
       }
       __syncthreads();
     } else {
-      for (int idx = tid; idx < m_cnt * 16; idx += 256) {
+      const int m_lo_cnt = min(16, m_cnt);
+      for (int idx = tid; idx < m_lo_cnt * 16; idx += 256) {
         const int m_loc = idx >> 4;
         const int n_loc = idx & 15;
         const int n_col = row0 + n_loc;
@@ -2106,6 +2161,100 @@ __global__ __launch_bounds__(256, M_TILES == 1 ? 4 : 2) void hy4_lm_head_bf16_mm
           out[static_cast<size_t>(m_base + m_loc) * V + n_col] = sum;
         }
       }
+      if constexpr (M_TILES >= 3) {
+        __syncthreads();
+      }
+    }
+
+    // Epilogue Pass 1 (M_TILES >= 3): rows 16..m_cnt-1, reusing 16 KB sh.reduce
+)cuda"
+R"cuda(
+    if constexpr (M_TILES >= 3) {
+      sh.reduce[warp][2 * t][g] = total2[0];
+      sh.reduce[warp][2 * t + 1][g] = total2[1];
+      sh.reduce[warp][2 * t][g + 8] = total2[2];
+      sh.reduce[warp][2 * t + 1][g + 8] = total2[3];
+      if constexpr (M_TILES >= 4) {
+        sh.reduce[warp][8 + 2 * t][g] = total3[0];
+        sh.reduce[warp][8 + 2 * t + 1][g] = total3[1];
+        sh.reduce[warp][8 + 2 * t][g + 8] = total3[2];
+        sh.reduce[warp][8 + 2 * t + 1][g + 8] = total3[3];
+      }
+      __syncthreads();
+
+      if constexpr (OUT_MODE >= 1) {
+        if (warp + 16 < m_cnt) {
+          float v = -__int_as_float(0x7f800000);
+          int idx = -1;
+          if (lane < 16 && row0 + lane < V) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int ww = 0; ww < 8; ++ww) {
+              sum += sh.reduce[ww][warp][lane];
+            }
+            v = sum;
+            if constexpr (OUT_MODE == 2) {
+              v = __bfloat162float(__float2bfloat16_rn(v));
+            }
+            idx = row0 + lane;
+          }
+#pragma unroll
+          for (int off = 8; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, v, off);
+            const int oi = __shfl_xor_sync(0xffffffffu, idx, off);
+            hy4_lm_argmax_update(v, idx, ov, oi);
+          }
+          if (lane == 0) {
+            hy4_lm_argmax_update(best_v2, best_i2, v, idx);
+          }
+        }
+        if constexpr (M_TILES >= 4) {
+          if (warp + 24 < m_cnt) {
+            float v = -__int_as_float(0x7f800000);
+            int idx = -1;
+            if (lane < 16 && row0 + lane < V) {
+              float sum = 0.0f;
+#pragma unroll
+              for (int ww = 0; ww < 8; ++ww) {
+                sum += sh.reduce[ww][warp + 8][lane];
+              }
+              v = sum;
+              if constexpr (OUT_MODE == 2) {
+                v = __bfloat162float(__float2bfloat16_rn(v));
+              }
+              idx = row0 + lane;
+            }
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+              const float ov = __shfl_xor_sync(0xffffffffu, v, off);
+              const int oi = __shfl_xor_sync(0xffffffffu, idx, off);
+              hy4_lm_argmax_update(v, idx, ov, oi);
+            }
+            if (lane == 0) {
+              hy4_lm_argmax_update(best_v3, best_i3, v, idx);
+            }
+          }
+        }
+        __syncthreads();
+      } else {
+        const int m_hi_cnt = m_cnt - 16;
+        for (int idx = tid; idx < m_hi_cnt * 16; idx += 256) {
+          const int m_loc = idx >> 4;
+          const int n_loc = idx & 15;
+          const int n_col = row0 + n_loc;
+          if (n_col < V) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int ww = 0; ww < 8; ++ww) {
+              sum += sh.reduce[ww][m_loc][n_loc];
+            }
+            out[static_cast<size_t>(m_base + 16 + m_loc) * V + n_col] = sum;
+          }
+        }
+      }
+    }
+
+    if constexpr (OUT_MODE == 0) {
       break;
     }
   }
@@ -2117,11 +2266,25 @@ __global__ __launch_bounds__(256, M_TILES == 1 ? 4 : 2) void hy4_lm_head_bf16_mm
         out[slot] = best_v0;
         partial_idxs[slot] = best_i0;
       }
-      if constexpr (M_TILES == 2) {
+      if constexpr (M_TILES >= 2) {
         if (warp + 8 < m_cnt) {
           const size_t slot = static_cast<size_t>(m_base + warp + 8) * gridDim.x + blockIdx.x;
           out[slot] = best_v1;
           partial_idxs[slot] = best_i1;
+        }
+      }
+      if constexpr (M_TILES >= 3) {
+        if (warp + 16 < m_cnt) {
+          const size_t slot = static_cast<size_t>(m_base + warp + 16) * gridDim.x + blockIdx.x;
+          out[slot] = best_v2;
+          partial_idxs[slot] = best_i2;
+        }
+      }
+      if constexpr (M_TILES >= 4) {
+        if (warp + 24 < m_cnt) {
+          const size_t slot = static_cast<size_t>(m_base + warp + 24) * gridDim.x + blockIdx.x;
+          out[slot] = best_v3;
+          partial_idxs[slot] = best_i3;
         }
       }
     }

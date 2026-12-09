@@ -323,17 +323,36 @@ unsafe impl Sync for CudaPlaneArray {}
 
 #[cfg(not(target_os = "macos"))]
 impl CudaPlaneArray {
+    #[allow(dead_code)]
     fn alloc(
         shape: &[i64],
         dtype_code: i32,
         expected_nbytes: u64,
         plane: Plane,
     ) -> Result<Self, String> {
+        Self::alloc_zero_from(shape, dtype_code, expected_nbytes, 0, plane)
+    }
+
+    fn alloc_zero_from(
+        shape: &[i64],
+        dtype_code: i32,
+        expected_nbytes: u64,
+        zero_offset_bytes: u64,
+        plane: Plane,
+    ) -> Result<Self, String> {
+        let zero_offset = usize::try_from(zero_offset_bytes).map_err(|_| {
+            format!("CUDA {plane:?} plane zero offset {zero_offset_bytes} overflows usize")
+        })?;
         // SAFETY: `shape` is a valid non-empty slice for the duration of the
-        // call; `mlx_array_alloc_cuda_kv_plane` returns null on failure without
-        // unwinding across FFI.
+        // call; `mlx_array_alloc_cuda_kv_plane_zero_from` returns null on
+        // failure without unwinding across FFI.
         let ptr = unsafe {
-            mlx_sys::mlx_array_alloc_cuda_kv_plane(shape.as_ptr(), shape.len(), dtype_code)
+            mlx_sys::mlx_array_alloc_cuda_kv_plane_zero_from(
+                shape.as_ptr(),
+                shape.len(),
+                dtype_code,
+                zero_offset,
+            )
         };
         if ptr.is_null() {
             return Err(format!(
@@ -429,10 +448,41 @@ impl CudaLayerPlanes {
         bytes: &PlaneBytes,
         num_blocks: u32,
     ) -> Result<Self, String> {
+        Self::allocate_with_zero_prefix(
+            config,
+            cache_dtype,
+            layout,
+            index_dtype,
+            bytes,
+            num_blocks,
+            0,
+        )
+    }
+
+    /// Allocate all planes for `num_blocks`, skipping `cudaMemsetAsync` on the
+    /// prefix `[0 .. zero_prefix_blocks)` that the caller will immediately
+    /// overwrite via D2D copy before exposing the replacement layer.
+    fn allocate_with_zero_prefix(
+        config: &PagedAttentionConfig,
+        cache_dtype: MetalDtype,
+        layout: PageLayout,
+        index_dtype: MetalDtype,
+        bytes: &PlaneBytes,
+        num_blocks: u32,
+        zero_prefix_blocks: u32,
+    ) -> Result<Self, String> {
         let size = |per_block: u64| {
             per_block.checked_mul(u64::from(num_blocks)).ok_or_else(|| {
                 format!("{per_block} bytes per block x {num_blocks} blocks overflows u64")
             })
+        };
+        let zero_prefix = zero_prefix_blocks.min(num_blocks);
+        let zero_offset = |per_block: u64| {
+            per_block
+                .checked_mul(u64::from(zero_prefix))
+                .ok_or_else(|| {
+                    format!("{per_block} bytes per block x {zero_prefix} blocks overflows u64")
+                })
         };
         let (_, x) = LayerKVPool::cache_dtype_layout(cache_dtype)?;
         let cache_code = bridge_dtype_code(cache_dtype)?;
@@ -453,17 +503,41 @@ impl CudaLayerPlanes {
             vec![nb, h, d, bs]
         };
 
-        let key = CudaPlaneArray::alloc(&key_shape, cache_code, size(bytes.key)?, Plane::Key)?;
-        let value =
-            CudaPlaneArray::alloc(&value_shape, cache_code, size(bytes.value)?, Plane::Value)?;
+        let key = CudaPlaneArray::alloc_zero_from(
+            &key_shape,
+            cache_code,
+            size(bytes.key)?,
+            zero_offset(bytes.key)?,
+            Plane::Key,
+        )?;
+        let value = CudaPlaneArray::alloc_zero_from(
+            &value_shape,
+            cache_code,
+            size(bytes.value)?,
+            zero_offset(bytes.value)?,
+            Plane::Value,
+        )?;
 
         let scales = if bytes.scale > 0 {
             let scale_shape = [nb, h, bs];
             let scale_bytes = size(bytes.scale)?;
+            let scale_zero_offset = zero_offset(bytes.scale)?;
             // Code 0 is `BridgeDType::FLOAT32`.
             Some((
-                CudaPlaneArray::alloc(&scale_shape, 0, scale_bytes, Plane::KeyScale)?,
-                CudaPlaneArray::alloc(&scale_shape, 0, scale_bytes, Plane::ValueScale)?,
+                CudaPlaneArray::alloc_zero_from(
+                    &scale_shape,
+                    0,
+                    scale_bytes,
+                    scale_zero_offset,
+                    Plane::KeyScale,
+                )?,
+                CudaPlaneArray::alloc_zero_from(
+                    &scale_shape,
+                    0,
+                    scale_bytes,
+                    scale_zero_offset,
+                    Plane::ValueScale,
+                )?,
             ))
         } else {
             None
@@ -476,10 +550,11 @@ impl CudaLayerPlanes {
                 i64::from(layout.index_dimension),
             ];
             let index_code = bridge_dtype_code(index_dtype)?;
-            Some(CudaPlaneArray::alloc(
+            Some(CudaPlaneArray::alloc_zero_from(
                 &index_shape,
                 index_code,
                 size(bytes.index)?,
+                zero_offset(bytes.index)?,
                 Plane::Index,
             )?)
         } else {
@@ -667,10 +742,20 @@ fn sequential_resize_peak_bytes(
 /// progress while still coalescing multiple layers per sync whenever headroom
 /// within the admitted peak allows (e.g., O(log L) batches for 2x grows and
 /// 2x shrinks, and only a few batches for large prefill jumps).
+#[cfg(any(test, target_os = "macos"))]
 fn plan_resize_batches(
     layer_bytes: &[u64],
     new_layer_bytes: u64,
     needs_replace: &[bool],
+) -> Vec<Vec<usize>> {
+    plan_resize_batches_with_cap(layer_bytes, new_layer_bytes, needs_replace, None)
+}
+
+fn plan_resize_batches_with_cap(
+    layer_bytes: &[u64],
+    new_layer_bytes: u64,
+    needs_replace: &[bool],
+    max_staged_bytes: Option<u128>,
 ) -> Vec<Vec<usize>> {
     debug_assert_eq!(layer_bytes.len(), needs_replace.len());
     let peak_budget = sequential_resize_peak_bytes(layer_bytes, new_layer_bytes, needs_replace);
@@ -685,7 +770,9 @@ fn plan_resize_batches(
             continue;
         }
         let next_staged = staged_bytes + new_u128;
-        if !current.is_empty() && live + next_staged > peak_budget {
+        let over_peak = live + next_staged > peak_budget;
+        let over_cap = max_staged_bytes.is_some_and(|cap| next_staged > cap);
+        if !current.is_empty() && (over_peak || over_cap) {
             for &done_layer in &current {
                 live = live + new_u128 - u128::from(layer_bytes[done_layer]);
             }
@@ -699,6 +786,51 @@ fn plan_resize_batches(
         batches.push(current);
     }
     batches
+}
+
+/// Optional per-batch staged-byte cap for CUDA KV resizes.
+///
+/// On Windows WDDM unified-memory hosts (where the local carveout is small and
+/// jumbo >64 MiB allocations trigger synchronous WDDM segment work), capping
+/// simultaneous staged bytes to 256 MiB keeps small-layer pools coalesced while
+/// ensuring large-layer grows (150-460 MiB/layer) commit and free each old
+/// layer into the warm CUDA mempool immediately rather than staging 750-1370
+/// MiB of new allocations up front.
+#[cfg(not(target_os = "macos"))]
+fn cuda_resize_batch_staged_cap() -> Option<u128> {
+    #[cfg(target_os = "windows")]
+    {
+        Some(256u128 << 20)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// RAII guard raising the default CUDA mempool's `ReleaseThreshold` for the
+/// duration of `resize_cuda_layers`, then restoring the previous threshold on
+/// drop (including early error or unwind) so idle VRAM is never hoarded.
+#[cfg(not(target_os = "macos"))]
+struct CudaResizeMempoolGuard(bool);
+
+#[cfg(not(target_os = "macos"))]
+impl CudaResizeMempoolGuard {
+    fn enter() -> Self {
+        // SAFETY: FFI helper is `noexcept` and internally synchronized.
+        Self(unsafe { mlx_sys::mlx_cuda_kv_mempool_begin_resize() })
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Drop for CudaResizeMempoolGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            self.0 = false;
+            // SAFETY: paired 1:1 with `mlx_cuda_kv_mempool_begin_resize() == true`.
+            unsafe { mlx_sys::mlx_cuda_kv_mempool_end_resize() };
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -826,6 +958,9 @@ struct CudaPoolInner {
     layers: Vec<CudaLayerPlanes>,
     /// Number of physical block slots the current planes were sized for.
     num_blocks: u32,
+    /// Diagnostic breakdown from the most recent `grow_to`:
+    /// `(batches, alloc_ms, copy_ms, sync_ms, oom_retries)`.
+    last_grow_stats: (u32, f64, f64, f64, u64),
 }
 
 impl LayerKVPool {
@@ -847,6 +982,20 @@ impl LayerKVPool {
         self.inner
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Diagnostic breakdown from the most recent [`Self::grow_to`]:
+    /// `(batches, alloc_ms, copy_ms, sync_ms, oom_retries)`.
+    /// Returns all zeros on Metal or before any grow has executed.
+    pub fn last_grow_stats(&self) -> (u32, f64, f64, f64, u64) {
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.inner_read().last_grow_stats
+        }
+        #[cfg(target_os = "macos")]
+        {
+            (0, 0.0, 0.0, 0.0, 0)
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -1393,7 +1542,11 @@ impl LayerKVPool {
                 index_dtype,
                 generation: AtomicU64::new(0),
                 restore_identity: std::sync::Arc::new(()),
-                inner: RwLock::new(CudaPoolInner { layers, num_blocks }),
+                inner: RwLock::new(CudaPoolInner {
+                    layers,
+                    num_blocks,
+                    last_grow_stats: (0, 0.0, 0.0, 0.0, 0),
+                }),
                 io_lock: std::sync::Mutex::new(()),
             })
         }
@@ -1561,7 +1714,11 @@ impl LayerKVPool {
                 index_dtype: MetalDtype::BFloat16,
                 generation: AtomicU64::new(0),
                 restore_identity: std::sync::Arc::new(()),
-                inner: RwLock::new(CudaPoolInner { layers, num_blocks }),
+                inner: RwLock::new(CudaPoolInner {
+                    layers,
+                    num_blocks,
+                    last_grow_stats: (0, 0.0, 0.0, 0.0, 0),
+                }),
                 io_lock: std::sync::Mutex::new(()),
             })
         }
@@ -1648,6 +1805,7 @@ impl LayerKVPool {
                 inner: RwLock::new(CudaPoolInner {
                     layers: Vec::new(),
                     num_blocks,
+                    last_grow_stats: (0, 0.0, 0.0, 0.0, 0),
                 }),
                 io_lock: std::sync::Mutex::new(()),
             })
@@ -1983,9 +2141,14 @@ impl LayerKVPool {
                 })
         };
 
+        let oom_before = unsafe { mlx_sys::mlx_cuda_kv_oom_retry_count() };
+        let mempool_guard = CudaResizeMempoolGuard::enter();
+
         let flush_staged = |inner: &mut CudaPoolInner,
                             staged: &mut Vec<(usize, CudaLayerPlanes)>,
-                            swapped: &mut bool|
+                            swapped: &mut bool,
+                            executed_batches: &mut u32,
+                            copy_ms: &mut f64|
          -> Result<(), String> {
             if staged.is_empty() {
                 return Ok(());
@@ -2026,6 +2189,7 @@ impl LayerKVPool {
                     nbytes.push(copy_len);
                 }
             }
+            let copy_started = std::time::Instant::now();
             // SAFETY: all source/destination arrays are owned and valid for the
             // duration of this synchronized D2D batch copy; `inner` write lock
             // excludes concurrent swaps.
@@ -2039,6 +2203,8 @@ impl LayerKVPool {
                     dsts.len(),
                 )
             };
+            *copy_ms += copy_started.elapsed().as_secs_f64() * 1000.0;
+            *executed_batches = executed_batches.saturating_add(1);
             if !ok {
                 staged.clear();
                 return Err(format!("{op_name}: CUDA D2D batch copy failed"));
@@ -2057,19 +2223,23 @@ impl LayerKVPool {
                 RESIZE_TRANSIENT_OOM_ONCE_AT_LAYER.with(|c| c.set(None));
                 return Err(format!("injected transient OOM at layer {layer}"));
             }
-            CudaLayerPlanes::allocate(
+            CudaLayerPlanes::allocate_with_zero_prefix(
                 &self.config,
                 self.cache_dtype,
                 self.layout,
                 self.index_dtype,
                 bytes,
                 new_num_blocks,
+                copy_blocks,
             )
         };
 
         let mut swapped = false;
         let mut single_layer_fallback = false;
         let mut outcome: Result<(), String> = Ok(());
+        let mut executed_batches: u32 = 0;
+        let mut alloc_ms: f64 = 0.0;
+        let mut copy_ms: f64 = 0.0;
 
         'outer: for batch in batches {
             let mut staged: Vec<(usize, CudaLayerPlanes)> = Vec::with_capacity(batch.len());
@@ -2077,23 +2247,41 @@ impl LayerKVPool {
                 #[cfg(test)]
                 if op.injected_fail_layer() == Some(layer) {
                     let err = format!("{op_name}: injected failure at layer {layer}");
-                    if let Err(copy_err) = flush_staged(inner, &mut staged, &mut swapped) {
+                    if let Err(copy_err) = flush_staged(
+                        inner,
+                        &mut staged,
+                        &mut swapped,
+                        &mut executed_batches,
+                        &mut copy_ms,
+                    ) {
                         outcome = Err(copy_err);
                     } else {
                         outcome = Err(err);
                     }
                     break 'outer;
                 }
-                let allocated = match allocate_layer(layer) {
+                let alloc_started = std::time::Instant::now();
+                let first_attempt = allocate_layer(layer);
+                alloc_ms += alloc_started.elapsed().as_secs_f64() * 1000.0;
+                let allocated = match first_attempt {
                     Ok(planes) => planes,
                     Err(_) if !staged.is_empty() => {
-                        if let Err(copy_err) = flush_staged(inner, &mut staged, &mut swapped) {
+                        if let Err(copy_err) = flush_staged(
+                            inner,
+                            &mut staged,
+                            &mut swapped,
+                            &mut executed_batches,
+                            &mut copy_ms,
+                        ) {
                             outcome = Err(copy_err);
                             break 'outer;
                         }
                         let _ = Self::sync_cuda_kv_allocs(op_name);
                         single_layer_fallback = true;
-                        match allocate_layer(layer) {
+                        let retry_started = std::time::Instant::now();
+                        let retry_attempt = allocate_layer(layer);
+                        alloc_ms += retry_started.elapsed().as_secs_f64() * 1000.0;
+                        match retry_attempt {
                             Ok(planes) => planes,
                             Err(retry_err) => {
                                 outcome = Err(format!("{op_name}: layer {layer}: {retry_err}"));
@@ -2108,18 +2296,36 @@ impl LayerKVPool {
                 };
                 staged.push((layer, allocated));
                 if single_layer_fallback
-                    && let Err(copy_err) = flush_staged(inner, &mut staged, &mut swapped)
+                    && let Err(copy_err) = flush_staged(
+                        inner,
+                        &mut staged,
+                        &mut swapped,
+                        &mut executed_batches,
+                        &mut copy_ms,
+                    )
                 {
                     outcome = Err(copy_err);
                     break 'outer;
                 }
             }
-            if let Err(copy_err) = flush_staged(inner, &mut staged, &mut swapped) {
+            if let Err(copy_err) = flush_staged(
+                inner,
+                &mut staged,
+                &mut swapped,
+                &mut executed_batches,
+                &mut copy_ms,
+            ) {
                 outcome = Err(copy_err);
                 break 'outer;
             }
         }
 
+        // Restore the previous `ReleaseThreshold` BEFORE the final stream sync
+        // so any trailing unused mempool blocks are cleanly released back to
+        // OS/WDDM instead of staying held while idle.
+        drop(mempool_guard);
+
+        let sync_started = std::time::Instant::now();
         if swapped {
             // Drain the final batch's `cudaFreeAsync` calls on `cuda_alloc_stream`
             // so freed VRAM is immediately visible to MLX's default GPU stream.
@@ -2130,6 +2336,17 @@ impl LayerKVPool {
             }
         } else if outcome.is_err() {
             let _ = Self::sync_cuda_kv_allocs(op_name);
+        }
+        let sync_ms = sync_started.elapsed().as_secs_f64() * 1000.0;
+        let oom_after = unsafe { mlx_sys::mlx_cuda_kv_oom_retry_count() };
+        if op == ResizeOp::Grow {
+            inner.last_grow_stats = (
+                executed_batches,
+                alloc_ms,
+                copy_ms,
+                sync_ms,
+                oom_after.saturating_sub(oom_before),
+            );
         }
 
         outcome.map(|()| swapped)
@@ -2176,7 +2393,12 @@ impl LayerKVPool {
             needs_replace.push(!at_target);
         }
 
-        let batches = plan_resize_batches(&layer_bytes, new_layer_bytes, &needs_replace);
+        let batches = plan_resize_batches_with_cap(
+            &layer_bytes,
+            new_layer_bytes,
+            &needs_replace,
+            cuda_resize_batch_staged_cap(),
+        );
         self.resize_cuda_layers(
             &mut inner,
             &bytes,
@@ -2526,7 +2748,12 @@ impl LayerKVPool {
         }
         inner.num_blocks = new_num_blocks;
 
-        let batches = plan_resize_batches(&layer_bytes, new_layer_bytes, &needs_replace);
+        let batches = plan_resize_batches_with_cap(
+            &layer_bytes,
+            new_layer_bytes,
+            &needs_replace,
+            cuda_resize_batch_staged_cap(),
+        );
         self.resize_cuda_layers(
             &mut inner,
             &bytes,
@@ -5205,6 +5432,36 @@ mod tests {
                      observed {observed} > budget {budget}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn resize_batch_planner_staged_cap_bounds_large_layers_and_coalesces_small_ones() {
+        let cap = Some(256u128 << 20);
+        let replace_10 = [true; 10];
+
+        // Small layers (8 MiB -> 34 MiB): 7 layers fit inside the 256 MiB cap.
+        let small = [8u64 << 20; 10];
+        let small_batches = plan_resize_batches_with_cap(&small, 34u64 << 20, &replace_10, cap);
+        let small_lens: Vec<usize> = small_batches.iter().map(Vec::len).collect();
+        assert_eq!(small_lens, vec![7, 2, 1]);
+
+        // Medium layers (34 MiB -> 72 MiB): capped at 3 layers (216 MiB) per batch.
+        let med = [34u64 << 20; 10];
+        let med_batches = plan_resize_batches_with_cap(&med, 72u64 << 20, &replace_10, cap);
+        assert!(med_batches.iter().all(|b| b.len() <= 3));
+        assert_eq!(
+            med_batches.iter().flatten().copied().collect::<Vec<_>>(),
+            (0..10).collect::<Vec<_>>()
+        );
+
+        // Large layers (72 MiB -> 150 MiB, 150 -> 252 MiB, 252 -> 355 MiB):
+        // always makes progress with 1 layer per batch rather than staging 750+ MiB.
+        for (old_mib, new_mib) in [(72u64, 150u64), (150, 252), (252, 355)] {
+            let layers = [old_mib << 20; 10];
+            let batches = plan_resize_batches_with_cap(&layers, new_mib << 20, &replace_10, cap);
+            assert_eq!(batches.len(), 10);
+            assert!(batches.iter().all(|b| b.len() == 1));
         }
     }
 

@@ -1309,6 +1309,148 @@ describe('runtime sampler', () => {
     ]);
   });
 
+  it('preserves wire-compatible slotReason and exposes granular slotDetail only while in slot phase', async () => {
+    const binding = fakeBinding();
+    binding.state.live = 7;
+    const makeTurn = (traceId: string, offset: number, phase: 'slot' | 'prepare', slotReason?: string) => ({
+      traceId,
+      model: 'm',
+      modelId: 'Qwen3.6-27B',
+      ctxWindow: 65536,
+      startedAt: T0 + offset,
+      stream: true,
+      dispatch: 'start' as const,
+      progress: {
+        phase,
+        waitMs: 1,
+        slotMs: 100,
+        ...(slotReason !== undefined ? { slotReason: slotReason as 'exclusive' } : {}),
+      },
+      clientSession: null,
+    });
+    binding.state.turns = [
+      makeTurn('t-exclusive', 0, 'slot', 'exclusive'),
+      makeTurn('t-coalesce', 1, 'slot', 'coalesce'),
+      makeTurn('t-order', 2, 'slot', 'prefill_order'),
+      makeTurn('t-memory', 3, 'slot', 'memory'),
+      makeTurn('t-lane', 4, 'slot', 'lane'),
+      makeTurn('t-unknown', 5, 'slot', 'bogus'),
+      makeTurn('t-prepare-memory', 6, 'prepare', 'memory'),
+    ];
+    start([binding.entry]);
+    await landed();
+    expect(readLive().turns.map((t) => [t.traceId, t.phase, t.slotReason, t.slotDetail ?? null])).toEqual([
+      ['t-exclusive', 'slot', 'exclusive', 'exclusive'],
+      ['t-coalesce', 'slot', null, 'coalesce'],
+      ['t-order', 'slot', null, 'prefill_order'],
+      ['t-memory', 'slot', null, 'memory'],
+      ['t-lane', 'slot', null, 'lane'],
+      ['t-unknown', 'slot', null, null],
+      ['t-prepare-memory', 'prepare', null, null],
+    ]);
+  });
+
+  it('reads lock-free livePoolStats() even while turns stay in flight without queuing schedulerStats()', async () => {
+    const busyModel = fakeBinding();
+    busyModel.state.live = 1;
+    busyModel.state.turns = [
+      {
+        traceId: 't-live',
+        model: 'm',
+        modelId: 'Qwen3.6-27B',
+        ctxWindow: 65536,
+        startedAt: T0,
+        stream: true,
+        dispatch: 'start',
+        progress: { phase: 'decode', generatedTokens: 4 },
+        clientSession: null,
+      },
+    ];
+    let poolReading: {
+      at: number;
+      blockCapacity: number;
+      allocatedBlocks: number;
+      freeBlocks: number;
+      reclaimableBlocks: number;
+    } | null = {
+      at: T0 - 250,
+      blockCapacity: 256,
+      allocatedBlocks: 96,
+      freeBlocks: 128,
+      reclaimableBlocks: 32,
+    };
+    (busyModel.entry.model as { livePoolStats?: () => typeof poolReading }).livePoolStats = () => poolReading;
+
+    const throwingModel = fakeBinding(undefined, {
+      modelId: 'Broken',
+      modelType: 'qwen4_exp',
+      contextWindow: 65536,
+    });
+    throwingModel.state.live = 1;
+    (throwingModel.entry.model as { livePoolStats?: () => unknown }).livePoolStats = () => {
+      throw new Error('gone');
+    };
+
+    const emptyModel = fakeBinding(undefined, {
+      modelId: 'Zero',
+      modelType: 'qwen4_exp',
+      contextWindow: 65536,
+    });
+    emptyModel.state.live = 1;
+    (emptyModel.entry.model as { livePoolStats?: () => unknown }).livePoolStats = () => ({
+      at: T0,
+      blockCapacity: 0,
+      allocatedBlocks: 0,
+      freeBlocks: 0,
+      reclaimableBlocks: 0,
+    });
+
+    start([busyModel.entry, throwingModel.entry, emptyModel.entry]);
+    await landed();
+    expect(busyModel.schedulerStats).not.toHaveBeenCalled();
+    expect(readLive().models.map((m) => m.pool)).toEqual([
+      {
+        at: T0 - 250,
+        blockCapacity: 256,
+        allocatedBlocks: 96,
+        freeBlocks: 128,
+        reclaimableBlocks: 32,
+      },
+      null,
+      null,
+    ]);
+
+    // Unchanged native snapshot preserves its observation timestamp `at`.
+    await vi.advanceTimersByTimeAsync(1_000);
+    await landed();
+    expect(readLive().models[0]?.pool).toEqual({
+      at: T0 - 250,
+      blockCapacity: 256,
+      allocatedBlocks: 96,
+      freeBlocks: 128,
+      reclaimableBlocks: 32,
+    });
+
+    // Pool grows on next busy tick while the turn is still in flight.
+    poolReading = {
+      at: T0 + 1_900,
+      blockCapacity: 512,
+      allocatedBlocks: 200,
+      freeBlocks: 280,
+      reclaimableBlocks: 32,
+    };
+    await vi.advanceTimersByTimeAsync(1_000);
+    await landed();
+    expect(busyModel.schedulerStats).not.toHaveBeenCalled();
+    expect(readLive().models[0]?.pool).toEqual({
+      at: T0 + 1_900,
+      blockCapacity: 512,
+      allocatedBlocks: 200,
+      freeBlocks: 280,
+      reclaimableBlocks: 32,
+    });
+  });
+
   it('sweeps live files of dead pids, and files older than the hard limit, at start', async () => {
     const write = (name: string, ts: number) => writeFileSync(join(dir, name), JSON.stringify({ v: 1, ts }));
     write('live-111.json', T0);

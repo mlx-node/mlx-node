@@ -337,8 +337,8 @@ fn a_turn_behind_full_lanes_waits_for_a_slot() {
     assert!(
         b_snaps
             .iter()
-            .all(|snap| snap.phase == "slot" && snap.slot_reason.is_none()),
-        "B waits for a full lane with slot_reason == None while A runs: {b_snaps:?}"
+            .all(|snap| snap.phase == "slot" && snap.slot_reason.as_deref() == Some("lane")),
+        "B waits for a full lane with slot_reason == Some(\"lane\") while A runs: {b_snaps:?}"
     );
     let done = b.snapshot();
     assert!(done.slot_ms.is_some_and(|ms| ms > 0.0), "{done:?}");
@@ -466,7 +466,7 @@ fn exclusive_barrier_drain_reports_slot_reason_exclusive_while_full_lanes_report
         assert_eq!(done.slot_reason, None);
     }
 
-    // 3. Regular 5th turn behind 4/4 full lanes reports `phase == "slot"`, `slot_reason == None`.
+    // 3. Regular 5th turn behind 4/4 full lanes reports `phase == "slot"`, `slot_reason == Some("lane")`.
     {
         let mut state = dense();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -500,8 +500,8 @@ fn exclusive_barrier_drain_reports_slot_reason_exclusive_while_full_lanes_report
         assert!(
             full_snaps
                 .iter()
-                .all(|s| s.phase == "slot" && s.slot_reason.is_none()),
-            "5th turn behind 4/4 full lanes must report slot_reason=None: {full_snaps:?}"
+                .all(|s| s.phase == "slot" && s.slot_reason.as_deref() == Some("lane")),
+            "5th turn behind 4/4 full lanes must report slot_reason=lane: {full_snaps:?}"
         );
         let done = s5.snapshot();
         assert!(done.slot_ms.is_some_and(|ms| ms > 0.0), "{done:?}");
@@ -592,7 +592,7 @@ fn exclusive_barrier_behind_four_full_lanes_reports_slot_reason_exclusive_while_
         assert_eq!(done.slot_reason, None);
     }
 
-    // (b) 4/4 full lanes + regular 5th scheduled text turn -> `slot_reason == None`.
+    // (b) 4/4 full lanes + regular 5th scheduled text turn -> `slot_reason == Some("lane")`.
     {
         let mut state = dense();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -627,8 +627,8 @@ fn exclusive_barrier_behind_four_full_lanes_reports_slot_reason_exclusive_while_
         assert!(
             full_lane_snaps
                 .iter()
-                .all(|s| s.phase == "slot" && s.slot_reason.is_none()),
-            "regular 5th text turn behind 4/4 full lanes must keep slot_reason=None: {full_lane_snaps:?}"
+                .all(|s| s.phase == "slot" && s.slot_reason.as_deref() == Some("lane")),
+            "regular 5th text turn behind 4/4 full lanes must report slot_reason=lane: {full_lane_snaps:?}"
         );
         let done = s5.snapshot();
         assert!(done.slot_ms.is_some_and(|ms| ms > 0.0), "{done:?}");

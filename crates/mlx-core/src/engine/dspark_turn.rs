@@ -773,7 +773,7 @@ fn submit_sampled_rows_impl(
     Ok(Some(SampledRows { records, coins }))
 }
 
-/// Queues `L >= 2` homogeneous sampled-rows lanes in ONE Metal
+/// Queues `L >= 2` homogeneous sampled-rows lanes in ONE Metal/CUDA
 /// `mlx_dflash2_sampled_rows_batched` dispatch over the un-sliced
 /// `[total_rows, V]` logits using `DFLASH2_ROWS_BONUS_SENTINEL` (`draft_ids = -1`
 /// on each lane's interleaved bonus row), then slices the `[total_rows, 4]`
@@ -815,7 +815,7 @@ fn submit_sampled_rows_batched_impl(
     if proposals.len() < 2
         || proposals.len() != expected_rows.len()
         || !sampled_rows_take(p)
-        || !crate::accelerator::metal_ops_available()
+        || !(crate::accelerator::metal_ops_available() || crate::accelerator::cuda_ops_available())
     {
         return Ok(None);
     }

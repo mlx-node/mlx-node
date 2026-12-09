@@ -34,6 +34,9 @@ const C_EXTRA_LANE_FIXED_MS: f64 = 7.4;
 const C_EXPERT_MS: f64 = 0.635;
 const C_EXTRA_LANE_EXPERT_DISCOUNT_MS: f64 = 0.075;
 const PROPOSE_PER_EXTRA_LANE_MS: f64 = 0.55;
+/// Cold-start batched DFlash2 proposal cost prior (ms) on CUDA (`6.0 + 0.8 * (L - 1)`).
+const CUDA_PROPOSE_BASE_MS: f64 = 6.0;
+const CUDA_PROPOSE_PER_EXTRA_LANE_MS: f64 = 0.8;
 
 /// Compact Metal MoE (`num_experts <= 256 && top_k <= 8`, e.g. Qwen4-35B-A3B
 /// on Apple Silicon Metal with `Tiled64` MoE) cold-start multi-lane verify
@@ -42,20 +45,31 @@ const PROPOSE_PER_EXTRA_LANE_MS: f64 = 0.55;
 const COMPACT_BASE_MS: f64 = 15.7;
 const COMPACT_EXTRA_LANE_MS: f64 = 2.5;
 const COMPACT_SLOPE_PER_ROW_MS: f64 = 0.55;
-/// Minimum span (`max_t - min_t`) between directly observed multi-lane verify
-/// widths (`L >= 2`) before fitting a live `(base, slope)` line for unvisited
-/// widths instead of scaling the cold prior by a single `load_ratio`.
+/// Compact CUDA MoE (`num_experts <= 256 && top_k <= 8`, e.g. Qwen4-35B-A3B
+/// NVFP4 / GGUF on CUDA, matching `tree_cuda.rs`) cold-start multi-lane verify
+/// prior: `base_L = 26.0 + 3.5 * (L - 1)`, marginal `slope = 1.7 ms/row`.
+const CUDA_COMPACT_BASE_MS: f64 = 26.0;
+const CUDA_COMPACT_EXTRA_LANE_MS: f64 = 3.5;
+const CUDA_COMPACT_SLOPE_PER_ROW_MS: f64 = 1.7;
+/// Minimum span (`max_t - min_t`) between directly observed verify widths
+/// before fitting a live `(base, slope)` line for unvisited widths instead of
+/// scaling the cold prior by a single `load_ratio`.
 const MIN_WAVE_SLOPE_SPAN: usize = 3;
+/// Span threshold for full OLS slope weight when the AR baseline (`T = L`) has
+/// not yet been directly observed. Narrower spans (`3..=5`) blend conservatively
+/// with the scaled prior slope to prevent noisy downward extrapolation of `ar_ms`.
+const MIN_WAVE_FULL_SLOPE_SPAN: usize = 6;
 
 /// Online EMA update weight (`alpha = 0.15`).
 pub const EMA_ALPHA: f64 = 0.15;
 /// Bounds for cross-width host-load propagation relative to each entry's cold
 /// prior (`base_prior(L, T)`): downward floor (`0.20`) lets fast Metal engines
 /// scale all unvisited widths down proportionally without freezing wide widths
-/// above narrow observed widths, while upward cap (`1.35`) bounds transient
-/// host-contention spikes without inflating the unvisited AR baseline arbitrarily.
+/// above narrow observed widths, while upward cap (`8.0`) lets CUDA / long-context
+/// workloads scale unvisited AR baselines symmetrically instead of pinning them
+/// below live wide verify times and triggering bogus `[1; n]` collapses.
 const PROPAGATE_MIN_RATIO: f64 = 0.20;
-pub const PROPAGATE_MAX_RATIO: f64 = 1.35;
+pub const PROPAGATE_MAX_RATIO: f64 = 8.0;
 /// Default solo-tree marginal-cost ratio (`slope / base ≈ 0.073`), matching
 /// `TreeCostModel::QWEN4_MOE_DEFAULT` (`3.5 / 48.0`) for 512-expert Flash-Next
 /// until two distinct widths `>= 4` apart have been directly observed on lane 1.
@@ -150,24 +164,40 @@ fn is_compact_metal_moe_geometry(num_experts: usize, top_k: usize) -> bool {
 }
 
 /// Cold-start analytical verify cost estimate (ms) for `lanes` concurrent lanes,
-/// `total_rows` total verified tokens, and the given MoE geometry.
-pub fn prior_verify_ms_for(
+/// `total_rows` total verified tokens, the given MoE geometry, and backend (`cuda`).
+pub fn prior_verify_ms_for_backend(
     lanes: usize,
     total_rows: usize,
     num_experts: usize,
     top_k: usize,
+    cuda: bool,
 ) -> f64 {
     if total_rows == 0 || lanes == 0 {
         return 0.0;
     }
     let extra_lanes = lanes.saturating_sub(1).min(MAX_LANES - 1) as f64;
     if is_compact_metal_moe_geometry(num_experts, top_k) {
+        if cuda {
+            let base = CUDA_COMPACT_BASE_MS + CUDA_COMPACT_EXTRA_LANE_MS * extra_lanes;
+            return base + CUDA_COMPACT_SLOPE_PER_ROW_MS * (total_rows as f64);
+        }
         let base = COMPACT_BASE_MS + COMPACT_EXTRA_LANE_MS * extra_lanes;
         return base + COMPACT_SLOPE_PER_ROW_MS * (total_rows as f64);
     }
     let fixed = C_FIXED_MS + C_LANE_MS * (lanes as f64) + C_EXTRA_LANE_FIXED_MS * extra_lanes;
     let slope = (C_EXPERT_MS - C_EXTRA_LANE_EXPERT_DISCOUNT_MS * extra_lanes).max(0.2);
     fixed + slope * expected_unique_experts_for(total_rows, num_experts, top_k)
+}
+
+/// Cold-start analytical verify cost estimate (ms) for `lanes` concurrent lanes,
+/// `total_rows` total verified tokens, and the given MoE geometry (Metal/default prior).
+pub fn prior_verify_ms_for(
+    lanes: usize,
+    total_rows: usize,
+    num_experts: usize,
+    top_k: usize,
+) -> f64 {
+    prior_verify_ms_for_backend(lanes, total_rows, num_experts, top_k, false)
 }
 
 /// Cold-start analytical verify cost estimate (ms) for `lanes` concurrent lanes
@@ -182,12 +212,24 @@ pub fn prior_verify_ms(lanes: usize, total_rows: usize) -> f64 {
     )
 }
 
-/// Cold-start proposal cost estimate (ms) for `lanes` batched DFlash2 lanes.
-pub fn prior_propose_ms(lanes: usize) -> f64 {
+/// Cold-start proposal cost estimate (ms) for `lanes` batched DFlash2 lanes
+/// on the given backend (`cuda`).
+pub fn prior_propose_ms_for_backend(lanes: usize, cuda: bool) -> f64 {
     if lanes == 0 {
         return 0.0;
     }
-    PROPOSE_COST + PROPOSE_PER_EXTRA_LANE_MS * (lanes.saturating_sub(1) as f64)
+    let extra_lanes = lanes.saturating_sub(1) as f64;
+    if cuda {
+        CUDA_PROPOSE_BASE_MS + CUDA_PROPOSE_PER_EXTRA_LANE_MS * extra_lanes
+    } else {
+        PROPOSE_COST + PROPOSE_PER_EXTRA_LANE_MS * extra_lanes
+    }
+}
+
+/// Cold-start proposal cost estimate (ms) for `lanes` batched DFlash2 lanes
+/// (Metal/default prior).
+pub fn prior_propose_ms(lanes: usize) -> f64 {
+    prior_propose_ms_for_backend(lanes, false)
 }
 
 /// Per-lane conditional keep probabilities `[p_0, ..., p_{cap-1}]` from the
@@ -228,7 +270,23 @@ pub struct WaveLaneSpec<'a> {
 struct PendingVerifyWave {
     lanes: usize,
     total_rows: usize,
+    ctx_len: usize,
     started_at: Instant,
+}
+
+/// Per-context-bucket wave verify cost & observation EMAs for `L in 1..=MAX_LANES`
+/// so shifting from `<=2K` -> `2K..16K` -> `16K..64K` -> `>64K` context never
+/// poisons multi-lane (or solo) verify curves across regimes.
+#[derive(Clone, Copy, Debug)]
+struct WaveCtxBucket {
+    /// `verify_ms[L][T]` for `L in 1..=MAX_LANES`, `T in 1..=MAX_WAVE_ROWS`.
+    verify_ms: [[f64; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
+    /// Whether `(L, T)` has ever been directly observed in this context bucket.
+    observed: [[bool; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
+    /// Prior-free per-`(L, T)` observation EMA (ms) in this context bucket.
+    obs_ema_ms: [[f64; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
+    /// Direct verify observation counts at `(L, T)` in this context bucket.
+    obs_count: [[u32; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
 }
 
 /// Per-context-bucket prior-free lane-1 verify observation EMAs so dense
@@ -328,19 +386,11 @@ impl TreeCostEnvOverrides {
 pub struct WaveCostModel {
     num_experts: usize,
     top_k: usize,
-    /// `verify_ms[L][T]` for `L in 1..=MAX_LANES`, `T in 1..=MAX_WAVE_ROWS`.
-    verify_ms: [[f64; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
-    /// Whether `(L, T)` has ever been directly observed (`false` = unvisited,
-    /// tracks bounded multiplicative load scaling; `true` = keeps its own EMA).
-    observed: [[bool; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
-    /// Prior-free per-`(L, T)` observation EMA (ms) for `L in 1..=MAX_LANES`,
-    /// `T in 1..=MAX_WAVE_ROWS`, avoiding cold-prior lag when calibrating both
-    /// solo verify trees (`L = 1`) and multi-lane live `(base, slope)` curves
-    /// (`L >= 2`).
-    obs_ema_ms: [[f64; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
-    /// Direct verify observation counts at `(L, T)`.
-    obs_count: [[u32; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
-    /// Context-regime-bucketed lane-1 verify EMAs
+    cuda: bool,
+    /// Context-regime-bucketed verify tables for `L in 1..=MAX_LANES`
+    /// (`0: <=2K`, `1: 2K..16K`, `2: 16K..64K`, `3: >64K`).
+    wave_ctx_buckets: [WaveCtxBucket; NUM_TREE_CTX_BUCKETS],
+    /// Context-regime-bucketed lane-1 solo verify-tree EMAs
     /// (`0: <=2K`, `1: 2K..16K`, `2: 16K..64K`, `3: >64K`).
     tree_ctx_buckets: [TreeCtxBucket; NUM_TREE_CTX_BUCKETS],
     /// `propose_ms[L]` for `L in 1..=MAX_LANES`.
@@ -359,7 +409,7 @@ impl Default for WaveCostModel {
 }
 
 impl WaveCostModel {
-    fn max_rows_for_lanes(lanes: usize) -> usize {
+    fn storage_max_rows_for_lanes(lanes: usize) -> usize {
         if lanes == 1 {
             MAX_WAVE_ROWS
         } else {
@@ -367,38 +417,57 @@ impl WaveCostModel {
         }
     }
 
+    /// Runtime wave row ceiling for this model's backend (`32` on CUDA, `16` on Metal).
+    #[inline]
+    pub fn max_wave_rows(&self) -> usize {
+        super::super::lanes::verify_lane_max_total_rows_for(self.cuda)
+    }
+
     pub fn new() -> Self {
-        Self::with_moe(DEFAULT_MOE_NUM_EXPERTS, DEFAULT_MOE_TOP_K)
+        Self::with_moe_for_backend(DEFAULT_MOE_NUM_EXPERTS, DEFAULT_MOE_TOP_K, false)
     }
 
     pub(super) fn for_config(config: &super::super::Config) -> Self {
-        Self::with_moe(config.num_experts, config.num_experts_per_tok)
+        let cuda = super::super::super::cuda_qwen4_fast_enabled();
+        Self::with_moe_for_backend(config.num_experts, config.num_experts_per_tok, cuda)
     }
 
     pub fn with_moe(num_experts: usize, top_k: usize) -> Self {
+        Self::with_moe_for_backend(num_experts, top_k, false)
+    }
+
+    pub fn with_moe_cuda(num_experts: usize, top_k: usize) -> Self {
+        Self::with_moe_for_backend(num_experts, top_k, true)
+    }
+
+    pub fn with_moe_for_backend(num_experts: usize, top_k: usize, cuda: bool) -> Self {
         let num_experts = num_experts.max(1);
         let top_k = top_k.clamp(1, num_experts);
         let is_default_moe = num_experts == DEFAULT_MOE_NUM_EXPERTS && top_k == DEFAULT_MOE_TOP_K;
         let mut verify_ms = [[0.0f64; MAX_WAVE_ROWS + 1]; MAX_LANES + 1];
         let mut propose_ms = [0.0f64; MAX_LANES + 1];
         for l in 1..=MAX_LANES {
-            propose_ms[l] = prior_propose_ms(l);
-            let max_t = Self::max_rows_for_lanes(l);
+            propose_ms[l] = prior_propose_ms_for_backend(l, cuda);
+            let max_t = Self::storage_max_rows_for_lanes(l);
             for t in 1..=max_t {
-                verify_ms[l][t] = if is_default_moe && l == 1 && t <= DRAFT_VERIFY_ROWS {
+                verify_ms[l][t] = if !cuda && is_default_moe && l == 1 && t <= DRAFT_VERIFY_ROWS {
                     VERIFY_COST[t]
                 } else {
-                    prior_verify_ms_for(l, t, num_experts, top_k)
+                    prior_verify_ms_for_backend(l, t, num_experts, top_k, cuda)
                 };
             }
         }
-        Self {
-            num_experts,
-            top_k,
+        let initial_bucket = WaveCtxBucket {
             verify_ms,
             observed: [[false; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
             obs_ema_ms: [[0.0; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
             obs_count: [[0; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
+        };
+        Self {
+            num_experts,
+            top_k,
+            cuda,
+            wave_ctx_buckets: [initial_bucket; NUM_TREE_CTX_BUCKETS],
             tree_ctx_buckets: [TreeCtxBucket::empty(); NUM_TREE_CTX_BUCKETS],
             propose_ms,
             lane1_propose_ema_ms: 0.0,
@@ -468,7 +537,7 @@ impl WaveCostModel {
             // geometry-calibrated cold slope/base ratio (`0.026` dense,
             // `0.045` sparse_mid, `0.060` sparse_long, `0.055` sparse_xlong
             // for compact Metal MoE; `~0.073` for 512E Flash-Next).
-            let total_1 = self.verify_ms[1][1] + p1;
+            let total_1 = self.wave_ctx_buckets[bucket_idx].verify_ms[1][1] + p1;
             let base = (total_1 / (1.0 + prior_ratio)).max(1.0);
             let slope = (base * prior_ratio).max(0.05);
             (base, slope)
@@ -641,7 +710,14 @@ impl WaveCostModel {
 
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn verify_cost(&self, lanes: usize, total_rows: usize) -> f64 {
-        self.verify_ms
+        self.verify_cost_for_ctx(lanes, total_rows, 0)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn verify_cost_for_ctx(&self, lanes: usize, total_rows: usize, ctx_len: usize) -> f64 {
+        let bucket = &self.wave_ctx_buckets[tree_ctx_bucket(ctx_len)];
+        bucket
+            .verify_ms
             .get(lanes)
             .and_then(|row| row.get(total_rows))
             .copied()
@@ -677,24 +753,31 @@ impl WaveCostModel {
 
     /// Cold prior for `(lanes, total_rows)` (`VERIFY_COST[T]` at `L = 1` for Flash-Next).
     fn base_prior(&self, lanes: usize, total_rows: usize) -> f64 {
-        if self.num_experts == DEFAULT_MOE_NUM_EXPERTS
+        if !self.cuda
+            && self.num_experts == DEFAULT_MOE_NUM_EXPERTS
             && self.top_k == DEFAULT_MOE_TOP_K
             && lanes == 1
             && total_rows <= DRAFT_VERIFY_ROWS
         {
             VERIFY_COST[total_rows]
         } else {
-            prior_verify_ms_for(lanes, total_rows, self.num_experts, self.top_k)
+            prior_verify_ms_for_backend(lanes, total_rows, self.num_experts, self.top_k, self.cuda)
         }
     }
 
     /// Fit a 2-parameter live linear curve `(obs_base, slope, fit_weight, mean_ratio)`
-    /// across directly observed widths for a multi-lane row (`lanes >= 2`) once
+    /// across directly observed widths for `lanes` inside `bucket_idx` once
     /// observed widths span at least [`MIN_WAVE_SLOPE_SPAN`] rows.
-    fn fit_wave_line(&self, lanes: usize, max_rows: usize) -> Option<(f64, f64, f64, f64)> {
-        if !(2..=MAX_LANES).contains(&lanes) {
+    fn fit_wave_line_for_bucket(
+        &self,
+        bucket_idx: usize,
+        lanes: usize,
+        max_rows: usize,
+    ) -> Option<(f64, f64, f64, f64)> {
+        if !(1..=MAX_LANES).contains(&lanes) {
             return None;
         }
+        let bucket = &self.wave_ctx_buckets[bucket_idx];
         let mut min_t = usize::MAX;
         let mut max_t = 0usize;
         let mut w_sum = 0.0f64;
@@ -702,7 +785,7 @@ impl WaveCostModel {
         let mut wv_sum = 0.0f64;
         let mut wp_sum = 0.0f64;
         for t in 1..=max_rows {
-            let count = self.obs_count[lanes][t];
+            let count = bucket.obs_count[lanes][t];
             if count == 0 {
                 continue;
             }
@@ -711,7 +794,7 @@ impl WaveCostModel {
             let w = f64::from(count.min(8));
             w_sum += w;
             wt_sum += w * (t as f64);
-            wv_sum += w * self.obs_ema_ms[lanes][t];
+            wv_sum += w * bucket.obs_ema_ms[lanes][t];
             wp_sum += w * self.base_prior(lanes, t);
         }
         let span = max_t.saturating_sub(min_t);
@@ -729,13 +812,13 @@ impl WaveCostModel {
         let mut s_tt = 0.0f64;
         let mut s_tv = 0.0f64;
         for t in min_t..=max_rows.min(max_t) {
-            let count = self.obs_count[lanes][t];
+            let count = bucket.obs_count[lanes][t];
             if count == 0 {
                 continue;
             }
             let w = f64::from(count.min(8));
             let dt = (t as f64) - t_bar;
-            let dv = self.obs_ema_ms[lanes][t] - obs_v_bar;
+            let dv = bucket.obs_ema_ms[lanes][t] - obs_v_bar;
             s_tt += w * dt * dt;
             s_tv += w * dt * dv;
         }
@@ -748,12 +831,33 @@ impl WaveCostModel {
             scaled_prior_slope
         };
         let min_slope = (obs_v_bar / t_bar.max(1.0) * 0.01).max(0.05);
-        let max_slope = (0.75 * obs_v_bar / t_bar.max(1.0)).max(min_slope);
+        let mut max_slope = (0.75 * obs_v_bar / t_bar.max(1.0)).max(min_slope);
+        let ar_observed = bucket.obs_count[lanes][lanes] > 0;
+        if !ar_observed && t_bar > (lanes as f64) && prior_bar > MIN_SAMPLE_MS {
+            // Anchor unobserved AR (`T = L`) against the scaled cold-prior ratio
+            // so narrow/noisy wide-only OLS cannot extrapolate `ar_ms` far below
+            // real AR latency and trigger bogus `[1; n]` collapses.
+            let prior_ar = self.base_prior(lanes, lanes);
+            let ar_floor = (obs_v_bar * (prior_ar / prior_bar) * 0.80)
+                .max(0.25 * obs_v_bar)
+                .max(MIN_SAMPLE_MS);
+            if obs_v_bar > ar_floor {
+                let ar_max_slope =
+                    ((obs_v_bar - ar_floor) / (t_bar - (lanes as f64))).max(min_slope);
+                max_slope = max_slope.min(ar_max_slope);
+            }
+        }
         let clamped_fitted = fitted_slope.clamp(min_slope, max_slope);
-        let min_end_count = self.obs_count[lanes][min_t].min(self.obs_count[lanes][max_t]);
+        let min_end_count = bucket.obs_count[lanes][min_t].min(bucket.obs_count[lanes][max_t]);
         let fit_weight = f64::from(min_end_count.min(2)) / 2.0;
-        let slope = (fit_weight * clamped_fitted
-            + (1.0 - fit_weight) * scaled_prior_slope.min(max_slope))
+        let span_weight = if !ar_observed && span < MIN_WAVE_FULL_SLOPE_SPAN {
+            (span as f64) / (MIN_WAVE_FULL_SLOPE_SPAN as f64)
+        } else {
+            1.0
+        };
+        let slope_weight = fit_weight * span_weight;
+        let slope = (slope_weight * clamped_fitted
+            + (1.0 - slope_weight) * scaled_prior_slope.min(max_slope))
         .max(0.05);
         let obs_base = (obs_v_bar - slope * t_bar)
             .max(0.25 * obs_v_bar)
@@ -761,24 +865,39 @@ impl WaveCostModel {
         Some((obs_base, slope, fit_weight, mean_ratio))
     }
 
-    /// Effective monotonic verify cost vector for `lanes` (`1..=max_rows`).
-    /// For `L >= 2`, once observed widths span `>= MIN_WAVE_SLOPE_SPAN`, blends
-    /// directly observed widths toward their prior-free `obs_ema_ms` and
-    /// interpolates unvisited widths smoothly along the live `(base, slope)` fit.
-    fn effective_verify_row(&self, lanes: usize, max_rows: usize) -> [f64; MAX_WAVE_ROWS + 1] {
-        let Some((obs_base, slope, fit_weight, mean_ratio)) = self.fit_wave_line(lanes, max_rows)
+    /// Effective monotonic verify cost vector for `lanes` (`1..=max_rows`) in
+    /// `ctx_len`'s bucket. Once observed widths span `>= MIN_WAVE_SLOPE_SPAN`,
+    /// blends directly observed widths toward their prior-free `obs_ema_ms`
+    /// weighted by each cell's own sample count and interpolates unvisited
+    /// widths smoothly along the live `(base, slope)` fit.
+    fn effective_verify_row_for_ctx(
+        &self,
+        lanes: usize,
+        max_rows: usize,
+        ctx_len: usize,
+    ) -> [f64; MAX_WAVE_ROWS + 1] {
+        let bucket_idx = tree_ctx_bucket(ctx_len);
+        let bucket = &self.wave_ctx_buckets[bucket_idx];
+        let Some((obs_base, slope, fit_weight, mean_ratio)) =
+            self.fit_wave_line_for_bucket(bucket_idx, lanes, max_rows)
         else {
-            return self.verify_ms[lanes];
+            return bucket.verify_ms[lanes];
         };
         let mut row = [0.0f64; MAX_WAVE_ROWS + 1];
         for t in 1..=max_rows {
-            let val = if self.obs_count[lanes][t] > 0 {
-                fit_weight * self.obs_ema_ms[lanes][t]
-                    + (1.0 - fit_weight) * self.verify_ms[lanes][t]
+            let fitted = obs_base + slope * (t as f64);
+            let prior_scaled = self.base_prior(lanes, t) * mean_ratio;
+            let line_val = fit_weight * fitted + (1.0 - fit_weight) * prior_scaled;
+            let count = bucket.obs_count[lanes][t];
+            let val = if count > 0 {
+                // Smooth low-count cells (`count == 1` -> `0.0`, `count == 2` -> `0.5`,
+                // `count >= 3` -> `1.0`, capped by `fit_weight`) toward the fitted line
+                // so a single noisy interior sample (e.g. a WDDM/KV-grow stall) cannot
+                // punch a fake cliff and drag all wider widths up via the monotonic clamp.
+                let cell_w = (f64::from(count.saturating_sub(1).min(2)) / 2.0).min(fit_weight);
+                cell_w * bucket.obs_ema_ms[lanes][t] + (1.0 - cell_w) * line_val
             } else {
-                let fitted = obs_base + slope * (t as f64);
-                let prior_scaled = self.base_prior(lanes, t) * mean_ratio;
-                fit_weight * fitted + (1.0 - fit_weight) * prior_scaled
+                line_val
             };
             row[t] = val.clamp(MIN_SAMPLE_MS, MAX_SAMPLE_MS);
         }
@@ -792,11 +911,21 @@ impl WaveCostModel {
 
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn effective_verify_cost(&self, lanes: usize, total_rows: usize) -> f64 {
+        self.effective_verify_cost_for_ctx(lanes, total_rows, 0)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn effective_verify_cost_for_ctx(
+        &self,
+        lanes: usize,
+        total_rows: usize,
+        ctx_len: usize,
+    ) -> f64 {
         if !(1..=MAX_LANES).contains(&lanes) {
             return 0.0;
         }
-        let max_rows = Self::max_rows_for_lanes(lanes);
-        self.effective_verify_row(lanes, max_rows)
+        let max_rows = Self::storage_max_rows_for_lanes(lanes);
+        self.effective_verify_row_for_ctx(lanes, max_rows, ctx_len)
             .get(total_rows)
             .copied()
             .unwrap_or(0.0)
@@ -809,10 +938,9 @@ impl WaveCostModel {
     }
 
     /// Record an observed verify wall time (ms) for `(lanes, total_rows)` at
-    /// context length `ctx_len`, bucketing lane-1 solo tree observations by
-    /// context regime (`0: <= 2048`, `1: 2049..=16384`, `2: 16385..=65536`,
-    /// `3: > 65536`) and resetting stale bucket EMAs when a new sample shifts
-    /// `> 35%` from the bucket's expected latency at `total_rows`.
+    /// context length `ctx_len`, bucketing BOTH lane-1 solo tree observations
+    /// and `L = 1..=4` wave verify tables by context regime (`0: <= 2048`,
+    /// `1: 2049..=16384`, `2: 16385..=65536`, `3: > 65536`).
     pub fn observe_verify_ctx(
         &mut self,
         lanes: usize,
@@ -826,12 +954,12 @@ impl WaveCostModel {
         {
             return;
         }
-        let max_rows = Self::max_rows_for_lanes(lanes);
+        let max_rows = Self::storage_max_rows_for_lanes(lanes);
         if !(1..=max_rows).contains(&total_rows) {
             return;
         }
+        let bucket_idx = tree_ctx_bucket(ctx_len);
         if lanes == 1 {
-            let bucket_idx = tree_ctx_bucket(ctx_len);
             let bucket = &mut self.tree_ctx_buckets[bucket_idx];
             // Only trigger a >35% regime-shift reset against an already-measured
             // width EMA; comparing a first observation at a new exploratory width
@@ -855,42 +983,53 @@ impl WaveCostModel {
             };
             bucket.obs_count[total_rows] = b_count.saturating_add(1);
         }
-        let count = self.obs_count[lanes][total_rows];
-        let obs_alpha = (1.0 / f64::from(count.saturating_add(1))).max(EMA_ALPHA);
-        self.obs_ema_ms[lanes][total_rows] = if count == 0 {
-            elapsed_ms
-        } else {
-            (1.0 - obs_alpha) * self.obs_ema_ms[lanes][total_rows] + obs_alpha * elapsed_ms
-        };
-        self.obs_count[lanes][total_rows] = count.saturating_add(1);
 
         let prior_obs = self.base_prior(lanes, total_rows);
-        let before = self.verify_ms[lanes][total_rows];
-        let updated = (1.0 - EMA_ALPHA) * before + EMA_ALPHA * elapsed_ms;
+        let updated = {
+            let bucket = &mut self.wave_ctx_buckets[bucket_idx];
+            let count = bucket.obs_count[lanes][total_rows];
+            let alpha = (1.0 / f64::from(count.saturating_add(1))).max(EMA_ALPHA);
+            // Prior-free initialization on the first direct observation of
+            // `(lanes, total_rows)` in this context bucket (`count == 0` ->
+            // `alpha = 1.0`), decaying smoothly to `EMA_ALPHA` (0.15).
+            let next_val = if count == 0 {
+                elapsed_ms
+            } else {
+                (1.0 - alpha) * bucket.verify_ms[lanes][total_rows] + alpha * elapsed_ms
+            };
+            bucket.obs_ema_ms[lanes][total_rows] = if count == 0 {
+                elapsed_ms
+            } else {
+                (1.0 - alpha) * bucket.obs_ema_ms[lanes][total_rows] + alpha * elapsed_ms
+            };
+            bucket.obs_count[lanes][total_rows] = count.saturating_add(1);
+            bucket.verify_ms[lanes][total_rows] = next_val;
+            bucket.observed[lanes][total_rows] = true;
+            next_val
+        };
         let load_ratio = if prior_obs > MIN_SAMPLE_MS {
             (updated / prior_obs).clamp(PROPAGATE_MIN_RATIO, PROPAGATE_MAX_RATIO)
         } else {
             1.0
         };
-        self.verify_ms[lanes][total_rows] = updated;
-        self.observed[lanes][total_rows] = true;
 
-        let live_fit = self.fit_wave_line(lanes, max_rows);
+        let live_fit = self.fit_wave_line_for_bucket(bucket_idx, lanes, max_rows);
         for t in 1..=max_rows {
-            if t == total_rows || self.observed[lanes][t] {
+            if t == total_rows || self.wave_ctx_buckets[bucket_idx].observed[lanes][t] {
                 continue;
             }
-            self.verify_ms[lanes][t] =
+            let prior_t = self.base_prior(lanes, t);
+            self.wave_ctx_buckets[bucket_idx].verify_ms[lanes][t] =
                 if let Some((obs_base, slope, fit_weight, mean_ratio)) = live_fit {
                     let fitted = obs_base + slope * (t as f64);
-                    let prior_scaled = self.base_prior(lanes, t) * mean_ratio;
+                    let prior_scaled = prior_t * mean_ratio;
                     (fit_weight * fitted + (1.0 - fit_weight) * prior_scaled)
                         .clamp(MIN_SAMPLE_MS, MAX_SAMPLE_MS)
                 } else {
-                    (self.base_prior(lanes, t) * load_ratio).clamp(MIN_SAMPLE_MS, MAX_SAMPLE_MS)
+                    (prior_t * load_ratio).clamp(MIN_SAMPLE_MS, MAX_SAMPLE_MS)
                 };
         }
-        let row = &mut self.verify_ms[lanes];
+        let row = &mut self.wave_ctx_buckets[bucket_idx].verify_ms[lanes];
         for t in (total_rows + 1)..=max_rows {
             if row[t] < row[t - 1] {
                 row[t] = row[t - 1];
@@ -928,22 +1067,36 @@ impl WaveCostModel {
         self.observe_propose(lanes, elapsed_ms);
     }
 
-    /// Record the start of an actual executed verify wave (`verify_mtp`) with
-    /// its true lane count (including anchor-only peers) and total verified rows.
+    /// Record the start of an actual executed verify wave (`verify_mtp`) in
+    /// context bucket 0 (delegates to [`Self::start_verify_wave_ctx`]).
     pub fn start_verify_wave(
         &mut self,
         actual_lanes: usize,
         actual_total_rows: usize,
         now: Instant,
     ) {
+        self.start_verify_wave_ctx(actual_lanes, actual_total_rows, 0, now);
+    }
+
+    /// Record the start of an actual executed verify wave (`verify_mtp`) with
+    /// its true lane count (including anchor-only peers), total verified rows,
+    /// and maximum lane context length (`max_ctx_len`).
+    pub fn start_verify_wave_ctx(
+        &mut self,
+        actual_lanes: usize,
+        actual_total_rows: usize,
+        max_ctx_len: usize,
+        now: Instant,
+    ) {
         self.pending_propose = None;
-        let max_rows = (actual_lanes * MAX_ROWS_PER_LANE).min(MAX_WAVE_ROWS);
+        let max_rows = Self::storage_max_rows_for_lanes(actual_lanes);
         if (1..=MAX_LANES).contains(&actual_lanes)
             && (actual_lanes..=max_rows).contains(&actual_total_rows)
         {
             self.pending_verify = Some(PendingVerifyWave {
                 lanes: actual_lanes,
                 total_rows: actual_total_rows,
+                ctx_len: max_ctx_len,
                 started_at: now,
             });
         } else {
@@ -958,8 +1111,9 @@ impl WaveCostModel {
     }
 
     /// Complete the in-flight verify wave at the `commit_mtp` host boundary and
-    /// fold its elapsed wall time into `verify_ms[actual_lanes][actual_total_rows]`,
-    /// independent of how many lanes committed `keep > 0` taps.
+    /// fold its elapsed wall time into `wave_ctx_buckets[ctx_bucket]` for
+    /// `(actual_lanes, actual_total_rows)`, independent of how many lanes
+    /// committed `keep > 0` taps.
     pub fn complete_verify_wave(&mut self, now: Instant) {
         let Some(pending) = self.pending_verify.take() else {
             return;
@@ -968,43 +1122,91 @@ impl WaveCostModel {
             .saturating_duration_since(pending.started_at)
             .as_secs_f64()
             * 1e3;
-        self.observe_verify(pending.lanes, pending.total_rows, elapsed_ms);
+        self.observe_verify_ctx(
+            pending.lanes,
+            pending.total_rows,
+            elapsed_ms,
+            pending.ctx_len,
+        );
+    }
+
+    /// Solo (`L = 1`) adaptive verify row count (`1..=ceiling`, capped at
+    /// [`DRAFT_VERIFY_ROWS`]) using this model's `L = 1` curve and `propose_ms[1]`
+    /// in `ctx_len`'s context bucket.
+    pub fn next_verify_rows_for_ctx(
+        &self,
+        confidence: Option<&[f32]>,
+        record: &super::DraftRecord,
+        ceiling: usize,
+        ctx_len: usize,
+    ) -> usize {
+        let cap = ceiling.min(DRAFT_VERIFY_ROWS).saturating_sub(1);
+        let spec = WaveLaneSpec {
+            kept: record.kept,
+            confidence,
+            cap,
+            adaptive: true,
+        };
+        self.select_wave_rows_for_ctx(std::slice::from_ref(&spec), ctx_len)
+            .first()
+            .copied()
+            .unwrap_or(1)
+    }
+
+    /// Jointly select per-lane verify row counts `[r_0, ..., r_{L-1}]` in
+    /// context bucket 0 (delegates to [`Self::select_wave_rows_for_ctx`]).
+    pub fn select_wave_rows(&self, lanes: &[WaveLaneSpec<'_>]) -> Vec<usize> {
+        self.select_wave_rows_for_ctx(lanes, 0)
     }
 
     /// Jointly select per-lane verify row counts `[r_0, ..., r_{L-1}]` (each in
     /// `1..=cap_i + 1`, capped at [`DRAFT_VERIFY_ROWS`]), charging full
-    /// `propose_ms[L]` against speculative shapes (used pre-propose when
-    /// deciding whether to run `propose_with_batched` at all).
-    ///
-    /// - For `L == 1`, delegates to the exact single-lane rule (`VERIFY_COST` /
-    ///   `PROPOSE_COST`) so 1L tests remain bit-identical and deterministic.
-    /// - For `L >= 2`, allocates ragged draft lengths jointly across adaptive
-    ///   lanes against the live-fitted verify curve and `propose_ms[L]`,
-    ///   holding any fixed-depth (`adaptive == false`) lanes pinned at
-    ///   `cap_i + 1` rows.
-    pub fn select_wave_rows(&self, lanes: &[WaveLaneSpec<'_>]) -> Vec<usize> {
-        self.select_wave_rows_with_propose(lanes, false)
+    /// `propose_ms[L]` against speculative shapes in `ctx_len`'s context bucket.
+    pub fn select_wave_rows_for_ctx(
+        &self,
+        lanes: &[WaveLaneSpec<'_>],
+        ctx_len: usize,
+    ) -> Vec<usize> {
+        self.select_wave_rows_with_propose(lanes, false, ctx_len)
+    }
+
+    /// Jointly select per-lane verify row counts AFTER `propose_with_batched`
+    /// has already executed in context bucket 0 (delegates to
+    /// [`Self::select_wave_rows_sunk_for_ctx`]).
+    pub fn select_wave_rows_sunk(&self, lanes: &[WaveLaneSpec<'_>]) -> Vec<usize> {
+        self.select_wave_rows_sunk_for_ctx(lanes, 0)
     }
 
     /// Jointly select per-lane verify row counts AFTER `propose_with_batched`
     /// has already executed: treats `propose_ms = 0.0` (sunk cost!) so already-
     /// computed drafts that beat `L / verify[L][L] * MINIMUM_SPEEDUP` are never
     /// discarded back to `[1; n]`.
-    pub fn select_wave_rows_sunk(&self, lanes: &[WaveLaneSpec<'_>]) -> Vec<usize> {
-        self.select_wave_rows_with_propose(lanes, true)
+    pub fn select_wave_rows_sunk_for_ctx(
+        &self,
+        lanes: &[WaveLaneSpec<'_>],
+        ctx_len: usize,
+    ) -> Vec<usize> {
+        self.select_wave_rows_with_propose(lanes, true, ctx_len)
     }
 
     fn select_wave_rows_with_propose(
         &self,
         lanes: &[WaveLaneSpec<'_>],
         sunk_propose: bool,
+        ctx_len: usize,
     ) -> Vec<usize> {
         let n = lanes.len();
         if n == 0 {
             return Vec::new();
         }
         if n == 1 || n > MAX_LANES {
-            let propose_ms = if sunk_propose { 0.0 } else { PROPOSE_COST };
+            let propose_ms = if sunk_propose {
+                0.0
+            } else {
+                self.propose_ms[1]
+            };
+            let verify_row = self.effective_verify_row_for_ctx(1, MAX_ROWS_PER_LANE, ctx_len);
+            let ar_ms = verify_row[1];
             return lanes
                 .iter()
                 .map(|spec| {
@@ -1013,7 +1215,7 @@ impl WaveCostModel {
                         return max_rows;
                     }
                     let cond = conditional_probs(&spec.kept, spec.confidence, spec.cap);
-                    let costs: Vec<Option<f64>> = VERIFY_COST
+                    let costs: Vec<Option<f64>> = verify_row[..=max_rows]
                         .iter()
                         .map(|&cost| (cost > 0.0).then_some(cost))
                         .collect();
@@ -1021,7 +1223,7 @@ impl WaveCostModel {
                         &[cond.as_slice()],
                         &costs,
                         propose_ms,
-                        VERIFY_COST[1],
+                        ar_ms,
                         MINIMUM_SPEEDUP,
                     )
                     .and_then(|lengths| lengths.first().copied())
@@ -1030,7 +1232,7 @@ impl WaveCostModel {
                 .collect();
         }
 
-        let max_t = (n * MAX_ROWS_PER_LANE).min(MAX_WAVE_ROWS);
+        let max_t = (n * MAX_ROWS_PER_LANE).min(self.max_wave_rows());
 
         if lanes.iter().all(|spec| !spec.adaptive) {
             let mut rows: Vec<usize> = lanes
@@ -1064,7 +1266,7 @@ impl WaveCostModel {
         } else {
             self.propose_ms[n]
         };
-        let verify_row = self.effective_verify_row(n, max_t);
+        let verify_row = self.effective_verify_row_for_ctx(n, max_t, ctx_len);
 
         // Pure adaptive wave: invoke the shared engine optimizer directly.
         if lanes.iter().all(|spec| spec.adaptive) {

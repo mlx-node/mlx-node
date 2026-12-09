@@ -248,12 +248,97 @@ pub fn sdpa_draft_masked(
     }
 }
 
-/// Batched DFlash2 Metal NAX attention (`N in 1..=8`, `Q == 8`, `D == 128`,
-/// BF16): runs ONE split + ONE reduce dispatch across all `N` lanes with
-/// heterogeneous per-lane KV lengths and optional masks, returning token-major
-/// `[N, 8, HQ * 128]` directly (zero transpose, zero cross-lane concat).
-/// Returns `Ok(None)` when unsupported or on non-Metal backends so callers
-/// fall back cleanly to the per-lane loop.
+unsafe extern "C" {
+    fn mlx_sdpa_tc_few_batched_bthd_cuda(
+        q: *mut mlx_sys::mlx_array,
+        keys: *const *mut mlx_sys::mlx_array,
+        values: *const *mut mlx_sys::mlx_array,
+        masks: *const *mut mlx_sys::mlx_array,
+        num_lanes: i32,
+        scale: f32,
+    ) -> *mut mlx_sys::mlx_array;
+}
+
+#[inline]
+fn sdpa_draft_masked_batched_cuda(
+    queries: &MxArray,
+    keys: &[&MxArray],
+    values: &[&MxArray],
+    masks: &[Option<&MxArray>],
+    scale: f32,
+) -> Result<Option<MxArray>> {
+    let n = keys.len();
+    if n == 0 || n > 8 || values.len() != n || masks.len() != n {
+        return Ok(None);
+    }
+    if queries.ndim()? != 4
+        || queries.shape_at(0)? as usize != n
+        || queries.dtype()? != crate::array::DType::BFloat16
+    {
+        return Ok(None);
+    }
+    let num_heads = queries.shape_at(1)?;
+    let seq_len = queries.shape_at(2)?;
+    let head_dim = queries.shape_at(3)?;
+    if !(1..=16).contains(&seq_len) || !(head_dim == 128 || head_dim == 256) || keys[0].ndim()? != 4
+    {
+        return Ok(None);
+    }
+    let num_kv_heads = keys[0].shape_at(1)?;
+    if num_kv_heads <= 0 || num_heads < num_kv_heads || num_heads % num_kv_heads != 0 {
+        return Ok(None);
+    }
+    let gqa = num_heads / num_kv_heads;
+    let m = gqa * seq_len;
+    let ok_single = (1..=96).contains(&m);
+    let ok_two_tile = seq_len > 8 && gqa * 8 <= 96;
+    if !ok_single && !ok_two_tile {
+        return Ok(None);
+    }
+    let mut k_ptrs = [std::ptr::null_mut(); 8];
+    let mut v_ptrs = [std::ptr::null_mut(); 8];
+    let mut m_ptrs = [std::ptr::null_mut(); 8];
+    for i in 0..n {
+        if keys[i].dtype()? != crate::array::DType::BFloat16
+            || values[i].dtype()? != crate::array::DType::BFloat16
+        {
+            return Ok(None);
+        }
+        k_ptrs[i] = keys[i].as_raw_ptr();
+        v_ptrs[i] = values[i].as_raw_ptr();
+        // Rust `DType` has no `Bool` variant; C++ enforces `mask.dtype() == bool_`.
+        m_ptrs[i] = masks[i].map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    }
+    let handle = unsafe {
+        mlx_sdpa_tc_few_batched_bthd_cuda(
+            queries.as_raw_ptr(),
+            k_ptrs.as_ptr(),
+            v_ptrs.as_ptr(),
+            m_ptrs.as_ptr(),
+            n as i32,
+            scale,
+        )
+    };
+    if handle.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(MxArray::from_handle(
+            handle,
+            "dflash2 sdpa_tc_few_batched_bthd_cuda",
+        )?))
+    }
+}
+
+/// Batched DFlash2 draft attention (`N in 1..=8`, BF16):
+/// - Metal: NAX tensor-op (`Q == 8`, `D == 128`) running ONE split + ONE reduce
+///   dispatch across all `N` lanes with heterogeneous per-lane KV lengths and
+///   optional masks, returning token-major `[N, 8, HQ * 128]` directly.
+/// - CUDA: Tensor-Core split-KV Flash-Decoding (`Q in 1..=16`, `D in {128, 256}`)
+///   running ONE split + ONE reduce dispatch across all `N` lanes with per-lane
+///   KV pointers/lengths/splits and optional bool masks, returning token-major
+///   `[N, Q, HQ * D]` directly (zero slice, zero transpose, zero cross-lane concat).
+///
+/// Returns `Ok(None)` when unsupported or on CPU so callers fall back cleanly.
 #[inline]
 pub fn sdpa_draft_masked_batched(
     queries: &MxArray,
@@ -272,7 +357,10 @@ pub fn sdpa_draft_masked_batched(
             scale,
             tensor_attention_enabled,
         ),
-        ActiveBackend::CudaGpu | ActiveBackend::Cpu => Ok(None),
+        ActiveBackend::CudaGpu => {
+            sdpa_draft_masked_batched_cuda(queries, keys, values, masks, scale)
+        }
+        ActiveBackend::Cpu => Ok(None),
     }
 }
 

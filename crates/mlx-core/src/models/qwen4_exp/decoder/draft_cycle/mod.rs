@@ -1785,14 +1785,20 @@ impl DraftSlot {
     }
 
     /// Record the start of an actual executed verify wave (`verify_mtp`) with
-    /// its true lane count (including anchor-only peers) and total verified rows.
+    /// its true lane count (including anchor-only peers), total verified rows,
+    /// and maximum lane context length (`max_ctx_len`).
     pub(in super::super) fn note_verify_wave_start(
         &mut self,
         actual_lanes: usize,
         actual_total_rows: usize,
+        max_ctx_len: usize,
     ) {
-        self.cost_model
-            .start_verify_wave(actual_lanes, actual_total_rows, Instant::now());
+        self.cost_model.start_verify_wave_ctx(
+            actual_lanes,
+            actual_total_rows,
+            max_ctx_len,
+            Instant::now(),
+        );
     }
 
     /// Record completion of the in-flight verify wave at the `commit_mtp` host
@@ -2430,14 +2436,16 @@ impl super::super::Inner {
     }
 
     /// Record the start of an actual executed verify wave (`verify_mtp`) with
-    /// its true lane count (including anchor-only peers) and total verified rows.
+    /// its true lane count (including anchor-only peers), total verified rows,
+    /// and maximum lane context length (`max_ctx_len`).
     pub(in super::super) fn note_verify_wave_start(
         &mut self,
         actual_lanes: usize,
         actual_total_rows: usize,
+        max_ctx_len: usize,
     ) {
         if let Some(slot) = self.draft.as_mut() {
-            slot.note_verify_wave_start(actual_lanes, actual_total_rows);
+            slot.note_verify_wave_start(actual_lanes, actual_total_rows, max_ctx_len);
         }
     }
 
@@ -2556,6 +2564,7 @@ impl super::super::Inner {
         #[cfg(not(any(test, feature = "test-hooks")))]
         let keep_device_sparse = true;
         let limit = (cap > 0 && cap < DFLASH2_DRAFT_PROPOSALS).then_some(cap);
+        let propose_started = Instant::now();
         let (block, captured_ctx) = self
             .draft_stepper(cap + 1)
             .and_then(|stepper| {
@@ -2576,14 +2585,47 @@ impl super::super::Inner {
                 Ok((block, snap))
             })
             .map_err(failed)?;
+        let propose_elapsed_ms = propose_started.elapsed().as_secs_f64() * 1e3;
         let slot = self
             .draft
             .as_mut()
             .ok_or_else(|| failed(Error::from_reason("the draft went away")))?;
-        let lane = slot
-            .lanes
-            .get_mut(&seq)
-            .ok_or_else(|| failed(Error::from_reason("the draft lane went away")))?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        let use_static_rule = slot.forced.is_some();
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let use_static_rule = false;
+        if !use_static_rule {
+            slot.cost_model.observe_propose(1, propose_elapsed_ms);
+        }
+        let (rows, block, lane_kept) = {
+            #[cfg(any(test, feature = "test-hooks"))]
+            let block = match slot.confidence.clone() {
+                Some(confidence) => Proposed {
+                    confidence: Some(confidence),
+                    ..block
+                },
+                None => block,
+            };
+            let lane = slot
+                .lanes
+                .get(&seq)
+                .ok_or_else(|| failed(Error::from_reason("the draft lane went away")))?;
+            let rows = if rule {
+                if use_static_rule {
+                    next_verify_rows(block.confidence.as_deref(), &lane.record, cap + 1)
+                } else {
+                    slot.cost_model.next_verify_rows_for_ctx(
+                        block.confidence.as_deref(),
+                        &lane.record,
+                        cap + 1,
+                        row,
+                    )
+                }
+            } else {
+                cap + 1
+            };
+            (rows, block, lane.record.kept)
+        };
         #[cfg(any(test, feature = "test-hooks"))]
         if let Some(ctx) = captured_ctx {
             slot.captured_contexts.push(ctx);
@@ -2591,27 +2633,16 @@ impl super::super::Inner {
         #[cfg(not(any(test, feature = "test-hooks")))]
         let () = captured_ctx;
         #[cfg(any(test, feature = "test-hooks"))]
-        let block = match slot.confidence.clone() {
-            Some(confidence) => Proposed {
-                confidence: Some(confidence),
-                ..block
-            },
-            None => block,
-        };
-        let rows = if rule {
-            let rows = next_verify_rows(block.confidence.as_deref(), &lane.record, cap + 1);
-            #[cfg(any(test, feature = "test-hooks"))]
-            slot.chosen.push((
-                seq,
-                block.confidence.clone(),
-                lane.record.kept,
-                cap + 1,
-                rows,
-            ));
-            rows
-        } else {
-            cap + 1
-        };
+        if rule {
+            slot.chosen
+                .push((seq, block.confidence.clone(), lane_kept, cap + 1, rows));
+        }
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let _ = lane_kept;
+        let lane = slot
+            .lanes
+            .get_mut(&seq)
+            .ok_or_else(|| failed(Error::from_reason("the draft lane went away")))?;
         let temp = params
             .sampling_config
             .unwrap_or_default()
@@ -2788,7 +2819,7 @@ impl super::super::Inner {
 
         // Batch contiguous per-lane tap appends through ONE `append_batched`
         // K/V projection + ONE async flush barrier (or fused into `propose_with_batched`
-        // on Metal) across all ready lanes.
+        // on Metal and CUDA fast path) across all ready lanes.
         // Keep each lane's `pending_taps` intact until its append + flush
         // succeeds so any `append_batched` or `follow_batch` failure recovers
         // healthy peers cleanly via solo follow + propose.
@@ -2796,8 +2827,9 @@ impl super::super::Inner {
         let mut batch_append_ids: std::collections::HashSet<SeqId> =
             std::collections::HashSet::new();
         let mut follow_batch_failed = false;
-        let defer_follow_flush = crate::accelerator::metal_ops_available()
-            && crate::accelerator::supports_async_overlap();
+        let defer_follow_flush = (crate::accelerator::metal_ops_available()
+            && crate::accelerator::supports_async_overlap())
+            || super::super::cuda_qwen4_fast_enabled();
         if candidates.len() >= 2
             && let Some(slot) = self.draft.as_mut()
         {
@@ -2822,7 +2854,6 @@ impl super::super::Inner {
                     && lane.pending_taps[0].rows().ok() == Some(history.len() - base)
                     && lane.pending_taps[0].hidden.len() == expected_taps
                     && expected_taps > 0
-                    && !lane.context.will_overwrite_live_slots(history.len() - base)
                     && model
                         .validate_context_for_append(&lane.context, history.len() - base)
                         .is_ok()
@@ -3102,6 +3133,11 @@ impl super::super::Inner {
                         && p.frequency_penalty == 0.0
                 });
             let pre_rows: Option<Vec<usize>> = if any_lane_adaptive && !any_lane_uses_confidence {
+                let max_ctx_len = extracted
+                    .iter()
+                    .map(|(_, _, pos, ..)| *pos)
+                    .max()
+                    .unwrap_or(0);
                 let specs: Vec<WaveLaneSpec<'_>> = extracted
                     .iter()
                     .map(|(_, _, _, cap, rule, _, lane)| WaveLaneSpec {
@@ -3111,9 +3147,10 @@ impl super::super::Inner {
                         adaptive: *rule,
                     })
                     .collect();
-                self.draft
-                    .as_ref()
-                    .map(|slot| slot.cost_model.select_wave_rows(&specs))
+                self.draft.as_ref().map(|slot| {
+                    slot.cost_model
+                        .select_wave_rows_for_ctx(&specs, max_ctx_len)
+                })
             } else {
                 None
             };
@@ -3121,7 +3158,7 @@ impl super::super::Inner {
                 .as_ref()
                 .is_some_and(|rows| !rows.is_empty() && rows.iter().all(|&r| r <= 1))
             {
-                // Flush any Metal-deferred `append_batched` context arrays before
+                // Flush any deferred `append_batched` context arrays before
                 // exiting early without entering `propose_with_batched`.
                 let mut deferred_flush_failed = false;
                 if follow_batch_deferred {
@@ -3131,14 +3168,23 @@ impl super::super::Inner {
                             lane.context.collect_arrays(&mut arrays);
                         }
                     }
-                    if !arrays.is_empty()
-                        && MxArray::flush_graph_barrier_with_context(
-                            &arrays,
-                            "qwen4::draft::follow_batch",
-                        )
-                        .is_err()
-                    {
-                        deferred_flush_failed = true;
+                    if !arrays.is_empty() {
+                        let flush_res = if !crate::accelerator::host_has_metal()
+                            && crate::accelerator::cuda_ops_available()
+                        {
+                            MxArray::async_eval_arrays_with_context(
+                                &arrays,
+                                "qwen4::draft::follow_batch",
+                            )
+                        } else {
+                            MxArray::flush_graph_barrier_with_context(
+                                &arrays,
+                                "qwen4::draft::follow_batch",
+                            )
+                        };
+                        if flush_res.is_err() {
+                            deferred_flush_failed = true;
+                        }
                     }
                 }
                 if deferred_flush_failed {
@@ -3343,6 +3389,13 @@ impl super::super::Inner {
                     {
                         Some(rows)
                     } else {
+                        let max_ctx_len = extracted
+                            .iter()
+                            .zip(&raw_results)
+                            .filter(|(_, raw)| raw.is_ok())
+                            .map(|((_, _, pos, ..), _)| *pos)
+                            .max()
+                            .unwrap_or(0);
                         let specs: Vec<WaveLaneSpec<'_>> = extracted
                             .iter()
                             .zip(&raw_results)
@@ -3355,13 +3408,16 @@ impl super::super::Inner {
                                 })
                             })
                             .collect();
-                        self.draft
-                            .as_ref()
-                            .map(|slot| slot.cost_model.select_wave_rows_sunk(&specs))
+                        self.draft.as_ref().map(|slot| {
+                            slot.cost_model
+                                .select_wave_rows_sunk_for_ctx(&specs, max_ctx_len)
+                        })
                     }
                 } else {
-                    // Enforce total wave rows <= VERIFY_LANE_MAX_TOTAL_ROWS (16) even when
-                    // multiple fixed-depth lanes have `cap > 3` (e.g. 4 lanes at M=8 -> [4,4,4,4]).
+                    // Enforce total wave rows <= `verify_lane_max_total_rows()`
+                    // (`32` on CUDA, `16` on Metal) even when multiple fixed-depth
+                    // lanes have `cap > 3`.
+                    let max_wave_rows = super::lanes::verify_lane_max_total_rows();
                     let mut fixed_rows: Vec<usize> = extracted
                         .iter()
                         .zip(&raw_results)
@@ -3370,7 +3426,7 @@ impl super::super::Inner {
                         })
                         .collect();
                     let mut total: usize = fixed_rows.iter().sum();
-                    while total > super::VERIFY_LANE_MAX_TOTAL_ROWS {
+                    while total > max_wave_rows {
                         if let Some((idx, _)) = fixed_rows
                             .iter()
                             .enumerate()
@@ -3520,7 +3576,17 @@ impl super::super::Inner {
                                         ids.iter().map(|&id| id as u32).collect();
                                     let rows = if rule {
                                         let rows = selected_rows.unwrap_or_else(|| {
-                                            next_verify_rows(None, &lane.record, cap + 1)
+                                            self.draft.as_ref().map_or_else(
+                                                || next_verify_rows(None, &lane.record, cap + 1),
+                                                |slot| {
+                                                    slot.cost_model.next_verify_rows_for_ctx(
+                                                        None,
+                                                        &lane.record,
+                                                        cap + 1,
+                                                        pos,
+                                                    )
+                                                },
+                                            )
                                         });
                                         #[cfg(any(test, feature = "test-hooks"))]
                                         if let Some(slot) = self.draft.as_mut() {
@@ -3671,7 +3737,17 @@ impl super::super::Inner {
                             Ok((SelectorPath::Host(ids), sparse_host, None)) => {
                                 let ids_u32: Vec<u32> = ids.iter().map(|&id| id as u32).collect();
                                 let rows = if rule {
-                                    let rows = next_verify_rows(None, &lane.record, cap + 1);
+                                    let rows = self.draft.as_ref().map_or_else(
+                                        || next_verify_rows(None, &lane.record, cap + 1),
+                                        |slot| {
+                                            slot.cost_model.next_verify_rows_for_ctx(
+                                                None,
+                                                &lane.record,
+                                                cap + 1,
+                                                pos,
+                                            )
+                                        },
+                                    );
                                     #[cfg(any(test, feature = "test-hooks"))]
                                     if let Some(slot) = self.draft.as_mut() {
                                         slot.chosen.push((
@@ -3920,6 +3996,7 @@ impl super::super::Inner {
                     }
 
                     let chosen_rows: Vec<usize> = {
+                        let max_ctx_len = decoded_ok.iter().map(|item| item.pos).max().unwrap_or(0);
                         let specs: Vec<WaveLaneSpec<'_>> = decoded_ok
                             .iter()
                             .map(|item| WaveLaneSpec {
@@ -3939,7 +4016,10 @@ impl super::super::Inner {
                         // comparing `rows > 1` against `[1; n]`.
                         self.draft
                             .as_ref()
-                            .map(|slot| slot.cost_model.select_wave_rows_sunk(&specs))
+                            .map(|slot| {
+                                slot.cost_model
+                                    .select_wave_rows_sunk_for_ctx(&specs, max_ctx_len)
+                            })
                             .unwrap_or_else(|| vec![1; specs.len()])
                     };
 
@@ -4009,6 +4089,7 @@ impl super::super::Inner {
                         if let Some(slot) = self.draft.as_mut() {
                             slot.offered.push((item.seq, item.pos, draft_len));
                         }
+                        item.lane.pre_propose_rollback = None;
                         if let Some(slot) = self.draft.as_mut() {
                             slot.lanes.insert(item.seq, item.lane);
                         }

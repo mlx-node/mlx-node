@@ -577,7 +577,7 @@ int dflash2_sampled_rows_impl(
     if (drafted != (candidate_ids != nullptr) ||
         drafted != (candidate_probabilities != nullptr))
       return -1;
-#ifndef MLX_NODE_METAL_ENABLED
+#if !defined(MLX_NODE_METAL_ENABLED) && !defined(MLX_NODE_CUDA_ENABLED)
     if (bonus_sentinel && drafted) return 0;
 #endif
     if (!dflash2_rows::available()) return 0;

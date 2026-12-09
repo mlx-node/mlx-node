@@ -95,7 +95,7 @@ struct Qwen4MoeNvfp4Workspace {
   int cap_m1_i = 0;
   std::optional<array> m1_mid;
 
-  // M in 2..=16 few-token buffers
+  // M in 2..=32 few-token buffers
   int cap_few_e = 0;
   int cap_few_p = 0;
   int cap_few_h = 0;
@@ -108,7 +108,7 @@ struct Qwen4MoeNvfp4Workspace {
   std::optional<array> few_mid;
   std::optional<array> few_down_out;
 
-  // M > 16 prefill buffers
+  // M > 32 prefill buffers
   int cap_pf_m = 0;
   int cap_pf_p = 0;
   int cap_pf_h = 0;
@@ -188,7 +188,7 @@ struct Qwen4MoeNvfp4Workspace {
       return;
     }
     const int be = std::max(E, std::max(cap_few_e, 256));
-    const int bp = std::max(P, std::max(cap_few_p, 128));
+    const int bp = std::max(P, std::max(cap_few_p, 320));
     const int bh = std::max(H, cap_few_h);
     const int bi = std::max(I, cap_few_i);
 
@@ -482,10 +482,10 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
     }
 
     // ========================================================================
-    // REGIME 2: M in 2..=16 (DFlash2 Verify Tree & Multi-Lane Decode)
+    // REGIME 2: M in 2..=32 (DFlash2 Verify Tree & Multi-Lane Decode)
     // ========================================================================
     const int P = M * top_k_;
-    if (M <= 16) {
+    if (M <= 32) {
       std::optional<array> ue_ref, bo_ref, pi_ref, pt_ref, nu_ref, mid_ref, dn_ref;
       {
         std::lock_guard<std::mutex> lk(ws.mu);
@@ -653,7 +653,7 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
     }
 
     // ========================================================================
-    // REGIME 3: M > 16 (Prefill — Blackwell sm_120a/sm_121a FP4xFP4 or BF16-TC)
+    // REGIME 3: M > 32 (Prefill — Blackwell sm_120a/sm_121a FP4xFP4 or BF16-TC)
     // ========================================================================
     const bool use_fp4 = (dev.compute_capability_major() >= 12);
     const int max_hot = std::min(E_, P / 33) + P / 128 + 1;
