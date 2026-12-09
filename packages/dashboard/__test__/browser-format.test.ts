@@ -739,6 +739,38 @@ describe('browser format: read', () => {
       );
     });
 
+    it('R25 F-1: long context lines never push the matching line out of its excerpt: a context line goes in only while the excerpt fits the cap', () => {
+      const record = (n: number): string => {
+        const head = `{"level":"info","url":"https://logs.example/build/${String(n)}","msg":"`;
+        return `${head}${'x'.repeat(6_100 - head.length - 2)}"}`;
+      };
+      const lines = [record(0), record(1), 'error: boom'];
+      expect(lines.map((l) => l.length)).toEqual([6_100, 6_100, 11]);
+      const read = preRead(lines);
+      const found = readPart(read, 0, 'error: boom');
+      expect(found.part).toEqual({ kind: 'find', words: 'error: boom', paragraphs: 1, shown: 1, cut: false });
+      expect(found.body).toBe(['…', record(1), 'error: boom'].join('\n'));
+      const learn = (text: string): string[] => {
+        const ledger = new AddressLedger();
+        for (const add of ledgerAdds(text)) if ('text' in add) ledger.addBrowserText(add.text, add.headCut);
+        return ledger.members();
+      };
+      expect(learn(readText(facts(), read, 0, 'error: boom'))).toEqual(['https://logs.example/build/1']);
+      // Two matches whose windows overlap but pass the cap together: each is in an excerpt of its own.
+      const short = (n: number): string => record(n).slice(0, 3_000);
+      const pair = ['error: boom one', short(0), short(1), 'error: boom two', record(2), 'build done'];
+      const both = readPart(preRead(pair), 0, 'error: boom');
+      expect(both.part).toEqual({ kind: 'find', words: 'error: boom', paragraphs: 2, shown: 1, cut: false });
+      expect(both.body).toBe(pair.slice(0, 3).join('\n'));
+      const second = readPart(preRead(pair), 0, 'boom two');
+      expect(second.body).toBe(['…', ...pair.slice(2)].join('\n'));
+      // A match already inside the excerpt before it adds no excerpt of its context alone.
+      const inside = [record(0), 'error: boom one', short(1).slice(0, 500), 'error: boom two', record(2), 'build done'];
+      const once = readPart(preRead(inside), 0, 'error: boom');
+      expect(once.part).toEqual({ kind: 'find', words: 'error: boom', paragraphs: 1, shown: 1, cut: false });
+      expect(once.body).toBe([...inside.slice(0, 4), '…'].join('\n'));
+    });
+
     it('a short paragraph with the words is shown whole, as before', () => {
       const lines = logLines(40, new Map([[20, 'error: boom']]));
       const read = preRead(lines, p('Build output follows.'));

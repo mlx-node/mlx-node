@@ -470,25 +470,60 @@ interface FindPiece {
 /**
  * A paragraph `find` kept, as the pieces of a find body: itself, or when it passes the read cap, its excerpts, so a
  * match past the cap is shown. An excerpt is a line with every word (else, when no line holds them all, with any of
- * them) and up to {@link EXCERPT_LINES} lines before and after it, whole lines; excerpts that overlap or touch merge,
- * and each run of lines left out is a line `…`.
+ * them) and up to {@link EXCERPT_LINES} lines before and after it, whole lines, nearest first and each only while the
+ * excerpt still fits the read cap, so long lines around a match never push it out; excerpts that overlap or touch
+ * merge while they fit together, and each run of lines left out is a line `…`.
  */
 function findPieces(paragraph: string, words: readonly string[]): FindPiece[] {
   if (capRead(paragraph) === paragraph) return [{ text: paragraph, gap: '\n\n' }];
   const lines = paragraph.split('\n');
   let hits = lines.flatMap((line, i) => (hasWords(line, words) ? [i] : []));
   if (hits.length === 0) hits = lines.flatMap((line, i) => (words.some((w) => hasWords(line, [w])) ? [i] : []));
+  const end = lines.length - 1;
+  const chars = [0];
+  const bytes = [0];
+  for (const line of lines) {
+    chars.push(chars[chars.length - 1]! + line.length + 1);
+    bytes.push(bytes[bytes.length - 1]! + Buffer.byteLength(line, 'utf8') + 1);
+  }
+  // Lines `from`..`to` with a line `…` before and after where lines are left out (2 characters, 4 bytes each).
+  const fits = (from: number, to: number): boolean => {
+    const marks = (from > 0 ? 2 : 0) + (to < end ? 2 : 0);
+    return (
+      chars[to + 1]! - chars[from]! - 1 + marks <= READ_MAX_CHARS &&
+      bytes[to + 1]! - bytes[from]! - 1 + 2 * marks <= READ_MAX_BYTES
+    );
+  };
   const spans: Array<{ from: number; to: number }> = [];
   for (const hit of hits) {
-    const from = Math.max(0, hit - EXCERPT_LINES);
-    const to = Math.min(lines.length - 1, hit + EXCERPT_LINES);
+    let from = hit;
+    let to = hit;
+    let before = true;
+    let after = true;
+    for (let d = 1; d <= EXCERPT_LINES; d += 1) {
+      if (before && hit - d >= 0) {
+        if (fits(hit - d, to)) from = hit - d;
+        else before = false;
+      }
+      if (after && hit + d <= end) {
+        if (fits(from, hit + d)) to = hit + d;
+        else after = false;
+      }
+    }
     const last = spans[spans.length - 1];
-    if (last !== undefined && from <= last.to + 1) last.to = to;
-    else spans.push({ from, to });
+    if (last !== undefined && from <= last.to + 1) {
+      if (fits(last.from, Math.max(last.to, to))) {
+        last.to = Math.max(last.to, to);
+        continue;
+      }
+      if (hit <= last.to) continue;
+      from = last.to + 1;
+    }
+    spans.push({ from, to });
   }
   return spans.map(({ from, to }, k) => {
     const head = k === 0 && from > 0 ? '…\n' : '';
-    const tail = k === spans.length - 1 && to < lines.length - 1 ? '\n…' : '';
+    const tail = k === spans.length - 1 && to < end ? '\n…' : '';
     return { text: `${head}${lines.slice(from, to + 1).join('\n')}${tail}`, gap: k === 0 ? '\n\n' : '\n…\n' };
   });
 }
