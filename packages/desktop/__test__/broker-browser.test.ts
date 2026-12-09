@@ -18,7 +18,12 @@ import type { LedgerAdd } from '../../dashboard/src/chat/browser-host/format.js'
 import { BrowserService } from '../../dashboard/src/chat/browser-host/service.js';
 import type { BrowserCall } from '../../dashboard/src/chat/browser/args.js';
 import { askBroker } from '../../dashboard/src/chat/browser/broker-client.js';
-import { OP_BUDGET_MS, type AgentTabEvent, type AgentTabReply } from '../../dashboard/src/chat/browser/main-wire.js';
+import {
+  OP_BUDGET_MS,
+  type AgentTabEvent,
+  type AgentTabReply,
+  type RefSeen,
+} from '../../dashboard/src/chat/browser/main-wire.js';
 import {
   BROWSER_ERROR_SENTENCES,
   formatErrorText,
@@ -416,6 +421,13 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
     return { h, sent, bound, panel, tabs, reached };
   }
 
+  /** The ref's item a grant names, as the host's agent host reads it from the service when it allows the call. */
+  function seenOf(service: BrowserService, call: BrowserCall): RefSeen | null {
+    if (call.tool !== 'browser_click' && call.tool !== 'browser_type') return null;
+    const ref = service.describeRef('c1', call.ref);
+    return ref === null ? null : { role: ref.role, name: ref.name };
+  }
+
   /** The host's service over a Control Panel `control`, with one Chat key of conversation c1; `ask` grants, then calls. */
   async function hostOver(control: PanelBrowser['control']) {
     const service = new BrowserService({ dir: join(mkdtempSync(join(tmpdir(), 'mlxbw-')), 'browser'), control });
@@ -441,6 +453,7 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
         sig: callSignature(call),
         origin: 'https://example.com',
         tab: service.refTab('c1'),
+        seen: seenOf(service, call),
         owner,
       });
       return (await askBroker({ endpoint: service.endpoint, key }, call, toolCallId)).text;
@@ -588,6 +601,7 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
         sig: callSignature(snap),
         origin: 'https://example.com',
         tab: service.refTab('c1'),
+        seen: null,
         owner: 'run:r1',
       });
       const ticket = w.sent.find((m) => m.type === 'open')!.ticket;
@@ -907,6 +921,7 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
         sig: callSignature(call),
         origin: 'https://example.com',
         tab: service.refTab('c1'),
+        seen: seenOf(service, call),
         owner,
       });
       return toolCallId;

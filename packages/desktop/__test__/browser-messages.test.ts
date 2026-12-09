@@ -622,7 +622,15 @@ describe("the Control Panel's calls under the host's service", () => {
       const allow = (owner: string): string => {
         ids += 1;
         const toolCallId = `toolu_${ids}`;
-        service.grant(key, { toolCallId, tool: SNAP.tool, sig: callSignature(SNAP), origin: null, tab: null, owner });
+        service.grant(key, {
+          toolCallId,
+          tool: SNAP.tool,
+          sig: callSignature(SNAP),
+          origin: null,
+          tab: null,
+          seen: null,
+          owner,
+        });
         return toolCallId;
       };
       const ask = async (toolCallId: string): Promise<string | null> => {

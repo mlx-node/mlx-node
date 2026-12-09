@@ -1290,6 +1290,7 @@ describe('R-1: a read teaches the ledger only what the live page shows, live and
           owner: 't1',
           origin: null,
           tab: null,
+          seen: null,
           gen: 0,
           call: { tool: 'browser_read', offset: 0, find: null },
         },
