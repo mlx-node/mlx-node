@@ -25,23 +25,36 @@ function isAddressEnd(ch: string): boolean {
   );
 }
 
-function count(text: string, ch: string): number {
-  let n = 0;
-  for (const c of text) if (c === ch) n++;
-  return n;
-}
-
-/** Without trailing `.,;:!?)]`, except a `)` or `]` that closes a `(` or `[` inside the address. */
+/**
+ * Without trailing `.,;:!?)]`, except a `)` or `]` that closes a `(` or `[` inside the address. The brackets are
+ * counted once: an address can end in thousands of `)`.
+ */
 function trimUnbalanced(raw: string): string {
-  let out = raw;
-  while (out.length > 0) {
-    const last = out[out.length - 1]!;
-    if (!TRAILING_PUNCTUATION.includes(last)) break;
-    if (last === ')' && count(out, ')') <= count(out, '(')) break;
-    if (last === ']' && count(out, ']') <= count(out, '[')) break;
-    out = out.slice(0, -1);
+  let open = 0;
+  let close = 0;
+  let openSquare = 0;
+  let closeSquare = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i];
+    if (c === '(') open++;
+    else if (c === ')') close++;
+    else if (c === '[') openSquare++;
+    else if (c === ']') closeSquare++;
   }
-  return out;
+  let end = raw.length;
+  while (end > 0) {
+    const last = raw[end - 1]!;
+    if (!TRAILING_PUNCTUATION.includes(last)) break;
+    if (last === ')') {
+      if (close <= open) break;
+      close--;
+    } else if (last === ']') {
+      if (closeSquare <= openSquare) break;
+      closeSquare--;
+    }
+    end--;
+  }
+  return raw.slice(0, end);
 }
 
 /**

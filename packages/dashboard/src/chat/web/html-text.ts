@@ -66,60 +66,76 @@ interface Tag {
 
 const EMPTY_ATTRIBUTES: ReadonlyMap<string, string> = new Map();
 
-function tagAt(html: string, start: number, literal: boolean): Tag | null {
+/** The tag at `start` (its `<`), or null; `work` counts the characters read, those of a tag that never closes too. */
+function tagAt(html: string, start: number, literal: boolean, work: Work): Tag | null {
   let at = start + 1;
-  const closing = html.charCodeAt(at) === 0x2f;
-  if (closing) at += 1;
-  const nameStart = at;
-  while (at < html.length && nameChar(html.charCodeAt(at))) at += 1;
-  if (at === nameStart) {
-    return literal
-      ? { name: '', literal: true, closing, end: at + (closing ? 1 : 0), attributes: EMPTY_ATTRIBUTES }
-      : null;
-  }
-  const name = html.slice(nameStart, at).toLowerCase();
-  const attributes = new Map<string, string>();
-  while (at < html.length) {
-    while (at < html.length && asciiSpace(html.charCodeAt(at))) at += 1;
-    if (html.charCodeAt(at) === 0x3e) return { name, literal: false, closing, end: at + 1, attributes };
-    if (html.charCodeAt(at) === 0x2f && html.charCodeAt(at + 1) === 0x3e) {
-      return { name, literal: false, closing, end: at + 2, attributes };
+  try {
+    const closing = html.charCodeAt(at) === 0x2f;
+    if (closing) at += 1;
+    const nameStart = at;
+    while (at < html.length && nameChar(html.charCodeAt(at))) at += 1;
+    if (at === nameStart) {
+      return literal
+        ? { name: '', literal: true, closing, end: at + (closing ? 1 : 0), attributes: EMPTY_ATTRIBUTES }
+        : null;
     }
-    const keyStart = at;
+    const name = html.slice(nameStart, at).toLowerCase();
+    const attributes = new Map<string, string>();
     while (at < html.length) {
-      const code = html.charCodeAt(at);
-      if (asciiSpace(code) || code === 0x3d || code === 0x3e || code === 0x2f) break;
-      if (code === 0x3c) return null;
-      at += 1;
-    }
-    if (at === keyStart) {
-      at += 1;
-      continue;
-    }
-    const key = html.slice(keyStart, at).toLowerCase();
-    while (at < html.length && asciiSpace(html.charCodeAt(at))) at += 1;
-    let value = '';
-    if (html.charCodeAt(at) === 0x3d) {
-      at += 1;
       while (at < html.length && asciiSpace(html.charCodeAt(at))) at += 1;
-      const quote = html.charCodeAt(at);
-      const valueStart = at + (quote === 0x22 || quote === 0x27 ? 1 : 0);
-      at = valueStart;
-      if (quote === 0x22 || quote === 0x27) {
-        while (at < html.length && html.charCodeAt(at) !== quote) at += 1;
-        value = html.slice(valueStart, at);
-        if (at < html.length) at += 1;
-      } else {
-        while (at < html.length && !asciiSpace(html.charCodeAt(at)) && html.charCodeAt(at) !== 0x3e) at += 1;
-        value = html.slice(valueStart, at);
+      if (html.charCodeAt(at) === 0x3e) return { name, literal: false, closing, end: at + 1, attributes };
+      if (html.charCodeAt(at) === 0x2f && html.charCodeAt(at + 1) === 0x3e) {
+        return { name, literal: false, closing, end: at + 2, attributes };
       }
+      const keyStart = at;
+      while (at < html.length) {
+        const code = html.charCodeAt(at);
+        if (asciiSpace(code) || code === 0x3d || code === 0x3e || code === 0x2f) break;
+        if (code === 0x3c) return null;
+        at += 1;
+      }
+      if (at === keyStart) {
+        at += 1;
+        continue;
+      }
+      const key = html.slice(keyStart, at).toLowerCase();
+      while (at < html.length && asciiSpace(html.charCodeAt(at))) at += 1;
+      let value = '';
+      if (html.charCodeAt(at) === 0x3d) {
+        at += 1;
+        while (at < html.length && asciiSpace(html.charCodeAt(at))) at += 1;
+        const quote = html.charCodeAt(at);
+        const valueStart = at + (quote === 0x22 || quote === 0x27 ? 1 : 0);
+        at = valueStart;
+        if (quote === 0x22 || quote === 0x27) {
+          while (at < html.length && html.charCodeAt(at) !== quote) at += 1;
+          value = html.slice(valueStart, at);
+          if (at < html.length) at += 1;
+        } else {
+          while (at < html.length && !asciiSpace(html.charCodeAt(at)) && html.charCodeAt(at) !== 0x3e) at += 1;
+          value = html.slice(valueStart, at);
+        }
+      }
+      if (!attributes.has(key)) attributes.set(key, value);
     }
-    if (!attributes.has(key)) attributes.set(key, value);
+    return null;
+  } finally {
+    work.reads += at - start;
   }
-  return null;
 }
 
-function rawTextEnd(html: string, from: number, name: string): number {
+/**
+ * Where the raw text from `from` ends: at its `</name`, or the end. `work` counts the characters searched; past its
+ * budget nothing is searched and the end comes at once.
+ */
+function rawTextEnd(html: string, from: number, name: string, work?: Work): number {
+  if (work !== undefined && overRead(work)) return html.length;
+  const end = rawTextClose(html, from, name);
+  if (work !== undefined) work.reads += end - from;
+  return end;
+}
+
+function rawTextClose(html: string, from: number, name: string): number {
   let at = from;
   while (at < html.length) {
     const open = html.indexOf('</', at);
@@ -473,14 +489,32 @@ class Blocks {
 }
 
 const MAX_HTML_WORK = 120_000;
+/**
+ * Characters the reader may read per character of the page, and at least {@link HTML_READS_MIN}: a tag that never
+ * closes is read again from each `<` inside it, and raw text with no end is searched again for each element nested
+ * in it, so the count of tags alone does not bound the time.
+ */
+const HTML_READS_PER_CHAR = 16;
+const HTML_READS_MIN = 1_000_000;
 
 interface Work {
   used: number;
+  /** Characters read by {@link tagAt} and {@link rawTextEnd}. */
+  reads: number;
+  readsMax: number;
+  /** The reader stopped at one of its caps before the end. */
+  cut: boolean;
+}
+
+function overRead(work: Work): boolean {
+  if (work.reads > work.readsMax) work.cut = true;
+  return work.cut;
 }
 
 function spend(work: Work): boolean {
   work.used += 1;
-  return work.used <= MAX_HTML_WORK;
+  if (work.used > MAX_HTML_WORK) work.cut = true;
+  return !overRead(work);
 }
 
 interface Container {
@@ -507,7 +541,7 @@ function containers(html: string, work: Work): Container[] {
       at = end === -1 ? html.length : end + 1;
       continue;
     }
-    const tag = tagAt(html, start, true);
+    const tag = tagAt(html, start, true, work);
     if (tag === null || tag.name === '') {
       at = start + 1;
       continue;
@@ -517,7 +551,7 @@ function containers(html: string, work: Work): Container[] {
         at = tag.end;
         continue;
       }
-      at = matchingClose(html, tag.end, tag.name, level, work)?.end ?? rawTextEnd(html, tag.end, tag.name);
+      at = matchingClose(html, tag.end, tag.name, level, work)?.end ?? rawTextEnd(html, tag.end, tag.name, work);
       continue;
     }
     if (tag.closing) level = Math.max(0, level - 1);
@@ -551,7 +585,7 @@ function matchingClose(
   while (at < html.length && spend(work)) {
     const start = html.indexOf('<', at);
     if (start === -1) return null;
-    const tag = tagAt(html, start, true);
+    const tag = tagAt(html, start, true, work);
     if (tag === null || tag.name === '') {
       at = start + 1;
       continue;
@@ -562,7 +596,7 @@ function matchingClose(
     }
     if (tag.closing && level === baseLevel) return { start, end: tag.end };
     if (!tag.closing && SKIP.has(tag.name) && tag.name !== name && !VOID.has(tag.name)) {
-      at = matchingClose(html, tag.end, tag.name, level, work)?.end ?? rawTextEnd(html, tag.end, tag.name);
+      at = matchingClose(html, tag.end, tag.name, level, work)?.end ?? rawTextEnd(html, tag.end, tag.name, work);
       continue;
     }
     if (tag.closing) level = Math.max(0, level - 1);
@@ -596,7 +630,7 @@ function scan(
       at = close === -1 ? end : close + marker.length;
       continue;
     }
-    const tag = tagAt(html, start, true);
+    const tag = tagAt(html, start, true, work);
     if (tag === null) {
       at = start + 1;
       continue;
@@ -615,7 +649,7 @@ function scan(
     if (SKIP.has(tag.name)) {
       if (!tag.closing && !VOID.has(tag.name)) {
         const close = matchingClose(html, tag.end, tag.name, 0, work);
-        at = close?.end ?? rawTextEnd(html, tag.end, tag.name);
+        at = close?.end ?? rawTextEnd(html, tag.end, tag.name, work);
       } else at = tag.end;
       continue;
     }
@@ -650,13 +684,18 @@ export function htmlTextWithCut(
   base?: string,
   browser: BrowserRead | null = null,
 ): { title: string; text: string; cut: boolean } {
-  const work = { used: 0 };
+  const work: Work = {
+    used: 0,
+    reads: 0,
+    readsMax: Math.max(HTML_READS_MIN, html.length * HTML_READS_PER_CHAR),
+    cut: false,
+  };
   const regions = containers(html, work);
   const chosen =
     regions.find((region) => region.name === 'main' || region.role) ??
     regions.find((region) => region.name === 'article');
   const content = scan(html, work, chosen, base, browser);
-  return { title: documentTitle(html) || content.title, text: content.text, cut: work.used > MAX_HTML_WORK };
+  return { title: documentTitle(html) || content.title, text: content.text, cut: work.cut };
 }
 
 export function htmlText(html: string, base?: string): { title: string; text: string } {

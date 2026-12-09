@@ -44,7 +44,7 @@ import {
   READ_MAX_CHARS,
   type BrowserDid,
 } from '../src/chat/browser/result-text.js';
-import { htmlText } from '../src/chat/web/html-text.js';
+import { htmlText, htmlTextWithCut } from '../src/chat/web/html-text.js';
 
 type Control = Extract<WalkItem, { t: 'c' }>;
 
@@ -461,6 +461,44 @@ function uncut(html: string, text: string) {
   return { html, text, base: 'https://example.com/', utf8: true, htmlCut: false, textCut: false };
 }
 
+/**
+ * What `fn` returns, and the characters the string scanners read while it ran: one per `charCodeAt`, what each
+ * `indexOf` passed over, and the whole of each string iterated.
+ */
+function withReads<T>(fn: () => T): { value: T; reads: number } {
+  const proto = String.prototype;
+  const saved = {
+    charCodeAt: Object.getOwnPropertyDescriptor(proto, 'charCodeAt')!,
+    indexOf: Object.getOwnPropertyDescriptor(proto, 'indexOf')!,
+    iterator: Object.getOwnPropertyDescriptor(proto, Symbol.iterator)!,
+  };
+  const charCodeAt = saved.charCodeAt.value as (this: string, at: number) => number;
+  const indexOf = saved.indexOf.value as (this: string, search: string, from?: number) => number;
+  const iterate = saved.iterator.value as (this: string) => StringIterator<string>;
+  let reads = 0;
+  proto.charCodeAt = function (this: string, at: number): number {
+    reads += 1;
+    return charCodeAt.call(this, at);
+  };
+  proto.indexOf = function (this: string, search: string, from?: number): number {
+    const found = indexOf.call(this, search, from);
+    const start = Math.min(Math.max(0, from ?? 0), this.length);
+    reads += (found === -1 ? this.length : found + search.length) - start;
+    return found;
+  };
+  proto[Symbol.iterator] = function (this: string) {
+    reads += this.length;
+    return iterate.call(this);
+  };
+  try {
+    return { value: fn(), reads };
+  } finally {
+    Object.defineProperty(proto, 'charCodeAt', saved.charCodeAt);
+    Object.defineProperty(proto, 'indexOf', saved.indexOf);
+    Object.defineProperty(proto, Symbol.iterator, saved.iterator);
+  }
+}
+
 describe('browser format: read', () => {
   const html = `<html><head><title>T</title></head><body><main><h1>Guide</h1>${Array.from(
     { length: 400 },
@@ -680,6 +718,39 @@ describe('browser format: read', () => {
       for (const address of learned) expect(shown).toContain(address);
       expect(learned).toContain('https://c.example/r');
     }
+  });
+
+  // The converter's read budget is 16 characters per page character, at least 1,000,000; a character costs the
+  // counter a few reads, and each pass of the page's own scans one more.
+  const readBound = (html: string): number => 4 * Math.max(1_000_000, 16 * html.length) + 8 * html.length;
+
+  it('R15 sweep H2: a tag that never closes is not read again from each < inside it past the read budget', () => {
+    // MAIN cut the HTML inside a script whose text reads as tags with no `>`.
+    const html = `<html><body><main><p>${'Notes. '.repeat(40)}</p><script>${'<a b='.repeat(4_000)}`;
+    const { value, reads } = withReads(() => htmlTextWithCut(html, 'https://example.com/', { utf8: true }));
+    expect(reads).toBeLessThan(readBound(html));
+    expect(value.cut).toBe(true);
+    expect('Notes. '.repeat(40).trim().startsWith(value.text)).toBe(true);
+  });
+
+  it('R15 sweep H2: raw text elements nested in each other with no end search the rest of the page no more than the read budget allows', () => {
+    const html = `<html><body><main><p>${'Notes. '.repeat(40)}</p>${'<style><script>'.repeat(1_500)}${'x'.repeat(1_000_000)}`;
+    const { value, reads } = withReads(() => htmlTextWithCut(html, 'https://example.com/', { utf8: true }));
+    expect(reads).toBeLessThan(readBound(html));
+    expect(value.cut).toBe(true);
+    expect('Notes. '.repeat(40).trim().startsWith(value.text)).toBe(true);
+  });
+
+  it('R15 sweep H2: the ledger reads an address that ends in a long run of ) a bounded number of times', () => {
+    const ADDRESS = 'https://a.example/deal';
+    const text = readText(facts(), uncut('', `Deal ${ADDRESS}${')'.repeat(11_000)} end`), 0, null);
+    expect(text.split('\n')[3]!.endsWith('; end of page')).toBe(true);
+    const ledger = new AddressLedger();
+    const { reads } = withReads(() => {
+      for (const add of ledgerAdds(text)) if ('text' in add) ledger.addBrowserText(add.text, add.headCut);
+    });
+    expect(reads).toBeLessThan(40 * text.length);
+    expect(ledger.has(ADDRESS)).toBe(true);
   });
 
   it('uses the page text when the Markdown is short (a canvas app)', () => {
