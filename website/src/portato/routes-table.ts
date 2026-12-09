@@ -1,5 +1,5 @@
 // Served in place of the app's `shell/routes.tsx` (src/build/portato-swap.ts): the same exports, ids, paths, labels,
-// icons and sections, but no page. The real table imports all twelve pages, so a mock of the sidebar would pull the
+// icons and sections, but no page. The real table imports all thirteen pages, so a mock of the sidebar would pull the
 // whole app. scripts/check-portato-mock.mjs fails when the nav rows here and in the real table differ.
 import {
   Boxes,
@@ -31,7 +31,8 @@ export interface AppRoute {
     | 'models'
     | 'coding-agents'
     | 'providers'
-    | 'settings';
+    | 'settings'
+    | 'password-book';
   path: string;
   label: string;
   icon?: LucideIcon;
@@ -56,6 +57,7 @@ export const APP_ROUTES: readonly AppRoute[] = [
   { id: 'coding-agents', path: '/coding-agents', label: 'Coding Agents', element: none },
   { id: 'providers', path: '/providers', label: 'Web Search', icon: Globe, section: 'manage', element: none },
   { id: 'settings', path: '/settings', label: 'Settings', icon: SettingsIcon, section: 'manage', element: none },
+  { id: 'password-book', path: '/settings/password-book', label: 'Password book', parent: 'settings', element: none },
 ];
 
 export const NAV_SECTIONS: ReadonlyArray<{ id: NavSection; label: string | null }> = [
