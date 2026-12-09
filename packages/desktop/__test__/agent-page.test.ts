@@ -349,6 +349,16 @@ describe('page agent walk', () => {
     expect(controls(walk).map((c) => c.name)).toEqual(['Close', 'Email']);
   });
 
+  it('R13 M2: a modal CSS visibility hid is no modal, and the list keeps the page', () => {
+    const { agent } = page(`
+      <button>Behind</button>
+      <div role="dialog" aria-modal="true" aria-label="Sign in" style="visibility: hidden"><button>Close</button></div>
+    `);
+    const walk = agent.walk(1).walk;
+    expect(walk.modal).toBeNull();
+    expect(controls(walk).map((c) => c.name)).toContain('Behind');
+  });
+
   it('keeps refs across walks, never reuses one, and starts at the tab next ref', () => {
     const { agent, doc } = page('<button id="a">A</button><button id="b">B</button>');
     const first = agent.walk(40);
@@ -504,6 +514,60 @@ describe('page agent point', () => {
     expect(agent.point(1, 2, true)).toMatchObject({ ok: true, x: 60, y: 310 });
   });
 
+  it('R13 P-1: a control inside the label at the click point is a cover, never a hit of the label', () => {
+    const cases: Array<[string, string]> = [
+      ['<a href="/terms">terms</a>', 'link:terms'],
+      // happy-dom lists a wrapping label among a button's labels whatever its `for`.
+      ['<button type="button" aria-label="terms">terms</button>', 'button:terms'],
+      ['<span role="button">terms</span>', 'button:terms'],
+      ['<span tabindex="0">terms</span>', 'clickable:terms'],
+      ['<input type="date" aria-label="When">', 'clickable:When'],
+      ['<span contenteditable="true" aria-label="Note">x</span>', 'textbox:Note'],
+    ];
+    const got = cases.map(([inner]) => {
+      const { agent, q, state } = page(
+        `<label for="c">I agree to the ${inner}<b>now</b></label><input type="checkbox" id="c" aria-label="Agree">`,
+      );
+      const walked = agent.walk(1).walk;
+      const box = controls(walked).find((c) => c.role === 'checkbox')!.ref;
+      const control = q('label > :first-child');
+      state.hit = control;
+      const point = agent.point(box, 9);
+      const hits = agent.hits(box, 60, 20, 9, control);
+      state.hit = q('b');
+      const plain = agent.point(box, 9).ok;
+      const cover = (r: ReturnType<PageAgent['point']>): string =>
+        !r.ok && r.error === 'covered' ? `${r.by.role}:${r.by.name}` : r.ok ? 'ok' : r.error;
+      return [inner, cover(point), cover(hits), plain];
+    });
+    expect(got).toEqual(cases.map(([inner, by]) => [inner, by, by, true]));
+  });
+
+  it("R13 M4: a control of its own inside the target is a cover; the target's own shadow tree is the target", () => {
+    const { agent, q, state } = page(
+      '<div role="tab" aria-label="Doc"><b>Doc</b><button aria-label="Close">x</button></div><div id="h"></div>',
+    );
+    const host = q('#h');
+    host.setAttribute('role', 'button');
+    host.setAttribute('aria-label', 'Pay');
+    host.innerHTML = '<a href="/terms">terms</a>';
+    const root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = '<button id="own">Pay now</button><slot></slot>';
+    const walked = agent.walk(1).walk;
+    const ref = (name: string): number => controls(walked).find((c) => c.name === name)!.ref;
+    const hit = (target: string, at: Element): string => {
+      state.hit = at;
+      const r = agent.point(ref(target), 9);
+      return !r.ok && r.error === 'covered' ? `${r.by.role}:${r.by.name}` : r.ok ? 'ok' : r.error;
+    };
+    expect([
+      hit('Doc', q('b')),
+      hit('Doc', q('button')),
+      hit('Pay', root.querySelector('#own')!),
+      hit('Pay', q('a')),
+    ]).toEqual(['ok', 'button:Close', 'ok', 'link:terms']);
+  });
+
   it('R12 M2: reveal scrolls nothing for a target that became inert, hidden or disabled since it was measured', () => {
     const cases: Array<[string, (q: (selector: string) => HTMLElement) => void]> = [
       ['inert', (q) => q('#box').setAttribute('inert', '')],
@@ -648,6 +712,20 @@ describe('page agent type', () => {
     expect(got).toEqual(cases.map(([name, , , error]) => [name, error, [], true]));
   });
 
+  it('R13 M3: a field outside a modal dialog in an open shadow root gets no text, and the list keeps to that dialog', () => {
+    const p = typed('<input id="f" aria-label="Name">');
+    const host = p.doc.createElement('div');
+    p.doc.body.append(host);
+    const root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = '<dialog open aria-label="Confirm"><button>OK</button></dialog>';
+    const dialog = root.querySelector('dialog')!;
+    Object.defineProperty(dialog, 'matches', { value: (selector: string) => selector === ':modal' });
+    const reply = p.agent.type(p.ref, 'Ada');
+    expect([reply.ok ? 'ok' : reply.error, p.seen, p.unchanged()]).toEqual(['hidden', [], true]);
+    const walk = p.agent.walk(1).walk;
+    expect([walk.modal, controls(walk).map((c) => c.name)]).toEqual(['Confirm', ['OK']]);
+  });
+
   it('R12 M2: a pick refuses an option the user cannot choose, and picks no other in its place', () => {
     const { agent, q } = page(
       '<select aria-label="Country"><option>Japan</option><option disabled>Korea</option><option>Korea, North</option><optgroup label="Far" disabled><option>Fiji</option></optgroup></select>',
@@ -682,6 +760,37 @@ describe('page agent type', () => {
       return [name, reply.ok ? 'ok' : reply.error, p.seen, p.unchanged()];
     });
     expect(got).toEqual(cases.map(([name, , error]) => [name, error, ['focus'], true]));
+  });
+
+  it('R13 P-2: a field CSS hid with visibility, before the type or in its focus handler, gets no text and no event', () => {
+    const hide = (el: HTMLElement, how = 'hidden'): void => el.style.setProperty('visibility', how);
+    const before: Array<[string, string, (p: ReturnType<typeof typed>) => void]> = [
+      ['field', '<input id="f" aria-label="Name">', (p) => hide(p.field)],
+      ['form', '<input id="f" aria-label="Name">', (p) => hide(p.q('#step'))],
+      ['collapse', '<textarea id="f" aria-label="Note"></textarea>', (p) => hide(p.field, 'collapse')],
+      [
+        'select',
+        '<select id="f" aria-label="Size"><option>M</option><option>S</option></select>',
+        (p) => hide(p.field),
+      ],
+      ['editing host', '<div id="f" contenteditable="true" aria-label="Body">x</div>', (p) => hide(p.field)],
+    ];
+    const got = before.map(([name, html, change]) => {
+      const p = typed(html);
+      change(p);
+      const reply = p.agent.type(p.ref, 'S');
+      return [name, reply.ok ? 'ok' : reply.error, p.seen, p.unchanged()];
+    });
+    expect(got).toEqual(before.map(([name]) => [name, 'hidden', [], true]));
+
+    const during = ['<input id="f" aria-label="Name">', '<div id="f" contenteditable="true" aria-label="Body">x</div>'];
+    const late = during.map((html) => {
+      const p = typed(html);
+      p.field.addEventListener('focus', () => hide(p.q('#step')));
+      const reply = p.agent.type(p.ref, 'Ada');
+      return [html, reply.ok ? 'ok' : reply.error, p.seen, p.unchanged()];
+    });
+    expect(late).toEqual(during.map((html) => [html, 'hidden', ['focus'], true]));
   });
 });
 
@@ -1101,6 +1210,78 @@ describe('page agent keys', () => {
     expect(got).toEqual(cases);
   });
 
+  /** A page with a control before a same-origin frame that holds `inner`, and `after` past the frame. */
+  function framedForm(inner: string, after = '<button id="after">After</button>') {
+    const p = page(`<button id="before">Before</button><iframe title="Form"></iframe>${after}`);
+    const frame = new Window({ url: 'https://example.com/form' });
+    frame.document.body.innerHTML = inner;
+    Object.defineProperty(p.q('iframe'), 'contentDocument', { value: frame.document });
+    const fq = (selector: string): HTMLElement => frame.document.querySelector(selector) as unknown as HTMLElement;
+    const focusIn = (selector: string): void => {
+      fq(selector).focus();
+      p.q('iframe').focus();
+    };
+    return { ...p, frame, fq, focusIn };
+  }
+
+  it('R13 P-4: Tab from a field of a same-origin frame goes to its next field, never to a form outside it', () => {
+    const f = framedForm('<input id="one" aria-label="Card"><input id="two" aria-label="Expiry">');
+    f.focusIn('#one');
+    expect(f.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'focus' });
+    expect([f.frame.document.activeElement?.id, f.doc.activeElement?.localName]).toEqual(['two', 'iframe']);
+    // Past the frame's last field the order goes on after the frame, as the browser's own does.
+    expect(f.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'focus' });
+    expect(f.doc.activeElement?.id).toBe('after');
+    // The frame here is a window of its own, so its focus does not reach the top document as Chromium's does.
+    f.frame.document.activeElement?.blur();
+    expect(f.agent.pageKey(pageKeyOf('Shift+Tab'))).toEqual({ done: 'focus' });
+    expect(f.frame.document.activeElement?.id).toBe('two');
+  });
+
+  it('R13 P-4: Tab from a field of an open shadow root goes to its next field, slotted ones in place', () => {
+    const { agent, q, doc } = page('<button id="before">Before</button><div id="h"><input id="light"></div>');
+    const root = q('#h').attachShadow({ mode: 'open' });
+    root.innerHTML = '<input id="a"><slot></slot><input id="b">';
+    const order: string[] = [];
+    (root.querySelector('#a') as HTMLElement).focus();
+    for (let i = 0; i < 3; i += 1) {
+      agent.pageKey(pageKeyOf('Tab'));
+      order.push(root.activeElement?.id ?? doc.activeElement?.id ?? '');
+    }
+    expect(order).toEqual(['light', 'b', 'before']);
+  });
+
+  it('R13 P-4: Tab that would go into a document this world cannot read, or starts there, is refused with no event and the focus kept', () => {
+    const f = framedForm('<input id="one">', '<iframe id="ad" title="Ad"></iframe><button id="after">After</button>');
+    Object.defineProperty(f.q('#ad'), 'contentDocument', { value: null });
+    const seen: string[] = [];
+    f.fq('#one').addEventListener('keydown', () => seen.push('down'));
+    f.focusIn('#one');
+    expect(f.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'refused' });
+    expect([seen, f.frame.document.activeElement?.id, f.doc.activeElement?.localName]).toEqual([[], 'one', 'iframe']);
+    f.q('#ad').focus();
+    expect(f.agent.pageKey(pageKeyOf('Shift+Tab'))).toEqual({ done: 'refused' });
+    expect(f.doc.activeElement?.id).toBe('ad');
+  });
+
+  it('R13 M3: a key goes to the focused field inside a same-origin object, and none goes while the focus is in a frame this world cannot read', () => {
+    const p = page('<object title="Form"></object><iframe id="ad" title="Ad"></iframe>');
+    const inner = new Window({ url: 'https://example.com/form' });
+    inner.document.body.innerHTML = '<input id="in">';
+    Object.defineProperty(p.q('object'), 'contentDocument', { value: inner.document });
+    Object.defineProperty(p.q('#ad'), 'contentDocument', { value: null });
+    const field = inner.document.querySelector('#in') as unknown as HTMLElement;
+    const seen: string[] = [];
+    field.addEventListener('keydown', () => seen.push('field'));
+    p.doc.addEventListener('keydown', () => seen.push('page'));
+    field.focus();
+    p.q('object').focus();
+    p.agent.pageKey(pageKeyOf('Escape'));
+    p.q('#ad').focus();
+    expect(p.agent.pageKey(pageKeyOf('Escape'))).toEqual({ done: 'refused' });
+    expect(seen).toEqual(['field']);
+  });
+
   it('R10 M2: Tab keeps the focus where the page cancels its key down, as a focus trap does (probed on Electron 45.5.0)', () => {
     const { agent, q, doc } = page('<div id="trap" tabindex="0">trap</div><div id="after" tabindex="0">after</div>');
     const seen: string[] = [];
@@ -1195,6 +1376,26 @@ describe('page agent keys', () => {
       return [name, seen];
     });
     expect(got).toEqual(during.map(([name]) => [name, ['keydown']]));
+  });
+
+  it('R13 M2: a key sends no page event to a focused control CSS visibility hid, before or during the key', () => {
+    const before = page('<div id="box"><button id="t">b</button></div>');
+    const seen: string[] = [];
+    for (const type of ['keydown', 'keypress', 'keyup', 'click'])
+      before.q('#t').addEventListener(type, () => seen.push(type));
+    before.q('#t').focus();
+    before.q('#box').style.setProperty('visibility', 'hidden');
+    expect(before.agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'refused' });
+    expect(seen).toEqual([]);
+
+    const during = page('<div id="box"><button id="t">b</button></div>');
+    const got: string[] = [];
+    for (const type of ['keydown', 'keypress', 'keyup', 'click'])
+      during.q('#t').addEventListener(type, () => got.push(type));
+    during.q('#t').addEventListener('keydown', () => during.q('#box').style.setProperty('visibility', 'hidden'));
+    during.q('#t').focus();
+    during.agent.pageKey(pageKeyOf('Enter'));
+    expect(got).toEqual(['keydown']);
   });
 
   it("R12 P-1: Enter in a field sends no key up to it once its form's submit moved the focus", () => {
