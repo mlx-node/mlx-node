@@ -7,7 +7,7 @@
  * line.
  */
 
-import { isAddressEnd, withoutEdgeWords } from '../agent/address-ledger.js';
+import { isAddressEnd, unescapeRead, withoutEdgeWords } from '../agent/address-ledger.js';
 import { isLoopbackHostname, type BrowserCall } from '../browser/args.js';
 import type { AgentTabRead, PageEvent, PageFacts, Walk, WalkItem } from '../browser/main-wire.js';
 import {
@@ -148,6 +148,16 @@ function orderedEntries(walk: Walk, since: Walk | null): Entry[] {
 function hasWords(text: string, words: readonly string[]): boolean {
   const lower = text.toLowerCase();
   return words.every((word) => lower.includes(word));
+}
+
+/**
+ * Every word, case-insensitive, is in a read's text as written or read without the `\` of each escape: a link label
+ * `[\[12\]](…)` holds `[12]`, and a code line `r"\[x\]"` its own text.
+ */
+function hasReadWords(text: string, words: readonly string[]): boolean {
+  const lower = text.toLowerCase();
+  const plain = unescapeRead(lower).plain;
+  return words.every((word) => lower.includes(word) || plain.includes(word));
 }
 
 function splitWords(find: string): string[] {
@@ -480,8 +490,8 @@ interface FindPiece {
 function findPieces(paragraph: string, words: readonly string[]): FindPiece[] {
   if (capRead(paragraph) === paragraph) return [{ text: paragraph, gap: '\n\n' }];
   const lines = paragraph.split('\n');
-  let hits = lines.flatMap((line, i) => (hasWords(line, words) ? [i] : []));
-  if (hits.length === 0) hits = lines.flatMap((line, i) => (words.some((w) => hasWords(line, [w])) ? [i] : []));
+  let hits = lines.flatMap((line, i) => (hasReadWords(line, words) ? [i] : []));
+  if (hits.length === 0) hits = lines.flatMap((line, i) => (words.some((w) => hasReadWords(line, [w])) ? [i] : []));
   const end = lines.length - 1;
   const chars = [0];
   const bytes = [0];
@@ -578,7 +588,7 @@ export function readPart(
   if (find !== null) {
     const words = splitWords(find);
     const kept = paragraphs(whole)
-      .filter((p) => hasWords(p, words))
+      .filter((p) => hasReadWords(p, words))
       .flatMap((p) => findPieces(p, words));
     let body = '';
     let shown = 0;

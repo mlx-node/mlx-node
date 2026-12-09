@@ -1087,6 +1087,57 @@ describe('browser format: read', () => {
         for (const address of learn(readText(facts(), read, offset, null))) expect([A, X, B]).toContain(address);
       }
     });
+
+    it('R30 F-3: find matches a word with [ ] or \\ in a link label, and a code line by its own text', () => {
+      const CITE = 'https://en.wikipedia.org/wiki/X#cite_note-12';
+      const cite: ReadStep[] = [
+        { t: 'link', href: CITE },
+        { t: 'text', s: '[' },
+        { t: 'text', s: '12' },
+        { t: 'text', s: ']' },
+        { t: 'unlink' },
+      ];
+      const CODE = 'pattern = r"\\[x\\]"';
+      const read: AgentTabRead = {
+        steps: [
+          ...p('Intro words.'),
+          ...p('The equations were stated in 1822.', cite),
+          { t: 'open', tag: 'pre' },
+          { t: 'text', s: CODE },
+          { t: 'close', tag: 'pre' },
+        ],
+        cut: false,
+      };
+      const written = `[\\[12\\]](${CITE})`;
+      const cited = readPart(read, 0, '[12]');
+      expect(cited.part).toEqual({ kind: 'find', words: '[12]', paragraphs: 1, shown: 1, cut: false });
+      expect(cited.body).toContain(written);
+      const code = readPart(read, 0, 'r"\\[x\\]"');
+      expect(code.part).toEqual({ kind: 'find', words: 'r"\\[x\\]"', paragraphs: 1, shown: 1, cut: false });
+      expect(code.body).toBe(CODE);
+      // A line of a paragraph past the read cap: an excerpt of its lines.
+      const lines = logLines(1_600, new Map());
+      const br: ReadStep[] = [
+        { t: 'open', tag: 'br' },
+        { t: 'close', tag: 'br' },
+      ];
+      const rows: ReadStep[] = [
+        ...lines.slice(0, 1_000).flatMap((line, i): ReadStep[] => [...(i === 0 ? [] : br), { t: 'text', s: line }]),
+        ...br,
+        { t: 'text', s: 'See note ' },
+        ...cite,
+        ...lines.slice(1_000).flatMap((line): ReadStep[] => [...br, { t: 'text', s: line }]),
+      ];
+      const excerpt = readPart(
+        { steps: [{ t: 'open', tag: 'div' }, ...rows, { t: 'close', tag: 'div' }], cut: false },
+        0,
+        '[12]',
+      );
+      expect(excerpt.part).toEqual({ kind: 'find', words: '[12]', paragraphs: 1, shown: 1, cut: false });
+      expect(excerpt.body).toBe(
+        ['…', ...lines.slice(998, 1_000), `See note ${written}`, ...lines.slice(1_000, 1_002), '…'].join('\n'),
+      );
+    });
   });
 
   it('R19 A-2 sweep: a pre inside a pre keeps the text before it; a cut inside a list item, cell, heading or link label keeps its text', () => {

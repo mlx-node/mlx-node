@@ -213,7 +213,7 @@ function proseEnd(text: string, at: number): number {
 const READ_ESCAPED = '\\[]<';
 
 /** `text` with the `\` of each escape taken out, and the indexes of the result's characters an escape made plain. */
-function unescapeRead(text: string): { plain: string; escaped: Set<number> } {
+export function unescapeRead(text: string): { plain: string; escaped: Set<number> } {
   const escaped = new Set<number>();
   if (!text.includes('\\')) return { plain: text, escaped };
   let plain = '';
