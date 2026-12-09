@@ -785,6 +785,10 @@ export class ChatService {
         this.hosts.chat.browserStopped(key, owner);
         this.hosts.work.browserStopped(key, owner);
       },
+      tabClosed: (conv) => {
+        this.hosts.chat.browserTabClosed(conv);
+        this.hosts.work.browserTabClosed(conv);
+      },
     });
   }
 

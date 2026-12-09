@@ -50,8 +50,9 @@ export type AgentTabOp =
   | { kind: 'screenshot' }
   | { kind: 'scroll'; direction: 'down' | 'up' }
   | { kind: 'back' }
-  | { kind: 'click'; ref: number; origin: string }
-  | { kind: 'type'; ref: number; text: string; press: 'Enter' | 'Tab' | null; origin: string }
+  /** `tab`: the agent tab the ref came from ({@link AgentTabAnswer.tab}); MAIN acts on no other. */
+  | { kind: 'click'; ref: number; origin: string; tab: number }
+  | { kind: 'type'; ref: number; text: string; press: 'Enter' | 'Tab' | null; origin: string; tab: number }
   | { kind: 'press'; key: BrowserKey; origin: string }
   /** The request's owner ended: drop it; with no owners left the tab goes idle and the highlight goes off. */
   | { kind: 'release' }
@@ -183,6 +184,11 @@ export type AgentTabReply =
 export interface AgentTabAnswer {
   reply: AgentTabReply;
   admitted: boolean;
+  /**
+   * The agent tab the op ran on, so the refs of its walk are that tab's: a number MAIN gives each tab it opens and
+   * never again in its life; null when the op ran on none. A walk always comes with one.
+   */
+  tab: number | null;
 }
 
 export type AgentTabState = 'driving' | 'user' | 'stopped' | 'idle';
@@ -220,6 +226,7 @@ export interface BrowserReplyEnvelope {
   id: string;
   reply: AgentTabReply;
   admitted: boolean;
+  tab: number | null;
 }
 export interface BrowserEventEnvelope {
   type: typeof BROWSER_EVENT_TYPE;

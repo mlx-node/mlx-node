@@ -43,9 +43,9 @@ const OPS: AgentTabOp[] = [
   { kind: 'screenshot' },
   { kind: 'scroll', direction: 'up' },
   { kind: 'back' },
-  { kind: 'click', ref: 12, origin: ORIGIN },
-  { kind: 'type', ref: 3, text: 'usb c cable', press: 'Enter', origin: ORIGIN },
-  { kind: 'type', ref: 3, text: '', press: null, origin: ORIGIN },
+  { kind: 'click', ref: 12, origin: ORIGIN, tab: 1 },
+  { kind: 'type', ref: 3, text: 'usb c cable', press: 'Enter', origin: ORIGIN, tab: 4 },
+  { kind: 'type', ref: 3, text: '', press: null, origin: ORIGIN, tab: Number.MAX_SAFE_INTEGER },
   { kind: 'press', key: 'Shift+Tab', origin: ORIGIN },
   { kind: 'release' },
   { kind: 'close' },
@@ -117,7 +117,7 @@ describe('the call MAIN reads', () => {
   });
 
   it('hands on a fresh copy of what it read, not the posted object', () => {
-    const req = request({ kind: 'click', ref: 12, origin: ORIGIN });
+    const req = request({ kind: 'click', ref: 12, origin: ORIGIN, tab: 1 });
     const read = readBrowserCallMessage(call(req));
     if (read === null || read === 'invalid') throw new Error('not read');
     expect(read.request).not.toBe(req);
@@ -187,17 +187,17 @@ describe('the call MAIN reads', () => {
       { kind: 'open', url: 7 },
       { kind: 'scroll' },
       { kind: 'scroll', direction: 'left' },
-      { kind: 'click', ref: 12 },
-      { kind: 'click', ref: 0, origin: ORIGIN },
-      { kind: 'click', ref: 1.5, origin: ORIGIN },
-      { kind: 'click', ref: 1_000_000, origin: ORIGIN },
-      { kind: 'click', ref: '12', origin: ORIGIN },
-      { kind: 'click', ref: 12, origin: '' },
-      { kind: 'click', ref: 12, origin: ORIGIN, x: 1 },
-      { kind: 'type', ref: 3, text: 'a', origin: ORIGIN },
-      { kind: 'type', ref: 3, text: 'a'.repeat(2001), press: null, origin: ORIGIN },
-      { kind: 'type', ref: 3, text: 'a', press: 'enter', origin: ORIGIN },
-      { kind: 'type', ref: 3, text: 5, press: null, origin: ORIGIN },
+      { kind: 'click', ref: 12, tab: 1 },
+      { kind: 'click', ref: 0, origin: ORIGIN, tab: 1 },
+      { kind: 'click', ref: 1.5, origin: ORIGIN, tab: 1 },
+      { kind: 'click', ref: 1_000_000, origin: ORIGIN, tab: 1 },
+      { kind: 'click', ref: '12', origin: ORIGIN, tab: 1 },
+      { kind: 'click', ref: 12, origin: '', tab: 1 },
+      { kind: 'click', ref: 12, origin: ORIGIN, tab: 1, x: 1 },
+      { kind: 'type', ref: 3, text: 'a', origin: ORIGIN, tab: 1 },
+      { kind: 'type', ref: 3, text: 'a'.repeat(2001), press: null, origin: ORIGIN, tab: 1 },
+      { kind: 'type', ref: 3, text: 'a', press: 'enter', origin: ORIGIN, tab: 1 },
+      { kind: 'type', ref: 3, text: 5, press: null, origin: ORIGIN, tab: 1 },
       { kind: 'press', key: 'enter', origin: ORIGIN },
       { kind: 'press', key: 'F5', origin: ORIGIN },
       { kind: 'press', key: 'Enter' },
@@ -208,15 +208,41 @@ describe('the call MAIN reads', () => {
       expect(readBrowserCallMessage(call(request(op as AgentTabOp))), JSON.stringify(op)).toBe('invalid');
     expect(
       readAgentTabRequest(
-        request({ kind: 'type', ref: 999_999, text: 'a'.repeat(2000), press: 'Tab', origin: ORIGIN }),
+        request({ kind: 'type', ref: 999_999, text: 'a'.repeat(2000), press: 'Tab', origin: ORIGIN, tab: 1 }),
       ),
     ).not.toBeNull();
     for (const key of wire.BROWSER_KEYS)
       expect(readAgentTabRequest(request({ kind: 'press', key, origin: ORIGIN }))).not.toBeNull();
   });
 
+  it('R9 C-1: takes a click or type only with the number of the tab its ref came from, a whole number from 1', () => {
+    for (const tab of [undefined, null, 0, -1, 1.5, '1', Number.MAX_SAFE_INTEGER + 1]) {
+      const click = { kind: 'click', ref: 12, origin: ORIGIN, ...(tab === undefined ? {} : { tab }) };
+      const type = {
+        kind: 'type',
+        ref: 3,
+        text: 'a',
+        press: null,
+        origin: ORIGIN,
+        ...(tab === undefined ? {} : { tab }),
+      };
+      expect(readAgentTabRequest(request(click as AgentTabOp)), `click ${String(tab)}`).toBeNull();
+      expect(readAgentTabRequest(request(type as AgentTabOp)), `type ${String(tab)}`).toBeNull();
+    }
+    expect(readAgentTabRequest(request({ kind: 'click', ref: 12, origin: ORIGIN, tab: 7 }))?.op).toEqual({
+      kind: 'click',
+      ref: 12,
+      origin: ORIGIN,
+      tab: 7,
+    });
+    // A press names no ref, so no tab.
+    expect(
+      readAgentTabRequest(request({ kind: 'press', key: 'Enter', origin: ORIGIN, tab: 1 } as AgentTabOp)),
+    ).toBeNull();
+  });
+
   it('takes every ref browser_click reads, e1 to e999999, as args.ts reads them', () => {
-    const clicked = (ref: number) => readAgentTabRequest(request({ kind: 'click', ref, origin: ORIGIN }));
+    const clicked = (ref: number) => readAgentTabRequest(request({ kind: 'click', ref, origin: ORIGIN, tab: 1 }));
     for (const ref of [0, 1, 999_999, 1_000_000]) {
       const main = clicked(ref) !== null;
       expect(readRef(ref) !== null, `ref ${ref}`).toBe(main);
@@ -228,7 +254,7 @@ describe('the call MAIN reads', () => {
 
   it('takes every text browser_type reads: code points, as args.ts counts them', () => {
     const typed = (text: string) =>
-      readAgentTabRequest(request({ kind: 'type', ref: 3, text, press: null, origin: ORIGIN }));
+      readAgentTabRequest(request({ kind: 'type', ref: 3, text, press: null, origin: ORIGIN, tab: 1 }));
     const longest = '\u{1F600}'.repeat(TEXT_MAX_CHARS);
     expect(readText(longest)).toBe(longest);
     expect(typed(longest)).not.toBeNull();
@@ -246,27 +272,42 @@ describe('the abort, reply and event envelopes', () => {
     expect(readBrowserAbortMessage({ type: BROWSER_REPLY_MESSAGE, id: 'b-3' })).toBeNull();
   });
 
-  it('passes a reply through unread beside a boolean admitted, with exactly its keys', () => {
+  it('passes a reply through unread beside a boolean admitted and the tab it ran on, with exactly its keys', () => {
     const reply = { anything: ['the service reads it'] };
     const m = (extra: Record<string, unknown>): Record<string, unknown> => ({
       type: BROWSER_REPLY_MESSAGE,
       id: 'b-1',
       ...extra,
     });
-    expect(readBrowserReplyMessage(m({ reply, admitted: true }))).toEqual({ id: 'b-1', reply, admitted: true });
-    expect(readBrowserReplyMessage(m({ reply: null, admitted: false }))).toEqual({
+    expect(readBrowserReplyMessage(m({ reply, admitted: true, tab: 3 }))).toEqual({
+      id: 'b-1',
+      reply,
+      admitted: true,
+      tab: 3,
+    });
+    expect(readBrowserReplyMessage(m({ reply: null, admitted: false, tab: null }))).toEqual({
       id: 'b-1',
       reply: null,
       admitted: false,
+      tab: null,
     });
-    expect(readBrowserReplyMessage(m({ admitted: true }))).toBe('invalid');
-    expect(readBrowserReplyMessage(m({ reply }))).toBe('invalid');
+    expect(readBrowserReplyMessage(m({ admitted: true, tab: null }))).toBe('invalid');
+    expect(readBrowserReplyMessage(m({ reply, tab: null }))).toBe('invalid');
     for (const admitted of [null, 0, 1, 'true', undefined]) {
-      expect(readBrowserReplyMessage(m({ reply, admitted })), String(admitted)).toBe('invalid');
+      expect(readBrowserReplyMessage(m({ reply, admitted, tab: null })), String(admitted)).toBe('invalid');
     }
-    expect(readBrowserReplyMessage(m({ reply, admitted: true, more: 1 }))).toBe('invalid');
-    expect(readBrowserReplyMessage({ type: BROWSER_REPLY_MESSAGE, id: 'b 1', reply, admitted: true })).toBe('invalid');
-    expect(readBrowserReplyMessage({ type: BROWSER_CALL_MESSAGE, id: 'b-1', reply, admitted: true })).toBeNull();
+    // R9 C-1: the tab is a whole number from 1, or null, and never left out.
+    expect(readBrowserReplyMessage(m({ reply, admitted: true }))).toBe('invalid');
+    for (const tab of [0, -1, 1.5, '2', Number.MAX_SAFE_INTEGER + 1, undefined]) {
+      expect(readBrowserReplyMessage(m({ reply, admitted: true, tab })), String(tab)).toBe('invalid');
+    }
+    expect(readBrowserReplyMessage(m({ reply, admitted: true, tab: null, more: 1 }))).toBe('invalid');
+    expect(readBrowserReplyMessage({ type: BROWSER_REPLY_MESSAGE, id: 'b 1', reply, admitted: true, tab: null })).toBe(
+      'invalid',
+    );
+    expect(
+      readBrowserReplyMessage({ type: BROWSER_CALL_MESSAGE, id: 'b-1', reply, admitted: true, tab: null }),
+    ).toBeNull();
   });
 
   it('reads a state, stop or closed event with exactly its keys', () => {
@@ -331,10 +372,10 @@ describe("the Control Panel's calls", () => {
     const pending = p.browser.control.call('b-1', snapshot);
     expect(p.posted).toEqual([{ type: BROWSER_CALL_MESSAGE, id: 'b-1', request: snapshot }]);
     expect(readBrowserCallMessage(p.posted[0])).toEqual({ id: 'b-1', request: snapshot });
-    p.browser.reply('b-2', { ok: false }, true);
-    p.browser.reply('b-1', ok, false);
-    p.browser.reply('b-1', { ok: false }, true);
-    expect(await pending).toEqual({ reply: ok, admitted: false });
+    p.browser.reply('b-2', { ok: false }, true, null);
+    p.browser.reply('b-1', ok, false, 2);
+    p.browser.reply('b-1', { ok: false }, true, null);
+    expect(await pending).toEqual({ reply: ok, admitted: false, tab: 2 });
   });
 
   it('waits the op budget plus five seconds, then tells MAIN to abort and answers no answer', async () => {
@@ -353,7 +394,7 @@ describe("the Control Panel's calls", () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(look).toEqual(UNANSWERED);
     expect(p.posted.at(-1)).toEqual({ type: BROWSER_ABORT_MESSAGE, id: 'b-2' });
-    p.browser.reply('b-2', ok, false);
+    p.browser.reply('b-2', ok, false, null);
     expect(look).toEqual(UNANSWERED);
     await vi.advanceTimersByTimeAsync(wire.OP_BUDGET_MS.open - wire.OP_BUDGET_MS.look - 1);
     expect(open).toBeUndefined();
@@ -367,7 +408,7 @@ describe("the Control Panel's calls", () => {
       walk: null,
     });
     // MAIN may have taken the owner of a call it got and never answered.
-    expect(UNANSWERED).toEqual({ reply: NO_ANSWER, admitted: true });
+    expect(UNANSWERED).toEqual({ reply: NO_ANSWER, admitted: true, tab: null });
   });
 
   it('tells MAIN to abort only an open call, and keeps waiting for its answer', async () => {
@@ -378,8 +419,8 @@ describe("the Control Panel's calls", () => {
     p.browser.control.abort('b-1');
     expect(p.posted.at(-1)).toEqual({ type: BROWSER_ABORT_MESSAGE, id: 'b-1' });
     const stopped = { ok: false, code: 'stopped', reason: null, page: null, walk: null };
-    p.browser.reply('b-1', stopped, true);
-    expect(await pending).toEqual({ reply: stopped, admitted: true });
+    p.browser.reply('b-1', stopped, true, null);
+    expect(await pending).toEqual({ reply: stopped, admitted: true, tab: null });
   });
 
   it('answers unsent, not admitted, at once for a closed channel, a bad id or an id already open', async () => {
@@ -390,9 +431,9 @@ describe("the Control Panel's calls", () => {
     expect(p.posted).toHaveLength(1);
     p.refuse();
     expect(await p.browser.control.call('b-3', snapshot)).toEqual(UNSENT);
-    expect(UNSENT).toEqual({ reply: NO_ANSWER, admitted: false });
-    p.browser.reply('b-1', ok, true);
-    expect(await first).toEqual({ reply: ok, admitted: true });
+    expect(UNSENT).toEqual({ reply: NO_ANSWER, admitted: false, tab: null });
+    p.browser.reply('b-1', ok, true, 1);
+    expect(await first).toEqual({ reply: ok, admitted: true, tab: 1 });
   });
 
   it('answers every open call unanswered and every later one unsent once it closes', async () => {

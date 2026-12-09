@@ -195,6 +195,7 @@ import { appReadPdfPaths, installPdfTool, READ_PDF_WORKFLOW } from './pdf-tool.j
 import {
   BROWSER_OPEN_DENIED_NOTE,
   BROWSER_STOPPED_NOTE,
+  BROWSER_TAB_REPLACED_NOTE,
   BROWSER_TYPE_DENIED_NOTE,
   browserActDeniedNote,
   browserInteraction,
@@ -929,6 +930,8 @@ interface BrowserAsk {
   call: BrowserCall;
   owner: string;
   origin: string;
+  /** A click or type: the agent tab its ref came from, as the card opened; null when none was known. */
+  tab: number | null;
   /** The request's tool call id: the grant an allow mints is bound to it. */
   toolCallId: string;
 }
@@ -2295,10 +2298,31 @@ export class AgentHost {
       this.denyBrowser(session, interactionId, open, ask, 'answered');
       return;
     }
+    if (hasRef(ask.call) && (ask.tab === null || ask.tab !== (this.opts.browser?.refTab(session.id) ?? null))) {
+      this.replacedBrowser(session, interactionId, open, 'answered');
+      return;
+    }
     const kind = open.interaction.ask;
     if (kind === 'act') this.browserOwner(session, ask.owner).origins.set(ask.origin, 'allow');
-    this.grantBrowser(session, ask.owner, ask.toolCallId, ask.call, kind === 'open' ? null : ask.origin);
+    this.grantBrowser(session, ask.owner, ask.toolCallId, ask.call, kind === 'open' ? null : ask.origin, ask.tab);
     this.settleInteraction(session, interactionId, ALLOW_ONCE_ANSWER, 'answered');
+  }
+
+  /**
+   * A click or type card whose ref came from a tab that is gone: refused with the note, no grant and no answer for its
+   * site, so the agent takes a new list.
+   */
+  private replacedBrowser(
+    session: HostSession,
+    interactionId: string,
+    open: OpenInteraction,
+    reason: 'answered' | 'cancelled',
+  ): void {
+    const answer = noteAnswer(REJECT_ONCE_OPTION_ID, BROWSER_TAB_REPLACED_NOTE);
+    this.settleInteraction(session, interactionId, answer ?? open.withdrawn, reason);
+    if (answer !== null && open.callSession === session.id) {
+      this.opts.listener?.onWebDenied?.(session.id, BROWSER_TAB_REPLACED_NOTE);
+    }
   }
 
   /** The browser card is answered "not allowed": the agent skips the call, reads the note and goes on. */
@@ -2842,6 +2866,16 @@ export class AgentHost {
       const answer = canReject ? noteAnswer(REJECT_ONCE_OPTION_ID, BROWSER_STOPPED_NOTE) : null;
       this.settleInteraction(session, id, answer ?? open.withdrawn, 'cancelled');
       if (answer !== null) this.opts.listener?.onWebDenied?.(session.id, BROWSER_STOPPED_NOTE);
+    }
+  }
+
+  /** MAIN closed the conversation's tab: each open click or type card closes, refused with the note and no grant. */
+  browserTabClosed(conv: string): void {
+    const session = this.sessions.get(conv);
+    if (session === undefined) return;
+    for (const [id, open] of session.interactions) {
+      const ask = this.browserAsks.get(open.interaction);
+      if (ask !== undefined && hasRef(ask.call)) this.replacedBrowser(session, id, open, 'cancelled');
     }
   }
 
@@ -5395,6 +5429,11 @@ export class AgentHost {
     };
   }
 
+  /** The agent tab the ref of a click or type came from, as the host knows it now; null for any other call. */
+  private refTab(session: HostSession, call: BrowserCall | null): number | null {
+    return call !== null && hasRef(call) ? (this.opts.browser?.refTab(session.id) ?? null) : null;
+  }
+
   private browserOwner(session: HostSession, owner: string): BrowserOwnerState {
     let state = session.browserOwners.get(owner);
     if (state === undefined) {
@@ -5406,8 +5445,8 @@ export class AgentHost {
 
   /**
    * One allowed browser call may run, once, for `owner`: its grant is in the broker before the agent hears the allow,
-   * bound to `toolCallId`, the id of the request the allow answers. A `helper`'s grant gets no screenshot: the app
-   * does not know the helper's model.
+   * bound to `toolCallId`, the id of the request the allow answers. `tab`: the agent tab the ref of a click or type
+   * came from. A `helper`'s grant gets no screenshot: the app does not know the helper's model.
    */
   private grantBrowser(
     session: HostSession,
@@ -5415,10 +5454,11 @@ export class AgentHost {
     toolCallId: string,
     call: BrowserCall | null,
     origin: string | null,
+    tab: number | null,
     helper = false,
   ): void {
     if (call === null || session.browserKey === null) return;
-    const grant = { toolCallId, tool: call.tool, sig: callSignature(call), origin, owner };
+    const grant = { toolCallId, tool: call.tool, sig: callSignature(call), origin, tab, owner };
     this.opts.browser?.grant(session.browserKey, helper ? { ...grant, helper: true } : grant);
   }
 
@@ -5442,7 +5482,14 @@ export class AgentHost {
     switch (decision.kind) {
       case 'allow':
       case 'bypass':
-        this.grantBrowser(session, browserOwnerId(owner), req.toolCallId, call, decision.origin);
+        this.grantBrowser(
+          session,
+          browserOwnerId(owner),
+          req.toolCallId,
+          call,
+          decision.origin,
+          this.refTab(session, call),
+        );
         return ALLOW_ONCE_ANSWER;
       case 'deny': {
         const answer = canReject ? noteAnswer(REJECT_ONCE_OPTION_ID, decision.note) : null;
@@ -5478,7 +5525,13 @@ export class AgentHost {
       ...browserInteraction(randomUUID(), req.toolCallId, ask, origin, call, ref, needles),
       openedAt: this.now(),
     };
-    this.browserAsks.set(interaction, { call, owner: browserOwnerId(owner), origin, toolCallId: req.toolCallId });
+    this.browserAsks.set(interaction, {
+      call,
+      owner: browserOwnerId(owner),
+      origin,
+      tab: this.refTab(session, call),
+      toolCallId: req.toolCallId,
+    });
     const turn = owner.kind === 'turn' ? owner.turn : null;
     if (turn !== null) this.holdCap(session, turn, true);
     const answered = this.openInteraction(session, interaction, PERMISSION_CANCELLED, owner, {
@@ -5567,7 +5620,7 @@ export class AgentHost {
       if (written) this.withdraw(session, mark);
       return MOVED;
     }
-    this.grantBrowser(session, id, req.toolCallId, call, now.origin);
+    this.grantBrowser(session, id, req.toolCallId, call, now.origin, this.refTab(session, call));
     this.opts.listener?.onModeMarked?.(session.id, mark);
     return ALLOW_ONCE_ANSWER;
   }
@@ -5642,6 +5695,7 @@ export class AgentHost {
       helperBrowser !== null && isBrowserAct(helperBrowser)
         ? (this.opts.browser?.pageOrigin(session.id) ?? null)
         : null;
+    const tab = this.refTab(session, helperBrowser);
     const seen: Seen = { work: this.folderCalls(session.cwd).gen, temps: new Map() };
     for (const top of tempRoots(this.gatePlace(place)).map((r) => r.top)) {
       seen.temps.set(top, this.folderCalls(top).gen);
@@ -5677,7 +5731,15 @@ export class AgentHost {
       .then((answer) => {
         // The grant is in the broker before the agent hears the allow, for when the call reaches the app's server.
         if (helperBrowser !== null && allowsOnce(answer))
-          this.grantBrowser(session, browserOwnerId(owner), req.toolCallId, helperBrowser, origin, requester !== null);
+          this.grantBrowser(
+            session,
+            browserOwnerId(owner),
+            req.toolCallId,
+            helperBrowser,
+            origin,
+            tab,
+            requester !== null,
+          );
         return answer;
       })
       .finally(() => {
@@ -6570,6 +6632,11 @@ function mailBound(ask: Ask): boolean {
 /** A click, type or press: its grant names the site it acts on. */
 function isBrowserAct(call: BrowserCall): boolean {
   return call.tool === 'browser_click' || call.tool === 'browser_type' || call.tool === 'browser_press';
+}
+
+/** A click or type: its ref is good only on the agent tab whose list it came from. */
+function hasRef(call: BrowserCall): boolean {
+  return call.tool === 'browser_click' || call.tool === 'browser_type';
 }
 
 /** Whether a permission answer is `allow-once`. */

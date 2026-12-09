@@ -85,7 +85,7 @@ const PAGE: AgentTabReply = {
 
 /** MAIN's answer: `admitted` unless MAIN refused the call before it took the owner. */
 function answered(reply: AgentTabReply, admitted = true): Promise<AgentTabAnswer> {
-  return Promise.resolve({ reply, admitted });
+  return Promise.resolve({ reply, admitted, tab: 1 });
 }
 
 const ops: AgentTabRequest[] = [];
@@ -126,6 +126,7 @@ function allow(call: BrowserCall, toolCallId: string): void {
     tool: call.tool,
     sig: callSignature(call),
     origin: 'https://example.com',
+    tab: 1,
     owner: 't1',
   });
 }
@@ -270,7 +271,7 @@ describe('mlx_browser over stdio', () => {
     expect(parseBrowserResultText(shot.content[0]!.text!)).toMatchObject({ kind: 'shot', image: '1280x720' });
     expect(ops.map((r) => r.op)).toEqual([
       { kind: 'open', url: 'https://example.com/' },
-      { kind: 'click', ref: 5, origin: 'https://example.com' },
+      { kind: 'click', ref: 5, origin: 'https://example.com', tab: 1 },
       { kind: 'screenshot' },
     ]);
   });
@@ -439,6 +440,7 @@ describe('mlx_browser cancellation', () => {
         tool: c.tool,
         sig: callSignature(c),
         origin: 'https://example.com',
+        tab: 1,
         owner: 'run:r1',
       });
     }
@@ -491,7 +493,7 @@ describe('mlx_browser cancellation', () => {
         seen.push(request);
         if (request.op.kind !== 'click') return answered(PAGE);
         return new Promise((resolve) => {
-          release = () => resolve({ reply: PAGE, admitted: true });
+          release = () => resolve({ reply: PAGE, admitted: true, tab: 1 });
         });
       },
       abort: () => {},
@@ -509,7 +511,14 @@ describe('mlx_browser cancellation', () => {
     const click: BrowserCall = { tool: 'browser_click', ref: 'e5' };
     const snap: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
     const grant = (c: BrowserCall, owner: string, toolCallId: string): void => {
-      host.grant(runKey, { toolCallId, tool: c.tool, sig: callSignature(c), origin: 'https://example.com', owner });
+      host.grant(runKey, {
+        toolCallId,
+        tool: c.tool,
+        sig: callSignature(c),
+        origin: 'https://example.com',
+        tab: 1,
+        owner,
+      });
     };
     grant(click, 'run:r1', 'call_1');
     grant(snap, 'run:r1', 'call_2');
@@ -631,7 +640,14 @@ describe('mlx_browser and Stop', () => {
     await host.fresh();
     const stopKey = host.issueKey('work')!;
     const grant = (c: BrowserCall, owner: string, toolCallId: string): void => {
-      host.grant(stopKey, { toolCallId, tool: c.tool, sig: callSignature(c), origin: 'https://example.com', owner });
+      host.grant(stopKey, {
+        toolCallId,
+        tool: c.tool,
+        sig: callSignature(c),
+        origin: 'https://example.com',
+        tab: 1,
+        owner,
+      });
     };
     grant({ tool: 'browser_click', ref: 'e5' }, 't1', 'call_1');
     grant({ tool: 'browser_click', ref: 'e7' }, 'run:r1', 'call_2');
@@ -717,7 +733,14 @@ describe('mlx_browser and Stop', () => {
     });
     await new Promise<void>((resolve) => proxy.listen(proxyPath, resolve));
     const grant = (c: BrowserCall, owner: string, toolCallId: string): void => {
-      host.grant(cancelKey, { toolCallId, tool: c.tool, sig: callSignature(c), origin: 'https://example.com', owner });
+      host.grant(cancelKey, {
+        toolCallId,
+        tool: c.tool,
+        sig: callSignature(c),
+        origin: 'https://example.com',
+        tab: 1,
+        owner,
+      });
     };
     const snap: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
     grant({ tool: 'browser_click', ref: 'e5' }, 't1', 'call_1');
@@ -828,6 +851,7 @@ describe('mlx_browser and Stop', () => {
       tool: click.tool,
       sig: callSignature(click),
       origin: 'https://example.com',
+      tab: 1,
       owner: 'run:r1',
       helper: true,
     });
@@ -885,6 +909,7 @@ describe('mlx_browser grant binding', () => {
         tool: c.tool,
         sig: callSignature(c),
         origin: 'https://example.com',
+        tab: 1,
         owner,
         ...(helper ? { helper: true as const } : {}),
       });
@@ -941,7 +966,14 @@ describe('mlx_browser grant binding', () => {
     await host.fresh();
     const idKey = host.issueKey('chat')!;
     const snap: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
-    host.grant(idKey, { toolCallId: 'call-a', tool: snap.tool, sig: callSignature(snap), origin: null, owner: 't1' });
+    host.grant(idKey, {
+      toolCallId: 'call-a',
+      tool: snap.tool,
+      sig: callSignature(snap),
+      origin: null,
+      tab: null,
+      owner: 't1',
+    });
     const server = serve(host, idKey);
     try {
       server.write(
@@ -977,7 +1009,7 @@ describe('mlx_browser late cancel', () => {
         seen.push(request);
         if (request.op.kind !== 'click') return answered(PAGE);
         return new Promise((resolve) => {
-          release = () => resolve({ reply: PAGE, admitted: true });
+          release = () => resolve({ reply: PAGE, admitted: true, tab: 1 });
         });
       },
       abort: () => {},
@@ -998,7 +1030,14 @@ describe('mlx_browser late cancel', () => {
     const lateKey = host.issueKey('work')!;
     const snap: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
     const grant = (c: BrowserCall, owner: string, toolCallId: string): void => {
-      host.grant(lateKey, { toolCallId, tool: c.tool, sig: callSignature(c), origin: 'https://example.com', owner });
+      host.grant(lateKey, {
+        toolCallId,
+        tool: c.tool,
+        sig: callSignature(c),
+        origin: 'https://example.com',
+        tab: 1,
+        owner,
+      });
     };
     grant({ tool: 'browser_click', ref: 'e5' }, 't1', 'call_1');
     grant(snap, 'run:r1', 'call_2');

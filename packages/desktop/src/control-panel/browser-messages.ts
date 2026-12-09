@@ -2,7 +2,7 @@
  * The agent-tab envelopes on the Control Panel's parent port (`dashboard/src/chat/browser/main-wire.ts`): the Control
  * Panel calls an op and may abort it, MAIN replies and tells tab state changes. Each reader takes exactly its keys.
  * MAIN reads a call field by field, since its agent tabs trust the request; a reply passes through unread, for the
- * Control Panel's own reply reader, beside MAIN's `admitted`. Also the Control Panel's half of the calls
+ * Control Panel's own reply reader, beside MAIN's `admitted` and `tab`. Also the Control Panel's half of the calls
  * ({@link createPanelBrowser}): a timer per call and an answer for each. Electron-free and free of dashboard values:
  * MAIN's broker and the Control Panel both import it, and a test pins the words to the wire contract.
  */
@@ -87,6 +87,11 @@ function isGen(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
+/** The number MAIN gave an agent tab: from 1. */
+function isTab(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
+}
+
 function isKey(value: unknown): boolean {
   return (BROWSER_KEYS as readonly unknown[]).includes(value);
 }
@@ -112,16 +117,16 @@ function readOp(value: unknown): AgentTabOp | null {
         : null;
     }
     case 'click': {
-      const op = exact(value, ['kind', 'ref', 'origin']);
-      if (op === null || !isRef(op.ref) || !isText(op.origin, 1, URL_MAX_CHARS)) return null;
-      return { kind, ref: op.ref, origin: op.origin };
+      const op = exact(value, ['kind', 'ref', 'origin', 'tab']);
+      if (op === null || !isRef(op.ref) || !isText(op.origin, 1, URL_MAX_CHARS) || !isTab(op.tab)) return null;
+      return { kind, ref: op.ref, origin: op.origin, tab: op.tab };
     }
     case 'type': {
-      const op = exact(value, ['kind', 'ref', 'text', 'press', 'origin']);
+      const op = exact(value, ['kind', 'ref', 'text', 'press', 'origin', 'tab']);
       if (op === null || !isRef(op.ref) || !isTypedText(op.text)) return null;
       if (op.press !== null && op.press !== 'Enter' && op.press !== 'Tab') return null;
-      if (!isText(op.origin, 1, URL_MAX_CHARS)) return null;
-      return { kind, ref: op.ref, text: op.text, press: op.press, origin: op.origin };
+      if (!isText(op.origin, 1, URL_MAX_CHARS) || !isTab(op.tab)) return null;
+      return { kind, ref: op.ref, text: op.text, press: op.press, origin: op.origin, tab: op.tab };
     }
     case 'press': {
       const op = exact(value, ['kind', 'key', 'origin']);
@@ -159,16 +164,17 @@ export function readBrowserAbortMessage(value: unknown): { id: string } | 'inval
 }
 
 /**
- * `{type: 'mlx-browser-reply', id, reply, admitted}`, the reply unread; `invalid` for another shape of that type; null
- * for another type.
+ * `{type: 'mlx-browser-reply', id, reply, admitted, tab}`, the reply unread; `invalid` for another shape of that type;
+ * null for another type.
  */
 export function readBrowserReplyMessage(
   value: unknown,
-): { id: string; reply: unknown; admitted: boolean } | 'invalid' | null {
+): { id: string; reply: unknown; admitted: boolean; tab: number | null } | 'invalid' | null {
   if (fieldOf(value, 'type') !== BROWSER_REPLY_MESSAGE) return null;
-  const m = exact(value, ['type', 'id', 'reply', 'admitted']);
+  const m = exact(value, ['type', 'id', 'reply', 'admitted', 'tab']);
   if (m === null || !isBrowserCallId(m.id) || typeof m.admitted !== 'boolean') return 'invalid';
-  return { id: m.id, reply: m.reply, admitted: m.admitted };
+  if (m.tab !== null && !isTab(m.tab)) return 'invalid';
+  return { id: m.id, reply: m.reply, admitted: m.admitted, tab: m.tab };
 }
 
 function readEvent(value: unknown): AgentTabEvent | null {
@@ -203,15 +209,15 @@ export const NO_ANSWER: AgentTabReply = {
 };
 
 /** A call that never reached MAIN: no owner was taken for it. */
-export const UNSENT: AgentTabAnswer = { reply: NO_ANSWER, admitted: false };
+export const UNSENT: AgentTabAnswer = { reply: NO_ANSWER, admitted: false, tab: null };
 /** A call MAIN got and did not answer: it may have taken the owner. */
-export const UNANSWERED: AgentTabAnswer = { reply: NO_ANSWER, admitted: true };
+export const UNANSWERED: AgentTabAnswer = { reply: NO_ANSWER, admitted: true, tab: null };
 
 export interface PanelBrowser {
   /** For the dashboard runtime's `browserControl`. */
   control: BrowserControl;
   /** MAIN's reply: ends the call of that id; an id with no open call is dropped. */
-  reply(id: string, reply: unknown, admitted: boolean): void;
+  reply(id: string, reply: unknown, admitted: boolean, tab: number | null): void;
   event(event: AgentTabEvent): void;
   /** The panel is closing: every open call gets {@link UNANSWERED} and every later one {@link UNSENT}. */
   close(): void;
@@ -272,12 +278,12 @@ export function createPanelBrowser(post: (message: unknown) => void): PanelBrows
 
   return {
     control,
-    reply(id, reply, admitted) {
+    reply(id, reply, admitted, tab) {
       const open = pending.get(id);
       if (open === undefined) return;
       pending.delete(id);
       clearTimeout(open.timer);
-      open.resolve({ reply: reply as AgentTabReply, admitted });
+      open.resolve({ reply: reply as AgentTabReply, admitted, tab });
     },
     event(event) {
       for (const listener of listeners) {

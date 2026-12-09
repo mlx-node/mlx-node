@@ -205,7 +205,7 @@ export interface ControlPanelChild {
   sendRemoteReply?(id: string, response: unknown): void;
   /** Transfer a Remote Control client port to the CONTROL PANEL process. Throws if the channel is gone. */
   sendRemotePort?(port: BrokerPort, portId: string): void;
-  /** Post `{type: 'mlx-browser-reply', id, reply, admitted}` on the parent port. Throws if the channel is gone. */
+  /** Post `{type: 'mlx-browser-reply', id, reply, admitted, tab}` on the parent port. Throws if the channel is gone. */
   sendBrowserReply?(id: string, answer: AgentTabAnswer): void;
   /** Post `{type: 'mlx-browser-event', event}` on the parent port. Throws if the channel is gone. */
   sendBrowserEvent?(event: AgentTabEvent): void;
@@ -559,14 +559,22 @@ export function createControlPanelBroker<Target>(
       };
       const tabs = deps.agentTabs;
       if (tabs === undefined) {
-        replyIfLive({ reply: { ok: false, code: 'no-window', reason: null, page: null, walk: null }, admitted: false });
+        replyIfLive({
+          reply: { ok: false, code: 'no-window', reason: null, page: null, walk: null },
+          admitted: false,
+          tab: null,
+        });
         return;
       }
       // Tabs that threw may have taken the owner first.
       void Promise.resolve()
         .then(() => tabs.call(browserOpId(w, browserCall.id), browserCall.request))
         .then(replyIfLive, () =>
-          replyIfLive({ reply: { ok: false, code: 'failed', reason: null, page: null, walk: null }, admitted: true }),
+          replyIfLive({
+            reply: { ok: false, code: 'failed', reason: null, page: null, walk: null },
+            admitted: true,
+            tab: null,
+          }),
         );
       return;
     }

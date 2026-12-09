@@ -4,7 +4,8 @@
  * MAIN owns the tab state (driving, user, stopped, idle); this service follows its events: a call MAIN answers
  * `user-control` (the user took the tab over) waits here until Hand back re-sends it, Stop or close ends it
  * (`stopped`), its owner ends, or 10 minutes pass (`taken-over`). Per conversation it keeps the last list (for the
- * next `changed:`), the names of its refs (for `did:` lines and cards) and the page address (for a card's origin).
+ * next `changed:`), the names of its refs (for `did:` lines and cards), the tab they came from (for a click or type
+ * grant) and the page address (for a card's origin).
  */
 
 import { readRef, type BrowserCall } from '../browser/args.js';
@@ -26,6 +27,7 @@ import {
   formatErrorText,
   SENT_CODES,
   TAB_CLOSED_REASON,
+  TAB_REPLACED_REASON,
   type BrowserErrorCode,
 } from '../browser/result-text.js';
 import type { ChatMode } from '../types.js';
@@ -65,6 +67,8 @@ export interface BrowserHooks {
    * here: the host closes those cards with no grant and gives the owner's new requests none.
    */
   stopped?(key: string, owner: string): void;
+  /** MAIN closed the conversation's tab: no ref of it is good any more, on a card or anywhere. */
+  tabClosed?(conv: string): void;
 }
 
 /** What the agent hosts need from the browser. Every member but `fresh` and `close` reads or changes memory only. */
@@ -93,6 +97,8 @@ export interface BrowserSource {
   pageOrigin(conv: string): string | null;
   /** The role and name of a ref (`e12`) of the conversation's current page, or null. */
   describeRef(conv: string, ref: string): RefInfo | null;
+  /** The agent tab the conversation's refs came from, or null: a click or type grant names it, and MAIN checks it. */
+  refTab(conv: string): number | null;
   /** Redaction needles: the live keys. */
   secretNeedles(): string[];
 }
@@ -110,6 +116,8 @@ interface TabView {
   /** The walk the last list with no `find` counted its new items from; a snapshot past offset 0 counts from it too. */
   newSince: Walk | null;
   refs: Map<number, RefInfo>;
+  /** The agent tab {@link refs} came from. */
+  tab: number | null;
   url: string | null;
   state: AgentTabState | null;
   /** Counts state events, so a wait knows whether the tab moved after its call was sent. */
@@ -123,7 +131,10 @@ interface Hold {
   end(how: HoldEnd): void;
 }
 
-type Sent = { kind: 'reply'; reply: AgentTabReply; admitted: boolean } | { kind: 'lost' } | { kind: 'aborted' };
+type Sent =
+  | { kind: 'reply'; reply: AgentTabReply; admitted: boolean; tab: number | null }
+  | { kind: 'lost' }
+  | { kind: 'aborted' };
 
 /**
  * An owner that sent ops for a conversation. `admitted`: MAIN answered that it holds it as an owner of the tab (or no
@@ -155,8 +166,11 @@ function refNumber(ref: string): number {
   return Number(ref.slice(1));
 }
 
-/** The op of a call; null for an act with no origin (no page was known when it was allowed). */
-export function opOf(call: BrowserCall, origin: string | null): AgentTabOp | null {
+/**
+ * The op of a call; null for an act with no origin (no page was known when it was allowed), or a click or type with no
+ * tab (no list of the page was known).
+ */
+export function opOf(call: BrowserCall, origin: string | null, tab: number | null): AgentTabOp | null {
   switch (call.tool) {
     case 'browser_open':
       return { kind: 'open', url: call.url };
@@ -171,11 +185,11 @@ export function opOf(call: BrowserCall, origin: string | null): AgentTabOp | nul
     case 'browser_back':
       return { kind: 'back' };
     case 'browser_click':
-      return origin === null ? null : { kind: 'click', ref: refNumber(call.ref), origin };
+      return origin === null || tab === null ? null : { kind: 'click', ref: refNumber(call.ref), origin, tab };
     case 'browser_type':
-      return origin === null
+      return origin === null || tab === null
         ? null
-        : { kind: 'type', ref: refNumber(call.ref), text: call.text, press: call.press, origin };
+        : { kind: 'type', ref: refNumber(call.ref), text: call.text, press: call.press, origin, tab };
     case 'browser_press':
       return origin === null ? null : { kind: 'press', key: call.key, origin };
   }
@@ -293,6 +307,10 @@ export class BrowserService implements BrowserSource {
     return this.tabs.get(conv)?.refs.get(refNumber(canonical)) ?? null;
   }
 
+  refTab(conv: string): number | null {
+    return this.tabs.get(conv)?.tab ?? null;
+  }
+
   secretNeedles(): string[] {
     return this.broker.liveKeys();
   }
@@ -307,8 +325,12 @@ export class BrowserService implements BrowserSource {
 
   /** One call the broker let through: sent to MAIN, held while the user has the tab, then written as text. */
   async run(job: BrowserJob, signal: AbortSignal): Promise<BrokerReply> {
-    const op = opOf(job.call, job.origin);
-    if (op === null) return textReply(formatErrorText('no-tab'));
+    const op = opOf(job.call, job.origin, job.tab);
+    if (op === null) {
+      return textReply(
+        job.origin === null ? formatErrorText('no-tab') : formatErrorText('page-changed', TAB_REPLACED_REASON),
+      );
+    }
     const tab = this.tab(job.conv, job.mode);
     for (;;) {
       if (signal.aborted) return endedReply(signal.reason);
@@ -328,7 +350,7 @@ export class BrowserService implements BrowserSource {
         if (end === 'closed') return textReply(formatErrorText('stopped', TAB_CLOSED_REASON));
         return textReply(formatErrorText(end));
       }
-      return this.learn(job.key, this.format(job, tab, reply));
+      return this.learn(job.key, this.format(job, tab, reply, sent.tab));
     }
   }
 
@@ -341,7 +363,7 @@ export class BrowserService implements BrowserSource {
   private tab(conv: string, mode: ChatMode): TabView {
     let tab = this.tabs.get(conv);
     if (tab === undefined) {
-      tab = { mode, walk: null, newSince: null, refs: new Map(), url: null, state: null, stateSeq: 0 };
+      tab = { mode, walk: null, newSince: null, refs: new Map(), tab: null, url: null, state: null, stateSeq: 0 };
       this.tabs.set(conv, tab);
     }
     tab.mode = mode;
@@ -476,6 +498,7 @@ export class BrowserService implements BrowserSource {
       this.endHolds(event.conv, 'closed');
       this.stopOwnersOf(event.conv, TAB_CLOSED_REASON);
       this.tabs.delete(event.conv);
+      this.tell(() => this.hooks.tabClosed?.(event.conv));
       return;
     }
     if (event.kind === 'stop') {
@@ -491,13 +514,22 @@ export class BrowserService implements BrowserSource {
   }
 
   /**
-   * Keeps the newest list, what its new items counted from (a `find` list keeps the one before), its ref names and the
-   * address; a new document starts the ref names over.
+   * Keeps the newest list, what its new items counted from (a `find` list keeps the one before), its ref names, the tab
+   * they came from and the address; a new document or a new tab starts the ref names over.
    */
-  private remember(tab: TabView, url: string, walk: Walk | null, list: { newSince: Walk | null; find: boolean }): void {
+  private remember(
+    tab: TabView,
+    url: string,
+    walk: Walk | null,
+    list: { newSince: Walk | null; find: boolean },
+    ranOn: number | null,
+  ): void {
     tab.url = url;
     if (walk === null) return;
-    if (tab.walk === null || tab.walk.doc !== walk.doc || tab.refs.size > REFS_KEPT_MAX) tab.refs.clear();
+    if (tab.walk === null || tab.walk.doc !== walk.doc || tab.tab !== ranOn || tab.refs.size > REFS_KEPT_MAX) {
+      tab.refs.clear();
+    }
+    tab.tab = ranOn;
     for (const item of walk.items) {
       if (item.t !== 'c') continue;
       tab.refs.set(item.ref, { role: item.role, name: item.name, ...(item.options === null ? {} : { select: true }) });
@@ -510,10 +542,12 @@ export class BrowserService implements BrowserSource {
     tab.walk = null;
     tab.newSince = null;
     tab.refs.clear();
+    tab.tab = null;
     tab.url = null;
   }
 
-  private format(job: BrowserJob, tab: TabView, reply: AgentTabReply): BrokerReply {
+  /** `ranOn`: the agent tab the op ran on, whose refs the reply's walk holds. */
+  private format(job: BrowserJob, tab: TabView, reply: AgentTabReply, ranOn: number | null): BrokerReply {
     const prev = tab.walk;
     const refs = (ref: number): RefInfo | null => tab.refs.get(ref) ?? null;
     if (!reply.ok) {
@@ -539,7 +573,7 @@ export class BrowserService implements BrowserSource {
         offset: 0,
         find: null,
       });
-      this.remember(tab, page.url, reply.walk, { newSince: prev, find: false });
+      this.remember(tab, page.url, reply.walk, { newSince: prev, find: false }, ranOn);
       return textReply(text);
     }
     const facts = reply.page;
@@ -575,7 +609,7 @@ export class BrowserService implements BrowserSource {
       find,
       maxBytes: listMaxBytes(call.tool),
     });
-    this.remember(tab, facts.url, reply.walk, { newSince, find: find !== null });
+    this.remember(tab, facts.url, reply.walk, { newSince, find: find !== null }, ranOn);
     return textReply(text);
   }
 }

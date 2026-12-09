@@ -71,6 +71,8 @@ export const BROWSER_ERROR_SENTENCES: Readonly<Record<BrowserErrorCode, string>>
 
 /** The `reason:` of a call that its tab's close stopped; a Stop gives none. */
 export const TAB_CLOSED_REASON = 'the tab was closed';
+/** The `reason:` of `page-changed` for a click or type whose ref came from a tab that is gone: nothing was sent. */
+export const TAB_REPLACED_REASON = 'the tab was closed or replaced; take a new snapshot';
 /** The `reason:` of `off` for a call whose frame names no tool call id: the agent is older than the app. */
 export const AGENT_UPDATE_REASON = 'the agent needs an update';
 
@@ -87,6 +89,7 @@ export const BROWSER_ERROR_REASONS: Readonly<Partial<Record<BrowserErrorCode, re
   blocked: ['not https', 'local address', 'not from this chat', 'not a web address'],
   'load-failed': ['the page crashed'],
   timeout: ['the step was sent, so it may have gone through'],
+  'page-changed': [TAB_REPLACED_REASON],
   hidden: ['the tab is covered'],
   stopped: [TAB_CLOSED_REASON],
   'no-window': ['the window shows another computer'],

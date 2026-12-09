@@ -306,10 +306,19 @@ export function readAgentTabReply(value: unknown): AgentTabReply | null {
   return null;
 }
 
-/** An answer exactly as `main-wire.ts` shapes it: a reply {@link readAgentTabReply} reads, and a boolean `admitted`. */
+/** A tab number MAIN gave: from 1. */
+function isTab(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
+}
+
+/**
+ * An answer exactly as `main-wire.ts` shapes it: a reply {@link readAgentTabReply} reads, a boolean `admitted`, and
+ * the tab the op ran on, which a reply with a walk must name.
+ */
 export function readAgentTabAnswer(value: unknown): AgentTabAnswer | null {
-  const r = exact(value, ['reply', 'admitted']);
-  if (r === null || !bool(r.admitted)) return null;
+  const r = exact(value, ['reply', 'admitted', 'tab']);
+  if (r === null || !bool(r.admitted) || (r.tab !== null && !isTab(r.tab))) return null;
   const reply = readAgentTabReply(r.reply);
-  return reply === null ? null : { reply, admitted: r.admitted };
+  if (reply === null || (reply.walk !== null && r.tab === null)) return null;
+  return { reply, admitted: r.admitted, tab: r.tab };
 }

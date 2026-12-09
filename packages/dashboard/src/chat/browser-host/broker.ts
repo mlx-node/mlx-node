@@ -1,7 +1,7 @@
 /**
  * The host's side of `mlx_browser`: a local socket that runs a browser call for a live session key only when the
  * host allowed that exact call. Every allow (no card, a card, Bypass) mints a single-use grant `{toolCallId, tool,
- * sig, origin, owner}` here before the agent hears it, under the tool call id of the ACP permission request it
+ * sig, origin, tab, owner}` here before the agent hears it, under the tool call id of the ACP permission request it
  * answered, stamped with the conversation's stop generation of that moment. The moment the call's frame reaches
  * `mlx_browser` the call is booked: the frame names that tool call id (`_meta["x.ai/toolCallId"]`), and the booking
  * takes the grant minted under it only when the grant's tool and signature are the frame's call, so it names the
@@ -74,6 +74,8 @@ export interface BrowserGrant {
   sig: string;
   /** For a click, type or press: the origin the user's OK (or the turn's) covered; MAIN checks the page against it. */
   origin: string | null;
+  /** For a click or type: the agent tab its ref came from, null when none was known; MAIN acts on no other tab. */
+  tab: number | null;
   /** The turn id of a turn or wake, or `run:<runId>`. */
   owner: string;
   /**
@@ -90,6 +92,8 @@ export interface BrowserJob {
   conv: string;
   owner: string;
   origin: string | null;
+  /** The agent tab the ref of a click or type came from (its grant's). */
+  tab: number | null;
   /** The conversation's stop generation when the call was allowed (its grant minted): MAIN refuses it past that. */
   gen: number;
   call: BrowserCall;
@@ -118,6 +122,7 @@ interface Booking {
   conv: string;
   owner: string;
   origin: string | null;
+  tab: number | null;
   helper: boolean;
   gen: number;
 }
@@ -295,6 +300,7 @@ export class BrowserBroker {
       tool: grant.tool,
       sig: grant.sig,
       origin: grant.origin,
+      tab: grant.tab,
       owner: grant.owner,
       ...(grant.helper === true ? { helper: true as const } : {}),
       gen: this.opts.gen(facts.conv),
@@ -457,6 +463,7 @@ export class BrowserBroker {
       conv: booking.conv,
       owner,
       origin: booking.origin,
+      tab: booking.tab,
       gen: booking.gen,
       call,
     };
@@ -484,6 +491,7 @@ export class BrowserBroker {
       conv: facts.conv,
       owner: grant.owner,
       origin: grant.origin,
+      tab: grant.tab,
       helper: grant.helper === true,
       gen: grant.gen,
     });

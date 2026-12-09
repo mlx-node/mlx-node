@@ -179,6 +179,8 @@ export function pickEvictable<T extends { state: AgentTabState; usedAt: number; 
 export interface BoundTab {
   conv: string;
   ticket: string;
+  /** This tab's number: new for each tab bound, never used again. Refs are good only on the tab they came from. */
+  tab: number;
   mode(): 'chat' | 'work';
   /** The agent drives the tab now: user keys and the right-click menu are held back. */
   driving(): boolean;
@@ -293,6 +295,8 @@ function blankFacts(url: string): PageFacts {
 
 /** The `reason:` of a call whose tab was closed; the host's `BROWSER_ERROR_REASONS.stopped` holds the same words. */
 const TAB_CLOSED = 'the tab was closed';
+/** The `reason:` of a ref op for a tab that is gone; the host's `TAB_REPLACED_REASON` holds the same words. */
+const TAB_REPLACED = 'the tab was closed or replaced; take a new snapshot';
 
 function fail(code: AgentTabErrorCode, reason: string | null = null): AgentTabReply {
   return { ok: false, code, reason, page: null, walk: null };
@@ -308,6 +312,8 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
   /** Sessions whose data could not be cleared: no tab opens in them again. */
   const dirty = new Set<string>();
   let focusSeq = 0;
+  /** The number of the last tab bound. */
+  let tabSeq = 0;
   /** One real key at a time in the window: the SPA has one key guard, and a key goes to whatever has focus. */
   let keysFree: Promise<void> = Promise.resolve();
   /**
@@ -682,15 +688,18 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     };
   }
 
-  /** A call its owner's stop ended says why: `the tab was closed`, or nothing for Stop. */
-  async function run(id: string, request: AgentTabRequest): Promise<AgentTabReply> {
-    const reply = await runCall(id, request);
+  /**
+   * A call its owner's stop ended says why: `the tab was closed`, or nothing for Stop. `ran.tab` is set to the tab the
+   * op runs on.
+   */
+  async function run(id: string, request: AgentTabRequest, ran: { tab: number | null }): Promise<AgentTabReply> {
+    const reply = await runCall(id, request, ran);
     if (reply.ok || reply.code !== 'stopped' || reply.reason !== null) return reply;
     const reason = tabs.get(request.conv)?.owners.stopped.get(request.owner) ?? null;
     return reason === null ? reply : { ...reply, reason };
   }
 
-  async function runCall(id: string, request: AgentTabRequest): Promise<AgentTabReply> {
+  async function runCall(id: string, request: AgentTabRequest, ran: { tab: number | null }): Promise<AgentTabReply> {
     const { conv, owner, op } = request;
     const existing = tabs.get(conv);
     if (op.kind === 'release') {
@@ -726,6 +735,10 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     try {
       if (tab.owners.stopped.has(owner)) return fail('stopped');
       if (tab.ticket === null && op.kind !== 'open') return fail('no-tab');
+      // A ref is good only on the tab whose list it came from: nothing goes to another tab.
+      if ((op.kind === 'click' || op.kind === 'type') && op.tab !== tab.bound?.tab) {
+        return fail('page-changed', TAB_REPLACED);
+      }
       if (op.kind === 'open') {
         const verdict = classifyAgentNavigation(op.url, tab.mode);
         if (verdict !== 'allow') {
@@ -760,6 +773,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       }
       if (turn.aborted) return fail('stopped');
       sendState(tab);
+      ran.tab = tab.bound?.tab ?? null;
       const started = runOp(tab, turn, op, deadline);
       done = started.done;
       const reply = await started.reply;
@@ -786,9 +800,14 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
 
   return {
     call(id, request) {
-      return run(id, request)
+      const ran: { tab: number | null } = { tab: null };
+      return run(id, request, ran)
         .catch(() => fail('failed'))
-        .then((reply) => ({ reply, admitted: tabs.get(request.conv)?.owners.owners.has(request.owner) === true }));
+        .then((reply) => ({
+          reply,
+          admitted: tabs.get(request.conv)?.owners.owners.has(request.owner) === true,
+          tab: ran.tab,
+        }));
     },
     abort(id) {
       const tab = calls.get(id);
@@ -833,9 +852,11 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       const guestGone = new Promise<void>((resolve) => {
         destroyed = resolve;
       });
+      tabSeq += 1;
       const bound: BoundTab = {
         conv: tab.conv,
         ticket: pending.ticket,
+        tab: tabSeq,
         mode: () => tab.mode,
         driving: () => tab.bound === bound && tab.owners.state === 'driving',
         blocked(url, why) {

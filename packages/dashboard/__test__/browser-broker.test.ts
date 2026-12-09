@@ -49,7 +49,7 @@ import {
   type Walk,
   type WalkItem,
 } from '../src/chat/browser/main-wire.js';
-import { formatErrorText, parseBrowserResultText } from '../src/chat/browser/result-text.js';
+import { formatErrorText, parseBrowserResultText, TAB_REPLACED_REASON } from '../src/chat/browser/result-text.js';
 import type { ChatMode } from '../src/chat/types.js';
 
 function facts(over: Partial<PageFacts> = {}): PageFacts {
@@ -86,11 +86,13 @@ class FakeControl implements BrowserControl {
   answer: (request: AgentTabRequest) => AgentTabReply | Promise<AgentTabReply> = () => PAGE;
   /** MAIN's `admitted` for a call: whether it holds the call's owner as an owner of the tab. */
   admits: (request: AgentTabRequest) => boolean = () => true;
+  /** The tab an op ran on. */
+  tab = 1;
 
   async call(id: string, request: AgentTabRequest): Promise<AgentTabAnswer> {
     this.calls.push({ id, request });
     const reply = await this.answer(request);
-    return { reply, admitted: this.admits(request) };
+    return { reply, admitted: this.admits(request), tab: this.tab };
   }
 
   abort(id: string): void {
@@ -130,10 +132,12 @@ interface Setup {
   holds: Array<{ owner: string; on: boolean }>;
   /** Each owner a Stop or close told the host it stopped. */
   told: Array<{ key: string; owner: string }>;
+  /** Each conversation whose tab MAIN said it closed. */
+  closedTabs: string[];
   ledger: Set<string>;
   sessions: Map<string, string>;
   issue(mode: ChatMode, conv?: string): string;
-  /** Mints a grant for `call` under `id` (else a new tool call id) and returns that id. */
+  /** Mints a grant for `call` under `id` (else a new tool call id) and returns that id; a click or type names tab 1. */
   allow(call: BrowserCall, owner?: string, origin?: string | null, key?: string, id?: string): string;
   /**
    * Asks `call` under `id`, as the agent's frame names it; with no `id`, under the oldest id {@link allow} gave this
@@ -158,6 +162,7 @@ async function setup(mode: ChatMode = 'chat'): Promise<Setup> {
   const images = new Set<string>();
   const holds: Array<{ owner: string; on: boolean }> = [];
   const told: Array<{ key: string; owner: string }> = [];
+  const closedTabs: string[] = [];
   const ledger = new Set<string>();
   service.attach({
     session: (key) => {
@@ -168,6 +173,7 @@ async function setup(mode: ChatMode = 'chat'): Promise<Setup> {
     ledgerAdd: () => {},
     holdCap: (_key, owner, on) => holds.push({ owner, on }),
     stopped: (key, owner) => told.push({ key, owner }),
+    tabClosed: (conv) => closedTabs.push(conv),
   });
   await service.fresh();
   const endpoint = service.endpoint;
@@ -191,12 +197,14 @@ async function setup(mode: ChatMode = 'chat'): Promise<Setup> {
     images,
     holds,
     told,
+    closedTabs,
     ledger,
     sessions,
     issue,
     allow: (call, owner = 't1', origin = 'https://example.com', k = key, id = newId()) => {
       const sig = callSignature(call);
-      service.grant(k, { toolCallId: id, tool: call.tool, sig, origin, owner });
+      const tab = call.tool === 'browser_click' || call.tool === 'browser_type' ? 1 : null;
+      service.grant(k, { toolCallId: id, tool: call.tool, sig, origin, tab, owner });
       allowed.set(k, [...(allowed.get(k) ?? []), { sig, id }]);
       return id;
     },
@@ -253,7 +261,7 @@ describe('browser broker: keys and grants', () => {
     const unbound = s.service.issueKey('chat')!;
     s.allow(SNAP, 't1', null, unbound);
     expect(code(await s.ask(SNAP, unbound))).toBe('off');
-    const back = { tool: 'browser_back' as const, sig: 'x', origin: null, owner: 't1' };
+    const back = { tool: 'browser_back' as const, sig: 'x', origin: null, tab: null, owner: 't1' };
     expect(s.service.grant('d'.repeat(64), { toolCallId: 'call_x', ...back })).toBe(false);
     expect(s.service.grant(s.key, { toolCallId: '', ...back })).toBe(false);
     expect(s.control.ops()).toHaveLength(1);
@@ -367,7 +375,7 @@ describe('browser broker: keys and grants', () => {
       mode: 'work',
       owner: 'run:r1',
       gen: 0,
-      op: { kind: 'click', ref: 5, origin: 'https://a.example' },
+      op: { kind: 'click', ref: 5, origin: 'https://a.example', tab: 1 },
     });
     // A frame naming a grant's id with another call runs nothing, and the grant is spent.
     const typed = s.allow(CLICK);
@@ -393,7 +401,7 @@ describe('browser broker: keys and grants', () => {
     ]);
     // A second allow under one id while the first is unused: a frame could not tell them apart, so neither runs.
     s.allow(SNAP, 't1', null, s.key, 'call_twice');
-    const twice = { toolCallId: 'call_twice', tool: SNAP.tool, sig: callSignature(SNAP), origin: null };
+    const twice = { toolCallId: 'call_twice', tool: SNAP.tool, sig: callSignature(SNAP), origin: null, tab: null };
     expect(s.service.grant(s.key, { ...twice, owner: 'run:r1', helper: true })).toBe(false);
     const ran = s.control.ops().length;
     expect(code(await s.ask(SNAP, s.key, 'call_twice'))).toBe('consent-needed');
@@ -543,13 +551,13 @@ describe('browser broker: keys and grants', () => {
       walk: null,
     });
     const said: Record<string, AgentTabAnswer> = {
-      'run:a': { reply: refused('blocked'), admitted: true },
-      'run:b': { reply: refused('no-tab'), admitted: false },
-      'run:c': { reply: refused('no-window'), admitted: false },
-      'run:d': { reply: refused('stopped'), admitted: false },
-      'run:e': { reply: refused('stopped'), admitted: true },
-      'run:f': { reply: refused('no-tab'), admitted: true },
-      'run:g': { reply: refused('blocked'), admitted: false },
+      'run:a': { reply: refused('blocked'), admitted: true, tab: null },
+      'run:b': { reply: refused('no-tab'), admitted: false, tab: null },
+      'run:c': { reply: refused('no-window'), admitted: false, tab: null },
+      'run:d': { reply: refused('stopped'), admitted: false, tab: null },
+      'run:e': { reply: refused('stopped'), admitted: true, tab: null },
+      'run:f': { reply: refused('no-tab'), admitted: true, tab: null },
+      'run:g': { reply: refused('blocked'), admitted: false, tab: null },
     };
     s.control.answer = (request) => said[request.owner]!.reply;
     s.control.admits = (request) => said[request.owner]!.admitted;
@@ -717,6 +725,7 @@ describe('browser broker: keys and grants', () => {
       tool: shot.tool,
       sig: callSignature(shot),
       origin: null,
+      tab: null,
       owner: 'run:r1',
       helper: true,
     });
@@ -1084,10 +1093,95 @@ describe('the browser endpoint folder and path', () => {
       tool: 'browser_back',
       sig: callSignature({ tool: 'browser_back' }),
       origin: null,
+      tab: null,
       owner: 't',
     });
     expect(code(await askBroker({ endpoint, key }, { tool: 'browser_back' }, 'call_back'))).toBe('page');
     await service.close();
     expect(() => lstatSync(folder)).toThrow();
+  });
+});
+
+describe('R9 C-1: a ref is good only on the agent tab its list came from', () => {
+  const item = (ref: number, name: string): WalkItem => ({
+    t: 'c',
+    ref,
+    role: 'button',
+    name,
+    hint: null,
+    states: [],
+    value: null,
+    options: null,
+    more: 0,
+    pos: 'v',
+    sec: 0,
+  });
+  const listing = (items: WalkItem[]): AgentTabReply => ({ ...PAGE, walk: { ...PAGE.walk!, items } });
+
+  it('R9 C-1: sends no click or type whose grant names no tab, and tells the model to take a new list', async () => {
+    const s = await setup();
+    const typing: BrowserCall = { tool: 'browser_type', ref: 'e5', text: 'x', press: null };
+    for (const made of [CLICK, typing]) {
+      const id = `call_r9_${made.tool}`;
+      const grant = { toolCallId: id, tool: made.tool, sig: callSignature(made), origin: 'https://example.com' };
+      expect(s.service.grant(s.key, { ...grant, tab: null, owner: 't1' })).toBe(true);
+      const parsed = parseBrowserResultText((await s.ask(made, s.key, id)).text);
+      expect(parsed).toMatchObject({ kind: 'error', code: 'page-changed', reason: TAB_REPLACED_REASON, page: null });
+    }
+    expect(s.control.calls).toEqual([]);
+  });
+
+  it('R9 C-1: keeps the tab its refs came from beside them; a list of another tab or the close starts them over', async () => {
+    const s = await setup();
+    s.control.answer = () => listing([item(1, 'Buy now')]);
+    expect(code(await s.ask(SNAP, s.key, s.allow(SNAP)))).toBe('page');
+    expect(s.service.refTab('c1')).toBe(1);
+    expect(s.service.describeRef('c1', 'e1')).toEqual({ role: 'button', name: 'Buy now' });
+    // Another tab's list starts the refs over, though its document id is the same.
+    s.control.tab = 2;
+    s.control.answer = () => listing([item(2, 'Delete account')]);
+    expect(code(await s.ask(SNAP, s.key, s.allow(SNAP)))).toBe('page');
+    expect(s.service.refTab('c1')).toBe(2);
+    expect(s.service.describeRef('c1', 'e1')).toBeNull();
+    expect(s.service.describeRef('c1', 'e2')).toEqual({ role: 'button', name: 'Delete account' });
+    // A read names its tab but no list: the refs and their tab stay.
+    s.control.tab = 3;
+    s.control.answer = () => ({
+      ...PAGE,
+      walk: null,
+      read: { html: '<p>x</p>', text: 'x', htmlCut: false, textCut: false },
+    });
+    const read: BrowserCall = { tool: 'browser_read', offset: 0, find: null };
+    expect(code(await s.ask(read, s.key, s.allow(read)))).toBe('text');
+    expect(s.service.refTab('c1')).toBe(2);
+    s.control.emit({ conv: 'c1', kind: 'closed', gen: 1 });
+    expect(s.service.refTab('c1')).toBeNull();
+    expect(s.service.describeRef('c1', 'e2')).toBeNull();
+    expect(s.closedTabs).toEqual(['c1']);
+    // The click of an owner the close did not stop goes to MAIN with the tab it came from, and MAIN decides.
+    const clickId = s.allow(CLICK, 't2');
+    await s.ask(CLICK, s.key, clickId);
+    expect(s.control.ops().at(-1)?.op).toEqual({ kind: 'click', ref: 5, origin: 'https://example.com', tab: 1 });
+  });
+
+  it('R9 C-1: an answer whose list names no tab, or a tab that is no whole number from 1, is not an answer', async () => {
+    const s = await setup();
+    const answers: unknown[] = [
+      { reply: PAGE, admitted: true, tab: null },
+      { reply: PAGE, admitted: true },
+      { reply: PAGE, admitted: true, tab: 0 },
+      { reply: PAGE, admitted: true, tab: 1.5 },
+      { reply: PAGE, admitted: true, tab: '1' },
+    ];
+    let next = 0;
+    const control = s.control as unknown as { call: (id: string, request: AgentTabRequest) => Promise<unknown> };
+    control.call = () => Promise.resolve(answers[next++]);
+    for (let i = 0; i < answers.length; i++) {
+      expect(parseBrowserResultText((await s.ask(SNAP, s.key, s.allow(SNAP))).text), String(i)).toMatchObject({
+        kind: 'error',
+        code: 'browser-error',
+      });
+    }
+    expect(s.service.refTab('c1')).toBeNull();
   });
 });

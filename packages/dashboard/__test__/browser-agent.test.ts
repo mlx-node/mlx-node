@@ -18,6 +18,7 @@ import { AgentHost, type AgentHostOptions, type HostTimings, type TurnResult } f
 import {
   BROWSER_OPEN_DENIED_NOTE,
   BROWSER_STOPPED_NOTE,
+  BROWSER_TAB_REPLACED_NOTE,
   BROWSER_TYPE_DENIED_NOTE,
   CHAT_BROWSER_CALLS_PER_TURN_MAX,
   CHAT_PERMISSIONS_PER_TURN_MAX,
@@ -97,9 +98,9 @@ function helperCall(tool: string, input: unknown, cwd: string, runId: string | n
   };
 }
 
-/** MAIN's answer for a reply of an owner it admitted. */
+/** MAIN's answer for a reply of an owner it admitted, on tab 1. */
 function answered(reply: AgentTabReply): Promise<AgentTabAnswer> {
-  return Promise.resolve({ reply, admitted: true });
+  return Promise.resolve({ reply, admitted: true, tab: 1 });
 }
 
 function signed(tool: BrowserCall['tool'], input: unknown): string {
@@ -114,10 +115,14 @@ interface BrowserLog {
   tabs: string[];
 }
 
-function fakeBrowser(): { source: BrowserSource; log: BrowserLog; page: { origin: string | null } } {
+function fakeBrowser(): {
+  source: BrowserSource;
+  log: BrowserLog;
+  page: { origin: string | null; tab: number | null };
+} {
   let n = 0;
   const log: BrowserLog = { issued: [], revoked: [], grants: [], ended: [], tabs: [] };
-  const page: { origin: string | null } = { origin: SITE };
+  const page: { origin: string | null; tab: number | null } = { origin: SITE, tab: 1 };
   const source: BrowserSource = {
     endpoint: ENDPOINT,
     fresh: () => Promise.resolve(),
@@ -149,6 +154,7 @@ function fakeBrowser(): { source: BrowserSource; log: BrowserLog; page: { origin
           : ref === 'e5'
             ? { role: 'textbox', name: 'Email' }
             : null,
+    refTab: () => page.tab,
     secretNeedles: () => [],
   };
   return { source, log, page };
@@ -632,7 +638,8 @@ describe('Chat browser turns', () => {
       expect(answers(fake)).toEqual([ALLOW, ALLOW, ALLOW, ALLOW]);
       expect(fake.interactions).toHaveLength(1);
       const key = log.issued[0]!;
-      // Each grant is bound to the tool call id of the request it answered (the card's too).
+      // Each grant is bound to the tool call id of the request it answered (the card's too); a click or type names
+      // the tab its ref came from.
       expect(log.grants).toEqual([
         {
           key,
@@ -640,6 +647,7 @@ describe('Chat browser turns', () => {
           tool: 'browser_snapshot',
           sig: signed('browser_snapshot', {}),
           origin: null,
+          tab: null,
           owner: turnId,
         },
         {
@@ -648,6 +656,7 @@ describe('Chat browser turns', () => {
           tool: 'browser_read',
           sig: signed('browser_read', { find: 'price' }),
           origin: null,
+          tab: null,
           owner: turnId,
         },
         {
@@ -656,6 +665,7 @@ describe('Chat browser turns', () => {
           tool: 'browser_click',
           sig: signed('browser_click', { ref: 'e3' }),
           origin: SITE,
+          tab: 1,
           owner: turnId,
         },
         {
@@ -664,6 +674,7 @@ describe('Chat browser turns', () => {
           tool: 'browser_type',
           sig: signed('browser_type', { ref: 'e5', text: 'dana@example.com' }),
           origin: SITE,
+          tab: 1,
           owner: turnId,
         },
       ]);
@@ -1253,6 +1264,7 @@ describe('browser links in the address ledger', () => {
         conv: sessionId,
         owner: 't1',
         origin: null,
+        tab: null,
         gen: 0,
         call,
       });
@@ -1359,6 +1371,7 @@ describe('browser links in the address ledger', () => {
           conv: sessionId,
           owner: 't1',
           origin: null,
+          tab: null,
           gen: 0,
           call: { tool: 'browser_read', offset: 0, find: null },
         },
@@ -1459,6 +1472,7 @@ describe('browser read cuts in the address ledger', () => {
             conv: sessionId,
             owner: 't1',
             origin: null,
+            tab: null,
             gen: 0,
             call: { tool: 'browser_read', offset, find },
           },
@@ -1544,6 +1558,7 @@ describe('a read MAIN cut in the address ledger', () => {
             conv: sessionId,
             owner: 't1',
             origin: null,
+            tab: null,
             gen: 0,
             call: { tool: 'browser_read', offset, find },
           },
@@ -1631,6 +1646,7 @@ describe('a read MAIN cut in the address ledger', () => {
             conv: sessionId,
             owner: 't1',
             origin: null,
+            tab: null,
             gen: 0,
             call: { tool: 'browser_read', offset, find: null },
           },
@@ -1754,6 +1770,7 @@ describe('H-1: agent-bar Stop and the tab close with a browser card open', () =>
         conv: sessionId,
         owner,
         origin: null,
+        tab: null,
         gen: 0,
         call: { tool: 'browser_snapshot', offset: 0, find: null },
       },
@@ -2202,6 +2219,200 @@ describe('the Chat cap while the user has the tab', () => {
     } finally {
       vi.useRealTimers();
       await fake.close();
+    }
+  });
+});
+
+describe('R9 C-1: a click or type card is good only on the agent tab its ref came from', () => {
+  const PAGE = {
+    url: `${SITE}/`,
+    title: 'Shop',
+    loading: false,
+    newDocument: false,
+    urlChanged: false,
+    titleChanged: false,
+    target: null,
+    picked: null,
+    pressed: null,
+    stayed: false,
+    events: [],
+  };
+  /** What e1 is on each tab: tab 1 buys, the tab that replaced it deletes the account. */
+  const NAMES = ['', 'Buy now', 'Delete account'];
+  const CLICK: BrowserCall = { tool: 'browser_click', ref: 'e1' };
+
+  /** MAIN with one live tab at a time. It clicks e1 of the live tab whatever tab a click names: the host is on test. */
+  function tabsMain() {
+    const listeners = new Set<(event: AgentTabEvent) => void>();
+    const state = { live: 1, clicks: [] as string[] };
+    const listed = (tab: number): AgentTabReply => ({
+      ok: true,
+      page: PAGE,
+      walk: {
+        doc: tab.toString(16).padStart(16, '0'),
+        vw: 1000,
+        vh: 800,
+        modal: null,
+        cut: false,
+        sections: [],
+        items: [
+          {
+            t: 'c',
+            ref: 1,
+            role: 'button',
+            name: NAMES[tab]!,
+            hint: null,
+            states: [],
+            value: null,
+            options: null,
+            more: 0,
+            pos: 'v',
+            sec: 0,
+          },
+        ],
+      },
+      read: null,
+      image: null,
+    });
+    const said = (reply: AgentTabReply, tab: number | null): Promise<AgentTabAnswer> =>
+      Promise.resolve({ reply, admitted: true, tab });
+    const control: BrowserControl = {
+      call: (_id, request) => {
+        if (request.op.kind === 'release' || request.op.kind === 'close') {
+          return said({ ...listed(state.live), walk: null }, null);
+        }
+        if (request.op.kind === 'click') state.clicks.push(NAMES[state.live]!);
+        return said(listed(state.live), state.live);
+      },
+      abort: () => {},
+      onEvent: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    };
+    return {
+      control,
+      state,
+      emit: (event: AgentTabEvent) => {
+        for (const listener of listeners) listener(event);
+      },
+    };
+  }
+
+  /** A host over the real service of `main`, wired as the Control Panel wires it. */
+  async function hostOn(main: ReturnType<typeof tabsMain>, mode: ChatMode, gates: string) {
+    const service = new BrowserService({ dir: join(gates, 'browser'), control: main.control });
+    const steps = [call('browser_click', { ref: 'e1' }), { holdOn: join(gates, 'again') }];
+    const fake = await browserFake({
+      ...(mode === 'work'
+        ? { mode: 'work' as const, permission: { modeOf: () => 'ask' as const, watched: () => true } }
+        : {}),
+      browser: service,
+      scenario: () => {
+        const all = [...steps, call('browser_click', { ref: 'e1' }), { holdOn: join(gates, 'never') }, ...END];
+        return mode === 'work'
+          ? scenario('work-always', [{ match: '', steps: all }])
+          : chatScenario([{ match: 'go', steps: all }]);
+      },
+    });
+    service.attach({
+      session: (k) => {
+        const found = fake.host.browserSession(k);
+        return found === null ? null : { conv: found.conv, images: false };
+      },
+      allowsOpen: () => true,
+      ledgerAdd: () => {},
+      holdCap: (k, o, on) => fake.host.browserHoldCap(k, o, on),
+      stopped: (k, o) => fake.host.browserStopped(k, o),
+      tabClosed: (conv) => fake.host.browserTabClosed(conv),
+    });
+    const cwd = mode === 'work' ? { cwd: fake.project } : {};
+    const { sessionId } = await fake.host.createSession({ modelId: MODEL, ...cwd });
+    const created = fake.sent().find((m) => m.method === 'session/new')!;
+    const key = envOf(mcpServers(created).find((s) => s.name === BROWSER_SERVER_NAME)!).MLX_BROWSER_KEY!;
+    /** A call another owner (a run) made, as the service runs it. */
+    const ran = async (owner: string, gen: number, made: BrowserCall): Promise<string | null> => {
+      const job = { key, mode, conv: sessionId, owner, origin: null, tab: null, gen, call: made };
+      const parsed = parseBrowserResultText((await service.run(job, new AbortController().signal)).text);
+      return parsed === null ? null : parsed.kind === 'error' ? parsed.code : parsed.kind;
+    };
+    /** The click the agent's `mlx_browser` makes under the tool call id of a card. */
+    const clicked = async (toolCallId: string): Promise<string | null> => {
+      const parsed = parseBrowserResultText(
+        (await askBroker({ endpoint: service.endpoint, key }, CLICK, toolCallId)).text,
+      );
+      return parsed === null ? null : parsed.kind === 'error' ? parsed.code : parsed.kind;
+    };
+    return { service, fake, sessionId, key, cwd, ran, clicked };
+  }
+
+  const snap: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
+
+  for (const mode of ['chat', 'work'] as const) {
+    it(`${mode}: R9 C-1 the tab closes, its last owner ends and a run opens the site again: the open card ends with no grant, click or OK for the site; a fresh list asks anew`, async () => {
+      const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-tab-'));
+      roots.push(gates);
+      const main = tabsMain();
+      const { service, fake, sessionId, key, cwd, ran, clicked } = await hostOn(main, mode, gates);
+      try {
+        expect(await ran('run:r1', 0, snap)).toBe('page');
+        fake.host.startTurn(sessionId, 'go', { modelId: MODEL, ...cwd });
+        await cardCount(fake, 1);
+        const card = browserCard(fake, 0);
+        expect(card).toMatchObject({ ask: 'act', action: 'Click "Buy now"' });
+        main.state.live = 2;
+        main.emit({ conv: sessionId, kind: 'closed', gen: 1 });
+        service.ownerEnded(key, 'run:r1');
+        expect(await ran('run:r2', 1, { tool: 'browser_open', url: `${SITE}/` })).toBe('page');
+        try {
+          fake.host.answerBrowser(sessionId, card.id, 'allow');
+        } catch {
+          // The card is gone.
+        }
+        expect(await clicked(card.toolCallId)).toBe('consent-needed');
+        expect(main.state.clicks).toEqual([]);
+        expect(fake.closed).toEqual([{ sessionId, id: card.id, reason: 'cancelled' }]);
+        expect(answers(fake)).toEqual([denied(BROWSER_TAB_REPLACED_NOTE)]);
+        expect(fake.webDenied).toEqual([BROWSER_TAB_REPLACED_NOTE]);
+
+        writeFileSync(join(gates, 'again'), '');
+        await cardCount(fake, 2);
+        const next = browserCard(fake, 1);
+        expect(next).toMatchObject({ ask: 'act', action: 'Click "Delete account"' });
+        fake.host.answerBrowser(sessionId, next.id, 'allow');
+        expect(await clicked(next.toolCallId)).toBe('page');
+        expect(main.state.clicks).toEqual(['Delete account']);
+      } finally {
+        await fake.close();
+        await service.close();
+      }
+    });
+  }
+
+  it('R9 C-1: a card whose tab the host learned was replaced, with no close heard, ends at Allow with no grant, click or OK for the site', async () => {
+    const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-tab-'));
+    roots.push(gates);
+    const main = tabsMain();
+    const { service, fake, sessionId, cwd, ran, clicked } = await hostOn(main, 'chat', gates);
+    try {
+      expect(await ran('run:r1', 0, snap)).toBe('page');
+      fake.host.startTurn(sessionId, 'go', { modelId: MODEL, ...cwd });
+      await cardCount(fake, 1);
+      const card = browserCard(fake, 0);
+      main.state.live = 2;
+      expect(await ran('run:r2', 0, snap)).toBe('page');
+      fake.host.answerBrowser(sessionId, card.id, 'allow');
+      expect(await clicked(card.toolCallId)).toBe('consent-needed');
+      expect(main.state.clicks).toEqual([]);
+      expect(fake.closed).toEqual([{ sessionId, id: card.id, reason: 'answered' }]);
+      expect(answers(fake)).toEqual([denied(BROWSER_TAB_REPLACED_NOTE)]);
+
+      writeFileSync(join(gates, 'again'), '');
+      await cardCount(fake, 2);
+      expect(browserCard(fake, 1)).toMatchObject({ ask: 'act', action: 'Click "Delete account"' });
+    } finally {
+      await fake.close();
+      await service.close();
     }
   });
 });

@@ -330,6 +330,9 @@ export const BROWSER_OPEN_DENIED_NOTE = WEB_FETCH_DENIED_NOTE;
 export const BROWSER_TYPE_DENIED_NOTE = 'The user did not allow typing this text. Do not try it again.';
 /** A browser request of an owner the agent-bar Stop or the tab's close stopped: refused with no card. */
 export const BROWSER_STOPPED_NOTE = BROWSER_ERROR_SENTENCES.stopped;
+/** A click or type card whose ref came from a tab that closed or was replaced: refused with no grant. */
+export const BROWSER_TAB_REPLACED_NOTE =
+  'The browser tab was closed or replaced, so this step was not done. Call browser_snapshot for a new list, then try again.';
 
 export function browserActDeniedNote(host: string): string {
   return `The user did not allow the agent to act on ${host}. Do not try again on this site in this turn.`;

@@ -574,7 +574,7 @@ class FakeControl implements BrowserControl {
 
   call(id: string, request: AgentTabRequest): Promise<AgentTabAnswer> {
     this.calls.push({ id, request });
-    return Promise.resolve({ reply: this.answer(request) as AgentTabReply, admitted: true });
+    return Promise.resolve({ reply: this.answer(request) as AgentTabReply, admitted: true, tab: 1 });
   }
 
   abort(id: string): void {
@@ -587,8 +587,9 @@ class FakeControl implements BrowserControl {
   }
 }
 
+/** A job whose ref, for a click or type, came from tab 1. */
 function job(call: BrowserCall, origin: string | null = 'https://example.com'): BrowserJob {
-  return { key: 'k'.repeat(64), mode: 'chat', conv: 'c1', owner: 't1', origin, gen: 0, call };
+  return { key: 'k'.repeat(64), mode: 'chat', conv: 'c1', owner: 't1', origin, tab: 1, gen: 0, call };
 }
 
 describe('browser service: one result', () => {
@@ -722,7 +723,7 @@ describe('browser service: one result', () => {
     await service.close();
   });
 
-  it('sends refs as numbers and the grant origin with every act', async () => {
+  it('sends refs as numbers, the grant origin with every act, and the tab of the ref with a click or type', async () => {
     const control = new FakeControl();
     const service = new BrowserService({ dir: '/nowhere', control });
     const signal = new AbortController().signal;
@@ -735,7 +736,7 @@ describe('browser service: one result', () => {
         mode: 'chat',
         owner: 't1',
         gen: 0,
-        op: { kind: 'type', ref: 7, text: 'hi', press: 'Tab', origin: 'https://a.example' },
+        op: { kind: 'type', ref: 7, text: 'hi', press: 'Tab', origin: 'https://a.example', tab: 1 },
       },
       {
         conv: 'c1',

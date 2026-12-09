@@ -49,7 +49,7 @@ afterEach(() => {
 });
 
 interface Spawn {
-  replies: Array<{ id: string; reply: AgentTabReply; admitted: boolean }>;
+  replies: Array<{ id: string; reply: AgentTabReply; admitted: boolean; tab: number | null }>;
   events: AgentTabEvent[];
   refuseEvents: boolean;
   exit(code: number | null): void;
@@ -116,14 +116,21 @@ function harness(agentTabs?: BrokerAgentTabs) {
 
 /** Agent tabs that record every call and answer when the test says so. */
 function fakeTabs() {
-  const calls: Array<{ id: string; request: AgentTabRequest; answer(reply: AgentTabReply, admitted?: boolean): void }> =
-    [];
+  const calls: Array<{
+    id: string;
+    request: AgentTabRequest;
+    answer(reply: AgentTabReply, admitted?: boolean, tab?: number | null): void;
+  }> = [];
   const aborts: string[] = [];
   let gone = 0;
   const tabs: BrokerAgentTabs = {
     call: (id, request) =>
       new Promise((resolve) =>
-        calls.push({ id, request, answer: (reply, admitted = true) => resolve({ reply, admitted }) }),
+        calls.push({
+          id,
+          request,
+          answer: (reply, admitted = true, tab = null) => resolve({ reply, admitted, tab }),
+        }),
       ),
     abort: (id) => aborts.push(id),
     childGone: () => {
@@ -162,7 +169,7 @@ describe('agent tab calls through the broker', () => {
     expect(t.calls.map((c) => c.request)).toEqual([snapshot()]);
     t.calls[0]!.answer(fail('stopped'), false);
     await flush();
-    expect(h.spawns[0]!.replies).toEqual([{ id: 'b-1', reply: fail('stopped'), admitted: false }]);
+    expect(h.spawns[0]!.replies).toEqual([{ id: 'b-1', reply: fail('stopped'), admitted: false, tab: null }]);
   });
 
   it('answers no-window with no agent tabs, and failed when the tabs throw', async () => {
@@ -170,7 +177,7 @@ describe('agent tab calls through the broker', () => {
     createControlPanelBroker(h.deps).attach('win');
     h.spawns[0]!.say(callOf('b-1', snapshot()));
     await flush();
-    expect(h.spawns[0]!.replies).toEqual([{ id: 'b-1', reply: fail('no-window'), admitted: false }]);
+    expect(h.spawns[0]!.replies).toEqual([{ id: 'b-1', reply: fail('no-window'), admitted: false, tab: null }]);
 
     const throwing = harness({
       call: () => Promise.reject(new Error('boom')),
@@ -181,7 +188,7 @@ describe('agent tab calls through the broker', () => {
     createControlPanelBroker(throwing.deps).attach('win');
     throwing.spawns[0]!.say(callOf('b-2', snapshot()));
     await flush();
-    expect(throwing.spawns[0]!.replies).toEqual([{ id: 'b-2', reply: fail('failed'), admitted: true }]);
+    expect(throwing.spawns[0]!.replies).toEqual([{ id: 'b-2', reply: fail('failed'), admitted: true, tab: null }]);
   });
 
   it('refuses a call or abort of another shape, and reports it', async () => {
@@ -226,7 +233,7 @@ describe('agent tab calls through the broker', () => {
     t.calls[1]!.answer(fail('stopped'));
     await flush();
     expect(h.spawns[0]!.replies).toEqual([]);
-    expect(h.spawns[1]!.replies).toEqual([{ id: 'b-1', reply: fail('stopped'), admitted: true }]);
+    expect(h.spawns[1]!.replies).toEqual([{ id: 'b-1', reply: fail('stopped'), admitted: true, tab: null }]);
     // A stray message of the dead child changes nothing.
     h.spawns[0]!.say(callOf('b-9', snapshot()));
     await flush();
@@ -235,7 +242,7 @@ describe('agent tab calls through the broker', () => {
 
   it('restarts the child even when the tabs fail to wind down or to give their generations', () => {
     const h = harness({
-      call: () => Promise.resolve({ reply: fail('failed'), admitted: true }),
+      call: () => Promise.resolve({ reply: fail('failed'), admitted: true, tab: null }),
       abort: () => undefined,
       childGone: () => {
         throw new Error('boom');
@@ -300,7 +307,7 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
       stayed: false,
       events: [],
     },
-    walk: null,
+    walk: { doc: '0123456789abcdef', vw: 1000, vh: 800, modal: null, cut: false, sections: [], items: [] },
     read: null,
     image: null,
   });
@@ -379,7 +386,8 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
       let replied = 0;
       let told = 0;
       const pump = setInterval(() => {
-        for (const { id, reply, admitted } of spawn.replies.slice(replied)) browser.reply(id, reply, admitted);
+        for (const { id, reply, admitted, tab } of spawn.replies.slice(replied))
+          browser.reply(id, reply, admitted, tab);
         replied = spawn.replies.length;
         for (const event of spawn.events.slice(told)) browser.event(event);
         told = spawn.events.length;
@@ -423,6 +431,7 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
         tool: call.tool,
         sig: callSignature(call),
         origin: 'https://example.com',
+        tab: service.refTab('c1'),
         owner,
       });
       return (await askBroker({ endpoint: service.endpoint, key }, call, toolCallId)).text;
@@ -445,8 +454,8 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
       gen: 0,
       op: { kind: 'open', url: 'https://example.com/' },
     };
-    expect(await p.browser.control.call('b-1', open)).toEqual({ reply: ok(), admitted: true });
-    expect(await p.browser.control.call('b-2', snapshot())).toEqual({ reply: ok(), admitted: true });
+    expect(await p.browser.control.call('b-1', open)).toEqual({ reply: ok(), admitted: true, tab: 1 });
+    expect(await p.browser.control.call('b-2', snapshot())).toEqual({ reply: ok(), admitted: true, tab: 1 });
     await vi.waitFor(() => expect(p.heard).toEqual([{ conv: 'c1', kind: 'state', state: 'driving', gen: 0 }]));
     expect(w.sent.filter((m) => m.type === 'open')).toHaveLength(1);
     p.stop();
@@ -471,7 +480,7 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
       gen: 0,
       op: { kind: 'open', url: 'https://example.com/' },
     };
-    expect(await first.browser.control.call('b-1', open)).toEqual({ reply: ok(), admitted: true });
+    expect(await first.browser.control.call('b-1', open)).toEqual({ reply: ok(), admitted: true, tab: 1 });
     const reading = first.browser.control.call('b-2', { ...snapshot(), op: { kind: 'read' } });
     await vi.waitFor(() => expect(hold).not.toBeNull());
     w.h.spawns[0]!.exit(1);
@@ -482,7 +491,7 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
 
     w.h.restart();
     const second = w.panel();
-    expect(await second.browser.control.call('b-1', snapshot('t-2'))).toEqual({ reply: ok(), admitted: true });
+    expect(await second.browser.control.call('b-1', snapshot('t-2'))).toEqual({ reply: ok(), admitted: true, tab: 1 });
     expect(w.sent.filter((m) => m.type === 'open')).toHaveLength(1);
     expect(w.sent.filter((m) => m.type === 'state' && m.state === 'idle').length).toBeGreaterThan(0);
     expect(w.h.spawns[0]!.replies.map((r) => r.id)).toEqual(['b-1']);
@@ -774,6 +783,7 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
         tool: call.tool,
         sig: callSignature(call),
         origin: 'https://example.com',
+        tab: service.refTab('c1'),
         owner,
       });
       return toolCallId;

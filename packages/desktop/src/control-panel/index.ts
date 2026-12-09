@@ -289,7 +289,7 @@ toMain.on('message', (event) => {
     return;
   }
   if (browserReply !== null) {
-    browser.reply(browserReply.id, browserReply.reply, browserReply.admitted);
+    browser.reply(browserReply.id, browserReply.reply, browserReply.admitted, browserReply.tab);
     return;
   }
   const browserEvent = readBrowserEventMessage(event.data);

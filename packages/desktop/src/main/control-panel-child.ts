@@ -81,7 +81,13 @@ export function electronBrokerDeps(options: ControlPanelChildOptions): BrokerDep
           child.postMessage({ type: REMOTE_PORT_MESSAGE, portId }, [port as unknown as Electron.MessagePortMain]);
         },
         sendBrowserReply(id: string, answer: AgentTabAnswer): void {
-          child.postMessage({ type: BROWSER_REPLY_MESSAGE, id, reply: answer.reply, admitted: answer.admitted });
+          child.postMessage({
+            type: BROWSER_REPLY_MESSAGE,
+            id,
+            reply: answer.reply,
+            admitted: answer.admitted,
+            tab: answer.tab,
+          });
         },
         sendBrowserEvent(event: AgentTabEvent): void {
           child.postMessage({ type: BROWSER_EVENT_MESSAGE, event });

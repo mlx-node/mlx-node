@@ -20,6 +20,7 @@ import {
   formatErrorText,
   isBrowserReason,
   TAB_CLOSED_REASON,
+  TAB_REPLACED_REASON,
 } from '../../dashboard/src/chat/browser/result-text.js';
 import {
   blockReason,
@@ -681,7 +682,7 @@ describe('a look checks control again before it answers', () => {
 });
 
 describe('a refused act shows no page once Stop or a Take over came', () => {
-  const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com' };
+  const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com', tab: 1 };
   const covered = {
     ok: false,
     error: 'covered',
@@ -806,7 +807,7 @@ describe('T-1: once Stop or a Take over came, a reply shows only the page as the
     const { page, goToAccount } = userPage();
     let gate: 'user-control' | null = null;
     const driver = createDriver({ cdp, page, mode: () => 'chat', dark: () => false });
-    const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com' };
+    const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com', tab: 1 };
     const pending = driver.run(click, fakeControl({ gate: () => gate, next: 9 }));
     await vi.waitFor(() => expect(sent.some((s) => isQuiet(s.method, s.params))).toBe(true), { timeout: 3_000 });
     expect(was('Input.dispatchMouseEvent', 'mousePressed')).toBe(true);
@@ -825,7 +826,7 @@ describe('T-1: once Stop or a Take over came, a reply shows only the page as the
     const { page, goToAccount } = userPage();
     let gate: 'stopped' | null = null;
     const driver = createDriver({ cdp, page, mode: () => 'chat', dark: () => false });
-    const type: AgentTabOp = { kind: 'type', ref: 3, text: 'hi', press: null, origin: 'https://example.com' };
+    const type: AgentTabOp = { kind: 'type', ref: 3, text: 'hi', press: null, origin: 'https://example.com', tab: 1 };
     const pending = driver.run(type, fakeControl({ gate: () => gate, next: 9 }));
     await vi.waitFor(() => expect(sent.some((s) => isQuiet(s.method, s.params))).toBe(true), { timeout: 3_000 });
     gate = 'stopped';
@@ -1106,7 +1107,7 @@ describe('P-4: a list pairs with the address of the document it came from', () =
 });
 
 describe('a click checks again right before the press', () => {
-  const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com' };
+  const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com', tab: 1 };
 
   it('does not press when Stop lands while the page is asked for its visibility', async () => {
     const { cdp, sent, hold, was } = heldCdp();
@@ -1330,7 +1331,7 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     const control = fakeControl();
     expect(await page.driver.run(snapshot, control)).toMatchObject({ ok: true });
     return page.driver.run(
-      { kind: 'click', ref: 1, origin: 'https://example.com' },
+      { kind: 'click', ref: 1, origin: 'https://example.com', tab: 1 },
       fakeControl({ next: control.next, ...over }),
     );
   }
@@ -1450,7 +1451,14 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
 
 describe('a key checks again right before it goes', () => {
   const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
-  const typeEnter: AgentTabOp = { kind: 'type', ref: 3, text: 'cats', press: 'Enter', origin: 'https://example.com' };
+  const typeEnter: AgentTabOp = {
+    kind: 'type',
+    ref: 3,
+    text: 'cats',
+    press: 'Enter',
+    origin: 'https://example.com',
+    tab: 1,
+  };
   const isPageKey = (s: { method: string; params: Record<string, unknown> }): boolean =>
     String(s.params.expression).startsWith('__mlx.pageKey(');
 
@@ -1567,7 +1575,14 @@ describe('P-4: an Enter the page agent cannot send as the browser would is not r
   it('P-4: types the text but leaves out an Enter the page agent refused', async () => {
     const { cdp } = heldCdp({ pageKey: refused });
     const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
-    const type: AgentTabOp = { kind: 'type', ref: 3, text: 'cats', press: 'Enter', origin: 'https://example.com' };
+    const type: AgentTabOp = {
+      kind: 'type',
+      ref: 3,
+      text: 'cats',
+      press: 'Enter',
+      origin: 'https://example.com',
+      tab: 1,
+    };
     expect(await driver.run(type, fakeControl({ next: 9 }))).toMatchObject({ ok: true, page: { pressed: null } });
   });
 
@@ -1575,7 +1590,14 @@ describe('P-4: an Enter the page agent cannot send as the browser would is not r
     for (const done of ['submit', 'none']) {
       const { cdp } = heldCdp({ pageKey: { done } });
       const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
-      const type: AgentTabOp = { kind: 'type', ref: 3, text: 'cats', press: 'Enter', origin: 'https://example.com' };
+      const type: AgentTabOp = {
+        kind: 'type',
+        ref: 3,
+        text: 'cats',
+        press: 'Enter',
+        origin: 'https://example.com',
+        tab: 1,
+      };
       expect(await driver.run(type, fakeControl({ next: 9 }))).toMatchObject({ ok: true, page: { pressed: 'Enter' } });
     }
   });
@@ -1583,7 +1605,14 @@ describe('P-4: an Enter the page agent cannot send as the browser would is not r
 
 describe('a real key goes only to a document of the page itself', () => {
   const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
-  const typeEnter: AgentTabOp = { kind: 'type', ref: 3, text: 'cats', press: 'Enter', origin: 'https://example.com' };
+  const typeEnter: AgentTabOp = {
+    kind: 'type',
+    ref: 3,
+    text: 'cats',
+    press: 'Enter',
+    origin: 'https://example.com',
+    tab: 1,
+  };
 
   const elsewhere = "the focus may be in another site's frame";
 
@@ -1732,7 +1761,7 @@ describe('P-1: the Enter of a type goes only to the field the text went into', (
     const search = listed.walk?.items.find((item) => item.t === 'c' && item.name === 'Search');
     if (search === undefined || search.t !== 'c') throw new Error('no search field');
     const reply = await driver.run(
-      { kind: 'type', ref: search.ref, text: 'cats', press: 'Enter', origin: 'https://example.com' },
+      { kind: 'type', ref: search.ref, text: 'cats', press: 'Enter', origin: 'https://example.com', tab: 1 },
       fakeControl({ next: control.next, focus }),
     );
     return { reply, submits, keys: sent.filter((s) => s.method === 'Input.dispatchKeyEvent').length };
@@ -1844,7 +1873,7 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
     if (search === undefined || search.t !== 'c') throw new Error('no search field');
     const release = page.hold(described);
     const pending = page.driver.run(
-      { kind: 'type', ref: search.ref, text: 'cats', press: 'Enter', origin: 'https://example.com' },
+      { kind: 'type', ref: search.ref, text: 'cats', press: 'Enter', origin: 'https://example.com', tab: 1 },
       fakeControl({ next: control.next, focus: async () => 'f-1' }),
     );
     await vi.waitFor(() => expect(page.sent.some((s) => described(s.method))).toBe(true));
@@ -2004,7 +2033,7 @@ describe('C-4: the highlight keeps no handle on the page', () => {
       const { cdp, sent } = highlighting(broken);
       const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
       const reply = await driver.run(
-        { kind: 'click', ref: 3, origin: 'https://example.com' },
+        { kind: 'click', ref: 3, origin: 'https://example.com', tab: 1 },
         fakeControl({ next: 9 }),
       );
       expect(reply).toMatchObject({ ok: true });
@@ -2142,7 +2171,7 @@ describe('a debugger that comes back', () => {
     const d = await detachable();
     const control = fakeControl({ next: 9 });
     const pending = d.driver.run(
-      { kind: 'type', ref: 3, text: 'cats', press: null, origin: 'https://example.com' },
+      { kind: 'type', ref: 3, text: 'cats', press: null, origin: 'https://example.com', tab: 1 },
       control,
     );
     await vi.waitFor(() => expect(d.started()).not.toBeNull());
@@ -2233,7 +2262,7 @@ describe('a debugger that comes back', () => {
     };
   }
 
-  const clickFar: AgentTabOp = { kind: 'click', ref: 1, origin: 'https://example.com' };
+  const clickFar: AgentTabOp = { kind: 'click', ref: 1, origin: 'https://example.com', tab: 1 };
 
   it('does not scroll an offscreen target into view when Take over lands while the debugger comes back', async () => {
     const d = await offscreenButton();
@@ -2283,7 +2312,7 @@ describe('a debugger that comes back', () => {
     };
     const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
     const reply = await driver.run(
-      { kind: 'type', ref: 3, text: 'cats', press: null, origin: 'https://example.com' },
+      { kind: 'type', ref: 3, text: 'cats', press: null, origin: 'https://example.com', tab: 1 },
       fakeControl({ next: 9 }),
     );
     expect(types).toHaveLength(1);
@@ -2722,7 +2751,7 @@ describe('agent tabs', () => {
     const slow = h.call('A', snapshot);
     await vi.advanceTimersByTimeAsync(10_000);
     expect(await slow).toMatchObject({ ok: false, code: 'timeout' });
-    const queued = h.call('B', { kind: 'click', ref: 3, origin: 'https://example.com' });
+    const queued = h.call('B', { kind: 'click', ref: 3, origin: 'https://example.com', tab: 1 });
     h.tabs.userAction(h.ticketOf()!, 'stop');
     release!();
     await vi.advanceTimersByTimeAsync(0);
@@ -3282,7 +3311,7 @@ describe('S-2: what happens while the user has the tab never reaches the agent',
 describe('P-2: the deadline of an op whose input went keeps that it may have gone through', () => {
   const isWalk = (method: string, params: Record<string, unknown>): boolean =>
     method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.walk(');
-  const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com' };
+  const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com', tab: 1 };
   const START = {
     url: 'https://example.com/',
     title: 'Example',
@@ -3402,7 +3431,7 @@ describe('P-2: the deadline of an op whose input went keeps that it may have gon
   });
 });
 
-const CLICK: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com' };
+const CLICK: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com', tab: 1 };
 
 /** The tab manager over a real driver whose page never ends a load after the first. */
 async function slowTab(answers: Parameters<typeof heldCdp>[0] = {}) {
@@ -3652,7 +3681,7 @@ describe('P-2: a quiet wait that Take over cut sends nothing more to the page', 
 });
 
 describe("S2-1: the driver's own timeout says the step may have gone through once its input went", () => {
-  const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com' };
+  const click: AgentTabOp = { kind: 'click', ref: 3, origin: 'https://example.com', tab: 1 };
   const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
 
   it('S2-1: answers a click whose press lost its ack timeout, with the reason that the step was sent', async () => {
@@ -4047,5 +4076,61 @@ describe('R8 M3: an open that waited for a session clear answers stopped once it
     h.tabs.abort('call-2');
     await vi.advanceTimersByTimeAsync(limits.OP_BUDGET_MS.open);
     expect(await reopening).toMatchObject({ ok: false, code: 'stopped' });
+  });
+});
+
+describe('R9 C-1: a ref is good only on the tab whose list it came from', () => {
+  const at = 'https://example.com';
+  const replaced: AgentTabAnswer = {
+    reply: { ok: false, code: 'page-changed', reason: TAB_REPLACED_REASON, page: null, walk: null },
+    admitted: false,
+    tab: null,
+  };
+
+  it('R9 C-1: a click or type for a ref of a closed tab sends nothing to the same-origin tab that replaced it; a fresh snapshot works', async () => {
+    const ops: string[] = [];
+    const h = harness(async (op, control) => {
+      ops.push(op.kind);
+      return control.gate() === null ? okReply() : failed(control.gate()!);
+    });
+    expect(await h.call('run:r1', open)).toMatchObject({ ok: true });
+    const listed = await h.answer('run:r1', snapshot);
+    h.tabs.userAction(h.ticketOf()!, 'close');
+    h.bound.at(-1)!.gone();
+    // The last owner ends: MAIN forgets the closed tab's record, so the next tab is a new record.
+    expect(await h.call('run:r1', { kind: 'release' })).toMatchObject({ ok: true });
+    expect(await h.call('run:r2', open)).toMatchObject({ ok: true });
+    expect(await h.call('run:r2', snapshot)).toMatchObject({ ok: true });
+    ops.length = 0;
+    const old = listed.tab ?? 1;
+    const stale = [
+      await h.answer('t-parent', { kind: 'click', ref: 1, origin: at, tab: old }),
+      await h.answer('t-parent', { kind: 'type', ref: 1, text: 'x', press: 'Enter', origin: at, tab: old }),
+    ];
+    expect(ops).toEqual([]);
+    expect(stale).toEqual([replaced, replaced]);
+    const fresh = await h.answer('t-parent', snapshot);
+    expect(fresh.tab).not.toBe(old);
+    expect(await h.call('t-parent', { kind: 'click', ref: 1, origin: at, tab: fresh.tab! })).toMatchObject({
+      ok: true,
+    });
+    expect(ops).toEqual(['snapshot', 'click']);
+  });
+
+  it('R9 C-1: each tab gets a number never used before, in a kept record too, and each answer that ran names it', async () => {
+    const h = harness();
+    expect(await h.answer('t1', open)).toMatchObject({ reply: { ok: true }, tab: 1 });
+    expect(await h.answer('t1', snapshot)).toMatchObject({ reply: { ok: true }, tab: 1 });
+    h.tabs.userAction(h.ticketOf()!, 'close');
+    h.bound.at(-1)!.gone();
+    // t1 stays a stopped owner, so the record stays; its next tab is still a new one.
+    expect(await h.answer('t1', snapshot)).toMatchObject({ reply: { code: 'stopped' }, tab: null });
+    expect(await h.answer('t2', open)).toMatchObject({ reply: { ok: true }, tab: 2 });
+    expect(h.bound.map((bound) => bound.tab)).toEqual([1, 2]);
+    expect(await h.answer('t2', { kind: 'click', ref: 1, origin: at, tab: 1 })).toEqual({
+      ...replaced,
+      admitted: true,
+    });
+    expect(await h.answer('t2', { kind: 'click', ref: 1, origin: at, tab: 2 })).toMatchObject({ tab: 2 });
   });
 });
