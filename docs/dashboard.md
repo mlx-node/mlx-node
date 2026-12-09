@@ -1186,7 +1186,8 @@ in the helper running now, within 10 minutes: MAIN keeps that time and answers t
 helper. A restarted or retired helper, a Forget, or an answer that says the approval ended or failed (`expired`,
 `link-off`, `channel`, `failed`) clears it, so the row says asks on next use. Connect takes the attempt before its first await: the same account joins it, another gets 409 `onepassword-busy` and the row
 reads again. Connect gives up waiting after 2 minutes. Cancel ends the wait in Portato only; once the answer is being
-saved, Cancel waits for the save and returns that outcome. While the window controls another Mac the row says "Not
+saved, Cancel waits for the save and returns that outcome. A save that fails (the account file cannot be written, or 10
+accounts are kept) ends as no answer in Portato's own words with Retry, never as allowed. While the window controls another Mac the row says "Not
 available while you control another Mac." and reads nothing; a state or answer from before a switch is dropped. A remote
 peer reaches no `/api/onepassword` route, and the controlling Mac's bridge (`src/remote/control-bridge.ts`) answers
 those calls 403 itself, so no account id leaves it.

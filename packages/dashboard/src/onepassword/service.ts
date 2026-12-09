@@ -16,6 +16,7 @@ import { ACCOUNT_LIST_ARGS, findOp, opEnv, parseAccountList } from './cli.js';
 import { defaultDetectDeps, detectOnePassword } from './detect.js';
 import { replyOutcome } from './outcome.js';
 import {
+  ONEPASSWORD_ACCOUNTS_MAX,
   ONEPASSWORD_IDLE_MS,
   readConnectReply,
   readStatusReply,
@@ -69,6 +70,9 @@ export type AccountList = Pick<AccountStore, 'list' | 'put' | 'remove'>;
 /** What the page shows when Connect waited {@link OnePasswordDeps.connectWaitMs} with no answer. */
 export const NO_ANSWER_IN_TIME = '1Password did not answer in 2 minutes.';
 const HELPER_FAILED = 'The 1Password helper did not answer.';
+/** What the page shows when 1Password answered but the account file could not be written. */
+const ACCOUNT_NOT_SAVED = 'Portato could not save the account. Press Retry to connect it again.';
+const ACCOUNTS_FULL = `Portato keeps up to ${ONEPASSWORD_ACCOUNTS_MAX} 1Password accounts. Remove one, then press Retry.`;
 
 interface Kept<T> {
   at: number;
@@ -84,7 +88,7 @@ export class OnePasswordService {
   #cliFlight: Promise<OnePasswordCliAccounts> | null = null;
   #attempt: OnePasswordAttempt | null = null;
   /** The save of attempt `seq`'s answer, once it started: a Cancel then waits for it and answers its outcome. */
-  #saving: { seq: number; done: Promise<void> } | null = null;
+  #saving: { seq: number; done: Promise<unknown> } | null = null;
   #seq = 0;
 
   constructor(deps: Partial<OnePasswordDeps> & Pick<OnePasswordDeps, 'storePath'>) {
@@ -234,7 +238,10 @@ export class OnePasswordService {
     await this.#end(attempt.seq, reply);
   }
 
-  /** Ends attempt `seq` with `reply` when it still waits; a cancelled or ended attempt saves nothing. */
+  /**
+   * Ends attempt `seq` with `reply` when it still waits; a cancelled or ended attempt saves nothing. A save that fails
+   * ends as `no-answer`, not allowed: the book and Peek use only saved accounts.
+   */
   async #end(seq: number, reply: OnePasswordConnectReply): Promise<void> {
     const attempt = this.#attempt;
     const outcome = replyOutcome(reply);
@@ -246,13 +253,17 @@ export class OnePasswordService {
       const done = this.#store
         .put({ id: attempt.account, label: attempt.label, url: attempt.url, addedAt: this.#deps.now() })
         .then(
-          () => {},
-          () => {},
+          (saved) => (saved ? null : ACCOUNTS_FULL),
+          () => ACCOUNT_NOT_SAVED,
         );
       this.#saving = { seq, done };
-      await done;
+      const failed = await done;
       if (this.#saving?.seq === seq) this.#saving = null;
       if (this.#attempt !== attempt) return;
+      if (failed !== null) {
+        this.#attempt = { ...attempt, phase: 'no-answer', message: failed };
+        return;
+      }
     }
     const phase = outcome.state === 'app-not-found' || outcome.state === 'app-too-old' ? 'no-answer' : outcome.state;
     this.#attempt = { ...attempt, phase, message: phase === 'no-answer' ? outcome.message : null };

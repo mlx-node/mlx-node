@@ -302,6 +302,34 @@ describe('Connect', () => {
     expect(state.accounts).toEqual([]);
   });
 
+  // Mutation: the save's result is dropped → the attempt reads allowed while no account is kept.
+  it('shows a save that fails as no answer in fixed words, never allowed', async () => {
+    const full = harness();
+    full.accounts.put = () => Promise.resolve(false);
+    await full.service.connect({ account: 'Personal' });
+    full.open[0]?.resolve({ kind: 'ok' });
+    await settle();
+    const fullState = await full.service.state();
+    expect(fullState.attempt).toMatchObject({
+      phase: 'no-answer',
+      message: 'Portato keeps up to 10 1Password accounts. Remove one, then press Retry.',
+    });
+    expect(fullState.accounts).toEqual([]);
+
+    const broken = harness();
+    broken.accounts.put = () =>
+      Promise.reject(new Error("ENOSPC: no space left on device, open '/Users/me/.mlx-node/chat/onepassword.json'"));
+    await broken.service.connect({ account: 'Personal' });
+    broken.open[0]?.resolve({ kind: 'code', code: 'expired' });
+    await settle();
+    const brokenState = await broken.service.state();
+    expect(brokenState.attempt).toMatchObject({
+      phase: 'no-answer',
+      message: 'Portato could not save the account. Press Retry to connect it again.',
+    });
+    expect(brokenState.accounts).toEqual([]);
+  });
+
   it('ends a wait of 2 minutes as no answer; a late success then adds nothing', async () => {
     const h = harness();
     await h.service.connect({ account: 'Personal' });
@@ -404,6 +432,27 @@ describe('Cancel and Remove', () => {
     expect(answered.accounts).toEqual([{ id: 'Personal', label: 'Personal', url: null, status: 'allowed' }]);
     await settle();
     expect((await h.service.state()).attempt?.phase).toBe('allowed');
+  });
+
+  it('Cancel while a failing save runs returns no answer', async () => {
+    const h = harness();
+    let fail = (): void => {};
+    h.accounts.put = () =>
+      new Promise<boolean>((_resolve, reject) => {
+        fail = () => reject(new Error('EACCES'));
+      });
+    await h.service.connect({ account: 'Personal' });
+    h.open[0]?.resolve({ kind: 'ok' });
+    await settle();
+    const cancelling = h.service.cancel();
+    await settle();
+    fail();
+    const answered = await cancelling;
+    expect(answered.attempt).toMatchObject({
+      phase: 'no-answer',
+      message: 'Portato could not save the account. Press Retry to connect it again.',
+    });
+    expect(answered.accounts).toEqual([]);
   });
 
   it('a cancelled Connect again for a kept account still marks it allowed', async () => {
