@@ -1673,8 +1673,9 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
   it('P-1: hit tests the point and reads the layout again as the last commands before the press, and presses when both still match', async () => {
     const page = shadowTarget(null, (_held, host) => host);
     expect(await clickPay(page)).toMatchObject({ ok: true });
+    const moveAt = page.index('Input.dispatchMouseEvent', 'mouseMoved');
     const pressAt = page.index('Input.dispatchMouseEvent', 'mousePressed');
-    const before = page.sent.slice(0, pressAt).filter((s) => s.method !== 'Runtime.releaseObject');
+    const before = page.sent.slice(moveAt + 1, pressAt).filter((s) => s.method !== 'Runtime.releaseObject');
     expect(before.slice(-2)).toEqual([
       { method: 'DOM.getNodeForLocation', params: { x: 60, y: 20, includeUserAgentShadowDOM: false } },
       { method: 'Page.getLayoutMetrics', params: {} },
@@ -1722,6 +1723,30 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
       { method: 'Page.getLayoutMetrics', params: {} },
     ]);
     expect(page.sent[releaseAt]!.params).toMatchObject({ x: 60, y: 20 });
+  });
+
+  it("R16 M1: another site's frame that moved over the target during the highlight gets no mouse move, and nothing was done", async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    const release = page.hold('Overlay.highlightNode');
+    const pending = clickPay(page);
+    await vi.waitFor(() => expect(page.index('Overlay.highlightNode')).not.toBe(-1));
+    page.cover();
+    release();
+    expect(await pending).toMatchObject({ ok: false, code: 'not-clickable' });
+    expect(page.index('Input.dispatchMouseEvent')).toBe(-1);
+  });
+
+  it('R16 M1: the mouse move goes right after a hit test of its point finds the target, at that point', async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    expect(await clickPay(page)).toMatchObject({ ok: true });
+    const moveAt = page.index('Input.dispatchMouseEvent', 'mouseMoved');
+    const before = page.sent.slice(0, moveAt).filter((s) => s.method !== 'Runtime.releaseObject');
+    expect(before.filter((s) => s.method === 'Runtime.callFunctionOn')).toHaveLength(1);
+    expect(before.slice(-2)).toEqual([
+      { method: 'DOM.getNodeForLocation', params: { x: 60, y: 20, includeUserAgentShadowDOM: false } },
+      { method: 'Page.getLayoutMetrics', params: {} },
+    ]);
+    expect(page.sent[moveAt]!.params).toMatchObject({ x: 60, y: 20 });
   });
 });
 
@@ -3780,9 +3805,9 @@ describe('P-2: the deadline of an op whose input went keeps that it may have gon
     events: [],
   };
 
-  /** `cdp` with every answer a second late, as on a slow page: a click's commands take most of its budget. */
+  /** `cdp` with every answer half a second late, as on a slow page: a click's commands take most of its budget. */
   function laggy(cdp: Cdp): Cdp {
-    const late = <T>(value: T): Promise<T> => new Promise((resolve) => setTimeout(() => resolve(value), 1_000));
+    const late = <T>(value: T): Promise<T> => new Promise((resolve) => setTimeout(() => resolve(value), 500));
     return {
       send: (method, params) => cdp.send(method, params).then(late),
       sendNow: (method, params) => cdp.sendNow(method, params).then(late),
@@ -5927,5 +5952,39 @@ describe('R16 P-3: the right-click menu of an agent tab does nothing once the ag
     expect(menu.close).toHaveBeenCalledTimes(1);
     menu.pick();
     expect(menu.reload).not.toHaveBeenCalled();
+  });
+});
+
+describe('R16 M1: each mouse event of a click goes only where a hit test right before it finds the target', () => {
+  const isMove = (s: { method: string; params: Record<string, unknown> }): boolean =>
+    s.method === 'Input.dispatchMouseEvent' && s.params.type === 'mouseMoved';
+
+  it('R16 M1: a target renamed before the mouse move gets no move, so no hover reaches a control it did not measure', async () => {
+    const at = { ok: true, x: 60, y: 20, next: 9 };
+    const { cdp, sent } = heldCdp({
+      point: { ...at, target: { role: 'button', name: 'Preview' } },
+      hits: { ...at, target: { role: 'button', name: 'Publish' } },
+    });
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    expect(await driver.run(CLICK, fakeControl({ next: 9 }))).toMatchObject({ ok: false, code: 'page-changed' });
+    expect(sent.some(isMove)).toBe(false);
+  });
+
+  it('R16 M1: a hit test that finds a node this world cannot reach before the mouse move sends no move', async () => {
+    const { cdp, sent } = heldCdp();
+    const unreachable: Cdp = {
+      ...cdp,
+      send: (method, params) =>
+        method === 'DOM.resolveNode'
+          ? Promise.resolve({ object: { type: 'object', subtype: 'null' } })
+          : cdp.send(method, params),
+    };
+    const driver = createDriver({ cdp: unreachable, page: fakePage(), mode: () => 'chat', dark: () => false });
+    expect(await driver.run(CLICK, fakeControl({ next: 9 }))).toMatchObject({
+      ok: false,
+      code: 'not-clickable',
+      reason: CLICK_ELSEWHERE_REASON,
+    });
+    expect(sent.some(isMove)).toBe(false);
   });
 });
