@@ -114,8 +114,8 @@ export interface PageAgent {
   keyTarget(typed?: number): Element | null;
   /**
    * Where the focus is against the element the last {@link keyTarget} named: `moved` off it; `blurred` on it in a
-   * document that lost the window's focus (another tab or the app took it; it keeps its active element), where a real
-   * key goes elsewhere unless no page of the window has the focus; `focused` on it, so a real key sent now reaches it.
+   * document that lost the focus (another tab, the app or another app took it; it keeps its active element), where a
+   * real key may go elsewhere; `focused` on it, so a real key sent now reaches it.
    */
   keyStill(): 'focused' | 'blurred' | 'moved';
   quiet(ms: number, cap: number): Promise<boolean>;

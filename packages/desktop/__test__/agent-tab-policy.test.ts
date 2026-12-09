@@ -427,7 +427,6 @@ function fakePage(over: Partial<GuestPage> = {}): GuestPage {
     canGoBack: () => false,
     backUrl: () => null,
     goBack: () => undefined,
-    windowActive: () => true,
     ...over,
   };
 }
@@ -1793,10 +1792,9 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
   /**
    * A search form under the real page agent on a happy-dom page, its field focused. `hold(match)` keeps the next
    * command `match` takes until its release runs. `blur()` takes the focus from the document and leaves its active
-   * element as it was, as a page does when another tab of the window takes the focus. `windowActive`: what MAIN knows
-   * of the window.
+   * element as it was, as a page does when another tab of the window or another app takes the focus.
    */
-  function focusedField(windowActive: boolean) {
+  function focusedField() {
     const win = new Window({ url: 'https://example.com/' });
     win.document.body.innerHTML = '<form id="a"><input id="q" aria-label="Search"><button>Search</button></form>';
     let owns = true;
@@ -1834,7 +1832,7 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
     };
     const driver = createDriver({
       cdp: { send, sendNow: send, ready: async () => undefined },
-      page: fakePage({ windowActive: () => windowActive }),
+      page: fakePage(),
       mode: () => 'chat',
       dark: () => false,
     });
@@ -1852,7 +1850,7 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
   const described = (method: string): boolean => method === 'DOM.describeNode';
 
   it('R8 P-1: presses no Enter when the page lost the focus while the focused node was described', async () => {
-    const page = focusedField(true);
+    const page = focusedField();
     page.focusField();
     const release = page.hold(described);
     const keyDone = vi.fn();
@@ -1866,7 +1864,7 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
   });
 
   it('R8 P-1: types but presses no Enter when the page lost the focus while the typed field was described', async () => {
-    const page = focusedField(true);
+    const page = focusedField();
     const control = fakeControl();
     const listed = await page.driver.run(snapshot, control);
     const search = listed.walk?.items.find((item) => item.t === 'c' && item.name === 'Search');
@@ -1884,7 +1882,7 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
   });
 
   it('R8 P-1: sends no key up once the page lost the focus after the key down', async () => {
-    const page = focusedField(true);
+    const page = focusedField();
     page.focusField();
     const release = page.hold((method, params) => method === 'Input.dispatchKeyEvent' && params.type === 'keyDown');
     const pending = page.driver.run(press, fakeControl({ focus: async () => 'f-1' }));
@@ -1895,12 +1893,55 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
     expect(page.keys()).toEqual(['keyDown']);
   });
 
-  it('R8 P-1: still presses Enter while the window is not the active one, where no page owns the focus', async () => {
-    const page = focusedField(false);
+  it('R9 P-1: presses Enter on a page the focus ask focused, as one made in a window that is not active does', async () => {
+    const page = focusedField();
     page.focusField();
-    page.blur();
     expect(await page.driver.run(press, fakeControl({ focus: async () => 'f-1' }))).toMatchObject({ ok: true });
     expect(page.keys()).toEqual(['keyDown', 'keyUp']);
+  });
+
+  it('R9 P-1: presses no key on a page that kept its focused field but not the focus', async () => {
+    const page = focusedField();
+    page.focusField();
+    page.blur();
+    expect(await page.driver.run(press, fakeControl({ focus: async () => 'f-1' }))).toMatchObject({
+      ok: false,
+      code: 'not-clickable',
+      reason: KEY_ELSEWHERE_REASON,
+    });
+    expect(page.keys()).toEqual([]);
+  });
+
+  it('R9 P-1: presses no key after a switch to another tab and then out of the app while the node was described', async () => {
+    const page = focusedField();
+    page.focusField();
+    const release = page.hold(described);
+    const keyDone = vi.fn();
+    const pending = page.driver.run(press, fakeControl({ focus: async () => 'f-1', keyDone }));
+    await vi.waitFor(() => expect(page.sent.some((s) => described(s.method))).toBe(true));
+    page.blur();
+    release();
+    expect(await pending).toMatchObject({ ok: false, code: 'not-clickable', reason: KEY_ELSEWHERE_REASON });
+    expect(page.keys()).toEqual([]);
+    expect(keyDone).toHaveBeenCalledWith('f-1');
+  });
+
+  it('R9 P-1: types but presses no Enter after a switch to another tab and then out of the app', async () => {
+    const page = focusedField();
+    const control = fakeControl();
+    const listed = await page.driver.run(snapshot, control);
+    const search = listed.walk?.items.find((item) => item.t === 'c' && item.name === 'Search');
+    if (search === undefined || search.t !== 'c') throw new Error('no search field');
+    const release = page.hold(described);
+    const pending = page.driver.run(
+      { kind: 'type', ref: search.ref, text: 'cats', press: 'Enter', origin: 'https://example.com', tab: 1 },
+      fakeControl({ next: control.next, focus: async () => 'f-1' }),
+    );
+    await vi.waitFor(() => expect(page.sent.some((s) => described(s.method))).toBe(true));
+    page.blur();
+    release();
+    expect(await pending).toMatchObject({ ok: true, page: { target: { name: 'Search' }, pressed: null } });
+    expect(page.keys()).toEqual([]);
   });
 });
 

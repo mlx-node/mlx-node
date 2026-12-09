@@ -108,8 +108,6 @@ export interface GuestPage {
   /** The address one step back, or null. */
   backUrl(): string | null;
   goBack(): void;
-  /** The window the guest is in is the active one. */
-  windowActive(): boolean;
 }
 
 /** What the tab manager lends one op. */
@@ -816,14 +814,15 @@ export function createDriver(deps: DriverDeps): Driver {
   }
 
   /**
-   * Whether the focus is still on the element {@link keyStaysHere} checked, in a document that owns the window's focus:
-   * a real key goes to the tab of the window that has it, also another site's tab the user clicked into. A window that
-   * is not active gives no document the focus; its key goes where the focus ask put the window's own, this tab.
+   * Whether the focus is still on the element {@link keyStaysHere} checked, in a document that owns the focus: a real
+   * key goes to the tab the window has focused, also another site's tab the user clicked into. A document that lost
+   * the focus cannot tell where its key would go, also in a window that is not active: a switch to another tab and then
+   * out of the app leaves that tab focused (probed on Electron 45.5.0), while a focus ask made in an inactive window
+   * gives the page the focus.
    */
   async function keyStill(context: number): Promise<boolean> {
     try {
-      const still = await evaluateIn(context, '__mlx.keyStill()', { now: true });
-      return still === 'focused' || (still === 'blurred' && !page.windowActive());
+      return (await evaluateIn(context, '__mlx.keyStill()', { now: true })) === 'focused';
     } catch {
       return false;
     }
