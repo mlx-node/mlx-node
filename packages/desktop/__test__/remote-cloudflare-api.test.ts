@@ -630,6 +630,29 @@ describe('the Cloudflare API', () => {
     });
   });
 
+  it('keeps the HTTP status of an answer whose body breaks: a refusal stays a refusal, a success stays unknown', async () => {
+    const broken = (status: number): Response =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.error(new Error('connection reset'));
+          },
+        }),
+        { status },
+      );
+    const errorOf = async (answer: Response): Promise<unknown> =>
+      listCloudflareAccounts(api(fakeFetch(answer))).catch((e: unknown) => e);
+    expect(await errorOf(broken(401))).toMatchObject({ kind: 'auth', status: 401 });
+    expect(await errorOf(broken(429))).toMatchObject({ kind: 'limit', status: 429 });
+    expect(await errorOf(broken(503))).toMatchObject({ kind: 'other', status: 503 });
+    expect(await errorOf(broken(200))).toMatchObject({ kind: 'other', status: 200 });
+    await expect(deleteRelayScript(api(fakeFetch(broken(404))), 'acct', 'portato-relay-x')).resolves.toBeUndefined();
+    await expect(deleteRelayScript(api(fakeFetch(broken(401))), 'acct', 'portato-relay-x')).rejects.toMatchObject({
+      kind: 'auth',
+      status: 401,
+    });
+  });
+
   it('never sends a token that is not plain text', async () => {
     const fake = fakeFetch();
     await expect(listCloudflareAccounts({ token: 'a b\n', fetch: fake.fetch })).rejects.toMatchObject({ kind: 'auth' });

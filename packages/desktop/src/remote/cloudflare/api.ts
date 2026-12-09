@@ -173,7 +173,6 @@ async function send(
     payload = body.form;
   }
   let response: Response;
-  let text: string;
   try {
     response = await (api.fetch ?? fetch)(`${api.baseUrl ?? CLOUDFLARE_API_BASE}${path}`, {
       method,
@@ -182,12 +181,19 @@ async function send(
       redirect: 'manual',
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
-    text = await response.text();
   } catch {
     throw new CloudflareApiError('network', 0, []);
   }
-  const envelope = readEnvelope(text);
   const ok = response.status >= 200 && response.status < 300;
+  let text: string;
+  try {
+    text = await response.text();
+  } catch {
+    // The status arrived: a refusal stays a refusal, and a success whose body broke stays unknown.
+    if (ok) throw unreadable(response.status);
+    throw new CloudflareApiError(kindOf(response.status, [], ''), response.status, []);
+  }
+  const envelope = readEnvelope(text);
   if (ok && envelope?.success === true) return envelope;
   if (ok && envelope === null) throw unreadable(response.status);
   const codes = envelope?.codes ?? [];
