@@ -5523,8 +5523,8 @@ export class AgentHost {
 
   /**
    * Work Bypass: an act is allowed after its history line, as {@link allowAll} allows any request. The decision is made
-   * again after the write: anything but Bypass then (the mode moved, a mail read) ends the round `moved` and withdraws
-   * the line.
+   * again after the write: a Stop of the owner meanwhile withdraws the line and answers the stop note; anything but
+   * Bypass then (the mode moved, a mail read) ends the round `moved` and withdraws the line.
    */
   private async browserAllowAll(
     proc: AgentProcess,
@@ -5557,6 +5557,11 @@ export class AgentHost {
       return PERMISSION_CANCELLED;
     }
     const id = browserOwnerId(owner);
+    const stopped = this.stoppedBrowser(session, id, req);
+    if (stopped !== null) {
+      if (written) this.withdraw(session, mark);
+      return stopped;
+    }
     const now = decideBrowserPermission(call, this.browserFacts(session, id, this.modeOf(session.id)));
     if (!written || now.kind !== 'bypass') {
       if (written) this.withdraw(session, mark);

@@ -1981,6 +1981,51 @@ describe('H-1: agent-bar Stop and the tab close with a browser card open', () =>
       await fake.close();
     }
   });
+
+  it('Work bypass: R8 H-3 a Stop during the history write of a request only the guard asked for withdraws the line, no grant', async () => {
+    const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-stop-card-'));
+    roots.push(gates);
+    const { source, log } = fakeBrowser();
+    const main = stopMain();
+    const service = new BrowserService({ dir: join(gates, 'browser'), control: main.control });
+    let writes = 0;
+    let write!: (ok: boolean) => void;
+    const fake = await browserFake({
+      mode: 'work',
+      permission: { modeOf: () => 'bypass', watched: () => true },
+      browser: source,
+      modeAllowed: () => {
+        writes += 1;
+        if (writes > 1) return Promise.resolve(true);
+        return new Promise((resolve) => {
+          write = resolve;
+        });
+      },
+      scenario: () =>
+        scenario('work-always', [
+          { match: '', steps: [call('browser_click', { ref: 'e3' }), call('browser_snapshot', {}), ...END] },
+        ]),
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+      await until(() => writes === 1);
+      await drove(service, fake, log.issued[0]!, sessionId, fake.host.turnState(sessionId)!.turnId, 'work');
+      main.emit({ conv: sessionId, kind: 'stop', gen: 1 });
+      write(true);
+      expect((await turn.done).outcome).toBe('completed');
+      expect(answers(fake)).toEqual([denied(BROWSER_STOPPED_NOTE), denied(BROWSER_STOPPED_NOTE)]);
+      expect(fake.webDenied).toEqual([BROWSER_STOPPED_NOTE, BROWSER_STOPPED_NOTE]);
+      expect(writes).toBe(1);
+      expect(fake.withdrawn).toHaveLength(1);
+      expect(fake.marks).toEqual([]);
+      expect(fake.interactions).toEqual([]);
+      expect(log.grants).toEqual([]);
+    } finally {
+      await service.close();
+      await fake.close();
+    }
+  });
 });
 
 describe('keys and owners', () => {
