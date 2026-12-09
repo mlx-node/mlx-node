@@ -1013,7 +1013,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
 
   function reveal(ref: number): boolean {
     const el = find(ref);
-    if (el === null) return false;
+    // A target the user can no longer reach since it was measured is not worth a scroll; the measure after says why.
+    if (el === null || isDisabled(el) || inert(el) || !m.shown(el) || m.box(el) === null) return false;
     m.reveal(el);
     return true;
   }
@@ -1094,6 +1095,11 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       }
       if (index === -1) return { ok: false, error: 'no-option', target };
       const option = select.options[index]!;
+      // The user cannot choose it, and another option in its place is not the one asked for.
+      const group = option.parentElement;
+      if (isDisabled(option) || (group !== null && group.localName === 'optgroup' && isDisabled(group))) {
+        return { ok: false, error: 'disabled', target };
+      }
       if (select.multiple) option.selected = true;
       else select.selectedIndex = index;
       fire(el, 'input', null);
@@ -1222,6 +1228,22 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return [...positive, ...zero];
   }
 
+  /**
+   * A focused element no key of the user reaches now: natively disabled, inert or hidden. The page's own key handlers
+   * at the body take the keys of a page with no focus, a modal dialog's page too.
+   */
+  function keyBlocked(el: Element): boolean {
+    const doc = el.ownerDocument;
+    if (el === doc.body || el === doc.documentElement) return false;
+    let disabled = (el as HTMLInputElement).disabled === true;
+    try {
+      disabled = el.matches(':disabled');
+    } catch {
+      // A DOM without the selector.
+    }
+    return disabled || inert(el) || !m.shown(el);
+  }
+
   /** One key event at `target`, as the browser's own key sends it: false when the page cancelled it. */
   function keyEvent(target: Element, type: 'keydown' | 'keypress' | 'keyup', key: PageKey): boolean {
     const view = target.ownerDocument.defaultView ?? win;
@@ -1275,7 +1297,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     let done: 'submit' | 'none' | 'keys' | 'refused' = 'keys';
     const inForm = (): boolean => field.isConnected && field.form === form;
     // The browser sends the rest of the key to where the page's handlers moved the focus, never to the field it left.
-    const still = (): boolean => activeDeep() === field;
+    const still = (): boolean => activeDeep() === field && !keyBlocked(field);
     if (keyEvent(field, 'keydown', key)) {
       if (!inForm()) done = 'refused';
       else if (still() && keyEvent(field, 'keypress', key) && still()) {
@@ -1332,6 +1354,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     const active = activeDeep();
     if (typed !== undefined && !focusOn(active, typed)) return { done: 'refused' };
     const target = active ?? document.body;
+    // `document.body` is null in a document with no body.
+    if (target !== null && keyBlocked(target)) return { done: 'refused' };
     if (key.name === 'Tab' || key.name === 'Shift+Tab') {
       // A page that cancels the key down keeps the focus where it is, as a focus trap does.
       const go = target === null || keyEvent(target, 'keydown', key);
@@ -1352,7 +1376,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     if (target === null) return { done: 'keys' };
     const at = activation(target, key);
     // The browser sends the rest of a key, and its click or scroll, to where the page's handlers moved the focus.
-    const still = (): boolean => (activeDeep() ?? document.body) === target;
+    const still = (): boolean => (activeDeep() ?? document.body) === target && !keyBlocked(target);
     const down = keyEvent(target, 'keydown', key) && still();
     let go = down;
     // The click comes in its own phase, before the key up, whose handlers could change where it goes.

@@ -504,6 +504,22 @@ describe('page agent point', () => {
     expect(agent.point(1, 2, true)).toMatchObject({ ok: true, x: 60, y: 310 });
   });
 
+  it('R12 M2: reveal scrolls nothing for a target that became inert, hidden or disabled since it was measured', () => {
+    const cases: Array<[string, (q: (selector: string) => HTMLElement) => void]> = [
+      ['inert', (q) => q('#box').setAttribute('inert', '')],
+      ['hidden', (q) => q('#box').setAttribute('hidden', '')],
+      ['no box', (q) => q('button').setAttribute('data-gone', '')],
+      ['disabled', (q) => q('button').setAttribute('disabled', '')],
+    ];
+    const got = cases.map(([name, change]) => {
+      const { agent, q, state } = page('<div id="box"><button data-box="10,2000,100,20">Far</button></div>');
+      agent.walk(1);
+      change(q);
+      return [name, agent.reveal(1), state.revealed.length];
+    });
+    expect(got).toEqual(cases.map(([name]) => [name, false, 0]));
+  });
+
   it('measures the part in view of a target taller than the view, once it was revealed', () => {
     const { agent, q, state } = page('<div role="button" aria-label="Tall" data-box="10,-100,100,1200"></div>');
     agent.walk(1);
@@ -630,6 +646,26 @@ describe('page agent type', () => {
       return [name, reply.ok ? 'ok' : reply.error, p.seen, p.unchanged()];
     });
     expect(got).toEqual(cases.map(([name, , , error]) => [name, error, [], true]));
+  });
+
+  it('R12 M2: a pick refuses an option the user cannot choose, and picks no other in its place', () => {
+    const { agent, q } = page(
+      '<select aria-label="Country"><option>Japan</option><option disabled>Korea</option><option>Korea, North</option><optgroup label="Far" disabled><option>Fiji</option></optgroup></select>',
+    );
+    agent.walk(1);
+    const select = q<HTMLSelectElement>('select');
+    const seen: string[] = [];
+    select.addEventListener('input', () => seen.push('input'));
+    select.addEventListener('change', () => seen.push('change'));
+    expect(agent.type(1, 'Korea')).toEqual({
+      ok: false,
+      error: 'disabled',
+      target: { role: 'combobox', name: 'Country' },
+    });
+    expect(agent.type(1, 'Fiji')).toMatchObject({ ok: false, error: 'disabled' });
+    expect(select.value).toBe('Japan');
+    expect(seen).toEqual([]);
+    expect(agent.type(1, 'Korea, N')).toMatchObject({ ok: true, picked: 'Korea, North' });
   });
 
   it('R12 P-2: a field its own focus handler makes inert, disabled or read-only gets no text and no event', () => {
@@ -1131,6 +1167,34 @@ describe('page agent keys', () => {
       return [html, key, moves, seen];
     });
     expect(got).toEqual(cases);
+  });
+
+  it('R12 M2: a key sends no page event to a focused control that became inert or disabled, before or during the key', () => {
+    const typedInto = form('<form id="step"><input id="q" aria-label="Name"><button>Go</button></form>');
+    const ref = controls(typedInto.agent.walk(1).walk)[0]!.ref;
+    const keys: string[] = [];
+    typedInto.q('#q').addEventListener('keydown', () => keys.push('down'));
+    typedInto.q('#q').focus();
+    typedInto.q('#step').setAttribute('inert', '');
+    expect(typedInto.agent.pageKey(pageKeyOf('Enter'), ref)).toEqual({ done: 'refused' });
+    expect(typedInto.agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'refused' });
+    expect([keys, typedInto.submits]).toEqual([[], []]);
+
+    const during: Array<[string, (el: HTMLElement) => void]> = [
+      ['inert', (el) => el.parentElement!.setAttribute('inert', '')],
+      ['disabled', (el) => el.setAttribute('disabled', '')],
+    ];
+    const got = during.map(([name, change]) => {
+      const p = page('<div><button id="t">b</button></div>');
+      const el = p.q('#t');
+      const seen: string[] = [];
+      for (const type of ['keydown', 'keypress', 'keyup', 'click']) el.addEventListener(type, () => seen.push(type));
+      el.addEventListener('keydown', () => change(el));
+      el.focus();
+      p.agent.pageKey(pageKeyOf('Enter'));
+      return [name, seen];
+    });
+    expect(got).toEqual(during.map(([name]) => [name, ['keydown']]));
   });
 
   it("R12 P-1: Enter in a field sends no key up to it once its form's submit moved the focus", () => {
