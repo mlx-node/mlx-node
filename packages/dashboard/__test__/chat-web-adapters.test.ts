@@ -419,18 +419,6 @@ describe('provider requests', () => {
     expect(performance.now() - started).toBeLessThan(2_000);
   });
 
-  it('S3-1: a page past the work cap keeps its text for web_fetch', () => {
-    const page = (n: number): string =>
-      `<body><p>${'<b>x</b>'.repeat(n)} https://example.com<wbr>.au/deal and more</p></body>`;
-    const stopped = { title: '', text: `${'x'.repeat(29_998)} https://example.com` };
-    expect(htmlText(page(29_998), 'https://shop.example/')).toEqual(stopped);
-    expect(readableText(page(29_998), 'text/html', 'https://shop.example/')).toEqual(stopped);
-    expect(htmlText(page(29_000), 'https://shop.example/')).toEqual({
-      title: '',
-      text: `${'x'.repeat(29_000)} https://example.com.au/deal and more`,
-    });
-  });
-
   it('Exa contents: POST /contents with one address and a text cap; no result is no-content', async () => {
     const server = await fake((r) =>
       JSON.parse(r.body).urls[0] === 'https://example.com/empty'

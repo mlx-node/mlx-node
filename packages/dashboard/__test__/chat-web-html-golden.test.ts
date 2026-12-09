@@ -1,7 +1,8 @@
 /**
- * `web_fetch` reads HTML byte for byte as it did before browser reads moved to MAIN's DOM walk: `htmlText` of every page
- * the browser read and web tests gave it, a seeded tag-soup corpus (raw text, math and svg, comments, broken and
- * unclosed tags, entities, links) and pages past its work and read caps, each against its stored title and text.
+ * `web_fetch` reads HTML byte for byte as main (834a9e185) does, the browser read being MAIN's DOM walk: `htmlText` of
+ * every page the browser read and web tests gave it, a seeded tag-soup corpus (raw text, math and svg, comments, broken
+ * and unclosed tags, entities, links), pages past its work cap and the pages a read budget once cut (nested articles
+ * around long attributes), each against the title and text main's `htmlText` gave.
  */
 
 import { readFileSync } from 'node:fs';
@@ -21,9 +22,9 @@ interface Case {
 const GOLDEN = new URL('./fixtures/chat-web-html-golden.json.gz', import.meta.url);
 
 describe('web_fetch HTML golden', () => {
-  it('reads every stored page to the same title and text', () => {
+  it('R19 A-3: reads every stored page to the title and text main gave', () => {
     const { cases } = JSON.parse(gunzipSync(readFileSync(GOLDEN)).toString('utf8')) as { cases: Case[] };
-    expect(cases).toHaveLength(2_144);
+    expect(cases).toHaveLength(2_157);
     const changed: number[] = [];
     for (const [i, c] of cases.entries()) {
       const read = htmlText(c.html, c.base ?? undefined);
