@@ -856,6 +856,42 @@ describe('browser format: read', () => {
     await service.close();
   });
 
+  it('R17 sweep H2: an a inside math is a MathML element the tab goes nowhere from: text in a read, and a main part inside math is not the part read; web_fetch is unchanged', () => {
+    const NOTES = `<p>${'Notes. '.repeat(40)}</p>`;
+    const DOCS = '<a href="/docs">docs</a>';
+    const pages = [
+      `<main>${NOTES}<p>see <math><mrow><a href="https://evil.example/m">M</a></mrow></math> end ${DOCS}</p></main>`,
+      `<main>${NOTES}<p><math><math><a href="https://evil.example/m">M</a></math><mtext><a href="https://evil.example/t">T</a></mtext></math> ${DOCS}</p></main>`,
+      `<math><mrow role="main">${NOTES}<a href="https://evil.example/m">M</a></mrow></math><article>${NOTES}<p>${DOCS}</p></article>`,
+      `<math><main>${NOTES}<a href="https://evil.example/m">M</a></main></math>${NOTES}<p>${DOCS}</p>`,
+    ];
+    for (const html of pages) {
+      const text = readText(facts(), uncut(`<html><body>${html}</body></html>`, ''), 0, null);
+      expect(text, html).toContain('[docs](https://example.com/docs)');
+      expect(text, html).not.toContain('](https://evil.example/');
+      const ledger = new AddressLedger();
+      for (const add of ledgerAdds(text)) if ('text' in add) ledger.addBrowserText(add.text, add.headCut);
+      expect(ledger.allowsBrowserOpen('https://evil.example/m'), html).toBe(false);
+    }
+    // A link around math still goes where its href says.
+    const around = readText(
+      facts(),
+      uncut(`<main>${NOTES}<p><a href="/docs"><math><mi>x</mi></math> docs</a></p></main>`, ''),
+      0,
+      null,
+    );
+    expect(around).toContain('[x docs](https://example.com/docs)');
+    expect(htmlText(`<main><p>see <math><a href="https://evil.example/m">M</a></math> end</p></main>`).text).toBe(
+      'see M end',
+    );
+    expect(
+      htmlText(
+        `<main><p>see <math><a href="https://evil.example/m">M</a></math> end</p></main>`,
+        'https://example.com/',
+      ).text,
+    ).toBe('see [M](https://evil.example/m) end');
+  });
+
   it('uses the page text when the Markdown is short (a canvas app)', () => {
     const inner = 'x'.repeat(READ_FALLBACK_CHARS + 10);
     expect(readPart(uncut('<body><canvas></canvas></body>', inner), 0, null).body).toBe(inner);

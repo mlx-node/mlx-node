@@ -473,6 +473,11 @@ class Blocks {
   private preText = '';
   private mark = '';
   private code = 0;
+  /**
+   * A browser read's `math` depth: an `a` inside is a MathML element the tab goes nowhere from (one under `mtext` is
+   * HTML and goes, but stays text here).
+   */
+  private math = 0;
   private anchors: Array<OpenLink | null> = [];
   private blockLinks: OpenLink[] = [];
   private currentLink: OpenLink | null = null;
@@ -491,6 +496,7 @@ class Blocks {
       if (this.currentLink !== null) this.currentLink.cancelled = true;
       this.code += 1;
     }
+    if (name === 'math' && this.browser !== null) this.math += 1;
     if (name === 'br') {
       if (this.pre) this.preText += '\n';
       else this.block += '\n';
@@ -509,7 +515,9 @@ class Blocks {
     if (tag.name !== 'a') return;
     const raw = tag.attributes.get('href') ?? (this.browser !== null ? null : '');
     const href =
-      raw === null || this.pre || this.code > 0 || !this.charge(raw) ? null : linkAddress(raw, this.base, this.browser);
+      raw === null || this.pre || this.code > 0 || this.math > 0 || !this.charge(raw)
+        ? null
+        : linkAddress(raw, this.base, this.browser);
     const address = href !== null && this.browser !== null ? browserDestination(href) : href;
     if (address === null) {
       this.anchors.push(null);
@@ -543,6 +551,7 @@ class Blocks {
 
   finish(name: string): void {
     if (name === 'code') this.code = Math.max(0, this.code - 1);
+    if (name === 'math') this.math = Math.max(0, this.math - 1);
     if (name === 'pre') {
       this.end();
       const code = this.preText.trim();
@@ -647,7 +656,8 @@ function containers(html: string, work: Work, browser: boolean): Container[] {
       at = rawTextSpan(html, tag.end, tag.name, work).next;
       continue;
     }
-    if (!tag.closing && SKIP.has(tag.name)) {
+    // No main part inside math: a read of that part alone would not know its `a`s are MathML.
+    if (!tag.closing && (SKIP.has(tag.name) || (browser && tag.name === 'math'))) {
       if (VOID.has(tag.name)) {
         at = tag.end;
         continue;
