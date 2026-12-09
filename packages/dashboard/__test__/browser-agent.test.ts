@@ -4215,6 +4215,104 @@ describe('R29 I-2: a session-start read older than a state read', () => {
   }, 30_000);
 });
 
+describe('R29 K-3: a read of a server on this machine', () => {
+  for (const mode of ['work', 'chat'] as const) {
+    it(`R29 K-3: a ${mode} read of a dev server on localhost ${mode === 'work' ? 'writes' : 'does not write'} the address of its relative Settings link, and the replay learns as live did`, async () => {
+      const SETTINGS = 'http://localhost:3000/settings';
+      const page = {
+        url: 'http://localhost:3000/',
+        title: 'Dev',
+        loading: false,
+        newDocument: true,
+        urlChanged: true,
+        titleChanged: true,
+        target: null,
+        picked: null,
+        pressed: null,
+        stayed: false,
+        events: [],
+      };
+      const main: BrowserControl = {
+        call: () =>
+          answered({
+            ok: true,
+            page,
+            walk: null,
+            // MAIN reads the href the page resolved: `<a href="/settings">` on http://localhost:3000/.
+            read: {
+              steps: para('Open ', link(SETTINGS, 'Settings'), ' or ', link('http://192.168.1.5/admin', 'Router')),
+              cut: false,
+            },
+            image: null,
+          }),
+        abort: () => {},
+        onEvent: () => () => {},
+      };
+      const { source, log } = fakeBrowser();
+      const fake = await browserFake({
+        mode,
+        browser: source,
+        scenario: () =>
+          mode === 'work'
+            ? scenario('work-always', [{ match: '', steps: END }])
+            : chatScenario([{ match: '', steps: END }]),
+      });
+      const service = new BrowserService({ dir: '/nowhere', control: main });
+      service.attach({
+        session: () => null,
+        allowsOpen: () => true,
+        ledgerAdd: (key, add) => fake.host.browserLedgerAdd(key, add),
+        holdCap: () => {},
+      });
+      try {
+        const { sessionId } = await fake.host.createSession(
+          mode === 'work' ? { modelId: MODEL, cwd: fake.project } : { modelId: MODEL },
+        );
+        const read = await service.run(
+          {
+            key: log.issued[0]!,
+            mode,
+            conv: sessionId,
+            owner: 't1',
+            origin: null,
+            tab: null,
+            seen: null,
+            gen: 0,
+            call: { tool: 'browser_read', offset: 0, find: null },
+          },
+          new AbortController().signal,
+        );
+        const result = parseBrowserResultText(read.text);
+        expect(result?.kind === 'text' ? result.body : null).toBe(
+          mode === 'work' ? `Open [Settings](${SETTINGS}) or Router` : 'Open Settings or Router',
+        );
+        const live = fake.host.ledger(sessionId)!;
+        expect(live.has(SETTINGS)).toBe(mode === 'work');
+        const liveMembers = live.members().sort();
+        const entries: TranscriptEntry[] = [
+          { kind: 'user', ts: 1, text: 'check the settings page', promptIndex: 0 },
+          {
+            kind: 'tool',
+            ts: 2,
+            id: 'c1',
+            name: 'mlx_browser__browser_read',
+            title: 'mlx_browser__browser_read',
+            status: 'completed',
+            output: read.text,
+            truncated: false,
+          },
+        ];
+        fake.host.rebuildLedger(sessionId, entries);
+        expect(fake.host.ledger(sessionId)!.members().sort()).toEqual(liveMembers);
+        expect(fake.host.ledger(sessionId)!.has(SETTINGS)).toBe(mode === 'work');
+      } finally {
+        await service.close();
+        await fake.close();
+      }
+    });
+  }
+});
+
 describe('R26 I-1: a state read older than the screenshot check', () => {
   for (const hold of ['size', 'heartbeat'] as const) {
     it(`R26 I-1: a state read held on a ${hold} read that ends after an engine restart and a new vision session keeps its screenshots`, async () => {

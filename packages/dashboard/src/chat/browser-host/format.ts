@@ -8,7 +8,7 @@
  */
 
 import { isAddressEnd, withoutEdgeWords } from '../agent/address-ledger.js';
-import type { BrowserCall } from '../browser/args.js';
+import { isLoopbackHostname, type BrowserCall } from '../browser/args.js';
 import type { AgentTabRead, PageEvent, PageFacts, Walk, WalkItem } from '../browser/main-wire.js';
 import {
   ACT_LIST_MAX_BYTES,
@@ -36,8 +36,10 @@ import {
   type BrowserTextPart,
   parseBrowserResultText,
 } from '../browser/result-text.js';
+import type { ChatMode } from '../types.js';
 import { stepsText } from '../web/html-text.js';
 import { capBytes, capChars, cleanText, collapseBlankLines, PAGE_MAX_CHARS } from '../web/normalize.js';
+import { fetchAllowed, MAX_FETCH_URL_CHARS } from '../web/url-policy.js';
 
 type Group = 'new' | 'v' | 'b' | 'a';
 
@@ -531,8 +533,30 @@ function findPieces(paragraph: string, words: readonly string[]): FindPiece[] {
 }
 
 /**
+ * A link destination a Work read writes: one `web_fetch` takes, or an `http:` or `https:` address on this machine, as
+ * a Work tab opens it.
+ */
+function workLinkAllowed(href: string): boolean {
+  if (fetchAllowed(href)) return true;
+  if (href.length > MAX_FETCH_URL_CHARS) return false;
+  let url: URL;
+  try {
+    url = new URL(href);
+  } catch {
+    return false;
+  }
+  return (
+    (url.protocol === 'http:' || url.protocol === 'https:') &&
+    url.username === '' &&
+    url.password === '' &&
+    isLoopbackHostname(url.hostname)
+  );
+}
+
+/**
  * The page as Markdown, cleaned and cut like a `web_fetch` page: its part from `offset`, or the paragraphs with `find`.
- * MAIN walked the text and links from the live page; each link is the address the tab goes to. A text cut before the
+ * MAIN walked the text and links from the live page; each link is the address the tab goes to, written when `web_fetch`
+ * takes it or, in Work, when it is on this machine. A text cut before the
  * end of the page (MAIN cut its walk, or it passed `PAGE_MAX_CHARS`) ends before the word the cut may have split, and
  * its last part, and a find in it, say the rest was not read. A find body whose one paragraph passed the read cap
  * ends before the word its cut split too: the agent may keep the result shortened, so no reader of it can tell the cut
@@ -543,9 +567,11 @@ export function readPart(
   read: AgentTabRead,
   offset: number,
   find: string | null,
+  mode: ChatMode = 'chat',
 ): { part: BrowserTextPart; body: string } {
   let cut = read.cut;
-  const clean = collapseBlankLines(cleanText(stepsText(read.steps))).trim();
+  const steps = stepsText(read.steps, mode === 'work' ? workLinkAllowed : fetchAllowed);
+  const clean = collapseBlankLines(cleanText(steps)).trim();
   const capped = capChars(clean, PAGE_MAX_CHARS);
   if (capped.length < clean.length) cut = true;
   const whole = cut ? withoutEdgeWords(capped, false, true) : capped;
@@ -602,8 +628,14 @@ function partEnd(rest: string, cap: number): number {
 }
 
 /** BROWSER_TEXT: the read part the model reads. */
-export function readText(facts: PageFacts, read: AgentTabRead, offset: number, find: string | null): string {
-  const { part, body } = readPart(read, offset, find);
+export function readText(
+  facts: PageFacts,
+  read: AgentTabRead,
+  offset: number,
+  find: string | null,
+  mode: ChatMode = 'chat',
+): string {
+  const { part, body } = readPart(read, offset, find, mode);
   return formatReadText({ url: facts.url, title: facts.title, part, body });
 }
 

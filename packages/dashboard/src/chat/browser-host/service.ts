@@ -686,7 +686,7 @@ export class BrowserService implements BrowserSource {
     if (call.tool === 'browser_read') {
       tab.url = facts.url;
       if (reply.read === null) return lost();
-      return textReply(readText(facts, reply.read, call.offset, call.find));
+      return textReply(readText(facts, reply.read, call.offset, call.find, job.mode));
     }
     const did = didFor(call, facts, refs);
     const offset = call.tool === 'browser_snapshot' ? call.offset : 0;

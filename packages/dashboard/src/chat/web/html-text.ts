@@ -769,11 +769,11 @@ function documentTitle(html: string): string {
 }
 
 /**
- * A browser tab's read as Markdown: MAIN's steps of the live page, each text as the page holds it, each link to the
- * address the tab goes to, written so a reader takes it back exactly ({@link browserDestination}), each `br` a line
- * break of its block.
+ * A browser tab's read as Markdown: MAIN's steps of the live page, each text as the page holds it, each link that
+ * `linkAllowed` takes to the address the tab goes to, written so a reader takes it back exactly
+ * ({@link browserDestination}), each `br` a line break of its block.
  */
-export function stepsText(steps: readonly ReadStep[]): string {
+export function stepsText(steps: readonly ReadStep[], linkAllowed: (href: string) => boolean = fetchAllowed): string {
   const blocks = new Blocks();
   // A pre inside a pre is part of the outer one's text: its own start would drop the text before it.
   let pres = 0;
@@ -794,7 +794,7 @@ export function stepsText(steps: readonly ReadStep[]): string {
         blocks.finishRead(step.tag);
         break;
       case 'link':
-        blocks.openReadLink(fetchAllowed(step.href) ? browserDestination(step.href) : null);
+        blocks.openReadLink(linkAllowed(step.href) ? browserDestination(step.href) : null);
         break;
       case 'unlink':
         blocks.closeReadLink();
