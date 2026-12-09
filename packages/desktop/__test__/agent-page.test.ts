@@ -690,6 +690,40 @@ describe('page agent read', () => {
     );
   });
 
+  it('K-1: a skipped nav, footer or iframe laid out as a block keeps the texts on either side apart, as innerText does; one not shown or inline adds no break', () => {
+    const tail = (html: string): string | undefined =>
+      stepsText(page(`<p>${NOTES}</p>${html}`).agent.read().steps)
+        .split('\n\n')
+        .slice(1)
+        .join('|');
+    expect(tail('<div>https://docs.example.org/guide<nav><a href="/home">Home</a></nav>/setup</div>')).toBe(
+      'https://docs.example.org/guide|/setup',
+    );
+    expect(tail('<div>https://docs.example.org/guide<footer>Contact</footer>/setup</div>')).toBe(
+      'https://docs.example.org/guide|/setup',
+    );
+    expect(tail('<div>https://example.com/docs<iframe data-display="block"></iframe>Beta</div>')).toBe(
+      'https://example.com/docs|Beta',
+    );
+    const steps = stepsOf(page(`<p>${NOTES}</p><div>a<nav><a href="/home">Home</a></nav>b</div>`).agent.read());
+    expect(steps.slice(steps.indexOf('close:p'))).toEqual([
+      'close:p',
+      'open:div',
+      'text:a',
+      'open:div',
+      'close:div',
+      'text:b',
+      'close:div',
+    ]);
+    expect(tail('<pre>https://example.com/docs<nav>Menu</nav>Beta</pre>')).toBe('https://example.com/docs\nBeta');
+    expect(tail('<p>See https://example.com/<svg><text>icon</text></svg>docs now</p>')).toBe(
+      'See https://example.com/docs now',
+    );
+    expect(tail('<div>https://example.com/docs<nav data-gone>Menu</nav>Beta</div>')).toBe(
+      'https://example.com/docsBeta',
+    );
+  });
+
   it('reads the first main part, else the first article, else the body; a part with too little text gives the body', () => {
     const body = (part: string): string => `<p>Header ${NOTES}</p>${part}<p>Tail</p>`;
     const texts = (html: string): string[] =>

@@ -1388,6 +1388,20 @@ describe('R-1: a read teaches the ledger only what the live page shows, live and
     }
     expect(reload.members()).toEqual(live.members());
   });
+
+  it('K-1: a read of a URL before a skipped nav or iframe laid out as a block teaches only the URLs shown, live and on reload', async () => {
+    const body = `${NOTES}<div>https://docs.example.org/guide<nav><a href="/home">Home</a></nav>/setup</div><div>https://example.com/docs<iframe style="display:block"></iframe>Beta</div>`;
+    const { live, reload, text } = await ledgers(domDriver(body));
+    expect(text).toContain('https://docs.example.org/guide\n');
+    expect(text).toContain('https://example.com/docs\n');
+    for (const ledger of [live, reload]) {
+      expect(ledger.has('https://docs.example.org/guide')).toBe(true);
+      expect(ledger.has('https://docs.example.org/guide/setup')).toBe(false);
+      expect(ledger.has('https://example.com/docs')).toBe(true);
+      expect(ledger.has('https://example.com/docsBeta')).toBe(false);
+    }
+    expect(reload.members()).toEqual(live.members());
+  });
 });
 
 describe('P-3: a read pairs its steps with the address of the document it came from', () => {

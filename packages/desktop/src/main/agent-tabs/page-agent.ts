@@ -2097,7 +2097,8 @@ export function pageAgent(
    * The page as steps for the Control Panel's Markdown, from the live flat tree as this world sees it: each text node
    * Chromium lays out (white space where its parent lays out), the start and end of each {@link READ_TAGS} element,
    * and each HTML `a` with an `href` as this world's `href` getter reads it, the address the tab goes to. An element of
-   * {@link READ_SKIP}, or one not shown, is left out with all inside it; so are closed shadow roots, frames, and what a
+   * {@link READ_SKIP} (an empty `div` when its box is block-level), or one not shown, is left out with all inside it;
+   * so are closed shadow roots, frames, and what a
    * `content-visibility: hidden` part (a closed details past its summary, `hidden=until-found`) skips. The steps are
    * those of the first main part (`main` or `role="main"`), else the first `article`, else the body; one with too
    * little text gives the body's.
@@ -2153,8 +2154,18 @@ export function pageAgent(
         return;
       }
       const tag = el.localName;
-      if (!open || READ_SKIP.has(tag) || !m.shown(el)) return;
+      if (!open || !m.shown(el)) return;
       const style = m.style(el);
+      // A table cell of CSS is read as a `td`: innerText puts a tab after it, not a line break.
+      const boxTag = style.display === 'table-cell' ? 'td' : 'div';
+      if (READ_SKIP.has(tag)) {
+        // Left out with what it holds, its block-level box still keeps the words on either side apart.
+        if (blockLevel(style.display)) {
+          if (pres > 0) preBreak = true;
+          else if (push({ t: 'open', tag: boxTag }, 0)) push({ t: 'close', tag: boxTag }, 0);
+        }
+        return;
+      }
       // With no box, its `content-visibility` does nothing: it lays out its children where its parent does.
       const boxless = style.display === 'contents';
       const lays = boxless || style.contentVisibility !== 'hidden';
@@ -2166,8 +2177,6 @@ export function pageAgent(
       }
       const readTag = READ_TAGS.has(tag) ? (tag as ReadTag) : null;
       const blockBox = !boxless && blockLevel(style.display);
-      // A table cell of CSS is read as a `td`: innerText puts a tab after it, not a line break.
-      const boxTag = style.display === 'table-cell' ? 'td' : 'div';
       const block = readTag ?? (blockBox && pres === 0 && el !== start ? boxTag : null);
       if (block !== null && !push({ t: 'open', tag: block }, 0)) return;
       if (pres > 0 && blockBox) preBreak = true;
