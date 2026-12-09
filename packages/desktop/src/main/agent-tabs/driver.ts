@@ -1369,7 +1369,8 @@ export function createDriver(deps: DriverDeps): Driver {
       if (info.visibility !== 'hidden') {
         const over = clear(await landing(ref, spot, control, frame));
         if (!('x' in over)) return over;
-        await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...over, button: 'left', clickCount: 1 });
+        // No button is down yet: Chromium shows the page a move's `button` as held down (probed).
+        await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...over, button: 'none', buttons: 0 });
       }
       const seen = await call<PointResult>(`__mlx.hits(${ref}, ${spot.x}, ${spot.y}, ${control.next})`);
       control.next = Math.max(control.next, seen.next);

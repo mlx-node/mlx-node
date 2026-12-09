@@ -1837,6 +1837,13 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     expect(page.index('Input.dispatchMouseEvent', 'mouseReleased')).toBe(-1);
   });
 
+  it('R18 P-2: hover move: the move before the press says no button is down, and counts no click', async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    expect(await clickPay(page)).toMatchObject({ ok: true });
+    const moveAt = page.index('Input.dispatchMouseEvent', 'mouseMoved');
+    expect(page.sent[moveAt]!.params).toEqual({ type: 'mouseMoved', x: 60, y: 20, button: 'none', buttons: 0 });
+  });
+
   it('R18 P-1: pointer capture the target takes for itself keeps the release on it, so the click goes', async () => {
     const page = shadowTarget(null, (_held, host) => host);
     page.captureOnPress('self');
