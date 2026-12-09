@@ -6,11 +6,13 @@
 
 import type {
   AgentTabErrorCode,
+  AgentTabOp,
   AgentTabRead,
   AgentTabReply,
   BrowserKey,
   PageEvent,
   PageFacts,
+  RefSeen,
   Walk,
   WalkItem,
 } from '@mlx-node/dashboard';
@@ -38,8 +40,6 @@ import {
   SHOT_QUALITY,
   SHOT_RETRY_QUALITY,
   SHOT_WIDTH_MAX,
-  type SeenItem,
-  type TabOp,
   TITLE_MAX_CHARS,
   URL_MAX_CHARS,
   WALK_ITEMS_MAX,
@@ -141,7 +141,7 @@ export type AgentActionVerb = 'open' | 'read' | 'click' | 'type' | 'pick' | 'pre
 export interface Driver {
   /** Turn on the CDP domains the ops use. */
   start(): Promise<void>;
-  run(op: TabOp, control: OpControl): Promise<AgentTabReply>;
+  run(op: AgentTabOp, control: OpControl): Promise<AgentTabReply>;
   /**
    * The reply of the running op at its deadline, while the op goes on: a Stop or a Take over as {@link run} answers
    * them, else `timeout`, which says so when the input went.
@@ -1348,7 +1348,7 @@ export function createDriver(deps: DriverDeps): Driver {
   }
 
   /** The control measured is not the item the model was shown for its ref: another role or name. */
-  function renamed(point: PointResult, seen: SeenItem): boolean {
+  function renamed(point: PointResult, seen: RefSeen): boolean {
     return 'target' in point && (point.target.role !== seen.role || point.target.name !== seen.name);
   }
 
@@ -1359,7 +1359,7 @@ export function createDriver(deps: DriverDeps): Driver {
    */
   async function aim(
     ref: number,
-    seen: SeenItem | null,
+    seen: RefSeen | null,
     hold: { origin: string; at: number },
     from: Before,
     control: OpControl,
@@ -1385,7 +1385,7 @@ export function createDriver(deps: DriverDeps): Driver {
     return { x: point.x, y: point.y, target: point.target, doc: world.doc };
   }
 
-  async function click(ref: number, seen: SeenItem | null, origin: string, control: OpControl): Promise<AgentTabReply> {
+  async function click(ref: number, seen: RefSeen | null, origin: string, control: OpControl): Promise<AgentTabReply> {
     const from = before();
     control.action('click', null);
     const at = navigations;
@@ -1478,7 +1478,7 @@ export function createDriver(deps: DriverDeps): Driver {
 
   async function type(
     ref: number,
-    seen: SeenItem | null,
+    seen: RefSeen | null,
     text: string,
     press: 'Enter' | 'Tab' | null,
     origin: string,
@@ -1547,7 +1547,7 @@ export function createDriver(deps: DriverDeps): Driver {
     return after(from, control);
   }
 
-  async function runOp(op: TabOp, control: OpControl): Promise<AgentTabReply> {
+  async function runOp(op: AgentTabOp, control: OpControl): Promise<AgentTabReply> {
     switch (op.kind) {
       case 'open':
         return open(op.url, control);

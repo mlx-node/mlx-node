@@ -16,7 +16,12 @@ import { BrowserService } from '../../dashboard/src/chat/browser-host/service.js
 import { readRef, readText, TEXT_MAX_CHARS, type BrowserCall } from '../../dashboard/src/chat/browser/args.js';
 import { askBroker } from '../../dashboard/src/chat/browser/broker-client.js';
 import * as wire from '../../dashboard/src/chat/browser/main-wire.js';
-import type { AgentTabEvent, AgentTabReply } from '../../dashboard/src/chat/browser/main-wire.js';
+import type {
+  AgentTabEvent,
+  AgentTabOp,
+  AgentTabReply,
+  AgentTabRequest,
+} from '../../dashboard/src/chat/browser/main-wire.js';
 import { parseBrowserResultText } from '../../dashboard/src/chat/browser/result-text.js';
 import { BROWSER } from '../../dashboard/ui/src/lib/browser-strings.js';
 import { fill } from '../../dashboard/ui/src/lib/chat-strings.js';
@@ -36,7 +41,6 @@ import {
   readBrowserReplyMessage,
 } from '../src/control-panel/browser-messages.js';
 import * as limits from '../src/main/agent-tabs/limits.js';
-import type { TabOp, TabRequest } from '../src/main/agent-tabs/limits.js';
 
 afterEach(() => {
   vi.useRealTimers();
@@ -45,7 +49,7 @@ afterEach(() => {
 const ORIGIN = 'https://github.com';
 /** The item the model was shown for a ref. */
 const SEEN = { role: 'button', name: 'Resolve' };
-const OPS: TabOp[] = [
+const OPS: AgentTabOp[] = [
   { kind: 'open', url: 'https://example.com/a' },
   { kind: 'snapshot' },
   { kind: 'read' },
@@ -61,7 +65,7 @@ const OPS: TabOp[] = [
   { kind: 'close' },
 ];
 
-const request = (op: TabOp, extra: Partial<TabRequest> = {}): TabRequest => ({
+const request = (op: AgentTabOp, extra: Partial<AgentTabRequest> = {}): AgentTabRequest => ({
   conv: '0b7c',
   mode: 'chat',
   owner: 't-9',
@@ -157,7 +161,7 @@ describe('the call MAIN reads', () => {
   });
 
   it('refuses a request of another shape', () => {
-    const op: TabOp = { kind: 'snapshot' };
+    const op: AgentTabOp = { kind: 'snapshot' };
     const bad: unknown[] = [
       { ...request(op), extra: true },
       { conv: '0b7c', mode: 'chat', op },
@@ -215,7 +219,7 @@ describe('the call MAIN reads', () => {
       null,
     ];
     for (const op of bad)
-      expect(readBrowserCallMessage(call(request(op as TabOp))), JSON.stringify(op)).toBe('invalid');
+      expect(readBrowserCallMessage(call(request(op as AgentTabOp))), JSON.stringify(op)).toBe('invalid');
     expect(
       readAgentTabRequest(
         request({
@@ -245,8 +249,8 @@ describe('the call MAIN reads', () => {
         seen: SEEN,
         ...(tab === undefined ? {} : { tab }),
       };
-      expect(readAgentTabRequest(request(click as TabOp)), `click ${String(tab)}`).toBeNull();
-      expect(readAgentTabRequest(request(type as TabOp)), `type ${String(tab)}`).toBeNull();
+      expect(readAgentTabRequest(request(click as AgentTabOp)), `click ${String(tab)}`).toBeNull();
+      expect(readAgentTabRequest(request(type as AgentTabOp)), `type ${String(tab)}`).toBeNull();
     }
     expect(readAgentTabRequest(request({ kind: 'click', ref: 12, origin: ORIGIN, tab: 7, seen: SEEN }))?.op).toEqual({
       kind: 'click',
@@ -272,13 +276,13 @@ describe('the call MAIN reads', () => {
     const name = 'n'.repeat(limits.ITEM_NAME_MAX_CHARS);
     for (const seen of [null, SEEN, { role: 'clickable', name: '' }, { role, name }]) {
       for (const op of [click(seen), type(seen)]) {
-        expect(readAgentTabRequest(request(op as TabOp))?.op, JSON.stringify(op)).toEqual(op);
+        expect(readAgentTabRequest(request(op as AgentTabOp))?.op, JSON.stringify(op)).toEqual(op);
       }
     }
     const { seen: _, ...bare } = click(SEEN) as { seen: unknown };
     const { seen: __, ...bareType } = type(SEEN) as { seen: unknown };
-    expect(readAgentTabRequest(request(bare as TabOp))).toBeNull();
-    expect(readAgentTabRequest(request(bareType as TabOp))).toBeNull();
+    expect(readAgentTabRequest(request(bare as AgentTabOp))).toBeNull();
+    expect(readAgentTabRequest(request(bareType as AgentTabOp))).toBeNull();
     for (const seen of [
       undefined,
       {},
@@ -294,7 +298,7 @@ describe('the call MAIN reads', () => {
       'button Resolve',
     ]) {
       for (const op of [click(seen), type(seen)]) {
-        expect(readAgentTabRequest(request(op as TabOp)), JSON.stringify(op)).toBeNull();
+        expect(readAgentTabRequest(request(op as AgentTabOp)), JSON.stringify(op)).toBeNull();
       }
     }
   });
@@ -302,9 +306,11 @@ describe('the call MAIN reads', () => {
   it('R18 H-1 dispatch: takes a press only with the number of the tab its grant named, a whole number from 1', () => {
     for (const tab of [undefined, null, 0, -1, 1.5, '1', Number.MAX_SAFE_INTEGER + 1]) {
       const press = { kind: 'press', key: 'Enter', origin: ORIGIN, ...(tab === undefined ? {} : { tab }) };
-      expect(readAgentTabRequest(request(press as TabOp)), `press ${String(tab)}`).toBeNull();
+      expect(readAgentTabRequest(request(press as AgentTabOp)), `press ${String(tab)}`).toBeNull();
     }
-    expect(readAgentTabRequest(request({ kind: 'press', key: 'Enter', origin: ORIGIN, tab: 7 } as TabOp))?.op).toEqual({
+    expect(
+      readAgentTabRequest(request({ kind: 'press', key: 'Enter', origin: ORIGIN, tab: 7 } as AgentTabOp))?.op,
+    ).toEqual({
       kind: 'press',
       key: 'Enter',
       origin: ORIGIN,
@@ -590,7 +596,7 @@ describe("the Control Panel's calls under the host's service", () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     /** MAIN's generation for c1; it answers a call below it never (the answer is lost), any other with a page. */
     let mainGen = 0;
-    const reached: TabRequest[] = [];
+    const reached: AgentTabRequest[] = [];
     const browser = createPanelBrowser((message) => {
       const call = readBrowserCallMessage(message);
       if (call === null || call === 'invalid') return;

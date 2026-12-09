@@ -21,7 +21,9 @@ import { askBroker } from '../../dashboard/src/chat/browser/broker-client.js';
 import {
   OP_BUDGET_MS,
   type AgentTabEvent,
+  type AgentTabOp,
   type AgentTabReply,
+  type AgentTabRequest,
   type RefSeen,
 } from '../../dashboard/src/chat/browser/main-wire.js';
 import {
@@ -37,7 +39,6 @@ import {
   type PanelBrowser,
 } from '../src/control-panel/browser-messages.js';
 import { type Cdp, createDriver, type Driver, type GuestPage, type OpControl } from '../src/main/agent-tabs/driver.js';
-import type { TabOp, TabRequest } from '../src/main/agent-tabs/limits.js';
 import { type AgentTabMessage, type BoundTab, createAgentTabs } from '../src/main/agent-tabs/tabs.js';
 import {
   createControlPanelBroker,
@@ -123,7 +124,7 @@ function harness(agentTabs?: BrokerAgentTabs) {
 function fakeTabs() {
   const calls: Array<{
     id: string;
-    request: TabRequest;
+    request: AgentTabRequest;
     answer(reply: AgentTabReply, admitted?: boolean, tab?: number | null): void;
   }> = [];
   const aborts: string[] = [];
@@ -148,7 +149,7 @@ function fakeTabs() {
 
 const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 
-const snapshot = (owner = 't-1', conv = 'c1'): TabRequest => ({
+const snapshot = (owner = 't-1', conv = 'c1'): AgentTabRequest => ({
   conv,
   mode: 'chat',
   owner,
@@ -317,7 +318,7 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
     image: null,
   });
 
-  function driver(run: (op: TabOp, control: OpControl) => Promise<AgentTabReply>): Driver {
+  function driver(run: (op: AgentTabOp, control: OpControl) => Promise<AgentTabReply>): Driver {
     return {
       start: async () => undefined,
       run,
@@ -341,8 +342,8 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
    * `throwsOn` takes makes the tabs throw in place of answering.
    */
   function world(
-    run: (op: TabOp, control: OpControl) => Promise<AgentTabReply>,
-    throwsOn: (request: TabRequest) => boolean = () => false,
+    run: (op: AgentTabOp, control: OpControl) => Promise<AgentTabReply>,
+    throwsOn: (request: AgentTabRequest) => boolean = () => false,
   ) {
     const sent: AgentTabMessage[] = [];
     /** The guests the window bound, newest last. */
@@ -370,7 +371,7 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
       clear: async () => undefined,
     });
     /** Every request that reached MAIN's tab manager. */
-    const reached: TabRequest[] = [];
+    const reached: AgentTabRequest[] = [];
     const h = harness({
       call: (id, request) => {
         reached.push(request);
@@ -469,7 +470,7 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
   it('opens a tab and reads it, with state events back at the Control Panel', async () => {
     const w = world(async () => ok());
     const p = w.panel();
-    const open: TabRequest = {
+    const open: AgentTabRequest = {
       conv: 'c1',
       mode: 'chat',
       owner: 't-1',
@@ -495,7 +496,7 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
       return gate === null ? ok() : fail('stopped');
     });
     const first = w.panel();
-    const open: TabRequest = {
+    const open: AgentTabRequest = {
       conv: 'c1',
       mode: 'chat',
       owner: 't-1',
