@@ -243,7 +243,7 @@ export type BrowserDid =
   | { kind: 'listed' }
   | { kind: 'clicked'; ref: number; role: string; name: string }
   | { kind: 'typed'; chars: number; ref: number; role: string; name: string; pressed: 'Enter' | 'Tab' | null }
-  | { kind: 'picked'; option: string; ref: number; role: string; name: string }
+  | { kind: 'picked'; option: string; ref: number; role: string; name: string; pressed: 'Enter' | 'Tab' | null }
   | { kind: 'pressed'; key: PressKeyName }
   | { kind: 'scrolled'; direction: 'down' | 'up' }
   | { kind: 'went-back' }
@@ -456,8 +456,10 @@ export function didText(did: BrowserDid): string {
       const pressed = did.pressed === null ? '' : ` and pressed ${did.pressed}`;
       return `typed ${count(did.chars)} characters into ${targetText(did.ref, did.role, did.name)}${pressed}`;
     }
-    case 'picked':
-      return `picked ${quote(cleanLine(did.option, NAME_MAX_CHARS))} in ${targetText(did.ref, did.role, did.name)}`;
+    case 'picked': {
+      const pressed = did.pressed === null ? '' : ` and pressed ${did.pressed}`;
+      return `picked ${quote(cleanLine(did.option, NAME_MAX_CHARS))} in ${targetText(did.ref, did.role, did.name)}${pressed}`;
+    }
     case 'pressed':
       return `pressed ${did.key}`;
     case 'scrolled':
@@ -888,8 +890,11 @@ export function parseBrowserDid(text: string): BrowserDid | null {
   } else if (text.startsWith('picked ')) {
     const option = readQuoted(text, 'picked '.length);
     const t = option !== null && text.startsWith(' in ', option.end) ? readTarget(text, option.end + 4) : null;
-    if (option !== null && t !== null && t.end === text.length) {
-      did = { kind: 'picked', option: option.value, ref: t.ref, role: t.role, name: t.name };
+    const rest = t === null ? '' : text.slice(t.end);
+    const pressed =
+      rest === '' ? null : rest === ' and pressed Enter' ? 'Enter' : rest === ' and pressed Tab' ? 'Tab' : undefined;
+    if (option !== null && t !== null && pressed !== undefined) {
+      did = { kind: 'picked', option: option.value, ref: t.ref, role: t.role, name: t.name, pressed };
     }
   }
   return did !== null && didText(did) === text ? did : null;

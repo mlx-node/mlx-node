@@ -38,6 +38,7 @@ import {
   BROWSER_ERROR_SENTENCES,
   LIST_MAX_BYTES,
   PAGE_NOTE,
+  parseBrowserDid,
   parseBrowserResultText,
   READ_MAX_BYTES,
   READ_MAX_CHARS,
@@ -405,7 +406,7 @@ describe('browser format: changed', () => {
         facts({ picked: 'Korea', target: { ref: 8, role: 'combobox', name: 'Country' } }),
         refs,
       ),
-    ).toEqual({ kind: 'picked', option: 'Korea', ref: 8, role: 'combobox', name: 'Country' });
+    ).toEqual({ kind: 'picked', option: 'Korea', ref: 8, role: 'combobox', name: 'Country', pressed: null });
     expect(didFor({ tool: 'browser_click', ref: 'e9' }, facts(), refs)).toEqual({
       kind: 'clicked',
       ref: 9,
@@ -425,6 +426,33 @@ describe('browser format: changed', () => {
     });
     expect(text).toContain('did: typed 16 characters into [e3] textbox "Email" and pressed Enter');
     expect(text).not.toContain('dana@example.com');
+  });
+
+  it('R11 H-3: a pick MAIN answered with a key also says the key it pressed', () => {
+    const pick: BrowserCall = { tool: 'browser_type', ref: 'e8', text: 'kor', press: 'Enter' };
+    const both = facts({ picked: 'Korea', pressed: 'Enter', target: { ref: 8, role: 'combobox', name: 'Country' } });
+    const did = didFor(pick, both, () => null);
+    expect(did).toEqual({
+      kind: 'picked',
+      option: 'Korea',
+      ref: 8,
+      role: 'combobox',
+      name: 'Country',
+      pressed: 'Enter',
+    });
+    const text = pageText({
+      did,
+      facts: both,
+      walk: walk([]),
+      prev: null,
+      newSince: null,
+      offset: 0,
+      find: null,
+      maxBytes: ACT_LIST_MAX_BYTES,
+    });
+    expect(text).toContain('did: picked "Korea" in [e8] combobox "Country" and pressed Enter');
+    const parsed = parseBrowserResultText(text);
+    expect(parsed?.kind === 'page' ? parseBrowserDid(parsed.did) : null).toEqual(did);
   });
 });
 
