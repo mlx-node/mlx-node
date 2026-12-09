@@ -334,8 +334,20 @@ export const BROWSER_STOPPED_NOTE = BROWSER_ERROR_SENTENCES.stopped;
 export const BROWSER_TAB_REPLACED_NOTE =
   'The browser tab was closed or replaced, so this step was not done. Call browser_snapshot for a new list, then try again.';
 
+const ACT_DENIED_START = 'The user did not allow the agent to act on ';
+const ACT_DENIED_END = '. Do not try again on this site in this turn.';
+
 export function browserActDeniedNote(host: string): string {
-  return `The user did not allow the agent to act on ${host}. Do not try again on this site in this turn.`;
+  return `${ACT_DENIED_START}${host}${ACT_DENIED_END}`;
+}
+
+/** A {@link browserActDeniedNote}: the site it names is the tab's, never one the user wrote. */
+export function isBrowserActDeniedNote(text: string): boolean {
+  return (
+    text.length > ACT_DENIED_START.length + ACT_DENIED_END.length &&
+    text.startsWith(ACT_DENIED_START) &&
+    text.endsWith(ACT_DENIED_END)
+  );
 }
 
 /** The host (with its port) of an origin, as the cards and notes name it. */

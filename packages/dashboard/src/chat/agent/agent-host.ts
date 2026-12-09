@@ -199,6 +199,7 @@ import {
   BROWSER_TAB_REPLACED_NOTE,
   BROWSER_TYPE_DENIED_NOTE,
   browserActDeniedNote,
+  isBrowserActDeniedNote,
   browserInteraction,
   browserRequest,
   decideBrowserPermission,
@@ -3656,7 +3657,11 @@ export class AgentHost {
     if (entries === undefined) return;
     if (entriesReadMail(entries)) this.markMailRead(session);
     for (const entry of entries) {
-      if (entry.kind === 'user') session.ledger.addUserText(entry.text);
+      // The live ledger reads no note: an act deny note names the tab's site, and an agent build that does not mark
+      // typed prompts keeps it as a bare user message.
+      if (entry.kind === 'user' && entry.note !== true && !isBrowserActDeniedNote(entry.text)) {
+        session.ledger.addUserText(entry.text);
+      }
     }
     this.seedResults(session, entries);
     this.saveLedger(session);

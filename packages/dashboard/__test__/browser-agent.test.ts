@@ -774,6 +774,41 @@ describe('Chat browser turns', () => {
     }
   });
 
+  it('R20 A-4: the site a denied act note names never joins the ledger, live or rebuilt from the kept transcript', async () => {
+    const { source, page } = fakeBrowser();
+    // The tab followed a page to another site, where the agent asked to act.
+    page.origin = 'https://shop.other.example';
+    const fake = await browserFake({
+      browser: source,
+      scenario: () => chatScenario([{ match: 'buy', steps: [call('browser_click', { ref: 'e3' }), ...END] }]),
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL });
+      const turn = fake.host.startTurn(sessionId, 'buy it', { modelId: MODEL });
+      await cardCount(fake, 1);
+      fake.host.answerBrowser(sessionId, browserCard(fake, 0).id, 'deny');
+      expect((await turn.done).outcome).toBe('completed');
+      const note = browserActDeniedNote('shop.other.example');
+      expect(fake.webDenied).toEqual([note]);
+      const front = 'https://shop.other.example/';
+      expect(fake.host.ledger(sessionId)!.allowsBrowserOpen(front)).toBe(false);
+      const prompt: TranscriptEntry = { kind: 'user', ts: 1, text: 'buy it', promptIndex: 0 };
+      // As the reader keeps the note: marked, or, from an agent build that does not mark typed prompts, a bare one.
+      for (const kept of [
+        { kind: 'user' as const, ts: 2, text: note, promptIndex: null, note: true as const },
+        { kind: 'user' as const, ts: 2, text: note, promptIndex: null },
+      ]) {
+        fake.host.rebuildLedger(sessionId, [prompt, kept]);
+        expect(fake.host.ledger(sessionId)!.allowsBrowserOpen(front), JSON.stringify(kept)).toBe(false);
+      }
+      // The user's own words still name a site.
+      fake.host.rebuildLedger(sessionId, [{ ...prompt, text: 'buy it on shop.other.example' }]);
+      expect(fake.host.ledger(sessionId)!.allowsBrowserOpen(front)).toBe(true);
+    } finally {
+      await fake.close();
+    }
+  });
+
   it('after a mail read every open and every type asks, each with its exact address or text; no always-allow', async () => {
     const { source, log } = fakeBrowser();
     const fake = await browserFake({
