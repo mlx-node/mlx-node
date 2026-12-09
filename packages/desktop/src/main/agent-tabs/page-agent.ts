@@ -58,7 +58,10 @@ export interface PageKey {
 
 export interface Target {
   role: string;
+  /** Cut for the list and the reply. */
   name: string;
+  /** A print of the role and the whole name, uncut: what MAIN compares to tell the same control. */
+  whole: string;
 }
 
 export type PointResult =
@@ -387,8 +390,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
   }
 
   /** The text of a subtree for a name: alt of images, title of svg, nothing hidden, `skip` left out. */
-  function textOf(node: Node, skip: Element | null, out: { s: string }): void {
-    if (out.s.length > NAME_MAX * 2) return;
+  function textOf(node: Node, skip: Element | null, out: { s: string }, max: number): void {
+    if (out.s.length > max * 2) return;
     if (node.nodeType === 3) {
       out.s += node.nodeValue ?? '';
       return;
@@ -410,15 +413,15 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
     out.s += ' ';
     const list = kids(el);
-    for (let i = 0; i < list.length; i += 1) textOf(list[i]!, skip, out);
+    for (let i = 0; i < list.length; i += 1) textOf(list[i]!, skip, out, max);
     out.s += ' ';
   }
 
-  function text(el: Element, skip: Element | null = null): string {
+  function text(el: Element, skip: Element | null = null, max = NAME_MAX): string {
     const out = { s: '' };
     const list = kids(el);
-    for (let i = 0; i < list.length; i += 1) textOf(list[i]!, skip, out);
-    return squash(out.s, NAME_MAX);
+    for (let i = 0; i < list.length; i += 1) textOf(list[i]!, skip, out, max);
+    return squash(out.s, max);
   }
 
   function roleOf(el: Element): string | null {
@@ -516,43 +519,43 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
   }
 
   /** A small accessible-name subset, first non-empty: labelledby, aria-label, labels, alt, content, title, placeholder, button value. */
-  function nameOf(el: Element, role: string): string {
+  function nameOf(el: Element, role: string, max = NAME_MAX): string {
     const by = attr(el, 'aria-labelledby');
     if (by !== '') {
       let joined = '';
       for (const id of words(by)) {
         const target = byId(el, id);
-        if (target !== null) joined += ` ${text(target)}`;
+        if (target !== null) joined += ` ${text(target, null, max)}`;
       }
-      const name = squash(joined, NAME_MAX);
+      const name = squash(joined, max);
       if (name !== '') return name;
     }
-    const label = squash(attr(el, 'aria-label'), NAME_MAX);
+    const label = squash(attr(el, 'aria-label'), max);
     if (label !== '') return label;
     const labels = (el as HTMLInputElement).labels;
     if (labels !== null && labels !== undefined && labels.length > 0) {
       let joined = '';
-      for (let i = 0; i < labels.length; i += 1) joined += ` ${text(labels[i]!, el)}`;
-      const name = squash(joined, NAME_MAX);
+      for (let i = 0; i < labels.length; i += 1) joined += ` ${text(labels[i]!, el, max)}`;
+      const name = squash(joined, max);
       if (name !== '') return name;
     }
     const tag = el.localName;
     if (tag === 'img' || tag === 'area' || (tag === 'input' && inputType(el) === 'image')) {
-      const alt = squash(attr(el, 'alt'), NAME_MAX);
+      const alt = squash(attr(el, 'alt'), max);
       if (alt !== '') return alt;
     }
     if (FROM_CONTENT.has(role)) {
-      const content = text(el);
+      const content = text(el, null, max);
       if (content !== '') return content;
     }
-    const title = squash(attr(el, 'title'), NAME_MAX);
+    const title = squash(attr(el, 'title'), max);
     if (title !== '') return title;
-    const placeholder = squash(attr(el, 'placeholder') || attr(el, 'aria-placeholder'), NAME_MAX);
+    const placeholder = squash(attr(el, 'placeholder') || attr(el, 'aria-placeholder'), max);
     if (placeholder !== '') return placeholder;
     if (tag === 'input') {
       const type = inputType(el);
       if (type === 'submit' || type === 'button' || type === 'reset') {
-        const value = squash(attr(el, 'value'), NAME_MAX);
+        const value = squash(attr(el, 'value'), max);
         if (value !== '') return value;
         if (type === 'submit') return 'Submit';
       }
@@ -1093,7 +1096,20 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
   function targetOf(el: Element): Target {
     const role = roleOf(el);
     const shown = role !== null && CONTROL_ROLES.has(role) ? role : 'clickable';
-    return { role: shown, name: nameOf(el, shown) };
+    return { role: shown, name: nameOf(el, shown), whole: printOf(`${shown} ${nameOf(el, shown, Infinity)}`) };
+  }
+
+  /** A short print of a text that changes when any part of the text does, so MAIN compares uncut names. */
+  function printOf(value: string): string {
+    let a = 0x811c9dc5;
+    let b = 0x9e3779b9;
+    for (let i = 0; i < value.length; i += 1) {
+      const code = value.charCodeAt(i);
+      a = Math.imul(a ^ code, 0x01000193);
+      b = Math.imul(b ^ code, 0x5bd1e995);
+      b ^= b >>> 15;
+    }
+    return `${value.length}.${(a >>> 0).toString(16)}.${(b >>> 0).toString(16)}`;
   }
 
   function coverOf(hit: Element): Element {

@@ -1784,6 +1784,30 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     expect(page.index('Input.dispatchMouseEvent', 'mouseReleased')).toBe(-1);
   });
 
+  const long = 'p'.repeat(240);
+
+  it('R17 M2: cut name: a button renamed past the 200 characters a name is cut to, at the last hit test before the press, gets no press', async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    page.rename(`${long} preview`);
+    page.tap('DOM.getNodeForLocation', 4, () => page.rename(`${long} publish`));
+    expect(await clickPay(page)).toMatchObject({ ok: false, code: 'page-changed' });
+    expect(page.pressed()).toBe(false);
+  });
+
+  it('R17 M2: cut name: a button renamed past the 200 characters a name is cut to, at the last hit test before the release, gets no release', async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    page.rename(`${long} preview`);
+    page.tap('DOM.getNodeForLocation', 6, () => page.rename(`${long} publish`));
+    expect(await clickPay(page)).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
+    expect(page.index('Input.dispatchMouseEvent', 'mouseReleased')).toBe(-1);
+  });
+
+  it('R17 M2: a long name that stays the same is pressed and released', async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    page.rename(`${long} preview`);
+    expect(await clickPay(page)).toMatchObject({ ok: true, page: { target: { name: 'p'.repeat(200) } } });
+  });
+
   it('R17 P-1: stale identity: a button renamed after its role and name were read, during the last hit test before the mouse move, gets no move', async () => {
     const page = shadowTarget(null, (_held, host) => host);
     page.tap('DOM.getNodeForLocation', 2, () => page.rename('Refund'));

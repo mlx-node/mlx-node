@@ -54,6 +54,11 @@ function page(html: string, caps: Partial<PageCaps> = {}) {
   return { win, doc, agent, state, q };
 }
 
+/** A target as the page agent names it; `whole` prints its role and uncut name. */
+function shown(role: string, name: string) {
+  return { role, name, whole: expect.any(String) };
+}
+
 type Control = Extract<WalkItem, { t: 'c' }>;
 
 function controls(walk: Walk): Control[] {
@@ -417,11 +422,25 @@ describe('page agent read', () => {
 });
 
 describe('page agent point', () => {
+  it('R17 M2: two names cut alike past 200 characters keep different prints, and one name keeps its print', () => {
+    const long = 'a'.repeat(300);
+    const { agent } = page(`<button>${long} one</button><button>${long} two</button><button>${long} one</button>`);
+    agent.walk(1);
+    const [one, two, again] = [1, 2, 3].map((ref) => {
+      const point = agent.point(ref, 4);
+      if (!('target' in point)) throw new Error('no target');
+      return point.target;
+    });
+    expect([one!.name, two!.name]).toEqual(['a'.repeat(200), 'a'.repeat(200)]);
+    expect(one!.whole).not.toBe(two!.whole);
+    expect(again!.whole).toBe(one!.whole);
+  });
+
   it('answers the middle of the target when the point hits it, its child or its label', () => {
     const { agent, q, state } = page('<button><span>Go</span></button><label for="f">Name</label><input id="f">');
     agent.walk(1);
     state.hit = q('span');
-    expect(agent.point(1, 3)).toEqual({ ok: true, x: 60, y: 20, target: { role: 'button', name: 'Go' }, next: 3 });
+    expect(agent.point(1, 3)).toEqual({ ok: true, x: 60, y: 20, target: shown('button', 'Go'), next: 3 });
     state.hit = q('label');
     expect(agent.point(2, 3)).toMatchObject({ ok: true, target: { role: 'textbox', name: 'Name' } });
   });
@@ -464,7 +483,7 @@ describe('page agent point', () => {
       ok: true,
       x: 60,
       y: 20,
-      target: { role: 'button', name: 'Go' },
+      target: shown('button', 'Go'),
       next: walked.next,
     });
     expect(state.revealed).toEqual([]);
@@ -510,7 +529,7 @@ describe('page agent point', () => {
     expect(agent.point(1, 2)).toEqual({
       ok: false,
       error: 'offscreen',
-      target: { role: 'button', name: 'Far' },
+      target: shown('button', 'Far'),
       next: 2,
     });
     expect(state.revealed).toEqual([]);
@@ -619,7 +638,7 @@ describe('page agent type', () => {
     expect(agent.type(1, 'me@example.com')).toEqual({
       ok: true,
       picked: null,
-      target: { role: 'textbox', name: 'Email' },
+      target: shown('textbox', 'Email'),
     });
     expect(input.value).toBe('me@example.com');
     expect(tracked).toBeNull();
@@ -640,14 +659,14 @@ describe('page agent type', () => {
     expect(agent.type(1, 'France')).toEqual({
       ok: false,
       error: 'no-option',
-      target: { role: 'combobox', name: 'Country' },
+      target: shown('combobox', 'Country'),
     });
   });
 
   it('refuses what is not editable, a disabled field, and a gone ref', () => {
     const { agent, q } = page('<button>Go</button><input aria-label="Off" disabled><input aria-label="Read" readonly>');
     agent.walk(1);
-    expect(agent.type(1, 'x')).toEqual({ ok: false, error: 'not-editable', target: { role: 'button', name: 'Go' } });
+    expect(agent.type(1, 'x')).toEqual({ ok: false, error: 'not-editable', target: shown('button', 'Go') });
     expect(agent.type(2, 'x')).toMatchObject({ ok: false, error: 'disabled' });
     expect(agent.type(3, 'x')).toMatchObject({ ok: false, error: 'disabled' });
     q('button').remove();
@@ -743,7 +762,7 @@ describe('page agent type', () => {
     expect(agent.type(1, 'Korea')).toEqual({
       ok: false,
       error: 'disabled',
-      target: { role: 'combobox', name: 'Country' },
+      target: shown('combobox', 'Country'),
     });
     expect(agent.type(1, 'Fiji')).toMatchObject({ ok: false, error: 'disabled' });
     expect(select.value).toBe('Japan');
@@ -777,7 +796,7 @@ describe('page agent type', () => {
       expect(agent.type(1, long)).toEqual({
         ok: false,
         error: 'no-option',
-        target: { role: 'combobox', name: 'Plan' },
+        target: shown('combobox', 'Plan'),
       });
       expect(select.value).toBe('none');
       expect(seen).toEqual([]);

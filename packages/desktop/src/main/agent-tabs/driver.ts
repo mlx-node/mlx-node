@@ -1046,6 +1046,11 @@ export function createDriver(deps: DriverDeps): Driver {
     return { ref, role: t.role, name: t.name };
   }
 
+  /** The same control by role and whole name: the name shown is cut, and two cut names can match. */
+  function sameTarget(a: Target, b: Target): boolean {
+    return a.role === b.role && a.name === b.name && a.whole === b.whole;
+  }
+
   async function open(url: string, control: OpControl): Promise<AgentTabReply> {
     const from = before();
     control.action('open', originOf(url) === 'null' ? null : new URL(url).host);
@@ -1259,9 +1264,7 @@ export function createDriver(deps: DriverDeps): Driver {
     try {
       const point = await landing(ref, at, control, frame);
       if (typeof point === 'string' || !point.ok || frame.id !== frameId) return null;
-      return point.target.role === pressed.role && point.target.name === pressed.name
-        ? { x: point.x, y: point.y }
-        : null;
+      return sameTarget(point.target, pressed) ? { x: point.x, y: point.y } : null;
     } catch {
       return null;
     }
@@ -1340,9 +1343,7 @@ export function createDriver(deps: DriverDeps): Driver {
       if (frame.moved) return refuse('page-changed');
       // The page may give the control another action under the same node since it was measured: the bar and the reply
       // name the measured one.
-      if (last.target.role !== aimed.target.role || last.target.name !== aimed.target.name) {
-        return refuse('page-changed');
-      }
+      if (!sameTarget(last.target, aimed.target)) return refuse('page-changed');
       return { x: last.x, y: last.y };
     };
     watched.add(frame);
