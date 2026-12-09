@@ -340,6 +340,17 @@ export class BrowserBroker {
     return hit;
   }
 
+  /**
+   * A request to end `owner` (a run's Stop, which the agent may refuse): its bookings go and its calls waiting or
+   * running end `stopped`; its grants, step count and stop stay until it ends.
+   */
+  cancelCalls(key: string, owner: string): void {
+    const session = this.keys.get(keyHash(key))?.session;
+    if (session === undefined) return;
+    for (const [id, booking] of session.booked) if (booking.owner === owner) session.booked.delete(id);
+    this.abortJobs(session, (job) => job.owner === owner, 'stopped');
+  }
+
   /** `owner` ended: its grants, bookings, step count and stop go, and its calls waiting or running end `stopped`. */
   endOwner(key: string, owner: string): void {
     const session = this.keys.get(keyHash(key))?.session;

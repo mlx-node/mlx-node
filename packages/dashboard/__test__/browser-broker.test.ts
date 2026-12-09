@@ -476,6 +476,45 @@ describe('browser broker: keys and grants', () => {
     expect(code(await s.ask(SNAP))).toBe('page');
   });
 
+  it('R11 H-1: a request to end an owner ends its calls in flight, waiting and booked, and keeps its grants, steps and stop until it ends; MAIN keeps it', async () => {
+    const s = await setup();
+    for (let i = 2; i < STEPS_MAX.chat; i++) {
+      s.allow(SNAP, 'run:r1');
+      expect(code(await s.ask(SNAP))).toBe('page');
+    }
+    let answer!: (reply: AgentTabReply) => void;
+    s.control.answer = () =>
+      new Promise((resolve) => {
+        answer = resolve;
+      });
+    s.allow(SNAP, 'run:r1');
+    const inFlight = s.ask(SNAP);
+    await until(() => s.control.ops().length === STEPS_MAX.chat - 1);
+    s.allow(SNAP, 'run:r1');
+    const waiting = s.ask(SNAP);
+    const booked = s.allow(CLICK, 'run:r1');
+    await reserveCall({ endpoint: s.endpoint, key: s.key }, 'e'.repeat(32), booked, CLICK);
+    const unused = s.allow(SNAP, 'run:r1');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    s.service.cancelCalls(s.key, 'run:r1');
+    expect(code(await inFlight)).toBe('stopped');
+    expect(code(await waiting)).toBe('stopped');
+    answer(PAGE);
+    s.control.answer = () => PAGE;
+    expect(code(await runCall({ endpoint: s.endpoint, key: s.key }, 'e'.repeat(32)))).toBe('consent-needed');
+    expect(s.control.calls.some((c) => c.request.op.kind === 'release')).toBe(false);
+    // The grant stays, and so does the step count: the owner's next call is past its limit.
+    expect(code(await s.ask(SNAP, s.key, unused))).toBe('step-limit');
+
+    s.control.emit({ conv: 'c1', kind: 'stop', gen: 1 });
+    s.service.cancelCalls(s.key, 'run:r1');
+    s.allow(SNAP, 'run:r1');
+    expect(code(await s.ask(SNAP))).toBe('stopped');
+    s.service.ownerEnded(s.key, 'run:r1');
+    s.allow(SNAP, 'run:r1');
+    expect(code(await s.ask(SNAP))).toBe('page');
+  });
+
   it('H-1: Stop and close tell the host each owner of the conversation they stopped: one that drove the tab, one booked', async () => {
     const s = await setup();
     s.allow(SNAP, 't1');

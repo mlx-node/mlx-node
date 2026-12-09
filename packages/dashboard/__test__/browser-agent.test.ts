@@ -112,6 +112,7 @@ interface BrowserLog {
   revoked: string[];
   grants: Array<{ key: string } & BrowserGrant>;
   ended: Array<{ key: string | null; owner: string }>;
+  cancelled: Array<{ key: string | null; owner: string }>;
   tabs: string[];
 }
 
@@ -121,7 +122,7 @@ function fakeBrowser(): {
   page: { origin: string | null; tab: number | null };
 } {
   let n = 0;
-  const log: BrowserLog = { issued: [], revoked: [], grants: [], ended: [], tabs: [] };
+  const log: BrowserLog = { issued: [], revoked: [], grants: [], ended: [], cancelled: [], tabs: [] };
   const page: { origin: string | null; tab: number | null } = { origin: SITE, tab: 1 };
   const source: BrowserSource = {
     endpoint: ENDPOINT,
@@ -141,6 +142,9 @@ function fakeBrowser(): {
     },
     ownerEnded: (key, owner) => {
       log.ended.push({ key, owner });
+    },
+    cancelCalls: (key, owner) => {
+      log.cancelled.push({ key, owner });
     },
     closeTab: (conv) => {
       log.tabs.push(conv);
@@ -2357,7 +2361,7 @@ describe('keys and owners', () => {
       }
     }, 20_000);
 
-    it("Stop of a run ends its owner at once, before the agent's answer", async () => {
+    it("R11 H-1: Stop of a run ends its browser calls at once, before the agent's answer; the owner ends with the run", async () => {
       const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-run-'));
       roots.push(gates);
       const { source, log } = fakeBrowser();
@@ -2372,10 +2376,119 @@ describe('keys and owners', () => {
         const key = log.issued[0]!;
         const before = log.ended.length;
         const stopped = fake.host.stopRun(sessionId, 'wf_1');
-        expect(log.ended.slice(before)).toEqual([{ key, owner: 'run:wf_1' }]);
+        expect(log.cancelled).toEqual([{ key, owner: 'run:wf_1' }]);
+        expect(log.ended.slice(before)).toEqual([]);
         expect(await stopped).toBe('stopped');
+        await until(() => log.ended.some((e) => e.owner === 'run:wf_1'));
+        expect(log.ended.slice(before)).toEqual([{ key, owner: 'run:wf_1' }]);
       } finally {
         await fake.close();
+      }
+    }, 20_000);
+
+    it('R11 H-1: a rejected or failed Stop of a run ends its browser calls but not its owner', async () => {
+      for (const fails of [{ stopRejects: true }, { stopFails: true }]) {
+        const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-run-'));
+        roots.push(gates);
+        const { source, log } = fakeBrowser();
+        const fake = await browserFake({
+          mode: 'work',
+          permission: { modeOf: () => 'ask', watched: () => true },
+          browser: source,
+          scenario: runScenario({ childOn: join(gates, 'child'), wake: false, ...fails }),
+        });
+        try {
+          const { sessionId } = await startRun(fake);
+          const key = log.issued[0]!;
+          const before = log.ended.length;
+          expect(await fake.host.stopRun(sessionId, 'wf_1')).toBe(fails.stopRejects === true ? 'rejected' : 'failed');
+          expect(log.cancelled).toEqual([{ key, owner: 'run:wf_1' }]);
+          expect(log.ended.slice(before)).toEqual([]);
+        } finally {
+          await fake.close();
+        }
+      }
+    }, 40_000);
+
+    it('R11 H-1: a rejected workflow Stop keeps the browser-bar stop: a later helper call answers stopped and never reaches MAIN', async () => {
+      const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-run-'));
+      roots.push(gates);
+      const ops: string[] = [];
+      const listeners = new Set<(event: AgentTabEvent) => void>();
+      const listed: AgentTabReply = {
+        ok: true,
+        page: {
+          url: `${SITE}/`,
+          title: 'Shop',
+          loading: false,
+          newDocument: false,
+          urlChanged: false,
+          titleChanged: false,
+          target: null,
+          picked: null,
+          pressed: null,
+          stayed: false,
+          events: [],
+        },
+        walk: { doc: '0'.repeat(16), vw: 1000, vh: 800, modal: null, cut: false, sections: [], items: [] },
+        read: null,
+        image: null,
+      };
+      const control: BrowserControl = {
+        call: (_id, request) => {
+          ops.push(`${request.op.kind} ${request.owner}`);
+          return answered(listed);
+        },
+        abort: () => {},
+        onEvent: (listener) => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+      };
+      const service = new BrowserService({ dir: join(gates, 'browser'), control });
+      const fake = await browserFake({
+        mode: 'work',
+        permission: { modeOf: () => 'ask', watched: () => true },
+        browser: service,
+        scenario: runScenario({ childOn: join(gates, 'child'), wake: false, stopRejects: true }),
+      });
+      service.attach({
+        session: (k) => {
+          const found = fake.host.browserSession(k);
+          return found === null ? null : { conv: found.conv, images: false };
+        },
+        allowsOpen: () => true,
+        ledgerAdd: () => {},
+        holdCap: (k, o, on) => fake.host.browserHoldCap(k, o, on),
+        stopped: (k, o) => fake.host.browserStopped(k, o),
+        tabClosed: (conv) => fake.host.browserTabClosed(conv),
+      });
+      try {
+        const { sessionId } = await startRun(fake);
+        const created = fake.sent().find((m) => m.method === 'session/new')!;
+        const key = envOf(mcpServers(created).find((s) => s.name === BROWSER_SERVER_NAME)!).MLX_BROWSER_KEY!;
+        const snap: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
+        const job = { key, mode: 'work' as const, conv: sessionId, owner: 'run:wf_1', origin: null, tab: null, gen: 0 };
+        await service.run({ ...job, call: snap }, new AbortController().signal);
+        for (const listener of listeners) listener({ conv: sessionId, kind: 'stop', gen: 1 });
+        expect(await fake.host.stopRun(sessionId, 'wf_1')).toBe('rejected');
+        service.grant(key, {
+          toolCallId: 'late-1',
+          tool: 'browser_snapshot',
+          sig: callSignature(snap),
+          origin: null,
+          tab: null,
+          owner: 'run:wf_1',
+          helper: true,
+        });
+        const late = parseBrowserResultText(
+          (await askBroker({ endpoint: service.endpoint, key }, snap, 'late-1')).text,
+        );
+        expect(late?.kind === 'error' ? late.code : late?.kind).toBe('stopped');
+        expect(ops).toEqual(['snapshot run:wf_1']);
+      } finally {
+        await fake.close();
+        await service.close();
       }
     }, 20_000);
   });

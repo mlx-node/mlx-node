@@ -1522,8 +1522,8 @@ export class AgentHost {
   /**
    * Work: the user's Stop of one workflow run, through `_x.ai/workflows/stop`: a live run, or one that waits on the
    * person and the agent can stop (it refuses a run out of agents). `not-live` for any other. Its open cards are
-   * answered `cancelled` at once; the run leaves on its terminal `workflow_updated`, and a rejected or failed stop gives
-   * it back.
+   * answered `cancelled` and its browser calls end `stopped` at once; the run leaves on its terminal `workflow_updated`
+   * (its browser owner ends there), and a rejected or failed stop gives it back.
    */
   async stopRun(sessionId: string, runId: string): Promise<RunStop> {
     return this.stopRunAs(sessionId, runId, 'you');
@@ -1540,7 +1540,8 @@ export class AgentHost {
     run.stopping = true;
     this.armStopTimer(session, runId, run);
     this.closeOwned(session, (o) => o.kind === 'run' && o.runId === runId, 'cancelled');
-    this.endBrowserOwner(session, runOwnerId(runId));
+    // The agent may refuse: the run's browser stop, steps and grants end with the run, at its terminal update.
+    this.opts.browser?.cancelCalls(session.browserKey, runOwnerId(runId));
     this.emitRuns(session);
     let outcome: 'stopped' | 'rejected' | null = null;
     try {

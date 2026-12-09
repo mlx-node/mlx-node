@@ -91,6 +91,11 @@ export interface BrowserSource {
    * and MAIN drops it from the tab (the tab goes idle when no owner is left).
    */
   ownerEnded(key: string | null, owner: string): void;
+  /**
+   * A request to end the owner that may be refused (a run's Stop): its waiting and running calls end `stopped`; its
+   * grants, step count and stop stay, and MAIN keeps it, until {@link ownerEnded}.
+   */
+  cancelCalls(key: string | null, owner: string): void;
   /** The conversation was deleted: its tab closes and its data is cleared. */
   closeTab(conv: string): void;
   /** The origin of the page the conversation's tab showed last (a card's site), or null. */
@@ -281,6 +286,10 @@ export class BrowserService implements BrowserSource {
     byOwner.delete(owner);
     if (byOwner.size === 0) this.used.delete(key);
     this.release(use.conv, use.mode, owner);
+  }
+
+  cancelCalls(key: string | null, owner: string): void {
+    if (key !== null) this.broker.cancelCalls(key, owner);
   }
 
   closeTab(conv: string): void {
