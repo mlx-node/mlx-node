@@ -1185,6 +1185,35 @@ describe('a click checks again right before the press', () => {
     expect(mouse).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
   });
 
+  const isRelease = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased';
+
+  it('R9 P-3: answers that the click was sent, not clicked, when only the release misses its ack and the next walk works', async () => {
+    vi.useFakeTimers();
+    const { cdp, sent, hold } = heldCdp();
+    hold(isRelease);
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(click, fakeControl({ next: 9 }));
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await pending).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
+    const mouse = sent.filter((s) => s.method === 'Input.dispatchMouseEvent').map((s) => s.params.type);
+    expect(mouse).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
+  });
+
+  it('R9 P-3: answers sent-stopped when Stop came while the release waited for its ack', async () => {
+    vi.useFakeTimers();
+    const { cdp, sent, hold } = heldCdp();
+    hold(isRelease);
+    let gate: 'stopped' | null = null;
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(click, fakeControl({ next: 9, gate: () => gate }));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(sent.some((s) => isRelease(s.method, s.params))).toBe(true);
+    gate = 'stopped';
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await pending).toMatchObject({ ok: false, code: 'sent-stopped' });
+  });
+
   it('sends no release into a new document that came while the press waited for its ack', async () => {
     vi.useFakeTimers();
     const { cdp, sent, hold } = heldCdp();

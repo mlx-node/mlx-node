@@ -1145,15 +1145,17 @@ export function createDriver(deps: DriverDeps): Driver {
     );
     // The release pairs a press that went out, acked or not, while its document is the page: else the pointer stays
     // down. A new document starts with none down, and must not get a lone release.
+    let released = true;
     if (world !== null && world.doc === hold.doc) {
       try {
         await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...mouse });
       } catch (error) {
-        // A click handler that runs long holds the release's answer; the click went in.
+        // A click handler that runs long holds the release's answer: the click may or may not have gone in.
         if (!(error instanceof CdpTimeout)) throw error;
+        released = false;
       }
     }
-    if (!acked) {
+    if (!acked || !released) {
       hideHighlight();
       return fail('timeout', null, from);
     }
