@@ -578,9 +578,12 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
   let disposed = false;
   let external = false;
 
-  const peek = createPeekLink((message) => {
-    if (win !== null && !win.isDestroyed()) win.webContents.send(AGENT_TAB_CHANNEL, message);
-  });
+  const peek = createPeekLink(
+    (message) => {
+      if (win !== null && !win.isDestroyed()) win.webContents.send(AGENT_TAB_CHANNEL, message);
+    },
+    (ticket) => agentTabs.unclaimed(ticket),
+  );
   const agentTabs = createAgentTabs({
     window: () => (win === null || win.isDestroyed() ? 'none' : external ? 'external' : 'ok'),
     send: (message) => peek.send(message),

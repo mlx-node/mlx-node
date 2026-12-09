@@ -3065,19 +3065,22 @@ describe("P-5: an open waits until Peek of the dashboard's live document listens
       ticket: () => (tickets++).toString(16).padStart(32, '0'),
       clear: async () => undefined,
     });
-    link = createPeekLink((message) => {
-      heard.push(message);
-      if (message.type !== 'open') return;
-      queueMicrotask(() => {
-        const partition = tabs.takeTicket(message.ticket);
-        if (partition !== null) {
-          tabs.attach(
-            (p) => p === partition,
-            () => fakeDriver(async () => okReply()),
-          );
-        }
-      });
-    });
+    link = createPeekLink(
+      (message) => {
+        heard.push(message);
+        if (message.type !== 'open') return;
+        queueMicrotask(() => {
+          const partition = tabs.takeTicket(message.ticket);
+          if (partition !== null) {
+            tabs.attach(
+              (p) => p === partition,
+              () => fakeDriver(async () => okReply()),
+            );
+          }
+        });
+      },
+      (ticket) => tabs.unclaimed(ticket),
+    );
     let ids = 0;
     const open = (conv: string): Promise<AgentTabReply> => {
       ids += 1;
@@ -3872,5 +3875,140 @@ describe('R8 P-3: a tab closed while it starts answers that it was closed', () =
     });
     expect(attach()).not.toBeNull();
     expect(await opening).toMatchObject({ ok: false, code: 'failed', reason: 'the tab did not start' });
+  });
+});
+
+describe('R8 P-4: an open posted to a dashboard document a reload replaced goes to the next one', () => {
+  const LOAD_A = 'a'.repeat(32);
+  const LOAD_B = 'b'.repeat(32);
+
+  /**
+   * The tab manager sending through a Peek link to a Peek that attaches a guest only when the test says: `consume()`
+   * plays the live document's `<webview>` taking the ticket of the newest open it heard and attaching.
+   */
+  function reloading() {
+    vi.useFakeTimers();
+    const heard: Array<{ message: AgentTabMessage; doc: string | null }> = [];
+    let doc: string | null = null;
+    let tickets = 0;
+    let link: PeekLink | null = null;
+    const tabs = createAgentTabs({
+      window: () => 'ok',
+      send: (message) => link!.send(message),
+      emit: () => undefined,
+      ticket: () => (tickets++).toString(16).padStart(32, '0'),
+      clear: async () => undefined,
+    });
+    link = createPeekLink(
+      (message) => heard.push({ message, doc }),
+      (ticket) => tabs.unclaimed(ticket),
+    );
+    const opensIn = (load: string): Array<Extract<AgentTabMessage, { type: 'open' }>> =>
+      heard.flatMap(({ message, doc: at }) => (message.type === 'open' && at === load ? [message] : []));
+    /** The document's `<webview>` asks to attach: `will-attach-webview` takes the ticket. */
+    const take = (load: string): string | null => {
+      const ticket = opensIn(load).at(-1)?.ticket;
+      return ticket === undefined ? null : tabs.takeTicket(ticket);
+    };
+    const consume = (load: string): void => {
+      const partition = take(load);
+      if (partition === null) return;
+      tabs.attach(
+        (p) => p === partition,
+        () => fakeDriver(async () => okReply()),
+      );
+    };
+    const reload = (load: string): void => {
+      link!.leaving();
+      link!.committed();
+      doc = load;
+      link!.loaded(load);
+      link!.ready(load);
+    };
+    let ids = 0;
+    const open = (conv: string): Promise<AgentTabReply> => {
+      ids += 1;
+      return tabs
+        .call(`call-${ids}`, {
+          conv,
+          mode: 'chat',
+          owner: 't1',
+          gen: 0,
+          op: { kind: 'open', url: 'https://example.com/' },
+        })
+        .then((a) => a.reply);
+    };
+    const first = (load: string): void => {
+      doc = load;
+      link!.loaded(load);
+      link!.ready(load);
+    };
+    return { tabs, open, opensIn, take, consume, reload, first, heard };
+  }
+
+  it('R8 P-4: the new document gets the open its document before never took, and the tab opens at once', async () => {
+    const { open, opensIn, consume, reload, first } = reloading();
+    first(LOAD_A);
+    const reply = open('c1');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opensIn(LOAD_A)).toHaveLength(1);
+    reload(LOAD_B);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opensIn(LOAD_B).map((m) => m.ticket)).toEqual(opensIn(LOAD_A).map((m) => m.ticket));
+    consume(LOAD_B);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await reply).toMatchObject({ ok: true });
+  });
+
+  it("R8 P-4: an open of another conversation does not wait out the stranded open's 10 s", async () => {
+    const { open, opensIn, consume, reload, first } = reloading();
+    first(LOAD_A);
+    const one = open('c1');
+    await vi.advanceTimersByTimeAsync(0);
+    reload(LOAD_B);
+    await vi.advanceTimersByTimeAsync(0);
+    consume(LOAD_B);
+    await vi.advanceTimersByTimeAsync(0);
+    const two = open('c2');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opensIn(LOAD_B).map((m) => m.conv)).toEqual(['c1', 'c2']);
+    consume(LOAD_B);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await one).toMatchObject({ ok: true });
+    expect(await two).toMatchObject({ ok: true });
+  });
+
+  it('R8 P-4: an open whose ticket the document before took is not posted again', async () => {
+    const { open, opensIn, take, reload, first } = reloading();
+    first(LOAD_A);
+    void open('c1');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(take(LOAD_A)).not.toBeNull();
+    reload(LOAD_B);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opensIn(LOAD_B)).toEqual([]);
+  });
+
+  it('R8 P-4: an open that ended before the reload is not posted again', async () => {
+    const { open, opensIn, reload, first } = reloading();
+    first(LOAD_A);
+    const reply = open('c1');
+    await vi.advanceTimersByTimeAsync(limits.ATTACH_WAIT_MS + 100);
+    expect(await reply).toMatchObject({ ok: false, code: 'failed' });
+    reload(LOAD_B);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opensIn(LOAD_B)).toEqual([]);
+  });
+
+  it('R8 P-4: the open of a tab the user closed before it attached is not posted again', async () => {
+    const { tabs, open, opensIn, reload, first } = reloading();
+    first(LOAD_A);
+    const reply = open('c1');
+    await vi.advanceTimersByTimeAsync(0);
+    tabs.userAction(opensIn(LOAD_A)[0]!.ticket, 'close');
+    expect(await reply).toMatchObject({ ok: false, code: 'stopped' });
+    reload(LOAD_B);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opensIn(LOAD_B)).toEqual([]);
   });
 });

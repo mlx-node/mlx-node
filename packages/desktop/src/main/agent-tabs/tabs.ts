@@ -217,6 +217,8 @@ export interface AgentTabs {
   childGone(): void;
   /** `will-attach-webview` for `agent:<ticket>`: the conversation's partition, once, or null. */
   takeTicket(ticket: string): string | null;
+  /** The open of `ticket` waits for its `<webview>`, and none has asked to attach with it yet. */
+  unclaimed(ticket: string): boolean;
   /** `did-attach-webview`: binds the guest when it is in the pending ticket's session. */
   attach(inSession: (partition: string) => boolean, bind: (pending: PendingAttach) => Driver): BoundTab | null;
   /** The work mode of the conversation that owns a partition, or null. */
@@ -813,6 +815,10 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     },
     takeTicket(ticket) {
       return attachQueue.take(ticket);
+    },
+    unclaimed(ticket) {
+      const pending = attachQueue.pending();
+      return pending !== null && pending.ticket === ticket && !pending.taken;
     },
     attach(inSession, bind) {
       const pending = attachQueue.pair(inSession);
