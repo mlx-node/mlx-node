@@ -1150,6 +1150,87 @@ describe('C-1: a control a scroll pane clips shows only where that pane shows it
   });
 });
 
+describe('L-2: a scroll pane under a CSS scale clips where the user sees it', () => {
+  /**
+   * The page's own pane read of a sidebar at the top left, 200x300 inside a 2 px border, under `transform: scale()`:
+   * its box shows `scale` times its layout size, and the hit test finds what shows at a point.
+   */
+  function scaled(scale: number, inner: string) {
+    const win = new Window({ url: 'https://example.com/' });
+    win.document.body.innerHTML = `<nav id="side" style="overflow-x: auto; overflow-y: auto" data-box="0,0,${204 * scale},${304 * scale}">${inner}</nav><main id="main" data-box="0,0,1000,800"><p>Text</p></main>`;
+    const doc = win.document as unknown as Document;
+    const side = doc.querySelector('#side')!;
+    const layout = {
+      offsetWidth: 204,
+      offsetHeight: 304,
+      clientWidth: 200,
+      clientHeight: 300,
+      clientLeft: 2,
+      clientTop: 2,
+    };
+    for (const [key, value] of Object.entries(layout)) Object.defineProperty(side, key, { value });
+    const rect = { x: 0, y: 0, left: 0, top: 0, width: 204 * scale, height: 304 * scale };
+    Object.defineProperty(side, 'getBoundingClientRect', {
+      value: () => ({ ...rect, right: rect.width, bottom: rect.height }),
+    });
+    const { state, measure } = fakeMeasure();
+    const own: Partial<Measure> = { ...measure };
+    delete own.pane;
+    const agent = pageAgent(win as unknown as PageWindow, PAGE_CAPS, own);
+    const clip = { left: 2 * scale, top: 2 * scale, right: 202 * scale, bottom: 302 * scale };
+    const inside = (b: Box, x: number, y: number): boolean =>
+      x >= b.left && x < b.left + b.width && y >= b.top && y < b.top + b.height;
+    state.hitAt = (x, y) => {
+      const shows = x >= clip.left && x < clip.right && y >= clip.top && y < clip.bottom;
+      if (!shows) return doc.querySelector('#main');
+      for (const el of Array.from(side.querySelectorAll('[data-box]'))) {
+        if (inside(parseBox(el.getAttribute('data-box')!)!, x, y)) return el;
+      }
+      return side;
+    };
+    return { agent, state, doc };
+  }
+
+  function aim(agent: PageAgent, ref: number, next: number) {
+    const first = agent.point(ref, next);
+    if (first.ok || first.error !== 'offscreen') return { first, last: first };
+    agent.reveal(ref);
+    return { first, last: agent.point(ref, next, true) };
+  }
+
+  it('L-2: scaled to half, a button past the part shown is listed below, revealed, then clicked where it shows', () => {
+    const { agent, state } = scaled(0.5, '<button data-box="10,160,50,10">Save</button>');
+    const walked = agent.walk(1);
+    expect(controls(walked.walk).map((c) => `${c.name}:${c.pos}`)).toEqual(['Save:b']);
+    state.reveal = (el) => el.setAttribute('data-box', '10,70,50,10');
+    const { first, last } = aim(agent, 1, walked.next);
+    expect(first).toMatchObject({ ok: false, error: 'offscreen' });
+    expect(last).toEqual({ ok: true, x: 35, y: 75, target: shown('button', 'Save'), next: walked.next });
+    expect(agent.hits(1, 35, 75, walked.next)).toMatchObject({ ok: true });
+  });
+
+  it('L-2: scaled to half, a button shown in part is clicked inside the part shown, with no scroll', () => {
+    const { agent, state } = scaled(0.5, '<button data-box="10,141,50,20">Save</button>');
+    const walked = agent.walk(1);
+    expect(controls(walked.walk).map((c) => `${c.name}:${c.pos}`)).toEqual(['Save:v']);
+    const { last } = aim(agent, 1, walked.next);
+    expect(last).toEqual({ ok: true, x: 35, y: 146, target: shown('button', 'Save'), next: walked.next });
+    expect(agent.hits(1, 35, 146, walked.next)).toMatchObject({ ok: true });
+    expect(state.revealed).toEqual([]);
+  });
+
+  it('L-2: scaled to twice, a button near the bottom of the part shown is listed in view and clicked with no scroll', () => {
+    const { agent, state } = scaled(2, '<button data-box="10,560,100,30">Save</button>');
+    const walked = agent.walk(1);
+    expect(controls(walked.walk).map((c) => `${c.name}:${c.pos}`)).toEqual(['Save:v']);
+    state.reveal = () => undefined;
+    const { last } = aim(agent, 1, walked.next);
+    expect(last).toEqual({ ok: true, x: 60, y: 575, target: shown('button', 'Save'), next: walked.next });
+    expect(agent.hits(1, 60, 575, walked.next)).toMatchObject({ ok: true });
+    expect(state.revealed).toEqual([]);
+  });
+});
+
 describe('R18 P-1: the pointer capture a press handler takes', () => {
   type Capturing = { setPointerCapture(id: number): void };
 

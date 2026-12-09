@@ -275,14 +275,19 @@ export function pageAgent(
       if ((!x && !y) || display === 'inline' || display === 'contents' || display === 'none')
         return { clip: null, position: style.position, top: layer };
       const r = el.getBoundingClientRect();
-      const left = r.left + el.clientLeft;
-      const top = r.top + el.clientTop;
+      // The rect is in the view's space, past every `transform: scale()` around; the client sizes are layout px.
+      const width = (el as HTMLElement).offsetWidth;
+      const height = (el as HTMLElement).offsetHeight;
+      const sx = typeof width === 'number' && width > 0 ? r.width / width : 1;
+      const sy = typeof height === 'number' && height > 0 ? r.height / height : 1;
+      const left = r.left + el.clientLeft * sx;
+      const top = r.top + el.clientTop * sy;
       return {
         clip: {
           left: x ? left : -Infinity,
           top: y ? top : -Infinity,
-          right: x ? left + el.clientWidth : Infinity,
-          bottom: y ? top + el.clientHeight : Infinity,
+          right: x ? left + el.clientWidth * sx : Infinity,
+          bottom: y ? top + el.clientHeight * sy : Infinity,
         },
         position: style.position,
         top: layer,
