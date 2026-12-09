@@ -150,18 +150,39 @@ function proseEnd(text: string, at: number): number {
   return end;
 }
 
+/** The characters a `\` before them makes plain text in a browser read: a bracket that pairs with none. */
+const READ_ESCAPED = '\\[]';
+
+/** `text` with the `\` of each escape taken out, and the indexes of the result's characters an escape made plain. */
+function unescapeRead(text: string): { plain: string; escaped: Set<number> } {
+  const escaped = new Set<number>();
+  if (!text.includes('\\')) return { plain: text, escaped };
+  let plain = '';
+  for (let i = 0; i < text.length; i++) {
+    const next = text[i + 1];
+    if (text[i] === '\\' && next !== undefined && READ_ESCAPED.includes(next)) {
+      escaped.add(plain.length);
+      plain += next;
+      i++;
+    } else plain += text[i];
+  }
+  return { plain, escaped };
+}
+
 /**
  * The addresses of a browser read's Markdown, in text order: each `http(s)` link destination (`[text](dest)` or
  * `[text](<dest>)`) and each `<http…>` exactly as written, since the tab goes to that one, and every other address by
- * the rule of {@link scanAddresses}. A `](` closes a link only when a `[` of its line is left to match it, as
- * CommonMark pairs brackets: a `]` takes the nearest open `[`, and once a link closed no `[` before it opens one. A
- * prose address that has started runs whole to its address end: a `[` inside it opens no link, so a `](` inside it
- * ends it only when a `[` before it opened a label. Link syntax it cannot read exactly adds nothing, nor does a prose
- * address that runs into it; a `]` inside it may close a label opened before it. `headCut`: the text starts where a
- * read part was cut out of the page, so a `](` of its first line that no `[` matches may close a label whose `[` the
- * cut took: it is read as link syntax it cannot read.
+ * the rule of {@link scanAddresses}. A `\` before `\`, `[` or `]` escapes it: the text is read without that `\`,
+ * and an escaped bracket pairs with none, as the read's writer escapes the brackets of a link label. A `](` closes a
+ * link only when a `[` of its line is left to match it, as CommonMark pairs brackets: a `]` takes the nearest open
+ * `[`, and once a link closed no `[` before it opens one. A prose address that has started runs whole to its address
+ * end: a `[` inside it opens no link, so a `](` inside it ends it only when a `[` before it opened a label. Link syntax
+ * it cannot read exactly adds nothing, nor does a prose address that runs into it; a `]` inside it may close a label
+ * opened before it. `headCut`: the text starts where a read part was cut out of the page, so a `](` of its first line
+ * that no `[` matches may close a label whose `[` the cut took: it is read as link syntax it cannot read.
  */
-export function scanLinkedAddresses(text: string, headCut = false): string[] {
+export function scanLinkedAddresses(written: string, headCut = false): string[] {
+  const { plain: text, escaped } = unescapeRead(written);
   const found: string[] = [];
   // Each `[` not matched yet: false for one inside a prose address or unread link syntax, which opens no link.
   const openers: boolean[] = [];
@@ -180,7 +201,7 @@ export function scanLinkedAddresses(text: string, headCut = false): string[] {
     if (ch === '\n') {
       openers.length = 0;
       firstLine = false;
-    } else if (ch === '[') openers.push(i >= runEnd);
+    } else if (ch === '[' && !escaped.has(i)) openers.push(i >= runEnd);
     else if (ch === '<') {
       const angle = angledAddress(text, i);
       if (angle !== null) {
@@ -192,7 +213,7 @@ export function scanLinkedAddresses(text: string, headCut = false): string[] {
         i = angle.url !== null ? angle.end : i + 1;
         continue;
       }
-    } else if (ch === ']') {
+    } else if (ch === ']' && !escaped.has(i)) {
       const opener = openers.pop();
       const label = opener === true || (opener === undefined && firstLine);
       const dest = label && text[i + 1] === '(' ? linkDestination(text, i + 2) : null;

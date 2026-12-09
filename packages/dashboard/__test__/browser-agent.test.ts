@@ -3483,7 +3483,85 @@ describe('read links in the address ledger', () => {
       await fake.close();
     }
   });
+
+  it('R19 A-1: a link whose label holds ] authorizes exactly its destination, live and on reload', async () => {
+    const DEST = 'https://docs.example/release!';
+    const { text, live, replayed } = await readLiveAndReloaded(
+      { steps: [...para('Docs for the next release. '.repeat(10)), ...para(link(DEST, 'Release ]'))], cut: false },
+      'reloaded-label-bracket',
+    );
+    for (const ledger of [live, replayed]) {
+      expect(ledger.members().sort()).toEqual([DEST, READ_PAGE.url].sort());
+      expect(ledger.allowsBrowserOpen(DEST)).toBe(true);
+    }
+    expect(text).toContain(`[Release \\]](${DEST})`);
+  });
 });
+
+const READ_PAGE = {
+  url: 'https://docs.example/start',
+  title: 'Start',
+  loading: false,
+  newDocument: true,
+  urlChanged: true,
+  titleChanged: true,
+  target: null,
+  picked: null,
+  pressed: null,
+  stayed: false,
+  events: [],
+};
+
+/** A read of `read` on {@link READ_PAGE}: its result text, the live ledger, and the ledger a reload of it builds. */
+async function readLiveAndReloaded(
+  read: AgentTabRead,
+  reloaded: string,
+): Promise<{ text: string; live: AddressLedger; replayed: AddressLedger }> {
+  const main: BrowserControl = {
+    call: () => answered({ ok: true, page: READ_PAGE, walk: null, read, image: null }),
+    abort: () => {},
+    onEvent: () => () => {},
+  };
+  const { source, log } = fakeBrowser();
+  const fake = await browserFake({ browser: source, scenario: () => chatScenario([{ match: '', steps: END }]) });
+  const service = new BrowserService({ dir: '/nowhere', control: main });
+  service.attach({
+    session: () => null,
+    allowsOpen: () => true,
+    ledgerAdd: (key, add) => fake.host.browserLedgerAdd(key, add),
+    holdCap: () => {},
+  });
+  try {
+    const { sessionId } = await fake.host.createSession({ modelId: MODEL });
+    const result = await service.run(
+      {
+        key: log.issued[0]!,
+        mode: 'chat',
+        conv: sessionId,
+        owner: 't1',
+        origin: null,
+        tab: null,
+        gen: 0,
+        call: { tool: 'browser_read', offset: 0, find: null },
+      },
+      new AbortController().signal,
+    );
+    const tool: TranscriptEntry = {
+      kind: 'tool',
+      ts: 2,
+      id: 'c1',
+      name: 'mlx_browser__browser_read',
+      title: 'browser_read',
+      status: 'completed',
+      output: result.text,
+    };
+    await fake.host.startTurn(reloaded, 'go on', { modelId: MODEL, entries: [tool] }).done;
+    return { text: result.text, live: fake.host.ledger(sessionId)!, replayed: fake.host.ledger(reloaded)! };
+  } finally {
+    await service.close();
+    await fake.close();
+  }
+}
 
 describe('a read result as the agent keeps it', () => {
   it('R10 sweep H2: a read whose text holds data URIs, kept by use_tool with its stand-ins, parses and reloads its links as live', async () => {

@@ -768,6 +768,13 @@ describe('browser format: read steps', () => {
     ).toBe('Card title\n\nAfter');
   });
 
+  it('R19 A-1: escapes \\ [ ] in a label and a \\ before them or at a text end, so the ledger reads each destination back exactly', () => {
+    const href = 'https://a.example/[x]';
+    const written = stepsText(para({ t: 'text', s: 'C:\\dir\\' }, ...link(href, 'a [b] c \\ d]')));
+    expect(written).toBe('C:\\dir\\\\[a \\[b\\] c \\ d\\]](https://a.example/[x])');
+    expect(scanLinkedAddresses(written)).toEqual([href]);
+  });
+
   it('takes text as the page holds it: no entity is decoded; white space runs are one space but in pre', () => {
     expect(stepsText(para({ t: 'text', s: 'a &amp; b &lt;c&gt;' }))).toBe('a &amp; b &lt;c&gt;');
     expect(stepsText(para({ t: 'text', s: '  many\n\n  spaces\t' }))).toBe('many spaces');

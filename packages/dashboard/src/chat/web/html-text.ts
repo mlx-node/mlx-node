@@ -303,6 +303,32 @@ function linkAddress(href: string, base?: string): string | null {
 }
 
 /**
+ * The characters a `\` before them turns into plain text in a browser read, as the address ledger reads it
+ * (`scanLinkedAddresses`): a bracket that pairs with none.
+ */
+const READ_ESCAPED = '\\[]';
+
+/** Whether a `\` before `next` would escape it, so a `\` of the page there is written `\\`. */
+function escapes(next: string | undefined): boolean {
+  return next !== undefined && READ_ESCAPED.includes(next);
+}
+
+/**
+ * A text of a browser read as written: each `\` before a {@link READ_ESCAPED} character, or at the end where the next
+ * one is not known yet, doubled; in a link label each `[` and `]` escaped too, so the label pairs only with its own
+ * brackets.
+ */
+function escapeReadText(text: string, label: boolean): string {
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (c === '\\' ? i + 1 === text.length || escapes(text[i + 1]) : label && READ_ESCAPED.includes(c)) out += '\\';
+    out += c;
+  }
+  return out;
+}
+
+/**
  * A browser read's link destination: plain, or in angle brackets (`<address>`) when it holds a parenthesis; null
  * when it holds white space, a control, `<`, `>`, `"` or a back-tick (no link, the text only). A word of the read
  * ends only at those: a read cut inside a destination then cuts away the whole of what is left of it.
@@ -407,6 +433,11 @@ class Blocks {
   addText(text: string): void {
     if (this.pre) this.preText += text;
     else this.block += text.replace(/\s+/gu, ' ');
+  }
+
+  /** A text of a browser read ({@link escapeReadText}). */
+  addReadText(text: string): void {
+    this.addText(escapeReadText(text, !this.pre && this.currentLink !== null));
   }
 
   end(): void {
@@ -625,7 +656,7 @@ export function stepsText(steps: readonly ReadStep[]): string {
   for (const step of steps) {
     switch (step.t) {
       case 'text':
-        blocks.addText(step.s);
+        blocks.addReadText(step.s);
         break;
       case 'open':
         blocks.begin(step.tag);
