@@ -302,6 +302,22 @@ describe('browser format: the list', () => {
     ]);
     expect(text).not.toContain('hunter2');
   });
+
+  it('R24 H-4: a field whose name is the first 40 characters of its value and … writes a page the reader takes, and the ledger learns its address', () => {
+    const value = 'best noise cancelling headphones for travel in 2026';
+    const placeholder = `${value.slice(0, 40).trimEnd()}…`;
+    const now = walk([c(1, placeholder, { role: 'searchbox', value }), c(2, 'Search')]);
+    const text = list(now);
+    const parsed = parseBrowserResultText(text);
+    expect(parsed).toMatchObject({ kind: 'page', url: 'https://example.com/' });
+    expect(linesOf(text)).toEqual(['-- visible --', `[e1] searchbox "${placeholder}"`, '[e2] button "Search"']);
+    expect(ledgerAdds(text)).toEqual([{ url: 'https://example.com/' }]);
+    const other = walk([c(1, placeholder, { role: 'searchbox', value: `${value.slice(0, 39)}Z` })]);
+    expect(linesOf(list(other))).toEqual([
+      '-- visible --',
+      `[e1] searchbox "${placeholder}" value="${value.slice(0, 39)}Z"`,
+    ]);
+  });
 });
 
 describe('browser format: changed', () => {

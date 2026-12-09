@@ -415,9 +415,11 @@ export function controlLine(c: ControlLineInput): string {
     if (hint !== '') line += ` hint=${quote(hint)}`;
   }
   if (c.value !== null && cleanLine(c.value, Infinity) !== '') {
+    const value = cleanLine(c.value, VALUE_MAX_CHARS);
     if (role === 'password') line += ' value=(hidden)';
-    else if (cleanLine(c.value, Infinity) !== cleanLine(c.name, Infinity)) {
-      line += ` value=${quote(cleanLine(c.value, VALUE_MAX_CHARS))}`;
+    // The reader has only the cut strings: a cut value equal to the cut name is left out, as the reader leaves it out.
+    else if (cleanLine(c.value, Infinity) !== cleanLine(c.name, Infinity) && value !== name) {
+      line += ` value=${quote(value)}`;
     }
   }
   if (c.options !== null) {

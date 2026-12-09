@@ -559,6 +559,50 @@ describe('browser result text: refusals', () => {
     for (const line of LINES) expect(isListLine(line), line).toBe(true);
   });
 
+  it('R24 H-4 sweep: the reader takes every list line the writer writes, each field cut or not, equal to another or not', () => {
+    const value = 'best noise cancelling headphones for travel in 2026';
+    const cut40 = cleanLine(value, 40);
+    const texts = ['', ' ', '\u200b', 'Search', cut40, value, `${cut40.slice(0, -1)}`, 'n'.repeat(80), 'n'.repeat(81)];
+    const more = [
+      '(no name)',
+      '(hidden)',
+      '"q" [e5] new',
+      '😀'.repeat(45),
+      `${'w '.repeat(39)}x`,
+      `${'w '.repeat(45)}`,
+    ];
+    const names = [...texts, ...more, cleanLine('n'.repeat(81), 80)];
+    const values = [null, ...texts, ...more, cleanLine('😀'.repeat(45), 40)];
+    const optionSets = [null, [], [''], [value, cut40, ''], ['1', '2', '3', '4', '5', '6', '7', '8', '9']];
+    let lines = 0;
+    for (const role of ['textbox', 'password', 'combobox', 'made-up']) {
+      for (const name of names) {
+        for (const v of values) {
+          for (const hint of [null, '', value, 'h'.repeat(48), 'h'.repeat(49)]) {
+            for (const options of optionSets) {
+              const c = control({ role, name, value: v, hint, options, more: options === null ? 0 : 2 });
+              for (const states of [[], ['focused', 'checked', 'bogus', 'checked']]) {
+                for (const fresh of [false, true]) {
+                  const line = controlLine({ ...c, states, fresh });
+                  lines += 1;
+                  if (!isListLine(line)) expect.fail(`${line}: ${JSON.stringify({ role, name, v, hint })}`);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    expect(lines).toBeGreaterThan(50_000);
+    for (const text of [...names, ...values.filter((v) => v !== null)]) {
+      for (const level of [0, 1, 6, 9]) expect(isListLine(headingLine(level, text)), text).toBe(true);
+      expect(isListLine(sectionLine('frame', text)), text).toBe(true);
+      expect(isListLine(sectionLine('made-up', text)), text).toBe(true);
+      expect(isListLine(frameLine(text)), text).toBe(true);
+      expect(isListLine(messageLine('status', text)), text).toBe(true);
+    }
+  });
+
   it('refuses did text the writer would not write', () => {
     for (const did of [
       'opened ftp://example.com/',
