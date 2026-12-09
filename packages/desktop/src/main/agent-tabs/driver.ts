@@ -377,10 +377,11 @@ const LINE_ROLES = new Set([
 export const KEY_ELSEWHERE_REASON = "the focus may be in another site's frame";
 
 /**
- * The `reason:` of a Tab with the app's focus elsewhere, which goes only as a real key; the host's
- * `BROWSER_ERROR_REASONS['not-clickable']` holds the same words.
+ * The `reason:` of a Tab the app declined the keyboard for (the user types in an app field, the tab is not in front,
+ * Peek is hidden), which goes only as a real key; the host's `BROWSER_ERROR_REASONS['not-clickable']` holds the same
+ * words.
  */
-export const TAB_IN_APP_REASON = 'the user is typing in the app; click the next item instead';
+export const TAB_IN_APP_REASON = 'the app cannot give this tab the keyboard now; click the next item instead';
 /** A Tab held back as the app keeps its focus; never a reply's reason. */
 const IN_APP = 'in-app';
 

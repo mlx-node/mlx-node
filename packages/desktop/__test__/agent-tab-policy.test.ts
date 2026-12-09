@@ -6902,8 +6902,8 @@ describe('R17 P-3: a key as page events goes only where MAIN sees the focus; a T
   const BETWEEN =
     '<form id="f"><input id="email" aria-label="Email"><x-card id="card"></x-card><button id="pay">Pay</button></form>';
 
-  it('R19 B-3: a Tab or Shift+Tab the app declined the focus for sends no key event, keeps the focus, and says the user is typing in the app', async () => {
-    expect(TAB_IN_APP_REASON).toBe('the user is typing in the app; click the next item instead');
+  it('R19 B-3, T-1: a Tab or Shift+Tab the app declined the focus for sends no key event, keeps the focus, and says the app cannot give the tab the keyboard now', async () => {
+    expect(TAB_IN_APP_REASON).toBe('the app cannot give this tab the keyboard now; click the next item instead');
     for (const key of ['Tab', 'Shift+Tab'] as const) {
       const page = shadowForm(BETWEEN, {});
       page.q('#email').focus();
