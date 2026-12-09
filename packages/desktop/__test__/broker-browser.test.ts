@@ -18,11 +18,12 @@ import type { LedgerAdd } from '../../dashboard/src/chat/browser-host/format.js'
 import { BrowserService } from '../../dashboard/src/chat/browser-host/service.js';
 import type { BrowserCall } from '../../dashboard/src/chat/browser/args.js';
 import { askBroker } from '../../dashboard/src/chat/browser/broker-client.js';
-import type {
-  AgentTabEvent,
-  AgentTabOp,
-  AgentTabReply,
-  AgentTabRequest,
+import {
+  OP_BUDGET_MS,
+  type AgentTabEvent,
+  type AgentTabOp,
+  type AgentTabReply,
+  type AgentTabRequest,
 } from '../../dashboard/src/chat/browser/main-wire.js';
 import {
   BROWSER_ERROR_SENTENCES,
@@ -33,6 +34,7 @@ import {
   BROWSER_ABORT_MESSAGE,
   BROWSER_CALL_MESSAGE,
   createPanelBrowser,
+  PANEL_WAIT_EXTRA_MS,
   type PanelBrowser,
 } from '../src/control-panel/browser-messages.js';
 import { type Cdp, createDriver, type Driver, type GuestPage, type OpControl } from '../src/main/agent-tabs/driver.js';
@@ -175,7 +177,7 @@ describe('agent tab calls through the broker', () => {
     expect(h.spawns[0]!.replies).toEqual([{ id: 'b-1', reply: fail('stopped'), admitted: false, tab: null }]);
   });
 
-  it('answers no-window with no agent tabs, and failed when the tabs throw', async () => {
+  it('answers no-window with no agent tabs, and nothing when the tabs throw', async () => {
     const h = harness();
     createControlPanelBroker(h.deps).attach('win');
     h.spawns[0]!.say(callOf('b-1', snapshot()));
@@ -191,7 +193,7 @@ describe('agent tab calls through the broker', () => {
     createControlPanelBroker(throwing.deps).attach('win');
     throwing.spawns[0]!.say(callOf('b-2', snapshot()));
     await flush();
-    expect(throwing.spawns[0]!.replies).toEqual([{ id: 'b-2', reply: fail('failed'), admitted: true, tab: null }]);
+    expect(throwing.spawns[0]!.replies).toEqual([]);
   });
 
   it('refuses a call or abort of another shape, and reports it', async () => {
@@ -334,8 +336,14 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
     };
   }
 
-  /** MAIN's tab manager with a window that plays the SPA, a broker over it, and a Control Panel per child. */
-  function world(run: (op: AgentTabOp, control: OpControl) => Promise<AgentTabReply>) {
+  /**
+   * MAIN's tab manager with a window that plays the SPA, a broker over it, and a Control Panel per child. A request
+   * `throwsOn` takes makes the tabs throw in place of answering.
+   */
+  function world(
+    run: (op: AgentTabOp, control: OpControl) => Promise<AgentTabReply>,
+    throwsOn: (request: AgentTabRequest) => boolean = () => false,
+  ) {
     const sent: AgentTabMessage[] = [];
     /** The guests the window bound, newest last. */
     const bound: BoundTab[] = [];
@@ -366,6 +374,7 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
     const h = harness({
       call: (id, request) => {
         reached.push(request);
+        if (throwsOn(request)) throw new Error('boom');
         return tabs.call(id, request);
       },
       abort: (id) => tabs.abort(id),
@@ -563,6 +572,56 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
       expect(await ask('t1', { tool: 'browser_snapshot', offset: 0, find: null })).toBe('stopped');
       expect(await ask('run:h1', { tool: 'browser_snapshot', offset: 0, find: null })).toBe('page');
     } finally {
+      p.stop();
+      await service.close();
+    }
+  });
+
+  it("R16 M-2: a call MAIN's tabs threw on is no admission: MAIN sends no reply, and a Stop after it leaves the run browsing", async () => {
+    const w = world(
+      async (_op, control) => (control.gate() === null ? ok() : fail('stopped')),
+      (request) => request.owner === 'run:r1' && request.gen === 0,
+    );
+    const p = w.panel();
+    const { service, key, ask, told } = await hostOver(p.browser.control);
+    try {
+      const snap: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
+      expect(await ask('t1', { tool: 'browser_open', url: 'https://example.com/' })).toBe('page');
+      service.grant(key, {
+        toolCallId: 'toolu_early',
+        tool: snap.tool,
+        sig: callSignature(snap),
+        origin: 'https://example.com',
+        tab: service.refTab('c1'),
+        owner: 'run:r1',
+      });
+      const ticket = w.sent.find((m) => m.type === 'open')!.ticket;
+      w.tabs.userAction(ticket, 'stop');
+      await vi.waitFor(() => expect(p.heard).toContainEqual({ conv: 'c1', kind: 'stop', gen: 1, owners: ['t1'] }));
+      expect(told).toEqual(['t1']);
+
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      // The run's call allowed before that Stop reaches MAIN, whose tabs throw on it; only the panel's timer ends it.
+      const replies = w.h.spawns[0]!.replies.length;
+      const late = askBroker({ endpoint: service.endpoint, key }, snap, 'toolu_early');
+      await vi.waitFor(() => expect(w.reached.filter((r) => r.owner === 'run:r1')).toHaveLength(1));
+      await vi.advanceTimersByTimeAsync(OP_BUDGET_MS.look + PANEL_WAIT_EXTRA_MS);
+      const lateText = (await late).text;
+      const mainSent = w.h.spawns[0]!.replies.slice(replies);
+
+      expect(await ask('t2', snap)).toBe('page');
+      w.tabs.userAction(ticket, 'stop');
+      await vi.waitFor(() =>
+        expect(p.heard).toContainEqual({ conv: 'c1', kind: 'stop', gen: 2, owners: ['t1', 't2'] }),
+      );
+      // MAIN never admitted the run, so the second Stop does not stop it.
+      expect(told).toEqual(['t1', 't1', 't2']);
+      expect(mainSent).toEqual([]);
+      expect(parseBrowserResultText(lateText)).toMatchObject({ kind: 'error', code: 'browser-error' });
+      expect(await ask('run:r1', snap)).toBe('page');
+      expect(w.reached.filter((r) => r.owner === 'run:r1').map((r) => r.gen)).toEqual([0, 2]);
+    } finally {
+      vi.useRealTimers();
       p.stop();
       await service.close();
     }

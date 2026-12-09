@@ -566,16 +566,11 @@ export function createControlPanelBroker<Target>(
         });
         return;
       }
-      // Tabs that threw may have taken the owner first.
+      // Tabs that threw leave MAIN no answer: it does not know if they took the owner, so it sends none, and the panel's
+      // timer ends the call with the send's generation kept.
       void Promise.resolve()
         .then(() => tabs.call(browserOpId(w, browserCall.id), browserCall.request))
-        .then(replyIfLive, () =>
-          replyIfLive({
-            reply: { ok: false, code: 'failed', reason: null, page: null, walk: null },
-            admitted: true,
-            tab: null,
-          }),
-        );
+        .then(replyIfLive, () => undefined);
       return;
     }
     const browserAbort = readBrowserAbortMessage(value);
