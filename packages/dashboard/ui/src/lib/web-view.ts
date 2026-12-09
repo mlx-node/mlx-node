@@ -63,12 +63,30 @@ export interface AgentAction {
   target: string | null;
 }
 
+/**
+ * How MAIN says the step ended: `done` only for a step the page took; `unconfirmed` once its input went with no answer
+ * that it took; `refused` and `failed` for one that did not go through.
+ */
+export type AgentOutcome = 'done' | 'refused' | 'unconfirmed' | 'failed';
+
+/**
+ * The agent bar's caption form of a step: present tense while it runs; past tense only once MAIN says the page took
+ * it; a may-have once its input went with no answer; a did-not once it did not go through, or with no outcome.
+ */
+export function captionForm(busy: boolean, outcome: AgentOutcome | null): 'busy' | 'done' | 'maybe' | 'not' {
+  if (busy) return 'busy';
+  if (outcome === 'done') return 'done';
+  return outcome === 'unconfirmed' ? 'maybe' : 'not';
+}
+
 export interface AgentLive {
   state: AgentTabState;
   /** The last step; null before the first. */
   action: AgentAction | null;
   /** The step runs now. */
   busy: boolean;
+  /** How the last step ended; null while it runs. */
+  outcome: AgentOutcome | null;
   /** An address MAIN did not open, until the user dismisses it. */
   blocked: { url: string | null; serial: number } | null;
   /** Changes on each key the page did not take because the agent drives. */
@@ -413,7 +431,14 @@ export function agentTabAction(id: number, action: Exclude<AgentTabAction, 'clos
 export type AgentTabMessage =
   | { type: 'open'; ticket: string; conv: string; mode: 'chat' | 'work' }
   | { type: 'front'; ticket: string; conv: string }
-  | { type: 'state'; ticket: string; state: AgentTabState; action: AgentAction | null; busy: boolean }
+  | {
+      type: 'state';
+      ticket: string;
+      state: AgentTabState;
+      action: AgentAction | null;
+      busy: boolean;
+      outcome: AgentOutcome | null;
+    }
   | { type: 'close'; ticket: string }
   | { type: 'notice'; ticket: string; notice: 'blocked' | 'key-blocked' | 'crashed'; url: string | null }
   | { type: 'focus'; ticket: string; id: string }
@@ -451,6 +476,13 @@ function readAction(value: unknown): AgentAction | null | undefined {
   return { verb: record.verb as AgentVerb, target: record.target as string | null };
 }
 
+function readOutcome(value: unknown): AgentOutcome | null | undefined {
+  if (value === null || value === 'done' || value === 'refused' || value === 'unconfirmed' || value === 'failed') {
+    return value;
+  }
+  return undefined;
+}
+
 function readNoticeUrl(value: unknown): string | null | undefined {
   if (value === null) return null;
   if (!isText(value, NOTICE_URL_MAX_CHARS)) return undefined;
@@ -471,11 +503,15 @@ export function readAgentTabMessage(value: unknown): AgentTabMessage | null {
       if (!hasOnly(r, ['type', 'ticket', 'conv']) || !isText(r.conv, CONV_MAX_CHARS)) return null;
       return { type: 'front', ticket, conv: r.conv };
     case 'state': {
-      if (!hasOnly(r, ['type', 'ticket', 'state', 'action', 'busy']) || typeof r.busy !== 'boolean') return null;
+      if (!hasOnly(r, ['type', 'ticket', 'state', 'action', 'busy', 'outcome']) || typeof r.busy !== 'boolean') {
+        return null;
+      }
       const tabState = r.state;
       if (tabState !== 'driving' && tabState !== 'user' && tabState !== 'stopped' && tabState !== 'idle') return null;
       const action = readAction(r.action);
-      return action === undefined ? null : { type: 'state', ticket, state: tabState, action, busy: r.busy };
+      const outcome = readOutcome(r.outcome);
+      if (action === undefined || outcome === undefined) return null;
+      return { type: 'state', ticket, state: tabState, action, busy: r.busy, outcome };
     }
     case 'close':
       return hasOnly(r, ['type', 'ticket']) ? { type: 'close', ticket } : null;
@@ -551,7 +587,7 @@ const early = new Map<string, { live: AgentLive | null; front: boolean }>();
 const EARLY_MAX = 8;
 
 function freshLive(): AgentLive {
-  return { state: 'driving', action: null, busy: true, blocked: null, nudge: 0, crash: 0 };
+  return { state: 'driving', action: null, busy: true, outcome: null, blocked: null, nudge: 0, crash: 0 };
 }
 
 function keepEarly(ticket: string, change: { live?: AgentLive; front?: boolean }): void {
@@ -607,7 +643,13 @@ export function applyAgentTabMessage(message: AgentTabMessage): void {
     case 'state': {
       const was =
         tab === null ? (early.get(message.ticket)?.live ?? freshLive()) : (state.agents[tab.id] ?? freshLive());
-      const live = { ...was, state: message.state, action: message.action, busy: message.busy };
+      const live = {
+        ...was,
+        state: message.state,
+        action: message.action,
+        busy: message.busy,
+        outcome: message.outcome,
+      };
       if (tab === null) keepEarly(message.ticket, { live });
       else setLive(tab.id, live);
       return;

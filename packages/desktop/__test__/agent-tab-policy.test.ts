@@ -4950,3 +4950,71 @@ describe('R12 P-3: every reply says the page crashed before the input, also one 
     });
   });
 });
+
+describe("R12 P-4: MAIN's state message says how a step ended, never done for one it refused or could not confirm", () => {
+  type Step = { acted: boolean; reply: AgentTabReply };
+  const notClickable: AgentTabReply = {
+    ok: false,
+    code: 'not-clickable',
+    reason: 'covered by [e9] dialog "Sale"',
+    page: null,
+    walk: null,
+  };
+  const timeout: AgentTabReply = { ok: false, code: 'timeout', reason: null, page: null, walk: null };
+
+  /** The final state message of one click on "Pay" whose driver answers `step`, after the tab opened. */
+  async function lastState(step: Step) {
+    const h = harness(async (op, control) => {
+      if (op.kind !== 'click') return okReply();
+      control.action('click', 'Pay');
+      if (step.acted) control.acted();
+      return step.reply;
+    });
+    await h.call('t1', open);
+    const mark = h.sent.length;
+    await h.call('t1', { kind: 'click', ref: 3, origin: 'https://example.com', tab: h.bound.at(-1)!.tab });
+    await vi.waitFor(() => expect(h.sent.at(-1)).toMatchObject({ type: 'state', busy: false }));
+    const states = h.sent.slice(mark).filter((m) => m.type === 'state');
+    return { states, last: states.at(-1)! };
+  }
+
+  it('R12 P-4: a click MAIN refused ends with outcome refused, and the running step said none', async () => {
+    const { states, last } = await lastState({ acted: false, reply: notClickable });
+    expect(last).toMatchObject({ busy: false, action: { verb: 'click', target: 'Pay' }, outcome: 'refused' });
+    for (const state of states) if (state.type === 'state' && state.busy) expect(state.outcome).toBeNull();
+  });
+
+  it('R12 P-4: a click whose input went and was not acknowledged ends with outcome unconfirmed', async () => {
+    expect((await lastState({ acted: true, reply: timeout })).last).toMatchObject({
+      busy: false,
+      outcome: 'unconfirmed',
+    });
+    const sentStopped: AgentTabReply = { ok: false, code: 'sent-taken-over', reason: null, page: null, walk: null };
+    expect((await lastState({ acted: true, reply: sentStopped })).last).toMatchObject({ outcome: 'unconfirmed' });
+  });
+
+  it('R12 P-4: a click the Control Panel aborted after its input went ends with outcome unconfirmed, not refused', async () => {
+    let finish!: () => void;
+    const h = harness(async (op, control) => {
+      if (op.kind !== 'click') return okReply();
+      control.action('click', 'Pay');
+      control.acted();
+      await new Promise<void>((resolve) => (finish = resolve));
+      return okReply();
+    });
+    await h.call('t1', open);
+    const clicking = h.call('t1', { kind: 'click', ref: 3, origin: 'https://example.com', tab: h.bound.at(-1)!.tab });
+    await vi.waitFor(() =>
+      expect(h.sent.at(-1)).toMatchObject({ type: 'state', busy: true, action: { verb: 'click' } }),
+    );
+    h.tabs.abort('call-2');
+    finish();
+    expect(await clicking).toMatchObject({ ok: false, code: 'stopped' });
+    await vi.waitFor(() => expect(h.sent.at(-1)).toMatchObject({ type: 'state', busy: false, outcome: 'unconfirmed' }));
+  });
+
+  it('R12 P-4: only a confirmed click ends with outcome done; a timeout before any input is failed', async () => {
+    expect((await lastState({ acted: true, reply: okReply() })).last).toMatchObject({ outcome: 'done' });
+    expect((await lastState({ acted: false, reply: timeout })).last).toMatchObject({ outcome: 'failed' });
+  });
+});

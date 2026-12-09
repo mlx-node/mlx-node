@@ -35,11 +35,50 @@ export interface AgentAction {
   target: string | null;
 }
 
+/**
+ * How the last step ended, as its reply to the agent says: `done` only for a step the page took; `unconfirmed` for one
+ * whose input went with no answer that it took; `refused` for one MAIN or the page did not let go, or with nothing to
+ * do; `failed` for one that broke.
+ */
+export type AgentOutcome = 'done' | 'refused' | 'unconfirmed' | 'failed';
+
+/** The outcome of a step's reply; `acted`: its input went out. */
+export function outcomeOf(reply: AgentTabReply, acted: boolean): AgentOutcome {
+  if (reply.ok) return reply.page.stayed ? 'refused' : 'done';
+  switch (reply.code) {
+    case 'sent-stopped':
+    case 'sent-taken-over':
+      return 'unconfirmed';
+    // Also the answer of a call aborted, or whose tab closed, after its input went.
+    case 'timeout':
+      return acted ? 'unconfirmed' : 'failed';
+    case 'stopped':
+      return acted ? 'unconfirmed' : 'refused';
+    case 'no-tab':
+      return acted ? 'unconfirmed' : 'failed';
+    case 'failed':
+    case 'load-failed':
+    case 'hidden':
+    case 'no-window':
+      return 'failed';
+    default:
+      return 'refused';
+  }
+}
+
 /** MAIN → SPA, on the `mlx:agent-tab` channel. */
 export type AgentTabMessage =
   | { type: 'open'; ticket: string; conv: string; mode: 'chat' | 'work' }
   | { type: 'front'; ticket: string; conv: string }
-  | { type: 'state'; ticket: string; state: AgentTabState; action: AgentAction | null; busy: boolean }
+  | {
+      type: 'state';
+      ticket: string;
+      state: AgentTabState;
+      action: AgentAction | null;
+      busy: boolean;
+      /** How `action` ended; null while it runs. */
+      outcome: AgentOutcome | null;
+    }
   | { type: 'close'; ticket: string }
   | { type: 'notice'; ticket: string; notice: 'blocked' | 'key-blocked' | 'crashed'; url: string | null }
   | { type: 'focus'; ticket: string; id: string }
@@ -265,6 +304,7 @@ interface Tab {
   turn: Turn | null;
   waiting: Waiting[];
   action: AgentAction | null;
+  outcome: AgentOutcome | null;
   focusWaits: Map<string, (ok: boolean) => void>;
   keyNoticeAt: number;
   attached: ((bound: boolean) => void) | null;
@@ -368,6 +408,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
         turn: null,
         waiting: [],
         action: null,
+        outcome: null,
         focusWaits: new Map(),
         keyNoticeAt: 0,
         attached: null,
@@ -386,12 +427,14 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
 
   function sendState(tab: Tab): void {
     if (tab.ticket === null) return;
+    const busy = tab.turn !== null;
     host.send({
       type: 'state',
       ticket: tab.ticket,
       state: tab.owners.state,
       action: tab.action,
-      busy: tab.turn !== null,
+      busy,
+      outcome: busy ? null : tab.outcome,
     });
   }
 
@@ -459,6 +502,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     tab.ticket = null;
     tab.bound = null;
     tab.action = null;
+    tab.outcome = null;
     for (const resolve of tab.focusWaits.values()) resolve(false);
     tab.focusWaits.clear();
     clearAfter(tab.partition, tab.guestGone);
@@ -636,6 +680,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       },
       action(verb, target) {
         tab.action = { verb, target: target === null || target === '' ? null : cut(target, ACTION_TARGET_MAX_CHARS) };
+        tab.outcome = null;
         sendState(tab);
       },
       async focus() {
@@ -807,10 +852,13 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       const started = runOp(tab, turn, op, deadline);
       done = started.done;
       const reply = await started.reply;
+      let answer = turn.aborted ? fail('stopped') : reply;
       if (!reply.ok && (reply.code === 'failed' || reply.code === 'timeout') && tab.bound === null) {
-        return fail(tab.owners.stopped.has(owner) ? 'stopped' : 'no-tab');
+        answer = fail(tab.owners.stopped.has(owner) ? 'stopped' : 'no-tab');
       }
-      return turn.aborted ? fail('stopped') : reply;
+      // Told to the agent bar once the op has wound down, beside the step it ran.
+      tab.outcome = outcomeOf(answer, turn.acted);
+      return answer;
     } finally {
       calls.delete(id);
       void done.then(() => {

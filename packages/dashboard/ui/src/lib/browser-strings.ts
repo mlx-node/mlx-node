@@ -41,22 +41,85 @@ export const BROWSER = {
     stopped: 'The agent stopped browsing.',
   },
 
-  /** The bar's caption: while the step runs, then once it returned. A null target reads as the `…On` form. */
+  /**
+   * The bar's caption: while the step runs; once the page took it (`done`); once it went with no answer that it took
+   * (`maybe`); once it did not go through (`not`). A null target reads as the `…On` form.
+   */
   caption: {
-    open: { busy: 'Opening {host}', done: 'Opened {host}' },
-    openOn: { busy: 'Opening a page', done: 'Opened a page' },
-    read: { busy: 'Reading the page', done: 'Read the page' },
-    click: { busy: 'Clicking "{name}"', done: 'Clicked "{name}"' },
-    clickOn: { busy: 'Clicking on the page', done: 'Clicked on the page' },
-    type: { busy: 'Typing in "{name}"', done: 'Typed in "{name}"' },
-    typeOn: { busy: 'Typing on the page', done: 'Typed on the page' },
-    pick: { busy: 'Choosing "{option}"', done: 'Chose "{option}"' },
-    pickOn: { busy: 'Choosing an option', done: 'Chose an option' },
-    press: { busy: 'Pressing {key}', done: 'Pressed {key}' },
-    pressOn: { busy: 'Pressing a key', done: 'Pressed a key' },
-    scroll: { busy: 'Scrolling', done: 'Scrolled' },
-    screenshot: { busy: 'Taking a screenshot', done: 'Took a screenshot' },
-    back: { busy: 'Going back', done: 'Went back' },
+    open: {
+      busy: 'Opening {host}',
+      done: 'Opened {host}',
+      maybe: 'May have opened {host}',
+      not: 'Did not open {host}',
+    },
+    openOn: {
+      busy: 'Opening a page',
+      done: 'Opened a page',
+      maybe: 'May have opened a page',
+      not: 'Did not open the page',
+    },
+    read: {
+      busy: 'Reading the page',
+      done: 'Read the page',
+      maybe: 'May have read the page',
+      not: 'Did not read the page',
+    },
+    click: {
+      busy: 'Clicking "{name}"',
+      done: 'Clicked "{name}"',
+      maybe: 'May have clicked "{name}"',
+      not: 'Did not click "{name}"',
+    },
+    clickOn: {
+      busy: 'Clicking on the page',
+      done: 'Clicked on the page',
+      maybe: 'May have clicked on the page',
+      not: 'Did not click on the page',
+    },
+    type: {
+      busy: 'Typing in "{name}"',
+      done: 'Typed in "{name}"',
+      maybe: 'May have typed in "{name}"',
+      not: 'Did not type in "{name}"',
+    },
+    typeOn: {
+      busy: 'Typing on the page',
+      done: 'Typed on the page',
+      maybe: 'May have typed on the page',
+      not: 'Did not type on the page',
+    },
+    pick: {
+      busy: 'Choosing "{option}"',
+      done: 'Chose "{option}"',
+      maybe: 'May have chosen "{option}"',
+      not: 'Did not choose "{option}"',
+    },
+    pickOn: {
+      busy: 'Choosing an option',
+      done: 'Chose an option',
+      maybe: 'May have chosen an option',
+      not: 'Did not choose an option',
+    },
+    press: {
+      busy: 'Pressing {key}',
+      done: 'Pressed {key}',
+      maybe: 'May have pressed {key}',
+      not: 'Did not press {key}',
+    },
+    pressOn: {
+      busy: 'Pressing a key',
+      done: 'Pressed a key',
+      maybe: 'May have pressed a key',
+      not: 'Did not press a key',
+    },
+    scroll: { busy: 'Scrolling', done: 'Scrolled', maybe: 'May have scrolled', not: 'Did not scroll' },
+    screenshot: {
+      busy: 'Taking a screenshot',
+      done: 'Took a screenshot',
+      maybe: 'May have taken a screenshot',
+      not: 'Did not take a screenshot',
+    },
+    back: { busy: 'Going back', done: 'Went back', maybe: 'May have gone back', not: 'Did not go back' },
   },
 
   /** The line under the agent bar when the agent tried an address its tab does not open. */

@@ -12,6 +12,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 import { readRef, readText, TEXT_MAX_CHARS } from '../../dashboard/src/chat/browser/args.js';
 import * as wire from '../../dashboard/src/chat/browser/main-wire.js';
 import type { AgentTabEvent, AgentTabOp, AgentTabRequest } from '../../dashboard/src/chat/browser/main-wire.js';
+import { BROWSER } from '../../dashboard/ui/src/lib/browser-strings.js';
+import { fill } from '../../dashboard/ui/src/lib/chat-strings.js';
+import { captionForm, readAgentTabMessage as readPeekMessage } from '../../dashboard/ui/src/lib/web-view.js';
 import {
   BROWSER_ABORT_MESSAGE,
   BROWSER_CALL_MESSAGE,
@@ -545,8 +548,23 @@ describe("the preload's agent tab hop", () => {
     const messages = [
       { type: 'open', ticket: TICKET, conv: 'c1', mode: 'work' },
       { type: 'front', ticket: TICKET, conv: 'c1' },
-      { type: 'state', ticket: TICKET, state: 'driving', action: { verb: 'click', target: 'Sign in' }, busy: true },
-      { type: 'state', ticket: TICKET, state: 'idle', action: null, busy: false },
+      {
+        type: 'state',
+        ticket: TICKET,
+        state: 'driving',
+        action: { verb: 'click', target: 'Sign in' },
+        busy: true,
+        outcome: null,
+      },
+      { type: 'state', ticket: TICKET, state: 'idle', action: null, busy: false, outcome: null },
+      ...(['done', 'refused', 'unconfirmed', 'failed'] as const).map((outcome) => ({
+        type: 'state',
+        ticket: TICKET,
+        state: 'driving',
+        action: { verb: 'click', target: 'Pay' },
+        busy: false,
+        outcome,
+      })),
       { type: 'close', ticket: TICKET },
       { type: 'notice', ticket: TICKET, notice: 'blocked', url: `https://a.example/${'x'.repeat(2028)}` },
       { type: 'notice', ticket: TICKET, notice: 'crashed', url: null },
@@ -565,12 +583,35 @@ describe("the preload's agent tab hop", () => {
       { type: 'open', ticket: TICKET, conv: '', mode: 'chat' },
       { type: 'open', ticket: TICKET, conv: 'c1', mode: 'agent' },
       { type: 'front', ticket: TICKET, conv: 'c1', mode: 'chat' },
-      { type: 'state', ticket: TICKET, state: 'asking', action: null, busy: false },
-      { type: 'state', ticket: TICKET, state: 'idle', action: null },
-      { type: 'state', ticket: TICKET, state: 'idle', action: { verb: 'eval', target: null }, busy: false },
-      { type: 'state', ticket: TICKET, state: 'idle', action: { verb: 'click', target: '' }, busy: false },
-      { type: 'state', ticket: TICKET, state: 'idle', action: { verb: 'click', target: 'x'.repeat(201) }, busy: false },
-      { type: 'state', ticket: TICKET, state: 'idle', action: { verb: 'click' }, busy: false },
+      { type: 'state', ticket: TICKET, state: 'asking', action: null, busy: false, outcome: null },
+      { type: 'state', ticket: TICKET, state: 'idle', action: null, outcome: null },
+      { type: 'state', ticket: TICKET, state: 'idle', action: null, busy: false },
+      { type: 'state', ticket: TICKET, state: 'idle', action: null, busy: false, outcome: 'ok' },
+      {
+        type: 'state',
+        ticket: TICKET,
+        state: 'idle',
+        action: { verb: 'eval', target: null },
+        busy: false,
+        outcome: null,
+      },
+      {
+        type: 'state',
+        ticket: TICKET,
+        state: 'idle',
+        action: { verb: 'click', target: '' },
+        busy: false,
+        outcome: null,
+      },
+      {
+        type: 'state',
+        ticket: TICKET,
+        state: 'idle',
+        action: { verb: 'click', target: 'x'.repeat(201) },
+        busy: false,
+        outcome: null,
+      },
+      { type: 'state', ticket: TICKET, state: 'idle', action: { verb: 'click' }, busy: false, outcome: null },
       { type: 'notice', ticket: TICKET, notice: 'blocked', url: 'file:///etc/hosts' },
       { type: 'notice', ticket: TICKET, notice: 'blocked', url: `https://a.example/${'x'.repeat(2031)}` },
       { type: 'notice', ticket: TICKET, notice: 'opened', url: null },
@@ -601,5 +642,37 @@ describe("the preload's agent tab hop", () => {
       ['mlx:agent-tab-focus', TICKET, 'f-3', true],
       ['mlx:agent-tab-focus', TICKET, 'f-4', false],
     ]);
+  });
+});
+
+describe("R12 P-4: the agent bar says a step was done only when MAIN's state message says so", () => {
+  const TICKET = 'a'.repeat(32);
+  const pay = { verb: 'click', target: 'Pay' } as const;
+
+  it("R12 P-4: Peek reads MAIN's outcome, and a refused, failed or unconfirmed click never reads as clicked", () => {
+    const state = (busy: boolean, outcome: unknown) => ({
+      type: 'state',
+      ticket: TICKET,
+      state: 'driving',
+      action: pay,
+      busy,
+      outcome,
+    });
+    for (const outcome of [null, 'done', 'refused', 'unconfirmed', 'failed'])
+      expect(readPeekMessage(state(false, outcome))).toEqual(state(false, outcome));
+    expect(readPeekMessage(state(false, 'ok'))).toBeNull();
+    const { outcome: _, ...old } = state(false, 'done');
+    expect(readPeekMessage(old)).toBeNull();
+    const click = (busy: boolean, outcome: Parameters<typeof captionForm>[1]): string =>
+      fill(BROWSER.caption.click[captionForm(busy, outcome)], { name: 'Pay' });
+    expect(click(true, null)).toBe('Clicking "Pay"');
+    expect(click(false, 'done')).toBe('Clicked "Pay"');
+    expect(click(false, 'refused')).toBe('Did not click "Pay"');
+    expect(click(false, 'failed')).toBe('Did not click "Pay"');
+    expect(click(false, null)).toBe('Did not click "Pay"');
+    expect(click(false, 'unconfirmed')).toBe('May have clicked "Pay"');
+    expect(fill(BROWSER.caption.type[captionForm(false, 'unconfirmed')], { name: 'Email' })).toBe(
+      'May have typed in "Email"',
+    );
   });
 });
