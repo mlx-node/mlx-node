@@ -511,6 +511,9 @@ export function createDriver(deps: DriverDeps): Driver {
   let navigations = 0;
   /** Main-frame commits so far. */
   let commits = 0;
+  /** Same-document navigations of the main frame so far, and that frame's id. */
+  let inPage = 0;
+  let mainFrame: string | null = null;
   let stops = 0;
   let stopsAtNavigation = 0;
   let navigationWaiters: Array<() => void> = [];
@@ -621,6 +624,7 @@ export function createDriver(deps: DriverDeps): Driver {
   async function ensureWorld(): Promise<{ context: number; doc: string }> {
     if (world !== null) return world;
     const tree = await send<{ frameTree: { frame: { id: string } } }>('Page.getFrameTree');
+    mainFrame = tree.frameTree.frame.id;
     const made = await send<{ executionContextId: number }>('Page.createIsolatedWorld', {
       frameId: tree.frameTree.frame.id,
       worldName: AGENT_WORLD,
@@ -1019,8 +1023,10 @@ export function createDriver(deps: DriverDeps): Driver {
     // The page is still the one before: its list is not the address asked for, which may still come.
     if (outcome === 'slow' && commits === at) return fail('timeout', null, from);
     if (outcome !== null && outcome !== 'slow') {
+      // An abort after the commit is the page going on to another address; before it (a download, a 204, another
+      // navigation) the page is still the one before.
       const code = netError(outcome);
-      if (code !== 'ERR_ABORTED') return fail('load-failed', code, from);
+      if (code !== 'ERR_ABORTED' || commits === at) return fail('load-failed', code, from);
     }
     return after(from, control);
   }
@@ -1040,10 +1046,13 @@ export function createDriver(deps: DriverDeps): Driver {
     if (left(control) <= 0) return fail('timeout', null, from);
     acted(control);
     const at = navigations;
+    const moved = commits + inPage;
     blockedWhy = null;
     page.goBack();
     await settle(at, control);
     if (blockedWhy !== null) return fail('blocked', blockReason(blockedWhy), from);
+    // Still on the entry before: its list is not the page gone back to, which may still come.
+    if (commits + inPage === moved) return fail('timeout', null, from);
     return after(from, control);
   }
 
@@ -1460,8 +1469,11 @@ export function createDriver(deps: DriverDeps): Driver {
         if (frame !== undefined && frame.parentId === undefined) {
           world = null;
           commits += 1;
+          if (typeof frame.id === 'string') mainFrame = frame.id;
         }
         for (const watch of watched) if (frame !== undefined && watch.id === frame.id) watch.moved = true;
+      } else if (method === 'Page.navigatedWithinDocument') {
+        if (mainFrame !== null && p.frameId === mainFrame) inPage += 1;
       } else if (method === 'Page.frameDetached') {
         // Also a frame that went to another site: its new document is in another process.
         for (const watch of watched) if (watch.id === p.frameId) watch.moved = true;

@@ -5625,3 +5625,81 @@ describe('R15 P-4: a blocked address goes to Peek for display and, only when who
     expect(h.sent.filter((m) => m.type === 'notice')).toHaveLength(3);
   });
 });
+
+describe('R15 M2: an open or a back is done only on the document it went to', () => {
+  const isWalk = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.walk(');
+  const aborted = (): Error => Object.assign(new Error('ERR_ABORTED (-3)'), { code: 'ERR_ABORTED' });
+
+  /** A real driver on a page whose `load` and `goBack` do what `on` says, with the world made first. */
+  async function drive(on: { load?: (driver: Driver) => Promise<void>; goBack?: (driver: Driver) => void }) {
+    vi.useFakeTimers();
+    const held = heldCdp();
+    let loading = false;
+    const driver: Driver = createDriver({
+      cdp: held.cdp,
+      page: fakePage({
+        loading: () => loading,
+        load: () => on.load!(driver),
+        canGoBack: () => true,
+        backUrl: () => 'https://example.com/a',
+        goBack: () => {
+          loading = true;
+          on.goBack!(driver);
+        },
+      }),
+      mode: () => 'chat',
+      dark: () => false,
+    });
+    const first = driver.run(snapshot, fakeControl({ next: 9 }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await first).toMatchObject({ ok: true });
+    const walks = (): number => held.sent.filter((s) => isWalk(s.method, s.params)).length;
+    const run = async (op: AgentTabOp): Promise<{ reply: AgentTabReply; walked: boolean }> => {
+      const before = walks();
+      const pending = driver.run(op, fakeControl({ next: 9, deadline: Date.now() + limits.OP_BUDGET_MS.act }));
+      await vi.advanceTimersByTimeAsync(limits.OP_BUDGET_MS.act);
+      return { reply: await pending, walked: walks() > before };
+    };
+    return { run, stopLoading: () => (loading = false) };
+  }
+
+  it('R15 M2: an open whose load is aborted before the page committed, as a download, answers load-failed and lists no page', async () => {
+    const { run } = await drive({ load: async () => Promise.reject(aborted()) });
+    const { reply, walked } = await run({ kind: 'open', url: 'https://example.com/file.zip' });
+    expect(reply).toMatchObject({ ok: false, code: 'load-failed', reason: 'ERR_ABORTED', walk: null });
+    expect(walked).toBe(false);
+  });
+
+  it('R15 M2: an open whose page committed and then went on to another address still lists the page', async () => {
+    const { run } = await drive({
+      load: async (driver) => {
+        driver.navigationStarted();
+        driver.committed();
+        throw aborted();
+      },
+    });
+    expect((await run({ kind: 'open', url: 'https://example.com/b' })).reply).toMatchObject({ ok: true });
+  });
+
+  it('R15 M2: a back whose entry has not committed when its load wait ends answers sent timeout, with no list of the page before', async () => {
+    const { run } = await drive({ goBack: (driver) => driver.navigationStarted() });
+    const { reply, walked } = await run({ kind: 'back' });
+    expect(reply).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON, walk: null });
+    expect(walked).toBe(false);
+  });
+
+  it('R15 M2: a back that committed, or went back within the same document, lists the page', async () => {
+    const crossed = await drive({
+      goBack: (driver) => {
+        driver.navigationStarted();
+        driver.committed();
+      },
+    });
+    expect((await crossed.run({ kind: 'back' })).reply).toMatchObject({ ok: true, walk: { doc: 'doc-2' } });
+    const within = await drive({
+      goBack: (driver) => driver.message('Page.navigatedWithinDocument', { frameId: 'main', url: 'https://x.test/' }),
+    });
+    expect((await within.run({ kind: 'back' })).reply).toMatchObject({ ok: true, walk: { doc: 'doc-1' } });
+  });
+});
