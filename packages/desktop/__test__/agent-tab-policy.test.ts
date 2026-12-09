@@ -6468,6 +6468,89 @@ describe('K-4: a pick or a type keeps to a confirmation nested in its aria-modal
   });
 });
 
+describe('X-1: a pick or a type keeps to an aria-modal confirmation nested in a modal dialog', () => {
+  /**
+   * A checkout opened with showModal() whose shipping list and name field the model was shown, then an aria-modal
+   * confirmation opened inside it: the hit test at the checkout's middle lands in the confirmation.
+   */
+  async function nestedInNative() {
+    let hit: Element | null = null;
+    const page = livePage(
+      '<button>Page</button><dialog id="checkout" open aria-label="Checkout"><select id="s" aria-label="Shipping"><option>Standard</option><option>Express</option></select><input id="f" aria-label="Name"></dialog>',
+      () => hit,
+    );
+    Object.defineProperty(page.q('#checkout'), 'matches', { value: (selector: string) => selector === ':modal' });
+    const control = fakeControl();
+    const listed = await page.driver.run(snapshot, control);
+    const item = (name: string) => {
+      const found = listed.walk?.items.find((i) => i.t === 'c' && i.name === name);
+      if (found === undefined || found.t !== 'c') throw new Error(`${name} is not listed`);
+      return found;
+    };
+    const events: string[] = [];
+    for (const type of ['focus', 'input', 'change']) {
+      page.q('#s').addEventListener(type, () => events.push(`s:${type}`));
+      page.q('#f').addEventListener(type, () => events.push(`f:${type}`));
+    }
+    page
+      .q('#checkout')
+      .insertAdjacentHTML(
+        'beforeend',
+        '<div role="alertdialog" aria-modal="true" aria-label="Confirm order"><button id="ok">Place order</button><select id="tip" aria-label="Tip"><option>None</option><option>10%</option></select></div>',
+      );
+    hit = page.q('#ok') as unknown as Element;
+    return { ...page, next: control.next, select: item('Shipping'), field: item('Name'), events };
+  }
+
+  const typeOp = (item: { ref: number; role: string; name: string }, text: string): AgentTabOp => ({
+    kind: 'type',
+    ref: item.ref,
+    text,
+    press: null,
+    origin: 'https://example.com',
+    tab: 1,
+    seen: seenOf(item),
+  });
+
+  it('X-1: a pick or a type of a field of the modal dialog under a nested aria-modal confirmation changes no value, sends no event, and answers page-changed with the confirmation listed', async () => {
+    for (const [name, text] of [
+      ['Shipping', 'Express'],
+      ['Name', 'Ada'],
+    ] as const) {
+      const page = await nestedInNative();
+      const reply = await page.driver.run(
+        typeOp(name === 'Name' ? page.field : page.select, text),
+        fakeControl({ next: page.next }),
+      );
+      expect(reply, name).toMatchObject({
+        ok: false,
+        code: 'page-changed',
+        reason: null,
+        walk: { modal: 'Confirm order' },
+      });
+      const listed = reply.walk?.items.flatMap((i) => (i.t === 'c' ? [i.name] : []));
+      expect(listed).toEqual(['Place order', 'Tip']);
+      expect(readAgentTabReply(reply)).toEqual(reply);
+      expect([
+        (page.q('#s') as HTMLSelectElement).value,
+        (page.q('#f') as HTMLInputElement).value,
+        page.events,
+      ]).toEqual(['Standard', '', []]);
+    }
+  });
+
+  it("X-1: the nested aria-modal confirmation's own select still picks", async () => {
+    const page = await nestedInNative();
+    const control = fakeControl({ next: page.next });
+    const listed = await page.driver.run(snapshot, control);
+    const tip = listed.walk?.items.find((i) => i.t === 'c' && i.name === 'Tip');
+    if (tip === undefined || tip.t !== 'c') throw new Error('Tip is not listed');
+    const reply = await page.driver.run(typeOp(tip, '10%'), fakeControl({ next: control.next }));
+    expect(reply).toMatchObject({ ok: true, page: { picked: '10%' } });
+    expect((page.q('#tip') as HTMLSelectElement).value).toBe('10%');
+  });
+});
+
 describe('R14 P-1: a type into a modal dialog another one opened over is refused, naming what covers it', () => {
   it('R14 P-1: a field of the lower dialog gets no text, and the type answers not-clickable covered with a ref it can use', async () => {
     let hit: Element | null = null;

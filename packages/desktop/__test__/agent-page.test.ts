@@ -2630,6 +2630,73 @@ describe('K-4: a confirmation nested in a modal dialog is the one on top', () =>
   });
 });
 
+describe('X-1: an aria-modal confirmation nested in a modal dialog is the one on top', () => {
+  /**
+   * A checkout opened with showModal() whose shipping select and name field the model was shown, then an aria-modal
+   * confirmation opened inside it. Only the checkout is a modal dialog, so no hit test runs before a write.
+   */
+  function nestedInNative() {
+    const p = page(
+      '<button>Page</button><dialog id="checkout" open aria-label="Checkout"><select id="s" aria-label="Shipping"><option>Standard</option><option>Express</option></select><input id="f" aria-label="Name"></dialog>',
+    );
+    Object.defineProperty(p.q('#checkout'), 'matches', { value: (selector: string) => selector === ':modal' });
+    const listed = p.agent.walk(1).walk;
+    const events: string[] = [];
+    for (const type of ['focus', 'input', 'change']) {
+      p.q('#s').addEventListener(type, () => events.push(`s:${type}`));
+      p.q('#f').addEventListener(type, () => events.push(`f:${type}`));
+    }
+    p.q('#checkout').insertAdjacentHTML(
+      'beforeend',
+      '<div role="alertdialog" aria-modal="true" aria-label="Confirm"><button id="ok">OK</button><input id="code" aria-label="Code"></div>',
+    );
+    p.state.hit = p.q('#ok');
+    const item = (name: string) => controls(listed).find((c) => c.name === name)!;
+    return { ...p, listed, events, shipping: item('Shipping'), name: item('Name') };
+  }
+
+  it('X-1: the list keeps to an aria-modal confirmation nested in a modal dialog', () => {
+    const p = nestedInNative();
+    expect([p.listed.modal, controls(p.listed).map((c) => c.name)]).toEqual(['Checkout', ['Shipping', 'Name']]);
+    const walk = p.agent.walk(1).walk;
+    expect([walk.modal, controls(walk).map((c) => c.name)]).toEqual(['Confirm', ['OK', 'Code']]);
+  });
+
+  it('X-1: a pick or type of a field of the modal dialog under a nested aria-modal confirmation changes no value and sends no event', () => {
+    const p = nestedInNative();
+    const picked = p.agent.type(p.shipping.ref, 'Express', 0, { role: p.shipping.role, name: p.shipping.name });
+    const typed = p.agent.type(p.name.ref, 'Ada', 0, { role: p.name.role, name: p.name.name });
+    expect([picked, typed]).toEqual([
+      { ok: false, error: 'behind' },
+      { ok: false, error: 'behind' },
+    ]);
+    expect([p.q<HTMLSelectElement>('#s').value, p.q<HTMLInputElement>('#f').value, p.events]).toEqual([
+      'Standard',
+      '',
+      [],
+    ]);
+  });
+
+  it("X-1: the nested aria-modal confirmation's own field still takes text", () => {
+    const p = nestedInNative();
+    const code = controls(p.agent.walk(1).walk).find((c) => c.name === 'Code')!;
+    expect(p.agent.type(code.ref, '42', 0, { role: code.role, name: code.name })).toMatchObject({ ok: true });
+    expect(p.q<HTMLInputElement>('#code').value).toBe('42');
+  });
+
+  it('X-1: an aria-modal dialog outside the modal dialog, or a closed one kept mounted in it, does not take the list', () => {
+    const p = page(
+      '<div role="dialog" aria-modal="true" aria-label="Outside"><button>Out</button></div><dialog id="checkout" open aria-label="Checkout"><input id="f" aria-label="Name"><div aria-hidden="true"><div role="dialog" aria-modal="true" aria-label="Drawer"><button>Close</button></div></div></dialog>',
+    );
+    Object.defineProperty(p.q('#checkout'), 'matches', { value: (selector: string) => selector === ':modal' });
+    const walk = p.agent.walk(1).walk;
+    expect([walk.modal, controls(walk).map((c) => c.name)]).toEqual(['Checkout', ['Name']]);
+    const name = controls(walk)[0]!;
+    expect(p.agent.type(name.ref, 'Ada', 0, { role: name.role, name: name.name })).toMatchObject({ ok: true });
+    expect(p.q<HTMLInputElement>('#f').value).toBe('Ada');
+  });
+});
+
 describe('R25 N-1: a slotted control is named from the nodes its slot shows, text included', () => {
   /** A custom element `host` (light content `light`) whose shadow root is `shadow`. */
   function slotted(light: string, shadow: string) {
