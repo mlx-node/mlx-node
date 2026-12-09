@@ -113,6 +113,7 @@ interface BrowserLog {
   grants: Array<{ key: string } & BrowserGrant>;
   ended: Array<{ key: string | null; owner: string }>;
   cancelled: Array<{ key: string | null; owner: string }>;
+  waited: Array<{ key: string | null; owner: string }>;
   tabs: string[];
 }
 
@@ -122,7 +123,7 @@ function fakeBrowser(): {
   page: { origin: string | null; tab: number | null };
 } {
   let n = 0;
-  const log: BrowserLog = { issued: [], revoked: [], grants: [], ended: [], cancelled: [], tabs: [] };
+  const log: BrowserLog = { issued: [], revoked: [], grants: [], ended: [], cancelled: [], waited: [], tabs: [] };
   const page: { origin: string | null; tab: number | null } = { origin: SITE, tab: 1 };
   const source: BrowserSource = {
     endpoint: ENDPOINT,
@@ -145,6 +146,9 @@ function fakeBrowser(): {
     },
     cancelCalls: (key, owner) => {
       log.cancelled.push({ key, owner });
+    },
+    ownerWaits: (key, owner) => {
+      log.waited.push({ key, owner });
     },
     closeTab: (conv) => {
       log.tabs.push(conv);
@@ -2362,7 +2366,7 @@ describe('keys and owners', () => {
       }
     }, 20_000);
 
-    it("R11 H-1: Stop of a run ends its browser calls at once, before the agent's answer; the owner ends with the run", async () => {
+    it("R11 H-1: Stop of a run ends its browser calls at once, before the agent's answer; its cancel lets MAIN go and keeps the owner", async () => {
       const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-run-'));
       roots.push(gates);
       const { source, log } = fakeBrowser();
@@ -2380,7 +2384,39 @@ describe('keys and owners', () => {
         expect(log.cancelled).toEqual([{ key, owner: 'run:wf_1' }]);
         expect(log.ended.slice(before)).toEqual([]);
         expect(await stopped).toBe('stopped');
-        await until(() => log.ended.some((e) => e.owner === 'run:wf_1'));
+        await until(() => log.waited.length > 0);
+        expect(log.waited).toEqual([{ key, owner: 'run:wf_1' }]);
+        expect(log.ended.slice(before)).toEqual([]);
+      } finally {
+        await fake.close();
+      }
+    }, 20_000);
+
+    it('RULE H1: a stopped run ends its owner only when the agent turns it interrupted, which it never resumes', async () => {
+      const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-run-'));
+      roots.push(gates);
+      const drain = join(gates, 'drain');
+      const { source, log } = fakeBrowser();
+      const fake = await browserFake({
+        mode: 'work',
+        permission: { modeOf: () => 'ask', watched: () => true },
+        browser: source,
+        scenario: runScenario({
+          childOn: join(gates, 'child'),
+          wake: false,
+          drainOn: drain,
+          drainStatus: 'interrupted',
+        }),
+      });
+      try {
+        const { sessionId } = await startRun(fake);
+        const key = log.issued[0]!;
+        const before = log.ended.length;
+        expect(await fake.host.stopRun(sessionId, 'wf_1')).toBe('stopped');
+        await until(() => log.waited.length > 0);
+        expect(log.ended.slice(before)).toEqual([]);
+        writeFileSync(drain, '');
+        await until(() => log.ended.length > before);
         expect(log.ended.slice(before)).toEqual([{ key, owner: 'run:wf_1' }]);
       } finally {
         await fake.close();
@@ -2411,9 +2447,13 @@ describe('keys and owners', () => {
       }
     }, 40_000);
 
-    it('R11 H-1: a rejected workflow Stop keeps the browser-bar stop: a later helper call answers stopped and never reaches MAIN', async () => {
-      const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-run-'));
-      roots.push(gates);
+    /** A real {@link BrowserService} over a MAIN that answers every op with a page; `ops` lists each op and owner. */
+    function mainService(gates: string): {
+      service: BrowserService;
+      ops: string[];
+      barStop: (conv: string) => void;
+      attach: (fake: Fake) => void;
+    } {
       const ops: string[] = [];
       const listeners = new Set<(event: AgentTabEvent) => void>();
       const listed: AgentTabReply = {
@@ -2447,51 +2487,121 @@ describe('keys and owners', () => {
         },
       };
       const service = new BrowserService({ dir: join(gates, 'browser'), control });
+      return {
+        service,
+        ops,
+        barStop: (conv) => {
+          for (const listener of listeners) listener({ conv, kind: 'stop', gen: 1 });
+        },
+        attach: (fake) =>
+          service.attach({
+            session: (k) => {
+              const found = fake.host.browserSession(k);
+              return found === null ? null : { conv: found.conv, images: false };
+            },
+            allowsOpen: () => true,
+            ledgerAdd: () => {},
+            holdCap: (k, o, on) => fake.host.browserHoldCap(k, o, on),
+            stopped: (k, o) => fake.host.browserStopped(k, o),
+            tabClosed: (conv) => fake.host.browserTabClosed(conv),
+          }),
+      };
+    }
+
+    /** A helper call of run `wf_1` the host allowed: its grant is minted as the host would, then it runs. */
+    async function lateRunCall(service: BrowserService, key: string): Promise<string | undefined> {
+      const snap: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
+      service.grant(key, {
+        toolCallId: 'late-1',
+        tool: 'browser_snapshot',
+        sig: callSignature(snap),
+        origin: null,
+        tab: null,
+        owner: 'run:wf_1',
+        helper: true,
+      });
+      const late = parseBrowserResultText((await askBroker({ endpoint: service.endpoint, key }, snap, 'late-1')).text);
+      return late?.kind === 'error' ? late.code : late?.kind;
+    }
+
+    function runKey(fake: Fake): string {
+      const created = fake.sent().find((m) => m.method === 'session/new')!;
+      return envOf(mcpServers(created).find((s) => s.name === BROWSER_SERVER_NAME)!).MLX_BROWSER_KEY!;
+    }
+
+    const RUN_SNAPSHOT: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
+
+    it('R11 H-1: a rejected workflow Stop keeps the browser-bar stop: a later helper call answers stopped and never reaches MAIN', async () => {
+      const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-run-'));
+      roots.push(gates);
+      const { service, ops, barStop, attach } = mainService(gates);
       const fake = await browserFake({
         mode: 'work',
         permission: { modeOf: () => 'ask', watched: () => true },
         browser: service,
         scenario: runScenario({ childOn: join(gates, 'child'), wake: false, stopRejects: true }),
       });
-      service.attach({
-        session: (k) => {
-          const found = fake.host.browserSession(k);
-          return found === null ? null : { conv: found.conv, images: false };
-        },
-        allowsOpen: () => true,
-        ledgerAdd: () => {},
-        holdCap: (k, o, on) => fake.host.browserHoldCap(k, o, on),
-        stopped: (k, o) => fake.host.browserStopped(k, o),
-        tabClosed: (conv) => fake.host.browserTabClosed(conv),
-      });
+      attach(fake);
       try {
         const { sessionId } = await startRun(fake);
-        const created = fake.sent().find((m) => m.method === 'session/new')!;
-        const key = envOf(mcpServers(created).find((s) => s.name === BROWSER_SERVER_NAME)!).MLX_BROWSER_KEY!;
-        const snap: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
+        const key = runKey(fake);
         const job = { key, mode: 'work' as const, conv: sessionId, owner: 'run:wf_1', origin: null, tab: null, gen: 0 };
-        await service.run({ ...job, call: snap }, new AbortController().signal);
-        for (const listener of listeners) listener({ conv: sessionId, kind: 'stop', gen: 1 });
+        await service.run({ ...job, call: RUN_SNAPSHOT }, new AbortController().signal);
+        barStop(sessionId);
         expect(await fake.host.stopRun(sessionId, 'wf_1')).toBe('rejected');
-        service.grant(key, {
-          toolCallId: 'late-1',
-          tool: 'browser_snapshot',
-          sig: callSignature(snap),
-          origin: null,
-          tab: null,
-          owner: 'run:wf_1',
-          helper: true,
-        });
-        const late = parseBrowserResultText(
-          (await askBroker({ endpoint: service.endpoint, key }, snap, 'late-1')).text,
-        );
-        expect(late?.kind === 'error' ? late.code : late?.kind).toBe('stopped');
+        expect(await lateRunCall(service, key)).toBe('stopped');
         expect(ops).toEqual(['snapshot run:wf_1']);
       } finally {
         await fake.close();
         await service.close();
       }
     }, 20_000);
+
+    it('RULE H1: a run that pauses, fails or is cancelled keeps its browser-bar stop: once resumed, a helper call answers stopped and never reaches MAIN', async () => {
+      for (const status of ['user_paused', 'failed', 'cancelled']) {
+        const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-run-'));
+        roots.push(gates);
+        const { service, ops, barStop, attach } = mainService(gates);
+        const fake = await browserFake({
+          mode: 'work',
+          permission: { modeOf: () => 'ask', watched: () => true },
+          browser: service,
+          scenario: runScenario({
+            ask: false,
+            wake: false,
+            status,
+            completeOn: join(gates, 'end'),
+            resumeOn: join(gates, 'resume'),
+          }),
+        });
+        attach(fake);
+        try {
+          const { sessionId } = await startRun(fake);
+          const key = runKey(fake);
+          const job = {
+            key,
+            mode: 'work' as const,
+            conv: sessionId,
+            owner: 'run:wf_1',
+            origin: null,
+            tab: null,
+            gen: 0,
+          };
+          await service.run({ ...job, call: RUN_SNAPSHOT }, new AbortController().signal);
+          barStop(sessionId);
+          writeFileSync(join(gates, 'end'), '');
+          await until(() => fake.host.runs(sessionId).some((r) => r.status === status));
+          writeFileSync(join(gates, 'resume'), '');
+          await until(() => fake.host.runs(sessionId).some((r) => r.status === 'active' && r.live));
+          expect(await lateRunCall(service, key)).toBe('stopped');
+          // MAIN lets the run go while it waits, as it did; nothing of it runs there after the stop.
+          expect(ops).toEqual(['snapshot run:wf_1', 'release run:wf_1']);
+        } finally {
+          await fake.close();
+          await service.close();
+        }
+      }
+    }, 60_000);
   });
 });
 

@@ -1522,8 +1522,8 @@ export class AgentHost {
   /**
    * Work: the user's Stop of one workflow run, through `_x.ai/workflows/stop`: a live run, or one that waits on the
    * person and the agent can stop (it refuses a run out of agents). `not-live` for any other. Its open cards are
-   * answered `cancelled` and its browser calls end `stopped` at once; the run leaves on its terminal `workflow_updated`
-   * (its browser owner ends there), and a rejected or failed stop gives it back.
+   * answered `cancelled` and its browser calls end `stopped` at once; the run leaves on its `cancelled`
+   * `workflow_updated` (its browser owner lives on: the agent can resume it), and a rejected or failed stop gives it back.
    */
   async stopRun(sessionId: string, runId: string): Promise<RunStop> {
     return this.stopRunAs(sessionId, runId, 'you');
@@ -1540,7 +1540,7 @@ export class AgentHost {
     run.stopping = true;
     this.armStopTimer(session, runId, run);
     this.closeOwned(session, (o) => o.kind === 'run' && o.runId === runId, 'cancelled');
-    // The agent may refuse: the run's browser stop, steps and grants end with the run, at its terminal update.
+    // The agent may refuse, and can resume a cancelled run: the run's browser stop, steps and grants stay.
     this.opts.browser?.cancelCalls(session.browserKey, runOwnerId(runId));
     this.emitRuns(session);
     let outcome: 'stopped' | 'rejected' | null = null;
@@ -4789,6 +4789,7 @@ export class AgentHost {
     }
     if (run.stopping && (update.status !== 'cancelled' || drained)) endStopping(run);
     if (live === undefined) {
+      if (RUN_ENDS.has(update.status)) this.endBrowserOwner(session, runOwnerId(update.runId));
       this.emitRuns(session);
       if (runsWait(session) !== waited || session.runWake !== due) this.idleStep();
       return;
@@ -4803,7 +4804,8 @@ export class AgentHost {
     // First, so the ops queued before it (this update's line) reach the page with it.
     this.emitRuns(session);
     this.closeOwned(session, (o) => o.kind === 'run' && o.runId === update.runId, 'cancelled');
-    this.endBrowserOwner(session, runOwnerId(update.runId));
+    if (RUN_ENDS.has(update.status)) this.endBrowserOwner(session, runOwnerId(update.runId));
+    else this.opts.browser?.ownerWaits(session.browserKey, runOwnerId(update.runId));
     this.emitState();
     this.idleStep();
   }
@@ -6547,6 +6549,12 @@ const STOPPABLE_WAITS: ReadonlySet<string> = new Set([...WAITING].filter((status
 
 /** How many runs that left `active` a session keeps for the page. */
 const ENDED_RUNS_KEPT = 16;
+
+/**
+ * The statuses a run never leaves: the agent resumes a paused, failed or cancelled one under its id (grok `tracker.rs`
+ * `is_resumable`), so its browser owner ends only here or with the session's key.
+ */
+const RUN_ENDS: ReadonlySet<string> = new Set(['interrupted', 'complete']);
 
 /** The agent's tool that launches, checks, pauses, stops and resumes workflow runs. */
 const WORKFLOW_TOOL = 'workflow';

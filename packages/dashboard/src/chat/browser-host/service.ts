@@ -96,6 +96,12 @@ export interface BrowserSource {
    * grants, step count and stop stay, and MAIN keeps it, until {@link ownerEnded}.
    */
   cancelCalls(key: string | null, owner: string): void;
+  /**
+   * The owner stopped running but may run again (a paused, failed or cancelled run, which the agent can resume): its
+   * waiting and running calls end `stopped` and MAIN drops it from the tab; its grants, step count and stop stay until
+   * {@link ownerEnded}.
+   */
+  ownerWaits(key: string | null, owner: string): void;
   /** The conversation was deleted: its tab closes and its data is cleared. */
   closeTab(conv: string): void;
   /** The origin of the page the conversation's tab showed last (a card's site), or null. */
@@ -280,16 +286,27 @@ export class BrowserService implements BrowserSource {
   ownerEnded(key: string | null, owner: string): void {
     if (key === null) return;
     this.broker.endOwner(key, owner);
+    this.releaseUse(key, owner);
+  }
+
+  cancelCalls(key: string | null, owner: string): void {
+    if (key !== null) this.broker.cancelCalls(key, owner);
+  }
+
+  ownerWaits(key: string | null, owner: string): void {
+    if (key === null) return;
+    this.broker.cancelCalls(key, owner);
+    this.releaseUse(key, owner);
+  }
+
+  /** MAIN drops `owner` of `key` from the tab it used, if it used one. */
+  private releaseUse(key: string, owner: string): void {
     const byOwner = this.used.get(key);
     const use = byOwner?.get(owner);
     if (byOwner === undefined || use === undefined) return;
     byOwner.delete(owner);
     if (byOwner.size === 0) this.used.delete(key);
     this.release(use.conv, use.mode, owner);
-  }
-
-  cancelCalls(key: string | null, owner: string): void {
-    if (key !== null) this.broker.cancelCalls(key, owner);
   }
 
   closeTab(conv: string): void {

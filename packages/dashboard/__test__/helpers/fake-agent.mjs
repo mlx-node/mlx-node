@@ -1721,7 +1721,8 @@ async function runGate(run, path, ms) {
 // call. `askAfterEnd`: the
 // helper asks only after the terminal update, as a late ask of a run that has ended. `elicit` (an `elicit` step's
 // fields): before its permission request the helper's MCP server asks for input ({@link runElicit}). A `complete` run
-// reaches its last phase first; `failed` keeps its phase and sends `pause_message`. `more`: agents spawned beside the
+// reaches its last phase first; `failed` keeps its phase and sends `pause_message`; `resumeOn`: once it exists, a
+// run that ended other than `complete` goes `active` again, as the agent's resume of it does. `more`: agents spawned beside the
 // first (`label`, `phase`; `command` opens a tool call of theirs after `toolAfterMs`), each cancelled alone or with
 // the run, and ended `completed` at the run's end. `tickEveryMs`: every running agent's `subagent_progress` ticks.
 function startWorkflow(session, w, n) {
@@ -2152,6 +2153,14 @@ async function endWorkflow(run, w, lateAsk = async () => {}) {
   if (RUN_WAITING.has(run.status)) run.pauseMessage = w.error ?? 'Check the repro log before resuming.';
   workflowUpdate(run);
   if (w.askAfterEnd === true) await lateAsk();
+  if (typeof w.resumeOn === 'string' && run.status !== 'complete') {
+    while (!existsSync(w.resumeOn)) await sleep(10);
+    run.status = 'active';
+    run.lastEvent = 'run_started';
+    run.pauseMessage = null;
+    workflowUpdate(run);
+    return;
+  }
   if (w.wake === false || (RUN_WAITING.has(run.status) && run.status !== 'budget_limited')) return;
   await wakeTurn(session, `workflow-completed-${run.id}-${run.revision}`, w);
 }
