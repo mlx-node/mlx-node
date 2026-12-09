@@ -1163,7 +1163,7 @@ describe('page agent keys', () => {
     );
     const ref = (name: string): number => controls(agent.walk(1).walk).find((c) => c.name === name)!.ref;
     const search = ref('Search');
-    q('#q').focus();
+    expect(agent.type(search, 'cats')).toMatchObject({ ok: true });
     expect(agent.keyTarget(search)).toBe(q('#q'));
     q('#other').focus();
     expect(agent.keyTarget(search)).toBeNull();
@@ -1174,8 +1174,33 @@ describe('page agent keys', () => {
     expect(agent.pageKey(pageKeyOf('Enter'), search)).toEqual({ done: 'submit' });
     q('#inner').setAttribute('aria-label', 'Inner');
     q('#inner').setAttribute('role', 'textbox');
+    const inner = ref('Inner');
+    expect(agent.type(inner, 'y')).toMatchObject({ ok: true });
     q('#host').focus();
-    expect(agent.keyTarget(ref('Inner'))).toBe(q('#host'));
+    expect(agent.keyTarget(inner)).toBe(q('#host'));
+  });
+
+  it('R17 M1: a key after a type goes only to the field it typed into by role and whole name, and to no other ref', () => {
+    const { agent, q, submits } = form(
+      '<form><input id="q" aria-label="Search"><input id="r" aria-label="Name"><button>Go</button></form>',
+    );
+    const ref = (name: string): number => controls(agent.walk(1).walk).find((c) => c.name === name)!.ref;
+    const search = ref('Search');
+    const name = ref('Name');
+    expect(agent.type(search, 'cats')).toMatchObject({ ok: true });
+    q('#q').setAttribute('aria-label', 'Search all');
+    expect(agent.keyTarget(search)).toBeNull();
+    expect(agent.pageKey(pageKeyOf('Enter'), search)).toEqual({ done: 'refused' });
+    q('#q').setAttribute('aria-label', 'Search');
+    expect(agent.keyTarget(search)).toBe(q('#q'));
+    expect(agent.keyStill()).toBe('focused');
+    q('#q').setAttribute('role', 'combobox');
+    expect(agent.keyStill()).toBe('moved');
+    q('#q').removeAttribute('role');
+    // A ref the last type did not write into takes no key of a type.
+    q('#r').focus();
+    expect(agent.keyTarget(name)).toBeNull();
+    expect(submits).toEqual([]);
   });
 
   it('sends key events to the focused element, and Enter clicks a focused button', () => {

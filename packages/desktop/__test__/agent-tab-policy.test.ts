@@ -2355,6 +2355,65 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
     expect(page.keys()).toEqual([]);
   });
 
+  /** A type of "cats" with Enter into the search field, as `focus` answers the focus ask; `renamed` its new name. */
+  async function typeSearch(page: ReturnType<typeof focusedField>, focus: () => Promise<string | null>) {
+    const control = fakeControl();
+    const listed = await page.driver.run(snapshot, control);
+    const search = listed.walk?.items.find((item) => item.t === 'c' && item.name === 'Search');
+    if (search === undefined || search.t !== 'c') throw new Error('no search field');
+    return page.driver.run(
+      { kind: 'type', ref: search.ref, text: 'cats', press: 'Enter', origin: 'https://example.com', tab: 1 },
+      fakeControl({ next: control.next, focus }),
+    );
+  }
+  const rename = (page: ReturnType<typeof focusedField>): void =>
+    page.q('#q').setAttribute('aria-label', 'Delete account');
+
+  it('R17 M1: stale identity: a type presses no Enter into its field renamed while the focused node was described', async () => {
+    const page = focusedField();
+    const release = page.hold(described);
+    const pending = typeSearch(page, async () => 'f-1');
+    await vi.waitFor(() => expect(page.sent.some((s) => described(s.method))).toBe(true));
+    rename(page);
+    release();
+    expect(await pending).toMatchObject({ ok: true, page: { target: { name: 'Search' }, pressed: null } });
+    expect(page.keys()).toEqual([]);
+  });
+
+  it('R17 M1: stale identity: a type sends no key up to its field renamed after the key down, and leaves the key out', async () => {
+    const page = focusedField();
+    const release = page.hold((method, params) => method === 'Input.dispatchKeyEvent' && params.type === 'keyDown');
+    const pending = typeSearch(page, async () => 'f-1');
+    await vi.waitFor(() => expect(page.keys()).toEqual(['keyDown']));
+    rename(page);
+    release();
+    expect(await pending).toMatchObject({ ok: true, page: { target: { name: 'Search' }, pressed: null } });
+    expect(page.keys()).toEqual(['keyDown']);
+  });
+
+  it('R17 M1: stale identity: a type sends no Enter as page events to its field its own input handler renamed', async () => {
+    const page = focusedField();
+    const seen: string[] = [];
+    page.q('#q').addEventListener('input', () => rename(page));
+    page.q('#q').addEventListener('keydown', () => seen.push('keydown'));
+    page.q('#a').addEventListener('submit', (event) => {
+      event.preventDefault();
+      seen.push('submit');
+    });
+    expect(await typeSearch(page, async () => null)).toMatchObject({
+      ok: true,
+      page: { target: { name: 'Search' }, pressed: null },
+    });
+    expect(seen).toEqual([]);
+  });
+
+  it('R17 M1: a type into a field that keeps its role and name presses Enter, as a real key and as page events', async () => {
+    for (const focus of [async () => 'f-1', async () => null]) {
+      const page = focusedField();
+      expect(await typeSearch(page, focus)).toMatchObject({ ok: true, page: { pressed: 'Enter' } });
+    }
+  });
+
   it('R11 P-3: a pick on a select that already holds the focus sends no Enter or Tab, as a real key or as page events', async () => {
     const got: unknown[] = [];
     for (const press of ['Enter', 'Tab'] as const) {

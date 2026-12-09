@@ -134,7 +134,8 @@ export interface PageAgent {
   /**
    * The element a real key reaches, in this document or a frame of its own origin; null when the focus is in a frame
    * or embed this world cannot read, which a real key would reach instead. {@link keyStill} checks against it.
-   * `typed`: the ref a type just wrote into; null, and `pageKey` refuses, once the page moved the focus off it.
+   * `typed`: the ref a type just wrote into; null, and `pageKey` refuses, once the page moved the focus off it or gave it
+   * another role or name.
    */
   keyTarget(typed?: number): Element | null;
   /**
@@ -1281,6 +1282,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
 
   function type(ref: number, value: string, start = 0): TypeResult {
     next = Math.max(next, start);
+    typedAs = null;
     const el = find(ref);
     if (el === null) return { ok: false, error: 'gone' };
     const target = targetOf(el);
@@ -1335,6 +1337,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       else (el as HTMLInputElement).value = value;
       fire(el, 'input', value);
       fire(el, 'change', null);
+      typedAs = { ref, whole: target.whole };
       return { ok: true, picked: null, target };
     }
     if (el.hasAttribute('contenteditable')) {
@@ -1359,6 +1362,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
         el.textContent = value;
         fire(el, 'input', value);
       }
+      typedAs = { ref, whole: target.whole };
       return { ok: true, picked: null, target };
     }
     return { ok: false, error: 'not-editable', target };
@@ -1383,6 +1387,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
 
   let keyNamed: Element | null = null;
   let keyTyped: number | undefined;
+  /** The field the last type wrote text into, with the role and whole name the reply names it by. */
+  let typedAs: { ref: number; whole: string } | null = null;
 
   /** The focus is on the element of `ref`, or on the editing host it sits in. */
   function focusOn(active: Element | null, ref: number): boolean {
@@ -1392,17 +1398,32 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return active.hasAttribute('contenteditable') && el.hasAttribute('contenteditable') && active.contains(el);
   }
 
+  /**
+   * As {@link focusOn} for the field of a type's key, which is also still the control the text went into by role and
+   * whole name: the page can give it another one after the text went in.
+   */
+  function onTyped(active: Element | null, ref: number): boolean {
+    const el = find(ref);
+    return (
+      focusOn(active, ref) &&
+      el !== null &&
+      typedAs !== null &&
+      typedAs.ref === ref &&
+      targetOf(el).whole === typedAs.whole
+    );
+  }
+
   function keyTarget(typed?: number): Element | null {
     keyNamed = keyFocus();
     keyTyped = typed;
-    if (typed !== undefined && !focusOn(keyNamed, typed)) keyNamed = null;
+    if (typed !== undefined && !onTyped(keyNamed, typed)) keyNamed = null;
     return keyNamed;
   }
 
   function keyStill(): 'focused' | 'blurred' | 'moved' {
     const at = keyFocus();
     // The editing host can keep the focus while the page replaces or moves the typed field out of it.
-    if (keyNamed === null || at !== keyNamed || (keyTyped !== undefined && !focusOn(at, keyTyped))) return 'moved';
+    if (keyNamed === null || at !== keyNamed || (keyTyped !== undefined && !onTyped(at, keyTyped))) return 'moved';
     return document.hasFocus() ? 'focused' : 'blurred';
   }
 
@@ -1662,20 +1683,22 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
    * `formaction` and the page's click handlers apply; nothing when that button is disabled; with no submit button, a
    * submit of the form itself only when one field takes Enter, else refused with no event sent. The submit comes at
    * the key press, between the key down and the key up, and not at all when the page cancels either or moves the
-   * focus off the field. The key handlers can move the field or the button: the form and its default button are found
-   * again after them, and a field that left the form or the page is refused.
+   * focus off the field, or `same` says a type's field is no longer the control it typed into. The key handlers can
+   * move the field or the button: the form and its default button are found again after them, and a field that left
+   * the form or the page is refused.
    */
   function submitImplicitly(
     field: HTMLInputElement,
     form: HTMLFormElement,
     key: PageKey,
+    same: () => boolean,
   ): { done: 'submit' | 'none' | 'keys' | 'refused' } {
     const first = defaultButton(form);
     if (first.button === null && first.fields !== 1) return { done: 'refused' };
     let done: 'submit' | 'none' | 'keys' | 'refused' = 'keys';
     const inForm = (): boolean => field.isConnected && field.form === form;
     // The browser sends the rest of the key to where the page's handlers moved the focus, never to the field it left.
-    const still = (): boolean => activeDeep() === field && !keyBlocked(field);
+    const still = (): boolean => activeDeep() === field && !keyBlocked(field) && same();
     if (keyEvent(field, 'keydown', key)) {
       if (!inForm()) done = 'refused';
       else if (still() && keyEvent(field, 'keypress', key) && still()) {
@@ -1730,7 +1753,9 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
 
   function pageKey(key: PageKey, typed?: number): { done: 'focus' | 'submit' | 'keys' | 'none' | 'refused' } {
     const active = activeDeep();
-    if (typed !== undefined && !focusOn(active, typed)) return { done: 'refused' };
+    if (typed !== undefined && !onTyped(active, typed)) return { done: 'refused' };
+    // The page's handlers between the events can give the typed field another role or name.
+    const same = (): boolean => typed === undefined || onTyped(activeDeep(), typed);
     const target = active ?? document.body;
     // `document.body` is null in a document with no body. The focus in a document this world cannot read takes the
     // key there; page events here would go to the frame's element in this one.
@@ -1754,12 +1779,12 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       return { done: go && to !== undefined ? 'focus' : 'keys' };
     }
     if (key.name === 'Enter' && isTextField(active) && active.form !== null) {
-      return submitImplicitly(active, active.form, key);
+      return submitImplicitly(active, active.form, key, same);
     }
     if (target === null) return { done: 'keys' };
     const at = activation(target, key);
     // The browser sends the rest of a key, and its click or scroll, to where the page's handlers moved the focus.
-    const still = (): boolean => (activeDeep() ?? document.body) === target && !keyBlocked(target);
+    const still = (): boolean => (activeDeep() ?? document.body) === target && !keyBlocked(target) && same();
     const down = keyEvent(target, 'keydown', key) && still();
     let go = down;
     // The click comes in its own phase, before the key up, whose handlers could change where it goes.
