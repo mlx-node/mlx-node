@@ -1030,7 +1030,7 @@ describe('Work browser turns', () => {
       },
       scenario: () => scenario('work-always', [{ match: '', steps: options.steps }]),
     });
-    return { fake, log, page, mode, line };
+    return { fake, log, page, mode, line, source };
   }
 
   it('R9 H-2: the move to Bypass allows a first-click card as a new click in Bypass: its line, then its grant and allow', async () => {
@@ -1164,6 +1164,61 @@ describe('Work browser turns', () => {
     if (card?.kind !== 'permission') throw new Error(`no permission card ${String(n)}, got ${String(card?.kind)}`);
     return card;
   }
+
+  /** e3 as the newest list of the fake browser names it from now on. */
+  function renamed(source: BrowserSource, name: string): void {
+    const before = source.describeRef.bind(source);
+    source.describeRef = (conv, ref) => (ref === 'e3' ? { role: 'button', name } : before(conv, ref));
+  }
+
+  it("RULE H1 sweep: the move to Bypass grants the click the role and name its card showed; a new act in Bypass the newest list's", async () => {
+    const { fake, log, mode, line, source } = await movable({
+      steps: [call('browser_click', { ref: 'e3' }), call('browser_type', { ref: 'e3', text: 'x' }), ...END],
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+      await cardCount(fake, 1);
+      const card = browserCard(fake, 0);
+      expect(card).toMatchObject({ ask: 'act', action: 'Click "Buy now"' });
+      renamed(source, 'Delete account');
+      mode.now = 'bypass';
+      const allowing = fake.host.allowOpenBrowser(sessionId, card.id);
+      await until(() => line.writes === 1);
+      line.write(true);
+      expect(await allowing).toBe(true);
+      expect((await turn.done).outcome).toBe('completed');
+      expect(log.grants.map((g) => [g.tool, g.tab, g.seen])).toEqual([
+        ['browser_click', 1, { role: 'button', name: 'Buy now' }],
+        ['browser_type', 1, { role: 'button', name: 'Delete account' }],
+      ]);
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it("RULE H1 sweep: a helper's click card grants the role and name its ref had when the request came", async () => {
+    const { source, log } = fakeBrowser();
+    const fake = await browserFake({
+      ...work('ask'),
+      browser: source,
+      scenario: (project) =>
+        scenario('work-always', [{ match: '', steps: [helperCall('browser_click', { ref: 'e3' }, project), ...END] }]),
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+      await cardCount(fake, 1);
+      renamed(source, 'Delete account');
+      fake.host.answer(sessionId, workCard(fake, 0).id, 'allow-once');
+      await turn.done;
+      expect(log.grants.map((g) => [g.tool, g.helper, g.seen])).toEqual([
+        ['browser_click', true, { role: 'button', name: 'Buy now' }],
+      ]);
+    } finally {
+      await fake.close();
+    }
+  });
 
   it('a helper browser-named request gets ordinary Work permissions, not the browser exemption; an allow mints its grant', async () => {
     const { source, log } = fakeBrowser();

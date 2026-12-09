@@ -1226,6 +1226,33 @@ describe('browser service: one result', () => {
     await service.close();
   });
 
+  it("RULE H1 sweep: a page-changed answer's fresh list names its refs, so a retry carries what it shows; the op carries the job's identity", async () => {
+    const control = new FakeControl();
+    const service = new BrowserService({ dir: '/nowhere', control });
+    const signal = new AbortController().signal;
+    control.answer = () => ({ ok: true, page: facts(), walk: walk([c(1, 'Resolve')]), read: null, image: null });
+    await service.run(job({ tool: 'browser_snapshot', offset: 0, find: null }), signal);
+    expect(service.describeRef('c1', 'e1')).toEqual({ role: 'button', name: 'Resolve' });
+    control.answer = () => ({
+      ok: false,
+      code: 'page-changed',
+      reason: null,
+      page: facts(),
+      walk: walk([c(1, 'Reopen')]),
+    });
+    const seen = { role: 'button', name: 'Resolve' };
+    await service.run({ ...job({ tool: 'browser_click', ref: 'e1' }), seen }, signal);
+    expect(control.calls.at(-1)?.request.op).toEqual({
+      kind: 'click',
+      ref: 1,
+      origin: 'https://example.com',
+      tab: 1,
+      seen,
+    });
+    expect(service.describeRef('c1', 'e1')).toEqual({ role: 'button', name: 'Reopen' });
+    await service.close();
+  });
+
   it('sends refs as numbers, the grant origin with every act, and the tab of the ref with a click or type, and the tab of the grant with a press', async () => {
     const control = new FakeControl();
     const service = new BrowserService({ dir: '/nowhere', control });
