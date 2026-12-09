@@ -110,17 +110,10 @@ export interface PageAgent {
   /** Scrolls the target to the middle of the view: a page write. False when the ref is gone. */
   reveal(ref: number): boolean;
   /**
-   * As {@link point} at a point it gave: the target is still the element there. `node`: the node Chromium's own hit
-   * test found there, past closed shadow roots this world cannot enter; with it, each element of the last
-   * {@link hitHosts} that `held` does not say is clear (false at its index) is taken for a control on its way.
+   * As {@link point} at a point it gave: the target is still the element there. `node`: the element Chromium's own hit
+   * test found there, past closed shadow roots this world cannot enter.
    */
-  hits(ref: number, x: number, y: number, next: number, node?: Node, held?: readonly boolean[] | null): PointResult;
-  /**
-   * The elements on the way up from `node`, a hit Chromium found, to the target or a label of it, that may hold a
-   * closed shadow root this world sees as none: one that does slots the part below in, maybe under a control of its
-   * own, which takes the click. MAIN asks Chromium about each; null when there is none.
-   */
-  hitHosts(ref: number, node: Node): Element[] | null;
+  hits(ref: number, x: number, y: number, next: number, node?: Node): PointResult;
   /**
    * Whether the mouse's release would go elsewhere than the target: an element this world reads, other than the target
    * or a plain part of it, holds the mouse's pointer capture, which a press handler can give to any element and which
@@ -313,8 +306,6 @@ export function pageAgent(
   const HINT_MAX = 48;
   const OPTIONS_SHOWN = 8;
   const FRAME_DEPTH_MAX = 2;
-  /** The elements of one hit's way MAIN asks Chromium about at most; past it MAIN asks about none, so none is clear. */
-  const HIT_HOSTS_MAX = 128;
   /** Chromium's pointer id of the mouse, which CDP's mouse events move (probed on Electron 45.5.0). */
   const MOUSE_POINTER = 1;
   /** Elements one pointer capture scan reads at most: past it, where a release goes cannot be told. */
@@ -1120,78 +1111,31 @@ export function pageAgent(
   }
 
   /**
-   * `node`'s flat-tree parent `parent` may hold a closed shadow root that slots `node` in: this world sees `node` as a
-   * light child of an element that can hold one and shows none, outside `top`'s own shadow tree.
-   */
-  function mayHideAbove(node: Node, parent: Element | null, top: Element): parent is Element {
-    return (
-      parent !== null && parent !== top && node.parentNode === parent && mayHideRoot(parent) && !builtInto(parent, top)
-    );
-  }
-
-  /**
    * Whose click a hit is against `top`: true when the hit is `top` or a plain part of it; the innermost control between
-   * them when there is one, since that control takes the click; null when the hit is not inside `top`. `clear`: when
-   * given, an element on the way that may slot the part below it in ({@link mayHideAbove}) is taken for such a
-   * control, unless it is in `clear`.
+   * them when there is one, since that control takes the click; null when the hit is not inside `top`.
    */
-  function claim(top: Element, hit: Node, clear: readonly Element[] | null): true | Element | null {
+  function claim(top: Element, hit: Element): true | Element | null {
     let taker: Element | null = null;
-    let node: Node | null = hit;
+    let node: Element | null = hit;
     for (let guard = 0; node !== null && guard < 4096; guard += 1) {
       if (node === top) return taker ?? true;
-      if (taker === null && node.nodeType === 1 && interactive(node as Element) && !builtInto(node as Element, top)) {
-        taker = node as Element;
-      }
-      const parent = up(node);
-      if (taker === null && clear !== null && mayHideAbove(node, parent, top) && !clear.includes(parent))
-        taker = parent;
-      node = parent;
+      if (taker === null && interactive(node) && !builtInto(node, top)) taker = node;
+      node = up(node);
     }
     return null;
   }
 
-  function labelsOf(el: Element): Element[] {
-    const labels = (el as HTMLInputElement).labels;
-    return labels === null || labels === undefined ? [] : Array.from(labels);
-  }
-
   /** As {@link claim}, for the target and then each of its labels: a label's click goes to the target. */
-  function claimOf(el: Element, hit: Node, clear: readonly Element[] | null): true | Element | null {
-    let taker = claim(el, hit, clear);
+  function claimOf(el: Element, hit: Element): true | Element | null {
+    let taker = claim(el, hit);
     if (taker === true) return true;
-    for (const label of labelsOf(el)) {
-      const own = claim(label, hit, clear);
+    const labels = (el as HTMLInputElement).labels;
+    for (let i = 0; labels !== null && labels !== undefined && i < labels.length; i += 1) {
+      const own = claim(labels[i]!, hit);
       if (own === true) return true;
       taker ??= own;
     }
     return taker;
-  }
-
-  /** The elements of the last {@link hitHosts}, and those of them MAIN found clear for the last {@link hits}. */
-  let hitPending: Element[] = [];
-  let hitClear: Element[] = [];
-
-  function hitHosts(ref: number, node: Node): Element[] | null {
-    hitPending = [];
-    const el = find(ref);
-    if (el === null) return null;
-    const tops = [el, ...labelsOf(el)];
-    const found: Element[] = [];
-    let at: Node | null = node;
-    for (let guard = 0; at !== null && guard < 4096; guard += 1) {
-      if (tops.includes(at as Element)) {
-        hitPending = found;
-        return found.length === 0 ? null : found;
-      }
-      const parent = up(at);
-      if (parent !== null && !tops.includes(parent) && at.parentNode === parent && mayHideRoot(parent)) {
-        if (found.length >= HIT_HOSTS_MAX) break;
-        found.push(parent);
-      }
-      at = parent;
-    }
-    return null;
   }
 
   function targetOf(el: Element): Target {
@@ -1264,18 +1208,11 @@ export function pageAgent(
     return right <= left || bottom <= top ? null : { x: (left + right) / 2, y: (top + bottom) / 2 };
   }
 
-  function pointAt(
-    el: Element,
-    target: Target,
-    x: number,
-    y: number,
-    hit = deepHit(x, y),
-    from: Node | null = null,
-  ): PointResult {
+  function pointAt(el: Element, target: Target, x: number, y: number, hit = deepHit(x, y)): PointResult {
     if (hit === null) return { ok: false, error: 'hidden', target, next };
     // A control inside the target or its label takes the click as its own: a link in a checkbox's label opens the
     // link. A frame inside them sends it into its own document, maybe another site's.
-    const taker = from === null ? claimOf(el, hit, null) : claimOf(el, from, hitClear);
+    const taker = claimOf(el, hit);
     if (taker === true) return { ok: true, x, y, target, next };
     const cover = taker ?? coverOf(hit);
     const by = { ref: assign(cover), ...targetOf(cover) };
@@ -1290,22 +1227,14 @@ export function pageAgent(
     return true;
   }
 
-  function hits(
-    ref: number,
-    x: number,
-    y: number,
-    start: number,
-    node?: Node,
-    held?: readonly boolean[] | null,
-  ): PointResult {
+  function hits(ref: number, x: number, y: number, start: number, node?: Node): PointResult {
     next = Math.max(next, start);
     const el = find(ref);
     if (el === null) return { ok: false, error: 'gone', next };
     const target = targetOf(el);
     if (isDisabled(el)) return { ok: false, error: 'disabled', target, next };
     if (node === undefined) return pointAt(el, target, x, y);
-    hitClear = hitPending.filter((_, i) => held?.length === hitPending.length && held[i] === false);
-    return pointAt(el, target, x, y, node.nodeType === 1 ? (node as Element) : up(node), node);
+    return pointAt(el, target, x, y, node.nodeType === 1 ? (node as Element) : up(node));
   }
 
   /** The capture handed over at the release of the click under way, as {@link capturedAway} started to watch it. */
@@ -1331,7 +1260,7 @@ export function pageAgent(
       if (count > CAPTURE_SCAN_MAX) return true;
       for (let j = 0; j < all.length; j += 1) {
         const node = all[j]!;
-        if (node.hasPointerCapture(MOUSE_POINTER) && claimOf(el, node, hitClear) !== true) return true;
+        if (node.hasPointerCapture(MOUSE_POINTER) && claimOf(el, node) !== true) return true;
         if (node.shadowRoot !== null) scopes.push(node.shadowRoot);
         if (!OPAQUE_TAGS.has(node.localName)) continue;
         try {
@@ -1352,7 +1281,7 @@ export function pageAgent(
       away: false,
       listener: (event: Event): void => {
         const at = event.target as Element | null;
-        if (at === null || at.nodeType !== 1 || claimOf(el, at, hitClear) !== true) watch.away = true;
+        if (at === null || at.nodeType !== 1 || claimOf(el, at) !== true) watch.away = true;
         else if (at !== el && !at.hasPointerCapture(MOUSE_POINTER)) watch.away = true;
       },
     };
@@ -2111,7 +2040,6 @@ export function pageAgent(
     point,
     reveal,
     hits,
-    hitHosts,
     capturedAway,
     releasedAway,
     type,

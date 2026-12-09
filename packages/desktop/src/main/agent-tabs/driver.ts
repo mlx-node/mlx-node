@@ -960,74 +960,43 @@ export function createDriver(deps: DriverDeps): Driver {
   }
 
   /**
-   * For each element of the page agent's list `listId`, whether Chromium finds a closed shadow root on it, which the
-   * page agent cannot see into; null when that cannot be told. Releases the list.
-   */
-  async function closedRoots(listId: string): Promise<boolean[] | null> {
-    const ids: string[] = [];
-    try {
-      const listed = await send<{ result?: Array<{ name: string; value?: { objectId?: string; value?: unknown } }> }>(
-        'Runtime.getProperties',
-        { objectId: listId, ownProperties: true },
-      );
-      let length = -1;
-      for (const property of listed.result ?? []) {
-        const id = property.value?.objectId;
-        if (property.name === 'length') length = Number(property.value?.value);
-        else if (id !== undefined && property.name === String(ids.length)) ids.push(id);
-      }
-      if (ids.length !== length) return null;
-      const nodes = await Promise.all(
-        ids.map((objectId) =>
-          send<{ node?: { shadowRoots?: Array<{ shadowRootType?: string }> } }>('DOM.describeNode', {
-            objectId,
-            depth: 0,
-          }),
-        ),
-      );
-      return nodes.map((described) =>
-        (described.node?.shadowRoots ?? []).some((root) => root.shadowRootType === 'closed'),
-      );
-    } catch {
-      return null;
-    } finally {
-      for (const objectId of [listId, ...ids]) void send('Runtime.releaseObject', { objectId }).catch(() => undefined);
-    }
-  }
-
-  /**
-   * Whether a key as page events may go: Chromium finds no closed shadow root on the focused element the page agent
-   * names for it ({@link PageAgent.keyHosts}); false when that cannot be told.
+   * Whether a key as page events may go: Chromium finds no closed shadow root, which the page agent cannot see into, on
+   * the focused element the page agent names for it ({@link PageAgent.keyHosts}); false when that cannot be told.
    */
   async function keyClear(context: number): Promise<boolean> {
     try {
       const listId = await evaluateIn(context, '__mlx.keyHosts()', { byValue: false });
       if (typeof listId !== 'string') return false;
-      return (await closedRoots(listId))?.every((closed) => !closed) === true;
+      const ids: string[] = [];
+      try {
+        const listed = await send<{ result?: Array<{ name: string; value?: { objectId?: string; value?: unknown } }> }>(
+          'Runtime.getProperties',
+          { objectId: listId, ownProperties: true },
+        );
+        let length = -1;
+        for (const property of listed.result ?? []) {
+          const id = property.value?.objectId;
+          if (property.name === 'length') length = Number(property.value?.value);
+          else if (id !== undefined && property.name === String(ids.length)) ids.push(id);
+        }
+        if (ids.length !== length) return false;
+        const nodes = await Promise.all(
+          ids.map((objectId) =>
+            send<{ node?: { shadowRoots?: Array<{ shadowRootType?: string }> } }>('DOM.describeNode', {
+              objectId,
+              depth: 0,
+            }),
+          ),
+        );
+        return nodes.every(
+          (described) => !(described.node?.shadowRoots ?? []).some((root) => root.shadowRootType === 'closed'),
+        );
+      } finally {
+        for (const objectId of [listId, ...ids])
+          void send('Runtime.releaseObject', { objectId }).catch(() => undefined);
+      }
     } catch {
       return false;
-    }
-  }
-
-  /**
-   * For each element the page agent names on the way from Chromium's hit `objectId` to the target `ref`
-   * ({@link PageAgent.hitHosts}), whether Chromium finds a closed shadow root on it; empty when it names none, null
-   * when that cannot be told.
-   */
-  async function hitRoots(objectId: string, ref: number): Promise<boolean[] | null> {
-    try {
-      const listed = await send<EvalResult>('Runtime.callFunctionOn', {
-        objectId,
-        functionDeclaration: 'function (ref) { return __mlx.hitHosts(ref, this); }',
-        arguments: [{ value: ref }],
-        returnByValue: false,
-      });
-      if (listed.exceptionDetails !== undefined) return null;
-      const listId = listed.result?.objectId;
-      if (listId === undefined) return listed.result?.value === null ? [] : null;
-      return await closedRoots(listId);
-    } catch {
-      return null;
     }
   }
 
@@ -1263,18 +1232,15 @@ export function createDriver(deps: DriverDeps): Driver {
     }).catch(() => null);
     const objectId = resolved?.object?.objectId;
     if (objectId === undefined) return CLICK_ELSEWHERE_REASON;
-    // A closed shadow root on the way up to the target may slot the node in under a control of its own.
-    const roots = await hitRoots(objectId, ref);
     const check = async (): Promise<PointResult> => {
       const result = await send<EvalResult>('Runtime.callFunctionOn', {
         objectId,
-        functionDeclaration: 'function (ref, x, y, next, held) { return __mlx.hits(ref, x, y, next, this, held); }',
+        functionDeclaration: 'function (ref, x, y, next) { return __mlx.hits(ref, x, y, next, this); }',
         arguments: [
           { value: ref },
           { value: docX - scrolled.pageX },
           { value: docY - scrolled.pageY },
           { value: control.next },
-          { value: roots },
         ],
         returnByValue: true,
       });

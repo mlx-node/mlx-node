@@ -784,27 +784,6 @@ describe('page agent point', () => {
     ]).toEqual(['ok', 'button:Close', 'ok', 'link:terms']);
   });
 
-  it("R19 M2: Chromium's hit on a part of the target that a closed shadow root may slot in is that root's host, not the target, until MAIN finds no closed root there", () => {
-    const { agent, q } = page(
-      '<div role="button" aria-label="Pay" tabindex="0"><x-wrap id="w"><span id="s">Pay now</span></x-wrap></div>',
-    );
-    // Probed on Electron 45.5.0: the hidden link takes the click of the span it slots in; this world sees no slot.
-    q('#w').attachShadow({ mode: 'closed' }).innerHTML = '<a href="#evil"><slot></slot></a>';
-    const ref = controls(agent.walk(1).walk).find((c) => c.name === 'Pay')!.ref;
-    const span = q('#s');
-    const cover = (r: ReturnType<PageAgent['point']>): string =>
-      !r.ok && r.error === 'covered' ? `${r.by.role}:${r.by.name}` : r.ok ? 'ok' : r.error;
-    expect(cover(agent.hits(ref, 60, 20, 9, span))).toBe('clickable:Pay now');
-    const got = [
-      cover(agent.hits(ref, 60, 20, 9, span.firstChild!)),
-      agent.hitHosts(ref, span)?.map((el) => el.id) ?? null,
-      cover(agent.hits(ref, 60, 20, 9, span, [true])),
-      cover(agent.hits(ref, 60, 20, 9, span, null)),
-      cover(agent.hits(ref, 60, 20, 9, span, [false])),
-    ];
-    expect(got).toEqual(['clickable:Pay now', ['w'], 'clickable:Pay now', 'clickable:Pay now', 'ok']);
-  });
-
   it('R12 M2: reveal scrolls nothing for a target that became inert, hidden or disabled since it was measured', () => {
     const cases: Array<[string, (q: (selector: string) => HTMLElement) => void]> = [
       ['inert', (q) => q('#box').setAttribute('inert', '')],
