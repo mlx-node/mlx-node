@@ -194,7 +194,7 @@ function clearAgentSession(partition: string): Promise<void> {
 }
 
 /** The CDP driver of a newly bound agent guest. */
-function startDriver(guest: WebContents, mode: () => 'chat' | 'work'): Driver {
+function startDriver(guest: WebContents, owner: BrowserWindow, mode: () => 'chat' | 'work'): Driver {
   const debuggerOf = guest.debugger;
   try {
     debuggerOf.attach('1.3');
@@ -223,6 +223,7 @@ function startDriver(guest: WebContents, mode: () => 'chat' | 'work'): Driver {
         return index < 0 ? null : (history.getEntryAtIndex(index)?.url ?? null);
       },
       goBack: () => guest.navigationHistory.goBack(),
+      windowActive: () => !owner.isDestroyed() && owner.isFocused(),
     },
     mode,
     dark: () => nativeTheme.shouldUseDarkColors,
@@ -736,7 +737,7 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
       }
       const bound = agentTabs.attach(
         (pending) => guest.session === session.fromPartition(pending),
-        (pending) => startDriver(guest, () => agentMode(pending.partition) ?? 'chat'),
+        (pending) => startDriver(guest, created, () => agentMode(pending.partition) ?? 'chat'),
       );
       guardAgentGuest(guest, created.webContents, created, bound, () => agentMode(partition) ?? 'chat');
     });

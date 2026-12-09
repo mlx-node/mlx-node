@@ -112,8 +112,12 @@ export interface PageAgent {
    * `typed`: the ref a type just wrote into; null, and `pageKey` refuses, once the page moved the focus off it.
    */
   keyTarget(typed?: number): Element | null;
-  /** The focus is still on the element the last {@link keyTarget} named, so a real key sent now reaches it. */
-  keyStill(): boolean;
+  /**
+   * Where the focus is against the element the last {@link keyTarget} named: `moved` off it; `blurred` on it in a
+   * document that lost the window's focus (another tab or the app took it; it keeps its active element), where a real
+   * key goes elsewhere unless no page of the window has the focus; `focused` on it, so a real key sent now reaches it.
+   */
+  keyStill(): 'focused' | 'blurred' | 'moved';
   quiet(ms: number, cap: number): Promise<boolean>;
   /** The document's HTML and text, with its id, address and title read in the same run. */
   html(): PageRead;
@@ -1112,8 +1116,9 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return keyNamed;
   }
 
-  function keyStill(): boolean {
-    return keyNamed !== null && keyFocus() === keyNamed;
+  function keyStill(): 'focused' | 'blurred' | 'moved' {
+    if (keyNamed === null || keyFocus() !== keyNamed) return 'moved';
+    return document.hasFocus() ? 'focused' : 'blurred';
   }
 
   function keyFocus(): Element | null {

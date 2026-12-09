@@ -426,6 +426,7 @@ function fakePage(over: Partial<GuestPage> = {}): GuestPage {
     canGoBack: () => false,
     backUrl: () => null,
     goBack: () => undefined,
+    windowActive: () => true,
     ...over,
   };
 }
@@ -538,8 +539,8 @@ function heldCdp(
     point?: unknown;
     hits?: unknown;
     keyTarget?: string | null;
-    /** Whether the focus is still on the element `keyTarget` named; the test changes it as the page moves the focus. */
-    keyStill?: boolean;
+    /** Where the focus is against the element `keyTarget` named; the test changes it as the page moves the focus. */
+    keyStill?: 'focused' | 'blurred' | 'moved';
     shadowRoots?: string[];
     /** The page agent's read of the document it runs in; its address and title default to the fake page's. */
     read?: { html: string; text: string; url?: string; title?: string; htmlCut?: boolean; textCut?: boolean };
@@ -591,7 +592,7 @@ function heldCdp(
       const id = answers.keyTarget === undefined ? 'focus-1' : answers.keyTarget;
       return id === null ? { result: { value: null } } : { result: { objectId: id } };
     }
-    if (expression === '__mlx.keyStill()') return { result: { value: answers.keyStill ?? true } };
+    if (expression === '__mlx.keyStill()') return { result: { value: answers.keyStill ?? 'focused' } };
     if (expression.startsWith('__mlx.pageKey(')) return { result: { value: answers.pageKey ?? { done: 'keys' } } };
     if (expression.startsWith('__mlx.quiet(') && answers.quietError !== undefined) {
       return { exceptionDetails: { text: answers.quietError } };
@@ -1627,14 +1628,14 @@ describe('a real key goes only to a document of the page itself', () => {
   const isKey = (s: { method: string }): boolean => s.method === 'Input.dispatchKeyEvent';
 
   it('presses no Enter when the focus moves into a frame of another site while the focused node is described', async () => {
-    const answers: { keyStill?: boolean } = {};
+    const answers: { keyStill?: 'focused' | 'blurred' | 'moved' } = {};
     const { cdp, sent, hold, was } = heldCdp(answers);
     const release = hold((method) => method === 'DOM.describeNode');
     const keyDone = vi.fn();
     const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
     const pending = driver.run(press, fakeControl({ focus: async () => 'f-1', keyDone }));
     await vi.waitFor(() => expect(sent.some((s) => s.method === 'DOM.describeNode')).toBe(true));
-    answers.keyStill = false;
+    answers.keyStill = 'moved';
     release();
     expect(await pending).toMatchObject({ ok: false, code: 'not-clickable', reason: elsewhere });
     expect(was('Input.dispatchKeyEvent')).toBe(false);
@@ -1642,13 +1643,13 @@ describe('a real key goes only to a document of the page itself', () => {
   });
 
   it('sends no key up once the key down moved the focus, and answers the key as pressed', async () => {
-    const answers: { keyStill?: boolean } = {};
+    const answers: { keyStill?: 'focused' | 'blurred' | 'moved' } = {};
     const { cdp, sent, hold } = heldCdp(answers);
     const release = hold((method, params) => method === 'Input.dispatchKeyEvent' && params.type === 'keyDown');
     const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
     const pending = driver.run(press, fakeControl({ focus: async () => 'f-1' }));
     await vi.waitFor(() => expect(sent.some(isKey)).toBe(true));
-    answers.keyStill = false;
+    answers.keyStill = 'moved';
     release();
     expect(await pending).toMatchObject({ ok: true });
     expect(sent.filter(isKey).map((s) => s.params.type)).toEqual(['keyDown']);
@@ -1756,6 +1757,121 @@ describe('P-1: the Enter of a type goes only to the field the text went into', (
     const events = await twoForms(false, async () => null);
     expect(events.reply).toMatchObject({ ok: true, page: { pressed: 'Enter' } });
     expect(events.submits).toEqual(['a']);
+  });
+});
+
+describe('R8 P-1: a real key goes only while the page of the tab owns the focus', () => {
+  /**
+   * A search form under the real page agent on a happy-dom page, its field focused. `hold(match)` keeps the next
+   * command `match` takes until its release runs. `blur()` takes the focus from the document and leaves its active
+   * element as it was, as a page does when another tab of the window takes the focus. `windowActive`: what MAIN knows
+   * of the window.
+   */
+  function focusedField(windowActive: boolean) {
+    const win = new Window({ url: 'https://example.com/' });
+    win.document.body.innerHTML = '<form id="a"><input id="q" aria-label="Search"><button>Search</button></form>';
+    let owns = true;
+    (win.document as unknown as { hasFocus(): boolean }).hasFocus = () => owns;
+    const measure: Measure = {
+      box: () => ({ left: 10, top: 10, width: 100, height: 20 }),
+      view: () => ({ w: 1000, h: 800, x: 0, y: 0 }),
+      shown: () => true,
+      cursor: () => 'auto',
+      at: () => null,
+      reveal: () => undefined,
+      scrolls: () => false,
+    };
+    let agent: PageAgent | null = null;
+    const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const holds: Array<{ match: (method: string, params: Record<string, unknown>) => boolean; until: Promise<void> }> =
+      [];
+    const send = async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
+      sent.push({ method, params });
+      const at = holds.findIndex((h) => h.match(method, params));
+      if (at !== -1) await holds.splice(at, 1)[0]!.until;
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+      if (method !== 'Runtime.evaluate') return {};
+      const expression = String(params.expression);
+      if (expression.includes('globalThis.__mlx =')) {
+        agent = pageAgent(win as unknown as globalThis.Window & typeof globalThis, PAGE_CAPS, measure);
+        return { result: { value: agent.doc } };
+      }
+      if (expression.startsWith('__mlx.quiet(')) return { result: { value: true } };
+      // oxlint-disable-next-line no-implied-eval -- runs MAIN's expression on the page agent, as the isolated world does.
+      const ran = new Function('__mlx', `return ${expression};`)(agent) as unknown;
+      if (params.returnByValue === false) return { result: ran === null ? { value: null } : { objectId: 'node-1' } };
+      return { result: { value: ran } };
+    };
+    const driver = createDriver({
+      cdp: { send, sendNow: send, ready: async () => undefined },
+      page: fakePage({ windowActive: () => windowActive }),
+      mode: () => 'chat',
+      dark: () => false,
+    });
+    const hold = (match: (method: string, params: Record<string, unknown>) => boolean): (() => void) => {
+      let release!: () => void;
+      holds.push({ match, until: new Promise((resolve) => (release = resolve)) });
+      return () => release();
+    };
+    const focusField = (): void => (win.document.querySelector('#q') as unknown as HTMLElement).focus();
+    const keys = (): unknown[] => sent.filter((s) => s.method === 'Input.dispatchKeyEvent').map((s) => s.params.type);
+    return { driver, sent, hold, keys, focusField, blur: () => (owns = false) };
+  }
+
+  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+  const described = (method: string): boolean => method === 'DOM.describeNode';
+
+  it('R8 P-1: presses no Enter when the page lost the focus while the focused node was described', async () => {
+    const page = focusedField(true);
+    page.focusField();
+    const release = page.hold(described);
+    const keyDone = vi.fn();
+    const pending = page.driver.run(press, fakeControl({ focus: async () => 'f-1', keyDone }));
+    await vi.waitFor(() => expect(page.sent.some((s) => described(s.method))).toBe(true));
+    page.blur();
+    release();
+    expect(await pending).toMatchObject({ ok: false, code: 'not-clickable', reason: KEY_ELSEWHERE_REASON });
+    expect(page.keys()).toEqual([]);
+    expect(keyDone).toHaveBeenCalledWith('f-1');
+  });
+
+  it('R8 P-1: types but presses no Enter when the page lost the focus while the typed field was described', async () => {
+    const page = focusedField(true);
+    const control = fakeControl();
+    const listed = await page.driver.run(snapshot, control);
+    const search = listed.walk?.items.find((item) => item.t === 'c' && item.name === 'Search');
+    if (search === undefined || search.t !== 'c') throw new Error('no search field');
+    const release = page.hold(described);
+    const pending = page.driver.run(
+      { kind: 'type', ref: search.ref, text: 'cats', press: 'Enter', origin: 'https://example.com' },
+      fakeControl({ next: control.next, focus: async () => 'f-1' }),
+    );
+    await vi.waitFor(() => expect(page.sent.some((s) => described(s.method))).toBe(true));
+    page.blur();
+    release();
+    expect(await pending).toMatchObject({ ok: true, page: { target: { name: 'Search' }, pressed: null } });
+    expect(page.keys()).toEqual([]);
+  });
+
+  it('R8 P-1: sends no key up once the page lost the focus after the key down', async () => {
+    const page = focusedField(true);
+    page.focusField();
+    const release = page.hold((method, params) => method === 'Input.dispatchKeyEvent' && params.type === 'keyDown');
+    const pending = page.driver.run(press, fakeControl({ focus: async () => 'f-1' }));
+    await vi.waitFor(() => expect(page.keys()).toEqual(['keyDown']));
+    page.blur();
+    release();
+    expect(await pending).toMatchObject({ ok: true });
+    expect(page.keys()).toEqual(['keyDown']);
+  });
+
+  it('R8 P-1: still presses Enter while the window is not the active one, where no page owns the focus', async () => {
+    const page = focusedField(false);
+    page.focusField();
+    page.blur();
+    expect(await page.driver.run(press, fakeControl({ focus: async () => 'f-1' }))).toMatchObject({ ok: true });
+    expect(page.keys()).toEqual(['keyDown', 'keyUp']);
   });
 });
 
