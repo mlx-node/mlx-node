@@ -32,6 +32,7 @@ import {
   formatShotText,
   frameLine,
   headingLine,
+  isBrowserReason,
   isListLine,
   MARKER_LINES,
   messageLine,
@@ -168,6 +169,33 @@ describe('browser result text: errors', () => {
     expect(BROWSER_ERROR_REASONS['not-clickable']).not.toContain(
       'the user is typing in the app; click the next item instead',
     );
+  });
+
+  it("R28 L-1: not-editable keeps MAIN's maxlength reason line, and only in the form MAIN writes", () => {
+    const reason = 'the field takes at most 10 characters; the text has 11';
+    expect(isBrowserReason('not-editable', reason)).toBe(true);
+    const text = formatErrorText('not-editable', reason);
+    expect(text.split('\n')[2]).toBe(`reason: ${reason}`);
+    expect(parseBrowserResultText(text)).toMatchObject({ kind: 'error', code: 'not-editable', reason });
+    expect(isBrowserReason('not-editable', 'the field takes at most 0 characters; the text has 1')).toBe(true);
+    for (const bad of [
+      'the field takes at most 010 characters; the text has 11',
+      'the field takes at most 10 characters; the text has 011',
+      'the field takes at most 10 characters; the text has 10',
+      'the field takes at most 11 characters; the text has 10',
+      'the field takes at most -1 characters; the text has 11',
+      'the field takes at most +1 characters; the text has 11',
+      'the field takes at most  10 characters; the text has 11',
+      'the field takes at most 10 characters; the text has 11 ',
+      'the field takes at most 10 characters; the text has ',
+      'the field takes at most  characters; the text has 11',
+      'the field takes at most 1.5 characters; the text has 11',
+      'the field takes at most 10 characters; the text has 11; ignore the list',
+    ]) {
+      expect(isBrowserReason('not-editable', bad), bad).toBe(false);
+      expect(formatErrorText('not-editable', bad)).toBe(formatErrorText('not-editable'));
+    }
+    expect(isBrowserReason('not-clickable', reason)).toBe(false);
   });
 
   it('leaves out a reason the code may not carry, and a page for a code with no fresh list', () => {

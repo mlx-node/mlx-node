@@ -79,7 +79,10 @@ export const TAB_REPLACED_REASON = 'the tab was closed or replaced; take a new s
 /** The `reason:` of `off` for a call whose frame names no tool call id: the agent is older than the app. */
 export const AGENT_UPDATE_REASON = 'the agent needs an update';
 
-/** The fixed `reason:` words of each code that has them; `not-clickable` and `load-failed` also take the forms below. */
+/**
+ * The fixed `reason:` words of each code that has them; `not-clickable`, `not-editable` and `load-failed` also take the
+ * forms below.
+ */
 export const BROWSER_ERROR_REASONS: Readonly<Partial<Record<BrowserErrorCode, readonly string[]>>> = {
   off: [AGENT_UPDATE_REASON],
   'not-clickable': [
@@ -615,10 +618,25 @@ function isNetError(text: string): boolean {
   return true;
 }
 
+const TOO_LONG_HEAD = 'the field takes at most ';
+const TOO_LONG_MIDDLE = ' characters; the text has ';
+
+/** MAIN's `textTooLongReason(max, length)`: a text longer than the field's `maxlength`, so `length` is over `max`. */
+function isTooLongReason(reason: string): boolean {
+  if (!reason.startsWith(TOO_LONG_HEAD)) return false;
+  const maxDigits = digitsAt(reason, TOO_LONG_HEAD.length);
+  const at = TOO_LONG_HEAD.length + maxDigits.length;
+  if (!reason.startsWith(TOO_LONG_MIDDLE, at)) return false;
+  const max = readCount(maxDigits);
+  const length = readCount(reason.slice(at + TOO_LONG_MIDDLE.length));
+  return max !== null && length !== null && length > max;
+}
+
 /** Whether `reason` is one the code may carry. */
 export function isBrowserReason(code: BrowserErrorCode, reason: string): boolean {
   if (BROWSER_ERROR_REASONS[code]?.includes(reason) === true) return true;
   if (code === 'load-failed') return isNetError(reason);
+  if (code === 'not-editable') return isTooLongReason(reason);
   if (code === 'not-clickable' && reason.startsWith('covered by ')) {
     const target = readTarget(reason, 'covered by '.length);
     return (

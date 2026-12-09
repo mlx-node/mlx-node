@@ -59,6 +59,7 @@ import {
   SENT_TIMEOUT_REASON,
   TAB_IN_APP_REASON,
   TEXT_NOT_TAKEN_REASON,
+  textTooLongReason,
 } from '../src/main/agent-tabs/driver.js';
 import { KEY_TABLE, keyEvents } from '../src/main/agent-tabs/keys.js';
 import * as limits from '../src/main/agent-tabs/limits.js';
@@ -3096,6 +3097,7 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
       expect(typed.seen).toEqual([]);
       expect(typed.page.keys()).toEqual([]);
     }
+    expect(isBrowserReason('not-editable', textTooLongReason(10, 11))).toBe(true);
   });
 
   it('R28 L-1: maxlength bypass: a text as long as the limit still types and presses Enter', async () => {
