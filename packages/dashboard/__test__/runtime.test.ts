@@ -8,7 +8,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MessageChannel } from 'node:worker_threads';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import type { MainApiContext, WorkerApiContext } from '../src/api/context.js';
 import { dispatchMain, dispatchWorker, routeThreadFor } from '../src/api/dispatch.js';
@@ -262,9 +262,8 @@ describe('dashboard runtime — Password book', () => {
         return Promise.resolve({ kind: 'ok' });
       },
     });
-    const settled = async (count: number): Promise<void> => {
-      for (let i = 0; i < 200 && captures.length < count; i += 1) await new Promise((r) => setImmediate(r));
-    };
+    const settled = (count: number): Promise<void> =>
+      vi.waitFor(() => expect(captures.length).toBeGreaterThanOrEqual(count), { timeout: 5_000 });
     try {
       await settled(1);
       expect(captures).toEqual([{ on: true, neverSave: [] }]);
@@ -444,9 +443,7 @@ describe('dashboard runtime — Password book', () => {
         },
         { timeoutMs: 180_000 },
       );
-      for (let i = 0; i < 400 && !peeked.some((request) => request.op === 'fill'); i += 1) {
-        await new Promise((r) => setImmediate(r));
-      }
+      await vi.waitFor(() => expect(peeked.some((request) => request.op === 'fill')).toBe(true), { timeout: 5_000 });
       expect(peeked.filter((request) => request.op !== 'capture').map((request) => request.op)).toEqual(['fill']);
       client.close();
       expect(await withDeadline(pending, 4_000)).toEqual({
@@ -508,9 +505,7 @@ describe('dashboard runtime — Password book', () => {
         },
         { timeoutMs: 400_000 },
       );
-      for (let i = 0; i < 400 && !peeked.some((request) => request.op === 'make'); i += 1) {
-        await new Promise((r) => setImmediate(r));
-      }
+      await vi.waitFor(() => expect(peeked.some((request) => request.op === 'make')).toBe(true), { timeout: 5_000 });
       expect(peeked.filter((request) => request.op !== 'capture').map((request) => request.op)).toEqual(['make']);
       client.close();
       expect(await withDeadline(pending, 4_000)).toEqual({
@@ -600,7 +595,6 @@ describe('dashboard runtime — Password book', () => {
       },
     });
     const hosts = async (): Promise<string[]> => {
-      for (let i = 0; i < 50; i += 1) await new Promise((r) => setImmediate(r));
       const res = await withDeadline(wired.call({ method: 'GET', path: '/api/onepassword/book' }), 10_000);
       return res !== 'HUNG' && res.ok
         ? (res.body as PasswordBookState).keys.map((key) => (key.use.kind === 'remote' ? key.use.hostId : ''))
@@ -613,17 +607,22 @@ describe('dashboard runtime — Password book', () => {
       expect(
         wired.setRemoteState({ ...defaultUnavailableRemoteState(), available: true, savedHosts: [host('lab')] }),
       ).toBe(true);
-      expect(await hosts()).toEqual(['lab']);
+      await vi.waitFor(async () => expect(await hosts()).toEqual(['lab']), { timeout: 5_000 });
       const link = { account: 'Personal', vaultId: 'v1', itemId: 'token-1', sectionId: null, fieldId: 'credential' };
-      expect(remoteCalls).toEqual([{ action: 'set-token-link', hostId: 'lab', link }]);
-      // MAIN now holds the book's link: nothing more to send.
+      const sent = { action: 'set-token-link', hostId: 'lab', link };
+      expect(remoteCalls).toEqual([sent]);
+      // MAIN now holds the book's link: nothing more to send for it. The clear of a link no key names ends that pass.
       wired.setRemoteState({
         ...defaultUnavailableRemoteState(),
         available: true,
-        savedHosts: [{ ...host('lab'), tokenLink: link }, host('studio')],
+        savedHosts: [
+          { ...host('lab'), tokenLink: link },
+          { ...host('studio'), tokenLink: { ...link, itemId: 'token-9' } },
+        ],
       });
+      const cleared = { action: 'set-token-link', hostId: 'studio', link: null };
+      await vi.waitFor(() => expect(remoteCalls).toEqual([sent, cleared]), { timeout: 5_000 });
       expect(await hosts()).toEqual(['lab']);
-      expect(remoteCalls).toHaveLength(1);
     } finally {
       expect(await withDeadline(wired.close(), 10_000)).not.toBe('HUNG');
     }

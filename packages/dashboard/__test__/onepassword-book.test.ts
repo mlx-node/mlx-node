@@ -70,13 +70,13 @@ function storePath(): string {
 
 const tick = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
-/** Lets promise chains and file I/O run until `check` holds. */
+/** Lets promise chains and file I/O run until `check` holds, for at most 5 s; `vi.waitFor` would move fake clocks. */
 async function until(check: () => boolean): Promise<void> {
-  for (let i = 0; i < 500; i += 1) {
-    if (check()) return;
+  const end = performance.now() + 5_000;
+  while (!check()) {
+    if (performance.now() > end) throw new Error('condition never held');
     await tick();
   }
-  throw new Error('condition never held');
 }
 
 type Site = OnePasswordHelperItem['websites'][number];

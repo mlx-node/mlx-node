@@ -10,7 +10,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, describe, expect, expectTypeOf, it } from 'vite-plus/test';
+import { afterEach, describe, expect, expectTypeOf, it, vi } from 'vite-plus/test';
 
 import type { MainApiContext } from '../src/api/context.js';
 import { dispatchMain } from '../src/api/dispatch.js';
@@ -600,7 +600,7 @@ describe('make', () => {
       },
     });
     const pending = service.make(input, call.signal);
-    for (let i = 0; i < 50 && sent.length === 0; i += 1) await new Promise((r) => setImmediate(r));
+    await vi.waitFor(() => expect(sent).toHaveLength(1), { timeout: 5_000 });
     call.abort();
     expect(sent).toEqual([
       { op: 'make', ...input },
@@ -695,14 +695,11 @@ describe('capture', () => {
     });
     const first = service.syncCapture();
     const second = service.syncCapture();
-    const turn = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
-    for (let i = 0; i < 50 && sent.length === 0; i += 1) await turn();
-    for (let i = 0; i < 10; i += 1) await turn();
-    expect(sent).toHaveLength(1);
+    // Not chained, the second push would go out in the same turn as the first: both wait on the one book read.
+    await vi.waitFor(() => expect(sent).toHaveLength(1), { timeout: 5_000 });
     answers.shift()?.();
     await first;
-    for (let i = 0; i < 50 && sent.length === 1; i += 1) await turn();
-    expect(sent).toHaveLength(2);
+    await vi.waitFor(() => expect(sent).toHaveLength(2), { timeout: 5_000 });
     answers.shift()?.();
     await second;
   });
