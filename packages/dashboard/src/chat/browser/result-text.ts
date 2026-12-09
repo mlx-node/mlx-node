@@ -46,7 +46,7 @@ export const BROWSER_ERROR_SENTENCES: Readonly<Record<BrowserErrorCode, string>>
   'no-option':
     'That dropdown has no option with this text. Type the whole text of one of its options, or its start: any option can be picked, not only the ones its line shows.',
   blocked:
-    'That address cannot be opened in the browser tab. Open an address the user gave, a search result, or a link on a page.',
+    'That address cannot be opened in the browser tab. Open an address the user gave, a search result, or a link from browser_read. To follow a link in the list, click its ref.',
   'load-failed': 'The page did not load. Check the address. You may try once more.',
   timeout: 'The page took too long to answer. Call browser_snapshot once to see where it is.',
   'consent-needed':

@@ -55,7 +55,12 @@ import type {
   BrowserControl,
   ReadStep,
 } from '../src/chat/browser/main-wire.js';
-import { coveredReason, formatReadText, parseBrowserResultText } from '../src/chat/browser/result-text.js';
+import {
+  BROWSER_ERROR_SENTENCES,
+  coveredReason,
+  formatReadText,
+  parseBrowserResultText,
+} from '../src/chat/browser/result-text.js';
 import type { GmailSource } from '../src/chat/gmail-account/source.js';
 import { chatPaths, type ChatPaths } from '../src/chat/paths.js';
 import { BROWSER_SKILL_FILE, HELP_SKILL_BUNDLE } from '../src/chat/skills/manifest.js';
@@ -498,6 +503,33 @@ describe('session params', () => {
       expect(rules).toContain('"changed: nothing" does not mean the step failed');
       expect(rules).toContain('Before you repeat a step that sends, buys, posts or deletes, check whether it went');
     }
+  });
+
+  it('R24 H-2: the open rule, the blocked sentence and the skill name only addresses the ledger learns; a listed link is clicked', () => {
+    const lines = (text: string): string =>
+      text
+        .split('\n')
+        .map((line) => line.trim())
+        .join(' ');
+    const skill = readFileSync(join(import.meta.dirname, '..', 'skills', 'own', 'portato', BROWSER_SKILL_FILE), 'utf8');
+    for (const images of [true, false]) {
+      const rules = lines(browserChatRules(images));
+      expect(rules).not.toContain('or a page showed');
+      expect(rules).toContain(
+        '- Open only an address the user wrote, a search result listed, or a link from browser_read. To follow a link in the list, click its ref.',
+      );
+    }
+    expect(BROWSER_ERROR_SENTENCES.blocked).toBe(
+      'That address cannot be opened in the browser tab. Open an address the user gave, a search result, or a link from browser_read. To follow a link in the list, click its ref.',
+    );
+    expect(skill).not.toContain('one from a page');
+    expect(skill).not.toContain('links on a page you read');
+    expect(skill).toContain(
+      '- Open only addresses the user gave, search results, links from browser_read, or http://localhost dev servers.\n  To follow a link in the list, click its ref.',
+    );
+    expect(skill).toContain(
+      '| blocked | Do not open that address. Use one the user gave, a search result or a link from browser_read. To follow a link in the list, click its ref. |',
+    );
   });
 
   it('no browser source, or one not listening yet, gives no mlx_browser and no key', async () => {
