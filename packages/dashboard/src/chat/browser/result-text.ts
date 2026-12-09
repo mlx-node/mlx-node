@@ -71,6 +71,8 @@ export const BROWSER_ERROR_SENTENCES: Readonly<Record<BrowserErrorCode, string>>
 
 /** The `reason:` of a call that its tab's close stopped; a Stop gives none. */
 export const TAB_CLOSED_REASON = 'the tab was closed';
+/** The `reason:` of a call its owner's run booked while the run waits (paused, failed, cancelled). */
+export const RUN_PAUSED_REASON = 'the run is paused';
 /** The `reason:` of `page-changed` for a click or type whose ref came from a tab that is gone: nothing was sent. */
 export const TAB_REPLACED_REASON = 'the tab was closed or replaced; take a new snapshot';
 /** The `reason:` of `off` for a call whose frame names no tool call id: the agent is older than the app. */
@@ -94,7 +96,7 @@ export const BROWSER_ERROR_REASONS: Readonly<Partial<Record<BrowserErrorCode, re
   ],
   'page-changed': [TAB_REPLACED_REASON],
   hidden: ['the tab is covered'],
-  stopped: [TAB_CLOSED_REASON],
+  stopped: [TAB_CLOSED_REASON, RUN_PAUSED_REASON],
   'no-window': ['the window shows another computer'],
   'browser-error': [
     'the tab did not start',

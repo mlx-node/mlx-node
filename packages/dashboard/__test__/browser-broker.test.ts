@@ -573,6 +573,27 @@ describe('browser broker: keys and grants', () => {
     expect(code(await s.ask(SNAP, s.key, fresh()))).toBe('page');
   });
 
+  it('R12 H-2 reason: a call a paused run booked says the run is paused, not only that the user stopped the browser', async () => {
+    const s = await setup('work');
+    const target = { endpoint: s.endpoint, key: s.key };
+    const reason = (reply: BrokerReply): string | null => {
+      const parsed = parseBrowserResultText(reply.text);
+      return parsed?.kind === 'error' && parsed.code === 'stopped' ? parsed.reason : 'not stopped';
+    };
+    s.allow(SNAP, 'run:r1');
+    expect(code(await s.ask(SNAP))).toBe('page');
+    const later = s.allow(SNAP, 'run:r1');
+    s.service.ownerWaits(s.key, 'run:r1');
+    expect(reason(await s.ask(SNAP, s.key, s.allow(SNAP, 'run:r1')))).toBe('the run is paused');
+    await reserveCall(target, 'f'.repeat(32), later, SNAP);
+    s.service.ownerResumes(s.key, 'run:r1');
+    expect(reason(await runCall(target, 'f'.repeat(32)))).toBe('the run is paused');
+    // A browser-bar stop says nothing about a pause.
+    s.service.ownerWaits(s.key, 'run:r1');
+    s.control.emit({ conv: 'c1', kind: 'stop', gen: 1, owners: ['run:r1'] });
+    expect(reason(await s.ask(SNAP, s.key, s.allow(SNAP, 'run:r1')))).toBeNull();
+  });
+
   it('R12 C-1 sweep: a run whose pause the host heard before the close event that names it stays stopped, saying the tab was closed', async () => {
     const s = await setup('work');
     s.allow(SNAP, 'run:r1');

@@ -33,7 +33,7 @@ import {
   replyLine,
   type BrokerReply,
 } from '../browser/broker-wire.js';
-import { formatErrorText, type BrowserErrorCode } from '../browser/result-text.js';
+import { formatErrorText, RUN_PAUSED_REASON, type BrowserErrorCode } from '../browser/result-text.js';
 import type { ChatMode } from '../types.js';
 
 /** `sun_path` holds 104 bytes on macOS (108 on Linux) with its trailing NUL: a path stays at or under this. */
@@ -478,7 +478,7 @@ export class BrowserBroker {
     session.booked.delete(ask.run);
     const { owner } = booking;
     if (session.stopped.has(owner)) return errorReply('stopped', session.stopped.get(owner) ?? null);
-    if (booking.paused) return errorReply('stopped');
+    if (booking.paused) return errorReply('stopped', RUN_PAUSED_REASON);
     const steps = (session.steps.get(owner) ?? 0) + 1;
     session.steps.set(owner, steps);
     if (steps > STEPS_MAX[session.mode]) return errorReply('step-limit');
