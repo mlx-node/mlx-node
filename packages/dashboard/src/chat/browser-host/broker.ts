@@ -8,8 +8,10 @@
  * owner (turn, wake or run) the call belongs to and carries the grant's stop generation; no other grant is ever
  * matched. A Stop after the allow therefore refuses the call at MAIN however late its booking comes. In its turn the
  * call runs by its booking only; a cancel drops exactly that booking, and a cancel before the booking was sent books
- * nothing and spends the grant (`retire`). A call with no grant is refused: a saved allow
- * rule (no ACP request reached the host) or a process that read the key from `ps eww` drives nothing.
+ * nothing and spends the grant (`retire`). A call with no grant is refused, so a saved allow rule (no ACP request
+ * reached the host) drives nothing. A process of the same user can read the key (`ps eww`) and, knowing a pending
+ * call's tool call id and arguments from the session's history, could take that one allowed call, and its result,
+ * before `mlx_browser` does; it cannot mint a grant or widen one.
  *
  * One endpoint per Control Panel run: a Unix domain socket `b-<random>.sock` in a 0700 folder of the app data, or, when
  * that path passes the ~104-byte `sun_path` limit, in a fresh 0700 folder under the system temp folder; on Windows a
