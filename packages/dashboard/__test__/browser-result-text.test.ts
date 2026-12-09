@@ -658,4 +658,18 @@ describe('browser result text: what browser_type takes', () => {
         expect(text, role).toContain(role);
     }
   });
+
+  it('R24 M-2: the not-editable sentence, the browser_type ref and the skill name listbox, as a list select takes a pick', () => {
+    const tool = TEXT_TOOL_DEFINITIONS.find((t) => t.name === 'browser_type') as unknown as {
+      inputSchema: { properties: { ref: { description: string } } };
+    };
+    const skill = readFileSync(
+      fileURLToPath(new URL('../skills/own/portato/skills/browser-tools/SKILL.md', import.meta.url)),
+      'utf8',
+    )
+      .split('\n')
+      .find((line) => line.startsWith('| not-editable |'));
+    for (const text of [BROWSER_ERROR_SENTENCES['not-editable'], tool.inputSchema.properties.ref.description, skill])
+      expect(text).toContain('listbox');
+  });
 });

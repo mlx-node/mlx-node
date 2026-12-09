@@ -67,7 +67,8 @@ export const TEXT_TOOL_DEFINITIONS = [
         ref: {
           type: 'string',
           maxLength: 12,
-          description: 'A ref like e3 of a textbox, searchbox, password, combobox or spinbutton (number field) item',
+          description:
+            'A ref like e3 of a textbox, searchbox, password, combobox, listbox or spinbutton (number field) item',
         },
         text: { type: 'string', maxLength: 2000, description: 'The text to type, or the option to pick' },
         press: {
