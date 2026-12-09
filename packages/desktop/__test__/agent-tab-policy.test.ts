@@ -31,6 +31,13 @@ import {
   TAB_CLOSED_REASON,
   TAB_REPLACED_REASON,
 } from '../../dashboard/src/chat/browser/result-text.js';
+import {
+  AGENT_TAB_MESSAGE,
+  applyAgentTabMessage,
+  onAgentTab,
+  showAgentTab,
+  webPaneSnapshot,
+} from '../../dashboard/ui/src/lib/web-view.js';
 import { readAgentTabRequest } from '../src/control-panel/browser-messages.js';
 import {
   blockReason,
@@ -4332,6 +4339,116 @@ describe("P-5: an open waits until Peek of the dashboard's live document listens
     link.ready(LOAD_A);
     await vi.advanceTimersByTimeAsync(0);
     expect(opens()).toBe(0);
+  });
+});
+
+describe('P-1: an agent tab whose guest went with Peek leaves the store', () => {
+  it('P-1: after a return from /welcome, which unmounts Peek, the transcript chip brings up the live tab of the next open, and no tab MAIN refuses to attach stays', async () => {
+    vi.useFakeTimers();
+    const win = new Window({ url: 'https://dashboard.invalid/' });
+    vi.stubGlobal('window', win);
+    try {
+      const LOAD = 'a'.repeat(32);
+      let tickets = 0;
+      let gen = 0;
+      let link: PeekLink | null = null;
+      const tabs = createAgentTabs({
+        window: () => 'ok',
+        send: (message) => link!.send(message),
+        emit: (event) => {
+          gen = event.gen;
+        },
+        ticket: () => (tickets++).toString(16).padStart(32, '0'),
+        clear: async () => undefined,
+      });
+      /** The guests of the `<webview>`s Peek shows, by ticket; the tickets MAIN refused. */
+      const guests = new Map<string, BoundTab>();
+      const refused: string[] = [];
+      let mounted = false;
+      /** Peek renders a `<webview>` for each agent tab of the store, which asks MAIN to attach with its ticket. */
+      const render = (): void => {
+        if (!mounted) return;
+        for (const tab of webPaneSnapshot().tabs) {
+          if (tab.kind !== 'agent' || guests.has(tab.ticket) || refused.includes(tab.ticket)) continue;
+          const partition = tabs.takeTicket(tab.ticket, CLAIM);
+          const bound =
+            partition === null
+              ? null
+              : tabs.attach(
+                  GUEST,
+                  (p) => p === partition,
+                  () => fakeDriver(async () => okReply()),
+                );
+          if (bound === null) refused.push(tab.ticket);
+          else guests.set(tab.ticket, bound);
+        }
+      };
+      link = createPeekLink(
+        (message) => {
+          // The preload posts MAIN's message into the dashboard's window.
+          win.dispatchEvent(
+            new win.MessageEvent('message', { data: { type: AGENT_TAB_MESSAGE, event: message }, source: win }),
+          );
+          queueMicrotask(render);
+        },
+        (ticket) => tabs.unclaimed(ticket),
+        (load) => tabs.documentGone(load),
+        () => tabs.windowGone(),
+      );
+      /** WebPane mounts: it listens, and its tabs' `<webview>`s render. */
+      const mount = (): (() => void) => {
+        const off = onAgentTab(applyAgentTabMessage);
+        mounted = true;
+        link!.ready(LOAD);
+        render();
+        return () => {
+          off();
+          mounted = false;
+          // Their `<webview>`s went with Peek: each guest is destroyed.
+          for (const guest of guests.values()) guest.gone();
+          guests.clear();
+        };
+      };
+      let ids = 0;
+      const open = async (owner: string): Promise<AgentTabReply> => {
+        ids += 1;
+        const answer = tabs.call(`call-${ids}`, {
+          conv: 'c1',
+          mode: 'chat',
+          owner,
+          gen,
+          op: { kind: 'open', url: 'https://example.com/' },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        return (await answer).reply;
+      };
+
+      link.loaded(LOAD);
+      let unmount = mount();
+      expect(await open('t1')).toMatchObject({ ok: true });
+      const first = [...guests.keys()];
+      expect(first).toHaveLength(1);
+
+      // Choose a model: /welcome has no shell, so Peek and its `<webview>`s unmount; then back to the chat.
+      unmount();
+      unmount = mount();
+      expect(await open('t2')).toMatchObject({ ok: true });
+      const live = [...guests.keys()];
+      expect(live).toHaveLength(1);
+      expect(live).not.toEqual(first);
+
+      showAgentTab('c1');
+      const pane = webPaneSnapshot();
+      const front = pane.tabs.find((tab) => tab.id === pane.active);
+      expect(front?.kind === 'agent' ? front.ticket : null).toBe(live[0]);
+      expect(pane.tabs.flatMap((tab) => (tab.kind === 'agent' ? [tab.ticket] : []))).toEqual(live);
+      expect(refused).toEqual([]);
+      unmount();
+      expect(webPaneSnapshot().tabs).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+      await win.happyDOM.close();
+    }
   });
 });
 
