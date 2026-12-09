@@ -9,9 +9,7 @@ import type {
   AgentTabAnswer,
   AgentTabErrorCode,
   AgentTabEvent,
-  AgentTabOp,
   AgentTabReply,
-  AgentTabRequest,
   AgentTabState,
   PageFacts,
 } from '@mlx-node/dashboard';
@@ -27,6 +25,8 @@ import {
   KEY_NOTICE_GAP_MS,
   NOTICE_URL_MAX_CHARS,
   opBudgetMs,
+  type TabOp,
+  type TabRequest,
 } from './limits.js';
 
 export interface AgentAction {
@@ -283,7 +283,7 @@ export interface AgentTabs {
    * One op of the Control Panel. Always answers, `stopped` for an op the Control Panel aborted; `admitted` when the
    * request's owner is an owner of the conversation's tab as it answers.
    */
-  call(id: string, request: AgentTabRequest): Promise<AgentTabAnswer>;
+  call(id: string, request: TabRequest): Promise<AgentTabAnswer>;
   abort(id: string): void;
   /** The Control Panel exited: in-flight ops end, every tab goes idle and stays for the next one. */
   childGone(): void;
@@ -821,7 +821,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
   function runOp(
     tab: Tab,
     turn: Turn,
-    op: AgentTabOp,
+    op: TabOp,
     deadline: number,
   ): { reply: Promise<AgentTabReply>; done: Promise<void> } {
     const bound = tab.bound;
@@ -851,14 +851,14 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
    * A call its owner's stop ended says why: `the tab was closed`, or nothing for Stop. `ran.tab` is set to the tab the
    * op runs on.
    */
-  async function run(id: string, request: AgentTabRequest, ran: { tab: number | null }): Promise<AgentTabReply> {
+  async function run(id: string, request: TabRequest, ran: { tab: number | null }): Promise<AgentTabReply> {
     const reply = await runCall(id, request, ran);
     if (reply.ok || reply.code !== 'stopped' || reply.reason !== null) return reply;
     const reason = tabs.get(request.conv)?.owners.stopped.get(request.owner) ?? null;
     return reason === null ? reply : { ...reply, reason };
   }
 
-  async function runCall(id: string, request: AgentTabRequest, ran: { tab: number | null }): Promise<AgentTabReply> {
+  async function runCall(id: string, request: TabRequest, ran: { tab: number | null }): Promise<AgentTabReply> {
     const { conv, owner, op } = request;
     const existing = tabs.get(conv);
     if (op.kind === 'release' || op.kind === 'end') {

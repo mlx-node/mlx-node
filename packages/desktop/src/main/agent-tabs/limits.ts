@@ -3,7 +3,26 @@
  * `dashboard/src/chat/browser/main-wire.ts` (a test pins them); MAIN does not import that file at run time.
  */
 
-import type { AgentTabOp } from '@mlx-node/dashboard';
+import type { AgentTabOp, AgentTabRequest } from '@mlx-node/dashboard';
+
+/** The role and name of a ref's item in the list the model was shown, exactly as the walk wrote them. */
+export interface SeenItem {
+  role: string;
+  name: string;
+}
+/**
+ * The ops as MAIN reads them: a click and a type carry `seen`, the item the model was shown for their ref, or null
+ * when it was shown none (main-wire.ts gains the same field with the Control Panel's half).
+ */
+export type TabOp =
+  | Exclude<AgentTabOp, { kind: 'click' | 'type' }>
+  | (Extract<AgentTabOp, { kind: 'click' | 'type' }> & { seen: SeenItem | null });
+export interface TabRequest extends Omit<AgentTabRequest, 'op'> {
+  op: TabOp;
+}
+/** A list item's role word and its name as the page agent writes them: the name cut at 200 characters. */
+export const ITEM_ROLE_MAX_CHARS = 32;
+export const ITEM_NAME_MAX_CHARS = 200;
 
 export const AGENT_TAB_ID_MAX_CHARS = 128;
 export const OP_BUDGET_MS = { open: 30_000, act: 20_000, look: 10_000, release: 2_000 } as const;

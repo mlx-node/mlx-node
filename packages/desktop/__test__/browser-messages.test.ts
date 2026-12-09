@@ -16,12 +16,7 @@ import { BrowserService } from '../../dashboard/src/chat/browser-host/service.js
 import { readRef, readText, TEXT_MAX_CHARS, type BrowserCall } from '../../dashboard/src/chat/browser/args.js';
 import { askBroker } from '../../dashboard/src/chat/browser/broker-client.js';
 import * as wire from '../../dashboard/src/chat/browser/main-wire.js';
-import type {
-  AgentTabEvent,
-  AgentTabOp,
-  AgentTabReply,
-  AgentTabRequest,
-} from '../../dashboard/src/chat/browser/main-wire.js';
+import type { AgentTabEvent, AgentTabReply } from '../../dashboard/src/chat/browser/main-wire.js';
 import { parseBrowserResultText } from '../../dashboard/src/chat/browser/result-text.js';
 import { BROWSER } from '../../dashboard/ui/src/lib/browser-strings.js';
 import { fill } from '../../dashboard/ui/src/lib/chat-strings.js';
@@ -41,28 +36,32 @@ import {
   readBrowserReplyMessage,
 } from '../src/control-panel/browser-messages.js';
 import * as limits from '../src/main/agent-tabs/limits.js';
+import type { TabOp, TabRequest } from '../src/main/agent-tabs/limits.js';
 
 afterEach(() => {
   vi.useRealTimers();
 });
 
 const ORIGIN = 'https://github.com';
-const OPS: AgentTabOp[] = [
+/** The item the model was shown for a ref. */
+const SEEN = { role: 'button', name: 'Resolve' };
+const OPS: TabOp[] = [
   { kind: 'open', url: 'https://example.com/a' },
   { kind: 'snapshot' },
   { kind: 'read' },
   { kind: 'screenshot' },
   { kind: 'scroll', direction: 'up' },
   { kind: 'back' },
-  { kind: 'click', ref: 12, origin: ORIGIN, tab: 1 },
-  { kind: 'type', ref: 3, text: 'usb c cable', press: 'Enter', origin: ORIGIN, tab: 4 },
-  { kind: 'type', ref: 3, text: '', press: null, origin: ORIGIN, tab: Number.MAX_SAFE_INTEGER },
+  { kind: 'click', ref: 12, origin: ORIGIN, tab: 1, seen: SEEN },
+  { kind: 'click', ref: 12, origin: ORIGIN, tab: 1, seen: null },
+  { kind: 'type', ref: 3, text: 'usb c cable', press: 'Enter', origin: ORIGIN, tab: 4, seen: SEEN },
+  { kind: 'type', ref: 3, text: '', press: null, origin: ORIGIN, tab: Number.MAX_SAFE_INTEGER, seen: null },
   { kind: 'press', key: 'Shift+Tab', origin: ORIGIN, tab: 2 },
   { kind: 'release' },
   { kind: 'close' },
 ];
 
-const request = (op: AgentTabOp, extra: Partial<AgentTabRequest> = {}): AgentTabRequest => ({
+const request = (op: TabOp, extra: Partial<TabRequest> = {}): TabRequest => ({
   conv: '0b7c',
   mode: 'chat',
   owner: 't-9',
@@ -128,7 +127,7 @@ describe('the call MAIN reads', () => {
   });
 
   it('hands on a fresh copy of what it read, not the posted object', () => {
-    const req = request({ kind: 'click', ref: 12, origin: ORIGIN, tab: 1 });
+    const req = request({ kind: 'click', ref: 12, origin: ORIGIN, tab: 1, seen: SEEN });
     const read = readBrowserCallMessage(call(req));
     if (read === null || read === 'invalid') throw new Error('not read');
     expect(read.request).not.toBe(req);
@@ -158,7 +157,7 @@ describe('the call MAIN reads', () => {
   });
 
   it('refuses a request of another shape', () => {
-    const op: AgentTabOp = { kind: 'snapshot' };
+    const op: TabOp = { kind: 'snapshot' };
     const bad: unknown[] = [
       { ...request(op), extra: true },
       { conv: '0b7c', mode: 'chat', op },
@@ -198,17 +197,17 @@ describe('the call MAIN reads', () => {
       { kind: 'open', url: 7 },
       { kind: 'scroll' },
       { kind: 'scroll', direction: 'left' },
-      { kind: 'click', ref: 12, tab: 1 },
-      { kind: 'click', ref: 0, origin: ORIGIN, tab: 1 },
-      { kind: 'click', ref: 1.5, origin: ORIGIN, tab: 1 },
-      { kind: 'click', ref: 1_000_000, origin: ORIGIN, tab: 1 },
-      { kind: 'click', ref: '12', origin: ORIGIN, tab: 1 },
-      { kind: 'click', ref: 12, origin: '', tab: 1 },
-      { kind: 'click', ref: 12, origin: ORIGIN, tab: 1, x: 1 },
-      { kind: 'type', ref: 3, text: 'a', origin: ORIGIN, tab: 1 },
-      { kind: 'type', ref: 3, text: 'a'.repeat(2001), press: null, origin: ORIGIN, tab: 1 },
-      { kind: 'type', ref: 3, text: 'a', press: 'enter', origin: ORIGIN, tab: 1 },
-      { kind: 'type', ref: 3, text: 5, press: null, origin: ORIGIN, tab: 1 },
+      { kind: 'click', ref: 12, tab: 1, seen: SEEN },
+      { kind: 'click', ref: 0, origin: ORIGIN, tab: 1, seen: SEEN },
+      { kind: 'click', ref: 1.5, origin: ORIGIN, tab: 1, seen: SEEN },
+      { kind: 'click', ref: 1_000_000, origin: ORIGIN, tab: 1, seen: SEEN },
+      { kind: 'click', ref: '12', origin: ORIGIN, tab: 1, seen: SEEN },
+      { kind: 'click', ref: 12, origin: '', tab: 1, seen: SEEN },
+      { kind: 'click', ref: 12, origin: ORIGIN, tab: 1, x: 1, seen: SEEN },
+      { kind: 'type', ref: 3, text: 'a', origin: ORIGIN, tab: 1, seen: SEEN },
+      { kind: 'type', ref: 3, text: 'a'.repeat(2001), press: null, origin: ORIGIN, tab: 1, seen: SEEN },
+      { kind: 'type', ref: 3, text: 'a', press: 'enter', origin: ORIGIN, tab: 1, seen: SEEN },
+      { kind: 'type', ref: 3, text: 5, press: null, origin: ORIGIN, tab: 1, seen: SEEN },
       { kind: 'press', key: 'enter', origin: ORIGIN },
       { kind: 'press', key: 'F5', origin: ORIGIN },
       { kind: 'press', key: 'Enter' },
@@ -216,10 +215,18 @@ describe('the call MAIN reads', () => {
       null,
     ];
     for (const op of bad)
-      expect(readBrowserCallMessage(call(request(op as AgentTabOp))), JSON.stringify(op)).toBe('invalid');
+      expect(readBrowserCallMessage(call(request(op as TabOp))), JSON.stringify(op)).toBe('invalid');
     expect(
       readAgentTabRequest(
-        request({ kind: 'type', ref: 999_999, text: 'a'.repeat(2000), press: 'Tab', origin: ORIGIN, tab: 1 }),
+        request({
+          kind: 'type',
+          ref: 999_999,
+          text: 'a'.repeat(2000),
+          press: 'Tab',
+          origin: ORIGIN,
+          tab: 1,
+          seen: SEEN,
+        }),
       ),
     ).not.toBeNull();
     for (const key of wire.BROWSER_KEYS)
@@ -228,38 +235,86 @@ describe('the call MAIN reads', () => {
 
   it('R9 C-1: takes a click or type only with the number of the tab its ref came from, a whole number from 1', () => {
     for (const tab of [undefined, null, 0, -1, 1.5, '1', Number.MAX_SAFE_INTEGER + 1]) {
-      const click = { kind: 'click', ref: 12, origin: ORIGIN, ...(tab === undefined ? {} : { tab }) };
+      const click = { kind: 'click', ref: 12, origin: ORIGIN, seen: SEEN, ...(tab === undefined ? {} : { tab }) };
       const type = {
         kind: 'type',
         ref: 3,
         text: 'a',
         press: null,
         origin: ORIGIN,
+        seen: SEEN,
         ...(tab === undefined ? {} : { tab }),
       };
-      expect(readAgentTabRequest(request(click as AgentTabOp)), `click ${String(tab)}`).toBeNull();
-      expect(readAgentTabRequest(request(type as AgentTabOp)), `type ${String(tab)}`).toBeNull();
+      expect(readAgentTabRequest(request(click as TabOp)), `click ${String(tab)}`).toBeNull();
+      expect(readAgentTabRequest(request(type as TabOp)), `type ${String(tab)}`).toBeNull();
     }
-    expect(readAgentTabRequest(request({ kind: 'click', ref: 12, origin: ORIGIN, tab: 7 }))?.op).toEqual({
+    expect(readAgentTabRequest(request({ kind: 'click', ref: 12, origin: ORIGIN, tab: 7, seen: SEEN }))?.op).toEqual({
       kind: 'click',
       ref: 12,
       origin: ORIGIN,
       tab: 7,
+      seen: SEEN,
     });
+  });
+
+  it('S-1: takes a click or type only with the item the model was shown for its ref, or null for none', () => {
+    const click = (seen: unknown): unknown => ({ kind: 'click', ref: 12, origin: ORIGIN, tab: 1, seen });
+    const type = (seen: unknown): unknown => ({
+      kind: 'type',
+      ref: 3,
+      text: 'a',
+      press: null,
+      origin: ORIGIN,
+      tab: 1,
+      seen,
+    });
+    const role = 'r'.repeat(limits.ITEM_ROLE_MAX_CHARS);
+    const name = 'n'.repeat(limits.ITEM_NAME_MAX_CHARS);
+    for (const seen of [null, SEEN, { role: 'clickable', name: '' }, { role, name }]) {
+      for (const op of [click(seen), type(seen)]) {
+        expect(readAgentTabRequest(request(op as TabOp))?.op, JSON.stringify(op)).toEqual(op);
+      }
+    }
+    const { seen: _, ...bare } = click(SEEN) as { seen: unknown };
+    const { seen: __, ...bareType } = type(SEEN) as { seen: unknown };
+    expect(readAgentTabRequest(request(bare as TabOp))).toBeNull();
+    expect(readAgentTabRequest(request(bareType as TabOp))).toBeNull();
+    for (const seen of [
+      undefined,
+      {},
+      { role: 'button' },
+      { name: 'Resolve' },
+      { role: '', name: 'Resolve' },
+      { role: `${role}r`, name: 'Resolve' },
+      { role: 'button', name: `${name}n` },
+      { role: 'button', name: 'Resolve', ref: 12 },
+      { role: 7, name: 'Resolve' },
+      { role: 'button', name: null },
+      ['button', 'Resolve'],
+      'button Resolve',
+    ]) {
+      for (const op of [click(seen), type(seen)]) {
+        expect(readAgentTabRequest(request(op as TabOp)), JSON.stringify(op)).toBeNull();
+      }
+    }
   });
 
   it('R18 H-1 dispatch: takes a press only with the number of the tab its grant named, a whole number from 1', () => {
     for (const tab of [undefined, null, 0, -1, 1.5, '1', Number.MAX_SAFE_INTEGER + 1]) {
       const press = { kind: 'press', key: 'Enter', origin: ORIGIN, ...(tab === undefined ? {} : { tab }) };
-      expect(readAgentTabRequest(request(press as AgentTabOp)), `press ${String(tab)}`).toBeNull();
+      expect(readAgentTabRequest(request(press as TabOp)), `press ${String(tab)}`).toBeNull();
     }
-    expect(
-      readAgentTabRequest(request({ kind: 'press', key: 'Enter', origin: ORIGIN, tab: 7 } as AgentTabOp))?.op,
-    ).toEqual({ kind: 'press', key: 'Enter', origin: ORIGIN, tab: 7 });
+    expect(readAgentTabRequest(request({ kind: 'press', key: 'Enter', origin: ORIGIN, tab: 7 } as TabOp))?.op).toEqual({
+      kind: 'press',
+      key: 'Enter',
+      origin: ORIGIN,
+      tab: 7,
+    });
   });
 
   it('takes every ref browser_click reads, e1 to e999999, as args.ts reads them', () => {
-    const clicked = (ref: number) => readAgentTabRequest(request({ kind: 'click', ref, origin: ORIGIN, tab: 1 }));
+    const clicked = (ref: number) =>
+      readAgentTabRequest(request({ kind: 'click', ref, origin: ORIGIN, tab: 1, seen: SEEN }));
     for (const ref of [0, 1, 999_999, 1_000_000]) {
       const main = clicked(ref) !== null;
       expect(readRef(ref) !== null, `ref ${ref}`).toBe(main);
@@ -271,7 +326,7 @@ describe('the call MAIN reads', () => {
 
   it('takes every text browser_type reads: code points, as args.ts counts them', () => {
     const typed = (text: string) =>
-      readAgentTabRequest(request({ kind: 'type', ref: 3, text, press: null, origin: ORIGIN, tab: 1 }));
+      readAgentTabRequest(request({ kind: 'type', ref: 3, text, press: null, origin: ORIGIN, tab: 1, seen: SEEN }));
     const longest = '\u{1F600}'.repeat(TEXT_MAX_CHARS);
     expect(readText(longest)).toBe(longest);
     expect(typed(longest)).not.toBeNull();
@@ -535,7 +590,7 @@ describe("the Control Panel's calls under the host's service", () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     /** MAIN's generation for c1; it answers a call below it never (the answer is lost), any other with a page. */
     let mainGen = 0;
-    const reached: AgentTabRequest[] = [];
+    const reached: TabRequest[] = [];
     const browser = createPanelBrowser((message) => {
       const call = readBrowserCallMessage(message);
       if (call === null || call === 'invalid') return;

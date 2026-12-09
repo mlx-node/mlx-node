@@ -83,7 +83,7 @@ export type PointResult =
 
 export type TypeResult =
   | { ok: true; picked: string | null; target: Target }
-  | { ok: false; error: 'gone' }
+  | { ok: false; error: 'gone' | 'renamed' }
   | { ok: false; error: 'not-editable' | 'disabled' | 'hidden' | 'no-option' | 'several' | 'not-taken'; target: Target }
   | { ok: false; error: 'covered'; by: { ref: number } & Target; target: Target; next: number };
 
@@ -127,8 +127,11 @@ export interface PageAgent {
    * watch was on. Ends the watch.
    */
   releasedAway(): boolean;
-  /** `next`: as for {@link point}, since a refusal can name what covers the field with a new ref. */
-  type(ref: number, text: string, next?: number): TypeResult;
+  /**
+   * `next`: as for {@link point}, since a refusal can name what covers the field with a new ref. `seen`: the role and
+   * name the model was shown for the ref; `renamed`, with nothing focused or written, when the field has others now.
+   */
+  type(ref: number, text: string, next: number, seen: { role: string; name: string }): TypeResult;
   /**
    * A key as page events; never a Tab, which as page events moves no focus. Enter in a form's text field submits as the
    * browser's own Enter would, unless the page cancels its key down or key press (`keys`), and `none` when the form's
@@ -154,11 +157,11 @@ export interface PageAgent {
   keyTarget(typed?: number): Element | null;
   /**
    * Where the focus is against the element the last {@link keyTarget} named, its typed field still in it: `moved` off
-   * it, or the typed field left it; `blurred` on it in a document that lost the focus (another tab, the app or another
-   * app took it; it keeps its active element), where a real key may go elsewhere; `focused` on it, so a real key sent
-   * now reaches it.
+   * it; `changed` on it while the typed field left it or has another role or name; `blurred` on it in a document that
+   * lost the focus (another tab, the app or another app took it; it keeps its active element), where a real key may go
+   * elsewhere; `focused` on it, so a real key sent now reaches it.
    */
-  keyStill(): 'focused' | 'blurred' | 'moved';
+  keyStill(): 'focused' | 'blurred' | 'moved' | 'changed';
   quiet(ms: number, cap: number): Promise<boolean>;
   /** The page's text and links as read steps, with its id, address and title read in the same run. */
   read(): PageRead;
@@ -347,8 +350,21 @@ export function pageAgent(
     return out;
   }
 
+  /** The Control Panel's white space (result-text.ts `isSpace`), so a name is cut where the list shows it. */
   function isSpace(code: number): boolean {
-    return code === 32 || (code >= 9 && code <= 13) || code === 0xa0 || code === 0x2028 || code === 0x2029;
+    return (
+      code === 0x20 ||
+      (code >= 0x09 && code <= 0x0d) ||
+      code === 0x85 ||
+      code === 0xa0 ||
+      code === 0x1680 ||
+      (code >= 0x2000 && code <= 0x200a) ||
+      code === 0x2028 ||
+      code === 0x2029 ||
+      code === 0x202f ||
+      code === 0x205f ||
+      code === 0x3000
+    );
   }
 
   function blank(text: string): boolean {
@@ -1398,12 +1414,13 @@ export function pageAgent(
     }
   }
 
-  function type(ref: number, value: string, start = 0): TypeResult {
+  function type(ref: number, value: string, start: number, seen: { role: string; name: string }): TypeResult {
     next = Math.max(next, start);
     typedAs = null;
     const el = find(ref);
     if (el === null) return { ok: false, error: 'gone' };
     const target = targetOf(el);
+    if (target.role !== seen.role || target.name !== seen.name) return { ok: false, error: 'renamed' };
     const why = unusable(el);
     if (why !== null) return refusal(why, target);
     const over = underModal(el, target);
@@ -1540,10 +1557,11 @@ export function pageAgent(
     return keyNamed;
   }
 
-  function keyStill(): 'focused' | 'blurred' | 'moved' {
+  function keyStill(): 'focused' | 'blurred' | 'moved' | 'changed' {
     const at = keyFocus();
+    if (keyNamed === null || at !== keyNamed) return 'moved';
     // The editing host can keep the focus while the page replaces or moves the typed field out of it.
-    if (keyNamed === null || at !== keyNamed || (keyTyped !== undefined && !onTyped(at, keyTyped))) return 'moved';
+    if (keyTyped !== undefined && !onTyped(at, keyTyped)) return 'changed';
     return document.hasFocus() ? 'focused' : 'blurred';
   }
 
@@ -1847,6 +1865,14 @@ export function pageAgent(
   ]);
   /** A main part or article with less text than this missed the page's text: the body is read instead. */
   const PART_MIN_CHARS = 200;
+  /** The starts of a computed `display` Chromium lays out as a block-level box (a flex or grid item is blockified). */
+  const BLOCK_DISPLAYS = ['block', 'flex', 'grid', 'flow-root', 'list-item', 'table'];
+
+  /** innerText puts a line break around a block-level box, where the words on either side do not join. */
+  function blockLevel(display: string): boolean {
+    for (const start of BLOCK_DISPLAYS) if (display.startsWith(start)) return true;
+    return false;
+  }
 
   /**
    * The page as steps for the Control Panel's Markdown, from the live flat tree as this world sees it: each text node
@@ -1862,6 +1888,12 @@ export function pageAgent(
     let chars = 0;
     let visits = 0;
     let cut = false;
+    const start = document.body ?? document.documentElement;
+    // Inside a pre the Control Panel writes no break at a block's start or end, so a block-level box there gives a
+    // `br` before the next text it holds, once text came before it in that pre.
+    let pres = 0;
+    let preWrote = false;
+    let preBreak = false;
     const deadline = win.performance.now() + caps.readWalkMs;
     interface Part {
       from: number;
@@ -1923,8 +1955,20 @@ export function pageAgent(
         const part = m.style(el, '::details-content');
         rest = part.display !== 'none' && part.contentVisibility !== 'hidden';
       }
-      const block = READ_TAGS.has(tag) ? (tag as ReadTag) : null;
+      const readTag = READ_TAGS.has(tag) ? (tag as ReadTag) : null;
+      const blockBox = !boxless && blockLevel(style.display);
+      // A table cell of CSS is read as a `td`: innerText puts a tab after it, not a line break.
+      const boxTag = style.display === 'table-cell' ? 'td' : 'div';
+      const block = readTag ?? (blockBox && pres === 0 && el !== start ? boxTag : null);
       if (block !== null && !push({ t: 'open', tag: block }, 0)) return;
+      if (pres > 0 && blockBox) preBreak = true;
+      if (tag === 'pre') {
+        if (pres === 0) {
+          preWrote = false;
+          preBreak = false;
+        }
+        pres += 1;
+      }
       let linked = false;
       // An `a` holds no shadow root, so a Range over it covers its flat-tree children.
       if (tag === 'a' && el.namespaceURI === XHTML && el.hasAttribute('href') && (!boxless || m.laid(el))) {
@@ -1956,9 +2000,19 @@ export function pageAgent(
         if (child !== null) visit(child, here);
         else if (node.nodeType === 3 && node.nodeValue !== null && node.nodeValue !== '' && here) {
           // White space between flex, grid or block items has no box, and holds the space between their words.
-          if (blank(node.nodeValue) || m.laid(node)) pushText(node.nodeValue);
+          const space = blank(node.nodeValue);
+          if (space || m.laid(node)) {
+            if (pres > 0 && !space) {
+              if (preBreak && preWrote) push({ t: 'open', tag: 'br' }, 0);
+              preBreak = false;
+              preWrote = true;
+            }
+            pushText(node.nodeValue);
+          }
         }
       }
+      if (tag === 'pre') pres -= 1;
+      if (pres > 0 && blockBox) preBreak = true;
       if (part !== null) {
         part.to = steps.length;
         part.whole = !cut;
@@ -1967,7 +2021,6 @@ export function pageAgent(
       if (block !== null) push({ t: 'close', tag: block }, 0);
     }
 
-    const start = document.body ?? document.documentElement;
     try {
       if (start !== null) visit(start, true);
     } catch (error) {

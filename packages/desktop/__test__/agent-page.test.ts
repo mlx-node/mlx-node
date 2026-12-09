@@ -9,6 +9,8 @@ import {
   type Walk,
   type WalkItem,
 } from '../../dashboard/src/chat/browser/main-wire.js';
+import { cleanLine } from '../../dashboard/src/chat/browser/result-text.js';
+import { stepsText } from '../../dashboard/src/chat/web/html-text.js';
 import { PAGE_CAPS } from '../src/main/agent-tabs/driver.js';
 import { pageKeyOf, type RealOnlyKey } from '../src/main/agent-tabs/keys.js';
 import {
@@ -28,12 +30,21 @@ function parseBox(text: string): Box | null {
   return { left, top, width, height };
 }
 
+/** Tags Chromium's own style sheet lays out as blocks, beside the READ_TAGS but `br` and `code`. */
+const BLOCK_TAGS = new Set(['html', 'body', 'summary', 'fieldset', 'legend', 'nav', 'form', 'footer', 'search']);
+
 /**
  * Layout from attributes: `data-box="left,top,width,height"` (default 10,10,100,20), `data-gone`, `data-cursor`,
- * `data-display`, `data-cv` (its `content-visibility`). The element at a point is `hit`, or the one `at` keeps for that
+ * `data-display` (default as Chromium's own style sheet has it), `data-cv` (its `content-visibility`). The element at a point is `hit`, or the one `at` keeps for that
  * document or shadow root. A text node in `unlaid` gets no layout; a details' content part is laid out only while the
  * details is open, as Chromium's own style sheet does it (probed on Electron 45.5.0).
  */
+function defaultDisplay(tag: string): string {
+  if (tag === 'td' || tag === 'th') return 'table-cell';
+  if (tag === 'br' || tag === 'code') return 'inline';
+  return BLOCK_TAGS.has(tag) || (READ_TAGS as readonly string[]).includes(tag) ? 'block' : 'inline';
+}
+
 function fakeMeasure() {
   const state = {
     hit: null as Element | null,
@@ -60,7 +71,7 @@ function fakeMeasure() {
     style: (el, part) =>
       part === undefined
         ? {
-            display: el.getAttribute('data-display') ?? 'block',
+            display: el.getAttribute('data-display') ?? defaultDisplay(el.localName),
             contentVisibility: el.getAttribute('data-cv') ?? 'visible',
           }
         : { display: 'block', contentVisibility: el.hasAttribute('open') ? 'visible' : 'hidden' },
@@ -95,6 +106,13 @@ function controls(walk: Walk): Control[] {
   return walk.items.filter((item): item is Control => item.t === 'c');
 }
 
+/** The role and name the list shows for a ref, as a type carries them from the model. */
+function seenOf(walk: Walk, ref: number): { role: string; name: string } {
+  const item = controls(walk).find((c) => c.ref === ref);
+  if (item === undefined) throw new Error(`e${ref} is not listed`);
+  return { role: item.role, name: item.name };
+}
+
 function roles(agent: PageAgent): string[] {
   return controls(agent.walk(1).walk).map((c) => `${c.role}:${c.name}`);
 }
@@ -116,6 +134,17 @@ describe('page agent source', () => {
 });
 
 describe('page agent walk', () => {
+  it('A-3: cleans a name with the white space the Control Panel cleans, so a name is cut where the list shows it', () => {
+    const spaces = '\u0085\u1680\u2000\u2009\u200A\u202F\u205F\u3000';
+    const { agent } = page(
+      `<button>${spaces}Pay${spaces}now${spaces}</button><button aria-label="${'a\u3000'.repeat(150)}">x</button>`,
+    );
+    expect(controls(agent.walk(1).walk).map((c) => c.name)).toEqual([
+      cleanLine(`${spaces}Pay${spaces}now${spaces}`, 200),
+      'a '.repeat(100).trimEnd(),
+    ]);
+  });
+
   it('reads roles from tags and from role attributes', () => {
     const { agent } = page(`
       <button>B</button>
@@ -573,6 +602,61 @@ describe('page agent read', () => {
     ]);
   });
 
+  it('S-3: reads the items of a flex row apart, as innerText does: a URL and the badge beside it are two lines, Home and About two links', () => {
+    // Chromium gives a flex or grid item the computed display `block`.
+    const row = (items: string): string => `<p>${NOTES}</p><div data-display="flex">${items}</div>`;
+    const docs = page(
+      row('<span data-display="block">https://example.com/docs</span><span data-display="block">Beta</span>'),
+    );
+    expect(stepsText(docs.agent.read().steps).split('\n\n').slice(1)).toEqual(['https://example.com/docs', 'Beta']);
+    const links = page(row('<a data-display="block" href="/">Home</a><a data-display="block" href="/about">About</a>'));
+    const steps = stepsOf(links.agent.read());
+    expect(steps.slice(steps.indexOf('close:p') + 2)).toEqual([
+      'open:div',
+      'link:https://example.com/',
+      'text:Home',
+      'unlink',
+      'close:div',
+      'open:div',
+      'link:https://example.com/about',
+      'text:About',
+      'unlink',
+      'close:div',
+      'close:div',
+    ]);
+    expect(stepsText(links.agent.read().steps).split('\n\n').slice(1)).toEqual([
+      '[Home](https://example.com/)',
+      '[About](https://example.com/about)',
+    ]);
+  });
+
+  it('S-3: keeps a URL split by inline markup whole; an empty block-level box still breaks it, as innerText does', () => {
+    const tail = (html: string): string | undefined =>
+      stepsText(page(`<p>${NOTES}</p>${html}`).agent.read().steps)
+        .split('\n\n')
+        .slice(1)
+        .join('|');
+    expect(tail('<p>See https://example.com/<b>docs</b>/v2 now</p>')).toBe('See https://example.com/docs/v2 now');
+    expect(tail('<p>See https://example.com/docs<span data-display="block"></span>Beta</p>')).toBe(
+      'See https://example.com/docs|Beta',
+    );
+    expect(
+      tail(
+        '<div data-display="table"><span data-display="table-cell">C1</span><span data-display="table-cell">C2</span></div>',
+      ),
+    ).toBe('C1 | C2 |');
+  });
+
+  it('S-3: writes a line break inside a pre between the block-level boxes it holds, and none before the first', () => {
+    const { agent } = page(
+      `<p>${NOTES}</p><pre><span data-display="block">https://example.com/docs</span><div>Beta</div><span data-display="block">end</span></pre>`,
+    );
+    const text = stepsText(agent.read().steps);
+    expect(text.slice(text.indexOf(NOTES.trim()) + NOTES.trim().length)).toBe(
+      '\n\nhttps://example.com/docs\nBeta\nend',
+    );
+  });
+
   it('reads the first main part, else the first article, else the body; a part with too little text gives the body', () => {
     const body = (part: string): string => `<p>Header ${NOTES}</p>${part}<p>Tail</p>`;
     const texts = (html: string): string[] =>
@@ -877,7 +961,7 @@ describe('R18 P-1: the pointer capture a press handler takes', () => {
 describe('page agent type', () => {
   it('sets the value with the native setter and fires input and change', () => {
     const { agent, q, win } = page('<input aria-label="Email">');
-    agent.walk(1);
+    const listed = agent.walk(1).walk;
     const input = q<HTMLInputElement>('input');
     let tracked: string | null = null;
     // A framework's own value setter on the element; the native one goes around it, as React expects.
@@ -891,7 +975,7 @@ describe('page agent type', () => {
     const seen: string[] = [];
     input.addEventListener('input', (event) => seen.push(`input:${(event as InputEvent).inputType}`));
     input.addEventListener('change', () => seen.push('change'));
-    expect(agent.type(1, 'me@example.com')).toEqual({
+    expect(agent.type(1, 'me@example.com', 0, seenOf(listed, 1))).toEqual({
       ok: true,
       picked: null,
       target: shown('textbox', 'Email'),
@@ -912,12 +996,12 @@ describe('page agent type', () => {
     ];
     const got = cases.map(([html, text]) => {
       const p = page(html);
-      p.agent.walk(1);
+      const listed = p.agent.walk(1).walk;
       const field = p.q<HTMLInputElement>('#f');
       const before = field.value;
       const seen: string[] = [];
       for (const type of ['focus', 'input', 'change']) field.addEventListener(type, () => seen.push(type));
-      const result = p.agent.type(1, text);
+      const result = p.agent.type(1, text, 0, seenOf(listed, 1));
       return [html, text, result.ok, result.ok ? seen : [result.error, seen, field.value === before]];
     });
     expect(got).toEqual(
@@ -932,7 +1016,7 @@ describe('page agent type', () => {
 
   it('R18 M3: refuses a text the field would drop once its own focus handler changed its type, with no input or change event', () => {
     const p = page('<input id="f" aria-label="Amount">');
-    p.agent.walk(1);
+    const listed = p.agent.walk(1).walk;
     const field = p.q<HTMLInputElement>('#f');
     const seen: string[] = [];
     field.addEventListener('focus', () => {
@@ -940,7 +1024,11 @@ describe('page agent type', () => {
       field.type = 'number';
     });
     for (const type of ['input', 'change']) field.addEventListener(type, () => seen.push(type));
-    expect(p.agent.type(1, 'twelve')).toEqual({ ok: false, error: 'not-taken', target: shown('textbox', 'Amount') });
+    expect(p.agent.type(1, 'twelve', 0, seenOf(listed, 1))).toEqual({
+      ok: false,
+      error: 'not-taken',
+      target: shown('textbox', 'Amount'),
+    });
     expect([field.value, seen]).toEqual(['', ['focus']]);
   });
 
@@ -948,14 +1036,14 @@ describe('page agent type', () => {
     const { agent, q } = page(
       '<select aria-label="Country"><option>Korea, North</option><option>Korea</option><option>Japan</option></select>',
     );
-    agent.walk(1);
+    const country = seenOf(agent.walk(1).walk, 1);
     const select = q<HTMLSelectElement>('select');
     const changes: string[] = [];
     select.addEventListener('change', () => changes.push(select.value));
-    expect(agent.type(1, 'korea')).toMatchObject({ ok: true, picked: 'Korea' });
-    expect(agent.type(1, 'Jap')).toMatchObject({ ok: true, picked: 'Japan' });
+    expect(agent.type(1, 'korea', 0, country)).toMatchObject({ ok: true, picked: 'Korea' });
+    expect(agent.type(1, 'Jap', 0, country)).toMatchObject({ ok: true, picked: 'Japan' });
     expect(changes).toEqual(['Korea', 'Japan']);
-    expect(agent.type(1, 'France')).toEqual({
+    expect(agent.type(1, 'France', 0, country)).toEqual({
       ok: false,
       error: 'no-option',
       target: shown('combobox', 'Country'),
@@ -964,32 +1052,40 @@ describe('page agent type', () => {
 
   it('refuses what is not editable, a disabled field, and a gone ref', () => {
     const { agent, q } = page('<button>Go</button><input aria-label="Off" disabled><input aria-label="Read" readonly>');
-    agent.walk(1);
-    expect(agent.type(1, 'x')).toEqual({ ok: false, error: 'not-editable', target: shown('button', 'Go') });
-    expect(agent.type(2, 'x')).toMatchObject({ ok: false, error: 'disabled' });
-    expect(agent.type(3, 'x')).toMatchObject({ ok: false, error: 'disabled' });
+    const listed = agent.walk(1).walk;
+    expect(agent.type(1, 'x', 0, seenOf(listed, 1))).toEqual({
+      ok: false,
+      error: 'not-editable',
+      target: shown('button', 'Go'),
+    });
+    expect(agent.type(2, 'x', 0, seenOf(listed, 2))).toMatchObject({ ok: false, error: 'disabled' });
+    expect(agent.type(3, 'x', 0, seenOf(listed, 3))).toMatchObject({ ok: false, error: 'disabled' });
     q('button').remove();
-    expect(agent.type(1, 'x')).toEqual({ ok: false, error: 'gone' });
+    expect(agent.type(1, 'x', 0, seenOf(listed, 1))).toEqual({ ok: false, error: 'gone' });
   });
 
   it('types into a contenteditable', () => {
     const { agent, q } = page('<div contenteditable="true" aria-label="Body"></div>');
-    agent.walk(1);
-    expect(agent.type(1, 'hello')).toMatchObject({ ok: true, target: { role: 'textbox', name: 'Body' } });
+    const listed = agent.walk(1).walk;
+    expect(agent.type(1, 'hello', 0, seenOf(listed, 1))).toMatchObject({
+      ok: true,
+      target: { role: 'textbox', name: 'Body' },
+    });
     expect(q('div').textContent).toBe('hello');
   });
 
   /** A listed field whose writes and events are recorded; `#f` is the field, `#step` its form. */
   function typed(html: string) {
     const p = page(`<form id="step">${html}</form><input id="next" aria-label="Next step">`);
-    const ref = controls(p.agent.walk(1).walk)[0]!.ref;
+    const listed = p.agent.walk(1).walk;
+    const ref = controls(listed)[0]!.ref;
     const field = p.q('#f');
     const seen: string[] = [];
     for (const type of ['focus', 'input', 'change']) field.addEventListener(type, () => seen.push(type));
     const before = field.localName === 'div' ? field.textContent : (field as HTMLInputElement).value;
     const value = (): string | null =>
       field.localName === 'div' ? field.textContent : (field as HTMLInputElement).value;
-    return { ...p, ref, field, seen, unchanged: () => value() === before };
+    return { ...p, ref, item: seenOf(listed, ref), field, seen, unchanged: () => value() === before };
   }
 
   it('R12 P-2: a listed field that became inert, hidden or not editable before the type gets no text and no event', () => {
@@ -1029,7 +1125,7 @@ describe('page agent type', () => {
     const got = cases.map(([name, html, change]) => {
       const p = typed(html);
       change(p);
-      const reply = p.agent.type(p.ref, 'S');
+      const reply = p.agent.type(p.ref, 'S', 0, p.item);
       return [name, reply.ok ? 'ok' : reply.error, p.seen, p.unchanged()];
     });
     expect(got).toEqual(cases.map(([name, , , error]) => [name, error, [], true]));
@@ -1043,7 +1139,7 @@ describe('page agent type', () => {
     root.innerHTML = '<dialog open aria-label="Confirm"><button>OK</button></dialog>';
     const dialog = root.querySelector('dialog')!;
     Object.defineProperty(dialog, 'matches', { value: (selector: string) => selector === ':modal' });
-    const reply = p.agent.type(p.ref, 'Ada');
+    const reply = p.agent.type(p.ref, 'Ada', 0, p.item);
     expect([reply.ok ? 'ok' : reply.error, p.seen, p.unchanged()]).toEqual(['hidden', [], true]);
     const walk = p.agent.walk(1).walk;
     expect([walk.modal, controls(walk).map((c) => c.name)]).toEqual(['Confirm', ['OK']]);
@@ -1053,20 +1149,20 @@ describe('page agent type', () => {
     const { agent, q } = page(
       '<select aria-label="Country"><option>Japan</option><option disabled>Korea</option><option>Korea, North</option><optgroup label="Far" disabled><option>Fiji</option></optgroup></select>',
     );
-    agent.walk(1);
+    const country = seenOf(agent.walk(1).walk, 1);
     const select = q<HTMLSelectElement>('select');
     const seen: string[] = [];
     select.addEventListener('input', () => seen.push('input'));
     select.addEventListener('change', () => seen.push('change'));
-    expect(agent.type(1, 'Korea')).toEqual({
+    expect(agent.type(1, 'Korea', 0, country)).toEqual({
       ok: false,
       error: 'disabled',
       target: shown('combobox', 'Country'),
     });
-    expect(agent.type(1, 'Fiji')).toMatchObject({ ok: false, error: 'disabled' });
+    expect(agent.type(1, 'Fiji', 0, country)).toMatchObject({ ok: false, error: 'disabled' });
     expect(select.value).toBe('Japan');
     expect(seen).toEqual([]);
-    expect(agent.type(1, 'Korea, N')).toMatchObject({ ok: true, picked: 'Korea, North' });
+    expect(agent.type(1, 'Korea, N', 0, country)).toMatchObject({ ok: true, picked: 'Korea, North' });
   });
 
   describe('R17 P-2: a pick matches whole option labels, never ones cut for display', () => {
@@ -1075,24 +1171,24 @@ describe('page agent type', () => {
       const p = page(
         `<select aria-label="Plan"><option value="none">None</option><option value="one">${long} one</option><option value="two">${long} two</option><option value="x">Other</option><option value="y">Other</option></select>`,
       );
-      p.agent.walk(1);
+      const plan = seenOf(p.agent.walk(1).walk, 1);
       const select = p.q<HTMLSelectElement>('select');
       const seen: string[] = [];
       select.addEventListener('input', () => seen.push('input'));
       select.addEventListener('change', () => seen.push('change'));
-      return { ...p, select, seen };
+      return { ...p, select, seen, plan };
     }
 
     it('R17 P-2: cut labels: of two labels that differ only past character 200, the one asked for is selected', () => {
-      const { agent, select, seen } = pick();
-      expect(agent.type(1, `${long} TWO`)).toMatchObject({ ok: true, picked: long });
+      const { agent, select, seen, plan } = pick();
+      expect(agent.type(1, `${long} TWO`, 0, plan)).toMatchObject({ ok: true, picked: long });
       expect(select.value).toBe('two');
       expect(seen).toEqual(['input', 'change']);
     });
 
     it('R17 P-2: ambiguous: a text that starts more than one option is refused, with nothing selected and no event', () => {
-      const { agent, select, seen } = pick();
-      expect(agent.type(1, long)).toEqual({
+      const { agent, select, seen, plan } = pick();
+      expect(agent.type(1, long, 0, plan)).toEqual({
         ok: false,
         error: 'several',
         target: shown('combobox', 'Plan'),
@@ -1102,16 +1198,16 @@ describe('page agent type', () => {
     });
 
     it('R17 P-2: ambiguous: a text that is the whole label of more than one option is refused, with nothing selected and no event', () => {
-      const { agent, select, seen } = pick();
-      expect(agent.type(1, 'other')).toMatchObject({ ok: false, error: 'several' });
+      const { agent, select, seen, plan } = pick();
+      expect(agent.type(1, 'other', 0, plan)).toMatchObject({ ok: false, error: 'several' });
       expect(select.value).toBe('none');
       expect(seen).toEqual([]);
     });
 
     it('R17 P-2: an exact label wins over options it only starts, and one the user cannot choose does not count', () => {
-      const { agent, select, q } = pick();
+      const { agent, select, q, plan } = pick();
       q('option[value="y"]').setAttribute('disabled', '');
-      expect(agent.type(1, 'other')).toMatchObject({ ok: true, picked: 'Other' });
+      expect(agent.type(1, 'other', 0, plan)).toMatchObject({ ok: true, picked: 'Other' });
       expect(select.value).toBe('x');
     });
   });
@@ -1126,7 +1222,7 @@ describe('page agent type', () => {
     const got = cases.map(([name, change]) => {
       const p = typed('<input id="f" aria-label="Name">');
       p.field.addEventListener('focus', () => change(p));
-      const reply = p.agent.type(p.ref, 'Ada');
+      const reply = p.agent.type(p.ref, 'Ada', 0, p.item);
       return [name, reply.ok ? 'ok' : reply.error, p.seen, p.unchanged()];
     });
     expect(got).toEqual(cases.map(([name, , error]) => [name, error, ['focus'], true]));
@@ -1148,7 +1244,7 @@ describe('page agent type', () => {
     const got = before.map(([name, html, change]) => {
       const p = typed(html);
       change(p);
-      const reply = p.agent.type(p.ref, 'S');
+      const reply = p.agent.type(p.ref, 'S', 0, p.item);
       return [name, reply.ok ? 'ok' : reply.error, p.seen, p.unchanged()];
     });
     expect(got).toEqual(before.map(([name]) => [name, 'hidden', [], true]));
@@ -1157,7 +1253,7 @@ describe('page agent type', () => {
     const late = during.map((html) => {
       const p = typed(html);
       p.field.addEventListener('focus', () => hide(p.q('#step')));
-      const reply = p.agent.type(p.ref, 'Ada');
+      const reply = p.agent.type(p.ref, 'Ada', 0, p.item);
       return [html, reply.ok ? 'ok' : reply.error, p.seen, p.unchanged()];
     });
     expect(late).toEqual(during.map((html) => [html, 'hidden', ['focus'], true]));
@@ -1174,7 +1270,8 @@ describe('page agent type', () => {
       '<button>Page</button><dialog id="a" open aria-label="First"><input id="f" aria-label="Name"></dialog>',
     );
     modal(p.q('#a'));
-    const ref = controls(p.agent.walk(1).walk).find((c) => c.name === 'Name')!.ref;
+    const listed = p.agent.walk(1).walk;
+    const ref = controls(listed).find((c) => c.name === 'Name')!.ref;
     const field = p.q<HTMLInputElement>('#f');
     const seen: string[] = [];
     for (const type of ['focus', 'input', 'change']) field.addEventListener(type, () => seen.push(type));
@@ -1185,12 +1282,12 @@ describe('page agent type', () => {
     p.doc.body.prepend(modal(second));
     // Chromium's hit test keeps to the top layer: the field's point is in the second dialog's backdrop.
     p.state.hit = second;
-    const reply = p.agent.type(ref, 'Ada');
+    const reply = p.agent.type(ref, 'Ada', 0, seenOf(listed, ref));
     expect([reply.ok ? 'ok' : reply.error, seen, field.value]).toEqual(['covered', [], '']);
     expect(reply).toMatchObject({ by: { name: 'Second' } });
     // Where the hit lands in the field, it takes the text.
     p.state.hit = field;
-    expect(p.agent.type(ref, 'Ada')).toMatchObject({ ok: true });
+    expect(p.agent.type(ref, 'Ada', 0, seenOf(listed, ref))).toMatchObject({ ok: true });
     expect(field.value).toBe('Ada');
   });
 
@@ -1218,7 +1315,7 @@ describe('page agent type', () => {
     const got = cases.map(([name, html, change]) => {
       const p = typed(html);
       change(p);
-      const reply = p.agent.type(p.ref, 'Ada');
+      const reply = p.agent.type(p.ref, 'Ada', 0, p.item);
       return [name, reply.ok ? 'ok' : reply.error, p.seen, p.unchanged()];
     });
     expect(got).toEqual(cases.map(([name, , , seen]) => [name, 'hidden', seen, true]));
@@ -1452,7 +1549,7 @@ describe('page agent keys', () => {
     );
     const ref = (name: string): number => controls(agent.walk(1).walk).find((c) => c.name === name)!.ref;
     const search = ref('Search');
-    expect(agent.type(search, 'cats')).toMatchObject({ ok: true });
+    expect(agent.type(search, 'cats', 0, { role: 'textbox', name: 'Search' })).toMatchObject({ ok: true });
     expect(agent.keyTarget(search)).toBe(q('#q'));
     q('#other').focus();
     expect(agent.keyTarget(search)).toBeNull();
@@ -1464,7 +1561,7 @@ describe('page agent keys', () => {
     q('#inner').setAttribute('aria-label', 'Inner');
     q('#inner').setAttribute('role', 'textbox');
     const inner = ref('Inner');
-    expect(agent.type(inner, 'y')).toMatchObject({ ok: true });
+    expect(agent.type(inner, 'y', 0, { role: 'textbox', name: 'Inner' })).toMatchObject({ ok: true });
     q('#host').focus();
     expect(agent.keyTarget(inner)).toBe(q('#host'));
   });
@@ -1476,15 +1573,16 @@ describe('page agent keys', () => {
     const ref = (name: string): number => controls(agent.walk(1).walk).find((c) => c.name === name)!.ref;
     const search = ref('Search');
     const name = ref('Name');
-    expect(agent.type(search, 'cats')).toMatchObject({ ok: true });
+    expect(agent.type(search, 'cats', 0, { role: 'textbox', name: 'Search' })).toMatchObject({ ok: true });
     q('#q').setAttribute('aria-label', 'Search all');
     expect(agent.keyTarget(search)).toBeNull();
     expect(mainKey(agent, 'Enter', search)).toEqual({ done: 'refused' });
     q('#q').setAttribute('aria-label', 'Search');
     expect(agent.keyTarget(search)).toBe(q('#q'));
     expect(agent.keyStill()).toBe('focused');
+    // The focus stays on it, so a key up MAIN holds there is not one Tab moved elsewhere.
     q('#q').setAttribute('role', 'combobox');
-    expect(agent.keyStill()).toBe('moved');
+    expect(agent.keyStill()).toBe('changed');
     q('#q').removeAttribute('role');
     // A ref the last type did not write into takes no key of a type.
     q('#r').focus();

@@ -18,13 +18,7 @@ import type { LedgerAdd } from '../../dashboard/src/chat/browser-host/format.js'
 import { BrowserService } from '../../dashboard/src/chat/browser-host/service.js';
 import type { BrowserCall } from '../../dashboard/src/chat/browser/args.js';
 import { askBroker } from '../../dashboard/src/chat/browser/broker-client.js';
-import {
-  OP_BUDGET_MS,
-  type AgentTabEvent,
-  type AgentTabOp,
-  type AgentTabReply,
-  type AgentTabRequest,
-} from '../../dashboard/src/chat/browser/main-wire.js';
+import { OP_BUDGET_MS, type AgentTabEvent, type AgentTabReply } from '../../dashboard/src/chat/browser/main-wire.js';
 import {
   BROWSER_ERROR_SENTENCES,
   formatErrorText,
@@ -38,6 +32,7 @@ import {
   type PanelBrowser,
 } from '../src/control-panel/browser-messages.js';
 import { type Cdp, createDriver, type Driver, type GuestPage, type OpControl } from '../src/main/agent-tabs/driver.js';
+import type { TabOp, TabRequest } from '../src/main/agent-tabs/limits.js';
 import { type AgentTabMessage, type BoundTab, createAgentTabs } from '../src/main/agent-tabs/tabs.js';
 import {
   createControlPanelBroker,
@@ -123,7 +118,7 @@ function harness(agentTabs?: BrokerAgentTabs) {
 function fakeTabs() {
   const calls: Array<{
     id: string;
-    request: AgentTabRequest;
+    request: TabRequest;
     answer(reply: AgentTabReply, admitted?: boolean, tab?: number | null): void;
   }> = [];
   const aborts: string[] = [];
@@ -148,7 +143,7 @@ function fakeTabs() {
 
 const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 
-const snapshot = (owner = 't-1', conv = 'c1'): AgentTabRequest => ({
+const snapshot = (owner = 't-1', conv = 'c1'): TabRequest => ({
   conv,
   mode: 'chat',
   owner,
@@ -317,7 +312,7 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
     image: null,
   });
 
-  function driver(run: (op: AgentTabOp, control: OpControl) => Promise<AgentTabReply>): Driver {
+  function driver(run: (op: TabOp, control: OpControl) => Promise<AgentTabReply>): Driver {
     return {
       start: async () => undefined,
       run,
@@ -341,8 +336,8 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
    * `throwsOn` takes makes the tabs throw in place of answering.
    */
   function world(
-    run: (op: AgentTabOp, control: OpControl) => Promise<AgentTabReply>,
-    throwsOn: (request: AgentTabRequest) => boolean = () => false,
+    run: (op: TabOp, control: OpControl) => Promise<AgentTabReply>,
+    throwsOn: (request: TabRequest) => boolean = () => false,
   ) {
     const sent: AgentTabMessage[] = [];
     /** The guests the window bound, newest last. */
@@ -370,7 +365,7 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
       clear: async () => undefined,
     });
     /** Every request that reached MAIN's tab manager. */
-    const reached: AgentTabRequest[] = [];
+    const reached: TabRequest[] = [];
     const h = harness({
       call: (id, request) => {
         reached.push(request);
@@ -461,7 +456,7 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
   it('opens a tab and reads it, with state events back at the Control Panel', async () => {
     const w = world(async () => ok());
     const p = w.panel();
-    const open: AgentTabRequest = {
+    const open: TabRequest = {
       conv: 'c1',
       mode: 'chat',
       owner: 't-1',
@@ -487,7 +482,7 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
       return gate === null ? ok() : fail('stopped');
     });
     const first = w.panel();
-    const open: AgentTabRequest = {
+    const open: TabRequest = {
       conv: 'c1',
       mode: 'chat',
       owner: 't-1',
@@ -971,7 +966,17 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
   });
 
   it('T-1: a click whose press went out before Take over tells the model only that and the page it started on, adds nothing to the ledger, and is not sent again at Hand back', async () => {
-    const WALK = { doc: '0123456789abcdef', vw: 1000, vh: 800, modal: null, cut: false, sections: [], items: [] };
+    // The list the model is shown holds e3, so the click carries the item it saw.
+    const pay = { t: 'c', ref: 3, role: 'button', name: 'Pay', hint: null, states: [], value: null, options: null };
+    const WALK = {
+      doc: '0123456789abcdef',
+      vw: 1000,
+      vh: 800,
+      modal: null,
+      cut: false,
+      sections: [],
+      items: [{ ...pay, more: 0, pos: 'v', sec: 0 }],
+    };
     const point = { ok: true, x: 60, y: 20, target: { role: 'button', name: 'Pay' }, next: 9 };
     const pressed: string[] = [];
     let settled: (() => void) | null = null;

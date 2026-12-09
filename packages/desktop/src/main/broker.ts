@@ -82,7 +82,7 @@
 
 import { basename, dirname, isAbsolute, normalize, resolve } from 'node:path';
 
-import type { AgentTabAnswer, AgentTabEvent, AgentTabRequest } from '@mlx-node/dashboard';
+import type { AgentTabAnswer, AgentTabEvent } from '@mlx-node/dashboard';
 
 import { readBrowserAbortMessage, readBrowserCallMessage } from '../control-panel/browser-messages.js';
 import {
@@ -107,6 +107,7 @@ import {
 import { CONTROL_PANEL_BROKER_KILL_GRACE_MS } from '../control-panel/shutdown-timings.js';
 import { EXIT_STARTUP_FAILED } from '../inference/exit-codes.js';
 import type { LedgerRow, StopCause } from '../panel-ledger.js';
+import type { TabRequest } from './agent-tabs/limits.js';
 import {
   backoffDoublings,
   DEFAULT_RESTART_POLICY,
@@ -239,7 +240,7 @@ export type BrokerEvent =
 /** MAIN's agent tabs, as the broker hands them the Control Panel's ops. */
 export interface BrokerAgentTabs {
   /** Always answers. */
-  call(id: string, request: AgentTabRequest): Promise<AgentTabAnswer>;
+  call(id: string, request: TabRequest): Promise<AgentTabAnswer>;
   abort(id: string): void;
   /** The Control Panel exited: its ops end and every tab goes idle. */
   childGone(): void;
