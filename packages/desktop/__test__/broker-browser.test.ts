@@ -640,7 +640,7 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
   it("R12 C-1: a run's pause the host handles before MAIN's Stop event keeps the run stopped at the host and at MAIN once it resumes; its end clears both", async () => {
     const w = world(async (_op, control) => (control.gate() === null ? ok() : fail('stopped')));
     const p = w.panel();
-    const { service, key, ask, told } = await hostOver(p.browser.control);
+    const { service, key, ask, say, told } = await hostOver(p.browser.control);
     try {
       const snap: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
       const acts = (): number =>
@@ -654,7 +654,11 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
       await vi.waitFor(() => expect(w.reached.some((r) => r.op.kind === 'release')).toBe(true));
       expect(told).toEqual(['run:r1']);
       const before = acts();
-      expect(await ask('run:r1', snap)).toBe('stopped');
+      // Resumed, the run has no pause left to answer for it: only the host's own stop does, with no pause reason, and
+      // its fresh call never reaches MAIN, which would answer stopped too.
+      service.ownerResumes(key, 'run:r1');
+      expect(await say('run:r1', snap)).toBe(formatErrorText('stopped'));
+      expect(await say('run:r1', snap)).toBe(formatErrorText('stopped'));
       expect(acts()).toBe(before);
       // A call of it that reached MAIN with the new generation is refused there too.
       const atMain = await w.tabs.call('direct-1', {
@@ -692,6 +696,8 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
       await vi.waitFor(() => expect(w.reached.some((r) => r.op.kind === 'release')).toBe(true));
       expect(told).toEqual(['run:r1']);
       const before = acts();
+      expect(await say('run:r1', opening)).toBe(formatErrorText('stopped', 'the tab was closed'));
+      service.ownerResumes(key, 'run:r1');
       expect(await say('run:r1', opening)).toBe(formatErrorText('stopped', 'the tab was closed'));
       expect(acts()).toBe(before);
       expect(w.sent.filter((m) => m.type === 'open')).toHaveLength(1);

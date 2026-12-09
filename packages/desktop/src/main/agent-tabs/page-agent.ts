@@ -105,6 +105,7 @@ export type PointResult =
 export type TypeResult =
   | { ok: true; picked: string | null; target: Target }
   | { ok: false; error: 'gone' | 'renamed' | 'behind' }
+  | { ok: false; error: 'too-long'; max: number; length: number; target: Target }
   | {
       ok: false;
       error: 'not-editable' | 'disabled' | 'hidden' | 'no-option' | 'several' | 'not-taken' | 'opaque';
@@ -392,6 +393,8 @@ export function pageAgent(
   const SKIP_TAGS = new Set(['script', 'style', 'template', 'noscript', 'head', 'meta', 'link']);
   const NOT_CLICKABLE_TAGS = new Set(['label', 'td', 'th', 'tr', 'table', 'thead', 'tbody', 'body', 'html']);
   const TEXT_INPUT_TYPES = new Set(['', 'text', 'email', 'tel', 'url', 'password', 'search', 'number']);
+  /** The input types HTML applies `maxlength` to. */
+  const LIMITED_TYPES = new Set(['text', 'search', 'url', 'tel', 'email', 'password']);
   /** The input types of HTML's "field that blocks implicit submission". */
   const IMPLICIT_SUBMIT_TYPES = new Set([
     'text',
@@ -1670,6 +1673,17 @@ export function pageAgent(
     }
   }
 
+  /**
+   * The refusal of a text past the field's `maxlength`, counted in UTF-16 units as the browser counts: a script's set
+   * passes the limit a person's typing keeps to.
+   */
+  function tooLong(el: Element, value: string, target: Target): TypeResult | null {
+    if (el.localName === 'input' && !LIMITED_TYPES.has((el as HTMLInputElement).type)) return null;
+    const max = (el as HTMLInputElement).maxLength;
+    if (!Number.isInteger(max) || max < 0 || value.length <= max) return null;
+    return { ok: false, error: 'too-long', max, length: value.length, target };
+  }
+
   function type(ref: number, value: string, start: number, seen: { role: string; name: string }): TypeResult {
     next = Math.max(next, start);
     typedAs = null;
@@ -1720,11 +1734,16 @@ export function pageAgent(
     }
     if (tag === 'input' || tag === 'textarea') {
       if (!holdsAsGiven(el, value)) return { ok: false, error: 'not-taken', target };
+      const long = tooLong(el, value, target);
+      if (long !== null) return long;
       (el as HTMLElement).focus({ preventScroll: true });
-      // The page's focus handlers ran in the call, and can take the field away from the user, or change its type.
+      // The page's focus handlers ran in the call, and can take the field away from the user, or change its type or
+      // its limit.
       const now = focused(el, ref, target);
       if (now !== null) return now;
       if (!holdsAsGiven(el, value)) return { ok: false, error: 'not-taken', target };
+      const still = tooLong(el, value, target);
+      if (still !== null) return still;
       // A focus handler can rename the field (a placeholder cleared on focus): a key after the text checks the field
       // as the text went into it.
       const into = targetOf(el).whole;

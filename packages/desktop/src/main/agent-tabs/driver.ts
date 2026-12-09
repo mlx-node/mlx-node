@@ -404,6 +404,11 @@ export const OPTIONS_ALIKE_REASON = 'more than one option has this text';
  */
 export const TEXT_NOT_TAKEN_REASON = 'the field does not take this text';
 
+/** The `reason:` of `not-editable` for a text longer than the field's `maxlength`, both in UTF-16 units. */
+export function textTooLongReason(max: number, length: number): string {
+  return `the field takes at most ${max} characters; the text has ${length}`;
+}
+
 /**
  * The `reason:` of every `timeout` whose input went, the driver's own or the op's deadline; the host's
  * `BROWSER_ERROR_REASONS.timeout` holds the same words.
@@ -1535,6 +1540,7 @@ export function createDriver(deps: DriverDeps): Driver {
       if (typed.error === 'opaque') return failWithList('not-clickable', CLICK_ELSEWHERE_REASON, from, control);
       if (typed.error === 'several') return fail('no-option', OPTIONS_ALIKE_REASON, from);
       if (typed.error === 'not-taken') return fail('not-editable', TEXT_NOT_TAKEN_REASON, from);
+      if (typed.error === 'too-long') return fail('not-editable', textTooLongReason(typed.max, typed.length), from);
       return fail(typed.error, null, from);
     }
     control.action(typed.picked === null ? 'type' : 'pick', typed.picked ?? (typed.target.name || null));

@@ -3052,6 +3052,121 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
     expect(isBrowserReason('no-option', alike)).toBe(true);
     expect(formatErrorText('no-option', alike).split('\n')[2]).toBe(`reason: ${alike}`);
   });
+
+  /**
+   * A type of `text` with Enter into the field named Note, as `focus` answers the focus ask; `seen` gets each focus,
+   * input, change, keydown and submit event the page saw.
+   */
+  async function typeNote(html: string, text: string, focus: () => Promise<string | null>) {
+    const page = focusedField(html);
+    const seen: string[] = [];
+    for (const type of ['focus', 'input', 'change', 'keydown', 'submit']) {
+      page.q('#a').addEventListener(
+        type,
+        (event) => {
+          if (type === 'submit') event.preventDefault();
+          seen.push(type);
+        },
+        true,
+      );
+    }
+    const control = fakeControl();
+    const listed = await page.driver.run(snapshot, control);
+    const note = listed.walk?.items.find((item) => item.t === 'c' && item.name === 'Note');
+    if (note === undefined || note.t !== 'c') throw new Error('no note field');
+    const reply = await page.driver.run(
+      { kind: 'type', ref: note.ref, text, press: 'Enter', origin: 'https://example.com', tab: 1, seen: seenOf(note) },
+      fakeControl({ next: control.next, focus }),
+    );
+    return { page, seen, reply, value: (page.q('#q') as HTMLTextAreaElement).value };
+  }
+  const focuses = [async () => 'f-1', async () => null];
+
+  it('R28 L-1: maxlength bypass: a type longer than a textarea takes is refused before any focus, write or key, with a reason that names the limit', async () => {
+    for (const focus of focuses) {
+      const html =
+        '<form id="a"><textarea id="q" aria-label="Note" maxlength="10"></textarea><button>Send</button></form>';
+      const typed = await typeNote(html, 'abcdefghijk', focus);
+      expect(typed.reply).toMatchObject({
+        ok: false,
+        code: 'not-editable',
+        reason: 'the field takes at most 10 characters; the text has 11',
+      });
+      expect(typed.value).toBe('');
+      expect(typed.seen).toEqual([]);
+      expect(typed.page.keys()).toEqual([]);
+    }
+  });
+
+  it('R28 L-1: maxlength bypass: a text as long as the limit still types and presses Enter', async () => {
+    for (const focus of focuses) {
+      const html = '<form id="a"><input id="q" aria-label="Note" maxlength="10"><button>Send</button></form>';
+      const typed = await typeNote(html, 'abcdefghij', focus);
+      expect(typed.reply).toMatchObject({ ok: true, page: { pressed: 'Enter' } });
+      expect(typed.value).toBe('abcdefghij');
+    }
+  });
+
+  it('R28 L-1: maxlength bypass: an emoji counts as the two UTF-16 units the browser counts', async () => {
+    const html = '<form id="a"><input id="q" type="search" aria-label="Note" maxlength="10"><button>Go</button></form>';
+    const over = await typeNote(html, `abcdefghi${'\u{1F600}'}`, async () => null);
+    expect(over.reply).toMatchObject({
+      ok: false,
+      code: 'not-editable',
+      reason: 'the field takes at most 10 characters; the text has 11',
+    });
+    expect(over.value).toBe('');
+    expect(over.seen).toEqual([]);
+    const fits = await typeNote(html, `abcdefgh${'\u{1F600}'}`, async () => null);
+    expect(fits.reply).toMatchObject({ ok: true });
+    expect(fits.value).toBe(`abcdefgh${'\u{1F600}'}`);
+  });
+
+  it('R28 L-1: maxlength bypass: a maxlength a focus handler sets is caught before the write', async () => {
+    for (const focus of focuses) {
+      const html = '<form id="a"><input id="q" aria-label="Note"><button>Send</button></form>';
+      const page = focusedField(html);
+      page.q('#q').addEventListener('focus', () => page.q('#q').setAttribute('maxlength', '3'));
+      const seen: string[] = [];
+      for (const type of ['input', 'change', 'keydown', 'submit']) {
+        page.q('#a').addEventListener(type, (event) => {
+          if (type === 'submit') event.preventDefault();
+          seen.push(type);
+        });
+      }
+      const control = fakeControl();
+      const listed = await page.driver.run(snapshot, control);
+      const note = listed.walk?.items.find((item) => item.t === 'c' && item.name === 'Note');
+      if (note === undefined || note.t !== 'c') throw new Error('no note field');
+      const reply = await page.driver.run(
+        {
+          kind: 'type',
+          ref: note.ref,
+          text: 'cats',
+          press: 'Enter',
+          origin: 'https://example.com',
+          tab: 1,
+          seen: seenOf(note),
+        },
+        fakeControl({ next: control.next, focus }),
+      );
+      expect(reply).toMatchObject({
+        ok: false,
+        code: 'not-editable',
+        reason: 'the field takes at most 3 characters; the text has 4',
+      });
+      expect((page.q('#q') as HTMLInputElement).value).toBe('');
+      expect(seen).toEqual([]);
+      expect(page.keys()).toEqual([]);
+    }
+  });
+
+  it('R28 L-1: maxlength bypass: a number field, which has no length limit, still takes a longer text', async () => {
+    const html = '<form id="a"><input id="q" type="number" aria-label="Note" maxlength="2"><button>Pay</button></form>';
+    const typed = await typeNote(html, '125', async () => null);
+    expect(typed.reply).toMatchObject({ ok: true });
+    expect(typed.value).toBe('125');
+  });
 });
 
 describe("R8 P-2: a screenshot's pixels go out only with the address of their document", () => {
