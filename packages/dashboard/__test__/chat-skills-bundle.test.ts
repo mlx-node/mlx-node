@@ -151,6 +151,17 @@ describe('skills bundle', () => {
     expect(flat).toContain('a type leaves the key out (no "and pressed Tab")');
   });
 
+  it('browser-tools: R22 A-1 a ref from an older page answers page-changed or stale-ref, and the item is picked again from the fresh list', () => {
+    const text = readFileSync(join(SKILLS, 'own/portato/skills/browser-tools/SKILL.md'), 'utf8');
+    const lines = text.split('\n');
+    expect(lines).toContain(
+      '- [eN] is a ref. Pass it as "ref": "eN". Refs from an older page fail with BROWSER_ERROR page-changed or stale-ref;',
+    );
+    expect(lines).toContain('  pick the item again from the fresh list in that result.');
+    const row = lines.find((line) => line.startsWith('| page-changed | '));
+    expect(row).toBe('| page-changed | The page changed. Read the new list and pick the item again from it. |');
+  });
+
   it('the Chat prompt ends with the web-tools skill body, byte for byte', () => {
     const help = readChatHelp(SKILLS);
     const web = readChatSkill(SKILLS);
