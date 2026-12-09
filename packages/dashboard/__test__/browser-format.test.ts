@@ -796,7 +796,7 @@ describe('browser format: read steps', () => {
     }
   });
 
-  it('writes a link inside pre or code as its label; nested links keep the inner one; a link across a block end is its label', () => {
+  it('writes a link inside pre or code as its label; nested links keep the inner one', () => {
     const href = 'https://a.example/x';
     expect(stepsText([{ t: 'open', tag: 'pre' }, ...link(href, 'in pre'), { t: 'close', tag: 'pre' }])).toBe('in pre');
     expect(stepsText(para({ t: 'open', tag: 'code' }, ...link(href, 'in code'), { t: 'close', tag: 'code' }))).toBe(
@@ -813,14 +813,64 @@ describe('browser format: read steps', () => {
         ),
       ),
     ).toBe(`x[y](${href})z`);
-    expect(
-      stepsText([
-        { t: 'link', href },
-        ...para({ t: 'text', s: 'Card title' }),
+  });
+
+  describe('R20 A-1: a link whose label holds code or blocks keeps its one destination, live and on replay', () => {
+    const href = 'https://docs.example/Array/map';
+    const other = 'https://docs.example/Array/filter';
+    /** The read as the model gets it, and what the ledger learns from it, the same text live and on reload. */
+    const read = (steps: ReadStep[]): { body: string; learned: string[] } => {
+      const text = readText(facts({ url: 'https://docs.example/' }), { steps, cut: false }, 0, null);
+      const learned = ledgerAdds(text).flatMap((add) =>
+        'url' in add ? [] : scanLinkedAddresses(add.text, add.headCut),
+      );
+      return { body: readPart({ steps, cut: false }, 0, null).body, learned };
+    };
+    const code = (s: string): ReadStep[] => [
+      { t: 'open', tag: 'code' },
+      { t: 'text', s },
+      { t: 'close', tag: 'code' },
+    ];
+
+    it('<a><code>x</code></a>, a ] in the code too', () => {
+      expect(
+        read(para({ t: 'text', s: 'See ' }, { t: 'link', href }, ...code('Array.prototype.map()'), { t: 'unlink' })),
+      ).toEqual({ body: `See [Array.prototype.map()](${href})`, learned: [href] });
+      expect(read(para({ t: 'link', href }, ...code('a[0]'), { t: 'text', s: ' and ]' }, { t: 'unlink' }))).toEqual({
+        body: `[a\\[0\\] and \\]](${href})`,
+        learned: [href],
+      });
+    });
+
+    it('<a><h3>T</h3><p>d</p></a>', () => {
+      expect(
+        read([
+          { t: 'link', href },
+          { t: 'open', tag: 'h3' },
+          { t: 'text', s: 'Array.prototype.map()' },
+          { t: 'close', tag: 'h3' },
+          ...para({ t: 'text', s: 'Creates a new array.' }),
+          { t: 'unlink' },
+          ...para({ t: 'text', s: 'After' }),
+        ]),
+      ).toEqual({ body: `### [Array.prototype.map()](${href})\n\nCreates a new array.\n\nAfter`, learned: [href] });
+    });
+
+    it('<a><div>T</div></a> items of a flex row', () => {
+      const card = (to: string, title: string): ReadStep[] => [
+        { t: 'link', href: to },
+        { t: 'open', tag: 'div' },
+        { t: 'text', s: title },
+        { t: 'close', tag: 'div' },
         { t: 'unlink' },
-        ...para({ t: 'text', s: 'After' }),
-      ]),
-    ).toBe('Card title\n\nAfter');
+      ];
+      expect(
+        read([{ t: 'open', tag: 'div' }, ...card(href, 'map'), ...card(other, 'filter'), { t: 'close', tag: 'div' }]),
+      ).toEqual({ body: `[map](${href})\n\n[filter](${other})`, learned: [href, other] });
+      expect(
+        read(para({ t: 'link', href }, { t: 'text', s: 'Intro ' }, ...para({ t: 'text', s: 'Card' }), { t: 'unlink' })),
+      ).toEqual({ body: `[Intro ](${href})\n\nCard`, learned: [href] });
+    });
   });
 
   it('R19 A-1: escapes \\ [ ] in a label and a \\ before them or at a text end, so the ledger reads each destination back exactly', () => {

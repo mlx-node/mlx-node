@@ -365,6 +365,8 @@ class Blocks {
    * last characters but `[`, and whether it holds `http://` or `https://` ({@link openReadLink}).
    */
   private word = { read: 0, tail: '', address: false };
+  /** A browser read's link whose label had no text yet when a block started in it: its address, for the next text. */
+  private carry: string | null = null;
 
   constructor(base?: string) {
     this.base = base;
@@ -399,6 +401,10 @@ class Blocks {
       this.anchors.push(null);
       return;
     }
+    this.startLink(address);
+  }
+
+  private startLink(address: string): void {
     if (this.currentLink !== null) this.currentLink.cancelled = true;
     const link = { address, start: this.block.length, closed: false, cancelled: false };
     this.block += '[';
@@ -439,9 +445,43 @@ class Blocks {
     else this.block += text.replace(/\s+/gu, ' ');
   }
 
-  /** A text of a browser read ({@link escapeReadText}). */
+  /** A text of a browser read ({@link escapeReadText}); the first one past a block a link's label moved to opens it. */
   addReadText(text: string): void {
+    if (this.carry !== null && !this.pre && text.trim() !== '') {
+      this.startLink(this.carry);
+      this.carry = null;
+    }
     this.addText(escapeReadText(text, !this.pre && this.currentLink !== null));
+  }
+
+  /** An element of a browser read starts: an open link keeps a code's text in its label. */
+  beginRead(name: string): void {
+    if (name === 'code') this.code += 1;
+    else {
+      if (BREAK.has(name)) this.splitReadLink();
+      this.begin(name);
+    }
+  }
+
+  finishRead(name: string): void {
+    if (BREAK.has(name)) this.splitReadLink();
+    this.finish(name);
+  }
+
+  /**
+   * A block starts or ends inside a browser read's link: a label with text so far ends there, so the link keeps its
+   * one destination and the rest of its text is plain; a label with none yet moves to the next text.
+   */
+  private splitReadLink(): void {
+    const link = this.currentLink;
+    if (link === null || link.closed || link.cancelled) return;
+    if (this.block.slice(link.start + 1).trim() === '') {
+      this.carry = link.address;
+      return;
+    }
+    this.block += `](${link.address})`;
+    link.closed = true;
+    this.currentLink = null;
   }
 
   /**
@@ -450,6 +490,7 @@ class Blocks {
    * the word, since the `[` of a link not written in the end is gone from the text.
    */
   openReadLink(address: string | null): void {
+    this.carry = null;
     if (address !== null && !this.pre && this.code === 0) {
       for (; this.word.read < this.block.length; this.word.read++) {
         const c = this.block[this.word.read]!;
@@ -466,6 +507,8 @@ class Blocks {
 
   /** An `a` of a browser read ends: after a link written whole the ledger reads a new word. */
   closeReadLink(): void {
+    // No anchor left: a block took this link's, and its label may wait for a text.
+    if (this.anchors.length === 0) this.carry = null;
     const written = this.block.length;
     this.closeLink('a');
     if (this.block.length > written) this.word = { read: this.block.length, tail: '', address: false };
@@ -675,14 +718,14 @@ export function stepsText(steps: readonly ReadStep[]): string {
         break;
       case 'open':
         if (step.tag === 'pre' && pres++ > 0) break;
-        blocks.begin(step.tag);
+        blocks.beginRead(step.tag);
         break;
       case 'close':
         if (step.tag === 'pre') {
           pres = Math.max(0, pres - 1);
           if (pres > 0) break;
         }
-        blocks.finish(step.tag);
+        blocks.finishRead(step.tag);
         break;
       case 'link':
         blocks.openReadLink(fetchAllowed(step.href) ? browserDestination(step.href) : null);
