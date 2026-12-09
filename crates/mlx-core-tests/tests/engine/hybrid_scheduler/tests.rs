@@ -4473,7 +4473,7 @@ fn geometric_extent_growth_preserves_idle_peer_up_to_max_step_and_evicts_above_o
 
 #[test]
 fn live_pool_snapshot_publishes_and_updates_lock_free() {
-    use mlx_core::engine::hybrid_scheduler::{LivePoolSnapshot, LivePoolStats};
+    use mlx_core::engine::hybrid_scheduler::LivePoolSnapshot;
     use mlx_core::engine::scheduler::BlockTelemetry;
 
     let snap = LivePoolSnapshot::new();
