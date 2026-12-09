@@ -112,7 +112,7 @@ A result that starts with BROWSER_ERROR has one sentence after the code. Do what
 | --- | --- |
 | stale-ref, unknown-ref | Use a ref from the newest list (the error result holds a fresh one). |
 | not-clickable | Read the reason line. If something covers the item (often a cookie banner), close it first. |
-| not-editable | Use browser_type only on textbox, searchbox, combobox, listbox, password or spinbutton (number field) items. |
+| not-editable | If a reason line follows, change the text to fit the field (shorter, longer or in the form it takes). Else use browser_type only on textbox, searchbox, combobox, listbox, password or spinbutton (number field) items. |
 | blocked | Do not open that address. Use one the user gave, a search result or a link from browser_read. To follow a link in the list, click its ref. |
 | page-changed | The page changed. Read the new list and pick the item again from it. |
 | stopped, taken-over | Stop now. Tell the user where you stopped. |

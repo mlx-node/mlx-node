@@ -42,7 +42,7 @@ export const BROWSER_ERROR_SENTENCES: Readonly<Record<BrowserErrorCode, string>>
   'stale-ref': 'That ref is from an older version of the page. Use a ref from the newest list below.',
   'not-clickable': 'That item cannot be used now. Read the reason. If something covers it, close that first.',
   'not-editable':
-    'That item does not take text. Use browser_type on a textbox, searchbox, password, combobox, listbox or spinbutton item, and browser_click on buttons and links.',
+    'That item does not take this text. If a reason line follows, change the text to fit the field; else use browser_type only on a textbox, searchbox, password, combobox, listbox or spinbutton item, and browser_click on buttons and links.',
   'no-option':
     'That dropdown has no option with this text. Type the whole text of one of its options, or its start: any option can be picked, not only the ones its line shows.',
   blocked:

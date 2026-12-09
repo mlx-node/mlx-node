@@ -718,6 +718,26 @@ describe('browser result text: what browser_type takes', () => {
     }
   });
 
+  it('R30 S-2: the not-editable sentence and the skill row hold for a text field that refuses this text: a reason line sends the model to change the text', () => {
+    const sentence = BROWSER_ERROR_SENTENCES['not-editable'];
+    const skill = readFileSync(
+      fileURLToPath(new URL('../skills/own/portato/skills/browser-tools/SKILL.md', import.meta.url)),
+      'utf8',
+    )
+      .split('\n')
+      .find((line) => line.startsWith('| not-editable |'))!;
+    expect(sentence).not.toContain('does not take text.');
+    expect(sentence.startsWith('That item does not take this text. ')).toBe(true);
+    for (const text of [sentence, skill])
+      expect(text).toContain('If a reason line follows, change the text to fit the field');
+    const reason = 'the field takes at most 10 characters; the text has 17';
+    expect(formatErrorText('not-editable', reason).split('\n')).toEqual([
+      'BROWSER_ERROR not-editable',
+      sentence,
+      `reason: ${reason}`,
+    ]);
+  });
+
   it('R24 M-2: the not-editable sentence, the browser_type ref and the skill name listbox, as a list select takes a pick', () => {
     const tool = TEXT_TOOL_DEFINITIONS.find((t) => t.name === 'browser_type') as unknown as {
       inputSchema: { properties: { ref: { description: string } } };
