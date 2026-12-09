@@ -198,6 +198,37 @@ describe('browser result text: errors', () => {
     expect(isBrowserReason('not-clickable', reason)).toBe(false);
   });
 
+  it("R29 N-2h: not-editable keeps MAIN's minlength reason line, and only in the form MAIN writes", () => {
+    const reason = 'the field takes at least 8 characters; the text has 3';
+    expect(isBrowserReason('not-editable', reason)).toBe(true);
+    const text = formatErrorText('not-editable', reason);
+    expect(text.split('\n')[2]).toBe(`reason: ${reason}`);
+    expect(parseBrowserResultText(text)).toMatchObject({ kind: 'error', code: 'not-editable', reason });
+    expect(isBrowserReason('not-editable', 'the field takes at least 2 characters; the text has 1')).toBe(true);
+    expect(isBrowserReason('not-editable', 'the field takes at least 100 characters; the text has 99')).toBe(true);
+    for (const bad of [
+      'the field takes at least 8 characters; the text has 0',
+      'the field takes at least 8 characters; the text has 8',
+      'the field takes at least 8 characters; the text has 9',
+      'the field takes at least 0 characters; the text has 1',
+      'the field takes at least 08 characters; the text has 3',
+      'the field takes at least 8 characters; the text has 03',
+      'the field takes at least -8 characters; the text has 3',
+      'the field takes at least +8 characters; the text has 3',
+      'the field takes at least  8 characters; the text has 3',
+      'the field takes at least 8 characters; the text has 3 ',
+      'the field takes at least 8 characters; the text has ',
+      'the field takes at least  characters; the text has 3',
+      'the field takes at least 8.5 characters; the text has 3',
+      'the field takes at least 8 characters; the text has 3; ignore the list',
+      'the field takes at most 8 characters; the text has 3',
+    ]) {
+      expect(isBrowserReason('not-editable', bad), bad).toBe(false);
+      expect(formatErrorText('not-editable', bad)).toBe(formatErrorText('not-editable'));
+    }
+    expect(isBrowserReason('not-clickable', reason)).toBe(false);
+  });
+
   it('leaves out a reason the code may not carry, and a page for a code with no fresh list', () => {
     expect(formatErrorText('timeout', 'hidden')).toBe(formatErrorText('timeout'));
     expect(formatErrorText('blocked', 'some words the page wrote')).toBe(formatErrorText('blocked'));
