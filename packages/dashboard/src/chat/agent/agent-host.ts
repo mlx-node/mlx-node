@@ -934,6 +934,8 @@ interface BrowserAsk {
   tab: number | null;
   /** The request's tool call id: the grant an allow mints is bound to it. */
   toolCallId: string;
+  /** The request: the move to Bypass writes its history line as for a new one. */
+  req: PermissionRequest;
 }
 
 /** A workflow run the host holds; one object from its first `active` until it leaves the ended list. */
@@ -2158,6 +2160,43 @@ export class AgentHost {
     }
     this.recordDenied(session, open.owner);
     this.settleInteraction(session, interactionId, open.withdrawn, 'cancelled');
+    return true;
+  }
+
+  /**
+   * Work, the move to Bypass: an open browser card is decided again as a new request of its call in Bypass is
+   * ({@link browserAllowAll}). One Bypass allows (a first act on a site) gets its history line, then the checks again
+   * (the mode, the owner live and not stopped, the site, post-mail consent, the card still open), then its grant and
+   * `allow-once`; a click or type whose tab is gone is refused with the tab note. An `open` or `type` card Bypass also
+   * asks for stays. False when the card was not allowed.
+   */
+  async allowOpenBrowser(sessionId: string, interactionId: string): Promise<boolean> {
+    const session = this.sessions.get(sessionId);
+    const open = session?.interactions.get(interactionId);
+    const ask = open === undefined ? undefined : this.browserAsks.get(open.interaction);
+    const proc = this.running?.process;
+    if (session === undefined || open === undefined || ask === undefined || proc === undefined) return false;
+    const bypass = (): Extract<BrowserDecision, { kind: 'bypass' }> | null => {
+      if (!this.asks(proc, session, open.owner) || session.browserOwners.get(ask.owner)?.stopped === true) return null;
+      const now = decideBrowserPermission(ask.call, this.browserFacts(session, ask.owner, this.modeOf(session.id)));
+      return now.kind === 'bypass' ? now : null;
+    };
+    if (bypass() === null) return false;
+    const mark = this.browserBypassMark(proc, session, open.owner, ask.req);
+    const written = await this.writeLine(session, mark);
+    const now = session.interactions.get(interactionId) === open ? bypass() : null;
+    if (!written || now === null) {
+      if (written) this.withdraw(session, mark);
+      return false;
+    }
+    if (hasRef(ask.call) && (ask.tab === null || ask.tab !== this.refTab(session, ask.call))) {
+      this.withdraw(session, mark);
+      this.replacedBrowser(session, interactionId, open, 'cancelled');
+      return false;
+    }
+    this.grantBrowser(session, ask.owner, ask.toolCallId, ask.call, now.origin, ask.tab);
+    this.settleInteraction(session, interactionId, ALLOW_ONCE_ANSWER, 'answered');
+    this.opts.listener?.onModeMarked?.(session.id, mark);
     return true;
   }
 
@@ -5531,6 +5570,7 @@ export class AgentHost {
       origin,
       tab: this.refTab(session, call),
       toolCallId: req.toolCallId,
+      req,
     });
     const turn = owner.kind === 'turn' ? owner.turn : null;
     if (turn !== null) this.holdCap(session, turn, true);
@@ -5586,24 +5626,7 @@ export class AgentHost {
     req: PermissionRequest,
     call: BrowserCall,
   ): Promise<unknown> {
-    const ask: Ask = {
-      proc,
-      session,
-      owner,
-      req,
-      place: { cwd: session.cwd, home: this.opts.homeDir ?? homedir() },
-      callSession: session.id,
-      elsewhere: false,
-    };
-    const shown = showableWhole(req) ? { ...this.card(ask, null), options: [] } : null;
-    const mark: AllowedMark = {
-      kind: 'allowed',
-      at: this.now(),
-      mode: 'bypass',
-      toolCallId: req.toolCallId,
-      access: accessOf(req),
-      card: shown,
-    };
+    const mark = this.browserBypassMark(proc, session, owner, req);
     const written = await this.writeLine(session, mark);
     if (!this.asks(proc, session, owner)) {
       if (written) this.withdraw(session, mark);
@@ -5623,6 +5646,33 @@ export class AgentHost {
     this.grantBrowser(session, id, req.toolCallId, call, now.origin, this.refTab(session, call));
     this.opts.listener?.onModeMarked?.(session.id, mark);
     return ALLOW_ONCE_ANSWER;
+  }
+
+  /** The Bypass history line of the session's own browser request. */
+  private browserBypassMark(
+    proc: AgentProcess,
+    session: HostSession,
+    owner: Owner,
+    req: PermissionRequest,
+  ): AllowedMark {
+    const ask: Ask = {
+      proc,
+      session,
+      owner,
+      req,
+      place: { cwd: session.cwd, home: this.opts.homeDir ?? homedir() },
+      callSession: session.id,
+      elsewhere: false,
+    };
+    const shown = showableWhole(req) ? { ...this.card(ask, null), options: [] } : null;
+    return {
+      kind: 'allowed',
+      at: this.now(),
+      mode: 'bypass',
+      toolCallId: req.toolCallId,
+      access: accessOf(req),
+      card: shown,
+    };
   }
 
   /**

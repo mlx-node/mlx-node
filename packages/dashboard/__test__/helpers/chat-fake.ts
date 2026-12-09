@@ -422,6 +422,8 @@ export async function storedWhen(
 export interface FakeServiceOptions {
   /** Gmail of the service (default: none, Gmail reads as unavailable). */
   gmail?: ChatServiceOptions['gmail'];
+  /** The agent tabs (default: none, no session gets `mlx_browser`). */
+  browser?: ChatServiceOptions['browser'];
   mutate?: (scenario: Json) => void;
   /** Built over the service's own paths; default: the memory store with no key. */
   providers?: (paths: ChatPaths) => ProvidersService;
@@ -557,6 +559,12 @@ export function fakeService(name: string, options: FakeServiceOptions = {}): Fak
       ...(options.readTraceCalls === undefined ? {} : { readTraceCalls: options.readTraceCalls }),
       ...(options.contextSizes === undefined ? {} : { contextSizes: options.contextSizes }),
       ...(options.gmail === undefined ? {} : { gmail: options.gmail }),
+      ...(options.browser === undefined
+        ? {}
+        : {
+            browser: options.browser,
+            browserServer: { command: process.execPath, script: join(root, 'no-browser.js') },
+          }),
     });
   const records = (): Json[] => {
     try {

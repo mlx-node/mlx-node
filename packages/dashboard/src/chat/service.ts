@@ -2802,13 +2802,19 @@ export class ChatService {
   /**
    * The move to Bypass answers each open permission card it covers, one at a time: its history line, then the
    * reply, then its mark. A card that offers neither `allow-once` nor `reject-once` is withdrawn; a plan card, a
-   * card with `reject-once` only, and a helper `mlx_web` card waiting for post-mail consent stay. A failed line moves
+   * card with `reject-once` only, and a helper `mlx_web` card waiting for post-mail consent stay. A browser card is
+   * decided again as a new request of its call in Bypass ({@link AgentHost.allowOpenBrowser}). A failed line moves
    * the conversation to Ask; a move down stops the loop.
    */
   private async allowOpenCards(conversation: Conversation, cards: Interaction[], epoch: number): Promise<void> {
     const id = conversation.info.id;
     const host = this.hosts.work;
     for (const card of cards) {
+      if (card.kind === 'browser') {
+        await host.allowOpenBrowser(id, card.id);
+        if (this.epochOf(id) !== epoch || this.modeOf(id) !== 'bypass') return;
+        continue;
+      }
       if (card.kind !== 'permission') continue;
       const once = card.options.some((o) => o.optionId === ALLOW_ONCE_OPTION_ID);
       if (!once && !card.options.some((o) => o.optionId === REJECT_ONCE_OPTION_ID)) {

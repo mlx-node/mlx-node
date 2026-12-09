@@ -923,6 +923,153 @@ describe('Work browser turns', () => {
     }
   });
 
+  /** A Work fake whose mode the test moves, and whose first history line waits for `write`. */
+  async function movable(options: { gmail?: GmailSource; steps: Json[] }) {
+    const { source, log, page } = fakeBrowser();
+    const mode: { now: 'ask' | 'auto' | 'bypass' } = { now: 'ask' };
+    const line: { writes: number; write: (ok: boolean) => void } = { writes: 0, write: () => {} };
+    const fake = await browserFake({
+      mode: 'work',
+      permission: { modeOf: () => mode.now, watched: () => true },
+      browser: source,
+      ...(options.gmail === undefined ? {} : { gmail: options.gmail }),
+      modeAllowed: () => {
+        line.writes += 1;
+        if (line.writes > 1) return Promise.resolve(true);
+        return new Promise((resolve) => {
+          line.write = resolve;
+        });
+      },
+      scenario: () => scenario('work-always', [{ match: '', steps: options.steps }]),
+    });
+    return { fake, log, page, mode, line };
+  }
+
+  it('R9 H-2: the move to Bypass allows a first-click card as a new click in Bypass: its line, then its grant and allow', async () => {
+    const { fake, log, mode, line } = await movable({ steps: [call('browser_click', { ref: 'e3' }), ...END] });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+      await cardCount(fake, 1);
+      const card = browserCard(fake, 0);
+      expect(card).toMatchObject({ ask: 'act', origin: SITE });
+      mode.now = 'bypass';
+      const allowing = fake.host.allowOpenBrowser(sessionId, card.id);
+      await until(() => line.writes === 1);
+      expect(log.grants).toEqual([]);
+      line.write(true);
+      expect(await allowing).toBe(true);
+      expect((await turn.done).outcome).toBe('completed');
+      expect(answers(fake)).toEqual([ALLOW]);
+      expect(fake.closed).toEqual([{ sessionId, id: card.id, reason: 'answered' }]);
+      expect(fake.marks).toEqual([expect.objectContaining({ kind: 'allowed', mode: 'bypass', toolCallId: 'toolu_1' })]);
+      expect(log.grants.map((g) => [g.toolCallId, g.tool, g.origin, g.tab])).toEqual([
+        ['toolu_1', 'browser_click', SITE, 1],
+      ]);
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it('R9 H-2: after a mail read the move to Bypass leaves the exact-address and exact-text cards open, no line', async () => {
+    const { fake, log, mode, line } = await movable({
+      gmail: mailRead,
+      steps: [
+        call('browser_open', { url: 'https://news.example/' }),
+        call('browser_type', { ref: 'e5', text: 'x' }),
+        ...END,
+      ],
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+      await cardCount(fake, 1);
+      expect(browserCard(fake, 0)).toMatchObject({ ask: 'open' });
+      mode.now = 'bypass';
+      expect(await fake.host.allowOpenBrowser(sessionId, browserCard(fake, 0).id)).toBe(false);
+      expect(fake.closed).toEqual([]);
+      fake.host.answerBrowser(sessionId, browserCard(fake, 0).id, 'allow');
+      await cardCount(fake, 2);
+      expect(browserCard(fake, 1)).toMatchObject({ ask: 'type', exact: 'x' });
+      expect(await fake.host.allowOpenBrowser(sessionId, browserCard(fake, 1).id)).toBe(false);
+      expect(fake.closed).toHaveLength(1);
+      fake.host.answerBrowser(sessionId, browserCard(fake, 1).id, 'allow');
+      expect((await turn.done).outcome).toBe('completed');
+      expect(line.writes).toBe(0);
+      expect([fake.marks, fake.withdrawn]).toEqual([[], []]);
+      expect(log.grants.map((g) => g.tool)).toEqual(['browser_open', 'browser_type']);
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it('R9 H-2: a Stop during the history line of the move to Bypass: the stop note, the line withdrawn, no grant', async () => {
+    const { fake, log, mode, line } = await movable({ steps: [call('browser_click', { ref: 'e3' }), ...END] });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+      await cardCount(fake, 1);
+      mode.now = 'bypass';
+      const allowing = fake.host.allowOpenBrowser(sessionId, browserCard(fake, 0).id);
+      await until(() => line.writes === 1);
+      fake.host.browserStopped(log.issued[0]!, fake.host.turnState(sessionId)!.turnId);
+      line.write(true);
+      expect(await allowing).toBe(false);
+      expect((await turn.done).outcome).toBe('completed');
+      expect(answers(fake)).toEqual([denied(BROWSER_STOPPED_NOTE)]);
+      expect(fake.withdrawn).toHaveLength(1);
+      expect(fake.marks).toEqual([]);
+      expect(log.grants).toEqual([]);
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it('R9 H-2: a click card whose tab was replaced: the move to Bypass refuses it with the tab note, line withdrawn, no grant', async () => {
+    const { fake, log, page, mode, line } = await movable({ steps: [call('browser_click', { ref: 'e3' }), ...END] });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+      await cardCount(fake, 1);
+      page.tab = 2;
+      mode.now = 'bypass';
+      const allowing = fake.host.allowOpenBrowser(sessionId, browserCard(fake, 0).id);
+      await until(() => line.writes === 1);
+      line.write(true);
+      expect(await allowing).toBe(false);
+      expect((await turn.done).outcome).toBe('completed');
+      expect(fake.closed).toEqual([{ sessionId, id: browserCard(fake, 0).id, reason: 'cancelled' }]);
+      expect(answers(fake)).toEqual([denied(BROWSER_TAB_REPLACED_NOTE)]);
+      expect(fake.withdrawn).toHaveLength(1);
+      expect(fake.marks).toEqual([]);
+      expect(log.grants).toEqual([]);
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it('R9 H-2: a move down during the history line of the move to Bypass: the line withdrawn, no grant, the card stays', async () => {
+    const { fake, log, mode, line } = await movable({ steps: [call('browser_click', { ref: 'e3' }), ...END] });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL, cwd: fake.project });
+      const turn = fake.host.startTurn(sessionId, 'go', { modelId: MODEL, cwd: fake.project });
+      await cardCount(fake, 1);
+      mode.now = 'bypass';
+      const allowing = fake.host.allowOpenBrowser(sessionId, browserCard(fake, 0).id);
+      await until(() => line.writes === 1);
+      mode.now = 'ask';
+      line.write(true);
+      expect(await allowing).toBe(false);
+      expect([fake.withdrawn.length, fake.closed.length, log.grants.length]).toEqual([1, 0, 0]);
+      fake.host.answerBrowser(sessionId, browserCard(fake, 0).id, 'allow');
+      expect((await turn.done).outcome).toBe('completed');
+      expect(answers(fake)).toEqual([ALLOW]);
+      expect(log.grants.map((g) => [g.tool, g.origin])).toEqual([['browser_click', SITE]]);
+    } finally {
+      await fake.close();
+    }
+  });
+
   /** A helper's ordinary Work card. */
   function workCard(fake: Fake, n: number): Extract<Interaction, { kind: 'permission' }> {
     const card = fake.interactions[n]?.interaction;
