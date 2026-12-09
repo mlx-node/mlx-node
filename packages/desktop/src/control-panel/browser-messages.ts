@@ -24,6 +24,7 @@ import {
   ITEM_NAME_MAX_CHARS,
   ITEM_ROLE_MAX_CHARS,
   opBudgetMs,
+  REF_MAX,
 } from '../main/agent-tabs/limits.js';
 
 export const BROWSER_CALL_MESSAGE = 'mlx-browser-call';
@@ -40,8 +41,6 @@ const NAME_MAX_CHARS = 128;
 const URL_MAX_CHARS = 2_048;
 /** The longest text `browser_type` reads, in code points (`args.ts` counts them so). */
 const TEXT_MAX_CODE_POINTS = 2_000;
-/** Refs are `e1` to `e999999`. */
-const REF_MAX = 999_999;
 
 type Fields = Record<string, unknown>;
 

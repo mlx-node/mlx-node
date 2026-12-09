@@ -484,6 +484,41 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
     p.stop();
   });
 
+  it('R29 R-1: ref past the readers: a click on e1000000, which a snapshot issued, reaches the driver and is answered', async () => {
+    const ran: AgentTabOp[] = [];
+    const w = world(async (op, control) => {
+      ran.push(op);
+      // A snapshot of a long conversation, whose allocator started near e999999.
+      if (op.kind === 'snapshot') control.next = 1_000_001;
+      return ok();
+    });
+    const p = w.panel();
+    const open: AgentTabRequest = {
+      conv: 'c1',
+      mode: 'chat',
+      owner: 't-1',
+      gen: 0,
+      op: { kind: 'open', url: 'https://example.com/' },
+    };
+    expect(await p.browser.control.call('b-1', open)).toEqual({ reply: ok(), admitted: true, tab: 1 });
+    expect(await p.browser.control.call('b-2', snapshot())).toEqual({ reply: ok(), admitted: true, tab: 1 });
+    const click: AgentTabRequest = {
+      ...snapshot(),
+      op: {
+        kind: 'click',
+        ref: 1_000_000,
+        origin: 'https://example.com',
+        tab: 1,
+        seen: { role: 'button', name: 'Go' },
+      },
+    };
+    const clicked = p.browser.control.call('b-3', click);
+    await vi.waitFor(() => expect(ran.map((op) => op.kind)).toEqual(['open', 'snapshot', 'click']));
+    expect(ran[2]).toEqual(click.op);
+    expect(await clicked).toEqual({ reply: ok(), admitted: true, tab: 1 });
+    p.stop();
+  });
+
   it('leaves the tab idle and kept when the child dies mid-op, and the next child reuses it', async () => {
     let hold: (() => void) | null = null;
     const w = world(async (op, control) => {

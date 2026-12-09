@@ -455,6 +455,69 @@ describe('page agent walk', () => {
     expect(controls(walk).map((c) => c.name)).toContain('Behind');
   });
 
+  it('R29 D-1: a closed drawer kept mounted under an aria-hidden, inert or visibility-hidden wrapper is no modal: the list shows the form, and type and pick work', () => {
+    const DRAWER = '<div role="dialog" aria-modal="true" aria-label="Menu"><button>Close</button></div>';
+    const FORM =
+      '<form><input id="name" aria-label="Name"><select id="size" aria-label="Size"><option>M</option><option>S</option></select></form>';
+    const closed: Array<[string, (p: ReturnType<typeof page>) => void]> = [
+      [`<div aria-hidden="true">${DRAWER}</div>${FORM}`, () => undefined],
+      [`<div inert>${DRAWER}</div>${FORM}`, () => undefined],
+      [`<div style="visibility: hidden">${DRAWER}</div>${FORM}`, () => undefined],
+      [
+        `<div aria-hidden="true"><x-drawer></x-drawer></div>${FORM}`,
+        (p) => {
+          p.q('x-drawer').attachShadow({ mode: 'open' }).innerHTML = DRAWER;
+        },
+      ],
+      [
+        `<x-drawer>${DRAWER}</x-drawer>${FORM}`,
+        (p) => {
+          const root = p.q('x-drawer').attachShadow({ mode: 'open' });
+          root.innerHTML = '<div aria-hidden="true"><slot></slot></div>';
+          // As Chromium has it; happy-dom has no `assignedSlot`.
+          Object.defineProperty(p.q('[role="dialog"]'), 'assignedSlot', { value: root.querySelector('slot') });
+        },
+      ],
+    ];
+    const seen = closed.map(([html, setup]) => {
+      const p = page(html);
+      setup(p);
+      const walk = p.agent.walk(1).walk;
+      const name = controls(walk).find((c) => c.name === 'Name');
+      const size = controls(walk).find((c) => c.name === 'Size');
+      if (name === undefined || size === undefined) return [html, walk.modal, 'not listed'];
+      const typedName = p.agent.type(name.ref, 'Ada', 0, { role: name.role, name: name.name });
+      const picked = p.agent.type(size.ref, 'S', 0, { role: size.role, name: size.name });
+      return [
+        html,
+        walk.modal,
+        typedName.ok ? 'ok' : typedName.error,
+        picked.ok ? 'ok' : picked.error,
+        p.q<HTMLInputElement>('#name').value,
+        p.q<HTMLSelectElement>('#size').value,
+      ];
+    });
+    expect(seen).toEqual(closed.map(([html]) => [html, null, 'ok', 'ok', 'Ada', 'S']));
+  });
+
+  it('R29 D-1: a mounted drawer once open keeps the list to itself and blocks the form behind it', () => {
+    const p = page(
+      '<div id="wrap" aria-hidden="true" inert style="visibility: hidden"><div role="dialog" aria-modal="true" aria-label="Menu"><button>Close</button></div></div><form><input id="name" aria-label="Name"></form>',
+    );
+    const name = controls(p.agent.walk(1).walk).find((c) => c.name === 'Name')!;
+    const wrap = p.q('#wrap');
+    wrap.removeAttribute('aria-hidden');
+    wrap.removeAttribute('inert');
+    wrap.style.removeProperty('visibility');
+    expect(p.agent.type(name.ref, 'Ada', 0, { role: name.role, name: name.name })).toEqual({
+      ok: false,
+      error: 'behind',
+    });
+    expect(p.q<HTMLInputElement>('#name').value).toBe('');
+    const walk = p.agent.walk(1).walk;
+    expect([walk.modal, controls(walk).map((c) => c.name)]).toEqual(['Menu', ['Close']]);
+  });
+
   it('keeps refs across walks, never reuses one, and starts at the tab next ref', () => {
     const { agent, doc } = page('<button id="a">A</button><button id="b">B</button>');
     const first = agent.walk(40);
@@ -827,6 +890,30 @@ describe('page agent point', () => {
     expect(agent.point(1, 3)).toEqual({ ok: true, x: 60, y: 20, target: shown('button', 'Go'), next: 3 });
     state.hit = q('label');
     expect(agent.point(2, 3)).toMatchObject({ ok: true, target: { role: 'textbox', name: 'Name' } });
+  });
+
+  it('R29 R-1: ref past the readers: the allocator issues refs past e999999 up to e999999999 and none after it', () => {
+    expect(PAGE_CAPS.refMax).toBe(999_999_999);
+    const html = '<button>A</button><button>B</button><button>C</button>';
+    const near = page(html).agent.walk(999_999);
+    expect(controls(near.walk).map((c) => c.ref)).toEqual([999_999, 1_000_000, 1_000_001]);
+    expect(near.walk.cut).toBe(false);
+    const { agent, q, state } = page(html);
+    const last = agent.walk(999_999_998);
+    expect(controls(last.walk).map((c) => [c.name, c.ref])).toEqual([
+      ['A', 999_999_998],
+      ['B', 999_999_999],
+    ]);
+    expect(last.walk.cut).toBe(true);
+    expect(last.next).toBe(1_000_000_000);
+    // A cover with no ref to name it: the click is refused, and no ref past the bound goes out.
+    state.hit = q('button:nth-of-type(3)');
+    expect(agent.point(999_999_998, last.next)).toEqual({
+      ok: false,
+      error: 'hidden',
+      target: shown('button', 'A'),
+      next: 1_000_000_000,
+    });
   });
 
   it('names the cover with a new ref', () => {

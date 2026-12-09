@@ -35,6 +35,7 @@ import {
   READ_STEPS_MAX,
   READ_VISIT_MAX,
   READ_WALK_MS,
+  REF_MAX,
   REPLY_MAX_CHARS,
   SHOT_MAX_BYTES,
   SHOT_QUALITY,
@@ -194,6 +195,7 @@ export const PAGE_CAPS: PageCaps = {
   readWalkMs: READ_WALK_MS,
   urlMaxChars: URL_MAX_CHARS,
   titleMaxChars: TITLE_MAX_CHARS,
+  refMax: REF_MAX,
 };
 
 /** Installs `globalThis.__mlx` in the isolated world and yields its document id. */
@@ -407,6 +409,11 @@ export const TEXT_NOT_TAKEN_REASON = 'the field does not take this text';
 /** The `reason:` of `not-editable` for a text longer than the field's `maxlength`, both in UTF-16 units. */
 export function textTooLongReason(max: number, length: number): string {
   return `the field takes at most ${max} characters; the text has ${length}`;
+}
+
+/** The `reason:` of `not-editable` for a non-empty text shorter than the field's `minlength`, both in UTF-16 units. */
+export function textTooShortReason(min: number, length: number): string {
+  return `the field takes at least ${min} characters; the text has ${length}`;
 }
 
 /**
@@ -1541,6 +1548,7 @@ export function createDriver(deps: DriverDeps): Driver {
       if (typed.error === 'several') return fail('no-option', OPTIONS_ALIKE_REASON, from);
       if (typed.error === 'not-taken') return fail('not-editable', TEXT_NOT_TAKEN_REASON, from);
       if (typed.error === 'too-long') return fail('not-editable', textTooLongReason(typed.max, typed.length), from);
+      if (typed.error === 'too-short') return fail('not-editable', textTooShortReason(typed.min, typed.length), from);
       return fail(typed.error, null, from);
     }
     control.action(typed.picked === null ? 'type' : 'pick', typed.picked ?? (typed.target.name || null));

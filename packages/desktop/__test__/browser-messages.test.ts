@@ -204,7 +204,7 @@ describe('the call MAIN reads', () => {
       { kind: 'click', ref: 12, tab: 1, seen: SEEN },
       { kind: 'click', ref: 0, origin: ORIGIN, tab: 1, seen: SEEN },
       { kind: 'click', ref: 1.5, origin: ORIGIN, tab: 1, seen: SEEN },
-      { kind: 'click', ref: 1_000_000, origin: ORIGIN, tab: 1, seen: SEEN },
+      { kind: 'click', ref: 1_000_000_000, origin: ORIGIN, tab: 1, seen: SEEN },
       { kind: 'click', ref: '12', origin: ORIGIN, tab: 1, seen: SEEN },
       { kind: 'click', ref: 12, origin: '', tab: 1, seen: SEEN },
       { kind: 'click', ref: 12, origin: ORIGIN, tab: 1, x: 1, seen: SEEN },
@@ -224,7 +224,7 @@ describe('the call MAIN reads', () => {
       readAgentTabRequest(
         request({
           kind: 'type',
-          ref: 999_999,
+          ref: 999_999_999,
           text: 'a'.repeat(2000),
           press: 'Tab',
           origin: ORIGIN,
@@ -318,16 +318,24 @@ describe('the call MAIN reads', () => {
     });
   });
 
-  it('takes every ref browser_click reads, e1 to e999999, as args.ts reads them', () => {
-    const clicked = (ref: number) =>
-      readAgentTabRequest(request({ kind: 'click', ref, origin: ORIGIN, tab: 1, seen: SEEN }));
-    for (const ref of [0, 1, 999_999, 1_000_000]) {
+  const clicked = (ref: number) =>
+    readAgentTabRequest(request({ kind: 'click', ref, origin: ORIGIN, tab: 1, seen: SEEN }));
+
+  it('R29 R-1: ref past the readers: takes every ref the page agent issues, e1 to e999999999, and none after it', () => {
+    expect(clicked(0)).toBeNull();
+    expect(clicked(1)).not.toBeNull();
+    expect(clicked(1_000_000)).not.toBeNull();
+    expect(limits.REF_MAX).toBe(999_999_999);
+    expect(clicked(limits.REF_MAX)).not.toBeNull();
+    expect(clicked(limits.REF_MAX + 1)).toBeNull();
+  });
+
+  it('R29 R-1: ref past the readers: takes every ref browser_click reads, as args.ts reads them', () => {
+    for (const ref of [0, 1, 999_999, 1_000_000, 999_999_999, 1_000_000_000]) {
       const main = clicked(ref) !== null;
       expect(readRef(ref) !== null, `ref ${ref}`).toBe(main);
       expect(readRef(`e${ref}`) !== null, `ref e${ref}`).toBe(main);
     }
-    expect(clicked(0)).toBeNull();
-    expect(clicked(1)).not.toBeNull();
   });
 
   it('takes every text browser_type reads: code points, as args.ts counts them', () => {
