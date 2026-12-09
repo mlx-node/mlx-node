@@ -14,6 +14,7 @@ import type {
   AgentTabReply,
   AgentTabRequest,
   Walk,
+  WalkItem,
 } from '../../dashboard/src/chat/browser/main-wire.js';
 import {
   coveredReason,
@@ -902,6 +903,130 @@ describe("a read fits the Control Panel's reply limit", () => {
       htmlCut: true,
       textCut: true,
     });
+  });
+});
+
+describe("R9 P-4: a page's own title or address never makes the Control Panel drop a reply", () => {
+  const HUGE = limits.REPLY_MAX_CHARS + 1;
+
+  /**
+   * A search field under the real page agent on a happy-dom page; typing into it sets the document's title to
+   * {@link HUGE} characters. The guest's own title and address are Chromium's: at most 4,096 and 2 MiB characters.
+   */
+  function titledPage() {
+    const win = new Window({ url: 'https://example.com/' });
+    win.document.title = 'Search';
+    win.document.body.innerHTML = '<input id="q" aria-label="Search"><p>Results</p>';
+    win.document.querySelector('#q')!.addEventListener('input', () => {
+      win.document.title = 'T'.repeat(HUGE);
+    });
+    const measure: Measure = {
+      box: () => ({ left: 10, top: 10, width: 100, height: 20 }),
+      view: () => ({ w: 1000, h: 800, x: 0, y: 0 }),
+      shown: () => true,
+      cursor: () => 'auto',
+      at: () => null,
+      reveal: () => undefined,
+      scrolls: () => false,
+    };
+    let agent: PageAgent | null = null;
+    const send = async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+      if (method !== 'Runtime.evaluate') return {};
+      const expression = String(params.expression);
+      if (expression.includes('globalThis.__mlx =')) {
+        agent = pageAgent(win as unknown as globalThis.Window & typeof globalThis, PAGE_CAPS, measure);
+        return { result: { value: agent.doc } };
+      }
+      if (expression.startsWith('__mlx.quiet(')) return { result: { value: true } };
+      // oxlint-disable-next-line no-implied-eval -- runs MAIN's expression on the page agent, as the isolated world does.
+      const ran = new Function('__mlx', `return ${expression};`)(agent) as unknown;
+      return { result: { value: ran } };
+    };
+    const page = fakePage({
+      url: () => win.location.href.slice(0, 2 * 1024 * 1024),
+      title: () => win.document.title.slice(0, 4_096),
+    });
+    const driver = createDriver({
+      cdp: { send, sendNow: send, ready: async () => undefined },
+      page,
+      mode: () => 'chat',
+      dark: () => false,
+    });
+    return { win, driver };
+  }
+
+  it('R9 P-4: a type whose page sets a huge title answers a result the Control Panel reads', async () => {
+    const { driver } = titledPage();
+    const control = fakeControl();
+    const listed = await driver.run(snapshot, control);
+    const search = listed.walk?.items.find((item) => item.t === 'c' && item.name === 'Search');
+    if (search === undefined || search.t !== 'c') throw new Error('no search field');
+    const reply = await driver.run(
+      { kind: 'type', ref: search.ref, text: 'cats', press: null, origin: 'https://example.com', tab: 1 },
+      fakeControl({ next: control.next }),
+    );
+    expect(reply).toMatchObject({ ok: true, page: { target: { name: 'Search' } } });
+    expect(readAgentTabReply(reply)).toEqual(reply);
+    if (!reply.ok) throw new Error('type failed');
+    expect(reply.page.title).toBe('T'.repeat(4_096));
+    expect(reply.walk).not.toBeNull();
+  });
+
+  it('R9 P-4: a read of a page with a huge title answers a result the Control Panel reads', async () => {
+    const { win, driver } = titledPage();
+    win.document.title = 'T'.repeat(HUGE);
+    const reply = await driver.run({ kind: 'read' }, fakeControl());
+    expect(readAgentTabReply(reply)).toEqual(reply);
+    expect(reply).toMatchObject({ ok: true, page: { title: 'T'.repeat(4_096) }, read: { text: 'Results' } });
+  });
+
+  it('R9 P-4: a snapshot of a page whose address grew past 2 MiB answers a result the Control Panel reads', async () => {
+    const { win, driver } = titledPage();
+    win.history.pushState(null, '', `/?${'q'.repeat(HUGE)}`);
+    const reply = await driver.run(snapshot, fakeControl());
+    expect(readAgentTabReply(reply)).toEqual(reply);
+    if (!reply.ok) throw new Error('snapshot failed');
+    expect(reply.page.url.length).toBe(2 * 1024 * 1024);
+    expect(reply.walk).not.toBeNull();
+  });
+
+  it('R9 P-4: MAIN cuts a list past the room its facts leave from its end, and marks it cut', async () => {
+    const url = `https://example.com/?${'q'.repeat(2 * 1024 * 1024 - 'https://example.com/?'.length)}`;
+    const item = (ref: number): WalkItem => ({
+      t: 'c',
+      ref,
+      role: 'button',
+      name: 'n'.repeat(200_000),
+      hint: null,
+      states: [],
+      value: null,
+      options: null,
+      more: 0,
+      pos: 'v',
+      sec: 0,
+    });
+    const walk: Walk = { ...WALK, items: Array.from({ length: 10 }, (_, i) => item(i + 1)) };
+    const { cdp } = fakeCdp();
+    const big: Cdp = {
+      ...cdp,
+      send: (method, params = {}) =>
+        method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.walk(')
+          ? Promise.resolve({ result: { value: { walk, next: 11, url, title: 'Example' } } })
+          : cdp.send(method, params),
+    };
+    const driver = createDriver({
+      cdp: big,
+      page: fakePage({ url: () => url }),
+      mode: () => 'chat',
+      dark: () => false,
+    });
+    const reply = await driver.run(snapshot, fakeControl());
+    expect(readAgentTabReply(reply)).toEqual(reply);
+    if (!reply.ok || reply.walk === null) throw new Error('no list');
+    expect(reply.walk.cut).toBe(true);
+    expect(reply.walk.items.map((i) => (i.t === 'c' ? i.ref : 0))).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
   });
 });
 

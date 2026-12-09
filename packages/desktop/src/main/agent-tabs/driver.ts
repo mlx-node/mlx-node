@@ -13,6 +13,7 @@ import type {
   PageEvent,
   PageFacts,
   Walk,
+  WalkItem,
 } from '@mlx-node/dashboard';
 
 import { type AgentNavigation, classifyAgentNavigation } from '../window-policy.js';
@@ -36,6 +37,8 @@ import {
   SHOT_QUALITY,
   SHOT_RETRY_QUALITY,
   SHOT_WIDTH_MAX,
+  TITLE_MAX_CHARS,
+  URL_MAX_CHARS,
   WALK_ITEMS_MAX,
   WALK_MAX_CHARS,
   WALK_SECTIONS_MAX,
@@ -181,6 +184,8 @@ export const PAGE_CAPS: PageCaps = {
   walkMaxChars: WALK_MAX_CHARS,
   htmlMaxChars: READ_HTML_MAX_CHARS,
   textMaxChars: READ_TEXT_MAX_CHARS,
+  urlMaxChars: URL_MAX_CHARS,
+  titleMaxChars: TITLE_MAX_CHARS,
 };
 
 /** Installs `globalThis.__mlx` in the isolated world and yields its document id. */
@@ -198,6 +203,38 @@ function factsChars(page: PageFacts): number {
     else if (event.kind !== 'file-picker') n += event.text.length;
   }
   return n;
+}
+
+function itemChars(item: WalkItem): number {
+  if (item.t === 'h' || item.t === 'm') return item.text.length;
+  if (item.t === 'f') return item.name.length;
+  let n = item.role.length + item.name.length + (item.hint?.length ?? 0) + (item.value?.length ?? 0);
+  for (const state of item.states) n += state.length;
+  for (const option of item.options ?? []) n += option.length;
+  return n;
+}
+
+/**
+ * The reply within the Control Panel's limit over all its strings. The page agent cuts each string it reads and its
+ * list to a share of the limit, and a read is cut to the room beside its facts; a list past the room its facts and
+ * reason leave is cut here from its end, or left out when not even its sections fit.
+ */
+function fitReply(reply: AgentTabReply): AgentTabReply {
+  const walk = reply.walk;
+  if (walk === null) return reply;
+  const room =
+    REPLY_MAX_CHARS - (reply.page === null ? 0 : factsChars(reply.page)) - (reply.ok ? 0 : (reply.reason?.length ?? 0));
+  let n = walk.doc.length + (walk.modal?.length ?? 0);
+  for (const section of walk.sections) n += section.role.length + (section.name?.length ?? 0);
+  let kept = 0;
+  for (const item of walk.items) {
+    const chars = itemChars(item);
+    if (n + chars > room) break;
+    n += chars;
+    kept += 1;
+  }
+  if (kept === walk.items.length && n <= room) return reply;
+  return { ...reply, walk: n > room ? null : { ...walk, cut: true, items: walk.items.slice(0, kept) } };
 }
 
 /**
@@ -1285,8 +1322,8 @@ export function createDriver(deps: DriverDeps): Driver {
       }
       // Also the ways out that never ask the gate: blocked, load-failed, timeout, hidden.
       const end = overtaken(from, control) ?? reply;
-      if (end.ok || end.code !== 'timeout') return end;
-      return { ...end, reason: inputSent ? SENT_TIMEOUT_REASON : null };
+      if (end.ok || end.code !== 'timeout') return fitReply(end);
+      return fitReply({ ...end, reason: inputSent ? SENT_TIMEOUT_REASON : null });
     },
     overdue(control) {
       const late = opFrom === null ? null : overtaken(opFrom, control);

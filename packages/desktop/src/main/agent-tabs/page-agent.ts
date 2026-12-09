@@ -42,6 +42,9 @@ export interface PageCaps {
   walkMaxChars: number;
   htmlMaxChars: number;
   textMaxChars: number;
+  /** The page's address and title, cut where Chromium cuts its own. */
+  urlMaxChars: number;
+  titleMaxChars: number;
 }
 
 /** One key for {@link PageAgent.pageKey}, from the key table in `keys.ts`. */
@@ -862,8 +865,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     return {
       walk: { doc: agent.doc, vw, vh, modal: modalName, cut, sections, items },
       next,
-      url: win.location.href,
-      title: document.title,
+      url: win.location.href.slice(0, caps.urlMaxChars),
+      title: document.title.slice(0, caps.titleMaxChars),
     };
   }
 
@@ -1307,8 +1310,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     const inner = body === null ? '' : (body.innerText ?? body.textContent ?? '');
     return {
       doc: agent.doc,
-      url: win.location.href,
-      title: document.title,
+      url: win.location.href.slice(0, caps.urlMaxChars),
+      title: document.title.slice(0, caps.titleMaxChars),
       html: all.slice(0, caps.htmlMaxChars),
       text: inner.slice(0, caps.textMaxChars),
       htmlCut: all.length > caps.htmlMaxChars,
