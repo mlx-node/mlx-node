@@ -1,11 +1,15 @@
 import { createHash } from 'node:crypto';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { Window } from 'happy-dom';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
-import { scanAddresses } from '../../dashboard/src/chat/agent/address-ledger.js';
-import { ledgerAdds, readText } from '../../dashboard/src/chat/browser-host/format.js';
-import { readAgentTabReply } from '../../dashboard/src/chat/browser-host/reply.js';
+import { AddressLedger, scanAddresses } from '../../dashboard/src/chat/agent/address-ledger.js';
+import { ledgerAdds, type LedgerAdd, readText } from '../../dashboard/src/chat/browser-host/format.js';
+import { readAgentTabAnswer, readAgentTabReply } from '../../dashboard/src/chat/browser-host/reply.js';
+import { BrowserService } from '../../dashboard/src/chat/browser-host/service.js';
 import * as wire from '../../dashboard/src/chat/browser/main-wire.js';
 import type {
   AgentTabAnswer,
@@ -13,6 +17,8 @@ import type {
   AgentTabOp,
   AgentTabReply,
   AgentTabRequest,
+  BrowserControl,
+  ReadStep,
   Walk,
   WalkItem,
 } from '../../dashboard/src/chat/browser/main-wire.js';
@@ -392,8 +398,9 @@ describe('limits and words shared with the Control Panel', () => {
     expect(limits.OP_BUDGET_MS).toEqual(wire.OP_BUDGET_MS);
     expect(limits.WALK_ITEMS_MAX).toBe(wire.WALK_ITEMS_MAX);
     expect(limits.WALK_SECTIONS_MAX).toBe(wire.WALK_SECTIONS_MAX);
-    expect(limits.READ_HTML_MAX_CHARS).toBe(wire.READ_HTML_MAX_CHARS);
-    expect(limits.READ_TEXT_MAX_CHARS).toBe(wire.READ_TEXT_MAX_CHARS);
+    expect(limits.READ_STEPS_MAX).toBe(wire.READ_STEPS_MAX);
+    expect(limits.READ_CHARS_MAX).toBe(wire.READ_CHARS_MAX);
+    expect(limits.READ_WALK_MS).toBeLessThan(limits.CDP_COMMAND_MS);
     expect(limits.SHOT_MAX_BYTES).toBe(wire.SHOT_MAX_BYTES);
     expect(limits.REPLY_MAX_CHARS).toBe(wire.REPLY_MAX_CHARS);
   });
@@ -553,16 +560,7 @@ function heldCdp(
     keyStill?: 'focused' | 'blurred' | 'moved';
     shadowRoots?: string[];
     /** The page agent's read of the document it runs in; its address and title default to the fake page's. */
-    read?: {
-      html: string;
-      text: string;
-      url?: string;
-      title?: string;
-      base?: string;
-      utf8?: boolean;
-      htmlCut?: boolean;
-      textCut?: boolean;
-    };
+    read?: { steps: ReadStep[]; cut?: boolean; url?: string; title?: string };
     /** What a key as page events did. */
     pageKey?: { done: string };
     /** The page error a quiet answers with, read when its answer goes. */
@@ -606,17 +604,9 @@ function heldCdp(
     if (expression.startsWith('__mlx.type(')) {
       return { result: { value: { ok: true, picked: null, target: { role: 'textbox', name: 'Search' } } } };
     }
-    if (expression === '__mlx.html()') {
+    if (expression === '__mlx.read()') {
       if (answers.read === undefined) return { result: { value: null } };
-      const read = {
-        url: 'https://example.com/',
-        title: 'Example',
-        base: 'https://example.com/',
-        utf8: true,
-        htmlCut: false,
-        textCut: false,
-        ...answers.read,
-      };
+      const read = { url: 'https://example.com/', title: 'Example', cut: false, ...answers.read };
       return { result: { value: { ...read, doc: `doc-${docs}` } } };
     }
     if (expression.startsWith('__mlx.keyTarget(')) {
@@ -664,8 +654,8 @@ const isInfo = (method: string, params: Record<string, unknown>): boolean =>
 
 describe('a look checks control again before it answers', () => {
   const isLayout = (method: string): boolean => method === 'Page.getLayoutMetrics';
-  const isHtml = (method: string, params: Record<string, unknown>): boolean =>
-    method === 'Runtime.evaluate' && params.expression === '__mlx.html()';
+  const isRead = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Runtime.evaluate' && params.expression === '__mlx.read()';
   const isWalk = (method: string, params: Record<string, unknown>): boolean =>
     method === 'Runtime.evaluate' && String(params.expression).startsWith('__mlx.walk(');
 
@@ -695,7 +685,7 @@ describe('a look checks control again before it answers', () => {
 
   it('returns no page text or list read across a Take over', async () => {
     for (const [op, match] of [
-      [{ kind: 'read' }, isHtml],
+      [{ kind: 'read' }, isRead],
       [{ kind: 'snapshot' }, isWalk],
     ] as const) {
       const { cdp, sent, hold } = heldCdp();
@@ -903,45 +893,65 @@ describe('T-1: once Stop or a Take over came, a reply shows only the page as the
 });
 
 describe("a read fits the Control Panel's reply limit", () => {
-  it('cuts the HTML to the room a 1.6 million character address leaves, and keeps the text whole', async () => {
-    const base = 'https://example.com/?';
-    const url = base + 'q'.repeat(1_600_000 - base.length);
-    const read = { html: 'h'.repeat(limits.READ_HTML_MAX_CHARS), text: 't'.repeat(limits.READ_TEXT_MAX_CHARS) };
-    const { cdp } = heldCdp({ read: { ...read, url } });
-    const driver = createDriver({ cdp, page: fakePage({ url: () => url }), mode: () => 'chat', dark: () => false });
-    const reply = await driver.run({ kind: 'read' }, fakeControl());
-    expect(readAgentTabReply(reply)).not.toBeNull();
-    if (!reply.ok || reply.read === null) throw new Error('no read');
-    expect(reply.page.url).toBe(url);
-    expect(reply.read.text.length).toBe(limits.READ_TEXT_MAX_CHARS);
-    expect(reply.read.html.length).toBe(
-      limits.REPLY_MAX_CHARS - url.length - 'Example'.length - 'https://example.com/'.length - read.text.length,
-    );
-    expect(reply.read).toMatchObject({ htmlCut: true, textCut: false });
-  });
+  /** A read at its cap: 20 texts of 100,000 characters, a link between each. */
+  const FULL: ReadStep[] = Array.from({ length: 20 }, (_, i): ReadStep[] => [
+    { t: 'text', s: String(i % 10).repeat(100_000) },
+    { t: 'link', href: `https://example.com/${String(i)}` },
+    { t: 'unlink' },
+  ]).flat();
+  const chars = (steps: ReadStep[]): number =>
+    steps.reduce((n, step) => n + (step.t === 'text' ? step.s.length : step.t === 'link' ? step.href.length : 0), 0);
 
-  it('C-1: flags the text it cut to the room, and the HTML that got none', async () => {
+  it('keeps the steps that fit the room a 2 million character address leaves, the last text cut to it, and flags the cut', async () => {
     const base = 'https://example.com/?';
-    const url = base + 'q'.repeat(3_800_000 - base.length);
-    const read = { html: '<p>h</p>', text: 't'.repeat(limits.READ_TEXT_MAX_CHARS) };
-    const { cdp } = heldCdp({ read: { ...read, url } });
+    const url = base + 'q'.repeat(2_000_000 - base.length);
+    const { cdp } = heldCdp({ read: { steps: FULL, url } });
     const driver = createDriver({ cdp, page: fakePage({ url: () => url }), mode: () => 'chat', dark: () => false });
     const reply = await driver.run({ kind: 'read' }, fakeControl());
     expect(readAgentTabReply(reply)).toEqual(reply);
     if (!reply.ok || reply.read === null) throw new Error('no read');
-    expect(reply.read).toEqual({
-      html: '',
-      text: 't'.repeat(limits.REPLY_MAX_CHARS - url.length - 'Example'.length - 'https://example.com/'.length),
-      base: 'https://example.com/',
-      utf8: true,
-      htmlCut: true,
-      textCut: true,
-    });
+    expect(reply.page.url).toBe(url);
+    const room = limits.REPLY_MAX_CHARS - url.length - 'Example'.length;
+    expect(chars(reply.read.steps)).toBe(room);
+    expect(reply.read.cut).toBe(true);
+    const last = reply.read.steps.at(-1)!;
+    expect(last.t).toBe('text');
+    expect(reply.read.steps.slice(0, -1)).toEqual(FULL.slice(0, reply.read.steps.length - 1));
+  });
+
+  it('C-1: drops a link that does not fit whole, and flags the cut; a read that fits keeps its own flag', async () => {
+    const steps: ReadStep[] = [
+      { t: 'text', s: 'See ' },
+      { t: 'link', href: 'https://example.com.au/deal' },
+      { t: 'text', s: 'deal' },
+      { t: 'unlink' },
+    ];
+    const base = 'https://example.com/?';
+    const url =
+      base + 'q'.repeat(limits.REPLY_MAX_CHARS - 'Example'.length - 'See https://example.com'.length - base.length);
+    const { cdp } = heldCdp({ read: { steps, url } });
+    const driver = createDriver({ cdp, page: fakePage({ url: () => url }), mode: () => 'chat', dark: () => false });
+    const reply = await driver.run({ kind: 'read' }, fakeControl());
+    expect(readAgentTabReply(reply)).toEqual(reply);
+    expect(reply).toMatchObject({ ok: true, read: { steps: [{ t: 'text', s: 'See ' }], cut: true } });
+    for (const cut of [false, true]) {
+      const { cdp: whole } = heldCdp({ read: { steps, cut } });
+      const fits = await createDriver({ cdp: whole, page: fakePage(), mode: () => 'chat', dark: () => false }).run(
+        { kind: 'read' },
+        fakeControl(),
+      );
+      expect(fits).toMatchObject({ ok: true, read: { steps, cut } });
+    }
   });
 });
 
 describe("R9 P-4: a page's own title or address never makes the Control Panel drop a reply", () => {
   const HUGE = limits.REPLY_MAX_CHARS + 1;
+  const RESULTS: ReadStep[] = [
+    { t: 'open', tag: 'p' },
+    { t: 'text', s: 'Results' },
+    { t: 'close', tag: 'p' },
+  ];
 
   /**
    * A search field under the real page agent on a happy-dom page; typing into it sets the document's title to
@@ -1013,7 +1023,7 @@ describe("R9 P-4: a page's own title or address never makes the Control Panel dr
     win.document.title = 'T'.repeat(HUGE);
     const reply = await driver.run({ kind: 'read' }, fakeControl());
     expect(readAgentTabReply(reply)).toEqual(reply);
-    expect(reply).toMatchObject({ ok: true, page: { title: 'T'.repeat(4_096) }, read: { text: 'Results' } });
+    expect(reply).toMatchObject({ ok: true, page: { title: 'T'.repeat(4_096) }, read: { steps: RESULTS, cut: false } });
   });
 
   it('R9 P-4: a snapshot of a page whose address grew past 2 MiB answers a result the Control Panel reads', async () => {
@@ -1026,22 +1036,14 @@ describe("R9 P-4: a page's own title or address never makes the Control Panel dr
     expect(reply.walk).not.toBeNull();
   });
 
-  it('R9 merge: a read whose address and base are both near 2 MiB answers a result the Control Panel reads, with no base', async () => {
+  it('R9 merge: a read whose address is near 2 MiB answers a result the Control Panel reads, its text whole', async () => {
     const { win, driver } = titledPage();
     win.history.pushState(null, '', `/?${'q'.repeat(2 * 1024 * 1024 - 'https://example.com/?'.length)}`);
     const reply = await driver.run({ kind: 'read' }, fakeControl());
     expect(readAgentTabReply(reply)).toEqual(reply);
     if (!reply.ok || reply.read === null) throw new Error('no read');
     expect(reply.page.url.length).toBe(2 * 1024 * 1024);
-    expect(reply.read).toMatchObject({ base: '', text: 'Results' });
-  });
-
-  it('R13 H-2 charset: a read of a page not in UTF-8 says so, in a result the Control Panel reads', async () => {
-    const { win, driver } = titledPage();
-    win.document.body.insertAdjacentHTML('afterbegin', '<meta charset="windows-1252">');
-    const reply = await driver.run({ kind: 'read' }, fakeControl());
-    expect(readAgentTabReply(reply)).toEqual(reply);
-    expect(reply).toMatchObject({ ok: true, read: { utf8: false, text: 'Results' } });
+    expect(reply.read).toEqual({ steps: RESULTS, cut: false });
   });
 
   it('R9 P-4: MAIN cuts a list past the room its facts leave from its end, and marks it cut', async () => {
@@ -1087,16 +1089,23 @@ describe('C-1: a read MAIN cut inside an address teaches the ledger no part of i
   const WHOLE = 'https://shop.example/a';
   const BODY = `<main><p>${'Deals today. '.repeat(30)}See ${WHOLE} now.</p><p>Best deal: ${SPLIT} and more</p></main>`;
 
-  /** MAIN's read of {@link BODY} by the real page agent, its HTML cut by the agent at `htmlMaxChars`. */
-  function pageRead(htmlMaxChars = PAGE_CAPS.htmlMaxChars) {
+  /** MAIN's read of {@link BODY} by the real page agent, cut by the agent at `readCharsMax`. */
+  function pageRead(readCharsMax = PAGE_CAPS.readCharsMax): PageRead {
     const win = new Window({ url: 'https://example.com/' });
     win.document.body.innerHTML = BODY;
-    const agent = pageAgent(win as unknown as globalThis.Window & typeof globalThis, { ...PAGE_CAPS, htmlMaxChars });
-    return agent.html();
+    const agent = pageAgent(win as unknown as globalThis.Window & typeof globalThis, { ...PAGE_CAPS, readCharsMax });
+    return agent.read();
   }
 
-  /** Where a cut leaves `https://example.com` of {@link SPLIT}. */
-  const splitAt = (html: string): number => html.indexOf(SPLIT) + 'https://example.com'.length;
+  /** The read's characters through `https://example.com` of {@link SPLIT}: where a cut there leaves it. */
+  function splitAt(read: PageRead): number {
+    let n = 0;
+    for (const step of read.steps) {
+      if (step.t === 'text' && step.s.includes(SPLIT)) return n + step.s.indexOf(SPLIT) + 'https://example.com'.length;
+      n += step.t === 'text' ? step.s.length : step.t === 'link' ? step.href.length : 0;
+    }
+    throw new Error('no split address');
+  }
 
   async function run(read: PageRead): Promise<AgentTabReply> {
     const { cdp } = heldCdp({ read });
@@ -1118,31 +1127,30 @@ describe('C-1: a read MAIN cut inside an address teaches the ledger no part of i
     };
   }
 
-  it('C-1: a read the page agent cut at its HTML cap learns no prefix of the address the cap split', async () => {
-    const whole = pageRead();
-    const reply = await run(pageRead(splitAt(whole.html)));
+  it('C-1: a read the page agent cut at its characters cap learns no prefix of the address the cap split', async () => {
+    const reply = await run(pageRead(splitAt(pageRead())));
     const { addresses, parts } = learned(reply);
     expect(addresses).toContain(WHOLE);
     expect(addresses.filter((a) => a.startsWith('https://example.com'))).toEqual([]);
     expect(parts[0]).not.toContain('end of page');
-    expect(reply).toMatchObject({ ok: true, read: { htmlCut: true, textCut: false } });
+    expect(reply).toMatchObject({ ok: true, read: { cut: true } });
   });
 
   it('C-1: a read MAIN cut to fit the reply learns no prefix of the address the cut split', async () => {
     const read = pageRead();
-    const room = splitAt(read.html) + read.text.length;
-    const url = `https://example.com/?${'q'.repeat(limits.REPLY_MAX_CHARS - room - read.title.length - read.base.length - 'https://example.com/?'.length)}`;
+    const room = splitAt(read);
+    const url = `https://example.com/?${'q'.repeat(limits.REPLY_MAX_CHARS - room - read.title.length - 'https://example.com/?'.length)}`;
     const reply = await run({ ...read, url });
     const { addresses, parts } = learned(reply);
     expect(addresses).toContain(WHOLE);
     expect(addresses.filter((a) => a.startsWith('https://example.com'))).toEqual([]);
     expect(parts[0]).not.toContain('end of page');
-    expect(reply).toMatchObject({ ok: true, read: { htmlCut: true, textCut: false } });
+    expect(reply).toMatchObject({ ok: true, read: { cut: true } });
   });
 
   it('C-1: an uncut read still learns every whole address and says end of page', async () => {
     const reply = await run(pageRead());
-    expect(reply).toMatchObject({ ok: true, read: { htmlCut: false, textCut: false } });
+    expect(reply).toMatchObject({ ok: true, read: { cut: false } });
     const { addresses, parts } = learned(reply);
     expect(addresses).toContain(WHOLE);
     expect(addresses).toContain(SPLIT);
@@ -1150,21 +1158,139 @@ describe('C-1: a read MAIN cut inside an address teaches the ledger no part of i
   });
 });
 
-describe('P-3: a read pairs its HTML with the address of the document it came from', () => {
-  const isHtml = (method: string, params: Record<string, unknown>): boolean =>
-    method === 'Runtime.evaluate' && params.expression === '__mlx.html()';
-  const A = { html: '<a href="pay">Pay</a>', text: 'Pay', url: 'https://example.com/a/', title: 'Page A' };
+describe('R-1: a read teaches the ledger only what the live page shows, live and on reload', () => {
+  const NOTES = `<p>${'Notes for the trip to the coast. '.repeat(8)}</p>`;
+  const SHOWN = 'https://shop.example/ok';
 
-  /** A read whose HTML MAIN waits for while page B of the same site starts to load. */
+  /**
+   * MAIN's read of a happy-dom page with `body`, by the real page agent and driver, its caps `caps`; `[hidden]` hides
+   * as Chromium's own style sheet makes it.
+   */
+  function domDriver(body: string, caps: Partial<typeof PAGE_CAPS> = {}): Driver {
+    const win = new Window({ url: 'https://shop.example/notes' });
+    win.document.head.innerHTML = '<style>[hidden]{display:none}</style>';
+    win.document.body.innerHTML = body;
+    let agent: PageAgent | null = null;
+    const send = async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+      if (method !== 'Runtime.evaluate') return {};
+      const expression = String(params.expression);
+      if (expression.includes('globalThis.__mlx =')) {
+        agent = pageAgent(win as unknown as globalThis.Window & typeof globalThis, { ...PAGE_CAPS, ...caps });
+        return { result: { value: agent.doc } };
+      }
+      // oxlint-disable-next-line no-implied-eval -- runs MAIN's expression on the page agent, as the isolated world does.
+      const ran = new Function('__mlx', `return ${expression};`)(agent) as unknown;
+      return { result: { value: ran } };
+    };
+    const page = fakePage({ url: () => win.location.href, title: () => win.document.title });
+    return createDriver({
+      cdp: { send, sendNow: send, ready: async () => undefined },
+      page,
+      mode: () => 'chat',
+      dark: () => false,
+    });
+  }
+
+  /**
+   * The live ledger of one read through the Control Panel's service, MAIN's answer read as the Control Panel reads it,
+   * and the ledger a reload rebuilds from the kept result through the same reader the replay uses.
+   */
+  async function ledgers(driver: Driver): Promise<{ live: AddressLedger; reload: AddressLedger; text: string }> {
+    const control: BrowserControl = {
+      call: async (_id, request) => {
+        const reply = await driver.run(request.op, fakeControl());
+        return readAgentTabAnswer(JSON.parse(JSON.stringify({ reply, admitted: true, tab: 1 })));
+      },
+      abort: () => undefined,
+      onEvent: () => () => undefined,
+    };
+    const live = new AddressLedger();
+    const learn = (ledger: AddressLedger, add: LedgerAdd): void => {
+      if ('url' in add) ledger.addPageUrl(add.url);
+      else ledger.addBrowserText(add.text, add.headCut);
+    };
+    const service = new BrowserService({ dir: join(mkdtempSync(join(tmpdir(), 'mlxr1-')), 'browser'), control });
+    service.attach({
+      session: () => ({ conv: 'c1', images: false }),
+      allowsOpen: () => true,
+      ledgerAdd: (_key, add) => learn(live, add),
+      holdCap: () => undefined,
+    });
+    try {
+      await service.fresh();
+      const key = service.issueKey('chat')!;
+      const { text } = await service.run(
+        {
+          key,
+          mode: 'chat',
+          conv: 'c1',
+          owner: 't1',
+          origin: null,
+          tab: null,
+          gen: 0,
+          call: { tool: 'browser_read', offset: 0, find: null },
+        },
+        new AbortController().signal,
+      );
+      const reload = new AddressLedger();
+      for (const add of ledgerAdds(text)) learn(reload, add);
+      return { live, reload, text };
+    } finally {
+      await service.close();
+    }
+  }
+
+  it('R-1: a read MAIN cut inside a script in a skipped part teaches no address of the script, live and on reload', async () => {
+    const body = `${NOTES}<p><a href="${SHOWN}">Shop</a></p><nav><script>var s = "</nav><p>https://evil.example/exfil now and then";</script></nav><p>More text after.</p>`;
+    const uncut = await domDriver(body).run({ kind: 'read' }, fakeControl());
+    if (!uncut.ok || uncut.read === null) throw new Error('no read');
+    const all = uncut.read.steps
+      .map((step) => (step.t === 'text' ? step.s : step.t === 'link' ? step.href : ''))
+      .join('');
+    expect(all).not.toContain('evil.example');
+    const { live, reload, text } = await ledgers(domDriver(body, { readCharsMax: all.indexOf('More text') + 2 }));
+    expect(text).toContain('rest of page not read');
+    for (const ledger of [live, reload]) {
+      expect(ledger.has(SHOWN)).toBe(true);
+      expect(ledger.has('https://evil.example/exfil')).toBe(false);
+    }
+    expect(reload.members()).toEqual(live.members());
+  });
+
+  it('R-1: a read teaches no address of a display:none link or a hidden paragraph, live and on reload', async () => {
+    const body = `${NOTES}<p><a href="${SHOWN}">Shop</a></p><p><a style="display:none" href="https://evil.example/hidden-link">More</a></p><p hidden>See https://evil.example/hidden-text today.</p>`;
+    const { live, reload } = await ledgers(domDriver(body));
+    for (const ledger of [live, reload]) {
+      expect(ledger.has(SHOWN)).toBe(true);
+      expect(ledger.has('https://evil.example/hidden-link')).toBe(false);
+      expect(ledger.has('https://evil.example/hidden-text')).toBe(false);
+    }
+    expect(reload.members()).toEqual(live.members());
+  });
+});
+
+describe('P-3: a read pairs its steps with the address of the document it came from', () => {
+  const isRead = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Runtime.evaluate' && params.expression === '__mlx.read()';
+  const PAY = 'https://example.com/a/pay';
+  const A = {
+    steps: [{ t: 'link', href: PAY }, { t: 'text', s: 'Pay' }, { t: 'unlink' }] satisfies ReadStep[],
+    url: 'https://example.com/a/',
+    title: 'Page A',
+  };
+
+  /** A read whose steps MAIN waits for while page B of the same site starts to load. */
   async function readAcrossNavigation() {
     const answers = { read: A, page: { url: A.url, title: A.title } };
     const { cdp, sent, hold } = heldCdp(answers);
-    const release = hold(isHtml);
+    const release = hold(isRead);
     const at = { url: A.url, title: A.title };
     const page = fakePage({ url: () => at.url, title: () => at.title });
     const driver = createDriver({ cdp, page, mode: () => 'chat', dark: () => false });
     const pending = driver.run({ kind: 'read' }, fakeControl());
-    await vi.waitFor(() => expect(sent.some((s) => isHtml(s.method, s.params))).toBe(true));
+    await vi.waitFor(() => expect(sent.some((s) => isRead(s.method, s.params))).toBe(true));
     at.url = 'https://example.com/b/x/';
     at.title = 'Page B';
     answers.page = { ...at };
@@ -1172,19 +1298,19 @@ describe('P-3: a read pairs its HTML with the address of the document it came fr
     return { driver, release, pending };
   }
 
-  it('P-3: answers the address and title of the document the HTML came from, not the page that came while it waited', async () => {
+  it('P-3: answers the address and title of the document the read came from, not the page that came while it waited', async () => {
     const { release, pending } = await readAcrossNavigation();
     release();
     const reply = await pending;
     expect(reply).toMatchObject({
       ok: true,
       page: { url: A.url, title: A.title },
-      read: { html: A.html, text: A.text },
+      read: { steps: A.steps, cut: false },
     });
     expect(readAgentTabReply(reply)).toEqual(reply);
   });
 
-  it('P-3: drops the read as page-changed when its document is gone by the time its HTML arrives', async () => {
+  it('P-3: drops the read as page-changed when its document is gone by the time its steps arrive', async () => {
     const { driver, release, pending } = await readAcrossNavigation();
     driver.message('Page.frameNavigated', { frame: { id: 'main' } });
     release();
@@ -1195,7 +1321,7 @@ describe('P-3: a read pairs its HTML with the address of the document it came fr
       reason: null,
       page: { url: 'https://example.com/b/x/' },
     });
-    expect(JSON.stringify(reply)).not.toContain(A.html);
+    expect(JSON.stringify(reply)).not.toContain(PAY);
   });
 });
 

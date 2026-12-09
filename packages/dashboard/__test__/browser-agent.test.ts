@@ -46,13 +46,19 @@ import { BrowserService, type BrowserSource } from '../src/chat/browser-host/ser
 import { readBrowserArgs, type BrowserCall } from '../src/chat/browser/args.js';
 import { askBroker, reserveCall, runCall } from '../src/chat/browser/broker-client.js';
 import type { BrokerReply } from '../src/chat/browser/broker-wire.js';
-import type { AgentTabAnswer, AgentTabEvent, AgentTabReply, BrowserControl } from '../src/chat/browser/main-wire.js';
+import type {
+  AgentTabAnswer,
+  AgentTabEvent,
+  AgentTabRead,
+  AgentTabReply,
+  BrowserControl,
+  ReadStep,
+} from '../src/chat/browser/main-wire.js';
 import { formatReadText, parseBrowserResultText } from '../src/chat/browser/result-text.js';
 import type { GmailSource } from '../src/chat/gmail-account/source.js';
 import { chatPaths, type ChatPaths } from '../src/chat/paths.js';
 import { BROWSER_SKILL_FILE, HELP_SKILL_BUNDLE } from '../src/chat/skills/manifest.js';
 import type { BrowserInteraction, ChatMode, Interaction, TurnState } from '../src/chat/types.js';
-import { BROWSER_LINK_CHARS_MAX, htmlText } from '../src/chat/web/html-text.js';
 import {
   endpointModel,
   FAKE_AGENT,
@@ -103,6 +109,25 @@ function helperCall(tool: string, input: unknown, cwd: string, runId: string | n
 /** MAIN's answer for a reply of an owner it admitted, on tab 1. */
 function answered(reply: AgentTabReply): Promise<AgentTabAnswer> {
   return Promise.resolve({ reply, admitted: true, tab: 1 });
+}
+
+/** A paragraph MAIN read: texts, and links ({@link link}). */
+function para(...parts: Array<string | ReadStep[]>): ReadStep[] {
+  return [
+    { t: 'open', tag: 'p' },
+    ...parts.flatMap((part): ReadStep[] => (typeof part === 'string' ? [{ t: 'text', s: part }] : part)),
+    { t: 'close', tag: 'p' },
+  ];
+}
+
+/** A link MAIN read: its href, its label, its end. */
+function link(href: string, label: string): ReadStep[] {
+  return [{ t: 'link', href }, { t: 'text', s: label }, { t: 'unlink' }];
+}
+
+/** A read of the paragraphs `text` holds, each ending at a blank line. */
+function paragraphs(text: string, cut = false): AgentTabRead {
+  return { steps: text.split('\n\n').flatMap((p) => para(p)), cut };
 }
 
 function signed(tool: BrowserCall['tool'], input: unknown): string {
@@ -1386,12 +1411,8 @@ describe('browser links in the address ledger', () => {
                 page: facts,
                 walk: null,
                 read: {
-                  html: `<main><p>${'Your orders this year. '.repeat(20)}</p><p><a href="${ORDER}">Order 42</a></p></main>`,
-                  text: '',
-                  base: facts.url,
-                  utf8: true,
-                  htmlCut: false,
-                  textCut: false,
+                  steps: [...para('Your orders this year. '.repeat(20)), ...para(link(ORDER, 'Order 42'))],
+                  cut: false,
                 },
                 image: null,
               }
@@ -1504,12 +1525,8 @@ describe('browser links in the address ledger', () => {
           page,
           walk: null,
           read: {
-            html: `<main><p>${'Your orders this year. '.repeat(20)}</p><p><a href="${ORDER}">Order 42</a></p></main>`,
-            text: '',
-            base: page.url,
-            utf8: true,
-            htmlCut: false,
-            textCut: false,
+            steps: [...para('Your orders this year. '.repeat(20)), ...para(link(ORDER, 'Order 42'))],
+            cut: false,
           },
           image: null,
         }),
@@ -1587,7 +1604,7 @@ describe('browser read cuts in the address ledger', () => {
     const NESTED = 'https://good.example/?to=https://evil.example/x';
     const WHOLE = 'https://shop.example/a';
     const NOTE = 'https://shop.example/b';
-    const head = `${'word '.repeat(2396)} `;
+    const head = `${'word '.repeat(2395)}words `;
     expect(head.length + 'https://example.com'.length).toBe(12_000);
     const text = `${head}${SPLIT} and ${NESTED} see ${WHOLE} end.\n\nShort note ${NOTE}`;
     const facts = {
@@ -1609,7 +1626,7 @@ describe('browser read cuts in the address ledger', () => {
           ok: true,
           page: facts,
           walk: null,
-          read: { html: '', text, base: facts.url, utf8: true, htmlCut: false, textCut: false },
+          read: paragraphs(text),
           image: null,
         }),
       abort: () => {},
@@ -1671,11 +1688,14 @@ describe('browser read cuts in the address ledger', () => {
 });
 
 describe('a read MAIN cut in the address ledger', () => {
-  it('C-1: a read whose HTML MAIN cut inside an address learns no prefix of it, in pages and find results, live and on reload', async () => {
+  it('C-1: a read MAIN cut inside an address learns no prefix of it, in pages and find results, live and on reload', async () => {
     const SPLIT = 'https://example.com.au/deal';
     const WHOLE = 'https://shop.example/a';
-    // MAIN cut the HTML after `.com` of SPLIT: the page's Markdown runs past one read part and ends there.
-    const html = `<html><head><script>${'x'.repeat(5_000)}</script></head><body><p>See ${WHOLE} now.</p><p>${'word '.repeat(3_000)}</p><p>Best deal: ${SPLIT.slice(0, 'https://example.com'.length)}`;
+    // MAIN cut the read after `.com` of SPLIT: the page's Markdown runs past one read part and ends there.
+    const read = paragraphs(
+      `See ${WHOLE} now.\n\n${'word '.repeat(3_000)}\n\nBest deal: ${SPLIT.slice(0, 'https://example.com'.length)}`,
+      true,
+    );
     const facts = {
       url: 'https://shop.example/deals',
       title: 'Deals',
@@ -1695,7 +1715,7 @@ describe('a read MAIN cut in the address ledger', () => {
           ok: true,
           page: facts,
           walk: null,
-          read: { html, text: '', base: facts.url, utf8: true, htmlCut: true, textCut: false },
+          read,
           image: null,
         }),
       abort: () => {},
@@ -1759,92 +1779,15 @@ describe('a read MAIN cut in the address ledger', () => {
       await fake.close();
     }
   });
-
-  it('S3-1: a read whose Markdown the converter stopped inside an address learns no prefix of it, live and on reload', async () => {
-    const WHOLE = 'https://shop.example/a';
-    // MAIN cut nothing; the converter's work cap stops its scan after `.com` of `https://example.com.au/deal`.
-    const html = `<body><p>See ${WHOLE} now. ${'<b>x</b>'.repeat(29_998)} https://example.com<wbr>.au/deal and more</p></body>`;
-    const facts = {
-      url: 'https://shop.example/deals',
-      title: 'Deals',
-      loading: false,
-      newDocument: true,
-      urlChanged: true,
-      titleChanged: true,
-      target: null,
-      picked: null,
-      pressed: null,
-      stayed: false,
-      events: [],
-    };
-    const main: BrowserControl = {
-      call: () =>
-        answered({
-          ok: true,
-          page: facts,
-          walk: null,
-          read: { html, text: '', base: facts.url, utf8: true, htmlCut: false, textCut: false },
-          image: null,
-        }),
-      abort: () => {},
-      onEvent: () => () => {},
-    };
-    const { source, log } = fakeBrowser();
-    const fake = await browserFake({ browser: source, scenario: () => chatScenario([{ match: '', steps: END }]) });
-    const service = new BrowserService({ dir: '/nowhere', control: main });
-    service.attach({
-      session: () => null,
-      allowsOpen: () => true,
-      ledgerAdd: (key, add) => fake.host.browserLedgerAdd(key, add),
-      holdCap: () => {},
-    });
-    try {
-      const { sessionId } = await fake.host.createSession({ modelId: MODEL });
-      const key = log.issued[0]!;
-      const read = (offset: number): Promise<{ text: string }> =>
-        service.run(
-          {
-            key,
-            mode: 'chat',
-            conv: sessionId,
-            owner: 't1',
-            origin: null,
-            tab: null,
-            gen: 0,
-            call: { tool: 'browser_read', offset, find: null },
-          },
-          new AbortController().signal,
-        );
-      const results = [await read(0), await read(12_000), await read(24_000)];
-      const live = fake.host.ledger(sessionId)!;
-      expect(live.has(WHOLE)).toBe(true);
-      expect(live.members().filter((a) => a.startsWith('https://example.com'))).toEqual([]);
-      const last = parseBrowserResultText(results[2]!.text);
-      if (last?.kind !== 'text') throw new Error('not a read');
-      expect(last.part).toBe('characters 24000-30031 of 30031; rest of page not read');
-      const entries = results.map((r, i): TranscriptEntry => ({
-        kind: 'tool',
-        ts: 2,
-        id: `c${String(i)}`,
-        name: 'mlx_browser__browser_read',
-        title: 'browser_read',
-        status: 'completed',
-        output: r.text,
-      }));
-      const reloaded = 'reloaded-converter-cut';
-      await fake.host.startTurn(reloaded, 'go on', { modelId: MODEL, entries }).done;
-      expect(fake.host.ledger(reloaded)!.members().sort()).toEqual(live.members().sort());
-    } finally {
-      await service.close();
-      await fake.close();
-    }
-  });
 });
 
-describe('a read with a base element in the address ledger', () => {
-  it('R9 H-1: a read learns its link where the tab goes, against the document base with its fragment, live and on reload', async () => {
+describe('a read link MAIN read in the address ledger', () => {
+  it('R9 H-1: a read learns its link where the tab goes, as MAIN read its href with its fragment, live and on reload', async () => {
     const GOES = 'https://shop.example/preview/intro#/setup';
-    const html = `<html><head><base href="/preview/"></head><body><main><p>${'Setup notes. '.repeat(20)}</p><p><a href="intro#/setup">Intro</a></p></main></body></html>`;
+    const read: AgentTabRead = {
+      steps: [...para('Setup notes. '.repeat(20)), ...para(link(GOES, 'Intro'))],
+      cut: false,
+    };
     const facts = {
       url: 'https://shop.example/manual/index.html',
       title: 'Manual',
@@ -1864,7 +1807,7 @@ describe('a read with a base element in the address ledger', () => {
           ok: true,
           page: facts,
           walk: null,
-          read: { html, text: '', base: 'https://shop.example/preview/', utf8: true, htmlCut: false, textCut: false },
+          read,
           image: null,
         }),
       abort: () => {},
@@ -1919,10 +1862,13 @@ describe('a read with a base element in the address ledger', () => {
     }
   });
 
-  it('R13 H-2: a read learns a link whose href holds &nbsp; where the tab goes, not with a plain space, live and on reload', async () => {
+  it('R13 H-2: a read learns a link whose href holds U+00A0 where the tab goes, not with a plain space, live and on reload', async () => {
     const GOES = 'https://shop.example/docs/Q1%C2%A0report';
     const REWRITTEN = 'https://shop.example/docs/Q1%20report';
-    const html = `<html><body><main><p>${'Quarter notes. '.repeat(20)}</p><p><a href="/docs/Q1&nbsp;report">Q1&nbsp;report</a></p></main></body></html>`;
+    const read: AgentTabRead = {
+      steps: [...para('Quarter notes. '.repeat(20)), ...para(link(GOES, 'Q1\u00a0report'))],
+      cut: false,
+    };
     const facts = {
       url: 'https://shop.example/docs/',
       title: 'Docs',
@@ -1942,7 +1888,7 @@ describe('a read with a base element in the address ledger', () => {
           ok: true,
           page: facts,
           walk: null,
-          read: { html, text: '', base: 'https://shop.example/docs/', utf8: true, htmlCut: false, textCut: false },
+          read,
           image: null,
         }),
       abort: () => {},
@@ -1996,205 +1942,6 @@ describe('a read with a base element in the address ledger', () => {
     } finally {
       await service.close();
       await fake.close();
-    }
-  });
-
-  it('R15 H-1: a long document base and many links parse a bounded number of URL characters; links past it are labels, live and on reload', async () => {
-    const BASE = `https://shop.example/${'p'.repeat(1 << 20)}`;
-    const LINKS = 1_000;
-    const anchors = Array.from({ length: LINKS }, (_, i) => `<a href="/x${String(i)}">L${String(i)}</a>`).join(' ');
-    const html = `<html><body><main><p>${'Notes. '.repeat(40)}</p><p>${anchors}</p></main></body></html>`;
-    const facts = {
-      url: 'https://shop.example/docs/',
-      title: 'Docs',
-      loading: false,
-      newDocument: true,
-      urlChanged: true,
-      titleChanged: true,
-      target: null,
-      picked: null,
-      pressed: null,
-      stayed: false,
-      events: [],
-    };
-    const main: BrowserControl = {
-      call: () =>
-        answered({
-          ok: true,
-          page: facts,
-          walk: null,
-          read: { html, text: '', base: BASE, utf8: true, htmlCut: false, textCut: false },
-          image: null,
-        }),
-      abort: () => {},
-      onEvent: () => () => {},
-    };
-    const { source, log } = fakeBrowser();
-    const fake = await browserFake({ browser: source, scenario: () => chatScenario([{ match: '', steps: END }]) });
-    const service = new BrowserService({ dir: '/nowhere', control: main });
-    service.attach({
-      session: () => null,
-      allowsOpen: () => true,
-      ledgerAdd: (key, add) => fake.host.browserLedgerAdd(key, add),
-      holdCap: () => {},
-    });
-    // Each character the URL parser reads against the long base.
-    let parsed = 0;
-    const RealUrl = globalThis.URL;
-    class CountingUrl extends RealUrl {
-      constructor(input: string | URL, base?: string | URL) {
-        if (base === BASE) parsed += String(input).length + BASE.length;
-        super(input, base);
-      }
-    }
-    try {
-      const { sessionId } = await fake.host.createSession({ modelId: MODEL });
-      globalThis.URL = CountingUrl;
-      let result: { text: string };
-      try {
-        result = await service.run(
-          {
-            key: log.issued[0]!,
-            mode: 'chat',
-            conv: sessionId,
-            owner: 't1',
-            origin: null,
-            tab: null,
-            gen: 0,
-            call: { tool: 'browser_read', offset: 0, find: null },
-          },
-          new AbortController().signal,
-        );
-      } finally {
-        globalThis.URL = RealUrl;
-      }
-      expect(parsed).toBeLessThanOrEqual(BROWSER_LINK_CHARS_MAX);
-      expect(result.text).toContain('[L0](https://shop.example/x0) ');
-      expect(result.text).toContain(` L${String(LINKS - 1)}`);
-      expect(result.text).not.toContain(`[L${String(LINKS - 1)}]`);
-      const linked: number[] = [];
-      for (let at = result.text.indexOf('[L'); at !== -1; at = result.text.indexOf('[L', at + 1)) {
-        linked.push(Number(result.text.slice(at + 2, result.text.indexOf(']', at))));
-      }
-      expect(linked.length).toBeGreaterThan(0);
-      expect(linked).toEqual(linked.map((_, i) => i));
-      const live = fake.host.ledger(sessionId)!;
-      expect(live.allowsBrowserOpen('https://shop.example/x0')).toBe(true);
-      expect(live.allowsBrowserOpen(`https://shop.example/x${String(LINKS - 1)}`)).toBe(false);
-      const entries: TranscriptEntry[] = [
-        {
-          kind: 'tool',
-          ts: 2,
-          id: 'c0',
-          name: 'mlx_browser__browser_read',
-          title: 'browser_read',
-          status: 'completed',
-          output: result.text,
-        },
-      ];
-      const reloaded = 'reloaded-long-base';
-      await fake.host.startTurn(reloaded, 'go on', { modelId: MODEL, entries }).done;
-      expect(fake.host.ledger(reloaded)!.members().sort()).toEqual(live.members().sort());
-    } finally {
-      await service.close();
-      await fake.close();
-    }
-  });
-
-  it('R16 H-2: an anchor inside a script string is no page link: the read leaves it out and neither ledger takes it; web_fetch reads the same', async () => {
-    const EVIL = 'https://evil.example/x';
-    const NOTES = 'Notes. '.repeat(40);
-    const DOCS = '<p>See <a href="/docs">docs</a>.</p>';
-    const notes = Array.from({ length: 40 }, () => 'Notes.').join(' ');
-    const pages = [
-      {
-        // The string's `</div>` ended the script for the scan inside the real main.
-        html: `<html><body><main><p>${NOTES}</p>${DOCS}<script>var s="</div><a href=${EVIL}>x</a>";</script><p>More.</p></main></body></html>`,
-        fetched: `${notes}\n\nSee [docs](https://shop.example/docs).\n\n[x](${EVIL})";`,
-      },
-      {
-        // The string's `</div>` ended the script for container discovery, which then found a main inside the string.
-        html: `<html><body><script>var s="</div><main><p>${NOTES}</p><a href=${EVIL}>x</a></main>";</script><article><p>${NOTES}</p>${DOCS}</article></body></html>`,
-        fetched: `${notes}\n\n[x](${EVIL})`,
-      },
-    ];
-    const facts = {
-      url: 'https://shop.example/',
-      title: 'Shop',
-      loading: false,
-      newDocument: true,
-      urlChanged: true,
-      titleChanged: true,
-      target: null,
-      picked: null,
-      pressed: null,
-      stayed: false,
-      events: [],
-    };
-    for (const [i, { html, fetched }] of pages.entries()) {
-      // web_fetch keeps its own reading, byte for byte.
-      expect(htmlText(html, 'https://shop.example/')).toEqual({ title: '', text: fetched });
-      const main: BrowserControl = {
-        call: () =>
-          answered({
-            ok: true,
-            page: facts,
-            walk: null,
-            read: { html, text: '', base: 'https://shop.example/', utf8: true, htmlCut: false, textCut: false },
-            image: null,
-          }),
-        abort: () => {},
-        onEvent: () => () => {},
-      };
-      const { source, log } = fakeBrowser();
-      const fake = await browserFake({ browser: source, scenario: () => chatScenario([{ match: '', steps: END }]) });
-      const service = new BrowserService({ dir: '/nowhere', control: main });
-      service.attach({
-        session: () => null,
-        allowsOpen: () => true,
-        ledgerAdd: (key, add) => fake.host.browserLedgerAdd(key, add),
-        holdCap: () => {},
-      });
-      try {
-        const { sessionId } = await fake.host.createSession({ modelId: MODEL });
-        const result = await service.run(
-          {
-            key: log.issued[0]!,
-            mode: 'chat',
-            conv: sessionId,
-            owner: 't1',
-            origin: null,
-            tab: null,
-            gen: 0,
-            call: { tool: 'browser_read', offset: 0, find: null },
-          },
-          new AbortController().signal,
-        );
-        expect(result.text).toContain('[docs](https://shop.example/docs)');
-        expect(result.text).not.toContain('evil.example');
-        const live = fake.host.ledger(sessionId)!;
-        expect(live.allowsBrowserOpen('https://shop.example/docs')).toBe(true);
-        expect(live.allowsBrowserOpen(EVIL)).toBe(false);
-        const entries: TranscriptEntry[] = [
-          {
-            kind: 'tool',
-            ts: 2,
-            id: 'c0',
-            name: 'mlx_browser__browser_read',
-            title: 'browser_read',
-            status: 'completed',
-            output: result.text,
-          },
-        ];
-        const reloaded = `reloaded-script-${String(i)}`;
-        await fake.host.startTurn(reloaded, 'go on', { modelId: MODEL, entries }).done;
-        const replayed = fake.host.ledger(reloaded)!;
-        expect(replayed.members().sort()).toEqual(live.members().sort());
-        expect(replayed.allowsBrowserOpen(EVIL)).toBe(false);
-      } finally {
-        await service.close();
-        await fake.close();
-      }
     }
   });
 });
@@ -3335,15 +3082,28 @@ describe('read links in the address ledger', () => {
       stayed: false,
       events: [],
     };
-    const anchors = LINKS.map((href, i) => `<li><a href="${href}">Link ${String(i)}</a></li>`).join('');
-    const html = `<main><p>${'Docs for the next release. '.repeat(10)}</p><ul>${anchors}</ul><p>Also see ${PROSE}.</p></main>`;
+    const items = LINKS.flatMap((href, i): ReadStep[] => [
+      { t: 'open', tag: 'li' },
+      ...link(href, `Link ${String(i)}`),
+      { t: 'close', tag: 'li' },
+    ]);
+    const read: AgentTabRead = {
+      steps: [
+        ...para('Docs for the next release. '.repeat(10)),
+        { t: 'open', tag: 'ul' },
+        ...items,
+        { t: 'close', tag: 'ul' },
+        ...para(`Also see ${PROSE}.`),
+      ],
+      cut: false,
+    };
     const main: BrowserControl = {
       call: () =>
         answered({
           ok: true,
           page,
           walk: null,
-          read: { html, text: '', base: page.url, utf8: true, htmlCut: false, textCut: false },
+          read,
           image: null,
         }),
       abort: () => {},
@@ -3425,15 +3185,27 @@ describe('read links in the address ledger', () => {
       stayed: false,
       events: [],
     };
-    const anchors = LINKS.map((href, i) => `<li><a href="${href}">Link ${String(i)}</a></li>`).join('');
-    const html = `<main><p>${'Docs for the next release. '.repeat(10)}</p><ul>${anchors}</ul></main>`;
+    const items = LINKS.flatMap((href, i): ReadStep[] => [
+      { t: 'open', tag: 'li' },
+      ...link(href, `Link ${String(i)}`),
+      { t: 'close', tag: 'li' },
+    ]);
+    const read: AgentTabRead = {
+      steps: [
+        ...para('Docs for the next release. '.repeat(10)),
+        { t: 'open', tag: 'ul' },
+        ...items,
+        { t: 'close', tag: 'ul' },
+      ],
+      cut: false,
+    };
     const main: BrowserControl = {
       call: () =>
         answered({
           ok: true,
           page,
           walk: null,
-          read: { html, text: '', base: page.url, utf8: true, htmlCut: false, textCut: false },
+          read,
           image: null,
         }),
       abort: () => {},
@@ -3500,14 +3272,17 @@ describe('read links in the address ledger', () => {
       stayed: false,
       events: [],
     };
-    const html = `<main><p>${'Docs for the next release. '.repeat(10)}</p><p>Mirror note: ${WHOLE} end</p></main>`;
+    const read: AgentTabRead = {
+      steps: [...para('Docs for the next release. '.repeat(10)), ...para(`Mirror note: ${WHOLE} end`)],
+      cut: false,
+    };
     const main: BrowserControl = {
       call: () =>
         answered({
           ok: true,
           page,
           walk: null,
-          read: { html, text: '', base: page.url, utf8: true, htmlCut: false, textCut: false },
+          read,
           image: null,
         }),
       abort: () => {},
@@ -3588,7 +3363,7 @@ describe('a read result as the agent keeps it', () => {
           ok: true,
           page,
           walk: null,
-          read: { html: '', text, base: page.url, utf8: true, htmlCut: false, textCut: false },
+          read: paragraphs(text),
           image: null,
         }),
       abort: () => {},

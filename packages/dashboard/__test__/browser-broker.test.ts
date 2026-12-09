@@ -1490,7 +1490,7 @@ describe('R9 C-1: a ref is good only on the agent tab its list came from', () =>
     s.control.answer = () => ({
       ...PAGE,
       walk: null,
-      read: { html: '<p>x</p>', text: 'x', base: facts().url, utf8: true, htmlCut: false, textCut: false },
+      read: { steps: [{ t: 'text', s: 'x' }], cut: false },
     });
     const read: BrowserCall = { tool: 'browser_read', offset: 0, find: null };
     expect(code(await s.ask(read, s.key, s.allow(read)))).toBe('text');

@@ -5,7 +5,7 @@
  * no name from outside itself; the page world never sees what it installs.
  */
 
-import type { Pos, Walk, WalkItem } from '@mlx-node/dashboard';
+import type { Pos, ReadStep, ReadTag, Walk, WalkItem } from '@mlx-node/dashboard';
 
 /** A client rect in CSS px, relative to its own document's viewport. */
 export interface Box {
@@ -40,8 +40,12 @@ export interface PageCaps {
   visitMax: number;
   /** The characters of all the strings of one walk, as the Control Panel counts them. */
   walkMaxChars: number;
-  htmlMaxChars: number;
-  textMaxChars: number;
+  readStepsMax: number;
+  /** The characters of one read's texts and link addresses together. */
+  readCharsMax: number;
+  readVisitMax: number;
+  /** How long one read walks before it stops, cut. */
+  readWalkMs: number;
   /** The page's address and title, cut where Chromium cuts its own. */
   urlMaxChars: number;
   titleMaxChars: number;
@@ -80,18 +84,9 @@ export interface PageRead {
   doc: string;
   url: string;
   title: string;
-  html: string;
-  text: string;
-  /**
-   * `document.baseURI`: where the links of `html` go. Empty past the URL cap, since links against a cut one go
-   * elsewhere.
-   */
-  base: string;
-  /** `document.characterSet` is UTF-8: on any other page the non-ASCII characters of a link's query go out in it. */
-  utf8: boolean;
-  /** The HTML or text went past its cap and was cut there. */
-  htmlCut: boolean;
-  textCut: boolean;
+  steps: ReadStep[];
+  /** A cap or the time ran out before the end of the part read. */
+  cut: boolean;
 }
 
 export interface PageAgent {
@@ -146,8 +141,8 @@ export interface PageAgent {
    */
   keyStill(): 'focused' | 'blurred' | 'moved';
   quiet(ms: number, cap: number): Promise<boolean>;
-  /** The document's HTML and text, with its id, address and title read in the same run. */
-  html(): PageRead;
+  /** The page's text and links as read steps, with its id, address and title read in the same run. */
+  read(): PageRead;
   info(): { visibility: string; hasFocus: boolean; vw: number; vh: number; dpr: number };
   scroll(direction: 'down' | 'up'): { moved: boolean };
 }
@@ -1869,21 +1864,181 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     });
   }
 
-  function html(): PageRead {
-    const all = document.documentElement?.outerHTML ?? '';
-    const body = document.body;
-    const inner = body === null ? '' : (body.innerText ?? body.textContent ?? '');
-    const base = document.baseURI;
+  const XHTML = 'http://www.w3.org/1999/xhtml';
+  /** Elements a read leaves out with all inside them: not drawn as text, not the page's own text, or form values. */
+  const READ_SKIP = new Set([
+    ...SKIP_TAGS,
+    'svg',
+    'canvas',
+    'iframe',
+    'frame',
+    'object',
+    'embed',
+    'form',
+    'nav',
+    'footer',
+    'textarea',
+    'select',
+  ]);
+  /** The wire's `READ_TAGS`, which the Control Panel's reader holds a read to (a test pins them alike). */
+  const READ_TAGS = new Set<string>([
+    'address',
+    'article',
+    'aside',
+    'blockquote',
+    'dd',
+    'details',
+    'dialog',
+    'div',
+    'dl',
+    'dt',
+    'figcaption',
+    'figure',
+    'h1',
+    'h2',
+    'h3',
+    'h4',
+    'h5',
+    'h6',
+    'header',
+    'hgroup',
+    'hr',
+    'li',
+    'main',
+    'ol',
+    'p',
+    'pre',
+    'section',
+    'table',
+    'tbody',
+    'tfoot',
+    'thead',
+    'tr',
+    'ul',
+    'br',
+    'code',
+    'td',
+    'th',
+  ]);
+  /** A main part or article with less text than this missed the page's text: the body is read instead. */
+  const PART_MIN_CHARS = 200;
+
+  /**
+   * The page as steps for the Control Panel's Markdown, from the live flat tree as this world sees it: each shown text
+   * node's data, the start and end of each {@link READ_TAGS} element, and each HTML `a` with an `href` as this world's
+   * `href` getter reads it, the address the tab goes to. An element of {@link READ_SKIP}, or one not shown, is left out
+   * with all inside it; so are closed shadow roots and frames. The steps are those of the first main part (`main` or
+   * `role="main"`), else the first `article`, else the body; one with too little text gives the body's.
+   */
+  function read(): PageRead {
+    const steps: ReadStep[] = [];
+    let chars = 0;
+    let visits = 0;
+    let cut = false;
+    const deadline = win.performance.now() + caps.readWalkMs;
+    interface Part {
+      from: number;
+      to: number | null;
+      whole: boolean;
+    }
+    const parts: { main: Part | null; article: Part | null } = { main: null, article: null };
+
+    function push(step: ReadStep, n: number): boolean {
+      if (cut || steps.length >= caps.readStepsMax || chars + n > caps.readCharsMax) {
+        cut = true;
+        return false;
+      }
+      steps.push(step);
+      chars += n;
+      return true;
+    }
+
+    /** A text past the room left goes in up to it, and the read is cut there. */
+    function pushText(s: string): void {
+      const room = caps.readCharsMax - chars;
+      if (s.length <= room) push({ t: 'text', s }, s.length);
+      else {
+        if (room > 0) push({ t: 'text', s: s.slice(0, room) }, room);
+        cut = true;
+      }
+    }
+
+    function readKids(el: Element): ArrayLike<Node> {
+      const root = el.shadowRoot;
+      if (root !== null) return root.childNodes;
+      if (el.localName === 'slot') {
+        const assigned = (el as HTMLSlotElement).assignedNodes({ flatten: true });
+        if (assigned.length > 0) return assigned;
+      }
+      return el.childNodes;
+    }
+
+    function visit(el: Element): void {
+      visits += 1;
+      if (visits > caps.readVisitMax || (visits % 512 === 0 && win.performance.now() > deadline)) {
+        cut = true;
+        return;
+      }
+      const tag = el.localName;
+      if (READ_SKIP.has(tag) || !m.shown(el)) return;
+      const block = READ_TAGS.has(tag) ? (tag as ReadTag) : null;
+      if (block !== null && !push({ t: 'open', tag: block }, 0)) return;
+      let linked = false;
+      if (tag === 'a' && el.namespaceURI === XHTML && el.hasAttribute('href')) {
+        const href = (el as HTMLAnchorElement).href;
+        if (href.length <= caps.urlMaxChars) {
+          if (!push({ t: 'link', href }, href.length)) return;
+          linked = true;
+        }
+      }
+      let part: Part | null = null;
+      if (parts.main === null && (tag === 'main' || el.getAttribute('role') === 'main')) {
+        part = { from: steps.length, to: null, whole: false };
+        parts.main = part;
+      }
+      if (parts.article === null && tag === 'article') {
+        part ??= { from: steps.length, to: null, whole: false };
+        parts.article = part;
+      }
+      const list = readKids(el);
+      for (let i = 0; i < list.length && !cut; i += 1) {
+        const node = list[i]!;
+        if (node.nodeType === 1) visit(node as Element);
+        else if (node.nodeType === 3 && node.nodeValue !== null && node.nodeValue !== '') pushText(node.nodeValue);
+      }
+      if (part !== null) {
+        part.to = steps.length;
+        part.whole = !cut;
+      }
+      if (linked) push({ t: 'unlink' }, 0);
+      if (block !== null) push({ t: 'close', tag: block }, 0);
+    }
+
+    const start = document.body ?? document.documentElement;
+    try {
+      if (start !== null) visit(start);
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+      cut = true;
+    }
+    let chosen = steps;
+    let chosenCut = cut;
+    const part = parts.main ?? parts.article;
+    if (part !== null) {
+      const slice = steps.slice(part.from, part.to ?? steps.length);
+      let n = 0;
+      for (const step of slice) if (step.t === 'text') n += step.s.trim().length;
+      if (n >= PART_MIN_CHARS) {
+        chosen = slice;
+        chosenCut = !part.whole;
+      }
+    }
     return {
       doc: agent.doc,
       url: win.location.href.slice(0, caps.urlMaxChars),
       title: document.title.slice(0, caps.titleMaxChars),
-      html: all.slice(0, caps.htmlMaxChars),
-      text: inner.slice(0, caps.textMaxChars),
-      base: base.length > caps.urlMaxChars ? '' : base,
-      utf8: document.characterSet === 'UTF-8',
-      htmlCut: all.length > caps.htmlMaxChars,
-      textCut: inner.length > caps.textMaxChars,
+      steps: chosen,
+      cut: chosenCut,
     };
   }
 
@@ -1936,7 +2091,7 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     keyTarget,
     keyStill,
     quiet,
-    html,
+    read,
     info,
     scroll,
   };

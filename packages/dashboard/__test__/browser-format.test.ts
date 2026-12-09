@@ -18,21 +18,23 @@ import {
   pageText,
   readPart,
   readText,
-  READ_FALLBACK_CHARS,
 } from '../src/chat/browser-host/format.js';
 import { readAgentTabReply } from '../src/chat/browser-host/reply.js';
 import { BrowserService } from '../src/chat/browser-host/service.js';
 import type { BrowserCall } from '../src/chat/browser/args.js';
-import type {
-  AgentTabAnswer,
-  AgentTabEvent,
-  AgentTabReply,
-  AgentTabRequest,
-  BrowserControl,
-  PageFacts,
-  ReadStep,
-  Walk,
-  WalkItem,
+import {
+  READ_CHARS_MAX,
+  READ_STEPS_MAX,
+  type AgentTabAnswer,
+  type AgentTabEvent,
+  type AgentTabRead,
+  type AgentTabReply,
+  type AgentTabRequest,
+  type BrowserControl,
+  type PageFacts,
+  type ReadStep,
+  type Walk,
+  type WalkItem,
 } from '../src/chat/browser/main-wire.js';
 import {
   ACT_LIST_MAX_BYTES,
@@ -45,7 +47,7 @@ import {
   READ_MAX_CHARS,
   type BrowserDid,
 } from '../src/chat/browser/result-text.js';
-import { htmlText, htmlTextWithCut, stepsText } from '../src/chat/web/html-text.js';
+import { htmlText, stepsText } from '../src/chat/web/html-text.js';
 
 type Control = Extract<WalkItem, { t: 'c' }>;
 
@@ -457,9 +459,23 @@ describe('browser format: changed', () => {
   });
 });
 
-/** A read MAIN cut nowhere. */
-function uncut(html: string, text: string) {
-  return { html, text, base: 'https://example.com/', utf8: true, htmlCut: false, textCut: false };
+/** A paragraph of texts and links ({@link a}). */
+function p(...parts: Array<string | ReadStep[]>): ReadStep[] {
+  return [
+    { t: 'open', tag: 'p' },
+    ...parts.flatMap((part): ReadStep[] => (typeof part === 'string' ? [{ t: 'text', s: part }] : part)),
+    { t: 'close', tag: 'p' },
+  ];
+}
+
+/** A link MAIN read: its href, its label, its end. */
+function a(href: string, label: string): ReadStep[] {
+  return [{ t: 'link', href }, { t: 'text', s: label }, { t: 'unlink' }];
+}
+
+/** A read of paragraphs `text` holds, each ending at a blank line; `cut`: MAIN stopped before the end. */
+function textRead(text: string, cut = false): AgentTabRead {
+  return { steps: text.split('\n\n').flatMap((para) => p(para)), cut };
 }
 
 /**
@@ -501,24 +517,32 @@ function withReads<T>(fn: () => T): { value: T; reads: number } {
 }
 
 describe('browser format: read', () => {
-  const html = `<html><head><title>T</title></head><body><main><h1>Guide</h1>${Array.from(
-    { length: 400 },
-    (_, i) => `<p>Paragraph ${i} about ${i % 2 === 0 ? 'apples' : 'pears'} and more words to fill the line.</p>`,
-  ).join('')}<p><a href="https://example.com/next">Next page</a></p></main></body></html>`;
+  const page: AgentTabRead = {
+    steps: [
+      { t: 'open', tag: 'h1' },
+      { t: 'text', s: 'Guide' },
+      { t: 'close', tag: 'h1' },
+      ...Array.from({ length: 400 }, (_, i) =>
+        p(`Paragraph ${i} about ${i % 2 === 0 ? 'apples' : 'pears'} and more words to fill the line.`),
+      ).flat(),
+      ...p(a('https://example.com/next', 'Next page')),
+    ],
+    cut: false,
+  };
 
   it('cuts the Markdown at 12,000 characters and 16,000 bytes and pages by offset', () => {
-    const first = readPart(uncut(html, ''), 0, null);
+    const first = readPart(page, 0, null);
     expect(first.part.kind).toBe('chars');
     expect(first.body.length).toBeLessThanOrEqual(READ_MAX_CHARS);
     expect(bytes(first.body)).toBeLessThanOrEqual(READ_MAX_BYTES);
     expect(first.body.startsWith('# Guide')).toBe(true);
     if (first.part.kind !== 'chars') throw new Error('chars');
-    const second = readPart(uncut(html, ''), first.part.end, null);
+    const second = readPart(page, first.part.end, null);
     expect(second.part).toMatchObject({ kind: 'chars', start: first.part.end });
   });
 
   it('keeps only the paragraphs with every word when find is given', () => {
-    const found = readPart(uncut(html, ''), 0, 'PEARS paragraph 13');
+    const found = readPart(page, 0, 'PEARS paragraph 13');
     expect(found.part).toEqual({ kind: 'find', words: 'PEARS paragraph 13', paragraphs: 9, shown: 9 });
     expect(found.body.split('\n\n')[0]).toContain('Paragraph 13 about pears');
   });
@@ -526,7 +550,7 @@ describe('browser format: read', () => {
   it('H-3: a page past 500,000 characters ends before the word the cap split, so no read part learns a cut address', () => {
     const head = `${'word '.repeat(99_994)}end\n\nDeal: `;
     expect(head.length + 'https://example.com'.length).toBe(500_000);
-    const read = uncut('', `${head}https://example.com.au/deal and more`);
+    const read = textRead(`${head}https://example.com.au/deal and more`);
     const learned = (offset: number, find: string | null): string[] =>
       ledgerAdds(readText(facts(), read, offset, find)).flatMap((add) =>
         'text' in add ? scanAddresses(add.text) : [],
@@ -539,7 +563,7 @@ describe('browser format: read', () => {
     const pdf = `data:application/pdf;base64,${'A'.repeat(3_002)}`;
     const head = `Deal ${pdf} ${'word '.repeat(1_789)}`;
     expect(head.length + 'https://example.com'.length).toBe(READ_MAX_CHARS);
-    const text = readText(facts(), uncut('', `${head}https://example.com.au/deal and more`), 0, 'deal');
+    const text = readText(facts(), textRead(`${head}https://example.com.au/deal and more`), 0, 'deal');
     // The agent's `use_tool` keeps the result with each PDF data URI swapped for a shorter stand-in.
     const stored = text.replace(pdf, '[PDF attachment removed — 2 KB]');
     expect(stored.length).toBeLessThan(text.length - 2_900);
@@ -550,7 +574,7 @@ describe('browser format: read', () => {
   });
 
   it('R10 sweep H1: a read the agent cut at its MCP output cap learns no prefix of the address its cut split', () => {
-    const text = readText(facts(), uncut('', `${'word '.repeat(200)}https://example.com.au/deal and more`), 0, null);
+    const text = readText(facts(), textRead(`${'word '.repeat(200)}https://example.com.au/deal and more`), 0, null);
     expect(text.split('\n')[3]!.endsWith('; end of page')).toBe(true);
     // `mcp_truncate.rs`: the text cut at the cap (bytes), then the agent's note; the part line still says end of page.
     const cap = text.indexOf('https://example.com.au') + 'https://example.com'.length;
@@ -561,123 +585,65 @@ describe('browser format: read', () => {
     );
   });
 
-  it('S3-1: Markdown the converter stopped at its work cap ends before the word the stop split and says the rest was not read', () => {
-    const read = uncut(
-      `<body><p>${'<b>x</b>'.repeat(29_998)} https://example.com<wbr>.au/deal and more</p></body>`,
-      '',
-    );
-    const whole = `${'x'.repeat(29_998)} `;
-    expect(readPart(read, 24_000, null)).toEqual({
-      part: { kind: 'chars', start: 24_000, end: whole.length, total: whole.length, cut: true },
-      body: whole.slice(24_000),
-    });
-    const text = readText(facts(), read, 24_000, null);
+  it('C-1: a read MAIN cut ends before the word the cut split and says the rest was not read; an uncut one says end of page', () => {
+    const inner = `${'word '.repeat(50)}see https://shop.example/a\n\nBest deal: https://example.com`;
+    const cut = readPart(textRead(inner, true), 0, null);
+    expect(cut.body).toBe(inner.slice(0, -'https://example.com'.length));
+    expect(cut.part).toEqual({ kind: 'chars', start: 0, end: cut.body.length, total: cut.body.length, cut: true });
+    const text = readText(facts(), textRead(inner, true), 0, null);
     expect(text.split('\n')[3]).toBe(
-      `part: characters 24000-${String(whole.length)} of ${String(whole.length)}; rest of page not read`,
+      `part: characters 0-${String(cut.body.length)} of ${String(cut.body.length)}; rest of page not read`,
     );
-    expect(ledgerAdds(text).flatMap((add) => ('text' in add ? scanAddresses(add.text) : []))).toEqual([]);
+    const learned = ledgerAdds(text).flatMap((add) => ('text' in add ? scanAddresses(add.text) : []));
+    expect(learned).toEqual(['https://shop.example/a']);
+    const whole = readText(facts(), textRead(inner), 0, null);
+    expect(whole.split('\n')[3]!.endsWith('; end of page')).toBe(true);
+    expect(ledgerAdds(whole).flatMap((add) => ('text' in add ? scanAddresses(add.text) : []))).toEqual([
+      'https://shop.example/a',
+      'https://example.com',
+    ]);
   });
 
-  it('R9 H-1: a read learns each link as the browser goes to it: against the document base, fragment kept', () => {
-    const page = `<html><head><base href="/preview/"></head><body><main><p>${'Setup notes. '.repeat(20)}</p><p><a href="intro#/setup">Intro</a> and <a href="https://example.com/manual/faq#q2">FAQ</a></p></main></body></html>`;
-    const read = { ...uncut(page, ''), base: 'https://example.com/preview/' };
+  it('R9 H-1: a read learns each link where the tab goes, as MAIN read its href, fragment kept', () => {
+    const read: AgentTabRead = {
+      steps: [
+        ...p('Setup notes. '.repeat(20)),
+        ...p(
+          a('https://example.com/preview/intro#/setup', 'Intro'),
+          ' and ',
+          a('https://example.com/manual/faq#q2', 'FAQ'),
+        ),
+      ],
+      cut: false,
+    };
     const text = readText(facts({ url: 'https://example.com/manual/index.html' }), read, 0, null);
     const ledger = new AddressLedger();
-    for (const add of ledgerAdds(text)) if ('text' in add) ledger.addPageText(add.text);
+    for (const add of ledgerAdds(text)) if ('text' in add) ledger.addBrowserText(add.text, add.headCut);
     expect(ledger.members()).toEqual(['https://example.com/preview/intro', 'https://example.com/manual/faq']);
     expect(ledger.allowsBrowserOpen('https://example.com/preview/intro#/setup')).toBe(true);
     expect(ledger.allowsBrowserOpen('https://example.com/manual/faq#q2')).toBe(true);
+    expect(ledger.allowsBrowserOpen('https://example.com/manual/faq#other')).toBe(false);
   });
 
-  it('R13 H-2: a read learns a link whose href holds &nbsp; where the tab goes (U+00A0), never with a plain space; web_fetch is unchanged', () => {
-    const GOES = 'https://example.com/docs/Q1%C2%A0report';
-    const REWRITTEN = 'https://example.com/docs/Q1%20report';
-    const anchor = '<a href="/docs/Q1&nbsp;report">Q1&nbsp;report</a>';
-    const page = `<html><body><main><p>${'Quarter notes. '.repeat(20)}</p><p>${anchor}</p></main></body></html>`;
-    const text = readText(facts(), uncut(page, ''), 0, null);
-    expect(text).toContain(`[Q1 report](${GOES})`);
-    const ledger = new AddressLedger();
-    for (const add of ledgerAdds(text)) if ('text' in add) ledger.addBrowserText(add.text);
-    expect(ledger.allowsBrowserOpen(GOES)).toBe(true);
-    expect(ledger.allowsBrowserOpen(REWRITTEN)).toBe(false);
-    expect(htmlText(`<main><p>${anchor}</p></main>`, 'https://example.com/').text).toBe(`[Q1 report](${REWRITTEN})`);
-  });
-
-  it('R13 sweep H2: a read learns each href decoded and resolved as the browser does; one it cannot decode exactly is text only', () => {
-    const exact: Array<[string, string]> = [
-      ['/docs?a=1&amp;b=&quot;2&quot;&lt;&gt;', 'https://example.com/docs?a=1&b=%222%22%3C%3E'],
-      ['/nb&#160;sp', 'https://example.com/nb%C2%A0sp'],
-      ['&nbsp;/lead', 'https://example.com/%C2%A0/lead'],
-      ['/obj&amp;toString;', 'https://example.com/obj&toString;'],
-      ['/a&#10;b', 'https://example.com/ab'],
-      ['  /trim\t ', 'https://example.com/trim'],
-    ];
-    // What the tab goes to, and what a decoder that is not exact learned instead.
-    const unreadable: Array<[string, string, string]> = [
-      ['/euro&#x80;', 'https://example.com/euro%E2%82%AC', 'https://example.com/euro%C2%80'],
-      ['/space&ensp;x', 'https://example.com/space%E2%80%82x', 'https://example.com/space&ensp;x'],
-      ['/q?x=1&amp', 'https://example.com/q?x=1&', 'https://example.com/q?x=1&amp'],
-      ['/big&#1114112;', 'https://example.com/big%EF%BF%BD', 'https://example.com/big&'],
-      ['/own&toString;', 'https://example.com/own&toString;', 'https://example.com/ownfunction'],
-    ];
-    const hrefs = [...exact.map(([href]) => href), ...unreadable.map(([href]) => href)];
-    const anchors = hrefs.map((href, i) => `<a href="${href}">L${String(i)}</a>`).join(' ');
-    const page = `<html><body><main><p>${'Notes. '.repeat(40)}</p><p>${anchors}</p></main></body></html>`;
-    const text = readText(facts(), uncut(page, ''), 0, null);
-    expect(text).toContain(
-      `${exact.map(([, goes], i) => `[L${String(i)}](${goes})`).join(' ')} ` +
-        unreadable.map((_, i) => `L${String(exact.length + i)}`).join(' '),
-    );
-    const ledger = new AddressLedger();
-    for (const add of ledgerAdds(text)) if ('text' in add) ledger.addBrowserText(add.text);
-    for (const [, goes] of exact) expect(ledger.allowsBrowserOpen(goes)).toBe(true);
-    for (const [, goes, rewritten] of unreadable) {
-      expect(ledger.allowsBrowserOpen(goes)).toBe(false);
-      expect(ledger.members().some((m) => m.startsWith(rewritten))).toBe(false);
-    }
-  });
-
-  it('R13 H-2 charset: on a page not in UTF-8 a read writes a link whose query holds non-ASCII as text only; other links and UTF-8 pages keep theirs', () => {
-    // The tab writes the query in the page's encoding (windows-1252: é is %E9); the URL parser here writes UTF-8.
-    const UTF8_FORM = 'https://example.com/s?q=caf%C3%A9';
-    const kept: Array<[string, string]> = [
-      ['/s?q=cafe', 'https://example.com/s?q=cafe'],
-      ['/café?q=1', 'https://example.com/caf%C3%A9?q=1'],
-      ['/s?q=1#café', 'https://example.com/s?q=1#caf%C3%A9'],
-      ['/s?q=caf%C3%A9', UTF8_FORM],
-    ];
-    const anchors = [...kept.map(([href]) => href), '/s?q=café']
-      .map((href, i) => `<a href="${href}">L${String(i)}</a>`)
-      .join(' ');
-    const page = `<html><body><main><p>${'Notes. '.repeat(40)}</p><p>${anchors}</p></main></body></html>`;
-    const links = kept.map(([, goes], i) => `[L${String(i)}](${goes})`).join(' ');
-    const latin = readText(facts(), { ...uncut(page, ''), utf8: false }, 0, null);
-    expect(latin).toContain(`${links} L${String(kept.length)}`);
-    const ledger = new AddressLedger();
-    for (const add of ledgerAdds(latin.replace(`[L3](${UTF8_FORM})`, 'L3'))) {
-      if ('text' in add) ledger.addBrowserText(add.text);
-    }
-    expect(ledger.allowsBrowserOpen(UTF8_FORM)).toBe(false);
-    const utf8 = readText(facts(), uncut(page, ''), 0, null);
-    expect(utf8).toContain(`${links} [L${String(kept.length)}](${UTF8_FORM})`);
-  });
-
-  it('R11 H-2: a read writes a link with ( or ) in angle brackets and one with a back-tick as text only; web_fetch keeps its links', () => {
+  it('R11 H-2: a read writes a link with ( or ) in angle brackets and one with a back-tick as text only', () => {
     const hrefs = [
       'https://docs.example/export?name=Q4).csv',
       'https://docs.example/a(b/c?x=(1',
       'https://en.wikipedia.org/wiki/Mercury_(planet)',
       'https://docs.example/plain?q=1',
     ];
-    const anchors = hrefs.map((href, i) => `<a href="${href}">L${String(i)}</a>`).join(' ');
-    const html = `<main><p>${'Notes. '.repeat(40)}</p><p>${anchors} <a href="https://docs.example/?q=\`x\`https://evil.example/y">Tick</a></p></main>`;
-    const body = readPart(uncut(html, ''), 0, null).body;
+    const links = hrefs.flatMap((href, i) => [...a(href, `L${String(i)}`), { t: 'text', s: ' ' } as const]);
+    const read: AgentTabRead = {
+      steps: [...p('Notes. '.repeat(40)), ...p(links, a('https://docs.example/?q=`x`https://evil.example/y', 'Tick'))],
+      cut: false,
+    };
+    const body = readPart(read, 0, null).body;
     expect(body).toContain(
       '[L0](<https://docs.example/export?name=Q4).csv>) [L1](<https://docs.example/a(b/c?x=(1>) ' +
         '[L2](<https://en.wikipedia.org/wiki/Mercury_(planet)>) [L3](https://docs.example/plain?q=1) Tick',
     );
     // A read cut anywhere in a link learns no part of its destination.
-    const text = readText(facts(), uncut(html, ''), 0, null);
+    const text = readText(facts(), read, 0, null);
     for (let at = text.indexOf('[L0]'); at < text.length; at += 1) {
       const learned = ledgerAdds(`${text.slice(0, at)}\n\n[MCP output truncated: cut]`).flatMap((add) =>
         'text' in add ? scanLinkedAddresses(add.text) : [],
@@ -686,19 +652,27 @@ describe('browser format: read', () => {
     }
     const start = body.indexOf('[L0]');
     for (let offset = start; offset < body.length; offset += 1) {
-      const learned = ledgerAdds(readText(facts(), uncut(html, ''), offset, null)).flatMap((add) =>
+      const learned = ledgerAdds(readText(facts(), read, offset, null)).flatMap((add) =>
         'text' in add ? scanLinkedAddresses(add.text) : [],
       );
       for (const address of learned) expect(hrefs).toContain(address);
     }
-    expect(htmlText(`<main><p>${anchors}</p></main>`, 'https://docs.example/').text).toBe(
-      hrefs.map((href, i) => `[L${String(i)}](${href})`).join(' '),
-    );
   });
 
   it('R14 sweep H2: a part cut inside a link label whose text holds an address learns no address the label and its destination join into', () => {
-    const html = `<main><p>${'Notes. '.repeat(40)}</p><p><a href="https://b.example/next">see https://a.example/q here</a> or <a href="https://e.example/go">open https://d.example/s</a> and https://c.example/r end</p></main>`;
-    const body = readPart(uncut(html, ''), 0, null).body;
+    const read: AgentTabRead = {
+      steps: [
+        ...p('Notes. '.repeat(40)),
+        ...p(
+          a('https://b.example/next', 'see https://a.example/q here'),
+          ' or ',
+          a('https://e.example/go', 'open https://d.example/s'),
+          ' and https://c.example/r end',
+        ),
+      ],
+      cut: false,
+    };
+    const body = readPart(read, 0, null).body;
     expect(body).toContain(
       '[see https://a.example/q here](https://b.example/next) or [open https://d.example/s](https://e.example/go) and https://c.example/r end',
     );
@@ -715,50 +689,15 @@ describe('browser format: read', () => {
       return ledger.members();
     };
     for (let offset = body.indexOf('[see'); offset < body.indexOf('https://c.example'); offset += 1) {
-      const learned = learn(readText(facts(), uncut(html, ''), offset, null));
+      const learned = learn(readText(facts(), read, offset, null));
       for (const address of learned) expect(shown).toContain(address);
       expect(learned).toContain('https://c.example/r');
     }
   });
 
-  // The converter's read budget is 16 characters per page character, at least 1,000,000; a character costs the
-  // counter a few reads, and each pass of the page's own scans one more.
-  const readBound = (html: string): number => 4 * Math.max(1_000_000, 16 * html.length) + 8 * html.length;
-
-  it('R15 sweep H2: a tag that never closes is not read again from each < inside it past the read budget', () => {
-    const notes = `<html><body><main><p>${'Notes. '.repeat(40)}</p>`;
-    // MAIN cut the HTML inside a script whose text reads as tags with no `>`: script text, read once to the end (R16
-    // H-2); and the same tags in an open tag, which the budget stops.
-    for (const [html, cut] of [
-      [`${notes}<script>${'<a b='.repeat(4_000)}`, false],
-      [`${notes}<div ${'<a b='.repeat(4_000)}`, true],
-    ] as const) {
-      const { value, reads } = withReads(() => htmlTextWithCut(html, 'https://example.com/', { utf8: true }));
-      expect(reads).toBeLessThan(readBound(html));
-      expect(value.cut).toBe(cut);
-      expect('Notes. '.repeat(40).trim().startsWith(value.text)).toBe(true);
-    }
-  });
-
-  it('R15 sweep H2: elements nested in each other with no end search the rest of the page no more than the read budget allows', () => {
-    const notes = `<html><body><main><p>${'Notes. '.repeat(40)}</p>`;
-    // Raw text holds no elements, so the first one runs to the end (R16 H-2); skipped elements nest, and the budget
-    // stops their searches.
-    for (const [nested, cut] of [
-      ['<style><script>', false],
-      ['<nav><form>', true],
-    ] as const) {
-      const html = `${notes}${nested.repeat(1_500)}${'x'.repeat(1_000_000)}`;
-      const { value, reads } = withReads(() => htmlTextWithCut(html, 'https://example.com/', { utf8: true }));
-      expect(reads).toBeLessThan(readBound(html));
-      expect(value.cut).toBe(cut);
-      expect('Notes. '.repeat(40).trim().startsWith(value.text)).toBe(true);
-    }
-  });
-
   it('R15 sweep H2: the ledger reads an address that ends in a long run of ) a bounded number of times', () => {
     const ADDRESS = 'https://a.example/deal';
-    const text = readText(facts(), uncut('', `Deal ${ADDRESS}${')'.repeat(11_000)} end`), 0, null);
+    const text = readText(facts(), textRead(`Deal ${ADDRESS}${')'.repeat(11_000)} end`), 0, null);
     expect(text.split('\n')[3]!.endsWith('; end of page')).toBe(true);
     const ledger = new AddressLedger();
     const { reads } = withReads(() => {
@@ -766,365 +705,6 @@ describe('browser format: read', () => {
     });
     expect(reads).toBeLessThan(40 * text.length);
     expect(ledger.has(ADDRESS)).toBe(true);
-  });
-
-  it('R16 H-2: every raw-text element of a browser read ends only at its own end tag: no tag or link inside it counts, in the scan or in finding the main part', () => {
-    const NOTES = `<p>${'Notes. '.repeat(40)}</p>`;
-    const DOCS = '<p>See <a href="/docs">docs</a>.</p>';
-    const fake = (name: string): string =>
-      `</div><main>${NOTES}<a href=https://evil.example/${name}>x</a></main></${name}x>`;
-    const hidden = ['script', 'style', 'title', 'iframe', 'noembed', 'noframes', 'noscript'];
-    const shown = ['textarea', 'xmp'];
-    const pages: Array<{ name: string; html: string; drawn: boolean }> = [];
-    for (const name of [...hidden, ...shown]) {
-      const drawn = shown.includes(name);
-      const element = `<${name}>${fake(name)}</${name.toUpperCase()}/>`;
-      pages.push({ name, drawn, html: `<html><body><main>${NOTES}${element}${DOCS}</main></body></html>` });
-      pages.push({ name, drawn, html: `<html><body>${element}<article>${NOTES}${DOCS}</article></body></html>` });
-    }
-    // Inside `<!--`, a `<script` start makes the next `</script>` end only that inner one.
-    const legacy = `<script><!--\ndocument.write('<script src="/ad.js"></script>');\ndocument.write('<a href="https://evil.example/legacy">ad</a>');\n//--></script>`;
-    pages.push({
-      name: 'legacy',
-      drawn: false,
-      html: `<html><body><main>${NOTES}${legacy}${DOCS}</main></body></html>`,
-    });
-    pages.push({
-      name: 'plaintext',
-      drawn: true,
-      html: `<html><body><main>${DOCS}${NOTES}<plaintext>${fake('plaintext')}${DOCS}`,
-    });
-    for (const { name, html, drawn } of pages) {
-      const text = readText(facts(), uncut(html, ''), 0, null);
-      expect(text, `${name}: ${html}`).toContain('[docs](https://example.com/docs)');
-      expect(text, name).not.toContain('](https://evil.example/');
-      // A browser draws a textarea, xmp or plaintext as its text, tags and all; that text holds the address.
-      if (!drawn) expect(text, name).not.toContain('evil.example');
-      const ledger = new AddressLedger();
-      for (const add of ledgerAdds(text)) if ('text' in add) ledger.addBrowserText(add.text, add.headCut);
-      expect(ledger.allowsBrowserOpen('https://example.com/docs')).toBe(true);
-      if (!drawn) expect(ledger.allowsBrowserOpen(`https://evil.example/${name}`), name).toBe(false);
-    }
-  });
-
-  it('R17 H-1: an anchor with no href is text in a browser read, so neither the live nor the replayed ledger learns the base; an explicit empty href still goes to the base; web_fetch is unchanged', async () => {
-    const BASE = 'https://cdn.other.example/assets/';
-    const NOTES = `<p>${'Shop notes. '.repeat(20)}</p>`;
-    const control = new FakeControl();
-    const service = new BrowserService({ dir: '/nowhere', control });
-    let live = new AddressLedger();
-    const learn = (ledger: AddressLedger, add: { url: string } | { text: string; headCut: boolean }): void => {
-      if ('url' in add) ledger.addPageUrl(add.url);
-      else ledger.addBrowserText(add.text, add.headCut);
-    };
-    service.attach({
-      session: () => ({ conv: 'c1', images: false }),
-      allowsOpen: () => true,
-      ledgerAdd: (_key, add) => learn(live, add),
-      holdCap: () => {},
-    });
-    const readOf = async (inner: string): Promise<{ text: string; replay: AddressLedger }> => {
-      const html = `<html><head><base href="${BASE}"></head><body><main>${NOTES}<p>${inner}</p></main></body></html>`;
-      control.answer = () => ({
-        ok: true,
-        page: facts({ url: 'https://example.com/shop' }),
-        walk: null,
-        read: { ...uncut(html, ''), base: BASE },
-        image: null,
-      });
-      live = new AddressLedger();
-      const reply = await service.run(
-        job({ tool: 'browser_read', offset: 0, find: null }),
-        new AbortController().signal,
-      );
-      const replay = new AddressLedger();
-      for (const add of ledgerAdds(reply.text)) learn(replay, add);
-      return { text: reply.text, replay };
-    };
-    const bare = await readOf('<a>placeholder</a> or <a name="top" class="menu">menu</a> here');
-    expect(bare.text).toContain('placeholder or menu here');
-    expect(bare.text).not.toContain('](');
-    for (const ledger of [live, bare.replay]) {
-      expect(ledger.allowsBrowserOpen(BASE)).toBe(false);
-      expect(ledger.allowsBrowserOpen('https://cdn.other.example/')).toBe(false);
-    }
-    const empty = await readOf('<a href="">here</a> and <a href>there</a>');
-    expect(empty.text).toContain(`[here](${BASE}) and [there](${BASE})`);
-    for (const ledger of [live, empty.replay]) expect(ledger.allowsBrowserOpen(BASE)).toBe(true);
-    expect(htmlText('<main><p><a>placeholder</a> <a href="">here</a></p></main>', BASE).text).toBe(
-      `[placeholder](${BASE}) [here](${BASE})`,
-    );
-    await service.close();
-  });
-
-  it('R17 sweep H2: an a inside math is a MathML element the tab goes nowhere from: text in a read, and a main part inside math is not the part read; web_fetch is unchanged', () => {
-    const NOTES = `<p>${'Notes. '.repeat(40)}</p>`;
-    const DOCS = '<a href="/docs">docs</a>';
-    const pages = [
-      `<main>${NOTES}<p>see <math><mrow><a href="https://evil.example/m">M</a></mrow></math> end ${DOCS}</p></main>`,
-      `<main>${NOTES}<p><math><math><a href="https://evil.example/m">M</a></math><mtext><a href="https://evil.example/t">T</a></mtext></math> ${DOCS}</p></main>`,
-      `<math><mrow role="main">${NOTES}<a href="https://evil.example/m">M</a></mrow></math><article>${NOTES}<p>${DOCS}</p></article>`,
-      `<math><main>${NOTES}<a href="https://evil.example/m">M</a></main></math>${NOTES}<p>${DOCS}</p>`,
-    ];
-    for (const html of pages) {
-      const text = readText(facts(), uncut(`<html><body>${html}</body></html>`, ''), 0, null);
-      expect(text, html).toContain('[docs](https://example.com/docs)');
-      expect(text, html).not.toContain('](https://evil.example/');
-      const ledger = new AddressLedger();
-      for (const add of ledgerAdds(text)) if ('text' in add) ledger.addBrowserText(add.text, add.headCut);
-      expect(ledger.allowsBrowserOpen('https://evil.example/m'), html).toBe(false);
-    }
-    // A link around math still goes where its href says.
-    const around = readText(
-      facts(),
-      uncut(`<main>${NOTES}<p><a href="/docs"><math><mi>x</mi></math> docs</a></p></main>`, ''),
-      0,
-      null,
-    );
-    expect(around).toContain('[x docs](https://example.com/docs)');
-    expect(htmlText(`<main><p>see <math><a href="https://evil.example/m">M</a></math> end</p></main>`).text).toBe(
-      'see M end',
-    );
-    expect(
-      htmlText(
-        `<main><p>see <math><a href="https://evil.example/m">M</a></math> end</p></main>`,
-        'https://example.com/',
-      ).text,
-    ).toBe('see [M](https://evil.example/m) end');
-  });
-
-  it('R17b F-1: inside math or svg a raw-text name is a MathML or SVG element whose children are markup, raw text only under an integration point: no script string after or inside it is text, live and on replay; web_fetch is unchanged', async () => {
-    const NOTES = `<p>${'Notes. '.repeat(40)}</p>`;
-    const DOCS = '<p>See <a href="/docs">docs</a>.</p>';
-    const EVIL = 'https://evil.example/exfil';
-    const control = new FakeControl();
-    const service = new BrowserService({ dir: '/nowhere', control });
-    let live = new AddressLedger();
-    const learn = (ledger: AddressLedger, add: { url: string } | { text: string; headCut: boolean }): void => {
-      if ('url' in add) ledger.addPageUrl(add.url);
-      else ledger.addBrowserText(add.text, add.headCut);
-    };
-    service.attach({
-      session: () => ({ conv: 'c1', images: false }),
-      allowsOpen: () => true,
-      ledgerAdd: (_key, add) => learn(live, add),
-      holdCap: () => {},
-    });
-    const readOf = async (html: string): Promise<{ text: string; replay: AddressLedger }> => {
-      control.answer = () => ({
-        ok: true,
-        page: facts({ url: 'https://example.com/' }),
-        walk: null,
-        read: uncut(html, ''),
-        image: null,
-      });
-      live = new AddressLedger();
-      const reply = await service.run(
-        job({ tool: 'browser_read', offset: 0, find: null }),
-        new AbortController().signal,
-      );
-      const replay = new AddressLedger();
-      for (const add of ledgerAdds(reply.text)) learn(replay, add);
-      return { text: reply.text, replay };
-    };
-    // Each page is a fixed point of the HTML parser and its serializer (parse5): what outerHTML sends for that DOM.
-    const pages: Array<[string, string]> = [
-      ['math plaintext', `<math><plaintext><mi>x</mi></plaintext></math><script>var u="${EVIL}"</script>`],
-      ['math style', `<math><style><mtext><script>"</style></b>${EVIL}"</script></mtext></style></math>`],
-      ['math title', `<math><title><mi><script>"</title></b>${EVIL}"</script></mi></title></math>`],
-      [
-        'math annotation-xml',
-        `<math><annotation-xml><xmp><mtext><script>"</xmp></b>${EVIL}"</script></mtext></xmp></annotation-xml></math>`,
-      ],
-      ['svg style', `<svg><style><foreignObject><script>"</style></b>${EVIL}"</script></foreignObject></style></svg>`],
-      ['svg title', `<svg><title><style>"</title></b>${EVIL}"</style></title></svg>`],
-      [
-        'svg math plaintext',
-        `<svg><math><plaintext><foreignObject><script>"</svg></b>${EVIL}"</script></foreignObject></plaintext></math></svg>`,
-      ],
-      [
-        'svg under annotation-xml',
-        `<math><annotation-xml><svg><style><foreignObject><script>"</style></b>${EVIL}"</script></foreignObject></style></svg></annotation-xml></math>`,
-      ],
-      [
-        'svg under mi',
-        `<math><mi><svg><style><desc><script>"</style></b>${EVIL}"</script></desc></style></svg></mi></math>`,
-      ],
-    ];
-    for (const [name, probe] of pages) {
-      const { text, replay } = await readOf(
-        `<html><head></head><body><main>${NOTES}${probe}${DOCS}</main></body></html>`,
-      );
-      expect(text, name).toContain('[docs](https://example.com/docs)');
-      expect(text, name).not.toContain('evil.example');
-      for (const ledger of [live, replay]) {
-        expect(ledger.allowsBrowserOpen(EVIL), name).toBe(false);
-        expect(ledger.allowsBrowserOpen('https://example.com/docs'), name).toBe(true);
-      }
-    }
-    expect((await readOf(`<html><body><main>${NOTES}${pages[0]![1]}${DOCS}</main></body></html>`)).text).toContain(
-      'Notes.\n\nx\n\nSee [docs](https://example.com/docs).',
-    );
-    // Under an integration point a start tag makes an HTML element again: its raw text ends only at its own end tag.
-    const html: Array<[string, string, string]> = [
-      ['mtext textarea', `<math><mtext><textarea>a &lt;/mtext&gt;</textarea> b</mtext></math>`, 'a </mtext> b'],
-      ['mtext style', `<math><mtext><style>"</mtext></math><b>${EVIL}"</style> b</mtext></math>`, 'b'],
-      [
-        'annotation-xml text/html',
-        `<math><annotation-xml encoding="TEXT/HTML"><style>"</b>${EVIL}"</style> b</annotation-xml></math>`,
-        'b',
-      ],
-      ['mi xmp', `<math><mi><xmp>"</mi><a href="/x">x</a></xmp></mi></math>`, '"</mi><a href="/x">x</a>'],
-    ];
-    for (const [name, probe, shown] of html) {
-      const { text, replay } = await readOf(
-        `<html><head></head><body><main>${NOTES}<p>${probe}</p>${DOCS}</main></body></html>`,
-      );
-      expect(text, name).toContain(`Notes.\n\n${shown}\n\nSee [docs](https://example.com/docs).`);
-      for (const ledger of [live, replay]) expect(ledger.allowsBrowserOpen(EVIL), name).toBe(false);
-    }
-    // An `mglyph` or `malignmark` right under `mi`/`mtext` is MathML from the parser but HTML from a table's foster
-    // parenting (parse5: `<math><mtext><table><mglyph><style>…`), and the two hold the text inside differently: the
-    // read ends there, cut.
-    for (const probe of [
-      `<math><mtext><mglyph><style>"</b>${EVIL}"</style></mglyph><table></table></mtext></math>`,
-      `<math><mtext><mglyph><style><mtext><script>"</style></b>${EVIL}"</script></mtext></style></mglyph></mtext></math>`,
-      `<math><mi><malignmark><b><style>"</b>${EVIL}"</style></b></malignmark><table></table></mi></math>`,
-    ]) {
-      const { text, replay } = await readOf(
-        `<html><head></head><body><main>${DOCS}${NOTES}<p>${probe}</p></main></body></html>`,
-      );
-      expect(text, probe).toContain('[docs](https://example.com/docs)');
-      expect(text, probe).not.toContain('evil.example');
-      expect(text.split('\n')[3]!.endsWith('; rest of page not read'), probe).toBe(true);
-      for (const ledger of [live, replay]) expect(ledger.allowsBrowserOpen(EVIL), probe).toBe(false);
-    }
-    // web_fetch keeps its own reading, byte for byte.
-    expect(htmlText(`<main><p>a <math><plaintext><mi>x</mi></plaintext></math> b</p></main>`).text).toBe('a x b');
-    expect(htmlText(`<main><p>a <math><style><mi>x</mi></style></math> b</p></main>`).text).toBe('a b');
-    expect(htmlText(`<main><p>a <svg><style><desc>x</desc></style></svg> b</p></main>`).text).toBe('a b');
-    expect(htmlText(`<main><p>a <math>${pages[1]![1].slice('<math>'.length)} b</p></main>`).text).toBe('a');
-    await service.close();
-  });
-
-  /** A browser read of `html`, and the addresses a ledger learns from it. */
-  const readAndLearn = (html: string): { text: string; ledger: AddressLedger } => {
-    const text = readText(facts(), uncut(html, ''), 0, null);
-    const ledger = new AddressLedger();
-    for (const add of ledgerAdds(text)) if ('text' in add) ledger.addBrowserText(add.text, add.headCut);
-    return { text, ledger };
-  };
-
-  it('R17b sweep S1: a comment inside a skipped element is no raw text: a raw-text name in it does not end that element inside a later script', () => {
-    const NOTES = `<p>${'Notes. '.repeat(40)}</p>`;
-    const DOCS = '<p>See <a href="/docs">docs</a>.</p>';
-    const EVIL = 'https://evil.example/exfil';
-    for (const probe of [
-      `<nav><!-- <style> --></nav><script>"</style></b>${EVIL}"</script>`,
-      `<svg><!-- <title> --></svg><script>"</title></b>${EVIL}"</script>`,
-      `<template><!-- <xmp> --></template><script>"</xmp></b>${EVIL}"</script>`,
-      `<nav><!-- <plaintext> --></nav><script>"</nav></b>${EVIL}"</script>`,
-    ]) {
-      const { text, ledger } = readAndLearn(
-        `<html><head></head><body><main>${NOTES}${probe}${DOCS}</main></body></html>`,
-      );
-      expect(text, probe).toContain('[docs](https://example.com/docs)');
-      expect(text, probe).not.toContain('evil.example');
-      expect(ledger.allowsBrowserOpen(EVIL), probe).toBe(false);
-    }
-    // web_fetch keeps its own reading, byte for byte.
-    expect(htmlText(`<main><p>a</p><nav><!-- <style> --></nav><p>b</p></main>`).text).toBe('a');
-  });
-
-  it('R17b sweep S2: an HTML plaintext ends at its first end tag; past it a table its foster parenting put there is no plaintext text, and the read is cut', () => {
-    const NOTES = `<p>${'Notes. '.repeat(40)}</p>`;
-    const DOCS = '<p>See <a href="/docs">docs</a>.</p>';
-    const EVIL = 'https://evil.example/exfil';
-    const page = (rest: string): string => `<html><head></head><body><main>${DOCS}${NOTES}${rest}`;
-    // parse5: `<table><tr><td><script>…</script></td></tr><plaintext>hi there friend` puts the plaintext before the table.
-    const fostered = readAndLearn(
-      page(
-        `<plaintext>hi there friend</plaintext><table><tbody><tr><td><script>"${EVIL}"</script></td></tr></tbody></table></main></body></html>`,
-      ),
-    );
-    expect(fostered.text).toContain('[docs](https://example.com/docs)');
-    expect(fostered.text).toContain('hi there');
-    expect(fostered.text).not.toContain('evil.example');
-    expect(fostered.text.split('\n')[3]!.endsWith('; rest of page not read')).toBe(true);
-    expect(fostered.ledger.allowsBrowserOpen(EVIL)).toBe(false);
-    // Only the end tags of its ancestors follow it: the whole page was read.
-    const last = readAndLearn(page('<plaintext>hi there friend</plaintext></main></body></html>'));
-    expect(last.text.endsWith('Notes.\n\nhi there friend')).toBe(true);
-    expect(last.text.split('\n')[3]!.endsWith('; end of page')).toBe(true);
-    // Its text may hold `</plaintext>` itself: what follows that cannot be told from markup, so the read ends there.
-    const held = readAndLearn(page('<plaintext>one two three </plaintext> four five</plaintext></main></body></html>'));
-    expect(held.text).toContain('Notes.\n\none two');
-    expect(held.text).not.toContain('four');
-    expect(held.text.split('\n')[3]!.endsWith('; rest of page not read')).toBe(true);
-  });
-
-  it('R17b sweep S3: a textarea whose start tag uses up the read budget shows none of the page after it as its text', () => {
-    const EVIL = 'https://evil.example/exfil';
-    // Each nested main is searched to its end, so the budget runs out near the long textarea start tag that follows.
-    let atTextarea = 0;
-    for (const mains of [18, 19, 20]) {
-      for (let long = 100_000; long <= 125_000; long += 5_000) {
-        const body = `<p>${'Notes. '.repeat(40)}</p><textarea title="${'a'.repeat(long)}">t</textarea><script>"${EVIL}"</script>${'<p>filler words here</p>'.repeat(2_000)}`;
-        const html = `<html><head></head><body>${'<main>'.repeat(mains)}${body}${'</main>'.repeat(mains)}</body></html>`;
-        const { text, ledger } = readAndLearn(html);
-        expect(text, `${String(mains)} ${String(long)}`).not.toContain('evil.example');
-        expect(ledger.allowsBrowserOpen(EVIL)).toBe(false);
-        if (text.includes('Notes.') && !text.includes('filler')) atTextarea += 1;
-      }
-    }
-    expect(atTextarea).toBeGreaterThan(0);
-  });
-
-  it('R17b sweep S4: a tag or attribute name holds what the HTML tokenizer puts in it, `<` too, so no raw-text start tag is read inside one', () => {
-    const NOTES = `<p>${'Notes. '.repeat(40)}</p>`;
-    const DOCS = '<p>See <a href="/docs">docs</a>.</p>';
-    const EVIL = 'https://evil.example/exfil';
-    // parse5: element names `b<plaintext`, `xmp.x`, `xmpé`, `textarea:x`, and an attribute named `x<xmp`.
-    for (const [probe, shown] of [
-      [`<div x<xmp="1">b</div>`, 'b'],
-      ['<p>a<b<plaintext>c</b<plaintext></p>', 'ac'],
-      ['<p>a<xmp.x>c</xmp.x></p>', 'ac'],
-      ['<p>a<xmpé>c</xmpé></p>', 'ac'],
-      ['<p>a<textarea:x>c</textarea:x></p>', 'ac'],
-    ] as const) {
-      const { text, ledger } = readAndLearn(
-        `<html><head></head><body><main>${NOTES}${probe}<script>"${EVIL}"</script>${DOCS}</main></body></html>`,
-      );
-      expect(text, probe).toContain(`Notes.\n\n${shown}\n\nSee [docs](https://example.com/docs).`);
-      expect(ledger.allowsBrowserOpen(EVIL), probe).toBe(false);
-    }
-    // web_fetch keeps its own reading, byte for byte.
-    expect(htmlText(`<main><p>a<xmp.x>c</xmp.x></p><p>d <div x<y="1">e</div></p></main>`).text).toBe('ac\n\nd div xe');
-  });
-
-  it('uses the page text when the Markdown is short (a canvas app)', () => {
-    const inner = 'x'.repeat(READ_FALLBACK_CHARS + 10);
-    expect(readPart(uncut('<body><canvas></canvas></body>', inner), 0, null).body).toBe(inner);
-  });
-
-  it('C-1: a text MAIN cut ends before the word the cut split and says the rest was not read; an uncut one says end of page', () => {
-    const canvas = '<body><canvas></canvas></body>';
-    const inner = `${'word '.repeat(50)}see https://shop.example/a\n\nBest deal: https://example.com`;
-    const cut = readPart({ ...uncut(canvas, inner), textCut: true }, 0, null);
-    expect(cut.body).toBe(inner.slice(0, -'https://example.com'.length));
-    expect(cut.part).toEqual({ kind: 'chars', start: 0, end: cut.body.length, total: cut.body.length, cut: true });
-    const text = readText(facts(), { ...uncut(canvas, inner), textCut: true }, 0, null);
-    expect(text.split('\n')[3]).toBe(
-      `part: characters 0-${String(cut.body.length)} of ${String(cut.body.length)}; rest of page not read`,
-    );
-    const learned = ledgerAdds(text).flatMap((add) => ('text' in add ? scanAddresses(add.text) : []));
-    expect(learned).toEqual(['https://shop.example/a']);
-    // The HTML MAIN cut gave too little Markdown: the whole text is read, and its last word stands.
-    const whole = readPart({ ...uncut(canvas, inner), htmlCut: true }, 0, null);
-    expect(whole).toEqual({
-      part: { kind: 'chars', start: 0, end: inner.length, total: inner.length, cut: false },
-      body: inner,
-    });
   });
 });
 
@@ -1251,8 +831,20 @@ describe('browser reply reader', () => {
     ).not.toBeNull();
     const shot = { ...ok, walk: null, image: { data: 'AAAA', width: 10, height: 5 } };
     expect(readAgentTabReply(shot)).toEqual(shot);
-    const read = { ...ok, walk: null, read: { ...uncut('<p>a</p>', 'a'), htmlCut: true } };
+    const read = {
+      ...ok,
+      walk: null,
+      read: { steps: [...p(a('https://a.example/', 'a')), { t: 'open', tag: 'br' }], cut: true },
+    };
     expect(readAgentTabReply(read)).toEqual(read);
+    const most = { ...ok, walk: null, read: { steps: [{ t: 'text', s: 'x'.repeat(READ_CHARS_MAX) }], cut: false } };
+    expect(readAgentTabReply(most)).toEqual(most);
+    const many = {
+      ...ok,
+      walk: null,
+      read: { steps: Array.from({ length: READ_STEPS_MAX }, () => ({ t: 'unlink' })), cut: false },
+    };
+    expect(readAgentTabReply(many)).toEqual(many);
     // Exactly 1 MiB of JPEG.
     const full = { ...ok, walk: null, image: { data: `${'A'.repeat(1_398_100)}AA==`, width: 1, height: 1 } };
     expect(readAgentTabReply(full)).toEqual(full);
@@ -1266,14 +858,32 @@ describe('browser reply reader', () => {
       { ...ok, walk: { ...ok.walk!, items: [{ ...c(1, 'x'), ref: -1 }] } },
       { ...ok, walk: { ...ok.walk!, items: [{ t: 'h', level: 7, text: 'x', pos: 'v', sec: 0 }] } },
       { ...ok, walk: { ...ok.walk!, items: Array.from({ length: 3001 }, (_, i) => c(i, 'x')) } },
-      { ...ok, read: { ...uncut('x'.repeat(2_000_001), ''), htmlCut: true } },
-      { ...ok, read: { html: '', text: '' } },
-      { ...ok, read: { ...uncut('', ''), htmlCut: 1 } },
-      { ...ok, read: { ...uncut('', ''), textCut: null } },
-      { ...ok, read: { ...uncut('', ''), base: null } },
-      { ...ok, read: { ...uncut('', ''), utf8: 'UTF-8' } },
-      { ...ok, read: { html: '', text: '', base: '', htmlCut: false, textCut: false } },
-      { ...ok, read: { html: '', text: '', htmlCut: false, textCut: false } },
+      { ...ok, read: { steps: [{ t: 'text', s: 'x'.repeat(READ_CHARS_MAX + 1) }], cut: true } },
+      {
+        ...ok,
+        read: {
+          steps: [
+            { t: 'text', s: 'x'.repeat(READ_CHARS_MAX) },
+            { t: 'link', href: 'h' },
+          ],
+          cut: true,
+        },
+      },
+      { ...ok, read: { steps: Array.from({ length: READ_STEPS_MAX + 1 }, () => ({ t: 'unlink' })), cut: false } },
+      { ...ok, read: { steps: [{ t: 'link', href: 'x'.repeat(2 * 1024 * 1024 + 1) }], cut: false } },
+      { ...ok, read: { steps: [], cut: 1 } },
+      { ...ok, read: { steps: [] } },
+      { ...ok, read: { steps: {}, cut: false } },
+      { ...ok, read: { steps: [], cut: false, html: '' } },
+      { ...ok, read: { steps: [{ t: 'script', s: 'x' }], cut: false } },
+      { ...ok, read: { steps: [{ t: 'text', s: 'x', extra: 1 }], cut: false } },
+      { ...ok, read: { steps: [{ t: 'text', s: 1 }], cut: false } },
+      { ...ok, read: { steps: [{ t: 'open', tag: 'a' }], cut: false } },
+      { ...ok, read: { steps: [{ t: 'close', tag: 'script' }], cut: false } },
+      { ...ok, read: { steps: [{ t: 'link', href: null }], cut: false } },
+      { ...ok, read: { steps: [{ t: 'unlink', href: '' }], cut: false } },
+      { ...ok, read: { steps: [null], cut: false } },
+      { ...ok, read: { html: '', text: '', base: '', utf8: true, htmlCut: false, textCut: false } },
       { ...ok, image: { data: 'not base64!', width: 1, height: 1 } },
       { ...ok, image: { data: 'A'.repeat(1_398_104), width: 1, height: 1 } },
       { ...ok, image: { data: `${'A'.repeat(1_398_100)}AAA=`, width: 1, height: 1 } },
@@ -1389,10 +999,7 @@ describe('browser service: one result', () => {
       ok: true,
       page: facts({ url: 'https://shop.example/p?q=1' }),
       walk: null,
-      read: uncut(
-        `<main><p>${'Long text. '.repeat(30)}</p><p><a href="https://shop.example/terms">Terms</a></p></main>`,
-        '',
-      ),
+      read: { steps: [...p('Long text. '.repeat(30)), ...p(a('https://shop.example/terms', 'Terms'))], cut: false },
       image: null,
     });
     ledger.length = 0;

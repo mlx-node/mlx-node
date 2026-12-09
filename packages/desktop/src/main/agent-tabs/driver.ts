@@ -30,8 +30,10 @@ import {
   PAGE_EVENTS_MAX,
   QUIET_CAP_MS,
   QUIET_MS,
-  READ_HTML_MAX_CHARS,
-  READ_TEXT_MAX_CHARS,
+  READ_CHARS_MAX,
+  READ_STEPS_MAX,
+  READ_VISIT_MAX,
+  READ_WALK_MS,
   REPLY_MAX_CHARS,
   SHOT_MAX_BYTES,
   SHOT_QUALITY,
@@ -184,8 +186,10 @@ export const PAGE_CAPS: PageCaps = {
   sectionsMax: WALK_SECTIONS_MAX,
   visitMax: WALK_VISIT_MAX,
   walkMaxChars: WALK_MAX_CHARS,
-  htmlMaxChars: READ_HTML_MAX_CHARS,
-  textMaxChars: READ_TEXT_MAX_CHARS,
+  readStepsMax: READ_STEPS_MAX,
+  readCharsMax: READ_CHARS_MAX,
+  readVisitMax: READ_VISIT_MAX,
+  readWalkMs: READ_WALK_MS,
   urlMaxChars: URL_MAX_CHARS,
   titleMaxChars: TITLE_MAX_CHARS,
 };
@@ -240,25 +244,24 @@ function fitReply(reply: AgentTabReply): AgentTabReply {
 }
 
 /**
- * A read cut to the reply's room beside its facts and base: each URL can take up to 2 MiB of it. The base goes whole
- * or not at all, since links against a cut one go elsewhere. The text goes whole first, since it is what the Control
- * Panel falls back to when the HTML gives little; the HTML gets the rest. A string cut here or at the page agent's cap
- * is flagged, so the Control Panel does not read its end as the end of the page.
+ * A read cut to the reply's room beside its facts, whose URL can take up to 2 MiB of it: its steps while their texts
+ * and link addresses fit, the last text cut to the room left. A link goes whole or not at all, since a cut address goes
+ * elsewhere. A read cut here or by the page agent is flagged, so the Control Panel does not read its end as the end of
+ * the page.
  */
 function fitRead(read: PageRead, page: PageFacts): AgentTabRead {
-  const left = Math.max(0, REPLY_MAX_CHARS - factsChars(page));
-  const base = read.base.length <= left ? read.base : '';
-  const room = left - base.length;
-  const text = read.text.slice(0, room);
-  const html = read.html.slice(0, room - text.length);
-  return {
-    html,
-    text,
-    base,
-    utf8: read.utf8,
-    htmlCut: read.htmlCut || html.length < read.html.length,
-    textCut: read.textCut || text.length < read.text.length,
-  };
+  let room = Math.max(0, REPLY_MAX_CHARS - factsChars(page));
+  const steps: AgentTabRead['steps'] = [];
+  for (const step of read.steps) {
+    const n = step.t === 'text' ? step.s.length : step.t === 'link' ? step.href.length : 0;
+    if (n > room) {
+      if (step.t === 'text' && room > 0) steps.push({ t: 'text', s: step.s.slice(0, room) });
+      return { steps, cut: true };
+    }
+    room -= n;
+    steps.push(step);
+  }
+  return { steps, cut: read.cut };
 }
 
 const BLOCK_REASON: Readonly<Record<Exclude<AgentNavigation, 'allow'>, string>> = {
@@ -1481,11 +1484,10 @@ export function createDriver(deps: DriverDeps): Driver {
       case 'read': {
         const from = before();
         control.action('read', null);
-        const read = await call<PageRead>('__mlx.html()');
+        const read = await call<PageRead>('__mlx.read()');
         const stop = overtaken(from, control);
         if (stop !== null) return stop;
-        // The Control Panel resolves the HTML's links against this address: a read of a document that is gone would
-        // pair its links with the next page's.
+        // A read of a document that is gone would pair its text and links with the next page's address.
         if (world === null || world.doc !== read.doc) return failWithList('page-changed', null, from, control);
         const page = facts(from, {}, read);
         return { ok: true, page, walk: null, read: fitRead(read, page), image: null };

@@ -9,8 +9,9 @@ export const AGENT_TAB_ID_MAX_CHARS = 128;
 export const OP_BUDGET_MS = { open: 30_000, act: 20_000, look: 10_000, release: 2_000 } as const;
 export const WALK_ITEMS_MAX = 3_000;
 export const WALK_SECTIONS_MAX = 500;
-export const READ_HTML_MAX_CHARS = 2_000_000;
-export const READ_TEXT_MAX_CHARS = 500_000;
+export const READ_STEPS_MAX = 200_000;
+/** The characters of one read's texts and link addresses together. */
+export const READ_CHARS_MAX = 2_000_000;
 /** Raw JPEG bytes. */
 export const SHOT_MAX_BYTES = 1024 * 1024;
 /** All strings of one reply together. */
@@ -80,6 +81,10 @@ export const URL_MAX_CHARS = 2 * 1024 * 1024;
 export const TITLE_MAX_CHARS = 4_096;
 /** Elements one walk visits at most. */
 export const WALK_VISIT_MAX = 60_000;
+/** Elements one read visits at most. */
+export const READ_VISIT_MAX = 120_000;
+/** How long one read walks before it stops, cut: well under {@link CDP_COMMAND_MS}, its evaluation's own cap. */
+export const READ_WALK_MS = 1_200;
 /**
  * The characters of one walk's strings. The rest of {@link REPLY_MAX_CHARS} is for the facts beside it: a URL (Chromium
  * gives up to 2 MiB), a title (up to 4,096), eight events, a target, a pick and a reason.

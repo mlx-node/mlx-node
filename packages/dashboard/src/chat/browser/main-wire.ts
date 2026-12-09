@@ -17,8 +17,9 @@ export const BROKER_WAIT_EXTRA_MS = 10_000;
 export const TAKE_OVER_WAIT_MS = 10 * 60_000;
 export const WALK_ITEMS_MAX = 3_000;
 export const WALK_SECTIONS_MAX = 500;
-export const READ_HTML_MAX_CHARS = 2_000_000;
-export const READ_TEXT_MAX_CHARS = 500_000;
+export const READ_STEPS_MAX = 200_000;
+/** The characters of one read's texts and link addresses together. */
+export const READ_CHARS_MAX = 2_000_000;
 /** Raw JPEG bytes. */
 export const SHOT_MAX_BYTES = 1024 * 1024;
 /** All strings of one reply together. */
@@ -218,20 +219,12 @@ export type ReadStep =
   | { t: 'unlink' };
 
 /**
- * A read's HTML and text; a `…Cut` flag says MAIN cut that string at its cap or to fit the reply. `base`: the
- * document's base URL (`document.baseURI`) as the read saw it, which a `<base>` element can move off the page address:
- * the links of `html` go where they resolve against it. Empty when it is past Chromium's URL cap or does not fit beside
- * the facts, since a cut one sends links elsewhere: then no link of the read resolves. `utf8`: the document's encoding
- * (`document.characterSet`) is UTF-8. On any other page the tab writes the non-ASCII characters of a link's query in
- * that encoding, which the Control Panel cannot, so such a link is text only.
+ * A read: MAIN's walk of the live page's main part (or its body) as {@link ReadStep}s. `cut`: the walk stopped at one
+ * of its caps, or MAIN dropped steps to fit the reply, before the end of the part.
  */
 export interface AgentTabRead {
-  html: string;
-  text: string;
-  base: string;
-  utf8: boolean;
-  htmlCut: boolean;
-  textCut: boolean;
+  steps: ReadStep[];
+  cut: boolean;
 }
 
 export type AgentTabReply =

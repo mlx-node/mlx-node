@@ -1,11 +1,12 @@
 /**
  * MAIN's reply to one agent-tab op, read field by field before anything formats it: exact keys, typed values, the
- * count caps of a walk and `REPLY_MAX_CHARS` over all its strings together. Anything else is not a reply.
+ * count caps of a walk and a read and `REPLY_MAX_CHARS` over all its strings together. Anything else is not a reply.
  */
 
 import {
-  READ_HTML_MAX_CHARS,
-  READ_TEXT_MAX_CHARS,
+  READ_CHARS_MAX,
+  READ_STEPS_MAX,
+  READ_TAGS,
   REPLY_MAX_CHARS,
   SHOT_MAX_BYTES,
   WALK_ITEMS_MAX,
@@ -17,6 +18,8 @@ import {
   type PageEvent,
   type PageFacts,
   type Pos,
+  type ReadStep,
+  type ReadTag,
   type Walk,
   type WalkItem,
 } from '../browser/main-wire.js';
@@ -45,6 +48,8 @@ const EVENTS_MAX = 8;
 /** A control's states and options: the walk sends at most 11 and 8; more is not a walk. */
 const LIST_FIELD_MAX = 64;
 const REASON_MAX_CHARS = 400;
+/** Chromium's URL cap: the tab goes to no longer address, and MAIN sends no longer link. */
+const HREF_MAX_CHARS = 2 * 1024 * 1024;
 
 type Fields = Record<string, unknown>;
 
@@ -256,13 +261,45 @@ function readWalk(value: unknown, budget: Budget): Walk | null | undefined {
   };
 }
 
+function isReadTag(value: unknown): value is ReadTag {
+  return (READ_TAGS as readonly unknown[]).includes(value);
+}
+
+/** One step of a read, its text or link address counted into `chars`; null when it is not one. */
+function readStep(value: unknown, budget: Budget, chars: { n: number }): ReadStep | null {
+  const t = typeof value === 'object' && value !== null ? (value as Fields).t : undefined;
+  if (t === 'text') {
+    const r = exact(value, ['t', 's']);
+    if (r === null || !str(r.s, budget)) return null;
+    chars.n += r.s.length;
+    return { t, s: r.s };
+  }
+  if (t === 'open' || t === 'close') {
+    const r = exact(value, ['t', 'tag']);
+    return r !== null && isReadTag(r.tag) ? { t, tag: r.tag } : null;
+  }
+  if (t === 'link') {
+    const r = exact(value, ['t', 'href']);
+    if (r === null || !str(r.href, budget) || r.href.length > HREF_MAX_CHARS) return null;
+    chars.n += r.href.length;
+    return { t, href: r.href };
+  }
+  if (t === 'unlink') return exact(value, ['t']) === null ? null : { t };
+  return null;
+}
+
 function readRead(value: unknown, budget: Budget): AgentTabRead | null | undefined {
   if (value === null) return null;
-  const r = exact(value, ['html', 'text', 'base', 'utf8', 'htmlCut', 'textCut']);
-  if (r === null || !str(r.html, budget) || !str(r.text, budget) || !str(r.base, budget)) return undefined;
-  if (!bool(r.utf8) || !bool(r.htmlCut) || !bool(r.textCut)) return undefined;
-  if (r.html.length > READ_HTML_MAX_CHARS || r.text.length > READ_TEXT_MAX_CHARS) return undefined;
-  return { html: r.html, text: r.text, base: r.base, utf8: r.utf8, htmlCut: r.htmlCut, textCut: r.textCut };
+  const r = exact(value, ['steps', 'cut']);
+  if (r === null || !bool(r.cut) || !Array.isArray(r.steps) || r.steps.length > READ_STEPS_MAX) return undefined;
+  const steps: ReadStep[] = [];
+  const chars = { n: 0 };
+  for (const item of r.steps as unknown[]) {
+    const step = readStep(item, budget, chars);
+    if (step === null || chars.n > READ_CHARS_MAX) return undefined;
+    steps.push(step);
+  }
+  return { steps, cut: r.cut };
 }
 
 function readImage(value: unknown, budget: Budget): { data: string; width: number; height: number } | null | undefined {

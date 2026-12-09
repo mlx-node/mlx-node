@@ -2,10 +2,17 @@ import { Window } from 'happy-dom';
 import { describe, expect, it } from 'vite-plus/test';
 
 import { readAgentTabReply } from '../../dashboard/src/chat/browser-host/reply.js';
-import type { Walk, WalkItem } from '../../dashboard/src/chat/browser/main-wire.js';
+import { type PageFacts, READ_TAGS, type Walk, type WalkItem } from '../../dashboard/src/chat/browser/main-wire.js';
 import { PAGE_CAPS } from '../src/main/agent-tabs/driver.js';
 import { pageKeyOf } from '../src/main/agent-tabs/keys.js';
-import { type Box, type Measure, type PageAgent, type PageCaps, pageAgent } from '../src/main/agent-tabs/page-agent.js';
+import {
+  type Box,
+  type Measure,
+  type PageAgent,
+  type PageCaps,
+  pageAgent,
+  type PageRead,
+} from '../src/main/agent-tabs/page-agent.js';
 
 type PageWindow = globalThis.Window & typeof globalThis;
 
@@ -397,33 +404,147 @@ describe('page agent walk', () => {
 });
 
 describe('page agent read', () => {
-  it('C-1: flags the HTML and the text it cut at their caps, and nothing on a page under them', () => {
-    const body = '<p>Best deal: https://example.com.au/deal</p>';
-    const whole = page(body).agent.html();
-    expect(whole).toMatchObject({ text: 'Best deal: https://example.com.au/deal', htmlCut: false, textCut: false });
-    const at = { htmlMaxChars: whole.html.length, textMaxChars: whole.text.length };
-    expect(page(body, at).agent.html()).toMatchObject({ htmlCut: false, textCut: false });
-    const cut = page(body, { htmlMaxChars: 40, textMaxChars: 30 }).agent.html();
-    expect(cut).toMatchObject({ html: whole.html.slice(0, 40), text: 'Best deal: https://example.com', htmlCut: true });
-    expect(cut.textCut).toBe(true);
+  const NOTES = 'Notes for the trip to the coast. '.repeat(8);
+  const FACTS: PageFacts = {
+    url: 'https://example.com/',
+    title: '',
+    loading: false,
+    newDocument: false,
+    urlChanged: false,
+    titleChanged: false,
+    target: null,
+    picked: null,
+    pressed: null,
+    stayed: false,
+    events: [],
+  };
+
+  /** The read's texts and link addresses, each step on its own: `open:p`, `text:…`, `link:…`, `unlink`. */
+  function stepsOf(read: PageRead): string[] {
+    return read.steps.map((step) => {
+      if (step.t === 'text') return `text:${step.s}`;
+      if (step.t === 'link') return `link:${step.href}`;
+      return step.t === 'unlink' ? 'unlink' : `${step.t}:${step.tag}`;
+    });
+  }
+
+  it('reads text nodes as the DOM holds them, the READ_TAGS elements, and each HTML link as its href', () => {
+    const { agent } = page('<h2>Title</h2><p>a &amp; <b>b</b> <a href="/x?q=1#top">go</a></p>');
+    const read = agent.read();
+    expect(stepsOf(read)).toEqual([
+      'open:h2',
+      'text:Title',
+      'close:h2',
+      'open:p',
+      'text:a & ',
+      'text:b',
+      'text: ',
+      'link:https://example.com/x?q=1#top',
+      'text:go',
+      'unlink',
+      'close:p',
+    ]);
+    expect(read).toMatchObject({ url: 'https://example.com/', cut: false });
+    expect(
+      readAgentTabReply({ ok: true, page: FACTS, walk: null, read: { steps: read.steps, cut: read.cut }, image: null }),
+    ).not.toBeNull();
   });
 
-  it("R9 H-1: names the document's base, which a base element moves off the page address", () => {
-    expect(page('<p>x</p>').agent.html().base).toBe('https://example.com/');
-    expect(page('<base href="/preview/"><a href="intro#/setup">Intro</a>').agent.html().base).toBe(
-      'https://example.com/preview/',
+  it('opens a step for every wire READ_TAGS name and for no other element', () => {
+    const { agent, doc } = page('<span>s</span><em>e</em><section-x>c</section-x><mtext>m</mtext>');
+    for (const tag of READ_TAGS) doc.body.append(doc.createElement(tag));
+    const opened = agent.read().steps.flatMap((step) => (step.t === 'open' ? [step.tag] : []));
+    expect(new Set(opened)).toEqual(new Set(READ_TAGS));
+  });
+
+  it('reads no script, style, template, noscript, nav, footer, form, svg or frame text, and no link a script string holds', () => {
+    const { agent, doc } = page(
+      `<p>${NOTES}</p><script type="text/plain">var a = "<a href='https://evil.example/s'>s</a>";</script><style>p{}</style><template><p>https://evil.example/t</p></template><noscript>https://evil.example/n</noscript><nav>https://evil.example/nav</nav><footer>https://evil.example/f</footer><form><p>https://evil.example/form</p><textarea>https://evil.example/ta</textarea></form><svg><a href="https://evil.example/svg"><text>x</text></a></svg><iframe></iframe>`,
     );
+    const script = doc.createElement('script');
+    script.type = 'text/plain';
+    script.textContent = '</script><a href="https://evil.example/end">end</a>';
+    doc.body.append(script);
+    expect(stepsOf(agent.read()).join(' ')).not.toContain('evil.example');
   });
 
-  it("R13 H-2 charset: says whether the document's encoding is UTF-8, the one a link's query goes out in", () => {
-    expect(page('<p>x</p>').agent.html().utf8).toBe(true);
-    expect(page('<meta charset="windows-1252"><a href="/s?q=café">x</a>').agent.html().utf8).toBe(false);
+  it('gives no link for an a of another namespace or one with no href; an empty href goes to the base', () => {
+    const { agent, doc } = page(`<p>${NOTES}</p><p id="m"></p><p><a>no href</a></p><p><a href="">empty</a></p>`);
+    for (const space of ['http://www.w3.org/1998/Math/MathML', 'http://www.w3.org/2000/svg']) {
+      const a = doc.createElementNS(space, 'a');
+      a.setAttribute('href', 'https://evil.example/ns');
+      a.textContent = 'foreign';
+      doc.querySelector('#m')!.append(a);
+    }
+    const steps = stepsOf(agent.read());
+    expect(steps.filter((s) => s.startsWith('link:'))).toEqual(['link:https://example.com/']);
+    expect(steps).toContain('text:foreign');
+    expect(steps).toContain('text:no href');
   });
 
-  it('R9 merge: names no base past the URL cap, since links against a cut base go elsewhere', () => {
-    const long = `<base href="/p/${'b'.repeat(100)}/"><a href="x">x</a>`;
-    expect(page(long, { urlMaxChars: 100 }).agent.html().base).toBe('');
-    expect(page(long, { urlMaxChars: 200 }).agent.html().base).toBe(`https://example.com/p/${'b'.repeat(100)}/`);
+  it('leaves out a subtree not shown; the real measure keeps display:contents children', () => {
+    const { agent } = page(
+      `<p>${NOTES}</p><div data-gone><p>gone https://evil.example/g</p><a href="https://evil.example/a">a</a></div>`,
+    );
+    expect(stepsOf(agent.read()).join(' ')).not.toContain('evil.example');
+    const win = new Window({ url: 'https://example.com/' });
+    win.document.body.innerHTML = '<div style="display:contents"><p>kept</p></div><p style="display:none">gone</p>';
+    const real = pageAgent(win as unknown as PageWindow, PAGE_CAPS).read();
+    expect(stepsOf(real)).toEqual(['open:div', 'open:p', 'text:kept', 'close:p', 'close:div']);
+  });
+
+  it('reads an open shadow root and the nodes a slot holds', () => {
+    const { agent, doc } = page('<div id="host">light <b>slotted</b></div>');
+    const root = doc.querySelector('#host')!.attachShadow({ mode: 'open' });
+    root.innerHTML = '<p>in shadow <slot></slot></p>';
+    expect(stepsOf(agent.read())).toEqual([
+      'open:div',
+      'open:p',
+      'text:in shadow ',
+      'text:light ',
+      'text:slotted',
+      'close:p',
+      'close:div',
+    ]);
+  });
+
+  it('reads the first main part, else the first article, else the body; a part with too little text gives the body', () => {
+    const body = (part: string): string => `<p>Header ${NOTES}</p>${part}<p>Tail</p>`;
+    const texts = (html: string): string[] =>
+      page(html)
+        .agent.read()
+        .steps.flatMap((step) => (step.t === 'text' ? [step.s] : []));
+    expect(texts(body(`<main><p>Main ${NOTES}</p></main><main><p>Second</p></main>`))).toEqual([`Main ${NOTES}`]);
+    expect(texts(body(`<div role="main"><p>Role ${NOTES}</p></div>`))).toEqual([`Role ${NOTES}`]);
+    expect(texts(body(`<div role="main navigation"><p>Not ${NOTES}</p></div>`))).toHaveLength(3);
+    expect(texts(body(`<article><p>Art ${NOTES}</p></article>`))).toEqual([`Art ${NOTES}`]);
+    expect(texts(body('<main><p>Short</p></main>'))).toEqual([`Header ${NOTES}`, 'Short', 'Tail']);
+    expect(texts(body(`<nav><main><p>Nav ${NOTES}</p></main></nav><article><p>Art ${NOTES}</p></article>`))).toEqual([
+      `Art ${NOTES}`,
+    ]);
+  });
+
+  it('C-1: cuts at the steps, characters and visits caps, and when the time runs out; a part read whole is not cut', () => {
+    const part = `<main><p>${NOTES}</p></main>${'<p>more</p>'.repeat(600)}`;
+    expect(page(part, { readStepsMax: 10 }).agent.read()).toMatchObject({ cut: false });
+    expect(page(part, { readStepsMax: 2 }).agent.read()).toMatchObject({ cut: true });
+    const long = `<p>${NOTES}</p>${'<p>more</p>'.repeat(600)}`;
+    expect(page(long).agent.read()).toMatchObject({ cut: false });
+    expect(page(long, { readStepsMax: 10 }).agent.read()).toMatchObject({ cut: true });
+    const chars = page('<p>Best deal: https://example.com.au/deal</p>', { readCharsMax: 30 }).agent.read();
+    expect(chars).toMatchObject({ cut: true });
+    expect(stepsOf(chars)).toEqual(['open:p', 'text:Best deal: https://example.com']);
+    expect(page(long, { readVisitMax: 100 }).agent.read()).toMatchObject({ cut: true });
+    expect(page(long, { readWalkMs: -1 }).agent.read()).toMatchObject({ cut: true });
+    expect(page(`<p>a</p>${'<p>b</p>'.repeat(10)}`, { readWalkMs: -1 }).agent.read()).toMatchObject({ cut: false });
+  });
+
+  it('C-1: a link whose address does not fit is no step, and the read is cut there', () => {
+    const read = page('<p>See <a href="https://example.com.au/deal">deal</a> now</p>', {
+      readCharsMax: 10,
+    }).agent.read();
+    expect(stepsOf(read)).toEqual(['open:p', 'text:See ']);
+    expect(read.cut).toBe(true);
   });
 });
 

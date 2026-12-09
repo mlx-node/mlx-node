@@ -33,11 +33,8 @@ import {
   type BrowserTextPart,
   parseBrowserResultText,
 } from '../browser/result-text.js';
-import { htmlTextWithCut } from '../web/html-text.js';
+import { stepsText } from '../web/html-text.js';
 import { capBytes, capChars, cleanText, collapseBlankLines, PAGE_MAX_CHARS } from '../web/normalize.js';
-
-/** Below this many characters the page's Markdown missed the text (a canvas app, an odd layout): `innerText` is used. */
-export const READ_FALLBACK_CHARS = 200;
 
 type Group = 'new' | 'v' | 'b' | 'a';
 
@@ -395,25 +392,18 @@ function capRead(text: string): string {
 
 /**
  * The page as Markdown, cleaned and cut like a `web_fetch` page: its part from `offset`, or the paragraphs with `find`.
- * Its links are the addresses the tab goes to: resolved against the document's base, fragment kept. A text cut before
- * the end of the page (MAIN cut the HTML or text it came from, the converter stopped at its work cap, or it passed
- * `PAGE_MAX_CHARS`) ends before the word the cut may have split, and its last part says the rest was not read. So does
- * a find body whose one paragraph passed the read cap: the agent may keep the result shortened, so no reader of it can
- * tell the cut from its length.
+ * MAIN walked the text and links from the live page; each link is the address the tab goes to. A text cut before the
+ * end of the page (MAIN cut its walk, or it passed `PAGE_MAX_CHARS`) ends before the word the cut may have split, and
+ * its last part says the rest was not read. So does a find body whose one paragraph passed the read cap: the agent may
+ * keep the result shortened, so no reader of it can tell the cut from its length.
  */
 export function readPart(
   read: AgentTabRead,
   offset: number,
   find: string | null,
 ): { part: BrowserTextPart; body: string } {
-  const converted = htmlTextWithCut(read.html, read.base, { utf8: read.utf8 });
-  let markdown = converted.text;
-  let cut = read.htmlCut || converted.cut;
-  if (markdown.trim().length < READ_FALLBACK_CHARS) {
-    markdown = read.text;
-    cut = read.textCut;
-  }
-  const clean = collapseBlankLines(cleanText(markdown)).trim();
+  let cut = read.cut;
+  const clean = collapseBlankLines(cleanText(stepsText(read.steps))).trim();
   const capped = capChars(clean, PAGE_MAX_CHARS);
   if (capped.length < clean.length) cut = true;
   const whole = cut ? withoutEdgeWords(capped, false, true) : capped;
