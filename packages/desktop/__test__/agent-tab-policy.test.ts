@@ -60,6 +60,7 @@ import {
 } from '../src/main/agent-tabs/tabs.js';
 import { PREVIEW_PARTITION } from '../src/main/preview.js';
 import {
+  agentMenu,
   agentPartition,
   agentPopup,
   applyAttachPlan,
@@ -1672,13 +1673,14 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
   it('P-1: hit tests the point and reads the layout again as the last commands before the press, and presses when both still match', async () => {
     const page = shadowTarget(null, (_held, host) => host);
     expect(await clickPay(page)).toMatchObject({ ok: true });
+    const moveAt = page.index('Input.dispatchMouseEvent', 'mouseMoved');
     const pressAt = page.index('Input.dispatchMouseEvent', 'mousePressed');
-    const before = page.sent.slice(0, pressAt).filter((s) => s.method !== 'Runtime.releaseObject');
+    const before = page.sent.slice(moveAt + 1, pressAt).filter((s) => s.method !== 'Runtime.releaseObject');
     expect(before.slice(-2)).toEqual([
       { method: 'DOM.getNodeForLocation', params: { x: 60, y: 20, includeUserAgentShadowDOM: false } },
       { method: 'Page.getLayoutMetrics', params: {} },
     ]);
-    expect(page.sent.filter((s) => s.method === 'DOM.getNodeForLocation')).toHaveLength(2);
+    expect(before.filter((s) => s.method === 'DOM.getNodeForLocation')).toHaveLength(2);
   });
 
   it('P-1: page moved: sends the last hit test and layout read together, with no answer between them', async () => {
@@ -1692,6 +1694,59 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     expect(page.pressed()).toBe(false);
     release();
     expect(await pending).toMatchObject({ ok: true });
+  });
+
+  it("R16 P-1: a press that moves another site's frame under the pointer gets no release there, and answers sent, not clicked", async () => {
+    vi.useFakeTimers();
+    const page = shadowTarget(null, (_held, host) => host);
+    page.hold('Input.dispatchMouseEvent')();
+    const release = page.hold('Input.dispatchMouseEvent');
+    const pending = clickPay(page);
+    for (let i = 0; i < 100 && !page.pressed(); i += 1) await vi.advanceTimersByTimeAsync(10);
+    expect(page.pressed()).toBe(true);
+    page.cover();
+    release();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await pending).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
+    expect(page.index('Input.dispatchMouseEvent', 'mouseReleased')).toBe(-1);
+  });
+
+  it('R16 P-1: the release goes right after a hit test of its point finds the target pressed, at that point', async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    expect(await clickPay(page)).toMatchObject({ ok: true });
+    const pressAt = page.index('Input.dispatchMouseEvent', 'mousePressed');
+    const releaseAt = page.index('Input.dispatchMouseEvent', 'mouseReleased');
+    const between = page.sent.slice(pressAt + 1, releaseAt).filter((s) => s.method !== 'Runtime.releaseObject');
+    expect(between.filter((s) => s.method === 'Runtime.callFunctionOn')).toHaveLength(1);
+    expect(between.slice(-2)).toEqual([
+      { method: 'DOM.getNodeForLocation', params: { x: 60, y: 20, includeUserAgentShadowDOM: false } },
+      { method: 'Page.getLayoutMetrics', params: {} },
+    ]);
+    expect(page.sent[releaseAt]!.params).toMatchObject({ x: 60, y: 20 });
+  });
+
+  it("R16 M1: another site's frame that moved over the target during the highlight gets no mouse move, and nothing was done", async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    const release = page.hold('Overlay.highlightNode');
+    const pending = clickPay(page);
+    await vi.waitFor(() => expect(page.index('Overlay.highlightNode')).not.toBe(-1));
+    page.cover();
+    release();
+    expect(await pending).toMatchObject({ ok: false, code: 'not-clickable' });
+    expect(page.index('Input.dispatchMouseEvent')).toBe(-1);
+  });
+
+  it('R16 M1: the mouse move goes right after a hit test of its point finds the target, at that point', async () => {
+    const page = shadowTarget(null, (_held, host) => host);
+    expect(await clickPay(page)).toMatchObject({ ok: true });
+    const moveAt = page.index('Input.dispatchMouseEvent', 'mouseMoved');
+    const before = page.sent.slice(0, moveAt).filter((s) => s.method !== 'Runtime.releaseObject');
+    expect(before.filter((s) => s.method === 'Runtime.callFunctionOn')).toHaveLength(1);
+    expect(before.slice(-2)).toEqual([
+      { method: 'DOM.getNodeForLocation', params: { x: 60, y: 20, includeUserAgentShadowDOM: false } },
+      { method: 'Page.getLayoutMetrics', params: {} },
+    ]);
+    expect(page.sent[moveAt]!.params).toMatchObject({ x: 60, y: 20 });
   });
 });
 
@@ -3750,9 +3805,9 @@ describe('P-2: the deadline of an op whose input went keeps that it may have gon
     events: [],
   };
 
-  /** `cdp` with every answer a second late, as on a slow page: a click's commands take most of its budget. */
+  /** `cdp` with every answer half a second late, as on a slow page: a click's commands take most of its budget. */
   function laggy(cdp: Cdp): Cdp {
-    const late = <T>(value: T): Promise<T> => new Promise((resolve) => setTimeout(() => resolve(value), 1_000));
+    const late = <T>(value: T): Promise<T> => new Promise((resolve) => setTimeout(() => resolve(value), 500));
     return {
       send: (method, params) => cdp.send(method, params).then(late),
       sendNow: (method, params) => cdp.sendNow(method, params).then(late),
@@ -5724,5 +5779,212 @@ describe('R15 M1: an open that waits for the attach slot answers at its deadline
     await vi.advanceTimersByTimeAsync(5_000);
     expect(one).toEqual({ ok: false, code: 'timeout', reason: null, page: null, walk: null });
     expect(h.sent.filter((m) => m.type === 'open' && m.conv === 'c1')).toHaveLength(1);
+  });
+});
+
+describe('R16 P-1: a release goes only where a hit test right before it finds the target pressed, in its frame', () => {
+  const isPress = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed';
+  const isRelease = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased';
+
+  async function pressSent(sent: Array<{ method: string; params: Record<string, unknown> }>): Promise<void> {
+    for (let i = 0; i < 100 && !sent.some((s) => isPress(s.method, s.params)); i += 1) {
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    expect(sent.some((s) => isPress(s.method, s.params))).toBe(true);
+  }
+
+  it('R16 P-1: a press that moves another frame under the pointer gets no release there, and answers sent, not clicked', async () => {
+    vi.useFakeTimers();
+    const answers: Parameters<typeof heldCdp>[0] = {};
+    const { cdp, sent, hold } = heldCdp(answers);
+    const ack = hold(isPress);
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(CLICK, fakeControl({ next: 9 }));
+    await pressSent(sent);
+    answers.hitFrame = 'ad';
+    ack();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await pending).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
+    expect(sent.some((s) => isRelease(s.method, s.params))).toBe(false);
+  });
+
+  it('R16 P-1: a press whose target no longer takes the point gets no release, and the bar does not say clicked', async () => {
+    const answers: Parameters<typeof heldCdp>[0] = {};
+    const tab = await slowTab(answers);
+    const ack = tab.held.hold(isPress);
+    tab.start(CLICK);
+    await pressSent(tab.held.sent);
+    answers.hits = {
+      ok: false,
+      error: 'covered',
+      by: { ref: 10, role: 'clickable', name: 'Ad' },
+      target: { role: 'button', name: 'Go' },
+      next: 11,
+    };
+    ack();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(tab.reply()).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
+    expect(tab.held.sent.some((s) => isRelease(s.method, s.params))).toBe(false);
+    expect(tab.h.sent.filter((m) => m.type === 'state').at(-1)).toMatchObject({ busy: false, outcome: 'unconfirmed' });
+  });
+
+  it('R16 P-1: a press that leaves the target and its frame in place is released and done', async () => {
+    vi.useFakeTimers();
+    const { cdp, sent, hold } = heldCdp({ hitFrame: 'child' });
+    const ack = hold(isPress);
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(CLICK, fakeControl({ next: 9 }));
+    await pressSent(sent);
+    ack();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await pending).toMatchObject({ ok: true, page: { target: { ref: 3, role: 'button', name: 'Go' } } });
+    expect(sent.some((s) => isRelease(s.method, s.params))).toBe(true);
+  });
+});
+
+describe('R16 P-2: a click presses only the control it measured, by role and name', () => {
+  const at = { ok: true, x: 60, y: 20, next: 9 };
+  const preview = { ...at, target: { role: 'button', name: 'Preview' } };
+  const publish = { ...at, target: { role: 'button', name: 'Publish' } };
+  const isPress = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed';
+
+  it('R16 P-2: a button renamed from Preview to Publish during the highlight gets no press, and a fresh list asks for a new click', async () => {
+    const { cdp, sent } = heldCdp({ point: preview, hits: publish });
+    const acted = vi.fn();
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const reply = await driver.run(CLICK, fakeControl({ next: 9, acted }));
+    expect(reply).toMatchObject({ ok: false, code: 'page-changed', reason: null, walk: { doc: 'doc-1' } });
+    expect(sent.some((s) => isPress(s.method, s.params))).toBe(false);
+    expect(acted).not.toHaveBeenCalled();
+  });
+
+  it('R16 P-2: a control whose role changed during the highlight gets no press', async () => {
+    const { cdp, sent } = heldCdp({ point: preview, hits: { ...at, target: { role: 'link', name: 'Preview' } } });
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    expect(await driver.run(CLICK, fakeControl({ next: 9 }))).toMatchObject({ ok: false, code: 'page-changed' });
+    expect(sent.some((s) => isPress(s.method, s.params))).toBe(false);
+  });
+
+  it('R16 P-2: the agent bar does not say Clicked for a renamed button it did not press', async () => {
+    const tab = await slowTab({ point: preview, hits: publish });
+    tab.start(CLICK);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(tab.reply()).toMatchObject({ ok: false, code: 'page-changed' });
+    expect(tab.h.sent.filter((m) => m.type === 'state').at(-1)).toMatchObject({
+      busy: false,
+      action: { verb: 'click', target: 'Preview' },
+      outcome: 'refused',
+    });
+  });
+
+  it('R16 P-2: a control with the role and name measured is pressed and named in the reply', async () => {
+    const { cdp, sent } = heldCdp({ point: preview, hits: preview });
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    expect(await driver.run(CLICK, fakeControl({ next: 9 }))).toMatchObject({
+      ok: true,
+      page: { target: { ref: 3, role: 'button', name: 'Preview' } },
+    });
+    expect(sent.some((s) => isPress(s.method, s.params))).toBe(true);
+  });
+});
+
+describe('R16 P-3: the right-click menu of an agent tab does nothing once the agent drives the tab', () => {
+  /** Pops the menu as the window code does: its Reload, its close, and whether it showed. */
+  function popMenu(bound: BoundTab) {
+    const reload = vi.fn();
+    const close = vi.fn();
+    let pick: (() => void) | null = null;
+    let closed: (() => void) | null = null;
+    agentMenu(bound, (item, onClosed) => {
+      pick = item(reload);
+      closed = onClosed;
+      return close;
+    });
+    return { reload, close, shown: () => pick !== null, pick: () => pick?.(), dismiss: () => closed?.() };
+  }
+
+  it('R16 P-3: a menu opened on an idle agent tab closes when an op is admitted, and its Reload picked then does nothing', async () => {
+    let menu: ReturnType<typeof popMenu> | null = null;
+    let closedWhenRun: number | null = null;
+    const h = harness(async (op) => {
+      if (op.kind === 'snapshot') closedWhenRun = menu!.close.mock.calls.length;
+      return okReply();
+    });
+    expect(await h.call('t1', open)).toMatchObject({ ok: true });
+    expect(await h.call('t1', { kind: 'end' })).toMatchObject({ ok: true });
+    const bound = h.bound.at(-1)!;
+    menu = popMenu(bound);
+    expect(menu.shown()).toBe(true);
+    expect(await h.call('t2', snapshot)).toMatchObject({ ok: true });
+    expect(closedWhenRun).toBe(1);
+    menu.pick();
+    expect(menu.reload).not.toHaveBeenCalled();
+  });
+
+  it('R16 P-3: no menu opens while the agent drives the tab', async () => {
+    const h = harness();
+    expect(await h.call('t1', open)).toMatchObject({ ok: true });
+    expect(popMenu(h.bound.at(-1)!).shown()).toBe(false);
+  });
+
+  it('R16 P-3: an item picked while no agent drives the tab runs, and a menu the user closed is not closed again', async () => {
+    const h = harness();
+    expect(await h.call('t1', open)).toMatchObject({ ok: true });
+    expect(await h.call('t1', { kind: 'end' })).toMatchObject({ ok: true });
+    const menu = popMenu(h.bound.at(-1)!);
+    menu.pick();
+    expect(menu.reload).toHaveBeenCalledTimes(1);
+    menu.dismiss();
+    expect(await h.call('t2', snapshot)).toMatchObject({ ok: true });
+    expect(menu.close).not.toHaveBeenCalled();
+  });
+
+  it('R16 P-3: a menu opened while the user holds the tab closes at Hand back, when the agent drives again', async () => {
+    const h = harness();
+    expect(await h.call('t1', open)).toMatchObject({ ok: true });
+    h.tabs.userAction(h.ticketOf()!, 'take-over');
+    const menu = popMenu(h.bound.at(-1)!);
+    expect(menu.shown()).toBe(true);
+    h.tabs.userAction(h.ticketOf()!, 'hand-back');
+    expect(menu.close).toHaveBeenCalledTimes(1);
+    menu.pick();
+    expect(menu.reload).not.toHaveBeenCalled();
+  });
+});
+
+describe('R16 M1: each mouse event of a click goes only where a hit test right before it finds the target', () => {
+  const isMove = (s: { method: string; params: Record<string, unknown> }): boolean =>
+    s.method === 'Input.dispatchMouseEvent' && s.params.type === 'mouseMoved';
+
+  it('R16 M1: a target renamed before the mouse move gets no move, so no hover reaches a control it did not measure', async () => {
+    const at = { ok: true, x: 60, y: 20, next: 9 };
+    const { cdp, sent } = heldCdp({
+      point: { ...at, target: { role: 'button', name: 'Preview' } },
+      hits: { ...at, target: { role: 'button', name: 'Publish' } },
+    });
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    expect(await driver.run(CLICK, fakeControl({ next: 9 }))).toMatchObject({ ok: false, code: 'page-changed' });
+    expect(sent.some(isMove)).toBe(false);
+  });
+
+  it('R16 M1: a hit test that finds a node this world cannot reach before the mouse move sends no move', async () => {
+    const { cdp, sent } = heldCdp();
+    const unreachable: Cdp = {
+      ...cdp,
+      send: (method, params) =>
+        method === 'DOM.resolveNode'
+          ? Promise.resolve({ object: { type: 'object', subtype: 'null' } })
+          : cdp.send(method, params),
+    };
+    const driver = createDriver({ cdp: unreachable, page: fakePage(), mode: () => 'chat', dark: () => false });
+    expect(await driver.run(CLICK, fakeControl({ next: 9 }))).toMatchObject({
+      ok: false,
+      code: 'not-clickable',
+      reason: CLICK_ELSEWHERE_REASON,
+    });
+    expect(sent.some(isMove)).toBe(false);
   });
 });

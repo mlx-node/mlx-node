@@ -1189,6 +1189,30 @@ export function createDriver(deps: DriverDeps): Driver {
     return sameView(metrics, still) ? point : PAGE_MOVED_REASON;
   }
 
+  /**
+   * Where the release of a press at `at` may go: the point as a last hit test finds it, still on the target pressed and
+   * in the frame pressed; null when not, or when that cannot be told. Chromium routes the release by coordinates: a
+   * frame the press moved under the pointer would take it.
+   */
+  async function releasePoint(
+    ref: number,
+    at: { x: number; y: number },
+    pressed: Target,
+    frameId: string | null,
+    control: OpControl,
+  ): Promise<{ x: number; y: number } | null> {
+    const frame: FrameWatch = { id: null, moved: false };
+    try {
+      const point = await landing(ref, at, control, frame);
+      if (typeof point === 'string' || !point.ok || frame.id !== frameId) return null;
+      return point.target.role === pressed.role && point.target.name === pressed.name
+        ? { x: point.x, y: point.y }
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
   /** The reply for a point that does not hit its target. */
   function missed(point: Exclude<PointResult, { ok: true }>, from: Before, control: OpControl) {
     if (point.error === 'gone') return failWithList('stale-ref', null, from, control);
@@ -1242,21 +1266,14 @@ export function createDriver(deps: DriverDeps): Driver {
     await highlight(ref);
     await sleep(HIGHLIGHT_BEFORE_MS);
     const info = await call<{ visibility: string }>('__mlx.info()');
-    let why = recheck(hold, control);
+    const why = recheck(hold, control);
     if (why !== null) return refuse(why);
     const spot = { x: Math.round(aimed.x), y: Math.round(aimed.y) };
-    // A hidden guest never answers a mouse move; press and release still land.
-    if (info.visibility !== 'hidden') {
-      await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...spot, button: 'left', clickCount: 1 });
-    }
     const frame: FrameWatch = { id: null, moved: false };
-    watched.add(frame);
-    try {
-      const seen = await call<PointResult>(`__mlx.hits(${ref}, ${spot.x}, ${spot.y}, ${control.next})`);
-      control.next = Math.max(control.next, seen.next);
-      const last = seen.ok ? await landing(ref, spot, control, frame) : seen;
-      why = recheck(hold, control);
-      if (why !== null) return refuse(why);
+    /** Where the next mouse event may go as the hit check `last` found it, or the reply when it may not go. */
+    const clear = (last: PointResult | string): { x: number; y: number } | Promise<AgentTabReply> | AgentTabReply => {
+      const now = recheck(hold, control);
+      if (now !== null) return refuse(now);
       if (typeof last === 'string') {
         hideHighlight();
         return failWithList('not-clickable', last, from, control);
@@ -1265,8 +1282,27 @@ export function createDriver(deps: DriverDeps): Driver {
         hideHighlight();
         return missed(last, from, control);
       }
-      // The frame the target was found in committed another document since: the press would go there.
+      // The frame the target was found in committed another document since: the event would go there.
       if (frame.moved) return refuse('page-changed');
+      // The page may give the control another action under the same node since it was measured: the bar and the reply
+      // name the measured one.
+      if (last.target.role !== aimed.target.role || last.target.name !== aimed.target.name) {
+        return refuse('page-changed');
+      }
+      return { x: last.x, y: last.y };
+    };
+    watched.add(frame);
+    try {
+      // A hidden guest never answers a mouse move; press and release still land.
+      if (info.visibility !== 'hidden') {
+        const over = clear(await landing(ref, spot, control, frame));
+        if (!('x' in over)) return over;
+        await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...over, button: 'left', clickCount: 1 });
+      }
+      const seen = await call<PointResult>(`__mlx.hits(${ref}, ${spot.x}, ${spot.y}, ${control.next})`);
+      control.next = Math.max(control.next, seen.next);
+      const last = clear(seen.ok ? await landing(ref, spot, control, frame) : seen);
+      if (!('x' in last)) return last;
       const mouse = { x: last.x, y: last.y, button: 'left', clickCount: 1 };
       acted(control);
       const acked = await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...mouse }).then(
@@ -1277,14 +1313,16 @@ export function createDriver(deps: DriverDeps): Driver {
         },
       );
       // The release pairs a press that went out, acked or not, while its document is the page and its frame's
-      // document is the one pressed: else the pointer stays down. A new document starts with none down, and must not
-      // get a lone release. The click is done only once both were acknowledged with those documents still there: with
-      // no release, or one a new document met, no click event may have run.
+      // document is the one pressed, at a point a hit test still finds on the target pressed: else the pointer stays
+      // down. A new document starts with none down, and must not get a lone release. The click is done only once both
+      // were acknowledged with those documents still there: with no release, or one a new document met, no click event
+      // may have run.
       const here = (): boolean => world !== null && world.doc === hold.doc && !frame.moved;
       let released = false;
-      if (here()) {
+      const end = here() ? await releasePoint(ref, mouse, aimed.target, frame.id, control) : null;
+      if (end !== null && here()) {
         try {
-          await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...mouse });
+          await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...mouse, ...end });
           released = here();
         } catch (error) {
           // A click handler that runs long holds the release's answer: the click may or may not have gone in.

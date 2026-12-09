@@ -252,6 +252,8 @@ export interface BoundTab {
   mode(): 'chat' | 'work';
   /** The agent drives the tab now: user keys and the right-click menu are held back. */
   driving(): boolean;
+  /** Calls `close` once the agent drives the tab; the function returned stops that. */
+  whenDriven(close: () => void): () => void;
   /** A navigation the policy refused. */
   blocked(url: string, why: Exclude<AgentNavigation, 'allow'>): void;
   /** A pop-up: loaded here when the policy allowed it; a form that posts is refused. */
@@ -346,6 +348,8 @@ interface Tab {
   guestGone: Promise<void> | null;
   /** Take overs so far: an op that a Take over crossed answers `user-control`, Hand back or not. */
   takeOvers: number;
+  /** What closes once the agent drives the tab: its open right-click menus. */
+  driven: Set<() => void>;
 }
 
 function cut(text: string, max: number): string {
@@ -449,6 +453,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
         attached: null,
         guestGone: null,
         takeOvers: 0,
+        driven: new Set(),
       };
       tabs.set(conv, tab);
     }
@@ -484,6 +489,11 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     if (tab.owners.state === 'idle' || tab.owners.state === 'stopped') tab.bound?.driver.hideHighlight();
     tab.bound?.driver.agentDrives(tab.owners.state === 'driving');
     tab.bound?.driver.hurry();
+    if (tab.owners.state === 'driving') {
+      const closes = [...tab.driven];
+      tab.driven.clear();
+      for (const close of closes) close();
+    }
     sendState(tab);
   }
 
@@ -1038,6 +1048,13 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
         tab: tabSeq,
         mode: () => tab.mode,
         driving: () => tab.bound === bound && tab.owners.state === 'driving',
+        whenDriven(close) {
+          if (tab.bound !== bound) return () => undefined;
+          tab.driven.add(close);
+          return () => {
+            tab.driven.delete(close);
+          };
+        },
         blocked(url, why) {
           if (tab.bound !== bound) return;
           driver.blocked(url, why);

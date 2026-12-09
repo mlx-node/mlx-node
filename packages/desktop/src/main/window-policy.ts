@@ -432,6 +432,37 @@ export function agentPopup(details: { url: string; postBody?: unknown }, mode: '
   return classifyAgentNavigation(details.url, mode) === 'allow' ? 'load' : 'refused';
 }
 
+/** What the right-click menu of an agent tab asks of its bound tab. */
+export interface MenuTab {
+  driving(): boolean;
+  /** Calls `close` once the agent drives the tab; the function returned stops that. */
+  whenDriven(close: () => void): () => void;
+}
+
+/**
+ * The right-click menu of an agent tab: none while the agent drives it. A run may take the tab while one is open: the
+ * menu closes then, and an item picked anyway does nothing. `show` pops up the menu with each item's action passed
+ * through `item`, calls `closed` once it closes, and returns how to close it. `tab` is null for a guest no tab bound.
+ */
+export function agentMenu(
+  tab: MenuTab | null,
+  show: (item: (run: () => void) => () => void, closed: () => void) => () => void,
+): void {
+  if (tab?.driving() === true) return;
+  let open = true;
+  let unwatch: (() => void) | null = null;
+  const close = show(
+    (run) => () => {
+      if (tab?.driving() !== true) run();
+    },
+    () => {
+      open = false;
+      unwatch?.();
+    },
+  );
+  if (open) unwatch = tab?.whenDriven(close) ?? null;
+}
+
 /**
  * The dev session's certificate check: a server on this machine may use a self-signed certificate (0, accepted);
  * every other host keeps Chromium's own verdict (-3).
