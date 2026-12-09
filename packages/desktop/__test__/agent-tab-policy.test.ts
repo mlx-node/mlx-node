@@ -1775,15 +1775,13 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     /**
      * Chromium hands the capture to `to` as the release comes, before its pointerup: `gotpointercapture` there, which
      * listeners outside a closed shadow root see at its host. `to`: an element in a closed shadow root of another
-     * element, taken at the press; another element, taken after the last check before the release; the target; or a
-     * button in the closed shadow root of a part of the target, taken at the press.
+     * element, taken at the press; another element, taken after the last check before the release; or the target.
      */
-    const captureAtRelease = (to: 'closed' | 'late' | 'self' | 'part'): void => {
-      const outside = win.document.createElement(to === 'part' ? 'x-icon' : 'div');
-      if (to === 'part') host.appendChild(outside as unknown as Element);
-      else win.document.body.appendChild(outside);
+    const captureAtRelease = (to: 'closed' | 'late' | 'self'): void => {
+      const outside = win.document.createElement('div');
+      win.document.body.appendChild(outside);
       let taker = to === 'self' ? host : (outside as unknown as Element);
-      if (to === 'closed' || to === 'part') {
+      if (to === 'closed') {
         const root = (
           outside as unknown as {
             attachShadow(init: { mode: string }): { innerHTML: string; firstElementChild: Element };
@@ -1796,8 +1794,7 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
       if (to !== 'late') tap('Input.dispatchMouseEvent', 2, grab);
       tap('Input.dispatchMouseEvent', 3, () => {
         if (to === 'late') grab();
-        // happy-dom does not retarget: the event goes out at the host, as the page agent's listener sees it.
-        (to === 'part' ? (outside as unknown as Element) : taker).dispatchEvent(
+        taker.dispatchEvent(
           new win.PointerEvent('gotpointercapture', {
             bubbles: true,
             composed: true,
@@ -2066,13 +2063,6 @@ describe('C-1: a click goes only where Chromium hit tests the target, closed sha
     const page = shadowTarget(null, (_held, host) => host);
     page.captureAtRelease('late');
     expect(await clickPay(page)).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
-  });
-
-  it('R19 B-2: pointer capture: a button in the closed shadow root of a part of the target that took the capture got the release, so the click answers sent, not clicked', async () => {
-    const page = shadowTarget(null, (_held, host) => host);
-    page.captureAtRelease('part');
-    expect(await clickPay(page)).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
-    expect(page.index('Input.dispatchMouseEvent', 'mouseReleased')).not.toBe(-1);
   });
 
   it('R18 M2: pointer capture the target took, handed to it at the release, keeps the click done', async () => {

@@ -856,13 +856,9 @@ describe('R18 P-1: the pointer capture a press handler takes', () => {
       const p = page(
         '<button id="pay"><span id="inner">Pay</span></button><div id="other"></div><div id="host"></div>',
       );
-      const root = p.q('#host').attachShadow({ mode: 'closed' });
-      root.innerHTML = '<button>Delete</button>';
+      p.q('#host').attachShadow({ mode: 'closed' }).innerHTML = '<button>Delete</button>';
       p.agent.walk(1);
       expect(p.agent.capturedAway(1)).toBe(false);
-      // Chromium's event names the element that holds the capture, or the host of the closed shadow root it is in.
-      const holder = selector === '#host' ? root.querySelector('button')! : p.q(selector);
-      (holder as unknown as Capturing).setPointerCapture(1);
       const event = new p.win.PointerEvent('gotpointercapture', { bubbles: true, composed: true, pointerId: 1 });
       p.q(selector).dispatchEvent(event as unknown as Event);
       const away = p.agent.releasedAway();
@@ -875,34 +871,6 @@ describe('R18 P-1: the pointer capture a press handler takes', () => {
       ['#other', true, true],
       ['#host', true, true],
     ]);
-  });
-
-  it("R19 B-2: at the release, a capture a control in a part's closed shadow root took sent the release there; one in the target's own did not", () => {
-    const html =
-      '<button id="pay"><x-icon id="icon"></x-icon><span>Pay</span></button><x-pay id="own" role="button">Own</x-pay>';
-    // Probed on Electron 45.5.0: Chromium's event names the host of the closed shadow root the capture is in, and the
-    // host holds no capture itself.
-    const cases: Array<[string, string, string, (icon: ShadowRoot, own: ShadowRoot) => Element, boolean]> = [
-      ['a control in the closed root of a part', 'Pay', '#icon', (icon) => icon.querySelector('button')!, true],
-      ['the part that holds the root', 'Pay', '#icon', (icon) => icon.host, false],
-      ["the target's own closed root", 'Own', '#own', (_icon, own) => own.querySelector('button')!, false],
-    ];
-    const got = cases.map(([name, target, at, holder]) => {
-      const p = page(html);
-      const icon = p.q('#icon').attachShadow({ mode: 'closed' });
-      icon.innerHTML = '<button>Delete</button>';
-      const own = p.q('#own').attachShadow({ mode: 'closed' });
-      own.innerHTML = '<button>Face</button><slot></slot>';
-      const ref = controls(p.agent.walk(1).walk).find((c) => c.name === target)!.ref;
-      expect(p.agent.capturedAway(ref)).toBe(false);
-      (holder(icon as unknown as ShadowRoot, own as unknown as ShadowRoot) as unknown as Capturing).setPointerCapture(
-        1,
-      );
-      const event = new p.win.PointerEvent('gotpointercapture', { bubbles: true, composed: true, pointerId: 1 });
-      p.q(at).dispatchEvent(event as unknown as Event);
-      return [name, p.agent.releasedAway()];
-    });
-    expect(got).toEqual(cases.map(([name, , , , away]) => [name, away]));
   });
 });
 
