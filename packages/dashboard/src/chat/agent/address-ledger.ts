@@ -130,35 +130,69 @@ function angledAddress(text: string, at: number): { url: string | null; end: num
   return text[i] === '>' ? { url: text.slice(at + 1, i), end: i + 1 } : { url: null, end: i };
 }
 
-/** Where the next `](` or `<http(s)://` is, from `from`; -1 when none. */
-function nextLinkStart(text: string, from: number): number {
-  const link = text.indexOf('](', from);
-  let angle = text.indexOf('<', from);
-  while (angle !== -1 && !isWebAddress(text, angle + 1)) angle = text.indexOf('<', angle + 1);
-  return link === -1 ? angle : angle === -1 ? link : Math.min(link, angle);
+/** Where the prose address starting at `at` ends: at the next address end ({@link isAddressEnd}) or the text's end. */
+function proseEnd(text: string, at: number): number {
+  let end = at;
+  while (end < text.length && !isAddressEnd(text[end]!)) end++;
+  return end;
 }
 
 /**
  * The addresses of a browser read's Markdown, in text order: each `http(s)` link destination (`[text](dest)` or
  * `[text](<dest>)`) and each `<http…>` exactly as written, since the tab goes to that one, and every other address by
- * the rule of {@link scanAddresses}. One it cannot read exactly adds nothing, no part of it read as prose; a `](` or
- * `<http` inside it may start one of its own.
+ * the rule of {@link scanAddresses}. A `](` closes a link only when a `[` of its line is left to match it, as
+ * CommonMark pairs brackets: a `]` takes the nearest open `[`, and once a link closed no `[` before it opens one. A
+ * prose address that has started runs whole to its address end: a `[` inside it opens no link, so a `](` inside it
+ * ends it only when a `[` before it opened a label. Link syntax it cannot read exactly adds nothing, nor does a prose
+ * address that runs into it; a `]` inside it may close a label opened before it.
  */
 export function scanLinkedAddresses(text: string): string[] {
   const found: string[] = [];
+  // Each `[` not matched yet: false for one inside a prose address or unread link syntax, which opens no link.
+  const openers: boolean[] = [];
   let from = 0;
-  let at = nextLinkStart(text, 0);
-  while (at !== -1) {
-    const dest = text.startsWith('](', at) ? linkDestination(text, at + 2) : angledAddress(text, at);
-    if (dest === null) {
-      at = nextLinkStart(text, at + 1);
-      continue;
+  // The prose address or unread link syntax running at `i`, from `runStart` to `runEnd`.
+  let runStart = 0;
+  let runEnd = 0;
+  let i = 0;
+  while (i < text.length) {
+    if (i >= runEnd && isWebAddress(text, i)) {
+      runStart = i;
+      runEnd = proseEnd(text, i);
     }
-    found.push(...scanAddresses(text.slice(from, at)));
-    if (dest.url !== null) found.push(dest.url);
-    const inner = dest.url === null ? nextLinkStart(text, at + 1) : -1;
-    from = inner !== -1 && inner < dest.end ? inner : dest.end;
-    at = nextLinkStart(text, from);
+    const ch = text[i]!;
+    if (ch === '\n') openers.length = 0;
+    else if (ch === '[') openers.push(i >= runEnd);
+    else if (ch === '<') {
+      const angle = angledAddress(text, i);
+      if (angle !== null) {
+        found.push(...scanAddresses(text.slice(from, i)));
+        if (angle.url !== null) found.push(angle.url);
+        runStart = i;
+        runEnd = Math.max(runEnd, angle.end);
+        from = Math.max(from, angle.end);
+        i = angle.url !== null ? angle.end : i + 1;
+        continue;
+      }
+    } else if (ch === ']' && openers.pop() === true && text[i + 1] === '(') {
+      const dest = linkDestination(text, i + 2);
+      if (dest !== null && dest.url !== null) {
+        found.push(...scanAddresses(text.slice(from, i)));
+        found.push(dest.url);
+        openers.length = 0;
+        from = dest.end;
+        runEnd = dest.end;
+        i = dest.end;
+        continue;
+      }
+      if (dest !== null) {
+        found.push(...scanAddresses(text.slice(from, i < runEnd ? runStart : i)));
+        if (i >= runEnd) runStart = i;
+        runEnd = Math.max(runEnd, dest.end);
+        from = Math.max(from, runEnd);
+      }
+    }
+    i++;
   }
   found.push(...scanAddresses(text.slice(from)));
   return found;

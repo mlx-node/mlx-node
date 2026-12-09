@@ -3284,6 +3284,82 @@ describe('read links in the address ledger', () => {
       await fake.close();
     }
   });
+
+  it('R14 H-2: a plain URL holding ]( is learned whole, never the address after ]( or the part before it, live and on reload', async () => {
+    const WHOLE = 'https://docs.example/view?note=](https://mirror.example/guide)';
+    const page = {
+      url: 'https://docs.example/start',
+      title: 'Start',
+      loading: false,
+      newDocument: true,
+      urlChanged: true,
+      titleChanged: true,
+      target: null,
+      picked: null,
+      pressed: null,
+      stayed: false,
+      events: [],
+    };
+    const html = `<main><p>${'Docs for the next release. '.repeat(10)}</p><p>Mirror note: ${WHOLE} end</p></main>`;
+    const main: BrowserControl = {
+      call: () =>
+        answered({
+          ok: true,
+          page,
+          walk: null,
+          read: { html, text: '', base: page.url, utf8: true, htmlCut: false, textCut: false },
+          image: null,
+        }),
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const { source, log } = fakeBrowser();
+    const fake = await browserFake({ browser: source, scenario: () => chatScenario([{ match: '', steps: END }]) });
+    const service = new BrowserService({ dir: '/nowhere', control: main });
+    service.attach({
+      session: () => null,
+      allowsOpen: () => true,
+      ledgerAdd: (key, add) => fake.host.browserLedgerAdd(key, add),
+      holdCap: () => {},
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL });
+      const read = await service.run(
+        {
+          key: log.issued[0]!,
+          mode: 'chat',
+          conv: sessionId,
+          owner: 't1',
+          origin: null,
+          tab: null,
+          gen: 0,
+          call: { tool: 'browser_read', offset: 0, find: null },
+        },
+        new AbortController().signal,
+      );
+      expect(read.text).toContain(`Mirror note: ${WHOLE} end`);
+      const tool: TranscriptEntry = {
+        kind: 'tool',
+        ts: 2,
+        id: 'c1',
+        name: 'mlx_browser__browser_read',
+        title: 'browser_read',
+        status: 'completed',
+        output: read.text,
+      };
+      const reloaded = 'reloaded-plain-bracket';
+      await fake.host.startTurn(reloaded, 'go on', { modelId: MODEL, entries: [tool] }).done;
+      for (const ledger of [fake.host.ledger(sessionId)!, fake.host.ledger(reloaded)!]) {
+        expect(ledger.allowsBrowserOpen(WHOLE)).toBe(true);
+        expect(ledger.allowsBrowserOpen('https://mirror.example/guide')).toBe(false);
+        expect(ledger.allowsBrowserOpen('https://docs.example/view?note=')).toBe(false);
+      }
+      expect(fake.host.ledger(reloaded)!.members().sort()).toEqual(fake.host.ledger(sessionId)!.members().sort());
+    } finally {
+      await service.close();
+      await fake.close();
+    }
+  });
 });
 
 describe('a read result as the agent keeps it', () => {

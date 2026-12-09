@@ -125,11 +125,13 @@ describe('scanLinkedAddresses', () => {
     // `<address>` names exactly that address: a page's own, or a destination whose `](` a read's cut took.
     for (const text of ['[y](<https://c.example/z>', '[y](<https://c.example/z> "t")', '<https://c.example/z)>).'])
       expect(scanLinkedAddresses(text)).toEqual([text.includes('z)') ? 'https://c.example/z)' : 'https://c.example/z']);
-    // A `](` inside a destination it cannot read may start a link of its own.
+    // A `<http…>` after a destination it cannot read is read exactly; a `](` inside one closes a label only when a
+    // `[` before it is left: the first `]` took the nearest one.
     expect(scanLinkedAddresses('[a](<https://evil.example/x](<https://real.example/y)>) end')).toEqual([
       'https://real.example/y)',
     ]);
-    expect(scanLinkedAddresses('[a](https://evil.example/(x](https://real.example/y) end')).toEqual([
+    expect(scanLinkedAddresses('[a](https://evil.example/(x](https://real.example/y) end')).toEqual([]);
+    expect(scanLinkedAddresses('[[a](https://evil.example/(x](https://real.example/y) end')).toEqual([
       'https://real.example/y',
     ]);
     // Prose on either side still reads by the prose rule.
@@ -137,6 +139,27 @@ describe('scanLinkedAddresses', () => {
       'https://a.example/b',
       'https://d.example/e',
     ]);
+  });
+});
+
+describe('scanLinkedAddresses: link labels', () => {
+  it('R14 H-2: a ]( with no [ before it is prose: a plain URL holding it is read whole by the prose rule', () => {
+    const whole = 'https://docs.example/view?note=](https://mirror.example/guide)';
+    for (const text of [whole, `see ${whole} end`, `[1] ${whole}`, `[a](https://a.example/x) ${whole}`, `[1\n${whole}`])
+      expect(scanLinkedAddresses(text).filter((a) => !a.startsWith('https://a.example'))).toEqual(scanAddresses(whole));
+    // A `[` inside a prose address opens no label: the address runs on whole.
+    const inner = 'https://docs.example/view?q=[x](https://mirror.example/guide)';
+    expect(scanLinkedAddresses(`see ${inner} end`)).toEqual(scanAddresses(inner));
+    // A label opened before the address still closes at its `](`.
+    expect(scanLinkedAddresses('[see https://docs.example/q](https://mirror.example/guide)')).toEqual([
+      'https://docs.example/q',
+      'https://mirror.example/guide',
+    ]);
+    const ledger = new AddressLedger();
+    ledger.addBrowserText(`Mirror note: ${whole} end`);
+    expect(ledger.allowsBrowserOpen(whole)).toBe(true);
+    expect(ledger.allowsBrowserOpen('https://mirror.example/guide')).toBe(false);
+    expect(ledger.allowsBrowserOpen('https://docs.example/view?note=')).toBe(false);
   });
 });
 
