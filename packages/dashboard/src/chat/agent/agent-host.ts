@@ -2176,15 +2176,15 @@ export class AgentHost {
     const ask = open === undefined ? undefined : this.browserAsks.get(open.interaction);
     const proc = this.running?.process;
     if (session === undefined || open === undefined || ask === undefined || proc === undefined) return false;
-    const bypass = (): Extract<BrowserDecision, { kind: 'bypass' }> | null => {
+    const allowed = (): Extract<BrowserDecision, { kind: 'bypass' }> | null => {
       if (!this.asks(proc, session, open.owner) || session.browserOwners.get(ask.owner)?.stopped === true) return null;
       const now = decideBrowserPermission(ask.call, this.browserFacts(session, ask.owner, this.modeOf(session.id)));
       return now.kind === 'bypass' ? now : null;
     };
-    if (bypass() === null) return false;
-    const mark = this.browserBypassMark(proc, session, open.owner, ask.req);
+    if (allowed() === null) return false;
+    const mark = this.browserAllowAllMark(proc, session, open.owner, ask.req);
     const written = await this.writeLine(session, mark);
-    const now = session.interactions.get(interactionId) === open ? bypass() : null;
+    const now = session.interactions.get(interactionId) === open ? allowed() : null;
     if (!written || now === null) {
       if (written) this.withdraw(session, mark);
       return false;
@@ -5626,7 +5626,7 @@ export class AgentHost {
     req: PermissionRequest,
     call: BrowserCall,
   ): Promise<unknown> {
-    const mark = this.browserBypassMark(proc, session, owner, req);
+    const mark = this.browserAllowAllMark(proc, session, owner, req);
     const written = await this.writeLine(session, mark);
     if (!this.asks(proc, session, owner)) {
       if (written) this.withdraw(session, mark);
@@ -5649,7 +5649,7 @@ export class AgentHost {
   }
 
   /** The Bypass history line of the session's own browser request. */
-  private browserBypassMark(
+  private browserAllowAllMark(
     proc: AgentProcess,
     session: HostSession,
     owner: Owner,
