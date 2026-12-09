@@ -3948,6 +3948,80 @@ describe('R8 P-3: a tab closed while it starts answers that it was closed', () =
   });
 });
 
+describe('R9 P-2: a call that waited starts nothing once the window shows another computer or is gone', () => {
+  const answers = {
+    external: { ok: false, code: 'no-window', reason: 'the window shows another computer' },
+    none: { ok: false, code: 'no-window', reason: null },
+  } as const;
+
+  /** The tab manager with guests the test attaches; `ran` lists the ops the drivers ran. */
+  function waiting() {
+    const ran: AgentTabOp[] = [];
+    const h = harness();
+    h.setAutoAttach(false);
+    const attach = (conv: string): BoundTab | null => {
+      const partition = h.tabs.takeTicket(h.ticketOf(conv)!);
+      if (partition === null) return null;
+      return h.tabs.attach(
+        (p) => p === partition,
+        () =>
+          fakeDriver(async (op) => {
+            ran.push(op);
+            return okReply();
+          }),
+      );
+    };
+    return { h, ran, attach };
+  }
+
+  for (const where of ['external', 'none'] as const) {
+    it(`R9 P-2: an open that waited for the attach slot mints no ticket once the window is ${where}`, async () => {
+      const { h, attach } = waiting();
+      const first = h.call('t1', open, 'c1');
+      await vi.waitFor(() => expect(h.ticketOf('c1')).not.toBeNull());
+      const second = h.call('t2', open, 'c2');
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      h.setWindow(where);
+      expect(attach('c1')).not.toBeNull();
+      expect(await second).toMatchObject(answers[where]);
+      expect(h.ticketOf('c2')).toBeNull();
+      await first;
+    });
+  }
+
+  it('R9 P-2: an open whose tab attached and set up after the switch to a paired computer runs no op and fronts nothing', async () => {
+    const { h, ran, attach } = waiting();
+    const opening = h.call('t1', open, 'c1');
+    await vi.waitFor(() => expect(h.ticketOf('c1')).not.toBeNull());
+    h.setWindow('external');
+    expect(attach('c1')).not.toBeNull();
+    expect(await opening).toMatchObject(answers.external);
+    expect(ran).toEqual([]);
+    expect(h.sent.filter((m) => m.type === 'front')).toEqual([]);
+  });
+
+  it('R9 P-2: a call queued behind the running op of its tab runs nothing once the window shows a paired computer', async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const ran: AgentTabOp[] = [];
+    const h = harness(async (op) => {
+      ran.push(op);
+      if (op.kind === 'scroll') await held;
+      return okReply();
+    });
+    expect(await h.call('t1', open)).toMatchObject({ ok: true });
+    const running = h.call('t1', { kind: 'scroll', direction: 'down' });
+    await vi.waitFor(() => expect(ran.map((op) => op.kind)).toEqual(['open', 'scroll']));
+    const queued = h.call('t1', snapshot);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    h.setWindow('external');
+    release();
+    expect(await running).toMatchObject({ ok: true });
+    expect(await queued).toMatchObject(answers.external);
+    expect(ran.map((op) => op.kind)).toEqual(['open', 'scroll']);
+  });
+});
+
 describe('R8 P-4: an open posted to a dashboard document a reload replaced goes to the next one', () => {
   const LOAD_A = 'a'.repeat(32);
   const LOAD_B = 'b'.repeat(32);

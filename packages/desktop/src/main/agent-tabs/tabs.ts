@@ -508,6 +508,14 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     return turn.aborted || tab.owners.stopped.has(turn.owner) || !tab.owners.owners.has(turn.owner);
   }
 
+  /** The answer while the window cannot host an agent tab: it is gone or shows a paired computer. */
+  function windowRefusal(): AgentTabReply | null {
+    const where = host.window();
+    if (where === 'none') return fail('no-window');
+    if (where === 'external') return fail('no-window', 'the window shows another computer');
+    return null;
+  }
+
   /** Whether `wait` settled before `deadline`. */
   function until(wait: Promise<void>, deadline: number): Promise<boolean> {
     return new Promise((resolve) => {
@@ -544,6 +552,8 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       return leave(fail('stopped'));
     }
     if (Date.now() >= deadline) return leave(fail('timeout'));
+    const refused = windowRefusal();
+    if (refused !== null) return leave(refused);
     const others = live().filter((other) => other !== tab);
     if (others.length >= AGENT_TABS_MAX) {
       const victim = pickEvictable(others.map((other) => ({ ...other, state: other.owners.state, tab: other })));
@@ -721,9 +731,8 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     }
     const raised = gens.get(conv);
     if (raised !== undefined && request.gen < raised.gen) return fail('stopped', raised.reason);
-    const where = host.window();
-    if (where === 'none') return fail('no-window');
-    if (where === 'external') return fail('no-window', 'the window shows another computer');
+    const refused = windowRefusal();
+    if (refused !== null) return refused;
     if (existing === undefined && op.kind !== 'open') return fail('no-tab');
     const tab = record(conv, request.mode);
     tab.mode = request.mode;
@@ -740,6 +749,9 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
     let done: Promise<void> = Promise.resolve();
     try {
       if (tab.owners.stopped.has(owner)) return fail('stopped');
+      // The window may have gone, or turned to a paired computer, while the call waited for the tab.
+      const away = windowRefusal();
+      if (away !== null) return away;
       if (tab.ticket === null && op.kind !== 'open') return fail('no-tab');
       // A ref is good only on the tab whose list it came from: nothing goes to another tab.
       if ((op.kind === 'click' || op.kind === 'type') && op.tab !== tab.bound?.tab) {
@@ -773,6 +785,8 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
         const set = await setup;
         if (set === 'stopped') return fail('stopped');
         if (set === 'failed') return fail('failed', 'the tab did not start');
+        const gone = windowRefusal();
+        if (gone !== null) return gone;
         if (tab.ticket !== null) host.send({ type: 'front', ticket: tab.ticket, conv });
       } else if (admission.front) {
         host.send({ type: 'front', ticket: tab.ticket, conv });
