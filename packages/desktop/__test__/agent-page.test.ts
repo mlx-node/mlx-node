@@ -799,6 +799,23 @@ describe('page agent point', () => {
     }
   });
 
+  it("O-1: refuses a click or type on the ref of another site's frame or an embed a covered reason named, as opaque", () => {
+    for (const inner of ['<iframe title="Card"></iframe>', '<embed title="Card">', '<object title="Card"></object>']) {
+      const { agent, doc, state } = page(`<div role="button" aria-label="Pay">${inner}</div>`);
+      const walked = agent.walk(1);
+      const opaque = doc.querySelector('iframe, embed, object')!;
+      if (opaque.localName === 'iframe') Object.defineProperty(opaque, 'contentDocument', { value: null });
+      state.hit = opaque;
+      expect(agent.point(1, walked.next)).toMatchObject({ ok: false, error: 'covered', by: { ref: 2 } });
+      const refused = { ok: false, error: 'opaque', target: shown('clickable', 'Card') };
+      expect([inner, agent.point(2, 3)]).toMatchObject([inner, refused]);
+      expect([inner, agent.hits(2, 60, 20, 3)]).toMatchObject([inner, refused]);
+      expect([inner, agent.hits(2, 60, 20, 3, opaque as unknown as Node)]).toMatchObject([inner, refused]);
+      expect([inner, agent.type(2, 'x', 3, { role: 'clickable', name: 'Card' })]).toMatchObject([inner, refused]);
+      expect(doc.activeElement).not.toBe(opaque);
+    }
+  });
+
   it('hits a target inside a frame of the same origin it can enter', () => {
     const { agent, q, state } = page('<iframe title="f"></iframe>');
     const inner = new Window({ url: 'https://example.com/inner' });

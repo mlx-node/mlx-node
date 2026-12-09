@@ -78,13 +78,17 @@ export interface Target {
 export type PointResult =
   | { ok: true; x: number; y: number; target: Target; next: number }
   | { ok: false; error: 'gone'; next: number }
-  | { ok: false; error: 'hidden' | 'disabled' | 'offscreen'; target: Target; next: number }
+  | { ok: false; error: 'hidden' | 'disabled' | 'offscreen' | 'opaque'; target: Target; next: number }
   | { ok: false; error: 'covered'; by: { ref: number } & Target; target: Target; next: number };
 
 export type TypeResult =
   | { ok: true; picked: string | null; target: Target }
   | { ok: false; error: 'gone' | 'renamed' }
-  | { ok: false; error: 'not-editable' | 'disabled' | 'hidden' | 'no-option' | 'several' | 'not-taken'; target: Target }
+  | {
+      ok: false;
+      error: 'not-editable' | 'disabled' | 'hidden' | 'no-option' | 'several' | 'not-taken' | 'opaque';
+      target: Target;
+    }
   | { ok: false; error: 'covered'; by: { ref: number } & Target; target: Target; next: number };
 
 export interface PageRead {
@@ -1188,6 +1192,8 @@ export function pageAgent(
     const el = find(ref);
     if (el === null) return { ok: false, error: 'gone', next };
     const target = targetOf(el);
+    // A frame or embed takes the click into its own document, maybe another site's; a covered reason still names it.
+    if (OPAQUE_TAGS.has(el.localName)) return { ok: false, error: 'opaque', target, next };
     if (isDisabled(el)) return { ok: false, error: 'disabled', target, next };
     let node: Element | null = el;
     while (node !== null) {
@@ -1248,6 +1254,7 @@ export function pageAgent(
     const el = find(ref);
     if (el === null) return { ok: false, error: 'gone', next };
     const target = targetOf(el);
+    if (OPAQUE_TAGS.has(el.localName)) return { ok: false, error: 'opaque', target, next };
     if (isDisabled(el)) return { ok: false, error: 'disabled', target, next };
     if (node === undefined) return pointAt(el, target, x, y);
     return pointAt(el, target, x, y, node.nodeType === 1 ? (node as Element) : up(node));
@@ -1421,6 +1428,7 @@ export function pageAgent(
     if (el === null) return { ok: false, error: 'gone' };
     const target = targetOf(el);
     if (target.role !== seen.role || target.name !== seen.name) return { ok: false, error: 'renamed' };
+    if (OPAQUE_TAGS.has(el.localName)) return { ok: false, error: 'opaque', target };
     const why = unusable(el);
     if (why !== null) return refusal(why, target);
     const over = underModal(el, target);

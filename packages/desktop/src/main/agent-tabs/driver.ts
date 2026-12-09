@@ -384,7 +384,10 @@ export const TAB_IN_APP_REASON = 'the user is typing in the app; click the next 
 /** A Tab held back as the app keeps its focus; never a reply's reason. */
 const IN_APP = 'in-app';
 
-/** The `reason:` of a click held back because Chromium's hit test found a node this world cannot reach. */
+/**
+ * The `reason:` of a click held back because Chromium's hit test found a node this world cannot reach, and of a click or
+ * type whose target is a frame or embed, which would take it into its own document.
+ */
 export const CLICK_ELSEWHERE_REASON = "the click would land in another site's frame";
 
 /** The `reason:` of a click held back because the page scrolled or resized while its point was checked. */
@@ -1349,6 +1352,7 @@ export function createDriver(deps: DriverDeps): Driver {
   /** The reply for a point that does not hit its target. */
   function missed(point: Exclude<PointResult, { ok: true }>, from: Before, control: OpControl) {
     if (point.error === 'gone') return failWithList('stale-ref', null, from, control);
+    if (point.error === 'opaque') return failWithList('not-clickable', CLICK_ELSEWHERE_REASON, from, control);
     if (point.error === 'covered') {
       return failWithList('not-clickable', coveredText(point.by.ref, point.by.role, point.by.name), from, control);
     }
@@ -1526,6 +1530,7 @@ export function createDriver(deps: DriverDeps): Driver {
       if (typed.error === 'disabled' || typed.error === 'hidden') {
         return failWithList('not-clickable', typed.error, from, control);
       }
+      if (typed.error === 'opaque') return failWithList('not-clickable', CLICK_ELSEWHERE_REASON, from, control);
       if (typed.error === 'several') return fail('no-option', OPTIONS_ALIKE_REASON, from);
       if (typed.error === 'not-taken') return fail('not-editable', TEXT_NOT_TAKEN_REASON, from);
       return fail(typed.error, null, from);
