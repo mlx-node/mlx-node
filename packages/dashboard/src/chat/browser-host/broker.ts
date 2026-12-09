@@ -77,7 +77,10 @@ export interface BrowserGrant {
   sig: string;
   /** For a click, type or press: the origin the user's OK (or the turn's) covered; MAIN checks the page against it. */
   origin: string | null;
-  /** For a click or type: the agent tab its ref came from, null when none was known; MAIN acts on no other tab. */
+  /**
+   * For a click, type or press: the agent tab it acts on (the one a ref came from), null when none was known; MAIN acts
+   * on no other tab.
+   */
   tab: number | null;
   /** The turn id of a turn or wake, or `run:<runId>`. */
   owner: string;
@@ -95,7 +98,7 @@ export interface BrowserJob {
   conv: string;
   owner: string;
   origin: string | null;
-  /** The agent tab the ref of a click or type came from (its grant's). */
+  /** The agent tab a click, type or press acts on (its grant's). */
   tab: number | null;
   /** The conversation's stop generation when the call was allowed (its grant minted): MAIN refuses it past that. */
   gen: number;
