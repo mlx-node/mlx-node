@@ -504,10 +504,12 @@ class Blocks {
     else if (name === 'li') this.mark = '- ';
   }
 
+  /** A browser read takes an `a` with no `href` as text: the tab goes nowhere from it, not to the document's base. */
   openLink(tag: Tag): void {
     if (tag.name !== 'a') return;
-    const raw = tag.attributes.get('href') ?? '';
-    const href = this.pre || this.code > 0 || !this.charge(raw) ? null : linkAddress(raw, this.base, this.browser);
+    const raw = tag.attributes.get('href') ?? (this.browser !== null ? null : '');
+    const href =
+      raw === null || this.pre || this.code > 0 || !this.charge(raw) ? null : linkAddress(raw, this.base, this.browser);
     const address = href !== null && this.browser !== null ? browserDestination(href) : href;
     if (address === null) {
       this.anchors.push(null);

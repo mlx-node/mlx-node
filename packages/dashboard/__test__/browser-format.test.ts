@@ -806,6 +806,56 @@ describe('browser format: read', () => {
     }
   });
 
+  it('R17 H-1: an anchor with no href is text in a browser read, so neither the live nor the replayed ledger learns the base; an explicit empty href still goes to the base; web_fetch is unchanged', async () => {
+    const BASE = 'https://cdn.other.example/assets/';
+    const NOTES = `<p>${'Shop notes. '.repeat(20)}</p>`;
+    const control = new FakeControl();
+    const service = new BrowserService({ dir: '/nowhere', control });
+    let live = new AddressLedger();
+    const learn = (ledger: AddressLedger, add: { url: string } | { text: string; headCut: boolean }): void => {
+      if ('url' in add) ledger.addPageUrl(add.url);
+      else ledger.addBrowserText(add.text, add.headCut);
+    };
+    service.attach({
+      session: () => ({ conv: 'c1', images: false }),
+      allowsOpen: () => true,
+      ledgerAdd: (_key, add) => learn(live, add),
+      holdCap: () => {},
+    });
+    const readOf = async (inner: string): Promise<{ text: string; replay: AddressLedger }> => {
+      const html = `<html><head><base href="${BASE}"></head><body><main>${NOTES}<p>${inner}</p></main></body></html>`;
+      control.answer = () => ({
+        ok: true,
+        page: facts({ url: 'https://example.com/shop' }),
+        walk: null,
+        read: { ...uncut(html, ''), base: BASE },
+        image: null,
+      });
+      live = new AddressLedger();
+      const reply = await service.run(
+        job({ tool: 'browser_read', offset: 0, find: null }),
+        new AbortController().signal,
+      );
+      const replay = new AddressLedger();
+      for (const add of ledgerAdds(reply.text)) learn(replay, add);
+      return { text: reply.text, replay };
+    };
+    const bare = await readOf('<a>placeholder</a> or <a name="top" class="menu">menu</a> here');
+    expect(bare.text).toContain('placeholder or menu here');
+    expect(bare.text).not.toContain('](');
+    for (const ledger of [live, bare.replay]) {
+      expect(ledger.allowsBrowserOpen(BASE)).toBe(false);
+      expect(ledger.allowsBrowserOpen('https://cdn.other.example/')).toBe(false);
+    }
+    const empty = await readOf('<a href="">here</a> and <a href>there</a>');
+    expect(empty.text).toContain(`[here](${BASE}) and [there](${BASE})`);
+    for (const ledger of [live, empty.replay]) expect(ledger.allowsBrowserOpen(BASE)).toBe(true);
+    expect(htmlText('<main><p><a>placeholder</a> <a href="">here</a></p></main>', BASE).text).toBe(
+      `[placeholder](${BASE}) [here](${BASE})`,
+    );
+    await service.close();
+  });
+
   it('uses the page text when the Markdown is short (a canvas app)', () => {
     const inner = 'x'.repeat(READ_FALLBACK_CHARS + 10);
     expect(readPart(uncut('<body><canvas></canvas></body>', inner), 0, null).body).toBe(inner);
