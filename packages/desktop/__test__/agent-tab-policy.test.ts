@@ -426,6 +426,7 @@ function fakePage(over: Partial<GuestPage> = {}): GuestPage {
     canGoBack: () => false,
     backUrl: () => null,
     goBack: () => undefined,
+    windowActive: () => true,
     ...over,
   };
 }
@@ -538,8 +539,8 @@ function heldCdp(
     point?: unknown;
     hits?: unknown;
     keyTarget?: string | null;
-    /** Whether the focus is still on the element `keyTarget` named; the test changes it as the page moves the focus. */
-    keyStill?: boolean;
+    /** Where the focus is against the element `keyTarget` named; the test changes it as the page moves the focus. */
+    keyStill?: 'focused' | 'blurred' | 'moved';
     shadowRoots?: string[];
     /** The page agent's read of the document it runs in; its address and title default to the fake page's. */
     read?: { html: string; text: string; url?: string; title?: string; htmlCut?: boolean; textCut?: boolean };
@@ -591,7 +592,7 @@ function heldCdp(
       const id = answers.keyTarget === undefined ? 'focus-1' : answers.keyTarget;
       return id === null ? { result: { value: null } } : { result: { objectId: id } };
     }
-    if (expression === '__mlx.keyStill()') return { result: { value: answers.keyStill ?? true } };
+    if (expression === '__mlx.keyStill()') return { result: { value: answers.keyStill ?? 'focused' } };
     if (expression.startsWith('__mlx.pageKey(')) return { result: { value: answers.pageKey ?? { done: 'keys' } } };
     if (expression.startsWith('__mlx.quiet(') && answers.quietError !== undefined) {
       return { exceptionDetails: { text: answers.quietError } };
@@ -1627,14 +1628,14 @@ describe('a real key goes only to a document of the page itself', () => {
   const isKey = (s: { method: string }): boolean => s.method === 'Input.dispatchKeyEvent';
 
   it('presses no Enter when the focus moves into a frame of another site while the focused node is described', async () => {
-    const answers: { keyStill?: boolean } = {};
+    const answers: { keyStill?: 'focused' | 'blurred' | 'moved' } = {};
     const { cdp, sent, hold, was } = heldCdp(answers);
     const release = hold((method) => method === 'DOM.describeNode');
     const keyDone = vi.fn();
     const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
     const pending = driver.run(press, fakeControl({ focus: async () => 'f-1', keyDone }));
     await vi.waitFor(() => expect(sent.some((s) => s.method === 'DOM.describeNode')).toBe(true));
-    answers.keyStill = false;
+    answers.keyStill = 'moved';
     release();
     expect(await pending).toMatchObject({ ok: false, code: 'not-clickable', reason: elsewhere });
     expect(was('Input.dispatchKeyEvent')).toBe(false);
@@ -1642,13 +1643,13 @@ describe('a real key goes only to a document of the page itself', () => {
   });
 
   it('sends no key up once the key down moved the focus, and answers the key as pressed', async () => {
-    const answers: { keyStill?: boolean } = {};
+    const answers: { keyStill?: 'focused' | 'blurred' | 'moved' } = {};
     const { cdp, sent, hold } = heldCdp(answers);
     const release = hold((method, params) => method === 'Input.dispatchKeyEvent' && params.type === 'keyDown');
     const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
     const pending = driver.run(press, fakeControl({ focus: async () => 'f-1' }));
     await vi.waitFor(() => expect(sent.some(isKey)).toBe(true));
-    answers.keyStill = false;
+    answers.keyStill = 'moved';
     release();
     expect(await pending).toMatchObject({ ok: true });
     expect(sent.filter(isKey).map((s) => s.params.type)).toEqual(['keyDown']);
@@ -1756,6 +1757,221 @@ describe('P-1: the Enter of a type goes only to the field the text went into', (
     const events = await twoForms(false, async () => null);
     expect(events.reply).toMatchObject({ ok: true, page: { pressed: 'Enter' } });
     expect(events.submits).toEqual(['a']);
+  });
+});
+
+describe('R8 P-1: a real key goes only while the page of the tab owns the focus', () => {
+  /**
+   * A search form under the real page agent on a happy-dom page, its field focused. `hold(match)` keeps the next
+   * command `match` takes until its release runs. `blur()` takes the focus from the document and leaves its active
+   * element as it was, as a page does when another tab of the window takes the focus. `windowActive`: what MAIN knows
+   * of the window.
+   */
+  function focusedField(windowActive: boolean) {
+    const win = new Window({ url: 'https://example.com/' });
+    win.document.body.innerHTML = '<form id="a"><input id="q" aria-label="Search"><button>Search</button></form>';
+    let owns = true;
+    (win.document as unknown as { hasFocus(): boolean }).hasFocus = () => owns;
+    const measure: Measure = {
+      box: () => ({ left: 10, top: 10, width: 100, height: 20 }),
+      view: () => ({ w: 1000, h: 800, x: 0, y: 0 }),
+      shown: () => true,
+      cursor: () => 'auto',
+      at: () => null,
+      reveal: () => undefined,
+      scrolls: () => false,
+    };
+    let agent: PageAgent | null = null;
+    const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const holds: Array<{ match: (method: string, params: Record<string, unknown>) => boolean; until: Promise<void> }> =
+      [];
+    const send = async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
+      sent.push({ method, params });
+      const at = holds.findIndex((h) => h.match(method, params));
+      if (at !== -1) await holds.splice(at, 1)[0]!.until;
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+      if (method !== 'Runtime.evaluate') return {};
+      const expression = String(params.expression);
+      if (expression.includes('globalThis.__mlx =')) {
+        agent = pageAgent(win as unknown as globalThis.Window & typeof globalThis, PAGE_CAPS, measure);
+        return { result: { value: agent.doc } };
+      }
+      if (expression.startsWith('__mlx.quiet(')) return { result: { value: true } };
+      // oxlint-disable-next-line no-implied-eval -- runs MAIN's expression on the page agent, as the isolated world does.
+      const ran = new Function('__mlx', `return ${expression};`)(agent) as unknown;
+      if (params.returnByValue === false) return { result: ran === null ? { value: null } : { objectId: 'node-1' } };
+      return { result: { value: ran } };
+    };
+    const driver = createDriver({
+      cdp: { send, sendNow: send, ready: async () => undefined },
+      page: fakePage({ windowActive: () => windowActive }),
+      mode: () => 'chat',
+      dark: () => false,
+    });
+    const hold = (match: (method: string, params: Record<string, unknown>) => boolean): (() => void) => {
+      let release!: () => void;
+      holds.push({ match, until: new Promise((resolve) => (release = resolve)) });
+      return () => release();
+    };
+    const focusField = (): void => (win.document.querySelector('#q') as unknown as HTMLElement).focus();
+    const keys = (): unknown[] => sent.filter((s) => s.method === 'Input.dispatchKeyEvent').map((s) => s.params.type);
+    return { driver, sent, hold, keys, focusField, blur: () => (owns = false) };
+  }
+
+  const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+  const described = (method: string): boolean => method === 'DOM.describeNode';
+
+  it('R8 P-1: presses no Enter when the page lost the focus while the focused node was described', async () => {
+    const page = focusedField(true);
+    page.focusField();
+    const release = page.hold(described);
+    const keyDone = vi.fn();
+    const pending = page.driver.run(press, fakeControl({ focus: async () => 'f-1', keyDone }));
+    await vi.waitFor(() => expect(page.sent.some((s) => described(s.method))).toBe(true));
+    page.blur();
+    release();
+    expect(await pending).toMatchObject({ ok: false, code: 'not-clickable', reason: KEY_ELSEWHERE_REASON });
+    expect(page.keys()).toEqual([]);
+    expect(keyDone).toHaveBeenCalledWith('f-1');
+  });
+
+  it('R8 P-1: types but presses no Enter when the page lost the focus while the typed field was described', async () => {
+    const page = focusedField(true);
+    const control = fakeControl();
+    const listed = await page.driver.run(snapshot, control);
+    const search = listed.walk?.items.find((item) => item.t === 'c' && item.name === 'Search');
+    if (search === undefined || search.t !== 'c') throw new Error('no search field');
+    const release = page.hold(described);
+    const pending = page.driver.run(
+      { kind: 'type', ref: search.ref, text: 'cats', press: 'Enter', origin: 'https://example.com' },
+      fakeControl({ next: control.next, focus: async () => 'f-1' }),
+    );
+    await vi.waitFor(() => expect(page.sent.some((s) => described(s.method))).toBe(true));
+    page.blur();
+    release();
+    expect(await pending).toMatchObject({ ok: true, page: { target: { name: 'Search' }, pressed: null } });
+    expect(page.keys()).toEqual([]);
+  });
+
+  it('R8 P-1: sends no key up once the page lost the focus after the key down', async () => {
+    const page = focusedField(true);
+    page.focusField();
+    const release = page.hold((method, params) => method === 'Input.dispatchKeyEvent' && params.type === 'keyDown');
+    const pending = page.driver.run(press, fakeControl({ focus: async () => 'f-1' }));
+    await vi.waitFor(() => expect(page.keys()).toEqual(['keyDown']));
+    page.blur();
+    release();
+    expect(await pending).toMatchObject({ ok: true });
+    expect(page.keys()).toEqual(['keyDown']);
+  });
+
+  it('R8 P-1: still presses Enter while the window is not the active one, where no page owns the focus', async () => {
+    const page = focusedField(false);
+    page.focusField();
+    page.blur();
+    expect(await page.driver.run(press, fakeControl({ focus: async () => 'f-1' }))).toMatchObject({ ok: true });
+    expect(page.keys()).toEqual(['keyDown', 'keyUp']);
+  });
+});
+
+describe("R8 P-2: a screenshot's pixels go out only with the address of their document", () => {
+  const isShot = (method: string): boolean => method === 'Page.captureScreenshot';
+  const BIG = 'A'.repeat(Math.ceil(((limits.SHOT_MAX_BYTES + 1) * 4) / 3) + 4);
+
+  /** A page at A whose `commit()` puts B in the tab, as the guest tells MAIN; `tell: false` leaves MAIN unaware. */
+  function twoPages() {
+    const at = { url: 'https://example.com/a', title: 'A' };
+    const page = fakePage({ url: () => at.url, title: () => at.title });
+    const commit = (driver: Driver, tell = true): void => {
+      at.url = 'https://example.com/b';
+      at.title = 'B';
+      if (!tell) return;
+      driver.navigationStarted();
+      driver.committed();
+    };
+    return { page, commit };
+  }
+
+  /** {@link heldCdp} whose first capture is over the size cap, so the driver takes it again at lower quality. */
+  function bigFirst() {
+    const held = heldCdp();
+    let shots = 0;
+    const cdp: Cdp = {
+      ...held.cdp,
+      async send(method, params = {}) {
+        const answer = await held.cdp.send(method, params);
+        if (!isShot(method)) return answer;
+        shots += 1;
+        return shots === 1 ? { data: BIG } : answer;
+      },
+    };
+    return { ...held, cdp };
+  }
+
+  for (const tell of [true, false]) {
+    it(`R8 P-2: drops the picture of A when B commits while it is taken${tell ? '' : ', before MAIN hears of it'}`, async () => {
+      const { cdp, sent, hold } = heldCdp();
+      const { page, commit } = twoPages();
+      const driver = createDriver({ cdp, page, mode: () => 'chat', dark: () => false });
+      const release = hold(isShot);
+      const pending = driver.run({ kind: 'screenshot' }, fakeControl());
+      await vi.waitFor(() => expect(sent.some((s) => isShot(s.method))).toBe(true));
+      commit(driver, tell);
+      release();
+      const reply = await pending;
+      expect(reply).toMatchObject({ ok: false, code: 'page-changed' });
+      expect('image' in reply).toBe(false);
+    });
+  }
+
+  it('R8 P-2: drops the picture of a document a reload of the same address replaced while it was taken', async () => {
+    const { cdp, sent, hold } = heldCdp();
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const release = hold(isShot);
+    const pending = driver.run({ kind: 'screenshot' }, fakeControl());
+    await vi.waitFor(() => expect(sent.some((s) => isShot(s.method))).toBe(true));
+    driver.navigationStarted();
+    driver.committed();
+    release();
+    expect(await pending).toMatchObject({ ok: false, code: 'page-changed' });
+  });
+
+  it('R8 P-2: drops the smaller picture when B commits while it is taken again', async () => {
+    const { cdp, sent, hold } = bigFirst();
+    const { page, commit } = twoPages();
+    const driver = createDriver({ cdp, page, mode: () => 'chat', dark: () => false });
+    let shots = 0;
+    const release = hold((method) => isShot(method) && ++shots === 2);
+    const pending = driver.run({ kind: 'screenshot' }, fakeControl());
+    await vi.waitFor(() => expect(sent.filter((s) => isShot(s.method))).toHaveLength(2));
+    commit(driver);
+    release();
+    expect(await pending).toMatchObject({ ok: false, code: 'page-changed' });
+  });
+
+  it('R8 P-2: takes no second picture once B committed after the first', async () => {
+    const { cdp, sent, hold } = bigFirst();
+    const { page, commit } = twoPages();
+    const driver = createDriver({ cdp, page, mode: () => 'chat', dark: () => false });
+    const release = hold(isShot);
+    const pending = driver.run({ kind: 'screenshot' }, fakeControl());
+    await vi.waitFor(() => expect(sent.some((s) => isShot(s.method))).toBe(true));
+    commit(driver);
+    release();
+    expect(await pending).toMatchObject({ ok: false, code: 'page-changed' });
+    expect(sent.filter((s) => isShot(s.method))).toHaveLength(1);
+  });
+
+  it('R8 P-2: names the address and title the layout was read with', async () => {
+    const { cdp } = heldCdp();
+    const { page } = twoPages();
+    const driver = createDriver({ cdp, page, mode: () => 'chat', dark: () => false });
+    expect(await driver.run({ kind: 'screenshot' }, fakeControl())).toMatchObject({
+      ok: true,
+      page: { url: 'https://example.com/a', title: 'A' },
+      image: { data: 'AAAA' },
+    });
   });
 });
 
@@ -2849,19 +3065,22 @@ describe("P-5: an open waits until Peek of the dashboard's live document listens
       ticket: () => (tickets++).toString(16).padStart(32, '0'),
       clear: async () => undefined,
     });
-    link = createPeekLink((message) => {
-      heard.push(message);
-      if (message.type !== 'open') return;
-      queueMicrotask(() => {
-        const partition = tabs.takeTicket(message.ticket);
-        if (partition !== null) {
-          tabs.attach(
-            (p) => p === partition,
-            () => fakeDriver(async () => okReply()),
-          );
-        }
-      });
-    });
+    link = createPeekLink(
+      (message) => {
+        heard.push(message);
+        if (message.type !== 'open') return;
+        queueMicrotask(() => {
+          const partition = tabs.takeTicket(message.ticket);
+          if (partition !== null) {
+            tabs.attach(
+              (p) => p === partition,
+              () => fakeDriver(async () => okReply()),
+            );
+          }
+        });
+      },
+      (ticket) => tabs.unclaimed(ticket),
+    );
     let ids = 0;
     const open = (conv: string): Promise<AgentTabReply> => {
       ids += 1;
@@ -3579,5 +3798,254 @@ describe('an open past its budget starts no page', () => {
     });
     expect(goBack).not.toHaveBeenCalled();
     expect(acted).not.toHaveBeenCalled();
+  });
+});
+
+describe('R8 P-3: a tab closed while it starts answers that it was closed', () => {
+  const closed = { ok: false, code: 'stopped', reason: TAB_CLOSED_REASON };
+
+  /** An open whose guest the test attaches with a driver whose setup ends when `start` settles. */
+  async function starting(start: () => Promise<void>) {
+    const h = harness();
+    h.setAutoAttach(false);
+    const opening = h.call('t1', open);
+    await vi.waitFor(() => expect(h.ticketOf()).not.toBeNull());
+    const ticket = h.ticketOf()!;
+    const attach = (): BoundTab | null => {
+      const partition = h.tabs.takeTicket(ticket);
+      if (partition === null) return null;
+      return h.tabs.attach(
+        (p) => p === partition,
+        () => ({ ...fakeDriver(async () => okReply()), start }),
+      );
+    };
+    return { h, opening, ticket, attach };
+  }
+
+  it('R8 P-3: answers stopped, the tab was closed, when the user closes it before its guest binds', async () => {
+    const { h, opening, ticket } = await starting(async () => undefined);
+    h.tabs.userAction(ticket, 'close');
+    expect(await opening).toMatchObject(closed);
+  });
+
+  for (const ends of ['works', 'fails'] as const) {
+    it(`R8 P-3: answers stopped, the tab was closed, when the user closes it while its setup runs and the setup ${ends}`, async () => {
+      let done!: () => void;
+      let broke!: (error: Error) => void;
+      const start = (): Promise<void> =>
+        new Promise<void>((resolve, reject) => {
+          done = resolve;
+          broke = reject;
+        });
+      const { h, opening, ticket, attach } = await starting(start);
+      expect(attach()).not.toBeNull();
+      await vi.waitFor(() => expect(done).toBeDefined());
+      h.tabs.userAction(ticket, 'close');
+      if (ends === 'works') done();
+      else broke(new Error('the debugger is not attached'));
+      expect(await opening).toMatchObject(closed);
+    });
+  }
+
+  it('R8 P-3: answers stopped, the tab was closed, when its setup outlives the budget after the user closed it', async () => {
+    vi.useFakeTimers();
+    let started = false;
+    const { h, opening, ticket, attach } = await starting(() => {
+      started = true;
+      return new Promise<void>(() => undefined);
+    });
+    expect(attach()).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(started).toBe(true);
+    h.tabs.userAction(ticket, 'close');
+    await vi.advanceTimersByTimeAsync(limits.OP_BUDGET_MS.open);
+    expect(await opening).toMatchObject(closed);
+  });
+
+  it('R8 P-3: answers stopped, the tab was closed, when the user closes it right after its guest binds', async () => {
+    const { h, opening, ticket, attach } = await starting(async () => undefined);
+    expect(attach()).not.toBeNull();
+    h.tabs.userAction(ticket, 'close');
+    expect(await opening).toMatchObject(closed);
+  });
+
+  it('R8 P-3: still answers that the tab did not start when its own setup fails', async () => {
+    const { opening, attach } = await starting(async () => {
+      throw new Error('Page.enable failed');
+    });
+    expect(attach()).not.toBeNull();
+    expect(await opening).toMatchObject({ ok: false, code: 'failed', reason: 'the tab did not start' });
+  });
+});
+
+describe('R8 P-4: an open posted to a dashboard document a reload replaced goes to the next one', () => {
+  const LOAD_A = 'a'.repeat(32);
+  const LOAD_B = 'b'.repeat(32);
+
+  /**
+   * The tab manager sending through a Peek link to a Peek that attaches a guest only when the test says: `consume()`
+   * plays the live document's `<webview>` taking the ticket of the newest open it heard and attaching.
+   */
+  function reloading() {
+    vi.useFakeTimers();
+    const heard: Array<{ message: AgentTabMessage; doc: string | null }> = [];
+    let doc: string | null = null;
+    let tickets = 0;
+    let link: PeekLink | null = null;
+    const tabs = createAgentTabs({
+      window: () => 'ok',
+      send: (message) => link!.send(message),
+      emit: () => undefined,
+      ticket: () => (tickets++).toString(16).padStart(32, '0'),
+      clear: async () => undefined,
+    });
+    link = createPeekLink(
+      (message) => heard.push({ message, doc }),
+      (ticket) => tabs.unclaimed(ticket),
+    );
+    const opensIn = (load: string): Array<Extract<AgentTabMessage, { type: 'open' }>> =>
+      heard.flatMap(({ message, doc: at }) => (message.type === 'open' && at === load ? [message] : []));
+    /** The document's `<webview>` asks to attach: `will-attach-webview` takes the ticket. */
+    const take = (load: string): string | null => {
+      const ticket = opensIn(load).at(-1)?.ticket;
+      return ticket === undefined ? null : tabs.takeTicket(ticket);
+    };
+    const consume = (load: string): void => {
+      const partition = take(load);
+      if (partition === null) return;
+      tabs.attach(
+        (p) => p === partition,
+        () => fakeDriver(async () => okReply()),
+      );
+    };
+    const reload = (load: string): void => {
+      link!.leaving();
+      link!.committed();
+      doc = load;
+      link!.loaded(load);
+      link!.ready(load);
+    };
+    let ids = 0;
+    const open = (conv: string): Promise<AgentTabReply> => {
+      ids += 1;
+      return tabs
+        .call(`call-${ids}`, {
+          conv,
+          mode: 'chat',
+          owner: 't1',
+          gen: 0,
+          op: { kind: 'open', url: 'https://example.com/' },
+        })
+        .then((a) => a.reply);
+    };
+    const first = (load: string): void => {
+      doc = load;
+      link!.loaded(load);
+      link!.ready(load);
+    };
+    return { tabs, open, opensIn, take, consume, reload, first, heard };
+  }
+
+  it('R8 P-4: the new document gets the open its document before never took, and the tab opens at once', async () => {
+    const { open, opensIn, consume, reload, first } = reloading();
+    first(LOAD_A);
+    const reply = open('c1');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opensIn(LOAD_A)).toHaveLength(1);
+    reload(LOAD_B);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opensIn(LOAD_B).map((m) => m.ticket)).toEqual(opensIn(LOAD_A).map((m) => m.ticket));
+    consume(LOAD_B);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await reply).toMatchObject({ ok: true });
+  });
+
+  it("R8 P-4: an open of another conversation does not wait out the stranded open's 10 s", async () => {
+    const { open, opensIn, consume, reload, first } = reloading();
+    first(LOAD_A);
+    const one = open('c1');
+    await vi.advanceTimersByTimeAsync(0);
+    reload(LOAD_B);
+    await vi.advanceTimersByTimeAsync(0);
+    consume(LOAD_B);
+    await vi.advanceTimersByTimeAsync(0);
+    const two = open('c2');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opensIn(LOAD_B).map((m) => m.conv)).toEqual(['c1', 'c2']);
+    consume(LOAD_B);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await one).toMatchObject({ ok: true });
+    expect(await two).toMatchObject({ ok: true });
+  });
+
+  it('R8 P-4: an open whose ticket the document before took is not posted again', async () => {
+    const { open, opensIn, take, reload, first } = reloading();
+    first(LOAD_A);
+    void open('c1');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(take(LOAD_A)).not.toBeNull();
+    reload(LOAD_B);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opensIn(LOAD_B)).toEqual([]);
+  });
+
+  it('R8 P-4: an open that ended before the reload is not posted again', async () => {
+    const { open, opensIn, reload, first } = reloading();
+    first(LOAD_A);
+    const reply = open('c1');
+    await vi.advanceTimersByTimeAsync(limits.ATTACH_WAIT_MS + 100);
+    expect(await reply).toMatchObject({ ok: false, code: 'failed' });
+    reload(LOAD_B);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opensIn(LOAD_B)).toEqual([]);
+  });
+
+  it('R8 P-4: the open of a tab the user closed before it attached is not posted again', async () => {
+    const { tabs, open, opensIn, reload, first } = reloading();
+    first(LOAD_A);
+    const reply = open('c1');
+    await vi.advanceTimersByTimeAsync(0);
+    tabs.userAction(opensIn(LOAD_A)[0]!.ticket, 'close');
+    expect(await reply).toMatchObject({ ok: false, code: 'stopped' });
+    reload(LOAD_B);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opensIn(LOAD_B)).toEqual([]);
+  });
+});
+
+describe('R8 M3: an open that waited for a session clear answers stopped once its call was stopped', () => {
+  /** The tab of `c1` closed and its guest gone; the clear of its session runs until the test ends it. */
+  async function clearing() {
+    const ends: Array<(ok: boolean) => void> = [];
+    const h = harness(
+      undefined,
+      () =>
+        new Promise<void>((resolve, reject) => ends.push((ok) => (ok ? resolve() : reject(new Error('clear failed'))))),
+    );
+    await h.call('t1', open);
+    const old = h.bound.at(-1)!;
+    h.tabs.userAction(old.ticket, 'close');
+    old.gone();
+    return { h, ends };
+  }
+
+  it('R8 M3: answers stopped, not that the tab did not start, when the clear failed after the call was aborted', async () => {
+    const { h, ends } = await clearing();
+    const reopening = h.call('t2', open);
+    await vi.waitFor(() => expect(ends).toHaveLength(1));
+    h.tabs.abort('call-2');
+    ends[0]!(false);
+    expect(await reopening).toMatchObject({ ok: false, code: 'stopped' });
+  });
+
+  it('R8 M3: answers stopped, not timeout, when the clear outlived the budget of an aborted call', async () => {
+    vi.useFakeTimers();
+    const { h, ends } = await clearing();
+    const reopening = h.call('t2', open);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ends).toHaveLength(1);
+    h.tabs.abort('call-2');
+    await vi.advanceTimersByTimeAsync(limits.OP_BUDGET_MS.open);
+    expect(await reopening).toMatchObject({ ok: false, code: 'stopped' });
   });
 });

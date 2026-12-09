@@ -3,6 +3,7 @@
  * page loads, so a message sent before that, or to a document a reload is replacing, is lost; a lost `open` leaves its
  * call waiting for an attach that never comes. An `open` therefore waits until Peek of the live document says it
  * listens. Each document's preload names it with a new token, so a late word from the document before never counts.
+ * An open the document took no ticket of before a reload replaced it goes again to the next document that listens.
  * Electron-free: the window code feeds it the dashboard's navigation events and the preload's two messages.
  */
 
@@ -26,7 +27,11 @@ export interface PeekLink {
 
 type OpenMessage = Extract<AgentTabMessage, { type: 'open' }>;
 
-export function createPeekLink(post: (message: AgentTabMessage) => void): PeekLink {
+/** `unclaimed(ticket)`: the ticket's open still waits for a `<webview>` to ask to attach with it. */
+export function createPeekLink(
+  post: (message: AgentTabMessage) => void,
+  unclaimed: (ticket: string) => boolean,
+): PeekLink {
   /** The token of the live document; null from a commit until the new document's preload names itself. */
   let live: string | null = null;
   /** Peek of the live document listens. */
@@ -34,25 +39,40 @@ export function createPeekLink(post: (message: AgentTabMessage) => void): PeekLi
   /** A navigation started that has neither committed nor ended, and the document that was live then. */
   let leaving: { from: string | null } | null = null;
   let waiting: OpenMessage[] = [];
+  /** Opens posted to the live document, until its `<webview>` takes their ticket. */
+  let posted: OpenMessage[] = [];
+
+  function postOpen(message: OpenMessage): void {
+    posted = posted.filter((open) => unclaimed(open.ticket));
+    posted.push(message);
+    post(message);
+  }
 
   function flush(): void {
     if (!ready || leaving !== null) return;
-    const opens = waiting;
+    const opens = waiting.filter((open) => unclaimed(open.ticket));
     waiting = [];
-    for (const message of opens) post(message);
+    for (const message of opens) postOpen(message);
   }
 
   return {
     send(message) {
-      if (message.type === 'open' && (!ready || leaving !== null)) {
-        waiting.push(message);
+      if (message.type === 'open') {
+        if (!ready || leaving !== null) waiting.push(message);
+        else postOpen(message);
         return;
       }
-      // An open that gave up before it went is never sent: its ticket is dead.
-      if (message.type === 'close') waiting = waiting.filter((open) => open.ticket !== message.ticket);
+      // An open that gave up before it went, or before a reload, is never sent again: its ticket is dead.
+      if (message.type === 'close') {
+        waiting = waiting.filter((open) => open.ticket !== message.ticket);
+        posted = posted.filter((open) => open.ticket !== message.ticket);
+      }
       post(message);
     },
     loaded(load) {
+      // The opens the document before took no ticket of go to this one once it listens.
+      waiting = [...posted, ...waiting];
+      posted = [];
       live = load;
       ready = false;
       leaving = null;

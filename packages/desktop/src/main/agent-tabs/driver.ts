@@ -108,6 +108,8 @@ export interface GuestPage {
   /** The address one step back, or null. */
   backUrl(): string | null;
   goBack(): void;
+  /** The window the guest is in is the active one. */
+  windowActive(): boolean;
 }
 
 /** What the tab manager lends one op. */
@@ -813,10 +815,15 @@ export function createDriver(deps: DriverDeps): Driver {
     }
   }
 
-  /** Whether the focus is still on the element {@link keyStaysHere} checked. */
+  /**
+   * Whether the focus is still on the element {@link keyStaysHere} checked, in a document that owns the window's focus:
+   * a real key goes to the tab of the window that has it, also another site's tab the user clicked into. A window that
+   * is not active gives no document the focus; its key goes where the focus ask put the window's own, this tab.
+   */
   async function keyStill(context: number): Promise<boolean> {
     try {
-      return (await evaluateIn(context, '__mlx.keyStill()', { now: true })) === true;
+      const still = await evaluateIn(context, '__mlx.keyStill()', { now: true });
+      return still === 'focused' || (still === 'blurred' && !page.windowActive());
     } catch {
       return false;
     }
@@ -964,9 +971,13 @@ export function createDriver(deps: DriverDeps): Driver {
     const info = await call<{ visibility: string; dpr: number }>('__mlx.info()');
     if (info.visibility === 'hidden') return fail('hidden', null, from);
     hideHighlight();
+    const doc = world?.doc ?? null;
     const metrics = await send<{
       cssVisualViewport: { pageX: number; pageY: number; clientWidth: number; clientHeight: number };
     }>('Page.getLayoutMetrics');
+    const seen = { url: page.url(), title: page.title() };
+    // A capture shows the document drawn when it runs, maybe one that committed after the layout read.
+    const moved = (): boolean => doc === null || world === null || world.doc !== doc || page.url() !== seen.url;
     const view = metrics.cssVisualViewport;
     const fit = view.clientWidth > 0 ? Math.min(1, SHOT_WIDTH_MAX / view.clientWidth) : 1;
     const dpr = info.dpr > 0 ? info.dpr : 1;
@@ -975,11 +986,13 @@ export function createDriver(deps: DriverDeps): Driver {
     if (refused !== null) return refused;
     let shot = await captureWithin(cdp, { format: 'jpeg', quality: SHOT_QUALITY, clip }, CAPTURE_WAIT_MS);
     if (shot === null) return fail('hidden', 'the tab is covered', from);
+    if (moved()) return failWithList('page-changed', null, from, control);
     if (base64Bytes(shot.data) > SHOT_MAX_BYTES) {
       refused = overtaken(from, control);
       if (refused !== null) return refused;
       shot = await captureWithin(cdp, { format: 'jpeg', quality: SHOT_RETRY_QUALITY, clip }, CAPTURE_WAIT_MS);
       if (shot === null) return fail('hidden', 'the tab is covered', from);
+      if (moved()) return failWithList('page-changed', null, from, control);
       if (base64Bytes(shot.data) > SHOT_MAX_BYTES) return fail('failed', 'image too large', from);
     }
     refused = overtaken(from, control);
@@ -987,7 +1000,7 @@ export function createDriver(deps: DriverDeps): Driver {
     const data = shot.data;
     return {
       ok: true,
-      page: facts(from),
+      page: facts(from, {}, seen),
       walk: null,
       read: null,
       image: { data, width: Math.round(view.clientWidth * fit), height: Math.round(view.clientHeight * fit) },

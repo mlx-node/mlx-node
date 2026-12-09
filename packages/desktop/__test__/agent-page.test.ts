@@ -606,18 +606,30 @@ describe('page agent key target', () => {
 
   it('says the focus is still where it named it, and not once it moved to another field or another site', () => {
     const { agent, q } = page('<input id="a"><input id="b"><iframe title="x"></iframe>');
-    expect(agent.keyStill()).toBe(false);
+    expect(agent.keyStill()).toBe('moved');
     q('#a').focus();
     expect(agent.keyTarget()).toBe(q('#a'));
-    expect(agent.keyStill()).toBe(true);
+    expect(agent.keyStill()).toBe('focused');
     q('#b').focus();
-    expect(agent.keyStill()).toBe(false);
+    expect(agent.keyStill()).toBe('moved');
     q('#a').focus();
-    expect(agent.keyStill()).toBe(true);
+    expect(agent.keyStill()).toBe('focused');
     q('iframe').focus();
-    expect(agent.keyStill()).toBe(false);
+    expect(agent.keyStill()).toBe('moved');
     expect(agent.keyTarget()).toBeNull();
-    expect(agent.keyStill()).toBe(false);
+    expect(agent.keyStill()).toBe('moved');
+  });
+
+  it('R8 P-1: says blurred when the document lost the focus and kept its active element', () => {
+    const { agent, win, q } = page('<input id="a">');
+    let owns = true;
+    (win.document as unknown as { hasFocus(): boolean }).hasFocus = () => owns;
+    q('#a').focus();
+    expect(agent.keyTarget()).toBe(q('#a'));
+    owns = false;
+    expect(agent.keyStill()).toBe('blurred');
+    owns = true;
+    expect(agent.keyStill()).toBe('focused');
   });
 
   it('says the focus is not still in a frame whose page moved to another site', () => {
@@ -631,9 +643,9 @@ describe('page agent key target', () => {
     (inner.document.querySelector('#in') as unknown as HTMLElement).focus();
     q('iframe').focus();
     expect(agent.keyTarget()).toBe(inner.document.querySelector('#in') as unknown as Element);
-    expect(agent.keyStill()).toBe(true);
+    expect(agent.keyStill()).toBe('focused');
     origin = 'https://other.example';
-    expect(agent.keyStill()).toBe(false);
+    expect(agent.keyStill()).toBe('moved');
   });
 });
 
