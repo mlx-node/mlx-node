@@ -849,6 +849,7 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       if (turn.aborted) return fail('stopped');
       sendState(tab);
       ran.tab = tab.bound?.tab ?? null;
+      const shown = tab.action;
       const started = runOp(tab, turn, op, deadline);
       done = started.done;
       const reply = await started.reply;
@@ -856,8 +857,9 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       if (!reply.ok && (reply.code === 'failed' || reply.code === 'timeout') && tab.bound === null) {
         answer = fail(tab.owners.stopped.has(owner) ? 'stopped' : 'no-tab');
       }
-      // Told to the agent bar once the op has wound down, beside the step it ran.
-      tab.outcome = outcomeOf(answer, turn.acted);
+      // Told to the agent bar once the op has wound down, beside the step it named; an op that ended before it named
+      // one (a crashed page) leaves the last step's outcome.
+      if (tab.action !== shown) tab.outcome = outcomeOf(answer, turn.acted);
       return answer;
     } finally {
       calls.delete(id);

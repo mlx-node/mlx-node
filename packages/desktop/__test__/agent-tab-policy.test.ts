@@ -5013,6 +5013,26 @@ describe("R12 P-4: MAIN's state message says how a step ended, never done for on
     await vi.waitFor(() => expect(h.sent.at(-1)).toMatchObject({ type: 'state', busy: false, outcome: 'unconfirmed' }));
   });
 
+  it("R12 P-4: an op that ends before it names a step leaves the last step's outcome as it was", async () => {
+    const crashed: AgentTabReply = {
+      ok: false,
+      code: 'load-failed',
+      reason: 'the page crashed',
+      page: null,
+      walk: null,
+    };
+    const h = harness(async (op, control) => {
+      if (op.kind === 'snapshot') return crashed;
+      if (op.kind === 'click') control.action('click', 'Pay');
+      return okReply();
+    });
+    await h.call('t1', open);
+    await h.call('t1', { kind: 'click', ref: 3, origin: 'https://example.com', tab: h.bound.at(-1)!.tab });
+    expect(await h.call('t1', snapshot)).toMatchObject({ ok: false, code: 'load-failed' });
+    await vi.waitFor(() => expect(h.sent.at(-1)).toMatchObject({ type: 'state', busy: false }));
+    expect(h.sent.at(-1)).toMatchObject({ action: { verb: 'click', target: 'Pay' }, outcome: 'done' });
+  });
+
   it('R12 P-4: only a confirmed click ends with outcome done; a timeout before any input is failed', async () => {
     expect((await lastState({ acted: true, reply: okReply() })).last).toMatchObject({ outcome: 'done' });
     expect((await lastState({ acted: false, reply: timeout })).last).toMatchObject({ outcome: 'failed' });
