@@ -255,8 +255,24 @@ export function withoutEdgeWords(text: string, head: boolean, tail: boolean): st
   return text.slice(from, to);
 }
 
+/**
+ * Curly quotes, CJK punctuation, kana, Hangul, ideographs and full-width forms: Chinese, Japanese and Korean text
+ * puts a site name between them with no space (`打开amazon.com。`). Not every non-ASCII character: `münchen.de` must
+ * not read as `nchen.de`.
+ */
+function isWideWordEnd(c: number): boolean {
+  return (
+    (c >= 0x2018 && c <= 0x201f) ||
+    (c >= 0x3000 && c <= 0x30ff) ||
+    (c >= 0x3130 && c <= 0x318f) ||
+    (c >= 0x3400 && c <= 0x9fff) ||
+    (c >= 0xac00 && c <= 0xd7af) ||
+    (c >= 0xff00 && c <= 0xffef)
+  );
+}
+
 function isHostTokenEnd(ch: string): boolean {
-  return ch === "'" || isAddressEnd(ch);
+  return ch === "'" || isAddressEnd(ch) || isWideWordEnd(ch.charCodeAt(0));
 }
 
 function isLabelChar(c: number): boolean {
@@ -312,9 +328,9 @@ function bareHost(token: string): string | null {
 }
 
 /**
- * The site names written in a text with no scheme: each word (split at white space, `<`, `>`, `"`, `'` and back-tick)
- * without leading `([{` and trailing `.,;:!?)]}`, up to its first `/` and without a `:` port. A word with `://` or `@`
- * is none (an address, an email).
+ * The site names written in a text with no scheme: each word (split at white space, `<`, `>`, `"`, `'`, back-tick
+ * and {@link isWideWordEnd}) without leading `([{` and trailing `.,;:!?)]}`, up to its first `/` and without a `:`
+ * port. A word with `://` or `@` is none (an address, an email).
  */
 export function scanBareHosts(text: string): string[] {
   const found: string[] = [];

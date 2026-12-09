@@ -308,6 +308,57 @@ describe('browser_open and the ledger', () => {
     expect(ledger.allowsBrowserOpen('https://b.com/')).toBe(false);
   });
 
+  const CJK_SITE_TEXTS: readonly [string, string][] = [
+    ['帮我打开amazon.com搜索usb线', 'amazon.com'],
+    ['amazon.co.jpを開いて', 'amazon.co.jp'],
+    ['amazon.com에서 USB 케이블 찾아줘', 'amazon.com'],
+    ['打开 amazon.com。', 'amazon.com'],
+    ['「amazon.com」', 'amazon.com'],
+    ['去 amazon.com，搜索 usb', 'amazon.com'],
+    ['打开amazon.com', 'amazon.com'],
+    ['打开“amazon.com”看看', 'amazon.com'],
+    ['amazon.comㅋㅋ 열어줘', 'amazon.com'],
+  ];
+
+  it('CJK site name with no space: a site named in Chinese, Japanese or Korean text opens as its front page', () => {
+    for (const [text, host] of CJK_SITE_TEXTS) {
+      expect(scanBareHosts(text), text).toEqual([host]);
+      const ledger = new AddressLedger();
+      ledger.addUserText(text);
+      expect(ledger.allowsBrowserOpen(`https://${host}/`), text).toBe(true);
+      expect(ledger.allowsBrowserOpen(`https://www.${host}/`), text).toBe(true);
+      expect(ledger.allowsBrowserOpen(`https://${host}/s?k=usb`), text).toBe(false);
+      expect(ledger.allowsBrowserOpen('https://co.jp/'), text).toBe(false);
+      expect(ledger.members(), text).toEqual([]);
+    }
+  });
+
+  it('CJK site name: a non-ASCII letter inside a word still splits nothing', () => {
+    expect(scanBareHosts('open münchen.de and café.example')).toEqual([]);
+    const ledger = new AddressLedger();
+    ledger.addUserText('open münchen.de');
+    expect(ledger.allowsBrowserOpen('https://nchen.de/')).toBe(false);
+    expect(ledger.allowsBrowserOpen('https://münchen.de/')).toBe(false);
+  });
+
+  it('CJK site name: members and the ledger file stay byte-equal, live and on replay', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mlx-ledger-'));
+    const path = join(dir, 'l.json');
+    const plain = new AddressLedger();
+    plain.addUserText('Read https://example.com/docs/ please.');
+    writeLedgerFile(path, plain.members());
+    const text = readFileSync(path, 'utf8');
+    for (let round = 0; round < 2; round++) {
+      const named = new AddressLedger();
+      named.addUserText('Read https://example.com/docs/ please.');
+      for (const [site] of CJK_SITE_TEXTS) named.addUserText(site);
+      expect(named.members()).toEqual(plain.members());
+      writeLedgerFile(path, named.members());
+      expect(readFileSync(path, 'utf8')).toBe(text);
+      expect(named.allowsBrowserOpen('https://amazon.co.jp/')).toBe(true);
+    }
+  });
+
   it('a page address joins the members; bare names leave the members and the ledger file as they were', () => {
     const dir = mkdtempSync(join(tmpdir(), 'mlx-ledger-'));
     const path = join(dir, 'l.json');
