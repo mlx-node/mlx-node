@@ -585,6 +585,13 @@ describe('browser result text: page copy', () => {
 });
 
 describe('browser result text: what browser_type takes', () => {
+  it('R20 A-6: the no-option sentence says any option of the dropdown can be picked by its text, not only the ones its line shows', () => {
+    const sentence = BROWSER_ERROR_SENTENCES['no-option'];
+    expect(sentence).not.toContain('Use one of the options on its line');
+    expect(sentence).toContain('any option can be picked');
+    expect(sentence).toContain('its start');
+  });
+
   it('R20 A-2: the not-editable sentence, the browser_type ref and the skill name every role MAIN types into, number fields too', () => {
     const tool = TEXT_TOOL_DEFINITIONS.find((t) => t.name === 'browser_type') as unknown as {
       inputSchema: { properties: { ref: { description: string } } };

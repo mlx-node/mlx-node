@@ -43,7 +43,8 @@ export const BROWSER_ERROR_SENTENCES: Readonly<Record<BrowserErrorCode, string>>
   'not-clickable': 'That item cannot be used now. Read the reason. If something covers it, close that first.',
   'not-editable':
     'That item does not take text. Use browser_type on a textbox, searchbox, password, combobox or spinbutton item, and browser_click on buttons and links.',
-  'no-option': 'That dropdown has no option with this text. Use one of the options on its line.',
+  'no-option':
+    'That dropdown has no option with this text. Type the whole text of one of its options, or its start: any option can be picked, not only the ones its line shows.',
   blocked:
     'That address cannot be opened in the browser tab. Open an address the user gave, a search result, or a link on a page.',
   'load-failed': 'The page did not load. Check the address. You may try once more.',
