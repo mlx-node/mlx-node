@@ -1186,6 +1186,60 @@ describe('page agent keys', () => {
     expect(got).toEqual(cases);
   });
 
+  /** A page with a control before a same-origin frame that holds `inner`, and `after` past the frame. */
+  function framedForm(inner: string, after = '<button id="after">After</button>') {
+    const p = page(`<button id="before">Before</button><iframe title="Form"></iframe>${after}`);
+    const frame = new Window({ url: 'https://example.com/form' });
+    frame.document.body.innerHTML = inner;
+    Object.defineProperty(p.q('iframe'), 'contentDocument', { value: frame.document });
+    const fq = (selector: string): HTMLElement => frame.document.querySelector(selector) as unknown as HTMLElement;
+    const focusIn = (selector: string): void => {
+      fq(selector).focus();
+      p.q('iframe').focus();
+    };
+    return { ...p, frame, fq, focusIn };
+  }
+
+  it('R13 P-4: Tab from a field of a same-origin frame goes to its next field, never to a form outside it', () => {
+    const f = framedForm('<input id="one" aria-label="Card"><input id="two" aria-label="Expiry">');
+    f.focusIn('#one');
+    expect(f.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'focus' });
+    expect([f.frame.document.activeElement?.id, f.doc.activeElement?.localName]).toEqual(['two', 'iframe']);
+    // Past the frame's last field the order goes on after the frame, as the browser's own does.
+    expect(f.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'focus' });
+    expect(f.doc.activeElement?.id).toBe('after');
+    // The frame here is a window of its own, so its focus does not reach the top document as Chromium's does.
+    f.frame.document.activeElement?.blur();
+    expect(f.agent.pageKey(pageKeyOf('Shift+Tab'))).toEqual({ done: 'focus' });
+    expect(f.frame.document.activeElement?.id).toBe('two');
+  });
+
+  it('R13 P-4: Tab from a field of an open shadow root goes to its next field, slotted ones in place', () => {
+    const { agent, q, doc } = page('<button id="before">Before</button><div id="h"><input id="light"></div>');
+    const root = q('#h').attachShadow({ mode: 'open' });
+    root.innerHTML = '<input id="a"><slot></slot><input id="b">';
+    const order: string[] = [];
+    (root.querySelector('#a') as HTMLElement).focus();
+    for (let i = 0; i < 3; i += 1) {
+      agent.pageKey(pageKeyOf('Tab'));
+      order.push(root.activeElement?.id ?? doc.activeElement?.id ?? '');
+    }
+    expect(order).toEqual(['light', 'b', 'before']);
+  });
+
+  it('R13 P-4: Tab that would go into a document this world cannot read, or starts there, is refused with no event and the focus kept', () => {
+    const f = framedForm('<input id="one">', '<iframe id="ad" title="Ad"></iframe><button id="after">After</button>');
+    Object.defineProperty(f.q('#ad'), 'contentDocument', { value: null });
+    const seen: string[] = [];
+    f.fq('#one').addEventListener('keydown', () => seen.push('down'));
+    f.focusIn('#one');
+    expect(f.agent.pageKey(pageKeyOf('Tab'))).toEqual({ done: 'refused' });
+    expect([seen, f.frame.document.activeElement?.id, f.doc.activeElement?.localName]).toEqual([[], 'one', 'iframe']);
+    f.q('#ad').focus();
+    expect(f.agent.pageKey(pageKeyOf('Shift+Tab'))).toEqual({ done: 'refused' });
+    expect(f.doc.activeElement?.id).toBe('ad');
+  });
+
   it('R10 M2: Tab keeps the focus where the page cancels its key down, as a focus trap does (probed on Electron 45.5.0)', () => {
     const { agent, q, doc } = page('<div id="trap" tabindex="0">trap</div><div id="after" tabindex="0">after</div>');
     const seen: string[] = [];
