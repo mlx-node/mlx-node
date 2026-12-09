@@ -61,6 +61,7 @@ import {
   formatReadText,
   parseBrowserResultText,
 } from '../src/chat/browser/result-text.js';
+import { BrowserTools, readBrowserConfig } from '../src/chat/browser/tools.js';
 import type { GmailSource } from '../src/chat/gmail-account/source.js';
 import { chatPaths, type ChatPaths } from '../src/chat/paths.js';
 import { BROWSER_SKILL_FILE, HELP_SKILL_BUNDLE } from '../src/chat/skills/manifest.js';
@@ -4151,6 +4152,62 @@ describe('R25 P-1: the screenshot check of a session start', () => {
       await fake.service.create({ mode: 'chat', text: 'hello', modelId: 'qwen3.5-9b' });
       await fake.service.create({ mode: 'chat', text: 'hello', modelId: later.name });
       expect(images()).toEqual(['0', '1', '1', '0']);
+    } finally {
+      await fake.close();
+      await browser.close();
+    }
+  }, 30_000);
+});
+
+describe('R29 I-2: a session-start read older than a state read', () => {
+  it('R29 I-2: a start read held on a heartbeat from before a vision load answers the newer read that kept screenshots', async () => {
+    const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-images-'));
+    roots.push(gates);
+    const control: BrowserControl = {
+      call: () => answered({ ok: false, code: 'timeout', reason: null, page: null, walk: null }),
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const browser = new BrowserService({ dir: join(gates, 'browser'), control });
+    const before = live({ processes: [liveProcess({ pid: process.pid, models: [] })] }) as unknown as RuntimeLive;
+    const loaded = live({
+      processes: [liveProcess({ pid: process.pid, models: [liveModel(MODEL, { images: true } as object)] })],
+    }) as unknown as RuntimeLive;
+    let release = (): void => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let holding = true;
+    let heldReads = 0;
+    const fake = fakeService('chat-basic', {
+      browser,
+      endpointModels: [endpointModel(MODEL, `/models/${MODEL}`)],
+      modelSize: () => Promise.resolve(1024),
+      live: {
+        subscribe: () => () => {},
+        readNow: () => {
+          if (!holding) return Promise.resolve(loaded);
+          heldReads++;
+          return held.then(() => before);
+        },
+      },
+      mutate: (s) => {
+        (s.session as Json).mcpServers = 2;
+      },
+    });
+    try {
+      const created = fake.service.create({ mode: 'chat', text: 'hello', modelId: MODEL });
+      await until(() => heldReads === 1, 3_000);
+      holding = false;
+      const state = await fake.service.state();
+      expect(state.models.find((m) => m.id === MODEL)?.images).toBe(true);
+      release();
+      await created;
+      expect(heldReads).toBe(1);
+      const start = fake.sent().find((m) => m.method === 'session/new')!;
+      const env = envOf(mcpServers(start).find((server) => server.name === BROWSER_SERVER_NAME)!);
+      const names = new BrowserTools(readBrowserConfig(env)).definitions().map((d) => (d as { name: string }).name);
+      expect(names).toContain('browser_screenshot');
     } finally {
       await fake.close();
       await browser.close();

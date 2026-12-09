@@ -4342,9 +4342,10 @@ export class ChatService {
       const read = ++this.imagesReads;
       const [endpoint, live] = await Promise.all([this.endpoint(), this.readLive()]);
       const images = this.imagesOf(endpoint, live).get(modelId);
-      if (images === undefined) return false;
-      this.keepImages(read, new Map([[modelId, images]]), false);
-      return images;
+      if (images !== undefined) this.keepImages(read, new Map([[modelId, images]]), false);
+      // A read that began after this one and answered first wins.
+      const kept = this.modelImages.get(modelId);
+      return kept !== undefined && kept.read >= read && kept.images;
     };
     try {
       return (await Promise.race([answer(), late])) ?? this.modelImages.get(modelId)?.images === true;
