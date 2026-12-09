@@ -30,6 +30,7 @@ import type {
   AgentTabRequest,
   BrowserControl,
   PageFacts,
+  ReadStep,
   Walk,
   WalkItem,
 } from '../src/chat/browser/main-wire.js';
@@ -44,7 +45,7 @@ import {
   READ_MAX_CHARS,
   type BrowserDid,
 } from '../src/chat/browser/result-text.js';
-import { htmlText, htmlTextWithCut } from '../src/chat/web/html-text.js';
+import { htmlText, htmlTextWithCut, stepsText } from '../src/chat/web/html-text.js';
 
 type Control = Extract<WalkItem, { t: 'c' }>;
 
@@ -1124,6 +1125,111 @@ describe('browser format: read', () => {
       part: { kind: 'chars', start: 0, end: inner.length, total: inner.length, cut: false },
       body: inner,
     });
+  });
+});
+
+describe('browser format: read steps', () => {
+  const link = (href: string, label: string): ReadStep[] => [
+    { t: 'link', href },
+    { t: 'text', s: label },
+    { t: 'unlink' },
+  ];
+  const para = (...inner: ReadStep[]): ReadStep[] => [{ t: 'open', tag: 'p' }, ...inner, { t: 'close', tag: 'p' }];
+
+  it('writes a link step as [label](href), exactly as MAIN read it, fragment and all', () => {
+    const href = 'https://docs.example/a/b?x=1&y=%20#/setup';
+    expect(stepsText(para({ t: 'text', s: 'See ' }, ...link(href, 'the guide'), { t: 'text', s: ' now.' }))).toBe(
+      `See [the guide](${href}) now.`,
+    );
+  });
+
+  it('writes an href with ( or ) in angle brackets, and one the ledger cannot take back as its label only', () => {
+    expect(stepsText(para(...link('https://wiki.example/A_(b)', 'A')))).toBe('[A](<https://wiki.example/A_(b)>)');
+    for (const href of [
+      'https://a.example/has space',
+      'https://a.example/back`tick',
+      'https://a.example/\u0007bell',
+      'https://a.example/<x>',
+      'mailto:x@example.com',
+      'javascript:alert(1)',
+      'http://127.0.0.1/admin',
+      'http://localhost/',
+      'https://user:pw@a.example/',
+      'relative/path',
+    ]) {
+      expect(stepsText(para(...link(href, 'Label'))), href).toBe('Label');
+    }
+  });
+
+  it('writes a link inside pre or code as its label; nested links keep the inner one; a link across a block end is its label', () => {
+    const href = 'https://a.example/x';
+    expect(stepsText([{ t: 'open', tag: 'pre' }, ...link(href, 'in pre'), { t: 'close', tag: 'pre' }])).toBe('in pre');
+    expect(stepsText(para({ t: 'open', tag: 'code' }, ...link(href, 'in code'), { t: 'close', tag: 'code' }))).toBe(
+      'in code',
+    );
+    expect(
+      stepsText(
+        para(
+          { t: 'link', href: 'https://outer.example/' },
+          { t: 'text', s: 'x' },
+          ...link(href, 'y'),
+          { t: 'text', s: 'z' },
+          { t: 'unlink' },
+        ),
+      ),
+    ).toBe(`x[y](${href})z`);
+    expect(
+      stepsText([
+        { t: 'link', href },
+        ...para({ t: 'text', s: 'Card title' }),
+        { t: 'unlink' },
+        ...para({ t: 'text', s: 'After' }),
+      ]),
+    ).toBe('Card title\n\nAfter');
+  });
+
+  it('takes text as the page holds it: no entity is decoded; white space runs are one space but in pre', () => {
+    expect(stepsText(para({ t: 'text', s: 'a &amp; b &lt;c&gt;' }))).toBe('a &amp; b &lt;c&gt;');
+    expect(stepsText(para({ t: 'text', s: '  many\n\n  spaces\t' }))).toBe('many spaces');
+    expect(
+      stepsText([
+        { t: 'open', tag: 'pre' },
+        { t: 'text', s: 'line 1\n  line 2' },
+        { t: 'close', tag: 'pre' },
+      ]),
+    ).toBe('line 1\n  line 2');
+  });
+
+  it('writes headings, list items, breaks and table cells as the web_fetch Markdown does', () => {
+    const steps: ReadStep[] = [
+      { t: 'open', tag: 'h2' },
+      { t: 'text', s: 'Title' },
+      { t: 'close', tag: 'h2' },
+      { t: 'open', tag: 'ul' },
+      { t: 'open', tag: 'li' },
+      { t: 'text', s: 'one' },
+      { t: 'close', tag: 'li' },
+      { t: 'open', tag: 'li' },
+      { t: 'text', s: 'two' },
+      { t: 'open', tag: 'br' },
+      { t: 'close', tag: 'br' },
+      { t: 'text', s: 'more' },
+      { t: 'close', tag: 'li' },
+      { t: 'close', tag: 'ul' },
+      { t: 'open', tag: 'table' },
+      { t: 'open', tag: 'tr' },
+      { t: 'open', tag: 'td' },
+      { t: 'text', s: 'a' },
+      { t: 'close', tag: 'td' },
+      { t: 'open', tag: 'th' },
+      { t: 'text', s: 'b' },
+      { t: 'close', tag: 'th' },
+      { t: 'close', tag: 'tr' },
+      { t: 'close', tag: 'table' },
+    ];
+    const html = '<h2>Title</h2><ul><li>one</li><li>two<br>more</li></ul><table><tr><td>a</td><th>b</th></tr></table>';
+    expect(stepsText(steps)).toBe(htmlText(html).text);
+    expect(stepsText(steps)).toBe('## Title\n\n- one\n\n- two more\n\na | b |');
   });
 });
 

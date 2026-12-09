@@ -1,5 +1,9 @@
-/** Bounded HTML-to-text reading for the keyless page reader. No markup is executed and no subresource is loaded. */
+/**
+ * Bounded HTML-to-text reading for the keyless page reader, and the Markdown of a browser tab's read, which MAIN walks
+ * from the live page. No markup is executed and no subresource is loaded.
+ */
 
+import type { ReadStep } from '../browser/main-wire.js';
 import { fetchAllowed } from './url-policy.js';
 
 const ENTITIES: Readonly<Record<string, string>> = {
@@ -627,8 +631,12 @@ class Blocks {
       raw === null || this.pre || this.code > 0 || this.math > 0 || !this.charge(raw)
         ? null
         : linkAddress(raw, this.base, this.browser);
-    const address = href !== null && this.browser !== null ? browserDestination(href) : href;
-    if (address === null) {
+    this.openAddress(href !== null && this.browser !== null ? browserDestination(href) : href);
+  }
+
+  /** An `a` starts: a link to `address` as written, or its text only when null or inside `pre` or `code`. */
+  openAddress(address: string | null): void {
+    if (address === null || this.pre || this.code > 0) {
       this.anchors.push(null);
       return;
     }
@@ -672,9 +680,12 @@ class Blocks {
   }
 
   add(raw: string): void {
-    const decoded = decodeHtmlEntities(raw);
-    if (this.pre) this.preText += decoded;
-    else this.block += decoded.replace(/\s+/gu, ' ');
+    this.addText(decodeHtmlEntities(raw));
+  }
+
+  addText(text: string): void {
+    if (this.pre) this.preText += text;
+    else this.block += text.replace(/\s+/gu, ' ');
   }
 
   end(): void {
@@ -966,6 +977,35 @@ export function htmlTextWithCut(
     regions.find((region) => region.name === 'article');
   const content = scan(html, work, chosen, base, browser);
   return { title: documentTitle(html) || content.title, text: content.text, cut: work.cut };
+}
+
+/**
+ * A browser tab's read as Markdown: MAIN's steps of the live page, each text as the page holds it, each link to the
+ * address the tab goes to, written so a reader takes it back exactly ({@link browserDestination}).
+ */
+export function stepsText(steps: readonly ReadStep[]): string {
+  const blocks = new Blocks();
+  for (const step of steps) {
+    switch (step.t) {
+      case 'text':
+        blocks.addText(step.s);
+        break;
+      case 'open':
+        blocks.begin(step.tag);
+        break;
+      case 'close':
+        blocks.finish(step.tag);
+        break;
+      case 'link':
+        blocks.openAddress(fetchAllowed(step.href) ? browserDestination(step.href) : null);
+        break;
+      case 'unlink':
+        blocks.closeLink('a');
+        break;
+    }
+  }
+  blocks.end();
+  return blocks.text.trim();
 }
 
 export function htmlText(html: string, base?: string): { title: string; text: string } {

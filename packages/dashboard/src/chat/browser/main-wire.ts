@@ -164,6 +164,59 @@ export type AgentTabErrorCode =
   | 'sent-taken-over'
   | 'sent-stopped';
 
+/** The elements whose start and end a read names: the ones its Markdown writes as blocks, breaks, code or cells. */
+export const READ_TAGS = [
+  'address',
+  'article',
+  'aside',
+  'blockquote',
+  'dd',
+  'details',
+  'dialog',
+  'div',
+  'dl',
+  'dt',
+  'figcaption',
+  'figure',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'header',
+  'hgroup',
+  'hr',
+  'li',
+  'main',
+  'ol',
+  'p',
+  'pre',
+  'section',
+  'table',
+  'tbody',
+  'tfoot',
+  'thead',
+  'tr',
+  'ul',
+  'br',
+  'code',
+  'td',
+  'th',
+] as const;
+export type ReadTag = (typeof READ_TAGS)[number];
+/**
+ * One step of MAIN's walk of the live page, in tree order: a shown text node's data as the DOM holds it, the start or
+ * end of a {@link READ_TAGS} element, or the start or end of an HTML `a` with an `href`, its `href` as the isolated
+ * world reads it (the address the tab goes to).
+ */
+export type ReadStep =
+  | { t: 'text'; s: string }
+  | { t: 'open'; tag: ReadTag }
+  | { t: 'close'; tag: ReadTag }
+  | { t: 'link'; href: string }
+  | { t: 'unlink' };
+
 /**
  * A read's HTML and text; a `…Cut` flag says MAIN cut that string at its cap or to fit the reply. `base`: the
  * document's base URL (`document.baseURI`) as the read saw it, which a `<base>` element can move off the page address:
