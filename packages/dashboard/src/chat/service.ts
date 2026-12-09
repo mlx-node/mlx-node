@@ -198,6 +198,8 @@ export const STATE_COALESCE_MS = 100;
 export const PAGE_GONE_MS = 60_000;
 /** Session text routes wait this long at most for the Keychain before they redact with what is known. */
 export const NEEDLES_WAIT_MS = 10_000;
+/** A session start waits this long at most to learn whether its model takes images. */
+const IMAGES_WAIT_MS = 2_000;
 
 const MODE_RANK: Readonly<Record<PermissionMode, number>> = { ask: 0, auto: 1, bypass: 2 };
 
@@ -738,7 +740,7 @@ export class ChatService {
         command: (options.webServer ?? { command: process.execPath }).command,
         script: browserServerScript(),
       },
-      modelImages: async (modelId: string) => (await this.state()).models.some((m) => m.id === modelId && m.images),
+      modelImages: (modelId: string) => this.servedImages(modelId),
     };
     this.hosts = {
       chat: new AgentHost({
@@ -4315,6 +4317,38 @@ export class ChatService {
       pdfTool: { chat: false, work: await this.pdfToolWork() },
       appEnds,
     };
+  }
+
+  /**
+   * Whether a served model takes images, as {@link computeState} answers it, from the endpoint and the heartbeat only:
+   * the state waits on the size of every served model, and a sleeping drive must not hold a session start. Past
+   * {@link IMAGES_WAIT_MS}: the last state's answer, else false.
+   */
+  private async servedImages(modelId: string): Promise<boolean> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const late = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), IMAGES_WAIT_MS);
+    });
+    const read = async (): Promise<boolean> => {
+      const [endpoint, live] = await Promise.all([this.endpoint(), this.readLive()]);
+      const served = endpoint?.models.find((m) => m.name === modelId && !isDecisionModel(m));
+      if (endpoint === null || served === undefined) return false;
+      const unloaded = this.unloaded;
+      let images: boolean | null | undefined;
+      for (const process of live?.processes ?? []) {
+        if (process.status !== 'running' || process.pid !== endpoint.pid) continue;
+        const stale = unloaded !== null && process.pid === unloaded.pid && process.ts < unloaded.at;
+        if (stale && unloaded.names.has(modelId)) continue;
+        const model = process.models.find((m) => m.name === modelId);
+        if (model !== undefined) images = model.images;
+      }
+      return images ?? served.images ?? false;
+    };
+    try {
+      return (await Promise.race([read(), late])) ?? this.modelImages.get(modelId) === true;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
   }
 
   /** The size on disk of a model path, read once per path; null when it cannot be read. */

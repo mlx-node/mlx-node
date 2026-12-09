@@ -456,6 +456,8 @@ export interface FakeServiceOptions {
   readTraceCalls?: ChatServiceOptions['readTraceCalls'];
   /** The server's per-session size files (default: none read). */
   contextSizes?: string;
+  /** The size on disk of a model path (default: the service's own disk read). */
+  modelSize?: ChatServiceOptions['modelSize'];
 }
 
 export interface FakeService {
@@ -558,6 +560,7 @@ export function fakeService(name: string, options: FakeServiceOptions = {}): Fak
       ...(options.now === undefined ? {} : { now: options.now }),
       ...(options.readTraceCalls === undefined ? {} : { readTraceCalls: options.readTraceCalls }),
       ...(options.contextSizes === undefined ? {} : { contextSizes: options.contextSizes }),
+      ...(options.modelSize === undefined ? {} : { modelSize: options.modelSize }),
       ...(options.gmail === undefined ? {} : { gmail: options.gmail }),
       ...(options.browser === undefined
         ? {}

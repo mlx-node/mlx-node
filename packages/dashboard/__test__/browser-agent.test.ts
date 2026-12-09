@@ -65,9 +65,11 @@ import type { GmailSource } from '../src/chat/gmail-account/source.js';
 import { chatPaths, type ChatPaths } from '../src/chat/paths.js';
 import { BROWSER_SKILL_FILE, HELP_SKILL_BUNDLE } from '../src/chat/skills/manifest.js';
 import type { BrowserInteraction, ChatMode, Interaction, TurnState } from '../src/chat/types.js';
+import type { RuntimeLive } from '../src/live.js';
 import {
   endpointModel,
   FAKE_AGENT,
+  fakeService,
   INFERENCE_TOKEN,
   noProviders,
   readScenario,
@@ -75,6 +77,7 @@ import {
   type Json,
 } from './helpers/chat-fake.js';
 import { startFakeEngine, type FakeEngine } from './helpers/fake-engine.js';
+import { live, liveModel, process as liveProcess } from './helpers/observability-fixtures.js';
 
 const MODEL = 'qwen3.5-4b';
 const ENDPOINT = '/r/browser/b.sock';
@@ -4035,4 +4038,114 @@ describe('a browser result another server wrote', () => {
       await fake.close();
     }
   });
+});
+
+describe('R25 P-1: the screenshot check of a session start', () => {
+  it('R25 P-1: a size read of another model that never answers holds no Chat or Work start and no cold load; an image model still gets screenshots', async () => {
+    const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-images-'));
+    roots.push(gates);
+    const control: BrowserControl = {
+      call: () => answered({ ok: false, code: 'timeout', reason: null, page: null, walk: null }),
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const browser = new BrowserService({ dir: join(gates, 'browser'), control });
+    const other = endpointModel('qwen3.5-9b', '/models/qwen3.5-9b');
+    const fake = fakeService('chat-basic', {
+      browser,
+      createBudgetMs: 3_000,
+      endpointModels: [{ ...endpointModel(MODEL, `/models/${MODEL}`), images: true }, other],
+      modelSize: (path) => (path === other.path ? new Promise<number | null>(() => {}) : Promise.resolve(1024)),
+      mutate: (s) => {
+        (s.session as Json).mcpServers = 2;
+        s.work = {
+          session: { agentName: 'grok-build-plan', toolDefinitionsCount: 20, skills: 1, mcpServers: 1 },
+          prompts: [{ match: '', steps: END }],
+        };
+      },
+    });
+    const project = join(fake.root, 'project');
+    mkdirSync(project, { recursive: true });
+    const images = (method: string): string[] =>
+      fake
+        .sent()
+        .filter((m) => m.method === method)
+        .map((m) => envOf(mcpServers(m).find((server) => server.name === BROWSER_SERVER_NAME)!).MLX_BROWSER_IMAGES!);
+    try {
+      const chat = await fake.service.create({ mode: 'chat', text: 'hello', modelId: MODEL });
+      const work = await fake.service.create({ mode: 'work', text: 'hello', modelId: MODEL, cwd: project });
+      expect(images('session/new')).toEqual(['1', '1']);
+      const id = chat.conversation.id;
+      await until(() => !fake.service.busyConversations().includes(id), 5_000);
+      await until(() => !fake.service.busyConversations().includes(work.conversation.id), 5_000);
+      await fake.service.close();
+      const cold = fake.restart();
+      await cold.prompt(id, 'again');
+      await until(() => images('session/load').length === 1, 3_000);
+      expect(images('session/load')).toEqual(['1']);
+    } finally {
+      await fake.close();
+      await browser.close();
+    }
+  }, 30_000);
+
+  it('R25 P-1: the check answers as the state does, the heartbeat before the endpoint; past a heartbeat that never answers, the last state answers, and a model it did not list gets no screenshots', async () => {
+    const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-images-'));
+    roots.push(gates);
+    const control: BrowserControl = {
+      call: () => answered({ ok: false, code: 'timeout', reason: null, page: null, walk: null }),
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const browser = new BrowserService({ dir: join(gates, 'browser'), control });
+    let snapshot: Promise<RuntimeLive> = Promise.resolve(
+      live({
+        processes: [
+          liveProcess({
+            pid: process.pid,
+            models: [
+              liveModel(MODEL, { images: false } as object),
+              liveModel('qwen3.5-9b', { images: true } as object),
+            ],
+          }),
+        ],
+      }) as unknown as RuntimeLive,
+    );
+    const fake = fakeService('chat-basic', {
+      browser,
+      endpointModels: [
+        { ...endpointModel(MODEL, `/models/${MODEL}`), images: true },
+        endpointModel('qwen3.5-9b', '/models/qwen3.5-9b'),
+      ],
+      live: { subscribe: () => () => {}, readNow: () => snapshot },
+      mutate: (s) => {
+        (s.session as Json).mcpServers = 2;
+        ((s.initialize as Json).models as Json[]).push({ modelId: 'qwen3.5-27b', totalContextTokens: 32768 });
+      },
+    });
+    const images = (): string[] =>
+      fake
+        .sent()
+        .filter((m) => m.method === 'session/new')
+        .map((m) => envOf(mcpServers(m).find((server) => server.name === BROWSER_SERVER_NAME)!).MLX_BROWSER_IMAGES!);
+    try {
+      const state = await fake.service.state();
+      expect(state.models.map((m) => [m.id, m.images])).toEqual([
+        [MODEL, false],
+        ['qwen3.5-9b', true],
+      ]);
+      await fake.service.create({ mode: 'chat', text: 'hello', modelId: MODEL });
+      await fake.service.create({ mode: 'chat', text: 'hello', modelId: 'qwen3.5-9b' });
+      expect(images()).toEqual(['0', '1']);
+      snapshot = new Promise<RuntimeLive>(() => {});
+      const later = { ...endpointModel('qwen3.5-27b', '/models/qwen3.5-27b'), images: true };
+      fake.endpoint.current = { ...fake.endpoint.current!, models: [...fake.endpoint.current!.models, later] };
+      await fake.service.create({ mode: 'chat', text: 'hello', modelId: 'qwen3.5-9b' });
+      await fake.service.create({ mode: 'chat', text: 'hello', modelId: later.name });
+      expect(images()).toEqual(['0', '1', '1', '0']);
+    } finally {
+      await fake.close();
+      await browser.close();
+    }
+  }, 30_000);
 });
