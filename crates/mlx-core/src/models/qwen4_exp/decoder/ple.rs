@@ -41,6 +41,15 @@ impl PendingPleBatch {
     pub(super) fn extend(&mut self, other: Self) {
         self.entries.extend(other.entries);
     }
+
+    /// Returns `true` if any async PLE entry for `layer` is still decoding on
+    /// background worker threads.
+    #[inline]
+    pub(super) fn has_unfinished_for_layer(&self, layer: usize) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.layer == layer && !e.handle.is_done())
+    }
 }
 
 /// Stack-backed tail of at most `ngram_size - 1` tokens (2 tokens for Qwen4) so

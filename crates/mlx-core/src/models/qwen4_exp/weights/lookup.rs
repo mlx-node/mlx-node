@@ -325,6 +325,22 @@ pub struct AsyncPleLookup {
     _never: std::convert::Infallible,
 }
 
+impl AsyncPleLookup {
+    /// Returns `true` when the lookup already completed synchronously or its
+    /// background worker job has finished decoding.
+    #[inline]
+    pub fn is_done(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.handle.is_done()
+        }
+        #[cfg(not(unix))]
+        {
+            match self._never {}
+        }
+    }
+}
+
 /// One lookup window's Metal buffer, shared by the rows it imported. It is
 /// released with its last row view, so it is charged whole until then.
 pub struct WindowBank {

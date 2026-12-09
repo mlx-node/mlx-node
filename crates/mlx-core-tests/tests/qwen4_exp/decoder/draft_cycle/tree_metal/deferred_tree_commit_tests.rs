@@ -1848,3 +1848,125 @@ fn deferred_tree_commit_direct_index_write_survives_pool_growth() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Verifies `MetalTreeVerifyTicket` lazily slices ONLY the accepted `last_node`
+/// from `hidden_x` during `commit_tree_metal` (both contiguous and branched
+/// paths), matching sequential AR `last_chunk_hidden` and firing only the
+/// scheduled direct-Metal `verify_tree_layer` overlap submits.
+#[test]
+fn verify_tree_metal_commit_lazy_hidden_x_matches_ar_contiguous_and_branched() {
+    use mlx_core::transformer::KvFormat;
+
+    if !mlx_core::accelerator::host_has_metal()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-tree-lazy-hidden-x-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("metal-tree-lazy-hidden-x.gguf");
+    write_metal_tree_rope_delta_gguf(&gguf_path);
+
+    let parent = vec![-1, 0, 1, 0, 3, 4];
+    let cases: &[(&str, Vec<usize>, bool)] = &[
+        ("contiguous", vec![0, 1, 2], true),
+        ("branched", vec![0, 3, 4, 5], false),
+    ];
+
+    for (label, keep_nodes, contiguous) in cases {
+        let mut tested = make_inner_from_gguf(&gguf_path, KvFormat::Bf16, true);
+        let mut ar_ref = make_inner_from_gguf(&gguf_path, KvFormat::Bf16, true);
+        let cfg = tested.decoder.config.clone();
+        let vocab = cfg.vocab_size;
+        let seq: SeqId = 1;
+        let prompt: Vec<u32> = (0..6).map(|i| ((i * 5 + 3) % vocab) as u32).collect();
+        let tree_tokens: Vec<u32> = (0..parent.len())
+            .map(|j| ((j * 9 + 11) % vocab) as u32)
+            .collect();
+        let tree = make_verify_tree(tree_tokens.clone(), parent.clone());
+        let views = tree.to_device_views().unwrap();
+
+        for inner in [&mut tested, &mut ar_ref] {
+            inner.scheduled_turn_opened(seq);
+            inner.activate_paged_seq(seq).unwrap();
+            let _ = inner.decoder.prefill_chunk(&prompt, None, true).unwrap();
+        }
+
+        assert!(
+            tested
+                .decoder
+                .weights
+                .direct_identity_ready(cfg.num_hidden_layers),
+            "{label}: fixture must run on direct-Metal identity-ready path"
+        );
+        tested.decoder.submit_log.borrow_mut().clear();
+        let (_logits, ticket) = tested
+            .decoder
+            .verify_tree_metal(seq, &tree, &views, false, false)
+            .unwrap();
+        let expected_layer_submits = (0..cfg.num_hidden_layers)
+            .filter(|&i| {
+                verify_tree_direct_metal_should_submit(
+                    i,
+                    cfg.num_hidden_layers,
+                    tested.decoder.weights.pinned_ple_bytes() > 0,
+                )
+            })
+            .count();
+        let actual_layer_submits = tested
+            .decoder
+            .submit_log
+            .borrow()
+            .iter()
+            .filter(|ctx| ctx.as_str() == "qwen4::decoder::verify_tree_layer")
+            .count();
+        assert_eq!(
+            actual_layer_submits, expected_layer_submits,
+            "{label}: direct-Metal verify_tree_layer submit count must match verify_tree_direct_metal_should_submit"
+        );
+
+        let _ = tested
+            .decoder
+            .commit_tree_metal(seq, ticket, keep_nodes, *contiguous)
+            .unwrap();
+        for &node in keep_nodes {
+            let _ = ar_ref.decoder.step(tree_tokens[node]).unwrap();
+        }
+
+        assert_eq!(
+            tested.decoder.last_chunk_hidden.len(),
+            1,
+            "{label}: commit_tree_metal must store exactly one lazily sliced last_chunk_hidden row"
+        );
+        assert_eq!(ar_ref.decoder.last_chunk_hidden.len(), 1);
+        assert_eq!(
+            tested.decoder.last_chunk_hidden[0]
+                .shape()
+                .unwrap()
+                .as_ref(),
+            ar_ref.decoder.last_chunk_hidden[0]
+                .shape()
+                .unwrap()
+                .as_ref(),
+            "{label}: lazy last_chunk_hidden shape must match AR step"
+        );
+        let got_hidden = f32_vec(&tested.decoder.last_chunk_hidden[0]);
+        let want_hidden = f32_vec(&ar_ref.decoder.last_chunk_hidden[0]);
+        let max_diff = got_hidden
+            .iter()
+            .zip(want_hidden.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 5e-2,
+            "{label}: lazy hidden_x slice on commit drifted from AR last_chunk_hidden (max_diff={max_diff})"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

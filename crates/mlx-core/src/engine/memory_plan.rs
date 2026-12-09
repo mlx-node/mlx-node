@@ -1195,6 +1195,18 @@ pub fn plan_lane_extents(dynamic: u64, shape: &LaneShape<'_>) -> (LanePlan, u64)
     plan_lane(dynamic, shape, LaneKv::Extents)
 }
 
+/// Target upfront KV pool size on `>= 96 GiB` working-set hosts (128 GiB+ Macs)
+/// so hybrid models with small per-block KV footprints (few full-attention
+/// layers) preallocate enough runway to avoid repeated mid-session GPU-sync
+/// pool-grow blits.
+const HIGH_RAM_INITIAL_POOL_BYTES: u64 = 3 * GIB;
+/// Maximum block target for byte-bounded high-RAM initial KV pool scaling.
+const HIGH_RAM_INITIAL_POOL_MAX_BLOCKS: u32 = 8_192;
+/// Minimum total pool capacity (`max_blocks`) required before allowing the
+/// byte-bounded high-RAM target to use up to `max_blocks / 2` (keeping smaller
+/// and tighter dynamic budgets bounded to `max_blocks / 4`).
+const HIGH_RAM_HALF_POOL_CAP_MIN_BLOCKS: u32 = 12_288;
+
 /// Scale the initial KV pool runway up on high-RAM hosts to avoid repeated
 /// cold-start pool grows on medium/long prompts, while keeping `<= 36 GiB`
 /// hosts, explicit `paged_cache_memory_mb` caps, and tight dynamic budgets
@@ -1208,6 +1220,7 @@ fn scaled_initial_runway_blocks(
     explicit_mib: Option<u32>,
     base_runway: u32,
     max_blocks: u32,
+    block_bytes: u64,
     alignment_pages: u64,
 ) -> u32 {
     let base = base_runway.min(max_blocks);
@@ -1215,14 +1228,26 @@ fn scaled_initial_runway_blocks(
         return base;
     }
     let effective_ws = max_memory_bytes.map_or(working_set_bytes, |m| m.min(working_set_bytes));
-    let target = if effective_ws >= 72 * GIB {
-        2_048u32
+    let (target, cap) = if effective_ws >= 96 * GIB {
+        let byte_target = HIGH_RAM_INITIAL_POOL_BYTES
+            .checked_div(block_bytes)
+            .map_or(2_048u32, |blocks| {
+                blocks.min(u64::from(HIGH_RAM_INITIAL_POOL_MAX_BLOCKS)) as u32
+            });
+        let target = 2_048u32.max(byte_target);
+        let cap = if byte_target > 2_048 && max_blocks >= HIGH_RAM_HALF_POOL_CAP_MIN_BLOCKS {
+            max_blocks / 2
+        } else {
+            max_blocks / 4
+        };
+        (target, cap)
+    } else if effective_ws >= 72 * GIB {
+        (2_048u32, max_blocks / 4)
     } else if effective_ws >= 44 * GIB {
-        1_024u32
+        (1_024u32, max_blocks / 4)
     } else {
         return base;
     };
-    let cap = max_blocks / 4;
     if target <= base || cap <= base {
         return base;
     }
@@ -1289,6 +1314,7 @@ impl MemoryPlan {
                     input.explicit_mib,
                     plan.runway_blocks,
                     plan.max_blocks,
+                    plan.bytes_per_block,
                     input.shape.layout.extent_alignment_pages(),
                 );
                 Some(plan)
