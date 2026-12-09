@@ -3480,6 +3480,7 @@ describe("P-5: an open waits until Peek of the dashboard's live document listens
       },
       (ticket) => tabs.unclaimed(ticket),
       (gone) => tabs.documentGone(gone),
+      () => tabs.windowGone(),
     );
     let ids = 0;
     const open = (conv: string): Promise<AgentTabReply> => {
@@ -4611,6 +4612,7 @@ describe('R8 P-4: an open posted to a dashboard document a reload replaced goes 
       (message) => heard.push({ message, doc }),
       (ticket) => tabs.unclaimed(ticket),
       (gone) => tabs.documentGone(gone),
+      () => tabs.windowGone(),
     );
     const opensIn = (load: string): Array<Extract<AgentTabMessage, { type: 'open' }>> =>
       heard.flatMap(({ message, doc: at }) => (message.type === 'open' && at === load ? [message] : []));
@@ -4782,13 +4784,39 @@ describe('R8 P-4: an open posted to a dashboard document a reload replaced goes 
       await vi.advanceTimersByTimeAsync(0);
       // The window code on `closed`: the dashboard document went with its window.
       windowIs('none');
-      link.reset();
+      link.closed();
       await vi.advanceTimersByTimeAsync(100);
       expect([taken, settled.map((reply) => reply?.ok === false && reply.code)]).toEqual([
         taken,
         ['no-window', 'no-window'],
       ]);
     }
+  });
+
+  it('R15 P-3: an open waiting before the preload named its document answers no-window at once when the window is destroyed, and the next window gets no old open', async () => {
+    const { open, opensIn, consume, link, at, windowIs } = reloading();
+    let one: AgentTabReply | null = null;
+    void open('c1').then((reply) => (one = reply));
+    await vi.advanceTimersByTimeAsync(0);
+    // The window code on `closed`, before the preload sent its token.
+    windowIs('none');
+    link.closed();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(one).toMatchObject({ ok: false, code: 'no-window' });
+    // A new window at once: its Peek gets no open of the window before, and the slot is free.
+    windowIs('ok');
+    link.reset();
+    at(LOAD_B);
+    link.loaded(LOAD_B);
+    link.ready(LOAD_B);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opensIn(LOAD_B)).toEqual([]);
+    const two = open('c2');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opensIn(LOAD_B).map((m) => m.conv)).toEqual(['c2']);
+    consume(LOAD_B);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await two).toMatchObject({ ok: true });
   });
 
   it('R14 P-4: a reload after the guest bound posts no new open', async () => {

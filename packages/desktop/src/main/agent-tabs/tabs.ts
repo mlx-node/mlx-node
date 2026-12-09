@@ -292,6 +292,8 @@ export interface AgentTabs {
    * the next document: the guest it asked for went with it. With the window gone, the attach waiting ends now.
    */
   documentGone(doc: string): void;
+  /** The window is destroyed: the attach waiting ends now, whether a document of it took the ticket or not. */
+  windowGone(): void;
   /** The work mode of the conversation that owns a partition, or null. */
   modeOf(partition: string): 'chat' | 'work' | null;
   userAction(ticket: string, action: UserAction): void;
@@ -991,6 +993,12 @@ export function createAgentTabs(host: AgentTabsHost): AgentTabs {
       attachQueue.begin({ ticket, partition: pending.partition, conv: pending.conv });
       tab.ticket = ticket;
       host.send({ type: 'open', ticket, conv: tab.conv, mode: tab.mode });
+    },
+    windowGone() {
+      const pending = attachQueue.pending();
+      const tab = pending === null ? undefined : tabs.get(pending.conv);
+      if (pending === null || tab === undefined || tab.ticket !== pending.ticket) return;
+      tab.attached?.(false);
     },
     attach(guest, inSession, bind) {
       const pending = attachQueue.pair(guest, inSession);

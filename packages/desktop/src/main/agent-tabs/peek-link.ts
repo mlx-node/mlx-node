@@ -24,6 +24,8 @@ export interface PeekLink {
   stopped(): void;
   /** A new window: nothing of the one before listens. */
   reset(): void;
+  /** The window is destroyed, its documents named or not: no open of it goes on; the one waiting for a guest ends. */
+  closed(): void;
   /** The token of the live document, which a `<webview>` asking to attach now belongs to; null between two. */
   live(): string | null;
 }
@@ -32,12 +34,13 @@ type OpenMessage = Extract<AgentTabMessage, { type: 'open' }>;
 
 /**
  * `unclaimed(ticket)`: the ticket's open still waits for a `<webview>` to ask to attach with it. `gone(load)`: the
- * document of that token is gone, and so is any `<webview>` it made.
+ * document of that token is gone, and so is any `<webview>` it made. `windowGone()`: the window is destroyed.
  */
 export function createPeekLink(
   post: (message: AgentTabMessage) => void,
   unclaimed: (ticket: string) => boolean,
   gone: (load: string) => void,
+  windowGone: () => void,
 ): PeekLink {
   /** The token of the live document; null from a commit until the new document's preload names itself. */
   let live: string | null = null;
@@ -117,6 +120,14 @@ export function createPeekLink(
       ready = false;
       leaving = null;
       if (was !== null) gone(was);
+    },
+    closed() {
+      live = null;
+      ready = false;
+      leaving = null;
+      waiting = [];
+      posted = [];
+      windowGone();
     },
     live: () => live,
   };
