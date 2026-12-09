@@ -1,6 +1,7 @@
 #include "cuda/hy4/common.h"
 
 #ifdef MLX_NODE_CUDA_ENABLED
+#include "cuda/cuda_workspace_registry.h"
 
 #include <algorithm>
 #include <climits>
@@ -159,6 +160,25 @@ inline Hy4MoePrefillWorkspace& get_prefill_workspace(int dev, int stream_idx) {
   static std::mutex map_mu;
   // Intentionally leaked so GPU buffers are not destroyed during process teardown.
   static auto* map = new std::unordered_map<uint64_t, Hy4MoePrefillWorkspace>();
+  static const bool registered = []() {
+    mlx_cuda_register_workspace_cleaner([]() {
+      std::vector<Hy4MoePrefillWorkspace*> entries;
+      {
+        std::lock_guard<std::mutex> lk(map_mu);
+        entries.reserve(map->size());
+        for (auto& kv : *map) {
+          entries.push_back(&kv.second);
+        }
+      }
+      for (auto* ws : entries) {
+        std::lock_guard<std::mutex> lk(ws->mu);
+        ++ws->use_gen;
+        ws->reset_locked();
+      }
+    });
+    return true;
+  }();
+  (void)registered;
   const uint64_t key =
       (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 32) |
       static_cast<uint32_t>(stream_idx);
@@ -187,6 +207,25 @@ struct Hy4MoeRouterWorkspace {
 inline Hy4MoeRouterWorkspace& get_router_workspace(int dev, int stream_idx) {
   static std::mutex map_mu;
   static auto* map = new std::unordered_map<uint64_t, Hy4MoeRouterWorkspace>();
+  static const bool registered = []() {
+    mlx_cuda_register_workspace_cleaner([]() {
+      std::vector<Hy4MoeRouterWorkspace*> entries;
+      {
+        std::lock_guard<std::mutex> lk(map_mu);
+        entries.reserve(map->size());
+        for (auto& kv : *map) {
+          entries.push_back(&kv.second);
+        }
+      }
+      for (auto* ws : entries) {
+        std::lock_guard<std::mutex> lk(ws->mu);
+        ++ws->use_gen;
+        ws->reset_locked();
+      }
+    });
+    return true;
+  }();
+  (void)registered;
   const uint64_t key =
       (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 32) |
       static_cast<uint32_t>(stream_idx);
@@ -238,6 +277,25 @@ struct Hy4MoeFewWorkspace {
 inline Hy4MoeFewWorkspace& get_few_workspace(int dev, int stream_idx) {
   static std::mutex map_mu;
   static auto* map = new std::unordered_map<uint64_t, Hy4MoeFewWorkspace>();
+  static const bool registered = []() {
+    mlx_cuda_register_workspace_cleaner([]() {
+      std::vector<Hy4MoeFewWorkspace*> entries;
+      {
+        std::lock_guard<std::mutex> lk(map_mu);
+        entries.reserve(map->size());
+        for (auto& kv : *map) {
+          entries.push_back(&kv.second);
+        }
+      }
+      for (auto* ws : entries) {
+        std::lock_guard<std::mutex> lk(ws->mu);
+        ++ws->use_gen;
+        ws->reset_locked();
+      }
+    });
+    return true;
+  }();
+  (void)registered;
   const uint64_t key =
       (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 32) |
       static_cast<uint32_t>(stream_idx);
@@ -405,6 +463,7 @@ class Hy4MoeRouterTopkCuda final : public Primitive {
         my_gen = ++ws.use_gen;
         logits_ref = *ws.logits;
       }
+      encoder.add_temporary(*logits_ref);
       encoder.add_completed_handler([&ws, my_gen]() {
         std::lock_guard<std::mutex> lk(ws.mu);
         if (ws.use_gen == my_gen) {
@@ -587,6 +646,7 @@ class Hy4MoeRoutedFewCuda final : public UnaryPrimitive {
         my_gen = ++ws.use_gen;
         md_ref = *ws.mid_down;
       }
+      encoder.add_temporary(*md_ref);
       encoder.add_completed_handler([&ws, my_gen]() {
         std::lock_guard<std::mutex> lk(ws.mu);
         if (ws.use_gen == my_gen) {
@@ -719,6 +779,8 @@ class Hy4MoeRoutedFewCuda final : public UnaryPrimitive {
       meta_ref = *ws.meta;
       md_ref = *ws.mid_down;
     }
+    encoder.add_temporary(*meta_ref);
+    encoder.add_temporary(*md_ref);
     encoder.add_completed_handler([&ws, my_gen]() {
       std::lock_guard<std::mutex> lk(ws.mu);
       if (ws.use_gen == my_gen) {
@@ -1048,6 +1110,14 @@ class Hy4MoeRoutedPrefillCuda final : public UnaryPrimitive {
     const array& num_tiles = *nt_ref;
     const array& mid = *mid_ref;
     const array& down_out = *dn_ref;
+    encoder.add_temporary(sorted_pairs);
+    encoder.add_temporary(pair_to_sorted);
+    encoder.add_temporary(tile_expert);
+    encoder.add_temporary(tile_begin);
+    encoder.add_temporary(tile_end);
+    encoder.add_temporary(num_tiles);
+    encoder.add_temporary(mid);
+    encoder.add_temporary(down_out);
 
     // 1. Counting-sort routes + build split hot (BM=64) / cold (BM=32) tile table
     {

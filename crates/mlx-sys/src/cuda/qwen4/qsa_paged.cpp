@@ -1,6 +1,7 @@
 #include "cuda/qwen4/common.h"
 
 #ifdef MLX_NODE_CUDA_ENABLED
+#include "cuda/cuda_workspace_registry.h"
 
 #include <algorithm>
 #include <cmath>
@@ -41,8 +42,10 @@ static const char qwen4_qsa_paged_source[] =
     ;
 
 // Persistent per-(device, stream) workspace for paged QSA prefill and batched
-// decode/verify/tree attention. OOM-safe staged reallocation + generation-gated
-// idle release when the stream completes so zero VRAM leaks after prefill.
+// decode/verify/tree attention. OOM-safe staged reallocation; keeps prefill
+// buffers resident across ResumablePrefill pause drains and interleaved decode
+// steps, shedding only oversized decode-only scratch on idle and reclaiming
+// everything explicitly via release_all_locked() / release_qsa_paged_workspaces().
 struct Qwen4QsaPagedWorkspace {
   std::mutex mu;
   uint64_t use_gen = 0;
@@ -109,11 +112,23 @@ struct Qwen4QsaPagedWorkspace {
     return total;
   }
 
+  size_t decode_only_bytes_locked() const {
+    size_t total = 0;
+    if (scores_dec) total += scores_dec->nbytes();
+    if (topk_cand_scores) total += topk_cand_scores->nbytes();
+    if (topk_cand_ids) total += topk_cand_ids->nbytes();
+    if (partial_o) total += partial_o->nbytes();
+    if (partial_m) total += partial_m->nbytes();
+    if (partial_l) total += partial_l->nbytes();
+    return total;
+  }
+
   bool needs_idle_release_locked() const {
-    if (scores_pre || tile_blks || tile_cmask || tile_counts || cap_q > 32) {
-      return true;
-    }
-    return allocated_bytes_locked() > kMaxResidentDecodeBytes;
+    // Keep prefill scratch (`scores_pre`, `tile_*`, `block_ids`, etc.) resident
+    // across brief stream-idle boundaries (`ResumablePrefill` pauses and
+    // interleaved decode steps). Only shed oversized decode-only scratch on
+    // idle; full reclamation runs via `release_all_locked()` on unload.
+    return decode_only_bytes_locked() > kMaxResidentDecodeBytes;
   }
 
   void reset_locked() {
@@ -140,29 +155,25 @@ struct Qwen4QsaPagedWorkspace {
     cap_tile_counts = 0;
   }
 
+  // Explicit full reclamation (e.g. model unload / workspace cleaner registry).
+  void release_all_locked() {
+    reset_locked();
+  }
+
   void release_idle_locked() {
-    // Always release prefill-only scratch on idle so prefill VRAM is returned.
-    scores_pre.reset();
-    tile_blks.reset();
-    tile_cmask.reset();
-    tile_counts.reset();
-    cap_scores_pre = 0;
-    cap_tile_blks = 0;
-    cap_tile_cmask = 0;
-    cap_tile_counts = 0;
-
-    // Release prefill-sized row metadata (cap_q > 32) so decode stays compact.
-    if (cap_q > 32) {
-      block_ids.reset();
-      num_selected.reset();
-      row_is_dense.reset();
-      cap_q = 0;
-    }
-
-    // Keep small decode workspaces (<= 32 MiB) resident so decode CUDA graphs
-    // observe stable addresses with zero cudaMallocAsync churn.
-    if (allocated_bytes_locked() > kMaxResidentDecodeBytes) {
-      reset_locked();
+    // Keep prefill buffers and small decode workspaces (<= 32 MiB) resident so
+    // `ResumablePrefill` pause/resume and decode CUDA graphs avoid cold
+    // cudaMallocAsync thrashing. Only shed oversized decode-only buffers here.
+    if (decode_only_bytes_locked() > kMaxResidentDecodeBytes) {
+      scores_dec.reset();
+      topk_cand_scores.reset();
+      topk_cand_ids.reset();
+      partial_o.reset();
+      partial_m.reset();
+      partial_l.reset();
+      cap_scores_dec = 0;
+      cap_topk_cand = 0;
+      cap_part = 0;
     }
   }
 
@@ -328,13 +339,30 @@ struct Qwen4QsaPagedWorkspace {
   }
 };
 
+struct QsaPagedWorkspaceRegistry {
+  std::mutex mu;
+  std::unordered_map<uint64_t, Qwen4QsaPagedWorkspace> map;
+};
+
+QsaPagedWorkspaceRegistry& qsa_paged_workspace_registry() {
+  // Intentionally leaked on process exit so static destruction never races CUDA
+  // driver unload.
+  static auto* reg = new QsaPagedWorkspaceRegistry();
+  return *reg;
+}
+
 Qwen4QsaPagedWorkspace& get_qsa_paged_workspace(int dev, int stream_idx) {
-  static std::mutex mu;
-  static auto* map = new std::unordered_map<uint64_t, Qwen4QsaPagedWorkspace>();
+  auto& reg = qsa_paged_workspace_registry();
+  static const bool registered = []() {
+    mlx_cuda_register_workspace_cleaner(
+        mlx_node::qwen4_cuda::release_qsa_paged_workspaces);
+    return true;
+  }();
+  (void)registered;
   uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 32) |
       static_cast<uint32_t>(stream_idx);
-  std::lock_guard<std::mutex> lk(mu);
-  return map->try_emplace(key).first->second;
+  std::lock_guard<std::mutex> lk(reg.mu);
+  return reg.map.try_emplace(key).first->second;
 }
 
 inline array ensure_pool_aligned16(
@@ -669,7 +697,7 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
     const int K_len = base_pos_ + Q_len;
     const int eff_nb = std::min(num_index_blocks_, max_pages * 8);
     const int full_stride = (eff_nb + 7) & ~7;
-    constexpr size_t kTargetScratchFloats = 32 * 1024 * 1024;  // 128 MiB (freed on idle)
+    constexpr size_t kTargetScratchFloats = 64 * 1024 * 1024;  // 256 MiB (resident; freed on unload)
     int q_chunk = (full_stride > 0)
         ? static_cast<int>(kTargetScratchFloats / static_cast<size_t>(full_stride))
         : Q_len;
@@ -692,7 +720,6 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
 
     auto& ws = get_qsa_paged_workspace(
         encoder.device().cuda_device(), stream().index);
-    uint64_t my_gen = 0;
     std::optional<array> block_ids_ref;
     std::optional<array> num_selected_ref;
     std::optional<array> scores_pre_ref;
@@ -704,7 +731,7 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
       ws.ensure_locked(
           Q_len, 0, 0, 0, need_scores_pre, need_tile_blks, need_tile_cmask,
           qt_count, encoder);
-      my_gen = ++ws.use_gen;
+      ++ws.use_gen;
       block_ids_ref = ws.block_ids;
       num_selected_ref = ws.num_selected;
       scores_pre_ref = ws.scores_pre;
@@ -714,16 +741,18 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
         tile_counts_ref = ws.tile_counts;
       }
     }
-    encoder.add_completed_handler([&ws, my_gen]() {
-      std::lock_guard<std::mutex> lk(ws.mu);
-      if (ws.use_gen == my_gen) {
-        ws.release_idle_locked();
-      }
-    });
 
     const array& block_ids = *block_ids_ref;
     const array& num_selected = *num_selected_ref;
     const array& scores = *scores_pre_ref;
+    encoder.add_temporary(block_ids);
+    encoder.add_temporary(num_selected);
+    encoder.add_temporary(scores);
+    if (tile_blks_ref) {
+      encoder.add_temporary(*tile_blks_ref);
+      encoder.add_temporary(*tile_cmask_ref);
+      encoder.add_temporary(*tile_counts_ref);
+    }
 
     auto k_score = cu::jit_kernel(
         encoder.device(), qwen4_qsa_paged_source,
@@ -982,7 +1011,6 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
       int num_lanes,
       int max_pages,
       int mask_mode,
-      int tree_base_pos,
       float scale,
       int top_k_blocks,
       bool all_dense,
@@ -993,7 +1021,6 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
         num_lanes_(num_lanes),
         max_pages_(max_pages),
         mask_mode_(mask_mode),
-        tree_base_pos_(tree_base_pos),
         scale_(scale),
         top_k_blocks_(top_k_blocks),
         all_dense_(all_dense),
@@ -1018,7 +1045,7 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
     // Optional tail inputs in order:
     //   if !all_dense_: iq, index_pool
     //   if !all_dense_ && has_iw_: iw
-    //   if mask_mode_ == 1: tree_mask
+    //   if mask_mode_ == 1: tree_mask, lane_tree_base_pos, lane_tree_len
     //   if has_tree_extra_: extra_index_keys, extra_kv_slots, row_extra_ids,
     //                       row_extra_cnt, tail_mask
     array q = cu::ensure_row_contiguous_aligned<16>(inputs[0], stream(), encoder);
@@ -1055,11 +1082,23 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
       }
     }
     std::optional<array> tree_mask_opt;
+    std::optional<array> lane_tree_base_pos_opt;
+    std::optional<array> lane_tree_len_opt;
     CUdeviceptr tree_mask_ptr = 0;
+    CUdeviceptr lane_tree_base_pos_ptr = 0;
+    CUdeviceptr lane_tree_len_ptr = 0;
     if (mask_mode_ == 1) {
       tree_mask_opt.emplace(
           cu::ensure_row_contiguous_aligned<4>(inputs[idx++], stream(), encoder));
+      lane_tree_base_pos_opt.emplace(
+          cu::ensure_row_contiguous_aligned<4>(inputs[idx++], stream(), encoder));
+      lane_tree_len_opt.emplace(
+          cu::ensure_row_contiguous_aligned<4>(inputs[idx++], stream(), encoder));
       tree_mask_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*tree_mask_opt));
+      lane_tree_base_pos_ptr =
+          reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*lane_tree_base_pos_opt));
+      lane_tree_len_ptr =
+          reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*lane_tree_len_opt));
     }
 
     std::optional<array> extra_index_keys_opt;
@@ -1184,6 +1223,21 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
           }
         });
       }
+      if (block_ids_ref) {
+        encoder.add_temporary(*block_ids_ref);
+        encoder.add_temporary(*num_selected_ref);
+        encoder.add_temporary(*row_is_dense_ref);
+      }
+      if (scores_dec_ref) encoder.add_temporary(*scores_dec_ref);
+      if (topk_cand_scores_ref) {
+        encoder.add_temporary(*topk_cand_scores_ref);
+        encoder.add_temporary(*topk_cand_ids_ref);
+      }
+      if (partial_o_ref) {
+        encoder.add_temporary(*partial_o_ref);
+        encoder.add_temporary(*partial_m_ref);
+        encoder.add_temporary(*partial_l_ref);
+      }
     }
 
     auto mark_ws_outputs = [&]() {
@@ -1266,6 +1320,9 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
         if (has_tree_extra_) {
           encoder.set_input_array(*row_extra_cnt_opt);
         }
+        if (lane_tree_base_pos_opt) {
+          encoder.set_input_array(*lane_tree_base_pos_opt);
+        }
         encoder.set_output_array(cand_scores);
         encoder.set_output_array(cand_ids);
         auto k_topk1 = cu::jit_kernel(
@@ -1277,6 +1334,7 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
         t1args.append(query_ends);
         t1args.append(lane_nb);
         t1args.append<CUdeviceptr>(row_extra_cnt_ptr);
+        t1args.append<CUdeviceptr>(lane_tree_base_pos_ptr);
         t1args.append(cand_scores);
         t1args.append(cand_ids);
         t1args.append<int32_t>(num_lanes_);
@@ -1286,7 +1344,6 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
         t1args.append<int32_t>(top_k_blocks_);
         t1args.append<int32_t>(topk_splits);
         t1args.append<int32_t>(mask_mode_);
-        t1args.append<int32_t>(tree_base_pos_);
         encoder.add_kernel_node_raw(
             k_topk1, dim3(static_cast<uint32_t>(topk_splits), static_cast<uint32_t>(T_tot), 1),
             dim3(256, 1, 1), {}, 0, t1args.args());
@@ -1299,6 +1356,9 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
         encoder.set_input_array(lane_nb);
         if (has_tree_extra_) {
           encoder.set_input_array(*row_extra_cnt_opt);
+        }
+        if (lane_tree_base_pos_opt) {
+          encoder.set_input_array(*lane_tree_base_pos_opt);
         }
         encoder.set_output_array(block_ids);
         encoder.set_output_array(num_selected);
@@ -1314,6 +1374,7 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
         t2args.append(query_ends);
         t2args.append(lane_nb);
         t2args.append<CUdeviceptr>(row_extra_cnt_ptr);
+        t2args.append<CUdeviceptr>(lane_tree_base_pos_ptr);
         t2args.append(block_ids);
         t2args.append(num_selected);
         t2args.append(row_is_dense);
@@ -1324,7 +1385,6 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
         t2args.append<int32_t>(top_k_blocks_);
         t2args.append<int32_t>(topk_splits);
         t2args.append<int32_t>(mask_mode_);
-        t2args.append<int32_t>(tree_base_pos_);
         encoder.add_kernel_node_raw(
             k_topk2, dim3(static_cast<uint32_t>(T_tot), 1, 1),
             dim3(256, 1, 1), {}, 0, t2args.args());
@@ -1335,6 +1395,9 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
         encoder.set_input_array(lane_nb);
         if (has_tree_extra_) {
           encoder.set_input_array(*row_extra_cnt_opt);
+        }
+        if (lane_tree_base_pos_opt) {
+          encoder.set_input_array(*lane_tree_base_pos_opt);
         }
         encoder.set_output_array(block_ids);
         encoder.set_output_array(num_selected);
@@ -1348,6 +1411,7 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
         targs.append(query_ends);
         targs.append(lane_nb);
         targs.append<CUdeviceptr>(row_extra_cnt_ptr);
+        targs.append<CUdeviceptr>(lane_tree_base_pos_ptr);
         targs.append(block_ids);
         targs.append(num_selected);
         targs.append(row_is_dense);
@@ -1356,7 +1420,6 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
         targs.append<int32_t>(score_stride);
         targs.append<int32_t>(top_k_blocks_);
         targs.append<int32_t>(mask_mode_);
-        targs.append<int32_t>(tree_base_pos_);
         encoder.add_kernel_node_raw(
             k_topk, dim3(T_tot, 1, 1), dim3(256, 1, 1), {}, 0, targs.args());
       }
@@ -1392,6 +1455,8 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
     }
     if (tree_mask_opt) {
       encoder.set_input_array(*tree_mask_opt);
+      encoder.set_input_array(*lane_tree_base_pos_opt);
+      encoder.set_input_array(*lane_tree_len_opt);
     }
     if (has_tree_extra_) {
       encoder.set_input_array(*extra_kv_slots_opt);
@@ -1420,6 +1485,8 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
     args.append<CUdeviceptr>(num_sel_ptr);
     args.append<CUdeviceptr>(row_dense_ptr);
     args.append<CUdeviceptr>(tree_mask_ptr);
+    args.append<CUdeviceptr>(lane_tree_base_pos_ptr);
+    args.append<CUdeviceptr>(lane_tree_len_ptr);
     args.append<CUdeviceptr>(extra_kv_slots_ptr);
     args.append<CUdeviceptr>(row_extra_ids_ptr);
     args.append<CUdeviceptr>(row_extra_cnt_ptr);
@@ -1441,7 +1508,6 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
     args.append<int32_t>(num_pool_blocks);
     args.append<int32_t>(num_extra);
     args.append<int32_t>(top_k_blocks_);
-    args.append<int32_t>(tree_base_pos_);
     args.append<float>(scale_log2);
     args.append<int32_t>(num_splits);
     encoder.add_kernel_node_raw(
@@ -1480,7 +1546,7 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
         dynamic_cast<const Qwen4PagedQsaAttentionBatchCuda*>(&other);
     return rhs && num_lanes_ == rhs->num_lanes_ &&
         max_pages_ == rhs->max_pages_ && mask_mode_ == rhs->mask_mode_ &&
-        tree_base_pos_ == rhs->tree_base_pos_ && scale_ == rhs->scale_ &&
+        scale_ == rhs->scale_ &&
         top_k_blocks_ == rhs->top_k_blocks_ && all_dense_ == rhs->all_dense_ &&
         has_iw_ == rhs->has_iw_ && iq_is_qhd_ == rhs->iq_is_qhd_ &&
         has_tree_extra_ == rhs->has_tree_extra_;
@@ -1499,7 +1565,6 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
   int num_lanes_;
   int max_pages_;
   int mask_mode_;
-  int tree_base_pos_;
   float scale_;
   int top_k_blocks_;
   bool all_dense_;
@@ -1903,7 +1968,33 @@ bool validate_iw_layout(const array& iw, int Q_len) {
 }
 
 }  // namespace
+
+void release_all_qsa_paged_workspaces_impl() {
+  auto& reg = qsa_paged_workspace_registry();
+  std::vector<Qwen4QsaPagedWorkspace*> entries;
+  {
+    std::lock_guard<std::mutex> reg_lk(reg.mu);
+    entries.reserve(reg.map.size());
+    for (auto& kv : reg.map) {
+      entries.push_back(&kv.second);
+    }
+  }
+  for (auto* ws : entries) {
+    std::lock_guard<std::mutex> ws_lk(ws->mu);
+    ++ws->use_gen;
+    ws->release_all_locked();
+  }
+}
+
 }  // namespace mlx::core::qwen4_ops
+
+namespace mlx_node::qwen4_cuda {
+
+void release_qsa_paged_workspaces() {
+  mlx::core::qwen4_ops::release_all_qsa_paged_workspaces_impl();
+}
+
+}  // namespace mlx_node::qwen4_cuda
 
 // ============================================================================
 // C ABI Exports
@@ -2159,7 +2250,8 @@ extern "C" mlx_array* mlx_qwen4_paged_qsa_attention_batch_cuda(
     mlx_array* query_ends_h,
     mlx_array* lane_num_blocks_h,
     mlx_array* tree_mask_h,
-    int32_t tree_base_pos,
+    mlx_array* lane_tree_base_pos_h,
+    mlx_array* lane_tree_len_h,
     float scale,
     int32_t top_k_blocks,
     mlx_array* extra_index_keys_h,
@@ -2221,8 +2313,14 @@ extern "C" mlx_array* mlx_qwen4_paged_qsa_attention_batch_cuda(
       return nullptr;
     }
 
-    const int mask_mode = (tree_mask_h != nullptr) ? 1 : 0;
-    if (mask_mode == 1 && tree_base_pos < 0) return nullptr;
+    const int tree_non_null =
+        (tree_mask_h != nullptr ? 1 : 0) +
+        (lane_tree_base_pos_h != nullptr ? 1 : 0) +
+        (lane_tree_len_h != nullptr ? 1 : 0);
+    if (tree_non_null != 0 && tree_non_null != 3) {
+      return nullptr;
+    }
+    const int mask_mode = (tree_non_null == 3) ? 1 : 0;
 
     const int extra_non_null =
         (extra_index_keys_h != nullptr ? 1 : 0) +
@@ -2263,11 +2361,18 @@ extern "C" mlx_array* mlx_qwen4_paged_qsa_attention_batch_cuda(
     }
     if (mask_mode == 1) {
       const auto& tm = *reinterpret_cast<array*>(tree_mask_h);
+      const auto& ltbase = *reinterpret_cast<array*>(lane_tree_base_pos_h);
+      const auto& ltlen = *reinterpret_cast<array*>(lane_tree_len_h);
       if ((tm.dtype() != uint32 && tm.dtype() != int32) || tm.ndim() != 1 ||
-          tm.shape(0) != T_tot) {
+          tm.shape(0) != T_tot || ltbase.dtype() != int32 ||
+          ltbase.ndim() != 1 || ltbase.shape(0) != num_lanes ||
+          ltlen.dtype() != int32 || ltlen.ndim() != 1 ||
+          ltlen.shape(0) != num_lanes) {
         return nullptr;
       }
       inputs.push_back(tm);
+      inputs.push_back(ltbase);
+      inputs.push_back(ltlen);
     }
     if (has_tree_extra) {
       const auto& eik = *reinterpret_cast<array*>(extra_index_keys_h);
@@ -2301,7 +2406,6 @@ extern "C" mlx_array* mlx_qwen4_paged_qsa_attention_batch_cuda(
             num_lanes,
             max_pages,
             mask_mode,
-            tree_base_pos,
             scale,
             top_k_blocks,
             all_dense,
@@ -2563,7 +2667,8 @@ extern "C" mlx_array* mlx_qwen4_paged_qsa_attention_batch_cuda(
     mlx_array* query_ends_h,
     mlx_array* lane_num_blocks_h,
     mlx_array* tree_mask_h,
-    int32_t tree_base_pos,
+    mlx_array* lane_tree_base_pos_h,
+    mlx_array* lane_tree_len_h,
     float scale,
     int32_t top_k_blocks,
     mlx_array* extra_index_keys_h,
@@ -2574,7 +2679,7 @@ extern "C" mlx_array* mlx_qwen4_paged_qsa_attention_batch_cuda(
   (void)q_h; (void)iq_h; (void)iw_h; (void)k_pool_h; (void)v_pool_h;
   (void)index_pool_h; (void)block_table_h; (void)row_to_lane_h;
   (void)query_ends_h; (void)lane_num_blocks_h; (void)tree_mask_h;
-  (void)tree_base_pos; (void)scale; (void)top_k_blocks;
+  (void)lane_tree_base_pos_h; (void)lane_tree_len_h; (void)scale; (void)top_k_blocks;
   (void)extra_index_keys_h; (void)extra_kv_slots_h; (void)row_extra_ids_h;
   (void)row_extra_cnt_h; (void)tail_mask_h;
   return nullptr;

@@ -138,6 +138,23 @@ pub enum TreeExploreHint {
 /// Sanity bounds for wall-clock EMA samples (rejects clock glitches / stalls).
 const MIN_SAMPLE_MS: f64 = 0.05;
 const MAX_SAMPLE_MS: f64 = 60_000.0;
+/// Minimum direct AR (`T = L`) observations in a bucket before disabling the
+/// cold-prior-anchored `ar_floor` in OLS slope fitting (prevents 1-2 lucky fast
+/// AR samples + noisy speculative samples from locking a wave into `[1; L]`).
+const MIN_AR_OBS_FOR_UNANCHORED_SLOPE: u32 = 3;
+/// Outlier rejection & Winsorizing multipliers for `observe_propose`:
+/// - Reject `> 8x` extreme WDDM/OS stalls outright.
+/// - Clamp first sample to `<= 3x` prior and subsequent samples to `<= 2.5x`
+///   `max(current, prior)` so single spikes cannot blow up `propose_ms[L]` while
+///   sustained regime shifts still adapt smoothly.
+const PROPOSE_OUTLIER_REJECT_RATIO: f64 = 8.0;
+const PROPOSE_FIRST_CLAMP_RATIO: f64 = 3.0;
+const PROPOSE_OUTLIER_CLAMP_RATIO: f64 = 2.5;
+/// Outlier rejection & Winsorizing multipliers for `observe_verify_ctx`:
+/// once a cell or peer width in `(bucket, L)` has been observed, reject `> 4x`
+/// WDDM/`pool_grow` stalls outright and Winsorize `2.5x..4x` spikes to `2.5x`.
+const VERIFY_OUTLIER_REJECT_RATIO: f64 = 4.0;
+const VERIFY_OUTLIER_CLAMP_RATIO: f64 = 2.5;
 
 /// Expected number of unique routed experts touched by `total_rows` tokens
 /// under uniform `top_k` routing over `num_experts` experts.
@@ -395,11 +412,21 @@ pub struct WaveCostModel {
     tree_ctx_buckets: [TreeCtxBucket; NUM_TREE_CTX_BUCKETS],
     /// `propose_ms[L]` for `L in 1..=MAX_LANES`.
     propose_ms: [f64; MAX_LANES + 1],
+    /// Direct proposal observation counts per `L in 1..=MAX_LANES`.
+    propose_count: [u32; MAX_LANES + 1],
+    /// Consecutive `[1; L]` pre-propose AR skip waves per `L in 1..=MAX_LANES`
+    /// (used to gently relax elevated `propose_ms[L]` back toward its prior so
+    /// a transient spike can never permanently freeze a wave in AR).
+    ar_skip_streak: [usize; MAX_LANES + 1],
     /// Prior-free proposal EMA (ms) and count for solo Metal trees (`L = 1`).
     lane1_propose_ema_ms: f64,
     lane1_propose_count: u32,
     pending_verify: Option<PendingVerifyWave>,
     pending_propose: Option<(usize, Instant)>,
+    /// Set when `commit_mtp` queues async Design-B checkpoint GPU work so the
+    /// immediately following proposal eval skips `observe_propose` (avoiding
+    /// charging checkpoint GPU drain carryover to `propose_ms[L]`).
+    skip_next_propose_timing: bool,
 }
 
 impl Default for WaveCostModel {
@@ -470,10 +497,13 @@ impl WaveCostModel {
             wave_ctx_buckets: [initial_bucket; NUM_TREE_CTX_BUCKETS],
             tree_ctx_buckets: [TreeCtxBucket::empty(); NUM_TREE_CTX_BUCKETS],
             propose_ms,
+            propose_count: [0; MAX_LANES + 1],
+            ar_skip_streak: [0; MAX_LANES + 1],
             lane1_propose_ema_ms: 0.0,
             lane1_propose_count: 0,
             pending_verify: None,
             pending_propose: None,
+            skip_next_propose_timing: false,
         }
     }
 
@@ -729,25 +759,68 @@ impl WaveCostModel {
         self.propose_ms.get(lanes).copied().unwrap_or(0.0)
     }
 
+    /// Mark that the previous `commit_mtp` queued async checkpoint GPU work so
+    /// the immediately following proposal timing sample is skipped cleanly.
+    pub fn mark_skip_next_propose_timing(&mut self) {
+        self.skip_next_propose_timing = true;
+    }
+
+    /// Track a consecutive `[1; L]` pre-propose AR skip wave for `lanes`. Every
+    /// [`super::AR_RECOVERY_STREAK`] consecutive skips, gently relax an elevated
+    /// `propose_ms[lanes]` back toward `prior_propose_ms_for_backend(lanes, cuda)`
+    /// so a transient spike can never permanently lock a wave into AR.
+    pub fn note_ar_skip_wave(&mut self, lanes: usize) {
+        if !(1..=MAX_LANES).contains(&lanes) {
+            return;
+        }
+        self.ar_skip_streak[lanes] = self.ar_skip_streak[lanes].saturating_add(1);
+        if self.ar_skip_streak[lanes] >= super::AR_RECOVERY_STREAK {
+            self.ar_skip_streak[lanes] = 0;
+            let prior = prior_propose_ms_for_backend(lanes, self.cuda);
+            if self.propose_ms[lanes] > prior {
+                self.propose_ms[lanes] = (1.0 - super::AR_RECOVERY_BLEND) * self.propose_ms[lanes]
+                    + super::AR_RECOVERY_BLEND * prior;
+            }
+        }
+    }
+
     /// Record an observed proposal wall time (ms) for an `L`-lane wave.
     pub fn observe_propose(&mut self, lanes: usize, elapsed_ms: f64) {
+        if std::mem::take(&mut self.skip_next_propose_timing) {
+            return;
+        }
         if !(1..=MAX_LANES).contains(&lanes)
             || !elapsed_ms.is_finite()
             || !(MIN_SAMPLE_MS..=MAX_SAMPLE_MS).contains(&elapsed_ms)
         {
             return;
         }
+        self.ar_skip_streak[lanes] = 0;
+        let prior = prior_propose_ms_for_backend(lanes, self.cuda);
+        let current = self.propose_ms[lanes];
+        let count = self.propose_count[lanes];
+        let ref_ms = current.max(prior).max(MIN_SAMPLE_MS);
+        if elapsed_ms > PROPOSE_OUTLIER_REJECT_RATIO * ref_ms {
+            return;
+        }
+        let clamp_cap = if count == 0 {
+            PROPOSE_FIRST_CLAMP_RATIO * prior
+        } else {
+            PROPOSE_OUTLIER_CLAMP_RATIO * ref_ms
+        };
+        let sample = elapsed_ms.min(clamp_cap);
         let slot = &mut self.propose_ms[lanes];
-        *slot = (1.0 - EMA_ALPHA) * *slot + EMA_ALPHA * elapsed_ms;
+        *slot = (1.0 - EMA_ALPHA) * *slot + EMA_ALPHA * sample;
+        self.propose_count[lanes] = count.saturating_add(1);
         if lanes == 1 {
-            let count = self.lane1_propose_count;
-            let alpha = (1.0 / f64::from(count.saturating_add(1))).max(EMA_ALPHA);
-            self.lane1_propose_ema_ms = if count == 0 {
-                elapsed_ms
+            let l1_count = self.lane1_propose_count;
+            let alpha = (1.0 / f64::from(l1_count.saturating_add(1))).max(EMA_ALPHA);
+            self.lane1_propose_ema_ms = if l1_count == 0 {
+                sample
             } else {
-                (1.0 - alpha) * self.lane1_propose_ema_ms + alpha * elapsed_ms
+                (1.0 - alpha) * self.lane1_propose_ema_ms + alpha * sample
             };
-            self.lane1_propose_count = count.saturating_add(1);
+            self.lane1_propose_count = l1_count.saturating_add(1);
         }
     }
 
@@ -832,11 +905,13 @@ impl WaveCostModel {
         };
         let min_slope = (obs_v_bar / t_bar.max(1.0) * 0.01).max(0.05);
         let mut max_slope = (0.75 * obs_v_bar / t_bar.max(1.0)).max(min_slope);
-        let ar_observed = bucket.obs_count[lanes][lanes] > 0;
+        let ar_observed = bucket.obs_count[lanes][lanes] >= MIN_AR_OBS_FOR_UNANCHORED_SLOPE;
         if !ar_observed && t_bar > (lanes as f64) && prior_bar > MIN_SAMPLE_MS {
-            // Anchor unobserved AR (`T = L`) against the scaled cold-prior ratio
-            // so narrow/noisy wide-only OLS cannot extrapolate `ar_ms` far below
-            // real AR latency and trigger bogus `[1; n]` collapses.
+            // Anchor unobserved or under-sampled AR (`T = L`, `obs_count < 3`)
+            // against the scaled cold-prior ratio so narrow/noisy wide-only OLS
+            // (or 1-2 lucky fast AR samples paired with noisy speculative runs)
+            // cannot extrapolate `ar_ms` far below real AR latency and trigger
+            // bogus `[1; n]` collapses.
             let prior_ar = self.base_prior(lanes, lanes);
             let ar_floor = (obs_v_bar * (prior_ar / prior_bar) * 0.80)
                 .max(0.25 * obs_v_bar)
@@ -901,9 +976,17 @@ impl WaveCostModel {
             };
             row[t] = val.clamp(MIN_SAMPLE_MS, MAX_SAMPLE_MS);
         }
-        for t in 2..=max_rows {
+        // Enforce monotonicity across valid wave widths `lanes..=max_rows`
+        // without letting impossible `t < lanes` line extrapolations overwrite
+        // the measured AR (`t == lanes`) cost, then clamp `t < lanes` downward.
+        for t in (lanes + 1).max(2)..=max_rows {
             if row[t] < row[t - 1] {
                 row[t] = row[t - 1];
+            }
+        }
+        for t in (1..lanes.min(max_rows)).rev() {
+            if row[t] > row[t + 1] {
+                row[t] = row[t + 1];
             }
         }
         row
@@ -959,6 +1042,40 @@ impl WaveCostModel {
             return;
         }
         let bucket_idx = tree_ctx_bucket(ctx_len);
+        let prior_obs = self.base_prior(lanes, total_rows);
+        let (cell_count, cell_ema, expected_from_bucket, any_peer_observed) = {
+            let bucket = &self.wave_ctx_buckets[bucket_idx];
+            let count = bucket.obs_count[lanes][total_rows];
+            let ema = bucket.obs_ema_ms[lanes][total_rows];
+            let expected = bucket.verify_ms[lanes][total_rows];
+            let any_peer =
+                (1..=max_rows).any(|t| t != total_rows && bucket.obs_count[lanes][t] > 0);
+            (count, ema, expected, any_peer)
+        };
+        let elapsed_ms = if cell_count >= 1 {
+            let ref_ms = if cell_count >= 3 {
+                cell_ema
+            } else {
+                cell_ema.max(prior_obs)
+            }
+            .max(MIN_SAMPLE_MS);
+            if elapsed_ms > VERIFY_OUTLIER_REJECT_RATIO * ref_ms {
+                return;
+            }
+            elapsed_ms.min(VERIFY_OUTLIER_CLAMP_RATIO * ref_ms)
+        } else if any_peer_observed {
+            let ref_ms = expected_from_bucket.max(MIN_SAMPLE_MS);
+            if elapsed_ms > VERIFY_OUTLIER_REJECT_RATIO * ref_ms {
+                return;
+            }
+            elapsed_ms.min(VERIFY_OUTLIER_CLAMP_RATIO * ref_ms)
+        } else {
+            let ref_ms = prior_obs.max(MIN_SAMPLE_MS);
+            if elapsed_ms > PROPAGATE_MAX_RATIO * ref_ms {
+                return;
+            }
+            elapsed_ms
+        };
         if lanes == 1 {
             let bucket = &mut self.tree_ctx_buckets[bucket_idx];
             // Only trigger a >35% regime-shift reset against an already-measured
@@ -984,7 +1101,6 @@ impl WaveCostModel {
             bucket.obs_count[total_rows] = b_count.saturating_add(1);
         }
 
-        let prior_obs = self.base_prior(lanes, total_rows);
         let updated = {
             let bucket = &mut self.wave_ctx_buckets[bucket_idx];
             let count = bucket.obs_count[lanes][total_rows];
@@ -1046,6 +1162,7 @@ impl WaveCostModel {
     /// completes at the scheduler's `eval_scheduled_draft_arrays` boundary.
     pub fn start_propose_wave(&mut self, lanes: usize, now: Instant) {
         if (1..=MAX_LANES).contains(&lanes) {
+            self.ar_skip_streak[lanes] = 0;
             self.pending_propose = Some((lanes, now));
         } else {
             self.pending_propose = None;
@@ -1055,6 +1172,7 @@ impl WaveCostModel {
     /// Clear any pending proposal timer (e.g. on eval error, retry, release, or reset).
     pub fn clear_pending_propose(&mut self) {
         self.pending_propose = None;
+        self.skip_next_propose_timing = false;
     }
 
     /// Complete the in-flight lazy proposal wave at the scheduler's draft eval
@@ -1063,6 +1181,9 @@ impl WaveCostModel {
         let Some((lanes, started_at)) = self.pending_propose.take() else {
             return;
         };
+        if std::mem::take(&mut self.skip_next_propose_timing) {
+            return;
+        }
         let elapsed_ms = now.saturating_duration_since(started_at).as_secs_f64() * 1e3;
         self.observe_propose(lanes, elapsed_ms);
     }
@@ -1089,6 +1210,10 @@ impl WaveCostModel {
         now: Instant,
     ) {
         self.pending_propose = None;
+        // Any async checkpoint carryover from the prior commit is drained by
+        // this verify wave even if the wave skipped proposing (AR or All-SAM),
+        // so never let the skip flag leak across an entire wave.
+        self.skip_next_propose_timing = false;
         let max_rows = Self::storage_max_rows_for_lanes(actual_lanes);
         if (1..=MAX_LANES).contains(&actual_lanes)
             && (actual_lanes..=max_rows).contains(&actual_total_rows)
@@ -1369,5 +1494,277 @@ impl WaveCostModel {
         }
 
         best.into_iter().map(|d| d + 1).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn lane(
+        kept: [f64; DRAFT_VERIFY_ROWS - 1],
+        cap: usize,
+        adaptive: bool,
+    ) -> WaveLaneSpec<'static> {
+        WaveLaneSpec {
+            kept,
+            confidence: None,
+            cap,
+            adaptive,
+        }
+    }
+
+    #[test]
+    fn observe_propose_winsorizes_spikes_and_rejects_extreme_stalls() {
+        let mut model = WaveCostModel::with_moe_cuda(256, 8);
+        let prior_l4 = prior_propose_ms_for_backend(4, true); // 8.4 ms
+        assert!((model.propose_cost(4) - prior_l4).abs() < 1e-9);
+
+        // Extreme >8x WDDM stall (500ms vs 8.4ms) is rejected outright.
+        model.observe_propose(4, 500.0);
+        assert!(
+            (model.propose_cost(4) - prior_l4).abs() < 1e-9,
+            "extreme WDDM stall must be rejected outright, got {:.2}",
+            model.propose_cost(4)
+        );
+        assert_eq!(model.propose_count[4], 0);
+
+        // Initial sample spike (50ms, between 3x and 8x prior) is capped to 3.0 * prior.
+        model.observe_propose(4, 50.0);
+        let expected_first = (1.0 - EMA_ALPHA) * prior_l4 + EMA_ALPHA * (3.0 * prior_l4);
+        assert!(
+            (model.propose_cost(4) - expected_first).abs() < 1e-9,
+            "first propose sample must clamp to 3x prior: got {:.3} vs {:.3}",
+            model.propose_cost(4),
+            expected_first
+        );
+        assert_eq!(model.propose_count[4], 1);
+
+        // Subsequent sample spike (45ms) is Winsorized to 2.5 * max(current, prior).
+        let before = model.propose_cost(4);
+        model.observe_propose(4, 45.0);
+        let expected_second = (1.0 - EMA_ALPHA) * before + EMA_ALPHA * (2.5 * before.max(prior_l4));
+        assert!(
+            (model.propose_cost(4) - expected_second).abs() < 1e-9,
+            "subsequent propose spike must Winsorize to 2.5x ref: got {:.3} vs {:.3}",
+            model.propose_cost(4),
+            expected_second
+        );
+    }
+
+    #[test]
+    fn observe_verify_ctx_rejects_and_clamps_wddm_and_pool_grow_stalls() {
+        let mut model = WaveCostModel::with_moe_cuda(256, 8);
+        let ctx = 40_000;
+        let prior_4_16 = prior_verify_ms_for_backend(4, 16, 256, 8, true); // 63.7 ms
+
+        // 1. Cold-start extreme >8x pool_grow/WDDM hang (2000ms) is rejected outright.
+        model.observe_verify_ctx(4, 16, 2_000.0, ctx);
+        assert!(
+            (model.verify_cost_for_ctx(4, 16, ctx) - prior_4_16).abs() < 1e-9,
+            "cold-start >8x stall must be rejected, got {:.2}",
+            model.verify_cost_for_ctx(4, 16, ctx)
+        );
+
+        // 2. Establish clean peer timings at T=8 (50ms) and T=16 (66ms).
+        for _ in 0..4 {
+            model.observe_verify_ctx(4, 8, 50.0, ctx);
+            model.observe_verify_ctx(4, 16, 66.0, ctx);
+        }
+
+        // 3. Existing cell extreme >4x stall (400ms on T=16 where ema=66ms) is rejected.
+        let before_16 = model.verify_cost_for_ctx(4, 16, ctx);
+        model.observe_verify_ctx(4, 16, 400.0, ctx);
+        assert!(
+            (model.verify_cost_for_ctx(4, 16, ctx) - before_16).abs() < 1e-9,
+            "existing cell >4x stall must be rejected, got {:.2} vs {:.2}",
+            model.verify_cost_for_ctx(4, 16, ctx),
+            before_16
+        );
+
+        // 4. First-time interior width (T=10, peer-predicted ~54ms) hit by >4x stall (600ms)
+        //    is rejected outright so monotonic clamp never poisons T=10..=16!
+        let before_10 = model.verify_cost_for_ctx(4, 10, ctx);
+        model.observe_verify_ctx(4, 10, 600.0, ctx);
+        assert!(
+            (model.verify_cost_for_ctx(4, 10, ctx) - before_10).abs() < 1e-9,
+            "peer-observed new width >4x stall must be rejected"
+        );
+        assert!(
+            (model.verify_cost_for_ctx(4, 16, ctx) - before_16).abs() < 1e-9,
+            "peer-observed new width >4x stall must never poison wider widths via monotonic clamp"
+        );
+
+        // 5. Moderate 3.3x stall at newly visited T=10 (180ms vs ~54ms expected) is Winsorized
+        //    to <= 2.5x expected (~135ms) rather than stored raw at 180ms.
+        model.observe_verify_ctx(4, 10, 180.0, ctx);
+        assert!(
+            model.verify_cost_for_ctx(4, 10, ctx) <= 2.5 * before_10 + 1e-6,
+            "moderate stall at new width must clamp to <= 2.5x peer estimate: got {:.2} vs {:.2}",
+            model.verify_cost_for_ctx(4, 10, ctx),
+            2.5 * before_10
+        );
+    }
+
+    #[test]
+    fn skip_next_propose_timing_ignores_checkpoint_carryover_without_leaking_timer() {
+        let mut model = WaveCostModel::with_moe_cuda(256, 8);
+        let initial = model.propose_cost(4);
+        let t0 = Instant::now();
+
+        // Commit queued async checkpoint -> next lazy propose eval carries over
+        // checkpoint drain (40ms), must be skipped while clearing `pending_propose`.
+        model.mark_skip_next_propose_timing();
+        model.start_propose_wave(4, t0);
+        model.complete_propose_wave(t0 + Duration::from_millis(40));
+        assert_eq!(model.propose_cost(4), initial);
+        assert!(model.pending_propose.is_none());
+        assert!(!model.skip_next_propose_timing);
+
+        // A second `complete_propose_wave` is a no-op (timer was cleared).
+        model.complete_propose_wave(t0 + Duration::from_millis(12));
+        assert_eq!(model.propose_cost(4), initial);
+
+        // Next wave's normal proposal (10ms) IS recorded cleanly.
+        model.start_propose_wave(4, t0);
+        model.complete_propose_wave(t0 + Duration::from_millis(10));
+        assert!(model.propose_cost(4) > initial);
+
+        // Direct `observe_propose` also honors one-shot `skip_next_propose_timing`.
+        let after_normal = model.propose_cost(4);
+        model.mark_skip_next_propose_timing();
+        model.observe_propose(4, 20.0);
+        assert_eq!(model.propose_cost(4), after_normal);
+        assert!(!model.skip_next_propose_timing);
+
+        // If a wave skips proposing (e.g. AR or All-SAM), `start_verify_wave_ctx`
+        // clears the flag so it never bleeds into the wave after next.
+        model.mark_skip_next_propose_timing();
+        model.start_verify_wave_ctx(4, 4, 1024, t0);
+        assert!(!model.skip_next_propose_timing);
+    }
+
+    #[test]
+    fn ar_skip_recovery_relaxes_elevated_propose_ms_and_breaks_lock_in() {
+        let mut model = WaveCostModel::with_moe_cuda(256, 8);
+        let prior = prior_propose_ms_for_backend(4, true); // 8.4 ms
+        // Simulate artificially elevated `propose_ms[4]` above break-even.
+        model.propose_ms[4] = 45.0;
+        let moderate = [0.55, 0.50, 0.45, 0.40, 0.35, 0.30, 0.25];
+        let wave: Vec<_> = (0..4).map(|_| lane(moderate, 7, true)).collect();
+
+        assert_eq!(
+            model.select_wave_rows(&wave),
+            vec![1, 1, 1, 1],
+            "elevated propose_ms=45ms should initially trigger [1; 4] AR skip"
+        );
+
+        // Repeating AR skips decays `propose_ms[4]` toward `prior` every AR_RECOVERY_STREAK
+        // cycles until speculation automatically recovers!
+        let mut recovered = false;
+        for _ in 0..(super::super::AR_RECOVERY_STREAK * 4) {
+            model.note_ar_skip_wave(4);
+            let rows = model.select_wave_rows(&wave);
+            if rows.iter().any(|&r| r >= 2) {
+                recovered = true;
+                break;
+            }
+        }
+        assert!(
+            recovered,
+            "AR skip recovery must relax elevated propose_ms ({:.2}ms -> prior {:.2}ms) and resume speculation",
+            model.propose_cost(4),
+            prior
+        );
+        assert!(model.propose_cost(4) >= prior);
+
+        // Must never inflate a fast `propose_ms` that is already below `prior`.
+        model.propose_ms[4] = 3.0;
+        for _ in 0..(super::super::AR_RECOVERY_STREAK * 2) {
+            model.note_ar_skip_wave(4);
+        }
+        assert_eq!(model.propose_cost(4), 3.0);
+    }
+
+    #[test]
+    fn ar_floor_requires_at_least_three_ar_observations_before_disabling() {
+        let mut model = WaveCostModel::with_moe_cuda(256, 8);
+        let ctx = 40_000;
+        let moderate = [0.60, 0.55, 0.50, 0.45, 0.40, 0.35, 0.30];
+        let wave: Vec<_> = (0..4).map(|_| lane(moderate, 7, true)).collect();
+
+        // Observe wide widths cleanly (T=12: 70ms, T=16: 90ms).
+        for _ in 0..4 {
+            model.observe_verify_ctx(4, 12, 70.0, ctx);
+            model.observe_verify_ctx(4, 16, 90.0, ctx);
+        }
+
+        // Inject 1 fast noisy AR observation (T=4: 22ms) -> obs_count == 1 < 3,
+        // so `ar_floor` stays active and does NOT collapse the wave to [1; 4]!
+        model.observe_verify_ctx(4, 4, 22.0, ctx);
+        let ar_after_1 = model.effective_verify_cost_for_ctx(4, 4, ctx);
+        let rows_after_1 = model.select_wave_rows_for_ctx(&wave, ctx);
+        assert!(
+            ar_after_1 > 35.0,
+            "1 fast AR sample must keep ar_floor active: got ar={ar_after_1:.2}ms"
+        );
+        assert!(
+            rows_after_1.iter().all(|&r| r >= 2),
+            "1 fast AR sample must not collapse wave to [1; 4], got {rows_after_1:?}"
+        );
+
+        // 2 fast AR samples: `ar_floor` still keeps OLS slope bounded (obs_count == 2 < 3).
+        model.observe_verify_ctx(4, 4, 22.0, ctx);
+        let ar_after_2 = model.effective_verify_cost_for_ctx(4, 4, ctx);
+        assert!(
+            ar_after_2 > 28.0,
+            "2 fast AR samples must still blend with ar_floor-bounded line: got {ar_after_2:.2}ms"
+        );
+
+        // 3rd genuine AR observation (`obs_count == 3 >= MIN_AR_OBS_FOR_UNANCHORED_SLOPE`)
+        // disables `ar_floor` cleanly and trusts the measured 22ms AR baseline.
+        model.observe_verify_ctx(4, 4, 22.0, ctx);
+        let ar_after_3 = model.effective_verify_cost_for_ctx(4, 4, ctx);
+        assert!(
+            (ar_after_3 - 22.0).abs() < 1.0,
+            "3+ AR observations must disable ar_floor and track true AR 22ms, got {ar_after_3:.2}ms"
+        );
+    }
+
+    #[test]
+    fn mixed_wave_sunk_selection_avoids_double_charging_propose_cost() {
+        let model = WaveCostModel::with_moe_cuda(256, 8);
+        let hot = [0.95, 0.92, 0.90, 0.88, 0.86, 0.84, 0.82];
+        let borderline = [0.35, 0.30, 0.25, 0.20, 0.15, 0.10, 0.05];
+        let wave = vec![lane(hot, 7, true), lane(borderline, 7, true)];
+
+        // Pre-propose (`sunk = false`) decides the wave should draft (not [1, 1]),
+        // because lane 0 is hot.
+        let pre = model.select_wave_rows(&wave);
+        assert!(
+            pre.iter().any(|&r| r >= 2),
+            "pre-propose gate should not skip wave with hot lane 0: {pre:?}"
+        );
+
+        // Once `propose_with_batched` has executed, sunk-cost selection never drops
+        // below `pre` and keeps at least as many total rows (no double-charging propose_ms).
+        let sunk = model.select_wave_rows_sunk(&wave);
+        assert!(
+            sunk.iter().sum::<usize>() >= pre.iter().sum::<usize>(),
+            "sunk selection ({sunk:?}) must never keep fewer rows than pre-propose ({pre:?})"
+        );
+
+        // With slightly higher propose_ms (still passing pre-propose due to hot lane 0),
+        // sunk selection strictly improves borderline lane 1 vs reusing `pre_rows`.
+        let mut higher_prop = WaveCostModel::with_moe_cuda(256, 8);
+        higher_prop.propose_ms[2] = 18.0;
+        let pre2 = higher_prop.select_wave_rows(&wave);
+        let sunk2 = higher_prop.select_wave_rows_sunk(&wave);
+        assert!(pre2[0] >= 2, "hot lane keeps wave active: {pre2:?}");
+        assert!(
+            sunk2.iter().sum::<usize>() >= pre2.iter().sum::<usize>(),
+            "sunk selection ({sunk2:?}) avoids double-charging propose_ms vs pre ({pre2:?})"
+        );
     }
 }

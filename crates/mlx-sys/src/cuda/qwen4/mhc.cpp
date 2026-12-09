@@ -281,7 +281,7 @@ class Qwen4HcDownActCuda final : public Primitive {
             static_cast<uint32_t>(inj_mode_ != 0 ? (rank_ + 4) : rank_);
         encoder.add_kernel_node_raw(
             fn, dim3(grid_x, 1, 1), dim3(32, 4, 1), {}, 0, args.args());
-      } else if (M <= 16) {
+      } else if (M <= 64) {
         static constexpr const char* kBf16Mma[2][4] = {
             {
                 "qwen4_hc_down_act_bf16_mma_cuda<8192, 256, 0>",
@@ -334,7 +334,7 @@ class Qwen4HcDownActCuda final : public Primitive {
         cu::ensure_row_contiguous_aligned<16>(inputs[3], stream(), encoder);
 
     const bool use_q8_prefill =
-        ((w_dim_ == 8192 || w_dim_ == 10240) && M > 16);
+        ((w_dim_ == 8192 || w_dim_ == 10240) && M > 64);
 
     encoder.set_input_array(normed);
     encoder.set_input_array(w_down);
@@ -549,7 +549,7 @@ class Qwen4HcUpMixCuda final : public UnaryPrimitive {
             dim3(32, 4, 1), {}, 0, args.args());
         return;
       }
-      if (M > 16) {
+      if (M > 32) {
         static constexpr const char* kBf16UpPrefill[2] = {
             "qwen4_hc_up_mix_bf16_prefill_cuda<2048, 256>",
             "qwen4_hc_up_mix_bf16_prefill_cuda<2560, 320>",

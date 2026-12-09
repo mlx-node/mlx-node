@@ -809,9 +809,9 @@ pub fn prefill_scratch_with_tiled(
         (per_tok, win)
     };
     let qsa = if tiled_cuda_qsa {
-        // Mirror `qsa_paged.cpp` (`kTargetScratchFloats = 32M`, `q_chunk` in `64..=t`,
+        // Mirror `qsa_paged.cpp` (`kTargetScratchFloats = 64M`, `q_chunk` in `64..=t`,
         // `bucket_elems(need_scores_pre, 2M, 1M)`).
-        const TARGET_SCRATCH_FLOATS: u64 = 32 * 1024 * 1024;
+        const TARGET_SCRATCH_FLOATS: u64 = 64 * 1024 * 1024;
         const BUCKET_MIN_FLOATS: u64 = 2 * 1024 * 1024;
         const BUCKET_STEP_FLOATS: u64 = 1024 * 1024;
         let full_stride = blocks.max(1).next_multiple_of(8);

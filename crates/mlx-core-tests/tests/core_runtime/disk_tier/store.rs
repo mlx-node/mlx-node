@@ -697,3 +697,127 @@ fn block_chain_zero_clone_matches_padded_reference_and_with_chain_lookup() {
         store.deepest_accepted_within(prompt, BS as usize * 3, |id| id != id2)
     );
 }
+
+#[test]
+fn deepest_first_and_tip_hash_short_circuit_handles_collisions_and_skips_shallower_memcmp() {
+    let fx = Fixture::new();
+    let mut store = Store::new(BS);
+    let a = lineage(1, 500);
+    let mut ancestor_ids = Vec::new();
+    // Insert 20 ancestors in ascending depth order (16..=320) plus 10 unrelated lineages.
+    for blocks in 1..=20 {
+        let depth = blocks * BS as usize;
+        let id = store
+            .insert(
+                Lineage::text(&a[..depth], 0),
+                fx.state(&format!("a{depth}")),
+                StateClass::Ordinary,
+            )
+            .unwrap()
+            .id;
+        ancestor_ids.push((depth, id));
+    }
+    for seed in 10..20 {
+        let other = lineage(seed, 128);
+        store
+            .insert(
+                Lineage::text(&other, 0),
+                fx.state(&format!("other{seed}")),
+                StateClass::Ordinary,
+            )
+            .unwrap();
+    }
+
+    let prompt = Lineage::text(&a[..400], 0);
+    let chain = store.compute_chain(prompt);
+
+    // 1. lookup() verifies ONLY the single deepest candidate (1 instead of 20).
+    store.reset_verify_calls_for_test();
+    let hit = store.lookup(prompt).expect("must find deepest ancestor");
+    assert_eq!(hit.depth, 320);
+    assert_eq!(hit.id, ancestor_ids.last().unwrap().1);
+    assert_eq!(
+        store.verify_calls_for_test(),
+        1,
+        "lookup must verify only the deepest matching candidate"
+    );
+
+    // 2. deepest_accepted_within_with_chain() verifies 1 candidate when deepest is accepted,
+    //    and 2 candidates when deepest is refused.
+    let deepest_id = ancestor_ids[19].1;
+    let second_deepest_id = ancestor_ids[18].1;
+    store.reset_verify_calls_for_test();
+    let hit = store
+        .deepest_accepted_within_with_chain(prompt, &chain, usize::MAX, |_| true)
+        .expect("must accept deepest");
+    assert_eq!(hit.id, deepest_id);
+    assert_eq!(store.verify_calls_for_test(), 1);
+
+    store.reset_verify_calls_for_test();
+    let hit = store
+        .deepest_accepted_within_with_chain(prompt, &chain, usize::MAX, |id| id != deepest_id)
+        .expect("must fall back to second deepest");
+    assert_eq!(hit.id, second_deepest_id);
+    assert_eq!(hit.depth, 304);
+    assert_eq!(store.verify_calls_for_test(), 2);
+
+    // 3. Forged deeper hash collisions (both full-chain and tip-hash-only) must
+    //    NEVER be offered to `accept` and must fall through to the real depth-320 match.
+    let fake_full = lineage(91, 336);
+    let fake_full_idx = store.bytes().entries;
+    let fake_full_id = store
+        .insert(
+            Lineage::text(&fake_full, 0),
+            fx.state("fake_full_336"),
+            StateClass::Ordinary,
+        )
+        .unwrap()
+        .id;
+    store.set_entry_chain_for_test(fake_full_idx, chain[..(336 / BS as usize)].to_vec());
+
+    let fake_tip = lineage(92, 352);
+    let fake_tip_idx = store.bytes().entries;
+    let fake_tip_id = store
+        .insert(
+            Lineage::text(&fake_tip, 0),
+            fx.state("fake_tip_352"),
+            StateClass::Ordinary,
+        )
+        .unwrap()
+        .id;
+    let mut forged_tip_chain = store.chain(Lineage::text(&fake_tip, 0));
+    *forged_tip_chain.last_mut().unwrap() = chain[(352 / BS as usize) - 1];
+    store.set_entry_chain_for_test(fake_tip_idx, forged_tip_chain);
+
+    // Also add an empty-chain entry to verify `blocks == 0` never panics/underflows.
+    let empty_chain_idx = store.bytes().entries;
+    store
+        .insert(
+            Lineage::text(&lineage(93, 368), 0),
+            fx.state("empty_chain_368"),
+            StateClass::Ordinary,
+        )
+        .unwrap();
+    store.set_entry_chain_for_test(empty_chain_idx, Vec::new());
+
+    assert_eq!(
+        store.lookup(prompt).map(|h| (h.id, h.depth)),
+        Some((deepest_id, 320))
+    );
+
+    let mut offered = Vec::new();
+    let hit = store
+        .deepest_accepted_within_with_chain(prompt, &chain, usize::MAX, |id| {
+            offered.push(id);
+            true
+        })
+        .expect("must fall through colliding entries to real depth-320 match");
+    assert_eq!((hit.id, hit.depth), (deepest_id, 320));
+    assert_eq!(
+        offered,
+        vec![deepest_id],
+        "colliding deeper entries must never be offered to accept"
+    );
+    assert!(!offered.contains(&fake_full_id));
+    assert!(!offered.contains(&fake_tip_id));
+}

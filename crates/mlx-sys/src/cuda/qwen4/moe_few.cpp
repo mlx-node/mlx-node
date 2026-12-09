@@ -109,6 +109,18 @@ class Qwen4MoeFewCuda final : public UnaryPrimitive {
     const array& x_scales = *x_scales_ref;
     const array& x_sums = *x_sums_ref;
     const array& mid = *mid_ref;
+    encoder.add_temporary(xq);
+    encoder.add_temporary(x_scales);
+    encoder.add_temporary(x_sums);
+    encoder.add_temporary(mid);
+    if (down_pairs_ref) encoder.add_temporary(*down_pairs_ref);
+    if (shared_mid_ref) encoder.add_temporary(*shared_mid_ref);
+    if (unique_experts_ref) {
+      encoder.add_temporary(*unique_experts_ref);
+      encoder.add_temporary(*bucket_offsets_ref);
+      encoder.add_temporary(*pair_indices_ref);
+      encoder.add_temporary(*num_unique_ref);
+    }
     const std::optional<array>& unique_experts = unique_experts_ref;
     const std::optional<array>& bucket_offsets = bucket_offsets_ref;
     const std::optional<array>& pair_indices = pair_indices_ref;

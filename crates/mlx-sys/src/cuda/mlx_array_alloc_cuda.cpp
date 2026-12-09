@@ -2,14 +2,17 @@
 // helpers.
 
 #include "mlx_common.h"
+#include "cuda/cuda_workspace_registry.h"
 
 #ifdef MLX_NODE_CUDA_ENABLED
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <set>
 #include <utility>
 #include "mlx/backend/cuda/allocator.h"
 #include "mlx/backend/cuda/cuda.h"
@@ -1150,9 +1153,619 @@ bool execute_batched_kv_h2d(int dev_idx,
   }
   return true;
 }
+
+// ============================================================================
+// Process-wide CUDA static workspace cleaner registry
+// ============================================================================
+struct WorkspaceCleanerRegistry {
+  std::mutex mu;
+  std::vector<void (*)()> cleaners;
+};
+
+WorkspaceCleanerRegistry& workspace_cleaner_registry() {
+  // Intentionally leaked so static teardown never races CUDA/driver unload.
+  static auto* reg = new WorkspaceCleanerRegistry();
+  return *reg;
+}
+
+// ============================================================================
+// CUDA Virtual Memory Management (VMM) zero-copy KV planes
+// ============================================================================
+constexpr size_t kVmmMaxChunkBytes = size_t{16} << 20;
+
+inline size_t align_up_vmm(size_t n, size_t align) noexcept {
+  if (align == 0 || n == 0) {
+    return 0;
+  }
+  const size_t rem = n % align;
+  if (rem == 0) {
+    return n;
+  }
+  const size_t pad = align - rem;
+  if (n > std::numeric_limits<size_t>::max() - pad) {
+    return 0;
+  }
+  return n + pad;
+}
+
+inline size_t vmm_max_chunk_bytes(size_t gran_min) noexcept {
+  if (gran_min == 0) {
+    return 0;
+  }
+  if (kVmmMaxChunkBytes <= gran_min) {
+    return gran_min;
+  }
+  return (kVmmMaxChunkBytes / gran_min) * gran_min;
+}
+
+bool parse_kv_shape(const int64_t* shape,
+                    size_t ndim,
+                    int32_t dtype_code,
+                    mlx::core::Shape& out_shape,
+                    mlx::core::Dtype& out_dtype,
+                    size_t& out_bytes) {
+  if (ndim == 0 || shape == nullptr || !known_dtype_code(dtype_code)) {
+    return false;
+  }
+  const auto dtype = to_mlx_dtype(dtype_code);
+  mlx::core::Shape target;
+  target.reserve(ndim);
+  size_t numel = 1;
+  for (size_t i = 0; i < ndim; ++i) {
+    if (shape[i] <= 0 ||
+        shape[i] > std::numeric_limits<mlx::core::ShapeElem>::max()) {
+      return false;
+    }
+    const size_t d = static_cast<size_t>(shape[i]);
+    if (numel > std::numeric_limits<size_t>::max() / d) {
+      return false;
+    }
+    numel *= d;
+    target.push_back(static_cast<mlx::core::ShapeElem>(shape[i]));
+  }
+  if (numel == 0 || numel > std::numeric_limits<size_t>::max() / dtype.size()) {
+    return false;
+  }
+  const size_t bytes = numel * dtype.size();
+  if (bytes == 0) {
+    return false;
+  }
+  out_shape = std::move(target);
+  out_dtype = dtype;
+  out_bytes = bytes;
+  return true;
+}
+
+struct CudaVmmProbe {
+  bool supported{false};
+  size_t gran_min{0};
+  int dev{0};
+};
+
+const CudaVmmProbe& probe_cuda_vmm() {
+  static const CudaVmmProbe result = []() -> CudaVmmProbe {
+    CudaVmmProbe p{};
+    if (!mlx::core::cu::is_available()) {
+      return p;
+    }
+    const int dev_idx =
+        mlx::core::default_stream(mlx::core::Device::gpu).device.index;
+    mlx::core::cu::device(dev_idx).make_current();
+    // Ensure CUDA primary context is initialized before driver VMM queries.
+    if (cudaFree(nullptr) != cudaSuccess) {
+      cudaGetLastError();
+      return p;
+    }
+    CUdevice cu_dev = 0;
+    if (cuDeviceGet(&cu_dev, dev_idx) != CUDA_SUCCESS) {
+      return p;
+    }
+    int vmm_supported = 0;
+    if (cuDeviceGetAttribute(
+            &vmm_supported,
+            CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED,
+            cu_dev) != CUDA_SUCCESS ||
+        vmm_supported == 0) {
+      return p;
+    }
+    CUmemAllocationProp prop{};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = dev_idx;
+    size_t gran = 0;
+    if (cuMemGetAllocationGranularity(
+            &gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS ||
+        gran == 0) {
+      return p;
+    }
+    p.supported = true;
+    p.gran_min = gran;
+    p.dev = dev_idx;
+    return p;
+  }();
+  return result;
+}
+
+bool vmm_disabled_by_env() noexcept {
+  const char* env = std::getenv("MLX_CUDA_KV_VMM");
+  return env != nullptr && std::strcmp(env, "0") == 0;
+}
+
+constexpr int32_t kVmmFaultAllocSync = 1;
+constexpr int32_t kVmmFaultUnmap = 2;
+constexpr int32_t kVmmFaultSetAccess = 4;
+thread_local int32_t g_vmm_test_fault = 0;
+
+struct VmmChunk {
+  CUmemGenericAllocationHandle handle{0};
+  size_t offset{0};
+  size_t size{0};
+  bool access_set{true};
+};
+
+struct CudaVmmPlane {
+  std::mutex mu;
+  int dev{0};
+  CUdeviceptr base{0};
+  size_t va_size{0};
+  size_t max_bytes{0};
+  size_t gran_min{0};
+  size_t max_chunk_bytes{0};
+  std::vector<VmmChunk> chunks;
+  size_t mapped_bytes{0};
+  size_t logical_bytes{0};
+  size_t target_mapped_bytes{0};
+  std::multiset<size_t> active_view_bytes;
+
+  ~CudaVmmPlane() noexcept {
+    if (base == 0) {
+      return;
+    }
+    try {
+      bool sync_ok = true;
+      {
+        auto& s = cuda_alloc_stream();
+        std::lock_guard<std::mutex> slock(s.mu);
+        if (s.kv_alloc_pending && s.stream != nullptr) {
+          mlx::core::cu::device(s.dev).make_current();
+          cudaError_t sync_err = cudaStreamSynchronize(s.stream);
+          if (sync_err == cudaSuccess) {
+            s.kv_alloc_pending = false;
+          } else {
+            sync_ok = false;
+            std::fprintf(
+                stderr,
+                "[MLX] mlx_cuda_kv_vmm: ~CudaVmmPlane alloc stream sync failed: %s\n",
+                cudaGetErrorString(sync_err));
+          }
+        }
+      }
+      if (!sync_ok) {
+        return;
+      }
+      mlx::core::cu::device(dev).make_current();
+      while (!chunks.empty()) {
+        const VmmChunk c = chunks.back();
+        CUresult unmap_rc = cuMemUnmap(base + c.offset, c.size);
+        if (unmap_rc != CUDA_SUCCESS) {
+          const char* err_str = nullptr;
+          cuGetErrorString(unmap_rc, &err_str);
+          std::fprintf(
+              stderr,
+              "[MLX] mlx_cuda_kv_vmm: ~CudaVmmPlane cuMemUnmap(%zu) failed: %s\n",
+              c.size, err_str ? err_str : "unknown");
+          return;
+        }
+        chunks.pop_back();
+        mapped_bytes = c.offset;
+        CUresult rel_rc = cuMemRelease(c.handle);
+        if (rel_rc != CUDA_SUCCESS) {
+          const char* err_str = nullptr;
+          cuGetErrorString(rel_rc, &err_str);
+          std::fprintf(
+              stderr,
+              "[MLX] mlx_cuda_kv_vmm: ~CudaVmmPlane cuMemRelease(%zu) failed: %s\n",
+              c.size, err_str ? err_str : "unknown");
+        }
+      }
+      CUresult free_rc = cuMemAddressFree(base, va_size);
+      if (free_rc != CUDA_SUCCESS) {
+        const char* err_str = nullptr;
+        cuGetErrorString(free_rc, &err_str);
+        std::fprintf(
+            stderr,
+            "[MLX] mlx_cuda_kv_vmm: ~CudaVmmPlane cuMemAddressFree(%zu) failed: %s\n",
+            va_size, err_str ? err_str : "unknown");
+      }
+      base = 0;
+    } catch (...) {
+    }
+  }
+
+  void rollback_chunks_locked(size_t keep_count) noexcept {
+    if (chunks.size() <= keep_count) {
+      return;
+    }
+    try {
+      mlx::core::cu::device(dev).make_current();
+    } catch (...) {
+      std::fprintf(
+          stderr,
+          "[MLX] mlx_cuda_kv_vmm: rollback make_current failed; retaining %zu chunk(s)\n",
+          chunks.size() - keep_count);
+      return;
+    }
+    while (chunks.size() > keep_count) {
+      const VmmChunk c = chunks.back();
+      CUresult unmap_rc = (g_vmm_test_fault & kVmmFaultUnmap) != 0
+          ? CUDA_ERROR_UNKNOWN
+          : cuMemUnmap(base + c.offset, c.size);
+      if (unmap_rc != CUDA_SUCCESS) {
+        const char* err_str = nullptr;
+        cuGetErrorString(unmap_rc, &err_str);
+        std::fprintf(
+            stderr,
+            "[MLX] mlx_cuda_kv_vmm: rollback cuMemUnmap(%zu) failed: %s\n",
+            c.size, err_str ? err_str : "unknown");
+        break;
+      }
+      chunks.pop_back();
+      mapped_bytes = c.offset;
+      CUresult rel_rc = cuMemRelease(c.handle);
+      if (rel_rc != CUDA_SUCCESS) {
+        const char* err_str = nullptr;
+        cuGetErrorString(rel_rc, &err_str);
+        std::fprintf(
+            stderr,
+            "[MLX] mlx_cuda_kv_vmm: rollback cuMemRelease(%zu) failed: %s\n",
+            c.size, err_str ? err_str : "unknown");
+      }
+    }
+  }
+
+  void reclaim_tail_locked() noexcept {
+    const size_t max_view = active_view_bytes.empty()
+        ? 0
+        : *active_view_bytes.rbegin();
+    const size_t keep_bytes = std::max(target_mapped_bytes, max_view);
+    bool synced_alloc_stream = false;
+    while (!chunks.empty() && chunks.back().offset >= keep_bytes) {
+      if (!synced_alloc_stream) {
+        try {
+          auto& s = cuda_alloc_stream();
+          std::lock_guard<std::mutex> slock(s.mu);
+          if (s.kv_alloc_pending && s.stream != nullptr) {
+            mlx::core::cu::device(s.dev).make_current();
+            cudaError_t sync_err = (g_vmm_test_fault & kVmmFaultAllocSync) != 0
+                ? cudaErrorUnknown
+                : cudaStreamSynchronize(s.stream);
+            if (sync_err != cudaSuccess) {
+              std::fprintf(
+                  stderr,
+                  "[MLX] mlx_cuda_kv_vmm: pre-unmap alloc stream sync failed: %s\n",
+                  cudaGetErrorString(sync_err));
+              return;
+            }
+            s.kv_alloc_pending = false;
+          }
+        } catch (...) {
+          std::fprintf(
+              stderr,
+              "[MLX] mlx_cuda_kv_vmm: pre-unmap alloc stream sync threw; deferring unmap\n");
+          return;
+        }
+        synced_alloc_stream = true;
+      }
+      try {
+        mlx::core::cu::device(dev).make_current();
+      } catch (...) {
+        std::fprintf(
+            stderr,
+            "[MLX] mlx_cuda_kv_vmm: pre-unmap make_current failed; deferring unmap\n");
+        return;
+      }
+      const VmmChunk c = chunks.back();
+      CUresult unmap_rc = (g_vmm_test_fault & kVmmFaultUnmap) != 0
+          ? CUDA_ERROR_UNKNOWN
+          : cuMemUnmap(base + c.offset, c.size);
+      if (unmap_rc != CUDA_SUCCESS) {
+        const char* err_str = nullptr;
+        cuGetErrorString(unmap_rc, &err_str);
+        std::fprintf(
+            stderr,
+            "[MLX] mlx_cuda_kv_vmm: cuMemUnmap(%zu) failed: %s\n",
+            c.size, err_str ? err_str : "unknown");
+        break;
+      }
+      chunks.pop_back();
+      mapped_bytes = c.offset;
+      CUresult rel_rc = cuMemRelease(c.handle);
+      if (rel_rc != CUDA_SUCCESS) {
+        const char* err_str = nullptr;
+        cuGetErrorString(rel_rc, &err_str);
+        std::fprintf(
+            stderr,
+            "[MLX] mlx_cuda_kv_vmm: cuMemRelease(%zu) failed: %s\n",
+            c.size, err_str ? err_str : "unknown");
+      }
+    }
+  }
+
+  size_t reclaimable_cutoff_bytes_locked() const noexcept {
+    if (chunks.empty()) {
+      return 0;
+    }
+    const size_t tail_offset = chunks.back().offset;
+    if (tail_offset == 0) {
+      return 0;
+    }
+    // Highest active view excluding one entry for the pool's own current view.
+    size_t max_other_view = 0;
+    bool skipped_self = false;
+    for (auto it = active_view_bytes.rbegin(); it != active_view_bytes.rend();
+         ++it) {
+      if (!skipped_self && *it == target_mapped_bytes) {
+        skipped_self = true;
+        continue;
+      }
+      max_other_view = *it;
+      break;
+    }
+    if (tail_offset < max_other_view) {
+      return 0;
+    }
+    return tail_offset;
+  }
+
+  CUresult create_chunk_with_oom_retry(
+      CUmemGenericAllocationHandle* out_handle,
+      size_t chunk_size,
+      const CUmemAllocationProp& prop,
+      uint32_t* out_oom_retries) {
+    mlx::core::cu::device(dev).make_current();
+    CUresult err = cuMemCreate(out_handle, chunk_size, &prop, 0);
+    if (err != CUDA_ERROR_OUT_OF_MEMORY) {
+      return err;
+    }
+    g_kv_oom_retries.fetch_add(1, std::memory_order_relaxed);
+    if (out_oom_retries != nullptr) {
+      ++(*out_oom_retries);
+    }
+    // Step 1: Sync alloc stream to drain pending async frees.
+    {
+      auto& s = cuda_alloc_stream();
+      std::lock_guard<std::mutex> slock(s.mu);
+      if (s.stream != nullptr) {
+        mlx::core::cu::device(s.dev).make_current();
+        if (cudaStreamSynchronize(s.stream) == cudaSuccess) {
+          s.kv_alloc_pending = false;
+        }
+      }
+    }
+    mlx::core::cu::device(dev).make_current();
+    err = cuMemCreate(out_handle, chunk_size, &prop, 0);
+    if (err != CUDA_ERROR_OUT_OF_MEMORY) {
+      return err;
+    }
+    // Step 2: Reclaim MLX's buffer cache.
+    mlx::core::clear_cache();
+    mlx::core::cu::device(dev).make_current();
+    std::fprintf(
+        stderr,
+        "[MLX] mlx_cuda_kv_vmm: OOM retry after clear_cache (%zu bytes)\n",
+        chunk_size);
+    err = cuMemCreate(out_handle, chunk_size, &prop, 0);
+    if (err != CUDA_ERROR_OUT_OF_MEMORY) {
+      return err;
+    }
+    // Step 3: Trim default CUDA mempool back to OS/WDDM.
+    {
+      auto& s = cuda_alloc_stream();
+      std::lock_guard<std::mutex> slock(s.mu);
+      if (s.stream != nullptr) {
+        mlx::core::cu::device(s.dev).make_current();
+        if (cudaStreamSynchronize(s.stream) == cudaSuccess) {
+          s.kv_alloc_pending = false;
+        }
+      }
+    }
+    mlx::core::cu::device(dev).make_current();
+    if (mlx::core::cu::device(dev).memory_pools()) {
+      cudaMemPool_t mempool = nullptr;
+      if (cudaDeviceGetDefaultMemPool(&mempool, dev) == cudaSuccess &&
+          mempool != nullptr) {
+        cudaMemPoolTrimTo(mempool, 0);
+      }
+      cudaGetLastError();
+    }
+    return cuMemCreate(out_handle, chunk_size, &prop, 0);
+  }
+
+  bool map_up_to_locked(size_t need_mapped, uint32_t* out_oom_retries) {
+    if (need_mapped > va_size) {
+      return false;
+    }
+    CUmemAllocationProp prop{};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = dev;
+
+    CUmemAccessDesc access{};
+    access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    access.location.id = dev;
+    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+
+    for (auto& c : chunks) {
+      if (c.offset >= need_mapped) {
+        break;
+      }
+      if (!c.access_set) {
+        mlx::core::cu::device(dev).make_current();
+        CUresult err = (g_vmm_test_fault & kVmmFaultSetAccess) != 0
+            ? CUDA_ERROR_UNKNOWN
+            : cuMemSetAccess(base + c.offset, c.size, &access, 1);
+        if (err != CUDA_SUCCESS) {
+          const char* err_str = nullptr;
+          cuGetErrorString(err, &err_str);
+          std::fprintf(
+              stderr,
+              "[MLX] mlx_cuda_kv_vmm: cuMemSetAccess retry(%zu) failed: %s\n",
+              c.size, err_str ? err_str : "unknown");
+          return false;
+        }
+        c.access_set = true;
+      }
+    }
+
+    if (need_mapped <= mapped_bytes) {
+      return true;
+    }
+    if (max_chunk_bytes == 0) {
+      return false;
+    }
+
+    const size_t initial_chunks = chunks.size();
+    const size_t total_remaining = need_mapped - mapped_bytes;
+    const size_t extra_chunks =
+        (total_remaining - 1) / max_chunk_bytes + 1;
+    chunks.reserve(initial_chunks + extra_chunks);
+
+    while (mapped_bytes < need_mapped) {
+      const size_t remaining = need_mapped - mapped_bytes;
+      const size_t chunk_size = std::min(remaining, max_chunk_bytes);
+      CUmemGenericAllocationHandle handle = 0;
+      CUresult err = create_chunk_with_oom_retry(
+          &handle, chunk_size, prop, out_oom_retries);
+      if (err != CUDA_SUCCESS) {
+        const char* err_str = nullptr;
+        cuGetErrorString(err, &err_str);
+        std::fprintf(
+            stderr,
+            "[MLX] mlx_cuda_kv_vmm: cuMemCreate(%zu) failed: %s\n",
+            chunk_size, err_str ? err_str : "unknown");
+        rollback_chunks_locked(initial_chunks);
+        return false;
+      }
+      err = cuMemMap(base + mapped_bytes, chunk_size, 0, handle, 0);
+      if (err != CUDA_SUCCESS) {
+        const char* err_str = nullptr;
+        cuGetErrorString(err, &err_str);
+        std::fprintf(
+            stderr,
+            "[MLX] mlx_cuda_kv_vmm: cuMemMap(%zu) failed: %s\n",
+            chunk_size, err_str ? err_str : "unknown");
+        cuMemRelease(handle);
+        rollback_chunks_locked(initial_chunks);
+        return false;
+      }
+      chunks.push_back(VmmChunk{handle, mapped_bytes, chunk_size, false});
+      mapped_bytes += chunk_size;
+      err = (g_vmm_test_fault & kVmmFaultSetAccess) != 0
+          ? CUDA_ERROR_UNKNOWN
+          : cuMemSetAccess(base + chunks.back().offset, chunk_size, &access, 1);
+      if (err != CUDA_SUCCESS) {
+        const char* err_str = nullptr;
+        cuGetErrorString(err, &err_str);
+        std::fprintf(
+            stderr,
+            "[MLX] mlx_cuda_kv_vmm: cuMemSetAccess(%zu) failed: %s\n",
+            chunk_size, err_str ? err_str : "unknown");
+        rollback_chunks_locked(initial_chunks);
+        return false;
+      }
+      chunks.back().access_set = true;
+    }
+    return true;
+  }
+};
+
+struct VmmViewRegGuard {
+  std::shared_ptr<CudaVmmPlane> plane;
+  size_t view_mapped_bytes{0};
+  bool active{true};
+
+  ~VmmViewRegGuard() noexcept {
+    if (!active || !plane) {
+      return;
+    }
+    try {
+      std::lock_guard<std::mutex> lock(plane->mu);
+      auto it = plane->active_view_bytes.find(view_mapped_bytes);
+      if (it != plane->active_view_bytes.end()) {
+        plane->active_view_bytes.erase(it);
+      }
+      plane->reclaim_tail_locked();
+    } catch (...) {
+    }
+  }
+};
+
+mlx_array* make_vmm_view_after_reg(std::shared_ptr<CudaVmmPlane> plane,
+                                   size_t logical_bytes,
+                                   size_t view_mapped_bytes,
+                                   mlx::core::Shape target,
+                                   mlx::core::Dtype dtype) {
+  VmmViewRegGuard reg_guard{plane, view_mapped_bytes, true};
+  auto cbuf = std::make_unique<mlx::core::cu::CudaBuffer>(
+      mlx::core::cu::CudaBuffer{
+          reinterpret_cast<void*>(plane->base), logical_bytes, plane->dev});
+  auto plane_ref = std::move(plane);
+  mlx::core::allocator::Data data_owner(
+      mlx::core::allocator::Buffer(cbuf.get()),
+      [plane_ref = std::move(plane_ref),
+       view_mapped_bytes](mlx::core::allocator::Buffer b) noexcept {
+        auto* cb = static_cast<mlx::core::cu::CudaBuffer*>(b.ptr());
+        if (cb != nullptr) {
+          if (cb->device < 0 && cb->data != nullptr &&
+              cb->data != reinterpret_cast<void*>(plane_ref->base)) {
+            if (supports_managed_memory_local()) {
+              cudaFree(cb->data);
+            } else {
+              cudaFreeHost(cb->data);
+            }
+          }
+          delete cb;
+        }
+        try {
+          std::lock_guard<std::mutex> lock(plane_ref->mu);
+          auto it = plane_ref->active_view_bytes.find(view_mapped_bytes);
+          if (it != plane_ref->active_view_bytes.end()) {
+            plane_ref->active_view_bytes.erase(it);
+          }
+          plane_ref->reclaim_tail_locked();
+        } catch (...) {
+        }
+      });
+  cbuf.release();
+  reg_guard.active = false;
+  array a(std::move(data_owner), std::move(target), dtype);
+  return wrap(std::move(a));
+}
 #endif
 
 }  // namespace
+
+struct mlx_cuda_vmm_plane {
+#ifdef MLX_NODE_CUDA_ENABLED
+  std::shared_ptr<CudaVmmPlane> impl;
+#else
+  int unused{0};
+#endif
+};
+
+#ifdef MLX_NODE_CUDA_ENABLED
+void mlx_cuda_register_workspace_cleaner(void (*fn)()) {
+  if (fn == nullptr) {
+    return;
+  }
+  auto& reg = workspace_cleaner_registry();
+  std::lock_guard<std::mutex> lock(reg.mu);
+  if (std::find(reg.cleaners.begin(), reg.cleaners.end(), fn) ==
+      reg.cleaners.end()) {
+    reg.cleaners.push_back(fn);
+  }
+}
+#endif
 
 extern "C" {
 
@@ -1677,14 +2290,35 @@ void mlx_cuda_release_kv_staging() noexcept {
   try {
     auto& s = cuda_alloc_stream();
     std::lock_guard<std::mutex> lock(s.mu);
-    if (s.pinned_stage == nullptr && s.dev_stage == nullptr &&
-        s.pinned_descs == nullptr && s.dev_descs == nullptr) {
+    if (!s.kv_alloc_pending && s.pinned_stage == nullptr &&
+        s.dev_stage == nullptr && s.pinned_descs == nullptr &&
+        s.dev_descs == nullptr) {
       return;
     }
     if (s.dev >= 0) {
       mlx::core::cu::device(s.dev).make_current();
     }
     s.release_staging_locked();
+  } catch (...) {
+  }
+#endif
+}
+
+void mlx_cuda_release_static_workspaces() noexcept {
+#ifdef MLX_NODE_CUDA_ENABLED
+  try {
+    std::vector<void (*)()> snapshot;
+    {
+      auto& reg = workspace_cleaner_registry();
+      std::lock_guard<std::mutex> lock(reg.mu);
+      snapshot = reg.cleaners;
+    }
+    for (auto fn : snapshot) {
+      try {
+        fn();
+      } catch (...) {
+      }
+    }
   } catch (...) {
   }
 #endif
@@ -1804,6 +2438,293 @@ uint64_t mlx_cuda_kv_oom_retry_count() noexcept {
 #else
   return 0;
 #endif
+}
+
+bool mlx_cuda_kv_vmm_is_supported() noexcept {
+#ifdef MLX_NODE_CUDA_ENABLED
+  try {
+    if (vmm_disabled_by_env()) {
+      return false;
+    }
+    return probe_cuda_vmm().supported;
+  } catch (...) {
+    return false;
+  }
+#else
+  return false;
+#endif
+}
+
+size_t mlx_cuda_kv_vmm_granularity() noexcept {
+#ifdef MLX_NODE_CUDA_ENABLED
+  try {
+    const auto& p = probe_cuda_vmm();
+    return p.supported ? p.gran_min : 0;
+  } catch (...) {
+    return 0;
+  }
+#else
+  return 0;
+#endif
+}
+
+mlx_cuda_vmm_plane* mlx_cuda_kv_vmm_plane_create(const int64_t* shape,
+                                                 size_t ndim,
+                                                 int32_t dtype_code,
+                                                 size_t max_bytes,
+                                                 mlx_array** out_view) {
+  if (out_view != nullptr) {
+    *out_view = nullptr;
+  }
+#ifdef MLX_NODE_CUDA_ENABLED
+  try {
+    if (out_view == nullptr || max_bytes == 0 ||
+        !mlx_cuda_kv_vmm_is_supported()) {
+      return nullptr;
+    }
+    const auto& probe = probe_cuda_vmm();
+    if (!probe.supported || probe.gran_min == 0) {
+      return nullptr;
+    }
+    mlx::core::Shape target;
+    mlx::core::Dtype dtype = mlx::core::float32;
+    size_t initial_bytes = 0;
+    if (!parse_kv_shape(shape, ndim, dtype_code, target, dtype, initial_bytes)) {
+      return nullptr;
+    }
+    if (initial_bytes > max_bytes) {
+      return nullptr;
+    }
+    const size_t va_size = align_up_vmm(max_bytes, probe.gran_min);
+    const size_t initial_mapped = align_up_vmm(initial_bytes, probe.gran_min);
+    const size_t chunk_cap = vmm_max_chunk_bytes(probe.gran_min);
+    if (va_size == 0 || initial_mapped == 0 || initial_mapped > va_size ||
+        chunk_cap == 0) {
+      return nullptr;
+    }
+
+    const int dev_idx = probe.dev;
+    mlx::core::cu::device(dev_idx).make_current();
+    CUdeviceptr base = 0;
+    CUresult cu_err = cuMemAddressReserve(&base, va_size, probe.gran_min, 0, 0);
+    if (cu_err != CUDA_SUCCESS || base == 0) {
+      const char* err_str = nullptr;
+      cuGetErrorString(cu_err, &err_str);
+      std::fprintf(
+          stderr,
+          "[MLX] mlx_cuda_kv_vmm_plane_create: cuMemAddressReserve(%zu) failed: %s\n",
+          va_size, err_str ? err_str : "unknown");
+      return nullptr;
+    }
+
+    auto plane = std::make_shared<CudaVmmPlane>();
+    plane->dev = dev_idx;
+    plane->base = base;
+    plane->va_size = va_size;
+    plane->max_bytes = max_bytes;
+    plane->gran_min = probe.gran_min;
+    plane->max_chunk_bytes = chunk_cap;
+
+    {
+      std::lock_guard<std::mutex> lock(plane->mu);
+      if (!plane->map_up_to_locked(initial_mapped, nullptr)) {
+        return nullptr;
+      }
+      {
+        auto& s = cuda_alloc_stream();
+        std::lock_guard<std::mutex> slock(s.mu);
+        cudaStream_t stream = s.ensure(dev_idx);
+        cudaError_t err = cudaMemsetAsync(
+            reinterpret_cast<void*>(plane->base), 0, initial_bytes, stream);
+        if (err != cudaSuccess) {
+          std::fprintf(
+              stderr,
+              "[MLX] mlx_cuda_kv_vmm_plane_create: cudaMemsetAsync failed: %s\n",
+              cudaGetErrorString(err));
+          return nullptr;
+        }
+        s.kv_alloc_pending = true;
+      }
+      plane->logical_bytes = initial_bytes;
+      plane->target_mapped_bytes = initial_mapped;
+      plane->active_view_bytes.insert(initial_mapped);
+    }
+
+    auto holder = std::make_unique<mlx_cuda_vmm_plane>();
+    mlx_array* view = make_vmm_view_after_reg(
+        plane, initial_bytes, initial_mapped, std::move(target), dtype);
+    holder->impl = std::move(plane);
+    *out_view = view;
+    return holder.release();
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "[MLX] mlx_cuda_kv_vmm_plane_create: %s\n", e.what());
+    return nullptr;
+  } catch (...) {
+    return nullptr;
+  }
+#else
+  (void)shape;
+  (void)ndim;
+  (void)dtype_code;
+  (void)max_bytes;
+  return nullptr;
+#endif
+}
+
+mlx_array* mlx_cuda_kv_vmm_plane_resize(mlx_cuda_vmm_plane* plane_handle,
+                                        const int64_t* new_shape,
+                                        size_t ndim,
+                                        int32_t dtype_code,
+                                        size_t preserved_bytes,
+                                        uint32_t* out_oom_retries) {
+  if (out_oom_retries != nullptr) {
+    *out_oom_retries = 0;
+  }
+#ifdef MLX_NODE_CUDA_ENABLED
+  try {
+    if (plane_handle == nullptr || !plane_handle->impl ||
+        !mlx::core::cu::is_available()) {
+      return nullptr;
+    }
+    mlx::core::Shape target;
+    mlx::core::Dtype dtype = mlx::core::float32;
+    size_t new_bytes = 0;
+    if (!parse_kv_shape(new_shape, ndim, dtype_code, target, dtype, new_bytes)) {
+      return nullptr;
+    }
+    auto plane = plane_handle->impl;
+    if (new_bytes > plane->max_bytes || new_bytes > plane->va_size) {
+      return nullptr;
+    }
+    const size_t new_target_mapped = align_up_vmm(new_bytes, plane->gran_min);
+    if (new_target_mapped == 0 || new_target_mapped > plane->va_size) {
+      return nullptr;
+    }
+
+    bool need_gpu_sync = false;
+    {
+      std::lock_guard<std::mutex> lock(plane->mu);
+      need_gpu_sync = new_bytes < plane->logical_bytes ||
+                      plane->mapped_bytes > new_target_mapped ||
+                      (preserved_bytes < plane->logical_bytes &&
+                       new_bytes > preserved_bytes);
+    }
+    if (need_gpu_sync) {
+      // Ensure no queued GPU kernel on MLX's default stream is still reading
+      // or writing tail pages before unmapping or zero-reinitializing them.
+      CudaGraphsEvalReadLock graphs_eval_lock;
+      const auto gpu_stream = mlx::core::default_stream(mlx::core::Device::gpu);
+      mlx::core::cu::get_command_encoder(gpu_stream).synchronize();
+    }
+
+    {
+      std::lock_guard<std::mutex> lock(plane->mu);
+      const size_t old_logical = plane->logical_bytes;
+      const size_t prev_chunks = plane->chunks.size();
+
+      if (new_bytes > old_logical) {
+        if (!plane->map_up_to_locked(new_target_mapped, out_oom_retries)) {
+          return nullptr;
+        }
+      }
+
+      const size_t zero_start = std::min(old_logical, preserved_bytes);
+      if (new_bytes > zero_start) {
+        // Strictly zero-initialize newly mapped chunks, prior gran_min slack
+        // bytes, AND any unshrunk tail bytes above `preserved_bytes` left over
+        // from an earlier partial shrink failure.
+        auto& s = cuda_alloc_stream();
+        std::lock_guard<std::mutex> slock(s.mu);
+        cudaStream_t stream = s.ensure(plane->dev);
+        void* zero_ptr =
+            reinterpret_cast<char*>(plane->base) + zero_start;
+        cudaError_t err = cudaMemsetAsync(
+            zero_ptr, 0, new_bytes - zero_start, stream);
+        if (err != cudaSuccess) {
+          std::fprintf(
+              stderr,
+              "[MLX] mlx_cuda_kv_vmm_plane_resize: cudaMemsetAsync failed: %s\n",
+              cudaGetErrorString(err));
+          plane->rollback_chunks_locked(prev_chunks);
+          return nullptr;
+        }
+        s.kv_alloc_pending = true;
+      }
+
+      plane->logical_bytes = new_bytes;
+      plane->target_mapped_bytes = new_target_mapped;
+      plane->active_view_bytes.insert(new_target_mapped);
+      if (new_bytes < old_logical || plane->mapped_bytes > new_target_mapped) {
+        plane->reclaim_tail_locked();
+      }
+    }
+
+    return make_vmm_view_after_reg(
+        plane, new_bytes, new_target_mapped, std::move(target), dtype);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "[MLX] mlx_cuda_kv_vmm_plane_resize: %s\n", e.what());
+    return nullptr;
+  } catch (...) {
+    return nullptr;
+  }
+#else
+  (void)plane_handle;
+  (void)new_shape;
+  (void)ndim;
+  (void)dtype_code;
+  (void)preserved_bytes;
+  return nullptr;
+#endif
+}
+
+size_t mlx_cuda_kv_vmm_plane_mapped_bytes(
+    const mlx_cuda_vmm_plane* plane_handle) noexcept {
+#ifdef MLX_NODE_CUDA_ENABLED
+  try {
+    if (plane_handle == nullptr || !plane_handle->impl) {
+      return 0;
+    }
+    auto plane = plane_handle->impl;
+    std::lock_guard<std::mutex> lock(plane->mu);
+    return plane->mapped_bytes;
+  } catch (...) {
+    return 0;
+  }
+#else
+  (void)plane_handle;
+  return 0;
+#endif
+}
+
+size_t mlx_cuda_kv_vmm_plane_reclaimable_cutoff_bytes(
+    const mlx_cuda_vmm_plane* plane_handle) noexcept {
+#ifdef MLX_NODE_CUDA_ENABLED
+  try {
+    if (plane_handle == nullptr || !plane_handle->impl) {
+      return 0;
+    }
+    auto plane = plane_handle->impl;
+    std::lock_guard<std::mutex> lock(plane->mu);
+    return plane->reclaimable_cutoff_bytes_locked();
+  } catch (...) {
+    return 0;
+  }
+#else
+  (void)plane_handle;
+  return 0;
+#endif
+}
+
+void mlx_cuda_kv_vmm_set_fault_for_test(int32_t fault_mask) noexcept {
+#ifdef MLX_NODE_CUDA_ENABLED
+  g_vmm_test_fault = fault_mask;
+#else
+  (void)fault_mask;
+#endif
+}
+
+void mlx_cuda_kv_vmm_plane_destroy(mlx_cuda_vmm_plane* plane) noexcept {
+  delete plane;
 }
 
 }  // extern "C"

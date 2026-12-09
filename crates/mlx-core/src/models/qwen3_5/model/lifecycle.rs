@@ -396,6 +396,20 @@ impl Qwen35Inner {
         self.memory_registration = None;
         let governor = crate::engine::governor::governor();
         let recency = Arc::clone(&self.cache_recency);
+        let effective_layout = if is_moe && !keys_token_major {
+            mlx_paged_attn::PageLayout::default()
+        } else {
+            layout
+        };
+        let initial_pool_bytes =
+            mlx_paged_attn::LayerKVPool::projected_initial_resident_bytes_with_layout(
+                &pa_config,
+                num_blocks,
+                max_num_blocks,
+                cache_dtype,
+                effective_layout,
+            )
+            .unwrap_or_else(|_| u64::from(num_blocks).saturating_mul(bytes_per_block));
         let (registration, mut adapter) = governor
             .load_pool(
                 crate::engine::governor::governor::ModelRegistration {
@@ -404,7 +418,7 @@ impl Qwen35Inner {
                     untracked: plan.untracked_reserve_bytes(),
                     page_bytes: bytes_per_block,
                 },
-                u64::from(num_blocks).saturating_mul(bytes_per_block),
+                initial_pool_bytes,
                 || -> std::result::Result<PagedKVCacheAdapter, String> {
                     let allocator = Arc::new(std::sync::Mutex::new(
                         mlx_paged_attn::BlockAllocator::with_recency(

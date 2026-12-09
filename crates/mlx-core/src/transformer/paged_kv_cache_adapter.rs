@@ -1393,6 +1393,7 @@ struct PoolLayerArrays {
     v_scale: MxArray,
 }
 
+#[derive(Clone)]
 struct NativePoolArrays {
     key: MxArray,
     value: MxArray,
@@ -1407,6 +1408,10 @@ struct NativePoolArrays {
     /// this no longer matches the live pool.
     generation: u64,
 }
+
+/// Snapshot of `PagedKVCacheAdapter::native_pool_arrays` used to protect
+/// earlier committed lanes' lazy KV writes if a later peer lane aborts.
+pub(crate) struct PendingPoolWritesSnapshot(Vec<Option<NativePoolArrays>>);
 
 impl PagedKVCacheAdapter {
     /// Drop every cached per-layer pool view plus the whole request-scoped
@@ -4550,12 +4555,17 @@ impl PagedKVCacheAdapter {
     }
 
     fn grow_admission_bytes_inner(&self, new_num_blocks: u32) -> Result<u64, String> {
-        let layers = self.layer_kv_pool.layer_bytes();
-        let new_layer = self.layer_kv_pool.layer_bytes_for(new_num_blocks)?;
-        let new_total = new_layer.saturating_mul(layers.len() as u64);
-        Ok(new_total
-            .saturating_sub(self.layer_kv_pool.total_bytes())
-            .saturating_add(pool_grow_reserved_bytes(&layers, new_layer)))
+        let delta = if self.layer_kv_pool.has_vmm_planes() {
+            self.layer_kv_pool
+                .projected_grow_delta_bytes(new_num_blocks)?
+        } else {
+            let layers = self.layer_kv_pool.layer_bytes();
+            let new_layer = self.layer_kv_pool.layer_bytes_for(new_num_blocks)?;
+            let new_total = new_layer.saturating_mul(layers.len() as u64);
+            new_total.saturating_sub(self.layer_kv_pool.total_bytes())
+        };
+        let transient = self.grow_transient_bytes_inner(new_num_blocks)?;
+        Ok(delta.saturating_add(transient))
     }
 
     /// Grows the pool and its allocator (`guard`) from `current` to
@@ -4572,6 +4582,7 @@ impl PagedKVCacheAdapter {
     ) -> Result<bool, String> {
         let grow_started = Instant::now();
         let old_total_bytes = self.layer_kv_pool.total_bytes();
+        let old_resident_bytes = self.layer_kv_pool.resident_bytes();
         // This adapter's cached per-layer views retain the pre-grow buffers;
         // dropped after the grow, each old layer would outlive its swap and
         // the peak would be the whole old pool plus the new one. Other
@@ -4589,11 +4600,11 @@ impl PagedKVCacheAdapter {
             Ok(true) => {}
             Ok(false) => return Ok(false),
             Err(e) => {
-                let total_bytes = self.layer_kv_pool.total_bytes();
-                if total_bytes != old_total_bytes
+                let resident_bytes = self.layer_kv_pool.resident_bytes();
+                if resident_bytes != old_resident_bytes
                     && let Some(notifier) = self.pool_growth_notifier.as_ref()
                 {
-                    notifier(total_bytes);
+                    notifier(resident_bytes);
                 }
                 return Err(format!(
                     "paged KV pool grow to {new_num_blocks} blocks failed: {e}"
@@ -4613,8 +4624,9 @@ impl PagedKVCacheAdapter {
             );
         }
         let new_total_bytes = self.layer_kv_pool.total_bytes();
+        let new_resident_bytes = self.layer_kv_pool.resident_bytes();
         if let Some(notifier) = self.pool_growth_notifier.as_ref() {
-            notifier(new_total_bytes);
+            notifier(new_resident_bytes);
         }
         tracing::info!(
             target: "mlx_core::paged_kv",
@@ -4800,7 +4812,7 @@ impl PagedKVCacheAdapter {
         let Ok(bytes_per_block) = self.bytes_per_block() else {
             return 0;
         };
-        let extents = pool_extents_for_bytes(
+        let mut extents = pool_extents_for_bytes(
             want_bytes,
             u64::from(extent).saturating_mul(bytes_per_block),
         );
@@ -4848,6 +4860,33 @@ impl PagedKVCacheAdapter {
         let allocator = Arc::clone(&self.allocator);
         let mut guard = allocator.lock().unwrap_or_else(|e| e.into_inner());
         let current = guard.num_blocks();
+        if self.layer_kv_pool.has_vmm_planes() {
+            let max_extents = current.saturating_sub(floor).div_ceil(extent.max(1));
+            let (desired_target, min_legal) = if let Some(keep) = evict {
+                (
+                    guard.shrink_target_keeping(floor, extent, extents, keep),
+                    guard.shrink_target_keeping(floor, extent, max_extents, keep),
+                )
+            } else {
+                (
+                    guard
+                        .shrink_plan(floor, extent, extents)
+                        .map_or(current, |plan| plan.num_blocks),
+                    guard
+                        .shrink_plan(floor, extent, max_extents)
+                        .map_or(current, |plan| plan.num_blocks),
+                )
+            };
+            if desired_target < current && min_legal < desired_target {
+                let vmm_target = self
+                    .layer_kv_pool
+                    .vmm_reclaim_target_blocks(desired_target, min_legal);
+                if vmm_target < desired_target {
+                    let needed_extents = current.saturating_sub(vmm_target).div_ceil(extent.max(1));
+                    extents = extents.max(needed_extents);
+                }
+            }
+        }
         let mut evicted = 0u32;
         if let Some(keep) = evict {
             let target = guard.shrink_target_keeping(floor, extent, extents, keep);
@@ -4865,6 +4904,7 @@ impl PagedKVCacheAdapter {
             return self.finish_pending_shrink();
         };
         let old_total_bytes = self.layer_kv_pool.total_bytes();
+        let old_resident_bytes = self.layer_kv_pool.resident_bytes();
         self.clear_native_graph_state();
         if let Err(e) = self.layer_kv_pool.move_blocks(&plan.moves) {
             tracing::warn!(
@@ -4885,10 +4925,11 @@ impl PagedKVCacheAdapter {
         let shrunk = self.layer_kv_pool.shrink_to(plan.num_blocks);
         drop(guard);
         let new_total_bytes = self.layer_kv_pool.total_bytes();
-        if new_total_bytes != old_total_bytes
+        let new_resident_bytes = self.layer_kv_pool.resident_bytes();
+        if new_resident_bytes != old_resident_bytes
             && let Some(notifier) = self.pool_growth_notifier.as_ref()
         {
-            notifier(new_total_bytes);
+            notifier(new_resident_bytes);
         }
         if let Err(e) = shrunk {
             tracing::warn!(
@@ -4899,34 +4940,39 @@ impl PagedKVCacheAdapter {
         }
         tracing::info!(
             target: "mlx_core::paged_kv",
-            "paged KV pool shrank {current} -> {} blocks ({:.2} -> {:.2} MiB, {} block(s) \
-             moved, {evicted} cached block(s) evicted)",
+            "paged KV pool shrank {current} -> {} blocks ({:.2} -> {:.2} MiB logical, \
+             {:.2} -> {:.2} MiB resident, {} block(s) moved, {evicted} cached block(s) evicted)",
             plan.num_blocks,
             old_total_bytes as f64 / (1024.0 * 1024.0),
             new_total_bytes as f64 / (1024.0 * 1024.0),
+            old_resident_bytes as f64 / (1024.0 * 1024.0),
+            new_resident_bytes as f64 / (1024.0 * 1024.0),
             plan.moves.len(),
         );
-        old_total_bytes.saturating_sub(new_total_bytes)
+        old_resident_bytes.saturating_sub(new_resident_bytes)
     }
 
     /// Give back the layer bytes above the pool's block count that a cut
     /// which failed part way left behind, as Splash releases an empty extent
     /// before any cut or eviction, below the runway floor's reach
     /// (Splash `Cache::releaseExtent`). Caller holds the growth lock with pool
-    /// writes flushed. Returns the bytes freed; 0 when nothing was pending.
+    /// writes flushed. Returns the physical resident bytes freed; 0 when
+    /// nothing was pending or mappings remained live.
     fn finish_pending_shrink(&mut self) -> u64 {
         if !self.layer_kv_pool.shrink_pending() {
             return 0;
         }
         self.clear_native_graph_state();
         let old_total_bytes = self.layer_kv_pool.total_bytes();
+        let old_resident_bytes = self.layer_kv_pool.resident_bytes();
         let num_blocks = self.layer_kv_pool.num_blocks();
         let shrunk = self.layer_kv_pool.shrink_to(num_blocks);
         let new_total_bytes = self.layer_kv_pool.total_bytes();
-        if new_total_bytes != old_total_bytes
+        let new_resident_bytes = self.layer_kv_pool.resident_bytes();
+        if new_resident_bytes != old_resident_bytes
             && let Some(notifier) = self.pool_growth_notifier.as_ref()
         {
-            notifier(new_total_bytes);
+            notifier(new_resident_bytes);
         }
         if let Err(e) = shrunk {
             tracing::warn!(
@@ -4937,11 +4983,59 @@ impl PagedKVCacheAdapter {
         tracing::info!(
             target: "mlx_core::paged_kv",
             "paged KV pool finished an unfinished shrink to {num_blocks} blocks \
-             ({:.2} -> {:.2} MiB)",
+             ({:.2} -> {:.2} MiB logical, {:.2} -> {:.2} MiB resident)",
             old_total_bytes as f64 / (1024.0 * 1024.0),
             new_total_bytes as f64 / (1024.0 * 1024.0),
+            old_resident_bytes as f64 / (1024.0 * 1024.0),
+            new_resident_bytes as f64 / (1024.0 * 1024.0),
         );
-        old_total_bytes.saturating_sub(new_total_bytes)
+        old_resident_bytes.saturating_sub(new_resident_bytes)
+    }
+
+    /// Extra bytes reserved beside the new logical pool size during
+    /// [`Self::grow_headroom_probe`]: transient overlap, VMM `gran_min`
+    /// rounding overhead, and all sibling pool reservations registered with
+    /// the cache-limit coordinator.
+    #[cfg(not(feature = "test-hooks"))]
+    fn grow_headroom_extra_reserved_bytes(&self, new_num_blocks: u32) -> Result<u64, String> {
+        self.grow_headroom_extra_reserved_bytes_inner(new_num_blocks)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn grow_headroom_extra_reserved_bytes(&self, new_num_blocks: u32) -> Result<u64, String> {
+        self.grow_headroom_extra_reserved_bytes_inner(new_num_blocks)
+    }
+
+    fn grow_headroom_extra_reserved_bytes_inner(&self, new_num_blocks: u32) -> Result<u64, String> {
+        let own_bytes = self.layer_kv_pool.resident_bytes();
+        let vmm_overhead = if self.layer_kv_pool.has_vmm_planes() {
+            let new_logical = self
+                .layer_kv_pool
+                .layer_bytes_for(new_num_blocks)?
+                .saturating_mul(self.layer_kv_pool.num_layers() as u64);
+            own_bytes
+                .saturating_add(
+                    self.layer_kv_pool
+                        .projected_grow_delta_bytes(new_num_blocks)?,
+                )
+                .saturating_sub(new_logical)
+        } else {
+            0
+        };
+        Ok(self
+            .grow_transient_bytes(new_num_blocks)?
+            .saturating_add(vmm_overhead)
+            .saturating_add(
+                crate::cache_limit::coordinator()
+                    .registered_pool_bytes()
+                    // The sizer reserves this pool's staging pair itself. Growth
+                    // keeps that same pair; only the old KV allocation overlaps
+                    // the new one. Sibling reservations retain their staging.
+                    .saturating_sub(
+                        own_bytes.saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES),
+                    ),
+            ))
     }
 
     /// Pre-grow headroom probe: ask the load-time sizer how many blocks of
@@ -4955,15 +5049,7 @@ impl PagedKVCacheAdapter {
             return probe(new_num_blocks);
         }
         let config = self.layer_kv_pool.config();
-        let own_bytes = self.layer_kv_pool.total_bytes();
-        let extra_reserved_bytes = self.grow_transient_bytes(new_num_blocks)?.saturating_add(
-            crate::cache_limit::coordinator()
-                .registered_pool_bytes()
-                // The sizer reserves this pool's staging pair itself. Growth
-                // keeps that same pair; only the old KV allocation overlaps
-                // the new one. Sibling reservations retain their staging.
-                .saturating_sub(own_bytes.saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES)),
-        );
+        let extra_reserved_bytes = self.grow_headroom_extra_reserved_bytes(new_num_blocks)?;
         mlx_paged_attn::profile::load_time_pool_sizing(
             new_num_blocks,
             self.layer_kv_pool.num_layers() as u32,
@@ -4993,6 +5079,9 @@ impl PagedKVCacheAdapter {
     }
 
     fn grow_transient_bytes_inner(&self, new_num_blocks: u32) -> Result<u64, String> {
+        if self.layer_kv_pool.is_zero_copy_resizable() {
+            return Ok(0);
+        }
         Ok(pool_grow_reserved_bytes(
             &self.layer_kv_pool.layer_bytes(),
             self.layer_kv_pool.layer_bytes_for(new_num_blocks)?,
@@ -6642,6 +6731,32 @@ impl PagedKVCacheAdapter {
                 *slot = None;
             }
         }
+    }
+
+    /// Snapshot the current lazy native pool-write dependency chain so a
+    /// multi-lane commit loop can roll back a later failed lane's partial
+    /// writes without discarding an earlier committed lane's pending KV writes.
+    pub(crate) fn snapshot_pending_pool_writes(&self) -> PendingPoolWritesSnapshot {
+        PendingPoolWritesSnapshot(self.native_pool_arrays.clone())
+    }
+
+    /// Restore a previously captured [`PendingPoolWritesSnapshot`] after a
+    /// peer lane's abort/rollback cleared `native_pool_arrays`. Any restored
+    /// entry whose arrays have already completed evaluation has its `dirty`
+    /// flag cleared so it will not be re-submitted or spuriously discarded.
+    pub(crate) fn restore_pending_pool_writes(&mut self, mut snapshot: PendingPoolWritesSnapshot) {
+        for slot in &mut snapshot.0 {
+            if let Some(state) = slot.as_mut()
+                && state.dirty
+                && [&state.key, &state.value, &state.k_scale, &state.v_scale]
+                    .into_iter()
+                    .chain(state.index.iter())
+                    .all(MxArray::is_available)
+            {
+                state.dirty = false;
+            }
+        }
+        self.native_pool_arrays = snapshot.0;
     }
 
     #[cfg(not(feature = "test-hooks"))]
@@ -11250,6 +11365,13 @@ impl PagedKVCacheAdapter {
     pub fn pool_allocated_bytes(&self) -> Result<u64, String> {
         let _ = self.bytes_per_block()?;
         Ok(self.layer_kv_pool.total_bytes())
+    }
+
+    /// Actual physically resident bytes currently mapped across the pool's
+    /// planes (equals `pool_allocated_bytes()` for non-VMM pools; reflects
+    /// live `gran_min`-rounded VMM physical mappings for CUDA VMM pools).
+    pub fn pool_resident_bytes(&self) -> u64 {
+        self.layer_kv_pool.resident_bytes()
     }
 
     /// Bytes of one physical block over every layer and plane.

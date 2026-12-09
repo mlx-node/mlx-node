@@ -320,18 +320,38 @@ pub(crate) fn query_free_device_memory() -> Option<u64> {
     (rc == 0 && free > 0).then_some(free)
 }
 
-/// Cache-memory threshold above which periodic CUDA decode cache clears run.
-/// On large unified-memory CUDA systems (e.g. 128 GB GB10 Spark), MLX's
-/// allocator pool legitimately holds several GiB of recycled prefill/decode
-/// scratch buffers, so trimming at 1 GiB triggers ~500 ms `cudaMemPoolTrimTo`
-/// stalls every 256 tokens. Discrete GPUs retain the 1 GiB cap.
+/// Pure threshold policy for [`cuda_cache_clear_threshold_bytes`].
+///
+/// - On large unified-memory CUDA systems (e.g. 128 GB GB10 Spark / N1X), MLX's
+///   allocator pool legitimately holds several GiB of recycled prefill/decode
+///   scratch buffers, so trimming at 1 GiB triggers `cudaMemPoolTrimTo` stalls
+///   between slices and every 256 tokens; scale to `max(total / 12, 8 GiB)`.
+/// - On high-VRAM discrete CUDA GPUs (`>= 32 GiB`, e.g. 32–192 GiB RTX 5090 /
+///   RTX 6000 / H100 / B200), scale to `clamp(total / 16, 1 GiB, 4 GiB)` so
+///   back-to-back prefill slices avoid `cudaMemPoolTrimTo(0)` thrashing.
+/// - On tight-VRAM discrete GPUs (`< 32 GiB`, e.g. 8–24 GiB), retain the 1 GiB cap.
+pub(crate) fn cuda_cache_clear_threshold_for(
+    is_unified_memory: bool,
+    total_device_bytes: u64,
+) -> f64 {
+    const GIB_1: u64 = 1u64 << 30;
+    const GIB_4: u64 = 4u64 << 30;
+    const GIB_8: u64 = 8u64 << 30;
+    const GIB_32: u64 = 32u64 << 30;
+    if is_unified_memory && total_device_bytes > 0 {
+        (total_device_bytes / 12).max(GIB_8) as f64
+    } else if total_device_bytes >= GIB_32 {
+        (total_device_bytes / 16).clamp(GIB_1, GIB_4) as f64
+    } else {
+        GIB_1 as f64
+    }
+}
+
+/// Cache-memory threshold above which periodic CUDA prefill-slice and decode
+/// cache clears run.
 pub(crate) fn cuda_cache_clear_threshold_bytes() -> f64 {
     let c = caps();
-    if c.is_unified_memory && c.total_device_bytes > 0 {
-        (c.total_device_bytes / 12).max(8u64 << 30) as f64
-    } else {
-        1024.0 * 1024.0 * 1024.0
-    }
+    cuda_cache_clear_threshold_for(c.is_unified_memory, c.total_device_bytes)
 }
 
 /// Pure threshold policy for [`metal_cache_clear_threshold_bytes`].
@@ -613,4 +633,44 @@ pub fn cuda_graphs_disable_depth_for_test() -> usize {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cuda_cache_clear_threshold_for;
+
+    #[test]
+    fn cuda_cache_clear_threshold_scales_with_memory_headroom() {
+        const GIB: u64 = 1u64 << 30;
+        // Tight-VRAM discrete GPUs (< 32 GiB) keep the 1 GiB threshold.
+        assert_eq!(cuda_cache_clear_threshold_for(false, 8 * GIB), GIB as f64);
+        assert_eq!(cuda_cache_clear_threshold_for(false, 16 * GIB), GIB as f64);
+        assert_eq!(cuda_cache_clear_threshold_for(false, 24 * GIB), GIB as f64);
+        // High-VRAM discrete GPUs (>= 32 GiB) scale smoothly up to 4 GiB.
+        assert_eq!(
+            cuda_cache_clear_threshold_for(false, 32 * GIB),
+            (2 * GIB) as f64
+        );
+        assert_eq!(
+            cuda_cache_clear_threshold_for(false, 48 * GIB),
+            (3 * GIB) as f64
+        );
+        assert_eq!(
+            cuda_cache_clear_threshold_for(false, 80 * GIB),
+            (4 * GIB) as f64
+        );
+        assert_eq!(
+            cuda_cache_clear_threshold_for(false, 128 * GIB),
+            (4 * GIB) as f64
+        );
+        // Large unified-memory CUDA hosts (e.g. 128 GiB GB10 / N1X) keep max(total/12, 8 GiB).
+        assert_eq!(
+            cuda_cache_clear_threshold_for(true, 128 * GIB),
+            ((128 * GIB) / 12) as f64
+        );
+        assert_eq!(
+            cuda_cache_clear_threshold_for(true, 64 * GIB),
+            (8 * GIB) as f64
+        );
+    }
 }

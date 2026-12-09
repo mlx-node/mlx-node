@@ -190,6 +190,13 @@ const MIN_FREELIST_BYTES: u64 = GIB;
 #[doc(hidden)]
 pub const MIN_FREELIST_BYTES: u64 = GIB;
 
+/// Live physical-bytes reader attached to a registered paged pool entry.
+///
+/// Returns `Some(resident_bytes)` while the backing pool is alive, or `None`
+/// once the weak reference has expired so the coordinator never extends a
+/// pool's lifetime past model unload.
+pub type LivePoolBytesReader = std::sync::Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
 mod internal {
     use std::collections::HashMap;
 
@@ -205,6 +212,35 @@ mod internal {
         pub headroom: u64,
     }
 
+    pub(super) struct PoolEntry {
+        /// Last applied charge for this pool (including `staging_bytes`),
+        /// updated only when `finish_pool_mutation` applies the new total.
+        pub(super) bytes: u64,
+        pub(super) staging_bytes: u64,
+        pub(super) live_reader: Option<super::LivePoolBytesReader>,
+    }
+
+    impl PoolEntry {
+        pub(super) fn static_entry(bytes: u64, staging_bytes: u64) -> Self {
+            Self {
+                bytes: bytes.saturating_add(staging_bytes),
+                staging_bytes,
+                live_reader: None,
+            }
+        }
+
+        pub(super) fn effective_bytes(&self) -> u64 {
+            if let Some(reader) = &self.live_reader {
+                match reader() {
+                    Some(live) => live.saturating_add(self.staging_bytes),
+                    None => 0,
+                }
+            } else {
+                self.bytes
+            }
+        }
+    }
+
     pub struct CoordState {
         pub(super) next_id: u64,
         /// `guard_id -> profile`: per-model weight-byte totals and optional ceilings
@@ -215,10 +251,14 @@ mod internal {
         pub profiles: HashMap<u64, ModelCacheProfile>,
         /// Private paged-KV pools allocate outside MLX's freelist counters but
         /// consume the same unified-memory working-set budget.
-        pub(super) pools: HashMap<u64, u64>,
+        pub(super) pools: HashMap<u64, PoolEntry>,
         /// Turn-scoped ceilings owned by active decode loops.
         pub decode_limits: HashMap<u64, u64>,
         pub limit: AppliedCacheLimit,
+        /// Pool sum observed by the most recent `recompute_locked_with_inner`,
+        /// so `update_pool` detects if a live reader dipped and returned while
+        /// another model's recompute observed the dip.
+        pub(super) last_recomputed_pools_sum: Option<u64>,
     }
 
     pub struct ModelCacheProfile {
@@ -227,6 +267,18 @@ mod internal {
     }
 
     impl CoordState {
+        pub(super) fn sum_pools(&self) -> u64 {
+            self.sum_pools_excluding(None)
+        }
+
+        pub(super) fn sum_pools_excluding(&self, exclude_id: Option<u64>) -> u64 {
+            self.pools
+                .iter()
+                .filter(|&(&id, _)| Some(id) != exclude_id)
+                .map(|(_, entry)| entry.effective_bytes())
+                .fold(0u64, u64::saturating_add)
+        }
+
         pub fn cache_ceiling(&self) -> Option<usize> {
             self.profiles.values().filter_map(|p| p.cache_limit).min()
         }
@@ -293,14 +345,17 @@ mod internal {
     }
 }
 
-#[cfg(not(feature = "test-hooks"))]
-use internal::{
-    AppliedCacheLimit, ApplyLogLevel, CachePolicy, CoordState, ModelCacheProfile, PolicyOverride,
-};
+#[cfg(feature = "test-hooks")]
+use internal::PoolEntry;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use internal::{
     AppliedCacheLimit, ApplyLogLevel, CachePolicy, CoordState, ModelCacheProfile, PolicyOverride,
+};
+#[cfg(not(feature = "test-hooks"))]
+use internal::{
+    AppliedCacheLimit, ApplyLogLevel, CachePolicy, CoordState, ModelCacheProfile, PolicyOverride,
+    PoolEntry,
 };
 
 /// Process-wide coordinator that owns the current MLX cache ceiling.
@@ -324,6 +379,10 @@ pub struct CacheLimitCoordinator {
     /// process-wide env vars or clamp on memory-limited container runners.
     #[cfg(any(test, feature = "test-hooks"))]
     test_policy: Option<PolicyOverride>,
+    /// Test-only counter incremented every time `finish_pool_mutation` notifies
+    /// the memory governor (`pools_changed()`).
+    #[cfg(any(test, feature = "test-hooks"))]
+    test_governor_notifications: std::sync::atomic::AtomicU64,
 }
 
 impl CacheLimitCoordinator {
@@ -344,12 +403,15 @@ impl CacheLimitCoordinator {
                 pools: HashMap::new(),
                 decode_limits: HashMap::new(),
                 limit: AppliedCacheLimit::default(),
+                last_recomputed_pools_sum: None,
             }),
             global,
             #[cfg(any(test, feature = "test-hooks"))]
             test_cap: None,
             #[cfg(any(test, feature = "test-hooks"))]
             test_policy: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            test_governor_notifications: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -377,6 +439,13 @@ impl CacheLimitCoordinator {
         &self.state
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn governor_notification_count_for_test(&self) -> u64 {
+        self.test_governor_notifications
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn recompute(&self, state: &mut CoordState, log_level: ApplyLogLevel) {
         if self.global {
             recompute_locked(state, log_level);
@@ -400,8 +469,11 @@ impl CacheLimitCoordinator {
         log_level: ApplyLogLevel,
     ) {
         self.recompute(&mut state, log_level);
+        drop(state);
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.test_governor_notifications
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         if self.global {
-            drop(state);
             pools_changed();
         }
     }
@@ -513,11 +585,7 @@ impl CacheLimitCoordinator {
     /// remain KV bytes only, so growth cannot accidentally drop the allowance.
     pub fn registered_pool_bytes(&self) -> u64 {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state
-            .pools
-            .values()
-            .copied()
-            .fold(0u64, u64::saturating_add)
+        state.sum_pools()
     }
 
     /// Sum of every live private/host KV pool registered with this coordinator
@@ -526,12 +594,7 @@ impl CacheLimitCoordinator {
     /// alongside the incoming pool footprint.
     pub fn registered_pool_bytes_excluding(&self, exclude_id: Option<u64>) -> u64 {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state
-            .pools
-            .iter()
-            .filter(|&(&id, _)| Some(id) != exclude_id)
-            .map(|(_, &bytes)| bytes)
-            .fold(0u64, u64::saturating_add)
+        state.sum_pools_excluding(exclude_id)
     }
 
     /// Register `pool_bytes` only if the live pool sum is still `expected_total`.
@@ -542,11 +605,7 @@ impl CacheLimitCoordinator {
         pool_bytes: u64,
     ) -> Option<PoolCacheLimitGuard> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let current = state
-            .pools
-            .values()
-            .copied()
-            .fold(0u64, u64::saturating_add);
+        let current = state.sum_pools();
         if current != expected_total {
             return None;
         }
@@ -554,7 +613,7 @@ impl CacheLimitCoordinator {
         state.next_id = state.next_id.saturating_add(1);
         state.pools.insert(
             id,
-            pool_bytes.saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES),
+            PoolEntry::static_entry(pool_bytes, mlx_paged_attn::RESTORE_STAGING_BYTES),
         );
         info!(
             "[cache_limit] register paged pool guard={} bytes={:.2} GB (live_pools={})",
@@ -575,7 +634,7 @@ impl CacheLimitCoordinator {
         state.next_id = state.next_id.saturating_add(1);
         state.pools.insert(
             id,
-            pool_bytes.saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES),
+            PoolEntry::static_entry(pool_bytes, mlx_paged_attn::RESTORE_STAGING_BYTES),
         );
         info!(
             "[cache_limit] register paged pool guard={} bytes={:.2} GB (live_pools={})",
@@ -587,25 +646,68 @@ impl CacheLimitCoordinator {
         PoolCacheLimitGuard { id }
     }
 
+    /// Attach (or clear) a live physical-bytes reader for a registered paged
+    /// pool so coordinator queries (`registered_pool_bytes`, sibling admission,
+    /// cache-limit recomputation) immediately observe delayed physical unmaps
+    /// (for example when a surviving CUDA VMM external view drops after
+    /// `shrink_to`).
+    ///
+    /// Callers must capture only a weak pool handle (`Weak<LayerKVPool>`)
+    /// returning `None` once dropped so the coordinator never keeps a pool
+    /// alive past model unload.
+    pub fn set_pool_live_reader(&self, id: u64, reader: Option<LivePoolBytesReader>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = state.pools.get_mut(&id) else {
+            return;
+        };
+        let prev = entry.bytes;
+        entry.live_reader = reader;
+        let now = entry.effective_bytes();
+        if now != prev {
+            entry.bytes = now;
+            self.finish_pool_mutation(state, ApplyLogLevel::Info);
+        }
+    }
+
     /// Replace a live paged pool's byte accounting in place. Dynamic
     /// (grow-on-demand) pools grow their Metal footprint after load, and the
     /// cap must debit the NEW total — the entry's lifetime is still owned by
     /// the guard from `register_pool`. No-op when the id is unknown (guard
     /// already dropped) or the byte total is unchanged.
     pub fn update_pool(&self, id: u64, new_bytes: u64) {
-        let new_bytes = new_bytes.saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(bytes) = state.pools.get_mut(&id) else {
-            return;
+        let (applied_total, changed) = {
+            let Some(entry) = state.pools.get_mut(&id) else {
+                return;
+            };
+            let new_total = new_bytes.saturating_add(entry.staging_bytes);
+            // If a previously attached live reader's backing pool was dropped
+            // (e.g. SSD-KV teardown dropping `LayerKVPool` and reusing this guard
+            // id), detach the dead reader so explicit updates remain authoritative.
+            let (applied_total, detached_dead) = match &entry.live_reader {
+                Some(reader) => match reader() {
+                    Some(live) => (live.saturating_add(entry.staging_bytes), false),
+                    None => {
+                        entry.live_reader = None;
+                        (new_total, true)
+                    }
+                },
+                None => (new_total, false),
+            };
+            let changed = entry.bytes != applied_total || detached_dead;
+            entry.bytes = applied_total;
+            (applied_total, changed)
         };
-        if *bytes == new_bytes {
+        let stale_recompute = state
+            .last_recomputed_pools_sum
+            .is_some_and(|prev| prev != state.sum_pools());
+        if !changed && !stale_recompute {
             return;
         }
-        *bytes = new_bytes;
         info!(
             "[cache_limit] update paged pool guard={} bytes={:.2} GB (live_pools={})",
             id,
-            new_bytes as f64 / ONE_GIB,
+            applied_total as f64 / ONE_GIB,
             state.pools.len(),
         );
         self.finish_pool_mutation(state, ApplyLogLevel::Info);
@@ -645,7 +747,7 @@ impl CacheLimitCoordinator {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let id = state.next_id;
         state.next_id = state.next_id.saturating_add(1);
-        state.pools.insert(id, bytes);
+        state.pools.insert(id, PoolEntry::static_entry(bytes, 0));
         info!(
             "[cache_limit] register host pool guard={} bytes={:.2} MiB (live_pools={})",
             id,
@@ -661,13 +763,14 @@ impl CacheLimitCoordinator {
     /// already dropped) or the byte total is unchanged.
     pub fn update_host_pool(&self, id: u64, new_bytes: u64) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(bytes) = state.pools.get_mut(&id) else {
+        let Some(entry) = state.pools.get_mut(&id) else {
             return;
         };
-        if *bytes == new_bytes {
+        if entry.bytes == new_bytes && entry.live_reader.is_none() {
             return;
         }
-        *bytes = new_bytes;
+        entry.live_reader = None;
+        entry.bytes = new_bytes;
         self.finish_pool_mutation(state, ApplyLogLevel::Debug);
     }
 
@@ -960,7 +1063,9 @@ fn recompute_locked_with_inner(
     policy_override: Option<PolicyOverride>,
     set: impl FnOnce(f64) -> Result<f64, SetCacheLimitError>,
 ) {
-    let policy = cache_policy_with(state, policy_override);
+    let summed_pools = state.sum_pools();
+    state.last_recomputed_pools_sum = Some(summed_pools);
+    let policy = cache_policy_with_pools_sum(state, policy_override, summed_pools);
     let ceiling = state.scoped_cache_ceiling(policy.allow_decode_limit);
     let source = match ceiling {
         Some(bytes) => format!(
@@ -994,7 +1099,17 @@ pub fn cache_policy(state: &CoordState) -> CachePolicy {
 
 /// Select the process policy independently of model and decode ceilings.
 /// None means leave the allocator unmanaged, not a zero-byte pool.
+#[cfg(any(test, feature = "test-hooks"))]
+#[allow(dead_code)]
 fn cache_policy_with(state: &CoordState, policy_override: Option<PolicyOverride>) -> CachePolicy {
+    cache_policy_with_pools_sum(state, policy_override, state.sum_pools())
+}
+
+fn cache_policy_with_pools_sum(
+    state: &CoordState,
+    policy_override: Option<PolicyOverride>,
+    summed_pools: u64,
+) -> CachePolicy {
     if policy_override.is_none()
         && let Ok(raw) = std::env::var(CACHE_LIMIT_ENV)
     {
@@ -1027,11 +1142,6 @@ fn cache_policy_with(state: &CoordState, policy_override: Option<PolicyOverride>
         .profiles
         .values()
         .fold(0u64, |sum, p| sum.saturating_add(p.weight_bytes));
-    let summed_pools = state
-        .pools
-        .values()
-        .copied()
-        .fold(0u64, u64::saturating_add);
     if summed_weights == 0 && summed_pools == 0 {
         return CachePolicy {
             limit: None,

@@ -641,6 +641,444 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                 }
             }
         }
+        if (2..=4).contains(&work.len()) {
+            #[cfg(any(test, feature = "test-hooks"))]
+            let has_test_hooks = TEST_DRAFT_OVERRIDE.with(|slot| slot.borrow().is_some())
+                || TEST_POST_BATCH_PROPOSAL_HOOK.with(|slot| slot.borrow().is_some())
+                || TEST_SOLO_PROPOSAL_HOOK.with(|slot| slot.borrow().is_some())
+                || TEST_DRAFT_EVAL_OVERRIDE.with(|slot| slot.borrow().is_some())
+                || TEST_VALIDATE_SCHEDULED_VERIFY_ROW.with(|slot| slot.borrow().is_some());
+            #[cfg(not(any(test, feature = "test-hooks")))]
+            let has_test_hooks = false;
+
+            let is_spec_lane: Vec<bool> = work
+                .iter()
+                .map(|item| {
+                    item.cap >= 1
+                        && item.remaining > 1
+                        && running[item.turn_index]
+                            .payload
+                            .scheduled_speculation
+                            .is_some()
+                })
+                .collect();
+            let spec_lanes = is_spec_lane.iter().filter(|&&s| s).count();
+            let ar_lanes = work.len() - spec_lanes;
+            let spec_budget = if spec_lanes >= 1 {
+                ((32usize.saturating_sub(ar_lanes)) / spec_lanes).min(16)
+            } else {
+                0
+            };
+            let lane_budgets: Vec<(usize, usize)> = work
+                .iter()
+                .zip(&is_spec_lane)
+                .map(|(item, &is_spec)| {
+                    if is_spec {
+                        let max_nodes = spec_budget;
+                        let max_depth = item
+                            .remaining
+                            .saturating_sub(1)
+                            .min(spec_budget.saturating_sub(1))
+                            .min(15);
+                        (max_nodes, max_depth)
+                    } else {
+                        (1, 0)
+                    }
+                })
+                .collect();
+            let multi_tree_eligible = !has_test_hooks
+                && spec_lanes >= 1
+                && spec_budget >= 2
+                && work
+                    .iter()
+                    .zip(&lane_budgets)
+                    .all(|(item, &(_, max_depth))| {
+                        !item.cut.as_ref().is_some_and(|c| c.touches(max_depth))
+                    });
+
+            if multi_tree_eligible {
+                let mut suppressed_per_lane: Vec<Option<u32>> = Vec::with_capacity(work.len());
+                let mut stop_tokens_per_lane: Vec<Vec<u32>> = Vec::with_capacity(work.len());
+                let mut seq_ids: Vec<SeqId> = Vec::with_capacity(work.len());
+                for item in &work {
+                    let row = &plan.rows[item.plan_index];
+                    seq_ids.push(row.seq_id);
+                    let turn = &running[item.turn_index];
+                    let suppressed = turn.payload.reasoning_tracker.suppressed_open_token();
+                    let mut stops = Vec::with_capacity(
+                        1 + turn.payload.extra_eos_ids.len()
+                            + turn.payload.params.extra_eos_ids.len(),
+                    );
+                    stops.push(turn.payload.eos_id);
+                    for &id in turn
+                        .payload
+                        .extra_eos_ids
+                        .iter()
+                        .chain(&turn.payload.params.extra_eos_ids)
+                    {
+                        if !stops.contains(&id) {
+                            stops.push(id);
+                        }
+                    }
+                    suppressed_per_lane.push(suppressed);
+                    stop_tokens_per_lane.push(stops);
+                }
+
+                let multi_tree_res = {
+                    let mut by_turn: HashMap<usize, &mut TurnState<ScheduledTurn<B::PrefixState>>> =
+                        running.iter_mut().enumerate().collect();
+                    let mut reqs: Vec<ScheduledMultiLaneTreeLaneRequest<'_>> =
+                        Vec::with_capacity(work.len());
+                    for (idx, item) in work.iter().enumerate() {
+                        let row = &plan.rows[item.plan_index];
+                        let turn = by_turn.remove(&item.turn_index).ok_or_else(|| {
+                            Error::from_reason("scheduled multi-lane tree duplicate turn")
+                        })?;
+                        let token_history: &[u32] = &turn.token_history;
+                        let payload = &mut turn.payload;
+                        let params: &engine::params::ChatParams = &payload.params;
+                        let rng = payload
+                            .scheduled_speculation
+                            .as_mut()
+                            .map(|r| r as &mut dyn rand::Rng);
+                        let (max_nodes, max_depth) = lane_budgets[idx];
+                        reqs.push(ScheduledMultiLaneTreeLaneRequest {
+                            seq_id: row.seq_id,
+                            anchor: item.anchor,
+                            first_position: row.token_start,
+                            max_nodes,
+                            max_depth,
+                            speculative: is_spec_lane[idx],
+                            token_history,
+                            params,
+                            suppressed_open_token: suppressed_per_lane[idx],
+                            stop_tokens: &stop_tokens_per_lane[idx],
+                            rng,
+                        });
+                    }
+                    let _stream_context = StreamContext::new(Stream::default(DeviceType::Gpu));
+                    self.inner.try_verify_scheduled_multi_lane_tree(&mut reqs)
+                };
+
+                match multi_tree_res {
+                    Ok(None) => {
+                        // Fall straight through to the 1D speculative wave with zero overhead.
+                    }
+                    Err(error) => {
+                        self.inner.abort_scheduled_multi_lane_verify_tree(&seq_ids);
+                        for (idx, item) in work.iter().enumerate() {
+                            let seq_id = seq_ids[idx];
+                            self.inner.release_scheduled_speculation(seq_id);
+                            results.push((
+                                item.plan_index,
+                                Self::speculative_failure(
+                                    &mut running[item.turn_index],
+                                    &plan.rows[item.plan_index],
+                                    Error::from_reason(error.reason.clone()),
+                                ),
+                            ));
+                        }
+                        return Ok((results, 0, 0));
+                    }
+                    Ok(Some(lane_outputs)) => {
+                        if lane_outputs.len() != work.len() {
+                            self.inner.abort_scheduled_multi_lane_verify_tree(&seq_ids);
+                            let err_msg = format!(
+                                "scheduled multi-lane verify tree output count {} != work len {}",
+                                lane_outputs.len(),
+                                work.len()
+                            );
+                            for (idx, item) in work.iter().enumerate() {
+                                self.inner.release_scheduled_speculation(seq_ids[idx]);
+                                results.push((
+                                    item.plan_index,
+                                    Self::speculative_failure(
+                                        &mut running[item.turn_index],
+                                        &plan.rows[item.plan_index],
+                                        Error::from_reason(err_msg.clone()),
+                                    ),
+                                ));
+                            }
+                            return Ok((results, 0, 0));
+                        }
+                        if let Some(budget) = self.inner.scheduled_verification_budget() {
+                            budget.clear();
+                        }
+
+                        struct StagedMultiLaneTree {
+                            work_idx: usize,
+                            seq_id: SeqId,
+                            tree_out: engine::backend::DsparkTreeGreedyResult,
+                            tokens: Vec<u32>,
+                            clamp: engine::dspark_turn::DsparkCycleDecision,
+                            effective_count: usize,
+                            keep_contiguous: bool,
+                        }
+
+                        let mut staged: Vec<StagedMultiLaneTree> = Vec::with_capacity(work.len());
+                        for (idx, (item, lane_res)) in work.iter().zip(lane_outputs).enumerate() {
+                            let row = &plan.rows[item.plan_index];
+                            let seq_id = row.seq_id;
+                            let lane_out = match lane_res {
+                                Ok(out) => out,
+                                Err(error) => {
+                                    self.inner.abort_scheduled_multi_lane_verify_tree(&[seq_id]);
+                                    self.inner.release_scheduled_speculation(seq_id);
+                                    results.push((
+                                        item.plan_index,
+                                        Self::speculative_failure(
+                                            &mut running[item.turn_index],
+                                            row,
+                                            error,
+                                        ),
+                                    ));
+                                    continue;
+                                }
+                            };
+                            let (lane_max_nodes, _) = lane_budgets[idx];
+                            let ScheduledSoloTreeVerifyResult {
+                                tree: tree_out,
+                                trailing_empty_row_error,
+                            } = lane_out;
+                            let valid_tree_out = !tree_out.emitted_tokens.is_empty()
+                                && tree_out.accepted_nodes.len() == tree_out.emitted_tokens.len()
+                                && tree_out.accepted_nodes.first() == Some(&0)
+                                && tree_out.tree_nodes >= tree_out.accepted_nodes.len()
+                                && tree_out.tree_nodes <= lane_max_nodes
+                                && tree_out.emitted_tokens.len() <= item.remaining
+                                && tree_out
+                                    .accepted_nodes
+                                    .iter()
+                                    .all(|&node| node < tree_out.tree_nodes)
+                                && tree_out.accepted_nodes.windows(2).all(|w| w[0] < w[1]);
+                            if !valid_tree_out {
+                                self.inner.abort_scheduled_multi_lane_verify_tree(&[seq_id]);
+                                self.inner.release_scheduled_speculation(seq_id);
+                                let error = Error::from_reason(format!(
+                                    "scheduled multi-lane verify tree contract violation: emitted={}, accepted_nodes={:?}, tree_nodes={}, max_nodes={lane_max_nodes}, remaining={}",
+                                    tree_out.emitted_tokens.len(),
+                                    tree_out.accepted_nodes,
+                                    tree_out.tree_nodes,
+                                    item.remaining,
+                                ));
+                                results.push((
+                                    item.plan_index,
+                                    Self::speculative_failure(
+                                        &mut running[item.turn_index],
+                                        row,
+                                        error,
+                                    ),
+                                ));
+                                continue;
+                            }
+                            timeline::lane_mark(seq_id, Mark::VerifyWait);
+                            timeline::lane_mark(seq_id, Mark::Accept);
+                            let raw_emitted_len = tree_out.emitted_tokens.len();
+                            let (tokens, clamp, effective_count, prefix_ends_or_cuts) = {
+                                let turn = &mut running[item.turn_index];
+                                let mut tokens = tree_out.emitted_tokens.clone();
+                                let raw_accepted_drafts =
+                                    tree_out.accepted_nodes.len().saturating_sub(1);
+                                let budget_limit = turn
+                                    .payload
+                                    .reasoning_tracker
+                                    .speculative_wave_limit(&tokens);
+                                let truncated_by_budget = budget_limit < raw_emitted_len;
+                                let effective_count = if truncated_by_budget {
+                                    tokens.truncate(budget_limit);
+                                    budget_limit.saturating_sub(1)
+                                } else {
+                                    raw_accepted_drafts
+                                };
+                                let cancelled = turn.cancelled.as_ref();
+                                let observer = &mut turn.payload.turn_token_observer;
+                                let max_new = turn.payload.params.max_new_tokens.max(0) as usize;
+                                let clamp = clamp_dspark_cycle(
+                                    &turn.payload.generated_tokens,
+                                    &tokens,
+                                    effective_count,
+                                    &turn.payload.params,
+                                    max_new,
+                                    turn.payload.eos_id,
+                                    || cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)),
+                                    |token| {
+                                        observer.as_mut().is_some_and(|observer| {
+                                            observer.observe_token_id(token)
+                                        })
+                                    },
+                                );
+                                tokens.truncate(clamp.emit_count);
+                                let prefix_ends_or_cuts = clamp.stop.is_some()
+                                    || turn
+                                        .payload
+                                        .generated_tokens
+                                        .len()
+                                        .saturating_add(clamp.emit_count)
+                                        >= max_new
+                                    || truncated_by_budget
+                                    || clamp.emit_count < raw_emitted_len
+                                    || (trailing_empty_row_error.is_some()
+                                        && reasoning_tracker_cuts_after_prefix(
+                                            &turn.payload.reasoning_tracker,
+                                            &tokens,
+                                        ));
+                                timeline::lane_counts(
+                                    seq_id,
+                                    tree_out.draft_count,
+                                    effective_count,
+                                    clamp.emit_count,
+                                );
+                                timeline::lane_mark(seq_id, Mark::StopClamp);
+                                (tokens, clamp, effective_count, prefix_ends_or_cuts)
+                            };
+                            if let Some(err_msg) = trailing_empty_row_error
+                                && !prefix_ends_or_cuts
+                            {
+                                self.inner.abort_scheduled_multi_lane_verify_tree(&[seq_id]);
+                                self.inner.release_scheduled_speculation(seq_id);
+                                results.push((
+                                    item.plan_index,
+                                    Self::speculative_failure(
+                                        &mut running[item.turn_index],
+                                        row,
+                                        Error::from_reason(err_msg),
+                                    ),
+                                ));
+                                continue;
+                            }
+                            let keep_nodes = &tree_out.accepted_nodes[..clamp.keep];
+                            let keep_contiguous =
+                                keep_nodes.iter().enumerate().all(|(i, &node)| i == node);
+                            staged.push(StagedMultiLaneTree {
+                                work_idx: idx,
+                                seq_id,
+                                tree_out,
+                                tokens,
+                                clamp,
+                                effective_count,
+                                keep_contiguous,
+                            });
+                        }
+
+                        let commit_results: Vec<Result<()>> = if staged.is_empty() {
+                            Vec::new()
+                        } else {
+                            let commit_reqs: Vec<ScheduledMultiLaneTreeCommit<'_>> = staged
+                                .iter()
+                                .map(|st| ScheduledMultiLaneTreeCommit {
+                                    seq_id: st.seq_id,
+                                    keep_nodes: &st.tree_out.accepted_nodes[..st.clamp.keep],
+                                    is_contiguous_prefix: st.keep_contiguous,
+                                    emitted_tokens: &st.tokens,
+                                })
+                                .collect();
+                            match self
+                                .inner
+                                .commit_scheduled_multi_lane_verify_tree(&commit_reqs)
+                            {
+                                Ok(v) if v.len() == staged.len() => v,
+                                Ok(_) => (0..staged.len())
+                                    .map(|_| {
+                                        Err(Error::from_reason(
+                                            "scheduled multi-lane tree commit count mismatch",
+                                        ))
+                                    })
+                                    .collect(),
+                                Err(err) => (0..staged.len())
+                                    .map(|_| Err(Error::from_reason(err.reason.clone())))
+                                    .collect(),
+                            }
+                        };
+                        crate::array::maybe_clear_cache_for_paged_step(plan.global_step as i32);
+
+                        let mut committed_count = 0usize;
+                        for (st, commit_res) in staged.into_iter().zip(commit_results) {
+                            let item = &work[st.work_idx];
+                            let row = &plan.rows[item.plan_index];
+                            if let Err(error) = commit_res {
+                                self.inner
+                                    .abort_scheduled_multi_lane_verify_tree(&[st.seq_id]);
+                                self.inner.release_scheduled_speculation(st.seq_id);
+                                results.push((
+                                    item.plan_index,
+                                    Self::speculative_failure(
+                                        &mut running[item.turn_index],
+                                        row,
+                                        error,
+                                    ),
+                                ));
+                                continue;
+                            }
+                            committed_count += 1;
+                            let turn = &mut running[item.turn_index];
+                            if st.tree_out.draft_count >= 1 {
+                                turn.payload.profiler.record_mtp_cycle(
+                                    st.tree_out.draft_count,
+                                    st.tree_out.accepted_draft_count.min(st.effective_count),
+                                );
+                            }
+                            timeline::lane_mark(st.seq_id, Mark::PostCommit);
+                            for (index, &token) in st.tokens.iter().enumerate() {
+                                turn.payload.generated_tokens.push(token);
+                                turn.payload.profiler.step();
+                                let reasoning = turn.payload.reasoning_tracker.observe_token(token);
+                                turn.payload.last_is_reasoning = reasoning;
+                                turn.payload.profiler.mark_first_token();
+                                let cancel_token = st.clamp.stop == Some(CycleStop::Cancelled)
+                                    && index + 1 == st.tokens.len();
+                                let eos = token == turn.payload.eos_id
+                                    || turn.payload.extra_eos_ids.contains(&token);
+                                if !cancel_token
+                                    && !(eos && !B::STREAM_EOS_TOKEN)
+                                    && turn.payload.response.sink().is_some()
+                                {
+                                    Self::stream_token(turn, token, reasoning);
+                                }
+                            }
+                            if !st.tokens.is_empty() {
+                                turn.payload.clock.token_event();
+                            }
+                            timeline::lane_mark(st.seq_id, Mark::Emit);
+                            let finished = st.clamp.stop.is_some()
+                                || turn.payload.generated_tokens.len()
+                                    >= turn.payload.params.max_new_tokens.max(0) as usize;
+                            if let Some(stop) = st.clamp.stop {
+                                turn.payload.finish_reason = match stop {
+                                    CycleStop::Length => "length",
+                                    CycleStop::Stop => "stop",
+                                    CycleStop::Cancelled => "cancelled",
+                                    CycleStop::Repetition(reason) => reason,
+                                }
+                                .into();
+                            }
+                            if finished {
+                                turn.payload.profiler.snapshot_memory_after();
+                                turn.payload.profiler.report();
+                                timeline::end_lane(st.seq_id);
+                            }
+                            results.push((
+                                item.plan_index,
+                                RowStepResult {
+                                    seq_id: turn.seq_id,
+                                    num_computed_tokens: st.clamp.keep as u32,
+                                    generated_token: None,
+                                    speculative: Some(SpeculativeRowResult {
+                                        verified_tokens: st.tree_out.tree_nodes as u32,
+                                        generated_tokens: st.tokens,
+                                        tree_verified: true,
+                                    }),
+                                    finished,
+                                    allocation_blocked: false,
+                                    prefill_micros: 0,
+                                    prefill_in_flight: false,
+                                },
+                            ));
+                        }
+                        return Ok((results, committed_count, 0));
+                    }
+                }
+            }
+        }
         // A mixed fixed/adaptive speculative wave keeps the fixed policy.
         // A speculative owner can temporarily have cap zero under pressure or
         // forcing; that does not turn it into an ordinary AR peer.

@@ -14617,4 +14617,772 @@ mod gpu_paged_parity_tests {
             assert_close("coded_decode_int8_vllm_d128", &got, &expected, 1.0e-2);
         }
     }
+
+    /// Regression test (Finding 3): a 1-block VMM grow crossing a `gran_min`
+    /// (`2 MiB`) mapping boundary must ask the governor for the FULL physical
+    /// mapping delta (`num_planes * gran_min`), NOT the smaller 1-block logical
+    /// delta. With governor headroom strictly between logical and physical delta,
+    /// the grow must be rejected without mutating or partially growing the pool;
+    /// once headroom reaches the physical delta, the grow succeeds cleanly and
+    /// notifies physical residency.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn cuda_vmm_grow_governor_charges_physical_mapping_boundary_delta() {
+        if !mlx_core::accelerator::cuda_ops_available()
+            || !unsafe { mlx_sys::mlx_cuda_kv_vmm_is_supported() }
+        {
+            return;
+        }
+        let gran = unsafe { mlx_sys::mlx_cuda_kv_vmm_granularity() } as u64;
+        assert!(gran > 0);
+
+        // 4 layers (8 planes), block_size=32, num_kv_heads=4, head_size=256, BF16:
+        // 1 block/plane = 64 KiB; `boundary_blocks = gran / 64 KiB` (32 blocks for 2 MiB gran).
+        let per_plane_block = 64u64 << 10;
+        assert_eq!(gran % per_plane_block, 0);
+        let boundary_blocks = (gran / per_plane_block) as u32;
+        let max_blocks = boundary_blocks * 2;
+        let cfg = mlx_paged_attn::PagedAttentionConfig {
+            block_size: 32,
+            num_kv_heads: 4,
+            head_size: 256,
+            num_layers: 4,
+            gpu_memory_mb: 256,
+            max_seq_len: Some(max_blocks * 32),
+            max_batch_size: Some(2),
+        };
+        let pool = Arc::new(
+            mlx_paged_attn::LayerKVPool::new(
+                cfg,
+                boundary_blocks,
+                max_blocks,
+                mlx_paged_attn::metal::MetalDtype::BFloat16,
+            )
+            .expect("vmm pool"),
+        );
+        assert!(pool.is_zero_copy_resizable());
+        assert_eq!(pool.resident_bytes(), 8 * gran);
+
+        let allocator = Arc::new(Mutex::new(BlockAllocator::new(
+            boundary_blocks,
+            max_blocks,
+            32,
+        )));
+        let mut adapter = PagedKVCacheAdapter::new(Arc::clone(&allocator), Arc::clone(&pool), 32)
+            .expect("adapter");
+        adapter.set_extent_growth(1);
+
+        let logical_delta = 8 * per_plane_block;
+        let physical_delta = 8 * gran;
+        assert!(logical_delta < physical_delta);
+        assert_eq!(
+            adapter
+                .grow_admission_bytes(boundary_blocks + 1)
+                .expect("admission bytes"),
+            physical_delta,
+            "1-block VMM grow across gran boundary must ask governor for full physical delta"
+        );
+
+        struct BudgetAdmission {
+            headroom: Arc<Mutex<u64>>,
+            asked: Arc<Mutex<Vec<u64>>>,
+        }
+        impl PoolAdmission for BudgetAdmission {
+            fn admit_grow(
+                &self,
+                bytes: u64,
+                grow: &mut dyn FnMut() -> Result<bool, String>,
+            ) -> bool {
+                self.asked.lock().unwrap().push(bytes);
+                if bytes > *self.headroom.lock().unwrap() {
+                    return false;
+                }
+                grow().unwrap_or(false)
+            }
+            fn held_blocks(&self) -> u32 {
+                0
+            }
+        }
+
+        let asked = Arc::new(Mutex::new(Vec::<u64>::new()));
+        // Strictly between logical_delta (512 KiB) and physical_delta (16 MiB).
+        let headroom = Arc::new(Mutex::new(
+            logical_delta + (physical_delta - logical_delta) / 2,
+        ));
+        adapter.set_admission(Arc::new(BudgetAdmission {
+            headroom: Arc::clone(&headroom),
+            asked: Arc::clone(&asked),
+        }));
+        let notified = Arc::new(Mutex::new(Vec::<u64>::new()));
+        {
+            let notified = Arc::clone(&notified);
+            adapter.set_pool_growth_notifier(Some(Arc::new(move |bytes| {
+                notified.lock().unwrap().push(bytes);
+            })));
+        }
+
+        // Governor must REJECT when headroom < physical_delta, leaving pool untouched!
+        assert!(
+            !adapter.try_grow_pool(1),
+            "governor must reject 1-block VMM grow when headroom < physical mapping delta"
+        );
+        assert_eq!(*asked.lock().unwrap(), vec![physical_delta]);
+        assert_eq!(pool.num_blocks(), boundary_blocks);
+        assert_eq!(pool.resident_bytes(), 8 * gran);
+        assert!(!pool.shrink_pending());
+        assert!(notified.lock().unwrap().is_empty());
+
+        // Raise headroom to exact physical_delta: 1-block grow must succeed cleanly!
+        asked.lock().unwrap().clear();
+        *headroom.lock().unwrap() = physical_delta;
+        assert!(
+            adapter.try_grow_pool(1),
+            "governor must admit 1-block VMM grow when headroom >= physical mapping delta"
+        );
+        assert_eq!(*asked.lock().unwrap(), vec![physical_delta]);
+        assert_eq!(pool.num_blocks(), boundary_blocks + 1);
+        assert_eq!(pool.resident_bytes(), 16 * gran);
+        assert_eq!(adapter.pool_resident_bytes(), 16 * gran);
+        assert_eq!(*notified.lock().unwrap(), vec![16 * gran]);
+
+        // Subsequent 1-block grow within the newly mapped 2nd chunk needs 0 physical bytes!
+        asked.lock().unwrap().clear();
+        *headroom.lock().unwrap() = 0;
+        assert_eq!(
+            adapter
+                .grow_admission_bytes(boundary_blocks + 2)
+                .expect("in-chunk admission bytes"),
+            0
+        );
+        assert!(adapter.try_grow_pool(1));
+        assert_eq!(*asked.lock().unwrap(), vec![0]);
+        assert_eq!(pool.num_blocks(), boundary_blocks + 2);
+        assert_eq!(pool.resident_bytes(), 16 * gran);
+    }
+
+    /// Regression test (Round 2 Finding 3): a mixed VMM+legacy pool (large K/V
+    /// `>= 2 MiB` on VMM + small index plane `< 2 MiB` on legacy across 8 layers)
+    /// must request single-layer transient overlap from the governor (NOT
+    /// all-layer legacy staging) and complete `try_grow_pool` cleanly when
+    /// governor headroom matches that exact single-layer budget.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn cuda_vmm_mixed_pool_grow_fits_tight_single_layer_governor_budget() {
+        if !mlx_core::accelerator::cuda_ops_available()
+            || !unsafe { mlx_sys::mlx_cuda_kv_vmm_is_supported() }
+        {
+            return;
+        }
+        let gran = unsafe { mlx_sys::mlx_cuda_kv_vmm_granularity() } as u64;
+        assert!(gran > 0);
+
+        // 8 layers, block_size=32, num_kv_heads=2, head_size=256, BF16,
+        // with 32x256 BF16 index plane:
+        //   K/V per block = 32 KiB -> 96 blocks = 3 MiB (>= 2 MiB -> VMM)
+        //   Index per block = 16 KiB -> 96 blocks = 1.5 MiB (< 2 MiB -> Legacy)
+        let cfg = mlx_paged_attn::PagedAttentionConfig {
+            block_size: 32,
+            num_kv_heads: 2,
+            head_size: 256,
+            num_layers: 8,
+            gpu_memory_mb: 256,
+            max_seq_len: Some(96 * 32),
+            max_batch_size: Some(2),
+        };
+        let layout = mlx_paged_attn::PageLayout {
+            values_token_major: true,
+            keys_token_major: false,
+            index_rows: 32,
+            index_dimension: 256,
+        };
+        let pool = Arc::new(
+            mlx_paged_attn::LayerKVPool::new_with_layout(
+                cfg,
+                32,
+                96,
+                mlx_paged_attn::metal::MetalDtype::BFloat16,
+                layout,
+            )
+            .expect("mixed VMM+legacy pool"),
+        );
+        assert!(pool.has_vmm_planes());
+        assert!(!pool.is_zero_copy_resizable());
+
+        let allocator = Arc::new(Mutex::new(BlockAllocator::new(32, 96, 32)));
+        let mut adapter = PagedKVCacheAdapter::new(Arc::clone(&allocator), Arc::clone(&pool), 32)
+            .expect("adapter");
+        adapter.set_extent_growth(64);
+
+        let delta = pool.projected_grow_delta_bytes(96).expect("delta");
+        let transient = adapter.grow_transient_bytes(96).expect("transient");
+        let admission_bytes = adapter.grow_admission_bytes(96).expect("admission");
+        assert_eq!(admission_bytes, delta + transient);
+        // Naive all-layers legacy staging needs `8 * old_index` (= 4 MiB) extra
+        // overlap on top of `delta`, whereas single-layer `transient` is only
+        // `1 * old_layer` (= 2.5 MiB).
+        let all_layer_legacy_overlap = 8 * (32 * 16 * 1024u64);
+        assert!(
+            transient < all_layer_legacy_overlap,
+            "single-layer transient ({transient}) must stay below all-8-layer legacy overlap ({all_layer_legacy_overlap})"
+        );
+
+        struct TightBudgetAdmission {
+            budget: u64,
+            asked: Arc<Mutex<Vec<u64>>>,
+        }
+        impl PoolAdmission for TightBudgetAdmission {
+            fn admit_grow(
+                &self,
+                bytes: u64,
+                grow: &mut dyn FnMut() -> Result<bool, String>,
+            ) -> bool {
+                self.asked.lock().unwrap().push(bytes);
+                if bytes > self.budget {
+                    return false;
+                }
+                grow().unwrap_or(false)
+            }
+            fn held_blocks(&self) -> u32 {
+                0
+            }
+        }
+
+        let asked = Arc::new(Mutex::new(Vec::<u64>::new()));
+        adapter.set_admission(Arc::new(TightBudgetAdmission {
+            budget: admission_bytes,
+            asked: Arc::clone(&asked),
+        }));
+        assert!(
+            adapter.try_grow_pool(64),
+            "mixed VMM+legacy grow must succeed under tight single-layer governor budget"
+        );
+        assert_eq!(*asked.lock().unwrap(), vec![admission_bytes]);
+        assert_eq!(pool.num_blocks(), 96);
+    }
+
+    /// Regression test (Round 4 Finding 2): a CUDA VMM pool whose initial
+    /// logical size rounds up to `gran_min` (`2 MiB`) per plane MUST register
+    /// `adapter.pool_resident_bytes()` with `cache_limit::coordinator()` so
+    /// `grow_headroom_probe` computes exact sibling reservations BEFORE the
+    /// first resize (never undercounting sibling pools by `resident - logical`).
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn cuda_vmm_initial_registration_uses_resident_bytes_for_grow_headroom_probe() {
+        if !mlx_core::accelerator::cuda_ops_available()
+            || !unsafe { mlx_sys::mlx_cuda_kv_vmm_is_supported() }
+        {
+            return;
+        }
+        let gran = unsafe { mlx_sys::mlx_cuda_kv_vmm_granularity() } as u64;
+        assert!(gran > 0);
+
+        // 4 layers (8 planes), block_size=32, num_kv_heads=4, head_size=256, BF16:
+        // 1 block/plane = 64 KiB; `boundary_blocks = gran / 64 KiB` (32 blocks for 2 MiB gran).
+        // Start at `initial_blocks = boundary_blocks / 4` (8 blocks) so logical = 4 MiB
+        // while VMM resident = 8 * gran (16 MiB) -> 12 MiB rounding gap before any resize!
+        let per_plane_block = 64u64 << 10;
+        assert_eq!(gran % per_plane_block, 0);
+        let boundary_blocks = (gran / per_plane_block) as u32;
+        let initial_blocks = (boundary_blocks / 4).max(1);
+        assert!(initial_blocks < boundary_blocks);
+        let max_blocks = boundary_blocks * 2;
+        let cfg = mlx_paged_attn::PagedAttentionConfig {
+            block_size: 32,
+            num_kv_heads: 4,
+            head_size: 256,
+            num_layers: 4,
+            gpu_memory_mb: 256,
+            max_seq_len: Some(max_blocks * 32),
+            max_batch_size: Some(2),
+        };
+        let pool = Arc::new(
+            mlx_paged_attn::LayerKVPool::new(
+                cfg,
+                initial_blocks,
+                max_blocks,
+                mlx_paged_attn::metal::MetalDtype::BFloat16,
+            )
+            .expect("vmm pool"),
+        );
+        assert!(pool.is_zero_copy_resizable());
+        let allocator = Arc::new(Mutex::new(BlockAllocator::new(
+            initial_blocks,
+            max_blocks,
+            32,
+        )));
+        let mut adapter = PagedKVCacheAdapter::new(Arc::clone(&allocator), Arc::clone(&pool), 32)
+            .expect("adapter");
+        adapter.set_extent_growth(1);
+
+        let logical_bytes = adapter.pool_allocated_bytes().expect("logical bytes");
+        let resident_bytes = adapter.pool_resident_bytes();
+        assert_eq!(resident_bytes, 8 * gran);
+        assert!(
+            resident_bytes > logical_bytes,
+            "VMM pool must have resident ({resident_bytes}) > logical ({logical_bytes})"
+        );
+
+        let coord = mlx_core::cache_limit::coordinator();
+        let baseline = coord.registered_pool_bytes();
+        let sibling_pool_bytes = 10u64 << 20;
+        let _sibling_guard = coord.register_pool(sibling_pool_bytes);
+        let expected_sibling = baseline
+            .saturating_add(sibling_pool_bytes)
+            .saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES);
+
+        // Register our VMM pool with `pool_resident_bytes()` (matching initial load & restore).
+        let own_guard = coord.register_pool(resident_bytes);
+        let pool_id = own_guard.id();
+        adapter.set_pool_growth_notifier(Some(Arc::new(move |bytes| {
+            mlx_core::cache_limit::coordinator().update_pool(pool_id, bytes);
+        })));
+        assert_eq!(
+            coord.registered_pool_bytes(),
+            expected_sibling
+                .saturating_add(resident_bytes)
+                .saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES)
+        );
+
+        // Before the first resize: growing to `boundary_blocks` has 0 VMM rounding overhead
+        // and 0 transient overlap, so `grow_headroom_extra_reserved_bytes(boundary_blocks)`
+        // must equal the EXACT sibling reservation (zero undercounting!).
+        let extra = adapter
+            .grow_headroom_extra_reserved_bytes(boundary_blocks)
+            .expect("extra reserved bytes");
+        assert_eq!(
+            extra, expected_sibling,
+            "grow_headroom_probe must preserve exact sibling reservation before first resize"
+        );
+
+        // Contrast: registering logical `pool_allocated_bytes()` would have undercounted
+        // the sibling by `resident_bytes - logical_bytes`!
+        let buggy_total = expected_sibling
+            .saturating_add(logical_bytes)
+            .saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES);
+        let buggy_sibling_estimate = buggy_total
+            .saturating_sub(resident_bytes.saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES));
+        assert!(
+            buggy_sibling_estimate < expected_sibling,
+            "confirm test geometry catches logical-registration undercounting"
+        );
+
+        // Grow across the 2 MiB boundary (`initial_blocks -> boundary_blocks + 1`) and
+        // verify the coordinator & headroom probe remain exact afterwards too!
+        let grow_delta = (boundary_blocks + 1) - initial_blocks;
+        assert!(adapter.try_grow_pool(grow_delta));
+        let grown_resident = adapter.pool_resident_bytes();
+        assert_eq!(grown_resident, 16 * gran);
+        assert_eq!(
+            coord.registered_pool_bytes(),
+            expected_sibling
+                .saturating_add(grown_resident)
+                .saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES)
+        );
+        assert_eq!(
+            adapter
+                .grow_headroom_extra_reserved_bytes(max_blocks)
+                .expect("post-grow extra reserved bytes"),
+            expected_sibling
+        );
+        drop(own_guard);
+    }
+
+    /// Regression test (Round 4 Finding 3): on CUDA VMM pools, shrink MUST
+    /// return the actual physical `resident_bytes()` delta — `0` when staying
+    /// within one `gran_min` (`2 MiB`) chunk OR when a surviving external view
+    /// pins the tail mapping across a chunk boundary, and `num_planes * gran`
+    /// once the tail chunks are genuinely unmapped!
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn cuda_vmm_shrink_returns_physical_resident_delta_and_zero_when_pinned() {
+        if !mlx_core::accelerator::cuda_ops_available()
+            || !unsafe { mlx_sys::mlx_cuda_kv_vmm_is_supported() }
+        {
+            return;
+        }
+        let gran = unsafe { mlx_sys::mlx_cuda_kv_vmm_granularity() } as u64;
+        assert!(gran > 0);
+
+        let per_plane_block = 64u64 << 10;
+        assert_eq!(gran % per_plane_block, 0);
+        let boundary_blocks = (gran / per_plane_block) as u32;
+        let max_blocks = boundary_blocks * 2;
+        let cfg = mlx_paged_attn::PagedAttentionConfig {
+            block_size: 32,
+            num_kv_heads: 4,
+            head_size: 256,
+            num_layers: 4,
+            gpu_memory_mb: 256,
+            max_seq_len: Some(max_blocks * 32),
+            max_batch_size: Some(2),
+        };
+        let pool = Arc::new(
+            mlx_paged_attn::LayerKVPool::new(
+                cfg,
+                boundary_blocks,
+                max_blocks,
+                mlx_paged_attn::metal::MetalDtype::BFloat16,
+            )
+            .expect("vmm pool"),
+        );
+        assert!(pool.is_zero_copy_resizable());
+        assert_eq!(pool.resident_bytes(), 8 * gran);
+
+        let allocator = Arc::new(Mutex::new(BlockAllocator::new(
+            boundary_blocks,
+            max_blocks,
+            32,
+        )));
+        let mut adapter = PagedKVCacheAdapter::new(Arc::clone(&allocator), Arc::clone(&pool), 32)
+            .expect("adapter");
+        adapter.set_extent_growth(1);
+        let coord = mlx_core::cache_limit::coordinator();
+        let baseline = coord.registered_pool_bytes();
+        let own_guard = coord.register_pool(pool.resident_bytes());
+        let pool_id = own_guard.id();
+        let strong_before_reader = Arc::strong_count(&pool);
+        {
+            let weak_pool = Arc::downgrade(&pool);
+            coord.set_pool_live_reader(
+                pool_id,
+                Some(Arc::new(move || {
+                    weak_pool.upgrade().map(|p| p.resident_bytes())
+                })),
+            );
+        }
+        assert_eq!(
+            Arc::strong_count(&pool),
+            strong_before_reader,
+            "coordinator live reader must hold only a Weak<LayerKVPool> so model unload never leaks"
+        );
+        let notified = Arc::new(Mutex::new(Vec::<u64>::new()));
+        {
+            let notified = Arc::clone(&notified);
+            adapter.set_pool_growth_notifier(Some(Arc::new(move |bytes| {
+                mlx_core::cache_limit::coordinator().update_pool(pool_id, bytes);
+                notified.lock().unwrap().push(bytes);
+            })));
+        }
+        assert_eq!(
+            coord.registered_pool_bytes(),
+            baseline
+                .saturating_add(8 * gran)
+                .saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES)
+        );
+
+        // Grow 2 blocks past the gran boundary (`32 -> 34`): resident jumps `8 * gran -> 16 * gran`.
+        assert!(adapter.try_grow_pool(2));
+        assert_eq!(pool.num_blocks(), boundary_blocks + 2);
+        assert_eq!(pool.resident_bytes(), 16 * gran);
+        assert_eq!(
+            coord.registered_pool_bytes(),
+            baseline
+                .saturating_add(16 * gran)
+                .saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES)
+        );
+        notified.lock().unwrap().clear();
+
+        // Case A: hold blocks `0..=boundary_blocks` so the deepest legal cut is
+        // `boundary_blocks + 1` (cannot cross chunk boundary `32`). Shrinking
+        // `34 -> 33` stays within the 2nd chunk -> MUST return 0 freed bytes!
+        adapter.reset_for_new_request(1).expect("reset req");
+        adapter
+            .allocate_suffix_blocks((boundary_blocks + 1) * 32)
+            .expect("hold boundary_blocks + 1 blocks");
+        let freed_in_chunk = adapter.try_release_pool_extents(1, false);
+        assert_eq!(pool.num_blocks(), boundary_blocks + 1);
+        assert_eq!(pool.resident_bytes(), 16 * gran);
+        assert_eq!(
+            freed_in_chunk, 0,
+            "VMM shrink staying within one gran chunk must report 0 freed bytes"
+        );
+        assert!(
+            notified.lock().unwrap().is_empty(),
+            "notifier must not fire when resident bytes are unchanged"
+        );
+        adapter.release_request().expect("release held blocks");
+
+        // Case B: hold surviving external views of all 8 planes while shrinking across
+        // the chunk boundary (`33 -> 32`). Logical crosses the boundary, but views pin
+        // every tail chunk -> MUST return 0 freed bytes while views remain live!
+        let mut pinned_views: Vec<MxArray> = Vec::with_capacity(8);
+        for layer in 0..4u32 {
+            let k_raw = pool.key_cache_array_raw(layer).expect("key view");
+            let v_raw = pool.value_cache_array_raw(layer).expect("value view");
+            pinned_views.push(MxArray::from_handle(k_raw, "test_pinned_k").unwrap());
+            pinned_views.push(MxArray::from_handle(v_raw, "test_pinned_v").unwrap());
+        }
+        let freed_pinned = adapter.try_release_pool_extents(1, false);
+        assert_eq!(pool.num_blocks(), boundary_blocks);
+        assert_eq!(
+            pool.resident_bytes(),
+            16 * gran,
+            "surviving external views must keep tail VMM chunks mapped"
+        );
+        assert_eq!(
+            coord.registered_pool_bytes(),
+            baseline
+                .saturating_add(16 * gran)
+                .saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES),
+            "coordinator charge must reflect pinned tail VMM chunks while views stay live"
+        );
+        assert_eq!(
+            freed_pinned, 0,
+            "VMM shrink must report 0 freed bytes while surviving views pin tail chunks"
+        );
+        assert!(
+            !pool.shrink_pending(),
+            "pinned external views must not report reclaimable shrink_pending()"
+        );
+        assert!(
+            notified.lock().unwrap().is_empty(),
+            "notifier must not report freed bytes while tail chunks remain pinned"
+        );
+
+        // Drop all surviving external views -> C++ deleter unmaps the tail chunks immediately!
+        // Codex Round 5 Finding 2: coordinator's reported pool charge AND headroom probe MUST
+        // drop immediately upon unmap, BEFORE any subsequent resize!
+        drop(pinned_views);
+        assert_eq!(
+            pool.resident_bytes(),
+            8 * gran,
+            "dropping pinned external views must immediately unmap tail VMM chunks"
+        );
+        assert_eq!(
+            coord.registered_pool_bytes(),
+            baseline
+                .saturating_add(8 * gran)
+                .saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES),
+            "coordinator charge must immediately drop to 8 * gran when final pinned view drops (before any subsequent resize)"
+        );
+        assert_eq!(
+            adapter
+                .grow_headroom_extra_reserved_bytes(boundary_blocks)
+                .expect("post-unmap extra reserved bytes"),
+            baseline,
+            "grow_headroom_extra_reserved_bytes must not retain stale 8 * gran self-charge after delayed VMM unmap"
+        );
+
+        // Case C: grow back across the boundary (`32 -> 33`) and shrink unpinned (`33 -> 32`):
+        // MUST return the exact physical freed bytes (`8 * gran`), NOT the 512 KiB logical delta!
+        assert!(adapter.try_grow_pool(1));
+        assert_eq!(pool.resident_bytes(), 16 * gran);
+        assert_eq!(
+            coord.registered_pool_bytes(),
+            baseline
+                .saturating_add(16 * gran)
+                .saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES)
+        );
+        notified.lock().unwrap().clear();
+
+        let freed_unpinned = adapter.try_release_pool_extents(1, false);
+        assert_eq!(pool.num_blocks(), boundary_blocks);
+        assert_eq!(pool.resident_bytes(), 8 * gran);
+        assert_eq!(
+            coord.registered_pool_bytes(),
+            baseline
+                .saturating_add(8 * gran)
+                .saturating_add(mlx_paged_attn::RESTORE_STAGING_BYTES)
+        );
+        assert_eq!(
+            freed_unpinned,
+            8 * gran,
+            "unpinned VMM shrink across chunk boundary must report actual physical freed bytes"
+        );
+        assert_eq!(*notified.lock().unwrap(), vec![8 * gran]);
+
+        // Case D: transiently failed `cuMemUnmap` during shrink leaves logical
+        // blocks at `boundary_blocks` while tail VMM chunks stay mapped (`16 * gran`).
+        // `shrink_pending()` MUST return `true`, and retrying via
+        // `try_release_pool_extents` (`finish_pending_shrink()` at the same logical
+        // block count) once the fault clears MUST reclaim all `8 * gran` bytes!
+        struct ClearVmmFaultGuard;
+        impl Drop for ClearVmmFaultGuard {
+            fn drop(&mut self) {
+                unsafe { mlx_sys::mlx_cuda_kv_vmm_set_fault_for_test(0) };
+            }
+        }
+        assert!(adapter.try_grow_pool(1));
+        assert_eq!(pool.num_blocks(), boundary_blocks + 1);
+        assert_eq!(pool.resident_bytes(), 16 * gran);
+        notified.lock().unwrap().clear();
+        {
+            let _fault_guard = ClearVmmFaultGuard;
+            // Bit 2 = kVmmFaultUnmap.
+            unsafe { mlx_sys::mlx_cuda_kv_vmm_set_fault_for_test(2) };
+            let freed_faulted = adapter.try_release_pool_extents(1, false);
+            assert_eq!(pool.num_blocks(), boundary_blocks);
+            assert_eq!(
+                pool.resident_bytes(),
+                16 * gran,
+                "failed cuMemUnmap must leave physical tail chunks mapped"
+            );
+            assert_eq!(
+                freed_faulted, 0,
+                "failed cuMemUnmap must report 0 physical bytes freed"
+            );
+            assert!(
+                pool.shrink_pending(),
+                "unpinned VMM tail after failed cuMemUnmap must report shrink_pending()"
+            );
+        }
+        let freed_retry = adapter.try_release_pool_extents(1, false);
+        assert_eq!(pool.num_blocks(), boundary_blocks);
+        assert_eq!(
+            pool.resident_bytes(),
+            8 * gran,
+            "finish_pending_shrink() retry at same logical blocks must unmap VMM tail chunks"
+        );
+        assert_eq!(
+            freed_retry,
+            8 * gran,
+            "finish_pending_shrink() retry must report reclaimed physical VMM bytes"
+        );
+        assert!(
+            !pool.shrink_pending(),
+            "shrink_pending() must clear once VMM tail chunks are reclaimed"
+        );
+        assert_eq!(*notified.lock().unwrap(), vec![8 * gran]);
+
+        drop(own_guard);
+        assert_eq!(coord.registered_pool_bytes(), baseline);
+    }
+
+    /// Regression test (Round 7 Finding 2): on a geometrically grown CUDA VMM
+    /// pool where a single logical extent cut lands inside a multi-MiB VMM
+    /// chunk (and would free 0 physical bytes), `release_free_extents` and
+    /// `try_release_pool_extents(..., true)` MUST step down to the reclaimable
+    /// VMM chunk boundary when legal (`>= min_legal_blocks`) and return `> 0`
+    /// physical bytes, while still respecting held blocks and runway floors.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn cuda_vmm_release_extents_crosses_chunk_boundary_when_first_logical_cut_frees_zero() {
+        if !mlx_core::accelerator::cuda_ops_available()
+            || !unsafe { mlx_sys::mlx_cuda_kv_vmm_is_supported() }
+        {
+            return;
+        }
+        let gran = unsafe { mlx_sys::mlx_cuda_kv_vmm_granularity() } as u64;
+        assert!(gran > 0);
+
+        // 4 layers (8 planes), block_size=32, num_kv_heads=4, head_size=256, BF16:
+        // 1 block/plane = 64 KiB. Start at 1 gran per plane (32 blocks for 2 MiB gran)
+        // and grow geometrically by 8 * gran (16 MiB = one full VMM chunk) in one step
+        // so chunk 0 = [0..gran] and chunk 1 = [gran..9*gran] (288 blocks total).
+        let per_plane_block = 64u64 << 10;
+        assert_eq!(gran % per_plane_block, 0);
+        let boundary_blocks = (gran / per_plane_block) as u32;
+        let chunk_blocks = ((16u64 << 20).max(gran) / gran) as u32 * boundary_blocks;
+        assert!(
+            chunk_blocks >= boundary_blocks * 2,
+            "geometric chunk must span multiple extents"
+        );
+        let grown_blocks = boundary_blocks + chunk_blocks;
+
+        let cfg = mlx_paged_attn::PagedAttentionConfig {
+            block_size: 32,
+            num_kv_heads: 4,
+            head_size: 256,
+            num_layers: 4,
+            gpu_memory_mb: 512,
+            max_seq_len: Some(grown_blocks * 32),
+            max_batch_size: Some(2),
+        };
+        let pool = Arc::new(
+            mlx_paged_attn::LayerKVPool::new(
+                cfg,
+                boundary_blocks,
+                grown_blocks,
+                mlx_paged_attn::metal::MetalDtype::BFloat16,
+            )
+            .expect("vmm pool"),
+        );
+        assert!(pool.is_zero_copy_resizable());
+        assert_eq!(pool.resident_bytes(), 8 * gran);
+
+        let allocator = Arc::new(Mutex::new(BlockAllocator::new(
+            boundary_blocks,
+            grown_blocks,
+            32,
+        )));
+        let mut adapter = PagedKVCacheAdapter::new(Arc::clone(&allocator), Arc::clone(&pool), 32)
+            .expect("adapter");
+        adapter.set_extent_growth(boundary_blocks);
+        adapter.set_grow_headroom_probe_override(Some(Arc::new(Ok)));
+
+        // Grow in one geometric jump across the 16 MiB VMM chunk: `boundary_blocks -> grown_blocks`.
+        assert!(adapter.try_grow_pool(chunk_blocks));
+        assert_eq!(pool.num_blocks(), grown_blocks);
+        let grown_resident = pool.resident_bytes();
+        let expected_chunk_reclaim = grown_resident - 8 * gran;
+        assert!(expected_chunk_reclaim >= 8 * gran);
+
+        // Confirm `vmm_reclaim_target_blocks` identifies the exact chunk boundary when
+        // the first logical extent cut (`grown_blocks - boundary_blocks`) lands inside chunk 1.
+        let first_logical_cut = grown_blocks - boundary_blocks;
+        assert_eq!(
+            pool.vmm_reclaim_target_blocks(first_logical_cut, boundary_blocks),
+            boundary_blocks,
+            "first logical extent cut lands inside the 16 MiB chunk; VMM helper must target boundary_blocks"
+        );
+
+        // 1. `release_free_extents` with a small shortfall (1 byte -> 1 logical extent):
+        //    MUST cross all the way to `boundary_blocks` and reclaim the whole 16 MiB chunk!
+        let freed = adapter.release_free_extents(1, false);
+        assert_eq!(pool.num_blocks(), boundary_blocks);
+        assert_eq!(pool.resident_bytes(), 8 * gran);
+        assert_eq!(
+            freed, expected_chunk_reclaim,
+            "release_free_extents must cross the VMM chunk boundary and report physical bytes freed"
+        );
+
+        // 2. Grow back and hold `boundary_blocks * 2` blocks so `min_legal > boundary_blocks`:
+        //    `release_free_extents(1, false)` must NOT violate held blocks and must NOT
+        //    over-cut beyond the first logical extent when no legal cut can free a VMM chunk.
+        assert!(adapter.try_grow_pool(chunk_blocks));
+        assert_eq!(pool.resident_bytes(), grown_resident);
+        adapter.reset_for_new_request(10).expect("reset req");
+        adapter
+            .allocate_suffix_blocks(boundary_blocks * 2 * 32)
+            .expect("hold 2 extents");
+        let freed_blocked = adapter.release_free_extents(1, false);
+        assert_eq!(
+            freed_blocked, 0,
+            "when held blocks prevent reaching the VMM chunk boundary, physical freed bytes must be 0"
+        );
+        assert_eq!(
+            pool.num_blocks(),
+            first_logical_cut,
+            "must not over-cut past the requested logical extent when no legal cut frees a VMM chunk"
+        );
+        assert_eq!(pool.resident_bytes(), grown_resident);
+        adapter.release_request().expect("release held blocks");
+
+        // 3. Register cache-only prefix blocks above `boundary_blocks` so free-only release
+        //    cannot reach `boundary_blocks`, then verify the evicting path
+        //    (`try_release_pool_extents(1, true)`) evicts dead leaves past the chunk boundary
+        //    and reclaims the full physical chunk.
+        let cached_blocks = boundary_blocks * 2;
+        let tokens: Vec<u32> = (1..=(cached_blocks * 32)).collect();
+        adapter.reset_for_new_request(11).expect("reset req 11");
+        adapter
+            .allocate_suffix_blocks(tokens.len() as u32)
+            .expect("alloc cached prefix");
+        adapter.record_tokens(&tokens).expect("record tokens");
+        assert_eq!(
+            adapter
+                .register_full_blocks_for_reuse(&[], 0)
+                .expect("register prefix blocks"),
+            cached_blocks
+        );
+        adapter.release_request().expect("release to cache-only");
+
+        let freed_evict = adapter.try_release_pool_extents(1, true);
+        assert_eq!(pool.num_blocks(), boundary_blocks);
+        assert_eq!(pool.resident_bytes(), 8 * gran);
+        assert_eq!(
+            freed_evict, expected_chunk_reclaim,
+            "evicting release must step past the VMM chunk boundary and reclaim physical bytes"
+        );
+    }
 }

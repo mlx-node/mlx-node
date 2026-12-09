@@ -24,6 +24,16 @@ impl GdnProjections {
             b: slice(&self.b)?,
         })
     }
+
+    pub(super) fn slice_rows(&self, lo: usize, hi: usize) -> Result<Self> {
+        let slice = |a: &MxArray| a.slice_axis(1, lo as i64, hi as i64);
+        Ok(Self {
+            qkv: slice(&self.qkv)?,
+            z: slice(&self.z)?,
+            a: slice(&self.a)?,
+            b: slice(&self.b)?,
+        })
+    }
 }
 impl AttentionProjections {
     pub fn row(&self, row: usize) -> Result<Self> {

@@ -1336,6 +1336,7 @@ impl Inner {
                 Ok(())
             })();
             if let Err(error) = setup {
+                self.clear_pending_verify();
                 for (lane, base) in lanes.into_iter().zip(bases) {
                     self.rows.insert(lane.seq, base);
                 }
@@ -1374,6 +1375,7 @@ impl Inner {
                     return Ok(logits);
                 }
                 Err(error) => {
+                    self.clear_pending_verify();
                     for (lane, base) in lanes.into_iter().zip(bases) {
                         self.rows.insert(lane.seq, base);
                         self.mtp.release(lane.seq);
@@ -1421,6 +1423,7 @@ impl Inner {
                 Ok(())
             })();
             if let Err(error) = setup {
+                self.clear_pending_verify();
                 for lane in vlanes {
                     self.rows.insert(lane.seq, lane.state);
                 }
@@ -1456,6 +1459,7 @@ impl Inner {
                     return Ok(logits);
                 }
                 Err(error) => {
+                    self.clear_pending_verify();
                     for lane in vlanes {
                         self.rows.insert(lane.seq, lane.state);
                         self.mtp.release(lane.seq);
@@ -1516,6 +1520,7 @@ impl Inner {
                     logits.push(batch_logits);
                 }
                 Err(error) => {
+                    self.clear_pending_verify();
                     let lane = vlanes.remove(0);
                     self.rows.insert(lane.seq, lane.state);
                     self.mtp.release(row.seq_id);
@@ -1530,9 +1535,40 @@ impl Inner {
         }
     }
     pub fn commit_mtp(&mut self, rows: &[ScheduledVerifyCommit]) -> Result<Vec<Result<()>>> {
+        // Close the verify wave timer BEFORE the per-row commit loop so
+        // `prepare_commit`, `cell_from_prepared_commit`, `rollback_last_tokens`,
+        // and Design-B BF16 decode checkpointing are NEVER attributed to
+        // `verify_ms[L][T]`.
+        let any_valid_keep = self.decoder.paged.is_some()
+            && rows.iter().any(|row| {
+                row.keep > 0
+                    && self
+                        .mtp
+                        .pending
+                        .get(&row.seq_id)
+                        .is_some_and(|pending| row.keep <= pending.tokens.len())
+            });
+        let any_valid_available = any_valid_keep
+            && rows.iter().any(|row| {
+                row.keep > 0
+                    && self.mtp.pending.get(&row.seq_id).is_some_and(|pending| {
+                        row.keep <= pending.tokens.len()
+                            && unsafe {
+                                mlx_sys::mlx_array_is_available(pending.logits.as_raw_ptr())
+                            }
+                    })
+            });
+        if any_valid_available {
+            self.note_verify_wave_complete();
+        } else if !any_valid_keep {
+            // Empty/invalid commit or all-zero rollback after eval error: drop
+            // pending timer without poisoning `verify_ms`.
+            self.clear_pending_verify();
+        }
         let mut results = Vec::with_capacity(rows.len());
         let mut committed_taps = Vec::new();
         let mut synced = false;
+        let mut any_checkpoint_queued = false;
         for row in rows {
             results.push((|| {
                 // Phase 1: validate pending transaction & `row.keep` BEFORE
@@ -1561,6 +1597,9 @@ impl Inner {
                 if needs_sync {
                     crate::array::synchronize();
                     synced = true;
+                    if any_valid_keep {
+                        self.note_verify_wave_complete();
+                    }
                 }
                 self.activate_paged_seq(row.seq_id)?;
 
@@ -1610,6 +1649,7 @@ impl Inner {
                             ) && let Ok(Some(cell)) =
                                 self.decoder.cell_from_prepared_commit(prep_b, grid)
                             {
+                                any_checkpoint_queued = true;
                                 boundary_capture = Some((boundary, cell));
                             }
                         }
@@ -1674,8 +1714,22 @@ impl Inner {
                 self.sync_saved_history_from_decoder();
                 if let Some((boundary, cell)) = boundary_capture {
                     self.store_bf16_decode_checkpoint(row.seq_id, boundary, cell);
+                    any_checkpoint_queued = true;
                 } else {
+                    let before_cp = self
+                        .prefix_states
+                        .decode_tracks
+                        .get(&row.seq_id)
+                        .and_then(|t| t.checkpoint);
                     self.maybe_capture_bf16_decode_checkpoint(row.seq_id);
+                    let after_cp = self
+                        .prefix_states
+                        .decode_tracks
+                        .get(&row.seq_id)
+                        .and_then(|t| t.checkpoint);
+                    if after_cp != before_cp {
+                        any_checkpoint_queued = true;
+                    }
                 }
                 if row.keep > 0
                     && let Some(taps) = pending.taps
@@ -1695,8 +1749,11 @@ impl Inner {
                 )
             })());
         }
-        if !rows.is_empty() && results.iter().any(Result::is_ok) {
-            self.note_verify_wave_complete();
+        // Safety net: ensure no pending verify timer leaks if all rows errored
+        // before completing above.
+        self.clear_pending_verify();
+        if any_checkpoint_queued {
+            self.mark_skip_next_propose_timing();
         }
         if !committed_taps.is_empty() {
             self.record_committed_draft_taps(committed_taps)?;

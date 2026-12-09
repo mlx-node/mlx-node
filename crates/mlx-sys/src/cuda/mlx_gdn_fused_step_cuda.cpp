@@ -1,6 +1,7 @@
 #include "mlx_common.h"
 
 #ifdef MLX_NODE_CUDA_ENABLED
+#include "cuda/cuda_workspace_registry.h"
 #include "mlx_cuda_ops.h"
 #include "mlx/primitives.h"
 
@@ -11,6 +12,7 @@
 #include <mutex>
 #include <optional>
 #include <unordered_map>
+#include <vector>
 
 namespace mlx::core {
 namespace {
@@ -195,6 +197,25 @@ struct GdnFlaWorkspace {
 GdnFlaWorkspace& get_gdn_fla_workspace(int dev, int stream_idx) {
   static std::mutex mu;
   static auto* map = new std::unordered_map<uint64_t, GdnFlaWorkspace>();
+  static const bool registered = []() {
+    mlx_cuda_register_workspace_cleaner([]() {
+      std::vector<GdnFlaWorkspace*> entries;
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        entries.reserve(map->size());
+        for (auto& kv : *map) {
+          entries.push_back(&kv.second);
+        }
+      }
+      for (auto* ws : entries) {
+        std::lock_guard<std::mutex> lk(ws->mu);
+        ++ws->use_gen;
+        ws->reset_locked();
+      }
+    });
+    return true;
+  }();
+  (void)registered;
   const uint64_t key =
       (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 32) |
       static_cast<uint32_t>(stream_idx);
@@ -690,6 +711,17 @@ public:
       const array& chunk_zmask = *zm_ref;
       const array& chunk_flags = *fl_ref;
       const array& chunk_k_scale = *ks_ref;
+      encoder.add_temporary(w_buf);
+      encoder.add_temporary(w_scale);
+      encoder.add_temporary(u_buf);
+      encoder.add_temporary(u_scale);
+      encoder.add_temporary(o_inter_buf);
+      encoder.add_temporary(o_inter_scale);
+      encoder.add_temporary(g_cum);
+      encoder.add_temporary(log_g);
+      encoder.add_temporary(chunk_zmask);
+      encoder.add_temporary(chunk_flags);
+      encoder.add_temporary(chunk_k_scale);
 
       // Stage 1: Parallel BT=64 WY prep (K@K^T, (I+A)^-1, W, U, decay metadata)
       {

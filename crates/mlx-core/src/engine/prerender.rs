@@ -7,10 +7,11 @@
 //! Correctness invariants:
 //! - Every dialect mirrors its family's `ChatBackend::render_prompt_counted`
 //!   byte-for-byte.
-//! - A snapshot of `Qwen3Tokenizer::turn_history_generation()` is taken BEFORE
-//!   rendering; on `"mlx-model"`, admission verifies the generation is unchanged
-//!   and the tokenizer `Arc` matches, falling back silently to inline rendering
-//!   if a concurrent turn updated `TurnTokenHistory` in between.
+//! - A scoped [`TurnHistorySnapshot`] is taken BEFORE rendering; on
+//!   `"mlx-model"`, admission verifies the tokenizer `Arc`, `cache_salt`, and
+//!   scoped history freshness (`is_prerender_history_fresh`), falling back
+//!   silently to inline rendering only if `clear()` ran or a concurrent turn
+//!   recorded an entry that could affect this prompt's encoding.
 //! - Rendered prompts immediately acquire a [`PendingPromptPin`] so concurrent
 //!   requests cannot evict their staging metadata before admission.
 //! - Media-bearing requests skip off-thread rendering (return `None`) so
@@ -26,7 +27,7 @@ use crate::engine::session::{
     normalize_reasoning_boundaries, structured_reasoning_boundary_ordinals,
 };
 use crate::engine::types::ChatConfig;
-use crate::tokenizer::turn_history::PendingPromptPin;
+use crate::tokenizer::turn_history::{PendingPromptPin, TurnHistorySnapshot};
 use crate::tokenizer::{ChatMessage, Qwen3Tokenizer};
 
 mod dialect_vis {
@@ -140,7 +141,9 @@ pub(crate) struct PrerenderedContinuation {
 /// RAII `PendingPromptPin` computed off `"mlx-model"`.
 pub struct PrerenderedPrompt {
     pub(crate) tokenizer: Arc<Qwen3Tokenizer>,
-    pub(crate) turn_history_gen: u64,
+    pub(crate) cache_salt: u64,
+    pub(crate) is_inkling2: bool,
+    pub(crate) turn_history_snapshot: TurnHistorySnapshot,
     pub(crate) full_tokens: Vec<u32>,
     pub(crate) prefix_breakpoints: Vec<u32>,
     pub(crate) prompt_parts: Option<PendingPromptParts>,
@@ -157,7 +160,19 @@ impl PrerenderedPrompt {
 
     #[doc(hidden)]
     pub fn turn_history_gen_for_test(&self) -> u64 {
-        self.turn_history_gen
+        self.turn_history_snapshot.history_gen
+    }
+
+    #[doc(hidden)]
+    pub fn is_fresh_for_test(&self, tok: &Arc<Qwen3Tokenizer>, cache_salt: u64) -> bool {
+        Arc::ptr_eq(&self.tokenizer, tok)
+            && self.cache_salt == cache_salt
+            && tok.is_prerender_history_fresh(
+                self.cache_salt,
+                self.is_inkling2,
+                self.turn_history_snapshot,
+                self.pending_pin.as_ref(),
+            )
     }
 
     /// `(full_text, completed_comparison_text, full_comparison_text)` when continuation prework ran.
@@ -235,7 +250,9 @@ fn prerender_sync_inner(
     // `tokens_ptr` across tasks, even on early errors or panic unwinds.
     let _clear_stashed_hash = ClearStashedPromptHashGuard;
     let tok = &prerenderer.tokenizer;
-    let turn_history_gen = tok.turn_history_generation();
+    let cache_salt = crate::engine::params::cache_salt(config.cache_salt.as_deref());
+    let is_inkling2 = prerenderer.dialect == PromptDialect::Inkling2;
+    let turn_history_snapshot = tok.turn_history_snapshot(cache_salt);
     let preserve_thinking = SESSION_PRESERVE_THINKING;
 
     let (full_tokens, prefix_breakpoints, prompt_parts) = match prerenderer.dialect {
@@ -294,7 +311,6 @@ fn prerender_sync_inner(
 
     // Pin immediately so concurrent renders cannot evict this turn's pending
     // metadata while the command sits in the model-thread channel.
-    let cache_salt = crate::engine::params::cache_salt(config.cache_salt.as_deref());
     let pending_pin = tok.pin_pending_prompt(cache_salt, &full_tokens);
 
     let continuation = if turn_kind == TurnKind::Continue && prerenderer.uses_jinja_continuation {
@@ -312,7 +328,9 @@ fn prerender_sync_inner(
 
     Ok(PrerenderedPrompt {
         tokenizer: Arc::clone(tok),
-        turn_history_gen,
+        cache_salt,
+        is_inkling2,
+        turn_history_snapshot,
         full_tokens,
         prefix_breakpoints,
         prompt_parts,

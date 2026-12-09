@@ -840,10 +840,16 @@ fn prefill_lane<P>(turn: &TurnState<P>) -> PrefillLane {
 }
 
 /// Splash `Scheduler::leadsBefore` without priority: overdue lanes first,
-/// oldest first; then the fewest remaining rows, then submission order.
+/// oldest first; then an already-started pass unit (`started_rows.is_some()`),
+/// so a paused `ResumablePrefill` holding GPU tensors finishes its unit before
+/// unstarted newcomers can overtake it; then the fewest remaining rows, then
+/// submission order.
 fn leads_before(a: &PrefillLane, b: &PrefillLane) -> bool {
     if a.overdue != b.overdue {
         return a.overdue;
+    }
+    if a.started_rows.is_some() != b.started_rows.is_some() {
+        return a.started_rows.is_some();
     }
     if !a.overdue && a.remaining != b.remaining {
         return a.remaining < b.remaining;
@@ -3031,5 +3037,53 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
         }
         self.settle_prefill_unit(prefill_ran, prefill_wall_micros);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lane(
+        seq_id: SeqId,
+        arrival_order: u64,
+        remaining: u32,
+        overdue: bool,
+        started_rows: Option<u32>,
+    ) -> PrefillLane {
+        PrefillLane {
+            seq_id,
+            arrival_order,
+            processed: 0,
+            remaining,
+            overdue,
+            passes: true,
+            started_rows,
+            exact_slice_rows: None,
+            whole: false,
+        }
+    }
+
+    #[test]
+    fn leads_before_pins_started_prefill_ahead_of_shorter_unstarted_newcomer() {
+        let paused_long = lane(1, 1, 40_000, false, Some(2048));
+        let short_newcomer = lane(2, 2, 300, false, None);
+        assert!(leads_before(&paused_long, &short_newcomer));
+        assert!(!leads_before(&short_newcomer, &paused_long));
+
+        // Once the unit completes (`started_rows = None`), shortest remaining leads.
+        let unstarted_long = lane(1, 1, 37_952, false, None);
+        assert!(leads_before(&short_newcomer, &unstarted_long));
+        assert!(!leads_before(&unstarted_long, &short_newcomer));
+
+        // Overdue lanes still beat non-overdue started lanes (starvation safety).
+        let overdue_unstarted = lane(3, 0, 50_000, true, None);
+        assert!(leads_before(&overdue_unstarted, &paused_long));
+        assert!(!leads_before(&paused_long, &overdue_unstarted));
+
+        // Among overdue lanes, an already-started pass unit leads ahead of unstarted.
+        let overdue_started = lane(4, 5, 50_000, true, Some(2048));
+        assert!(leads_before(&overdue_started, &overdue_unstarted));
+        assert!(!leads_before(&overdue_unstarted, &overdue_started));
     }
 }

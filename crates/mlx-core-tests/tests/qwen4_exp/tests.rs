@@ -33,6 +33,8 @@ mod hidden_taps;
 mod lanes;
 #[path = "mmproj_tests.rs"]
 mod mmproj;
+#[path = "multi_lane_tree_cuda_tests.rs"]
+mod multi_lane_tree_cuda_tests;
 #[path = "optimizations_tests.rs"]
 mod optimizations;
 #[path = "prefill_store_tests.rs"]

@@ -48,6 +48,15 @@ struct PagedTreeSparsePlan {
     tail_mask: MxArray,
 }
 
+struct PagedMultiLaneTreeSparsePlan {
+    /// `(lane_idx, block_plan)` for each extra 4-token block across all lanes (`len <= 32`).
+    blocks: Vec<(usize, TreeSparseBlockPlan)>,
+    extra_kv_slots: MxArray,
+    row_extra_ids: MxArray,
+    row_extra_cnt: MxArray,
+    tail_mask: MxArray,
+}
+
 /// Layer-invariant paged BF16 CUDA tree QSA metadata built ONCE per
 /// `verify_tree_deferred` pass and shared across all 12 QSA layers (eliminating
 /// ~100-120 redundant H2D metadata allocations and 12x CPU tree-path walks).
@@ -63,7 +72,32 @@ pub(in super::super) struct PagedTreeQsaPlan {
     r2l: MxArray,
     qends: MxArray,
     lane_nb: MxArray,
+    lane_tree_base_pos: MxArray,
+    lane_tree_len: MxArray,
     sparse: Option<PagedTreeSparsePlan>,
+}
+
+/// Layer-invariant paged BF16 CUDA multi-lane tree QSA metadata built ONCE per
+/// `verify_lanes_tree_deferred` pass (`L in 1..=4`, `T_tot <= 32`) and shared
+/// across all 12 QSA layers.
+pub(in super::super) struct PagedMultiLaneTreeQsaPlan {
+    total_rows: usize,
+    lane_bases: Vec<usize>,
+    expected_index_blocks: Vec<usize>,
+    lane_any_sparse: Vec<bool>,
+    need_indexer: bool,
+    lane_tree_slots: Vec<Vec<i32>>,
+    all_positions_3d: Vec<[i64; 3]>,
+    slot_arr: MxArray,
+    pos_arr: MxArray,
+    bt: MxArray,
+    r2l: MxArray,
+    qends: MxArray,
+    lane_nb: MxArray,
+    tree_mask: MxArray,
+    lane_tree_base_pos: MxArray,
+    lane_tree_len: MxArray,
+    sparse: Option<PagedMultiLaneTreeSparsePlan>,
 }
 
 impl Decoder {
@@ -1312,6 +1346,8 @@ impl Decoder {
         let qends = MxArray::from_int32(&vec![(base + t) as i32; t], &[t as i64])?;
         let expected_index_blocks = base / ratio;
         let lane_nb = MxArray::from_int32(&[expected_index_blocks as i32], &[1])?;
+        let lane_tree_base_pos = MxArray::from_int32(&[base as i32], &[1])?;
+        let lane_tree_len = MxArray::from_int32(&[t as i32], &[1])?;
 
         let sparse = if any_sparse_row {
             let mut node_extra_id: Vec<Option<i32>> = vec![None; t];
@@ -1439,8 +1475,671 @@ impl Decoder {
             r2l,
             qends,
             lane_nb,
+            lane_tree_base_pos,
+            lane_tree_len,
             sparse,
         })
+    }
+
+    /// Build layer-invariant paged BF16 CUDA multi-lane tree QSA metadata ONCE
+    /// per `verify_lanes_tree_deferred` pass (`L in 1..=4`, `T_tot <= 32`).
+    pub(in super::super) fn build_paged_multi_lane_tree_qsa_plan(
+        &self,
+        lanes: &[VerifyTreeLane<'_>],
+    ) -> Result<PagedMultiLaneTreeQsaPlan> {
+        let num_lanes = lanes.len();
+        let total_rows: usize = lanes.iter().map(|l| l.tree.len()).sum();
+        if num_lanes == 0
+            || num_lanes > LANE_ROWS
+            || !(1..=VERIFY_LANE_MAX_TOTAL_ROWS).contains(&total_rows)
+        {
+            return Err(Error::from_reason(format!(
+                "Qwen4 multi-lane paged CUDA tree QSA invalid shape: lanes={num_lanes}, total_rows={total_rows}"
+            )));
+        }
+        let c = &self.config;
+        let ratio = c.indexer_compress_ratio;
+        if ratio != 4 {
+            return Err(Error::from_reason(format!(
+                "Qwen4 multi-lane paged CUDA tree attention expects indexer_compress_ratio=4, got {ratio}"
+            )));
+        }
+        let topk = c.indexer_budget / ratio;
+        let scale = (c.head_dim as f32).powf(-0.5);
+        let gqa = if c.num_key_value_heads > 0
+            && c.num_attention_heads.is_multiple_of(c.num_key_value_heads)
+        {
+            c.num_attention_heads / c.num_key_value_heads
+        } else {
+            0
+        };
+        if !(1..=16).contains(&gqa) || !(1..=512).contains(&topk) || !scale.is_finite() {
+            return Err(Error::from_reason(format!(
+                "Qwen4 multi-lane paged CUDA tree QSA requires gqa in 1..=16 and topk in 1..=512 (got gqa={gqa}, topk={topk})"
+            )));
+        }
+        let adapter = self.paged.as_ref().ok_or_else(|| {
+            Error::from_reason("Qwen4 multi-lane paged tree attention lost paged cache")
+        })?;
+        let page_size = adapter.block_size() as usize;
+        if page_size != 32 {
+            return Err(Error::from_reason(format!(
+                "Qwen4 multi-lane paged CUDA tree attention expects block_size=32, got {page_size}"
+            )));
+        }
+
+        let mut lane_bases = Vec::with_capacity(num_lanes);
+        let mut expected_index_blocks = Vec::with_capacity(num_lanes);
+        let mut expected_nb_i32 = Vec::with_capacity(num_lanes);
+        let mut lane_any_sparse = Vec::with_capacity(num_lanes);
+        let mut lane_tree_slots = Vec::with_capacity(num_lanes);
+        let mut lane_tree_base_pos_host = Vec::with_capacity(num_lanes);
+        let mut lane_tree_len_host = Vec::with_capacity(num_lanes);
+        let mut lane_tables: Vec<(&mlx_paged_attn::SequenceBlockTable, usize)> =
+            Vec::with_capacity(num_lanes);
+
+        let mut all_slots = Vec::with_capacity(total_rows);
+        let mut all_positions_1d = Vec::with_capacity(total_rows);
+        let mut all_positions_3d = Vec::with_capacity(total_rows);
+        let mut r2l_host = Vec::with_capacity(total_rows);
+        let mut qends_host = Vec::with_capacity(total_rows);
+        let mut tree_mask_host = Vec::with_capacity(total_rows);
+
+        let mut any_sparse_row = false;
+        let mut blocks: Vec<(usize, TreeSparseBlockPlan)> = Vec::new();
+        let mut extra_kv_slots_host: Vec<i32> = Vec::new();
+        let mut row_extra_ids_host = vec![-1i32; total_rows * 4];
+        let mut row_extra_cnt_host = vec![0i32; total_rows];
+        let mut tail_mask_host = vec![0u32; total_rows];
+
+        let mut row_off = 0usize;
+        for (l_idx, lane) in lanes.iter().enumerate() {
+            let tree = lane.tree;
+            let t_l = tree.len();
+            if !(1..=crate::models::qwen3_5::verify_tree::MAX_TREE_NODES).contains(&t_l) {
+                return Err(Error::from_reason(format!(
+                    "Qwen4 multi-lane paged CUDA tree QSA lane {l_idx} width {t_l} out of range"
+                )));
+            }
+            if tree.depth.iter().any(|&d| d < 0) {
+                return Err(Error::from_reason(
+                    "Qwen4 multi-lane paged CUDA tree QSA received negative tree depth",
+                ));
+            }
+            if !lane.state.positions.is_empty() || lane.state.rope_delta != 0 {
+                return Err(Error::from_reason(
+                    "Qwen4 multi-lane paged CUDA tree QSA does not support MRoPE lanes",
+                ));
+            }
+            let base = lane.state.history.len();
+            let max_depth = tree.depth.iter().copied().max().unwrap_or(0).max(0) as usize;
+            let lane_sparse = (base + max_depth + 1) / ratio > topk;
+            any_sparse_row |= lane_sparse;
+
+            let table = adapter.block_table_for(lane.seq).ok_or_else(|| {
+                Error::from_reason(format!(
+                    "Qwen4 multi-lane paged tree attention missing block table for seq {}",
+                    lane.seq
+                ))
+            })?;
+            let mut this_slots = Vec::with_capacity(t_l);
+            for j in 0..t_l {
+                let slot = u32::try_from(base + j)
+                    .ok()
+                    .and_then(|pos| table.absolute_slot_index(pos))
+                    .and_then(|s| i32::try_from(s).ok())
+                    .ok_or_else(|| {
+                        Error::from_reason(format!(
+                            "Qwen4 multi-lane paged tree attention missing physical slot for seq {} pos {}",
+                            lane.seq,
+                            base + j
+                        ))
+                    })?;
+                this_slots.push(slot);
+                all_slots.push(slot);
+                let logical_pos = base + tree.depth[j] as usize;
+                all_positions_1d.push(logical_pos as i32);
+                all_positions_3d.push([logical_pos as i64; 3]);
+                r2l_host.push(l_idx as i32);
+                qends_host.push((base + t_l) as i32);
+                let mask = tree.ancestors_mask[j];
+                tree_mask_host.push(mask);
+                // Default every row's `tail_mask` to its full `tree_mask` so
+                // dense lanes and sparse lanes with 0 extra blocks keep all
+                // tree ancestors in the unindexed tail when another lane sets
+                // `has_tree_extra = true`.
+                tail_mask_host[row_off + j] = mask;
+            }
+
+            if lane_sparse {
+                let tail_base = (base / ratio) * ratio;
+                let mut committed_tail_slots = Vec::with_capacity(base - tail_base);
+                for p_tok in tail_base..base {
+                    let slot = u32::try_from(p_tok)
+                        .ok()
+                        .and_then(|pos| table.absolute_slot_index(pos))
+                        .and_then(|s| i32::try_from(s).ok())
+                        .ok_or_else(|| {
+                            Error::from_reason(format!(
+                                "Qwen4 multi-lane paged tree attention missing committed tail slot for seq {} pos {p_tok}",
+                                lane.seq
+                            ))
+                        })?;
+                    committed_tail_slots.push(slot);
+                }
+                let mut node_extra_id: Vec<Option<i32>> = vec![None; t_l];
+                let lane_extra_start = blocks.len();
+                for u in 0..t_l {
+                    let pos_u = base + tree.depth[u] as usize;
+                    if !(pos_u + 1).is_multiple_of(ratio) {
+                        continue;
+                    }
+                    let start_pos = pos_u - (ratio - 1);
+                    let mut blk_src: [Option<TreeBlockSource>; 4] = [None; 4];
+                    let mut blk_slots: [i32; 4] = [-1; 4];
+                    let mut cur = u as i32;
+                    while cur >= 0 {
+                        let v = cur as usize;
+                        let pos_v = base + tree.depth[v] as usize;
+                        if pos_v < start_pos {
+                            break;
+                        }
+                        let k = pos_v - start_pos;
+                        if k < 4 {
+                            blk_src[k] = Some(TreeBlockSource::TreeNode(v));
+                            blk_slots[k] = this_slots[v];
+                        }
+                        cur = tree.parent[v];
+                    }
+                    for k in 0..4 {
+                        if blk_src[k].is_none() {
+                            let p_tok = start_pos + k;
+                            if p_tok < tail_base || p_tok >= base {
+                                return Err(Error::from_reason(format!(
+                                    "Qwen4 multi-lane paged CUDA sparse tree block pos {p_tok} outside committed tail [{tail_base}, {base})"
+                                )));
+                            }
+                            let tail_idx = p_tok - tail_base;
+                            blk_src[k] = Some(TreeBlockSource::CommittedTail(tail_idx));
+                            blk_slots[k] = committed_tail_slots[tail_idx];
+                        }
+                    }
+                    let sources = [
+                        blk_src[0].ok_or_else(|| {
+                            Error::from_reason(
+                                "Qwen4 multi-lane paged CUDA sparse tree missing block row",
+                            )
+                        })?,
+                        blk_src[1].ok_or_else(|| {
+                            Error::from_reason(
+                                "Qwen4 multi-lane paged CUDA sparse tree missing block row",
+                            )
+                        })?,
+                        blk_src[2].ok_or_else(|| {
+                            Error::from_reason(
+                                "Qwen4 multi-lane paged CUDA sparse tree missing block row",
+                            )
+                        })?,
+                        blk_src[3].ok_or_else(|| {
+                            Error::from_reason(
+                                "Qwen4 multi-lane paged CUDA sparse tree missing block row",
+                            )
+                        })?,
+                    ];
+                    let eid = blocks.len() as i32;
+                    node_extra_id[u] = Some(eid);
+                    blocks.push((l_idx, TreeSparseBlockPlan { start_pos, sources }));
+                    extra_kv_slots_host.extend_from_slice(&blk_slots);
+                }
+                if blocks.len() > lane_extra_start {
+                    let mut path = Vec::with_capacity(t_l);
+                    for q_local in 0..t_l {
+                        path.clear();
+                        let mut cur = q_local as i32;
+                        while cur >= 0 {
+                            let v = cur as usize;
+                            path.push(v);
+                            cur = tree.parent[v];
+                        }
+                        path.reverse();
+                        let mut cnt = 0usize;
+                        for &v in &path {
+                            if let Some(eid) = node_extra_id[v] {
+                                if cnt >= 4 {
+                                    return Err(Error::from_reason(
+                                        "Qwen4 multi-lane paged CUDA sparse tree exceeded 4 extra blocks on one path",
+                                    ));
+                                }
+                                row_extra_ids_host[(row_off + q_local) * 4 + cnt] = eid;
+                                cnt += 1;
+                            }
+                        }
+                        row_extra_cnt_host[row_off + q_local] = cnt as i32;
+                        let tail_cut_pos =
+                            ((base + tree.depth[q_local] as usize + 1) / ratio) * ratio;
+                        let mut tmask = 0u32;
+                        for &v in &path {
+                            if base + tree.depth[v] as usize >= tail_cut_pos {
+                                tmask |= 1u32 << v;
+                            }
+                        }
+                        tail_mask_host[row_off + q_local] = tmask;
+                    }
+                }
+            }
+
+            lane_bases.push(base);
+            let exp_nb = base / ratio;
+            expected_index_blocks.push(exp_nb);
+            expected_nb_i32.push(exp_nb as i32);
+            lane_any_sparse.push(lane_sparse);
+            lane_tree_slots.push(this_slots);
+            lane_tree_base_pos_host.push(base as i32);
+            lane_tree_len_host.push(t_l as i32);
+            lane_tables.push((table, base + t_l));
+            row_off += t_l;
+        }
+
+        if blocks.len() > 32 {
+            return Err(Error::from_reason(format!(
+                "Qwen4 multi-lane paged CUDA sparse tree extra blocks {} > 32",
+                blocks.len()
+            )));
+        }
+
+        let bt = if num_lanes == 1 {
+            self.gather_block_cache.borrow_mut().get_or_build_row(
+                lane_tables[0].0,
+                page_size,
+                lane_tables[0].1,
+            )?
+        } else {
+            self.gather_block_cache
+                .borrow_mut()
+                .get_or_build_batch(&lane_tables, page_size)?
+        };
+        let max_pages = bt.shape_at(1)? as usize;
+        if max_pages == 0 {
+            return Err(Error::from_reason(
+                "Qwen4 multi-lane paged CUDA tree attention has empty block table",
+            ));
+        }
+        let need_indexer = max_pages * 8 > topk || any_sparse_row;
+        let slot_arr = MxArray::from_int32(&all_slots, &[total_rows as i64])?;
+        let pos_arr = MxArray::from_int32(&all_positions_1d, &[total_rows as i64])?;
+        let r2l = MxArray::from_int32(&r2l_host, &[total_rows as i64])?;
+        let qends = MxArray::from_int32(&qends_host, &[total_rows as i64])?;
+        let lane_nb = MxArray::from_int32(&expected_nb_i32, &[num_lanes as i64])?;
+        let tree_mask = MxArray::from_uint32(&tree_mask_host, &[total_rows as i64])?;
+        let lane_tree_base_pos =
+            MxArray::from_int32(&lane_tree_base_pos_host, &[num_lanes as i64])?;
+        let lane_tree_len = MxArray::from_int32(&lane_tree_len_host, &[num_lanes as i64])?;
+
+        let sparse = if !blocks.is_empty() {
+            let num_extra = blocks.len();
+            let extra_kv_slots = MxArray::from_int32(&extra_kv_slots_host, &[num_extra as i64, 4])?;
+            let row_extra_ids = MxArray::from_int32(&row_extra_ids_host, &[total_rows as i64, 4])?;
+            let row_extra_cnt = MxArray::from_int32(&row_extra_cnt_host, &[total_rows as i64])?;
+            let tail_mask = MxArray::from_uint32(&tail_mask_host, &[total_rows as i64])?;
+            Some(PagedMultiLaneTreeSparsePlan {
+                blocks,
+                extra_kv_slots,
+                row_extra_ids,
+                row_extra_cnt,
+                tail_mask,
+            })
+        } else {
+            None
+        };
+
+        Ok(PagedMultiLaneTreeQsaPlan {
+            total_rows,
+            lane_bases,
+            expected_index_blocks,
+            lane_any_sparse,
+            need_indexer,
+            lane_tree_slots,
+            all_positions_3d,
+            slot_arr,
+            pos_arr,
+            bt,
+            r2l,
+            qends,
+            lane_nb,
+            tree_mask,
+            lane_tree_base_pos,
+            lane_tree_len,
+            sparse,
+        })
+    }
+
+    /// Batched multi-lane paged BF16 CUDA tree attention across `L in 1..=4`
+    /// lanes (`T_tot <= 32`):
+    /// - ONE `paged_qk_norm_rope_kv_write_cuda` over all `T_tot` rows
+    /// - ONE `paged_qsa_attention_batch_lanes_tree_cuda` over all `T_tot` rows
+    ///   with per-lane `lane_tree_base_pos [L]`, `lane_tree_len [L]`,
+    ///   `tree_mask [T_tot]`, and concatenated lane-shifted `PagedQsaTreeExtra`
+    /// - Populates each lane's `ticket.attn_tapes[i]` without mutating
+    ///   `index_blocks` or `index_tail` until commit.
+    pub(in super::super) fn cuda_verify_attention_lanes_tree(
+        &mut self,
+        x: &MxArray,
+        i: usize,
+        projections: &AttentionProjections,
+        lanes: &mut [VerifyTreeLane<'_>],
+        plan: &PagedMultiLaneTreeQsaPlan,
+    ) -> Result<MxArray> {
+        let num_lanes = lanes.len();
+        let total_rows = plan.total_rows;
+        let c = self.config.clone();
+        if !super::super::super::cuda_qwen4_fast_enabled()
+            || self.paged.is_none()
+            || c.kv_format != crate::transformer::KvFormat::Bf16
+            || c.head_dim != 256
+            || (self.yarn.is_some() && self.cuda_yarn_params.is_none())
+            || x.dtype()? != DType::BFloat16
+            || !(1..=VERIFY_LANE_MAX_TOTAL_ROWS).contains(&total_rows)
+        {
+            return Err(Error::from_reason(
+                "Qwen4 multi-lane tree attention verify requires paged BF16 CUDA (T_tot in 1..=32)",
+            ));
+        }
+        let ratio = c.indexer_compress_ratio;
+        let topk = c.indexer_budget / ratio;
+        let (nh, kh, hd) = (
+            c.num_attention_heads as i64,
+            c.num_key_value_heads as i64,
+            c.head_dim as i64,
+        );
+        let ih = c.indexer_n_heads as i64;
+        let id = c.indexer_head_dim as i64;
+        let scale = (c.head_dim as f32).powf(-0.5);
+
+        for (l_idx, lane) in lanes.iter().enumerate() {
+            let base = plan.lane_bases[l_idx];
+            let cache = &lane.state.caches[i];
+            if plan.lane_any_sparse[l_idx]
+                && (cache.index_blocks != base / ratio || cache.index_tail.len() != base % ratio)
+            {
+                return Err(Error::from_reason(format!(
+                    "Qwen4 multi-lane paged CUDA sparse tree QSA index state mismatch for seq {}: base={base}, index_blocks={}, index_tail={}",
+                    lane.seq,
+                    cache.index_blocks,
+                    cache.index_tail.len(),
+                )));
+            }
+        }
+        if plan.need_indexer
+            && (c.indexer_n_heads != 4
+                || c.indexer_head_dim != 128
+                || projections.iq.dtype()? != DType::BFloat16)
+        {
+            return Err(Error::from_reason(
+                "Qwen4 multi-lane paged CUDA sparse tree QSA requires ih=4, id=128, BF16 iq",
+            ));
+        }
+
+        let layer = self.pool_layer(i);
+        let (k_pool, v_pool, k_scale, v_scale, index_pool) = {
+            let adapter = self.paged.as_mut().ok_or_else(|| {
+                Error::from_reason("Qwen4 multi-lane paged tree attention lost paged cache")
+            })?;
+            let (kp, vp, ks, vs, kv_mode) = adapter
+                .native_fused_write_pool_arrays(layer)
+                .map_err(Error::from_reason)?;
+            if kv_mode != 2
+                || kp.dtype()? != DType::BFloat16
+                || vp.dtype()? != DType::BFloat16
+                || kp.ndim()? != 4
+                || vp.ndim()? != 4
+                || kp.shape_at(0)? < 1
+                || kp.shape_at(1)? != kh
+                || kp.shape_at(2)? != 32
+                || kp.shape_at(3)? != 256
+                || vp.shape_at(0)? != kp.shape_at(0)?
+                || vp.shape_at(1)? != kh
+                || vp.shape_at(2)? != 32
+                || vp.shape_at(3)? != 256
+            {
+                return Err(Error::from_reason(format!(
+                    "Qwen4 multi-lane paged CUDA tree attention requires [B, Hkv, 32, 256] BF16 pool (kv_mode={kv_mode})"
+                )));
+            }
+            let index_pool = if plan.need_indexer {
+                let ip = adapter
+                    .index_pool_array(layer)
+                    .map_err(Error::from_reason)?;
+                if ip.dtype()? != DType::BFloat16
+                    || ip.ndim()? != 3
+                    || ip.shape_at(0)? != kp.shape_at(0)?
+                    || ip.shape_at(1)? != 8
+                    || ip.shape_at(2)? != 128
+                {
+                    return Err(Error::from_reason(
+                        "Qwen4 multi-lane paged CUDA sparse tree QSA requires [B, 8, 128] BF16 index pool",
+                    ));
+                }
+                Some(ip)
+            } else {
+                None
+            };
+            (kp, vp, ks, vs, index_pool)
+        };
+
+        let p = format!("layers.{i}.self_attn");
+        let g = format!("blk.{i}");
+        let qw = self.cuda_qk_norm_weight_bf16(
+            &format!("{p}.q_norm.weight"),
+            &format!("{g}.attn_q_norm.weight"),
+        )?;
+        let kw = self.cuda_qk_norm_weight_bf16(
+            &format!("{p}.k_norm.weight"),
+            &format!("{g}.attn_k_norm.weight"),
+        )?;
+        let qg_all = projections
+            .qg
+            .reshape(&[1, total_rows as i64, nh, 2 * hd])?;
+        let k_in = projections.k.reshape(&[1, total_rows as i64, kh, hd])?;
+        let v_in = projections.v.reshape(&[1, total_rows as i64, kh, hd])?;
+        let (inv_freq, mscale) = match self.cuda_yarn_params.clone() {
+            Some((inv, ms)) => (Some(inv), ms),
+            None => (None, 1.0f32),
+        };
+        let (q_all, k_pool_out, v_pool_out) =
+            crate::kernels::qwen4::paged_qk_norm_rope_kv_write_cuda(
+                &qg_all,
+                &k_in,
+                &v_in,
+                &qw,
+                &kw,
+                &k_pool,
+                &v_pool,
+                &plan.slot_arr,
+                &plan.pos_arr,
+                inv_freq.as_ref(),
+                c.rms_norm_eps as f32,
+                c.rope_dims(),
+                c.rope_theta() as f32,
+                1.0,
+                mscale,
+                2 * c.head_dim,
+                0.0,
+            )?
+            .ok_or_else(|| {
+                Error::from_reason(
+                    "Qwen4 CUDA paged_qk_norm_rope_kv_write_cuda(multi-lane tree) failed",
+                )
+            })?;
+        if let Some(adapter) = self.paged.as_mut() {
+            adapter
+                .commit_native_fused_write(
+                    layer,
+                    k_pool_out.clone(),
+                    v_pool_out.clone(),
+                    k_scale,
+                    v_scale,
+                )
+                .map_err(Error::from_reason)?;
+        }
+
+        let mut lane_ik_rows: Vec<MxArray> = Vec::with_capacity(num_lanes);
+        let mut lane_pre_tails: Vec<Vec<MxArray>> = Vec::with_capacity(num_lanes);
+        let mut offset = 0i64;
+        for lane in lanes.iter() {
+            let t_l = lane.tree.len() as i64;
+            let ik_rows = projections
+                .ik
+                .slice_axis(1, offset, offset + t_l)?
+                .reshape(&[t_l, id])?;
+            lane_ik_rows.push(ik_rows);
+            lane_pre_tails.push(lane.state.caches[i].index_tail.clone());
+            offset += t_l;
+        }
+
+        let iq_rot = if plan.need_indexer {
+            let iq_4d = projections
+                .iq
+                .reshape(&[1, total_rows as i64, ih, id])?
+                .transpose(Some(&[0, 2, 1, 3]))?;
+            let iq_norm = self.norm(
+                &iq_4d,
+                &format!("{p}.indexer.q_layernorm.weight"),
+                &format!("{g}.indexer.q_norm.weight"),
+                c.indexer_head_dim,
+                true,
+            )?;
+            Some(self.apply_rotary_explicit(&iq_norm, plan.all_positions_3d.clone(), false)?)
+        } else {
+            None
+        };
+
+        let extra_index_keys_owned = if let Some(sp) = plan.sparse.as_ref() {
+            let mut extra_keys_rows: Vec<MxArray> = Vec::with_capacity(sp.blocks.len());
+            for &(l_idx, ref blk) in &sp.blocks {
+                let mut raw_parts: Vec<MxArray> = Vec::with_capacity(4);
+                for src in blk.sources {
+                    match src {
+                        TreeBlockSource::TreeNode(v) => {
+                            raw_parts.push(lane_ik_rows[l_idx].slice_axis(
+                                0,
+                                v as i64,
+                                v as i64 + 1,
+                            )?);
+                        }
+                        TreeBlockSource::CommittedTail(tail_idx) => {
+                            let row = lane_pre_tails[l_idx].get(tail_idx).ok_or_else(|| {
+                                Error::from_reason(
+                                    "Qwen4 multi-lane paged CUDA sparse tree missing committed tail row",
+                                )
+                            })?;
+                            raw_parts.push(row.clone());
+                        }
+                    }
+                }
+                let raw_rows = MxArray::concatenate_many(raw_parts.iter().collect(), Some(0))?;
+                let key_row = if let Some(fused) =
+                    self.cuda_compress_index_blocks(&raw_rows, i, blk.start_pos)?
+                {
+                    fused
+                } else {
+                    let raw = raw_rows
+                        .astype(DType::Float32)?
+                        .mean(Some(&[0]), Some(true))?
+                        .astype(DType::BFloat16)?;
+                    let raw = self.norm(
+                        &raw,
+                        &format!("{p}.indexer.k_layernorm.weight"),
+                        &format!("{g}.indexer.k_norm.weight"),
+                        c.indexer_head_dim,
+                        true,
+                    )?;
+                    self.apply_rotary_explicit(
+                        &raw.reshape(&[1, 1, 1, id])?,
+                        vec![[blk.start_pos as i64; 3]],
+                        false,
+                    )?
+                    .reshape(&[1, id])?
+                };
+                extra_keys_rows.push(key_row);
+            }
+            if extra_keys_rows.len() == 1 {
+                Some(extra_keys_rows.remove(0))
+            } else {
+                Some(MxArray::concatenate_many(
+                    extra_keys_rows.iter().collect(),
+                    Some(0),
+                )?)
+            }
+        } else {
+            None
+        };
+
+        let tree_extra = match (extra_index_keys_owned.as_ref(), plan.sparse.as_ref()) {
+            (Some(extra_index_keys), Some(sp)) => Some(crate::kernels::qwen4::PagedQsaTreeExtra {
+                extra_index_keys,
+                extra_kv_slots: &sp.extra_kv_slots,
+                row_extra_ids: &sp.row_extra_ids,
+                row_extra_cnt: &sp.row_extra_cnt,
+                tail_mask: &sp.tail_mask,
+            }),
+            _ => None,
+        };
+
+        let all_match_expected = lanes
+            .iter()
+            .zip(&plan.expected_index_blocks)
+            .all(|(l, &exp)| l.state.caches[i].index_blocks == exp);
+        let fallback_lane_nb;
+        let lane_nb = if all_match_expected {
+            &plan.lane_nb
+        } else {
+            let actual: Vec<i32> = lanes
+                .iter()
+                .map(|l| l.state.caches[i].index_blocks as i32)
+                .collect();
+            fallback_lane_nb = MxArray::from_int32(&actual, &[num_lanes as i64])?;
+            &fallback_lane_nb
+        };
+
+        let out = crate::kernels::qwen4::paged_qsa_attention_batch_lanes_tree_cuda(
+            &q_all,
+            iq_rot.as_ref(),
+            None,
+            &k_pool_out,
+            &v_pool_out,
+            index_pool.as_ref(),
+            &plan.bt,
+            &plan.r2l,
+            &plan.qends,
+            lane_nb,
+            Some(&plan.tree_mask),
+            Some(&plan.lane_tree_base_pos),
+            Some(&plan.lane_tree_len),
+            scale,
+            topk,
+            tree_extra,
+        )?
+        .ok_or_else(|| {
+            Error::from_reason(
+                "Qwen4 CUDA paged_qsa_attention_batch_lanes_tree_cuda(multi-lane tree) failed",
+            )
+        })?;
+        let branch = math::attention_output(&out, &qg_all)?;
+        for (l_idx, (lane, (ik_rows, pre_index_tail))) in lanes
+            .iter_mut()
+            .zip(lane_ik_rows.into_iter().zip(lane_pre_tails))
+            .enumerate()
+        {
+            if let Some(ticket) = lane.ticket.as_mut() {
+                ticket.attn_tapes[i] = Some(VerifyAttnLayerTape {
+                    pre_kv_len: plan.lane_bases[l_idx],
+                    pre_index_tail,
+                    ik_rows,
+                    tree_slots: plan.lane_tree_slots[l_idx].clone(),
+                });
+            }
+        }
+        Ok(branch)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1692,7 +2391,7 @@ impl Decoder {
                 fallback_lane_nb = MxArray::from_int32(&[cache.index_blocks as i32], &[1])?;
                 &fallback_lane_nb
             };
-            let out = crate::kernels::qwen4::paged_qsa_attention_batch_tree_cuda(
+            let out = crate::kernels::qwen4::paged_qsa_attention_batch_lanes_tree_cuda(
                 &q,
                 iq_rot.as_ref(),
                 None,
@@ -1704,13 +2403,16 @@ impl Decoder {
                 &plan.qends,
                 lane_nb,
                 Some(&views.mask_u32),
-                base,
+                Some(&plan.lane_tree_base_pos),
+                Some(&plan.lane_tree_len),
                 scale,
                 topk,
                 tree_extra,
             )?
             .ok_or_else(|| {
-                Error::from_reason("Qwen4 CUDA paged_qsa_attention_batch_tree_cuda(tree) failed")
+                Error::from_reason(
+                    "Qwen4 CUDA paged_qsa_attention_batch_lanes_tree_cuda(tree) failed",
+                )
             })?;
             let branch = math::attention_output(&out, &qg)?;
             return Ok((

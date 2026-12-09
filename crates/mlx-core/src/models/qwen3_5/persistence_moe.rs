@@ -844,9 +844,7 @@ async fn load_moe_with_source_impl(
                             let pool_bytes = inner
                                 .paged_adapter
                                 .as_ref()
-                                .map(PagedKVCacheAdapter::pool_allocated_bytes)
-                                .transpose()
-                                .map_err(Error::from_reason)?
+                                .map(PagedKVCacheAdapter::pool_resident_bytes)
                                 .unwrap_or(0);
                             Ok((pool_bytes != 0).then(|| {
                                 crate::cache_limit::coordinator().register_pool(pool_bytes)

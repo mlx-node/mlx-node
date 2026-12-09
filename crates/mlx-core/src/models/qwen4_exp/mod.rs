@@ -569,7 +569,7 @@ impl Inner {
             .decoder
             .paged
             .as_ref()
-            .and_then(|adapter| adapter.pool_allocated_bytes().ok())
+            .map(|adapter| adapter.pool_resident_bytes())
             .or_else(|| {
                 self.decoder
                     .ssd_kv
@@ -2054,14 +2054,21 @@ impl Qwen4ExpModel {
                                     paged::create(&config, &pool_plan, plan.ceiling_bytes())?;
                                 let pool_bytes =
                                     adapter.pool_allocated_bytes().map_err(Error::from_reason)?;
+                                let pool_resident_bytes = adapter.pool_resident_bytes();
+                                load_plan::check_initial_pool_resident_budget(
+                                    LABEL,
+                                    &config,
+                                    &plan,
+                                    pool_resident_bytes,
+                                )?;
                                 tracing::info!(
                                     "{LABEL} pool: kv_format={}, {} B blocks",
                                     config.kv_format.as_str(),
                                     adapter.bytes_per_block().map_err(Error::from_reason)?
                                 );
                                 decoder.paged = Some(adapter);
-                                let guard =
-                                    crate::cache_limit::coordinator().register_pool(pool_bytes);
+                                let guard = crate::cache_limit::coordinator()
+                                    .register_pool(pool_resident_bytes);
                                 (Some(guard), plan, pool_bytes, ssd_kv_plan)
                             } else {
                                 tracing::info!(
@@ -2076,10 +2083,7 @@ impl Qwen4ExpModel {
                         if let (Some(adapter), Some(guard)) =
                             (decoder.paged.as_mut(), pool_guard.as_ref())
                         {
-                            let pool_id = guard.id();
-                            adapter.set_pool_growth_notifier(Some(Arc::new(move |bytes| {
-                                crate::cache_limit::coordinator().update_pool(pool_id, bytes);
-                            })));
+                            crate::engine::persistence::attach_pool_growth_notifier(adapter, guard);
                         }
                         tracing::info!("{LABEL} memory plan:\n{}", memory_plan.describe());
                         crate::models::qwen3_5::load_plan::audit_qwen35_load(

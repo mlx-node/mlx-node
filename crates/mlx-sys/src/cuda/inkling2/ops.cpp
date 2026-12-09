@@ -1,6 +1,7 @@
 #include "cuda/inkling2/common.h"
 
 #ifdef MLX_NODE_CUDA_ENABLED
+#include "cuda/cuda_workspace_registry.h"
 
 #include <cublasLt.h>
 #include <cuda_runtime.h>
@@ -1522,6 +1523,25 @@ CublasLtWorkspace& get_cublas_lt_workspace(int dev, int stream_idx) {
   static std::mutex map_mu;
   // Intentionally leaked on process exit so GPU buffers are not destroyed during teardown.
   static auto* map = new std::unordered_map<uint64_t, CublasLtWorkspace>();
+  static const bool registered = []() {
+    mlx_cuda_register_workspace_cleaner([]() {
+      std::vector<CublasLtWorkspace*> entries;
+      {
+        std::lock_guard<std::mutex> lk(map_mu);
+        entries.reserve(map->size());
+        for (auto& kv : *map) {
+          entries.push_back(&kv.second);
+        }
+      }
+      for (auto* ws : entries) {
+        std::lock_guard<std::mutex> lk(ws->mu);
+        ++ws->use_gen;
+        ws->reset_locked();
+      }
+    });
+    return true;
+  }();
+  (void)registered;
   const uint64_t key =
       (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 32) |
       static_cast<uint32_t>(stream_idx);

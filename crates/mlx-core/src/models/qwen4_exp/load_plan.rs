@@ -910,6 +910,96 @@ pub fn cuda_windows_wddm_commit_reserve() -> u64 {
     }
 }
 
+/// Exact initial physically resident bytes for a Flash Next paged KV pool of
+/// `initial_blocks` (with VMM VA ceiling `max_blocks`), accounting for CUDA
+/// VMM per-plane `gran_min` rounding when VMM is supported.
+pub fn projected_initial_pool_resident_bytes(
+    c: &Config,
+    initial_blocks: u32,
+    max_blocks: u32,
+) -> u64 {
+    if initial_blocks == 0 || max_blocks < initial_blocks {
+        return 0;
+    }
+    let layers = full_attention_layers(c) as u32;
+    if layers == 0 || c.indexer_compress_ratio == 0 {
+        return 0;
+    }
+    let dtype = match c.kv_format {
+        KvFormat::Int8 => mlx_paged_attn::metal::MetalDtype::Int8,
+        KvFormat::Bf16 => mlx_paged_attn::metal::MetalDtype::BFloat16,
+    };
+    let layout = mlx_paged_attn::PageLayout {
+        values_token_major: true,
+        index_rows: (32 / c.indexer_compress_ratio.max(1)) as u32,
+        index_dimension: c.indexer_head_dim as u32,
+        ..mlx_paged_attn::PageLayout::default()
+    };
+    let cfg = mlx_paged_attn::PagedAttentionConfig {
+        block_size: 32,
+        gpu_memory_mb: mlx_paged_attn::MIN_GPU_MEMORY_MB,
+        head_size: c.head_dim as u32,
+        num_kv_heads: c.num_key_value_heads as u32,
+        num_layers: layers,
+        max_seq_len: Some(c.served_context_tokens()),
+        max_batch_size: Some(4),
+    };
+    mlx_paged_attn::LayerKVPool::projected_initial_resident_bytes_with_layout(
+        &cfg,
+        initial_blocks,
+        max_blocks,
+        dtype,
+        layout,
+    )
+    .unwrap_or_else(|_| u64::from(initial_blocks).saturating_mul(flash_next_layout(c).page_bytes()))
+}
+
+/// Verify that `plan.dynamic_budget_bytes` covers one lane's state, transient,
+/// and the actual initial physical pool footprint `initial_resident_bytes`
+/// (including CUDA VMM per-plane `gran_min` rounding above the logical runway).
+pub fn check_initial_pool_resident_budget(
+    label: &str,
+    c: &Config,
+    plan: &MemoryPlan,
+    initial_resident_bytes: u64,
+) -> Result<()> {
+    let Some(pool) = plan.pool.as_ref() else {
+        return Ok(());
+    };
+    let budgeted_runway = flash_next_layout(c)
+        .runway_pages()
+        .saturating_mul(pool.bytes_per_block);
+    let extra_vmm_rounding = initial_resident_bytes.saturating_sub(budgeted_runway);
+    if extra_vmm_rounding == 0 {
+        return Ok(());
+    }
+    let required_dynamic = pool.lane.minimum_bytes.saturating_add(extra_vmm_rounding);
+    if plan.dynamic_budget_bytes < required_dynamic {
+        return Err(Error::from_reason(
+            crate::engine::memory_plan::PlanError::KvPoolDoesNotFit {
+                required: plan.fixed_bytes.saturating_add(required_dynamic),
+                budget: plan.hard_budget_bytes,
+                bound: plan.bound,
+            }
+            .message(label),
+        ));
+    }
+    Ok(())
+}
+
+/// Pre-allocation admission check pricing CUDA VMM initial per-plane rounding
+/// overhead for `plan.pool`.
+pub fn validate_initial_pool_vmm_budget(label: &str, c: &Config, plan: &MemoryPlan) -> Result<()> {
+    if cfg!(not(target_os = "macos")) && !super::paged_cuda_enabled() {
+        return Ok(());
+    }
+    let Some(pool) = plan.pool.as_ref() else {
+        return Ok(());
+    };
+    let projected = projected_initial_pool_resident_bytes(c, pool.runway_blocks, pool.max_blocks);
+    check_initial_pool_resident_budget(label, c, plan, projected)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn plan_engine_with_margin(
     label: &str,
@@ -947,10 +1037,12 @@ pub fn plan_engine_with_margin(
             Some(pool_input(c, &transient, &state_with_extra)),
         ) && reserved.pool.map(|p| p.lane.window.maximum())
             == plan.pool.map(|p| p.lane.window.maximum())
+            && validate_initial_pool_vmm_budget(label, c, &reserved).is_ok()
         {
             return Ok(reserved);
         }
     }
+    validate_initial_pool_vmm_budget(label, c, &plan)?;
     Ok(plan)
 }
 
