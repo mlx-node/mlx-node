@@ -36,7 +36,8 @@ const BLOCK_TAGS = new Set(['html', 'body', 'summary', 'fieldset', 'legend', 'na
 /**
  * Layout from attributes: `data-box="left,top,width,height"` (default 10,10,100,20), `data-gone`, `data-cursor`,
  * `data-display` (default as Chromium's own style sheet has it), `data-cv` (its `content-visibility`). The element at a point is `hit`, or the one `at` keeps for that
- * document or shadow root. A text node in `unlaid` gets no layout; a details' content part is laid out only while the
+ * document or shadow root, or what `hitAt` finds there. A pane: `data-clip="left,top,width,height"` (the box it clips
+ * what it holds to), `data-position`, `data-holds-fixed`, `data-top` (in the top layer). A text node in `unlaid` gets no layout; a details' content part is laid out only while the
  * details is open, as Chromium's own style sheet does it (probed on Electron 45.5.0).
  */
 function defaultDisplay(tag: string): string {
@@ -48,8 +49,14 @@ function defaultDisplay(tag: string): string {
 function fakeMeasure() {
   const state = {
     hit: null as Element | null,
+    /** When set, the element at a point of the top document, as what shows there. */
+    hitAt: null as ((x: number, y: number) => Element | null) | null,
     at: new Map<unknown, Element>(),
+    /** A document's viewport size, 1000x800 when not set. */
+    views: new Map<unknown, { w: number; h: number }>(),
     revealed: [] as Element[],
+    /** When set, how a reveal moves the element; else it lands at 10,300. */
+    reveal: null as ((el: Element) => void) | null,
     scrollY: 0,
     unlaid: new Set<Node>(),
   };
@@ -58,14 +65,27 @@ function fakeMeasure() {
       const box = el.getAttribute('data-box');
       return box === null ? { left: 10, top: 10, width: 100, height: 20 } : parseBox(box);
     },
-    view: () => ({ w: 1000, h: 800, x: 0, y: state.scrollY }),
+    view: (doc) => ({ w: 1000, h: 800, ...state.views.get(doc), x: 0, y: state.scrollY }),
     shown: (el) => !el.hasAttribute('data-gone'),
     cursor: (el) => el.getAttribute('data-cursor') ?? 'auto',
-    at: (root) => state.at.get(root) ?? state.hit,
+    at: (root, x, y) => state.at.get(root) ?? (state.hitAt === null ? state.hit : state.hitAt(x, y)),
     reveal: (el) => {
       state.revealed.push(el);
-      el.setAttribute('data-box', '10,300,100,20');
+      if (state.reveal === null) el.setAttribute('data-box', '10,300,100,20');
+      else state.reveal(el);
     },
+    pane: (el) => {
+      const clip = parseBox(el.getAttribute('data-clip') ?? 'none');
+      return {
+        clip:
+          clip === null
+            ? null
+            : { left: clip.left, top: clip.top, right: clip.left + clip.width, bottom: clip.top + clip.height },
+        position: el.getAttribute('data-position') ?? 'static',
+        top: el.hasAttribute('data-top'),
+      };
+    },
+    holdsFixed: (el) => el.hasAttribute('data-holds-fixed'),
     scrolls: () => false,
     laid: (text) => !state.unlaid.has(text),
     style: (el, part) =>
@@ -968,6 +988,165 @@ describe('page agent point', () => {
     expect(agent.point(1, 2)).toMatchObject({ ok: false, error: 'offscreen' });
     expect(agent.point(1, 2, true)).toMatchObject({ ok: true, x: 60, y: 400 });
     expect(state.revealed).toEqual([]);
+  });
+});
+
+describe('C-1: a control a scroll pane clips shows only where that pane shows it', () => {
+  /**
+   * A sidebar 200x300 at the top left of the 1000x800 view, off its middle, clipping what it holds; the hit test finds
+   * what the user sees at a point: a control of the sidebar where it shows, else the sidebar, else the main part.
+   */
+  function sidebar(inner: string, pane = '0,0,200,300') {
+    const p = page(
+      `<nav id="side" data-box="${pane}" data-clip="${pane}">${inner}</nav><main id="main" data-box="0,0,1000,800"><p>Text</p></main>`,
+    );
+    const clip = parseBox(pane)!;
+    const inside = (b: Box, x: number, y: number): boolean =>
+      x >= b.left && x < b.left + b.width && y >= b.top && y < b.top + b.height;
+    p.state.hitAt = (x, y) => {
+      for (const el of Array.from(p.doc.querySelectorAll('[data-box]'))) {
+        if (el.closest('#side') === null) continue;
+        const free = el.closest('[data-position=fixed], [data-top]') !== null;
+        if (inside(parseBox(el.getAttribute('data-box')!)!, x, y) && (free || inside(clip, x, y)) && el.id !== 'side')
+          return el;
+      }
+      return inside(clip, x, y) ? p.q('#side') : p.q('#main');
+    };
+    return p;
+  }
+
+  /** As MAIN aims a click: measure; when out of view, reveal and measure again. */
+  function aim(agent: PageAgent, ref: number, next: number) {
+    const first = agent.point(ref, next);
+    if (first.ok || first.error !== 'offscreen') return { first, last: first };
+    agent.reveal(ref);
+    return { first, last: agent.point(ref, next, true) };
+  }
+
+  it('C-1: a button below the part of a sidebar in view is listed below; a click reveals it and clicks it there', () => {
+    const p = sidebar('<button data-box="10,500,100,20">Save</button>');
+    const walked = p.agent.walk(1);
+    expect(controls(walked.walk).map((c) => `${c.name}:${c.pos}`)).toEqual(['Save:b']);
+    // The sidebar scrolls the button to its middle.
+    p.state.reveal = (el) => el.setAttribute('data-box', '10,140,100,20');
+    const { first, last } = aim(p.agent, 1, walked.next);
+    expect(first).toMatchObject({ ok: false, error: 'offscreen', target: shown('button', 'Save') });
+    expect(p.state.revealed).toEqual([p.q('button')]);
+    expect(last).toEqual({ ok: true, x: 60, y: 150, target: shown('button', 'Save'), next: walked.next });
+    expect(p.agent.hits(1, 60, 150, walked.next)).toMatchObject({ ok: true });
+  });
+
+  it('C-1: a button the sidebar clips in part is clicked inside the part shown, with no scroll', () => {
+    const p = sidebar('<button data-box="10,290,100,20">Save</button>');
+    const walked = p.agent.walk(1);
+    expect(controls(walked.walk).map((c) => `${c.name}:${c.pos}`)).toEqual(['Save:v']);
+    expect(aim(p.agent, 1, walked.next).last).toEqual({
+      ok: true,
+      x: 60,
+      y: 295,
+      target: shown('button', 'Save'),
+      next: walked.next,
+    });
+    expect(p.state.revealed).toEqual([]);
+  });
+
+  it('C-1: a button a pane that cannot scroll it into view clips stays hidden after the reveal', () => {
+    const p = sidebar('<button data-box="10,500,100,20">Save</button>');
+    const walked = p.agent.walk(1);
+    p.state.reveal = () => undefined;
+    expect(aim(p.agent, 1, walked.next)).toEqual({
+      first: { ok: false, error: 'offscreen', target: shown('button', 'Save'), next: walked.next },
+      last: { ok: false, error: 'hidden', target: shown('button', 'Save'), next: walked.next },
+    });
+  });
+
+  it('C-1: the list places a control by the part of a pane in view; what the pane does not hold stays where it is', () => {
+    const p = sidebar(
+      `<button data-box="10,100,100,20">Above</button>
+      <button data-box="10,300,100,20">Shown</button>
+      <button data-box="10,600,100,20">Below</button>
+      <button data-box="300,300,100,20">Right</button>
+      <div data-position="fixed"><button data-box="10,650,100,20">Fixed menu</button></div>
+      <button data-position="absolute" data-box="10,700,100,20">Escapes</button>
+      <div data-top><button data-box="10,720,100,20">Popover</button></div>
+      <div data-holds-fixed><div data-position="fixed"><button data-box="10,740,100,20">Held</button></div></div>
+      <div data-position="relative"><button data-position="absolute" data-box="10,760,100,20">Kept</button></div>`,
+      '0,200,200,300',
+    );
+    // The sidebar holds no positioned box, so the absolute button escapes it to the page.
+    const walk = p.agent.walk(1).walk;
+    expect(controls(walk).map((c) => `${c.name}:${c.pos}`)).toEqual([
+      'Above:a',
+      'Shown:v',
+      'Below:b',
+      'Right:b',
+      'Fixed menu:v',
+      'Escapes:v',
+      'Popover:v',
+      'Held:b',
+      'Kept:b',
+    ]);
+    expect(aim(p.agent, 5, 10).first).toMatchObject({ ok: true, x: 60, y: 660, target: { name: 'Fixed menu' } });
+  });
+
+  it('C-1: the page root and body clip nothing of their own; their overflow is the view', () => {
+    const { agent, doc, state } = page('<button data-box="10,500,100,20">Save</button>');
+    doc.documentElement.setAttribute('data-clip', '0,-1000,1000,800');
+    doc.body.setAttribute('data-clip', '0,-1000,1000,800');
+    state.scrollY = 1000;
+    state.hit = doc.querySelector('button');
+    const walked = agent.walk(1);
+    expect(controls(walked.walk).map((c) => `${c.name}:${c.pos}`)).toEqual(['Save:v']);
+    expect(agent.point(1, walked.next)).toMatchObject({ ok: true, x: 60, y: 510 });
+  });
+
+  it('C-1: a pane in an open shadow root clips what it holds and what a slot puts in it', () => {
+    const { agent, doc } = page('<div id="host"><button data-box="10,500,100,20">Slotted</button></div>');
+    const root = doc.querySelector('#host')!.attachShadow({ mode: 'open' });
+    root.innerHTML =
+      '<div data-box="0,0,200,300" data-clip="0,0,200,300"><button data-box="10,400,100,20">Own</button><slot></slot></div>';
+    // As Chromium has it; happy-dom has no `assignedSlot`.
+    Object.defineProperty(doc.querySelector('#host button')!, 'assignedSlot', { value: root.querySelector('slot') });
+    expect(controls(agent.walk(1).walk).map((c) => `${c.name}:${c.pos}`)).toEqual(['Own:b', 'Slotted:b']);
+  });
+
+  it('C-1: a same-origin frame clips its document to its own view, and a pane around the frame clips that', () => {
+    const { agent, q, state } = page(
+      '<iframe title="f" data-box="10,10,300,200"></iframe><div data-clip="0,0,1000,100"><iframe title="g" data-box="10,50,300,200"></iframe></div>',
+    );
+    const frames = [q('iframe[title=f]'), q('iframe[title=g]')];
+    for (const frame of frames) {
+      const inner = new Window({ url: 'https://example.com/inner' });
+      inner.document.body.innerHTML = ['low:10,250', 'mid:10,100', 'top:10,10']
+        .map((spot) => `<button data-box="${spot.split(':')[1]},100,20">${frame.title} ${spot.split(':')[0]}</button>`)
+        .join('');
+      Object.defineProperty(frame, 'contentDocument', { value: inner.document });
+      Object.defineProperty(inner, 'frameElement', { value: frame });
+      state.views.set(inner.document, { w: 300, h: 200 });
+    }
+    expect(controls(agent.walk(1).walk).map((c) => `${c.name}:${c.pos}`)).toEqual([
+      'f low:b',
+      'f mid:v',
+      'f top:v',
+      'g low:b',
+      'g mid:b',
+      'g top:v',
+    ]);
+  });
+
+  it('C-1: with several modal dialogs open, a field the top dialog body clips in part takes text, hit where it shows', () => {
+    const p = page(
+      '<button id="page">Page</button><dialog id="b" open data-top aria-label="Second"><button id="ok">OK</button></dialog><dialog id="a" open data-top aria-label="First"><div id="body" data-box="0,100,400,200" data-clip="0,100,400,200"><input id="f" aria-label="Name" data-box="10,290,200,20"></div><button id="go" data-box="10,300,100,20">Go</button></dialog>',
+    );
+    for (const id of ['#a', '#b']) {
+      Object.defineProperty(p.q(id), 'matches', { value: (selector: string) => selector === ':modal' });
+    }
+    p.state.hitAt = (x, y) => (y >= 300 ? p.q('#go') : y >= 290 && x >= 10 && x < 210 ? p.q('#f') : p.q('#body'));
+    const walk = p.agent.walk(1).walk;
+    expect(walk.modal).toBe('First');
+    const name = controls(walk).find((c) => c.name === 'Name')!;
+    const reply = p.agent.type(name.ref, 'Ada', 9, seenOf(walk, name.ref));
+    expect([reply.ok ? 'ok' : reply.error, p.q<HTMLInputElement>('#f').value]).toEqual(['ok', 'Ada']);
   });
 });
 
