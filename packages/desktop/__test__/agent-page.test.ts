@@ -9,6 +9,7 @@ import {
   type Walk,
   type WalkItem,
 } from '../../dashboard/src/chat/browser/main-wire.js';
+import { cleanLine } from '../../dashboard/src/chat/browser/result-text.js';
 import { stepsText } from '../../dashboard/src/chat/web/html-text.js';
 import { PAGE_CAPS } from '../src/main/agent-tabs/driver.js';
 import { pageKeyOf, type RealOnlyKey } from '../src/main/agent-tabs/keys.js';
@@ -133,6 +134,17 @@ describe('page agent source', () => {
 });
 
 describe('page agent walk', () => {
+  it('A-3: cleans a name with the white space the Control Panel cleans, so a name is cut where the list shows it', () => {
+    const spaces = '\u0085\u1680\u2000\u2009\u200A\u202F\u205F\u3000';
+    const { agent } = page(
+      `<button>${spaces}Pay${spaces}now${spaces}</button><button aria-label="${'a\u3000'.repeat(150)}">x</button>`,
+    );
+    expect(controls(agent.walk(1).walk).map((c) => c.name)).toEqual([
+      cleanLine(`${spaces}Pay${spaces}now${spaces}`, 200),
+      'a '.repeat(100).trimEnd(),
+    ]);
+  });
+
   it('reads roles from tags and from role attributes', () => {
     const { agent } = page(`
       <button>B</button>

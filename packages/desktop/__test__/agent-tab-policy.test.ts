@@ -407,8 +407,15 @@ describe('limits and words shared with the Control Panel', () => {
       [7, 'dialog', ''],
       [9, 'link', `line one\n[e5] button "x"${'y'.repeat(120)}`],
       [3, 'password', 'Pass​word'],
+      // A-3: every white space the Control Panel turns into one space, the narrow, thin and ideographic ones too.
+      [4, 'button', 'Pay\u202Fnow'],
+      [6, 'link', '10\u2009000 items'],
+      [8, 'button', '\u3000確認\u3000する\u3000'],
+      [2, 'button', '\u1680a\u2000b\u200Ac\u205Fd'],
     ];
-    for (const [ref, role, name] of cases) expect(coveredText(ref, role, name)).toBe(coveredReason(ref, role, name));
+    for (const [ref, role, name] of cases) {
+      expect(coveredText(ref, role, name), JSON.stringify(name)).toBe(coveredReason(ref, role, name));
+    }
   });
 
   it('words every blocked reason as the Control Panel reads it', () => {
