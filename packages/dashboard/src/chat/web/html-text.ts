@@ -1,5 +1,6 @@
 /** Bounded HTML-to-text reading for the keyless page reader. No markup is executed and no subresource is loaded. */
 
+import { cleanText } from './normalize.js';
 import { fetchAllowed } from './url-policy.js';
 
 /** A step of a browser read as MAIN sends it: the wire's `ReadStep`, whose module is outside this server's folder. */
@@ -285,9 +286,9 @@ function linkAddress(href: string, base?: string): string | null {
 
 /**
  * The characters a `\` before them turns into plain text in a browser read, as the address ledger reads it
- * (`scanLinkedAddresses`): a bracket that pairs with none.
+ * (`scanLinkedAddresses`): a bracket that pairs with none, a `<` that starts no address.
  */
-const READ_ESCAPED = '\\[]';
+const READ_ESCAPED = '\\[]<';
 
 /** Whether a `\` before `next` would escape it, so a `\` of the page there is written `\\`. */
 function escapes(next: string | undefined): boolean {
@@ -296,8 +297,8 @@ function escapes(next: string | undefined): boolean {
 
 /**
  * A text of a browser read as written: each `\` before a {@link READ_ESCAPED} character, or at the end where the next
- * one is not known yet, doubled; in a link label each `[` and `]` escaped too, so the label pairs only with its own
- * brackets.
+ * one is not known yet, doubled; in a link label each `[`, `]` and `<` escaped too, so the label pairs only with its own
+ * brackets and no `<http…>` in it reads on past them.
  */
 function escapeReadText(text: string, label: boolean): string {
   let out = '';
@@ -307,6 +308,23 @@ function escapeReadText(text: string, label: boolean): string {
     out += c;
   }
   return out;
+}
+
+/** A character that ends an address for the address ledger (`isAddressEnd` in `address-ledger.ts`). */
+function addressEnd(c: number): boolean {
+  return (
+    c <= 0x20 ||
+    c === 0x3c ||
+    c === 0x3e ||
+    c === 0x22 ||
+    c === 0x60 ||
+    c === 0x85 ||
+    c === 0xa0 ||
+    c === 0x2028 ||
+    c === 0x2029 ||
+    c === 0x3000 ||
+    (c >= 0x2000 && c <= 0x200a)
+  );
 }
 
 /**
@@ -342,6 +360,11 @@ class Blocks {
   private blockLinks: OpenLink[] = [];
   private currentLink: OpenLink | null = null;
   private readonly base?: string;
+  /**
+   * A browser read's last word, from its last address end or written link: how much of the block was read for it, its
+   * last characters but `[`, and whether it holds `http://` or `https://` ({@link openReadLink}).
+   */
+  private word = { read: 0, tail: '', address: false };
 
   constructor(base?: string) {
     this.base = base;
@@ -421,6 +444,33 @@ class Blocks {
     this.addText(escapeReadText(text, !this.pre && this.currentLink !== null));
   }
 
+  /**
+   * A link of a browser read starts. Its `[` goes after a space when the word before it holds an address: the ledger
+   * reads a started address on to the next address end, and a `[` inside one opens no label. Every `[` is left out of
+   * the word, since the `[` of a link not written in the end is gone from the text.
+   */
+  openReadLink(address: string | null): void {
+    if (address !== null && !this.pre && this.code === 0) {
+      for (; this.word.read < this.block.length; this.word.read++) {
+        const c = this.block[this.word.read]!;
+        if (addressEnd(c.charCodeAt(0))) this.word = { read: this.word.read, tail: '', address: false };
+        else if (c !== '[') {
+          this.word.tail = (this.word.tail + c).slice(-8);
+          if (this.word.tail.endsWith('http://') || this.word.tail.endsWith('https://')) this.word.address = true;
+        }
+      }
+      if (this.word.address) this.block += ' ';
+    }
+    this.openAddress(address);
+  }
+
+  /** An `a` of a browser read ends: after a link written whole the ledger reads a new word. */
+  closeReadLink(): void {
+    const written = this.block.length;
+    this.closeLink('a');
+    if (this.block.length > written) this.word = { read: this.block.length, tail: '', address: false };
+  }
+
   end(): void {
     let copied = 0;
     let cleaned = '';
@@ -439,6 +489,7 @@ class Blocks {
     if (block !== '') this.append(`${this.mark}${block}`);
     this.block = '';
     this.mark = '';
+    this.word = { read: 0, tail: '', address: false };
   }
 
   private append(text: string): void {
@@ -620,7 +671,7 @@ export function stepsText(steps: readonly ReadStep[]): string {
   for (const step of steps) {
     switch (step.t) {
       case 'text':
-        blocks.addReadText(step.s);
+        blocks.addReadText(cleanText(step.s));
         break;
       case 'open':
         if (step.tag === 'pre' && pres++ > 0) break;
@@ -634,10 +685,10 @@ export function stepsText(steps: readonly ReadStep[]): string {
         blocks.finish(step.tag);
         break;
       case 'link':
-        blocks.openAddress(fetchAllowed(step.href) ? browserDestination(step.href) : null);
+        blocks.openReadLink(fetchAllowed(step.href) ? browserDestination(step.href) : null);
         break;
       case 'unlink':
-        blocks.closeLink('a');
+        blocks.closeReadLink();
         break;
     }
   }

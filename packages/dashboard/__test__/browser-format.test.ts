@@ -830,6 +830,40 @@ describe('browser format: read steps', () => {
     expect(scanLinkedAddresses(written)).toEqual([href]);
   });
 
+  describe('RULE A1 sweep: the ledger reads back exactly the destination of each link the read writes', () => {
+    const REAL = 'https://real.example/r';
+    const learned = (...inner: ReadStep[]): string[] =>
+      scanLinkedAddresses(readPart({ steps: para(...inner), cut: false }, 0, null).body);
+
+    it('a label holding <http… whose > comes after the link', () => {
+      expect(learned(...link(REAL, '<https://a.example/x'), { t: 'text', s: '> end' })).toEqual([
+        'https://a.example/x',
+        REAL,
+      ]);
+    });
+
+    it('text before the link that ends inside an address, plain or in angle brackets', () => {
+      const next = [...link(REAL, 'A'), ...link('https://b.example/', 'B')];
+      expect(stepsText(para(...next))).toBe(`[A](${REAL})[B](https://b.example/)`);
+      expect(learned(...next)).toEqual([REAL, 'https://b.example/']);
+      expect(learned({ t: 'text', s: 'Mirror: https://x.example/' }, ...link(REAL, 'Release'))).toEqual([
+        'https://x.example/',
+        REAL,
+      ]);
+      expect(
+        learned({ t: 'text', s: 'see <https://x.example/a' }, ...link(REAL, 'Release'), { t: 'text', s: ' end' }),
+      ).toEqual([REAL]);
+    });
+
+    it('a character the read cleans away between a \\ and a bracket, or between an address and the link', () => {
+      expect(learned(...link(REAL, 'C:\\\u200b]'))).toEqual([REAL]);
+      expect(learned({ t: 'text', s: 'https://x.example/\u0085' }, ...link(REAL, 'Release'))).toEqual([
+        'https://x.example/',
+        REAL,
+      ]);
+    });
+  });
+
   it('takes text as the page holds it: no entity is decoded; white space runs are one space but in pre', () => {
     expect(stepsText(para({ t: 'text', s: 'a &amp; b &lt;c&gt;' }))).toBe('a &amp; b &lt;c&gt;');
     expect(stepsText(para({ t: 'text', s: '  many\n\n  spaces\t' }))).toBe('many spaces');
