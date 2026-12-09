@@ -20,6 +20,7 @@ import {
   factsLine,
   fill,
   KEY_PAGES,
+  linkedKeyText,
   providerName,
 } from '../../lib/providers-view';
 
@@ -37,6 +38,10 @@ export interface ProviderCardProps {
   /** Rejects with an Error whose message is fixed text. */
   onRemove: () => Promise<void>;
   onRemoved: () => void;
+  /** Where a linked key lives in 1Password; null while unknown and in a remote window. */
+  linkedPath?: string | null;
+  /** The window controls another Mac, which checks a linked key only on its own screen. */
+  remote?: boolean;
 }
 
 function StatusBadge({ provider, checking }: { provider: ProviderState; checking: boolean }): ReactElement {
@@ -155,7 +160,10 @@ function KeylessProviderCard(props: ProviderCardProps): ReactElement {
   );
 }
 
-/** One keyed provider: its key (entered, saved, checked, replaced, removed). */
+/**
+ * One keyed provider: its key (entered, saved, checked, replaced, removed). A key linked from 1Password is changed
+ * in the Password book, so its row has Check only, and none in a remote window.
+ */
 export function ProviderCard(props: ProviderCardProps): ReactElement {
   const p = props.provider;
   const name = providerName(p.id);
@@ -163,7 +171,7 @@ export function ProviderCard(props: ProviderCardProps): ReactElement {
   const [replacing, setReplacing] = useState(false);
   const [error, setError] = useState<string | undefined>(undefined);
   const [saving, setSaving] = useState(false);
-  const entering = !p.configured || replacing;
+  const entering = !p.configured || (replacing && !p.linked);
   const off = props.locked || props.checking;
   const root = useRef<HTMLElement>(null);
   /** Where focus goes when the form and the key row swap: the control that had it is hidden by the swap. */
@@ -380,12 +388,19 @@ export function ProviderCard(props: ProviderCardProps): ReactElement {
     </div>
   );
 
+  if (p.linked) {
+    buttons =
+      props.remote === true ? <></> : check(p.check === 'ok' ? PROVIDERS.check : PROVIDERS.checkAgain, 'secondary');
+  }
+
   const keyRow = (
     <div className={LABEL_GRID}>
       <span className="text-body text-secondary">{PROVIDERS.keyRow}</span>
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2" data-key-row="">
-        <div className="grid gap-0.5">
-          <span className="text-body font-medium text-foreground">{PROVIDERS.keySaved}</span>
+        <div className="grid min-w-0 gap-0.5">
+          <span className="text-body font-medium text-foreground [overflow-wrap:anywhere]">
+            {p.linked ? linkedKeyText(props.linkedPath ?? null) : PROVIDERS.keySaved}
+          </span>
           {line}
         </div>
         <div className="flex flex-wrap items-center gap-2">{buttons}</div>

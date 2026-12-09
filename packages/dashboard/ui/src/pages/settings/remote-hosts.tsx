@@ -12,6 +12,7 @@ import { Button } from '../../components/arc/button/button';
 import { Dialog, DialogContent } from '../../components/arc/dialog/dialog';
 import { Input } from '../../components/arc/input/input';
 import { errMessage } from '../../lib/errors';
+import { hostTokenNote } from '../../lib/password-book-view';
 import {
   addManualRemoteHost,
   deviceKindLabel,
@@ -63,6 +64,8 @@ function savedHostLine(host: SavedRemoteHost, remote: RemoteState, nearby: boole
     path ?? savedHostAddress(host),
   ];
   if (host.kind === 'mlx-serve') parts.push('mlx serve');
+  const token = hostTokenNote(host);
+  if (token !== null) parts.push(token);
   if (nearby) parts.push('Nearby');
   if (remote.active.mode !== 'local' && remote.active.hostId === host.hostId) {
     const use = remote.active.mode === 'remote-control' ? 'Control' : 'Engine';

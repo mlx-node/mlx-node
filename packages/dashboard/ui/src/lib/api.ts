@@ -102,12 +102,15 @@ function requireClient(): RpcClient {
   return client;
 }
 
-async function callApi<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const response = await requireClient().call({
-    method,
-    path: apiPath(path),
-    ...(body === undefined ? {} : { body }),
-  });
+async function callApi<T>(method: string, path: string, body?: unknown, timeoutMs?: number): Promise<T> {
+  const response = await requireClient().call(
+    {
+      method,
+      path: apiPath(path),
+      ...(body === undefined ? {} : { body }),
+    },
+    timeoutMs === undefined ? {} : { timeoutMs },
+  );
   if (!response.ok) throw new DashboardApiError(response.status, response.code, response.message, response.reason);
   return response.body as T;
 }
@@ -143,6 +146,13 @@ export function endSharedGets(): void {
 export interface GetOptions {
   /** Join only a request started after this {@link getMark}. Default 0: any request in flight. */
   after?: number;
+  /** The call's deadline, for a route that may wait longer than the client's. */
+  timeoutMs?: number;
+}
+
+export interface MutateOptions {
+  /** The call's deadline, for a route that may wait longer than the client's. */
+  timeoutMs?: number;
 }
 
 /**
@@ -152,14 +162,14 @@ export interface GetOptions {
  */
 export function getJson<T>(path: string, options: GetOptions = {}): Promise<T> {
   const owner = client;
-  if (owner === null) return callApi<T>('GET', path);
+  if (owner === null) return callApi<T>('GET', path, undefined, options.timeoutMs);
   const key = apiPath(path);
   const epoch = cacheEpoch();
   const shared = inFlight.get(key);
   if (shared !== undefined && shared.owner === owner && shared.epoch === epoch && shared.seq > (options.after ?? 0)) {
     return shared.body as Promise<T>;
   }
-  const body = callApi<T>('GET', path);
+  const body = callApi<T>('GET', path, undefined, options.timeoutMs);
   const entry: SharedGet = { seq: ++lastGetSeq, owner, epoch, body };
   inFlight.set(key, entry);
   const release = (): void => {
@@ -178,10 +188,15 @@ export function getJson<T>(path: string, options: GetOptions = {}): Promise<T> {
  * then failed to verify), and serving a body that a partly-applied write
  * invalidated is worse than one extra round-trip. GETs in flight stop being shared when it starts and when it ends.
  */
-export async function mutate<T>(method: HttpMutation, path: string, body?: unknown): Promise<T> {
+export async function mutate<T>(
+  method: HttpMutation,
+  path: string,
+  body?: unknown,
+  options: MutateOptions = {},
+): Promise<T> {
   endSharedGets();
   try {
-    return await callApi<T>(method, path, body);
+    return await callApi<T>(method, path, body, options.timeoutMs);
   } finally {
     clearCache();
   }

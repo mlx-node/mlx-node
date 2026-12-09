@@ -20,6 +20,7 @@ import type {
   HookRunState,
   Interaction,
   LiveActivity,
+  LoginEnd,
   ModelSwitch,
   QueueState,
   RecapEnd,
@@ -65,6 +66,8 @@ export interface ConversationState {
   gone: 'deleted' | 'unknown' | null;
   /** Every permission mark of the conversation, oldest first: `sync` replaces them, `permission-mark` appends one. */
   permissionMarks: PermissionMark[];
+  /** Sign-in fills 1Password refused with its SDK switch off, oldest first: `sync` replaces them, `login-end` appends one. */
+  loginEnds: LoginEnd[];
   /** The conversation's current context in tokens; null while unknown. */
   contextUsed: number | null;
   /** The agent compacts the conversation now; null when it does not. */
@@ -260,6 +263,7 @@ export function applyConversationEvent(
             : endOf(event.lastEnd),
       gone: null,
       permissionMarks: [...event.permissionMarks],
+      loginEnds: [...(event.loginEnds ?? [])],
       contextUsed: event.contextUsed ?? null,
       compaction: event.compaction ?? null,
       compactionEnd: null,
@@ -318,6 +322,9 @@ export function applyConversationEvent(
       return next;
     case 'permission-mark':
       next.permissionMarks = [...state.permissionMarks, event.mark];
+      return next;
+    case 'login-end':
+      next.loginEnds = [...state.loginEnds, event.end];
       return next;
     case 'rule-gone':
       next.permissionMarks = state.permissionMarks.map((mark) =>

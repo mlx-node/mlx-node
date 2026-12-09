@@ -1391,6 +1391,51 @@ describe('Mode 1: createRemoteControlBridge', () => {
     expect(localCallsReceived.some((c) => c.path.startsWith('/api/remote/fs?'))).toBe(false);
   });
 
+  it('refuses /api/onepassword* in place: no account id or sign-in address reaches the controlled Mac', async () => {
+    const deviceToken = 'onepassword-guard-token';
+    const studio = await createMockStudioRpcServer(deviceToken);
+    const channel = new MessageChannel();
+    cleanups.push(() => {
+      channel.port1.close();
+      channel.port2.close();
+    });
+    const localCalls: ApiCall[] = [];
+    const bridge = createRemoteControlBridge({
+      host: '127.0.0.1',
+      port: studio.port,
+      certFingerprint256: studio.identity.certFingerprint256,
+      deviceToken,
+      rendererPort: bindEventTargetPort(channel.port2),
+      handleLocalRemoteCall: async (call) => {
+        localCalls.push(call);
+        return { ok: true, status: 200, body: {} };
+      },
+      wsOptions: NO_KEEPALIVE,
+    });
+    cleanups.push(() => bridge.stop());
+    const client = createRpcClient(bindEventTargetPort(channel.port1));
+    cleanups.push(() => client.close());
+    await bridge.start();
+
+    const refused = {
+      ok: false,
+      code: 'E_FORBIDDEN',
+      status: 403,
+      message: '1Password can only be set up on the Mac you are using.',
+    };
+    for (const call of [
+      { method: 'GET', path: '/api/onepassword' },
+      { method: 'DELETE', path: '/api/onepassword/accounts/Personal' },
+      { method: 'POST', path: '/api/onepassword/connect', body: { account: 'A1', url: 'my.1password.com' } },
+      { method: 'POST', path: '/api/models/../onepassword/connect', body: { account: 'A1' } },
+    ] as const) {
+      expect(await client.call(call)).toEqual(refused);
+    }
+    expect(await client.call({ method: 'GET', path: '/api/models' })).toMatchObject({ ok: true });
+    expect(studio.receivedCalls.map((c) => c.path)).toEqual(['/api/models']);
+    expect(localCalls).toEqual([]);
+  });
+
   it('suppresses remote { type: "remote" } LiveEvents and injects local pushLocalRemoteState() into watchLive', async () => {
     const deviceToken = 'live-event-token';
     const studio = await createMockStudioRpcServer(deviceToken);

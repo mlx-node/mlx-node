@@ -4,6 +4,7 @@ import { BrowserRouter, Route, Routes } from 'react-router-dom';
 
 import { ArcProvider } from './components/arc/lib/arc-provider';
 import { ToastStack, ToastStackProvider } from './components/arc/toast-stack/toast-stack';
+import { SwitchGuideHost } from './components/onepassword-switch-guide';
 import { ToastBridge } from './lib/toast';
 import Models from './pages/models';
 import { AppShell } from './shell/app-shell';
@@ -38,6 +39,7 @@ export default function App(): ReactElement {
                 )}
               </Route>
             </Routes>
+            <SwitchGuideHost />
           </ArcProvider>
         </BrowserRouter>
         <ToastStack position="bottom-right" label="Notifications" className={toastStyles.viewport} />

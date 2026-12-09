@@ -8,16 +8,18 @@
  * that keeps the grammar could become an object the app does not read the same way.
  */
 
-/** The keys each web and Gmail tool reads; a text with any other key is not read. */
+/** The keys each web, Gmail and sign-in tool reads; a text with any other key is not read. */
 export const WEB_INPUT_KEYS = {
   mlx_web__web_search: ['query', 'count', 'recency'],
   mlx_web__web_fetch: ['url', 'offset'],
   mlx_gmail__gmail_search: ['query', 'max'],
   mlx_gmail__gmail_read: ['threadId'],
   mlx_gmail__gmail_draft: ['to', 'cc', 'subject', 'body', 'threadId'],
+  mlx_logins__list_logins: ['site'],
+  mlx_logins__fill_login: ['id', 'reason'],
 } as const;
 
-/** The keys a tool name may have in a text: none for a name that is not a web or Gmail tool. */
+/** The keys a tool name may have in a text: none for a name that is not a web, Gmail or sign-in tool. */
 export function webInputKeys(toolName: string): readonly string[] {
   return Object.hasOwn(WEB_INPUT_KEYS, toolName) ? WEB_INPUT_KEYS[toolName as keyof typeof WEB_INPUT_KEYS] : [];
 }

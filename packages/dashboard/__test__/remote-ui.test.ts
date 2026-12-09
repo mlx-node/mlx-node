@@ -339,6 +339,7 @@ describe('TitleBar HostSwitcher', () => {
       pqVerified: true,
       lastConnectedAt: null,
       addedAt: Date.now(),
+      tokenLink: null,
     };
     const localSharing = makeRemoteState({
       host: { ...makeRemoteState().host, mode: 'inference', running: true, boundPort: 8443 },

@@ -22,7 +22,7 @@ import { isRpcRequest, type ChatScope, type RpcReply } from './protocol.js';
  * `watchChat` out: a Chat stream on it stays silent.
  */
 export type RpcRuntime = Pick<DashboardRuntime, 'call' | 'subscribe' | 'watchLive'> &
-  Partial<Pick<DashboardRuntime, 'callLocal' | 'watchLocalLive' | 'watchChat' | 'watchSystemOne'>>;
+  Partial<Pick<DashboardRuntime, 'watchLocalLive' | 'watchChat' | 'watchSystemOne'>>;
 
 /** One page call the runtime has not answered yet, by route pattern only. */
 export interface OpenCall {

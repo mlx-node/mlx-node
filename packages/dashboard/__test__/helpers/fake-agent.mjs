@@ -792,8 +792,9 @@ function scheduleReady(session, mcpServers) {
   const hasWeb = Array.isArray(mcpServers) && mcpServers.some((s) => s && s.name === 'mlx_web');
   const after = sess.mcpReadyAfterMs === undefined ? 70 : sess.mcpReadyAfterMs;
   if (!hasWeb || after === null) return;
-  // Every app server it was given (`mlx_web`, and `mlx_gmail` when the session has Gmail) reports ready.
-  const names = mcpServers.filter((s) => s && (s.name === 'mlx_web' || s.name === 'mlx_gmail')).map((s) => s.name);
+  // Every app server it was given (`mlx_web`, `mlx_gmail` with Gmail, `mlx_logins` with sign-in) reports ready.
+  const app = ['mlx_web', 'mlx_gmail', 'mlx_logins'];
+  const names = mcpServers.filter((s) => s && app.includes(s.name)).map((s) => s.name);
   setTimeout(() => {
     session.mcpReady = true;
     for (const name of names) {
@@ -970,6 +971,8 @@ async function handle(message) {
     return;
   }
   if (faults.hangOn === method) return;
+  // `errorOn`: the method answers a JSON-RPC error, as an agent that failed it.
+  if (faults.errorOn === method) return replyError(id, -32603, 'Internal error');
   const delay = faults.delayMs?.[method];
   if (delay !== undefined) await sleep(delay);
   switch (method) {

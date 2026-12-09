@@ -13,7 +13,13 @@ import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 import type { MainApiContext, WorkerApiContext } from '../src/api/context.js';
 import { dispatchMain, dispatchWorker, routeThreadFor } from '../src/api/dispatch.js';
 import { ROUTES } from '../src/api/routes.js';
+import { MemorySecretStore } from '../src/chat/providers/secrets.js';
 import type { LiveEvent } from '../src/live.js';
+import { AccountStore } from '../src/onepassword/accounts.js';
+import type { PeekRequest } from '../src/onepassword/peek-types.js';
+import type { PasswordBookState } from '../src/onepassword/types.js';
+import { defaultUnavailableRemoteState } from '../src/remote/feed.js';
+import type { SavedRemoteHost } from '../src/remote/types.js';
 import { createRpcClient } from '../src/rpc/client.js';
 import { serveRuntimeOverPort } from '../src/rpc/host.js';
 import { bindEventTargetPort } from '../src/rpc/port.js';
@@ -185,6 +191,445 @@ describe('dashboard runtime — coding agents sandbox', () => {
   });
 });
 
+describe('dashboard runtime — Password book', () => {
+  it('shares the 1Password account list with the book, and Remove of an account drops its logins', async () => {
+    const accounts = new AccountStore(join(base, 'chat', 'onepassword.json'));
+    await accounts.put({ id: 'Personal', label: 'Personal', url: null, addedAt: 1 });
+    const asked: string[] = [];
+    const wired = createDashboardRuntime({
+      chat: { tempRoots: [], root: join(base, 'chat'), homeDir: join(base, 'home') },
+      agentHome: join(base, 'agent-home'),
+      dbPath: ':memory:',
+      tracesDir,
+      modelsDir,
+      onePassword: { detect: () => Promise.resolve({ state: 'ready', version: '8.12.48' }) },
+      onePasswordControl: (request) => {
+        asked.push(request.op);
+        if (request.op === 'vaults') {
+          return Promise.resolve({ kind: 'vaults', vaults: [{ id: 'v1', title: 'Personal', personal: true }] });
+        }
+        if (request.op === 'describe') {
+          const item = {
+            vaultId: 'v1',
+            itemId: 'github',
+            title: 'GitHub',
+            category: 'login',
+            websites: [{ url: 'https://github.com', autofill: 'anywhere' }],
+            username: 'octo',
+            methods: { password: true, otp: false },
+            fields: [],
+          };
+          return Promise.resolve({ kind: 'item', item });
+        }
+        return Promise.resolve({ kind: 'ok' });
+      },
+    });
+    try {
+      const book = async () => {
+        const res = await wired.call({ method: 'GET', path: '/api/onepassword/book' });
+        return res.ok ? (res.body as PasswordBookState) : null;
+      };
+      expect(await book()).toMatchObject({ available: true, connected: true, logins: [] });
+      const added = await wired.call({
+        method: 'POST',
+        path: '/api/onepassword/book',
+        body: { account: 'Personal', picks: [{ vaultId: 'v1', itemId: 'github' }] },
+      });
+      expect(added).toMatchObject({ ok: true, body: { logins: [{ title: 'GitHub', vault: 'Personal' }] } });
+      const removed = await wired.call({ method: 'DELETE', path: '/api/onepassword/accounts/Personal' });
+      expect(removed).toMatchObject({ ok: true, body: { accounts: [] } });
+      expect(await book()).toMatchObject({ connected: false, logins: [] });
+      expect(asked).toEqual(['vaults', 'describe', 'forget']);
+    } finally {
+      await wired.close();
+    }
+  });
+
+  it('tells MAIN to keep typed passwords only while Sign in from Peek is on and an account is saved', async () => {
+    const accounts = new AccountStore(join(base, 'chat', 'onepassword.json'));
+    await accounts.put({ id: 'Personal', label: 'Personal', url: null, addedAt: 1 });
+    const captures: Array<{ on: boolean; neverSave: string[] }> = [];
+    const wired = createDashboardRuntime({
+      chat: { tempRoots: [], root: join(base, 'chat'), homeDir: join(base, 'home') },
+      agentHome: join(base, 'agent-home'),
+      dbPath: ':memory:',
+      tracesDir,
+      modelsDir,
+      onePassword: { detect: () => Promise.resolve({ state: 'ready', version: '8.12.48' }) },
+      onePasswordControl: () => Promise.resolve({ kind: 'ok' }),
+      peekControl: (request) => {
+        if (request.op === 'capture') captures.push({ on: request.on, neverSave: request.neverSave });
+        return Promise.resolve({ kind: 'ok' });
+      },
+    });
+    const settled = async (count: number): Promise<void> => {
+      for (let i = 0; i < 200 && captures.length < count; i += 1) await new Promise((r) => setImmediate(r));
+    };
+    try {
+      await settled(1);
+      expect(captures).toEqual([{ on: true, neverSave: [] }]);
+      await wired.call({ method: 'PUT', path: '/api/onepassword/book/settings', body: { peek: false } });
+      await settled(2);
+      expect(captures.at(-1)).toEqual({ on: false, neverSave: [] });
+      await wired.call({ method: 'PUT', path: '/api/onepassword/book/settings', body: { agents: true } });
+      await wired.call({ method: 'PUT', path: '/api/onepassword/book/settings', body: { peek: true } });
+      await settled(3);
+      expect(captures).toHaveLength(3);
+      expect(captures.at(-1)).toEqual({ on: true, neverSave: [] });
+      await wired.call({ method: 'DELETE', path: '/api/onepassword/accounts/Personal' });
+      await settled(4);
+      expect(captures.at(-1)).toEqual({ on: false, neverSave: [] });
+    } finally {
+      await wired.close();
+    }
+  });
+
+  it("Peek's routes read the same book and reach MAIN through peekControl", async () => {
+    const accounts = new AccountStore(join(base, 'chat', 'onepassword.json'));
+    await accounts.put({ id: 'Personal', label: 'Personal', url: null, addedAt: 1 });
+    const peeked: PeekRequest[] = [];
+    const wired = createDashboardRuntime({
+      chat: { tempRoots: [], root: join(base, 'chat'), homeDir: join(base, 'home') },
+      agentHome: join(base, 'agent-home'),
+      dbPath: ':memory:',
+      tracesDir,
+      modelsDir,
+      onePassword: { detect: () => Promise.resolve({ state: 'ready', version: '8.12.48' }) },
+      onePasswordControl: (request) => {
+        if (request.op === 'vaults') {
+          return Promise.resolve({ kind: 'vaults', vaults: [{ id: 'v1', title: 'Personal', personal: true }] });
+        }
+        const item = {
+          vaultId: 'v1',
+          itemId: 'github',
+          title: 'GitHub',
+          category: 'login',
+          websites: [{ url: 'https://github.com', autofill: 'anywhere' }],
+          username: 'octo',
+          methods: { password: true, otp: false },
+          fields: [],
+        };
+        return Promise.resolve(request.op === 'describe' ? { kind: 'item', item } : { kind: 'ok' });
+      },
+      peekControl: (request) => {
+        peeked.push(request);
+        return Promise.resolve({ kind: 'filled', filled: ['username', 'password'] });
+      },
+    });
+    try {
+      const added = await wired.call({
+        method: 'POST',
+        path: '/api/onepassword/book',
+        body: { account: 'Personal', picks: [{ vaultId: 'v1', itemId: 'github' }] },
+      });
+      const id = added.ok ? (added.body as PasswordBookState).logins[0]?.id : undefined;
+      const match = await wired.call({
+        method: 'POST',
+        path: '/api/onepassword/peek/match',
+        body: { origins: ['https://github.com'] },
+      });
+      expect(match).toMatchObject({ ok: true, body: { enabled: true, logins: [{ id, title: 'GitHub' }] } });
+      const filled = await wired.call({
+        method: 'POST',
+        path: '/api/onepassword/peek/fill',
+        body: { guest: 7, frame: 'f1', origin: 'https://github.com', pick: { book: id }, step: 'login' },
+      });
+      expect(filled).toMatchObject({ ok: true, body: { ok: true, filled: ['username', 'password'] } });
+      expect(peeked.filter((request) => request.op !== 'capture')).toEqual([
+        {
+          op: 'fill',
+          guest: 7,
+          frame: 'f1',
+          origin: 'https://github.com',
+          account: 'Personal',
+          vaultId: 'v1',
+          itemId: 'github',
+          title: 'GitHub',
+          step: 'login',
+          owner: 'person',
+          until: expect.any(Number),
+        },
+      ]);
+    } finally {
+      await wired.close();
+    }
+  });
+
+  it("puts MAIN's late saves in the book, then tells MAIN through peekKept", async () => {
+    const accounts = new AccountStore(join(base, 'chat', 'onepassword.json'));
+    await accounts.put({ id: 'Personal', label: 'Personal', url: null, addedAt: 1 });
+    const kept: unknown[] = [];
+    const wired = createDashboardRuntime({
+      chat: { tempRoots: [], root: join(base, 'chat'), homeDir: join(base, 'home') },
+      agentHome: join(base, 'agent-home'),
+      dbPath: ':memory:',
+      tracesDir,
+      modelsDir,
+      onePassword: { detect: () => Promise.resolve({ state: 'ready', version: '8.12.48' }) },
+      peekControl: () => Promise.resolve({ kind: 'ok' }),
+      peekKept: (place) => kept.push(place),
+    });
+    try {
+      const saved = {
+        vaultId: 'v1',
+        itemId: 'new1',
+        vault: 'Personal',
+        title: 'github.com',
+        username: 'octo',
+        url: 'https://github.com',
+      };
+      await wired.addPeekSaves([{ account: 'Personal', saved }]);
+      const book = await wired.call({ method: 'GET', path: '/api/onepassword/book' });
+      expect(book.ok ? (book.body as PasswordBookState).logins.map((login) => login.itemId) : null).toEqual(['new1']);
+      expect(kept).toEqual([{ account: 'Personal', vaultId: 'v1', itemId: 'new1' }]);
+    } finally {
+      await wired.close();
+    }
+  });
+
+  it("stops the person's Peek fill in MAIN when the page's connection is retired while MAIN still fills", async () => {
+    // A switch to Remote Control closes the page's client on this Control Panel; the page's Cancel then goes to the
+    // remote bridge, which refuses every 1Password route, so the retired connection is what has to stop the fill.
+    const accounts = new AccountStore(join(base, 'chat', 'onepassword.json'));
+    await accounts.put({ id: 'Personal', label: 'Personal', url: null, addedAt: 1 });
+    const peeked: PeekRequest[] = [];
+    let answerFill: (reply: unknown) => void = () => {};
+    const wired = createDashboardRuntime({
+      chat: { tempRoots: [], root: join(base, 'chat'), homeDir: join(base, 'home') },
+      agentHome: join(base, 'agent-home'),
+      dbPath: ':memory:',
+      tracesDir,
+      modelsDir,
+      onePassword: { detect: () => Promise.resolve({ state: 'ready', version: '8.12.48' }) },
+      onePasswordControl: (request) => {
+        if (request.op === 'vaults') {
+          return Promise.resolve({ kind: 'vaults', vaults: [{ id: 'v1', title: 'Personal', personal: true }] });
+        }
+        const item = {
+          vaultId: 'v1',
+          itemId: 'github',
+          title: 'GitHub',
+          category: 'login',
+          websites: [{ url: 'https://github.com', autofill: 'anywhere' }],
+          username: 'octo',
+          methods: { password: true, otp: false },
+          fields: [],
+        };
+        return Promise.resolve(request.op === 'describe' ? { kind: 'item', item } : { kind: 'ok' });
+      },
+      // MAIN's fill waits (1Password asks for Touch ID) until a cancel for it comes.
+      peekControl: (request) => {
+        peeked.push(request);
+        if (request.op === 'fill') return new Promise((resolve) => (answerFill = resolve));
+        if (request.op === 'cancel-fill' && request.owner === 'person')
+          answerFill({ kind: 'refused', code: 'cancelled' });
+        return Promise.resolve({ kind: 'ok' });
+      },
+    });
+    const { port1, port2 } = new MessageChannel();
+    const dispose = serveRuntimeOverPort(wired, bindEventTargetPort(port2));
+    const client = createRpcClient(bindEventTargetPort(port1), { cancellationGraceMs: 5_000 });
+    try {
+      const added = await wired.call({
+        method: 'POST',
+        path: '/api/onepassword/book',
+        body: { account: 'Personal', picks: [{ vaultId: 'v1', itemId: 'github' }] },
+      });
+      const id = added.ok ? (added.body as PasswordBookState).logins[0]?.id : undefined;
+      const pending = client.call(
+        {
+          method: 'POST',
+          path: '/api/onepassword/peek/fill',
+          body: { guest: 7, frame: 'f1', origin: 'https://github.com', pick: { book: id }, step: 'login' },
+        },
+        { timeoutMs: 180_000 },
+      );
+      for (let i = 0; i < 400 && !peeked.some((request) => request.op === 'fill'); i += 1) {
+        await new Promise((r) => setImmediate(r));
+      }
+      expect(peeked.filter((request) => request.op !== 'capture').map((request) => request.op)).toEqual(['fill']);
+      client.close();
+      expect(await withDeadline(pending, 4_000)).toEqual({
+        ok: true,
+        status: 200,
+        body: { ok: false, code: 'cancelled' },
+      });
+      expect(peeked.filter((request) => request.op !== 'capture').slice(1)).toEqual([
+        { op: 'cancel-fill', guest: 7, owner: 'person' },
+      ]);
+    } finally {
+      client.close();
+      dispose();
+      port1.close();
+      port2.close();
+      await wired.close();
+    }
+  });
+
+  it("stops Make's fill in MAIN when the page's connection is retired, and keeps the login 1Password saved", async () => {
+    const accounts = new AccountStore(join(base, 'chat', 'onepassword.json'));
+    await accounts.put({ id: 'Personal', label: 'Personal', url: null, addedAt: 1 });
+    const peeked: PeekRequest[] = [];
+    let answerMake: (reply: unknown) => void = () => {};
+    const saved = {
+      vaultId: 'v1',
+      itemId: 'made-1',
+      vault: 'Personal',
+      title: 'github.com',
+      username: 'octo',
+      url: 'https://github.com',
+    };
+    const wired = createDashboardRuntime({
+      chat: { tempRoots: [], root: join(base, 'chat'), homeDir: join(base, 'home') },
+      agentHome: join(base, 'agent-home'),
+      dbPath: ':memory:',
+      tracesDir,
+      modelsDir,
+      onePassword: { detect: () => Promise.resolve({ state: 'ready', version: '8.12.48' }) },
+      onePasswordControl: () => Promise.resolve({ kind: 'ok' }),
+      // 1Password has the Make; the person's cancel keeps the password from the frame, and the login stays saved.
+      peekControl: (request) => {
+        peeked.push(request);
+        if (request.op === 'make') return new Promise((resolve) => (answerMake = resolve));
+        if (request.op === 'cancel-fill' && request.owner === 'person')
+          answerMake({ kind: 'made', saved, code: 'cancelled' });
+        return Promise.resolve({ kind: 'ok' });
+      },
+    });
+    const { port1, port2 } = new MessageChannel();
+    const dispose = serveRuntimeOverPort(wired, bindEventTargetPort(port2));
+    const client = createRpcClient(bindEventTargetPort(port1), { cancellationGraceMs: 5_000 });
+    try {
+      const pending = client.call(
+        {
+          method: 'POST',
+          path: '/api/onepassword/peek/make',
+          body: { guest: 7, frame: 'f1', origin: 'https://github.com', account: 'Personal', vaultId: null },
+        },
+        { timeoutMs: 400_000 },
+      );
+      for (let i = 0; i < 400 && !peeked.some((request) => request.op === 'make'); i += 1) {
+        await new Promise((r) => setImmediate(r));
+      }
+      expect(peeked.filter((request) => request.op !== 'capture').map((request) => request.op)).toEqual(['make']);
+      client.close();
+      expect(await withDeadline(pending, 4_000)).toEqual({
+        ok: true,
+        status: 200,
+        body: { ok: true, vault: 'Personal', inBook: true, filled: false },
+      });
+      expect(peeked.filter((request) => request.op !== 'capture').slice(1)).toEqual([
+        { op: 'cancel-fill', guest: 7, owner: 'person' },
+      ]);
+      const book = await wired.call({ method: 'GET', path: '/api/onepassword/book' });
+      const logins = book.ok ? (book.body as PasswordBookState).logins : [];
+      expect(logins.map((login) => [login.itemId, login.username])).toEqual([['made-1', 'octo']]);
+    } finally {
+      client.close();
+      dispose();
+      port1.close();
+      port2.close();
+      await wired.close();
+    }
+  });
+
+  it("drops a server's token key once MAIN's saved servers no longer list it, and sends MAIN a link it lacks", async () => {
+    const remoteKey = (n: number, hostId: string) => ({
+      id: `pb_${(0x200 + n).toString(16).padStart(8, '0')}`,
+      account: 'Personal',
+      vaultId: 'v1',
+      itemId: `token-${n}`,
+      sectionId: null,
+      fieldId: 'credential',
+      item: `Token ${n}`,
+      field: 'credential',
+      vault: 'Personal',
+      use: { kind: 'remote', hostId },
+      addedAt: 1,
+    });
+    const remoteCalls: unknown[] = [];
+    const bookPath = join(base, 'chat', 'password-book.json');
+    mkdirSync(join(base, 'chat'), { recursive: true });
+    // The keys' account is saved: a key of an account no longer saved is never linked again.
+    await new AccountStore(join(base, 'chat', 'onepassword.json')).put({
+      id: 'Personal',
+      label: 'Personal',
+      url: null,
+      addedAt: 1,
+    });
+    writeFileSync(
+      bookPath,
+      JSON.stringify({
+        v: 1,
+        logins: [],
+        keys: [remoteKey(1, 'lab'), remoteKey(2, 'gone')],
+        settings: { peek: true, agents: false },
+        neverSave: [],
+      }),
+    );
+    const host = (hostId: string): SavedRemoteHost => ({
+      hostId,
+      name: hostId,
+      kind: 'mlx-serve',
+      host: '127.0.0.1',
+      port: 8080,
+      addresses: ['127.0.0.1'],
+      baseUrl: 'http://127.0.0.1:8080',
+      scope: 'inference',
+      pqVerified: false,
+      lastConnectedAt: null,
+      addedAt: 1,
+      tokenLink: null,
+    });
+    const wired = createDashboardRuntime({
+      chat: {
+        tempRoots: [],
+        root: join(base, 'chat'),
+        homeDir: join(base, 'home'),
+        secrets: new MemorySecretStore(),
+      },
+      agentHome: join(base, 'agent-home'),
+      dbPath: ':memory:',
+      tracesDir,
+      modelsDir,
+      onePassword: { detect: () => Promise.resolve({ state: 'ready', version: '8.12.48' }) },
+      onePasswordControl: () => Promise.resolve({ kind: 'ok' }),
+      remoteControl: (request) => {
+        remoteCalls.push(request);
+        return Promise.resolve({ ok: true, status: 200, body: null });
+      },
+    });
+    const hosts = async (): Promise<string[]> => {
+      for (let i = 0; i < 50; i += 1) await new Promise((r) => setImmediate(r));
+      const res = await withDeadline(wired.call({ method: 'GET', path: '/api/onepassword/book' }), 10_000);
+      return res !== 'HUNG' && res.ok
+        ? (res.body as PasswordBookState).keys.map((key) => (key.use.kind === 'remote' ? key.use.hostId : ''))
+        : [];
+    };
+    try {
+      // A state from before MAIN's remote store opened lists no server and drops nothing.
+      expect(wired.setRemoteState(defaultUnavailableRemoteState())).toBe(true);
+      expect(await hosts()).toEqual(['lab', 'gone']);
+      expect(
+        wired.setRemoteState({ ...defaultUnavailableRemoteState(), available: true, savedHosts: [host('lab')] }),
+      ).toBe(true);
+      expect(await hosts()).toEqual(['lab']);
+      const link = { account: 'Personal', vaultId: 'v1', itemId: 'token-1', sectionId: null, fieldId: 'credential' };
+      expect(remoteCalls).toEqual([{ action: 'set-token-link', hostId: 'lab', link }]);
+      // MAIN now holds the book's link: nothing more to send.
+      wired.setRemoteState({
+        ...defaultUnavailableRemoteState(),
+        available: true,
+        savedHosts: [{ ...host('lab'), tokenLink: link }, host('studio')],
+      });
+      expect(await hosts()).toEqual(['lab']);
+      expect(remoteCalls).toHaveLength(1);
+    } finally {
+      expect(await withDeadline(wired.close(), 10_000)).not.toBe('HUNG');
+    }
+  });
+});
+
 describe('dashboard runtime — thread split', () => {
   it('answers a transport-thread route while the worker is busy ingesting', async () => {
     const settled: string[] = [];
@@ -311,6 +756,36 @@ describe('dashboard runtime — route ownership', () => {
       'GET /api/github/auth',
       'POST /api/github/auth/recheck',
       'GET /api/github/refs',
+      'GET /api/onepassword',
+      'POST /api/onepassword/check',
+      'GET /api/onepassword/cli-accounts',
+      'GET /api/onepassword/switch',
+      'POST /api/onepassword/connect',
+      'POST /api/onepassword/connect/cancel',
+      'DELETE /api/onepassword/accounts/:id',
+      'GET /api/onepassword/book',
+      'GET /api/onepassword/book/candidates',
+      'POST /api/onepassword/book/usernames',
+      'POST /api/onepassword/book',
+      'DELETE /api/onepassword/book/:id',
+      'PUT /api/onepassword/book/settings',
+      'GET /api/onepassword/book/fields',
+      'POST /api/onepassword/book/keys',
+      'DELETE /api/onepassword/book/keys/:id',
+      'POST /api/onepassword/peek/match',
+      'POST /api/onepassword/peek/fill',
+      'POST /api/onepassword/peek/cancel',
+      'POST /api/onepassword/peek/clear',
+      'GET /api/onepassword/peek/search',
+      'POST /api/onepassword/peek/open-1password',
+      'POST /api/onepassword/peek/offer',
+      'POST /api/onepassword/peek/save',
+      'POST /api/onepassword/peek/update',
+      'POST /api/onepassword/peek/make',
+      'POST /api/onepassword/peek/not-now',
+      'POST /api/onepassword/peek/never',
+      'POST /api/onepassword/peek/passkey-seen',
+      'POST /api/onepassword/asks/:conversationId/:interactionId',
       'GET /api/systemone/state',
       'POST /api/systemone/run',
       'GET /api/systemone/jobs/:id',

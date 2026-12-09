@@ -487,12 +487,38 @@ export interface WebInteraction extends AskBase {
   main: string | null;
   other: Array<{ name: string; value: string }>;
 }
+/**
+ * Chat or Work: an agent's `fill_login` waits for the person. `site`: the host of the form the fill goes to; `tab`: the
+ * Peek page's title; `quote`: the model's reason; `crossSite`: the page's host when the form is in a frame of another
+ * site (the two by whole origin when their hosts read the same). No value is here. The answer goes to `POST /api/onepassword/asks/:conversationId/:interactionId`.
+ */
+export interface LoginInteraction extends AskBase {
+  kind: 'login';
+  site: string;
+  tab: string | null;
+  quote: string | null;
+  crossSite: string | null;
+  title: string;
+  username: string | null;
+  vault: string;
+  methods: Array<'password' | 'otp'>;
+}
+/**
+ * A sign-in fill 1Password refused because "Integrate with 1Password SDKs" is off, for the page only: the model reads
+ * `onepassword_refused`. `login`: the Password book id the fill named; `at`: when the fill ended (epoch ms).
+ */
+export interface LoginEnd {
+  at: number;
+  login: string;
+  cause: 'link-off';
+}
 export type Interaction =
   | PermissionInteraction
   | PlanInteraction
   | QuestionInteraction
   | McpInteraction
-  | WebInteraction;
+  | WebInteraction
+  | LoginInteraction;
 
 /** Why the host refused one value of an MCP form; `n` is the bound a bound code names. */
 export type McpFieldError =
@@ -923,6 +949,8 @@ export type ConversationEvent =
       lastEnd?: TurnEnd;
       /** Every permission mark of the conversation; card text for the newest 200 only. */
       permissionMarks: PermissionMark[];
+      /** The sign-in fills of this app run that 1Password refused with its SDK switch off; absent while none was. */
+      loginEnds?: LoginEnd[];
       /** The conversation's current context in tokens; absent while no agent update carried it. */
       contextUsed?: number;
       /** A compaction runs now; absent when none does. */
@@ -998,6 +1026,7 @@ export type ConversationEvent =
   | { type: 'commands'; seq: number; commands: CommandView[] | null }
   | { type: 'interaction'; seq: number; interaction: Interaction }
   | { type: 'interaction-closed'; seq: number; id: string; reason: 'answered' | 'cancelled' | 'expired' }
+  | { type: 'login-end'; seq: number; end: LoginEnd }
   | { type: 'conversation'; seq: number; conversation: ConversationInfo }
   | { type: 'permission-mark'; seq: number; mark: PermissionMark }
   /** Work: a never-allow rule was removed: its marks now read "rule removed". */

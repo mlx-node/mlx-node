@@ -9,7 +9,14 @@
 
 import { MessageChannelMain, utilityProcess, type WebContents } from 'electron';
 
-import { REMOTE_PORT_MESSAGE, REMOTE_REPLY_MESSAGE, REMOTE_STATE_MESSAGE } from '../control-panel/liveness.js';
+import {
+  ONEPASSWORD_REPLY_MESSAGE,
+  PEEK_REPLY_MESSAGE,
+  PEEK_SAVES_MESSAGE,
+  REMOTE_PORT_MESSAGE,
+  REMOTE_REPLY_MESSAGE,
+  REMOTE_STATE_MESSAGE,
+} from '../control-panel/liveness.js';
 import type { ControlPanelChild, BrokerDeps, BrokerPort } from './broker.js';
 import { CONTROL_PANEL_PORT_CHANNEL } from './window-policy.js';
 
@@ -74,6 +81,15 @@ export function electronBrokerDeps(options: ControlPanelChildOptions): BrokerDep
         },
         sendRemoteReply(id: string, response: unknown): void {
           child.postMessage({ type: REMOTE_REPLY_MESSAGE, id, response });
+        },
+        sendOnePasswordReply(id: string, reply: unknown): void {
+          child.postMessage({ type: ONEPASSWORD_REPLY_MESSAGE, id, reply });
+        },
+        sendPeekReply(id: string, reply: unknown): void {
+          child.postMessage({ type: PEEK_REPLY_MESSAGE, id, reply });
+        },
+        sendPeekSaves(saves: unknown[]): void {
+          child.postMessage({ type: PEEK_SAVES_MESSAGE, saves });
         },
         sendRemotePort(port: BrokerPort, portId: string): void {
           child.postMessage({ type: REMOTE_PORT_MESSAGE, portId }, [port as unknown as Electron.MessagePortMain]);

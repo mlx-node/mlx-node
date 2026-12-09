@@ -24,11 +24,18 @@ export interface QueueRow {
    * ends though older rows are held. A hold made after it holds it too. Memory only.
    */
   unheld?: true;
+  /**
+   * A paired peer typed it, gave it its words, or let it go with Send next: its turn is the peer's (`unlinkedOnly` in
+   * `LoadInput`), so it asks 1Password for nothing. Stored with the row.
+   */
+  unlinkedOnly?: true;
 }
 
 export class ConversationQueue {
   private rows: QueueRow[];
   private readonly editing = new Set<string>();
+  /** The rows of {@link editing} a paired peer opened for edit: no one's press that ends them lets the rows go as the peer's. */
+  private readonly peerEdits = new Set<string>();
   /** Rows whose Send now waits for the agent's reply: sent by the list too, the agent would have them twice. */
   private readonly steering = new Set<string>();
   /**
@@ -90,21 +97,36 @@ export class ConversationQueue {
     return true;
   }
 
-  /** New text for a row; its edit ends. False when no row has this id. */
-  edit(id: string, text: string): boolean {
+  /** New text for a row; its edit ends. `peer`: a paired peer's words, so the row is the peer's. False when no row has this id. */
+  edit(id: string, text: string, peer = false): boolean {
     const row = this.row(id);
     if (row === undefined) return false;
     row.text = text;
-    this.editing.delete(id);
+    if (peer) row.unlinkedOnly = true;
+    this.endEdit(id);
     return true;
   }
 
-  /** A page opened or closed the row for edit. False when no row has this id. */
-  setEditing(id: string, on: boolean): boolean {
+  /** A page opened or closed the row for edit; `peer`: a paired peer's page opened it. False when no row has this id. */
+  setEditing(id: string, on: boolean, peer = false): boolean {
     if (this.row(id) === undefined) return false;
-    if (on) this.editing.add(id);
-    else this.editing.delete(id);
+    if (!on) {
+      this.endEdit(id);
+      return true;
+    }
+    this.editing.add(id);
+    if (peer) this.peerEdits.add(id);
     return true;
+  }
+
+  private endEdit(id: string): void {
+    this.editing.delete(id);
+    this.peerEdits.delete(id);
+  }
+
+  /** A row a paired peer opened for edit is still open. */
+  get peerEditing(): boolean {
+    return this.peerEdits.size > 0;
   }
 
   /** A Send now of the row went out (`on`) or settled. False when no row has this id. */
@@ -123,6 +145,7 @@ export class ConversationQueue {
   endEdits(): boolean {
     const any = this.editing.size > 0;
     this.editing.clear();
+    this.peerEdits.clear();
     return any;
   }
 
@@ -130,7 +153,7 @@ export class ConversationQueue {
     if (id === this.starting?.id) return false;
     const before = this.rows.length;
     this.rows = this.rows.filter((r) => r.id !== id);
-    this.editing.delete(id);
+    this.endEdit(id);
     this.steering.delete(id);
     if (this.rows.length === 0) this.hold = null;
     return this.rows.length !== before;
@@ -140,6 +163,7 @@ export class ConversationQueue {
   clear(): void {
     this.rows = this.rows.filter((r) => r.id === this.starting?.id);
     this.editing.clear();
+    this.peerEdits.clear();
     this.steering.clear();
     this.hold = null;
   }
@@ -161,6 +185,25 @@ export class ConversationQueue {
     return was;
   }
 
+  /** A row is open for edit or its Send now waits: {@link next} sends no row. */
+  get waiting(): boolean {
+    return this.editing.size > 0 || this.steering.size > 0;
+  }
+
+  /**
+   * A paired peer's Send next lets the rows go, as does its change that ends the last edit or Send now the rows waited
+   * for: every row queued now is the peer's. True when a row changed.
+   */
+  peerReleased(): boolean {
+    let changed = false;
+    for (const row of this.rows) {
+      if (row.unlinkedOnly === true) continue;
+      row.unlinkedOnly = true;
+      changed = true;
+    }
+    return changed;
+  }
+
   /**
    * The row the queue sends next: the first one, or while it is held the first unheld one; none while it is empty, a
    * row is open for edit, a Send now is in flight or a row's turn starts.
@@ -173,7 +216,10 @@ export class ConversationQueue {
 
   /** The rows as the store keeps them. */
   stored(): QueueRow[] {
-    return this.rows.map(({ unheld: _unheld, ...row }) => ({ ...row, attachments: [...row.attachments] }));
+    return this.rows.map(({ unheld: _unheld, ...row }) => ({
+      ...row,
+      attachments: [...row.attachments],
+    }));
   }
 
   /**

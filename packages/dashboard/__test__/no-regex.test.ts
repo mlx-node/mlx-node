@@ -22,6 +22,7 @@ const NO_REGEX_ROOTS: readonly string[] = [
   join(PACKAGE, 'src/github'),
   join(PACKAGE, 'src/chat/gmail'),
   join(PACKAGE, 'src/chat/gmail-account'),
+  join(PACKAGE, 'src/chat/logins'),
   join(PACKAGE, 'scripts'),
   join(PACKAGE, '__test__'),
 ];

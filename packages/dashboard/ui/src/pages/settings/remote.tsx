@@ -5,6 +5,8 @@ import { useSearchParams } from 'react-router-dom';
 import { Placeholder } from '../../components/arc-x/placeholder/placeholder';
 import { Alert } from '../../components/arc/alert/alert';
 import { Button } from '../../components/arc/button/button';
+import { showMeHowAction, useShowMeHow } from '../../components/onepassword-switch-guide';
+import { DashboardApiError } from '../../lib/api';
 import { errMessage } from '../../lib/errors';
 import {
   activeHostKind,
@@ -35,6 +37,7 @@ export function RemoteSection(): ReactElement {
   const [params, setParams] = useSearchParams();
   const [connectBusyKey, setConnectBusyKey] = useState<string | null>(null);
   const [pair, setPair] = useState<PairDialogState | null>(null);
+  const howTo = useShowMeHow();
 
   const openPair = useCallback((target: PairTarget): void => {
     setPair((current) => ({ target, key: (current?.key ?? 0) + 1, open: true }));
@@ -109,7 +112,11 @@ export function RemoteSection(): ReactElement {
       await connectRemoteHost(mode === 'local' ? { mode: 'local' } : { mode, hostId });
       await refresh();
     } catch (err) {
-      toast.error('Could not switch connection', { description: errMessage(err) });
+      const linkOff = howTo && err instanceof DashboardApiError && err.reason === 'link-off';
+      toast.error('Could not switch connection', {
+        description: errMessage(err),
+        ...(linkOff ? { action: showMeHowAction(() => void handleConnect(mode, hostId)) } : {}),
+      });
     } finally {
       setConnectBusyKey(null);
     }

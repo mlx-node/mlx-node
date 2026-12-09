@@ -6,9 +6,15 @@ import { IconButton } from '../components/arc-x/icon-button/icon-button';
 import { Placeholder } from '../components/arc-x/placeholder/placeholder';
 import { Alert } from '../components/arc/alert/alert';
 import { Button } from '../components/arc/button/button';
-import { DashboardApiError, mutate } from '../lib/api';
+import { showMeHowAction, useShowMeHow } from '../components/onepassword-switch-guide';
+import { DashboardApiError, getJson, mutate } from '../lib/api';
+import { getConnectionGeneration } from '../lib/connection';
+import { INTEGRATIONS } from '../lib/integrations-strings';
+import type { PasswordBookState } from '../lib/onepassword-types';
+import { linkedPaths } from '../lib/password-book-view';
 import { PROVIDERS } from '../lib/providers-strings';
 import type {
+  KeyedProviderId,
   ProviderCheckReply,
   ProviderId,
   ProviderKeyReply,
@@ -16,14 +22,17 @@ import type {
   ProvidersResponse,
 } from '../lib/providers-types';
 import {
+  checkAllTakes,
   checkKeyFormat,
   fill,
+  keychainLocks,
   type Progress,
   progressOf,
   providerById,
   providerName,
   vanished,
 } from '../lib/providers-view';
+import { useRemoteSnapshot } from '../lib/remote';
 import { toast } from '../lib/toast';
 import { useJson } from '../lib/use-api';
 import { type AppCommand, useCommands } from '../shell/commands';
@@ -60,6 +69,31 @@ function withCacheLink(text: string): ReactNode {
   );
 }
 
+const NO_PATHS: ReadonlyMap<KeyedProviderId, string> = new Map();
+
+/**
+ * Where each linked key lives in 1Password, from the Password book on this Mac: read again with each providers
+ * answer while one is linked, never in a remote window (a peer reaches no 1Password route).
+ */
+function useLinkedPaths(enabled: boolean, data: ProvidersResponse | undefined): ReadonlyMap<KeyedProviderId, string> {
+  const [paths, setPaths] = useState<ReadonlyMap<KeyedProviderId, string>>(NO_PATHS);
+  useEffect(() => {
+    if (!enabled) return;
+    let current = true;
+    const started = getConnectionGeneration();
+    getJson<PasswordBookState>('/onepassword/book').then(
+      (book) => {
+        if (current && started === getConnectionGeneration()) setPaths(linkedPaths(book));
+      },
+      () => {},
+    );
+    return () => {
+      current = false;
+    };
+  }, [enabled, data]);
+  return enabled ? paths : NO_PATHS;
+}
+
 function LoadingPanels(): ReactElement {
   return (
     <div role="status" aria-busy="true" className="grid gap-4">
@@ -83,6 +117,9 @@ export default function Providers(): ReactElement {
   const active = useRef(true);
   const removedByPage = useRef<ProviderId | null>(null);
   const seen = useRef<ProvidersResponse | undefined>(undefined);
+  const remote = useRemoteSnapshot()?.isRemoteSession === true;
+  const howTo = useShowMeHow();
+  const paths = useLinkedPaths(!remote && data?.providers.some((p) => p.linked) === true, data);
 
   useEffect(() => {
     active.current = true;
@@ -162,12 +199,17 @@ export default function Providers(): ReactElement {
       } catch (error) {
         if (!active.current) return;
         reload();
-        if (reasonOf(error) !== 'keychain-unavailable') toast.error(PROVIDERS.failed);
+        const reason = reasonOf(error);
+        if (reason === 'onepassword-link-off') {
+          const action = howTo ? showMeHowAction(() => void checkKey(id)) : undefined;
+          toast.error(INTEGRATIONS.onePassword.linkOff, action === undefined ? undefined : { action });
+        } else if (reason === 'onepassword-key') toast.error(PROVIDERS.linkedCheckFailed);
+        else if (reason !== 'keychain-unavailable') toast.error(PROVIDERS.failed);
       } finally {
         settle();
       }
     },
-    [apply, reload, settle],
+    [apply, howTo, reload, settle],
   );
 
   const removeKey = useCallback(
@@ -225,14 +267,14 @@ export default function Providers(): ReactElement {
     setCheckingAll(true);
     try {
       for (const p of data.providers) {
-        if (!p.configured || (locked && p.auth === 'key')) continue;
+        if (!checkAllTakes(p, locked, remote)) continue;
         await checkKey(p.id);
         if (!active.current) return;
       }
     } finally {
       if (active.current) setCheckingAll(false);
     }
-  }, [canCheckAll, checkKey, data]);
+  }, [canCheckAll, checkKey, data, remote]);
 
   const latestCheckAll = useRef(checkAll);
   useEffect(() => {
@@ -352,14 +394,16 @@ export default function Providers(): ReactElement {
                   key={p.id}
                   provider={p}
                   checking={own && busy.kind !== 'remove'}
-                  locked={locked || (!idle && !own)}
-                  lockedReason={locked ? PROVIDERS.keychainTitle : undefined}
+                  locked={keychainLocks(p, locked) || (!idle && !own)}
+                  lockedReason={keychainLocks(p, locked) ? PROVIDERS.keychainTitle : undefined}
                   onSave={(key) => saveKey(p.id, key)}
                   onCheck={() => checkKey(p.id)}
                   onRemove={() => removeKey(p.id)}
                   onRemoved={() => {
                     removedByPage.current = null;
                   }}
+                  linkedPath={p.id === 'duckduckgo' ? null : (paths.get(p.id) ?? null)}
+                  remote={remote}
                 />
               );
             })}

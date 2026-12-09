@@ -26,6 +26,7 @@ export const WEB_COMMANDS = [
   'address',
   'devtools',
   'toggle-pane',
+  'key-menu',
 ] as const;
 export type WebCommand = (typeof WEB_COMMANDS)[number];
 
@@ -65,6 +66,7 @@ export function keyCommand(press: KeyPress, mac: boolean): WebCommand | null {
     if (press.shiftKey) return null;
     if (key === 'i') return 'devtools';
     if (key === 'b') return 'toggle-pane';
+    if (key === 'l') return 'key-menu';
     return null;
   }
   if (command) {

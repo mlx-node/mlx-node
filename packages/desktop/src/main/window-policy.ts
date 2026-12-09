@@ -239,6 +239,14 @@ export function webviewPartition(src: string, knownPreview: (id: string) => bool
   }
 }
 
+/**
+ * Whether a guest's subframes run the session's frame preload (`nodeIntegrationInSubFrames`; the guest stays
+ * sandboxed, so no frame gets Node). Web and local pages only: a preview never signs in.
+ */
+export function webviewFramePreload(partition: string): boolean {
+  return partition === WEB_PARTITION || partition === DEV_PARTITION;
+}
+
 /** A guest may open DevTools unless it is a web page; `debug` is `MLX_DEVTOOLS=1`, which opens them for every page. */
 export function webviewDevTools(partition: string, debug: boolean): boolean {
   return partition !== WEB_PARTITION || debug;
@@ -319,6 +327,7 @@ export const WEB_COMMANDS = [
   'address',
   'devtools',
   'toggle-pane',
+  'key-menu',
 ] as const;
 export type WebCommand = (typeof WEB_COMMANDS)[number];
 
@@ -361,6 +370,7 @@ export function webShortcut(input: KeyInput, platform: NodeJS.Platform): WebComm
     if (input.shift) return null;
     if (key === 'i') return 'devtools';
     if (key === 'b') return 'toggle-pane';
+    if (key === 'l') return 'key-menu';
     return null;
   }
   if (command) {

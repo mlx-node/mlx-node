@@ -30,6 +30,8 @@ import {
 } from 'electron';
 
 import { APP_NAME } from '../app-name.js';
+import { attachGuest } from './peek-signin-electron.js';
+import type { PeekSignin } from './peek-signin.js';
 import {
   createPreviewStore,
   type Preview,
@@ -69,6 +71,7 @@ import {
   webContextMenu,
   webShortcut,
   webviewDevTools,
+  webviewFramePreload,
   webviewPartition,
   windowBackground,
   windowChromeOptions,
@@ -79,9 +82,10 @@ let webSessionReady = false;
 /**
  * The `<webview>` session refuses every permission (camera, microphone, notifications, location, clipboard) and
  * every download; a download goes to the user's browser instead. `'local-fonts'` is refused too: a web page gets no
- * list of the user's fonts. The app's own session sets no handler, so the Fonts page keeps it.
+ * list of the user's fonts. The app's own session sets no handler, so the Fonts page keeps it. Every frame of its
+ * pages runs the frame preload (`src/preload/frame.cts`), which reports sign-in forms to MAIN.
  */
-function configureWebSession(): void {
+function configureWebSession(framePreload: string): void {
   if (webSessionReady) return;
   webSessionReady = true;
   const web = session.fromPartition(WEB_PARTITION);
@@ -92,15 +96,17 @@ function configureWebSession(): void {
     const url = item.getURL();
     if (classifyNavigation(url) === 'external') void shell.openExternal(url);
   });
+  web.registerPreloadScript({ type: 'frame', id: 'mlx-frame', filePath: framePreload });
 }
 
 let devSessionReady = false;
 
 /**
- * As {@link configureWebSession}, for servers on this machine: every permission and every download refused. A
- * loopback host may answer with a self-signed certificate; every other host keeps Chromium's verdict.
+ * As {@link configureWebSession}, for servers on this machine: every permission and every download refused, and the
+ * frame preload in every frame. A loopback host may answer with a self-signed certificate; every other host keeps
+ * Chromium's verdict.
  */
-function configureDevSession(): void {
+function configureDevSession(framePreload: string): void {
   if (devSessionReady) return;
   devSessionReady = true;
   const dev = session.fromPartition(DEV_PARTITION);
@@ -108,6 +114,7 @@ function configureDevSession(): void {
   dev.setPermissionCheckHandler(() => false);
   dev.on('will-download', (event) => event.preventDefault());
   dev.setCertificateVerifyProc((request, callback) => callback(devCertificateVerdict(request.hostname)));
+  dev.registerPreloadScript({ type: 'frame', id: 'mlx-frame', filePath: framePreload });
 }
 
 function openOutside(url: string): void {
@@ -290,10 +297,11 @@ function guestKind(guest: WebContents): GuestKind {
 /**
  * A page in a `<webview>`: pop-ups go to the user's browser, navigation and redirects stay or leave as its kind allows
  * (a web page stays on `https:`, a local page on this machine, a preview on its own `preview://<id>/`), Peek's
- * shortcuts go to the SPA, and a right click opens our menu.
+ * shortcuts go to the SPA, and a right click opens our menu. A web or local page's sign-in forms go to `signin`.
  */
-function guardGuest(guest: WebContents, embedder: WebContents, owner: BrowserWindow): void {
+function guardGuest(guest: WebContents, embedder: WebContents, owner: BrowserWindow, signin: PeekSignin): void {
   const kind = guestKind(guest);
+  if (kind !== 'preview') attachGuest(guest, embedder, signin);
   const guard = (event: { preventDefault(): void }, url: string): void => {
     const verdict =
       kind === 'preview'
@@ -352,6 +360,10 @@ const BOUNDS_SAVE_DEBOUNCE_MS = 500;
 export interface ControlPanelWindowOptions {
   /** Absolute path to `dist/preload/index.cjs`. */
   preload: string;
+  /** Absolute path to `dist/preload/frame.cjs`, the web and local sessions' frame preload. */
+  framePreload: string;
+  /** Where the frames of every web and local `<webview>` page report their sign-in forms. */
+  peekSignin: PeekSignin;
   /** Optional window icon path (`icon.ico` on Windows; omitted/null on macOS). */
   windowIcon?: string | null;
   /**
@@ -443,8 +455,8 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
   ipcMain.on(CONTROL_PANEL_BROWSER_REQUEST_CHANNEL, onBrowserRequest);
   ipcMain.on(CONTROL_PANEL_PREVIEW_REQUEST_CHANNEL, onPreviewRequest);
   ipcMain.on(CONTROL_PANEL_PREVIEW_OPEN_CHANNEL, onPreviewOpen);
-  configureWebSession();
-  configureDevSession();
+  configureWebSession(options.framePreload);
+  configureDevSession(options.framePreload);
   configurePreviewSession();
 
   const onThemeUpdated = (): void => {
@@ -497,8 +509,9 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
       },
     });
 
-    // Every <webview> gets no preload, no Node, and the session its src earns (an https page, a server on this
-    // machine or a stored preview), whatever the SPA asked. DevTools stay closed to web pages.
+    // Every <webview> gets no preload of its own, no Node, and the session its src earns (an https page, a server on
+    // this machine or a stored preview), whatever the SPA asked. The web and local sessions' frame preload still runs,
+    // sandboxed, in every frame of their pages. DevTools stay closed to web pages.
     created.webContents.on('will-attach-webview', (event, prefs, params) => {
       delete prefs.preload;
       prefs.nodeIntegration = false;
@@ -511,10 +524,13 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
         event.preventDefault();
         return;
       }
+      prefs.nodeIntegrationInSubFrames = webviewFramePreload(partition);
       params.partition = partition;
       prefs.devTools = webviewDevTools(partition, process.env.MLX_DEVTOOLS === '1');
     });
-    created.webContents.on('did-attach-webview', (_event, guest) => guardGuest(guest, created.webContents, created));
+    created.webContents.on('did-attach-webview', (_event, guest) =>
+      guardGuest(guest, created.webContents, created, options.peekSignin),
+    );
 
     // A right click on a web link in our own page; a `<webview>` page has its own menu in `guardGuest`.
     created.webContents.on('context-menu', (_event, params) => {

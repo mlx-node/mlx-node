@@ -5,6 +5,22 @@ __metadata:
   version: 10
   cacheKey: 10c0
 
+"@1password/sdk-core@npm:0.6.0":
+  version: 0.6.0
+  resolution: "@1password/sdk-core@npm:0.6.0"
+  checksum: 10c0/5d2b61ff6a774be2c3dc3d9b6938fce24c63618a1d3c243a7b784717eee3e7ec0e1b339509987418d5237f9065a54306105753bef846645ff3b7f81942e5a593
+  languageName: node
+  linkType: hard
+
+"@1password/sdk@npm:0.6.0":
+  version: 0.6.0
+  resolution: "@1password/sdk@npm:0.6.0"
+  dependencies:
+    "@1password/sdk-core": "npm:0.6.0"
+  checksum: 10c0/eef8f233c68d6bf858b384a5ad5a27e13c7306ae2d5a69735a4d5baad524a1d8dc64d671875247eb7053e38eda04ab3971b42a6f0b97f232ee83074987cca221
+  languageName: node
+  linkType: hard
+
 "@ai-sdk/gateway@npm:4.0.139":
   version: 4.0.139
   resolution: "@ai-sdk/gateway@npm:4.0.139"
@@ -2040,6 +2056,7 @@ __metadata:
     react-router-dom: "npm:^7.18.5"
     stream-markdown-parser: "npm:1.2.32"
     tailwindcss: "npm:^4.3.5"
+    tldts: "npm:7.6.6"
     tm-grammars: "npm:1.32.22"
     typescript: "npm:^7.0.2"
     vite: "catalog:"
@@ -2051,6 +2068,7 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@mlx-node/desktop@workspace:packages/desktop"
   dependencies:
+    "@1password/sdk": "npm:0.6.0"
     "@electron/packager": "npm:20.3.1"
     "@mlx-node/dashboard": "workspace:*"
     "@mlx-node/lm": "workspace:*"
@@ -2060,6 +2078,7 @@ __metadata:
     app-builder-lib: "npm:26.18.0"
     electron: "npm:45.5.0"
     electron-updater: "npm:6.8.11"
+    tldts: "npm:7.6.6"
     vite-plus: "catalog:"
   languageName: unknown
   linkType: soft
@@ -11642,6 +11661,24 @@ __metadata:
   version: 3.2.0
   resolution: "tinyrainbow@npm:3.2.0"
   checksum: 10c0/22d9c303cd807026898dcb5ac5ffbf725b5a2cc8d042449769aed8f1266be94de5e95206b76cac948f68facafba5b80e9a9257c82e5fed2651be3fecf2b624ab
+  languageName: node
+  linkType: hard
+
+"tldts-core@npm:^7.6.6":
+  version: 7.6.6
+  resolution: "tldts-core@npm:7.6.6"
+  checksum: 10c0/373884e3795061b15b777b91407c2a49ccaf0f3287e854634bdfbbad86b9090715ceac3c56135e985e6ef1e143f48084864825b7cb70684d988a61e9d1007fc3
+  languageName: node
+  linkType: hard
+
+"tldts@npm:7.6.6":
+  version: 7.6.6
+  resolution: "tldts@npm:7.6.6"
+  dependencies:
+    tldts-core: "npm:^7.6.6"
+  bin:
+    tldts: bin/cli.js
+  checksum: 10c0/4e005ad0c5ef1845fc0018b59105c7984211e5bc34b43f49951e8744a3293d8714afc0344a9b5a5935c62ec198c4c9a029ad5fb9b059d1a0cdbddf29c4c8135d
   languageName: node
   linkType: hard
 

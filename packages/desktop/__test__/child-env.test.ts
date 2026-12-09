@@ -16,6 +16,7 @@ import { describe, expect, it } from 'vite-plus/test';
 import {
   buildControlPanelEnv,
   controlPanelEnvOverrides,
+  onePasswordHelperEnv,
   sidecarEnvOverrides,
   WINDOWS_STORE_ENV,
 } from '../src/main/child-env.js';
@@ -166,5 +167,75 @@ describe('the addon path the app will actually use', () => {
       const env = sidecarEnvOverrides({ nativeAddon: paths.nativeAddon, modelsDir: null });
       expect(extname(env.NAPI_RS_NATIVE_LIBRARY_PATH), `packaged=${packaged}`).toBe('.node');
     }
+  });
+});
+
+describe('onePasswordHelperEnv', () => {
+  const KEY = 'MLX_ONEPASSWORD_INTEGRATION_VERSION';
+
+  it('builds the helper env from nothing on macOS: no NODE_OPTIONS, DYLD_* or tokens', () => {
+    const env = onePasswordHelperEnv(
+      {
+        HOME: '/Users/me',
+        USER: 'me',
+        LOGNAME: 'me',
+        TMPDIR: '/tmp/x',
+        LANG: 'en_US.UTF-8',
+        PATH: '/opt/homebrew/bin:/usr/bin',
+        NODE_OPTIONS: '--require /tmp/evil.js',
+        DYLD_INSERT_LIBRARIES: '/tmp/evil.dylib',
+        OP_SERVICE_ACCOUNT_TOKEN: 'never',
+        ELECTRON_RUN_AS_NODE: '1',
+      },
+      'darwin',
+      '0.0.32',
+      KEY,
+    );
+    expect(env).toEqual({
+      HOME: '/Users/me',
+      USER: 'me',
+      LOGNAME: 'me',
+      TMPDIR: '/tmp/x',
+      LANG: 'en_US.UTF-8',
+      PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+      [KEY]: '0.0.32',
+    });
+  });
+
+  it('keeps the desktop session variables on Linux', () => {
+    const env = onePasswordHelperEnv(
+      {
+        HOME: '/home/me',
+        XDG_RUNTIME_DIR: '/run/user/1000',
+        DBUS_SESSION_BUS_ADDRESS: 'unix:path=/x',
+        LD_PRELOAD: 'x',
+      },
+      'linux',
+      '0.0.32',
+      KEY,
+    );
+    expect(env).toEqual({
+      HOME: '/home/me',
+      XDG_RUNTIME_DIR: '/run/user/1000',
+      DBUS_SESSION_BUS_ADDRESS: 'unix:path=/x',
+      PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+      [KEY]: '0.0.32',
+    });
+  });
+
+  it('reads Windows names case-blind and sets a system PATH', () => {
+    const env = onePasswordHelperEnv(
+      { USERPROFILE: 'C:\\Users\\me', SYSTEMROOT: 'C:\\Windows', LOCALAPPDATA: 'C:\\Users\\me\\AppData\\Local' },
+      'win32',
+      '0.0.32',
+      KEY,
+    );
+    expect(env).toEqual({
+      USERPROFILE: 'C:\\Users\\me',
+      SystemRoot: 'C:\\Windows',
+      LOCALAPPDATA: 'C:\\Users\\me\\AppData\\Local',
+      PATH: 'C:\\Windows\\System32;C:\\Windows',
+      [KEY]: '0.0.32',
+    });
   });
 });

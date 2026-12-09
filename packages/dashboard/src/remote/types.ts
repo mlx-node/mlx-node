@@ -133,6 +133,25 @@ export interface SavedRemoteRelay {
   url: string;
 }
 
+/**
+ * Where an mlx serve server's bearer token lives in 1Password: one field of an item, by id. A null section is a built-in
+ * field. MAIN reads the value on each connect and keeps it only in memory; `config.json` holds this reference, never the
+ * token.
+ */
+export interface RemoteTokenLink {
+  account: string;
+  vaultId: string;
+  itemId: string;
+  sectionId: string | null;
+  fieldId: string;
+}
+
+/** How long a connect waits for 1Password to give a linked token (Touch ID, an approval). */
+export const REMOTE_TOKEN_LINK_WAIT_MS = 2 * 60_000;
+
+/** How long the page and the Control Panel wait for a connect: the token wait, then the server's own checks. */
+export const REMOTE_CONNECT_CALL_MS = REMOTE_TOKEN_LINK_WAIT_MS + 30_000;
+
 export interface SavedRemoteHost {
   hostId: string;
   name: string;
@@ -154,6 +173,8 @@ export interface SavedRemoteHost {
   deviceKind?: DeviceKind;
   /** Live only, in {@link RemoteState}; never stored. Null until a connection works, and for a host without a relay. */
   path?: RemotePath | null;
+  /** An mlx serve server's token from 1Password, set from the Password book; null for none. */
+  tokenLink: RemoteTokenLink | null;
 }
 
 /**
@@ -321,6 +342,7 @@ export type RemoteActionRequest =
   | { action: 'clear-pair-request'; id: string }
   | { action: 'add-manual-host'; payload: AddManualServerRequest }
   | { action: 'forget-host'; hostId: string }
+  | { action: 'set-token-link'; hostId: string; link: RemoteTokenLink | null }
   | { action: 'connect'; payload: ConnectRemoteRequest }
   | { action: 'remote-engine-live'; hostId?: string }
   | { action: 'remote-engine-series'; from: number; to: number; bucketMs: number; hostId?: string }
@@ -549,6 +571,29 @@ function isCloudflareState(value: unknown): value is CloudflareState {
   );
 }
 
+/** 1 to 128 characters with no control character, as the 1Password helper takes an account or an id. */
+function isLinkText(value: unknown): value is string {
+  if (typeof value !== 'string' || value === '' || value.length > 128) return false;
+  for (const ch of value) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code < 0x20 || code === 0x7f) return false;
+  }
+  return true;
+}
+
+/** A token link with exactly its five fields. */
+export function isRemoteTokenLink(value: unknown): value is RemoteTokenLink {
+  return (
+    isRecord(value) &&
+    Object.keys(value).length === 5 &&
+    isLinkText(value.account) &&
+    isLinkText(value.vaultId) &&
+    isLinkText(value.itemId) &&
+    (value.sectionId === null || isLinkText(value.sectionId)) &&
+    isLinkText(value.fieldId)
+  );
+}
+
 function isSavedRemoteHost(value: unknown): value is SavedRemoteHost {
   if (!isRecord(value)) return false;
   return (
@@ -568,7 +613,8 @@ function isSavedRemoteHost(value: unknown): value is SavedRemoteHost {
     isFiniteNumber(value.addedAt) &&
     (value.relay === undefined || (isRecord(value.relay) && typeof value.relay.url === 'string')) &&
     isOptionalString(value.deviceKind) &&
-    (value.path === undefined || value.path === null || isRemotePath(value.path))
+    (value.path === undefined || value.path === null || isRemotePath(value.path)) &&
+    (value.tokenLink === null || isRemoteTokenLink(value.tokenLink))
   );
 }
 

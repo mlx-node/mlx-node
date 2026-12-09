@@ -344,6 +344,7 @@ function askTitle(item: Interaction): { title: string; path: boolean } {
     const main = item.main === null ? '' : oneLine(item.main).trim();
     return { title: main === '' ? GMAIL.webAsk.needs : cutTitle(main), path: false };
   }
+  if (item.kind === 'login') return { title: cutTitle(fill(CHAT.login.title, { site: item.site })), path: false };
   if (item.access === 'bash' && item.command !== null && item.command.trim() !== '') {
     return { title: firstLine(item.command), path: false };
   }

@@ -23,17 +23,21 @@ import {
   NAX_KERNEL_MARKERS,
 } from '../../core/metallib-select.js';
 import { copyPdfjs, PDFJS_WORKER, pdfjsBase } from '../../dashboard/ui/pdfjs-assets.js';
-import { APP_RUNTIME_DIRS } from '../scripts/app-layout.js';
+import { APP_FRAME_PRELOAD, APP_PRELOAD, APP_RUNTIME_DIRS } from '../scripts/app-layout.js';
 import {
   assertDarwinAppRuntimeAssets,
   checkAddonMinOs,
   checkMetallibPair,
+  checkPreloads,
   checkSpa,
+  codesignArgs,
   DARWIN_APP_RUNTIME_FILES,
+  entitlementsFor,
   findStagedNativeAddons,
   needsDylibIdRewrite,
   parseDylibIds,
   PayloadError,
+  pluginHelperBundle,
 } from '../scripts/payload.js';
 
 const PAGED_KERNELS = [
@@ -402,5 +406,87 @@ describe('checkSpa', () => {
     copyPdfjs(www);
     rmSync(join(www, 'index.html'));
     expect(() => checkSpa(www)).toThrow('index.html is missing');
+  });
+});
+
+describe('entitlementsFor', () => {
+  const APP = '/out/Portato-darwin-arm64/Portato.app';
+  const FW = `${APP}/Contents/Frameworks`;
+  const plists = { main: '/build/entitlements.mac.plist', plugin: '/build/entitlements.plugin.mac.plist' };
+  const pick = (file: string): string => entitlementsFor(file, 'Portato', plists);
+
+  it('gives the plugin plist to the Plugin helper bundle and everything inside it', () => {
+    expect(pluginHelperBundle('Portato')).toBe('Portato Helper (Plugin).app');
+    expect(pick(`${FW}/Portato Helper (Plugin).app`)).toBe(plists.plugin);
+    expect(pick(`${FW}/Portato Helper (Plugin).app/Contents/MacOS/Portato Helper (Plugin)`)).toBe(plists.plugin);
+  });
+
+  it('gives the main plist to every other bundle and binary', () => {
+    for (const file of [
+      APP,
+      `${APP}/Contents/MacOS/Portato`,
+      `${FW}/Portato Helper.app`,
+      `${FW}/Portato Helper.app/Contents/MacOS/Portato Helper`,
+      `${FW}/Portato Helper (GPU).app`,
+      `${FW}/Portato Helper (Renderer).app/Contents/MacOS/Portato Helper (Renderer)`,
+      `${FW}/Electron Framework.framework/Versions/A/Electron Framework`,
+      `${APP}/Contents/Resources/native/mlx-core.darwin-arm64.node`,
+      // Named like the bundle but not it: matched by whole path segment only.
+      `${FW}/Portato Helper (Plugin).app.bak/x`,
+      `${FW}/Other Helper (Plugin).app/Contents/MacOS/Other Helper (Plugin)`,
+    ]) {
+      expect(pick(file)).toBe(plists.main);
+    }
+  });
+
+  it('passes the chosen plist to codesign with the hardened runtime', () => {
+    const file = `${FW}/Portato Helper (Plugin).app`;
+    expect(codesignArgs({ file, identity: 'Developer ID Application: X', entitlements: pick(file) })).toEqual([
+      '--sign',
+      'Developer ID Application: X',
+      '--force',
+      '--timestamp',
+      '--options',
+      'runtime',
+      '--entitlements',
+      plists.plugin,
+      file,
+    ]);
+  });
+});
+
+describe('checkPreloads', () => {
+  let appDir: string;
+  beforeEach(() => {
+    appDir = mkdtempSync(join(tmpdir(), 'mlx-preloads-'));
+    for (const file of [APP_PRELOAD, APP_FRAME_PRELOAD]) {
+      mkdirSync(dirname(join(appDir, file)), { recursive: true });
+      writeFileSync(join(appDir, file), "require('electron');\n");
+    }
+  });
+  afterEach(() => {
+    rmSync(appDir, { recursive: true, force: true });
+  });
+
+  it('accepts both built preloads', () => {
+    expect(() => checkPreloads(appDir)).not.toThrow();
+  });
+
+  it.each([
+    ['Preload', APP_PRELOAD],
+    ['Frame preload', APP_FRAME_PRELOAD],
+  ])('refuses a missing %s with the build command', (what, file) => {
+    rmSync(join(appDir, file));
+    let caught: unknown;
+    try {
+      checkPreloads(appDir);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(PayloadError);
+    expect((caught as PayloadError).message).toBe(
+      `${what} not built: ${join(appDir, file)} — is "src/**/*.cts" in tsconfig include?`,
+    );
+    expect((caught as PayloadError).remedy).toBe('yarn build:ts');
   });
 });

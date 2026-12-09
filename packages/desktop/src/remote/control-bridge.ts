@@ -12,7 +12,8 @@
  *    answered locally via `handleLocalRemoteCall` — NEVER sent to Mac Studio —
  *    so the host switcher and "Back to This Mac" work even when offline.
  * 2. `/api/remote/fs` IS forwarded to Mac Studio so the client can browse the
- *    remote host's filesystem.
+ *    remote host's filesystem. `/api/onepassword*` is refused here with 403 and
+ *    never forwarded: its calls carry this Mac's 1Password account ids.
  * 3. Inbound `{ kind: 'live', event: { type: 'remote', ... } }` events from
  *    Mac Studio are suppressed; local `RemoteState` updates are injected into
  *    every active renderer `watch` (`topic: 'live'`) stream via
@@ -165,6 +166,25 @@ function isLocalRemotePath(callPath: string): boolean {
   if (pathname === '/api/remote/fs' || pathname === '/api/remote/fs/') return false;
   return true;
 }
+
+/** `/api/onepassword*`, split as the host's remote scope splits it. */
+function isOnePasswordPath(callPath: string): boolean {
+  let pathname: string;
+  try {
+    pathname = new URL(callPath, 'http://localhost').pathname;
+  } catch {
+    return false;
+  }
+  const segments = pathname.split('/').filter((segment) => segment.length > 0);
+  return segments[0] === 'api' && segments[1] === 'onepassword';
+}
+
+const ONEPASSWORD_REFUSED: ApiResponse = {
+  ok: false,
+  code: 'E_FORBIDDEN',
+  status: 403,
+  message: '1Password can only be set up on the Mac you are using.',
+};
 
 /** Local structural validator matching `@mlx-node/dashboard`'s `isRpcRequest` (keeps MAIN addon-free). */
 function isRpcRequestMessage(value: unknown): value is RpcRequest {
@@ -443,6 +463,10 @@ export function createRemoteControlBridge(opts: RemoteControlBridgeOptions): Rem
     switch (raw.kind) {
       case 'call': {
         const localId = raw.id;
+        if (isOnePasswordPath(raw.call.path)) {
+          safePost(portState.port, { kind: 'response', id: localId, response: ONEPASSWORD_REFUSED });
+          return;
+        }
         if (isLocalRemotePath(raw.call.path)) {
           const targetPort = portState.port;
           portState.localCalls.add(localId);

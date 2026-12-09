@@ -29,6 +29,7 @@ import type { SessionDetailResponse, TranscriptEntry } from '../agent-sessions/t
 import { deleteSession, renameSession, SessionWriteError, validateRenameTitle } from '../agent-sessions/writes.js';
 import { ApiError } from '../api/errors.js';
 import type { LiveEvent, RuntimeLive, RuntimeLiveModel } from '../live.js';
+import type { LoginsSource } from '../onepassword/agent-logins.js';
 import type { ChatScope } from '../rpc/protocol.js';
 import type { SessionInfoFacts } from './acp/messages.js';
 import {
@@ -38,6 +39,8 @@ import {
   type AgentHostListener,
   type HostTimings,
   type LaunchResolution,
+  type LoginAsk,
+  type LoginAskAnswer,
   type McpClosed,
   type NoteDeny,
   type RewindHostEnd,
@@ -160,6 +163,7 @@ import {
   type GoalAction,
   type Interaction,
   type InteractionAnswerResult,
+  type LoginEnd,
   type ModelThinking,
   type NeverRulesResponse,
   type QueueHold,
@@ -306,6 +310,13 @@ interface RewindHeld {
   files: Extract<RewindPreview, { files: unknown }>['files'];
 }
 
+/**
+ * Who a turn is: `local`, a press on this device, which gives the session back from a paired peer; `peer`, a paired
+ * peer's (`AgentHost.peerLeads` from its start, and it asks 1Password nothing); `follow`, the app going on by itself
+ * (a queued row, the PDF read after a turn), which is the peer's while a peer leads the session when it starts.
+ */
+type TurnBy = 'local' | 'peer' | 'follow';
+
 /** What a message typed with `whenBusy: 'now'` became: sent to the running answer, queued, or a new answer. */
 export type PromptReply = { turnId: string } | { queued: string; steer?: 'refused' | 'late' } | { steered: true };
 
@@ -416,6 +427,10 @@ export interface ChatServiceOptions {
   gmail?: GmailService;
   /** How the agent starts `mlx_gmail`. Default: the web server's command and the Gmail server entry next to this file. */
   gmailServer?: { command: string; script: string };
+  /** The sign-in tools; without them no session gets `mlx_logins`. */
+  logins?: LoginsSource;
+  /** How the agent starts `mlx_logins`. Default: the web server's command and the logins server entry next to this file. */
+  loginsServer?: { command: string; script: string };
   skillsDir?: string;
   /** Runs `mlx agent update`; without it the install action reports `failed`. */
   installAgent?: () => Promise<void>;
@@ -469,6 +484,13 @@ export function gmailServerScript(): string {
   const built = new URL('./gmail/server.js', import.meta.url);
   if (existsSync(fileURLToPath(built))) return fileURLToPath(built);
   return fileURLToPath(new URL('./gmail/server-ts-bootstrap.ts', import.meta.url));
+}
+
+/** The sign-in server entry: the built `server.js` when it exists, else the source bootstrap. */
+export function loginsServerScript(): string {
+  const built = new URL('./logins/server.js', import.meta.url);
+  if (existsSync(fileURLToPath(built))) return fileURLToPath(built);
+  return fileURLToPath(new URL('./logins/server-ts-bootstrap.ts', import.meta.url));
 }
 
 const GMAIL_UNAVAILABLE: GmailState = {
@@ -564,7 +586,6 @@ export class ChatService {
   private readonly turnCalls = new Map<string, { promptId: string; call: TraceCall }>();
   /** The last rewind plan per conversation, until its commit or the next plan. */
   private readonly rewindPlans = new Map<string, RewindHeld>();
-  /** Conversations whose queue is sending its next row now (its checks run). */
   /** Conversations whose drain checks a row now; `again`: a drain was asked for meanwhile, `user` by Send next. */
   private readonly draining = new Map<string, { again: boolean; user: boolean }>();
   /** `create` calls in flight, and the lines of a new session the service does not hold yet, by session id. */
@@ -669,6 +690,13 @@ export class ChatService {
         return chatOk && workOk;
       },
     });
+    options.logins?.attach({
+      servedChanged: () => {
+        this.hosts.chat.markStale();
+        this.hosts.work.markStale();
+        this.scheduleState();
+      },
+    });
     const skillsDir = options.skillsDir ?? defaultSkillsDir();
     let chatSkills: ChatPromptSkills | undefined;
     try {
@@ -718,6 +746,11 @@ export class ChatService {
       gmailServer: options.gmailServer ?? {
         command: (options.webServer ?? { command: process.execPath }).command,
         script: gmailServerScript(),
+      },
+      logins: options.logins,
+      loginsServer: options.loginsServer ?? {
+        command: (options.webServer ?? { command: process.execPath }).command,
+        script: loginsServerScript(),
       },
     };
     this.hosts = {
@@ -860,7 +893,11 @@ export class ChatService {
     return this.livePictures.get(id, ref, block);
   }
 
-  async create(input: CreateConversationInput): Promise<{ conversation: ConversationInfo; turnId: string }> {
+  /** `peer`: a paired peer sent it, so the session start and its first turn ask 1Password nothing. */
+  async create(
+    input: CreateConversationInput,
+    peer = false,
+  ): Promise<{ conversation: ConversationInfo; turnId: string }> {
     this.assertOpen();
     const mode = input.mode;
     // Before the session exists: a refused command or folder must not leave a conversation behind.
@@ -895,9 +932,16 @@ export class ChatService {
       }
       this.creates += 1;
       try {
-        return await this.createIn(mode, input, modelId, cwd, (settled) => {
-          slow.settled = settled;
-        });
+        return await this.createIn(
+          mode,
+          input,
+          modelId,
+          cwd,
+          (settled) => {
+            slow.settled = settled;
+          },
+          peer,
+        );
       } finally {
         this.creates -= 1;
         if (this.creates === 0) this.early.clear();
@@ -990,10 +1034,15 @@ export class ChatService {
     modelId: string,
     cwd: string | undefined,
     onSlow: (settled: Promise<void>) => void,
+    peer: boolean,
   ): Promise<{ conversation: ConversationInfo; turnId: string }> {
     const host = this.hosts[mode];
     if (cwd !== undefined) this.assertNotSwitching(cwd);
-    const created = host.createSession(cwd === undefined ? { modelId } : { modelId, cwd });
+    const created = host.createSession({
+      modelId,
+      ...(cwd === undefined ? {} : { cwd }),
+      ...(peer ? { unlinkedOnly: true } : {}),
+    });
     let timer: ReturnType<typeof setTimeout> | null = null;
     const budget = new Promise<'slow'>((resolve) => {
       timer = setTimeout(() => resolve('slow'), this.opts.createBudgetMs ?? CREATE_BUDGET_MS);
@@ -1056,7 +1105,15 @@ export class ChatService {
     let turnId: string;
     try {
       await this.placePdfs(conversation, input.attachments ?? []);
-      turnId = this.startTurn(conversation, input.text, undefined, input.attachments, input.plan).turnId;
+      turnId = this.startTurn(
+        conversation,
+        input.text,
+        undefined,
+        input.attachments,
+        input.plan,
+        undefined,
+        peer ? 'peer' : 'local',
+      ).turnId;
     } catch (error) {
       if (this.modeOf(session.sessionId) !== 'ask') this.lower(conversation, 'ask', 'user');
       throw error;
@@ -1377,6 +1434,8 @@ export class ChatService {
     text: string,
     attachments?: readonly AttachmentInput[],
     plan?: boolean,
+    whenBusy?: undefined,
+    unlinkedOnly?: boolean,
   ): Promise<{ turnId: string }>;
   async prompt(
     id: string,
@@ -1384,13 +1443,16 @@ export class ChatService {
     attachments: readonly AttachmentInput[] | undefined,
     plan: boolean | undefined,
     whenBusy: 'queue' | 'now',
+    unlinkedOnly?: boolean,
   ): Promise<PromptReply>;
+  /** `unlinkedOnly`: a paired peer sent it, so its turn (queued or not) asks 1Password nothing. */
   async prompt(
     id: string,
     text: string,
     attachments: readonly AttachmentInput[] = [],
     plan?: boolean,
     whenBusy?: 'queue' | 'now',
+    unlinkedOnly = false,
   ): Promise<PromptReply> {
     this.assertOpen();
     const conversation = await this.known(id);
@@ -1402,20 +1464,23 @@ export class ChatService {
     const cwd = await this.sendChecks(conversation, attachments, whenBusy === undefined);
     // A typed message waits for a recap being written; without `whenBusy` it starts, and the agent drops the recap.
     if (whenBusy !== undefined && host.recapState(id) !== null) {
-      return this.enqueue(conversation, text, attachments, plan);
+      return this.enqueue(conversation, text, attachments, plan, unlinkedOnly);
     }
     if (host.isBusy(id) || (whenBusy === 'queue' && host.goalRuns(id))) {
       if (whenBusy === undefined) throw chatRouteError('conversation-busy');
       if (whenBusy === 'queue' || attachments.length > 0 || isSlashText(text)) {
-        return this.enqueue(conversation, text, attachments, plan);
+        return this.enqueue(conversation, text, attachments, plan, unlinkedOnly);
       }
-      const steered = await this.steerText(conversation, text, plan);
+      const steered = await this.steerText(conversation, text, plan, unlinkedOnly);
       if (steered !== null) return steered;
     }
     try {
-      return { turnId: this.startTurn(conversation, text, cwd, attachments, plan).turnId };
+      const by = unlinkedOnly ? 'peer' : 'local';
+      return { turnId: this.startTurn(conversation, text, cwd, attachments, plan, undefined, by).turnId };
     } catch (error) {
-      if (whenBusy !== undefined && host.isBusy(id)) return this.enqueue(conversation, text, attachments, plan);
+      if (whenBusy !== undefined && host.isBusy(id)) {
+        return this.enqueue(conversation, text, attachments, plan, unlinkedOnly);
+      }
       throw error;
     }
   }
@@ -1520,7 +1585,7 @@ export class ChatService {
    * goal itself); else each is the agent's own `/goal pause|resume|clear`, sent through the checks of a typed message
    * (the page never sends that text). Resume and Clear while the conversation is busy: 409 `conversation-busy`.
    */
-  async goal(id: string, action: GoalAction): Promise<{ turnId: string } | { stopped: true }> {
+  async goal(id: string, action: GoalAction, unlinkedOnly = false): Promise<{ turnId: string } | { stopped: true }> {
     this.assertOpen();
     const conversation = await this.known(id);
     if (conversation.info.mode !== 'work') throw ApiError.badRequest(GOAL_WORK_ONLY);
@@ -1528,7 +1593,7 @@ export class ChatService {
       await this.cancel(id);
       return { stopped: true };
     }
-    return this.prompt(id, `/goal ${action}`);
+    return this.prompt(id, `/goal ${action}`, undefined, undefined, undefined, unlinkedOnly);
   }
 
   /**
@@ -1560,17 +1625,17 @@ export class ChatService {
    * over. Once the turn that sent the PDF ended, while the host decides its own start and while the turn of that start
    * runs, the answer is that turn.
    */
-  async readPdf(id: string, pdf: string): Promise<{ turnId: string }> {
+  async readPdf(id: string, pdf: string, unlinkedOnly = false): Promise<{ turnId: string }> {
     this.assertOpen();
     const mark = this.hostStarts.get(id);
     if (mark?.pdf === pdf && this.hosts.work.turnState(id)?.turnId !== mark.turnId) {
       const started = await mark.started;
       if (started !== null && this.hosts.work.turnState(id)?.turnId === started.turnId) return started;
     }
-    return this.startPdfRead(id, pdf, 'you');
+    return this.startPdfRead(id, pdf, 'you', unlinkedOnly ? 'peer' : 'local');
   }
 
-  private async startPdfRead(id: string, pdf: string, by: PdfStartBy): Promise<{ turnId: string }> {
+  private async startPdfRead(id: string, pdf: string, by: PdfStartBy, turnBy: TurnBy): Promise<{ turnId: string }> {
     const conversation = await this.known(id);
     if (conversation.info.mode !== 'work') throw ApiError.badRequest(PDF_READ_WORK_ONLY);
     if (!conversation.hasBase()) await this.loadBase(conversation);
@@ -1588,7 +1653,7 @@ export class ChatService {
     if (by === 'app' && this.modeOf(id) === 'ask') throw chatRouteError('conversation-busy');
     // The host selects the model before the prompt goes: a move down to Ask during that wait counts too.
     const sendable = by === 'app' ? () => this.modeOf(id) !== 'ask' : undefined;
-    return { turnId: this.startTurn(conversation, text, cwd, [], undefined, sendable).turnId };
+    return { turnId: this.startTurn(conversation, text, cwd, [], undefined, sendable, turnBy).turnId };
   }
 
   /** {@link hostStartPdf} once the turn `turn` that sent `pdf` ends, kept in {@link hostStarts} from its start. */
@@ -1610,7 +1675,7 @@ export class ChatService {
    * Work in Auto or Bypass, a model of {@link HOST_START_FAMILIES}: the turn that sent the PDF `pdf` to the tool ended
    * and no `read-pdf` call of the model named it, whatever its answer, so the host starts it as Read it now does, in a
    * fork too (the PDF was sent there). Not in Ask, not after a Stop, a deny or a failed turn, and not while another turn
-   * or a run of the tool goes on (Read it now stays offered).
+   * or a run of the tool goes on (Read it now stays offered). It follows the session's lead as it is when it starts.
    */
   private async hostStartPdf(
     conversation: Conversation,
@@ -1624,7 +1689,7 @@ export class ChatService {
     const family = (await this.state()).models.find((m) => m.id === conversation.info.modelId)?.family;
     if (family === null || family === undefined || !HOST_START_FAMILIES.has(family)) return null;
     if (conversation.pdfCalled(pdf) !== false) return null;
-    return this.startPdfRead(id, pdf, 'app');
+    return this.startPdfRead(id, pdf, 'app', 'follow');
   }
 
   /** Work: the PDF tool is there, by the last agent start, else by the files in the agent home. */
@@ -1670,9 +1735,10 @@ export class ChatService {
    * the row by itself), `steer-busy` when the answer runs at a step that takes no message (its start, the gap of an
    * automatic continue, a history op, the agent's refusal), `steer-late` while an earlier Send now of the row waits for
    * its reply. 503 `steer-late` when the agent did not answer in time: the row stays, the list sends no row meanwhile,
-   * and a late yes still moves it into the answer.
+   * and a late yes still moves it into the answer. A paired peer's press (`unlinkedOnly`), or a row that is the peer's,
+   * sends the peer's words into the answer (`AgentHost.steer`).
    */
-  async queueSend(id: string, rowId: string): Promise<{ steered: true }> {
+  async queueSend(id: string, rowId: string, unlinkedOnly = false): Promise<{ steered: true }> {
     const conversation = await this.known(id);
     if (conversation.info.mode !== 'work') throw ApiError.conflict(STEER_WORK_ONLY, 'steer-work-only');
     const queue = this.queues.get(id);
@@ -1684,7 +1750,7 @@ export class ChatService {
     if (queue.isSteering(rowId)) throw ApiError.conflict(STEER_LATE, 'steer-late');
     const text = row.text;
     queue.setSteering(rowId, true);
-    const outcome = await this.hosts.work.steer(id, text);
+    const outcome = await this.hosts.work.steer(id, text, unlinkedOnly || row.unlinkedOnly === true);
     if (outcome === 'sent') {
       this.steered(conversation, queue, rowId, text);
       return { steered: true };
@@ -1700,27 +1766,36 @@ export class ChatService {
     throw new ApiError('E_UNAVAILABLE', STEER_LATE, 'steer-late');
   }
 
-  /** A row's new text (its edit ends), or a page opening or closing it for edit. 404 for a row that is gone. */
-  async queueEdit(id: string, rowId: string, input: QueuePatchInput): Promise<Record<string, never>> {
+  /**
+   * A row's new text (its edit ends), or a page opening or closing it for edit. 404 for a row that is gone. New text
+   * from a paired peer (`peer`) makes the row the peer's, and a peer's change that lets the rows go
+   * ({@link peerFreed}) makes them all the peer's.
+   */
+  async queueEdit(id: string, rowId: string, input: QueuePatchInput, peer = false): Promise<Record<string, never>> {
     const conversation = await this.known(id);
     const queue = this.queues.get(id);
     const row = queue?.row(rowId);
     if (queue === undefined || row === undefined) throw ApiError.notFound(QUEUE_ROW_GONE);
+    const waited = queue.waiting;
     if ('text' in input) {
       checkAttachments(row.attachments, input.text);
-      queue.edit(rowId, input.text);
+      queue.edit(rowId, input.text, peer);
     } else {
-      queue.setEditing(rowId, input.editing);
+      queue.setEditing(rowId, input.editing, peer);
     }
+    if (peer) this.peerFreed(queue, waited);
     this.queueChanged(conversation, queue);
     return {};
   }
 
-  async queueRemove(id: string, rowId: string): Promise<Record<string, never>> {
+  /** As for {@link queueEdit}: a paired peer's remove that lets the rows go makes them the peer's. */
+  async queueRemove(id: string, rowId: string, peer = false): Promise<Record<string, never>> {
     const conversation = await this.known(id);
     const queue = this.queues.get(id);
     const row = queue?.row(rowId);
+    const waited = queue?.waiting === true;
     if (queue === undefined || row === undefined || !queue.remove(rowId)) throw ApiError.notFound(QUEUE_ROW_GONE);
+    if (peer) this.peerFreed(queue, waited);
     this.queueChanged(conversation, queue);
     await this.dropQueuedPdfs(conversation, queue, [row]);
     return {};
@@ -1759,13 +1834,16 @@ export class ChatService {
 
   /**
    * Send next: the hold ends and the first row goes now when the conversation is free, else when it is. The press is
-   * the user's yes, so the engine-lost wall and a due wake do not keep that row back.
+   * the user's yes, so the engine-lost wall and a due wake do not keep that row back. A paired peer's press
+   * (`unlinkedOnly`) makes every row queued now the peer's, however late each one goes.
    */
-  async queueRelease(id: string): Promise<Record<string, never>> {
+  async queueRelease(id: string, unlinkedOnly = false): Promise<Record<string, never>> {
     const conversation = await this.known(id);
     const queue = this.queues.get(id);
     if (queue === undefined) return {};
-    if (queue.release()) this.publishQueue(conversation, queue, false);
+    const released = queue.release();
+    const marked = unlinkedOnly && queue.peerReleased();
+    if (released || marked) this.publishQueue(conversation, queue, marked);
     void this.drainQueue(id, true);
     return {};
   }
@@ -1775,7 +1853,7 @@ export class ChatService {
    * minutes); its state and its end ride the conversation's `compaction` events. Refused while a turn, a wake, a
    * workflow run, another history op or a recap is live, and while the engine is stopped.
    */
-  async compact(id: string): Promise<Record<string, never>> {
+  async compact(id: string, unlinkedOnly = false): Promise<Record<string, never>> {
     this.assertOpen();
     const conversation = await this.known(id);
     const mode = conversation.info.mode;
@@ -1803,6 +1881,7 @@ export class ChatService {
           modelId: conversation.info.modelId,
           ...(cwd === undefined ? {} : { cwd }),
           ...(entries === undefined ? {} : { entries }),
+          ...(unlinkedOnly ? { unlinkedOnly: true } : {}),
         },
         conversation.contextUsed(),
       );
@@ -1827,7 +1906,7 @@ export class ChatService {
    * Refused while a turn, a wake, a history op or another recap is live, and while the engine is stopped. A workflow
    * run, a helper or a command does not refuse it: it only reads.
    */
-  async recap(id: string): Promise<Record<string, never>> {
+  async recap(id: string, unlinkedOnly = false): Promise<Record<string, never>> {
     this.assertOpen();
     const conversation = await this.known(id);
     const mode = conversation.info.mode;
@@ -1852,6 +1931,7 @@ export class ChatService {
         modelId: conversation.info.modelId,
         ...(cwd === undefined ? {} : { cwd }),
         ...(entries === undefined ? {} : { entries }),
+        ...(unlinkedOnly ? { unlinkedOnly: true } : {}),
       });
     } catch (error) {
       if (error instanceof AgentHostError) throw chatRouteError(error.code);
@@ -1869,7 +1949,7 @@ export class ChatService {
    * turn, engine work or another op is live, `engine-lost` while the engine restarted under commands; Work also the
    * folder's errors, `inference-stopped`, and 503 `agent-slow` for a dry run with no answer in time.
    */
-  async rewindPlan(id: string, entry: number, ts: number): Promise<RewindPlan> {
+  async rewindPlan(id: string, entry: number, ts: number, unlinkedOnly = false): Promise<RewindPlan> {
     this.assertOpen();
     const conversation = await this.known(id);
     const host = this.hosts[conversation.info.mode];
@@ -1899,7 +1979,8 @@ export class ChatService {
     const live = new Set(host.liveActivity(id).tasks.map((task) => task.id));
     const counts = rewindCounts(view, entry, live, host.stoppableRuns(id));
     const token = rewindToken(conversation, entry);
-    const files = conversation.info.mode === 'work' ? await this.rewindFiles(conversation, target.target) : [];
+    const files =
+      conversation.info.mode === 'work' ? await this.rewindFiles(conversation, target.target, unlinkedOnly) : [];
     const listed = planFiles(files, (path) => visibleText(redactText(path, needles)));
     this.rewindPlans.set(id, {
       token,
@@ -1925,6 +2006,7 @@ export class ChatService {
   private async rewindFiles(
     conversation: Conversation,
     target: number,
+    unlinkedOnly: boolean,
   ): Promise<Extract<RewindPreview, { files: unknown }>['files']> {
     const id = conversation.info.id;
     const problem = await this.folderState(conversation);
@@ -1941,6 +2023,7 @@ export class ChatService {
           modelId: conversation.info.modelId,
           ...(conversation.info.cwd === null ? {} : { cwd: conversation.info.cwd }),
           ...(entries === undefined ? {} : { entries }),
+          ...(unlinkedOnly ? { unlinkedOnly: true } : {}),
         },
         target,
       );
@@ -1960,7 +2043,7 @@ export class ChatService {
    * `sync` and, in Work, the rule's mark. Refused like the plan, and while the engine is stopped. Chat has no files: a
    * mode other than `conversation` is a bad request.
    */
-  async rewind(id: string, input: RewindInput): Promise<Record<string, never>> {
+  async rewind(id: string, input: RewindInput, peer = false): Promise<Record<string, never>> {
     this.assertOpen();
     const conversation = await this.known(id);
     const mode = conversation.info.mode;
@@ -1992,6 +2075,7 @@ export class ChatService {
           modelId: conversation.info.modelId,
           ...(cwd === undefined ? {} : { cwd }),
           ...(entries === undefined ? {} : { entries }),
+          ...(peer ? { unlinkedOnly: true } : {}),
         },
         {
           target: plan.target,
@@ -2024,7 +2108,7 @@ export class ChatService {
    * `agent-slow`, and the lists are read again; a reply that comes later lands the copy as an answered one does. A row
    * queued while the copy was made goes once the op ends, however it ended: the original did not change.
    */
-  async fork(id: string, at?: { entry: number; ts: number }): Promise<{ id: string }> {
+  async fork(id: string, at?: { entry: number; ts: number }, unlinkedOnly = false): Promise<{ id: string }> {
     this.assertOpen();
     const conversation = await this.known(id);
     const mode = conversation.info.mode;
@@ -2061,7 +2145,11 @@ export class ChatService {
       try {
         copy = await host.fork(
           id,
-          { modelId: conversation.info.modelId, ...(cwd === undefined ? {} : { cwd }) },
+          {
+            modelId: conversation.info.modelId,
+            ...(cwd === undefined ? {} : { cwd }),
+            ...(unlinkedOnly ? { unlinkedOnly: true } : {}),
+          },
           target,
         );
       } catch (error) {
@@ -2327,11 +2415,19 @@ export class ChatService {
   /**
    * Work: the user's message to one of the conversation's own running subagents, read at its next step. 404 when the
    * running agent holds no such running subagent for it, or the agent refused it as gone; every other end is a result.
+   * `unlinkedOnly`: a paired peer's words (`AgentHost.messageSubagent`).
    */
-  async messageSubagent(id: string, childId: string, text: string): Promise<{ result: SubagentMessageResult }> {
+  async messageSubagent(
+    id: string,
+    childId: string,
+    text: string,
+    unlinkedOnly = false,
+  ): Promise<{ result: SubagentMessageResult }> {
     const conversation = await this.known(id);
     const result =
-      conversation.info.mode === 'work' ? await this.hosts.work.messageSubagent(id, childId, text) : 'gone';
+      conversation.info.mode === 'work'
+        ? await this.hosts.work.messageSubagent(id, childId, text, unlinkedOnly)
+        : 'gone';
     if (result === 'gone') throw ApiError.notFound('No such subagent.');
     return { result };
   }
@@ -2367,7 +2463,7 @@ export class ChatService {
    * as live or the agent no longer holds, and for a Chat conversation; 409 `engine-lost` while the engine restarted
    * under commands or monitors; 503 when the agent gives no answer in time. The row leaves on the conversation stream.
    */
-  async deleteSchedule(id: string, scheduleId: string): Promise<Record<string, never>> {
+  async deleteSchedule(id: string, scheduleId: string, unlinkedOnly = false): Promise<Record<string, never>> {
     this.assertOpen();
     const conversation = await this.known(id);
     if (conversation.info.mode !== 'work') throw ApiError.notFound('No such schedule.');
@@ -2390,6 +2486,7 @@ export class ChatService {
       modelId: conversation.info.modelId,
       ...(cwd === undefined ? {} : { cwd }),
       ...(entries === undefined ? {} : { entries }),
+      ...(unlinkedOnly ? { unlinkedOnly: true } : {}),
     });
     if (!conversation.info.hot && host.isHot(id)) conversation.setInfo({ hot: true });
     if (end === 'gone') throw ApiError.notFound('No such schedule.');
@@ -2398,12 +2495,48 @@ export class ChatService {
   }
 
   /**
+   * An agent's `fill_login` asks the person on a card, in the host of the session's mode; the session is the one whose
+   * `mlx_logins` holds `key`.
+   */
+  askLogin(mode: ChatMode, key: string, ask: LoginAsk, signal: AbortSignal): Promise<LoginAskAnswer> {
+    return this.hosts[mode].askLogin(key, ask, signal);
+  }
+
+  /** What stops a `fill_login` of the session whose `mlx_logins` holds `key` (`AgentHost.loginStop`). */
+  loginStop(mode: ChatMode, key: string): AbortSignal | null {
+    return this.hosts[mode].loginStop(key);
+  }
+
+  /** A paired peer had the last say in the session whose `mlx_logins` holds `key` (`AgentHost.peerLed`). */
+  loginsPeerLed(mode: ChatMode, key: string): boolean {
+    return this.hosts[mode].peerLed(key);
+  }
+
+  /** A `fill_login` of conversation `id` that 1Password refused with its SDK switch off: its pages are told. */
+  loginEnded(id: string, end: LoginEnd): void {
+    this.conversations.get(id)?.loginEnd(end);
+  }
+
+  /** The person's Fill once or Deny on a sign-in card, in the host of the conversation's mode. */
+  async answerLogin(id: string, interactionId: string, choice: 'fill' | 'deny'): Promise<void> {
+    const conversation = await this.known(id);
+    this.hosts[conversation.info.mode].answerLogin(id, interactionId, choice);
+  }
+
+  /**
    * An MCP form the host refused comes back as `fields`; its card stays open. Always allow on a web card (Chat or
    * Work) saves the Gmail setting first (a failed save leaves the card open), then allows the call. Chat has only web
-   * cards.
+   * cards. A paired peer's answer (`peer`) makes the session the peer's before it goes to the agent
+   * (`AgentHost.peerAnswers`).
    */
-  async answer(id: string, interactionId: string, input: InteractionAnswerInput): Promise<InteractionAnswerResult> {
+  async answer(
+    id: string,
+    interactionId: string,
+    input: InteractionAnswerInput,
+    peer = false,
+  ): Promise<InteractionAnswerResult> {
     const conversation = await this.known(id);
+    if (peer) this.hosts[conversation.info.mode].peerAnswers(id, interactionId);
     if ('web' in input) {
       const host = this.hosts[conversation.info.mode];
       if (!host.openInteractions(id).some((i) => i.id === interactionId && i.kind === 'web')) {
@@ -2598,15 +2731,18 @@ export class ChatService {
    * when the page sent it as a move up (`up`: its confirm). A move down is applied in this tick and is never queued; a
    * move up runs on the permission chain and is refused when a move down, or a pick of a lower mode while it waits,
    * came after it was sent. A target below the mode is a move down whatever `up` says. `temp`: the temp folder the
-   * confirm named; a move up to Auto whose confirm did not name the temp folder Auto covers is refused.
+   * confirm named; a move up to Auto whose confirm did not name the temp folder Auto covers is refused. A paired peer's
+   * move (`peer`), up or down, makes the session the peer's before the new mode takes effect (`AgentHost.peerSetsMode`),
+   * and its move to Bypass answers the open cards as the peer's answers (`AgentHost.peerAnswers`).
    */
   setPermissionMode(
     id: string,
     target: PermissionMode,
     up: boolean,
     temp: string | null = null,
+    peer = false,
   ): Promise<{ mode: PermissionMode }> {
-    if (MODE_RANK[target] < MODE_RANK[this.modeOf(id)]) return this.moveDown(id, target);
+    if (MODE_RANK[target] < MODE_RANK[this.modeOf(id)]) return this.moveDown(id, target, peer);
     const pending = this.raising.get(id) ?? [];
     if (!up && MODE_RANK[target] > MODE_RANK[this.modeOf(id)]) return this.notUp(id, pending.length > 0);
     if (pending.some((raised) => MODE_RANK[raised] > MODE_RANK[target])) {
@@ -2622,7 +2758,8 @@ export class ChatService {
       if (at >= 0) pending.splice(at, 1);
       if (pending.length === 0 && this.raising.get(id) === pending) this.raising.delete(id);
     };
-    const run = (): Promise<{ mode: PermissionMode }> => this.raise(id, target, epoch, temp).finally(settled);
+    const run = (): Promise<{ mode: PermissionMode }> =>
+      this.raise(id, target, epoch, temp, 'user', peer).finally(settled);
     const next = this.permissionChain.then(run, run);
     this.permissionChain = next.catch(() => {});
     return next;
@@ -2655,11 +2792,12 @@ export class ChatService {
     return this.permissionEpoch.get(id) ?? 0;
   }
 
-  private async moveDown(id: string, target: PermissionMode): Promise<{ mode: PermissionMode }> {
+  private async moveDown(id: string, target: PermissionMode, peer = false): Promise<{ mode: PermissionMode }> {
     const conversation = this.conversations.get(id);
     if (conversation === undefined || conversation.info.mode !== 'work' || this.deleting.has(id)) {
       throw ApiError.notFound('No such conversation.');
     }
+    if (peer) this.hosts.work.peerSetsMode(id);
     this.lower(conversation, target, 'user');
     return { mode: target };
   }
@@ -2670,6 +2808,7 @@ export class ChatService {
     epoch: number,
     temp: string | null,
     by: 'user' | 'default' = 'user',
+    peer = false,
   ): Promise<{ mode: PermissionMode }> {
     this.assertOpen();
     const conversation = await this.known(id);
@@ -2738,6 +2877,7 @@ export class ChatService {
       await this.permissionLog.append(id, back).catch(() => {});
       throw opened;
     }
+    if (peer) this.hosts.work.peerSetsMode(id);
     this.permissionModes.set(id, target === 'auto' ? 'auto' : 'bypass');
     this.settingsBase.set(id, prints);
     conversation.setInfo({ permissionMode: target });
@@ -2745,7 +2885,7 @@ export class ChatService {
     this.scheduleState();
     if (target === 'bypass') {
       const cards = this.hosts.work.openInteractions(id);
-      await this.allowOpenCards(conversation, cards, epoch);
+      await this.allowOpenCards(conversation, cards, epoch, peer);
     }
     return { mode: this.modeOf(id) };
   }
@@ -2754,20 +2894,28 @@ export class ChatService {
    * The move to Bypass answers each open permission card it covers, one at a time: its history line, then the
    * reply, then its mark. A card that offers neither `allow-once` nor `reject-once` is withdrawn; a plan card, a
    * card with `reject-once` only, and a helper `mlx_web` card waiting for post-mail consent stay. A failed line moves
-   * the conversation to Ask; a move down stops the loop.
+   * the conversation to Ask; a move down stops the loop. A paired peer's move (`peer`) makes the session the peer's
+   * before it answers or withdraws a card, as its own answer would.
    */
-  private async allowOpenCards(conversation: Conversation, cards: Interaction[], epoch: number): Promise<void> {
+  private async allowOpenCards(
+    conversation: Conversation,
+    cards: Interaction[],
+    epoch: number,
+    peer: boolean,
+  ): Promise<void> {
     const id = conversation.info.id;
     const host = this.hosts.work;
     for (const card of cards) {
       if (card.kind !== 'permission') continue;
       const once = card.options.some((o) => o.optionId === ALLOW_ONCE_OPTION_ID);
       if (!once && !card.options.some((o) => o.optionId === REJECT_ONCE_OPTION_ID)) {
+        if (peer) host.peerAnswers(id, card.id);
         host.withdrawOpen(id, card.id);
         continue;
       }
       if (!once) continue;
       if (!host.canAllowOpen(id, card.id)) continue;
+      if (peer) host.peerAnswers(id, card.id);
       const mark: AllowedMark = {
         kind: 'allowed',
         at: this.now(),
@@ -3241,11 +3389,17 @@ export class ChatService {
     return () => {
       pending.cancelled = true;
       pending.detach?.();
-      // A row left open for edit by the last page would keep the queue from sending for good.
+      // A row left open for edit by the last page would keep the queue from sending for good. An edit a paired peer
+      // opened held the rows for the peer: when its end lets them go, they are the peer's, as at its own close.
       const conversation = this.conversations.get(id);
       const queue = this.queues.get(id);
-      if (conversation !== undefined && queue !== undefined && conversation.listeners === 0 && queue.endEdits()) {
-        this.queueChanged(conversation, queue);
+      if (conversation !== undefined && queue !== undefined && conversation.listeners === 0) {
+        const waited = queue.waiting;
+        const peer = queue.peerEditing;
+        if (queue.endEdits()) {
+          if (peer) this.peerFreed(queue, waited);
+          this.queueChanged(conversation, queue);
+        }
       }
       if (conversation !== undefined && conversation.listeners === 0) this.hosts.work.unwatchAgents(id);
     };
@@ -3390,7 +3544,11 @@ export class ChatService {
   }
 
   private needles(): string[] {
-    const needles = [...this.providers.secretNeedles(), ...(this.opts.gmail?.secretNeedles() ?? [])];
+    const needles = [
+      ...this.providers.secretNeedles(),
+      ...(this.opts.gmail?.secretNeedles() ?? []),
+      ...(this.opts.logins?.secretNeedles() ?? []),
+    ];
     if (this.inferenceToken !== null) needles.push(this.inferenceToken);
     return needles;
   }
@@ -3509,6 +3667,7 @@ export class ChatService {
     text: string,
     attachments: readonly AttachmentInput[],
     plan: boolean | undefined,
+    unlinkedOnly: boolean,
   ): { queued: string } {
     const id = conversation.info.id;
     if (this.deleting.has(id)) throw chatRouteError('conversation-busy');
@@ -3520,6 +3679,7 @@ export class ChatService {
       ...(plan === undefined ? {} : { plan }),
       queuedAt: this.now(),
       ...(this.hosts[conversation.info.mode].opOf(id) === null ? {} : { unheld: true as const }),
+      ...(unlinkedOnly ? { unlinkedOnly: true as const } : {}),
     });
     if (row === null) throw new ApiError('E_CONFLICT', QUEUE_FULL_MESSAGE, 'queue-full');
     this.publishQueue(conversation, queue, true);
@@ -3535,15 +3695,18 @@ export class ChatService {
     conversation: Conversation,
     text: string,
     plan: boolean | undefined,
+    unlinkedOnly: boolean,
   ): Promise<PromptReply | null> {
     const id = conversation.info.id;
-    const outcome = await this.hosts.work.steer(id, text);
+    const outcome = await this.hosts.work.steer(id, text, unlinkedOnly);
     if (outcome === 'sent') return this.steerTaken(conversation, text);
-    if (outcome === 'not-now') return this.steerRefused(conversation, text, plan);
+    if (outcome === 'not-now') return this.steerRefused(conversation, text, plan, unlinkedOnly);
     if (this.queues.get(id)?.full === true) {
-      return (await outcome.late) ? this.steerTaken(conversation, text) : this.steerRefused(conversation, text, plan);
+      return (await outcome.late)
+        ? this.steerTaken(conversation, text)
+        : this.steerRefused(conversation, text, plan, unlinkedOnly);
     }
-    const queued = this.enqueue(conversation, text, [], plan);
+    const queued = this.enqueue(conversation, text, [], plan, unlinkedOnly);
     const queue = this.queueOf(id);
     queue.setSteering(queued.queued, true);
     this.lateSteer(conversation, queue, queued.queued, text, outcome.late);
@@ -3556,11 +3719,16 @@ export class ChatService {
   }
 
   /** ⌘Enter text no prompt took: null when no answer runs (a new one starts), else it joins the queue. */
-  private steerRefused(conversation: Conversation, text: string, plan: boolean | undefined): PromptReply | null {
+  private steerRefused(
+    conversation: Conversation,
+    text: string,
+    plan: boolean | undefined,
+    unlinkedOnly: boolean,
+  ): PromptReply | null {
     const id = conversation.info.id;
     if (!this.hosts.work.isBusy(id)) return null;
     if (this.queues.get(id)?.full === true) throw ApiError.conflict(STEER_BUSY, 'steer-busy');
-    return { ...this.enqueue(conversation, text, [], plan), steer: 'refused' };
+    return { ...this.enqueue(conversation, text, [], plan, unlinkedOnly), steer: 'refused' };
   }
 
   /** The agent took a row's Send now: its text shows in the answer and the row leaves. */
@@ -3605,6 +3773,15 @@ export class ChatService {
       // The rows stay in memory when the write fails: only a restart would lose them.
       this.composerStore.write(id, { queue: queue.stored() }).catch(() => {});
     }
+  }
+
+  /**
+   * A paired peer's change ended the last edit or Send now the rows `waited` for (or the last page leaving ended an
+   * edit a peer opened): it lets them go, as its Send next does, so every row queued now is the peer's, however late
+   * each one goes.
+   */
+  private peerFreed(queue: ConversationQueue, waited: boolean): void {
+    if (waited && !queue.waiting) queue.peerReleased();
   }
 
   /** A route changed the rows or an edit: published, stored, and the next row goes if it is due. */
@@ -3694,7 +3871,8 @@ export class ChatService {
    * and the row stays. `user` (Send next): a due wake and the engine-lost wall do not hold it back, as for a
    * message the user types. A conversation busy again by the time the checks end keeps the row for that answer's end.
    * A drain asked for while one checks its row runs once that check ended. The row stays in the queue, out of the list,
-   * until its prompt went to the agent.
+   * until its prompt went to the agent. A row a paired peer typed, gave its words or let go is the peer's turn; any
+   * other row follows the session's lead as it is when the row starts.
    */
   private async drainQueue(id: string, user: boolean): Promise<void> {
     if (this.closed) return;
@@ -3735,7 +3913,15 @@ export class ChatService {
     if (queue.next() !== row || !free() || this.conversations.get(id) !== conversation) return;
     let started: { turnId: string };
     try {
-      started = this.startTurn(conversation, row.text, cwd, row.attachments, row.plan);
+      started = this.startTurn(
+        conversation,
+        row.text,
+        cwd,
+        row.attachments,
+        row.plan,
+        undefined,
+        row.unlinkedOnly === true ? 'peer' : 'follow',
+      );
     } catch (error) {
       if (!host.isBusy(id)) this.holdQueue(conversation, blockedHold(error));
       return;
@@ -3758,9 +3944,12 @@ export class ChatService {
     attachments: readonly AttachmentInput[] = [],
     plan?: boolean,
     sendable?: () => boolean,
+    by: TurnBy = 'local',
   ): { turnId: string } {
     const id = conversation.info.id;
     const host = this.hosts[conversation.info.mode];
+    // Read in the tick the turn starts: a peer's say during the follow-up's own checks counts.
+    const unlinkedOnly = by === 'peer' || (by === 'follow' && host.peerLeads(id));
     if (host.isBusy(id) || this.deleting.has(id)) throw chatRouteError('conversation-busy');
     // A delete that finished while the prompt read the disk: the agent would load the deleted session back.
     if (this.conversations.get(id) !== conversation) throw ApiError.notFound('No such conversation.');
@@ -3775,6 +3964,7 @@ export class ChatService {
           ...(cwd === undefined ? {} : { cwd }),
           ...(entries === undefined ? {} : { entries }),
           ...(conversation.info.thinking === undefined ? {} : { thinking: conversation.info.thinking }),
+          ...(unlinkedOnly ? { unlinkedOnly: true } : {}),
         },
         attachments,
         { plan: plan === true, ...(sendable === undefined ? {} : { sendable }) },

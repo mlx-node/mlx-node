@@ -39,9 +39,14 @@ import {
   createDashboardRuntime,
   createOpenCalls,
   createRemoteScopedRuntime,
+  REMOTE_CONNECT_CALL_MS,
   serveRuntimeOverPort,
   type ApiResponse,
   type DashboardRuntime,
+  type OnePasswordHelperReply,
+  type OnePasswordHelperRequest,
+  type PeekReply,
+  type PeekRequest,
   type RemoteActionRequest,
 } from '@mlx-node/dashboard';
 
@@ -49,10 +54,18 @@ import { createCliLauncher, type DesktopCliConfig } from '../cli-launcher.js';
 import {
   firstClosing,
   LEDGER_DIR_ENV,
+  ONEPASSWORD_CALL_MESSAGE,
+  ONEPASSWORD_CANCEL_MESSAGE,
   onRuntimeLifecycle,
+  PEEK_CALL_CAP_MS,
+  PEEK_CALL_MESSAGE,
+  PEEK_KEPT_MESSAGE,
   pongOf,
   readAppEnds,
   readAppUpdatePost,
+  readOnePasswordReplyPost,
+  readPeekReplyPost,
+  readPeekSavesPost,
   readPing,
   readRemotePortMessage,
   readRemoteReplyPost,
@@ -109,8 +122,12 @@ const earlyRemotePorts: Array<{ port: unknown; portId: string }> = [];
 const earlyAppUpdates: unknown[] = [];
 /** MAIN's remote access states that arrived before the runtime existed. */
 const earlyRemoteStates: unknown[] = [];
+/** MAIN's late Peek saves that came before the runtime existed. */
+const earlyPeekSaves: unknown[][] = [];
 
 const REMOTE_CALL_TIMEOUT_MS = 30_000;
+/** A connect to a server whose token comes from 1Password may wait for Touch ID first. */
+const REMOTE_CONNECT_TIMEOUT_MS = REMOTE_CONNECT_CALL_MS;
 let nextRemoteCallId = 0;
 let shuttingDown = false;
 const pendingRemoteCalls = new Map<
@@ -137,15 +154,18 @@ function sendRemoteCall(request: RemoteActionRequest): Promise<ApiResponse> {
   }
   const id = String(++nextRemoteCallId);
   return new Promise<ApiResponse>((resolve) => {
-    const timer = setTimeout(() => {
-      if (!pendingRemoteCalls.delete(id)) return;
-      resolve({
-        ok: false,
-        status: 504,
-        code: 'E_TIMEOUT',
-        message: 'Remote action timed out waiting for main process.',
-      });
-    }, REMOTE_CALL_TIMEOUT_MS);
+    const timer = setTimeout(
+      () => {
+        if (!pendingRemoteCalls.delete(id)) return;
+        resolve({
+          ok: false,
+          status: 504,
+          code: 'E_TIMEOUT',
+          message: 'Remote action timed out waiting for main process.',
+        });
+      },
+      request.action === 'connect' ? REMOTE_CONNECT_TIMEOUT_MS : REMOTE_CALL_TIMEOUT_MS,
+    );
     timer.unref();
     pendingRemoteCalls.set(id, { resolve, timer });
     try {
@@ -162,6 +182,102 @@ function sendRemoteCall(request: RemoteActionRequest): Promise<ApiResponse> {
       }
     }
   });
+}
+
+/**
+ * 1Password calls in flight through MAIN. The helper answers each one, or MAIN answers it `stopped` when the helper
+ * goes; the cap only bounds the map if neither ever happens.
+ */
+const ONEPASSWORD_CALL_CAP_MS = 10 * 60_000;
+let nextOnePasswordCallId = 0;
+const pendingOnePasswordCalls = new Map<
+  string,
+  { resolve: (reply: unknown) => void; timer: ReturnType<typeof setTimeout> }
+>();
+
+/**
+ * `signal` aborting tells MAIN nobody waits for the call (`mlx-onepassword-cancel`); MAIN's answer, `timed-out` for a
+ * read the helper had not started, still settles it. Aborted before it is sent, it is answered so with no message.
+ */
+function sendOnePasswordCall(request: OnePasswordHelperRequest, signal?: AbortSignal): Promise<unknown> {
+  const stopped = (message: string): OnePasswordHelperReply => ({ kind: 'stopped', message });
+  if (shuttingDown) return Promise.resolve(stopped('Control panel is shutting down.'));
+  if (signal?.aborted === true)
+    return Promise.resolve({ kind: 'code', code: 'timed-out' } satisfies OnePasswordHelperReply);
+  const id = String(++nextOnePasswordCallId);
+  const cancel = (): void => {
+    if (!pendingOnePasswordCalls.has(id)) return;
+    try {
+      toMain.postMessage({ type: ONEPASSWORD_CANCEL_MESSAGE, id });
+    } catch {
+      // The channel is gone: MAIN answers nothing more, and the cap or the exit settles the call.
+    }
+  };
+  return new Promise<unknown>((resolve) => {
+    const settle = (reply: unknown): void => {
+      signal?.removeEventListener('abort', cancel);
+      resolve(reply);
+    };
+    const timer = setTimeout(() => {
+      if (pendingOnePasswordCalls.delete(id)) settle(stopped('1Password did not answer.'));
+    }, ONEPASSWORD_CALL_CAP_MS);
+    timer.unref();
+    pendingOnePasswordCalls.set(id, { resolve: settle, timer });
+    try {
+      toMain.postMessage({ type: ONEPASSWORD_CALL_MESSAGE, id, request });
+    } catch {
+      if (pendingOnePasswordCalls.delete(id)) {
+        clearTimeout(timer);
+        settle(stopped('Main process channel is closed.'));
+      }
+      return;
+    }
+    signal?.addEventListener('abort', cancel, { once: true });
+  });
+}
+
+function failAllPendingOnePasswordCalls(message: string): void {
+  const entries = [...pendingOnePasswordCalls.values()];
+  pendingOnePasswordCalls.clear();
+  for (const entry of entries) {
+    clearTimeout(entry.timer);
+    entry.resolve({ kind: 'stopped', message } satisfies OnePasswordHelperReply);
+  }
+}
+
+/** Peek sign-in calls in flight through MAIN, each answered within {@link PEEK_CALL_CAP_MS}. */
+let nextPeekCallId = 0;
+const pendingPeekCalls = new Map<string, { resolve: (reply: unknown) => void; timer: ReturnType<typeof setTimeout> }>();
+
+function sendPeekCall(request: PeekRequest): Promise<unknown> {
+  const failed: PeekReply = { kind: 'refused', code: 'failed' };
+  if (shuttingDown) return Promise.resolve(failed);
+  const id = String(++nextPeekCallId);
+  return new Promise<unknown>((resolve) => {
+    const timer = setTimeout(() => {
+      if (pendingPeekCalls.delete(id)) resolve({ kind: 'refused', code: 'timed-out' } satisfies PeekReply);
+    }, PEEK_CALL_CAP_MS);
+    timer.unref();
+    pendingPeekCalls.set(id, { resolve, timer });
+    try {
+      toMain.postMessage({ type: PEEK_CALL_MESSAGE, id, request });
+    } catch {
+      if (pendingPeekCalls.delete(id)) {
+        clearTimeout(timer);
+        resolve(failed);
+      }
+    }
+  });
+}
+
+/** Answers each call MAIN still runs with no reply: a save or make 1Password may finish is lost, not failed. */
+function failAllPendingPeekCalls(): void {
+  const entries = [...pendingPeekCalls.values()];
+  pendingPeekCalls.clear();
+  for (const entry of entries) {
+    clearTimeout(entry.timer);
+    entry.resolve(null);
+  }
 }
 
 function failAllPendingRemoteCalls(message: string): void {
@@ -192,6 +308,14 @@ function applyRemoteState(state: unknown): void {
     return;
   }
   if (!runtime.setRemoteState(state)) logError('[mlx] dropped a remote state of unknown shape');
+}
+
+function applyPeekSaves(saves: unknown[]): void {
+  if (runtime === null) {
+    earlyPeekSaves.push(saves);
+    return;
+  }
+  void runtime.addPeekSaves(saves);
 }
 
 function attachPort(port: unknown): void {
@@ -279,6 +403,43 @@ toMain.on('message', (event) => {
     }
     return;
   }
+  const onePasswordReply = readOnePasswordReplyPost(event.data);
+  if (onePasswordReply === 'invalid') {
+    logError('[mlx] dropped a 1password reply message of unknown shape');
+    return;
+  }
+  if (onePasswordReply !== undefined) {
+    const pending = pendingOnePasswordCalls.get(onePasswordReply.id);
+    if (pending !== undefined) {
+      pendingOnePasswordCalls.delete(onePasswordReply.id);
+      clearTimeout(pending.timer);
+      pending.resolve(onePasswordReply.reply);
+    }
+    return;
+  }
+  const peekSaves = readPeekSavesPost(event.data);
+  if (peekSaves === 'invalid') {
+    logError('[mlx] dropped a peek saves message of unknown shape');
+    return;
+  }
+  if (peekSaves !== undefined) {
+    applyPeekSaves(peekSaves.saves);
+    return;
+  }
+  const peekReply = readPeekReplyPost(event.data);
+  if (peekReply === 'invalid') {
+    logError('[mlx] dropped a peek reply message of unknown shape');
+    return;
+  }
+  if (peekReply !== undefined) {
+    const pending = pendingPeekCalls.get(peekReply.id);
+    if (pending !== undefined) {
+      pendingPeekCalls.delete(peekReply.id);
+      clearTimeout(pending.timer);
+      pending.resolve(peekReply.reply);
+    }
+    return;
+  }
   const remotePortMsg = readRemotePortMessage(event.data);
   if (remotePortMsg === 'invalid') {
     logError('[mlx] dropped a remote port message of unknown shape');
@@ -310,6 +471,8 @@ const closing = firstClosing();
 function teardown(code: number): void {
   shuttingDown = true;
   failAllPendingRemoteCalls('Control panel is shutting down.');
+  failAllPendingOnePasswordCalls('Control panel is shutting down.');
+  failAllPendingPeekCalls();
   for (const entry of earlyRemotePorts.splice(0)) {
     closeRawPort(entry.port);
     post({ type: REMOTE_PORT_READY_MESSAGE, portId: entry.portId, ok: false });
@@ -365,12 +528,19 @@ runtime = createDashboardRuntime({
   gmailControl: (message) => post({ type: 'mlx-gmail', ...message }),
   // Remote Access actions; MAIN's broker forwards to RemoteManager and replies on the parent port.
   remoteControl: (request) => sendRemoteCall(request),
+  // 1Password's Connect and Remove; MAIN's broker relays each to the 1Password helper and back.
+  onePasswordControl: (request, signal) => sendOnePasswordCall(request, signal),
+  // Peek sign-in's fill, Cancel and Clear; MAIN's broker hands each to its coordinator and replies on the parent port.
+  peekControl: (request) => sendPeekCall(request),
+  // The Password book took a login 1Password saved; MAIN keeps it for the next Control Panel until it hears this.
+  peekKept: (place) => post({ type: PEEK_KEPT_MESSAGE, ...place }),
   // A worker restart is told to MAIN; it never ends this process or a turn.
   onLifecycle: (event) => onRuntimeLifecycle(event, post, () => runtime?.busyConversations().length ?? 0, logError),
 });
 
 for (const state of earlyAppUpdates.splice(0)) applyAppUpdate(state);
 for (const state of earlyRemoteStates.splice(0)) applyRemoteState(state);
+for (const saves of earlyPeekSaves.splice(0)) applyPeekSaves(saves);
 
 session = createControlPanelSession({
   runtime,

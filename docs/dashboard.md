@@ -67,6 +67,7 @@ What the Control Panel spawns, and nothing else:
 | `mlx_web`  | by the Chat or Work agent, per session (Work omits it when search and fetch are off)                                                                                                                                                                                                                                                                                                                            | —                                                              | —                                                   | the selected search / fetch key in its MCP `env` only                                                                                                                                                                                                                                                                                                                                                                                       |
 | Work agent | first Work send, on demand                                                                                                                                                                                                                                                                                                                                                                                      | an empty app folder; each session in the folder the user chose | the real `HOME` / `~/.mlx-agent` (always set)       | the Control Panel's own, minus the app's internals, grok-build's `GROK_AUTH_PATH` / `GROK_CONFIG_PATH`, and every provider API key variable (keys stay inside `mlx_web`); the login shell's `PATH` first                                                                                                                                                                                                                                    |
 | `gh`       | the sign-in check (`gh --version`, `gh auth status`, then `gh auth token` when signed in): Settings, Integrations, and a conversation's first link lookup when no sign-in state is kept; at most once per 30 minutes (1 minute after a failed check), and again when gh's `hosts.yml` changes, after a 401, or on Recheck. No `gh` runs per link: the lookups are HTTPS requests from the Control Panel (below) | the Control Panel's own; not read                              | the real `HOME` / none                              | built from nothing: `HOME`, `USER`, `LOGNAME`, `TMPDIR`, the login shell's `PATH` first, `XDG_CONFIG_HOME` / `GH_CONFIG_DIR` and the proxy and CA variables when the app's own environment has them, `LC_ALL=C`, `NO_COLOR`, `GH_PROMPT_DISABLED`, both `GH_NO_…UPDATE_NOTIFIER`, `GH_TELEMETRY=false`; no `GH_TOKEN` / `GITHUB_TOKEN`, no provider key; no shell, stdin closed, own process group, killed at its deadline (3 s, 10 s, 5 s) |
+| `op`       | `op account list --format json` (asks for no approval), when the 1Password row shows the account name field; at most once per 5 minutes, and again after Check again                                                                                                                                                                                                                                            | the Control Panel's own; not read                              | the real `HOME` / none                              | built from nothing: `HOME`, `USER`, `LOGNAME`, `TMPDIR`, `XDG_CONFIG_HOME` / `OP_CONFIG_DIR` when set, the login shell's `PATH` first, `LC_ALL=C`, `NO_COLOR`; no `OP_SERVICE_ACCOUNT_TOKEN` / `OP_CONNECT_*`; no shell, stdin closed, own process group, killed after 5 s. Only each account's sign-in address and account UUID are kept; the email and user UUID are dropped at the parse                                                 |
 
 - Only `owner/repo` and a number, a commit id or an advisory id reach a GraphQL variable or an API path, each through
   `parseRefKey` (`src/github/ref.ts`); message text never does. The host keeps no answer.
@@ -238,7 +239,8 @@ Engine page Start / Stop             ◀── {type:'mlx-engine', action}      
 No page message can stop or restart the Control Panel: the page, the preload and MAIN have no such channel. A page call
 that gets no reply of any kind in 35 s fails alone with `E_TIMEOUT` ("The app did not answer in 35 s.", and for a
 mutation "The change may or may not have been applied."); streams and other calls are untouched, and the page gets no
-retry timer. A turn of any length passes the liveness check as long as the Control Panel answers one ping in 120 s;
+retry timer. A call may name its own deadline (`RpcClient.call(call, {timeoutMs})`, `getJson`/`mutate` `timeoutMs`):
+the Password book's list and Add, which wait on 1Password, wait 135 s + 5 s. A turn of any length passes the liveness check as long as the Control Panel answers one ping in 120 s;
 the Control Panel also pushes a pong when a turn starts and when one ends, so MAIN never holds a turn count older than
 the turn. A turn the agent starts by itself (a wake) counts as running from its first update with no typed prompt open
 (the typed turn's reply may come in the same stdout chunk) until its `turn_completed` line or the agent's exit; the
@@ -317,7 +319,7 @@ const runtime = createDashboardRuntime({ modelsDir, dbPath });
 
 ## Pages
 
-Thirteen routes. Ten sit in the sidebar (`⌘1`…`⌘9` jump to the first nine; all ten sit in the `⌘K` command palette); one route table
+Fourteen routes. Ten sit in the sidebar (`⌘1`…`⌘9` jump to the first nine; all ten sit in the `⌘K` command palette); one route table
 (`ui/src/shell/routes.tsx`) feeds the router, the sidebar, the breadcrumb, the hotkeys and the palette.
 
 | Key       | Goes to                                                                       |
@@ -330,21 +332,22 @@ Thirteen routes. Ten sit in the sidebar (`⌘1`…`⌘9` jump to the first nine;
 | `⌘⇧O`     | A new conversation in the last used mode                                      |
 | `⌘K`      | The command palette (it also lists the 20 newest conversations of both modes) |
 
-| Route            | Page           | What it shows                                                                                                                                                                                                                                                                                                                          | Data                                                                                                                                                         |
-| ---------------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `/`              | Overview       | Live engine panel and health list; token activity (five lifetime tiles and a 53-week day grid, see [Token activity](#token-activity)); "Last 24 hours" tiles (each opens a detail panel in place); turns per hour; storage tiles; latest turns                                                                                         | live channel, `/metrics/summary`, `/metrics/timeseries`, `/metrics/token-activity`, `/metrics/turns`, `/models`, `/cache`, `/downloads`                      |
-| `/chat`          | Chat           | Chat and Work: the conversation list (search over both modes), the thread, the composer: the + menu (files and photos, web search, crawler), model picker, (Work) folder chip (bar once set); Work's permission and plan cards. `?c=<id>` opens a conversation, `?mode=chat\|work` the New screen. See [Chat and Work](#chat-and-work) | `/chat/*` routes, the Chat host and conversation streams, live channel                                                                                       |
-| `/system-one`    | System One     | Structured extraction (Clairic) and calibrated decisions (CLEF): visual field/rubric builders, live routing thresholds, batch evaluation studio, saved specs, run history, and copyable `/v1/systemone` API snippets                                                                                                                   | `/systemone/*` routes, `/models`, `/catalog`, live channel                                                                                                   |
-| `/sessions`      | Sessions       | `mlx agent` sessions and the app's conversations (tagged Chat or Work): search, directory filter, live filter, summary tiles, sortable table                                                                                                                                                                                           | `/sessions`                                                                                                                                                  |
-| `/sessions/:id`  | Session detail | Activity tab (session totals, per-turn charts, turn inspector with an agent timeline (one lane per agent, handoffs, replay; live while the turn runs), subagents) and Transcript tab (turn groups, find); a live session shows its open thinking block and running tool                                                                | `/sessions/:id`, `/sessions/:id/timeline`                                                                                                                    |
-| `/metrics`       | Metrics        | Six tabs: Summary · Speed · Usage · Speculation · Failures · Turns. One header with range and model filter; only the open tab queries. KPI tiles pick the main chart; `?detail=` opens a tile's panel                                                                                                                                  | the six `/metrics/*` routes                                                                                                                                  |
-| `/engine`        | Engine         | Live part: "Now" ticker, output rate, memory, turns in flight, loaded models, KV block pool. History part (1h · 6h · 24h · 7d): busy time, time by phase, output rate, memory, decode batch size, model loads, processes, supervisor                                                                                                   | live channel, `/runtime/series`, `/models`                                                                                                                   |
-| `/cache`         | Cache          | Model caches (one folder per model identity under `prefix-cache/`: size, files, last use, lock; delete an idle one); cold-tier usage against quota, objects by age with an eviction preview, hit / miss trend, bytes written and restored, cold-tier health counters; evict older, clear all                                           | `/cache`, `/cache/prefix`                                                                                                                                    |
-| `/models`        | Models         | Local models table (also the legend of the disk-use bar), usage per model over 30 days, recommended catalog with installs; `?focus=` opens a model's drawer                                                                                                                                                                            | `/models`, `/catalog`, `/catalog/updates`, `/downloads`, `/metrics/summary`, `/metrics/timeseries`                                                           |
-| `/coding-agents` | Coding Agents  | Hidden for now, not feature complete: no sidebar item, palette entry or key; the route, the page and the host routes stay. The model and command the coding agents will use, per-agent setup with the instruction block it adds                                                                                                        | `/coding-agents`                                                                                                                                             |
-| `/providers`     | Web Search     | "Now" summary of what Chat and Work share; DuckDuckGo (no key), the configured Exa, DeepSeek or Brave, or Off; the crawler choice (Firecrawl or Off); a keyless connection check, then one key card per keyed provider (save, check, replace, remove; the key is never shown after entry)                                              | `/providers`                                                                                                                                                 |
-| `/settings`      | Settings       | Five tabs in `?section=` (see [Settings](#settings)): Appearance (theme, model colors, fonts; the default, written as no param), Coding (Claude Code in Work), Integrations (Gmail, and the GitHub CLI sign-in state with Recheck), Data (the three folders), Licenses (open source notices). Last sidebar item of Manage; `⌘,`        | `localStorage`, `queryLocalFonts()`, `/chat/work/settings`, `/gmail`, the Chat host state's `gmail`, `/github/auth`, `/health`, `/third-party-licenses.json` |
-| `/welcome`       | Onboarding     | First run: pick and download a model, then start a chat. Outside the shell; `/` sends here while the model library is empty                                                                                                                                                                                                            | `/models`, `/catalog`, `/downloads`                                                                                                                          |
+| Route                     | Page           | What it shows                                                                                                                                                                                                                                                                                                                              | Data                                                                                                                                                                         |
+| ------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/`                       | Overview       | Live engine panel and health list; token activity (five lifetime tiles and a 53-week day grid, see [Token activity](#token-activity)); "Last 24 hours" tiles (each opens a detail panel in place); turns per hour; storage tiles; latest turns                                                                                             | live channel, `/metrics/summary`, `/metrics/timeseries`, `/metrics/token-activity`, `/metrics/turns`, `/models`, `/cache`, `/downloads`                                      |
+| `/chat`                   | Chat           | Chat and Work: the conversation list (search over both modes), the thread, the composer: the + menu (files and photos, web search, crawler), model picker, (Work) folder chip (bar once set); Work's permission and plan cards. `?c=<id>` opens a conversation, `?mode=chat\|work` the New screen. See [Chat and Work](#chat-and-work)     | `/chat/*` routes, the Chat host and conversation streams, live channel                                                                                                       |
+| `/system-one`             | System One     | Structured extraction (Clairic) and calibrated decisions (CLEF): visual field/rubric builders, live routing thresholds, batch evaluation studio, saved specs, run history, and copyable `/v1/systemone` API snippets                                                                                                                       | `/systemone/*` routes, `/models`, `/catalog`, live channel                                                                                                                   |
+| `/sessions`               | Sessions       | `mlx agent` sessions and the app's conversations (tagged Chat or Work): search, directory filter, live filter, summary tiles, sortable table                                                                                                                                                                                               | `/sessions`                                                                                                                                                                  |
+| `/sessions/:id`           | Session detail | Activity tab (session totals, per-turn charts, turn inspector with an agent timeline (one lane per agent, handoffs, replay; live while the turn runs), subagents) and Transcript tab (turn groups, find); a live session shows its open thinking block and running tool                                                                    | `/sessions/:id`, `/sessions/:id/timeline`                                                                                                                                    |
+| `/metrics`                | Metrics        | Six tabs: Summary · Speed · Usage · Speculation · Failures · Turns. One header with range and model filter; only the open tab queries. KPI tiles pick the main chart; `?detail=` opens a tile's panel                                                                                                                                      | the six `/metrics/*` routes                                                                                                                                                  |
+| `/engine`                 | Engine         | Live part: "Now" ticker, output rate, memory, turns in flight, loaded models, KV block pool. History part (1h · 6h · 24h · 7d): busy time, time by phase, output rate, memory, decode batch size, model loads, processes, supervisor                                                                                                       | live channel, `/runtime/series`, `/models`                                                                                                                                   |
+| `/cache`                  | Cache          | Model caches (one folder per model identity under `prefix-cache/`: size, files, last use, lock; delete an idle one); cold-tier usage against quota, objects by age with an eviction preview, hit / miss trend, bytes written and restored, cold-tier health counters; evict older, clear all                                               | `/cache`, `/cache/prefix`                                                                                                                                                    |
+| `/models`                 | Models         | Local models table (also the legend of the disk-use bar), usage per model over 30 days, recommended catalog with installs; `?focus=` opens a model's drawer                                                                                                                                                                                | `/models`, `/catalog`, `/catalog/updates`, `/downloads`, `/metrics/summary`, `/metrics/timeseries`                                                                           |
+| `/coding-agents`          | Coding Agents  | Hidden for now, not feature complete: no sidebar item, palette entry or key; the route, the page and the host routes stay. The model and command the coding agents will use, per-agent setup with the instruction block it adds                                                                                                            | `/coding-agents`                                                                                                                                                             |
+| `/providers`              | Web Search     | "Now" summary of what Chat and Work share; DuckDuckGo (no key), the configured Exa, DeepSeek or Brave, or Off; the crawler choice (Firecrawl or Off); a keyless connection check, then one key card per keyed provider (save, check, replace, remove; the key is never shown after entry)                                                  | `/providers`                                                                                                                                                                 |
+| `/settings`               | Settings       | Five tabs in `?section=` (see [Settings](#settings)): Appearance (theme, model colors, fonts; the default, written as no param), Coding (Claude Code in Work), Integrations (Gmail, the GitHub CLI sign-in state with Recheck, and 1Password), Data (the three folders), Licenses (open source notices). Last sidebar item of Manage; `⌘,` | `localStorage`, `queryLocalFonts()`, `/chat/work/settings`, `/gmail`, the Chat host state's `gmail`, `/github/auth`, `/onepassword`, `/health`, `/third-party-licenses.json` |
+| `/settings/password-book` | Password book  | The 1Password logins and API keys Portato may ask for, by reference (see [1Password](#1password)): one row each with Remove from book, and Add from 1Password, a right panel that lists the logins of every saved account, or the key items and one item's fields. Opened from the 1Password row; no sidebar item                          | `/onepassword/book`, `/onepassword/book/candidates`, `/onepassword/book/usernames`, `/onepassword/book/fields`, `/onepassword/book/keys`                                     |
+| `/welcome`                | Onboarding     | First run: pick and download a model, then start a chat. Outside the shell; `/` sends here while the model library is empty                                                                                                                                                                                                                | `/models`, `/catalog`, `/downloads`                                                                                                                                          |
 
 A models folder that is a link to a missing target (a folder on a disk that is not connected) is not an empty
 library: `GET /api/models` answers 503 `models-dir-unavailable` with "The models folder … is a link to …, which is not
@@ -972,26 +975,28 @@ unknown value reads as it), `coding`, `integrations`, `data`, `licenses`. Only t
 with no Save. The page draws its labels and controls in the stock interface font and size, so a font change never
 moves them.
 
-| Tab          | Group  | Setting                                                                                                                                                      | Kept in                                                                                           |
-| ------------ | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
-| Appearance   | Colors | **Theme**: System, Light, Dark                                                                                                                               | `localStorage` `mlx-node:theme:v1`                                                                |
-| Appearance   | Colors | **Model colors**: Reset colors (the row then reads "Model colors reset")                                                                                     | `localStorage` `mlx-node:model-colors:v1`                                                         |
-| Appearance   | Fonts  | Reading text, Code, Interface: a font and a size each; Reset fonts (see [Fonts](#fonts))                                                                     | `localStorage` `mlx-node:fonts:v1`                                                                |
-| Coding       | Work   | **Claude Code in Work** (see [Where it runs](#where-it-runs)), **Default permission mode**                                                                   | `~/.mlx-node/chat/work-settings.json`, `/chat/work/settings`                                      |
-| Integrations | Gmail  | Connect, **Add another account** (up to 5); per account: Allow sending, **Use in Chat** / **Use in Work**, Disconnect; one **Ask before web search** (below) | the secret store (one item per account), `~/.mlx-node/chat/gmail.json`, `~/.mlx-node/chat/gmail/` |
-| Integrations | GitHub | The GitHub CLI sign-in state and **Recheck** (below); what the GitHub links use                                                                              | the host's memory only                                                                            |
-| Data         | Data   | The Models, Traces and Runtime folders, read only, each with a copy button                                                                                   | `GET /health`                                                                                     |
-| Licenses     | Groups | Five groups of packages, each with its license text, read only (below)                                                                                       | `third-party-licenses.json` in the built UI                                                       |
+| Tab          | Group     | Setting                                                                                                                                                                                                              | Kept in                                                                                           |
+| ------------ | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Appearance   | Colors    | **Theme**: System, Light, Dark                                                                                                                                                                                       | `localStorage` `mlx-node:theme:v1`                                                                |
+| Appearance   | Colors    | **Model colors**: Reset colors (the row then reads "Model colors reset")                                                                                                                                             | `localStorage` `mlx-node:model-colors:v1`                                                         |
+| Appearance   | Fonts     | Reading text, Code, Interface: a font and a size each; Reset fonts (see [Fonts](#fonts))                                                                                                                             | `localStorage` `mlx-node:fonts:v1`                                                                |
+| Coding       | Work      | **Claude Code in Work** (see [Where it runs](#where-it-runs)), **Default permission mode**                                                                                                                           | `~/.mlx-node/chat/work-settings.json`, `/chat/work/settings`                                      |
+| Integrations | Gmail     | Connect, **Add another account** (up to 5); per account: Allow sending, **Use in Chat** / **Use in Work**, Disconnect; one **Ask before web search** (below)                                                         | the secret store (one item per account), `~/.mlx-node/chat/gmail.json`, `~/.mlx-node/chat/gmail/` |
+| Integrations | GitHub    | The GitHub CLI sign-in state and **Recheck** (below); what the GitHub links use                                                                                                                                      | the host's memory only                                                                            |
+| Integrations | 1Password | Set up / Check again; an account name or a pick from 1Password CLI, then **Connect**; per account: Connect again, Remove (up to 10); **Sign in from Peek**, **Agents can ask to sign in**, the Password book (below) | `~/.mlx-node/chat/onepassword.json` (names, account UUIDs, sign-in addresses; no secret)          |
+| Data         | Data      | The Models, Traces and Runtime folders, read only, each with a copy button                                                                                                                                           | `GET /health`                                                                                     |
+| Licenses     | Groups    | Five groups of packages, each with its license text, read only (below)                                                                                                                                               | `third-party-licenses.json` in the built UI                                                       |
 
 **Ask before web search** (on by default) makes a Chat or Work `mlx_web` call after a mail read wait for the person; a
 web card's Always allow turns it off too (see [docs/gmail.md](gmail.md#web-calls-after-a-mail-read)).
 
-Integrations (`ui/src/pages/settings/integrations.tsx`) is one card, "Apps Portato can use in Chat and Work", with a
+Integrations (`ui/src/pages/settings/integrations.tsx`) is one card, "Apps Portato can use in Chat, Work and Peek", with a
 row per app (`ui/src/components/arc-x/connector-list/`, adapted from the Arc Pro component `connector-setup`): a mark,
 the name, a status line that crossfades (a shimmer while something runs, red with an icon when something is wrong), one
 action, and details that spring open under it ("Portato can" and its checks, the row's own content, a foot row). A
 changed line is read out in a polite live region; the line that replaces "Checking" on load is not. The card's footer:
-"Gmail talks only to Google. GitHub link lookups go to api.github.com. Portato has no server." The row rules are pure
+"Gmail talks only to Google. GitHub link lookups go to api.github.com. 1Password talks only to the 1Password app on
+this Mac. Portato has no server." The row rules are pure
 (`ui/src/lib/integrations-view.ts`).
 
 Gmail reads `GET /api/gmail` and then the Chat host state's `gmail` (pushed on every change), and reads again on window
@@ -1046,6 +1051,9 @@ and its answer dropped) and reads the token again, and the page clears its store
 says "Could not reach the app. Try again." under its line and keeps the last state it had. No toast: the button and the
 rows confirm in place.
 
+The 1Password row, the Password book page and what they lead to (Peek sign-in, save, passkeys, agents) are in
+[1Password](#1password).
+
 Licenses (`ui/src/pages/settings/licenses.tsx`, list logic in `ui/src/lib/licenses.ts`) lists the third-party
 software the UI build ships: the npm packages whose code or fonts are in the main chunk or the code highlighter's
 worker, the syntax grammars of that worker, code copied or shipped beside them (Arc, the Arc Pro sources it adapts,
@@ -1077,6 +1085,632 @@ native crate notices are not in it yet.
   `connect-src 'self'` allows it, and it is not under `/assets/`, so it is not cached for a year. A missing file falls
   back to `index.html` with 200, so the tab reads the content type, not the status, and shows "Could not load the
   license list" with Try again. The dev server serves the files of the last `build:ui`, or a 404.
+
+### 1Password
+
+Portato uses the 1Password app on the same computer, through `@1password/sdk` with `DesktopAuth`, for four things: it
+fills a login into a Peek page after the person approves it, lets a Chat or Work agent ask for that fill on a card the
+person answers, saves a login typed or made in Peek, and reads a linked API key or a server's bearer token. Portato
+never shows a value, never logs one, never copies one and never writes one to disk. The code: the helper
+(`packages/desktop/src/onepassword/`), MAIN (`src/main/onepassword-host.ts`, `peek-signin.ts`,
+`peek-signin-electron.ts`, `signin-verdict.ts`, `src/remote/token-link.ts`), the frame preload
+(`src/preload/frame.cts`), the Control Panel (`packages/dashboard/src/onepassword/`, the agent tools in
+`src/chat/logins/`), and the page (`ui/src/pages/settings/onepassword-row.tsx`, `ui/src/pages/password-book.tsx`,
+`ui/src/shell/peek-*.tsx`, `ui/src/pages/chat/login-ask.tsx`, rules in `ui/src/lib/`).
+
+#### What Portato keeps
+
+| Where                                       | What                                                                                                                                                                                                                                                                  |
+| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `~/.mlx-node/chat/onepassword.json`         | The saved accounts: names, account UUIDs, sign-in addresses (up to 10)                                                                                                                                                                                                |
+| `~/.mlx-node/chat/password-book.json`, 0600 | The Password book: per login its account, vault and item ids, title, username, vault title, website origins with their autofill rule and methods; per API key its account, vault, item, section and field ids, titles and use; the never-save sites; the two switches |
+| `remote/config.json`                        | `tokenLink {account, vaultId, itemId, sectionId, fieldId}` on a saved mlx serve server                                                                                                                                                                                |
+| the Control Panel's memory                  | Each account's last item list, 10 minutes (`BOOK_LIST_FRESH_MS`): ids, titles, websites, vault titles                                                                                                                                                                 |
+
+No file holds a value or an `op://` path, and Portato reads no item through a secret reference: every read is one item
+by its vault and item ids. 1Password keeps its own approval per helper process and account (`ONEPASSWORD_IDLE_MS`, 10
+minutes without use).
+
+#### Where values go
+
+A value is a login password, a one-time code, a password the person typed, a password 1Password made, a linked API key
+or a server's bearer token. These are the only places one exists:
+
+```
+ login password   helper ── reveal-login ──▶ MAIN PeekSignin ── one step ──▶ frame (isolated world) ──▶ the form
+ one-time code    helper ── reveal-code ───▶       │  kept in no map, field or closure; the frame's origin checked again
+ made password    helper ── make-login ────▶       └─ just before the send; the frame holds it until the fill returns
+
+ typed password   frame ── mlx:frame-submit ──▶ MAIN hold (one per page, 2 min, only while capture is on)
+                                                  └── Save / Update ──▶ helper ──▶ 1Password
+
+ linked API key   helper ── resolve-key ──▶ MAIN relay (passed through, not read) ──▶ Control Panel ProvidersService
+                                                                                     (memory) ──▶ mlx_web's env
+ server token     helper ── resolve-key ──▶ MAIN remote engine target (memory)
+
+ never: the model, a log line, the renderer, the clipboard, a file
+```
+
+A linked API key has the same reach as a Keychain key today: the web search tool's process environment, never the model.
+The Control Panel never holds a login value. It sends MAIN only the relay ops (`connect`, `forget`, `vaults`, `items`,
+`describe`, `resolve-key`); the ops that read or write a login value (`reveal-login`, `reveal-code`, `create-login`,
+`update-password`, `make-login`) are MAIN's own, and the relay reader refuses them. MAIN passes a reply back only when
+its kind belongs to the op (`RELAY_REPLY_KINDS`), and the Control Panel's reader (`readHelperReply`) takes no kind that
+carries a value; only `readKeyReply` takes `key-secret`. Every answer but Connect's is a code, never 1Password's text.
+MAIN's log lines are fixed: the helper started, exited with its code and restart count, retired, gave up, and two Peek
+lines; the helper and `mlx_logins` write nothing but fixed lines.
+
+| Layer           | Sees                                                                    |
+| --------------- | ----------------------------------------------------------------------- |
+| The page        | Titles, usernames, hosts, vault titles, methods, origins, codes         |
+| The model       | Book id, title, username, site, `ok` or a reason word, the parts filled |
+| A tool argument | `{site}` for `list_logins`, `{id, reason?}` for `fill_login`            |
+
+`packages/desktop/__test__/onepassword-invariants.test.ts` holds these rules across files from the tables their owners
+export: every MAIN-only op is refused by the relay; every reply kind an op cannot have reaches the Control Panel as
+`failed` through the real broker and helper host; the Control Panel's readers refuse the MAIN-only kinds; the 1Password
+and Peek sign-in sources, parsed to syntax trees, use no `console`, no stderr, no clipboard, no `executeJavaScript` and
+no `exposeInMainWorld`, and log only fixed lines; and every `/api/onepassword` route of the route table is refused to a
+paired peer.
+
+#### Connect and the helper
+
+The 1Password row (`ui/src/pages/settings/onepassword-row.tsx`, host `src/onepassword/`) connects Portato to the
+1Password app through `@1password/sdk` with `DesktopAuth`; no `op` command needs approval. Finding the app asks for
+nothing: the SDK's own library path list (`detect.ts`), then the app folder for "too old", and on macOS the app version
+from its `Info.plist` (`/usr/bin/plutil`). Connect is the one step 1Password asks about, and it runs in MAIN's 1Password
+helper, never in the Control Panel:
+
+```
+row ──/api/onepassword/connect──▶ OnePasswordService ──{type:'mlx-onepassword'}──▶ MAIN broker ──▶ OnePasswordHost
+ ▲  answers at once: waiting            │                                                          │ lazy fork, restart
+ └── GET /api/onepassword every 1 s ◀───┘ ◀──{type:'mlx-onepassword-reply'}── reply ◀── helper (Portato Helper (Plugin))
+                                                                                       createClient + vaults.list()
+```
+
+The helper (`packages/desktop/src/onepassword/`) keeps one SDK client per account for its life, joins presses in a row
+for one account, and drops a client whose probe failed. It answers ok or a reason (three typed SDK errors, else the
+SDK's text cut to 300 characters, shown only for this probe, which reads no value), never a value. MAIN starts it with
+`allowLoadingUnsignedLibraries` and no stdio, so it runs from `Portato Helper (Plugin).app`, the one bundle signed with
+`build/entitlements.plugin.mac.plist` (`disable-library-validation`), and nothing it or the SDK writes reaches a log:
+MAIN logs only started, exited with its code and restart count, retired, and gave up. A helper that answers nothing for
+3 minutes while calls are open (the page waits 2; the SDK has no timer of its own; every answer starts the 3 minutes
+again) gives every open call "no answer" and is killed; the next call waits for its exit and starts a fresh one,
+except a Save or an Update, which is answered "nothing was kept" at once, so the password the person typed never waits
+in MAIN past its hold. The row's states: Checking; not found (Set up ▾: the steps and Check again); too old (Check again); the account name field
+(and 1Password CLI's accounts as picks); Waiting for 1Password (Cancel, a hairline); then allowed, asks on next use, or
+what 1Password answered: wrong name, denied, link off, or no answer with the SDK's own words
+(`src/onepassword/outcome.ts` maps text to a state; the rows for those texts wait on the owner's live test). Allowed
+means 1Password answered a call of that account, on any path (Connect, a book list, a linked key, a Peek fill or save),
+in the helper running now, within 10 minutes: MAIN keeps that time and answers the row's `status` call itself, with no
+helper. A restarted or retired helper, a Forget, or an answer that says the approval ended or failed (`expired`,
+`link-off`, `channel`, `failed`) clears it, so the row says asks on next use. Connect takes the attempt before its first await: the same account joins it, another gets 409 `onepassword-busy` and the row
+reads again. Connect gives up waiting after 2 minutes. Cancel ends the wait in Portato only; once the answer is being
+saved, Cancel waits for the save and returns that outcome. While the window controls another Mac the row says "Not
+available while you control another Mac." and reads nothing; a state or answer from before a switch is dropped. A remote
+peer reaches no `/api/onepassword` route, and the controlling Mac's bridge (`src/remote/control-bridge.ts`) answers
+those calls 403 itself, so no account id leaves it.
+
+The "Integrate with 1Password SDKs" switch in 1Password › Settings › Developer is the one setup step Portato cannot
+do. MAIN reads it with no prompt, no SDK and no helper: `GET /api/onepassword/switch` sends the relay op `switch`, which
+MAIN answers itself (`src/main/onepassword-switch.ts`) from `/bin/launchctl print gui/<uid>` (2 s cap, bounded output,
+parsed by hand and never logged): `sdk: on` when 1Password's `1PASSWORD_SDK_INTEGRATIONS_PORT` endpoint is listed
+active, `off` when the app runs without it, else `unknown` (a closed app publishes nothing either way; not macOS; a
+failed read). The guide (`ui/src/components/onepassword-switch-guide.tsx`, steps from `arc-x/check-steps`) shows three
+steps that check off as that read changes, a drawing of where the switch is, and Open 1Password; it reads on mount, on
+focus and every 2 s while the page shows, until the switch is on. The row shows it before any Connect when the read is
+a sure off (in place of the name field, or above the accounts, folding away once on), and in place of the link-off
+words after a Connect. The Password book's Add panel and Peek's sign-in sheet keep their link-off line and add
+"Show me how", which opens it in a dialog; not while the window controls another Mac.
+
+Besides Connect and Forget, the helper answers four read-only calls for the Control Panel: `vaults` (id, title,
+personal or not), `items` (the active logins, or the API keys, passwords, notes, servers and databases, of every vault:
+titles, the origin of each http(s) website and its autofill rule, at most 5,000; never a website's path, query or
+fragment, which may hold a token), `usernames` and `describe` (one item's username, whether it has a password and a
+one-time code, and for a non-login item its fields by name and kind). `items` asks only `vaults.list` and `items.list`,
+so it answers as fast as 1Password lists, and every username in it is null. `usernames {account, items: [{vaultId,
+itemId}]}` (1 to 300 items, `USERNAMES_MAX`) reads those items whole with `items.getAll`, grouped by vault, 100 a
+call, and answers `{kind: 'usernames', usernames: [{vaultId, itemId, username}]}`: only each username leaves the helper
+(cut to 256 characters; null for none, for one whose whole text is the value of a concealed field of the item, as an
+import can leave the password there, or for an item that is not a login; `describe` gives a login's username the same
+way, so a login whose username is its password, such as admin/admin, keeps no username in the book and Peek offers Save
+again when that sign-in is typed by hand). It starts no SDK call 15 s after its first
+(`USERNAMES_BUDGET_MS`, by the helper's clock; a call already asked runs to its end, since the queue holds one SDK call
+at a time), and an item not read by then is left out of the answer. A `getAll` error that ends the session
+(`link-off`, `expired`, `channel`) is the answer's code; `rate-limited` ends the reads and answers what was read; any
+other error, or an answer the helper cannot read, reads the items left one by one with `items.get` in the same 15 s
+(one that fails has none; a session code or `rate-limited` ends them the same way). None of these calls returns a value, and
+on failure each answers only a code (`link-off`, `expired`, `not-found`, …), never the SDK's text; only Connect shows
+that text. Every SDK call runs in one queue, one at a time across all accounts; at most 16 calls wait, a call still
+queued 2 minutes after MAIN sent it is answered `timed-out` without reaching 1Password, and an IPC `-4` drops that
+account's client. A reveal whose fill ended first (Cancel, `cancel-fill`, the page moving on or going) is cancelled by
+its call id (`{cancel: id}` from the helper host): the helper answers it `timed-out` with no read, dropped while queued
+and checked again once its client is made. MAIN relays only these six calls and `resolve-key` (below) from the Control Panel
+(`readRelayRequest`), and passes a reply back only when its kind belongs to the call (`RELAY_REPLY_KINDS`); any other
+reply reaches the Control Panel as `{kind: 'code', code: 'failed'}`. The one value a relayed reply may carry is a linked
+API key (`key-secret`), let back only to `resolve-key`; a login password or a one-time code never crosses the relay.
+A helper call answered 5 s or more after MAIN got it (`SLOW_CALL_MS`) writes one line to the app log, "[mlx] 1password
+{op} answered {reply kind or code} in {seconds} s", with fixed words only: never an account, a title, a username, an id
+or a value.
+
+#### Which sites a login fills
+
+One small matcher decides which sites a login may fill, `src/onepassword/site-match.ts`, kept as two byte-equal
+copies: MAIN's (`packages/desktop`, the one that decides) and the Control Panel's (`packages/dashboard`, for hints
+only). A page may be filled only on https, or on http or https at `localhost`, `127.0.0.1` or `[::1]`. A website's
+"exact" rule needs the same scheme, host and port; "anywhere" needs the same registrable domain under the public suffix
+list (`tldts`, private section included, so `a.github.io` and `b.github.io` are two sites), and falls back to the exact
+host for an IP, a loopback host, a suffix the list does not know, or a host ending in a dot. A website with no scheme is
+read as https; one with plain http on any other host never fills; one with a user name never matches. "Never" wins only
+when no other website of the item fills the page. `packages/desktop/__test__/site-match.test.ts` runs one case table on
+both copies and checks that the files are equal.
+
+#### The Password book
+
+The Password book (`src/onepassword/book.ts`, `book-service.ts`, routes under `/api/onepassword/book`) is the list of
+1Password logins Portato may ask for, kept in `~/.mlx-node/chat/password-book.json` (0600): for each login its account,
+vault and item ids, title, username (a Text or Email field only), vault title, websites as origins with their autofill
+rule (the helper drops a website that names a user or a password, or is not http(s); the book reads a stored website as
+its origin too), and whether it has a password or a one-time code, plus the two switches ("Sign in from Peek", on by
+default; "Agents can ask to sign in", off by default). The file never holds a value or an `op://` path; an unreadable
+file reads as an empty book and is replaced on the next change. `GET /api/onepassword/book/candidates?kind=logins` asks
+each saved account for its logins with one `items` call after another and keeps each list 10 minutes; a failing account
+shows its code and lists nothing. The calls of one list, or of one Add, share one 2-minute wait for Touch ID
+(`BOOK_WAIT_MS`); an account not asked by then says `timed-out`, and the page waits 135 s (`BOOK_CALL_MS`,
+`ui/src/lib/password-book-calls.ts`), so it never gives up before the server answers. `POST /api/onepassword/book` reads
+each pick with one `describe`, all or nothing: a code from 1Password, or an item that is not a login, adds none; a pick
+already in the book is skipped, and the book holds at most 500 logins (409). Removing a 1Password account drops its
+logins and API keys from the book. Each call of a list or an Add (a key's too) first checks that its account is still
+saved: an account removed meanwhile is asked nothing more (1Password could ask to sign in to it again), a list goes
+on with the other accounts, and an Add answers 404.
+
+With an account connected, the 1Password row's details show, in this order: what Portato can do (see titles, usernames
+and websites; fill in Peek after you approve; read a linked API key), the accounts (Remove says how many book items go
+with an account; from the Remove on nothing of that account fills or lists, a row the book did not drop yet or a list
+1Password answers late included, and a Connect answer that lands during it saves nothing), the two switches (`PUT /api/onepassword/book/settings`), a link "Password book · 6 logins, 2 API keys"
+(or "Empty"), and when 1Password asks again. The link opens `/settings/password-book`
+(`ui/src/pages/password-book.tsx`), whose breadcrumb leads back to Settings, Integrations. The page lists the book's
+logins in one card: a letter tile from the title, the title and username, the host and vault, "Not https: no fill" when
+no website can fill, a chip per method, and More with "Remove from book" (a confirm; 1Password keeps the item). The
+card's note "Agents can ask for these" shows only while that switch is on. **Add from 1Password** opens a right panel
+(`password-book/add-panel.tsx`) that reads the candidate list once per open ("Waiting for 1Password" while 1Password may
+ask for Touch ID), filters titles, usernames and hosts as you type, groups rows under each account when there is more
+than one, shows a login already in the book checked and off, and adds the picks with one call per account (at most 50
+picks a call). A failing account shows one line for its code, never 1Password's text, then "Code: {code}" in secondary
+text and Try again, which reads the whole list again: `timed-out` "1Password did not answer in time.", `rate-limited`
+"1Password asked Portato to slow down. Try again in a minute.", `channel` or `expired` "Portato lost its link to
+1Password.", `refused` or `not-allowed` "1Password refused the request.", `busy` "1Password is busy with another
+request.", `link-off` the row's "Turn on Integrate with 1Password SDKs", any other "1Password could not list this
+account." A whole list, an API key item's fields or an Add that fails uses the same lines (a code with none of its own
+says the list, the item or the Add failed). The list reads no username, so it shows as soon as 1Password lists. Then,
+for each account, the panel sends one `POST /api/onepassword/book/usernames {account, items: [{vaultId, itemId}]}` for
+the rows that look alike (two or more of the account's rows share a title, case-blind and trimmed, or the host of their
+first website), at most 300 (`BOOK_USERNAMES_MAX`); a row waiting for its username shows nothing more, and once the
+answer arrives it shows "{title} · {username}", so two logins for one site read apart, and search finds it by its
+username. The route takes only items of the account's kept list (an account not saved, or an item not in its list,
+is dropped with no call), sends the helper one `usernames` call within the book's wait (`BOOK_WAIT_MS`, a code as the
+route's reason like the other book routes), keeps each username in that kept list, so later lists and Peek search
+carry it for 10 minutes from its read (`BOOK_LIST_FRESH_MS`; a list after that has none, so the next ask reads it
+again), and answers `{usernames: [{vaultId, itemId, username}]}` with no value. A failed usernames call adds no banner: the rows keep no username and the account's rows end with "Usernames could not be read." Below the logins, the
+API keys card lists each linked key
+("Exa search key", its place "Personal › Exa API › credential", "Web search") with More, Remove from book. The panel's
+API keys and tokens tab reads its list the first time it shows: picking an item opens its fields (the first concealed
+field is picked), and "Use it for" offers each web search provider, off with "Has a key from 1Password" when another
+linked key serves it. The rules are pure (`ui/src/lib/password-book-view.ts`). While the window controls another Mac the
+page reads nothing.
+
+The book also links API keys: one field of a 1Password item that is not a login (an API credential, a password, a note,
+a server, a database), kept by reference with what it is for, in the same file: account, vault, item, section and field
+ids, the item, field and vault titles, and the use (one web search provider: Exa, DeepSeek, Brave or Firecrawl, or a
+saved mlx serve server's bearer token, by host id). One key per provider and per server (a second gets 409
+`onepassword-key-in-use`), at most 50 keys, ids unique across logins and keys. `GET
+/api/onepassword/book/candidates?kind=keys` lists the key items the same way as the logins; `GET
+/api/onepassword/book/fields?account=&vaultId=&itemId=` answers one item's fields by name and kind (one `describe`, no
+value); the item's notes, which 1Password keeps apart from its fields (a Secure Note's text is there), are one more field,
+"notes" (`notesPlain`, no section), after the others; `POST /api/onepassword/book/keys` links one field (a login or a field the item lacks is refused); `DELETE
+/api/onepassword/book/keys/:id` unlinks it (1Password keeps the item). A web search key's value is read only by
+`PasswordBookService.resolveKey`, with one `resolve-key` call that the helper answers only for a field of a non-login
+item that is not a one-time code, at most 4,096 characters; the Control Panel reads that reply only through
+`readKeyReply`, and keeps it nowhere: not in the book, not in a route's answer, not in a log. `resolveKey` refuses a
+server's token (`not-allowed`): only MAIN reads that one, and MAIN's broker answers a relay `resolve-key` that names a
+saved server's token link `not-allowed` without asking the helper. Chat or Work that a paired peer starts never reads a
+web search key from 1Password, because 1Password may ask for Touch ID on this Mac's screen while nobody is there: a new
+conversation, a message (also one it queued, or a queued message it sends, rewrites or lets go), Compact, Recap, Rewind,
+Fork, a goal press, Read it now, a schedule's Delete, a message to a subagent and an answer to a card. Who sent a call
+is the host's own fact, never the call's body: `remote/scope.ts` sends every peer call through
+`DashboardRuntime.callPeer`, the only place that sets `ApiRequest.peer`, and the Chat handlers hand that mark to
+`ChatService`. A peer call whose body could not be sent (`bodyError`) is refused 400 in the scope before any handler
+runs. A queued row keeps the mark (`composer/<id>.json` too) until its turn starts: a row a peer typed or rewrote, and
+every row queued when a peer pressed Send next, or closed or removed the last row open for edit (or the last Send now
+that held the queue), or when the last page leaving ends an edit a peer opened and that lets the rows go, however late
+it goes. Work the app goes on with by itself (another
+queued row, the PDF read the host starts after a turn) is the peer's when the peer has the session's last say as it
+starts (`AgentHost.peerLeads`); only a turn pressed on this Mac gives the session back. Any peer change of the
+permission mode, up or down, takes the session before the new mode applies (`AgentHost.peerSetsMode`), so the PDF
+read a peer's Auto lets the host start after this Mac's turn is the peer's; its move to Bypass also takes it before it
+answers or withdraws each open card, as the peer's answer to a card does. That work uses a key this Mac already read (a turn or a Check here); with none, it runs as when a read fails: no key
+for now, and once this Mac reads the key the agent restarts when idle to take it. A turn stopped while it is still being
+prepared reads no linked key from then on. A Stop after the read began withdraws the turn from it: one read of a link
+is shared by every start that waits for it, and is stopped only once the last of them withdrew (a Check never does).
+The book then asks MAIN nothing if it has not yet (it checks right before), or the Control Panel tells MAIN
+(`{type: 'mlx-onepassword-cancel', id}`) and the helper drops a `resolve-key` it has not started, as it does a reveal
+(a Remove of the account ends its key reads the same way, and so does an unlink or relink of the key; a Check waiting on
+such a read answers the key's state as it is now). A read dropped so does not count as a failed one.
+
+A server's bearer token from 1Password (the book's "Remote bearer token" row, group "Remote") is read by MAIN, never by
+the Control Panel. MAIN never holds a link the book does not list. Adding the key writes it to the book file, then sends
+MAIN the remote action `set-token-link {hostId, link}`; a server MAIN refuses (no longer saved: "That server is no
+longer saved. Nothing was added.", or not an mlx serve one) takes the key out again. Remove from book clears the link in
+MAIN first, and a Remove MAIN does not take keeps the key (a server already forgotten has no link). Remove of a
+1Password account clears the links of its keys the same way: a key whose link MAIN did not clear stays in the book until
+its own Remove, or until the next remote state clears that link in MAIN (a key of an account no longer saved is never
+sent to MAIN again; it goes once MAIN holds no link for its server). A server forgotten in Settings, Remote takes its link with it, and the book drops its key when MAIN's
+next remote state no longer lists the server. The book is the one record of the links: on the Control Panel's first
+remote state and on each change of the saved servers or their links, a server key whose link MAIN does not hold (the
+Control Panel stopped between the two writes, or MAIN refused and the book could not be put back) is sent to MAIN
+again, and a link MAIN holds for a server no key names (MAIN took an Add whose answer was lost, so the book took the
+key back out) is cleared there, in the book's order behind any Add or Remove; a call MAIN does not take waits for the
+next change. The same Add
+again sends the link again too. MAIN keeps only the reference, `tokenLink {account, vaultId, itemId,
+sectionId, fieldId}` on the saved host in `remote/config.json`. Each Remote Engine connect to that server reads the
+token with one `resolve-key` through the 1Password helper (`src/remote/token-link.ts`), waits at most 2 minutes for it
+(Touch ID, an approval; an answer MAIN handles past them is dropped, and a connect that then waited behind another
+remote action past them sends nothing: "Connecting took more than 2 minutes"), and hands it to the engine target, the only place it lives: never `secrets.json`, `config.json`
+or a log. The link wins over a token typed in Add mlx serve server, which stays in `secrets.json` and is used again once
+the link goes. A failure is a code and one fixed line in the connect error ("1Password did not answer in 2 minutes",
+"Turn on Integrate with 1Password SDKs", "The token is no longer in 1Password", a value that is no bearer token, or
+"1Password did not give the token"); nothing is sent to the server. The token is read before the connect joins MAIN's
+connect queue, so a wait for Touch ID holds no Forget or Disconnect behind it; a connect request that arrives meanwhile
+supersedes it (409, nothing sent), and a link changed meanwhile (or set while the connect waited in the queue) is read
+again outside the queue, within the same 2 minutes from the click. A read nobody waits for any more (the 2 minutes
+passed, a later connect request, the link changed or cleared, the server forgotten, Portato quitting) is cancelled
+through the 1Password host as a stopped key read is, so the helper reads no item for it. App start does not resume a linked
+server, so 1Password never asks at launch. The page and the Control Panel give a connect 2.5 minutes
+(`REMOTE_CONNECT_CALL_MS`) for that wait. A connection already up keeps its token when the link changes; the next
+connect reads the new link. Remove in the Password book says so when that server is connected ("The connection that is
+up keeps sending it to the server until you disconnect."). Settings, Remote shows "From 1Password" on such a server's
+line, and "Use it for" lists the saved mlx serve servers by name after the providers, each with where it is as that
+line shows it (the base URL, else host and port), so two servers of one name read apart; the book's row and its Remove
+question name the server and where it is too. Peers never see `tokenLink`:
+`/api/remote/*` and the remote live state are closed to them.
+
+#### Peek sign-in
+
+Peek's web and local sessions (`persist:web`, `persist:dev`) register a frame preload
+(`packages/desktop/src/preload/frame.cts`, shipped as `dist/preload/frame.cjs` and checked in every payload). It runs,
+sandboxed and in its own isolated world, in every frame of a Peek web or local page (a preview has none), and tells MAIN
+on the guest's own IPC whether the frame holds a login, sign-up or one-time code form: a password field, a new-password
+field, a code field by `autocomplete=one-time-code` or a code word in its name, id, label or placeholder (not "zip
+code", "promo code" and the like), or a run of 4 to 8 one-character boxes. It reads no value and exposes nothing to the
+page. It reports when the document is ready, when a page comes back from the back-forward cache, and at most once per
+300 ms after the page changes, only when its answer changed.
+
+MAIN keeps those reports per page (`src/main/peek-signin.ts`, Electron glue in `peek-signin-electron.ts`): only frames
+at an origin a login may fill, at most 32 frames a page, each dropped when it is gone or now shows another origin, and
+all of them when the main frame commits a new document. Within 100 ms of a change it sends the app window a snapshot of
+the page (its guest id, main origin, whether that origin may be filled, and each form's frame key, origin, host and
+kind; never a value), and none that repeats the last. The app preload checks the snapshot and posts it to the page,
+where `ui/src/lib/peek-signin.ts` keeps the latest one of each page for the tab that shows it.
+
+The fill runs in MAIN (`PeekSignin.call` in `src/main/peek-signin.ts`). MAIN asks the helper for one login's username
+and password (`reveal-login`) or its current one-time code (`reveal-code`), two ops the relay refuses. The helper gives
+a value only when the item is a login and one of its websites fills the frame's origin, checked on the item it just
+read; otherwise it answers a code (`not-for-site`, `no-field`, `not-allowed`, …). Before it asks, MAIN checks the page,
+the frame, that the frame still shows the origin the approval showed, and that it reported a login (or sign-up) form, or
+a code form for a code; one fill per page at a time. It holds the value only in the one synchronous step between the
+helper's reply and sending it to that frame (`mlx:frame-fill`), after checking the frame's origin again. A reply that
+comes after the fill was cancelled, waited 2 minutes (by the clock, even before its timer ran), or its page closed or
+moved on is dropped unread. The frame preload writes only on that message, and only while its own origin is the fill's:
+the first password field and the username field it picks in that password's form (never a field it reads as a code
+field), or the code field, or one character per split box, each with click, focus, the text, `input` and `change`. It
+fills no form that declares GET (its `method` attribute, or the `formmethod` of one of its submit buttons, says `get`,
+whatever its case and the spaces around it), since the page address would carry what it wrote: that fill answers
+`get-form`, "This form would put the password in the page address, so Portato did not fill it." (no Try again; an
+agent reads `password_in_address`). A form with no `method`, or one the browser does not know, is filled: script-driven
+sign-in forms are mostly like that. Such a form, or one the page made GET since, is guarded when it is submitted with a
+field a fill wrote: the browser's own submit (a page's `dispatchEvent` submits nothing) is decided once the page's own
+submit handlers ran, by a listener the frame moves to the end of the window's list as the submit starts. If the page
+cancelled it (it sends the form by script), it goes on as before. If it would go with GET (the submitter's
+`formmethod`, else the form's method), it is cancelled, the fields Portato wrote are emptied, and MAIN is told nothing.
+The frame reads a form's method and attributes only through the DOM's own getters, taken before any page script runs:
+a form gives its controls' names precedence over its properties, so an `<input name="method">` would read as
+`form.method`.
+A page handler that stops the event before that listener, or one the page adds to the window during the submit (it
+runs after that listener, and MAIN may already have been told of a POST submit), can still let a GET submit go: then
+the submission's own `formdata` event (the browser has read the method by then) sends those fields' entries empty and
+empties the fields. A page script that calls `form.submit()` fires no `submit` event, so such a form still goes with
+what Portato wrote. It
+answers what it filled (`mlx:frame-filled`), and Clear (`mlx:frame-clear`) empties those fields. A fill whose value
+reached the frame but that did not end filled (cancelled, refused, or no answer within 5 s) gets the same clear, so a
+frame that writes late is emptied. One approval covers 2 minutes from the approval itself (the person's Fill, an agent
+card's Fill once): the fill carries its end as `until`, MAIN takes it no later than its own now plus 2 minutes, and a
+password 1Password answers after it is dropped. A login fill leaves a grant until that same end: whoever approved it
+(the person, or one agent session) may fill that login's one-time code once, on the same registrable domain (the same
+origin on loopback), when the code is asked and again when 1Password answers it; a main document on another site, Clear, or
+closing the page drops it. The snapshot carries the fill's phase (waiting, filled, code filled, or refused with its
+code), never a value. A Remove of the account reaches MAIN as its Forget, and before the Forget goes on to the helper,
+MAIN ends that account's fill or Make in flight as a Cancel does, drops its code grant, and answers each of its reveals
+still open as cancelled (telling the helper by id), so an answer 1Password gives after the Remove fills nothing. Any
+other call of the account still waiting for a retired helper is answered the same, and the helper starts no SDK call
+of an op asked before the Forget (a Make, a Save or an Update queued then writes nothing; a list stops before its
+next call): it answers `timed-out`.
+
+The Control Panel reaches the fill through `PeekService` (`src/onepassword/peek-service.ts`) and six routes under
+`/api/onepassword/peek` (no remote peer reaches them). `POST /peek/match` takes 1 to 16 origins (a page's form origins
+and its main origin) and answers the book logins whose websites match any of them, by the Control Panel's copy of the
+site matcher (a hint; MAIN and the helper decide), and whether Peek may fill at all: MAIN is there, an account is
+connected, and "Sign in from Peek" is on. `POST /peek/fill` takes the page, the frame and the origin the sheet showed, a
+book id and the step; the person's fill needs "Sign in from Peek", an agent's needs "Agents can ask to sign in". It
+sends MAIN one `{type: 'mlx-peek', id, request}` on the parent port with the login's account, vault and item ids and
+title, and MAIN's broker hands it to the coordinator and posts `{type: 'mlx-peek-reply', id, reply}` back to the same
+live Control Panel; a broker with no coordinator, or one that throws, answers `failed` and never the error's text. The
+answer is the parts filled, or a code; `not-found` marks the book login missing until a later fill finds it. `POST
+/peek/cancel` and `/peek/clear` end the page's fills in flight, those the Control Panel still reads the book for
+included, and empty what they filled; Clear also empties the last fill and drops its code grant before it answers.
+`/peek/clear` with `{guest, cancelled: true}` ends no fill: it empties only the person's fill a Cancel found filled,
+while that is still the page's last fill and no fill runs. The Control Panel gives a Peek call
+`PEEK_CALL_CAP_MS` (5 min 37 s, past MAIN's longest wait, a Make) before it answers `timed-out`. The frame's answer to a
+fill comes in on the guest's own IPC, keyed to the frame that reported the form.
+
+In a Peek tab (`ui/src/shell/web-page.tsx`, rules in `ui/src/lib/peek-signin-view.ts`) a key button sits at the end of
+the address pill when Peek may fill, the page is https (or a server on this machine), and the page has a login form or a
+book login matches it; a dot means a match. The page asks `POST /peek/match` with the page's origins when they change
+and when the picker opens. The key, or ⌥⌘L (Ctrl+Alt+L on Windows and Linux; MAIN reads it inside the page), opens the
+picker (`peek-key.tsx`): one row per matching book login with its username, vault and methods, and a link to the
+Password book, or "No login for {host} in your Password book." ↑ ↓ move, Return chooses, Esc closes. A pick opens the
+approval sheet (`peek-sheet.tsx`), which hangs from the toolbar's bottom edge, where a page cannot draw, over a light
+scrim on the page: the login, the host it fills (or the frame of another site that holds the form; a frame and a page on
+one host with two ports or schemes are named by their whole origins, `http://localhost:4000` inside
+`http://localhost:3000`), and Fill, which
+counts only from a trusted press 600 ms after the sheet shows (Return presses it). Fill sends `POST /peek/fill` with the
+frame and origin the sheet shows; "Waiting for 1Password" stays until the route answers, so the sheet never says nothing
+was filled while MAIN may still fill. Cancel stops the fill in MAIN while its answer has not come back, also one whose
+sheet already closed (the page keeps each one until its own answer); when MAIN filled it before the cancel reached it,
+the page sends Clear for that fill (`cancelled: true`), which empties the fields and drops the code grant, unless a
+fill came after it. A Cancel that comes while the Control Panel
+still reads the book stops the fill before MAIN is asked, and the fill route's own call ending (its deadline, or the
+window switching to Remote Control, whose bridge refuses the 1Password routes) stops it in MAIN as a Cancel would.
+Closing a tab removes its page at once, the last tab's too (only the tab row stays while the pane slides away), so the
+guest is destroyed and MAIN drops the fill's late answer. A refusal shows Portato's own line for its code, with Try again where it can help; Try again first checks that the login
+still fills the frame the sheet showed, else the sheet asks again about the new one. After a fill, the line under the
+toolbar (`peek-notice.tsx`) says "Filled from {title}. Press Sign in on the page." with Clear fields, from the
+snapshot's phase, until the page moves on, Clear, the code grant ends, or the filled frame's form goes before any
+submit.
+
+After a fill, the frame tells MAIN when a form holding the filled fields is submitted (`mlx:frame-submitted`, `{}`), and
+MAIN guesses the outcome from the page's next 15 s (`src/main/signin-verdict.ts`, a heuristic): a code form shows "This
+page asks for a one-time code. {title} has one." with Fill code (a book login with a code, grant still live; the prompt
+names the frame on the login's site whose code form Fill code fills, never another site's; it goes once no such code
+form is left); a new path with no login form for 2 s shows "Signed in to {host}"; the same path with a
+login form again sends the frame one Clear and shows "The sign-in did not work. Portato cleared what it filled." with
+Try another login and Open in 1Password (`POST /peek/open-1password`: the app only, never an item); anything else shows
+nothing. A move to another site while the code is still to come shows "Portato does not carry the one-time code to
+another site. Pick the login again there." The picker's "Search all of 1Password" (`GET /peek/search?q=&origin=`)
+searches the titles, usernames and hosts of every saved account's kept login list, case-blind (a username only once
+the book read it), and shows each row as "{title} · {username}" like the Password book's Add list; once the rows show,
+the picker asks `POST /api/onepassword/book/usernames` for those with no username, one call per account, and fills
+them in as each answers (a failure leaves them as they are); a login whose website fills the page fills once, by the
+person only, and joins no book, while one saved for another site is dimmed with Open in 1Password. A book login
+1Password no longer has is a dimmed "Not found in 1Password" row with Remove from book.
+
+#### Save and Make
+
+Save and Make keep the password in MAIN and the helper; the Control Panel never sees it. `PeekService` sends MAIN
+`capture {on, neverSave}` when it starts and after each change of Sign in from Peek, the saved accounts or the
+never-save list (`on` = the switch and an account; the list keeps its newest 500 sites, MAIN's bound). While capture is
+on, the frame preload sends a password the person typed into a form and submitted (`mlx:frame-submit`, `{kind, username,
+password}`), only for the person's own submit (a trusted `submit` at most 5 s after their click on one of that form's
+submit buttons, or Enter in one of its fields; a page's script submitting the form again says nothing), once per typing
+(a sent report forgets what was typed in that form, and typing counts for 2 minutes), and only when the password field
+it sends got the person's own trusted `input` since Portato last wrote it and
+still holds what they typed there (the frame keeps that text in its isolated world): not one Portato filled, not one
+the page's script set or changed it to, and not because the person typed into another field of the form. The
+username is never a field for a password (its `autocomplete`, a password word in its name, id, label or placeholder, or
+`type=password` when the frame read it or the person typed in it before: a password the person made visible is `text`),
+nor a field Portato wrote a password or a one-time code into (whatever the page makes of it since), nor equal to such a
+field's value. MAIN holds it, one per page, until Save, Update, Not now, the page leaving its site
+or going, or 2 minutes by the clock (a hold read past its `until` goes even when its timer has not run, as after the Mac
+slept). A submit while capture is off, or from a never-save site (registrable domain, or origin on loopback), is dropped
+on arrival. The snapshot shows only `typed {host, username, until}`. `POST /peek/offer` answers nothing, Save (to each
+account's personal vault and the vaults the last item list named, so no Touch ID until Save), or Update of the book
+login of that site with the same username, which stays off (`PASSWORD_UPDATE_ENABLED`) until it is checked that
+1Password keeps a passkey and the password history through it. `/peek/save` names the held login the line showed by its
+`until`; MAIN refuses (`timed-out`) when the page holds another one by then, and otherwise sends it to the helper as a
+new login (`items.create`, titled with the host past `www.`, one website filling anywhere on the site) and drops it,
+saved or not; `/peek/update`, `/peek/not-now` and `/peek/never` (the site joins `neverSave` in `password-book.json`) do
+the same for their step. `/peek/make` names the frame and the origin the sign-up menu showed; MAIN refuses unless the
+frame is at that origin when the call arrives and again after it asks the frame for its sign-up form's username
+(`mlx:frame-ask-username`, 2 s). It then has the helper make a 20-character password (`Secrets.generatePassword`) and
+save the login, and sends it in one step to every new-password box of that form (`target: 'new-password'`). Once
+1Password has a save, an update or a make it may finish it whatever the page does, so MAIN waits for its answer
+(`SAVE_WAIT_MS`, past the helper host's start deadline and silence watchdog) and the Control Panel waits past that
+(`PEEK_CALL_CAP_MS`); a Make stopped meanwhile (the page moved on or went, a Cancel, or the route's call ending as for a
+fill, which sends MAIN `cancel-fill` for the person) fills nothing and still answers where the login was saved, and
+the Control Panel still puts that login in the book. A login Save or Make saved joins the Password book; the answer says when the book could not
+take it (`inBook`). The broker keeps where each saved login went (`{account, saved}`, at most 16) until a Control
+Panel says its book is done with it (`mlx-peek-kept {account, vaultId, itemId}`, once the book wrote it or will never
+take it: account removed, book full). A book write that fails is tried again, 3 tries a second apart
+(`BOOK_WRITE_TRIES`); one that fails each try is not told, so the broker keeps the login for the next Control Panel.
+When the Control Panel that asked is gone by the answer (it restarted), said `mlx-closing`, or went after the
+answer and before its book wrote the login, the broker posts it to the live or next Control Panel as `mlx-peek-saves`
+(never twice to one), whose `PeekService.addLateSaves` puts it in the book in place of the same item the book may
+already hold. A Control Panel that says `mlx-closing` or
+exits leaves no one to cancel its fills: the broker sends MAIN's coordinator `cancel` for the guest of each fill and
+Make it has not answered, so a fill sends nothing (or MAIN empties what it sent) and a Make only skips its fill; it
+also aborts the cancel of each 1Password relay call of it still open: a key read, Connect, list, usernames read or
+describe no one waits for starts no 1Password call from then on (a Connect another call joined goes on while that one
+waits), and a write goes on. A
+closing Control Panel answers its calls still in MAIN with no reply, and a save, update or make with no reply fails
+`E_UNAVAILABLE`, never as a refusal. So does one the helper took and never answered (it exited, was retired, or the
+app quits): the helper host answers it `lost`, not `stopped`, and MAIN passes that on (`{kind: 'lost'}`), as
+1Password may have saved it and no one knows where. The helper answers `lost` too once it asked 1Password to save
+(`items.create`, `items.put`) and the call failed with any code but `link-off`, `expired` or `rate-limited`, or gave a
+reply it cannot read; a `lost` write also ends the account's Touch ID approval in the helper host's status. The helper host keeps a call's request only until it is posted, so no
+typed password stays in MAIN while the helper works.
+
+In the Peek tab (`peek-notice.tsx`, rules in `peek-signin-view.ts`), a new `typed` in the snapshot asks `POST
+/peek/offer` once. Save shows a second line under the toolbar: "Save this login to 1Password?" with the username in
+mono, a vault select (`Vault: {vault}`; a vault is also named by its account when the offer spans several), Not now,
+Save, and a "…" menu with Never for this site, which acts only on the held login it was shown for and closes when the
+line folds or moves to another login. It stays until the person answers, MAIN drops the login (the page left the site),
+or the 2-minute hold ends. Update ("Update the password of {title} in 1Password?") shows only while
+`PASSWORD_UPDATE_ENABLED` is on; the line "1Password keeps the old password in the item's history." stays out of the UI
+until that is checked. While 1Password works the line says "Waiting for 1Password", until the route answers
+(`PEEK_SAVE_CALL_MS`, 6 minutes, past MAIN and the Control Panel), then "Saved to 1Password, {vault} vault. Added to the
+Password book." (or that the book could not add it) or "1Password did not save the login. Nothing was kept.", with a
+close button; an answer goes once the page shows another origin. A route that gives no answer (the Control Panel closed,
+the route gave up, or the helper lost it) is not a failure, as 1Password may have saved: the line says "Portato lost
+1Password's answer. 1Password may have saved the login. Look for it in 1Password before you try again." (for an update,
+to check the login in 1Password). A second Make waits for the first one's answer, and while that lost-answer line shows,
+so it cannot save a second login. A login the person submits while a save or a Make waits does not take the line: its
+offer waits until the person closed that answer (or the page shows another origin), so the answer is not dropped and
+Make stays held. On a page with a sign-up form and no sign-in form the key is "Sign up with 1Password" (no dot) and
+opens the sign-up menu: "New account on {host}" and Make a strong password, which saves to the first account's personal
+vault with no approval sheet (the click approves the person's own new item) and answers on the same line. When the
+sign-up form Make would fill declares GET (the frame's report says so: `signupGet`, `getForm` on the snapshot's form),
+the menu shows the `get-form` line in place of Make, and MAIN answers `make` with `get-form` before it asks the frame
+or 1Password, and again when the frame's report says so by the time it answered the username ask; the line under the
+toolbar then shows that same line. The menu
+names a form in a frame of another origin and the page around it as the sheet does (by whole origin on one host), keeps
+the page, frame and origin it opened with, closes when the page changes any of them, and Make sends only those. It
+opens with the focus on itself, not on Make, and Make runs only from a press that began on its row (a pointer, or a
+first Enter or Space); a held key's repeats are stopped, so the key that opened the menu never makes. Make's line is
+also kept outside the page, by the sign-up form's origin and the page's main origin, for the Control Panel page's life
+(`peek-make-outcomes.ts`): the same address typed again starts the page over, and a tab closed while Make waits takes
+nothing with it. A page of any tab at that main origin shows the line, and Make for that form there is held by it,
+while it waits and after a lost answer until the person closed it; an answer shows there until closed.
+
+#### Passkeys
+
+Portato never reads or makes a passkey; the system window does (Windows Security on Windows). The frame preload runs
+one function in the page's own world (`contextBridge.executeInMainWorld`, no value, no API): it wraps
+`navigator.credentials.get` and `create`, and for a call with `publicKey` (not a quiet `mediation: 'conditional'` offer)
+posts `{type: 'mlx:passkey', op, phase: 'start'}` and, when the call settles, `phase: 'end'` with `ok`. The page's call
+and its result stay as they were. On Windows it also tells the page conditional mediation is not there
+(`isConditionalMediationAvailable` false, `getClientCapabilities` with `conditionalGet: false`; Electron #41472). The
+preload's own world takes a message only from its window at its origin (`acceptPasskeyMessage`) and sends it to MAIN
+(`mlx:frame-passkey`, `{op, phase[, ok]}`) through `passkeyGate`: a start at most once in 5 s per frame, and an end only
+once every call of that kind settled since a start it sent, so a second call the browser refuses at once does not end
+the first, and a page posting in a loop costs MAIN two messages per 5 s. A page can fake the report; the most it gets is
+a sheet and a chip. MAIN keeps one request per page, `passkey {origin, host, op, phase, at}` in the snapshot, from the
+frame's live origin, fillable and of the main frame's site only (an ad or embed of another site is not heard and uses up
+nothing); one start per page in 5 s, an end only for a shown start of the same origin and kind, gone on a new document.
+In the Peek tab, each request asks `POST /peek/passkey-seen {origin}` once, whether the page first sees it waiting or
+already ended (one that ends within MAIN's 100 ms push delay arrives ended), and every book login whose websites fill
+that origin gets the Passkey method (the chip, whose tooltip is "Signs in through the system window. Portato never reads
+a passkey.", plus " Not yet on macOS." on macOS). The page starts the sheet, so it takes the focus on its Cancel, never
+on a button that leads to a fill; it waits while the address is being edited, and a fill sheet the person opens from the
+key closes it for that request. On macOS the sheet says "{host} asks for a passkey" / "Portato cannot use passkeys on
+macOS yet. Apple must first approve Portato as a web browser." with Close and Open in {browser}, or Use the password
+(the fill sheet) when a book login with a password fills a form at the origin that asked; it stays until answered. On
+Windows "Sign in to {host} with a passkey" (or "Make a passkey for {host}") waits with "Waiting for Windows Security"
+and Cancel, which only hides it; it closes itself when the request ends. Linux shows no sheet.
+
+#### Agents
+
+Agents reach the book through `mlx_logins` (`src/chat/logins/`), a stdio MCP server the agent starts like `mlx_gmail`,
+staged in the app as `dist/chat/logins/server.js`. It has two tools: `list_logins({site})` and `fill_login({id,
+reason?})`. The model reads only book ids, titles and usernames, and for a fill `ok`, a reason, the parts filled, the
+site and the title; never an account, a vault, an item id or a value. The server reads `MLX_LOGINS_ENDPOINT` and
+`MLX_LOGINS_KEY`, then deletes them and every `OP_*`, `*_TOKEN`, `*_SECRET` and `*_API_KEY` from its env, and asks the
+host over one connection per call: a request of at most 4 KiB, a reply of at most 16 KiB, 10 s for a list and 7 minutes
+for a fill. Any failure, timeout or unreadable reply reaches the model as one reason word.
+
+The host side is `LoginBroker` (`src/onepassword/login-broker.ts`, a 0600 socket in `chat/logins/`, 0700, or a named
+pipe on Windows) inside `AgentLogins` (`src/onepassword/agent-logins.ts`). A session gets `mlx_logins` only while
+"Agents can ask to sign in" is on when it is created or loaded; each such session has its own key, revoked when the
+create fails, the agent exits, a load replaces it, or the session goes, and checked again when an answer is ready.
+Turning the switch on or off restarts both agents once they are idle, so running conversations gain or lose the tools.
+The switch is also read at each call (`agents_off` once it is off). `list_logins` reads the site as an origin (a bare
+host is https), keeps it only when it is https or http on this machine, and lists at most 20 book logins whose websites
+the hint matcher fills there. Chat approves both tools; Work allows the session's own calls once with no card and never
+picks an "always" option. A helper's call (a custom helper may bring its own `mlx_logins`) and a call a user hook asks
+about get the Work card, with no "always" option. The session's `_meta.mcpConfig` pins `mlx_logins`'s tool timeout to 8
+minutes, kept by `session/load`.
+
+`fill_login` fills a Peek page only after the person answers a card. `AgentLogins` reads the book login (a passkey-only
+one answers `passkey_not_supported`), asks MAIN for the Peek pages with a form (`targets`, most recently focused first),
+and picks the first login form whose site the login fills. When there is none: a code form of the login's site that this
+session's grant cannot fill answers `timed_out`; a login form only on plain http (MAIN notes such frames in `targets` as
+`httpLogin` and never fills them) answers `not_https`; no login form answers `no_sign_in_page`; else
+`login_not_for_this_site`. A login removed from the book while its card was open answers `not_in_book`. It then asks
+`AgentHost.askLogin` with the session's key (bound to the session id once `session/new` or `session/load` names it),
+which opens a `login` card owned by the typed turn, else the wake turn, else a live run: the site, the Peek tab, the
+agent's reason (200 characters, secrets redacted), the page it sits in when the form is another site's frame, or a
+frame of the page's host on another port or scheme (both by whole origin then, even on one site), and the login's title, username, vault and parts. Fill once sends MAIN one `fill` with the owner `agent:<session id>`; Deny
+answers `denied`; Stop, the turn's end, no window left, the call going and 4 minutes answer `not_answered`; a fifth card
+in one turn answers `too_many_asks`. One Fill once covers this login on this site for 2 minutes: the password, then the
+code. Agents see Password book logins only. There is no Always allow for a secret. The code step needs no card only
+while this session owns MAIN's live grant for the same login, the code is still to fill, and a Peek page of the grant's
+site shows a code form. MAIN's refusal codes reach the model as reason words (`LOGIN_REASON_OF`), and a fill as `{ok,
+filled, site, title}`. A fill MAIN runs for an agent ends `cancelled` before 1Password answers when its call goes: the
+agent's `notifications/cancelled` (a Stop) closes the server's connection, a revoked key aborts its calls, and the
+switch going off aborts every agent fill. The host does not wait for that: Stop, or the end of the turn, wake or run the
+card belongs to, aborts that session's fill at once (`AgentHost.loginStop`). `PeekService` then sends MAIN `cancel-fill {guest, owner}`, which stops only
+that owner's fill, so 1Password's late answer is dropped and nothing stays in the page or leaves a grant. A call that
+comes when nothing live runs (no turn, wake or run, or one Stop or its end already closed, as while a stopped turn
+waits for the agent's reply) gets no tie and answers `not_answered` before MAIN is asked, the code step included, and
+the tie is read again just before each fill. The end of what a Fill once ran for also sends MAIN `drop-grant {owner}`
+(at once if it came before the fill answered), so the code grant goes with it and a later turn's code needs a card.
+
+While a paired peer had a session's last say, `fill_login` answers `unavailable` before any card or 1Password read,
+the code a grant from a turn on this Mac would cover with no card included. The peer has it from the start of a turn it
+started (a queued row that is the peer's counts) or from text it sent into the running answer or to a subagent, or from
+its answer to one of the session's cards, taken before the answer is checked or reaches the agent
+(`AgentHost.peerAnswers`), or from its change of the session's permission mode, or from a load of the session its
+Compact, Recap, Rewind or schedule Delete waits for (the agent fires an overdue schedule as it loads), until a turn
+pressed on this Mac starts (`AgentHost.peerLed`); wakes, runs, queued rows and
+the host's PDF read in between stay refused. A fill that is still waiting
+when the peer takes the say ends `unavailable` too (`AgentLogins.peerTook`): its card closes, and MAIN is not asked or
+cancels the fill it has. `list_logins` reads only the book and still answers.
+
+The card (`ui/src/pages/chat/login-ask.tsx`, words in `CHAT.login`) shows in Chat and Work; Deny and Fill once count
+only once it has been on screen 600 ms, and post `POST /api/onepassword/asks/:conversationId/:interactionId` `{choice}`,
+a route a remote window is refused, so a window that controls another computer shows "Answer this on {device}." and no
+buttons. In the thread, `ui/src/lib/login-tools.ts` reads each `mlx_logins` call as one line ("Found 1 login for {site}
+in the Password book", "Signed in to {site} with {title}", or the reason), and a code step of the same login in the same
+turn joins its fill's line as "· code filled {s} s later".
+
+#### Limits
+
+Every wait has one name in the code.
+
+| Wait                                            | Limit                                                                                           | Constant                                                     |
+| ----------------------------------------------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| Connect waits for 1Password                     | 2 minutes, then `no-answer`; a late answer still counts                                         | `connectWaitMs` (`src/onepassword/service.ts`)               |
+| A helper call still queued                      | 2 minutes after MAIN sent it: `timed-out`, unasked                                              | `HELPER_OP_MS`                                               |
+| The helper answers nothing while calls are open | 3 minutes: every open call "no answer", the helper killed                                       | `HELPER_STUCK_MS`                                            |
+| A book list or an Add                           | 2 minutes shared by its calls; the page waits 135 s                                             | `BOOK_WAIT_MS`, `BOOK_CALL_MS`                               |
+| A fill waits for 1Password                      | 2 minutes, then `timed-out`; the sheet waits for the route (135 s at most)                      | `FILL_WAIT_MS`, `PEEK_FILL_CALL_MS`                          |
+| The frame says what it filled                   | 5 s, then the fill is cleared; past it the frame writes no field (`until`, checked before each) | `FRAME_ANSWER_MS`                                            |
+| One-time code after a login fill                | 2 minutes, once, same owner, same site                                                          | `CODE_GRANT_MS`                                              |
+| A sign-in verdict                               | 15 s after the submit; a new path settles in 2 s                                                | `VERDICT_WINDOW_MS`, `SETTLE_MS`                             |
+| A typed password in MAIN                        | 2 minutes; the save line ends with it                                                           | `TYPED_HOLD_MS`                                              |
+| Make asks the frame for its username            | 2 s, then none                                                                                  | `USERNAME_ASK_MS`                                            |
+| Save, Update or Make waits for 1Password        | 5 min 15 s in MAIN; the line waits 6 minutes                                                    | `SAVE_WAIT_MS`, `PEEK_SAVE_CALL_MS`                          |
+| The Control Panel waits for one Peek call       | 5 min 37 s, then `timed-out`                                                                    | `PEEK_CALL_CAP_MS`                                           |
+| An agent's card                                 | 4 minutes, then `not_answered`                                                                  | `LOGIN_ASK_MS`                                               |
+| One `mlx_logins` call                           | 10 s for a list, 7 minutes for a fill; the tool 8 minutes                                       | `LIST_BUDGET_MS`, `FILL_BUDGET_MS`, `LOGINS_TOOL_TIMEOUT_MS` |
+| A linked key at a session start                 | 10 s; after a failure, asked again only after 2 minutes                                         | `KEY_RESOLVE_WAIT_MS`, `KEY_RESOLVE_RETRY_MS`                |
+| A linked key for a Check                        | 15 s                                                                                            | `KEY_CHECK_WAIT_MS`                                          |
+| A server's token at a connect                   | 2 minutes; the connect 2.5 minutes                                                              | `TOKEN_LINK_WAIT_MS`, `REMOTE_CONNECT_CALL_MS`               |
+| A passkey start                                 | once per 5 s, per frame and per page                                                            | `PASSKEY_REPORT_MS`                                          |
+
+#### What is not built
+
+- Passkey sign-in on macOS: it waits for Apple to approve Portato as a web browser, so macOS shows only the "not yet"
+  sheet. On Windows, 1Password lists its passkeys only for a signed `Portato.exe`, so an unsigned review build shows
+  none. No passkeys from a phone by QR code.
+- An agent's passkey card. `fill_login` answers `passkey_not_supported` for a passkey-only login.
+- Agent browsing: an agent cannot open a page, click, read it or download. `fill_login` fills only a Peek tab the
+  person opened.
+- Update of a saved password: built but off (`PASSWORD_UPDATE_ENABLED`) until it is checked that 1Password keeps a
+  passkey and the password history through `items.put`.
+- An item link: "Open in 1Password" opens the app only.
+- An "Always allow" for a secret, and answering an agent's card from a window that controls another computer.
+- 1Password's own words for denied, locked and wrong name on a value read: these share one line ("1Password did not
+  give the password. Nothing was filled.") until the texts are known.
+- A browser extension, related sites, and a fill on plain http away from this computer.
 
 ### What's new
 
@@ -2604,7 +3238,9 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   process work (a command, a monitor) needs only the agent process. Engine work holds the model picker, Unload and a
   history op ("A subagent runs here. Wait for it to end."); process work does not. Both hold Delete ("A command runs
   here. Stop it first.", or the subagent sentence), the quit guard, the list's running dot, a config
-  restart and the 10 min idle stop. A schedule holds the idle stop only, and not while a config restart waits. A
+  restart and the 10 min idle stop. A conversation being made (its `session/new` and guard) holds both too, so a key
+  that changes meanwhile (a linked key's late 1Password answer) restarts the agent after it. A schedule holds the idle
+  stop only, and not while a config restart waits. A
   config restart that waits sets
   `applyPending` ("A change applies when the running work ends."). An end line with `will_wake: true` holds the
   restart until that wake ends, and names the wake: the host's wake line carries the prompt id the agent gives it
@@ -3544,7 +4180,10 @@ load card and the thread's wait line (`components/wait-clock.tsx`) have a 1 s cl
 running helper's rows (the rail, the thread row and the run card: `useNow` in the same file); it changes only their
 elapsed-time and quiet-time text (the kernel step count, the engine's request phases and the helper's numbers come
 with the live snapshot and the host state). A Gmail draft card's Send countdown (`components/send-countdown.tsx`) ticks
-for its 5 s and reads nothing; the send route runs only when it ends.
+for its 5 s and reads nothing; the send route runs only when it ends. The 1Password row re-reads `GET /api/onepassword`
+every 1 s only while it shows "Waiting for 1Password" (2 minutes at most; Connect answers at once, so the wait cannot
+ride one page call). The 1Password switch guide (`lib/onepassword-switch.ts`) re-reads `GET /api/onepassword/switch`
+every 2 s while it shows, the window is visible and the switch is not on yet.
 
 ```
  SPA  ── { kind: 'watch', id, topic: 'live' } ──▶  service
@@ -4023,6 +4662,9 @@ class of bug is deleted rather than mitigated. What remains:
   `join(home, 'Portato')`), each new and 0700, and checks each with the Work folder rule before the agent gets it.
   It removes one only with `rmdir` (never recursive), so it never deletes a file there; the agent's rules for the
   conversation are those of that one folder, never of the scratch root.
+- **A login value never reaches the page or the Control Panel.** A login password, a one-time code and a password
+  typed or made in Peek go between the helper, MAIN and one page frame only; the page sees titles, usernames and hosts
+  (see [Where values go](#where-values-go)).
 - **Mutations are still the dangerous part** — model delete, cache clear, model cache delete, session rename/delete —
   and they are reachable by anything that gets the port. The port is minted
   by MAIN, transferred once to the Control Panel window it created, and consumed on receipt.
@@ -4192,10 +4834,28 @@ explicitly turns the crawler off.
   the hosts start with no key. While it is unavailable, each `GET /api/providers` reads every provider again (8 s
   each) and takes only the keys the cache never had; a late answer to a timed-out call is taken too. No create or load
   path calls the Keychain. A replaced or removed key stays in memory as a redaction needle until the process exits.
+- **A key linked from 1Password** (the Password book's API keys, see [1Password](#1password)) wins over a Keychain key,
+  which stays in the Keychain. The providers service reads the book's links at start (the book file only) and again
+  on each change of the book's keys (`PasswordBookService.onKeysChanged`, wired in `runtime.ts`); a new link turns its
+  provider on as a saved key does. The value is read through `PasswordBookService.resolveKey` (one `resolve-key`) only
+  in the agent hosts' `prepared()`, before a session starts or loads with that provider in use, and never for work a
+  paired peer started (see [1Password](#1password)): the wait is at most
+  10 s (`KEY_RESOLVE_WAIT_MS`) from that read's start, one read per link at a time; a later answer marks both hosts
+  stale, and a failed read is asked again only after 2 minutes (`KEY_RESOLVE_RETRY_MS`). Opening the Web Search page
+  asks 1Password nothing. Check reads it again (15 s, `KEY_CHECK_WAIT_MS`, then the key check; a code or no answer is
+  `E_UNAVAILABLE` `onepassword-key`, a value that does not look like a key is `rejected`). The value lives only in
+  memory and joins the redaction needles; a changed or removed link retires it as a needle. While linked, the key
+  PUT and DELETE answer 409 `onepassword-linked`. `ProviderState.linked` says only that the key is linked; the card
+  shows "From 1Password: {vault} › {item} › {field}" from `GET /api/onepassword/book`, with Check only (on, and in Check
+  all, while the Keychain is down: a linked key is read without it), and in a
+  remote window "From 1Password" with no button. A peer's `POST /api/providers/:id/validate` reaches the handler as
+  `ApiRequest.peer` (see [1Password](#1password)), and the providers service answers `E_FORBIDDEN` for a
+  linked provider when it picks the branch, so a link made while the peer's Check is on its way is refused too. Like a Keychain key, the value reaches `mlx_web` in its per-session MCP `env`; whether the agent
+  writes that env to disk is not checked.
 - **Settings** `<chat root>/providers.json` (0600): `{version: 1, search, firecrawl, checks: {id: {status, at}}}`. No
   key. A selection whose key is gone is cleared on start and on a Check; one cleared on start is reported once as
-  `vanished` (the first `GET` carries it). A Check that ends after a key PUT or DELETE of the same provider is
-  dropped, and a web result's `rejected` / `no-credit` is recorded only while the key that got it is still current.
+  `vanished` (the first `GET` carries it). A Check that ends after a key PUT or DELETE of the same provider, or after
+  the Password book linked it, is dropped, and a web result's `rejected` / `no-credit` is recorded only while the key that got it is still current.
 - **A new key is checked first** (Exa `GET /monitors?limit=1`, where 403 `FEATURE_DISABLED` also means the key is
   good, DeepSeek `GET /user/balance`, Brave one `test` search, Firecrawl `GET /v2/team/credit-usage`, 10 s):
   `rejected` (401/403) is not saved and any earlier key stays; `no-credit` (402, or the account says so) and
@@ -4267,7 +4927,8 @@ explicitly turns the crawler off.
 
 All run on the transport thread. Errors: `E_BAD_REQUEST` "That does not look like an API key." (the key is never
 quoted) or an unknown field; `E_NOT_FOUND` for an unknown provider id; `E_CONFLICT` "Add a key for X first.";
-`E_UNAVAILABLE` with `reason: 'keychain-unavailable'`; `E_INTERNAL` "The key changed, but
+`E_UNAVAILABLE` with `reason: 'keychain-unavailable'` or `'onepassword-key'`; `E_CONFLICT` with
+`reason: 'onepassword-linked'` for a key PUT or DELETE of a linked provider; `E_INTERNAL` "The key changed, but
 the settings could not be saved." when a key PUT or DELETE changed the Keychain but not `providers.json` (the hosts
 are still told). The page's types are
 `ui/src/lib/providers-types.ts`, a copy of `src/chat/providers/types.ts`. The dev harness keeps keys in memory and

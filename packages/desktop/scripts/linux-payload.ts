@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { LINUX_CUDA_HEADER_MARKERS, LINUX_CUDA_INCLUDE_DIRS } from '../../core/linux-cuda-include.js';
 import { brokenAppImports } from './app-imports.js';
 import { APP_RUNTIME_DIRS, APP_RUNTIME_FILES } from './app-layout.js';
-import { checkSpa, hasNonEmptyRegularFile, PayloadError } from './payload.js';
+import { checkPreloads, checkSpa, hasNonEmptyRegularFile, PayloadError } from './payload.js';
 
 export const LINUX_ADDON = 'mlx-core.linux-arm64-gnu.node';
 /** The executable name packager writes and the `.deb` installs as `/opt/Portato/portato`. */
@@ -142,9 +142,7 @@ export function resolveLinuxPayload(repoRoot: string): LinuxPayloadSource {
   if (!existsSync(join(appDir, 'dist', 'main', 'index.js'))) {
     throw new PayloadError(`Desktop main not built: ${join(appDir, 'dist', 'main', 'index.js')}`, 'yarn build:ts');
   }
-  if (!existsSync(join(appDir, 'dist', 'preload', 'index.cjs'))) {
-    throw new PayloadError(`Preload not built: ${join(appDir, 'dist', 'preload', 'index.cjs')}`, 'yarn build:ts');
-  }
+  checkPreloads(appDir);
 
   return { addon, includeDir, wwwRoot, appDir };
 }

@@ -57,6 +57,7 @@ import { useJson } from '../../lib/use-api';
 import { PageSection } from '../../shell/page';
 import { useChatHost } from '../chat/use-chat-host';
 import styles from './integrations.module.css';
+import { OnePasswordRow } from './onepassword-row';
 import settingsStyles from './settings.module.css';
 
 const GH = SETTINGS.github;
@@ -79,7 +80,7 @@ function useDetailsOpen(details: string): [boolean, (open: boolean) => void] {
 // ── Gmail ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 /** One switch row: its title and note on the left, the switch on the right. */
-function SwitchRow(props: {
+export function SwitchRow(props: {
   title: string;
   note: string;
   /** The switch's own name when the title repeats (one per account). */
@@ -788,22 +789,23 @@ function GithubRow(): ReactElement {
   );
 }
 
-/** Settings, Integrations: Gmail and the GitHub CLI sign-in, one row each. */
+/** Settings, Integrations: Gmail, the GitHub CLI sign-in and 1Password, one row each. */
 export function IntegrationsTab(): ReactElement {
   return (
     <div className={settingsStyles.body}>
-      <PageSection title={INTEGRATIONS.title} description={INTEGRATIONS.description}>
+      <PageSection title={INTEGRATIONS.title} description={storeText(INTEGRATIONS.description)}>
         <ConnectorList
           label={INTEGRATIONS.label}
           footer={
             <>
               <Lock size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span>{INTEGRATIONS.footer}</span>
+              <span>{storeText(INTEGRATIONS.footer)}</span>
             </>
           }
         >
           <GmailRow />
           <GithubRow />
+          <OnePasswordRow />
         </ConnectorList>
       </PageSection>
     </div>

@@ -69,6 +69,11 @@ export interface AppPaths {
    */
   controlPanelEntry: string;
   /**
+   * The 1Password helper's built JS entry: forked with `allowLoadingUnsignedLibraries`, so on macOS it runs from
+   * `Portato Helper (Plugin).app`, the one helper signed to load the 1Password app's library.
+   */
+  onePasswordEntry: string;
+  /**
    * The native addon, as a path to the **`.node` file itself**.
    *
    * Handed to the INFERENCE child as `NAPI_RS_NATIVE_LIBRARY_PATH`, which
@@ -112,6 +117,8 @@ export interface AppPaths {
   windowIcon: string | null;
   /** Preload for the Control Panel window. `.cjs`: a sandboxed preload cannot be ESM. */
   controlPanelPreload: string;
+  /** The frame preload of every Peek web and local page frame. `.cjs` for the same reason. */
+  framePreload: string;
 }
 
 export function resolveAppPaths(layout: AppLayout): AppPaths {
@@ -136,6 +143,7 @@ export function resolveAppPaths(layout: AppLayout): AppPaths {
     wwwRoot: packaged ? join(resourcesPath, 'www') : join(appPath, '..', 'dashboard', 'web'),
     sidecarEntry: join(appPath, 'dist', 'inference', 'index.js'),
     controlPanelEntry: join(appPath, 'dist', 'control-panel', 'index.js'),
+    onePasswordEntry: join(appPath, 'dist', 'onepassword', 'index.js'),
     // Packaged, `scripts/package.ts` stages the addon and both metallibs into
     // `Contents/Resources/native` — they must stay in ONE directory, since MLX
     // loads mlx.metallib from beside the binary and paged_attn.metallib
@@ -155,5 +163,6 @@ export function resolveAppPaths(layout: AppLayout): AppPaths {
         : join(appPath, 'build', 'iconTemplate.png'),
     windowIcon: windows ? windowsIcon : linux ? join(appPath, 'build', 'icon.png') : null,
     controlPanelPreload: join(appPath, 'dist', 'preload', 'index.cjs'),
+    framePreload: join(appPath, 'dist', 'preload', 'frame.cjs'),
   };
 }

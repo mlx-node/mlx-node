@@ -5,7 +5,7 @@ import { join } from 'node:path';
 
 import { brokenAppImports } from './app-imports.js';
 import { APP_RUNTIME_DIRS, APP_RUNTIME_FILES } from './app-layout.js';
-import { PayloadError } from './payload.js';
+import { checkPreloads, PayloadError } from './payload.js';
 
 export const WINDOWS_ADDON = 'mlx-core.win32-arm64-msvc.node';
 
@@ -252,9 +252,7 @@ export function resolveWindowsPayload(repoRoot: string, env: NodeJS.ProcessEnv =
   if (!existsSync(join(appDir, 'dist', 'main', 'index.js'))) {
     throw new PayloadError(`Desktop main not built: ${join(appDir, 'dist', 'main', 'index.js')}`, 'yarn build:ts');
   }
-  if (!existsSync(join(appDir, 'dist', 'preload', 'index.cjs'))) {
-    throw new PayloadError(`Preload not built: ${join(appDir, 'dist', 'preload', 'index.cjs')}`, 'yarn build:ts');
-  }
+  checkPreloads(appDir);
 
   return { nativeDir, runtimeFiles, cudaIncludeDir, wwwRoot, appDir };
 }

@@ -6,6 +6,8 @@ import { LiveDot, type LiveDotProps } from '../components/arc-x/live-dot/live-do
 import { Badge } from '../components/arc/badge/badge';
 import { Button } from '../components/arc/button/button';
 import { Popover, PopoverContent, PopoverTrigger } from '../components/arc/popover/popover';
+import { showMeHowAction, useShowMeHow } from '../components/onepassword-switch-guide';
+import { DashboardApiError } from '../lib/api';
 import { getTransportUp, subscribeConnection } from '../lib/connection';
 import { errMessage } from '../lib/errors';
 import {
@@ -113,6 +115,7 @@ interface HostSwitcherViewProps {
 function HostSwitcherView({ remote, pathname, search, navigate, onRefresh }: HostSwitcherViewProps): ReactElement {
   const [open, setOpen] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const howTo = useShowMeHow();
 
   const summary = pillSummary(remote);
   const head = headerLabel(remote);
@@ -136,7 +139,11 @@ function HostSwitcherView({ remote, pathname, search, navigate, onRefresh }: Hos
         if (safe !== null) navigate(safe);
       }
     } catch (err) {
-      toast.error('Could not switch host', { description: errMessage(err) });
+      const linkOff = howTo && err instanceof DashboardApiError && err.reason === 'link-off';
+      toast.error('Could not switch host', {
+        description: errMessage(err),
+        ...(linkOff ? { action: showMeHowAction(() => void switchTarget(mode, hostId)) } : {}),
+      });
     } finally {
       setBusyKey(null);
     }

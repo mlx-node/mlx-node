@@ -51,6 +51,32 @@ describe('ConversationQueue', () => {
     expect(queue.edit('gone', 'x')).toBe(false);
   });
 
+  // Mutation: `setEditing` drops `peer`, or an end of the edit leaves its mark → the stream's end reads it wrong.
+  it('knows an open edit a paired peer opened until that edit ends, whichever way it ends', () => {
+    const queue = new ConversationQueue();
+    const a = queue.add(row('a'))!;
+    const b = queue.add(row('b'))!;
+    queue.setEditing(a.id, true);
+    expect(queue.peerEditing).toBe(false);
+    const ends: Array<(id: string) => void> = [
+      (id) => queue.setEditing(id, false),
+      (id) => queue.edit(id, 'new'),
+      () => queue.endEdits(),
+    ];
+    for (const end of ends) {
+      queue.setEditing(b.id, true, true);
+      expect(queue.peerEditing).toBe(true);
+      end(b.id);
+      expect(queue.peerEditing).toBe(false);
+    }
+    queue.setEditing(b.id, true, true);
+    queue.remove(b.id);
+    expect(queue.peerEditing).toBe(false);
+    queue.setEditing(a.id, true, true);
+    queue.clear();
+    expect(queue.peerEditing).toBe(false);
+  });
+
   it('holds: the first hold stays, an empty queue takes none, the last row out ends it, release gives the list back', () => {
     const queue = new ConversationQueue();
     expect(queue.holdFor({ why: 'stopped' })).toBe(false);
@@ -167,6 +193,25 @@ describe('ConversationQueue', () => {
     });
     expect(queue.stored()[0]!.attachments).toEqual([{ kind: 'file', name: 'build.log', text: 'line one\n' }]);
   });
+
+  // Mutation: `stored()` drops `unlinkedOnly` → a peer's row comes back as this device's after a restart.
+  it("a paired peer's row, words or Send next make rows the peer's, and the store keeps it", () => {
+    const queue = new ConversationQueue();
+    const typed = queue.add(row('the peer typed it', { unlinkedOnly: true }))!;
+    const mine = queue.add(row('mine'))!;
+    const edited = queue.add(row('mine too'))!;
+    queue.edit(mine.id, 'still mine');
+    expect(queue.edit(edited.id, 'the peer words', true)).toBe(true);
+    expect(queue.stored().map((r) => r.unlinkedOnly)).toEqual([true, undefined, true]);
+    expect(queue.peerReleased()).toBe(true);
+    expect(queue.peerReleased()).toBe(false);
+    expect(queue.stored().map((r) => [r.id, r.unlinkedOnly])).toEqual([
+      [typed.id, true],
+      [mine.id, true],
+      [edited.id, true],
+    ]);
+    expect(new ConversationQueue(queue.stored()).next()).toMatchObject({ id: typed.id, unlinkedOnly: true });
+  });
 });
 
 describe('the composer store', () => {
@@ -228,6 +273,8 @@ describe('the composer store', () => {
           { id: 'bad id!', text: 'x', attachments: [], queuedAt: 5 },
           { id: 'r6', text: 'x', attachments: [], queuedAt: 'now' },
           { id: 'r7', text: 'x', attachments: [], plan: 'yes', queuedAt: 7 },
+          { id: 'r13', text: 'x', attachments: [], unlinkedOnly: false, queuedAt: 13 },
+          { id: 'r14', text: 'x', attachments: [], unlinkedOnly: 'yes', queuedAt: 14 },
           good(1),
           good(8),
           good(9),
@@ -240,6 +287,8 @@ describe('the composer store', () => {
     expect(record.queue.map((r) => r.id)).toEqual(['r1', 'r8', 'r9', 'r10', 'r11']);
     expect(readComposerRecord('not json')).toEqual({ queue: [] });
     expect(readComposerRecord('{"queue":3}')).toEqual({ queue: [] });
+    const peer = { id: 'p1', text: 'from the peer', attachments: [], queuedAt: 1, unlinkedOnly: true };
+    expect(readComposerRecord(JSON.stringify({ queue: [peer] })).queue).toEqual([peer]);
   });
 
   it('the thinking level and the rows share the file: each write keeps the other, the file goes with neither', async () => {

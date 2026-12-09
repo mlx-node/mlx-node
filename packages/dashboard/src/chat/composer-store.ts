@@ -30,6 +30,7 @@ function rowOf(value: unknown): QueueRow | null {
   if (typeof r.queuedAt !== 'number' || !Number.isFinite(r.queuedAt)) return null;
   if (!Array.isArray(r.attachments)) return null;
   if (r.plan !== undefined && typeof r.plan !== 'boolean') return null;
+  if (r.unlinkedOnly !== undefined && r.unlinkedOnly !== true) return null;
   try {
     const text = checkText(r.text);
     const attachments = checkAttachments(r.attachments, text) ?? [];
@@ -39,6 +40,7 @@ function rowOf(value: unknown): QueueRow | null {
       attachments,
       ...(r.plan === undefined ? {} : { plan: r.plan }),
       queuedAt: r.queuedAt,
+      ...(r.unlinkedOnly === true ? { unlinkedOnly: true as const } : {}),
     };
   } catch {
     return null;
