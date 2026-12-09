@@ -6838,7 +6838,7 @@ function isBrowserToolName(name: string): boolean {
 /** One ledger add of a browser result, live or replayed. */
 function learnBrowser(ledger: AddressLedger, add: LedgerAdd): void {
   if ('url' in add) ledger.addPageUrl(add.url);
-  else ledger.addPageText(add.text);
+  else ledger.addBrowserText(add.text);
 }
 
 /** Child session ids referenced by subagent rows or subagent wakes in `entries`. */

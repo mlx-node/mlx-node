@@ -73,6 +73,45 @@ export function scanAddresses(text: string): string[] {
 }
 
 /**
+ * The index of the `)` that ends a Markdown link destination starting at `at` (just after its `](`), parentheses inside
+ * it balanced as CommonMark reads them; null when white space, `<`, `>`, `"`, back-tick or the end comes first.
+ */
+function linkEnd(text: string, at: number): number | null {
+  let depth = 0;
+  for (let i = at; i < text.length; i++) {
+    const ch = text[i]!;
+    if (isAddressEnd(ch)) return null;
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      if (depth === 0) return i;
+      depth--;
+    }
+  }
+  return null;
+}
+
+/**
+ * The addresses of a browser read's Markdown, in text order: each `http(s)` link destination (`[text](dest)`) exactly
+ * as written, since the tab goes to that one, and every other address by the rule of {@link scanAddresses}.
+ */
+export function scanLinkedAddresses(text: string): string[] {
+  const found: string[] = [];
+  let from = 0;
+  let at = text.indexOf('](');
+  while (at !== -1) {
+    const start = at + 2;
+    const end = text.startsWith('http://', start) || text.startsWith('https://', start) ? linkEnd(text, start) : null;
+    if (end !== null) {
+      found.push(...scanAddresses(text.slice(from, at)), text.slice(start, end));
+      from = end + 1;
+    }
+    at = text.indexOf('](', end === null ? start : end + 1);
+  }
+  found.push(...scanAddresses(text.slice(from)));
+  return found;
+}
+
+/**
  * `text` without the word it starts with (`head`) or ends with (`tail`), a word being a run up to an address end: a
  * cut there may have split an address, and the part would read as one the text never held.
  */
@@ -189,6 +228,11 @@ export class AddressLedger {
   /** The addresses in the text of one parsed page result. */
   addPageText(text: string): void {
     for (const address of scanAddresses(text)) this.add(address);
+  }
+
+  /** The addresses in the body of one browser read ({@link scanLinkedAddresses}). */
+  addBrowserText(text: string): void {
+    for (const address of scanLinkedAddresses(text)) this.add(address);
   }
 
   /** The normal forms, in the order they were added. */

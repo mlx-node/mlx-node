@@ -9,6 +9,7 @@ import {
   renameSyncWithWinRetry,
   scanAddresses,
   scanBareHosts,
+  scanLinkedAddresses,
   writeLedgerFile,
 } from '../src/chat/agent/address-ledger.js';
 import { readWebToolResult, applyWebResult } from '../src/chat/agent/web-results.js';
@@ -67,6 +68,35 @@ describe('scanAddresses', () => {
     expect(scanAddresses('(see https://x.com/a)')).toEqual(['https://x.com/a)', 'https://x.com/a']);
     expect(scanAddresses('(see https://x.com/a).')).toEqual(['https://x.com/a).', 'https://x.com/a']);
     expect(scanAddresses('read https://x.com/a). next')).toEqual(['https://x.com/a).', 'https://x.com/a']);
+  });
+});
+
+describe('scanLinkedAddresses', () => {
+  it('R10 H-3: takes a Markdown link destination exactly as written, parentheses inside it balanced, and the rest by the prose rule', () => {
+    expect(scanLinkedAddresses('[Next](https://docs.example/next?q=ready!) and [v](https://d.example/v1.)')).toEqual([
+      'https://docs.example/next?q=ready!',
+      'https://d.example/v1.',
+    ]);
+    expect(scanLinkedAddresses('[Mercury](https://en.wikipedia.org/wiki/Mercury_(planet)).')).toEqual([
+      'https://en.wikipedia.org/wiki/Mercury_(planet)',
+    ]);
+    expect(scanLinkedAddresses('[https://a.example/x](https://a.example/x) see https://b.example/y.')).toEqual([
+      'https://a.example/x',
+      'https://a.example/x',
+      'https://b.example/y.',
+      'https://b.example/y',
+    ]);
+    // No closing `)` before white space or the end: not a link, so the prose rule reads it.
+    expect(scanLinkedAddresses('[x](https://c.example/a b) [y](https://c.example/z')).toEqual(
+      scanAddresses('[x](https://c.example/a b) [y](https://c.example/z'),
+    );
+    expect(scanLinkedAddresses('[x](/relative) https://c.example/q!')).toEqual([
+      'https://c.example/q!',
+      'https://c.example/q',
+    ]);
+    const ledger = new AddressLedger();
+    ledger.addBrowserText('[Next](https://docs.example/next?q=ready!)');
+    expect(ledger.members()).toEqual(['https://docs.example/next?q=ready!']);
   });
 });
 

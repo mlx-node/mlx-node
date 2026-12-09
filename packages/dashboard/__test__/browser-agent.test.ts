@@ -2738,3 +2738,96 @@ describe('a screenshot result as the agent keeps it', () => {
     }
   });
 });
+
+describe('read links in the address ledger', () => {
+  it('R10 H-3: a read learns each link exactly as shown, live and on reload: paths, queries and fragments ending in ) ! . , ?', async () => {
+    const LINKS = [
+      'https://docs.example/next?q=ready!',
+      'https://docs.example/v1.',
+      'https://docs.example/a,b,',
+      'https://docs.example/faq#why?',
+      'https://en.wikipedia.org/wiki/Mercury_(planet)',
+      'https://docs.example/q?x=(1)',
+    ];
+    const ALTERED = [
+      'https://docs.example/next?q=ready',
+      'https://docs.example/next?q=ready!)',
+      'https://docs.example/v1',
+      'https://docs.example/a,b',
+      'https://docs.example/q?x=(1',
+    ];
+    const PROSE = 'https://docs.example/plain';
+    const page = {
+      url: 'https://docs.example/start',
+      title: 'Start',
+      loading: false,
+      newDocument: true,
+      urlChanged: true,
+      titleChanged: true,
+      target: null,
+      picked: null,
+      pressed: null,
+      stayed: false,
+      events: [],
+    };
+    const anchors = LINKS.map((href, i) => `<li><a href="${href}">Link ${String(i)}</a></li>`).join('');
+    const html = `<main><p>${'Docs for the next release. '.repeat(10)}</p><ul>${anchors}</ul><p>Also see ${PROSE}.</p></main>`;
+    const main: BrowserControl = {
+      call: () =>
+        answered({
+          ok: true,
+          page,
+          walk: null,
+          read: { html, text: '', base: page.url, htmlCut: false, textCut: false },
+          image: null,
+        }),
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const { source, log } = fakeBrowser();
+    const fake = await browserFake({ browser: source, scenario: () => chatScenario([{ match: '', steps: END }]) });
+    const service = new BrowserService({ dir: '/nowhere', control: main });
+    service.attach({
+      session: () => null,
+      allowsOpen: () => true,
+      ledgerAdd: (key, add) => fake.host.browserLedgerAdd(key, add),
+      holdCap: () => {},
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL });
+      const read = await service.run(
+        {
+          key: log.issued[0]!,
+          mode: 'chat',
+          conv: sessionId,
+          owner: 't1',
+          origin: null,
+          tab: null,
+          gen: 0,
+          call: { tool: 'browser_read', offset: 0, find: null },
+        },
+        new AbortController().signal,
+      );
+      for (const link of LINKS) expect(read.text).toContain(`](${link})`);
+      const tool: TranscriptEntry = {
+        kind: 'tool',
+        ts: 2,
+        id: 'c1',
+        name: 'mlx_browser__browser_read',
+        title: 'browser_read',
+        status: 'completed',
+        output: read.text,
+      };
+      const reloaded = 'reloaded-links';
+      await fake.host.startTurn(reloaded, 'go on', { modelId: MODEL, entries: [tool] }).done;
+      for (const ledger of [fake.host.ledger(sessionId)!, fake.host.ledger(reloaded)!]) {
+        for (const link of [...LINKS, PROSE]) expect(ledger.allowsBrowserOpen(link)).toBe(true);
+        for (const altered of ALTERED) expect(ledger.allowsBrowserOpen(altered)).toBe(false);
+      }
+      expect(fake.host.ledger(reloaded)!.members().sort()).toEqual(fake.host.ledger(sessionId)!.members().sort());
+    } finally {
+      await service.close();
+      await fake.close();
+    }
+  });
+});
