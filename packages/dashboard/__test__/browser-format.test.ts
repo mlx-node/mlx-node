@@ -480,6 +480,24 @@ describe('browser format: changed', () => {
     const parsed = parseBrowserResultText(text);
     expect(parsed?.kind === 'page' ? parseBrowserDid(parsed.did) : null).toEqual(did);
   });
+
+  it('R24 M-2: a pick in a list select keeps the listbox role MAIN named, not combobox', () => {
+    const pick: BrowserCall = { tool: 'browser_type', ref: 'e4', text: 'plum', press: null };
+    const both = facts({ picked: 'Plum', target: { ref: 4, role: 'listbox', name: 'Fruits' } });
+    const did = didFor(pick, both, () => null);
+    expect(did).toMatchObject({ kind: 'picked', option: 'Plum', ref: 4, role: 'listbox', name: 'Fruits' });
+    const text = pageText({
+      did,
+      facts: both,
+      walk: walk([]),
+      prev: null,
+      newSince: null,
+      offset: 0,
+      find: null,
+      maxBytes: ACT_LIST_MAX_BYTES,
+    }).text;
+    expect(text).toContain('did: picked "Plum" in [e4] listbox "Fruits"');
+  });
 });
 
 /** A paragraph of texts and links ({@link a}). */

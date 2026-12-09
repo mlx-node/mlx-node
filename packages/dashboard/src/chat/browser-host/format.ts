@@ -341,7 +341,7 @@ export function didFor(call: BrowserCall, facts: PageFacts, refs: (ref: number) 
     case 'browser_type': {
       const t = target(call.ref);
       if (facts.picked !== null) {
-        return { kind: 'picked', option: facts.picked, ...t, role: 'combobox', pressed: facts.pressed };
+        return { kind: 'picked', option: facts.picked, ...t, pressed: facts.pressed };
       }
       let chars = 0;
       for (const _ of call.text) chars += 1;
