@@ -889,4 +889,70 @@ describe('page agent keys', () => {
     });
     expect(got).toEqual(cases);
   });
+
+  /** `scrolled()`: the page scrolls the fallback made, as `by` or `to` with their top. */
+  function scrolls(p: ReturnType<typeof page>) {
+    const seen: string[] = [];
+    const w = p.win as unknown as { scrollBy(o: ScrollToOptions): void; scrollTo(o: ScrollToOptions): void };
+    w.scrollBy = (o) => seen.push(`by:${Math.sign(o.top ?? 0)}`);
+    w.scrollTo = (o) => seen.push(`to:${o.top}`);
+    return () => seen;
+  }
+
+  it('R10 M2: a cancelled key press keeps a button and a form from Enter, as a real Enter (probed on Electron 45.5.0)', () => {
+    const button = clicks('<button id="t">Send</button>');
+    button.el.addEventListener('keypress', (event) => event.preventDefault());
+    button.agent.pageKey(pageKeyOf('Enter'));
+    expect(button.clicks()).toBe(0);
+    const { agent, q, submits } = form('<form><input id="q"><button>Search</button></form>');
+    q('#q').addEventListener('keypress', (event) => {
+      if ((event as KeyboardEvent).key === 'Enter') event.preventDefault();
+    });
+    q('#q').focus();
+    expect(agent.pageKey(pageKeyOf('Enter'))).toEqual({ done: 'keys' });
+    expect(submits).toEqual([]);
+  });
+
+  it('R10 M2: a cancelled key up keeps a button from Space, and scrolls nothing (probed on Electron 45.5.0)', () => {
+    const button = clicks('<button id="t">Send</button>');
+    const scrolled = scrolls(button);
+    button.el.addEventListener('keyup', (event) => event.preventDefault());
+    button.agent.pageKey(pageKeyOf('Space'));
+    expect(button.clicks()).toBe(0);
+    expect(scrolled()).toEqual([]);
+  });
+
+  it('R10 M2: Space scrolls the page from a custom control but not from a date, time or file field; PageDown and End not from a range (probed on Electron 45.5.0)', () => {
+    const cases: Array<[string, 'Space' | 'PageDown' | 'End', string[]]> = [
+      ['<div id="t" role="button" tabindex="0">b</div>', 'Space', ['by:1']],
+      ['<a id="t" href="/x">a</a>', 'Space', ['by:1']],
+      ['<input id="t" type="date">', 'Space', []],
+      ['<input id="t" type="time">', 'Space', []],
+      ['<input id="t" type="file">', 'Space', []],
+      ['<input id="t" type="range">', 'PageDown', []],
+      ['<input id="t" type="range">', 'End', []],
+      ['<input id="t" type="date">', 'PageDown', ['by:1']],
+      ['<button id="t">b</button>', 'PageDown', ['by:1']],
+    ];
+    const got = cases.map(([html, key]) => {
+      const p = clicks(html);
+      const scrolled = scrolls(p);
+      p.agent.pageKey(pageKeyOf(key));
+      return [html, key, scrolled()];
+    });
+    expect(got).toEqual(cases);
+  });
+
+  it('R10 M2: Tab keeps the focus where the page cancels its key down, as a focus trap does (probed on Electron 45.5.0)', () => {
+    const { agent, q, doc } = page('<div id="trap" tabindex="0">trap</div><div id="after" tabindex="0">after</div>');
+    const seen: string[] = [];
+    q('#trap').addEventListener('keydown', (event) => {
+      seen.push(`down:${(event as KeyboardEvent).key}`);
+      if ((event as KeyboardEvent).key === 'Tab') event.preventDefault();
+    });
+    q('#trap').focus();
+    agent.pageKey(pageKeyOf('Tab'));
+    expect(doc.activeElement?.id).toBe('trap');
+    expect(seen).toEqual(['down:Tab']);
+  });
 });
