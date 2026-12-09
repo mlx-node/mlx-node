@@ -556,6 +556,23 @@ describe('page agent read', () => {
     expect(open).toContain('text:Second');
   });
 
+  it('R19 M1: keeps the white space between flex items, which Chromium lays out with no box, so their words do not join', () => {
+    const { agent, doc, state } = page(
+      `<p>${NOTES}</p><div id="row"><span>Home</span> <a href="/about">About</a></div>`,
+    );
+    // Probed on Electron 45.5.0: a Range over white space between flex, grid or block items has no client rect.
+    state.unlaid.add(doc.querySelector('#row')!.childNodes[1]!);
+    const steps = stepsOf(agent.read());
+    expect(steps.slice(steps.indexOf('text:Home'))).toEqual([
+      'text:Home',
+      'text: ',
+      'link:https://example.com/about',
+      'text:About',
+      'unlink',
+      'close:div',
+    ]);
+  });
+
   it('reads the first main part, else the first article, else the body; a part with too little text gives the body', () => {
     const body = (part: string): string => `<p>Header ${NOTES}</p>${part}<p>Tail</p>`;
     const texts = (html: string): string[] =>

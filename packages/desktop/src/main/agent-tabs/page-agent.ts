@@ -351,6 +351,11 @@ export function pageAgent(
     return code === 32 || (code >= 9 && code <= 13) || code === 0xa0 || code === 0x2028 || code === 0x2029;
   }
 
+  function blank(text: string): boolean {
+    for (let i = 0; i < text.length; i += 1) if (!isSpace(text.charCodeAt(i))) return false;
+    return true;
+  }
+
   /** White space runs become one space, the ends are trimmed, and the text is cut at `max` characters. */
   function squash(text: string | null | undefined, max: number): string {
     if (text === null || text === undefined) return '';
@@ -1847,11 +1852,12 @@ export function pageAgent(
 
   /**
    * The page as steps for the Control Panel's Markdown, from the live flat tree as this world sees it: each text node
-   * Chromium lays out, the start and end of each {@link READ_TAGS} element, and each HTML `a` with an `href` as this
-   * world's `href` getter reads it, the address the tab goes to. An element of {@link READ_SKIP}, or one not shown, is
-   * left out with all inside it; so are closed shadow roots, frames, and what a `content-visibility: hidden` part (a
-   * closed details past its summary, `hidden=until-found`) skips. The steps are those of the first main part (`main`
-   * or `role="main"`), else the first `article`, else the body; one with too little text gives the body's.
+   * Chromium lays out (white space where its parent lays out), the start and end of each {@link READ_TAGS} element,
+   * and each HTML `a` with an `href` as this world's `href` getter reads it, the address the tab goes to. An element of
+   * {@link READ_SKIP}, or one not shown, is left out with all inside it; so are closed shadow roots, frames, and what a
+   * `content-visibility: hidden` part (a closed details past its summary, `hidden=until-found`) skips. The steps are
+   * those of the first main part (`main` or `role="main"`), else the first `article`, else the body; one with too
+   * little text gives the body's.
    */
   function read(): PageRead {
     const steps: ReadStep[] = [];
@@ -1950,8 +1956,9 @@ export function pageAgent(
           summary = false;
         }
         if (child !== null) visit(child, here);
-        else if (node.nodeType === 3 && node.nodeValue !== null && node.nodeValue !== '' && here && m.laid(node)) {
-          pushText(node.nodeValue);
+        else if (node.nodeType === 3 && node.nodeValue !== null && node.nodeValue !== '' && here) {
+          // White space between flex, grid or block items has no box, and holds the space between their words.
+          if (blank(node.nodeValue) || m.laid(node)) pushText(node.nodeValue);
         }
       }
       if (part !== null) {
