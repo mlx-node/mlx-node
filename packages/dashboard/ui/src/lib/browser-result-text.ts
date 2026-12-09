@@ -619,24 +619,40 @@ function isNetError(text: string): boolean {
 }
 
 const TOO_LONG_HEAD = 'the field takes at most ';
-const TOO_LONG_MIDDLE = ' characters; the text has ';
+const TOO_SHORT_HEAD = 'the field takes at least ';
+const LENGTH_MIDDLE = ' characters; the text has ';
+
+/** The two counts of `<head><limit> characters; the text has <length>`; null when the reason is not that form. */
+function lengthCounts(reason: string, head: string): { limit: number; length: number } | null {
+  if (!reason.startsWith(head)) return null;
+  const limitDigits = digitsAt(reason, head.length);
+  const at = head.length + limitDigits.length;
+  if (!reason.startsWith(LENGTH_MIDDLE, at)) return null;
+  const limit = readCount(limitDigits);
+  const length = readCount(reason.slice(at + LENGTH_MIDDLE.length));
+  return limit === null || length === null ? null : { limit, length };
+}
 
 /** MAIN's `textTooLongReason(max, length)`: a text longer than the field's `maxlength`, so `length` is over `max`. */
 function isTooLongReason(reason: string): boolean {
-  if (!reason.startsWith(TOO_LONG_HEAD)) return false;
-  const maxDigits = digitsAt(reason, TOO_LONG_HEAD.length);
-  const at = TOO_LONG_HEAD.length + maxDigits.length;
-  if (!reason.startsWith(TOO_LONG_MIDDLE, at)) return false;
-  const max = readCount(maxDigits);
-  const length = readCount(reason.slice(at + TOO_LONG_MIDDLE.length));
-  return max !== null && length !== null && length > max;
+  const counts = lengthCounts(reason, TOO_LONG_HEAD);
+  return counts !== null && counts.length > counts.limit;
+}
+
+/**
+ * MAIN's `textTooShortReason(min, length)`: a text shorter than the field's `minlength`, so `length` is under `min`;
+ * never empty, as `minlength` does not check an empty value.
+ */
+function isTooShortReason(reason: string): boolean {
+  const counts = lengthCounts(reason, TOO_SHORT_HEAD);
+  return counts !== null && counts.length >= 1 && counts.length < counts.limit;
 }
 
 /** Whether `reason` is one the code may carry. */
 export function isBrowserReason(code: BrowserErrorCode, reason: string): boolean {
   if (BROWSER_ERROR_REASONS[code]?.includes(reason) === true) return true;
   if (code === 'load-failed') return isNetError(reason);
-  if (code === 'not-editable') return isTooLongReason(reason);
+  if (code === 'not-editable') return isTooLongReason(reason) || isTooShortReason(reason);
   if (code === 'not-clickable' && reason.startsWith('covered by ')) {
     const target = readTarget(reason, 'covered by '.length);
     return (
