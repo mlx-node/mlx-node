@@ -159,6 +159,101 @@ function rawTextClose(html: string, from: number, name: string): number {
   return html.length;
 }
 
+/**
+ * The elements whose content a browser's HTML parser takes as text, never as markup (an agent tab runs scripts, so
+ * `noscript` too); MAIN's `outerHTML` writes that text back as it was, so it may hold what looks like tags and links.
+ */
+const RAW_TEXT = new Set([
+  'script',
+  'style',
+  'textarea',
+  'title',
+  'xmp',
+  'iframe',
+  'noembed',
+  'noframes',
+  'noscript',
+  'plaintext',
+]);
+/** Raw-text elements a browser shows (as their text); the others it never draws. */
+const RAW_TEXT_SHOWN = new Set(['textarea', 'xmp', 'plaintext']);
+
+/** `name` at `at`, any case, then white space, `/` or `>`: the HTML tokenizer's check for an end tag of `name`. */
+function nameAt(html: string, at: number, name: string): boolean {
+  for (let i = 0; i < name.length; i++) {
+    const code = html.charCodeAt(at + i);
+    if ((code >= 0x41 && code <= 0x5a ? code + 0x20 : code) !== name.charCodeAt(i)) return false;
+  }
+  const next = html.charCodeAt(at + name.length);
+  return asciiSpace(next) || next === 0x2f || next === 0x3e;
+}
+
+/**
+ * Where script text from `from` ends, by the tokenizer's script data states: at the first `</script`, except that
+ * inside `<!--` … `-->` a `<script` start makes the next `</script` end only that inner one.
+ */
+function scriptDataClose(html: string, from: number): number {
+  /** 0: script data; 1: inside `<!--`; 2: inside `<!--` past a `<script` start. */
+  let state = 0;
+  let at = from;
+  while (at < html.length) {
+    if (state === 0) {
+      at = html.indexOf('<', at);
+      if (at === -1) return html.length;
+    }
+    const code = html.charCodeAt(at);
+    if (code === 0x2d) {
+      if (html.startsWith('-->', at)) {
+        state = 0;
+        at += 3;
+      } else at += 1;
+      continue;
+    }
+    if (code !== 0x3c) {
+      at += 1;
+      continue;
+    }
+    const end = html.charCodeAt(at + 1) === 0x2f && nameAt(html, at + 2, 'script');
+    if (end && state !== 2) return at;
+    if (state === 0 && html.startsWith('<!--', at)) {
+      state = 1;
+      at += 2;
+    } else if (state === 1 && nameAt(html, at + 1, 'script')) {
+      state = 2;
+      at += 7;
+    } else if (end) {
+      state = 1;
+      at += 8;
+    } else at += 1;
+  }
+  return html.length;
+}
+
+/**
+ * A browser read: where the content of the raw-text element `name` that starts at `from` ends (`close`), and where its
+ * end tag ends (`next`), by the HTML tokenizer's rule: at the first `</name` followed by white space, `/` or `>`;
+ * script by {@link scriptDataClose}; `plaintext` never. `work` counts the characters searched; past its budget nothing
+ * is searched and the element runs to the end. An end tag the reader cannot take apart ends the read there, cut.
+ */
+function rawTextSpan(html: string, from: number, name: string, work: Work): { close: number; next: number } {
+  if (name === 'plaintext' || overRead(work)) return { close: html.length, next: html.length };
+  let close = html.length;
+  if (name === 'script') close = scriptDataClose(html, from);
+  else {
+    for (let open = html.indexOf('</', from); open !== -1; open = html.indexOf('</', open + 2)) {
+      if (nameAt(html, open + 2, name)) {
+        close = open;
+        break;
+      }
+    }
+  }
+  work.reads += close - from;
+  if (close === html.length) return { close, next: close };
+  const tag = tagAt(html, close, true, work);
+  if (tag === null) work.cut = true;
+  return { close, next: tag?.end ?? html.length };
+}
+
 function entityCodePoint(text: string): number | null {
   const hex = text[0] === 'x' || text[0] === 'X';
   const digits = text.slice(hex ? 1 : 0);
@@ -524,7 +619,7 @@ interface Container {
   end: number;
 }
 
-function containers(html: string, work: Work): Container[] {
+function containers(html: string, work: Work, browser: boolean): Container[] {
   const found: Container[] = [];
   let level = 0;
   let at = 0;
@@ -546,12 +641,17 @@ function containers(html: string, work: Work): Container[] {
       at = start + 1;
       continue;
     }
+    if (browser && !tag.closing && RAW_TEXT.has(tag.name)) {
+      at = rawTextSpan(html, tag.end, tag.name, work).next;
+      continue;
+    }
     if (!tag.closing && SKIP.has(tag.name)) {
       if (VOID.has(tag.name)) {
         at = tag.end;
         continue;
       }
-      at = matchingClose(html, tag.end, tag.name, level, work)?.end ?? rawTextEnd(html, tag.end, tag.name, work);
+      at =
+        matchingClose(html, tag.end, tag.name, level, work, browser)?.end ?? rawTextEnd(html, tag.end, tag.name, work);
       continue;
     }
     if (tag.closing) level = Math.max(0, level - 1);
@@ -563,7 +663,7 @@ function containers(html: string, work: Work): Container[] {
         end: html.length,
       };
       found.push(container);
-      const close = matchingClose(html, tag.end, tag.name, level, work);
+      const close = matchingClose(html, tag.end, tag.name, level, work, browser);
       if (close !== null) container.end = close.start;
     }
     if (!tag.closing && !VOID.has(tag.name)) level += 1;
@@ -572,12 +672,14 @@ function containers(html: string, work: Work): Container[] {
   return found;
 }
 
+/** `browser`: a raw-text element inside ends only by {@link rawTextSpan}; `name` is never one. */
 function matchingClose(
   html: string,
   from: number,
   name: string,
   baseLevel: number,
   work: Work,
+  browser: boolean,
 ): { start: number; end: number } | null {
   let depth = 1;
   let level = baseLevel;
@@ -590,13 +692,18 @@ function matchingClose(
       at = start + 1;
       continue;
     }
+    if (browser && !tag.closing && RAW_TEXT.has(tag.name)) {
+      at = rawTextSpan(html, tag.end, tag.name, work).next;
+      continue;
+    }
     if (tag.name === name && !VOID.has(name)) {
       depth += tag.closing ? -1 : 1;
       if (depth === 0) return { start, end: tag.end };
     }
     if (tag.closing && level === baseLevel) return { start, end: tag.end };
     if (!tag.closing && SKIP.has(tag.name) && tag.name !== name && !VOID.has(tag.name)) {
-      at = matchingClose(html, tag.end, tag.name, level, work)?.end ?? rawTextEnd(html, tag.end, tag.name, work);
+      at =
+        matchingClose(html, tag.end, tag.name, level, work, browser)?.end ?? rawTextEnd(html, tag.end, tag.name, work);
       continue;
     }
     if (tag.closing) level = Math.max(0, level - 1);
@@ -641,14 +748,21 @@ function scan(
       continue;
     }
     if (!tag.closing && tag.name === 'title') {
-      const close = rawTextEnd(html, tag.end, 'title');
+      const span = browser === null ? null : rawTextSpan(html, tag.end, 'title', work);
+      const close = span?.close ?? rawTextEnd(html, tag.end, 'title');
       title = decodeHtmlEntities(html.slice(tag.end, close)).replace(/\s+/gu, ' ').trim();
-      at = close;
+      at = span?.next ?? close;
+      continue;
+    }
+    if (browser !== null && !tag.closing && RAW_TEXT.has(tag.name)) {
+      const span = rawTextSpan(html, tag.end, tag.name, work);
+      if (RAW_TEXT_SHOWN.has(tag.name)) blocks.add(html.slice(tag.end, Math.min(span.close, end)));
+      at = span.next;
       continue;
     }
     if (SKIP.has(tag.name)) {
       if (!tag.closing && !VOID.has(tag.name)) {
-        const close = matchingClose(html, tag.end, tag.name, 0, work);
+        const close = matchingClose(html, tag.end, tag.name, 0, work, browser !== null);
         at = close?.end ?? rawTextEnd(html, tag.end, tag.name, work);
       } else at = tag.end;
       continue;
@@ -690,7 +804,7 @@ export function htmlTextWithCut(
     readsMax: Math.max(HTML_READS_MIN, html.length * HTML_READS_PER_CHAR),
     cut: false,
   };
-  const regions = containers(html, work);
+  const regions = containers(html, work, browser !== null);
   const chosen =
     regions.find((region) => region.name === 'main' || region.role) ??
     regions.find((region) => region.name === 'article');

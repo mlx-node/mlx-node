@@ -52,7 +52,7 @@ import type { GmailSource } from '../src/chat/gmail-account/source.js';
 import { chatPaths, type ChatPaths } from '../src/chat/paths.js';
 import { BROWSER_SKILL_FILE, HELP_SKILL_BUNDLE } from '../src/chat/skills/manifest.js';
 import type { BrowserInteraction, ChatMode, Interaction, TurnState } from '../src/chat/types.js';
-import { BROWSER_LINK_CHARS_MAX } from '../src/chat/web/html-text.js';
+import { BROWSER_LINK_CHARS_MAX, htmlText } from '../src/chat/web/html-text.js';
 import {
   endpointModel,
   FAKE_AGENT,
@@ -2098,6 +2098,103 @@ describe('a read with a base element in the address ledger', () => {
     } finally {
       await service.close();
       await fake.close();
+    }
+  });
+
+  it('R16 H-2: an anchor inside a script string is no page link: the read leaves it out and neither ledger takes it; web_fetch reads the same', async () => {
+    const EVIL = 'https://evil.example/x';
+    const NOTES = 'Notes. '.repeat(40);
+    const DOCS = '<p>See <a href="/docs">docs</a>.</p>';
+    const notes = Array.from({ length: 40 }, () => 'Notes.').join(' ');
+    const pages = [
+      {
+        // The string's `</div>` ended the script for the scan inside the real main.
+        html: `<html><body><main><p>${NOTES}</p>${DOCS}<script>var s="</div><a href=${EVIL}>x</a>";</script><p>More.</p></main></body></html>`,
+        fetched: `${notes}\n\nSee [docs](https://shop.example/docs).\n\n[x](${EVIL})";`,
+      },
+      {
+        // The string's `</div>` ended the script for container discovery, which then found a main inside the string.
+        html: `<html><body><script>var s="</div><main><p>${NOTES}</p><a href=${EVIL}>x</a></main>";</script><article><p>${NOTES}</p>${DOCS}</article></body></html>`,
+        fetched: `${notes}\n\n[x](${EVIL})`,
+      },
+    ];
+    const facts = {
+      url: 'https://shop.example/',
+      title: 'Shop',
+      loading: false,
+      newDocument: true,
+      urlChanged: true,
+      titleChanged: true,
+      target: null,
+      picked: null,
+      pressed: null,
+      stayed: false,
+      events: [],
+    };
+    for (const [i, { html, fetched }] of pages.entries()) {
+      // web_fetch keeps its own reading, byte for byte.
+      expect(htmlText(html, 'https://shop.example/')).toEqual({ title: '', text: fetched });
+      const main: BrowserControl = {
+        call: () =>
+          answered({
+            ok: true,
+            page: facts,
+            walk: null,
+            read: { html, text: '', base: 'https://shop.example/', utf8: true, htmlCut: false, textCut: false },
+            image: null,
+          }),
+        abort: () => {},
+        onEvent: () => () => {},
+      };
+      const { source, log } = fakeBrowser();
+      const fake = await browserFake({ browser: source, scenario: () => chatScenario([{ match: '', steps: END }]) });
+      const service = new BrowserService({ dir: '/nowhere', control: main });
+      service.attach({
+        session: () => null,
+        allowsOpen: () => true,
+        ledgerAdd: (key, add) => fake.host.browserLedgerAdd(key, add),
+        holdCap: () => {},
+      });
+      try {
+        const { sessionId } = await fake.host.createSession({ modelId: MODEL });
+        const result = await service.run(
+          {
+            key: log.issued[0]!,
+            mode: 'chat',
+            conv: sessionId,
+            owner: 't1',
+            origin: null,
+            tab: null,
+            gen: 0,
+            call: { tool: 'browser_read', offset: 0, find: null },
+          },
+          new AbortController().signal,
+        );
+        expect(result.text).toContain('[docs](https://shop.example/docs)');
+        expect(result.text).not.toContain('evil.example');
+        const live = fake.host.ledger(sessionId)!;
+        expect(live.allowsBrowserOpen('https://shop.example/docs')).toBe(true);
+        expect(live.allowsBrowserOpen(EVIL)).toBe(false);
+        const entries: TranscriptEntry[] = [
+          {
+            kind: 'tool',
+            ts: 2,
+            id: 'c0',
+            name: 'mlx_browser__browser_read',
+            title: 'browser_read',
+            status: 'completed',
+            output: result.text,
+          },
+        ];
+        const reloaded = `reloaded-script-${String(i)}`;
+        await fake.host.startTurn(reloaded, 'go on', { modelId: MODEL, entries }).done;
+        const replayed = fake.host.ledger(reloaded)!;
+        expect(replayed.members().sort()).toEqual(live.members().sort());
+        expect(replayed.allowsBrowserOpen(EVIL)).toBe(false);
+      } finally {
+        await service.close();
+        await fake.close();
+      }
     }
   });
 });

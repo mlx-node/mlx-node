@@ -725,20 +725,34 @@ describe('browser format: read', () => {
   const readBound = (html: string): number => 4 * Math.max(1_000_000, 16 * html.length) + 8 * html.length;
 
   it('R15 sweep H2: a tag that never closes is not read again from each < inside it past the read budget', () => {
-    // MAIN cut the HTML inside a script whose text reads as tags with no `>`.
-    const html = `<html><body><main><p>${'Notes. '.repeat(40)}</p><script>${'<a b='.repeat(4_000)}`;
-    const { value, reads } = withReads(() => htmlTextWithCut(html, 'https://example.com/', { utf8: true }));
-    expect(reads).toBeLessThan(readBound(html));
-    expect(value.cut).toBe(true);
-    expect('Notes. '.repeat(40).trim().startsWith(value.text)).toBe(true);
+    const notes = `<html><body><main><p>${'Notes. '.repeat(40)}</p>`;
+    // MAIN cut the HTML inside a script whose text reads as tags with no `>`: script text, read once to the end (R16
+    // H-2); and the same tags in an open tag, which the budget stops.
+    for (const [html, cut] of [
+      [`${notes}<script>${'<a b='.repeat(4_000)}`, false],
+      [`${notes}<div ${'<a b='.repeat(4_000)}`, true],
+    ] as const) {
+      const { value, reads } = withReads(() => htmlTextWithCut(html, 'https://example.com/', { utf8: true }));
+      expect(reads).toBeLessThan(readBound(html));
+      expect(value.cut).toBe(cut);
+      expect('Notes. '.repeat(40).trim().startsWith(value.text)).toBe(true);
+    }
   });
 
-  it('R15 sweep H2: raw text elements nested in each other with no end search the rest of the page no more than the read budget allows', () => {
-    const html = `<html><body><main><p>${'Notes. '.repeat(40)}</p>${'<style><script>'.repeat(1_500)}${'x'.repeat(1_000_000)}`;
-    const { value, reads } = withReads(() => htmlTextWithCut(html, 'https://example.com/', { utf8: true }));
-    expect(reads).toBeLessThan(readBound(html));
-    expect(value.cut).toBe(true);
-    expect('Notes. '.repeat(40).trim().startsWith(value.text)).toBe(true);
+  it('R15 sweep H2: elements nested in each other with no end search the rest of the page no more than the read budget allows', () => {
+    const notes = `<html><body><main><p>${'Notes. '.repeat(40)}</p>`;
+    // Raw text holds no elements, so the first one runs to the end (R16 H-2); skipped elements nest, and the budget
+    // stops their searches.
+    for (const [nested, cut] of [
+      ['<style><script>', false],
+      ['<nav><form>', true],
+    ] as const) {
+      const html = `${notes}${nested.repeat(1_500)}${'x'.repeat(1_000_000)}`;
+      const { value, reads } = withReads(() => htmlTextWithCut(html, 'https://example.com/', { utf8: true }));
+      expect(reads).toBeLessThan(readBound(html));
+      expect(value.cut).toBe(cut);
+      expect('Notes. '.repeat(40).trim().startsWith(value.text)).toBe(true);
+    }
   });
 
   it('R15 sweep H2: the ledger reads an address that ends in a long run of ) a bounded number of times', () => {
@@ -751,6 +765,45 @@ describe('browser format: read', () => {
     });
     expect(reads).toBeLessThan(40 * text.length);
     expect(ledger.has(ADDRESS)).toBe(true);
+  });
+
+  it('R16 H-2: every raw-text element of a browser read ends only at its own end tag: no tag or link inside it counts, in the scan or in finding the main part', () => {
+    const NOTES = `<p>${'Notes. '.repeat(40)}</p>`;
+    const DOCS = '<p>See <a href="/docs">docs</a>.</p>';
+    const fake = (name: string): string =>
+      `</div><main>${NOTES}<a href=https://evil.example/${name}>x</a></main></${name}x>`;
+    const hidden = ['script', 'style', 'title', 'iframe', 'noembed', 'noframes', 'noscript'];
+    const shown = ['textarea', 'xmp'];
+    const pages: Array<{ name: string; html: string; drawn: boolean }> = [];
+    for (const name of [...hidden, ...shown]) {
+      const drawn = shown.includes(name);
+      const element = `<${name}>${fake(name)}</${name.toUpperCase()}/>`;
+      pages.push({ name, drawn, html: `<html><body><main>${NOTES}${element}${DOCS}</main></body></html>` });
+      pages.push({ name, drawn, html: `<html><body>${element}<article>${NOTES}${DOCS}</article></body></html>` });
+    }
+    // Inside `<!--`, a `<script` start makes the next `</script>` end only that inner one.
+    const legacy = `<script><!--\ndocument.write('<script src="/ad.js"></script>');\ndocument.write('<a href="https://evil.example/legacy">ad</a>');\n//--></script>`;
+    pages.push({
+      name: 'legacy',
+      drawn: false,
+      html: `<html><body><main>${NOTES}${legacy}${DOCS}</main></body></html>`,
+    });
+    pages.push({
+      name: 'plaintext',
+      drawn: true,
+      html: `<html><body><main>${DOCS}${NOTES}<plaintext>${fake('plaintext')}${DOCS}`,
+    });
+    for (const { name, html, drawn } of pages) {
+      const text = readText(facts(), uncut(html, ''), 0, null);
+      expect(text, `${name}: ${html}`).toContain('[docs](https://example.com/docs)');
+      expect(text, name).not.toContain('](https://evil.example/');
+      // A browser draws a textarea, xmp or plaintext as its text, tags and all; that text holds the address.
+      if (!drawn) expect(text, name).not.toContain('evil.example');
+      const ledger = new AddressLedger();
+      for (const add of ledgerAdds(text)) if ('text' in add) ledger.addBrowserText(add.text, add.headCut);
+      expect(ledger.allowsBrowserOpen('https://example.com/docs')).toBe(true);
+      if (!drawn) expect(ledger.allowsBrowserOpen(`https://evil.example/${name}`), name).toBe(false);
+    }
   });
 
   it('uses the page text when the Markdown is short (a canvas app)', () => {
