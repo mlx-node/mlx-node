@@ -540,6 +540,8 @@ function heldCdp(
   answers: {
     point?: unknown;
     hits?: unknown;
+    /** The frame Chromium's hit test finds the target in. */
+    hitFrame?: string;
     keyTarget?: string | null;
     /** Where the focus is against the element `keyTarget` named; the test changes it as the page moves the focus. */
     keyStill?: 'focused' | 'blurred' | 'moved';
@@ -576,7 +578,7 @@ function heldCdp(
       return { cssLayoutViewport: view, cssVisualViewport: view };
     }
     if (method === 'Page.captureScreenshot') return { data: 'AAAA' };
-    if (method === 'DOM.getNodeForLocation') return { backendNodeId: 1, frameId: 'main' };
+    if (method === 'DOM.getNodeForLocation') return { backendNodeId: 1, frameId: answers.hitFrame ?? 'main' };
     if (method === 'DOM.resolveNode') return { object: { type: 'object', objectId: 'hit-1' } };
     if (method === 'Runtime.callFunctionOn') return { result: { value: answers.hits ?? point } };
     if (method === 'DOM.describeNode') {
@@ -5146,6 +5148,69 @@ describe('R13 P-3: a click is done only once its press and its release were both
       busy: false,
       outcome: 'unconfirmed',
     });
+  });
+});
+
+describe('R14 P-2: a click in a frame is done only once its press and release were acknowledged on that frame document', () => {
+  const isPress = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed';
+  const isRelease = (method: string, params: Record<string, unknown>): boolean =>
+    method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased';
+  const changes: Array<[string, (driver: ReturnType<typeof createDriver>) => void]> = [
+    [
+      'commits a new document',
+      (driver) => driver.message('Page.frameNavigated', { frame: { id: 'child', parentId: 'main', loaderId: 'L2' } }),
+    ],
+    ['goes to another site', (driver) => driver.message('Page.frameDetached', { frameId: 'child', reason: 'swap' })],
+  ];
+
+  /** Clicks with the `nth` command `held` takes held, and changes the frame before its answer goes. */
+  async function clickWhile(
+    held: (method: string, params: Record<string, unknown>) => boolean,
+    change: (driver: ReturnType<typeof createDriver>) => void,
+    nth = 1,
+  ) {
+    vi.useFakeTimers();
+    const { cdp, sent, hold } = heldCdp({ hitFrame: 'child' });
+    const count = (): number => sent.filter((s) => held(s.method, s.params)).length;
+    const ack = hold((method, params) => held(method, params) && count() === nth);
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const pending = driver.run(CLICK, fakeControl({ next: 9 }));
+    for (let i = 0; i < 100 && count() < nth; i += 1) {
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    expect(count()).toBe(nth);
+    change(driver);
+    ack();
+    await vi.advanceTimersByTimeAsync(20_000);
+    return { reply: await pending, sent };
+  }
+
+  for (const [name, change] of changes) {
+    it(`R14 P-2: a press in a same-origin frame that ${name} before its ack answers sent, not clicked, and sends no release`, async () => {
+      const { reply, sent } = await clickWhile(isPress, change);
+      expect(reply).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
+      expect(sent.some((s) => isRelease(s.method, s.params))).toBe(false);
+    });
+
+    it(`R14 P-2: a release in a same-origin frame that ${name} before its ack answers sent, not clicked`, async () => {
+      const { reply } = await clickWhile(isRelease, change);
+      expect(reply).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
+    });
+
+    it(`R14 P-2: a frame that ${name} during the last hit check gets no press, and nothing was done`, async () => {
+      const isHit = (method: string): boolean => method === 'DOM.getNodeForLocation';
+      const { reply, sent } = await clickWhile(isHit, change, 2);
+      expect(reply).toMatchObject({ ok: false, code: 'page-changed' });
+      expect(sent.some((s) => isPress(s.method, s.params))).toBe(false);
+    });
+  }
+
+  it('R14 P-2: a commit of another frame leaves the click done', async () => {
+    const { reply } = await clickWhile(isRelease, (driver) =>
+      driver.message('Page.frameNavigated', { frame: { id: 'ad', parentId: 'main', loaderId: 'L3' } }),
+    );
+    expect(reply).toMatchObject({ ok: true });
   });
 });
 
