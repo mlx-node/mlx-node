@@ -4882,6 +4882,11 @@ describe('RemoteManager: through Cloudflare', () => {
     relayOfSaved: () => string | undefined;
     pathOfSaved: () => string | null | undefined;
     leaveLan: () => void;
+    backOnLan: () => void;
+    /** Direct dials the Air made while on the LAN. */
+    directDials: () => number;
+    /** Ends every relay socket, as if Cloudflare dropped them. */
+    dropRelay: () => void;
   }> {
     const api = createFakeCloudflare();
     const relay = await startFakeRelay({ hostKey: newRelayKey(), accessKey: newRelayKey() });
@@ -4897,11 +4902,15 @@ describe('RemoteManager: through Cloudflare', () => {
       relayConnectSocket: viaRelay,
     });
     let away = false;
+    let directDials = 0;
     const client = await createPeerHarness('MacBook Air', bus, {
       cloudflare: { env: {} },
       relayConnectSocket: viaRelay,
-      connectDirect: (host, port, timeoutMs, signal) =>
-        away ? Promise.reject(new Error('No route to host')) : connectDirectTcp(host, port, timeoutMs, signal),
+      connectDirect: (host, port, timeoutMs, signal) => {
+        if (away) return Promise.reject(new Error('No route to host'));
+        directDials += 1;
+        return connectDirectTcp(host, port, timeoutMs, signal);
+      },
       ...air,
     });
     const { hostId } = await startHostSharing(studio, 'control', false);
@@ -4926,6 +4935,11 @@ describe('RemoteManager: through Cloudflare', () => {
       leaveLan: () => {
         away = true;
       },
+      backOnLan: () => {
+        away = false;
+      },
+      directDials: () => directDials,
+      dropRelay: () => relay.dropAll(),
     };
   }
 
@@ -5031,6 +5045,44 @@ describe('RemoteManager: through Cloudflare', () => {
     await startHostSharing(lan.studio, 'control', false);
     await waitFor(() => lan.air.manager.getState().active.status === 'connected', 5_000, 'the reconnect');
     expect(lan.pathOfSaved()).toBe('relay');
+  });
+
+  it('shows the path Remote Control connected through while it stays up, though a ping a minute later goes direct, and the new path once it reconnects', async () => {
+    // Relay frames go out on a short timer, so time runs on its own besides the jump to the ping.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], shouldAdvanceTime: true });
+    const lan = await pairOnLanUntilLeft({ reconnectBaseMs: 30, reconnectMaxMs: 60 });
+    const relayUrl = await lan.turnOnCloudflare();
+    await lan.connect('remote-control');
+    await settlePings();
+    await waitFor(() => lan.relayOfSaved() === relayUrl, 5_000, 'the saved host to hold the relay');
+    expect((await lan.air.manager.handleAction({ action: 'connect', payload: { mode: 'local' } })).ok).toBe(true);
+
+    lan.leaveLan();
+    await lan.connect('remote-control');
+    await settlePings();
+    expect(lan.pathOfSaved()).toBe('relay');
+
+    lan.backOnLan();
+    const sent = pings.calls.length;
+    const direct = lan.directDials();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(pings.calls).toHaveLength(sent + 1);
+    await settlePings();
+    expect(lan.directDials()).toBe(direct + 1);
+    expect(lan.air.manager.getState().active).toMatchObject({ mode: 'remote-control', status: 'connected' });
+    expect(lan.pathOfSaved()).toBe('relay');
+
+    const attached = lan.air.attachedRendererConnectors.length;
+    lan.dropRelay();
+    await waitFor(
+      () =>
+        lan.air.attachedRendererConnectors.length > attached &&
+        lan.air.manager.getState().active.status === 'connected',
+      5_000,
+      'the reconnect',
+    );
+    expect(lan.directDials()).toBeGreaterThan(direct + 1);
+    expect(lan.pathOfSaved()).toBe('direct');
   });
 
   interface RelayStepGate {

@@ -59,6 +59,7 @@ import {
 } from '../src/remote/relay/host-connector.js';
 import { MuxSession, type MuxStream } from '../src/remote/relay/mux.js';
 import {
+  CLOSE_HOST_OFFLINE,
   decodeConnOpen,
   decodeFrames,
   encodeFrame,
@@ -1340,6 +1341,47 @@ describe('relay dialer', () => {
     first.destroy();
     stream.destroy();
   });
+
+  /** A close frame from the relay, unmasked as a server sends it. */
+  const relayCloseFrame = (code: number, reason: string): Buffer => {
+    const payload = Buffer.concat([Buffer.from([code >> 8, code & 0xff]), Buffer.from(reason, 'utf8')]);
+    return Buffer.concat([Buffer.from([0x88, payload.length]), payload]);
+  };
+
+  it.each([
+    [CLOSE_HOST_OFFLINE, 'host offline', RELAY_HOST_OFFLINE_TEXT],
+    [1001, '', 'Relay connection closed'],
+  ] as const)(
+    'fails the dial that opened a relay socket and the one waiting on it when a close (%i) came with the upgrade answer, and the next dial opens a new socket',
+    async (code, reason, message) => {
+      const answers: Array<(ws: RemoteWebSocket) => void> = [];
+      const connectSocket: RelaySocketConnector = () =>
+        new Promise<RemoteWebSocket>((resolve) => answers.push(resolve));
+      const dialer = new RelayDialer({ allowInsecure: () => false, connectSocket });
+      cleanups.push(() => dialer.close());
+      const opener = track(dialer.openStream(endpoint, 0));
+      const waiter = track(dialer.openStream(endpoint, 0));
+      expect(answers).toHaveLength(1);
+      // The relay's end stays open and reads nothing: the close answer never completes.
+      const [near] = duplexPair();
+      const ws = new RemoteWebSocket(near, true, NO_KEEPALIVE, relayCloseFrame(code, reason), true);
+      answers[0]!(ws);
+      await vi.waitFor(() => expect(opener.result).not.toBeNull());
+      await vi.waitFor(() => expect(waiter.result).not.toBeNull());
+      expect(opener.result).toBeInstanceOf(RelayConnectError);
+      expect((opener.result as Error).message).toBe(message);
+      expect(waiter.result).toBeInstanceOf(RelayConnectError);
+      expect((waiter.result as Error).message).toBe(message);
+      expect(ws.readyState).toBe('closed');
+      expect(dialer.sessionCount).toBe(0);
+
+      const next = track(dialer.openStream(endpoint, 0));
+      expect(answers).toHaveLength(2);
+      answers[1]!(new RemoteWebSocket(duplexPair()[0], true, NO_KEEPALIVE, undefined, true));
+      await vi.waitFor(() => expect(next.result).toBeInstanceOf(Duplex));
+      (next.result as Duplex).destroy();
+    },
+  );
 });
 
 describe('relay host connector', () => {

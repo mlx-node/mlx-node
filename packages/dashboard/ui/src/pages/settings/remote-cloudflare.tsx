@@ -26,6 +26,7 @@ import {
   type CloudflareRowAction,
   cloudflareRowView,
   type CloudflareState,
+  type CloudflareStatus,
   type DeviceKind,
   deviceKindNoun,
   getCloudflareAddress,
@@ -47,18 +48,35 @@ interface TokenDialogProps {
   templateUrl: string;
   /** A relay is saved: the token updates it or finishes its Turn off, so the dialog does not promise a deploy. */
   relaySaved: boolean;
+  /** The row's status and error: after a timeout, their change is how the dialog learns the setup ended. */
+  status: CloudflareStatus;
+  rowError: string | null;
   onClose: () => void;
 }
 
+interface RowMark {
+  status: CloudflareStatus;
+  error: string | null;
+}
+
 /** Set up with an API token: make one on Cloudflare's page, paste it, and Portato deploys the relay with it. */
-function TokenDialog({ open, templateUrl, relaySaved, onClose }: TokenDialogProps): ReactElement {
+function TokenDialog({ open, templateUrl, relaySaved, status, rowError, onClose }: TokenDialogProps): ReactElement {
   const [token, setToken] = useState('');
   const [fieldError, setFieldError] = useState<string | undefined>();
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const row = useRef<RowMark>({ status, error: rowError });
+  row.current = { status, error: rowError };
+  /** The row when the panel stopped waiting for the answer; null while no answer is overdue. */
+  const [overdue, setOverdue] = useState<RowMark | null>(null);
   const closed = useRef(false);
   /** The setup this dialog sent may still run in the app: also after the panel stopped waiting for its answer. */
   const running = useRef(false);
+  /**
+   * A second setup is refused while the first deploys, and that refusal must not make Cancel forget the first. A Turn
+   * off that fails can leave the row as it was, so it never locks Set up.
+   */
+  const deployOverdue = overdue !== null && status === 'deploying';
 
   const close = (): void => {
     if (closed.current) return;
@@ -77,9 +95,19 @@ function TokenDialog({ open, templateUrl, relaySaved, onClose }: TokenDialogProp
     close();
   };
 
+  // The row moved on from where it stood at the timeout: the setup ended, and the row tells how.
+  useEffect(() => {
+    if (overdue === null || closed.current) return;
+    if (status === overdue.status && rowError === overdue.error) return;
+    running.current = false;
+    setOverdue(null);
+    if (rowError === null) close();
+    else setError(rowError);
+  });
+
   const submit = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
     event.preventDefault();
-    if (busy) return;
+    if (busy || deployOverdue) return;
     const value = token.trim();
     if (value.length === 0) {
       setFieldError('Paste the token Cloudflare showed you.');
@@ -87,14 +115,19 @@ function TokenDialog({ open, templateUrl, relaySaved, onClose }: TokenDialogProp
     }
     setBusy(true);
     setError(null);
+    setOverdue(null);
     running.current = true;
     try {
       await setUpCloudflareWithToken(value);
       running.current = false;
       close();
     } catch (err) {
-      // A timeout ends only the wait: the app keeps deploying.
-      if (!(err instanceof DashboardApiError && err.code === 'E_TIMEOUT')) running.current = false;
+      // A timeout ends only the wait: the app keeps going, and the row shows when it ends.
+      if (err instanceof DashboardApiError && err.code === 'E_TIMEOUT') {
+        if (!closed.current) setOverdue(row.current);
+        return;
+      }
+      running.current = false;
       if (!closed.current) setError(errMessage(err));
     } finally {
       setBusy(false);
@@ -140,7 +173,11 @@ function TokenDialog({ open, templateUrl, relaySaved, onClose }: TokenDialogProp
               setFieldError(undefined);
             }}
           />
-          {error !== null ? (
+          {overdue !== null ? (
+            <Alert tone="info" title="Cloudflare is slow to answer">
+              Portato is still working on it.
+            </Alert>
+          ) : error !== null ? (
             <Alert tone="danger" title="Could not set up Cloudflare">
               {error}
             </Alert>
@@ -149,7 +186,7 @@ function TokenDialog({ open, templateUrl, relaySaved, onClose }: TokenDialogProp
             <Button type="button" variant="ghost" size="sm" onClick={dismiss}>
               Cancel
             </Button>
-            <Button type="submit" variant="primary" size="sm" loading={busy}>
+            <Button type="submit" variant="primary" size="sm" loading={busy || deployOverdue}>
               Set up
             </Button>
           </div>
@@ -497,6 +534,8 @@ export function CloudflareAccess({
             open={tokenDialog.open}
             templateUrl={cloudflare.tokenTemplateUrl}
             relaySaved={cloudflare.setUp}
+            status={cloudflare.status}
+            rowError={cloudflare.error}
             onClose={() => setTokenDialog((current) => (current === null ? null : { ...current, open: false }))}
           />
         ) : null}

@@ -98,6 +98,7 @@ import {
   RelayDialer,
   type DirectConnector,
   type RemoteDialer,
+  type RemotePath,
 } from './relay/dialer.js';
 import {
   DEFAULT_REMOTE_PORT,
@@ -931,6 +932,14 @@ interface OutgoingPairEntry {
   clearTimer: ReturnType<typeof setTimeout> | null;
 }
 
+/** The paths of one Remote Control bridge's dials (null for a host with no relay). */
+interface ControlPaths {
+  /** Of its last dial that got through. */
+  dialed: RemotePath | null;
+  /** Of the dial its last connect went through. */
+  connected: RemotePath | null;
+}
+
 export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   const bindHost = opts.bindHost ?? '::';
   const localDeviceName = (opts.deviceName?.trim() || defaultHostName()).slice(0, MAX_HOST_NAME_LENGTH);
@@ -952,6 +961,8 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   let mdnsBrowser: MdnsBrowser | null = null;
   let engineProxy: RemoteEngineProxy | null = null;
   let controlBridge: RemoteControlBridge | null = null;
+  /** Of `controlBridge`: while it is connected, its host's row shows the path it connected through, not a later ping's. */
+  let controlPaths: ControlPaths | null = null;
   let cloudflare: CloudflareRelay | null = null;
 
   const relayDialer = new RelayDialer({
@@ -969,15 +980,31 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   /**
    * How every dial to a saved host goes: direct, or through its relay when it has one. A dial of the connection that is
    * up (`isLive`) may ask the host again once it gets through; a new connection's dials before it commits must not.
+   * `onDialed` hears the path of each of its dials that gets through.
    */
-  const routeFor = (hostId: string, isLive?: () => boolean): RemoteRoute => ({
+  const routeFor = (
+    hostId: string,
+    isLive?: () => boolean,
+    onDialed?: (path: RemotePath | null) => void,
+  ): RemoteRoute => ({
     dialer:
       isLive === undefined
         ? remoteDialer
         : {
             ...remoteDialer,
             connect: async (route, timeoutMs, secure, signal) => {
-              const secured = await remoteDialer.connect(route, timeoutMs, secure, signal);
+              const secured = await remoteDialer.connect(
+                route,
+                timeoutMs,
+                onDialed === undefined
+                  ? secure
+                  : async (stream, path, ms) => {
+                      const out = await secure(stream, path, ms);
+                      onDialed(route.relay === null ? null : path);
+                      return out;
+                    },
+                signal,
+              );
               if (isLive()) refreshConnectedHost(hostId);
               return secured;
             },
@@ -1479,7 +1506,16 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         localProxyUrl: activeLocalProxyUrl,
       },
       discovered,
-      savedHosts: store.listSavedHosts().map((saved) => ({ ...saved, path: remoteDialer.pathOf(saved.hostId) })),
+      savedHosts: store.listSavedHosts().map((saved) => ({
+        ...saved,
+        path:
+          controlBridge !== null &&
+          controlPaths !== null &&
+          activeHostId === saved.hostId &&
+          activeStatus === 'connected'
+            ? controlPaths.connected
+            : remoteDialer.pathOf(saved.hostId),
+      })),
       discovering,
       outgoingPair: outgoingPair === null ? null : { ...outgoingPair.view },
       cloudflare: cloudflare?.getState() ?? noCloudflareState(),
@@ -3136,6 +3172,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
 
     const gen = ++connectGeneration;
     const statusBox: { latest: RemoteControlBridgeStatusUpdate | null } = { latest: null };
+    const paths: ControlPaths = { dialed: null, connected: null };
 
     const bridge = createRemoteControlBridge({
       host: savedHost.host,
@@ -3150,9 +3187,17 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       connectTimeoutMs: pairTimeoutMs,
       ...(opts.wsOptions !== undefined ? { wsOptions: opts.wsOptions } : {}),
       getDeviceLabels,
-      getRoute: () => routeFor(savedHost.hostId, () => controlBridge === bridge),
+      getRoute: () =>
+        routeFor(
+          savedHost.hostId,
+          () => controlBridge === bridge,
+          (path) => {
+            paths.dialed = path;
+          },
+        ),
       onStatus: (update) => {
         statusBox.latest = update;
+        if (update.status === 'connected') paths.connected = paths.dialed;
         if (controlBridge !== bridge || disposed) return;
         activeStatus = update.status;
         activePqGroup = update.pqGroup;
@@ -3205,6 +3250,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     await stopEngineProxyInternal();
 
     controlBridge = bridge;
+    controlPaths = paths;
 
     const finalStatus = statusBox.latest;
     activeMode = 'remote-control';

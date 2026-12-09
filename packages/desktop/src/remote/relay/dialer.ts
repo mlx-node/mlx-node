@@ -305,6 +305,8 @@ export function createRemoteDialer(opts: RemoteDialerOptions): RemoteDialer {
 interface ClientSession {
   ws: RemoteWebSocket;
   mux: MuxSession;
+  /** The error the socket's close ends its streams with. */
+  closed: Promise<Error>;
 }
 
 interface SessionEntry {
@@ -357,8 +359,11 @@ export class RelayDialer implements RelayStreamOpener {
       this._sessions.set(key, entry);
     }
     const session = await raceDeadline(entry.ready!, timeoutMs, signal);
-    if (session.mux.destroyed) throw new RelayConnectError('network', 'Relay connection closed');
-    return session.mux.openStream();
+    if (session.ws.readyState === 'open') return session.mux.openStream();
+    // It began to close as it started (a close sent with the upgrade answer): what is sent on it is dropped.
+    if (this._sessions.get(key) === entry) this._sessions.delete(key);
+    session.ws.terminate();
+    throw await session.closed;
   }
 
   close(): void {
@@ -454,17 +459,25 @@ export class RelayDialer implements RelayStreamOpener {
       }
       for (const frame of frames) mux.handleFrame(frame.type, frame.stream, frame.payload);
     });
-    ws.on('error', () => {});
-    ws.once('close', (code, reason) => {
-      drop();
-      writer.close();
-      mux.destroy(
+    let onClosed: (err: Error) => void = () => {};
+    const closed = new Promise<Error>((resolve) => {
+      onClosed = resolve;
+    });
+    const onClose = (code: number, reason: string): void => {
+      const err =
         code === CLOSE_HOST_OFFLINE
           ? new RelayConnectError('offline', RELAY_HOST_OFFLINE_TEXT)
-          : new RelayConnectError('network', reason.length > 0 ? reason : 'Relay connection closed'),
-      );
-    });
-    const session = { ws, mux };
+          : new RelayConnectError('network', reason.length > 0 ? reason : 'Relay connection closed');
+      drop();
+      writer.close();
+      mux.destroy(err);
+      onClosed(err);
+    };
+    ws.on('error', () => {});
+    // A socket that closed before it got here emits no close.
+    if (ws.readyState === 'closed') onClose(1006, '');
+    else ws.once('close', onClose);
+    const session = { ws, mux, closed };
     entry.session = session;
     ws.start();
     return session;
