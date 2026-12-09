@@ -11,7 +11,7 @@ import {
   ConnectorRow,
   ConnectorToggle,
 } from '../../components/arc-x/connector-list/connector-list';
-import { useCopyRun } from '../../components/arc-x/copy-action/copy-action';
+import { type CopyState, useCopyRun } from '../../components/arc-x/copy-action/copy-action';
 import { OptionList } from '../../components/arc-x/option-list/option-list';
 import { Alert } from '../../components/arc/alert/alert';
 import { Button } from '../../components/arc/button/button';
@@ -25,6 +25,7 @@ import {
   cancelCloudflare,
   type CloudflareRowAction,
   cloudflareRowView,
+  type CloudflareRowView,
   type CloudflareState,
   type CloudflareStatus,
   type DeviceKind,
@@ -315,6 +316,158 @@ function authText(auth: CloudflareState['auth']): string {
   return '';
 }
 
+/** "Reach this Mac from anywhere": the section's title and the row group's name. */
+export function cloudflareSectionTitle(self: DeviceKind): string {
+  return `Reach this ${deviceKindNoun(self)} from anywhere`;
+}
+
+/** The row's button for `action`; `pending` is the action whose request is in flight, `copy` the state of Copy address. */
+export function CloudflareActionButton({
+  action,
+  pending,
+  copy,
+  onAction,
+}: {
+  action: CloudflareRowAction;
+  pending: CloudflareRowAction['kind'] | null;
+  copy: CopyState;
+  onAction: (action: CloudflareRowAction) => void;
+}): ReactElement {
+  switch (action.kind) {
+    case 'set-up':
+      return (
+        <ConnectorAction
+          tone="accent"
+          label={action.label}
+          ariaLabel={action.label === 'Set up' ? 'Set up Cloudflare' : 'Set up Cloudflare again'}
+          disabled={action.disabled}
+          loading={pending === 'set-up'}
+          onClick={() => onAction(action)}
+        />
+      );
+    case 'sign-in':
+      return (
+        <ConnectorAction
+          tone="accent"
+          label={action.label}
+          ariaLabel="Sign in to Cloudflare"
+          loading={pending === 'sign-in'}
+          onClick={() => onAction(action)}
+        />
+      );
+    case 'retry':
+      return (
+        <ConnectorAction
+          tone="accent"
+          label={action.label}
+          ariaLabel="Try the Cloudflare relay again"
+          loading={pending === 'retry'}
+          onClick={() => onAction(action)}
+        />
+      );
+    case 'cancel':
+      return (
+        <ConnectorAction
+          label={action.label}
+          ariaLabel="Cancel Cloudflare sign-in"
+          loading={pending === 'cancel'}
+          onClick={() => onAction(action)}
+        />
+      );
+    case 'copy-address':
+      return (
+        <ConnectorAction
+          label={action.label}
+          ariaLabel="Copy the Cloudflare address"
+          icon={
+            copy === 'copied' ? (
+              <Check className={styles.copied} size={16} strokeWidth={1.75} aria-hidden="true" />
+            ) : copy === 'failed' ? (
+              <CircleAlert size={16} strokeWidth={1.75} aria-hidden="true" />
+            ) : (
+              <Copy size={16} strokeWidth={1.75} aria-hidden="true" />
+            )
+          }
+          loading={copy === 'busy'}
+          onClick={() => onAction(action)}
+        />
+      );
+  }
+}
+
+/**
+ * "Reach this <device> from anywhere" and its one Cloudflare row, drawn from {@link cloudflareRowView}: `primary` is
+ * the row's button ({@link CloudflareActionButton}), and Details shows once the relay can be turned off. The What's
+ * new demo draws it with example state.
+ */
+export function CloudflareSection({
+  title,
+  view,
+  ready,
+  primary,
+  open,
+  detailsId,
+  details,
+  onToggle,
+  children,
+}: {
+  title: string;
+  view: CloudflareRowView;
+  /** The relay is connected: Details gets its check. */
+  ready: boolean;
+  primary: ReactNode;
+  open: boolean;
+  detailsId: string;
+  details?: ReactNode;
+  onToggle: () => void;
+  /** Beside the card: the token dialog. */
+  children?: ReactNode;
+}): ReactElement {
+  const action = view.action;
+  const toggle = view.canTurnOff ? (
+    <ConnectorToggle
+      label="Details"
+      ariaLabel="Cloudflare details"
+      ok={ready}
+      open={open}
+      controls={detailsId}
+      onToggle={onToggle}
+    />
+  ) : null;
+  return (
+    <div className={shared.subSection}>
+      <div className={shared.subHead}>
+        <h3 className={shared.subTitle}>{title}</h3>
+      </div>
+      <div className={styles.block}>
+        <ConnectorList label={title}>
+          <ConnectorRow
+            name="Cloudflare"
+            mark={MARK}
+            line={view.line}
+            actionKey={`${action === null ? 'none' : `${action.kind}:${action.label}`}:${toggle === null ? '' : 'details'}`}
+            action={
+              primary !== null && toggle !== null ? (
+                <span className={shared.rowActions}>
+                  {primary}
+                  {toggle}
+                </span>
+              ) : (
+                (primary ?? toggle)
+              )
+            }
+            progress={view.progress}
+            detailsId={detailsId}
+            open={open}
+            details={details}
+          />
+        </ConnectorList>
+        {children}
+      </div>
+    </div>
+  );
+}
+
 interface TokenDialogState {
   /** A new dialog per open, so each starts empty while a closing one keeps what it showed. */
   key: number;
@@ -334,7 +487,7 @@ export function CloudflareAccess({
 }): ReactElement {
   const detailsId = useId();
   const view = cloudflareRowView(cloudflare, self);
-  const listLabel = `Reach this ${deviceKindNoun(self)} from anywhere`;
+  const listLabel = cloudflareSectionTitle(self);
   const [toggled, setToggled] = useState(false);
   const [pending, setPending] = useState<CloudflareRowAction['kind'] | null>(null);
   const [tokenDialog, setTokenDialog] = useState<TokenDialogState | null>(null);
@@ -377,92 +530,27 @@ export function CloudflareAccess({
     );
   };
 
-  const action = view.action;
-  let primary: ReactNode = null;
-  if (action !== null) {
+  const onAction = (action: CloudflareRowAction): void => {
     switch (action.kind) {
       case 'set-up':
-        primary = (
-          <ConnectorAction
-            tone="accent"
-            label={action.label}
-            ariaLabel={action.label === 'Set up' ? 'Set up Cloudflare' : 'Set up Cloudflare again'}
-            disabled={action.disabled}
-            loading={pending === 'set-up'}
-            onClick={() => {
-              if (action.via === 'token') openToken();
-              else call('set-up', setUpCloudflare, 'Could not start Cloudflare setup');
-            }}
-          />
-        );
-        break;
+        if (action.via === 'token') openToken();
+        else call('set-up', setUpCloudflare, 'Could not start Cloudflare setup');
+        return;
       case 'sign-in':
-        primary = (
-          <ConnectorAction
-            tone="accent"
-            label={action.label}
-            ariaLabel="Sign in to Cloudflare"
-            loading={pending === 'sign-in'}
-            onClick={() => {
-              if (action.via === 'token') openToken();
-              else call('sign-in', signInToCloudflare, 'Could not open Cloudflare sign-in');
-            }}
-          />
-        );
-        break;
+        if (action.via === 'token') openToken();
+        else call('sign-in', signInToCloudflare, 'Could not open Cloudflare sign-in');
+        return;
       case 'retry':
-        primary = (
-          <ConnectorAction
-            tone="accent"
-            label={action.label}
-            ariaLabel="Try the Cloudflare relay again"
-            loading={pending === 'retry'}
-            onClick={() => call('retry', retryCloudflare, null)}
-          />
-        );
-        break;
+        call('retry', retryCloudflare, null);
+        return;
       case 'cancel':
-        primary = (
-          <ConnectorAction
-            label={action.label}
-            ariaLabel="Cancel Cloudflare sign-in"
-            loading={pending === 'cancel'}
-            onClick={() => call('cancel', cancelCloudflare, 'Could not cancel Cloudflare sign-in')}
-          />
-        );
-        break;
+        call('cancel', cancelCloudflare, 'Could not cancel Cloudflare sign-in');
+        return;
       case 'copy-address':
-        primary = (
-          <ConnectorAction
-            label={action.label}
-            ariaLabel="Copy the Cloudflare address"
-            icon={
-              copy.state === 'copied' ? (
-                <Check className={styles.copied} size={16} strokeWidth={1.75} aria-hidden="true" />
-              ) : copy.state === 'failed' ? (
-                <CircleAlert size={16} strokeWidth={1.75} aria-hidden="true" />
-              ) : (
-                <Copy size={16} strokeWidth={1.75} aria-hidden="true" />
-              )
-            }
-            loading={copy.state === 'busy'}
-            onClick={copyAddress}
-          />
-        );
-        break;
+        copyAddress();
+        return;
     }
-  }
-
-  const toggle = view.canTurnOff ? (
-    <ConnectorToggle
-      label="Details"
-      ariaLabel="Cloudflare details"
-      ok={status === 'ready'}
-      open={open}
-      controls={detailsId}
-      onToggle={() => setToggled(!open)}
-    />
-  ) : null;
+  };
 
   const details = picking ? (
     <AccountPicker accounts={cloudflare.accounts} busy={pending !== null} pickingNow={pickingNow} />
@@ -501,45 +589,31 @@ export function CloudflareAccess({
   ) : undefined;
 
   return (
-    <div className={shared.subSection}>
-      <div className={shared.subHead}>
-        <h3 className={shared.subTitle}>{listLabel}</h3>
-      </div>
-      <div className={styles.block}>
-        <ConnectorList label={listLabel}>
-          <ConnectorRow
-            name="Cloudflare"
-            mark={MARK}
-            line={view.line}
-            actionKey={`${action === null ? 'none' : `${action.kind}:${action.label}`}:${toggle === null ? '' : 'details'}`}
-            action={
-              primary !== null && toggle !== null ? (
-                <span className={shared.rowActions}>
-                  {primary}
-                  {toggle}
-                </span>
-              ) : (
-                (primary ?? toggle)
-              )
-            }
-            progress={view.progress}
-            detailsId={detailsId}
-            open={open}
-            details={details}
-          />
-        </ConnectorList>
-        {tokenDialog !== null ? (
-          <TokenDialog
-            key={tokenDialog.key}
-            open={tokenDialog.open}
-            templateUrl={cloudflare.tokenTemplateUrl}
-            relaySaved={cloudflare.setUp}
-            status={cloudflare.status}
-            rowError={cloudflare.error}
-            onClose={() => setTokenDialog((current) => (current === null ? null : { ...current, open: false }))}
-          />
-        ) : null}
-      </div>
-    </div>
+    <CloudflareSection
+      title={listLabel}
+      view={view}
+      ready={status === 'ready'}
+      primary={
+        view.action === null ? null : (
+          <CloudflareActionButton action={view.action} pending={pending} copy={copy.state} onAction={onAction} />
+        )
+      }
+      open={open}
+      detailsId={detailsId}
+      details={details}
+      onToggle={() => setToggled(!open)}
+    >
+      {tokenDialog !== null ? (
+        <TokenDialog
+          key={tokenDialog.key}
+          open={tokenDialog.open}
+          templateUrl={cloudflare.tokenTemplateUrl}
+          relaySaved={cloudflare.setUp}
+          status={cloudflare.status}
+          rowError={cloudflare.error}
+          onClose={() => setTokenDialog((current) => (current === null ? null : { ...current, open: false }))}
+        />
+      ) : null}
+    </CloudflareSection>
   );
 }
