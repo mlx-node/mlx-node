@@ -670,7 +670,7 @@ describe('browser format: read', () => {
     };
     const whole = `Build output follows.\n\n${log}\nline 2000 of the `;
     let edge = READ_MAX_CHARS;
-    while (whole[edge] !== ' ' && whole[edge] !== '\n') edge -= 1;
+    while (whole[edge] !== '\n') edge -= 1;
     const first = readPart(read, 0, null);
     expect(first.body).toBe(whole.slice(0, edge));
     expect(first.part).toEqual({ kind: 'chars', start: 0, end: edge, total: whole.length, cut: true });
@@ -749,7 +749,7 @@ describe('browser format: read', () => {
     const inside = whole.indexOf(dest(5)) + 'https://docs.example/p'.length;
     expect(learn(readText(facts(), read, inside, null)).every((address) => shown.includes(address))).toBe(true);
     expect(learn(readText(facts(), read, inside, null))).not.toContain(dest(5));
-    // Past its first character a part holds no address end only when one word passes the cap: it is cut inside that
+    // Past its first character a part holds no white space only when one word passes the cap: it is cut inside that
     // word and learns nothing.
     const long = textRead(`Intro ${'x'.repeat(11_980)}https://example.com.au/deal more`);
     expect(readPart(long, 0, null).part).toMatchObject({ start: 0, end: 5 });
@@ -757,6 +757,109 @@ describe('browser format: read', () => {
     expect(word.part).toMatchObject({ start: 5, end: 5 + READ_MAX_CHARS });
     expect(word.body.endsWith('xhttps://example.com')).toBe(true);
     for (const offset of [0, 5, 5 + READ_MAX_CHARS]) expect(learn(readText(facts(), long, offset, null))).toEqual([]);
+  });
+
+  /** Every part of `read` by next offset: their bodies joined, what the ledger learns from them, and their ends. */
+  const pageAll = (read: AgentTabRead): { whole: string; learned: string[]; edges: number[] } => {
+    let whole = '';
+    const ledger = new AddressLedger();
+    const edges: number[] = [];
+    for (let offset = 0; ;) {
+      const { part, body } = readPart(read, offset, null);
+      if (part.kind !== 'chars') throw new Error('chars');
+      expect(part.start).toBe(whole.length);
+      whole += body;
+      for (const add of ledgerAdds(readText(facts(), read, offset, null))) {
+        if ('text' in add) ledger.addBrowserText(add.text, add.headCut);
+      }
+      if (part.end >= part.total) break;
+      expect(part.end).toBeGreaterThan(part.start);
+      edges.push(part.end);
+      offset = part.end;
+    }
+    return { whole, learned: ledger.members(), edges };
+  };
+  /** `n` characters of words, the last not a space. */
+  const words = (n: number): string => {
+    const text = 'word '.repeat(Math.ceil(n / 5) + 1).slice(0, n);
+    return text.endsWith(' ') ? `${text.slice(0, -1)}x` : text;
+  };
+
+  it('R26 C-1: paging by next offset across an angle link whose > or ) the cap reaches learns its address, on a line of its own or inside a paragraph', () => {
+    const MERCURY = 'https://en.wikipedia.org/wiki/Mercury_(planet)';
+    const LINK = `[Mercury](<${MERCURY}>)`;
+    for (const layout of ['line', 'paragraph'] as const) {
+      for (const at of ['>', ')'] as const) {
+        const from = READ_MAX_CHARS - LINK.lastIndexOf(at);
+        const read: AgentTabRead = {
+          steps:
+            layout === 'line'
+              ? [...p(words(from - 2)), ...p(a(MERCURY, 'Mercury')), ...p('The end.')]
+              : p(`${words(from - 1)} `, a(MERCURY, 'Mercury'), ' and more.'),
+          cut: false,
+        };
+        const { whole, learned, edges } = pageAll(read);
+        expect(whole.slice(from, from + LINK.length)).toBe(LINK);
+        expect(whole[READ_MAX_CHARS]).toBe(at);
+        expect(learned).toEqual([MERCURY]);
+        expect(edges[0]).toBeLessThanOrEqual(from);
+      }
+    }
+  });
+
+  it('R26 C-1: a link list whose labels hold spaces, paged by next offset, learns every destination it writes', () => {
+    const dest = (i: number): string => `https://docs.example/guide/${String(i)}`;
+    const rows = Array.from({ length: 900 }, (_, i) => i);
+    const read: AgentTabRead = {
+      steps: [
+        { t: 'open', tag: 'ul' },
+        ...rows.flatMap((i): ReadStep[] => [
+          { t: 'open', tag: 'li' },
+          ...a(dest(i), `Guide part ${String(i)} of the docs`),
+          { t: 'close', tag: 'li' },
+        ]),
+        { t: 'close', tag: 'ul' },
+      ],
+      cut: false,
+    };
+    const { whole, learned, edges } = pageAll(read);
+    expect(whole.split('\n\n')[1]).toBe(`- [Guide part 1 of the docs](${dest(1)})`);
+    expect(edges.length).toBeGreaterThan(3);
+    expect(learned.sort()).toEqual(rows.map(dest).sort());
+    for (const edge of edges) expect(whole[edge]).toBe('\n');
+  });
+
+  it('R26 C-1: a 20,000-character paragraph still pages at white space, and no part learns a prefix of an address', () => {
+    const SPLIT = 'https://example.com.au/deal';
+    const head = `${words(READ_MAX_CHARS - 'https://example.com'.length - 1)} `;
+    const text = `${head}${SPLIT} and [the guide page](https://docs.example/guide) ${words(8_000)}`;
+    expect(text.length).toBeGreaterThan(20_000);
+    const spaced = pageAll(textRead(text));
+    expect(spaced.whole).toBe(text);
+    expect(spaced.edges[0]).toBe(head.length - 1);
+    for (const edge of spaced.edges) expect(text[edge]).toBe(' ');
+    expect(spaced.learned.sort()).toEqual(['https://docs.example/guide', SPLIT]);
+    // A one-word line before a line past the cap: the part runs on into that line, so its link is no tail word.
+    const lead = pageAll({
+      steps: [
+        { t: 'open', tag: 'div' },
+        ...a('https://docs.example/a', 'Docs'),
+        { t: 'open', tag: 'br' },
+        { t: 'close', tag: 'br' },
+        { t: 'text', s: words(15_000) },
+        { t: 'close', tag: 'div' },
+      ],
+      cut: false,
+    });
+    expect(lead.whole.startsWith('[Docs](https://docs.example/a)\nword ')).toBe(true);
+    expect(lead.learned).toEqual(['https://docs.example/a']);
+    // One word of 20,000 characters is cut at the cap, so its first part learns nothing past its last address end.
+    const before = `${'x'.repeat(5_000)}"<https://a.example/>`;
+    const blob = `${before}${'y'.repeat(READ_MAX_CHARS - before.length - 'https://example.com'.length)}${SPLIT}${'z'.repeat(8_000)}`;
+    expect(blob.indexOf(SPLIT) + 'https://example.com'.length).toBe(READ_MAX_CHARS);
+    const solid = pageAll(textRead(blob));
+    expect(solid.edges[0]).toBe(READ_MAX_CHARS);
+    expect(solid.learned).toEqual(['https://a.example']);
   });
 
   describe('R23 R-1: find in a paragraph past the read cap shows the lines with the words, not its first part', () => {

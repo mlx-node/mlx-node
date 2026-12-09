@@ -534,9 +534,8 @@ function findPieces(paragraph: string, words: readonly string[]): FindPiece[] {
  * end of the page (MAIN cut its walk, or it passed `PAGE_MAX_CHARS`) ends before the word the cut may have split, and
  * its last part, and a find in it, say the rest was not read. A find body whose one paragraph passed the read cap
  * ends before the word its cut split too: the agent may keep the result shortened, so no reader of it can tell the cut
- * from its length. A part the read cap shortens ends at the last address end its cap reaches, so it ends on a whole
- * word and the next part starts on that address end; only a part with no address end past its first character (one
- * word longer than the cap) is cut inside a word.
+ * from its length. A part the read cap shortens ends where {@link partEnd} says, on a whole word, and the next part
+ * starts there.
  */
 export function readPart(
   read: AgentTabRead,
@@ -575,12 +574,29 @@ export function readPart(
   if (start > 0 && at >= 0xdc00 && at <= 0xdfff) start -= 1;
   const rest = whole.slice(start);
   let body = capRead(rest);
-  if (body.length < rest.length) {
-    let edge = body.length;
-    while (edge > 0 && !isAddressEnd(rest[edge]!)) edge -= 1;
-    if (edge > 0) body = rest.slice(0, edge);
-  }
+  if (body.length < rest.length) body = rest.slice(0, partEnd(rest, body.length));
   return { part: { kind: 'chars', start, end: start + body.length, total: whole.length, cut }, body };
+}
+
+/** White space of a read: an address end but `<`, `>`, `"` and a back-tick, which a link's markup may hold. */
+function isReadSpace(ch: string): boolean {
+  return ch !== '<' && ch !== '>' && ch !== '"' && ch !== '`' && isAddressEnd(ch);
+}
+
+/**
+ * Where a read part the cap shortened to `cap` characters of `rest` ends: at the last line end the cap reaches (the
+ * character just past it too) with white space before it past the first character, so each line, and each link on
+ * it, stays whole; else at the last white space it reaches, never inside a link's destination, which holds none; with
+ * no white space past the first character (one word longer than the cap), at the cap.
+ */
+function partEnd(rest: string, cap: number): number {
+  let first = 1;
+  while (first <= cap && !isReadSpace(rest[first]!)) first += 1;
+  if (first > cap) return cap;
+  for (let i = cap; i > first; i -= 1) if (rest[i] === '\n') return i;
+  let edge = cap;
+  while (!isReadSpace(rest[edge]!)) edge -= 1;
+  return edge;
 }
 
 /** BROWSER_TEXT: the read part the model reads. */
@@ -603,14 +619,14 @@ const AGENT_CUT_NOTE = '\n\n[MCP output truncated: ';
 
 /**
  * Whether a read part's body was cut out of the page text at its start or inside a word at its end. A page part names
- * its start; one that says `next offset` ends on a whole word unless it holds no address end past its first character
- * ({@link readPart}), and the text itself ends before a word a cut of the page split; a find body ends before the word
+ * its start; one that says `next offset` ends on a whole word unless it holds no white space past its first character
+ * ({@link partEnd}), and the text itself ends before a word a cut of the page split; a find body ends before the word
  * its cut split.
  */
 function readCuts(part: string, body: string): { head: boolean; tail: boolean } {
   if (!part.startsWith('characters ')) return { head: false, tail: false };
   let edge = body.length - 1;
-  while (edge > 0 && !isAddressEnd(body[edge]!)) edge -= 1;
+  while (edge > 0 && !isReadSpace(body[edge]!)) edge -= 1;
   return {
     head: !part.startsWith('characters 0-'),
     tail: edge === 0 && !part.endsWith('; end of page') && !part.endsWith('; rest of page not read'),

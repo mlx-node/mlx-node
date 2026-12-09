@@ -1896,7 +1896,7 @@ describe('a read MAIN cut in the address ledger', () => {
       const first = await read(0, null);
       const firstPart = parseBrowserResultText(first.text);
       if (firstPart?.kind !== 'text') throw new Error('not a read');
-      expect(firstPart.body.endsWith(' word')).toBe(true);
+      expect(firstPart.body).toBe(`See ${WHOLE} now.\n`);
       expect(firstPart.part.endsWith(`; next offset ${String(firstPart.body.length)}`)).toBe(true);
       const last = await read(12_000, null);
       const lastPart = parseBrowserResultText(last.text);
