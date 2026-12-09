@@ -2783,7 +2783,7 @@ describe('R9 C-1: a click or type card is good only on the agent tab its ref cam
   /** MAIN with one live tab at a time. It clicks e1 of the live tab whatever tab a click names: the host is on test. */
   function tabsMain() {
     const listeners = new Set<(event: AgentTabEvent) => void>();
-    const state = { live: 1, clicks: [] as string[] };
+    const state = { live: 1, clicks: [] as string[], presses: [] as string[] };
     const listed = (tab: number): AgentTabReply => ({
       ok: true,
       page: PAGE,
@@ -2821,6 +2821,7 @@ describe('R9 C-1: a click or type card is good only on the agent tab its ref cam
           return said({ ...listed(state.live), walk: null }, null);
         }
         if (request.op.kind === 'click') state.clicks.push(NAMES[state.live]!);
+        if (request.op.kind === 'press') state.presses.push(NAMES[state.live]!);
         return said(listed(state.live), state.live);
       },
       abort: () => {},
@@ -2839,9 +2840,14 @@ describe('R9 C-1: a click or type card is good only on the agent tab its ref cam
   }
 
   /** A host over the real service of `main`, wired as the Control Panel wires it. */
-  async function hostOn(main: ReturnType<typeof tabsMain>, mode: ChatMode, gates: string) {
+  async function hostOn(
+    main: ReturnType<typeof tabsMain>,
+    mode: ChatMode,
+    gates: string,
+    first: Json = call('browser_click', { ref: 'e1' }),
+  ) {
     const service = new BrowserService({ dir: join(gates, 'browser'), control: main.control });
-    const steps = [call('browser_click', { ref: 'e1' }), { holdOn: join(gates, 'again') }];
+    const steps = [first, { holdOn: join(gates, 'again') }];
     const fake = await browserFake({
       ...(mode === 'work'
         ? { mode: 'work' as const, permission: { modeOf: () => 'ask' as const, watched: () => true } }
@@ -2875,10 +2881,10 @@ describe('R9 C-1: a click or type card is good only on the agent tab its ref cam
       const parsed = parseBrowserResultText((await service.run(job, new AbortController().signal)).text);
       return parsed === null ? null : parsed.kind === 'error' ? parsed.code : parsed.kind;
     };
-    /** The click the agent's `mlx_browser` makes under the tool call id of a card. */
-    const clicked = async (toolCallId: string): Promise<string | null> => {
+    /** The click (or `made`) the agent's `mlx_browser` makes under the tool call id of a card. */
+    const clicked = async (toolCallId: string, made: BrowserCall = CLICK): Promise<string | null> => {
       const parsed = parseBrowserResultText(
-        (await askBroker({ endpoint: service.endpoint, key }, CLICK, toolCallId)).text,
+        (await askBroker({ endpoint: service.endpoint, key }, made, toolCallId)).text,
       );
       return parsed === null ? null : parsed.kind === 'error' ? parsed.code : parsed.kind;
     };
@@ -2950,6 +2956,74 @@ describe('R9 C-1: a click or type card is good only on the agent tab its ref cam
       writeFileSync(join(gates, 'again'), '');
       await cardCount(fake, 2);
       expect(browserCard(fake, 1)).toMatchObject({ ask: 'act', action: 'Click "Delete account"' });
+    } finally {
+      await fake.close();
+      await service.close();
+    }
+  });
+
+  const PRESS: BrowserCall = { tool: 'browser_press', key: 'Enter' };
+
+  for (const mode of ['chat', 'work'] as const) {
+    it(`${mode}: R18 H-1 a press card of an owner that never used the tab: the tab closes and another owner opens the same site again: the card ends with no grant, and no Enter reaches the new tab`, async () => {
+      const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-tab-'));
+      roots.push(gates);
+      const main = tabsMain();
+      const { service, fake, sessionId, key, cwd, ran, clicked } = await hostOn(
+        main,
+        mode,
+        gates,
+        call('browser_press', { key: 'Enter' }),
+      );
+      try {
+        expect(await ran('run:r1', 0, snap)).toBe('page');
+        fake.host.startTurn(sessionId, 'go', { modelId: MODEL, ...cwd });
+        await cardCount(fake, 1);
+        const card = browserCard(fake, 0);
+        expect(card).toMatchObject({ ask: 'act', action: 'Press Enter' });
+        main.state.live = 2;
+        main.emit({ conv: sessionId, kind: 'closed', gen: 1, owners: ['run:r1'] });
+        service.ownerEnded(key, 'run:r1');
+        expect(await ran('run:r2', 1, { tool: 'browser_open', url: `${SITE}/` })).toBe('page');
+        try {
+          fake.host.answerBrowser(sessionId, card.id, 'allow');
+        } catch {
+          // The card is gone.
+        }
+        expect(await clicked(card.toolCallId, PRESS)).toBe('consent-needed');
+        expect(main.state.presses).toEqual([]);
+        expect(fake.closed).toEqual([{ sessionId, id: card.id, reason: 'cancelled' }]);
+        await until(() => answers(fake).length > 0);
+        expect(answers(fake)).toEqual([denied(BROWSER_TAB_REPLACED_NOTE)]);
+      } finally {
+        await fake.close();
+        await service.close();
+      }
+    });
+  }
+
+  it('R18 H-1: a press card whose tab the host learned was replaced, with no close heard, ends at Allow with no grant or Enter', async () => {
+    const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-tab-'));
+    roots.push(gates);
+    const main = tabsMain();
+    const { service, fake, sessionId, cwd, ran, clicked } = await hostOn(
+      main,
+      'work',
+      gates,
+      call('browser_press', { key: 'Enter' }),
+    );
+    try {
+      expect(await ran('run:r1', 0, snap)).toBe('page');
+      fake.host.startTurn(sessionId, 'go', { modelId: MODEL, ...cwd });
+      await cardCount(fake, 1);
+      const card = browserCard(fake, 0);
+      main.state.live = 2;
+      expect(await ran('run:r2', 0, snap)).toBe('page');
+      fake.host.answerBrowser(sessionId, card.id, 'allow');
+      expect(await clicked(card.toolCallId, PRESS)).toBe('consent-needed');
+      expect(main.state.presses).toEqual([]);
+      expect(fake.closed).toEqual([{ sessionId, id: card.id, reason: 'answered' }]);
+      expect(answers(fake)).toEqual([denied(BROWSER_TAB_REPLACED_NOTE)]);
     } finally {
       await fake.close();
       await service.close();
