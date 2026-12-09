@@ -60,6 +60,7 @@ import {
   TAB_IN_APP_REASON,
   TEXT_NOT_TAKEN_REASON,
   textTooLongReason,
+  textTooShortReason,
 } from '../src/main/agent-tabs/driver.js';
 import { KEY_TABLE, keyEvents } from '../src/main/agent-tabs/keys.js';
 import * as limits from '../src/main/agent-tabs/limits.js';
@@ -3193,6 +3194,7 @@ describe('R8 P-1: a real key goes only while the page of the tab owns the focus'
         expect(typed.page.keys()).toEqual([]);
       }
     }
+    expect(isBrowserReason('not-editable', textTooShortReason(8, 3))).toBe(true);
   });
 
   it('R29 N-2: minlength bypass: a text as long as the minlength types, presses Enter and submits', async () => {
