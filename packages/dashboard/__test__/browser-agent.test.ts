@@ -2318,10 +2318,15 @@ describe('H-1: agent-bar Stop and the tab close with a browser card open', () =>
       const { source, log } = fakeBrowser();
       const main = stopMain();
       const service = new BrowserService({ dir: join(gates, 'browser'), control: main.control });
+      let writes = 0;
       const fake = await browserFake({
         mode: 'work',
         permission: { modeOf: () => mode, watched: () => true },
         browser: source,
+        modeAllowed: () => {
+          writes += 1;
+          return Promise.resolve(true);
+        },
         scenario: () =>
           scenario('work-always', [
             { match: '', steps: [{ holdOn: gate }, call('browser_click', { ref: 'e3' }), ...END] },
@@ -2339,7 +2344,7 @@ describe('H-1: agent-bar Stop and the tab close with a browser card open', () =>
         expect(fake.interactions).toEqual([]);
         expect(answers(fake)).toEqual([denied(BROWSER_STOPPED_NOTE)]);
         expect((await turn.done).outcome).toBe('completed');
-        expect(fake.marks).toEqual([]);
+        expect([writes, fake.marks, fake.withdrawn]).toEqual([0, [], []]);
         expect(log.grants).toEqual([]);
       } finally {
         await service.close();
