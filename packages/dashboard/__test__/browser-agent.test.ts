@@ -2856,16 +2856,16 @@ describe('R9 C-1: a click or type card is good only on the agent tab its ref cam
     main: ReturnType<typeof tabsMain>,
     mode: ChatMode,
     gates: string,
-    first: Json = call('browser_click', { ref: 'e1' }),
+    first: (project: string) => Json = () => call('browser_click', { ref: 'e1' }),
   ) {
     const service = new BrowserService({ dir: join(gates, 'browser'), control: main.control });
-    const steps = [first, { holdOn: join(gates, 'again') }];
     const fake = await browserFake({
       ...(mode === 'work'
         ? { mode: 'work' as const, permission: { modeOf: () => 'ask' as const, watched: () => true } }
         : {}),
       browser: service,
-      scenario: () => {
+      scenario: (project) => {
+        const steps = [first(project), { holdOn: join(gates, 'again') }];
         const all = [...steps, call('browser_click', { ref: 'e1' }), { holdOn: join(gates, 'never') }, ...END];
         return mode === 'work'
           ? scenario('work-always', [{ match: '', steps: all }])
@@ -2981,10 +2981,7 @@ describe('R9 C-1: a click or type card is good only on the agent tab its ref cam
       const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-tab-'));
       roots.push(gates);
       const main = tabsMain();
-      const { service, fake, sessionId, key, cwd, ran, clicked } = await hostOn(
-        main,
-        mode,
-        gates,
+      const { service, fake, sessionId, key, cwd, ran, clicked } = await hostOn(main, mode, gates, () =>
         call('browser_press', { key: 'Enter' }),
       );
       try {
@@ -3018,10 +3015,7 @@ describe('R9 C-1: a click or type card is good only on the agent tab its ref cam
     const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-tab-'));
     roots.push(gates);
     const main = tabsMain();
-    const { service, fake, sessionId, cwd, ran, clicked } = await hostOn(
-      main,
-      'work',
-      gates,
+    const { service, fake, sessionId, cwd, ran, clicked } = await hostOn(main, 'work', gates, () =>
       call('browser_press', { key: 'Enter' }),
     );
     try {
@@ -3041,6 +3035,74 @@ describe('R9 C-1: a click or type card is good only on the agent tab its ref cam
       await service.close();
     }
   });
+
+  /** The ordinary Work card a helper's press opens. */
+  function helperCard(fake: Fake): Extract<Interaction, { kind: 'permission' }> {
+    const card = fake.interactions[0]?.interaction;
+    if (card?.kind !== 'permission') throw new Error(`no permission card, got ${String(card?.kind)}`);
+    return card;
+  }
+
+  it('RULE H1 sweep: a helper press card: the tab closes and another owner opens the same site again: the card ends with the tab note, and no Enter reaches the new tab', async () => {
+    const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-tab-'));
+    roots.push(gates);
+    const main = tabsMain();
+    const { service, fake, sessionId, key, cwd, ran, clicked } = await hostOn(main, 'work', gates, (project) =>
+      helperCall('browser_press', { key: 'Enter' }, project),
+    );
+    try {
+      expect(await ran('run:r1', 0, snap)).toBe('page');
+      fake.host.startTurn(sessionId, 'go', { modelId: MODEL, ...cwd });
+      await cardCount(fake, 1);
+      const card = helperCard(fake);
+      main.state.live = 2;
+      main.emit({ conv: sessionId, kind: 'closed', gen: 1, owners: ['run:r1'] });
+      service.ownerEnded(key, 'run:r1');
+      expect(await ran('run:r2', 1, { tool: 'browser_open', url: `${SITE}/` })).toBe('page');
+      try {
+        fake.host.answer(sessionId, card.id, 'allow-once');
+      } catch {
+        // The card is gone.
+      }
+      expect(await clicked(card.toolCallId, PRESS)).toBe('consent-needed');
+      expect(main.state.presses).toEqual([]);
+      expect(fake.closed).toEqual([{ sessionId, id: card.id, reason: 'cancelled' }]);
+      await until(() => answers(fake).length > 0);
+      expect(answers(fake)).toEqual([denied(BROWSER_TAB_REPLACED_NOTE)]);
+    } finally {
+      await fake.close();
+      await service.close();
+    }
+  });
+
+  for (const how of ['answer', 'move to Bypass'] as const) {
+    it(`RULE H1 sweep: a helper press card whose tab the host learned was replaced, with no close heard: ${how} ends it with the tab note, no grant or Enter`, async () => {
+      const gates = mkdtempSync(join(tmpdir(), 'mlx-browser-tab-'));
+      roots.push(gates);
+      const main = tabsMain();
+      const { service, fake, sessionId, cwd, ran, clicked } = await hostOn(main, 'work', gates, (project) =>
+        helperCall('browser_press', { key: 'Enter' }, project),
+      );
+      try {
+        expect(await ran('run:r1', 0, snap)).toBe('page');
+        fake.host.startTurn(sessionId, 'go', { modelId: MODEL, ...cwd });
+        await cardCount(fake, 1);
+        const card = helperCard(fake);
+        main.state.live = 2;
+        expect(await ran('run:r2', 0, snap)).toBe('page');
+        if (how === 'answer') fake.host.answer(sessionId, card.id, 'allow-once');
+        else expect(fake.host.allowOpen(sessionId, card.id)).toBe(false);
+        await until(() => answers(fake).length > 0);
+        expect(await clicked(card.toolCallId, PRESS)).toBe('consent-needed');
+        expect(main.state.presses).toEqual([]);
+        expect(fake.closed).toEqual([{ sessionId, id: card.id, reason: how === 'answer' ? 'answered' : 'cancelled' }]);
+        expect(answers(fake)).toEqual([denied(BROWSER_TAB_REPLACED_NOTE)]);
+      } finally {
+        await fake.close();
+        await service.close();
+      }
+    });
+  }
 });
 
 describe('a screenshot result as the agent keeps it', () => {

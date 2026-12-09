@@ -1206,6 +1206,11 @@ export class AgentHost {
     PermissionInteraction,
     { tool: WebGateTool; input: Record<string, unknown> } | null
   >();
+  /**
+   * Work: the agent tab each ordinary card of a browser click, type or press on a known site acts on (a helper's, or
+   * one a user hook asked for), as its request came.
+   */
+  private readonly browserActCards = new WeakMap<Interaction, number | null>();
   /** Work: the open helper permission cards of a browser `open` or `type`; after a mail read only the user answers them. */
   private readonly helperBrowserMailCards = new WeakSet<PermissionInteraction>();
   /** Work: the words a never-allow answer to an open command card would keep, as the command holds them. */
@@ -2014,6 +2019,10 @@ export class AgentHost {
       throw new InteractionError('not-offered');
     }
     if (note !== undefined && optionId !== REJECT_ONCE_OPTION_ID) throw new InteractionError('not-offered');
+    if (optionId !== REJECT_ONCE_OPTION_ID && this.actCardGone(session, open.interaction)) {
+      this.replacedBrowser(session, interactionId, open, 'answered');
+      return null;
+    }
     const withNote = note === undefined ? null : noteAnswer(optionId, note);
     if (withNote !== null) {
       const card = open.interaction;
@@ -2136,6 +2145,10 @@ export class AgentHost {
     const session = this.sessions.get(sessionId)!;
     const open = session.interactions.get(interactionId)!;
     if (open.interaction.kind !== 'permission') return false;
+    if (this.actCardGone(session, open.interaction)) {
+      this.replacedBrowser(session, interactionId, open, 'cancelled');
+      return false;
+    }
     if (this.helperWebCalls.has(open.interaction)) {
       if (session.ledgerDirty) this.saveLedger(session);
       if (session.gateFile !== null && !existsSync(session.gateFile)) this.writeGate(session);
@@ -2358,11 +2371,22 @@ export class AgentHost {
     open: OpenInteraction,
     reason: 'answered' | 'cancelled',
   ): void {
-    const answer = noteAnswer(REJECT_ONCE_OPTION_ID, BROWSER_TAB_REPLACED_NOTE);
+    const card = open.interaction;
+    const canReject =
+      card.kind !== 'permission' ||
+      card.options.some((o) => o.optionId === REJECT_ONCE_OPTION_ID && o.kind === 'reject_once');
+    const answer = canReject ? noteAnswer(REJECT_ONCE_OPTION_ID, BROWSER_TAB_REPLACED_NOTE) : null;
     this.settleInteraction(session, interactionId, answer ?? open.withdrawn, reason);
     if (answer !== null && open.callSession === session.id) {
       this.opts.listener?.onWebDenied?.(session.id, BROWSER_TAB_REPLACED_NOTE);
     }
+  }
+
+  /** An ordinary card of a browser act whose tab is gone: none was known, or it is not the tab the host knows now. */
+  private actCardGone(session: HostSession, card: Interaction): boolean {
+    if (!this.browserActCards.has(card)) return false;
+    const tab = this.browserActCards.get(card) ?? null;
+    return tab === null || tab !== (this.opts.browser?.refTab(session.id) ?? null);
   }
 
   /** The browser card is answered "not allowed": the agent skips the call, reads the note and goes on. */
@@ -2910,15 +2934,17 @@ export class AgentHost {
   }
 
   /**
-   * MAIN closed the conversation's tab: each open click, type or press card closes, refused with the note and no
-   * grant, whoever owns it.
+   * MAIN closed the conversation's tab: each open click, type or press card closes, an ordinary one included,
+   * refused with the note and no grant, whoever owns it.
    */
   browserTabClosed(conv: string): void {
     const session = this.sessions.get(conv);
     if (session === undefined) return;
     for (const [id, open] of session.interactions) {
       const ask = this.browserAsks.get(open.interaction);
-      if (ask !== undefined && isBrowserAct(ask.call)) this.replacedBrowser(session, id, open, 'cancelled');
+      if ((ask !== undefined && isBrowserAct(ask.call)) || this.browserActCards.has(open.interaction)) {
+        this.replacedBrowser(session, id, open, 'cancelled');
+      }
     }
   }
 
@@ -5739,6 +5765,12 @@ export class AgentHost {
     const elsewhere = requester !== null && folderKey(requester.cwd) !== folderKey(session.cwd);
     // A helper in another folder names its paths from there.
     const place = { cwd: elsewhere ? requester.cwd : session.cwd, home: this.opts.homeDir ?? homedir() };
+    const helperBrowser = browser === null || browser === 'unreadable' ? null : browser.call;
+    const origin =
+      helperBrowser !== null && isBrowserAct(helperBrowser)
+        ? (this.opts.browser?.pageOrigin(session.id) ?? null)
+        : null;
+    const tab = this.actTab(session, helperBrowser);
     const ask: Ask = {
       proc,
       session,
@@ -5748,14 +5780,9 @@ export class AgentHost {
       callSession: requester?.sessionId ?? session.id,
       elsewhere,
       ...(this.isHelperWebRequest(session, req) ? { helperWeb: true as const } : {}),
-      ...(browser === null ? {} : { helperBrowser: browser === 'unreadable' ? null : browser.call }),
+      ...(browser === null ? {} : { helperBrowser }),
+      ...(origin === null ? {} : { browserTab: tab }),
     };
-    const helperBrowser = ask.helperBrowser ?? null;
-    const origin =
-      helperBrowser !== null && isBrowserAct(helperBrowser)
-        ? (this.opts.browser?.pageOrigin(session.id) ?? null)
-        : null;
-    const tab = this.actTab(session, helperBrowser);
     const seen: Seen = { work: this.folderCalls(session.cwd).gen, temps: new Map() };
     for (const top of tempRoots(this.gatePlace(place)).map((r) => r.top)) {
       seen.temps.set(top, this.folderCalls(top).gen);
@@ -5927,6 +5954,7 @@ export class AgentHost {
     if (ask.helperBrowser !== undefined) {
       card.options = card.options.filter((o) => o.optionId !== ALWAYS_ALLOW_OPTION_ID);
       if (mailBound(ask)) this.helperBrowserMailCards.add(card);
+      if (ask.browserTab !== undefined) this.browserActCards.set(card, ask.browserTab);
     }
     if (ask.helperWeb === true) {
       card.options = card.options.filter((o) => o.optionId !== ALWAYS_ALLOW_OPTION_ID);
@@ -6687,6 +6715,8 @@ interface Ask {
    * in a Work session that has `mlx_browser`: the call an allow mints a grant for (null when the app cannot read it).
    */
   helperBrowser?: BrowserCall | null;
+  /** {@link helperBrowser} is a click, type or press on a known site: the agent tab it acts on, as the request came. */
+  browserTab?: number | null;
 }
 
 /** After a mail read the user answers it in every mode: a helper's `mlx_web` call, or its browser `open` or `type`. */
