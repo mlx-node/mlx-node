@@ -1503,8 +1503,9 @@ describe('page agent keys', () => {
     q('#q').setAttribute('aria-label', 'Search');
     expect(agent.keyTarget(search)).toBe(q('#q'));
     expect(agent.keyStill()).toBe('focused');
+    // The focus stays on it, so a key up MAIN holds there is not one Tab moved elsewhere.
     q('#q').setAttribute('role', 'combobox');
-    expect(agent.keyStill()).toBe('moved');
+    expect(agent.keyStill()).toBe('changed');
     q('#q').removeAttribute('role');
     // A ref the last type did not write into takes no key of a type.
     q('#r').focus();

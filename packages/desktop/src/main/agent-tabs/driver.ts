@@ -48,6 +48,7 @@ import {
   WALK_VISIT_MAX,
 } from './limits.js';
 import {
+  type PageAgent,
   type PageCaps,
   pageAgent,
   type PageRead,
@@ -946,17 +947,17 @@ export function createDriver(deps: DriverDeps): Driver {
   }
 
   /**
-   * Whether the focus is still on the element {@link keyStaysHere} checked, in a document that owns the focus: a real
-   * key goes to the tab the window has focused, also another site's tab the user clicked into. A document that lost
-   * the focus cannot tell where its key would go, also in a window that is not active: a switch to another tab and then
-   * out of the app leaves that tab focused (probed on Electron 45.5.0), while a focus ask made in an inactive window
-   * gives the page the focus.
+   * Where the focus is against the element {@link keyStaysHere} checked ({@link PageAgent.keyStill}); `focused` only in
+   * a document that owns the focus: a real key goes to the tab the window has focused, also another site's tab the user
+   * clicked into. A document that lost the focus cannot tell where its key would go, also in a window that is not
+   * active: a switch to another tab and then out of the app leaves that tab focused (probed on Electron 45.5.0), while a
+   * focus ask made in an inactive window gives the page the focus.
    */
-  async function keyStill(context: number): Promise<boolean> {
+  async function keyStill(context: number): Promise<ReturnType<PageAgent['keyStill']> | null> {
     try {
-      return (await evaluateIn(context, '__mlx.keyStill()', { now: true })) === 'focused';
+      return (await evaluateIn(context, '__mlx.keyStill()', { now: true })) as ReturnType<PageAgent['keyStill']>;
     } catch {
-      return false;
+      return null;
     }
   }
 
@@ -1018,35 +1019,45 @@ export function createDriver(deps: DriverDeps): Driver {
     const id = await control.focus();
     if (id !== null) {
       const events = keyEvents(name);
-      const frame: FrameWatch = { id: null, moved: false };
-      watched.add(frame);
+      const frames: FrameWatch[] = [{ id: null, moved: false }];
+      watched.add(frames[0]!);
+      const moved = (): boolean => frames.some((frame) => frame.moved);
       let sent = 0;
       try {
-        const context = await keyStaysHere(typed, frame);
+        let context = await keyStaysHere(typed, frames[0]!);
         for (const params of events) {
           // The focus is asked again before each event. CDP cannot check and send at once: the page can still
           // move the focus in the one round trip between this answer and the event's arrival.
-          const still = context !== null && (await keyStill(context));
+          let place = context === null ? null : await keyStill(context);
+          if (sent > 0 && place === 'moved') {
+            // The key down moved the focus, as a Tab does: Chromium sends the key up to the element it moved to,
+            // which must pass the checks the key down passed, its frame watched too.
+            const frame: FrameWatch = { id: null, moved: false };
+            frames.push(frame);
+            watched.add(frame);
+            context = await keyStaysHere(undefined, frame);
+            place = context === null ? null : await keyStill(context);
+          }
           const why = recheck(hold, control);
           if (sent > 0) {
-            if (why !== null || !still || frame.moved) break;
+            if (why !== null || place !== 'focused' || moved()) break;
           } else {
             if (why !== null) return why;
-            if (!still) return 'not-clickable';
-            if (frame.moved) return 'page-changed';
+            if (place !== 'focused') return 'not-clickable';
+            if (moved()) return 'page-changed';
             acted(control);
           }
           await send('Input.dispatchKeyEvent', params);
           sent += 1;
         }
       } finally {
-        watched.delete(frame);
+        for (const frame of frames) watched.delete(frame);
         control.keyDone(id);
       }
       // A key down whose key up was held back, as the focus left, or an ack that came with another document on the
-      // page or in the focused frame, leaves the key half sent or its reach unknown: it may have done something, it
-      // is not a pressed key.
-      return sent === events.length && world !== null && world.doc === hold.doc && !frame.moved ? null : 'timeout';
+      // page or in a focused frame, leaves the key half sent or its reach unknown: it may have done something, it is
+      // not a pressed key.
+      return sent === events.length && world !== null && world.doc === hold.doc && !moved() ? null : 'timeout';
     }
     if (name === 'Tab' || name === 'Shift+Tab') return IN_APP;
     await cdp.ready();

@@ -157,11 +157,11 @@ export interface PageAgent {
   keyTarget(typed?: number): Element | null;
   /**
    * Where the focus is against the element the last {@link keyTarget} named, its typed field still in it: `moved` off
-   * it, or the typed field left it; `blurred` on it in a document that lost the focus (another tab, the app or another
-   * app took it; it keeps its active element), where a real key may go elsewhere; `focused` on it, so a real key sent
-   * now reaches it.
+   * it; `changed` on it while the typed field left it or has another role or name; `blurred` on it in a document that
+   * lost the focus (another tab, the app or another app took it; it keeps its active element), where a real key may go
+   * elsewhere; `focused` on it, so a real key sent now reaches it.
    */
-  keyStill(): 'focused' | 'blurred' | 'moved';
+  keyStill(): 'focused' | 'blurred' | 'moved' | 'changed';
   quiet(ms: number, cap: number): Promise<boolean>;
   /** The page's text and links as read steps, with its id, address and title read in the same run. */
   read(): PageRead;
@@ -1544,10 +1544,11 @@ export function pageAgent(
     return keyNamed;
   }
 
-  function keyStill(): 'focused' | 'blurred' | 'moved' {
+  function keyStill(): 'focused' | 'blurred' | 'moved' | 'changed' {
     const at = keyFocus();
+    if (keyNamed === null || at !== keyNamed) return 'moved';
     // The editing host can keep the focus while the page replaces or moves the typed field out of it.
-    if (keyNamed === null || at !== keyNamed || (keyTyped !== undefined && !onTyped(at, keyTyped))) return 'moved';
+    if (keyTyped !== undefined && !onTyped(at, keyTyped)) return 'changed';
     return document.hasFocus() ? 'focused' : 'blurred';
   }
 

@@ -2346,21 +2346,22 @@ describe('a real key goes only to a document of the page itself', () => {
     expect(keyDone).toHaveBeenCalledWith('f-1');
   });
 
-  it('R14 P-3: sends no key up once the key down moved the focus, and answers that the key was sent, not pressed', async () => {
-    const answers: { keyStill?: 'focused' | 'blurred' | 'moved' } = {};
+  it("R14 P-3: sends no key up once the key down moved the focus into another site's frame, and answers that the key was sent, not pressed", async () => {
+    const answers: { keyStill?: 'focused' | 'blurred' | 'moved'; keyTarget?: string | null } = {};
     const { cdp, sent, hold } = heldCdp(answers);
     const release = hold((method, params) => method === 'Input.dispatchKeyEvent' && params.type === 'keyDown');
     const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
     const pending = driver.run(press, fakeControl({ focus: async () => 'f-1' }));
     await vi.waitFor(() => expect(sent.some(isKey)).toBe(true));
     answers.keyStill = 'moved';
+    answers.keyTarget = null;
     release();
     expect(await pending).toMatchObject({ ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON });
     expect(sent.filter(isKey).map((s) => s.params.type)).toEqual(['keyDown']);
   });
 
-  it('R14 P-3: a type whose Enter lost the focus after its key down leaves the key out', async () => {
-    const answers: { keyStill?: 'focused' | 'blurred' | 'moved' } = {};
+  it("R14 P-3: a type whose Enter's key down moved the focus into another site's frame leaves the key out", async () => {
+    const answers: { keyStill?: 'focused' | 'blurred' | 'moved'; keyTarget?: string | null } = {};
     const { cdp, sent, hold } = heldCdp(answers);
     const release = hold((method, params) => method === 'Input.dispatchKeyEvent' && params.type === 'keyDown');
     const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
@@ -2376,6 +2377,7 @@ describe('a real key goes only to a document of the page itself', () => {
     const pending = driver.run(typeEnter, fakeControl({ next: 9, focus: async () => 'f-1' }));
     await vi.waitFor(() => expect(sent.some(isKey)).toBe(true));
     answers.keyStill = 'moved';
+    answers.keyTarget = null;
     release();
     expect(await pending).toMatchObject({ ok: true, page: { pressed: null } });
     expect(sent.filter(isKey).map((s) => s.params.type)).toEqual(['keyDown']);
@@ -6641,9 +6643,14 @@ describe('R17 P-3: a key as page events goes only where MAIN sees the focus; a T
   /**
    * A real driver over the real page agent on a happy-dom page with `html`; each element of `closed` gets a closed
    * shadow root holding `inner`. The debugger answers as Chromium's: an object of the world for a script that returns
-   * one, its own properties, and a node's shadow roots, closed ones included, which this world cannot see.
+   * one, its own properties, and a node's shadow roots, closed ones included, which this world cannot see. `real` runs
+   * as Chromium takes each real key event, before the page has it.
    */
-  function shadowForm(html: string, closed: Record<string, string>) {
+  function shadowForm(
+    html: string,
+    closed: Record<string, string>,
+    real: (params: Record<string, unknown>) => void = () => undefined,
+  ) {
     const win = new Window({ url: 'https://example.com/' });
     win.document.body.innerHTML = html;
     (win.document as unknown as { hasFocus(): boolean }).hasFocus = () => true;
@@ -6676,6 +6683,7 @@ describe('R17 P-3: a key as page events goes only where MAIN sees the focus; a T
     const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
     const send = async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
       sent.push({ method, params });
+      if (method === 'Input.dispatchKeyEvent') real(params);
       if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
       if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
       if (method === 'DOM.describeNode') {
@@ -6811,6 +6819,97 @@ describe('R17 P-3: a key as page events goes only where MAIN sees the focus; a T
       ]);
       expect(page.seen).toEqual([]);
     }
+  });
+
+  describe('S-2: the key up of a real key goes where its key down moved the focus, once MAIN finds it there', () => {
+    const FIELDS =
+      '<form id="f"><input id="email" aria-label="Email"><input id="name" aria-label="Name"><x-card id="card" tabindex="0"></x-card><iframe id="ad" tabindex="0"></iframe></form>';
+    /** A page whose real key down for Tab moves the focus as `moveTo` does, and the key events the page saw. */
+    function tabbing(moveTo: (page: ReturnType<typeof shadowForm>) => void) {
+      let page: ReturnType<typeof shadowForm> | null = null;
+      page = shadowForm(FIELDS, { '#card': '<input id="number">' }, (params) => {
+        if (params.type === 'keyDown' && params.key === 'Tab') moveTo(page!);
+      });
+      // Another site's frame: this world cannot read its document.
+      Object.defineProperty(page.q('#ad'), 'contentDocument', { get: () => null });
+      const heard: string[] = [];
+      for (const type of ['keydown', 'keyup']) {
+        page.win.document.addEventListener(type, (event) => {
+          const el = event.target as unknown as HTMLElement;
+          heard.push(`${type}:${el.id}`);
+        });
+      }
+      page.q('#email').focus();
+      return { ...page, heard };
+    }
+    const tab = (key: 'Tab' | 'Shift+Tab'): TabOp => ({ kind: 'press', key, origin: 'https://example.com', tab: 1 });
+
+    it('S-2: a real Tab whose key down moves the focus to the next field of the same page sends its key up there, and answers the key pressed', async () => {
+      for (const key of ['Tab', 'Shift+Tab'] as const) {
+        const page = tabbing((p) => p.q('#name').focus());
+        expect([key, await page.driver.run(tab(key), fakeControl({ focus: async () => 'f-1' }))]).toMatchObject([
+          key,
+          { ok: true },
+        ]);
+        expect([key, page.keys()]).toEqual([key, ['keyDown', 'keyUp']]);
+        expect(page.win.document.activeElement).toBe(page.q('#name'));
+      }
+    });
+
+    it("S-2: a type's Tab whose key down moves the focus to the next field sends its key up there, and names the key pressed", async () => {
+      const page = tabbing((p) => p.q('#name').focus());
+      const control = fakeControl();
+      const listed = await page.driver.run(snapshot, control);
+      const email = listed.walk?.items.find((item) => item.t === 'c' && item.name === 'Email');
+      if (email === undefined || email.t !== 'c') throw new Error('no email field');
+      const reply = await page.driver.run(
+        {
+          kind: 'type',
+          ref: email.ref,
+          text: 'a@example.com',
+          press: 'Tab',
+          origin: 'https://example.com',
+          tab: 1,
+          seen: seenOf(email),
+        },
+        fakeControl({ next: control.next, focus: async () => 'f-1' }),
+      );
+      expect(reply).toMatchObject({ ok: true, page: { target: { name: 'Email' }, pressed: 'Tab' } });
+      expect(page.keys()).toEqual(['keyDown', 'keyUp']);
+    });
+
+    it("S-2: a key up whose key down moved the focus into a closed shadow root, into another site's frame or out of the page, or whose tab changed hands, is held, and the key answers sent, not pressed", async () => {
+      let gate: 'user-control' | null = null;
+      const cases: Array<[string, (page: ReturnType<typeof shadowForm>) => void]> = [
+        ['closed root', (p) => p.inner('#card', '#number').focus()],
+        ['other site', (p) => p.q('#ad').focus()],
+        [
+          'out of the page',
+          (p) => {
+            p.q('#name').focus();
+            (p.win.document as unknown as { hasFocus(): boolean }).hasFocus = () => false;
+          },
+        ],
+        [
+          'taken over',
+          (p) => {
+            p.q('#name').focus();
+            gate = 'user-control';
+          },
+        ],
+      ];
+      for (const [name, moveTo] of cases) {
+        gate = null;
+        const page = tabbing(moveTo);
+        const reply = await page.driver.run(tab('Tab'), fakeControl({ focus: async () => 'f-1', gate: () => gate }));
+        const sent =
+          name === 'taken over'
+            ? { ok: false, code: 'sent-taken-over' }
+            : { ok: false, code: 'timeout', reason: SENT_TIMEOUT_REASON };
+        expect([name, reply]).toMatchObject([name, sent]);
+        expect([name, page.keys()]).toEqual([name, ['keyDown']]);
+      }
+    });
   });
 });
 
