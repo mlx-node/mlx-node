@@ -55,6 +55,10 @@ struct Qwen4QsaPagedWorkspace {
   size_t cap_scores_dec = 0;
   std::optional<array> scores_dec;    // [cap_scores_dec] float32
 
+  size_t cap_topk_cand = 0;
+  std::optional<array> topk_cand_scores;  // [cap_topk_cand] float32
+  std::optional<array> topk_cand_ids;     // [cap_topk_cand] int32
+
   size_t cap_part = 0;
   std::optional<array> partial_o;     // [cap_part * 256] bfloat16
   std::optional<array> partial_m;     // [cap_part] float32
@@ -70,10 +74,10 @@ struct Qwen4QsaPagedWorkspace {
   std::optional<array> tile_cmask;    // [cap_tile_cmask] uint32 (>= qt * max_tiles * qt_bq)
   std::optional<array> tile_counts;   // [cap_tile_counts] int32 (>= qt)
 
-  static constexpr size_t kMaxResidentDecodeBytes = 16ull * 1024ull * 1024ull;
+  static constexpr size_t kMaxResidentDecodeBytes = 32ull * 1024ull * 1024ull;
 
   static int bucket_q(int q) {
-    if (q <= 16) return 16;
+    if (q <= 32) return 32;
     if (q <= 64) return 64;
     if (q <= 512) return 512;
     if (q <= 2048) return 2048;
@@ -93,6 +97,8 @@ struct Qwen4QsaPagedWorkspace {
     if (num_selected) total += num_selected->nbytes();
     if (row_is_dense) total += row_is_dense->nbytes();
     if (scores_dec) total += scores_dec->nbytes();
+    if (topk_cand_scores) total += topk_cand_scores->nbytes();
+    if (topk_cand_ids) total += topk_cand_ids->nbytes();
     if (partial_o) total += partial_o->nbytes();
     if (partial_m) total += partial_m->nbytes();
     if (partial_l) total += partial_l->nbytes();
@@ -104,7 +110,7 @@ struct Qwen4QsaPagedWorkspace {
   }
 
   bool needs_idle_release_locked() const {
-    if (scores_pre || tile_blks || tile_cmask || tile_counts || cap_q > 16) {
+    if (scores_pre || tile_blks || tile_cmask || tile_counts || cap_q > 32) {
       return true;
     }
     return allocated_bytes_locked() > kMaxResidentDecodeBytes;
@@ -115,6 +121,8 @@ struct Qwen4QsaPagedWorkspace {
     num_selected.reset();
     row_is_dense.reset();
     scores_dec.reset();
+    topk_cand_scores.reset();
+    topk_cand_ids.reset();
     partial_o.reset();
     partial_m.reset();
     partial_l.reset();
@@ -124,6 +132,7 @@ struct Qwen4QsaPagedWorkspace {
     tile_counts.reset();
     cap_q = 0;
     cap_scores_dec = 0;
+    cap_topk_cand = 0;
     cap_part = 0;
     cap_scores_pre = 0;
     cap_tile_blks = 0;
@@ -142,15 +151,15 @@ struct Qwen4QsaPagedWorkspace {
     cap_tile_cmask = 0;
     cap_tile_counts = 0;
 
-    // Release prefill-sized row metadata (cap_q > 16) so decode stays compact.
-    if (cap_q > 16) {
+    // Release prefill-sized row metadata (cap_q > 32) so decode stays compact.
+    if (cap_q > 32) {
       block_ids.reset();
       num_selected.reset();
       row_is_dense.reset();
       cap_q = 0;
     }
 
-    // Keep small decode workspaces (<= 16 MiB) resident so decode CUDA graphs
+    // Keep small decode workspaces (<= 32 MiB) resident so decode CUDA graphs
     // observe stable addresses with zero cudaMallocAsync churn.
     if (allocated_bytes_locked() > kMaxResidentDecodeBytes) {
       reset_locked();
@@ -160,6 +169,7 @@ struct Qwen4QsaPagedWorkspace {
   void ensure_locked(
       int Q_len,
       size_t need_scores_dec,
+      size_t need_topk_cand,
       size_t need_part,
       size_t need_scores_pre,
       size_t need_tile_blks,
@@ -171,6 +181,9 @@ struct Qwen4QsaPagedWorkspace {
          (Q_len > cap_q || !block_ids || !num_selected || !row_is_dense));
     const bool alloc_sdec =
         (need_scores_dec > 0 && (need_scores_dec > cap_scores_dec || !scores_dec));
+    const bool alloc_tkc =
+        (need_topk_cand > 0 &&
+         (need_topk_cand > cap_topk_cand || !topk_cand_scores || !topk_cand_ids));
     const bool alloc_part =
         (need_part > 0 &&
          (need_part > cap_part || !partial_o || !partial_m || !partial_l));
@@ -183,13 +196,14 @@ struct Qwen4QsaPagedWorkspace {
     const bool alloc_tcnt =
         (need_tile_counts > 0 &&
          (need_tile_counts > cap_tile_counts || !tile_counts));
-    if (!alloc_q && !alloc_sdec && !alloc_part && !alloc_spre &&
+    if (!alloc_q && !alloc_sdec && !alloc_tkc && !alloc_part && !alloc_spre &&
         !alloc_tblks && !alloc_tcm && !alloc_tcnt) {
       return;
     }
 
     int new_cap_q = cap_q;
     size_t new_cap_sdec = cap_scores_dec;
+    size_t new_cap_tkc = cap_topk_cand;
     size_t new_cap_part = cap_part;
     size_t new_cap_spre = cap_scores_pre;
     size_t new_cap_tblks = cap_tile_blks;
@@ -198,6 +212,7 @@ struct Qwen4QsaPagedWorkspace {
 
     std::optional<array> new_block_ids, new_num_selected, new_row_is_dense;
     std::optional<array> new_scores_dec;
+    std::optional<array> new_topk_cand_scores, new_topk_cand_ids;
     std::optional<array> new_partial_o, new_partial_m, new_partial_l;
     std::optional<array> new_scores_pre;
     std::optional<array> new_tile_blks, new_tile_cmask, new_tile_counts;
@@ -212,6 +227,13 @@ struct Qwen4QsaPagedWorkspace {
       new_cap_sdec = bucket_elems(need_scores_dec, 65536, 65536);
       new_scores_dec.emplace(
           alloc_persistent({static_cast<int>(new_cap_sdec)}, float32, encoder));
+    }
+    if (alloc_tkc) {
+      new_cap_tkc = bucket_elems(need_topk_cand, 131072, 131072);
+      new_topk_cand_scores.emplace(
+          alloc_persistent({static_cast<int>(new_cap_tkc)}, float32, encoder));
+      new_topk_cand_ids.emplace(
+          alloc_persistent({static_cast<int>(new_cap_tkc)}, int32, encoder));
     }
     if (alloc_part) {
       new_cap_part = bucket_elems(need_part, 2048, 2048);
@@ -266,6 +288,13 @@ struct Qwen4QsaPagedWorkspace {
       retire(scores_dec);
       scores_dec = std::move(new_scores_dec);
       cap_scores_dec = new_cap_sdec;
+    }
+    if (alloc_tkc) {
+      retire(topk_cand_scores);
+      retire(topk_cand_ids);
+      topk_cand_scores = std::move(new_topk_cand_scores);
+      topk_cand_ids = std::move(new_topk_cand_ids);
+      cap_topk_cand = new_cap_tkc;
     }
     if (alloc_part) {
       retire(partial_o);
@@ -640,7 +669,7 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
     const int K_len = base_pos_ + Q_len;
     const int eff_nb = std::min(num_index_blocks_, max_pages * 8);
     const int full_stride = (eff_nb + 7) & ~7;
-    constexpr size_t kTargetScratchFloats = 2 * 1024 * 1024;  // 8 MB L2-resident
+    constexpr size_t kTargetScratchFloats = 32 * 1024 * 1024;  // 128 MiB (freed on idle)
     int q_chunk = (full_stride > 0)
         ? static_cast<int>(kTargetScratchFloats / static_cast<size_t>(full_stride))
         : Q_len;
@@ -673,7 +702,7 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
     {
       std::lock_guard<std::mutex> lk(ws.mu);
       ws.ensure_locked(
-          Q_len, 0, 0, need_scores_pre, need_tile_blks, need_tile_cmask,
+          Q_len, 0, 0, 0, need_scores_pre, need_tile_blks, need_tile_cmask,
           qt_count, encoder);
       my_gen = ++ws.use_gen;
       block_ids_ref = ws.block_ids;
@@ -731,8 +760,14 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
         sargs.append<int32_t>(num_pool_blocks);
         sargs.append<int32_t>(iq_is_qhd_ ? 1 : 0);
         sargs.append<int32_t>(iw_is_f32);
+        const uint32_t q_tiles = static_cast<uint32_t>((q_cnt + 63) / 64);
+        const uint32_t k_tiles = static_cast<uint32_t>((max_comp + 63) / 64);
+        if (k_tiles > 65535u) {
+          throw std::runtime_error(
+              "Qwen4PagedQsaPrefillCuda: index_score k_tiles exceeds gridDim.y limit");
+        }
         encoder.add_kernel_node_raw(
-            k_score, dim3((max_comp + 63) / 64, (q_cnt + 63) / 64, 1),
+            k_score, dim3(q_tiles, k_tiles, 1),
             dim3(256, 1, 1), {}, 0, sargs.args());
       }
 
@@ -938,7 +973,7 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
 };
 
 // ============================================================================
-// 3. Unified Paged QSA Batched Decode / Verify / Tree / Multi-Lane (T <= 16)
+// 3. Unified Paged QSA Batched Decode / Verify / Tree / Multi-Lane (T <= 32)
 // ============================================================================
 class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
  public:
@@ -1078,9 +1113,22 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
     const int max_useful_splits = std::max(1, est_tiles / 2);
     num_splits = std::max(1, std::min(32, std::min(num_splits, max_useful_splits)));
 
+    int topk_splits = 1;
+    if (!all_dense_ && max_nb > 4096 && max_nb > top_k_blocks_) {
+      const int min_per_split = std::max(1024, top_k_blocks_ * 2);
+      const int max_s_by_nb = max_nb / min_per_split;
+      const int target_s = (192 + T_tot - 1) / T_tot;
+      topk_splits = std::max(1, std::min(16, std::min(target_s, max_s_by_nb)));
+    }
+    const int cand_row_stride =
+        (topk_splits > 1) ? ((topk_splits * top_k_blocks_ + 3) & ~3) : 0;
+
     const size_t need_scores_dec = all_dense_
         ? 0
         : (static_cast<size_t>(T_tot) * static_cast<size_t>(score_stride));
+    const size_t need_topk_cand = (topk_splits > 1)
+        ? (static_cast<size_t>(T_tot) * static_cast<size_t>(cand_row_stride))
+        : 0;
     const size_t need_part = (num_splits > 1)
         ? (static_cast<size_t>(Hkv) * static_cast<size_t>(num_splits) *
            static_cast<size_t>(T_tot) * static_cast<size_t>(gqa))
@@ -1096,16 +1144,20 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
     std::optional<array> num_selected_ref;
     std::optional<array> row_is_dense_ref;
     std::optional<array> scores_dec_ref;
+    std::optional<array> topk_cand_scores_ref;
+    std::optional<array> topk_cand_ids_ref;
     std::optional<array> partial_o_ref;
     std::optional<array> partial_m_ref;
     std::optional<array> partial_l_ref;
-    const bool use_ws = (need_q > 0 || need_scores_dec > 0 || need_part > 0);
+    const bool use_ws =
+        (need_q > 0 || need_scores_dec > 0 || need_topk_cand > 0 || need_part > 0);
     if (use_ws) {
       bool schedule_release = false;
       {
         std::lock_guard<std::mutex> lk(ws.mu);
         ws.ensure_locked(
-            need_q, need_scores_dec, need_part, 0, 0, 0, 0, encoder);
+            need_q, need_scores_dec, need_topk_cand, need_part, 0, 0, 0, 0,
+            encoder);
         my_gen = ++ws.use_gen;
         if (need_q > 0) {
           block_ids_ref = ws.block_ids;
@@ -1113,6 +1165,10 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
           row_is_dense_ref = ws.row_is_dense;
         }
         if (need_scores_dec > 0) scores_dec_ref = ws.scores_dec;
+        if (need_topk_cand > 0) {
+          topk_cand_scores_ref = ws.topk_cand_scores;
+          topk_cand_ids_ref = ws.topk_cand_ids;
+        }
         if (need_part > 0) {
           partial_o_ref = ws.partial_o;
           partial_m_ref = ws.partial_m;
@@ -1137,6 +1193,10 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
         encoder.set_output_array(*row_is_dense_ref);
       }
       if (scores_dec_ref) encoder.set_output_array(*scores_dec_ref);
+      if (topk_cand_scores_ref) {
+        encoder.set_output_array(*topk_cand_scores_ref);
+        encoder.set_output_array(*topk_cand_ids_ref);
+      }
       if (partial_o_ref) {
         encoder.set_output_array(*partial_o_ref);
         encoder.set_output_array(*partial_m_ref);
@@ -1195,36 +1255,111 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
           k_score, dim3((max_nb + 31) / 32, num_lanes_, 1), dim3(256, 1, 1),
           {}, 0, sargs.args());
 
-      encoder.set_input_array(scores);
-      encoder.set_input_array(row_to_lane);
-      encoder.set_input_array(query_ends);
-      encoder.set_input_array(lane_nb);
-      if (has_tree_extra_) {
-        encoder.set_input_array(*row_extra_cnt_opt);
+      if (topk_splits > 1) {
+        const array& cand_scores = *topk_cand_scores_ref;
+        const array& cand_ids = *topk_cand_ids_ref;
+
+        encoder.set_input_array(scores);
+        encoder.set_input_array(row_to_lane);
+        encoder.set_input_array(query_ends);
+        encoder.set_input_array(lane_nb);
+        if (has_tree_extra_) {
+          encoder.set_input_array(*row_extra_cnt_opt);
+        }
+        encoder.set_output_array(cand_scores);
+        encoder.set_output_array(cand_ids);
+        auto k_topk1 = cu::jit_kernel(
+            encoder.device(), qwen4_qsa_paged_source,
+            "qwen4_qsa_paged_batch_topk_split_stage1_cuda");
+        cu::KernelArgs t1args;
+        t1args.append(scores);
+        t1args.append(row_to_lane);
+        t1args.append(query_ends);
+        t1args.append(lane_nb);
+        t1args.append<CUdeviceptr>(row_extra_cnt_ptr);
+        t1args.append(cand_scores);
+        t1args.append(cand_ids);
+        t1args.append<int32_t>(num_lanes_);
+        t1args.append<int32_t>(max_pages_);
+        t1args.append<int32_t>(score_stride);
+        t1args.append<int32_t>(cand_row_stride);
+        t1args.append<int32_t>(top_k_blocks_);
+        t1args.append<int32_t>(topk_splits);
+        t1args.append<int32_t>(mask_mode_);
+        t1args.append<int32_t>(tree_base_pos_);
+        encoder.add_kernel_node_raw(
+            k_topk1, dim3(static_cast<uint32_t>(topk_splits), static_cast<uint32_t>(T_tot), 1),
+            dim3(256, 1, 1), {}, 0, t1args.args());
+
+        encoder.set_input_array(scores);
+        encoder.set_input_array(cand_scores);
+        encoder.set_input_array(cand_ids);
+        encoder.set_input_array(row_to_lane);
+        encoder.set_input_array(query_ends);
+        encoder.set_input_array(lane_nb);
+        if (has_tree_extra_) {
+          encoder.set_input_array(*row_extra_cnt_opt);
+        }
+        encoder.set_output_array(block_ids);
+        encoder.set_output_array(num_selected);
+        encoder.set_output_array(row_is_dense);
+        auto k_topk2 = cu::jit_kernel(
+            encoder.device(), qwen4_qsa_paged_source,
+            "qwen4_qsa_paged_batch_topk_split_stage2_cuda");
+        cu::KernelArgs t2args;
+        t2args.append(scores);
+        t2args.append(cand_scores);
+        t2args.append(cand_ids);
+        t2args.append(row_to_lane);
+        t2args.append(query_ends);
+        t2args.append(lane_nb);
+        t2args.append<CUdeviceptr>(row_extra_cnt_ptr);
+        t2args.append(block_ids);
+        t2args.append(num_selected);
+        t2args.append(row_is_dense);
+        t2args.append<int32_t>(num_lanes_);
+        t2args.append<int32_t>(max_pages_);
+        t2args.append<int32_t>(score_stride);
+        t2args.append<int32_t>(cand_row_stride);
+        t2args.append<int32_t>(top_k_blocks_);
+        t2args.append<int32_t>(topk_splits);
+        t2args.append<int32_t>(mask_mode_);
+        t2args.append<int32_t>(tree_base_pos_);
+        encoder.add_kernel_node_raw(
+            k_topk2, dim3(static_cast<uint32_t>(T_tot), 1, 1),
+            dim3(256, 1, 1), {}, 0, t2args.args());
+      } else {
+        encoder.set_input_array(scores);
+        encoder.set_input_array(row_to_lane);
+        encoder.set_input_array(query_ends);
+        encoder.set_input_array(lane_nb);
+        if (has_tree_extra_) {
+          encoder.set_input_array(*row_extra_cnt_opt);
+        }
+        encoder.set_output_array(block_ids);
+        encoder.set_output_array(num_selected);
+        encoder.set_output_array(row_is_dense);
+        auto k_topk = cu::jit_kernel(
+            encoder.device(), qwen4_qsa_paged_source,
+            "qwen4_qsa_paged_batch_topk_cuda");
+        cu::KernelArgs targs;
+        targs.append(scores);
+        targs.append(row_to_lane);
+        targs.append(query_ends);
+        targs.append(lane_nb);
+        targs.append<CUdeviceptr>(row_extra_cnt_ptr);
+        targs.append(block_ids);
+        targs.append(num_selected);
+        targs.append(row_is_dense);
+        targs.append<int32_t>(num_lanes_);
+        targs.append<int32_t>(max_pages_);
+        targs.append<int32_t>(score_stride);
+        targs.append<int32_t>(top_k_blocks_);
+        targs.append<int32_t>(mask_mode_);
+        targs.append<int32_t>(tree_base_pos_);
+        encoder.add_kernel_node_raw(
+            k_topk, dim3(T_tot, 1, 1), dim3(256, 1, 1), {}, 0, targs.args());
       }
-      encoder.set_output_array(block_ids);
-      encoder.set_output_array(num_selected);
-      encoder.set_output_array(row_is_dense);
-      auto k_topk = cu::jit_kernel(
-          encoder.device(), qwen4_qsa_paged_source,
-          "qwen4_qsa_paged_batch_topk_cuda");
-      cu::KernelArgs targs;
-      targs.append(scores);
-      targs.append(row_to_lane);
-      targs.append(query_ends);
-      targs.append(lane_nb);
-      targs.append<CUdeviceptr>(row_extra_cnt_ptr);
-      targs.append(block_ids);
-      targs.append(num_selected);
-      targs.append(row_is_dense);
-      targs.append<int32_t>(num_lanes_);
-      targs.append<int32_t>(max_pages_);
-      targs.append<int32_t>(score_stride);
-      targs.append<int32_t>(top_k_blocks_);
-      targs.append<int32_t>(mask_mode_);
-      targs.append<int32_t>(tree_base_pos_);
-      encoder.add_kernel_node_raw(
-          k_topk, dim3(T_tot, 1, 1), dim3(256, 1, 1), {}, 0, targs.args());
     }
 
     const float scale_log2 = scale_ * kLog2E;
@@ -2056,7 +2191,7 @@ extern "C" mlx_array* mlx_qwen4_paged_qsa_attention_batch_cuda(
       return nullptr;
     }
     if (q.ndim() != 4 || q.shape(0) != 1 || q.shape(2) < 1 ||
-        q.shape(2) > 16 || q.shape(3) != 256 || kp.ndim() != 4 ||
+        q.shape(2) > 32 || q.shape(3) != 256 || kp.ndim() != 4 ||
         vp.ndim() != 4 || kp.shape() != vp.shape() || kp.shape(0) < 1 ||
         kp.shape(1) < 1 || kp.shape(2) != 32 || kp.shape(3) != 256) {
       return nullptr;
@@ -2070,7 +2205,7 @@ extern "C" mlx_array* mlx_qwen4_paged_qsa_attention_batch_cuda(
 
     int num_lanes = 0;
     int max_pages = 0;
-    if (bt.ndim() == 2 && bt.shape(0) >= 1 && bt.shape(0) <= 16 &&
+    if (bt.ndim() == 2 && bt.shape(0) >= 1 && bt.shape(0) <= 32 &&
         bt.shape(1) >= 1) {
       num_lanes = bt.shape(0);
       max_pages = bt.shape(1);
@@ -2141,7 +2276,7 @@ extern "C" mlx_array* mlx_qwen4_paged_qsa_attention_batch_cuda(
       const auto& rcnt = *reinterpret_cast<array*>(row_extra_cnt_h);
       const auto& tlm = *reinterpret_cast<array*>(tail_mask_h);
       if (eik.dtype() != bfloat16 || eik.ndim() != 2 || eik.shape(0) < 1 ||
-          eik.shape(0) > 16 || eik.shape(1) != 128 || eks.dtype() != int32 ||
+          eik.shape(0) > 32 || eik.shape(1) != 128 || eks.dtype() != int32 ||
           eks.ndim() != 2 || eks.shape(0) != eik.shape(0) ||
           eks.shape(1) != 4 || reid.dtype() != int32 || reid.ndim() != 2 ||
           reid.shape(0) != T_tot || reid.shape(1) != 4 ||

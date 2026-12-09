@@ -2,7 +2,54 @@ use mlx_sys as sys;
 use napi::bindgen_prelude::*;
 
 use super::cache::{DraftKvWindow, store_window_tail};
+use crate::accelerator::{ActiveBackend, active_backend};
 use crate::array::MxArray;
+
+unsafe extern "C" {
+    fn mlx_kv_store_window_tail_batched_cuda(
+        windows: *const *mut sys::mlx_array,
+        block_keys: *mut sys::mlx_array,
+        block_values: *mut sys::mlx_array,
+        num_lanes: i32,
+        out: *mut *mut sys::mlx_array,
+    ) -> bool;
+}
+
+fn store_window_tail_batched_cuda(
+    windows: &[MxArray],
+    block_keys: &MxArray,
+    block_values: &MxArray,
+    n: usize,
+) -> Result<Option<Vec<MxArray>>> {
+    if active_backend() != ActiveBackend::CudaGpu || n == 0 || n > 8 || windows.len() != n * 4 {
+        return Ok(None);
+    }
+    let mut win_ptrs = [std::ptr::null_mut(); 32];
+    for (dst, src) in win_ptrs.iter_mut().zip(windows.iter()) {
+        *dst = src.as_raw_ptr();
+    }
+    let mut raw_out = [std::ptr::null_mut(); 32];
+    let ok = unsafe {
+        mlx_kv_store_window_tail_batched_cuda(
+            win_ptrs.as_ptr(),
+            block_keys.as_raw_ptr(),
+            block_values.as_raw_ptr(),
+            n as i32,
+            raw_out.as_mut_ptr(),
+        )
+    };
+    if !ok {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(n * 4);
+    for &ptr in &raw_out[..n * 4] {
+        out.push(MxArray::from_handle(
+            ptr,
+            "kv_store_window_tail_batched_cuda",
+        )?);
+    }
+    Ok(Some(out))
+}
 use crate::array::attention::scaled_dot_product_attention;
 use crate::engine::dspark_turn::sliding_window_mask;
 use crate::models::quantized_linear::LinearProj;
@@ -826,15 +873,26 @@ impl DFlash2Layer {
         let mut lane_ks = Vec::with_capacity(n);
         let mut lane_vs = Vec::with_capacity(n);
         let mut updated_buffers = Vec::with_capacity(n * 2);
-        for i in 0..n {
-            let bi = i as i64;
-            let k_i = block_keys.slice_axis(0, bi, bi + 1)?;
-            let v_i = block_values.slice_axis(0, bi, bi + 1)?;
-            let stored = store_window_tail(&windows[i * 4..(i + 1) * 4], &k_i, &v_i)?;
-            updated_buffers.push(stored[0].clone());
-            updated_buffers.push(stored[1].clone());
-            lane_ks.push(stored[2].clone());
-            lane_vs.push(stored[3].clone());
+        if let Some(stored) =
+            store_window_tail_batched_cuda(windows, &block_keys, &block_values, n)?
+        {
+            for i in 0..n {
+                updated_buffers.push(stored[i * 4].clone());
+                updated_buffers.push(stored[i * 4 + 1].clone());
+                lane_ks.push(stored[i * 4 + 2].clone());
+                lane_vs.push(stored[i * 4 + 3].clone());
+            }
+        } else {
+            for i in 0..n {
+                let bi = i as i64;
+                let k_i = block_keys.slice_axis(0, bi, bi + 1)?;
+                let v_i = block_values.slice_axis(0, bi, bi + 1)?;
+                let stored = store_window_tail(&windows[i * 4..(i + 1) * 4], &k_i, &v_i)?;
+                updated_buffers.push(stored[0].clone());
+                updated_buffers.push(stored[1].clone());
+                lane_ks.push(stored[2].clone());
+                lane_vs.push(stored[3].clone());
+            }
         }
         let scale = (1.0 / (self.attention.head_dim as f64).sqrt()) as f32;
         let k_refs: Vec<&MxArray> = lane_ks.iter().collect();

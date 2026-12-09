@@ -496,4 +496,53 @@ mod tests {
         assert_eq!(done.phase, "done");
         assert_eq!(done.slot_reason, None);
     }
+
+    #[test]
+    fn rich_slot_reasons_map_and_share_slot_clock() {
+        let p = TurnProgress::new();
+        let cases = [
+            (Waiting::SlotCoalesce, Some("coalesce")),
+            (Waiting::SlotPrefillOrder, Some("prefill_order")),
+            (Waiting::SlotMemory, Some("memory")),
+            (Waiting::SlotLane, Some("lane")),
+            (Waiting::Drain, Some("exclusive")),
+            (Waiting::Slot, None),
+        ];
+
+        let mut prev_slot_ms = 0.0;
+        for (waiting, expected_reason) in cases {
+            p.enter(waiting);
+            sleep_ms(10);
+            let snap = p.snapshot();
+            assert_eq!(snap.phase, "slot");
+            assert_eq!(snap.slot_reason.as_deref(), expected_reason);
+            let slot_ms = snap.slot_ms.expect("picked up");
+            assert!(
+                slot_ms >= prev_slot_ms,
+                "slot_ms must tick monotonically across {waiting:?}: {prev_slot_ms} -> {slot_ms}"
+            );
+            prev_slot_ms = slot_ms;
+        }
+
+        // Entering prepare clears slot_reason and freezes slot_ms.
+        p.enter(Waiting::SlotMemory);
+        assert_eq!(p.snapshot().slot_reason.as_deref(), Some("memory"));
+        p.enter(Waiting::Prepare);
+        let prep = p.snapshot();
+        assert_eq!(prep.phase, "prepare");
+        assert_eq!(prep.slot_reason, None);
+
+        // Moving into prefill and done clears any slot_reason.
+        p.enter(Waiting::SlotCoalesce);
+        assert_eq!(p.snapshot().slot_reason.as_deref(), Some("coalesce"));
+        p.begin_prefill(16, 4);
+        assert_eq!(p.snapshot().phase, "prefill");
+        assert_eq!(p.snapshot().slot_reason, None);
+        p.enter(Waiting::SlotLane);
+        assert_eq!(p.snapshot().phase, "prefill");
+        assert_eq!(p.snapshot().slot_reason, None);
+        p.finish();
+        assert_eq!(p.snapshot().phase, "done");
+        assert_eq!(p.snapshot().slot_reason, None);
+    }
 }

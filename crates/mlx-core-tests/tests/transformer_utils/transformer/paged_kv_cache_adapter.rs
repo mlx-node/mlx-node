@@ -10415,6 +10415,66 @@ mod tests {
         }
     }
 
+    /// Geometric extent growth authorizes pre-evict growth up to
+    /// `extent_growth_max_step_blocks` so multi-extent bursts preserve warm
+    /// cached prefix leaves, while jumps above `max_step_blocks` (or once at
+    /// `max_num_blocks`) still subtract evictable leaves first.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn geometric_pre_evict_growth_limit_preserves_cache_up_to_max_step_and_evicts_above() {
+        let cfg = mlx_paged_attn::PagedAttentionConfig {
+            block_size: 32,
+            num_kv_heads: 2,
+            head_size: 256,
+            num_layers: 2,
+            gpu_memory_mb: 256,
+            max_seq_len: Some(2048),
+            max_batch_size: Some(2),
+        };
+        let pool = match mlx_paged_attn::LayerKVPool::new(
+            cfg,
+            8,
+            64,
+            mlx_paged_attn::metal::MetalDtype::BFloat16,
+        ) {
+            Ok(p) => Arc::new(p),
+            Err(e) => {
+                eprintln!(
+                    "skipping geometric_pre_evict_growth_limit_preserves_cache_up_to_max_step_and_evicts_above: {e}"
+                );
+                return;
+            }
+        };
+        let allocator = Arc::new(Mutex::new(BlockAllocator::new(8, 64, 32)));
+        let mut adapter = PagedKVCacheAdapter::new(Arc::clone(&allocator), Arc::clone(&pool), 32)
+            .expect("adapter");
+        assert_eq!(adapter.pre_evict_growth_limit_blocks(), None);
+        adapter.set_extent_growth(2);
+        assert_eq!(adapter.pre_evict_growth_limit_blocks(), Some(2));
+        adapter.set_extent_growth_geometric(2, 16);
+        assert_eq!(adapter.extent_growth_blocks(), Some(2));
+        assert_eq!(adapter.pre_evict_growth_limit_blocks(), Some(16));
+
+        // Seed 6 evictable cached blocks + 2 free blocks (total 8, max 64).
+        adapter.reset_for_new_request(1).unwrap();
+        adapter.allocate_suffix_blocks(6 * 32).unwrap();
+        adapter
+            .record_tokens(&(0..6 * 32u32).collect::<Vec<u32>>())
+            .unwrap();
+        assert_eq!(adapter.register_full_blocks_for_reuse(&[], 0).unwrap(), 6);
+        adapter.release_request().unwrap();
+
+        let guard = allocator.lock().unwrap();
+        assert_eq!(guard.num_free_blocks(), 2);
+        assert_eq!(guard.num_evictable_blocks(), 6);
+        // Multi-extent burst within max_step (needed=9 -> free_shortfall=7 <= 16): preserves all 6 cached blocks.
+        assert_eq!(adapter.grow_shortfall(&guard, 9), 7);
+        // Exact max_step boundary (needed=18 -> free_shortfall=16 <= 16): still preserves cached blocks.
+        assert_eq!(adapter.grow_shortfall(&guard, 18), 16);
+        // Burst above max_step (needed=19 -> free_shortfall=17 > 16): subtracts 6 evictable -> 11.
+        assert_eq!(adapter.grow_shortfall(&guard, 19), 11);
+    }
+
     /// Geometric extent growth doubles in extent-aligned jumps (`4 -> 8 -> 16 -> 24`
     /// with `min_extent = 4, max_step_blocks = 8`), preserves `extent`-aligned shrink
     /// granularity, and steps down by halves to the linear extent when either the

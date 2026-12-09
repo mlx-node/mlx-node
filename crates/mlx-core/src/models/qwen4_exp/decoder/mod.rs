@@ -1204,7 +1204,11 @@ impl Decoder {
             // the lazy graph without blocking the CPU or draining the GPU.
             // Disk serialization (`to_int8`/`to_uint16_native`/`to_float32`)
             // and off-Metal fallback synchronize when needed.
-            MxArray::flush_graph_barrier_with_context(&arrays, "qwen4::prefix_cell::quantize")?;
+            if super::cuda_qwen4_fast_enabled() {
+                MxArray::async_eval_arrays_with_context(&arrays, "qwen4::prefix_cell::quantize")?;
+            } else {
+                MxArray::flush_graph_barrier_with_context(&arrays, "qwen4::prefix_cell::quantize")?;
+            }
         }
         Ok(Some(cell))
     }
@@ -2895,7 +2899,7 @@ impl Decoder {
         let main = self.gguf();
         let c = self.config.clone();
         let has_nvfp4 = self.weights.nvfp4_bank(i).is_some();
-        if main || (super::cuda_qwen4_fast_enabled() && has_nvfp4 && (2..=16).contains(&rows)) {
+        if main || (super::cuda_qwen4_fast_enabled() && has_nvfp4 && (2..=32).contains(&rows)) {
             let fused_routes = if main {
                 self.metal_fused_router(x, i)?
             } else {
@@ -2909,7 +2913,7 @@ impl Decoder {
                     &format!("layers.{i}.mlp.gate.weight"),
                     &format!("blk.{i}.ffn_gate_inp.weight"),
                 )?;
-                if super::cuda_qwen4_fast_enabled() && (2..=16).contains(&rows) {
+                if super::cuda_qwen4_fast_enabled() && (2..=32).contains(&rows) {
                     let (selected, scores) =
                         if let Some(routes) =
                             crate::kernels::qwen4::router_topk_cuda(&logits, c.num_experts_per_tok)?

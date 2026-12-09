@@ -9,6 +9,7 @@
 #include "mlx/primitives.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <limits>
@@ -243,6 +244,284 @@ private:
   int mask_mode_;
   int cache_len_;
   bool out_bthd_;
+};
+
+struct SdpaFewBatchedParams {
+  CUdeviceptr K[8];
+  CUdeviceptr V[8];
+  CUdeviceptr M[8];
+  int64_t k_sh[8];
+  int64_t k_ss[8];
+  int64_t v_sh[8];
+  int64_t v_ss[8];
+  int64_t m_sq[8];
+  int32_t k_len[8];
+  int32_t lane_splits[8];
+};
+static_assert(
+    sizeof(SdpaFewBatchedParams) == 576 && alignof(SdpaFewBatchedParams) == 8);
+
+struct SdpaFewLaneSplits {
+  int32_t splits[8];
+};
+static_assert(
+    sizeof(SdpaFewLaneSplits) == 32 && alignof(SdpaFewLaneSplits) == 4);
+
+class SdpaTcFewBatchedCuda : public UnaryPrimitive {
+public:
+  SdpaTcFewBatchedCuda(
+      Stream stream,
+      float scale,
+      int num_lanes,
+      uint8_t mask_bitmask)
+      : UnaryPrimitive(stream),
+        scale_(scale),
+        num_lanes_(num_lanes),
+        mask_bitmask_(mask_bitmask) {}
+
+  void eval_cpu(const std::vector<array>&, array&) override {
+    throw std::runtime_error("SdpaTcFewBatchedCuda requires CUDA");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, array& out) override {
+    auto& encoder = cu::get_command_encoder(stream());
+    const int N = num_lanes_;
+    if (N < 1 || N > 8) {
+      throw std::invalid_argument("SdpaTcFewBatchedCuda: unsupported lane count");
+    }
+    size_t mask_count = 0;
+    for (int b = 0; b < N; ++b) {
+      if ((mask_bitmask_ >> b) & 1u) ++mask_count;
+    }
+    if (inputs.size() != static_cast<size_t>(1 + 2 * N) + mask_count) {
+      throw std::invalid_argument("SdpaTcFewBatchedCuda: input count mismatch");
+    }
+
+    auto ensure_kv_aligned = [&](const array& a) -> array {
+      const bool ok = a.strides(3) == 1 && (a.strides(2) % 8 == 0) &&
+          (a.strides(1) % 8 == 0) && (a.strides(0) % 8 == 0) &&
+          (reinterpret_cast<uintptr_t>(gpu_ptr<void>(a)) % 16 == 0);
+      if (ok) {
+        return a;
+      }
+      auto copy = contiguous_copy_gpu(a, stream());
+      encoder.add_temporary(copy);
+      return copy;
+    };
+
+    array q = cu::ensure_row_contiguous_aligned<16>(inputs[0], stream(), encoder);
+    if (q.dtype() != bfloat16 || q.ndim() != 4 || q.shape(0) != N) {
+      throw std::invalid_argument("SdpaTcFewBatchedCuda: unsupported query shape");
+    }
+    const int Hq = q.shape(1);
+    const int Q_len = q.shape(2);
+    const int D = q.shape(3);
+    if ((D != 128 && D != 256) || Q_len < 1 || Q_len > 16 || Hq <= 0 ||
+        Hq > std::numeric_limits<int>::max() / D) {
+      throw std::invalid_argument("SdpaTcFewBatchedCuda: unsupported query geometry");
+    }
+
+    std::vector<array> ks;
+    std::vector<array> vs;
+    std::vector<array> ms;
+    ks.reserve(N);
+    vs.reserve(N);
+    ms.reserve(mask_count);
+
+    int Hkv = 0;
+    size_t mask_idx = static_cast<size_t>(1 + 2 * N);
+    SdpaFewBatchedParams params{};
+    SdpaFewLaneSplits lane_splits{};
+    for (int b = 0; b < N; ++b) {
+      array k = ensure_kv_aligned(inputs[1 + b]);
+      array v = ensure_kv_aligned(inputs[1 + N + b]);
+      if (k.dtype() != bfloat16 || v.dtype() != bfloat16 ||
+          k.ndim() != 4 || v.ndim() != 4 ||
+          k.shape(0) != 1 || k.shape(2) < 1 || k.shape(3) != D ||
+          v.shape() != k.shape()) {
+        throw std::invalid_argument("SdpaTcFewBatchedCuda: unsupported KV shape");
+      }
+      if (b == 0) {
+        Hkv = k.shape(1);
+        if (Hkv <= 0 || Hkv > 65535 || Hq < Hkv || Hq % Hkv != 0) {
+          throw std::invalid_argument("SdpaTcFewBatchedCuda: unsupported head count");
+        }
+      } else if (k.shape(1) != Hkv) {
+        throw std::invalid_argument("SdpaTcFewBatchedCuda: mismatched Hkv across lanes");
+      }
+      const int K_len = k.shape(2);
+      params.K[b] = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(k));
+      params.V[b] = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(v));
+      params.k_sh[b] = k.strides(1);
+      params.k_ss[b] = k.strides(2);
+      params.v_sh[b] = v.strides(1);
+      params.v_ss[b] = v.strides(2);
+      params.k_len[b] = K_len;
+
+      if ((mask_bitmask_ >> b) & 1u) {
+        array m = cu::ensure_row_contiguous_aligned<1>(
+            inputs[mask_idx++], stream(), encoder);
+        int64_t m_sq = 0;
+        if (m.dtype() == bool_ && m.ndim() == 4 &&
+            m.shape(0) == 1 && m.shape(1) == 1 &&
+            (m.shape(2) == 1 || m.shape(2) == Q_len) && m.shape(3) == K_len) {
+          m_sq = (m.shape(2) == 1) ? 0LL : static_cast<int64_t>(K_len);
+        } else if (m.dtype() == bool_ && m.ndim() == 2 &&
+                   (m.shape(0) == 1 || m.shape(0) == Q_len) &&
+                   m.shape(1) == K_len) {
+          m_sq = (m.shape(0) == 1) ? 0LL : static_cast<int64_t>(K_len);
+        } else {
+          throw std::invalid_argument("SdpaTcFewBatchedCuda: unsupported mask shape");
+        }
+        params.M[b] = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(m));
+        params.m_sq[b] = m_sq;
+        ms.push_back(std::move(m));
+      } else {
+        params.M[b] = 0;
+        params.m_sq[b] = 0;
+      }
+      ks.push_back(std::move(k));
+      vs.push_back(std::move(v));
+    }
+
+    const int gqa = Hq / Hkv;
+    if (gqa > 96) {
+      throw std::invalid_argument("SdpaTcFewBatchedCuda: unsupported GQA ratio");
+    }
+    const int M = gqa * Q_len;
+    const int num_q_tiles = (M <= 96) ? 1 : 2;
+    const int M_tile = (num_q_tiles == 1) ? M : (gqa * 8);
+    const int num_warps = (M_tile + 15) / 16;
+    if (M < 1 || (num_q_tiles == 2 && (Q_len <= 8 || M_tile > 96)) ||
+        num_warps < 1 || num_warps > 6) {
+      throw std::invalid_argument("SdpaTcFewBatchedCuda: unsupported warp tile");
+    }
+
+    const int max_splits_cap =
+        (Hkv >= 8) ? 6 : ((Hkv >= 4) ? 8 : ((num_q_tiles == 2) ? 12 : 16));
+    int max_splits = 1;
+    for (int b = 0; b < N; ++b) {
+      const int total_tiles = (params.k_len[b] + 31) / 32;
+      const int ns = std::min(max_splits_cap, std::max(1, total_tiles));
+      params.lane_splits[b] = ns;
+      lane_splits.splits[b] = ns;
+      max_splits = std::max(max_splits, ns);
+    }
+
+    array partial_o(Shape{N, Hkv, max_splits, M, D}, bfloat16, nullptr, {});
+    array partial_m(Shape{N, Hkv, max_splits, M}, float32, nullptr, {});
+    array partial_l(Shape{N, Hkv, max_splits, M}, float32, nullptr, {});
+    partial_o.set_data(cu::malloc_async(partial_o.nbytes(), encoder));
+    partial_m.set_data(cu::malloc_async(partial_m.nbytes(), encoder));
+    partial_l.set_data(cu::malloc_async(partial_l.nbytes(), encoder));
+    encoder.add_temporary(partial_o);
+    encoder.add_temporary(partial_m);
+    encoder.add_temporary(partial_l);
+
+    out.set_data(cu::malloc_async(out.nbytes(), encoder));
+
+    encoder.set_input_array(q);
+    for (int b = 0; b < N; ++b) {
+      encoder.set_input_array(ks[b]);
+      encoder.set_input_array(vs[b]);
+    }
+    for (const auto& m : ms) {
+      encoder.set_input_array(m);
+    }
+    encoder.set_output_array(partial_o);
+    encoder.set_output_array(partial_m);
+    encoder.set_output_array(partial_l);
+
+    // [D==256 ? 1 : 0][num_warps - 1][has_any_mask ? 1 : 0]
+    static constexpr const char* kBatchedSplitEntries[2][6][2] = {
+        {{"mlx_node_sdpa_tc_split_batched<128,1,1,0>",
+          "mlx_node_sdpa_tc_split_batched<128,1,4,0>"},
+         {"mlx_node_sdpa_tc_split_batched<128,2,1,0>",
+          "mlx_node_sdpa_tc_split_batched<128,2,4,0>"},
+         {"mlx_node_sdpa_tc_split_batched<128,3,1,0>",
+          "mlx_node_sdpa_tc_split_batched<128,3,4,0>"},
+         {"mlx_node_sdpa_tc_split_batched<128,4,1,0>",
+          "mlx_node_sdpa_tc_split_batched<128,4,4,0>"},
+         {"mlx_node_sdpa_tc_split_batched<128,5,1,0>",
+          "mlx_node_sdpa_tc_split_batched<128,5,4,0>"},
+         {"mlx_node_sdpa_tc_split_batched<128,6,1,0>",
+          "mlx_node_sdpa_tc_split_batched<128,6,4,0>"}},
+        {{"mlx_node_sdpa_tc_split_batched<256,1,1,1>",
+          "mlx_node_sdpa_tc_split_batched<256,1,4,1>"},
+         {"mlx_node_sdpa_tc_split_batched<256,2,1,1>",
+          "mlx_node_sdpa_tc_split_batched<256,2,4,1>"},
+         {"mlx_node_sdpa_tc_split_batched<256,3,1,1>",
+          "mlx_node_sdpa_tc_split_batched<256,3,4,1>"},
+         {"mlx_node_sdpa_tc_split_batched<256,4,1,0>",
+          "mlx_node_sdpa_tc_split_batched<256,4,4,0>"},
+         {"mlx_node_sdpa_tc_split_batched<256,5,1,0>",
+          "mlx_node_sdpa_tc_split_batched<256,5,4,0>"},
+         {"mlx_node_sdpa_tc_split_batched<256,6,1,0>",
+          "mlx_node_sdpa_tc_split_batched<256,6,4,0>"}},
+    };
+    const int d_idx = (D == 256) ? 1 : 0;
+    const int m_idx = (mask_bitmask_ != 0u) ? 1 : 0;
+    auto split_kernel = cu::jit_kernel(
+        encoder.device(), sdpa_tc_few_source,
+        kBatchedSplitEntries[d_idx][num_warps - 1][m_idx]);
+    constexpr float kLog2E = 1.4426950408889634f;
+    cu::KernelArgs sargs;
+    sargs.append(q);
+    sargs.append_ptr(&params);
+    sargs.append(partial_o);
+    sargs.append(partial_m);
+    sargs.append(partial_l);
+    sargs.append<int32_t>(N);
+    sargs.append<int32_t>(Hkv);
+    sargs.append<int32_t>(gqa);
+    sargs.append<int32_t>(Q_len);
+    sargs.append<float>(scale_ * kLog2E);
+    sargs.append<int32_t>(max_splits);
+    sargs.append<int32_t>(num_q_tiles);
+    encoder.add_kernel_node_raw(
+        split_kernel, dim3(max_splits, Hkv, N * num_q_tiles),
+        dim3(32, num_warps, 1), {}, 0, sargs.args());
+
+    encoder.set_input_array(partial_o);
+    encoder.set_input_array(partial_m);
+    encoder.set_input_array(partial_l);
+    encoder.set_output_array(out);
+    static constexpr const char* kBatchedReduceEntries[2] = {
+        "mlx_node_sdpa_tc_reduce_batched<128>",
+        "mlx_node_sdpa_tc_reduce_batched<256>",
+    };
+    auto reduce_kernel = cu::jit_kernel(
+        encoder.device(), sdpa_tc_few_source, kBatchedReduceEntries[d_idx]);
+    cu::KernelArgs rargs;
+    rargs.append(partial_o);
+    rargs.append(partial_m);
+    rargs.append(partial_l);
+    rargs.append(out);
+    rargs.append_ptr(&lane_splits);
+    rargs.append<int32_t>(Hkv);
+    rargs.append<int32_t>(M);
+    rargs.append<int32_t>(max_splits);
+    rargs.append<int32_t>(gqa);
+    rargs.append<int32_t>(Q_len);
+    encoder.add_kernel_node_raw(
+        reduce_kernel, dim3(M, Hkv, N), dim3(32, 1, 1), {}, 0, rargs.args());
+  }
+
+  DEFINE_NAME(SdpaTcFewBatchedCuda)
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* rhs = dynamic_cast<const SdpaTcFewBatchedCuda*>(&other);
+    return rhs && rhs->scale_ == scale_ && rhs->num_lanes_ == num_lanes_ &&
+        rhs->mask_bitmask_ == mask_bitmask_;
+  }
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    const auto& q = inputs[0];
+    return {Shape{q.shape(0), q.shape(2), q.shape(1) * q.shape(3)}};
+  }
+
+private:
+  float scale_;
+  int num_lanes_;
+  uint8_t mask_bitmask_;
 };
 
 class SdpaPrefillD256Cuda : public UnaryPrimitive {
@@ -661,6 +940,97 @@ extern "C" mlx_array* mlx_sdpa_tc_few_masked_bthd_cuda(
       "mlx_sdpa_tc_few_masked_bthd_cuda");
 }
 
+extern "C" mlx_array* mlx_sdpa_tc_few_batched_bthd_cuda(
+    mlx_array* q_handle,
+    mlx_array* const* k_handles,
+    mlx_array* const* v_handles,
+    mlx_array* const* mask_handles,
+    int32_t num_lanes,
+    float scale) {
+  try {
+    using namespace mlx::core;
+    if (!q_handle || !k_handles || !v_handles ||
+        num_lanes < 1 || num_lanes > 8 ||
+        !std::isfinite(scale) || scale <= 0.0f ||
+        default_device() != Device::gpu ||
+        cu::device(Device::gpu).compute_capability_major() < 8) {
+      return nullptr;
+    }
+    const auto& q = *reinterpret_cast<array*>(q_handle);
+    if (q.dtype() != bfloat16 || q.ndim() != 4 || q.shape(0) != num_lanes) {
+      return nullptr;
+    }
+    const int Hq = q.shape(1);
+    const int Q_len = q.shape(2);
+    const int D = q.shape(3);
+    if ((D != 128 && D != 256) || Q_len < 1 || Q_len > 16 || Hq <= 0 ||
+        Hq > std::numeric_limits<int>::max() / D) {
+      return nullptr;
+    }
+    std::vector<array> inputs;
+    inputs.reserve(static_cast<size_t>(1 + 3 * num_lanes));
+    inputs.push_back(q);
+    int Hkv = 0;
+    for (int b = 0; b < num_lanes; ++b) {
+      if (!k_handles[b] || !v_handles[b]) return nullptr;
+      const auto& k = *reinterpret_cast<array*>(k_handles[b]);
+      const auto& v = *reinterpret_cast<array*>(v_handles[b]);
+      if (k.dtype() != bfloat16 || v.dtype() != bfloat16 ||
+          k.ndim() != 4 || v.ndim() != 4 ||
+          k.shape(0) != 1 || k.shape(2) < 1 || k.shape(3) != D ||
+          v.shape() != k.shape()) {
+        return nullptr;
+      }
+      if (b == 0) {
+        Hkv = k.shape(1);
+        if (Hkv <= 0 || Hkv > 65535 || Hq < Hkv || Hq % Hkv != 0) {
+          return nullptr;
+        }
+      } else if (k.shape(1) != Hkv) {
+        return nullptr;
+      }
+      inputs.push_back(k);
+    }
+    for (int b = 0; b < num_lanes; ++b) {
+      inputs.push_back(*reinterpret_cast<array*>(v_handles[b]));
+    }
+    const int gqa = Hq / Hkv;
+    if (gqa > 96) return nullptr;
+    const int M = gqa * Q_len;
+    const bool ok_single = (M >= 1 && M <= 96);
+    const bool ok_two_tile = (Q_len > 8 && gqa * 8 <= 96);
+    if (!ok_single && !ok_two_tile) return nullptr;
+
+    uint8_t mask_bitmask = 0u;
+    for (int b = 0; b < num_lanes; ++b) {
+      if (mask_handles && mask_handles[b]) {
+        const auto& m = *reinterpret_cast<array*>(mask_handles[b]);
+        const int K_len = inputs[1 + b].shape(2);
+        const bool ok_4d = m.ndim() == 4 && m.shape(0) == 1 &&
+            m.shape(1) == 1 && (m.shape(2) == 1 || m.shape(2) == Q_len) &&
+            m.shape(3) == K_len;
+        const bool ok_2d = m.ndim() == 2 &&
+            (m.shape(0) == 1 || m.shape(0) == Q_len) && m.shape(1) == K_len;
+        if (m.dtype() != bool_ || (!ok_4d && !ok_2d)) {
+          return nullptr;
+        }
+        mask_bitmask |= static_cast<uint8_t>(1u << b);
+        inputs.push_back(m);
+      }
+    }
+    auto result = array(
+        Shape{num_lanes, Q_len, Hq * D}, bfloat16,
+        std::make_shared<sdpa_few::SdpaTcFewBatchedCuda>(
+            default_stream(Device::gpu), scale, num_lanes, mask_bitmask),
+        std::move(inputs));
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    std::cerr << "mlx_sdpa_tc_few_batched_bthd_cuda error: " << e.what()
+              << std::endl;
+  }
+  return nullptr;
+}
+
 extern "C" mlx_array* mlx_sdpa_tc_few_cuda(
     mlx_array* q_handle, mlx_array* k_handle, mlx_array* v_handle,
     float scale) {
@@ -785,6 +1155,22 @@ extern "C" mlx_array* mlx_sdpa_tc_few_masked_bthd_cuda(
   (void)mask_handle;
   (void)scale;
   (void)is_causal;
+  return nullptr;
+}
+
+extern "C" mlx_array* mlx_sdpa_tc_few_batched_bthd_cuda(
+    mlx_array* q_handle,
+    mlx_array* const* k_handles,
+    mlx_array* const* v_handles,
+    mlx_array* const* mask_handles,
+    int32_t num_lanes,
+    float scale) {
+  (void)q_handle;
+  (void)k_handles;
+  (void)v_handles;
+  (void)mask_handles;
+  (void)num_lanes;
+  (void)scale;
   return nullptr;
 }
 

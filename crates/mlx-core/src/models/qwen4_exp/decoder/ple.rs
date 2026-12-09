@@ -413,7 +413,7 @@ impl Decoder {
     }
 
     /// True when every safetensors PLE shard skips background row prefetch
-    /// (e.g. mmap-backed FP8/BF16 PLE shards on Unix or GPU-resident banks).
+    /// (e.g. mmap-backed FP8/BF16 PLE shards on Unix/Windows or GPU-resident banks).
     fn skips_safe_ple_prefetch(&self) -> bool {
         if self.gguf() || self.in_mtp() || self.config.ple_layer_ids.is_empty() {
             return false;

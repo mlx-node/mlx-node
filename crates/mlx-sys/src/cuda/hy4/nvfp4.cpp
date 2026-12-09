@@ -647,15 +647,24 @@ class Hy4LmHeadCuda final : public Primitive {
           fn, dim3(static_cast<uint32_t>(num_ctas), grid_y, 1),
           dim3(32, 8, 1), {}, 0, args.args());
     } else {
-      // BF16 dense
-      static constexpr const char* kBf16Mma[2][3] = {
+      // BF16 dense: M_TILES=1 (M<=8), 2 (9..16), 3 (17..24), 4 (M>=25 -> 32 rows/CTA)
+      // so M=17..32 streams the BF16 lm_head weight matrix ONCE from DRAM.
+      static constexpr const char* kBf16Mma[4][3] = {
           {"hy4_lm_head_bf16_mma<1, 0>", "hy4_lm_head_bf16_mma<1, 1>",
            "hy4_lm_head_bf16_mma<1, 2>"},
           {"hy4_lm_head_bf16_mma<2, 0>", "hy4_lm_head_bf16_mma<2, 1>",
            "hy4_lm_head_bf16_mma<2, 2>"},
+          {"hy4_lm_head_bf16_mma<3, 0>", "hy4_lm_head_bf16_mma<3, 1>",
+           "hy4_lm_head_bf16_mma<3, 2>"},
+          {"hy4_lm_head_bf16_mma<4, 0>", "hy4_lm_head_bf16_mma<4, 1>",
+           "hy4_lm_head_bf16_mma<4, 2>"},
       };
+      const int bf16_m_idx = (M <= 8) ? 0 : (M <= 16 ? 1 : (M <= 24 ? 2 : 3));
+      const int bf16_m_blk = (bf16_m_idx + 1) * 8;
+      const uint32_t bf16_grid_y =
+          static_cast<uint32_t>((M + bf16_m_blk - 1) / bf16_m_blk);
       auto fn = cu::jit_kernel(
-          encoder.device(), hy4_nvfp4_few_source, kBf16Mma[m_tile_idx][out_mode_]);
+          encoder.device(), hy4_nvfp4_few_source, kBf16Mma[bf16_m_idx][out_mode_]);
       ensure_smem_carveout(fn, (M <= 8) ? 50 : 25);
       const int max_tiles = (V + 15) / 16;
       num_ctas = is_argmax
@@ -688,7 +697,7 @@ class Hy4LmHeadCuda final : public Primitive {
       args.append<int32_t>(V);
       args.append<int32_t>(K);
       encoder.add_kernel_node_raw(
-          fn, dim3(static_cast<uint32_t>(num_ctas), m_blocks_16, 1),
+          fn, dim3(static_cast<uint32_t>(num_ctas), bf16_grid_y, 1),
           dim3(32, 8, 1), {}, 0, args.args());
     }
 

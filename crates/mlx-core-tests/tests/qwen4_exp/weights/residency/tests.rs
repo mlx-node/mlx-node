@@ -711,3 +711,77 @@ fn oversized_bank_is_rejected_before_any_payload_read() {
     assert_eq!(s.bytes_read, 0);
     assert!(s.banks.is_empty());
 }
+
+#[test]
+fn direct_safetensors_pins_embed_tokens_and_avoids_file_io_on_lookup() {
+    let mut s = Store::open_metadata(&fixture(), Some(&Store::fixture_pack_root())).unwrap();
+    assert!(!s.gguf);
+    assert!(s.tensors.contains_key("embed_tokens.weight"));
+    assert!(!is_hot("embed_tokens.weight"));
+
+    // Plan a realistic direct store where `store_fixed_bytes` excludes
+    // `embed_tokens.weight` (matching `load_inventory` for SafeTensors)
+    // and `plan.direct` is active.
+    s.plan_fixture_store().unwrap();
+    s.plan.direct = true;
+    s.prepare_fixture_hot().unwrap();
+
+    assert!(
+        s.resident_bank("embed_tokens.weight").is_some(),
+        "direct SafeTensors load must pin embed_tokens.weight in resident banks"
+    );
+
+    let bytes_after_load = s.bytes_read;
+    let misses_before = s.lookup.misses();
+    let rows = s.lookup_rows("embed_tokens.weight", &[0, 1, 0, 2]).unwrap();
+    assert_eq!(rows.shape().unwrap().as_ref()[0], 4);
+    assert_eq!(
+        s.bytes_read, bytes_after_load,
+        "resident embed_tokens.weight lookup must perform zero file I/O"
+    );
+    assert_eq!(
+        s.lookup.misses(),
+        misses_before,
+        "resident embed_tokens.weight lookup must incur zero misses"
+    );
+
+    // Unpinning must debit both `bank_bytes` and `cache_bytes` and still allow
+    // streamed embedding lookups afterward.
+    let bank_before_unpin = s.bank_bytes;
+    let cache_before_unpin = s.cache_bytes;
+    assert!(s.unpin_safe_embed_tokens());
+    assert!(s.resident_bank("embed_tokens.weight").is_none());
+    assert!(s.bank_bytes < bank_before_unpin);
+    assert_eq!(
+        cache_before_unpin - s.cache_bytes,
+        bank_before_unpin - s.bank_bytes
+    );
+    let streamed = s.lookup_rows("embed_tokens.weight", &[0, 1, 0, 2]).unwrap();
+    assert_eq!(streamed.shape().unwrap().as_ref()[0], 4);
+
+    // Tight headroom must gracefully skip pinning embed_tokens.weight without
+    // losing fixed projection banks.
+    let mut tight = Store::open_metadata(&fixture(), Some(&Store::fixture_pack_root())).unwrap();
+    tight.plan_fixture_store().unwrap();
+    let simulated_direct = 1u64 << 34; // 16 GiB unloaded direct experts
+    tight.plan.direct = true;
+    tight.plan.direct_bytes = simulated_direct;
+    tight.cache_limit = tight.cache_limit.saturating_add(simulated_direct);
+    let mut calls = 0usize;
+    tight
+        .prepare_hot_with_admission(&mut |need| {
+            calls += 1;
+            if need >= simulated_direct {
+                Err(napi::Error::from_reason("simulated tight headroom"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+    assert!(calls > 0);
+    assert!(!tight.banks.is_empty());
+    assert!(
+        tight.resident_bank("embed_tokens.weight").is_none(),
+        "tight headroom must skip embed_tokens.weight pin gracefully"
+    );
+}

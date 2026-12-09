@@ -120,7 +120,9 @@ __global__ __launch_bounds__(128, 4) void qwen4_gdn_batch_prepare_cuda(
     int P_tot,
     int kc,
     int Hk,
-    int Hv) {
+    int Hv,
+    int conv_map_packed,
+    int shared_prev_offs) {
   constexpr int D = 128;
   const int num_vecs = 2 * Hk + Hv;
   const int W = num_vecs * D;
@@ -144,17 +146,21 @@ __global__ __launch_bounds__(128, 4) void qwen4_gdn_batch_prepare_cuda(
   }
 
   // Load initial conv history ring [hist_len][4]
+  const int conv_lane =
+      (conv_map_packed >= 0) ? ((conv_map_packed >> (4 * lane)) & 0xF) : lane;
   nv_bfloat16 ring[7][4];
   for (int hr = 0; hr < hist_len; ++hr) {
     const uint2 packed = *reinterpret_cast<const uint2*>(
-        conv_in + ((size_t)lane * hist_len + hr) * W + ch0);
+        conv_in + ((size_t)conv_lane * hist_len + hr) * W + ch0);
     *reinterpret_cast<uint2*>(ring[hr]) = packed;
   }
 
   // Phase 1 (DEFERRED): advance conv ring by prev_keep[lane] rows & emit conv_out
   if constexpr (DEFERRED) {
     const int p_start = max(0, min(prev_row_offsets[lane], P_tot));
-    const int p_end = max(p_start, min(prev_row_offsets[lane + 1], P_tot));
+    const int p_end = shared_prev_offs
+        ? P_tot
+        : max(p_start, min(prev_row_offsets[lane + 1], P_tot));
     const int pk = max(0, min(prev_keep[lane], p_end - p_start));
     nv_bfloat16 settled[7][4];
     for (int hr = 0; hr < hist_len; ++hr) {
@@ -314,7 +320,8 @@ __device__ __forceinline__ void gdn_b_step_impl(
     int tiled_heads,
     int w_is_f32,
     int Hk,
-    int Hv) {
+    int Hv,
+    int shared_prev_offs) {
   constexpr int D = 128;
   constexpr int THREADS = 512;
   constexpr int ROWS_PER_BATCH = 64;
@@ -338,7 +345,9 @@ __device__ __forceinline__ void gdn_b_step_impl(
   int pk = 0;
   if constexpr (DEFERRED) {
     p_start = max(0, min(prev_row_offsets[lane_id], P_tot));
-    const int p_end = max(p_start, min(prev_row_offsets[lane_id + 1], P_tot));
+    const int p_end = shared_prev_offs
+        ? P_tot
+        : max(p_start, min(prev_row_offsets[lane_id + 1], P_tot));
     pk = max(0, min(prev_keep[lane_id], p_end - p_start));
   }
 
@@ -641,7 +650,8 @@ __global__ __launch_bounds__(512, 2) void qwen4_gdn_batch_step_cuda(
     int tiled_heads,
     int w_is_f32,
     int Hk,
-    int Hv) {
+    int Hv,
+    int shared_prev_offs) {
   const int hv = static_cast<int>(blockIdx.x);
   const int lane_id = static_cast<int>(blockIdx.y);
   const long long head_base = ((long long)lane_id * Hv + hv) * 128 * 128;
@@ -650,7 +660,7 @@ __global__ __launch_bounds__(512, 2) void qwen4_gdn_batch_step_cuda(
       state_in + head_base,
       state_out + head_base,
       z, norm_w, row_offsets, prev_row_offsets, prev_keep,
-      out, T_tot, P_tot, eps, tiled_heads, w_is_f32, Hk, Hv);
+      out, T_tot, P_tot, eps, tiled_heads, w_is_f32, Hk, Hv, shared_prev_offs);
 }
 
 template <bool DEFERRED>
@@ -677,7 +687,8 @@ __global__ __launch_bounds__(512, 2) void qwen4_gdn_batch_step_lanes_cuda(
     int tiled_heads,
     int w_is_f32,
     int Hk,
-    int Hv) {
+    int Hv,
+    int shared_prev_offs) {
   const int hv = static_cast<int>(blockIdx.x);
   const int lane_id = static_cast<int>(blockIdx.y);
   if (lane_id < 0 || lane_id >= 4) return;
@@ -690,7 +701,7 @@ __global__ __launch_bounds__(512, 2) void qwen4_gdn_batch_step_lanes_cuda(
       q, k, v, g, beta, prev_k, prev_v, prev_g, prev_beta,
       s_in_head, s_out_head,
       z, norm_w, row_offsets, prev_row_offsets, prev_keep,
-      out, T_tot, P_tot, eps, tiled_heads, w_is_f32, Hk, Hv);
+      out, T_tot, P_tot, eps, tiled_heads, w_is_f32, Hk, Hv, shared_prev_offs);
 }
 )cuda"
 R"cuda(

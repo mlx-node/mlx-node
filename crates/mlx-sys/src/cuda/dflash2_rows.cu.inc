@@ -20,6 +20,7 @@ using Dflash2RowsWord = unsigned int;
 #define DFLASH2_ROWS_TOP_P 1u
 #define DFLASH2_ROWS_MIN_P 2u
 #define DFLASH2_ROWS_HAS_RULES 4u
+#define DFLASH2_ROWS_BONUS_SENTINEL 8u
 #define DFLASH2_ROWS_RECORD 4u
 
 #define ROWS_THREADS DFLASH2_ROWS_THREADS
@@ -520,7 +521,9 @@ __device__ __forceinline__ void decide_row(
   for (unsigned int index = 0u; index < count; ++index)
     scratch.weights[index] = __fdiv_rn(scratch.weights[index], total);
 
-  const bool drafted = row_index < params.drafted_rows;
+  const bool drafted = row_index < params.drafted_rows &&
+      ((params.filters & DFLASH2_ROWS_BONUS_SENTINEL) == 0u ||
+       draft_ids[row_index] >= 0);
   const int* candidates =
       drafted ? candidate_ids + static_cast<unsigned long long>(row_index) * params.candidates
               : nullptr;
@@ -1265,7 +1268,9 @@ __global__ __launch_bounds__(DFLASH2_ROWS_FINALIZE_THREADS) void dflash2_rows_fu
       scratch.empty = true;
     } else {
       scratch.empty = false;
-      const bool drafted = row_index < params.drafted_rows;
+      const bool drafted = row_index < params.drafted_rows &&
+          ((params.filters & DFLASH2_ROWS_BONUS_SENTINEL) == 0u ||
+           draft_ids[row_index] >= 0);
       const float uniform = uniforms[row_index];
       float target_weight = __fmul_rn(uniform, total);
       bool need_range_walk = true;

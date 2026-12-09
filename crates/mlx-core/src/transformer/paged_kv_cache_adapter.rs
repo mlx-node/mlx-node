@@ -1934,14 +1934,30 @@ impl PagedKVCacheAdapter {
         self.extent_growth_blocks
     }
 
+    /// Maximum shortfall (in blocks) allowed to grow the pool before evicting
+    /// warm cached-only prefix blocks or idle peers.
+    ///
+    /// Linear-extent pools keep the single-extent cap (`extent_growth_blocks`);
+    /// geometric-extent pools allow up to one authorized geometric step
+    /// (`extent_growth_max_step_blocks`, falling back to `extent_growth_blocks`),
+    /// while `try_grow_pool` still enforces `max_num_blocks`, headroom probes,
+    /// and governor admission.
+    pub fn pre_evict_growth_limit_blocks(&self) -> Option<u32> {
+        if self.extent_growth_geometric {
+            self.extent_growth_max_step_blocks
+                .or(self.extent_growth_blocks)
+        } else {
+            self.extent_growth_blocks
+        }
+    }
+
     /// Blocks a reservation of `needed` must grow the pool by before
     /// `allocate` may evict a cached-only prefix block.
     ///
-    /// Single-extent growth (`needed - free <= extent`) still preserves warm
-    /// cache-only leaves so prefix reuse stays hot; multi-extent jumps
-    /// (`needed - free > extent`) subtract evictable dead leaves first so the
-    /// pool never allocates +1 GiB while thousands of dead cache blocks sit
-    /// unused.
+    /// Growth within [`Self::pre_evict_growth_limit_blocks`] (`needed - free <= limit`)
+    /// preserves warm cache-only leaves so prefix reuse stays hot; larger jumps
+    /// (`needed - free > limit`) subtract evictable dead leaves first so the
+    /// pool never overshoots while unused cache blocks sit idle.
     #[cfg(not(feature = "test-hooks"))]
     fn grow_shortfall(&self, allocator: &BlockAllocator, needed: u32) -> u32 {
         self.grow_shortfall_inner(allocator, needed)
@@ -1955,9 +1971,9 @@ impl PagedKVCacheAdapter {
 
     fn grow_shortfall_inner(&self, allocator: &BlockAllocator, needed: u32) -> u32 {
         let free_shortfall = needed.saturating_sub(allocator.num_free_blocks());
-        if let Some(extent) = self.extent_growth_blocks
+        if let Some(limit) = self.pre_evict_growth_limit_blocks()
             && allocator.num_blocks() < allocator.max_num_blocks()
-            && free_shortfall <= extent
+            && free_shortfall <= limit
         {
             return free_shortfall;
         }
@@ -4608,16 +4624,36 @@ impl PagedKVCacheAdapter {
             new_total_bytes as f64 / (1024.0 * 1024.0),
         );
         if inference_trace_enabled() {
-            write_inference_trace(format_args!(
-                "[MLX_TRACE] paged pool_grow blocks_before={} blocks_after={} old_mib={:.2} new_mib={:.2} drain_ms={:.3} grow_ms={:.3} ms={:.3}",
-                current,
-                new_num_blocks,
-                old_total_bytes as f64 / (1024.0 * 1024.0),
-                new_total_bytes as f64 / (1024.0 * 1024.0),
-                grow_started.duration_since(started).as_secs_f64() * 1000.0,
-                grow_started.elapsed().as_secs_f64() * 1000.0,
-                started.elapsed().as_secs_f64() * 1000.0,
-            ));
+            let (batches, alloc_ms, copy_ms, sync_ms, oom_retries) =
+                self.layer_kv_pool.last_grow_stats();
+            if batches > 0 {
+                write_inference_trace(format_args!(
+                    "[MLX_TRACE] paged pool_grow blocks_before={} blocks_after={} old_mib={:.2} new_mib={:.2} drain_ms={:.3} grow_ms={:.3} ms={:.3} batches={} alloc_ms={:.3} copy_ms={:.3} sync_ms={:.3} oom_retries={}",
+                    current,
+                    new_num_blocks,
+                    old_total_bytes as f64 / (1024.0 * 1024.0),
+                    new_total_bytes as f64 / (1024.0 * 1024.0),
+                    grow_started.duration_since(started).as_secs_f64() * 1000.0,
+                    grow_started.elapsed().as_secs_f64() * 1000.0,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    batches,
+                    alloc_ms,
+                    copy_ms,
+                    sync_ms,
+                    oom_retries,
+                ));
+            } else {
+                write_inference_trace(format_args!(
+                    "[MLX_TRACE] paged pool_grow blocks_before={} blocks_after={} old_mib={:.2} new_mib={:.2} drain_ms={:.3} grow_ms={:.3} ms={:.3}",
+                    current,
+                    new_num_blocks,
+                    old_total_bytes as f64 / (1024.0 * 1024.0),
+                    new_total_bytes as f64 / (1024.0 * 1024.0),
+                    grow_started.duration_since(started).as_secs_f64() * 1000.0,
+                    grow_started.elapsed().as_secs_f64() * 1000.0,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                ));
+            }
         }
         Ok(true)
     }

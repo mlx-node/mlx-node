@@ -26,9 +26,10 @@ pub(crate) fn lanes(
     (0..n).map(|_| lane(kept, cap, true)).collect()
 }
 
-/// `[1, q, q*q, ...]`, built by repeated f32 multiply (not `powi`).
-fn geometric(q: f32) -> [f32; MAX_WAVE_ROWS] {
-    let mut estimates = [0.0f32; MAX_WAVE_ROWS];
+/// `[1, q, q*q, ...]`, built by repeated f32 multiply (not `powi`),
+/// matching `MAX_TREE_NODES` (16).
+fn geometric(q: f32) -> [f32; 16] {
+    let mut estimates = [0.0f32; 16];
     let mut p = 1.0f32;
     for slot in &mut estimates {
         *slot = p;
@@ -98,12 +99,14 @@ fn online_ema_updates_and_enforces_monotonicity_both_directions() {
     let l = 4;
     let max_t = (l * MAX_ROWS_PER_LANE).min(MAX_WAVE_ROWS);
 
-    // 1. Upward shock at T=8 pushes T=9..=16 up to maintain verify_ms[4][T] >= verify_ms[4][T-1].
-    let before_8 = model.verify_cost(l, 8);
+    // 1. First direct observation at T=8 initializes prior-free (`alpha = 1.0`)
+    //    and pushes T=9..=max_t up to maintain verify_ms[4][T] >= verify_ms[4][T-1];
+    //    subsequent observations decay alpha = (1 / count).max(EMA_ALPHA).
     model.observe_verify(l, 8, 500.0);
-    let after_8 = model.verify_cost(l, 8);
-    let expected_8 = (1.0 - EMA_ALPHA) * before_8 + EMA_ALPHA * 500.0;
-    assert!((after_8 - expected_8).abs() < 1e-9);
+    assert!((model.verify_cost(l, 8) - 500.0).abs() < 1e-9);
+    model.observe_verify(l, 8, 300.0);
+    // Second observation uses alpha = 0.5 -> (500 + 300) / 2 = 400.0.
+    assert!((model.verify_cost(l, 8) - 400.0).abs() < 1e-9);
     for t in 2..=max_t {
         assert!(
             model.verify_cost(l, t) >= model.verify_cost(l, t - 1),
@@ -112,7 +115,7 @@ fn online_ema_updates_and_enforces_monotonicity_both_directions() {
             model.verify_cost(l, t - 1)
         );
     }
-    assert!(model.verify_cost(l, 9) >= after_8);
+    assert!(model.verify_cost(l, 9) >= model.verify_cost(l, 8));
 
     // 2. Downward shock at T=12 pulls T=1..=11 down to keep verify_ms[4][T] <= verify_ms[4][12].
     let mut model2 = WaveCostModel::new();
@@ -137,26 +140,22 @@ fn online_ema_updates_and_enforces_monotonicity_both_directions() {
     );
 
     // Anchor-only peer: 2 drafting lanes (4+4 rows) + 1 anchor-only peer (1 row)
-    // execute as actual `(L=3, T=9)`. Must update `verify_ms[3][9]`, leaving
-    // `verify_ms[2][8]` untouched.
+    // execute as actual `(L=3, T=9)`. Must update `verify_ms[3][9]` (prior-free
+    // on first direct observation), leaving `verify_ms[2][8]` untouched.
     let before_2_8 = model2.verify_cost(2, 8);
-    let before_3_9 = model2.verify_cost(3, 9);
     let t0 = Instant::now();
     model2.start_verify_wave(3, 9, t0);
     model2.complete_verify_wave(t0 + Duration::from_millis(90));
-    let expected_3_9 = (1.0 - EMA_ALPHA) * before_3_9 + EMA_ALPHA * 90.0;
-    assert!((model2.verify_cost(3, 9) - expected_3_9).abs() < 1e-9);
+    assert!((model2.verify_cost(3, 9) - 90.0).abs() < 1e-9);
     assert_eq!(model2.verify_cost(2, 8), before_2_8);
 
     // Zero-keep commit (`keep == 0` on all lanes -> no draft taps recorded) still
     // completes and records the executed verify cost accurately; a second
     // `complete_verify_wave` with no active wave is a no-op.
-    let before_2_6 = model2.verify_cost(2, 6);
     model2.start_verify_wave(2, 6, t0);
     model2.complete_verify_wave(t0 + Duration::from_millis(80));
     let after_2_6 = model2.verify_cost(2, 6);
-    let expected_2_6 = (1.0 - EMA_ALPHA) * before_2_6 + EMA_ALPHA * 80.0;
-    assert!((after_2_6 - expected_2_6).abs() < 1e-9);
+    assert!((after_2_6 - 80.0).abs() < 1e-9);
     model2.complete_verify_wave(t0 + Duration::from_millis(200));
     assert_eq!(model2.verify_cost(2, 6), after_2_6);
 
@@ -287,10 +286,10 @@ fn host_contention_spike_scales_unvisited_ar_baseline_symmetrically() {
     let hot = [0.95, 0.92, 0.90, 0.88, 0.86, 0.84, 0.82];
     let four_hot = lanes(4, hot, 3);
 
-    // 2x host-contention spike on (L=4, T=16) without ever visiting
-    // (L=4, T=4): unvisited AR baseline absorbs the transient spike up to
-    // `PROPAGATE_MAX_RATIO` (1.35x prior) so high-acceptance lanes stay
-    // drafting and NEVER falsely collapse to 1-row [1, 1, 1, 1].
+    // 2x host-contention / slower-hardware shift on (L=4, T=16) without ever
+    // visiting (L=4, T=4): unvisited AR baseline scales symmetrically by 2.0x
+    // (bounded only at `PROPAGATE_MAX_RATIO = 8.0`) so high-acceptance lanes
+    // stay drafting and NEVER falsely collapse to 1-row `[1, 1, 1, 1]`.
     let spiked_full = base_full * 2.0;
     let spiked_propose = model.propose_cost(4) * 2.0;
     for step in 0..25 {
@@ -303,21 +302,21 @@ fn host_contention_spike_scales_unvisited_ar_baseline_symmetrically() {
         );
         assert!(
             model.verify_cost(4, 4) <= base_ar * PROPAGATE_MAX_RATIO + 1e-9,
-            "unvisited AR baseline must stay bounded at <= 1.35x prior: got {:.2} vs {:.2}",
+            "unvisited AR baseline must stay bounded at <= PROPAGATE_MAX_RATIO prior: got {:.2} vs {:.2}",
             model.verify_cost(4, 4),
             base_ar * PROPAGATE_MAX_RATIO
         );
     }
     assert!(
-        (model.verify_cost(4, 4) - base_ar * PROPAGATE_MAX_RATIO).abs() < 1e-6,
-        "unvisited AR baseline must saturate cleanly at 1.35x prior under 2x spike: got {:.2} vs {:.2}",
+        (model.verify_cost(4, 4) - base_ar * 2.0).abs() < 1e-6,
+        "unvisited AR baseline must scale symmetrically by 2.0x: got {:.2} vs {:.2}",
         model.verify_cost(4, 4),
-        base_ar * PROPAGATE_MAX_RATIO
+        base_ar * 2.0
     );
 
     // Once host contention subsides back to 1x, both (L=4, T=16) and
     // unvisited (L=4, T=4) relax cleanly back to ~1.0x prior with zero undershoot.
-    for _ in 0..30 {
+    for _ in 0..35 {
         model.observe_verify(4, 16, base_full);
         model.observe_propose(4, prior_propose_ms(4));
     }
@@ -340,17 +339,17 @@ fn sustained_wide_only_slowdown_bounds_ar_inflation_and_reduces_verify_width() {
     // Baseline: under the cold prior, 4 lanes with 0.75 keep rates pick full 16 rows.
     assert_eq!(model.select_wave_rows(&four_moderate), vec![4, 4, 4, 4]);
 
-    // Sustained wide-only slowdown (`160 ms` at L=4, T=16): unvisited
-    // `verify_ms[4][4]` MUST NOT inflate past `1.35 * prior`, and the
-    // selector MUST reduce total verify width below 16 rows instead of
-    // staying stuck at slow 16-row verify!
-    for _ in 0..25 {
+    // Sustained true wide-only slowdown (`52 ms` at L=4, T=4 vs `160 ms` at L=4, T=16):
+    // once narrow and wide widths are both observed, live OLS detects the steep
+    // marginal slope and reduces verify width below 16 rows!
+    for _ in 0..8 {
+        model.observe_verify(4, 4, base_ar);
         model.observe_verify(4, 16, 160.0);
     }
     assert!(
-        model.verify_cost(4, 4) <= base_ar * PROPAGATE_MAX_RATIO + 1e-9,
-        "wide-only 160ms slowdown must cap verify_ms[4][4] at <= 1.35x prior ({:.2} ms), got {:.2} ms",
-        base_ar * PROPAGATE_MAX_RATIO,
+        (model.verify_cost(4, 4) - base_ar).abs() < 1e-6,
+        "directly observed AR baseline must stay at {:.2} ms, got {:.2} ms",
+        base_ar,
         model.verify_cost(4, 4)
     );
     let chosen = model.select_wave_rows(&four_moderate);
@@ -374,16 +373,16 @@ fn m8_wave_cost_model_reaches_8_on_1l_16_on_2l_and_caps_4l_at_16() {
     let two_hot = lanes(2, hot, 7);
     assert_eq!(model.select_wave_rows(&two_hot), vec![8, 8]);
 
-    // 4L adaptive with cap=7 caps total wave rows at MAX_WAVE_ROWS (16).
+    // 4L adaptive with cap=7 caps total wave rows at Metal's max_wave_rows (16).
     let four_hot = lanes(4, hot, 7);
     let chosen_4l = model.select_wave_rows(&four_hot);
-    assert_eq!(chosen_4l.iter().sum::<usize>(), MAX_WAVE_ROWS);
+    assert_eq!(chosen_4l.iter().sum::<usize>(), model.max_wave_rows());
     assert_eq!(chosen_4l, vec![4, 4, 4, 4]);
 
-    // 4L fixed with cap=7 fairly trims total wave rows to MAX_WAVE_ROWS (16).
+    // 4L fixed with cap=7 fairly trims total wave rows to Metal's max_wave_rows (16).
     let four_fixed: Vec<_> = (0..4).map(|_| lane(hot, 7, false)).collect();
     let fixed_4l = model.select_wave_rows(&four_fixed);
-    assert_eq!(fixed_4l.iter().sum::<usize>(), MAX_WAVE_ROWS);
+    assert_eq!(fixed_4l.iter().sum::<usize>(), model.max_wave_rows());
     assert_eq!(fixed_4l, vec![4, 4, 4, 4]);
 }
 
@@ -643,8 +642,8 @@ fn multilane_live_slope_convergence_interpolates_unvisited_widths_smoothly() {
         (c3 - 21.5).abs() < 0.1 && (c9 - 24.5).abs() < 0.1 && (c15 - 27.5).abs() < 0.1,
         "L=3 live slope fit must interpolate (T=3: 21.5, T=9: 24.5, T=15: 27.5), got ({c3:.2}, {c9:.2}, {c15:.2})"
     );
-    // Unvisited verify_ms slots are also monotonic across the entire row.
-    for t in 2..=MAX_WAVE_ROWS {
+    // Unvisited verify_ms slots are also monotonic across the entire L=3 row.
+    for t in 2..=(3 * MAX_ROWS_PER_LANE).min(MAX_WAVE_ROWS) {
         assert!(
             model.verify_cost(3, t) >= model.verify_cost(3, t - 1),
             "verify_ms[3] must stay monotonic at T={t}: {} < {}",
@@ -1032,5 +1031,225 @@ fn bucket3_long_context_isolated_from_bucket2_and_allows_flatter_ols_fit() {
     assert!(
         (noisy_fit.slope_ms - expected_floor).abs() < 1e-6,
         "Bucket 3 noisy OLS slope must clamp to 0.25 * prior_slope ({expected_floor:.4}), got {noisy_fit:?}"
+    );
+}
+
+#[test]
+fn cuda_compact_35b_prior_no_clamp_collapse_and_reaches_32_rows() {
+    use mlx_core::models::qwen4_exp::decoder::lanes::{
+        VERIFY_LANE_MAX_TOTAL_ROWS, VERIFY_LANE_MAX_TOTAL_ROWS_METAL,
+        verify_lane_max_total_rows_for,
+    };
+
+    assert_eq!(VERIFY_LANE_MAX_TOTAL_ROWS, 32);
+    assert_eq!(VERIFY_LANE_MAX_TOTAL_ROWS_METAL, 16);
+    assert_eq!(verify_lane_max_total_rows_for(true), 32);
+    assert_eq!(verify_lane_max_total_rows_for(false), 16);
+
+    let mut cuda_model = WaveCostModel::with_moe_cuda(256, 8);
+    assert_eq!(cuda_model.max_wave_rows(), 32);
+    // Cold prior: base = 26.0 + 3.5*(L-1), slope = 1.7 ms/row.
+    assert!((cuda_model.verify_cost(1, 1) - 27.7).abs() < 1e-6);
+    assert!((cuda_model.verify_cost(4, 4) - 43.3).abs() < 1e-6);
+    assert!((cuda_model.verify_cost(4, 16) - 63.7).abs() < 1e-6);
+    assert!((cuda_model.verify_cost(4, 32) - 90.9).abs() < 1e-6);
+
+    // 4 hot lanes on CUDA with cap=7 reach full 32 total rows ([8, 8, 8, 8])!
+    let hot = [0.98, 0.96, 0.95, 0.94, 0.92, 0.90, 0.88];
+    let four_hot = lanes(4, hot, 7);
+    let chosen_cuda = cuda_model.select_wave_rows(&four_hot);
+    assert_eq!(chosen_cuda, vec![8, 8, 8, 8]);
+    assert_eq!(chosen_cuda.iter().sum::<usize>(), 32);
+
+    // 4 fixed lanes on CUDA with cap=7 also keep full [8, 8, 8, 8] = 32 rows.
+    let four_fixed: Vec<_> = (0..4).map(|_| lane(hot, 7, false)).collect();
+    assert_eq!(cuda_model.select_wave_rows(&four_fixed), vec![8, 8, 8, 8]);
+
+    // Real CUDA long-context observation (`85 ms` at L=4, T=16, never visiting T=4):
+    // must scale unvisited `verify_ms[4][4]` symmetrically (no 1.35x clamp collapse!).
+    let moderate = [0.65, 0.62, 0.60, 0.58, 0.55, 0.52, 0.50];
+    let four_mod = lanes(4, moderate, 7);
+    for _ in 0..10 {
+        cuda_model.observe_verify(4, 16, 85.0);
+    }
+    assert!((cuda_model.verify_cost(4, 16) - 85.0).abs() < 1e-6);
+    let chosen_after = cuda_model.select_wave_rows(&four_mod);
+    assert!(
+        chosen_after.iter().all(|&r| r >= 2),
+        "CUDA L=4 at 85ms must NOT collapse moderate lanes to [1,1,1,1], got {chosen_after:?}"
+    );
+
+    // Even starting from Metal compact prior (`15.7 + 2.5*(L-1) + 0.55*T`, where
+    // 85ms at T=16 is ~2.66x prior!), PROPAGATE_MAX_RATIO = 8.0 + prior-free init
+    // scales unvisited AR baseline symmetrically so lanes never collapse to [1; 4].
+    let mut metal_shifted = WaveCostModel::with_moe(256, 8);
+    metal_shifted.observe_verify(4, 16, 85.0);
+    assert!((metal_shifted.verify_cost(4, 16) - 85.0).abs() < 1e-6);
+    let ratio = 85.0 / prior_verify_ms_for(4, 16, 256, 8);
+    let expected_ar = prior_verify_ms_for(4, 4, 256, 8) * ratio;
+    assert!(
+        (metal_shifted.verify_cost(4, 4) - expected_ar).abs() < 1e-6,
+        "unvisited AR must scale symmetrically without 1.35x pinning: got {:.2} vs {:.2}",
+        metal_shifted.verify_cost(4, 4),
+        expected_ar
+    );
+    let chosen_shifted = metal_shifted.select_wave_rows(&four_mod);
+    assert!(
+        chosen_shifted.iter().all(|&r| r >= 2),
+        "3x slower hardware observation must not collapse wave to [1; 4], got {chosen_shifted:?}"
+    );
+}
+
+#[test]
+fn multilane_context_buckets_isolate_2k_80k_150k_waves() {
+    let mut model = WaveCostModel::with_moe_cuda(256, 8);
+    let moderate = [0.65, 0.62, 0.60, 0.58, 0.55, 0.52, 0.50];
+    let four_mod = lanes(4, moderate, 7);
+
+    // Train Bucket 0 (<=2K) with fast short-context timings via timer API.
+    let t0 = Instant::now();
+    for _ in 0..6 {
+        model.start_verify_wave_ctx(4, 8, 1_500, t0);
+        model.complete_verify_wave(t0 + Duration::from_millis(38));
+        model.start_verify_wave_ctx(4, 24, 1_500, t0);
+        model.complete_verify_wave(t0 + Duration::from_millis(62));
+    }
+    assert!((model.verify_cost_for_ctx(4, 8, 1_500) - 38.0).abs() < 0.5);
+    assert!((model.verify_cost_for_ctx(4, 24, 1_500) - 62.0).abs() < 0.5);
+
+    // Bucket 3 (>64K, e.g. 80K / 150K) is still completely clean on cold prior!
+    let cold_80k_t4 = model.verify_cost_for_ctx(4, 4, 80_000);
+    assert!((cold_80k_t4 - 43.3).abs() < 1e-6);
+
+    // Observe slow long-context 80K/150K timings (`95ms` at T=8, `140ms` at T=24):
+    // must NOT contaminate Bucket 0 (`2K`) and must NOT collapse 80K/150K waves to [1; 4]!
+    for _ in 0..6 {
+        model.start_verify_wave_ctx(4, 8, 80_000, t0);
+        model.complete_verify_wave(t0 + Duration::from_millis(95));
+        model.start_verify_wave_ctx(4, 24, 150_000, t0);
+        model.complete_verify_wave(t0 + Duration::from_millis(140));
+    }
+    assert!(
+        (model.verify_cost_for_ctx(4, 8, 1_500) - 38.0).abs() < 0.5,
+        "Bucket 3 observations must never contaminate Bucket 0"
+    );
+    assert!(
+        (model.verify_cost_for_ctx(4, 24, 150_000) - 140.0).abs() < 0.5,
+        "Bucket 3 must track 150K latency independently"
+    );
+    let chosen_150k = model.select_wave_rows_for_ctx(&four_mod, 150_000);
+    assert!(
+        chosen_150k.iter().all(|&r| r >= 2),
+        "150K wave must stay speculating without cross-bucket collapse, got {chosen_150k:?}"
+    );
+}
+
+#[test]
+fn solo_cuda_next_verify_rows_does_not_require_flash_next_0637_threshold() {
+    use mlx_core::models::qwen4_exp::decoder::draft_cycle::{DraftRecord, next_verify_rows};
+
+    // With Flash-Next's hardcoded VERIFY_COST, p0 = 0.45 collapses to 1 row
+    // (break-even is p0 > 0.637).
+    let record_45 = DraftRecord::with_kept([0.45, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    assert_eq!(next_verify_rows(None, &record_45, 8), 1);
+
+    // On CUDA Qwen4-35B-A3B (base=26.0, slope=1.7, propose=5.039 -> break-even ~0.305),
+    // p0 = 0.45 cleanly speculates (`rows == 2`)!
+    let mut cuda_model = WaveCostModel::with_moe_cuda(256, 8);
+    assert_eq!(
+        cuda_model.next_verify_rows_for_ctx(None, &record_45, 8, 1_024),
+        2,
+        "CUDA 35B solo rule must verify 1 draft at p0=0.45 instead of requiring p0 > 0.637"
+    );
+
+    // Truly dead drafts still drop cleanly to 1 row.
+    let dead = DraftRecord::with_kept([0.10, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    assert_eq!(
+        cuda_model.next_verify_rows_for_ctx(None, &dead, 8, 1_024),
+        1
+    );
+
+    // Observing fast live L=1 timings in Bucket 2 (40K) leaves Bucket 0 untouched
+    // and keeps solo speculation active.
+    for _ in 0..4 {
+        cuda_model.observe_verify_ctx(1, 1, 35.0, 40_000);
+        cuda_model.observe_verify_ctx(1, 5, 42.0, 40_000);
+    }
+    assert!(
+        (cuda_model.verify_cost_for_ctx(1, 1, 1_024) - 27.7).abs() < 1e-6,
+        "Bucket 2 solo observations must not alter Bucket 0"
+    );
+    assert_eq!(
+        cuda_model.next_verify_rows_for_ctx(None, &record_45, 8, 40_000),
+        2
+    );
+}
+
+#[test]
+fn interior_single_sample_spike_does_not_create_cliff_or_collapse_wave() {
+    let mut model = WaveCostModel::with_moe_cuda(256, 8);
+    // Clean endpoints at T=8 (50ms) and T=16 (66ms), count=4 each (`fit_weight == 1.0`).
+    for _ in 0..4 {
+        model.observe_verify_ctx(4, 8, 50.0, 40_000);
+        model.observe_verify_ctx(4, 16, 66.0, 40_000);
+    }
+    // Single noisy WDDM/KV-grow stall at interior width T=10 (180ms, count=1).
+    model.observe_verify_ctx(4, 10, 180.0, 40_000);
+
+    let c8 = model.effective_verify_cost_for_ctx(4, 8, 40_000);
+    let c10 = model.effective_verify_cost_for_ctx(4, 10, 40_000);
+    let c16 = model.effective_verify_cost_for_ctx(4, 16, 40_000);
+    assert!(
+        c10 < 90.0 && c16 < 90.0,
+        "1-sample interior stall at T=10 must NOT punch a 180ms cliff or drag T=16 up: c8={c8:.2}, c10={c10:.2}, c16={c16:.2}"
+    );
+    assert!(
+        c8 <= c10 && c10 <= c16,
+        "effective verify curve must stay monotonic: c8={c8:.2}, c10={c10:.2}, c16={c16:.2}"
+    );
+
+    // Moderate sampled 4-lane wave must stay speculating rather than collapsing to [1; 4].
+    let moderate = [0.60, 0.55, 0.50, 0.45, 0.40, 0.35, 0.30];
+    let chosen = model.select_wave_rows_for_ctx(&lanes(4, moderate, 7), 40_000);
+    assert!(
+        chosen.iter().all(|&r| r >= 2),
+        "single interior stall must NOT collapse moderate L=4 wave to [1; 4], got {chosen:?}"
+    );
+}
+
+#[test]
+fn narrow_span_unobserved_ar_does_not_extrapolate_far_below_prior_or_collapse() {
+    let mut model = WaveCostModel::with_moe_cuda(256, 8);
+    // Verify CUDA cold propose prior: 6.0 + 0.8 * (L - 1).
+    assert!((model.propose_cost(1) - 6.0).abs() < 1e-9);
+    assert!((model.propose_cost(4) - 8.4).abs() < 1e-9);
+    assert!((prior_propose_ms_for_backend(4, true) - 8.4).abs() < 1e-9);
+    assert!((prior_propose_ms_for_backend(4, false) - prior_propose_ms(4)).abs() < 1e-9);
+
+    // Narrow span=3 at wide widths (T=11: 62ms, T=14: 86ms) with AR (T=4) never observed:
+    // raw OLS slope = 8.0 ms/row would drag extrapolated row[4] down toward ~36ms and
+    // collapse moderate L=4 waves to [1; 4]. Anchored AR floor + narrow-span attenuation
+    // must keep extrapolated AR realistic and preserve speculation.
+    for _ in 0..3 {
+        model.observe_verify_ctx(4, 11, 62.0, 40_000);
+        model.observe_verify_ctx(4, 14, 86.0, 40_000);
+    }
+    let ar_est = model.effective_verify_cost_for_ctx(4, 4, 40_000);
+    let prior_ar_scaled = 74.0
+        * (prior_verify_ms_for_backend(4, 4, 256, 8, true)
+            / (0.5
+                * (prior_verify_ms_for_backend(4, 11, 256, 8, true)
+                    + prior_verify_ms_for_backend(4, 14, 256, 8, true))));
+    assert!(
+        ar_est >= prior_ar_scaled * 0.80 - 1e-6,
+        "unobserved AR extrapolation ({ar_est:.2}ms) must stay >= 80% of scaled prior AR ({:.2}ms)",
+        prior_ar_scaled * 0.80
+    );
+
+    let moderate = [0.60, 0.55, 0.50, 0.45, 0.40, 0.35, 0.30];
+    let chosen = model.select_wave_rows_for_ctx(&lanes(4, moderate, 7), 40_000);
+    assert!(
+        chosen.iter().all(|&r| r >= 2),
+        "narrow-span noisy wide observations must NOT collapse moderate L=4 wave to [1; 4], got {chosen:?}"
     );
 }

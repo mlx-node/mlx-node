@@ -7,12 +7,14 @@
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <mutex>
 #include <utility>
 #include "mlx/backend/cuda/allocator.h"
 #include "mlx/backend/cuda/cuda.h"
 #include "mlx/backend/cuda/device.h"
+#include "mlx/memory.h"
 #include "mlx_cuda_ops.h"
 #endif
 
@@ -155,6 +157,14 @@ struct CudaAllocStream {
   // `free_raw_device_ptr` async frees have been queued on `stream` without an
   // intervening host sync.
   bool kv_alloc_pending{false};
+
+  // Saved `cudaMemPoolAttrReleaseThreshold` while one or more `LayerKVPool`
+  // resizes are in flight so intermediate batch syncs keep freed old KV planes
+  // warm in the default mempool instead of releasing them back to OS/WDDM.
+  size_t resize_mempool_depth{0};
+  int resize_mempool_dev{-1};
+  uint64_t resize_mempool_prev_threshold{0};
+  bool resize_mempool_saved{false};
 
   // Reusable pinned host and GPU staging buffers for batched D2H/H2D transfers.
   // Owned by the leaked `cuda_alloc_stream()` singleton so static destructors
@@ -321,6 +331,8 @@ CudaAllocStream& cuda_alloc_stream() {
   static auto* s = new CudaAllocStream();
   return *s;
 }
+
+std::atomic<uint64_t> g_kv_oom_retries{0};
 
 const mlx::core::cu::CudaBuffer* eligible_cuda_host_buffer(array* arr) {
   if (arr->status() != array::Status::available) {
@@ -1283,10 +1295,15 @@ size_t mlx_array_cuda_host_bytes(mlx_array* handle) {
 #endif
 }
 
-// Allocate an external, zero-initialized CUDA device KV plane directly via
+// Allocate an external CUDA device KV plane directly via
 // `cudaMallocAsync`/`cudaMalloc`, bypassing `cu::allocator()` so MLX's
 // `active_memory_` does not double-count `LayerKVPool` (which is tracked as
 // external memory via `mlx_core::cache_limit::register_pool`).
+//
+// Only the suffix `[zero_offset_bytes .. total_bytes)` is asynchronously
+// zero-initialized via `cudaMemsetAsync`; pass `zero_offset_bytes == 0` for
+// fresh pools and `old_plane_bytes` during `grow_to`/`shrink_to` where
+// `[0 .. old_plane_bytes)` is immediately overwritten by `cudaMemcpyAsync`.
 //
 // `cudaMallocAsync` + `cudaMemsetAsync` are enqueued asynchronously on
 // `cuda_alloc_stream()` with ZERO per-plane host sync (avoiding 40+ sequential
@@ -1296,9 +1313,10 @@ size_t mlx_array_cuda_host_bytes(mlx_array* handle) {
 // `LayerKVPool::new*`); `free_external_kv_plane` also runs `cudaFreeAsync` on
 // the exact same `cuda_alloc_stream()`, preserving strict stream order on
 // early error drops.
-mlx_array* mlx_array_alloc_cuda_kv_plane(const int64_t* shape,
-                                         size_t ndim,
-                                         int32_t dtype_code) {
+mlx_array* mlx_array_alloc_cuda_kv_plane_zero_from(const int64_t* shape,
+                                                   size_t ndim,
+                                                   int32_t dtype_code,
+                                                   size_t zero_offset_bytes) {
 #ifdef MLX_NODE_CUDA_ENABLED
   try {
     if (!mlx::core::cu::is_available() || ndim == 0 || shape == nullptr ||
@@ -1334,25 +1352,51 @@ mlx_array* mlx_array_alloc_cuda_kv_plane(const int64_t* shape,
     void* ptr = nullptr;
     {
       auto& s = cuda_alloc_stream();
-      std::lock_guard<std::mutex> lock(s.mu);
+      std::unique_lock<std::mutex> lock(s.mu);
       cudaStream_t stream = s.ensure(dev_idx);
       const bool use_pools = mlx::core::cu::device(dev_idx).memory_pools();
       cudaError_t err = use_pools ? cudaMallocAsync(&ptr, bytes, stream)
                                   : cudaMalloc(&ptr, bytes);
-      if (use_pools && err == cudaErrorMemoryAllocation) {
-        // Clear the sticky error, drain any queued async frees on `stream`,
-        // and trim cached free blocks in the default mempool back to OS/WDDM
-        // before retrying once.
+      if (err == cudaErrorMemoryAllocation) {
+        g_kv_oom_retries.fetch_add(1, std::memory_order_relaxed);
         cudaGetLastError();
-        if (cudaStreamSynchronize(stream) == cudaSuccess) {
-          s.kv_alloc_pending = false;
+        // Step 1: Drain queued async frees on `stream` without trimming the
+        // mempool back to OS/WDDM so recently freed old KV planes can be reused.
+        if (use_pools) {
+          if (cudaStreamSynchronize(stream) == cudaSuccess) {
+            s.kv_alloc_pending = false;
+          }
+          err = cudaMallocAsync(&ptr, bytes, stream);
         }
-        cudaMemPool_t mempool = nullptr;
-        if (cudaDeviceGetDefaultMemPool(&mempool, dev_idx) == cudaSuccess &&
-            mempool != nullptr) {
-          cudaMemPoolTrimTo(mempool, 0);
+        // Step 2: Reclaim MLX's `cu::allocator()` buffer cache (up to 8 GiB on
+        // Windows WDDM). Release `s.mu` first to avoid lock-order inversion
+        // with `cu::allocator().mutex_`.
+        if (err == cudaErrorMemoryAllocation) {
+          cudaGetLastError();
+          lock.unlock();
+          mlx::core::clear_cache();
+          lock.lock();
+          stream = s.ensure(dev_idx);
+          std::fprintf(
+              stderr,
+              "[MLX] mlx_array_alloc_cuda_kv_plane: OOM retry after clear_cache (%zu bytes)\n",
+              bytes);
+          err = use_pools ? cudaMallocAsync(&ptr, bytes, stream)
+                          : cudaMalloc(&ptr, bytes);
         }
-        err = cudaMallocAsync(&ptr, bytes, stream);
+        // Step 3: Last-resort mempool trim back to OS/WDDM.
+        if (use_pools && err == cudaErrorMemoryAllocation) {
+          cudaGetLastError();
+          if (cudaStreamSynchronize(stream) == cudaSuccess) {
+            s.kv_alloc_pending = false;
+          }
+          cudaMemPool_t mempool = nullptr;
+          if (cudaDeviceGetDefaultMemPool(&mempool, dev_idx) == cudaSuccess &&
+              mempool != nullptr) {
+            cudaMemPoolTrimTo(mempool, 0);
+          }
+          err = cudaMallocAsync(&ptr, bytes, stream);
+        }
       }
       if (err != cudaSuccess || ptr == nullptr) {
         if (err != cudaSuccess) {
@@ -1363,20 +1407,24 @@ mlx_array* mlx_array_alloc_cuda_kv_plane(const int64_t* shape,
                      bytes, cudaGetErrorString(err));
         return nullptr;
       }
-      err = cudaMemsetAsync(ptr, 0, bytes, stream);
-      if (err != cudaSuccess) {
-        if (use_pools) {
-          cudaFreeAsync(ptr, stream);
-        } else {
-          cudaFree(ptr);
+      if (zero_offset_bytes < bytes) {
+        const size_t zero_bytes = bytes - zero_offset_bytes;
+        void* zero_ptr = static_cast<char*>(ptr) + zero_offset_bytes;
+        err = cudaMemsetAsync(zero_ptr, 0, zero_bytes, stream);
+        if (err != cudaSuccess) {
+          if (use_pools) {
+            cudaFreeAsync(ptr, stream);
+          } else {
+            cudaFree(ptr);
+          }
+          if (cudaStreamSynchronize(stream) == cudaSuccess) {
+            s.kv_alloc_pending = false;
+          }
+          std::fprintf(stderr,
+                       "[MLX] mlx_array_alloc_cuda_kv_plane: cudaMemsetAsync failed: %s\n",
+                       cudaGetErrorString(err));
+          return nullptr;
         }
-        if (cudaStreamSynchronize(stream) == cudaSuccess) {
-          s.kv_alloc_pending = false;
-        }
-        std::fprintf(stderr,
-                     "[MLX] mlx_array_alloc_cuda_kv_plane: cudaMemsetAsync failed: %s\n",
-                     cudaGetErrorString(err));
-        return nullptr;
       }
       s.kv_alloc_pending = true;
     }
@@ -1402,8 +1450,15 @@ mlx_array* mlx_array_alloc_cuda_kv_plane(const int64_t* shape,
   (void)shape;
   (void)ndim;
   (void)dtype_code;
+  (void)zero_offset_bytes;
   return nullptr;
 #endif
+}
+
+mlx_array* mlx_array_alloc_cuda_kv_plane(const int64_t* shape,
+                                         size_t ndim,
+                                         int32_t dtype_code) {
+  return mlx_array_alloc_cuda_kv_plane_zero_from(shape, ndim, dtype_code, 0);
 }
 
 bool mlx_cuda_kv_copy_d2d_batch(mlx_array* const* dsts,
@@ -1649,6 +1704,103 @@ size_t mlx_cuda_kv_staging_bytes() noexcept {
   } catch (...) {
     return 0;
   }
+#else
+  return 0;
+#endif
+}
+
+// Temporarily raise the default CUDA mempool's `ReleaseThreshold` to
+// `UINT64_MAX` while a batched KV pool resize is in flight so intermediate
+// `cudaStreamSynchronize` calls keep freed old KV planes warm inside the
+// mempool for subsequent batches to reuse without OS/WDDM unmap/remap stalls.
+// Must be paired with `mlx_cuda_kv_mempool_end_resize()` iff this returns true.
+bool mlx_cuda_kv_mempool_begin_resize() noexcept {
+#ifdef MLX_NODE_CUDA_ENABLED
+  try {
+    if (!mlx::core::cu::is_available()) {
+      return false;
+    }
+    const int dev_idx =
+        mlx::core::default_stream(mlx::core::Device::gpu).device.index;
+    if (!mlx::core::cu::device(dev_idx).memory_pools()) {
+      return false;
+    }
+    auto& s = cuda_alloc_stream();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (s.resize_mempool_depth > 0) {
+      if (s.resize_mempool_dev != dev_idx) {
+        return false;
+      }
+      ++s.resize_mempool_depth;
+      return true;
+    }
+    mlx::core::cu::device(dev_idx).make_current();
+    cudaMemPool_t pool = nullptr;
+    if (cudaDeviceGetDefaultMemPool(&pool, dev_idx) != cudaSuccess ||
+        pool == nullptr) {
+      cudaGetLastError();
+      return false;
+    }
+    uint64_t prev = 0;
+    if (cudaMemPoolGetAttribute(
+            pool, cudaMemPoolAttrReleaseThreshold, &prev) != cudaSuccess) {
+      cudaGetLastError();
+      return false;
+    }
+    uint64_t hold = std::numeric_limits<uint64_t>::max();
+    if (cudaMemPoolSetAttribute(
+            pool, cudaMemPoolAttrReleaseThreshold, &hold) != cudaSuccess) {
+      cudaGetLastError();
+      return false;
+    }
+    s.resize_mempool_dev = dev_idx;
+    s.resize_mempool_prev_threshold = prev;
+    s.resize_mempool_saved = true;
+    s.resize_mempool_depth = 1;
+    return true;
+  } catch (...) {
+    return false;
+  }
+#else
+  return false;
+#endif
+}
+
+// Restore the default CUDA mempool's `ReleaseThreshold` saved by
+// `mlx_cuda_kv_mempool_begin_resize()`.
+void mlx_cuda_kv_mempool_end_resize() noexcept {
+#ifdef MLX_NODE_CUDA_ENABLED
+  try {
+    auto& s = cuda_alloc_stream();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (s.resize_mempool_depth == 0) {
+      return;
+    }
+    --s.resize_mempool_depth;
+    if (s.resize_mempool_depth == 0 && s.resize_mempool_saved) {
+      const int dev_idx = s.resize_mempool_dev;
+      uint64_t prev = s.resize_mempool_prev_threshold;
+      s.resize_mempool_saved = false;
+      s.resize_mempool_dev = -1;
+      mlx::core::cu::device(dev_idx).make_current();
+      cudaMemPool_t pool = nullptr;
+      if (cudaDeviceGetDefaultMemPool(&pool, dev_idx) == cudaSuccess &&
+          pool != nullptr) {
+        cudaMemPoolSetAttribute(
+            pool, cudaMemPoolAttrReleaseThreshold, &prev);
+      }
+      cudaGetLastError();
+    }
+  } catch (...) {
+  }
+#endif
+}
+
+// Monotonic count of `cudaErrorMemoryAllocation` retries observed inside
+// `mlx_array_alloc_cuda_kv_plane_zero_from`.
+uint64_t mlx_cuda_kv_oom_retry_count() noexcept {
+#ifdef MLX_NODE_CUDA_ENABLED
+  return g_kv_oom_retries.load(std::memory_order_relaxed);
 #else
   return 0;
 #endif

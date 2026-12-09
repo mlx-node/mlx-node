@@ -4321,6 +4321,208 @@ fn cross_owner_shared_prefix_credits_hot_blocks_and_caps_pre_reclaim_grow() {
     );
 }
 
+/// Geometric extent growth preserves warm idle peers on multi-extent bursts
+/// up to `max_step_blocks`, and falls back to evicting idle peers when
+/// `needed > max_step_blocks` or when pool growth is declined.
+#[cfg(target_os = "macos")]
+#[test]
+fn geometric_extent_growth_preserves_idle_peer_up_to_max_step_and_evicts_above_or_on_decline() {
+    let tokens: Vec<u32> = (1..=11 * 16).collect();
+
+    // Case (a): geometric extent(2, max_step=16), peer holds 9/10 blocks (1 free),
+    // unrelated prompt needs 11 blocks -> needed = 10 <= max_step(16) ->
+    // grows BEFORE evicting peer, keeping idle peer 1 intact!
+    let Some((mut state, _)) = growable_qwen35_state() else {
+        return;
+    };
+    state.inner.paged_adapter = Some(tiny_paged_adapter_with(
+        Arc::clone(&state.inner.cache_recency),
+        10,
+        40,
+    ));
+    state.owner_sequences.insert("peer".into(), 1);
+    let adapter = state.inner.paged_adapter_mut().expect("paged adapter");
+    adapter.set_extent_growth_geometric(2, 16);
+    adapter.set_grow_headroom_probe_override(Some(Arc::new(Ok)));
+    adapter.begin_request(1).expect("begin peer");
+    adapter
+        .allocate_suffix_blocks_for(1, 9 * 16)
+        .expect("peer holds 9 blocks");
+    let snapshot = state
+        .inner
+        .scheduler_cache_snapshot()
+        .expect("snapshot")
+        .expect("adapter");
+    let charge =
+        state.admission_charge(11, 2, &tokens, true, 0, snapshot.blocks.reclaimable_blocks);
+    assert_eq!(charge, 11);
+    let plan = state
+        .try_reserve_reclaiming_idle_for_admission(2, charge, 0, 0, snapshot, true, 0, None, None)
+        .expect("geometric burst admit");
+    assert!(matches!(plan.outcome, MemoryReserveOutcome::Admitted));
+    assert!(!plan.release_own_stale);
+    assert!(
+        state
+            .inner
+            .paged_adapter()
+            .unwrap()
+            .block_table_for(1)
+            .is_some(),
+        "geometric burst <= max_step must grow and preserve warm idle peer"
+    );
+    assert!(
+        state
+            .inner
+            .scheduler_cache_snapshot()
+            .unwrap()
+            .unwrap()
+            .blocks
+            .total_blocks
+            >= 20,
+        "pool should have grown to fit both peer (9) and new turn (11)"
+    );
+
+    // Case (b): geometric extent(2, max_step=8), same burst needs 10 > max_step(8) ->
+    // falls back to reclaiming idle peer 1 first and grows only 1 extent (10 -> 12).
+    let Some((mut state, _)) = growable_qwen35_state() else {
+        return;
+    };
+    state.inner.paged_adapter = Some(tiny_paged_adapter_with(
+        Arc::clone(&state.inner.cache_recency),
+        10,
+        40,
+    ));
+    state.owner_sequences.insert("peer".into(), 1);
+    let adapter = state.inner.paged_adapter_mut().expect("paged adapter");
+    adapter.set_extent_growth_geometric(2, 8);
+    adapter.set_grow_headroom_probe_override(Some(Arc::new(Ok)));
+    adapter.begin_request(1).expect("begin peer");
+    adapter
+        .allocate_suffix_blocks_for(1, 9 * 16)
+        .expect("peer holds 9 blocks");
+    let snapshot = state
+        .inner
+        .scheduler_cache_snapshot()
+        .expect("snapshot")
+        .expect("adapter");
+    let charge =
+        state.admission_charge(11, 2, &tokens, true, 0, snapshot.blocks.reclaimable_blocks);
+    assert_eq!(charge, 11);
+    let plan = state
+        .try_reserve_reclaiming_idle_for_admission(2, charge, 0, 0, snapshot, true, 0, None, None)
+        .expect("over-cap geometric burst admit");
+    assert!(matches!(plan.outcome, MemoryReserveOutcome::Admitted));
+    assert!(
+        state
+            .inner
+            .paged_adapter()
+            .unwrap()
+            .block_table_for(1)
+            .is_none(),
+        "burst > max_step_blocks must still reclaim idle peer before growing"
+    );
+
+    // Case (c): geometric extent(2, max_step=16), burst <= max_step, but
+    // headroom probe refuses growth -> falls back to evicting idle peer 1 and admits.
+    let Some((mut state, _)) = growable_qwen35_state() else {
+        return;
+    };
+    state.inner.paged_adapter = Some(tiny_paged_adapter_with(
+        Arc::clone(&state.inner.cache_recency),
+        10,
+        40,
+    ));
+    state.owner_sequences.insert("peer".into(), 1);
+    let adapter = state.inner.paged_adapter_mut().expect("paged adapter");
+    adapter.set_extent_growth_geometric(2, 16);
+    adapter.set_grow_headroom_probe_override(Some(Arc::new(|_| Ok(0))));
+    adapter.begin_request(1).expect("begin peer");
+    adapter
+        .allocate_suffix_blocks_for(1, 9 * 16)
+        .expect("peer holds 9 blocks");
+    let snapshot = state
+        .inner
+        .scheduler_cache_snapshot()
+        .expect("snapshot")
+        .expect("adapter");
+    let plan = state
+        .try_reserve_reclaiming_idle_for_admission(2, 8, 0, 0, snapshot, true, 0, None, None)
+        .expect("declined geometric grow fallback admit");
+    assert!(matches!(plan.outcome, MemoryReserveOutcome::Admitted));
+    assert!(
+        state
+            .inner
+            .paged_adapter()
+            .unwrap()
+            .block_table_for(1)
+            .is_none(),
+        "when geometric growth fails, admission must fall back to reclaiming idle peer"
+    );
+    assert_eq!(
+        state
+            .inner
+            .scheduler_cache_snapshot()
+            .unwrap()
+            .unwrap()
+            .blocks
+            .total_blocks,
+        10,
+        "declined growth leaves pool at initial 10 blocks"
+    );
+}
+
+#[test]
+fn live_pool_snapshot_publishes_and_updates_lock_free() {
+    use mlx_core::engine::hybrid_scheduler::{LivePoolSnapshot, LivePoolStats};
+    use mlx_core::engine::scheduler::BlockTelemetry;
+
+    let snap = LivePoolSnapshot::new();
+    assert_eq!(snap.read(), None);
+
+    snap.update(BlockTelemetry {
+        total_blocks: 0,
+        allocated_blocks: 0,
+        free_blocks: 0,
+        reclaimable_blocks: 0,
+    });
+    assert_eq!(snap.read(), None);
+
+    snap.update(BlockTelemetry {
+        total_blocks: 128,
+        allocated_blocks: 40,
+        free_blocks: 72,
+        reclaimable_blocks: 16,
+    });
+    let first = snap.read().expect("snapshot populated after update");
+    assert!(first.at > 0.0);
+    assert_eq!(first.block_capacity, 128);
+    assert_eq!(first.allocated_blocks, 40);
+    assert_eq!(first.free_blocks, 72);
+    assert_eq!(first.reclaimable_blocks, 16);
+
+    // Repeating an identical update must keep `at` stable.
+    snap.update(BlockTelemetry {
+        total_blocks: 128,
+        allocated_blocks: 40,
+        free_blocks: 72,
+        reclaimable_blocks: 16,
+    });
+    assert_eq!(snap.read(), Some(first));
+
+    snap.update(BlockTelemetry {
+        total_blocks: 256,
+        allocated_blocks: 120,
+        free_blocks: 112,
+        reclaimable_blocks: 24,
+    });
+    let second = snap.read().expect("snapshot updated");
+    assert!(second.at >= first.at);
+    assert_eq!(second.block_capacity, 256);
+    assert_eq!(second.allocated_blocks, 120);
+    assert_eq!(second.free_blocks, 112);
+    assert_eq!(second.reclaimable_blocks, 24);
+}
+
 /// A running MTP turn decoded to 40,000 tokens holds draft K/V far past
 /// its admission charge (its booked prompt rows), but only the few
 /// hidden rows a verify keeps; admission charges what it holds, so a

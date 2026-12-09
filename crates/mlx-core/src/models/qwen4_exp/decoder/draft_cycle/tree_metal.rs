@@ -1294,14 +1294,8 @@ impl Decoder {
                 Some((m, arr)) if *m == pend.path_mask => arr.clone(),
                 _ => MxArray::from_uint32(&[pend.path_mask], &[1])?,
             };
-            (
-                pend.qkv.clone(),
-                pend.k.clone(),
-                pend.v.clone(),
-                pend.g.clone(),
-                pend.beta.clone(),
-                mask_arr,
-            )
+            let (pqkv, pk, pv, pg, pb) = pend.lane_slices()?;
+            (pqkv, pk, pv, pg, pb, mask_arr)
         } else {
             let (zq, zk, zv, zg, zb) = hoisted.zero_prev(width, kh, kd, nh, vd)?;
             let zm = hoisted.zero_mask()?;

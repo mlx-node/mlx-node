@@ -507,6 +507,9 @@ function parseLiveTurnPayload(value: unknown): RuntimeLiveTurn | null {
     slotReason = null;
   } else if (value.slotReason === 'exclusive') {
     slotReason = 'exclusive';
+  } else if (typeof value.slotReason === 'string') {
+    // Forward-compatible with newer granular slot reasons: degrade unknown strings to null.
+    slotReason = null;
   } else {
     return null;
   }

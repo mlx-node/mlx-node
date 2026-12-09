@@ -208,6 +208,8 @@ class Qwen4GdnVerifyBatchCuda final : public Primitive {
     pargs.append<int32_t>(kc);
     pargs.append<int32_t>(num_k_heads_);
     pargs.append<int32_t>(num_v_heads_);
+    pargs.append<int32_t>(-1);  // conv_map_packed: identity lane indexing
+    pargs.append<int32_t>(0);   // shared_prev_offs: packed monotonic offsets
     const uint32_t grid_prep_x =
         static_cast<uint32_t>((2 * num_k_heads_ + num_v_heads_ + 3) / 4);
     encoder.add_kernel_node_raw(
@@ -267,6 +269,7 @@ class Qwen4GdnVerifyBatchCuda final : public Primitive {
     sargs.append<int32_t>(w_is_f32);
     sargs.append<int32_t>(num_k_heads_);
     sargs.append<int32_t>(num_v_heads_);
+    sargs.append<int32_t>(0);  // shared_prev_offs: packed monotonic offsets
     encoder.add_kernel_node_raw(
         k_step, dim3(static_cast<uint32_t>(num_v_heads_), num_lanes_, 1),
         dim3(512, 1, 1), {}, 0, sargs.args());
@@ -321,6 +324,9 @@ class Qwen4GdnVerifyBatchCuda final : public Primitive {
   int num_k_heads_;
   int num_v_heads_;
 };
+
+static constexpr uint32_t kGdnLanesFlagConvIdxMap = 1u << 4;
+static constexpr uint32_t kGdnLanesFlagSharedPrevOffs = 1u << 5;
 
 struct LaneStatePtrs {
   CUdeviceptr in[4];
@@ -568,6 +574,15 @@ class Qwen4GdnVerifyBatchLanesCuda final : public Primitive {
     encoder.set_output_array(conv_out);
 
     const int kc = hist_len_ + 1;
+    const bool has_conv_map =
+        deferred_ && ((active_prev_mask_ & kGdnLanesFlagConvIdxMap) != 0u);
+    const int32_t conv_map_packed =
+        has_conv_map ? static_cast<int32_t>((active_prev_mask_ >> 16) & 0xFFFFu)
+                     : -1;
+    const int32_t shared_prev_offs =
+        (deferred_ && ((active_prev_mask_ & kGdnLanesFlagSharedPrevOffs) != 0u))
+            ? 1
+            : 0;
     cu::KernelArgs pargs;
     pargs.append(qkv);
     pargs.append(a);
@@ -591,6 +606,8 @@ class Qwen4GdnVerifyBatchLanesCuda final : public Primitive {
     pargs.append<int32_t>(kc);
     pargs.append<int32_t>(num_k_heads_);
     pargs.append<int32_t>(num_v_heads_);
+    pargs.append<int32_t>(conv_map_packed);
+    pargs.append<int32_t>(shared_prev_offs);
     const uint32_t grid_prep_x =
         static_cast<uint32_t>((2 * num_k_heads_ + num_v_heads_ + 3) / 4);
     encoder.add_kernel_node_raw(
@@ -653,6 +670,7 @@ class Qwen4GdnVerifyBatchLanesCuda final : public Primitive {
     sargs.append<int32_t>(w_is_f32);
     sargs.append<int32_t>(num_k_heads_);
     sargs.append<int32_t>(num_v_heads_);
+    sargs.append<int32_t>(shared_prev_offs);
     encoder.add_kernel_node_raw(
         k_step, dim3(static_cast<uint32_t>(num_v_heads_), num_lanes_, 1),
         dim3(512, 1, 1), {}, 0, sargs.args());
@@ -1149,9 +1167,21 @@ bool run_gdn_verify_batch_lanes_cuda(
         b_a.size() != static_cast<size_t>(t_tot) * static_cast<size_t>(Hv)) {
       return false;
     }
-    if (cin_a.ndim() != 3 || cin_a.shape(0) != num_lanes ||
+    const bool has_conv_map =
+        deferred && ((active_prev_mask & kGdnLanesFlagConvIdxMap) != 0u);
+    if (cin_a.ndim() != 3 || cin_a.shape(0) < 1 ||
+        (!has_conv_map && cin_a.shape(0) != num_lanes) ||
         cin_a.shape(1) < 1 || cin_a.shape(1) > 7 || cin_a.shape(2) != W) {
       return false;
+    }
+    if (has_conv_map) {
+      for (int l = 0; l < num_lanes; ++l) {
+        const int slot =
+            static_cast<int>((active_prev_mask >> (16 + 4 * l)) & 0xFu);
+        if (slot >= cin_a.shape(0)) {
+          return false;
+        }
+      }
     }
     const int hist_len = cin_a.shape(1);
     const int kc = hist_len + 1;

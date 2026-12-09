@@ -821,8 +821,9 @@ impl Inner {
                     && !params.mtp_adaptive_depth
                     && cap > 1
                 {
-                    let lane_row_cap = super::decoder::DRAFT_VERIFY_ROWS
-                        .min(super::decoder::VERIFY_LANE_MAX_TOTAL_ROWS / wave_lanes.max(1));
+                    let lane_row_cap = super::decoder::DRAFT_VERIFY_ROWS.min(
+                        super::decoder::lanes::verify_lane_max_total_rows() / wave_lanes.max(1),
+                    );
                     let max_extra = (cap - 1).min(lane_row_cap.saturating_sub(2));
                     if max_extra > 0 {
                         let extra = owner.copy_history.extend_from_mtp(anchor, token, max_extra);
@@ -935,7 +936,7 @@ impl Inner {
             .collect();
         let max_neural_steps = lane_neural_steps.iter().copied().max().unwrap_or(1);
         let lane_row_cap = super::decoder::DRAFT_VERIFY_ROWS
-            .min(super::decoder::VERIFY_LANE_MAX_TOTAL_ROWS / wave_lanes.max(1));
+            .min(super::decoder::lanes::verify_lane_max_total_rows() / wave_lanes.max(1));
 
         let mut owners: Vec<Owner> = Vec::with_capacity(wave_lanes);
         let mut saved_caches: Vec<LayerCache> = Vec::with_capacity(wave_lanes);
@@ -1289,6 +1290,11 @@ impl Inner {
             ));
         }
         let total_rows: usize = rows.iter().map(|r| r.tokens.len()).sum();
+        let max_ctx_len: usize = rows
+            .iter()
+            .map(|r| r.first_position as usize)
+            .max()
+            .unwrap_or(0);
         let capture_taps = self.draft.is_some() && self.decoder.hidden_tap_layers().is_some();
 
         // Fast path 1 (P0-3): 0-draft multi-lane wave (all rows len == 1) ->
@@ -1313,7 +1319,7 @@ impl Inner {
             for row in rows {
                 self.validate_verify_row(row)?;
             }
-            self.note_verify_wave_start(rows.len(), total_rows);
+            self.note_verify_wave_start(rows.len(), total_rows, max_ctx_len);
             let mut lanes = Vec::with_capacity(rows.len());
             let mut bases = Vec::with_capacity(rows.len());
             let setup = (|| -> Result<()> {
@@ -1384,7 +1390,7 @@ impl Inner {
         // `VerifyLaneTicket` (zero `DecoderState` clones!).
         if !rows.is_empty()
             && rows.len() <= super::decoder::LANE_ROWS
-            && total_rows <= super::decoder::VERIFY_LANE_MAX_TOTAL_ROWS
+            && total_rows <= super::decoder::lanes::verify_lane_max_total_rows()
             && rows
                 .iter()
                 .all(|r| (1..=super::decoder::DRAFT_VERIFY_ROWS).contains(&r.tokens.len()))
@@ -1399,7 +1405,7 @@ impl Inner {
                     self.record_earlier_draft_taps(rows[0].seq_id, earlier);
                 }
             }
-            self.note_verify_wave_start(rows.len(), total_rows);
+            self.note_verify_wave_start(rows.len(), total_rows, max_ctx_len);
             let mut vlanes = Vec::with_capacity(rows.len());
             let setup = (|| -> Result<()> {
                 for row in rows {
@@ -1464,7 +1470,7 @@ impl Inner {
         for row in rows {
             self.validate_verify_row(row)?;
         }
-        self.note_verify_wave_start(rows.len(), total_rows);
+        self.note_verify_wave_start(rows.len(), total_rows, max_ctx_len);
         let mut logits = Vec::with_capacity(rows.len());
         for row in rows {
             if capture_taps {
