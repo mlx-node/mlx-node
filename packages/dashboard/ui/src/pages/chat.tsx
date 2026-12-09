@@ -2781,10 +2781,12 @@ export default function Chat(): ReactElement {
     folder:
       (isNew && mode === 'work' ? placeBlock(newPick) : undefined) ?? folderReason(onDraft, newFolder, cwdProblem),
   });
+  // A move to Bypass also allows an open browser act card; an open or type card it asks for again stays.
   const openAllowOnce = openCards.filter(
     (item) =>
-      item.kind === 'permission' &&
-      item.options.some((option) => option.optionId === 'allow-once' && option.kind === 'allow_once'),
+      (item.kind === 'browser' && item.ask === 'act') ||
+      (item.kind === 'permission' &&
+        item.options.some((option) => option.optionId === 'allow-once' && option.kind === 'allow_once')),
   ).length;
   const permissionFacts = {
     folder: openFolder ?? newFolder,
