@@ -158,7 +158,8 @@ interface Target {
 /**
  * An owner that sent ops for a conversation. `admitted`: MAIN answered that it holds it as an owner of the tab;
  * `sending`: the stop generation of each of its ops MAIN has not answered, on the way or never answered (aborted,
- * lost), each of which MAIN may have admitted it with unless a Stop came past that generation.
+ * lost, or ended by the Control Panel with no answer of MAIN), each of which MAIN may have admitted it with unless a
+ * Stop came past that generation.
  */
 interface Use extends Target {
   admitted: boolean;

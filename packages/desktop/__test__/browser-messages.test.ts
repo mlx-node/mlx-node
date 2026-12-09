@@ -3,15 +3,26 @@
  * reader takes exactly its shape and nothing more, and the words and limits equal the wire contract.
  */
 
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
-import { readRef, readText, TEXT_MAX_CHARS } from '../../dashboard/src/chat/browser/args.js';
+import { callSignature } from '../../dashboard/src/chat/browser-host/broker.js';
+import { BrowserService } from '../../dashboard/src/chat/browser-host/service.js';
+import { readRef, readText, TEXT_MAX_CHARS, type BrowserCall } from '../../dashboard/src/chat/browser/args.js';
+import { askBroker } from '../../dashboard/src/chat/browser/broker-client.js';
 import * as wire from '../../dashboard/src/chat/browser/main-wire.js';
-import type { AgentTabEvent, AgentTabOp, AgentTabRequest } from '../../dashboard/src/chat/browser/main-wire.js';
+import type {
+  AgentTabEvent,
+  AgentTabOp,
+  AgentTabReply,
+  AgentTabRequest,
+} from '../../dashboard/src/chat/browser/main-wire.js';
+import { parseBrowserResultText } from '../../dashboard/src/chat/browser/result-text.js';
 import { BROWSER } from '../../dashboard/ui/src/lib/browser-strings.js';
 import { fill } from '../../dashboard/ui/src/lib/chat-strings.js';
 import { captionForm, readAgentTabMessage as readPeekMessage } from '../../dashboard/ui/src/lib/web-view.js';
@@ -22,15 +33,12 @@ import {
   BROWSER_REPLY_MESSAGE,
   createPanelBrowser,
   isBrowserCallId,
-  NO_ANSWER,
   PANEL_WAIT_EXTRA_MS,
   readAgentTabRequest,
   readBrowserAbortMessage,
   readBrowserCallMessage,
   readBrowserEventMessage,
   readBrowserReplyMessage,
-  UNANSWERED,
-  UNSENT,
 } from '../src/control-panel/browser-messages.js';
 import * as limits from '../src/main/agent-tabs/limits.js';
 
@@ -415,7 +423,7 @@ describe("the Control Panel's calls", () => {
     expect(await pending).toEqual({ reply: ok, admitted: false, tab: 2 });
   });
 
-  it('waits the op budget plus five seconds, then tells MAIN to abort and answers no answer', async () => {
+  it('waits the op budget plus five seconds, then tells MAIN to abort and resolves to no answer', async () => {
     vi.useFakeTimers();
     const p = panel();
     let open: unknown;
@@ -429,23 +437,15 @@ describe("the Control Panel's calls", () => {
     await vi.advanceTimersByTimeAsync(wire.OP_BUDGET_MS.look + wire.PANEL_WAIT_EXTRA_MS - 1);
     expect(look).toBeUndefined();
     await vi.advanceTimersByTimeAsync(1);
-    expect(look).toEqual(UNANSWERED);
+    // MAIN may have taken the owner of a call it got and never answered, or refused it: no answer either way.
+    expect(look).toBeNull();
     expect(p.posted.at(-1)).toEqual({ type: BROWSER_ABORT_MESSAGE, id: 'b-2' });
     p.browser.reply('b-2', ok, false, null);
-    expect(look).toEqual(UNANSWERED);
+    expect(look).toBeNull();
     await vi.advanceTimersByTimeAsync(wire.OP_BUDGET_MS.open - wire.OP_BUDGET_MS.look - 1);
     expect(open).toBeUndefined();
     await vi.advanceTimersByTimeAsync(1);
-    expect(open).toEqual(UNANSWERED);
-    expect(NO_ANSWER).toEqual({
-      ok: false,
-      code: 'failed',
-      reason: 'the browser stopped answering',
-      page: null,
-      walk: null,
-    });
-    // MAIN may have taken the owner of a call it got and never answered.
-    expect(UNANSWERED).toEqual({ reply: NO_ANSWER, admitted: true, tab: null });
+    expect(open).toBeNull();
   });
 
   it('tells MAIN to abort only an open call, and keeps waiting for its answer', async () => {
@@ -460,27 +460,26 @@ describe("the Control Panel's calls", () => {
     expect(await pending).toEqual({ reply: stopped, admitted: true, tab: null });
   });
 
-  it('answers unsent, not admitted, at once for a closed channel, a bad id or an id already open', async () => {
+  it('resolves to no answer at once for a closed channel, a bad id or an id already open', async () => {
     const p = panel();
     const first = p.browser.control.call('b-1', snapshot);
-    expect(await p.browser.control.call('b-1', snapshot)).toEqual(UNSENT);
-    expect(await p.browser.control.call('b 2', snapshot)).toEqual(UNSENT);
+    expect(await p.browser.control.call('b-1', snapshot)).toBeNull();
+    expect(await p.browser.control.call('b 2', snapshot)).toBeNull();
     expect(p.posted).toHaveLength(1);
     p.refuse();
-    expect(await p.browser.control.call('b-3', snapshot)).toEqual(UNSENT);
-    expect(UNSENT).toEqual({ reply: NO_ANSWER, admitted: false, tab: null });
+    expect(await p.browser.control.call('b-3', snapshot)).toBeNull();
     p.browser.reply('b-1', ok, true, 1);
     expect(await first).toEqual({ reply: ok, admitted: true, tab: 1 });
   });
 
-  it('answers every open call unanswered and every later one unsent once it closes', async () => {
+  it('resolves every open call and every later one to no answer once it closes', async () => {
     const p = panel();
     const a = p.browser.control.call('b-1', snapshot);
     const b = p.browser.control.call('b-2', request({ kind: 'release' }));
     p.browser.close();
-    expect(await a).toEqual(UNANSWERED);
-    expect(await b).toEqual(UNANSWERED);
-    expect(await p.browser.control.call('b-3', snapshot)).toEqual(UNSENT);
+    expect(await a).toBeNull();
+    expect(await b).toBeNull();
+    expect(await p.browser.control.call('b-3', snapshot)).toBeNull();
     expect(p.posted).toHaveLength(2);
   });
 
@@ -495,6 +494,105 @@ describe("the Control Panel's calls", () => {
     stop();
     p.browser.event({ conv: 'c1', kind: 'closed', gen: 1, owners: [] });
     expect(heard).toEqual(['state']);
+  });
+});
+
+describe("the Control Panel's calls under the host's service", () => {
+  const page: AgentTabReply = {
+    ok: true,
+    page: {
+      url: 'https://example.com/',
+      title: 'Example',
+      loading: false,
+      newDocument: false,
+      urlChanged: false,
+      titleChanged: false,
+      target: null,
+      picked: null,
+      pressed: null,
+      stayed: false,
+      events: [],
+    },
+    walk: { doc: '0123456789abcdef', vw: 1000, vh: 800, modal: null, cut: false, sections: [], items: [] },
+    read: null,
+    image: null,
+  };
+  const SNAP: BrowserCall = { tool: 'browser_snapshot', offset: 0, find: null };
+
+  /** Socket I/O runs on real turns of the loop; only timeouts are fake. */
+  async function until(done: () => boolean): Promise<void> {
+    for (let i = 0; i < 10_000 && !done(); i += 1) await new Promise<void>((resolve) => setImmediate(resolve));
+    if (!done()) throw new Error('never happened');
+  }
+
+  it("R16 H-1: a call the panel's own timer ended is no answer from MAIN: a Stop after it leaves the run browsing", async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    /** MAIN's generation for c1; it answers a call below it never (the answer is lost), any other with a page. */
+    let mainGen = 0;
+    const reached: AgentTabRequest[] = [];
+    const browser = createPanelBrowser((message) => {
+      const call = readBrowserCallMessage(message);
+      if (call === null || call === 'invalid') return;
+      reached.push(call.request);
+      if (call.request.gen < mainGen) return;
+      queueMicrotask(() => browser.reply(call.id, page, true, 1));
+    });
+    const service = new BrowserService({
+      dir: join(mkdtempSync(join(tmpdir(), 'mlxbm-')), 'browser'),
+      control: browser.control,
+    });
+    const told: string[] = [];
+    service.attach({
+      session: () => ({ conv: 'c1', images: false }),
+      allowsOpen: () => true,
+      ledgerAdd: () => undefined,
+      holdCap: () => undefined,
+      stopped: (_key, owner) => told.push(owner),
+    });
+    const stop = (gen: number, owners: string[]): void => {
+      mainGen = gen;
+      browser.event({ conv: 'c1', kind: 'state', state: 'stopped', gen });
+      browser.event({ conv: 'c1', kind: 'stop', gen, owners });
+    };
+    try {
+      await service.fresh();
+      const key = service.issueKey('work')!;
+      let ids = 0;
+      const allow = (owner: string): string => {
+        ids += 1;
+        const toolCallId = `toolu_${ids}`;
+        service.grant(key, { toolCallId, tool: SNAP.tool, sig: callSignature(SNAP), origin: null, tab: null, owner });
+        return toolCallId;
+      };
+      const ask = async (toolCallId: string): Promise<string | null> => {
+        const parsed = parseBrowserResultText(
+          (await askBroker({ endpoint: service.endpoint, key }, SNAP, toolCallId)).text,
+        );
+        return parsed === null ? null : parsed.kind === 'error' ? parsed.code : parsed.kind;
+      };
+
+      expect(await ask(allow('t1'))).toBe('page');
+      const early = allow('run:r1');
+      stop(1, ['t1']);
+      expect(told).toEqual(['t1']);
+      // The run's call allowed before that Stop reaches MAIN, which refuses it; the refusal never reaches the panel.
+      const late = ask(early);
+      await until(() => reached.length === 2);
+      await vi.advanceTimersByTimeAsync(wire.OP_BUDGET_MS.look + PANEL_WAIT_EXTRA_MS);
+      expect(await late).toBe('browser-error');
+      stop(2, []);
+      // t1 drove the tab, so each Stop stops it again; the run MAIN never admitted is not stopped.
+      expect(told).toEqual(['t1', 't1']);
+      expect(await ask(allow('run:r1'))).toBe('page');
+      expect(reached.map((r) => [r.owner, r.gen])).toEqual([
+        ['t1', 0],
+        ['run:r1', 0],
+        ['run:r1', 2],
+      ]);
+    } finally {
+      vi.useRealTimers();
+      await service.close();
+    }
   });
 });
 

@@ -34,7 +34,6 @@ import {
   BROWSER_CALL_MESSAGE,
   createPanelBrowser,
   type PanelBrowser,
-  UNANSWERED,
 } from '../src/control-panel/browser-messages.js';
 import { type Cdp, createDriver, type Driver, type GuestPage, type OpControl } from '../src/main/agent-tabs/driver.js';
 import { type AgentTabMessage, type BoundTab, createAgentTabs } from '../src/main/agent-tabs/tabs.js';
@@ -491,7 +490,7 @@ describe('the whole hop: Control Panel, broker and agent tabs', () => {
     await vi.waitFor(() => expect(hold).not.toBeNull());
     w.h.spawns[0]!.exit(1);
     first.browser.close();
-    expect(await reading).toEqual(UNANSWERED);
+    expect(await reading).toBeNull();
     hold!();
     first.stop();
 

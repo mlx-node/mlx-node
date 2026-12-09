@@ -220,9 +220,13 @@ export type AgentTabEvent =
   | { conv: string; kind: 'stop'; gen: number; owners: string[] }
   | { conv: string; kind: 'closed'; gen: number; owners: string[] };
 
-/** MAIN's agent tabs as the dashboard runtime sees them; only the desktop app has them. */
+/**
+ * MAIN's agent tabs as the dashboard runtime sees them; only the desktop app has them. `call` resolves to null when no
+ * answer of MAIN came (the call was not sent, or the Control Panel's own timer or close ended it): MAIN may have
+ * admitted the owner with it or refused it, so it is never an answer.
+ */
 export type BrowserControl = {
-  call(id: string, request: AgentTabRequest): Promise<AgentTabAnswer>;
+  call(id: string, request: AgentTabRequest): Promise<AgentTabAnswer | null>;
   abort(id: string): void;
   onEvent(listener: (event: AgentTabEvent) => void): () => void;
 };
