@@ -82,7 +82,9 @@ export async function askBroker(
 
 /**
  * Asks the host to run the call booked as `id` and resolves to its reply; never rejects. `signal` closes the
- * connection, which ends the call at the host; when it aborts before the call was written, the booking is dropped.
+ * connection, which ends the call at the host. A call that ends with no reply line (`signal`, the wait ran out, the
+ * connection failed or closed) drops its booking before it resolves: the host may not have read the run, and a booking
+ * it kept would count as a call under way at a later Stop.
  */
 export function runCall(
   target: BrokerTarget,
@@ -93,44 +95,32 @@ export function runCall(
   if (signal?.aborted === true) return dropCall(target, id).then(lostReply);
   return new Promise((resolve) => {
     let done = false;
-    let sent = false;
     const parts: Buffer[] = [];
     let size = 0;
     const socket = connect(target.endpoint);
-    const finish = (reply: BrokerReply): void => {
+    const finish = (reply: BrokerReply | null): void => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
       socket.destroy();
-      resolve(reply);
+      if (reply !== null) resolve(reply);
+      else void dropCall(target, id).then(() => resolve(lostReply()));
     };
-    const onAbort = (): void => {
-      if (sent) {
-        finish(lostReply());
-        return;
-      }
-      done = true;
-      clearTimeout(timer);
-      socket.destroy();
-      void dropCall(target, id).then(() => resolve(lostReply()));
-    };
+    const onAbort = (): void => finish(null);
     signal?.addEventListener('abort', onAbort, { once: true });
-    const timer = setTimeout(() => finish(lostReply()), waitMs);
-    socket.on('connect', () => {
-      socket.write(askLine(target.key, id));
-      sent = true;
-    });
+    const timer = setTimeout(() => finish(null), waitMs);
+    socket.on('connect', () => socket.write(askLine(target.key, id)));
     socket.on('data', (chunk: Buffer) => {
       const end = chunk.indexOf(0x0a);
       const take = end === -1 ? chunk : chunk.subarray(0, end);
       size += take.length;
-      if (size + 1 > REPLY_MAX_BYTES) return finish(lostReply());
+      if (size + 1 > REPLY_MAX_BYTES) return finish(null);
       parts.push(take);
       if (end === -1) return;
-      finish(readReplyLine(Buffer.concat(parts).toString('utf8')) ?? lostReply());
+      finish(readReplyLine(Buffer.concat(parts).toString('utf8')));
     });
-    socket.on('error', () => finish(lostReply()));
-    socket.on('close', () => finish(lostReply()));
+    socket.on('error', () => finish(null));
+    socket.on('close', () => finish(null));
   });
 }

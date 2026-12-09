@@ -3,8 +3,9 @@
  * socket in a 0700 folder, a named pipe on Windows), one JSON line out per connection. A `tools/call` frame is booked
  * the moment it arrives (`reserve`: the session's key, a booking id, the tool call id the agent's permission request
  * named, and one canonical call, `args.ts`); in its turn it runs by that booking id (`run`), and the reply line is the
- * tool's result text and, for a screenshot, one JPEG; a booked call the agent cancelled before its turn is dropped by
- * its booking id (`drop`). The only import is a type, which the build removes: both sides use this file.
+ * tool's result text and, for a screenshot, one JPEG; a booked call the agent cancelled before its turn, or whose run
+ * got no reply line, is dropped by its booking id (`drop`). The only import is a type, which the build removes: both
+ * sides use this file.
  */
 
 import type { BrowserCall } from './args.js';
@@ -48,7 +49,10 @@ export interface BrokerAsk {
   run: string;
 }
 
-/** A booked call the agent cancelled before its turn: the host drops the booking and answers nothing. */
+/**
+ * A booked call the agent cancelled before its turn, or whose run got no reply line: the host drops the booking, when
+ * it still holds it, and answers nothing.
+ */
 export interface BrokerDrop {
   v: 1;
   key: string;

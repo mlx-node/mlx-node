@@ -9,7 +9,7 @@
 
 import { spawn } from 'node:child_process';
 import { existsSync, lstatSync, mkdtempSync } from 'node:fs';
-import { connect } from 'node:net';
+import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -28,7 +28,7 @@ import {
 } from '../src/chat/browser-host/broker.js';
 import { BrowserService } from '../src/chat/browser-host/service.js';
 import type { BrowserCall } from '../src/chat/browser/args.js';
-import { askBroker, reserveCall } from '../src/chat/browser/broker-client.js';
+import { askBroker, reserveCall, runCall } from '../src/chat/browser/broker-client.js';
 import {
   askLine,
   dropLine,
@@ -563,6 +563,50 @@ describe('browser broker: keys and grants', () => {
     for (const owner of ['run:b', 'run:c', 'run:d', 'run:g']) {
       s.allow(SNAP, owner);
       expect(code(await s.ask(SNAP)), owner).toBe('page');
+    }
+  });
+
+  it('R8 H-2: a run whose connection fails before the host reads it leaves no booking: a later Stop leaves its owner alone', async () => {
+    const s = await setup('work');
+    // Between the client and the host: passes each line but a run, whose connection it ends unread.
+    const proxyPath = join(mkdtempSync(join(tmpdir(), 'mlxbr-')), 'p.sock');
+    const passed: string[] = [];
+    const proxy = createServer((socket) => {
+      let line = '';
+      socket.setEncoding('utf8');
+      socket.on('error', () => {});
+      const onData = (d: string): void => {
+        line += d;
+        if (!line.includes('\n')) return;
+        socket.off('data', onData);
+        if (line.includes('"run"')) {
+          socket.destroy();
+          return;
+        }
+        const first = line;
+        const up = connect(s.endpoint, () => up.write(first));
+        up.on('data', (b: Buffer) => socket.write(b));
+        up.on('close', () => {
+          passed.push(first);
+          socket.end();
+        });
+        up.on('error', () => socket.destroy());
+      };
+      socket.on('data', onData);
+    });
+    await new Promise<void>((resolve) => proxy.listen(proxyPath, resolve));
+    try {
+      const target = { endpoint: proxyPath, key: s.key };
+      const id = 'f'.repeat(32);
+      await reserveCall(target, id, s.allow(SNAP, 'run:r1'), SNAP);
+      expect(code(await runCall(target, id))).toBe('browser-error');
+      expect(code(await s.ask(SNAP, s.key, s.allow(SNAP, 't1')))).toBe('page');
+      s.control.emit({ conv: 'c1', kind: 'stop', gen: 1 });
+      expect(s.told.map((t) => t.owner)).toEqual(['t1']);
+      expect(code(await s.ask(SNAP, s.key, s.allow(SNAP, 'run:r1')))).toBe('page');
+      expect(passed.map((l) => Object.keys(JSON.parse(l) as object)[2])).toEqual(['reserve', 'drop']);
+    } finally {
+      await new Promise<void>((resolve) => proxy.close(() => resolve()));
     }
   });
 
