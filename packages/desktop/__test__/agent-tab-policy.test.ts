@@ -4831,3 +4831,65 @@ describe("R12 C-1: a pause's release never erases a browser-bar Stop", () => {
     expect(h.events.at(-1)).toEqual({ conv: 'c1', kind: 'closed', gen: 1, owners: ['run:r1', 't1'] });
   });
 });
+
+/** A real driver over the real page agent on a happy-dom page with `html`; every element measures as in view. */
+function livePage(html: string) {
+  const win = new Window({ url: 'https://example.com/' });
+  win.document.body.innerHTML = html;
+  const measure: Measure = {
+    box: (el) => (el.hasAttribute('data-gone') ? null : { left: 10, top: 10, width: 100, height: 20 }),
+    view: () => ({ w: 1000, h: 800, x: 0, y: 0 }),
+    shown: (el) => !el.hasAttribute('data-gone'),
+    cursor: () => 'auto',
+    at: () => null,
+    reveal: () => undefined,
+    scrolls: () => false,
+  };
+  let agent: PageAgent | null = null;
+  const sent: string[] = [];
+  const send = async (method: string, params: Record<string, unknown> = {}): Promise<unknown> => {
+    sent.push(method);
+    if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
+    if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+    if (method !== 'Runtime.evaluate') return {};
+    const expression = String(params.expression);
+    if (expression.includes('globalThis.__mlx =')) {
+      agent = pageAgent(win as unknown as globalThis.Window & typeof globalThis, PAGE_CAPS, measure);
+      return { result: { value: agent.doc } };
+    }
+    if (expression.startsWith('__mlx.quiet(')) return { result: { value: true } };
+    // oxlint-disable-next-line no-implied-eval -- runs MAIN's expression on the page agent, as the isolated world does.
+    const ran = new Function('__mlx', `return ${expression};`)(agent) as unknown;
+    return { result: { value: ran } };
+  };
+  const driver = createDriver({
+    cdp: { send, sendNow: send, ready: async () => undefined },
+    page: fakePage({ url: () => win.location.href, title: () => win.document.title }),
+    mode: () => 'chat',
+    dark: () => false,
+  });
+  const q = (selector: string): HTMLElement => win.document.querySelector(selector) as unknown as HTMLElement;
+  return { win, driver, q, sent };
+}
+
+describe('R12 P-2: a type revalidates its field right before it writes', () => {
+  it('R12 P-2: a listed field whose form became inert gets no text, and the type answers not-clickable hidden with a list', async () => {
+    const { driver, q } = livePage('<form id="step"><input id="f" aria-label="Name"></form>');
+    const control = fakeControl();
+    const listed = await driver.run(snapshot, control);
+    const field = listed.walk?.items.find((item) => item.t === 'c' && item.name === 'Name');
+    if (field === undefined || field.t !== 'c') throw new Error('no field');
+    const seen: string[] = [];
+    q('#f').addEventListener('input', () => seen.push('input'));
+    q('#step').setAttribute('inert', '');
+    const reply = await driver.run(
+      { kind: 'type', ref: field.ref, text: 'Ada', press: 'Enter', origin: 'https://example.com', tab: 1 },
+      fakeControl({ next: control.next }),
+    );
+    expect(reply).toMatchObject({ ok: false, code: 'not-clickable', reason: 'hidden' });
+    expect(reply.walk).not.toBeNull();
+    expect(readAgentTabReply(reply)).toEqual(reply);
+    expect((q('#f') as HTMLInputElement).value).toBe('');
+    expect(seen).toEqual([]);
+  });
+});

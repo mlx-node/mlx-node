@@ -70,7 +70,7 @@ export type PointResult =
 export type TypeResult =
   | { ok: true; picked: string | null; target: Target }
   | { ok: false; error: 'gone' }
-  | { ok: false; error: 'not-editable' | 'disabled' | 'no-option'; target: Target };
+  | { ok: false; error: 'not-editable' | 'disabled' | 'hidden' | 'no-option'; target: Target };
 
 export interface PageRead {
   doc: string;
@@ -652,8 +652,9 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     parentCursor: string;
   }
 
-  function findModal(): Element | null {
-    const dialogs = document.querySelectorAll('dialog[open]');
+  /** The open modal dialog of a document, which makes the rest of it inert. */
+  function modalDialog(doc: Document): Element | null {
+    const dialogs = doc.querySelectorAll('dialog[open]');
     for (let i = dialogs.length - 1; i >= 0; i -= 1) {
       let modal = false;
       try {
@@ -663,6 +664,12 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
       }
       if (modal) return dialogs[i]!;
     }
+    return null;
+  }
+
+  function findModal(): Element | null {
+    const dialog = modalDialog(document);
+    if (dialog !== null) return dialog;
     const marked = document.querySelectorAll('[aria-modal="true"]');
     for (let i = marked.length - 1; i >= 0; i -= 1) {
       const el = marked[i]!;
@@ -1033,13 +1040,46 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     }
   }
 
+  /**
+   * Inert or hidden as the user meets it: the element or one around it, through shadow roots and same-origin frames,
+   * has `inert` or `hidden`, or sits outside its document's open modal dialog.
+   */
+  function inert(el: Element): boolean {
+    let node: Element | null = el;
+    for (let depth = 0; node !== null && depth < 8; depth += 1) {
+      const doc: Document = node.ownerDocument;
+      const modal = modalDialog(doc);
+      if (modal !== null && !within(modal, node)) return true;
+      for (let at: Element | null = node; at !== null; at = up(at)) {
+        if (at.hasAttribute('inert') || at.hasAttribute('hidden')) return true;
+      }
+      node = doc === document ? null : (doc.defaultView?.frameElement ?? null);
+    }
+    return false;
+  }
+
+  /** Why the field of a type cannot take text now, or null. Asked right before each write. */
+  function unusable(el: Element): 'gone' | 'not-editable' | 'disabled' | 'hidden' | null {
+    if (!el.isConnected) return 'gone';
+    const role = roleOf(el);
+    if (role === null || !EDITABLE_ROLES.has(role)) return 'not-editable';
+    if (isDisabled(el) || (el as HTMLInputElement).readOnly === true) return 'disabled';
+    const tag = el.localName;
+    if (tag !== 'select' && tag !== 'input' && tag !== 'textarea' && (el as HTMLElement).isContentEditable !== true)
+      return 'not-editable';
+    return inert(el) || !m.shown(el) || m.box(el) === null ? 'hidden' : null;
+  }
+
+  function refusal(why: 'gone' | 'not-editable' | 'disabled' | 'hidden', target: Target): TypeResult {
+    return why === 'gone' ? { ok: false, error: 'gone' } : { ok: false, error: why, target };
+  }
+
   function type(ref: number, value: string): TypeResult {
     const el = find(ref);
     if (el === null) return { ok: false, error: 'gone' };
     const target = targetOf(el);
-    const role = roleOf(el);
-    if (role === null || !EDITABLE_ROLES.has(role)) return { ok: false, error: 'not-editable', target };
-    if (isDisabled(el) || (el as HTMLInputElement).readOnly === true) return { ok: false, error: 'disabled', target };
+    const why = unusable(el);
+    if (why !== null) return refusal(why, target);
     const tag = el.localName;
     const view = el.ownerDocument.defaultView ?? win;
     if (tag === 'select') {
@@ -1062,6 +1102,9 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     }
     if (tag === 'input' || tag === 'textarea') {
       (el as HTMLElement).focus({ preventScroll: true });
+      // The page's focus handlers ran in the call, and can take the field away from the user.
+      const now = unusable(el);
+      if (now !== null) return refusal(now, target);
       const proto = tag === 'textarea' ? view.HTMLTextAreaElement.prototype : view.HTMLInputElement.prototype;
       // The prototype's setter, not the element's own: React keeps its own `value` on the element and ignores a set
       // that goes through it.
@@ -1073,6 +1116,8 @@ export function pageAgent(win: Window & typeof globalThis, caps: PageCaps, measu
     }
     if (el.hasAttribute('contenteditable')) {
       (el as HTMLElement).focus({ preventScroll: true });
+      const now = unusable(el);
+      if (now !== null) return refusal(now, target);
       const doc = el.ownerDocument;
       let done = false;
       try {

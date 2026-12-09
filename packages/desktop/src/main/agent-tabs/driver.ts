@@ -1267,7 +1267,9 @@ export function createDriver(deps: DriverDeps): Driver {
     if (!typed.ok) {
       hideHighlight();
       if (typed.error === 'gone') return failWithList('stale-ref', null, from, control);
-      if (typed.error === 'disabled') return failWithList('not-clickable', 'disabled', from, control);
+      if (typed.error === 'disabled' || typed.error === 'hidden') {
+        return failWithList('not-clickable', typed.error, from, control);
+      }
       return fail(typed.error, null, from);
     }
     control.action(typed.picked === null ? 'type' : 'pick', typed.picked ?? (typed.target.name || null));

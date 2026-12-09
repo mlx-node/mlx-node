@@ -575,6 +575,78 @@ describe('page agent type', () => {
     expect(agent.type(1, 'hello')).toMatchObject({ ok: true, target: { role: 'textbox', name: 'Body' } });
     expect(q('div').textContent).toBe('hello');
   });
+
+  /** A listed field whose writes and events are recorded; `#f` is the field, `#step` its form. */
+  function typed(html: string) {
+    const p = page(`<form id="step">${html}</form><input id="next" aria-label="Next step">`);
+    const ref = controls(p.agent.walk(1).walk)[0]!.ref;
+    const field = p.q('#f');
+    const seen: string[] = [];
+    for (const type of ['focus', 'input', 'change']) field.addEventListener(type, () => seen.push(type));
+    const before = field.localName === 'div' ? field.textContent : (field as HTMLInputElement).value;
+    const value = (): string | null =>
+      field.localName === 'div' ? field.textContent : (field as HTMLInputElement).value;
+    return { ...p, ref, field, seen, unchanged: () => value() === before };
+  }
+
+  it('R12 P-2: a listed field that became inert, hidden or not editable before the type gets no text and no event', () => {
+    const cases: Array<[string, string, (p: ReturnType<typeof typed>) => void, string]> = [
+      ['inert form', '<input id="f" aria-label="Name">', (p) => p.q('#step').setAttribute('inert', ''), 'hidden'],
+      ['hidden form', '<input id="f" aria-label="Name">', (p) => p.q('#step').setAttribute('hidden', ''), 'hidden'],
+      [
+        'no box',
+        '<textarea id="f" aria-label="Note"></textarea>',
+        (p) => p.field.setAttribute('data-gone', ''),
+        'hidden',
+      ],
+      [
+        'inert select',
+        '<select id="f" aria-label="Size"><option>M</option><option>S</option></select>',
+        (p) => p.q('#step').setAttribute('inert', ''),
+        'hidden',
+      ],
+      [
+        'outside a modal dialog',
+        '<input id="f" aria-label="Name">',
+        (p) => {
+          const dialog = p.doc.createElement('dialog');
+          dialog.setAttribute('open', '');
+          Object.defineProperty(dialog, 'matches', { value: (selector: string) => selector === ':modal' });
+          p.doc.body.append(dialog);
+        },
+        'hidden',
+      ],
+      [
+        'no longer editable',
+        '<div id="f" role="textbox" contenteditable="true" aria-label="Body">x</div>',
+        (p) => p.field.setAttribute('contenteditable', 'false'),
+        'not-editable',
+      ],
+    ];
+    const got = cases.map(([name, html, change]) => {
+      const p = typed(html);
+      change(p);
+      const reply = p.agent.type(p.ref, 'S');
+      return [name, reply.ok ? 'ok' : reply.error, p.seen, p.unchanged()];
+    });
+    expect(got).toEqual(cases.map(([name, , , error]) => [name, error, [], true]));
+  });
+
+  it('R12 P-2: a field its own focus handler makes inert, disabled or read-only gets no text and no event', () => {
+    const cases: Array<[string, (p: ReturnType<typeof typed>) => void, string]> = [
+      ['inert', (p) => p.q('#step').setAttribute('inert', ''), 'hidden'],
+      ['disabled', (p) => p.field.setAttribute('disabled', ''), 'disabled'],
+      ['read-only', (p) => p.field.setAttribute('readonly', ''), 'disabled'],
+      ['gone', (p) => p.field.remove(), 'gone'],
+    ];
+    const got = cases.map(([name, change]) => {
+      const p = typed('<input id="f" aria-label="Name">');
+      p.field.addEventListener('focus', () => change(p));
+      const reply = p.agent.type(p.ref, 'Ada');
+      return [name, reply.ok ? 'ok' : reply.error, p.seen, p.unchanged()];
+    });
+    expect(got).toEqual(cases.map(([name, , error]) => [name, error, ['focus'], true]));
+  });
 });
 
 describe('page agent key target', () => {
