@@ -1325,6 +1325,49 @@ describe('a click checks again right before the press', () => {
     expect(mouse).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
   });
 
+  /** A debugger like {@link heldCdp} whose `method` of type `type` fails with an error that is not a timeout. */
+  function failingCdp(method: string, type: string) {
+    const held = heldCdp();
+    const cdp: Cdp = {
+      ...held.cdp,
+      send: (m, params = {}) =>
+        m === method && params.type === type ? Promise.reject(new Error('Target closed')) : held.cdp.send(m, params),
+    };
+    return { ...held, cdp };
+  }
+
+  it('R9 M4: answers that the click was sent when the press fails with no ack', async () => {
+    const { cdp } = failingCdp('Input.dispatchMouseEvent', 'mousePressed');
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    expect(await driver.run(click, fakeControl({ next: 9 }))).toMatchObject({
+      ok: false,
+      code: 'timeout',
+      reason: SENT_TIMEOUT_REASON,
+    });
+  });
+
+  it('R9 M4: answers that the key was sent when its key down fails with no ack', async () => {
+    const { cdp } = failingCdp('Input.dispatchKeyEvent', 'keyDown');
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    const press: AgentTabOp = { kind: 'press', key: 'Enter', origin: 'https://example.com' };
+    expect(await driver.run(press, fakeControl({ focus: async () => 'f-1' }))).toMatchObject({
+      ok: false,
+      code: 'timeout',
+      reason: SENT_TIMEOUT_REASON,
+    });
+  });
+
+  it('R9 M4: still answers failed when the hover before the press fails, since nothing was pressed', async () => {
+    const { cdp, was } = failingCdp('Input.dispatchMouseEvent', 'mouseMoved');
+    const driver = createDriver({ cdp, page: fakePage(), mode: () => 'chat', dark: () => false });
+    expect(await driver.run(click, fakeControl({ next: 9 }))).toMatchObject({
+      ok: false,
+      code: 'failed',
+      reason: null,
+    });
+    expect(was('Input.dispatchMouseEvent', 'mousePressed')).toBe(false);
+  });
+
   it('R9 P-3: answers sent-stopped when Stop came while the release waited for its ack', async () => {
     vi.useFakeTimers();
     const { cdp, sent, hold } = heldCdp();

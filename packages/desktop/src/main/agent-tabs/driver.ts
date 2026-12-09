@@ -1318,7 +1318,8 @@ export function createDriver(deps: DriverDeps): Driver {
         reply = await runOp(op, control);
       } catch (error) {
         if (crashed) reply = fail('load-failed', 'the page crashed', null);
-        else reply = fail(error instanceof CdpTimeout ? 'timeout' : 'failed', null, null);
+        // An input answered with an error, not an ack, may have gone through as one answered with nothing.
+        else reply = fail(error instanceof CdpTimeout || inputSent ? 'timeout' : 'failed', null, null);
       }
       // Also the ways out that never ask the gate: blocked, load-failed, timeout, hidden.
       const end = overtaken(from, control) ?? reply;
