@@ -1,7 +1,7 @@
 /**
- * The Engine page's Start / Stop button: the one place the app starts or stops its engine. The click posts the
- * request; the state comes back through the supervisor file on the live channel. The supervisor has no stopping
- * state, so "Stopping…" is held from the click until the state reads stopped or failed.
+ * The Engine page's Start / Stop button of this device's own engine. The click posts the request; the state comes back
+ * through the supervisor file on the live channel. The supervisor has no stopping state, so "Stopping…" is held from
+ * the click until the state reads stopped or failed.
  */
 
 import { Play, Square } from 'lucide-react';
@@ -14,7 +14,6 @@ import { fill } from '../../lib/chat-strings';
 import { ENGINE } from '../../lib/engine-strings';
 import { errMessage } from '../../lib/errors';
 import { formatNumber } from '../../lib/format';
-import { deviceKindNoun, useRemoteSnapshot } from '../../lib/remote';
 import { toast } from '../../lib/toast';
 import type { RuntimeLive, RuntimeProcessLive } from '../../lib/types';
 
@@ -31,6 +30,11 @@ function isDown(state: string): boolean {
 /** The app engine's live processes: started by the desktop supervisor. */
 function appProcesses(live: RuntimeLive): RuntimeProcessLive[] {
   return live.processes.filter((item) => item.host === 'desktop' && item.status !== 'dead');
+}
+
+/** The app engine reports now, so {@link runningAnswers} is its real count. */
+export function engineReports(live: RuntimeLive | undefined): boolean {
+  return live !== undefined && appProcesses(live).some((item) => item.status === 'running');
 }
 
 /** Answers on the app engine now: the sum of its models' turns in flight. */
@@ -50,15 +54,13 @@ export function engineButtonKind(
   process: RuntimeProcessLive | null,
   control: boolean,
   pending: Pending,
-  remoteEngineActive = false,
 ): EngineButtonKind | null {
   if (!control || live === undefined || live.supervisor === null) return null;
   if (process !== null && process.host !== 'desktop' && appProcesses(live).length > 0) return null;
   const { state, generation } = live.supervisor;
   const down = isDown(state);
   if (pending?.action === 'stop' && !down) return 'stopping';
-  if (pending?.action === 'start' && !remoteEngineActive && down && generation === pending.generation)
-    return 'starting';
+  if (pending?.action === 'start' && down && generation === pending.generation) return 'starting';
   if (state === 'starting') return 'starting';
   return down ? 'start' : 'stop';
 }
@@ -78,23 +80,20 @@ export function useEngineControl(
   /** The answer count when the confirm opened; null while it is closed. */
   const [confirming, setConfirming] = useState<number | null>(null);
   const supervisor = live?.supervisor ?? null;
-  const remote = useRemoteSnapshot();
-  const remoteEngineActive = remote?.active.mode === 'remote-engine';
 
   // The click is done once the state it asked for (or a new start) is on the live channel.
   useEffect(() => {
     if (pending === null) return;
-    if (supervisor === null || (remoteEngineActive && pending.action === 'start')) {
+    if (supervisor === null) {
       setPending(null);
       return;
     }
     const down = isDown(supervisor.state);
     if (pending.action === 'stop' ? down : !down || supervisor.generation !== pending.generation) setPending(null);
-  }, [pending, supervisor, remoteEngineActive]);
+  }, [pending, supervisor]);
 
   const send = useCallback(
     async (action: 'start' | 'stop'): Promise<void> => {
-      if (action === 'start' && remoteEngineActive) return;
       setPending(action === 'start' ? { action, generation: supervisor?.generation ?? 0 } : { action });
       try {
         await mutate('POST', `/engine/${action}`);
@@ -103,10 +102,10 @@ export function useEngineControl(
         throw err;
       }
     },
-    [supervisor, remoteEngineActive],
+    [supervisor],
   );
 
-  const kind = engineButtonKind(live, process, control, pending, remoteEngineActive);
+  const kind = engineButtonKind(live, process, control, pending);
   if (kind === null) return { kind, button: null };
 
   const answers = runningAnswers(live);
@@ -118,20 +117,7 @@ export function useEngineControl(
 
   const button =
     kind === 'start' ? (
-      <Button
-        type="button"
-        variant="primary"
-        size="sm"
-        disabled={remoteEngineActive}
-        title={
-          remoteEngineActive
-            ? fill(WORDS.startDisabledRemoteEngine, { device: deviceKindNoun(remote?.deviceKind) })
-            : undefined
-        }
-        onClick={() => {
-          if (!remoteEngineActive) run('start');
-        }}
-      >
+      <Button type="button" variant="primary" size="sm" onClick={() => run('start')}>
         <Play size={16} aria-hidden="true" />
         {WORDS.start}
       </Button>

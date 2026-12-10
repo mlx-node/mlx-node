@@ -8,13 +8,15 @@
   display: flex;
   min-width: 0;
   flex-wrap: wrap;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: var(--space-3);
 }
 
+/* A fixed basis: the control keeps its place whatever the length of the mode's note. */
 .modeHeading {
   display: grid;
+  flex: 1 1 16rem;
   gap: var(--space-0-5);
   min-width: 0;
 }

@@ -211,12 +211,12 @@ describe('loadServedWindow', () => {
         },
       });
       try {
-        expect(host.server.registry.servedContext(host.boundModel)).toBeUndefined();
-        await expect(loadServedWindow(host)).resolves.toBe(73696);
+        expect(host.server.registry.servedContext('qwen')).toBeUndefined();
+        await expect(loadServedWindow(host, 'qwen')).resolves.toBe(73696);
 
-        host.server.registry.unregister(host.boundModel);
+        host.server.registry.unregister('qwen');
         fail = true;
-        await expect(loadServedWindow(host)).resolves.toBeUndefined();
+        await expect(loadServedWindow(host, 'qwen')).resolves.toBeUndefined();
         expect(error.mock.calls.flat().join('\n')).toContain('load of "qwen" failed: weights unreadable');
       } finally {
         await host.close();

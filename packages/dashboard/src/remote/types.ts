@@ -5,6 +5,11 @@
  * and the dashboard UI.
  */
 
+import type { HostInfo } from '../api/handlers/host.js';
+import type { CatalogBlocker, CatalogBuildItem, CatalogDraftItem, CatalogItem } from '../catalog.js';
+import type { DownloadManager } from '../download.js';
+import type { LocalCompanion, LocalModel, LocatedState, ModelsResponse } from '../models.js';
+
 export type HostSharingMode = 'off' | 'inference' | 'control';
 
 export type RemoteScope = 'inference' | 'control';
@@ -149,8 +154,113 @@ export interface RemoteTokenLink {
 /** How long a connect waits for 1Password to give a linked token (Touch ID, an approval). */
 export const REMOTE_TOKEN_LINK_WAIT_MS = 2 * 60_000;
 
-/** How long the page and the Control Panel wait for a connect: the token wait, then the server's own checks. */
-export const REMOTE_CONNECT_CALL_MS = REMOTE_TOKEN_LINK_WAIT_MS + 30_000;
+/** How long a connect with `startEngine` waits for the host's engine to serve. */
+export const REMOTE_ENGINE_START_WAIT_MS = 90_000;
+
+/** One call to a paired host about its engine or models, from the dial to the answer; under the 30 s of a page call. */
+export const REMOTE_HOST_API_MS = 25_000;
+
+/**
+ * How long the page and the Control Panel wait for a connect: the token wait (an mlx serve server) or the engine's
+ * start (a Portato host), never both, then the server's own checks.
+ */
+export const REMOTE_CONNECT_CALL_MS =
+  Math.max(REMOTE_TOKEN_LINK_WAIT_MS, REMOTE_HOST_API_MS + REMOTE_ENGINE_START_WAIT_MS) + 30_000;
+
+/** The engine of a paired Portato host, as the host says it. `remote-engine`: it uses another device's engine. */
+export type RemoteHostEngine = 'running' | 'stopped' | 'starting' | 'failed' | 'remote-engine';
+
+/** Why a host that answers cannot serve a model now. */
+export type RemoteEngineOffReason = 'engine-stopped' | 'engine-starting' | 'engine-failed' | 'host-uses-remote-engine';
+
+/**
+ * The `reason` this device gives a refused {@link RemoteHostApiRequest}, beside the host's own reasons
+ * (`models-dir-unavailable`, `no-engine-control`).
+ * - `host-too-old`: the host's Portato cannot be managed from here.
+ * - `host-unreachable`: nothing was sent.
+ * - `host-not-ready`: Portato on the host has no runtime to answer now.
+ * - `host-busy`: the host answers too many calls at once.
+ * - `sharing-off`, `not-paired`: the host refuses this device.
+ * - `outcome-unknown`: the change was sent and no answer came back, so it may have been made.
+ */
+export type RemoteHostApiReason =
+  | 'host-uses-remote-engine'
+  | 'host-too-old'
+  | 'host-unreachable'
+  | 'host-not-ready'
+  | 'host-busy'
+  | 'sharing-off'
+  | 'not-paired'
+  | 'outcome-unknown';
+
+/** What a paired device may ask a host about its engine and models. `path` is what follows `/remote/manage/`. */
+export type RemoteHostApiRequest =
+  | { method: 'GET'; path: 'host' | 'models' | 'catalog' | 'catalog/updates' | 'downloads' }
+  | { method: 'POST'; path: 'engine/start' | 'engine/stop' }
+  | { method: 'POST'; path: 'downloads'; body: { slug: string } }
+  | { method: 'DELETE'; path: `downloads/${string}` };
+
+/*
+ * The answers of `/api/remote/hosts/:hostId/…`: the local route's shape without what names a place on the host's disk.
+ */
+
+/** `GET host`. */
+export type ManagedHostInfo = HostInfo & { engine?: RemoteHostEngine };
+
+/** `GET models`: {@link LocalModel} without `path` and `located.from`. */
+export type ManagedModel = Omit<LocalModel, 'path' | 'located'> & { located: Omit<LocatedState, 'from'> | null };
+
+export type ManagedCompanion = Omit<LocalCompanion, 'path'>;
+
+export interface ManagedModelsResponse extends Pick<ModelsResponse, 'warnings'> {
+  models: ManagedModel[];
+  companions: ManagedCompanion[];
+}
+
+/** `GET catalog`: {@link CatalogBlocker} without `names` and `linkTarget`. */
+export type ManagedCatalogBlocker = Omit<CatalogBlocker, 'names' | 'linkTarget'>;
+
+export type ManagedCatalogBuild = Omit<CatalogBuildItem, 'blocker' | 'located'> & {
+  blocker: ManagedCatalogBlocker | null;
+  located: Pick<LocatedState, 'mode' | 'filesAvailable'> | null;
+};
+
+export type ManagedCatalogDraft = Omit<CatalogDraftItem, 'blocker'> & { blocker: ManagedCatalogBlocker | null };
+
+export type ManagedCatalogItem = Omit<CatalogItem, 'builds' | 'draft'> & {
+  builds: ManagedCatalogBuild[];
+  draft?: ManagedCatalogDraft;
+};
+
+export interface ManagedCatalogResponse {
+  items: ManagedCatalogItem[];
+}
+
+/** `GET catalog/updates`. */
+export interface ManagedCatalogUpdatesResponse {
+  items: { hfRepo: string; remoteRevision: string }[];
+}
+
+/** `GET downloads`: a job without `keptDir`. */
+export type ManagedDownloadJob = Omit<ReturnType<DownloadManager['jobs']>[number], 'keptDir'>;
+
+export interface ManagedDownloadsResponse {
+  jobs: ManagedDownloadJob[];
+}
+
+/** `POST downloads`. */
+export type ManagedDownloadStartResponse = Pick<ManagedDownloadJob, 'id' | 'slug' | 'repo' | 'kind'>;
+
+/** `DELETE downloads/:id`. */
+export interface ManagedDownloadCancelResponse {
+  cancelled: true;
+  id: string;
+}
+
+/** `POST engine/start` and `POST engine/stop`: accepted, not done; `GET host` tells the engine's state. */
+export interface ManagedEngineResponse {
+  requested: 'start' | 'stop';
+}
 
 export interface SavedRemoteHost {
   hostId: string;
@@ -258,6 +368,8 @@ export interface ActiveRemoteConnection {
   pqGroup: string | null;
   error: string | null;
   localProxyUrl?: string | null;
+  /** Set while the host of the Remote Engine answers and its engine is off; absent while the host cannot be reached. */
+  engineOff?: RemoteEngineOffReason;
 }
 
 export interface RemoteState {
@@ -311,6 +423,8 @@ export interface AddManualServerRequest {
 export interface ConnectRemoteRequest {
   mode: ActiveConnectionMode;
   hostId?: string;
+  /** Mode `remote-engine` to a Portato host: start its engine when it is off, and wait until it serves. */
+  startEngine?: true;
 }
 
 export interface RemoteFsEntry {
@@ -344,6 +458,7 @@ export type RemoteActionRequest =
   | { action: 'forget-host'; hostId: string }
   | { action: 'set-token-link'; hostId: string; link: RemoteTokenLink | null }
   | { action: 'connect'; payload: ConnectRemoteRequest }
+  | ({ action: 'host-api'; hostId: string } & RemoteHostApiRequest)
   | { action: 'remote-engine-live'; hostId?: string }
   | { action: 'remote-engine-series'; from: number; to: number; bucketMs: number; hostId?: string }
   | { action: 'cloudflare-set-up' }
@@ -400,6 +515,12 @@ const REMOTE_CONNECTION_STATUSES: readonly RemoteConnectionStatus[] = [
   'reconnecting',
   'error',
 ];
+const REMOTE_ENGINE_OFF_REASONS: readonly RemoteEngineOffReason[] = [
+  'engine-stopped',
+  'engine-starting',
+  'engine-failed',
+  'host-uses-remote-engine',
+];
 const PAIR_REQUEST_STATUSES: readonly PairRequestStatus[] = [
   'pending',
   'approved',
@@ -433,6 +554,10 @@ export function isActiveConnectionMode(value: unknown): value is ActiveConnectio
 
 export function isRemoteConnectionStatus(value: unknown): value is RemoteConnectionStatus {
   return typeof value === 'string' && REMOTE_CONNECTION_STATUSES.includes(value as RemoteConnectionStatus);
+}
+
+export function isRemoteEngineOffReason(value: unknown): value is RemoteEngineOffReason {
+  return typeof value === 'string' && REMOTE_ENGINE_OFF_REASONS.includes(value as RemoteEngineOffReason);
 }
 
 export function isPairRequestStatus(value: unknown): value is PairRequestStatus {
@@ -661,7 +786,8 @@ function isActiveRemoteConnection(value: unknown): value is ActiveRemoteConnecti
     isStringOrNull(value.hostAddress) &&
     isStringOrNull(value.pqGroup) &&
     isStringOrNull(value.error) &&
-    (value.localProxyUrl === undefined || isStringOrNull(value.localProxyUrl))
+    (value.localProxyUrl === undefined || isStringOrNull(value.localProxyUrl)) &&
+    (value.engineOff === undefined || isRemoteEngineOffReason(value.engineOff))
   );
 }
 

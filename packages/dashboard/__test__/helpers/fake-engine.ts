@@ -41,6 +41,7 @@ export interface FakeEngine {
 
 export const SELECT_PATH = '/v1/messages/count_tokens';
 export const UNLOAD_PATH = '/v1/models/unload';
+export const REFRESH_PATH = '/v1/models/refresh';
 
 export const DEFAULT_ENGINE_SCRIPT: EngineScript = (request) => {
   if (request.method === 'POST' && request.path === SELECT_PATH) return { json: { input_tokens: 1 } };

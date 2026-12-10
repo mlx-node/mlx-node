@@ -7,23 +7,18 @@ import { Alert } from '../components/arc/alert/alert';
 import { Badge } from '../components/arc/badge/badge';
 import { Button } from '../components/arc/button/button';
 import { EmptyState } from '../components/arc/empty-state/empty-state';
+import SegmentedControl from '../components/arc/segmented-control/segmented-control';
 import { catalogItemsForHost, modelPresent } from '../lib/catalog';
 import { formatBytes, formatBytesParts, formatCount } from '../lib/format';
 import { useHomeDir } from '../lib/home-dir';
-import { useHost } from '../lib/host';
 import { useDataVersion, useRuntimeLive } from '../lib/live';
 import { joinModelUsage } from '../lib/model-usage';
 import { tildePath } from '../lib/paths';
 import { alignedRange } from '../lib/range';
+import { deviceKindNoun, useRemoteSnapshot } from '../lib/remote';
+import { errorReason } from '../lib/remote-engine';
 import { toast } from '../lib/toast';
-import type {
-  CatalogResponse,
-  CatalogUpdatesResponse,
-  MetricsSummary,
-  MetricsTimeseries,
-  ModelsResponse,
-  RuntimeLive,
-} from '../lib/types';
+import type { MetricsSummary, MetricsTimeseries, ModelsResponse, RuntimeLive } from '../lib/types';
 import { useJson } from '../lib/use-api';
 import { useCommands, type AppCommand } from '../shell/commands';
 import { Page, PageHeader, PageSection } from '../shell/page';
@@ -38,12 +33,41 @@ import {
 } from './models/catalog';
 import { LocalModels, type UsageView } from './models/local-models';
 import { ModelDrawer } from './models/model-drawer';
+import { type ManagedHost, managedHostOf, useModelsSource } from './models/models-source';
 import { entryDownloads, useModelDownloads } from './models/use-model-downloads';
 import Onboarding from './onboarding';
 
 export type { ModelDownloadError } from './models/use-model-downloads';
 
 const CHECK_NOTE_MS = 6_000;
+
+const NO_USAGE: UsageView = {
+  usage: new Map(),
+  points: undefined,
+  starts: [],
+  loading: false,
+  failed: false,
+  usageFailed: false,
+  retry: () => {},
+};
+
+const UNREACHABLE: readonly (string | undefined)[] = [
+  'host-unreachable',
+  'host-not-ready',
+  'sharing-off',
+  'not-paired',
+  'outcome-unknown',
+];
+
+function hostTroubleTitle(error: Error, host: string): string {
+  return UNREACHABLE.includes(errorReason(error)) ? `Cannot reach ${host}` : `Could not load the models on ${host}`;
+}
+
+/** The host of the Remote Engine answers, with its engine on or off. */
+function useHostAnswers(): boolean {
+  const active = useRemoteSnapshot()?.active;
+  return active !== undefined && (active.status === 'connected' || active.engineOff !== undefined);
+}
 
 function loadedNow(live: RuntimeLive | undefined): { value: string | null; hint: string } {
   if (live === undefined) return { value: null, hint: 'no live status yet' };
@@ -92,76 +116,164 @@ function useCheckNote(updates: { refreshing: boolean; loading: boolean; error: E
 }
 
 export default function Models({ onboarding = false }: { onboarding?: boolean }): ReactElement {
-  // Declared before `/models`: both are worker routes, and the walk of every model folder behind `/models` is slow.
-  const catalog = useJson<CatalogResponse>('/catalog');
-  const host = useHost();
-  const models = useJson<ModelsResponse>('/models');
-  // A separate request on purpose: it dials Hugging Face and may fail; a failure only means no update badge.
-  const updates = useJson<CatalogUpdatesResponse>('/catalog/updates');
+  return onboarding ? <OnboardingModels /> : <ModelsPage />;
+}
+
+function OnboardingModels(): ReactElement {
+  const { models, catalog, host, updates } = useModelsSource(undefined);
   const downloads = useModelDownloads(models, catalog, updates, host);
+  return (
+    <Onboarding
+      catalog={catalog}
+      models={models}
+      host={host}
+      activeSlugs={Object.keys(downloads.active)}
+      downloadError={downloads.downloadError}
+      downloadsLoading={downloads.downloadsLoading}
+      downloadsError={downloads.downloadsError}
+      reloadDownloads={downloads.reloadDownloads}
+      renderDownload={(build, entry, modelName) => {
+        const buildProps = downloads.downloadProps(build);
+        const draftProps = entry.draft === undefined ? undefined : entryDownloads(downloads, entry).draft;
+        return (
+          <>
+            {buildProps.job !== undefined && draftProps?.job !== undefined ? (
+              <JobFollower download={draftProps} />
+            ) : null}
+            {buildProps.job === undefined && draftProps?.job !== undefined && entry.draft !== undefined ? (
+              <CatalogDownloadAction
+                key={entry.draft.slug}
+                {...draftProps}
+                buildName={entry.draft.label}
+                modelName={entry.draft.label}
+                cleanupName={entry.draft.label}
+                host={host.data}
+                prominent
+                installLabel="Download companion"
+                settlingLabel="Checking download…"
+              />
+            ) : (
+              <CatalogDownloadAction
+                key={build.slug}
+                {...buildProps}
+                buildName={build.id}
+                modelName={modelName}
+                cleanupName={buildFullName(entry, build)}
+                host={host.data}
+                prominent
+                installLabel="Download model"
+                settlingLabel="Checking download…"
+              />
+            )}
+          </>
+        );
+      }}
+    />
+  );
+}
 
-  if (onboarding) {
-    return (
-      <Onboarding
-        catalog={catalog}
-        models={models}
-        host={host}
-        activeSlugs={Object.keys(downloads.active)}
-        downloadError={downloads.downloadError}
-        downloadsLoading={downloads.downloadsLoading}
-        downloadsError={downloads.downloadsError}
-        reloadDownloads={downloads.reloadDownloads}
-        renderDownload={(build, entry, modelName) => {
-          const buildProps = downloads.downloadProps(build);
-          const draftProps = entry.draft === undefined ? undefined : entryDownloads(downloads, entry).draft;
-          return (
-            <>
-              {buildProps.job !== undefined && draftProps?.job !== undefined ? (
-                <JobFollower download={draftProps} />
-              ) : null}
-              {buildProps.job === undefined && draftProps?.job !== undefined && entry.draft !== undefined ? (
-                <CatalogDownloadAction
-                  key={entry.draft.slug}
-                  {...draftProps}
-                  buildName={entry.draft.label}
-                  modelName={entry.draft.label}
-                  cleanupName={entry.draft.label}
-                  host={host.data}
-                  prominent
-                  installLabel="Download companion"
-                  settlingLabel="Checking download…"
-                />
-              ) : (
-                <CatalogDownloadAction
-                  key={build.slug}
-                  {...buildProps}
-                  buildName={build.id}
-                  modelName={modelName}
-                  cleanupName={buildFullName(entry, build)}
-                  host={host.data}
-                  prominent
-                  installLabel="Download model"
-                  settlingLabel="Checking download…"
-                />
-              )}
-            </>
-          );
-        }}
-      />
+/** What the page header says of the lists under it. */
+interface ListsState {
+  busy: boolean;
+  downloading: number;
+}
+
+const IDLE_LISTS: ListsState = { busy: false, downloading: 0 };
+
+/** The page: this device's models, and with the Remote Engine of a Portato host that host's, one at a time. */
+function ModelsPage(): ReactElement {
+  const snapshot = useRemoteSnapshot();
+  // Null while the connection to the app's own runtime is down: the page stays on the same device.
+  const remote = useRef(snapshot);
+  if (snapshot !== null) remote.current = snapshot;
+  const host = managedHostOf(remote.current);
+  const self = `This ${deviceKindNoun(remote.current?.deviceKind)}`;
+  const [params, setParams] = useSearchParams();
+  // `focus` names a model of this device.
+  const on = params.get('on') === 'this' || params.has('focus') ? undefined : host;
+  const [lists, setLists] = useState(IDLE_LISTS);
+
+  const show = (next: string): void => {
+    setParams(
+      (current) => {
+        const out = new URLSearchParams(current);
+        out.delete('focus');
+        if (next === 'this') out.set('on', 'this');
+        else out.delete('on');
+        return out;
+      },
+      { replace: true },
     );
-  }
-  return <ModelsPage models={models} catalog={catalog} host={host} updates={updates} downloads={downloads} />;
+  };
+  const jumpToDownload = (): void => {
+    const section = document.getElementById('recommended-models');
+    section?.scrollIntoView({ block: 'start' });
+    const card = section?.querySelector<HTMLElement>('[data-downloading] a');
+    card?.focus();
+  };
+
+  return (
+    <Page busy={lists.busy}>
+      <PageHeader
+        title="Models"
+        description={
+          on === undefined
+            ? 'Checkpoints on this Mac and the recommended list.'
+            : `Checkpoints on ${on.name} and the recommended list.`
+        }
+        meta={
+          lists.downloading > 0 ? (
+            <a
+              href="#recommended-models"
+              onClick={(event) => {
+                event.preventDefault();
+                jumpToDownload();
+              }}
+            >
+              <Badge tone="info" size="sm" dot>
+                {`${formatCount(lists.downloading)} downloading`}
+              </Badge>
+            </a>
+          ) : undefined
+        }
+        controls={
+          host === undefined ? undefined : (
+            <SegmentedControl
+              label="Models of"
+              value={on === undefined ? 'this' : 'host'}
+              onValueChange={show}
+              options={[
+                {
+                  value: 'host',
+                  label: '',
+                  accessory: (
+                    <span className="block max-w-32 truncate sm:max-w-48" title={host.name}>
+                      {host.name}
+                    </span>
+                  ),
+                },
+                { value: 'this', label: self },
+              ]}
+            />
+          )
+        }
+      />
+      <ModelsOf key={on?.id ?? 'this'} on={on} engineOn={host?.name} onLists={setLists} />
+    </Page>
+  );
 }
 
-interface ModelsPageProps {
-  models: ReturnType<typeof useJson<ModelsResponse>>;
-  catalog: ReturnType<typeof useJson<CatalogResponse>>;
-  host: ReturnType<typeof useHost>;
-  updates: ReturnType<typeof useJson<CatalogUpdatesResponse>>;
-  downloads: ReturnType<typeof useModelDownloads>;
+interface ModelsOfProps {
+  /** The paired host whose models these are; absent for this device. Mounted anew for each. */
+  on: ManagedHost | undefined;
+  /** The device whose engine this one uses; absent for its own. */
+  engineOn: string | undefined;
+  onLists: (lists: ListsState) => void;
 }
 
-function ModelsPage({ models, catalog, host: hostState, updates, downloads }: ModelsPageProps): ReactElement {
+function ModelsOf({ on, engineOn, onLists }: ModelsOfProps): ReactElement {
+  const { models, catalog, host: hostState, updates } = useModelsSource(on);
+  const downloads = useModelDownloads(models, catalog, updates, hostState, on);
   const dataVersion = useDataVersion();
   const range = useMemo(() => alignedRange('30d'), [dataVersion]);
   const scope = `from=${String(range.from)}&to=${String(range.to)}`;
@@ -169,9 +281,12 @@ function ModelsPage({ models, catalog, host: hostState, updates, downloads }: Mo
   const series = useJson<MetricsTimeseries>(`/metrics/timeseries?${scope}&bucket=day&groupBy=model`, {
     live: true,
   });
-  const live = useRuntimeLive();
+  const engineLive = useRuntimeLive();
+  // The live status is of the engine in use, so it says nothing of this device's models while that is another one.
+  const elsewhere = on === undefined && engineOn !== undefined;
+  const live = elsewhere ? undefined : engineLive;
   const [params, setParams] = useSearchParams();
-  const focus = params.get('focus');
+  const focus = on === undefined ? params.get('focus') : null;
   const deletedRef = useRef(false);
   const check = useCheckNote(updates);
 
@@ -179,18 +294,23 @@ function ModelsPage({ models, catalog, host: hostState, updates, downloads }: Mo
   const companions = models.data?.companions ?? [];
   const usage = useMemo(() => joinModelUsage(models.data?.models ?? [], summary.data), [models.data, summary.data]);
   const usageFailed = summary.error !== undefined && summary.data === undefined;
-  const view: UsageView = {
-    usage,
-    points: series.data?.points,
-    starts: range.starts,
-    loading: (summary.data === undefined && !usageFailed) || (series.data === undefined && series.error === undefined),
-    failed: usageFailed || (series.error !== undefined && series.data === undefined),
-    usageFailed,
-    retry: () => {
-      summary.reload();
-      series.reload();
-    },
-  };
+  // This device records no usage of a host's own models.
+  const view: UsageView =
+    on !== undefined
+      ? NO_USAGE
+      : {
+          usage,
+          points: series.data?.points,
+          starts: range.starts,
+          loading:
+            (summary.data === undefined && !usageFailed) || (series.data === undefined && series.error === undefined),
+          failed: usageFailed || (series.error !== undefined && series.data === undefined),
+          usageFailed,
+          retry: () => {
+            summary.reload();
+            series.reload();
+          },
+        };
   const focused = focus === null ? undefined : localModels.find((model) => model.name === focus);
   const host = hostState.data;
   // Until the host answers, the memory filter is not known: the cards stay in their loading shape and there is no count.
@@ -207,8 +327,11 @@ function ModelsPage({ models, catalog, host: hostState, updates, downloads }: Mo
     setParams(
       (current) => {
         const next = new URLSearchParams(current);
-        if (name === null) next.delete('focus');
-        else next.set('focus', name);
+        if (name !== null) next.set('focus', name);
+        else {
+          next.delete('focus');
+          if (elsewhere) next.set('on', 'this');
+        }
         return next;
       },
       { replace: true },
@@ -253,7 +376,8 @@ function ModelsPage({ models, catalog, host: hostState, updates, downloads }: Mo
       for (const build of item.builds) {
         const props = downloads.downloadProps(build);
         if (props.job !== undefined || props.settling) continue;
-        const name = item.builds.length > 1 ? `${item.label} (${build.id})` : item.label;
+        const model = item.builds.length > 1 ? `${item.label} (${build.id})` : item.label;
+        const name = on === undefined ? model : `${model} on ${on.name}`;
         const run = (): Promise<void> => {
           choose(item.label, build.slug);
           return props.onInstall();
@@ -302,7 +426,7 @@ function ModelsPage({ models, catalog, host: hostState, updates, downloads }: Mo
         : undefined;
   let used = 0;
   for (const model of localModels) if ((usage.get(model.name)?.turns ?? 0) > 0) used += 1;
-  const loaded = loadedNow(live);
+  const loaded = elsewhere ? { value: '0', hint: `${engineOn} runs the models` } : loadedNow(live);
   const modelsLoading = models.loading;
   const modelsError = models.error !== undefined && models.data === undefined ? 'Failed to load models' : undefined;
   const usageTile =
@@ -313,35 +437,51 @@ function ModelsPage({ models, catalog, host: hostState, updates, downloads }: Mo
           hint: used < localModels.length ? `${formatCount(localModels.length - used)} not used` : 'all in use',
         };
 
-  const jumpToDownload = (): void => {
-    const section = document.getElementById('recommended-models');
-    section?.scrollIntoView({ block: 'start' });
-    const card = section?.querySelector<HTMLElement>('[data-downloading] a');
-    card?.focus();
-  };
+  const busy = models.refreshing || catalog.refreshing;
+  useEffect(() => onLists({ busy, downloading: activeCount }), [onLists, busy, activeCount]);
 
-  return (
-    <Page busy={models.refreshing || catalog.refreshing}>
-      <PageHeader
-        title="Models"
-        description="Checkpoints on this Mac and the recommended list."
-        meta={
-          activeCount > 0 ? (
-            <a
-              href="#recommended-models"
-              onClick={(event) => {
-                event.preventDefault();
-                jumpToDownload();
-              }}
-            >
-              <Badge tone="info" size="sm" dot>
-                {`${formatCount(activeCount)} downloading`}
-              </Badge>
-            </a>
-          ) : undefined
+  const answers = useHostAnswers();
+  const trouble =
+    on === undefined ? undefined : (models.error ?? catalog.error ?? hostState.error ?? downloads.downloadsError);
+  const retryAll = (): void => {
+    models.reload();
+    catalog.reload();
+    updates.reload();
+    hostState.reload();
+    downloads.reloadDownloads();
+  };
+  const answered = useRef(answers);
+  useEffect(() => {
+    const back = answers && !answered.current;
+    answered.current = answers;
+    if (back && trouble !== undefined) retryAll();
+  });
+
+  if (on !== undefined && errorReason(trouble) === 'host-too-old') {
+    return (
+      <EmptyState
+        title={`Cannot manage the models on ${on.name}`}
+        description={`Update Portato on ${on.name} to manage its models from here.`}
+      />
+    );
+  }
+  const missing = models.data === undefined ? models.error : catalog.data === undefined ? catalog.error : undefined;
+  if (on !== undefined && missing !== undefined) {
+    return (
+      <EmptyState
+        title={hostTroubleTitle(missing, on.name)}
+        description={missing.message}
+        action={
+          <Button variant="secondary" size="sm" onClick={retryAll}>
+            Try again
+          </Button>
         }
       />
+    );
+  }
 
+  return (
+    <>
       <StatGroup label="Models summary">
         <StatTile
           label="Installed"
@@ -358,16 +498,28 @@ function ModelsPage({ models, catalog, host: hostState, updates, downloads }: Mo
           loading={modelsLoading}
           error={modelsError}
         />
-        <StatTile
-          label="Used in 30 days"
-          value={usageTile.value}
-          hint={usageTile.hint}
-          loading={modelsLoading || (summary.data === undefined && summary.error === undefined)}
-        />
+        {on === undefined ? (
+          <StatTile
+            label="Used in 30 days"
+            value={usageTile.value}
+            hint={usageTile.hint}
+            loading={modelsLoading || (summary.data === undefined && summary.error === undefined)}
+          />
+        ) : null}
         <StatTile label="Loaded now" value={loaded.value} hint={loaded.hint} to="/engine" />
       </StatGroup>
 
-      {models.error !== undefined && models.data !== undefined ? (
+      {on !== undefined && trouble !== undefined ? (
+        <Alert tone="warning" title={hostTroubleTitle(trouble, on.name)}>
+          <span className="grid justify-items-start gap-2">
+            <span>{trouble.message}</span>
+            <Button variant="secondary" size="sm" onClick={retryAll}>
+              Try again
+            </Button>
+          </span>
+        </Alert>
+      ) : null}
+      {on === undefined && models.error !== undefined && models.data !== undefined ? (
         <Alert tone="warning" title="Could not refresh the model list">
           <span className="grid justify-items-start gap-2">
             <span>{models.error.message}</span>
@@ -379,6 +531,7 @@ function ModelsPage({ models, catalog, host: hostState, updates, downloads }: Mo
       ) : null}
 
       <LocalModels
+        on={on?.name}
         data={models.data}
         loading={modelsLoading}
         error={models.data === undefined ? models.error : undefined}
@@ -392,7 +545,11 @@ function ModelsPage({ models, catalog, host: hostState, updates, downloads }: Mo
       <div id="recommended-models" className="min-w-0">
         <PageSection
           title="Recommended models"
-          description="Curated checkpoints. Install downloads into the models directory."
+          description={
+            on === undefined
+              ? 'Curated checkpoints. Install downloads into the models directory.'
+              : `Curated checkpoints. Install downloads to ${on.name}.`
+          }
           actions={
             <span className="flex flex-wrap items-center justify-end gap-2">
               {catalogReady ? (
@@ -417,7 +574,7 @@ function ModelsPage({ models, catalog, host: hostState, updates, downloads }: Mo
             </span>
           }
         >
-          {catalog.error !== undefined ? (
+          {on === undefined && catalog.error !== undefined ? (
             <Alert tone="danger" title="Could not load the recommended list">
               <span className="grid justify-items-start gap-2">
                 <span>{catalog.error.message}</span>
@@ -469,9 +626,11 @@ function ModelsPage({ models, catalog, host: hostState, updates, downloads }: Mo
                     {`${formatCount(systemOnePresent)} of ${formatCount(systemOneCatalogItems.length)} installed`}
                   </span>
                 ) : null}
-                <Link className="link text-body" to="/system-one">
-                  Open System One
-                </Link>
+                {on === undefined ? (
+                  <Link className="link text-body" to="/system-one">
+                    Open System One
+                  </Link>
+                ) : null}
               </span>
             }
           >
@@ -485,7 +644,7 @@ function ModelsPage({ models, catalog, host: hostState, updates, downloads }: Mo
                       host={host}
                       chosen={chosen}
                       choose={choose}
-                      systemOne
+                      systemOne={on === undefined}
                     />
                   ))
                 : [0, 1].map((index) => <CatalogCardPlaceholder key={index} />)}
@@ -505,6 +664,6 @@ function ModelsPage({ models, catalog, host: hostState, updates, downloads }: Mo
         onDeleted={onDeleted}
         deletedRef={deletedRef}
       />
-    </Page>
+    </>
   );
 }

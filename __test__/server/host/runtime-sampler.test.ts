@@ -377,7 +377,7 @@ describe('runtime sampler', () => {
     sampler = startRuntimeSampler({
       registry: { listResidentModels: () => entries },
       health: () => ({ status: 'ok' }),
-      models: [{ name: 'Qwen3.6-27B', modelType: 'qwen3_5', contextWindow: 262144 }],
+      models: () => [{ name: 'Qwen3.6-27B', modelType: 'qwen3_5', contextWindow: 262144 }],
       host: {
         kind: 'serve',
         port: 8080,
@@ -738,7 +738,7 @@ describe('runtime sampler', () => {
       contextWindow: 1048576,
     });
     start([entry], {
-      models: [{ name: 'Inkling-2-Mini', modelType: 'inkling2', contextWindow: 1048576 }],
+      models: () => [{ name: 'Inkling-2-Mini', modelType: 'inkling2', contextWindow: 1048576 }],
       health: () => ({
         status: 'ok',
         memory_governor: { dflash2_states: { disk: { mode: 'persistent', limit_bytes: 456 } } },
@@ -766,7 +766,7 @@ describe('runtime sampler', () => {
     });
     const qwen = fakeBinding();
     start([inkling.entry, qwen.entry], {
-      models: [
+      models: () => [
         { name: 'Inkling-2-Mini', modelType: 'inkling2', contextWindow: 1048576 },
         { name: 'Qwen3.6-27B', modelType: 'qwen3_5', contextWindow: 262144 },
       ],

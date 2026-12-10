@@ -33,13 +33,18 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-/** A models root with one entry that `detectModelType` recognises but nothing loads. */
-function fakeModelsDir(): { home: string; modelsDir: string } {
+/** An entry that `detectModelType` recognises but nothing loads. */
+function addModel(modelsDir: string, name: string): void {
+  mkdirSync(join(modelsDir, name), { recursive: true });
+  writeFileSync(join(modelsDir, name, 'config.json'), JSON.stringify({ model_type: 'qwen3' }));
+}
+
+function fakeModelsDir(names: readonly string[]): { home: string; modelsDir: string } {
   const home = mkdtempSync(join(tmpdir(), 'mlx-sidecar-e2e-'));
   dirs.push(home);
   const modelsDir = join(home, 'models');
-  mkdirSync(join(modelsDir, 'tiny-qwen3'), { recursive: true });
-  writeFileSync(join(modelsDir, 'tiny-qwen3', 'config.json'), JSON.stringify({ model_type: 'qwen3' }));
+  mkdirSync(modelsDir);
+  for (const name of names) addModel(modelsDir, name);
   return { home, modelsDir };
 }
 
@@ -53,8 +58,11 @@ interface Live {
   kill(signal: NodeJS.Signals): void;
 }
 
-async function startSidecar(env: Record<string, string> = {}): Promise<Live> {
-  const { home, modelsDir } = fakeModelsDir();
+async function startSidecar(
+  env: Record<string, string> = {},
+  models: readonly string[] = ['tiny-qwen3'],
+): Promise<Live> {
+  const { home, modelsDir } = fakeModelsDir(models);
   // The engine's own defaults are under test, not the developer's shell.
   const inherited = { ...process.env };
   delete inherited.MLX_PERSIST_PAGED_CACHE;
@@ -175,21 +183,30 @@ describe.skipIf(!RUNNABLE)('the built sidecar entry', () => {
     await expect(fetch(new URL('/health', live.url), { signal: AbortSignal.timeout(2_000) })).rejects.toThrow();
   });
 
-  it('exits fast, with the reason on stderr, when there are no models', { timeout: 120_000 }, async () => {
-    const empty = mkdtempSync(join(tmpdir(), 'mlx-sidecar-empty-'));
-    dirs.push(empty);
-    const child = fork(ENTRY, [], {
-      env: { ...process.env, HOME: empty, MLX_MODELS_DIR: join(empty, 'models'), NAPI_RS_NATIVE_LIBRARY_PATH: ADDON },
-      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-      serialization: 'advanced',
-    });
-    kids.push(child);
-    const stderr: string[] = [];
-    child.stderr?.on('data', (chunk: Buffer) => stderr.push(chunk.toString('utf8')));
+  it(
+    'starts with no model, takes the first one over HTTP, and rewrites its endpoint file',
+    { timeout: 120_000 },
+    async () => {
+      const live = await startSidecar({}, []);
+      const file = join(live.home, '.mlx-node', 'desktop', 'inference.json');
+      const endpoint = (): { pid: number; url: string; token: string; models: { name: string }[] } =>
+        JSON.parse(readFileSync(file, 'utf8')) as never;
+      const before = endpoint();
+      expect(before).toMatchObject({ pid: live.pid, url: live.url, models: [] });
+      expect(((await (await fetch(new URL('/health', live.url))).json()) as { status: string }).status).toBe('ok');
 
-    const code = await new Promise<number | null>((res) => child.on('exit', res));
-    // 78, not 1: a crash report can tell "nothing to serve" from a throw.
-    expect(code).toBe(78);
-    expect(stderr.join('')).toContain('No models discovered');
-  });
+      addModel(join(live.home, 'models'), 'tiny-qwen3');
+      const res = await fetch(new URL('/v1/models/refresh', live.url), {
+        method: 'POST',
+        headers: { 'x-api-key': before.token },
+      });
+      expect([res.status, await res.json()]).toEqual([200, { models: 1 }]);
+      for (let i = 0; i < 500 && endpoint().models.length === 0; i++) await new Promise((r) => setTimeout(r, 10));
+      expect(endpoint()).toMatchObject({ ...before, models: [{ name: 'tiny-qwen3' }] });
+
+      live.kill('SIGTERM');
+      expect((await live.exit).code).toBe(0);
+      expect(existsSync(file)).toBe(false);
+    },
+  );
 });

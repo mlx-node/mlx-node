@@ -2,7 +2,7 @@
 
 import type { ServerResponse } from 'node:http';
 
-import { sendError } from '../errors.js';
+import { sendError, sendInternalError } from '../errors.js';
 import type { PublicModelEntry } from '../handler.js';
 import { reasoningEffortsFor } from '../host/thinking-levels.js';
 import type { IdleSweeper } from '../idle-sweeper.js';
@@ -35,9 +35,9 @@ function listedRows(
   return listModels ? listModels() : registry.list();
 }
 
-function withReasoningEfforts<
-  T extends { model_family?: string; reasoning_efforts?: readonly { value: string }[] },
->(entry: T): T {
+function withReasoningEfforts<T extends { model_family?: string; reasoning_efforts?: readonly { value: string }[] }>(
+  entry: T,
+): T {
   const efforts =
     entry.model_family === undefined ? undefined : reasoningEffortsFor(entry.model_family, entry.reasoning_efforts);
   return efforts === undefined ? entry : { ...entry, reasoningEfforts: efforts };
@@ -50,6 +50,28 @@ export function listedFamily(
   listModels?: () => PublicModelEntry[],
 ): string | undefined {
   return listedRows(registry, listModels).find((entry) => entry.id === name)?.model_family;
+}
+
+/**
+ * POST /v1/models/refresh: the host reads the models folder again and answers how many models it lists. A scan that
+ * could not read the folder changes nothing and answers 500.
+ */
+export async function handleRefreshModels(
+  res: ServerResponse,
+  refreshModels: () => Promise<void>,
+  registry: ModelRegistry,
+  listModels?: () => PublicModelEntry[],
+): Promise<void> {
+  try {
+    await refreshModels();
+  } catch (error) {
+    // The error names the folder, and a client can be on another device.
+    console.error('[mlx] the models folder was not read again:', error);
+    sendInternalError(res, 'The models folder could not be read.');
+    return;
+  }
+  res.writeHead(200, { 'Content-Type': 'application/json' });
+  res.end(stringifyStrictJson({ models: listedRows(registry, listModels).length }));
 }
 
 /**

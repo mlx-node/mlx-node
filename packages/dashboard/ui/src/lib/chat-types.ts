@@ -18,6 +18,8 @@ export type ChatFailureCode =
   | 'agent-crashed'
   | 'agent-failed'
   | 'agent-slow'
+  /** The model is newer than the running agent, and other work holds that agent. */
+  | 'agent-busy'
   /** A history op, a recap or a schedule's Delete: the agent did not open the cold conversation in time. */
   | 'load-slow'
   | 'profile-mismatch'

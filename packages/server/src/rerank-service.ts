@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { parseRerankBody, RerankError, rerankError, rerankWireResponse } from '@mlx-node/rerank/protocol';
 import type { RerankRequest, RerankResponse } from '@mlx-node/rerank/types';
 
+import { modelNotFoundText } from './errors.js';
 import type { PublicModelEntry } from './handler.js';
 import type { IdleSweeper } from './idle-sweeper.js';
 import { ModelLoadQueueFullError, type ModelWorkCoordinator } from './model-work-coordinator.js';
@@ -159,7 +160,8 @@ export class RerankService {
     const entry = catalog.find((e) => e.id === name);
     if (entry && entry.task !== 'rerank')
       throw new RerankError('model_capability_mismatch', 'Model does not support rerank');
-    if (!entry && !registry.rerank.get(name)) throw new RerankError('model_not_found', `Model ${name} not found`, 404);
+    if (!entry && !registry.rerank.get(name))
+      throw new RerankError('model_not_found', modelNotFoundText(name, this.deps.listModels), 404);
     const admission = coordinator.beginRequestLoadAdmission(name);
     let lease: ReturnType<ModelRegistry['rerank']['acquire']>;
     const queuedAt = performance.now();
@@ -168,7 +170,9 @@ export class RerankService {
       signal.throwIfAborted();
       if (!registry.rerank.get(name) && resolveModel) {
         const time = performance.now();
-        await coordinator.withModelLoad(() => resolveModel(name), name, signal);
+        const listed = (): boolean => this.deps.listModels?.().some((e) => e.id === name) ?? true;
+        // A refresh can take the model off the list while this waited: the name would then load a chat model.
+        await coordinator.withModelLoad(async () => (listed() ? resolveModel(name) : undefined), name, signal);
         record.modelLoadMs = performance.now() - time;
       }
       signal.throwIfAborted();

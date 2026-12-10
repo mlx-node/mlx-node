@@ -965,6 +965,33 @@ describe('DownloadManager.checkCatalogUpdates — the read half of the staleness
 });
 
 describe('DownloadManager', () => {
+  it('calls `onInstalled` once the model is in its folder, and not for a job that ended without it', async () => {
+    const seen: boolean[] = [];
+    let blocked = false;
+    const sizes = { 'config.json': 12, [WEIGHT]: 300 };
+    const cancelled = new DownloadManager({
+      modelsDir,
+      cacheDir,
+      fetchImpl: makeCancelFetch(sizes, WEIGHT, () => (blocked = true)),
+      onInstalled: () => seen.push(existsSync(join(finalDir(), WEIGHT))),
+    });
+    const stopped = cancelled.start(SLUG).id;
+    await waitFor(() => blocked);
+    cancelled.cancel(stopped);
+    await waitFor(() => cancelled.jobs().some((job) => job.id === stopped && job.state === 'cancelled'));
+    expect(seen).toEqual([]);
+
+    const manager = new DownloadManager({
+      modelsDir,
+      cacheDir,
+      fetchImpl: makeFetchImpl(sizes),
+      onInstalled: () => seen.push(existsSync(join(finalDir(), WEIGHT))),
+    });
+    const id = manager.start(SLUG).id;
+    await waitFor(() => manager.jobs().some((job) => job.id === id && job.state === 'done'));
+    expect(seen).toEqual([true]);
+  });
+
   it('emits start → per-file progress → done and atomically publishes into modelsDir/<slug>', async () => {
     const manager = new DownloadManager({
       modelsDir,

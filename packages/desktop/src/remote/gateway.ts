@@ -11,6 +11,8 @@
  * - `GET  /remote/ping`  — authenticated health/scope/engine status check
  * - `GET  /remote/engine/live` — authenticated read-only host engine live telemetry
  * - `GET  /remote/engine/series` — authenticated read-only host engine telemetry series
+ * - `*    /remote/manage/*` — authenticated engine start/stop, model list, catalog and downloads of this host, for a
+ *   device of either scope; the exact calls and what their answers may hold are in `manage.ts`
  * - `*    /v1/*`, `/health`, `/v1/health` — authenticated streaming HTTP/SSE
  *   proxy to the local inference sidecar (swapping auth to sidecar token)
  * - `WS   /remote/rpc`   — authenticated control-panel `RpcPort` bridge over
@@ -30,10 +32,32 @@ import type net from 'node:net';
 import type { Duplex } from 'node:stream';
 import tls from 'node:tls';
 
-import type { DeviceKind, HostSharingMode, PairRequestStatus, RemoteScope, RpcPort } from '@mlx-node/dashboard';
+import type {
+  DeviceKind,
+  HostSharingMode,
+  PairRequestStatus,
+  RemoteHostApiRequest,
+  RemoteHostEngine,
+  RemoteScope,
+  RpcPort,
+} from '@mlx-node/dashboard';
 
 import { parseDeviceKindField } from './device-kind.js';
 import { dialVerifiedPqTls, hostHeaderFor, type RemoteRoute } from './dial.js';
+import {
+  type HostControlOutcome,
+  type HostEngineOff,
+  isMutation,
+  isRemoteHostEngine,
+  MANAGE_PREFIX,
+  manageFailure,
+  manageRoute,
+  manageTakesBody,
+  MAX_MANAGE_BODY_BYTES,
+  MAX_MANAGE_RESPONSE_BYTES,
+  parseManageRequest,
+  projectManageReply,
+} from './manage.js';
 import {
   computePairingPinProof,
   createPqTlsServerOptions,
@@ -57,6 +81,11 @@ const DEFAULT_CLIENT_TIMEOUT_MS = 10_000;
 const SERVER_HEADERS_TIMEOUT_MS = 30_000;
 const MAX_ENGINE_SERIES_BUCKETS = 2000;
 const MAX_CONCURRENT_ENGINE_TELEMETRY = 8;
+/** From the request's headers to its answer, a slow body included: one device never holds another's share. */
+const MAX_MANAGE_CALLS_PER_DEVICE = 8;
+/** Calls into the host's runtime at once, from every device. */
+const MAX_CONCURRENT_MANAGE_CALLS = 24;
+const MANAGE_BODY_TIMEOUT_MS = 5_000;
 const INTEGER_QUERY_RE = /^-?\d+$/;
 
 /** The request secret travels only in this header, never in a URL, so it never lands in a log. */
@@ -147,6 +176,8 @@ export interface RemotePingResponse {
   scope: RemoteScope;
   pqGroup: string;
   engineRunning: boolean;
+  /** Absent from a host that does not say it (Portato 0.0.32 and older). */
+  engine?: RemoteHostEngine;
   /**
    * The host's relay; null when it has none. Absent while it has one whose keys it cannot read now, so a client keeps
    * the relay it saved: a client paired only through the relay would have no way back to learn it again.
@@ -168,6 +199,13 @@ export interface RemoteGatewayOptions {
   port: number;
   host?: string;
   getInferenceTarget: () => InferenceTarget | null;
+  /** Why {@link getInferenceTarget} answers null, for a paired device. */
+  getEngineState?: () => HostEngineOff;
+  /**
+   * Sends one allowed `/remote/manage/*` call to this host's own runtime. `stillAllowed` is asked right before the send,
+   * which can wait for the runtime to come up.
+   */
+  callRuntime?: (request: RemoteHostApiRequest, stillAllowed: () => boolean) => Promise<HostControlOutcome>;
   openControlPort?: () => Promise<RpcPort | null>;
   getEngineLive?: () => Promise<unknown>;
   getEngineSeries?: (query: { from: number; to: number; bucketMs: number }) => Promise<unknown>;
@@ -233,6 +271,8 @@ export interface PqTlsHttpRequestOptions {
   maxResponseBytes?: number;
   signal?: AbortSignal;
   via?: RemoteRoute | null;
+  /** Called once the host is verified and the request goes out: a failure after it leaves the outcome unknown. */
+  onSend?: () => void;
 }
 
 export interface PqTlsHttpResponse {
@@ -477,9 +517,9 @@ function buildProxyResponseHeaders(upstreamHeaders: IncomingHttpHeaders): Outgoi
   return out;
 }
 
-type ReadJsonBodyResult = { ok: true; data: unknown } | { ok: false; status: 400 | 413; error: string };
+type ReadJsonBodyResult = { ok: true; data: unknown } | { ok: false; status: 400 | 408 | 413; error: string };
 
-function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<ReadJsonBodyResult> {
+function readJsonBody(req: IncomingMessage, maxBytes: number, timeoutMs = 0): Promise<ReadJsonBodyResult> {
   return new Promise<ReadJsonBodyResult>((resolve) => {
     const declaredLength = singleHeaderValue(req.headers['content-length']);
     if (declaredLength !== null) {
@@ -495,9 +535,18 @@ function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<ReadJsonB
     let totalBytes = 0;
     let settled = false;
 
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            req.pause();
+            finish({ ok: false, status: 408, error: 'The request body did not arrive in time.' });
+          }, timeoutMs)
+        : null;
+
     const finish = (result: ReadJsonBodyResult): void => {
       if (settled) return;
       settled = true;
+      if (timer !== null) clearTimeout(timer);
       req.off('data', onData);
       req.off('end', onEnd);
       req.off('error', onError);
@@ -545,7 +594,15 @@ function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<ReadJsonB
   });
 }
 
+/** A request with no body, as its headers declare it: the parser reads none without one of the two. */
+function declaresBody(headers: IncomingHttpHeaders): boolean {
+  const length = headers['content-length'];
+  return headers['transfer-encoding'] !== undefined || (length !== undefined && length !== '0');
+}
+
+/** `/v1/models/refresh` is for this host's own app. */
 function isInferenceProxyPath(pathname: string): boolean {
+  if (pathname === '/v1/models/refresh') return false;
   return pathname === '/health' || pathname === '/v1/health' || pathname === '/v1' || pathname.startsWith('/v1/');
 }
 
@@ -649,6 +706,13 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
   let started = false;
   let stopping = false;
   let activeEngineTelemetryCalls = 0;
+  let activeManageCalls = 0;
+  const manageCallsByDevice = new Map<string, number>();
+
+  const engineReplyField = (): { engine?: RemoteHostEngine } => {
+    if (opts.getEngineState === undefined) return {};
+    return { engine: getInferenceTarget() !== null ? 'running' : opts.getEngineState() };
+  };
 
   const notifyConnectionsChange = (): void => {
     if (opts.onConnectionsChange === undefined) return;
@@ -975,6 +1039,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
       scope: authed.device.scope,
       pqGroup: PQ_TLS_GROUP,
       engineRunning: getInferenceTarget() !== null,
+      ...engineReplyField(),
       ...relayReplyField(),
       ...deviceKindReplyField(),
     };
@@ -1131,6 +1196,132 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
     sendJson(res, 200, series);
   };
 
+  /** `path` is the raw text after {@link MANAGE_PREFIX}: nothing here may decode or normalize it. */
+  const handleManageRequest = async (req: IncomingMessage, res: ServerResponse, path: string): Promise<void> => {
+    // An unread body stays in the socket, where it would be read as the next request.
+    const closing = declaresBody(req.headers) ? { connection: 'close' } : undefined;
+    const refuse = (status: number, error: Record<string, unknown>): void => {
+      sendJson(res, status, { error }, closing);
+    };
+    const refuseAccess = (token: string | null): boolean => {
+      if (getMode() === 'off') {
+        refuse(403, { type: 'sharing_disabled', message: 'Remote access is disabled on this host.' });
+        return true;
+      }
+      if (token !== null && store.authenticateDevice(token) === null) {
+        refuse(401, { type: 'unauthorized', message: 'Valid paired device token is required.' });
+        return true;
+      }
+      return false;
+    };
+
+    if (refuseAccess(null)) return;
+    const authed = authenticateRequest(req.headers);
+    if (authed === null) {
+      refuse(401, { type: 'unauthorized', message: 'Valid paired device token is required.' });
+      return;
+    }
+
+    const method = req.method ?? '';
+    const route = manageRoute(method, path);
+    if (route === 'not-found') {
+      refuse(404, { type: 'not_found', message: 'Not found.' });
+      return;
+    }
+    if (route === 'method-not-allowed') {
+      refuse(405, { type: 'method_not_allowed', message: 'Method not allowed.' });
+      return;
+    }
+    const callRuntime = opts.callRuntime;
+    if (callRuntime === undefined) {
+      refuse(503, { type: 'panel_unavailable', message: 'Portato on this host is not ready.' });
+      return;
+    }
+
+    const busy = (): void => {
+      refuse(429, { type: 'rate_limited', message: 'Too many calls at once. Try again in a moment.' });
+    };
+    const deviceId = authed.device.id;
+    const held = manageCallsByDevice.get(deviceId) ?? 0;
+    if (held >= MAX_MANAGE_CALLS_PER_DEVICE) {
+      busy();
+      return;
+    }
+    manageCallsByDevice.set(deviceId, held + 1);
+    try {
+      let body: unknown;
+      if (manageTakesBody(method, path)) {
+        const read = await readJsonBody(req, MAX_MANAGE_BODY_BYTES, MANAGE_BODY_TIMEOUT_MS);
+        if (!read.ok) {
+          refuse(read.status, {
+            type: read.status === 413 ? 'payload_too_large' : 'invalid_request',
+            message: read.error,
+          });
+          return;
+        }
+        body = read.data;
+      } else if (declaresBody(req.headers)) {
+        refuse(400, { type: 'invalid_request', message: 'This call takes no request body.' });
+        return;
+      }
+      const request = parseManageRequest(method, path, body);
+      if (request === null) {
+        refuse(400, { type: 'invalid_request', message: 'The request body must be exactly { "slug": string }.' });
+        return;
+      }
+      // The body may have taken seconds: a change must not be made for a device that was removed meanwhile.
+      if (res.destroyed || refuseAccess(authed.token)) return;
+
+      if (activeManageCalls >= MAX_CONCURRENT_MANAGE_CALLS) {
+        busy();
+        return;
+      }
+      activeManageCalls += 1;
+      let outcome: HostControlOutcome;
+      try {
+        outcome = await callRuntime(
+          request,
+          () => !res.destroyed && getMode() !== 'off' && store.authenticateDevice(authed.token) !== null,
+        );
+      } finally {
+        activeManageCalls -= 1;
+      }
+      if (res.writableEnded || res.destroyed || refuseAccess(authed.token)) return;
+
+      if (outcome.kind === 'no-answer' && isMutation(request)) {
+        refuse(504, {
+          type: 'outcome_unknown',
+          message: 'This host did not answer in time. The change may have been made.',
+          reason: 'outcome-unknown',
+        });
+        return;
+      }
+      if (outcome.kind !== 'answered') {
+        refuse(503, { type: 'panel_unavailable', message: 'Portato on this host is not ready.' });
+        return;
+      }
+      const { response } = outcome;
+      if (!response.ok) {
+        const { status, ...error } = manageFailure(response);
+        refuse(status, { type: 'panel_error', ...error });
+        return;
+      }
+      const reply = projectManageReply(request, response.body);
+      if (reply === null) {
+        refuse(502, {
+          type: 'upstream_error',
+          message: 'Portato on this host gave an answer this device cannot read.',
+        });
+        return;
+      }
+      sendJson(res, response.status, path === 'host' ? { ...reply, ...engineReplyField() } : reply);
+    } finally {
+      const left = (manageCallsByDevice.get(deviceId) ?? 1) - 1;
+      if (left > 0) manageCallsByDevice.set(deviceId, left);
+      else manageCallsByDevice.delete(deviceId);
+    }
+  };
+
   const handleInferenceProxy = (req: IncomingMessage, res: ServerResponse, parsedUrl: URL): void => {
     if (getMode() === 'off') {
       sendJson(res, 403, {
@@ -1151,6 +1342,7 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
         error: {
           type: 'engine_unavailable',
           message: 'Inference engine is not running on this host.',
+          ...engineReplyField(),
         },
       });
       return;
@@ -1314,6 +1506,20 @@ export function createRemoteGateway(opts: RemoteGatewayOptions): RemoteGateway {
     const rawUrl = req.url ?? '/';
     if (!rawUrl.startsWith('/') || rawUrl.startsWith('//')) {
       sendJson(res, 400, { error: { type: 'invalid_request', message: 'Malformed request URL.' } });
+      return;
+    }
+
+    if (rawUrl.startsWith(MANAGE_PREFIX)) {
+      void handleManageRequest(req, res, rawUrl.slice(MANAGE_PREFIX.length)).catch(() => {
+        if (!res.headersSent && !res.destroyed) {
+          sendJson(
+            res,
+            500,
+            { error: { type: 'internal_error', message: 'Internal error.' } },
+            { connection: 'close' },
+          );
+        }
+      });
       return;
     }
 
@@ -1923,6 +2129,7 @@ export async function requestOverPqTls(opts: PqTlsHttpRequestOptions): Promise<P
       reject(err);
     };
 
+    opts.onSend?.();
     const req = http.request({
       method: opts.method,
       path: opts.path,
@@ -2424,8 +2631,38 @@ export async function pingRemoteHost(opts: PingRemoteHostOptions): Promise<Remot
     scope: parsed.scope,
     pqGroup: parsed.pqGroup,
     engineRunning: parsed.engineRunning,
+    ...(isRemoteHostEngine(parsed.engine) ? { engine: parsed.engine } : {}),
     ...(relay !== undefined ? { relay } : {}),
     ...(deviceKind !== null ? { deviceKind } : {}),
     path: response.path,
   };
+}
+
+export interface RequestManagedHostOptions extends Omit<PingRemoteHostOptions, 'timeoutMs'> {
+  request: RemoteHostApiRequest;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  onSend?: () => void;
+}
+
+/** One authenticated `/remote/manage/*` call, with the host's answer as it came. */
+export async function requestManagedHost(opts: RequestManagedHostOptions): Promise<PqTlsHttpResponse> {
+  const body = 'body' in opts.request ? JSON.stringify(opts.request.body) : undefined;
+  return await requestOverPqTls({
+    host: opts.host,
+    port: opts.port,
+    method: opts.request.method,
+    path: `${MANAGE_PREFIX}${opts.request.path}`,
+    headers: {
+      ...deviceAuthHeaders(opts.deviceToken, opts.labels),
+      ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+    },
+    ...(body !== undefined ? { body } : {}),
+    expectedFingerprint256: opts.certFingerprint256,
+    timeoutMs: opts.timeoutMs,
+    maxResponseBytes: MAX_MANAGE_RESPONSE_BYTES,
+    via: opts.via ?? null,
+    ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+    ...(opts.onSend !== undefined ? { onSend: opts.onSend } : {}),
+  });
 }

@@ -70,20 +70,24 @@ function hostWarning(
   return null;
 }
 
-function diskText(sizeGb: number, free: number): string {
-  return `Needs about ${sizeGb} GB. ${formatBytes(free)} is free on this disk.`;
+function diskText(sizeGb: number, free: number, on = 'this disk'): string {
+  return `Needs about ${sizeGb} GB. ${formatBytes(free)} is free on ${on}.`;
 }
 
-/** The one note a catalog card or an onboarding choice shows about room on this Mac for `build`, or null. */
+/**
+ * The one note a catalog card or an onboarding choice shows about room for `build` on this Mac, or on the paired host
+ * named `on`; or null.
+ */
 export function hostNote(
   build: Pick<CatalogBuildItem, 'sizeGb' | 'present' | 'minMemoryGb'>,
   minMemoryGb: number | undefined,
   host: HostResponse | undefined,
+  on?: string,
 ): string | null {
   const warning = hostWarning(build, minMemoryGb, host);
   if (warning === null) return null;
-  if (warning.kind === 'disk') return diskText(build.sizeGb, warning.free);
-  return `Weights are larger than this Mac's memory (${formatBytes(warning.memory)}).`;
+  if (warning.kind === 'disk') return diskText(build.sizeGb, warning.free, on);
+  return `Weights are larger than ${on === undefined ? "this Mac's memory" : `the memory of ${on}`} (${formatBytes(warning.memory)}).`;
 }
 
 /** The disk half of {@link hostNote}: the line a cleanup confirmation adds when the disk is short, or null. */
@@ -100,11 +104,14 @@ export function hostLine(
   build: Pick<CatalogBuildItem, 'sizeGb' | 'present' | 'minMemoryGb'>,
   minMemoryGb: number | undefined,
   host: HostResponse | undefined,
+  on?: string,
 ): string | null {
   const warning = hostWarning(build, minMemoryGb, host);
   if (warning === null) return null;
-  if (warning.kind === 'disk') return `${build.sizeGb} GB · only ${formatBytes(warning.free)} free on this disk`;
-  return `${build.sizeGb} GB · more than this Mac's ${formatBytes(warning.memory)}`;
+  if (warning.kind === 'disk') {
+    return `${build.sizeGb} GB · only ${formatBytes(warning.free)} free on ${on ?? 'this disk'}`;
+  }
+  return `${build.sizeGb} GB · more than ${on === undefined ? "this Mac's" : `${on}'s`} ${formatBytes(warning.memory)}`;
 }
 
 /** `as="span"` inside an Alert, whose body is a `<p>`. */
@@ -999,6 +1006,39 @@ function heldSentence(slug: string, heldBy: string, build: string): string {
   return `${slug} holds ${heldBy}. It is a working model, so this card does not remove it. Delete it in Local models to install ${build} here.`;
 }
 
+/**
+ * What the card of a paired host's model says where this device has no action for it: the state, and why. Null when the
+ * card has one.
+ */
+function hostOnlyState(state: CatalogActionState, item: DownloadItem): { text: string; why: string } | null {
+  switch (state) {
+    case 'missing':
+      return { text: 'Files not found', why: 'The files this model uses are not there.' };
+    case 'held':
+      return { text: `Holds ${item.heldBy ?? ''}`, why: `${item.slug} holds ${item.heldBy ?? ''}, a working model.` };
+    case 'locked':
+      return { text: 'No access', why: `The app has no write permission on ${item.slug}.` };
+    case 'adopt':
+      return { text: 'Needs update', why: `${item.slug} holds a model that the app did not create.` };
+    case 'cleanup':
+      return { text: 'Needs cleanup', why: cleanupStatus(item.slug) };
+    default:
+      return null;
+  }
+}
+
+function doThisOn(host: string): string {
+  return `Do this on ${host}`;
+}
+
+function DoThisOn({ host }: { host: string }): ReactElement {
+  return (
+    <span className="ms-auto line-clamp-2 min-w-0 text-end text-caption text-secondary" title={doThisOn(host)}>
+      {doThisOn(host)}
+    </span>
+  );
+}
+
 /** `/models?focus=…` for the folder of `build` when Local models lists it. */
 export function detailsLink(build: Pick<CatalogBuildItem, 'slug' | 'listed'>): string | undefined {
   return build.listed ? `/models?focus=${encodeURIComponent(build.slug)}` : undefined;
@@ -1103,6 +1143,14 @@ function WarningLine({ line, title, text }: { line: string; title: string; text:
   );
 }
 
+/** The line of a running job; of a host that does not answer, the last state it gave. */
+function jobLine(download: CatalogDownloadProps, job: ActiveJob, progress: ProgressState): string {
+  const line = progressSummary(progress, job);
+  if (download.on === undefined || download.unreachable !== true) return line;
+  const last = progress.totalBytes > 0 ? ` · ${bytesOfTotal(progress.receivedBytes, progress.totalBytes)}` : '';
+  return `Cannot reach ${download.on}${last}`;
+}
+
 function BuildLine({
   entry,
   build,
@@ -1119,8 +1167,8 @@ function BuildLine({
   /** Why the folder the user picked for Locate cannot be used. */
   refusal: string | null;
 }): ReactElement {
-  const job = download.job;
-  const located = download.item.located;
+  const { job, on } = download;
+  const located = on === undefined ? download.item.located : null;
   if (job === undefined && (refusal !== null || (located !== null && !located.filesAvailable && !build.present))) {
     return (
       <p className={cn('m-0', styles.line)}>
@@ -1147,16 +1195,16 @@ function BuildLine({
     );
   }
   const minMemoryGb = entry.minMemoryGb ?? build.minMemoryGb;
-  const warning = job === undefined ? hostLine(build, minMemoryGb, host) : null;
+  const warning = job === undefined ? hostLine(build, minMemoryGb, host, on) : null;
   const text =
     job !== undefined
-      ? progressSummary(progress, job)
+      ? jobLine(download, job, progress)
       : (warning ?? [`${build.sizeGb} GB`, build.source, build.note].filter((part) => part !== undefined).join(' · '));
   return (
     <p
       className={cn('m-0 text-caption tabular-nums', warning !== null ? 'text-warning' : 'text-secondary', styles.line)}
     >
-      <OneLine tooltip={warning !== null ? (hostNote(build, minMemoryGb, host) ?? text) : text}>
+      <OneLine tooltip={warning !== null ? (hostNote(build, minMemoryGb, host, on) ?? text) : text}>
         {warning !== null ? <AlertTriangle size={12} aria-hidden="true" className="shrink-0" /> : null}
         <span className="min-w-0 truncate">{text}</span>
       </OneLine>
@@ -1230,6 +1278,11 @@ function InstalledText({
   );
 }
 
+function jobMoving(download: Pick<CatalogDownloadProps, 'unreachable'>, progress: ProgressState): boolean {
+  const running = progress.phase === 'connecting' || progress.phase === 'running';
+  return running && !progress.stalled && download.unreachable !== true;
+}
+
 interface RowProps {
   entry: CatalogItem;
   build: CatalogBuildItem;
@@ -1254,18 +1307,21 @@ function ActionRow({
   openTo,
   locate,
 }: RowProps): ReactElement {
-  const { item, job, settling, updateSettling } = download;
+  const { item, job, on, settling, updateSettling } = download;
   const cleanupOpen = useCleanupOpen(item.slug);
-  const detailsTo = detailsLink(build);
+  const detailsTo = on === undefined ? detailsLink(build) : undefined;
   const state = catalogActionState(item, download);
   if (state === 'job' && job !== undefined) {
     const fileLine = progressFileLine(progress);
     const blockerLine = jobBlockerLine(item, job);
     const lines = [fileLine, blockerLine].filter((line): line is string => line !== null);
-    const moving = (progress.phase === 'connecting' || progress.phase === 'running') && !progress.stalled;
+    const moving = jobMoving(download, progress);
     const bar = (
       <span className="block min-w-0 flex-1">
-        <DownloadBar state={progress} label={fileLine ?? 'Download progress'} />
+        <DownloadBar
+          state={moving ? progress : { ...progress, stalled: true }}
+          label={fileLine ?? 'Download progress'}
+        />
       </span>
     );
     return (
@@ -1307,8 +1363,9 @@ function ActionRow({
       <>
         <div className={styles.primary}>
           <InstalledText detailsTo={detailsTo} openTo={openTo} />
+          {on !== undefined && state === 'update' && located !== null ? <DoThisOn host={on} /> : null}
         </div>
-        {state === 'update' && located !== null ? (
+        {on !== undefined && located !== null ? null : state === 'update' && located !== null ? (
           <ConfirmPopover
             trigger={{
               kind: 'button',
@@ -1340,8 +1397,19 @@ function ActionRow({
       </>
     );
   }
+  const hostOnly = on === undefined ? null : hostOnlyState(state, item);
+  if (on !== undefined && hostOnly !== null) {
+    return (
+      <div className={styles.primary}>
+        <span className="shrink-0">
+          <StatusWord text={hostOnly.text} tooltip={`${hostOnly.why} ${doThisOn(on)}.`} />
+        </span>
+        <DoThisOn host={on} />
+      </div>
+    );
+  }
   const locateButton = (size: 'sm' | 'md') =>
-    locate === undefined ? null : (
+    locate === undefined || on !== undefined ? null : (
       <LocateButton
         control={locate}
         name={locateName(entry, build)}
@@ -1497,9 +1565,14 @@ interface DraftLineProps {
 
 /** The draft weights of an entry: one line with its own state and job, the same for every build of the entry. */
 function DraftLine({ entry, draft, download, progress, starting, onStart, host }: DraftLineProps): ReactElement {
-  const { item, job, settling, updateSettling } = download;
+  const { item, job, on, settling, updateSettling } = download;
   const cleanupOpen = useCleanupOpen(item.slug);
   const state = catalogActionState(item, download);
+  const hostOnly = on === undefined ? null : hostOnlyState(state, item);
+  const usedWhen =
+    on === undefined
+      ? `Used when ${entry.label} loads. To remove it, open Local models, Companion weights.`
+      : `Used when ${on} loads ${entry.label}.`;
   const autoInstall = draft.autoInstall === true;
   const buildsNote =
     entry.builds.length === 2 ? ' Works with both builds.' : entry.builds.length > 2 ? ' Works with every build.' : '';
@@ -1508,15 +1581,18 @@ function DraftLine({ entry, draft, download, progress, starting, onStart, host }
   let tooltip: string;
   let control: ReactNode = null;
   if (state === 'job' && job !== undefined) {
-    const moving = (progress.phase === 'connecting' || progress.phase === 'running') && !progress.stalled;
+    const moving = jobMoving(download, progress);
     glyph = <MorphLoader size={14} status="loading" spinning={moving} className="text-muted" />;
-    text = job.cancelling
-      ? 'cancelling…'
-      : job.committing || progress.phase === 'done'
-        ? 'finishing…'
-        : progress.phase === 'connecting' || progress.totalBytes <= 0
-          ? 'starting…'
-          : `${bytesOfTotal(progress.receivedBytes, progress.totalBytes)} · ${progressPercent(progress)}%`;
+    text =
+      download.unreachable === true && on !== undefined
+        ? `cannot reach ${on}`
+        : job.cancelling
+          ? 'cancelling…'
+          : job.committing || progress.phase === 'done'
+            ? 'finishing…'
+            : progress.phase === 'connecting' || progress.totalBytes <= 0
+              ? 'starting…'
+              : `${bytesOfTotal(progress.receivedBytes, progress.totalBytes)} · ${progressPercent(progress)}%`;
     tooltip = progressFileLine(progress) ?? `${draft.label} · ${text}`;
     if (!job.committing && !job.cancelling) {
       control = (
@@ -1528,7 +1604,7 @@ function DraftLine({ entry, draft, download, progress, starting, onStart, host }
   } else if (state === 'update') {
     glyph = <ArrowUp size={12} aria-hidden="true" className="shrink-0 text-warning" />;
     text = 'update available';
-    tooltip = `Used when ${entry.label} loads. To remove it, open Local models, Companion weights.`;
+    tooltip = usedWhen;
     control = (
       <Button
         type="button"
@@ -1544,9 +1620,7 @@ function DraftLine({ entry, draft, download, progress, starting, onStart, host }
     glyph = <Check size={12} aria-hidden="true" className="shrink-0 text-success" />;
     const waits = !modelPresent(entry);
     text = waits ? 'added · waits for the model' : 'added';
-    tooltip = waits
-      ? `Install a ${entry.label} build to use it.`
-      : `Used when ${entry.label} loads. To remove it, open Local models, Companion weights.`;
+    tooltip = waits ? `Install a ${entry.label} build to use it.` : usedWhen;
   } else if (state === 'install') {
     glyph = <Badge size="sm">{autoInstall ? 'Included' : 'Optional'}</Badge>;
     text = `${draft.sizeGb} GB`;
@@ -1574,6 +1648,10 @@ function DraftLine({ entry, draft, download, progress, starting, onStart, host }
       ) : (
         add
       );
+  } else if (on !== undefined && hostOnly !== null) {
+    glyph = <AlertTriangle size={12} aria-hidden="true" className="shrink-0 text-warning" />;
+    text = `${hostOnly.text.toLowerCase()} · do this on ${on}`;
+    tooltip = `${hostOnly.why} ${doThisOn(on)}.`;
   } else {
     glyph = <AlertTriangle size={12} aria-hidden="true" className="shrink-0 text-warning" />;
     const blocker = item.blocker;
@@ -1812,9 +1890,16 @@ export function CatalogCardView({
   );
 }
 
+/** The progress of a download: streamed from this device, or as of the last read of a paired host's list. */
+function useJobProgress(download: CatalogDownloadProps | undefined): ProgressState {
+  const job = download?.job;
+  const streamed = useDownloadProgress(download?.on === undefined ? job?.id : undefined, download ?? {});
+  return job?.progress ?? streamed;
+}
+
 /** Subscribes to a job the card does not show, so its end still reaches the page. */
 export function JobFollower({ download }: { download: CatalogDownloadProps }): null {
-  useDownloadProgress(download.job?.id, download);
+  useJobProgress(download);
   return null;
 }
 
@@ -1832,8 +1917,8 @@ export function CatalogCard({ draft, ...props }: CatalogCardProps): ReactElement
     props.entry.builds.findIndex((build) => build.slug === props.chosen),
   );
   const shown = props.downloads[index];
-  const progress = useDownloadProgress(shown.job?.id, shown);
-  const draftProgress = useDownloadProgress(draft?.job?.id, draft ?? {});
+  const progress = useJobProgress(shown);
+  const draftProgress = useJobProgress(draft);
   const locate = useLocate(shown);
   const [starting, setStarting] = useState<readonly string[]>([]);
   const inFlight = useRef(new Set<string>());

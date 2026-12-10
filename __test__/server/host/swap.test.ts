@@ -131,8 +131,7 @@ describe('makeSwapController', () => {
     const ctrl = makeSwapController(discovered(['a']), reg as unknown as ModelRegistry, loader);
 
     await ctrl.resolveModel('a');
-    expect(loader).toHaveBeenCalledTimes(1);
-    expect(loader).toHaveBeenCalledWith('/fake/a');
+    expect(loader.mock.calls.map(([path]) => path)).toEqual(['/fake/a']);
     expect(reg.register).toHaveBeenCalledTimes(1);
     const [name, model, opts] = reg.register.mock.calls[0];
     expect(name).toBe('a');
@@ -246,8 +245,7 @@ describe('makeSwapController', () => {
     // those should not 404 — we alias them to the resident model.
     await ctrl.resolveModel('claude-haiku-4-5-20251001');
 
-    expect(loader).toHaveBeenCalledTimes(1);
-    expect(loader).toHaveBeenCalledWith('/fake/a');
+    expect(loader.mock.calls.map(([path]) => path)).toEqual(['/fake/a']);
     // Two register calls: one for the real resident, one for the alias.
     expect(reg.register).toHaveBeenCalledTimes(2);
     expect(reg.register.mock.calls.map((c) => c[0])).toEqual(['a', 'claude-haiku-4-5-20251001']);
@@ -310,8 +308,7 @@ describe('makeSwapController', () => {
     await ctrl.resolveModel('claude-haiku-4-5-20251001');
 
     // Loader called with b's path (the chosen default), not a's.
-    expect(loader).toHaveBeenCalledWith('/fake/b');
-    expect(loader).not.toHaveBeenCalledWith('/fake/a');
+    expect(loader.mock.calls.map(([path]) => path)).toEqual(['/fake/b']);
   });
 
   it('does not reload the previous resident when an alias request races a /model swap', { timeout: 5000 }, async () => {
@@ -1171,5 +1168,138 @@ describe('makeSwapController, a request resolved just before a switch to a targe
       temperature: 0.2,
       reasoningEffort: 'none',
     });
+  });
+});
+
+describe('makeSwapController setModels', () => {
+  const HAIKU = 'claude-haiku-4-5';
+  const decision = (name: string): DiscoveredModel => ({ ...discovered([name])[0]!, modelType: 'clairic' });
+
+  /** A loader whose loads wait for `release`, over the real registry. */
+  function gated(entries: DiscoveredModel[], defaultName?: string) {
+    const registry = new ModelRegistry();
+    const waits = new Map<string, () => void>();
+    const loaded: string[] = [];
+    const hold = new Set<string>();
+    const loader = async (_path: string, entry: DiscoveredModel): Promise<LoadableModel> => {
+      loaded.push(entry.name);
+      if (hold.has(entry.name)) await new Promise<void>((resolve) => waits.set(entry.name, resolve));
+      if (entry.name === 'broken') throw new Error('bad weights');
+      return { marker: entry.name, dispose: async () => undefined } as unknown as LoadableModel;
+    };
+    const ctrl = makeSwapController(entries, registry, loader, defaultName);
+    const answers = (name: string): string | undefined =>
+      (registry.getAny(name) as unknown as { marker: string } | undefined)?.marker;
+    return { registry, ctrl, loaded, hold, waits, answers, listed: () => ctrl.listModels().map((m) => m.id) };
+  }
+  const settled = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 5));
+
+  it('lists and loads a new model, and leaves the loaded one and its alias as they are', async () => {
+    const { ctrl, registry, loaded, answers, listed } = gated(discovered(['a']));
+    await ctrl.resolveModel('a');
+    await ctrl.resolveModel(HAIKU);
+    const unregister = vi.spyOn(registry, 'unregister');
+
+    ctrl.setModels(discovered(['a', 'b']), 'a');
+    expect(listed()).toEqual(['a', 'b']);
+    await settled();
+    expect(unregister).not.toHaveBeenCalled();
+    expect([answers('a'), answers(HAIKU), loaded]).toEqual(['a', 'a', ['a']]);
+
+    await ctrl.resolveModel('b');
+    expect([answers('b'), answers('a'), ctrl.residentName()]).toEqual(['b', undefined, 'b']);
+  });
+
+  it('from an empty list: nothing is bound, then the first model is', async () => {
+    const { ctrl, registry, listed, answers } = gated([]);
+    await ctrl.resolveModel('a');
+    expect([listed(), registry.list()]).toEqual([[], []]);
+    ctrl.setModels(discovered(['a']), 'a');
+    await ctrl.resolveModel(HAIKU);
+    expect(answers(HAIKU)).toBe('a');
+  });
+
+  // Mutation: `selected` kept as an entry that left the list → the last request loads `b` again.
+  it('a model that leaves the list while it loads still answers, until the next release', async () => {
+    const { ctrl, hold, waits, loaded, answers, listed } = gated(discovered(['a', 'b']), 'a');
+    hold.add('b');
+    const load = ctrl.resolveModel('b');
+    await vi.waitFor(() => expect(waits.has('b')).toBe(true));
+    ctrl.setModels(discovered(['a']), 'a');
+    expect(listed()).toEqual(['a']);
+    waits.get('b')!();
+    await load;
+    expect([answers('b'), ctrl.residentName()]).toEqual(['b', 'b']);
+    await ctrl.resolveModel(HAIKU);
+    expect([answers(HAIKU), loaded]).toEqual(['b', ['b']]);
+
+    await ctrl.releaseAll();
+    expect(ctrl.residentName()).toBeNull();
+    await ctrl.resolveModel(HAIKU);
+    expect([answers(HAIKU), loaded]).toEqual(['a', ['b', 'a']]);
+  });
+
+  it('a failed load puts the old model back, also when it left the list meanwhile', async () => {
+    const { ctrl, registry, hold, waits, answers } = gated(discovered(['a', 'broken']), 'a');
+    await ctrl.resolveModel('a');
+    await ctrl.resolveModel(HAIKU);
+    hold.add('broken');
+    const load = ctrl.resolveModel('broken');
+    await vi.waitFor(() => expect(waits.has('broken')).toBe(true));
+    ctrl.setModels(discovered(['broken']), 'broken');
+    waits.get('broken')!();
+    await expect(load).rejects.toThrow('bad weights');
+    expect([answers('a'), ctrl.residentName()]).toEqual(['a', 'a']);
+    expect(registry.getSessionRegistry('a')?.identity?.modelId).toBe('a');
+  });
+
+  // Mutation: no alias drop in `setModels` → `b` is answered by `a` for good.
+  it.each(['before the refresh', 'while the refresh lands'])(
+    'a name bound as an alias %s loads its own model once it is listed',
+    async (when) => {
+      const { ctrl, hold, waits, loaded, answers } = gated(discovered(['a']), 'a');
+      if (when === 'before the refresh') {
+        await ctrl.resolveModel('a');
+        await ctrl.resolveModel('b');
+        expect(answers('b')).toBe('a');
+        ctrl.setModels(discovered(['a', 'b']), 'a');
+      } else {
+        hold.add('a');
+        const alias = ctrl.resolveModel('b');
+        await vi.waitFor(() => expect(waits.has('a')).toBe(true));
+        ctrl.setModels(discovered(['a', 'b']), 'a');
+        waits.get('a')!();
+        await alias;
+        // The request that waited for the load still finds its name bound.
+        expect(answers('b')).toBe('a');
+      }
+      await vi.waitFor(() => expect(answers('b')).toBeUndefined());
+      expect(answers('a')).toBe('a');
+      await ctrl.resolveModel('b');
+      expect([answers('b'), loaded]).toEqual(['b', ['a', 'b']]);
+    },
+  );
+
+  // Mutation: let a name that left the list be an alias → `b` is answered by `a`.
+  it('a model deleted while a request waits for it is answered by no other model, until it is back', async () => {
+    const { ctrl, loaded, answers } = gated(discovered(['a', 'b']), 'a');
+    await ctrl.resolveModel('a');
+    ctrl.setModels(discovered(['a']), 'a');
+    expect(ctrl.bindLoadedAlias('b')).toBe(false);
+    await ctrl.resolveModel('b');
+    expect([answers('b'), answers('a')]).toEqual([undefined, 'a']);
+    await ctrl.resolveModel(HAIKU);
+    expect(answers(HAIKU)).toBe('a');
+    ctrl.setModels(discovered(['a', 'b']), 'a');
+    await ctrl.resolveModel('b');
+    expect([answers('b'), loaded]).toEqual(['b', ['a', 'b']]);
+  });
+
+  it('the first chat model takes over from a decision model as the stand-in for unknown names', async () => {
+    const { ctrl, answers } = gated([decision('judge')], 'judge');
+    await ctrl.resolveModel('judge');
+    ctrl.setModels([...discovered(['a']), decision('judge')], 'a');
+    await ctrl.resolveModel(HAIKU);
+    expect([answers(HAIKU), ctrl.residentName()]).toEqual(['a', 'a']);
   });
 });

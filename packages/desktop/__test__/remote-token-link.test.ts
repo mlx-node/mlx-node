@@ -12,6 +12,8 @@ import { join } from 'node:path';
 
 import {
   REMOTE_CONNECT_CALL_MS,
+  REMOTE_ENGINE_START_WAIT_MS,
+  REMOTE_HOST_API_MS,
   REMOTE_TOKEN_LINK_WAIT_MS,
   type ApiResponse,
   type RemoteState,
@@ -130,6 +132,8 @@ describe('the token link reader', () => {
     expectTypeOf<Exclude<ReturnType<typeof readRemoteTokenLink>, 'invalid'>>().toEqualTypeOf<RemoteTokenLink | null>();
     expect(TOKEN_LINK_WAIT_MS).toBe(REMOTE_TOKEN_LINK_WAIT_MS);
     expect(REMOTE_CONNECT_CALL_MS).toBeGreaterThan(TOKEN_LINK_WAIT_MS);
+    // A connect that starts the engine first: the start call, then the wait for it to serve.
+    expect(REMOTE_CONNECT_CALL_MS).toBeGreaterThan(REMOTE_HOST_API_MS + REMOTE_ENGINE_START_WAIT_MS);
   });
 
   it('asks the helper for that field with one resolve-key', () => {

@@ -35,6 +35,7 @@ import {
   type SpeechRequest,
 } from './audio-validation.js';
 import { AudioVoices, type AudioVoiceRecord } from './audio-voices.js';
+import { modelNotFoundText } from './errors.js';
 import type { PublicModelEntry } from './handler.js';
 import type { IdleSweeper } from './idle-sweeper.js';
 import { ModelLoadQueueFullError, type ModelWorkCoordinator } from './model-work-coordinator.js';
@@ -291,7 +292,8 @@ export class AudioService {
       throw new AudioError(410, 'voice_unavailable', 'The voice model instance was unloaded', 'voice');
     if (entry ? entry.task !== kind : registry.getAny(name) !== undefined)
       throw new AudioError(400, 'model_capability_mismatch', `Model does not support ${kind}`, 'model');
-    if (!entry && !resident) throw new AudioError(404, 'model_not_found', `Model ${name} not found`, 'model');
+    if (!entry && !resident)
+      throw new AudioError(404, 'model_not_found', modelNotFoundText(name, this.deps.listModels), 'model');
     const admission = coordinator.beginRequestLoadAdmission(name);
     let lease: ReturnType<ModelRegistry['audio']['acquire']>;
     idleSweeper?.beginRequest();
@@ -300,6 +302,8 @@ export class AudioService {
       if (!registry.audio.get(name) && resolveModel) {
         await coordinator.withModelLoad(
           async () => {
+            // A refresh can take the model off the list while this waited: the name would then load a chat model.
+            if (!this.catalog().some((e) => e.id === name)) return;
             const started = performance.now();
             try {
               await resolveModel(name);
@@ -636,7 +640,7 @@ export class AudioService {
       !this.deps.registry.audio.get(request.model) &&
       !this.deps.registry.getAny(request.model)
     )
-      throw new AudioError(404, 'model_not_found', `Model ${request.model} not found`, 'model');
+      throw new AudioError(404, 'model_not_found', modelNotFoundText(request.model, this.deps.listModels), 'model');
     const selectedVoice = request.options.voice;
     const voiceRecord =
       typeof selectedVoice !== 'string' && 'id' in selectedVoice

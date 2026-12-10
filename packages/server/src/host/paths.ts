@@ -13,7 +13,6 @@
  */
 
 import { lstatSync, mkdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
-import { lstat, mkdir, readFile, readlink, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
@@ -89,46 +88,10 @@ export function resolveModelsDir(explicit?: string): string {
   return ensureDir(join(resolveMlxNodeHome(), 'models'));
 }
 
-/**
- * Async twin of {@link resolveModelsDir} with the identical resolution order.
- * Use it where synchronous filesystem I/O is off limits — the desktop MAIN
- * process's event loop, where a `readFileSync`/`mkdirSync` on a stalled mount
- * would freeze window IPC, the tray, and quit handling until it returned.
- */
-export async function resolveModelsDirAsync(explicit?: string): Promise<string> {
-  if (explicit && explicit.length > 0) {
-    return ensureDirAsync(resolve(explicit));
-  }
-
-  const envDir = process.env.MLX_MODELS_DIR;
-  if (envDir && envDir.length > 0) {
-    return ensureDirAsync(resolve(envDir));
-  }
-
-  const configPath = join(resolveMlxNodeHome(), 'config.json');
-  const fromConfig = await readModelsDirFromConfigAsync(configPath);
-  if (fromConfig) {
-    return ensureDirAsync(resolve(fromConfig));
-  }
-
-  return ensureDirAsync(join(resolveMlxNodeHome(), 'models'));
-}
-
 function readModelsDirFromConfig(configPath: string): string | undefined {
   let raw: string;
   try {
     raw = readFileSync(configPath, 'utf-8');
-  } catch {
-    // Missing / unreadable file: fall through to default.
-    return undefined;
-  }
-  return parseModelsDirConfig(raw, configPath);
-}
-
-async function readModelsDirFromConfigAsync(configPath: string): Promise<string | undefined> {
-  let raw: string;
-  try {
-    raw = await readFile(configPath, 'utf-8');
   } catch {
     // Missing / unreadable file: fall through to default.
     return undefined;
@@ -158,15 +121,6 @@ function ensureDir(path: string): string {
   return path;
 }
 
-async function ensureDirAsync(path: string): Promise<string> {
-  try {
-    await mkdir(path, { recursive: true });
-  } catch (error) {
-    throw explainMkdirError(error, path, await missingLinkTargetAsync(path));
-  }
-  return path;
-}
-
 /** Where `path` points when it is a link whose target is missing (`lstat` a link, `stat` ENOENT); else null. */
 function missingLinkTarget(path: string): string | null {
   try {
@@ -182,25 +136,6 @@ function missingLinkTarget(path: string): string | null {
   }
   try {
     return resolve(dirname(path), readlinkSync(path));
-  } catch {
-    return null;
-  }
-}
-
-async function missingLinkTargetAsync(path: string): Promise<string | null> {
-  try {
-    if (!(await lstat(path)).isSymbolicLink()) return null;
-  } catch {
-    return null;
-  }
-  try {
-    await stat(path);
-    return null;
-  } catch (error) {
-    if (errorCode(error) !== 'ENOENT') return null;
-  }
-  try {
-    return resolve(dirname(path), await readlink(path));
   } catch {
     return null;
   }

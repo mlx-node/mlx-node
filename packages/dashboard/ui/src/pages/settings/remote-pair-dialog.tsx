@@ -17,6 +17,8 @@ import { Input } from '../../components/arc/input/input';
 import { motionTokens } from '../../components/arc/motion-tokens';
 import { NumberField } from '../../components/arc/number-field/number-field';
 import { useNow } from '../../components/wait-clock';
+import { fill } from '../../lib/chat-strings';
+import { ENGINE } from '../../lib/engine-strings';
 import { errMessage } from '../../lib/errors';
 import {
   cancelPairRequest,
@@ -40,6 +42,7 @@ import {
   type SavedRemoteHost,
   secondsLeft,
 } from '../../lib/remote';
+import { connectProblem, type ConnectProblem, isSupersededStart } from '../../lib/remote-engine';
 import { toast } from '../../lib/toast';
 import { peerAddress } from './remote-hosts';
 import styles from './remote-pair-dialog.module.css';
@@ -138,7 +141,9 @@ export function RemotePairDialog({ target, open, remote, refresh, onClose }: Rem
   const [paired, setPaired] = useState<SavedRemoteHost | null>(null);
   const [use, setUse] = useState<'engine' | 'control'>('engine');
   const [connecting, setConnecting] = useState(false);
-  const [connectError, setConnectError] = useState<string | null>(null);
+  const [problem, setProblem] = useState<ConnectProblem | null>(null);
+  /** The connect under way starts the host's engine first. */
+  const [starting, setStarting] = useState(false);
   const [frozen, setFrozen] = useState<Stage | null>(null);
   const pinRef = useRef<CodeFieldHandle>(null);
   const pairingNow = useRef(false);
@@ -426,10 +431,12 @@ export function RemotePairDialog({ target, open, remote, refresh, onClose }: Rem
     if (saved === undefined || connecting) return;
     const mode = choice === 'control' ? 'remote-control' : 'remote-engine';
     const leavingOrEnteringControl = mode === 'remote-control' || remote.active.mode === 'remote-control';
+    const startEngine = mode === 'remote-engine' && problem !== null && problem.start !== null;
     setConnecting(true);
-    setConnectError(null);
+    setStarting(startEngine);
+    if (!startEngine) setProblem(null);
     try {
-      await connectRemoteHost({ mode, hostId: saved.hostId });
+      await connectRemoteHost({ mode, hostId: saved.hostId, ...(startEngine ? { startEngine: true } : {}) });
       await refresh();
       if (leavingOrEnteringControl) {
         const safe = safeRemoteLeavePath(location.pathname, location.search);
@@ -438,10 +445,16 @@ export function RemotePairDialog({ target, open, remote, refresh, onClose }: Rem
       toast.success(`Connected to ${saved.name}`);
       close();
     } catch (err) {
-      setConnectError(errMessage(err));
+      if (!startEngine || !isSupersededStart(err)) setProblem(connectProblem(err, saved.name));
     } finally {
       setConnecting(false);
+      setStarting(false);
     }
+  };
+
+  const chooseUse = (next: 'engine' | 'control'): void => {
+    setUse(next);
+    setProblem(null);
   };
 
   const alertView =
@@ -715,7 +728,7 @@ export function RemotePairDialog({ target, open, remote, refresh, onClose }: Rem
                 name="pair-use"
                 value="engine"
                 checked={choice === 'engine'}
-                onChange={() => setUse('engine')}
+                onChange={() => chooseUse('engine')}
                 ariaLabel="Use its engine"
                 describedBy={engineId}
                 descriptionId={engineId}
@@ -728,7 +741,7 @@ export function RemotePairDialog({ target, open, remote, refresh, onClose }: Rem
                   name="pair-use"
                   value="control"
                   checked={choice === 'control'}
-                  onChange={() => setUse('control')}
+                  onChange={() => chooseUse('control')}
                   ariaLabel={`Control ${shownName}`}
                   describedBy={controlId}
                   descriptionId={controlId}
@@ -739,10 +752,17 @@ export function RemotePairDialog({ target, open, remote, refresh, onClose }: Rem
               ) : null}
             </fieldset>
           ) : null}
-          {connectError !== null ? (
-            <Alert tone="danger" title="Could not connect">
-              {connectError}
-            </Alert>
+          {problem !== null ? (
+            <div className={styles.problem} data-starting={starting ? '' : undefined}>
+              <Alert tone={problem.tone} title={problem.title}>
+                {problem.body}
+              </Alert>
+              {starting ? (
+                <p className={styles.starting} role="status">
+                  <LiveLabel active>{fill(ENGINE.host.connecting, { host: shownName })}</LiveLabel>
+                </p>
+              ) : null}
+            </div>
           ) : null}
           <div className={styles.footer}>
             <span className={styles.footerEnd}>
@@ -751,7 +771,7 @@ export function RemotePairDialog({ target, open, remote, refresh, onClose }: Rem
               </Button>
               {saved !== undefined ? (
                 <Button type="button" variant="primary" size="sm" loading={connecting} onClick={() => void connect()}>
-                  Connect
+                  {problem?.start ?? 'Connect'}
                 </Button>
               ) : null}
             </span>

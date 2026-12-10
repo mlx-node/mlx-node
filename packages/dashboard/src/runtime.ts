@@ -44,6 +44,7 @@ import { MAX_BUCKETS, runtimeBucketSql } from './api/sql.js';
 import { AppUpdateFeed, readAppUpdateState, type AppUpdateAction } from './app-update.js';
 import { launchFromProbe, type HostTimings } from './chat/agent/agent-host.js';
 import type { EndpointReader } from './chat/agent/endpoint.js';
+import { EngineRefresh } from './chat/agent/engine-refresh.js';
 import { needsLoginPath, resolveLoginPath } from './chat/agent/login-path.js';
 import type { AllowedRoot } from './chat/agent/roots.js';
 import { createMessage } from './chat/agent/select-model.js';
@@ -100,6 +101,7 @@ const LOCAL_SERIES_INGEST_MIN_INTERVAL_MS = 1_000;
 /** Default budget for one shutdown step before the worker is terminated. */
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000;
 const RUNTIME_LIVE_ROUTE = 'GET /api/runtime/live';
+const DELETE_MODEL_ROUTE = 'DELETE /api/models/:name';
 const RUNTIME_SERIES_ROUTE = 'GET /api/runtime/series';
 
 function validateRuntimeSeriesQuery(
@@ -504,6 +506,8 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
       });
   const downloads = new DownloadManager({
     modelsDir,
+    // Made below; a job cannot end before this factory returns.
+    onInstalled: () => engineRefresh.changed(),
     ...(opts.moveToTrash === undefined ? {} : { moveToTrash: opts.moveToTrash }),
   });
 
@@ -768,6 +772,11 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     onBusyChange: chatOpts.onBusyChange,
     gitDeps: chatOpts.gitDeps,
   });
+  const engineRefresh = new EngineRefresh({
+    readEndpoint,
+    remoteEngine: isRemoteEngineActive,
+    refreshed: () => chat.modelsChanged(),
+  });
   const systemone = new SystemOneService({
     modelsDir,
     readEndpoint,
@@ -860,6 +869,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
       stopSavedHostsWatch();
       hostGpuAbort.abort();
       exportChecks.close();
+      engineRefresh.close();
       live.close();
       localLive?.close();
       // Abort and drain in-flight downloads BEFORE anything else so a shutdown
@@ -998,6 +1008,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
           },
           signal,
         );
+        if (response.ok && route.pattern === DELETE_MODEL_ROUTE) engineRefresh.changed();
         if (needles === null || !response.ok) return response;
         return { ...response, body: redactSessionText(response.body, text === 'detail', await needles) };
       }

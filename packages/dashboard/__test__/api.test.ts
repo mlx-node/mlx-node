@@ -122,7 +122,13 @@ beforeEach(() => {
 
   runtime = createDashboardRuntime({
     inProcessWorker: true,
-    chat: { tempRoots: [], root: join(base, 'chat'), homeDir: join(base, 'home') },
+    // No endpoint: a delete here must not reach the engine of an app that runs on this machine.
+    chat: {
+      tempRoots: [],
+      root: join(base, 'chat'),
+      homeDir: join(base, 'home'),
+      readEndpoint: async () => null,
+    },
     agentHome: join(base, 'agent-home'),
     dbPath: ':memory:',
     tracesDir,

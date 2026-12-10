@@ -67,20 +67,23 @@ export async function loadAudioModel(entry: DiscoveredAudioModel): Promise<Audio
   return { kind: 'tts', model: await loadTtsModel(entry.path) };
 }
 
-/** Audio adapters own audio loading; the host owns cross-capability residency. */
+/**
+ * Audio adapters own audio loading; the host owns cross-capability residency. `discovered` is read per call: the host
+ * replaces the list while it runs.
+ */
 export function audioCapabilities(
-  discovered: DiscoveredAudioModel[],
+  discovered: () => readonly DiscoveredAudioModel[],
   registry: ModelRegistry,
   loader: (entry: DiscoveredAudioModel) => Promise<AudioModel>,
 ): CapabilityAdapter[] {
   const created = Math.floor(Date.now() / 1000);
   return (['asr', 'tts'] as const).map((kind) => {
-    const entries = discovered.filter((e) => e.kind === kind);
+    const entries = () => discovered().filter((e) => e.kind === kind);
     return {
       kind,
       hasResident: (name) => registry.audio.get(name)?.kind === kind,
       listModels: () =>
-        entries.map((entry) => ({
+        entries().map((entry) => ({
           id: entry.name,
           object: 'model' as const,
           created,
@@ -92,7 +95,7 @@ export function audioCapabilities(
         })),
       disposeAll: () => registry.audio.disposeAll(kind),
       async resolveModel(name) {
-        const entry = entries.find((e) => e.name === name);
+        const entry = entries().find((e) => e.name === name);
         if (!entry) throw new AudioError(404, 'model_not_found', `Model ${name} not found`, 'model');
         if (registry.audio.get(name)) return;
         await registry.audio.disposeAll(kind);
@@ -124,7 +127,7 @@ export function withAudioModels(
   hasChat: boolean,
 ): SwapController {
   return withCapabilityModels(
-    [...(hasChat ? [chatCapability(chat, registry)] : []), ...audioCapabilities(discovered, registry, loader)],
+    [...(hasChat ? [chatCapability(chat, registry)] : []), ...audioCapabilities(() => discovered, registry, loader)],
     residency,
   );
 }

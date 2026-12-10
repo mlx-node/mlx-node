@@ -2460,7 +2460,7 @@ describe('Chat page: states that stop every message', () => {
       'Open Engine',
       '/engine',
     ],
-    ['no models', host({ models: [], defaultModelId: null }), 'No model yet', 'Open Models', '/models'],
+    ['no models', host({ models: [], defaultModelId: null }), 'No models yet', 'Open Models', '/models'],
   ] as const)('%s: the panel opens the page that fixes it', async (_name, state, title, label, to) => {
     await open('/chat?mode=chat', (text) => text.includes(title), { host: state });
     click(button(label));

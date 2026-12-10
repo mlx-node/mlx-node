@@ -10,8 +10,9 @@ export async function loadRerankModel(
   const { loadReranker } = await import('@mlx-node/rerank');
   return loadReranker(entry.path, options);
 }
+/** `entries` is read per call: the host replaces the list while it runs. */
 export function rerankCapability(
-  entries: DiscoveredReranker[],
+  entries: () => readonly DiscoveredReranker[],
   registry: ModelRegistry,
   loader: (entry: DiscoveredReranker) => Promise<RerankerModel>,
 ): CapabilityAdapter {
@@ -19,7 +20,7 @@ export function rerankCapability(
   return {
     kind: 'rerank',
     listModels: () =>
-      entries.map((e) => ({
+      entries().map((e) => ({
         id: e.name,
         object: 'model',
         created,
@@ -33,7 +34,7 @@ export function rerankCapability(
     disposeAll: () => registry.rerank.disposeAll(),
     async resolveModel(name) {
       if (registry.rerank.get(name)) return;
-      const entry = entries.find((e) => e.name === name);
+      const entry = entries().find((e) => e.name === name);
       if (!entry) throw new Error(`Unknown reranker ${name}`);
       await registry.rerank.disposeAll();
       const model = await loader(entry);

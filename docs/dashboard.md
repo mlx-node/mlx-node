@@ -377,6 +377,37 @@ new generation starts, then while the state is `starting`. With answers running 
 models' `inFlight`), Stop first asks "Stop the engine?" ("{n} answers are running. They stop now, and the model leaves
 memory.").
 
+The app starts its engine at launch (`autoStartInference` in `settings.json`, on by default; not while it uses another
+device's engine), with or without a model. With an empty models folder the engine runs, its `/v1/models` is an empty
+list, and a model request answers 404 "No models on this device yet. Download one first."; Chat then says "No models
+yet" and not "Engine stopped". When a download ends in the models folder, or a delete took a model out of it, the
+control panel calls `POST /v1/models/refresh` of its own engine (`EngineRefresh`, `src/chat/agent/engine-refresh.ts`):
+the engine reads the folder again, writes its endpoint file with the same address and token and the new list, and
+answers; then the Chat host state goes out again. Nothing in memory and no answer is touched. The call never fails the
+download or the delete: with no engine, or a failed call, it is tried again for a minute (an engine that is starting may
+have read the folder before the change). While the app uses another device's engine it is not called; this device's
+engine is off then and reads the folder at its next start.
+
+While the engine in use is that of a paired Portato host X (Remote Engine), three places work on X (the routes are in
+[The engine and models of a paired host](#the-engine-and-models-of-a-paired-host)):
+
+- A connect that is refused because X's engine is off says why in the pair dialog, or in a toast from a saved host's
+  row and the host menu, with "Start engine and connect" (`startEngine: true`). "Starting the engine on X…" stays until
+  the connect ends. The words for each `reason` are `ENGINE.host` in `ui/src/lib/engine-strings.ts`.
+- Engine: Start engine and Stop engine beside the "Remote · X" badge act on X. Stop with answers running asks "Stop the
+  engine on X?". With `active.engineOff` set, the page, the banner, the Overview and the host pill say that X's engine is
+  off, never that X cannot be reached. A start is followed by reading `GET …/host` every 2 s until the health check
+  (every 10 s) says it is connected; a start with no connection yet (an app start found X's engine off) is a connect
+  with `startEngine: true`. An mlx serve host has no button.
+- Models: a control in the header picks X (the default) or this device (`?on=this`; `?focus=` is always this device).
+  On X the page shows X's models, its disk and memory, and the recommended list with Install, Cancel and Update.
+  Locate, a folder in the way, Delete and an Update that needs a confirmation show "Do this on X". There are no progress
+  events: the page reads `…/downloads` each second while a job runs, every 5 s while X does not answer. Then it keeps
+  what it last read under "Cannot reach X"; only X's own `error` state is shown as a failure. The window announces the
+  end of the jobs it saw running, and dismisses only those it started or cancelled.
+
+Onboarding never takes over in that mode.
+
 The Engine alerts for `restarting` and `failed` add "Reason: …" when the last start failed with a reason: the
 message of the sidecar's `[mlx] inference host failed to start:` line, as `failureReason` of `supervisor.json`. MAIN
 writes it only while the state is `restarting` or `failed`, so a good start, a stop or a new start clears it.
@@ -2806,6 +2837,16 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   `POST /v1/models/unload`. It is off while an answer runs in Chat or Work or the engine loads a model (409
   `engine-busy`, also when the engine itself answers 409). After it, no place says the model is in memory, and the
   next message loads it again. The Engine page has no Unload.
+- A model the running agent does not know: the agent reads `/v1/models` once, at its start, and no ACP call reads it
+  again, so a model that came later (a download here, or on the device whose engine is used) is missing from its list.
+  The picker offers it at once. A pick, also in an open conversation, only stores it (`AgentHost.offers`, `setModel`);
+  the next message, a new conversation or a history op with it stops the agent and starts a new one
+  (`ensureRunning`), and the other conversations reopen on that one with their next message. While another answer, a
+  wake, a workflow run, a helper, a command or a monitor is live in that mode, a command ended and its wake is still to
+  come, or a paused run waits for the user (only the process that paused it can resume it), nothing is stopped: the
+  message is refused with 409 / `agent-busy`. Like a config restart it does not wait for a schedule.
+  Every agent start first removes `models_cache.json` from the agent home: the agent takes a copy under 5 minutes old
+  from there without asking the engine, as the engine's address and token did not change.
 - Turns: the Stop button, the palette's "Stop answer" and `Esc` in the composer cancel the running turn. `Esc` stops
   nothing on a key repeat, while an input method composes, or with the focus anywhere else. A Chat turn stops after 10
   minutes (`turn-timeout`); the time the agent compacts the conversation is not counted (the cap pauses at
@@ -4666,6 +4707,10 @@ class of bug is deleted rather than mitigated. What remains:
 - **A login value never reaches the page or the Control Panel.** A login password, a one-time code and a password
   typed or made in Peek go between the helper, MAIN and one page frame only; the page sees titles, usernames and hosts
   (see [Where values go](#where-values-go)).
+- **A paired device of either scope may run this device's engine, and no more of it.** While sharing is on, an
+  "Engine only" device also starts and stops the engine, reads the models, catalog and downloads, starts a catalog
+  download and cancels one. It deletes no model, replaces no folder and learns no path on this disk. The whole list is
+  one file, `packages/desktop/src/remote/manage.ts` (see [The engine and models of a paired host](#the-engine-and-models-of-a-paired-host)).
 - **Mutations are still the dangerous part** — model delete, cache clear, model cache delete, session rename/delete —
   and they are reachable by anything that gets the port. The port is minted
   by MAIN, transferred once to the Control Panel window it created, and consumed on receipt.
@@ -4732,6 +4777,52 @@ home) or `work` (an agent-home session the Work index `~/.mlx-node/chat/conversa
 null for a `chat` session: it cannot be resumed in a terminal. The pages tag `chat` and `work` rows, link them to
 `/chat?c=<id>` (Open in Chat), and rename and delete them through the Chat routes (refused only while an answer
 runs), not through the session routes.
+
+### The engine and models of a paired host
+
+```
+page ── /api/remote/hosts/:hostId/… ──▶ MAIN ── pinned PQ TLS ──▶ host gateway ── control port ──▶ host runtime
+             (or the remote bridge)     host-api   /remote/manage/…   allowlist       /api/…
+                                                                       answer copied field by field
+```
+
+It works for any saved Portato host, connected or not. `:hostId` is `SavedRemoteHost.hostId`.
+
+| Route under `/api/remote/hosts/:hostId` | Method | Answer                                                                                                            |
+| --------------------------------------- | ------ | ----------------------------------------------------------------------------------------------------------------- |
+| `/host`                                 | GET    | `ManagedHostInfo`: `/api/host` and `engine`: `running`, `stopped`, `starting`, `failed` or `remote-engine`        |
+| `/models`                               | GET    | `ManagedModelsResponse`: `/api/models` without `dir`, each `path` and `located.from`                              |
+| `/catalog`                              | GET    | `ManagedCatalogResponse`: `/api/catalog` without `located.from` and the blocker's `names` and `linkTarget`        |
+| `/catalog/updates`                      | GET    | `ManagedCatalogUpdatesResponse`: as `/api/catalog/updates`                                                        |
+| `/downloads`                            | GET    | `ManagedDownloadsResponse`: as `/api/downloads`, without `keptDir`; there are no progress events, so a page polls |
+| `/downloads`                            | POST   | Body exactly `{slug}` → 202 `{id, slug, repo, kind}`                                                              |
+| `/downloads/:id`                        | DELETE | `{cancelled: true, id}`: cancels a running download, dismisses a finished one                                     |
+| `/engine/start`, `/engine/stop`         | POST   | No body → `{requested}`: accepted, not done; `GET /host` tells the state                                          |
+
+The host (`/remote/manage/…`, `remote/gateway.ts`) answers 403 while sharing is off, then 401 without a live device
+token, then 404 or 405 for anything not on the list. It matches the path as it came over the wire: an escape, a dot
+segment, a query or a trailing slash is not found. A body is at most 4 KiB and has 5 s to arrive. One device has at most
+8 calls open, all devices 24 calls into the runtime; both are apart from the engine telemetry's own limit. Sharing and
+the token are checked again right before the runtime call and right before the answer. A sentence of the runtime that may
+hold a path is replaced by "The host could not do this.". A peer reaches none of the `/api/remote/hosts/…` routes (403),
+so no device can reach a third one through this one.
+
+A refusal carries a `reason`, beside the host's own (`models-dir-unavailable`, `no-engine-control`):
+
+| `reason`                                 | When                                                                                              |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `host-too-old`                           | The host's Portato has no such route (0.0.32 and older)                                           |
+| `host-uses-remote-engine`                | A start on a host that uses the engine of another device                                          |
+| `host-unreachable`, `host-not-ready`     | Nothing was changed: no connection, or Portato on the host has no runtime to ask                  |
+| `host-busy`, `sharing-off`, `not-paired` | The host refuses this device for now, or for good                                                 |
+| `outcome-unknown`                        | `E_TIMEOUT`: a change was sent and no answer came, so it may have been made; read the state again |
+
+A Remote Engine connect to a host whose engine is off fails with `engine-stopped`, `engine-starting`, `engine-failed` or
+`host-uses-remote-engine` (a host that does not say why: `engine-stopped`). `startEngine: true` in the body of `POST
+/api/remote/connect` starts that engine first and waits until it serves, at most 90 s (`REMOTE_ENGINE_START_WAIT_MS`); a
+later connect, a Forget or a quit ends the wait. Nothing else starts the engine of a host: not a resume at app start, not
+a health check. While a connected host answers with its engine off, `RemoteState.active.engineOff` holds the same reason;
+it is absent while the host cannot be reached.
 
 ### Chat routes
 

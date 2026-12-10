@@ -6,6 +6,7 @@ import { LiveLabel } from '../components/arc-x/live-label/live-label';
 import { SwapText } from '../components/arc-x/swap-text/swap-text';
 import { Tooltip } from '../components/arc/tooltip/tooltip';
 import { activeHostName } from '../lib/remote';
+import { engineOffState } from '../lib/remote-engine';
 import styles from './sidebar.module.css';
 import type { ShellStatus } from './use-shell-status';
 
@@ -25,6 +26,10 @@ export function footerLine(status: ShellStatus): FooterLine {
   const activeRemote = remote?.active ?? null;
   if (remote !== null && activeRemote?.mode === 'remote-engine') {
     const hostName = activeHostName(remote);
+    if (activeRemote.engineOff !== undefined) {
+      const line1 = `Remote engine ${engineOffState(activeRemote.engineOff)}`;
+      return { tone: 'warning', pulse: false, working: false, line1, line2: hostName };
+    }
     switch (activeRemote.status) {
       case 'connected':
         return { tone: 'success', pulse: true, working: false, line1: 'Remote engine', line2: hostName };

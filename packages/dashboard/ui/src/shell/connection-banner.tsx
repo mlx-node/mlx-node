@@ -4,6 +4,7 @@ import { useInRouterContext, useLocation, useNavigate } from 'react-router-dom';
 
 import { Alert } from '../components/arc/alert/alert';
 import { Button } from '../components/arc/button/button';
+import { StartHostEngineButton } from '../components/host-engine-button';
 import { errMessage } from '../lib/errors';
 import {
   activeHostName,
@@ -13,6 +14,7 @@ import {
   type RemoteState,
   safeRemoteLeavePath,
 } from '../lib/remote';
+import { useHostEngineOff } from '../lib/remote-engine';
 import { toast } from '../lib/toast';
 import shellStyles from './app-shell.module.css';
 import styles from './connection-banner.module.css';
@@ -37,6 +39,7 @@ function ConnectionBannerView({ connected, remote, pathname, search, navigate }:
   const isRemoteControl = active?.mode === 'remote-control';
   const self = deviceKindNoun(remote?.deviceKind);
   const hostName = remote === null ? '' : activeHostName(remote);
+  const off = useHostEngineOff(remote?.available === true ? remote : null);
 
   const backToLocal = async (): Promise<void> => {
     if (busyAction !== null) return;
@@ -151,6 +154,32 @@ function ConnectionBannerView({ connected, remote, pathname, search, navigate }:
                 onClick={() => void backToLocal()}
               >
                 Back to this {self}
+              </Button>
+            </span>
+          </span>
+        </Alert>
+      </div>
+    );
+  }
+
+  if (remote !== null && off !== null) {
+    // The Engine page says it itself, beside its own Start.
+    if (pathname === '/engine') return null;
+    return (
+      <div className={shellStyles.banner}>
+        <Alert tone="warning" title={off.words.title}>
+          <span className={styles.alertBody}>
+            <span className={styles.alertDetail}>{off.words.body}</span>
+            <span className={styles.actions}>
+              <StartHostEngineButton remote={remote} variant="secondary" />
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                loading={busyAction === 'local'}
+                onClick={() => void backToLocal()}
+              >
+                Use this {self}
               </Button>
             </span>
           </span>

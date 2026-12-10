@@ -140,6 +140,33 @@
   line-clamp: none;
 }
 
+/* The line of a start lies over the alert it stands for, so the dialog keeps its height. */
+.problem {
+  display: grid;
+  min-width: 0;
+}
+
+.problem > * {
+  grid-area: 1 / 1;
+}
+
+.problem[data-starting] > :first-child {
+  visibility: hidden;
+}
+
+.starting {
+  align-self: center;
+  margin: 0;
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  overflow-wrap: anywhere;
+}
+
+.starting > span > span {
+  white-space: normal;
+}
+
 .footer {
   display: flex;
   min-width: 0;

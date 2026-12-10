@@ -121,8 +121,8 @@ export interface SamplerHealth {
 export interface RuntimeSamplerDeps {
   registry: { listResidentModels(): ResidentModel[] };
   health: () => SamplerHealth;
-  /** Discovered inventory: name → family, window. */
-  models: ReadonlyArray<{ name: string; modelType: string; contextWindow: number }>;
+  /** The inventory now: name → family, window. */
+  models: () => ReadonlyArray<{ name: string; modelType: string; contextWindow: number }>;
   host: {
     kind: HostKind;
     port: number;
@@ -593,7 +593,6 @@ class Sampler implements RuntimeSampler {
   private readonly processMemory: () => ProcessMemorySample | null;
   private readonly wiredLimit: number;
   private readonly formFactor: HostFormFactor | null;
-  private readonly discovered: Map<string, { modelType: string; contextWindow: number }>;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private nextTickAt = 0;
   private stopped = false;
@@ -637,9 +636,6 @@ class Sampler implements RuntimeSampler {
     this.processMemory = deps.processMemory ?? safeProcessMemory;
     this.wiredLimit = finiteOr0((deps.wiredLimit ?? safeWiredLimit)());
     this.formFactor = (deps.formFactor ?? safeFormFactor)();
-    this.discovered = new Map(
-      deps.models.map((m) => [m.name, { modelType: m.modelType, contextWindow: m.contextWindow }]),
-    );
     this.trace =
       deps.trace ??
       new RuntimeTrace({
@@ -747,7 +743,8 @@ class Sampler implements RuntimeSampler {
   private nameOf(entry: ResidentModel): string {
     const modelId = entry.sessions.identity?.modelId;
     if (modelId !== undefined) return modelId;
-    for (const name of entry.names) if (this.discovered.has(name)) return name;
+    const listed = this.deps.models();
+    for (const name of entry.names) if (listed.some((m) => m.name === name)) return name;
     return entry.names[0] ?? 'unknown';
   }
 
@@ -1054,7 +1051,7 @@ class Sampler implements RuntimeSampler {
   private liveModel(view: BindingView, now: number, busy: boolean): RuntimeLiveModel {
     const sessions = view.entry.sessions;
     const identity = sessions.identity;
-    const discovered = this.discovered.get(view.name);
+    const discovered = this.deps.models().find((m) => m.name === view.name);
     const model = view.entry.model as object;
     const facts = this.factsOf(view.entry);
     if (

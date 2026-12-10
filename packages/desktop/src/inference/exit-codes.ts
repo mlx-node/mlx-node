@@ -12,9 +12,9 @@
 /**
  * Startup failed before the host existed (`createHost` rejected). Distinct
  * from 1 so a crash report can tell it from a throw — and from every other
- * code so the supervisor can tell it from a CRASH: the classic cause is
- * `NoModelsDiscoveredError`, and every cause is a deterministic environment
- * problem that retrying an unchanged child cannot fix.
+ * code so the supervisor can tell it from a CRASH: the cause is
+ * `ModelsDirUnavailableError`, a deterministic environment problem that
+ * retrying an unchanged child cannot fix.
  */
 export const EXIT_STARTUP_FAILED = 78;
 

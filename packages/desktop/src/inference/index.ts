@@ -56,7 +56,10 @@ const hostOptions = sidecarHostOptions();
 
 void runSidecar({
   channel,
-  createHost: () => createInferenceHost(hostOptions),
+  createHost: (onModelsChanged) => {
+    const options = { ...hostOptions, onModelsChanged };
+    return createInferenceHost(options);
+  },
   authToken: hostOptions.authToken,
   publishEndpoint: (url, models) =>
     publishDesktopEndpoint({

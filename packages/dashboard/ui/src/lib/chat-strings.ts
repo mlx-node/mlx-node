@@ -1359,7 +1359,7 @@ export const CHAT = {
     ],
     'inference-starting': 'Starting the engine… Your message will wait.',
     'inference-failed': ['Engine not reachable', 'The agent could not reach the inference engine.', '', 'Open Engine'],
-    'no-models': ['No model yet', 'No model yet.', 'Download one to start.', 'Open Models'],
+    'no-models': ['No models yet', 'No models yet.', 'Download one to start.', 'Open Models'],
     'agent-missing': ['Agent not installed', 'The agent is not installed.', '', 'Install'],
     'agent-install-unavailable': [
       'Agent not installed',
@@ -1404,6 +1404,10 @@ export const CHAT = {
     'pictures-full': ['This chat has too many pictures to keep. Start a new chat to send more.', ''],
     'folder-not-made': ['The app could not make a folder in {root}. Choose a folder instead.', 'Choose folder…'],
     'folder-busy': ['Git is still changing the branch of this folder. Try again when it is done.', 'Try again'],
+    'agent-busy': [
+      'This model is new. Finish or cancel the other answers, workflows and commands, then send again.',
+      'Try again',
+    ],
     other: ['Could not send. Try again.', 'Try again'],
   },
 
@@ -1896,6 +1900,7 @@ export const CHAT = {
     errFailed: 'The rewind could not start. Try again.',
     /** A history op, a recap or a schedule's Delete on a cold conversation: the agent did not open it in time. */
     loadSlow: 'The agent is slow to open this conversation. Try again.',
+    agentBusy: 'This model is new. Finish or cancel the other answers, workflows and commands, then try again.',
     /** The toast action of a rewind that ended while the page showed another conversation. */
     endOpen: 'Open',
     status: 'Rewound. The message is in the message box.',

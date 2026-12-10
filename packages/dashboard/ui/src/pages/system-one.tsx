@@ -1471,10 +1471,10 @@ export default function SystemOne(): ReactElement {
   ).length;
   const runDisabled =
     selectedModelForMode === undefined || sidecarOffline || (workspaceMode === 'batch' && runnableBatchCount === 0);
-  const runTooltip = sidecarOffline
-    ? 'Inference engine is stopped. Start it on the Engine page.'
-    : installedModels.length === 0
-      ? 'Install a System One model first'
+  const runTooltip = showEmptyInstallCard
+    ? 'Install a System One model first'
+    : sidecarOffline
+      ? 'Inference engine is stopped. Start it on the Engine page.'
       : missingModelForMode
         ? `No ${mode === 'decide' ? 'CLEF decision' : 'Clairic extraction'} model installed`
         : workspaceMode === 'batch' && runnableBatchCount === 0

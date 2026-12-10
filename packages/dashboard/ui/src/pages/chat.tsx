@@ -243,6 +243,7 @@ import { type ListBody, useListedRows } from './chat/unlisted';
 import { useChatHost } from './chat/use-chat-host';
 import { contextFacts, useContextPanel } from './chat/use-context-panel';
 import { forgetConversation, useConversation } from './chat/use-conversation';
+import { useNoLocalModels } from './chat/use-no-local-models';
 import { lastRewindPoint, useRewind } from './chat/use-rewind';
 import { useUnload } from './chat/use-unload';
 import { WebAskCard } from './chat/web-ask';
@@ -704,6 +705,7 @@ export default function Chat(): ReactElement {
   }, [conversationId, loadedHere, plan.seen, plan.mode, announce]);
 
   // Models.
+  const noLocalModels = useNoLocalModels(host?.inference === 'stopped');
   const unload = useUnload(host);
   const unloadControl = unload.control;
   const resident = useMemo(() => new Set(unload.resident.map((entry) => entry.modelId)), [unload.resident]);
@@ -876,9 +878,11 @@ export default function Chat(): ReactElement {
 
   // Why Send is off.
   const canInstallAgent = host?.agent.canInstall !== false;
-  const blocker = modeBlocker(connected, host, mode);
+  const blocker = modeBlocker(connected, host, mode, noLocalModels);
   const engineReason =
-    host?.inference === 'stopped' ? CHAT.blockers['inference-stopped'][1] : (blocker?.reason ?? undefined);
+    host?.inference === 'stopped' && !noLocalModels
+      ? CHAT.blockers['inference-stopped'][1]
+      : (blocker?.reason ?? undefined);
   // Compact now: the menu row, the palette and `/compact` call the same action; its end comes on the stream.
   const compactReason =
     isNew || conversationId === null
@@ -1247,7 +1251,7 @@ export default function Chat(): ReactElement {
       runAppCommand(text, typed.op);
       return;
     }
-    if (modeBlocker(connected, host, mode) !== null) return;
+    if (modeBlocker(connected, host, mode, noLocalModels) !== null) return;
     if (isNew && mode === 'work' && placeBlock(newPick) !== undefined) return;
     if (isNew && mode === 'work' && newFolder !== null && folderTooLong(newFolder)) return;
     if (isNew && mode === 'work' && workGit.switching !== null) return;
@@ -1474,7 +1478,7 @@ export default function Chat(): ReactElement {
     }
     if (typed.kind === 'unknown') return;
     if (phase !== 'starting' && phase !== 'running' && phase !== 'op') return;
-    if (modeBlocker(connected, host, mode) !== null || cwdProblem !== undefined || modeUnknown) return;
+    if (modeBlocker(connected, host, mode, noLocalModels) !== null || cwdProblem !== undefined || modeUnknown) return;
     const whenBusy = now && steerOpen && files.length === 0 && !isSlashText(text) ? 'now' : 'queue';
     if (whenBusy === 'queue' && queued.count >= QUEUE_MAX) return;
     const reading = from === 'composer' ? readingHere : 0;
@@ -2803,7 +2807,7 @@ export default function Chat(): ReactElement {
     loading: subject === null,
     starting: startMode !== null,
     cardOpen: openCards.some((item) => MODE_BLOCKING_CARDS.has(item.kind)),
-    blocker: modeBlocker(connected, host, 'work')?.reason,
+    blocker: modeBlocker(connected, host, 'work', noLocalModels)?.reason,
     folder:
       (isNew && mode === 'work' ? placeBlock(newPick) : undefined) ?? folderReason(onDraft, newFolder, cwdProblem),
   });
@@ -3618,6 +3622,7 @@ export default function Chat(): ReactElement {
           }
           swapWarning={residentId !== null && otherRunning ? fill(CHAT.modelSwap, { resident: residentId }) : undefined}
           memory={memory}
+          emptyTo={noLocalModels || (host?.inference === 'ready' && host.models.length === 0) ? '/models' : undefined}
         />
       </span>
       {mode === 'work' ? (

@@ -38,6 +38,8 @@ const USAGE_FAILED = 'Usage could not be loaded';
 const DAILY_FAILED = 'Daily turns could not be loaded';
 const SEGMENT_CAP = 8;
 const LOCATED_MAX_CHARS = 48;
+/** The columns of a paired host's models: its usage is not recorded here. */
+const HOST_COLUMNS: readonly string[] = ['model', 'family', 'quant', 'size'];
 
 /** The key a folder's usage and color go by: the busiest served id, else its first usage key. */
 export function usageKeyOf(model: Pick<LocalModel, 'name' | 'servedIds'>, usage: ModelUsage | undefined): string {
@@ -67,16 +69,17 @@ export function liveStateOf(model: Pick<LocalModel, 'name' | 'servedIds'>, live:
 /** "Linked" for a model whose files are on another disk, "Not connected" while that disk is away. */
 export function LocatedBadge({ located }: { located: LocalModel['located'] }): ReactElement | null {
   if (located === null) return null;
+  const from = located.from === '' ? undefined : located.from;
   if (!located.filesAvailable) {
     return (
-      <Badge tone="warning" size="sm" title={located.from}>
+      <Badge tone="warning" size="sm" title={from}>
         Not connected
       </Badge>
     );
   }
   if (located.mode !== 'linked') return null;
   return (
-    <Badge size="sm" outline title={located.from}>
+    <Badge size="sm" outline title={from}>
       Linked
     </Badge>
   );
@@ -251,6 +254,8 @@ export interface UsageView {
 }
 
 export interface LocalModelsProps {
+  /** The paired host the models are on: names, types and sizes only, with no action. Absent for this device. */
+  on?: string;
   data: ModelsResponse | undefined;
   loading: boolean;
   error: Error | undefined;
@@ -302,7 +307,8 @@ function storageSegments(models: readonly LocalModel[], view: UsageView, compani
 
 /** Storage bar, the table of checkpoint folders, companion weights and skipped directories. */
 export function LocalModels(props: LocalModelsProps): ReactElement {
-  const { data, usage: view, live } = props;
+  const { on, data, usage: view, live } = props;
+  const title = on === undefined ? 'Local models' : 'Installed models';
   const models = data?.models ?? [];
   const companions = data?.companions ?? [];
   const warnings = data?.warnings ?? [];
@@ -319,7 +325,7 @@ export function LocalModels(props: LocalModelsProps): ReactElement {
       cell: (model) => {
         const state = liveStateOf(model, live);
         return (
-          <span className="flex min-w-0 items-center gap-2" title={model.path}>
+          <span className="flex min-w-0 items-center gap-2" title={model.path === '' ? model.name : model.path}>
             <ModelBadge
               name={model.name}
               colorKey={usageKeyOf(model, view.usage.get(model.name))}
@@ -336,7 +342,7 @@ export function LocalModels(props: LocalModelsProps): ReactElement {
       id: 'family',
       header: 'Family',
       width: 96,
-      minTableWidth: 860,
+      minTableWidth: on === undefined ? 860 : undefined,
       sortValue: (model) => formatModelFamily(model.modelType),
       cell: (model) =>
         isSystemOneModelType(model.modelType) ? (
@@ -351,6 +357,7 @@ export function LocalModels(props: LocalModelsProps): ReactElement {
       id: 'quant',
       header: 'Quant',
       width: 124,
+      minTableWidth: on === undefined ? undefined : 520,
       sortValue: (model) => model.quant ?? '',
       cell: (model) =>
         model.quant === null ? (
@@ -484,7 +491,7 @@ export function LocalModels(props: LocalModelsProps): ReactElement {
 
   return (
     <Panel
-      title="Local models"
+      title={title}
       padding="none"
       busy={props.loading}
       actions={
@@ -518,17 +525,20 @@ export function LocalModels(props: LocalModelsProps): ReactElement {
           </div>
         ) : null}
         <DataTable
-          caption="Local models"
-          columns={columns}
+          caption={title}
+          columns={on === undefined ? columns : columns.filter((column) => HOST_COLUMNS.includes(column.id))}
           rows={models}
           rowKey={(model) => model.name}
           rowAttrs={(model) => ({ 'data-model': model.name, 'data-selected': String(model.name === props.focus) })}
-          rowTo={(model) => `/models?focus=${encodeURIComponent(model.name)}`}
+          rowTo={on === undefined ? (model) => `/models?focus=${encodeURIComponent(model.name)}` : undefined}
           defaultSort={{ id: 'size', direction: 'desc' }}
           loading={props.loading}
           loadingRows={3}
           error={props.error === undefined ? undefined : { message: props.error.message, retry: props.retry }}
-          empty={{ title: 'No local models yet', description: 'Install one from the recommended list below.' }}
+          empty={{
+            title: on === undefined ? 'No local models yet' : `No models on ${on} yet`,
+            description: 'Install one from the recommended list below.',
+          }}
           footer={
             view.failed && settled && models.length > 0 ? (
               <span className="flex flex-wrap items-center gap-2">
@@ -547,22 +557,27 @@ export function LocalModels(props: LocalModelsProps): ReactElement {
               <ul className="m-0 grid list-none gap-1 p-0">
                 {companions.map((companion) => (
                   <li key={companion.name} className="flex min-w-0 items-center gap-3 text-body">
-                    <span className="min-w-0 flex-1 truncate" title={companion.path}>
+                    <span
+                      className="min-w-0 flex-1 truncate"
+                      title={companion.path === '' ? companion.name : companion.path}
+                    >
                       {companion.name}
                     </span>
                     <span className="shrink-0 text-caption text-secondary tabular-nums">
                       {formatBytes(companion.sizeBytes)}
                     </span>
-                    <ConfirmPopover
-                      trigger={{
-                        kind: 'icon',
-                        label: `Delete companion ${companion.name}`,
-                        icon: <Trash2 size={16} strokeWidth={1.75} aria-hidden="true" />,
-                        size: 'sm',
-                      }}
-                      align="end"
-                      {...deleteContent({ ...companion, companion: true }, { onDeleted: props.onDeleted })}
-                    />
+                    {on === undefined ? (
+                      <ConfirmPopover
+                        trigger={{
+                          kind: 'icon',
+                          label: `Delete companion ${companion.name}`,
+                          icon: <Trash2 size={16} strokeWidth={1.75} aria-hidden="true" />,
+                          size: 'sm',
+                        }}
+                        align="end"
+                        {...deleteContent({ ...companion, companion: true }, { onDeleted: props.onDeleted })}
+                      />
+                    ) : null}
                   </li>
                 ))}
               </ul>

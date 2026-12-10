@@ -31,6 +31,9 @@ import type {
   PairRequestStatus,
   RemoteActionRequest,
   RemoteConnectionStatus,
+  RemoteEngineOffReason,
+  RemoteHostApiReason,
+  RemoteHostApiRequest,
   RemoteScope,
   RemoteState,
   RemoteTokenLink,
@@ -53,6 +56,7 @@ import { deviceKindFromLabel, deviceKindLabel, deviceKindNoun, detectDeviceKind 
 import { PqTlsDialError, type RemoteRoute } from './dial.js';
 import {
   createRemoteEngineProxy,
+  RemoteEngineOffError,
   type DesktopEndpointPublisher,
   type RemoteEngineProxy,
   type RemoteEngineProxySnapshot,
@@ -66,6 +70,7 @@ import {
   pingRemoteHost,
   pollRemotePairRequest,
   RemoteGatewayHttpError,
+  requestManagedHost,
   requestRemotePairing,
   type DeviceLabels,
   type InferenceTarget,
@@ -75,6 +80,20 @@ import {
   type RemotePairRequestStatusResponse,
   type RemotePingResponse,
 } from './gateway.js';
+import {
+  engineOffMessage,
+  engineOffReason,
+  type HostControlOutcome,
+  hostControlTimeoutMs,
+  type HostEngineOff,
+  isMutation,
+  isReason,
+  manageRoute,
+  manageRuntimeCall,
+  manageTakesBody,
+  parseManageRequest,
+  projectManageReply,
+} from './manage.js';
 import {
   listLocalLanAddresses,
   MdnsAdvertiser,
@@ -127,7 +146,6 @@ const DEFAULT_PAIR_TIMEOUT_MS = 5_000;
 const MAX_PAIR_BUDGET_MS = 25_000;
 const MAX_PAIR_CANDIDATES = 8;
 const MAX_HOST_NAME_LENGTH = 128;
-const HOST_TELEMETRY_TIMEOUT_MS = 5_000;
 const MAX_ENGINE_SERIES_BUCKETS = 2000;
 /** The host answers a long-poll at the wait cap; this covers TLS setup on top. */
 const PAIR_REQUEST_POLL_SLACK_MS = 10_000;
@@ -142,6 +160,13 @@ const MAX_OUTGOING_PAIR_ID_LENGTH = 256;
 const MAX_CLOUDFLARE_ACCOUNT_ID_LENGTH = 256;
 /** A connection that stays up asks its host again for its Name and relay once the last ask is this old. */
 const HOST_REFRESH_MS = 60_000;
+/** `REMOTE_HOST_API_MS` and `REMOTE_ENGINE_START_WAIT_MS` of the dashboard, which MAIN reads for types only. */
+export const HOST_API_TIMEOUT_MS = 25_000;
+export const ENGINE_START_WAIT_MS = 90_000;
+const ENGINE_START_POLL_MS = 1_000;
+/** The host answers a start before its supervisor takes it, so a `failed` this early is the state of before the start. */
+const ENGINE_START_SETTLE_MS = 3_000;
+const MAX_HOST_MESSAGE_CHARS = 500;
 
 const STATUS_BY_CODE: Readonly<Record<ApiErrorCode, number>> = {
   E_BAD_REQUEST: 400,
@@ -171,6 +196,8 @@ export interface RemoteManagerOptions {
   remoteDir: string;
   secretBox: SecretBox;
   getInferenceTarget: () => InferenceTarget | null;
+  /** This device's own engine while {@link getInferenceTarget} answers null, as paired devices are told. */
+  getEngineState?: () => HostEngineOff;
   openHostControlPort: () => Promise<RpcPort | null>;
   attachRemoteControlRenderer: (connector: ExternalRendererConnector) => void;
   restoreLocalRenderer: () => void;
@@ -239,12 +266,28 @@ function okResponse(body: unknown, status = 200): ApiResponse {
   return { ok: true, status, body };
 }
 
-function failResponse(code: ApiErrorCode, message: string): ApiResponse {
-  return { ok: false, code, status: STATUS_BY_CODE[code], message };
+function failResponse(
+  code: ApiErrorCode,
+  message: string,
+  reason?: RemoteHostApiReason | RemoteEngineOffReason,
+): ApiResponse {
+  return { ok: false, code, status: STATUS_BY_CODE[code], message, ...(reason !== undefined ? { reason } : {}) };
+}
+
+function isApiErrorCode(value: unknown): value is ApiErrorCode {
+  return typeof value === 'string' && Object.hasOwn(STATUS_BY_CODE, value);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function readApiResponse(value: unknown): ApiResponse | null {
+  if (!isRecord(value) || typeof value.status !== 'number') return null;
+  const { status, code, message, reason } = value;
+  if (value.ok === true) return { ok: true, status, body: value.body };
+  if (value.ok !== false || !isApiErrorCode(code) || typeof message !== 'string') return null;
+  return { ok: false, code, status, message, ...(typeof reason === 'string' ? { reason } : {}) };
 }
 
 function isValidHostMode(value: unknown): value is HostSharingMode {
@@ -275,9 +318,18 @@ function isOutgoingPairPolling(status: OutgoingPairStatus): boolean {
   return status === 'waiting' || status === 'approved';
 }
 
-function sleep(ms: number): Promise<void> {
+/** Ends early, and never rejects, once `signal` aborts. */
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
-    setTimeout(resolve, ms).unref();
+    const done = (): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    timer.unref();
+    signal?.addEventListener('abort', done);
+    if (signal?.aborted === true) done();
   });
 }
 
@@ -707,9 +759,13 @@ function parseConnectPayload(
   if (body.hostId !== undefined && typeof body.hostId !== 'string') {
     return { ok: false, message: 'Field "hostId" must be a string.' };
   }
+  if (body.startEngine !== undefined && body.startEngine !== true) {
+    return { ok: false, message: 'Field "startEngine" must be true or absent.' };
+  }
   const payload: ConnectRemoteRequest = {
     mode: body.mode,
     ...(body.hostId !== undefined ? { hostId: body.hostId } : {}),
+    ...(body.startEngine !== undefined ? { startEngine: body.startEngine } : {}),
   };
   return { ok: true, payload };
 }
@@ -718,7 +774,7 @@ function parseConnectPayload(
  * Translate a local `/api/remote/*` {@link ApiCall} into a typed
  * {@link RemoteActionRequest} and invoke `handleAction`.
  *
- * Covers the exact 15 local remote routes:
+ * Covers the exact local remote routes:
  * - `GET    /api/remote/state`
  * - `PUT    /api/remote/host`
  * - `POST   /api/remote/host/pair/start`
@@ -733,6 +789,9 @@ function parseConnectPayload(
  * - `POST   /api/remote/pair/request/clear`
  * - `POST   /api/remote/hosts/manual`
  * - `DELETE /api/remote/hosts/:id`
+ * - `GET    /api/remote/hosts/:id/{host,models,catalog,catalog/updates,downloads}`
+ * - `POST   /api/remote/hosts/:id/{downloads,engine/start,engine/stop}`
+ * - `DELETE /api/remote/hosts/:id/downloads/:jobId`
  * - `POST   /api/remote/connect`
  * - `POST   /api/remote/host/cloudflare/{set-up,token,sign-in,retry,pick-account,cancel}`
  * - `DELETE /api/remote/host/cloudflare`
@@ -872,6 +931,32 @@ export async function dispatchLocalRemoteCall(
     const decoded = decodePathParam(segs[3]!);
     if (!decoded.ok) return decoded.response;
     return await handleAction({ action: 'forget-host', hostId: decoded.value });
+  }
+
+  // /api/remote/hosts/:id/... is the list of `manage.ts`, matched on the path as it came.
+  if (segs.length >= 5 && segs[2] === 'hosts') {
+    const prefix = `/api/remote/hosts/${segs[3]!}/`;
+    const path = call.path.startsWith(prefix) ? call.path.slice(prefix.length) : '';
+    const route = manageRoute(method, path);
+    if (route === 'not-found') return failResponse('E_NOT_FOUND', `No route matches ${method} ${pathname}`);
+    if (route === 'method-not-allowed') {
+      return failResponse('E_METHOD_NOT_ALLOWED', `Method ${method} not allowed for ${pathname}`);
+    }
+    const decoded = decodePathParam(segs[3]!);
+    if (!decoded.ok) return decoded.response;
+    if (call.bodyError !== undefined) return failResponse('E_BAD_REQUEST', call.bodyError);
+    // The page's client sends `{}` or null for no body, which the local route takes too.
+    const bare = isRecord(call.body) ? Object.keys(call.body).length === 0 : (call.body ?? null) === null;
+    const parsed = parseManageRequest(method, path, bare ? undefined : call.body);
+    if (parsed === null) {
+      return failResponse(
+        'E_BAD_REQUEST',
+        manageTakesBody(method, path)
+          ? 'The request body must be exactly { "slug": string }.'
+          : 'This call takes no request body.',
+      );
+    }
+    return await handleAction({ action: 'host-api', hostId: decoded.value, ...parsed });
   }
 
   // POST /api/remote/connect
@@ -1102,18 +1187,21 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   let activePqGroup: string | null = null;
   let activeError: string | null = null;
   let activeLocalProxyUrl: string | null = null;
+  let activeEngineOff: RemoteEngineOffReason | null = null;
 
   let connectGeneration = 0;
   /** Bumped by each `connect` request as it arrives, before it queues: a later one supersedes a token read. */
   let connectRequests = 0;
   /** The token read the latest connect waits on, outside the connect queue. */
   let tokenRead: { payload: ConnectRemoteRequest; link: RemoteTokenLink; stop: AbortController } | null = null;
+  /** Ends the wait of the latest connect for its host's engine, outside the connect queue too. */
+  let engineStart: { hostId: string; stop: AbortController } | null = null;
   let hostOpChain: Promise<void> = Promise.resolve();
   let connectOpChain: Promise<void> = Promise.resolve();
   let discoveryOpChain: Promise<void> = Promise.resolve();
 
   interface PendingHostTelemetryCall {
-    resolve: (value: unknown) => void;
+    resolve: (outcome: HostControlOutcome) => void;
     timer: ReturnType<typeof setTimeout>;
   }
 
@@ -1124,22 +1212,11 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   let hostTelemetryGeneration = 0;
   const hostTelemetryPending = new Map<number, PendingHostTelemetryCall>();
 
-  const isAllowedHostTelemetryPath = (path: string): boolean => {
-    if (path === '/api/runtime/live') return true;
-    if (!path.startsWith('/api/runtime/series?')) return false;
-    try {
-      const parsed = new URL(path, 'http://localhost');
-      return parsed.origin === 'http://localhost' && parsed.pathname === '/api/runtime/series';
-    } catch {
-      return false;
-    }
-  };
-
   const drainPendingHostTelemetry = (): void => {
     for (const [callId, entry] of Array.from(hostTelemetryPending.entries())) {
       hostTelemetryPending.delete(callId);
       clearTimeout(entry.timer);
-      entry.resolve(null);
+      entry.resolve({ kind: 'no-answer' });
     }
   };
 
@@ -1205,12 +1282,8 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
               if (entry === undefined) return;
               hostTelemetryPending.delete(data.id);
               clearTimeout(entry.timer);
-              const resp = data.response;
-              if (isRecord(resp) && resp.ok === true) {
-                entry.resolve(resp.body);
-              } else {
-                entry.resolve(null);
-              }
+              const response = readApiResponse(data.response);
+              entry.resolve(response === null ? { kind: 'no-answer' } : { kind: 'answered', response });
             },
             onClose(): void {
               if (hostTelemetryPort === opened) {
@@ -1250,17 +1323,20 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     return openPromise;
   };
 
-  const requestHostControlApi = async (path: string): Promise<unknown> => {
-    if (!isAllowedHostTelemetryPath(path)) {
-      return null;
-    }
+  /** One call to this device's own runtime for a paired device, over the port the telemetry reads share. */
+  const requestHostControlApi = async (
+    call: ApiCall,
+    stillAllowed: () => boolean = () => true,
+  ): Promise<HostControlOutcome> => {
+    const timeoutMs = hostControlTimeoutMs(call);
+    if (timeoutMs === null) return { kind: 'not-sent' };
     const port = await ensureHostTelemetryPort();
-    if (port === null || disposed || hostTelemetryPort !== port) {
-      return null;
+    if (port === null || disposed || hostTelemetryPort !== port || !stillAllowed()) {
+      return { kind: 'not-sent' };
     }
 
     const id = hostTelemetryNextId++;
-    return await new Promise<unknown>((resolve) => {
+    return await new Promise<HostControlOutcome>((resolve) => {
       const timer = setTimeout(() => {
         const entry = hostTelemetryPending.get(id);
         if (entry === undefined) return;
@@ -1272,13 +1348,13 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         } catch {
           // Best-effort cancellation on timeout.
         }
-        entry.resolve(null);
-      }, HOST_TELEMETRY_TIMEOUT_MS);
+        entry.resolve({ kind: 'no-answer' });
+      }, timeoutMs);
       timer.unref();
 
       hostTelemetryPending.set(id, { resolve, timer });
       try {
-        port.postMessage({ kind: 'call', id, call: { method: 'GET', path } });
+        port.postMessage({ kind: 'call', id, call });
       } catch {
         const entry = hostTelemetryPending.get(id);
         if (entry !== undefined) {
@@ -1286,9 +1362,14 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
           clearTimeout(entry.timer);
         }
         closeHostTelemetryPort();
-        resolve(null);
+        resolve({ kind: 'not-sent' });
       }
     });
+  };
+
+  const readHostTelemetry = async (path: string): Promise<unknown> => {
+    const outcome = await requestHostControlApi({ method: 'GET', path });
+    return outcome.kind === 'answered' && outcome.response.ok ? outcome.response.body : null;
   };
 
   const HOST_MODE_RANK: Readonly<Record<HostSharingMode, number>> = {
@@ -1524,6 +1605,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         pqGroup: activePqGroup,
         error: activeError,
         localProxyUrl: activeLocalProxyUrl,
+        ...(activeEngineOff !== null ? { engineOff: activeEngineOff } : {}),
       },
       discovered,
       savedHosts: store.listSavedHosts().map((saved) => ({
@@ -1661,6 +1743,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       return { ok: false, error: 'Remote manager is not initialized.' };
     }
 
+    const getOwnEngineState = opts.getEngineState;
     const gw = createRemoteGateway({
       identity,
       store: createObservedGatewayStore(store),
@@ -1669,15 +1752,19 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       port: listenPort,
       host: bindHost,
       getInferenceTarget: opts.getInferenceTarget,
+      ...(getOwnEngineState !== undefined
+        ? { getEngineState: () => (activeMode === 'remote-engine' ? 'remote-engine' : getOwnEngineState()) }
+        : {}),
+      callRuntime: (request, stillAllowed) => requestHostControlApi(manageRuntimeCall(request), stillAllowed),
       openControlPort: opts.openHostControlPort,
-      getEngineLive: () => requestHostControlApi('/api/runtime/live'),
+      getEngineLive: () => readHostTelemetry('/api/runtime/live'),
       getEngineSeries: ({ from, to, bucketMs }) => {
         const qs = new URLSearchParams({
           from: String(from),
           to: String(to),
           bucketMs: String(bucketMs),
         }).toString();
-        return requestHostControlApi(`/api/runtime/series?${qs}`);
+        return readHostTelemetry(`/api/runtime/series?${qs}`);
       },
       onConnectionsChange: () => {
         if (gateway === gw) {
@@ -1773,6 +1860,25 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     activePqGroup = null;
     activeError = null;
     activeLocalProxyUrl = null;
+    activeEngineOff = null;
+  };
+
+  /** A Remote Engine that the app start could not resume stays the chosen one, with why it is not up. */
+  const showResumeFailure = (
+    saved: SavedRemoteHost,
+    address: string,
+    message: string,
+    engineOff: RemoteEngineOffReason | null,
+  ): void => {
+    activeMode = 'remote-engine';
+    activeStatus = 'error';
+    activeHostId = saved.hostId;
+    activeHostName = saved.name;
+    activeHostAddress = address;
+    activePqGroup = null;
+    activeError = message;
+    activeLocalProxyUrl = null;
+    activeEngineOff = engineOff;
   };
 
   const followHostReply = async (hostId: string, pairing: number, reply: RemotePingResponse): Promise<void> => {
@@ -1803,21 +1909,151 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     emitState();
   };
 
-  const pingSavedHost = (hostId: string): Promise<void> | null => {
-    if (store === null) return null;
-    const saved = store.getSavedHost(hostId);
-    const token = store.getHostToken(hostId);
+  /** The pinned dial of one call to a paired Portato host, or null when `hostId` is not one this device can call. */
+  const savedHostDial = (
+    hostId: string,
+  ): Pick<
+    Parameters<typeof pingRemoteHost>[0],
+    'host' | 'port' | 'certFingerprint256' | 'deviceToken' | 'labels' | 'via'
+  > | null => {
+    const saved = store?.getSavedHost(hostId);
+    const token = store?.getHostToken(hostId) ?? null;
     if (saved?.kind !== 'portato' || saved.certFingerprint256 === undefined || token === null) return null;
-    const pairing = pairingOf(hostId);
-    return pingRemoteHost({
+    return {
       host: saved.host,
       port: saved.port,
       certFingerprint256: saved.certFingerprint256,
       deviceToken: token,
       labels: getDeviceLabels(),
-      timeoutMs: pairTimeoutMs,
       via: routeFor(hostId),
-    }).then((reply) => followHostReply(hostId, pairing, reply));
+    };
+  };
+
+  const pingSavedHost = (hostId: string): Promise<void> | null => {
+    const dial = savedHostDial(hostId);
+    if (dial === null) return null;
+    const pairing = pairingOf(hostId);
+    return pingRemoteHost({ ...dial, timeoutMs: pairTimeoutMs }).then((reply) =>
+      followHostReply(hostId, pairing, reply),
+    );
+  };
+
+  const savedHostName = (hostId: string): string => store?.getSavedHost(hostId)?.name ?? 'the host';
+
+  const notPaired = (hostName: string): ApiResponse =>
+    failResponse(
+      'E_FORBIDDEN',
+      `${hostName} no longer accepts this ${deviceKindNoun(deviceKind)}. Pair them again.`,
+      'not-paired',
+    );
+
+  const unknownOutcome = (hostName: string): ApiResponse =>
+    failResponse('E_TIMEOUT', `${hostName} did not answer in time. The change may have been made.`, 'outcome-unknown');
+
+  /** The host's refusal of a `/remote/manage/*` call, for a page of this device. */
+  const hostApiRefusal = (
+    hostName: string,
+    request: RemoteHostApiRequest,
+    status: number,
+    parsed: unknown,
+  ): ApiResponse => {
+    const error = isRecord(parsed) && isRecord(parsed.error) ? parsed.error : {};
+    const code = isApiErrorCode(error.code) ? error.code : null;
+    // Only a host that knows the route gives a code with it: the runtime's own 404 is for a download that is gone.
+    if ((status === 404 || status === 405) && code === null) {
+      return failResponse(
+        'E_UNAVAILABLE',
+        `Update Portato on ${hostName} to manage its engine from here.`,
+        'host-too-old',
+      );
+    }
+    if (status === 401) return notPaired(hostName);
+    if (status === 403 && code === null) {
+      return failResponse('E_FORBIDDEN', `${hostName} is not sharing right now.`, 'sharing-off');
+    }
+    if (status === 429) {
+      return failResponse('E_UNAVAILABLE', `${hostName} is busy. Try again in a moment.`, 'host-busy');
+    }
+    if (error.type === 'outcome_unknown' || (status === 502 && isMutation(request))) {
+      return unknownOutcome(hostName);
+    }
+    if (error.type === 'panel_unavailable') {
+      return failResponse(
+        'E_UNAVAILABLE',
+        `Portato on ${hostName} is not ready. Try again in a moment.`,
+        'host-not-ready',
+      );
+    }
+    if (error.reason === 'remote-engine-active') {
+      return failResponse(
+        'E_CONFLICT',
+        engineOffMessage('host-uses-remote-engine', hostName),
+        'host-uses-remote-engine',
+      );
+    }
+    const message =
+      error.reason === 'models-dir-unavailable'
+        ? `The models folder on ${hostName} is not available. Connect its disk, then try again.`
+        : typeof error.message === 'string' &&
+            error.message.length > 0 &&
+            error.message.length <= MAX_HOST_MESSAGE_CHARS
+          ? error.message
+          : `${hostName} refused this (HTTP ${String(status)}).`;
+    const answer = failResponse(code ?? 'E_UNAVAILABLE', message);
+    return !answer.ok && isReason(error.reason) ? { ...answer, reason: error.reason } : answer;
+  };
+
+  /** One call to a saved Portato host about its engine and models, connected or not. */
+  const callManagedHost = async (
+    hostId: string,
+    request: RemoteHostApiRequest,
+    signal?: AbortSignal,
+  ): Promise<ApiResponse> => {
+    const saved = store?.getSavedHost(hostId);
+    if (saved === undefined) return failResponse('E_NOT_FOUND', `Saved host "${hostId}" not found.`);
+    if (saved.kind !== 'portato') {
+      return failResponse('E_BAD_REQUEST', `${saved.name} is not a Portato device, so it cannot be managed from here.`);
+    }
+    const dial = savedHostDial(hostId);
+    if (dial === null) {
+      return failResponse('E_FORBIDDEN', 'Saved device token is missing; please pair again.', 'not-paired');
+    }
+
+    let sent = false;
+    let answer: Awaited<ReturnType<typeof requestManagedHost>>;
+    try {
+      answer = await requestManagedHost({
+        ...dial,
+        request,
+        timeoutMs: HOST_API_TIMEOUT_MS,
+        onSend: () => {
+          sent = true;
+        },
+        ...(signal !== undefined ? { signal } : {}),
+      });
+    } catch (err) {
+      const hostName = savedHostName(hostId);
+      if (sent && isMutation(request)) return unknownOutcome(hostName);
+      return failResponse('E_UNAVAILABLE', `Could not reach ${hostName}: ${errorMessage(err)}`, 'host-unreachable');
+    }
+
+    const hostName = savedHostName(hostId);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(answer.body.toString('utf8'));
+    } catch {
+      parsed = null;
+    }
+    if (answer.statusCode < 200 || answer.statusCode >= 300) {
+      return hostApiRefusal(hostName, request, answer.statusCode, parsed);
+    }
+    const body = projectManageReply(request, parsed);
+    if (body === null) {
+      return isMutation(request)
+        ? unknownOutcome(hostName)
+        : failResponse('E_UNAVAILABLE', `${hostName} gave an answer this ${deviceKindNoun(deviceKind)} cannot read.`);
+    }
+    return okResponse(body, answer.statusCode);
   };
 
   const refreshSavedHostName = (hostId: string): void => {
@@ -1876,7 +2112,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     gen: number,
     persistPreference: boolean,
     isBootResume: boolean,
-  ): Promise<{ ok: true } | { ok: false; code: ApiErrorCode; message: string }> => {
+  ): Promise<{ ok: true } | { ok: false; code: ApiErrorCode; message: string; engineOff?: RemoteEngineOffReason }> => {
     if (store === null) {
       return { ok: false, code: 'E_UNAVAILABLE', message: 'Remote manager is not initialized.' };
     }
@@ -1936,6 +2172,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
           activePqGroup = update.pqGroup;
           activeError = update.error;
           activeLocalProxyUrl = update.localUrl;
+          activeEngineOff = update.engineOff;
           emitState();
           if (recovered) refreshSavedHostName(savedHost.hostId);
         },
@@ -1943,14 +2180,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     } catch (err) {
       const msg = errorMessage(err);
       if (isBootResume) {
-        activeMode = 'remote-engine';
-        activeStatus = 'error';
-        activeHostId = savedHost.hostId;
-        activeHostName = savedHost.name;
-        activeHostAddress = displayAddress;
-        activePqGroup = null;
-        activeError = msg;
-        activeLocalProxyUrl = null;
+        showResumeFailure(savedHost, displayAddress, msg, null);
         emitState();
       }
       return { ok: false, code: 'E_BAD_REQUEST', message: msg };
@@ -1962,22 +2192,21 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       await proxy.start({ deferPublish: true });
     } catch (err) {
       const msg = errorMessage(err);
+      const engineOff = err instanceof RemoteEngineOffError ? err.reason : null;
       await proxy.stop().catch(() => {});
       if (disposed || gen !== connectGeneration) {
         return { ok: false, code: 'E_CONFLICT', message: 'Connection request was superseded.' };
       }
       if (isBootResume) {
-        activeMode = 'remote-engine';
-        activeStatus = 'error';
-        activeHostId = savedHost.hostId;
-        activeHostName = savedHost.name;
-        activeHostAddress = displayAddress;
-        activePqGroup = null;
-        activeError = msg;
-        activeLocalProxyUrl = null;
+        showResumeFailure(savedHost, displayAddress, msg, engineOff);
         emitState();
       }
-      return { ok: false, code: 'E_UNAVAILABLE', message: msg };
+      return {
+        ok: false,
+        code: 'E_UNAVAILABLE',
+        message: msg,
+        ...(engineOff !== null ? { engineOff } : {}),
+      };
     }
 
     if (disposed || gen !== connectGeneration) {
@@ -2014,14 +2243,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         return { ok: false, code: 'E_CONFLICT', message: 'Connection request was superseded.' };
       }
       if (isBootResume) {
-        activeMode = 'remote-engine';
-        activeStatus = 'error';
-        activeHostId = savedHost.hostId;
-        activeHostName = savedHost.name;
-        activeHostAddress = displayAddress;
-        activePqGroup = null;
-        activeError = msg;
-        activeLocalProxyUrl = null;
+        showResumeFailure(savedHost, displayAddress, msg, null);
         emitState();
       }
       return { ok: false, code: 'E_UNAVAILABLE', message: msg };
@@ -2052,6 +2274,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     activePqGroup = snap.pqGroup;
     activeError = snap.error;
     activeLocalProxyUrl = snap.localUrl;
+    activeEngineOff = snap.engineOff;
     emitState();
 
     if (wasRemoteControl) {
@@ -3224,6 +3447,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       disconnectPersistError = await disconnectToLocalInternal();
     }
 
+    if (engineStart?.hostId === trimmed) engineStart.stop.abort();
     nextPairing(trimmed);
     hostForgets.set(trimmed, forgetsOf(trimmed) + 1);
     try {
@@ -3284,7 +3508,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       if (!engineToken.ok) return engineToken.response;
       const res = await startRemoteEngineForHost(savedHost, engineToken.token, gen, true, false);
       if (!res.ok) {
-        return failResponse(res.code, res.message);
+        return failResponse(res.code, res.message, res.engineOff);
       }
       return okResponse(getState());
     }
@@ -3394,6 +3618,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
     activePqGroup = finalStatus?.pqGroup ?? PQ_TLS_GROUP;
     activeError = finalStatus?.error ?? null;
     activeLocalProxyUrl = null;
+    activeEngineOff = null;
 
     const nextState = getState();
     bridge.pushLocalRemoteState(nextState);
@@ -3405,6 +3630,81 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   };
 
   /**
+   * Starts the engine of the Portato host a `connect` names and waits until it serves; null to go on and connect. It
+   * waits outside the connect queue, as a token read does, so a later connect, a Forget and a quit end the wait.
+   */
+  const startHostEngine = async (payload: ConnectRemoteRequest, request: number): Promise<ApiResponse | null> => {
+    const hostId = typeof payload.hostId === 'string' ? payload.hostId.trim() : '';
+    const saved = store?.getSavedHost(hostId);
+    if (payload.startEngine !== true || payload.mode !== 'remote-engine' || (saved && saved.kind !== 'portato')) {
+      return failResponse('E_BAD_REQUEST', 'Field "startEngine" is for a Remote Engine connect to a Portato device.');
+    }
+    // `handleConnect` answers for a host that is missing or has no token.
+    if (saved === undefined || savedHostDial(hostId) === null) return null;
+
+    const stop = new AbortController();
+    engineStart = { hostId, stop };
+    const superseded = (): boolean => disposed || request !== connectRequests || stop.signal.aborted;
+    const supersededAnswer = (): ApiResponse => failResponse('E_CONFLICT', 'Connection request was superseded.');
+    const off = (reason: RemoteEngineOffReason): ApiResponse =>
+      failResponse('E_UNAVAILABLE', engineOffMessage(reason, savedHostName(hostId)), reason);
+    try {
+      const before = await pingForEngine(hostId);
+      if (superseded()) return supersededAnswer();
+      if (before !== null && 'refused' in before) return before.refused;
+      if (before?.running === true) return null;
+
+      const started = await callManagedHost(hostId, { method: 'POST', path: 'engine/start' }, stop.signal);
+      if (superseded()) return supersededAnswer();
+      if (!started.ok) {
+        if (started.reason === 'host-uses-remote-engine') return off('host-uses-remote-engine');
+        // A start whose answer was lost may still have been made: the pings below tell.
+        if (started.reason !== 'outcome-unknown') return started;
+      }
+
+      const startedAt = performance.now();
+      let reason: RemoteEngineOffReason = 'engine-starting';
+      let sawStarting = false;
+      for (;;) {
+        await sleep(ENGINE_START_POLL_MS, stop.signal);
+        if (superseded()) return supersededAnswer();
+        if (store?.getSavedHost(hostId) === undefined) {
+          return failResponse('E_NOT_FOUND', `Saved host "${hostId}" not found.`);
+        }
+        const now = await pingForEngine(hostId);
+        if (superseded()) return supersededAnswer();
+        if (now !== null && 'refused' in now) return now.refused;
+        if (now?.running === true) return null;
+        const waited = performance.now() - startedAt;
+        if (now !== null) {
+          reason = now.reason;
+          if (reason === 'engine-starting') sawStarting = true;
+          else if (sawStarting || (reason !== 'engine-stopped' && waited >= ENGINE_START_SETTLE_MS)) return off(reason);
+        }
+        if (waited >= ENGINE_START_WAIT_MS) return off(reason);
+      }
+    } finally {
+      if (engineStart?.stop === stop) engineStart = null;
+    }
+  };
+
+  /** What a ping says of a host's engine; null when no answer came, which a wait may outlast. */
+  const pingForEngine = async (
+    hostId: string,
+  ): Promise<{ running: boolean; reason: RemoteEngineOffReason } | { refused: ApiResponse } | null> => {
+    const dial = savedHostDial(hostId);
+    if (dial === null) return null;
+    try {
+      const reply = await pingRemoteHost({ ...dial, timeoutMs: pairTimeoutMs });
+      return { running: reply.engineRunning, reason: engineOffReason(reply.engine) };
+    } catch (err) {
+      return err instanceof RemoteGatewayHttpError && err.statusCode === 401
+        ? { refused: notPaired(savedHostName(hostId)) }
+        : null;
+    }
+  };
+
+  /**
    * A connect, in arrival order. A server whose token is linked has it read from 1Password outside the connect queue,
    * again whenever the link moved meanwhile, all within one 2-minute wait from arrival, so a wait for Touch ID holds no
    * Forget or other connect behind it; a connect request that arrives meanwhile supersedes this one, which then sends
@@ -3413,6 +3713,11 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
   const handleConnectRequest = async (payload: ConnectRemoteRequest): Promise<ApiResponse> => {
     const request = ++connectRequests;
     tokenRead?.stop.abort();
+    engineStart?.stop.abort();
+    if (payload.startEngine !== undefined) {
+      const refused = await startHostEngine(payload, request);
+      if (refused !== null) return refused;
+    }
     const until = performance.now() + TOKEN_LINK_WAIT_MS;
     let early: LinkedTokenRead | null = null;
     for (;;) {
@@ -3426,7 +3731,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       }
       const read = early;
       const answer = await enqueueConnectOp(async () => {
-        if (read !== null && (disposed || request !== connectRequests)) {
+        if ((read !== null || payload.startEngine !== undefined) && (disposed || request !== connectRequests)) {
           return failResponse('E_CONFLICT', 'Connection request was superseded.');
         }
         return handleConnect(payload, read);
@@ -3493,6 +3798,14 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
 
         case 'connect':
           return await handleConnectRequest(request.payload);
+
+        case 'host-api': {
+          const parsed = parseManageRequest(request.method, request.path, 'body' in request ? request.body : undefined);
+          if (parsed === null || typeof request.hostId !== 'string') {
+            return failResponse('E_BAD_REQUEST', 'This call cannot be sent to a paired device.');
+          }
+          return await callManagedHost(request.hostId, parsed);
+        }
 
         case 'remote-engine-live': {
           if (activeMode !== 'remote-engine') {
@@ -3777,25 +4090,11 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
               try {
                 const res = await startRemoteEngineForHost(savedHost, token, gen, false, true);
                 if (!res.ok && !disposed && gen === connectGeneration) {
-                  activeMode = 'remote-engine';
-                  activeStatus = 'error';
-                  activeHostId = savedHost.hostId;
-                  activeHostName = savedHost.name;
-                  activeHostAddress = fallbackAddress;
-                  activePqGroup = null;
-                  activeError = res.message;
-                  activeLocalProxyUrl = null;
+                  showResumeFailure(savedHost, fallbackAddress, res.message, res.engineOff ?? null);
                 }
               } catch (err) {
                 if (!disposed && gen === connectGeneration) {
-                  activeMode = 'remote-engine';
-                  activeStatus = 'error';
-                  activeHostId = savedHost.hostId;
-                  activeHostName = savedHost.name;
-                  activeHostAddress = fallbackAddress;
-                  activePqGroup = null;
-                  activeError = errorMessage(err);
-                  activeLocalProxyUrl = null;
+                  showResumeFailure(savedHost, fallbackAddress, errorMessage(err), null);
                 }
               }
             }
@@ -3846,6 +4145,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
         pqGroup: activePqGroup,
         modelsCount: 0,
         error: activeError,
+        engineOff: activeEngineOff,
       };
     },
 
@@ -3878,6 +4178,7 @@ export function createRemoteManager(opts: RemoteManagerOptions): RemoteManager {
       disposed = true;
       connectGeneration += 1;
       tokenRead?.stop.abort();
+      engineStart?.stop.abort();
       clearPairingTimer();
       if (pairRequestTimer !== null) {
         clearTimeout(pairRequestTimer);

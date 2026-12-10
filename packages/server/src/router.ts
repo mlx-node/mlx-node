@@ -8,12 +8,14 @@ import type { AudioService } from './audio-service.js';
 import { handleMemoryRelease, type MemoryReleaseAnswer } from './endpoints/memory-release.js';
 import { handleCountMessageTokens } from './endpoints/messages-count-tokens.js';
 import { handleCreateMessage } from './endpoints/messages.js';
-import { handleListModels, handleUnloadModels, listedFamily } from './endpoints/models.js';
+import { handleListModels, handleRefreshModels, handleUnloadModels, listedFamily } from './endpoints/models.js';
 import { handleCreateResponse } from './endpoints/responses.js';
 import { handleSystemOne } from './endpoints/systemone.js';
 import {
+  modelNotFoundText,
   sendAnthropicBadRequest,
   sendAnthropicMethodNotAllowed,
+  sendAnthropicNotFound,
   sendBadRequest,
   sendMethodNotAllowed,
   sendNotFound,
@@ -199,6 +201,8 @@ export interface RouteExtras {
   releaseMemory?: () => Promise<MemoryReleaseAnswer>;
   /** Backs `POST /v1/models/unload`; the route answers 404 without it. */
   unloadModels?: () => Promise<string[]>;
+  /** Backs `POST /v1/models/refresh`; the route answers 404 without it. */
+  refreshModels?: () => Promise<void>;
   /** See `ServerConfig.bindLoadedModel`. */
   bindLoadedModel?: (name: string) => boolean;
 }
@@ -246,6 +250,23 @@ export async function routeRequest(
     return true;
   };
 
+  // Before the endpoint, which would wait for the load lock to find nothing. A loaded model that left the list still
+  // answers.
+  const rejectEmpty = (body: unknown): boolean => {
+    const name = body && typeof body === 'object' && 'model' in body ? body.model : undefined;
+    if (typeof name !== 'string' || listModels === undefined) return false;
+    if (registry.listSessionRegistries().length > 0 || registry.decisions.list().length > 0) return false;
+    const rows = listModels();
+    if (rows.some((row) => row.task === undefined)) return false;
+    const text =
+      rows.length === 0
+        ? modelNotFoundText(name, listModels)
+        : 'No chat models on this device yet. Download one first.';
+    if (path.startsWith('/v1/messages')) sendAnthropicNotFound(res, text);
+    else sendNotFound(res, text);
+    return true;
+  };
+
   if (path === '/v1/rerank' && extras?.rerank) {
     await extras.rerank.handle(req, res);
     return;
@@ -269,7 +290,8 @@ export async function routeRequest(
       return;
     }
     try {
-      if (rejectAudio(JSON.parse(raw))) return;
+      const parsed: unknown = JSON.parse(raw);
+      if (rejectAudio(parsed) || rejectEmpty(parsed)) return;
     } catch {
       /* The endpoint reports malformed JSON. */
     }
@@ -320,6 +342,16 @@ export async function routeRequest(
     return;
   }
 
+  if (path === '/v1/models/refresh' && extras?.refreshModels) {
+    // No inference request and no load: it takes no slot and never moves the idle sweeper.
+    if (req.method !== 'POST') {
+      sendMethodNotAllowed(res, 'POST');
+      return;
+    }
+    await handleRefreshModels(res, extras.refreshModels, registry, listModels);
+    return;
+  }
+
   if (path === '/v1/responses') {
     if (req.method !== 'POST') {
       sendMethodNotAllowed(res, 'POST');
@@ -337,7 +369,7 @@ export async function routeRequest(
       return;
     }
 
-    if (rejectAudio(body)) return;
+    if (rejectAudio(body) || rejectEmpty(body)) return;
     await handleCreateResponse(
       res,
       body,
@@ -371,7 +403,7 @@ export async function routeRequest(
       return;
     }
 
-    if (rejectAudio(body)) return;
+    if (rejectAudio(body) || rejectEmpty(body)) return;
     await handleCountMessageTokens(
       res,
       body,
@@ -402,7 +434,7 @@ export async function routeRequest(
       return;
     }
 
-    if (rejectAudio(body)) return;
+    if (rejectAudio(body) || rejectEmpty(body)) return;
     await handleCreateMessage(
       res,
       body,

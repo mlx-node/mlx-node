@@ -441,7 +441,7 @@ describe('TitleBar HostSwitcher', () => {
     await waitFor(() => (dialog.textContent ?? '').includes('MacBook Pro wants to pair'));
     expect(dialog.textContent).toContain('192.168.1.77 · 1 of 2');
 
-    await act(async () => byRole(dialog, 'button', 'Inference only')!.click());
+    await act(async () => byRole(dialog, 'button', 'Engine only')!.click());
     await act(async () => byRole(dialog, 'button', 'Approve')!.click());
     await waitFor(() =>
       calls.some((call) => call.method === 'POST' && call.path === '/api/remote/host/pair/requests/req-1/approve'),
@@ -462,7 +462,7 @@ describe('TitleBar HostSwitcher', () => {
       api!.emitLive({ type: 'remote', state: paired });
     });
     await waitFor(() => (document.body.textContent ?? '').includes('MacBook Pro is paired'));
-    expect(document.body.textContent).toContain('Inference only');
+    expect(document.body.textContent).toContain('Engine only');
   });
 });
 
@@ -1176,7 +1176,7 @@ describe('Host-scoped Chat/Work drafts & Work folder isolation', () => {
 });
 
 describe('Engine control in Remote Engine mode', () => {
-  it('disables local Start engine button while remote-engine mode is active and re-enables it in local mode', async () => {
+  it('shows no local Start engine button while remote-engine mode is active, and shows it again in local mode', async () => {
     const calls: ApiCall[] = [];
     const remoteEngineState = makeRemoteState({
       active: {
@@ -1232,18 +1232,12 @@ describe('Engine control in Remote Engine mode', () => {
         api!.emitLive({ type: 'runtime', snapshot: stoppedSnapshot });
         api!.emitLive({ type: 'remote', state: remoteEngineState });
       });
-      return byRole(page!.container, 'button', ENGINE.control.start) !== null;
+      return page!.text().includes('The engine on Mac Studio is not running');
     });
-
-    const startBtn = byRole(page.container, 'button', ENGINE.control.start) as HTMLButtonElement;
-    expect(startBtn.disabled).toBe(true);
-
-    // Clicking the disabled Start button must not issue POST /api/engine/start.
-    await act(async () => startBtn.click());
-    expect(calls.filter((call) => call.method === 'POST' && call.path === '/api/engine/start')).toHaveLength(0);
+    expect(byRole(page.container, 'button', ENGINE.control.start)).toBeNull();
 
     // Switching back to local mode clears the previous remote snapshot until the local snapshot arrives,
-    // then re-enables Start engine and allows starting the local engine.
+    // then Start engine starts the local engine.
     act(() => {
       api!.emitLive({ type: 'remote', state: localState });
       api!.emitLive({ type: 'runtime', snapshot: stoppedSnapshot });
@@ -1352,7 +1346,7 @@ describe('Engine control in Remote Engine mode', () => {
       api!.emitLive({ type: 'remote', state: studioConnected });
       api!.emitLive({ type: 'runtime', snapshot: live({ status: 'stopped', supervisor: null, processes: [] }) });
     });
-    await waitFor(() => engineRegionText().includes('Inference is not running on Mac Studio.'));
+    await waitFor(() => engineRegionText().includes('The engine on Mac Studio is not running.'));
     expect(engineRegionText()).toContain('Remote · Mac Studio');
     expect(engineRegionText()).not.toContain('Start it on the Engine page.');
 

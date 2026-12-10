@@ -6,7 +6,6 @@ import { Placeholder } from '../../components/arc-x/placeholder/placeholder';
 import { Alert } from '../../components/arc/alert/alert';
 import { Button } from '../../components/arc/button/button';
 import { showMeHowAction, useShowMeHow } from '../../components/onepassword-switch-guide';
-import { DashboardApiError } from '../../lib/api';
 import { errMessage } from '../../lib/errors';
 import {
   activeHostKind,
@@ -15,6 +14,7 @@ import {
   type DiscoveredPeer,
   useRemoteState,
 } from '../../lib/remote';
+import { errorReason, isSupersededStart, toastConnectProblem } from '../../lib/remote-engine';
 import { toast } from '../../lib/toast';
 import { PageSection } from '../../shell/page';
 import { RemoteHostSection } from './remote-host';
@@ -104,19 +104,29 @@ export function RemoteSection(): ReactElement {
   const { active } = remote;
   const self = deviceKindNoun(remote.deviceKind);
 
-  const handleConnect = async (mode: ConnectTarget, hostId?: string): Promise<void> => {
+  const handleConnect = async (mode: ConnectTarget, hostId?: string, startEngine = false): Promise<void> => {
+    const host = remote.savedHosts.find((item) => item.hostId === hostId);
     const key = `${mode}:${hostId ?? ''}`;
     if (connectBusyKey !== null) return;
     setConnectBusyKey(key);
     try {
-      await connectRemoteHost(mode === 'local' ? { mode: 'local' } : { mode, hostId });
+      await connectRemoteHost(
+        mode === 'local' ? { mode: 'local' } : { mode, hostId, ...(startEngine ? { startEngine: true } : {}) },
+      );
       await refresh();
+      if (startEngine && host !== undefined) toast.success(`Connected to ${host.name}`);
     } catch (err) {
-      const linkOff = howTo && err instanceof DashboardApiError && err.reason === 'link-off';
-      toast.error('Could not switch connection', {
-        description: errMessage(err),
-        ...(linkOff ? { action: showMeHowAction(() => void handleConnect(mode, hostId)) } : {}),
-      });
+      if (startEngine && isSupersededStart(err)) return;
+      if (host === undefined) {
+        toast.error('Could not switch connection', { description: errMessage(err) });
+      } else if (howTo && errorReason(err) === 'link-off') {
+        toast.error('Could not connect', {
+          description: errMessage(err),
+          action: showMeHowAction(() => void handleConnect(mode, hostId)),
+        });
+      } else {
+        toastConnectProblem(err, host.name, () => handleConnect(mode, hostId, true));
+      }
     } finally {
       setConnectBusyKey(null);
     }

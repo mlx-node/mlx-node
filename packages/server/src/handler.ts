@@ -138,6 +138,8 @@ export interface HandlerOptions {
   listModels?: () => PublicModelEntry[];
   /** Backs `POST /v1/models/unload`: unloads the resident chat models and returns their names. */
   unloadModels?: () => Promise<string[]>;
+  /** Backs `POST /v1/models/refresh`: reads the models on this device again; rejects when it could not. */
+  refreshModels?: () => Promise<void>;
   /**
    * Shared secret required on every route except `/health` and `/v1/health`.
    *
@@ -264,6 +266,7 @@ export function createHandler(
           audio,
           rerank,
           unloadModels,
+          ...(options?.refreshModels !== undefined ? { refreshModels: options.refreshModels } : {}),
           ...(options?.bindLoadedModel !== undefined ? { bindLoadedModel: options.bindLoadedModel } : {}),
           thinkingTokenBudget: options?.thinkingTokenBudget,
           thinkingCycleGuard: options?.thinkingCycleGuard,

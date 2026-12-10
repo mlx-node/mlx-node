@@ -153,6 +153,8 @@ export interface FakeHostOptions {
   launch?: AgentLaunch;
   /** Starts the engine the endpoint names instead of the fake engine (`engine` is then unused). */
   startEngine?: () => Promise<FakeEngine>;
+  /** The `mlx_web` server (default: a script that does not exist, which the fake agent never starts). */
+  webServer?: AgentHostOptions['webServer'];
 }
 
 export interface FakeHost {
@@ -279,7 +281,7 @@ export async function fakeHost(name: string, options: FakeHostOptions = {}): Pro
     providers: options.providers ?? noProviders(),
     clientVersion: '0.0.0-test',
     chatSkills: { help: 'TEST CHAT HELP', web: 'TEST CHAT WEB' },
-    webServer: { command: process.execPath, script: join(root, 'no-server.js') },
+    webServer: options.webServer ?? { command: process.execPath, script: join(root, 'no-server.js') },
     baseEnv: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: userHome, ...options.env },
     agentHome,
     homeDir: userHome,

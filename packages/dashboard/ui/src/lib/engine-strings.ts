@@ -77,7 +77,44 @@ export const ENGINE = {
     cancel: 'Cancel',
     startFailed: 'Could not start the engine',
     stopFailed: 'Could not stop the engine',
-    startDisabledRemoteEngine: 'Using remote engine — switch to This {device} to start the local engine',
+  },
+  noModels: { title: 'No models yet', body: 'Download one to start.', open: 'Open Models' },
+  /** The engine of a paired host. `off` and `startAction` go by `RemoteEngineOffReason`. */
+  host: {
+    off: {
+      'engine-stopped': {
+        title: 'The engine on {host} is not running',
+        body: 'Start it from here, or on its Engine page.',
+      },
+      'engine-failed': { title: 'The engine on {host} could not start', body: 'Its Engine page shows the reason.' },
+      'engine-starting': { title: 'The engine on {host} is starting', body: 'It is ready in a moment.' },
+      'host-uses-remote-engine': {
+        title: "{host} uses another device's engine",
+        body: 'Switch it back to its own engine first.',
+      },
+    },
+    startAction: {
+      'engine-stopped': 'Start engine and connect',
+      'engine-failed': 'Start engine and connect',
+      'engine-starting': 'Connect when ready',
+      'host-uses-remote-engine': null,
+    },
+    state: {
+      'engine-stopped': 'stopped',
+      'engine-failed': 'failed',
+      'engine-starting': 'starting',
+      'host-uses-remote-engine': 'unavailable',
+    },
+    tooOld: { title: 'Update Portato on {host}', body: 'Start its engine on its Engine page, then connect.' },
+    tooOldHere: 'Start it on its Engine page, or update Portato there to start it from here.',
+    connectFailed: 'Could not connect',
+    connecting: 'Starting the engine on {host}…',
+    startFailed: 'Could not start the engine on {host}',
+    stopFailed: 'Could not stop the engine on {host}',
+    confirmTitle: 'Stop the engine on {host}?',
+    confirmBody: '{n} answers are running. The answers of every device that uses this engine stop now.',
+    confirmBodyOne: '1 answer is running. The answers of every device that uses this engine stop now.',
+    confirmBodyUnknown: 'The answers of every device that uses this engine stop now.',
   },
   memory: {
     pools: 'Block pool capacity',

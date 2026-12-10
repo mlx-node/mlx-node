@@ -1,5 +1,3 @@
-import { RerankError } from '@mlx-node/rerank/protocol';
-
 import type { PublicModelEntry } from '../handler.js';
 import type { ModelRegistry } from '../registry.js';
 import type { SwapController } from './swap.js';
@@ -17,23 +15,23 @@ export function withCapabilityModels(
   adapters: CapabilityAdapter[],
   residency: 'capability' | 'single',
 ): SwapController {
-  const byName = new Map<string, CapabilityAdapter>();
-  for (const adapter of adapters)
-    for (const entry of adapter.listModels()) {
-      if (byName.has(entry.id)) throw new Error(`Duplicate model name: ${entry.id}`);
-      byName.set(entry.id, adapter);
-    }
-  const chat = adapters.find((a) => a.kind === 'chat' && a.listModels().length > 0);
+  // Read per call: the adapters' lists change while the host runs.
+  const listing = (name: string): CapabilityAdapter | undefined =>
+    adapters.find((a) => a.listModels().some((entry) => entry.id === name));
+  const chat = adapters.find((a) => a.kind === 'chat');
+  const standIn = (): CapabilityAdapter | undefined =>
+    chat !== undefined && chat.listModels().length > 0 ? chat : undefined;
   return {
     async resolveModel(name) {
-      const adapter = byName.get(name) ?? chat;
-      if (!adapter) throw new RerankError('model_not_found', `Model ${name} not found`, 404);
+      const adapter = listing(name) ?? standIn();
+      // Nothing to bind, and so nothing to unload: the endpoint answers 404.
+      if (adapter === undefined) return;
       if (adapter.hasResident(name)) return;
       if (residency === 'single') for (const other of adapters) if (other !== adapter) await other.disposeAll();
       await adapter.resolveModel(name);
     },
     bindLoadedAlias(name) {
-      if (residency === 'single' || byName.has(name)) return false;
+      if (residency === 'single' || listing(name) !== undefined) return false;
       return chat?.bindLoadedAlias?.(name) ?? false;
     },
     listModels: () => adapters.flatMap((a) => a.listModels()).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),

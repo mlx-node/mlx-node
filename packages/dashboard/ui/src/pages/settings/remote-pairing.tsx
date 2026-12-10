@@ -14,10 +14,10 @@ import styles from './remote-pairing.module.css';
 const WARN_SECONDS = 20;
 
 export function scopeLabel(scope: RemoteScope): string {
-  return scope === 'control' ? 'Full control' : 'Inference only';
+  return scope === 'control' ? 'Full control' : 'Engine only';
 }
 
-/** Full control reads as info, Inference only as neutral, wherever a paired device's access shows. */
+/** Full control reads as info, Engine only as neutral, wherever a paired device's access shows. */
 export function ScopeBadge({ scope }: { scope: RemoteScope }): ReactElement {
   return (
     <Badge size="sm" tone={scope === 'control' ? 'info' : 'neutral'}>

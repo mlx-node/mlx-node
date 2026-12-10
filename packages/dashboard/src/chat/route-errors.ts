@@ -38,6 +38,7 @@ const CODE_OF_FAILURE: Readonly<Record<ChatFailureCode, ApiErrorCode>> = {
   'model-unavailable': 'E_CONFLICT',
   'cwd-mismatch': 'E_CONFLICT',
   'conversation-busy': 'E_CONFLICT',
+  'agent-busy': 'E_CONFLICT',
   'engine-busy': 'E_CONFLICT',
   'engine-lost': 'E_CONFLICT',
   'cwd-invalid': 'E_BAD_REQUEST',
