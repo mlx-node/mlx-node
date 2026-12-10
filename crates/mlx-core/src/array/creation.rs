@@ -265,4 +265,11 @@ impl MxArray {
         // SAFETY: the handle is a live array.
         unsafe { sys::mlx_array_data_ptr(self.handle.0) }
     }
+
+    /// Opaque allocator buffer identity (`buffer().ptr()`) without triggering
+    /// host-memory migration on CUDA devices; null while unavailable/pending.
+    pub fn buffer_ptr(&self) -> *const c_void {
+        // SAFETY: the handle is a live array.
+        unsafe { sys::mlx_array_buffer_ptr(self.handle.0) }
+    }
 }

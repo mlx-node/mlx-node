@@ -1856,6 +1856,11 @@ impl Decoder {
                         if prev_is_coalesced {
                             packed_active_mask |= 1u32 << 5;
                         }
+                        // `lane.state.caches[i].recurrent` and `metal_pending_gdn[i]`
+                        // intentionally remain live until `commit_mtp` so a mid-wave
+                        // failure or dropped ticket can retry cleanly without double-
+                        // folding `prev_*`; the borrowed deferred entrypoint is
+                        // strictly non-mutating.
                         crate::kernels::qwen4::gdn_verify_batch_deferred_lanes_cuda(
                             &projections.qkv,
                             &projections.z,
@@ -2344,9 +2349,11 @@ impl Decoder {
         if num_lanes <= 4 {
             // Pre-allocate zero states for uninitialized lanes BEFORE taking
             // `lane.state.caches[i].recurrent` so any fallible allocation cannot
-            // leave lanes half-taken. Moving `recurrent` out drops its external
-            // refcount so `mlx::core::is_donatable()` mutates each lane state
-            // 100% in-place at `eval_gpu` time with zero allocation/copy.
+            // leave lanes half-taken. Consuming owned `states_in` hands unique
+            // ownership into `gdn_verify_batch_direct_lanes_cuda`, which mutates
+            // uniquely owned, already-available lane states 100% in-place with
+            // zero allocation/copy while leaving shared snapshots (e.g. `mtp`
+            // Fast Path 1 `bases` or prefix cache clones) untouched.
             let mut fallback_zeros: Vec<Option<MxArray>> = Vec::with_capacity(num_lanes);
             for lane in lanes.iter() {
                 if lane.state.caches[i].recurrent.is_some() {
@@ -2375,9 +2382,8 @@ impl Decoder {
                     }
                 }
             }
-            let call_res = {
-                let state_refs: Vec<&MxArray> = states_in.iter().collect();
-                crate::kernels::qwen4::gdn_verify_batch_direct_lanes_cuda(
+            let (out, next_states, next_convs) =
+                match crate::kernels::qwen4::gdn_verify_batch_direct_lanes_cuda(
                     &projections.qkv,
                     &projections.z,
                     &projections.a,
@@ -2386,50 +2392,40 @@ impl Decoder {
                     &scale,
                     &dt,
                     &norm_w,
-                    &state_refs,
+                    states_in,
                     &conv_batch,
                     roff_arr,
                     c.rms_norm_eps,
                     self.gguf(),
-                )
-            };
-            let restore = |lanes: &mut [Lane], had: &[bool], taken: Vec<MxArray>| {
-                for ((lane, &was_some), s) in lanes.iter_mut().zip(had).zip(taken) {
-                    if was_some {
-                        lane.state.caches[i].recurrent = Some(s);
+                )? {
+                    crate::kernels::qwen4::GdnDirectLanesOutcome::Ready {
+                        out,
+                        next_states,
+                        next_convs,
+                    } => (out, next_states, next_convs),
+                    crate::kernels::qwen4::GdnDirectLanesOutcome::Unsupported(states_in) => {
+                        for ((lane, &was_some), s) in
+                            lanes.iter_mut().zip(&had_recurrent).zip(states_in)
+                        {
+                            if was_some {
+                                lane.state.caches[i].recurrent = Some(s);
+                            }
+                        }
+                        return Ok(None);
                     }
-                }
-            };
-            let (out, next_states, next_convs) = match call_res {
-                Ok(Some(res)) => res,
-                Ok(None) => {
-                    restore(lanes, &had_recurrent, states_in);
-                    return Ok(None);
-                }
-                Err(err) => {
-                    restore(lanes, &had_recurrent, states_in);
-                    return Err(err);
-                }
-            };
+                };
             let mut next_conv_slices = Vec::with_capacity(num_lanes);
             for l in 0..num_lanes {
-                match next_convs
-                    .slice_axis(0, l as i64, l as i64 + 1)
-                    .and_then(|c_row| c_row.reshape(&[hist_len, width]))
-                {
-                    Ok(c_l) => next_conv_slices.push(c_l),
-                    Err(err) => {
-                        restore(lanes, &had_recurrent, states_in);
-                        return Err(err);
-                    }
-                }
+                let c_l = next_convs
+                    .slice_axis(0, l as i64, l as i64 + 1)?
+                    .reshape(&[hist_len, width])?;
+                next_conv_slices.push(c_l);
             }
             for ((lane, s_l), c_l) in lanes.iter_mut().zip(next_states).zip(next_conv_slices) {
                 lane.state.caches[i].recurrent = Some(s_l);
                 lane.state.caches[i].conv = Some(c_l);
                 lane.state.caches[i].conv_origin = None;
             }
-            drop(states_in);
             return Ok(Some(out));
         }
         let mut states_in = Vec::with_capacity(num_lanes);

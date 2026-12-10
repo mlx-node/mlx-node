@@ -1679,35 +1679,67 @@ impl States {
         }
     }
 
+    /// Builds a lazy eviction cursor that collects eligible RAM entries in one
+    /// pass and sorts each tier at most once across an entire multi-victim plan:
+    /// checkpoints first (ascending publication, zero `is_durable` calls), then
+    /// ordinary states in stable ascending `last_used` order (yielding each
+    /// durable entry immediately on first hit, and queuing non-durable
+    /// non-media / media fallbacks already in ascending `last_used` order).
+    fn victim_cursor(&self, skip: &[EntryId]) -> VictimCursor {
+        let mut checkpoints = Vec::new();
+        let mut ordinary = Vec::new();
+        for entry in self.store.entries() {
+            if entry.ram().is_none()
+                || !entry.disk().is_none_or(|copy| copy.landed)
+                || self.store.in_use(entry.mark())
+                || skip.contains(&entry.id())
+            {
+                continue;
+            }
+            if entry.checkpoint() {
+                checkpoints.push((entry.publication(), entry.id()));
+            } else {
+                ordinary.push((entry.last_used(), entry.id()));
+            }
+        }
+        if checkpoints.len() > 1 {
+            checkpoints.sort_by_key(|&(pub_seq, _)| pub_seq);
+        }
+        VictimCursor {
+            checkpoints,
+            ckpt_pos: 0,
+            ordinary,
+            ordinary_sorted: false,
+            ord_pos: 0,
+            non_media: std::collections::VecDeque::new(),
+            media: std::collections::VecDeque::new(),
+        }
+    }
+
     /// The state memory gives up first: a checkpoint (oldest publication),
     /// else an ordinary state — preferring durable (SSD-backed) entries whose
     /// RAM drop is lossless, then non-media entries, then non-durable media
     /// entries, breaking ties by least recently used. Only a RAM copy with no
     /// disk write in flight, never one in use, nor one of `skip`.
+    #[cfg(test)]
     fn victim_with(
         &self,
         skip: &[EntryId],
         is_durable: &impl Fn(&Entry<Cell>) -> bool,
     ) -> Option<EntryId> {
-        let free = || {
-            self.store.entries().filter(|entry| {
-                entry.ram().is_some()
-                    && entry.disk().is_none_or(|copy| copy.landed)
-                    && !self.store.in_use(entry.mark())
-                    && !skip.contains(&entry.id())
-            })
-        };
-        free()
-            .filter(|entry| entry.checkpoint())
-            .min_by_key(|entry| entry.publication())
-            .or_else(|| {
-                free().min_by_key(|entry| {
-                    let non_durable = !is_durable(entry);
-                    let protect_media = non_durable && entry.ram().is_some_and(Cell::is_media);
-                    (non_durable, protect_media, entry.last_used())
-                })
-            })
-            .map(|entry| entry.id())
+        self.victim_cursor(skip).next(&self.store, is_durable)
+    }
+
+    /// Bytes freed in `self.store` if `id`'s RAM copy is released.
+    fn entry_ram_gives(&self, id: EntryId) -> u64 {
+        self.store.get(id).map_or(0, |entry| {
+            let lineage = if durable(entry) {
+                lineage_bytes(entry.depth(), entry.chain().len())
+            } else {
+                0
+            };
+            entry.state_bytes().saturating_sub(lineage)
+        })
     }
 
     /// The states to drop so that `need` more bytes fit in `room`, and the
@@ -1720,19 +1752,15 @@ impl States {
         need: u64,
         is_durable: &impl Fn(&Entry<Cell>) -> bool,
     ) -> Option<(Vec<EntryId>, u64)> {
+        if self.bytes().saturating_add(need) <= room {
+            return Some((Vec::new(), 0));
+        }
+        let mut cursor = self.victim_cursor(&[]);
         let mut victims = Vec::new();
         let mut freed = 0u64;
         while self.bytes().saturating_sub(freed).saturating_add(need) > room {
-            let id = self.victim_with(&victims, is_durable)?;
-            let gives = self.store.get(id).map_or(0, |entry| {
-                let lineage = if durable(entry) {
-                    lineage_bytes(entry.depth(), entry.chain().len())
-                } else {
-                    0
-                };
-                entry.state_bytes().saturating_sub(lineage)
-            });
-            freed = freed.saturating_add(gives);
+            let id = cursor.next(&self.store, is_durable)?;
+            freed = freed.saturating_add(self.entry_ram_gives(id));
             victims.push(id);
         }
         Some((victims, freed))
@@ -1759,14 +1787,69 @@ impl States {
         shortfall: u64,
         is_durable: &impl Fn(&Entry<Cell>) -> bool,
     ) -> u64 {
+        if shortfall == 0 {
+            return 0;
+        }
         let before = self.bytes();
+        let mut cursor = self.victim_cursor(&[]);
         while before.saturating_sub(self.bytes()) < shortfall {
-            let Some(id) = self.victim_with(&[], is_durable) else {
+            let Some(id) = cursor.next(&self.store, is_durable) else {
                 break;
             };
             self.release(id);
         }
         before.saturating_sub(self.bytes())
+    }
+}
+
+/// Single-sort, lazy eviction cursor over [`States`], ensuring multi-victim
+/// plans evaluate `is_durable` at most once per entry, sort at most once, and
+/// check durability immediately before each release in [`States::reclaim_with`].
+struct VictimCursor {
+    checkpoints: Vec<(u64, EntryId)>,
+    ckpt_pos: usize,
+    ordinary: Vec<(u64, EntryId)>,
+    ordinary_sorted: bool,
+    ord_pos: usize,
+    non_media: std::collections::VecDeque<EntryId>,
+    media: std::collections::VecDeque<EntryId>,
+}
+
+impl VictimCursor {
+    fn next(
+        &mut self,
+        store: &HybridStateStore<Cell>,
+        is_durable: &impl Fn(&Entry<Cell>) -> bool,
+    ) -> Option<EntryId> {
+        if let Some(&(_, id)) = self.checkpoints.get(self.ckpt_pos) {
+            self.ckpt_pos += 1;
+            return Some(id);
+        }
+        if !self.ordinary_sorted {
+            if self.ordinary.len() > 1 {
+                // Stable sort by `last_used` ascending preserves store iteration
+                // order on ties, matching `Iterator::min_by_key` exactly.
+                self.ordinary.sort_by_key(|&(last_used, _)| last_used);
+            }
+            self.ordinary_sorted = true;
+        }
+        while let Some(&(_, id)) = self.ordinary.get(self.ord_pos) {
+            self.ord_pos += 1;
+            let Some(entry) = store.get(id) else {
+                continue;
+            };
+            if is_durable(entry) {
+                return Some(id);
+            }
+            if entry.ram().is_some_and(Cell::is_media) {
+                self.media.push_back(id);
+            } else {
+                self.non_media.push_back(id);
+            }
+        }
+        self.non_media
+            .pop_front()
+            .or_else(|| self.media.pop_front())
     }
 }
 
@@ -1875,5 +1958,143 @@ mod tests {
                 .is_none(),
             "dropped identity guard must never match even at the same pointer and length"
         );
+    }
+
+    fn dummy_cell(is_media: bool) -> Cell {
+        Cell {
+            grid: 64,
+            layers: Vec::new(),
+            draft: None,
+            is_media,
+            rope_delta: 0,
+            media_digests: Vec::new(),
+            media_prompt_len: 0,
+            media_splits_image: false,
+        }
+    }
+
+    fn insert_dummy(
+        states: &mut States,
+        seed: u32,
+        class: crate::disk_tier::store::StateClass,
+        is_media: bool,
+    ) -> EntryId {
+        let tokens: Vec<u32> = (0..BLOCK_ROWS as u32).map(|i| seed * 100 + i).collect();
+        states
+            .store
+            .insert(Lineage::text(&tokens, 0), dummy_cell(is_media), class)
+            .unwrap()
+            .id
+    }
+
+    #[test]
+    fn victim_with_short_circuits_on_oldest_durable_entry() {
+        use crate::disk_tier::store::StateClass;
+        use std::cell::Cell as StdCell;
+
+        let mut states = States::with_user_open(Vec::new(), Vec::new());
+        let ids: Vec<EntryId> = (0..50)
+            .map(|i| insert_dummy(&mut states, i, StateClass::Ordinary, false))
+            .collect();
+
+        // All durable: must stop after inspecting only the single oldest entry.
+        let calls = StdCell::new(0usize);
+        let victim = states.victim_with(&[], &|_| {
+            calls.set(calls.get() + 1);
+            true
+        });
+        assert_eq!(victim, Some(ids[0]));
+        assert_eq!(
+            calls.get(),
+            1,
+            "victim_with must stop immediately upon finding the oldest durable entry"
+        );
+
+        // First 3 non-durable, remaining 47 durable: must inspect exactly 4 entries.
+        let calls = StdCell::new(0usize);
+        let victim = states.victim_with(&[], &|entry| {
+            calls.set(calls.get() + 1);
+            entry.id() != ids[0] && entry.id() != ids[1] && entry.id() != ids[2]
+        });
+        assert_eq!(victim, Some(ids[3]));
+        assert_eq!(
+            calls.get(),
+            4,
+            "victim_with must scan in ascending last_used order and stop at the first durable hit"
+        );
+
+        // `room_for_with` needing 2 victims out of 50 durable entries must only call
+        // `is_durable` once per victim (2 total, not 2 * 50).
+        let entry_bytes = states.store.get(ids[0]).unwrap().state_bytes();
+        let total_bytes = states.bytes();
+        let need = entry_bytes * 2;
+        let calls = StdCell::new(0usize);
+        let (victims, freed) = states
+            .room_for_with(total_bytes, need, &|_| {
+                calls.set(calls.get() + 1);
+                true
+            })
+            .expect("room_for_with must find 2 victims");
+        assert_eq!(victims, vec![ids[0], ids[1]]);
+        assert!(freed >= need);
+        assert_eq!(
+            calls.get(),
+            2,
+            "room_for_with must invoke is_durable once per durable victim"
+        );
+    }
+
+    #[test]
+    fn victim_with_preserves_checkpoint_and_media_protection_priority() {
+        use crate::disk_tier::store::StateClass;
+        use std::cell::Cell as StdCell;
+
+        let mut states = States::with_user_open(Vec::new(), Vec::new());
+        let media_oldest = insert_dummy(&mut states, 1, StateClass::Ordinary, true);
+        let text_mid = insert_dummy(&mut states, 2, StateClass::Ordinary, false);
+        let media_newest = insert_dummy(&mut states, 3, StateClass::Ordinary, true);
+        let cp_older = insert_dummy(&mut states, 4, StateClass::Checkpoint, false);
+        let cp_newer = insert_dummy(&mut states, 5, StateClass::Checkpoint, false);
+
+        // 1. Checkpoints always go first by oldest publication, with 0 `is_durable` calls.
+        let calls = StdCell::new(0usize);
+        let v1 = states.victim_with(&[], &|_| {
+            calls.set(calls.get() + 1);
+            true
+        });
+        assert_eq!(v1, Some(cp_older));
+        assert_eq!(
+            calls.get(),
+            0,
+            "checkpoint eviction must not call is_durable"
+        );
+
+        let v2 = states.victim_with(&[cp_older], &|_| {
+            calls.set(calls.get() + 1);
+            true
+        });
+        assert_eq!(v2, Some(cp_newer));
+        assert_eq!(calls.get(), 0);
+
+        // 2. With checkpoints skipped and none durable, non-media goes before older media.
+        let skip_cps = [cp_older, cp_newer];
+        assert_eq!(states.victim_with(&skip_cps, &|_| false), Some(text_mid));
+
+        // 3. With non-media also skipped, oldest media goes before newer media.
+        assert_eq!(
+            states.victim_with(&[cp_older, cp_newer, text_mid], &|_| false),
+            Some(media_oldest)
+        );
+
+        // 4. A durable media entry (lossless RAM drop) outranks non-durable text and
+        //    short-circuits on the very first check.
+        let calls = StdCell::new(0usize);
+        let v_durable_media = states.victim_with(&skip_cps, &|entry| {
+            calls.set(calls.get() + 1);
+            entry.id() == media_oldest
+        });
+        assert_eq!(v_durable_media, Some(media_oldest));
+        assert_eq!(calls.get(), 1);
+        assert_ne!(media_newest, media_oldest);
     }
 }

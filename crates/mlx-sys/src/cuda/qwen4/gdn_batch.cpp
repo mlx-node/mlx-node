@@ -345,6 +345,7 @@ class Qwen4GdnVerifyBatchLanesCuda final : public Primitive {
       bool tiled_heads,
       bool deferred,
       uint32_t active_prev_mask,
+      uint32_t inplace_state_mask,
       int total_rows,
       int num_lanes,
       int hist_len,
@@ -355,6 +356,7 @@ class Qwen4GdnVerifyBatchLanesCuda final : public Primitive {
         tiled_heads_(tiled_heads),
         deferred_(deferred),
         active_prev_mask_(active_prev_mask),
+        inplace_state_mask_(inplace_state_mask),
         total_rows_(total_rows),
         num_lanes_(num_lanes),
         hist_len_(hist_len),
@@ -441,21 +443,26 @@ class Qwen4GdnVerifyBatchLanesCuda final : public Primitive {
     }
 
     bool distinct_buf[4] = {true, true, true, true};
-    for (int l = 0; l < num_lanes_; ++l) {
-      const void* bp = inputs[state_in_base + l].buffer().ptr();
-      if (bp == nullptr) {
-        distinct_buf[l] = false;
-        continue;
-      }
-      for (int j = 0; j < state_in_base; ++j) {
-        if (inputs[j].buffer().ptr() == bp) {
+    if (!deferred_) {
+      const size_t total_inputs = inputs.size();
+      for (int l = 0; l < num_lanes_; ++l) {
+        const size_t self_idx = static_cast<size_t>(state_in_base + l);
+        const void* bp = inputs[self_idx].data_shared_ptr()
+            ? inputs[self_idx].buffer().ptr()
+            : nullptr;
+        if (bp == nullptr) {
           distinct_buf[l] = false;
-          break;
+          continue;
         }
-      }
-      for (int j = 0; j < num_lanes_ && distinct_buf[l]; ++j) {
-        if (j != l && inputs[state_in_base + j].buffer().ptr() == bp) {
-          distinct_buf[l] = false;
+        for (size_t j = 0; j < total_inputs; ++j) {
+          if (j == self_idx) continue;
+          const void* other_bp = inputs[j].data_shared_ptr()
+              ? inputs[j].buffer().ptr()
+              : nullptr;
+          if (other_bp == bp) {
+            distinct_buf[l] = false;
+            break;
+          }
         }
       }
     }
@@ -466,14 +473,50 @@ class Qwen4GdnVerifyBatchLanesCuda final : public Primitive {
     for (int l = 0; l < num_lanes_; ++l) {
       const array& raw = inputs[state_in_base + l];
       array& dst = outputs[state_out_base + l];
-      const bool dense_aligned =
-          raw.flags().row_contiguous &&
-          raw.dtype() == float32 &&
-          raw.buffer().ptr() != nullptr &&
-          (reinterpret_cast<uintptr_t>(gpu_ptr<void>(raw)) & 15) == 0;
       if (!deferred_) {
-        if (dense_aligned && distinct_buf[l] &&
-            mlx::core::is_donatable(raw, dst)) {
+        const auto* cbuf =
+            raw.data_shared_ptr() != nullptr
+                ? static_cast<const cu::CudaBuffer*>(raw.buffer().ptr())
+                : nullptr;
+        // Require device-resident memory on the encoder's GPU so a host-pinned
+        // buffer (`device == -1` without concurrent managed access) promotes to
+        // VRAM via `cu::malloc_async` instead of sticking in host memory. On
+        // devices with `concurrent_managed_access()`, `cu::malloc_async` shares
+        // its pool with managed (`device == -1`) buffers, which are GPU-resident
+        // and eligible for in-place donation.
+        const bool device_resident =
+            cbuf != nullptr &&
+            (cbuf->device == encoder.device().cuda_device() ||
+             (cbuf->device == -1 &&
+              encoder.device().concurrent_managed_access()));
+        const bool dense_aligned =
+            raw.flags().row_contiguous &&
+            raw.dtype() == float32 &&
+            raw.shape() == dst.shape() &&
+            raw.offset() == 0 &&
+            device_resident &&
+            !raw.is_tracer() &&
+            (reinterpret_cast<uintptr_t>(gpu_ptr<void>(raw)) & 15) == 0;
+        // Multi-output `array::make_arrays` copies `inputs` into every sibling
+        // output, so `mlx::core::is_donatable(raw, dst)` is always false here.
+        // Instead, `run_gdn_verify_batch_lanes_cuda` verified `is_donatable()`
+        // (unique `array_desc_` + unique owned `Data`, no lazy consumers or
+        // views, offset == 0) before `make_arrays`, the Rust direct wrapper
+        // consumed and dropped owned `state_ins` before returning lazy outputs,
+        // and here we re-verify native buffer ownership & size on `raw` before
+        // donating.
+        const bool native_unique_buf =
+            raw.data_shared_ptr() != nullptr &&
+            raw.data_shared_ptr().use_count() == 1 &&
+            raw.data_shared_ptr()->is_owned() &&
+            raw.buffer_size() <= dst.nbytes() + 16384;
+        const bool allow_inplace =
+            (l < 32) && ((inplace_state_mask_ & (1u << l)) != 0u) &&
+            native_unique_buf;
+        const bool can_donate =
+            dense_aligned && distinct_buf[l] &&
+            (allow_inplace || mlx::core::is_donatable(raw, dst));
+        if (can_donate) {
           // 100% in-place mutation: zero allocation, zero copy, zero graph split.
           dst.copy_shared_buffer(raw);
           lane_state_ins.push_back(raw);
@@ -491,27 +534,18 @@ class Qwen4GdnVerifyBatchLanesCuda final : public Primitive {
         }
       } else {
         const bool skip_write =
-            ((active_prev_mask_ & (1u << l)) == 0u) && dense_aligned;
+            (l < 32) && ((active_prev_mask_ & (1u << l)) == 0u);
         if (skip_write) {
           // prev_keep[l] == 0: zero-copy read-only alias; kernel skips write.
-          dst.copy_shared_buffer(raw);
-          lane_state_ins.push_back(raw);
-          state_ptrs.in[l] = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(raw));
+          array s_in =
+              cu::ensure_row_contiguous_aligned<16>(raw, stream(), encoder);
+          dst.copy_shared_buffer(s_in);
+          state_ptrs.in[l] = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(s_in));
           state_ptrs.out[l] = 0;
-        } else if (
-            dense_aligned && distinct_buf[l] &&
-            mlx::core::is_donatable(raw, dst)) {
-          // Safe 100% in-place deferred fold: `is_donatable` guarantees no
-          // external rollback/snapshot reference exists (`use_count == 1`),
-          // avoiding 3.145 MB/lane allocation and SM121 25 MB graph splits.
-          dst.copy_shared_buffer(raw);
-          lane_state_ins.push_back(raw);
-          const CUdeviceptr p =
-              reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(raw));
-          state_ptrs.in[l] = p;
-          state_ptrs.out[l] = p;
+          lane_state_ins.push_back(std::move(s_in));
         } else {
-          // Allocate fresh buffer so pre-wave rollback state_in[l] is preserved.
+          // Deferred entrypoint borrows `state_ins` and is strictly non-mutating:
+          // allocate a fresh buffer so pre-wave rollback state_in[l] is preserved.
           array s_in =
               cu::ensure_row_contiguous_aligned<16>(raw, stream(), encoder);
           dst.set_data(cu::malloc_async(dst.nbytes(), encoder));
@@ -709,6 +743,7 @@ class Qwen4GdnVerifyBatchLanesCuda final : public Primitive {
     return rhs && eps_ == rhs->eps_ && tiled_heads_ == rhs->tiled_heads_ &&
         deferred_ == rhs->deferred_ &&
         active_prev_mask_ == rhs->active_prev_mask_ &&
+        inplace_state_mask_ == rhs->inplace_state_mask_ &&
         total_rows_ == rhs->total_rows_ && num_lanes_ == rhs->num_lanes_ &&
         hist_len_ == rhs->hist_len_ && num_k_heads_ == rhs->num_k_heads_ &&
         num_v_heads_ == rhs->num_v_heads_;
@@ -727,6 +762,7 @@ class Qwen4GdnVerifyBatchLanesCuda final : public Primitive {
   bool tiled_heads_;
   bool deferred_;
   uint32_t active_prev_mask_;
+  uint32_t inplace_state_mask_;
   int total_rows_;
   int num_lanes_;
   int hist_len_;
@@ -1257,6 +1293,18 @@ class Qwen4GdnTreeBatchLanesCuda final : public Primitive {
 // C ABI Exports
 // ============================================================================
 
+namespace {
+
+inline mlx::core::array ensure_shape(
+    mlx::core::array arr, const mlx::core::Shape& target) {
+  if (arr.shape() == target) {
+    return arr;
+  }
+  return mlx::core::reshape(arr, target);
+}
+
+}  // namespace
+
 extern "C" bool mlx_qwen4_gdn_verify_batch_cuda(
     mlx_array* qkv_h,
     mlx_array* z_h,
@@ -1363,14 +1411,14 @@ extern "C" bool mlx_qwen4_gdn_verify_batch_cuda(
       return false;
     }
 
-    qkv_a = reshape(qkv_a, {t_tot, W});
-    z_a = reshape(z_a, {t_tot, z_dim});
-    a_a = reshape(a_a, {t_tot, Hv});
-    b_a = reshape(b_a, {t_tot, Hv});
-    conv_a = reshape(conv_a, {W, kc});
-    scale_a = reshape(scale_a, {Hv});
-    dt_a = reshape(dt_a, {Hv});
-    norm_a = reshape(norm_a, {128});
+    qkv_a = ensure_shape(std::move(qkv_a), {t_tot, W});
+    z_a = ensure_shape(std::move(z_a), {t_tot, z_dim});
+    a_a = ensure_shape(std::move(a_a), {t_tot, Hv});
+    b_a = ensure_shape(std::move(b_a), {t_tot, Hv});
+    conv_a = ensure_shape(std::move(conv_a), {W, kc});
+    scale_a = ensure_shape(std::move(scale_a), {Hv});
+    dt_a = ensure_shape(std::move(dt_a), {Hv});
+    norm_a = ensure_shape(std::move(norm_a), {128});
 
     std::vector<array> inputs{
         std::move(qkv_a),  std::move(z_a),     std::move(a_a),
@@ -1481,6 +1529,7 @@ bool run_gdn_verify_batch_lanes_cuda(
     mlx_array* prev_row_offsets_h,
     mlx_array* prev_keep_h,
     uint32_t active_prev_mask,
+    uint32_t inplace_state_mask,
     double eps,
     bool tiled_heads,
     bool deferred,
@@ -1580,25 +1629,53 @@ bool run_gdn_verify_batch_lanes_cuda(
       return false;
     }
 
+    // Verify native MLX donatability per lane BEFORE copying any state handle
+    // into `lane_states`, `inputs`, or `array::make_arrays` (which bumps
+    // `array_desc_.use_count()` across sibling outputs). Inspecting `s_ref`
+    // strictly by reference ensures `s_ref.is_donatable()` is true iff no
+    // lazy graph consumer, evaluated view/reshape/slice, or extra handle
+    // shares the descriptor or underlying storage buffer.
+    uint32_t verified_inplace_mask = 0u;
+    for (int l = 0; l < num_lanes; ++l) {
+      if (!state_ins_h[l]) return false;
+      const auto& s_ref = *reinterpret_cast<const array*>(state_ins_h[l]);
+      if (s_ref.dtype() != float32 || s_ref.shape() != Shape{1, Hv, 128, 128}) {
+        return false;
+      }
+      if (!deferred && l < 32 && ((inplace_state_mask & (1u << l)) != 0u)) {
+        bool dup_lane = false;
+        for (int k = 0; k < num_lanes; ++k) {
+          if (k != l &&
+              (state_ins_h[k] == state_ins_h[l] ||
+               (state_ins_h[k] != nullptr &&
+                reinterpret_cast<const array*>(state_ins_h[k])->id() ==
+                    s_ref.id()))) {
+            dup_lane = true;
+            break;
+          }
+        }
+        if (!dup_lane && s_ref.is_available() &&
+            s_ref.data_shared_ptr() != nullptr && s_ref.is_donatable() &&
+            s_ref.offset() == 0) {
+          verified_inplace_mask |= (1u << l);
+        }
+      }
+    }
+
     std::vector<array> lane_states;
     lane_states.reserve(num_lanes);
     for (int l = 0; l < num_lanes; ++l) {
-      if (!state_ins_h[l]) return false;
-      const auto& s_a = *reinterpret_cast<const array*>(state_ins_h[l]);
-      if (s_a.dtype() != float32 || s_a.shape() != Shape{1, Hv, 128, 128}) {
-        return false;
-      }
-      lane_states.push_back(s_a);
+      lane_states.push_back(*reinterpret_cast<const array*>(state_ins_h[l]));
     }
 
-    qkv_a = reshape(qkv_a, {t_tot, W});
-    z_a = reshape(z_a, {t_tot, z_dim});
-    a_a = reshape(a_a, {t_tot, Hv});
-    b_a = reshape(b_a, {t_tot, Hv});
-    conv_a = reshape(conv_a, {W, kc});
-    scale_a = reshape(scale_a, {Hv});
-    dt_a = reshape(dt_a, {Hv});
-    norm_a = reshape(norm_a, {128});
+    qkv_a = ensure_shape(std::move(qkv_a), {t_tot, W});
+    z_a = ensure_shape(std::move(z_a), {t_tot, z_dim});
+    a_a = ensure_shape(std::move(a_a), {t_tot, Hv});
+    b_a = ensure_shape(std::move(b_a), {t_tot, Hv});
+    conv_a = ensure_shape(std::move(conv_a), {W, kc});
+    scale_a = ensure_shape(std::move(scale_a), {Hv});
+    dt_a = ensure_shape(std::move(dt_a), {Hv});
+    norm_a = ensure_shape(std::move(norm_a), {128});
 
     std::vector<array> inputs{
         std::move(qkv_a),  std::move(z_a),    std::move(a_a),
@@ -1647,7 +1724,8 @@ bool run_gdn_verify_batch_lanes_cuda(
     auto stream = default_stream(Device::gpu);
     auto prim = std::make_shared<Qwen4GdnVerifyBatchLanesCuda>(
         stream, static_cast<float>(eps), tiled_heads, deferred,
-        deferred ? active_prev_mask : 0u, t_tot, num_lanes, hist_len, Hk, Hv);
+        deferred ? active_prev_mask : 0u, verified_inplace_mask, t_tot,
+        num_lanes, hist_len, Hk, Hv);
 
     std::vector<Shape> shapes;
     std::vector<Dtype> dtypes;
@@ -1721,8 +1799,8 @@ extern "C" bool mlx_qwen4_gdn_verify_batch_lanes_cuda(
       qkv_h, z_h, a_h, b_h, conv_w_h, scale_h, dt_h, norm_w_h,
       state_ins_h, num_lanes, conv_in_h, prev_qkv_h, prev_k_h, prev_v_h,
       prev_g_h, prev_beta_h, row_offsets_h, prev_row_offsets_h, prev_keep_h,
-      active_prev_mask, eps, tiled_heads, /*deferred=*/true, outputs,
-      "mlx_qwen4_gdn_verify_batch_lanes_cuda");
+      active_prev_mask, /*inplace_state_mask=*/0u, eps, tiled_heads,
+      /*deferred=*/true, outputs, "mlx_qwen4_gdn_verify_batch_lanes_cuda");
 }
 
 extern "C" bool mlx_qwen4_gdn_verify_batch_direct_lanes_cuda(
@@ -1738,6 +1816,7 @@ extern "C" bool mlx_qwen4_gdn_verify_batch_direct_lanes_cuda(
     int32_t num_lanes,
     mlx_array* conv_in_h,
     mlx_array* row_offsets_h,
+    uint32_t inplace_state_mask,
     double eps,
     bool tiled_heads,
     mlx_array** outputs) {
@@ -1745,7 +1824,8 @@ extern "C" bool mlx_qwen4_gdn_verify_batch_direct_lanes_cuda(
       qkv_h, z_h, a_h, b_h, conv_w_h, scale_h, dt_h, norm_w_h,
       state_ins_h, num_lanes, conv_in_h, nullptr, nullptr, nullptr,
       nullptr, nullptr, row_offsets_h, nullptr, nullptr,
-      /*active_prev_mask=*/0u, eps, tiled_heads, /*deferred=*/false, outputs,
+      /*active_prev_mask=*/0u, inplace_state_mask, eps, tiled_heads,
+      /*deferred=*/false, outputs,
       "mlx_qwen4_gdn_verify_batch_direct_lanes_cuda");
 }
 
@@ -2163,6 +2243,7 @@ extern "C" bool mlx_qwen4_gdn_verify_batch_direct_lanes_cuda(
     int32_t num_lanes,
     mlx_array* conv_in_h,
     mlx_array* row_offsets_h,
+    uint32_t inplace_state_mask,
     double eps,
     bool tiled_heads,
     mlx_array** outputs) {
@@ -2172,8 +2253,8 @@ extern "C" bool mlx_qwen4_gdn_verify_batch_direct_lanes_cuda(
   }
   (void)qkv_h; (void)z_h; (void)a_h; (void)b_h; (void)conv_w_h;
   (void)scale_h; (void)dt_h; (void)norm_w_h; (void)state_ins_h;
-  (void)num_lanes; (void)conv_in_h; (void)row_offsets_h; (void)eps;
-  (void)tiled_heads;
+  (void)num_lanes; (void)conv_in_h; (void)row_offsets_h;
+  (void)inplace_state_mask; (void)eps; (void)tiled_heads;
   return false;
 }
 

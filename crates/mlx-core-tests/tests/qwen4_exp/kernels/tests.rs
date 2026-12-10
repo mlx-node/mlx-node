@@ -9148,3 +9148,1042 @@ fn nvfp4_fp8_tree_extra_index_keys_bit_exact_near_topk_cutoff() {
         "expected distinct top-512 selection between round-down and round-up cases, max_diff={max_diff}"
     );
 }
+
+// =========================================================================
+// 26. Round 5 Fix #2: `Qwen4GdnVerifyBatchLanesCuda` In-Place State Donation
+//     + Zero-Reshape Fast Path Parity (Direct & Deferred Modes)
+// =========================================================================
+#[test]
+fn qwen4_gdn_verify_batch_lanes_cuda_inplace_donation_and_parity() {
+    if !cuda_available() {
+        return;
+    }
+    const D: usize = 128;
+    const KC: usize = 4;
+    const HIST: usize = KC - 1;
+    const EPS: f64 = 1e-6;
+    let mut rng = Rng::new(0x52D5_F102);
+
+    let f32_bits = |arr: &MxArray| -> Vec<u32> {
+        arr.to_float32()
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect()
+    };
+
+    // Part 1: Direct mode (`gdn_verify_batch_direct_lanes_cuda`) across
+    //   - (Hk=16, Hv=48, tiled=true, 3 lanes, 3D [1, T, ...] inputs)
+    //   - (Hk=16, Hv=32, tiled=false, 2 lanes, 2D [T, ...] pre-shaped inputs)
+    let direct_cases: &[(usize, usize, bool, &[i32], bool)] = &[
+        (16, 48, true, &[0, 1, 2, 3], false),
+        (16, 32, false, &[0, 2, 5], true),
+    ];
+
+    for &(hk, hv, tiled_heads, roffs, use_2d_inputs) in direct_cases {
+        let num_lanes = roffs.len() - 1;
+        let t_tot = roffs[num_lanes] as usize;
+        let w = (2 * hk + hv) * D;
+        let z_dim = hv * D;
+        let tag = format!("direct(hk={hk},hv={hv},L={num_lanes},2d={use_2d_inputs})");
+
+        let qkv_v: Vec<f32> = (0..t_tot * w)
+            .map(|_| f32_round_bf16(rng.uniform(-0.8, 0.8)))
+            .collect();
+        let z_v: Vec<f32> = (0..t_tot * z_dim)
+            .map(|_| f32_round_bf16(rng.uniform(-0.8, 0.8)))
+            .collect();
+        let a_v: Vec<f32> = (0..t_tot * hv)
+            .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+            .collect();
+        let b_v: Vec<f32> = (0..t_tot * hv)
+            .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+            .collect();
+        let conv_w_v: Vec<f32> = (0..w * KC).map(|_| rng.uniform(-0.2, 0.2)).collect();
+        let scale_v: Vec<f32> = (0..hv).map(|_| rng.uniform(-0.5, -0.05)).collect();
+        let dt_v: Vec<f32> = (0..hv).map(|_| rng.uniform(-0.3, 0.3)).collect();
+        let norm_w_v: Vec<f32> = (0..D).map(|_| rng.uniform(0.7, 1.3)).collect();
+        let conv_in_v: Vec<f32> = (0..num_lanes * HIST * w)
+            .map(|_| f32_round_bf16(rng.uniform(-0.6, 0.6)))
+            .collect();
+
+        let (qkv, z, a, b) = if use_2d_inputs {
+            (
+                bf16_array(&qkv_v, &[t_tot as i64, w as i64]),
+                bf16_array(&z_v, &[t_tot as i64, z_dim as i64]),
+                bf16_array(&a_v, &[t_tot as i64, hv as i64]),
+                bf16_array(&b_v, &[t_tot as i64, hv as i64]),
+            )
+        } else {
+            (
+                bf16_array(&qkv_v, &[1, t_tot as i64, w as i64]),
+                bf16_array(&z_v, &[1, t_tot as i64, z_dim as i64]),
+                bf16_array(&a_v, &[1, t_tot as i64, hv as i64]),
+                bf16_array(&b_v, &[1, t_tot as i64, hv as i64]),
+            )
+        };
+        let conv_w = MxArray::from_float32(&conv_w_v, &[w as i64, KC as i64]).unwrap();
+        let scale = MxArray::from_float32(&scale_v, &[hv as i64]).unwrap();
+        let dt = MxArray::from_float32(&dt_v, &[hv as i64]).unwrap();
+        let norm_w = MxArray::from_float32(&norm_w_v, &[D as i64]).unwrap();
+        let conv_in = bf16_array(&conv_in_v, &[num_lanes as i64, HIST as i64, w as i64]);
+        let roff_arr = MxArray::from_int32(roffs, &[roffs.len() as i64]).unwrap();
+
+        let state_ins: Vec<MxArray> = (0..num_lanes)
+            .map(|_| {
+                let sv: Vec<f32> = (0..hv * D * D).map(|_| rng.uniform(-0.3, 0.3)).collect();
+                let s = MxArray::from_float32(&sv, &[1, hv as i64, D as i64, D as i64]).unwrap();
+                s.eval();
+                s
+            })
+            .collect();
+        let state_in_bits: Vec<Vec<u32>> = state_ins.iter().map(&f32_bits).collect();
+        let state_in_ptrs: Vec<*const std::ffi::c_void> =
+            state_ins.iter().map(MxArray::buffer_ptr).collect();
+        for (l, &p) in state_in_ptrs.iter().enumerate() {
+            assert!(!p.is_null(), "{tag} lane {l}: evaluated state_in ptr null");
+        }
+
+        let state_batch = MxArray::concatenate_many(state_ins.iter().collect(), Some(0)).unwrap();
+        let (ref_out, ref_next_states, ref_next_conv) = gdn_verify_batch_direct_cuda(
+            &qkv,
+            &z,
+            &a,
+            &b,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            &state_batch,
+            &conv_in,
+            &roff_arr,
+            EPS,
+            tiled_heads,
+        )
+        .unwrap()
+        .expect("reference gdn_verify_batch_direct_cuda admitted");
+        let ref_out_bits = ref_out.to_uint16_native().unwrap();
+        let ref_conv_bits = ref_next_conv.to_uint16_native().unwrap();
+        let ref_state_bits: Vec<Vec<u32>> = (0..num_lanes)
+            .map(|l| {
+                let sl = ref_next_states
+                    .slice_axis(0, l as i64, l as i64 + 1)
+                    .unwrap();
+                f32_bits(&sl)
+            })
+            .collect();
+
+        // A. Shared inputs (`Arc::strong_count == 2`): fresh allocation + shared inputs untouched.
+        let GdnDirectLanesOutcome::Ready {
+            out: got_out,
+            next_states: got_states,
+            next_convs: got_conv,
+        } = gdn_verify_batch_direct_lanes_cuda(
+            &qkv,
+            &z,
+            &a,
+            &b,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            state_ins.clone(),
+            &conv_in,
+            &roff_arr,
+            EPS,
+            tiled_heads,
+        )
+        .unwrap()
+        else {
+            panic!("gdn_verify_batch_direct_lanes_cuda (shared) not admitted");
+        };
+        assert_eq!(
+            got_out.to_uint16_native().unwrap(),
+            ref_out_bits,
+            "{tag} shared out 0-ULP mismatch"
+        );
+        assert_eq!(
+            got_conv.to_uint16_native().unwrap(),
+            ref_conv_bits,
+            "{tag} shared conv 0-ULP mismatch"
+        );
+        for l in 0..num_lanes {
+            got_states[l].eval();
+            let got_ptr = got_states[l].buffer_ptr();
+            assert!(!got_ptr.is_null(), "{tag} shared lane {l}: ptr null");
+            assert_ne!(
+                got_ptr, state_in_ptrs[l],
+                "{tag} shared lane {l}: MUST allocate fresh state buffer"
+            );
+            assert_eq!(
+                f32_bits(&got_states[l]),
+                ref_state_bits[l],
+                "{tag} shared lane {l}: state_out 0-ULP mismatch"
+            );
+            assert_eq!(
+                f32_bits(&state_ins[l]),
+                state_in_bits[l],
+                "{tag} shared lane {l}: shared state_in was mutated!"
+            );
+        }
+
+        // B. Uniquely owned device-resident inputs (consumed by value): exact GPU buffer reuse (0 alloc) + 0-ULP parity.
+        let (owned_ptrs, don_out, don_states, don_conv) = {
+            let owned_states: Vec<MxArray> = state_ins
+                .iter()
+                .map(|s| {
+                    let c = s.deep_copy().unwrap();
+                    c.eval();
+                    c
+                })
+                .collect();
+            mlx_core::array::synchronize();
+            let ptrs: Vec<*const std::ffi::c_void> =
+                owned_states.iter().map(MxArray::buffer_ptr).collect();
+            let GdnDirectLanesOutcome::Ready {
+                out,
+                next_states,
+                next_convs,
+            } = gdn_verify_batch_direct_lanes_cuda(
+                &qkv,
+                &z,
+                &a,
+                &b,
+                &conv_w,
+                &scale,
+                &dt,
+                &norm_w,
+                owned_states,
+                &conv_in,
+                &roff_arr,
+                EPS,
+                tiled_heads,
+            )
+            .unwrap()
+            else {
+                panic!("gdn_verify_batch_direct_lanes_cuda (owned) not admitted");
+            };
+            (ptrs, out, next_states, next_convs)
+        };
+        assert_eq!(
+            don_out.to_uint16_native().unwrap(),
+            ref_out_bits,
+            "{tag} owned out 0-ULP mismatch"
+        );
+        assert_eq!(
+            don_conv.to_uint16_native().unwrap(),
+            ref_conv_bits,
+            "{tag} owned conv 0-ULP mismatch"
+        );
+        for l in 0..num_lanes {
+            don_states[l].eval();
+            assert_eq!(
+                don_states[l].buffer_ptr(),
+                owned_ptrs[l],
+                "{tag} owned lane {l}: MUST reuse exact GPU buffer in-place"
+            );
+            assert_eq!(
+                f32_bits(&don_states[l]),
+                ref_state_bits[l],
+                "{tag} owned lane {l}: state_out 0-ULP mismatch"
+            );
+        }
+
+        // C. Mixed ownership (lane 0 uniquely owned -> in-place, remaining lanes cloned -> preserved).
+        let mixed_owned: Vec<MxArray> = state_ins
+            .iter()
+            .map(|s| {
+                let c = s.deep_copy().unwrap();
+                c.eval();
+                c
+            })
+            .collect();
+        mlx_core::array::synchronize();
+        let mixed_ptrs: Vec<*const std::ffi::c_void> =
+            mixed_owned.iter().map(MxArray::buffer_ptr).collect();
+        let preserved_snapshots: Vec<Option<MxArray>> = (0..num_lanes)
+            .map(|l| (l > 0).then(|| mixed_owned[l].clone()))
+            .collect();
+        let GdnDirectLanesOutcome::Ready {
+            out: mix_out,
+            next_states: mix_states,
+            next_convs: mix_conv,
+        } = gdn_verify_batch_direct_lanes_cuda(
+            &qkv,
+            &z,
+            &a,
+            &b,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            mixed_owned,
+            &conv_in,
+            &roff_arr,
+            EPS,
+            tiled_heads,
+        )
+        .unwrap()
+        else {
+            panic!("gdn_verify_batch_direct_lanes_cuda (mixed) not admitted");
+        };
+        assert_eq!(
+            mix_out.to_uint16_native().unwrap(),
+            ref_out_bits,
+            "{tag} mixed out 0-ULP mismatch"
+        );
+        assert_eq!(
+            mix_conv.to_uint16_native().unwrap(),
+            ref_conv_bits,
+            "{tag} mixed conv 0-ULP mismatch"
+        );
+        for l in 0..num_lanes {
+            mix_states[l].eval();
+            let mix_ptr = mix_states[l].buffer_ptr();
+            if l == 0 {
+                assert_eq!(
+                    mix_ptr, mixed_ptrs[0],
+                    "{tag} mixed lane 0: uniquely owned MUST reuse exact GPU buffer in-place"
+                );
+            } else {
+                assert_ne!(
+                    mix_ptr, mixed_ptrs[l],
+                    "{tag} mixed lane {l}: shared MUST allocate fresh buffer"
+                );
+                assert_eq!(
+                    f32_bits(preserved_snapshots[l].as_ref().unwrap()),
+                    state_in_bits[l],
+                    "{tag} mixed lane {l}: preserved snapshot was mutated!"
+                );
+            }
+            assert_eq!(
+                f32_bits(&mix_states[l]),
+                ref_state_bits[l],
+                "{tag} mixed lane {l}: state_out 0-ULP mismatch"
+            );
+        }
+    }
+
+    // Part 2: Deferred mode (`gdn_verify_batch_deferred_lanes_cuda`) with 3 lanes:
+    //   lane 0 active (prev_keep=2), lane 1 inactive (prev_keep=0), lane 2 active (prev_keep=3).
+    //   The borrowed deferred entrypoint is strictly non-mutating: active lanes always
+    //   allocate fresh buffers and preserve `state_ins`, while inactive lane 1 aliases read-only.
+    {
+        let hk = 16usize;
+        let hv = 48usize;
+        let num_lanes = 3usize;
+        let w = (2 * hk + hv) * D;
+        let z_dim = hv * D;
+        let roffs = [0i32, 2, 4, 7];
+        let t_tot = 7usize;
+        let proffs = [0i32, 3, 3, 7];
+        let p_tot = 7usize;
+        let pkeeps = [2i32, 0, 3];
+        let active_prev_mask = 0b101u32;
+        let tag = "deferred(hk=16,hv=48,L=3)";
+
+        let qkv_v: Vec<f32> = (0..t_tot * w)
+            .map(|_| f32_round_bf16(rng.uniform(-0.8, 0.8)))
+            .collect();
+        let z_v: Vec<f32> = (0..t_tot * z_dim)
+            .map(|_| f32_round_bf16(rng.uniform(-0.8, 0.8)))
+            .collect();
+        let a_v: Vec<f32> = (0..t_tot * hv)
+            .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+            .collect();
+        let b_v: Vec<f32> = (0..t_tot * hv)
+            .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+            .collect();
+        let conv_w_v: Vec<f32> = (0..w * KC).map(|_| rng.uniform(-0.2, 0.2)).collect();
+        let scale_v: Vec<f32> = (0..hv).map(|_| rng.uniform(-0.5, -0.05)).collect();
+        let dt_v: Vec<f32> = (0..hv).map(|_| rng.uniform(-0.3, 0.3)).collect();
+        let norm_w_v: Vec<f32> = (0..D).map(|_| rng.uniform(0.7, 1.3)).collect();
+        let conv_in_v: Vec<f32> = (0..num_lanes * HIST * w)
+            .map(|_| f32_round_bf16(rng.uniform(-0.6, 0.6)))
+            .collect();
+        let pqkv_v: Vec<f32> = (0..p_tot * w)
+            .map(|_| f32_round_bf16(rng.uniform(-0.7, 0.7)))
+            .collect();
+        let pk_v: Vec<f32> = (0..p_tot * hk * D)
+            .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+            .collect();
+        let pv_v: Vec<f32> = (0..p_tot * hv * D)
+            .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+            .collect();
+        let pg_v: Vec<f32> = (0..p_tot * hv).map(|_| rng.uniform(0.7, 0.99)).collect();
+        let pb_v: Vec<f32> = (0..p_tot * hv).map(|_| rng.uniform(0.05, 0.5)).collect();
+
+        let qkv = bf16_array(&qkv_v, &[t_tot as i64, w as i64]);
+        let z = bf16_array(&z_v, &[t_tot as i64, z_dim as i64]);
+        let a = bf16_array(&a_v, &[t_tot as i64, hv as i64]);
+        let b = bf16_array(&b_v, &[t_tot as i64, hv as i64]);
+        let conv_w = MxArray::from_float32(&conv_w_v, &[w as i64, KC as i64]).unwrap();
+        let scale = MxArray::from_float32(&scale_v, &[hv as i64]).unwrap();
+        let dt = MxArray::from_float32(&dt_v, &[hv as i64]).unwrap();
+        let norm_w = MxArray::from_float32(&norm_w_v, &[D as i64]).unwrap();
+        let conv_in = bf16_array(&conv_in_v, &[num_lanes as i64, HIST as i64, w as i64]);
+        let prev_qkv = bf16_array(&pqkv_v, &[p_tot as i64, w as i64]);
+        let prev_k = bf16_array(&pk_v, &[p_tot as i64, hk as i64, D as i64]);
+        let prev_v = bf16_array(&pv_v, &[p_tot as i64, hv as i64, D as i64]);
+        let prev_g = MxArray::from_float32(&pg_v, &[p_tot as i64, hv as i64]).unwrap();
+        let prev_beta = MxArray::from_float32(&pb_v, &[p_tot as i64, hv as i64]).unwrap();
+        let roff_arr = MxArray::from_int32(&roffs, &[roffs.len() as i64]).unwrap();
+        let proff_arr = MxArray::from_int32(&proffs, &[proffs.len() as i64]).unwrap();
+        let pkeep_arr = MxArray::from_int32(&pkeeps, &[pkeeps.len() as i64]).unwrap();
+
+        let state_ins: Vec<MxArray> = (0..num_lanes)
+            .map(|_| {
+                let sv: Vec<f32> = (0..hv * D * D).map(|_| rng.uniform(-0.3, 0.3)).collect();
+                let s = MxArray::from_float32(&sv, &[1, hv as i64, D as i64, D as i64]).unwrap();
+                s.eval();
+                s
+            })
+            .collect();
+        let state_in_bits: Vec<Vec<u32>> = state_ins.iter().map(&f32_bits).collect();
+        let state_in_ptrs: Vec<*const std::ffi::c_void> =
+            state_ins.iter().map(MxArray::buffer_ptr).collect();
+
+        // Cross-check settled `(state_out, conv_out)` against `gdn_replay_settle_cuda`.
+        let state_batch = MxArray::concatenate_many(state_ins.iter().collect(), Some(0)).unwrap();
+        let (settle_s, settle_c) = gdn_replay_settle_cuda(
+            &state_batch,
+            &conv_in,
+            &prev_qkv,
+            &prev_k,
+            &prev_v,
+            &prev_g,
+            &prev_beta,
+            &proff_arr,
+            &pkeep_arr,
+            true,
+        )
+        .unwrap()
+        .expect("gdn_replay_settle_cuda admitted");
+        let settle_conv_bits = settle_c.to_uint16_native().unwrap();
+        let settle_state_bits: Vec<Vec<u32>> = (0..num_lanes)
+            .map(|l| {
+                let sl = settle_s.slice_axis(0, l as i64, l as i64 + 1).unwrap();
+                f32_bits(&sl)
+            })
+            .collect();
+
+        let s_refs: Vec<&MxArray> = state_ins.iter().collect();
+        let base = gdn_verify_batch_deferred_lanes_cuda(
+            &qkv,
+            &z,
+            &a,
+            &b,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            &s_refs,
+            &conv_in,
+            &prev_qkv,
+            &prev_k,
+            &prev_v,
+            &prev_g,
+            &prev_beta,
+            &roff_arr,
+            &proff_arr,
+            &pkeep_arr,
+            active_prev_mask,
+            EPS,
+            true,
+        )
+        .unwrap()
+        .expect("gdn_verify_batch_deferred_lanes_cuda admitted");
+        assert_eq!(
+            base.conv_out.to_uint16_native().unwrap(),
+            settle_conv_bits,
+            "{tag} conv_out mismatch vs replay_settle"
+        );
+        for l in 0..num_lanes {
+            base.state_outs[l].eval();
+            let got_ptr = base.state_outs[l].buffer_ptr();
+            if (active_prev_mask & (1u32 << l)) != 0 {
+                assert_ne!(
+                    got_ptr, state_in_ptrs[l],
+                    "{tag} active lane {l}: borrowed deferred MUST allocate fresh buffer"
+                );
+            } else {
+                assert_eq!(
+                    got_ptr, state_in_ptrs[l],
+                    "{tag} inactive lane {l}: MUST alias state_in read-only"
+                );
+            }
+            assert_eq!(
+                f32_bits(&base.state_outs[l]),
+                settle_state_bits[l],
+                "{tag} lane {l}: state_out mismatch vs replay_settle"
+            );
+            assert_eq!(
+                f32_bits(&state_ins[l]),
+                state_in_bits[l],
+                "{tag} lane {l}: borrowed state_in was mutated!"
+            );
+        }
+    }
+}
+
+/// Regression tests for native MLX state donation safety & chained multi-step reuse
+/// in `gdn_verify_batch_direct_lanes_cuda`:
+/// - (a) Retained evaluated native view (`s0.reshape(&[-1])`): even when `s0` is moved
+///   by value with unique Rust `Arc`, the shared native `array::Data` buffer MUST NOT
+///   be donated in-place and `view` must remain bit-for-bit untouched.
+/// - (b) Retained pre-construction lazy consumer (`s0.add(&one)`): even when `s0` is
+///   moved by value with unique Rust `Arc`, the shared native `ArrayDesc` MUST NOT be
+///   donated in-place and `lazy` must evaluate to original `s0 + 1` bit-for-bit.
+/// - (c) Post-construction lazy consumer (`s0_later = s0.clone()` before handoff, then
+///   `lazy_after = s0_later.add(&one)` AFTER graph construction): retaining any handle
+///   to attach a later consumer keeps `Arc::strong_count == 2`, forcing allocation so
+///   evaluating the GDN step first leaves `lazy_after` bit-for-bit equal to `s0 + 1`.
+/// - (d) Chained multi-step decode (`step1 -> eval -> step2 -> eval`): after
+///   evaluating multi-output `step1` and dropping old handles, consuming `step1_s0`
+///   into `step2` MUST donate and reuse `step1`'s exact `storage_ptr()`.
+#[test]
+fn qwen4_gdn_verify_batch_lanes_cuda_native_aliasing_and_chained_donation() {
+    if !cuda_available() {
+        return;
+    }
+    const D: usize = 128;
+    const HIST: usize = 3;
+    const KC: usize = HIST + 1;
+    const EPS: f64 = 1e-6;
+    const HK: usize = 16;
+    const HV: usize = 32;
+    const W: usize = (2 * HK + HV) * D;
+    const Z_DIM: usize = HV * D;
+    const T_TOT: usize = 2;
+
+    let mut rng = Rng::new(0xA11A_5ED0);
+    let f32_bits = |arr: &MxArray| -> Vec<u32> {
+        arr.to_float32()
+            .unwrap()
+            .iter()
+            .copied()
+            .map(f32::to_bits)
+            .collect()
+    };
+
+    let make_step_inputs = |rng: &mut Rng| {
+        let qkv_v: Vec<f32> = (0..T_TOT * W)
+            .map(|_| f32_round_bf16(rng.uniform(-0.8, 0.8)))
+            .collect();
+        let z_v: Vec<f32> = (0..T_TOT * Z_DIM)
+            .map(|_| f32_round_bf16(rng.uniform(-0.8, 0.8)))
+            .collect();
+        let a_v: Vec<f32> = (0..T_TOT * HV)
+            .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+            .collect();
+        let b_v: Vec<f32> = (0..T_TOT * HV)
+            .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+            .collect();
+        (
+            bf16_array(&qkv_v, &[T_TOT as i64, W as i64]),
+            bf16_array(&z_v, &[T_TOT as i64, Z_DIM as i64]),
+            bf16_array(&a_v, &[T_TOT as i64, HV as i64]),
+            bf16_array(&b_v, &[T_TOT as i64, HV as i64]),
+        )
+    };
+
+    let (qkv1, z1, a1, b1) = make_step_inputs(&mut rng);
+    let (qkv2, z2, a2, b2) = make_step_inputs(&mut rng);
+    let conv_w = MxArray::from_float32(
+        &(0..W * KC)
+            .map(|_| rng.uniform(-0.2, 0.2))
+            .collect::<Vec<_>>(),
+        &[W as i64, KC as i64],
+    )
+    .unwrap();
+    let scale = MxArray::from_float32(
+        &(0..HV)
+            .map(|_| rng.uniform(-0.5, -0.05))
+            .collect::<Vec<_>>(),
+        &[HV as i64],
+    )
+    .unwrap();
+    let dt = MxArray::from_float32(
+        &(0..HV).map(|_| rng.uniform(-0.3, 0.3)).collect::<Vec<_>>(),
+        &[HV as i64],
+    )
+    .unwrap();
+    let norm_w = MxArray::from_float32(
+        &(0..D).map(|_| rng.uniform(0.7, 1.3)).collect::<Vec<_>>(),
+        &[D as i64],
+    )
+    .unwrap();
+    let conv_in = bf16_array(
+        &(0..HIST * W)
+            .map(|_| f32_round_bf16(rng.uniform(-0.6, 0.6)))
+            .collect::<Vec<_>>(),
+        &[1, HIST as i64, W as i64],
+    );
+    let roff_arr = MxArray::from_int32(&[0, T_TOT as i32], &[2]).unwrap();
+
+    let s0_vals: Vec<f32> = (0..HV * D * D).map(|_| rng.uniform(-0.3, 0.3)).collect();
+    let s0_ref_bits: Vec<u32> = s0_vals.iter().copied().map(f32::to_bits).collect();
+    let s0_plus_one_bits: Vec<u32> = s0_vals.iter().map(|&v| (v + 1.0f32).to_bits()).collect();
+    let make_fresh_s0 = || {
+        let s = MxArray::from_float32(&s0_vals, &[1, HV as i64, D as i64, D as i64]).unwrap();
+        // Materialize in device VRAM via GPU copy so `s` is device-resident on
+        // both unified and discrete GPUs (`from_float32` may leave a managed buffer).
+        let dev = s.deep_copy().unwrap();
+        dev.eval();
+        mlx_core::array::synchronize();
+        dev
+    };
+
+    // Reference 2-step outputs (shared clones prevent donation).
+    let ref_s0 = make_fresh_s0();
+    let GdnDirectLanesOutcome::Ready {
+        out: ref_out1,
+        next_states: ref_states1,
+        next_convs: ref_conv1,
+    } = gdn_verify_batch_direct_lanes_cuda(
+        &qkv1,
+        &z1,
+        &a1,
+        &b1,
+        &conv_w,
+        &scale,
+        &dt,
+        &norm_w,
+        vec![ref_s0.clone()],
+        &conv_in,
+        &roff_arr,
+        EPS,
+        true,
+    )
+    .unwrap()
+    else {
+        panic!("reference step1 not admitted");
+    };
+    let ref_out1_bits = ref_out1.to_uint16_native().unwrap();
+    let ref_conv1_bits = ref_conv1.to_uint16_native().unwrap();
+    let ref_state1_bits = f32_bits(&ref_states1[0]);
+
+    let GdnDirectLanesOutcome::Ready {
+        out: ref_out2,
+        next_states: ref_states2,
+        next_convs: ref_conv2,
+    } = gdn_verify_batch_direct_lanes_cuda(
+        &qkv2,
+        &z2,
+        &a2,
+        &b2,
+        &conv_w,
+        &scale,
+        &dt,
+        &norm_w,
+        vec![ref_states1[0].clone()],
+        &ref_conv1,
+        &roff_arr,
+        EPS,
+        true,
+    )
+    .unwrap()
+    else {
+        panic!("reference step2 not admitted");
+    };
+    let ref_out2_bits = ref_out2.to_uint16_native().unwrap();
+    let ref_conv2_bits = ref_conv2.to_uint16_native().unwrap();
+    let ref_state2_bits = f32_bits(&ref_states2[0]);
+
+    // (a) Retained evaluated native view (`reshape`) while `s0` is moved by value.
+    {
+        let s0 = make_fresh_s0();
+        let s0_ptr = s0.buffer_ptr();
+        assert!(!s0_ptr.is_null());
+        let view = s0.reshape(&[-1]).unwrap();
+        view.eval();
+        mlx_core::array::synchronize();
+        assert_eq!(
+            view.buffer_ptr(),
+            s0_ptr,
+            "evaluated reshape view must alias s0's native storage buffer"
+        );
+
+        let GdnDirectLanesOutcome::Ready {
+            out,
+            next_states,
+            next_convs: next_conv,
+        } = gdn_verify_batch_direct_lanes_cuda(
+            &qkv1,
+            &z1,
+            &a1,
+            &b1,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            vec![s0],
+            &conv_in,
+            &roff_arr,
+            EPS,
+            true,
+        )
+        .unwrap()
+        else {
+            panic!("evaluated-view case not admitted");
+        };
+        assert_eq!(
+            out.to_uint16_native().unwrap(),
+            ref_out1_bits,
+            "evaluated-view case: out mismatch"
+        );
+        assert_eq!(
+            next_conv.to_uint16_native().unwrap(),
+            ref_conv1_bits,
+            "evaluated-view case: conv mismatch"
+        );
+        next_states[0].eval();
+        assert_ne!(
+            next_states[0].buffer_ptr(),
+            s0_ptr,
+            "evaluated-view case: MUST NOT donate buffer still shared with evaluated view"
+        );
+        assert_eq!(
+            f32_bits(&next_states[0]),
+            ref_state1_bits,
+            "evaluated-view case: state_out mismatch"
+        );
+        assert_eq!(
+            f32_bits(&view),
+            s0_ref_bits,
+            "evaluated-view case: retained view bytes were corrupted!"
+        );
+    }
+
+    // (b) Retained pre-construction lazy consumer (`s0.add(&one)`) while `s0` is moved by value.
+    {
+        let s0 = make_fresh_s0();
+        let s0_ptr = s0.buffer_ptr();
+        assert!(!s0_ptr.is_null());
+        let one = MxArray::from_float32(&[1.0f32], &[1]).unwrap();
+        one.eval();
+        let lazy = s0.add(&one).unwrap();
+
+        let GdnDirectLanesOutcome::Ready {
+            out,
+            next_states,
+            next_convs: next_conv,
+        } = gdn_verify_batch_direct_lanes_cuda(
+            &qkv1,
+            &z1,
+            &a1,
+            &b1,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            vec![s0],
+            &conv_in,
+            &roff_arr,
+            EPS,
+            true,
+        )
+        .unwrap()
+        else {
+            panic!("lazy-consumer case not admitted");
+        };
+        // Evaluate GDN outputs FIRST so an erroneous in-place mutation would
+        // clobber `s0`'s buffer before `lazy` ever executes.
+        assert_eq!(
+            out.to_uint16_native().unwrap(),
+            ref_out1_bits,
+            "lazy-consumer case: out mismatch"
+        );
+        assert_eq!(
+            next_conv.to_uint16_native().unwrap(),
+            ref_conv1_bits,
+            "lazy-consumer case: conv mismatch"
+        );
+        next_states[0].eval();
+        assert_ne!(
+            next_states[0].buffer_ptr(),
+            s0_ptr,
+            "lazy-consumer case: MUST NOT donate buffer still referenced by lazy graph consumer"
+        );
+        assert_eq!(
+            f32_bits(&next_states[0]),
+            ref_state1_bits,
+            "lazy-consumer case: state_out mismatch"
+        );
+        assert_eq!(
+            f32_bits(&lazy),
+            s0_plus_one_bits,
+            "lazy-consumer case: retained lazy consumer observed mutated state!"
+        );
+    }
+
+    // (c) Post-construction lazy consumer: retaining a clone (`s0_later`) to build
+    // a lazy op AFTER graph construction keeps `Arc::strong_count == 2` during handoff,
+    // forcing fresh allocation so evaluation order cannot alter `lazy_after`.
+    {
+        let s0 = make_fresh_s0();
+        let s0_ptr = s0.buffer_ptr();
+        assert!(!s0_ptr.is_null());
+        let s0_later = s0.clone();
+        let one = MxArray::from_float32(&[1.0f32], &[1]).unwrap();
+        one.eval();
+
+        let GdnDirectLanesOutcome::Ready {
+            out,
+            next_states,
+            next_convs: next_conv,
+        } = gdn_verify_batch_direct_lanes_cuda(
+            &qkv1,
+            &z1,
+            &a1,
+            &b1,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            vec![s0],
+            &conv_in,
+            &roff_arr,
+            EPS,
+            true,
+        )
+        .unwrap()
+        else {
+            panic!("post-construction lazy-consumer case not admitted");
+        };
+        // Attach the lazy consumer AFTER graph construction and drop `s0_later`
+        // before evaluating GDN outputs first.
+        let lazy_after = s0_later.add(&one).unwrap();
+        drop(s0_later);
+
+        assert_eq!(
+            out.to_uint16_native().unwrap(),
+            ref_out1_bits,
+            "post-construction lazy case: out mismatch"
+        );
+        assert_eq!(
+            next_conv.to_uint16_native().unwrap(),
+            ref_conv1_bits,
+            "post-construction lazy case: conv mismatch"
+        );
+        next_states[0].eval();
+        assert_ne!(
+            next_states[0].buffer_ptr(),
+            s0_ptr,
+            "post-construction lazy case: MUST NOT donate when caller retained a clone"
+        );
+        assert_eq!(
+            f32_bits(&next_states[0]),
+            ref_state1_bits,
+            "post-construction lazy case: state_out mismatch"
+        );
+        assert_eq!(
+            f32_bits(&lazy_after),
+            s0_plus_one_bits,
+            "post-construction lazy case: later lazy consumer observed mutated state!"
+        );
+    }
+
+    // (d) Chained multi-step decode: step1 -> eval -> synchronize (drain completion worker)
+    // -> drop old refs -> step2 -> eval MUST donate in-place on BOTH step1 and step2!
+    {
+        let init_s0 = make_fresh_s0();
+        let init_ptr = init_s0.buffer_ptr();
+        assert!(!init_ptr.is_null());
+
+        let GdnDirectLanesOutcome::Ready {
+            out: step1_out,
+            next_states: mut step1_states,
+            next_convs: step1_conv,
+        } = gdn_verify_batch_direct_lanes_cuda(
+            &qkv1,
+            &z1,
+            &a1,
+            &b1,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            vec![init_s0],
+            &conv_in,
+            &roff_arr,
+            EPS,
+            true,
+        )
+        .unwrap()
+        else {
+            panic!("chained step1 not admitted");
+        };
+        assert_eq!(
+            step1_out.to_uint16_native().unwrap(),
+            ref_out1_bits,
+            "chained step1: out mismatch"
+        );
+        assert_eq!(
+            step1_conv.to_uint16_native().unwrap(),
+            ref_conv1_bits,
+            "chained step1: conv mismatch"
+        );
+        step1_states[0].eval();
+        drop(step1_out);
+        // Drain CUDA completion worker so temporary eval references are released
+        // deterministically before constructing step2.
+        mlx_core::array::synchronize();
+        let step1_ptr = step1_states[0].buffer_ptr();
+        assert_eq!(
+            step1_ptr, init_ptr,
+            "chained step1: MUST donate initial device state buffer in-place"
+        );
+
+        let step1_s0 = step1_states.pop().unwrap();
+        let GdnDirectLanesOutcome::Ready {
+            out: step2_out,
+            next_states: step2_states,
+            next_convs: step2_conv,
+        } = gdn_verify_batch_direct_lanes_cuda(
+            &qkv2,
+            &z2,
+            &a2,
+            &b2,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            vec![step1_s0],
+            &step1_conv,
+            &roff_arr,
+            EPS,
+            true,
+        )
+        .unwrap()
+        else {
+            panic!("chained step2 not admitted");
+        };
+        assert_eq!(
+            step2_out.to_uint16_native().unwrap(),
+            ref_out2_bits,
+            "chained step2: out mismatch"
+        );
+        assert_eq!(
+            step2_conv.to_uint16_native().unwrap(),
+            ref_conv2_bits,
+            "chained step2: conv mismatch"
+        );
+        step2_states[0].eval();
+        assert_eq!(
+            step2_states[0].buffer_ptr(),
+            step1_ptr,
+            "chained step2: MUST reuse step1's exact GPU buffer in-place after synchronize()"
+        );
+        assert_eq!(
+            f32_bits(&step2_states[0]),
+            ref_state2_bits,
+            "chained step2: state_out mismatch"
+        );
+    }
+
+    // (e) Host-migrated input (`to_float32()` moves buffer to unified/host memory,
+    // `CudaBuffer::device == -1`):
+    //   - On GPUs without concurrent managed access (e.g. Windows WDDM / discrete),
+    //     step1 MUST promote pinned host memory into fresh device VRAM (`step1_ptr != host_ptr`).
+    //   - On all CUDA GPUs (including concurrent managed access), step2 MUST then
+    //     donate step1's buffer in-place (`step2_ptr == step1_ptr`) with 0-ULP parity.
+    {
+        let host_s0 = make_fresh_s0();
+        let _ = host_s0.to_float32().unwrap();
+        mlx_core::array::synchronize();
+        let host_ptr = host_s0.buffer_ptr();
+        assert!(!host_ptr.is_null());
+
+        let GdnDirectLanesOutcome::Ready {
+            out: step1_out,
+            next_states: mut step1_states,
+            next_convs: step1_conv,
+        } = gdn_verify_batch_direct_lanes_cuda(
+            &qkv1,
+            &z1,
+            &a1,
+            &b1,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            vec![host_s0],
+            &conv_in,
+            &roff_arr,
+            EPS,
+            true,
+        )
+        .unwrap()
+        else {
+            panic!("host-migrated step1 not admitted");
+        };
+        assert_eq!(
+            step1_out.to_uint16_native().unwrap(),
+            ref_out1_bits,
+            "host-migrated step1: out mismatch"
+        );
+        assert_eq!(
+            step1_conv.to_uint16_native().unwrap(),
+            ref_conv1_bits,
+            "host-migrated step1: conv mismatch"
+        );
+        step1_states[0].eval();
+        drop(step1_out);
+        mlx_core::array::synchronize();
+        let step1_ptr = step1_states[0].buffer_ptr();
+        #[cfg(windows)]
+        assert_ne!(
+            step1_ptr, host_ptr,
+            "host-migrated step1: MUST promote pinned host state into fresh device VRAM on WDDM"
+        );
+        #[cfg(not(windows))]
+        let _ = host_ptr;
+
+        let step1_s0 = step1_states.pop().unwrap();
+        let GdnDirectLanesOutcome::Ready {
+            out: step2_out,
+            next_states: step2_states,
+            next_convs: step2_conv,
+        } = gdn_verify_batch_direct_lanes_cuda(
+            &qkv2,
+            &z2,
+            &a2,
+            &b2,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            vec![step1_s0],
+            &step1_conv,
+            &roff_arr,
+            EPS,
+            true,
+        )
+        .unwrap()
+        else {
+            panic!("host-migrated step2 not admitted");
+        };
+        assert_eq!(
+            step2_out.to_uint16_native().unwrap(),
+            ref_out2_bits,
+            "host-migrated step2: out mismatch"
+        );
+        assert_eq!(
+            step2_conv.to_uint16_native().unwrap(),
+            ref_conv2_bits,
+            "host-migrated step2: conv mismatch"
+        );
+        step2_states[0].eval();
+        assert_eq!(
+            step2_states[0].buffer_ptr(),
+            step1_ptr,
+            "host-migrated step2: MUST donate step1's promoted device buffer in-place"
+        );
+        assert_eq!(
+            f32_bits(&step2_states[0]),
+            ref_state2_bits,
+            "host-migrated step2: state_out mismatch"
+        );
+    }
+}

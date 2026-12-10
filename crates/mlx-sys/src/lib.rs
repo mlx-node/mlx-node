@@ -6083,6 +6083,7 @@ unsafe extern "C" {
         num_lanes: i32,
         conv_in_h: *mut mlx_array,
         row_offsets_h: *mut mlx_array,
+        inplace_state_mask: u32,
         eps: f64,
         tiled_heads: bool,
         outputs: *mut *mut mlx_array,
@@ -6478,6 +6479,9 @@ unsafe extern "C" {
     // Null unless the array is available and already waited on; never waits
     // and never throws.
     pub fn mlx_array_data_ptr(handle: *mut mlx_array) -> *const std::ffi::c_void;
+    // Opaque allocator buffer handle (`buffer().ptr()`) without migrating CUDA
+    // device memory to host/managed memory.
+    pub fn mlx_array_buffer_ptr(handle: *mut mlx_array) -> *const std::ffi::c_void;
 }
 
 unsafe extern "C" {

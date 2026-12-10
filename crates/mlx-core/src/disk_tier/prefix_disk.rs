@@ -12,7 +12,8 @@
 //! ```
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use std::collections::{HashMap, VecDeque};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
@@ -963,6 +964,14 @@ pub struct PrefixDisk<C: PrefixCodec> {
     points: VecDeque<Point>,
     owed: Vec<Owed>,
     closing_by: Option<Instant>,
+    /// Memoized positive [`Self::chain_ssd_intact`] verdicts keyed by
+    /// `(state_key, row, draft_window)` and stamped with the
+    /// `ColdCacheManager::removal_epoch` observed under the index lock.
+    intact_cache: RefCell<(u64, HashSet<(ColdCacheKey, usize, Option<usize>)>)>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    intact_cache_hits: std::cell::Cell<u64>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    intact_cache_misses: std::cell::Cell<u64>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub encoded: usize,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -1056,6 +1065,11 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             points: VecDeque::new(),
             owed: Vec::new(),
             closing_by: None,
+            intact_cache: RefCell::new((0, HashSet::new())),
+            #[cfg(any(test, feature = "test-hooks"))]
+            intact_cache_hits: std::cell::Cell::new(0),
+            #[cfg(any(test, feature = "test-hooks"))]
+            intact_cache_misses: std::cell::Cell::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
             encoded: 0,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -1251,6 +1265,16 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         &self.lane.spans
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn intact_cache_hits(&self) -> u64 {
+        self.intact_cache_hits.get()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn intact_cache_misses(&self) -> u64 {
+        self.intact_cache_misses.get()
+    }
+
     fn copying(&self) -> bool {
         self.persistent
             || self
@@ -1267,6 +1291,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
 
     pub(crate) fn reset(&mut self) {
         self.cursors.clear();
+        self.intact_cache.get_mut().1.clear();
         self.skip_once = true;
     }
 
@@ -2247,6 +2272,136 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         self.closing_by = Some(by);
     }
 
+    #[cfg(not(feature = "test-hooks"))]
+    pub(crate) fn chain_ssd_intact(
+        &self,
+        state_key: ColdCacheKey,
+        tokens: &[u32],
+        keys: &[Vec<u64>],
+        salt: u64,
+        row: usize,
+        draft_window: Option<usize>,
+    ) -> bool {
+        self.chain_ssd_intact_inner(state_key, tokens, keys, salt, row, draft_window)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn chain_ssd_intact(
+        &self,
+        state_key: ColdCacheKey,
+        tokens: &[u32],
+        keys: &[Vec<u64>],
+        salt: u64,
+        row: usize,
+        draft_window: Option<usize>,
+    ) -> bool {
+        self.chain_ssd_intact_inner(state_key, tokens, keys, salt, row, draft_window)
+    }
+
+    /// Pure in-memory check (zero disk I/O) that `state_key` (in
+    /// `ColdGroup::DFlash2State`), every KV block of `tokens[..row]` (in
+    /// `ColdGroup::Kv`), and any required `HybridDraft` segments for
+    /// `draft_window` remain indexed in `self.manager`.
+    ///
+    /// Positive results are memoized per `(state_key, row, draft_window)` at
+    /// the `ColdCacheManager::removal_epoch` observed under the single index
+    /// lock acquisition, so repeated eviction checks stay O(1) until a removal
+    /// occurs.
+    fn chain_ssd_intact_inner(
+        &self,
+        state_key: ColdCacheKey,
+        tokens: &[u32],
+        keys: &[Vec<u64>],
+        salt: u64,
+        row: usize,
+        draft_window: Option<usize>,
+    ) -> bool {
+        let n = row / C::BLOCK_ROWS;
+        if n == 0 || !row.is_multiple_of(C::BLOCK_ROWS) || tokens.len() < row {
+            return false;
+        }
+        let cache_key = (state_key, row, draft_window);
+        let Some(current_epoch) = self.manager.removal_epoch() else {
+            return false;
+        };
+        {
+            let cache = self.intact_cache.borrow();
+            if cache.0 == current_epoch && cache.1.contains(&cache_key) {
+                #[cfg(any(test, feature = "test-hooks"))]
+                self.intact_cache_hits
+                    .set(self.intact_cache_hits.get().saturating_add(1));
+                return true;
+            }
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.intact_cache_misses
+            .set(self.intact_cache_misses.get().saturating_add(1));
+        if !self
+            .manager
+            .contains_in(&state_key, ColdGroup::DFlash2State)
+        {
+            return false;
+        }
+        let line = Lineage {
+            tokens: &tokens[..row],
+            extra_keys: keys,
+            salt,
+        };
+        let kv_keys = lineage_keys(ColdGroup::Kv, self.fingerprint, line, C::BLOCK_ROWS as u32);
+        if kv_keys.len() != n {
+            return false;
+        }
+        let draft_keys = match draft_window {
+            Some(stride) if stride > 0 => {
+                let count = self.codec.expected_segment_count(row, stride);
+                if count == 0 {
+                    Vec::new()
+                } else {
+                    let draft_chain = lineage_keys(
+                        ColdGroup::HybridDraft,
+                        self.fingerprint,
+                        line,
+                        C::BLOCK_ROWS as u32,
+                    );
+                    let Some(keys) = (0..count)
+                        .map(|k| {
+                            draft_segment_key(
+                                self.fingerprint,
+                                &draft_chain,
+                                tokens,
+                                C::BLOCK_ROWS,
+                                stride,
+                                k,
+                            )
+                        })
+                        .collect::<Option<Vec<_>>>()
+                    else {
+                        return false;
+                    };
+                    keys
+                }
+            }
+            _ => Vec::new(),
+        };
+        let Some((ok, epoch)) = self.manager.contains_all_groups(&[
+            (ColdGroup::DFlash2State, std::slice::from_ref(&state_key)),
+            (ColdGroup::Kv, kv_keys.as_slice()),
+            (ColdGroup::HybridDraft, draft_keys.as_slice()),
+        ]) else {
+            return false;
+        };
+        if ok {
+            let mut cache = self.intact_cache.borrow_mut();
+            if epoch != cache.0 {
+                cache.1.clear();
+                cache.0 = epoch;
+            }
+            cache.1.insert(cache_key);
+        }
+        ok
+    }
+
     pub(crate) fn chain_whole(
         &self,
         tokens: &[u32],
@@ -2261,17 +2416,16 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         if n == 0 || !row.is_multiple_of(C::BLOCK_ROWS) || tokens.len() < row {
             return None;
         }
-        if !pad_keys && keys.len() < n {
-            return None;
-        }
         let padded: Vec<Vec<u64>>;
-        let block_keys: &[Vec<u64>] = if pad_keys {
+        let block_keys: &[Vec<u64>] = if keys.len() >= n {
+            &keys[..n]
+        } else if pad_keys {
             padded = (0..n)
                 .map(|i| keys.get(i).cloned().unwrap_or_default())
                 .collect();
             &padded
         } else {
-            &keys[..n]
+            return None;
         };
         let line = Lineage {
             tokens: &tokens[..row],
@@ -2286,17 +2440,23 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             salt,
         );
         let hit = hot.iter().take_while(|&&h| cached(h)).count();
+        let cold_suffix = &cold[hit.min(n)..];
         let kv_whole = hot.len() == n
             && cold.len() == n
-            && cold[hit.min(n)..]
-                .iter()
-                .all(|key| self.manager.contains(key));
+            && (cold_suffix.is_empty()
+                || self
+                    .manager
+                    .contains_all_groups(&[(ColdGroup::Kv, cold_suffix)])
+                    .is_some_and(|(ok, _)| ok));
         if !kv_whole {
             return None;
         }
         match draft_window {
             Some(stride) if stride > 0 => {
                 let count = self.codec.expected_segment_count(row, stride);
+                if count == 0 {
+                    return Some(Vec::new());
+                }
                 let draft_chain = lineage_keys(
                     ColdGroup::HybridDraft,
                     self.fingerprint,
@@ -2316,8 +2476,9 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                     })
                     .collect::<Option<Vec<_>>>()
                     .filter(|keys| {
-                        keys.iter()
-                            .all(|key| self.manager.contains_in(key, ColdGroup::HybridDraft))
+                        self.manager
+                            .contains_all_groups(&[(ColdGroup::HybridDraft, keys.as_slice())])
+                            .is_some_and(|(ok, _)| ok)
                     })
             }
             _ => Some(Vec::new()),
