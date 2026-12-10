@@ -2732,8 +2732,13 @@ describe('AgentHost Work memory integration', () => {
     try {
       const { sessionId } = await fake.host.createSession({ modelId: 'qwen3.5-4b', cwd: fake.project });
       expect(capturedEnv).toHaveLength(1);
-      expect(capturedEnv[0]!.NODE_OPTIONS).toMatch(/^--max-old-space-size=\d+$/);
-      expect(capturedEnv[0]!.NODE_OPTIONS).not.toContain('--inspect');
+      const nodeOptions = capturedEnv[0]!.NODE_OPTIONS ?? '';
+      const prefix = '--max-old-space-size=';
+      expect(nodeOptions.startsWith(prefix)).toBe(true);
+      const capText = nodeOptions.slice(prefix.length);
+      expect(capText.length).toBeGreaterThan(0);
+      expect(Array.from(capText).every((ch) => ch >= '0' && ch <= '9')).toBe(true);
+      expect(nodeOptions).not.toContain('--inspect');
       expect(createdGuardOpts).not.toBeNull();
       expect(createdGuardOpts!.rootPid).toBeGreaterThan(1);
       expect(guardStarted).toBe(1);

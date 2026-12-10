@@ -33,12 +33,7 @@ import {
   subagentRows,
 } from '../lib/agents';
 import type { AppEndContext } from '../lib/app-ends';
-import {
-  browserCallOf,
-  browserNotAllowedCalls,
-  isBrowserDeniedNote,
-  lastBrowserCall,
-} from '../lib/browser-tools';
+import { browserCallOf, browserNotAllowedCalls, isBrowserDeniedNote, lastBrowserCall } from '../lib/browser-tools';
 import { entryShape, type ConversationState } from '../lib/chat-store';
 import { CHAT, fill } from '../lib/chat-strings';
 import {
