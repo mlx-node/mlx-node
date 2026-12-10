@@ -696,14 +696,17 @@ pub(crate) fn cuda_chunk_limit(paged: bool) -> usize {
 /// `MLX_QWEN4_CUDA_FAST=0`, Int8 KV, and default Metal-calibrated unit tests)
 /// returns [`super::MAX_PREFILL_CHUNK`] (1024).
 pub fn planned_prefill_chunk(c: &super::config::Config) -> usize {
+    let paged = super::paged_backend_enabled_for_config(c);
+    let kv_ok = c.kv_format == crate::transformer::KvFormat::Bf16
+        || (paged && c.kv_format == crate::transformer::KvFormat::Nvfp4);
     if tiled_cuda_prefill_scratch_active()
         && !crate::accelerator::host_has_metal()
         && super::cuda_paged_qsa_sm_supported()
         && super::cuda_qwen4_fast_enabled()
-        && c.kv_format == crate::transformer::KvFormat::Bf16
+        && kv_ok
         && c.activation_bf16
     {
-        cuda_chunk_limit(super::paged_backend_enabled_for_config(c))
+        cuda_chunk_limit(paged)
     } else {
         super::MAX_PREFILL_CHUNK
     }
@@ -757,7 +760,8 @@ pub fn prefill_scratch_with_tiled(
         && !crate::accelerator::host_has_metal()
         && super::cuda_paged_qsa_sm_supported()
         && super::cuda_qwen4_fast_enabled()
-        && c.kv_format == crate::transformer::KvFormat::Bf16
+        && (c.kv_format == crate::transformer::KvFormat::Bf16
+            || (paged && c.kv_format == crate::transformer::KvFormat::Nvfp4))
         && c.activation_bf16
         && c.head_dim == 256
         && c.num_key_value_heads > 0

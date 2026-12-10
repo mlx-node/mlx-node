@@ -43,6 +43,16 @@ unsafe extern "C-unwind" {
         shape: *const i64,
         ndim: usize,
     ) -> *mut mlx_array;
+    pub fn mlx_array_pack_u32_views(
+        data: *const u32,
+        total_words: usize,
+        word_offsets: *const usize,
+        shapes_flat: *const i64,
+        ndims: *const usize,
+        dtypes: *const i32,
+        num_views: usize,
+        out_views: *mut *mut mlx_array,
+    ) -> bool;
     pub fn mlx_array_from_uint8(data: *const u8, shape: *const i64, ndim: usize) -> *mut mlx_array;
     pub fn mlx_array_from_bool(data: *const bool, shape: *const i64, ndim: usize)
     -> *mut mlx_array;
@@ -4008,16 +4018,19 @@ unsafe extern "C-unwind" {
         out: *mut *mut mlx_array,
     ) -> bool;
 
-    // Store `rows` `[n, dim]` into a page pool's bf16 or f16 index plane of
-    // the same dtype at plane rows `slots` (int32 `[n]`), in place; `out` is
-    // the plane handle to adopt. False without Metal or on a contract
-    // violation.
+    // Store `rows` `[n, dim]` into a page pool's bf16, f16, or (CUDA) uint8 FP8
+    // index plane at plane rows `slots` (int32 `[n]`), in place; `out` is
+    // the plane handle to adopt. False without GPU or on a contract violation.
     pub fn mlx_paged_index_store(
         plane: *mut mlx_array,
         rows: *mut mlx_array,
         slots: *mut mlx_array,
         out: *mut *mut mlx_array,
     ) -> bool;
+
+    // Dequantize a uint8 signed FP8 E4M3 tensor (e.g. gathered index rows)
+    // to BFloat16 on CUDA. Returns null on non-CUDA builds or contract error.
+    pub fn mlx_paged_index_dequant_fp8_cuda(src: *mut mlx_array) -> *mut mlx_array;
 
     // Fused DFlash2 grouped dynamic causal conv: one elementwise dispatch
     // reproducing the pad/slice/add/mul/add chain bit-exactly (per-op dtype
@@ -5862,6 +5875,21 @@ unsafe extern "C" {
         pos_stride: i32,
     ) -> *mut mlx_array;
 
+    pub fn mlx_qwen4_index_kpool_compress_gather_cuda(
+        ik_all_h: *mut mlx_array,
+        tail_rows_h: *const *const mlx_array,
+        num_tail_slots: i32,
+        src_indices_h: *mut mlx_array,
+        block_positions_h: *mut mlx_array,
+        norm_w_h: *mut mlx_array,
+        inv_freq_h: *mut mlx_array,
+        rope_dims: i32,
+        rope_base: f32,
+        mscale: f32,
+        eps: f32,
+        weight_offset: f32,
+    ) -> *mut mlx_array;
+
     pub fn mlx_qwen4_qk_norm_rope_kv_store_yarn_cuda(
         q_in_h: *mut mlx_array,
         k_in_h: *mut mlx_array,
@@ -5890,6 +5918,8 @@ unsafe extern "C" {
         k_norm_w_h: *mut mlx_array,
         k_pool_h: *mut mlx_array,
         v_pool_h: *mut mlx_array,
+        k_scales_h: *mut mlx_array,
+        v_scales_h: *mut mlx_array,
         slot_mapping_h: *mut mlx_array,
         positions_h: *mut mlx_array,
         inv_freq_h: *mut mlx_array,
@@ -5903,6 +5933,8 @@ unsafe extern "C" {
         out_q: *mut *mut mlx_array,
         out_k_pool: *mut *mut mlx_array,
         out_v_pool: *mut *mut mlx_array,
+        out_k_scales: *mut *mut mlx_array,
+        out_v_scales: *mut *mut mlx_array,
     ) -> bool;
 
     pub fn mlx_qwen4_paged_qsa_prefill_cuda(
@@ -5911,6 +5943,8 @@ unsafe extern "C" {
         iw_h: *mut mlx_array,
         k_pool_h: *mut mlx_array,
         v_pool_h: *mut mlx_array,
+        k_scales_h: *mut mlx_array,
+        v_scales_h: *mut mlx_array,
         index_pool_h: *mut mlx_array,
         block_table_h: *mut mlx_array,
         base_pos: i32,
@@ -5925,6 +5959,8 @@ unsafe extern "C" {
         iw_h: *mut mlx_array,
         k_pool_h: *mut mlx_array,
         v_pool_h: *mut mlx_array,
+        k_scales_h: *mut mlx_array,
+        v_scales_h: *mut mlx_array,
         index_pool_h: *mut mlx_array,
         block_table_h: *mut mlx_array,
         row_to_lane_h: *mut mlx_array,
@@ -5973,11 +6009,15 @@ unsafe extern "C" {
     pub fn mlx_qwen4_paged_kv_compact_rows_cuda(
         k_pool_h: *mut mlx_array,
         v_pool_h: *mut mlx_array,
+        k_scales_h: *mut mlx_array,
+        v_scales_h: *mut mlx_array,
         src_slots_h: *mut mlx_array,
         dst_slots_h: *mut mlx_array,
         keep: i32,
         out_k_pool: *mut *mut mlx_array,
         out_v_pool: *mut *mut mlx_array,
+        out_k_scales: *mut *mut mlx_array,
+        out_v_scales: *mut *mut mlx_array,
     ) -> bool;
 
     pub fn mlx_qwen4_gdn_verify_batch_cuda(
@@ -6045,6 +6085,35 @@ unsafe extern "C" {
         row_offsets_h: *mut mlx_array,
         eps: f64,
         tiled_heads: bool,
+        outputs: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_qwen4_gdn_tree_batch_lanes_cuda(
+        qkv_h: *mut mlx_array,
+        z_h: *mut mlx_array,
+        a_h: *mut mlx_array,
+        b_h: *mut mlx_array,
+        conv_w_h: *mut mlx_array,
+        scale_h: *mut mlx_array,
+        dt_h: *mut mlx_array,
+        norm_w_h: *mut mlx_array,
+        row_offsets_h: *mut mlx_array,
+        conv_taps_h: *mut mlx_array,
+        parent_h: *mut mlx_array,
+        prev_keep_h: *mut mlx_array,
+        prev_indices_h: *mut mlx_array,
+        state_ins_h: *const *const mlx_array,
+        conv_ins_h: *const *const mlx_array,
+        prev_ks_h: *const *const mlx_array,
+        prev_vs_h: *const *const mlx_array,
+        prev_gs_h: *const *const mlx_array,
+        prev_betas_h: *const *const mlx_array,
+        num_lanes: i32,
+        active_prev_mask: u32,
+        inplace_state_mask: u32,
+        eps: f64,
+        tiled_heads: bool,
+        sigmoid_gate: bool,
         outputs: *mut *mut mlx_array,
     ) -> bool;
 
@@ -7417,6 +7486,9 @@ unsafe extern "C-unwind" {
     /// Minimum VMM physical allocation granularity in bytes (typically 2 MiB),
     /// or 0 when CUDA VMM is unsupported or on non-CUDA builds.
     pub fn mlx_cuda_kv_vmm_granularity() -> usize;
+    /// Maximum physical chunk size in bytes mapped by a single CUDA VMM
+    /// `cuMemCreate` handle (`kVmmMaxChunkBytes`), or 0 on non-CUDA builds.
+    pub fn mlx_cuda_kv_vmm_max_chunk_bytes() -> usize;
     /// Reserve a CUDA VMM virtual address range for up to `max_bytes`, map and
     /// zero-initialize the initial `shape`/`dtype_code` prefix, and write the
     /// initial owning MLX array view to `*out_view`. Returns null on failure
@@ -7443,6 +7515,20 @@ unsafe extern "C-unwind" {
         dtype_code: i32,
         preserved_bytes: usize,
         out_oom_retries: *mut u32,
+    ) -> *mut mlx_array;
+    /// Like [`mlx_cuda_kv_vmm_plane_resize`], with an explicit `zero_new_bytes`
+    /// flag. When `zero_new_bytes` is `false`, newly mapped tail pages skip
+    /// `cudaMemsetAsync` (and avoid marking `cuda_alloc_stream` pending),
+    /// eliminating the synchronous memset barrier for readers that strictly
+    /// predicate every access on valid written token/block bounds.
+    pub fn mlx_cuda_kv_vmm_plane_resize_ex(
+        plane: *mut mlx_cuda_vmm_plane,
+        new_shape: *const i64,
+        ndim: usize,
+        dtype_code: i32,
+        preserved_bytes: usize,
+        out_oom_retries: *mut u32,
+        zero_new_bytes: bool,
     ) -> *mut mlx_array;
     /// Current physically mapped bytes of a CUDA VMM plane (including any tail
     /// chunks retained by surviving old views). Returns 0 if null or on

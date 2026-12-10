@@ -833,6 +833,11 @@ impl RestoreUploadBudget {
         Self { chunks }
     }
 
+    /// Unbounded budget: upload every ready chunk until the batch finishes.
+    pub fn unlimited() -> Self {
+        Self::chunks(usize::MAX)
+    }
+
     pub fn remaining(&self) -> usize {
         self.chunks
     }
@@ -919,6 +924,184 @@ impl ColdRestoreBatchJob {
             uploaded: None,
             decoded_successes: self.decoded_successes,
             read: self.stats.read,
+        }
+    }
+
+    fn recv_chunk(&mut self) -> Option<ColdRestoreBatch> {
+        let receiver = self.receiver.as_ref()?;
+        match receiver.recv() {
+            Ok(mut batch) => {
+                self.decoded_successes += batch.blocks.iter().filter(|b| b.is_some()).count();
+                batch.decoded_successes = self.decoded_successes;
+                self.stats.read = batch.read;
+                if batch.final_chunk || batch.worker_failed {
+                    self.receiver = None;
+                }
+                Some(batch)
+            }
+            Err(_) => Some(self.fail()),
+        }
+    }
+
+    /// Blocking counterpart of [`Self::poll_upload`]: waits on the background
+    /// reader channel for each chunk and uploads it immediately via
+    /// `pool.write_blocks_all_layers`, overlapping disk reads of chunk N+1
+    /// with the GPU H2D batch upload of chunk N without busy-spinning.
+    pub fn wait_upload(
+        &mut self,
+        pool: &LayerKVPool,
+        reserved: &[Arc<PhysicalBlock>],
+        identities: &[RestorePrefixIdentity],
+    ) -> ColdRestoreBatch {
+        loop {
+            self.stats.polls = self.stats.polls.saturating_add(1);
+            let Some(chunk) = self.recv_chunk() else {
+                return self.fail();
+            };
+            let started = Instant::now();
+            let landed = self.upload_chunk(pool, reserved, identities, chunk);
+            self.stats.upload += started.elapsed();
+            if let Some(batch) = landed {
+                return batch;
+            }
+        }
+    }
+
+    /// Blocking decode-before-reserve counterpart of [`Self::wait_upload`]:
+    /// waits for each decoded chunk from the background reader, validates every
+    /// block's token identity and pool layout BEFORE reserving destination
+    /// blocks from `allocator` (reserving only `chunk.blocks.len()` blocks at a
+    /// time, respecting `held`), and uploads the entire chunk in a single
+    /// `pool.write_blocks_all_layers` call.
+    ///
+    /// If chunk 0 fails to open, decode, or validate on disk, ZERO blocks are
+    /// reserved and ZERO unrelated hot prefixes are evicted. If a later chunk
+    /// fails to decode, validate, reserve, or upload, every block reserved for
+    /// earlier chunks is freed immediately and a failed [`ColdRestoreBatch`] is
+    /// returned alongside an empty `Vec`.
+    pub fn wait_reserve_upload(
+        &mut self,
+        pool: &LayerKVPool,
+        allocator: &Mutex<BlockAllocator>,
+        held: u32,
+        identities: &[RestorePrefixIdentity],
+    ) -> (ColdRestoreBatch, Vec<Arc<PhysicalBlock>>) {
+        let mut reserved: Vec<Arc<PhysicalBlock>> = Vec::with_capacity(self.expected_blocks);
+        let free_all = |blocks: Vec<Arc<PhysicalBlock>>| {
+            if !blocks.is_empty() {
+                let mut guard = allocator
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for block in blocks {
+                    guard.free(block);
+                }
+            }
+        };
+        if !self.collected.is_empty()
+            || self.uploaded.is_some()
+            || identities.len() != self.expected_blocks
+        {
+            return (self.fail(), Vec::new());
+        }
+        loop {
+            self.stats.polls = self.stats.polls.saturating_add(1);
+            let Some(chunk) = self.recv_chunk() else {
+                free_all(reserved);
+                return (self.fail(), Vec::new());
+            };
+            let started = Instant::now();
+            if chunk.worker_failed {
+                free_all(reserved);
+                self.stats.upload += started.elapsed();
+                return (self.fail(), Vec::new());
+            }
+            let start = reserved.len();
+            let chunk_len = chunk.blocks.len();
+            let end = start.saturating_add(chunk_len);
+            let valid = chunk_len > 0
+                && end <= self.expected_blocks
+                && (!chunk.final_chunk || end == self.expected_blocks)
+                && chunk
+                    .blocks
+                    .iter()
+                    .zip(&identities[start..end])
+                    .all(|(block, identity)| {
+                        block.as_ref().is_some_and(|block| {
+                            block.tokens == identity.tokens
+                                && layout_matches_pool(&block.layout, pool)
+                        })
+                    });
+            if !valid {
+                free_all(reserved);
+                self.stats.upload += started.elapsed();
+                return (self.fail(), Vec::new());
+            }
+            let chunk_reserved = u32::try_from(chunk_len).ok().and_then(|need| {
+                allocator
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .reserve(need, held)
+                    .ok()
+            });
+            let Some(chunk_reserved) = chunk_reserved else {
+                free_all(reserved);
+                self.stats.upload += started.elapsed();
+                return (self.fail(), Vec::new());
+            };
+            self.stats.chunks = self.stats.chunks.saturating_add(1);
+            let decoded = chunk.blocks.into_iter().flatten().collect::<Vec<_>>();
+            let uploads = decoded
+                .iter()
+                .zip(&chunk_reserved)
+                .map(|(cold, destination)| {
+                    (
+                        destination.block_id,
+                        cold.layers
+                            .iter()
+                            .map(|layer| (layer.keys.as_slice(), layer.values.as_slice()))
+                            .collect(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            if pool.write_blocks_all_layers(&uploads).is_err() {
+                free_all(chunk_reserved);
+                free_all(reserved);
+                self.stats.upload += started.elapsed();
+                return (self.fail(), Vec::new());
+            }
+            let chunk_bytes: u64 = decoded.iter().map(ColdCacheBlock::encoded_len).sum();
+            let progress = self.uploaded.get_or_insert_with(|| UploadedRestore {
+                pool_identity: pool.restore_identity(),
+                destinations: Vec::with_capacity(self.expected_blocks),
+                identities: identities.to_vec(),
+                blocks: 0,
+                bytes: 0,
+            });
+            if !Arc::ptr_eq(&progress.pool_identity, &pool.restore_identity()) {
+                free_all(chunk_reserved);
+                free_all(reserved);
+                self.stats.upload += started.elapsed();
+                return (self.fail(), Vec::new());
+            }
+            progress
+                .destinations
+                .extend(chunk_reserved.iter().map(|b| b.block_id));
+            progress.blocks = end;
+            progress.bytes += chunk_bytes;
+            reserved.extend(chunk_reserved);
+            self.stats.uploaded_blocks = end;
+            self.stats.upload += started.elapsed();
+            if chunk.final_chunk {
+                let batch = ColdRestoreBatch {
+                    blocks: Vec::new(),
+                    worker_failed: false,
+                    final_chunk: true,
+                    uploaded: self.uploaded.take(),
+                    decoded_successes: self.decoded_successes,
+                    read: self.stats.read,
+                };
+                return (batch, reserved);
+            }
         }
     }
 
@@ -4506,19 +4689,53 @@ impl ColdCacheManager {
         keys: Vec<ColdCacheKey>,
         fingerprint: ColdCacheFingerprint,
     ) -> Result<ColdRestoreBatchJob, String> {
-        #[cfg(any(test, feature = "test-hooks"))]
-        if let Some(bytes) = RESTORE_CHUNK_BYTES.with(std::cell::Cell::get) {
-            return self.begin_restore_batch_with_chunk_bytes(pool, keys, fingerprint, bytes);
-        }
-        self.begin_restore_batch_with_chunk_bytes(pool, keys, fingerprint, 16 << 20)
+        self.begin_restore_batch_chunked(pool, keys, fingerprint, usize::MAX)
     }
 
+    /// Like [`Self::begin_restore_batch`], also capping each emitted reader
+    /// chunk to at most `max_chunk_blocks` blocks (clamped to `>= 1`) so
+    /// callers using [`ColdRestoreBatchJob::wait_reserve_upload`] validate and
+    /// reserve destination blocks in bounded chunks.
+    pub fn begin_restore_batch_chunked(
+        &self,
+        pool: &LayerKVPool,
+        keys: Vec<ColdCacheKey>,
+        fingerprint: ColdCacheFingerprint,
+        max_chunk_blocks: usize,
+    ) -> Result<ColdRestoreBatchJob, String> {
+        let max_chunk_blocks = max_chunk_blocks.max(1);
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(bytes) = RESTORE_CHUNK_BYTES.with(std::cell::Cell::get) {
+            return self.begin_restore_batch_with_limits(
+                pool,
+                keys,
+                fingerprint,
+                bytes,
+                max_chunk_blocks,
+            );
+        }
+        self.begin_restore_batch_with_limits(pool, keys, fingerprint, 16 << 20, max_chunk_blocks)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
     fn begin_restore_batch_with_chunk_bytes(
         &self,
         pool: &LayerKVPool,
         keys: Vec<ColdCacheKey>,
         fingerprint: ColdCacheFingerprint,
         read_chunk_bytes: u64,
+    ) -> Result<ColdRestoreBatchJob, String> {
+        self.begin_restore_batch_with_limits(pool, keys, fingerprint, read_chunk_bytes, usize::MAX)
+    }
+
+    fn begin_restore_batch_with_limits(
+        &self,
+        pool: &LayerKVPool,
+        keys: Vec<ColdCacheKey>,
+        fingerprint: ColdCacheFingerprint,
+        read_chunk_bytes: u64,
+        max_chunk_blocks: usize,
     ) -> Result<ColdRestoreBatchJob, String> {
         if keys.is_empty() {
             return Err("cannot start an empty cold restore batch".to_string());
@@ -4553,9 +4770,10 @@ impl ColdCacheManager {
                     }
                     // Coalesce consecutive keys residing contiguously in the same
                     // `.coldseg` segment into a single 16 KiB-aligned `preadv`.
+                    let run_end = cursor.saturating_add(max_chunk_blocks).min(expected_blocks);
                     let loading = Instant::now();
                     let run_results = manager.load_restore_run(
-                        &keys[cursor..],
+                        &keys[cursor..run_end],
                         fingerprint,
                         max_encoded,
                         read_chunk_bytes,
@@ -4565,7 +4783,10 @@ impl ColdCacheManager {
                         let index = cursor;
                         cursor += 1;
                         let size = block.as_ref().map_or(0, ColdCacheBlock::encoded_len);
-                        if !blocks.is_empty() && bytes.saturating_add(size) > read_chunk_bytes {
+                        if !blocks.is_empty()
+                            && (blocks.len() >= max_chunk_blocks
+                                || bytes.saturating_add(size) > read_chunk_bytes)
+                        {
                             if sender
                                 .send(ColdRestoreBatch {
                                     blocks: std::mem::take(&mut blocks),
@@ -4930,7 +5151,7 @@ fn max_encoded_len_for_pool(pool: &LayerKVPool) -> u64 {
     let token_bytes = pool.block_size() as u64 * size_of::<u32>() as u64;
     let index_bytes = pool
         .layout()
-        .index_bytes()
+        .index_bytes_for(pool.index_dtype())
         .saturating_mul(pool.num_layers() as u64);
     kv_bytes
         .saturating_add(index_bytes)

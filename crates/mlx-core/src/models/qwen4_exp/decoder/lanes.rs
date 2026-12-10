@@ -114,7 +114,9 @@ pub struct VerifyLane {
 pub struct VerifyTreeLane<'a> {
     pub seq: SeqId,
     pub tree: &'a crate::models::qwen3_5::verify_tree::VerifyTree,
-    pub views: &'a crate::models::qwen3_5::verify_tree::TreeDeviceViews,
+    /// Optional pre-built solo `TreeDeviceViews` (only consulted on the rare
+    /// per-lane GDN fallback; `None` skips uploading 4 unused tensors/lane).
+    pub views: Option<&'a crate::models::qwen3_5::verify_tree::TreeDeviceViews>,
     pub state: DecoderState,
     pub ticket: Option<TreeVerifyTicket>,
     pub taps: Option<TappedRows>,
@@ -567,7 +569,7 @@ impl Decoder {
             || lanes.iter().any(|l| {
                 let t = l.tree.len();
                 !(1..=crate::models::qwen3_5::verify_tree::MAX_TREE_NODES).contains(&t)
-                    || l.views.tree_len != t
+                    || l.views.is_some_and(|v| v.tree_len != t)
             })
         {
             return Err(Error::from_reason(format!(
@@ -577,10 +579,13 @@ impl Decoder {
         }
         if !super::super::cuda_qwen4_fast_enabled()
             || self.paged.is_none()
-            || self.config.kv_format != crate::transformer::KvFormat::Bf16
+            || !matches!(
+                self.config.kv_format,
+                crate::transformer::KvFormat::Bf16 | crate::transformer::KvFormat::Nvfp4
+            )
         {
             return Err(Error::from_reason(
-                "Qwen4 multi-lane deferred CUDA tree verification requires paged BF16 CUDA fast mode",
+                "Qwen4 multi-lane deferred CUDA tree verification requires paged BF16/NVFP4 CUDA fast mode",
             ));
         }
         for lane in lanes.iter() {
@@ -751,15 +756,6 @@ impl Decoder {
             }
             self.prefetch_tree_ple_rows_lanes(&ple_specs[..n])?;
         }
-        let ple_taps_per_lane: Vec<Option<MxArray>> = if self.config.ple_layer_ids.is_empty() {
-            vec![None; lanes.len()]
-        } else {
-            lanes
-                .iter()
-                .map(|l| l.tree.ple_conv_taps_i32().map(Some))
-                .collect::<Result<Vec<_>>>()?
-        };
-
         let emb = self
             .weights
             .lookup_rows(&emb_key, &all_token_rows)?
@@ -770,7 +766,43 @@ impl Decoder {
             emb.astype(DType::BFloat16)?
         };
         let mut x = MxArray::tile(&emb, &[1, 1, self.config.hc_count as i32])?;
-        let paged_tree_plan = self.build_paged_multi_lane_tree_qsa_plan(lanes)?;
+
+        // Pack ALL wave metadata (PLE conv taps, QSA dense+sparse tables, and
+        // GDN wave routing tables) into ONE pinned buffer upload.
+        let mut wave_pack = crate::array::PackedU32Builder::with_capacity(1024, 24);
+        let ple_tap_slots: Vec<Option<crate::array::PackedU32Slot>> =
+            if self.config.ple_layer_ids.is_empty() {
+                vec![None; lanes.len()]
+            } else {
+                let mut flat = Vec::new();
+                let mut slots = Vec::with_capacity(lanes.len());
+                for lane in lanes.iter() {
+                    let taps = lane.tree.ple_conv_taps();
+                    let t = taps.len();
+                    flat.clear();
+                    flat.reserve(t * 4);
+                    for row in &taps {
+                        flat.extend_from_slice(row);
+                    }
+                    slots.push(Some(wave_pack.push_i32(&flat, &[t as i64, 4])?));
+                }
+                slots
+            };
+        let pending_qsa_plan =
+            self.prepare_paged_multi_lane_tree_qsa_plan(lanes, &mut wave_pack)?;
+        let first_linear = (0..layers).find(|&l| self.config.linear(l));
+        let pending_gdn_layout = cuda_deferred::WaveTreeGdnLayout::prepare_from_verify_tree_lanes(
+            lanes,
+            first_linear,
+            &mut wave_pack,
+        )?;
+        let packed_wave = wave_pack.finish()?;
+        let ple_taps_per_lane: Vec<Option<MxArray>> = ple_tap_slots
+            .into_iter()
+            .map(|slot| slot.map(|s| packed_wave[s.index()].clone()))
+            .collect();
+        let paged_tree_plan = pending_qsa_plan.finish(&packed_wave);
+        let mut wave_tree_gdn_layout = pending_gdn_layout.finish(&packed_wave);
         let direct_cuda =
             self.weights.direct_identity_ready(layers) && super::super::cuda_qwen4_fast_enabled();
         let mut next_normed: Option<MxArray> = None;
@@ -786,6 +818,7 @@ impl Decoder {
                 lanes,
                 i,
                 &paged_tree_plan,
+                &mut wave_tree_gdn_layout,
                 &ple_taps_per_lane,
                 next_normed.as_ref(),
                 want_mix,
@@ -985,6 +1018,287 @@ impl Decoder {
         Ok(logits)
     }
 
+    /// Batched multi-lane CUDA tree GDN layer (`1 <= L <= 4`, 2 launches/layer):
+    /// runs `gdn_tree_batch_lanes_cuda` ONCE across all lanes with zero per-lane
+    /// projection slicing, zero output concat, zero tape slicing, and in-place
+    /// `state_out` donation. Returns `Ok(None)` cleanly (restoring all taken
+    /// states/pending updates) if ineligible or rejected by the kernel.
+    fn cuda_verify_gdn_lanes_tree_batched(
+        &mut self,
+        projections: &GdnProjections,
+        lanes: &mut [VerifyTreeLane<'_>],
+        i: usize,
+        layout: &mut cuda_deferred::WaveTreeGdnLayout,
+    ) -> Result<Option<MxArray>> {
+        let num_lanes = lanes.len();
+        let c = self.config.clone();
+        let (nh, kh, kd, vd) = (
+            c.linear_num_value_heads as i64,
+            c.linear_num_key_heads as i64,
+            c.linear_key_head_dim as i64,
+            c.linear_value_head_dim as i64,
+        );
+        if !super::super::cuda_qwen4_fast_enabled()
+            || num_lanes == 0
+            || num_lanes > 4
+            || kd != 128
+            || vd != 128
+            || kh <= 0
+            || nh <= 0
+            || nh % kh != 0
+            || c.linear_conv_kernel_dim != 4
+            || !c.rms_norm_eps.is_finite()
+            || c.rms_norm_eps <= 0.0
+            || projections.qkv.dtype()? != DType::BFloat16
+            || projections.z.dtype()? != DType::BFloat16
+        {
+            return Ok(None);
+        }
+        let layers = c.num_hidden_layers;
+        for lane in lanes.iter_mut() {
+            if lane.state.cuda_pending_gdn.len() != layers {
+                lane.state.cuda_pending_gdn.resize(layers, None);
+            }
+            if let Some(pend) = lane.state.cuda_pending_gdn[i].as_ref()
+                && pend.keep > 16
+            {
+                return Ok(None);
+            }
+        }
+        let p = format!("layers.{i}.linear_attn");
+        let g = format!("blk.{i}");
+        let conv_w = self.dense(
+            &format!("{p}.conv1d.weight"),
+            &format!("{g}.ssm_conv1d.weight"),
+        )?;
+        let conv_w = if conv_w.dtype()? != DType::Float32 {
+            conv_w.astype(DType::Float32)?
+        } else {
+            conv_w
+        };
+        if conv_w.dtype()? != DType::Float32 {
+            return Ok(None);
+        }
+        let (scale, dt) = self.gdn_scale_dt(i, &p, &g)?;
+        let norm_w = self.dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))?;
+        if !matches!(norm_w.dtype()?, DType::Float32 | DType::BFloat16) {
+            return Ok(None);
+        }
+
+        // Check whether this layer's pending keeps/indices match the wave-level
+        // precomputed arrays (true for all 36 GDN layers in steady state).
+        let mut cur_prev_keep = [0i32; 4];
+        let mut cur_prev_indices = [0i32; 4 * 16];
+        let mut active_prev_mask = 0u32;
+        let mut need_dummy_state = false;
+        let mut need_dummy_conv = false;
+        let mut need_dummy_prev = false;
+        for (l, lane) in lanes.iter().enumerate() {
+            if lane.state.caches[i].recurrent.is_none() {
+                need_dummy_state = true;
+            }
+            if lane.state.caches[i].conv.is_none() {
+                need_dummy_conv = true;
+            }
+            if let Some(pend) = lane.state.cuda_pending_gdn[i].as_ref()
+                && pend.keep > 0
+            {
+                cur_prev_keep[l] = pend.keep as i32;
+                active_prev_mask |= 1u32 << l;
+                let base = pend.row_offset as i32;
+                for j in 0..pend.keep {
+                    let local = pend.accepted_nodes.get(j).copied().unwrap_or(j as i32);
+                    cur_prev_indices[l * 16 + j] = base + local;
+                }
+            } else {
+                need_dummy_prev = true;
+            }
+        }
+        let conv_width = (2 * kh + nh) * kd;
+        let dummy_state = if need_dummy_state {
+            Some(layout.dummy_state(nh, vd, kd)?)
+        } else {
+            None
+        };
+        let dummy_conv = if need_dummy_conv {
+            Some(layout.dummy_conv(conv_width)?)
+        } else {
+            None
+        };
+        let dummy_prev = if need_dummy_prev {
+            Some(layout.dummy_prev(kh, nh, kd, vd)?)
+        } else {
+            None
+        };
+
+        let matches_wave = active_prev_mask == layout.expected_active_prev_mask
+            && cur_prev_keep[..num_lanes] == layout.expected_prev_keep[..]
+            && cur_prev_indices[..num_lanes * 16] == layout.expected_prev_indices[..];
+        let (prev_keep_owned, prev_indices_owned) = if matches_wave {
+            (None, None)
+        } else {
+            (
+                Some(MxArray::from_int32(
+                    &cur_prev_keep[..num_lanes],
+                    &[num_lanes as i64],
+                )?),
+                Some(MxArray::from_int32(
+                    &cur_prev_indices[..num_lanes * 16],
+                    &[num_lanes as i64, 16],
+                )?),
+            )
+        };
+        let prev_keep_arr = prev_keep_owned.as_ref().unwrap_or(&layout.prev_keep_arr);
+        let prev_indices_arr = prev_indices_owned
+            .as_ref()
+            .unwrap_or(&layout.prev_indices_arr);
+
+        // Take each lane's `recurrent` and `cuda_pending_gdn[i]` out before the
+        // primitive call so sole-owned lanes (`Arc::strong_count == 1` and
+        // already available) can safely donate their recurrent buffer in-place
+        // via `inplace_state_mask`; restore EVERYTHING on `Err` or `Ok(None)`.
+        let mut taken_states: Vec<Option<MxArray>> = Vec::with_capacity(num_lanes);
+        let mut taken_pendings: Vec<Option<cuda_deferred::CudaPendingGdn>> =
+            Vec::with_capacity(num_lanes);
+        for lane in lanes.iter_mut() {
+            taken_states.push(lane.state.caches[i].recurrent.take());
+            taken_pendings.push(lane.state.cuda_pending_gdn[i].take());
+        }
+        let mut inplace_state_mask = 0u32;
+        for (l, state_opt) in taken_states.iter().enumerate() {
+            if (active_prev_mask & (1u32 << l)) != 0
+                && let Some(state) = state_opt.as_ref()
+                && std::sync::Arc::strong_count(&state.handle) == 1
+                && unsafe { mlx_sys::mlx_array_is_available(state.as_raw_ptr()) }
+            {
+                inplace_state_mask |= 1u32 << l;
+            }
+        }
+
+        let call_res = (|| -> Result<Option<crate::kernels::qwen4::GdnTreeBatchLanesOutputs>> {
+            let mut state_refs: Vec<&MxArray> = Vec::with_capacity(num_lanes);
+            let mut conv_refs: Vec<&MxArray> = Vec::with_capacity(num_lanes);
+            let mut pk_refs: Vec<&MxArray> = Vec::with_capacity(num_lanes);
+            let mut pv_refs: Vec<&MxArray> = Vec::with_capacity(num_lanes);
+            let mut pg_refs: Vec<&MxArray> = Vec::with_capacity(num_lanes);
+            let mut pb_refs: Vec<&MxArray> = Vec::with_capacity(num_lanes);
+
+            for l in 0..num_lanes {
+                let s_ref = match taken_states[l].as_ref() {
+                    Some(s) => s,
+                    None => dummy_state.as_ref().ok_or_else(|| {
+                        Error::from_reason("Qwen4 tree GDN batch missing dummy_state")
+                    })?,
+                };
+                state_refs.push(s_ref);
+                let c_ref = match lanes[l].state.caches[i].conv.as_ref() {
+                    Some(c) => c,
+                    None => dummy_conv.as_ref().ok_or_else(|| {
+                        Error::from_reason("Qwen4 tree GDN batch missing dummy_conv")
+                    })?,
+                };
+                conv_refs.push(c_ref);
+                if let Some(pend) = taken_pendings[l].as_ref().filter(|p| p.keep > 0) {
+                    pk_refs.push(&pend.k);
+                    pv_refs.push(&pend.v);
+                    pg_refs.push(&pend.g);
+                    pb_refs.push(&pend.beta);
+                } else {
+                    let (dk, dv, dg, db) = dummy_prev.as_ref().ok_or_else(|| {
+                        Error::from_reason("Qwen4 tree GDN batch missing dummy_prev")
+                    })?;
+                    pk_refs.push(dk);
+                    pv_refs.push(dv);
+                    pg_refs.push(dg);
+                    pb_refs.push(db);
+                }
+            }
+
+            crate::kernels::qwen4::gdn_tree_batch_lanes_cuda(
+                &projections.qkv,
+                &projections.z,
+                &projections.a,
+                &projections.b,
+                &conv_w,
+                &scale,
+                &dt,
+                &norm_w,
+                &layout.row_offsets_arr,
+                &layout.conv_taps_arr,
+                &layout.parent_arr,
+                prev_keep_arr,
+                prev_indices_arr,
+                &state_refs,
+                &conv_refs,
+                &pk_refs,
+                &pv_refs,
+                &pg_refs,
+                &pb_refs,
+                active_prev_mask,
+                inplace_state_mask,
+                c.rms_norm_eps,
+                self.gguf(),
+                c.output_gate_type == "sigmoid",
+            )
+        })();
+
+        let batch_out = match call_res {
+            Ok(Some(out)) => out,
+            Ok(None) => {
+                for (l, lane) in lanes.iter_mut().enumerate() {
+                    lane.state.caches[i].recurrent = taken_states[l].take();
+                    lane.state.cuda_pending_gdn[i] = taken_pendings[l].take();
+                }
+                return Ok(None);
+            }
+            Err(err) => {
+                for (l, lane) in lanes.iter_mut().enumerate() {
+                    lane.state.caches[i].recurrent = taken_states[l].take();
+                    lane.state.cuda_pending_gdn[i] = taken_pendings[l].take();
+                }
+                return Err(err);
+            }
+        };
+
+        let crate::kernels::qwen4::GdnTreeBatchLanesOutputs {
+            out,
+            k_tape,
+            v_tape,
+            g_tape,
+            beta_tape,
+            conv_outs,
+            state_outs,
+        } = batch_out;
+        for (l, ((lane, conv_out), state_out)) in
+            lanes.iter_mut().zip(conv_outs).zip(state_outs).enumerate()
+        {
+            let pre_conv = lane.state.caches[i].conv.take();
+            lane.state.caches[i].conv = Some(conv_out);
+            if (active_prev_mask & (1u32 << l)) == 0 {
+                // `prev_keep[l] == 0`: kernel skipped writing `state_out`, so
+                // keep the original `MxArray` (or `None`) untouched to preserve
+                // `Arc::strong_count` on any shared prefix `Cell` and avoid
+                // aliasing `dummy_state` across layers/lanes.
+                lane.state.caches[i].recurrent = taken_states[l].take();
+            } else {
+                lane.state.caches[i].recurrent = Some(state_out);
+            }
+            if let Some(ticket) = lane.ticket.as_mut() {
+                ticket.gdn_tapes[i] = Some(VerifyGdnLayerTape {
+                    qkv: projections.qkv.clone(),
+                    pre_conv,
+                    k: k_tape.clone(),
+                    v: v_tape.clone(),
+                    g: g_tape.clone(),
+                    beta: beta_tape.clone(),
+                    row_offset: layout.row_offsets[l],
+                    row_len: lane.tree.len(),
+                });
+            }
+        }
+        Ok(Some(out))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn verify_lanes_tree_layer(
         &mut self,
@@ -992,6 +1306,7 @@ impl Decoder {
         lanes: &mut [VerifyTreeLane<'_>],
         i: usize,
         paged_tree_plan: &attention_window::PagedMultiLaneTreeQsaPlan,
+        wave_tree_gdn_layout: &mut cuda_deferred::WaveTreeGdnLayout,
         ple_taps_per_lane: &[Option<MxArray>],
         attn_normed: Option<&MxArray>,
         want_mix: bool,
@@ -1069,37 +1384,54 @@ impl Decoder {
             let p = format!("layers.{i}.linear_attn");
             let g = format!("blk.{i}");
             let projections = self.gdn_projections(&mixed, &p, &g)?;
-            let mut outputs = Vec::with_capacity(lanes.len());
-            let mut offset = 0usize;
-            for lane in lanes.iter_mut() {
-                let r_l = lane.tree.len();
-                let lane_proj = if is_solo {
-                    GdnProjections {
-                        qkv: projections.qkv.clone(),
-                        z: projections.z.clone(),
-                        a: projections.a.clone(),
-                        b: projections.b.clone(),
-                    }
-                } else {
-                    projections.slice_rows(offset, offset + r_l)?
-                };
-                let views = lane.views;
-                let (out_l, tape) = self.as_seq_state(lane.seq, &mut lane.state, false, |d| {
-                    let mut cache = std::mem::take(&mut d.caches[i]);
-                    let res = d.cuda_verify_gdn_tree(&lane_proj, i, &mut cache, views);
-                    d.caches[i] = cache;
-                    res
-                })?;
-                if let Some(ticket) = lane.ticket.as_mut() {
-                    ticket.gdn_tapes[i] = Some(tape);
-                }
-                outputs.push(out_l);
-                offset += r_l;
-            }
-            let out = if outputs.len() == 1 {
-                outputs.remove(0)
+            let out = if let Some(batched) = self.cuda_verify_gdn_lanes_tree_batched(
+                &projections,
+                lanes,
+                i,
+                wave_tree_gdn_layout,
+            )? {
+                batched
             } else {
-                MxArray::concatenate_many(outputs.iter().collect(), Some(1))?
+                let mut outputs = Vec::with_capacity(lanes.len());
+                let mut offset = 0usize;
+                for lane in lanes.iter_mut() {
+                    let r_l = lane.tree.len();
+                    let lane_proj = if is_solo {
+                        GdnProjections {
+                            qkv: projections.qkv.clone(),
+                            z: projections.z.clone(),
+                            a: projections.a.clone(),
+                            b: projections.b.clone(),
+                        }
+                    } else {
+                        projections.slice_rows(offset, offset + r_l)?
+                    };
+                    let fallback_views;
+                    let views = match lane.views {
+                        Some(v) => v,
+                        None => {
+                            fallback_views = lane.tree.to_device_views()?;
+                            &fallback_views
+                        }
+                    };
+                    let (out_l, tape) =
+                        self.as_seq_state(lane.seq, &mut lane.state, false, |d| {
+                            let mut cache = std::mem::take(&mut d.caches[i]);
+                            let res = d.cuda_verify_gdn_tree(&lane_proj, i, &mut cache, views);
+                            d.caches[i] = cache;
+                            res
+                        })?;
+                    if let Some(ticket) = lane.ticket.as_mut() {
+                        ticket.gdn_tapes[i] = Some(tape);
+                    }
+                    outputs.push(out_l);
+                    offset += r_l;
+                }
+                if outputs.len() == 1 {
+                    outputs.remove(0)
+                } else {
+                    MxArray::concatenate_many(outputs.iter().collect(), Some(1))?
+                }
             };
             self.linear_rows(
                 &out,

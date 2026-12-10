@@ -791,8 +791,10 @@ pub fn cuda_tree_capable(decoder: &Decoder) -> bool {
         return false;
     }
     if let Some(adapter) = decoder.paged.as_ref() {
-        c.kv_format == crate::transformer::KvFormat::Bf16
-            && adapter.block_size() == 32
+        matches!(
+            c.kv_format,
+            crate::transformer::KvFormat::Bf16 | crate::transformer::KvFormat::Nvfp4
+        ) && adapter.block_size() == 32
             && (1..=512).contains(&(c.indexer_budget / c.indexer_compress_ratio))
     } else {
         c.indexer_budget == 2048
@@ -4813,6 +4815,16 @@ impl super::super::Inner {
             .lanes
             .get_mut(&seq)
             .map(|lane| &mut lane.context)
+    }
+
+    /// Number of queued `pending_taps` entries on a draft lane, for multi-lane tests.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn draft_lane_pending_taps_len(&self, seq: SeqId) -> Option<usize> {
+        self.draft
+            .as_ref()?
+            .lanes
+            .get(&seq)
+            .map(|lane| lane.pending_taps.len())
     }
 
     /// The attached draft's slot, for tests that set or read its records.

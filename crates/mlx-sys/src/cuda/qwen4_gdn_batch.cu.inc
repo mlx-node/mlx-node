@@ -853,3 +853,449 @@ __global__ __launch_bounds__(128, 4) void qwen4_gdn_batch_replay_conv_cuda(
   }
 }
 )cuda"
+R"cuda(
+// ============================================================================
+// Kernel 4A & 4B: Batched Multi-Lane Speculative Tree GDN
+//   - Launch 1: qwen4_gdn_tree_batch_prepare_cuda<A_BF16, B_BF16>
+//   - Launch 2: qwen4_gdn_tree_batch_step_lanes_cuda<SIGMOID_GATE>
+// 0-ULP bit-exact parity with per-lane GdnPrepareTreeCuda + GdnTreeStepCuda.
+// ============================================================================
+
+struct LaneConvPtrs {
+  const nv_bfloat16* in[4];
+  nv_bfloat16* out[4];
+};
+
+struct LanePrevTreePtrs {
+  const nv_bfloat16* k[4];
+  const nv_bfloat16* v[4];
+  const float* g[4];
+  const float* beta[4];
+  int len[4];
+};
+
+__device__ __forceinline__ nv_bfloat16 gdn_b_bf16_mul(nv_bfloat16 a, nv_bfloat16 b) {
+  return __float2bfloat16(__bfloat162float(a) * __bfloat162float(b));
+}
+
+template <bool SIGMOID_GATE>
+__device__ __forceinline__ void gdn_b_emit_rmsnorm_gated_warp(
+    const nv_bfloat16* y_row,
+    const void* w_ptr,
+    int w_is_f32,
+    const nv_bfloat16* z_row,
+    nv_bfloat16* out_row,
+    float eps,
+    int lane) {
+  constexpr int D = 128;
+  float values[4];
+  float sq = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    values[i] = __bfloat162float(y_row[lane * 4 + i]);
+    sq += values[i] * values[i];
+  }
+  if constexpr (SIGMOID_GATE) {
+    const float denom =
+        sqrtf(gdn_b_warp_sum(sq) * (1.0f / static_cast<float>(D)) + eps);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int d = lane * 4 + i;
+      const float wf = w_is_f32
+          ? reinterpret_cast<const float*>(w_ptr)[d]
+          : __bfloat162float(reinterpret_cast<const nv_bfloat16*>(w_ptr)[d]);
+      const nv_bfloat16 normed = __float2bfloat16((values[i] / denom) * wf);
+      const float sig = gdn_b_precise_sigmoid_f32(__bfloat162float(z_row[d]));
+      out_row[d] = __float2bfloat16(sig * __bfloat162float(normed));
+    }
+  } else {
+    const float inv = rsqrtf(gdn_b_warp_sum(sq) / D + eps);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int d = lane * 4 + i;
+      const nv_bfloat16 scaled = __float2bfloat16(values[i] * inv);
+      const nv_bfloat16 wt = w_is_f32
+          ? __float2bfloat16(reinterpret_cast<const float*>(w_ptr)[d])
+          : reinterpret_cast<const nv_bfloat16*>(w_ptr)[d];
+      const nv_bfloat16 normed = gdn_b_bf16_mul(wt, scaled);
+      const nv_bfloat16 zt = z_row[d];
+      const nv_bfloat16 one = __float2bfloat16(1.0f);
+      const nv_bfloat16 sigmoid_y = one / (one + hexp(__habs(zt)));
+      const nv_bfloat16 sig = zt < __float2bfloat16(0.0f)
+          ? sigmoid_y
+          : one - sigmoid_y;
+      const nv_bfloat16 gated = gdn_b_bf16_mul(sig, zt);
+      out_row[d] = gdn_b_bf16_mul(gated, normed);
+    }
+  }
+}
+
+// Grid: dim3((2*Hk + Hv + 3) / 4, T_tot, 1), Block: dim3(32, 4, 1)
+template <bool A_BF16, bool B_BF16>
+__global__ __launch_bounds__(128, 4) void qwen4_gdn_tree_batch_prepare_cuda(
+    const nv_bfloat16* __restrict__ qkv,
+    const void* __restrict__ a_ptr,
+    const void* __restrict__ b_ptr,
+    const float* __restrict__ conv_w,
+    LaneConvPtrs conv_ptrs,
+    const float* __restrict__ scale,
+    const float* __restrict__ dt,
+    const int* __restrict__ row_offsets,
+    const int* __restrict__ conv_taps,
+    nv_bfloat16* __restrict__ q_out,
+    nv_bfloat16* __restrict__ k_out,
+    nv_bfloat16* __restrict__ v_out,
+    float* __restrict__ g_out,
+    float* __restrict__ beta_out,
+    int T_tot,
+    int num_lanes,
+    int Hk,
+    int Hv) {
+  const int num_vecs = 2 * Hk + Hv;
+  const int W = num_vecs * 128;
+  const int lane_t = static_cast<int>(threadIdx.x);
+  const int vec = static_cast<int>(blockIdx.x) * 4 + static_cast<int>(threadIdx.y);
+  const int token = static_cast<int>(blockIdx.y);
+  if (vec >= num_vecs || token >= T_tot) return;
+
+  int lane = 0;
+  for (int l = 1; l < num_lanes; ++l) {
+    if (token >= row_offsets[l]) {
+      lane = l;
+    }
+  }
+  const int r_start = max(0, min(row_offsets[lane], T_tot));
+  const int r_end = max(r_start, min(row_offsets[lane + 1], T_tot));
+  const int r_l = r_end - r_start;
+  const int local_t = token - r_start;
+  if (local_t < 0 || local_t >= r_l) return;
+
+  const nv_bfloat16* history = conv_ptrs.in[lane];
+  nv_bfloat16* next_history = conv_ptrs.out[lane];
+
+  int taps[4];
+#pragma unroll
+  for (int tap = 0; tap < 4; ++tap) {
+    taps[tap] = conv_taps[token * 4 + tap];
+  }
+
+  float values[4];
+  float squared = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int ch = vec * 128 + lane_t * 4 + i;
+    float total = 0.0f;
+#pragma unroll
+    for (int tap = 0; tap < 4; ++tap) {
+      const int src_idx = taps[tap];
+      nv_bfloat16 src;
+      if (src_idx < 0) {
+        const int hrow = 3 + src_idx;
+        src = (hrow >= 0 && hrow < 3)
+            ? history[static_cast<size_t>(hrow) * W + ch]
+            : __float2bfloat16(0.0f);
+      } else {
+        src = (src_idx < r_l)
+            ? qkv[static_cast<size_t>(r_start + src_idx) * W + ch]
+            : __float2bfloat16(0.0f);
+      }
+      total += __bfloat162float(src) * conv_w[static_cast<size_t>(ch) * 4 + tap];
+    }
+    const nv_bfloat16 raw = __float2bfloat16(total);
+    const nv_bfloat16 activated = gdn_b_bf16_silu(raw);
+    const float vf = __bfloat162float(activated);
+    values[i] = vf;
+    squared += vf * vf;
+
+    if (local_t == 0) {
+#pragma unroll
+      for (int row = 0; row < 3; ++row) {
+        const int source = r_l + row;
+        next_history[static_cast<size_t>(row) * W + ch] = (source < 3)
+            ? history[static_cast<size_t>(source) * W + ch]
+            : qkv[static_cast<size_t>(r_start + (source - 3)) * W + ch];
+      }
+    }
+  }
+
+  const size_t qk_stride = static_cast<size_t>(Hk) * 128;
+  const size_t v_stride = static_cast<size_t>(Hv) * 128;
+  if (vec < 2 * Hk) {
+    const float sum_sq = gdn_b_warp_sum(squared);
+    const float divisor = sqrtf(sum_sq + 1e-6f);
+    const nv_bfloat16 q_scale = __float2bfloat16(0.08838834764831845f);
+    const float q_scale_f = __bfloat162float(q_scale);
+    const int head_local = (vec < Hk) ? vec : (vec - Hk);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const size_t ch = static_cast<size_t>(head_local) * 128 + lane_t * 4 + i;
+      const nv_bfloat16 normalized = __float2bfloat16(values[i] / divisor);
+      if (vec < Hk) {
+        q_out[static_cast<size_t>(token) * qk_stride + ch] =
+            __float2bfloat16(__bfloat162float(normalized) * q_scale_f);
+      } else {
+        k_out[static_cast<size_t>(token) * qk_stride + ch] = normalized;
+      }
+    }
+  } else {
+    const size_t base =
+        static_cast<size_t>(token) * v_stride +
+        static_cast<size_t>(vec - 2 * Hk) * 128 + lane_t * 4;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      v_out[base + i] = __float2bfloat16(values[i]);
+    }
+  }
+
+  if (vec < Hv && lane_t == 0) {
+    const size_t h_off = static_cast<size_t>(token) * Hv + vec;
+    const float a_val = A_BF16
+        ? __bfloat162float(reinterpret_cast<const nv_bfloat16*>(a_ptr)[h_off])
+        : reinterpret_cast<const float*>(a_ptr)[h_off];
+    const float b_val = B_BF16
+        ? __bfloat162float(reinterpret_cast<const nv_bfloat16*>(b_ptr)[h_off])
+        : reinterpret_cast<const float*>(b_ptr)[h_off];
+    const float ax = a_val + dt[vec];
+    const float sp = fmaxf(ax, 0.0f) + log1pf(expf(-fabsf(ax)));
+    g_out[h_off] = expf(sp * scale[vec]);
+    beta_out[h_off] = gdn_b_precise_sigmoid_f32(b_val);
+  }
+}
+)cuda"
+R"cuda(
+// Grid: dim3(Hv, num_lanes, 1), Block: dim3(512, 1, 1)
+template <bool SIGMOID_GATE>
+__global__ __launch_bounds__(512, 2) void qwen4_gdn_tree_batch_step_lanes_cuda(
+    const nv_bfloat16* __restrict__ q,
+    const nv_bfloat16* __restrict__ k,
+    const nv_bfloat16* __restrict__ v,
+    const float* __restrict__ g,
+    const float* __restrict__ beta,
+    LaneStatePtrs state_ptrs,
+    LanePrevTreePtrs prev_ptrs,
+    const nv_bfloat16* __restrict__ z,
+    const void* __restrict__ norm_w,
+    const int* __restrict__ row_offsets,
+    const int* __restrict__ parent,
+    const int* __restrict__ prev_keep,
+    const int* __restrict__ prev_indices,
+    nv_bfloat16* __restrict__ out,
+    int T_tot,
+    float eps,
+    int tiled_heads,
+    int w_is_f32,
+    int Hk,
+    int Hv) {
+  constexpr int D = 128;
+  constexpr int CHUNK = 16;
+  constexpr int THREADS = 512;
+  constexpr int ROWS_PER_BATCH = 64;
+
+  const int hv = static_cast<int>(blockIdx.x);
+  const int lane_id = static_cast<int>(blockIdx.y);
+  if (lane_id < 0 || lane_id >= 4) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int local_col = warp * 4 + (lane >> 3); // 0..63
+  const int lane_in_col = lane & 7;             // 0..7
+  const int hk = tiled_heads ? (hv % Hk) : (hv / (Hv / Hk));
+
+  const long long head_off = static_cast<long long>(hv) * D * D;
+  const float* s_in_head = state_ptrs.in[lane_id] + head_off;
+  float* s_out_head = state_ptrs.out[lane_id]
+      ? (state_ptrs.out[lane_id] + head_off)
+      : nullptr;
+
+  const int r_start = max(0, min(row_offsets[lane_id], T_tot));
+  const int r_end = max(r_start, min(row_offsets[lane_id + 1], T_tot));
+  const int r_l = min(r_end - r_start, CHUNK);
+
+  const int pk = max(0, min(prev_keep[lane_id], CHUNK));
+  const int p_len = max(1, prev_ptrs.len[lane_id]);
+  const nv_bfloat16* p_k = prev_ptrs.k[lane_id];
+  const nv_bfloat16* p_v = prev_ptrs.v[lane_id];
+  const float* p_g = prev_ptrs.g[lane_id];
+  const float* p_beta = prev_ptrs.beta[lane_id];
+
+  __shared__ uint2 s_k[CHUNK * 32];
+  __shared__ float4 s_z4[CHUNK * 32];
+  __shared__ uint2 s_pk[CHUNK * 32];
+  __shared__ float s_coeff[CHUNK * CHUNK];
+  __shared__ nv_bfloat16 s_v[D * CHUNK];
+  __shared__ nv_bfloat16 s_pv[CHUNK * D];
+  __shared__ nv_bfloat16 y_shared[CHUNK * D];
+  __shared__ float s_g[CHUNK];
+  __shared__ float s_beta[CHUNK];
+  __shared__ float s_pg[CHUNK];
+  __shared__ float s_pbeta[CHUNK];
+  __shared__ int s_parent[CHUNK];
+  __shared__ int s_pidx[CHUNK];
+
+  float4 s[4];
+#pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    s[r] = gdn_b_ldcs_f4(
+        s_in_head + local_col * D + (r * 8 + lane_in_col) * 4);
+  }
+
+  for (int idx = tid; idx < r_l * 32; idx += THREADS) {
+    const int t = idx >> 5;
+    const int c4 = idx & 31;
+    const int crow = r_start + t;
+    const long long qk_off = ((long long)crow * Hk + hk) * D + c4 * 4;
+    s_k[idx] = *reinterpret_cast<const uint2*>(k + qk_off);
+    s_z4[idx] = gdn_b_widen_bf16x4(*reinterpret_cast<const uint2*>(q + qk_off));
+  }
+  for (int idx = tid; idx < r_l * D; idx += THREADS) {
+    const int t = idx >> 7;
+    const int r = idx & 127;
+    const int crow = r_start + t;
+    s_v[r * CHUNK + t] = v[((long long)crow * Hv + hv) * D + r];
+  }
+  if (tid < r_l) {
+    const int crow = r_start + tid;
+    const long long go = (long long)crow * Hv + hv;
+    s_g[tid] = g[go];
+    s_beta[tid] = beta[go];
+    s_parent[tid] = parent[crow];
+  }
+  if (pk > 0 && tid < pk) {
+    const int raw_idx = prev_indices[lane_id * CHUNK + tid];
+    s_pidx[tid] = max(0, min(raw_idx, p_len - 1));
+  }
+  __syncthreads();
+
+  if (pk > 0) {
+    for (int idx = tid; idx < pk * 32; idx += THREADS) {
+      const int lt = idx >> 5;
+      const int c4 = idx & 31;
+      const int src_t = s_pidx[lt];
+      s_pk[idx] = *reinterpret_cast<const uint2*>(
+          p_k + ((long long)src_t * Hk + hk) * D + c4 * 4);
+      *reinterpret_cast<uint2*>(s_pv + idx * 4) = *reinterpret_cast<const uint2*>(
+          p_v + ((long long)src_t * Hv + hv) * D + c4 * 4);
+    }
+    if (tid < pk) {
+      const int src_t = s_pidx[tid];
+      const long long pgo = (long long)src_t * Hv + hv;
+      s_pg[tid] = p_g[pgo];
+      s_pbeta[tid] = p_beta[pgo];
+    }
+  }
+
+  // Backward query pullback across this lane's tree (16 warps cover all r_l <= 16 nodes!)
+  if (warp < r_l) {
+    float4 zvec = s_z4[warp * 32 + lane];
+    float my_coeff = 0.0f;
+    int cur = warp;
+    for (int step = 0; step < r_l && cur >= 0; ++step) {
+      const float4 kv = gdn_b_widen_bf16x4(s_k[cur * 32 + lane]);
+      float dot = kv.x * zvec.x + kv.y * zvec.y + kv.z * zvec.z + kv.w * zvec.w;
+      dot = gdn_b_warp_sum(dot);
+      const float c = s_beta[cur] * dot;
+      const float d = s_g[cur];
+      zvec.x = d * (zvec.x - c * kv.x);
+      zvec.y = d * (zvec.y - c * kv.y);
+      zvec.z = d * (zvec.z - c * kv.z);
+      zvec.w = d * (zvec.w - c * kv.w);
+      if (lane == cur) {
+        my_coeff = c;
+      }
+      cur = s_parent[cur];
+    }
+    s_z4[warp * 32 + lane] = zvec;
+    if (lane < CHUNK) {
+      s_coeff[warp * CHUNK + lane] = my_coeff;
+    }
+  }
+  __syncthreads();
+
+  for (int batch = 0; batch < 2; ++batch) {
+    const int col = batch * ROWS_PER_BATCH + local_col;
+    if (pk > 0) {
+      for (int lt = 0; lt < pk; ++lt) {
+        const uint2* kt = s_pk + lt * 32;
+        float kv = 0.0f;
+        float4 kv4[4];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          kv4[r] = gdn_b_widen_bf16x4(kt[r * 8 + lane_in_col]);
+          kv += s[r].x * kv4[r].x + s[r].y * kv4[r].y +
+                s[r].z * kv4[r].z + s[r].w * kv4[r].w;
+        }
+        kv = gdn_b_sum8(kv);
+        const float decay = s_pg[lt];
+        const float delta =
+            (__bfloat162float(s_pv[lt * D + col]) - decay * kv) * s_pbeta[lt];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          s[r].x = fmaf(kv4[r].x, delta, __fmul_rn(decay, s[r].x));
+          s[r].y = fmaf(kv4[r].y, delta, __fmul_rn(decay, s[r].y));
+          s[r].z = fmaf(kv4[r].z, delta, __fmul_rn(decay, s[r].z));
+          s[r].w = fmaf(kv4[r].w, delta, __fmul_rn(decay, s[r].w));
+        }
+      }
+    }
+
+    float4 next_s[4];
+    if (batch == 0) {
+      const int ncol = ROWS_PER_BATCH + local_col;
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        next_s[r] = gdn_b_ldcs_f4(
+            s_in_head + ncol * D + (r * 8 + lane_in_col) * 4);
+      }
+    }
+    if (s_out_head != nullptr) {
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        gdn_b_stcs_f4(
+            s_out_head + col * D + (r * 8 + lane_in_col) * 4, s[r]);
+      }
+    }
+
+    const float v0 = (lane_in_col < r_l)
+        ? __bfloat162float(s_v[col * CHUNK + lane_in_col])
+        : 0.0f;
+    const float v1 = (lane_in_col + 8 < r_l)
+        ? __bfloat162float(s_v[col * CHUNK + lane_in_col + 8])
+        : 0.0f;
+    for (int node = 0; node < r_l; ++node) {
+      const float4* zt = s_z4 + node * 32;
+      float y =
+          ((lane_in_col < r_l) ? (s_coeff[node * CHUNK + lane_in_col] * v0) : 0.0f) +
+          ((lane_in_col + 8 < r_l) ? (s_coeff[node * CHUNK + lane_in_col + 8] * v1) : 0.0f);
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        const float4 zv = zt[r * 8 + lane_in_col];
+        y += s[r].x * zv.x + s[r].y * zv.y + s[r].z * zv.z + s[r].w * zv.w;
+      }
+      y = gdn_b_sum8(y);
+      if (lane_in_col == 0) {
+        y_shared[node * D + col] = __float2bfloat16(y);
+      }
+    }
+    if (batch == 0) {
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        s[r] = next_s[r];
+      }
+    }
+  }
+  __syncthreads();
+
+  if (warp < r_l) {
+    const int crow = r_start + warp;
+    gdn_b_emit_rmsnorm_gated_warp<SIGMOID_GATE>(
+        y_shared + warp * D,
+        norm_w,
+        w_is_f32,
+        z + ((long long)crow * Hv + hv) * D,
+        out + ((long long)crow * Hv + hv) * D,
+        eps,
+        lane);
+  }
+}
+)cuda"

@@ -21,21 +21,22 @@
 namespace mlx::core::fast {
 
 /// On-cache storage element type. Must match the `u8` kv_dtype codes passed
-/// across the `mlx-sys` C ABI (`Fp16 = 0`, `Bf16 = 1`, `Int8 = 3`; code `2`
-/// is retired).
+/// across the `mlx-sys` C ABI (`Fp16 = 0`, `Bf16 = 1`, `Int8 = 3`,
+/// `Nvfp4 = 4`; code `2` is retired).
 enum class KvDtype : uint8_t {
   Fp16 = 0,
   Bf16 = 1,
   Int8 = 3,
+  Nvfp4 = 4,
 };
 
 /// Every C ABI entry takes the dtype as a raw byte; one outside the enum
 /// would misroute the kernel template selection.
 inline void require_known_kv_dtype(uint8_t kv_dtype_raw) {
-  if (kv_dtype_raw == 2 || kv_dtype_raw > static_cast<uint8_t>(KvDtype::Int8)) {
+  if (kv_dtype_raw == 2 || kv_dtype_raw > static_cast<uint8_t>(KvDtype::Nvfp4)) {
     std::ostringstream msg;
     msg << "invalid kv_dtype_raw " << static_cast<int>(kv_dtype_raw)
-        << "; expected 0 (Fp16), 1 (Bf16) or 3 (Int8)";
+        << "; expected 0 (Fp16), 1 (Bf16), 3 (Int8) or 4 (Nvfp4)";
     throw std::invalid_argument(msg.str());
   }
 }

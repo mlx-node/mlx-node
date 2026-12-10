@@ -1854,4 +1854,522 @@ mod cold_tier_shard_identity_tests {
         );
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn batched_state_cold_restore_extend_is_bit_exact_and_cleans_up_on_incomplete_chain() {
+        use std::sync::{Arc, Mutex};
+
+        use mlx_core::disk_tier::TierHandle;
+        use mlx_core::transformer::cold_tier::{
+            ColdContextBacking, ColdTierContext, sync_restore_blocks,
+        };
+        use mlx_core::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter;
+        use mlx_paged_attn::metal::MetalDtype;
+        use mlx_paged_attn::{
+            BlockAllocator, ColdCacheBlock, ColdCacheFingerprint, ColdCacheKey, ColdCacheLayout,
+            ColdCacheManager, ColdGroup, ColdLayerBlock, LayerKVPool, PagedAttentionConfig,
+        };
+
+        // Default (absent) TierHandle reports disabled all-zero ColdCacheStatsJs.
+        let empty_stats = TierHandle::default().cold_cache_stats();
+        assert!(!empty_stats.enabled);
+        assert_eq!(empty_stats.hits, 0.0);
+        assert_eq!(empty_stats.root, "");
+
+        if !cfg!(target_os = "macos") && !mlx_core::accelerator::cuda_ops_available() {
+            return;
+        }
+
+        let root = unique_tmp("batched-state-restore-extend");
+        let _ = fs::remove_dir_all(&root);
+        let manager = Arc::new(
+            ColdCacheManager::open_at(root.clone(), 128 << 20, 0, 16)
+                .expect("open temp ColdCacheManager"),
+        );
+
+        let block_size = 16u32;
+        let num_layers = 2u32;
+        let num_kv_heads = 2u32;
+        let head_size = 64u32;
+        let cfg = PagedAttentionConfig {
+            block_size,
+            num_kv_heads,
+            head_size,
+            num_layers,
+            gpu_memory_mb: 64,
+            max_seq_len: Some(512),
+            max_batch_size: Some(2),
+        };
+        let pool_src = Arc::new(
+            LayerKVPool::new_for_test(cfg.clone(), 8, num_layers, MetalDtype::BFloat16)
+                .expect("pool_src"),
+        );
+        let (k_len, v_len) = pool_src.block_blob_bytes().expect("blob bytes");
+        let fp = ColdCacheFingerprint::from_components([b"batched-state-restore-test".as_slice()]);
+
+        let layout = ColdCacheLayout {
+            block_size,
+            num_layers,
+            num_kv_heads,
+            head_size,
+            cache_dtype: "BFloat16".to_string(),
+            key_bytes_per_layer: k_len as usize,
+            value_bytes_per_layer: v_len as usize,
+        };
+
+        // Persist 4 full blocks (`64` tokens) with distinct per-block / per-layer byte patterns.
+        let num_persisted = 4usize;
+        let prompt_tokens: Vec<u32> = (1..=(num_persisted * block_size as usize + 1))
+            .map(|t| t as u32)
+            .collect();
+        let mut expected_blocks: Vec<Vec<(Vec<u8>, Vec<u8>)>> = Vec::with_capacity(num_persisted);
+        let mut parent_key: Option<ColdCacheKey> = None;
+        for idx in 0..num_persisted {
+            let toks = &prompt_tokens[idx * block_size as usize..(idx + 1) * block_size as usize];
+            let key = ColdCacheKey::chain(ColdGroup::Kv, fp, parent_key, toks, &[], 0, idx);
+            let mut block_layers_expected = Vec::with_capacity(num_layers as usize);
+            let mut cold_layers = Vec::with_capacity(num_layers as usize);
+            for layer in 0..num_layers as usize {
+                let keys: Vec<u8> = (0..k_len as usize)
+                    .map(|i| ((idx * 53 + layer * 19 + i) & 0xFF) as u8)
+                    .collect();
+                let values: Vec<u8> = (0..v_len as usize)
+                    .map(|i| ((idx * 71 + layer * 29 + i + 7) & 0xFF) as u8)
+                    .collect();
+                block_layers_expected.push((keys.clone(), values.clone()));
+                cold_layers.push(ColdLayerBlock { keys, values });
+            }
+            expected_blocks.push(block_layers_expected);
+            assert!(
+                manager
+                    .enqueue(ColdCacheBlock {
+                        key,
+                        fingerprint: fp,
+                        tokens: toks.to_vec(),
+                        layout: layout.clone(),
+                        layers: cold_layers,
+                    })
+                    .expect("enqueue cold block")
+            );
+            parent_key = Some(key);
+        }
+        assert!(
+            manager.drain(std::time::Duration::from_secs(10)),
+            "all persisted blocks must land"
+        );
+
+        // 1. Happy path: batched state-backed restore_extend restores all 4 blocks bit-for-bit
+        //    and bumps SYNC_RESTORE_BLOCKS by 4.
+        let pool_dst = Arc::new(
+            LayerKVPool::new_for_test(cfg.clone(), 8, num_layers, MetalDtype::BFloat16)
+                .expect("pool_dst"),
+        );
+        let alloc_dst = Arc::new(Mutex::new(BlockAllocator::new(8, 8, block_size)));
+        let mut adapter_dst =
+            PagedKVCacheAdapter::new(Arc::clone(&alloc_dst), Arc::clone(&pool_dst), block_size)
+                .expect("adapter_dst");
+        adapter_dst.set_cold_tier(ColdTierContext {
+            manager: Arc::clone(&manager),
+            fingerprint: fp,
+            backing: ColdContextBacking::StateOnly,
+        });
+
+        let sync_before = sync_restore_blocks();
+        adapter_dst.reset_for_new_request(1).expect("reset req 1");
+        adapter_dst.arm_state_restore((num_persisted * block_size as usize) as u32);
+        let cached = adapter_dst
+            .find_cached_prefix(&prompt_tokens, &[], 0, false)
+            .expect("find_cached_prefix");
+        assert_eq!(
+            cached.cached_token_count,
+            (num_persisted * block_size as usize) as u32
+        );
+        assert!(adapter_dst.state_restored());
+        assert_eq!(
+            sync_restore_blocks(),
+            sync_before + num_persisted as u64,
+            "batched state restore_extend must bump SYNC_RESTORE_BLOCKS by keys.len()"
+        );
+        let stats_after_hit = manager.stats();
+        assert_eq!(stats_after_hit.hits, num_persisted as u64);
+        assert!(stats_after_hit.bytes_restored > 0);
+        let restored_ids: Vec<u32> = cached.blocks.iter().map(|b| b.block_id).collect();
+        assert_eq!(restored_ids.len(), num_persisted);
+        for (idx, block_id) in restored_ids.iter().copied().enumerate() {
+            let actual = pool_dst
+                .read_block_all_layers(block_id)
+                .expect("read restored block");
+            assert_eq!(
+                actual, expected_blocks[idx],
+                "restored block {idx} (phys {block_id}) must match persisted bytes bit-for-bit"
+            );
+        }
+
+        // 2. Incomplete chain (5th block missing on disk): must decline with zero leaked blocks.
+        let pool_miss = Arc::new(
+            LayerKVPool::new_for_test(cfg.clone(), 8, num_layers, MetalDtype::BFloat16)
+                .expect("pool_miss"),
+        );
+        let alloc_miss = Arc::new(Mutex::new(BlockAllocator::new(8, 8, block_size)));
+        let mut adapter_miss =
+            PagedKVCacheAdapter::new(Arc::clone(&alloc_miss), Arc::clone(&pool_miss), block_size)
+                .expect("adapter_miss");
+        adapter_miss.set_cold_tier(ColdTierContext {
+            manager: Arc::clone(&manager),
+            fingerprint: fp,
+            backing: ColdContextBacking::StateOnly,
+        });
+        let longer_tokens: Vec<u32> = (1..=(5 * block_size as usize + 1))
+            .map(|t| t as u32)
+            .collect();
+        adapter_miss.reset_for_new_request(2).expect("reset req 2");
+        adapter_miss.arm_state_restore(5 * block_size);
+        let cached_miss = adapter_miss
+            .find_cached_prefix(&longer_tokens, &[], 0, false)
+            .expect("find_cached_prefix incomplete");
+        assert_eq!(cached_miss.cached_token_count, 0);
+        assert!(cached_miss.blocks.is_empty());
+        assert!(!adapter_miss.state_restored());
+        assert_eq!(
+            alloc_miss.lock().unwrap().num_free_blocks(),
+            8,
+            "incomplete state chain must leak zero blocks"
+        );
+        assert_eq!(manager.stats().restore_declines, 1);
+
+        // 3. Insufficient pool capacity (only 2 blocks available for 4-block state):
+        //    must decline cleanly with zero leaked blocks.
+        let pool_small = Arc::new(
+            LayerKVPool::new_for_test(cfg, 2, num_layers, MetalDtype::BFloat16)
+                .expect("pool_small"),
+        );
+        let alloc_small = Arc::new(Mutex::new(BlockAllocator::new(2, 2, block_size)));
+        let mut adapter_small = PagedKVCacheAdapter::new(
+            Arc::clone(&alloc_small),
+            Arc::clone(&pool_small),
+            block_size,
+        )
+        .expect("adapter_small");
+        adapter_small.set_cold_tier(ColdTierContext {
+            manager: Arc::clone(&manager),
+            fingerprint: fp,
+            backing: ColdContextBacking::StateOnly,
+        });
+        adapter_small.reset_for_new_request(3).expect("reset req 3");
+        adapter_small.arm_state_restore((num_persisted * block_size as usize) as u32);
+        let cached_small = adapter_small
+            .find_cached_prefix(&prompt_tokens, &[], 0, false)
+            .expect("find_cached_prefix small pool");
+        assert_eq!(cached_small.cached_token_count, 0);
+        assert!(cached_small.blocks.is_empty());
+        assert!(!adapter_small.state_restored());
+        assert_eq!(
+            alloc_small.lock().unwrap().num_free_blocks(),
+            2,
+            "reserve failure must leave all pool blocks free"
+        );
+        assert_eq!(manager.stats().restore_declines, 2);
+
+        drop(adapter_dst);
+        drop(adapter_miss);
+        drop(adapter_small);
+        drop(manager);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn state_cold_restore_missing_first_block_does_not_evict_hot_prefix_under_pressure() {
+        use std::sync::{Arc, Mutex};
+
+        use mlx_core::transformer::cold_tier::{ColdContextBacking, ColdTierContext};
+        use mlx_core::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter;
+        use mlx_paged_attn::metal::MetalDtype;
+        use mlx_paged_attn::{
+            BlockAllocator, ColdCacheBlock, ColdCacheFingerprint, ColdCacheKey, ColdCacheLayout,
+            ColdCacheManager, ColdGroup, ColdLayerBlock, LayerKVPool, PagedAttentionConfig,
+        };
+
+        if !cfg!(target_os = "macos") && !mlx_core::accelerator::cuda_ops_available() {
+            return;
+        }
+
+        let root = unique_tmp("state-restore-decode-before-reserve");
+        let _ = fs::remove_dir_all(&root);
+        let manager = Arc::new(
+            ColdCacheManager::open_at(root.clone(), 128 << 20, 0, 64)
+                .expect("open temp ColdCacheManager"),
+        );
+
+        let block_size = 16u32;
+        let num_layers = 2u32;
+        let num_kv_heads = 2u32;
+        let head_size = 64u32;
+        let cfg = PagedAttentionConfig {
+            block_size,
+            num_kv_heads,
+            head_size,
+            num_layers,
+            gpu_memory_mb: 64,
+            max_seq_len: Some(1024),
+            max_batch_size: Some(2),
+        };
+        let pool_probe = Arc::new(
+            LayerKVPool::new_for_test(cfg.clone(), 4, num_layers, MetalDtype::BFloat16)
+                .expect("pool_probe"),
+        );
+        let (k_len, v_len) = pool_probe.block_blob_bytes().expect("blob bytes");
+        let fp = ColdCacheFingerprint::from_components([b"decode-before-reserve-test".as_slice()]);
+        let layout = ColdCacheLayout {
+            block_size,
+            num_layers,
+            num_kv_heads,
+            head_size,
+            cache_dtype: "BFloat16".to_string(),
+            key_bytes_per_layer: k_len as usize,
+            value_bytes_per_layer: v_len as usize,
+        };
+
+        let persist_chain = |base_token: u32, count: usize| -> (Vec<u32>, Vec<ColdCacheKey>) {
+            let tokens: Vec<u32> = (0..(count * block_size as usize + 1))
+                .map(|i| base_token + i as u32)
+                .collect();
+            let mut keys = Vec::with_capacity(count);
+            let mut parent_key = None;
+            for idx in 0..count {
+                let toks = &tokens[idx * block_size as usize..(idx + 1) * block_size as usize];
+                let key = ColdCacheKey::chain(ColdGroup::Kv, fp, parent_key, toks, &[], 0, idx);
+                let mut layers = Vec::with_capacity(num_layers as usize);
+                for layer in 0..num_layers as usize {
+                    let k = vec![
+                        ((base_token as usize + idx * 17 + layer) & 0xFF) as u8;
+                        k_len as usize
+                    ];
+                    let v = vec![
+                        ((base_token as usize + idx * 31 + layer + 3) & 0xFF) as u8;
+                        v_len as usize
+                    ];
+                    layers.push(ColdLayerBlock { keys: k, values: v });
+                }
+                assert!(
+                    manager
+                        .enqueue(ColdCacheBlock {
+                            key,
+                            fingerprint: fp,
+                            tokens: toks.to_vec(),
+                            layout: layout.clone(),
+                            layers,
+                        })
+                        .expect("enqueue")
+                );
+                keys.push(key);
+                parent_key = Some(key);
+            }
+            assert!(
+                manager.drain(std::time::Duration::from_secs(10)),
+                "persisted blocks must drain to disk"
+            );
+            (tokens, keys)
+        };
+
+        // Persist two 4-block state chains: chain A (block 0 will be deleted) and
+        // chain B (block 0 will be corrupted on disk while still indexed).
+        let num_blocks = 4usize;
+        let (cold_a_tokens, cold_a_keys) = persist_chain(100, num_blocks);
+        let (cold_b_tokens, cold_b_keys) = persist_chain(500, num_blocks);
+        assert!(manager.contains(&cold_a_keys[0]));
+        assert!(manager.contains(&cold_b_keys[0]));
+
+        // Small 4-block pool filled 100% by an unrelated hot cached prefix (`0` free blocks).
+        let pool = Arc::new(
+            LayerKVPool::new_for_test(
+                cfg.clone(),
+                num_blocks as u32,
+                num_layers,
+                MetalDtype::BFloat16,
+            )
+            .expect("small pool"),
+        );
+        let alloc = Arc::new(Mutex::new(BlockAllocator::new(
+            num_blocks as u32,
+            num_blocks as u32,
+            block_size,
+        )));
+        let mut adapter =
+            PagedKVCacheAdapter::new(Arc::clone(&alloc), Arc::clone(&pool), block_size)
+                .expect("adapter");
+
+        let hot_tokens: Vec<u32> = (10_000..(10_000 + num_blocks * block_size as usize + 1))
+            .map(|t| t as u32)
+            .collect();
+        adapter.reset_for_new_request(1).expect("reset hot req");
+        adapter
+            .record_tokens(&hot_tokens[..num_blocks * block_size as usize])
+            .expect("record hot prefix tokens");
+        let hot_block_ids: Vec<u32> = adapter.block_table().unwrap().block_ids();
+        assert_eq!(hot_block_ids.len(), num_blocks);
+        assert_eq!(
+            adapter
+                .register_full_blocks_for_reuse(&[], 0)
+                .expect("register hot prefix"),
+            num_blocks as u32
+        );
+        adapter.release_request().expect("release hot req");
+        assert_eq!(
+            alloc.lock().unwrap().num_free_blocks(),
+            0,
+            "pool must have 0 free blocks (100% occupied by the unrelated hot prefix)"
+        );
+
+        // Attach cold tier AFTER populating the hot prefix so the hot prefix only lives in RAM.
+        adapter.set_cold_tier(ColdTierContext {
+            manager: Arc::clone(&manager),
+            fingerprint: fp,
+            backing: ColdContextBacking::StateOnly,
+        });
+
+        // Case A: delete block 0's disk file while it remains in `manager`'s in-memory index.
+        let file_a0 = root.join(format!("{}.safetensors", cold_a_keys[0].to_hex()));
+        assert!(file_a0.exists(), "persisted block A[0] file must exist");
+        fs::remove_file(&file_a0).expect("delete block A[0] file");
+        assert!(
+            manager.contains(&cold_a_keys[0]),
+            "A[0] still indexed in memory"
+        );
+
+        adapter.arm_state_restore((num_blocks * block_size as usize) as u32);
+        let plan_a = adapter
+            .prepare_turn_per_block_with_max_cache_hit_tokens_and_chain(
+                2,
+                &cold_a_tokens,
+                0,
+                true,
+                &[],
+                0,
+                false,
+                (num_blocks * block_size as usize) as u32,
+                None,
+            )
+            .expect("prepare_turn for missing block A[0]");
+        assert_eq!(plan_a.cached_prefix_len, 0);
+        assert!(!adapter.state_restored());
+        adapter.release_request().expect("release req 2");
+
+        // Case B: corrupt block 0's disk file while it remains in `manager`'s in-memory index.
+        let file_b0 = root.join(format!("{}.safetensors", cold_b_keys[0].to_hex()));
+        assert!(file_b0.exists(), "persisted block B[0] file must exist");
+        fs::write(&file_b0, b"corrupted-safetensors-header").expect("corrupt block B[0] file");
+        assert!(
+            manager.contains(&cold_b_keys[0]),
+            "B[0] still indexed in memory"
+        );
+
+        adapter.arm_state_restore((num_blocks * block_size as usize) as u32);
+        let plan_b = adapter
+            .prepare_turn_per_block_with_max_cache_hit_tokens_and_chain(
+                3,
+                &cold_b_tokens,
+                0,
+                true,
+                &[],
+                0,
+                false,
+                (num_blocks * block_size as usize) as u32,
+                None,
+            )
+            .expect("prepare_turn for corrupt block B[0]");
+        assert_eq!(plan_b.cached_prefix_len, 0);
+        assert!(!adapter.state_restored());
+        adapter.release_request().expect("release req 3");
+
+        // The unrelated hot cached prefix MUST still be 100% resident & reusable (zero evictions)!
+        assert_eq!(
+            alloc.lock().unwrap().num_free_blocks(),
+            0,
+            "failed state-backed cold restores must not have evicted the unrelated hot prefix"
+        );
+        adapter
+            .reset_for_new_request(4)
+            .expect("reset hot reuse req");
+        let hot_hit = adapter
+            .find_cached_prefix(&hot_tokens, &[], 0, false)
+            .expect("find_cached_prefix for unrelated hot prefix");
+        assert_eq!(
+            hot_hit.cached_token_count,
+            (num_blocks * block_size as usize) as u32,
+            "unrelated hot prefix must remain 100% resident and reusable"
+        );
+        let reused_ids: Vec<u32> = hot_hit.blocks.iter().map(|b| b.block_id).collect();
+        assert_eq!(
+            reused_ids, hot_block_ids,
+            "unrelated hot prefix must reuse the exact same physical blocks"
+        );
+        assert_eq!(
+            manager.stats().hits,
+            0,
+            "hot prefix reuse must be served entirely from RAM with zero cold hits"
+        );
+        adapter.release_request().expect("release req 4");
+
+        // Also verify a multi-chunk state-backed chain (36 blocks > STATE_RESTORE_CHUNK=32)
+        // restores bit-for-bit across multiple chunks with zero leaked blocks.
+        let multi_blocks = 36usize;
+        let (multi_tokens, _) = persist_chain(20_000, multi_blocks);
+        let pool_multi = Arc::new(
+            LayerKVPool::new_for_test(cfg, multi_blocks as u32, num_layers, MetalDtype::BFloat16)
+                .expect("pool_multi"),
+        );
+        let alloc_multi = Arc::new(Mutex::new(BlockAllocator::new(
+            multi_blocks as u32,
+            multi_blocks as u32,
+            block_size,
+        )));
+        let mut adapter_multi = PagedKVCacheAdapter::new(
+            Arc::clone(&alloc_multi),
+            Arc::clone(&pool_multi),
+            block_size,
+        )
+        .expect("adapter_multi");
+        adapter_multi.set_cold_tier(ColdTierContext {
+            manager: Arc::clone(&manager),
+            fingerprint: fp,
+            backing: ColdContextBacking::StateOnly,
+        });
+        adapter_multi
+            .reset_for_new_request(5)
+            .expect("reset multi req");
+        adapter_multi.arm_state_restore((multi_blocks * block_size as usize) as u32);
+        let multi_hit = adapter_multi
+            .find_cached_prefix(&multi_tokens, &[], 0, false)
+            .expect("multi-chunk state restore");
+        assert_eq!(
+            multi_hit.cached_token_count,
+            (multi_blocks * block_size as usize) as u32
+        );
+        assert!(adapter_multi.state_restored());
+        assert_eq!(multi_hit.blocks.len(), multi_blocks);
+        for (idx, block) in multi_hit.blocks.iter().enumerate() {
+            let actual = pool_multi
+                .read_block_all_layers(block.block_id)
+                .expect("read multi restored block");
+            for (layer, (got_k, got_v)) in actual.iter().enumerate() {
+                let want_k = vec![((20_000usize + idx * 17 + layer) & 0xFF) as u8; k_len as usize];
+                let want_v =
+                    vec![((20_000usize + idx * 31 + layer + 3) & 0xFF) as u8; v_len as usize];
+                assert_eq!(
+                    got_k, &want_k,
+                    "multi-chunk block {idx} layer {layer} K mismatch"
+                );
+                assert_eq!(
+                    got_v, &want_v,
+                    "multi-chunk block {idx} layer {layer} V mismatch"
+                );
+            }
+        }
+
+        drop(adapter);
+        drop(adapter_multi);
+        drop(pool_probe);
+        drop(manager);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

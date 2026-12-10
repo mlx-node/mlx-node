@@ -125,7 +125,7 @@ impl Decoder {
             if self.config.linear(i) {
                 if let Some(tape) = ticket.gdn_tapes[i].take() {
                     if keep < total_written {
-                        let qkv_2d = tape.qkv.squeeze(Some(&[0]))?;
+                        let qkv_2d = tape.lane_qkv_2d()?;
                         let keep_i64 = keep as i64;
                         let new_conv = if keep_i64 >= conv_hist {
                             qkv_2d.slice_axis(0, keep_i64 - conv_hist, keep_i64)?
@@ -150,6 +150,9 @@ impl Decoder {
                         beta: tape.beta,
                         keep,
                         prev_indices: None,
+                        accepted_nodes: (0..keep as i32).collect(),
+                        row_offset: tape.row_offset,
+                        row_len: tape.row_len,
                     });
                 } else {
                     cache.conv = saved.conv.clone();
@@ -210,10 +213,14 @@ impl Decoder {
             )));
         }
         if !super::super::cuda_qwen4_fast_enabled()
-            || (self.paged.is_some() && self.config.kv_format != crate::transformer::KvFormat::Bf16)
+            || (self.paged.is_some()
+                && !matches!(
+                    self.config.kv_format,
+                    crate::transformer::KvFormat::Bf16 | crate::transformer::KvFormat::Nvfp4
+                ))
         {
             return Err(Error::from_reason(
-                "Qwen4 deferred CUDA tree verification requires BF16 CUDA fast mode",
+                "Qwen4 deferred CUDA tree verification requires BF16/NVFP4 CUDA fast mode",
             ));
         }
         self.settle_metal_pending_gdn()?;
@@ -569,30 +576,102 @@ impl Decoder {
                 self.history.push(ticket.tree_tokens[node]);
             }
 
-            let accepted_i32 = if is_contiguous_prefix {
-                None
-            } else {
-                let idx: Vec<i32> = accepted_nodes.iter().map(|&n| n as i32).collect();
-                Some(MxArray::from_int32(&idx, &[keep as i64])?)
-            };
-
+            let accepted_nodes_i32: Vec<i32> = accepted_nodes.iter().map(|&n| n as i32).collect();
             let layers = self.config.num_hidden_layers;
             let conv_hist = self.config.linear_conv_kernel_dim.saturating_sub(1);
             let conv_hist_i64 = conv_hist as i64;
-            // Pre-build the shared tail index array for non-contiguous GDN conv rebuild
-            // when `keep >= conv_hist` so all 36 GDN layers share one 12-byte tensor.
-            let gdn_tail_i32 = if !is_contiguous_prefix && keep >= conv_hist && conv_hist > 0 {
-                let tail_idx: Vec<i32> = accepted_nodes[keep - conv_hist..keep]
-                    .iter()
-                    .map(|&n| n as i32)
-                    .collect();
-                Some(MxArray::from_int32(&tail_idx, &[conv_hist_i64])?)
-            } else {
-                None
-            };
             let ple_keep =
                 self.config.ple_conv_kernel_size.saturating_sub(1) * self.config.ngram_size;
             let ple_keep_i64 = ple_keep as i64;
+            // Detect wave-shared `row_offset` once across the ticket so all 36
+            // GDN layers and 12 QSA layers share hoisted shifted index tensors
+            // with zero intermediate `slice_axis` ops.
+            let lane_wave_row_offset = ticket
+                .gdn_tapes
+                .iter()
+                .flatten()
+                .next()
+                .map(|t| t.row_offset)
+                .or_else(|| {
+                    ticket
+                        .attn_tapes
+                        .iter()
+                        .flatten()
+                        .next()
+                        .map(|t| t.ik_row_offset)
+                })
+                .unwrap_or(0);
+
+            // Pack all non-contiguous commit index tensors (`accepted_i32`,
+            // `shifted_accepted_i32`, `gdn_tail_i32`, `ple_tail_i32`,
+            // `src_arr`, `dst_arr`) into ONE buffer upload per lane.
+            let mut commit_pack = crate::array::PackedU32Builder::with_capacity(96, 6);
+            let accepted_slot = if is_contiguous_prefix {
+                None
+            } else {
+                Some(commit_pack.push_i32(&accepted_nodes_i32, &[keep as i64])?)
+            };
+            let shifted_slot = if !is_contiguous_prefix && lane_wave_row_offset > 0 {
+                let shifted: Vec<i32> = accepted_nodes_i32
+                    .iter()
+                    .map(|&n| lane_wave_row_offset as i32 + n)
+                    .collect();
+                Some(commit_pack.push_i32(&shifted, &[keep as i64])?)
+            } else {
+                None
+            };
+            // Pre-build the shared tail index array for non-contiguous GDN conv rebuild
+            // when `keep >= conv_hist` so all 36 GDN layers share one 12-byte tensor.
+            let gdn_tail_slot = if !is_contiguous_prefix && keep >= conv_hist && conv_hist > 0 {
+                let tail_idx: Vec<i32> = accepted_nodes_i32[keep - conv_hist..keep]
+                    .iter()
+                    .map(|&n| lane_wave_row_offset as i32 + n)
+                    .collect();
+                Some(commit_pack.push_i32(&tail_idx, &[conv_hist_i64])?)
+            } else {
+                None
+            };
+            let ple_tail_slot = if !is_contiguous_prefix
+                && keep >= ple_keep
+                && ticket.ple_tapes.iter().any(Option::is_some)
+            {
+                let tail_idx: Vec<i32> = accepted_nodes_i32[keep - ple_keep..keep].to_vec();
+                Some(commit_pack.push_i32(&tail_idx, &[ple_keep_i64])?)
+            } else {
+                None
+            };
+            // Hoist `(src_arr, dst_arr)` ONCE per non-contiguous lane instead of
+            // calling `MxArray::from_int32` 24x across the 12 QSA layers.
+            let compact_slots_pending = if !is_contiguous_prefix
+                && let Some(first_slots) = ticket
+                    .attn_tapes
+                    .iter()
+                    .flatten()
+                    .find(|t| !t.tree_slots.is_empty())
+                    .map(|t| t.tree_slots.clone())
+            {
+                let src: Vec<i32> = accepted_nodes.iter().map(|&n| first_slots[n]).collect();
+                let dst: Vec<i32> = first_slots[..keep].to_vec();
+                let src_slot = commit_pack.push_i32(&src, &[keep as i64])?;
+                let dst_slot = commit_pack.push_i32(&dst, &[keep as i64])?;
+                Some((first_slots, src_slot, dst_slot))
+            } else {
+                None
+            };
+            let packed_commit = commit_pack.finish()?;
+            let accepted_i32 = accepted_slot.map(|s| packed_commit[s.index()].clone());
+            let shifted_accepted_i32 = shifted_slot
+                .map(|s| packed_commit[s.index()].clone())
+                .or_else(|| accepted_i32.clone());
+            let gdn_tail_i32 = gdn_tail_slot.map(|s| packed_commit[s.index()].clone());
+            let ple_tail_i32 = ple_tail_slot.map(|s| packed_commit[s.index()].clone());
+            let hoisted_compact_slots = compact_slots_pending.map(|(slots, s, d)| {
+                (
+                    slots,
+                    packed_commit[s.index()].clone(),
+                    packed_commit[d.index()].clone(),
+                )
+            });
 
             for i in 0..layers {
                 if let Some(ple_tape) = ticket.ple_tapes[i].take() {
@@ -603,12 +682,12 @@ impl Decoder {
                                 .conv_in
                                 .slice_axis(0, keep_i64 - ple_keep_i64, keep_i64)?
                         } else {
-                            let tail_idx: Vec<i32> = accepted_nodes[keep - ple_keep..keep]
-                                .iter()
-                                .map(|&n| n as i32)
-                                .collect();
-                            let idx_arr = MxArray::from_int32(&tail_idx, &[ple_keep_i64])?;
-                            ple_tape.conv_in.take(&idx_arr, 0)?
+                            ple_tape.conv_in.take(
+                                ple_tail_i32.as_ref().ok_or_else(|| {
+                                    Error::from_reason("Qwen4 PLE tree commit missing ple_tail_i32")
+                                })?,
+                                0,
+                            )?
                         }
                     } else {
                         let old_conv = match ple_tape.pre_conv {
@@ -640,22 +719,39 @@ impl Decoder {
                             "Qwen4 tree commit missing GDN tape at layer {i}"
                         ))
                     })?;
-                    // `gdn::prepare_tree` already produced the exact `conv` state iff the
-                    // entire linear chain was accepted contiguously; otherwise rebuild from
-                    // `tape.pre_conv` + accepted rows of `tape.qkv`.
+                    // `gdn::prepare_tree` / `gdn_tree_batch_lanes_cuda` already produced
+                    // the exact `conv` state iff the entire linear chain was accepted
+                    // contiguously; otherwise rebuild from `tape.pre_conv` + accepted rows
+                    // of `tape.qkv` (shifted by `tape.row_offset` for wave-shared tapes).
                     if !(is_chain && is_contiguous_prefix && keep == total) {
-                        let qkv_2d = tape.qkv.squeeze(Some(&[0]))?;
+                        let qkv_2d = if tape.qkv.ndim()? == 3 {
+                            tape.qkv.squeeze(Some(&[0]))?
+                        } else {
+                            tape.qkv.clone()
+                        };
+                        let off_i64 = tape.row_offset as i64;
                         let keep_i64 = keep as i64;
                         let new_conv = if keep >= conv_hist {
                             if is_contiguous_prefix {
-                                qkv_2d.slice_axis(0, keep_i64 - conv_hist_i64, keep_i64)?
-                            } else {
+                                qkv_2d.slice_axis(
+                                    0,
+                                    off_i64 + keep_i64 - conv_hist_i64,
+                                    off_i64 + keep_i64,
+                                )?
+                            } else if tape.row_offset == lane_wave_row_offset {
                                 qkv_2d.take(
                                     gdn_tail_i32.as_ref().ok_or_else(|| {
                                         Error::from_reason("Qwen4 GDN tree commit missing tail_i32")
                                     })?,
                                     0,
                                 )?
+                            } else {
+                                let tail_idx: Vec<i32> = accepted_nodes_i32[keep - conv_hist..keep]
+                                    .iter()
+                                    .map(|&n| tape.row_offset as i32 + n)
+                                    .collect();
+                                let idx_arr = MxArray::from_int32(&tail_idx, &[conv_hist_i64])?;
+                                qkv_2d.take(&idx_arr, 0)?
                             }
                         } else {
                             let old_conv = match tape.pre_conv {
@@ -667,9 +763,20 @@ impl Decoder {
                             };
                             let kept_old = old_conv.slice_axis(0, keep_i64, conv_hist_i64)?;
                             let kept_new = if is_contiguous_prefix {
-                                qkv_2d.slice_axis(0, 0, keep_i64)?
-                            } else {
+                                qkv_2d.slice_axis(0, off_i64, off_i64 + keep_i64)?
+                            } else if tape.row_offset == lane_wave_row_offset {
                                 qkv_2d.take(
+                                    shifted_accepted_i32.as_ref().ok_or_else(|| {
+                                        Error::from_reason(
+                                            "Qwen4 GDN tree commit missing shifted_accepted_i32",
+                                        )
+                                    })?,
+                                    0,
+                                )?
+                            } else {
+                                let lane_qkv =
+                                    qkv_2d.slice_axis(0, off_i64, off_i64 + tape.row_len as i64)?;
+                                lane_qkv.take(
                                     accepted_i32.as_ref().ok_or_else(|| {
                                         Error::from_reason(
                                             "Qwen4 GDN tree commit missing accepted_i32",
@@ -690,6 +797,9 @@ impl Decoder {
                         beta: tape.beta,
                         keep,
                         prev_indices: accepted_i32.clone(),
+                        accepted_nodes: accepted_nodes_i32.clone(),
+                        row_offset: tape.row_offset,
+                        row_len: tape.row_len,
                     });
                 } else {
                     let tape = ticket.attn_tapes[i].take().ok_or_else(|| {
@@ -697,6 +807,15 @@ impl Decoder {
                             "Qwen4 tree commit missing attn tape at layer {i}"
                         ))
                     })?;
+                    let compact_pair = hoisted_compact_slots
+                        .as_ref()
+                        .filter(|(slots, _, _)| *slots == tape.tree_slots)
+                        .map(|(_, s, d)| (s, d));
+                    let shifted_ik_idx = if tape.ik_row_offset == lane_wave_row_offset {
+                        shifted_accepted_i32.as_ref()
+                    } else {
+                        None
+                    };
                     let mut cache = std::mem::take(&mut self.caches[i]);
                     let res = self.commit_attn_tree_layer(
                         i,
@@ -706,6 +825,8 @@ impl Decoder {
                         keep,
                         is_contiguous_prefix,
                         accepted_i32.as_ref(),
+                        shifted_ik_idx,
+                        compact_pair,
                     );
                     self.caches[i] = cache;
                     res?;
@@ -730,6 +851,20 @@ impl Decoder {
                         if frees_block {
                             if defer_war_eval {
                                 needs_war_eval = true;
+                            } else if super::super::cuda_qwen4_fast_enabled() {
+                                // CUDA FIFO default stream + cross-stream `default_stream`
+                                // sync inside block-pool ops guarantee compaction reads
+                                // complete before any recycled block is touched, without
+                                // blocking the host thread.
+                                let writes = adapter.pending_pool_write_arrays_for_eval();
+                                if !writes.is_empty() {
+                                    let refs: Vec<&MxArray> = writes.iter().collect();
+                                    MxArray::async_eval_arrays_with_context(
+                                        &refs,
+                                        "qwen4::decoder::commit_tree_war_async",
+                                    )?;
+                                }
+                                adapter.mark_pending_pool_writes_submitted();
                             } else {
                                 // WAR safety: finish in-place pool compaction reads from trailing
                                 // slots BEFORE rollback_last_tokens can recycle their blocks.
@@ -788,7 +923,7 @@ impl Decoder {
     /// mutating `self.caches`. Must be called BEFORE `commit_tree_deferred`
     /// consumes `ticket` (while `self.caches[i].recurrent` holds the settled
     /// pre-tree state).
-    pub(in super::super) fn cell_from_tree_prefix(
+    pub fn cell_from_tree_prefix(
         &self,
         ticket: &TreeVerifyTicket,
         accepted_prefix: &[usize],
@@ -881,7 +1016,7 @@ impl Decoder {
                 let Some(tape) = ticket.gdn_tapes.get(i).and_then(Option::as_ref) else {
                     return Ok(None);
                 };
-                let qkv_2d = tape.qkv.squeeze(Some(&[0]))?;
+                let qkv_2d = tape.lane_qkv_2d()?;
                 let keep_i64 = keep as i64;
                 let rebuilt_conv = if keep >= conv_hist {
                     if is_contiguous_prefix {
@@ -915,20 +1050,16 @@ impl Decoder {
                     Some(s) => s.clone(),
                     None => MxArray::zeros(&[1, nh, vd, kd], Some(DType::Float32))?,
                 };
+                let (tk, tv, tg, tbeta) = tape.lane_kvgb_4d()?;
                 let (k, v, g, beta) = if let Some(ref idx) = accepted_i32 {
                     (
-                        tape.k.take(idx, 1)?,
-                        tape.v.take(idx, 1)?,
-                        tape.g.take(idx, 1)?,
-                        tape.beta.take(idx, 1)?,
+                        tk.take(idx, 1)?,
+                        tv.take(idx, 1)?,
+                        tg.take(idx, 1)?,
+                        tbeta.take(idx, 1)?,
                     )
                 } else {
-                    (
-                        tape.k.clone(),
-                        tape.v.clone(),
-                        tape.g.clone(),
-                        tape.beta.clone(),
-                    )
+                    (tk, tv, tg, tbeta)
                 };
                 let Some(replayed) = crate::kernels::gdn::replay(
                     &k,

@@ -19,6 +19,7 @@ import {
   type ChatStreamEvent,
   type SessionCapableModel,
 } from '@mlx-node/lm/chat-session';
+import { canonicalCacheRoot } from '@mlx-node/lm/cold-tier';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
 vi.mock('@mlx-node/core', () => ({ __internal__: { clearCache: () => {} } }));
@@ -1097,6 +1098,230 @@ describe('TurnTraceModel', () => {
     const lines = readTraceLines(dir);
     expect(lines[0]).toMatchObject({ modelType: 'qwen4_exp', coldEnabled: false, stateTier: 'persistent' });
     expect(lines[1]).toMatchObject({ modelType: 'qwen4_exp', coldEnabled: false, stateTier: 'temp' });
+  });
+
+  it('a model exposing coldCacheStats() records per-model cold counters isolated per instance', async () => {
+    let hitsA = 0;
+    let restoredA = 0;
+    let failNextA = false;
+    const innerA = Object.assign(
+      makeInner({
+        chatSessionStart: vi.fn(async () => {
+          if (failNextA) {
+            hitsA += 4;
+            restoredA += 8192;
+            throw new Error('boom');
+          }
+          hitsA += 6;
+          restoredA += 12288;
+          return makeResult();
+        }),
+      }),
+      {
+        stateTierMode: () => 'persistent',
+        coldCacheStats: () =>
+          coldStats({
+            enabled: true,
+            root: '/tmp/qwen4-tier-a',
+            hits: hitsA,
+            bytesRestored: restoredA,
+          }),
+      },
+    );
+
+    let hitsB = 100;
+    let restoredB = 50000;
+    const innerB = Object.assign(
+      makeInner({
+        chatSessionStart: vi.fn(async () => {
+          hitsB += 3;
+          restoredB += 4096;
+          return makeResult();
+        }),
+      }),
+      {
+        stateTierMode: () => 'temp',
+        coldCacheStats: () =>
+          coldStats({
+            enabled: true,
+            root: '/tmp/qwen4-tier-b',
+            hits: hitsB,
+            bytesRestored: restoredB,
+          }),
+      },
+    );
+
+    // No `coldStats` or `watermarks` injected: each wrapper reads its own
+    // `inner.coldCacheStats()` with isolated per-instance watermarks.
+    const trace = new MetricsTrace({ dir, now: () => FIXED_NOW });
+    const modelA = new TurnTraceModel(innerA, {
+      trace,
+      modelName: 'qwen4-a',
+      identity: { modelId: 'q4-a', modelType: 'qwen4_exp', contextWindow: 4096 },
+      now: () => FIXED_NOW,
+      sidecarStats: () => undefined,
+      governorStats: () => null,
+      memory: () => undefined,
+      pipelineStats: () => null,
+    });
+    const modelB = new TurnTraceModel(innerB, {
+      trace,
+      modelName: 'qwen4-b',
+      identity: { modelId: 'q4-b', modelType: 'qwen4_exp', contextWindow: 4096 },
+      now: () => FIXED_NOW,
+      sidecarStats: () => undefined,
+      governorStats: () => null,
+      memory: () => undefined,
+      pipelineStats: () => null,
+    });
+
+    await modelA.chatSessionStart([]);
+    await modelB.chatSessionStart([]);
+    failNextA = true;
+    await expect(modelA.chatSessionStart([])).rejects.toThrow('boom');
+    failNextA = false;
+    await modelA.chatSessionStart([]);
+
+    const lines = readTraceLines(dir);
+    expect(lines[0]).toMatchObject({
+      model: 'qwen4-a',
+      coldEnabled: true,
+      coldRoot: canonicalCacheRoot('/tmp/qwen4-tier-a'),
+      coldHits: 6,
+      coldBytesRestored: 12288,
+      stateTier: 'persistent',
+    });
+    expect(lines[1]).toMatchObject({
+      model: 'qwen4-b',
+      coldEnabled: true,
+      coldRoot: canonicalCacheRoot('/tmp/qwen4-tier-b'),
+      coldHits: 3,
+      coldBytesRestored: 4096,
+      stateTier: 'temp',
+    });
+    expect(lines[2]).toMatchObject({ model: 'qwen4-a', outcome: 'error' });
+    // Failed turn advanced modelA's watermark, so turn 4 records only its own +6/+12288.
+    expect(lines[3]).toMatchObject({
+      model: 'qwen4-a',
+      coldEnabled: true,
+      coldHits: 6,
+      coldBytesRestored: 12288,
+    });
+  });
+
+  // Mutation: add a model-local `coldCacheStats()` turn to the shared cold live
+  // set -> cancelling a concurrent process-wide turn floors `sharedMarks.cold`
+  // at the model-local turn's 0 baseline, so the next process-wide turn inherits
+  // the cancelled turn's +7 hits (reports 9 instead of 2) -> red.
+  it('a live model-local coldCacheStats() turn does not floor a cancelled process-wide turn watermark', async () => {
+    let localHits = 0;
+    let globalHits = 100;
+    let sidecarEnqueued = 10;
+    const sharedMarks = { cold: {}, sidecar: {} };
+    const trace = new MetricsTrace({ dir, now: () => FIXED_NOW });
+
+    let releaseLocal!: () => void;
+    const localGate = new Promise<void>((resolve) => {
+      releaseLocal = resolve;
+    });
+
+    const localInner = Object.assign(
+      makeInner({
+        chatSessionStart: vi.fn(async () => {
+          await localGate;
+          localHits += 2;
+          sidecarEnqueued += 1;
+          return makeResult();
+        }),
+      }),
+      {
+        coldCacheStats: () =>
+          coldStats({
+            enabled: true,
+            root: '/tmp/qwen4-model-local',
+            hits: localHits,
+          }),
+      },
+    );
+    const modelLocal = new TurnTraceModel(localInner, {
+      trace,
+      modelName: 'qwen4-local',
+      identity: { modelId: 'q4', modelType: 'qwen4_exp', contextWindow: 4096 },
+      now: () => FIXED_NOW,
+      sidecarStats: () => sidecarStats({ enqueued: sidecarEnqueued }),
+      governorStats: () => null,
+      watermarks: sharedMarks,
+      memory: () => undefined,
+      pipelineStats: () => null,
+    });
+
+    let globalCalls = 0;
+    const cancelController = new AbortController();
+    const modelGlobal = new TurnTraceModel(
+      makeInner({
+        chatSessionStart: vi.fn(async () => {
+          globalCalls += 1;
+          if (globalCalls === 1) {
+            globalHits += 7;
+            sidecarEnqueued += 3;
+            cancelController.abort();
+            throw new Error('aborted');
+          }
+          globalHits += 2;
+          return makeResult();
+        }),
+      }),
+      {
+        trace,
+        modelName: 'qwen3-global',
+        identity: { modelId: 'q3', modelType: 'qwen3', contextWindow: 4096 },
+        now: () => FIXED_NOW,
+        coldStats: () =>
+          coldStats({
+            enabled: true,
+            root: '/tmp/global-cold-tier',
+            hits: globalHits,
+          }),
+        sidecarStats: () => sidecarStats({ enqueued: sidecarEnqueued }),
+        governorStats: () => null,
+        watermarks: sharedMarks,
+        memory: () => undefined,
+        pipelineStats: () => null,
+      },
+    );
+
+    // 1. Start the model-local turn (localHits baseline = 0, sidecar baseline = 10).
+    const localTurn = modelLocal.chatSessionStart([]);
+    await Promise.resolve();
+
+    // 2. While the model-local turn is still live, run and cancel a process-wide
+    //    turn that accumulates +7 process-wide cold hits and +3 sidecar enqueues.
+    await expect(modelGlobal.chatSessionStart([], null, cancelController.signal)).rejects.toThrow('aborted');
+
+    // 3. Run a successful process-wide turn (+2 hits) while model-local is still live:
+    //    it must NOT inherit the cancelled process-wide turn's +7 hits!
+    await modelGlobal.chatSessionStart([]);
+
+    // 4. Finish the model-local turn (+2 local hits, +1 sidecar enqueue).
+    releaseLocal();
+    await localTurn;
+
+    const [cancelledGlobal, okGlobal, okLocal] = readTraceLines(dir);
+    expect(cancelledGlobal).toMatchObject({ model: 'qwen3-global', outcome: 'cancelled' });
+    for (const key of Object.keys(cancelledGlobal!)) expect(key.startsWith('cold')).toBe(false);
+    expect(okGlobal).toMatchObject({
+      model: 'qwen3-global',
+      outcome: 'ok',
+      coldHits: 2,
+    });
+    expect(okLocal).toMatchObject({
+      model: 'qwen4-local',
+      outcome: 'ok',
+      coldHits: 2,
+    });
+    // Shared process-wide sidecar flooring across the live model-local turn still holds:
+    // +3 during the overlap + +1 after = 4 total recorded across the two surviving turns.
+    expect((okGlobal!.coldSidecarEnqueued ?? 0) + (okLocal!.coldSidecarEnqueued ?? 0)).toBe(4);
   });
 
   // Hy4-flash's stored states sit in its own tier too; the governor it

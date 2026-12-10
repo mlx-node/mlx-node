@@ -33,7 +33,7 @@
 use crate::config::PagedAttentionConfig;
 use crate::metal::MetalDtype;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[cfg(target_os = "macos")]
 use metal::Buffer;
@@ -64,6 +64,7 @@ fn bridge_dtype_code(dtype: MetalDtype) -> Result<i32, String> {
     Ok(match dtype {
         MetalDtype::Float16 => 2,
         MetalDtype::BFloat16 => 3,
+        MetalDtype::Nvfp4 | MetalDtype::Fp8E4M3 => 5,
         MetalDtype::Int8 => 6,
         MetalDtype::Float32 => {
             return Err(
@@ -110,9 +111,19 @@ pub struct PageLayout {
 }
 
 impl PageLayout {
-    /// Bytes of one block's index slot in one layer.
+    /// Bytes of one block's index slot in one layer for a specific `index_dtype`
+    /// (1 byte/elem for `Fp8E4M3`, 2 bytes/elem for `BFloat16` / `Float16`).
+    pub fn index_bytes_for(&self, index_dtype: MetalDtype) -> u64 {
+        let elem_bytes = match index_dtype {
+            MetalDtype::Fp8E4M3 => 1u64,
+            _ => 2u64,
+        };
+        u64::from(self.index_rows) * u64::from(self.index_dimension) * elem_bytes
+    }
+
+    /// Bytes of one block's index slot in one layer (default 2-byte BF16/F16).
     pub fn index_bytes(&self) -> u64 {
-        u64::from(self.index_rows) * u64::from(self.index_dimension) * 2
+        self.index_bytes_for(MetalDtype::BFloat16)
     }
 
     /// The vLLM page every raw kernel and host blob reads.
@@ -482,6 +493,7 @@ impl CudaPlaneArray {
         dtype_code: i32,
         expected_nbytes: u64,
         preserved_bytes: u64,
+        zero_new_bytes: bool,
         plane_kind: Plane,
     ) -> Result<u32, String> {
         let CudaPlaneStorage::Vmm { plane, view } = &mut self.storage else {
@@ -494,13 +506,14 @@ impl CudaPlaneArray {
         // SAFETY: `*plane` is a valid VMM plane handle owned by `self` and
         // `new_shape` is a valid non-empty slice for the duration of the call.
         let new_view = unsafe {
-            mlx_sys::mlx_cuda_kv_vmm_plane_resize(
+            mlx_sys::mlx_cuda_kv_vmm_plane_resize_ex(
                 *plane,
                 new_shape.as_ptr(),
                 new_shape.len(),
                 dtype_code,
                 preserved_usize,
                 &mut oom_retries,
+                zero_new_bytes,
             )
         };
         if new_view.is_null() {
@@ -738,7 +751,9 @@ impl CudaLayerPlanes {
         let d = i64::from(config.head_size);
         match plane {
             Plane::Key => {
-                let shape = if layout.values_token_major || layout.keys_token_major {
+                let shape = if cache_dtype == MetalDtype::Nvfp4 {
+                    vec![nb, h, bs, d / 2]
+                } else if layout.values_token_major || layout.keys_token_major {
                     vec![nb, h, bs, d]
                 } else {
                     vec![nb, h, i64::from(config.head_size / x), bs, i64::from(x)]
@@ -746,7 +761,9 @@ impl CudaLayerPlanes {
                 Ok((shape, bridge_dtype_code(cache_dtype)?, expected_bytes))
             }
             Plane::Value => {
-                let shape = if layout.values_token_major {
+                let shape = if cache_dtype == MetalDtype::Nvfp4 {
+                    vec![nb, h, bs, d / 2]
+                } else if layout.values_token_major {
                     vec![nb, h, bs, d]
                 } else {
                     vec![nb, h, d, bs]
@@ -754,8 +771,13 @@ impl CudaLayerPlanes {
                 Ok((shape, bridge_dtype_code(cache_dtype)?, expected_bytes))
             }
             Plane::KeyScale | Plane::ValueScale => {
-                // Code 0 is `BridgeDType::FLOAT32`.
-                Ok((vec![nb, h, bs], 0, expected_bytes))
+                if cache_dtype == MetalDtype::Nvfp4 {
+                    // Code 5 is `BridgeDType::UINT8` (one UE4M3 scale byte per 16 elems).
+                    Ok((vec![nb, h, bs, d / 16], 5, expected_bytes))
+                } else {
+                    // Code 0 is `BridgeDType::FLOAT32`.
+                    Ok((vec![nb, h, bs], 0, expected_bytes))
+                }
             }
             Plane::Index => {
                 let shape = vec![
@@ -871,11 +893,6 @@ impl CudaLayerPlanes {
         num_blocks: u32,
         zero_prefix_blocks: u32,
     ) -> Result<Self, String> {
-        let size = |per_block: u64| {
-            per_block.checked_mul(u64::from(num_blocks)).ok_or_else(|| {
-                format!("{per_block} bytes per block x {num_blocks} blocks overflows u64")
-            })
-        };
         let zero_prefix = zero_prefix_blocks.min(num_blocks);
         let zero_offset = |per_block: u64| {
             per_block
@@ -884,79 +901,37 @@ impl CudaLayerPlanes {
                     format!("{per_block} bytes per block x {zero_prefix} blocks overflows u64")
                 })
         };
-        let (_, x) = LayerKVPool::cache_dtype_layout(cache_dtype)?;
-        let cache_code = bridge_dtype_code(cache_dtype)?;
-
-        let nb = i64::from(num_blocks);
-        let h = i64::from(config.num_kv_heads);
-        let bs = i64::from(config.block_size);
-        let d = i64::from(config.head_size);
-
-        let key_shape: Vec<i64> = if layout.values_token_major || layout.keys_token_major {
-            vec![nb, h, bs, d]
-        } else {
-            vec![nb, h, i64::from(config.head_size / x), bs, i64::from(x)]
+        let alloc_plane = |plane: Plane| -> Result<CudaPlaneArray, String> {
+            let (shape, dtype_code, expected) = Self::plane_spec(
+                config,
+                cache_dtype,
+                layout,
+                index_dtype,
+                bytes,
+                num_blocks,
+                plane,
+            )?;
+            CudaPlaneArray::alloc_zero_from(
+                &shape,
+                dtype_code,
+                expected,
+                zero_offset(bytes.of(plane))?,
+                plane,
+            )
         };
-        let value_shape: Vec<i64> = if layout.values_token_major {
-            vec![nb, h, bs, d]
-        } else {
-            vec![nb, h, d, bs]
-        };
 
-        let key = CudaPlaneArray::alloc_zero_from(
-            &key_shape,
-            cache_code,
-            size(bytes.key)?,
-            zero_offset(bytes.key)?,
-            Plane::Key,
-        )?;
-        let value = CudaPlaneArray::alloc_zero_from(
-            &value_shape,
-            cache_code,
-            size(bytes.value)?,
-            zero_offset(bytes.value)?,
-            Plane::Value,
-        )?;
-
+        let key = alloc_plane(Plane::Key)?;
+        let value = alloc_plane(Plane::Value)?;
         let scales = if bytes.scale > 0 {
-            let scale_shape = [nb, h, bs];
-            let scale_bytes = size(bytes.scale)?;
-            let scale_zero_offset = zero_offset(bytes.scale)?;
-            // Code 0 is `BridgeDType::FLOAT32`.
             Some((
-                CudaPlaneArray::alloc_zero_from(
-                    &scale_shape,
-                    0,
-                    scale_bytes,
-                    scale_zero_offset,
-                    Plane::KeyScale,
-                )?,
-                CudaPlaneArray::alloc_zero_from(
-                    &scale_shape,
-                    0,
-                    scale_bytes,
-                    scale_zero_offset,
-                    Plane::ValueScale,
-                )?,
+                alloc_plane(Plane::KeyScale)?,
+                alloc_plane(Plane::ValueScale)?,
             ))
         } else {
             None
         };
-
         let index = if bytes.index > 0 {
-            let index_shape = [
-                nb,
-                i64::from(layout.index_rows),
-                i64::from(layout.index_dimension),
-            ];
-            let index_code = bridge_dtype_code(index_dtype)?;
-            Some(CudaPlaneArray::alloc_zero_from(
-                &index_shape,
-                index_code,
-                size(bytes.index)?,
-                zero_offset(bytes.index)?,
-                Plane::Index,
-            )?)
+            Some(alloc_plane(Plane::Index)?)
         } else {
             None
         };
@@ -1319,6 +1294,13 @@ pub struct LayerKVPool {
     /// the buffers their views wrap were swapped out and must be rebuilt.
     generation: AtomicU64,
 
+    /// Whether CUDA VMM `grow_to` zero-initializes newly mapped tail pages via
+    /// `cudaMemsetAsync` (default `true` for conservative callers / tests).
+    /// Families whose CUDA paged readers strictly predicate every access on
+    /// written token/block bounds may opt out via [`Self::set_zero_on_vmm_grow`]
+    /// to eliminate the multi-hundred-millisecond WDDM memset sync on grow.
+    zero_on_vmm_grow: AtomicBool,
+
     /// The swappable half of the pool, behind one lock so [`Self::grow_to`]
     /// can swap layers through `&self`.
     #[cfg(target_os = "macos")]
@@ -1396,6 +1378,31 @@ impl LayerKVPool {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Configure whether CUDA VMM `grow_to` zero-initializes newly mapped tail
+    /// pages (default `true`). No-op on Metal.
+    pub fn set_zero_on_vmm_grow(&self, zero: bool) {
+        self.zero_on_vmm_grow.store(zero, Ordering::Relaxed);
+    }
+
+    /// Whether CUDA VMM `grow_to` zero-initializes newly mapped tail pages.
+    pub fn zero_on_vmm_grow(&self) -> bool {
+        self.zero_on_vmm_grow.load(Ordering::Relaxed)
+    }
+
+    /// Maximum physical chunk size in bytes mapped by a single CUDA VMM
+    /// handle (`kVmmMaxChunkBytes`), or `0` on Metal / non-CUDA builds.
+    pub fn vmm_max_chunk_bytes() -> u64 {
+        #[cfg(not(target_os = "macos"))]
+        {
+            // SAFETY: `mlx_cuda_kv_vmm_max_chunk_bytes` is `noexcept`.
+            unsafe { mlx_sys::mlx_cuda_kv_vmm_max_chunk_bytes() as u64 }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            0
+        }
+    }
+
     /// Diagnostic breakdown from the most recent [`Self::grow_to`]:
     /// `(batches, alloc_ms, copy_ms, sync_ms, oom_retries)`.
     /// Returns all zeros on Metal or before any grow has executed.
@@ -1435,6 +1442,20 @@ impl LayerKVPool {
         match cache_dtype {
             MetalDtype::Float16 | MetalDtype::BFloat16 => Ok((2u64, 8u32)),
             MetalDtype::Int8 => Ok((1u64, 16u32)),
+            MetalDtype::Nvfp4 => {
+                #[cfg(not(target_os = "macos"))]
+                {
+                    Ok((1u64, 16u32))
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    Err("LayerKVPool: Nvfp4 cache_dtype is only supported on CUDA".to_string())
+                }
+            }
+            MetalDtype::Fp8E4M3 => Err(
+                "LayerKVPool: Fp8E4M3 is only supported as an index_dtype, not a KV cache_dtype"
+                    .to_string(),
+            ),
             MetalDtype::Float32 => Err(
                 "LayerKVPool: Float32 cache_dtype is not supported (kernels only instantiate \
                  (half, half), (bfloat16_t, bfloat16_t) and int8 (bfloat16_t, char) pairs)"
@@ -1445,27 +1466,47 @@ impl LayerKVPool {
 
     /// Bytes one physical block occupies in each plane of one layer.
     ///
-    /// - K block: `[num_kv_heads, head_size/x, block_size, x]` elements.
-    /// - V block: `[num_kv_heads, head_size, block_size]` elements.
-    /// - scale block (int8 only): `[num_kv_heads, block_size]` f32.
+    /// - K block: `[num_kv_heads, head_size/x, block_size, x]` elements (or
+    ///   `[num_kv_heads, block_size, head_size/2]` uint8 for NVFP4 VT).
+    /// - V block: `[num_kv_heads, head_size, block_size]` elements (or
+    ///   `[num_kv_heads, block_size, head_size/2]` uint8 for NVFP4 VT).
+    /// - scale block: `[num_kv_heads, block_size]` f32 (int8) or
+    ///   `[num_kv_heads, block_size, head_size/16]` uint8 (nvfp4).
+    /// - index block: `[index_rows, index_dimension]` in `index_dtype`.
     ///
     /// Buffer allocation, blit addressing, slot checks and host transfers all
     /// read their sizes off this one table.
     fn plane_bytes(&self) -> Result<PlaneBytes, String> {
-        Self::plane_bytes_for(&self.config, self.cache_dtype, self.layout)
+        Self::plane_bytes_for(
+            &self.config,
+            self.cache_dtype,
+            self.layout,
+            self.index_dtype,
+        )
     }
 
     /// Host-transfer bytes of one block in one layer, `(key, value)`, each
     /// side's scale slot included: the length of each half of a
     /// [`BlockLayerBytes`].
     pub fn block_blob_bytes(&self) -> Result<(u64, u64), String> {
-        Self::plane_bytes_for(&self.config, self.cache_dtype, self.layout).map(|bytes| bytes.blob())
+        Self::plane_bytes_for(
+            &self.config,
+            self.cache_dtype,
+            self.layout,
+            self.index_dtype,
+        )
+        .map(|bytes| bytes.blob())
     }
 
     /// Bytes one physical block occupies over every layer and plane, the
     /// index plane included.
     pub fn bytes_per_block(&self) -> Result<u64, String> {
-        let bytes = Self::plane_bytes_for(&self.config, self.cache_dtype, self.layout)?;
+        let bytes = Self::plane_bytes_for(
+            &self.config,
+            self.cache_dtype,
+            self.layout,
+            self.index_dtype,
+        )?;
         bytes
             .total()
             .checked_mul(u64::from(self.config.num_layers))
@@ -1482,13 +1523,20 @@ impl LayerKVPool {
         self.index_dtype
     }
 
-    /// An index plane holds 2-byte bf16 or f16 elements
-    /// ([`PageLayout::index_bytes`]).
+    /// An index plane holds bf16, f16, or (on CUDA) fp8_e4m3 elements
+    /// ([`PageLayout::index_bytes_for`]).
     fn check_index_dtype(index_dtype: MetalDtype) -> Result<(), String> {
         match index_dtype {
             MetalDtype::BFloat16 | MetalDtype::Float16 => Ok(()),
+            #[cfg(not(target_os = "macos"))]
+            MetalDtype::Fp8E4M3 => Ok(()),
             other => Err(format!(
-                "LayerKVPool::new: a {other:?} index plane is not supported (bf16 or f16)"
+                "LayerKVPool::new: a {other:?} index plane is not supported (bf16 or f16{})",
+                if cfg!(target_os = "macos") {
+                    ""
+                } else {
+                    " or fp8_e4m3"
+                }
             )),
         }
     }
@@ -1514,7 +1562,9 @@ impl LayerKVPool {
         config: &PagedAttentionConfig,
         cache_dtype: MetalDtype,
         layout: PageLayout,
+        index_dtype: MetalDtype,
     ) -> Result<PlaneBytes, String> {
+        Self::check_index_dtype(index_dtype)?;
         let (element_size, x) = Self::cache_dtype_layout(cache_dtype)?;
         let x = x as u64;
         let block_size = config.block_size as u64;
@@ -1527,6 +1577,33 @@ impl LayerKVPool {
                  {element_size})"
             )
         };
+        if cache_dtype == MetalDtype::Nvfp4 {
+            if cfg!(target_os = "macos") {
+                return Err("LayerKVPool: Nvfp4 cache_dtype is only supported on CUDA".to_string());
+            }
+            if !layout.values_token_major {
+                return Err(
+                    "LayerKVPool: Nvfp4 cache_dtype requires values_token_major layout".to_string(),
+                );
+            }
+            let row_data = cache_dtype.row_data_bytes(config.head_size)?;
+            let row_scale = cache_dtype.row_scale_bytes(config.head_size)?;
+            let key = num_kv_heads
+                .checked_mul(block_size)
+                .and_then(|v| v.checked_mul(row_data))
+                .ok_or_else(overflow)?;
+            let value = key;
+            let scale = num_kv_heads
+                .checked_mul(block_size)
+                .and_then(|v| v.checked_mul(row_scale))
+                .ok_or_else(overflow)?;
+            return Ok(PlaneBytes {
+                key,
+                value,
+                scale,
+                index: layout.index_bytes_for(index_dtype),
+            });
+        }
         let key = num_kv_heads
             .checked_mul(head_size / x)
             .and_then(|v| v.checked_mul(block_size))
@@ -1538,7 +1615,7 @@ impl LayerKVPool {
             .and_then(|v| v.checked_mul(block_size))
             .and_then(|v| v.checked_mul(element_size))
             .ok_or_else(overflow)?;
-        let scale_bytes = cache_dtype.scale_bytes() as u64;
+        let scale_bytes = cache_dtype.row_scale_bytes(config.head_size)?;
         let scale = num_kv_heads
             .checked_mul(block_size)
             .and_then(|v| v.checked_mul(scale_bytes))
@@ -1547,7 +1624,7 @@ impl LayerKVPool {
             key,
             value,
             scale,
-            index: layout.index_bytes(),
+            index: layout.index_bytes_for(index_dtype),
         })
     }
 
@@ -1900,7 +1977,7 @@ impl LayerKVPool {
 
             // Same table the blit ranges are addressed from, so a pool can
             // never be allocated to one geometry and transferred at another.
-            let bytes = Self::plane_bytes_for(&config, cache_dtype, layout)?;
+            let bytes = Self::plane_bytes_for(&config, cache_dtype, layout, index_dtype)?;
             let options = pool_storage_options(&state.device, _cpu_access);
             let mut layers = Vec::with_capacity(config.num_layers as usize);
             for _ in 0..config.num_layers {
@@ -1918,6 +1995,7 @@ impl LayerKVPool {
                 layout,
                 index_dtype,
                 generation: AtomicU64::new(0),
+                zero_on_vmm_grow: AtomicBool::new(true),
                 restore_identity: std::sync::Arc::new(()),
                 inner: RwLock::new(PoolInner { layers, num_blocks }),
                 restore_staging: std::sync::Mutex::new(None),
@@ -1936,7 +2014,7 @@ impl LayerKVPool {
             }
             Self::ensure_cuda_available()?;
 
-            let bytes = Self::plane_bytes_for(&config, cache_dtype, layout)?;
+            let bytes = Self::plane_bytes_for(&config, cache_dtype, layout, index_dtype)?;
             let mut layers = Vec::with_capacity(config.num_layers as usize);
             for _ in 0..config.num_layers {
                 layers.push(
@@ -1960,6 +2038,7 @@ impl LayerKVPool {
                 layout,
                 index_dtype,
                 generation: AtomicU64::new(0),
+                zero_on_vmm_grow: AtomicBool::new(true),
                 restore_identity: std::sync::Arc::new(()),
                 inner: RwLock::new(CudaPoolInner {
                     layers,
@@ -2034,7 +2113,12 @@ impl LayerKVPool {
             use crate::metal::MetalState;
             use metal::MTLResourceOptions;
 
-            let bytes = Self::plane_bytes_for(&cfg, cache_dtype, PageLayout::default())?;
+            let bytes = Self::plane_bytes_for(
+                &cfg,
+                cache_dtype,
+                PageLayout::default(),
+                MetalDtype::BFloat16,
+            )?;
             let (key_blob, value_blob) = bytes.blob();
             let overflow = || {
                 format!(
@@ -2079,6 +2163,7 @@ impl LayerKVPool {
                 layout: PageLayout::default(),
                 index_dtype: MetalDtype::BFloat16,
                 generation: AtomicU64::new(0),
+                zero_on_vmm_grow: AtomicBool::new(true),
                 restore_identity: std::sync::Arc::new(()),
                 inner: RwLock::new(PoolInner { layers, num_blocks }),
                 restore_staging: std::sync::Mutex::new(None),
@@ -2087,7 +2172,12 @@ impl LayerKVPool {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let bytes = Self::plane_bytes_for(&cfg, cache_dtype, PageLayout::default())?;
+            let bytes = Self::plane_bytes_for(
+                &cfg,
+                cache_dtype,
+                PageLayout::default(),
+                MetalDtype::BFloat16,
+            )?;
             let (key_blob, value_blob) = bytes.blob();
             let overflow = || {
                 format!(
@@ -2134,6 +2224,7 @@ impl LayerKVPool {
                 layout: PageLayout::default(),
                 index_dtype: MetalDtype::BFloat16,
                 generation: AtomicU64::new(0),
+                zero_on_vmm_grow: AtomicBool::new(true),
                 restore_identity: std::sync::Arc::new(()),
                 inner: RwLock::new(CudaPoolInner {
                     layers,
@@ -2203,6 +2294,7 @@ impl LayerKVPool {
                 layout: PageLayout::default(),
                 index_dtype: MetalDtype::BFloat16,
                 generation: AtomicU64::new(0),
+                zero_on_vmm_grow: AtomicBool::new(true),
                 restore_identity: std::sync::Arc::new(()),
                 inner: RwLock::new(PoolInner {
                     layers: Vec::new(),
@@ -2223,6 +2315,7 @@ impl LayerKVPool {
                 layout: PageLayout::default(),
                 index_dtype: MetalDtype::BFloat16,
                 generation: AtomicU64::new(0),
+                zero_on_vmm_grow: AtomicBool::new(true),
                 restore_identity: std::sync::Arc::new(()),
                 inner: RwLock::new(CudaPoolInner {
                     layers: Vec::new(),
@@ -2656,7 +2749,8 @@ impl LayerKVPool {
                 Ok(())
             };
 
-            let dirty_tail = inner.dirty_tail_after_shrink;
+            let zero_new_bytes = self.zero_on_vmm_grow.load(Ordering::Relaxed);
+            let dirty_tail = inner.dirty_tail_after_shrink && zero_new_bytes;
             'vmm_layers: for (layer, &replace) in needs_replace.iter().enumerate() {
                 if !replace {
                     continue;
@@ -2720,6 +2814,7 @@ impl LayerKVPool {
                             dtype_code,
                             expected_bytes,
                             preserved_bytes,
+                            zero_new_bytes,
                             plane,
                         );
                         alloc_ms += started.elapsed().as_secs_f64() * 1000.0;
@@ -2787,7 +2882,7 @@ impl LayerKVPool {
             if swapped {
                 let sync_res = Self::sync_cuda_kv_allocs(op_name);
                 self.generation.fetch_add(1, Ordering::AcqRel);
-                if sync_res.is_err() && op == ResizeOp::Grow {
+                if sync_res.is_err() && op == ResizeOp::Grow && zero_new_bytes {
                     inner.dirty_tail_after_shrink = true;
                 }
                 if outcome.is_ok() {
@@ -3060,7 +3155,8 @@ impl LayerKVPool {
             })
         };
         let new_layer_bytes = size(bytes.total(), new_num_blocks)?;
-        let dirty_tail = inner.dirty_tail_after_shrink;
+        let dirty_tail =
+            inner.dirty_tail_after_shrink && self.zero_on_vmm_grow.load(Ordering::Relaxed);
         let mut layer_bytes = Vec::with_capacity(inner.layers.len());
         let mut needs_replace = Vec::with_capacity(inner.layers.len());
         for old in &inner.layers {
@@ -3655,14 +3751,36 @@ impl LayerKVPool {
     }
 
     /// [`Self::projected_initial_resident_bytes`] with an explicit
-    /// [`PageLayout`] (including any index plane). CUDA VMM rounding applies
-    /// only to growable pools (`max_blocks > initial_blocks`).
+    /// [`PageLayout`] (including any index plane) and default `BFloat16` index
+    /// dtype. CUDA VMM rounding applies only to growable pools
+    /// (`max_blocks > initial_blocks`).
     pub fn projected_initial_resident_bytes_with_layout(
         config: &PagedAttentionConfig,
         initial_blocks: u32,
         max_blocks: u32,
         cache_dtype: MetalDtype,
         layout: PageLayout,
+    ) -> Result<u64, String> {
+        Self::projected_initial_resident_bytes_with_index_dtype(
+            config,
+            initial_blocks,
+            max_blocks,
+            cache_dtype,
+            layout,
+            MetalDtype::BFloat16,
+        )
+    }
+
+    /// [`Self::projected_initial_resident_bytes_with_layout`] with an explicit
+    /// `index_dtype` (`BFloat16`, `Float16`, or `Fp8E4M3` on CUDA) so VMM
+    /// `gran_min` projection matches live pools 1-to-1.
+    pub fn projected_initial_resident_bytes_with_index_dtype(
+        config: &PagedAttentionConfig,
+        initial_blocks: u32,
+        max_blocks: u32,
+        cache_dtype: MetalDtype,
+        layout: PageLayout,
+        index_dtype: MetalDtype,
     ) -> Result<u64, String> {
         #[cfg(not(target_os = "macos"))]
         let (vmm_supported, gran_min) = {
@@ -3684,17 +3802,20 @@ impl LayerKVPool {
             max_blocks,
             cache_dtype,
             layout,
+            index_dtype,
             vmm_supported,
             gran_min,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn projected_initial_resident_bytes_inner(
         config: &PagedAttentionConfig,
         initial_blocks: u32,
         max_blocks: u32,
         cache_dtype: MetalDtype,
         layout: PageLayout,
+        index_dtype: MetalDtype,
         vmm_supported: bool,
         gran_min: u64,
     ) -> Result<u64, String> {
@@ -3704,7 +3825,7 @@ impl LayerKVPool {
                  must be >= initial_blocks ({initial_blocks})"
             ));
         }
-        let bytes = Self::plane_bytes_for(config, cache_dtype, layout)?;
+        let bytes = Self::plane_bytes_for(config, cache_dtype, layout, index_dtype)?;
         let plane_resident = |per_block: u64| -> Result<u64, String> {
             if per_block == 0 {
                 return Ok(0);
@@ -3909,10 +4030,15 @@ impl LayerKVPool {
 
     /// Bytes one layer of `blocks` blocks occupies, every plane included.
     pub fn layer_bytes_for(&self, blocks: u32) -> Result<u64, String> {
-        Self::plane_bytes_for(&self.config, self.cache_dtype, self.layout)?
-            .total()
-            .checked_mul(u64::from(blocks))
-            .ok_or_else(|| format!("LayerKVPool: layer size overflows u64 ({blocks} blocks)"))
+        Self::plane_bytes_for(
+            &self.config,
+            self.cache_dtype,
+            self.layout,
+            self.index_dtype,
+        )?
+        .total()
+        .checked_mul(u64::from(blocks))
+        .ok_or_else(|| format!("LayerKVPool: layer size overflows u64 ({blocks} blocks)"))
     }
 
     /// Block size in tokens (alias of `config().block_size`).
@@ -4298,11 +4424,16 @@ impl LayerKVPool {
     }
 
     fn token_major_shape(&self) -> [i64; 4] {
+        let last_dim = if self.cache_dtype == MetalDtype::Nvfp4 {
+            (self.config.head_size / 2) as i64
+        } else {
+            self.config.head_size as i64
+        };
         [
             self.num_blocks() as i64,
             self.config.num_kv_heads as i64,
             self.config.block_size as i64,
-            self.config.head_size as i64,
+            last_dim,
         ]
     }
 
@@ -11532,6 +11663,7 @@ mod cuda_tests {
                 2080,
                 MetalDtype::BFloat16,
                 layout,
+                MetalDtype::BFloat16,
                 false,
                 gran,
             )
@@ -11548,6 +11680,7 @@ mod cuda_tests {
                 2080,
                 MetalDtype::BFloat16,
                 layout,
+                MetalDtype::BFloat16,
                 true,
                 gran,
             )
@@ -11564,6 +11697,7 @@ mod cuda_tests {
                 512,
                 MetalDtype::BFloat16,
                 layout,
+                MetalDtype::BFloat16,
                 true,
                 gran,
             )
@@ -11581,6 +11715,7 @@ mod cuda_tests {
                 96,
                 MetalDtype::BFloat16,
                 layout,
+                MetalDtype::BFloat16,
                 true,
                 gran,
             )
@@ -12055,5 +12190,307 @@ mod cuda_tests {
             gran
         );
         unsafe { mlx_sys::mlx_cuda_kv_vmm_plane_destroy(plane) };
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn cuda_vmm_grow_without_zeroing_preserves_data_and_skips_alloc_sync() {
+        if !unsafe { mlx_sys::mlx_cuda_is_available() } {
+            eprintln!(
+                "skipping cuda_vmm_grow_without_zeroing_preserves_data_and_skips_alloc_sync: \
+                 CUDA unavailable"
+            );
+            return;
+        }
+        if !unsafe { mlx_sys::mlx_cuda_kv_vmm_is_supported() } {
+            eprintln!(
+                "skipping cuda_vmm_grow_without_zeroing_preserves_data_and_skips_alloc_sync: \
+                 CUDA VMM unsupported or disabled"
+            );
+            return;
+        }
+        let gran = unsafe { mlx_sys::mlx_cuda_kv_vmm_granularity() } as u64;
+        assert!(gran > 0, "supported VMM must report positive granularity");
+        assert_eq!(
+            LayerKVPool::vmm_max_chunk_bytes(),
+            16 << 20,
+            "CUDA VMM max chunk size must be 16 MiB"
+        );
+
+        let cfg = vllm_config(4, 32, 4, 256);
+        let max_blocks = ((gran.max(2 << 20) * 2) / (64 << 10)).max(64) as u32;
+        let pool = LayerKVPool::new(cfg, 16, max_blocks, MetalDtype::BFloat16).unwrap();
+        assert!(pool.is_zero_copy_resizable());
+        assert!(pool.zero_on_vmm_grow());
+        let (k_len, v_len) = pool.block_blob_bytes().unwrap();
+
+        let seeds: Vec<_> = (0..16)
+            .map(|b| distinct_block(b, 4, k_len as usize, v_len as usize))
+            .collect();
+        let uploads: Vec<BlockUpload<'_>> = seeds
+            .iter()
+            .enumerate()
+            .map(|(b, p)| upload(b as u32, p))
+            .collect();
+        pool.write_blocks_all_layers(&uploads).unwrap();
+
+        pool.set_zero_on_vmm_grow(false);
+        assert!(!pool.zero_on_vmm_grow());
+
+        let gen0 = pool.generation();
+        assert!(pool.grow_to(48).unwrap());
+        assert_eq!(pool.num_blocks(), 48);
+        assert_eq!(pool.generation(), gen0 + 1);
+        let (batches, _alloc_ms, copy_ms, sync_ms, _oom) = pool.last_grow_stats();
+        assert_eq!(batches, 1);
+        assert_eq!(copy_ms, 0.0, "VMM grow must perform zero D2D copies");
+        assert!(
+            sync_ms < 10.0,
+            "zero_on_vmm_grow=false must skip cudaMemsetAsync alloc-stream sync (got {sync_ms:.3} ms)"
+        );
+
+        for (b, seed) in seeds.iter().enumerate() {
+            assert_eq!(&pool.read_block_all_layers(b as u32).unwrap(), seed);
+        }
+
+        // Newly grown slots must be writable and readable.
+        let tail_seed = distinct_block(77, 4, k_len as usize, v_len as usize);
+        let tail_upload = [upload(47, &tail_seed)];
+        pool.write_blocks_all_layers(&tail_upload).unwrap();
+        assert_eq!(pool.read_block_all_layers(47).unwrap(), tail_seed);
+    }
+
+    #[test]
+    fn nvfp4_fp8_plane_bytes_profile_and_projected_vmm_math() {
+        assert_eq!(MetalDtype::Nvfp4.row_data_bytes(256), Ok(128));
+        assert_eq!(MetalDtype::Nvfp4.row_scale_bytes(256), Ok(16));
+        assert!(MetalDtype::Nvfp4.has_scales());
+        assert_eq!(MetalDtype::Nvfp4.io_dtype(), MetalDtype::BFloat16);
+        assert!(MetalDtype::Nvfp4.row_data_bytes(250).is_err());
+        assert!(MetalDtype::Nvfp4.row_scale_bytes(0).is_err());
+        assert_eq!(MetalDtype::Fp8E4M3.row_data_bytes(128), Ok(128));
+        assert_eq!(MetalDtype::Fp8E4M3.row_scale_bytes(128), Ok(0));
+        assert!(!MetalDtype::Fp8E4M3.has_scales());
+        assert_eq!(MetalDtype::Fp8E4M3.io_dtype(), MetalDtype::BFloat16);
+        assert_eq!(bridge_dtype_code(MetalDtype::Nvfp4), Ok(5));
+        assert_eq!(bridge_dtype_code(MetalDtype::Fp8E4M3), Ok(5));
+
+        // 1L, Hkv=2, bs=32, D=256: 2 * 1 * 2 * 32 * (128 + 16) = 18,432 B.
+        assert_eq!(
+            crate::profile::bytes_per_block(1, 2, 256, 32, MetalDtype::Nvfp4).unwrap(),
+            18_432
+        );
+        assert_eq!(
+            crate::profile::bytes_per_block(10, 2, 256, 32, MetalDtype::Nvfp4).unwrap(),
+            184_320
+        );
+
+        let cfg = PagedAttentionConfig {
+            block_size: 32,
+            num_kv_heads: 2,
+            head_size: 256,
+            num_layers: 10,
+            gpu_memory_mb: 256,
+            max_seq_len: Some(65_536),
+            max_batch_size: Some(4),
+        };
+        let layout = PageLayout {
+            values_token_major: true,
+            keys_token_major: false,
+            index_rows: 8,
+            index_dimension: 128,
+        };
+        assert_eq!(layout.index_bytes(), 2_048);
+        assert_eq!(layout.index_bytes_for(MetalDtype::Fp8E4M3), 1_024);
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let pb =
+                LayerKVPool::plane_bytes_for(&cfg, MetalDtype::Nvfp4, layout, MetalDtype::Fp8E4M3)
+                    .unwrap();
+            assert_eq!(pb.key, 8_192);
+            assert_eq!(pb.value, 8_192);
+            assert_eq!(pb.scale, 1_024);
+            assert_eq!(pb.index, 1_024);
+            assert_eq!(pb.total(), 19_456);
+            assert_eq!(pb.blob(), (9_216, 10_240));
+
+            // Non-VT layout must be rejected for NVFP4.
+            assert!(
+                LayerKVPool::plane_bytes_for(
+                    &cfg,
+                    MetalDtype::Nvfp4,
+                    PageLayout::default(),
+                    MetalDtype::Fp8E4M3,
+                )
+                .is_err()
+            );
+
+            // VMM projection math with gran = 2 MiB:
+            // At max_blocks = 512:
+            //   K/V max = 512 * 8 KiB = 4 MiB >= 2 MiB -> VMM-rounded (at 64 blks: 512 KiB -> 2 MiB)
+            //   Ks/Vs max = 512 * 1 KiB = 512 KiB < 2 MiB -> legacy (at 64 blks: 64 KiB)
+            //   Index max = 512 * 1 KiB = 512 KiB < 2 MiB -> legacy (at 64 blks: 64 KiB)
+            let gran = 2u64 << 20;
+            let proj = LayerKVPool::projected_initial_resident_bytes_inner(
+                &cfg,
+                64,
+                512,
+                MetalDtype::Nvfp4,
+                layout,
+                MetalDtype::Fp8E4M3,
+                true,
+                gran,
+            )
+            .unwrap();
+            assert_eq!(
+                proj,
+                10 * (gran + gran + 64 * 1_024 + 64 * 1_024 + 64 * 1_024)
+            );
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                LayerKVPool::plane_bytes_for(
+                    &cfg,
+                    MetalDtype::Nvfp4,
+                    layout,
+                    MetalDtype::BFloat16,
+                )
+                .is_err()
+            );
+            assert!(LayerKVPool::check_index_dtype(MetalDtype::Fp8E4M3).is_err());
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn cuda_nvfp4_fp8_pool_lifecycle_and_roundtrip() {
+        let _guard = cuda_test_guard();
+        if !cuda() {
+            eprintln!("skipping cuda_nvfp4_fp8_pool_lifecycle_and_roundtrip: CUDA unavailable");
+            return;
+        }
+        let cfg = PagedAttentionConfig {
+            block_size: 32,
+            num_kv_heads: 2,
+            head_size: 256,
+            num_layers: 10,
+            gpu_memory_mb: 256,
+            max_seq_len: Some(65_536),
+            max_batch_size: Some(4),
+        };
+        let layout = PageLayout {
+            values_token_major: true,
+            keys_token_major: false,
+            index_rows: 8,
+            index_dimension: 128,
+        };
+        let init_blocks = 8u32;
+        let max_blocks = 512u32;
+        let projected = LayerKVPool::projected_initial_resident_bytes_with_index_dtype(
+            &cfg,
+            init_blocks,
+            max_blocks,
+            MetalDtype::Nvfp4,
+            layout,
+            MetalDtype::Fp8E4M3,
+        )
+        .unwrap();
+        let pool = LayerKVPool::new_with_index_dtype(
+            cfg.clone(),
+            init_blocks,
+            max_blocks,
+            MetalDtype::Nvfp4,
+            layout,
+            MetalDtype::Fp8E4M3,
+        )
+        .unwrap();
+
+        assert_eq!(pool.cache_dtype(), MetalDtype::Nvfp4);
+        assert_eq!(pool.index_dtype(), MetalDtype::Fp8E4M3);
+        assert_eq!(pool.bytes_per_block().unwrap(), 10 * 19_456);
+        assert_eq!(pool.block_blob_bytes().unwrap(), (9_216, 10_240));
+        assert_eq!(
+            pool.resident_bytes(),
+            projected,
+            "projected_initial_resident_bytes_with_index_dtype must match live NVFP4+FP8 pool 1-to-1"
+        );
+
+        // Verify all 5 plane shapes and UINT8 (5) dtype codes.
+        for layer in [0u32, 9u32] {
+            assert_eq!(
+                shape_and_code(pool.key_cache_array_raw(layer).unwrap()),
+                (vec![init_blocks as i64, 2, 32, 128], 5)
+            );
+            assert_eq!(
+                shape_and_code(pool.value_cache_array_raw(layer).unwrap()),
+                (vec![init_blocks as i64, 2, 32, 128], 5)
+            );
+            assert_eq!(
+                shape_and_code(pool.key_scale_array_raw(layer).unwrap()),
+                (vec![init_blocks as i64, 2, 32, 16], 5)
+            );
+            assert_eq!(
+                shape_and_code(pool.value_scale_array_raw(layer).unwrap()),
+                (vec![init_blocks as i64, 2, 32, 16], 5)
+            );
+            assert_eq!(
+                shape_and_code(pool.index_array_raw(layer).unwrap()),
+                (vec![init_blocks as i64, 8, 128], 5)
+            );
+        }
+
+        // Write distinct bytes across all 5 planes for blocks 0..8 and verify round-trip.
+        let (k_len, v_len) = pool.block_blob_bytes().unwrap();
+        let seeds: Vec<_> = (0..init_blocks as usize)
+            .map(|b| distinct_block(b, 10, k_len as usize, v_len as usize))
+            .collect();
+        let uploads: Vec<BlockUpload<'_>> = seeds
+            .iter()
+            .enumerate()
+            .map(|(b, p)| upload(b as u32, p))
+            .collect();
+        pool.write_blocks_all_layers(&uploads).unwrap();
+
+        let stride = 10 * (k_len + v_len) as usize;
+        let mut flat = vec![0u8; stride];
+        for (b, seed) in seeds.iter().enumerate() {
+            pool.read_block_all_layers_into(b as u32, &mut flat)
+                .unwrap();
+            let mut off = 0usize;
+            for (k_exp, v_exp) in seed {
+                assert_eq!(&flat[off..off + k_exp.len()], k_exp.as_slice());
+                off += k_exp.len();
+                assert_eq!(&flat[off..off + v_exp.len()], v_exp.as_slice());
+                off += v_exp.len();
+            }
+            assert_eq!(off, stride);
+        }
+
+        // Grow (VMM in-place on K/V + legacy on small scale/index planes).
+        assert!(pool.grow_to(32).unwrap());
+        assert_eq!(pool.num_blocks(), 32);
+        for (b, seed) in seeds.iter().enumerate() {
+            assert_eq!(&pool.read_block_all_layers(b as u32).unwrap(), seed);
+        }
+        assert!(all_zero_pool(&pool, 8..32));
+
+        // Move blocks with a 3-cycle (0->1, 1->2, 2->0) + direct move (3->10).
+        pool.move_blocks(&[(0, 1), (1, 2), (2, 0), (3, 10)])
+            .unwrap();
+        assert_eq!(&pool.read_block_all_layers(1).unwrap(), &seeds[0]);
+        assert_eq!(&pool.read_block_all_layers(2).unwrap(), &seeds[1]);
+        assert_eq!(&pool.read_block_all_layers(0).unwrap(), &seeds[2]);
+        assert_eq!(&pool.read_block_all_layers(10).unwrap(), &seeds[3]);
+
+        // Shrink back to 16 blocks and verify blocks 0..16 survive bit-exact.
+        assert!(pool.shrink_to(16).unwrap());
+        assert_eq!(pool.num_blocks(), 16);
+        assert_eq!(&pool.read_block_all_layers(1).unwrap(), &seeds[0]);
+        assert_eq!(&pool.read_block_all_layers(2).unwrap(), &seeds[1]);
+        assert_eq!(&pool.read_block_all_layers(0).unwrap(), &seeds[2]);
+        assert_eq!(&pool.read_block_all_layers(10).unwrap(), &seeds[3]);
     }
 }

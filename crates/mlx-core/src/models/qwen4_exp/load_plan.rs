@@ -12,8 +12,7 @@ use crate::engine::memory_plan::{
     ContextBounds, KvLayout, LaneShape, LiveMemory, MemoryBound, MemoryFootprint, MemoryPlan,
     PoolInput, PoolPlan, RESIDENT_ALLOWANCE_TOKENS, SPECULATIVE_SCRATCH_TOKENS, StorePlan,
     StreamedInputs, StreamedPart, allowance_dynamic_bytes, check_max_context, hard_budget_bytes,
-    max_memory_option, plan_streamed_store, resolve_kv_format as resolve_kv_format_shared,
-    table_share_bytes,
+    max_memory_option, plan_streamed_store, resolve_kv_format_with_nvfp4, table_share_bytes,
 };
 use crate::transformer::KvFormat;
 
@@ -39,12 +38,24 @@ pub fn flash_next_layout(c: &Config) -> KvLayout {
     .with_index(c.indexer_head_dim as u64)
 }
 
-/// The page format of a load: `requested` (`kvFormat`), else int8 where the
-/// Metal int8 page store and dequantize serve the head (128 or 256 wide), else
-/// bf16. On non-Metal backends (CUDA/CPU), always defaults to bf16 because the
-/// paged int8 KV pool is Metal-only.
+/// The page format of a load: explicit `requested` (`kvFormat`), else
+/// `MLX_QWEN4_KV_FORMAT` override, else `int8` on Metal (head_dim 128/256),
+/// else `nvfp4` on Blackwell CUDA (`sm >= 12.0`) with paged BF16 QSA and
+/// fast CUDA kernels enabled (not `exact`/`strict` plan), else `bf16`.
 pub fn resolve_kv_format(label: &str, requested: Option<&str>, c: &Config) -> Result<KvFormat> {
-    resolve_kv_format_for_metal(label, requested, c, crate::accelerator::host_has_metal())
+    let env_override = if requested.is_none() {
+        super::env_kv_format_override()
+    } else {
+        None
+    };
+    let effective = requested.or(env_override.as_deref());
+    let has_metal = crate::accelerator::host_has_metal();
+    let nvfp4_supported = !has_metal
+        && crate::accelerator::cuda_ops_available()
+        && super::paged_cuda_enabled()
+        && super::paged_config_supported(c)
+        && super::cuda_sm_supports_nvfp4_kv(crate::accelerator::caps().cuda_sm);
+    resolve_kv_format_for_host(label, effective, c, has_metal, nvfp4_supported)
 }
 
 pub fn resolve_kv_format_for_metal(
@@ -53,22 +64,64 @@ pub fn resolve_kv_format_for_metal(
     c: &Config,
     has_metal: bool,
 ) -> Result<KvFormat> {
-    let served = has_metal && matches!(c.head_dim, 128 | 256);
-    let default = if served {
+    resolve_kv_format_for_host(label, requested, c, has_metal, false)
+}
+
+pub fn resolve_kv_format_for_host(
+    label: &str,
+    requested: Option<&str>,
+    c: &Config,
+    has_metal: bool,
+    nvfp4_supported: bool,
+) -> Result<KvFormat> {
+    let plan = super::precision::Plan::current();
+    let cuda_fast_allowed = super::cuda_qwen4_fast_enabled_for(true) && !plan.is_exact();
+    let int8_supported = has_metal && matches!(c.head_dim, 128 | 256);
+    let nvfp4_geom_ok = !has_metal
+        && nvfp4_supported
+        && c.head_dim == 256
+        && c.num_key_value_heads > 0
+        && c.num_attention_heads.is_multiple_of(c.num_key_value_heads)
+        && (c.num_attention_heads / c.num_key_value_heads) <= 16
+        && c.indexer_compress_ratio == 4
+        && c.indexer_head_dim == 128
+        && c.activation_bf16;
+    let nvfp4_ok = nvfp4_geom_ok && cuda_fast_allowed;
+    let default = if int8_supported {
         KvFormat::Int8
+    } else if nvfp4_ok {
+        KvFormat::Nvfp4
     } else {
         KvFormat::Bf16
     };
-    resolve_kv_format_shared(label, requested, default, served, || {
-        if !has_metal {
-            "int8 KV pages require Metal; load with kvFormat 'bf16'".to_string()
-        } else {
-            format!(
-                "no int8 page kernels for head_dim {}; load with kvFormat 'bf16'",
-                c.head_dim
-            )
-        }
-    })
+    resolve_kv_format_with_nvfp4(
+        label,
+        requested,
+        default,
+        int8_supported,
+        nvfp4_ok,
+        || {
+            if !has_metal {
+                "int8 KV pages require Metal; load with kvFormat 'bf16'".to_string()
+            } else {
+                format!(
+                    "no int8 page kernels for head_dim {}; load with kvFormat 'bf16'",
+                    c.head_dim
+                )
+            }
+        },
+        || {
+            if nvfp4_geom_ok && !cuda_fast_allowed {
+                "nvfp4 KV pages require fast CUDA QSA kernels (disabled under exact/strict \
+                 precision plan or MLX_QWEN4_CUDA_FAST=0); load with kvFormat 'bf16'"
+                    .to_string()
+            } else {
+                "nvfp4 KV pages require Blackwell CUDA (sm >= 12.0) with paged BF16 QSA \
+                 (head_dim=256, indexer_head_dim=128, compress_ratio=4); load with kvFormat 'bf16'"
+                    .to_string()
+            }
+        },
+    )
 }
 
 pub fn full_attention_layers(c: &Config) -> usize {
@@ -925,9 +978,19 @@ pub fn projected_initial_pool_resident_bytes(
     if layers == 0 || c.indexer_compress_ratio == 0 {
         return 0;
     }
-    let dtype = match c.kv_format {
-        KvFormat::Int8 => mlx_paged_attn::metal::MetalDtype::Int8,
-        KvFormat::Bf16 => mlx_paged_attn::metal::MetalDtype::BFloat16,
+    let (dtype, index_dtype) = match c.kv_format {
+        KvFormat::Int8 => (
+            mlx_paged_attn::metal::MetalDtype::Int8,
+            mlx_paged_attn::metal::MetalDtype::BFloat16,
+        ),
+        KvFormat::Bf16 => (
+            mlx_paged_attn::metal::MetalDtype::BFloat16,
+            mlx_paged_attn::metal::MetalDtype::BFloat16,
+        ),
+        KvFormat::Nvfp4 => (
+            mlx_paged_attn::metal::MetalDtype::Nvfp4,
+            mlx_paged_attn::metal::MetalDtype::Fp8E4M3,
+        ),
     };
     let layout = mlx_paged_attn::PageLayout {
         values_token_major: true,
@@ -944,12 +1007,13 @@ pub fn projected_initial_pool_resident_bytes(
         max_seq_len: Some(c.served_context_tokens()),
         max_batch_size: Some(4),
     };
-    mlx_paged_attn::LayerKVPool::projected_initial_resident_bytes_with_layout(
+    mlx_paged_attn::LayerKVPool::projected_initial_resident_bytes_with_index_dtype(
         &cfg,
         initial_blocks,
         max_blocks,
         dtype,
         layout,
+        index_dtype,
     )
     .unwrap_or_else(|_| u64::from(initial_blocks).saturating_mul(flash_next_layout(c).page_bytes()))
 }

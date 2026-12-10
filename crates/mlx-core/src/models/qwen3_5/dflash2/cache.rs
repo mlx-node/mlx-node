@@ -850,7 +850,16 @@ impl DFlash2ContextCache {
             rb.collect_saved_arrays(&mut to_eval);
         }
         if !to_eval.is_empty() {
-            MxArray::eval_arrays_with_context(&to_eval, context)?;
+            if crate::accelerator::cuda_ops_available() {
+                // CUDA's single default stream is strictly FIFO: submitting the
+                // snapshot copies asynchronously guarantees Graph 1's ring reads
+                // complete before Graph 2's in-place `KvStoreRows` writes without
+                // blocking the host thread. Metal/CPU keep the synchronous eval
+                // barrier for untracked Metal WAR hazards.
+                MxArray::async_eval_arrays_with_context(&to_eval, context)?;
+            } else {
+                MxArray::eval_arrays_with_context(&to_eval, context)?;
+            }
         }
         Ok(())
     }

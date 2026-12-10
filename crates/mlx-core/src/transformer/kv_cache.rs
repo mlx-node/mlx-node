@@ -10,16 +10,20 @@ pub enum KvFormat {
     /// Per-(token, head) symmetric int8 rows with one fp32 scale each
     /// (Splash's target KV format); see `crate::array::kv_int8`.
     Int8,
+    /// Native CUDA NVFP4 KV cache: packed 4-bit E2M1 nibbles (`D/2` bytes/row)
+    /// with per-16 UE4M3 scales (`D/16` bytes/row) and FP8 E4M3 index plane.
+    Nvfp4,
 }
 
 impl KvFormat {
-    /// `"int8"` / `"bf16"` (case-insensitive); `None` is BF16.
+    /// `"nvfp4"` / `"int8"` / `"bf16"` (case-insensitive); `None` is BF16.
     pub fn parse(value: Option<&str>) -> std::result::Result<Self, String> {
         match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
             None | Some("") | Some("bf16") => Ok(Self::Bf16),
             Some("int8") => Ok(Self::Int8),
+            Some("nvfp4") => Ok(Self::Nvfp4),
             Some(other) => Err(format!(
-                "unknown kv_format {other:?}: expected \"int8\" or \"bf16\""
+                "unknown kv_format {other:?}: expected \"nvfp4\", \"int8\", or \"bf16\""
             )),
         }
     }
@@ -51,15 +55,18 @@ impl KvFormat {
         match self {
             Self::Bf16 => "bf16",
             Self::Int8 => "int8",
+            Self::Nvfp4 => "nvfp4",
         }
     }
 
     /// Bytes one (token, head) row of `head_dim` costs in one K or V tensor,
-    /// including the int8 row's fp32 scale.
+    /// including the quantized scale bytes.
     pub fn row_bytes(self, head_dim: i64, activation_bytes: u64) -> u64 {
+        let d = head_dim.max(0) as u64;
         match self {
-            Self::Bf16 => head_dim.max(0) as u64 * activation_bytes,
-            Self::Int8 => head_dim.max(0) as u64 + 4,
+            Self::Bf16 => d * activation_bytes,
+            Self::Int8 => d + 4,
+            Self::Nvfp4 => d / 2 + d / 16,
         }
     }
 }

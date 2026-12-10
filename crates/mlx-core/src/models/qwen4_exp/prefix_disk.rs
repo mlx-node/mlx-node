@@ -1037,6 +1037,12 @@ pub fn fingerprint_with_gpu_cores(
         parts.push(value.to_le_bytes().to_vec());
     }
     parts.push(format!("{:?}", pool.cache_dtype()).into_bytes());
+    if pool.cache_dtype() == mlx_paged_attn::metal::MetalDtype::Nvfp4
+        || pool.index_dtype() != mlx_paged_attn::metal::MetalDtype::BFloat16
+    {
+        parts.push(b"nvfp4-ue4m3-fp8idx-v1".to_vec());
+        parts.push(format!("{:?}", pool.index_dtype()).into_bytes());
+    }
     parts.push(open.iter().flat_map(|id| id.to_le_bytes()).collect());
     parts.push(
         unsafe { mlx_sys::mlx_gpu_architecture_gen() }

@@ -259,6 +259,8 @@ Dtype cache_dtype_for_kv_dtype(KvDtype kv_dtype) {
       return bfloat16;
     case KvDtype::Int8:
       return int8;
+    case KvDtype::Nvfp4:
+      return uint8;
   }
   return bfloat16;
 }

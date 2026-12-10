@@ -435,6 +435,110 @@ __global__ void mlx_paged_kv_write_int8(
 )cuda"
 R"cuda(
 // =============================================================================
+// Kernel 2B: PagedKVWrite for NVFP4 (VT layout, 1 warp per (token, hkv, side))
+//   k_pool / v_pool:   [nb, H_kv, bs, D/2]  uint8 (packed E2M1x2)
+//   k_scale / v_scale: [nb, H_kv, bs, D/16] uint8 (UE4M3, 1 byte per 16 elems)
+//   new_k / new_v:     [num_tokens, H_kv, D] bfloat16 (D > 0, D % 16 == 0)
+// Grid:  dim3((total_rows + warps_per_cta - 1) / warps_per_cta, 1, 1)
+// Block: dim3(warps_per_cta * 32, 1, 1), total_rows = num_tokens * num_kv_heads * 2
+// =============================================================================
+extern "C" __global__ void mlx_paged_kv_write_nvfp4(
+    const u16_t* __restrict__ new_k,
+    const u16_t* __restrict__ new_v,
+    unsigned char* __restrict__ k_pool,
+    unsigned char* __restrict__ v_pool,
+    const i64_t* __restrict__ slot_mapping,
+    unsigned char* __restrict__ k_scale,
+    unsigned char* __restrict__ v_scale,
+    i32_t num_tokens,
+    i32_t num_kv_heads,
+    i32_t head_size,
+    i32_t block_size) {
+  const i64_t total_rows =
+      static_cast<i64_t>(num_tokens) * static_cast<i64_t>(num_kv_heads) * 2LL;
+  const i64_t row_id =
+      static_cast<i64_t>(blockIdx.x) * static_cast<i64_t>(blockDim.x >> 5) +
+      static_cast<i64_t>(threadIdx.x >> 5);
+  if (row_id >= total_rows) {
+    return;
+  }
+  const i32_t lane = static_cast<i32_t>(threadIdx.x) & 31;
+  const i32_t is_v = static_cast<i32_t>(row_id & 1LL);
+  const i64_t th = row_id >> 1;
+  const i32_t token_idx = static_cast<i32_t>(th / num_kv_heads);
+  const i32_t head_idx = static_cast<i32_t>(th % num_kv_heads);
+
+  const i64_t slot = slot_mapping[token_idx];
+  if (slot < 0) {
+    return;
+  }
+
+  const u16_t* src_row = (is_v ? new_v : new_k) +
+      (static_cast<i64_t>(token_idx) * num_kv_heads + head_idx) * head_size;
+  const i64_t block_idx = slot / block_size;
+  const i64_t block_offset = slot % block_size;
+  const i64_t bh = block_idx * num_kv_heads + head_idx;
+  const i64_t row_idx = bh * block_size + block_offset;
+  const i32_t num_groups = head_size >> 4;
+  unsigned char* dst_pool =
+      (is_v ? v_pool : k_pool) + row_idx * static_cast<i64_t>(head_size >> 1);
+  unsigned char* dst_scale =
+      (is_v ? v_scale : k_scale) + row_idx * static_cast<i64_t>(num_groups);
+  const bool src_aligned16 = ((reinterpret_cast<u64_t>(src_row) & 15ull) == 0);
+  const bool dst_aligned8 = ((reinterpret_cast<u64_t>(dst_pool) & 7ull) == 0);
+
+  for (i32_t g = lane; g < num_groups; g += 32) {
+    float x[16];
+    const u16_t* grp_src = src_row + static_cast<i64_t>(g << 4);
+    if (src_aligned16) {
+      const uint4 raw0 = reinterpret_cast<const uint4*>(grp_src)[0];
+      const uint4 raw1 = reinterpret_cast<const uint4*>(grp_src)[1];
+      x[0] = paged_bf16_to_f32(static_cast<u16_t>(raw0.x & 0xffffu));
+      x[1] = paged_bf16_to_f32(static_cast<u16_t>(raw0.x >> 16));
+      x[2] = paged_bf16_to_f32(static_cast<u16_t>(raw0.y & 0xffffu));
+      x[3] = paged_bf16_to_f32(static_cast<u16_t>(raw0.y >> 16));
+      x[4] = paged_bf16_to_f32(static_cast<u16_t>(raw0.z & 0xffffu));
+      x[5] = paged_bf16_to_f32(static_cast<u16_t>(raw0.z >> 16));
+      x[6] = paged_bf16_to_f32(static_cast<u16_t>(raw0.w & 0xffffu));
+      x[7] = paged_bf16_to_f32(static_cast<u16_t>(raw0.w >> 16));
+      x[8] = paged_bf16_to_f32(static_cast<u16_t>(raw1.x & 0xffffu));
+      x[9] = paged_bf16_to_f32(static_cast<u16_t>(raw1.x >> 16));
+      x[10] = paged_bf16_to_f32(static_cast<u16_t>(raw1.y & 0xffffu));
+      x[11] = paged_bf16_to_f32(static_cast<u16_t>(raw1.y >> 16));
+      x[12] = paged_bf16_to_f32(static_cast<u16_t>(raw1.z & 0xffffu));
+      x[13] = paged_bf16_to_f32(static_cast<u16_t>(raw1.z >> 16));
+      x[14] = paged_bf16_to_f32(static_cast<u16_t>(raw1.w & 0xffffu));
+      x[15] = paged_bf16_to_f32(static_cast<u16_t>(raw1.w >> 16));
+    } else {
+      #pragma unroll
+      for (i32_t j = 0; j < 16; ++j) {
+        x[j] = paged_bf16_to_f32(grp_src[j]);
+      }
+    }
+
+    uint2 packed;
+    unsigned char sf_u8;
+    kv_quantize_group16_nvfp4(x, packed, sf_u8);
+
+    if (dst_aligned8) {
+      reinterpret_cast<uint2*>(dst_pool)[g] = packed;
+    } else {
+      unsigned char* p = dst_pool + static_cast<i64_t>(g << 3);
+      p[0] = static_cast<unsigned char>(packed.x & 0xFFu);
+      p[1] = static_cast<unsigned char>((packed.x >> 8) & 0xFFu);
+      p[2] = static_cast<unsigned char>((packed.x >> 16) & 0xFFu);
+      p[3] = static_cast<unsigned char>(packed.x >> 24);
+      p[4] = static_cast<unsigned char>(packed.y & 0xFFu);
+      p[5] = static_cast<unsigned char>((packed.y >> 8) & 0xFFu);
+      p[6] = static_cast<unsigned char>((packed.y >> 16) & 0xFFu);
+      p[7] = static_cast<unsigned char>(packed.y >> 24);
+    }
+    dst_scale[g] = sf_u8;
+  }
+}
+)cuda"
+R"cuda(
+// =============================================================================
 // Kernel 3: PagedAttention & PagedAttentionVarlen (V1 & V2 Stage 1)
 //   CacheMode 0: FP16 vLLM  (K [nb, Hkv, D/8, bs, 8],  V [nb, Hkv, D, bs])
 //   CacheMode 1: BF16 vLLM  (K [nb, Hkv, D/8, bs, 8],  V [nb, Hkv, D, bs])
@@ -1585,6 +1689,83 @@ extern "C" __global__ void mlx_paged_index_store_cuda(
   const u64_t r = idx / dim;
   const u64_t c = idx % dim;
   plane[static_cast<u64_t>(static_cast<u32_t>(slots[r])) * dim + c] = rows[idx];
+}
+
+// =============================================================================
+// Kernel 8B: PagedIndexStoreFp8 (fused BF16 -> signed FP8 E4M3 + scatter)
+// Grid: dim3((work_items + 255) / 256, 1, 1), Block: dim3(256, 1, 1)
+// =============================================================================
+extern "C" __global__ void mlx_paged_index_store_fp8_cuda(
+    unsigned char* __restrict__ plane,
+    const u16_t* __restrict__ rows,
+    const i32_t* __restrict__ slots,
+    u32_t dim,
+    u32_t count) {
+  if ((dim & 1u) == 0u) {
+    const u32_t half_dim = dim >> 1;
+    const u64_t total_pairs = static_cast<u64_t>(count) * static_cast<u64_t>(half_dim);
+    const u64_t idx = static_cast<u64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total_pairs) {
+      return;
+    }
+    const u64_t r = idx / half_dim;
+    const u64_t c2 = idx % half_dim;
+    const u64_t src_off = idx << 1;
+    const float x0 = paged_bf16_to_f32(rows[src_off]);
+    const float x1 = paged_bf16_to_f32(rows[src_off + 1]);
+    const u16_t packed = kv_pack_f32x2_to_e4m3x2_rn(x0, x1);
+    const u64_t dst_row = static_cast<u64_t>(static_cast<u32_t>(slots[r]));
+    const u64_t dst_off = (dst_row * half_dim + c2) << 1;
+    if ((reinterpret_cast<u64_t>(plane + dst_off) & 1ull) == 0ull) {
+      *reinterpret_cast<u16_t*>(plane + dst_off) = packed;
+    } else {
+      plane[dst_off] = static_cast<unsigned char>(packed & 0xFFu);
+      plane[dst_off + 1] = static_cast<unsigned char>(packed >> 8);
+    }
+    return;
+  }
+  const u64_t total = static_cast<u64_t>(count) * static_cast<u64_t>(dim);
+  const u64_t idx = static_cast<u64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  const u64_t r = idx / dim;
+  const u64_t c = idx % dim;
+  const float x0 = paged_bf16_to_f32(rows[idx]);
+  const u16_t packed = kv_pack_f32x2_to_e4m3x2_rn(x0, 0.0f);
+  plane[static_cast<u64_t>(static_cast<u32_t>(slots[r])) * dim + c] =
+      static_cast<unsigned char>(packed & 0xFFu);
+}
+
+// =============================================================================
+// Kernel 8C: PagedIndexDequantFp8 (uint8 signed FP8 E4M3 -> BF16)
+// Grid: dim3((work_items + 255) / 256, 1, 1), Block: dim3(256, 1, 1)
+// =============================================================================
+extern "C" __global__ void mlx_paged_index_dequant_fp8_kernel(
+    const unsigned char* __restrict__ src,
+    u16_t* __restrict__ dst,
+    u64_t total_elems) {
+  const bool vec2 = ((total_elems & 1ull) == 0ull) &&
+      ((reinterpret_cast<u64_t>(src) & 1ull) == 0ull) &&
+      ((reinterpret_cast<u64_t>(dst) & 3ull) == 0ull);
+  if (vec2) {
+    const u64_t total_pairs = total_elems >> 1;
+    const u64_t idx = static_cast<u64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total_pairs) {
+      return;
+    }
+    const u16_t pair = reinterpret_cast<const u16_t*>(src)[idx];
+    const __nv_bfloat162 bf2 = kv_e4m3x2_to_bf16x2(pair);
+    reinterpret_cast<u32_t*>(dst)[idx] = *reinterpret_cast<const u32_t*>(&bf2);
+    return;
+  }
+  const u64_t idx = static_cast<u64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total_elems) {
+    return;
+  }
+  const __nv_bfloat162 bf2 = kv_e4m3x2_to_bf16x2(static_cast<u16_t>(src[idx]));
+  const u32_t raw = *reinterpret_cast<const u32_t*>(&bf2);
+  dst[idx] = static_cast<u16_t>(raw & 0xFFFFu);
 }
 )cuda"
 R"cuda(

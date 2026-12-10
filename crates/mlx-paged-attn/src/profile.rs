@@ -75,8 +75,9 @@ pub struct LoadTimePoolSizing {
 pub fn dtype_size_for(dtype: MetalDtype) -> u32 {
     match dtype {
         MetalDtype::Float16 | MetalDtype::BFloat16 => 2,
-        // Int8 rows; the scale planes are counted by `bytes_per_block`.
-        MetalDtype::Int8 => 1,
+        // Int8 / FP8 / packed NVFP4 storage byte width; `bytes_per_block` uses
+        // `row_data_bytes` + `row_scale_bytes` for exact sub-byte NVFP4 sizing.
+        MetalDtype::Int8 | MetalDtype::Fp8E4M3 | MetalDtype::Nvfp4 => 1,
         // Float32 caches are not supported (no kernel instantiation). The
         // profile-run path treats them as 4 bytes for consistency, but
         // `LayerKVPool::new` rejects them at construction so we never
@@ -86,11 +87,12 @@ pub fn dtype_size_for(dtype: MetalDtype) -> u32 {
 }
 
 /// Bytes of one block over every layer, K and V sides, scale planes
-/// included: `2 * num_layers * num_kv_heads * block_size * (head_size *
-/// dtype_size + scale_bytes)` (Splash `kv::Layout::bytesPerLayerPage`; int8
-/// gives `2·L·H·bs·(D+4)`).
+/// included: `2 * num_layers * num_kv_heads * block_size * (row_data_bytes +
+/// row_scale_bytes)` (int8 gives `2·L·H·bs·(D+4)`, nvfp4 gives
+/// `2·L·H·bs·(D/2 + D/16)`).
 ///
-/// Returns `Err(InvalidShape)` if any factor is zero.
+/// Returns `Err(InvalidShape)` if any factor is zero or `head_size` is
+/// invalid for `dtype` (e.g. not divisible by 16 for NVFP4).
 pub fn bytes_per_block(
     num_layers: u32,
     num_kv_heads: u32,
@@ -104,13 +106,13 @@ pub fn bytes_per_block(
              head_size={head_size}, block_size={block_size}; all must be > 0"
         )));
     }
-    let dt = dtype_size_for(dtype) as u64;
-    let scale = dtype.scale_bytes() as u64;
-    Ok(2u64
-        * num_layers as u64
-        * num_kv_heads as u64
-        * block_size as u64
-        * (head_size as u64 * dt + scale))
+    let row_data = dtype
+        .row_data_bytes(head_size)
+        .map_err(ProfileError::InvalidShape)?;
+    let row_scale = dtype
+        .row_scale_bytes(head_size)
+        .map_err(ProfileError::InvalidShape)?;
+    Ok(2u64 * num_layers as u64 * num_kv_heads as u64 * block_size as u64 * (row_data + row_scale))
 }
 
 /// `min(requested, (hard - active - reserved) / bytes_per_block)` whole

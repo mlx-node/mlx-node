@@ -2239,3 +2239,126 @@ __global__ __launch_bounds__(128) void qwen4_index_kpool_compress_cuda(
   }
 }
 )cuda"
+R"cuda(
+// ============================================================================
+// Batched Gather Indexer K-Pool Compression (1 launch for all E extra blocks):
+//   Gathers 4 BF16 rows per block from `ik_all [T_tot, D]` (`src >= 0`) or up
+//   to 12 committed tail rows `tail_ptrs.ptr[-(src+1)]` (`src < 0`), then runs
+//   the exact 0-ULP math of `qwen4_index_kpool_compress_cuda` with per-block
+//   RoPE position `block_positions[b]`.
+// Grid: dim3(E, 1, 1), Block: dim3(128, 1, 1)
+// ============================================================================
+struct IndexTailPtrs {
+  const nv_bfloat16* ptr[12];
+};
+
+template <bool W_FP32, bool HAS_YARN>
+__global__ __launch_bounds__(128) void qwen4_index_kpool_compress_gather_cuda(
+    const nv_bfloat16* __restrict__ ik_all,
+    IndexTailPtrs tail_ptrs,
+    const int* __restrict__ src_indices,
+    const int* __restrict__ block_positions,
+    const void* __restrict__ norm_w,
+    const float* __restrict__ inv_freq,
+    nv_bfloat16* __restrict__ out,
+    int E,
+    int T_tot,
+    int num_tail_slots,
+    int D,
+    int rope_dims,
+    float log2_base,
+    float mscale,
+    float eps,
+    float weight_offset) {
+  const int b = static_cast<int>(blockIdx.x);
+  if (b >= E) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  __shared__ float s_warp[4];
+  __shared__ nv_bfloat16 s_buf[512];
+
+  const nv_bfloat16* rows[4];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int s = src_indices[b * 4 + k];
+    if (s >= 0) {
+      const int r = (s < T_tot) ? s : (T_tot - 1);
+      rows[k] = ik_all + static_cast<size_t>(r) * D;
+    } else {
+      const int slot = -(s + 1);
+      rows[k] = (slot >= 0 && slot < num_tail_slots) ? tail_ptrs.ptr[slot]
+                                                     : nullptr;
+    }
+  }
+
+  float sq = 0.0f;
+  for (int d = tid; d < D; d += 128) {
+    const float v0 = rows[0] ? __bfloat162float(rows[0][d]) : 0.0f;
+    const float v1 = rows[1] ? __bfloat162float(rows[1][d]) : 0.0f;
+    const float v2 = rows[2] ? __bfloat162float(rows[2][d]) : 0.0f;
+    const float v3 = rows[3] ? __bfloat162float(rows[3][d]) : 0.0f;
+    const nv_bfloat16 m_bf =
+        __float2bfloat16_rn(0.25f * ((v0 + v1) + (v2 + v3)));
+    s_buf[d] = m_bf;
+    const float xf = __bfloat162float(m_bf);
+    sq += xf * xf;
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    sq += __shfl_xor_sync(0xffffffffu, sq, off);
+  }
+  if (lane == 0) {
+    s_warp[warp] = sq;
+  }
+  __syncthreads();
+
+  const float sum_sq = (s_warp[0] + s_warp[1]) + (s_warp[2] + s_warp[3]);
+  const float inv_rms = 1.0f / sqrtf(sum_sq / static_cast<float>(D) + eps);
+
+  nv_bfloat16* dst = out + static_cast<size_t>(b) * D;
+  for (int d = tid; d < D; d += 128) {
+    const float xf = __bfloat162float(s_buf[d]);
+    float wf;
+    if constexpr (W_FP32) {
+      wf = reinterpret_cast<const float*>(norm_w)[d] + weight_offset;
+    } else {
+      wf = __bfloat162float(reinterpret_cast<const nv_bfloat16*>(norm_w)[d]) +
+          weight_offset;
+    }
+    const nv_bfloat16 n = __float2bfloat16_rn((xf * inv_rms) * wf);
+    if (d < rope_dims) {
+      s_buf[d] = n;
+    } else {
+      dst[d] = n;
+    }
+  }
+
+  if (rope_dims > 0) {
+    __syncthreads();
+    const int half_rope = rope_dims >> 1;
+    const int pos = block_positions[b];
+    for (int i = tid; i < half_rope; i += 128) {
+      float costheta, sintheta;
+      if constexpr (HAS_YARN) {
+        const float theta = static_cast<float>(
+            static_cast<double>(pos) * static_cast<double>(inv_freq[i]));
+        costheta = cosf(theta) * mscale;
+        sintheta = sinf(theta) * mscale;
+      } else {
+        const float d_frac =
+            static_cast<float>(i) / static_cast<float>(half_rope);
+        const float theta =
+            static_cast<float>(pos) * exp2f(-d_frac * log2_base);
+        costheta = cosf(theta);
+        sintheta = sinf(theta);
+      }
+      const float x1 = __bfloat162float(s_buf[i]);
+      const float x2 = __bfloat162float(s_buf[i + half_rope]);
+      dst[i] = __float2bfloat16_rn(x1 * costheta - x2 * sintheta);
+      dst[i + half_rope] = __float2bfloat16_rn(x1 * sintheta + x2 * costheta);
+    }
+  }
+}
+)cuda"

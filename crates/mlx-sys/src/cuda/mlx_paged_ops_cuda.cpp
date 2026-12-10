@@ -74,6 +74,7 @@ inline void ensure_paged_smem_carveout(CUfunction fn, int carveout_pct) {
 
 static const char kPagedOpsCudaSrc[] =
 #include "cuda/ptx_helpers.cu.inc"
+#include "cuda/qwen4_kv_nvfp4.cu.inc"
 #include "cuda/paged_ops.cu.inc"
     ;
 
@@ -117,6 +118,7 @@ int x_pack_for(KvDtype kv_dtype) {
     case KvDtype::Bf16:
       return 8;
     case KvDtype::Int8:
+    case KvDtype::Nvfp4:
       return 16;
   }
   return 8;
@@ -128,6 +130,7 @@ Dtype io_dtype_for_kv_dtype(KvDtype kv_dtype) {
       return float16;
     case KvDtype::Bf16:
     case KvDtype::Int8:
+    case KvDtype::Nvfp4:
       return bfloat16;
   }
   return bfloat16;
@@ -141,6 +144,8 @@ Dtype cache_dtype_for_kv_dtype(KvDtype kv_dtype) {
       return bfloat16;
     case KvDtype::Int8:
       return int8;
+    case KvDtype::Nvfp4:
+      return uint8;
   }
   return bfloat16;
 }
@@ -346,6 +351,37 @@ void validate_kv_scales(
     KvDtype kv_dtype,
     bool read,
     const char* op_name) {
+  if (kv_dtype == KvDtype::Nvfp4) {
+    if (read) {
+      std::ostringstream msg;
+      msg << "[validator] [" << op_name
+          << "] nvfp4 paged attention is served via QSA kernels, not PagedAttentionCuda";
+      throw std::invalid_argument(msg.str());
+    }
+    if (head_size <= 0 || (head_size % 16) != 0) {
+      std::ostringstream msg;
+      msg << "[validator] [" << op_name
+          << "] nvfp4 requires head_size > 0 divisible by 16; got " << head_size;
+      throw std::invalid_argument(msg.str());
+    }
+    if (k_scale.dtype() != uint8 || v_scale.dtype() != uint8) {
+      std::ostringstream msg;
+      msg << "[validator] [" << op_name
+          << "] nvfp4 k_scale / v_scale must be uint8";
+      throw std::invalid_argument(msg.str());
+    }
+    const Shape expected{
+        k_pool.ndim() > 0 ? k_pool.shape(0) : 0, num_kv_heads, block_size,
+        head_size / 16};
+    if (k_scale.shape() != expected || v_scale.shape() != expected) {
+      std::ostringstream msg;
+      msg << "[validator] [" << op_name
+          << "] nvfp4 k_scale / v_scale must be uint8 [num_blocks, "
+          << "num_kv_heads, block_size, head_size/16]";
+      throw std::invalid_argument(msg.str());
+    }
+    return;
+  }
   if (k_scale.dtype() != float32 || v_scale.dtype() != float32) {
     std::ostringstream msg;
     msg << "[validator] [" << op_name << "] k_scale / v_scale must be float32";
@@ -514,15 +550,24 @@ void validate_paged_kv_write_inputs(
       k_pool, k_scale, v_scale, num_kv_heads, block_size, head_size, kv_dtype,
       /*read=*/false, op_name);
 
+  if (kv_dtype == KvDtype::Nvfp4 && !values_token_major) {
+    std::ostringstream msg;
+    msg << "[validator] [" << op_name
+        << "] nvfp4 paged KV write requires values_token_major layout";
+    throw std::invalid_argument(msg.str());
+  }
+
   if (values_token_major) {
+    const int stored_head_dim =
+        (kv_dtype == KvDtype::Nvfp4) ? (head_size / 2) : head_size;
     const Shape page{
         k_pool.ndim() > 0 ? k_pool.shape(0) : 0, num_kv_heads, block_size,
-        head_size};
+        stored_head_dim};
     if (k_pool.shape() != page || v_pool.shape() != page) {
       std::ostringstream msg;
       msg << "[validator] [" << op_name << "] token-major page needs K and V "
           << "[num_blocks, " << num_kv_heads << ", " << block_size << ", "
-          << head_size << "]";
+          << stored_head_dim << "]";
       throw std::invalid_argument(msg.str());
     }
   } else if (keys_token_major) {
@@ -1338,10 +1383,12 @@ class PagedKVWriteCuda final : public Primitive {
       }
     }
 
+    const bool has_scales =
+        (kv_dtype_ == KvDtype::Int8 || kv_dtype_ == KvDtype::Nvfp4);
     mlx_node::inkling2_cuda::commit_if_kv_pool_read(
         encoder, k_pool, v_pool,
-        kv_dtype_ == KvDtype::Int8 ? &k_scale : nullptr,
-        kv_dtype_ == KvDtype::Int8 ? &v_scale : nullptr);
+        has_scales ? &k_scale : nullptr,
+        has_scales ? &v_scale : nullptr);
 
     // Register read-only inputs and ONLY the aliased output pools/scales
     // (never set_input_array on mutated pools/scales so CommandEncoder tracks
@@ -1354,7 +1401,32 @@ class PagedKVWriteCuda final : public Primitive {
     encoder.set_output_array(outputs[2]);
     encoder.set_output_array(outputs[3]);
 
-    if (kv_dtype_ == KvDtype::Int8) {
+    if (kv_dtype_ == KvDtype::Nvfp4) {
+      auto kernel = cu::jit_kernel(
+          encoder.device(), kPagedOpsCudaSrc, "mlx_paged_kv_write_nvfp4");
+      cu::KernelArgs args;
+      args.append(new_k);
+      args.append(new_v);
+      args.append(outputs[0]);
+      args.append(outputs[1]);
+      args.append(slot_mapping);
+      args.append(outputs[2]);
+      args.append(outputs[3]);
+      args.append<int32_t>(num_tokens);
+      args.append<int32_t>(num_kv_heads_);
+      args.append<int32_t>(head_size_);
+      args.append<int32_t>(block_size_);
+      const int64_t total_rows = static_cast<int64_t>(num_tokens) *
+          static_cast<int64_t>(num_kv_heads_) * 2LL;
+      const int warps_per_cta = (total_rows <= 64) ? 1 : 4;
+      const int64_t grid_x = (total_rows + warps_per_cta - 1) / warps_per_cta;
+      if (grid_x > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+        throw std::runtime_error("PagedKVWriteCuda: NVFP4 grid size overflow");
+      }
+      encoder.add_kernel_node_raw(
+          kernel, dim3(static_cast<uint32_t>(grid_x), 1, 1),
+          dim3(warps_per_cta * 32, 1, 1), {}, 0, args.args());
+    } else if (kv_dtype_ == KvDtype::Int8) {
       const bool keys_token_major = !values_token_major_ && k_pool.ndim() == 4;
       const int layout_mode =
           values_token_major_ ? 1 : (keys_token_major ? 2 : 0);
@@ -2609,16 +2681,20 @@ class PagedIndexStoreCuda final : public Primitive {
     const array& plane = inputs[0];
     const array& rows = inputs[1];
     const array& slots = inputs[2];
-    if ((plane.dtype() != bfloat16 && plane.dtype() != float16) ||
-        rows.dtype() != plane.dtype() || plane.ndim() < 2 || rows.ndim() != 2 ||
+    const bool is_fp8 = (plane.dtype() == uint8 && rows.dtype() == bfloat16);
+    const bool is_16bit =
+        ((plane.dtype() == bfloat16 || plane.dtype() == float16) &&
+         rows.dtype() == plane.dtype());
+    if ((!is_fp8 && !is_16bit) || plane.ndim() < 2 || rows.ndim() != 2 ||
         plane.shape(plane.ndim() - 1) != rows.shape(1) || slots.ndim() != 1 ||
         slots.dtype() != int32 || slots.shape(0) != rows.shape(0) ||
         !plane.flags().row_contiguous || plane.offset() != 0 ||
         !rows.flags().row_contiguous || !slots.flags().row_contiguous ||
         slots.offset() != 0) {
       throw std::invalid_argument(
-          "PagedIndexStoreCuda: requires bf16/f16 plane, contiguous [n, dim] "
-          "rows of its dtype, and contiguous int32 [n] slots");
+          "PagedIndexStoreCuda: requires bf16/f16 plane (matching rows) or "
+          "uint8 FP8 plane (bf16 rows), contiguous [n, dim] rows, and "
+          "contiguous int32 [n] slots");
     }
 
     const int64_t count = static_cast<int64_t>(rows.shape(0));
@@ -2653,10 +2729,12 @@ class PagedIndexStoreCuda final : public Primitive {
     encoder.set_input_array(slots);
     encoder.set_output_array(outputs[0]);
 
-    auto kernel = cu::jit_kernel(
-        encoder.device(), kPagedOpsCudaSrc, "mlx_paged_index_store_cuda");
-    const uint64_t total =
-        static_cast<uint64_t>(count) * static_cast<uint64_t>(dim);
+    const char* entry =
+        is_fp8 ? "mlx_paged_index_store_fp8_cuda" : "mlx_paged_index_store_cuda";
+    auto kernel = cu::jit_kernel(encoder.device(), kPagedOpsCudaSrc, entry);
+    const uint64_t total = (is_fp8 && ((dim & 1) == 0))
+        ? (static_cast<uint64_t>(count) * static_cast<uint64_t>(dim >> 1))
+        : (static_cast<uint64_t>(count) * static_cast<uint64_t>(dim));
     const uint64_t grid_x = (total + kPagedAttnThreads - 1) / kPagedAttnThreads;
     if (grid_x > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
       throw std::runtime_error("PagedIndexStoreCuda: grid size overflow");
@@ -2697,6 +2775,84 @@ class PagedIndexStoreCuda final : public Primitive {
   DEFINE_NAME(PagedIndexStoreCuda);
 };
 
+// =============================================================================
+// Primitive 7: PagedIndexDequantFp8Cuda (uint8 signed FP8 E4M3 -> BF16)
+// =============================================================================
+class PagedIndexDequantFp8Cuda final : public Primitive {
+ public:
+  explicit PagedIndexDequantFp8Cuda(Stream stream) : Primitive(stream) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("PagedIndexDequantFp8Cuda requires CUDA");
+  }
+
+  void eval_gpu(
+      const std::vector<array>& inputs,
+      std::vector<array>& outputs) override {
+    if (inputs.size() != 1 || outputs.size() != 1) {
+      throw std::runtime_error(
+          "PagedIndexDequantFp8Cuda: expected 1 input and 1 output");
+    }
+    const array& src = inputs[0];
+    if (src.dtype() != uint8 || !src.flags().row_contiguous) {
+      throw std::invalid_argument(
+          "PagedIndexDequantFp8Cuda: requires contiguous uint8 input");
+    }
+    auto& encoder = cu::get_command_encoder(stream());
+    array& out = outputs[0];
+    out.set_data(cu::malloc_async(out.nbytes(), encoder));
+    const uint64_t total_elems = static_cast<uint64_t>(src.size());
+    if (total_elems == 0) {
+      return;
+    }
+
+    encoder.set_input_array(src);
+    encoder.set_output_array(out);
+
+    auto kernel = cu::jit_kernel(
+        encoder.device(), kPagedOpsCudaSrc,
+        "mlx_paged_index_dequant_fp8_kernel");
+    const bool vec2 = ((total_elems & 1ull) == 0ull) &&
+        ((reinterpret_cast<uintptr_t>(gpu_ptr<void>(src)) & 1u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(gpu_ptr<void>(out)) & 3u) == 0u);
+    const uint64_t work = vec2 ? (total_elems >> 1) : total_elems;
+    const uint64_t grid_x = (work + kPagedAttnThreads - 1) / kPagedAttnThreads;
+    if (grid_x > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+      throw std::runtime_error("PagedIndexDequantFp8Cuda: grid size overflow");
+    }
+
+    cu::KernelArgs args;
+    args.append(src);
+    args.append(out);
+    args.append<uint64_t>(total_elems);
+    encoder.add_kernel_node_raw(
+        kernel, dim3(static_cast<uint32_t>(grid_x), 1, 1),
+        dim3(kPagedAttnThreads, 1, 1), {}, 0, args.args());
+  }
+
+  std::vector<array> vjp(
+      const std::vector<array>&,
+      const std::vector<array>&,
+      const std::vector<int>&,
+      const std::vector<array>&) override {
+    throw std::runtime_error("PagedIndexDequantFp8Cuda is inference-only");
+  }
+
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    if (inputs.empty()) {
+      throw std::runtime_error(
+          "PagedIndexDequantFp8Cuda::output_shapes: empty inputs");
+    }
+    return {inputs[0].shape()};
+  }
+
+  bool is_equivalent(const Primitive& other) const override {
+    return dynamic_cast<const PagedIndexDequantFp8Cuda*>(&other) != nullptr;
+  }
+
+  DEFINE_NAME(PagedIndexDequantFp8Cuda);
+};
+
 } // namespace
 
 // =============================================================================
@@ -2726,13 +2882,17 @@ bool paged_index_store_cuda(
         ensure_row_contiguous(r_raw, s_stream, /*require_zero_offset=*/true);
     const auto s =
         ensure_row_contiguous(s_raw, s_stream, /*require_zero_offset=*/true);
-    if ((p.dtype() != bfloat16 && p.dtype() != float16) ||
-        r.dtype() != p.dtype() || r.ndim() != 2 || p.ndim() < 2 ||
+    const bool is_fp8 = (p.dtype() == uint8 && r.dtype() == bfloat16);
+    const bool is_16bit =
+        ((p.dtype() == bfloat16 || p.dtype() == float16) &&
+         r.dtype() == p.dtype());
+    if ((!is_fp8 && !is_16bit) || r.ndim() != 2 || p.ndim() < 2 ||
         p.shape(p.ndim() - 1) != r.shape(1) || s.ndim() != 1 ||
         s.dtype() != int32 || s.shape(0) != r.shape(0) ||
         !p.flags().row_contiguous || p.offset() != 0) {
       throw std::invalid_argument(
-          "a bf16 or f16 plane, [n, dim] rows of its dtype and int32 [n] slots");
+          "a bf16/f16 plane (matching rows) or uint8 FP8 plane (bf16 rows), "
+          "[n, dim] rows, and int32 [n] slots");
     }
     if (!detail::in_tracing()) {
       (void)s.is_available();
@@ -3484,6 +3644,35 @@ bool mlx_paged_qk_norm_rope_kv_write_cuda(
   }
 }
 
+mlx_array* mlx_paged_index_dequant_fp8_cuda(mlx_array* src_ptr) {
+  if (!src_ptr) {
+    return nullptr;
+  }
+  try {
+    using namespace mlx::core;
+    if (!cu::is_available() || default_device() != Device::gpu) {
+      return nullptr;
+    }
+    const auto& src_raw = *reinterpret_cast<array*>(src_ptr);
+    if (src_raw.dtype() != uint8) {
+      throw std::invalid_argument(
+          "mlx_paged_index_dequant_fp8_cuda: input must be uint8");
+    }
+    auto s = default_stream(Device::gpu);
+    auto src = ensure_row_contiguous(src_raw, s, /*require_zero_offset=*/true);
+    auto outputs = array::make_arrays(
+        {src.shape()}, {bfloat16},
+        std::make_shared<PagedIndexDequantFp8Cuda>(s), {src});
+    return reinterpret_cast<mlx_array*>(new array(std::move(outputs[0])));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("paged_index_dequant_fp8_cuda", e.what());
+    return nullptr;
+  } catch (...) {
+    mlx_trace_native_error("paged_index_dequant_fp8_cuda", "unknown exception");
+    return nullptr;
+  }
+}
+
 } // extern "C"
 
 #else // !MLX_NODE_CUDA_ENABLED
@@ -3491,6 +3680,11 @@ bool mlx_paged_qk_norm_rope_kv_write_cuda(
 #include <cstdint>
 
 extern "C" {
+
+mlx_array* mlx_paged_index_dequant_fp8_cuda(mlx_array* src_ptr) {
+  (void)src_ptr;
+  return nullptr;
+}
 
 bool mlx_paged_prefill_gate_scope_arm_cuda(
     mlx_array*, int, int, int, int, int) {

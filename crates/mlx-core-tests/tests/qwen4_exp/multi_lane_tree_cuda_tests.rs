@@ -611,20 +611,16 @@ fn cuda_multi_lane_tree_decoder_sparse_extra_blocks_exact_match() {
         tree_from_parents(vec![2, 8, 14, 20, 26, 32], vec![-1, 0, 1, 2, 0, 4]),
         tree_from_parents(vec![3, 9], vec![-1, 0]),
     ];
-    let wave1a_views: Vec<_> = wave1a_trees
-        .iter()
-        .map(|t| t.to_device_views().unwrap())
-        .collect();
     {
         let mut vlanes_a: Vec<decoder::VerifyTreeLane<'_>> = Vec::with_capacity(3);
-        for l in 0..3 {
+        for (l, tree) in wave1a_trees.iter().enumerate() {
             let seq = (l + 1) as u32;
             inner.activate_paged_seq(seq).unwrap();
             let state = inner.take_active_state(seq);
             vlanes_a.push(decoder::VerifyTreeLane {
                 seq,
-                tree: &wave1a_trees[l],
-                views: &wave1a_views[l],
+                tree,
+                views: None,
                 state,
                 ticket: None,
                 taps: None,
@@ -688,7 +684,7 @@ fn cuda_multi_lane_tree_decoder_sparse_extra_blocks_exact_match() {
         vlanes.push(decoder::VerifyTreeLane {
             seq,
             tree: &wave1_trees[l],
-            views: &wave1_views[l],
+            views: Some(&wave1_views[l]),
             state,
             ticket: None,
             taps: None,
@@ -752,12 +748,8 @@ fn cuda_multi_lane_tree_decoder_sparse_extra_blocks_exact_match() {
         tree_from_parents(vec![5, 11, 17, 23, 29, 35, 41], vec![-1, 0, 1, 2, 0, 4, 5]),
         tree_from_parents(vec![6, 12, 18, 24, 30, 36], vec![-1, 0, 1, 2, 3, 4]),
     ];
-    let wave2_views: Vec<_> = wave2_trees
-        .iter()
-        .map(|t| t.to_device_views().unwrap())
-        .collect();
     let mut vlanes2: Vec<decoder::VerifyTreeLane<'_>> = Vec::with_capacity(3);
-    for l in 0..3 {
+    for (l, tree) in wave2_trees.iter().enumerate() {
         let seq = (l + 1) as u32;
         inner.activate_paged_seq(seq).unwrap();
         assert!(
@@ -771,8 +763,8 @@ fn cuda_multi_lane_tree_decoder_sparse_extra_blocks_exact_match() {
         );
         vlanes2.push(decoder::VerifyTreeLane {
             seq,
-            tree: &wave2_trees[l],
-            views: &wave2_views[l],
+            tree,
+            views: None,
             state,
             ticket: None,
             taps: None,
@@ -2828,5 +2820,1164 @@ fn cuda_multi_lane_tree_f32_sampling_validation_and_submit_error_isolation() {
             .commit_scheduled_multi_lane_verify_tree(&commits)
             .unwrap();
         assert!(cres.iter().all(Result::is_ok));
+    }
+}
+
+/// Round 4 Bottleneck #2 integration test:
+/// Exercises wave-shared `VerifyGdnLayerTape` / `CudaPendingGdn` / `VerifyAttnLayerTape`
+/// with `row_offset > 0` across every handoff and fixed-topology sparse path:
+/// 1. `c=4` multi-lane `verify_lanes_tree_deferred` wave (so lanes 1, 2, 3 all have
+///    `row_offset > 0` in their wave-shared GDN/attn tapes!), including a sparse lane
+///    crossing a 32-token boundary for `cell_from_tree_prefix` checkpointing.
+/// 2. Non-contiguous commit on lanes 1, 2, 3 (hoisted `src_arr`/`dst_arr` + shifted GDN/ik
+///    indices) and contiguous commit on lane 0, arming wave-shared `CudaPendingGdn` with
+///    `row_offset > 0`!
+/// 3. Off-hot-path handoffs from `row_offset > 0`:
+///    - Lane 1 -> solo `verify_tree_deferred` (lazy `lane_kvgb_4d()` inside `cuda_verify_gdn_tree`)
+///    - Lane 2 -> `settle_cuda_pending_gdn` + scalar AR `step` (lazy `lane_kvgb_4d()` inside settle)
+///    - Lane 3 + Lane 0 (AR-width `T=1` tree!) -> second multi-lane `verify_lanes_tree_deferred`
+///      wave covering BOTH sparse `E = 0` (dummy `E = 1` fixed-topology plan) AND sparse `E > 0`!
+/// 4. Also verifies `cell_from_tree_prefix` captured from lane 3 (`row_offset > 0`) restores
+///    and produces exact AR logits!
+#[test]
+fn cuda_multi_lane_tree_wave_shared_handoff_and_sparse_e0_parity() {
+    if !mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let (_gguf_dir, gguf_path, _draft_dir, mut inner, _) =
+        build_multi_lane_tree_fixture(Some(16), 128);
+    let vocab = inner.decoder.config.vocab_size;
+
+    // Lane 0: base=20 (sparse, will run E=0 in wave 2 as AR-width T=1!)
+    // Lane 1: base=21 (sparse, row_offset > 0 -> handoff to solo verify_tree_deferred)
+    // Lane 2: base=22 (sparse, row_offset > 0 -> handoff to settle_cuda_pending_gdn + AR step)
+    // Lane 3: base=29 (sparse, row_offset > 0 -> crosses 32-token boundary at keep=3 for cell_from_tree_prefix!)
+    let prompts: Vec<Vec<u32>> = vec![
+        (0..20).map(|i| ((i * 3 + 1) % vocab) as u32).collect(),
+        (0..21).map(|i| ((i * 5 + 2) % vocab) as u32).collect(),
+        (0..22).map(|i| ((i * 7 + 3) % vocab) as u32).collect(),
+        (0..29).map(|i| ((i * 11 + 4) % vocab) as u32).collect(),
+    ];
+    for (l, p) in prompts.iter().enumerate() {
+        let seq = (l + 1) as u32;
+        inner.scheduled_turn_opened(seq);
+        let _ = prefill_seq(&mut inner, seq, p);
+    }
+
+    let fresh_ar_logits = |history: &[u32], next_tok: u32| -> Vec<f32> {
+        let store = weights::Store::open_fixture(&gguf_path, None).unwrap();
+        let mut c = gguf::config(&store).unwrap();
+        c.indexer_budget = 16;
+        let vision = media::Vision::metadata(&serde_json::Value::Null, &store, &c).unwrap();
+        let mut ref_dec = decoder::Decoder::new(c.clone(), store).unwrap();
+        go_live(&mut ref_dec, 0);
+        ref_dec.paged = Some(paged::create_with_blocks(&c, 64, 64).unwrap());
+        ref_dec.register_cache_limit();
+        ref_dec.weights.publish_live();
+        ref_dec.residency_changed();
+        let mut ref_inner = inner_over(ref_dec, vision, false);
+        ref_inner.scheduled_turn_opened(1);
+        let _ = prefill_seq(&mut ref_inner, 1, history);
+        ref_inner.activate_paged_seq(1).unwrap();
+        ref_inner
+            .decoder
+            .step(next_tok)
+            .unwrap()
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32()
+            .unwrap()
+            .to_vec()
+    };
+
+    let solo_tree_ref = |history: &[u32], tree: &VerifyTree| -> Vec<f32> {
+        let store = weights::Store::open_fixture(&gguf_path, None).unwrap();
+        let mut c = gguf::config(&store).unwrap();
+        c.indexer_budget = 16;
+        let vision = media::Vision::metadata(&serde_json::Value::Null, &store, &c).unwrap();
+        let mut ref_dec = decoder::Decoder::new(c.clone(), store).unwrap();
+        go_live(&mut ref_dec, 0);
+        ref_dec.paged = Some(paged::create_with_blocks(&c, 64, 64).unwrap());
+        ref_dec.register_cache_limit();
+        ref_dec.weights.publish_live();
+        ref_dec.residency_changed();
+        let mut ref_inner = inner_over(ref_dec, vision, false);
+        ref_inner.scheduled_turn_opened(1);
+        let _ = prefill_seq(&mut ref_inner, 1, history);
+        ref_inner.activate_paged_seq(1).unwrap();
+        let views = tree.to_device_views().unwrap();
+        let (logits, ticket) = ref_inner
+            .decoder
+            .verify_tree_deferred(tree, &views)
+            .unwrap();
+        let out = logits
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32()
+            .unwrap()
+            .to_vec();
+        ref_inner.decoder.abort_tree_deferred(ticket);
+        out
+    };
+
+    // Wave 1: 4 lanes (total = 2 + 5 + 4 + 5 = 16 rows <= 16 -> tight 0.015 tol!).
+    // Lane 0: sparse E=0 (base=20, 2-node tree -> positions 20, 21, crosses NO 4-tok boundary!)
+    // Lanes 1, 2, 3: sparse E>0 branching trees with row_offset = 2, 7, 11 (> 0!).
+    let tok = |x: usize| (x % vocab) as u32;
+    let wave1_trees = [
+        tree_from_parents(vec![tok(10), tok(20)], vec![-1, 0]),
+        tree_from_parents(
+            vec![tok(11), tok(21), tok(31), tok(41), tok(51)],
+            vec![-1, 0, 1, 0, 3],
+        ),
+        tree_from_parents(vec![tok(12), tok(22), tok(32), tok(42)], vec![-1, 0, 0, 2]),
+        tree_from_parents(
+            vec![tok(13), tok(23), tok(33), tok(43), tok(53)],
+            vec![-1, 0, 1, 0, 3],
+        ),
+    ];
+    let mut vlanes1 = Vec::with_capacity(4);
+    for (l, tree) in wave1_trees.iter().enumerate() {
+        let seq = (l + 1) as u32;
+        inner.activate_paged_seq(seq).unwrap();
+        let state = inner.take_active_state(seq);
+        vlanes1.push(decoder::VerifyTreeLane {
+            seq,
+            tree,
+            views: None,
+            state,
+            ticket: None,
+            taps: None,
+        });
+    }
+    let logits1 = inner
+        .decoder
+        .verify_lanes_tree_deferred(&mut vlanes1, false, false)
+        .unwrap();
+    let got1 = logits1
+        .astype(DType::Float32)
+        .unwrap()
+        .to_float32()
+        .unwrap()
+        .to_vec();
+    let mut tickets1 = Vec::new();
+    for mut lane in vlanes1 {
+        inner.rows.insert(lane.seq, lane.state);
+        tickets1.push((lane.seq, lane.ticket.take().unwrap()));
+    }
+
+    // Verify Wave 1 logits against independent solo verify_tree_deferred
+    let mut off1 = 0usize;
+    for l in 0..4 {
+        let t_l = wave1_trees[l].len();
+        let want_l = solo_tree_ref(&prompts[l], &wave1_trees[l]);
+        for node in 0..t_l {
+            assert_row_close(
+                &format!("wave1 lane {l} node {node}"),
+                &got1[(off1 + node) * vocab..(off1 + node + 1) * vocab],
+                &want_l[node * vocab..(node + 1) * vocab],
+                0.015,
+            );
+        }
+        off1 += t_l;
+    }
+
+    // Commit Wave 1:
+    // - Lane 0: contiguous [0] (keep=1 -> base becomes 21)
+    // - Lane 1: non-contiguous [0, 3, 4] (row_offset=2 -> base becomes 24)
+    // - Lane 2: non-contiguous [0, 2, 3] (row_offset=7 -> base becomes 25)
+    // - Lane 3: non-contiguous [0, 3, 4] (row_offset=11 -> base becomes 32, exact 32-tok boundary!)
+    //   Also exercise `cell_from_tree_prefix` on lane 3 BEFORE committing!
+    let commits1: [(&[usize], bool); 4] = [
+        (&[0], true),
+        (&[0, 3, 4], false),
+        (&[0, 2, 3], false),
+        (&[0, 3, 4], false),
+    ];
+    let mut histories = prompts.clone();
+    let mut lane3_cell_opt = None;
+    for (l, ((seq, ticket), &(nodes, contig))) in
+        tickets1.into_iter().zip(commits1.iter()).enumerate()
+    {
+        inner.activate_paged_seq(seq).unwrap();
+        if l == 3 {
+            // Capture checkpoint at exact 32-token boundary (29 + 3 == 32) from row_offset=11!
+            let cell = inner
+                .decoder
+                .cell_from_tree_prefix(&ticket, nodes, contig, 32)
+                .unwrap()
+                .expect("lane 3 at boundary 32 must capture a Cell from wave-shared tape");
+            lane3_cell_opt = Some(cell);
+        }
+        inner
+            .decoder
+            .commit_tree_deferred(ticket, nodes, contig, wave1_trees[l].is_chain())
+            .unwrap();
+        for &n in nodes {
+            histories[l].push(wave1_trees[l].tokens[n]);
+        }
+    }
+    let lane3_cell = lane3_cell_opt.expect("lane 3 cell captured");
+    assert_eq!(
+        lane3_cell.layers.len(),
+        inner.decoder.config.num_hidden_layers
+    );
+
+    // Handoff 1 (Lane 1, row_offset=2): solo `verify_tree_deferred` (E=0 sparse dummy plan!)
+    {
+        let seq = 2u32;
+        inner.activate_paged_seq(seq).unwrap();
+        assert!(inner.decoder.has_any_cuda_pending_gdn());
+        // base=24, 2-node tree -> positions 24, 25 -> sparse E=0!
+        let solo_tree = tree_from_parents(vec![tok(61), tok(71)], vec![-1, 0]);
+        let solo_views = solo_tree.to_device_views().unwrap();
+        let (solo_logits, solo_ticket) = inner
+            .decoder
+            .verify_tree_deferred(&solo_tree, &solo_views)
+            .unwrap();
+        let got_solo = solo_logits
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32()
+            .unwrap()
+            .to_vec();
+        let want_solo = solo_tree_ref(&histories[1], &solo_tree);
+        for node in 0..solo_tree.len() {
+            assert_row_close(
+                &format!("handoff1 solo verify_tree (row_offset>0, E=0) node {node}"),
+                &got_solo[node * vocab..(node + 1) * vocab],
+                &want_solo[node * vocab..(node + 1) * vocab],
+                0.015,
+            );
+        }
+        inner
+            .decoder
+            .commit_tree_deferred(solo_ticket, &[0, 1], true, true)
+            .unwrap();
+        histories[1].extend_from_slice(&[tok(61), tok(71)]);
+    }
+
+    // Handoff 2 (Lane 2, row_offset=7): `settle_cuda_pending_gdn` + scalar AR `step`
+    {
+        let seq = 3u32;
+        inner.activate_paged_seq(seq).unwrap();
+        assert!(inner.decoder.has_any_cuda_pending_gdn());
+        inner.decoder.settle_cuda_pending_gdn().unwrap();
+        assert!(!inner.decoder.has_any_cuda_pending_gdn());
+        let next_tok = tok(77);
+        let got_ar = inner
+            .decoder
+            .step(next_tok)
+            .unwrap()
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32()
+            .unwrap()
+            .to_vec();
+        let want_ar = fresh_ar_logits(&histories[2], next_tok);
+        assert_row_close(
+            "handoff2 settle_cuda_pending_gdn(row_offset>0) + AR step",
+            &got_ar,
+            &want_ar,
+            0.015,
+        );
+        histories[2].push(next_tok);
+    }
+
+    // Handoff 3 (Lane 0 AR-width T=1 + Lane 3 row_offset=11):
+    // Wave 2A: BOTH lanes sparse with E=0 (exercises multi-lane dummy E=1 fixed-topology plan!)
+    //   Lane 0: base=21, T=1 (pos 21 -> E=0)
+    //   Lane 3: base=32, T=2 (pos 32, 33 -> E=0)
+    {
+        let wave2a_trees = [
+            tree_from_parents(vec![tok(80)], vec![-1]),
+            tree_from_parents(vec![tok(83), tok(93)], vec![-1, 0]),
+        ];
+        let mut vlanes2a = Vec::with_capacity(2);
+        for (idx, &seq) in [1u32, 4u32].iter().enumerate() {
+            inner.activate_paged_seq(seq).unwrap();
+            let state = inner.take_active_state(seq);
+            vlanes2a.push(decoder::VerifyTreeLane {
+                seq,
+                tree: &wave2a_trees[idx],
+                views: None,
+                state,
+                ticket: None,
+                taps: None,
+            });
+        }
+        let logits2a = inner
+            .decoder
+            .verify_lanes_tree_deferred(&mut vlanes2a, false, false)
+            .unwrap();
+        let got2a = logits2a
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32()
+            .unwrap()
+            .to_vec();
+        let mut tickets2a = Vec::new();
+        for mut lane in vlanes2a {
+            inner.rows.insert(lane.seq, lane.state);
+            tickets2a.push((lane.seq, lane.ticket.take().unwrap()));
+        }
+        let want0 = solo_tree_ref(&histories[0], &wave2a_trees[0]);
+        assert_row_close(
+            "wave2a sparse E=0 lane 0 (AR T=1)",
+            &got2a[0..vocab],
+            &want0[0..vocab],
+            0.015,
+        );
+        let want3 = solo_tree_ref(&histories[3], &wave2a_trees[1]);
+        for node in 0..2 {
+            assert_row_close(
+                &format!("wave2a sparse E=0 lane 3 (folded row_offset=11) node {node}"),
+                &got2a[(1 + node) * vocab..(2 + node) * vocab],
+                &want3[node * vocab..(node + 1) * vocab],
+                0.015,
+            );
+        }
+        // Commit wave 2a (lane 0 base->22, lane 3 base->34)
+        for ((seq, ticket), &(nodes, contig, lane_idx, is_chain)) in tickets2a.into_iter().zip(
+            [
+                (&[0usize][..], true, 0usize, true),
+                (&[0usize, 1][..], true, 3usize, true),
+            ]
+            .iter(),
+        ) {
+            inner.activate_paged_seq(seq).unwrap();
+            inner
+                .decoder
+                .commit_tree_deferred(ticket, nodes, contig, is_chain)
+                .unwrap();
+            for &n in nodes {
+                let t = if lane_idx == 0 {
+                    &wave2a_trees[0]
+                } else {
+                    &wave2a_trees[1]
+                };
+                histories[lane_idx].push(t.tokens[n]);
+            }
+        }
+    }
+
+    // Wave 2B: Mixed AR (T=1) + branching sparse E>0 tree across committed tail rows!
+    //   Lane 0: base=22, T=1 (pos 22 -> E=0)
+    //   Lane 3: base=34 (tail_len=2!), T=5 branching tree -> crosses pos 35 (E=2 across both branches!)
+    {
+        let wave2b_trees = [
+            tree_from_parents(vec![tok(95)], vec![-1]),
+            tree_from_parents(
+                vec![tok(96), tok(97), tok(98), tok(99), tok(100)],
+                vec![-1, 0, 1, 0, 3],
+            ),
+        ];
+        let mut vlanes2b = Vec::with_capacity(2);
+        for (idx, &seq) in [1u32, 4u32].iter().enumerate() {
+            inner.activate_paged_seq(seq).unwrap();
+            let state = inner.take_active_state(seq);
+            vlanes2b.push(decoder::VerifyTreeLane {
+                seq,
+                tree: &wave2b_trees[idx],
+                views: None,
+                state,
+                ticket: None,
+                taps: None,
+            });
+        }
+        let logits2b = inner
+            .decoder
+            .verify_lanes_tree_deferred(&mut vlanes2b, false, false)
+            .unwrap();
+        let got2b = logits2b
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32()
+            .unwrap()
+            .to_vec();
+        let mut tickets2b = Vec::new();
+        for mut lane in vlanes2b {
+            inner.rows.insert(lane.seq, lane.state);
+            tickets2b.push((lane.seq, lane.ticket.take().unwrap()));
+        }
+        let want0 = solo_tree_ref(&histories[0], &wave2b_trees[0]);
+        assert_row_close(
+            "wave2b sparse E>0 lane 0 (AR T=1)",
+            &got2b[0..vocab],
+            &want0[0..vocab],
+            0.015,
+        );
+        let want3 = solo_tree_ref(&histories[3], &wave2b_trees[1]);
+        for node in 0..5 {
+            assert_row_close(
+                &format!("wave2b sparse E>0 lane 3 node {node}"),
+                &got2b[(1 + node) * vocab..(2 + node) * vocab],
+                &want3[node * vocab..(node + 1) * vocab],
+                0.015,
+            );
+        }
+        // Commit non-contiguous branch on lane 3 and verify post-wave AR matches fresh AR!
+        for ((seq, ticket), &(nodes, contig, lane_idx, is_chain)) in tickets2b.into_iter().zip(
+            [
+                (&[0usize][..], true, 0usize, true),
+                (&[0usize, 3, 4][..], false, 3usize, false),
+            ]
+            .iter(),
+        ) {
+            inner.activate_paged_seq(seq).unwrap();
+            inner
+                .decoder
+                .commit_tree_deferred(ticket, nodes, contig, is_chain)
+                .unwrap();
+            for &n in nodes {
+                let t = if lane_idx == 0 {
+                    &wave2b_trees[0]
+                } else {
+                    &wave2b_trees[1]
+                };
+                histories[lane_idx].push(t.tokens[n]);
+            }
+        }
+        inner.activate_paged_seq(4).unwrap();
+        let next3 = tok(105);
+        let got_post3 = inner
+            .decoder
+            .step(next3)
+            .unwrap()
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32()
+            .unwrap()
+            .to_vec();
+        let want_post3 = fresh_ar_logits(&histories[3], next3);
+        assert_row_close(
+            "post-wave2b lane 3 scalar AR vs fresh AR",
+            &got_post3,
+            &want_post3,
+            0.015,
+        );
+    }
+}
+
+/// Round 4 Stage A: `commit_scheduled_multi_lane_verify_tree` eagerly runs
+/// `append_batched` for ready active draft lanes and flushes their updated
+/// DFlash2 ring KV arrays in the same CUDA async batch, while cleanly rolling
+/// back `DFlash2AppendRollback` and preserving `pending_taps` WITHOUT failing
+/// already-committed verify tokens if `append_batched` encounters a draft fault.
+#[test]
+fn multi_lane_tree_commit_eager_append_batched_parity_and_rollback() {
+    if !mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+
+    let (_gguf_dir, gguf_path, _draft_dir, mut inner, full_depth) =
+        build_multi_lane_tree_fixture(Some(16), 96);
+    let vocab = inner.decoder.config.vocab_size;
+
+    let prompts: [Vec<u32>; 2] = [
+        (0..12).map(|i| ((i * 5 + 1) % vocab) as u32).collect(),
+        (0..14).map(|i| ((i * 7 + 3) % vocab) as u32).collect(),
+    ];
+    let mut histories: Vec<Vec<u32>> = prompts.to_vec();
+    let mut anchors: Vec<u32> = Vec::with_capacity(2);
+    let mut emitted_all: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
+    for (idx, prompt) in prompts.iter().enumerate() {
+        let seq = (idx + 1) as u32;
+        inner.scheduled_turn_opened(seq);
+        assert!(inner.begin_scheduled_speculation(seq, 0).unwrap());
+        let logits = prefill_seq(&mut inner, seq, prompt);
+        let first_tok = argmax_f32(&logits);
+        anchors.push(first_tok);
+        emitted_all[idx].push(first_tok);
+        histories[idx].push(first_tok);
+    }
+    let greedy_params = make_chat_params(0.0, None, full_depth);
+    let mut r0 = rand::rngs::StdRng::seed_from_u64(0xE100);
+    let mut r1 = rand::rngs::StdRng::seed_from_u64(0xE200);
+
+    // Waves 0..3: healthy multi-wave execution. After EVERY commit (without
+    // calling `propose_scheduled` or starting the next wave!), BOTH lanes'
+    // DFlash2 `logical_len()` MUST already equal their committed history len!
+    for wave in 0..3 {
+        let mut reqs = vec![
+            ScheduledMultiLaneTreeLaneRequest {
+                seq_id: 1,
+                anchor: anchors[0],
+                first_position: (histories[0].len() - 1) as u32,
+                max_nodes: 8,
+                max_depth: 7,
+                speculative: true,
+                token_history: &histories[0],
+                params: &greedy_params,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: Some(&mut r0),
+            },
+            ScheduledMultiLaneTreeLaneRequest {
+                seq_id: 2,
+                anchor: anchors[1],
+                first_position: (histories[1].len() - 1) as u32,
+                max_nodes: 8,
+                max_depth: 7,
+                speculative: true,
+                token_history: &histories[1],
+                params: &greedy_params,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: Some(&mut r1),
+            },
+        ];
+        let outs: Vec<_> = inner
+            .try_verify_scheduled_multi_lane_tree(&mut reqs)
+            .unwrap()
+            .expect("healthy wave must be admitted")
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        let commits: Vec<ScheduledMultiLaneTreeCommit<'_>> = (0..2)
+            .map(|l| ScheduledMultiLaneTreeCommit {
+                seq_id: (l + 1) as u32,
+                keep_nodes: &outs[l].tree.accepted_nodes,
+                is_contiguous_prefix: outs[l].tree.is_contiguous_prefix,
+                emitted_tokens: &outs[l].tree.emitted_tokens,
+            })
+            .collect();
+        let cres = inner
+            .commit_scheduled_multi_lane_verify_tree(&commits)
+            .unwrap();
+        assert!(cres.iter().all(Result::is_ok));
+        for l in 0..2 {
+            let emitted = &outs[l].tree.emitted_tokens;
+            emitted_all[l].extend_from_slice(emitted);
+            histories[l].extend_from_slice(emitted);
+            anchors[l] = *emitted.last().unwrap();
+            let seq = (l + 1) as u32;
+            let expected_committed = histories[l].len() - 1;
+            assert_eq!(
+                inner.draft_lane_context(seq).unwrap().logical_len() as usize,
+                expected_committed,
+                "wave {wave} lane {seq} must be eagerly appended inside commit_scheduled_multi_lane_verify_tree"
+            );
+        }
+    }
+
+    // Wave 3 (fault-injection rollback test): run verify cleanly, then corrupt
+    // lane 2's DFlash2 ring buffer BEFORE commit so Stage A eager `append_batched`
+    // mutates lane 1 first and then fails on lane 2!
+    let pre_fault_ctx_len_lane1 = inner.draft_lane_context(1).unwrap().logical_len();
+    {
+        let mut reqs = vec![
+            ScheduledMultiLaneTreeLaneRequest {
+                seq_id: 1,
+                anchor: anchors[0],
+                first_position: (histories[0].len() - 1) as u32,
+                max_nodes: 8,
+                max_depth: 7,
+                speculative: true,
+                token_history: &histories[0],
+                params: &greedy_params,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: Some(&mut r0),
+            },
+            ScheduledMultiLaneTreeLaneRequest {
+                seq_id: 2,
+                anchor: anchors[1],
+                first_position: (histories[1].len() - 1) as u32,
+                max_nodes: 8,
+                max_depth: 7,
+                speculative: true,
+                token_history: &histories[1],
+                params: &greedy_params,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: Some(&mut r1),
+            },
+        ];
+        let outs: Vec<_> = inner
+            .try_verify_scheduled_multi_lane_tree(&mut reqs)
+            .unwrap()
+            .expect("pre-fault wave must be admitted")
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+
+        // Corrupt lane 2's window buffer AFTER verify and BEFORE commit so
+        // `append_batched` inside commit fails mid-batch!
+        mlx_core::models::qwen3_5::dflash2::DFlash2Model::corrupt_window_buffer_for_test(
+            inner
+                .draft_lane_context_mut(2)
+                .expect("lane 2 draft context must exist"),
+            0,
+        );
+
+        let commits: Vec<ScheduledMultiLaneTreeCommit<'_>> = (0..2)
+            .map(|l| ScheduledMultiLaneTreeCommit {
+                seq_id: (l + 1) as u32,
+                keep_nodes: &outs[l].tree.accepted_nodes,
+                is_contiguous_prefix: outs[l].tree.is_contiguous_prefix,
+                emitted_tokens: &outs[l].tree.emitted_tokens,
+            })
+            .collect();
+        let cres = inner
+            .commit_scheduled_multi_lane_verify_tree(&commits)
+            .expect("eager append_batched failure must NOT fail commit");
+        assert!(
+            cres.iter().all(Result::is_ok),
+            "already-committed verify tokens must remain Ok despite draft append error: {cres:?}"
+        );
+        // Healthy lane 1 must have rolled back to its pre-commit logical_len
+        // (preserving its `pending_taps` for next wave's catch-up).
+        assert_eq!(
+            inner.draft_lane_context(1).unwrap().logical_len(),
+            pre_fault_ctx_len_lane1,
+            "lane 1 context must roll back cleanly when peer lane 2 fails inside eager append_batched"
+        );
+        for l in 0..2 {
+            let emitted = &outs[l].tree.emitted_tokens;
+            emitted_all[l].extend_from_slice(emitted);
+            histories[l].extend_from_slice(emitted);
+            anchors[l] = *emitted.last().unwrap();
+        }
+    }
+
+    // Wave 4 (recovery): run lane 1 (`speculative: true`) alongside lane 2
+    // (`speculative: false` AR peer) with ZERO manual repair on lane 1 — lane 1
+    // must seamlessly catch up from its preserved `pending_taps`, resume
+    // multi-node speculation, and eagerly append again inside commit!
+    {
+        let mut reqs = vec![
+            ScheduledMultiLaneTreeLaneRequest {
+                seq_id: 1,
+                anchor: anchors[0],
+                first_position: (histories[0].len() - 1) as u32,
+                max_nodes: 8,
+                max_depth: 7,
+                speculative: true,
+                token_history: &histories[0],
+                params: &greedy_params,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: Some(&mut r0),
+            },
+            ScheduledMultiLaneTreeLaneRequest {
+                seq_id: 2,
+                anchor: anchors[1],
+                first_position: (histories[1].len() - 1) as u32,
+                max_nodes: 1,
+                max_depth: 0,
+                speculative: false,
+                token_history: &histories[1],
+                params: &greedy_params,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: None,
+            },
+        ];
+        let outs: Vec<_> = inner
+            .try_verify_scheduled_multi_lane_tree(&mut reqs)
+            .unwrap()
+            .expect("recovery wave must be admitted")
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            outs[0].tree.tree_nodes >= 2,
+            "lane 1 must resume multi-node speculation from preserved pending_taps"
+        );
+        let commits: Vec<ScheduledMultiLaneTreeCommit<'_>> = (0..2)
+            .map(|l| ScheduledMultiLaneTreeCommit {
+                seq_id: (l + 1) as u32,
+                keep_nodes: &outs[l].tree.accepted_nodes,
+                is_contiguous_prefix: outs[l].tree.is_contiguous_prefix,
+                emitted_tokens: &outs[l].tree.emitted_tokens,
+            })
+            .collect();
+        let cres = inner
+            .commit_scheduled_multi_lane_verify_tree(&commits)
+            .unwrap();
+        assert!(cres.iter().all(Result::is_ok));
+        for l in 0..2 {
+            let emitted = &outs[l].tree.emitted_tokens;
+            emitted_all[l].extend_from_slice(emitted);
+            histories[l].extend_from_slice(emitted);
+            anchors[l] = *emitted.last().unwrap();
+        }
+        assert_eq!(
+            inner.draft_lane_context(1).unwrap().logical_len() as usize,
+            histories[0].len() - 1,
+            "post-recovery lane 1 must resume eager commit append"
+        );
+    }
+
+    for l in 0..2 {
+        let want = run_greedy_ar_reference(&gguf_path, Some(16), &prompts[l], emitted_all[l].len());
+        assert_eq!(
+            emitted_all[l],
+            want,
+            "lane {} must match standalone greedy AR reference bit-for-bit",
+            l + 1
+        );
+    }
+}
+
+/// Regression test: failing the isolated eager DFlash2 draft `async_eval`
+/// submission AFTER target commit + target submission succeed must NOT fail
+/// `commit_scheduled_multi_lane_verify_tree` or corrupt committed target state.
+/// Both lanes must keep their committed target histories & KV, roll back their
+/// draft contexts cleanly, preserve `pending_taps`, and recover multi-node
+/// speculation + eager commit append on the very next wave.
+#[test]
+fn multi_lane_tree_commit_eager_draft_async_eval_fault_isolates_target_commit() {
+    if !mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+
+    let (_gguf_dir, gguf_path, _draft_dir, mut inner, full_depth) =
+        build_multi_lane_tree_fixture(Some(16), 96);
+    let vocab = inner.decoder.config.vocab_size;
+
+    let prompts: [Vec<u32>; 2] = [
+        (0..12).map(|i| ((i * 5 + 1) % vocab) as u32).collect(),
+        (0..14).map(|i| ((i * 7 + 3) % vocab) as u32).collect(),
+    ];
+    let mut histories: Vec<Vec<u32>> = prompts.to_vec();
+    let mut anchors: Vec<u32> = Vec::with_capacity(2);
+    let mut emitted_all: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
+    for (idx, prompt) in prompts.iter().enumerate() {
+        let seq = (idx + 1) as u32;
+        inner.scheduled_turn_opened(seq);
+        assert!(inner.begin_scheduled_speculation(seq, 0).unwrap());
+        let logits = prefill_seq(&mut inner, seq, prompt);
+        let first_tok = argmax_f32(&logits);
+        anchors.push(first_tok);
+        emitted_all[idx].push(first_tok);
+        histories[idx].push(first_tok);
+    }
+    let greedy_params = make_chat_params(0.0, None, full_depth);
+    let mut r0 = rand::rngs::StdRng::seed_from_u64(0xF100);
+    let mut r1 = rand::rngs::StdRng::seed_from_u64(0xF200);
+
+    // Waves 0..2: healthy eager-append warm-up so both lanes are in steady state.
+    for wave in 0..2 {
+        let mut reqs = vec![
+            ScheduledMultiLaneTreeLaneRequest {
+                seq_id: 1,
+                anchor: anchors[0],
+                first_position: (histories[0].len() - 1) as u32,
+                max_nodes: 8,
+                max_depth: 7,
+                speculative: true,
+                token_history: &histories[0],
+                params: &greedy_params,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: Some(&mut r0),
+            },
+            ScheduledMultiLaneTreeLaneRequest {
+                seq_id: 2,
+                anchor: anchors[1],
+                first_position: (histories[1].len() - 1) as u32,
+                max_nodes: 8,
+                max_depth: 7,
+                speculative: true,
+                token_history: &histories[1],
+                params: &greedy_params,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: Some(&mut r1),
+            },
+        ];
+        let outs: Vec<_> = inner
+            .try_verify_scheduled_multi_lane_tree(&mut reqs)
+            .unwrap()
+            .expect("healthy warm-up wave must be admitted")
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        let commits: Vec<ScheduledMultiLaneTreeCommit<'_>> = (0..2)
+            .map(|l| ScheduledMultiLaneTreeCommit {
+                seq_id: (l + 1) as u32,
+                keep_nodes: &outs[l].tree.accepted_nodes,
+                is_contiguous_prefix: outs[l].tree.is_contiguous_prefix,
+                emitted_tokens: &outs[l].tree.emitted_tokens,
+            })
+            .collect();
+        let cres = inner
+            .commit_scheduled_multi_lane_verify_tree(&commits)
+            .unwrap();
+        assert!(cres.iter().all(Result::is_ok));
+        for l in 0..2 {
+            let emitted = &outs[l].tree.emitted_tokens;
+            emitted_all[l].extend_from_slice(emitted);
+            histories[l].extend_from_slice(emitted);
+            anchors[l] = *emitted.last().unwrap();
+            let seq = (l + 1) as u32;
+            assert_eq!(
+                inner.draft_lane_context(seq).unwrap().logical_len() as usize,
+                histories[l].len() - 1,
+                "warm-up wave {wave} lane {seq} must eagerly append inside commit"
+            );
+            assert_eq!(inner.draft_lane_pending_taps_len(seq), Some(0));
+        }
+    }
+
+    // Wave 2: inject a failure on the isolated eager draft `async_eval`
+    // submission AFTER target commit + target submission succeed.
+    let pre_fault_ctx_lens = [
+        inner.draft_lane_context(1).unwrap().logical_len(),
+        inner.draft_lane_context(2).unwrap().logical_len(),
+    ];
+    {
+        let mut reqs = vec![
+            ScheduledMultiLaneTreeLaneRequest {
+                seq_id: 1,
+                anchor: anchors[0],
+                first_position: (histories[0].len() - 1) as u32,
+                max_nodes: 8,
+                max_depth: 7,
+                speculative: true,
+                token_history: &histories[0],
+                params: &greedy_params,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: Some(&mut r0),
+            },
+            ScheduledMultiLaneTreeLaneRequest {
+                seq_id: 2,
+                anchor: anchors[1],
+                first_position: (histories[1].len() - 1) as u32,
+                max_nodes: 8,
+                max_depth: 7,
+                speculative: true,
+                token_history: &histories[1],
+                params: &greedy_params,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: Some(&mut r1),
+            },
+        ];
+        let outs: Vec<_> = inner
+            .try_verify_scheduled_multi_lane_tree(&mut reqs)
+            .unwrap()
+            .expect("fault-injection wave must be admitted")
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        let commits: Vec<ScheduledMultiLaneTreeCommit<'_>> = (0..2)
+            .map(|l| ScheduledMultiLaneTreeCommit {
+                seq_id: (l + 1) as u32,
+                keep_nodes: &outs[l].tree.accepted_nodes,
+                is_contiguous_prefix: outs[l].tree.is_contiguous_prefix,
+                emitted_tokens: &outs[l].tree.emitted_tokens,
+            })
+            .collect();
+
+        let cres = Inner::with_fail_next_eager_draft_async_eval(|| {
+            inner.commit_scheduled_multi_lane_verify_tree(&commits)
+        })
+        .expect(
+            "eager draft async_eval failure must NOT fail commit_scheduled_multi_lane_verify_tree",
+        );
+        assert!(
+            cres.iter().all(Result::is_ok),
+            "all already-committed target lanes must remain Ok despite eager draft async_eval failure: {cres:?}"
+        );
+
+        for l in 0..2 {
+            let emitted = &outs[l].tree.emitted_tokens;
+            emitted_all[l].extend_from_slice(emitted);
+            histories[l].extend_from_slice(emitted);
+            anchors[l] = *emitted.last().unwrap();
+            let seq = (l + 1) as u32;
+            // Target history & KV remain committed for both lanes.
+            inner.activate_paged_seq(seq).unwrap();
+            assert_eq!(
+                inner.decoder.history.as_slice(),
+                &histories[l][..histories[l].len() - 1],
+                "lane {seq} committed target history must stay intact after eager draft async_eval failure"
+            );
+            // Draft context rolled back and `pending_taps` preserved for next wave.
+            assert_eq!(
+                inner.draft_lane_context(seq).unwrap().logical_len(),
+                pre_fault_ctx_lens[l],
+                "lane {seq} draft context must roll back when eager draft async_eval fails"
+            );
+            assert_eq!(
+                inner.draft_lane_pending_taps_len(seq),
+                Some(1),
+                "lane {seq} must preserve pending_taps when eager draft async_eval fails"
+            );
+        }
+    }
+
+    // Wave 3 (recovery): BOTH lanes must catch up from preserved `pending_taps`,
+    // resume multi-node speculation, and eagerly append again inside commit.
+    {
+        let mut reqs = vec![
+            ScheduledMultiLaneTreeLaneRequest {
+                seq_id: 1,
+                anchor: anchors[0],
+                first_position: (histories[0].len() - 1) as u32,
+                max_nodes: 8,
+                max_depth: 7,
+                speculative: true,
+                token_history: &histories[0],
+                params: &greedy_params,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: Some(&mut r0),
+            },
+            ScheduledMultiLaneTreeLaneRequest {
+                seq_id: 2,
+                anchor: anchors[1],
+                first_position: (histories[1].len() - 1) as u32,
+                max_nodes: 8,
+                max_depth: 7,
+                speculative: true,
+                token_history: &histories[1],
+                params: &greedy_params,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: Some(&mut r1),
+            },
+        ];
+        let outs: Vec<_> = inner
+            .try_verify_scheduled_multi_lane_tree(&mut reqs)
+            .unwrap()
+            .expect("recovery wave must be admitted")
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        for (l, out) in outs.iter().enumerate() {
+            assert!(
+                out.tree.tree_nodes >= 2,
+                "lane {} must resume multi-node speculation from preserved pending_taps",
+                l + 1
+            );
+        }
+        let commits: Vec<ScheduledMultiLaneTreeCommit<'_>> = (0..2)
+            .map(|l| ScheduledMultiLaneTreeCommit {
+                seq_id: (l + 1) as u32,
+                keep_nodes: &outs[l].tree.accepted_nodes,
+                is_contiguous_prefix: outs[l].tree.is_contiguous_prefix,
+                emitted_tokens: &outs[l].tree.emitted_tokens,
+            })
+            .collect();
+        let cres = inner
+            .commit_scheduled_multi_lane_verify_tree(&commits)
+            .unwrap();
+        assert!(cres.iter().all(Result::is_ok));
+        for l in 0..2 {
+            let emitted = &outs[l].tree.emitted_tokens;
+            emitted_all[l].extend_from_slice(emitted);
+            histories[l].extend_from_slice(emitted);
+            anchors[l] = *emitted.last().unwrap();
+            let seq = (l + 1) as u32;
+            assert_eq!(
+                inner.draft_lane_context(seq).unwrap().logical_len() as usize,
+                histories[l].len() - 1,
+                "post-recovery lane {seq} must resume eager commit append"
+            );
+            assert_eq!(inner.draft_lane_pending_taps_len(seq), Some(0));
+        }
+    }
+
+    for l in 0..2 {
+        let want = run_greedy_ar_reference(&gguf_path, Some(16), &prompts[l], emitted_all[l].len());
+        assert_eq!(
+            emitted_all[l],
+            want,
+            "lane {} must match standalone greedy AR reference bit-for-bit after eager draft async_eval fault recovery",
+            l + 1
+        );
+    }
+}
+
+/// End-to-end synthetic `qwen4_exp` decoder parity test for native NVFP4 KV +
+/// FP8 E4M3 indexer cache vs BF16 KV + BF16 indexer cache:
+/// - Verifies exact 3.47x smaller logical page bytes (`19,456 B/layer` vs
+///   `67,584 B/layer`) and actual `LayerKVPool::resident_bytes()` reduction.
+/// - Exercises sparse prefill -> multi-lane VerifyTree with non-contiguous
+///   branch compaction (`is_contiguous_prefix = false`, invoking NVFP4 4-plane
+///   `paged_kv_compact_rows_cuda`) -> next VerifyTree wave -> scalar AR step.
+/// - Asserts cosine similarity > 0.99 against the BF16 decoder with zero
+///   NaNs/Infs.
+#[test]
+fn cuda_nvfp4_fp8_end_to_end_prefill_multi_lane_tree_and_compaction_parity() {
+    if !mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let (_gguf_dir, gguf_path) = super::build_cuda_full_geometry_fixture();
+
+    let build_inner = |kv_format: mlx_core::transformer::KvFormat| -> (Inner, u64) {
+        let store = weights::Store::open_fixture(&gguf_path, None).unwrap();
+        let mut c = gguf::config(&store).unwrap();
+        c.indexer_budget = 16; // 4 blocks -> sparse QSA active once len > 16
+        c.kv_format = kv_format;
+        let vision = media::Vision::metadata(&serde_json::Value::Null, &store, &c).unwrap();
+        let mut decoder = decoder::Decoder::new(c.clone(), store).unwrap();
+        go_live(&mut decoder, 0);
+        while !decoder.weights.refresh_direct_fill_ready() {
+            std::thread::yield_now();
+        }
+        assert!(decoder.weights.plan.direct);
+        let adapter = paged::create_with_blocks(&c, 64, 64).unwrap();
+        let resident = adapter.layer_kv_pool().resident_bytes();
+        decoder.paged = Some(adapter);
+        decoder.register_cache_limit();
+        decoder.weights.publish_live();
+        decoder.residency_changed();
+        (inner_over(decoder, vision, false), resident)
+    };
+
+    let (mut bf16_inner, bf16_resident) = build_inner(mlx_core::transformer::KvFormat::Bf16);
+    let (mut nvfp4_inner, nvfp4_resident) = build_inner(mlx_core::transformer::KvFormat::Nvfp4);
+
+    // Check exact 3.47x logical page compression and actual pool memory reduction.
+    let bf16_page = load_plan::flash_next_layout(&bf16_inner.decoder.config).page_bytes();
+    let nvfp4_page = load_plan::flash_next_layout(&nvfp4_inner.decoder.config).page_bytes();
+    let ratio = bf16_page as f64 / nvfp4_page as f64;
+    assert!(
+        (ratio - 3.4736842105).abs() < 1e-3,
+        "expected ~3.47x page reduction (bf16={bf16_page}, nvfp4={nvfp4_page}, ratio={ratio:.4})"
+    );
+    assert!(
+        nvfp4_resident < bf16_resident,
+        "NVFP4+FP8 resident bytes ({nvfp4_resident}) must be strictly smaller than BF16 ({bf16_resident})"
+    );
+
+    let vocab = bf16_inner.decoder.config.vocab_size;
+    // Two distinct prompts crossing the sparse QSA threshold (> 16 tokens).
+    let prompts: [Vec<u32>; 2] = [
+        (0..22).map(|i| ((i * 5 + 3) % vocab) as u32).collect(),
+        (0..26).map(|i| ((i * 7 + 11) % vocab) as u32).collect(),
+    ];
+
+    let cosine = |label: &str, a: &[f32], b: &[f32]| -> f64 {
+        assert_eq!(a.len(), b.len(), "{label}: len mismatch");
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            assert!(x.is_finite() && y.is_finite(), "{label}: non-finite logit");
+            dot += (x as f64) * (y as f64);
+            na += (x as f64) * (x as f64);
+            nb += (y as f64) * (y as f64);
+        }
+        dot / (na.sqrt() * nb.sqrt()).max(1e-12)
+    };
+
+    // 1. Prefill both lanes on both decoders and compare logits.
+    for (l, prompt) in prompts.iter().enumerate() {
+        let seq = (l + 1) as u32;
+        bf16_inner.scheduled_turn_opened(seq);
+        nvfp4_inner.scheduled_turn_opened(seq);
+        let l_bf16 = prefill_seq(&mut bf16_inner, seq, prompt);
+        let l_nvfp4 = prefill_seq(&mut nvfp4_inner, seq, prompt);
+        let cos = cosine(&format!("prefill lane {l}"), &l_nvfp4, &l_bf16);
+        assert!(cos > 0.99, "prefill lane {l} cosine={cos:.6} <= 0.99");
+    }
+
+    // 2. Multi-lane VerifyTree wave 1 with branching tree + forced non-contiguous
+    //    branch commit (`keep_nodes = [0, 2, 4]`, `is_contiguous_prefix = false`)
+    //    so NVFP4 4-plane `paged_kv_compact_rows_cuda` is exercised end-to-end!
+    let tree0 = tree_from_parents(vec![1, 2, 3, 4, 5, 6], vec![-1, 0, 0, 1, 2, 4]);
+    let tree1 = tree_from_parents(vec![7, 8, 9, 10, 11, 12], vec![-1, 0, 0, 1, 2, 4]);
+    let run_tree_wave = |inner: &mut Inner,
+                         t0: &VerifyTree,
+                         t1: &VerifyTree,
+                         commits: [(&[usize], bool); 2]|
+     -> Vec<f32> {
+        let trees = [t0, t1];
+        let mut vlanes: Vec<decoder::VerifyTreeLane<'_>> = Vec::with_capacity(2);
+        for (l, tree) in trees.iter().enumerate() {
+            let seq = (l + 1) as u32;
+            inner.activate_paged_seq(seq).unwrap();
+            let state = inner.take_active_state(seq);
+            vlanes.push(decoder::VerifyTreeLane {
+                seq,
+                tree,
+                views: None,
+                state,
+                ticket: None,
+                taps: None,
+            });
+        }
+        let logits = inner
+            .decoder
+            .verify_lanes_tree_deferred(&mut vlanes, false, false)
+            .unwrap();
+        let out = logits
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32()
+            .unwrap()
+            .to_vec();
+        let mut tickets = Vec::with_capacity(2);
+        for mut lane in vlanes {
+            inner.rows.insert(lane.seq, lane.state);
+            tickets.push((lane.seq, lane.ticket.take().unwrap()));
+        }
+        for (l, ((seq, ticket), &(nodes, contig))) in
+            tickets.into_iter().zip(commits.iter()).enumerate()
+        {
+            inner.activate_paged_seq(seq).unwrap();
+            inner
+                .decoder
+                .commit_tree_deferred(ticket, nodes, contig, trees[l].is_chain())
+                .unwrap();
+        }
+        out
+    };
+
+    let wave1_commits: [(&[usize], bool); 2] = [(&[0, 2, 4], false), (&[0, 2, 4, 5], false)];
+    let wave1_bf16 = run_tree_wave(&mut bf16_inner, &tree0, &tree1, wave1_commits);
+    let wave1_nvfp4 = run_tree_wave(&mut nvfp4_inner, &tree0, &tree1, wave1_commits);
+    let cos_w1 = cosine("VerifyTree wave1 (2x6 sparse)", &wave1_nvfp4, &wave1_bf16);
+    assert!(cos_w1 > 0.99, "wave1 cosine={cos_w1:.6} <= 0.99");
+
+    // 3. Second VerifyTree wave after non-contiguous compaction (verifies all 4
+    //    NVFP4 KV+scale planes and FP8 index blocks stayed intact!).
+    let tree0_w2 = tree_from_parents(vec![13, 14, 15, 16], vec![-1, 0, 1, 2]);
+    let tree1_w2 = tree_from_parents(vec![17, 18, 19, 20], vec![-1, 0, 1, 2]);
+    let wave2_commits: [(&[usize], bool); 2] = [(&[0, 1], true), (&[0, 1], true)];
+    let wave2_bf16 = run_tree_wave(&mut bf16_inner, &tree0_w2, &tree1_w2, wave2_commits);
+    let wave2_nvfp4 = run_tree_wave(&mut nvfp4_inner, &tree0_w2, &tree1_w2, wave2_commits);
+    let cos_w2 = cosine("VerifyTree wave2 post-compact", &wave2_nvfp4, &wave2_bf16);
+    assert!(cos_w2 > 0.99, "wave2 cosine={cos_w2:.6} <= 0.99");
+
+    // 4. Final scalar AR step on both lanes after wave 2!
+    for (l, tok) in [(0usize, 5u32), (1usize, 9u32)] {
+        let seq = (l + 1) as u32;
+        bf16_inner.activate_paged_seq(seq).unwrap();
+        nvfp4_inner.activate_paged_seq(seq).unwrap();
+        let ar_bf16 = bf16_inner
+            .decoder
+            .step(tok)
+            .unwrap()
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32()
+            .unwrap()
+            .to_vec();
+        let ar_nvfp4 = nvfp4_inner
+            .decoder
+            .step(tok)
+            .unwrap()
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32()
+            .unwrap()
+            .to_vec();
+        let cos_ar = cosine(&format!("post-wave AR lane {l}"), &ar_nvfp4, &ar_bf16);
+        assert!(
+            cos_ar > 0.99,
+            "post-wave AR lane {l} cosine={cos_ar:.6} <= 0.99"
+        );
     }
 }

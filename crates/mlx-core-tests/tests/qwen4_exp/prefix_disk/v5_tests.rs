@@ -124,7 +124,7 @@ fn prefix_disk_v5_roundtrip_and_fingerprint_epoch() {
         max_batch_size: Some(1),
     };
     if let Ok(pool) = mlx_paged_attn::LayerKVPool::new(
-        pool_cfg,
+        pool_cfg.clone(),
         2,
         2,
         mlx_paged_attn::metal::MetalDtype::BFloat16,
@@ -158,5 +158,95 @@ fn prefix_disk_v5_roundtrip_and_fingerprint_epoch() {
             fp_int8, fp_fp32,
             "fingerprint must bind prefix_state_fp32_enabled"
         );
+    }
+
+    // NVFP4 + FP8 index pool must produce a distinct fingerprint from BF16 + BF16
+    // while leaving BF16 + BF16 unchanged.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let layout = mlx_paged_attn::PageLayout {
+            values_token_major: true,
+            keys_token_major: false,
+            index_rows: 8,
+            index_dimension: 128,
+        };
+        if let (Ok(bf16_pool), Ok(nvfp4_pool), Ok(bf16_fp8_pool)) = (
+            mlx_paged_attn::LayerKVPool::new_with_index_dtype(
+                pool_cfg.clone(),
+                2,
+                2,
+                mlx_paged_attn::metal::MetalDtype::BFloat16,
+                layout,
+                mlx_paged_attn::metal::MetalDtype::BFloat16,
+            ),
+            mlx_paged_attn::LayerKVPool::new_with_index_dtype(
+                pool_cfg.clone(),
+                2,
+                2,
+                mlx_paged_attn::metal::MetalDtype::Nvfp4,
+                layout,
+                mlx_paged_attn::metal::MetalDtype::Fp8E4M3,
+            ),
+            mlx_paged_attn::LayerKVPool::new_with_index_dtype(
+                pool_cfg,
+                2,
+                2,
+                mlx_paged_attn::metal::MetalDtype::BFloat16,
+                layout,
+                mlx_paged_attn::metal::MetalDtype::Fp8E4M3,
+            ),
+        ) {
+            let fp_bf16 = fingerprint_with_gpu_cores(
+                "ckpt",
+                None,
+                None,
+                &cfg,
+                &bf16_pool,
+                1024,
+                &[],
+                None,
+                false,
+                0,
+            )
+            .unwrap();
+            let fp_nvfp4 = fingerprint_with_gpu_cores(
+                "ckpt",
+                None,
+                None,
+                &cfg,
+                &nvfp4_pool,
+                1024,
+                &[],
+                None,
+                false,
+                0,
+            )
+            .unwrap();
+            let fp_bf16_fp8 = fingerprint_with_gpu_cores(
+                "ckpt",
+                None,
+                None,
+                &cfg,
+                &bf16_fp8_pool,
+                1024,
+                &[],
+                None,
+                false,
+                0,
+            )
+            .unwrap();
+            assert_ne!(
+                fp_bf16, fp_nvfp4,
+                "NVFP4+FP8 must not collide with BF16+BF16"
+            );
+            assert_ne!(
+                fp_bf16, fp_bf16_fp8,
+                "FP8 index plane must not collide with BF16 index plane"
+            );
+            assert_ne!(
+                fp_nvfp4, fp_bf16_fp8,
+                "NVFP4+FP8 must not collide with BF16+FP8"
+            );
+        }
     }
 }

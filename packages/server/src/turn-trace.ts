@@ -439,17 +439,28 @@ export interface TurnWatermarks {
    */
   governor?: Record<string, number>;
   /**
-   * Begin snapshots of turns still in flight. {@link TurnTraceModel.discardTurn}
-   * floors its mark advance at the oldest live baseline so a failed turn
-   * cannot consume counter increments a surviving turn will still diff — a
-   * failure finishing mid-overlap would otherwise eat a concurrent success's
-   * hits/misses and the dashboard would undercount real cache activity.
+   * Begin snapshots of turns still in flight for process-wide sidecar and
+   * governor counters. {@link TurnTraceModel.discardTurn} floors its mark
+   * advance at the oldest live baseline so a failed turn cannot consume counter
+   * increments a surviving turn will still diff — a failure finishing
+   * mid-overlap would otherwise eat a concurrent success's increments and the
+   * dashboard would undercount real activity.
    * Lazily created when absent, so injected literals keep working.
    */
   live?: Set<{
-    cold: ColdCacheStats | undefined;
     sidecar: ColdSidecarStats | undefined;
     governor?: GovernorTurnStats | null;
+  }>;
+  /**
+   * Begin snapshots of turns still in flight that read THIS store's cold-tier
+   * counters (process-wide `coldCacheStats()` for `SHARED_WATERMARKS`, or a
+   * single model's `inner.coldCacheStats()` for per-model watermarks). Kept
+   * separate from {@link live} so a live model-local turn (whose local counters
+   * start at 0) never floors a concurrent process-wide turn's discard advance.
+   * Lazily created when absent, so injected literals keep working.
+   */
+  liveCold?: Set<{
+    cold: ColdCacheStats | undefined;
   }>;
 }
 
@@ -603,6 +614,12 @@ export class TurnTraceModel implements SessionCapableModel {
    * outcome advances them, so recorded deltas sum to the counters' advance.
    */
   private readonly residencyMarks: Partial<Record<ResidencyDeltaField, number>> = {};
+  /**
+   * Per-instance cold-tier watermarks for models that own their own per-model
+   * `DiskTier` and expose `coldCacheStats()` (e.g. `Qwen4ExpModel`), keeping
+   * their cumulative counters isolated from `SHARED_WATERMARKS`.
+   */
+  private readonly modelColdWatermarks: TurnWatermarks = { cold: {}, sidecar: {}, governor: {} };
 
   // Optional members installed verbatim on this instance in the constructor
   // when — and only when — the inner model defines them. `declare` so the
@@ -719,11 +736,12 @@ export class TurnTraceModel implements SessionCapableModel {
     const trace = this.trace;
     if (trace instanceof MetricsTrace && !trace.enabled) return null;
     const marks = this.deps.watermarks ?? SHARED_WATERMARKS;
-    const cold = (this.deps.coldStats ?? safeColdStats)();
+    const coldMarks = this.coldWatermarks();
+    const cold = (this.deps.coldStats ?? this.modelColdStats())();
     if (cold) {
       for (const key of COLD_DELTA_KEYS) {
         const value = cold[key];
-        if (typeof value === 'number') marks.cold[key] ??= value;
+        if (typeof value === 'number') coldMarks.cold[key] ??= value;
       }
     }
     const sidecar = (this.deps.sidecarStats ?? safeSidecarStats)();
@@ -797,6 +815,7 @@ export class TurnTraceModel implements SessionCapableModel {
       outputCap: config?.maxNewTokens ?? undefined,
     };
     (marks.live ??= new Set()).add(ctx);
+    (coldMarks.liveCold ??= new Set()).add(ctx);
     this.liveCtx.add(ctx);
     const live = this.liveCtx.size;
     ctx.concurrency = live;
@@ -807,6 +826,40 @@ export class TurnTraceModel implements SessionCapableModel {
     this.begun += 1;
     notifyEdge();
     return ctx;
+  }
+
+  /**
+   * True when cold-tier stats come from the wrapped model's own per-model
+   * `coldCacheStats()` method rather than an injected dep or global singleton.
+   */
+  private hasModelColdStats(): boolean {
+    const model = this.inner as { coldCacheStats?: () => ColdCacheStats };
+    return this.deps.coldStats === undefined && typeof model.coldCacheStats === 'function';
+  }
+
+  /**
+   * The wrapped model's own cold-tier reader (`qwen4_exp`'s `coldCacheStats()`),
+   * else the process-wide `core.coldCacheStats()`.
+   */
+  private modelColdStats(): () => ColdCacheStats | undefined {
+    const model = this.inner as { coldCacheStats?: () => ColdCacheStats };
+    if (typeof model.coldCacheStats !== 'function') return safeColdStats;
+    return () => {
+      try {
+        return model.coldCacheStats?.();
+      } catch {
+        return undefined;
+      }
+    };
+  }
+
+  /**
+   * Watermark store for cold-tier deltas: per-instance when reading a
+   * per-model `coldCacheStats()`, else the shared process-wide store (or an
+   * explicitly injected test store).
+   */
+  private coldWatermarks(): TurnWatermarks {
+    return this.hasModelColdStats() ? this.modelColdWatermarks : (this.deps.watermarks ?? SHARED_WATERMARKS);
   }
 
   /**
@@ -946,12 +999,15 @@ export class TurnTraceModel implements SessionCapableModel {
   private finishTurn(ctx: TurnContext, final: TurnFinal): void {
     if (ctx.done) return;
     ctx.done = true;
-    (this.deps.watermarks ?? SHARED_WATERMARKS).live?.delete(ctx);
+    const sharedMarks = this.deps.watermarks ?? SHARED_WATERMARKS;
+    const coldMarks = this.coldWatermarks();
+    sharedMarks.live?.delete(ctx);
+    coldMarks.liveCold?.delete(ctx);
     const snap = this.readProgress(ctx);
     this.settle(ctx, final.numTokens, snap);
     COUNTERS.ok += 1;
     try {
-      const coldStats = this.deps.coldStats ?? safeColdStats;
+      const coldStats = this.deps.coldStats ?? this.modelColdStats();
       const sidecarStats = this.deps.sidecarStats ?? safeSidecarStats;
       const rec = this.baseRecord(ctx, snap);
       rec.outcome = 'ok';
@@ -996,7 +1052,7 @@ export class TurnTraceModel implements SessionCapableModel {
       // the mark. Marks keep overlapping turns from reporting the same
       // increment twice — deltas always chain, never nest — and a counter
       // that RESETS yields its new cumulative value, not a negative.
-      const marks = this.deps.watermarks ?? SHARED_WATERMARKS;
+      const marks = sharedMarks;
       const delta = (mark: Record<string, number>, key: string, current: number | undefined): number | undefined => {
         if (current === undefined) return undefined;
         const since = mark[key];
@@ -1008,16 +1064,16 @@ export class TurnTraceModel implements SessionCapableModel {
       };
       const cold = coldStats();
       if (cold && ctx.cold) {
-        rec.coldHits = delta(marks.cold, 'hits', cold.hits);
-        rec.coldMisses = delta(marks.cold, 'misses', cold.misses);
-        rec.coldBytesWritten = delta(marks.cold, 'bytesWritten', cold.bytesWritten);
-        rec.coldBytesRestored = delta(marks.cold, 'bytesRestored', cold.bytesRestored);
-        rec.coldEnqueued = delta(marks.cold, 'enqueued', cold.enqueued);
-        rec.coldQueueDrops = delta(marks.cold, 'queueDrops', cold.queueDrops);
-        rec.coldEvictions = delta(marks.cold, 'evictions', cold.evictions);
-        rec.coldCorruptions = delta(marks.cold, 'corruptions', cold.corruptions);
-        rec.coldWriteErrors = delta(marks.cold, 'writeErrors', cold.writeErrors);
-        rec.coldRestoreDeclines = delta(marks.cold, 'restoreDeclines', cold.restoreDeclines);
+        rec.coldHits = delta(coldMarks.cold, 'hits', cold.hits);
+        rec.coldMisses = delta(coldMarks.cold, 'misses', cold.misses);
+        rec.coldBytesWritten = delta(coldMarks.cold, 'bytesWritten', cold.bytesWritten);
+        rec.coldBytesRestored = delta(coldMarks.cold, 'bytesRestored', cold.bytesRestored);
+        rec.coldEnqueued = delta(coldMarks.cold, 'enqueued', cold.enqueued);
+        rec.coldQueueDrops = delta(coldMarks.cold, 'queueDrops', cold.queueDrops);
+        rec.coldEvictions = delta(coldMarks.cold, 'evictions', cold.evictions);
+        rec.coldCorruptions = delta(coldMarks.cold, 'corruptions', cold.corruptions);
+        rec.coldWriteErrors = delta(coldMarks.cold, 'writeErrors', cold.writeErrors);
+        rec.coldRestoreDeclines = delta(coldMarks.cold, 'restoreDeclines', cold.restoreDeclines);
         // Absolutes, not deltas: a dropped write inside an aborted turn (or
         // in the last turn before a crash) can land in a delta attributed to
         // the NEXT record, and one at process end lands in none at all. The
@@ -1200,11 +1256,16 @@ export class TurnTraceModel implements SessionCapableModel {
     ctx.done = true;
     try {
       const marks = this.deps.watermarks ?? SHARED_WATERMARKS;
+      const coldMarks = this.coldWatermarks();
       marks.live?.delete(ctx);
+      coldMarks.liveCold?.delete(ctx);
       // Field-wise floor: the oldest surviving turn's begin baseline for the
       // SAME counter struct (cold and sidecar share field names like
-      // `enqueued`), so that turn's whole window stays reportable.
+      // `enqueued`), so that turn's whole window stays reportable. Cold uses
+      // `coldMarks.liveCold` so live turns on models with per-model
+      // `coldCacheStats()` never floor process-wide cold watermarks.
       const advance = (
+        liveSet: Iterable<{ cold?: ColdCacheStats; sidecar?: ColdSidecarStats }> | undefined,
         mark: Record<string, number>,
         key: string,
         which: 'cold' | 'sidecar',
@@ -1212,21 +1273,21 @@ export class TurnTraceModel implements SessionCapableModel {
       ): void => {
         if (current === undefined) return;
         let floor = current;
-        if (marks.live) {
-          for (const live of marks.live) {
+        if (liveSet) {
+          for (const live of liveSet) {
             const begin = (live[which] as Record<string, unknown> | null | undefined)?.[key];
             if (typeof begin === 'number' && begin < floor) floor = begin;
           }
         }
         mark[key] = Math.max(mark[key] ?? floor, floor);
       };
-      const cold = (this.deps.coldStats ?? safeColdStats)();
+      const cold = (this.deps.coldStats ?? this.modelColdStats())();
       if (cold) {
-        for (const key of COLD_DELTA_KEYS) advance(marks.cold, key, 'cold', cold[key]);
+        for (const key of COLD_DELTA_KEYS) advance(coldMarks.liveCold, coldMarks.cold, key, 'cold', cold[key]);
       }
       const sidecar = (this.deps.sidecarStats ?? safeSidecarStats)();
       if (sidecar) {
-        for (const key of SIDECAR_DELTA_KEYS) advance(marks.sidecar, key, 'sidecar', sidecar[key]);
+        for (const key of SIDECAR_DELTA_KEYS) advance(marks.live, marks.sidecar, key, 'sidecar', sidecar[key]);
       }
       if (ctx.governor !== null) {
         const gov = this.readGovernorStats();

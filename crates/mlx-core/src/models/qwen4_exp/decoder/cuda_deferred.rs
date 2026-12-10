@@ -21,8 +21,8 @@ impl CudaGraphsGuard {
 /// Pending CUDA deferred GDN recurrent-state update from the last committed
 /// flat speculative verify cycle: the next verify folds `keep` rows of
 /// `(k, v, g, beta)` into `cache.recurrent` in-register inside
-/// `fused_step_deferred_with_gate` / `tree_step_deferred_with_gate` before
-/// advancing its own verify rows.
+/// `fused_step_deferred_with_gate` / `tree_step_deferred_with_gate` /
+/// `gdn_tree_batch_lanes_cuda` before advancing its own verify rows.
 #[derive(Clone)]
 pub(in super::super) struct CudaPendingGdn {
     pub(in super::super) k: MxArray,
@@ -33,6 +33,49 @@ pub(in super::super) struct CudaPendingGdn {
     /// `None` for contiguous prefix `0..keep`; `Some(int32[keep])` for
     /// non-contiguous accepted branches from a speculative tree.
     pub(in super::super) prev_indices: Option<MxArray>,
+    /// Lane-local accepted node indices (`0..row_len`) on host so batched
+    /// multi-lane tree verify can build `[L, 16]` `prev_indices` with zero
+    /// GPU readback. Empty falls back to contiguous `0..keep`.
+    pub(in super::super) accepted_nodes: Vec<i32>,
+    /// Starting row offset inside a wave-shared tape (`0` for solo tapes).
+    pub(in super::super) row_offset: usize,
+    /// Number of rows belonging to this lane inside the tape.
+    pub(in super::super) row_len: usize,
+}
+
+fn slice_gdn_tape_to_4d(
+    k: &MxArray,
+    v: &MxArray,
+    g: &MxArray,
+    beta: &MxArray,
+    row_offset: usize,
+    row_len: usize,
+) -> Result<(MxArray, MxArray, MxArray, MxArray)> {
+    let slice_one = |arr: &MxArray, target_ndim: u32| -> Result<MxArray> {
+        let ndim = arr.ndim()?;
+        let time_axis = if ndim == target_ndim { 1 } else { 0 };
+        let total = arr.shape_at(time_axis)? as usize;
+        let sliced = if row_offset == 0 && row_len == total {
+            arr.clone()
+        } else {
+            arr.slice_axis(
+                time_axis as usize,
+                row_offset as i64,
+                (row_offset + row_len) as i64,
+            )?
+        };
+        if ndim == target_ndim {
+            Ok(sliced)
+        } else {
+            sliced.expand_dims(0)
+        }
+    };
+    Ok((
+        slice_one(k, 4)?,
+        slice_one(v, 4)?,
+        slice_one(g, 3)?,
+        slice_one(beta, 3)?,
+    ))
 }
 
 impl CudaPendingGdn {
@@ -41,11 +84,26 @@ impl CudaPendingGdn {
             .into_iter()
             .chain(self.prev_indices.iter())
     }
+
+    /// Lazily slice and reshape `(k, v, g, beta)` to solo `[1, row_len, ...]`
+    /// layout for off-hot-path consumers (`settle_cuda_pending_gdn`, solo
+    /// `cuda_verify_gdn_deferred`, solo `cuda_verify_gdn_tree`). Zero extra
+    /// ops when already a solo `[1, T, ...]` tape at `row_offset == 0`.
+    pub(in super::super) fn lane_kvgb_4d(&self) -> Result<(MxArray, MxArray, MxArray, MxArray)> {
+        slice_gdn_tape_to_4d(
+            &self.k,
+            &self.v,
+            &self.g,
+            &self.beta,
+            self.row_offset,
+            self.row_len,
+        )
+    }
 }
 
-/// Per-layer GDN tape captured during a deferred flat verify pass so
+/// Per-layer GDN tape captured during a deferred flat or tree verify pass so
 /// `commit_deferred_verify` / `commit_tree_deferred` can roll back 2D
-/// `[3, 10240]` `cache.conv` and arm `cuda_pending_gdn[i]` without ever
+/// `[3, W]` `cache.conv` and arm `cuda_pending_gdn[i]` without ever
 /// materializing intermediate speculative recurrent states.
 #[derive(Clone)]
 pub(in super::super) struct VerifyGdnLayerTape {
@@ -55,6 +113,44 @@ pub(in super::super) struct VerifyGdnLayerTape {
     pub(in super::super) v: MxArray,
     pub(in super::super) g: MxArray,
     pub(in super::super) beta: MxArray,
+    /// Starting row offset inside a wave-shared tape (`0` for solo tapes).
+    pub(in super::super) row_offset: usize,
+    /// Number of rows belonging to this lane inside the tape.
+    pub(in super::super) row_len: usize,
+}
+
+impl VerifyGdnLayerTape {
+    /// Lazily slice `qkv` to `[row_len, W]` 2D for this lane.
+    pub(in super::super) fn lane_qkv_2d(&self) -> Result<MxArray> {
+        let qkv_2d = if self.qkv.ndim()? == 3 {
+            self.qkv.squeeze(Some(&[0]))?
+        } else {
+            self.qkv.clone()
+        };
+        let total = qkv_2d.shape_at(0)? as usize;
+        if self.row_offset == 0 && self.row_len == total {
+            Ok(qkv_2d)
+        } else {
+            qkv_2d.slice_axis(
+                0,
+                self.row_offset as i64,
+                (self.row_offset + self.row_len) as i64,
+            )
+        }
+    }
+
+    /// Lazily slice `(k, v, g, beta)` to `[1, row_len, ...]` for off-hot-path
+    /// `cell_from_tree_prefix` checkpoints.
+    pub(in super::super) fn lane_kvgb_4d(&self) -> Result<(MxArray, MxArray, MxArray, MxArray)> {
+        slice_gdn_tape_to_4d(
+            &self.k,
+            &self.v,
+            &self.g,
+            &self.beta,
+            self.row_offset,
+            self.row_len,
+        )
+    }
 }
 
 /// Per-layer PLE tape captured during a tree verify pass so
@@ -74,9 +170,168 @@ pub(in super::super) struct VerifyAttnLayerTape {
     pub(in super::super) pre_kv_len: usize,
     pub(in super::super) pre_index_tail: Vec<MxArray>,
     pub(in super::super) ik_rows: MxArray,
+    /// Starting row offset inside a wave-shared `ik_rows` (`0` for solo tapes).
+    pub(in super::super) ik_row_offset: usize,
+    /// Number of rows belonging to this lane inside `ik_rows`.
+    pub(in super::super) ik_row_len: usize,
     /// Per-node absolute physical KV slots (`len == T`) on paged BF16 CUDA,
     /// empty on flat KV.
     pub(in super::super) tree_slots: Vec<i32>,
+}
+
+/// Wave-invariant CUDA tree GDN routing metadata built ONCE per
+/// `verify_lanes_tree_pass` wave and shared across all 36 GDN layers.
+pub(super) struct WaveTreeGdnLayout {
+    pub(super) row_offsets: Vec<usize>,
+    pub(super) row_offsets_arr: MxArray,
+    pub(super) conv_taps_arr: MxArray,
+    pub(super) parent_arr: MxArray,
+    pub(super) expected_prev_keep: Vec<i32>,
+    pub(super) expected_prev_indices: Vec<i32>,
+    pub(super) expected_active_prev_mask: u32,
+    pub(super) prev_keep_arr: MxArray,
+    pub(super) prev_indices_arr: MxArray,
+    dummy_conv: Option<MxArray>,
+    dummy_state: Option<MxArray>,
+    dummy_prev: Option<(MxArray, MxArray, MxArray, MxArray)>,
+}
+
+/// Deferred slot handles for [`WaveTreeGdnLayout`] queued into a shared
+/// wave-level [`crate::array::PackedU32Builder`].
+pub(super) struct PendingWaveTreeGdnLayout {
+    row_offsets: Vec<usize>,
+    row_offsets_slot: crate::array::PackedU32Slot,
+    conv_taps_slot: crate::array::PackedU32Slot,
+    parent_slot: crate::array::PackedU32Slot,
+    expected_prev_keep: Vec<i32>,
+    expected_prev_indices: Vec<i32>,
+    expected_active_prev_mask: u32,
+    prev_keep_slot: crate::array::PackedU32Slot,
+    prev_indices_slot: crate::array::PackedU32Slot,
+}
+
+impl PendingWaveTreeGdnLayout {
+    pub(super) fn finish(self, packed: &[MxArray]) -> WaveTreeGdnLayout {
+        WaveTreeGdnLayout {
+            row_offsets: self.row_offsets,
+            row_offsets_arr: packed[self.row_offsets_slot.index()].clone(),
+            conv_taps_arr: packed[self.conv_taps_slot.index()].clone(),
+            parent_arr: packed[self.parent_slot.index()].clone(),
+            expected_prev_keep: self.expected_prev_keep,
+            expected_prev_indices: self.expected_prev_indices,
+            expected_active_prev_mask: self.expected_active_prev_mask,
+            prev_keep_arr: packed[self.prev_keep_slot.index()].clone(),
+            prev_indices_arr: packed[self.prev_indices_slot.index()].clone(),
+            dummy_conv: None,
+            dummy_state: None,
+            dummy_prev: None,
+        }
+    }
+}
+
+impl WaveTreeGdnLayout {
+    pub(super) fn prepare_from_verify_tree_lanes(
+        lanes: &[VerifyTreeLane<'_>],
+        first_linear_layer: Option<usize>,
+        pack: &mut crate::array::PackedU32Builder,
+    ) -> Result<PendingWaveTreeGdnLayout> {
+        let num_lanes = lanes.len();
+        let total_rows: usize = lanes.iter().map(|l| l.tree.len()).sum();
+        let mut row_offsets = Vec::with_capacity(num_lanes + 1);
+        let mut row_offsets_i32 = Vec::with_capacity(num_lanes + 1);
+        let mut conv_taps_flat = Vec::with_capacity(total_rows * 4);
+        let mut parent_flat = Vec::with_capacity(total_rows);
+        row_offsets.push(0usize);
+        row_offsets_i32.push(0i32);
+        let mut cursor = 0usize;
+        for lane in lanes {
+            let t_l = lane.tree.len();
+            cursor += t_l;
+            row_offsets.push(cursor);
+            row_offsets_i32.push(cursor as i32);
+            for taps in &lane.tree.conv_taps {
+                conv_taps_flat.extend_from_slice(taps);
+            }
+            parent_flat.extend_from_slice(&lane.tree.parent);
+        }
+        let row_offsets_slot = pack.push_i32(&row_offsets_i32, &[(num_lanes + 1) as i64])?;
+        let conv_taps_slot = pack.push_i32(&conv_taps_flat, &[total_rows as i64, 4])?;
+        let parent_slot = pack.push_i32(&parent_flat, &[total_rows as i64])?;
+
+        let mut expected_prev_keep = vec![0i32; num_lanes];
+        let mut expected_prev_indices = vec![0i32; num_lanes * 16];
+        let mut expected_active_prev_mask = 0u32;
+        if let Some(li) = first_linear_layer {
+            for (l, lane) in lanes.iter().enumerate() {
+                if let Some(pend) = lane.state.cuda_pending_gdn.get(li).and_then(Option::as_ref)
+                    && pend.keep > 0
+                    && pend.keep <= 16
+                {
+                    expected_prev_keep[l] = pend.keep as i32;
+                    expected_active_prev_mask |= 1u32 << l;
+                    let base = pend.row_offset as i32;
+                    for j in 0..pend.keep {
+                        let local = pend.accepted_nodes.get(j).copied().unwrap_or(j as i32);
+                        expected_prev_indices[l * 16 + j] = base + local;
+                    }
+                }
+            }
+        }
+        let prev_keep_slot = pack.push_i32(&expected_prev_keep, &[num_lanes as i64])?;
+        let prev_indices_slot = pack.push_i32(&expected_prev_indices, &[num_lanes as i64, 16])?;
+
+        Ok(PendingWaveTreeGdnLayout {
+            row_offsets,
+            row_offsets_slot,
+            conv_taps_slot,
+            parent_slot,
+            expected_prev_keep,
+            expected_prev_indices,
+            expected_active_prev_mask,
+            prev_keep_slot,
+            prev_indices_slot,
+        })
+    }
+
+    pub(super) fn dummy_conv(&mut self, conv_width: i64) -> Result<MxArray> {
+        if let Some(ref c) = self.dummy_conv {
+            return Ok(c.clone());
+        }
+        let z = MxArray::zeros(&[3, conv_width], Some(DType::BFloat16))?;
+        MxArray::eval_arrays_with_context(&[&z], "qwen4::tree_gdn::dummy_conv")?;
+        self.dummy_conv = Some(z.clone());
+        Ok(z)
+    }
+
+    pub(super) fn dummy_state(&mut self, nh: i64, vd: i64, kd: i64) -> Result<MxArray> {
+        if let Some(ref s) = self.dummy_state {
+            return Ok(s.clone());
+        }
+        let z = MxArray::zeros(&[1, nh, vd, kd], Some(DType::Float32))?;
+        MxArray::eval_arrays_with_context(&[&z], "qwen4::tree_gdn::dummy_state")?;
+        self.dummy_state = Some(z.clone());
+        Ok(z)
+    }
+
+    pub(super) fn dummy_prev(
+        &mut self,
+        kh: i64,
+        nh: i64,
+        kd: i64,
+        vd: i64,
+    ) -> Result<(MxArray, MxArray, MxArray, MxArray)> {
+        if let Some(ref p) = self.dummy_prev {
+            return Ok(p.clone());
+        }
+        let pk = MxArray::zeros(&[1, kh, kd], Some(DType::BFloat16))?;
+        let pv = MxArray::zeros(&[1, nh, vd], Some(DType::BFloat16))?;
+        let pg = MxArray::zeros(&[1, nh], Some(DType::Float32))?;
+        let pb = MxArray::zeros(&[1, nh], Some(DType::Float32))?;
+        MxArray::eval_arrays_with_context(&[&pk, &pv, &pg, &pb], "qwen4::tree_gdn::dummy_prev")?;
+        let tuple = (pk, pv, pg, pb);
+        self.dummy_prev = Some(tuple.clone());
+        Ok(tuple)
+    }
 }
 
 /// Lightweight per-layer rollback snapshot for a flat CUDA deferred verify
@@ -145,15 +400,16 @@ impl Decoder {
                 Some(s) => s.clone(),
                 None => MxArray::zeros(&[1, nh, vd, kd], Some(DType::Float32))?,
             };
+            let (pk, pv, pg, pbeta) = p.lane_kvgb_4d()?;
             let (k, v, g, beta) = if let Some(ref idx) = p.prev_indices {
                 (
-                    p.k.take(idx, 1)?,
-                    p.v.take(idx, 1)?,
-                    p.g.take(idx, 1)?,
-                    p.beta.take(idx, 1)?,
+                    pk.take(idx, 1)?,
+                    pv.take(idx, 1)?,
+                    pg.take(idx, 1)?,
+                    pbeta.take(idx, 1)?,
                 )
             } else {
-                (p.k.clone(), p.v.clone(), p.g.clone(), p.beta.clone())
+                (pk, pv, pg, pbeta)
             };
             let settled =
                 crate::kernels::gdn::replay(&k, &v, &g, &beta, &start_state, p.keep as i32, tiled)?
@@ -356,16 +612,13 @@ impl Decoder {
                 let rows = projections.qkv.shape_at(1)? as i32;
                 let chain_parent: Vec<i32> = (0..rows).map(|r| r - 1).collect();
                 let parent_arr = MxArray::from_int32(&chain_parent, &[rows as i64])?;
-                let pending_ref = prev_pending.as_ref().filter(|p| p.keep > 0).map(|p| {
-                    (
-                        &p.k,
-                        &p.v,
-                        &p.g,
-                        &p.beta,
-                        p.keep as i32,
-                        p.prev_indices.as_ref(),
-                    )
-                });
+                let prev_sliced = match prev_pending.as_ref().filter(|p| p.keep > 0) {
+                    Some(p) => Some((p.lane_kvgb_4d()?, p.keep as i32, p.prev_indices.as_ref())),
+                    None => None,
+                };
+                let pending_ref = prev_sliced
+                    .as_ref()
+                    .map(|((pk, pv, pg, pb), keep, idx)| (pk, pv, pg, pb, *keep, *idx));
                 crate::kernels::gdn::tree_step_deferred_with_gate_inplace(
                     &q,
                     &k,
@@ -384,25 +637,30 @@ impl Decoder {
                 )
             })()
         } else {
-            let pending_ref = prev_pending
-                .as_ref()
-                .filter(|p| p.keep > 0)
-                .map(|p| (&p.k, &p.v, &p.g, &p.beta, p.keep as i32));
-            crate::kernels::gdn::fused_step_deferred_with_gate_inplace(
-                &q,
-                &k,
-                &v,
-                &decay,
-                &beta,
-                &state_base,
-                pending_ref,
-                &projections.z,
-                &norm_w,
-                c.rms_norm_eps as f32,
-                self.gguf(),
-                c.output_gate_type == "sigmoid",
-                state_dst,
-            )
+            (|| -> Result<Option<(MxArray, MxArray)>> {
+                let prev_sliced = match prev_pending.as_ref().filter(|p| p.keep > 0) {
+                    Some(p) => Some((p.lane_kvgb_4d()?, p.keep as i32)),
+                    None => None,
+                };
+                let pending_ref = prev_sliced
+                    .as_ref()
+                    .map(|((pk, pv, pg, pb), keep)| (pk, pv, pg, pb, *keep));
+                crate::kernels::gdn::fused_step_deferred_with_gate_inplace(
+                    &q,
+                    &k,
+                    &v,
+                    &decay,
+                    &beta,
+                    &state_base,
+                    pending_ref,
+                    &projections.z,
+                    &norm_w,
+                    c.rms_norm_eps as f32,
+                    self.gguf(),
+                    c.output_gate_type == "sigmoid",
+                    state_dst,
+                )
+            })()
         };
         let Some((out, next_state_base)) = (match step_result {
             Ok(opt) => opt,
@@ -422,6 +680,7 @@ impl Decoder {
             cache.conv = pre_conv;
             return Ok(None);
         };
+        let row_len = projections.qkv.shape_at(1)? as usize;
         cache.recurrent = Some(next_state_base);
         Ok(Some((
             out,
@@ -432,6 +691,8 @@ impl Decoder {
                 v,
                 g: decay,
                 beta,
+                row_offset: 0,
+                row_len,
             },
         )))
     }
@@ -514,38 +775,38 @@ impl Decoder {
         };
         self.ensure_cuda_pending_gdn_len();
         let prev_pending = self.cuda_pending_gdn[i].take();
-        let pending_ref = prev_pending.as_ref().filter(|p| p.keep > 0).map(|p| {
-            (
-                &p.k,
-                &p.v,
-                &p.g,
-                &p.beta,
-                p.keep as i32,
-                p.prev_indices.as_ref(),
-            )
-        });
+        let has_prev_keep = prev_pending.as_ref().is_some_and(|p| p.keep > 0);
         let can_alias = had_recurrent
-            && pending_ref.is_some()
+            && has_prev_keep
             && std::sync::Arc::strong_count(&state_base.handle) == 1
             && unsafe { mlx_sys::mlx_array_is_available(state_base.as_raw_ptr()) }
             && state_base.shape()?.as_ref() == [1, nh, vd, kd]
             && state_base.dtype()? == DType::Float32;
-        let step_res = crate::kernels::gdn::tree_step_deferred_with_gate_inplace(
-            &q,
-            &k,
-            &v,
-            &decay,
-            &beta,
-            &state_base,
-            pending_ref,
-            &views.parent_i32,
-            &projections.z,
-            &norm_w,
-            c.rms_norm_eps as f32,
-            self.gguf(),
-            c.output_gate_type == "sigmoid",
-            can_alias.then_some(&state_base),
-        );
+        let step_res = (|| -> Result<Option<(MxArray, MxArray)>> {
+            let prev_sliced = match prev_pending.as_ref().filter(|p| p.keep > 0) {
+                Some(p) => Some((p.lane_kvgb_4d()?, p.keep as i32, p.prev_indices.as_ref())),
+                None => None,
+            };
+            let pending_ref = prev_sliced
+                .as_ref()
+                .map(|((pk, pv, pg, pb), keep, idx)| (pk, pv, pg, pb, *keep, *idx));
+            crate::kernels::gdn::tree_step_deferred_with_gate_inplace(
+                &q,
+                &k,
+                &v,
+                &decay,
+                &beta,
+                &state_base,
+                pending_ref,
+                &views.parent_i32,
+                &projections.z,
+                &norm_w,
+                c.rms_norm_eps as f32,
+                self.gguf(),
+                c.output_gate_type == "sigmoid",
+                can_alias.then_some(&state_base),
+            )
+        })();
         let Some((out, next_state_base)) = (match step_res {
             Ok(opt) => opt,
             Err(err) => {
@@ -564,6 +825,7 @@ impl Decoder {
                 "Qwen4 CUDA gdn::tree_step_deferred_with_gate failed",
             ));
         };
+        let row_len = projections.qkv.shape_at(1)? as usize;
         cache.conv = Some(next_conv);
         cache.recurrent = Some(next_state_base);
         Ok((
@@ -575,6 +837,8 @@ impl Decoder {
                 v,
                 g: decay,
                 beta,
+                row_offset: 0,
+                row_len,
             },
         ))
     }
