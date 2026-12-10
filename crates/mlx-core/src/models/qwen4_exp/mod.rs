@@ -455,6 +455,10 @@ pub struct Inner {
     /// after the set emptied starts a live window, every open adds its
     /// turn to the one in progress.
     pub open_turns: std::collections::HashSet<u32>,
+    /// Sequence IDs currently live in the hybrid scheduler (`Waiting`,
+    /// `Running`, `WaitingForSsd`) synced via `set_active_scheduled_seqs`,
+    /// protecting active lanes from idle row eviction on `state_room` pressure.
+    pub active_scheduled_seqs: std::collections::HashSet<u32>,
     /// A whole turn of the exclusive lane is open (its cancel flag is
     /// installed); it is one window of its own.
     pub exclusive_turn: bool,
@@ -1124,6 +1128,7 @@ impl ChatBackend for Inner {
             self.rows.clear();
             self.row_last_used.clear();
             self.evicted_barrier_seqs.clear();
+            self.active_scheduled_seqs.clear();
             self.pending_turn_salt.set(None);
             self.active_seq = None;
             self.exclusive_draft_armed = false;
@@ -2441,6 +2446,7 @@ impl Qwen4ExpModel {
                     memory_plan,
                     max_context,
                     open_turns: std::collections::HashSet::new(),
+                    active_scheduled_seqs: std::collections::HashSet::new(),
                     exclusive_turn: false,
                     wired: None,
                     prefix_states: prefix_state::States::with_user_open(open, user_open),

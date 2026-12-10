@@ -21,6 +21,8 @@ import {
 } from '../src/chat/agent/memory-guard.js';
 import {
   APP_RESERVE_BYTES,
+  COLD_START_ENGINE_THRESHOLD_BYTES,
+  COLD_START_MAX_OLD_SPACE_MB,
   computeAgentMemoryBudget,
   GIB,
   liveEngineBytes,
@@ -144,17 +146,20 @@ describe('computeAgentMemoryBudget', () => {
     expect(osWiredReserveBytes(64 * GIB)).toBe(wired64);
     const unloaded64 = computeAgentMemoryBudget({ totalRamBytes: 64 * GIB, localLive: null });
     expect(unloaded64.budgetBytes).toBe(64 * GIB - APP_RESERVE_BYTES - wired64);
+    expect(unloaded64.nodeMaxOldSpaceMb).toBe(COLD_START_MAX_OLD_SPACE_MB);
     const loaded64 = computeAgentMemoryBudget({
       totalRamBytes: 64 * GIB,
       localLive: makeLive([makeProc({ mem: { physFootprint: 40 * GIB } })]),
     });
     expect(loaded64.budgetBytes).toBe(64 * GIB - 40 * GIB - APP_RESERVE_BYTES - wired64);
+    expect(loaded64.nodeMaxOldSpaceMb).toBe(Math.floor((loaded64.budgetBytes * 0.75) / MIB));
 
     // 128 GiB: osWired clamps to 10 GiB ceiling, appReserve = 2 GiB -> 116 GiB ceiling.
+    // Unloaded live guard budget stays uncapped (116 GiB), while cold-start NODE_OPTIONS caps at 32 GiB.
     expect(osWiredReserveBytes(128 * GIB)).toBe(OS_WIRED_MAX_BYTES);
     const unloaded128 = computeAgentMemoryBudget({ totalRamBytes: 128 * GIB, localLive: null });
     expect(unloaded128.budgetBytes).toBe(116 * GIB);
-    expect(unloaded128.nodeMaxOldSpaceMb).toBe(Math.floor((116 * GIB * 0.75) / MIB));
+    expect(unloaded128.nodeMaxOldSpaceMb).toBe(COLD_START_MAX_OLD_SPACE_MB);
 
     const loaded128 = computeAgentMemoryBudget({
       totalRamBytes: 128 * GIB,
@@ -162,6 +167,53 @@ describe('computeAgentMemoryBudget', () => {
     });
     expect(loaded128.budgetBytes).toBe(56 * GIB);
     expect(loaded128.nodeMaxOldSpaceMb).toBe(Math.floor((56 * GIB * 0.75) / MIB));
+  });
+
+  it('caps cold-start unloaded nodeMaxOldSpaceMb at 32 GiB without capping dynamic budgetBytes', () => {
+    expect(COLD_START_MAX_OLD_SPACE_MB).toBe(32 * 1024);
+    expect(COLD_START_ENGINE_THRESHOLD_BYTES).toBe(1 * GIB);
+
+    // 128 GiB with no running engine (liveEngineBytes = 0): budgetBytes stays 116 GiB, NODE_OPTIONS caps at 32768 MiB.
+    const noEngine128 = computeAgentMemoryBudget({ totalRamBytes: 128 * GIB, localLive: null });
+    expect(noEngine128.liveEngineBytes).toBe(0);
+    expect(noEngine128.budgetBytes).toBe(116 * GIB);
+    expect(noEngine128.nodeMaxOldSpaceMb).toBe(32_768);
+
+    // 128 GiB with idle pre-load engine (< 1 GiB resident, e.g. 157 MiB before model load): still cold-start capped.
+    const idleEngine128 = computeAgentMemoryBudget({
+      totalRamBytes: 128 * GIB,
+      localLive: makeLive([makeProc({ mem: { physFootprint: 157 * MIB } })]),
+    });
+    expect(idleEngine128.liveEngineBytes).toBe(157 * MIB);
+    expect(idleEngine128.budgetBytes).toBe(116 * GIB - 157 * MIB);
+    expect(idleEngine128.nodeMaxOldSpaceMb).toBe(32_768);
+
+    // Boundary: 1 GiB - 1 is capped, 1 GiB is treated as resident and uncapped.
+    const justBelow = computeAgentMemoryBudget({
+      totalRamBytes: 128 * GIB,
+      localLive: makeLive([makeProc({ mem: { physFootprint: 1 * GIB - 1 } })]),
+    });
+    expect(justBelow.nodeMaxOldSpaceMb).toBe(32_768);
+    const atThreshold = computeAgentMemoryBudget({
+      totalRamBytes: 128 * GIB,
+      localLive: makeLive([makeProc({ mem: { physFootprint: 1 * GIB } })]),
+    });
+    expect(atThreshold.budgetBytes).toBe(115 * GIB);
+    expect(atThreshold.nodeMaxOldSpaceMb).toBe(Math.floor((115 * GIB * 0.75) / MIB));
+
+    // 128 GiB with 60 GiB loaded engine: 128 - 60 - 10 (wired) - 2 (app) = 56 GiB -> 75% = 43008 MiB (uncapped).
+    const loaded60 = computeAgentMemoryBudget({
+      totalRamBytes: 128 * GIB,
+      localLive: makeLive([makeProc({ mem: { physFootprint: 60 * GIB } })]),
+    });
+    expect(loaded60.budgetBytes).toBe(56 * GIB);
+    expect(loaded60.nodeMaxOldSpaceMb).toBe(43_008);
+
+    // 32 GiB unloaded: 75% of 26 GiB = 19968 MiB (< 32768), unchanged.
+    const unloaded32 = computeAgentMemoryBudget({ totalRamBytes: 32 * GIB, localLive: null });
+    expect(unloaded32.budgetBytes).toBe(26 * GIB);
+    expect(unloaded32.nodeMaxOldSpaceMb).toBe(19_968);
+    expect(unloaded32.nodeMaxOldSpaceMb).toBeLessThan(COLD_START_MAX_OLD_SPACE_MB);
   });
 
   it('falls back to max(rss, active + cache) on darwin without physFootprint and ignores dead processes', () => {
@@ -2722,6 +2774,7 @@ describe('AgentHost Work memory integration', () => {
     try {
       await staleFake.host.createSession({ modelId: 'qwen3.5-4b', cwd: staleFake.project });
       expect(staleCapturedEnv).toHaveLength(1);
+      expect(expectedUnloadedMb).toBeLessThanOrEqual(COLD_START_MAX_OLD_SPACE_MB);
       expect(staleCapturedEnv[0]!.NODE_OPTIONS).toBe(`--max-old-space-size=${expectedUnloadedMb}`);
     } finally {
       await staleFake.close();

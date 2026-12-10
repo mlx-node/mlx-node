@@ -527,6 +527,11 @@ pub struct Decoder {
     /// flushes `logits + state` asynchronously via `cuda_async_eval` and returns lazy
     /// `logits` so `argmax` fuses into a single GPU sync per token.
     pub cuda_ar_lazy_logits: bool,
+    /// Set to `true` by `step_resumable_prefill_pass` when its `Done` path
+    /// already ran `synchronize_gpu_streams_checked("qwen4::decoder::logits::sync")`
+    /// inside `StreamContext`, so `paged.rs::run_scheduled_prefill_pass` does not
+    /// redundantly synchronize the same GPU streams a second time.
+    pub(in super::super) last_resumable_prefill_synced_gpu_streams: bool,
     /// The target's YaRN; `None` within the native window.
     pub(super) yarn: Option<math::Yarn>,
     /// Precomputed `(inv_freq [rope_dims/2] F32, attention_mscale)` for fused
@@ -791,6 +796,7 @@ impl Decoder {
             cuda_verify_final_window: None,
             cuda_verify_final_normed: None,
             cuda_ar_lazy_logits: false,
+            last_resumable_prefill_synced_gpu_streams: false,
             config: Arc::new(config),
             precision: super::precision::Plan::current(),
             weights,

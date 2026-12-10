@@ -631,6 +631,10 @@ fn ple_gate_conv_metal_ckpt_matches_two_pass_split() {
 // ============================================================================
 
 pub(crate) fn build_metal_single_pass_fixture() -> (TempDir, PathBuf) {
+    build_metal_single_pass_fixture_layers(8)
+}
+
+pub(crate) fn build_metal_single_pass_fixture_layers(num_layers: usize) -> (TempDir, PathBuf) {
     let mut rng = XorRng(0x2026_2A00_CAFE_F00Du64);
 
     let f32_bytes = |rng: &mut XorRng, n: usize, scale: f32, bias: f32| -> Vec<u8> {
@@ -669,8 +673,7 @@ pub(crate) fn build_metal_single_pass_fixture() -> (TempDir, PathBuf) {
     const EXPERTS: usize = 8;
     const TOP_K: usize = 2;
     const VOCAB: usize = 64;
-    const NUM_LAYERS: usize = 8;
-    const FULL_ATTN_INTERVAL: usize = 4; // QSA at layers 3 and 7; GDN at 0,1,2,4,5,6
+    const FULL_ATTN_INTERVAL: usize = 4; // QSA at layers 3, 7, 11, ...; GDN elsewhere
     const HK: usize = 2;
     const HV: usize = 4;
     const KD: usize = 128;
@@ -746,7 +749,7 @@ pub(crate) fn build_metal_single_pass_fixture() -> (TempDir, PathBuf) {
         q8_0_bytes(&mut rng, W, RANK, 0.002),
     ));
 
-    for layer in 0..NUM_LAYERS {
+    for layer in 0..num_layers {
         // PLE on layers 1 and 5 (one before the ResumablePrefill layer-3 yield, one after).
         if layer == 1 || layer == 5 {
             tensors.push((
@@ -999,7 +1002,7 @@ pub(crate) fn build_metal_single_pass_fixture() -> (TempDir, PathBuf) {
         ),
         (
             "qwen4exp.block_count".into(),
-            GgufMetaValue::Uint32(NUM_LAYERS as u32),
+            GgufMetaValue::Uint32(num_layers as u32),
         ),
         (
             "qwen4exp.attention.head_count".into(),
@@ -1073,7 +1076,17 @@ pub(crate) fn build_metal_single_pass_fixture() -> (TempDir, PathBuf) {
         ),
         (
             "qwen4exp.attention.compress_ratios".into(),
-            GgufMetaValue::ArrayU32(vec![0, 0, 0, RATIO as u32, 0, 0, 0, RATIO as u32]),
+            GgufMetaValue::ArrayU32(
+                (0..num_layers)
+                    .map(|l| {
+                        if (l + 1) % FULL_ATTN_INTERVAL == 0 {
+                            RATIO as u32
+                        } else {
+                            0
+                        }
+                    })
+                    .collect(),
+            ),
         ),
         (
             "qwen4exp.attention.layer_norm_rms_epsilon".into(),
@@ -1211,6 +1224,7 @@ fn open_direct_metal_inner_with_kv(
         memory_plan: MemoryPlan::with_dynamic(memory::WORKING_BYTES),
         max_context: None,
         open_turns: Default::default(),
+        active_scheduled_seqs: Default::default(),
         exclusive_turn: false,
         wired: None,
         prefix_states: prefix_state::States::new(OPEN.to_vec()),
@@ -1330,6 +1344,7 @@ fn end_to_end_metal_single_pass_ckpt_ram_and_ssd_restart() {
             memory_plan: MemoryPlan::with_dynamic(memory::WORKING_BYTES),
             max_context: None,
             open_turns: Default::default(),
+            active_scheduled_seqs: Default::default(),
             exclusive_turn: false,
             wired: None,
             prefix_states: prefix_state::States::new(OPEN.to_vec()),
@@ -1939,6 +1954,7 @@ pub(crate) fn open_direct_metal_mm_inner(gguf_path: &Path, window: usize) -> Inn
         memory_plan: MemoryPlan::with_dynamic(memory::WORKING_BYTES),
         max_context: None,
         open_turns: Default::default(),
+        active_scheduled_seqs: Default::default(),
         exclusive_turn: false,
         wired: None,
         prefix_states: prefix_state::States::new(OPEN.to_vec()),

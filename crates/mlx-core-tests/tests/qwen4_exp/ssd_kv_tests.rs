@@ -348,6 +348,7 @@ fn build_inner(
         memory_plan,
         max_context: None,
         open_turns: Default::default(),
+        active_scheduled_seqs: Default::default(),
         exclusive_turn: false,
         wired: None,
         prefix_states: prefix_state::States::new(Vec::new()),

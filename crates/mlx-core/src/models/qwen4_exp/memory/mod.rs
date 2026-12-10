@@ -463,12 +463,12 @@ pub(super) fn maintain_freelist(physical: Option<u64>) {
     // On CUDA, `clear_cache()` calls `cudaStreamSynchronize + cudaMemPoolTrimTo(0)`
     // (~70 ms stall per hit), while MLX's CudaAllocator already bounds its pool
     // automatically on allocation pressure. On Metal, soft-trim LRU buffers
-    // with 2x hysteresis instead of nuking the warm working set.
+    // to 75% of the workspace limit instead of nuking the warm working set.
     if crate::accelerator::cuda_ops_available() {
         return;
     }
     let limit = workspace_cache_bytes(physical);
-    crate::array::memory::trim_cache_if_above(limit, limit / 2);
+    crate::array::memory::trim_cache_if_above(limit, limit.saturating_mul(3) / 4);
 }
 
 pub fn check_growth_headroom(direct_gate: bool) -> Result<()> {

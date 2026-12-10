@@ -227,6 +227,7 @@ impl LayerPlanes {
     /// are fresh zero-filled buffers: the in-place prefill attention runs PV
     /// over a visible block's never-written V slots with probability 0, and
     /// 0 x NaN would poison the row.
+    #[cfg(test)]
     fn zero_from(&self, blit: &metal::BlitCommandEncoder, bytes: &PlaneBytes, from_blocks: u32) {
         for (plane, buffer) in self.planes() {
             let offset = bytes
@@ -241,6 +242,7 @@ impl LayerPlanes {
     }
 
     /// Zero every plane of `layers`, waiting for the blit.
+    #[cfg(test)]
     fn zero_all(
         state: &crate::metal::MetalState,
         layers: &[LayerPlanes],
@@ -1998,7 +2000,11 @@ impl LayerKVPool {
                         .map_err(|error| format!("LayerKVPool::new: {error}"))?,
                 );
             }
-            LayerPlanes::zero_all(state, &layers, &bytes, "LayerKVPool::new")?;
+            // Every plane is a brand-new standalone `MTLBuffer` from
+            // `-[MTLDevice newBufferWithLength:options:]`, which Metal
+            // guarantees is zero-initialized (both Private and Shared).
+            // Skipping an eager GPU blit zero-fill avoids immediately
+            // page-faulting and writing multi-GiB of fresh DRAM on pool load.
 
             Ok(Self {
                 config,
@@ -2170,7 +2176,8 @@ impl LayerKVPool {
                     .map_err(|error| format!("LayerKVPool::new_for_test: {error}"))?,
                 );
             }
-            LayerPlanes::zero_all(state, &layers, &bytes, "LayerKVPool::new_for_test")?;
+            // Fresh standalone `MTLBuffer`s from `-[MTLDevice newBufferWithLength:options:]`
+            // are already zero-initialized by Metal.
 
             Ok(Self {
                 config: cfg,
@@ -2352,13 +2359,14 @@ impl LayerKVPool {
     /// Execute peak-bounded Metal layer resize batches for `grow_to` / `shrink_to`.
     ///
     /// Each batch allocates its replacement planes, encodes every staged layer's
-    /// plane copies (and zero-fill of newly added slots on grow) into ONE
-    /// `MTLCommandBuffer` + ONE `MTLBlitCommandEncoder`, waits for completion,
-    /// swaps residency in one `PoolResidency::swap` call, and drops the replaced
-    /// old layers before the next batch allocates. Because `batches` is planned
-    /// against [`sequential_resize_peak_bytes`], simultaneous live + staged bytes
-    /// never exceed `new_total + 1 * old_layer` (or `initial_total + new_layer`
-    /// on shrink).
+    /// plane copies into ONE `MTLCommandBuffer` + ONE `MTLBlitCommandEncoder`
+    /// (newly added slots on grow are already zero-initialized by Metal's
+    /// `newBufferWithLength:options:` standalone buffer allocation), waits for
+    /// completion, swaps residency in one `PoolResidency::swap` call, and drops
+    /// the replaced old layers before the next batch allocates. Because `batches`
+    /// is planned against [`sequential_resize_peak_bytes`], simultaneous live +
+    /// staged bytes never exceed `new_total + 1 * old_layer` (or
+    /// `initial_total + new_layer` on shrink).
     ///
     /// If a Metal allocation fails mid-batch while earlier layers in that batch
     /// are already staged, those staged layers are blitted and swapped first
@@ -2444,9 +2452,11 @@ impl LayerKVPool {
                         blit.copy_from_buffer(from, 0, to, 0, len);
                     }
                 }
-                if op == ResizeOp::Grow {
-                    replacement.zero_from(&blit, bytes, copy_blocks);
-                }
+                // On grow, slots `copy_blocks..new_num_blocks` do not need an
+                // explicit blit zero-fill: `LayerPlanes::allocate` creates fresh
+                // standalone `MTLBuffer`s via `-[MTLDevice newBufferWithLength:options:]`,
+                // which Metal guarantees are zero-initialized (avoiding eager
+                // GPU page-faulting and multi-GiB DRAM zero-fill writes).
             }
             blit.end_encoding();
             command_buffer.commit();
@@ -2592,12 +2602,12 @@ impl LayerKVPool {
     /// slots, preserving every byte of the existing blocks.
     ///
     /// In peak-bounded batches planned by [`plan_resize_batches`]: allocate the
-    /// batch's larger planes, blit each plane's old bytes to offset 0 (block `i`
-    /// stays at byte offset `i * block_bytes`) and zero-fill the newly added
-    /// slots in one command buffer, wait for the copy, swap the planes in and
-    /// drop the old ones, then move to the next batch. The peak never exceeds
-    /// the new pool plus one old layer (not old plus new). [`Self::generation`]
-    /// is bumped once per call that swapped any layer.
+    /// batch's larger planes (fresh standalone `MTLBuffer`s are zero-initialized
+    /// by Metal), blit each plane's old bytes to offset 0 (block `i` stays at
+    /// byte offset `i * block_bytes`) in one command buffer, wait for the copy,
+    /// swap the planes in and drop the old ones, then move to the next batch.
+    /// The peak never exceeds the new pool plus one old layer (not old plus
+    /// new). [`Self::generation`] is bumped once per call that swapped any layer.
     ///
     /// A failure part way returns `Err`: the layers already swapped hold the
     /// old bytes at the same offsets inside a larger buffer, and

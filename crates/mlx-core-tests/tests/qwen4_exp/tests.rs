@@ -2737,6 +2737,7 @@ pub(super) fn inner_over(
         memory_plan: mlx_core::engine::memory_plan::MemoryPlan::with_dynamic(memory::WORKING_BYTES),
         max_context: None,
         open_turns: Default::default(),
+        active_scheduled_seqs: Default::default(),
         exclusive_turn: false,
         wired: None,
         prefix_states: prefix_state::States::new(Vec::new()),

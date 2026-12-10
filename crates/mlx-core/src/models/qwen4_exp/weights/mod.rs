@@ -1911,7 +1911,10 @@ impl Store {
         if let Some(fallback) = self.live.fallback() {
             live.set_fallback(fallback);
         }
-        live.bytes_read.store(self.bytes_read, Ordering::Release);
+        let bytes_read = self
+            .bytes_read
+            .max(self.live.bytes_read.load(Ordering::Acquire));
+        live.bytes_read.store(bytes_read, Ordering::Release);
         if direct {
             live.direct_filled_layers
                 .store(plan.direct_layers as u64, Ordering::Release);
@@ -1959,7 +1962,7 @@ impl Store {
             slot_hits: 0,
             slot_misses: 0,
             growth_bytes: 0,
-            bytes_read: self.bytes_read,
+            bytes_read,
             peak_cache_bytes: self.peak_cache_bytes,
             gguf_source: self.gguf_source.clone(),
             safe_identity: self.safe_identity.clone(),

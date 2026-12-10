@@ -120,7 +120,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-fn record_base_gpu_stream_if_default() {
+pub(crate) fn record_base_gpu_stream_if_default() {
     if !crate::accelerator::supports_secondary_gpu_streams() {
         return;
     }

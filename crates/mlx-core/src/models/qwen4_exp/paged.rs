@@ -2403,17 +2403,26 @@ impl Inner {
             .is_some_and(|disk| disk.entry_ssd_intact(entry))
     }
 
+    fn is_evictable_idle_victim(&self, id: SeqId, keep_seq: SeqId) -> bool {
+        id != keep_seq
+            && !self.open_turns.contains(&id)
+            && !self.active_scheduled_seqs.contains(&id)
+            && !self.prefill_runs.contains_key(&id)
+            && self.decoder.pending_tree_commit_owner() != Some(id)
+            && !self.ssd_kv_owner.is_some_and(|(s, _)| s == id)
+    }
+
     fn evictable_idle_victims_lru(&self, keep_seq: SeqId) -> Vec<SeqId> {
         let mut victims: Vec<SeqId> = self
             .rows
             .keys()
             .copied()
-            .filter(|id| *id != keep_seq && !self.open_turns.contains(id))
+            .filter(|&id| self.is_evictable_idle_victim(id, keep_seq))
             .collect();
         victims.sort_by_key(|id| (self.row_last_used.get(id).copied().unwrap_or(0), *id));
         if let Some(active) = self
             .active_seq
-            .filter(|id| *id != keep_seq && !self.open_turns.contains(id))
+            .filter(|&id| self.is_evictable_idle_victim(id, keep_seq))
             && !victims.contains(&active)
         {
             victims.push(active);
@@ -2427,21 +2436,61 @@ impl Inner {
 
     /// Evict a single idle victim row + live KV table while preserving all
     /// published `prefix_states`, cached KV prefix blocks, and history-only
-    /// scheduler owner entries. Returns `false` if `release_request_for` fails
-    /// so callers never spin on an unreleasable `live_seq_ids()` entry.
-    fn evict_idle_row(&mut self, victim: SeqId) -> bool {
+    /// scheduler owner entries. Records `victim` in `evicted_barrier_seqs`
+    /// only when `record_barrier_eviction` is `true` so scheduled-mode
+    /// `state_room` eviction never grows `evicted_barrier_seqs` unboundedly
+    /// while explicit barrier / `evict_excess_idle_rows` cleanup stays exact.
+    /// Returns `false` if `release_request_for` fails so callers never spin on
+    /// an unreleasable `live_seq_ids()` entry.
+    fn evict_idle_row(&mut self, victim: SeqId, record_barrier_eviction: bool) -> bool {
         let had_table = self
             .decoder
             .paged
             .as_ref()
             .is_some_and(|adapter| adapter.block_table_for(victim).is_some());
+        if had_table {
+            // If a live peer owns a deferred Metal tree commit, synchronously
+            // evaluate and check GPU errors BEFORE `drain_paged_writes_before_release`
+            // runs unchecked `Stream::synchronize()` (which would swallow a Metal
+            // execution error). Same eval-and-quarantine pattern as
+            // `release_scheduled_cache`.
+            if self.decoder.pending_tree_commit_owner() == Some(victim) {
+                if self
+                    .decoder
+                    .flush_pending_tree_commit("qwen4::decoder::evict_idle_row")
+                    .is_err()
+                {
+                    crate::array::synchronize();
+                    self.decoder.discard_pending_tree_commit();
+                }
+            } else if self.decoder.has_pending_tree_commit() {
+                let owner = self.decoder.pending_tree_commit_owner();
+                if let Err(err) = self
+                    .decoder
+                    .eval_pending_tree_commit("qwen4::decoder::evict_idle_row")
+                {
+                    tracing::warn!(
+                        target: "mlx_core::qwen4_exp::prefix",
+                        victim,
+                        owner = ?owner,
+                        error = %err,
+                        "live owner's deferred Metal tree commit failed during idle row eviction; quarantining owner and continuing eviction"
+                    );
+                    crate::array::synchronize();
+                    self.decoder.discard_pending_tree_commit();
+                    if let Some(owner_seq) = owner {
+                        self.decoder.mark_tree_commit_failed(owner_seq, err.reason);
+                    }
+                }
+            }
+        }
         if let Some(adapter) = &mut self.decoder.paged
             && had_table
         {
             drain_paged_writes_before_release(adapter);
             if let Err(err) = adapter.release_request_for(victim) {
                 tracing::warn!(
-                    "qwen4_exp: could not release idle owner {victim} during barrier eviction: {err}"
+                    "qwen4_exp: could not release idle owner {victim} during eviction: {err}"
                 );
                 if let Some(keep) = self.active_seq
                     && keep != victim
@@ -2452,10 +2501,19 @@ impl Inner {
                 }
                 return false;
             }
+            if let Some(keep) = self.active_seq
+                && keep != victim
+                && adapter.block_table_for(keep).is_some()
+                && adapter.active_seq_id() != Some(keep)
+            {
+                let _ = adapter.activate_request(keep);
+            }
         }
         let had_row = self.rows.contains_key(&victim) || self.active_seq == Some(victim);
         self.release_scheduled_recurrent_for(victim);
-        self.evicted_barrier_seqs.push(victim);
+        if record_barrier_eviction {
+            self.evicted_barrier_seqs.push(victim);
+        }
         had_table || had_row
     }
 
@@ -2543,7 +2601,7 @@ impl Inner {
                     break;
                 }
                 BarrierHeadroom::Evict(victim) => {
-                    if !self.evict_idle_row(victim) {
+                    if !self.evict_idle_row(victim, true) {
                         break;
                     }
                     if let Some(adapter) = self.decoder.paged.as_mut()
@@ -2664,7 +2722,7 @@ impl Inner {
                 false
             }
             BarrierHeadroom::Evict(victim) => {
-                if !self.evict_idle_row(victim) {
+                if !self.evict_idle_row(victim, true) {
                     return false;
                 }
                 *retried_ready = false;
@@ -2680,8 +2738,9 @@ impl Inner {
         if victims.is_empty() {
             return;
         }
+        let record_barrier = self.in_chat_barrier;
         for &victim in victims {
-            let _ = self.evict_idle_row(victim);
+            let _ = self.evict_idle_row(victim, record_barrier);
         }
         if self.active_seq == Some(keep_seq) {
             let _ = self.activate_paged_seq(keep_seq);
@@ -2717,7 +2776,7 @@ impl Inner {
                     "Qwen4 exclusive owner capacity reached; releaseCacheOwner or resetCaches before adding another image session",
                 ));
             };
-            if !self.evict_idle_row(victim) {
+            if !self.evict_idle_row(victim, true) {
                 return Err(Error::from_reason(
                     "Qwen4 exclusive owner capacity reached; releaseCacheOwner or resetCaches before adding another image session",
                 ));
@@ -2837,50 +2896,181 @@ impl Inner {
         )
     }
 
-    /// Read-only planner: find the minimal LRU idle parked rows (barrier-only)
-    /// and `prefix_states` RAM victims needed to fit `need` bytes inside
-    /// `state_room()`. Pre-checks attainability across ALL eligible idle peers
-    /// before selecting any victim so an unattainable capture never evicts a
-    /// single peer row. Mutates nothing.
+    /// Read-only planner: find the minimal LRU idle non-media parked rows and
+    /// `prefix_states` RAM victims needed to fit `need` bytes inside both
+    /// `state_room()` and the caller's live-headroom predicate `fits_live`.
+    /// Prefers lossless plans (zero non-durable RAM prefix state drops) by
+    /// evicting idle text rows before sacrificing non-durable RAM prefix
+    /// states, and falls back to the direct RAM-only plan when an idle-row plan
+    /// fails live headroom (since idle rows are never speculatively credited
+    /// against `state_fits_live_for_store`) while the RAM-only plan passes.
+    /// Never evicts parked image/media rows opportunistically. Pre-checks
+    /// attainability across ALL eligible idle peers before selecting any victim
+    /// so an unattainable capture never evicts a single peer row. Mutates
+    /// nothing.
+    fn plan_state_room_with_live(
+        &self,
+        keep_seq: SeqId,
+        need: u64,
+        retiring_id: Option<EntryId>,
+        mut fits_live: impl FnMut(&[EntryId], u64) -> bool,
+    ) -> StateRoomPlan {
+        let is_durable = |entry: &crate::disk_tier::store::Entry<prefix_state::Cell>| {
+            self.entry_durable_intact(entry)
+        };
+        let all_durable = |states: &[EntryId]| {
+            states.iter().all(|&id| {
+                retiring_id == Some(id) || self.prefix_states.store.get(id).is_some_and(&is_durable)
+            })
+        };
+
+        let direct = self
+            .prefix_states
+            .room_for_with(self.state_room(), need, &is_durable);
+        let direct_all_durable = direct
+            .as_ref()
+            .is_some_and(|(states, _)| all_durable(states));
+        if let Some((ref states, freed)) = direct
+            && direct_all_durable
+        {
+            return if fits_live(states, freed) {
+                StateRoomPlan::Ready {
+                    idle_victims: Vec::new(),
+                    victims: states.clone(),
+                    freed,
+                }
+            } else {
+                StateRoomPlan::RefusedLive
+            };
+        }
+
+        let finish_direct = |direct: Option<(Vec<EntryId>, u64)>,
+                             fits_live: &mut dyn FnMut(&[EntryId], u64) -> bool|
+         -> StateRoomPlan {
+            match direct {
+                Some((states, freed)) => {
+                    if fits_live(&states, freed) {
+                        StateRoomPlan::Ready {
+                            idle_victims: Vec::new(),
+                            victims: states,
+                            freed,
+                        }
+                    } else {
+                        StateRoomPlan::RefusedLive
+                    }
+                }
+                None => StateRoomPlan::RefusedRoom,
+            }
+        };
+
+        #[cfg(any(test, feature = "test-hooks"))]
+        if self.prefix_states.room_override.is_some() {
+            return finish_direct(direct, &mut fits_live);
+        }
+        // Exclude parked image/media rows from opportunistic `state_room`
+        // reclaim so follow-up text turns never lose their live row / KV table
+        // without resending images (`evict_excess_idle_rows` enforces hard
+        // owner-capacity bounds separately).
+        let candidates: Vec<SeqId> = self
+            .evictable_idle_victims_lru(keep_seq)
+            .into_iter()
+            .filter(|&id| !self.seq_has_media(id))
+            .collect();
+        if candidates.is_empty() {
+            return finish_direct(direct, &mut fits_live);
+        }
+
+        // Pre-check across ALL eligible idle peers so we only scan prefixes
+        // when reclaiming idle rows can achieve a lossless fit (or make an
+        // otherwise unattainable capture fit).
+        let max_room = self.projected_state_room_excluding(&candidates);
+        let max_fit = self
+            .prefix_states
+            .room_for_with(max_room, need, &is_durable);
+        let max_all_durable = max_fit
+            .as_ref()
+            .is_some_and(|(states, _)| all_durable(states));
+        let mut lossless_count = None;
+        if max_all_durable {
+            for count in 1..=candidates.len() {
+                let slice = &candidates[..count];
+                let room = self.projected_state_room_excluding(slice);
+                if let Some((states, freed)) =
+                    self.prefix_states.room_for_with(room, need, &is_durable)
+                    && all_durable(&states)
+                {
+                    if fits_live(&states, freed) {
+                        return StateRoomPlan::Ready {
+                            idle_victims: slice.to_vec(),
+                            victims: states,
+                            freed,
+                        };
+                    }
+                    // Further idle-row eviction can only raise `room` and
+                    // lower `freed` (never improving live headroom), so stop
+                    // scanning lossless idle prefixes and fall back below.
+                    lossless_count = Some(count);
+                    break;
+                }
+            }
+        }
+
+        // No live-fitting lossless idle plan: take the direct RAM-only plan
+        // when it fits both room and live headroom, or refuse live without
+        // evicting idle rows (a lossy idle+RAM plan frees <= `direct`'s RAM).
+        if direct.is_some() {
+            return finish_direct(direct, &mut fits_live);
+        }
+
+        // Direct plan did not fit `state_room()`: scan the minimal idle-row
+        // prefix that makes `state_room()` attainable and check live headroom
+        // using only its actual `ram_freed`.
+        if max_fit.is_some() {
+            let limit = lossless_count.map_or(candidates.len(), |c| c - 1);
+            for count in 1..=limit {
+                let slice = &candidates[..count];
+                let room = self.projected_state_room_excluding(slice);
+                if let Some((states, freed)) =
+                    self.prefix_states.room_for_with(room, need, &is_durable)
+                {
+                    return if fits_live(&states, freed) {
+                        StateRoomPlan::Ready {
+                            idle_victims: slice.to_vec(),
+                            victims: states,
+                            freed,
+                        }
+                    } else {
+                        StateRoomPlan::RefusedLive
+                    };
+                }
+            }
+            return StateRoomPlan::RefusedLive;
+        }
+
+        StateRoomPlan::RefusedRoom
+    }
+
+    /// Read-only planner: find the minimal LRU idle non-media parked rows and
+    /// `prefix_states` RAM victims needed to fit `need` bytes inside
+    /// `state_room()`. Prefers lossless plans (zero non-durable RAM prefix
+    /// state drops) by evicting idle text rows before sacrificing non-durable
+    /// RAM prefix states, while skipping parked image/media rows. Pre-checks
+    /// attainability across ALL eligible idle peers before selecting any victim
+    /// so an unattainable capture never evicts a single peer row. Mutates
+    /// nothing.
     pub fn plan_state_room_victims(
         &self,
         keep_seq: SeqId,
         need: u64,
     ) -> Option<(Vec<SeqId>, Vec<EntryId>, u64)> {
-        let is_durable = |entry: &crate::disk_tier::store::Entry<prefix_state::Cell>| {
-            self.entry_durable_intact(entry)
-        };
-        if let Some((states, freed)) =
-            self.prefix_states
-                .room_for_with(self.state_room(), need, &is_durable)
-        {
-            return Some((Vec::new(), states, freed));
+        match self.plan_state_room_with_live(keep_seq, need, None, |_, _| true) {
+            StateRoomPlan::Ready {
+                idle_victims,
+                victims,
+                freed,
+            } => Some((idle_victims, victims, freed)),
+            StateRoomPlan::RefusedRoom | StateRoomPlan::RefusedLive => None,
         }
-        if !self.in_chat_barrier {
-            return None;
-        }
-        #[cfg(any(test, feature = "test-hooks"))]
-        if self.prefix_states.room_override.is_some() {
-            return None;
-        }
-        let candidates = self.evictable_idle_victims_lru(keep_seq);
-        if candidates.is_empty() {
-            return None;
-        }
-        // Pre-check attainability with ALL eligible idle peers evicted: if even
-        // reclaiming every idle peer cannot fit `need`, evict zero peers.
-        let max_room = self.projected_state_room_excluding(&candidates);
-        self.prefix_states
-            .room_for_with(max_room, need, &is_durable)?;
-        for count in 1..=candidates.len() {
-            let slice = &candidates[..count];
-            let room = self.projected_state_room_excluding(slice);
-            if let Some((states, freed)) = self.prefix_states.room_for_with(room, need, &is_durable)
-            {
-                return Some((slice.to_vec(), states, freed));
-            }
-        }
-        None
     }
 
     /// The pool's share of the dynamic budget at `total_blocks` blocks.
@@ -3372,17 +3562,23 @@ impl Inner {
         let cell_bytes =
             super::memory::state_bytes(&self.decoder.config, row as u64, grid as u64, expect_draft);
         let need = cell_bytes.saturating_add(lineage_bytes(row, row / prefix_state::BLOCK_ROWS));
-        let Some((_, _, freed)) = self.plan_state_room_victims(seq, need) else {
-            self.prefix_states.counters.refused_room += 1;
-            return None;
-        };
-        let net = need.saturating_sub(freed);
-        let cell_net = cell_bytes.saturating_sub(freed);
-        if !self.state_fits_live_for_store(net, net, cell_net) {
-            self.prefix_states.counters.refused_live += 1;
-            return None;
+        // SSD staging materializes the full `Cell` in `read_state()` BEFORE
+        // `commit_staged_disk_resume()` evicts any idle row or RAM state, so
+        // preflight must fit the full staged `need` with zero credit for
+        // pending evictions.
+        match self.plan_state_room_with_live(seq, need, None, |_, _| {
+            self.state_fits_live_for_store(need, need, cell_bytes)
+        }) {
+            StateRoomPlan::Ready { .. } => Some(need),
+            StateRoomPlan::RefusedRoom => {
+                self.prefix_states.counters.refused_room += 1;
+                None
+            }
+            StateRoomPlan::RefusedLive => {
+                self.prefix_states.counters.refused_live += 1;
+                None
+            }
         }
-        Some(need)
     }
 
     /// Stage Splash's restore from disk BEFORE any peer eviction or ViT
@@ -3495,6 +3691,10 @@ impl Inner {
         salt: u64,
         mut staged: StagedDiskResume,
     ) -> Option<(StoreHit, EntryId)> {
+        // `plan_room_for_state` already verified the full staged `need` against
+        // live memory with zero pending-eviction credit before `read_state()`.
+        // Promoting the already-materialized `staged.cell` allocates zero new
+        // device memory, so only `state_room` eviction planning runs here.
         let Some((idle_victims, victims, _)) = self.plan_state_room_victims(seq, staged.need)
         else {
             self.prefix_states.counters.refused_room += 1;
@@ -3509,6 +3709,7 @@ impl Inner {
         {
             staged.cell.media_splits_image = splits_image;
         }
+        self.grow_for_restore(tokens, keys, chain, salt, row)?;
         self.evict_planned_idle_rows(seq, &idle_victims);
         for victim in victims {
             self.prefix_states.release(victim);
@@ -3517,7 +3718,6 @@ impl Inner {
             return None;
         }
         self.prefix_states.bump_probe_generation();
-        self.grow_for_restore(tokens, keys, chain, salt, row)?;
         if let Some(disk) = self.disk.as_ref() {
             disk.note_restored();
         }
@@ -3678,16 +3878,26 @@ impl Inner {
         let cell_bytes =
             super::memory::state_bytes(&self.decoder.config, row as u64, grid as u64, expect_draft);
         let need = cell_bytes.saturating_add(lineage_bytes(row, blocks));
-        let Some((idle_victims, victims, freed)) = self.plan_state_room_victims(seq, need) else {
-            self.prefix_states.counters.refused_room += 1;
-            return false;
-        };
-        let net = need.saturating_sub(freed);
-        let cell_net = cell_bytes.saturating_sub(freed);
-        if !self.state_fits_live_for_store(net, net, cell_net) {
-            self.prefix_states.counters.refused_live += 1;
-            return false;
-        }
+        let (idle_victims, victims) =
+            match self.plan_state_room_with_live(seq, need, None, |_, ram_freed| {
+                let net = need.saturating_sub(ram_freed);
+                let cell_net = cell_bytes.saturating_sub(ram_freed);
+                self.state_fits_live_for_store(net, net, cell_net)
+            }) {
+                StateRoomPlan::Ready {
+                    idle_victims,
+                    victims,
+                    ..
+                } => (idle_victims, victims),
+                StateRoomPlan::RefusedRoom => {
+                    self.prefix_states.counters.refused_room += 1;
+                    return false;
+                }
+                StateRoomPlan::RefusedLive => {
+                    self.prefix_states.counters.refused_live += 1;
+                    return false;
+                }
+            };
         // On a load with the MTP head a text state never goes without the draft
         // history the cold prefill has there. Image turns do not use native MTP.
         let draft = if expect_draft {
@@ -4047,6 +4257,28 @@ impl Inner {
                 .any(|turn| turn.checkpoint == Some(id))
     }
 
+    fn retirable_rolling_checkpoint(&self, seq: SeqId) -> Option<(EntryId, u64)> {
+        self.prefix_states
+            .decode_tracks
+            .get(&seq)
+            .and_then(|t| t.checkpoint)
+            .and_then(|(old_id, old_pub, _)| {
+                if self.rolling_checkpoint_referenced(old_id, old_pub, Some(seq)) {
+                    return None;
+                }
+                self.prefix_states
+                    .store
+                    .get(old_id)
+                    .filter(|e| {
+                        e.publication() == old_pub
+                            && e.checkpoint()
+                            && e.ram().is_some()
+                            && !self.prefix_states.store.in_use(e.mark())
+                    })
+                    .map(|e| (old_id, e.state_bytes()))
+            })
+    }
+
     fn retire_rolling_decode_checkpoint(&mut self, id: EntryId, publication: u64) {
         if self.rolling_checkpoint_referenced(id, publication, None) {
             return;
@@ -4178,10 +4410,23 @@ impl Inner {
         let need =
             super::memory::state_bytes(&self.decoder.config, depth as u64, grid as u64, false)
                 .saturating_add(lineage_bytes(depth, blocks));
-        let Some((idle_victims, victims, _freed)) = self.plan_state_room_victims(seq, need) else {
-            self.prefix_states.counters.refused_room += 1;
-            return;
-        };
+        let retiring_id = self.retirable_rolling_checkpoint(seq).map(|(id, _)| id);
+        let (idle_victims, victims) =
+            match self.plan_state_room_with_live(seq, need, retiring_id, |_, _| true) {
+                StateRoomPlan::Ready {
+                    idle_victims,
+                    victims,
+                    ..
+                } => (idle_victims, victims),
+                StateRoomPlan::RefusedRoom => {
+                    self.prefix_states.counters.refused_room += 1;
+                    return;
+                }
+                StateRoomPlan::RefusedLive => {
+                    self.prefix_states.counters.refused_live += 1;
+                    return;
+                }
+            };
         // `cell` is already allocated in `anonymous_active_memory()` (and
         // preflighted before allocation); verify current live headroom without
         // double-charging `need`.
@@ -4319,46 +4564,34 @@ impl Inner {
         let cell_bytes =
             super::memory::state_bytes(&self.decoder.config, depth as u64, grid as u64, false);
         let need = cell_bytes.saturating_add(lineage_bytes(depth, blocks));
-        let Some((_, victims, freed)) = self.plan_state_room_victims(seq, need) else {
-            self.prefix_states.counters.refused_room += 1;
-            self.telemetry.sync(&self.prefix_states);
-            return false;
+        let retirable = self.retirable_rolling_checkpoint(seq);
+        let retiring_id = retirable.map(|(id, _)| id);
+        let own_retired_for = |victims: &[EntryId]| -> u64 {
+            retirable
+                .filter(|(old_id, _)| !victims.contains(old_id))
+                .map_or(0, |(_, bytes)| bytes)
         };
-        let own_retired = self
-            .prefix_states
-            .decode_tracks
-            .get(&seq)
-            .and_then(|t| t.checkpoint)
-            .and_then(|(old_id, old_pub, _)| {
-                if victims.contains(&old_id)
-                    || self.rolling_checkpoint_referenced(old_id, old_pub, Some(seq))
-                {
-                    return None;
-                }
-                self.prefix_states
-                    .store
-                    .get(old_id)
-                    .filter(|e| {
-                        e.publication() == old_pub
-                            && e.checkpoint()
-                            && e.ram().is_some()
-                            && !self.prefix_states.store.in_use(e.mark())
-                    })
-                    .map(|e| e.state_bytes())
-            })
-            .unwrap_or(0);
         // Check transient MLX active peak (`need`) before allocating `Cell`,
         // while pricing steady-state host and GPU cell growth net of planned
-        // victims and same-turn rolling checkpoint retirement.
-        let total_freed = freed.saturating_add(own_retired);
-        let host_net = need.saturating_sub(total_freed);
-        let cell_net = cell_bytes.saturating_sub(total_freed);
-        if !self.state_fits_live_for_store(need, host_net, cell_net) {
-            self.prefix_states.counters.refused_live += 1;
-            self.telemetry.sync(&self.prefix_states);
-            return false;
+        // RAM victims and same-turn rolling checkpoint retirement.
+        match self.plan_state_room_with_live(seq, need, retiring_id, |victims, ram_freed| {
+            let total_freed = ram_freed.saturating_add(own_retired_for(victims));
+            let host_net = need.saturating_sub(total_freed);
+            let cell_net = cell_bytes.saturating_sub(total_freed);
+            self.state_fits_live_for_store(need, host_net, cell_net)
+        }) {
+            StateRoomPlan::Ready { .. } => true,
+            StateRoomPlan::RefusedRoom => {
+                self.prefix_states.counters.refused_room += 1;
+                self.telemetry.sync(&self.prefix_states);
+                false
+            }
+            StateRoomPlan::RefusedLive => {
+                self.prefix_states.counters.refused_live += 1;
+                self.telemetry.sync(&self.prefix_states);
+                false
+            }
         }
-        true
     }
 
     fn maybe_capture_bf16_decode_checkpoint_with_stride(&mut self, seq: SeqId, stride: usize) {
@@ -5170,6 +5403,7 @@ impl HybridSchedulerBackend for Inner {
         self.abort_scheduled_solo_verify_tree_metal(seq);
         self.end_draft_turn(seq);
         self.open_turns.remove(&seq);
+        self.active_scheduled_seqs.remove(&seq);
         // Defer `close_prefix_turn(seq)` until `finalize_paged_turn` when a
         // Design B BF16 decode track is open OR when `seq` still owns an
         // unconfirmed deferred Metal solo tree commit (so `PrefixDisk::step_now`
@@ -5182,6 +5416,10 @@ impl HybridSchedulerBackend for Inner {
         {
             self.close_prefix_turn(seq);
         }
+    }
+    fn set_active_scheduled_seqs(&mut self, active: &[SeqId]) {
+        self.active_scheduled_seqs.clear();
+        self.active_scheduled_seqs.extend(active.iter().copied());
     }
     fn prefill_slice_already_synchronized(&self) -> bool {
         get_last_prefill_slice_synchronized(self)
@@ -5663,6 +5901,7 @@ impl HybridSchedulerBackend for Inner {
         }
 
         record_base_gpu_stream(Stream::default(DeviceType::Gpu));
+        crate::transformer::paged_kv_cache_adapter::record_base_gpu_stream_if_default();
         self.activate_paged_seq(seq)?;
         let skip_before = self.draft_tap_skip_before_row(seq, Some(source.len()));
         self.decoder.set_hidden_taps_skip_before_row(skip_before);
@@ -5771,6 +6010,7 @@ impl HybridSchedulerBackend for Inner {
                 }
             })()
         };
+        crate::transformer::paged_kv_cache_adapter::record_base_gpu_stream_if_default();
         self.decoder.set_capture_chunk_hidden(prev_capture);
         self.decoder.set_hidden_taps_skip_before_row(None);
         if outcome.is_err() {
@@ -5801,19 +6041,20 @@ impl HybridSchedulerBackend for Inner {
             } else if crate::accelerator::host_has_metal() {
                 // `ResumablePrefill` just ran blocking
                 // `MxArray::eval_arrays_with_context(&completed, "qwen4::decoder::logits")`
-                // on `stream`. Claim synchronization ONLY when:
+                // on `stream` (and, when `metal_paced || direct_identity`,
+                // already checked-synchronized GPU streams inside `prefill.rs`
+                // BEFORE marking KV writes submitted or publishing prefixes).
+                // Claim synchronization ONLY when:
                 // 1. No post-eval async Metal work (`observe_mtp_chunk` or
                 //    `cell_from_caches`) was submitted after `eval`;
                 // 2. Every GDN `LayerCache` state array is already materialized
                 //    (catches unbudgeted non-`DirectIdentity` resumes where
                 //    `bundle_deferred` was `false`);
                 // 3. No unsubmitted pool or SSD KV writes remain; and
-                // 4. `stream` itself plus any distinct GPU streams
-                //    (`Stream::generation()` / `Stream::default(Gpu)`) pass a
-                //    checked synchronize (so a paused non-`DirectIdentity`
-                //    unbudgeted resume whose `prefill.rs` path skipped
-                //    `synchronize_gpu_streams_checked` never misses a failed
-                //    async KV write on `stream`).
+                // 4. Every relevant GPU stream (`stream`, `Stream::generation()`,
+                //    and `Stream::default(Gpu)`) has passed a checked
+                //    synchronize without repeating streams already synchronized
+                //    in `prefill.rs`.
                 let no_pending_writes = self
                     .decoder
                     .paged
@@ -5831,39 +6072,57 @@ impl HybridSchedulerBackend for Inner {
                     .flat_map(super::decoder::LayerCache::arrays)
                     .all(MxArray::is_available);
                 if !post_eval_async_work && no_pending_writes && all_state_available {
-                    // Always checked-synchronize `stream` itself, plus any
-                    // distinct GPU stream (`Stream::generation()` or
-                    // `Stream::default(Gpu)`), propagating errors instead of
-                    // swallowing MLX's one-shot async GPU fault.
                     let default_gpu = Stream::default(DeviceType::Gpu);
                     let thread_gen = Stream::generation();
-                    if let Err(err) =
-                        crate::transformer::paged_kv_cache_adapter::synchronize_stream_checked(
-                            stream,
-                            "qwen4::resumable_prefill::prefill_stream",
-                        )
-                    {
-                        crate::array::clear_cache();
-                        return Err(err);
-                    }
-                    if thread_gen.inner.index != default_gpu.inner.index
-                        && thread_gen.inner.index != stream.inner.index
-                        && let Err(err) =
+                    if !self.decoder.last_resumable_prefill_synced_gpu_streams {
+                        // `prefill.rs` skipped `synchronize_gpu_streams_checked`
+                        // (e.g., unbudgeted non-`DirectIdentity` resume on
+                        // `Stream::generation()`): checked-sync `stream`,
+                        // `thread_gen`, and `default_gpu` now.
+                        if let Err(err) =
                             crate::transformer::paged_kv_cache_adapter::synchronize_stream_checked(
-                                thread_gen,
-                                "qwen4::resumable_prefill::gen_stream",
+                                stream,
+                                "qwen4::resumable_prefill::prefill_stream",
                             )
+                        {
+                            crate::array::clear_cache();
+                            return Err(err);
+                        }
+                        if thread_gen.inner.index != default_gpu.inner.index
+                            && thread_gen.inner.index != stream.inner.index
+                            && let Err(err) =
+                                crate::transformer::paged_kv_cache_adapter::synchronize_stream_checked(
+                                    thread_gen,
+                                    "qwen4::resumable_prefill::gen_stream",
+                                )
+                        {
+                            crate::array::clear_cache();
+                            return Err(err);
+                        }
+                        if stream.inner.index != default_gpu.inner.index
+                            && let Err(err) = crate::array::memory::synchronize_checked(
+                                "qwen4::resumable_prefill::default_stream",
+                            )
+                        {
+                            crate::array::clear_cache();
+                            return Err(err);
+                        }
+                    } else if stream.inner.index != default_gpu.inner.index
+                        && stream.inner.index != thread_gen.inner.index
+                        && default_gpu.inner.index != thread_gen.inner.index
                     {
-                        crate::array::clear_cache();
-                        return Err(err);
-                    }
-                    if stream.inner.index != default_gpu.inner.index
-                        && let Err(err) = crate::array::memory::synchronize_checked(
+                        // `prefill.rs` already ran `synchronize_gpu_streams_checked`
+                        // inside `StreamContext::new(stream)` (which synced
+                        // `thread_gen` and `stream`, plus `BASE_GPU_STREAM` ==
+                        // `default_gpu` when `stream == thread_gen`). Only a
+                        // third distinct GPU stream still needs `default_gpu`
+                        // synced.
+                        if let Err(err) = crate::array::memory::synchronize_checked(
                             "qwen4::resumable_prefill::default_stream",
-                        )
-                    {
-                        crate::array::clear_cache();
-                        return Err(err);
+                        ) {
+                            crate::array::clear_cache();
+                            return Err(err);
+                        }
                     }
                     let threshold = crate::accelerator::metal_cache_clear_threshold_bytes() as u64;
                     crate::array::trim_cache_if_above(threshold, threshold / 2);
@@ -6107,6 +6366,7 @@ impl HybridSchedulerBackend for Inner {
     }
     fn release_scheduled_cache(&mut self, seq: SeqId) -> Result<()> {
         set_last_prefill_slice_synchronized(self, false);
+        self.active_scheduled_seqs.remove(&seq);
         self.prefill_runs.remove(&seq);
         if self.active_seq == Some(seq) {
             let _ = self.decoder.take_prefill_ckpt();
@@ -6269,8 +6529,6 @@ impl HybridSchedulerBackend for Inner {
         }
         self.decoder.clear_tree_commit_failed(seq);
         self.discard_bf16_decode_checkpoint(seq);
-        let _ = self.decoder.pause_taps();
-        self.decoder.clear_rotary_tables();
         self.close_prefix_turn(seq);
         self.reset_draft_lane(seq);
         self.rows.remove(&seq);
@@ -6279,6 +6537,8 @@ impl HybridSchedulerBackend for Inner {
         self.mtp.release(seq);
         self.decoder.clear_gather_block_cache();
         if self.active_seq == Some(seq) {
+            let _ = self.decoder.pause_taps();
+            self.decoder.clear_rotary_tables();
             let _ = self.decoder.take_prefill_ckpt();
             self.decoder.reset();
             self.active_seq = None;
@@ -6451,6 +6711,16 @@ impl Drop for ChatBarrierGuard<'_> {
             self.0.reset_draft_lane(victim);
         }
     }
+}
+
+enum StateRoomPlan {
+    Ready {
+        idle_victims: Vec<SeqId>,
+        victims: Vec<EntryId>,
+        freed: u64,
+    },
+    RefusedRoom,
+    RefusedLive,
 }
 
 enum BarrierHeadroom {

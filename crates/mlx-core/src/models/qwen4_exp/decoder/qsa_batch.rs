@@ -225,6 +225,12 @@ pub struct QsaVerifyTape {
 pub struct VerifyLaneTicket {
     pub(in super::super) base_history_len: usize,
     pub(in super::super) tokens: Vec<u32>,
+    /// Shared `[1, total_rows, 4H]` post-layer hidden tensor + `(row_offset, row_count)`
+    /// span for this lane, mirroring `MetalTreeVerifyTicket::hidden_x` so
+    /// `prepare_commit` lazily slices only row `row_offset + keep - 1`.
+    pub(in super::super) hidden_x: Option<(MxArray, i64, usize)>,
+    /// Eagerly materialized per-row `[1, 1, 4H]` slices, populated only when
+    /// `include_hidden_rows == true` (inline MTP without taps) or in unit tests.
     pub hidden_rows: Vec<MxArray>,
     pub taps: Option<TappedRows>,
     pub(in super::super) gdn_tapes: Vec<Option<GdnVerifyTape>>,
@@ -237,12 +243,74 @@ impl VerifyLaneTicket {
         Self {
             base_history_len,
             tokens,
+            hidden_x: None,
             hidden_rows: Vec::new(),
             taps: None,
             gdn_tapes: (0..layers).map(|_| None).collect(),
             ple_tapes: (0..layers).map(|_| None).collect(),
             qsa_tapes: (0..layers).map(|_| None).collect(),
         }
+    }
+
+    /// Attach the shared wave `[1, total_rows, 4H]` hidden tensor and this lane's
+    /// `[row_offset, row_offset + row_count)` slice range for lazy slicing on commit.
+    pub(in super::super) fn set_hidden_x(
+        &mut self,
+        hidden_x: MxArray,
+        row_offset: i64,
+        row_count: usize,
+    ) {
+        self.hidden_x = Some((hidden_x, row_offset, row_count));
+    }
+
+    /// Test hook: attach the shared `[1, total_rows, 4H]` hidden tensor + per-lane
+    /// `(row_offset, row_count)` span without eagerly materializing `hidden_rows`.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_hidden_x_for_test(&mut self, hidden_x: MxArray, row_offset: i64, row_count: usize) {
+        self.set_hidden_x(hidden_x, row_offset, row_count);
+    }
+
+    fn hidden_row_count(&self) -> usize {
+        self.hidden_rows
+            .len()
+            .max(self.hidden_x.as_ref().map_or(0, |(_, _, count)| *count))
+    }
+
+    /// Return the `[1, 1, 4H]` hidden row at `idx`, reusing `hidden_rows[idx]`
+    /// if already materialized or lazily slicing `hidden_x` at `row_offset + idx`.
+    pub(in super::super) fn hidden_row(&self, idx: usize) -> Result<MxArray> {
+        if let Some(row) = self.hidden_rows.get(idx) {
+            return Ok(row.clone());
+        }
+        if let Some((hidden_x, row_offset, row_count)) = &self.hidden_x
+            && idx < *row_count
+        {
+            let pos = *row_offset + idx as i64;
+            if pos == 0 && hidden_x.shape_at(1)? == 1 {
+                return Ok(hidden_x.clone());
+            }
+            return hidden_x.slice_axis(1, pos, pos + 1);
+        }
+        Err(Error::from_reason(
+            "Qwen4 VerifyLaneTicket missing hidden rows for commit",
+        ))
+    }
+
+    /// Return the contiguous `[1, keep, 4H]` hidden window for `0..keep` from
+    /// `hidden_x` (used if `observe_mtp_window` runs on a ticket without eager
+    /// `hidden_rows`).
+    pub(in super::super) fn hidden_window(&self, keep: usize) -> Result<MxArray> {
+        if let Some((hidden_x, row_offset, row_count)) = &self.hidden_x
+            && keep <= *row_count
+        {
+            if *row_offset == 0 && keep as i64 == hidden_x.shape_at(1)? {
+                return Ok(hidden_x.clone());
+            }
+            return hidden_x.slice_axis(1, *row_offset, *row_offset + keep as i64);
+        }
+        Err(Error::from_reason(
+            "Qwen4 VerifyLaneTicket missing hidden window for commit",
+        ))
     }
 
     /// Test hook: install a `GdnVerifyTape` on `layer` to exercise ticket
@@ -283,6 +351,9 @@ impl VerifyLaneTicket {
                 out.push(arr);
             }
         };
+        if let Some((hidden_x, _, _)) = &self.hidden_x {
+            push(hidden_x);
+        }
         if include_hidden_rows {
             for h in &self.hidden_rows {
                 push(h);
@@ -1087,7 +1158,7 @@ impl VerifyLaneTicket {
                 "Qwen4 VerifyLaneTicket commit exceeds verified rows",
             ));
         }
-        if keep > 0 && self.hidden_rows.len() < keep {
+        if keep > 0 && self.hidden_row_count() < keep {
             return Err(Error::from_reason(
                 "Qwen4 VerifyLaneTicket missing hidden rows for commit",
             ));
@@ -1102,7 +1173,11 @@ impl VerifyLaneTicket {
                 "Qwen4 VerifyLaneTicket layer count mismatch",
             ));
         }
-        let last_chunk_hidden = (keep > 0).then(|| self.hidden_rows[keep - 1].clone());
+        let last_chunk_hidden = if keep > 0 {
+            Some(self.hidden_row(keep - 1)?)
+        } else {
+            None
+        };
         let ratio = config.indexer_compress_ratio.max(1);
         let mut ple_conv = Vec::with_capacity(layers);
         let mut gdn = Vec::with_capacity(layers);

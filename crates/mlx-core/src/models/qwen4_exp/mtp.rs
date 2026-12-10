@@ -211,6 +211,7 @@ enum PendingTarget {
     SingleStep {
         base: Box<DecoderState>,
         after: Box<DecoderState>,
+        hidden: Vec<MxArray>,
     },
     /// Zero-clone speculative verification ticket (`L = 1..=4`, `1..=4` rows/lane).
     /// Applies in-place to the lane's settled pre-wave `DecoderState` on `commit_mtp`.
@@ -220,7 +221,6 @@ enum PendingTarget {
 struct Pending {
     target: PendingTarget,
     base_pos: usize,
-    hidden: Vec<MxArray>,
     tokens: Vec<u32>,
     taps: Option<super::decoder::TappedRows>,
     logits: MxArray,
@@ -1363,9 +1363,9 @@ impl Inner {
                                 target: PendingTarget::SingleStep {
                                     base: Box::new(base),
                                     after: Box::new(after_state),
+                                    hidden,
                                 },
                                 base_pos,
-                                hidden,
                                 tokens: row.tokens.clone(),
                                 taps,
                                 logits: logits.clone(),
@@ -1441,7 +1441,6 @@ impl Inner {
                             Error::from_reason("Qwen4 verify_lanes did not produce a lane ticket")
                         })?;
                         let base_pos = ticket.base_history_len;
-                        let hidden = ticket.hidden_rows.clone();
                         let taps = ticket.taps.take();
                         self.rows.insert(lane.seq, lane.state);
                         self.mtp.pending.insert(
@@ -1449,7 +1448,6 @@ impl Inner {
                             Pending {
                                 target: PendingTarget::Ticket(ticket),
                                 base_pos,
-                                hidden,
                                 tokens: row.tokens.clone(),
                                 taps,
                                 logits: logits.clone(),
@@ -1503,7 +1501,6 @@ impl Inner {
                         Error::from_reason("Qwen4 verify_lanes did not produce a lane ticket")
                     })?;
                     let base_pos = ticket.base_history_len;
-                    let hidden = ticket.hidden_rows.clone();
                     let taps = ticket.taps.take();
                     self.rows.insert(lane.seq, lane.state);
                     self.mtp.pending.insert(
@@ -1511,7 +1508,6 @@ impl Inner {
                         Pending {
                             target: PendingTarget::Ticket(ticket),
                             base_pos,
-                            hidden,
                             tokens: row.tokens.clone(),
                             taps,
                             logits: batch_logits.clone(),
@@ -1701,16 +1697,25 @@ impl Inner {
                     Error::from_reason("Qwen4 verifier commit has no transaction")
                 })?;
                 let base_pos = pending.base_pos;
-                match (pending.target, prepared_ticket) {
-                    (PendingTarget::SingleStep { base, after }, None) => {
+                let observe_source = match (pending.target, prepared_ticket) {
+                    (
+                        PendingTarget::SingleStep {
+                            base,
+                            after,
+                            hidden,
+                        },
+                        None,
+                    ) => {
                         let state = if row.keep == 0 { *base } else { *after };
                         self.decoder.restore_state(state);
+                        (Some(hidden), None)
                     }
-                    (PendingTarget::Ticket(_), Some(prepared)) => {
+                    (PendingTarget::Ticket(ticket), Some(prepared)) => {
                         prepared.apply_to_decoder(&mut self.decoder);
+                        (None, Some(ticket))
                     }
                     _ => unreachable!("Qwen4 pending target changed during commit_mtp"),
-                }
+                };
                 self.sync_saved_history_from_decoder();
                 if let Some((boundary, cell)) = boundary_capture {
                     self.store_bf16_decode_checkpoint(row.seq_id, boundary, cell);
@@ -1742,11 +1747,32 @@ impl Inner {
                         .copy_history
                         .note_verify_result(proposed_extra, row.keep);
                 }
-                self.observe_mtp(
-                    row.seq_id,
-                    &pending.tokens[..row.keep],
-                    &pending.hidden[..row.keep],
-                )
+                match observe_source {
+                    (Some(hidden), None) => self.observe_mtp(
+                        row.seq_id,
+                        &pending.tokens[..row.keep],
+                        &hidden[..row.keep],
+                    ),
+                    (None, Some(ticket)) => {
+                        if row.keep == 0 || !self.mtp_tracking(row.seq_id) {
+                            self.observe_mtp(row.seq_id, &[], &[])
+                        } else if !ticket.hidden_rows.is_empty() {
+                            self.observe_mtp(
+                                row.seq_id,
+                                &pending.tokens[..row.keep],
+                                &ticket.hidden_rows[..row.keep],
+                            )
+                        } else {
+                            let window = ticket.hidden_window(row.keep)?;
+                            self.observe_mtp_window(
+                                row.seq_id,
+                                &pending.tokens[..row.keep],
+                                &window,
+                            )
+                        }
+                    }
+                    _ => unreachable!("Qwen4 observe_source variant mismatch"),
+                }
             })());
         }
         // Safety net: ensure no pending verify timer leaks if all rows errored
