@@ -10488,7 +10488,7 @@ impl PagedKVCacheAdapter {
         extra_keys_per_block: &[Vec<u64>],
         cache_salt: u64,
         expected_hashes: &[u64],
-    ) -> Result<bool, String> {
+    ) -> Result<mlx_paged_attn::ChainRegistration, String> {
         const OP: &str = "register_committed_blocks_with_chain";
         self.bind_request_cache_salt(cache_salt, OP)?;
         self.ensure_aux_prefix_primed(OP)?;
@@ -10510,7 +10510,7 @@ impl PagedKVCacheAdapter {
         }
         let blocks = upto_tokens / block_size;
         if blocks == 0 {
-            return Ok(true);
+            return Ok(mlx_paged_attn::ChainRegistration::Registered { all_owned: true });
         }
         let required_tokens = blocks
             .checked_mul(block_size)

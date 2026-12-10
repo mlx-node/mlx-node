@@ -63,10 +63,10 @@ fn register_committed_blocks_incremental(
     extra_keys: &[Vec<u64>],
     salt: u64,
     chain: &[u64],
-) -> bool {
+) -> mlx_paged_attn::ChainRegistration {
     adapter
         .register_committed_blocks_with_chain(row, extra_keys, salt, chain)
-        .unwrap_or(false)
+        .unwrap_or(mlx_paged_attn::ChainRegistration::Rejected)
 }
 
 /// Test hook: returns `true` iff `crate::cache_limit::pool_growth_lock()` is
@@ -3565,16 +3565,18 @@ impl Inner {
         host.available().saturating_add(cache_bytes) >= floor.saturating_add(host_net)
     }
 
-    /// Read-only room + live-memory check for a state of `row` rows. Counts
-    /// refusals (`refused_room` / `refused_live`) without evicting any idle
-    /// peer row or RAM state. `extra_staging` is any transient host read-staging
-    /// buffer required while a background state write holds `lane.staging`.
-    fn plan_room_for_state(
+    /// Read-only room + live-memory check for a state of `row` rows. When
+    /// `record_refusal` is `true`, counts refusals (`refused_room` /
+    /// `refused_live`) without evicting any idle peer row or RAM state.
+    /// `extra_staging` is any transient host read-staging buffer required while
+    /// a background state write holds `lane.staging`.
+    fn plan_room_for_state_checked(
         &mut self,
         seq: SeqId,
         row: usize,
         is_media: bool,
         extra_staging: u64,
+        record_refusal: bool,
     ) -> Option<u64> {
         use crate::models::qwen3_5::dflash2_state::store::lineage_bytes;
         let grid = self.decoder.prefill_slice_size();
@@ -3594,11 +3596,15 @@ impl Inner {
         }) {
             StateRoomPlan::Ready { .. } => Some(need),
             StateRoomPlan::RefusedRoom => {
-                self.prefix_states.counters.refused_room += 1;
+                if record_refusal {
+                    self.prefix_states.counters.refused_room += 1;
+                }
                 None
             }
             StateRoomPlan::RefusedLive => {
-                self.prefix_states.counters.refused_live += 1;
+                if record_refusal {
+                    self.prefix_states.counters.refused_live += 1;
+                }
                 None
             }
         }
@@ -3665,7 +3671,32 @@ impl Inner {
             let extra_staging = self.disk.as_mut().map_or(0, |d| {
                 d.read_staging_extra_bytes(&mut self.prefix_states.store)
             });
-            let need = self.plan_room_for_state(seq, row, expected_cell_media, extra_staging)?;
+            let (need, overflow_budget) = if extra_staging > 0 {
+                if let Some(need) = self.plan_room_for_state_checked(
+                    seq,
+                    row,
+                    expected_cell_media,
+                    extra_staging,
+                    false,
+                ) {
+                    (need, extra_staging)
+                } else {
+                    // Overflow staging does not fit right now: fall back to
+                    // checking retained `need` alone and passing
+                    // `overflow_budget = 0` so `read_state` waits up to
+                    // `SLOT_WAIT` for `lane.staging` without allocating an
+                    // unbudgeted second buffer.
+                    (
+                        self.plan_room_for_state_checked(seq, row, expected_cell_media, 0, true)?,
+                        0,
+                    )
+                }
+            } else {
+                (
+                    self.plan_room_for_state_checked(seq, row, expected_cell_media, 0, true)?,
+                    0,
+                )
+            };
             let read = self.disk.as_mut()?.read_state(
                 &mut self.prefix_states.store,
                 key,
@@ -3674,7 +3705,7 @@ impl Inner {
                 &segments,
                 (self.decoder.caches.len(), grid, self.has_mtp),
                 need.saturating_mul(2).saturating_add(1 << 20),
-                extra_staging,
+                overflow_budget,
             );
             let cell = match read {
                 super::prefix_disk::Read::Cell(cell) => cell,
@@ -3990,7 +4021,7 @@ impl Inner {
         } else {
             None
         };
-        {
+        let all_owned = {
             let Some(adapter) = self.decoder.paged.as_mut() else {
                 return false;
             };
@@ -3998,19 +4029,21 @@ impl Inner {
             let Some(turn) = states.turns.get_mut(&seq) else {
                 return false;
             };
-            let registered = register_committed_blocks_incremental(
+            match register_committed_blocks_incremental(
                 adapter,
                 row,
                 &turn.keys[..blocks],
                 turn.salt,
                 &turn.chain[..blocks],
-            );
-            if !registered {
-                states.counters.refused_register += 1;
-                turn.canonical = false;
-                return false;
+            ) {
+                mlx_paged_attn::ChainRegistration::Registered { all_owned } => all_owned,
+                mlx_paged_attn::ChainRegistration::Rejected => {
+                    states.counters.refused_register += 1;
+                    turn.canonical = false;
+                    return false;
+                }
             }
-        }
+        };
         // Commit point: room, live headroom, draft/media capture, and KV block
         // registration all succeeded, so evict only the planned minimal idle
         // rows and RAM states now.
@@ -4018,7 +4051,12 @@ impl Inner {
         for id in victims {
             self.prefix_states.release(id);
         }
-        let defer_top_up = self.defer_active_disk_top_up();
+        // Only defer `disk.top_up` when the active turn owns every canonical
+        // physical block in `0..blocks` (`all_owned`). On a duplicate cold
+        // prefill hitting another request's canonical blocks (`!all_owned`),
+        // run `disk.top_up` immediately so cache-only canonical pages cannot
+        // be evicted before queuing.
+        let defer_top_up = self.defer_active_disk_top_up() && all_owned;
         let states = &mut self.prefix_states;
         let Some(turn) = states.turns.get_mut(&seq) else {
             return false;
@@ -4194,6 +4232,10 @@ impl Inner {
     /// (`prefillMs`) until turn close (`close_prefix_turn_with_final`), idle
     /// (`tick_state_disk`), or shutdown (`flush_points` / `dispose`).
     fn defer_active_disk_top_up(&self) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(defer) = self.prefix_states.defer_top_up_override {
+            return defer && (!self.open_turns.is_empty() || self.exclusive_turn);
+        }
         !cfg!(any(test, feature = "test-hooks"))
             && (crate::accelerator::host_has_metal() || super::cuda_qwen4_fast_enabled())
             && (!self.open_turns.is_empty() || self.exclusive_turn)
@@ -4458,6 +4500,7 @@ impl Inner {
             }
             let registered = self.decoder.paged.as_mut().is_some_and(|adapter| {
                 register_committed_blocks_incremental(adapter, depth, &keys, track.salt, &chain)
+                    .is_registered()
             });
             if !registered {
                 self.prefix_states.counters.refused_register += 1;
@@ -4510,7 +4553,8 @@ impl Inner {
                 return;
             };
             let registered =
-                register_committed_blocks_incremental(adapter, depth, &keys, track.salt, &chain);
+                register_committed_blocks_incremental(adapter, depth, &keys, track.salt, &chain)
+                    .is_registered();
             if !registered {
                 self.prefix_states.counters.refused_register += 1;
                 return;
@@ -4760,6 +4804,7 @@ impl Inner {
         };
         let registered = self.decoder.paged.as_mut().is_some_and(|adapter| {
             register_committed_blocks_incremental(adapter, depth, &extra_keys, salt, &chain)
+                .is_registered()
         });
         if !registered {
             self.retire_rolling_decode_checkpoint(cp_id, cp_pub);

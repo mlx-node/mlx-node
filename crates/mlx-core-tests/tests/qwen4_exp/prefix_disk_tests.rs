@@ -4724,6 +4724,11 @@ fn read_state_does_not_stall_behind_inflight_state_write() {
         cached, 96,
         "SSD restore must succeed while a background state write holds staging"
     );
+    assert_eq!(
+        disk(&inner).overflow_read_allocs(),
+        1,
+        "overflow read staging must be used when need + extra_staging fits"
+    );
     assert_eq!(count(&inner.telemetry.disk_restored), 1);
     assert!(
         elapsed < Duration::from_secs(1),
@@ -4737,10 +4742,16 @@ fn read_state_does_not_stall_behind_inflight_state_write() {
 }
 
 /// While a background state write holds `lane.staging` in flight, `stage_resume_from_disk`
-/// must charge the transient overflow read-staging buffer (`extra_staging`) against BOTH
-/// `state_room` and live host headroom — refusing cleanly and keeping the SSD entry intact
-/// when `need` fits but `need + extra_staging` does not — and succeed matching cold logits
-/// under the exact same tight limits once the writer finishes and returns `lane.staging`.
+/// checks `need + extra_staging` against `state_room` and live host headroom without
+/// recording a refusal; when overflow staging does not fit but retained `need` does,
+/// it falls back to `overflow_budget = 0` so `read_state` never allocates an unbudgeted
+/// second buffer and instead waits up to `slot_wait` for `lane.staging`:
+/// - When the writer stays stalled past a short `slot_wait`, both tight `state_room`
+///   and tight live host headroom return `Busy` cleanly with 0 overflow allocations,
+///   preserving P1 intact on SSD and leaving P2 un-evicted.
+/// - When the writer finishes within normal `slot_wait`, the exact same tight limits
+///   reclaim `lane.staging` with 0 overflow allocations, restore P1 cleanly, and match
+///   cold logits.
 #[test]
 fn ssd_restore_charges_overflow_read_staging_against_live_headroom_and_state_room() {
     use mlx_core::models::qwen3_5::dflash2_state::store::lineage_bytes;
@@ -4779,7 +4790,6 @@ fn ssd_restore_charges_overflow_read_staging_against_live_headroom_and_state_roo
         .get(p1_id)
         .expect("durable state must remain disk-only after RAM release");
     assert!(demoted.ram().is_none() && demoted.disk().is_some());
-    let disk_only_bytes = inner.prefix_states.bytes();
 
     // 2. Stall the writer and trigger Turn 2's state write so it claims
     //    `lane.staging` in flight. Release Turn 2's row so no parked idle row
@@ -4829,8 +4839,13 @@ fn ssd_restore_charges_overflow_read_staging_against_live_headroom_and_state_roo
     let live_need = need + extra_staging;
     let b = fork(&a, 98, 110, 3);
 
+    // Shorten `slot_wait` so the stalled-writer `Busy` path stays fast.
+    disk(&inner).set_slot_wait(Duration::from_millis(25));
+
     // 3a. Tighten `state_room` so retained `need` fits alongside pinned in-flight
     //     P2 (`!copy.landed` is non-evictable), but `need + extra_staging` does NOT.
+    //     Preflight falls back to `overflow_budget = 0`: 0 overflow allocations,
+    //     `Busy` after `slot_wait`, P1 SSD intact, P2 NOT evicted.
     let saved_budget = inner.memory_plan.dynamic_budget_bytes;
     let room_for_need = inner.prefix_states.bytes() + need;
     assert!(
@@ -4852,26 +4867,30 @@ fn ssd_restore_charges_overflow_read_staging_against_live_headroom_and_state_roo
 
     let refused_room_before = inner.prefix_states.counters.refused_room;
     let refused_live_before = inner.prefix_states.counters.refused_live;
-    let prefix_room_refused = inner.prime_prefix_state(&b, true, 32, &[], 0).unwrap();
+    let prefix_room_busy = inner.prime_prefix_state(&b, true, 32, &[], 0).unwrap();
     assert_eq!(
-        prefix_room_refused.cached, 0,
-        "state_room must refuse SSD restore when need + extra_staging exceeds room"
+        prefix_room_busy.cached, 0,
+        "tight state_room with stalled writer must return Busy after slot_wait"
     );
     assert_eq!(
-        inner.prefix_states.counters.refused_room,
-        refused_room_before + 1,
-        "overflow staging room refusal must bump refused_room"
+        disk(&inner).overflow_read_allocs(),
+        0,
+        "tight state_room fallback must pass overflow_budget = 0 (0 overflow allocations)"
+    );
+    assert_eq!(
+        inner.prefix_states.counters.refused_room, refused_room_before,
+        "zero-budget fallback must not record refused_room when retained `need` fits"
     );
     assert_eq!(
         inner.prefix_states.counters.refused_live, refused_live_before,
-        "room refusal must not bump refused_live"
+        "zero-budget fallback must not record refused_live"
     );
     assert_eq!(count(&inner.telemetry.disk_restored), 0);
     let p1_after_room = inner
         .prefix_states
         .store
         .get(p1_id)
-        .expect("P1 must stay in store after room refusal");
+        .expect("P1 must stay in store after Busy");
     assert!(p1_after_room.ram().is_none() && p1_after_room.disk().is_some());
     assert!(disk(&inner).entry_ssd_intact(p1_after_room));
     assert!(
@@ -4880,7 +4899,7 @@ fn ssd_restore_charges_overflow_read_staging_against_live_headroom_and_state_roo
             .store
             .get(p2_id)
             .is_some_and(|e| e.ram().is_some()),
-        "room refusal must not evict P2"
+        "Busy must not evict P2"
     );
 
     inner.memory_plan.dynamic_budget_bytes = saved_budget;
@@ -4889,6 +4908,8 @@ fn ssd_restore_charges_overflow_read_staging_against_live_headroom_and_state_roo
 
     // 3b. Restore full `state_room`, then tighten live host headroom to
     //     `floor + need` so `need` fits, but `need + extra_staging` does NOT.
+    //     Preflight again falls back to `overflow_budget = 0`: 0 overflow
+    //     allocations, `Busy` after `slot_wait`, P1 SSD intact, P2 NOT evicted.
     let base_host = memory::fixture_host();
     let floor = if inner.decoder.weights.plan.use_direct_turn_floor() {
         memory::DIRECT_TURN_FLOOR
@@ -4915,27 +4936,31 @@ fn ssd_restore_charges_overflow_read_staging_against_live_headroom_and_state_roo
             !inner.state_fits_live_for_store(live_need, live_need, cell_bytes),
             "tight_host must reject `need + extra_staging`"
         );
-        let prefix_live_refused = inner.prime_prefix_state(&b, true, 32, &[], 0).unwrap();
+        let prefix_live_busy = inner.prime_prefix_state(&b, true, 32, &[], 0).unwrap();
         assert_eq!(
-            prefix_live_refused.cached, 0,
-            "tight_host must refuse SSD restore while in-flight write requires overflow staging"
+            prefix_live_busy.cached, 0,
+            "tight_host with stalled writer must return Busy after slot_wait"
         );
     }
     assert_eq!(
-        inner.prefix_states.counters.refused_live,
-        refused_live_after_3a + 1,
-        "overflow staging live refusal must bump refused_live"
+        disk(&inner).overflow_read_allocs(),
+        0,
+        "tight_host fallback must pass overflow_budget = 0 (0 overflow allocations)"
+    );
+    assert_eq!(
+        inner.prefix_states.counters.refused_live, refused_live_after_3a,
+        "zero-budget fallback must not record refused_live when retained `need` fits"
     );
     assert_eq!(
         inner.prefix_states.counters.refused_room, refused_room_after_3a,
-        "live refusal must not bump refused_room"
+        "zero-budget fallback must not record refused_room"
     );
     assert_eq!(count(&inner.telemetry.disk_restored), 0);
     let p1_after_live = inner
         .prefix_states
         .store
         .get(p1_id)
-        .expect("P1 must stay in store after live refusal");
+        .expect("P1 must stay in store after Busy");
     assert!(p1_after_live.ram().is_none() && p1_after_live.disk().is_some());
     assert!(disk(&inner).entry_ssd_intact(p1_after_live));
     assert!(
@@ -4944,55 +4969,48 @@ fn ssd_restore_charges_overflow_read_staging_against_live_headroom_and_state_roo
             .store
             .get(p2_id)
             .is_some_and(|e| e.ram().is_some()),
-        "live refusal must not evict P2"
+        "Busy must not evict P2"
     );
     inner.release_scheduled_cache(4).unwrap();
     inner.release_scheduled_recurrent_for(4);
 
-    // 4. Release the stalled writer and let Turn 2 land so `lane.staging`
-    //    returns (`extra_staging == 0`). Now the exact same tight host headroom
-    //    and a `state_room` that still rejects `need + extra_staging` both
-    //    succeed cleanly and match cold logits.
-    release.send(()).unwrap();
-    settle(&mut inner);
-
-    // P2 is now durable on SSD, so evicting P2 leaves both P1 and P2 lineages.
-    let settled_room_for_need = disk_only_bytes * 2 + need;
-    assert!(
-        inner
-            .prefix_states
-            .room_for(settled_room_for_need, need)
-            .is_some(),
-        "settled_room_for_need must fit retained `need` once P2 is durable"
-    );
-    assert!(
-        inner
-            .prefix_states
-            .room_for(settled_room_for_need, live_need)
-            .is_none(),
-        "settled_room_for_need must still reject `need + extra_staging`"
-    );
-
+    // 4. Restore normal `slot_wait` (2 s) and keep BOTH tight `state_room`
+    //    (`room_for_need`) AND tight live host headroom (`tight_host`) while
+    //    the writer is STILL stalled, releasing it from a background thread
+    //    after ~50 ms. `read_state` waits with `overflow_budget = 0`, reclaims
+    //    `lane.staging` with 0 overflow allocations, restores P1, and matches
+    //    cold logits.
+    disk(&inner).set_slot_wait(Duration::from_secs(2));
     inner.activate_paged_seq(5).unwrap();
     let cur_room = inner.state_room();
-    assert!(cur_room >= settled_room_for_need);
-    inner.memory_plan.dynamic_budget_bytes -= cur_room - settled_room_for_need;
-    assert_eq!(inner.state_room(), settled_room_for_need);
+    assert!(cur_room >= room_for_need);
+    inner.memory_plan.dynamic_budget_bytes -= cur_room - room_for_need;
+    assert_eq!(inner.state_room(), room_for_need);
 
     let refused_room_before_restore = inner.prefix_states.counters.refused_room;
     let refused_live_before_restore = inner.prefix_states.counters.refused_live;
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = release.send(());
+    });
     let prefix = {
         let _ignore = memory::scoped_ignore_other_apps_host_memory(false);
         let _tight = memory::scoped_test_host(tight_host);
         mlx_core::array::clear_cache();
         inner.prime_prefix_state(&b, true, 32, &[], 0).unwrap()
     };
+    releaser.join().unwrap();
     inner.memory_plan.dynamic_budget_bytes = saved_budget;
 
     let cached = mlx_core::engine::backend::PagedPrefix::effective_cached_prefix_len(&prefix);
     assert_eq!(
         cached, row,
-        "SSD restore must succeed under tight limits once writer returns lane.staging"
+        "SSD restore must succeed via lane.staging when writer finishes within slot_wait under tight limits"
+    );
+    assert_eq!(
+        disk(&inner).overflow_read_allocs(),
+        0,
+        "reclaiming lane.staging under zero-budget fallback must perform 0 overflow allocations"
     );
     assert_eq!(count(&inner.telemetry.disk_restored), 1);
     assert_eq!(
@@ -5008,5 +5026,102 @@ fn ssd_restore_charges_overflow_read_staging_against_live_headroom_and_state_roo
         .unwrap();
     assert_eq!(f32s(&logits), cold_logits_on(reuse_inner(), &b));
     finish(&mut inner);
+    settle(&mut inner);
+}
+
+/// Under deferred `disk.top_up` mode, `publish_prefix_point` may only defer
+/// synchronous D2H KV block queuing when the active turn owns every canonical
+/// physical block in `0..blocks` (`all_owned == true`). A duplicate cold
+/// prefill that hits another request's canonical cached physical blocks
+/// (`all_owned == false`) must run `disk.top_up` immediately while the turn is
+/// still open so cache-only canonical pages cannot be evicted before queuing.
+#[test]
+fn duplicate_cold_prefill_runs_disk_top_up_immediately_under_deferred_mode() {
+    let _host = memory::scoped_fixture_host();
+    let root = Root::new();
+    let mut inner = on_disk_with(reuse_inner(), &root, "fixture", (64, 0));
+    if inner
+        .decoder
+        .paged
+        .as_ref()
+        .unwrap()
+        .layer_kv_pool()
+        .is_all_shared()
+    {
+        return;
+    }
+    disk(&inner).hold(true);
+    inner.prefix_states.defer_top_up_override = Some(true);
+
+    // 1. Fresh cold prefill owns all canonical blocks (`all_owned == true`):
+    //    `disk.top_up` stays deferred until turn close.
+    let a = prompt(68, 1);
+    inner.scheduled_turn_opened(1);
+    let (cached1, _) = turn(&mut inner, 1, &a);
+    assert_eq!(cached1, 0);
+    assert_eq!(
+        count(&inner.telemetry.owed),
+        0,
+        "fresh cold prefill owns all canonical blocks so defer_top_up must defer disk.top_up"
+    );
+    finish(&mut inner);
+    inner.scheduled_turn_closed(1);
+    assert!(
+        count(&inner.telemetry.owed) >= 2,
+        "closing Turn 1 must flush deferred disk.top_up"
+    );
+
+    // Discard queued KV writes (keeping SSD empty) and drop Turn 1's RAM state
+    // and sequence while leaving Turn 1's canonical blocks B0..B1 resident in
+    // `prefix_cache` (ref_count == 1).
+    disk(&inner).discard_queue();
+    assert_eq!(count(&inner.telemetry.owed), 0);
+    let turn1_ids: Vec<_> = inner
+        .prefix_states
+        .store
+        .entries()
+        .map(|e| e.id())
+        .collect();
+    for id in turn1_ids {
+        inner.prefix_states.release(id);
+    }
+    inner.release_scheduled_cache(1).unwrap();
+    inner.release_scheduled_recurrent_for(1);
+
+    // 2. Duplicate cold prefill on the same prompt hits Turn 1's canonical
+    //    physical blocks (`all_owned == false`): MUST run `disk.top_up`
+    //    immediately during prefill while the turn is still open.
+    inner.scheduled_turn_opened(2);
+    let (cached2, _) = turn(&mut inner, 2, &a);
+    assert_eq!(cached2, 0);
+    assert!(
+        count(&inner.telemetry.owed) >= 2,
+        "duplicate cold prefill (!all_owned) must run disk.top_up immediately even under deferred mode"
+    );
+    finish(&mut inner);
+    inner.scheduled_turn_closed(2);
+    disk(&inner).discard_queue();
+    assert_eq!(count(&inner.telemetry.owed), 0);
+
+    // 3. Normal prefix-hit continuation attaches the canonical blocks B0..B1
+    //    and allocates owned tail block B2 (`all_owned == true`): `disk.top_up`
+    //    must again be deferred while the turn is open.
+    let c = fork(&a, 66, 100, 3);
+    inner.scheduled_turn_opened(3);
+    let (cached3, _) = turn(&mut inner, 3, &c);
+    assert_eq!(cached3, 64);
+    assert_eq!(
+        count(&inner.telemetry.owed),
+        0,
+        "prefix-hit continuation owns all canonical blocks so defer_top_up must defer disk.top_up"
+    );
+    finish(&mut inner);
+    inner.scheduled_turn_closed(3);
+    assert!(
+        count(&inner.telemetry.owed) > 0,
+        "closing Turn 3 must flush deferred disk.top_up"
+    );
+
+    disk(&inner).hold(false);
     settle(&mut inner);
 }

@@ -920,6 +920,8 @@ pub struct States {
     #[cfg(any(test, feature = "test-hooks"))]
     pub room_override: Option<u64>,
     #[cfg(any(test, feature = "test-hooks"))]
+    pub defer_top_up_override: Option<bool>,
+    #[cfg(any(test, feature = "test-hooks"))]
     pub prune_checked_entries: u64,
 }
 
@@ -945,6 +947,8 @@ impl States {
             min_anchor_tokens: crate::tools::inkling::MIN_STRUCTURAL_PREFIX_BREAKPOINT_TOKENS,
             #[cfg(any(test, feature = "test-hooks"))]
             room_override: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            defer_top_up_override: None,
             #[cfg(any(test, feature = "test-hooks"))]
             prune_checked_entries: 0,
         }

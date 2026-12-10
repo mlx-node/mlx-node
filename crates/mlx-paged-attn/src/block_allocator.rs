@@ -71,6 +71,31 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// Outcome of [`BlockAllocator::cache_full_blocks_with_chain`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainRegistration {
+    /// A block digest disagreed with `expected_hashes` or collided with an
+    /// existing cache entry whose identity did not match; registration aborted
+    /// without caching any suffix block.
+    Rejected,
+    /// Every block in `0..blocks.len()` is present in the prefix cache with
+    /// verified identity matching `expected_hashes[..blocks.len()]`.
+    ///
+    /// `all_owned` is `true` iff every canonical cached entry points to the
+    /// exact physical block owned by the caller (`entry.block.block_id ==
+    /// blocks[n].block_id`). When `false`, at least one block hit an existing
+    /// canonical physical block from another request (duplicate cold-prefill),
+    /// so the caller's own block table does not pin that canonical page.
+    Registered { all_owned: bool },
+}
+
+impl ChainRegistration {
+    /// Returns `true` iff every block in the chain was verified and registered.
+    pub fn is_registered(self) -> bool {
+        matches!(self, Self::Registered { .. })
+    }
+}
+
 /// Fast, zero-dependency integer hasher for `u32` / `u64` keys in
 /// [`BlockAllocator`].
 ///
@@ -1703,8 +1728,12 @@ impl BlockAllocator {
     ///   identity; otherwise returns `Ok(false)` immediately without registering
     ///   any suffix block.
     ///
-    /// Returns `Ok(true)` iff every block in `0..blocks.len()` is present in the
-    /// prefix cache with verified identity matching `expected_hashes[..blocks.len()]`.
+    /// Returns `Ok(ChainRegistration::Registered { all_owned })` iff every
+    /// block in `0..blocks.len()` is present in the prefix cache with verified
+    /// identity matching `expected_hashes[..blocks.len()]`, where `all_owned`
+    /// is `true` iff every canonical entry matches the caller's own physical
+    /// `block_id`. Returns `Ok(ChainRegistration::Rejected)` on any digest
+    /// mismatch or colliding entry without registering any suffix block.
     pub fn cache_full_blocks_with_chain(
         &mut self,
         token_ids: &[u32],
@@ -1713,7 +1742,7 @@ impl BlockAllocator {
         keys: PrefixKeys<'_>,
         cache_salt: u64,
         expected_hashes: &[u64],
-    ) -> Result<bool, &'static str> {
+    ) -> Result<ChainRegistration, &'static str> {
         if block_size == 0 {
             return Err("block_size must be > 0");
         }
@@ -1735,6 +1764,7 @@ impl BlockAllocator {
             return Err("extra_keys_per_block shorter than blocks");
         }
 
+        let mut all_owned = true;
         let mut previous_block_hash: u64 = 0;
         for (n, block) in blocks.iter().enumerate() {
             let start = n * block_size_us;
@@ -1753,6 +1783,7 @@ impl BlockAllocator {
             {
                 let same_block = entry.block.block_id == block.block_id;
                 if !same_block {
+                    all_owned = false;
                     self.touch(expected_hash);
                 }
                 previous_block_hash = expected_hash;
@@ -1761,7 +1792,7 @@ impl BlockAllocator {
 
             let block_hash = hash_block(block_tokens, parent_hash, extra_keys, cache_salt, n);
             if block_hash != expected_hash {
-                return Ok(false);
+                return Ok(ChainRegistration::Rejected);
             }
             if !self.register_prefix(Arc::clone(block), block_hash) {
                 if self.prefix_identity_matches(
@@ -1772,10 +1803,17 @@ impl BlockAllocator {
                     cache_salt,
                     n,
                 ) {
+                    if self
+                        .prefix_cache
+                        .get(&block_hash)
+                        .is_none_or(|entry| entry.block.block_id != block.block_id)
+                    {
+                        all_owned = false;
+                    }
                     self.touch(block_hash);
                 } else {
                     // Collision — abort immediately without registering any suffix.
-                    return Ok(false);
+                    return Ok(ChainRegistration::Rejected);
                 }
             } else {
                 self.remember_prefix_identity(
@@ -1789,7 +1827,7 @@ impl BlockAllocator {
             }
             previous_block_hash = block_hash;
         }
-        Ok(true)
+        Ok(ChainRegistration::Registered { all_owned })
     }
 
     /// Incrementally register full blocks starting from `out_hashes.len()`
@@ -5580,7 +5618,7 @@ mod tests {
                 0,
                 &hashes[..2],
             ),
-            Ok(true)
+            Ok(ChainRegistration::Registered { all_owned: true })
         );
         assert!(allocator.is_cached(h0));
         assert!(allocator.is_cached(h1));
@@ -5607,7 +5645,7 @@ mod tests {
                 0,
                 &hashes,
             ),
-            Ok(false)
+            Ok(ChainRegistration::Rejected)
         );
         assert!(
             !allocator.is_cached(h2),
@@ -5634,7 +5672,7 @@ mod tests {
                 0,
                 &hashes,
             ),
-            Ok(false)
+            Ok(ChainRegistration::Rejected)
         );
         assert!(!allocator.is_cached(h2));
         assert!(!allocator.block_hashes.contains_key(&b2.block_id));
@@ -5647,7 +5685,7 @@ mod tests {
         let hashes = chain_hashes(&tokens, 4, &[], 0);
         let [h0, h1, h2, h3] = [hashes[0], hashes[1], hashes[2], hashes[3]];
 
-        // 1. Incremental extension: 0..2 then 0..3.
+        // 1. Incremental extension: 0..2 then 0..3 (owned blocks -> all_owned == true).
         let b0 = allocator.allocate().unwrap();
         let b1 = allocator.allocate().unwrap();
         let b2 = allocator.allocate().unwrap();
@@ -5660,7 +5698,7 @@ mod tests {
                 0,
                 &hashes[..2],
             ),
-            Ok(true)
+            Ok(ChainRegistration::Registered { all_owned: true })
         );
         assert!(allocator.is_cached(h0));
         assert!(allocator.is_cached(h1));
@@ -5675,14 +5713,15 @@ mod tests {
                 0,
                 &hashes[..3],
             ),
-            Ok(true)
+            Ok(ChainRegistration::Registered { all_owned: true })
         );
         assert!(allocator.is_cached(h2));
         assert_eq!(b0.get_ref_count(), 2);
         assert_eq!(b1.get_ref_count(), 2);
         assert_eq!(b2.get_ref_count(), 2);
 
-        // 2. Duplicate cold-prefill replay on distinct physical blocks + new suffix b3.
+        // 2. Duplicate cold-prefill replay on distinct physical blocks + new suffix b3
+        //    must report all_owned == false (canonical entries h0..h2 belong to b0..b2).
         let r0 = allocator.allocate().unwrap();
         let r1 = allocator.allocate().unwrap();
         let r2 = allocator.allocate().unwrap();
@@ -5705,7 +5744,7 @@ mod tests {
                 0,
                 &hashes,
             ),
-            Ok(true)
+            Ok(ChainRegistration::Registered { all_owned: false })
         );
         assert_eq!(allocator.cached_block(h0).unwrap().block_id, b0.block_id);
         assert_eq!(allocator.cached_block(h1).unwrap().block_id, b1.block_id);
@@ -5719,7 +5758,26 @@ mod tests {
         assert_eq!(r2.get_ref_count(), 1);
         assert_eq!(r3.get_ref_count(), 2);
 
-        // 3. Mismatched expected_hashes returns Ok(false) and does not cache bad suffix.
+        // 2b. Normal prefix-attach holding the canonical blocks b0..b2 + r3
+        //     must report all_owned == true.
+        assert_eq!(
+            allocator.cache_full_blocks_with_chain(
+                &tokens,
+                &[
+                    Arc::clone(&b0),
+                    Arc::clone(&b1),
+                    Arc::clone(&b2),
+                    Arc::clone(&r3),
+                ],
+                4,
+                PrefixKeys::Uniform(&[]),
+                0,
+                &hashes,
+            ),
+            Ok(ChainRegistration::Registered { all_owned: true })
+        );
+
+        // 3. Mismatched expected_hashes returns Ok(ChainRegistration::Rejected) and does not cache bad suffix.
         let other_tokens: Vec<u32> = (100..108).collect();
         let other_hashes = chain_hashes(&other_tokens, 4, &[], 0);
         let m0 = allocator.allocate().unwrap();
@@ -5734,7 +5792,7 @@ mod tests {
                 0,
                 &bad_hashes,
             ),
-            Ok(false)
+            Ok(ChainRegistration::Rejected)
         );
         assert!(!allocator.is_cached(other_hashes[1]));
         assert!(!allocator.is_cached(bad_hashes[1]));

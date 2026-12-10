@@ -1424,7 +1424,7 @@ pub struct PrefixDisk<C: PrefixCodec> {
     top_up_probe_keys: std::cell::Cell<usize>,
     #[cfg(test)]
     top_up_probe_batches: std::cell::Cell<usize>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     overflow_read_allocs: std::cell::Cell<usize>,
 }
 
@@ -1530,7 +1530,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             top_up_probe_keys: std::cell::Cell::new(0),
             #[cfg(test)]
             top_up_probe_batches: std::cell::Cell::new(0),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             overflow_read_allocs: std::cell::Cell::new(0),
         })
     }
@@ -1736,6 +1736,11 @@ impl<C: PrefixCodec> PrefixDisk<C> {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn intact_cache_misses(&self) -> u64 {
         self.intact_cache_misses.get()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn overflow_read_allocs(&self) -> usize {
+        self.overflow_read_allocs.get()
     }
 
     fn copying(&self) -> bool {
@@ -3243,7 +3248,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             let Some(buf) = try_alloc_zeroed(self.lane.bytes) else {
                 return DiskRead::Busy;
             };
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             self.overflow_read_allocs
                 .set(self.overflow_read_allocs.get() + 1);
             (buf, false)
