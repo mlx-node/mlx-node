@@ -127,17 +127,41 @@ pub fn soft_trim_bounds_for_metal_cap(phase: SoftTrimPhase, cap_bytes: u64) -> (
 }
 
 /// Pure 2× hysteresis-bound computation for CUDA: derives
-/// `(high_water_bytes, target_bytes)` from `threshold_bytes`.
+/// `(high_water_bytes, target_bytes)` from `phase`, device-derived
+/// `threshold_bytes`, and the effective allocator ceiling `effective_cap_bytes`
+/// (`None` when uncapped).
+///
+/// Keeping `high_water <= effective_cap / 2` ensures routine soft-trimming is
+/// always reachable strictly below positive allocator ceilings (including the
+/// default 8 GiB Windows WDDM CUDA pool ceiling and any tighter
+/// [`crate::cache_limit::CacheLimitCoordinator`] cap), while `Some(0)` drains
+/// immediately.
 #[inline]
-pub fn soft_trim_bounds_for_cuda_threshold(threshold_bytes: u64) -> (u64, u64) {
-    (threshold_bytes, threshold_bytes / 2)
+pub fn soft_trim_bounds_for_cuda(
+    phase: SoftTrimPhase,
+    threshold_bytes: u64,
+    effective_cap_bytes: Option<u64>,
+) -> (u64, u64) {
+    const GIB_2: u64 = 2u64 << 30;
+    let phase_threshold = match phase {
+        SoftTrimPhase::Prefill => threshold_bytes,
+        SoftTrimPhase::Decode => threshold_bytes.min(GIB_2),
+    };
+    let high_water = match effective_cap_bytes {
+        Some(0) => 0,
+        Some(cap) => phase_threshold.min(cap / 2),
+        None => phase_threshold,
+    };
+    (high_water, high_water / 2)
 }
 
 /// Derive `(high_water_bytes, target_bytes)` with 2× hysteresis for the active
 /// backend and workload `phase`.
 ///
 /// - On CUDA: derived from [`crate::accelerator::cuda_cache_clear_threshold_bytes`]
-///   via [`soft_trim_bounds_for_cuda_threshold`].
+///   and the active allocator ceiling (`CacheLimitCoordinator::active_cap_bytes`,
+///   falling back to `total_device_bytes` capped at the 8 GiB Windows WDDM
+///   default pool ceiling) via [`soft_trim_bounds_for_cuda`].
 /// - On Metal: for [`SoftTrimPhase::Prefill`], derived from
 ///   [`crate::accelerator::metal_cache_clear_threshold_bytes`] (which matches
 ///   [`soft_trim_bounds_for_metal_cap`] whenever `CacheLimitCoordinator` has an
@@ -150,8 +174,22 @@ pub fn soft_trim_bounds_for_cuda_threshold(threshold_bytes: u64) -> (u64, u64) {
 ///   via [`soft_trim_bounds_for_metal_cap`] (`(0, 0)` when uncapped).
 pub fn soft_trim_bounds(phase: SoftTrimPhase) -> (u64, u64) {
     if crate::accelerator::cuda_ops_available() {
+        const WIN_WDDM_DEFAULT_POOL_CAP: u64 = 8u64 << 30;
         let threshold = crate::accelerator::cuda_cache_clear_threshold_bytes().max(0.0) as u64;
-        soft_trim_bounds_for_cuda_threshold(threshold)
+        let effective_cap = crate::cache_limit::coordinator()
+            .active_cap_bytes()
+            .map(|c| c as u64)
+            .or_else(|| {
+                let total = crate::accelerator::caps().total_device_bytes;
+                if total == 0 {
+                    None
+                } else if cfg!(target_os = "windows") {
+                    Some(total.min(WIN_WDDM_DEFAULT_POOL_CAP))
+                } else {
+                    Some(total)
+                }
+            });
+        soft_trim_bounds_for_cuda(phase, threshold, effective_cap)
     } else if crate::accelerator::metal_ops_available() && phase == SoftTrimPhase::Prefill {
         let high_water = crate::accelerator::metal_cache_clear_threshold_bytes().max(0.0) as u64;
         (high_water, high_water / 2)

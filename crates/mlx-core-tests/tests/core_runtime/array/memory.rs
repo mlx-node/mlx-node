@@ -4,8 +4,8 @@ use mlx_core::array::memory::{
     TEST_SOFT_TRIM_CALLS, TEST_TRIM_CACHE_CALLS, materialize_weights,
     maybe_clear_cache_for_paged_step, paged_decode_cache_clear_interval, parse_chunk_size,
     parse_privacy_filter_cache_clear_interval, should_clear_for_privacy_filter_call,
-    soft_trim_bounds, soft_trim_bounds_for_cuda_threshold, soft_trim_bounds_for_metal_cap,
-    soft_trim_cache, trim_cache, trim_cache_if_above,
+    soft_trim_bounds, soft_trim_bounds_for_cuda, soft_trim_bounds_for_metal_cap, soft_trim_cache,
+    trim_cache, trim_cache_if_above,
 };
 use mlx_core::array::{DType, MxArray};
 
@@ -393,15 +393,51 @@ fn soft_trim_bounds_and_soft_trim_cache_enforce_2x_hysteresis() {
     const MIB: u64 = 1u64 << 20;
     const GIB: u64 = 1u64 << 30;
 
-    assert_eq!(soft_trim_bounds_for_cuda_threshold(0), (0, 0));
+    assert_eq!(
+        soft_trim_bounds_for_cuda(SoftTrimPhase::Prefill, 0, None),
+        (0, 0)
+    );
+    assert_eq!(
+        soft_trim_bounds_for_cuda(SoftTrimPhase::Decode, 8 * GIB, Some(0)),
+        (0, 0)
+    );
     for threshold in [1, 2, 3, 7, 15, GIB, 2 * GIB, 4 * GIB, 8 * GIB] {
-        let (hi, lo) = soft_trim_bounds_for_cuda_threshold(threshold);
+        let (hi, lo) = soft_trim_bounds_for_cuda(SoftTrimPhase::Prefill, threshold, None);
         assert_eq!(hi, threshold);
         assert_eq!(lo, threshold / 2);
         assert!(lo <= hi);
     }
-    assert_eq!(soft_trim_bounds_for_cuda_threshold(2 * GIB), (2 * GIB, GIB));
-    assert_eq!(soft_trim_bounds_for_cuda_threshold(GIB), (GIB, 512 * MIB));
+    // Windows WDDM default 8 GiB ceiling keeps both Prefill (4G -> 2G) and
+    // Decode (2G -> 1G) strictly below the 8 GiB allocator ceiling even when
+    // device-derived threshold is 10.67 GiB.
+    assert_eq!(
+        soft_trim_bounds_for_cuda(SoftTrimPhase::Prefill, 10 * GIB, Some(8 * GIB)),
+        (4 * GIB, 2 * GIB)
+    );
+    assert_eq!(
+        soft_trim_bounds_for_cuda(SoftTrimPhase::Decode, 10 * GIB, Some(8 * GIB)),
+        (2 * GIB, GIB)
+    );
+    // Tighter coordinator ceilings (e.g. 2 GiB or 1 GiB) clamp high-water to
+    // cap / 2 so trimming remains reachable below the allocator ceiling.
+    assert_eq!(
+        soft_trim_bounds_for_cuda(SoftTrimPhase::Prefill, 10 * GIB, Some(2 * GIB)),
+        (GIB, 512 * MIB)
+    );
+    assert_eq!(
+        soft_trim_bounds_for_cuda(SoftTrimPhase::Decode, 10 * GIB, Some(GIB)),
+        (512 * MIB, 256 * MIB)
+    );
+    // Uncapped / large-cap Linux unified-memory Spark preserves full Prefill threshold
+    // while keeping Decode bounded at 2 GiB -> 1 GiB.
+    assert_eq!(
+        soft_trim_bounds_for_cuda(SoftTrimPhase::Prefill, 10 * GIB, Some(128 * GIB)),
+        (10 * GIB, 5 * GIB)
+    );
+    assert_eq!(
+        soft_trim_bounds_for_cuda(SoftTrimPhase::Decode, 10 * GIB, Some(128 * GIB)),
+        (2 * GIB, GIB)
+    );
 
     for phase in [SoftTrimPhase::Decode, SoftTrimPhase::Prefill] {
         let (hi, lo) = soft_trim_bounds(phase);
@@ -409,8 +445,13 @@ fn soft_trim_bounds_and_soft_trim_cache_enforce_2x_hysteresis() {
         assert_eq!(lo, hi / 2, "phase={phase:?}: expected 2x hysteresis");
         if mlx_core::accelerator::cuda_ops_available() {
             assert!(
-                hi >= GIB,
-                "CUDA high-water must be at least 1 GiB, got {hi}"
+                hi >= 512 * MIB,
+                "CUDA high-water must stay positive under default caps, got {hi}"
+            );
+            #[cfg(target_os = "windows")]
+            assert!(
+                hi < 8 * GIB,
+                "Windows CUDA high-water ({hi}) must stay strictly below 8 GiB WDDM ceiling"
             );
         }
     }
