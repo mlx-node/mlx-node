@@ -1034,25 +1034,23 @@ impl Store {
             {
                 return w.linear(x);
             }
-            // For multi-lane verify (`count >= 5`), or Metal AOT `small_dense_bf16`
-            // (`count = 2..=16`, `K % 64 == 0`, BF16), batch unquantized small
-            // projections (`hc_inject`, `ssm_alpha/beta`, `shared_gate`,
-            // `indexer_wq/wk`) in one kernel/matmul instead of `count` serial slices;
-            // keep non-64-aligned Metal fixtures (`tiny_inner`) and CUDA `count <= 4`
-            // (`1L SPEC`, where cuBLAS GEMM for M=2..4 uses a different FP32
-            // reduction order than M=1 GEMV on dense BF16 when
-            // `width < 256 || width % 16 != 0`, whereas `w.scales.is_some()`
-            // and dense BF16 with `width >= 256 && width % 16 == 0` use
-            // row-exact `*_few_cuda`) row-exact.
+            // Batch unquantized dense BF16 projections (`hc_inject`,
+            // `ssm_alpha/beta`, `shared_gate`, `indexer_wq/wk`, etc.) in one
+            // row-exact Metal AOT `small_dense_bf16` launch (`count = 2..=32`,
+            // `K >= 64 && K % 64 == 0`), matching `M = 1` bit-for-bit. Keep
+            // non-64-aligned fixtures (`tiny_inner`, `moe_shape_fixture`'s
+            // `width = 32` `ssm_out.weight`) on the per-row `M = 1` loop so
+            // MLX `matmul` (`steel_matmul` on pre-M3, `gemv_wide` on M3+)
+            // never diverges by 1 ULP from `M = 1` `gemv`. On CUDA, the next
+            // branch dispatches `2..=32` via row-exact `*_few_cuda`.
             if w.scales.is_none()
-                && (count >= 5
-                    || (!crate::accelerator::cuda_ops_available()
-                        && crate::engine::persistence::compiled_forward_backend_available()
-                        && (2..=16).contains(&count)
-                        && width >= 64
-                        && width % 64 == 0
-                        && x.dtype()? == DType::BFloat16
-                        && w.bf16_matrix()?.is_some()))
+                && !crate::accelerator::cuda_ops_available()
+                && crate::engine::persistence::compiled_forward_backend_available()
+                && (2..=32).contains(&count)
+                && width >= 64
+                && width % 64 == 0
+                && x.dtype()? == DType::BFloat16
+                && w.bf16_matrix()?.is_some()
             {
                 return w.linear(x);
             }
@@ -1141,19 +1139,15 @@ impl Store {
             } else if let Some(output) = super::super::math::rows::dense_decode(bank, x)? {
                 Some(output)
             } else if (bank.scales.is_none()
-                && (!(first.ends_with(".indexer.q_proj.weight")
-                    && second.ends_with(".indexer.k_proj.weight"))
-                    || count <= 32)
-                && (count >= 5
-                    || (!crate::accelerator::cuda_ops_available()
-                        && crate::engine::persistence::compiled_forward_backend_available()
-                        && (2..=16).contains(&count)
-                        && x.shape()?
-                            .last()
-                            .copied()
-                            .is_some_and(|k| k >= 64 && k % 64 == 0)
-                        && x.dtype()? == DType::BFloat16
-                        && bank.bf16_matrix()?.is_some())))
+                && !crate::accelerator::cuda_ops_available()
+                && crate::engine::persistence::compiled_forward_backend_available()
+                && (2..=32).contains(&count)
+                && x.shape()?
+                    .last()
+                    .copied()
+                    .is_some_and(|k| k >= 64 && k % 64 == 0)
+                && x.dtype()? == DType::BFloat16
+                && bank.bf16_matrix()?.is_some())
                 || (crate::accelerator::cuda_ops_available()
                     && (2..=32).contains(&count)
                     && (bank.scales.is_some()
@@ -1185,10 +1179,15 @@ impl Store {
                 _ => false,
             }
         }) || (!crate::accelerator::cuda_ops_available()
+            && crate::engine::persistence::compiled_forward_backend_available()
             && first.ends_with(".indexer.q_proj.weight")
             && second.ends_with(".indexer.k_proj.weight")
             && (2..=32).contains(&count)
-            && x.dtype()? == DType::BFloat16)
+            && x.dtype()? == DType::BFloat16
+            && x.shape()?
+                .last()
+                .copied()
+                .is_some_and(|k| k >= 64 && k % 64 == 0))
         {
             return self.linear_pair(x, first, second);
         }

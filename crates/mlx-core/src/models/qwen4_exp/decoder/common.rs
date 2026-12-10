@@ -1215,19 +1215,19 @@ impl Decoder {
                 )?
             {
                 let count = x.shape_at(1)?;
-                let ik = if self.verification.is_none() || count == 1 || count >= 5 {
+                let ik = if self.verification.is_none() || count == 1 {
                     k_bank.linear(x)?
                 } else {
                     let width = x.shape()?.last().copied().unwrap_or(0);
                     let row_exact_batched = (crate::accelerator::cuda_ops_available()
-                        && (2..=16).contains(&count)
+                        && (2..=32).contains(&count)
                         && x.dtype()? == DType::BFloat16
                         && width >= 256
                         && width % 16 == 0
                         && k_bank.bf16_matrix()?.is_some())
                         || (!crate::accelerator::cuda_ops_available()
                             && crate::engine::persistence::compiled_forward_backend_available()
-                            && (2..=16).contains(&count)
+                            && (2..=32).contains(&count)
                             && width >= 64
                             && width % 64 == 0
                             && x.dtype()? == DType::BFloat16
