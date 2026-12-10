@@ -4,6 +4,8 @@
 #ifdef MLX_NODE_GPU_ENABLED
 #include "mlx/backend/gpu/copy.h"
 #endif
+#include <limits>
+#include <memory>
 
 namespace {
 // AsType(copy=true) can donate its last input buffer and preserve the offset
@@ -61,6 +63,129 @@ mlx_array* mlx_array_from_uint32(const uint32_t* data,
   Shape target_shape = make_shape(shape, ndim);
   auto arr = new array(data, target_shape, mlx::core::uint32);
   return reinterpret_cast<mlx_array*>(arr);
+}
+
+// Allocate ONE evaluated uint32 backing buffer for `data[0..total_words]` and
+// carve `num_views` already-available int32/uint32 sub-views sharing that
+// buffer (zero Slice primitives, zero graph nodes). On any validation or
+// runtime error, zeroes every entry of `out_views` and returns false.
+bool mlx_array_pack_u32_views(const uint32_t* data,
+                              size_t total_words,
+                              const size_t* word_offsets,
+                              const int64_t* shapes_flat,
+                              const size_t* ndims,
+                              const int32_t* dtypes,
+                              size_t num_views,
+                              mlx_array** out_views) {
+  if (out_views && num_views > 0) {
+    std::fill(out_views, out_views + num_views, nullptr);
+  }
+  if (num_views == 0) {
+    return true;
+  }
+  if (!word_offsets || !ndims || !dtypes || !out_views) {
+    return false;
+  }
+  if (total_words > 0 && !data) {
+    return false;
+  }
+  const size_t max_shape_elem =
+      static_cast<size_t>(std::numeric_limits<ShapeElem>::max());
+  const size_t max_word_offset =
+      static_cast<size_t>(std::numeric_limits<int64_t>::max() / 4);
+  if (total_words > max_shape_elem || total_words > max_word_offset) {
+    return false;
+  }
+
+  try {
+    // Pass 1: validate every view spec before allocating anything.
+    size_t shape_cursor = 0;
+    for (size_t i = 0; i < num_views; ++i) {
+      if (dtypes[i] != INT32 && dtypes[i] != UINT32) {
+        return false;
+      }
+      const size_t nd = ndims[i];
+      if (nd > 0 && !shapes_flat) {
+        return false;
+      }
+      size_t elem_count = 1;
+      for (size_t d = 0; d < nd; ++d) {
+        const int64_t dim = shapes_flat[shape_cursor + d];
+        if (dim < 0 || static_cast<size_t>(dim) > max_shape_elem) {
+          return false;
+        }
+        const size_t udim = static_cast<size_t>(dim);
+        if (udim == 0) {
+          elem_count = 0;
+        } else if (elem_count > 0 &&
+                   elem_count > std::numeric_limits<size_t>::max() / udim) {
+          return false;
+        } else {
+          elem_count *= udim;
+        }
+      }
+      shape_cursor += nd;
+      const size_t off = word_offsets[i];
+      if (off > total_words || elem_count > total_words - off) {
+        return false;
+      }
+    }
+
+    // Pass 2: allocate ONE evaluated backing buffer (one copy; < 16 KiB stays
+    // in MLX CUDA's pinned host_buffer_cache_ with zero syncs).
+    uint32_t empty_sentinel = 0;
+    const uint32_t* src = (total_words > 0) ? data : &empty_sentinel;
+    array backing(
+        src,
+        Shape{static_cast<ShapeElem>(total_words)},
+        mlx::core::uint32);
+
+    // Pass 3: carve `num_views` already-available sub-views sharing `backing`.
+    std::vector<std::unique_ptr<array>> views;
+    views.reserve(num_views);
+    shape_cursor = 0;
+    for (size_t i = 0; i < num_views; ++i) {
+      const size_t nd = ndims[i];
+      Shape shape = (nd == 0)
+                        ? Shape{}
+                        : make_shape(shapes_flat + shape_cursor, nd);
+      shape_cursor += nd;
+      const mlx::core::Dtype dt = to_mlx_dtype(dtypes[i]);
+      auto view = std::make_unique<array>(
+          std::move(shape), dt, nullptr, std::vector<array>{});
+      const size_t elem_count = view->size();
+      array::Flags flags;
+      flags.contiguous = true;
+      flags.row_contiguous = true;
+      if (elem_count <= 1 || view->shape().empty()) {
+        flags.col_contiguous = true;
+      } else {
+        auto max_dim =
+            *std::max_element(view->shape().begin(), view->shape().end());
+        flags.col_contiguous = (elem_count == static_cast<size_t>(max_dim));
+      }
+      view->copy_shared_buffer(
+          backing,
+          view->strides(),
+          flags,
+          elem_count,
+          static_cast<int64_t>(word_offsets[i]));
+      view->set_status(array::Status::available);
+      views.push_back(std::move(view));
+    }
+
+    for (size_t i = 0; i < num_views; ++i) {
+      out_views[i] = reinterpret_cast<mlx_array*>(views[i].release());
+    }
+    return true;
+  } catch (const std::exception& e) {
+    std::cerr << "[MLX] mlx_array_pack_u32_views: " << e.what() << std::endl;
+    return false;
+  } catch (...) {
+    std::cerr << "[MLX] mlx_array_pack_u32_views: unknown exception"
+              << std::endl;
+    return false;
+  }
 }
 
 mlx_array* mlx_array_from_float32(const float* data,

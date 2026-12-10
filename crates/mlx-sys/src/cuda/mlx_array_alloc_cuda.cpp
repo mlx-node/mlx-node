@@ -2468,6 +2468,14 @@ size_t mlx_cuda_kv_vmm_granularity() noexcept {
 #endif
 }
 
+size_t mlx_cuda_kv_vmm_max_chunk_bytes() noexcept {
+#ifdef MLX_NODE_CUDA_ENABLED
+  return kVmmMaxChunkBytes;
+#else
+  return 0;
+#endif
+}
+
 mlx_cuda_vmm_plane* mlx_cuda_kv_vmm_plane_create(const int64_t* shape,
                                                  size_t ndim,
                                                  int32_t dtype_code,
@@ -2571,12 +2579,13 @@ mlx_cuda_vmm_plane* mlx_cuda_kv_vmm_plane_create(const int64_t* shape,
 #endif
 }
 
-mlx_array* mlx_cuda_kv_vmm_plane_resize(mlx_cuda_vmm_plane* plane_handle,
-                                        const int64_t* new_shape,
-                                        size_t ndim,
-                                        int32_t dtype_code,
-                                        size_t preserved_bytes,
-                                        uint32_t* out_oom_retries) {
+mlx_array* mlx_cuda_kv_vmm_plane_resize_ex(mlx_cuda_vmm_plane* plane_handle,
+                                           const int64_t* new_shape,
+                                           size_t ndim,
+                                           int32_t dtype_code,
+                                           size_t preserved_bytes,
+                                           uint32_t* out_oom_retries,
+                                           bool zero_new_bytes) {
   if (out_oom_retries != nullptr) {
     *out_oom_retries = 0;
   }
@@ -2606,7 +2615,7 @@ mlx_array* mlx_cuda_kv_vmm_plane_resize(mlx_cuda_vmm_plane* plane_handle,
       std::lock_guard<std::mutex> lock(plane->mu);
       need_gpu_sync = new_bytes < plane->logical_bytes ||
                       plane->mapped_bytes > new_target_mapped ||
-                      (preserved_bytes < plane->logical_bytes &&
+                      (zero_new_bytes && preserved_bytes < plane->logical_bytes &&
                        new_bytes > preserved_bytes);
     }
     if (need_gpu_sync) {
@@ -2629,7 +2638,7 @@ mlx_array* mlx_cuda_kv_vmm_plane_resize(mlx_cuda_vmm_plane* plane_handle,
       }
 
       const size_t zero_start = std::min(old_logical, preserved_bytes);
-      if (new_bytes > zero_start) {
+      if (zero_new_bytes && new_bytes > zero_start) {
         // Strictly zero-initialize newly mapped chunks, prior gran_min slack
         // bytes, AND any unshrunk tail bytes above `preserved_bytes` left over
         // from an earlier partial shrink failure.
@@ -2673,8 +2682,24 @@ mlx_array* mlx_cuda_kv_vmm_plane_resize(mlx_cuda_vmm_plane* plane_handle,
   (void)ndim;
   (void)dtype_code;
   (void)preserved_bytes;
+  (void)zero_new_bytes;
   return nullptr;
 #endif
+}
+
+mlx_array* mlx_cuda_kv_vmm_plane_resize(mlx_cuda_vmm_plane* plane_handle,
+                                        const int64_t* new_shape,
+                                        size_t ndim,
+                                        int32_t dtype_code,
+                                        size_t preserved_bytes,
+                                        uint32_t* out_oom_retries) {
+  return mlx_cuda_kv_vmm_plane_resize_ex(plane_handle,
+                                         new_shape,
+                                         ndim,
+                                         dtype_code,
+                                         preserved_bytes,
+                                         out_oom_retries,
+                                         true);
 }
 
 size_t mlx_cuda_kv_vmm_plane_mapped_bytes(

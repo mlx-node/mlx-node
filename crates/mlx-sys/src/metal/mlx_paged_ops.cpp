@@ -167,6 +167,9 @@ int x_pack_for(KvDtype kv_dtype) {
       return 8;
     case KvDtype::Int8:
       return 16;
+    case KvDtype::Nvfp4:
+      throw std::invalid_argument(
+          "Nvfp4 KV cache is only supported on CUDA");
   }
   // Unreachable — quiet the warning.
   return 8;
@@ -182,6 +185,9 @@ mlx::core::Dtype io_dtype_for_kv_dtype(KvDtype kv_dtype) {
       return mlx::core::bfloat16;
     case KvDtype::Int8:
       return mlx::core::bfloat16;
+    case KvDtype::Nvfp4:
+      throw std::invalid_argument(
+          "Nvfp4 KV cache is only supported on CUDA");
   }
   // Unreachable; quiet the warning.
   return mlx::core::bfloat16;
@@ -200,6 +206,9 @@ mlx::core::Dtype cache_dtype_for_kv_dtype(KvDtype kv_dtype) {
       return mlx::core::bfloat16;
     case KvDtype::Int8:
       return mlx::core::int8;
+    case KvDtype::Nvfp4:
+      throw std::invalid_argument(
+          "Nvfp4 KV cache is only supported on CUDA");
   }
   // Unreachable; quiet the warning.
   return mlx::core::bfloat16;
@@ -217,6 +226,9 @@ mlx::core::fast::paged::KvDtype to_paged_dtype(KvDtype d) {
       return mlx::core::fast::paged::KvDtype::Bf16;
     case KvDtype::Int8:
       return mlx::core::fast::paged::KvDtype::Int8;
+    case KvDtype::Nvfp4:
+      throw std::invalid_argument(
+          "Nvfp4 KV cache is only supported on CUDA");
   }
   return mlx::core::fast::paged::KvDtype::Bf16;
 }

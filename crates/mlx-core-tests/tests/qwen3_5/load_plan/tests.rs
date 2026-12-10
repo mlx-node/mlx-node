@@ -55,6 +55,7 @@ fn pool_needs_a_prefill_kernel_geometry() {
         let want = match format {
             KvFormat::Int8 => MetalDtype::Int8,
             KvFormat::Bf16 => MetalDtype::BFloat16,
+            KvFormat::Nvfp4 => unreachable!("loop tests only Int8 and Bf16"),
         };
         for (heads, bs) in [((24, 4, 256), 16), ((32, 2, 256), 32), ((16, 4, 128), 16)] {
             assert_eq!(

@@ -159,6 +159,26 @@ pub fn cuda_sm_supports_paged_qsa(sm: Option<(u8, u8)>) -> bool {
     sm.is_some_and(|(major, _)| major >= 8)
 }
 
+/// Whether a CUDA compute capability `(major, minor)` supports Blackwell
+/// native NVFP4 KV cache + FP8 E4M3 QSA indexer cache (`sm_120`/`sm_121`,
+/// SM 12.0+).
+#[inline]
+pub fn cuda_sm_supports_nvfp4_kv(sm: Option<(u8, u8)>) -> bool {
+    sm.is_some_and(|(major, _)| major >= 12)
+}
+
+/// Optional `MLX_QWEN4_KV_FORMAT` environment override (`"nvfp4"`, `"bf16"`,
+/// `"int8"`; empty or `"auto"` ignored).
+pub(super) fn env_kv_format_override() -> Option<String> {
+    let raw = std::env::var("MLX_QWEN4_KV_FORMAT").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 /// Whether the host CUDA GPU meets the SM 8.0+ requirement for native CUDA
 /// BF16 paged QSA kernels.
 #[inline]
@@ -2357,6 +2377,13 @@ impl Qwen4ExpModel {
     #[napi]
     pub fn state_tier_namespace(&self) -> Option<String> {
         self.state_tier.namespace()
+    }
+    /// Snapshot of this model's per-model SSD cold-cache counters while its
+    /// state tier is open; returns the disabled all-zero default when off or
+    /// closed.
+    #[napi]
+    pub fn cold_cache_stats(&self) -> crate::cold_tier::ColdCacheStatsJs {
+        self.state_tier.cold_cache_stats()
     }
     /// Whether the validated checkpoint has a supported image tower.
     #[napi]

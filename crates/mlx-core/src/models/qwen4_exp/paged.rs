@@ -20,6 +20,21 @@ use crate::vision::qwen::prompt::IMAGE_TOKEN_ID;
 use napi::{Error, Result};
 use std::sync::{Arc, Mutex};
 
+/// Optional override for contended prefill pass budget on CUDA via
+/// `MLX_QWEN4_CUDA_PREFILL_PASS_MS` (clamped within `[50, 450] ms`, staying
+/// safely below `DECODE_GAP_MS = 500 ms`). Defaults to `None` so CUDA keeps
+/// `scheduler::PREFILL_PASS_MS = 100 ms` unless explicitly overridden.
+fn cuda_prefill_pass_ms_override() -> Option<f64> {
+    static BUDGET_MS: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *BUDGET_MS.get_or_init(|| {
+        std::env::var("MLX_QWEN4_CUDA_PREFILL_PASS_MS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(50.0, 450.0))
+    })
+}
+
 /// Turns within this headroom of the physical in-RAM `LayerKVPool` ceiling
 /// route to the exclusive `SsdKvPool` so generation has plenty of headroom
 /// without hitting the physical `LayerKVPool` limit.
@@ -58,7 +73,13 @@ pub fn create(
         let extent = crate::models::qwen3_5::dflash2_decode::runway_pool_extent_blocks(
             adapter.bytes_per_block().map_err(Error::from_reason)?,
         );
-        adapter.set_extent_growth_geometric(extent, extent.saturating_mul(8));
+        let max_step =
+            if plan.max_blocks >= 4096 && adapter.layer_kv_pool().is_zero_copy_resizable() {
+                extent.saturating_mul(16)
+            } else {
+                extent.saturating_mul(8)
+            };
+        adapter.set_extent_growth_geometric(extent, max_step);
     }
     adapter.set_memory_ceiling(ceiling);
     Ok(adapter)
@@ -106,9 +127,19 @@ fn page_layout(config: &super::config::Config) -> mlx_paged_attn::PageLayout {
 /// The pool's block dtype and physical bytes per block in the load's
 /// format: the priced page (Splash `bytesPerModelPage`).
 fn pool_block(config: &super::config::Config) -> Result<(mlx_paged_attn::metal::MetalDtype, u64)> {
-    let dtype = match config.kv_format {
-        crate::transformer::KvFormat::Int8 => mlx_paged_attn::metal::MetalDtype::Int8,
-        crate::transformer::KvFormat::Bf16 => mlx_paged_attn::metal::MetalDtype::BFloat16,
+    let (dtype, index_dtype) = match config.kv_format {
+        crate::transformer::KvFormat::Int8 => (
+            mlx_paged_attn::metal::MetalDtype::Int8,
+            mlx_paged_attn::metal::MetalDtype::BFloat16,
+        ),
+        crate::transformer::KvFormat::Bf16 => (
+            mlx_paged_attn::metal::MetalDtype::BFloat16,
+            mlx_paged_attn::metal::MetalDtype::BFloat16,
+        ),
+        crate::transformer::KvFormat::Nvfp4 => (
+            mlx_paged_attn::metal::MetalDtype::Nvfp4,
+            mlx_paged_attn::metal::MetalDtype::Fp8E4M3,
+        ),
     };
     let layers = super::load_plan::full_attention_layers(config) as u32;
     let bytes = mlx_paged_attn::profile::bytes_per_block(
@@ -121,7 +152,7 @@ fn pool_block(config: &super::config::Config) -> Result<(mlx_paged_attn::metal::
     .map_err(|e| Error::from_reason(e.to_string()))?;
     Ok((
         dtype,
-        bytes + u64::from(layers) * page_layout(config).index_bytes(),
+        bytes + u64::from(layers) * page_layout(config).index_bytes_for(index_dtype),
     ))
 }
 
@@ -163,12 +194,29 @@ fn build(
     max: u32,
 ) -> Result<PagedKVCacheAdapter> {
     let (dtype, _) = pool_block(config)?;
+    let index_dtype = match config.kv_format {
+        crate::transformer::KvFormat::Nvfp4 => mlx_paged_attn::metal::MetalDtype::Fp8E4M3,
+        crate::transformer::KvFormat::Int8 | crate::transformer::KvFormat::Bf16 => {
+            mlx_paged_attn::metal::MetalDtype::BFloat16
+        }
+    };
     let allocator = Arc::new(Mutex::new(mlx_paged_attn::BlockAllocator::new(
         initial, max, 32,
     )));
-    let pool =
-        mlx_paged_attn::LayerKVPool::new_with_layout(cfg, initial, max, dtype, page_layout(config))
-            .map_err(|e| Error::from_reason(e.to_string()))?;
+    let pool = mlx_paged_attn::LayerKVPool::new_with_index_dtype(
+        cfg,
+        initial,
+        max,
+        dtype,
+        page_layout(config),
+        index_dtype,
+    )
+    .map_err(|e| Error::from_reason(e.to_string()))?;
+    // Every Qwen4 CUDA paged reader strictly predicates accesses on written
+    // token/block bounds (`kp < K_len` / `b < lane_nb`), and `BlockAllocator`
+    // already recycles freed blocks without zeroing; skipping VMM tail memset
+    // eliminates the WDDM alloc-stream sync stall during geometric grows.
+    pool.set_zero_on_vmm_grow(false);
     record_base_gpu_stream(Stream::default(DeviceType::Gpu));
     PagedKVCacheAdapter::new(allocator, Arc::new(pool), 32).map_err(Error::from_reason)
 }
@@ -1691,12 +1739,8 @@ impl Inner {
                 }
             }
             cached = hit.depth;
-            if from_disk.is_some() {
-                self.decoder
-                    .restore_cell_shared(cell, &tokens[..hit.depth])?;
-            } else {
-                self.decoder.restore_cell(cell, &tokens[..hit.depth])?;
-            }
+            self.decoder
+                .restore_cell_shared(cell, &tokens[..hit.depth])?;
             if let Some((positions, delta, cached_features)) = scheduled_media_tail {
                 self.decoder.positions = positions;
                 self.decoder.rope_delta = delta;
@@ -3165,7 +3209,10 @@ impl Inner {
             && super::cuda_qwen4_fast_enabled()
             && self.decoder.weights.plan.direct
             && self.decoder.paged.is_some()
-            && self.decoder.config.kv_format == crate::transformer::KvFormat::Bf16
+            && matches!(
+                self.decoder.config.kv_format,
+                crate::transformer::KvFormat::Bf16 | crate::transformer::KvFormat::Nvfp4
+            )
             && super::decoder::gdn_verify_batch_config_eligible(&self.decoder.config)
             && !self.has_mtp
             && self.draft.is_some()
@@ -3823,7 +3870,10 @@ impl Inner {
                 .load(std::sync::atomic::Ordering::Acquire)
                 == 0
             && self.decoder.host_prefill_scratch.is_none()
-            && self.decoder.config.kv_format == crate::transformer::KvFormat::Bf16
+            && matches!(
+                self.decoder.config.kv_format,
+                crate::transformer::KvFormat::Bf16 | crate::transformer::KvFormat::Nvfp4
+            )
             && !self.has_mtp
     }
 
@@ -5513,7 +5563,16 @@ impl HybridSchedulerBackend for Inner {
             super::decoder::ChunkHiddenCapture::Off
         };
         let prev_capture = self.decoder.set_capture_chunk_hidden(capture_mode);
-        let budget = budget_ms.unwrap_or(0.0);
+        let budget = match budget_ms {
+            Some(ms)
+                if super::cuda_qwen4_fast_enabled()
+                    && (ms - f64::from(crate::engine::scheduler::PREFILL_PASS_MS)).abs() < 1e-6 =>
+            {
+                cuda_prefill_pass_ms_override().unwrap_or(ms)
+            }
+            Some(ms) => ms,
+            None => 0.0,
+        };
         let outcome = {
             let _cuda_graphs_guard = (end.saturating_sub(start) > 16
                 && super::cuda_qwen4_fast_enabled())

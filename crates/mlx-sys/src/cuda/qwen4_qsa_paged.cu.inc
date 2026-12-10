@@ -168,18 +168,22 @@ __device__ __forceinline__ bool pqsa_bsearch_exists(
   }
   return (lo < n) && (arr[lo] == key);
 }
-
+)cuda"
+R"cuda(
 // ----------------------------------------------------------------------------
-// Kernel 1: qwen4_paged_qk_norm_rope_kv_write_cuda<W_IS_F32, HAS_YARN>
+// Kernel 1: qwen4_paged_qk_norm_rope_kv_write_cuda<W_IS_F32, HAS_YARN, IS_NVFP4>
 // Fused Paged QK-Norm (optional centered weight_offset) + Leading Split-Half
 // NeoX Partial RoPE (standard or YaRN) + Head-Major Q Output [1, Hq, T, 256]
-// + In-Place BF16 VT KV Pool Write [num_blocks, Hkv, block_size, 256].
+// + In-Place KV Pool Write:
+//   - IS_NVFP4 == false: BF16 VT [num_blocks, Hkv, block_size, 256]
+//   - IS_NVFP4 == true:  NVFP4 VT [num_blocks, Hkv, block_size, 128] uint8
+//                        + scales [num_blocks, Hkv, block_size, 16] uint8 (UE4M3)
 // Supports arbitrary T >= 1, strided q_in (e.g. q_head_stride=512 straight out
 // of gated qg), contiguous prefill/decode, tree verify, and multi-lane batches.
 // Grid:  dim3(ceil(T * (Hq + 2 * Hkv) / warps_per_cta), 1, 1)
 // Block: dim3(warps_per_cta * 32, 1, 1) (warps_per_cta = 1 or 4)
 // ----------------------------------------------------------------------------
-template <bool W_IS_F32, bool HAS_YARN>
+template <bool W_IS_F32, bool HAS_YARN, bool IS_NVFP4>
 __global__ __launch_bounds__(128) void qwen4_paged_qk_norm_rope_kv_write_cuda(
     const nv_bfloat16* __restrict__ q_in,
     const nv_bfloat16* __restrict__ k_in,
@@ -190,8 +194,10 @@ __global__ __launch_bounds__(128) void qwen4_paged_qk_norm_rope_kv_write_cuda(
     const int* __restrict__ positions,
     const float* __restrict__ inv_freq,
     nv_bfloat16* __restrict__ q_out,
-    nv_bfloat16* __restrict__ k_pool,
-    nv_bfloat16* __restrict__ v_pool,
+    void* __restrict__ k_pool_raw,
+    void* __restrict__ v_pool_raw,
+    unsigned char* __restrict__ k_scales,
+    unsigned char* __restrict__ v_scales,
     int T,
     int Hq,
     int Hkv,
@@ -226,38 +232,75 @@ __global__ __launch_bounds__(128) void qwen4_paged_qk_norm_rope_kv_write_cuda(
   __shared__ nv_bfloat16 s_rope[4][D];
 
   if (role >= Hq + Hkv) {
-    // Value copy warp: copy v_in[t, hkv, :] -> v_pool[pg, hkv, off, :]
+    // Value warp: write v_in[t, hkv, :] -> v_pool[pg, hkv, off, :]
     const int slot = slot_mapping[t];
     if (slot < 0 || static_cast<long long>(slot) >= pool_capacity) return;
     const int hkv = role - (Hq + Hkv);
     const int pg = slot / block_size;
     const int off = slot - pg * block_size;
     const nv_bfloat16* v_src = v_in + (long long)t * v_st + (long long)hkv * v_sh;
-    nv_bfloat16* v_dst =
-        v_pool + (((long long)pg * Hkv + hkv) * block_size + off) * D;
-    const bool vec16 =
-        (((reinterpret_cast<unsigned long long>(v_src) |
-           reinterpret_cast<unsigned long long>(v_dst)) & 15ull) == 0);
-    if (vec16) {
-      reinterpret_cast<uint4*>(v_dst)[lane] =
-          reinterpret_cast<const uint4*>(v_src)[lane];
-    } else {
+    const long long row_idx = ((long long)pg * Hkv + hkv) * block_size + off;
+    if constexpr (IS_NVFP4) {
+      if (lane < 16) {
+        float vx[16];
+        const nv_bfloat16* grp_src = v_src + (lane << 4);
+        if ((reinterpret_cast<unsigned long long>(v_src) & 15ull) == 0) {
+          const uint4 r0 = reinterpret_cast<const uint4*>(grp_src)[0];
+          const uint4 r1 = reinterpret_cast<const uint4*>(grp_src)[1];
+          const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&r0);
+          const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&r1);
 #pragma unroll
-      for (int k = 0; k < 8; ++k) {
-        const int d = lane + k * 32;
-        v_dst[d] = v_src[d];
+          for (int i = 0; i < 4; ++i) {
+            const float2 f0 = __bfloat1622float2(p0[i]);
+            vx[2 * i] = f0.x;
+            vx[2 * i + 1] = f0.y;
+            const float2 f1 = __bfloat1622float2(p1[i]);
+            vx[8 + 2 * i] = f1.x;
+            vx[8 + 2 * i + 1] = f1.y;
+          }
+        } else {
+#pragma unroll
+          for (int i = 0; i < 16; ++i) {
+            vx[i] = __bfloat162float(grp_src[i]);
+          }
+        }
+        uint2 packed;
+        unsigned char sf_u8;
+        kv_quantize_group16_nvfp4(vx, packed, sf_u8);
+        unsigned char* v_dst =
+            reinterpret_cast<unsigned char*>(v_pool_raw) + row_idx * 128LL;
+        reinterpret_cast<uint2*>(v_dst)[lane] = packed;
+        v_scales[row_idx * 16LL + lane] = sf_u8;
       }
+      return;
+    } else {
+      nv_bfloat16* v_dst =
+          reinterpret_cast<nv_bfloat16*>(v_pool_raw) + row_idx * D;
+      const bool vec16 =
+          (((reinterpret_cast<unsigned long long>(v_src) |
+             reinterpret_cast<unsigned long long>(v_dst)) & 15ull) == 0);
+      if (vec16) {
+        reinterpret_cast<uint4*>(v_dst)[lane] =
+            reinterpret_cast<const uint4*>(v_src)[lane];
+      } else {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+          const int d = lane + k * 32;
+          v_dst[d] = v_src[d];
+        }
+      }
+      return;
     }
-    return;
   }
 
   const bool is_q = (role < Hq);
   const nv_bfloat16* src;
-  nv_bfloat16* dst;
+  nv_bfloat16* row_dst;
   const void* norm_w;
+  long long k_row_idx = 0;
   if (is_q) {
     src = q_in + (long long)t * q_st + (long long)role * q_sh;
-    dst = q_out + ((long long)role * T + t) * D;
+    row_dst = q_out + ((long long)role * T + t) * D;
     norm_w = q_norm_w;
   } else {
     const int slot = slot_mapping[t];
@@ -265,8 +308,13 @@ __global__ __launch_bounds__(128) void qwen4_paged_qk_norm_rope_kv_write_cuda(
     const int hkv = role - Hq;
     const int pg = slot / block_size;
     const int off = slot - pg * block_size;
+    k_row_idx = ((long long)pg * Hkv + hkv) * block_size + off;
     src = k_in + (long long)t * k_st + (long long)hkv * k_sh;
-    dst = k_pool + (((long long)pg * Hkv + hkv) * block_size + off) * D;
+    if constexpr (IS_NVFP4) {
+      row_dst = s_rope[warp_in_cta];
+    } else {
+      row_dst = reinterpret_cast<nv_bfloat16*>(k_pool_raw) + k_row_idx * D;
+    }
     norm_w = k_norm_w;
   }
 
@@ -305,7 +353,7 @@ __global__ __launch_bounds__(128) void qwen4_paged_qk_norm_rope_kv_write_cuda(
 
   if (rope_dims == 64) {
     // Qwen4 fast path: rope_dims=64 -> half_rope=32 -> pair (lane, lane+32)
-    // lives in registers n[0] & n[1] of the same lane (0 SMEM, 0 sync)!
+    // lives in registers n[0] & n[1] of the same lane (0 SMEM for BF16)!
     const int pos = positions[t];
     float costheta, sintheta;
     if constexpr (HAS_YARN) {
@@ -323,11 +371,11 @@ __global__ __launch_bounds__(128) void qwen4_paged_qk_norm_rope_kv_write_cuda(
     }
     const float x1 = __bfloat162float(n[0]);
     const float x2 = __bfloat162float(n[1]);
-    dst[lane] = __float2bfloat16_rn(x1 * costheta - x2 * sintheta);
-    dst[lane + 32] = __float2bfloat16_rn(x1 * sintheta + x2 * costheta);
+    row_dst[lane] = __float2bfloat16_rn(x1 * costheta - x2 * sintheta);
+    row_dst[lane + 32] = __float2bfloat16_rn(x1 * sintheta + x2 * costheta);
 #pragma unroll
     for (int k = 2; k < 8; ++k) {
-      dst[lane + k * 32] = n[k];
+      row_dst[lane + k * 32] = n[k];
     }
   } else if (rope_dims > 0) {
     nv_bfloat16* sr = s_rope[warp_in_cta];
@@ -335,7 +383,7 @@ __global__ __launch_bounds__(128) void qwen4_paged_qk_norm_rope_kv_write_cuda(
     for (int k = 0; k < 8; ++k) {
       const int d = lane + k * 32;
       if (d < rope_dims) sr[d] = n[k];
-      else dst[d] = n[k];
+      else row_dst[d] = n[k];
     }
     __syncwarp();
     const int half_rope = rope_dims >> 1;
@@ -358,13 +406,34 @@ __global__ __launch_bounds__(128) void qwen4_paged_qk_norm_rope_kv_write_cuda(
       }
       const float x1 = __bfloat162float(sr[i]);
       const float x2 = __bfloat162float(sr[i + half_rope]);
-      dst[i] = __float2bfloat16_rn(x1 * costheta - x2 * sintheta);
-      dst[i + half_rope] = __float2bfloat16_rn(x1 * sintheta + x2 * costheta);
+      row_dst[i] = __float2bfloat16_rn(x1 * costheta - x2 * sintheta);
+      row_dst[i + half_rope] = __float2bfloat16_rn(x1 * sintheta + x2 * costheta);
     }
   } else {
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
-      dst[lane + k * 32] = n[k];
+      row_dst[lane + k * 32] = n[k];
+    }
+  }
+
+  if constexpr (IS_NVFP4) {
+    if (!is_q) {
+      __syncwarp();
+      if (lane < 16) {
+        const nv_bfloat16* sr = s_rope[warp_in_cta] + (lane << 4);
+        float kx[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+          kx[i] = __bfloat162float(sr[i]);
+        }
+        uint2 packed;
+        unsigned char sf_u8;
+        kv_quantize_group16_nvfp4(kx, packed, sf_u8);
+        unsigned char* k_dst =
+            reinterpret_cast<unsigned char*>(k_pool_raw) + k_row_idx * 128LL;
+        reinterpret_cast<uint2*>(k_dst)[lane] = packed;
+        k_scales[k_row_idx * 16LL + lane] = sf_u8;
+      }
     }
   }
 }
@@ -420,10 +489,61 @@ __device__ __forceinline__ void pqsa_load_page_kv256_checked(
   ptx_cp_commit();
 }
 
+__device__ __forceinline__ void pqsa_load_page_kv256_nvfp4_unchecked(
+    nv_bfloat16* dst, const void* pool_base, const unsigned char* scales_base,
+    int pg, int Hkv, int hkv, int num_pool_blocks, int tid) {
+  const int r0 = tid >> 4;
+  const int g = tid & 15;
+  const bool page_ok = (pg >= 0 && pg < num_pool_blocks);
+  const long long page_row = page_ok ? (((long long)pg * Hkv + hkv) * 32LL) : 0LL;
+  const uint2* p_u2 = reinterpret_cast<const uint2*>(pool_base);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int r = r0 + i * 8;
+    uint4 lo = make_uint4(0u, 0u, 0u, 0u);
+    uint4 hi = make_uint4(0u, 0u, 0u, 0u);
+    if (page_ok) {
+      const long long g_off = (page_row + r) * 16LL + g;
+      kv_dequant_group16_nvfp4_to_bf16_u4x2(
+          __ldg(p_u2 + g_off), __ldg(scales_base + g_off), lo, hi);
+    }
+    *reinterpret_cast<uint4*>(&dst[pqsa_swiz256(r, g * 2)]) = lo;
+    *reinterpret_cast<uint4*>(&dst[pqsa_swiz256(r, g * 2 + 1)]) = hi;
+  }
+}
+
+__device__ __forceinline__ void pqsa_load_page_kv256_nvfp4_checked(
+    nv_bfloat16* dst, const void* pool_base, const unsigned char* scales_base,
+    int pg, int Hkv, int hkv, int num_pool_blocks,
+    int k_start, int K_len, int tid) {
+  const int r0 = tid >> 4;
+  const int g = tid & 15;
+  const bool page_ok = (pg >= 0 && pg < num_pool_blocks);
+  const long long page_row = page_ok ? (((long long)pg * Hkv + hkv) * 32LL) : 0LL;
+  const uint2* p_u2 = reinterpret_cast<const uint2*>(pool_base);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int r = r0 + i * 8;
+    const bool ok = page_ok && (k_start + r < K_len);
+    uint4 lo = make_uint4(0u, 0u, 0u, 0u);
+    uint4 hi = make_uint4(0u, 0u, 0u, 0u);
+    if (ok) {
+      const long long g_off = (page_row + r) * 16LL + g;
+      kv_dequant_group16_nvfp4_to_bf16_u4x2(
+          __ldg(p_u2 + g_off), __ldg(scales_base + g_off), lo, hi);
+    }
+    *reinterpret_cast<uint4*>(&dst[pqsa_swiz256(r, g * 2)]) = lo;
+    *reinterpret_cast<uint4*>(&dst[pqsa_swiz256(r, g * 2 + 1)]) = hi;
+  }
+}
+
+template <bool IS_NVFP4>
 __global__ __launch_bounds__(128, 2) void qwen4_paged_dense_prefill_d256_cuda(
     const nv_bfloat16* __restrict__ Q,
-    const nv_bfloat16* __restrict__ k_pool,
-    const nv_bfloat16* __restrict__ v_pool,
+    const void* __restrict__ k_pool,
+    const void* __restrict__ v_pool,
+    const unsigned char* __restrict__ k_scales,
+    const unsigned char* __restrict__ v_scales,
     const int* __restrict__ block_table,
     nv_bfloat16* __restrict__ O,
     int Hkv,
@@ -493,12 +613,24 @@ __global__ __launch_bounds__(128, 2) void qwen4_paged_dense_prefill_d256_cuda(
   };
 
   int cur_pg = get_pg(0);
-  if (num_full_tiles > 0) {
-    pqsa_load_page_kv256_unchecked(
-        sK, k_pool, cur_pg, Hkv, hkv, num_pool_blocks, tid);
+  if constexpr (IS_NVFP4) {
+    if (num_full_tiles > 0) {
+      pqsa_load_page_kv256_nvfp4_unchecked(
+          sK, k_pool, k_scales, cur_pg, Hkv, hkv, num_pool_blocks, tid);
+    } else {
+      pqsa_load_page_kv256_nvfp4_checked(
+          sK, k_pool, k_scales, cur_pg, Hkv, hkv, num_pool_blocks, 0, K_len, tid);
+    }
   } else {
-    pqsa_load_page_kv256_checked(
-        sK, k_pool, cur_pg, Hkv, hkv, num_pool_blocks, 0, K_len, tid);
+    if (num_full_tiles > 0) {
+      pqsa_load_page_kv256_unchecked(
+          sK, reinterpret_cast<const nv_bfloat16*>(k_pool),
+          cur_pg, Hkv, hkv, num_pool_blocks, tid);
+    } else {
+      pqsa_load_page_kv256_checked(
+          sK, reinterpret_cast<const nv_bfloat16*>(k_pool),
+          cur_pg, Hkv, hkv, num_pool_blocks, 0, K_len, tid);
+    }
   }
 
   float accO[32][4];
@@ -527,15 +659,27 @@ R"cuda(
     const int k_start = tile * BC;
     const int next_pg = (tile + 1 < num_tiles) ? get_pg(tile + 1) : -1;
 
-    ptx_cp_wait<0>();
+    if constexpr (!IS_NVFP4) ptx_cp_wait<0>();
     __syncthreads();
 
-    if (tile < num_full_tiles) {
-      pqsa_load_page_kv256_unchecked(
-          sV, v_pool, cur_pg, Hkv, hkv, num_pool_blocks, tid);
+    if constexpr (IS_NVFP4) {
+      if (tile < num_full_tiles) {
+        pqsa_load_page_kv256_nvfp4_unchecked(
+            sV, v_pool, v_scales, cur_pg, Hkv, hkv, num_pool_blocks, tid);
+      } else {
+        pqsa_load_page_kv256_nvfp4_checked(
+            sV, v_pool, v_scales, cur_pg, Hkv, hkv, num_pool_blocks, k_start, K_len, tid);
+      }
     } else {
-      pqsa_load_page_kv256_checked(
-          sV, v_pool, cur_pg, Hkv, hkv, num_pool_blocks, k_start, K_len, tid);
+      if (tile < num_full_tiles) {
+        pqsa_load_page_kv256_unchecked(
+            sV, reinterpret_cast<const nv_bfloat16*>(v_pool),
+            cur_pg, Hkv, hkv, num_pool_blocks, tid);
+      } else {
+        pqsa_load_page_kv256_checked(
+            sV, reinterpret_cast<const nv_bfloat16*>(v_pool),
+            cur_pg, Hkv, hkv, num_pool_blocks, k_start, K_len, tid);
+      }
     }
 
     float s_acc[4][4] = {};
@@ -667,17 +811,30 @@ R"cuda(
     m_row0 = new_m0;
     m_row1 = new_m1;
 
-    ptx_cp_wait<0>();
+    if constexpr (!IS_NVFP4) ptx_cp_wait<0>();
     __syncthreads();
 
     if (tile + 1 < num_tiles) {
-      if (tile + 1 < num_full_tiles) {
-        pqsa_load_page_kv256_unchecked(
-            sK, k_pool, next_pg, Hkv, hkv, num_pool_blocks, tid);
+      if constexpr (IS_NVFP4) {
+        if (tile + 1 < num_full_tiles) {
+          pqsa_load_page_kv256_nvfp4_unchecked(
+              sK, k_pool, k_scales, next_pg, Hkv, hkv, num_pool_blocks, tid);
+        } else {
+          pqsa_load_page_kv256_nvfp4_checked(
+              sK, k_pool, k_scales, next_pg, Hkv, hkv, num_pool_blocks,
+              (tile + 1) * BC, K_len, tid);
+        }
       } else {
-        pqsa_load_page_kv256_checked(
-            sK, k_pool, next_pg, Hkv, hkv, num_pool_blocks,
-            (tile + 1) * BC, K_len, tid);
+        if (tile + 1 < num_full_tiles) {
+          pqsa_load_page_kv256_unchecked(
+              sK, reinterpret_cast<const nv_bfloat16*>(k_pool),
+              next_pg, Hkv, hkv, num_pool_blocks, tid);
+        } else {
+          pqsa_load_page_kv256_checked(
+              sK, reinterpret_cast<const nv_bfloat16*>(k_pool),
+              next_pg, Hkv, hkv, num_pool_blocks,
+              (tile + 1) * BC, K_len, tid);
+        }
       }
     }
     cur_pg = next_pg;
@@ -736,10 +893,11 @@ R"cuda(
 // Grid: dim3((q_cnt + 63) / 64, (max_complete + 63) / 64, 1), Block: dim3(256, 1, 1)
 // (blockIdx.x = q_tile varies fastest so concurrent CTAs share index_pool K-tiles in L2!)
 // ----------------------------------------------------------------------------
+template <bool IDX_FP8>
 __global__ __launch_bounds__(256, 2) void qwen4_qsa_paged_index_score_tc_cuda(
     const nv_bfloat16* __restrict__ iq,
     const void* __restrict__ iw,
-    const nv_bfloat16* __restrict__ index_pool,
+    const void* __restrict__ index_pool,
     const int* __restrict__ block_table,
     float* __restrict__ scores,
     int Q_len,
@@ -769,18 +927,51 @@ __global__ __launch_bounds__(256, 2) void qwen4_qsa_paged_index_score_tc_cuda(
 
   const int c8 = tid & 15;
   const int r0 = tid >> 4;
+  if constexpr (IDX_FP8) {
+    const uint2* ip_u2 = reinterpret_cast<const uint2*>(index_pool);
 #pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const int r = r0 + i * 16;
-    const int gb = b_base + r;
-    const int page_idx = gb >> 3;
-    bool ok = (gb < max_complete) && (page_idx < max_pages);
-    int pg = ok ? __ldg(block_table + page_idx) : -1;
-    ok = ok && (pg >= 0) && (pg < num_pool_blocks);
-    const nv_bfloat16* gp = ok
-        ? (index_pool + ((size_t)pg * 8 + (gb & 7)) * ID + c8 * 8)
-        : index_pool;
-    pqsa_cp16_zfill(&sK[pqsa_swiz128(r, c8)], gp, ok);
+    for (int i = 0; i < 4; ++i) {
+      const int r = r0 + i * 16;
+      const int gb = b_base + r;
+      const int page_idx = gb >> 3;
+      bool ok = (gb < max_complete) && (page_idx < max_pages);
+      int pg = ok ? __ldg(block_table + page_idx) : -1;
+      ok = ok && (pg >= 0) && (pg < num_pool_blocks);
+      uint4 out_u4 = make_uint4(0u, 0u, 0u, 0u);
+      if (ok) {
+        const uint2 pk =
+            __ldg(ip_u2 + (((size_t)pg * 8 + (gb & 7)) * 16) + c8);
+        const __nv_bfloat162 b0 =
+            kv_e4m3x2_to_bf16x2(static_cast<unsigned short>(pk.x & 0xFFFFu));
+        const __nv_bfloat162 b1 =
+            kv_e4m3x2_to_bf16x2(static_cast<unsigned short>(pk.x >> 16));
+        const __nv_bfloat162 b2 =
+            kv_e4m3x2_to_bf16x2(static_cast<unsigned short>(pk.y & 0xFFFFu));
+        const __nv_bfloat162 b3 =
+            kv_e4m3x2_to_bf16x2(static_cast<unsigned short>(pk.y >> 16));
+        out_u4 = make_uint4(
+            *reinterpret_cast<const unsigned int*>(&b0),
+            *reinterpret_cast<const unsigned int*>(&b1),
+            *reinterpret_cast<const unsigned int*>(&b2),
+            *reinterpret_cast<const unsigned int*>(&b3));
+      }
+      *reinterpret_cast<uint4*>(&sK[pqsa_swiz128(r, c8)]) = out_u4;
+    }
+  } else {
+    const nv_bfloat16* ip_bf16 = reinterpret_cast<const nv_bfloat16*>(index_pool);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int r = r0 + i * 16;
+      const int gb = b_base + r;
+      const int page_idx = gb >> 3;
+      bool ok = (gb < max_complete) && (page_idx < max_pages);
+      int pg = ok ? __ldg(block_table + page_idx) : -1;
+      ok = ok && (pg >= 0) && (pg < num_pool_blocks);
+      const nv_bfloat16* gp = ok
+          ? (ip_bf16 + ((size_t)pg * 8 + (gb & 7)) * ID + c8 * 8)
+          : ip_bf16;
+      pqsa_cp16_zfill(&sK[pqsa_swiz128(r, c8)], gp, ok);
+    }
   }
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
@@ -1427,11 +1618,13 @@ R"cuda(
 // Supports both base_pos == 0 and base_pos > 0.
 // Grid: dim3((Q_len + BQ - 1) / BQ, Hkv, 1), Block: dim3(128, 1, 1)
 // ----------------------------------------------------------------------------
-template <int GQA, int BQ>
+template <int GQA, int BQ, bool IS_NVFP4>
 __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_sdpa_prefill_qtiled_cuda(
     const nv_bfloat16* __restrict__ Q,
-    const nv_bfloat16* __restrict__ k_pool,
-    const nv_bfloat16* __restrict__ v_pool,
+    const void* __restrict__ k_pool,
+    const void* __restrict__ v_pool,
+    const unsigned char* __restrict__ k_scales,
+    const unsigned char* __restrict__ v_scales,
     const int* __restrict__ block_table,
     const int* __restrict__ tile_blks,
     const unsigned int* __restrict__ tile_cmask,
@@ -1533,26 +1726,52 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_sdpa_prefill_qtiled_cu
     }
   };
 
-  auto load_kv_paged = [&](nv_bfloat16* dst, const nv_bfloat16* pool_base, int buf) {
-    const int r_in_blk = tid >> 5;
-    const int c8 = tid & 31;
-#pragma unroll
-    for (int s = 0; s < 8; ++s) {
+  auto load_kv_paged = [&](nv_bfloat16* dst, const void* pool_base,
+                           const unsigned char* scales_base, int buf) {
+    if constexpr (IS_NVFP4) {
+      const int s = tid >> 4;
+      const int g = tid & 15;
       const int pg = s_pg[buf][s];
       const bool ok = (pg >= 0);
-      const int off = s_off4[buf][s] + r_in_blk;
-      const nv_bfloat16* gp = ok
-          ? (pool_base + (((long long)pg * Hkv + hkv) * 32 + off) * D + c8 * 8)
-          : pool_base;
-      pqsa_cp16_zfill(&dst[pqsa_swiz256(s * 4 + r_in_blk, c8)], gp, ok);
+      const long long base_row = ok
+          ? (((long long)pg * Hkv + hkv) * 32LL + s_off4[buf][s])
+          : 0LL;
+      const uint2* p_u2 = reinterpret_cast<const uint2*>(pool_base);
+#pragma unroll
+      for (int r_in_blk = 0; r_in_blk < 4; ++r_in_blk) {
+        uint4 lo = make_uint4(0u, 0u, 0u, 0u);
+        uint4 hi = make_uint4(0u, 0u, 0u, 0u);
+        if (ok) {
+          const long long g_off = (base_row + r_in_blk) * 16LL + g;
+          kv_dequant_group16_nvfp4_to_bf16_u4x2(
+              __ldg(p_u2 + g_off), __ldg(scales_base + g_off), lo, hi);
+        }
+        const int row = s * 4 + r_in_blk;
+        *reinterpret_cast<uint4*>(&dst[pqsa_swiz256(row, g * 2)]) = lo;
+        *reinterpret_cast<uint4*>(&dst[pqsa_swiz256(row, g * 2 + 1)]) = hi;
+      }
+    } else {
+      const nv_bfloat16* p_bf16 = reinterpret_cast<const nv_bfloat16*>(pool_base);
+      const int r_in_blk = tid >> 5;
+      const int c8 = tid & 31;
+#pragma unroll
+      for (int s = 0; s < 8; ++s) {
+        const int pg = s_pg[buf][s];
+        const bool ok = (pg >= 0);
+        const int off = s_off4[buf][s] + r_in_blk;
+        const nv_bfloat16* gp = ok
+            ? (p_bf16 + (((long long)pg * Hkv + hkv) * 32 + off) * D + c8 * 8)
+            : p_bf16;
+        pqsa_cp16_zfill(&dst[pqsa_swiz256(s * 4 + r_in_blk, c8)], gp, ok);
+      }
+      ptx_cp_commit();
     }
-    ptx_cp_commit();
   };
 
   if (num_blk_tiles > 0) {
     fill_tile_meta(0, 0);
     __syncthreads();
-    load_kv_paged(sK, k_pool, 0);
+    load_kv_paged(sK, k_pool, k_scales, 0);
   }
 
   float accO[32][4];
@@ -1578,10 +1797,10 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_sdpa_prefill_qtiled_cu
     const int cur = tile & 1;
     const int nxt = cur ^ 1;
     const bool is_last = (tile + 1 == num_blk_tiles);
-    ptx_cp_wait<0>();
+    if constexpr (!IS_NVFP4) ptx_cp_wait<0>();
     __syncthreads();
 
-    load_kv_paged(sV, v_pool, cur);
+    load_kv_paged(sV, v_pool, v_scales, cur);
     if (!is_last) {
       fill_tile_meta(tile + 1, nxt);
     }
@@ -1703,10 +1922,10 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_sdpa_prefill_qtiled_cu
       m_row1 = new_m1;
     }
 
-    ptx_cp_wait<0>();
+    if constexpr (!IS_NVFP4) ptx_cp_wait<0>();
     __syncthreads();
     if (!is_last) {
-      load_kv_paged(sK, k_pool, nxt);
+      load_kv_paged(sK, k_pool, k_scales, nxt);
     }
 
     if (warp_active) {
@@ -1748,23 +1967,56 @@ R"cuda(
 
     for (int t0 = min_tail; t0 < max_end; t0 += 16) {
       __syncthreads();
-      for (int idx = tid; idx < 512; idx += 128) {
-        const int r = idx >> 5;
-        const int c8 = idx & 31;
-        const int kp = t0 + r;
-        const int pidx = kp >> 5;
-        bool ok = (kp < max_end) && (pidx < max_pages);
-        int pg = ok ? __ldg(block_table + pidx) : -1;
-        ok = ok && (pg >= 0) && (pg < num_pool_blocks);
-        const long long off_el = ok
-            ? ((((long long)pg * Hkv + hkv) * 32 + (kp & 31)) * D + c8 * 8)
-            : 0;
-        pqsa_cp16_zfill(&sK[pqsa_swiz256(r, c8)], ok ? (k_pool + off_el) : k_pool, ok);
-        pqsa_cp16_zfill(&sV[pqsa_swiz256(r, c8)], ok ? (v_pool + off_el) : v_pool, ok);
+      if constexpr (IS_NVFP4) {
+        const uint2* kp_u2 = reinterpret_cast<const uint2*>(k_pool);
+        const uint2* vp_u2 = reinterpret_cast<const uint2*>(v_pool);
+        const int r0 = tid >> 4;
+        const int g = tid & 15;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          const int r = r0 + i * 8;
+          const int kp = t0 + r;
+          const int pidx = kp >> 5;
+          bool ok = (kp < max_end) && (pidx < max_pages);
+          int pg = ok ? __ldg(block_table + pidx) : -1;
+          ok = ok && (pg >= 0) && (pg < num_pool_blocks);
+          uint4 klo = make_uint4(0u, 0u, 0u, 0u), khi = make_uint4(0u, 0u, 0u, 0u);
+          uint4 vlo = make_uint4(0u, 0u, 0u, 0u), vhi = make_uint4(0u, 0u, 0u, 0u);
+          if (ok) {
+            const long long g_off =
+                (((long long)pg * Hkv + hkv) * 32LL + (kp & 31)) * 16LL + g;
+            kv_dequant_group16_nvfp4_to_bf16_u4x2(
+                __ldg(kp_u2 + g_off), __ldg(k_scales + g_off), klo, khi);
+            kv_dequant_group16_nvfp4_to_bf16_u4x2(
+                __ldg(vp_u2 + g_off), __ldg(v_scales + g_off), vlo, vhi);
+          }
+          *reinterpret_cast<uint4*>(&sK[pqsa_swiz256(r, g * 2)]) = klo;
+          *reinterpret_cast<uint4*>(&sK[pqsa_swiz256(r, g * 2 + 1)]) = khi;
+          *reinterpret_cast<uint4*>(&sV[pqsa_swiz256(r, g * 2)]) = vlo;
+          *reinterpret_cast<uint4*>(&sV[pqsa_swiz256(r, g * 2 + 1)]) = vhi;
+        }
+        __syncthreads();
+      } else {
+        const nv_bfloat16* kp_bf16 = reinterpret_cast<const nv_bfloat16*>(k_pool);
+        const nv_bfloat16* vp_bf16 = reinterpret_cast<const nv_bfloat16*>(v_pool);
+        for (int idx = tid; idx < 512; idx += 128) {
+          const int r = idx >> 5;
+          const int c8 = idx & 31;
+          const int kp = t0 + r;
+          const int pidx = kp >> 5;
+          bool ok = (kp < max_end) && (pidx < max_pages);
+          int pg = ok ? __ldg(block_table + pidx) : -1;
+          ok = ok && (pg >= 0) && (pg < num_pool_blocks);
+          const long long off_el = ok
+              ? ((((long long)pg * Hkv + hkv) * 32 + (kp & 31)) * D + c8 * 8)
+              : 0;
+          pqsa_cp16_zfill(&sK[pqsa_swiz256(r, c8)], ok ? (kp_bf16 + off_el) : kp_bf16, ok);
+          pqsa_cp16_zfill(&sV[pqsa_swiz256(r, c8)], ok ? (vp_bf16 + off_el) : vp_bf16, ok);
+        }
+        ptx_cp_commit();
+        ptx_cp_wait<0>();
+        __syncthreads();
       }
-      ptx_cp_commit();
-      ptx_cp_wait<0>();
-      __syncthreads();
 
       float s00 = 0.0f, s01 = 0.0f, s02 = 0.0f, s03 = 0.0f;
       float s10 = 0.0f, s11 = 0.0f, s12 = 0.0f, s13 = 0.0f;
@@ -1894,11 +2146,13 @@ R"cuda(
 // <4, 12>: 44 KB SMEM (2 CTAs/SM) for gqa <= 12; <3, 16>: 36 KB for gqa <= 16.
 // Grid: dim3((Q_len + BQ - 1) / BQ, Hkv, 1), Block: dim3(BQ * 32, 1, 1)
 // ----------------------------------------------------------------------------
-template <int BQ, int MAX_GQA>
+template <int BQ, int MAX_GQA, bool IS_NVFP4>
 __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_sdpa_prefill_indep4w_cuda(
     const nv_bfloat16* __restrict__ Q,
-    const nv_bfloat16* __restrict__ k_pool,
-    const nv_bfloat16* __restrict__ v_pool,
+    const void* __restrict__ k_pool,
+    const void* __restrict__ v_pool,
+    const unsigned char* __restrict__ k_scales,
+    const unsigned char* __restrict__ v_scales,
     const int* __restrict__ block_table,
     const int* __restrict__ block_ids,
     const int* __restrict__ num_selected,
@@ -2015,19 +2269,43 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_sdpa_prefill_indep4w_c
         }
       }
     }
+    if constexpr (IS_NVFP4) {
+      const int half = lane >> 4;
+      const int g = lane & 15;
+      const uint2* kp_u2 = reinterpret_cast<const uint2*>(k_pool);
 #pragma unroll
-    for (int r = 0; r < 16; ++r) {
-      const int pg = __shfl_sync(0xffffffffu, my_pg, r);
-      const int off = __shfl_sync(0xffffffffu, my_off, r);
-      const bool ok = (pg >= 0);
-      const nv_bfloat16* gp = ok
-          ? (k_pool + (((long long)pg * Hkv + hkv) * 32 + off) * D + lane * 8)
-          : k_pool;
-      pqsa_cp16_zfill(&my_sKV[pqsa_swiz256(r, lane)], gp, ok);
+      for (int i = 0; i < 8; ++i) {
+        const int r = i * 2 + half;
+        const int pg = __shfl_sync(0xffffffffu, my_pg, r);
+        const int off = __shfl_sync(0xffffffffu, my_off, r);
+        uint4 lo = make_uint4(0u, 0u, 0u, 0u);
+        uint4 hi = make_uint4(0u, 0u, 0u, 0u);
+        if (pg >= 0) {
+          const long long g_off =
+              (((long long)pg * Hkv + hkv) * 32LL + off) * 16LL + g;
+          kv_dequant_group16_nvfp4_to_bf16_u4x2(
+              __ldg(kp_u2 + g_off), __ldg(k_scales + g_off), lo, hi);
+        }
+        *reinterpret_cast<uint4*>(&my_sKV[pqsa_swiz256(r, g * 2)]) = lo;
+        *reinterpret_cast<uint4*>(&my_sKV[pqsa_swiz256(r, g * 2 + 1)]) = hi;
+      }
+      __syncwarp();
+    } else {
+      const nv_bfloat16* kp_bf16 = reinterpret_cast<const nv_bfloat16*>(k_pool);
+#pragma unroll
+      for (int r = 0; r < 16; ++r) {
+        const int pg = __shfl_sync(0xffffffffu, my_pg, r);
+        const int off = __shfl_sync(0xffffffffu, my_off, r);
+        const bool ok = (pg >= 0);
+        const nv_bfloat16* gp = ok
+            ? (kp_bf16 + (((long long)pg * Hkv + hkv) * 32 + off) * D + lane * 8)
+            : kp_bf16;
+        pqsa_cp16_zfill(&my_sKV[pqsa_swiz256(r, lane)], gp, ok);
+      }
+      ptx_cp_commit();
+      ptx_cp_wait<0>();
+      __syncwarp();
     }
-    ptx_cp_commit();
-    ptx_cp_wait<0>();
-    __syncwarp();
 
     float s00 = 0.0f, s01 = 0.0f, s02 = 0.0f, s03 = 0.0f;
     float s10 = 0.0f, s11 = 0.0f, s12 = 0.0f, s13 = 0.0f;
@@ -2056,17 +2334,40 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_sdpa_prefill_indep4w_c
     }
     __syncwarp();
 
+    if constexpr (IS_NVFP4) {
+      const int half = lane >> 4;
+      const int g = lane & 15;
+      const uint2* vp_u2 = reinterpret_cast<const uint2*>(v_pool);
 #pragma unroll
-    for (int r = 0; r < 16; ++r) {
-      const int pg = __shfl_sync(0xffffffffu, my_pg, r);
-      const int off = __shfl_sync(0xffffffffu, my_off, r);
-      const bool ok = (pg >= 0);
-      const nv_bfloat16* gp = ok
-          ? (v_pool + (((long long)pg * Hkv + hkv) * 32 + off) * D + lane * 8)
-          : v_pool;
-      pqsa_cp16_zfill(&my_sKV[pqsa_swiz256(r, lane)], gp, ok);
+      for (int i = 0; i < 8; ++i) {
+        const int r = i * 2 + half;
+        const int pg = __shfl_sync(0xffffffffu, my_pg, r);
+        const int off = __shfl_sync(0xffffffffu, my_off, r);
+        uint4 lo = make_uint4(0u, 0u, 0u, 0u);
+        uint4 hi = make_uint4(0u, 0u, 0u, 0u);
+        if (pg >= 0) {
+          const long long g_off =
+              (((long long)pg * Hkv + hkv) * 32LL + off) * 16LL + g;
+          kv_dequant_group16_nvfp4_to_bf16_u4x2(
+              __ldg(vp_u2 + g_off), __ldg(v_scales + g_off), lo, hi);
+        }
+        *reinterpret_cast<uint4*>(&my_sKV[pqsa_swiz256(r, g * 2)]) = lo;
+        *reinterpret_cast<uint4*>(&my_sKV[pqsa_swiz256(r, g * 2 + 1)]) = hi;
+      }
+    } else {
+      const nv_bfloat16* vp_bf16 = reinterpret_cast<const nv_bfloat16*>(v_pool);
+#pragma unroll
+      for (int r = 0; r < 16; ++r) {
+        const int pg = __shfl_sync(0xffffffffu, my_pg, r);
+        const int off = __shfl_sync(0xffffffffu, my_off, r);
+        const bool ok = (pg >= 0);
+        const nv_bfloat16* gp = ok
+            ? (vp_bf16 + (((long long)pg * Hkv + hkv) * 32 + off) * D + lane * 8)
+            : vp_bf16;
+        pqsa_cp16_zfill(&my_sKV[pqsa_swiz256(r, lane)], gp, ok);
+      }
+      ptx_cp_commit();
     }
-    ptx_cp_commit();
 
     const unsigned int vmask = __ballot_sync(0xffffffffu, my_pg >= 0);
     const int c0 = 2 * tid_in_grp;
@@ -2123,7 +2424,7 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_sdpa_prefill_indep4w_c
     m_row0 = new_m0;
     m_row1 = new_m1;
 
-    ptx_cp_wait<0>();
+    if constexpr (!IS_NVFP4) ptx_cp_wait<0>();
     __syncwarp();
 
 #pragma unroll
@@ -2179,10 +2480,11 @@ R"cuda(
 // when nr <= 16, 2 passes when 17 <= nr <= 32).
 // Grid: dim3((max_nb + 31) / 32, num_lanes, 1), Block: dim3(256, 1, 1)
 // ----------------------------------------------------------------------------
+template <bool IDX_FP8>
 __global__ __launch_bounds__(256, 2) void qwen4_qsa_paged_batch_index_score_cuda(
     const nv_bfloat16* __restrict__ iq,
     const void* __restrict__ iw,
-    const nv_bfloat16* __restrict__ index_pool,
+    const void* __restrict__ index_pool,
     const int* __restrict__ block_table,
     const int* __restrict__ row_to_lane,
     const int* __restrict__ lane_num_blocks,
@@ -2284,14 +2586,37 @@ __global__ __launch_bounds__(256, 2) void qwen4_qsa_paged_batch_index_score_cuda
         const int pg = (page_idx < max_pages) ? __ldg(bt_row + page_idx) : -1;
         float kf[8];
         if (pg >= 0 && pg < num_pool_blocks) {
-          const uint4 kv = reinterpret_cast<const uint4*>(
-              index_pool + ((size_t)pg * 8 + (b & 7)) * ID)[lane16];
-          const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&kv);
+          if constexpr (IDX_FP8) {
+            const uint2 kv = __ldg(
+                reinterpret_cast<const uint2*>(index_pool) +
+                (((size_t)pg * 8 + (b & 7)) * 16) + lane16);
+            const float2 f0 =
+                kv_e4m3x2_to_f2(static_cast<unsigned short>(kv.x & 0xFFFFu));
+            const float2 f1 =
+                kv_e4m3x2_to_f2(static_cast<unsigned short>(kv.x >> 16));
+            const float2 f2 =
+                kv_e4m3x2_to_f2(static_cast<unsigned short>(kv.y & 0xFFFFu));
+            const float2 f3 =
+                kv_e4m3x2_to_f2(static_cast<unsigned short>(kv.y >> 16));
+            kf[0] = f0.x;
+            kf[1] = f0.y;
+            kf[2] = f1.x;
+            kf[3] = f1.y;
+            kf[4] = f2.x;
+            kf[5] = f2.y;
+            kf[6] = f3.x;
+            kf[7] = f3.y;
+          } else {
+            const uint4 kv = reinterpret_cast<const uint4*>(
+                reinterpret_cast<const nv_bfloat16*>(index_pool) +
+                ((size_t)pg * 8 + (b & 7)) * ID)[lane16];
+            const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&kv);
 #pragma unroll
-          for (int j = 0; j < 4; ++j) {
-            const float2 f = __bfloat1622float2(kp[j]);
-            kf[2 * j] = f.x;
-            kf[2 * j + 1] = f.y;
+            for (int j = 0; j < 4; ++j) {
+              const float2 f = __bfloat1622float2(kp[j]);
+              kf[2 * j] = f.x;
+              kf[2 * j + 1] = f.y;
+            }
           }
         } else {
 #pragma unroll
@@ -2336,8 +2661,16 @@ __global__ __launch_bounds__(256, 2) void qwen4_qsa_paged_batch_index_score_cuda
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
               const float2 f = __bfloat1622float2(kp[j]);
-              kf[2 * j] = f.x;
-              kf[2 * j + 1] = f.y;
+              if constexpr (IDX_FP8) {
+                const unsigned short packed =
+                    kv_pack_f32x2_to_e4m3x2_rn(f.x, f.y);
+                const float2 fq = kv_e4m3x2_to_f2(packed);
+                kf[2 * j] = fq.x;
+                kf[2 * j + 1] = fq.y;
+              } else {
+                kf[2 * j] = f.x;
+                kf[2 * j + 1] = f.y;
+              }
             }
           } else {
 #pragma unroll
@@ -2642,28 +2975,53 @@ R"cuda(
 // (T=2..32, MASK_MODE=1), and multi-lane batches (L=1..32, mixed dense/sparse)!
 // Grid: dim3(num_splits, T_tot, Hkv), Block: dim3(32, 4, 1)
 // ----------------------------------------------------------------------------
+template <bool IS_NVFP4>
 __device__ __forceinline__ void pqsa_load_paged_kv256_tile(
-    nv_bfloat16* dst, const nv_bfloat16* pool_base,
+    nv_bfloat16* dst, const void* pool_base, const unsigned char* scales_base,
     int Hkv, int hkv, const int* s_pg, const int* s_off, int tid) {
+  if constexpr (IS_NVFP4) {
+    const int r0 = tid >> 4;
+    const int g = tid & 15;
+    const uint2* p_u2 = reinterpret_cast<const uint2*>(pool_base);
 #pragma unroll
-  for (int idx = tid; idx < 1024; idx += 128) {
-    const int r = idx >> 5;
-    const int c8 = idx & 31;
-    const int pg = s_pg[r];
-    const bool ok = (pg >= 0);
-    const nv_bfloat16* gp = ok
-        ? (pool_base + (((long long)pg * Hkv + hkv) * 32 + s_off[r]) * 256 + c8 * 8)
-        : pool_base;
-    pqsa_cp16_zfill(&dst[pqsa_swiz256(r, c8)], gp, ok);
+    for (int i = 0; i < 4; ++i) {
+      const int r = r0 + i * 8;
+      const int pg = s_pg[r];
+      uint4 lo = make_uint4(0u, 0u, 0u, 0u);
+      uint4 hi = make_uint4(0u, 0u, 0u, 0u);
+      if (pg >= 0) {
+        const long long g_off =
+            (((long long)pg * Hkv + hkv) * 32LL + s_off[r]) * 16LL + g;
+        kv_dequant_group16_nvfp4_to_bf16_u4x2(
+            __ldg(p_u2 + g_off), __ldg(scales_base + g_off), lo, hi);
+      }
+      *reinterpret_cast<uint4*>(&dst[pqsa_swiz256(r, g * 2)]) = lo;
+      *reinterpret_cast<uint4*>(&dst[pqsa_swiz256(r, g * 2 + 1)]) = hi;
+    }
+  } else {
+    const nv_bfloat16* p_bf16 = reinterpret_cast<const nv_bfloat16*>(pool_base);
+#pragma unroll
+    for (int idx = tid; idx < 1024; idx += 128) {
+      const int r = idx >> 5;
+      const int c8 = idx & 31;
+      const int pg = s_pg[r];
+      const bool ok = (pg >= 0);
+      const nv_bfloat16* gp = ok
+          ? (p_bf16 + (((long long)pg * Hkv + hkv) * 32 + s_off[r]) * 256 + c8 * 8)
+          : p_bf16;
+      pqsa_cp16_zfill(&dst[pqsa_swiz256(r, c8)], gp, ok);
+    }
+    ptx_cp_commit();
   }
-  ptx_cp_commit();
 }
 
-template <bool SPLIT_K, int MASK_MODE, bool ALL_DENSE>
+template <bool SPLIT_K, int MASK_MODE, bool ALL_DENSE, bool IS_NVFP4>
 __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_batch_sdpa_cuda(
     const nv_bfloat16* __restrict__ Q,
-    const nv_bfloat16* __restrict__ k_pool,
-    const nv_bfloat16* __restrict__ v_pool,
+    const void* __restrict__ k_pool,
+    const void* __restrict__ v_pool,
+    const unsigned char* __restrict__ k_scales,
+    const unsigned char* __restrict__ v_scales,
     const int* __restrict__ block_table,
     const int* __restrict__ row_to_lane,
     const int* __restrict__ query_ends,
@@ -2912,19 +3270,19 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_batch_sdpa_cuda(
   if (tile_start < tile_end) {
     fill_kpos(tile_start, tile_start & 1);
     __syncthreads();
-    pqsa_load_paged_kv256_tile(
-        sK, k_pool, Hkv, hkv, s_pg[tile_start & 1], s_off[tile_start & 1], tid);
+    pqsa_load_paged_kv256_tile<IS_NVFP4>(
+        sK, k_pool, k_scales, Hkv, hkv, s_pg[tile_start & 1], s_off[tile_start & 1], tid);
   }
 )cuda"
 R"cuda(
   for (int tile = tile_start; tile < tile_end; ++tile) {
     const int cur = tile & 1;
     const int nxt = cur ^ 1;
-    ptx_cp_wait<0>();
+    if constexpr (!IS_NVFP4) ptx_cp_wait<0>();
     __syncthreads();
 
-    pqsa_load_paged_kv256_tile(
-        sV, v_pool, Hkv, hkv, s_pg[cur], s_off[cur], tid);
+    pqsa_load_paged_kv256_tile<IS_NVFP4>(
+        sV, v_pool, v_scales, Hkv, hkv, s_pg[cur], s_off[cur], tid);
     if (tile + 1 < tile_end) {
       fill_kpos(tile + 1, nxt);
     }
@@ -2962,12 +3320,12 @@ R"cuda(
       sS[warp][row1][c0 + 1] = s_acc[nt][3];
     }
 
-    ptx_cp_wait<0>();
+    if constexpr (!IS_NVFP4) ptx_cp_wait<0>();
     __syncthreads();
 
     if (tile + 1 < tile_end) {
-      pqsa_load_paged_kv256_tile(
-          sK, k_pool, Hkv, hkv, s_pg[nxt], s_off[nxt], tid);
+      pqsa_load_paged_kv256_tile<IS_NVFP4>(
+          sK, k_pool, k_scales, Hkv, hkv, s_pg[nxt], s_off[nxt], tid);
     }
 
     float local_max0 = -1e30f;
@@ -3117,16 +3475,17 @@ R"cuda(
 // ============================================================================
 
 // ----------------------------------------------------------------------------
-// Kernel 5A: qwen4_gather_pages_cuda<IS_INT8>
-// Gathers [1, Hkv, N, D] BF16 keys & values from BF16 or INT8 token-major
-// paged KV pools [num_blocks, Hkv, block_size, D] by absolute slot index.
+// Kernel 5A: qwen4_gather_pages_cuda<CACHE_MODE, VEC8>
+// CACHE_MODE: 0 = BF16, 1 = INT8, 2 = NVFP4 (uint8 packed + uint8 UE4M3 scale)
+// Gathers [1, Hkv, N, D] BF16 keys & values from token-major paged KV pools
+// by absolute slot index.
 // ----------------------------------------------------------------------------
-template <bool IS_INT8, bool VEC8>
+template <int CACHE_MODE, bool VEC8>
 __global__ __launch_bounds__(256) void qwen4_gather_pages_cuda(
     const void* __restrict__ k_pool,
     const void* __restrict__ v_pool,
-    const float* __restrict__ k_scales,
-    const float* __restrict__ v_scales,
+    const void* __restrict__ k_scales,
+    const void* __restrict__ v_scales,
     const int* __restrict__ slots,
     nv_bfloat16* __restrict__ out_k,
     nv_bfloat16* __restrict__ out_v,
@@ -3135,7 +3494,44 @@ __global__ __launch_bounds__(256) void qwen4_gather_pages_cuda(
     int D,
     int block_size,
     int num_pool_blocks) {
-  if constexpr (!IS_INT8 && VEC8) {
+  if constexpr (CACHE_MODE == 2) {
+    // 1 thread per 16-element NVFP4 group -> reads uint2 (8B) + uint8 scale -> writes 2x uint4 BF16.
+    const int num_groups = D >> 4;
+    const size_t total = (size_t)Hkv * N * num_groups;
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int g = static_cast<int>(idx % num_groups);
+    const size_t ht = idx / num_groups;
+    const int t = static_cast<int>(ht % N);
+    const int h = static_cast<int>(ht / N);
+    const int slot = slots[t];
+    const long long cap = (long long)num_pool_blocks * block_size;
+    uint4 k_lo = make_uint4(0u, 0u, 0u, 0u);
+    uint4 k_hi = make_uint4(0u, 0u, 0u, 0u);
+    uint4 v_lo = make_uint4(0u, 0u, 0u, 0u);
+    uint4 v_hi = make_uint4(0u, 0u, 0u, 0u);
+    if (slot >= 0 && (long long)slot < cap) {
+      const int blk = slot / block_size;
+      const int off = slot - blk * block_size;
+      const size_t si = ((size_t)blk * Hkv + h) * block_size + off;
+      const size_t g_off = si * num_groups + g;
+      const uint2 kp = reinterpret_cast<const uint2*>(k_pool)[g_off];
+      const uint2 vp = reinterpret_cast<const uint2*>(v_pool)[g_off];
+      const unsigned char ks = reinterpret_cast<const unsigned char*>(k_scales)[g_off];
+      const unsigned char vs = reinterpret_cast<const unsigned char*>(v_scales)[g_off];
+      kv_dequant_group16_nvfp4_to_bf16_u4x2(kp, ks, k_lo, k_hi);
+      kv_dequant_group16_nvfp4_to_bf16_u4x2(vp, vs, v_lo, v_hi);
+    }
+    uint4* ok4 = reinterpret_cast<uint4*>(out_k);
+    uint4* ov4 = reinterpret_cast<uint4*>(out_v);
+    ok4[idx * 2] = k_lo;
+    ok4[idx * 2 + 1] = k_hi;
+    ov4[idx * 2] = v_lo;
+    ov4[idx * 2 + 1] = v_hi;
+    return;
+  }
+
+  if constexpr (CACHE_MODE == 0 && VEC8) {
     const int d_u4 = D >> 3;
     const size_t total = (size_t)Hkv * N * d_u4;
     const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -3178,29 +3574,33 @@ __global__ __launch_bounds__(256) void qwen4_gather_pages_cuda(
   const int off = slot - blk * block_size;
   const size_t si = ((size_t)blk * Hkv + h) * block_size + off;
   const size_t ki = si * D + d;
-  if constexpr (IS_INT8) {
+  if constexpr (CACHE_MODE == 1) {
     const signed char kq = reinterpret_cast<const signed char*>(k_pool)[ki];
     const signed char vq = reinterpret_cast<const signed char*>(v_pool)[ki];
-    out_k[idx] = __float2bfloat16_rn(static_cast<float>(kq) * k_scales[si]);
-    out_v[idx] = __float2bfloat16_rn(static_cast<float>(vq) * v_scales[si]);
+    const float* ks_f = reinterpret_cast<const float*>(k_scales);
+    const float* vs_f = reinterpret_cast<const float*>(v_scales);
+    out_k[idx] = __float2bfloat16_rn(static_cast<float>(kq) * ks_f[si]);
+    out_v[idx] = __float2bfloat16_rn(static_cast<float>(vq) * vs_f[si]);
   } else {
     out_k[idx] = reinterpret_cast<const nv_bfloat16*>(k_pool)[ki];
     out_v[idx] = reinterpret_cast<const nv_bfloat16*>(v_pool)[ki];
   }
 }
-
+)cuda"
+R"cuda(
 // ----------------------------------------------------------------------------
-// Kernel 5B: qwen4_gather_window_cuda<IS_INT8, VEC8>
+// Kernel 5B: qwen4_gather_window_cuda<CACHE_MODE, VEC8>
+// CACHE_MODE: 0 = BF16, 1 = INT8, 2 = NVFP4
 // Matches Metal mlx_qwen4_gather_window: gathers tokens[N] from paged pool
 // (token < base via block table) or fresh_k/fresh_v (base <= token < base+FRESH).
 // Out-of-range tokens or invalid block ids zero-fill cleanly.
 // ----------------------------------------------------------------------------
-template <bool IS_INT8, bool VEC8>
+template <int CACHE_MODE, bool VEC8>
 __global__ __launch_bounds__(256) void qwen4_gather_window_cuda(
     const void* __restrict__ k_pool,
     const void* __restrict__ v_pool,
-    const float* __restrict__ k_scales,
-    const float* __restrict__ v_scales,
+    const void* __restrict__ k_scales,
+    const void* __restrict__ v_scales,
     const int* __restrict__ table,
     const int* __restrict__ tokens,
     const nv_bfloat16* __restrict__ fresh_k,
@@ -3215,7 +3615,57 @@ __global__ __launch_bounds__(256) void qwen4_gather_window_cuda(
     int block_size,
     int table_len,
     int num_pool_blocks) {
-  if constexpr (!IS_INT8 && VEC8) {
+  if constexpr (CACHE_MODE == 2) {
+    const int num_groups = D >> 4;
+    const size_t total = (size_t)Hkv * N * num_groups;
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int g = static_cast<int>(idx % num_groups);
+    const size_t ht = idx / num_groups;
+    const int t = static_cast<int>(ht % N);
+    const int h = static_cast<int>(ht / N);
+    const int token = tokens[t];
+    uint4 k_lo = make_uint4(0u, 0u, 0u, 0u);
+    uint4 k_hi = make_uint4(0u, 0u, 0u, 0u);
+    uint4 v_lo = make_uint4(0u, 0u, 0u, 0u);
+    uint4 v_hi = make_uint4(0u, 0u, 0u, 0u);
+    if (token >= 0 && token < base + FRESH) {
+      if (token >= base) {
+        const size_t src_g = ((size_t)h * FRESH + (token - base)) * num_groups + g;
+        const uint4* fk4 = reinterpret_cast<const uint4*>(fresh_k);
+        const uint4* fv4 = reinterpret_cast<const uint4*>(fresh_v);
+        k_lo = fk4[src_g * 2];
+        k_hi = fk4[src_g * 2 + 1];
+        v_lo = fv4[src_g * 2];
+        v_hi = fv4[src_g * 2 + 1];
+      } else {
+        const int pidx = token / block_size;
+        if (pidx < table_len) {
+          const int blk = table[pidx];
+          if (blk >= 0 && blk < num_pool_blocks) {
+            const int off = token - pidx * block_size;
+            const size_t si = ((size_t)blk * Hkv + h) * block_size + off;
+            const size_t g_off = si * num_groups + g;
+            const uint2 kp = reinterpret_cast<const uint2*>(k_pool)[g_off];
+            const uint2 vp = reinterpret_cast<const uint2*>(v_pool)[g_off];
+            const unsigned char ks = reinterpret_cast<const unsigned char*>(k_scales)[g_off];
+            const unsigned char vs = reinterpret_cast<const unsigned char*>(v_scales)[g_off];
+            kv_dequant_group16_nvfp4_to_bf16_u4x2(kp, ks, k_lo, k_hi);
+            kv_dequant_group16_nvfp4_to_bf16_u4x2(vp, vs, v_lo, v_hi);
+          }
+        }
+      }
+    }
+    uint4* ok4 = reinterpret_cast<uint4*>(out_k);
+    uint4* ov4 = reinterpret_cast<uint4*>(out_v);
+    ok4[idx * 2] = k_lo;
+    ok4[idx * 2 + 1] = k_hi;
+    ov4[idx * 2] = v_lo;
+    ov4[idx * 2 + 1] = v_hi;
+    return;
+  }
+
+  if constexpr (CACHE_MODE == 0 && VEC8) {
     const int d_u4 = D >> 3;
     const size_t total = (size_t)Hkv * N * d_u4;
     const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -3285,17 +3735,20 @@ __global__ __launch_bounds__(256) void qwen4_gather_window_cuda(
   const int off = token - pidx * block_size;
   const size_t si = ((size_t)blk * Hkv + h) * block_size + off;
   const size_t ki = si * D + d;
-  if constexpr (IS_INT8) {
+  if constexpr (CACHE_MODE == 1) {
     const signed char kq = reinterpret_cast<const signed char*>(k_pool)[ki];
     const signed char vq = reinterpret_cast<const signed char*>(v_pool)[ki];
-    out_k[idx] = __float2bfloat16_rn(static_cast<float>(kq) * k_scales[si]);
-    out_v[idx] = __float2bfloat16_rn(static_cast<float>(vq) * v_scales[si]);
+    const float* ks_f = reinterpret_cast<const float*>(k_scales);
+    const float* vs_f = reinterpret_cast<const float*>(v_scales);
+    out_k[idx] = __float2bfloat16_rn(static_cast<float>(kq) * ks_f[si]);
+    out_v[idx] = __float2bfloat16_rn(static_cast<float>(vq) * vs_f[si]);
   } else {
     out_k[idx] = reinterpret_cast<const nv_bfloat16*>(k_pool)[ki];
     out_v[idx] = reinterpret_cast<const nv_bfloat16*>(v_pool)[ki];
   }
 }
-
+)cuda"
+R"cuda(
 // ----------------------------------------------------------------------------
 // Kernel 5C: qwen4_paged_kv_compact_rows_cuda
 // In-place compaction of keep <= 16 rows (src_slots[r] -> dst_slots[r]) inside
@@ -3402,6 +3855,81 @@ __global__ __launch_bounds__(256) void qwen4_paged_kv_compact_rows_cuda(
       }
     }
     __syncthreads();
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 5D: qwen4_paged_kv_compact_rows_nvfp4_cuda
+// In-place atomic compaction of keep <= 16 rows across ALL 4 NVFP4 planes:
+//   k_pool / v_pool:     [num_blocks, Hkv, block_size, D/2]  uint8 (D/2 = 8 * S_bytes)
+//   k_scales / v_scales: [num_blocks, Hkv, block_size, D/16] uint8 (S_bytes)
+// 1 warp per (side, hkv): stages ALL keep (uint2 data + uint8 scale) groups in
+// warp registers and executes __syncwarp() before any write, making arbitrary
+// overlapping permutations and cycles 100% safe!
+// Grid: dim3(2 * Hkv, 1, 1), Block: dim3(32, 1, 1)
+// ----------------------------------------------------------------------------
+__global__ __launch_bounds__(32) void qwen4_paged_kv_compact_rows_nvfp4_cuda(
+    unsigned char* __restrict__ k_pool,
+    unsigned char* __restrict__ v_pool,
+    unsigned char* __restrict__ k_scales,
+    unsigned char* __restrict__ v_scales,
+    const int* __restrict__ src_slots,
+    const int* __restrict__ dst_slots,
+    int keep,
+    int Hkv,
+    int block_size,
+    int S_bytes,
+    long long pool_capacity) {
+  const int bh = static_cast<int>(blockIdx.x);
+  const bool is_v = (bh >= Hkv);
+  const int hkv = is_v ? (bh - Hkv) : bh;
+  unsigned char* pool = is_v ? v_pool : k_pool;
+  unsigned char* scales = is_v ? v_scales : k_scales;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const long long D_bytes = static_cast<long long>(S_bytes) << 3;
+
+  for (int g_base = 0; g_base < S_bytes; g_base += 32) {
+    const int g = g_base + lane;
+    const bool in_range = (g < S_bytes);
+    uint2 data_staged[16];
+    unsigned char scale_staged[16];
+    int dst_pg[16];
+    int dst_off[16];
+    bool active[16];
+#pragma unroll
+    for (int r = 0; r < 16; ++r) {
+      if (in_range && r < keep) {
+        const int s = src_slots[r];
+        const int d = dst_slots[r];
+        if (s >= 0 && (long long)s < pool_capacity &&
+            d >= 0 && (long long)d < pool_capacity && s != d) {
+          const int spg = s / block_size;
+          const int soff = s - spg * block_size;
+          const long long s_row = ((long long)spg * Hkv + hkv) * block_size + soff;
+          data_staged[r] = reinterpret_cast<const uint2*>(pool + s_row * D_bytes)[g];
+          scale_staged[r] = scales[s_row * S_bytes + g];
+          const int dpg = d / block_size;
+          dst_pg[r] = dpg;
+          dst_off[r] = d - dpg * block_size;
+          active[r] = true;
+        } else {
+          active[r] = false;
+        }
+      } else {
+        active[r] = false;
+      }
+    }
+    __syncwarp();
+#pragma unroll
+    for (int r = 0; r < 16; ++r) {
+      if (active[r]) {
+        const long long d_row =
+            ((long long)dst_pg[r] * Hkv + hkv) * block_size + dst_off[r];
+        reinterpret_cast<uint2*>(pool + d_row * D_bytes)[g] = data_staged[r];
+        scales[d_row * S_bytes + g] = scale_staged[r];
+      }
+    }
+    __syncwarp();
   }
 }
 )cuda"

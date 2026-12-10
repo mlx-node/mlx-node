@@ -664,7 +664,10 @@ impl Decoder {
         let already_written_cuda = cache.keys.is_none()
             && cache.values.is_none()
             && super::super::cuda_qwen4_fast_enabled()
-            && self.config.kv_format == crate::transformer::KvFormat::Bf16;
+            && matches!(
+                self.config.kv_format,
+                crate::transformer::KvFormat::Bf16 | crate::transformer::KvFormat::Nvfp4
+            );
         if !std::mem::take(&mut cache.paged_kv_prewritten) && !already_written_cuda {
             let shape = [
                 rows as i64,
@@ -1645,17 +1648,21 @@ impl Decoder {
                         pass_started.elapsed().as_secs_f64() * 1000.0 >= budget_ms
                     };
                     if should_pause {
-                        if let Some(adapter) = &mut decoder.paged {
-                            adapter
-                                .eval_pending_pool_writes()
-                                .map_err(Error::from_reason)?;
-                        }
-                        if let Some(ssd_kv) = &mut decoder.ssd_kv {
-                            ssd_kv.eval_pending_gpu_writes()?;
-                        }
+                        let pool_writes = decoder
+                            .paged
+                            .as_ref()
+                            .map(crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval)
+                            .unwrap_or_default();
+                        let ssd_writes = decoder
+                            .ssd_kv
+                            .as_ref()
+                            .map(super::super::ssd_kv::SsdKvPool::pending_gpu_write_arrays)
+                            .unwrap_or_default();
                         let paused_taps = decoder.pause_taps();
                         let paused_ckpt = decoder.prefill_ckpt.take();
                         let mut flush: Vec<&MxArray> = Vec::new();
+                        flush.extend(pool_writes.iter());
+                        flush.extend(ssd_writes.iter());
                         flush.extend(extra_pause_arrays.iter());
                         for s in &run.streams {
                             flush.push(s);
@@ -1678,6 +1685,12 @@ impl Decoder {
                         }
                         if !flush.is_empty() {
                             MxArray::eval_arrays_with_context(&flush, "qwen4::prefill::pause")?;
+                        }
+                        if let Some(adapter) = &mut decoder.paged {
+                            adapter.mark_pending_pool_writes_submitted();
+                        }
+                        if let Some(ssd_kv) = &mut decoder.ssd_kv {
+                            ssd_kv.mark_pending_gpu_writes_submitted();
                         }
                         run.running_taps = paused_taps;
                         run.prefill_ckpt = paused_ckpt;

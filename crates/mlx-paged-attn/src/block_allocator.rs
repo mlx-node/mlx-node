@@ -602,13 +602,19 @@ impl BlockAllocator {
     /// the count covers the need. Blocks the pool has not grown yet do not
     /// count: the caller grows the pool first, as Splash
     /// `KvPool::takeFreePages` grows an extent before the claim reaches the
+    /// Pure read-only capacity check matching [`Self::reserve`] without
+    /// allocating or evicting any cached blocks.
+    pub fn can_reserve(&self, n: u32, held: u32) -> bool {
+        let need = n.saturating_add(held);
+        let free = self.num_free_blocks();
+        free >= need || free.saturating_add(self.live_evictable_blocks()) >= need
+    }
+
     /// ledger. `held` blocks stay free for waiting claims ranked above the
     /// caller (Splash `KvPool::takeFreePages` hands out a free page only
     /// while more than `held` are free).
     pub fn reserve(&mut self, n: u32, held: u32) -> Result<Vec<Arc<PhysicalBlock>>, u32> {
-        let need = n.saturating_add(held);
-        let free = self.num_free_blocks();
-        if free < need && free.saturating_add(self.live_evictable_blocks()) < need {
+        if !self.can_reserve(n, held) {
             return Err(0);
         }
         let mut taken = Vec::with_capacity(n as usize);

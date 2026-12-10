@@ -9903,9 +9903,17 @@ fn cuda_phase0_memory_planning_on_102gib_host() {
     }
 
     if !mlx_core::accelerator::host_has_metal() {
+        let expected_default = if mlx_core::accelerator::cuda_ops_available()
+            && mlx_core::models::qwen4_exp::cuda_sm_supports_nvfp4_kv(
+                mlx_core::accelerator::caps().cuda_sm,
+            ) {
+            KvFormat::Nvfp4
+        } else {
+            KvFormat::Bf16
+        };
         assert_eq!(
             resolve_kv_format("Qwen4Exp", None, &c).unwrap(),
-            KvFormat::Bf16
+            expected_default
         );
         assert!(resolve_kv_format("Qwen4Exp", Some("int8"), &c).is_err());
     }

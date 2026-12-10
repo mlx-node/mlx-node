@@ -5281,6 +5281,8 @@ fn qwen4_35b_qsa_paged_qtiled_gqa8_parity() {
         None,
         &kp_arr,
         &vp_arr,
+        None,
+        None,
         Some(&ip_arr),
         &bt_arr,
         BASE_POS,
@@ -5719,6 +5721,8 @@ fn test_paged_qsa_attention_batch_lanes_tree_cuda_parity_and_isolation() {
             &k_pool,
             &v_pool,
             None,
+            None,
+            None,
             &bt_arr,
             &r2l_arr,
             &qends_arr,
@@ -5754,6 +5758,8 @@ fn test_paged_qsa_attention_batch_lanes_tree_cuda_parity_and_isolation() {
                 None,
                 &k_pool,
                 &v_pool,
+                None,
+                None,
                 None,
                 &bt_solo,
                 &r2l_solo,
@@ -5984,6 +5990,8 @@ fn test_paged_qsa_attention_batch_lanes_tree_cuda_parity_and_isolation() {
             None,
             &k_pool,
             &v_pool,
+            None,
+            None,
             Some(&idx_pool),
             &bt_arr,
             &r2l_arr,
@@ -6053,6 +6061,8 @@ fn test_paged_qsa_attention_batch_lanes_tree_cuda_parity_and_isolation() {
                 None,
                 &k_pool,
                 &v_pool,
+                None,
+                None,
                 Some(&idx_pool),
                 &bt_solo,
                 &r2l_solo,
@@ -6079,4 +6089,3062 @@ fn test_paged_qsa_attention_batch_lanes_tree_cuda_parity_and_isolation() {
             row_off += t;
         }
     }
+}
+
+// =========================================================================
+// 19. Round 4 Bottleneck #2: Batched Multi-Lane GDN Tree 0-ULP Parity
+// =========================================================================
+fn build_conv_taps_for_tree(parent: &[i32]) -> Vec<i32> {
+    let step_back = |idx: i32| -> i32 {
+        if idx >= 0 {
+            parent[idx as usize]
+        } else {
+            idx - 1
+        }
+    };
+    let mut flat = Vec::with_capacity(parent.len() * 4);
+    for i in 0..parent.len() {
+        let t3 = i as i32;
+        let t2 = step_back(t3);
+        let t1 = step_back(t2);
+        let t0 = step_back(t1);
+        flat.extend_from_slice(&[t0, t1, t2, t3]);
+    }
+    flat
+}
+
+#[test]
+fn qwen4_gdn_tree_batch_lanes_cuda_zero_ulp_parity() {
+    if !cuda_available() {
+        return;
+    }
+    const D: usize = 128;
+    const EPS: f64 = 1e-6;
+    let mut rng = Rng::new(0x7E3E_B47C);
+
+    struct LaneCfg {
+        parents: Vec<i32>,
+        prev_keep: usize,
+        /// `None` => contiguous `0..prev_keep`, `Some(idx)` => non-contiguous local indices.
+        prev_local_idx: Option<Vec<i32>>,
+        /// If `Some(off)`, lane shares a single `[16, ...]` wave-shared prior tape at `off`.
+        shared_prev_off: Option<usize>,
+    }
+
+    let cases: Vec<(&str, usize, usize, bool, bool, bool, bool, Vec<LaneCfg>)> = vec![
+        (
+            "L1_f32_sigmoid_tiled",
+            16,
+            48,
+            true,
+            true,
+            false,
+            false,
+            vec![LaneCfg {
+                parents: vec![-1, 0, 1, 0, 3, 4, 1, 6],
+                prev_keep: 3,
+                prev_local_idx: Some(vec![0, 2, 5]),
+                shared_prev_off: None,
+            }],
+        ),
+        (
+            "L4_hetero_bf16_shared_prev_tiled",
+            16,
+            48,
+            true,
+            true,
+            true,
+            true,
+            vec![
+                // Lane 0: prev_keep == 0 (inactive read-only state alias)
+                LaneCfg {
+                    parents: vec![-1, 0, 1, 0, 3],
+                    prev_keep: 0,
+                    prev_local_idx: None,
+                    shared_prev_off: None,
+                },
+                // Lane 1: contiguous prefix prev_keep == 3
+                LaneCfg {
+                    parents: vec![-1, 0, 1, 2, 0, 4, 5, 1, 7],
+                    prev_keep: 3,
+                    prev_local_idx: None,
+                    shared_prev_off: None,
+                },
+                // Lane 2: non-contiguous from wave-shared prior tape at offset 0
+                LaneCfg {
+                    parents: vec![-1],
+                    prev_keep: 4,
+                    prev_local_idx: Some(vec![0, 1, 3, 6]),
+                    shared_prev_off: Some(0),
+                },
+                // Lane 3: non-contiguous from SAME wave-shared prior tape at offset 8
+                LaneCfg {
+                    parents: vec![-1, 0, 0, 1, 2, 3, 4],
+                    prev_keep: 2,
+                    prev_local_idx: Some(vec![0, 5]),
+                    shared_prev_off: Some(8),
+                },
+            ],
+        ),
+        (
+            "L2_hv32_silu_nontiled",
+            16,
+            32,
+            false,
+            false,
+            true,
+            false,
+            vec![
+                LaneCfg {
+                    parents: vec![-1, 0, 1, 2, 3, 4],
+                    prev_keep: 2,
+                    prev_local_idx: Some(vec![0, 3]),
+                    shared_prev_off: None,
+                },
+                LaneCfg {
+                    parents: vec![-1, 0, 1, 0, 3],
+                    prev_keep: 0,
+                    prev_local_idx: None,
+                    shared_prev_off: None,
+                },
+            ],
+        ),
+    ];
+
+    for (tag, hk, hv, tiled_heads, sigmoid_gate, ab_bf16, norm_bf16, lane_cfgs) in cases {
+        let num_lanes = lane_cfgs.len();
+        let w = (2 * hk + hv) * D;
+        let z_dim = hv * D;
+        let t_tot: usize = lane_cfgs.iter().map(|c| c.parents.len()).sum();
+
+        let qkv_v: Vec<f32> = (0..t_tot * w)
+            .map(|_| f32_round_bf16(rng.uniform(-0.8, 0.8)))
+            .collect();
+        let z_v: Vec<f32> = (0..t_tot * z_dim)
+            .map(|_| f32_round_bf16(rng.uniform(-1.5, 1.5)))
+            .collect();
+        let a_v: Vec<f32> = (0..t_tot * hv)
+            .map(|_| {
+                let v = rng.uniform(-0.5, 0.5);
+                if ab_bf16 { f32_round_bf16(v) } else { v }
+            })
+            .collect();
+        let b_v: Vec<f32> = (0..t_tot * hv)
+            .map(|_| {
+                let v = rng.uniform(-1.2, 1.2);
+                if ab_bf16 { f32_round_bf16(v) } else { v }
+            })
+            .collect();
+        let conv_w_v: Vec<f32> = (0..w * 4).map(|_| rng.uniform(-0.3, 0.3)).collect();
+        let scale_v: Vec<f32> = (0..hv).map(|_| rng.uniform(-0.8, -0.05)).collect();
+        let dt_v: Vec<f32> = (0..hv).map(|_| rng.uniform(-0.5, 0.5)).collect();
+        let norm_w_v: Vec<f32> = (0..D)
+            .map(|_| {
+                let v = rng.uniform(0.5, 1.5);
+                if norm_bf16 { f32_round_bf16(v) } else { v }
+            })
+            .collect();
+
+        let qkv_all = bf16_array(&qkv_v, &[1, t_tot as i64, w as i64]);
+        let z_all = bf16_array(&z_v, &[1, t_tot as i64, z_dim as i64]);
+        let a_all = if ab_bf16 {
+            bf16_array(&a_v, &[1, t_tot as i64, hv as i64])
+        } else {
+            MxArray::from_float32(&a_v, &[1, t_tot as i64, hv as i64]).unwrap()
+        };
+        let b_all = if ab_bf16 {
+            bf16_array(&b_v, &[1, t_tot as i64, hv as i64])
+        } else {
+            MxArray::from_float32(&b_v, &[1, t_tot as i64, hv as i64]).unwrap()
+        };
+        let conv_w = MxArray::from_float32(&conv_w_v, &[w as i64, 4]).unwrap();
+        let scale = MxArray::from_float32(&scale_v, &[hv as i64]).unwrap();
+        let dt = MxArray::from_float32(&dt_v, &[hv as i64]).unwrap();
+        let norm_w = if norm_bf16 {
+            bf16_array(&norm_w_v, &[D as i64])
+        } else {
+            MxArray::from_float32(&norm_w_v, &[D as i64]).unwrap()
+        };
+
+        // Shared prior wave tape [16, ...] for lanes with shared_prev_off.is_some()
+        let shared_pk_v: Vec<f32> = (0..16 * hk * D)
+            .map(|_| f32_round_bf16(rng.uniform(-0.3, 0.3)))
+            .collect();
+        let shared_pv_v: Vec<f32> = (0..16 * hv * D)
+            .map(|_| f32_round_bf16(rng.uniform(-0.4, 0.4)))
+            .collect();
+        let shared_pg_v: Vec<f32> = (0..16 * hv).map(|_| rng.uniform(0.85, 0.99)).collect();
+        let shared_pb_v: Vec<f32> = (0..16 * hv).map(|_| rng.uniform(0.05, 0.95)).collect();
+        let shared_pk = bf16_array(&shared_pk_v, &[16, hk as i64, D as i64]);
+        let shared_pv = bf16_array(&shared_pv_v, &[16, hv as i64, D as i64]);
+        let shared_pg = MxArray::from_float32(&shared_pg_v, &[16, hv as i64]).unwrap();
+        let shared_pb = MxArray::from_float32(&shared_pb_v, &[16, hv as i64]).unwrap();
+
+        let mut row_offsets = vec![0i32];
+        let mut all_conv_taps = Vec::with_capacity(t_tot * 4);
+        let mut all_parents = Vec::with_capacity(t_tot);
+        let mut prev_keep_host = vec![0i32; num_lanes];
+        let mut prev_indices_host = vec![0i32; num_lanes * 16];
+        let mut active_prev_mask = 0u32;
+
+        let mut state_ins = Vec::with_capacity(num_lanes);
+        let mut state_in_bits = Vec::with_capacity(num_lanes);
+        let mut conv_ins = Vec::with_capacity(num_lanes);
+        let mut conv_in_bits = Vec::with_capacity(num_lanes);
+        let mut prev_ks = Vec::with_capacity(num_lanes);
+        let mut prev_vs = Vec::with_capacity(num_lanes);
+        let mut prev_gs = Vec::with_capacity(num_lanes);
+        let mut prev_bs = Vec::with_capacity(num_lanes);
+
+        let mut cursor = 0i32;
+        for (l, cfg) in lane_cfgs.iter().enumerate() {
+            cursor += cfg.parents.len() as i32;
+            row_offsets.push(cursor);
+            all_conv_taps.extend_from_slice(&build_conv_taps_for_tree(&cfg.parents));
+            all_parents.extend_from_slice(&cfg.parents);
+
+            let s_v: Vec<f32> = (0..hv * D * D).map(|_| rng.uniform(-0.2, 0.2)).collect();
+            let s_arr = MxArray::from_float32(&s_v, &[1, hv as i64, D as i64, D as i64]).unwrap();
+            s_arr.eval();
+            state_in_bits.push(s_v.iter().map(|v| v.to_bits()).collect::<Vec<u32>>());
+            state_ins.push(s_arr);
+
+            let c_v: Vec<f32> = (0..3 * w)
+                .map(|_| f32_round_bf16(rng.uniform(-0.8, 0.8)))
+                .collect();
+            let c_arr = bf16_array(&c_v, &[3, w as i64]);
+            c_arr.eval();
+            conv_in_bits.push(c_arr.to_uint16_native().unwrap());
+            conv_ins.push(c_arr);
+
+            if cfg.prev_keep > 0 {
+                active_prev_mask |= 1u32 << l;
+                prev_keep_host[l] = cfg.prev_keep as i32;
+                let base_off = cfg.shared_prev_off.unwrap_or(0) as i32;
+                for j in 0..cfg.prev_keep {
+                    let local = cfg.prev_local_idx.as_ref().map_or(j as i32, |idx| idx[j]);
+                    prev_indices_host[l * 16 + j] = base_off + local;
+                }
+                if cfg.shared_prev_off.is_some() {
+                    prev_ks.push(shared_pk.clone());
+                    prev_vs.push(shared_pv.clone());
+                    prev_gs.push(shared_pg.clone());
+                    prev_bs.push(shared_pb.clone());
+                } else {
+                    let s_len = 8i64;
+                    let pk_v: Vec<f32> = (0..s_len as usize * hk * D)
+                        .map(|_| f32_round_bf16(rng.uniform(-0.3, 0.3)))
+                        .collect();
+                    let pv_v: Vec<f32> = (0..s_len as usize * hv * D)
+                        .map(|_| f32_round_bf16(rng.uniform(-0.4, 0.4)))
+                        .collect();
+                    let pg_v: Vec<f32> = (0..s_len as usize * hv)
+                        .map(|_| rng.uniform(0.85, 0.99))
+                        .collect();
+                    let pb_v: Vec<f32> = (0..s_len as usize * hv)
+                        .map(|_| rng.uniform(0.05, 0.95))
+                        .collect();
+                    prev_ks.push(bf16_array(&pk_v, &[1, s_len, hk as i64, D as i64]));
+                    prev_vs.push(bf16_array(&pv_v, &[1, s_len, hv as i64, D as i64]));
+                    prev_gs.push(MxArray::from_float32(&pg_v, &[1, s_len, hv as i64]).unwrap());
+                    prev_bs.push(MxArray::from_float32(&pb_v, &[1, s_len, hv as i64]).unwrap());
+                }
+            } else {
+                prev_ks.push(
+                    MxArray::zeros(&[1, hk as i64, D as i64], Some(DType::BFloat16)).unwrap(),
+                );
+                prev_vs.push(
+                    MxArray::zeros(&[1, hv as i64, D as i64], Some(DType::BFloat16)).unwrap(),
+                );
+                prev_gs.push(MxArray::zeros(&[1, hv as i64], Some(DType::Float32)).unwrap());
+                prev_bs.push(MxArray::zeros(&[1, hv as i64], Some(DType::Float32)).unwrap());
+            }
+        }
+
+        let roff_arr = MxArray::from_int32(&row_offsets, &[(num_lanes + 1) as i64]).unwrap();
+        let taps_arr = MxArray::from_int32(&all_conv_taps, &[t_tot as i64, 4]).unwrap();
+        let parent_arr = MxArray::from_int32(&all_parents, &[t_tot as i64]).unwrap();
+        let pkeep_arr = MxArray::from_int32(&prev_keep_host, &[num_lanes as i64]).unwrap();
+        let pidx_arr = MxArray::from_int32(&prev_indices_host, &[num_lanes as i64, 16]).unwrap();
+
+        // Reference: run per-lane `prepare_tree` + `tree_step_deferred_with_gate`
+        let mut ref_outs = Vec::with_capacity(num_lanes);
+        let mut ref_ks = Vec::with_capacity(num_lanes);
+        let mut ref_vs = Vec::with_capacity(num_lanes);
+        let mut ref_gs = Vec::with_capacity(num_lanes);
+        let mut ref_bs = Vec::with_capacity(num_lanes);
+        let mut ref_convs = Vec::with_capacity(num_lanes);
+        let mut ref_states = Vec::with_capacity(num_lanes);
+        for (l, cfg) in lane_cfgs.iter().enumerate() {
+            let lo = row_offsets[l] as i64;
+            let hi = row_offsets[l + 1] as i64;
+            let r_l = (hi - lo) as usize;
+            let qkv_l = qkv_all.slice_axis(1, lo, hi).unwrap();
+            let a_l = a_all.slice_axis(1, lo, hi).unwrap();
+            let b_l = b_all.slice_axis(1, lo, hi).unwrap();
+            let z_l = z_all.slice_axis(1, lo, hi).unwrap();
+            let taps_l =
+                MxArray::from_int32(&build_conv_taps_for_tree(&cfg.parents), &[r_l as i64, 4])
+                    .unwrap();
+            let par_l = MxArray::from_int32(&cfg.parents, &[r_l as i64]).unwrap();
+            let [ql, kl, vl, gl, bl, next_conv] = gdn_hooks::prepare_tree(
+                &qkv_l,
+                &a_l,
+                &b_l,
+                &conv_w,
+                &conv_ins[l],
+                &scale,
+                &dt,
+                &taps_l,
+                false,
+                false,
+            )
+            .unwrap()
+            .expect("prepare_tree admitted");
+
+            let (pk4, pv4, pg3, pb3, pidx_opt) = if cfg.prev_keep > 0 {
+                let (k4, v4, g3, b3) = if let Some(off) = cfg.shared_prev_off {
+                    (
+                        prev_ks[l]
+                            .slice_axis(0, off as i64, off as i64 + 8)
+                            .unwrap()
+                            .expand_dims(0)
+                            .unwrap(),
+                        prev_vs[l]
+                            .slice_axis(0, off as i64, off as i64 + 8)
+                            .unwrap()
+                            .expand_dims(0)
+                            .unwrap(),
+                        prev_gs[l]
+                            .slice_axis(0, off as i64, off as i64 + 8)
+                            .unwrap()
+                            .expand_dims(0)
+                            .unwrap(),
+                        prev_bs[l]
+                            .slice_axis(0, off as i64, off as i64 + 8)
+                            .unwrap()
+                            .expand_dims(0)
+                            .unwrap(),
+                    )
+                } else {
+                    (
+                        prev_ks[l].clone(),
+                        prev_vs[l].clone(),
+                        prev_gs[l].clone(),
+                        prev_bs[l].clone(),
+                    )
+                };
+                let idx_arr = cfg
+                    .prev_local_idx
+                    .as_ref()
+                    .map(|v| MxArray::from_int32(v, &[v.len() as i64]).unwrap());
+                (Some(k4), Some(v4), Some(g3), Some(b3), idx_arr)
+            } else {
+                (None, None, None, None, None)
+            };
+            let pending = if cfg.prev_keep > 0 {
+                Some((
+                    pk4.as_ref().unwrap(),
+                    pv4.as_ref().unwrap(),
+                    pg3.as_ref().unwrap(),
+                    pb3.as_ref().unwrap(),
+                    cfg.prev_keep as i32,
+                    pidx_opt.as_ref(),
+                ))
+            } else {
+                None
+            };
+            let (out_l, state_l) = gdn_hooks::tree_step_deferred_with_gate(
+                &ql,
+                &kl,
+                &vl,
+                &gl,
+                &bl,
+                &state_ins[l],
+                pending,
+                &par_l,
+                &z_l,
+                &norm_w,
+                EPS as f32,
+                tiled_heads,
+                sigmoid_gate,
+            )
+            .unwrap()
+            .expect("tree_step_deferred_with_gate admitted");
+            ref_outs.push(out_l);
+            ref_ks.push(kl);
+            ref_vs.push(vl);
+            ref_gs.push(gl);
+            ref_bs.push(bl);
+            ref_convs.push(next_conv);
+            ref_states.push(state_l);
+        }
+
+        // Run batched kernel with `inplace_state_mask = 0` (cloned/shared
+        // snapshot preservation check: active lanes MUST allocate fresh
+        // `state_outs[l]` and leave `state_ins[l]` bit-for-bit untouched!).
+        let state_in_ptrs: Vec<*const std::ffi::c_void> =
+            state_ins.iter().map(MxArray::storage_ptr).collect();
+        for (l, &p) in state_in_ptrs.iter().enumerate() {
+            assert!(!p.is_null(), "{tag} lane {l}: evaluated state_in ptr null");
+        }
+        let s_refs: Vec<&MxArray> = state_ins.iter().collect();
+        let c_refs: Vec<&MxArray> = conv_ins.iter().collect();
+        let pk_refs: Vec<&MxArray> = prev_ks.iter().collect();
+        let pv_refs: Vec<&MxArray> = prev_vs.iter().collect();
+        let pg_refs: Vec<&MxArray> = prev_gs.iter().collect();
+        let pb_refs: Vec<&MxArray> = prev_bs.iter().collect();
+        let got = gdn_tree_batch_lanes_cuda(
+            &qkv_all,
+            &z_all,
+            &a_all,
+            &b_all,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            &roff_arr,
+            &taps_arr,
+            &parent_arr,
+            &pkeep_arr,
+            &pidx_arr,
+            &s_refs,
+            &c_refs,
+            &pk_refs,
+            &pv_refs,
+            &pg_refs,
+            &pb_refs,
+            active_prev_mask,
+            0,
+            EPS,
+            tiled_heads,
+            sigmoid_gate,
+        )
+        .unwrap()
+        .expect("gdn_tree_batch_lanes_cuda admitted");
+
+        let got_out_bits = got.out.to_uint16_native().unwrap();
+        let got_k_bits = got.k_tape.to_uint16_native().unwrap();
+        let got_v_bits = got.v_tape.to_uint16_native().unwrap();
+        let got_g_f32 = got.g_tape.to_float32().unwrap();
+        let got_b_f32 = got.beta_tape.to_float32().unwrap();
+
+        for l in 0..num_lanes {
+            let lo = row_offsets[l] as usize;
+            let hi = row_offsets[l + 1] as usize;
+            assert_eq!(
+                &got_out_bits[lo * z_dim..hi * z_dim],
+                &ref_outs[l].to_uint16_native().unwrap()[..],
+                "{tag} lane {l}: out 0-ULP mismatch"
+            );
+            assert_eq!(
+                &got_k_bits[lo * hk * D..hi * hk * D],
+                &ref_ks[l].to_uint16_native().unwrap()[..],
+                "{tag} lane {l}: k_tape 0-ULP mismatch"
+            );
+            assert_eq!(
+                &got_v_bits[lo * hv * D..hi * hv * D],
+                &ref_vs[l].to_uint16_native().unwrap()[..],
+                "{tag} lane {l}: v_tape 0-ULP mismatch"
+            );
+            let ref_g_bits: Vec<u32> = ref_gs[l]
+                .to_float32()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            let got_g_bits: Vec<u32> = got_g_f32[lo * hv..hi * hv]
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            assert_eq!(
+                got_g_bits, ref_g_bits,
+                "{tag} lane {l}: g_tape 0-ULP mismatch"
+            );
+
+            let ref_b_bits: Vec<u32> = ref_bs[l]
+                .to_float32()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            let got_b_bits: Vec<u32> = got_b_f32[lo * hv..hi * hv]
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            assert_eq!(
+                got_b_bits, ref_b_bits,
+                "{tag} lane {l}: beta_tape 0-ULP mismatch"
+            );
+
+            assert_eq!(
+                got.conv_outs[l].to_uint16_native().unwrap(),
+                ref_convs[l].to_uint16_native().unwrap(),
+                "{tag} lane {l}: conv_out 0-ULP mismatch"
+            );
+            // Verify `conv_ins[l]` was NOT mutated
+            assert_eq!(
+                conv_ins[l].to_uint16_native().unwrap(),
+                conv_in_bits[l],
+                "{tag} lane {l}: conv_in was mutated!"
+            );
+            // Verify `state_outs[l]` matches reference 0-ULP
+            let got_s_bits: Vec<u32> = got.state_outs[l]
+                .to_float32()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            let ref_s_bits: Vec<u32> = ref_states[l]
+                .to_float32()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            assert_eq!(
+                got_s_bits, ref_s_bits,
+                "{tag} lane {l}: state_out 0-ULP mismatch"
+            );
+            let got_s_ptr = got.state_outs[l].storage_ptr();
+            assert!(
+                !got_s_ptr.is_null(),
+                "{tag} lane {l}: got state_out ptr null"
+            );
+            if (active_prev_mask & (1u32 << l)) != 0 {
+                assert_ne!(
+                    got_s_ptr, state_in_ptrs[l],
+                    "{tag} lane {l}: inplace_state_mask=0 MUST allocate a fresh state_out buffer"
+                );
+            } else {
+                assert_eq!(
+                    got_s_ptr, state_in_ptrs[l],
+                    "{tag} lane {l}: inactive prev_keep=0 lane MUST alias state_in read-only"
+                );
+            }
+            // Verify cloned `state_ins[l]` was preserved untouched!
+            let cur_in_bits: Vec<u32> = state_ins[l]
+                .to_float32()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            assert_eq!(
+                cur_in_bits, state_in_bits[l],
+                "{tag} lane {l}: cloned state_in was mutated despite inplace_state_mask=0!"
+            );
+        }
+
+        // Test in-place donation path (`inplace_state_mask = active_prev_mask`):
+        // build uniquely-owned states, record their GPU storage pointers, pass
+        // them into `gdn_tree_batch_lanes_cuda`, drop them BEFORE eval, and
+        // assert `state_outs[l]` aliases the EXACT same GPU buffer (0 alloc!)
+        // while matching `ref_states[l]` at 0-ULP!
+        let (owned_ptrs, donated_out) = {
+            let owned_states: Vec<MxArray> = state_ins
+                .iter()
+                .map(|s| {
+                    let c = s.deep_copy().unwrap();
+                    c.eval();
+                    c
+                })
+                .collect();
+            let ptrs: Vec<*const std::ffi::c_void> =
+                owned_states.iter().map(MxArray::storage_ptr).collect();
+            for (l, &p) in ptrs.iter().enumerate() {
+                assert!(!p.is_null(), "{tag} lane {l}: owned_state ptr null");
+            }
+            let os_refs: Vec<&MxArray> = owned_states.iter().collect();
+            let res = gdn_tree_batch_lanes_cuda(
+                &qkv_all,
+                &z_all,
+                &a_all,
+                &b_all,
+                &conv_w,
+                &scale,
+                &dt,
+                &norm_w,
+                &roff_arr,
+                &taps_arr,
+                &parent_arr,
+                &pkeep_arr,
+                &pidx_arr,
+                &os_refs,
+                &c_refs,
+                &pk_refs,
+                &pv_refs,
+                &pg_refs,
+                &pb_refs,
+                active_prev_mask,
+                active_prev_mask,
+                EPS,
+                tiled_heads,
+                sigmoid_gate,
+            )
+            .unwrap()
+            .expect("donated gdn_tree_batch_lanes_cuda admitted");
+            (ptrs, res)
+            // `owned_states` dropped here BEFORE evaluating `donated_out`!
+        };
+        assert_eq!(
+            donated_out.out.to_uint16_native().unwrap(),
+            got_out_bits,
+            "{tag}: donated out 0-ULP mismatch"
+        );
+        for l in 0..num_lanes {
+            let don_s_bits: Vec<u32> = donated_out.state_outs[l]
+                .to_float32()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            let ref_s_bits: Vec<u32> = ref_states[l]
+                .to_float32()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            assert_eq!(
+                don_s_bits, ref_s_bits,
+                "{tag} lane {l}: donated state_out 0-ULP mismatch"
+            );
+            let don_s_ptr = donated_out.state_outs[l].storage_ptr();
+            assert_eq!(
+                don_s_ptr, owned_ptrs[l],
+                "{tag} lane {l}: inplace_state_mask bit=1 MUST reuse exact GPU buffer (zero alloc!)"
+            );
+        }
+
+        // Mixed mask check: when >= 2 active lanes exist, allow in-place on the
+        // lowest active lane only and verify the other active lanes preserve
+        // their cloned snapshot untouched with distinct buffers!
+        if active_prev_mask.count_ones() >= 2 {
+            let mixed_mask = 1u32 << active_prev_mask.trailing_zeros();
+            let mut mixed_owned: Vec<MxArray> = state_ins
+                .iter()
+                .map(|s| {
+                    let c = s.deep_copy().unwrap();
+                    c.eval();
+                    c
+                })
+                .collect();
+            let mixed_ptrs: Vec<*const std::ffi::c_void> =
+                mixed_owned.iter().map(MxArray::storage_ptr).collect();
+            let preserved_snapshots: Vec<Option<MxArray>> = (0..num_lanes)
+                .map(|l| {
+                    if (active_prev_mask & (1u32 << l)) != 0 && (mixed_mask & (1u32 << l)) == 0 {
+                        Some(mixed_owned[l].clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let mixed_out = {
+                let m_refs: Vec<&MxArray> = mixed_owned.iter().collect();
+                let res = gdn_tree_batch_lanes_cuda(
+                    &qkv_all,
+                    &z_all,
+                    &a_all,
+                    &b_all,
+                    &conv_w,
+                    &scale,
+                    &dt,
+                    &norm_w,
+                    &roff_arr,
+                    &taps_arr,
+                    &parent_arr,
+                    &pkeep_arr,
+                    &pidx_arr,
+                    &m_refs,
+                    &c_refs,
+                    &pk_refs,
+                    &pv_refs,
+                    &pg_refs,
+                    &pb_refs,
+                    active_prev_mask,
+                    mixed_mask,
+                    EPS,
+                    tiled_heads,
+                    sigmoid_gate,
+                )
+                .unwrap()
+                .expect("mixed-mask gdn_tree_batch_lanes_cuda admitted");
+                mixed_owned.clear();
+                res
+            };
+            assert_eq!(
+                mixed_out.out.to_uint16_native().unwrap(),
+                got_out_bits,
+                "{tag}: mixed-mask out 0-ULP mismatch"
+            );
+            for l in 0..num_lanes {
+                let mix_s_bits: Vec<u32> = mixed_out.state_outs[l]
+                    .to_float32()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect();
+                let ref_s_bits: Vec<u32> = ref_states[l]
+                    .to_float32()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect();
+                assert_eq!(
+                    mix_s_bits, ref_s_bits,
+                    "{tag} lane {l}: mixed-mask state_out 0-ULP mismatch"
+                );
+                let mix_ptr = mixed_out.state_outs[l].storage_ptr();
+                if (active_prev_mask & (1u32 << l)) == 0 || (mixed_mask & (1u32 << l)) != 0 {
+                    assert_eq!(
+                        mix_ptr, mixed_ptrs[l],
+                        "{tag} lane {l}: mixed-mask bit=1 or inactive MUST alias GPU buffer"
+                    );
+                } else {
+                    assert_ne!(
+                        mix_ptr, mixed_ptrs[l],
+                        "{tag} lane {l}: mixed-mask bit=0 MUST allocate fresh buffer"
+                    );
+                    let snap_bits: Vec<u32> = preserved_snapshots[l]
+                        .as_ref()
+                        .unwrap()
+                        .to_float32()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect();
+                    assert_eq!(
+                        snap_bits, state_in_bits[l],
+                        "{tag} lane {l}: mixed-mask bit=0 snapshot was mutated!"
+                    );
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 20. Round 4 Bottleneck #2: Batched QSA Extra-Index Compress-Gather Parity
+//     + Dummy E=1 Fixed-Topology Parity
+// =========================================================================
+#[test]
+fn qwen4_index_kpool_compress_gather_cuda_zero_ulp_parity() {
+    if !cuda_available() {
+        return;
+    }
+    const D: usize = 128;
+    const ROPE_DIMS: usize = 64;
+    const ROPE_BASE: f32 = 1_000_000.0;
+    const EPS: f32 = 1e-6;
+    let mut rng = Rng::new(0xC049_E551);
+
+    let t_tot = 32usize;
+    let ik_v: Vec<f32> = (0..t_tot * D)
+        .map(|_| f32_round_bf16(rng.uniform(-1.5, 1.5)))
+        .collect();
+    let ik_all = bf16_array(&ik_v, &[t_tot as i64, D as i64]);
+
+    let tail_rows_owned: Vec<MxArray> = (0..12)
+        .map(|slot| {
+            let tv: Vec<f32> = (0..D)
+                .map(|_| f32_round_bf16(rng.uniform(-1.5, 1.5)))
+                .collect();
+            if slot % 2 == 0 {
+                bf16_array(&tv, &[1, D as i64])
+            } else {
+                bf16_array(&tv, &[D as i64])
+            }
+        })
+        .collect();
+    let tail_refs: Vec<&MxArray> = tail_rows_owned.iter().collect();
+
+    let w_f32_v: Vec<f32> = (0..D).map(|_| rng.uniform(0.5, 1.5)).collect();
+    let w_bf_v: Vec<f32> = w_f32_v.iter().copied().map(f32_round_bf16).collect();
+    let w_f32 = MxArray::from_float32(&w_f32_v, &[D as i64]).unwrap();
+    let w_bf = bf16_array(&w_bf_v, &[D as i64]);
+
+    let inv_freq_v: Vec<f32> = (0..ROPE_DIMS / 2)
+        .map(|i| {
+            let exp = (2 * i) as f32 / ROPE_DIMS as f32;
+            (1.0 / ROPE_BASE.powf(exp)) * 0.75
+        })
+        .collect();
+    let inv_freq = MxArray::from_float32(&inv_freq_v, &[(ROPE_DIMS / 2) as i64]).unwrap();
+
+    for &(e_blocks, use_yarn, w_is_f32, w_off) in &[
+        (1usize, false, true, 0.0f32),
+        (7, false, false, 1.0),
+        (32, false, true, 0.0),
+        (16, true, true, 0.0),
+        (32, true, false, 1.0),
+    ] {
+        let mut src_indices = Vec::with_capacity(e_blocks * 4);
+        let mut block_positions = Vec::with_capacity(e_blocks);
+        for b in 0..e_blocks {
+            // Non-monotonic and duplicate positions across 4 lanes
+            let pos = match b % 5 {
+                0 => 2048 + (b as i32) * 4,
+                1 => 2048 + (b as i32) * 4, // duplicate pos across sibling branches!
+                2 => 4096 - (b as i32) * 4, // decreasing pos
+                3 => 2052,                  // repeated fixed pos
+                _ => 8192 + (b as i32) * 8,
+            };
+            block_positions.push(pos);
+            for k in 0..4 {
+                if (b + k) % 3 == 0 {
+                    // Use committed tail slots -1..-12 across all 12 slots!
+                    let slot = (b * 3 + k) % 12;
+                    src_indices.push(-(slot as i32 + 1));
+                } else {
+                    let row = (b * 5 + k * 7) % t_tot;
+                    src_indices.push(row as i32);
+                }
+            }
+        }
+        let src_arr = MxArray::from_int32(&src_indices, &[e_blocks as i64, 4]).unwrap();
+        let pos_arr = MxArray::from_int32(&block_positions, &[e_blocks as i64]).unwrap();
+        let norm_w = if w_is_f32 { &w_f32 } else { &w_bf };
+        let (inv_opt, mscale) = if use_yarn {
+            (Some(&inv_freq), 1.125f32)
+        } else {
+            (None, 1.0f32)
+        };
+
+        let got = index_kpool_compress_gather_cuda(
+            &ik_all, &tail_refs, &src_arr, &pos_arr, norm_w, inv_opt, ROPE_DIMS, ROPE_BASE, mscale,
+            EPS, w_off,
+        )
+        .unwrap()
+        .expect("index_kpool_compress_gather_cuda admitted");
+        let got_bits = got.to_uint16_native().unwrap();
+
+        // Compare EVERY block 0-ULP bit-for-bit against per-block `index_kpool_compress_cuda`!
+        for b in 0..e_blocks {
+            let mut parts = Vec::with_capacity(4);
+            for k in 0..4 {
+                let s = src_indices[b * 4 + k];
+                if s >= 0 {
+                    parts.push(ik_all.slice_axis(0, s as i64, s as i64 + 1).unwrap());
+                } else {
+                    let slot = (-(s + 1)) as usize;
+                    parts.push(tail_rows_owned[slot].reshape(&[1, D as i64]).unwrap());
+                }
+            }
+            let raw4 = MxArray::concatenate_many(parts.iter().collect(), Some(0)).unwrap();
+            let ref_row = index_kpool_compress_cuda(
+                &raw4,
+                norm_w,
+                inv_opt,
+                ROPE_DIMS,
+                ROPE_BASE,
+                mscale,
+                EPS,
+                w_off,
+                block_positions[b] as usize,
+                4,
+            )
+            .unwrap()
+            .expect("index_kpool_compress_cuda admitted");
+            let ref_bits = ref_row.to_uint16_native().unwrap();
+            assert_eq!(
+                &got_bits[b * D..(b + 1) * D],
+                &ref_bits[..],
+                "compress_gather(E={e_blocks}, yarn={use_yarn}, f32w={w_is_f32}) block {b} 0-ULP mismatch"
+            );
+        }
+    }
+
+    // Verify dummy E=1 (`row_extra_cnt == 0`, `tail_mask == tree_mask`) produces
+    // 0-ULP bit-exact output vs `tree_extra = None` in `paged_qsa_attention_batch_lanes_tree_cuda`!
+    {
+        const HQ: usize = 16;
+        const HKV: usize = 2;
+        const HD: usize = 256;
+        const PAGE_SIZE: usize = 32;
+        const TOPK: usize = 4; // 16 tokens -> base=20 is sparse with E=0 for a 2-node tree!
+        let num_pages = 4usize;
+        let base = 20usize;
+        let t_l = 2usize;
+        let parents = [-1i32, 0];
+        let tmasks = [0b01u32, 0b11u32];
+
+        let k_pool_v: Vec<f32> = (0..num_pages * HKV * PAGE_SIZE * HD)
+            .map(|_| f32_round_bf16(rng.uniform(-0.3, 0.3)))
+            .collect();
+        let v_pool_v: Vec<f32> = (0..num_pages * HKV * PAGE_SIZE * HD)
+            .map(|_| f32_round_bf16(rng.uniform(-0.3, 0.3)))
+            .collect();
+        let idx_pool_v: Vec<f32> = (0..num_pages * 8 * D)
+            .map(|_| f32_round_bf16(rng.uniform(-0.3, 0.3)))
+            .collect();
+        let q_v: Vec<f32> = (0..HQ * t_l * HD)
+            .map(|_| f32_round_bf16(rng.uniform(-0.4, 0.4)))
+            .collect();
+        let iq_v: Vec<f32> = (0..4 * t_l * D)
+            .map(|_| f32_round_bf16(rng.uniform(-0.4, 0.4)))
+            .collect();
+
+        let k_pool = bf16_array(
+            &k_pool_v,
+            &[num_pages as i64, HKV as i64, PAGE_SIZE as i64, HD as i64],
+        );
+        let v_pool = bf16_array(
+            &v_pool_v,
+            &[num_pages as i64, HKV as i64, PAGE_SIZE as i64, HD as i64],
+        );
+        let idx_pool = bf16_array(&idx_pool_v, &[num_pages as i64, 8, D as i64]);
+        let q = bf16_array(&q_v, &[1, HQ as i64, t_l as i64, HD as i64]);
+        let iq = bf16_array(&iq_v, &[1, 4, t_l as i64, D as i64]);
+
+        let bt = MxArray::from_int32(&[0, 1], &[1, 2]).unwrap();
+        let r2l = MxArray::zeros(&[t_l as i64], Some(DType::Int32)).unwrap();
+        let qends = MxArray::from_int32(&[(base + t_l) as i32; 2], &[t_l as i64]).unwrap();
+        let lane_nb = MxArray::from_int32(&[(base / 4) as i32], &[1]).unwrap();
+        let tm = MxArray::from_uint32(&tmasks, &[t_l as i64]).unwrap();
+        let ltbase = MxArray::from_int32(&[base as i32], &[1]).unwrap();
+        let ltlen = MxArray::from_int32(&[t_l as i64 as i32], &[1]).unwrap();
+        let scale = (HD as f32).powf(-0.5);
+        let _ = parents;
+
+        let ref_none = paged_qsa_attention_batch_lanes_tree_cuda(
+            &q,
+            Some(&iq),
+            None,
+            &k_pool,
+            &v_pool,
+            None,
+            None,
+            Some(&idx_pool),
+            &bt,
+            &r2l,
+            &qends,
+            &lane_nb,
+            Some(&tm),
+            Some(&ltbase),
+            Some(&ltlen),
+            scale,
+            TOPK,
+            None,
+        )
+        .unwrap()
+        .expect("tree_extra=None admitted");
+
+        let dummy_src = MxArray::from_int32(&[0, 0, 0, 0], &[1, 4]).unwrap();
+        let dummy_pos = MxArray::from_int32(&[0], &[1]).unwrap();
+        let dummy_eik = index_kpool_compress_gather_cuda(
+            &ik_all,
+            &[],
+            &dummy_src,
+            &dummy_pos,
+            &w_f32,
+            None,
+            ROPE_DIMS,
+            ROPE_BASE,
+            1.0,
+            EPS,
+            0.0,
+        )
+        .unwrap()
+        .expect("dummy compress_gather admitted");
+        let dummy_eks = MxArray::from_int32(&[-1, -1, -1, -1], &[1, 4]).unwrap();
+        let dummy_reid = MxArray::from_int32(&[-1; 8], &[t_l as i64, 4]).unwrap();
+        let dummy_rcnt = MxArray::from_int32(&[0; 2], &[t_l as i64]).unwrap();
+
+        let got_dummy = paged_qsa_attention_batch_lanes_tree_cuda(
+            &q,
+            Some(&iq),
+            None,
+            &k_pool,
+            &v_pool,
+            None,
+            None,
+            Some(&idx_pool),
+            &bt,
+            &r2l,
+            &qends,
+            &lane_nb,
+            Some(&tm),
+            Some(&ltbase),
+            Some(&ltlen),
+            scale,
+            TOPK,
+            Some(PagedQsaTreeExtra {
+                extra_index_keys: &dummy_eik,
+                extra_kv_slots: &dummy_eks,
+                row_extra_ids: &dummy_reid,
+                row_extra_cnt: &dummy_rcnt,
+                tail_mask: &tm,
+            }),
+        )
+        .unwrap()
+        .expect("dummy E=1 tree_extra admitted");
+
+        assert_eq!(
+            got_dummy.to_uint16_native().unwrap(),
+            ref_none.to_uint16_native().unwrap(),
+            "dummy E=1 row_extra_cnt=0 must be 0-ULP identical to tree_extra=None"
+        );
+    }
+}
+
+fn cosine_and_rel_rms(label: &str, got: &[f32], want: &[f32]) -> (f64, f64) {
+    assert_eq!(got.len(), want.len(), "{label}: len mismatch");
+    let mut dot = 0.0f64;
+    let mut norm_g = 0.0f64;
+    let mut norm_w = 0.0f64;
+    let mut diff_sq = 0.0f64;
+    for (&g, &w) in got.iter().zip(want) {
+        assert!(g.is_finite(), "{label}: non-finite output {g}");
+        let gf = g as f64;
+        let wf = w as f64;
+        dot += gf * wf;
+        norm_g += gf * gf;
+        norm_w += wf * wf;
+        let d = gf - wf;
+        diff_sq += d * d;
+    }
+    let cos = dot / ((norm_g.sqrt() * norm_w.sqrt()).max(1e-12));
+    let rel_rms = (diff_sq / norm_w.max(1e-12)).sqrt();
+    (cos, rel_rms)
+}
+
+#[test]
+fn nvfp4_qk_norm_rope_kv_write_and_gather_pages_parity() {
+    if !cuda_available() {
+        return;
+    }
+    const NUM_BLOCKS: usize = 4;
+    const BLOCK_SIZE: usize = 32;
+    const HQ: usize = 8;
+    const HKV: usize = 2;
+    const D: usize = 256;
+    const T: usize = 19;
+
+    let mut rng = Rng::new(0x4E56_4650_0001);
+    let q_vals: Vec<f32> = (0..T * HQ * D).map(|_| rng.uniform(-3.0, 3.0)).collect();
+    let k_vals: Vec<f32> = (0..T * HKV * D).map(|_| rng.uniform(-3.0, 3.0)).collect();
+    let v_vals: Vec<f32> = (0..T * HKV * D).map(|_| rng.uniform(-4.0, 4.0)).collect();
+    let qw_vals: Vec<f32> = (0..D).map(|_| rng.uniform(0.5, 1.5)).collect();
+    let kw_vals: Vec<f32> = (0..D).map(|_| rng.uniform(0.5, 1.5)).collect();
+
+    let q_in = bf16_array(&q_vals, &[1, T as i64, HQ as i64, D as i64]);
+    let k_in = bf16_array(&k_vals, &[1, T as i64, HKV as i64, D as i64]);
+    let v_in = bf16_array(&v_vals, &[1, T as i64, HKV as i64, D as i64]);
+    let qw_bf16 = bf16_array(&qw_vals, &[D as i64]);
+    let kw_bf16 = bf16_array(&kw_vals, &[D as i64]);
+    let qw_f32 = MxArray::from_float32(&qw_vals, &[D as i64]).unwrap();
+    let kw_f32 = MxArray::from_float32(&kw_vals, &[D as i64]).unwrap();
+
+    // Non-contiguous slots spanning multiple pages.
+    let slot_vec: Vec<i32> = (0..T)
+        .map(|i| ((i * 5 + 3) % (NUM_BLOCKS * BLOCK_SIZE)) as i32)
+        .collect();
+    let pos_vec: Vec<i32> = (0..T).map(|i| (i * 11 + 7) as i32).collect();
+    let slots = MxArray::from_int32(&slot_vec, &[T as i64]).unwrap();
+    let positions = MxArray::from_int32(&pos_vec, &[T as i64]).unwrap();
+
+    for &rope_dims in &[64usize, 128usize] {
+        let inv_freq_vals: Vec<f32> = (0..rope_dims / 2)
+            .map(|i| 1.0f32 / 1_000_000.0f32.powf((2 * i) as f32 / rope_dims as f32))
+            .collect();
+        let inv_freq = MxArray::from_float32(&inv_freq_vals, &[(rope_dims / 2) as i64]).unwrap();
+
+        for &has_yarn in &[false, true] {
+            for &w_is_f32 in &[false, true] {
+                let (qw, kw, w_off) = if w_is_f32 {
+                    (&qw_f32, &kw_f32, 1.0f32)
+                } else {
+                    (&qw_bf16, &kw_bf16, 0.0f32)
+                };
+                let inv_opt = has_yarn.then_some(&inv_freq);
+                let mscale = if has_yarn { 1.15f32 } else { 1.0f32 };
+
+                // BF16 reference pool write + gather.
+                let bf16_k_pool = MxArray::zeros(
+                    &[NUM_BLOCKS as i64, HKV as i64, BLOCK_SIZE as i64, D as i64],
+                    Some(DType::BFloat16),
+                )
+                .unwrap();
+                let bf16_v_pool = MxArray::zeros(
+                    &[NUM_BLOCKS as i64, HKV as i64, BLOCK_SIZE as i64, D as i64],
+                    Some(DType::BFloat16),
+                )
+                .unwrap();
+                let (q_ref, kp_ref, vp_ref, _, _) = paged_qk_norm_rope_kv_write_cuda(
+                    &q_in,
+                    &k_in,
+                    &v_in,
+                    qw,
+                    kw,
+                    &bf16_k_pool,
+                    &bf16_v_pool,
+                    None,
+                    None,
+                    &slots,
+                    &positions,
+                    inv_opt,
+                    1e-6,
+                    rope_dims,
+                    1_000_000.0,
+                    1.0,
+                    mscale,
+                    D,
+                    w_off,
+                )
+                .unwrap()
+                .expect("BF16 paged_qk_norm_rope_kv_write_cuda admitted");
+                let (k_ref, v_ref) =
+                    gather_pages_cuda(&kp_ref, &vp_ref, None, None, &slots, HKV, D, BLOCK_SIZE)
+                        .unwrap()
+                        .expect("BF16 gather_pages_cuda admitted");
+
+                // NVFP4 pool write + gather.
+                let nv_k_pool = MxArray::zeros(
+                    &[
+                        NUM_BLOCKS as i64,
+                        HKV as i64,
+                        BLOCK_SIZE as i64,
+                        (D / 2) as i64,
+                    ],
+                    Some(DType::Uint8),
+                )
+                .unwrap();
+                let nv_v_pool = MxArray::zeros(
+                    &[
+                        NUM_BLOCKS as i64,
+                        HKV as i64,
+                        BLOCK_SIZE as i64,
+                        (D / 2) as i64,
+                    ],
+                    Some(DType::Uint8),
+                )
+                .unwrap();
+                let nv_k_scales = MxArray::zeros(
+                    &[
+                        NUM_BLOCKS as i64,
+                        HKV as i64,
+                        BLOCK_SIZE as i64,
+                        (D / 16) as i64,
+                    ],
+                    Some(DType::Uint8),
+                )
+                .unwrap();
+                let nv_v_scales = MxArray::zeros(
+                    &[
+                        NUM_BLOCKS as i64,
+                        HKV as i64,
+                        BLOCK_SIZE as i64,
+                        (D / 16) as i64,
+                    ],
+                    Some(DType::Uint8),
+                )
+                .unwrap();
+
+                let (q_nv, kp_nv, vp_nv, ks_nv, vs_nv) = paged_qk_norm_rope_kv_write_cuda(
+                    &q_in,
+                    &k_in,
+                    &v_in,
+                    qw,
+                    kw,
+                    &nv_k_pool,
+                    &nv_v_pool,
+                    Some(&nv_k_scales),
+                    Some(&nv_v_scales),
+                    &slots,
+                    &positions,
+                    inv_opt,
+                    1e-6,
+                    rope_dims,
+                    1_000_000.0,
+                    1.0,
+                    mscale,
+                    D,
+                    w_off,
+                )
+                .unwrap()
+                .expect("NVFP4 paged_qk_norm_rope_kv_write_cuda admitted");
+                let ks_nv = ks_nv.expect("NVFP4 must return k_scales");
+                let vs_nv = vs_nv.expect("NVFP4 must return v_scales");
+
+                // Q output must be 0-ULP identical to BF16 reference.
+                assert_eq!(
+                    q_nv.to_uint16_native().unwrap(),
+                    q_ref.to_uint16_native().unwrap(),
+                    "Q mismatch for rope_dims={rope_dims} yarn={has_yarn} w_f32={w_is_f32}"
+                );
+
+                // Scale bytes must never contain 0x7F (NaN) or >= 0x80.
+                ks_nv.eval();
+                vs_nv.eval();
+                assert!(
+                    ks_nv.to_uint8().unwrap().iter().all(|&b| b <= 0x7E),
+                    "NVFP4 k_scales emitted invalid UE4M3 byte > 0x7E"
+                );
+                assert!(
+                    vs_nv.to_uint8().unwrap().iter().all(|&b| b <= 0x7E),
+                    "NVFP4 v_scales emitted invalid UE4M3 byte > 0x7E"
+                );
+
+                let (k_nv, v_nv) = gather_pages_cuda(
+                    &kp_nv,
+                    &vp_nv,
+                    Some(&ks_nv),
+                    Some(&vs_nv),
+                    &slots,
+                    HKV,
+                    D,
+                    BLOCK_SIZE,
+                )
+                .unwrap()
+                .expect("NVFP4 gather_pages_cuda admitted");
+
+                let tag = format!("rope_dims={rope_dims} yarn={has_yarn} w_f32={w_is_f32}");
+                let (k_cos, k_rms) = cosine_and_rel_rms(
+                    &format!("K {tag}"),
+                    &read_bf16_f32(&k_nv),
+                    &read_bf16_f32(&k_ref),
+                );
+                let (v_cos, v_rms) = cosine_and_rel_rms(
+                    &format!("V {tag}"),
+                    &read_bf16_f32(&v_nv),
+                    &read_bf16_f32(&v_ref),
+                );
+                assert!(
+                    k_cos > 0.996 && k_rms < 0.12,
+                    "K parity failed ({tag}): cos={k_cos:.6}, rel_rms={k_rms:.6}"
+                );
+                assert!(
+                    v_cos > 0.996 && v_rms < 0.12,
+                    "V parity failed ({tag}): cos={v_cos:.6}, rel_rms={v_rms:.6}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn nvfp4_paged_kv_write_and_gather_roundtrip() {
+    if !cuda_available() {
+        return;
+    }
+    use mlx_core::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter;
+    use mlx_paged_attn::metal::MetalDtype;
+    use mlx_paged_attn::{BlockAllocator, LayerKVPool, PageLayout, PagedAttentionConfig};
+    use std::sync::{Arc, Mutex};
+
+    const NUM_BLOCKS: u32 = 4;
+    const BLOCK_SIZE: u32 = 32;
+    const HKV: usize = 2;
+    const D: usize = 256;
+    const T_PAGED: usize = 40;
+    const T_FRESH: usize = 8;
+
+    let cfg = PagedAttentionConfig {
+        block_size: BLOCK_SIZE,
+        num_kv_heads: HKV as u32,
+        head_size: D as u32,
+        num_layers: 1,
+        gpu_memory_mb: 256,
+        max_seq_len: Some(128),
+        max_batch_size: Some(1),
+    };
+    let layout = PageLayout {
+        values_token_major: true,
+        keys_token_major: false,
+        index_rows: 8,
+        index_dimension: 128,
+    };
+    let pool = Arc::new(
+        LayerKVPool::new_with_index_dtype(
+            cfg,
+            NUM_BLOCKS,
+            NUM_BLOCKS,
+            MetalDtype::Nvfp4,
+            layout,
+            MetalDtype::Fp8E4M3,
+        )
+        .unwrap(),
+    );
+    let allocator = Arc::new(Mutex::new(BlockAllocator::new(
+        NUM_BLOCKS, NUM_BLOCKS, BLOCK_SIZE,
+    )));
+    let mut adapter = PagedKVCacheAdapter::new(allocator, Arc::clone(&pool), BLOCK_SIZE).unwrap();
+    adapter.begin_request(1).unwrap();
+    adapter.allocate_suffix_blocks(T_PAGED as u32).unwrap();
+    let token_ids: Vec<u32> = (0..T_PAGED as u32).collect();
+    adapter.record_tokens(&token_ids).unwrap();
+
+    let (_, _, _, _, kv_mode) = adapter.native_fused_write_pool_arrays(0).unwrap();
+    assert_eq!(kv_mode, 5, "NVFP4 VT pool must report kv_mode == 5");
+    let (_, _, _, _, commit_mode) = adapter.native_path_commit_pool_arrays(0).unwrap();
+    assert_eq!(
+        commit_mode, 5,
+        "NVFP4 VT path commit must report kv_mode == 5"
+    );
+
+    let mut rng = Rng::new(0x4E56_4650_0002);
+    // Adapter `update_keys_values_native` expects `[T, Hkv, D]`.
+    let k_vals: Vec<f32> = (0..T_PAGED * HKV * D)
+        .map(|_| rng.uniform(-3.5, 3.5))
+        .collect();
+    let v_vals: Vec<f32> = (0..T_PAGED * HKV * D)
+        .map(|_| rng.uniform(-3.5, 3.5))
+        .collect();
+    let k_in = bf16_array(&k_vals, &[T_PAGED as i64, HKV as i64, D as i64]);
+    let v_in = bf16_array(&v_vals, &[T_PAGED as i64, HKV as i64, D as i64]);
+    adapter
+        .update_keys_values_native(0, &k_in, &v_in, 0)
+        .unwrap();
+    adapter.eval_pending_pool_writes().unwrap();
+
+    let k_pool = adapter.key_pool_array(0).unwrap();
+    let v_pool = adapter.value_pool_array(0).unwrap();
+    let (k_scale, v_scale) = adapter.scale_pool_arrays(0).unwrap();
+    assert_eq!(k_pool.dtype().unwrap(), DType::Uint8);
+    assert_eq!(k_scale.dtype().unwrap(), DType::Uint8);
+
+    let block_table_vec = adapter.block_table().unwrap().block_ids();
+    let slot_vec: Vec<i32> = (0..T_PAGED)
+        .map(|tok| {
+            let b = block_table_vec[tok / BLOCK_SIZE as usize] as i32;
+            b * BLOCK_SIZE as i32 + (tok % BLOCK_SIZE as usize) as i32
+        })
+        .collect();
+    let slots = MxArray::from_int32(&slot_vec, &[T_PAGED as i64]).unwrap();
+
+    let (k_got, v_got) = gather_pages_cuda(
+        &k_pool,
+        &v_pool,
+        Some(&k_scale),
+        Some(&v_scale),
+        &slots,
+        HKV,
+        D,
+        BLOCK_SIZE as usize,
+    )
+    .unwrap()
+    .expect("NVFP4 gather_pages_cuda admitted");
+
+    // Transpose `[T, Hkv, D]` -> `[1, Hkv, T, D]` to match `gather_pages_cuda`.
+    let k_ref_arr = k_in
+        .transpose(Some(&[1, 0, 2]))
+        .unwrap()
+        .reshape(&[1, HKV as i64, T_PAGED as i64, D as i64])
+        .unwrap();
+    let v_ref_arr = v_in
+        .transpose(Some(&[1, 0, 2]))
+        .unwrap()
+        .reshape(&[1, HKV as i64, T_PAGED as i64, D as i64])
+        .unwrap();
+    let (k_cos, k_rms) = cosine_and_rel_rms(
+        "PagedKVWrite NVFP4 K",
+        &read_bf16_f32(&k_got),
+        &read_bf16_f32(&k_ref_arr),
+    );
+    let (v_cos, v_rms) = cosine_and_rel_rms(
+        "PagedKVWrite NVFP4 V",
+        &read_bf16_f32(&v_got),
+        &read_bf16_f32(&v_ref_arr),
+    );
+    assert!(
+        k_cos > 0.996 && k_rms < 0.12,
+        "K cos={k_cos:.6} rms={k_rms:.6}"
+    );
+    assert!(
+        v_cos > 0.996 && v_rms < 0.12,
+        "V cos={v_cos:.6} rms={v_rms:.6}"
+    );
+
+    // Also test `gather_window_cuda` mixing paged NVFP4 tokens, fresh BF16 tokens, and OOB tokens.
+    let fresh_k_vals: Vec<f32> = (0..HKV * T_FRESH * D)
+        .map(|_| rng.uniform(-2.0, 2.0))
+        .collect();
+    let fresh_v_vals: Vec<f32> = (0..HKV * T_FRESH * D)
+        .map(|_| rng.uniform(-2.0, 2.0))
+        .collect();
+    let fresh_k = bf16_array(&fresh_k_vals, &[1, HKV as i64, T_FRESH as i64, D as i64]);
+    let fresh_v = bf16_array(&fresh_v_vals, &[1, HKV as i64, T_FRESH as i64, D as i64]);
+    let bt_i32: Vec<i32> = block_table_vec.iter().map(|&b| b as i32).collect();
+    let table = MxArray::from_int32(&bt_i32, &[bt_i32.len() as i64]).unwrap();
+    let win_tokens = vec![0i32, 31, 35, T_PAGED as i32, (T_PAGED + 5) as i32, -1, 999];
+    let tokens_arr = MxArray::from_int32(&win_tokens, &[win_tokens.len() as i64]).unwrap();
+
+    let (wk, wv) = gather_window_cuda(
+        &k_pool,
+        &v_pool,
+        Some(&k_scale),
+        Some(&v_scale),
+        &table,
+        &tokens_arr,
+        &fresh_k,
+        &fresh_v,
+        T_PAGED,
+        BLOCK_SIZE as usize,
+    )
+    .unwrap()
+    .expect("NVFP4 gather_window_cuda admitted");
+
+    let wk_f = read_bf16_f32(&wk);
+    let wv_f = read_bf16_f32(&wv);
+    let k_got_f = read_bf16_f32(&k_got);
+    let v_got_f = read_bf16_f32(&v_got);
+    let fk_f = read_bf16_f32(&fresh_k);
+    let fv_f = read_bf16_f32(&fresh_v);
+    for h in 0..HKV {
+        for (wi, &tok) in win_tokens.iter().enumerate() {
+            let dst_off = (h * win_tokens.len() + wi) * D;
+            let got_k_slice = &wk_f[dst_off..dst_off + D];
+            let got_v_slice = &wv_f[dst_off..dst_off + D];
+            if tok < 0 || tok >= (T_PAGED + T_FRESH) as i32 {
+                assert!(got_k_slice.iter().all(|&x| x == 0.0));
+                assert!(got_v_slice.iter().all(|&x| x == 0.0));
+            } else if (tok as usize) >= T_PAGED {
+                let f_off = (h * T_FRESH + (tok as usize - T_PAGED)) * D;
+                assert_eq!(got_k_slice, &fk_f[f_off..f_off + D]);
+                assert_eq!(got_v_slice, &fv_f[f_off..f_off + D]);
+            } else {
+                let p_off = (h * T_PAGED + tok as usize) * D;
+                assert_eq!(got_k_slice, &k_got_f[p_off..p_off + D]);
+                assert_eq!(got_v_slice, &v_got_f[p_off..p_off + D]);
+            }
+        }
+    }
+}
+
+#[test]
+fn nvfp4_fp8_index_store_and_dequant_roundtrip() {
+    if !cuda_available() {
+        return;
+    }
+    use mlx_core::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter;
+    use mlx_paged_attn::metal::MetalDtype;
+    use mlx_paged_attn::{BlockAllocator, LayerKVPool, PageLayout, PagedAttentionConfig};
+    use std::sync::{Arc, Mutex};
+
+    const NUM_BLOCKS: u32 = 3;
+    const BLOCK_SIZE: u32 = 32;
+    const INDEX_ROWS: u32 = 8;
+    const INDEX_DIM: usize = 128;
+    const N_ROWS: usize = 12;
+
+    let cfg = PagedAttentionConfig {
+        block_size: BLOCK_SIZE,
+        num_kv_heads: 2,
+        head_size: 256,
+        num_layers: 1,
+        gpu_memory_mb: 256,
+        max_seq_len: Some(96),
+        max_batch_size: Some(1),
+    };
+    let layout = PageLayout {
+        values_token_major: true,
+        keys_token_major: false,
+        index_rows: INDEX_ROWS,
+        index_dimension: INDEX_DIM as u32,
+    };
+    let pool = Arc::new(
+        LayerKVPool::new_with_index_dtype(
+            cfg,
+            NUM_BLOCKS,
+            NUM_BLOCKS,
+            MetalDtype::Nvfp4,
+            layout,
+            MetalDtype::Fp8E4M3,
+        )
+        .unwrap(),
+    );
+    let allocator = Arc::new(Mutex::new(BlockAllocator::new(
+        NUM_BLOCKS, NUM_BLOCKS, BLOCK_SIZE,
+    )));
+    let mut adapter = PagedKVCacheAdapter::new(allocator, Arc::clone(&pool), BLOCK_SIZE).unwrap();
+    adapter.begin_request(1).unwrap();
+    adapter.allocate_suffix_blocks((N_ROWS * 4) as u32).unwrap();
+
+    // Row 0 checks asymmetric pair ordering & edge clamping; rows 1..12 check random data.
+    let mut rng = Rng::new(0x4650_3845_4D33);
+    let mut vals: Vec<f32> = (0..N_ROWS * INDEX_DIM)
+        .map(|_| rng.uniform(-6.0, 6.0))
+        .collect();
+    // Asymmetric pairs to catch swapped low/high bytes in cvt.rn.satfinite.e4m3x2.f32!
+    vals[0] = 1.0;
+    vals[1] = -2.5;
+    vals[2] = -0.5;
+    vals[3] = 3.25;
+    // Edge cases: NaN -> 0.0, +/-500 -> +/-448, +/-inf -> +/-448.
+    vals[4] = f32::NAN;
+    vals[5] = 500.0;
+    vals[6] = -500.0;
+    vals[7] = f32::INFINITY;
+    vals[8] = f32::NEG_INFINITY;
+    vals[9] = 0.0;
+
+    let rows_in = bf16_array(&vals, &[N_ROWS as i64, INDEX_DIM as i64]);
+    let written_plane = adapter.store_index_rows(0, &rows_in, 0).unwrap();
+    assert_eq!(written_plane.dtype().unwrap(), DType::Uint8);
+    written_plane.eval();
+    let raw_plane = written_plane.to_uint8().unwrap();
+    assert!(
+        raw_plane.iter().all(|&b| (b & 0x7F) != 0x7F),
+        "FP8 E4M3 index plane must NEVER contain NaN codes 0x7F or 0xFF"
+    );
+
+    let dequant = adapter.index_rows(0, N_ROWS as u32).unwrap();
+    assert_eq!(dequant.dtype().unwrap(), DType::BFloat16);
+    assert_eq!(
+        dequant.shape().unwrap().as_ref(),
+        &[N_ROWS as i64, INDEX_DIM as i64]
+    );
+    let got = read_bf16_f32(&dequant);
+    assert!(got.iter().all(|v| v.is_finite()), "dequant must be finite");
+
+    // Verify exact asymmetric pair order & clamping on row 0.
+    assert_eq!(
+        got[0], 1.0,
+        "low byte x0 mismatch (possible PTX operand swap)"
+    );
+    assert_eq!(
+        got[1], -2.5,
+        "high byte x1 mismatch (possible PTX operand swap)"
+    );
+    assert_eq!(got[2], -0.5);
+    assert_eq!(got[3], 3.25);
+    assert_eq!(got[4], 0.0, "NaN must map to 0.0");
+    assert_eq!(got[5], 448.0, "+500 must clamp to +448.0");
+    assert_eq!(got[6], -448.0, "-500 must clamp to -448.0");
+    assert_eq!(got[7], 448.0, "+Inf must clamp to +448.0");
+    assert_eq!(got[8], -448.0, "-Inf must clamp to -448.0");
+    assert_eq!(got[9], 0.0);
+
+    // Verify cosine > 0.999 on the random rows [1..N_ROWS].
+    let ref_all = read_bf16_f32(&rows_in);
+    let (cos, rms) = cosine_and_rel_rms(
+        "FP8 E4M3 index roundtrip",
+        &got[INDEX_DIM..],
+        &ref_all[INDEX_DIM..],
+    );
+    assert!(
+        cos > 0.999 && rms < 0.04,
+        "FP8 index roundtrip quality failed: cos={cos:.6}, rel_rms={rms:.6}"
+    );
+}
+
+#[test]
+fn nvfp4_paged_kv_compact_rows_overlapping_and_cycles() {
+    if !cuda_available() {
+        return;
+    }
+    const NUM_BLOCKS: usize = 2;
+    const HKV: usize = 2;
+    const BLOCK_SIZE: usize = 32;
+    const D_BYTES: usize = 128;
+    const S_BYTES: usize = 16;
+
+    let cases: &[(&str, Vec<i32>, Vec<i32>)] = &[
+        ("keep1_single_move", vec![5], vec![2]),
+        ("keep4_4cycle", vec![0, 1, 2, 3], vec![1, 2, 3, 0]),
+        (
+            "keep8_overlapping_shift_and_swap",
+            vec![10, 11, 12, 13, 20, 21, 31, 32],
+            vec![11, 12, 13, 14, 21, 20, 32, 31],
+        ),
+        (
+            "keep16_cross_page_cycles_and_chains",
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 30, 31, 32, 33, 40, 41, 42, 43],
+            vec![1, 2, 3, 0, 5, 6, 7, 8, 32, 33, 30, 31, 41, 40, 42, 45],
+        ),
+    ];
+
+    for (label, src_slots, dst_slots) in cases {
+        let keep = src_slots.len();
+        let mut rng = Rng::new(0xC049_AC70 + keep as u64);
+        let k_data_init: Vec<u8> = (0..NUM_BLOCKS * HKV * BLOCK_SIZE * D_BYTES)
+            .map(|_| (rng.next_u32() >> 24) as u8)
+            .collect();
+        let v_data_init: Vec<u8> = (0..NUM_BLOCKS * HKV * BLOCK_SIZE * D_BYTES)
+            .map(|_| (rng.next_u32() >> 24) as u8)
+            .collect();
+        let k_scale_init: Vec<u8> = (0..NUM_BLOCKS * HKV * BLOCK_SIZE * S_BYTES)
+            .map(|_| ((rng.next_u32() >> 24) as u8) & 0x7E)
+            .collect();
+        let v_scale_init: Vec<u8> = (0..NUM_BLOCKS * HKV * BLOCK_SIZE * S_BYTES)
+            .map(|_| ((rng.next_u32() >> 24) as u8) & 0x7E)
+            .collect();
+
+        // CPU simultaneous-semantics reference for all 4 planes.
+        let mut k_data_ref = k_data_init.clone();
+        let mut v_data_ref = v_data_init.clone();
+        let mut k_scale_ref = k_scale_init.clone();
+        let mut v_scale_ref = v_scale_init.clone();
+        for h in 0..HKV {
+            for r in 0..keep {
+                let s = src_slots[r] as usize;
+                let d = dst_slots[r] as usize;
+                let s_row = ((s / BLOCK_SIZE) * HKV + h) * BLOCK_SIZE + (s % BLOCK_SIZE);
+                let d_row = ((d / BLOCK_SIZE) * HKV + h) * BLOCK_SIZE + (d % BLOCK_SIZE);
+                k_data_ref[d_row * D_BYTES..(d_row + 1) * D_BYTES]
+                    .copy_from_slice(&k_data_init[s_row * D_BYTES..(s_row + 1) * D_BYTES]);
+                v_data_ref[d_row * D_BYTES..(d_row + 1) * D_BYTES]
+                    .copy_from_slice(&v_data_init[s_row * D_BYTES..(s_row + 1) * D_BYTES]);
+                k_scale_ref[d_row * S_BYTES..(d_row + 1) * S_BYTES]
+                    .copy_from_slice(&k_scale_init[s_row * S_BYTES..(s_row + 1) * S_BYTES]);
+                v_scale_ref[d_row * S_BYTES..(d_row + 1) * S_BYTES]
+                    .copy_from_slice(&v_scale_init[s_row * S_BYTES..(s_row + 1) * S_BYTES]);
+            }
+        }
+
+        let d_shape = [
+            NUM_BLOCKS as i64,
+            HKV as i64,
+            BLOCK_SIZE as i64,
+            D_BYTES as i64,
+        ];
+        let s_shape = [
+            NUM_BLOCKS as i64,
+            HKV as i64,
+            BLOCK_SIZE as i64,
+            S_BYTES as i64,
+        ];
+        let kp = MxArray::from_uint8(&k_data_init, &d_shape).unwrap();
+        let vp = MxArray::from_uint8(&v_data_init, &d_shape).unwrap();
+        let ks = MxArray::from_uint8(&k_scale_init, &s_shape).unwrap();
+        let vs = MxArray::from_uint8(&v_scale_init, &s_shape).unwrap();
+        let src_arr = MxArray::from_int32(src_slots, &[keep as i64]).unwrap();
+        let dst_arr = MxArray::from_int32(dst_slots, &[keep as i64]).unwrap();
+
+        let (kp_out, vp_out, ks_out, vs_out) =
+            paged_kv_compact_rows_cuda(&kp, &vp, Some(&ks), Some(&vs), &src_arr, &dst_arr, keep)
+                .unwrap()
+                .expect("NVFP4 paged_kv_compact_rows_cuda admitted");
+        let ks_out = ks_out.expect("NVFP4 compact must return k_scales");
+        let vs_out = vs_out.expect("NVFP4 compact must return v_scales");
+        MxArray::eval_arrays_with_context(
+            &[&kp_out, &vp_out, &ks_out, &vs_out],
+            "nvfp4_compact_eval",
+        )
+        .unwrap();
+
+        assert_eq!(
+            kp_out.to_uint8().unwrap(),
+            k_data_ref,
+            "{label}: k_pool mismatch"
+        );
+        assert_eq!(
+            vp_out.to_uint8().unwrap(),
+            v_data_ref,
+            "{label}: v_pool mismatch"
+        );
+        assert_eq!(
+            ks_out.to_uint8().unwrap(),
+            k_scale_ref,
+            "{label}: k_scales mismatch"
+        );
+        assert_eq!(
+            vs_out.to_uint8().unwrap(),
+            v_scale_ref,
+            "{label}: v_scales mismatch"
+        );
+    }
+}
+
+fn bf16_ordered_i32(bits: u16) -> i32 {
+    if (bits & 0x7FFF) == 0 {
+        return 0;
+    }
+    if (bits & 0x8000) != 0 {
+        -((bits & 0x7FFF) as i32)
+    } else {
+        (bits & 0x7FFF) as i32
+    }
+}
+
+fn assert_bf16_ulp_close(label: &str, got: &MxArray, want: &MxArray, max_ulp: i32) {
+    got.eval();
+    want.eval();
+    let g_bits = got.to_uint16_native().unwrap();
+    let w_bits = want.to_uint16_native().unwrap();
+    assert_eq!(g_bits.len(), w_bits.len(), "{label}: length mismatch");
+    let mut worst_ulp = 0i32;
+    let mut worst_idx = 0usize;
+    let mut worst_g = 0.0f32;
+    let mut worst_w = 0.0f32;
+    for (idx, (&gb, &wb)) in g_bits.iter().zip(w_bits.iter()).enumerate() {
+        let gf = bf16_bits_to_f32(gb);
+        let wf = bf16_bits_to_f32(wb);
+        assert!(
+            gf.is_finite() && wf.is_finite(),
+            "{label}: non-finite value at {idx} (got={gf}, want={wf})"
+        );
+        let ulp = (bf16_ordered_i32(gb) - bf16_ordered_i32(wb)).abs();
+        if ulp > worst_ulp {
+            worst_ulp = ulp;
+            worst_idx = idx;
+            worst_g = gf;
+            worst_w = wf;
+        }
+    }
+    assert!(
+        worst_ulp <= max_ulp,
+        "{label}: worst BF16 ULP={worst_ulp} > {max_ulp} at idx={worst_idx} (got={worst_g}, want={worst_w})"
+    );
+}
+
+fn build_bf16_pool_from_dequant_kv(
+    k_dequant_f: &[f32],
+    v_dequant_f: &[f32],
+    pages: &[i32],
+    num_pages: usize,
+    hkv: usize,
+    page_size: usize,
+    d: usize,
+    k_len: usize,
+) -> (MxArray, MxArray) {
+    let mut kp = vec![0.0f32; num_pages * hkv * page_size * d];
+    let mut vp = vec![0.0f32; num_pages * hkv * page_size * d];
+    for h in 0..hkv {
+        for pos in 0..k_len {
+            let pg = pages[pos / page_size] as usize;
+            let off = pos % page_size;
+            let src = (h * k_len + pos) * d;
+            let dst = ((pg * hkv + h) * page_size + off) * d;
+            kp[dst..dst + d].copy_from_slice(&k_dequant_f[src..src + d]);
+            vp[dst..dst + d].copy_from_slice(&v_dequant_f[src..src + d]);
+        }
+    }
+    let shape = [num_pages as i64, hkv as i64, page_size as i64, d as i64];
+    (bf16_array(&kp, &shape), bf16_array(&vp, &shape))
+}
+
+#[test]
+fn nvfp4_paged_dense_prefill_d256_ulp_parity() {
+    if !cuda_available() {
+        return;
+    }
+    const NUM_PAGES: usize = 6;
+    const PAGE: usize = 32;
+    const HKV: usize = 2;
+    const HQ: usize = 16; // GQA = 8
+    const D: usize = 256;
+
+    let pages: Vec<i32> = vec![4, 1, 5, 0, 3, 2];
+    let bt_arr = MxArray::from_int32(&pages, &[1, NUM_PAGES as i64]).unwrap();
+
+    for &(base_pos, q_len) in &[(0usize, 75usize), (37usize, 75usize)] {
+        let k_len = base_pos + q_len;
+        let mut rng = Rng::new(0xD256_0001 + base_pos as u64);
+        let q_raw: Vec<f32> = (0..k_len * HQ * D)
+            .map(|_| rng.uniform(-1.5, 1.5))
+            .collect();
+        let k_raw: Vec<f32> = (0..k_len * HKV * D)
+            .map(|_| rng.uniform(-2.0, 2.0))
+            .collect();
+        let v_raw: Vec<f32> = (0..k_len * HKV * D)
+            .map(|_| rng.uniform(-2.0, 2.0))
+            .collect();
+        let qw_v: Vec<f32> = (0..D).map(|_| rng.uniform(0.7, 1.3)).collect();
+        let kw_v: Vec<f32> = (0..D).map(|_| rng.uniform(0.7, 1.3)).collect();
+
+        let q_in = bf16_array(&q_raw, &[1, k_len as i64, HQ as i64, D as i64]);
+        let k_in = bf16_array(&k_raw, &[1, k_len as i64, HKV as i64, D as i64]);
+        let v_in = bf16_array(&v_raw, &[1, k_len as i64, HKV as i64, D as i64]);
+        let qw = bf16_array(&qw_v, &[D as i64]);
+        let kw = bf16_array(&kw_v, &[D as i64]);
+
+        let slot_vec: Vec<i32> = (0..k_len)
+            .map(|pos| pages[pos / PAGE] * PAGE as i32 + (pos % PAGE) as i32)
+            .collect();
+        let pos_vec: Vec<i32> = (0..k_len).map(|p| p as i32).collect();
+        let slots = MxArray::from_int32(&slot_vec, &[k_len as i64]).unwrap();
+        let positions = MxArray::from_int32(&pos_vec, &[k_len as i64]).unwrap();
+
+        let kp_nv = MxArray::zeros(
+            &[NUM_PAGES as i64, HKV as i64, PAGE as i64, (D / 2) as i64],
+            Some(DType::Uint8),
+        )
+        .unwrap();
+        let vp_nv = MxArray::zeros(
+            &[NUM_PAGES as i64, HKV as i64, PAGE as i64, (D / 2) as i64],
+            Some(DType::Uint8),
+        )
+        .unwrap();
+        let ks_nv = MxArray::zeros(
+            &[NUM_PAGES as i64, HKV as i64, PAGE as i64, (D / 16) as i64],
+            Some(DType::Uint8),
+        )
+        .unwrap();
+        let vs_nv = MxArray::zeros(
+            &[NUM_PAGES as i64, HKV as i64, PAGE as i64, (D / 16) as i64],
+            Some(DType::Uint8),
+        )
+        .unwrap();
+
+        let (q_all, kp_nv, vp_nv, ks_nv, vs_nv) = paged_qk_norm_rope_kv_write_cuda(
+            &q_in,
+            &k_in,
+            &v_in,
+            &qw,
+            &kw,
+            &kp_nv,
+            &vp_nv,
+            Some(&ks_nv),
+            Some(&vs_nv),
+            &slots,
+            &positions,
+            None,
+            1e-6,
+            64,
+            1_000_000.0,
+            1.0,
+            1.0,
+            D,
+            0.0,
+        )
+        .unwrap()
+        .expect("NVFP4 write admitted");
+        let ks_nv = ks_nv.unwrap();
+        let vs_nv = vs_nv.unwrap();
+        let q_slice = q_all.slice_axis(2, base_pos as i64, k_len as i64).unwrap();
+
+        // Gather exact dequantized BF16 K/V and build matching BF16 pool.
+        let (k_dq, v_dq) = gather_pages_cuda(
+            &kp_nv,
+            &vp_nv,
+            Some(&ks_nv),
+            Some(&vs_nv),
+            &slots,
+            HKV,
+            D,
+            PAGE,
+        )
+        .unwrap()
+        .expect("NVFP4 gather admitted");
+        let (kp_bf16, vp_bf16) = build_bf16_pool_from_dequant_kv(
+            &read_bf16_f32(&k_dq),
+            &read_bf16_f32(&v_dq),
+            &pages,
+            NUM_PAGES,
+            HKV,
+            PAGE,
+            D,
+            k_len,
+        );
+
+        let scale = (D as f32).powf(-0.5);
+        let got_nv = paged_qsa_prefill_cuda(
+            &q_slice,
+            None,
+            None,
+            &kp_nv,
+            &vp_nv,
+            Some(&ks_nv),
+            Some(&vs_nv),
+            None,
+            &bt_arr,
+            base_pos,
+            Some(k_len / 4),
+            scale,
+            64, // dense: k_len <= 256
+        )
+        .unwrap()
+        .expect("NVFP4 dense prefill admitted");
+
+        let ref_bf16 = paged_qsa_prefill_cuda(
+            &q_slice,
+            None,
+            None,
+            &kp_bf16,
+            &vp_bf16,
+            None,
+            None,
+            None,
+            &bt_arr,
+            base_pos,
+            Some(k_len / 4),
+            scale,
+            64,
+        )
+        .unwrap()
+        .expect("BF16 dense prefill admitted");
+
+        assert_bf16_ulp_close(
+            &format!("dense_prefill_d256 base_pos={base_pos}"),
+            &got_nv,
+            &ref_bf16,
+            2,
+        );
+
+        // Verify mismatched dtype/scale combinations are cleanly rejected.
+        assert!(
+            paged_qsa_prefill_cuda(
+                &q_slice,
+                None,
+                None,
+                &kp_nv,
+                &vp_nv,
+                None,
+                None,
+                None,
+                &bt_arr,
+                base_pos,
+                Some(k_len / 4),
+                scale,
+                64,
+            )
+            .unwrap()
+            .is_none(),
+            "NVFP4 prefill without scales must be rejected"
+        );
+        assert!(
+            paged_qsa_prefill_cuda(
+                &q_slice,
+                None,
+                None,
+                &kp_bf16,
+                &vp_bf16,
+                Some(&ks_nv),
+                Some(&vs_nv),
+                None,
+                &bt_arr,
+                base_pos,
+                Some(k_len / 4),
+                scale,
+                64,
+            )
+            .unwrap()
+            .is_none(),
+            "BF16 prefill with unexpected scales must be rejected"
+        );
+    }
+}
+
+#[test]
+fn nvfp4_fp8_paged_sparse_prefill_qtiled_and_indep4w_ulp_parity() {
+    if !cuda_available() {
+        return;
+    }
+    use mlx_core::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter;
+    use mlx_paged_attn::metal::MetalDtype;
+    use mlx_paged_attn::{BlockAllocator, LayerKVPool, PageLayout, PagedAttentionConfig};
+    use std::sync::{Arc, Mutex};
+
+    const NUM_PAGES: usize = 10;
+    const PAGE: usize = 32;
+    const HKV: usize = 2;
+    const D: usize = 256;
+    const ID: usize = 128;
+    const BASE_POS: usize = 163; // non-aligned to exercise causal tail too!
+    const Q_LEN: usize = 95;
+    const K_LEN: usize = BASE_POS + Q_LEN; // 258
+    const NUM_IDX_BLOCKS: usize = K_LEN / 4; // 64
+    const TOP_K_BLOCKS: usize = 16;
+
+    // Test both GQA=8 (qtiled<8,8,true> + index_score_tc<true>) and GQA=4 (indep4w<4,8,true>).
+    for &hq in &[16usize, 8usize] {
+        let cfg = PagedAttentionConfig {
+            block_size: PAGE as u32,
+            num_kv_heads: HKV as u32,
+            head_size: D as u32,
+            num_layers: 1,
+            gpu_memory_mb: 256,
+            max_seq_len: Some((NUM_PAGES * PAGE) as u32),
+            max_batch_size: Some(1),
+        };
+        let layout = PageLayout {
+            values_token_major: true,
+            keys_token_major: false,
+            index_rows: 8,
+            index_dimension: ID as u32,
+        };
+        let pool = Arc::new(
+            LayerKVPool::new_with_index_dtype(
+                cfg,
+                NUM_PAGES as u32,
+                NUM_PAGES as u32,
+                MetalDtype::Nvfp4,
+                layout,
+                MetalDtype::Fp8E4M3,
+            )
+            .unwrap(),
+        );
+        let alloc = Arc::new(Mutex::new(BlockAllocator::new(
+            NUM_PAGES as u32,
+            NUM_PAGES as u32,
+            PAGE as u32,
+        )));
+        let mut adapter = PagedKVCacheAdapter::new(alloc, Arc::clone(&pool), PAGE as u32).unwrap();
+        adapter.begin_request(1).unwrap();
+        adapter.allocate_suffix_blocks(K_LEN as u32).unwrap();
+        let pages_u32 = adapter.block_table().unwrap().block_ids();
+        let pages: Vec<i32> = pages_u32.iter().map(|&b| b as i32).collect();
+        let bt_arr = MxArray::from_int32(&pages, &[1, pages.len() as i64]).unwrap();
+
+        let mut rng = Rng::new(0x5A12_0000 + hq as u64);
+        let q_raw: Vec<f32> = (0..K_LEN * hq * D)
+            .map(|_| rng.uniform(-1.5, 1.5))
+            .collect();
+        let k_raw: Vec<f32> = (0..K_LEN * HKV * D)
+            .map(|_| rng.uniform(-2.0, 2.0))
+            .collect();
+        let v_raw: Vec<f32> = (0..K_LEN * HKV * D)
+            .map(|_| rng.uniform(-2.0, 2.0))
+            .collect();
+        let qw_v: Vec<f32> = (0..D).map(|_| rng.uniform(0.7, 1.3)).collect();
+        let kw_v: Vec<f32> = (0..D).map(|_| rng.uniform(0.7, 1.3)).collect();
+        let iq_vals: Vec<f32> = (0..4 * Q_LEN * ID)
+            .map(|_| rng.uniform(-1.2, 1.2))
+            .collect();
+        let idx_vals: Vec<f32> = (0..NUM_IDX_BLOCKS * ID)
+            .map(|_| rng.uniform(-1.5, 1.5))
+            .collect();
+
+        let q_in = bf16_array(&q_raw, &[1, K_LEN as i64, hq as i64, D as i64]);
+        let k_in = bf16_array(&k_raw, &[1, K_LEN as i64, HKV as i64, D as i64]);
+        let v_in = bf16_array(&v_raw, &[1, K_LEN as i64, HKV as i64, D as i64]);
+        let qw = bf16_array(&qw_v, &[D as i64]);
+        let kw = bf16_array(&kw_v, &[D as i64]);
+        let iq_arr = bf16_array(&iq_vals, &[1, 4, Q_LEN as i64, ID as i64]);
+        let idx_rows_in = bf16_array(&idx_vals, &[NUM_IDX_BLOCKS as i64, ID as i64]);
+
+        let slot_vec: Vec<i32> = (0..K_LEN)
+            .map(|pos| pages[pos / PAGE] * PAGE as i32 + (pos % PAGE) as i32)
+            .collect();
+        let pos_vec: Vec<i32> = (0..K_LEN).map(|p| p as i32).collect();
+        let slots = MxArray::from_int32(&slot_vec, &[K_LEN as i64]).unwrap();
+        let positions = MxArray::from_int32(&pos_vec, &[K_LEN as i64]).unwrap();
+
+        let (kp0, vp0, ks0, vs0, kv_mode) = adapter.native_fused_write_pool_arrays(0).unwrap();
+        assert_eq!(kv_mode, 5);
+        let (q_all, kp_nv, vp_nv, ks_nv, vs_nv) = paged_qk_norm_rope_kv_write_cuda(
+            &q_in,
+            &k_in,
+            &v_in,
+            &qw,
+            &kw,
+            &kp0,
+            &vp0,
+            Some(&ks0),
+            Some(&vs0),
+            &slots,
+            &positions,
+            None,
+            1e-6,
+            64,
+            1_000_000.0,
+            1.0,
+            1.0,
+            D,
+            0.0,
+        )
+        .unwrap()
+        .expect("NVFP4 write admitted");
+        let ks_nv = ks_nv.unwrap();
+        let vs_nv = vs_nv.unwrap();
+        adapter
+            .commit_native_fused_write(
+                0,
+                kp_nv.clone(),
+                vp_nv.clone(),
+                ks_nv.clone(),
+                vs_nv.clone(),
+            )
+            .unwrap();
+
+        // Store FP8 index rows via adapter and fetch exact FP8 pool + dequantized BF16 rows.
+        let ip_fp8 = adapter.store_index_rows(0, &idx_rows_in, 0).unwrap();
+        assert_eq!(ip_fp8.dtype().unwrap(), DType::Uint8);
+        let idx_dq = adapter.index_rows(0, NUM_IDX_BLOCKS as u32).unwrap();
+        let idx_dq_f = read_bf16_f32(&idx_dq);
+
+        let mut ip_bf16_buf = vec![0.0f32; NUM_PAGES * 8 * ID];
+        for b in 0..NUM_IDX_BLOCKS {
+            let pg = pages[b / 8] as usize;
+            let row = b % 8;
+            let dst = (pg * 8 + row) * ID;
+            ip_bf16_buf[dst..dst + ID].copy_from_slice(&idx_dq_f[b * ID..(b + 1) * ID]);
+        }
+        let ip_bf16 = bf16_array(&ip_bf16_buf, &[NUM_PAGES as i64, 8, ID as i64]);
+
+        let (k_dq, v_dq) = gather_pages_cuda(
+            &kp_nv,
+            &vp_nv,
+            Some(&ks_nv),
+            Some(&vs_nv),
+            &slots,
+            HKV,
+            D,
+            PAGE,
+        )
+        .unwrap()
+        .expect("NVFP4 gather admitted");
+        let (kp_bf16, vp_bf16) = build_bf16_pool_from_dequant_kv(
+            &read_bf16_f32(&k_dq),
+            &read_bf16_f32(&v_dq),
+            &pages,
+            NUM_PAGES,
+            HKV,
+            PAGE,
+            D,
+            K_LEN,
+        );
+
+        let q_slice = q_all.slice_axis(2, BASE_POS as i64, K_LEN as i64).unwrap();
+        let scale = (D as f32).powf(-0.5);
+        let got_nv = paged_qsa_prefill_cuda(
+            &q_slice,
+            Some(&iq_arr),
+            None,
+            &kp_nv,
+            &vp_nv,
+            Some(&ks_nv),
+            Some(&vs_nv),
+            Some(&ip_fp8),
+            &bt_arr,
+            BASE_POS,
+            Some(NUM_IDX_BLOCKS),
+            scale,
+            TOP_K_BLOCKS,
+        )
+        .unwrap()
+        .expect("NVFP4+FP8 sparse prefill admitted");
+
+        let ref_bf16 = paged_qsa_prefill_cuda(
+            &q_slice,
+            Some(&iq_arr),
+            None,
+            &kp_bf16,
+            &vp_bf16,
+            None,
+            None,
+            Some(&ip_bf16),
+            &bt_arr,
+            BASE_POS,
+            Some(NUM_IDX_BLOCKS),
+            scale,
+            TOP_K_BLOCKS,
+        )
+        .unwrap()
+        .expect("BF16 dequant sparse prefill admitted");
+
+        assert_bf16_ulp_close(
+            &format!("sparse_prefill hq={hq} (gqa={})", hq / HKV),
+            &got_nv,
+            &ref_bf16,
+            2,
+        );
+    }
+
+    // Verify top-512 block recall >= 98% and score cosine > 0.999 vs full BF16 indexer.
+    {
+        const N_BLOCKS: usize = 768;
+        const N_PAGES_R: usize = N_BLOCKS / 8;
+        const TOPK_R: usize = 512;
+        let cfg = PagedAttentionConfig {
+            block_size: PAGE as u32,
+            num_kv_heads: HKV as u32,
+            head_size: D as u32,
+            num_layers: 1,
+            gpu_memory_mb: 256,
+            max_seq_len: Some((N_PAGES_R * PAGE) as u32),
+            max_batch_size: Some(1),
+        };
+        let layout = PageLayout {
+            values_token_major: true,
+            keys_token_major: false,
+            index_rows: 8,
+            index_dimension: ID as u32,
+        };
+        let pool = Arc::new(
+            LayerKVPool::new_with_index_dtype(
+                cfg,
+                N_PAGES_R as u32,
+                N_PAGES_R as u32,
+                MetalDtype::Nvfp4,
+                layout,
+                MetalDtype::Fp8E4M3,
+            )
+            .unwrap(),
+        );
+        let alloc = Arc::new(Mutex::new(BlockAllocator::new(
+            N_PAGES_R as u32,
+            N_PAGES_R as u32,
+            PAGE as u32,
+        )));
+        let mut adapter = PagedKVCacheAdapter::new(alloc, Arc::clone(&pool), PAGE as u32).unwrap();
+        adapter.begin_request(1).unwrap();
+        adapter
+            .allocate_suffix_blocks((N_BLOCKS * 4) as u32)
+            .unwrap();
+
+        let mut rng = Rng::new(0x5120_F8E4);
+        let idx_vals: Vec<f32> = (0..N_BLOCKS * ID).map(|_| rng.uniform(-2.0, 2.0)).collect();
+        let iq_vals: Vec<f32> = (0..4 * ID).map(|_| rng.uniform(-1.5, 1.5)).collect();
+        let idx_bf16 = bf16_array(&idx_vals, &[N_BLOCKS as i64, ID as i64]);
+        let _ = adapter.store_index_rows(0, &idx_bf16, 0).unwrap();
+        let idx_dq = adapter.index_rows(0, N_BLOCKS as u32).unwrap();
+        let ref_k = read_bf16_f32(&idx_bf16);
+        let fp8_k = read_bf16_f32(&idx_dq);
+
+        let inv_sqrt_id = (ID as f32).powf(-0.5);
+        let mut scores_bf16 = vec![0.0f32; N_BLOCKS];
+        let mut scores_fp8 = vec![0.0f32; N_BLOCKS];
+        for b in 0..N_BLOCKS {
+            let mut sb = 0.0f32;
+            let mut sf = 0.0f32;
+            for h in 0..4 {
+                let mut db = 0.0f32;
+                let mut df = 0.0f32;
+                for d in 0..ID {
+                    let qv = f32_round_bf16(iq_vals[h * ID + d]);
+                    db += qv * ref_k[b * ID + d];
+                    df += qv * fp8_k[b * ID + d];
+                }
+                sb += db.max(0.0);
+                sf += df.max(0.0);
+            }
+            scores_bf16[b] = sb * inv_sqrt_id;
+            scores_fp8[b] = sf * inv_sqrt_id;
+        }
+        let (cos, _) = cosine_and_rel_rms("FP8 vs BF16 indexer scores", &scores_fp8, &scores_bf16);
+        assert!(cos > 0.999, "FP8 indexer score cosine={cos:.6} <= 0.999");
+
+        let mut ord_b: Vec<usize> = (0..N_BLOCKS).collect();
+        ord_b.sort_by(|&a, &b| scores_bf16[b].total_cmp(&scores_bf16[a]).then(a.cmp(&b)));
+        let mut ord_f: Vec<usize> = (0..N_BLOCKS).collect();
+        ord_f.sort_by(|&a, &b| scores_fp8[b].total_cmp(&scores_fp8[a]).then(a.cmp(&b)));
+        let top_b: std::collections::HashSet<usize> = ord_b[..TOPK_R].iter().copied().collect();
+        let hits = ord_f[..TOPK_R]
+            .iter()
+            .filter(|id| top_b.contains(id))
+            .count();
+        let recall = hits as f64 / TOPK_R as f64;
+        assert!(
+            recall >= 0.98,
+            "FP8 indexer top-512 recall={recall:.4} ({hits}/{TOPK_R}) < 0.98"
+        );
+    }
+}
+
+#[test]
+fn nvfp4_fp8_paged_batch_index_and_sdpa_all_modes_ulp_parity() {
+    if !cuda_available() {
+        return;
+    }
+    use mlx_core::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter;
+    use mlx_paged_attn::metal::MetalDtype;
+    use mlx_paged_attn::{BlockAllocator, LayerKVPool, PageLayout, PagedAttentionConfig};
+    use std::sync::{Arc, Mutex};
+
+    const NUM_PAGES: usize = 12;
+    const PAGE: usize = 32;
+    const HKV: usize = 2;
+    const HQ: usize = 16; // GQA = 8
+    const D: usize = 256;
+    const ID: usize = 128;
+
+    let cfg = PagedAttentionConfig {
+        block_size: PAGE as u32,
+        num_kv_heads: HKV as u32,
+        head_size: D as u32,
+        num_layers: 1,
+        gpu_memory_mb: 256,
+        max_seq_len: Some((NUM_PAGES * PAGE) as u32),
+        max_batch_size: Some(2),
+    };
+    let layout = PageLayout {
+        values_token_major: true,
+        keys_token_major: false,
+        index_rows: 8,
+        index_dimension: ID as u32,
+    };
+    let pool = Arc::new(
+        LayerKVPool::new_with_index_dtype(
+            cfg,
+            NUM_PAGES as u32,
+            NUM_PAGES as u32,
+            MetalDtype::Nvfp4,
+            layout,
+            MetalDtype::Fp8E4M3,
+        )
+        .unwrap(),
+    );
+    let alloc = Arc::new(Mutex::new(BlockAllocator::new(
+        NUM_PAGES as u32,
+        NUM_PAGES as u32,
+        PAGE as u32,
+    )));
+    let mut adapter = PagedKVCacheAdapter::new(alloc, Arc::clone(&pool), PAGE as u32).unwrap();
+    // Lane 0: 6 pages (192 tokens -> sparse with topk=16); Lane 1: 4 pages (128 tokens -> sparse).
+    adapter.begin_request(1).unwrap();
+    adapter.allocate_suffix_blocks(192).unwrap();
+    let lane0_pages: Vec<i32> = adapter
+        .block_table()
+        .unwrap()
+        .block_ids()
+        .into_iter()
+        .map(|b| b as i32)
+        .collect();
+    adapter.begin_request(2).unwrap();
+    adapter.allocate_suffix_blocks(128).unwrap();
+    let lane1_pages: Vec<i32> = adapter
+        .block_table()
+        .unwrap()
+        .block_ids()
+        .into_iter()
+        .map(|b| b as i32)
+        .collect();
+
+    let total_tokens = 192 + 128;
+    let mut rng = Rng::new(0xBA7C_4F80);
+    let q_init: Vec<f32> = (0..total_tokens * HQ * D)
+        .map(|_| rng.uniform(-1.5, 1.5))
+        .collect();
+    let k_init: Vec<f32> = (0..total_tokens * HKV * D)
+        .map(|_| rng.uniform(-2.0, 2.0))
+        .collect();
+    let v_init: Vec<f32> = (0..total_tokens * HKV * D)
+        .map(|_| rng.uniform(-2.0, 2.0))
+        .collect();
+    let qw = bf16_array(
+        &(0..D).map(|_| rng.uniform(0.7, 1.3)).collect::<Vec<_>>(),
+        &[D as i64],
+    );
+    let kw = bf16_array(
+        &(0..D).map(|_| rng.uniform(0.7, 1.3)).collect::<Vec<_>>(),
+        &[D as i64],
+    );
+
+    let mut all_slots = Vec::with_capacity(total_tokens);
+    let mut all_pos = Vec::with_capacity(total_tokens);
+    for pos in 0..192 {
+        all_slots.push(lane0_pages[pos / PAGE] * PAGE as i32 + (pos % PAGE) as i32);
+        all_pos.push(pos as i32);
+    }
+    for pos in 0..128 {
+        all_slots.push(lane1_pages[pos / PAGE] * PAGE as i32 + (pos % PAGE) as i32);
+        all_pos.push(pos as i32);
+    }
+    let slots_arr = MxArray::from_int32(&all_slots, &[total_tokens as i64]).unwrap();
+    let pos_arr = MxArray::from_int32(&all_pos, &[total_tokens as i64]).unwrap();
+    let q_in = bf16_array(&q_init, &[1, total_tokens as i64, HQ as i64, D as i64]);
+    let k_in = bf16_array(&k_init, &[1, total_tokens as i64, HKV as i64, D as i64]);
+    let v_in = bf16_array(&v_init, &[1, total_tokens as i64, HKV as i64, D as i64]);
+
+    let (kp0, vp0, ks0, vs0, _) = adapter.native_fused_write_pool_arrays(0).unwrap();
+    let (_, kp_nv, vp_nv, ks_nv, vs_nv) = paged_qk_norm_rope_kv_write_cuda(
+        &q_in,
+        &k_in,
+        &v_in,
+        &qw,
+        &kw,
+        &kp0,
+        &vp0,
+        Some(&ks0),
+        Some(&vs0),
+        &slots_arr,
+        &pos_arr,
+        None,
+        1e-6,
+        64,
+        1_000_000.0,
+        1.0,
+        1.0,
+        D,
+        0.0,
+    )
+    .unwrap()
+    .expect("NVFP4 batch write admitted");
+    let ks_nv = ks_nv.unwrap();
+    let vs_nv = vs_nv.unwrap();
+    adapter
+        .commit_native_fused_write(
+            0,
+            kp_nv.clone(),
+            vp_nv.clone(),
+            ks_nv.clone(),
+            vs_nv.clone(),
+        )
+        .unwrap();
+
+    // Populate FP8 index rows for both lanes and build exact dequantized BF16 pools.
+    let l0_idx_vals: Vec<f32> = (0..44 * ID).map(|_| rng.uniform(-1.5, 1.5)).collect();
+    let l1_idx_vals: Vec<f32> = (0..28 * ID).map(|_| rng.uniform(-1.5, 1.5)).collect();
+    adapter.activate_request(1).unwrap();
+    let _ = adapter
+        .store_index_rows(0, &bf16_array(&l0_idx_vals, &[44, ID as i64]), 0)
+        .unwrap();
+    let l0_idx_dq = read_bf16_f32(&adapter.index_rows(0, 44).unwrap());
+    adapter.activate_request(2).unwrap();
+    let ip_fp8 = adapter
+        .store_index_rows(0, &bf16_array(&l1_idx_vals, &[28, ID as i64]), 0)
+        .unwrap();
+    let l1_idx_dq = read_bf16_f32(&adapter.index_rows(0, 28).unwrap());
+    assert_eq!(ip_fp8.dtype().unwrap(), DType::Uint8);
+
+    let (k_dq, v_dq) = gather_pages_cuda(
+        &kp_nv,
+        &vp_nv,
+        Some(&ks_nv),
+        Some(&vs_nv),
+        &slots_arr,
+        HKV,
+        D,
+        PAGE,
+    )
+    .unwrap()
+    .expect("NVFP4 gather admitted");
+    let k_dq_f = read_bf16_f32(&k_dq);
+    let v_dq_f = read_bf16_f32(&v_dq);
+    let mut kp_bf16_buf = vec![0.0f32; NUM_PAGES * HKV * PAGE * D];
+    let mut vp_bf16_buf = vec![0.0f32; NUM_PAGES * HKV * PAGE * D];
+    for h in 0..HKV {
+        for (i, &slot) in all_slots.iter().enumerate() {
+            let pg = (slot as usize) / PAGE;
+            let off = (slot as usize) % PAGE;
+            let src = (h * total_tokens + i) * D;
+            let dst = ((pg * HKV + h) * PAGE + off) * D;
+            kp_bf16_buf[dst..dst + D].copy_from_slice(&k_dq_f[src..src + D]);
+            vp_bf16_buf[dst..dst + D].copy_from_slice(&v_dq_f[src..src + D]);
+        }
+    }
+    let kp_bf16 = bf16_array(
+        &kp_bf16_buf,
+        &[NUM_PAGES as i64, HKV as i64, PAGE as i64, D as i64],
+    );
+    let vp_bf16 = bf16_array(
+        &vp_bf16_buf,
+        &[NUM_PAGES as i64, HKV as i64, PAGE as i64, D as i64],
+    );
+
+    let mut ip_bf16_buf = vec![0.0f32; NUM_PAGES * 8 * ID];
+    for b in 0..44 {
+        let pg = lane0_pages[b / 8] as usize;
+        let dst = (pg * 8 + (b % 8)) * ID;
+        ip_bf16_buf[dst..dst + ID].copy_from_slice(&l0_idx_dq[b * ID..(b + 1) * ID]);
+    }
+    for b in 0..28 {
+        let pg = lane1_pages[b / 8] as usize;
+        let dst = (pg * 8 + (b % 8)) * ID;
+        ip_bf16_buf[dst..dst + ID].copy_from_slice(&l1_idx_dq[b * ID..(b + 1) * ID]);
+    }
+    let ip_bf16 = bf16_array(&ip_bf16_buf, &[NUM_PAGES as i64, 8, ID as i64]);
+    let scale = (D as f32).powf(-0.5);
+
+    // Mode 1: Single-lane T=1 dense Split-K (ALL_DENSE=true, SPLIT_K=true, MASK_MODE=0)
+    {
+        let q1 = bf16_array(
+            &(0..HQ * D)
+                .map(|_| rng.uniform(-1.5, 1.5))
+                .collect::<Vec<_>>(),
+            &[1, HQ as i64, 1, D as i64],
+        );
+        let bt1 = MxArray::from_int32(&lane0_pages, &[1, lane0_pages.len() as i64]).unwrap();
+        let r2l = MxArray::from_int32(&[0], &[1]).unwrap();
+        let qends = MxArray::from_int32(&[178], &[1]).unwrap();
+        let lnb = MxArray::from_int32(&[44], &[1]).unwrap();
+        let got = paged_qsa_attention_batch_lanes_tree_cuda(
+            &q1,
+            None,
+            None,
+            &kp_nv,
+            &vp_nv,
+            Some(&ks_nv),
+            Some(&vs_nv),
+            None,
+            &bt1,
+            &r2l,
+            &qends,
+            &lnb,
+            None,
+            None,
+            None,
+            scale,
+            64, // max_pages*8 = 48 <= 64 -> ALL_DENSE=true
+            None,
+        )
+        .unwrap()
+        .expect("NVFP4 batch dense split-K admitted");
+        let want = paged_qsa_attention_batch_lanes_tree_cuda(
+            &q1, None, None, &kp_bf16, &vp_bf16, None, None, None, &bt1, &r2l, &qends, &lnb, None,
+            None, None, scale, 64, None,
+        )
+        .unwrap()
+        .expect("BF16 batch dense split-K admitted");
+        assert_bf16_ulp_close("batch_sdpa dense T=1 split-K", &got, &want, 2);
+    }
+
+    // Mode 2: Single-lane T=1 sparse Split-K (ALL_DENSE=false, SPLIT_K=true, MASK_MODE=0, FP8 index)
+    {
+        let q1 = bf16_array(
+            &(0..HQ * D)
+                .map(|_| rng.uniform(-1.5, 1.5))
+                .collect::<Vec<_>>(),
+            &[1, HQ as i64, 1, D as i64],
+        );
+        let iq1 = bf16_array(
+            &(0..4 * ID)
+                .map(|_| rng.uniform(-1.2, 1.2))
+                .collect::<Vec<_>>(),
+            &[1, 4, 1, ID as i64],
+        );
+        let bt1 = MxArray::from_int32(&lane0_pages, &[1, lane0_pages.len() as i64]).unwrap();
+        let r2l = MxArray::from_int32(&[0], &[1]).unwrap();
+        let qends = MxArray::from_int32(&[179], &[1]).unwrap();
+        let lnb = MxArray::from_int32(&[44], &[1]).unwrap();
+        let got = paged_qsa_attention_batch_lanes_tree_cuda(
+            &q1,
+            Some(&iq1),
+            None,
+            &kp_nv,
+            &vp_nv,
+            Some(&ks_nv),
+            Some(&vs_nv),
+            Some(&ip_fp8),
+            &bt1,
+            &r2l,
+            &qends,
+            &lnb,
+            None,
+            None,
+            None,
+            scale,
+            16, // sparse!
+            None,
+        )
+        .unwrap()
+        .expect("NVFP4+FP8 batch sparse split-K admitted");
+        let want = paged_qsa_attention_batch_lanes_tree_cuda(
+            &q1,
+            Some(&iq1),
+            None,
+            &kp_bf16,
+            &vp_bf16,
+            None,
+            None,
+            Some(&ip_bf16),
+            &bt1,
+            &r2l,
+            &qends,
+            &lnb,
+            None,
+            None,
+            None,
+            scale,
+            16,
+            None,
+        )
+        .unwrap()
+        .expect("BF16 batch sparse split-K admitted");
+        assert_bf16_ulp_close("batch_sdpa sparse T=1 split-K FP8", &got, &want, 2);
+    }
+
+    // Mode 3: Multi-lane 2x16 tree + PagedQsaTreeExtra (MASK_MODE=1, FP8 index_pool + BF16 extra_index_keys)
+    {
+        const T_TOT: usize = 32;
+        let q_tree = bf16_array(
+            &(0..HQ * T_TOT * D)
+                .map(|_| rng.uniform(-1.5, 1.5))
+                .collect::<Vec<_>>(),
+            &[1, HQ as i64, T_TOT as i64, D as i64],
+        );
+        let iq_tree = bf16_array(
+            &(0..4 * T_TOT * ID)
+                .map(|_| rng.uniform(-1.2, 1.2))
+                .collect::<Vec<_>>(),
+            &[1, 4, T_TOT as i64, ID as i64],
+        );
+        let mut bt_2l = lane0_pages.clone();
+        bt_2l.extend_from_slice(&lane1_pages);
+        bt_2l.extend_from_slice(&[-1, -1]); // pad lane 1 from 4 to 6 pages
+        let bt_arr = MxArray::from_int32(&bt_2l, &[2, 6]).unwrap();
+        let mut r2l_v = vec![0i32; 16];
+        r2l_v.extend(vec![1i32; 16]);
+        let r2l = MxArray::from_int32(&r2l_v, &[T_TOT as i64]).unwrap();
+        let mut qends_v = vec![192i32; 16];
+        qends_v.extend(vec![128i32; 16]);
+        let qends = MxArray::from_int32(&qends_v, &[T_TOT as i64]).unwrap();
+        let lnb = MxArray::from_int32(&[44, 28], &[2]).unwrap();
+        let ltbase = MxArray::from_int32(&[176, 112], &[2]).unwrap();
+        let ltlen = MxArray::from_int32(&[16, 16], &[2]).unwrap();
+
+        // Simple branching tree mask (0 is root; 1..8 chain; 9..15 branch off 2).
+        let parents = [-1i32, 0, 1, 2, 3, 4, 5, 6, 7, 2, 9, 10, 11, 12, 13, 14];
+        let mut tmasks_1 = vec![0u32; 16];
+        for i in 0..16 {
+            tmasks_1[i] = if parents[i] < 0 {
+                1u32 << i
+            } else {
+                tmasks_1[parents[i] as usize] | (1u32 << i)
+            };
+        }
+        let mut tmasks = tmasks_1.clone();
+        tmasks.extend_from_slice(&tmasks_1);
+        let tm_arr = MxArray::from_uint32(&tmasks, &[T_TOT as i64]).unwrap();
+
+        // 2 extra completed tree blocks (1 per lane) in BF16 extra_index_keys!
+        // Compute their FP8-dequantized counterparts for the BF16 reference so
+        // Mode 3 verifies exact kernel parity on the FP8-quantized extra keys too.
+        let eik_vals: Vec<f32> = (0..2 * ID).map(|_| rng.uniform(-1.5, 1.5)).collect();
+        let eik_arr = bf16_array(&eik_vals, &[2, ID as i64]);
+        let eik_dq_arr = {
+            let eik_pool = Arc::new(
+                LayerKVPool::new_with_index_dtype(
+                    PagedAttentionConfig {
+                        block_size: PAGE as u32,
+                        num_kv_heads: HKV as u32,
+                        head_size: D as u32,
+                        num_layers: 1,
+                        gpu_memory_mb: 256,
+                        max_seq_len: Some(PAGE as u32),
+                        max_batch_size: Some(1),
+                    },
+                    1,
+                    1,
+                    MetalDtype::Nvfp4,
+                    layout,
+                    MetalDtype::Fp8E4M3,
+                )
+                .unwrap(),
+            );
+            let eik_alloc = Arc::new(Mutex::new(BlockAllocator::new(1, 1, PAGE as u32)));
+            let mut eik_ad = PagedKVCacheAdapter::new(eik_alloc, eik_pool, PAGE as u32).unwrap();
+            eik_ad.begin_request(1).unwrap();
+            eik_ad.allocate_suffix_blocks(PAGE as u32).unwrap();
+            let _ = eik_ad.store_index_rows(0, &eik_arr, 0).unwrap();
+            eik_ad.index_rows(0, 2).unwrap()
+        };
+        let eks_arr = MxArray::from_int32(
+            &[
+                all_slots[176],
+                all_slots[177],
+                all_slots[178],
+                all_slots[179],
+                all_slots[192 + 112],
+                all_slots[192 + 113],
+                all_slots[192 + 114],
+                all_slots[192 + 115],
+            ],
+            &[2, 4],
+        )
+        .unwrap();
+        let mut reid = vec![-1i32; T_TOT * 4];
+        let mut rcnt = vec![0i32; T_TOT];
+        let mut tlm = tmasks.clone();
+        for j in 3..16 {
+            reid[j * 4] = 0;
+            rcnt[j] = 1;
+            tlm[j] &= !0xFu32;
+            reid[(16 + j) * 4] = 1;
+            rcnt[16 + j] = 1;
+            tlm[16 + j] &= !0xFu32;
+        }
+        let reid_arr = MxArray::from_int32(&reid, &[T_TOT as i64, 4]).unwrap();
+        let rcnt_arr = MxArray::from_int32(&rcnt, &[T_TOT as i64]).unwrap();
+        let tlm_arr = MxArray::from_uint32(&tlm, &[T_TOT as i64]).unwrap();
+
+        let extra_fp8 = PagedQsaTreeExtra {
+            extra_index_keys: &eik_arr,
+            extra_kv_slots: &eks_arr,
+            row_extra_ids: &reid_arr,
+            row_extra_cnt: &rcnt_arr,
+            tail_mask: &tlm_arr,
+        };
+        let extra_bf16 = PagedQsaTreeExtra {
+            extra_index_keys: &eik_dq_arr,
+            extra_kv_slots: &eks_arr,
+            row_extra_ids: &reid_arr,
+            row_extra_cnt: &rcnt_arr,
+            tail_mask: &tlm_arr,
+        };
+        let got = paged_qsa_attention_batch_lanes_tree_cuda(
+            &q_tree,
+            Some(&iq_tree),
+            None,
+            &kp_nv,
+            &vp_nv,
+            Some(&ks_nv),
+            Some(&vs_nv),
+            Some(&ip_fp8),
+            &bt_arr,
+            &r2l,
+            &qends,
+            &lnb,
+            Some(&tm_arr),
+            Some(&ltbase),
+            Some(&ltlen),
+            scale,
+            16,
+            Some(extra_fp8),
+        )
+        .unwrap()
+        .expect("NVFP4+FP8 2x16 tree+extra admitted");
+        let want = paged_qsa_attention_batch_lanes_tree_cuda(
+            &q_tree,
+            Some(&iq_tree),
+            None,
+            &kp_bf16,
+            &vp_bf16,
+            None,
+            None,
+            Some(&ip_bf16),
+            &bt_arr,
+            &r2l,
+            &qends,
+            &lnb,
+            Some(&tm_arr),
+            Some(&ltbase),
+            Some(&ltlen),
+            scale,
+            16,
+            Some(extra_bf16),
+        )
+        .unwrap()
+        .expect("BF16 2x16 tree+extra admitted");
+        assert_bf16_ulp_close(
+            "batch_sdpa 2x16 sparse tree+extra FP8+NVFP4",
+            &got,
+            &want,
+            2,
+        );
+
+        // Verify mismatched dtype rejection.
+        assert!(
+            paged_qsa_attention_batch_lanes_tree_cuda(
+                &q_tree,
+                Some(&iq_tree),
+                None,
+                &kp_nv,
+                &vp_nv,
+                None,
+                None,
+                Some(&ip_fp8),
+                &bt_arr,
+                &r2l,
+                &qends,
+                &lnb,
+                Some(&tm_arr),
+                Some(&ltbase),
+                Some(&ltlen),
+                scale,
+                16,
+                None,
+            )
+            .unwrap()
+            .is_none(),
+            "NVFP4 batch attention without scales must be rejected"
+        );
+    }
+}
+
+/// Regression test for Fix 1: when `index_pool` is FP8 E4M3, scoring a newly
+/// completed 4-token tree block via `PagedQsaTreeExtra::extra_index_keys`
+/// (BF16) MUST apply the exact same FP8 E4M3 round-trip as `store_index_rows`.
+/// Near the sparse `topk = 512` cutoff, ordinary decode (block stored in FP8
+/// `index_pool`) and tree verification (block passed in `extra_index_keys`)
+/// must select identical blocks and produce 0-ULP bit-exact attention outputs
+/// in both round-down and round-up boundary cases.
+#[test]
+fn nvfp4_fp8_tree_extra_index_keys_bit_exact_near_topk_cutoff() {
+    if !cuda_available() {
+        return;
+    }
+    use mlx_core::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter;
+    use mlx_paged_attn::metal::MetalDtype;
+    use mlx_paged_attn::{BlockAllocator, LayerKVPool, PageLayout, PagedAttentionConfig};
+    use std::sync::{Arc, Mutex};
+
+    const NUM_PAGES: usize = 66; // 65 full prior pages (520 blocks = 2080 tokens) + 1 page for 5 tree tokens
+    const PAGE: usize = 32;
+    const HKV: usize = 2;
+    const HQ: usize = 8; // GQA = 4
+    const D: usize = 256;
+    const ID: usize = 128;
+    const TOPK: usize = 512;
+    const PRIOR_BLOCKS: usize = 520;
+    const TREE_LEN: usize = 5; // positions 2080..2085 (4-token completed block 520 + query at 2084)
+    const TOTAL_TOKENS: usize = PRIOR_BLOCKS * 4 + TREE_LEN; // 2085
+
+    let cfg = PagedAttentionConfig {
+        block_size: PAGE as u32,
+        num_kv_heads: HKV as u32,
+        head_size: D as u32,
+        num_layers: 1,
+        gpu_memory_mb: 256,
+        max_seq_len: Some((NUM_PAGES * PAGE) as u32),
+        max_batch_size: Some(1),
+    };
+    let layout = PageLayout {
+        values_token_major: true,
+        keys_token_major: false,
+        index_rows: 8,
+        index_dimension: ID as u32,
+    };
+    let pool = Arc::new(
+        LayerKVPool::new_with_index_dtype(
+            cfg,
+            NUM_PAGES as u32,
+            NUM_PAGES as u32,
+            MetalDtype::Nvfp4,
+            layout,
+            MetalDtype::Fp8E4M3,
+        )
+        .unwrap(),
+    );
+    let alloc = Arc::new(Mutex::new(BlockAllocator::new(
+        NUM_PAGES as u32,
+        NUM_PAGES as u32,
+        PAGE as u32,
+    )));
+    let mut adapter = PagedKVCacheAdapter::new(alloc, Arc::clone(&pool), PAGE as u32).unwrap();
+    adapter.begin_request(1).unwrap();
+    adapter
+        .allocate_suffix_blocks((NUM_PAGES * PAGE) as u32)
+        .unwrap();
+    let pages: Vec<i32> = adapter
+        .block_table()
+        .unwrap()
+        .block_ids()
+        .into_iter()
+        .map(|b| b as i32)
+        .collect();
+    assert_eq!(pages.len(), NUM_PAGES);
+
+    let mut all_slots = Vec::with_capacity(TOTAL_TOKENS);
+    let mut all_pos = Vec::with_capacity(TOTAL_TOKENS);
+    for pos in 0..TOTAL_TOKENS {
+        all_slots.push(pages[pos / PAGE] * PAGE as i32 + (pos % PAGE) as i32);
+        all_pos.push(pos as i32);
+    }
+
+    // Give cutoff block 511 (tokens 2044..2048) and newly completed block 520
+    // (tokens 2080..2084) opposite V signs (+3.0 vs -3.0) so any top-512
+    // selection mismatch causes a massive output divergence.
+    let q_init = vec![0.5f32; TOTAL_TOKENS * HQ * D];
+    let k_init = vec![0.5f32; TOTAL_TOKENS * HKV * D];
+    let mut v_init = vec![0.1f32; TOTAL_TOKENS * HKV * D];
+    for t in 2044..2048 {
+        for h in 0..HKV {
+            for d in 0..D {
+                v_init[(t * HKV + h) * D + d] = 3.0;
+            }
+        }
+    }
+    for t in 2080..2084 {
+        for h in 0..HKV {
+            for d in 0..D {
+                v_init[(t * HKV + h) * D + d] = -3.0;
+            }
+        }
+    }
+    for h in 0..HKV {
+        for d in 0..D {
+            v_init[(2084 * HKV + h) * D + d] = 0.0;
+        }
+    }
+
+    let qw = bf16_array(&vec![1.0f32; D], &[D as i64]);
+    let kw = bf16_array(&vec![1.0f32; D], &[D as i64]);
+    let slots_arr = MxArray::from_int32(&all_slots, &[TOTAL_TOKENS as i64]).unwrap();
+    let pos_arr = MxArray::from_int32(&all_pos, &[TOTAL_TOKENS as i64]).unwrap();
+    let q_in = bf16_array(&q_init, &[1, TOTAL_TOKENS as i64, HQ as i64, D as i64]);
+    let k_in = bf16_array(&k_init, &[1, TOTAL_TOKENS as i64, HKV as i64, D as i64]);
+    let v_in = bf16_array(&v_init, &[1, TOTAL_TOKENS as i64, HKV as i64, D as i64]);
+
+    let (kp0, vp0, ks0, vs0, _) = adapter.native_fused_write_pool_arrays(0).unwrap();
+    let (_, kp_nv, vp_nv, ks_nv, vs_nv) = paged_qk_norm_rope_kv_write_cuda(
+        &q_in,
+        &k_in,
+        &v_in,
+        &qw,
+        &kw,
+        &kp0,
+        &vp0,
+        Some(&ks0),
+        Some(&vs0),
+        &slots_arr,
+        &pos_arr,
+        None,
+        1e-6,
+        64,
+        1_000_000.0,
+        1.0,
+        1.0,
+        D,
+        0.0,
+    )
+    .unwrap()
+    .expect("NVFP4 write admitted");
+    let ks_nv = ks_nv.unwrap();
+    let vs_nv = vs_nv.unwrap();
+    adapter
+        .commit_native_fused_write(
+            0,
+            kp_nv.clone(),
+            vp_nv.clone(),
+            ks_nv.clone(),
+            vs_nv.clone(),
+        )
+        .unwrap();
+
+    let mut rng = Rng::new(0xF8E4_0512);
+    let q_rows = bf16_array(
+        &(0..HQ * TREE_LEN * D)
+            .map(|_| rng.uniform(0.2, 1.0))
+            .collect::<Vec<_>>(),
+        &[1, HQ as i64, TREE_LEN as i64, D as i64],
+    );
+    let iq_rows = bf16_array(
+        &vec![1.0f32; 4 * TREE_LEN * ID],
+        &[1, 4, TREE_LEN as i64, ID as i64],
+    );
+    let bt_arr = MxArray::from_int32(&pages, &[1, NUM_PAGES as i64]).unwrap();
+    let r2l = MxArray::from_int32(&[0i32; TREE_LEN], &[TREE_LEN as i64]).unwrap();
+    let qends_ord =
+        MxArray::from_int32(&[2081, 2082, 2083, 2084, 2085], &[TREE_LEN as i64]).unwrap();
+    let qends_tree = MxArray::from_int32(&[2085i32; TREE_LEN], &[TREE_LEN as i64]).unwrap();
+    let lnb_ord = MxArray::from_int32(&[(PRIOR_BLOCKS + 1) as i32], &[1]).unwrap();
+    let lnb_tree = MxArray::from_int32(&[PRIOR_BLOCKS as i32], &[1]).unwrap();
+    let ltbase = MxArray::from_int32(&[(PRIOR_BLOCKS * 4) as i32], &[1]).unwrap();
+    let ltlen = MxArray::from_int32(&[TREE_LEN as i32], &[1]).unwrap();
+    // Chain mask: 0 -> 1 -> 2 -> 3 -> 4; row 4 attends to completed extra block 0 (0..4) + tail {4}.
+    let tmasks = MxArray::from_uint32(&[0x1, 0x3, 0x7, 0xF, 0x1F], &[TREE_LEN as i64]).unwrap();
+    let tail_masks = MxArray::from_uint32(&[0x1, 0x3, 0x7, 0xF, 0x10], &[TREE_LEN as i64]).unwrap();
+    let eks_arr = MxArray::from_int32(
+        &[
+            all_slots[2080],
+            all_slots[2081],
+            all_slots[2082],
+            all_slots[2083],
+        ],
+        &[1, 4],
+    )
+    .unwrap();
+    let mut reid = vec![-1i32; TREE_LEN * 4];
+    reid[4 * 4] = 0;
+    let reid_arr = MxArray::from_int32(&reid, &[TREE_LEN as i64, 4]).unwrap();
+    let rcnt_arr = MxArray::from_int32(&[0, 0, 0, 0, 1], &[TREE_LEN as i64]).unwrap();
+    let scale = 1.0 / (D as f32).sqrt();
+
+    let extract_row4 = |out: &MxArray| -> Vec<f32> {
+        // out shape: [1, HQ, TREE_LEN, D]
+        let all = read_bf16_f32(out);
+        let mut row4 = Vec::with_capacity(HQ * D);
+        for h in 0..HQ {
+            let start = (h * TREE_LEN + 4) * D;
+            row4.extend_from_slice(&all[start..start + D]);
+        }
+        row4
+    };
+
+    // Case A (round-down flip):
+    //   cutoff block 511 = 127*1.0 + 1*1.5 = 128.5 (exact in FP8 & BF16).
+    //   extra block 520  = 128 * 1.0546875 (exact BF16 0x3F87 -> dot=135.0 > 128.5 in BF16,
+    //                      but rounds DOWN to 1.0 in FP8 E4M3 -> dot=128.0 < 128.5 in FP8!).
+    // Case B (round-up flip):
+    //   cutoff block 511 = 120*1.0 + 8*2.5 = 140.0 (exact in FP8 & BF16).
+    //   extra block 520  = 128 * 1.0703125 (exact BF16 0x3F89 -> dot=137.0 < 140.0 in BF16,
+    //                      but rounds UP to 1.125 in FP8 E4M3 -> dot=144.0 > 140.0 in FP8!).
+    let mut row4_outputs: Vec<Vec<f32>> = Vec::with_capacity(2);
+    for (case_name, cutoff_hi_count, cutoff_hi_val, extra_val) in [
+        ("fp8_round_down_cutoff_flip", 1usize, 1.5f32, 1.0546875f32),
+        ("fp8_round_up_cutoff_flip", 8usize, 2.5f32, 1.0703125f32),
+    ] {
+        let mut idx_521 = vec![0.0f32; (PRIOR_BLOCKS + 1) * ID];
+        // 511 high blocks (0..511): all 2.0 (dot = 256.0, always in top-512).
+        for b in 0..511 {
+            idx_521[b * ID..(b + 1) * ID].fill(2.0);
+        }
+        // Cutoff block 511: exact in both FP8 E4M3 and BF16.
+        for d in 0..ID {
+            idx_521[511 * ID + d] = if d < cutoff_hi_count {
+                cutoff_hi_val
+            } else {
+                1.0
+            };
+        }
+        // Blocks 512..520 remain 0.0 (never selected).
+        // Candidate newly completed block 520:
+        let extra_vec = vec![extra_val; ID];
+        idx_521[520 * ID..521 * ID].copy_from_slice(&extra_vec);
+
+        let ip_fp8 = adapter
+            .store_index_rows(
+                0,
+                &bf16_array(&idx_521, &[(PRIOR_BLOCKS + 1) as i64, ID as i64]),
+                0,
+            )
+            .unwrap();
+        assert_eq!(ip_fp8.dtype().unwrap(), DType::Uint8);
+
+        // Ordinary decode: block 520 is already in FP8 `index_pool` (`lane_num_blocks = 521`).
+        let out_ord = paged_qsa_attention_batch_lanes_tree_cuda(
+            &q_rows,
+            Some(&iq_rows),
+            None,
+            &kp_nv,
+            &vp_nv,
+            Some(&ks_nv),
+            Some(&vs_nv),
+            Some(&ip_fp8),
+            &bt_arr,
+            &r2l,
+            &qends_ord,
+            &lnb_ord,
+            None,
+            None,
+            None,
+            scale,
+            TOPK,
+            None,
+        )
+        .unwrap()
+        .expect("ordinary FP8 sparse decode admitted");
+
+        // Tree verification: block 520 is passed via BF16 `extra_index_keys` (`lane_num_blocks = 520`).
+        let eik_arr = bf16_array(&extra_vec, &[1, ID as i64]);
+        let out_tree = paged_qsa_attention_batch_lanes_tree_cuda(
+            &q_rows,
+            Some(&iq_rows),
+            None,
+            &kp_nv,
+            &vp_nv,
+            Some(&ks_nv),
+            Some(&vs_nv),
+            Some(&ip_fp8),
+            &bt_arr,
+            &r2l,
+            &qends_tree,
+            &lnb_tree,
+            Some(&tmasks),
+            Some(&ltbase),
+            Some(&ltlen),
+            scale,
+            TOPK,
+            Some(PagedQsaTreeExtra {
+                extra_index_keys: &eik_arr,
+                extra_kv_slots: &eks_arr,
+                row_extra_ids: &reid_arr,
+                row_extra_cnt: &rcnt_arr,
+                tail_mask: &tail_masks,
+            }),
+        )
+        .unwrap()
+        .expect("tree FP8 sparse verify admitted");
+
+        let ord_r4 = extract_row4(&out_ord);
+        let tree_r4 = extract_row4(&out_tree);
+        let ord_r4_arr = bf16_array(&ord_r4, &[HQ as i64, D as i64]);
+        let tree_r4_arr = bf16_array(&tree_r4, &[HQ as i64, D as i64]);
+        assert_bf16_ulp_close(case_name, &tree_r4_arr, &ord_r4_arr, 0);
+        row4_outputs.push(tree_r4);
+    }
+
+    // Confirm Case A (block 511 V=+3.0 won) and Case B (block 520 V=-3.0 won) actually
+    // flipped top-512 membership rather than both picking the same block set.
+    let max_diff = row4_outputs[0]
+        .iter()
+        .zip(&row4_outputs[1])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff > 1e-2,
+        "expected distinct top-512 selection between round-down and round-up cases, max_diff={max_diff}"
+    );
 }

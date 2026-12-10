@@ -38,6 +38,7 @@ using namespace mlx_node::qwen4_cuda;
 
 static const char qwen4_qsa_paged_source[] =
 #include "cuda/ptx_helpers.cu.inc"
+#include "cuda/qwen4_kv_nvfp4.cu.inc"
 #include "cuda/qwen4_qsa_paged.cu.inc"
     ;
 
@@ -384,6 +385,16 @@ inline bool is_int8_scales_valid(
       vs.shape() == ks.shape();
 }
 
+inline bool is_nvfp4_scales_valid(
+    const array& pool, const array& ks, const array& vs, int dim) {
+  return dim > 0 && (dim % 16) == 0 && ks.dtype() == uint8 &&
+      vs.dtype() == uint8 && ks.ndim() == 4 && vs.ndim() == 4 &&
+      ks.shape(0) == pool.shape(0) && ks.shape(1) == pool.shape(1) &&
+      ks.shape(2) == pool.shape(2) && ks.shape(3) == (dim / 16) &&
+      vs.shape() == ks.shape() && ks.flags().row_contiguous &&
+      vs.flags().row_contiguous;
+}
+
 // ============================================================================
 // 1. Paged QK-Norm + RoPE + In-Place KV Pool Write
 // ============================================================================
@@ -392,6 +403,7 @@ class Qwen4PagedQkNormRopeKvWriteCuda final : public Primitive {
   Qwen4PagedQkNormRopeKvWriteCuda(
       Stream stream,
       bool has_yarn,
+      bool is_nvfp4,
       int Hq,
       int Hkv,
       int q_head_stride,
@@ -403,6 +415,7 @@ class Qwen4PagedQkNormRopeKvWriteCuda final : public Primitive {
       float weight_offset)
       : Primitive(stream),
         has_yarn_(has_yarn),
+        is_nvfp4_(is_nvfp4),
         Hq_(Hq),
         Hkv_(Hkv),
         q_head_stride_(q_head_stride),
@@ -430,6 +443,9 @@ class Qwen4PagedQkNormRopeKvWriteCuda final : public Primitive {
     const array& v_pool = inputs[6];
     const array& slots_raw = inputs[7];
     const array& pos_raw = inputs[8];
+    const size_t scale_base = has_yarn_ ? 10u : 9u;
+    const array* k_scales_in = is_nvfp4_ ? &inputs[scale_base] : nullptr;
+    const array* v_scales_in = is_nvfp4_ ? &inputs[scale_base + 1u] : nullptr;
 
     const void* kp_buf = k_pool.buffer().ptr();
     const void* vp_buf = v_pool.buffer().ptr();
@@ -440,11 +456,23 @@ class Qwen4PagedQkNormRopeKvWriteCuda final : public Primitive {
       throw std::invalid_argument(
           "Qwen4PagedQkNormRopeKvWriteCuda: pool buffer aliases input");
     }
+    if (is_nvfp4_) {
+      const void* ks_buf = k_scales_in->buffer().ptr();
+      const void* vs_buf = v_scales_in->buffer().ptr();
+      if (ks_buf == vs_buf || ks_buf == kp_buf || ks_buf == vp_buf ||
+          vs_buf == kp_buf || vs_buf == vp_buf ||
+          ks_buf == q_raw.buffer().ptr() || ks_buf == k_raw.buffer().ptr() ||
+          ks_buf == v_raw.buffer().ptr() || vs_buf == q_raw.buffer().ptr() ||
+          vs_buf == k_raw.buffer().ptr() || vs_buf == v_raw.buffer().ptr()) {
+        throw std::invalid_argument(
+            "Qwen4PagedQkNormRopeKvWriteCuda: scale plane aliases pool or input");
+      }
+    }
 
-    // WAR safety: flush any pending CUDA graph that read k_pool / v_pool before
-    // mutating the pools in-place.
+    // WAR safety: flush any pending CUDA graph that read k_pool / v_pool (or
+    // scale planes) before mutating the pools in-place.
     mlx_node::inkling2_cuda::commit_if_kv_pool_read(
-        encoder, k_pool, v_pool, nullptr, nullptr);
+        encoder, k_pool, v_pool, k_scales_in, v_scales_in);
 
     auto ensure_last_contig = [&](const array& a) -> array {
       const int last = a.ndim() - 1;
@@ -491,6 +519,10 @@ class Qwen4PagedQkNormRopeKvWriteCuda final : public Primitive {
     outputs[0].set_data(cu::malloc_async(outputs[0].nbytes(), encoder));
     outputs[1].copy_shared_buffer(k_pool);
     outputs[2].copy_shared_buffer(v_pool);
+    if (is_nvfp4_) {
+      outputs[3].copy_shared_buffer(*k_scales_in);
+      outputs[4].copy_shared_buffer(*v_scales_in);
+    }
 
     encoder.set_input_array(q_in);
     encoder.set_input_array(k_in);
@@ -505,17 +537,29 @@ class Qwen4PagedQkNormRopeKvWriteCuda final : public Primitive {
     encoder.set_output_array(outputs[0]);
     encoder.set_output_array(outputs[1]);
     encoder.set_output_array(outputs[2]);
+    if (is_nvfp4_) {
+      encoder.set_output_array(outputs[3]);
+      encoder.set_output_array(outputs[4]);
+    }
 
     const bool w_is_f32 = (qw.dtype() == float32);
-    static constexpr const char* kEntries[2][2] = {
-        {"qwen4_paged_qk_norm_rope_kv_write_cuda<false, false>",
-         "qwen4_paged_qk_norm_rope_kv_write_cuda<false, true>"},
-        {"qwen4_paged_qk_norm_rope_kv_write_cuda<true, false>",
-         "qwen4_paged_qk_norm_rope_kv_write_cuda<true, true>"},
+    static constexpr const char* kEntries[2][2][2] = {
+        {
+            {"qwen4_paged_qk_norm_rope_kv_write_cuda<false, false, false>",
+             "qwen4_paged_qk_norm_rope_kv_write_cuda<false, false, true>"},
+            {"qwen4_paged_qk_norm_rope_kv_write_cuda<false, true, false>",
+             "qwen4_paged_qk_norm_rope_kv_write_cuda<false, true, true>"},
+        },
+        {
+            {"qwen4_paged_qk_norm_rope_kv_write_cuda<true, false, false>",
+             "qwen4_paged_qk_norm_rope_kv_write_cuda<true, false, true>"},
+            {"qwen4_paged_qk_norm_rope_kv_write_cuda<true, true, false>",
+             "qwen4_paged_qk_norm_rope_kv_write_cuda<true, true, true>"},
+        },
     };
     auto kernel = cu::jit_kernel(
         encoder.device(), qwen4_qsa_paged_source,
-        kEntries[w_is_f32 ? 1 : 0][has_yarn_ ? 1 : 0]);
+        kEntries[w_is_f32 ? 1 : 0][has_yarn_ ? 1 : 0][is_nvfp4_ ? 1 : 0]);
 
     const float log2_base = (rope_dims_ > 0 && !has_yarn_)
         ? std::log2(rope_base_)
@@ -529,6 +573,13 @@ class Qwen4PagedQkNormRopeKvWriteCuda final : public Primitive {
           "Qwen4PagedQkNormRopeKvWriteCuda: grid size overflow");
     }
 
+    const CUdeviceptr ks_out_ptr = is_nvfp4_
+        ? reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(outputs[3]))
+        : 0;
+    const CUdeviceptr vs_out_ptr = is_nvfp4_
+        ? reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(outputs[4]))
+        : 0;
+
     cu::KernelArgs args;
     args.append(q_in);
     args.append(k_in);
@@ -541,6 +592,8 @@ class Qwen4PagedQkNormRopeKvWriteCuda final : public Primitive {
     args.append(outputs[0]);
     args.append(outputs[1]);
     args.append(outputs[2]);
+    args.append<CUdeviceptr>(ks_out_ptr);
+    args.append<CUdeviceptr>(vs_out_ptr);
     args.append<int32_t>(T);
     args.append<int32_t>(Hq_);
     args.append<int32_t>(Hkv_);
@@ -568,17 +621,28 @@ class Qwen4PagedQkNormRopeKvWriteCuda final : public Primitive {
 
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
     const int T = inputs[0].shape(1);
+    if (is_nvfp4_) {
+      const size_t scale_base = has_yarn_ ? 10u : 9u;
+      return {
+          Shape{1, Hq_, T, 256},
+          inputs[5].shape(),
+          inputs[6].shape(),
+          inputs[scale_base].shape(),
+          inputs[scale_base + 1u].shape(),
+      };
+    }
     return {Shape{1, Hq_, T, 256}, inputs[5].shape(), inputs[6].shape()};
   }
 
   bool is_equivalent(const Primitive& other) const override {
     const auto* rhs =
         dynamic_cast<const Qwen4PagedQkNormRopeKvWriteCuda*>(&other);
-    return rhs && has_yarn_ == rhs->has_yarn_ && Hq_ == rhs->Hq_ &&
-        Hkv_ == rhs->Hkv_ && q_head_stride_ == rhs->q_head_stride_ &&
-        eps_ == rhs->eps_ && rope_dims_ == rhs->rope_dims_ &&
-        rope_base_ == rhs->rope_base_ && rope_scale_ == rhs->rope_scale_ &&
-        mscale_ == rhs->mscale_ && weight_offset_ == rhs->weight_offset_;
+    return rhs && has_yarn_ == rhs->has_yarn_ && is_nvfp4_ == rhs->is_nvfp4_ &&
+        Hq_ == rhs->Hq_ && Hkv_ == rhs->Hkv_ &&
+        q_head_stride_ == rhs->q_head_stride_ && eps_ == rhs->eps_ &&
+        rope_dims_ == rhs->rope_dims_ && rope_base_ == rhs->rope_base_ &&
+        rope_scale_ == rhs->rope_scale_ && mscale_ == rhs->mscale_ &&
+        weight_offset_ == rhs->weight_offset_;
   }
 
   std::vector<array> vjp(
@@ -592,6 +656,7 @@ class Qwen4PagedQkNormRopeKvWriteCuda final : public Primitive {
 
  private:
   bool has_yarn_;
+  bool is_nvfp4_;
   int Hq_;
   int Hkv_;
   int q_head_stride_;
@@ -616,7 +681,9 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
       int top_k_blocks,
       bool sparse_mode,
       bool has_iw,
-      bool iq_is_qhd)
+      bool iq_is_qhd,
+      bool is_nvfp4,
+      bool idx_fp8)
       : UnaryPrimitive(stream),
         base_pos_(base_pos),
         num_index_blocks_(num_index_blocks),
@@ -624,7 +691,9 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
         top_k_blocks_(top_k_blocks),
         sparse_mode_(sparse_mode),
         has_iw_(has_iw),
-        iq_is_qhd_(iq_is_qhd) {}
+        iq_is_qhd_(iq_is_qhd),
+        is_nvfp4_(is_nvfp4),
+        idx_fp8_(idx_fp8) {}
 
   void eval_cpu(const std::vector<array>&, array&) override {
     throw std::runtime_error("Qwen4PagedQsaPrefillCuda requires CUDA");
@@ -637,8 +706,24 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
     array v_pool = ensure_pool_aligned16(inputs[2], stream(), encoder);
     array bt = cu::ensure_row_contiguous_aligned<4>(inputs[3], stream(), encoder);
 
+    size_t idx = 4;
+    std::optional<array> ks_opt;
+    std::optional<array> vs_opt;
+    CUdeviceptr ks_ptr = 0;
+    CUdeviceptr vs_ptr = 0;
+    if (is_nvfp4_) {
+      ks_opt.emplace(
+          cu::ensure_row_contiguous_aligned<4>(inputs[idx++], stream(), encoder));
+      vs_opt.emplace(
+          cu::ensure_row_contiguous_aligned<4>(inputs[idx++], stream(), encoder));
+      ks_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*ks_opt));
+      vs_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*vs_opt));
+    }
+
     mlx_node::inkling2_cuda::record_kv_pool_read(
-        encoder, k_pool, v_pool, nullptr, nullptr);
+        encoder, k_pool, v_pool,
+        is_nvfp4_ ? &(*ks_opt) : nullptr,
+        is_nvfp4_ ? &(*vs_opt) : nullptr);
 
     const int Hq = q.shape(1);
     const int Q_len = q.shape(2);
@@ -654,17 +739,24 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
       encoder.set_input_array(q);
       encoder.set_input_array(k_pool);
       encoder.set_input_array(v_pool);
+      if (is_nvfp4_) {
+        encoder.set_input_array(*ks_opt);
+        encoder.set_input_array(*vs_opt);
+      }
       encoder.set_input_array(bt);
       encoder.set_output_array(out);
 
       auto kernel = cu::jit_kernel(
           encoder.device(), qwen4_qsa_paged_source,
-          "qwen4_paged_dense_prefill_d256_cuda");
+          is_nvfp4_ ? "qwen4_paged_dense_prefill_d256_cuda<true>"
+                    : "qwen4_paged_dense_prefill_d256_cuda<false>");
       const int num_q_blocks = (Q_len + 63) / 64;
       cu::KernelArgs args;
       args.append(q);
       args.append(k_pool);
       args.append(v_pool);
+      args.append<CUdeviceptr>(ks_ptr);
+      args.append<CUdeviceptr>(vs_ptr);
       args.append(bt);
       args.append(out);
       args.append<int32_t>(Hkv);
@@ -680,16 +772,16 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
       return;
     }
 
-    // Sparse path: inputs[4] = iq, inputs[5] = index_pool, optional inputs[6] = iw
-    array iq = cu::ensure_row_contiguous_aligned<16>(inputs[4], stream(), encoder);
-    array index_pool = ensure_pool_aligned16(inputs[5], stream(), encoder);
+    // Sparse path: iq, index_pool, optional iw
+    array iq = cu::ensure_row_contiguous_aligned<16>(inputs[idx++], stream(), encoder);
+    array index_pool = ensure_pool_aligned16(inputs[idx++], stream(), encoder);
     mlx_node::inkling2_cuda::record_pool_ptr_read(encoder, index_pool);
     std::optional<array> iw_opt;
     CUdeviceptr iw_ptr = 0;
     int iw_is_f32 = 0;
     if (has_iw_) {
       iw_opt.emplace(
-          cu::ensure_row_contiguous_aligned<4>(inputs[6], stream(), encoder));
+          cu::ensure_row_contiguous_aligned<4>(inputs[idx++], stream(), encoder));
       iw_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*iw_opt));
       iw_is_f32 = (iw_opt->dtype() == float32) ? 1 : 0;
     }
@@ -756,7 +848,8 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
 
     auto k_score = cu::jit_kernel(
         encoder.device(), qwen4_qsa_paged_source,
-        "qwen4_qsa_paged_index_score_tc_cuda");
+        idx_fp8_ ? "qwen4_qsa_paged_index_score_tc_cuda<true>"
+                 : "qwen4_qsa_paged_index_score_tc_cuda<false>");
     auto k_topk = cu::jit_kernel(
         encoder.device(), qwen4_qsa_paged_source,
         "qwen4_qsa_paged_topk_radix_cuda");
@@ -826,11 +919,15 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
           ? "qwen4_qsa_paged_premerge_bq_cuda<8, 192>"
           : "qwen4_qsa_paged_premerge_bq_cuda<5, 152>";
       const char* qt_entry = (gqa == 8)
-          ? "qwen4_qsa_paged_sdpa_prefill_qtiled_cuda<8, 8>"
-          : "qwen4_qsa_paged_sdpa_prefill_qtiled_cuda<12, 5>";
+          ? (is_nvfp4_ ? "qwen4_qsa_paged_sdpa_prefill_qtiled_cuda<8, 8, true>"
+                       : "qwen4_qsa_paged_sdpa_prefill_qtiled_cuda<8, 8, false>")
+          : (is_nvfp4_ ? "qwen4_qsa_paged_sdpa_prefill_qtiled_cuda<12, 5, true>"
+                       : "qwen4_qsa_paged_sdpa_prefill_qtiled_cuda<12, 5, false>");
       const char* ind_entry = (gqa == 8)
-          ? "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 8>"
-          : "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 12>";
+          ? (is_nvfp4_ ? "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 8, true>"
+                       : "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 8, false>")
+          : (is_nvfp4_ ? "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 12, true>"
+                       : "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 12, false>");
       const int qt_br = gqa * qt_bq;
       const int qt_smem_bytes =
           (qt_br * 128 + 2 * 32 * 256) * static_cast<int>(sizeof(uint16_t));
@@ -857,6 +954,10 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
       encoder.set_input_array(q);
       encoder.set_input_array(k_pool);
       encoder.set_input_array(v_pool);
+      if (is_nvfp4_) {
+        encoder.set_input_array(*ks_opt);
+        encoder.set_input_array(*vs_opt);
+      }
       encoder.set_input_array(bt);
       encoder.set_input_array(tile_blks);
       encoder.set_input_array(tile_cmask);
@@ -869,6 +970,8 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
       qargs.append(q);
       qargs.append(k_pool);
       qargs.append(v_pool);
+      qargs.append<CUdeviceptr>(ks_ptr);
+      qargs.append<CUdeviceptr>(vs_ptr);
       qargs.append(bt);
       qargs.append(tile_blks);
       qargs.append(tile_cmask);
@@ -890,6 +993,10 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
       encoder.set_input_array(q);
       encoder.set_input_array(k_pool);
       encoder.set_input_array(v_pool);
+      if (is_nvfp4_) {
+        encoder.set_input_array(*ks_opt);
+        encoder.set_input_array(*vs_opt);
+      }
       encoder.set_input_array(bt);
       encoder.set_input_array(block_ids);
       encoder.set_input_array(num_selected);
@@ -907,6 +1014,8 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
       iargs.append(q);
       iargs.append(k_pool);
       iargs.append(v_pool);
+      iargs.append<CUdeviceptr>(ks_ptr);
+      iargs.append<CUdeviceptr>(vs_ptr);
       iargs.append(bt);
       iargs.append(block_ids);
       iargs.append(num_selected);
@@ -929,13 +1038,22 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
     } else {
       const int bq = (gqa <= 12) ? 4 : 3;
       const char* entry = (gqa <= 8)
-          ? "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 8>"
+          ? (is_nvfp4_ ? "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 8, true>"
+                       : "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 8, false>")
           : (gqa <= 12
-                 ? "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 12>"
-                 : "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<3, 16>");
+                 ? (is_nvfp4_
+                        ? "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 12, true>"
+                        : "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<4, 12, false>")
+                 : (is_nvfp4_
+                        ? "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<3, 16, true>"
+                        : "qwen4_qsa_paged_sdpa_prefill_indep4w_cuda<3, 16, false>"));
       encoder.set_input_array(q);
       encoder.set_input_array(k_pool);
       encoder.set_input_array(v_pool);
+      if (is_nvfp4_) {
+        encoder.set_input_array(*ks_opt);
+        encoder.set_input_array(*vs_opt);
+      }
       encoder.set_input_array(bt);
       encoder.set_input_array(block_ids);
       encoder.set_input_array(num_selected);
@@ -950,6 +1068,8 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
       iargs.append(q);
       iargs.append(k_pool);
       iargs.append(v_pool);
+      iargs.append<CUdeviceptr>(ks_ptr);
+      iargs.append<CUdeviceptr>(vs_ptr);
       iargs.append(bt);
       iargs.append(block_ids);
       iargs.append(num_selected);
@@ -980,7 +1100,8 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
         num_index_blocks_ == rhs->num_index_blocks_ && scale_ == rhs->scale_ &&
         top_k_blocks_ == rhs->top_k_blocks_ &&
         sparse_mode_ == rhs->sparse_mode_ && has_iw_ == rhs->has_iw_ &&
-        iq_is_qhd_ == rhs->iq_is_qhd_;
+        iq_is_qhd_ == rhs->iq_is_qhd_ && is_nvfp4_ == rhs->is_nvfp4_ &&
+        idx_fp8_ == rhs->idx_fp8_;
   }
 
   std::vector<array> vjp(
@@ -999,6 +1120,8 @@ class Qwen4PagedQsaPrefillCuda final : public UnaryPrimitive {
   bool sparse_mode_;
   bool has_iw_;
   bool iq_is_qhd_;
+  bool is_nvfp4_;
+  bool idx_fp8_;
 };
 
 // ============================================================================
@@ -1016,7 +1139,9 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
       bool all_dense,
       bool has_iw,
       bool iq_is_qhd,
-      bool has_tree_extra)
+      bool has_tree_extra,
+      bool is_nvfp4,
+      bool idx_fp8)
       : UnaryPrimitive(stream),
         num_lanes_(num_lanes),
         max_pages_(max_pages),
@@ -1026,7 +1151,9 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
         all_dense_(all_dense),
         has_iw_(has_iw),
         iq_is_qhd_(iq_is_qhd),
-        has_tree_extra_(has_tree_extra) {}
+        has_tree_extra_(has_tree_extra),
+        is_nvfp4_(is_nvfp4),
+        idx_fp8_(idx_fp8) {}
 
   void eval_cpu(const std::vector<array>&, array&) override {
     throw std::runtime_error("Qwen4PagedQsaAttentionBatchCuda requires CUDA");
@@ -1036,13 +1163,14 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
     auto& encoder = cu::get_command_encoder(stream());
     // Fixed prefix inputs:
     //   0: q [1, Hq, T_tot, 256]
-    //   1: k_pool [num_blocks, Hkv, 32, 256]
-    //   2: v_pool [num_blocks, Hkv, 32, 256]
+    //   1: k_pool [num_blocks, Hkv, 32, 256] BF16 or [num_blocks, Hkv, 32, 128] U8
+    //   2: v_pool [num_blocks, Hkv, 32, 256] BF16 or [num_blocks, Hkv, 32, 128] U8
     //   3: block_table [L, max_pages] (or [max_pages] when L==1)
     //   4: row_to_lane [T_tot]
     //   5: query_ends [T_tot]
     //   6: lane_num_blocks [L]
     // Optional tail inputs in order:
+    //   if is_nvfp4_: k_scales, v_scales
     //   if !all_dense_: iq, index_pool
     //   if !all_dense_ && has_iw_: iw
     //   if mask_mode_ == 1: tree_mask, lane_tree_base_pos, lane_tree_len
@@ -1059,10 +1187,24 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
     array lane_nb =
         cu::ensure_row_contiguous_aligned<4>(inputs[6], stream(), encoder);
 
-    mlx_node::inkling2_cuda::record_kv_pool_read(
-        encoder, k_pool, v_pool, nullptr, nullptr);
-
     size_t idx = 7;
+    std::optional<array> ks_opt;
+    std::optional<array> vs_opt;
+    CUdeviceptr ks_ptr = 0;
+    CUdeviceptr vs_ptr = 0;
+    if (is_nvfp4_) {
+      ks_opt.emplace(
+          cu::ensure_row_contiguous_aligned<4>(inputs[idx++], stream(), encoder));
+      vs_opt.emplace(
+          cu::ensure_row_contiguous_aligned<4>(inputs[idx++], stream(), encoder));
+      ks_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*ks_opt));
+      vs_ptr = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*vs_opt));
+    }
+
+    mlx_node::inkling2_cuda::record_kv_pool_read(
+        encoder, k_pool, v_pool,
+        is_nvfp4_ ? &(*ks_opt) : nullptr,
+        is_nvfp4_ ? &(*vs_opt) : nullptr);
     std::optional<array> iq_opt;
     std::optional<array> index_pool_opt;
     std::optional<array> iw_opt;
@@ -1285,7 +1427,8 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
 
       auto k_score = cu::jit_kernel(
           encoder.device(), qwen4_qsa_paged_source,
-          "qwen4_qsa_paged_batch_index_score_cuda");
+          idx_fp8_ ? "qwen4_qsa_paged_batch_index_score_cuda<true>"
+                   : "qwen4_qsa_paged_batch_index_score_cuda<false>");
       cu::KernelArgs sargs;
       sargs.append(*iq_opt);
       sargs.append<CUdeviceptr>(iw_ptr);
@@ -1426,24 +1569,37 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
     }
 
     const float scale_log2 = scale_ * kLog2E;
-    static constexpr const char* kSdpaEntries[2][2][2] = {
-        {{"qwen4_qsa_paged_batch_sdpa_cuda<false, 0, false>",
-          "qwen4_qsa_paged_batch_sdpa_cuda<false, 0, true>"},
-         {"qwen4_qsa_paged_batch_sdpa_cuda<false, 1, false>",
-          "qwen4_qsa_paged_batch_sdpa_cuda<false, 1, true>"}},
-        {{"qwen4_qsa_paged_batch_sdpa_cuda<true, 0, false>",
-          "qwen4_qsa_paged_batch_sdpa_cuda<true, 0, true>"},
-         {"qwen4_qsa_paged_batch_sdpa_cuda<true, 1, false>",
-          "qwen4_qsa_paged_batch_sdpa_cuda<true, 1, true>"}},
+    static constexpr const char* kSdpaEntries[2][2][2][2] = {
+        {{{"qwen4_qsa_paged_batch_sdpa_cuda<false, 0, false, false>",
+           "qwen4_qsa_paged_batch_sdpa_cuda<false, 0, false, true>"},
+          {"qwen4_qsa_paged_batch_sdpa_cuda<false, 0, true, false>",
+           "qwen4_qsa_paged_batch_sdpa_cuda<false, 0, true, true>"}},
+         {{"qwen4_qsa_paged_batch_sdpa_cuda<false, 1, false, false>",
+           "qwen4_qsa_paged_batch_sdpa_cuda<false, 1, false, true>"},
+          {"qwen4_qsa_paged_batch_sdpa_cuda<false, 1, true, false>",
+           "qwen4_qsa_paged_batch_sdpa_cuda<false, 1, true, true>"}}},
+        {{{"qwen4_qsa_paged_batch_sdpa_cuda<true, 0, false, false>",
+           "qwen4_qsa_paged_batch_sdpa_cuda<true, 0, false, true>"},
+          {"qwen4_qsa_paged_batch_sdpa_cuda<true, 0, true, false>",
+           "qwen4_qsa_paged_batch_sdpa_cuda<true, 0, true, true>"}},
+         {{"qwen4_qsa_paged_batch_sdpa_cuda<true, 1, false, false>",
+           "qwen4_qsa_paged_batch_sdpa_cuda<true, 1, false, true>"},
+          {"qwen4_qsa_paged_batch_sdpa_cuda<true, 1, true, false>",
+           "qwen4_qsa_paged_batch_sdpa_cuda<true, 1, true, true>"}}},
     };
     const bool split_k = (num_splits > 1);
     auto k_sdpa = cu::jit_kernel(
         encoder.device(), qwen4_qsa_paged_source,
-        kSdpaEntries[split_k ? 1 : 0][mask_mode_ == 1 ? 1 : 0][all_dense_ ? 1 : 0]);
+        kSdpaEntries[split_k ? 1 : 0][mask_mode_ == 1 ? 1 : 0]
+                    [all_dense_ ? 1 : 0][is_nvfp4_ ? 1 : 0]);
 
     encoder.set_input_array(q);
     encoder.set_input_array(k_pool);
     encoder.set_input_array(v_pool);
+    if (is_nvfp4_) {
+      encoder.set_input_array(*ks_opt);
+      encoder.set_input_array(*vs_opt);
+    }
     encoder.set_input_array(bt);
     encoder.set_input_array(row_to_lane);
     encoder.set_input_array(query_ends);
@@ -1477,6 +1633,8 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
     args.append(q);
     args.append(k_pool);
     args.append(v_pool);
+    args.append<CUdeviceptr>(ks_ptr);
+    args.append<CUdeviceptr>(vs_ptr);
     args.append(bt);
     args.append(row_to_lane);
     args.append(query_ends);
@@ -1549,7 +1707,8 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
         scale_ == rhs->scale_ &&
         top_k_blocks_ == rhs->top_k_blocks_ && all_dense_ == rhs->all_dense_ &&
         has_iw_ == rhs->has_iw_ && iq_is_qhd_ == rhs->iq_is_qhd_ &&
-        has_tree_extra_ == rhs->has_tree_extra_;
+        has_tree_extra_ == rhs->has_tree_extra_ &&
+        is_nvfp4_ == rhs->is_nvfp4_ && idx_fp8_ == rhs->idx_fp8_;
   }
 
   std::vector<array> vjp(
@@ -1571,6 +1730,8 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
   bool has_iw_;
   bool iq_is_qhd_;
   bool has_tree_extra_;
+  bool is_nvfp4_;
+  bool idx_fp8_;
 };
 
 // ============================================================================
@@ -1579,12 +1740,12 @@ class Qwen4PagedQsaAttentionBatchCuda final : public UnaryPrimitive {
 class Qwen4GatherPagesCuda final : public Primitive {
  public:
   Qwen4GatherPagesCuda(
-      Stream stream, int heads, int dim, int block_size, bool is_int8)
+      Stream stream, int heads, int dim, int block_size, int cache_mode)
       : Primitive(stream),
         heads_(heads),
         dim_(dim),
         block_size_(block_size),
-        is_int8_(is_int8) {}
+        cache_mode_(cache_mode) {}
 
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
     throw std::runtime_error("Qwen4GatherPagesCuda requires CUDA");
@@ -1598,9 +1759,10 @@ class Qwen4GatherPagesCuda final : public Primitive {
     array v_pool = ensure_pool_aligned16(inputs[1], stream(), encoder);
     array slots =
         cu::ensure_row_contiguous_aligned<4>(inputs[2], stream(), encoder);
+    const bool has_scales = (cache_mode_ != 0);
     std::optional<array> ks_opt, vs_opt;
     CUdeviceptr ks_ptr = 0, vs_ptr = 0;
-    if (is_int8_) {
+    if (has_scales) {
       ks_opt.emplace(
           cu::ensure_row_contiguous_aligned<4>(inputs[3], stream(), encoder));
       vs_opt.emplace(
@@ -1611,8 +1773,8 @@ class Qwen4GatherPagesCuda final : public Primitive {
 
     mlx_node::inkling2_cuda::record_kv_pool_read(
         encoder, k_pool, v_pool,
-        is_int8_ ? &(*ks_opt) : nullptr,
-        is_int8_ ? &(*vs_opt) : nullptr);
+        has_scales ? &(*ks_opt) : nullptr,
+        has_scales ? &(*vs_opt) : nullptr);
 
     outputs[0].set_data(cu::malloc_async(outputs[0].nbytes(), encoder));
     outputs[1].set_data(cu::malloc_async(outputs[1].nbytes(), encoder));
@@ -1625,27 +1787,32 @@ class Qwen4GatherPagesCuda final : public Primitive {
     encoder.set_input_array(k_pool);
     encoder.set_input_array(v_pool);
     encoder.set_input_array(slots);
-    if (is_int8_) {
+    if (has_scales) {
       encoder.set_input_array(*ks_opt);
       encoder.set_input_array(*vs_opt);
     }
     encoder.set_output_array(outputs[0]);
     encoder.set_output_array(outputs[1]);
 
-    const bool vec8 = (!is_int8_) && ((dim_ & 7) == 0) &&
+    const bool vec8 = (cache_mode_ == 0) && ((dim_ & 7) == 0) &&
         ((reinterpret_cast<uintptr_t>(gpu_ptr<void>(k_pool)) & 15u) == 0) &&
         ((reinterpret_cast<uintptr_t>(gpu_ptr<void>(v_pool)) & 15u) == 0) &&
         ((reinterpret_cast<uintptr_t>(gpu_ptr<void>(outputs[0])) & 15u) == 0) &&
         ((reinterpret_cast<uintptr_t>(gpu_ptr<void>(outputs[1])) & 15u) == 0);
-    const char* entry = is_int8_
-        ? "qwen4_gather_pages_cuda<true, false>"
-        : (vec8 ? "qwen4_gather_pages_cuda<false, true>"
-                : "qwen4_gather_pages_cuda<false, false>");
+    const char* entry = (cache_mode_ == 2)
+        ? "qwen4_gather_pages_cuda<2, false>"
+        : (cache_mode_ == 1)
+            ? "qwen4_gather_pages_cuda<1, false>"
+            : (vec8 ? "qwen4_gather_pages_cuda<0, true>"
+                    : "qwen4_gather_pages_cuda<0, false>");
     auto kernel = cu::jit_kernel(
         encoder.device(), qwen4_qsa_paged_source, entry);
 
-    const size_t total = static_cast<size_t>(heads_) * static_cast<size_t>(N) *
-        static_cast<size_t>(vec8 ? (dim_ >> 3) : dim_);
+    const size_t dim_work = (cache_mode_ == 2)
+        ? static_cast<size_t>(dim_ >> 4)
+        : static_cast<size_t>(vec8 ? (dim_ >> 3) : dim_);
+    const size_t total =
+        static_cast<size_t>(heads_) * static_cast<size_t>(N) * dim_work;
     const uint32_t grid_x = static_cast<uint32_t>((total + 255) / 256);
 
     cu::KernelArgs args;
@@ -1675,7 +1842,7 @@ class Qwen4GatherPagesCuda final : public Primitive {
   bool is_equivalent(const Primitive& other) const override {
     const auto* rhs = dynamic_cast<const Qwen4GatherPagesCuda*>(&other);
     return rhs && heads_ == rhs->heads_ && dim_ == rhs->dim_ &&
-        block_size_ == rhs->block_size_ && is_int8_ == rhs->is_int8_;
+        block_size_ == rhs->block_size_ && cache_mode_ == rhs->cache_mode_;
   }
 
   std::vector<array> vjp(
@@ -1690,7 +1857,7 @@ class Qwen4GatherPagesCuda final : public Primitive {
   int heads_;
   int dim_;
   int block_size_;
-  bool is_int8_;
+  int cache_mode_;
 };
 
 // ============================================================================
@@ -1699,13 +1866,13 @@ class Qwen4GatherPagesCuda final : public Primitive {
 class Qwen4GatherWindowCuda final : public Primitive {
  public:
   Qwen4GatherWindowCuda(
-      Stream stream, int heads, int dim, int base, int block_size, bool is_int8)
+      Stream stream, int heads, int dim, int base, int block_size, int cache_mode)
       : Primitive(stream),
         heads_(heads),
         dim_(dim),
         base_(base),
         block_size_(block_size),
-        is_int8_(is_int8) {}
+        cache_mode_(cache_mode) {}
 
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
     throw std::runtime_error("Qwen4GatherWindowCuda requires CUDA");
@@ -1725,9 +1892,10 @@ class Qwen4GatherWindowCuda final : public Primitive {
         cu::ensure_row_contiguous_aligned<16>(inputs[4], stream(), encoder);
     array fresh_v =
         cu::ensure_row_contiguous_aligned<16>(inputs[5], stream(), encoder);
+    const bool has_scales = (cache_mode_ != 0);
     std::optional<array> ks_opt, vs_opt;
     CUdeviceptr ks_ptr = 0, vs_ptr = 0;
-    if (is_int8_) {
+    if (has_scales) {
       ks_opt.emplace(
           cu::ensure_row_contiguous_aligned<4>(inputs[6], stream(), encoder));
       vs_opt.emplace(
@@ -1738,8 +1906,8 @@ class Qwen4GatherWindowCuda final : public Primitive {
 
     mlx_node::inkling2_cuda::record_kv_pool_read(
         encoder, k_pool, v_pool,
-        is_int8_ ? &(*ks_opt) : nullptr,
-        is_int8_ ? &(*vs_opt) : nullptr);
+        has_scales ? &(*ks_opt) : nullptr,
+        has_scales ? &(*vs_opt) : nullptr);
 
     outputs[0].set_data(cu::malloc_async(outputs[0].nbytes(), encoder));
     outputs[1].set_data(cu::malloc_async(outputs[1].nbytes(), encoder));
@@ -1755,29 +1923,34 @@ class Qwen4GatherWindowCuda final : public Primitive {
     encoder.set_input_array(tokens);
     encoder.set_input_array(fresh_k);
     encoder.set_input_array(fresh_v);
-    if (is_int8_) {
+    if (has_scales) {
       encoder.set_input_array(*ks_opt);
       encoder.set_input_array(*vs_opt);
     }
     encoder.set_output_array(outputs[0]);
     encoder.set_output_array(outputs[1]);
 
-    const bool vec8 = (!is_int8_) && ((dim_ & 7) == 0) &&
+    const bool vec8 = (cache_mode_ == 0) && ((dim_ & 7) == 0) &&
         ((reinterpret_cast<uintptr_t>(gpu_ptr<void>(k_pool)) & 15u) == 0) &&
         ((reinterpret_cast<uintptr_t>(gpu_ptr<void>(v_pool)) & 15u) == 0) &&
         ((reinterpret_cast<uintptr_t>(gpu_ptr<void>(fresh_k)) & 15u) == 0) &&
         ((reinterpret_cast<uintptr_t>(gpu_ptr<void>(fresh_v)) & 15u) == 0) &&
         ((reinterpret_cast<uintptr_t>(gpu_ptr<void>(outputs[0])) & 15u) == 0) &&
         ((reinterpret_cast<uintptr_t>(gpu_ptr<void>(outputs[1])) & 15u) == 0);
-    const char* entry = is_int8_
-        ? "qwen4_gather_window_cuda<true, false>"
-        : (vec8 ? "qwen4_gather_window_cuda<false, true>"
-                : "qwen4_gather_window_cuda<false, false>");
+    const char* entry = (cache_mode_ == 2)
+        ? "qwen4_gather_window_cuda<2, false>"
+        : (cache_mode_ == 1)
+            ? "qwen4_gather_window_cuda<1, false>"
+            : (vec8 ? "qwen4_gather_window_cuda<0, true>"
+                    : "qwen4_gather_window_cuda<0, false>");
     auto kernel = cu::jit_kernel(
         encoder.device(), qwen4_qsa_paged_source, entry);
 
-    const size_t total = static_cast<size_t>(heads_) * static_cast<size_t>(N) *
-        static_cast<size_t>(vec8 ? (dim_ >> 3) : dim_);
+    const size_t dim_work = (cache_mode_ == 2)
+        ? static_cast<size_t>(dim_ >> 4)
+        : static_cast<size_t>(vec8 ? (dim_ >> 3) : dim_);
+    const size_t total =
+        static_cast<size_t>(heads_) * static_cast<size_t>(N) * dim_work;
     const uint32_t grid_x = static_cast<uint32_t>((total + 255) / 256);
 
     cu::KernelArgs args;
@@ -1814,7 +1987,7 @@ class Qwen4GatherWindowCuda final : public Primitive {
     const auto* rhs = dynamic_cast<const Qwen4GatherWindowCuda*>(&other);
     return rhs && heads_ == rhs->heads_ && dim_ == rhs->dim_ &&
         base_ == rhs->base_ && block_size_ == rhs->block_size_ &&
-        is_int8_ == rhs->is_int8_;
+        cache_mode_ == rhs->cache_mode_;
   }
 
   std::vector<array> vjp(
@@ -1830,7 +2003,7 @@ class Qwen4GatherWindowCuda final : public Primitive {
   int dim_;
   int base_;
   int block_size_;
-  bool is_int8_;
+  int cache_mode_;
 };
 
 // ============================================================================
@@ -1838,8 +2011,8 @@ class Qwen4GatherWindowCuda final : public Primitive {
 // ============================================================================
 class Qwen4PagedKvCompactRowsCuda final : public Primitive {
  public:
-  Qwen4PagedKvCompactRowsCuda(Stream stream, int keep)
-      : Primitive(stream), keep_(keep) {}
+  Qwen4PagedKvCompactRowsCuda(Stream stream, int keep, bool is_nvfp4)
+      : Primitive(stream), keep_(keep), is_nvfp4_(is_nvfp4) {}
 
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
     throw std::runtime_error("Qwen4PagedKvCompactRowsCuda requires CUDA");
@@ -1851,19 +2024,36 @@ class Qwen4PagedKvCompactRowsCuda final : public Primitive {
     auto& encoder = cu::get_command_encoder(stream());
     const array& k_pool = inputs[0];
     const array& v_pool = inputs[1];
-    const array& src_raw = inputs[2];
-    const array& dst_raw = inputs[3];
+    const array* k_scales = is_nvfp4_ ? &inputs[2] : nullptr;
+    const array* v_scales = is_nvfp4_ ? &inputs[3] : nullptr;
+    const array& src_raw = is_nvfp4_ ? inputs[4] : inputs[2];
+    const array& dst_raw = is_nvfp4_ ? inputs[5] : inputs[3];
 
-    if (k_pool.buffer().ptr() == v_pool.buffer().ptr()) {
+    const void* kp_buf = k_pool.buffer().ptr();
+    const void* vp_buf = v_pool.buffer().ptr();
+    if (kp_buf == vp_buf) {
       throw std::invalid_argument(
           "Qwen4PagedKvCompactRowsCuda: k_pool and v_pool alias");
     }
+    if (is_nvfp4_) {
+      const void* ks_buf = k_scales->buffer().ptr();
+      const void* vs_buf = v_scales->buffer().ptr();
+      if (ks_buf == vs_buf || ks_buf == kp_buf || ks_buf == vp_buf ||
+          vs_buf == kp_buf || vs_buf == vp_buf) {
+        throw std::invalid_argument(
+            "Qwen4PagedKvCompactRowsCuda: scale planes alias pool planes");
+      }
+    }
 
     mlx_node::inkling2_cuda::commit_if_kv_pool_read(
-        encoder, k_pool, v_pool, nullptr, nullptr);
+        encoder, k_pool, v_pool, k_scales, v_scales);
 
     outputs[0].copy_shared_buffer(k_pool);
     outputs[1].copy_shared_buffer(v_pool);
+    if (is_nvfp4_) {
+      outputs[2].copy_shared_buffer(*k_scales);
+      outputs[3].copy_shared_buffer(*v_scales);
+    }
     if (keep_ <= 0) {
       return;
     }
@@ -1877,14 +2067,40 @@ class Qwen4PagedKvCompactRowsCuda final : public Primitive {
     encoder.set_input_array(dst_slots);
     encoder.set_output_array(outputs[0]);
     encoder.set_output_array(outputs[1]);
+    if (is_nvfp4_) {
+      encoder.set_output_array(outputs[2]);
+      encoder.set_output_array(outputs[3]);
+    }
 
     const int num_blocks = k_pool.shape(0);
     const int Hkv = k_pool.shape(1);
     const int block_size = k_pool.shape(2);
-    const int D = k_pool.shape(3);
     const int64_t pool_capacity =
         static_cast<int64_t>(num_blocks) * static_cast<int64_t>(block_size);
 
+    if (is_nvfp4_) {
+      const int S_bytes = k_scales->shape(3);
+      auto kernel = cu::jit_kernel(
+          encoder.device(), qwen4_qsa_paged_source,
+          "qwen4_paged_kv_compact_rows_nvfp4_cuda");
+      cu::KernelArgs args;
+      args.append(outputs[0]);
+      args.append(outputs[1]);
+      args.append(outputs[2]);
+      args.append(outputs[3]);
+      args.append(src_slots);
+      args.append(dst_slots);
+      args.append<int32_t>(keep_);
+      args.append<int32_t>(Hkv);
+      args.append<int32_t>(block_size);
+      args.append<int32_t>(S_bytes);
+      args.append<int64_t>(pool_capacity);
+      encoder.add_kernel_node_raw(
+          kernel, dim3(2 * Hkv, 1, 1), dim3(32, 1, 1), {}, 0, args.args());
+      return;
+    }
+
+    const int D = k_pool.shape(3);
     int threads = 256;
     if ((D & 7) == 0 && (D >> 3) <= 256) {
       const int d_u4 = D >> 3;
@@ -1911,12 +2127,17 @@ class Qwen4PagedKvCompactRowsCuda final : public Primitive {
   DEFINE_NAME(Qwen4PagedKvCompactRowsCuda)
 
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    if (is_nvfp4_) {
+      return {
+          inputs[0].shape(), inputs[1].shape(), inputs[2].shape(),
+          inputs[3].shape()};
+    }
     return {inputs[0].shape(), inputs[1].shape()};
   }
 
   bool is_equivalent(const Primitive& other) const override {
     const auto* rhs = dynamic_cast<const Qwen4PagedKvCompactRowsCuda*>(&other);
-    return rhs && keep_ == rhs->keep_;
+    return rhs && keep_ == rhs->keep_ && is_nvfp4_ == rhs->is_nvfp4_;
   }
 
   std::vector<array> vjp(
@@ -1929,6 +2150,7 @@ class Qwen4PagedKvCompactRowsCuda final : public Primitive {
 
  private:
   int keep_;
+  bool is_nvfp4_;
 };
 
 // Helper: parse iq tensor layout -> sets iq_is_qhd and validates dims against Q.
@@ -2008,6 +2230,8 @@ extern "C" bool mlx_qwen4_paged_qk_norm_rope_kv_write_cuda(
     mlx_array* k_norm_w_h,
     mlx_array* k_pool_h,
     mlx_array* v_pool_h,
+    mlx_array* k_scales_h,
+    mlx_array* v_scales_h,
     mlx_array* slot_mapping_h,
     mlx_array* positions_h,
     mlx_array* inv_freq_h,
@@ -2020,10 +2244,14 @@ extern "C" bool mlx_qwen4_paged_qk_norm_rope_kv_write_cuda(
     float weight_offset,
     mlx_array** out_q,
     mlx_array** out_k_pool,
-    mlx_array** out_v_pool) {
+    mlx_array** out_v_pool,
+    mlx_array** out_k_scales,
+    mlx_array** out_v_scales) {
   if (out_q) *out_q = nullptr;
   if (out_k_pool) *out_k_pool = nullptr;
   if (out_v_pool) *out_v_pool = nullptr;
+  if (out_k_scales) *out_k_scales = nullptr;
+  if (out_v_scales) *out_v_scales = nullptr;
   try {
     using namespace mlx::core;
     using namespace mlx::core::qwen4_ops;
@@ -2045,18 +2273,22 @@ extern "C" bool mlx_qwen4_paged_qk_norm_rope_kv_write_cuda(
     const auto& slots = *reinterpret_cast<array*>(slot_mapping_h);
     const auto& pos = *reinterpret_cast<array*>(positions_h);
 
+    const bool is_nvfp4 = (kp.dtype() == uint8);
     const bool w_ok = (qw.dtype() == kw.dtype()) &&
         (qw.dtype() == bfloat16 || qw.dtype() == float32);
+    const bool pool_dtype_ok = is_nvfp4
+        ? (kp.dtype() == uint8 && vp.dtype() == uint8)
+        : (kp.dtype() == bfloat16 && vp.dtype() == bfloat16);
     if (qa.dtype() != bfloat16 || ka.dtype() != bfloat16 ||
-        va.dtype() != bfloat16 || !w_ok || kp.dtype() != bfloat16 ||
-        vp.dtype() != bfloat16 || slots.dtype() != int32 ||
-        pos.dtype() != int32) {
+        va.dtype() != bfloat16 || !w_ok || !pool_dtype_ok ||
+        slots.dtype() != int32 || pos.dtype() != int32) {
       return false;
     }
+    const int expected_pool_d = is_nvfp4 ? 128 : 256;
     if (kp.ndim() != 4 || vp.ndim() != 4 || kp.shape() != vp.shape() ||
         !kp.flags().row_contiguous || !vp.flags().row_contiguous ||
         kp.shape(0) < 1 || kp.shape(1) < 1 || kp.shape(2) < 1 ||
-        kp.shape(3) != 256 || qw.ndim() != 1 || kw.ndim() != 1 ||
+        kp.shape(3) != expected_pool_d || qw.ndim() != 1 || kw.ndim() != 1 ||
         qw.shape(0) != 256 || kw.shape(0) != 256) {
       return false;
     }
@@ -2120,17 +2352,42 @@ extern "C" bool mlx_qwen4_paged_qk_norm_rope_kv_write_cuda(
       }
     }
 
+    std::vector<Shape> out_shapes{Shape{1, Hq, T, 256}, kp.shape(), vp.shape()};
+    std::vector<Dtype> out_dtypes{bfloat16, kp.dtype(), vp.dtype()};
+    if (is_nvfp4) {
+      if (!k_scales_h || !v_scales_h || !out_k_scales || !out_v_scales) {
+        return false;
+      }
+      const auto& ks = *reinterpret_cast<array*>(k_scales_h);
+      const auto& vs = *reinterpret_cast<array*>(v_scales_h);
+      if (!is_nvfp4_scales_valid(kp, ks, vs, 256)) {
+        return false;
+      }
+      inputs.push_back(ks);
+      inputs.push_back(vs);
+      out_shapes.push_back(ks.shape());
+      out_shapes.push_back(vs.shape());
+      out_dtypes.push_back(uint8);
+      out_dtypes.push_back(uint8);
+    }
+
     auto stream = default_stream(Device::gpu);
     auto outputs = array::make_arrays(
-        {Shape{1, Hq, T, 256}, kp.shape(), vp.shape()},
-        {bfloat16, bfloat16, bfloat16},
+        std::move(out_shapes),
+        std::move(out_dtypes),
         std::make_shared<Qwen4PagedQkNormRopeKvWriteCuda>(
-            stream, has_yarn, Hq, Hkv, eff_q_head_stride, eps, rope_dims,
-            rope_base, rope_scale, mscale, weight_offset),
+            stream, has_yarn, is_nvfp4, Hq, Hkv, eff_q_head_stride, eps,
+            rope_dims, rope_base, rope_scale, mscale, weight_offset),
         std::move(inputs));
     *out_q = reinterpret_cast<mlx_array*>(new array(std::move(outputs[0])));
     *out_k_pool = reinterpret_cast<mlx_array*>(new array(std::move(outputs[1])));
     *out_v_pool = reinterpret_cast<mlx_array*>(new array(std::move(outputs[2])));
+    if (is_nvfp4) {
+      *out_k_scales =
+          reinterpret_cast<mlx_array*>(new array(std::move(outputs[3])));
+      *out_v_scales =
+          reinterpret_cast<mlx_array*>(new array(std::move(outputs[4])));
+    }
     return true;
   } catch (const std::exception& e) {
     std::fprintf(
@@ -2145,6 +2402,8 @@ extern "C" mlx_array* mlx_qwen4_paged_qsa_prefill_cuda(
     mlx_array* iw_h,
     mlx_array* k_pool_h,
     mlx_array* v_pool_h,
+    mlx_array* k_scales_h,
+    mlx_array* v_scales_h,
     mlx_array* index_pool_h,
     mlx_array* block_table_h,
     int32_t base_pos,
@@ -2164,14 +2423,18 @@ extern "C" mlx_array* mlx_qwen4_paged_qsa_prefill_cuda(
     const auto& vp = *reinterpret_cast<array*>(v_pool_h);
     const auto& bt = *reinterpret_cast<array*>(block_table_h);
 
-    if (q.dtype() != bfloat16 || kp.dtype() != bfloat16 ||
-        vp.dtype() != bfloat16 || bt.dtype() != int32) {
+    const bool is_nvfp4 = (kp.dtype() == uint8);
+    const bool pool_dtype_ok = is_nvfp4
+        ? (kp.dtype() == uint8 && vp.dtype() == uint8)
+        : (kp.dtype() == bfloat16 && vp.dtype() == bfloat16);
+    if (q.dtype() != bfloat16 || !pool_dtype_ok || bt.dtype() != int32) {
       return nullptr;
     }
+    const int expected_pool_d = is_nvfp4 ? 128 : 256;
     if (q.ndim() != 4 || q.shape(0) != 1 || q.shape(2) < 1 ||
         q.shape(3) != 256 || kp.ndim() != 4 || vp.ndim() != 4 ||
         kp.shape() != vp.shape() || kp.shape(0) < 1 || kp.shape(1) < 1 ||
-        kp.shape(2) != 32 || kp.shape(3) != 256) {
+        kp.shape(2) != 32 || kp.shape(3) != expected_pool_d) {
       return nullptr;
     }
     const int Hq = q.shape(1);
@@ -2196,18 +2459,31 @@ extern "C" mlx_array* mlx_qwen4_paged_qsa_prefill_cuda(
         (K_len > top_k_blocks * 4) && (eff_nb > top_k_blocks);
 
     std::vector<array> inputs{q, kp, vp, bt};
+    if (is_nvfp4) {
+      if (!k_scales_h || !v_scales_h) return nullptr;
+      const auto& ks = *reinterpret_cast<array*>(k_scales_h);
+      const auto& vs = *reinterpret_cast<array*>(v_scales_h);
+      if (!is_nvfp4_scales_valid(kp, ks, vs, 256)) return nullptr;
+      inputs.push_back(ks);
+      inputs.push_back(vs);
+    } else if (k_scales_h != nullptr || v_scales_h != nullptr) {
+      return nullptr;
+    }
+
     bool has_iw = false;
     bool iq_is_qhd = false;
+    bool idx_fp8 = false;
     if (sparse_mode) {
       if (!iq_h || !index_pool_h) return nullptr;
       const auto& iq = *reinterpret_cast<array*>(iq_h);
       const auto& ip = *reinterpret_cast<array*>(index_pool_h);
       if (!validate_iq_layout(iq, Q_len, iq_is_qhd) ||
-          ip.dtype() != bfloat16 || ip.ndim() != 3 ||
+          (ip.dtype() != bfloat16 && ip.dtype() != uint8) || ip.ndim() != 3 ||
           ip.shape(0) != kp.shape(0) || ip.shape(1) != 8 ||
           ip.shape(2) != 128) {
         return nullptr;
       }
+      idx_fp8 = (ip.dtype() == uint8);
       inputs.push_back(iq);
       inputs.push_back(ip);
       if (iw_h != nullptr) {
@@ -2229,7 +2505,9 @@ extern "C" mlx_array* mlx_qwen4_paged_qsa_prefill_cuda(
             top_k_blocks,
             sparse_mode,
             has_iw,
-            iq_is_qhd),
+            iq_is_qhd,
+            is_nvfp4,
+            idx_fp8),
         std::move(inputs));
     return reinterpret_cast<mlx_array*>(new array(std::move(result)));
   } catch (const std::exception& e) {
@@ -2244,6 +2522,8 @@ extern "C" mlx_array* mlx_qwen4_paged_qsa_attention_batch_cuda(
     mlx_array* iw_h,
     mlx_array* k_pool_h,
     mlx_array* v_pool_h,
+    mlx_array* k_scales_h,
+    mlx_array* v_scales_h,
     mlx_array* index_pool_h,
     mlx_array* block_table_h,
     mlx_array* row_to_lane_h,
@@ -2276,16 +2556,21 @@ extern "C" mlx_array* mlx_qwen4_paged_qsa_attention_batch_cuda(
     const auto& qends = *reinterpret_cast<array*>(query_ends_h);
     const auto& lane_nb = *reinterpret_cast<array*>(lane_num_blocks_h);
 
-    if (q.dtype() != bfloat16 || kp.dtype() != bfloat16 ||
-        vp.dtype() != bfloat16 || bt.dtype() != int32 ||
+    const bool is_nvfp4 = (kp.dtype() == uint8);
+    const bool pool_dtype_ok = is_nvfp4
+        ? (kp.dtype() == uint8 && vp.dtype() == uint8)
+        : (kp.dtype() == bfloat16 && vp.dtype() == bfloat16);
+    if (q.dtype() != bfloat16 || !pool_dtype_ok || bt.dtype() != int32 ||
         r2l.dtype() != int32 || qends.dtype() != int32 ||
         lane_nb.dtype() != int32) {
       return nullptr;
     }
+    const int expected_pool_d = is_nvfp4 ? 128 : 256;
     if (q.ndim() != 4 || q.shape(0) != 1 || q.shape(2) < 1 ||
         q.shape(2) > 32 || q.shape(3) != 256 || kp.ndim() != 4 ||
         vp.ndim() != 4 || kp.shape() != vp.shape() || kp.shape(0) < 1 ||
-        kp.shape(1) < 1 || kp.shape(2) != 32 || kp.shape(3) != 256) {
+        kp.shape(1) < 1 || kp.shape(2) != 32 ||
+        kp.shape(3) != expected_pool_d) {
       return nullptr;
     }
     const int Hq = q.shape(1);
@@ -2338,18 +2623,31 @@ extern "C" mlx_array* mlx_qwen4_paged_qsa_attention_batch_cuda(
 
     const bool all_dense = !has_tree_extra && (max_pages * 8 <= top_k_blocks);
     std::vector<array> inputs{q, kp, vp, bt, r2l, qends, lane_nb};
+    if (is_nvfp4) {
+      if (!k_scales_h || !v_scales_h) return nullptr;
+      const auto& ks = *reinterpret_cast<array*>(k_scales_h);
+      const auto& vs = *reinterpret_cast<array*>(v_scales_h);
+      if (!is_nvfp4_scales_valid(kp, ks, vs, 256)) return nullptr;
+      inputs.push_back(ks);
+      inputs.push_back(vs);
+    } else if (k_scales_h != nullptr || v_scales_h != nullptr) {
+      return nullptr;
+    }
+
     bool has_iw = false;
     bool iq_is_qhd = true;
+    bool idx_fp8 = false;
     if (!all_dense) {
       if (!iq_h || !index_pool_h) return nullptr;
       const auto& iq = *reinterpret_cast<array*>(iq_h);
       const auto& ip = *reinterpret_cast<array*>(index_pool_h);
       if (!validate_iq_layout(iq, T_tot, iq_is_qhd) ||
-          ip.dtype() != bfloat16 || ip.ndim() != 3 ||
+          (ip.dtype() != bfloat16 && ip.dtype() != uint8) || ip.ndim() != 3 ||
           ip.shape(0) != kp.shape(0) || ip.shape(1) != 8 ||
           ip.shape(2) != 128) {
         return nullptr;
       }
+      idx_fp8 = (ip.dtype() == uint8);
       inputs.push_back(iq);
       inputs.push_back(ip);
       if (iw_h != nullptr) {
@@ -2411,7 +2709,9 @@ extern "C" mlx_array* mlx_qwen4_paged_qsa_attention_batch_cuda(
             all_dense,
             has_iw,
             iq_is_qhd,
-            has_tree_extra),
+            has_tree_extra,
+            is_nvfp4,
+            idx_fp8),
         std::move(inputs));
     return reinterpret_cast<mlx_array*>(new array(std::move(result)));
   } catch (const std::exception& e) {
@@ -2447,20 +2747,33 @@ extern "C" bool mlx_qwen4_gather_pages_cuda(
     const auto& slots = *reinterpret_cast<array*>(slots_h);
     if (kp.ndim() != 4 || vp.ndim() != 4 || kp.shape() != vp.shape() ||
         kp.dtype() != vp.dtype() || kp.shape(0) < 1 || kp.shape(1) != heads ||
-        kp.shape(2) != block_size || kp.shape(3) != dim ||
-        slots.ndim() != 1 || slots.dtype() != int32) {
+        kp.shape(2) != block_size || slots.ndim() != 1 ||
+        slots.dtype() != int32) {
       return false;
     }
-    const bool is_int8 = (kp.dtype() == int8);
-    if (!is_int8 && kp.dtype() != bfloat16) {
+    int cache_mode = -1;
+    if (kp.dtype() == bfloat16 && kp.shape(3) == dim) {
+      cache_mode = 0;
+    } else if (kp.dtype() == int8 && kp.shape(3) == dim) {
+      cache_mode = 1;
+    } else if (kp.dtype() == uint8 && (dim % 16) == 0 && kp.shape(3) == dim / 2) {
+      cache_mode = 2;
+    } else {
       return false;
     }
     std::vector<array> inputs{kp, vp, slots};
-    if (is_int8) {
+    if (cache_mode == 1) {
       if (!key_scales_h || !value_scales_h) return false;
       const auto& ks = *reinterpret_cast<array*>(key_scales_h);
       const auto& vs = *reinterpret_cast<array*>(value_scales_h);
       if (!is_int8_scales_valid(kp, ks, vs)) return false;
+      inputs.push_back(ks);
+      inputs.push_back(vs);
+    } else if (cache_mode == 2) {
+      if (!key_scales_h || !value_scales_h) return false;
+      const auto& ks = *reinterpret_cast<array*>(key_scales_h);
+      const auto& vs = *reinterpret_cast<array*>(value_scales_h);
+      if (!is_nvfp4_scales_valid(kp, ks, vs, dim)) return false;
       inputs.push_back(ks);
       inputs.push_back(vs);
     }
@@ -2471,7 +2784,7 @@ extern "C" bool mlx_qwen4_gather_pages_cuda(
         {Shape{1, heads, N, dim}, Shape{1, heads, N, dim}},
         {bfloat16, bfloat16},
         std::make_shared<Qwen4GatherPagesCuda>(
-            stream, heads, dim, block_size, is_int8),
+            stream, heads, dim, block_size, cache_mode),
         std::move(inputs));
     *out_keys = reinterpret_cast<mlx_array*>(new array(std::move(outputs[0])));
     *out_values = reinterpret_cast<mlx_array*>(new array(std::move(outputs[1])));
@@ -2519,33 +2832,45 @@ extern "C" bool mlx_qwen4_gather_window_cuda(
         tokens.ndim() != 1 || tokens.dtype() != int32 ||
         fk.ndim() != 4 || fv.ndim() != 4 || fk.shape() != fv.shape() ||
         fk.dtype() != bfloat16 || fv.dtype() != bfloat16 ||
-        fk.shape(0) != 1 || fk.shape(1) != kp.shape(1) ||
-        fk.shape(3) != kp.shape(3)) {
+        fk.shape(0) != 1 || fk.shape(1) != kp.shape(1) || fk.shape(3) < 1) {
       return false;
     }
-    const bool is_int8 = (kp.dtype() == int8);
-    if (!is_int8 && kp.dtype() != bfloat16) {
+    const int heads = kp.shape(1);
+    const int dim = fk.shape(3);
+    int cache_mode = -1;
+    if (kp.dtype() == bfloat16 && kp.shape(3) == dim) {
+      cache_mode = 0;
+    } else if (kp.dtype() == int8 && kp.shape(3) == dim) {
+      cache_mode = 1;
+    } else if (kp.dtype() == uint8 && (dim % 16) == 0 && kp.shape(3) == dim / 2) {
+      cache_mode = 2;
+    } else {
       return false;
     }
     std::vector<array> inputs{kp, vp, table, tokens, fk, fv};
-    if (is_int8) {
+    if (cache_mode == 1) {
       if (!key_scales_h || !value_scales_h) return false;
       const auto& ks = *reinterpret_cast<array*>(key_scales_h);
       const auto& vs = *reinterpret_cast<array*>(value_scales_h);
       if (!is_int8_scales_valid(kp, ks, vs)) return false;
       inputs.push_back(ks);
       inputs.push_back(vs);
+    } else if (cache_mode == 2) {
+      if (!key_scales_h || !value_scales_h) return false;
+      const auto& ks = *reinterpret_cast<array*>(key_scales_h);
+      const auto& vs = *reinterpret_cast<array*>(value_scales_h);
+      if (!is_nvfp4_scales_valid(kp, ks, vs, dim)) return false;
+      inputs.push_back(ks);
+      inputs.push_back(vs);
     }
 
-    const int heads = kp.shape(1);
-    const int dim = kp.shape(3);
     const int N = tokens.shape(0);
     auto stream = default_stream(Device::gpu);
     auto outputs = array::make_arrays(
         {Shape{1, heads, N, dim}, Shape{1, heads, N, dim}},
         {bfloat16, bfloat16},
         std::make_shared<Qwen4GatherWindowCuda>(
-            stream, heads, dim, base, block_size, is_int8),
+            stream, heads, dim, base, block_size, cache_mode),
         std::move(inputs));
     *out_keys = reinterpret_cast<mlx_array*>(new array(std::move(outputs[0])));
     *out_values = reinterpret_cast<mlx_array*>(new array(std::move(outputs[1])));
@@ -2559,13 +2884,19 @@ extern "C" bool mlx_qwen4_gather_window_cuda(
 extern "C" bool mlx_qwen4_paged_kv_compact_rows_cuda(
     mlx_array* k_pool_h,
     mlx_array* v_pool_h,
+    mlx_array* k_scales_h,
+    mlx_array* v_scales_h,
     mlx_array* src_slots_h,
     mlx_array* dst_slots_h,
     int32_t keep,
     mlx_array** out_k_pool,
-    mlx_array** out_v_pool) {
+    mlx_array** out_v_pool,
+    mlx_array** out_k_scales,
+    mlx_array** out_v_scales) {
   if (out_k_pool) *out_k_pool = nullptr;
   if (out_v_pool) *out_v_pool = nullptr;
+  if (out_k_scales) *out_k_scales = nullptr;
+  if (out_v_scales) *out_v_scales = nullptr;
   try {
     using namespace mlx::core;
     using namespace mlx::core::qwen4_ops;
@@ -2579,21 +2910,51 @@ extern "C" bool mlx_qwen4_paged_kv_compact_rows_cuda(
     const auto& src = *reinterpret_cast<array*>(src_slots_h);
     const auto& dst = *reinterpret_cast<array*>(dst_slots_h);
 
-    if (kp.dtype() != bfloat16 || vp.dtype() != bfloat16 ||
-        kp.ndim() != 4 || vp.ndim() != 4 || kp.shape() != vp.shape() ||
-        !kp.flags().row_contiguous || !vp.flags().row_contiguous ||
-        kp.shape(0) < 1 || kp.shape(1) < 1 || kp.shape(2) < 1 ||
-        kp.shape(3) < 1 || src.ndim() != 1 || dst.ndim() != 1 ||
-        src.dtype() != int32 || dst.dtype() != int32 ||
+    const bool is_nvfp4 = (kp.dtype() == uint8);
+    const bool pool_dtype_ok = is_nvfp4
+        ? (kp.dtype() == uint8 && vp.dtype() == uint8)
+        : (kp.dtype() == bfloat16 && vp.dtype() == bfloat16);
+    if (!pool_dtype_ok || kp.ndim() != 4 || vp.ndim() != 4 ||
+        kp.shape() != vp.shape() || !kp.flags().row_contiguous ||
+        !vp.flags().row_contiguous || kp.shape(0) < 1 || kp.shape(1) < 1 ||
+        kp.shape(2) < 1 || kp.shape(3) < 1 || src.ndim() != 1 ||
+        dst.ndim() != 1 || src.dtype() != int32 || dst.dtype() != int32 ||
         src.shape(0) < keep || dst.shape(0) < keep) {
       return false;
     }
 
     auto stream = default_stream(Device::gpu);
+    if (is_nvfp4) {
+      if (!k_scales_h || !v_scales_h || !out_k_scales || !out_v_scales ||
+          (kp.shape(3) % 8) != 0) {
+        return false;
+      }
+      const auto& ks = *reinterpret_cast<array*>(k_scales_h);
+      const auto& vs = *reinterpret_cast<array*>(v_scales_h);
+      const int logical_dim = kp.shape(3) * 2;
+      if (!is_nvfp4_scales_valid(kp, ks, vs, logical_dim)) {
+        return false;
+      }
+      auto outputs = array::make_arrays(
+          {kp.shape(), vp.shape(), ks.shape(), vs.shape()},
+          {uint8, uint8, uint8, uint8},
+          std::make_shared<Qwen4PagedKvCompactRowsCuda>(
+              stream, keep, /*is_nvfp4=*/true),
+          {kp, vp, ks, vs, src, dst});
+      *out_k_pool = reinterpret_cast<mlx_array*>(new array(std::move(outputs[0])));
+      *out_v_pool = reinterpret_cast<mlx_array*>(new array(std::move(outputs[1])));
+      *out_k_scales =
+          reinterpret_cast<mlx_array*>(new array(std::move(outputs[2])));
+      *out_v_scales =
+          reinterpret_cast<mlx_array*>(new array(std::move(outputs[3])));
+      return true;
+    }
+
     auto outputs = array::make_arrays(
         {kp.shape(), vp.shape()},
         {bfloat16, bfloat16},
-        std::make_shared<Qwen4PagedKvCompactRowsCuda>(stream, keep),
+        std::make_shared<Qwen4PagedKvCompactRowsCuda>(
+            stream, keep, /*is_nvfp4=*/false),
         {kp, vp, src, dst});
     *out_k_pool = reinterpret_cast<mlx_array*>(new array(std::move(outputs[0])));
     *out_v_pool = reinterpret_cast<mlx_array*>(new array(std::move(outputs[1])));
@@ -2614,6 +2975,8 @@ extern "C" bool mlx_qwen4_paged_qk_norm_rope_kv_write_cuda(
     mlx_array* k_norm_w_h,
     mlx_array* k_pool_h,
     mlx_array* v_pool_h,
+    mlx_array* k_scales_h,
+    mlx_array* v_scales_h,
     mlx_array* slot_mapping_h,
     mlx_array* positions_h,
     mlx_array* inv_freq_h,
@@ -2626,14 +2989,19 @@ extern "C" bool mlx_qwen4_paged_qk_norm_rope_kv_write_cuda(
     float weight_offset,
     mlx_array** out_q,
     mlx_array** out_k_pool,
-    mlx_array** out_v_pool) {
+    mlx_array** out_v_pool,
+    mlx_array** out_k_scales,
+    mlx_array** out_v_scales) {
   if (out_q) *out_q = nullptr;
   if (out_k_pool) *out_k_pool = nullptr;
   if (out_v_pool) *out_v_pool = nullptr;
+  if (out_k_scales) *out_k_scales = nullptr;
+  if (out_v_scales) *out_v_scales = nullptr;
   (void)q_in_h; (void)k_in_h; (void)v_in_h; (void)q_norm_w_h; (void)k_norm_w_h;
-  (void)k_pool_h; (void)v_pool_h; (void)slot_mapping_h; (void)positions_h;
-  (void)inv_freq_h; (void)eps; (void)rope_dims; (void)rope_base;
-  (void)rope_scale; (void)mscale; (void)q_head_stride; (void)weight_offset;
+  (void)k_pool_h; (void)v_pool_h; (void)k_scales_h; (void)v_scales_h;
+  (void)slot_mapping_h; (void)positions_h; (void)inv_freq_h; (void)eps;
+  (void)rope_dims; (void)rope_base; (void)rope_scale; (void)mscale;
+  (void)q_head_stride; (void)weight_offset;
   return false;
 }
 
@@ -2643,6 +3011,8 @@ extern "C" mlx_array* mlx_qwen4_paged_qsa_prefill_cuda(
     mlx_array* iw_h,
     mlx_array* k_pool_h,
     mlx_array* v_pool_h,
+    mlx_array* k_scales_h,
+    mlx_array* v_scales_h,
     mlx_array* index_pool_h,
     mlx_array* block_table_h,
     int32_t base_pos,
@@ -2650,8 +3020,8 @@ extern "C" mlx_array* mlx_qwen4_paged_qsa_prefill_cuda(
     float scale,
     int32_t top_k_blocks) {
   (void)q_h; (void)iq_h; (void)iw_h; (void)k_pool_h; (void)v_pool_h;
-  (void)index_pool_h; (void)block_table_h; (void)base_pos;
-  (void)num_index_blocks; (void)scale; (void)top_k_blocks;
+  (void)k_scales_h; (void)v_scales_h; (void)index_pool_h; (void)block_table_h;
+  (void)base_pos; (void)num_index_blocks; (void)scale; (void)top_k_blocks;
   return nullptr;
 }
 
@@ -2661,6 +3031,8 @@ extern "C" mlx_array* mlx_qwen4_paged_qsa_attention_batch_cuda(
     mlx_array* iw_h,
     mlx_array* k_pool_h,
     mlx_array* v_pool_h,
+    mlx_array* k_scales_h,
+    mlx_array* v_scales_h,
     mlx_array* index_pool_h,
     mlx_array* block_table_h,
     mlx_array* row_to_lane_h,
@@ -2677,11 +3049,12 @@ extern "C" mlx_array* mlx_qwen4_paged_qsa_attention_batch_cuda(
     mlx_array* row_extra_cnt_h,
     mlx_array* tail_mask_h) {
   (void)q_h; (void)iq_h; (void)iw_h; (void)k_pool_h; (void)v_pool_h;
-  (void)index_pool_h; (void)block_table_h; (void)row_to_lane_h;
-  (void)query_ends_h; (void)lane_num_blocks_h; (void)tree_mask_h;
-  (void)lane_tree_base_pos_h; (void)lane_tree_len_h; (void)scale; (void)top_k_blocks;
-  (void)extra_index_keys_h; (void)extra_kv_slots_h; (void)row_extra_ids_h;
-  (void)row_extra_cnt_h; (void)tail_mask_h;
+  (void)k_scales_h; (void)v_scales_h; (void)index_pool_h; (void)block_table_h;
+  (void)row_to_lane_h; (void)query_ends_h; (void)lane_num_blocks_h;
+  (void)tree_mask_h; (void)lane_tree_base_pos_h; (void)lane_tree_len_h;
+  (void)scale; (void)top_k_blocks; (void)extra_index_keys_h;
+  (void)extra_kv_slots_h; (void)row_extra_ids_h; (void)row_extra_cnt_h;
+  (void)tail_mask_h;
   return nullptr;
 }
 
@@ -2727,15 +3100,21 @@ extern "C" bool mlx_qwen4_gather_window_cuda(
 extern "C" bool mlx_qwen4_paged_kv_compact_rows_cuda(
     mlx_array* k_pool_h,
     mlx_array* v_pool_h,
+    mlx_array* k_scales_h,
+    mlx_array* v_scales_h,
     mlx_array* src_slots_h,
     mlx_array* dst_slots_h,
     int32_t keep,
     mlx_array** out_k_pool,
-    mlx_array** out_v_pool) {
+    mlx_array** out_v_pool,
+    mlx_array** out_k_scales,
+    mlx_array** out_v_scales) {
   if (out_k_pool) *out_k_pool = nullptr;
   if (out_v_pool) *out_v_pool = nullptr;
-  (void)k_pool_h; (void)v_pool_h; (void)src_slots_h; (void)dst_slots_h;
-  (void)keep;
+  if (out_k_scales) *out_k_scales = nullptr;
+  if (out_v_scales) *out_v_scales = nullptr;
+  (void)k_pool_h; (void)v_pool_h; (void)k_scales_h; (void)v_scales_h;
+  (void)src_slots_h; (void)dst_slots_h; (void)keep;
   return false;
 }
 

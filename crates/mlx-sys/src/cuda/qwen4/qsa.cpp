@@ -868,6 +868,146 @@ class Qwen4IndexKpoolCompressCuda final : public UnaryPrimitive {
   int pos_stride_;
 };
 
+struct IndexTailPtrs {
+  CUdeviceptr ptr[12];
+};
+static_assert(sizeof(IndexTailPtrs) == 96 && alignof(IndexTailPtrs) == 8);
+
+// ============================================================================
+// 5B. Batched Gather Indexer K-Pool Compression (1 launch for all E blocks)
+// ============================================================================
+class Qwen4IndexKpoolCompressGatherCuda final : public UnaryPrimitive {
+ public:
+  Qwen4IndexKpoolCompressGatherCuda(
+      Stream stream,
+      bool has_yarn,
+      int num_tail_slots,
+      int rope_dims,
+      float rope_base,
+      float mscale,
+      float eps,
+      float weight_offset)
+      : UnaryPrimitive(stream),
+        has_yarn_(has_yarn),
+        num_tail_slots_(num_tail_slots),
+        rope_dims_(rope_dims),
+        rope_base_(rope_base),
+        mscale_(mscale),
+        eps_(eps),
+        weight_offset_(weight_offset) {}
+
+  void eval_cpu(const std::vector<array>&, array&) override {
+    throw std::runtime_error("Qwen4IndexKpoolCompressGatherCuda requires CUDA");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, array& out) override {
+    auto& encoder = cu::get_command_encoder(stream());
+    array ik_all =
+        cu::ensure_row_contiguous_aligned<4>(inputs[0], stream(), encoder);
+    array src_indices =
+        cu::ensure_row_contiguous_aligned<4>(inputs[1], stream(), encoder);
+    array block_positions =
+        cu::ensure_row_contiguous_aligned<4>(inputs[2], stream(), encoder);
+    array norm_w =
+        cu::ensure_row_contiguous_aligned<4>(inputs[3], stream(), encoder);
+
+    IndexTailPtrs tail_ptrs{};
+    std::vector<array> tail_rows;
+    tail_rows.reserve(num_tail_slots_);
+    for (int s = 0; s < num_tail_slots_; ++s) {
+      array t = cu::ensure_row_contiguous_aligned<4>(
+          inputs[4 + s], stream(), encoder);
+      tail_ptrs.ptr[s] = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(t));
+      tail_rows.push_back(std::move(t));
+    }
+
+    std::optional<array> inv_freq;
+    if (has_yarn_) {
+      inv_freq.emplace(cu::ensure_row_contiguous_aligned<4>(
+          inputs[4 + num_tail_slots_], stream(), encoder));
+    }
+
+    const int T_tot = ik_all.shape(0);
+    const int D = ik_all.shape(1);
+    const int E = src_indices.shape(0);
+    if (T_tot <= 0 || E <= 0 || E > 65535 || D < 2 || D > 512) {
+      throw std::invalid_argument(
+          "Qwen4IndexKpoolCompressGatherCuda: invalid shape");
+    }
+
+    out.set_data(cu::malloc_async(out.nbytes(), encoder));
+    encoder.set_input_array(ik_all);
+    encoder.set_input_array(src_indices);
+    encoder.set_input_array(block_positions);
+    encoder.set_input_array(norm_w);
+    for (int s = 0; s < num_tail_slots_; ++s) {
+      encoder.set_input_array(tail_rows[s]);
+    }
+    if (has_yarn_) {
+      encoder.set_input_array(*inv_freq);
+    }
+    encoder.set_output_array(out);
+
+    const bool w_fp32 = (norm_w.dtype() == float32);
+    static constexpr const char* kEntries[2][2] = {
+        {"qwen4_index_kpool_compress_gather_cuda<false, false>",
+         "qwen4_index_kpool_compress_gather_cuda<false, true>"},
+        {"qwen4_index_kpool_compress_gather_cuda<true, false>",
+         "qwen4_index_kpool_compress_gather_cuda<true, true>"},
+    };
+    auto kernel = cu::jit_kernel(
+        encoder.device(), qwen4_qsa_source,
+        kEntries[w_fp32 ? 1 : 0][has_yarn_ ? 1 : 0]);
+    cu::KernelArgs args;
+    args.append(ik_all);
+    args.append_ptr(&tail_ptrs);
+    args.append(src_indices);
+    args.append(block_positions);
+    args.append(norm_w);
+    if (has_yarn_) {
+      args.append(*inv_freq);
+    } else {
+      args.append<CUdeviceptr>(0);
+    }
+    args.append(out);
+    args.append<int32_t>(E);
+    args.append<int32_t>(T_tot);
+    args.append<int32_t>(num_tail_slots_);
+    args.append<int32_t>(D);
+    args.append<int32_t>(rope_dims_);
+    args.append<float>(std::log2(rope_base_));
+    args.append<float>(mscale_);
+    args.append<float>(eps_);
+    args.append<float>(weight_offset_);
+    encoder.add_kernel_node_raw(
+        kernel, dim3(static_cast<uint32_t>(E), 1, 1), dim3(128, 1, 1), {}, 0,
+        args.args());
+  }
+
+  DEFINE_NAME(Qwen4IndexKpoolCompressGatherCuda)
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* rhs =
+        dynamic_cast<const Qwen4IndexKpoolCompressGatherCuda*>(&other);
+    return rhs && rhs->has_yarn_ == has_yarn_ &&
+        rhs->num_tail_slots_ == num_tail_slots_ &&
+        rhs->rope_dims_ == rope_dims_ && rhs->rope_base_ == rope_base_ &&
+        rhs->mscale_ == mscale_ && rhs->eps_ == eps_ &&
+        rhs->weight_offset_ == weight_offset_;
+  }
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    return {Shape{inputs[1].shape(0), inputs[0].shape(1)}};
+  }
+
+ private:
+  bool has_yarn_;
+  int num_tail_slots_;
+  int rope_dims_;
+  float rope_base_;
+  float mscale_;
+  float eps_;
+  float weight_offset_;
+};
+
 // ============================================================================
 // 6. YaRN Fused QK-Norm + Non-Traditional Partial RoPE + In-Place KV Store
 // ============================================================================
@@ -1214,6 +1354,96 @@ extern "C" mlx_array* mlx_qwen4_index_kpool_compress_cuda(
   }
 }
 
+extern "C" mlx_array* mlx_qwen4_index_kpool_compress_gather_cuda(
+    mlx_array* ik_all_h,
+    const mlx_array* const* tail_rows_h,
+    int32_t num_tail_slots,
+    mlx_array* src_indices_h,
+    mlx_array* block_positions_h,
+    mlx_array* norm_w_h,
+    mlx_array* inv_freq_h,
+    int32_t rope_dims,
+    float rope_base,
+    float mscale,
+    float eps,
+    float weight_offset) {
+  try {
+    using namespace mlx::core;
+    using namespace mlx::core::qwen4_ops;
+    if (!ik_all_h || !src_indices_h || !block_positions_h || !norm_w_h ||
+        num_tail_slots < 0 || num_tail_slots > 12 ||
+        (num_tail_slots > 0 && !tail_rows_h) ||
+        default_device() != Device::gpu || !(rope_base > 0.0f) ||
+        !(eps > 0.0f)) {
+      return nullptr;
+    }
+    const auto& ik_all = *reinterpret_cast<array*>(ik_all_h);
+    const auto& src_indices = *reinterpret_cast<array*>(src_indices_h);
+    const auto& block_positions = *reinterpret_cast<array*>(block_positions_h);
+    const auto& norm_w = *reinterpret_cast<array*>(norm_w_h);
+    if (ik_all.dtype() != bfloat16 || ik_all.ndim() != 2 ||
+        src_indices.dtype() != int32 || src_indices.ndim() != 2 ||
+        src_indices.shape(1) != 4 || block_positions.dtype() != int32 ||
+        block_positions.ndim() != 1 ||
+        (norm_w.dtype() != float32 && norm_w.dtype() != bfloat16) ||
+        norm_w.ndim() != 1) {
+      return nullptr;
+    }
+    const int T_tot = ik_all.shape(0);
+    const int D = ik_all.shape(1);
+    const int E = src_indices.shape(0);
+    if (T_tot <= 0 || E <= 0 || E > 65535 || block_positions.shape(0) != E ||
+        D < 2 || D > 512 || norm_w.shape(0) != D || rope_dims < 0 ||
+        rope_dims > D || (rope_dims & 1) != 0) {
+      return nullptr;
+    }
+    const bool has_yarn = (inv_freq_h != nullptr);
+    std::vector<array> inputs;
+    inputs.reserve(4 + num_tail_slots + (has_yarn ? 1 : 0));
+    inputs.push_back(ik_all);
+    inputs.push_back(src_indices);
+    inputs.push_back(block_positions);
+    inputs.push_back(norm_w);
+    for (int s = 0; s < num_tail_slots; ++s) {
+      if (!tail_rows_h[s]) return nullptr;
+      const auto& t = *reinterpret_cast<const array*>(tail_rows_h[s]);
+      const bool t_ok = t.dtype() == bfloat16 &&
+          ((t.ndim() == 1 && t.shape(0) == D) ||
+           (t.ndim() == 2 && t.shape(0) == 1 && t.shape(1) == D));
+      if (!t_ok) return nullptr;
+      inputs.push_back(reshape(t, {D}));
+    }
+    if (has_yarn) {
+      const auto& inv_freq = *reinterpret_cast<array*>(inv_freq_h);
+      if (rope_dims < 2 || inv_freq.dtype() != float32 ||
+          inv_freq.ndim() != 1 || inv_freq.shape(0) != rope_dims / 2 ||
+          !(mscale > 0.0f) || !std::isfinite(mscale)) {
+        return nullptr;
+      }
+      inputs.push_back(inv_freq);
+    }
+
+    auto result = array(
+        Shape{E, D},
+        bfloat16,
+        std::make_shared<Qwen4IndexKpoolCompressGatherCuda>(
+            default_stream(Device::gpu),
+            has_yarn,
+            num_tail_slots,
+            rope_dims,
+            rope_base,
+            mscale,
+            eps,
+            weight_offset),
+        std::move(inputs));
+    return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+  } catch (const std::exception& e) {
+    std::fprintf(
+        stderr, "mlx_qwen4_index_kpool_compress_gather_cuda: %s\n", e.what());
+    return nullptr;
+  }
+}
+
 extern "C" bool mlx_qwen4_qk_norm_rope_kv_store_yarn_cuda(
     mlx_array* q_in_h,
     mlx_array* k_in_h,
@@ -1336,6 +1566,26 @@ extern "C" mlx_array* mlx_qwen4_index_kpool_compress_cuda(
   (void)raw_h; (void)norm_w_h; (void)inv_freq_h; (void)rope_dims;
   (void)rope_base; (void)mscale; (void)eps; (void)weight_offset;
   (void)start_pos; (void)pos_stride;
+  return nullptr;
+}
+
+extern "C" mlx_array* mlx_qwen4_index_kpool_compress_gather_cuda(
+    mlx_array* ik_all_h,
+    const mlx_array* const* tail_rows_h,
+    int32_t num_tail_slots,
+    mlx_array* src_indices_h,
+    mlx_array* block_positions_h,
+    mlx_array* norm_w_h,
+    mlx_array* inv_freq_h,
+    int32_t rope_dims,
+    float rope_base,
+    float mscale,
+    float eps,
+    float weight_offset) {
+  (void)ik_all_h; (void)tail_rows_h; (void)num_tail_slots;
+  (void)src_indices_h; (void)block_positions_h; (void)norm_w_h;
+  (void)inv_freq_h; (void)rope_dims; (void)rope_base; (void)mscale;
+  (void)eps; (void)weight_offset;
   return nullptr;
 }
 

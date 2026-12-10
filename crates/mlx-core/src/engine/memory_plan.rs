@@ -240,13 +240,37 @@ pub(crate) fn decode_share_option(label: &str, value: Option<f64>) -> napi::Resu
 
 /// Parse an optional `kvFormat` load option, defaulting to `default_format`
 /// when omitted and rejecting an explicit `int8` request when
-/// `!int8_supported`.
+/// `!int8_supported` or an explicit `nvfp4` request (use
+/// [`resolve_kv_format_with_nvfp4`] for models that support NVFP4).
 pub(crate) fn resolve_kv_format(
     label: &str,
     requested: Option<&str>,
     default_format: KvFormat,
     int8_supported: bool,
     unsupported_reason: impl FnOnce() -> String,
+) -> napi::Result<KvFormat> {
+    resolve_kv_format_with_nvfp4(
+        label,
+        requested,
+        default_format,
+        int8_supported,
+        false,
+        unsupported_reason,
+        || "nvfp4 kv_format is not supported for this model".to_string(),
+    )
+}
+
+/// Parse an optional `kvFormat` load option with independent support flags for
+/// `int8` and `nvfp4`.
+#[allow(dead_code)]
+pub(crate) fn resolve_kv_format_with_nvfp4(
+    label: &str,
+    requested: Option<&str>,
+    default_format: KvFormat,
+    int8_supported: bool,
+    nvfp4_supported: bool,
+    int8_unsupported_reason: impl FnOnce() -> String,
+    nvfp4_unsupported_reason: impl FnOnce() -> String,
 ) -> napi::Result<KvFormat> {
     let Some(raw) = requested else {
         return Ok(default_format);
@@ -256,7 +280,13 @@ pub(crate) fn resolve_kv_format(
     if format == KvFormat::Int8 && !int8_supported {
         return Err(napi::Error::from_reason(format!(
             "{label}: {}",
-            unsupported_reason()
+            int8_unsupported_reason()
+        )));
+    }
+    if format == KvFormat::Nvfp4 && !nvfp4_supported {
+        return Err(napi::Error::from_reason(format!(
+            "{label}: {}",
+            nvfp4_unsupported_reason()
         )));
     }
     Ok(format)
@@ -503,7 +533,11 @@ impl KvLayout {
 
     /// `indexBytesPerLayerPage`.
     fn index_bytes_per_layer_page(&self) -> u64 {
-        KV_PAGE_TOKENS / ATTENTION_BLOCK_TOKENS * self.index_dimension * 2
+        let elem_bytes = match self.format {
+            KvFormat::Nvfp4 => 1,
+            KvFormat::Int8 | KvFormat::Bf16 => 2,
+        };
+        (KV_PAGE_TOKENS / ATTENTION_BLOCK_TOKENS) * self.index_dimension * elem_bytes
     }
 
     fn data_bytes_per_layer_page(&self) -> u64 {
@@ -511,12 +545,14 @@ impl KvLayout {
         match self.format {
             KvFormat::Int8 => elements,
             KvFormat::Bf16 => elements * self.activation_bytes,
+            KvFormat::Nvfp4 => KV_PAGE_TOKENS * self.heads * (self.head_dim / 2),
         }
     }
 
     fn scale_bytes_per_layer_page(&self) -> u64 {
         match self.format {
             KvFormat::Int8 => KV_PAGE_TOKENS * self.heads * 4,
+            KvFormat::Nvfp4 => KV_PAGE_TOKENS * self.heads * (self.head_dim / 16),
             KvFormat::Bf16 => 0,
         }
     }
@@ -539,7 +575,7 @@ impl KvLayout {
     pub fn extent_alignment_pages(&self) -> u64 {
         let pages = match self.format {
             KvFormat::Bf16 => pages_for_aligned_region(self.data_bytes_per_layer_page()),
-            KvFormat::Int8 => lcm(
+            KvFormat::Int8 | KvFormat::Nvfp4 => lcm(
                 pages_for_aligned_region(self.data_bytes_per_layer_page()),
                 pages_for_aligned_region(self.scale_bytes_per_layer_page()),
             ),
