@@ -53,6 +53,47 @@ fn ssd_kv_exclusive_headroom(physical_limit: usize) -> usize {
     }
 }
 
+/// Incrementally register committed full KV blocks for the active sequence up
+/// to `row` using the already-cached leading prefix of `chain` (one single-lock
+/// `prefix_cached_len` scan + `register_committed_blocks_from_for`), avoiding
+/// O(N) full-prompt re-hashing of `0..cached_len` blocks on every publish or
+/// rolling decode checkpoint.
+fn register_committed_blocks_incremental(
+    adapter: &mut PagedKVCacheAdapter,
+    row: usize,
+    extra_keys: &[Vec<u64>],
+    salt: u64,
+    chain: &[u64],
+) -> bool {
+    let blocks = row / prefix_state::BLOCK_ROWS;
+    if chain.len() < blocks || (!extra_keys.is_empty() && extra_keys.len() < blocks) {
+        return false;
+    }
+    let ok = if let Some(active_seq) = adapter.active_seq_id() {
+        let mut removal_epoch = adapter.prefix_cache_removal_epoch();
+        let cached_len = adapter.prefix_cached_len(&chain[..blocks]);
+        let mut out_chain = Vec::with_capacity(blocks);
+        out_chain.extend_from_slice(&chain[..cached_len]);
+        adapter
+            .register_committed_blocks_from_for(
+                active_seq,
+                row,
+                extra_keys,
+                salt,
+                &mut out_chain,
+                &mut removal_epoch,
+            )
+            .is_ok()
+            && out_chain.len() == blocks
+            && out_chain == chain[..blocks]
+    } else {
+        adapter
+            .register_committed_blocks(row, extra_keys, salt)
+            .is_ok()
+    };
+    ok && adapter.all_prefix_cached(&chain[..blocks])
+}
+
 /// Test hook: returns `true` iff `crate::cache_limit::pool_growth_lock()` is
 /// currently unlocked (non-blocking `try_lock`).
 #[cfg(any(test, feature = "test-hooks"))]
@@ -1334,13 +1375,10 @@ impl Inner {
         // boundaries (assistant openings plus each image run's block-aligned
         // end strictly below `tokens.len()`), never a length-dependent tail.
         // Single-pass text cuts omit `<|im_start|>assistant` from `ends` and
-        // rely on in-kernel interior `replay` checkpoint capture (`gdn_prefill_fused_ckpt`
-        // + `ple_gate_conv_metal_ckpt`). Keep gated on `metal_single_pass_prefix_enabled()`:
-        // CUDA Design B has pass-invariant keys, but CUDA GDN/PLE do not yet
-        // implement `ckpt_row` capture (GDN clears `prefill_ckpt` fail-closed
-        // and PLE falls off `ple_gate_conv_cuda`), which would miss `replay_row`
-        // publication.
-        let text_single_pass_eligible = text && self.metal_single_pass_prefix_enabled();
+        // rely on in-kernel interior `replay` checkpoint capture (Metal
+        // `gdn_prefill_fused_ckpt` + `ple_gate_conv_metal_ckpt`, or CUDA
+        // Design B `cuda_gdn_batch` + `ple_gate_conv_cuda_ckpt`).
+        let text_single_pass_eligible = text && self.single_pass_prefix_enabled();
         let mut precomputed_chain: Option<Vec<u64>> = None;
         let (cuts, anchors, mut ends, keys) = if text {
             let cuts = prefix_state::boundaries(tokens, &self.prefix_states.open);
@@ -1865,7 +1903,7 @@ impl Inner {
             .map(|media| media.last_image_end)
             .or_else(|| media_spec.as_ref().map(|spec| spec.last_image_end));
         let media_single_pass_eligible = is_media
-            && self.metal_single_pass_prefix_enabled()
+            && self.single_pass_prefix_enabled()
             && media_last_image_end.is_some_and(|end| end > 0 && cached >= end)
             && self.decoder.positions.is_empty();
         let single_pass_ckpt = (text_single_pass_eligible || media_single_pass_eligible)
@@ -3808,7 +3846,7 @@ impl Inner {
     }
 
     /// An interior point of `seq` captured in-kernel during a single-pass
-    /// Metal prefill (`row < pass_end`) is published using `ckpt_caches`.
+    /// prefill (`row < pass_end`) is published using `ckpt_caches`.
     /// Returns `true` if `cell_from_caches` submitted GPU work.
     fn reach_interior_prefix_point(
         &mut self,
@@ -3971,10 +4009,13 @@ impl Inner {
             let Some(turn) = states.turns.get_mut(&seq) else {
                 return false;
             };
-            let registered = adapter
-                .register_committed_blocks(row, &turn.keys[..blocks], turn.salt)
-                .is_ok()
-                && adapter.all_prefix_cached(&turn.chain[..blocks]);
+            let registered = register_committed_blocks_incremental(
+                adapter,
+                row,
+                &turn.keys[..blocks],
+                turn.salt,
+                &turn.chain[..blocks],
+            );
             if !registered {
                 states.counters.refused_register += 1;
                 turn.canonical = false;
@@ -3988,6 +4029,7 @@ impl Inner {
         for id in victims {
             self.prefix_states.release(id);
         }
+        let defer_top_up = self.defer_active_disk_top_up();
         let states = &mut self.prefix_states;
         let Some(turn) = states.turns.get_mut(&seq) else {
             return false;
@@ -4138,7 +4180,7 @@ impl Inner {
                 // completion, so `PoolBlocks::begin` must run one checked stream sync
                 // whenever an uncached block is newly pinned.
                 disk.top_up_shared(seq, adapter, false);
-            } else {
+            } else if !defer_top_up {
                 disk.top_up(seq, adapter);
             }
         }
@@ -4156,6 +4198,16 @@ impl Inner {
             "published a stored state"
         );
         submitted_cell_gpu
+    }
+
+    /// Whether live Metal / CUDA fast mode should defer synchronous
+    /// `disk.top_up` D2H KV block copies out of `publish_prefix_point`
+    /// (`prefillMs`) until turn close (`close_prefix_turn_with_final`), idle
+    /// (`tick_state_disk`), or shutdown (`flush_points` / `dispose`).
+    fn defer_active_disk_top_up(&self) -> bool {
+        !cfg!(any(test, feature = "test-hooks"))
+            && (crate::accelerator::host_has_metal() || super::cuda_qwen4_fast_enabled())
+            && (!self.open_turns.is_empty() || self.exclusive_turn)
     }
 
     /// Whether Design B (pass-invariant BF16 block keys + rolling decode
@@ -4229,6 +4281,39 @@ impl Inner {
             && c.hidden_size.is_multiple_of(64)
             && c.indexer_compress_ratio > 0
             && prefix_state::BLOCK_ROWS.is_multiple_of(c.indexer_compress_ratio)
+    }
+
+    /// Whether single-pass CUDA Design B prefill checkpointing is active: omits
+    /// `<|im_start|>assistant` cuts from pass boundaries, walks pass ends from
+    /// `cached`, uses pass-invariant block keys, and captures any interior
+    /// `replay` checkpoint in-kernel via CUDA GDN + PLE checkpoint paths.
+    pub fn cuda_single_pass_prefix_enabled(&self) -> bool {
+        let c = &self.decoder.config;
+        self.design_b_bf16_enabled()
+            && super::cuda_qwen4_fast_enabled()
+            && self.decoder.weights.embedding_is_bf16()
+            && self.decoder.prefill_slice_size() > 0
+            && self
+                .decoder
+                .prefill_slice_size()
+                .is_multiple_of(prefix_state::BLOCK_ROWS)
+            && c.linear_conv_kernel_dim == 4
+            && c.linear_key_head_dim == 128
+            && c.linear_value_head_dim == 128
+            && c.linear_num_key_heads > 0
+            && c.linear_num_value_heads > 0
+            && c.linear_num_value_heads
+                .is_multiple_of(c.linear_num_key_heads)
+            && c.rms_norm_eps.is_finite()
+            && c.rms_norm_eps > 0.0
+            && c.indexer_compress_ratio > 0
+            && prefix_state::BLOCK_ROWS.is_multiple_of(c.indexer_compress_ratio)
+    }
+
+    /// Whether single-pass interior-checkpoint prefill is active (Metal or
+    /// CUDA Design B).
+    pub fn single_pass_prefix_enabled(&self) -> bool {
+        self.metal_single_pass_prefix_enabled() || self.cuda_single_pass_prefix_enabled()
     }
 
     fn pass_invariant_text_keys_enabled(&self) -> bool {
@@ -4383,10 +4468,7 @@ impl Inner {
                 return;
             }
             let registered = self.decoder.paged.as_mut().is_some_and(|adapter| {
-                adapter
-                    .register_committed_blocks(depth, &keys, track.salt)
-                    .is_ok()
-                    && adapter.all_prefix_cached(&chain)
+                register_committed_blocks_incremental(adapter, depth, &keys, track.salt, &chain)
             });
             if !registered {
                 self.prefix_states.counters.refused_register += 1;
@@ -4438,10 +4520,8 @@ impl Inner {
             let Some(adapter) = self.decoder.paged.as_mut() else {
                 return;
             };
-            let registered = adapter
-                .register_committed_blocks(depth, &keys, track.salt)
-                .is_ok()
-                && adapter.all_prefix_cached(&chain);
+            let registered =
+                register_committed_blocks_incremental(adapter, depth, &keys, track.salt, &chain);
             if !registered {
                 self.prefix_states.counters.refused_register += 1;
                 return;
@@ -4690,10 +4770,7 @@ impl Inner {
             return None;
         };
         let registered = self.decoder.paged.as_mut().is_some_and(|adapter| {
-            adapter
-                .register_committed_blocks(depth, &extra_keys, salt)
-                .is_ok()
-                && adapter.all_prefix_cached(&chain)
+            register_committed_blocks_incremental(adapter, depth, &extra_keys, salt, &chain)
         });
         if !registered {
             self.retire_rolling_decode_checkpoint(cp_id, cp_pub);

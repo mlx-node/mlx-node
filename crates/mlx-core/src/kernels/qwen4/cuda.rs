@@ -10,7 +10,7 @@ use napi::bindgen_prelude::*;
 use super::common::{Qwen4HcInjectWeight, Qwen4MoeRoutedWeights, Qwen4MoeSharedWeights};
 use super::metal::GdnVerifyBatchOutputs;
 use crate::accelerator::{ActiveBackend, active_backend};
-use crate::array::MxArray;
+use crate::array::{DType, MxArray};
 
 /// Fused CUDA MoE decode/verify primitive (`M in 1..=16`, `H=2560`, `D_FF=640`, `top_k <= 10`).
 ///
@@ -614,6 +614,127 @@ pub fn ple_gate_conv_cuda(
         MxArray::from_handle(out_x, "qwen4_ple_gate_conv_cuda:x")?,
         MxArray::from_handle(out_hist, "qwen4_ple_gate_conv_cuda:hist")?,
     )))
+}
+
+/// Fused Qwen4 PLE Layer-1 gate + 3x per-stream RMSNorm + dilated causal depthwise conv1d
+/// (`k=4, d=3`, `keep=9`) + SiLU + add (+ optional residual add) with in-pass interior
+/// checkpoint capture at `ckpt_row` (`0 < ckpt_row < T`).
+///
+/// Returns `(out_x [same shape as x], next_history [9, 4H], ckpt_history [9, 4H])` BF16.
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn ple_gate_conv_cuda_ckpt(
+    x: &MxArray,
+    key: &MxArray,
+    value: &MxArray,
+    norm_key_w: &MxArray,
+    norm_query_w: &MxArray,
+    norm_conv_w: &MxArray,
+    conv_w: &MxArray,
+    history: Option<&MxArray>,
+    eps: f32,
+    weight_offset: f32,
+    fuse_residual: bool,
+    ckpt_row: usize,
+) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+    const PLE_CONV_KEEP: usize = 9;
+    if active_backend() != ActiveBackend::CudaGpu {
+        return Ok(None);
+    }
+    let x_shape = x.shape()?;
+    if x_shape.len() < 2 {
+        return Ok(None);
+    }
+    let w = *x_shape.last().unwrap();
+    if w <= 0 {
+        return Ok(None);
+    }
+    let total = x_shape
+        .iter()
+        .try_fold(1i64, |acc, &d| acc.checked_mul(d))
+        .unwrap_or(0);
+    if total <= 0 || total % w != 0 {
+        return Ok(None);
+    }
+    let t = (total / w) as usize;
+    if ckpt_row == 0 || ckpt_row >= t {
+        return Ok(None);
+    }
+    let hist_ptr = history.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let mut out_x = std::ptr::null_mut();
+    let mut out_hist = std::ptr::null_mut();
+    let mut out_conv_in = std::ptr::null_mut();
+    let ok = unsafe {
+        sys::mlx_qwen4_ple_gate_conv_cuda(
+            x.as_raw_ptr(),
+            key.as_raw_ptr(),
+            value.as_raw_ptr(),
+            norm_key_w.as_raw_ptr(),
+            norm_query_w.as_raw_ptr(),
+            norm_conv_w.as_raw_ptr(),
+            conv_w.as_raw_ptr(),
+            hist_ptr,
+            std::ptr::null_mut(),
+            eps,
+            weight_offset,
+            fuse_residual,
+            &mut out_x,
+            &mut out_hist,
+            &mut out_conv_in,
+        )
+    };
+    if !ok || out_x.is_null() || out_hist.is_null() || out_conv_in.is_null() {
+        unsafe {
+            if !out_x.is_null() {
+                sys::mlx_array_delete(out_x);
+            }
+            if !out_hist.is_null() {
+                sys::mlx_array_delete(out_hist);
+            }
+            if !out_conv_in.is_null() {
+                sys::mlx_array_delete(out_conv_in);
+            }
+        }
+        return Ok(None);
+    }
+    let x_arr = match MxArray::from_handle(out_x, "qwen4_ple_gate_conv_cuda_ckpt:x") {
+        Ok(arr) => arr,
+        Err(err) => {
+            unsafe {
+                sys::mlx_array_delete(out_hist);
+                sys::mlx_array_delete(out_conv_in);
+            }
+            return Err(err);
+        }
+    };
+    let hist_arr = match MxArray::from_handle(out_hist, "qwen4_ple_gate_conv_cuda_ckpt:hist") {
+        Ok(arr) => arr,
+        Err(err) => {
+            unsafe {
+                sys::mlx_array_delete(out_conv_in);
+            }
+            return Err(err);
+        }
+    };
+    let conv_in = MxArray::from_handle(out_conv_in, "qwen4_ple_gate_conv_cuda_ckpt:conv_in")?;
+    let ckpt_hist = if ckpt_row >= PLE_CONV_KEEP {
+        // Deep-copy the 9-row slice so the tiny checkpoint does not pin the
+        // full `[T, W]` `conv_in` prefill allocation.
+        conv_in
+            .slice_axis(0, (ckpt_row - PLE_CONV_KEEP) as i64, ckpt_row as i64)?
+            .deep_copy()?
+    } else {
+        let need_old = PLE_CONV_KEEP - ckpt_row;
+        let tail = match history {
+            Some(old) => old
+                .reshape(&[PLE_CONV_KEEP as i64, w])?
+                .slice_axis(0, ckpt_row as i64, PLE_CONV_KEEP as i64)?,
+            None => MxArray::zeros(&[need_old as i64, w], Some(DType::BFloat16))?,
+        };
+        let head = conv_in.slice_axis(0, 0, ckpt_row as i64)?;
+        MxArray::concatenate(&tail, &head, 0)?
+    };
+    Ok(Some((x_arr, hist_arr, ckpt_hist)))
 }
 
 /// Tree-aware fused Qwen4 PLE Layer-1 gate + 3x per-stream RMSNorm + dilated

@@ -4566,3 +4566,161 @@ fn ssd_restore_preflight_charges_full_staged_cell_without_ram_credit_and_preserv
     assert_eq!(logits, cold_logits_on(reuse_inner(), &followup));
     finish(&mut inner);
 }
+
+/// Negative witness cache (`negative_intact_cache`): once a degraded SSD chain
+/// misses and records its missing witness, subsequent `entry_ssd_intact` calls
+/// hit in O(1) across both unrelated removals (epoch bumps) and inserts with
+/// zero re-hashing, advance to a new witness if the first missing block is
+/// re-persisted while another is still missing, and return `true` again once
+/// every missing block is restored.
+#[test]
+fn entry_ssd_intact_negative_witness_hits_across_epochs_and_recovers_on_reinsert() {
+    let _host = memory::scoped_fixture_host();
+    let a = prompt(100, 1);
+    let root = Root::new();
+    let mut inner = on_disk(reuse_inner(), &root);
+    let (_, begun, _) = speculative_turn(&mut inner, &a);
+    assert!(begun);
+    finish(&mut inner);
+    inner.release_scheduled_speculation(1);
+    settle(&mut inner);
+
+    let entry = entry_at(&inner, 96);
+    let fp = disk(&inner).fingerprint();
+    let blocks = entry.depth() / prefix_state::BLOCK_ROWS;
+    let keys: Vec<Vec<u64>> = (0..blocks)
+        .map(|i| entry.extra_keys().get(i).cloned().unwrap_or_default())
+        .collect();
+    let kv_keys = prefix_disk::chain(
+        ColdGroup::Kv,
+        fp,
+        entry.tokens(),
+        &keys,
+        entry.salt(),
+        blocks,
+    );
+    assert_eq!(kv_keys.len(), 3);
+
+    let mgr = store(&inner);
+    let saved_kv1 = mgr
+        .load(kv_keys[1], fp)
+        .expect("settled KV block 1 must load from cold cache");
+    let saved_kv2 = mgr
+        .load(kv_keys[2], fp)
+        .expect("settled KV block 2 must load from cold cache");
+
+    // 1. Warm positive intact cache.
+    assert!(disk(&inner).entry_ssd_intact(entry));
+    assert_eq!(disk(&inner).intact_cache_misses(), 1);
+    assert_eq!(disk(&inner).intact_cache_hits(), 0);
+
+    // 2. Evict KV block 1: first probe misses and caches witness (Kv, kv_keys[1]).
+    assert!(mgr.remove(&kv_keys[1]));
+    assert!(!disk(&inner).entry_ssd_intact(entry));
+    assert_eq!(disk(&inner).intact_cache_misses(), 2);
+    assert_eq!(disk(&inner).intact_cache_hits(), 0);
+
+    // 3. Repeated probe hits the negative witness cache (zero SHA-256 re-hash).
+    assert!(!disk(&inner).entry_ssd_intact(entry));
+    assert_eq!(disk(&inner).intact_cache_misses(), 2);
+    assert_eq!(disk(&inner).intact_cache_hits(), 1);
+
+    // 4. Removing another block (advances removal_epoch) AND inserting an unrelated
+    //    block must NOT invalidate the negative witness hit while kv_keys[1] is absent.
+    let epoch_before = mgr.removal_epoch().unwrap();
+    assert!(mgr.remove(&kv_keys[2]));
+    assert!(mgr.removal_epoch().is_some_and(|e| e > epoch_before));
+    let mut unrelated = saved_kv1.clone();
+    unrelated.key =
+        mlx_paged_attn::ColdCacheKey::chain(ColdGroup::Kv, fp, None, &[99; 16], &[], 7, 0);
+    assert!(mgr.enqueue(unrelated).unwrap());
+    assert!(mgr.drain(Duration::from_secs(5)));
+
+    assert!(!disk(&inner).entry_ssd_intact(entry));
+    assert_eq!(disk(&inner).intact_cache_misses(), 2);
+    assert_eq!(disk(&inner).intact_cache_hits(), 2);
+
+    // 5. Re-inserting kv_keys[1] evicts the old witness and re-verifies:
+    //    kv_keys[2] is still absent, so misses increments and kv_keys[2] becomes the new witness.
+    assert!(mgr.enqueue(saved_kv1).unwrap());
+    assert!(mgr.drain(Duration::from_secs(5)));
+    assert!(!disk(&inner).entry_ssd_intact(entry));
+    assert_eq!(disk(&inner).intact_cache_misses(), 3);
+    assert_eq!(disk(&inner).intact_cache_hits(), 2);
+
+    // Subsequent probe hits on the new witness (Kv, kv_keys[2]).
+    assert!(!disk(&inner).entry_ssd_intact(entry));
+    assert_eq!(disk(&inner).intact_cache_misses(), 3);
+    assert_eq!(disk(&inner).intact_cache_hits(), 3);
+
+    // 6. Re-inserting kv_keys[2] restores the full chain: next probe re-verifies
+    //    and returns true, repopulating the positive intact cache.
+    assert!(mgr.enqueue(saved_kv2).unwrap());
+    assert!(mgr.drain(Duration::from_secs(5)));
+    assert!(disk(&inner).entry_ssd_intact(entry));
+    assert_eq!(disk(&inner).intact_cache_misses(), 4);
+    assert_eq!(disk(&inner).intact_cache_hits(), 3);
+
+    assert!(disk(&inner).entry_ssd_intact(entry));
+    assert_eq!(disk(&inner).intact_cache_misses(), 4);
+    assert_eq!(disk(&inner).intact_cache_hits(), 4);
+}
+
+/// Dedicated read staging buffer: an SSD state restore (`read_state`) must NOT
+/// stall up to `SLOT_WAIT` (2 s) or fail with `Busy` while the background state
+/// writer is holding the write lane's single `staging` buffer in flight.
+#[test]
+fn read_state_does_not_stall_behind_inflight_state_write() {
+    let _host = memory::scoped_fixture_host();
+    let root = Root::new();
+    let mut inner = on_disk_with(reuse_inner(), &root, "fixture", (64, 0));
+    disk_mut(&mut inner).delay = Duration::ZERO;
+
+    // 1. Persist Turn 1's state at row 96 to SSD and demote it to disk-only.
+    let a = prompt(100, 1);
+    turn(&mut inner, 1, &a);
+    finish(&mut inner);
+    settle(&mut inner);
+    let first_id = entry_at(&inner, 96).id();
+    assert!(prefix_state::durable(entry_at(&inner, 96)));
+    assert_eq!(disk(&inner).encoded, 1);
+    inner.prefix_states.release(first_id);
+    let demoted = inner
+        .prefix_states
+        .store
+        .get(first_id)
+        .expect("durable state must remain disk-only after RAM release");
+    assert!(demoted.ram().is_none() && demoted.disk().is_some());
+
+    // 2. Stall the writer and trigger Turn 2's state write so it claims the
+    //    write lane's `self.lane.staging` buffer in flight.
+    let release = stall_writer(&inner);
+    turn(&mut inner, 2, &prompt(100, 2));
+    finish(&mut inner);
+    assert_eq!(
+        disk(&inner).encoded,
+        2,
+        "Turn 2 must claim the write staging buffer while the writer is stalled"
+    );
+
+    // 3. Follow-up on Turn 1's prefix must read from SSD via the dedicated read
+    //    buffer immediately (far below SLOT_WAIT = 2 s) and match cold logits.
+    let b = fork(&a, 98, 110, 3);
+    let started = Instant::now();
+    let (cached, logits) = turn(&mut inner, 3, &b);
+    let elapsed = started.elapsed();
+    assert_eq!(
+        cached, 96,
+        "SSD restore must succeed while a background state write holds staging"
+    );
+    assert_eq!(count(&inner.telemetry.disk_restored), 1);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "read_state stalled behind in-flight writer for {elapsed:?} (SLOT_WAIT is 2s)"
+    );
+    assert_eq!(logits, cold_logits_on(reuse_inner(), &b));
+
+    release.send(()).unwrap();
+    finish(&mut inner);
+    settle(&mut inner);
+}

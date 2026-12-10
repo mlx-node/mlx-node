@@ -292,9 +292,11 @@ impl Decoder {
         norm: &MxArray,
         state: &MxArray,
         t: i64,
+        i: usize,
         p: &str,
         g: &str,
         cache: &mut LayerCache,
+        ckpt: Option<(usize, MxArray)>,
     ) -> Result<Option<MxArray>> {
         let c = self.config.clone();
         if super::super::super::cuda_qwen4_fast_enabled()
@@ -305,6 +307,105 @@ impl Decoder {
         {
             let tiled_heads = self.gguf();
             let sigmoid_gate = c.output_gate_type == "sigmoid";
+            let eps = c.rms_norm_eps as f32;
+            if let Some((r, ckpt_hist)) = ckpt {
+                let t_usize = t as usize;
+                let cuda_cap = if r > 0 && r < t_usize {
+                    if r.is_multiple_of(64) || t_usize < 64 {
+                        let Ok(cap_i32) = i32::try_from(r) else {
+                            return Ok(None);
+                        };
+                        crate::kernels::gdn::prefill_chain_gated_cap_with_gate(
+                            q,
+                            k,
+                            v,
+                            decay,
+                            beta,
+                            state,
+                            z,
+                            norm,
+                            eps,
+                            tiled_heads,
+                            sigmoid_gate,
+                            cap_i32,
+                        )?
+                    } else {
+                        // Keep Tensor-Core FLA64 active when `r % 64 != 0 && t >= 64`
+                        // by splitting only the GDN recurrence along axis 1 (no extra
+                        // projections, MoE, QSA, or PLE work).
+                        let run_slice =
+                            |start: i64, end: i64, st: &MxArray| -> Result<Option<(MxArray, MxArray)>> {
+                                let len = (end - start) as usize;
+                                let qs = q.slice_axis(1, start, end)?;
+                                let ks = k.slice_axis(1, start, end)?;
+                                let vs = v.slice_axis(1, start, end)?;
+                                let gs = decay.slice_axis(1, start, end)?;
+                                let bs = beta.slice_axis(1, start, end)?;
+                                let zs = z.slice_axis(1, start, end)?;
+                                if len <= 16 {
+                                    crate::kernels::gdn::fused_step_with_gate(
+                                        &qs,
+                                        &ks,
+                                        &vs,
+                                        &gs,
+                                        &bs,
+                                        st,
+                                        &zs,
+                                        norm,
+                                        eps,
+                                        tiled_heads,
+                                        sigmoid_gate,
+                                        None,
+                                    )
+                                } else {
+                                    crate::kernels::gdn::prefill_chain_gated_with_gate(
+                                        &qs,
+                                        &ks,
+                                        &vs,
+                                        &gs,
+                                        &bs,
+                                        st,
+                                        &zs,
+                                        norm,
+                                        eps,
+                                        tiled_heads,
+                                        sigmoid_gate,
+                                    )
+                                }
+                            };
+                        let r_i64 = r as i64;
+                        if let Some((y1, ckpt_state)) = run_slice(0, r_i64, state)?
+                            && let Some((y2, next_state)) = run_slice(r_i64, t, &ckpt_state)?
+                        {
+                            let out = MxArray::concatenate_many(vec![&y1, &y2], Some(1))?;
+                            Some((out, next_state, ckpt_state))
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some((out, next_state, ckpt_state)) = cuda_cap {
+                    self.submit_state(
+                        &[&next_state, &ckpt_state, &ckpt_hist],
+                        "qwen4::batch::recurrent_state",
+                    )?;
+                    cache.recurrent = Some(next_state);
+                    if let Some((_, ckpt_caches)) = &mut self.prefill_ckpt {
+                        ckpt_caches[i].recurrent = Some(ckpt_state);
+                        ckpt_caches[i].conv = Some(ckpt_hist);
+                    }
+                    return self
+                        .linear(
+                            &out,
+                            &format!("{p}.out_proj.weight"),
+                            &format!("{g}.ssm_out.weight"),
+                        )
+                        .map(Some);
+                }
+                return Ok(None);
+            }
             let cuda_out = if t <= 16 {
                 crate::kernels::gdn::fused_step_with_gate(
                     q,
@@ -315,7 +416,7 @@ impl Decoder {
                     state,
                     z,
                     norm,
-                    c.rms_norm_eps as f32,
+                    eps,
                     tiled_heads,
                     sigmoid_gate,
                     None,
@@ -330,7 +431,7 @@ impl Decoder {
                     state,
                     z,
                     norm,
-                    c.rms_norm_eps as f32,
+                    eps,
                     tiled_heads,
                     sigmoid_gate,
                 )?

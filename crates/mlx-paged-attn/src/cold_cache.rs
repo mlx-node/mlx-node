@@ -3047,6 +3047,22 @@ impl ColdCacheManager {
             .unwrap_or(false)
     }
 
+    /// Single-lock batch equivalent of calling [`Self::contains_in`] on every
+    /// key in `keys` under `group`, returning `None` if the index lock is
+    /// poisoned.
+    pub fn contains_many_in(&self, group: ColdGroup, keys: &[ColdCacheKey]) -> Option<Vec<bool>> {
+        self.shared.index.lock().ok().map(|index| {
+            keys.iter()
+                .map(|key| {
+                    index
+                        .entries
+                        .get(key)
+                        .is_some_and(|entry| entry.group == group)
+                })
+                .collect()
+        })
+    }
+
     /// Monotonic counter incremented whenever any entry is removed from the
     /// in-memory index (or replaced under a different [`ColdGroup`]).
     ///
@@ -3063,6 +3079,35 @@ impl ColdCacheManager {
     }
 
     /// Single-lock batch equivalent of calling [`Self::contains_in`] on every
+    /// `(group, keys)` pair, returning `Some((first_missing, removal_epoch))`
+    /// observed atomically under the same index lock acquisition, or `None` if
+    /// the index lock is poisoned.
+    ///
+    /// When `first_missing` is `None`, every key in every group is present;
+    /// when `Some((group, key))`, that pair is the exact first missing witness.
+    pub fn contains_all_groups_witness(
+        &self,
+        groups: &[(ColdGroup, &[ColdCacheKey])],
+    ) -> Option<(Option<(ColdGroup, ColdCacheKey)>, u64)> {
+        self.shared.index.lock().ok().map(|index| {
+            let mut first_missing = None;
+            'outer: for &(group, keys) in groups {
+                for &key in keys {
+                    if !index
+                        .entries
+                        .get(&key)
+                        .is_some_and(|entry| entry.group == group)
+                    {
+                        first_missing = Some((group, key));
+                        break 'outer;
+                    }
+                }
+            }
+            (first_missing, index.removal_epoch)
+        })
+    }
+
+    /// Single-lock batch equivalent of calling [`Self::contains_in`] on every
     /// `(group, keys)` pair, returning `Some((all_present, removal_epoch))`
     /// observed atomically under the same index lock acquisition, or `None` if
     /// the index lock is poisoned.
@@ -3070,17 +3115,8 @@ impl ColdCacheManager {
         &self,
         groups: &[(ColdGroup, &[ColdCacheKey])],
     ) -> Option<(bool, u64)> {
-        self.shared.index.lock().ok().map(|index| {
-            let all_present = groups.iter().all(|&(group, keys)| {
-                keys.iter().all(|key| {
-                    index
-                        .entries
-                        .get(key)
-                        .is_some_and(|entry| entry.group == group)
-                })
-            });
-            (all_present, index.removal_epoch)
-        })
+        self.contains_all_groups_witness(groups)
+            .map(|(missing, epoch)| (missing.is_none(), epoch))
     }
 
     /// Capture one pinned physical block from Metal, then enqueue only the
@@ -14684,6 +14720,93 @@ mod tests {
                 (ColdGroup::HybridDraft, &[draft_key][..]),
             ]),
             Some((true, 1))
+        );
+
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn contains_all_groups_witness_and_contains_many_in_check_groups_atomically() {
+        let root = temp_root("contains-witness-many");
+        let manager = ColdCacheManager::open_at(root.clone(), GIB, 0, 4).unwrap();
+        let fp = fingerprint();
+        let state_key =
+            ColdCacheKey::chain(ColdGroup::DFlash2State, fp, None, &[1, 2, 3, 4], &[], 0, 0);
+        let kv1 = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &[1, 2, 3, 4], &[], 0, 0);
+        let kv2 = ColdCacheKey::chain(ColdGroup::Kv, fp, Some(kv1), &[5, 6, 7, 8], &[], 0, 1);
+        let missing_kv =
+            ColdCacheKey::chain(ColdGroup::Kv, fp, Some(kv2), &[9, 10, 11, 12], &[], 0, 2);
+        let draft_key =
+            ColdCacheKey::chain(ColdGroup::HybridDraft, fp, None, &[1, 2, 3, 4], &[], 0, 0);
+
+        let (tx, rx) = mpsc::channel();
+        manager
+            .enqueue_state(state_object(state_key, vec![16]), MakeRoom::Evict, tx)
+            .unwrap();
+        assert!(matches!(
+            landed(&rx),
+            Landed::State { key, ok: true, .. } if key == state_key
+        ));
+        assert!(manager.enqueue(block(kv1)).unwrap());
+        assert!(manager.enqueue(block(kv2)).unwrap());
+        assert!(
+            manager
+                .enqueue_sidecar(sidecar(draft_key, ColdGroup::HybridDraft))
+                .unwrap()
+        );
+        assert!(manager.drain(Duration::from_secs(5)));
+
+        // All present -> witness is None.
+        assert_eq!(
+            manager.contains_all_groups_witness(&[
+                (ColdGroup::DFlash2State, &[state_key][..]),
+                (ColdGroup::Kv, &[kv1, kv2][..]),
+                (ColdGroup::HybridDraft, &[draft_key][..]),
+            ]),
+            Some((None, 0))
+        );
+        // Wrong group must report exact (group, key) witness even though key exists elsewhere.
+        assert_eq!(
+            manager.contains_all_groups_witness(&[
+                (ColdGroup::DFlash2State, &[state_key][..]),
+                (ColdGroup::Kv, &[kv1, draft_key, missing_kv][..]),
+            ]),
+            Some((Some((ColdGroup::Kv, draft_key)), 0))
+        );
+        // First missing key in order is reported as witness.
+        assert_eq!(
+            manager.contains_all_groups_witness(&[
+                (ColdGroup::DFlash2State, &[state_key][..]),
+                (ColdGroup::Kv, &[kv1, missing_kv, kv2][..]),
+            ]),
+            Some((Some((ColdGroup::Kv, missing_kv)), 0))
+        );
+
+        // `contains_many_in` returns per-key booleans respecting group isolation.
+        assert_eq!(
+            manager.contains_many_in(ColdGroup::Kv, &[kv1, missing_kv, kv2, draft_key]),
+            Some(vec![true, false, true, false])
+        );
+        assert_eq!(
+            manager.contains_many_in(ColdGroup::HybridDraft, &[draft_key, kv1]),
+            Some(vec![true, false])
+        );
+        assert_eq!(manager.contains_many_in(ColdGroup::Kv, &[]), Some(vec![]));
+
+        // Removal advances removal_epoch and surfaces removed key as witness.
+        assert!(manager.remove(&kv2));
+        assert_eq!(
+            manager.contains_all_groups_witness(&[
+                (ColdGroup::DFlash2State, &[state_key][..]),
+                (ColdGroup::Kv, &[kv1, kv2][..]),
+                (ColdGroup::HybridDraft, &[draft_key][..]),
+            ]),
+            Some((Some((ColdGroup::Kv, kv2)), 1))
+        );
+        assert_eq!(
+            manager.contains_many_in(ColdGroup::Kv, &[kv1, kv2]),
+            Some(vec![true, false])
         );
 
         drop(manager);

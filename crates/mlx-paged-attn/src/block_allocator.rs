@@ -67,14 +67,155 @@
 //!   xxhash with a fixed seed (vLLM's default).
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Fast, zero-dependency integer hasher for `u32` / `u64` keys in
+/// [`BlockAllocator`].
+///
+/// Prefix-cache keys are already 64-bit SipHash-1-3 digests from
+/// [`crate::hash_tokens`]; re-hashing them with `std`'s SipHash-1-3 adds
+/// ~25 cycles to every lookup. Multiplying by the 64-bit FxHash odd constant
+/// and folding the top 32 bits into the low 32 bits is a 2-cycle bijection on
+/// `u64` that preserves full entropy on pre-hashed keys while spreading
+/// sequential or aligned keys (block IDs and unit-test fixtures) across both
+/// hashbrown's low bucket bits and top-7-bit SIMD control tags.
+#[derive(Default)]
+struct FastIntHasher {
+    state: u64,
+}
+
+impl FastIntHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+}
+
+impl Hasher for FastIntHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut buf = [0u8; 8];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_ne_bytes(buf));
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(u64::from(value));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.state = (self.state.rotate_left(5) ^ value).wrapping_mul(Self::K);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state ^ (self.state >> 32)
+    }
+}
+
+type FastIntBuildHasher = BuildHasherDefault<FastIntHasher>;
+type FastIntMap<K, V> = HashMap<K, V, FastIntBuildHasher>;
+type FastIntSet<K> = HashSet<K, FastIntBuildHasher>;
 
 /// Global epoch bumped whenever any [`PhysicalBlock`]'s `ref_count` crosses the
 /// cache-only boundary (`ref_count == 1`), i.e. transitions `0 <-> 1` or
 /// `1 <-> 2`. Catches external `Arc<PhysicalBlock>` pins such as `cold_cache.rs`
 /// without false invalidations on `2 <-> 3`+ transitions or struct bloat.
 static BLOCK_REF_ONE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Batches [`BLOCK_REF_ONE_EPOCH`] invalidations across multiple
+/// [`PhysicalBlock`] increments.
+///
+/// Performs at most one `SeqCst` pre-bump immediately before the first block in
+/// the batch that observes `ref_count <= 1`, and at most one `SeqCst` post-bump
+/// on [`Self::finish`] (or [`Drop`] on unwind) if any block actually crossed
+/// the cache-only boundary (`prev <= 1`, i.e. `0 -> 1` or `1 -> 2`). If every
+/// block in the batch already had `ref_count >= 2`, `BLOCK_REF_ONE_EPOCH` is
+/// untouched (zero false invalidations).
+struct IncrefBatchGuard {
+    pre_bumped: bool,
+    crossed_ref_one: bool,
+}
+
+impl IncrefBatchGuard {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            pre_bumped: false,
+            crossed_ref_one: false,
+        }
+    }
+
+    #[inline]
+    fn incref(&mut self, block: &PhysicalBlock) {
+        if !self.pre_bumped && block.ref_count.load(Ordering::SeqCst) <= 1 {
+            BLOCK_REF_ONE_EPOCH.fetch_add(1, Ordering::SeqCst);
+            self.pre_bumped = true;
+        }
+        if block.ref_count.fetch_add(1, Ordering::SeqCst) <= 1 {
+            self.crossed_ref_one = true;
+        }
+    }
+
+    #[inline]
+    fn finish(mut self) {
+        if self.crossed_ref_one {
+            self.crossed_ref_one = false;
+            BLOCK_REF_ONE_EPOCH.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for IncrefBatchGuard {
+    fn drop(&mut self) {
+        if self.crossed_ref_one {
+            BLOCK_REF_ONE_EPOCH.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Batches [`BLOCK_REF_ONE_EPOCH`] post-bump invalidations across multiple
+/// [`PhysicalBlock`] decrements.
+struct DecrefBatchGuard {
+    crossed_ref_one: bool,
+}
+
+impl DecrefBatchGuard {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            crossed_ref_one: false,
+        }
+    }
+
+    #[inline]
+    fn decref(&mut self, block: &PhysicalBlock) -> bool {
+        let prev = block.ref_count.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 || prev == 2 {
+            self.crossed_ref_one = true;
+        }
+        prev == 1
+    }
+
+    #[inline]
+    fn finish(mut self) {
+        if self.crossed_ref_one {
+            self.crossed_ref_one = false;
+            BLOCK_REF_ONE_EPOCH.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for DecrefBatchGuard {
+    fn drop(&mut self) {
+        if self.crossed_ref_one {
+            BLOCK_REF_ONE_EPOCH.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
 
 use crate::prefix_registry::{PrefixKeys, hash_block};
 use crate::recency::CacheRecency;
@@ -115,6 +256,17 @@ impl PhysicalBlock {
         }
     }
 
+    /// Increment the reference count of every block in `blocks`, batching
+    /// [`BLOCK_REF_ONE_EPOCH`] invalidations to at most one pre-bump and one
+    /// post-bump across the entire slice.
+    pub fn incref_batch(blocks: &[Arc<PhysicalBlock>]) {
+        let mut batch = IncrefBatchGuard::new();
+        for block in blocks {
+            batch.incref(block);
+        }
+        batch.finish();
+    }
+
     /// Decrement the reference count, returns true if it reached zero
     pub fn decref(&self) -> bool {
         let prev = self.ref_count.fetch_sub(1, Ordering::SeqCst);
@@ -140,7 +292,7 @@ pub struct BlockAllocator {
     free_blocks: VecDeque<u32>,
 
     /// All allocated blocks (block_id -> block)
-    allocated: HashMap<u32, Arc<PhysicalBlock>>,
+    allocated: FastIntMap<u32, Arc<PhysicalBlock>>,
 
     /// Current number of blocks in the pool. [`Self::grow_by`] can raise
     /// this up to `max_num_blocks`.
@@ -156,28 +308,27 @@ pub struct BlockAllocator {
     /// Block size in tokens
     block_size: u32,
 
-    /// Prefix cache: hash -> block for reuse
-    prefix_cache: HashMap<u64, Arc<PhysicalBlock>>,
-
-    /// Prefix-cache block identity metadata for entries registered
-    /// through `cache_full_blocks`.
+    /// Prefix cache: hash -> cached block + optional verified identity metadata.
     ///
-    /// Direct `register_prefix` callers do not provide enough context to
-    /// populate this table, so absence means "unknown" rather than
-    /// "matching". The metadata lets a cold-prefill replay skip an
+    /// Storing the block handle and its [`PrefixCacheBlockIdentity`] together
+    /// under one [`FastIntHasher`] table turns every hot prefix-lookup step
+    /// into a single hash probe and single cache-line fetch. Direct
+    /// `register_prefix` callers leave `identity: None` ("unknown" rather than
+    /// "matching"); `cache_full_blocks*` and `publish_restored_prefix*`
+    /// populate `identity: Some(...)` so cold-prefill replays can skip an
     /// already-cached leading prefix while still rejecting true hash
     /// collisions.
-    prefix_cache_identities: HashMap<u64, PrefixCacheBlockIdentity>,
+    prefix_cache: FastIntMap<u64, CachedPrefixBlock>,
 
     /// Reverse mapping: block_id -> hash (for cleanup during free)
-    block_hashes: HashMap<u32, u64>,
+    block_hashes: FastIntMap<u32, u64>,
 
     /// The clock every stamp comes from. Shared with the owner's other
     /// caches when built with [`BlockAllocator::with_recency`].
     recency: Arc<CacheRecency>,
 
     /// Cached hash -> last use.
-    stamps: HashMap<u64, u64>,
+    stamps: FastIntMap<u64, u64>,
 
     /// `(stamp, hash)` of every cached hash with no `child_count` row. Held
     /// leaves stay here and are skipped when a take scans.
@@ -186,18 +337,18 @@ pub struct BlockAllocator {
     /// Parent hash -> number of cached identities naming it. A row exists
     /// only while its count is above 0; a forgotten parent keeps its row
     /// while cached children still name it.
-    child_count: HashMap<u64, u32>,
+    child_count: FastIntMap<u64, u32>,
 
     /// Hashes a state needs: their chains are never taken.
-    state_marks: HashSet<u64>,
+    state_marks: FastIntSet<u64>,
 
-    /// Monotonic epoch bumped whenever `prefix_cache` or `prefix_cache_identities`
+    /// Monotonic epoch bumped whenever `prefix_cache` or any cached identity
     /// mutates.
     prefix_cache_epoch: u64,
 
     /// Monotonic non-zero epoch bumped whenever a cached prefix entry or its
-    /// identity is removed, replaced, or moved (`forget`, `drop_identity`,
-    /// `purge_prefix_cache`, or `compact_for_shrink`). Normal new insertions
+    /// identity is removed, replaced, or moved (`forget`,
+    /// `purge_prefix_cache`, or `apply_shrink`). Normal new insertions
     /// do NOT bump this epoch so concurrent lanes extending their own tails
     /// preserve each other's O(1) incremental chain cursors.
     prefix_cache_removal_epoch: u64,
@@ -220,6 +371,12 @@ struct TelemetryCache {
     ref_epoch: u64,
     reusable: u32,
     evictable: u32,
+}
+
+#[derive(Debug)]
+struct CachedPrefixBlock {
+    block: Arc<PhysicalBlock>,
+    identity: Option<PrefixCacheBlockIdentity>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -248,6 +405,7 @@ impl PrefixCacheBlockIdentity {
         }
     }
 
+    #[inline]
     fn matches(
         &self,
         token_ids: &[u32],
@@ -256,11 +414,11 @@ impl PrefixCacheBlockIdentity {
         cache_salt: u64,
         block_index: usize,
     ) -> bool {
-        self.token_ids.as_slice() == token_ids
-            && self.parent_hash == parent_hash
-            && self.extra_keys.as_slice() == extra_keys
-            && self.cache_salt == cache_salt
+        self.parent_hash == parent_hash
             && self.block_index == block_index
+            && self.cache_salt == cache_salt
+            && self.token_ids.as_slice() == token_ids
+            && self.extra_keys.as_slice() == extra_keys
     }
 }
 
@@ -330,18 +488,20 @@ impl BlockAllocator {
 
         Self {
             free_blocks,
-            allocated: HashMap::with_capacity(num_blocks as usize),
+            allocated: FastIntMap::with_capacity_and_hasher(
+                num_blocks as usize,
+                FastIntBuildHasher::default(),
+            ),
             num_blocks,
             max_num_blocks,
             block_size,
-            prefix_cache: HashMap::new(),
-            prefix_cache_identities: HashMap::new(),
-            block_hashes: HashMap::new(),
+            prefix_cache: FastIntMap::default(),
+            block_hashes: FastIntMap::default(),
             recency,
-            stamps: HashMap::new(),
+            stamps: FastIntMap::default(),
             leaves: BTreeSet::new(),
-            child_count: HashMap::new(),
-            state_marks: HashSet::new(),
+            child_count: FastIntMap::default(),
+            state_marks: FastIntSet::default(),
             prefix_cache_epoch: 0,
             prefix_cache_removal_epoch: 1,
             state_marks_epoch: 0,
@@ -358,13 +518,15 @@ impl BlockAllocator {
 
     /// The block the prefix cache holds under `hash`.
     pub fn cached_block(&self, hash: u64) -> Option<Arc<PhysicalBlock>> {
-        self.prefix_cache.get(&hash).cloned()
+        self.prefix_cache
+            .get(&hash)
+            .map(|entry| Arc::clone(&entry.block))
     }
 
     fn ref_count_of(&self, hash: u64) -> Option<u32> {
         self.prefix_cache
             .get(&hash)
-            .map(|block| block.get_ref_count())
+            .map(|entry| entry.block.get_ref_count())
     }
 
     /// Give `hash` a stamp from the clock and re-key its leaf entry.
@@ -416,17 +578,6 @@ impl BlockAllocator {
         }
     }
 
-    /// Drop `hash`'s identity and unlink it from its parent.
-    fn drop_identity(&mut self, hash: u64, stamp: Option<u64>) {
-        if let Some(identity) = self.prefix_cache_identities.remove(&hash) {
-            self.prefix_cache_epoch = self.prefix_cache_epoch.wrapping_add(1);
-            self.bump_prefix_cache_removal_epoch();
-            if identity.parent_hash != 0 {
-                self.unlink_child(identity.parent_hash, stamp);
-            }
-        }
-    }
-
     fn bump_prefix_cache_removal_epoch(&mut self) {
         self.prefix_cache_removal_epoch = self.prefix_cache_removal_epoch.wrapping_add(1).max(1);
     }
@@ -439,22 +590,27 @@ impl BlockAllocator {
     /// The one remover of a cached hash's bookkeeping. It leaves the
     /// block's ref count and `allocated` to the caller.
     fn forget(&mut self, hash: u64) -> Option<Arc<PhysicalBlock>> {
-        let block = self.prefix_cache.remove(&hash);
-        if block.is_some() {
+        let entry = self.prefix_cache.remove(&hash);
+        if entry.is_some() {
             self.prefix_cache_epoch = self.prefix_cache_epoch.wrapping_add(1);
             self.bump_prefix_cache_removal_epoch();
         }
-        if let Some(block) = &block
-            && self.block_hashes.get(&block.block_id) == Some(&hash)
+        if let Some(entry) = &entry
+            && self.block_hashes.get(&entry.block.block_id) == Some(&hash)
         {
-            self.block_hashes.remove(&block.block_id);
+            self.block_hashes.remove(&entry.block.block_id);
         }
         let stamp = self.stamps.remove(&hash);
         if let Some(stamp) = stamp {
             self.leaves.remove(&(stamp, hash));
         }
-        self.drop_identity(hash, stamp);
-        block
+        let entry = entry?;
+        if let Some(identity) = entry.identity
+            && identity.parent_hash != 0
+        {
+            self.unlink_child(identity.parent_hash, stamp);
+        }
+        Some(entry.block)
     }
 
     /// Marks and every cached ancestor of a mark.
@@ -468,7 +624,11 @@ impl BlockAllocator {
         for mark in marks {
             let mut hash = mark;
             while closure.insert(hash) {
-                let Some(identity) = self.prefix_cache_identities.get(&hash) else {
+                let Some(identity) = self
+                    .prefix_cache
+                    .get(&hash)
+                    .and_then(|entry| entry.identity.as_ref())
+                else {
                     break;
                 };
                 let parent = identity.parent_hash;
@@ -509,7 +669,11 @@ impl BlockAllocator {
                     if let Some(&known) = memo.get(&at) {
                         break known;
                     }
-                    let Some(identity) = self.prefix_cache_identities.get(&at) else {
+                    let Some(identity) = self
+                        .prefix_cache
+                        .get(&at)
+                        .and_then(|entry| entry.identity.as_ref())
+                    else {
                         break false;
                     };
                     let start = identity
@@ -547,15 +711,15 @@ impl BlockAllocator {
         let closure = self.marked_closure();
         self.prefix_cache
             .iter()
-            .filter(|(hash, block)| {
-                block.get_ref_count() == 1
+            .filter(|(hash, entry)| {
+                entry.block.get_ref_count() == 1
                     && self.child_count.contains_key(hash)
                     && !closure.contains(hash)
             })
-            .map(|(&hash, _)| {
-                let depth = self
-                    .prefix_cache_identities
-                    .get(&hash)
+            .map(|(&hash, entry)| {
+                let depth = entry
+                    .identity
+                    .as_ref()
                     .map_or(0, |identity| identity.block_index);
                 let stamp = self.stamps.get(&hash).copied().unwrap_or(0);
                 (
@@ -706,7 +870,11 @@ impl BlockAllocator {
         let mut covered = HashSet::new();
         for &mark in &self.state_marks {
             let mut hash = mark;
-            while let Some(identity) = self.prefix_cache_identities.get(&hash) {
+            while let Some(identity) = self
+                .prefix_cache
+                .get(&hash)
+                .and_then(|entry| entry.identity.as_ref())
+            {
                 let parent = identity.parent_hash;
                 if parent == 0
                     || !self.prefix_cache.contains_key(&parent)
@@ -728,14 +896,17 @@ impl BlockAllocator {
     fn chain_has_cache_only(&self, mark: u64) -> bool {
         let mut hash = mark;
         loop {
-            if self.is_cache_only(hash) {
+            let Some(entry) = self.prefix_cache.get(&hash) else {
+                return false;
+            };
+            if entry.block.get_ref_count() == 1 {
                 return true;
             }
-            let Some(identity) = self.prefix_cache_identities.get(&hash) else {
+            let Some(identity) = entry.identity.as_ref() else {
                 return false;
             };
             let parent = identity.parent_hash;
-            if parent == 0 || !self.prefix_cache.contains_key(&parent) {
+            if parent == 0 {
                 return false;
             }
             hash = parent;
@@ -751,8 +922,8 @@ impl BlockAllocator {
         let closure = self.marked_closure();
         let mut outside = 0;
         let mut inside = 0;
-        for (hash, block) in &self.prefix_cache {
-            if block.get_ref_count() != 1 || !block_ids.contains(&block.block_id) {
+        for (hash, entry) in &self.prefix_cache {
+            if entry.block.get_ref_count() != 1 || !block_ids.contains(&entry.block.block_id) {
                 continue;
             }
             if closure.contains(hash) {
@@ -866,7 +1037,7 @@ impl BlockAllocator {
             .block_hashes
             .get(&block_id)
             .and_then(|hash| self.prefix_cache.get(hash))
-            .is_some_and(|cached| cached.block_id == block_id);
+            .is_some_and(|cached| cached.block.block_id == block_id);
         if left == 0 {
             SlotUse::Free
         } else if cached && left == 1 {
@@ -902,8 +1073,37 @@ impl BlockAllocator {
     /// request end; a kept table releases after its turn end and in any
     /// order, so the max of the turn ends gives the same stamp.
     pub fn free_at(&mut self, block: Arc<PhysicalBlock>, at: Option<u64>) {
+        let mut batch = DecrefBatchGuard::new();
+        self.free_ref_at_with_batch(&block, at, &mut batch);
+        batch.finish();
+    }
+
+    /// Release a batch of borrowed block references with the same `at` stamp,
+    /// amortizing [`BLOCK_REF_ONE_EPOCH`] invalidation to at most one `SeqCst`
+    /// bump across the entire batch.
+    pub fn free_batch_at<'a>(
+        &mut self,
+        blocks: impl IntoIterator<Item = &'a PhysicalBlock>,
+        at: Option<u64>,
+    ) -> u32 {
+        let mut batch = DecrefBatchGuard::new();
+        let mut count = 0u32;
+        for block in blocks {
+            self.free_ref_at_with_batch(block, at, &mut batch);
+            count += 1;
+        }
+        batch.finish();
+        count
+    }
+
+    fn free_ref_at_with_batch(
+        &mut self,
+        block: &PhysicalBlock,
+        at: Option<u64>,
+        batch: &mut DecrefBatchGuard,
+    ) {
         let block_id = block.block_id;
-        if block.decref() {
+        if batch.decref(block) {
             self.allocated.remove(&block_id);
             if let Some(&hash) = self.block_hashes.get(&block_id) {
                 self.forget(hash);
@@ -919,7 +1119,7 @@ impl BlockAllocator {
             || self
                 .prefix_cache
                 .get(&hash)
-                .is_none_or(|cached| cached.block_id != block_id)
+                .is_none_or(|cached| cached.block.block_id != block_id)
         {
             return;
         }
@@ -949,7 +1149,6 @@ impl BlockAllocator {
     /// and can flip a greedy near-tie (observed on LFM2). Purging restores
     /// the documented "fully cold state" contract.
     pub fn purge_prefix_cache(&mut self) {
-        self.prefix_cache_identities.clear();
         self.stamps.clear();
         self.leaves.clear();
         self.child_count.clear();
@@ -958,13 +1157,15 @@ impl BlockAllocator {
         // prefix-cache entries (the register/free invariants), so it
         // empties exactly when the cache does.
         self.block_hashes.clear();
-        for (_hash, block) in self.prefix_cache.drain() {
-            if block.decref() {
-                let block_id = block.block_id;
+        let mut batch = DecrefBatchGuard::new();
+        for (_hash, entry) in self.prefix_cache.drain() {
+            if batch.decref(&entry.block) {
+                let block_id = entry.block.block_id;
                 self.allocated.remove(&block_id);
                 self.free_blocks.push_back(block_id);
             }
         }
+        batch.finish();
         self.prefix_cache_epoch = self.prefix_cache_epoch.wrapping_add(1);
         self.bump_prefix_cache_removal_epoch();
         self.state_marks_epoch = self.state_marks_epoch.wrapping_add(1);
@@ -1030,8 +1231,8 @@ impl BlockAllocator {
     /// producing a future `find_longest_cache_hit` return that mixes
     /// blocks across registration intents (silent KV corruption).
     pub(crate) fn register_prefix(&mut self, block: Arc<PhysicalBlock>, hash: u64) -> bool {
-        if let Some(existing_block) = self.prefix_cache.get(&hash)
-            && existing_block.block_id != block.block_id
+        if let Some(existing) = self.prefix_cache.get(&hash)
+            && existing.block.block_id != block.block_id
         {
             return false;
         }
@@ -1046,22 +1247,30 @@ impl BlockAllocator {
             let _ = block.decref();
         }
 
-        let is_new_insertion = !self.prefix_cache.contains_key(&hash);
         self.block_hashes.insert(block.block_id, hash);
-        if is_new_insertion {
+        if let Some(existing) = self.prefix_cache.get_mut(&hash) {
+            // Idempotent refresh (same block, same hash): preserve identity,
+            // existing logical reference, and stamp.
+            existing.block = block;
+        } else {
             // Direct register_prefix callers do not provide enough
             // identity material to verify future duplicate-hash attempts.
-            // cache_full_blocks repopulates this immediately after a
+            // cache_full_blocks repopulates `identity` immediately after a
             // successful insertion.
-            self.drop_identity(hash, None);
             block.incref();
             let stamp = self.recency.next();
             self.stamps.insert(hash, stamp);
             if !self.child_count.contains_key(&hash) {
                 self.leaves.insert((stamp, hash));
             }
+            self.prefix_cache.insert(
+                hash,
+                CachedPrefixBlock {
+                    block,
+                    identity: None,
+                },
+            );
         }
-        self.prefix_cache.insert(hash, block);
         self.prefix_cache_epoch = self.prefix_cache_epoch.wrapping_add(1);
         true
     }
@@ -1071,9 +1280,9 @@ impl BlockAllocator {
     /// Returns the cached block if found, incrementing its ref count. It
     /// stamps nothing: a walk stamps its tip once.
     pub(crate) fn lookup_prefix(&mut self, hash: u64) -> Option<Arc<PhysicalBlock>> {
-        let block = self.prefix_cache.get(&hash)?;
-        block.incref();
-        Some(Arc::clone(block))
+        let entry = self.prefix_cache.get(&hash)?;
+        entry.block.incref();
+        Some(Arc::clone(&entry.block))
     }
 
     fn prefix_identity_matches(
@@ -1085,26 +1294,11 @@ impl BlockAllocator {
         cache_salt: u64,
         block_index: usize,
     ) -> bool {
-        self.prefix_cache_identities
+        self.prefix_cache
             .get(&hash)
+            .and_then(|entry| entry.identity.as_ref())
             .is_some_and(|identity| {
                 identity.matches(token_ids, parent_hash, extra_keys, cache_salt, block_index)
-            })
-    }
-
-    fn prefix_identity_mismatches(
-        &self,
-        hash: u64,
-        token_ids: &[u32],
-        parent_hash: u64,
-        extra_keys: &[u64],
-        cache_salt: u64,
-        block_index: usize,
-    ) -> bool {
-        self.prefix_cache_identities
-            .get(&hash)
-            .is_some_and(|identity| {
-                !identity.matches(token_ids, parent_hash, extra_keys, cache_salt, block_index)
             })
     }
 
@@ -1117,16 +1311,20 @@ impl BlockAllocator {
         cache_salt: u64,
         block_index: usize,
     ) {
-        let old = self.prefix_cache_identities.insert(
-            hash,
-            PrefixCacheBlockIdentity::new(
-                token_ids,
-                parent_hash,
-                extra_keys,
-                cache_salt,
-                block_index,
-            ),
-        );
+        let Some(entry) = self.prefix_cache.get_mut(&hash) else {
+            debug_assert!(
+                false,
+                "remember_prefix_identity called for hash not in prefix_cache"
+            );
+            return;
+        };
+        let old = entry.identity.replace(PrefixCacheBlockIdentity::new(
+            token_ids,
+            parent_hash,
+            extra_keys,
+            cache_salt,
+            block_index,
+        ));
         let had_identity = old.is_some();
         let old_parent = old.map_or(0, |identity| identity.parent_hash);
         if had_identity && old_parent == parent_hash {
@@ -1274,6 +1472,7 @@ impl BlockAllocator {
             }
         };
         let mut blocks = Vec::with_capacity(num_full_blocks);
+        let mut incref_batch = IncrefBatchGuard::new();
         for (n, &block_hash) in hashes.iter().enumerate() {
             let start = n * block_size_us;
             let block_tokens = &token_ids[start..start + block_size_us];
@@ -1284,21 +1483,18 @@ impl BlockAllocator {
             let Some(extra_keys) = keys.get(n) else {
                 break;
             };
-            if self.prefix_identity_mismatches(
-                block_hash,
-                block_tokens,
-                parent_hash,
-                extra_keys,
-                cache_salt,
-                n,
-            ) {
+            let Some(entry) = self.prefix_cache.get(&block_hash) else {
+                break;
+            };
+            if let Some(identity) = entry.identity.as_ref()
+                && !identity.matches(block_tokens, parent_hash, extra_keys, cache_salt, n)
+            {
                 break;
             }
-            match self.lookup_prefix(block_hash) {
-                Some(block) => blocks.push(block),
-                None => break,
-            }
+            incref_batch.incref(&entry.block);
+            blocks.push(Arc::clone(&entry.block));
         }
+        incref_batch.finish();
         // A hit is Splash `Cache::lookup` (`KvCache::touch` on the tip) and
         // the attach after it (`KvCache::retainActive` on the chain's last
         // block only): ancestors keep their stamps.
@@ -1553,15 +1749,14 @@ impl BlockAllocator {
             let prev_keys = keys
                 .get(prev_idx)
                 .ok_or("missing per-block registration keys")?;
-            self.prefix_cache.contains_key(&prev_hash)
-                && self.prefix_identity_matches(
-                    prev_hash,
-                    prev_tokens,
-                    prev_parent,
-                    prev_keys,
-                    cache_salt,
-                    prev_idx,
-                )
+            self.prefix_identity_matches(
+                prev_hash,
+                prev_tokens,
+                prev_parent,
+                prev_keys,
+                cache_salt,
+                prev_idx,
+            )
         } else {
             false
         };
@@ -1686,9 +1881,9 @@ impl BlockAllocator {
                 *slot = SlotUse::Free;
             }
         }
-        for block in self.prefix_cache.values() {
-            if block.get_ref_count() == 1
-                && let Some(slot) = uses.get_mut(block.block_id as usize)
+        for entry in self.prefix_cache.values() {
+            if entry.block.get_ref_count() == 1
+                && let Some(slot) = uses.get_mut(entry.block.block_id as usize)
             {
                 *slot = SlotUse::CacheOnly;
             }
@@ -1741,8 +1936,8 @@ impl BlockAllocator {
     ) -> u32 {
         let mut uses = self.slot_uses();
         for hash in keep {
-            if let Some(block) = self.prefix_cache.get(hash)
-                && let Some(slot) = uses.get_mut(block.block_id as usize)
+            if let Some(entry) = self.prefix_cache.get(hash)
+                && let Some(slot) = uses.get_mut(entry.block.block_id as usize)
             {
                 *slot = SlotUse::Held;
             }
@@ -1820,7 +2015,17 @@ impl BlockAllocator {
             let block = Arc::new(PhysicalBlock::new(to));
             self.allocated.insert(to, Arc::clone(&block));
             self.block_hashes.insert(to, hash);
-            self.prefix_cache.insert(hash, block);
+            if let Some(entry) = self.prefix_cache.get_mut(&hash) {
+                entry.block = block;
+            } else {
+                self.prefix_cache.insert(
+                    hash,
+                    CachedPrefixBlock {
+                        block,
+                        identity: None,
+                    },
+                );
+            }
         }
         if !plan.moves.is_empty() {
             self.prefix_cache_epoch = self.prefix_cache_epoch.wrapping_add(1);
@@ -1860,15 +2065,15 @@ impl BlockAllocator {
             let count = self
                 .prefix_cache
                 .values()
-                .filter(|block| block.get_ref_count() == 1)
+                .filter(|entry| entry.block.get_ref_count() == 1)
                 .count() as u32;
             (count, count)
         } else {
             let closure = self.marked_closure();
             let mut reusable = 0u32;
             let mut evictable = 0u32;
-            for (hash, block) in &self.prefix_cache {
-                if block.get_ref_count() == 1 {
+            for (hash, entry) in &self.prefix_cache {
+                if entry.block.get_ref_count() == 1 {
                     reusable += 1;
                     if !closure.contains(hash) {
                         evictable += 1;
@@ -2041,32 +2246,26 @@ impl BlockAllocator {
             if !hashes.insert(registration.hash) || !block_ids.insert(registration.block.block_id) {
                 return Err("restored prefix batch contains duplicate hashes or blocks");
             }
-            if let Some(identity) = self.prefix_cache_identities.get(&registration.hash)
-                && !identity.matches(
-                    registration.token_ids,
-                    registration.parent_hash,
-                    registration.extra_keys,
-                    registration.cache_salt,
-                    registration.block_index,
-                )
-            {
-                return Ok(None);
-            }
-            if let Some(existing) = self.prefix_cache.get(&registration.hash)
-                && existing.block_id != registration.block.block_id
-            {
-                let verified = self.prefix_identity_matches(
-                    registration.hash,
-                    registration.token_ids,
-                    registration.parent_hash,
-                    registration.extra_keys,
-                    registration.cache_salt,
-                    registration.block_index,
-                );
-                if !verified {
+            if let Some(existing) = self.prefix_cache.get(&registration.hash) {
+                if let Some(identity) = existing.identity.as_ref()
+                    && !identity.matches(
+                        registration.token_ids,
+                        registration.parent_hash,
+                        registration.extra_keys,
+                        registration.cache_salt,
+                        registration.block_index,
+                    )
+                {
                     return Ok(None);
                 }
-                adopted[position] = true;
+                if existing.block.block_id != registration.block.block_id {
+                    // A non-None identity was already verified matching above;
+                    // absence of identity means unverified, so reject.
+                    if existing.identity.is_none() {
+                        return Ok(None);
+                    }
+                    adopted[position] = true;
+                }
             }
         }
 
@@ -2076,7 +2275,7 @@ impl BlockAllocator {
                 Some(
                     self.prefix_cache
                         .get(&registration.hash)
-                        .map(Arc::clone)
+                        .map(|entry| Arc::clone(&entry.block))
                         .ok_or("adopted prefix block left the cache during its publish")?,
                 )
             } else {
@@ -3229,10 +3428,15 @@ mod tests {
         let mut prefix_cache_before: Vec<(u64, u32, usize)> = allocator
             .prefix_cache
             .iter()
-            .map(|(&hash, block)| (hash, block.block_id, Arc::as_ptr(block) as usize))
+            .map(|(&hash, entry)| (hash, entry.block.block_id, Arc::as_ptr(&entry.block) as usize))
             .collect();
         prefix_cache_before.sort_unstable();
-        let identities_before = allocator.prefix_cache_identities.clone();
+        let mut identities_before: Vec<(u64, Option<PrefixCacheBlockIdentity>)> = allocator
+            .prefix_cache
+            .iter()
+            .map(|(&hash, entry)| (hash, entry.identity.clone()))
+            .collect();
+        identities_before.sort_by_key(|(hash, _)| *hash);
         let block_hashes_before = allocator.block_hashes.clone();
         let stamps_before = [allocator.block_stamp(h1), allocator.block_stamp(h2)];
         let mut allocated_before: Vec<(u32, usize)> = allocator
@@ -3254,9 +3458,15 @@ mod tests {
         let mut prefix_cache_after: Vec<(u64, u32, usize)> = allocator
             .prefix_cache
             .iter()
-            .map(|(&hash, block)| (hash, block.block_id, Arc::as_ptr(block) as usize))
+            .map(|(&hash, entry)| (hash, entry.block.block_id, Arc::as_ptr(&entry.block) as usize))
             .collect();
         prefix_cache_after.sort_unstable();
+        let mut identities_after: Vec<(u64, Option<PrefixCacheBlockIdentity>)> = allocator
+            .prefix_cache
+            .iter()
+            .map(|(&hash, entry)| (hash, entry.identity.clone()))
+            .collect();
+        identities_after.sort_by_key(|(hash, _)| *hash);
         let mut allocated_after: Vec<(u32, usize)> = allocator
             .allocated
             .iter()
@@ -3264,7 +3474,7 @@ mod tests {
             .collect();
         allocated_after.sort_unstable();
         assert_eq!(prefix_cache_after, prefix_cache_before);
-        assert_eq!(allocator.prefix_cache_identities, identities_before);
+        assert_eq!(identities_after, identities_before);
         assert_eq!(allocator.block_hashes, block_hashes_before);
         assert_eq!(
             [allocator.block_stamp(h1), allocator.block_stamp(h2)],
@@ -4472,8 +4682,8 @@ mod tests {
         let closure = allocator.marked_closure();
         let mut reusable = 0u32;
         let mut evictable = 0u32;
-        for (hash, block) in &allocator.prefix_cache {
-            if block.get_ref_count() == 1 {
+        for (hash, entry) in &allocator.prefix_cache {
+            if entry.block.get_ref_count() == 1 {
                 reusable += 1;
                 if !closure.contains(hash) {
                     evictable += 1;
@@ -4862,6 +5072,375 @@ mod tests {
 
         for b in blocks {
             allocator.free(b);
+        }
+    }
+
+    #[test]
+    fn merged_prefix_cache_preserves_identity_across_refresh_shrink_collision_and_eviction() {
+        let mut allocator = BlockAllocator::new(8, 8, 4);
+        let tokens: Vec<u32> = (100..112).collect();
+        let blocks: Vec<Arc<PhysicalBlock>> =
+            (0..3).map(|_| allocator.allocate().unwrap()).collect();
+        allocator
+            .cache_full_blocks(&tokens, &blocks, 4, &[7], 99)
+            .unwrap();
+        let hashes = chain_hashes(&tokens, 4, &[7], 99);
+
+        // Every block registered via `cache_full_blocks` stores its identity
+        // inline in `prefix_cache` and maintains parent `child_count` links.
+        for &h in &hashes {
+            let entry = allocator.prefix_cache.get(&h).expect("block cached");
+            assert!(entry.identity.is_some());
+        }
+        assert_eq!(allocator.child_count_rows(), 2);
+
+        // Direct `register_prefix` on a new hash leaves `identity: None`.
+        let direct = allocator.allocate().unwrap();
+        assert!(allocator.register_prefix(Arc::clone(&direct), 0xCAFE_BABE));
+        assert!(
+            allocator
+                .prefix_cache
+                .get(&0xCAFE_BABE)
+                .expect("direct entry cached")
+                .identity
+                .is_none()
+        );
+        allocator.free(direct);
+
+        // Idempotent refresh (same block, same hash) preserves `identity` and
+        // does not double-incref.
+        let ref_before = blocks[0].get_ref_count();
+        assert!(allocator.register_prefix(Arc::clone(&blocks[0]), hashes[0]));
+        assert_eq!(blocks[0].get_ref_count(), ref_before);
+        assert!(
+            allocator
+                .prefix_cache
+                .get(&hashes[0])
+                .expect("block 0 cached")
+                .identity
+                .is_some()
+        );
+
+        // Release request refs so blocks become cache-only, then shrink the
+        // tail while relocating a cache-only block: its inline identity must
+        // survive `apply_shrink`.
+        let moved_block_id = blocks[2].block_id;
+        for b in blocks {
+            allocator.free(b);
+        }
+        // Allocate and drop slot 0's free neighbor isn't needed; put a block
+        // at high slot 7 so shrinking to 4 must relocate it into a free slot.
+        let mut filler = Vec::new();
+        while allocator.num_free_blocks() > 0 {
+            filler.push(allocator.allocate().unwrap());
+        }
+        let high_block = filler.pop().unwrap();
+        assert_eq!(high_block.block_id, 7);
+        let high_tokens = [901u32, 902, 903, 904];
+        allocator
+            .cache_full_blocks(&high_tokens, &[Arc::clone(&high_block)], 4, &[], 0)
+            .unwrap();
+        let high_hash = chain_hashes(&high_tokens, 4, &[], 0)[0];
+        allocator.free(high_block);
+        // Free filler slots 4..6 (and keep a low slot? Wait: slots 0..3 are
+        // occupied by hashes[0..3] and direct, so free filler[0] = slot 4
+        // after evicting direct at slot 3 so slot 3 is free below cut=4?
+        // Actually free `filler` (slots 4..7 are free except 7), and free
+        // `direct` by forgetting 0xCAFE_BABE so slot 3 is free below cut=4).
+        let removed_direct = allocator.forget(0xCAFE_BABE).unwrap();
+        assert!(removed_direct.decref());
+        allocator.allocated.remove(&removed_direct.block_id);
+        allocator.free_blocks.push_back(removed_direct.block_id);
+        for b in filler {
+            allocator.free(b);
+        }
+        let plan = allocator
+            .shrink_plan(4, 4, 1)
+            .expect("slot 7 can relocate into free slot 3");
+        assert_eq!(plan.num_blocks, 4);
+        assert_eq!(plan.moves, vec![(7, 3)]);
+        allocator.apply_shrink(&plan).unwrap();
+        assert!(
+            allocator
+                .prefix_cache
+                .get(&high_hash)
+                .expect("relocated block stays cached")
+                .identity
+                .is_some(),
+            "apply_shrink must preserve cached block identity"
+        );
+        let (high_hit, high_hit_tokens) = allocator.find_longest_cache_hit(&high_tokens, 4, &[], 0);
+        assert_eq!(high_hit_tokens, 4);
+        assert_eq!(high_hit[0].block_id, 3);
+        allocator.free(high_hit.into_iter().next().unwrap());
+
+        // Simulate a hash collision on block 1 by replacing its stored identity
+        // with different tokens under the same hash: lookup MUST stop at block 0
+        // without incref'ing block 1, and duplicate registration MUST abort.
+        let saved_identity = allocator
+            .prefix_cache
+            .get_mut(&hashes[1])
+            .expect("block 1 cached")
+            .identity
+            .replace(PrefixCacheBlockIdentity::new(
+                &[999, 998, 997, 996],
+                hashes[0],
+                &[7],
+                99,
+                1,
+            ));
+        let (hit, hit_tokens) = allocator.find_longest_cache_hit_with_keys_and_hashes(
+            &tokens,
+            4,
+            PrefixKeys::Uniform(&[7]),
+            99,
+            Some(&hashes),
+        );
+        assert_eq!(hit_tokens, 4, "lookup must stop before colliding block 1");
+        assert_eq!(hit.len(), 1);
+        assert_eq!(
+            allocator.ref_count_of(hashes[1]),
+            Some(1),
+            "colliding block must not be incref'd"
+        );
+        for b in hit {
+            allocator.free(b);
+        }
+        // Restore true identity and verify eviction cleans up both block,
+        // identity, and parent `child_count` row.
+        allocator
+            .prefix_cache
+            .get_mut(&hashes[1])
+            .expect("block 1 cached")
+            .identity = saved_identity;
+        let evicted_id = allocator
+            .evict_oldest_dead_leaf()
+            .expect("leaf block evictable");
+        assert_eq!(evicted_id, moved_block_id);
+        assert!(!allocator.prefix_cache.contains_key(&hashes[2]));
+        assert_eq!(
+            allocator.child_count_rows(),
+            1,
+            "evicting leaf must unlink parent child_count"
+        );
+    }
+
+    #[test]
+    fn batched_incref_and_decref_preserve_refcounts_telemetry_and_amortize_epoch() {
+        const CHAIN_BLOCKS: usize = 16;
+        let mut allocator = BlockAllocator::new(CHAIN_BLOCKS as u32, CHAIN_BLOCKS as u32, 4);
+        let tokens: Vec<u32> = (0..(CHAIN_BLOCKS * 4) as u32).collect();
+        let blocks: Vec<Arc<PhysicalBlock>> = (0..CHAIN_BLOCKS)
+            .map(|_| allocator.allocate().unwrap())
+            .collect();
+        allocator
+            .cache_full_blocks(&tokens, &blocks, 4, &[], 0)
+            .unwrap();
+        let hashes = chain_hashes(&tokens, 4, &[], 0);
+
+        // Release all request handles so every block is cache-only (ref_count == 1).
+        let freed = allocator.free_batch_at(blocks.iter().map(Arc::as_ref), None);
+        assert_eq!(freed, CHAIN_BLOCKS as u32);
+        drop(blocks);
+        assert_telemetry_matches(
+            &allocator,
+            (CHAIN_BLOCKS as u32, CHAIN_BLOCKS as u32),
+            "all blocks cache-only",
+        );
+
+        // 1. Batched lookup over 16 cache-only blocks (1 -> 2) bumps
+        //    BLOCK_REF_ONE_EPOCH by exactly 2 (1 pre-bump + 1 post-bump, NOT 32),
+        //    and batched free (2 -> 1) bumps it by exactly 1 (NOT 16).
+        let mut saw_batched_lookup_epoch = false;
+        let mut saw_batched_free_epoch = false;
+        let mut saw_shared_lookup_no_bump = false;
+        let mut saw_shared_free_no_bump = false;
+        for _ in 0..16 {
+            let e0 = BLOCK_REF_ONE_EPOCH.load(Ordering::SeqCst);
+            let (hit1, hit1_tokens) = allocator.find_longest_cache_hit_with_keys_and_hashes(
+                &tokens,
+                4,
+                PrefixKeys::Uniform(&[]),
+                0,
+                Some(&hashes),
+            );
+            let e1 = BLOCK_REF_ONE_EPOCH.load(Ordering::SeqCst);
+            assert_eq!(hit1.len(), CHAIN_BLOCKS);
+            assert_eq!(hit1_tokens, CHAIN_BLOCKS * 4);
+            assert!(
+                e1.wrapping_sub(e0) >= 2,
+                "1 -> 2 batch must perform pre-bump and post-bump"
+            );
+            if e1.wrapping_sub(e0) == 2 {
+                saw_batched_lookup_epoch = true;
+            }
+            for b in &hit1 {
+                assert_eq!(b.get_ref_count(), 2);
+            }
+            assert_telemetry_matches(&allocator, (0, 0), "after 1 -> 2 lookup");
+
+            // Second lookup on already-shared blocks (2 -> 3) must NOT bump
+            // BLOCK_REF_ONE_EPOCH at all, and freeing 3 -> 2 must NOT bump it.
+            let _ = allocator.reusable_and_evictable_blocks();
+            let e2 = BLOCK_REF_ONE_EPOCH.load(Ordering::SeqCst);
+            let (hit2, _) = allocator.find_longest_cache_hit_with_keys_and_hashes(
+                &tokens,
+                4,
+                PrefixKeys::Uniform(&[]),
+                0,
+                Some(&hashes),
+            );
+            let e3 = BLOCK_REF_ONE_EPOCH.load(Ordering::SeqCst);
+            if e3 == e2 {
+                saw_shared_lookup_no_bump = true;
+            }
+            for b in &hit2 {
+                assert_eq!(b.get_ref_count(), 3);
+            }
+            let e4 = BLOCK_REF_ONE_EPOCH.load(Ordering::SeqCst);
+            let released2 = allocator.free_batch_at(hit2.iter().map(Arc::as_ref), None);
+            let e5 = BLOCK_REF_ONE_EPOCH.load(Ordering::SeqCst);
+            assert_eq!(released2, CHAIN_BLOCKS as u32);
+            if e5 == e4 {
+                saw_shared_free_no_bump = true;
+            }
+            drop(hit2);
+
+            // Free 2 -> 1 via `free_batch_at`: bumps epoch by exactly 1.
+            let e6 = BLOCK_REF_ONE_EPOCH.load(Ordering::SeqCst);
+            let released1 = allocator.free_batch_at(hit1.iter().map(Arc::as_ref), None);
+            let e7 = BLOCK_REF_ONE_EPOCH.load(Ordering::SeqCst);
+            assert_eq!(released1, CHAIN_BLOCKS as u32);
+            assert!(
+                e7.wrapping_sub(e6) >= 1,
+                "2 -> 1 batch must bump BLOCK_REF_ONE_EPOCH"
+            );
+            if e7.wrapping_sub(e6) == 1 {
+                saw_batched_free_epoch = true;
+            }
+            drop(hit1);
+            assert_telemetry_matches(
+                &allocator,
+                (CHAIN_BLOCKS as u32, CHAIN_BLOCKS as u32),
+                "after 2 -> 1 free_batch_at",
+            );
+
+            if saw_batched_lookup_epoch
+                && saw_batched_free_epoch
+                && saw_shared_lookup_no_bump
+                && saw_shared_free_no_bump
+            {
+                break;
+            }
+        }
+        assert!(
+            saw_batched_lookup_epoch,
+            "expected batched 1 -> 2 lookup to bump BLOCK_REF_ONE_EPOCH by exactly 2"
+        );
+        assert!(
+            saw_batched_free_epoch,
+            "expected batched 2 -> 1 free to bump BLOCK_REF_ONE_EPOCH by exactly 1"
+        );
+        assert!(
+            saw_shared_lookup_no_bump,
+            "expected 2 -> 3 lookup not to bump BLOCK_REF_ONE_EPOCH"
+        );
+        assert!(
+            saw_shared_free_no_bump,
+            "expected 3 -> 2 free not to bump BLOCK_REF_ONE_EPOCH"
+        );
+
+        // 2. Direct `PhysicalBlock::incref_batch` on a mixed slice (leading
+        //    ref_count == 2 blocks followed by ref_count == 1 blocks) updates
+        //    every refcount and invalidates telemetry with a single pre+post bump.
+        let all_cached: Vec<Arc<PhysicalBlock>> = hashes
+            .iter()
+            .map(|&h| allocator.cached_block(h).unwrap())
+            .collect();
+        all_cached[0].incref(); // block 0 is now ref_count == 2; blocks 1..16 are ref_count == 1.
+        assert_telemetry_matches(
+            &allocator,
+            ((CHAIN_BLOCKS - 1) as u32, (CHAIN_BLOCKS - 1) as u32),
+            "mixed batch precondition",
+        );
+        let mut saw_mixed_batch_epoch = false;
+        for _ in 0..16 {
+            let e0 = BLOCK_REF_ONE_EPOCH.load(Ordering::SeqCst);
+            PhysicalBlock::incref_batch(&all_cached);
+            let e1 = BLOCK_REF_ONE_EPOCH.load(Ordering::SeqCst);
+            assert!(e1.wrapping_sub(e0) >= 2);
+            if e1.wrapping_sub(e0) == 2 {
+                saw_mixed_batch_epoch = true;
+            }
+            assert_eq!(all_cached[0].get_ref_count(), 3);
+            for b in &all_cached[1..] {
+                assert_eq!(b.get_ref_count(), 2);
+            }
+            assert_telemetry_matches(&allocator, (0, 0), "after mixed incref_batch");
+
+            // Restore mixed state for potential retry.
+            allocator.free_batch_at(all_cached.iter().map(Arc::as_ref), None);
+            assert_eq!(all_cached[0].get_ref_count(), 2);
+            for b in &all_cached[1..] {
+                assert_eq!(b.get_ref_count(), 1);
+            }
+            if saw_mixed_batch_epoch {
+                break;
+            }
+        }
+        assert!(
+            saw_mixed_batch_epoch,
+            "expected mixed incref_batch to bump BLOCK_REF_ONE_EPOCH by exactly 2"
+        );
+        assert!(!all_cached[0].decref());
+    }
+
+    #[test]
+    fn fast_int_hasher_spreads_sequential_aligned_and_prehashed_keys() {
+        let hash_one_u64 = |v: u64| {
+            let mut h = FastIntHasher::default();
+            h.write_u64(v);
+            h.finish()
+        };
+        let hash_one_u32 = |v: u32| {
+            let mut h = FastIntHasher::default();
+            h.write_u32(v);
+            h.finish()
+        };
+
+        // Sequential u64 keys: bijective and spread across both low bucket
+        // bits and top-7-bit hashbrown SIMD tags.
+        let seq_hashes: HashSet<u64> = (0u64..256).map(hash_one_u64).collect();
+        assert_eq!(seq_hashes.len(), 256);
+        let top_tags: HashSet<u8> = (0u64..256).map(|v| (hash_one_u64(v) >> 57) as u8).collect();
+        assert!(
+            top_tags.len() > 64,
+            "sequential keys should spread across top-7-bit SIMD tags, got {}",
+            top_tags.len()
+        );
+        let low_buckets: HashSet<u64> = (0u64..256).map(|v| hash_one_u64(v) & 0xFF).collect();
+        assert!(
+            low_buckets.len() > 100,
+            "sequential keys should spread across low bucket bits, got {}",
+            low_buckets.len()
+        );
+
+        // Aligned high-bit keys (multiples of 2^32) must also spread across
+        // low bucket bits thanks to the high-to-low fold.
+        let aligned_low: HashSet<u64> = (0u64..256)
+            .map(|v| hash_one_u64(v << 32) & 0xFF)
+            .collect();
+        assert!(
+            aligned_low.len() > 100,
+            "aligned keys should spread across low bucket bits, got {}",
+            aligned_low.len()
+        );
+
+        // Sequential u32 keys produce distinct digests matching u64::from.
+        let u32_hashes: HashSet<u64> = (0u32..256).map(hash_one_u32).collect();
+        assert_eq!(u32_hashes.len(), 256);
+        for v in 0u32..32 {
+            assert_eq!(hash_one_u32(v), hash_one_u64(u64::from(v)));
         }
     }
 }

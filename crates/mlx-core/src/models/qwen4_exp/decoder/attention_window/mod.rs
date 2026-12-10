@@ -553,8 +553,21 @@ impl Decoder {
             if let Some(gated) =
                 self.cuda_paged_attention_window(x, i, cache, projections, &qg, base, t, sparse)?
             {
-                if self.prefill_ckpt.is_some() {
-                    self.clear_prefill_ckpt();
+                if let Some(local_ckpt) = self.prefill_ckpt_row() {
+                    let ratio = c.indexer_compress_ratio;
+                    let ckpt_global = base + local_ckpt;
+                    if ratio > 0
+                        && local_ckpt > 0
+                        && local_ckpt < t
+                        && ckpt_global.is_multiple_of(ratio)
+                    {
+                        if let Some((_, ckpt_caches)) = &mut self.prefill_ckpt {
+                            ckpt_caches[i].index_blocks = ckpt_global / ratio;
+                            ckpt_caches[i].index_tail.clear();
+                        }
+                    } else {
+                        self.clear_prefill_ckpt();
+                    }
                 }
                 return Ok(Some(gated));
             }

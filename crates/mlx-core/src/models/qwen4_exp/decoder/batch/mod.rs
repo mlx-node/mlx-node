@@ -1097,9 +1097,10 @@ impl Decoder {
         )?;
         let (scale, dt) = self.gdn_scale_dt(i, &p, &g)?;
         let norm = self.dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))?;
-        let ckpt_row = self
-            .prefill_ckpt_row()
-            .filter(|&r| r > 0 && r < t as usize && r.is_multiple_of(16));
+        let ckpt_row = self.prefill_ckpt_row().filter(|&r| r > 0 && r < t as usize);
+        if self.prefill_ckpt.is_some() && ckpt_row.is_none() {
+            self.clear_prefill_ckpt();
+        }
         if !super::super::cuda_qwen4_fast_enabled()
             && crate::engine::persistence::compiled_forward_backend_available()
             && c.linear_conv_kernel_dim == 4
@@ -1111,57 +1112,59 @@ impl Decoder {
             let z_flat = z.reshape(&[1, t, nh * vd])?;
             let allow_nax = super::super::precision::Plan::current().allow_nax_accum();
             if let Some(local_ckpt) = ckpt_row {
-                let ckpt_res = if allow_nax {
-                    crate::kernels::qwen4::metal::gdn_prefill_fused_ckpt(
-                        &qkv,
-                        &z_flat,
-                        &a,
-                        &b,
-                        &conv,
-                        &scale,
-                        &dt,
-                        &norm,
-                        cache.recurrent.as_ref(),
-                        cache.conv.as_ref(),
-                        c.rms_norm_eps as f32,
-                        self.gguf(),
-                        c.output_gate_type == "sigmoid",
-                        local_ckpt,
-                    )?
-                } else {
-                    crate::kernels::qwen4::metal::gdn_prefill_fused_ckpt_force_non_nax(
-                        &qkv,
-                        &z_flat,
-                        &a,
-                        &b,
-                        &conv,
-                        &scale,
-                        &dt,
-                        &norm,
-                        cache.recurrent.as_ref(),
-                        cache.conv.as_ref(),
-                        c.rms_norm_eps as f32,
-                        self.gguf(),
-                        c.output_gate_type == "sigmoid",
-                        local_ckpt,
-                    )?
-                };
-                if let Some((y, next_state, next_hist, ckpt_state, ckpt_hist)) = ckpt_res {
-                    self.submit_state(
-                        &[&next_state, &next_hist, &ckpt_state, &ckpt_hist],
-                        "qwen4::batch::recurrent_state",
-                    )?;
-                    cache.recurrent = Some(next_state);
-                    cache.conv = Some(next_hist);
-                    if let Some((_, ckpt_caches)) = &mut self.prefill_ckpt {
-                        ckpt_caches[i].recurrent = Some(ckpt_state);
-                        ckpt_caches[i].conv = Some(ckpt_hist);
+                if local_ckpt.is_multiple_of(16) {
+                    let ckpt_res = if allow_nax {
+                        crate::kernels::qwen4::metal::gdn_prefill_fused_ckpt(
+                            &qkv,
+                            &z_flat,
+                            &a,
+                            &b,
+                            &conv,
+                            &scale,
+                            &dt,
+                            &norm,
+                            cache.recurrent.as_ref(),
+                            cache.conv.as_ref(),
+                            c.rms_norm_eps as f32,
+                            self.gguf(),
+                            c.output_gate_type == "sigmoid",
+                            local_ckpt,
+                        )?
+                    } else {
+                        crate::kernels::qwen4::metal::gdn_prefill_fused_ckpt_force_non_nax(
+                            &qkv,
+                            &z_flat,
+                            &a,
+                            &b,
+                            &conv,
+                            &scale,
+                            &dt,
+                            &norm,
+                            cache.recurrent.as_ref(),
+                            cache.conv.as_ref(),
+                            c.rms_norm_eps as f32,
+                            self.gguf(),
+                            c.output_gate_type == "sigmoid",
+                            local_ckpt,
+                        )?
+                    };
+                    if let Some((y, next_state, next_hist, ckpt_state, ckpt_hist)) = ckpt_res {
+                        self.submit_state(
+                            &[&next_state, &next_hist, &ckpt_state, &ckpt_hist],
+                            "qwen4::batch::recurrent_state",
+                        )?;
+                        cache.recurrent = Some(next_state);
+                        cache.conv = Some(next_hist);
+                        if let Some((_, ckpt_caches)) = &mut self.prefill_ckpt {
+                            ckpt_caches[i].recurrent = Some(ckpt_state);
+                            ckpt_caches[i].conv = Some(ckpt_hist);
+                        }
+                        return self.linear(
+                            &y,
+                            &format!("{p}.out_proj.weight"),
+                            &format!("{g}.ssm_out.weight"),
+                        );
                     }
-                    return self.linear(
-                        &y,
-                        &format!("{p}.out_proj.weight"),
-                        &format!("{g}.ssm_out.weight"),
-                    );
                 }
             } else {
                 let fused_res = if allow_nax {
@@ -1209,7 +1212,7 @@ impl Decoder {
                 }
             }
         }
-        if self.prefill_ckpt.is_some() {
+        if self.prefill_ckpt.is_some() && !super::super::cuda_qwen4_fast_enabled() {
             // Fail closed: do not publish an incomplete interior checkpoint if
             // GDN fell back off the fused Metal checkpoint kernel.
             self.clear_prefill_ckpt();
@@ -1238,6 +1241,11 @@ impl Decoder {
             && kh > 0
             && nh > 0
             && nh % kh == 0;
+        let old_conv = if ckpt_row.is_some() && cuda_gdn_eligible {
+            cache.conv.clone()
+        } else {
+            None
+        };
         let prepared = if ((self.gguf()
             && !super::super::cuda_qwen4_fast_enabled()
             && c.gdn_metal_heads_supported()
@@ -1263,14 +1271,52 @@ impl Decoder {
         } else {
             None
         };
+        let ckpt_hist = if let Some(r) = ckpt_row.filter(|_| prepared.is_some() && cuda_gdn_eligible)
+        {
+            let hist_len = c.linear_conv_kernel_dim - 1;
+            let width = qkv.shape_at(2)?;
+            let qkv_2d = qkv.reshape(&[t, width])?;
+            let hist = if r >= hist_len {
+                // Deep-copy the 3-row slice so the tiny checkpoint does not pin
+                // the full `[1, t, width]` `qkv` prefill allocation.
+                qkv_2d
+                    .slice_axis(0, (r - hist_len) as i64, r as i64)?
+                    .deep_copy()?
+            } else {
+                let need_old = hist_len - r;
+                let tail = match old_conv.as_ref() {
+                    Some(old) => old.slice_axis(0, r as i64, hist_len as i64)?,
+                    None => MxArray::zeros(&[need_old as i64, width], Some(qkv.dtype()?))?,
+                };
+                let head = qkv_2d.slice_axis(0, 0, r as i64)?;
+                MxArray::concatenate(&tail, &head, 0)?
+            };
+            Some(hist)
+        } else {
+            None
+        };
         let state = match &cache.recurrent {
             Some(s) => s.clone(),
             None => MxArray::zeros(&[1, nh, vd, kd], Some(DType::Float32))?,
         };
-        if let Some(output) =
-            self.cuda_gdn_batch(prepared.as_ref(), &z, &norm, &state, t, &p, &g, cache)?
-        {
+        if let Some(output) = self.cuda_gdn_batch(
+            prepared.as_ref(),
+            &z,
+            &norm,
+            &state,
+            t,
+            i,
+            &p,
+            &g,
+            cache,
+            ckpt_row.zip(ckpt_hist),
+        )? {
             return Ok(output);
+        }
+        if self.prefill_ckpt.is_some() {
+            // Fail closed: do not publish an incomplete interior checkpoint if
+            // GDN fell back off the CUDA GDN checkpoint path.
+            self.clear_prefill_ckpt();
         }
         let [q, k, v, decay, beta] = if let Some([q, k, v, decay, beta]) = prepared {
             if crate::engine::persistence::compiled_forward_backend_available() {

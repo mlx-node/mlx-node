@@ -1174,7 +1174,9 @@ pub enum FlushPolicy {
 /// What [`PrefixDisk::read_state`] gave back.
 pub(crate) enum DiskRead<S> {
     State(S),
-    /// The staging buffer did not come back in time: the object stays.
+    /// Kept for callers matching [`DiskRead`]; `read_state` now uses a
+    /// dedicated read staging buffer and never stalls behind an in-flight write.
+    #[allow(dead_code)]
     Busy,
     /// A transient OS I/O error or MLX materialization/eval error occurred while
     /// reading the state or a segment: the object remained indexed on disk and
@@ -1282,12 +1284,19 @@ struct Cursor<Seg> {
     closed: bool,
 }
 
-/// The tier's one-slot state lane: the record shape and the one staging
-/// buffer every state write and read goes through.
+/// Maximum entries kept in [`PrefixDisk::negative_intact_cache`] so long
+/// sessions with repeated evictions stay bounded in memory.
+const MAX_NEGATIVE_INTACT_CACHE: usize = 2048;
+
+/// The tier's one-slot state lane: the record shape, the one write staging
+/// buffer every state write goes through, and a lazily allocated dedicated
+/// read staging buffer used when `read_state` runs while a write is in flight.
 struct Lane {
     spans: Vec<u64>,
     geometry: String,
+    bytes: usize,
     staging: Option<Vec<u8>>,
+    read_staging: Option<Vec<u8>>,
     landed_tx: Sender<Landed>,
     landed_rx: Receiver<Landed>,
     pending: Option<(EntryId, ColdCacheKey)>,
@@ -1301,7 +1310,9 @@ impl Lane {
         Some(Self {
             spans,
             geometry,
+            bytes,
             staging: Some(vec![0; bytes]),
+            read_staging: None,
             landed_tx,
             landed_rx,
             pending: None,
@@ -1373,6 +1384,14 @@ pub struct PrefixDisk<C: PrefixCodec> {
     /// `(state_key, row, draft_window)` and stamped with the
     /// `ColdCacheManager::removal_epoch` observed under the index lock.
     intact_cache: RefCell<(u64, HashSet<(ColdCacheKey, usize, Option<usize>)>)>,
+    /// Memoized negative [`Self::chain_ssd_intact`] verdicts keyed by
+    /// `(state_key, row, draft_window)` storing one exact missing
+    /// `(ColdGroup, ColdCacheKey)` witness. Re-probing checks only that single
+    /// witness via `contains_in` (one O(1) lock lookup, zero SHA-256 hashes,
+    /// valid across all `removal_epoch` changes); if the witness later
+    /// reappears on SSD, the entry is evicted and full verification runs.
+    negative_intact_cache:
+        RefCell<HashMap<(ColdCacheKey, usize, Option<usize>), (ColdGroup, ColdCacheKey)>>,
     #[cfg(any(test, feature = "test-hooks"))]
     intact_cache_hits: std::cell::Cell<u64>,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -1472,6 +1491,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             work_queued_since_plan: false,
             closing_by: None,
             intact_cache: RefCell::new((0, HashSet::new())),
+            negative_intact_cache: RefCell::new(HashMap::new()),
             #[cfg(any(test, feature = "test-hooks"))]
             intact_cache_hits: std::cell::Cell::new(0),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -1709,6 +1729,8 @@ impl<C: PrefixCodec> PrefixDisk<C> {
     pub(crate) fn reset(&mut self) {
         self.cursors.clear();
         self.intact_cache.get_mut().1.clear();
+        self.negative_intact_cache.get_mut().clear();
+        self.lane.read_staging = None;
         self.skip_once = true;
     }
 
@@ -1781,7 +1803,11 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             salt,
         };
         let cold = lineage_keys(ColdGroup::Kv, fp, line, C::BLOCK_ROWS as u32);
-        let draft_chain = lineage_keys(ColdGroup::HybridDraft, fp, line, C::BLOCK_ROWS as u32);
+        let draft_chain = if self.codec.has_draft() {
+            lineage_keys(ColdGroup::HybridDraft, fp, line, C::BLOCK_ROWS as u32)
+        } else {
+            Vec::new()
+        };
         let kept = if C::EXTEND_CURSOR {
             self.cursors.remove(&seq).filter(|c| {
                 !c.broken
@@ -2000,64 +2026,73 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         let target = (cursor.registered / C::BLOCK_ROWS).min(cursor.cold.len());
         let mut items: Vec<ParkerItem> = Vec::new();
         let mut begun = skip_begin;
-        while cursor.blocks < target && bytes < queue_bytes {
-            let i = cursor.blocks;
-            if self.manager.contains(&cursor.cold[i]) {
-                cursor.blocks += 1;
-                continue;
-            }
-            if use_shared_pin && pinned >= max_pinned && !force {
-                // Pinned-block cap reached during normal top-up: leave the
-                // remaining blocks on the cursor so the parker wakes us once
-                // pinned slots free, keeping `mlx-model` zero-copy.
-                break;
-            }
-            if !begun {
-                if !source.begin(&cursor.lineage) {
-                    return;
+        if cursor.blocks < target && bytes < queue_bytes {
+            let start = cursor.blocks;
+            let Some(present) = self
+                .manager
+                .contains_many_in(ColdGroup::Kv, &cursor.cold[start..target])
+            else {
+                return;
+            };
+            while cursor.blocks < target && bytes < queue_bytes {
+                let i = cursor.blocks;
+                if present[i - start] {
+                    cursor.blocks += 1;
+                    continue;
                 }
-                begun = true;
-            }
-            if use_shared_pin && pinned < max_pinned {
-                let Some(pinned_src) = source.pin_shared_block(i, cursor.hot[i]) else {
+                if use_shared_pin && pinned >= max_pinned && !force {
+                    // Pinned-block cap reached during normal top-up: leave the
+                    // remaining blocks on the cursor so the parker wakes us once
+                    // pinned slots free, keeping `mlx-model` zero-copy.
+                    break;
+                }
+                if !begun {
+                    if !source.begin(&cursor.lineage) {
+                        return;
+                    }
+                    begun = true;
+                }
+                if use_shared_pin && pinned < max_pinned {
+                    let Some(pinned_src) = source.pin_shared_block(i, cursor.hot[i]) else {
+                        cursor.broken = true;
+                        break;
+                    };
+                    let layout = fixed_layout.clone().unwrap_or(pinned_src.layout);
+                    let item_bytes = pinned_src.bytes;
+                    let item = ParkerItem::Pinned(PinnedBlockJob {
+                        pinned: pinned_src.pinned,
+                        pool: pinned_src.pool,
+                        key: cursor.cold[i],
+                        fingerprint: fp,
+                        tokens: cursor.lineage[i * C::BLOCK_ROWS..(i + 1) * C::BLOCK_ROWS].to_vec(),
+                        layout,
+                        bytes: item_bytes,
+                    });
+                    bytes += item_bytes;
+                    pinned += 1;
+                    items.push(item);
+                    cursor.blocks += 1;
+                    continue;
+                }
+                let Some(layers) = source.block(i, cursor.hot[i]) else {
                     cursor.broken = true;
                     break;
                 };
-                let layout = fixed_layout.clone().unwrap_or(pinned_src.layout);
-                let item_bytes = pinned_src.bytes;
-                let item = ParkerItem::Pinned(PinnedBlockJob {
-                    pinned: pinned_src.pinned,
-                    pool: pinned_src.pool,
+                let Some(layout) = fixed_layout.clone().or_else(|| source.layout(&layers)) else {
+                    cursor.broken = true;
+                    break;
+                };
+                let item = ParkerItem::Ready(ColdObject::Block(ColdCacheBlock {
                     key: cursor.cold[i],
                     fingerprint: fp,
                     tokens: cursor.lineage[i * C::BLOCK_ROWS..(i + 1) * C::BLOCK_ROWS].to_vec(),
                     layout,
-                    bytes: item_bytes,
-                });
-                bytes += item_bytes;
-                pinned += 1;
+                    layers,
+                }));
+                bytes += parker_item_bytes(&item);
                 items.push(item);
                 cursor.blocks += 1;
-                continue;
             }
-            let Some(layers) = source.block(i, cursor.hot[i]) else {
-                cursor.broken = true;
-                break;
-            };
-            let Some(layout) = fixed_layout.clone().or_else(|| source.layout(&layers)) else {
-                cursor.broken = true;
-                break;
-            };
-            let item = ParkerItem::Ready(ColdObject::Block(ColdCacheBlock {
-                key: cursor.cold[i],
-                fingerprint: fp,
-                tokens: cursor.lineage[i * C::BLOCK_ROWS..(i + 1) * C::BLOCK_ROWS].to_vec(),
-                layout,
-                layers,
-            }));
-            bytes += parker_item_bytes(&item);
-            items.push(item);
-            cursor.blocks += 1;
         }
         let stride = cursor.segment_stride;
         let seg_format = self.codec.segment_format();
@@ -2547,25 +2582,27 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         let Some(&key) = keys(ColdGroup::DFlash2State).last() else {
             return Written::Refused;
         };
-        let draft_chain = keys(ColdGroup::HybridDraft);
         let mut needs: Vec<(ColdCacheKey, ColdGroup)> = keys(ColdGroup::Kv)
             .into_iter()
             .map(|key| (key, ColdGroup::Kv))
             .collect();
         let segments = self.codec.state_segment_count(state);
-        let stride = self.codec.segment_stride();
-        for k in 0..segments {
-            let Some(segment) = draft_segment_key(
-                self.fingerprint,
-                &draft_chain,
-                entry.tokens(),
-                C::BLOCK_ROWS,
-                stride,
-                k,
-            ) else {
-                return Written::Refused;
-            };
-            needs.push((segment, ColdGroup::HybridDraft));
+        if segments > 0 {
+            let draft_chain = keys(ColdGroup::HybridDraft);
+            let stride = self.codec.segment_stride();
+            for k in 0..segments {
+                let Some(segment) = draft_segment_key(
+                    self.fingerprint,
+                    &draft_chain,
+                    entry.tokens(),
+                    C::BLOCK_ROWS,
+                    stride,
+                    k,
+                ) else {
+                    return Written::Refused;
+                };
+                needs.push((segment, ColdGroup::HybridDraft));
+            }
         }
         let label = label_of(entry);
         let Some(layout) = self.lane.layout(row) else {
@@ -2829,6 +2866,19 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         self.chain_ssd_intact_inner(state_key, tokens, keys, salt, row, draft_window)
     }
 
+    fn record_negative_intact_witness(
+        &self,
+        cache_key: (ColdCacheKey, usize, Option<usize>),
+        witness: (ColdGroup, ColdCacheKey),
+    ) {
+        self.intact_cache.borrow_mut().1.remove(&cache_key);
+        let mut neg = self.negative_intact_cache.borrow_mut();
+        if neg.len() >= MAX_NEGATIVE_INTACT_CACHE && !neg.contains_key(&cache_key) {
+            neg.clear();
+        }
+        neg.insert(cache_key, witness);
+    }
+
     /// Pure in-memory check (zero disk I/O) that `state_key` (in
     /// `ColdGroup::DFlash2State`), every KV block of `tokens[..row]` (in
     /// `ColdGroup::Kv`), and any required `HybridDraft` segments for
@@ -2836,8 +2886,11 @@ impl<C: PrefixCodec> PrefixDisk<C> {
     ///
     /// Positive results are memoized per `(state_key, row, draft_window)` at
     /// the `ColdCacheManager::removal_epoch` observed under the single index
-    /// lock acquisition, so repeated eviction checks stay O(1) until a removal
-    /// occurs.
+    /// lock acquisition; negative results memoize the exact first missing
+    /// `(ColdGroup, ColdCacheKey)` witness so repeated checks of degraded
+    /// chains stay O(1) (one `contains_in` lookup, zero SHA-256 hashes) across
+    /// arbitrary epoch changes and automatically re-verify if the witness is
+    /// later re-persisted.
     fn chain_ssd_intact_inner(
         &self,
         state_key: ColdCacheKey,
@@ -2852,6 +2905,18 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             return false;
         }
         let cache_key = (state_key, row, draft_window);
+        // Negative witness fast path: one O(1) index lookup, zero SHA-256
+        // hashes, valid across arbitrary `removal_epoch` and insert changes.
+        let cached_witness = self.negative_intact_cache.borrow().get(&cache_key).copied();
+        if let Some((witness_group, witness_key)) = cached_witness {
+            if !self.manager.contains_in(&witness_key, witness_group) {
+                #[cfg(any(test, feature = "test-hooks"))]
+                self.intact_cache_hits
+                    .set(self.intact_cache_hits.get().saturating_add(1));
+                return false;
+            }
+            self.negative_intact_cache.borrow_mut().remove(&cache_key);
+        }
         let Some(current_epoch) = self.manager.removal_epoch() else {
             return false;
         };
@@ -2871,6 +2936,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             .manager
             .contains_in(&state_key, ColdGroup::DFlash2State)
         {
+            self.record_negative_intact_witness(cache_key, (ColdGroup::DFlash2State, state_key));
             return false;
         }
         let line = Lineage {
@@ -2914,22 +2980,29 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             }
             _ => Vec::new(),
         };
-        let Some((ok, epoch)) = self.manager.contains_all_groups(&[
+        let Some((first_missing, epoch)) = self.manager.contains_all_groups_witness(&[
             (ColdGroup::DFlash2State, std::slice::from_ref(&state_key)),
             (ColdGroup::Kv, kv_keys.as_slice()),
             (ColdGroup::HybridDraft, draft_keys.as_slice()),
         ]) else {
             return false;
         };
-        if ok {
-            let mut cache = self.intact_cache.borrow_mut();
-            if epoch != cache.0 {
-                cache.1.clear();
-                cache.0 = epoch;
+        match first_missing {
+            None => {
+                self.negative_intact_cache.borrow_mut().remove(&cache_key);
+                let mut cache = self.intact_cache.borrow_mut();
+                if epoch != cache.0 {
+                    cache.1.clear();
+                    cache.0 = epoch;
+                }
+                cache.1.insert(cache_key);
+                true
             }
-            cache.1.insert(cache_key);
+            Some(witness) => {
+                self.record_negative_intact_witness(cache_key, witness);
+                false
+            }
         }
-        ok
     }
 
     pub(crate) fn chain_whole(
@@ -3084,23 +3157,17 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         segment_keys: &[ColdCacheKey],
         bound: u64,
     ) -> DiskRead<C::DecodedState> {
-        let deadline = Instant::now() + SLOT_WAIT;
-        while self.lane.staging.is_none() {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return DiskRead::Busy;
-            }
-            if let Ok(landing) = self
-                .lane
-                .landed_rx
-                .recv_timeout(left.min(Duration::from_millis(50)))
-            {
-                self.settle_landing(store, landing);
-                self.sync_waiting();
-            }
+        // Reclaim the write lane's staging buffer immediately if a prior write
+        // has already landed, without blocking behind an in-flight write.
+        if self.lane.staging.is_none() {
+            let _ = self.take_landings(store);
         }
-        let Some(mut staging) = self.lane.staging.take() else {
-            return DiskRead::Busy;
+        let (mut staging, from_write_lane) = if let Some(buf) = self.lane.staging.take() {
+            (buf, true)
+        } else if let Some(buf) = self.lane.read_staging.take() {
+            (buf, false)
+        } else {
+            (vec![0; self.lane.bytes], false)
         };
         let stride = self.codec.segment_stride();
         let seg_format = self.codec.segment_format();
@@ -3186,7 +3253,11 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                 }
             }
         })();
-        self.lane.staging = Some(staging);
+        if from_write_lane {
+            self.lane.staging = Some(staging);
+        } else {
+            self.lane.read_staging = Some(staging);
+        }
         match read {
             InnerRead::State(state) => DiskRead::State(state),
             InnerRead::Io => DiskRead::Io,

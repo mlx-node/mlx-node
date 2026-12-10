@@ -1454,23 +1454,38 @@ impl Decoder {
             };
             let weight_offset = if self.gguf() { 0.0 } else { 1.0 };
             if let Some(ckpt_row) = ckpt_row {
-                if use_metal_ple
-                    && let Some((out, next_hist, ckpt_hist)) =
-                        crate::kernels::qwen4::metal::ple_gate_conv_metal_ckpt(
-                            x,
-                            key,
-                            value,
-                            &norm_key_w,
-                            &norm_query_w,
-                            &norm_conv_w,
-                            &conv_w,
-                            cache.ple_conv.as_ref(),
-                            c.rms_norm_eps as f32,
-                            weight_offset,
-                            fuse_residual,
-                            ckpt_row,
-                        )?
-                {
+                let fused = if use_cuda_ple {
+                    crate::kernels::qwen4::ple_gate_conv_cuda_ckpt(
+                        x,
+                        key,
+                        value,
+                        &norm_key_w,
+                        &norm_query_w,
+                        &norm_conv_w,
+                        &conv_w,
+                        cache.ple_conv.as_ref(),
+                        c.rms_norm_eps as f32,
+                        weight_offset,
+                        fuse_residual,
+                        ckpt_row,
+                    )?
+                } else {
+                    crate::kernels::qwen4::metal::ple_gate_conv_metal_ckpt(
+                        x,
+                        key,
+                        value,
+                        &norm_key_w,
+                        &norm_query_w,
+                        &norm_conv_w,
+                        &conv_w,
+                        cache.ple_conv.as_ref(),
+                        c.rms_norm_eps as f32,
+                        weight_offset,
+                        fuse_residual,
+                        ckpt_row,
+                    )?
+                };
+                if let Some((out, next_hist, ckpt_hist)) = fused {
                     cache.ple_conv = Some(next_hist);
                     if let Some((_, ckpt_caches)) = &mut self.prefill_ckpt {
                         ckpt_caches[i].ple_conv = Some(ckpt_hist);

@@ -10187,3 +10187,360 @@ fn qwen4_gdn_verify_batch_lanes_cuda_native_aliasing_and_chained_donation() {
         );
     }
 }
+
+#[test]
+fn qwen4_ple_gate_conv_cuda_ckpt_parity() {
+    if !cuda_available() {
+        return;
+    }
+    const H: usize = 2560;
+    const HC: usize = 4;
+    const W: usize = H * HC;
+    const KEEP: usize = 9;
+    const EPS: f32 = 1e-6;
+
+    let mut rng = Rng::new(0x701e_c497_0001);
+    let wk: Vec<f32> = (0..W).map(|_| rng.uniform(0.7, 1.3)).collect();
+    let wq: Vec<f32> = (0..W).map(|_| rng.uniform(0.7, 1.3)).collect();
+    let wc: Vec<f32> = (0..W).map(|_| rng.uniform(0.7, 1.3)).collect();
+    let cw: Vec<f32> = (0..W * 4).map(|_| rng.uniform(-0.5, 0.5)).collect();
+
+    let wk_f32 = MxArray::from_float32(&wk, &[W as i64]).unwrap();
+    let wq_f32 = MxArray::from_float32(&wq, &[W as i64]).unwrap();
+    let wc_f32 = MxArray::from_float32(&wc, &[W as i64]).unwrap();
+    let cw_f32 = MxArray::from_float32(&cw, &[W as i64, 4]).unwrap();
+    let wk_bf = bf16_array(&wk, &[W as i64]);
+    let wq_bf = bf16_array(&wq, &[W as i64]);
+    let wc_bf = bf16_array(&wc, &[W as i64]);
+    let cw_bf = bf16_array(&cw, &[W as i64, 4]);
+
+    // Test both `ckpt_row >= 9` (pure slice of `conv_in`) and `ckpt_row < 9`
+    // (prepends trailing rows of `history` or zeros when `history = None`).
+    for &(t_len, ckpt_row, has_hist, fuse_res, fp32_w) in &[
+        (45usize, 32usize, true, true, true),
+        (45, 32, false, false, false),
+        (20, 4, true, true, true),
+        (20, 4, false, true, true),
+    ] {
+        let w_off = if fp32_w { 0.0f32 } else { 1.0f32 };
+        let x_v: Vec<f32> = (0..t_len * W)
+            .map(|_| f32_round_bf16(rng.uniform(-1.5, 1.5)))
+            .collect();
+        let k_v: Vec<f32> = (0..t_len * W)
+            .map(|_| f32_round_bf16(rng.uniform(-1.5, 1.5)))
+            .collect();
+        let v_v: Vec<f32> = (0..t_len * H)
+            .map(|_| f32_round_bf16(rng.uniform(-1.5, 1.5)))
+            .collect();
+        let h_v: Vec<f32> = (0..KEEP * W)
+            .map(|_| f32_round_bf16(rng.uniform(-1.5, 1.5)))
+            .collect();
+
+        let x_arr = bf16_array(&x_v, &[1, t_len as i64, W as i64]);
+        let k_arr = bf16_array(&k_v, &[1, t_len as i64, W as i64]);
+        let v_arr = bf16_array(&v_v, &[1, t_len as i64, H as i64]);
+        let h_arr = bf16_array(&h_v, &[KEEP as i64, W as i64]);
+        let hist_opt = has_hist.then_some(&h_arr);
+
+        let nw_k = if fp32_w { &wk_f32 } else { &wk_bf };
+        let nw_q = if fp32_w { &wq_f32 } else { &wq_bf };
+        let nw_c = if fp32_w { &wc_f32 } else { &wc_bf };
+        let cw_a = if fp32_w { &cw_f32 } else { &cw_bf };
+
+        let (got_x, got_next_h, got_ckpt_h) = ple_gate_conv_cuda_ckpt(
+            &x_arr, &k_arr, &v_arr, nw_k, nw_q, nw_c, cw_a, hist_opt, EPS, w_off, fuse_res,
+            ckpt_row,
+        )
+        .unwrap()
+        .expect("ple_gate_conv_cuda_ckpt admitted");
+
+        assert_eq!(got_x.shape().unwrap().as_ref(), &[1, t_len as i64, W as i64]);
+        assert_eq!(got_next_h.shape().unwrap().as_ref(), &[KEEP as i64, W as i64]);
+        assert_eq!(got_ckpt_h.shape().unwrap().as_ref(), &[KEEP as i64, W as i64]);
+
+        // Two-pass reference: [0..ckpt_row] then [ckpt_row..t_len].
+        let r = ckpt_row as i64;
+        let t = t_len as i64;
+        let x1 = x_arr.slice_axis(1, 0, r).unwrap();
+        let k1 = k_arr.slice_axis(1, 0, r).unwrap();
+        let v1 = v_arr.slice_axis(1, 0, r).unwrap();
+        let (ref_x1, ref_ckpt_h) = ple_gate_conv_cuda(
+            &x1, &k1, &v1, nw_k, nw_q, nw_c, cw_a, hist_opt, EPS, w_off, fuse_res,
+        )
+        .unwrap()
+        .expect("ple_gate_conv_cuda pass 1 admitted");
+
+        let x2 = x_arr.slice_axis(1, r, t).unwrap();
+        let k2 = k_arr.slice_axis(1, r, t).unwrap();
+        let v2 = v_arr.slice_axis(1, r, t).unwrap();
+        let (ref_x2, ref_next_h) = ple_gate_conv_cuda(
+            &x2,
+            &k2,
+            &v2,
+            nw_k,
+            nw_q,
+            nw_c,
+            cw_a,
+            Some(&ref_ckpt_h),
+            EPS,
+            w_off,
+            fuse_res,
+        )
+        .unwrap()
+        .expect("ple_gate_conv_cuda pass 2 admitted");
+        let ref_x = MxArray::concatenate(&ref_x1, &ref_x2, 1).unwrap();
+
+        let tag = format!(
+            "ple_ckpt(T={t_len},r={ckpt_row},hist={has_hist},res={fuse_res},fp32w={fp32_w})"
+        );
+        got_x.eval();
+        got_next_h.eval();
+        got_ckpt_h.eval();
+        ref_x.eval();
+        ref_next_h.eval();
+        ref_ckpt_h.eval();
+
+        assert_eq!(
+            got_x.to_uint16_native().unwrap(),
+            ref_x.to_uint16_native().unwrap(),
+            "{tag}: out_x mismatch"
+        );
+        assert_eq!(
+            got_next_h.to_uint16_native().unwrap(),
+            ref_next_h.to_uint16_native().unwrap(),
+            "{tag}: next_hist mismatch"
+        );
+        assert_eq!(
+            got_ckpt_h.to_uint16_native().unwrap(),
+            ref_ckpt_h.to_uint16_native().unwrap(),
+            "{tag}: ckpt_hist mismatch"
+        );
+
+        // Out-of-bounds checkpoint rows must return Ok(None).
+        assert!(
+            ple_gate_conv_cuda_ckpt(
+                &x_arr, &k_arr, &v_arr, nw_k, nw_q, nw_c, cw_a, hist_opt, EPS, w_off, fuse_res, 0,
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            ple_gate_conv_cuda_ckpt(
+                &x_arr, &k_arr, &v_arr, nw_k, nw_q, nw_c, cw_a, hist_opt, EPS, w_off, fuse_res,
+                t_len,
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+}
+
+#[test]
+fn qwen4_gdn_cuda_ckpt_parity() {
+    if !cuda_available() {
+        return;
+    }
+    const D: usize = 128;
+    const HK: usize = 16;
+    const HV: usize = 32;
+    const EPS: f32 = 1e-6;
+
+    let mut rng = Rng::new(0x6d4c_c497_0002);
+    let make_l2_vec = |rng: &mut Rng, count: usize, scale: f32| -> Vec<f32> {
+        let mut out = vec![0.0f32; count * D];
+        for i in 0..count {
+            let mut sq = 0.0f64;
+            for d in 0..D {
+                let val = rng.uniform(-1.0, 1.0);
+                out[i * D + d] = val;
+                sq += (val as f64) * (val as f64);
+            }
+            let inv = scale / (sq.sqrt() as f32 + 1e-6);
+            for d in 0..D {
+                out[i * D + d] = f32_round_bf16(out[i * D + d] * inv);
+            }
+        }
+        out
+    };
+    let f32_bits = |arr: &MxArray| -> Vec<u32> {
+        arr.eval();
+        arr.to_float32()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect()
+    };
+
+    // Cover:
+    // - r=64, t=80 (r % 64 == 0, single FLA64 `prefill_chain_gated_cap_with_gate`)
+    // - r=96, t=115 (r % 64 == 32, split FLA64 + prefill_chain_gated tail)
+    // - r=96, t=104 (r % 64 == 32, split FLA64 + fused_step tail <= 16)
+    // - r=32, t=48 (t < 64, single `prefill_chain_gated_cap_with_gate`)
+    for &(r, t, tiled) in &[
+        (64usize, 80usize, true),
+        (64, 80, false),
+        (96, 115, true),
+        (96, 115, false),
+        (96, 104, true),
+        (32, 48, true),
+    ] {
+        let q = make_l2_vec(&mut rng, t * HK, (D as f32).powf(-0.5));
+        let k = make_l2_vec(&mut rng, t * HK, 1.0);
+        let v: Vec<f32> = (0..t * HV * D)
+            .map(|_| f32_round_bf16(rng.uniform(-0.8, 0.8)))
+            .collect();
+        let g: Vec<f32> = (0..t * HV).map(|_| rng.uniform(0.8, 0.99)).collect();
+        let beta: Vec<f32> = (0..t * HV).map(|_| rng.uniform(0.05, 0.7)).collect();
+        let z: Vec<f32> = (0..t * HV * D)
+            .map(|_| f32_round_bf16(rng.uniform(-1.5, 1.5)))
+            .collect();
+        let state0: Vec<f32> = (0..HV * D * D)
+            .map(|_| rng.uniform(-0.15, 0.15))
+            .collect();
+        let w_f32: Vec<f32> = (0..D).map(|_| rng.uniform(0.7, 1.3)).collect();
+
+        let qa = bf16_array(&q, &[1, t as i64, HK as i64, D as i64]);
+        let ka = bf16_array(&k, &[1, t as i64, HK as i64, D as i64]);
+        let va = bf16_array(&v, &[1, t as i64, HV as i64, D as i64]);
+        let ga = MxArray::from_float32(&g, &[1, t as i64, HV as i64]).unwrap();
+        let ba = MxArray::from_float32(&beta, &[1, t as i64, HV as i64]).unwrap();
+        // Use 4D z `[1, t, HV, D]` matching `Decoder::gdn_projections`.
+        let za = bf16_array(&z, &[1, t as i64, HV as i64, D as i64]);
+        let sa = MxArray::from_float32(&state0, &[1, HV as i64, D as i64, D as i64]).unwrap();
+        let wa = MxArray::from_float32(&w_f32, &[D as i64]).unwrap();
+
+        let r_i64 = r as i64;
+        let t_i64 = t as i64;
+        let slice_half = |start: i64, end: i64| {
+            (
+                qa.slice_axis(1, start, end).unwrap(),
+                ka.slice_axis(1, start, end).unwrap(),
+                va.slice_axis(1, start, end).unwrap(),
+                ga.slice_axis(1, start, end).unwrap(),
+                ba.slice_axis(1, start, end).unwrap(),
+                za.slice_axis(1, start, end).unwrap(),
+            )
+        };
+
+        // Two-pass reference: [0..r] then [r..t] via `prefill_chain_gated_with_gate`.
+        let (q1, k1, v1, g1, b1, z1) = slice_half(0, r_i64);
+        let (ref_y1, ref_cap) = gdn_hooks::prefill_chain_gated_with_gate(
+            &q1, &k1, &v1, &g1, &b1, &sa, &z1, &wa, EPS, tiled, true,
+        )
+        .unwrap()
+        .expect("gdn pass 1 admitted");
+        let (q2, k2, v2, g2, b2, z2) = slice_half(r_i64, t_i64);
+        let (ref_y2, ref_s) = gdn_hooks::prefill_chain_gated_with_gate(
+            &q2, &k2, &v2, &g2, &b2, &ref_cap, &z2, &wa, EPS, tiled, true,
+        )
+        .unwrap()
+        .expect("gdn pass 2 admitted");
+        let ref_y = MxArray::concatenate_many(vec![&ref_y1, &ref_y2], Some(1)).unwrap();
+
+        // Dispatch mirrors `Decoder::cuda_gdn_batch` checkpoint logic:
+        // Case 1 (`r % 64 == 0 || t < 64`): single `prefill_chain_gated_cap_with_gate`.
+        // Case 2 (`r % 64 != 0 && t >= 64`): split along axis 1 keeping FLA64 active.
+        let (got_y, got_s, got_cap) = if r.is_multiple_of(64) || t < 64 {
+            gdn_hooks::prefill_chain_gated_cap_with_gate(
+                &qa, &ka, &va, &ga, &ba, &sa, &za, &wa, EPS, tiled, true, r as i32,
+            )
+            .unwrap()
+            .expect("gdn prefill_chain_gated_cap_with_gate admitted")
+        } else {
+            let (y1, cap_s) = if r <= 16 {
+                gdn_hooks::fused_step_with_gate(
+                    &q1, &k1, &v1, &g1, &b1, &sa, &z1, &wa, EPS, tiled, true, None,
+                )
+                .unwrap()
+                .expect("gdn split half1 fused_step admitted")
+            } else {
+                gdn_hooks::prefill_chain_gated_with_gate(
+                    &q1, &k1, &v1, &g1, &b1, &sa, &z1, &wa, EPS, tiled, true,
+                )
+                .unwrap()
+                .expect("gdn split half1 prefill_chain admitted")
+            };
+            let rem = t - r;
+            let (y2, end_s) = if rem <= 16 {
+                gdn_hooks::fused_step_with_gate(
+                    &q2, &k2, &v2, &g2, &b2, &cap_s, &z2, &wa, EPS, tiled, true, None,
+                )
+                .unwrap()
+                .expect("gdn split half2 fused_step admitted")
+            } else {
+                gdn_hooks::prefill_chain_gated_with_gate(
+                    &q2, &k2, &v2, &g2, &b2, &cap_s, &z2, &wa, EPS, tiled, true,
+                )
+                .unwrap()
+                .expect("gdn split half2 prefill_chain admitted")
+            };
+            let y = MxArray::concatenate_many(vec![&y1, &y2], Some(1)).unwrap();
+            (y, end_s, cap_s)
+        };
+
+        let tag = format!("gdn_cuda_ckpt(r={r},t={t},tiled={tiled})");
+        // Checkpoint state after `r` tokens must match Pass 1 bit-for-bit:
+        // - r=64 (FLA64 chunk 0), r=96 (split half1 FLA64), r=32 (scalar chain).
+        assert_eq!(
+            f32_bits(&got_cap),
+            f32_bits(&ref_cap),
+            "{tag}: ckpt_state mismatch vs two-pass"
+        );
+        if !r.is_multiple_of(64) && t >= 64 && t - r > 16 {
+            // Split path with `rem > 16` runs the exact same two kernels as two-pass.
+            got_y.eval();
+            ref_y.eval();
+            assert_eq!(
+                got_y.to_uint16_native().unwrap(),
+                ref_y.to_uint16_native().unwrap(),
+                "{tag}: split y mismatch vs two-pass"
+            );
+            assert_eq!(
+                f32_bits(&got_s),
+                f32_bits(&ref_s),
+                "{tag}: split next_state mismatch vs two-pass"
+            );
+            // Also cross-check against a single continuous FLA64 pass over [0..t].
+            let (full_y, full_s) = gdn_hooks::prefill_chain_gated_with_gate(
+                &qa, &ka, &va, &ga, &ba, &sa, &za, &wa, EPS, tiled, true,
+            )
+            .unwrap()
+            .expect("gdn continuous FLA64 admitted");
+            assert_close(
+                &format!("{tag} y vs full"),
+                &read_bf16_f32(&got_y),
+                &read_bf16_f32(&full_y),
+                3e-2,
+                5e-3,
+            );
+            got_s.eval();
+            full_s.eval();
+            assert_close(
+                &format!("{tag} state vs full"),
+                &got_s.to_float32().unwrap(),
+                &full_s.to_float32().unwrap(),
+                2e-2,
+                5e-3,
+            );
+        } else {
+            // When tail is <= 16 (FLA64 partial chunk vs non-FLA64 scalar / fused_step),
+            // verify tight numerical parity on `y` and `next_state`.
+            assert_close(
+                &format!("{tag} y"),
+                &read_bf16_f32(&got_y),
+                &read_bf16_f32(&ref_y),
+                3e-2,
+                5e-3,
+            );
+            got_s.eval();
+            ref_s.eval();
+            assert_close(
+                &format!("{tag} next_state"),
+                &got_s.to_float32().unwrap(),
+                &ref_s.to_float32().unwrap(),
+                2e-2,
+                5e-3,
+            );
+        }
+    }
+}
