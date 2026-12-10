@@ -51,6 +51,7 @@ import {
 } from '@mlx-node/dashboard';
 
 import { createCliLauncher, type DesktopCliConfig } from '../cli-launcher.js';
+import { createPanelBrowser, readBrowserEventMessage, readBrowserReplyMessage } from './browser-messages.js';
 import {
   firstClosing,
   LEDGER_DIR_ENV,
@@ -124,6 +125,9 @@ const earlyAppUpdates: unknown[] = [];
 const earlyRemoteStates: unknown[] = [];
 /** MAIN's late Peek saves that came before the runtime existed. */
 const earlyPeekSaves: unknown[][] = [];
+
+/** MAIN's agent tabs in Peek: one call per op, answered by MAIN or by the call's own timer. */
+const browser = createPanelBrowser((message) => toMain.postMessage(message));
 
 const REMOTE_CALL_TIMEOUT_MS = 30_000;
 /** A connect to a server whose token comes from 1Password may wait for Touch ID first. */
@@ -403,6 +407,24 @@ toMain.on('message', (event) => {
     }
     return;
   }
+  const browserReply = readBrowserReplyMessage(event.data);
+  if (browserReply === 'invalid') {
+    logError('[mlx] dropped a browser reply message of unknown shape');
+    return;
+  }
+  if (browserReply !== null) {
+    browser.reply(browserReply.id, browserReply.reply, browserReply.admitted, browserReply.tab);
+    return;
+  }
+  const browserEvent = readBrowserEventMessage(event.data);
+  if (browserEvent === 'invalid') {
+    logError('[mlx] dropped a browser event message of unknown shape');
+    return;
+  }
+  if (browserEvent !== null) {
+    browser.event(browserEvent.event);
+    return;
+  }
   const onePasswordReply = readOnePasswordReplyPost(event.data);
   if (onePasswordReply === 'invalid') {
     logError('[mlx] dropped a 1password reply message of unknown shape');
@@ -471,6 +493,7 @@ const closing = firstClosing();
 function teardown(code: number): void {
   shuttingDown = true;
   failAllPendingRemoteCalls('Control panel is shutting down.');
+  browser.close();
   failAllPendingOnePasswordCalls('Control panel is shutting down.');
   failAllPendingPeekCalls();
   for (const entry of earlyRemotePorts.splice(0)) {
@@ -528,6 +551,8 @@ runtime = createDashboardRuntime({
   gmailControl: (message) => post({ type: 'mlx-gmail', ...message }),
   // Remote Access actions; MAIN's broker forwards to RemoteManager and replies on the parent port.
   remoteControl: (request) => sendRemoteCall(request),
+  // Chat and Work drive agent tabs in Peek; MAIN checks every op before it touches a page.
+  browserControl: browser.control,
   // 1Password's Connect and Remove; MAIN's broker relays each to the 1Password helper and back.
   onePasswordControl: (request, signal) => sendOnePasswordCall(request, signal),
   // Peek sign-in's fill, Cancel and Clear; MAIN's broker hands each to its coordinator and replies on the parent port.

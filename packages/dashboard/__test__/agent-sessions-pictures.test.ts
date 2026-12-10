@@ -14,6 +14,7 @@ import {
   type UpdateLine,
 } from '../src/agent-sessions/transcript.js';
 import type { TranscriptEntry } from '../src/agent-sessions/types.js';
+import { formatShotText, parseBrowserResultText } from '../src/chat/browser/result-text.js';
 
 const SID = '01a20000-0000-7000-8000-0000000000f1';
 const T0 = 1_791_643_279_000;
@@ -242,5 +243,62 @@ describe('toolPictureBlocks', () => {
     const text = diskText([...updates, rewind], [...updates.map(() => false), true]);
     expect(parseUpdates(text).transcript).toEqual([]);
     expect(toolPictureBlocks(text, 'call_png')).toBeNull();
+  });
+});
+
+describe('browser screenshots as the agent keeps them', () => {
+  const HEADER = formatShotText({ url: 'https://shop.example/cart', title: 'Cart', width: 1280, height: 800 });
+  const JPEG = b64(5_000, 0x46);
+
+  /** A `browser_screenshot` call: `use_tool` or a direct call, its MCP result text `text`, no ACP image block. */
+  function shotCall(id: string, shape: 'use_tool' | 'direct', text: string): Update[] {
+    const name = shape === 'use_tool' ? 'use_tool' : 'mlx_browser__browser_screenshot';
+    return [
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: id,
+        title: name,
+        status: 'pending',
+        rawInput:
+          shape === 'use_tool'
+            ? { tool_name: 'mlx_browser__browser_screenshot', tool_input: {} }
+            : { variant: 'MCPTool', tool_name: name, tool_input: {} },
+        _meta: { 'x.ai/tool': { name } },
+      },
+      {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: id,
+        status: 'completed',
+        rawOutput: {
+          type: 'MCP',
+          tool_name: 'browser_screenshot',
+          server_name: 'mlx_browser',
+          output: { OkayOutput: text },
+        },
+      },
+    ];
+  }
+
+  it('R10 H-2: the header is the output whatever follows it; a direct call keeps its picture, use_tool only a stand-in', () => {
+    // `call_result.rs` joins the text and the image data URI with a newline; `use_tool` swaps the URI for a stand-in.
+    const updates = [
+      ...shotCall('call_use', 'use_tool', `${HEADER}\n[image content will be provided separately]`),
+      ...shotCall('call_direct', 'direct', `${HEADER}\ndata:image/jpeg;base64,${JPEG}`),
+    ];
+    const { stored, live, reducer } = both(updates);
+    expect(live).toEqual(stored);
+    const [used, direct] = live;
+    expect(used).toMatchObject({ name: 'use_tool', output: HEADER });
+    expect(used!.pictures).toBeUndefined();
+    expect(direct).toMatchObject({ name: 'mlx_browser__browser_screenshot', output: HEADER });
+    expect(direct!.truncated).toBeUndefined();
+    expect(direct!.pictures).toEqual([{ n: 0, mediaType: 'image/jpeg', bytes: 5_000 }]);
+    expect(parseBrowserResultText(used!.output!)?.kind).toBe('shot');
+    const text = diskText(updates);
+    expect(toolPictureBlocks(text, 'call_direct')).toEqual([{ mediaType: 'image/jpeg', data: JPEG }]);
+    expect(toolPictureBlocks(text, 'call_use')).toBeNull();
+    const probe = JPEG.slice(0, 40);
+    expect(JSON.stringify([...(Reflect.get(reducer, 'tools') as Map<string, unknown>).values()])).not.toContain(probe);
+    expect(JSON.stringify(parseUpdates(text))).not.toContain(probe);
   });
 });

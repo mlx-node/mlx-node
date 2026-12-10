@@ -930,6 +930,20 @@ async function bootstrap(): Promise<void> {
       }
       return remoteManager.handleAction(request as RemoteActionRequest);
     },
+    // The window is made after the broker; until then no window can host an agent tab.
+    agentTabs: {
+      call: (id, request) =>
+        controlPanel === null
+          ? Promise.resolve({
+              reply: { ok: false, code: 'no-window', reason: null, page: null, walk: null },
+              admitted: false,
+              tab: null,
+            })
+          : controlPanel.agentTabs.call(id, request),
+      abort: (id) => controlPanel?.agentTabs.abort(id),
+      childGone: () => controlPanel?.agentTabs.childGone(),
+      snapshot: () => controlPanel?.agentTabs.snapshot() ?? [],
+    },
     onePassword: (request, cancel) => onePasswordHost.call(request, cancel),
     tokenLinks: () =>
       remoteManager?.getState().savedHosts.flatMap((host) => (host.tokenLink === null ? [] : [host.tokenLink])) ?? [],
@@ -970,9 +984,11 @@ async function bootstrap(): Promise<void> {
     },
     attachRemoteControlRenderer: (connector) => {
       broker?.setExternalRenderer(connector);
+      controlPanel?.setExternalRenderer(true);
     },
     restoreLocalRenderer: () => {
       broker?.setExternalRenderer(null);
+      controlPanel?.setExternalRenderer(false);
     },
     onRemoteEngineModeChange: async (active) => {
       if (active) {
@@ -1029,6 +1045,7 @@ async function bootstrap(): Promise<void> {
     onControlPanelReady: (contents) => {
       broker?.attach(contents);
     },
+    onAgentTabEvent: (event) => broker?.sendBrowserEvent(event),
   });
   launchVisibility.ready(controlPanel);
 

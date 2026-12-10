@@ -290,7 +290,7 @@ describe("a paired peer's last say", () => {
       mode: 'work',
       logins: s.source,
       providers: noProviders(),
-      // The fake agent reports `mlx_logins` ready only beside `mlx_web`, which Work does not have.
+      // Caps the start's wait for the app servers' ready report.
       timings: { mcpReadyMs: 50 },
       mutate: (scenario) => heldReading(scenario, gates),
     });

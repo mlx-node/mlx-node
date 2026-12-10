@@ -65,6 +65,15 @@
  * once the sign-in is done, `{type: 'mlx-gmail', action: 'focus'}`. Handed to {@link BrokerDeps.gmail} only from the
  * live child; anything else is reported and dropped.
  *
+ * ## Agent tabs
+ *
+ * The Control Panel's browser service posts `{type: 'mlx-browser-call', id, request}` and may post
+ * `{type: 'mlx-browser-abort', id}`. A call is read field by field and run by {@link BrokerDeps.agentTabs}; its reply
+ * goes back only to the child that asked, and only while that child is the live one. Ids are kept apart per child, so
+ * a new child's `b-1` never meets an old child's op that is still winding down. A child that exits leaves its ops
+ * aborted and every agent tab idle, but the tabs stay for the next child, which is first told each conversation's stop
+ * generation. Tab state changes go to the live child with {@link ControlPanelBroker.sendBrowserEvent}.
+ *
  * ## 1Password
  *
  * The panel's `{type: 'mlx-onepassword', id, request}` goes to {@link BrokerDeps.onePassword} (the 1Password helper,
@@ -97,8 +106,9 @@
 
 import { basename, dirname, isAbsolute, normalize, resolve } from 'node:path';
 
-import type { RemoteTokenLink } from '@mlx-node/dashboard';
+import type { AgentTabAnswer, AgentTabEvent, AgentTabRequest, RemoteTokenLink } from '@mlx-node/dashboard';
 
+import { readBrowserAbortMessage, readBrowserCallMessage } from '../control-panel/browser-messages.js';
 import {
   IDLE_SILENT_TICKS,
   PEEK_SAVES_MAX,
@@ -228,6 +238,10 @@ export interface ControlPanelChild {
   sendRemoteReply?(id: string, response: unknown): void;
   /** Transfer a Remote Control client port to the CONTROL PANEL process. Throws if the channel is gone. */
   sendRemotePort?(port: BrokerPort, portId: string): void;
+  /** Post `{type: 'mlx-browser-reply', id, reply, admitted, tab}` on the parent port. Throws if the channel is gone. */
+  sendBrowserReply?(id: string, answer: AgentTabAnswer): void;
+  /** Post `{type: 'mlx-browser-event', event}` on the parent port. Throws if the channel is gone. */
+  sendBrowserEvent?(event: AgentTabEvent): void;
   /** Post `{type: 'mlx-onepassword-reply', id, reply}` on the parent port. Throws if the channel is gone. */
   sendOnePasswordReply?(id: string, reply: unknown): void;
   /** Post `{type: 'mlx-peek-reply', id, reply}` on the parent port. Throws if the channel is gone. */
@@ -258,10 +272,23 @@ export type BrokerEvent =
   | { type: 'remote-call-message-ignored' }
   /** An `mlx-remote-port-ready` message whose shape is not known. Nothing was settled. */
   | { type: 'remote-port-ready-message-ignored' }
+  /** An `mlx-browser-call` or `mlx-browser-abort` message of another shape. Nothing ran. */
+  | { type: 'browser-message-ignored' }
   /** An `mlx-onepassword` message whose shape or request is not known. Nothing reached the 1Password helper. */
   | { type: 'onepassword-message-ignored' }
   /** An `mlx-peek` message whose shape or request is not known. Nothing reached the Peek sign-in coordinator. */
   | { type: 'peek-message-ignored' };
+
+/** MAIN's agent tabs, as the broker hands them the Control Panel's ops. */
+export interface BrokerAgentTabs {
+  /** Always answers. */
+  call(id: string, request: AgentTabRequest): Promise<AgentTabAnswer>;
+  abort(id: string): void;
+  /** The Control Panel exited: its ops end and every tab goes idle. */
+  childGone(): void;
+  /** The events a new child is told first: each conversation's stop generation, which its calls must carry. */
+  snapshot(): AgentTabEvent[];
+}
 
 /**
  * Everything that touches Electron. `Target` is the renderer handle — a
@@ -293,6 +320,8 @@ export interface BrokerDeps<Target> {
   gmail?: { open(url: string): void; focus(): void };
   /** Remote access action handler in MAIN. Absent: every `mlx-remote-call` receives a 503 `E_UNAVAILABLE` reply. */
   remoteCall?: (request: unknown) => Promise<unknown>;
+  /** The window's agent tabs. Absent: every `mlx-browser-call` is answered `no-window`. */
+  agentTabs?: BrokerAgentTabs;
   /**
    * The 1Password helper (`onepassword-host.ts`). Never rejects. `cancel` aborts when the panel says nobody waits for
    * the call. Absent: every call is answered `stopped`.
@@ -329,6 +358,8 @@ export interface ControlPanelBroker<Target> {
   publishAppUpdate(state: unknown): void;
   /** Keep `state` as the remote access state, and post it to the live child and to every later one. Never throws. */
   sendRemoteState(state: unknown): void;
+  /** Post an agent tab's state change or close to the live child; dropped when none is up. Never throws. */
+  sendBrowserEvent(event: AgentTabEvent): void;
   /**
    * Open an additional concurrent remote client channel into the CONTROL PANEL process.
    * Spawns CONTROL PANEL if not yet up and waits for its bounded ready acknowledgement;
@@ -492,6 +523,15 @@ export function createControlPanelBroker<Target>(
     }
   }
 
+  /** Without it a new child stamps its calls 0, and MAIN refuses every call of a conversation that was ever stopped. */
+  function pushBrowserGens(target: ControlPanelChild): void {
+    try {
+      for (const event of deps.agentTabs?.snapshot() ?? []) target.sendBrowserEvent?.(event);
+    } catch {
+      // The tabs' own failure, or a channel that is gone (an exit is on its way); the fork goes on.
+    }
+  }
+
   function failAllPendingRemotePorts(): void {
     const entries = [...pendingRemotePorts.values()];
     pendingRemotePorts.clear();
@@ -618,6 +658,43 @@ export function createControlPanelBroker<Target>(
               message: describe(error),
             }),
         );
+      return;
+    }
+    const browserCall = readBrowserCallMessage(value);
+    if (browserCall !== null) {
+      if (browserCall === 'invalid') {
+        deps.report({ type: 'browser-message-ignored' });
+        return;
+      }
+      const targetChild = w.child;
+      const replyIfLive = (answer: AgentTabAnswer): void => {
+        if (disposed || watch !== w || child !== targetChild) return;
+        try {
+          targetChild.sendBrowserReply?.(browserCall.id, answer);
+        } catch {
+          // Channel closed while the op ran; exit handling owns what follows.
+        }
+      };
+      const tabs = deps.agentTabs;
+      if (tabs === undefined) {
+        replyIfLive({
+          reply: { ok: false, code: 'no-window', reason: null, page: null, walk: null },
+          admitted: false,
+          tab: null,
+        });
+        return;
+      }
+      // Tabs that threw leave MAIN no answer: it does not know if they took the owner, so it sends none, and the panel's
+      // timer ends the call with the send's generation kept.
+      void Promise.resolve()
+        .then(() => tabs.call(browserOpId(w, browserCall.id), browserCall.request))
+        .then(replyIfLive, () => undefined);
+      return;
+    }
+    const browserAbort = readBrowserAbortMessage(value);
+    if (browserAbort !== null) {
+      if (browserAbort === 'invalid') deps.report({ type: 'browser-message-ignored' });
+      else deps.agentTabs?.abort(browserOpId(w, browserAbort.id));
       return;
     }
     const onePassword = readOnePasswordCallMessage(value);
@@ -902,6 +979,7 @@ export function createControlPanelBroker<Target>(
     const spawnRow = record({ k: 'child.spawn', role: 'panel', gen: forks, ...(pid === null ? {} : { pid }) });
     w = {
       child,
+      gen: forks,
       spawnRow,
       spawnedAt: spawnedAtMs,
       heard: false,
@@ -925,6 +1003,7 @@ export function createControlPanelBroker<Target>(
     armTick(w);
     sendAppUpdate(child);
     pushRemoteState(child);
+    pushBrowserGens(child);
     sendLateSaves(child);
     return child;
   }
@@ -934,6 +1013,11 @@ export function createControlPanelBroker<Target>(
     child = null;
     failAllPendingRemotePorts();
     closeAllRemotePorts();
+    try {
+      deps.agentTabs?.childGone();
+    } catch {
+      // The tabs' own failure; the restart below must still run.
+    }
     const exitedWatch = watch !== null && watch.child === exited ? watch : null;
     if (exitedWatch !== null) {
       watch = null;
@@ -1309,6 +1393,14 @@ export function createControlPanelBroker<Target>(
       hasRemoteState = true;
       if (child !== null && !disposed) pushRemoteState(child);
     },
+    sendBrowserEvent(event: AgentTabEvent): void {
+      if (child === null || disposed) return;
+      try {
+        child.sendBrowserEvent?.(event);
+      } catch {
+        // A channel that is gone means an exit is on its way; the next child starts with every tab idle.
+      }
+    },
     openRemotePort(timeoutMs = DEFAULT_REMOTE_PORT_READY_TIMEOUT_MS): Promise<BrokerPort | null> {
       if (disposed) return Promise.resolve(null);
       const live = ensureChild();
@@ -1511,6 +1603,8 @@ interface Intent {
 
 interface Watch {
   child: ControlPanelChild;
+  /** Which fork this is: keeps one child's op ids apart from the next one's. */
+  gen: number;
   spawnRow: string | null;
   spawnedAt: number;
   /** A message arrived since the last tick. */
@@ -1541,6 +1635,11 @@ interface Watch {
 /** The child said `mlx-closing`: its pending calls are already answered, so a reply to it reaches no one. */
 function closing(w: Watch): boolean {
   return w.cancelled !== null;
+}
+
+/** The agent tabs' id of a child's op. */
+function browserOpId(w: Watch, id: string): string {
+  return `${String(w.gen)}/${id}`;
 }
 
 /** The `action` of a refused engine or app update message, for the log: at most 40 characters. */

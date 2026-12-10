@@ -144,6 +144,17 @@
   background: var(--danger);
 }
 
+/* An agent tab's run state in the same place: on the baseline, raised to the middle of the cap height. */
+.agentDot {
+  flex: none;
+  translate: 0 calc(3px - 0.5cap);
+}
+
+/* An agent tab no turn uses: its mark goes quiet. */
+.tabIcon[data-idle] {
+  color: var(--text-secondary);
+}
+
 /* Over the tab's right end: shown on the tab in front, and on any tab under the pointer. */
 .tabClose {
   position: absolute;
@@ -190,6 +201,14 @@
   position: relative;
   min-height: 0;
   flex: 1 1 auto;
+}
+
+/* Over an agent tab's page while the agent drives: the user's pointer stays off it. Clear, so a capture still sees the
+   page. */
+.agentShield {
+  position: absolute;
+  z-index: 1;
+  inset: 0;
 }
 
 /* Over the pages while the divider moves: a page under the pointer would take its events. */
@@ -257,6 +276,10 @@
 
 button.address {
   cursor: text;
+}
+
+.address[data-locked] {
+  color: var(--text-muted);
 }
 
 @media (hover: hover) and (pointer: fine) {

@@ -437,6 +437,8 @@ export async function storedWhen(
 export interface FakeServiceOptions {
   /** Gmail of the service (default: none, Gmail reads as unavailable). */
   gmail?: ChatServiceOptions['gmail'];
+  /** The agent tabs (default: none, no session gets `mlx_browser`). */
+  browser?: ChatServiceOptions['browser'];
   /** The sign-in tools of the service (default: none, no session gets `mlx_logins`). */
   logins?: ChatServiceOptions['logins'];
   mutate?: (scenario: Json) => void;
@@ -471,6 +473,8 @@ export interface FakeServiceOptions {
   readTraceCalls?: ChatServiceOptions['readTraceCalls'];
   /** The server's per-session size files (default: none read). */
   contextSizes?: string;
+  /** The size on disk of a model path (default: the service's own disk read). */
+  modelSize?: ChatServiceOptions['modelSize'];
 }
 
 export interface FakeService {
@@ -573,7 +577,14 @@ export function fakeService(name: string, options: FakeServiceOptions = {}): Fak
       ...(options.now === undefined ? {} : { now: options.now }),
       ...(options.readTraceCalls === undefined ? {} : { readTraceCalls: options.readTraceCalls }),
       ...(options.contextSizes === undefined ? {} : { contextSizes: options.contextSizes }),
+      ...(options.modelSize === undefined ? {} : { modelSize: options.modelSize }),
       ...(options.gmail === undefined ? {} : { gmail: options.gmail }),
+      ...(options.browser === undefined
+        ? {}
+        : {
+            browser: options.browser,
+            browserServer: { command: process.execPath, script: join(root, 'no-browser.js') },
+          }),
       ...(options.logins === undefined ? {} : { logins: options.logins }),
     });
   const records = (): Json[] => readRecords(recordTo);

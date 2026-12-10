@@ -21,6 +21,7 @@ import {
   parseUpdates,
   promptModels,
   runsNamed,
+  toolOutputCut,
   truncateField,
   WAKE_PROMPT_ID,
   workflowCommand,
@@ -78,6 +79,11 @@ import {
 } from '../acp/messages.js';
 import { AgentProcess, spawnAgent, type AgentExit, type SpawnAgent } from '../acp/process.js';
 import type { AttachmentInput } from '../attachment-rule.js';
+import { callSignature } from '../browser-host/broker.js';
+import { ledgerAdds, type LedgerAdd } from '../browser-host/format.js';
+import type { BrowserSource } from '../browser-host/service.js';
+import type { BrowserCall } from '../browser/args.js';
+import type { RefSeen } from '../browser/main-wire.js';
 import {
   allowedCommands,
   checkCommand,
@@ -102,7 +108,7 @@ import {
 import type { ProviderSource } from '../providers/source.js';
 import type { ProviderId } from '../providers/types.js';
 import { needleList } from '../redact.js';
-import { HELP_SKILL_BUNDLE, HELP_SKILL_FILE } from '../skills/manifest.js';
+import { BROWSER_SKILL_FILE, HELP_SKILL_BUNDLE, HELP_SKILL_FILE } from '../skills/manifest.js';
 import { stepLevel } from '../thinking-levels.js';
 import { EFFORT_CONFIG_ID, modelThinking } from '../thinking.js';
 import {
@@ -110,6 +116,7 @@ import {
   type AgentModeState,
   type AgentWatchAnswer,
   type AutoAsk,
+  type BrowserInteraction,
   type CompactionState,
   type CompactOutcome,
   type HookRunState,
@@ -189,11 +196,22 @@ import {
 } from './never-rules.js';
 import { appReadPdfPaths, installPdfTool, READ_PDF_WORKFLOW } from './pdf-tool.js';
 import {
+  BROWSER_OPEN_DENIED_NOTE,
+  BROWSER_STOPPED_NOTE,
+  BROWSER_TAB_REPLACED_NOTE,
+  BROWSER_TYPE_DENIED_NOTE,
+  browserActDeniedNote,
+  isBrowserActDeniedNote,
+  browserInteraction,
+  browserRequest,
+  decideBrowserPermission,
   decideChatPermission,
   decideWorkWebPermission,
   entriesReadMail,
+  originHost,
   mailReadCall,
   noteAnswer,
+  onlyGuardAsked,
   pdfLaunchRow,
   planAnswer,
   planInteraction,
@@ -211,6 +229,9 @@ import {
   webCall,
   webDeniedNote,
   webInteraction,
+  type BrowserDecision,
+  type BrowserPermissionContext,
+  type BrowserRequest,
   type WebAsk,
   turnOutcome,
   updateReadsMail,
@@ -225,6 +246,9 @@ import {
   ALLOW_EDITS_SESSION_OPTION_ID,
   ALLOW_ONCE_OPTION_ID,
   ALWAYS_ALLOW_OPTION_ID,
+  BROWSER_SERVER_NAME,
+  BROWSER_TOOL_KEYS,
+  type BrowserServerInput,
   CHAT_CONFIG_TOML,
   CHAT_REQUIREMENTS_TOML,
   CHAT_SKILL_PLUGIN,
@@ -245,6 +269,7 @@ import {
   WEB_TOOL_KEYS,
   webFetchReady,
   webSearchReady,
+  workBrowserGuardHookName,
   workGuardHookName,
   workGuardManifest,
   workGuardName,
@@ -696,6 +721,12 @@ export interface AgentHostOptions {
   gmail?: GmailSource;
   /** How the agent starts `mlx_gmail` (the app's Node and the server script). */
   gmailServer?: { command: string; script: string };
+  /** The desktop app's agent tabs: every session gets `mlx_browser` while its endpoint is up. */
+  browser?: BrowserSource;
+  /** How the agent starts `mlx_browser` (the app's Node and the server script). */
+  browserServer?: { command: string; script: string };
+  /** Whether a model takes images: `browser_screenshot` is listed for a session that starts on it. */
+  modelImages?: (modelId: string) => Promise<boolean>;
   /** Sign-in: whether a session gets `mlx_logins`, its endpoint and key, and the switch read before a start. */
   logins?: LoginsSource;
   /** How the agent starts `mlx_logins` (the app's Node and the server script). */
@@ -900,6 +931,8 @@ interface TurnRecord {
   /** Chat only: the cap's time left when `capTimer` was armed at `capFrom`, or since a compaction paused it. */
   capLeft: number | null;
   capFrom: number;
+  /** Chat only: browser waits on the user (an open browser card, a call held while the user has the tab). */
+  capHolds: number;
   graceTimer: ReturnType<typeof setTimeout> | null;
   /** Ends the turn before the prompt was sent (cancel during start). */
   abort: ((result: TurnResult) => void) | null;
@@ -919,6 +952,29 @@ interface TurnRecord {
   continues: number;
   /** Work: the prompt is a typed `/workflow pause|resume|stop <name>`. */
   runCommand: ReturnType<typeof workflowCommand>;
+}
+
+/** One owner's browser answers: calls decided, each site the user allowed or refused, and whether MAIN stopped it. */
+interface BrowserOwnerState {
+  approvals: number;
+  origins: Map<string, 'allow' | 'deny'>;
+  /** The agent-bar Stop or the tab's close hit the owner: its browser requests are refused, with no card. */
+  stopped: boolean;
+}
+
+/** A browser card: the call it covers, the owner id its grant names, and the site it covers. */
+interface BrowserAsk {
+  call: BrowserCall;
+  owner: string;
+  origin: string;
+  /** A click, type or press: the agent tab it acts on, as the card opened; null when none was known. */
+  tab: number | null;
+  /** A click or type: its ref as the card showed it; null for any other call, or a ref no list showed. */
+  seen: RefSeen | null;
+  /** The request's tool call id: the grant an allow mints is bound to it. */
+  toolCallId: string;
+  /** The request: the move to Bypass writes its history line as for a new one. */
+  req: PermissionRequest;
 }
 
 /** A workflow run the host holds; one object from its first `active` until it leaves the ended list. */
@@ -981,6 +1037,12 @@ interface HostSession {
   loginStops: Array<{ owner: Owner; stop: AbortController }>;
   /** Chat: Gmail search or read results are in the session's context (this run, or its entries on disk). */
   mailRead: boolean;
+  /** The session was started or loaded with `mlx_browser`. */
+  browser: boolean;
+  /** The key of this session's `mlx_browser`; revoked when the session goes, loads again, or the agent exits. */
+  browserKey: string | null;
+  /** Per owner id, until the owner ends: browser calls decided (Chat's cap) and the sites the user answered. */
+  browserOwners: Map<string, BrowserOwnerState>;
   turn: TurnRecord | null;
   interactions: Map<string, OpenInteraction>;
   /** Work: providers whose key was already reported printed in this session. */
@@ -1094,6 +1156,8 @@ interface Running {
   launch: AgentLaunch;
   /** Work: the hook name of this start's guard; a shell request must name exactly this one. */
   guardHook: string | null;
+  /** Work: the hook name of this start's guard for `mlx_browser` calls. */
+  browserGuardHook: string | null;
   /** Work: this process answered `_x.ai/subagent/message` as not found (an agent without the feature on). */
   messagesOff: boolean;
   /** The endpoint file's facts per model id at this start, for the About block: never the token or the url. */
@@ -1194,11 +1258,22 @@ export class AgentHost {
   private readonly questionRequests = new WeakMap<Interaction, QuestionRequest>();
   /** Chat: the call each open web card is about. */
   private readonly webAsks = new WeakMap<Interaction, WebAsk>();
+  /** The call each open browser card is about. */
+  private readonly browserAsks = new WeakMap<Interaction, BrowserAsk>();
+  /** Work: the owner id of each open ordinary card of the session's own browser request (a user hook asked too). */
+  private readonly ownBrowserCards = new WeakMap<Interaction, string>();
   /** Work: the `mlx_web` call behind an open helper permission card (null when its input is not a valid object). */
   private readonly helperWebCalls = new WeakMap<
     PermissionInteraction,
     { tool: WebGateTool; input: Record<string, unknown> } | null
   >();
+  /**
+   * Work: the agent tab each ordinary card of a browser click, type or press on a known site acts on (a helper's, or
+   * one a user hook asked for), as its request came.
+   */
+  private readonly browserActCards = new WeakMap<Interaction, number | null>();
+  /** Work: the open helper permission cards of a browser `open` or `type`; after a mail read only the user answers them. */
+  private readonly helperBrowserMailCards = new WeakSet<PermissionInteraction>();
   /** Work: the words a never-allow answer to an open command card would keep, as the command holds them. */
   private readonly neverOffers = new WeakMap<Interaction, NeverOffer>();
   /** Work: never-allow rule hits of each typed turn, wake turn or run so far. */
@@ -1513,8 +1588,8 @@ export class AgentHost {
   /**
    * Work: the user's Stop of one workflow run, through `_x.ai/workflows/stop`: a live run, or one that waits on the
    * person and the agent can stop (it refuses a run out of agents). `not-live` for any other. Its open cards are
-   * answered `cancelled` at once; the run leaves on its terminal `workflow_updated`, and a rejected or failed stop gives
-   * it back.
+   * answered `cancelled` and its browser calls end `stopped` at once; the run leaves on its `cancelled`
+   * `workflow_updated` (its browser owner lives on: the agent can resume it), and a rejected or failed stop gives it back.
    */
   async stopRun(sessionId: string, runId: string): Promise<RunStop> {
     return this.stopRunAs(sessionId, runId, 'you');
@@ -1531,6 +1606,8 @@ export class AgentHost {
     run.stopping = true;
     this.armStopTimer(session, runId, run);
     this.closeOwned(session, (o) => o.kind === 'run' && o.runId === runId, 'cancelled');
+    // The agent may refuse, and can resume a cancelled run: the run's browser stop, steps and grants stay.
+    this.opts.browser?.cancelCalls(session.browserKey, runOwnerId(runId));
     this.emitRuns(session);
     let outcome: 'stopped' | 'rejected' | null = null;
     try {
@@ -1829,8 +1906,9 @@ export class AgentHost {
 
   /**
    * The provider keys are known (a linked key in use waited for, bounded, unless a paired peer started `input`) and,
-   * while Gmail is on for this mode, its endpoint is up and its token fresh; the sign-in endpoint is up and its switch
-   * read. `stopped` aborts once the work it prepares for ended: no linked key is read from then.
+   * while Gmail is on for this mode, its endpoint is up and its token fresh; the browser endpoint is up; the sign-in
+   * endpoint is up and its switch read. `stopped` aborts once the work it prepares for ended: no linked key is read
+   * from then.
    */
   private async prepared(input: LoadInput | CreateInput, stopped?: AbortSignal): Promise<void> {
     await this.opts.providers.settled();
@@ -1838,7 +1916,7 @@ export class AgentHost {
       ...(input.unlinkedOnly === true ? { unlinkedOnly: true } : {}),
       ...(stopped === undefined ? {} : { signal: stopped }),
     });
-    await this.opts.gmail?.fresh();
+    await Promise.all([this.opts.gmail?.fresh(), this.opts.browser?.fresh()]);
     await this.opts.logins?.fresh();
   }
 
@@ -1864,7 +1942,9 @@ export class AgentHost {
     if (!running.models.some((m) => m.modelId === input.modelId)) throw new AgentHostError('model-unavailable');
     const cwd = await this.sessionCwd(input.cwd);
     const web = this.sessionWeb();
+    const browserImages = this.opts.browser === undefined ? false : await this.modelImages(input.modelId);
     const gmail = this.sessionGmail();
+    const browser = this.sessionBrowser(browserImages);
     const logins = this.sessionLogins();
     const ledgerFile = this.newLedgerFile();
     const gateFile = this.gateFileFor(ledgerFile);
@@ -1873,13 +1953,14 @@ export class AgentHost {
     if (gateFile !== null) saveGateFile(gateFile, { mode: 'open' });
     this.sessionsNew += 1;
     try {
-      const params = this.newParams(running, cwd, input.modelId, web, ledgerFile, gateFile, gmail, logins);
+      const params = this.newParams(running, cwd, input.modelId, web, ledgerFile, gateFile, gmail, browser, logins);
       reply = readSessionReply(await this.call(running, 'session/new', params, ACP_TIMEOUTS['session/new']));
       if (reply.sessionId === null) throw new AgentHostError('agent-protocol-error');
     } catch (error) {
       removeLedgerFile(ledgerFile);
       removeLedgerFile(gateFile);
       this.opts.gmail?.revokeKey(gmail?.key ?? null);
+      this.opts.browser?.revokeKey(browser?.key ?? null);
       this.opts.logins?.revokeKey(logins?.key ?? null);
       throw error;
     } finally {
@@ -1891,6 +1972,8 @@ export class AgentHost {
     session.web = web;
     session.gmail = gmail !== null;
     session.gmailKey = gmail?.key ?? null;
+    session.browser = browser !== null;
+    session.browserKey = browser?.key ?? null;
     session.logins = logins !== null;
     this.setLoginKey(session, logins?.key ?? null);
     session.efforts = reply.efforts;
@@ -1951,6 +2034,7 @@ export class AgentHost {
       capTimer: null,
       capLeft: null,
       capFrom: 0,
+      capHolds: 0,
       graceTimer: null,
       abort: null,
       between: false,
@@ -1996,6 +2080,7 @@ export class AgentHost {
     wake.cancelled = true;
     wake.phase = 'cancelling';
     this.closeOwned(session, (o) => o.kind === 'wake', 'cancelled');
+    this.opts.browser?.ownerEnded(session.browserKey, wake.turnId);
     this.emitTurn(session);
     const running = this.running;
     if (running !== null) {
@@ -2024,6 +2109,10 @@ export class AgentHost {
       throw new InteractionError('not-offered');
     }
     if (note !== undefined && optionId !== REJECT_ONCE_OPTION_ID) throw new InteractionError('not-offered');
+    if (optionId !== REJECT_ONCE_OPTION_ID && this.actCardGone(session, open.interaction)) {
+      this.replacedBrowser(session, interactionId, open, 'answered');
+      return null;
+    }
     const withNote = note === undefined ? null : noteAnswer(optionId, note);
     if (withNote !== null) {
       const card = open.interaction;
@@ -2123,14 +2212,16 @@ export class AgentHost {
 
   /**
    * Work, the move to Bypass: whether an open permission card may be answered `allow-once` automatically. False for
-   * non-permission cards, cards without `allow-once`, and helper `mlx_web` cards waiting for post-mail consent.
+   * non-permission cards, cards without `allow-once`, and helper `mlx_web`, browser `open` and browser `type` cards
+   * waiting for post-mail consent.
    */
   canAllowOpen(sessionId: string, interactionId: string): boolean {
     const session = this.sessions.get(sessionId);
     const open = session?.interactions.get(interactionId);
     if (session === undefined || open === undefined || open.interaction.kind !== 'permission') return false;
     if (!open.interaction.options.some((o) => o.optionId === ALLOW_ONCE_OPTION_ID)) return false;
-    if (this.helperWebCalls.has(open.interaction) && this.requiresWebConsent(session)) return false;
+    const mailBound = this.helperWebCalls.has(open.interaction) || this.helperBrowserMailCards.has(open.interaction);
+    if (mailBound && this.requiresWebConsent(session)) return false;
     return true;
   }
 
@@ -2144,6 +2235,10 @@ export class AgentHost {
     const session = this.sessions.get(sessionId)!;
     const open = session.interactions.get(interactionId)!;
     if (open.interaction.kind !== 'permission') return false;
+    if (this.actCardGone(session, open.interaction)) {
+      this.replacedBrowser(session, interactionId, open, 'cancelled');
+      return false;
+    }
     if (this.helperWebCalls.has(open.interaction)) {
       if (session.ledgerDirty) this.saveLedger(session);
       if (session.gateFile !== null && !existsSync(session.gateFile)) this.writeGate(session);
@@ -2169,6 +2264,43 @@ export class AgentHost {
     }
     this.recordDenied(session, open.owner);
     this.settleInteraction(session, interactionId, open.withdrawn, 'cancelled');
+    return true;
+  }
+
+  /**
+   * Work, the move to Bypass: an open browser card is decided again as a new request of its call in Bypass is
+   * ({@link browserAllowAll}). One Bypass allows (a first act on a site) gets its history line, then the checks again
+   * (the mode, the owner live and not stopped, the site, post-mail consent, the card still open), then its grant and
+   * `allow-once`; a click, type or press whose tab is gone is refused with the tab note. An `open` or `type` card
+   * Bypass also asks for stays. False when the card was not allowed.
+   */
+  async allowOpenBrowser(sessionId: string, interactionId: string): Promise<boolean> {
+    const session = this.sessions.get(sessionId);
+    const open = session?.interactions.get(interactionId);
+    const ask = open === undefined ? undefined : this.browserAsks.get(open.interaction);
+    const proc = this.running?.process;
+    if (session === undefined || open === undefined || ask === undefined || proc === undefined) return false;
+    const allowed = (): Extract<BrowserDecision, { kind: 'bypass' }> | null => {
+      if (!this.asks(proc, session, open.owner) || session.browserOwners.get(ask.owner)?.stopped === true) return null;
+      const now = decideBrowserPermission(ask.call, this.browserFacts(session, ask.owner, this.modeOf(session.id)));
+      return now.kind === 'bypass' ? now : null;
+    };
+    if (allowed() === null) return false;
+    const mark = this.browserAllowAllMark(proc, session, open.owner, ask.req);
+    const written = await this.writeLine(session, mark);
+    const now = session.interactions.get(interactionId) === open ? allowed() : null;
+    if (!written || now === null) {
+      if (written) this.withdraw(session, mark);
+      return false;
+    }
+    if (isBrowserAct(ask.call) && (ask.tab === null || ask.tab !== this.actTab(session, ask.call))) {
+      this.withdraw(session, mark);
+      this.replacedBrowser(session, interactionId, open, 'cancelled');
+      return false;
+    }
+    this.grantBrowser(session, ask.owner, ask.toolCallId, ask.call, now.origin, ask.tab, ask.seen);
+    this.settleInteraction(session, interactionId, ALLOW_ONCE_ANSWER, 'answered');
+    this.opts.listener?.onModeMarked?.(session.id, mark);
     return true;
   }
 
@@ -2379,8 +2511,8 @@ export class AgentHost {
 
   /**
    * A paired peer answers the session's open card `interactionId` (a question, a plan, a permission and its note, an MCP
-   * form, a web card): the session is {@link HostSession.peerLed} before the answer method runs, so before anything
-   * reaches the agent, and stays so when that method then refuses the answer.
+   * form, a web or browser card): the session is {@link HostSession.peerLed} before the answer method runs, so before
+   * anything reaches the agent, and stays so when that method then refuses the answer.
    */
   peerAnswers(sessionId: string, interactionId: string): void {
     const session = this.sessions.get(sessionId);
@@ -2431,15 +2563,101 @@ export class AgentHost {
   }
 
   /**
+   * The user's answer to a browser card (Chat or Work). `allow`: the call's grant, then `allow-once`; an `act` card
+   * also allows its site until the owner ends (an `open` or `type` card covers only its own call). `deny`:
+   * `reject-once` with the note, so the turn goes on; an `act` card's site is refused for the rest of the owner's turn.
+   */
+  answerBrowser(sessionId: string, interactionId: string, choice: 'allow' | 'deny'): void {
+    const session = this.sessions.get(sessionId);
+    const open = session?.interactions.get(interactionId);
+    const ask = open === undefined ? undefined : this.browserAsks.get(open.interaction);
+    if (session === undefined || open === undefined || open.interaction.kind !== 'browser' || ask === undefined) {
+      throw new InteractionError('not-found');
+    }
+    if (choice === 'deny') {
+      this.denyBrowser(session, interactionId, open, ask, 'answered');
+      return;
+    }
+    if (isBrowserAct(ask.call) && (ask.tab === null || ask.tab !== this.actTab(session, ask.call))) {
+      this.replacedBrowser(session, interactionId, open, 'answered');
+      return;
+    }
+    const kind = open.interaction.ask;
+    if (kind === 'act') this.browserOwner(session, ask.owner).origins.set(ask.origin, 'allow');
+    this.grantBrowser(
+      session,
+      ask.owner,
+      ask.toolCallId,
+      ask.call,
+      kind === 'open' ? null : ask.origin,
+      ask.tab,
+      ask.seen,
+    );
+    this.settleInteraction(session, interactionId, ALLOW_ONCE_ANSWER, 'answered');
+  }
+
+  /**
+   * A click, type or press card whose tab is gone: refused with the note, no grant and no answer for its site, so the
+   * agent takes a new list.
+   */
+  private replacedBrowser(
+    session: HostSession,
+    interactionId: string,
+    open: OpenInteraction,
+    reason: 'answered' | 'cancelled',
+  ): void {
+    const card = open.interaction;
+    const canReject =
+      card.kind !== 'permission' ||
+      card.options.some((o) => o.optionId === REJECT_ONCE_OPTION_ID && o.kind === 'reject_once');
+    const answer = canReject ? noteAnswer(REJECT_ONCE_OPTION_ID, BROWSER_TAB_REPLACED_NOTE) : null;
+    this.settleInteraction(session, interactionId, answer ?? open.withdrawn, reason);
+    if (answer !== null && open.callSession === session.id) {
+      this.opts.listener?.onWebDenied?.(session.id, BROWSER_TAB_REPLACED_NOTE);
+    }
+  }
+
+  /** An ordinary card of a browser act whose tab is gone: none was known, or it is not the tab the host knows now. */
+  private actCardGone(session: HostSession, card: Interaction): boolean {
+    if (!this.browserActCards.has(card)) return false;
+    const tab = this.browserActCards.get(card) ?? null;
+    return tab === null || tab !== (this.opts.browser?.refTab(session.id) ?? null);
+  }
+
+  /** The browser card is answered "not allowed": the agent skips the call, reads the note and goes on. */
+  private denyBrowser(
+    session: HostSession,
+    interactionId: string,
+    open: OpenInteraction,
+    ask: BrowserAsk,
+    reason: 'answered' | 'expired',
+  ): void {
+    const kind = open.interaction.kind === 'browser' ? open.interaction.ask : 'act';
+    const note =
+      kind === 'open'
+        ? BROWSER_OPEN_DENIED_NOTE
+        : kind === 'type'
+          ? BROWSER_TYPE_DENIED_NOTE
+          : browserActDeniedNote(originHost(ask.origin));
+    if (kind === 'act') this.browserOwner(session, ask.owner).origins.set(ask.origin, 'deny');
+    const answer = noteAnswer(REJECT_ONCE_OPTION_ID, note);
+    this.settleInteraction(session, interactionId, answer ?? open.withdrawn, reason);
+    if (answer !== null && open.callSession === session.id) this.opts.listener?.onWebDenied?.(session.id, note);
+  }
+
+  /**
    * Nobody can answer (the window is gone): every open permission request is denied, which ends a typed turn that
-   * owns it as `denied`, every open web card is denied with its note (the answer goes on without it), and every other
-   * card is withdrawn (a sign-in card's agent reads `not_answered`).
+   * owns it as `denied`, every open web or browser card is denied with its note (the answer goes on without it), and
+   * every other card is withdrawn (a sign-in card's agent reads `not_answered`).
    */
   denyOpen(): void {
     for (const session of this.sessions.values()) {
       for (const [id, open] of session.interactions) {
+        const browser = this.browserAsks.get(open.interaction);
         if (open.interaction.kind === 'web') {
           this.denyWeb(session, id, open, 'expired');
+        } else if (browser !== undefined) {
+          this.denyBrowser(session, id, open, browser, 'expired');
         } else if (open.interaction.kind === 'permission') {
           const deny = open.interaction.options.some((o) => o.optionId === REJECT_ONCE_OPTION_ID);
           this.recordDenied(session, open.owner);
@@ -2547,6 +2765,7 @@ export class AgentHost {
     if (!isSuccess(result)) throw new AgentHostError('agent-protocol-error');
     this.recapDeleted(sessionId);
     this.drop(sessionId);
+    this.opts.browser?.closeTab(sessionId);
     this.scheduleIdle();
   }
 
@@ -2554,6 +2773,7 @@ export class AgentHost {
   forgetSession(sessionId: string): void {
     this.recapDeleted(sessionId);
     this.drop(sessionId);
+    this.opts.browser?.closeTab(sessionId);
   }
 
   /** `session/set_model` between turns, confirmed by `_x.ai/session/info`. */
@@ -2899,6 +3119,104 @@ export class AgentHost {
     this.syncWebGuardFlag();
   }
 
+  /** The live session of an `mlx_browser` key of this host: its conversation and model; null when none has it. */
+  browserSession(key: string): { conv: string; modelId: string } | null {
+    const session = this.browserKeySession(key);
+    return session === null ? null : { conv: session.id, modelId: session.modelId };
+  }
+
+  /** `browser_open` of an address not on this computer: the session's address ledger allows it. */
+  browserAllowsOpen(key: string, url: string): boolean {
+    return this.browserKeySession(key)?.ledger.allowsBrowserOpen(url) === true;
+  }
+
+  /** A browser result showed this page address, or held this read part: it joins the session's address ledger. */
+  browserLedgerAdd(key: string, add: LedgerAdd): void {
+    const session = this.browserKeySession(key);
+    if (session === null) return;
+    learnBrowser(session.ledger, add);
+    this.saveLedger(session);
+  }
+
+  /** Chat: a call of the typed turn `owner` waits while the user has the tab (`on`), or no longer waits. */
+  browserHoldCap(key: string, owner: string, on: boolean): void {
+    const session = this.browserKeySession(key);
+    const turn = session?.turn ?? null;
+    if (session === null || turn === null || turn.turnId !== owner) return;
+    this.holdCap(session, turn, on);
+  }
+
+  /**
+   * The agent-bar Stop or the tab's close stopped `owner`: each of its open browser cards closes (in Work also the
+   * ordinary cards of the session's own browser requests), its request refused with the stop note and no grant (the
+   * turn goes on and its cap hold ends), and until the owner ends its browser requests are refused the same way, with
+   * no card. A helper's ordinary card stays: its call answers `stopped` at the broker.
+   */
+  browserStopped(key: string, owner: string): void {
+    const session = this.browserKeySession(key);
+    if (session === null) return;
+    this.browserOwner(session, owner).stopped = true;
+    for (const [id, open] of session.interactions) {
+      const card = open.interaction;
+      if ((this.browserAsks.get(card)?.owner ?? this.ownBrowserCards.get(card)) !== owner) continue;
+      const canReject =
+        card.kind !== 'permission' ||
+        card.options.some((o) => o.optionId === REJECT_ONCE_OPTION_ID && o.kind === 'reject_once');
+      const answer = canReject ? noteAnswer(REJECT_ONCE_OPTION_ID, BROWSER_STOPPED_NOTE) : null;
+      this.settleInteraction(session, id, answer ?? open.withdrawn, 'cancelled');
+      if (answer !== null) this.opts.listener?.onWebDenied?.(session.id, BROWSER_STOPPED_NOTE);
+    }
+  }
+
+  /**
+   * MAIN closed the conversation's tab: each open click, type or press card closes, an ordinary one included,
+   * refused with the note and no grant, whoever owns it.
+   */
+  browserTabClosed(conv: string): void {
+    const session = this.sessions.get(conv);
+    if (session === undefined) return;
+    for (const [id, open] of session.interactions) {
+      const ask = this.browserAsks.get(open.interaction);
+      if ((ask !== undefined && isBrowserAct(ask.call)) || this.browserActCards.has(open.interaction)) {
+        this.replacedBrowser(session, id, open, 'cancelled');
+      }
+    }
+  }
+
+  /** A browser request of an owner MAIN stopped: refused with the stop note, no grant and no card; null for others. */
+  private stoppedBrowser(session: HostSession, owner: string, req: PermissionRequest): Record<string, unknown> | null {
+    if (session.browserOwners.get(owner)?.stopped !== true) return null;
+    const canReject = req.options.some((o) => o.optionId === REJECT_ONCE_OPTION_ID && o.kind === 'reject_once');
+    const answer = canReject ? noteAnswer(REJECT_ONCE_OPTION_ID, BROWSER_STOPPED_NOTE) : null;
+    if (answer === null) return PERMISSION_CANCELLED;
+    this.opts.listener?.onWebDenied?.(session.id, BROWSER_STOPPED_NOTE);
+    return answer;
+  }
+
+  /**
+   * A click, type or press of `owner` on a site the user refused for it in this turn: refused again with the deny
+   * note and no card, as {@link browserDecided} refuses it; null for any other call.
+   */
+  private refusedSite(
+    session: HostSession,
+    owner: string,
+    req: PermissionRequest,
+    call: BrowserCall | null,
+  ): Record<string, unknown> | null {
+    const decision = decideBrowserPermission(call, this.browserFacts(session, owner, 'ask'));
+    if (decision.kind !== 'deny') return null;
+    const canReject = req.options.some((o) => o.optionId === REJECT_ONCE_OPTION_ID && o.kind === 'reject_once');
+    const answer = canReject ? noteAnswer(REJECT_ONCE_OPTION_ID, decision.note) : null;
+    if (answer === null) return PERMISSION_CANCELLED;
+    this.opts.listener?.onWebDenied?.(session.id, decision.note);
+    return answer;
+  }
+
+  private browserKeySession(key: string): HostSession | null {
+    for (const session of this.sessions.values()) if (session.browserKey === key) return session;
+    return null;
+  }
+
   /**
    * Broker callback: the live session holding `gmailKey` just answered a Gmail search or thread read (fires before the
    * socket reply reaches `mlx_gmail`), so web consent, Work's per-session gate file, and `<workGuard>/ask-web` are
@@ -3164,6 +3482,7 @@ export class AgentHost {
         embeddedContext: check.embeddedContext,
         launch,
         guardHook: guardName === null ? null : workGuardHookName(guardName),
+        browserGuardHook: guardName === null ? null : workBrowserGuardHookName(guardName),
         messagesOff: false,
         catalog: new Map(
           endpoint.models.map((m) => [m.name, { format: m.format, variant: m.variant, path: m.path }] as const),
@@ -3209,8 +3528,9 @@ export class AgentHost {
     const crashed = !exit.asked || protocolError;
     if (this.running === null) this.engineLost = false;
     for (const s of this.sessions.values()) {
-      // Its `mlx_gmail` and `mlx_logins` went with the agent.
+      // Its `mlx_gmail`, `mlx_browser` and `mlx_logins` went with the agent.
       this.setGmailKey(s, null);
+      this.setBrowserKey(s, null);
       this.setLoginKey(s, null);
       this.endCompaction(s);
       this.endHookRun(s);
@@ -3463,6 +3783,9 @@ export class AgentHost {
       peerLed: false,
       loginStops: [],
       mailRead: false,
+      browser: false,
+      browserKey: null,
+      browserOwners: new Map(),
       turn: null,
       interactions: new Map(),
       printed: new Set(),
@@ -3507,6 +3830,7 @@ export class AgentHost {
       clearStopTimers(session);
       clearRunStateTimers(session);
       this.setGmailKey(session, null);
+      this.setBrowserKey(session, null);
       this.setLoginKey(session, null);
     }
     for (const [child, parent] of this.children) if (parent === session) this.children.delete(child);
@@ -3542,11 +3866,20 @@ export class AgentHost {
     session.ledgerDirty = !saveLedgerFile(session.ledgerFile, session.ledger.members());
   }
 
-  private seedWebResults(session: HostSession, entries: readonly TranscriptEntry[]): void {
+  /**
+   * The ledger entries of kept `mlx_web` and `mlx_browser` results. A browser result, only one the app's `mlx_browser`
+   * gave ({@link isBrowserResult}), goes through the same reader as the live call ({@link ledgerAdds}); one whose output
+   * was cut is skipped, as a cut address would be one the live call never added. A cut input alone does not skip it.
+   */
+  private seedResults(session: HostSession, entries: readonly TranscriptEntry[]): void {
     for (const entry of entries) {
-      if (entry.kind === 'tool' && entry.output !== undefined && isWebToolName(entry.name)) {
+      if (entry.kind !== 'tool' || entry.output === undefined) continue;
+      if (isWebToolName(entry.name)) {
         const result = parseWebResultText(entry.output);
         if (result !== null) applyWebResult(result, { ledger: session.ledger });
+      }
+      if (isBrowserResult(entry) && !toolOutputCut(entry)) {
+        for (const add of ledgerAdds(entry.output)) learnBrowser(session.ledger, add);
       }
     }
   }
@@ -3555,16 +3888,20 @@ export class AgentHost {
     if (entries === undefined) return;
     if (entriesReadMail(entries)) this.markMailRead(session);
     for (const entry of entries) {
-      if (entry.kind === 'user') session.ledger.addUserText(entry.text);
+      // The live ledger reads no note: an act deny note names the tab's site, and an agent build that does not mark
+      // typed prompts keeps it as a bare user message.
+      if (entry.kind === 'user' && entry.note !== true && !isBrowserActDeniedNote(entry.text)) {
+        session.ledger.addUserText(entry.text);
+      }
     }
-    this.seedWebResults(session, entries);
+    this.seedResults(session, entries);
     this.saveLedger(session);
   }
 
   /**
-   * Work: restores `mailRead` and `mlx_web` address-ledger entries on reload from retained subagent `updates.jsonl`
-   * files (bounded BFS over child transcripts, max {@link SUBAGENT_MAIL_SCAN_MAX} children and depth
-   * {@link SUBAGENT_MAIL_SCAN_DEPTH}).
+   * Work: restores `mailRead` and the address-ledger entries of `mlx_web` and `mlx_browser` results on reload from
+   * retained subagent `updates.jsonl` files (bounded BFS over child transcripts, max {@link SUBAGENT_MAIL_SCAN_MAX}
+   * children and depth {@link SUBAGENT_MAIL_SCAN_DEPTH}).
    */
   private async seedSubagentHistory(
     session: HostSession,
@@ -3591,7 +3928,7 @@ export class AgentHost {
       if (text === '') continue;
       const childEntries = parseUpdates(text, { helper: true, sessionId: childId }).transcript;
       if (!session.mailRead && entriesReadMail(childEntries)) this.markMailRead(session);
-      this.seedWebResults(session, childEntries);
+      this.seedResults(session, childEntries);
       if (depth < SUBAGENT_MAIL_SCAN_DEPTH) enqueue(childEntries, depth + 1);
     }
     if (session.ledger.size !== before || session.ledgerDirty) this.saveLedger(session);
@@ -3617,7 +3954,7 @@ export class AgentHost {
       if (text === '') continue;
       const childEntries = parseUpdates(text, { helper: true, sessionId: childId }).transcript;
       if (!session.mailRead && entriesReadMail(childEntries)) this.markMailRead(session);
-      this.seedWebResults(session, childEntries);
+      this.seedResults(session, childEntries);
       if (depth < SUBAGENT_MAIL_SCAN_DEPTH) enqueue(childEntries, depth + 1);
     }
     if (session.ledger.size !== before || session.ledgerDirty) this.saveLedger(session);
@@ -3663,6 +4000,40 @@ export class AgentHost {
     session.gmailKey = key;
   }
 
+  /** Whether the model takes images now; false when unknown. */
+  private async modelImages(modelId: string): Promise<boolean> {
+    if (this.opts.browser === undefined || this.opts.modelImages === undefined) return false;
+    try {
+      return await this.opts.modelImages(modelId);
+    } catch {
+      return false;
+    }
+  }
+
+  /** `mlx_browser` for a session that starts or loads now, with a new key, or null with no browser or endpoint. */
+  private sessionBrowser(images: boolean): BrowserServerInput | null {
+    const browser = this.opts.browser;
+    const server = this.opts.browserServer;
+    if (browser === undefined || server === undefined || browser.endpoint === '') return null;
+    const key = browser.issueKey(this.mode);
+    return key === null ? null : { ...server, endpoint: browser.endpoint, key, images };
+  }
+
+  /** The session's `mlx_browser` key now; the one it had is revoked, and with it its owners' answers. */
+  private setBrowserKey(session: HostSession, key: string | null): void {
+    if (session.browserKey !== key) {
+      this.opts.browser?.revokeKey(session.browserKey);
+      session.browserOwners.clear();
+    }
+    session.browserKey = key;
+  }
+
+  /** The owner ended: its browser calls stop, its grants and answers go. */
+  private endBrowserOwner(session: HostSession, owner: string): void {
+    session.browserOwners.delete(owner);
+    this.opts.browser?.ownerEnded(session.browserKey, owner);
+  }
+
   /** `mlx_logins` for a session that starts or loads now, with a new key, or null while the switch is off. */
   private sessionLogins(): LoginsServerInput | null {
     const logins = this.opts.logins;
@@ -3687,6 +4058,7 @@ export class AgentHost {
     ledgerFile: string | null,
     gateFile: string | null,
     gmail: GmailServerInput | null,
+    browser: BrowserServerInput | null,
     logins: LoginsServerInput | null,
   ): Record<string, unknown> {
     this.machine ??= this.opts.machine ?? machineFacts();
@@ -3715,6 +4087,8 @@ export class AgentHost {
             ? { server, config: web, ledgerFile, gateFile, extraCaCerts: this.opts.extraCaCerts }
             : null,
         gmail,
+        browser,
+        browserSkill: pluginDirs.includes(help) ? join(help, ...BROWSER_SKILL_FILE.split('/')) : null,
         logins,
       });
     }
@@ -3732,6 +4106,7 @@ export class AgentHost {
       pluginDir: pluginDir(this.opts.paths, CHAT_SKILL_PLUGIN),
       ledgerFile,
       gmail,
+      browser,
       logins,
     });
   }
@@ -3843,9 +4218,13 @@ export class AgentHost {
     session.web = web;
     if (!session.mailRead && load.entries !== undefined && entriesReadMail(load.entries)) session.mailRead = true;
     await this.seedSubagentHistory(session, load.entries);
+    const browserImages = this.opts.browser === undefined ? false : await this.modelImages(load.modelId);
     const gmail = this.sessionGmail();
     session.gmail = gmail !== null;
     this.setGmailKey(session, gmail?.key ?? null);
+    const browser = this.sessionBrowser(browserImages);
+    session.browser = browser !== null;
+    this.setBrowserKey(session, browser?.key ?? null);
     const logins = this.sessionLogins();
     session.logins = logins !== null;
     this.setLoginKey(session, logins?.key ?? null);
@@ -3854,7 +4233,7 @@ export class AgentHost {
     this.writeGate(session);
     this.syncWebGuardFlag();
     const params = loadSessionParams(
-      this.newParams(running, cwd, load.modelId, web, session.ledgerFile, session.gateFile, gmail, logins),
+      this.newParams(running, cwd, load.modelId, web, session.ledgerFile, session.gateFile, gmail, browser, logins),
       session.id,
     );
     let answer: unknown;
@@ -4261,6 +4640,7 @@ export class AgentHost {
     this.endCompaction(session);
     this.endHookRun(session);
     this.closeOwned(session, (o) => o.kind === 'turn' && o.turn === turn, 'cancelled');
+    this.endBrowserOwner(session, turn.turnId);
     this.opts.listener?.onTurn?.(session.id, null);
     this.opts.listener?.onTurnEnd?.(session.id, result);
     // A wake whose first lines came in the stdout chunk of this turn's reply shows from here.
@@ -4275,7 +4655,10 @@ export class AgentHost {
     turn.capTimer = setTimeout(() => this.cancelTurn(session, 'turn-timeout'), ms);
   }
 
-  /** A compaction holds the Chat cap: the time left is kept, and the cap runs on from it when the compaction ends. */
+  /**
+   * A compaction or a browser wait on the user holds the Chat cap: the time left is kept, and the cap runs on from it
+   * when nothing holds it.
+   */
   private pauseCap(turn: TurnRecord): void {
     if (turn.capTimer === null || turn.capLeft === null) return;
     clearTimeout(turn.capTimer);
@@ -4284,8 +4667,21 @@ export class AgentHost {
   }
 
   private resumeCap(session: HostSession, turn: TurnRecord): void {
-    if (turn.capTimer !== null || turn.capLeft === null || turn.phase !== 'running') return;
+    if (turn.capTimer !== null || turn.capLeft === null || turn.phase !== 'running' || turn.capHolds > 0) return;
     this.armCap(session, turn, turn.capLeft);
+  }
+
+  /** Chat: a browser wait on the user starts (`on`) or ends; the first pauses the cap, the last lets it run on. */
+  private holdCap(session: HostSession, turn: TurnRecord, on: boolean): void {
+    if (this.mode !== 'chat') return;
+    if (on) {
+      turn.capHolds += 1;
+      if (turn.capHolds === 1) this.pauseCap(turn);
+      return;
+    }
+    if (turn.capHolds === 0) return;
+    turn.capHolds -= 1;
+    if (turn.capHolds === 0 && session.turn === turn && session.compaction === null) this.resumeCap(session, turn);
   }
 
   private onCompaction(session: HostSession, update: CompactionUpdate): void {
@@ -4530,6 +4926,7 @@ export class AgentHost {
     turn.cancelled = true;
     if (turn.recorded === null) turn.recorded = cause;
     this.closeOwned(session, (o) => o.kind === 'turn' && o.turn === turn, 'cancelled');
+    this.opts.browser?.ownerEnded(session.browserKey, turn.turnId);
     // No prompt is in flight: nothing goes to the agent, and the turn ends on its length reply.
     if (turn.between) {
       turn.gap?.();
@@ -4663,6 +5060,7 @@ export class AgentHost {
         this.emitRuns(session);
         return;
       }
+      this.opts.browser?.ownerResumes(session.browserKey, runOwnerId(update.runId));
       if (ended !== undefined) {
         clearStopTimer(ended);
         session.endedRuns.delete(update.runId);
@@ -4705,6 +5103,7 @@ export class AgentHost {
     }
     if (run.stopping && (update.status !== 'cancelled' || drained)) endStopping(run);
     if (live === undefined) {
+      if (RUN_ENDS.has(update.status)) this.endBrowserOwner(session, runOwnerId(update.runId));
       this.emitRuns(session);
       if (runsWait(session) !== waited || session.runWake !== due) this.idleStep();
       return;
@@ -4719,6 +5118,8 @@ export class AgentHost {
     // First, so the ops queued before it (this update's line) reach the page with it.
     this.emitRuns(session);
     this.closeOwned(session, (o) => o.kind === 'run' && o.runId === update.runId, 'cancelled');
+    if (RUN_ENDS.has(update.status)) this.endBrowserOwner(session, runOwnerId(update.runId));
+    else this.opts.browser?.ownerWaits(session.browserKey, runOwnerId(update.runId));
     this.emitState();
     this.idleStep();
   }
@@ -4885,6 +5286,7 @@ export class AgentHost {
     session.wake = null;
     this.endHookRun(session);
     this.closeOwned(session, (o) => o.kind === 'wake', 'cancelled');
+    this.endBrowserOwner(session, wake.turnId);
     if (session.turn === null) this.opts.listener?.onTurn?.(session.id, null);
     this.opts.listener?.onTurnEnd?.(session.id, result);
     this.emitState();
@@ -5204,7 +5606,8 @@ export class AgentHost {
   }
 
   /**
-   * A session's `mlx_web`, `mlx_gmail` or `mlx_logins` stopped after it was ready: the host restarts before its next use.
+   * A session's `mlx_web`, `mlx_browser`, `mlx_gmail` or `mlx_logins` stopped after it was ready: the host restarts
+   * before its next use.
    */
   private webServerLost(sessionId: string, name: string): void {
     const session = this.sessions.get(sessionId);
@@ -5293,14 +5696,27 @@ export class AgentHost {
       session?.mailRead === true ||
       (session !== undefined && (this.opts.gmail?.hasReadMail?.(session.gmailKey) ?? false));
     if (session !== undefined && mailRead && !session.mailRead) this.markMailRead(session);
+    const browserOwner = session?.browser === true && session.turn !== null ? session.turn.turnId : null;
     const decision = decideChatPermission(req, {
       sessionGuarded: session?.guarded === true && session.turn !== null,
       approvals: session?.turn?.approvals ?? 0,
       gmailApprovals: session?.turn?.gmailApprovals ?? 0,
+      browserApprovals:
+        session === undefined || browserOwner === null ? 0 : (session.browserOwners.get(browserOwner)?.approvals ?? 0),
+      browser: session === undefined || browserOwner === null ? null : this.browserFacts(session, browserOwner, 'ask'),
       mailRead,
       askBeforeWeb: this.opts.gmail?.asksBeforeWeb() ?? true,
       web: this.activeWebProviders(session?.web),
     });
+    if (decision.kind === 'browser') {
+      const turn = session?.turn ?? null;
+      // Stop already ended the owner in the broker: a grant or card now would outlive it.
+      if (session === undefined || turn === null || turn.cancelled === true || turn.phase === 'cancelling') {
+        return PERMISSION_CANCELLED;
+      }
+      this.browserOwner(session, turn.turnId).approvals += 1;
+      return this.browserDecided(session, { kind: 'turn', turn }, req, decision.decision, decision.call);
+    }
     if (decision.kind === 'approve') {
       if (session?.turn != null) {
         if (gmailCall(req) !== null) session.turn.gmailApprovals += 1;
@@ -5358,6 +5774,251 @@ export class AgentHost {
     });
   }
 
+  /** The facts a browser call of `owner` is decided on, now. */
+  private browserFacts(session: HostSession, owner: string, permission: PermissionMode): BrowserPermissionContext {
+    const origin = this.opts.browser?.pageOrigin(session.id) ?? null;
+    return {
+      mode: this.mode,
+      permission,
+      mailAsk: this.requiresWebConsent(session),
+      origin,
+      originChoice: origin === null ? null : (session.browserOwners.get(owner)?.origins.get(origin) ?? null),
+    };
+  }
+
+  /**
+   * The agent tab a click, type or press acts on, as the host knows it now (the tab of its newest list); null for any
+   * other call.
+   */
+  private actTab(session: HostSession, call: BrowserCall | null): number | null {
+    return call !== null && isBrowserAct(call) ? (this.opts.browser?.refTab(session.id) ?? null) : null;
+  }
+
+  /**
+   * A click's or type's ref as the newest text of the host's tab that showed it did, now (the tab of {@link actTab});
+   * null for any other call, or a ref no text showed.
+   */
+  private actSeen(session: HostSession, call: BrowserCall | null): RefSeen | null {
+    if (call === null || (call.tool !== 'browser_click' && call.tool !== 'browser_type')) return null;
+    const ref = this.opts.browser?.describeRef(session.id, call.ref) ?? null;
+    return ref === null ? null : { role: ref.role, name: ref.name };
+  }
+
+  private browserOwner(session: HostSession, owner: string): BrowserOwnerState {
+    let state = session.browserOwners.get(owner);
+    if (state === undefined) {
+      state = { approvals: 0, origins: new Map(), stopped: false };
+      session.browserOwners.set(owner, state);
+    }
+    return state;
+  }
+
+  /**
+   * One allowed browser call may run, once, for `owner`: its grant is in the broker before the agent hears the allow,
+   * bound to `toolCallId`, the id of the request the allow answers. `tab`: the agent tab a click, type or press acts
+   * on; `seen`: a click's or type's ref as the model's list or the user's card showed it. A `helper`'s grant gets no
+   * screenshot: the app does not know the helper's model.
+   */
+  private grantBrowser(
+    session: HostSession,
+    owner: string,
+    toolCallId: string,
+    call: BrowserCall | null,
+    origin: string | null,
+    tab: number | null,
+    seen: RefSeen | null,
+    helper = false,
+  ): void {
+    if (call === null || session.browserKey === null) return;
+    const grant = { toolCallId, tool: call.tool, sig: callSignature(call), origin, tab, seen, owner };
+    this.opts.browser?.grant(session.browserKey, helper ? { ...grant, helper: true } : grant);
+  }
+
+  /**
+   * A browser decision carried out for `owner`: an allow mints the call's grant and answers `allow-once`; a card waits
+   * for the user ({@link answerBrowser}); a site the user refused in this turn gets its note and no card. Bypass is
+   * decided by {@link workBrowser}.
+   */
+  private browserDecided(
+    session: HostSession,
+    owner: Owner,
+    req: PermissionRequest,
+    decision: BrowserDecision,
+    call: BrowserCall | null,
+  ): Record<string, unknown> | Promise<unknown> {
+    const stopped = this.stoppedBrowser(session, browserOwnerId(owner), req);
+    if (stopped !== null) return stopped;
+    const canAllow = req.options.some((o) => o.optionId === ALLOW_ONCE_OPTION_ID && o.kind === 'allow_once');
+    const canReject = req.options.some((o) => o.optionId === REJECT_ONCE_OPTION_ID && o.kind === 'reject_once');
+    if (!canAllow) return PERMISSION_CANCELLED;
+    switch (decision.kind) {
+      case 'allow':
+      case 'bypass':
+        this.grantBrowser(
+          session,
+          browserOwnerId(owner),
+          req.toolCallId,
+          call,
+          decision.origin,
+          this.actTab(session, call),
+          this.actSeen(session, call),
+        );
+        return ALLOW_ONCE_ANSWER;
+      case 'deny': {
+        const answer = canReject ? noteAnswer(REJECT_ONCE_OPTION_ID, decision.note) : null;
+        if (answer === null) return PERMISSION_CANCELLED;
+        this.opts.listener?.onWebDenied?.(session.id, decision.note);
+        return answer;
+      }
+      case 'card':
+        if (!canReject || call === null) return PERMISSION_CANCELLED;
+        return this.openBrowserCard(session, owner, req, decision.ask, decision.origin, call);
+    }
+  }
+
+  /**
+   * A browser card owned by `owner`. Nothing allows it by default: Stop, the owner's end, the session going and the
+   * agent no longer waiting withdraw it (`cancelled`); no window for {@link denyOpen} denies it with its note. A Chat
+   * turn's cap does not run while it is open.
+   */
+  private openBrowserCard(
+    session: HostSession,
+    owner: Owner,
+    req: PermissionRequest,
+    ask: BrowserInteraction['ask'],
+    origin: string,
+    call: BrowserCall,
+  ): Promise<unknown> {
+    const needles = this.cardNeedles();
+    const ref =
+      call.tool === 'browser_click' || call.tool === 'browser_type'
+        ? (this.opts.browser?.describeRef(session.id, call.ref) ?? null)
+        : null;
+    const seen = ref === null ? null : { role: ref.role, name: ref.name };
+    const interaction: BrowserInteraction = {
+      ...browserInteraction(randomUUID(), req.toolCallId, ask, origin, call, ref, needles),
+      openedAt: this.now(),
+    };
+    this.browserAsks.set(interaction, {
+      call,
+      owner: browserOwnerId(owner),
+      origin,
+      tab: this.actTab(session, call),
+      seen,
+      toolCallId: req.toolCallId,
+      req,
+    });
+    const turn = owner.kind === 'turn' ? owner.turn : null;
+    if (turn !== null) this.holdCap(session, turn, true);
+    const answered = this.openInteraction(session, interaction, PERMISSION_CANCELLED, owner, {
+      session: session.id,
+      id: req.toolCallId,
+    });
+    return turn === null ? answered : answered.finally(() => this.holdCap(session, turn, false));
+  }
+
+  /**
+   * Work: a browser call, decided in the tick that acts on it under the mode it has then. Bypass writes the history
+   * line first; a mode that moved during the write decides again. An input the app cannot read as the agent will is
+   * refused: its call could not be signed.
+   */
+  private async workBrowser(
+    proc: AgentProcess,
+    session: HostSession,
+    owner: Owner,
+    req: PermissionRequest,
+    browser: BrowserRequest | 'unreadable',
+  ): Promise<unknown> {
+    if (browser === 'unreadable') {
+      const deny = req.options.some((o) => o.optionId === REJECT_ONCE_OPTION_ID && o.kind === 'reject_once');
+      return deny ? { outcome: { outcome: 'selected', optionId: REJECT_ONCE_OPTION_ID } } : PERMISSION_CANCELLED;
+    }
+    const id = browserOwnerId(owner);
+    for (let round = 0; round < MODE_ROUNDS; round++) {
+      if (!this.asks(proc, session, owner)) return PERMISSION_CANCELLED;
+      const stopped = this.stoppedBrowser(session, id, req);
+      if (stopped !== null) return stopped;
+      const decision = decideBrowserPermission(browser.call, this.browserFacts(session, id, this.modeOf(session.id)));
+      if (decision.kind !== 'bypass' || browser.call === null) {
+        return this.browserDecided(session, owner, req, decision, browser.call);
+      }
+      const answer = await this.browserAllowAll(proc, session, owner, req, browser.call);
+      if (answer !== MOVED) return answer;
+    }
+    if (!this.asks(proc, session, owner)) return PERMISSION_CANCELLED;
+    const decision = decideBrowserPermission(browser.call, this.browserFacts(session, id, 'ask'));
+    return this.browserDecided(session, owner, req, decision, browser.call);
+  }
+
+  /**
+   * Work Bypass: an act is allowed after its history line, as {@link allowAll} allows any request. The decision is made
+   * again after the write: a Stop of the owner meanwhile withdraws the line and answers the stop note; anything but
+   * Bypass then (the mode moved, a mail read) ends the round `moved` and withdraws the line.
+   */
+  private async browserAllowAll(
+    proc: AgentProcess,
+    session: HostSession,
+    owner: Owner,
+    req: PermissionRequest,
+    call: BrowserCall,
+  ): Promise<unknown> {
+    const mark = this.browserAllowAllMark(proc, session, owner, req);
+    const written = await this.writeLine(session, mark);
+    if (!this.asks(proc, session, owner)) {
+      if (written) this.withdraw(session, mark);
+      return PERMISSION_CANCELLED;
+    }
+    const id = browserOwnerId(owner);
+    const stopped = this.stoppedBrowser(session, id, req);
+    if (stopped !== null) {
+      if (written) this.withdraw(session, mark);
+      return stopped;
+    }
+    const now = decideBrowserPermission(call, this.browserFacts(session, id, this.modeOf(session.id)));
+    if (!written || now.kind !== 'bypass') {
+      if (written) this.withdraw(session, mark);
+      return MOVED;
+    }
+    this.grantBrowser(
+      session,
+      id,
+      req.toolCallId,
+      call,
+      now.origin,
+      this.actTab(session, call),
+      this.actSeen(session, call),
+    );
+    this.opts.listener?.onModeMarked?.(session.id, mark);
+    return ALLOW_ONCE_ANSWER;
+  }
+
+  /** The Bypass history line of the session's own browser request. */
+  private browserAllowAllMark(
+    proc: AgentProcess,
+    session: HostSession,
+    owner: Owner,
+    req: PermissionRequest,
+  ): AllowedMark {
+    const ask: Ask = {
+      proc,
+      session,
+      owner,
+      req,
+      place: { cwd: session.cwd, home: this.opts.homeDir ?? homedir() },
+      callSession: session.id,
+      elsewhere: false,
+    };
+    const shown = showableWhole(req) ? { ...this.card(ask, null), options: [] } : null;
+    return {
+      kind: 'allowed',
+      at: this.now(),
+      mode: 'bypass',
+      toolCallId: req.toolCallId,
+      access: accessOf(req),
+      card: shown,
+    };
+  }
+
   /**
    * Work: the request is decided by the conversation's permission mode ({@link openWorkCard}) for its owner: a helper
    * of a live run asks for the run, else the typed turn owns it, else the wake turn. A request with no live owner, or
@@ -5375,6 +6036,19 @@ export class AgentHost {
         return Promise.resolve(PERMISSION_CANCELLED);
       }
       return Promise.resolve({ outcome: gmail });
+    }
+    const browser = session.browser ? browserRequest(req) : null;
+    // A helper's request does not say which server it is for, and a helper's own agent file may bring a server of this
+    // name: only the session's own requests get the browser policy, and only those the guard alone asked for. Any
+    // other hook that asked gets the ordinary card.
+    if (browser !== null && req.requester === null) {
+      if (browser === 'unreadable' || onlyGuardAsked(req, this.running?.browserGuardHook ?? null)) {
+        return this.workBrowser(proc, session, owner, req, browser);
+      }
+      const stopped = this.stoppedBrowser(session, browserOwnerId(owner), req);
+      if (stopped !== null) return Promise.resolve(stopped);
+      const refused = this.refusedSite(session, browserOwnerId(owner), req, browser.call);
+      if (refused !== null) return Promise.resolve(refused);
     }
     const logins = workLoginsAnswer(req, session.logins);
     if (logins !== null) return Promise.resolve({ outcome: logins });
@@ -5401,6 +6075,13 @@ export class AgentHost {
     const elsewhere = requester !== null && folderKey(requester.cwd) !== folderKey(session.cwd);
     // A helper in another folder names its paths from there.
     const place = { cwd: elsewhere ? requester.cwd : session.cwd, home: this.opts.homeDir ?? homedir() };
+    const helperBrowser = browser === null || browser === 'unreadable' ? null : browser.call;
+    const origin =
+      helperBrowser !== null && isBrowserAct(helperBrowser)
+        ? (this.opts.browser?.pageOrigin(session.id) ?? null)
+        : null;
+    const tab = this.actTab(session, helperBrowser);
+    const seenRef = this.actSeen(session, helperBrowser);
     const ask: Ask = {
       proc,
       session,
@@ -5410,6 +6091,8 @@ export class AgentHost {
       callSession: requester?.sessionId ?? session.id,
       elsewhere,
       ...(this.isHelperWebRequest(session, req) ? { helperWeb: true as const } : {}),
+      ...(browser === null ? {} : { helperBrowser }),
+      ...(origin === null ? {} : { browserTab: tab }),
     };
     const seen: Seen = { work: this.folderCalls(session.cwd).gen, temps: new Map() };
     for (const top of tempRoots(this.gatePlace(place)).map((r) => r.top)) {
@@ -5442,9 +6125,25 @@ export class AgentHost {
             .ready()
             .then(() => this.ruleFirst(ask, never, shell.text))
             .then((ruled) => (ruled === null ? decide() : ruled));
-    return decided.finally(() => {
-      if (this.deciding.get(key) === call) this.deciding.delete(key);
-    });
+    return decided
+      .then((answer) => {
+        // The grant is in the broker before the agent hears the allow, for when the call reaches the app's server.
+        if (helperBrowser !== null && allowsOnce(answer))
+          this.grantBrowser(
+            session,
+            browserOwnerId(owner),
+            req.toolCallId,
+            helperBrowser,
+            origin,
+            tab,
+            seenRef,
+            requester !== null,
+          );
+        return answer;
+      })
+      .finally(() => {
+        if (this.deciding.get(key) === call) this.deciding.delete(key);
+      });
   }
 
   /**
@@ -5523,7 +6222,7 @@ export class AgentHost {
         this.recordDenied(session, owner);
         return PERMISSION_CANCELLED;
       }
-      if (ask.helperWeb === true && this.requiresWebConsent(session)) {
+      if (mailBound(ask) && this.requiresWebConsent(session)) {
         if (!showableWhole(req)) return this.tooLong(ask);
         return this.workCard(ask, this.card(ask, landing));
       }
@@ -5564,6 +6263,11 @@ export class AgentHost {
       ...workInteraction(randomUUID(), req, this.cardNeedles(), ask.place, landing, from),
       openedAt: this.now(),
     };
+    if (ask.helperBrowser !== undefined) {
+      card.options = card.options.filter((o) => o.optionId !== ALWAYS_ALLOW_OPTION_ID);
+      if (mailBound(ask)) this.helperBrowserMailCards.add(card);
+      if (ask.browserTab !== undefined) this.browserActCards.set(card, ask.browserTab);
+    }
     // A sign-in call is never allowed for good: each fill is the person's Fill once on Portato's own card.
     if (ask.helperWeb === true || loginsCall(req) !== null) {
       card.options = card.options.filter((o) => o.optionId !== ALWAYS_ALLOW_OPTION_ID);
@@ -5601,6 +6305,12 @@ export class AgentHost {
     if (this.deciding.get(callKey(ask.callSession, ask.req.toolCallId))?.gone === true) {
       return Promise.resolve(PERMISSION_CANCELLED);
     }
+    const own = ownBrowserOwner(ask);
+    if (own !== null) {
+      const stopped = this.stoppedBrowser(ask.session, own, ask.req);
+      if (stopped !== null) return Promise.resolve(stopped);
+      this.ownBrowserCards.set(interaction, own);
+    }
     return this.openInteraction(
       ask.session,
       interaction,
@@ -5637,11 +6347,13 @@ export class AgentHost {
       if (written) this.withdraw(session, mark);
       return PERMISSION_CANCELLED;
     }
-    if (
-      !written ||
-      this.modeOf(session.id) !== 'bypass' ||
-      (ask.helperWeb === true && this.requiresWebConsent(session))
-    ) {
+    const own = ownBrowserOwner(ask);
+    const stopped = own === null ? null : this.stoppedBrowser(session, own, req);
+    if (stopped !== null) {
+      if (written) this.withdraw(session, mark);
+      return stopped;
+    }
+    if (!written || this.modeOf(session.id) !== 'bypass' || (mailBound(ask) && this.requiresWebConsent(session))) {
       if (written) this.withdraw(session, mark);
       return MOVED;
     }
@@ -6188,6 +6900,12 @@ const STOPPABLE_WAITS: ReadonlySet<string> = new Set([...WAITING].filter((status
 /** How many runs that left `active` a session keeps for the page. */
 const ENDED_RUNS_KEPT = 16;
 
+/**
+ * The statuses a run never leaves: the agent resumes a paused, failed or cancelled one under its id (grok `tracker.rs`
+ * `is_resumable`), so its browser owner ends only here or with the session's key.
+ */
+const RUN_ENDS: ReadonlySet<string> = new Set(['interrupted', 'complete']);
+
 /** The agent's tool that launches, checks, pauses, stops and resumes workflow runs. */
 const WORKFLOW_TOOL = 'workflow';
 
@@ -6307,6 +7025,33 @@ interface Ask {
   pdf?: PdfFacts | null;
   /** A helper's `mlx_web` request in a Work session that has `mlx_web`. */
   helperWeb?: true;
+  /**
+   * An `mlx_browser` request with ordinary Work permissions (a helper's, or one a hook other than the guard asked for)
+   * in a Work session that has `mlx_browser`: the call an allow mints a grant for (null when the app cannot read it).
+   */
+  helperBrowser?: BrowserCall | null;
+  /** {@link helperBrowser} is a click, type or press on a known site: the agent tab it acts on, as the request came. */
+  browserTab?: number | null;
+}
+
+/** After a mail read the user answers it in every mode: a helper's `mlx_web` call, or its browser `open` or `type`. */
+function mailBound(ask: Ask): boolean {
+  const call = ask.helperBrowser ?? null;
+  return ask.helperWeb === true || call?.tool === 'browser_open' || call?.tool === 'browser_type';
+}
+
+/** A click, type or press: its grant names the site it acts on. */
+function isBrowserAct(call: BrowserCall): boolean {
+  return call.tool === 'browser_click' || call.tool === 'browser_type' || call.tool === 'browser_press';
+}
+
+/** Whether a permission answer is `allow-once`. */
+function allowsOnce(answer: unknown): boolean {
+  if (typeof answer !== 'object' || answer === null) return false;
+  const outcome = (answer as { outcome?: unknown }).outcome;
+  if (typeof outcome !== 'object' || outcome === null) return false;
+  const picked = outcome as { outcome?: unknown; optionId?: unknown };
+  return picked.outcome === 'selected' && picked.optionId === ALLOW_ONCE_OPTION_ID;
 }
 
 /** Update kinds that mean the agent is working. */
@@ -6416,13 +7161,43 @@ function sessionServers(session: HostSession | undefined, mode: ChatMode = 'chat
   const web = mode === 'chat' || workWeb;
   return [
     ...(web ? [WEB_SERVER_NAME] : []),
+    ...(session?.browser === true ? [BROWSER_SERVER_NAME] : []),
     ...(session?.gmail === true ? [GMAIL_SERVER_NAME] : []),
     ...(session?.logins === true ? [LOGINS_SERVER_NAME] : []),
   ];
 }
 
+/** The owner id of a run's browser calls. */
+function runOwnerId(runId: string): string {
+  return `run:${runId}`;
+}
+
+/** The owner id a browser grant names: the turn id of a typed turn or wake, `run:<id>` for a run's helper. */
+function browserOwnerId(owner: Owner): string {
+  if (owner.kind === 'turn') return owner.turn.turnId;
+  if (owner.kind === 'wake') return owner.wake.turnId;
+  return runOwnerId(owner.runId);
+}
+
+/** Work: the owner id of the session's own browser request on the ordinary card path; null for any other request. */
+function ownBrowserOwner(ask: Ask): string | null {
+  return ask.helperBrowser === undefined || ask.req.requester !== null ? null : browserOwnerId(ask.owner);
+}
+
 function isWebToolName(name: string): boolean {
   return name === 'use_tool' || (WEB_TOOL_KEYS as readonly string[]).includes(name);
+}
+
+/** A kept result of the app's `mlx_browser`: a direct call of its tools, or `use_tool` that its server answered. */
+function isBrowserResult(entry: Extract<TranscriptEntry, { kind: 'tool' }>): boolean {
+  if (entry.name === 'use_tool') return entry.server === BROWSER_SERVER_NAME;
+  return (BROWSER_TOOL_KEYS as readonly string[]).includes(entry.name);
+}
+
+/** One ledger add of a browser result, live or replayed. */
+function learnBrowser(ledger: AddressLedger, add: LedgerAdd): void {
+  if ('url' in add) ledger.addPageUrl(add.url);
+  else ledger.addBrowserText(add.text, add.headCut);
 }
 
 /** Child session ids referenced by subagent rows or subagent wakes in `entries`. */

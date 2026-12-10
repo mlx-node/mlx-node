@@ -20,6 +20,8 @@ import {
 } from '../src/chat/agent/env.js';
 import {
   AGENT_ARGS,
+  BROWSER_GUARD_MATCHER,
+  BROWSER_TOOL_KEYS,
   CHAT_PROMPT_HEAD,
   chatPrompt,
   chatSessionParams,
@@ -50,6 +52,7 @@ import {
   workGuardName,
   workRules,
   workSessionParams,
+  workBrowserGuardHookName,
   workWebEnabled,
   workWebGuardHookName,
 } from '../src/chat/agent/profiles.js';
@@ -686,7 +689,7 @@ describe('session contract', () => {
     });
   });
 
-  it('the guard plugin has PreToolUse hooks for Bash|monitor and conditional mlx_web consent', async () => {
+  it('the guard plugin has PreToolUse hooks for Bash|monitor, conditional mlx_web consent and every mlx_browser call', async () => {
     const name = workGuardName();
     const manifestText = workGuardManifest(name, 'darwin');
     const manifest = JSON.parse(manifestText) as {
@@ -699,7 +702,10 @@ describe('session contract', () => {
     expect(groups.map((g) => [g.matcher, g.hooks.map((h) => h.type)])).toEqual([
       ['Bash|monitor', ['command']],
       [WORK_WEB_GUARD_MATCHER, ['command']],
+      [BROWSER_GUARD_MATCHER, ['command']],
     ]);
+    expect(BROWSER_GUARD_MATCHER.split('|')).toEqual([...BROWSER_TOOL_KEYS]);
+    expect(groups[2]!.hooks[0]!.command).toBe(groups[0]!.hooks[0]!.command);
     const printed = execFileSync('/bin/sh', ['-c', groups[0]!.hooks[0]!.command], { encoding: 'utf8', env: {} });
     expect(JSON.parse(printed)).toEqual({
       hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask' },
@@ -707,6 +713,7 @@ describe('session contract', () => {
     expect(groups[1]!.hooks[0]!.command).toBe(WORK_WEB_GUARD_POSIX_COMMAND);
     expect(workGuardHookName(name)).toBe(`plugin/${name}/plugin:pre_tool_use[0].hooks[0]`);
     expect(workWebGuardHookName(name)).toBe(`plugin/${name}/plugin:pre_tool_use[1].hooks[0]`);
+    expect(workBrowserGuardHookName(name)).toBe(`plugin/${name}/plugin:pre_tool_use[2].hooks[0]`);
 
     // Real POSIX script stays silent without ask-web and prints the ask payload only for sessions listed in ask-web (also in a dir with spaces).
     const root = mkdtempSync(join(tmpdir(), 'mlx work guard '));
@@ -784,12 +791,14 @@ describe('session contract', () => {
       expect(name.length).toBe(WORK_GUARD_PREFIX.length + 16);
       expect(isWorkGuardHook(workGuardHookName(name))).toBe(true);
       expect(isWorkGuardHook(workWebGuardHookName(name))).toBe(true);
+      expect(isWorkGuardHook(workBrowserGuardHookName(name))).toBe(true);
     }
     for (const other of [
       'plugin/mlx-work-guard/plugin:pre_tool_use[0].hooks[0]',
       `plugin/${WORK_GUARD_PREFIX}0123456789abcdeg/plugin:pre_tool_use[0].hooks[0]`,
       `plugin/${WORK_GUARD_PREFIX}0123456789abcdef0/plugin:pre_tool_use[0].hooks[0]`,
-      `plugin/${WORK_GUARD_PREFIX}0123456789abcdef/plugin:pre_tool_use[2].hooks[0]`,
+      `plugin/${WORK_GUARD_PREFIX}0123456789abcdef/plugin:pre_tool_use[3].hooks[0]`,
+      `plugin/${WORK_GUARD_PREFIX}0123456789abcdef/plugin:pre_tool_use[2].hooks[1]`,
       `plugin/x/${WORK_GUARD_PREFIX}0123456789abcdef/plugin:pre_tool_use[0].hooks[0]`,
     ]) {
       expect(isWorkGuardHook(other)).toBe(false);
@@ -978,6 +987,8 @@ describe('session contract', () => {
     expect(manifest.hooks.hooks.PreToolUse[0]!.hooks[0]!.command).toBe(WORK_GUARD_WIN_COMMAND);
     expect(manifest.hooks.hooks.PreToolUse[1]!.matcher).toBe(WORK_WEB_GUARD_MATCHER);
     expect(manifest.hooks.hooks.PreToolUse[1]!.hooks[0]!.command).toBe(WORK_WEB_GUARD_WIN_COMMAND);
+    expect(manifest.hooks.hooks.PreToolUse[2]!.matcher).toBe(BROWSER_GUARD_MATCHER);
+    expect(manifest.hooks.hooks.PreToolUse[2]!.hooks[0]!.command).toBe(WORK_GUARD_WIN_COMMAND);
     expect(WORK_GUARD_WIN_SCRIPT).toContain('@echo off\r\necho ');
     expect(WORK_GUARD_WIN_SCRIPT).toContain('"permissionDecision":"ask"');
     expect(WORK_WEB_GUARD_WIN_SCRIPT).toContain(`if not exist "%~dp0${WORK_WEB_GUARD_FLAG}" exit /b 0`);

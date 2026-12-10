@@ -963,8 +963,15 @@ describe('Work web tools', () => {
           expect(fake.host.ledger(id)?.has('https://cancelled.example/drop')).toBe(false);
           await turn2.done;
           // The interject reached the agent after the Stop, with no turn open: the agent runs the steer as its own turn
-          // (a wake), and the session refuses a prompt until it ends.
-          await until(() => fake.events.ends.filter((e) => e.sessionId === id).length === 3, 5_000);
+          // (a wake at the host), whose lines can come in a later stdout chunk than the reply, and the session refuses a
+          // prompt until it ends: turn 3 starts once the host saw that turn end.
+          await until(
+            () =>
+              fake.events.ends.some(
+                (e) => e.sessionId === id && e.result.turnId !== turn1.turnId && e.result.turnId !== turn2.turnId,
+              ),
+            5_000,
+          );
           const ranAlone = fake.records().filter((r) => r.kind === 'steer-turn');
           expect(ranAlone.map((r) => r.text)).toEqual(['Stopped https://cancelled.example/drop']);
           expect(fake.host.isBusy(id)).toBe(false);

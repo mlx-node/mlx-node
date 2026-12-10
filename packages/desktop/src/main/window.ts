@@ -9,10 +9,12 @@
  */
 
 import { execFile, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+import type { AgentTabEvent } from '@mlx-node/dashboard';
 import {
   app,
   BrowserWindow,
@@ -26,10 +28,14 @@ import {
   webContents,
   type ContextMenuParams,
   type IpcMainEvent,
+  type Session,
   type WebContents,
 } from 'electron';
 
 import { APP_NAME } from '../app-name.js';
+import { createDriver, debuggerCdp, type Driver } from './agent-tabs/driver.js';
+import { createPeekLink } from './agent-tabs/peek-link.js';
+import { type AgentTabs, type BoundTab, createAgentTabs, isUserAction } from './agent-tabs/tabs.js';
 import { attachGuest } from './peek-signin-electron.js';
 import type { PeekSignin } from './peek-signin.js';
 import {
@@ -43,6 +49,15 @@ import {
 import { installPreviewProtocol } from './protocol.js';
 import { clampBoundsToDisplays, type Rect, type WindowBounds } from './settings.js';
 import {
+  AGENT_TAB_ACTION_CHANNEL,
+  AGENT_TAB_CHANNEL,
+  AGENT_TAB_FOCUS_CHANNEL,
+  AGENT_TAB_LOAD_CHANNEL,
+  AGENT_TAB_READY_CHANNEL,
+  agentMenu,
+  agentPopup,
+  applyAttachPlan,
+  attachPlan,
   type BrowserInfo,
   browserShortName,
   CONTROL_PANEL_BROWSER_REQUEST_CHANNEL,
@@ -51,6 +66,7 @@ import {
   CONTROL_PANEL_PREVIEW_REQUEST_CHANNEL,
   CONTROL_PANEL_READY_CHANNEL,
   CONTROL_PANEL_URL,
+  classifyAgentNavigation,
   classifyGuestNavigation,
   classifyLocalNavigation,
   classifyNavigation,
@@ -62,6 +78,8 @@ import {
   DEV_PARTITION,
   devCertificateVerdict,
   type GuestKind,
+  isAgentTicket,
+  isFocusId,
   type LinkMenuAction,
   linkContextMenu,
   WEB_COMMAND_CHANNEL,
@@ -70,9 +88,6 @@ import {
   type WebMenuAction,
   webContextMenu,
   webShortcut,
-  webviewDevTools,
-  webviewFramePreload,
-  webviewPartition,
   windowBackground,
   windowChromeOptions,
 } from './window-policy.js';
@@ -146,6 +161,86 @@ function configurePreviewSession(): void {
   preview.setPermissionCheckHandler(() => false);
   preview.on('will-download', (event) => event.preventDefault());
   installPreviewProtocol(preview, previews);
+}
+
+/** Agent tab sessions, one per conversation, with their partition: `guestKind` reads this set. */
+const agentSessions = new Map<Session, string>();
+
+/** The bound agent tab of each agent guest, for its session's download handler. */
+const agentGuests = new WeakMap<WebContents, BoundTab>();
+
+/**
+ * As {@link configureWebSession}, for one conversation's agent tab, in memory: every permission refused; a download
+ * is refused and told to the agent. A self-signed certificate is accepted only from a loopback host, and only in Work,
+ * the one mode that opens such a host.
+ */
+function configureAgentSession(partition: string, mode: (partition: string) => 'chat' | 'work' | null): void {
+  const agent = session.fromPartition(partition);
+  if (agentSessions.has(agent)) return;
+  agentSessions.set(agent, partition);
+  agent.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+  agent.setPermissionCheckHandler(() => false);
+  agent.on('will-download', (event, item, contents) => {
+    event.preventDefault();
+    const bound = agentGuests.get(contents);
+    if (bound !== undefined) bound.download(item.getFilename());
+  });
+  agent.setCertificateVerifyProc((request, callback) =>
+    callback(mode(partition) === 'work' ? devCertificateVerdict(request.hostname) : -3),
+  );
+}
+
+function clearAgentSession(partition: string): Promise<void> {
+  return session
+    .fromPartition(partition)
+    .clearData()
+    .catch((error: unknown) => {
+      console.error('[mlx] agent tab data could not be cleared:', error);
+      throw error;
+    });
+}
+
+/** The CDP driver of a newly bound agent guest. */
+function startDriver(guest: WebContents, mode: () => 'chat' | 'work'): Driver {
+  const debuggerOf = guest.debugger;
+  try {
+    debuggerOf.attach('1.3');
+  } catch {
+    // Every command then fails, and the tab reports that it did not start.
+  }
+  const cdp = debuggerCdp(
+    {
+      attached: () => debuggerOf.isAttached() || guest.isDestroyed(),
+      attach: () => debuggerOf.attach('1.3'),
+      command: (method, params) => debuggerOf.sendCommand(method, params),
+    },
+    () => driver.start(),
+  );
+  const driver: Driver = createDriver({
+    cdp,
+    page: {
+      url: () => guest.getURL(),
+      title: () => guest.getTitle(),
+      loading: () => guest.isLoading(),
+      load: (url) => guest.loadURL(url),
+      canGoBack: () => guest.navigationHistory.canGoBack(),
+      backUrl: () => {
+        const history = guest.navigationHistory;
+        const index = history.getActiveIndex() - 1;
+        return index < 0 ? null : (history.getEntryAtIndex(index)?.url ?? null);
+      },
+      goBack: () => guest.navigationHistory.goBack(),
+    },
+    mode,
+    dark: () => nativeTheme.shouldUseDarkColors,
+  });
+  debuggerOf.on('message', (_event, method, params) => driver.message(method, params));
+  guest.on('did-start-navigation', (details) => {
+    if (details.isMainFrame && !details.isSameDocument) driver.navigationStarted();
+  });
+  guest.on('did-navigate', () => driver.committed());
+  guest.on('did-stop-loading', () => driver.loadStopped());
+  return driver;
 }
 
 /** The browser gets a copy of the stored code in a temp file: the page names the id and nothing else. */
@@ -245,9 +340,10 @@ function runLinkMenu(contents: WebContents, action: LinkMenuAction, url: string)
   }
 }
 
-function runWebMenu(guest: WebContents, action: WebMenuAction, params: ContextMenuParams): void {
+function runWebMenu(guest: WebContents, kind: GuestKind, action: WebMenuAction, params: ContextMenuParams): void {
   switch (action) {
     case 'open-link':
+      if (kind === 'agent') return;
       return openOutside(params.linkURL);
     case 'copy-link':
       void clipboard.writeText(params.linkURL);
@@ -276,6 +372,7 @@ function runWebMenu(guest: WebContents, action: WebMenuAction, params: ContextMe
     case 'reload':
       return guest.reload();
     case 'open-page': {
+      if (kind === 'agent') return;
       const shown = guestPreview(guest);
       if (shown !== null) return openPreviewOutside(shown.id, shown.preview);
       return openOutside(guest.getURL());
@@ -288,8 +385,11 @@ function runWebMenu(guest: WebContents, action: WebMenuAction, params: ContextMe
   }
 }
 
-/** The session was chosen by `webviewPartition` from the guest's `src` and never changes. */
-function guestKind(guest: WebContents): GuestKind {
+/**
+ * The session was chosen by `attachPlan` from the guest's `src` or ticket and never changes. An agent session is
+ * read first, by `did-attach-webview`, and never reaches here.
+ */
+function guestKind(guest: WebContents): Exclude<GuestKind, 'agent'> {
   if (guest.session === session.fromPartition(PREVIEW_PARTITION)) return 'preview';
   return guest.session === session.fromPartition(DEV_PARTITION) ? 'local' : 'web';
 }
@@ -339,11 +439,86 @@ function guardGuest(guest: WebContents, embedder: WebContents, owner: BrowserWin
       items.map((item) =>
         item === 'separator'
           ? { type: 'separator' as const }
-          : { label: item.label, enabled: item.enabled, click: () => runWebMenu(guest, item.action, params) },
+          : { label: item.label, enabled: item.enabled, click: () => runWebMenu(guest, kind, item.action, params) },
       ),
     );
     menu.popup({ window: owner });
   });
+}
+
+/**
+ * An agent tab: every address it goes to passes the agent policy, whoever asks (a link, a redirect, a pop-up), and a
+ * refused one is told to the agent and the SPA, never handed to the user's browser. Its dialogs are off (`confirm`
+ * answers false), a page's "leave this page?" never holds a load, and while the agent drives, the user's keys and
+ * the right-click menu are held back. `bound` is null for a guest whose tab gave up before it attached.
+ */
+function guardAgentGuest(
+  guest: WebContents,
+  embedder: WebContents,
+  owner: BrowserWindow,
+  bound: BoundTab | null,
+  mode: () => 'chat' | 'work',
+): void {
+  if (bound !== null) agentGuests.set(guest, bound);
+  const refused = (url: string): boolean => {
+    if (url === 'about:blank') return false;
+    const verdict = classifyAgentNavigation(url, mode());
+    if (verdict === 'allow') return false;
+    bound?.blocked(url, verdict);
+    return true;
+  };
+  guest.on('will-prevent-unload', (event) => event.preventDefault());
+  guest.setWindowOpenHandler((details) => {
+    const popup = agentPopup(details, mode());
+    if (popup === 'load') void guest.loadURL(details.url).catch(() => undefined);
+    bound?.window(details.url, popup);
+    return { action: 'deny' };
+  });
+  guest.on('will-frame-navigate', (details) => {
+    if (details.isMainFrame && refused(details.url)) details.preventDefault();
+  });
+  guest.on('will-redirect', (details) => {
+    if (details.isMainFrame && refused(details.url)) details.preventDefault();
+  });
+  guest.on('before-input-event', (event, input) => {
+    const command = webShortcut(input, process.platform);
+    if (command !== null && !embedder.isDestroyed()) {
+      event.preventDefault();
+      embedder.send(WEB_COMMAND_CHANNEL, command);
+      return;
+    }
+    if (bound === null || !bound.driving()) return;
+    event.preventDefault();
+    if (input.type === 'keyDown') bound.keyBlocked();
+  });
+  guest.on('context-menu', (_event, params) => {
+    agentMenu(bound, (item, closed) => {
+      const items = webContextMenu({
+        ...params,
+        canGoBack: guest.navigationHistory.canGoBack(),
+        canGoForward: guest.navigationHistory.canGoForward(),
+        devtools: process.env.MLX_DEVTOOLS === '1',
+        kind: 'agent',
+      });
+      const menu = Menu.buildFromTemplate(
+        items.map((entry) =>
+          entry === 'separator'
+            ? { type: 'separator' as const }
+            : {
+                label: entry.label,
+                enabled: entry.enabled,
+                click: item(() => runWebMenu(guest, 'agent', entry.action, params)),
+              },
+        ),
+      );
+      menu.popup({ window: owner, callback: closed });
+      return () => {
+        if (!owner.isDestroyed()) menu.closePopup(owner);
+      };
+    });
+  });
+  guest.on('render-process-gone', () => bound?.crashed());
+  guest.once('destroyed', () => bound?.gone());
 }
 
 /** Below this the dashboard's own layout collapses; the user cannot recover it by dragging. */
@@ -399,6 +574,8 @@ export interface ControlPanelWindowOptions {
    * crash at startup.
    */
   onControlPanelReady?(contents: WebContents): void;
+  /** A tab state change or close of an agent tab, for the Control Panel. */
+  onAgentTabEvent?(event: AgentTabEvent): void;
 }
 
 export interface ControlPanelWindowManager {
@@ -408,12 +585,34 @@ export interface ControlPanelWindowManager {
   current(): BrowserWindow | null;
   /** Release the IPC listener and destroy the window. Idempotent. */
   dispose(): void;
+  /** The agent tabs the Control Panel drives in this window's Peek. */
+  agentTabs: AgentTabs;
+  /** The window shows a paired computer: no agent tab opens while it does. */
+  setExternalRenderer(on: boolean): void;
 }
 
 export function createControlPanelWindowManager(options: ControlPanelWindowOptions): ControlPanelWindowManager {
   let win: BrowserWindow | null = null;
   let boundsTimer: NodeJS.Timeout | null = null;
   let disposed = false;
+  let external = false;
+
+  const peek = createPeekLink(
+    (message) => {
+      if (win !== null && !win.isDestroyed()) win.webContents.send(AGENT_TAB_CHANNEL, message);
+    },
+    (ticket) => agentTabs.unclaimed(ticket),
+    (load) => agentTabs.documentGone(load),
+    () => agentTabs.windowGone(),
+  );
+  const agentTabs = createAgentTabs({
+    window: () => (win === null || win.isDestroyed() ? 'none' : external ? 'external' : 'ok'),
+    send: (message) => peek.send(message),
+    emit: (event) => options.onAgentTabEvent?.(event),
+    ticket: () => randomBytes(16).toString('hex'),
+    clear: clearAgentSession,
+  });
+  const agentMode = (partition: string): 'chat' | 'work' | null => agentTabs.modeOf(partition);
 
   function reveal(target: BrowserWindow): void {
     if (target.isMinimized()) target.restore();
@@ -450,7 +649,28 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
     store: previews,
     open: openPreviewOutside,
   });
+  const onAgentTabAction = (event: IpcMainEvent, ticket: unknown, action: unknown): void => {
+    if (win === null || win.isDestroyed() || event.sender !== win.webContents) return;
+    if (isAgentTicket(ticket) && isUserAction(action)) agentTabs.userAction(ticket, action);
+  };
+  const onAgentTabFocus = (event: IpcMainEvent, ticket: unknown, id: unknown, ok: unknown): void => {
+    if (win === null || win.isDestroyed() || event.sender !== win.webContents) return;
+    if (isAgentTicket(ticket) && isFocusId(id) && typeof ok === 'boolean') agentTabs.focusAnswer(ticket, id, ok);
+  };
+  // A load token has a ticket's shape: 32 lower-case hex.
+  const onAgentTabLoad = (event: IpcMainEvent, load: unknown): void => {
+    if (win === null || win.isDestroyed() || event.sender !== win.webContents) return;
+    if (isAgentTicket(load)) peek.loaded(load);
+  };
+  const onAgentTabReady = (event: IpcMainEvent, load: unknown): void => {
+    if (win === null || win.isDestroyed() || event.sender !== win.webContents) return;
+    if (isAgentTicket(load)) peek.ready(load);
+  };
   ipcMain.on(CONTROL_PANEL_READY_CHANNEL, onReady);
+  ipcMain.on(AGENT_TAB_ACTION_CHANNEL, onAgentTabAction);
+  ipcMain.on(AGENT_TAB_FOCUS_CHANNEL, onAgentTabFocus);
+  ipcMain.on(AGENT_TAB_LOAD_CHANNEL, onAgentTabLoad);
+  ipcMain.on(AGENT_TAB_READY_CHANNEL, onAgentTabReady);
   ipcMain.on(CONTROL_PANEL_PICK_FOLDER_CHANNEL, onPickFolder);
   ipcMain.on(CONTROL_PANEL_BROWSER_REQUEST_CHANNEL, onBrowserRequest);
   ipcMain.on(CONTROL_PANEL_PREVIEW_REQUEST_CHANNEL, onPreviewRequest);
@@ -510,8 +730,9 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
     });
 
     // Every <webview> gets no preload of its own, no Node, and the session its src earns (an https page, a server on
-    // this machine or a stored preview), whatever the SPA asked. The web and local sessions' frame preload still runs,
-    // sandboxed, in every frame of their pages. DevTools stay closed to web pages.
+    // this machine or a stored preview) or its pending agent ticket names, whatever the SPA asked. The web and local
+    // sessions' frame preload still runs, sandboxed, in every frame of their pages; an agent tab's session has none.
+    // DevTools stay closed to web pages and agent tabs.
     created.webContents.on('will-attach-webview', (event, prefs, params) => {
       delete prefs.preload;
       prefs.nodeIntegration = false;
@@ -519,18 +740,39 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
       prefs.contextIsolation = true;
       prefs.sandbox = true;
       prefs.webSecurity = true;
-      const partition = webviewPartition(params.src ?? '', (id) => previews.get(id) !== null);
-      if (partition === null) {
+      const plan = attachPlan(
+        params,
+        (ticket) => {
+          const doc = peek.live();
+          if (doc === null) return null;
+          // The guest is made after this handler, with a higher id than any web contents now.
+          const floor = Math.max(0, ...webContents.getAllWebContents().map((contents) => contents.id));
+          return agentTabs.takeTicket(ticket, { doc, floor });
+        },
+        (id) => previews.get(id) !== null,
+      );
+      if (plan.kind === 'refuse') {
         event.preventDefault();
         return;
       }
-      prefs.nodeIntegrationInSubFrames = webviewFramePreload(partition);
-      params.partition = partition;
-      prefs.devTools = webviewDevTools(partition, process.env.MLX_DEVTOOLS === '1');
+      if (plan.kind === 'agent') configureAgentSession(plan.partition, agentMode);
+      applyAttachPlan(plan, prefs, params, process.env.MLX_DEVTOOLS === '1');
     });
-    created.webContents.on('did-attach-webview', (_event, guest) =>
-      guardGuest(guest, created.webContents, created, options.peekSignin),
-    );
+    // A user tab can attach between an agent tab's `will-attach` and `did-attach`; only the guest in the pending
+    // ticket's session is bound to it.
+    created.webContents.on('did-attach-webview', (_event, guest) => {
+      const partition = agentSessions.get(guest.session);
+      if (partition === undefined) {
+        guardGuest(guest, created.webContents, created, options.peekSignin);
+        return;
+      }
+      const bound = agentTabs.attach(
+        guest.id,
+        (pending) => guest.session === session.fromPartition(pending),
+        (pending) => startDriver(guest, () => agentMode(pending.partition) ?? 'chat'),
+      );
+      guardAgentGuest(guest, created.webContents, created, bound, () => agentMode(partition) ?? 'chat');
+    });
 
     // A right click on a web link in our own page; a `<webview>` page has its own menu in `guardGuest`.
     created.webContents.on('context-menu', (_event, params) => {
@@ -546,6 +788,14 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
       );
       menu.popup({ window: created });
     });
+
+    // Peek of each dashboard document says when it listens; an agent tab open waits for that (`peek-link.ts`).
+    peek.reset();
+    created.webContents.on('did-start-navigation', (details) => {
+      if (details.isMainFrame && !details.isSameDocument) peek.leaving();
+    });
+    created.webContents.on('did-navigate', () => peek.committed());
+    created.webContents.on('did-stop-loading', () => peek.stopped());
 
     created.once('ready-to-show', () => {
       reveal(created);
@@ -567,7 +817,11 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
     });
 
     created.on('closed', () => {
-      if (win === created) win = null;
+      if (win !== created) return;
+      win = null;
+      // Its documents went with it, the one whose preload has not named itself too: an agent tab open waiting for its
+      // `<webview>` ends now.
+      peek.closed();
     });
 
     created.webContents.setWindowOpenHandler(({ url }) => {
@@ -617,6 +871,10 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
       if (disposed) return;
       disposed = true;
       ipcMain.removeListener(CONTROL_PANEL_READY_CHANNEL, onReady);
+      ipcMain.removeListener(AGENT_TAB_ACTION_CHANNEL, onAgentTabAction);
+      ipcMain.removeListener(AGENT_TAB_FOCUS_CHANNEL, onAgentTabFocus);
+      ipcMain.removeListener(AGENT_TAB_LOAD_CHANNEL, onAgentTabLoad);
+      ipcMain.removeListener(AGENT_TAB_READY_CHANNEL, onAgentTabReady);
       ipcMain.removeListener(CONTROL_PANEL_PICK_FOLDER_CHANNEL, onPickFolder);
       ipcMain.removeListener(CONTROL_PANEL_BROWSER_REQUEST_CHANNEL, onBrowserRequest);
       ipcMain.removeListener(CONTROL_PANEL_PREVIEW_REQUEST_CHANNEL, onPreviewRequest);
@@ -628,6 +886,10 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
       }
       if (win !== null && !win.isDestroyed()) win.destroy();
       win = null;
+    },
+    agentTabs,
+    setExternalRenderer(on: boolean): void {
+      external = on;
     },
   };
 }

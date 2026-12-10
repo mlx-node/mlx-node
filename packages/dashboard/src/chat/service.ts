@@ -79,6 +79,7 @@ import {
   sentViews,
   storedPictureChars,
 } from './attachment-rule.js';
+import type { BrowserService } from './browser-host/service.js';
 import { checkCommand } from './commands.js';
 import { ComposerStore } from './composer-store.js';
 import {
@@ -201,6 +202,8 @@ export const STATE_COALESCE_MS = 100;
 export const PAGE_GONE_MS = 60_000;
 /** Session text routes wait this long at most for the Keychain before they redact with what is known. */
 export const NEEDLES_WAIT_MS = 10_000;
+/** A session start waits this long at most to learn whether its model takes images. */
+const IMAGES_WAIT_MS = 2_000;
 
 const MODE_RANK: Readonly<Record<PermissionMode, number>> = { ask: 0, auto: 1, bypass: 2 };
 
@@ -427,6 +430,10 @@ export interface ChatServiceOptions {
   gmail?: GmailService;
   /** How the agent starts `mlx_gmail`. Default: the web server's command and the Gmail server entry next to this file. */
   gmailServer?: { command: string; script: string };
+  /** The desktop app's agent tabs; without it no session gets `mlx_browser`. */
+  browser?: BrowserService;
+  /** How the agent starts `mlx_browser`. Default: the web server's command and the browser server entry next to this file. */
+  browserServer?: { command: string; script: string };
   /** The sign-in tools; without them no session gets `mlx_logins`. */
   logins?: LoginsSource;
   /** How the agent starts `mlx_logins`. Default: the web server's command and the logins server entry next to this file. */
@@ -484,6 +491,13 @@ export function gmailServerScript(): string {
   const built = new URL('./gmail/server.js', import.meta.url);
   if (existsSync(fileURLToPath(built))) return fileURLToPath(built);
   return fileURLToPath(new URL('./gmail/server-ts-bootstrap.ts', import.meta.url));
+}
+
+/** The browser server entry: the built `server.js` when it exists, else the source bootstrap. */
+export function browserServerScript(): string {
+  const built = new URL('./browser/server.js', import.meta.url);
+  if (existsSync(fileURLToPath(built))) return fileURLToPath(built);
+  return fileURLToPath(new URL('./browser/server-ts-bootstrap.ts', import.meta.url));
 }
 
 /** The sign-in server entry: the built `server.js` when it exists, else the source bootstrap. */
@@ -556,6 +570,12 @@ export class ChatService {
   private windowsWrite: Promise<void> = Promise.resolve();
   /** The thinking levels per model from the last list an agent process gave; memory only. */
   private readonly levels = new Map<string, ModelThinking | null>();
+  /**
+   * Whether each served model takes images, with the number of the read that said it: a browser call's screenshot
+   * check. A read that began before another never writes over that one's answer.
+   */
+  private readonly modelImages = new Map<string, { images: boolean; read: number }>();
+  private imagesReads = 0;
   /** The last unload: a heartbeat of that engine written before `at` still names the models it dropped. */
   private unloaded: { pid: number; names: ReadonlySet<string>; at: number } | null = null;
   private closed = false;
@@ -747,6 +767,12 @@ export class ChatService {
         command: (options.webServer ?? { command: process.execPath }).command,
         script: gmailServerScript(),
       },
+      browser: options.browser,
+      browserServer: options.browserServer ?? {
+        command: (options.webServer ?? { command: process.execPath }).command,
+        script: browserServerScript(),
+      },
+      modelImages: (modelId: string) => this.servedImages(modelId),
       logins: options.logins,
       loginsServer: options.loginsServer ?? {
         command: (options.webServer ?? { command: process.execPath }).command,
@@ -782,6 +808,29 @@ export class ChatService {
         listener: this.listenerFor('work'),
       }),
     };
+    options.browser?.attach({
+      session: (key) => {
+        const found = this.hosts.chat.browserSession(key) ?? this.hosts.work.browserSession(key);
+        return found === null
+          ? null
+          : { conv: found.conv, images: this.modelImages.get(found.modelId)?.images === true };
+      },
+      allowsOpen: (key, url) =>
+        this.hosts.chat.browserAllowsOpen(key, url) || this.hosts.work.browserAllowsOpen(key, url),
+      ledgerAdd: (key, add) => {
+        this.hosts.chat.browserLedgerAdd(key, add);
+        this.hosts.work.browserLedgerAdd(key, add);
+      },
+      holdCap: (key, owner, on) => this.hosts.chat.browserHoldCap(key, owner, on),
+      stopped: (key, owner) => {
+        this.hosts.chat.browserStopped(key, owner);
+        this.hosts.work.browserStopped(key, owner);
+      },
+      tabClosed: (conv) => {
+        this.hosts.chat.browserTabClosed(conv);
+        this.hosts.work.browserTabClosed(conv);
+      },
+    });
   }
 
   /** Work: `childId` is an agent the conversation started: in the running process, or by its stored link. */
@@ -2526,7 +2575,7 @@ export class ChatService {
   /**
    * An MCP form the host refused comes back as `fields`; its card stays open. Always allow on a web card (Chat or
    * Work) saves the Gmail setting first (a failed save leaves the card open), then allows the call. Chat has only web
-   * cards. A paired peer's answer (`peer`) makes the session the peer's before it goes to the agent
+   * and browser cards. A paired peer's answer (`peer`) makes the session the peer's before it goes to the agent
    * (`AgentHost.peerAnswers`).
    */
   async answer(
@@ -2549,6 +2598,14 @@ export class ChatService {
         this.hosts.work.syncWebGuard();
       }
       host.answerWeb(id, interactionId, input.web === 'deny' ? 'deny' : 'allow');
+      return {};
+    }
+    if ('browser' in input) {
+      const host = this.hosts[conversation.info.mode];
+      if (!host.openInteractions(id).some((i) => i.id === interactionId && i.kind === 'browser')) {
+        throw ApiError.notFound('No such request.');
+      }
+      host.answerBrowser(id, interactionId, input.browser);
       return {};
     }
     if (conversation.info.mode === 'chat') throw ApiError.notFound('No such request.');
@@ -2893,7 +2950,8 @@ export class ChatService {
   /**
    * The move to Bypass answers each open permission card it covers, one at a time: its history line, then the
    * reply, then its mark. A card that offers neither `allow-once` nor `reject-once` is withdrawn; a plan card, a
-   * card with `reject-once` only, and a helper `mlx_web` card waiting for post-mail consent stay. A failed line moves
+   * card with `reject-once` only, and a helper `mlx_web` card waiting for post-mail consent stay. A browser card is
+   * decided again as a new request of its call in Bypass ({@link AgentHost.allowOpenBrowser}). A failed line moves
    * the conversation to Ask; a move down stops the loop. A paired peer's move (`peer`) makes the session the peer's
    * before it answers or withdraws a card, as its own answer would.
    */
@@ -2906,6 +2964,12 @@ export class ChatService {
     const id = conversation.info.id;
     const host = this.hosts.work;
     for (const card of cards) {
+      if (card.kind === 'browser') {
+        if (peer) host.peerAnswers(id, card.id);
+        await host.allowOpenBrowser(id, card.id);
+        if (this.epochOf(id) !== epoch || this.modeOf(id) !== 'bypass') return;
+        continue;
+      }
       if (card.kind !== 'permission') continue;
       const once = card.options.some((o) => o.optionId === ALLOW_ONCE_OPTION_ID);
       if (!once && !card.options.some((o) => o.optionId === REJECT_ONCE_OPTION_ID)) {
@@ -3547,6 +3611,7 @@ export class ChatService {
     const needles = [
       ...this.providers.secretNeedles(),
       ...(this.opts.gmail?.secretNeedles() ?? []),
+      ...(this.opts.browser?.secretNeedles() ?? []),
       ...(this.opts.logins?.secretNeedles() ?? []),
     ];
     if (this.inferenceToken !== null) needles.push(this.inferenceToken);
@@ -4318,8 +4383,12 @@ export class ChatService {
   }
 
   private async computeState(): Promise<ChatHostState> {
+    const read = ++this.imagesReads;
     const endpoint = await this.endpoint();
     const live = await this.readLive();
+    // Before the size reads: a sleeping drive must not hold the screenshot answers back.
+    const images = this.imagesOf(endpoint, live);
+    this.keepImages(read, images, true);
     // Only the endpoint file's engine: the app never selects on a terminal `mlx serve` or `mlx launch` engine.
     const running = live?.processes.filter((p) => p.status === 'running' && p.pid === endpoint?.pid) ?? [];
     const loading = running.flatMap((p) => p.loading).sort((a, b) => a.startedAt - b.startedAt);
@@ -4356,7 +4425,7 @@ export class ChatService {
         format: m.format,
         contextTokens: this.windows.get(m.name) ?? null,
         sizeBytes: sizes[index]!,
-        images: inMemory.get(m.name)?.images ?? m.images ?? false,
+        images: images.get(m.name) ?? false,
         family: m.modelType ?? null,
         ...(thinking === undefined ? {} : { thinking }),
         ...(catalog === undefined ? {} : catalog),
@@ -4445,6 +4514,61 @@ export class ChatService {
       pdfTool: { chat: false, work: await this.pdfToolWork() },
       appEnds,
     };
+  }
+
+  /**
+   * Whether a served model takes images, as {@link computeState} answers it, from the endpoint and the heartbeat only:
+   * the state waits on the size of every served model, and a sleeping drive must not hold a session start. The answer
+   * is kept for the broker's check of each screenshot. Past {@link IMAGES_WAIT_MS}: the last answer kept, else false.
+   */
+  private async servedImages(modelId: string): Promise<boolean> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const late = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), IMAGES_WAIT_MS);
+    });
+    const answer = async (): Promise<boolean> => {
+      const read = ++this.imagesReads;
+      const [endpoint, live] = await Promise.all([this.endpoint(), this.readLive()]);
+      const images = this.imagesOf(endpoint, live).get(modelId);
+      if (images !== undefined) this.keepImages(read, new Map([[modelId, images]]), false);
+      // A read that began after this one and answered first wins.
+      const kept = this.modelImages.get(modelId);
+      return kept !== undefined && kept.read >= read && kept.images;
+    };
+    try {
+      return (await Promise.race([answer(), late])) ?? this.modelImages.get(modelId)?.images === true;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Whether each model the endpoint serves takes images: by its engine's heartbeat, else by the endpoint. A heartbeat
+   * written before the last unload does not name the models that unload dropped.
+   */
+  private imagesOf(endpoint: InferenceEndpoint | null, live: RuntimeLive | null): Map<string, boolean> {
+    const out = new Map<string, boolean>();
+    if (endpoint === null) return out;
+    const unloaded = this.unloaded;
+    const heard = new Map<string, boolean | null>();
+    for (const process of live?.processes ?? []) {
+      if (process.status !== 'running' || process.pid !== endpoint.pid) continue;
+      const stale = unloaded !== null && process.pid === unloaded.pid && process.ts < unloaded.at;
+      for (const model of process.models)
+        if (!stale || !unloaded.names.has(model.name)) heard.set(model.name, model.images);
+    }
+    for (const m of endpoint.models) if (!isDecisionModel(m)) out.set(m.name, heard.get(m.name) ?? m.images ?? false);
+    return out;
+  }
+
+  /** The answers of read number `read`; `whole` drops the models it did not list. A later read's answer stays. */
+  private keepImages(read: number, answers: ReadonlyMap<string, boolean>, whole: boolean): void {
+    for (const [id, kept] of this.modelImages)
+      if (whole && kept.read < read && !answers.has(id)) this.modelImages.delete(id);
+    for (const [id, images] of answers) {
+      const kept = this.modelImages.get(id);
+      if (kept === undefined || kept.read < read) this.modelImages.set(id, { images, read });
+    }
   }
 
   /** The size on disk of a model path, read once per path; null when it cannot be read. */

@@ -1,6 +1,14 @@
 /** Bounded HTML-to-text reading for the keyless page reader. No markup is executed and no subresource is loaded. */
 
+import { cleanText } from './normalize.js';
 import { fetchAllowed } from './url-policy.js';
+
+/** A step of a browser read as MAIN sends it: the wire's `ReadStep`, whose module is outside this server's folder. */
+type ReadStep =
+  | { t: 'text'; s: string }
+  | { t: 'open' | 'close'; tag: string }
+  | { t: 'link'; href: string }
+  | { t: 'unlink' };
 
 const ENTITIES: Readonly<Record<string, string>> = {
   amp: '&',
@@ -276,6 +284,89 @@ function linkAddress(href: string, base?: string): string | null {
   }
 }
 
+/**
+ * The characters a `\` before them turns into plain text in a browser read, as the address ledger reads it
+ * (`scanLinkedAddresses`): a bracket that pairs with none, a `<` that starts no address.
+ */
+const READ_ESCAPED = '\\[]<';
+
+/** Whether a `\` before `next` would escape it, so a `\` of the page there is written `\\`. */
+function escapes(next: string | undefined): boolean {
+  return next !== undefined && READ_ESCAPED.includes(next);
+}
+
+/**
+ * A link label of a browser read as written: each `[`, `]` and `<` escaped, so the label pairs only with its own
+ * brackets and no `<http…>` in it reads on past them, and each `\` before a {@link READ_ESCAPED} character, or at the
+ * end where the next one is not known yet, doubled. Any other text is written as the page holds it.
+ */
+function escapeLabel(text: string): string {
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (c === '\\' ? i + 1 === text.length || escapes(text[i + 1]) : READ_ESCAPED.includes(c)) out += '\\';
+    out += c;
+  }
+  return out;
+}
+
+/** A character that ends an address for the address ledger (`isAddressEnd` in `address-ledger.ts`). */
+function addressEnd(c: number): boolean {
+  return (
+    c <= 0x20 ||
+    c === 0x3c ||
+    c === 0x3e ||
+    c === 0x22 ||
+    c === 0x60 ||
+    c === 0x85 ||
+    c === 0xa0 ||
+    c === 0x2028 ||
+    c === 0x2029 ||
+    c === 0x3000 ||
+    (c >= 0x2000 && c <= 0x200a)
+  );
+}
+
+/**
+ * A browser read's link destination: plain, or in angle brackets (`<address>`) when it holds a parenthesis; null
+ * when it holds white space, a control, `<`, `>`, `"` or a back-tick (no link, the text only). A word of the read
+ * ends only at those: a read cut inside a destination then cuts away the whole of what is left of it.
+ */
+function browserDestination(address: string): string | null {
+  let angle = false;
+  for (let i = 0; i < address.length; i++) {
+    const c = address.charCodeAt(i);
+    if (c <= 0x20 || c >= 0x7f || c === 0x3c || c === 0x3e || c === 0x22 || c === 0x60) return null;
+    if (c === 0x28 || c === 0x29) angle = true;
+  }
+  return angle ? `<${address}>` : address;
+}
+
+/**
+ * A `br` outside a pre in a browser read: a character `cleanText` takes out of every text MAIN reads, so the block's
+ * white space runs keep it; {@link readLines} writes it as a line break.
+ */
+const READ_BREAK = '\u0000';
+
+/**
+ * A browser read's text with each run of spaces and {@link READ_BREAK}s that holds one written as one line break, so
+ * a `br` row is a line of its block, not a paragraph; at the end of a block the run is left out.
+ */
+function readLines(text: string): string {
+  let out = '';
+  let copied = 0;
+  for (let at = text.indexOf(READ_BREAK); at !== -1; at = text.indexOf(READ_BREAK, copied)) {
+    let from = at;
+    while (from > copied && text[from - 1] === ' ') from--;
+    let to = at + 1;
+    while (to < text.length && (text[to] === ' ' || text[to] === READ_BREAK)) to++;
+    out += text.slice(copied, from);
+    if (from > 0 && text[from - 1] !== '\n' && to < text.length && text[to] !== '\n') out += '\n';
+    copied = to;
+  }
+  return out + text.slice(copied);
+}
+
 interface OpenLink {
   address: string;
   start: number;
@@ -294,6 +385,16 @@ class Blocks {
   private blockLinks: OpenLink[] = [];
   private currentLink: OpenLink | null = null;
   private readonly base?: string;
+  /**
+   * A browser read's last word, from its last address end or written link: how much of the block was read for it, its
+   * last characters but `[`, and whether it holds `http://` or `https://` ({@link openReadLink}).
+   */
+  private word = { read: 0, tail: '', address: false };
+  /** A browser read's link whose label had no text yet when a block started in it: its address, for the next text. */
+  private carry: string | null = null;
+  /** Whether a browser read's block, and its open link's label, hold text yet: a `br` before any writes no break. */
+  private blockText = false;
+  private labelText = false;
 
   constructor(base?: string) {
     this.base = base;
@@ -319,17 +420,26 @@ class Blocks {
 
   openLink(tag: Tag): void {
     if (tag.name !== 'a') return;
-    const address = this.pre || this.code > 0 ? null : linkAddress(tag.attributes.get('href') ?? '', this.base);
-    if (address === null) {
+    this.openAddress(this.pre || this.code > 0 ? null : linkAddress(tag.attributes.get('href') ?? '', this.base));
+  }
+
+  /** An `a` starts: a link to `address` as written, or its text only when null or inside `pre` or `code`. */
+  openAddress(address: string | null): void {
+    if (address === null || this.pre || this.code > 0) {
       this.anchors.push(null);
       return;
     }
+    this.startLink(address);
+  }
+
+  private startLink(address: string): void {
     if (this.currentLink !== null) this.currentLink.cancelled = true;
     const link = { address, start: this.block.length, closed: false, cancelled: false };
     this.block += '[';
     this.anchors.push(link);
     this.blockLinks.push(link);
     this.currentLink = link;
+    this.labelText = false;
   }
 
   closeLink(name: string): void {
@@ -356,9 +466,116 @@ class Blocks {
   }
 
   add(raw: string): void {
-    const decoded = decodeHtmlEntities(raw);
-    if (this.pre) this.preText += decoded;
-    else this.block += decoded.replace(/\s+/gu, ' ');
+    this.addText(decodeHtmlEntities(raw));
+  }
+
+  addText(text: string): void {
+    if (this.pre) this.preText += text;
+    else this.block += text.replace(/\s+/gu, ' ');
+  }
+
+  /** A text of a browser read ({@link escapeLabel}); the first one past a block a link's label moved to opens it. */
+  addReadText(text: string): void {
+    if (this.carry !== null && !this.pre && text.trim() !== '') {
+      this.startLink(this.carry);
+      this.carry = null;
+    }
+    if (!this.pre && text.trim() !== '') {
+      this.blockText = true;
+      this.labelText = true;
+    }
+    this.addText(!this.pre && this.currentLink !== null ? escapeLabel(text) : text);
+  }
+
+  /** An element of a browser read starts: an open link keeps a code's text in its label. */
+  beginRead(name: string): void {
+    if (name === 'code') this.code += 1;
+    else if (name === 'br' && !this.pre) this.breakReadLine();
+    else {
+      if (BREAK.has(name)) this.splitReadLink();
+      this.begin(name);
+    }
+  }
+
+  finishRead(name: string): void {
+    if (BREAK.has(name)) this.splitReadLink();
+    this.finish(name);
+  }
+
+  /**
+   * A block starts or ends inside a browser read's link: a label with text so far ends there, so the link keeps its
+   * one destination and the rest of its text is plain; a label with none yet moves to the next text.
+   */
+  private splitReadLink(): void {
+    const link = this.currentLink;
+    if (link === null || link.closed || link.cancelled) return;
+    if (this.block.slice(link.start + 1).trim() === '') {
+      this.carry = link.address;
+      return;
+    }
+    this.block += `](${link.address})`;
+    link.closed = true;
+    this.currentLink = null;
+  }
+
+  /**
+   * A `br` outside a pre ends the line, as `innerText` does; none before the block's first text. A line break ends
+   * every label for the address ledger, so a link's label never holds one: a label with text ends here, the rest of its
+   * text plain, and one with none yet starts after the break (its `[` here goes as a link never written does). Nothing
+   * here reads the block: a log of `br` rows writes each one in constant time.
+   */
+  private breakReadLine(): void {
+    if (!this.blockText) return;
+    const link = this.currentLink;
+    if (link !== null && !link.closed && !link.cancelled && !this.labelText) {
+      // The label opened last, so its link is the block's last.
+      this.blockLinks.pop();
+      this.blockLinks.push({ address: link.address, start: link.start, closed: false, cancelled: true });
+      this.block += READ_BREAK;
+      link.start = this.block.length;
+      this.block += '[';
+      this.blockLinks.push(link);
+      return;
+    }
+    if (link !== null && !link.closed && !link.cancelled) {
+      this.block += `](${link.address})`;
+      link.closed = true;
+      this.currentLink = null;
+    }
+    this.block += READ_BREAK;
+  }
+
+  /**
+   * A link of a browser read starts. Its `[` goes after a space when the word before it holds an address: the ledger
+   * reads a started address on to the next address end, and a `[` inside one opens no label. Every `[` is left out of
+   * the word, since the `[` of a link not written in the end is gone from the text. So it does after an odd run of
+   * `\`, which the page's text ends with as the page holds it: the last one would escape the `[`.
+   */
+  openReadLink(address: string | null): void {
+    this.carry = null;
+    if (address !== null && !this.pre && this.code === 0) {
+      for (; this.word.read < this.block.length; this.word.read++) {
+        const c = this.block[this.word.read]!;
+        if (addressEnd(c.charCodeAt(0))) this.word = { read: this.word.read, tail: '', address: false };
+        else if (c !== '[') {
+          this.word.tail = (this.word.tail + c).slice(-8);
+          if (this.word.tail.endsWith('http://') || this.word.tail.endsWith('https://')) this.word.address = true;
+        }
+      }
+      let slashes = 0;
+      while (this.block[this.block.length - 1 - slashes] === '\\') slashes++;
+      if (this.word.address || slashes % 2 === 1) this.block += ' ';
+    }
+    this.openAddress(address);
+  }
+
+  /** An `a` of a browser read ends: after a link written whole the ledger reads a new word. */
+  closeReadLink(): void {
+    // No anchor left: a block took this link's, and its label may wait for a text.
+    if (this.anchors.length === 0) this.carry = null;
+    const written = this.block.length;
+    this.closeLink('a');
+    if (this.block.length > written) this.word = { read: this.block.length, tail: '', address: false };
   }
 
   end(): void {
@@ -379,6 +596,8 @@ class Blocks {
     if (block !== '') this.append(`${this.mark}${block}`);
     this.block = '';
     this.mark = '';
+    this.word = { read: 0, tail: '', address: false };
+    this.blockText = false;
   }
 
   private append(text: string): void {
@@ -547,6 +766,44 @@ function documentTitle(html: string): string {
   return decodeHtmlEntities(html.slice(open + 1, close))
     .replace(/\s+/gu, ' ')
     .trim();
+}
+
+/**
+ * A browser tab's read as Markdown: MAIN's steps of the live page, each text as the page holds it, each link that
+ * `linkAllowed` takes to the address the tab goes to, written so a reader takes it back exactly
+ * ({@link browserDestination}), each `br` a line break of its block.
+ */
+export function stepsText(steps: readonly ReadStep[], linkAllowed: (href: string) => boolean = fetchAllowed): string {
+  const blocks = new Blocks();
+  // A pre inside a pre is part of the outer one's text: its own start would drop the text before it.
+  let pres = 0;
+  for (const step of steps) {
+    switch (step.t) {
+      case 'text':
+        blocks.addReadText(cleanText(step.s));
+        break;
+      case 'open':
+        if (step.tag === 'pre' && pres++ > 0) break;
+        blocks.beginRead(step.tag);
+        break;
+      case 'close':
+        if (step.tag === 'pre') {
+          pres = Math.max(0, pres - 1);
+          if (pres > 0) break;
+        }
+        blocks.finishRead(step.tag);
+        break;
+      case 'link':
+        blocks.openReadLink(linkAllowed(step.href) ? browserDestination(step.href) : null);
+        break;
+      case 'unlink':
+        blocks.closeReadLink();
+        break;
+    }
+  }
+  // A walk MAIN cut inside a pre ends with its text not yet written.
+  blocks.finish('pre');
+  return readLines(blocks.text).trim();
 }
 
 export function htmlText(html: string, base?: string): { title: string; text: string } {

@@ -18,6 +18,8 @@ import {
   utf8Bytes,
   type UserAttachment,
 } from '../chat/attachment-rule.js';
+import { SERVER_NAME as BROWSER_SERVER } from '../chat/browser/mcp.js';
+import { parseBrowserResultText } from '../chat/browser/result-text.js';
 import { CONTINUE_PROMPT, type TranscriptOp } from '../chat/types.js';
 import { askOf } from './ask-result.js';
 import { diffEdits, type RawDetail, type RawEdit } from './line-diff.js';
@@ -461,6 +463,14 @@ export function describeBinary(text: string): string {
   return `[${format} · ${sizeLabel(text.length)}]`;
 }
 
+/**
+ * A tool entry's `output` may be cut at {@link MAX_FIELD_CHARS}. Its `truncated` flag covers the input too, and a cut
+ * leaves the field at the cap or one below it, so a shorter output is whole.
+ */
+export function toolOutputCut(entry: { output?: string; truncated?: boolean }): boolean {
+  return entry.truncated === true && (entry.output?.length ?? 0) >= MAX_FIELD_CHARS - 1;
+}
+
 /** Cap a field at {@link MAX_FIELD_CHARS} without splitting a surrogate pair. */
 export function truncateField(text: string, max = MAX_FIELD_CHARS): { text: string; truncated: boolean } {
   if (text.length <= max) return { text, truncated: false };
@@ -632,6 +642,31 @@ function readPictures(content: unknown[], raw: unknown): { pictures: ToolPicture
   return pictures.length === 0 ? null : { pictures, pdfPages: pdf?.total ?? null };
 }
 
+/** Lines of a `BROWSER_SHOT` text. */
+const SHOT_LINES = 5;
+
+/** A `data:image/…;base64,…` line as a picture; null for any other line. */
+function dataPicture(line: string): { mediaType: string; data: string } | null {
+  if (!line.startsWith('data:image/')) return null;
+  const at = line.indexOf(';base64,');
+  const data = at === -1 ? '' : line.slice(at + ';base64,'.length);
+  return data === '' ? null : { mediaType: line.slice('data:'.length, at), data };
+}
+
+/**
+ * An `mlx_browser` screenshot result as the agent keeps it, with no image block: the agent joins the result's text and
+ * its picture's data URI with a newline, and `use_tool` swaps the URI for a stand-in. So the five-line `BROWSER_SHOT`
+ * text is read whatever follows it, and the picture is there only after a direct call. Null for any other result.
+ */
+function browserShot(raw: unknown): { text: string; picture: { mediaType: string; data: string } | null } | null {
+  const mcp = mcpOutputText(raw);
+  if (mcp === null || mcp.server !== BROWSER_SERVER || mcp.tool !== 'browser_screenshot') return null;
+  const lines = mcp.text.split('\n');
+  const text = lines.slice(0, SHOT_LINES).join('\n');
+  if (parseBrowserResultText(text)?.kind !== 'shot') return null;
+  return { text, picture: dataPicture(lines[SHOT_LINES] ?? '') };
+}
+
 /** A copy of `record` without the field `name`. */
 function without(record: Json, name: string): Json {
   const out: Json = {};
@@ -652,11 +687,14 @@ function slimReadFile(raw: Json): Json | null {
 
 /**
  * A tool result without what holds whole files or pictures: an edit's `EditsApplied` (its diff blocks carry the
- * change), and every `data` of a picture read (its image blocks become `pictures`; the bytes stay on disk).
+ * change), every `data` of a picture read (its image blocks become `pictures`; the bytes stay on disk), and all but the
+ * text of a browser screenshot.
  */
 export function slimRawOutput(raw: unknown): unknown {
   if (!isRecord(raw)) return raw;
   if (raw.type === 'ReadFile') return slimReadFile(raw) ?? raw;
+  const shot = browserShot(raw);
+  if (shot !== null) return { ...raw, output: { OkayOutput: shot.text } };
   if (raw.type !== 'SearchReplace' || !('EditsApplied' in raw)) return raw;
   return without(raw, 'EditsApplied');
 }
@@ -2000,6 +2038,11 @@ export class TranscriptReducer {
       if (read.pdfPages === null) delete acc.entry.pdfPages;
       else acc.entry.pdfPages = read.pdfPages;
     }
+    const shot = browserShot(update.rawOutput)?.picture ?? null;
+    if (shot !== null) {
+      const mediaType = truncateField(shot.mediaType, MEDIA_TYPE_CHARS).text;
+      acc.entry.pictures = [{ n: 0, mediaType, bytes: base64Bytes(shot.data) }];
+    }
     if (update.rawOutput !== undefined) acc.rawOutput = slimRawOutput(update.rawOutput);
     if (content !== null) acc.content = toolContentText(content);
     if (
@@ -2807,7 +2850,7 @@ function bashEnd(raw: unknown): { exitCode: number | null; signal: string | null
  * successful MCP result, else the JSON text of `rawOutput`: an MCP result is kept as plain text, never as JSON cut
  * mid-string. A shell command's output is its content text only (none when it printed nothing); how it ended is kept
  * apart. An edit's output is its content text only (the agent's error); its change is `edits`. A picture read's output
- * is its content text only (none); its pictures are `pictures`.
+ * is its content text only (none); its pictures are `pictures`. An MCP result keeps its text beside its pictures.
  */
 function finishTool(acc: ToolAcc): void {
   if (acc.edits !== null) {
@@ -2821,11 +2864,13 @@ function finishTool(acc: ToolAcc): void {
   const output =
     acc.content !== null && acc.content !== ''
       ? fieldText(acc.content)
-      : bash !== null || shown
+      : bash !== null || (shown && mcp === null)
         ? undefined
         : mcp !== null
           ? fieldText(mcp.text)
           : fieldText(acc.rawOutput);
+  if (mcp !== null) acc.entry.server = mcp.server;
+  else delete acc.entry.server;
   if (bash !== null && bash.exitCode !== null && bash.exitCode !== 0) acc.entry.exitCode = bash.exitCode;
   else delete acc.entry.exitCode;
   if (bash !== null && bash.signal !== null && bash.signal !== '') acc.entry.signal = bash.signal;
@@ -2854,23 +2899,26 @@ function finishTool(acc: ToolAcc): void {
 
 /**
  * The image blocks of one tool call in a whole `updates.jsonl` text, rewinds applied first, as {@link readPictures}
- * numbers them: those of the call's newest line that has any. Null when no such line is left. `callId` is compared
- * for equality only.
+ * numbers them, or the picture of a browser screenshot ({@link browserShot}): those of the call's newest line that has
+ * any. Null when no such line is left. `callId` is compared for equality only.
  */
 export function toolPictureBlocks(text: string, callId: string): Array<{ mediaType: string; data: string }> | null {
   let found: Array<{ mediaType: string; data: string }> | null = null;
   for (const line of filterRewindLines(splitCompleteLines(text))) {
-    if (!line.includes('"image"')) continue;
+    if (!line.includes('"image"') && !line.includes('data:image/')) continue;
     const n = parseLine(line);
     if (n === null || n.xai) continue;
     const update = n.update;
     if (update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update') continue;
-    if (update.toolCallId !== callId || !Array.isArray(update.content)) continue;
-    const blocks: Array<{ mediaType: string; data: string }> = [];
-    for (const item of update.content) {
-      if (!isRecord(item) || item.type !== 'content' || !isRecord(item.content)) continue;
-      const block = item.content;
-      if (block.type === 'image') blocks.push({ mediaType: str(block.mimeType) ?? '', data: str(block.data) ?? '' });
+    if (update.toolCallId !== callId) continue;
+    const shot = browserShot(update.rawOutput)?.picture ?? null;
+    const blocks: Array<{ mediaType: string; data: string }> = shot === null ? [] : [shot];
+    if (shot === null && Array.isArray(update.content)) {
+      for (const item of update.content) {
+        if (!isRecord(item) || item.type !== 'content' || !isRecord(item.content)) continue;
+        const block = item.content;
+        if (block.type === 'image') blocks.push({ mediaType: str(block.mimeType) ?? '', data: str(block.data) ?? '' });
+      }
     }
     if (blocks.length > 0) found = blocks;
   }

@@ -112,7 +112,7 @@ describe('web pane tabs', () => {
     expect(webPaneSnapshot().tabs).toEqual([]);
     const pane = readFileSync(new URL('../ui/src/shell/web-pane.tsx', import.meta.url), 'utf8');
     expect(pane).toContain('const view = pane.tabs.length > 0 ? pane : held;');
-    expect(pane).toContain('<TabStrip pane={view} mac={mac} />');
+    expect(pane).toContain('<TabStrip pane={view} mac={mac} waiting={waiting} />');
     expect(pane).toContain('{pane.tabs.map((tab) => (');
     expect(pane).toContain('active={tab.id === pane.active}');
     expect(pane).not.toContain('view.tabs.map');

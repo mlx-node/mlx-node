@@ -624,6 +624,8 @@ export type TranscriptEntry = (
       status: string;
       input?: string;
       output?: string;
+      /** The MCP server whose tool gave this result (`rawOutput.server_name` of an MCP result that succeeded). */
+      server?: string;
       truncated?: boolean;
       endTs?: number;
       /** A shell command's non-zero exit code. */

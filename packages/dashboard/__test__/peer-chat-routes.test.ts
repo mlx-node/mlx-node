@@ -121,8 +121,7 @@ async function start(
   const gate = join(base, 'gate');
   const recordTo = join(base, 'record.jsonl');
   const scenario: Json = { ...readScenario(mode === 'chat' ? 'chat-basic' : 'work-workflow-run'), recordTo };
-  // `mlx_web` and `mlx_logins` in Chat. The fake agent reports `mlx_logins` ready only beside `mlx_web`, which Work
-  // does not have: Work waits `mcpReadyMs` for it.
+  // `mlx_web` and `mlx_logins` in Chat.
   if (mode === 'chat') (scenario.session as Json).mcpServers = 2;
   scenario.prompts = [
     { match: 'hold', steps: [{ holdOn: gate }, ...END] },

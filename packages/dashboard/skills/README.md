@@ -4,10 +4,10 @@ Skills ship inside `@mlx-node/dashboard` and are never fetched at run time. `man
 bundle with its sha256 and size. The Control Panel copies a bundle into `~/.mlx-node/chat/plugins/<id>` only after
 every file matches the manifest, and hands that folder to the agent as a plugin directory.
 
-| Bundle     | Root           | Used by                                                                                                                         |
-| ---------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `chat-web` | `own/chat-web` | Chat: the `web-tools` skill. Its body (after the frontmatter) is also the end of the Chat system prompt                         |
-| `portato`  | `own/portato`  | Chat and Work: `portato-help`, help with Portato itself. Chat gets `references/chat.md` in its prompt; Work reads `references/` |
+| Bundle     | Root           | Used by                                                                                                                                                                              |
+| ---------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `chat-web` | `own/chat-web` | Chat: the `web-tools` skill. Its body (after the frontmatter) is also the end of the Chat system prompt                                                                              |
+| `portato`  | `own/portato`  | Chat and Work: `portato-help`, help with Portato itself. Work: `browser-tools`, how to use the browser tools. Chat gets `references/chat.md` in its prompt; Work reads `references/` |
 
 A bundle root holds `skills/<name>/SKILL.md`, optionally `skills/<name>/references/<file>.md` (the manifest format also
 allows `LICENSE` and `PROVENANCE.md` for vendored bundles). Path segments use `a-z`, `0-9`, `-` and `.` only. No

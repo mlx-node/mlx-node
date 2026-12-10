@@ -23,6 +23,9 @@ import { describe, expect, it } from 'vite-plus/test';
 
 import { ApiError } from '../src/api/errors.js';
 import type { AllowedRoot } from '../src/chat/agent/roots.js';
+import type { BrowserGrant } from '../src/chat/browser-host/broker.js';
+import { BrowserService } from '../src/chat/browser-host/service.js';
+import type { BrowserControl } from '../src/chat/browser/main-wire.js';
 import { MARK_CARDS_KEPT, Conversation } from '../src/chat/conversation.js';
 import { PermissionLog, type PermissionLine } from '../src/chat/permission-log.js';
 import { routeError } from '../src/chat/route-errors.js';
@@ -591,6 +594,139 @@ describe('the move to Bypass with open cards (D6)', () => {
       await until(() => page.ends() === 1, 5_000);
       page.detach();
     });
+  }, 30_000);
+
+  it('R9 H-2: Ask → Bypass with a first-click browser card: allowed after its line as a new click in Bypass is, its grant on the tab', async () => {
+    const gates = mkdtempSync(join(tmpdir(), 'mlx-mode-browser-'));
+    const go = join(gates, 'go');
+    const site = 'https://shop.example';
+    const control: BrowserControl = {
+      call: () =>
+        Promise.resolve({
+          reply: {
+            ok: true,
+            page: {
+              url: `${site}/cart`,
+              title: 'Cart',
+              loading: false,
+              newDocument: true,
+              urlChanged: true,
+              titleChanged: true,
+              target: null,
+              picked: null,
+              pressed: null,
+              stayed: false,
+              events: [],
+            },
+            walk: {
+              doc: 'aaaaaaaaaaaaaaaa',
+              vw: 1280,
+              vh: 800,
+              modal: null,
+              cut: false,
+              sections: [],
+              items: [
+                {
+                  t: 'c',
+                  ref: 1,
+                  role: 'button',
+                  name: 'Buy now',
+                  hint: null,
+                  states: [],
+                  value: null,
+                  options: null,
+                  more: 0,
+                  pos: 'v',
+                  sec: 0,
+                },
+              ],
+            },
+            read: null,
+            image: null,
+          },
+          admitted: true,
+          tab: 1,
+        }),
+      abort: () => {},
+      onEvent: () => () => {},
+    };
+    const browser = new BrowserService({ dir: join(gates, 'browser'), control });
+    const keys: string[] = [];
+    const issue = browser.issueKey.bind(browser);
+    browser.issueKey = (mode) => {
+      const key = issue(mode);
+      if (key !== null) keys.push(key);
+      return key;
+    };
+    const grants: BrowserGrant[] = [];
+    const grant = browser.grant.bind(browser);
+    browser.grant = (key, g) => {
+      grants.push(g);
+      return grant(key, g);
+    };
+    const clickFirst = (scenario: Json): void => {
+      scenario.prompts = [
+        {
+          match: '',
+          steps: [
+            { holdOn: go },
+            {
+              webCall: { shape: 'direct', tool_name: 'mlx_browser__browser_click', tool_input: { ref: 'e1' } },
+              onAllow: { okayOutput: 'BROWSER_RESULT ok' },
+            },
+            ...END,
+          ],
+        },
+      ];
+    };
+    try {
+      await withWork(
+        async (fake, project) => {
+          const svc = fake.service;
+          const { conversation } = await svc.create({ mode: 'work', text: 'buy', cwd: project });
+          const id = conversation.id;
+          const page = new Page(svc, id);
+          await until(() => keys.length === 1, 5_000);
+          await browser.run(
+            {
+              key: keys[0]!,
+              mode: 'work',
+              conv: id,
+              owner: 'lister',
+              origin: null,
+              tab: null,
+              seen: null,
+              gen: 0,
+              call: { tool: 'browser_snapshot', offset: 0, find: null },
+            },
+            new AbortController().signal,
+          );
+          writeFileSync(go, '');
+          await until(() => page.open().some((c) => c.kind === 'browser'), 5_000);
+          const card = page.open().find((c) => c.kind === 'browser')!;
+          expect(card).toMatchObject({ ask: 'act', origin: site, action: 'Click "Buy now"' });
+          expect(await svc.setPermissionMode(id, 'bypass', true)).toEqual({ mode: 'bypass' });
+          await until(() => page.closed(card.id) !== undefined, 2_000).catch(() => {});
+          expect(page.closed(card.id)).toBe('answered');
+          await until(() => page.ends() === 1, 5_000);
+          expect(page.lastOutcome()).toBe('completed');
+          expect(grants.map((g) => [g.toolCallId, g.tool, g.origin, g.tab])).toEqual([
+            [card.toolCallId, 'browser_click', site, 1],
+          ]);
+          expect(logLines(fake, id).map((l) => [l.kind, l.mode])).toEqual([
+            ['mode', 'bypass'],
+            ['allowed', 'bypass'],
+          ]);
+          expect(page.marks().at(-1)).toMatchObject({ kind: 'allowed', mode: 'bypass', toolCallId: card.toolCallId });
+          page.detach();
+        },
+        { mutate: clickFirst, browser },
+        'work-always',
+      );
+    } finally {
+      await browser.close();
+      rmSync(gates, { recursive: true, force: true });
+    }
   }, 30_000);
 });
 

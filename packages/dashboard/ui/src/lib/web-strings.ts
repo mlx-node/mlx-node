@@ -211,6 +211,10 @@ export const WEB = {
     other: 'The site did not answer. Try again, or open the page in your browser.',
   },
   retry: 'Try again',
+  /** A page whose renderer went away: a crash, or the system took its memory. */
+  crashedTitle: 'This page stopped working',
+  crashed: 'Reload the page to start it again.',
+  reloadPage: 'Reload page',
   googleSignIn: 'Google sign-in does not work inside Portato. To sign in with Google, open this page in your browser.',
   dismiss: 'Dismiss',
   /** The pane and its tab row. */

@@ -491,6 +491,8 @@ export type InteractionAnswerInput =
   | { optionId: string; note?: string }
   /** Chat: a web card's answer. `always` also turns the Gmail setting "Ask before web search" off. */
   | { web: 'allow' | 'always' | 'deny' }
+  /** A browser card's answer: allow the call (an `act` card: the site for the rest of the turn), or deny it. */
+  | { browser: 'allow' | 'deny' }
   /** "Never allow" on a command card: the scope of words the card offered. */
   | { never: 'short' | 'exact' }
   | { decision: 'approved' | 'rejected'; feedback?: string }
@@ -566,6 +568,12 @@ export function interactionInput(body: unknown): InteractionAnswerInput {
       throw bad('Field "web" must be "allow", "always" or "deny".');
     }
     return { web: record.web };
+  }
+  if (typeof body === 'object' && body !== null && Object.hasOwn(body, 'browser')) {
+    const record = exactBody(body, { browser: 'string' }, ['browser']);
+    if (record.browser !== 'allow' && record.browser !== 'deny')
+      throw bad('Field "browser" must be "allow" or "deny".');
+    return { browser: record.browser };
   }
   if (typeof body === 'object' && body !== null && Object.hasOwn(body, 'mcp')) {
     const record = exactBody(body, { mcp: 'string', values: 'array' }, ['mcp']);

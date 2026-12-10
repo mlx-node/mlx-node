@@ -1,6 +1,7 @@
 /**
  * No regular expressions in the SPA, the host's GitHub code (`src/github`), Gmail (`src/chat/gmail`,
- * `src/chat/gmail-account`), the dev scripts or the dashboard tests:
+ * `src/chat/gmail-account`), the browser tools (`src/chat/browser`, `src/chat/browser-host`), the sign-in tools
+ * (`src/chat/logins`), the dev scripts or the dashboard tests:
  * this app commits hand-written scanners only (`ui/src/lib/text-scan.ts`). Every file is parsed to its syntax tree, so
  * strings, comments, JSX text and division never read as a pattern, and a file the parser rejects fails the guard
  * instead of passing unread.
@@ -16,12 +17,17 @@ import { describe, expect, it } from 'vite-plus/test';
 const PACKAGE = fileURLToPath(new URL('..', import.meta.url));
 const UI = join(PACKAGE, 'ui/src');
 
-/** What is scanned: the whole SPA, the host's GitHub code, Gmail, the dev scripts and the dashboard tests. */
+/**
+ * What is scanned: the whole SPA, the host's GitHub code, Gmail, the browser tools, the sign-in tools, the dev scripts
+ * and the dashboard tests.
+ */
 const NO_REGEX_ROOTS: readonly string[] = [
   UI,
   join(PACKAGE, 'src/github'),
   join(PACKAGE, 'src/chat/gmail'),
   join(PACKAGE, 'src/chat/gmail-account'),
+  join(PACKAGE, 'src/chat/browser'),
+  join(PACKAGE, 'src/chat/browser-host'),
   join(PACKAGE, 'src/chat/logins'),
   join(PACKAGE, 'scripts'),
   join(PACKAGE, '__test__'),

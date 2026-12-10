@@ -788,13 +788,15 @@ function setConfigOption(id, params) {
   return reply(id, { configOptions: configOptions(session) });
 }
 
+const APP_SERVERS = ['mlx_web', 'mlx_browser', 'mlx_gmail', 'mlx_logins'];
+
 function scheduleReady(session, mcpServers) {
-  const hasWeb = Array.isArray(mcpServers) && mcpServers.some((s) => s && s.name === 'mlx_web');
   const after = sess.mcpReadyAfterMs === undefined ? 70 : sess.mcpReadyAfterMs;
-  if (!hasWeb || after === null) return;
-  // Every app server it was given (`mlx_web`, `mlx_gmail` with Gmail, `mlx_logins` with sign-in) reports ready.
-  const app = ['mlx_web', 'mlx_gmail', 'mlx_logins'];
-  const names = mcpServers.filter((s) => s && app.includes(s.name)).map((s) => s.name);
+  if (!Array.isArray(mcpServers) || after === null) return;
+  // Every app server it was given (`mlx_web`, `mlx_browser`, `mlx_gmail` with Gmail, `mlx_logins` with sign-in) reports
+  // ready.
+  const names = mcpServers.filter((s) => s && APP_SERVERS.includes(s.name)).map((s) => s.name);
+  if (names.length === 0) return;
   setTimeout(() => {
     session.mcpReady = true;
     for (const name of names) {
@@ -831,6 +833,26 @@ function guardHook(dirs) {
       command.includes('"permissionDecision":"ask"')
     )
       return `plugin/${manifest.name}/plugin:pre_tool_use[0].hooks[0]`;
+  }
+  return null;
+}
+
+// The guard's group whose matcher names the browser tools: it asks for every `mlx_browser` call.
+function browserGuardHook(dirs) {
+  if (!Array.isArray(dirs)) return null;
+  for (const dir of dirs) {
+    let manifest;
+    try {
+      manifest = JSON.parse(readFileSync(join(dir, 'plugin.json'), 'utf8'));
+    } catch {
+      continue;
+    }
+    const groups = manifest?.hooks?.hooks?.PreToolUse;
+    if (!Array.isArray(groups)) continue;
+    const at = groups.findIndex(
+      (g) => typeof g?.matcher === 'string' && g.matcher.split('|').includes('mlx_browser__browser_open'),
+    );
+    if (at >= 0) return `plugin/${manifest.name}/plugin:pre_tool_use[${at}].hooks[0]`;
   }
   return null;
 }
@@ -958,6 +980,7 @@ function newSession(id, params, loaded) {
   session.mcpReady = false;
   session.noReplay = params?._meta?.noReplay === true;
   session.guard = guardHook(params?._meta?.pluginDirs);
+  session.browserGuard = browserGuardHook(params?._meta?.pluginDirs);
   sessions.set(id, session);
   return session;
 }
@@ -1701,7 +1724,8 @@ async function runGate(run, path, ms) {
 // call. `askAfterEnd`: the
 // helper asks only after the terminal update, as a late ask of a run that has ended. `elicit` (an `elicit` step's
 // fields): before its permission request the helper's MCP server asks for input ({@link runElicit}). A `complete` run
-// reaches its last phase first; `failed` keeps its phase and sends `pause_message`. `more`: agents spawned beside the
+// reaches its last phase first; `failed` keeps its phase and sends `pause_message`; `resumeOn`: once it exists, a
+// run that ended other than `complete` goes `active` again, as the agent's resume of it does. `more`: agents spawned beside the
 // first (`label`, `phase`; `command` opens a tool call of theirs after `toolAfterMs`), each cancelled alone or with
 // the run, and ended `completed` at the run's end. `tickEveryMs`: every running agent's `subagent_progress` ticks.
 function startWorkflow(session, w, n) {
@@ -2132,6 +2156,14 @@ async function endWorkflow(run, w, lateAsk = async () => {}) {
   if (RUN_WAITING.has(run.status)) run.pauseMessage = w.error ?? 'Check the repro log before resuming.';
   workflowUpdate(run);
   if (w.askAfterEnd === true) await lateAsk();
+  if (typeof w.resumeOn === 'string' && run.status !== 'complete') {
+    while (!existsSync(w.resumeOn)) await sleep(10);
+    run.status = 'active';
+    run.lastEvent = 'run_started';
+    run.pauseMessage = null;
+    workflowUpdate(run);
+    return;
+  }
   if (w.wake === false || (RUN_WAITING.has(run.status) && run.status !== 'budget_limited')) return;
   await wakeTurn(session, `workflow-completed-${run.id}-${run.revision}`, w);
 }
@@ -3204,11 +3236,25 @@ async function runPrompt(id, params) {
             { optionId: 'enable-always-approve', name: 'enable always approve', kind: 'allow_once' },
           ]
         : PERMISSION_OPTIONS;
+      // As the agent with the guard: every hook that asked, in order (`'guard'`: the guard's browser hook). The request
+      // keeps only the last ask in `hookAsk` and its title, and lists them all in `x.ai/hookAsks` unless `noHookList`.
+      const asked = (
+        call.hookAsks ?? (session.browserGuard !== null && call.tool_name.startsWith('mlx_browser__') ? ['guard'] : [])
+      ).map((h) => (h === 'guard' ? session.browserGuard : h));
+      const last = asked.length === 0 ? null : asked[asked.length - 1];
       const allowed = await permissionStep(
         session,
         toolCallId,
-        { kind: 'other', title: call.tool_name, rawInput: tagged, _meta: meta },
+        {
+          kind: 'other',
+          title: last === null ? call.tool_name : `${call.tool_name} — hook '${last}' asks for confirmation`,
+          rawInput: tagged,
+          _meta: meta,
+        },
         options,
+        last === null
+          ? undefined
+          : { hookAsk: { hookName: last }, ...(call.noHookList === true ? {} : { 'x.ai/hookAsks': asked }) },
       );
       if (allowed === undefined) return;
       // As the agent: a deny once with a note skips the call, adds the note as the user's message and goes on.
@@ -3217,12 +3263,17 @@ async function runPrompt(id, params) {
         continue;
       }
       if (allowed === null) return rejected(id, session, toolCallId, call.tool_name);
-      const server = call.tool_name.startsWith('mlx_gmail__') ? 'mlx_gmail' : 'mlx_web';
+      const server = call.tool_name.startsWith('mlx_gmail__')
+        ? 'mlx_gmail'
+        : call.tool_name.startsWith('mlx_browser__')
+          ? 'mlx_browser'
+          : 'mlx_web';
       const webTool =
         call.tool_name === 'mlx_web__web_search' ||
         call.tool_name === 'mlx_web__web_fetch' ||
         call.tool_name === 'mlx_gmail__gmail_search' ||
-        call.tool_name === 'mlx_gmail__gmail_read';
+        call.tool_name === 'mlx_gmail__gmail_read' ||
+        call.tool_name.startsWith('mlx_browser__browser_');
       const failed = (text, message) =>
         update(session, 'tool_call_update', {
           toolCallId,
