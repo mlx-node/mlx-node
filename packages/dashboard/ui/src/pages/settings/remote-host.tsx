@@ -40,7 +40,7 @@ import settingsStyles from './settings.module.css';
 
 const HOST_MODE_OPTIONS: Segment[] = [
   { value: 'off', label: 'Off' },
-  { value: 'inference', label: 'Inference only' },
+  { value: 'inference', label: 'Engine only' },
   { value: 'control', label: 'Full control' },
 ];
 
@@ -49,14 +49,14 @@ function hostModeNote(mode: HostSharingMode, self: string): string {
     case 'off':
       return `This ${self} is not shared on the network.`;
     case 'inference':
-      return `Paired devices can send model requests to this ${self}'s inference engine.`;
+      return `Paired devices can use this ${self}'s engine: run models, download models, and start or stop the engine. They cannot see your chats or files.`;
     case 'control':
       return `Paired devices can use this ${self}'s engine and control the full Portato workspace.`;
   }
 }
 
 const SCOPE_OPTIONS: Segment[] = [
-  { value: 'inference', label: 'Inference only' },
+  { value: 'inference', label: 'Engine only' },
   { value: 'control', label: 'Full control' },
 ];
 

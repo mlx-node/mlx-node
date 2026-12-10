@@ -7,12 +7,12 @@ import { Badge } from '../components/arc/badge/badge';
 import { Button } from '../components/arc/button/button';
 import { Popover, PopoverContent, PopoverTrigger } from '../components/arc/popover/popover';
 import { showMeHowAction, useShowMeHow } from '../components/onepassword-switch-guide';
-import { DashboardApiError } from '../lib/api';
 import { getTransportUp, subscribeConnection } from '../lib/connection';
 import { errMessage } from '../lib/errors';
 import {
   type ActiveConnectionMode,
   activeHostName,
+  type ActiveRemoteConnection,
   connectRemoteHost,
   deviceKindLabel,
   deviceKindNoun,
@@ -22,8 +22,10 @@ import {
   type RemoteConnectionStatus,
   type RemoteState,
   safeRemoteLeavePath,
+  type SavedRemoteHost,
   useRemoteState,
 } from '../lib/remote';
+import { engineOffState, errorReason, isSupersededStart, toastConnectProblem } from '../lib/remote-engine';
 import { toast } from '../lib/toast';
 import styles from './host-switcher.module.css';
 
@@ -40,6 +42,10 @@ function statusDotTone(status: RemoteConnectionStatus): LiveDotProps['tone'] {
     case 'disconnected':
       return 'neutral';
   }
+}
+
+function engineStatus(active: ActiveRemoteConnection): string {
+  return active.engineOff === undefined ? active.status : engineOffState(active.engineOff);
 }
 
 function pillSummary(remote: RemoteState): {
@@ -65,9 +71,11 @@ function pillSummary(remote: RemoteState): {
     const name = activeHostName(remote);
     return {
       label: `${name} · Engine`,
-      tone: statusDotTone(active.status),
-      pulse: active.status === 'connected' || active.status === 'connecting' || active.status === 'reconnecting',
-      dotLabel: `Remote engine ${active.status}`,
+      tone: active.engineOff !== undefined ? 'warning' : statusDotTone(active.status),
+      pulse:
+        active.engineOff === undefined &&
+        (active.status === 'connected' || active.status === 'connecting' || active.status === 'reconnecting'),
+      dotLabel: `Remote engine ${engineStatus(active)}`,
       isRemote: true,
     };
   }
@@ -95,7 +103,7 @@ function headerLabel(remote: RemoteState): { title: string; subtitle: string } {
     return { title: activeHostName(remote), subtitle: `Remote control · ${active.status}` };
   }
   if (active.mode === 'remote-engine') {
-    return { title: activeHostName(remote), subtitle: `Remote engine · ${active.status}` };
+    return { title: activeHostName(remote), subtitle: `Remote engine · ${engineStatus(active)}` };
   }
   const port = host.boundPort ?? host.port;
   return {
@@ -125,25 +133,39 @@ function HostSwitcherView({ remote, pathname, search, navigate, onRefresh }: Hos
   const clientIds = pairedPeerHostIds(remote.host);
   const showPqBadge = remote.active.mode !== 'local' && remote.active.pqGroup !== null;
 
-  const switchTarget = async (mode: ActiveConnectionMode, hostId?: string): Promise<void> => {
+  const switchTarget = async (
+    mode: ActiveConnectionMode,
+    host?: SavedRemoteHost,
+    startEngine = false,
+  ): Promise<void> => {
+    const hostId = host?.hostId;
     const key = `${mode}:${hostId ?? ''}`;
     if (busyKey !== null) return;
     const leavingOrEnteringControl = remote.active.mode === 'remote-control' || mode === 'remote-control';
     setBusyKey(key);
     try {
-      await connectRemoteHost(mode === 'local' ? { mode: 'local' } : { mode, hostId });
+      await connectRemoteHost(
+        mode === 'local' ? { mode: 'local' } : { mode, hostId, ...(startEngine ? { startEngine: true } : {}) },
+      );
       await onRefresh();
       setOpen(false);
+      if (startEngine && host !== undefined) toast.success(`Connected to ${host.name}`);
       if (leavingOrEnteringControl) {
         const safe = safeRemoteLeavePath(pathname, search);
         if (safe !== null) navigate(safe);
       }
     } catch (err) {
-      const linkOff = howTo && err instanceof DashboardApiError && err.reason === 'link-off';
-      toast.error('Could not switch host', {
-        description: errMessage(err),
-        ...(linkOff ? { action: showMeHowAction(() => void switchTarget(mode, hostId)) } : {}),
-      });
+      if (startEngine && isSupersededStart(err)) return;
+      if (host === undefined) {
+        toast.error('Could not switch host', { description: errMessage(err) });
+      } else if (howTo && errorReason(err) === 'link-off') {
+        toast.error('Could not connect', {
+          description: errMessage(err),
+          action: showMeHowAction(() => void switchTarget(mode, host)),
+        });
+      } else {
+        toastConnectProblem(err, host.name, () => switchTarget(mode, host, true));
+      }
     } finally {
       setBusyKey(null);
     }
@@ -242,7 +264,7 @@ function HostSwitcherView({ remote, pathname, search, navigate, onRefresh }: Hos
                           disabled={busyKey !== null || isEngineActive}
                           loading={busyKey === `remote-engine:${host.hostId}`}
                           aria-label={`Use engine on ${host.name}`}
-                          onClick={() => void switchTarget('remote-engine', host.hostId)}
+                          onClick={() => void switchTarget('remote-engine', host)}
                         >
                           Engine
                         </Button>
@@ -254,7 +276,7 @@ function HostSwitcherView({ remote, pathname, search, navigate, onRefresh }: Hos
                             disabled={busyKey !== null || isControlActive}
                             loading={busyKey === `remote-control:${host.hostId}`}
                             aria-label={`Remote control ${host.name}`}
-                            onClick={() => void switchTarget('remote-control', host.hostId)}
+                            onClick={() => void switchTarget('remote-control', host)}
                           >
                             Control
                           </Button>

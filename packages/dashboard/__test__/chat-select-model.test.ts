@@ -5,9 +5,15 @@
 
 import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
-import { answerOfStatus, selectModel, selectUrl, type SelectTarget } from '../src/chat/agent/select-model.js';
+import {
+  answerOfStatus,
+  refreshModels,
+  selectModel,
+  selectUrl,
+  type SelectTarget,
+} from '../src/chat/agent/select-model.js';
 import { until } from './helpers/chat-fake.js';
-import { gate, SELECT_PATH, startFakeEngine, type FakeEngine } from './helpers/fake-engine.js';
+import { gate, REFRESH_PATH, SELECT_PATH, startFakeEngine, type FakeEngine } from './helpers/fake-engine.js';
 
 const TOKEN = 'tok-SELECT-0123456789';
 const MODEL = 'qwen3.5-4b';
@@ -102,5 +108,32 @@ describe('selectModel', () => {
     await engine.close();
     engine = await startFakeEngine();
     expect(await selectModel(target(url), MODEL, { maxMs: 5_000 })).toBe('socket');
+  });
+});
+
+describe('refreshModels', () => {
+  it('posts with the token and no body, and answers the count', async () => {
+    engine.script(() => ({ json: { models: 0 } }));
+    expect(await refreshModels(target(), { maxMs: 5_000 })).toEqual({ models: 0 });
+    const [request] = engine.requests;
+    expect(request).toMatchObject({ method: 'POST', path: REFRESH_PATH, body: '' });
+    expect(request!.headers['x-api-key']).toBe(TOKEN);
+  });
+
+  it.each([
+    [500, { error: 'disk' }, 'failed'],
+    [404, {}, 'failed'],
+    [401, {}, 'auth'],
+    [200, {}, 'failed'],
+  ] as const)('engine status %i with %o is %s', async (status, json, answer) => {
+    engine.script(() => ({ status, json }));
+    expect(await refreshModels(target(), { maxMs: 5_000 })).toBe(answer);
+  });
+
+  it('a closed port is a socket failure, and another host gets no request', async () => {
+    engine.script(() => ({ drop: true }));
+    expect(await refreshModels(target(), { maxMs: 5_000 })).toBe('socket');
+    expect(await refreshModels(target('http://10.0.0.1:1'), { maxMs: 5_000 })).toBe('socket');
+    expect(engine.requests).toHaveLength(1);
   });
 });

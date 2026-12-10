@@ -4,7 +4,7 @@
  * - the model select call before a prompt goes to the agent: `POST /v1/messages/count_tokens` names the model, and the
  *   engine binds every later request (the agent's title helper included) to it. The engine sends the response headers
  *   only after the load, so the call has no header timeout of its own (`fetch` gives up after 300 s without headers);
- * - `POST /v1/models/unload`;
+ * - `POST /v1/models/unload`, and `POST /v1/models/refresh` after the models folder changed;
  * - `POST /v1/messages` of Export for debug's model check: one non-streamed answer, with no tools.
  */
 
@@ -15,6 +15,9 @@ export const MODEL_SELECT_MAX_MS = 1_800_000;
 /** The unload call answers at once or with 409; this only bounds a hung engine. */
 export const UNLOAD_MAX_MS = 60_000;
 const UNLOAD_BODY_MAX = 64 * 1024;
+/** The refresh answers after the engine read its models folder, which can be on a slow disk. */
+export const REFRESH_MAX_MS = 60_000;
+const REFRESH_BODY_MAX = 1024;
 
 /** What an engine call needs: the address, the token and the names the engine serves. */
 export interface SelectTarget {
@@ -151,6 +154,31 @@ export async function unloadModels(target: SelectTarget, options: { maxMs: numbe
   if (!Array.isArray(names)) return 'failed';
   const known = new Set(target.models.map((m) => m.name));
   return { unloaded: names.filter((n): n is string => typeof n === 'string' && known.has(n)) };
+}
+
+/** The refresh call: how many models the engine serves now, or why its list is what it was. */
+export type RefreshAnswer = { models: number } | 'auth' | 'failed' | 'socket';
+
+/** The engine reads its models folder again. With the answer, its endpoint file holds the new list too. */
+export async function refreshModels(
+  target: Pick<SelectTarget, 'url' | 'token'>,
+  options: { maxMs: number },
+): Promise<RefreshAnswer> {
+  const url = engineUrl(target.url, '/v1/models/refresh');
+  if (url === null) return 'socket';
+  const result = await post(url, target.token, null, { maxMs: options.maxMs, bodyMax: REFRESH_BODY_MAX });
+  if (result === 'socket' || result === 'aborted') return 'socket';
+  if (result === 'timeout') return 'failed';
+  if (result.status === 401 || result.status === 403) return 'auth';
+  if (result.status !== 200) return 'failed';
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(result.body);
+  } catch {
+    return 'failed';
+  }
+  const models = typeof parsed === 'object' && parsed !== null ? (parsed as { models?: unknown }).models : null;
+  return typeof models === 'number' ? { models } : 'failed';
 }
 
 const MESSAGE_BODY_MAX = 256 * 1024;

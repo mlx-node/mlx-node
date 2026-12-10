@@ -1538,6 +1538,8 @@ export class DownloadManager {
   private readonly diskDeadlineMs: number;
   /** Moves an old entry a cleanup replaced to the Trash; only the `lstat` afterwards says whether it went. */
   private readonly moveToTrash: (path: string) => Promise<void>;
+  /** Called when a job left its model in the models folder, before its `done` event. Must not throw. */
+  private readonly onInstalled: (() => void) | undefined;
 
   constructor(opts: {
     modelsDir: string;
@@ -1547,8 +1549,10 @@ export class DownloadManager {
     sameVolume?: (a: bigint, b: bigint) => boolean;
     diskDeadlineMs?: number;
     moveToTrash?: (path: string) => Promise<void>;
+    onInstalled?: () => void;
   }) {
     this.modelsDir = opts.modelsDir;
+    this.onInstalled = opts.onInstalled;
     this.cacheDir = opts.cacheDir ?? DEFAULT_CACHE_DIR;
     this.fetchImpl = opts.fetchImpl ?? globalThis.fetch;
     this.probeTimeoutMs = opts.probeTimeoutMs ?? CATALOG_SHA_PROBE_TIMEOUT_MS;
@@ -2455,6 +2459,7 @@ export class DownloadManager {
   }
 
   private emit(event: DownloadEvent): void {
+    if (event.type === 'done') this.onInstalled?.();
     if (event.type === 'start') this.startEvent.set(event.id, event);
     this.lastEvent.set(event.id, event);
     this.emitter.emit(event.id, event);

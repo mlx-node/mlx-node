@@ -101,7 +101,7 @@ interface Harness {
   deps: Parameters<typeof runSidecar>[0];
 }
 
-function harness(createHost: () => Promise<SidecarHost>): Harness {
+function harness(createHost: (onModelsChanged: () => Promise<void>) => Promise<SidecarHost>): Harness {
   const sent: Record<string, unknown>[] = [];
   const stderr: string[] = [];
   const exits: number[] = [];
@@ -222,19 +222,23 @@ describe('the readiness handshake', () => {
   });
 
   it('says nothing at all when the host cannot start', async () => {
-    // NoModelsDiscoveredError, restated structurally: importing the real class
-    // would map the native addon into this test process.
-    const noModels = new Error('No models discovered under /models.');
-    noModels.name = 'NoModelsDiscoveredError';
-    const h = harness(() => Promise.reject(noModels));
+    const h = harness(() => Promise.reject(new Error('responses.db is corrupt')));
     await runSidecar(h.deps);
 
     expect(h.sent).toEqual([]);
     // Exits immediately rather than waiting out the supervisor's 60 s readiness
-    // budget: no amount of waiting discovers a model that is not there, and a
-    // fast exit turns it into a visible `failed` with the reason attached.
-    expect(h.exits).toEqual([EXIT_STARTUP_FAILED]);
-    expect(h.stderr.join('\n')).toContain('No models discovered');
+    // budget, so the failure is visible at once with its reason attached.
+    expect(h.exits).toEqual([1]);
+    expect(h.stderr.join('\n')).toContain('responses.db is corrupt');
+  });
+
+  it('asks for an engine that also runs with no model, and is ready with none', async () => {
+    expect(sidecarHostOptions().allowEmpty).toBe(true);
+    const host = await realHost({ boundModel: null, models: [] });
+    const h = harness(async () => host);
+    await runSidecar(h.deps);
+    expect(h.sent).toEqual([{ kind: 'mlx:ready', url: host.url, authToken: TEST_AUTH_TOKEN }]);
+    expect(await handleSidecarRequest(host, { op: 'info' })).toMatchObject({ boundModel: null });
   });
 
   it('exits 78 with the plain sentence when the models folder is a link to a missing disk', async () => {
@@ -253,8 +257,8 @@ describe('the readiness handshake', () => {
   });
 
   it('exits 1, not 78, for a startup failure a retry could clear', async () => {
-    // A locked responses.db rejects createHost exactly like an empty models
-    // dir does, but the lock is transient — 78 would tell the supervisor to
+    // A locked responses.db rejects createHost exactly like a missing disk
+    // does, but the lock is transient — 78 would tell the supervisor to
     // give up permanently after a single attempt.
     const h = harness(() => Promise.reject(new Error('database is locked')));
     await runSidecar(h.deps);
@@ -518,6 +522,122 @@ describe('shutdown', () => {
     expect(closed).toBe(true);
     expect(h.sent).toEqual([]);
     expect(h.exits).toEqual([1]);
+  });
+
+  describe('the endpoint file after a refresh', () => {
+    /** A host whose list the test changes, and a publisher whose writes end when the test says so. */
+    async function publishing() {
+      const host = await realHost();
+      const events: string[] = [];
+      const writes: Array<{ finish(): void; fail(error: Error): void }> = [];
+      let refreshed!: () => Promise<void>;
+      const live = { models: host.models };
+      const h = harness(async (onModelsChanged) => {
+        refreshed = onModelsChanged;
+        return {
+          ...host,
+          get models() {
+            return live.models;
+          },
+          close: async () => {
+            events.push('close');
+            await host.close();
+          },
+        };
+      });
+      h.deps.publishEndpoint = (_url, models) => {
+        const text = models.map((m) => m.name).join(',');
+        events.push(`write ${text}`);
+        return new Promise((resolve, reject) => {
+          writes.push({
+            finish: () => {
+              events.push(`wrote ${text}`);
+              resolve(async () => void events.push('release'));
+            },
+            fail: reject,
+          });
+        });
+      };
+      /** What the host does after a scan; answers how its wait for the file ended. */
+      const refresh = (...names: string[]): Promise<'written' | 'failed'> => {
+        live.models = names.map((name) => ({ ...host.models[0]!, name }));
+        return refreshed().then(
+          () => 'written',
+          () => 'failed',
+        );
+      };
+      return { h, events, writes, refresh };
+    }
+
+    it('is written again with the new list, one write at a time, and never with an older list last', async () => {
+      const { h, events, writes, refresh } = await publishing();
+      const running = runSidecar(h.deps);
+      await tick();
+      // Over HTTP, while the first write still runs.
+      void refresh('a', 'b');
+      void refresh('a', 'b', 'c');
+      await tick();
+      expect(events).toEqual(['write a-model']);
+      writes[0]!.finish();
+      await running;
+      await tick();
+      writes[1]!.finish();
+      await tick();
+      writes[2]!.finish();
+      await tick();
+      expect(events.filter((e) => e.startsWith('wrote')).at(-1)).toBe('wrote a,b,c');
+      h.signal();
+      await tick();
+      expect(events.slice(-2)).toEqual(['close', 'release']);
+    });
+
+    // Mutation: the stop does not wait for the write → 'release' runs first and the file stays behind.
+    it.each(['first', 'later'])('a stop during the %s write releases after it, and starts no other', async (which) => {
+      const { h, events, writes, refresh } = await publishing();
+      const running = runSidecar(h.deps);
+      await tick();
+      if (which === 'later') {
+        writes[0]!.finish();
+        await running;
+        void refresh('a', 'b');
+        void refresh('a', 'b', 'c');
+        await tick();
+      }
+      h.signal();
+      await tick();
+      expect(h.exits).toEqual([]);
+      writes.at(-1)!.finish();
+      await running;
+      await tick();
+      const last = which === 'first' ? 'a-model' : 'a,b,c';
+      expect(events.slice(-4)).toEqual([`write ${last}`, 'close', `wrote ${last}`, 'release']);
+      expect(h.exits).toEqual([0]);
+      expect(h.sent.length).toBe(which === 'first' ? 0 : 1);
+    });
+
+    it('the refresh waits for the file; a failed rewrite fails the refresh only, and the next one writes again', async () => {
+      const { h, events, writes, refresh } = await publishing();
+      const running = runSidecar(h.deps);
+      await tick();
+      writes[0]!.finish();
+      await running;
+      const failed = refresh('a', 'b');
+      await tick();
+      writes[1]!.fail(new Error('disk full'));
+      expect(await failed).toBe('failed');
+      expect(h.exits).toEqual([]);
+      expect(h.stderr.join('\n')).toContain('disk full');
+      let ended = false;
+      const written = refresh('a', 'b', 'c').finally(() => (ended = true));
+      await tick();
+      expect(ended).toBe(false);
+      writes[2]!.finish();
+      expect(await written).toBe('written');
+      h.signal();
+      await tick();
+      expect(events.at(-1)).toBe('release');
+      expect(h.exits).toEqual([0]);
+    });
   });
 
   it('closes the host and exits 0 on the stop signal', async () => {

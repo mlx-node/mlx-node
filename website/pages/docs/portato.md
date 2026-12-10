@@ -81,11 +81,11 @@ A new conversation starts in Ask. Moving up a mode asks you to confirm. The mode
 
 Your laptop can use the engine of a bigger device, or its whole Portato. Remote works between Macs, RTX Spark and DGX Spark, in any mix. Portato names each one by its kind; any other computer shows as a device. Both devices must be on the same network, or reachable by address. Away from home, they can also meet through your own Cloudflare account.
 
-1. On the device that shares, open **Settings › Remote**. Under **Sharing mode**, pick **Inference only** or **Full control**.
+1. On the device that shares, open **Settings › Remote**. Under **Sharing mode**, pick **Engine only** or **Full control**.
 2. On your other device, open **Settings › Remote** and click **Pair** beside the device under **Nearby devices**. For a device that is not listed, for example over Tailscale, click **Pair with an address**, type its address and port (8443 unless you changed it), and click **Send request**.
-3. On the device that shares, a dialog asks to pair, on any page. With Full control sharing, pick the access for the new device: **Full control** or **Inference only**. Click **Approve**. The dialog shows a PIN and a verification code for 2 minutes.
+3. On the device that shares, a dialog asks to pair, on any page. With Full control sharing, pick the access for the new device: **Full control** or **Engine only**. Click **Approve**. The dialog shows a PIN and a verification code for 2 minutes.
 4. On your other device, type the PIN and the verification code. Pairing starts when both are complete. If the verification code does not match the one on the device that shares, do not pair.
-5. Pick **Use its engine** to run models on the paired device, or **Control** and the device's name to use its whole Portato (Full control only), and click **Connect**. Later, click the host pill in the title bar and pick **Engine**, **Control**, or **This Mac** (**This RTX Spark**, **This DGX Spark**) to go back.
+5. Pick **Use its engine** to run models on the paired device, or **Control** and the device's name to use its whole Portato (Full control only), and click **Connect**. Later, click the host pill in the title bar and pick **Engine**, **Control**, or **This Mac** (**This RTX Spark**, **This DGX Spark**) to go back. If the engine of the other device is off, click **Start engine and connect**. To download a model to the other device, open **Models** while you use its engine, and pick the device's name at the top.
 
 To pair without a request, for example when the other device cannot reach this one first: on the device that shares, click **Show a PIN instead** under **Pair a device**, then **Copy pairing code**. On your other device, click **Pair with an address**, then **Paste a pairing code**, paste it and click **Pair**. The pairing code holds the address, the access and the PIN, so send it to your other device only in a private way, for example with AirDrop.
 
@@ -105,10 +105,10 @@ On your network, paired devices connect directly and skip Cloudflare. Away from 
 
 ### Two modes
 
-| Mode           | What a paired device can do                                                                                                                                                                       |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Inference only | Use this device's engine. Chat and Work on the paired device run on it, and Work edits files on the paired device. Its Engine and Overview pages show this device's live speed, turns and history |
-| Full control   | All of the above, and use this device's Chat, Work and Control Panel, with this device's folders                                                                                                  |
+| Mode         | What a paired device can do                                                                                                                                                                                                                                                                                                |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Engine only  | Use this device's engine, start and stop it, and download models to this device. Chat and Work on the paired device run on it, and Work edits files on the paired device. Its Engine and Overview pages show this device's live speed, turns and history. It cannot see this device's chats or files, or delete its models |
+| Full control | All of the above, and use this device's Chat, Work and Control Panel, with this device's folders                                                                                                                                                                                                                           |
 
 Sharing is off until you pick a mode. The title bar pill reads **This Mac · Sharing** (**This RTX Spark · Sharing**, **This DGX Spark · Sharing**) while this device shares, and **Studio · Engine** or **Studio · Remote** while you use a device named Studio.
 

@@ -1,10 +1,17 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 
-import type { DownloadDoneResult } from '../../components/download-progress';
+import {
+  INITIAL_PROGRESS,
+  reduceProgress,
+  STALL_MS,
+  type DownloadDoneResult,
+  type ProgressState,
+} from '../../components/download-progress';
 import { mutate } from '../../lib/api';
 import { hasUpdate } from '../../lib/catalog';
 import { getConnectionGeneration, subscribeConnection } from '../../lib/connection';
 import { errMessage } from '../../lib/errors';
+import { errorReason } from '../../lib/remote-engine';
 import { toast } from '../../lib/toast';
 import type {
   AdoptPlanResponse,
@@ -24,6 +31,14 @@ import type {
   ModelsResponse,
 } from '../../lib/types';
 import { type AsyncState, useJson } from '../../lib/use-api';
+import { type ManagedHost, sourcePath } from './models-source';
+
+/** A paired host sends no download events, so the page reads its list this often while a job runs there. */
+const HOST_POLL_MS = 1_000;
+/** The same, while that host cannot be reached. */
+const HOST_RETRY_MS = 5_000;
+/** The same, with no job known: one can start on the host itself or from another device. */
+const HOST_IDLE_MS = 10_000;
 
 const FAILED_TITLE: Record<DownloadJobKind, string> = {
   install: 'Download failed',
@@ -115,6 +130,40 @@ export interface ActiveJob {
   source: 'local' | 'server';
   /** The entry in the way that a cleanup this page started was confirmed for; the catalog drops it once it reloads. */
   blocker: CatalogBlocker | null;
+  /** A job on a paired host: its progress as of the last list read. A job on this device streams its own. */
+  progress?: ProgressState;
+}
+
+/** The progress of a paired host's job after one more read of its list. */
+export function polledProgress(
+  before: ProgressState | undefined,
+  job: Pick<DownloadJob, 'id' | 'repo' | 'receivedBytes' | 'totalBytes'>,
+  now: number,
+): ProgressState {
+  const { id, repo, receivedBytes, totalBytes } = job;
+  // A waiting job and one that still lists its files have no total.
+  if (totalBytes <= 0) return before ?? INITIAL_PROGRESS;
+  if (before?.rate != null && before.totalBytes === totalBytes && before.receivedBytes === receivedBytes) {
+    return now - before.rate.at < STALL_MS ? before : reduceProgress(before, { type: 'stalled' }, now);
+  }
+  const started =
+    before !== undefined && before.totalBytes === totalBytes
+      ? before
+      : reduceProgress(INITIAL_PROGRESS, { type: 'start', id, repo, totalBytes, fileCount: 0 }, now);
+  return reduceProgress(
+    started,
+    {
+      type: 'progress',
+      id,
+      file: '',
+      receivedBytes,
+      jobReceivedBytes: receivedBytes,
+      totalBytes,
+      fileIndex: 0,
+      fileCount: 0,
+    },
+    now,
+  );
 }
 
 /**
@@ -145,6 +194,10 @@ export type DownloadItem = Pick<
 >;
 
 export interface CatalogDownloadProps {
+  /** The paired host the folder is on; absent for this device. */
+  on?: string;
+  /** That host did not answer the last read of its downloads: what is shown is older. */
+  unreachable?: boolean;
   installLabel?: string;
   settlingLabel?: string;
   /** Onboarding: the one loud button of its surface. */
@@ -220,17 +273,48 @@ export function autoInstallDraftForBuild(
 }
 
 /**
+ * The jobs of paired hosts this window saw running, by {@link followedKey}: the end of any other one is for the window
+ * on that host to tell. True for a job started or cancelled here, which this window also dismisses.
+ */
+const followed = new Map<string, boolean>();
+
+function followedKey(hostId: string, jobId: string): string {
+  return `${hostId}/${jobId}`;
+}
+
+/** `Gemma 4 E4B (Q8)`: the name of what installs to `slug`, or the slug. */
+function modelNameOf(items: readonly CatalogItem[] | undefined, slug: string): string {
+  for (const item of items ?? []) {
+    if (item.draft?.slug === slug) return item.draft.label;
+    const build = item.builds.find((candidate) => candidate.slug === slug);
+    if (build !== undefined) return item.builds.length > 1 ? `${item.label} (${build.id})` : item.label;
+  }
+  return slug;
+}
+
+/**
  * The download state machine of the Models page and Onboarding: hydration from `/downloads`, terminal dismiss, the
  * settle window after a job ends, and cancel marking. `models`, `catalog`, `updates` and `host` are the page's own
- * queries; a job that ends reloads them all.
+ * queries; a job that ends reloads them all. `on`: the jobs of that paired host, read by polling, in place of this
+ * device's.
  */
 export function useModelDownloads(
   models: AsyncState<ModelsResponse>,
   catalog: AsyncState<CatalogResponse>,
   updates: AsyncState<CatalogUpdatesResponse>,
   host: AsyncState<HostResponse>,
+  on?: ManagedHost,
 ): ModelDownloads {
-  const downloads = useJson<DownloadsResponse>('/downloads');
+  const downloadsPath = sourcePath(on, '/downloads');
+  const downloads = useJson<DownloadsResponse>(downloadsPath);
+  const dismiss = useCallback(
+    (id: string): void => {
+      void mutate<CancelDownloadResponse>('DELETE', `${downloadsPath}/${encodeURIComponent(id)}`).catch(() => {});
+    },
+    [downloadsPath],
+  );
+  const hostId = on?.id;
+  const hostName = on?.name;
   const connection = useSyncExternalStore(subscribeConnection, getConnectionGeneration, getConnectionGeneration);
 
   /**
@@ -268,12 +352,14 @@ export function useModelDownloads(
   const { reload: reloadCatalog } = catalog;
   const { reload: reloadUpdates } = updates;
   const { reload: reloadHost } = host;
+  const { reload: reloadDownloads } = downloads;
 
   useEffect(() => {
     const snapshot = downloads.data;
     const jobs = snapshot?.jobs;
     if (jobs === undefined) return;
     if (snapshot === staleDownloads.current) return;
+    const now = performance.now();
 
     // Every NONTERMINAL job, from the authoritative snapshot (job ids belong to one runtime), plus jobs this page
     // started on this connection whose POST beat the older GET.
@@ -281,17 +367,20 @@ export function useModelDownloads(
       const next: Record<string, ActiveJob> = {};
       for (const job of jobs) {
         if (isTerminalJob(job.state)) continue;
-        const before = prev[job.slug];
+        const before = prev[job.slug]?.id === job.id ? prev[job.slug] : undefined;
         next[job.slug] = {
           id: job.id,
           kind: job.kind,
           committing: job.state === 'committing',
-          cancelling: false,
+          cancelling: hostId !== undefined && before?.cancelling === true,
           connection,
           source: 'server',
-          blocker: before?.id === job.id ? before.blocker : null,
+          blocker: before?.blocker ?? null,
+          ...(hostId === undefined ? {} : { progress: polledProgress(before?.progress, job, now) }),
         };
       }
+      // A start on a host reads its list again, so a list without the job says that it is gone.
+      if (hostId !== undefined) return next;
       for (const [slug, job] of Object.entries(prev)) {
         if (job.source === 'local' && job.connection === connection && next[slug]?.id !== job.id) {
           next[slug] = job;
@@ -302,25 +391,45 @@ export function useModelDownloads(
     // A job that settled while this page was unmounted got no terminal-dismiss DELETE. Dismiss it here; announce a
     // failure first (its card reverts to Install, so the toast is its only trace), and what a cleanup did with the old
     // entry, which the dismiss forgets. A duplicate dismiss answers 404.
-    let settled = false;
+    const settled = new Set<string>();
+    if (hostId !== undefined && hostName !== undefined) {
+      const ids = new Set(jobs.map((job) => job.id));
+      for (const [slug, job] of Object.entries(activeRef.current)) if (!ids.has(job.id)) settled.add(slug);
+    }
     for (const job of jobs) {
+      if (hostId !== undefined && hostName !== undefined) {
+        const key = followedKey(hostId, job.id);
+        const own = followed.get(key);
+        if (!isTerminalJob(job.state)) {
+          if (own === undefined) followed.set(key, false);
+          continue;
+        }
+        if (own === undefined) continue;
+        followed.delete(key);
+        const name = modelNameOf(catalogBody.current?.items, job.slug);
+        if (job.state === 'error') toast.error(`${FAILED_TITLE[job.kind]} on ${hostName}`, { description: name });
+        if (job.state === 'done') {
+          const { title } = jobDoneToast(job.kind, job.slug, null, {}, undefined);
+          toast.success(`${title} on ${hostName}`, { description: name });
+        }
+        settled.add(job.slug);
+        if (own) dismiss(job.id);
+        continue;
+      }
       if (!isTerminalJob(job.state)) continue;
       if (job.state === 'error') toast.error(FAILED_TITLE[job.kind], { description: job.slug });
       if (job.state === 'done' && job.kind === 'cleanup') {
         showJobDone(job.kind, job.slug, job.entry ?? null, { keptDir: job.keptDir, removed: job.removed }, undefined);
       }
-      settled = true;
-      void mutate<CancelDownloadResponse>('DELETE', `/downloads/${encodeURIComponent(job.id)}`).catch(() => {});
+      settled.add(job.slug);
+      dismiss(job.id);
     }
     // Any terminal state can have installed (publish renames before its last step; recovery runs before the first
     // cancel boundary), and the snapshots may predate the publish: reload them all, inside a settle window.
-    if (settled) {
+    if (settled.size > 0) {
       setSettledOn((prev) => {
         const next = new Map(prev);
-        for (const job of jobs) {
-          if (isTerminalJob(job.state))
-            next.set(job.slug, { catalog: catalogBody.current, updates: updatesBody.current });
-        }
+        for (const slug of settled) next.set(slug, { catalog: catalogBody.current, updates: updatesBody.current });
         return next;
       });
       reloadModels();
@@ -328,7 +437,20 @@ export function useModelDownloads(
       reloadUpdates();
       reloadHost();
     }
-  }, [downloads.data, connection, reloadModels, reloadCatalog, reloadUpdates, reloadHost]);
+  }, [downloads.data, connection, hostId, hostName, dismiss, reloadModels, reloadCatalog, reloadUpdates, reloadHost]);
+
+  const unreachable = hostId !== undefined && downloads.error !== undefined;
+  const pollDue =
+    hostId !== undefined &&
+    !downloads.loading &&
+    !downloads.refreshing &&
+    errorReason(downloads.error) !== 'host-too-old';
+  const pollMs = unreachable ? HOST_RETRY_MS : Object.keys(active).length > 0 ? HOST_POLL_MS : HOST_IDLE_MS;
+  useEffect(() => {
+    if (!pollDue) return;
+    const timer = setTimeout(reloadDownloads, pollMs);
+    return () => clearTimeout(timer);
+  }, [pollDue, pollMs, reloadDownloads]);
 
   const starting = useRef(new Set<string>());
   const startOne = async (slug: string, companion = false): Promise<boolean> => {
@@ -337,8 +459,13 @@ export function useModelDownloads(
     if (!companion) setDownloadError(null);
     const startedConnection = connection;
     try {
-      const res = await mutate<DownloadStartResponse>('POST', '/downloads', { slug });
+      const res = await mutate<DownloadStartResponse>('POST', downloadsPath, { slug });
+      if (hostId !== undefined) followed.set(followedKey(hostId, res.id), true);
       if (getConnectionGeneration() !== startedConnection) return false;
+      if (hostName !== undefined && !companion) {
+        const name = modelNameOf(catalogBody.current?.items, slug);
+        toast.info(`${res.kind === 'update' ? 'Updating' : 'Downloading'} ${name} on ${hostName}`);
+      }
       setActive((prev) => ({
         ...prev,
         [slug]: {
@@ -349,10 +476,19 @@ export function useModelDownloads(
           connection: startedConnection,
           source: 'local',
           blocker: null,
+          ...(hostId === undefined ? {} : { progress: INITIAL_PROGRESS }),
         },
       }));
+      if (hostId !== undefined) reloadDownloads();
       return true;
     } catch (err) {
+      if (hostName !== undefined && errorReason(err) === 'outcome-unknown') {
+        reloadDownloads();
+        toast.info(`${hostName} did not answer in time`, {
+          description: 'If the download started, it shows here.',
+        });
+        return false;
+      }
       if (!companion) setDownloadError({ slug, message: errMessage(err) });
       toast.error(companion ? 'Failed to start companion download' : 'Failed to start download', {
         description: errMessage(err),
@@ -469,9 +605,7 @@ export function useModelDownloads(
       return next;
     });
     // Dismiss the settled job, or a later delete of this model would remount progress on the stale id and replay done.
-    if (id !== undefined) {
-      void mutate<CancelDownloadResponse>('DELETE', `/downloads/${encodeURIComponent(id)}`).catch(() => {});
-    }
+    if (id !== undefined) dismiss(id);
     setSettledOn((prev) => new Map(prev).set(slug, settledBodies()));
     reloadAll();
   };
@@ -491,9 +625,7 @@ export function useModelDownloads(
       delete next[slug];
       return next;
     });
-    if (id !== undefined) {
-      void mutate<CancelDownloadResponse>('DELETE', `/downloads/${encodeURIComponent(id)}`).catch(() => {});
-    }
+    if (id !== undefined) dismiss(id);
   };
 
   /** The job stopped without finishing, learned from the STREAM (a cancel from elsewhere, or shutdown). Silent. */
@@ -512,8 +644,13 @@ export function useModelDownloads(
   const cancel = async (slug: string, id: string): Promise<void> => {
     const kind = active[slug]?.kind;
     try {
-      await mutate<CancelDownloadResponse>('DELETE', `/downloads/${encodeURIComponent(id)}`);
-      toast.success(kind === 'locate' ? 'Locate cancelled' : 'Download cancelled', { description: slug });
+      await mutate<CancelDownloadResponse>('DELETE', `${downloadsPath}/${encodeURIComponent(id)}`);
+      const title = kind === 'locate' ? 'Locate cancelled' : 'Download cancelled';
+      if (hostId === undefined) toast.success(title, { description: slug });
+      else {
+        followed.set(followedKey(hostId, id), true);
+        toast.success(`${title} on ${hostName}`, { description: modelNameOf(catalogBody.current?.items, slug) });
+      }
       // Mark, never drop: the job emits its terminal frame as it unwinds, and only that frame proves it is done
       // touching the disk. Dropping here would close the stream before it lands.
       setActive((prev) => {
@@ -522,7 +659,10 @@ export function useModelDownloads(
         if (job === undefined || job.id !== id) return prev;
         return { ...prev, [slug]: { ...job, cancelling: true } };
       });
+      if (hostId !== undefined) reloadDownloads();
     } catch (err) {
+      if (hostId !== undefined) reloadDownloads();
+      if (errorReason(err) === 'outcome-unknown') return;
       toast.error('Failed to cancel download', { description: errMessage(err) });
     }
   };
@@ -536,6 +676,7 @@ export function useModelDownloads(
     const refusal = refusals.get(item.slug);
     const refused = refusal !== undefined && item.blocker !== null && refusal.key === blockerKey(item.blocker);
     return {
+      ...(hostName === undefined ? {} : { on: hostName, unreachable }),
       item,
       updateAvailable: hasUpdate(item, remoteRevisions),
       settling: settledOn.has(item.slug) && settledOn.get(item.slug)?.catalog === catalog.data,
@@ -566,7 +707,7 @@ export function useModelDownloads(
     downloadProps,
     downloadsLoading: downloads.loading,
     downloadsError: downloads.error,
-    reloadDownloads: downloads.reload,
+    reloadDownloads,
     remoteRevisions,
   };
 }

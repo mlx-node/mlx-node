@@ -27,8 +27,8 @@ const init = scenario.initialize ?? {};
 const sess = scenario.session ?? {};
 const faults = scenario.faults ?? {};
 const prompts = scenario.prompts ?? [];
-const models = init.models ?? [{ modelId: 'qwen3.5-4b', totalContextTokens: 32768 }];
 const grokHome = process.env.GROK_HOME ?? '';
+const models = listedModels();
 // Work sessions (no `agentProfile` in `_meta`) take the scenario's `work` section when it has one.
 const workSection = scenario.work ?? null;
 function profile(session) {
@@ -55,6 +55,19 @@ record({
   claudeSwitches: Object.fromEntries(Object.entries(process.env).filter(([name]) => name.startsWith('GROK_CLAUDE_'))),
   cwd: process.cwd(),
 });
+
+/**
+ * `initialize.models`; with `initialize.modelsCache`, the copy in the agent's home first, as the real agent takes its
+ * `models_cache.json` under 300 s old without asking the engine.
+ */
+function listedModels() {
+  const served = init.models ?? [{ modelId: 'qwen3.5-4b', totalContextTokens: 32768 }];
+  if (init.modelsCache !== true) return served;
+  const cache = join(grokHome, 'models_cache.json');
+  if (existsSync(cache)) return JSON.parse(readFileSync(cache, 'utf8')).models;
+  writeFileSync(cache, JSON.stringify({ models: served }));
+  return served;
+}
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // Lines held for one stdout write while non-null.

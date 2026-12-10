@@ -1,5 +1,6 @@
 import type { ReactElement } from 'react';
 
+import { ButtonLink } from '../../components/arc-x/button-link/button-link';
 import { DataTable, type DataColumn } from '../../components/arc-x/data-table/data-table';
 import { LiveLabel } from '../../components/arc-x/live-label/live-label';
 import { ModelBadge } from '../../components/arc-x/model-badge/model-badge';
@@ -46,6 +47,7 @@ export function ModelsSection({
   locals,
   modelUrl,
   unload,
+  noModels = false,
 }: {
   process: RuntimeProcessLive;
   now: number;
@@ -54,6 +56,8 @@ export function ModelsSection({
   modelUrl: (name: string) => string;
   /** The engine's Unload action for these models; the engine unloads all of them at once. */
   unload?: (modelId: string) => UnloadControl;
+  /** This engine has no model on its disk. */
+  noModels?: boolean;
 }): ReactElement {
   const rows: Row[] = process.models.map((model) => ({ kind: 'model', model }));
   for (const load of [...process.loading].reverse())
@@ -219,7 +223,19 @@ export function ModelsSection({
         rowKey={(row) => (row.kind === 'loading' ? `loading-${row.name}` : row.model.name)}
         rowAttrs={(row) => ({ 'data-model': rowName(row) })}
         rowTo={(row) => (row.kind === 'model' && row.model.paged ? modelUrl(row.model.name) : undefined)}
-        empty={{ title: 'No model loaded', description: 'A model loads on its first request.' }}
+        empty={
+          noModels
+            ? {
+                title: ENGINE.noModels.title,
+                description: ENGINE.noModels.body,
+                action: (
+                  <ButtonLink to="/models" size="sm">
+                    {ENGINE.noModels.open}
+                  </ButtonLink>
+                ),
+              }
+            : { title: 'No model loaded', description: 'A model loads on its first request.' }
+        }
       />
     </Panel>
   );

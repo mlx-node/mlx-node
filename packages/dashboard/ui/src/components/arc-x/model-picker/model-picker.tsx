@@ -18,6 +18,7 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
+import { Link } from 'react-router-dom';
 
 import { CHAT, fill } from '../../../lib/chat-strings';
 import { cn } from '../../../lib/cn';
@@ -114,6 +115,8 @@ export interface ModelPickerProps {
   swapWarning?: string;
   /** The last row: what the engine holds now, and an action (Unload). Outside the menu items: a normal tab stop. */
   memory?: { text: string; action: ReactNode };
+  /** With no model to choose, the chip says so and links there. */
+  emptyTo?: string;
   /** The tools row holds more chips (Work): the level badge hides under a wider composer. */
   crowded?: boolean;
   /** Preferred side of the trigger to open the menu on. Defaults to `'top'`. */
@@ -1417,6 +1420,18 @@ export function ModelPicker(props: ModelPickerProps): ReactElement {
       </span>
     </Menu.Trigger>
   );
+
+  if (empty && props.emptyTo !== undefined) {
+    const [title, , , action] = CHAT.blockers['no-models'];
+    return (
+      <Link className={styles.trigger} to={props.emptyTo} aria-label={`${title}. ${action}`}>
+        <span className={styles.none}>{title}</span>
+        <span className={styles.chevronSlot} aria-hidden="true">
+          <ChevronRight className={styles.chevron} aria-hidden="true" />
+        </span>
+      </Link>
+    );
+  }
 
   return (
     <Menu.Root open={rootOpen} onOpenChange={changeOpen}>

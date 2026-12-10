@@ -123,13 +123,14 @@ function newLaunchAuthToken(): string {
  * fails or the model publishes no window.
  */
 export async function loadServedWindow(
-  host: Pick<InferenceHost, 'boundModel' | 'loadModel' | 'server'>,
+  host: Pick<InferenceHost, 'loadModel' | 'server'>,
+  model: string,
 ): Promise<number | undefined> {
-  console.log(`[mlx] loading ${host.boundModel} …`);
-  await host.loadModel(host.boundModel).catch((err: unknown) => {
-    console.error(`[mlx] load of "${host.boundModel}" failed: ${err instanceof Error ? err.message : String(err)}`);
+  console.log(`[mlx] loading ${model} …`);
+  await host.loadModel(model).catch((err: unknown) => {
+    console.error(`[mlx] load of "${model}" failed: ${err instanceof Error ? err.message : String(err)}`);
   });
-  return host.server.registry.servedContext(host.boundModel)?.windowTokens;
+  return host.server.registry.servedContext(model)?.windowTokens;
 }
 
 export async function run(argv: string[]): Promise<void> {
@@ -227,11 +228,14 @@ export async function run(argv: string[]): Promise<void> {
     console.log(`[mlx] tail -f "${join(host.logDir, 'session.log')}"`);
   }
 
-  const contextTokens = await loadServedWindow(host);
+  const model = host.boundModel;
+  // Never: a host without `allowEmpty` has a model or does not start.
+  if (model === null) throw new Error('The inference host has no model.');
+  const contextTokens = await loadServedWindow(host, model);
 
   const childEnv = claudeChildEnv(process.env, {
     baseUrl: host.url,
-    model: host.boundModel,
+    model,
     authToken,
     ...(contextTokens !== undefined ? { contextTokens } : {}),
   });

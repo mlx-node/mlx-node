@@ -33,7 +33,7 @@ export interface AsyncState<T> {
    * The refetch's body replaces the patched one, and any request started before the patch is ignored, so a slow,
    * failed or out-of-order listing can never put the removed entry back.
    */
-  patch(change: (data: T) => T): void;
+  patch(this: void, change: (data: T) => T): void;
 }
 
 interface Request<T> {

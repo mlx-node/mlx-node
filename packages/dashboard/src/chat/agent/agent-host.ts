@@ -8,7 +8,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { existsSync, unlinkSync } from 'node:fs';
-import { realpath } from 'node:fs/promises';
+import { realpath, rm } from 'node:fs/promises';
 import { homedir, userInfo } from 'node:os';
 import { basename, join } from 'node:path';
 
@@ -181,7 +181,14 @@ import {
   type FieldSpec,
   type McpAnswerInput,
 } from './elicit.js';
-import { endpointFingerprint, sameEndpoint, type EndpointFingerprint, type EndpointReader } from './endpoint.js';
+import {
+  endpointFingerprint,
+  isDecisionModel,
+  sameEndpoint,
+  servesChatModel,
+  type EndpointFingerprint,
+  type EndpointReader,
+} from './endpoint.js';
 import { chatAgentEnv, workAgentEnv } from './env.js';
 import { checkSession, selfCheck, type GuardResult } from './guard.js';
 import { liveFilter } from './live-filter.js';
@@ -447,6 +454,8 @@ export const FAILURE_MESSAGES: Readonly<Record<ChatFailureCode, string>> = {
   'agent-crashed': 'The agent stopped. Your conversation is saved.',
   'agent-failed': 'The agent keeps stopping.',
   'agent-slow': 'The agent did not answer in time.',
+  'agent-busy':
+    'This model is new to the running agent. Finish or cancel the other answers, workflows and commands, then try again.',
   'load-slow': 'The agent is slow to open this conversation. Try again.',
   'profile-mismatch': 'Chat could not be started safely.',
   'model-unavailable': 'That model is not available.',
@@ -872,6 +881,16 @@ interface CreateRecord {
   readonly create: true;
 }
 
+/**
+ * The agent's copy of the engine's model list, in its home. The agent takes one under 300 s old as it is when the
+ * engine's address and token are the same, so a start after a refresh would miss the new model.
+ */
+const AGENT_MODELS_CACHE = 'models_cache.json';
+
+function listsModel(running: Running, modelId: string): boolean {
+  return running.models.some((m) => m.modelId === modelId);
+}
+
 /** What asks to start or load: on a stale process it does not count as work in flight. */
 type Caller = TurnRecord | OpRecord | RecapWait | DeleteRecord | CreateRecord;
 
@@ -1160,7 +1179,10 @@ interface Running {
   browserGuardHook: string | null;
   /** Work: this process answered `_x.ai/subagent/message` as not found (an agent without the feature on). */
   messagesOff: boolean;
-  /** The endpoint file's facts per model id at this start, for the About block: never the token or the url. */
+  /**
+   * The endpoint file's facts per model id at this start, for the About block and to tell a model the engine began to
+   * serve later ({@link AgentHost.servedSince}): never the token or the url.
+   */
   catalog: ReadonlyMap<string, ModelFacts>;
 }
 
@@ -1930,7 +1952,7 @@ export class AgentHost {
     const create: CreateRecord = { create: true };
     this.creates.add(create);
     try {
-      return await this.createOn(input, await this.ensureRunning(create, true));
+      return await this.createOn(input, await this.ensureRunning(create, true, input.modelId));
     } finally {
       this.creates.delete(create);
       this.idleStep();
@@ -1939,7 +1961,7 @@ export class AgentHost {
 
   private async createOn(input: CreateInput, running: Running): Promise<CreatedSession> {
     this.clearIdle();
-    if (!running.models.some((m) => m.modelId === input.modelId)) throw new AgentHostError('model-unavailable');
+    if (!listsModel(running, input.modelId)) throw new AgentHostError('model-unavailable');
     const cwd = await this.sessionCwd(input.cwd);
     const web = this.sessionWeb();
     const browserImages = this.opts.browser === undefined ? false : await this.modelImages(input.modelId);
@@ -2776,13 +2798,38 @@ export class AgentHost {
     this.opts.browser?.closeTab(sessionId);
   }
 
-  /** `session/set_model` between turns, confirmed by `_x.ai/session/info`. */
+  /**
+   * Whether a conversation may be set to `modelId`: the engine serves it now, and the running agent, if any, lists it
+   * or started before the engine served it. With no engine: whether the running agent lists it.
+   */
+  async offers(modelId: string): Promise<boolean> {
+    const endpoint = await this.opts.readEndpoint();
+    const running = this.running;
+    if (endpoint === null) return running !== null && listsModel(running, modelId);
+    if (!servesChatModel(endpoint, modelId)) return false;
+    return running === null || listsModel(running, modelId) || !running.catalog.has(modelId);
+  }
+
+  /** The engine serves `modelId`, which `running` does not list, and did not when it started: a new process lists it. */
+  private async servedSince(running: Running, modelId: string): Promise<boolean> {
+    if (running.catalog.has(modelId)) return false;
+    const endpoint = await this.opts.readEndpoint();
+    return endpoint !== null && servesChatModel(endpoint, modelId);
+  }
+
+  /**
+   * `session/set_model` between turns, confirmed by `_x.ai/session/info`. A model the agent was never told of is taken
+   * with no call: the next message, or the next op that loads the session, starts a new agent for it.
+   */
   async setModel(sessionId: string, modelId: string): Promise<void> {
     const session = this.sessions.get(sessionId);
     const running = this.running;
     if (session === undefined || !session.guarded || running === null) throw new AgentHostError('agent-crashed');
     if (this.engineBusy(sessionId) || session.loading !== null) throw new AgentHostError('conversation-busy');
-    if (!running.models.some((m) => m.modelId === modelId)) throw new AgentHostError('model-unavailable');
+    if (!listsModel(running, modelId)) {
+      if (await this.servedSince(running, modelId)) return;
+      throw new AgentHostError('model-unavailable');
+    }
     // The agent keeps or drops the level by the new model's list; its `config_option_update` says which.
     session.efforts = null;
     session.effort = null;
@@ -3340,20 +3387,30 @@ export class AgentHost {
 
   /**
    * `caller`: the turn, op or recap asking, which does not count as work in flight on a stale process. `sends`: the
-   * user's message asks; with the engine lost, its commands and monitors do not hold the old process.
+   * user's message asks; with the engine lost, its commands and monitors do not hold the old process. `modelId`: the
+   * model asked for. One the engine began to serve after the running process started needs a new process: the old one
+   * is stopped when nothing but `caller` works in it and no run waits on the person, which only it can resume; else the
+   * call is refused with `agent-busy`.
    */
-  private async ensureRunning(caller?: Caller, sends = false): Promise<Running> {
+  private async ensureRunning(caller?: Caller, sends = false, modelId?: string): Promise<Running> {
     for (;;) {
       if (this.closed) throw new AgentHostError('agent-crashed');
       if (this.state === 'failed') throw new AgentHostError('agent-failed');
       if (this.state === 'blocked' && this.failure?.code === 'agent-incompatible') {
         throw new AgentHostError('agent-incompatible');
       }
-      if (this.running !== null && !this.stale) return this.running;
-      if (this.running !== null && this.stale && !this.hasWork(caller, !(sends && this.engineLost))) {
-        await this.stopProcess();
+      const running = this.running;
+      if (running !== null) {
+        const newModel =
+          modelId !== undefined && !listsModel(running, modelId) && (await this.servedSince(running, modelId));
+        if (this.running !== running) continue;
+        if (!this.stale && !newModel) return running;
+        const held = this.hasWork(caller, !(sends && this.engineLost));
+        if (newModel && (held || this.wakeComes() || this.runWaits())) throw new AgentHostError('agent-busy');
+        if (held) return running;
+        await this.stopProcess(caller);
+        if (this.running !== null) continue;
       }
-      if (this.running !== null) return this.running;
       if (this.retiring !== null) {
         await this.retiring.process.exited;
         continue;
@@ -3408,6 +3465,8 @@ export class AgentHost {
     const endpoint = await this.opts.readEndpoint();
     if (endpoint === null) throw new AgentHostError('inference-stopped');
     const guardName = this.mode === 'work' ? workGuardName() : null;
+    const home = this.mode === 'chat' ? this.opts.paths.chatAgent : this.opts.agentHome;
+    await rm(join(home, AGENT_MODELS_CACHE), { force: true }).catch(() => {});
     if (guardName === null) await this.prepareChatHome();
     else {
       await writeWorkGuard(this.opts.paths, workGuardManifest(guardName));
@@ -3471,7 +3530,7 @@ export class AgentHost {
         if (check.row !== 5) throw new AgentHostError('agent-incompatible');
         const now = await this.opts.readEndpoint();
         if (now !== null && !sameEndpoint(endpointFingerprint(now), fingerprint) && attempt === 0) return null;
-        throw new AgentHostError(endpoint.models.length === 0 ? 'no-models' : 'inference-failed');
+        throw new AgentHostError(endpoint.models.every(isDecisionModel) ? 'no-models' : 'inference-failed');
       }
       initialized = true;
       return {
@@ -3593,8 +3652,11 @@ export class AgentHost {
     for (const id of dropped) this.opts.listener?.onWakeDropped?.(id);
   }
 
-  /** The stop ladder. The process leaves `running` at once, so no new call reaches it while it exits. */
-  private async stopProcess(): Promise<void> {
+  /**
+   * The stop ladder. The process leaves `running` at once, so no new call reaches it while it exits. `except`: the turn
+   * that restarts it, which runs on in the next process.
+   */
+  private async stopProcess(except?: Caller): Promise<void> {
     const running = this.running;
     if (running === null) {
       if (this.retiring !== null) await this.retiring.process.exited;
@@ -3603,7 +3665,7 @@ export class AgentHost {
     this.running = null;
     this.retiring = running;
     for (const s of this.sessions.values()) {
-      if (s.turn !== null) s.turn.cancelled = true;
+      if (s.turn !== null && s.turn !== except) s.turn.cancelled = true;
       if (s.wake !== null) s.wake.cancelled = true;
       this.closeInteractions(s, 'cancelled');
     }
@@ -3674,13 +3736,19 @@ export class AgentHost {
       this.scheduleIdle();
       return;
     }
-    for (const s of this.sessions.values()) {
-      if (s.wakeDue !== null || s.runWake !== null) {
-        this.scheduleIdle();
-        return;
-      }
-    }
-    void this.stopIdle();
+    if (this.wakeComes()) this.scheduleIdle();
+    else void this.stopIdle();
+  }
+
+  /** A command, a monitor, a helper or a run ended, and the turn the agent starts for it has not started yet. */
+  private wakeComes(): boolean {
+    for (const s of this.sessions.values()) if (s.wakeDue !== null || s.runWake !== null) return true;
+    return false;
+  }
+
+  private runWaits(): boolean {
+    for (const s of this.sessions.values()) if (runsWait(s)) return true;
+    return false;
   }
 
   /** Stops an idle process; a stale host is fresh once it is gone. */
@@ -4213,7 +4281,7 @@ export class AgentHost {
     const cwd = await this.sessionCwd(this.mode === 'work' ? load.cwd : undefined);
     session.cwd = cwd;
     session.modelId = load.modelId;
-    if (!running.models.some((m) => m.modelId === load.modelId)) throw new AgentHostError('model-unavailable');
+    if (!listsModel(running, load.modelId)) throw new AgentHostError('model-unavailable');
     const web = this.sessionWeb();
     session.web = web;
     if (!session.mailRead && load.entries !== undefined && entriesReadMail(load.entries)) session.mailRead = true;
@@ -4342,7 +4410,7 @@ export class AgentHost {
     gone: () => boolean,
   ): Promise<Loaded | null> {
     const turn = 'turnId' in caller;
-    const running = await this.ensureRunning(caller, turn);
+    const running = await this.ensureRunning(caller, turn, load.modelId);
     if (gone()) return null;
     if (session.guarded && this.sessions.has(session.id)) return { running };
     if (!this.sessions.has(session.id)) this.sessions.set(session.id, session);

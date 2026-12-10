@@ -96,8 +96,9 @@ export function handleDownloadStart(ctx: MainApiContext, req: ApiRequest): unkno
   } catch (err) {
     // The manager is draining for shutdown: the request is well-formed, the
     // server is simply going away, so answer 503 rather than blaming the caller.
-    if (err instanceof DownloadsClosedError || err instanceof ModelsDirUnavailableError) {
-      throw ApiError.unavailable(err.message);
+    if (err instanceof DownloadsClosedError) throw ApiError.unavailable(err.message);
+    if (err instanceof ModelsDirUnavailableError) {
+      throw new ApiError('E_UNAVAILABLE', err.message, 'models-dir-unavailable');
     }
     if (err instanceof DownloadConflictError) throw ApiError.conflict(err.message, err.reason);
     throw ApiError.badRequest(err instanceof Error ? err.message : 'Failed to start download');

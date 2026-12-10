@@ -4,11 +4,7 @@ import { join, resolve } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
-import {
-  ModelsDirUnavailableError,
-  resolveModelsDir,
-  resolveModelsDirAsync,
-} from '../../../packages/server/src/host/paths.js';
+import { ModelsDirUnavailableError, resolveModelsDir } from '../../../packages/server/src/host/paths.js';
 
 describe('resolveModelsDir', () => {
   let workRoot: string;
@@ -79,69 +75,6 @@ describe('resolveModelsDir', () => {
   });
 });
 
-describe('resolveModelsDirAsync', () => {
-  let workRoot: string;
-  let fakeHome: string;
-
-  beforeEach(() => {
-    workRoot = mkdtempSync(join(tmpdir(), 'mlx-config-test-'));
-    fakeHome = join(workRoot, 'home');
-    mkdirSync(fakeHome, { recursive: true });
-    vi.stubEnv('HOME', fakeHome);
-    delete process.env.MLX_MODELS_DIR;
-  });
-
-  afterEach(() => {
-    vi.unstubAllEnvs();
-    rmSync(workRoot, { recursive: true, force: true });
-  });
-
-  it('uses the explicit argument when provided', async () => {
-    const explicit = join(workRoot, 'explicit');
-    await expect(resolveModelsDirAsync(explicit)).resolves.toBe(resolve(explicit));
-  });
-
-  it('falls through to env when explicit is absent', async () => {
-    const envDir = join(workRoot, 'env-models');
-    vi.stubEnv('MLX_MODELS_DIR', envDir);
-    await expect(resolveModelsDirAsync()).resolves.toBe(resolve(envDir));
-  });
-
-  it('reads modelsDir from ~/.mlx-node/config.json when env is unset', async () => {
-    const configDir = join(fakeHome, '.mlx-node');
-    mkdirSync(configDir, { recursive: true });
-    const configuredDir = join(workRoot, 'configured');
-    writeFileSync(join(configDir, 'config.json'), JSON.stringify({ modelsDir: configuredDir }));
-    await expect(resolveModelsDirAsync()).resolves.toBe(resolve(configuredDir));
-  });
-
-  it('falls back to ~/.mlx-node/models when nothing else is set', async () => {
-    await expect(resolveModelsDirAsync()).resolves.toBe(join(fakeHome, '.mlx-node', 'models'));
-  });
-
-  it('tolerates malformed config.json with a warning and falls back to default', async () => {
-    const configDir = join(fakeHome, '.mlx-node');
-    mkdirSync(configDir, { recursive: true });
-    writeFileSync(join(configDir, 'config.json'), '{ not valid json');
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    try {
-      await expect(resolveModelsDirAsync()).resolves.toBe(join(fakeHome, '.mlx-node', 'models'));
-      expect(warn).toHaveBeenCalled();
-    } finally {
-      warn.mockRestore();
-    }
-  });
-
-  it('prefers explicit arg over env and config.json', async () => {
-    vi.stubEnv('MLX_MODELS_DIR', join(workRoot, 'should-lose-env'));
-    const configDir = join(fakeHome, '.mlx-node');
-    mkdirSync(configDir, { recursive: true });
-    writeFileSync(join(configDir, 'config.json'), JSON.stringify({ modelsDir: join(workRoot, 'should-lose-config') }));
-    const explicit = join(workRoot, 'winner');
-    await expect(resolveModelsDirAsync(explicit)).resolves.toBe(resolve(explicit));
-  });
-});
-
 describe('a models folder that cannot be made', () => {
   let workRoot: string;
   let fakeHome: string;
@@ -167,12 +100,10 @@ describe('a models folder that cannot be made', () => {
   const sentence = (): string =>
     `The models folder ${link} is a link to ${target}, which is not available. Connect that disk, or change the link, then try again.`;
 
-  it('names the link and its missing target, and leaves the link as it is', async () => {
+  it('names the link and its missing target, and leaves the link as it is', () => {
     symlinkSync(target, link);
     expect(() => resolveModelsDir()).toThrow(ModelsDirUnavailableError);
     expect(() => resolveModelsDir()).toThrow(sentence());
-    await expect(resolveModelsDirAsync()).rejects.toThrow(sentence());
-    await expect(resolveModelsDirAsync()).rejects.toBeInstanceOf(ModelsDirUnavailableError);
     expect(lstatSync(link).isSymbolicLink()).toBe(true);
     expect(existsSync(join(workRoot, 'Volumes'))).toBe(false);
   });
@@ -183,27 +114,25 @@ describe('a models folder that cannot be made', () => {
     expect(() => resolveModelsDir()).toThrow(sentence());
   });
 
-  it('applies to an explicit or MLX_MODELS_DIR folder too', async () => {
+  it('applies to an explicit or MLX_MODELS_DIR folder too', () => {
     const elsewhere = join(workRoot, 'elsewhere');
     symlinkSync(target, elsewhere);
     link = elsewhere;
     expect(() => resolveModelsDir(elsewhere)).toThrow(sentence());
     vi.stubEnv('MLX_MODELS_DIR', elsewhere);
-    await expect(resolveModelsDirAsync()).rejects.toThrow(sentence());
+    expect(() => resolveModelsDir()).toThrow(sentence());
   });
 
-  it('serves a live link as before', async () => {
+  it('serves a live link as before', () => {
     mkdirSync(target, { recursive: true });
     symlinkSync(target, link);
     expect(resolveModelsDir()).toBe(link);
-    await expect(resolveModelsDirAsync()).resolves.toBe(link);
   });
 
-  it('adds one sentence when a file is in the way', async () => {
+  it('adds one sentence when a file is in the way', () => {
     writeFileSync(link, '');
     const said = `The models folder ${link} cannot be made: it, or a folder above it, is a file.`;
     expect(() => resolveModelsDir()).toThrow(`EEXIST: file already exists, mkdir '${link}'. ${said}`);
-    await expect(resolveModelsDirAsync()).rejects.toThrow(said);
     const below = join(link, 'below');
     expect(() => resolveModelsDir(below)).toThrow(
       `The models folder ${below} cannot be made: it, or a folder above it, is a file.`,

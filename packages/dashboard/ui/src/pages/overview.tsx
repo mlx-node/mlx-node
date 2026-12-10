@@ -26,6 +26,7 @@ import { useTurnDrawer } from '../components/turn-drawer';
 import { fill } from '../lib/chat-strings';
 import { cn } from '../lib/cn';
 import { coldWindowTotals } from '../lib/cold-tier';
+import { ENGINE } from '../lib/engine-strings';
 import { engineState, engineSummary, HOST_WORD, pickProcess, rateText, stackPoints } from '../lib/engine-view';
 import {
   formatBytes,
@@ -63,6 +64,7 @@ import { modelSeries } from '../lib/model-colors';
 import { findLocalModel } from '../lib/model-usage';
 import { alignedRange } from '../lib/range';
 import { activeHostName, deviceKindNoun, useRemoteSnapshot, type ActiveRemoteConnection } from '../lib/remote';
+import { type HostEngineOff, useHostEngineOff } from '../lib/remote-engine';
 import { OTHER_KEY, otherLabel, pivotByModel, topModels } from '../lib/timeseries';
 import type {
   CacheResponse,
@@ -98,6 +100,8 @@ const FAILED_TITLE: Partial<Record<EngineStatus, string>> = {
   failed: 'Inference failed',
   untrusted: 'Output not trustworthy',
 };
+
+const START_ON_ENGINE_PAGE = 'Start it on the Engine page.';
 
 const CHECK_DOT: Record<CheckTone, LiveDotProps['tone']> = {
   success: 'success',
@@ -191,6 +195,7 @@ function EnginePanel({
   remoteEngine,
   remoteHostLabel,
   device,
+  off,
   latest,
   locals,
   history,
@@ -201,6 +206,8 @@ function EnginePanel({
   remoteHostLabel: string | null;
   /** This device mid-sentence. */
   device: string;
+  /** Why that host serves no model now. */
+  off: HostEngineOff | null;
   latest: TurnRow | undefined;
   locals: ModelsResponse | undefined;
   history: ReturnType<typeof useLiveHistory>;
@@ -222,9 +229,10 @@ function EnginePanel({
       </Panel>
     );
   }
-  const dot = STATUS_DOT[live.status];
-  const failedTitle = FAILED_TITLE[live.status];
-  const shimmer = live.status === 'loading' || live.status === 'starting' || live.status === 'restarting';
+  const status = off?.status ?? live.status;
+  const dot = STATUS_DOT[status];
+  const failedTitle = off === null ? FAILED_TITLE[status] : undefined;
+  const shimmer = status === 'loading' || status === 'starting' || status === 'restarting';
   const statusRow = (
     <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
       <LiveDot tone={dot.tone} pulse={dot.pulse} label={dot.label} showLabel shimmer={shimmer} />
@@ -256,7 +264,16 @@ function EnginePanel({
       </Alert>
     );
   } else if (remoteEngine !== null && remoteHostLabel !== null) {
-    if (live.status === 'starting' || remoteEngine.status === 'connecting') {
+    if (off !== null) {
+      body = (
+        <div className="grid gap-1">
+          <p className="text-body">{`${off.words.title}.`}</p>
+          <p className="text-body text-secondary">
+            {off.reason === 'engine-stopped' ? START_ON_ENGINE_PAGE : off.words.body}
+          </p>
+        </div>
+      );
+    } else if (live.status === 'starting' || remoteEngine.status === 'connecting') {
       body = <p className="text-body text-secondary">{`Connecting to ${remoteHostLabel}…`}</p>;
     } else if (
       live.status === 'unresponsive' ||
@@ -276,7 +293,7 @@ function EnginePanel({
     } else if (live.status === 'stopped' || process === null) {
       body = (
         <div className="grid gap-1">
-          <p className="text-body">{`Inference is not running on ${remoteHostLabel}.`}</p>
+          <p className="text-body">{`The engine on ${remoteHostLabel} is not running.`}</p>
           <p className="text-body text-secondary">{`Start it on ${remoteHostLabel}, or switch back to This ${device}.`}</p>
         </div>
       );
@@ -287,8 +304,21 @@ function EnginePanel({
     const exit = live.supervisor?.lastExit ?? null;
     body = (
       <div className="grid gap-1">
-        <p className="text-body">Inference is not running.</p>
-        <p className="text-body text-secondary">Start it on the Engine page.</p>
+        {locals?.models.length === 0 ? (
+          <>
+            <p className="text-body">{`${ENGINE.noModels.title}.`}</p>
+            <p className="text-body text-secondary">
+              <Link to="/models" className="link">
+                {ENGINE.noModels.open}
+              </Link>
+            </p>
+          </>
+        ) : (
+          <>
+            <p className="text-body">Inference is not running.</p>
+            <p className="text-body text-secondary">{START_ON_ENGINE_PAGE}</p>
+          </>
+        )}
         {exit?.verdict === 'crash' ? (
           <p className="text-body text-secondary">{`Last exit: crash at ${formatClock(exit.atMs)}.`}</p>
         ) : null}
@@ -435,6 +465,7 @@ export default function Overview(): ReactElement {
   const live = useRuntimeLive();
   const remote = useRemoteSnapshot();
   const remoteEngine = remote?.active.mode === 'remote-engine' ? remote.active : null;
+  const off = useHostEngineOff(remote);
   const history = useLiveHistory();
   const dataVersion = useDataVersion();
   // A data event re-aligns the window; inside one hour the request paths stay equal.
@@ -629,7 +660,10 @@ export default function Overview(): ReactElement {
         title="Overview"
         description="Inference status, token activity over the year and the last 24 hours."
         actions={
-          models.data !== undefined && models.error === undefined && models.data.models.length === 0 ? (
+          remoteEngine === null &&
+          models.data !== undefined &&
+          models.error === undefined &&
+          models.data.models.length === 0 ? (
             <ButtonLink to="/welcome" variant="primary">
               Choose your first model
             </ButtonLink>
@@ -645,6 +679,7 @@ export default function Overview(): ReactElement {
           remoteEngine={remoteEngine}
           remoteHostLabel={remoteEngine === null || remote === null ? null : activeHostName(remote)}
           device={deviceKindNoun(remote?.deviceKind)}
+          off={off}
           latest={remoteEngine !== null ? undefined : turns.data?.rows[0]}
           locals={models.data}
           history={history}

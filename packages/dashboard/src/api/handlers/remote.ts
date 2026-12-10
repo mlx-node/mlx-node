@@ -18,6 +18,7 @@ import {
   type PairHostRequest,
   type RemoteActionRequest,
   type RemoteFsListResponse,
+  type RemoteHostApiRequest,
   type RemoteScope,
   type RequestPairRequest,
   type StartPairingRequest,
@@ -292,7 +293,7 @@ function readAddManualHostBody(body: unknown): AddManualServerRequest {
 }
 
 function readConnectBody(body: unknown): ConnectRemoteRequest {
-  const record = assertObjectBody(body, ['mode', 'hostId']);
+  const record = assertObjectBody(body, ['mode', 'hostId', 'startEngine']);
   if (!isActiveConnectionMode(record.mode)) {
     throw ApiError.badRequest('Field "mode" must be "local", "remote-engine", or "remote-control".');
   }
@@ -309,6 +310,13 @@ function readConnectBody(body: unknown): ConnectRemoteRequest {
     }
     const trimmed = record.hostId.trim();
     if (trimmed.length > 0) payload.hostId = trimmed;
+  }
+
+  if (record.startEngine !== undefined) {
+    if (record.startEngine !== true || record.mode !== 'remote-engine') {
+      throw ApiError.badRequest('Field "startEngine" must be true, with mode "remote-engine".');
+    }
+    payload.startEngine = true;
   }
 
   return payload;
@@ -411,6 +419,46 @@ export async function handleRemoteConnect(ctx: RemoteApiContext, req: ApiRequest
   return unwrapRemoteResult(await requireRemoteControl(ctx)({ action: 'connect', payload }));
 }
 
+type RemoteHandler = (ctx: RemoteApiContext, req: ApiRequest) => Promise<unknown>;
+
+/** A route about the engine or the models of a paired Portato host: MAIN sends it there, connected or not. */
+function hostApi(read: (req: ApiRequest) => RemoteHostApiRequest): RemoteHandler {
+  return async (ctx, req) => {
+    const hostId = requireIdParam(req.params.hostId, 'host id');
+    const request = read(req);
+    return unwrapRemoteResult(await requireRemoteControl(ctx)({ action: 'host-api', hostId, ...request }));
+  };
+}
+
+function bodilessHostApi(request: Exclude<RemoteHostApiRequest, { body: unknown }>): RemoteHandler {
+  return hostApi((req) => {
+    noBody(requireBody(req));
+    return request;
+  });
+}
+
+export const handleManagedHost = bodilessHostApi({ method: 'GET', path: 'host' });
+export const handleManagedModels = bodilessHostApi({ method: 'GET', path: 'models' });
+export const handleManagedCatalog = bodilessHostApi({ method: 'GET', path: 'catalog' });
+export const handleManagedCatalogUpdates = bodilessHostApi({ method: 'GET', path: 'catalog/updates' });
+export const handleManagedDownloads = bodilessHostApi({ method: 'GET', path: 'downloads' });
+export const handleManagedEngineStart = bodilessHostApi({ method: 'POST', path: 'engine/start' });
+export const handleManagedEngineStop = bodilessHostApi({ method: 'POST', path: 'engine/stop' });
+
+/** `POST /api/remote/hosts/:hostId/downloads` with exactly `{ slug }`: an install, never a cleanup, Update or Locate. */
+export const handleManagedDownloadStart = hostApi((req) => {
+  const record = assertObjectBody(requireBody(req), ['slug']);
+  if (typeof record.slug !== 'string' || record.slug.length === 0 || record.slug.length > MAX_ID_CHARS) {
+    throw ApiError.badRequest('Field "slug" must be a non-empty string.');
+  }
+  return { method: 'POST', path: 'downloads', body: { slug: record.slug } };
+});
+
+export const handleManagedDownloadCancel = hostApi((req) => {
+  noBody(requireBody(req));
+  return { method: 'DELETE', path: `downloads/${requireIdParam(req.params.id, 'download id')}` };
+});
+
 const MAX_CLOUDFLARE_TOKEN_CHARS = 512;
 
 function readCloudflareTokenBody(body: unknown): string {
@@ -492,7 +540,8 @@ export async function handleRemoteFs(_ctx: RemoteApiContext, req: ApiRequest): P
 interface RemoteRouteEntry {
   method: string;
   segments: readonly string[];
-  handler: (ctx: RemoteApiContext, req: ApiRequest) => Promise<unknown>;
+  handler: RemoteHandler;
+  successStatus?: number;
 }
 
 const REMOTE_ROUTES: readonly RemoteRouteEntry[] = [
@@ -518,6 +567,36 @@ const REMOTE_ROUTES: readonly RemoteRouteEntry[] = [
   { method: 'POST', segments: ['api', 'remote', 'pair', 'request', 'clear'], handler: handleRemoteClearPairRequest },
   { method: 'POST', segments: ['api', 'remote', 'hosts', 'manual'], handler: handleRemoteAddManualHost },
   { method: 'DELETE', segments: ['api', 'remote', 'hosts', ':id'], handler: handleRemoteForgetHost },
+  { method: 'GET', segments: ['api', 'remote', 'hosts', ':hostId', 'host'], handler: handleManagedHost },
+  { method: 'GET', segments: ['api', 'remote', 'hosts', ':hostId', 'models'], handler: handleManagedModels },
+  { method: 'GET', segments: ['api', 'remote', 'hosts', ':hostId', 'catalog'], handler: handleManagedCatalog },
+  {
+    method: 'GET',
+    segments: ['api', 'remote', 'hosts', ':hostId', 'catalog', 'updates'],
+    handler: handleManagedCatalogUpdates,
+  },
+  { method: 'GET', segments: ['api', 'remote', 'hosts', ':hostId', 'downloads'], handler: handleManagedDownloads },
+  {
+    method: 'POST',
+    segments: ['api', 'remote', 'hosts', ':hostId', 'downloads'],
+    handler: handleManagedDownloadStart,
+    successStatus: 202,
+  },
+  {
+    method: 'DELETE',
+    segments: ['api', 'remote', 'hosts', ':hostId', 'downloads', ':id'],
+    handler: handleManagedDownloadCancel,
+  },
+  {
+    method: 'POST',
+    segments: ['api', 'remote', 'hosts', ':hostId', 'engine', 'start'],
+    handler: handleManagedEngineStart,
+  },
+  {
+    method: 'POST',
+    segments: ['api', 'remote', 'hosts', ':hostId', 'engine', 'stop'],
+    handler: handleManagedEngineStop,
+  },
   { method: 'POST', segments: ['api', 'remote', 'connect'], handler: handleRemoteConnect },
   { method: 'GET', segments: ['api', 'remote', 'fs'], handler: handleRemoteFs },
   { method: 'POST', segments: ['api', 'remote', 'host', 'cloudflare', 'set-up'], handler: handleRemoteCloudflareSetUp },
@@ -605,7 +684,7 @@ export async function handleRemoteApiCall(ctx: RemoteApiContext, request: ApiCal
         body: request.body ?? null,
         ...(request.bodyError !== undefined ? { bodyError: request.bodyError } : {}),
       };
-      return { ok: true, status: 200, body: await route.handler(ctx, req) };
+      return { ok: true, status: route.successStatus ?? 200, body: await route.handler(ctx, req) };
     }
   } catch (err) {
     return toFailure(err);

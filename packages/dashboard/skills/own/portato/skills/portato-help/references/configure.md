@@ -6,7 +6,7 @@ Always give the place in the window first. Most settings have one, and the app k
 
 ## Settings in the window
 
-Pages are in the sidebar of the Control Panel: Overview, Chat, System One, Sessions, Metrics, Engine, Cache, Models, Web Search, Settings. Open the window from the menu bar icon (the tray icon on Linux and Windows) with Open Control Panel…. ⌘1 to ⌘9 jump to the first nine pages, ⌘K opens the command palette and ⌘, opens Settings. On Linux and Windows use Ctrl instead of ⌘. The Settings tabs are Appearance, Coding, Integrations, Data and Licenses.
+Pages are in the sidebar of the Control Panel: Overview, Chat, System One, Sessions, Metrics, Engine, Cache, Models, Web Search, Settings. Open the window from the menu bar icon (the tray icon on Linux and Windows) with Open Control Panel…. ⌘1 to ⌘9 jump to the first nine pages, ⌘K opens the command palette and ⌘, opens Settings. On Linux and Windows use Ctrl instead of ⌘. The Settings tabs are Appearance, Coding, Integrations, Remote, Data and Licenses.
 
 | What the user wants                           | Where in the window                                                          | Kept in (do not edit)                                          |
 | --------------------------------------------- | ---------------------------------------------------------------------------- | -------------------------------------------------------------- |
@@ -16,6 +16,9 @@ Pages are in the sidebar of the Control Panel: Overview, Chat, System One, Sessi
 | Reuse model files already on disk             | Models page, Locate…                                                         | The files stay where they are                                  |
 | Delete a model                                | Models page, the model's panel, Delete model                                 | The models folder                                              |
 | Start or stop the engine                      | Engine page, Start engine or Stop engine                                     | Nothing                                                        |
+| Let paired devices use this device            | Settings > Remote, Sharing mode: Engine only or Full control                 |                                                                |
+| Use another device's engine                   | Settings > Remote, pair it, then pick it there or in the title bar's host menu |                                                                |
+| Start, stop or fill the engine of that device | While its engine is in use: Engine page, and the device's tab on the Models page (Install, Cancel, Update). Delete and Locate… only on that device |    |
 | Web search provider (DuckDuckGo, Exa, DeepSeek, Brave, Off) | Web Search page. Shared by Chat and Work.                        | `~/.mlx-node/chat/providers.json`. DuckDuckGo needs no key   |
 | Crawler, reads pages (Firecrawl, Off)         | Web Search page. Shared by Chat and Work: DuckDuckGo with the crawler off reads approved result pages directly; Firecrawl reads full pages in both. | `~/.mlx-node/chat/providers.json`                              |
 | Web search keys                               | Web Search page                                                              | The system keychain (used only by `mlx_web`, never in Work's shell). Never read them |
@@ -31,6 +34,11 @@ Pages are in the sidebar of the Control Panel: Overview, Chat, System One, Sessi
 | Plan before edits                             | Work: the Plan first chip                                                    |                                                                |
 | Work folder                                   | Work: New Work screen. No folder makes a new one under `~/Portato`           |                                                                |
 | Show in Dock                                  | Menu bar, macOS only                                                         | The app's `settings.json`                                      |
+
+What a paired device may do, as Settings > Remote names it:
+
+- Engine only: run models, download models, and start or stop the engine. It cannot see chats or files.
+- Full control: everything in this Portato, with its chats, files and models.
 
 The mode words, as the app shows them:
 

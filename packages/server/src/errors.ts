@@ -31,6 +31,11 @@ export function sendError(
   res.end(stringifyStrictJson(body));
 }
 
+/** The 404 text of a name nothing serves; a host that lists this device's models says when there are none. */
+export function modelNotFoundText(name: string, listModels: (() => readonly unknown[]) | undefined): string {
+  return listModels?.().length === 0 ? 'No models on this device yet. Download one first.' : `Model ${name} not found`;
+}
+
 export function sendBadRequest(res: ServerResponse, message: string, param?: string): void {
   sendError(res, 400, 'invalid_request_error', message, param);
 }

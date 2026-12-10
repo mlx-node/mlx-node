@@ -41,6 +41,7 @@
  * after it.
  */
 
+import { stat } from 'node:fs/promises';
 import type { Server } from 'node:http';
 
 import {
@@ -103,7 +104,7 @@ import {
 } from './persist-cache.js';
 import { loadRerankModel, rerankCapability } from './rerank-models.js';
 import { startRuntimeSampler, type RuntimeSampler, type TimedLoadInfo } from './runtime-sampler.js';
-import { makeSwapController } from './swap.js';
+import { makeSwapController, type ChatSwapController, type SwapController } from './swap.js';
 import { hostTempDirPrefix, sweepOrphanHostTempRoots } from './temp-root.js';
 
 /** Thrown when `modelsDir` holds nothing servable. Carries the dir for the caller's message. */
@@ -189,6 +190,16 @@ export interface InferenceHostOptions {
    * rather than silently falling back.
    */
   model?: string;
+  /**
+   * Start with no model at all instead of throwing {@link NoModelsDiscoveredError}: every model request answers 404
+   * until {@link InferenceHost.refreshModels} finds one. A scan that could not read the folder still throws.
+   */
+  allowEmpty?: boolean;
+  /**
+   * Called after a refresh changed the list, with {@link InferenceHost.models} as it is now. The refresh ends when it
+   * is done; when it fails, the refresh rejects with the new list served, and the next refresh calls it again.
+   */
+  onModelsChanged?: (models: readonly DiscoveredModel[]) => void | Promise<void>;
   /** Shared secret for every route except `/health`. See `ServerConfig.authToken`. */
   authToken?: string;
   /** When set, every HTTP turn is captured under this directory. */
@@ -349,12 +360,12 @@ export interface InferenceHost {
   host: string;
   /** The resolved model discovery root. */
   modelsDir: string;
-  /** Chat/decision inventory for existing chat pickers, alphabetical. */
-  models: DiscoveredModel[];
-  audioModels: DiscoveredAudioModel[];
-  rerankModels: DiscoveredReranker[];
-  /** Name of the default model in models or audioModels. */
-  boundModel: string;
+  /** Chat/decision inventory for existing chat pickers, alphabetical. A refresh replaces the three lists. */
+  readonly models: DiscoveredModel[];
+  readonly audioModels: DiscoveredAudioModel[];
+  readonly rerankModels: DiscoveredReranker[];
+  /** Name of the default model in models or audioModels; null only while there is no model at all. */
+  readonly boundModel: string | null;
   /** Verbose log directory, or `null` when logging is off. */
   logDir: string | null;
   /** The resolved paged KV disk cache switch every load of this process reads. */
@@ -389,6 +400,14 @@ export interface InferenceHost {
    */
   loadModel(name: string): Promise<void>;
   /**
+   * Read the models folder again and serve what is in it now (`POST /v1/models/refresh`). Takes no load lock: a load,
+   * a swap or a turn in progress goes on, and a loaded model that left the folder stays until the next swap or idle
+   * release. Rejects, and changes nothing, when the folder could not be read in full; rejects too when
+   * {@link InferenceHostOptions.onModelsChanged} failed. One scan at a time: calls made
+   * during a scan share one more scan after it, which sees everything on disk when they called.
+   */
+  refreshModels(): Promise<void>;
+  /**
    * Stop accepting new HTTP and out-of-band load work, wait for every
    * out-of-band load already admitted, close the loaded models' SSD caches
    * within one {@link FLUSH_MS} deadline (Splash `kFlush`), then dispose the
@@ -397,6 +416,50 @@ export interface InferenceHost {
    * failure cannot strand the remaining steps.
    */
   close(opts?: CloseOptions): Promise<void>;
+}
+
+/** One scan of the models folder. */
+interface ModelInventory {
+  chat: DiscoveredModel[];
+  audio: DiscoveredAudioModel[];
+  rerank: DiscoveredReranker[];
+}
+
+const entriesOf = (inventory: ModelInventory): Array<DiscoveredModel | DiscoveredAudioModel | DiscoveredReranker> => [
+  ...inventory.chat,
+  ...inventory.audio,
+  ...inventory.rerank,
+];
+
+const isChat = (entry: DiscoveredModel): boolean => familyDataFor(entry.modelType)?.kind !== 'decision';
+
+/** The file system could not answer, as opposed to a folder that holds no valid model. */
+function isReadFailure(error: unknown): boolean {
+  for (let at = error; at instanceof Error; at = at.cause) {
+    const { errno, code } = at as NodeJS.ErrnoException;
+    if (errno !== undefined) return code !== 'ENOENT' && code !== 'ENOTDIR';
+  }
+  return false;
+}
+
+/** `failure` is the first folder that was left out; `unread` the first one that could not be read. */
+async function scanModels(
+  modelsDir: string,
+): Promise<{ inventory: ModelInventory; failure: unknown; unread: unknown }> {
+  let failure: unknown;
+  let unread: unknown;
+  const note = (error: unknown): void => {
+    failure ??= error;
+    if (isReadFailure(error)) unread ??= error;
+  };
+  const chat = await discoverModels(modelsDir, { onEntryFailure: note });
+  const audio = await discoverAudioModels(modelsDir, note);
+  const rerank = await discoverRerankers(modelsDir, note);
+  const inventory = { chat, audio, rerank };
+  const all = entriesOf(inventory);
+  if (new Set(all.map((entry) => entry.name)).size !== all.length)
+    throw new Error('A model declares conflicting capabilities');
+  return { inventory, failure, unread };
 }
 
 /**
@@ -462,34 +525,29 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
   }
 
   const modelsDir = resolveModelsDir(opts.modelsDir);
-  let firstScanError: unknown;
-  const models = await discoverModels(modelsDir, { onEntryFailure: (error) => (firstScanError ??= error) });
-  const audioModels = await discoverAudioModels(modelsDir, (error) => (firstScanError ??= error));
-  const rerankModels = await discoverRerankers(modelsDir, (error) => (firstScanError ??= error));
-  const allModels = [...models, ...audioModels, ...rerankModels];
-  if (new Set(allModels.map((entry) => entry.name)).size !== allModels.length)
-    throw new Error('A model declares conflicting capabilities');
-  if (allModels.length === 0) {
-    // NoModelsDiscoveredError means "a completed scan found nothing" — the
-    // desktop sidecar maps it to a permanent exit. An INCOMPLETE scan's empty
+  const firstScan = await scanModels(modelsDir);
+  let inventory = firstScan.inventory;
+  const namesNow = (): string[] => entriesOf(inventory).map((entry) => entry.name);
+  if (namesNow().length === 0) {
+    // NoModelsDiscoveredError means "a completed scan found nothing". An INCOMPLETE scan's empty
     // result carries no such evidence, so the underlying I/O error propagates
     // instead and stays inside the supervisor's bounded crash retries.
-    if (firstScanError !== undefined) throw firstScanError;
-    throw new NoModelsDiscoveredError(modelsDir);
+    const incomplete = opts.allowEmpty === true ? firstScan.unread : firstScan.failure;
+    if (incomplete !== undefined) throw incomplete;
+    if (opts.allowEmpty !== true) throw new NoModelsDiscoveredError(modelsDir);
   }
 
   // Precedence: explicit option > ANTHROPIC_MODEL > discovered[0].
   const requestedModel = opts.model ?? process.env.ANTHROPIC_MODEL;
-  const requestedEntry = requestedModel != null ? allModels.find((m) => m.name === requestedModel) : undefined;
-  if (requestedModel != null && requestedEntry === undefined) {
-    throw new ModelNotFoundError(
-      requestedModel,
-      modelsDir,
-      allModels.map((m) => m.name),
-    );
+  if (requestedModel != null && namesNow().length > 0 && !namesNow().includes(requestedModel)) {
+    throw new ModelNotFoundError(requestedModel, modelsDir, namesNow());
   }
-  const boundEntry =
-    requestedEntry ?? models.find((model) => familyDataFor(model.modelType)?.kind !== 'decision') ?? allModels[0];
+  const pickBound = (): string | null => {
+    const all = entriesOf(inventory);
+    if (requestedModel != null && all.some((entry) => entry.name === requestedModel)) return requestedModel;
+    return (inventory.chat.find(isChat) ?? all[0])?.name ?? null;
+  };
+  let boundModel = pickBound();
 
   // `undefined` means "you pick"; `0` means "the kernel picks and I will read
   // it back". Only the former needs the up-front probe.
@@ -498,8 +556,8 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
   // The swap controller needs the registry from the server instance, but the
   // server needs the controller's callbacks at construction. Bridge via a
   // late-bound holder: the callbacks capture `ctrlRef.current` by closure.
-  const ctrlRef: { current: ReturnType<typeof makeSwapController> | null } = { current: null };
-  const chatRef: { current: ReturnType<typeof makeSwapController> | null } = { current: null };
+  const ctrlRef: { current: SwapController | null } = { current: null };
+  const chatRef: { current: ChatSwapController | null } = { current: null };
   // Started once the port is known; loads before that are not timed.
   const samplerRef: { current: RuntimeSampler | null } = { current: null };
   const timedLoad = <T>(info: TimedLoadInfo<T>, load: () => Promise<T>): Promise<T> =>
@@ -528,12 +586,15 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
       acceptingHttpModelLoads && (ctrlRef.current?.bindLoadedAlias?.(name) ?? false),
     listModels: () => ctrlRef.current!.listModels(),
     idleReleaseMs: idleReleaseSeconds * 1000,
-    releaseWeights: () => chatRef.current!.releaseAll!(),
+    releaseWeights: () => chatRef.current!.releaseAll(),
     unloadModels: async (): Promise<string[]> => {
-      const names = models.filter((m) => server.registry.getAny(m.name) !== undefined).map((m) => m.name);
-      await chatRef.current!.releaseAll!();
-      return names;
+      const names = new Set(inventory.chat.map((m) => m.name).filter((name) => server.registry.getAny(name)));
+      const resident = chatRef.current!.residentName();
+      if (resident !== null) names.add(resident);
+      await chatRef.current!.releaseAll();
+      return [...names];
     },
+    refreshModels: () => refreshModels(),
     ...(opts.authToken !== undefined ? { authToken: opts.authToken } : {}),
     ...(opts.storePath !== undefined ? { storePath: opts.storePath } : {}),
     ...(opts.disableStore !== undefined ? { disableStore: opts.disableStore } : {}),
@@ -558,8 +619,7 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     tempDirPrefix: hostTempDirPrefix(),
   });
   const loadModelFn = opts.loadModel ?? loadModelNative;
-  const loadModelPagedAware = async (path: string): Promise<LoadableModel> => {
-    const entry = models.find((model) => model.path === path)!;
+  const loadModelPagedAware = async (path: string, entry: DiscoveredModel): Promise<LoadableModel> => {
     // Resolve against the source directory before creating the paged config overlay.
     // The host's explicit draft option would otherwise bypass automatic-DFlash2 capability gating.
     // Inkling2, Hy4-flash, and Qwen3.8-Flash-Next (`qwen4_exp`) discover colocated/sibling
@@ -625,8 +685,8 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
       throw error;
     }
   };
+  const loadsAlone = (entry: DiscoveredModel): boolean => familyDataFor(entry.modelType)?.loadsAlone === true;
   const estimates = startContextEstimates(
-    models,
     modelsDir,
     opts.estimateContextWindow ?? nativeContextEstimate(),
     (entry) => pagedConfigOverrides.resolve(entry.path, entry.modelType),
@@ -636,14 +696,17 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
       ...(opts.maxContextTokens !== undefined ? { maxContextTokens: opts.maxContextTokens } : {}),
       ...(opts.cacheDisk !== undefined ? { cacheDisk: opts.cacheDisk } : {}),
     },
+    // Such a load plans from live memory, and frees the loaded model first: beside one the estimate is far too small.
+    (entry) => !loadsAlone(entry) || chatRef.current === null || chatRef.current.residentName() === null,
   );
+  estimates.list(inventory.chat);
   const chatController = makeSwapController(
-    models,
+    inventory.chat,
     server.registry,
     loadModelPagedAware,
-    boundEntry.name,
+    boundModel ?? undefined,
     (name) => estimates.get(name),
-    (entry) => familyDataFor(entry.modelType)?.loadsAlone === true,
+    loadsAlone,
   );
   chatRef.current = chatController;
   const audioLoader = opts.loadAudioModel ?? loadAudioModel;
@@ -653,16 +716,22 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
   const controller = withCapabilityModels(
     [
       chatCapability(chatController, server.registry),
-      ...audioCapabilities(audioModels, server.registry, (entry) =>
-        timedLoad({ model: entry.name, modelType: entry.modelType, capability: 'audio', path: entry.path }, () =>
-          audioLoader(entry),
-        ),
+      ...audioCapabilities(
+        () => inventory.audio,
+        server.registry,
+        (entry) =>
+          timedLoad({ model: entry.name, modelType: entry.modelType, capability: 'audio', path: entry.path }, () =>
+            audioLoader(entry),
+          ),
       ),
-      rerankCapability(rerankModels, server.registry, (entry) =>
-        timedLoad(
-          { model: entry.name, modelType: String(entry.modelType), capability: 'rerank', path: entry.path },
-          () => rerankLoader(entry),
-        ),
+      rerankCapability(
+        () => inventory.rerank,
+        server.registry,
+        (entry) =>
+          timedLoad(
+            { model: entry.name, modelType: String(entry.modelType), capability: 'rerank', path: entry.path },
+            () => rerankLoader(entry),
+          ),
       ),
     ],
     opts.modelResidency ?? 'capability',
@@ -710,10 +779,6 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
   const address = server.server.address();
   const boundPort = address !== null && typeof address === 'object' ? address.port : requestedPort;
 
-  const byName = new Map<string, DiscoveredModel | DiscoveredAudioModel | DiscoveredReranker>(
-    allModels.map((m) => [m.name, m]),
-  );
-
   // `closeStarted` is an admission latch, checked and flipped synchronously:
   // once close() returns its promise no later out-of-band load can join this
   // set. The operations themselves retain the normal coordinator/controller
@@ -722,6 +787,52 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
   let closeStarted = false;
   const activeHostLoads = new Set<Promise<void>>();
   let closePromise: Promise<void> | null = null;
+
+  /** `onModelsChanged` took the list as it is. */
+  let told = true;
+  const rescan = async (): Promise<void> => {
+    // The scanners read a folder that is not there as an empty one. Its disk can also go, or come back, during the
+    // scan; then the folder is another one, or none, at the end.
+    const before = await stat(modelsDir);
+    const { inventory: next, unread } = await scanModels(modelsDir);
+    const after = await stat(modelsDir);
+    if (after.dev !== before.dev || after.ino !== before.ino)
+      throw new Error(`The models folder ${modelsDir} was replaced while it was read.`);
+    if (unread !== undefined) throw unread;
+    // Synchronous to the end of the change: no request sees half of it, and nothing follows a close.
+    if (closeStarted) throw new InferenceHostClosedError();
+    if (JSON.stringify(next) !== JSON.stringify(inventory)) {
+      inventory = next;
+      // The default stays while it is listed, but a model of another kind gives way to the first chat model.
+      const chats = next.chat.filter(isChat);
+      if (!(chats.length > 0 ? chats : entriesOf(next)).some((m) => m.name === boundModel)) boundModel = pickBound();
+      estimates.list(next.chat);
+      chatController.setModels(next.chat, boundModel ?? undefined);
+      told = false;
+    }
+    if (told) return;
+    await opts.onModelsChanged?.(inventory.chat);
+    told = true;
+  };
+  let scanning: Promise<void> | null = null;
+  let scanAfter: Promise<void> | null = null;
+  const refreshModels = (): Promise<void> => {
+    if (closeStarted) return Promise.reject(new InferenceHostClosedError());
+    if (scanning === null) {
+      const run = rescan().finally(() => {
+        scanning = null;
+      });
+      scanning = run;
+      return run;
+    }
+    scanAfter ??= scanning
+      .catch(() => undefined)
+      .then(() => {
+        scanAfter = null;
+        return refreshModels();
+      });
+    return scanAfter;
+  };
 
   // Splash `flushRestorePoints` under `kFlush`: one deadline for every loaded
   // model's cache in turn, then the process tier of the other families. A
@@ -773,7 +884,7 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
   const sampler = startRuntimeSampler({
     registry: server.registry,
     health: () => server.health(),
-    models: models.map((m) => ({ name: m.name, modelType: String(m.modelType), contextWindow: m.contextWindow })),
+    models: () => inventory.chat,
     host: {
       kind: opts.hostKind ?? 'embedded',
       port: boundPort,
@@ -789,10 +900,18 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     port: boundPort,
     host,
     modelsDir,
-    models,
-    audioModels,
-    rerankModels,
-    boundModel: boundEntry.name,
+    get models() {
+      return inventory.chat;
+    },
+    get audioModels() {
+      return inventory.audio;
+    },
+    get rerankModels() {
+      return inventory.rerank;
+    },
+    get boundModel() {
+      return boundModel;
+    },
     logDir: logger?.logDir ?? null,
     persistPagedCache,
     coldCapture: coldCapture.budget,
@@ -801,14 +920,13 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
 
     loadModel(name: string): Promise<void> {
       if (closeStarted) return Promise.reject(new InferenceHostClosedError());
-      if (!byName.has(name)) {
-        return Promise.reject(
-          new ModelNotFoundError(
-            name,
-            modelsDir,
-            allModels.map((m) => m.name),
-          ),
-        );
+      const assertListed = (): void => {
+        if (!namesNow().includes(name)) throw new ModelNotFoundError(name, modelsDir, namesNow());
+      };
+      try {
+        assertListed();
+      } catch (error) {
+        return Promise.reject(error);
       }
       // Same nesting as `runGuardedModelLoad`: the drain suspension must be
       // OUTSIDE the writer lock so the armed `clearCache()` timer cannot fire
@@ -816,7 +934,11 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
       // locks in this same order, so the two can never deadlock against each
       // other on the controller's internal serialization.
       const operation = server.withSuspendedDrains(async () => {
-        await server.modelWork.withModelLoad(() => controller.resolveModel(name), name);
+        await server.modelWork.withModelLoad(() => {
+          // The wait can be long, and a refresh can take the name off the list meanwhile.
+          assertListed();
+          return controller.resolveModel(name);
+        }, name);
       });
       activeHostLoads.add(operation);
       // Use a two-arm `then`, rather than an ignored `finally()` promise:
@@ -829,6 +951,8 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
       return operation;
     },
 
+    refreshModels,
+
     close(closeOpts?: CloseOptions): Promise<void> {
       if (closePromise !== null) return closePromise;
 
@@ -836,6 +960,7 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
       // in the snapshot was fully admitted before shutdown; no later call can
       // race into the set after this point.
       closeStarted = true;
+      estimates.stop();
       const admittedHostLoads = [...activeHostLoads];
 
       closePromise = (async (): Promise<void> => {
@@ -931,35 +1056,41 @@ export function nativeContextEstimate(
   };
 }
 
+interface ContextEstimates {
+  get(name: string): number | undefined;
+  /** Prices the entries that are new since the last call and forgets those that left. */
+  list(models: readonly DiscoveredModel[]): void;
+  stop(): void;
+}
+
 /**
  * The window a load of each entry whose family takes `--max-memory` would serve, priced
  * from its memory plan before it loads (`/v1/models` shows it until the
  * load's own window replaces it). One estimate at a time, in the background:
- * a GGUF's first estimate prepares its asset directory. A failed estimate
- * leaves the trained window. With `--max-context` a family that takes it
+ * a GGUF's first estimate prepares its asset directory. A failed estimate, and an entry
+ * `canPrice` refuses when its turn comes, leaves the trained window. With `--max-context` a family that takes it
  * shows that count until its estimate lands: Splash serves exactly that
  * many tokens or does not start.
  */
 function startContextEstimates(
-  models: readonly DiscoveredModel[],
   modelsDir: string,
   estimate: NonNullable<InferenceHostOptions['estimateContextWindow']>,
   resolvePath: (entry: DiscoveredModel) => Promise<string>,
   options: Pick<Qwen35LoadOptions, 'kvFormat' | 'maxMemoryBytes' | 'maxContextTokens' | 'cacheDisk'>,
-): Map<string, number> {
+  canPrice: (entry: DiscoveredModel) => boolean,
+): ContextEstimates {
   const windows = new Map<string, number>();
   const { maxContextTokens } = options;
-  if (maxContextTokens != null) {
-    for (const entry of models) {
-      if (familyDataFor(entry.modelType)?.acceptsMaxContext === true) windows.set(entry.name, maxContextTokens);
-    }
-  }
-  void (async () => {
-    for (const entry of models) {
-      if (familyDataFor(entry.modelType)?.acceptsMaxMemory !== true) continue;
-      const nativeAutoDraftFamily =
-        entry.modelType === 'inkling2' || entry.modelType === 'hy_v4_flash' || entry.modelType === 'qwen4_exp';
-      const autoDraftSupported = supportsAutomaticDFlash2(entry.modelType);
+  let listed = new Map<string, DiscoveredModel>();
+  const waiting: DiscoveredModel[] = [];
+  let running = false;
+
+  const price = async (entry: DiscoveredModel): Promise<void> => {
+    const nativeAutoDraftFamily =
+      entry.modelType === 'inkling2' || entry.modelType === 'hy_v4_flash' || entry.modelType === 'qwen4_exp';
+    const autoDraftSupported = supportsAutomaticDFlash2(entry.modelType);
+    let window: number | undefined;
+    try {
       const externalAutoDraft =
         autoDraftSupported && entry.modelType === 'qwen4_exp'
           ? findExternalQwen4DFlash2Draft(entry.path, modelsDir)
@@ -968,28 +1099,54 @@ function startContextEstimates(
         nativeAutoDraftFamily || !autoDraftSupported
           ? undefined
           : findDFlash2Draft(entry.path, entry.modelType, modelsDir);
-      try {
-        // Price the directory the load reads (the paged overlay's clone).
-        const path = await resolvePath(entry);
-        const autoDraftModelPath =
-          externalAutoDraft ??
-          (entry.modelType === 'qwen4_exp' && autoDraftSupported && path !== entry.path
-            ? findDFlash2Draft(entry.path, 'qwen4_exp', modelsDir)
-            : undefined);
-        const result = await estimate(path, entry.modelType, {
-          ...options,
-          ...(autoDraftModelPath !== undefined ? { autoDraftModelPath } : {}),
-          ...(draftModelPath !== undefined ? { draftModelPath } : {}),
-          ...(nativeAutoDraftFamily && !autoDraftSupported ? { autoLoadDraft: false } : {}),
-        });
-        if (result != null) windows.set(entry.name, result.windowTokens);
-      } catch {
-        // A load reports the same failure with its plan.
-        windows.delete(entry.name);
-      }
+      // Price the directory the load reads (the paged overlay's clone).
+      const path = await resolvePath(entry);
+      const autoDraftModelPath =
+        externalAutoDraft ??
+        (entry.modelType === 'qwen4_exp' && autoDraftSupported && path !== entry.path
+          ? findDFlash2Draft(entry.path, 'qwen4_exp', modelsDir)
+          : undefined);
+      const result = await estimate(path, entry.modelType, {
+        ...options,
+        ...(autoDraftModelPath !== undefined ? { autoDraftModelPath } : {}),
+        ...(draftModelPath !== undefined ? { draftModelPath } : {}),
+        ...(nativeAutoDraftFamily && !autoDraftSupported ? { autoLoadDraft: false } : {}),
+      });
+      if (result == null) return;
+      window = result.windowTokens;
+    } catch {
+      // A load reports the same failure with its plan.
     }
-  })();
-  return windows;
+    if (listed.get(entry.name)?.path !== entry.path) return;
+    if (window === undefined) windows.delete(entry.name);
+    else windows.set(entry.name, window);
+  };
+  const run = async (): Promise<void> => {
+    running = true;
+    for (let entry = waiting.shift(); entry !== undefined; entry = waiting.shift()) {
+      if (listed.get(entry.name)?.path === entry.path && canPrice(entry)) await price(entry);
+    }
+    running = false;
+  };
+
+  return {
+    get: (name) => windows.get(name),
+    list(models) {
+      const before = listed;
+      listed = new Map(models.map((entry) => [entry.name, entry]));
+      for (const [name, entry] of before) if (listed.get(name)?.path !== entry.path) windows.delete(name);
+      for (const entry of models) {
+        if (before.get(entry.name)?.path === entry.path) continue;
+        const family = familyDataFor(entry.modelType);
+        if (maxContextTokens != null && family?.acceptsMaxContext === true) windows.set(entry.name, maxContextTokens);
+        if (family?.acceptsMaxMemory === true) waiting.push(entry);
+      }
+      if (!running) void run();
+    },
+    stop() {
+      waiting.length = 0;
+    },
+  };
 }
 
 export { discoverModels, type DiscoveredModel } from './discover.js';

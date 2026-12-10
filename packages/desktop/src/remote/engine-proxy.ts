@@ -24,7 +24,13 @@ import http, {
 import https from 'node:https';
 import type { AddressInfo } from 'node:net';
 
-import type { RemoteConnectionStatus, RuntimeLive, RuntimeProcessLive, RuntimeSeries } from '@mlx-node/dashboard';
+import type {
+  RemoteConnectionStatus,
+  RemoteEngineOffReason,
+  RuntimeLive,
+  RuntimeProcessLive,
+  RuntimeSeries,
+} from '@mlx-node/dashboard';
 import {
   publishDesktopEndpoint,
   type DesktopEndpoint,
@@ -34,6 +40,7 @@ import {
 
 import { dialVerifiedPqTls, hostHeaderFor, type RemoteRoute } from './dial.js';
 import { deviceAuthHeaders, type DeviceLabels } from './gateway.js';
+import { engineOffMessage, engineOffReason } from './manage.js';
 import { PQ_TLS_GROUP } from './pq-tls.js';
 
 export type RemoteEngineTarget =
@@ -58,6 +65,8 @@ export interface RemoteEngineProxyStatusUpdate {
   status: RemoteConnectionStatus;
   pqGroup: string | null;
   error: string | null;
+  /** The host answers and its engine is off: why. */
+  engineOff: RemoteEngineOffReason | null;
   modelsCount: number;
   localUrl: string | null;
 }
@@ -69,6 +78,18 @@ export interface RemoteEngineProxySnapshot {
   pqGroup: string | null;
   modelsCount: number;
   error: string | null;
+  engineOff: RemoteEngineOffReason | null;
+}
+
+/** The host answered, and its engine is not serving. */
+export class RemoteEngineOffError extends Error {
+  readonly reason: RemoteEngineOffReason;
+
+  constructor(reason: RemoteEngineOffReason, hostName: string) {
+    super(engineOffMessage(reason, hostName));
+    this.name = 'RemoteEngineOffError';
+    this.reason = reason;
+  }
 }
 
 export type DesktopEndpointPublisher = (endpoint: DesktopEndpoint) => Promise<() => Promise<void>>;
@@ -896,6 +917,18 @@ function parseErrorMessageFromBody(body: string, fallback: string): string {
   return fallback;
 }
 
+function probeFailure(body: string, hostName: string, fallback: string): Error {
+  try {
+    const parsed: unknown = JSON.parse(body);
+    if (isRecord(parsed) && isRecord(parsed.error) && parsed.error.type === 'engine_unavailable') {
+      return new RemoteEngineOffError(engineOffReason(parsed.error.engine), hostName);
+    }
+  } catch {
+    // Not a JSON error body.
+  }
+  return new Error(parseErrorMessageFromBody(body, fallback));
+}
+
 function validateHostAndPort(host: string, port: number, relayOnlyAllowed = false): void {
   if (relayOnlyAllowed && host === '' && port === 0) return;
   if (typeof host !== 'string' || host.trim().length === 0) {
@@ -1218,6 +1251,7 @@ export function createRemoteEngineProxy(opts: RemoteEngineProxyOptions): RemoteE
   let status: RemoteConnectionStatus = 'disconnected';
   let pqGroup: string | null = null;
   let error: string | null = null;
+  let engineOff: RemoteEngineOffReason | null = null;
   let modelsCount = 0;
   let lastPublishedModels: DesktopEndpointModel[] | null = null;
   let latestProbedModels: DesktopEndpointModel[] | null = null;
@@ -1241,6 +1275,7 @@ export function createRemoteEngineProxy(opts: RemoteEngineProxyOptions): RemoteE
         status,
         pqGroup,
         error,
+        engineOff,
         modelsCount,
         localUrl,
       });
@@ -1253,18 +1288,22 @@ export function createRemoteEngineProxy(opts: RemoteEngineProxyOptions): RemoteE
     status: RemoteConnectionStatus;
     pqGroup: string | null;
     error: string | null;
+    engineOff?: RemoteEngineOffReason | null;
     modelsCount: number;
     localUrl: string | null;
   }): void => {
+    const nextEngineOff = next.engineOff ?? null;
     const changed =
       status !== next.status ||
       pqGroup !== next.pqGroup ||
       error !== next.error ||
+      engineOff !== nextEngineOff ||
       modelsCount !== next.modelsCount ||
       localUrl !== next.localUrl;
     status = next.status;
     pqGroup = next.pqGroup;
     error = next.error;
+    engineOff = nextEngineOff;
     modelsCount = next.modelsCount;
     localUrl = next.localUrl;
     if (changed) {
@@ -1496,12 +1535,20 @@ export function createRemoteEngineProxy(opts: RemoteEngineProxyOptions): RemoteE
       healthRes = await probeUpstreamGet('/v1/health', signal);
     }
     if (healthRes.statusCode < 200 || healthRes.statusCode >= 300) {
-      throw new Error(`Remote health check failed with HTTP ${String(healthRes.statusCode)}`);
+      throw probeFailure(
+        healthRes.body,
+        opts.target.hostName,
+        `Remote health check failed with HTTP ${String(healthRes.statusCode)}`,
+      );
     }
 
     const modelsRes = await probeUpstreamGet('/v1/models', signal);
     if (modelsRes.statusCode < 200 || modelsRes.statusCode >= 300) {
-      throw new Error(`Remote /v1/models probe failed with HTTP ${String(modelsRes.statusCode)}`);
+      throw probeFailure(
+        modelsRes.body,
+        opts.target.hostName,
+        `Remote /v1/models probe failed with HTTP ${String(modelsRes.statusCode)}`,
+      );
     }
 
     let parsed: unknown;
@@ -2015,6 +2062,7 @@ export function createRemoteEngineProxy(opts: RemoteEngineProxyOptions): RemoteE
         status: 'reconnecting',
         pqGroup: null,
         error: errorMessage(err),
+        engineOff: err instanceof RemoteEngineOffError ? err.reason : null,
         modelsCount,
         localUrl,
       });
@@ -2157,6 +2205,7 @@ export function createRemoteEngineProxy(opts: RemoteEngineProxyOptions): RemoteE
             status: 'error',
             pqGroup: null,
             error: errorMessage(err),
+            engineOff: err instanceof RemoteEngineOffError ? err.reason : null,
             modelsCount: 0,
             localUrl: null,
           });
@@ -2318,6 +2367,7 @@ export function createRemoteEngineProxy(opts: RemoteEngineProxyOptions): RemoteE
         pqGroup,
         modelsCount,
         error,
+        engineOff,
       };
     },
 

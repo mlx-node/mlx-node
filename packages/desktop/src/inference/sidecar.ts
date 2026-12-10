@@ -91,6 +91,7 @@ export function sidecarHostOptions(env: NodeJS.ProcessEnv = process.env): Sideca
     ...SIDECAR_HOST_OPTIONS,
     authToken: newSidecarAuthToken(),
     hostKind: 'desktop',
+    allowEmpty: true,
     persistPagedCache: { byDefault: true },
     persistWholePrompt: true,
     thinkingTokenBudget: AGENT_HOST_THINKING.tokenBudget,
@@ -112,6 +113,8 @@ export interface SidecarHostOptions {
   host: string;
   authToken: string;
   hostKind: 'desktop';
+  /** The engine runs with no model too: the first download reaches it through `POST /v1/models/refresh`. */
+  allowEmpty: true;
   /**
    * The paged KV disk cache: on unless `MLX_PERSIST_PAGED_CACHE` in this
    * process's env says otherwise. `InferenceHostOptions.persistPagedCache`,
@@ -156,8 +159,10 @@ export interface SidecarHost {
   url: string;
   port: number;
   modelsDir: string;
-  boundModel: string;
-  models: readonly {
+  /** Null only while there is no model at all. */
+  boundModel: string | null;
+  /** The list now: a refresh replaces it. */
+  readonly models: readonly {
     name: string;
     path: string;
     modelType: string;
@@ -289,17 +294,14 @@ export class NoParentChannelError extends Error {
  * the addon this file is forbidden from mapping (see the module docstring).
  * The class sets `this.name` in its constructor, so the string is stable.
  *
- * Only a confirmed "nothing to serve" qualifies: an empty models folder
- * (`NoModelsDiscoveredError`), or a models folder that is a link to a missing
- * target (`ModelsDirUnavailableError`, a disk that is not connected). An
- * unclassified rejection — a locked `responses.db`, a schema-init failure, an
- * I/O error — may clear on its own, so it exits 1 and the supervisor's bounded
- * crash retries apply.
+ * Only a models folder that is a link to a missing target qualifies
+ * (`ModelsDirUnavailableError`, a disk that is not connected); an empty one is
+ * served. An unclassified rejection — a locked `responses.db`, a schema-init
+ * failure, an I/O error — may clear on its own, so it exits 1 and the
+ * supervisor's bounded crash retries apply.
  */
 export function isPermanentStartupFailure(error: unknown): boolean {
-  return (
-    error instanceof Error && (error.name === 'NoModelsDiscoveredError' || error.name === 'ModelsDirUnavailableError')
-  );
+  return error instanceof Error && error.name === 'ModelsDirUnavailableError';
 }
 
 /*
@@ -317,9 +319,8 @@ export function isPermanentStartupFailure(error: unknown): boolean {
  * this channel exists for the things a *supervisor* needs and an HTTP client cannot
  * get — what was discovered on disk.
  *
- * - `{ op: 'info' }` — static facts settled at startup: url, port, models dir,
- *   bound model, log dir.
- * - `{ op: 'models' }` — everything discovered under the models dir, alphabetical.
+ * - `{ op: 'info' }` — url, port, models dir and log dir, settled at startup, and the bound model now.
+ * - `{ op: 'models' }` — the models under the models dir as of the last scan, alphabetical.
  */
 export async function handleSidecarRequest(host: SidecarHost, payload: unknown): Promise<unknown> {
   if (typeof payload !== 'object' || payload === null) {
@@ -354,9 +355,12 @@ export async function handleSidecarRequest(host: SidecarHost, payload: unknown):
 
 export interface SidecarDeps {
   channel: ParentChannel;
-  /** Build the real host. Rejecting here is fatal — see {@link runSidecar}. */
-  createHost(): Promise<SidecarHost>;
-  /** Publish private CLI discovery after listening; release only after the host closes. */
+  /** Build the real host, which calls `onModelsChanged` after each refresh. Rejecting is fatal — see {@link runSidecar}. */
+  createHost(onModelsChanged: () => Promise<void>): Promise<SidecarHost>;
+  /**
+   * Publish private CLI discovery after listening, and again after each refresh; release only after the host closes.
+   * Any of the returned functions removes the newest file of this process.
+   */
   publishEndpoint?(url: string, models: SidecarHost['models']): Promise<() => Promise<void>>;
   /**
    * The bearer token `createHost` was configured with.
@@ -407,27 +411,34 @@ export async function runSidecar(deps: SidecarDeps): Promise<void> {
   let host: SidecarHost | null = null;
   let stopping = false;
   let releaseEndpoint: (() => Promise<void>) | undefined;
+  // One write of the endpoint file at a time, each with the list as it is when its turn comes, so an older list never
+  // lands last. The stop waits for the write in progress: a release that ran before it would leave the file behind.
+  let published: Promise<void> = Promise.resolve();
+  const publish = (live: SidecarHost): Promise<void> => {
+    const write = published.then(async () => {
+      if (!stopping) releaseEndpoint = await deps.publishEndpoint?.(live.url, live.models);
+    });
+    published = write.catch(() => undefined);
+    return write;
+  };
 
   const stop = (): void => {
     if (stopping) return;
     stopping = true;
-    // `close()` disposes the verbose logger, the HTTP server and the paged-config
-    // temp root. The temp root is the only one of the three that outlives this
-    // process, so skipping it leaves work for the next host's startup sweep.
-    const closing = host === null ? Promise.resolve() : host.close({ timeoutMs: SIDECAR_HOST_CLOSE_TIMEOUT_MS });
-    void closing
-      .then(async () => {
-        await releaseEndpoint?.();
-      })
-      .catch((error: unknown) => {
+    void (async () => {
+      const unclean = (error: unknown): void =>
         deps.logError(`[mlx] inference host did not close cleanly: ${describe(error)}`);
-      })
-      .then(() => {
-        // 0 on purpose, and it is NOT read as success: the supervisor decides
-        // clean-vs-crash from the intent it recorded before the kill, precisely
-        // because `utilityProcess.kill()` reports 0 either way.
-        deps.exit(0);
-      });
+      // `close()` disposes the verbose logger, the HTTP server and the paged-config
+      // temp root. The temp root is the only one of the three that outlives this
+      // process, so skipping it leaves work for the next host's startup sweep.
+      await host?.close({ timeoutMs: SIDECAR_HOST_CLOSE_TIMEOUT_MS }).catch(unclean);
+      await published;
+      await releaseEndpoint?.().catch(unclean);
+      // 0 on purpose, and it is NOT read as success: the supervisor decides
+      // clean-vs-crash from the intent it recorded before the kill, precisely
+      // because `utilityProcess.kill()` reports 0 either way.
+      deps.exit(0);
+    })();
   };
   deps.onStopSignal(stop);
 
@@ -453,18 +464,25 @@ export async function runSidecar(deps: SidecarDeps): Promise<void> {
     );
   });
 
-  let started: SidecarHost;
-  try {
-    started = await deps.createHost();
-    try {
-      releaseEndpoint = await deps.publishEndpoint?.(started.url, started.models);
-    } catch (error) {
-      await started.close({ timeoutMs: SIDECAR_HOST_CLOSE_TIMEOUT_MS });
-      throw error;
-    }
-  } catch (error) {
+  const fail = (error: unknown): void => {
     deps.logError(`${STARTUP_FAILURE_PREFIX}${describe(error)}`);
     deps.exit(isPermanentStartupFailure(error) ? EXIT_STARTUP_FAILED : 1);
+  };
+  // Before `host` is set, the first publish is still ahead and reads the new list itself.
+  const onModelsChanged = async (): Promise<void> => {
+    if (host === null) return;
+    try {
+      await publish(host);
+    } catch (error) {
+      deps.logError(`[mlx] the endpoint file still holds the old model list: ${describe(error)}`);
+      throw error;
+    }
+  };
+  let started: SidecarHost;
+  try {
+    started = await deps.createHost(onModelsChanged);
+  } catch (error) {
+    fail(error);
     return;
   }
   if (stopping) {
@@ -476,10 +494,19 @@ export async function runSidecar(deps: SidecarDeps): Promise<void> {
     await started.close({ timeoutMs: SIDECAR_HOST_CLOSE_TIMEOUT_MS }).catch((error: unknown) => {
       deps.logError(`[mlx] inference host did not close cleanly: ${describe(error)}`);
     });
-    await releaseEndpoint?.();
     return;
   }
   host = started;
+  try {
+    await publish(started);
+  } catch (error) {
+    // A stop closes the host and exits by itself.
+    if (stopping) return;
+    await started.close({ timeoutMs: SIDECAR_HOST_CLOSE_TIMEOUT_MS }).catch(() => undefined);
+    fail(error);
+    return;
+  }
+  if (stopping) return;
 
   // `started.url` and nothing derived from it. The host built this string from
   // `server.address().port` — the socket's own answer — and the supervisor polls

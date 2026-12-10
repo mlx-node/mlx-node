@@ -41,6 +41,20 @@
   font-weight: 500;
 }
 
+/* Two lines at every width, so the dialog keeps its height when the choice changes the words. */
+.accessNote {
+  min-height: 2lh;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: var(--leading-body);
+}
+
+/* SwapText keeps one line by default; this one wraps. */
+.accessNote > span {
+  white-space: normal;
+}
+
 .footer {
   display: flex;
   flex-wrap: wrap;

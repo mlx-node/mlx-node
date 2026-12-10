@@ -223,14 +223,18 @@ function createMockMdnsBus(): MockMdnsBus {
   };
 }
 
-/** Real event-loop turns until `predicate` holds: socket I/O runs, fake timers stay where they are. */
+/**
+ * Real event-loop turns until `predicate` holds: socket I/O runs, fake timers stay where they are. The deadline is on
+ * the one clock no test here fakes.
+ */
 async function waitFor(predicate: () => boolean, timeoutMs = 5_000, label = 'condition'): Promise<void> {
-  const deadline = performance.now() + timeoutMs;
-  while (performance.now() < deadline) {
-    if (predicate()) return;
+  const deadline = process.hrtime.bigint() + BigInt(timeoutMs) * 1_000_000n;
+  while (!predicate()) {
+    if (process.hrtime.bigint() > deadline) {
+      throw new Error(`Timed out waiting for ${label} after ${String(timeoutMs)} ms`);
+    }
     await new Promise((resolve) => setImmediate(resolve));
   }
-  throw new Error(`Timed out waiting for ${label} after ${String(timeoutMs)} ms`);
 }
 
 /** Fires the Mode 1 bridge's pending backoff once; the reconnect it starts runs over real I/O. */
@@ -1314,7 +1318,7 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
     expect(restricted.manager.getState().host.error).toBeTruthy();
   });
 
-  it('dispatches all 23 local /api/remote/* routes accurately via dispatchLocalRemoteCall', async () => {
+  it('dispatches every local /api/remote/* route accurately via dispatchLocalRemoteCall', async () => {
     const seen: unknown[] = [];
     const fakeHandle = async (req: unknown): Promise<ApiResponse> => {
       seen.push(req);
@@ -1341,6 +1345,20 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
       { method: 'POST', path: '/api/remote/hosts/manual', body: { name: 'Lab', url: 'http://127.0.0.1:8080' } },
       { method: 'DELETE', path: '/api/remote/hosts/host%2F1' },
       { method: 'POST', path: '/api/remote/connect', body: { mode: 'local' } },
+      {
+        method: 'POST',
+        path: '/api/remote/connect',
+        body: { mode: 'remote-engine', hostId: 'host-1', startEngine: true },
+      },
+      { method: 'GET', path: '/api/remote/hosts/host%2F1/host' },
+      { method: 'GET', path: '/api/remote/hosts/host-1/models' },
+      { method: 'GET', path: '/api/remote/hosts/host-1/catalog' },
+      { method: 'GET', path: '/api/remote/hosts/host-1/catalog/updates' },
+      { method: 'GET', path: '/api/remote/hosts/host-1/downloads' },
+      { method: 'POST', path: '/api/remote/hosts/host-1/downloads', body: { slug: 'qwen' } },
+      { method: 'DELETE', path: '/api/remote/hosts/host-1/downloads/job-1' },
+      { method: 'POST', path: '/api/remote/hosts/host-1/engine/start' },
+      { method: 'POST', path: '/api/remote/hosts/host-1/engine/stop', body: {} },
       { method: 'POST', path: '/api/remote/host/cloudflare/set-up' },
       { method: 'POST', path: '/api/remote/host/cloudflare/token', body: { token: 'cf-token' } },
       { method: 'POST', path: '/api/remote/host/cloudflare/sign-in' },
@@ -1372,6 +1390,16 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
       { action: 'add-manual-host', payload: { name: 'Lab', url: 'http://127.0.0.1:8080' } },
       { action: 'forget-host', hostId: 'host/1' },
       { action: 'connect', payload: { mode: 'local' } },
+      { action: 'connect', payload: { mode: 'remote-engine', hostId: 'host-1', startEngine: true } },
+      { action: 'host-api', hostId: 'host/1', method: 'GET', path: 'host' },
+      { action: 'host-api', hostId: 'host-1', method: 'GET', path: 'models' },
+      { action: 'host-api', hostId: 'host-1', method: 'GET', path: 'catalog' },
+      { action: 'host-api', hostId: 'host-1', method: 'GET', path: 'catalog/updates' },
+      { action: 'host-api', hostId: 'host-1', method: 'GET', path: 'downloads' },
+      { action: 'host-api', hostId: 'host-1', method: 'POST', path: 'downloads', body: { slug: 'qwen' } },
+      { action: 'host-api', hostId: 'host-1', method: 'DELETE', path: 'downloads/job-1' },
+      { action: 'host-api', hostId: 'host-1', method: 'POST', path: 'engine/start' },
+      { action: 'host-api', hostId: 'host-1', method: 'POST', path: 'engine/stop' },
       { action: 'cloudflare-set-up' },
       { action: 'cloudflare-set-up-token', token: 'cf-token' },
       { action: 'cloudflare-sign-in' },
@@ -1427,6 +1455,27 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
       const res = await dispatchLocalRemoteCall(call, fakeHandle);
       expect(res).toMatchObject({ ok: false, code: 'E_BAD_REQUEST', status: 400 });
     }
+
+    const beforeBadHostCalls = seen.length;
+    for (const [status, call] of [
+      [404, { method: 'GET', path: '/api/remote/hosts/host-1/sessions' }],
+      [404, { method: 'GET', path: '/api/remote/hosts/host-1/models?x=1' }],
+      [404, { method: 'GET', path: '/api/remote/hosts/host-1/x/../models' }],
+      [404, { method: 'DELETE', path: '/api/remote/hosts/host-1/downloads/a%2Fb' }],
+      [405, { method: 'DELETE', path: '/api/remote/hosts/host-1/models' }],
+      [405, { method: 'GET', path: '/api/remote/hosts/host-1/engine/start' }],
+      [400, { method: 'POST', path: '/api/remote/hosts/host-1/engine/start', body: { force: true } }],
+      [400, { method: 'POST', path: '/api/remote/hosts/host-1/downloads' }],
+      [400, { method: 'POST', path: '/api/remote/hosts/host-1/downloads', body: { slug: 'q', adopt: 'x' } }],
+      [400, { method: 'POST', path: '/api/remote/hosts/host-1/downloads', bodyError: 'Bad JSON' }],
+      [400, { method: 'POST', path: '/api/remote/connect', body: { mode: 'remote-engine', startEngine: false } }],
+    ] as Array<[number, ApiCall]>) {
+      expect(await dispatchLocalRemoteCall(call, fakeHandle), `${call.method} ${call.path}`).toMatchObject({
+        ok: false,
+        status,
+      });
+    }
+    expect(seen).toHaveLength(beforeBadHostCalls);
     const getPairRequest = await dispatchLocalRemoteCall(
       { method: 'GET', path: '/api/remote/pair/request' },
       fakeHandle,
@@ -6795,5 +6844,672 @@ describe('RemoteManager: quit start', () => {
     expect(api.calls.filter((call) => call.method === 'DELETE')).toEqual([]);
     expect(api.scripts.size).toBe(1);
     expect(studio.manager.getState().cloudflare).toMatchObject({ setUp: true });
+  });
+});
+
+describe('RemoteManager: a paired device manages the engine and models of its host', () => {
+  type Supervisor = 'stopped' | 'starting' | 'failed' | 'running';
+
+  interface EngineHost {
+    studio: TestPeerHarness;
+    air: TestPeerHarness;
+    hostId: string;
+    sidecar: MockSidecar;
+    /** What the host's supervisor is in. */
+    set: (state: Supervisor) => void;
+    /** Engine calls the host's runtime took. */
+    engineCalls: () => string[];
+  }
+
+  const JOB_ID = '3f1f4c1e-8a0e-4a52-9b57-0d4f3c0f7a11';
+
+  function studioRuntime(call: ApiCall): ApiResponse {
+    switch (`${call.method} ${call.path}`) {
+      case 'GET /api/host':
+        return {
+          ok: true,
+          status: 200,
+          body: { totalMemBytes: 9, diskFreeBytes: 5, platform: 'darwin', engineControl: true },
+        };
+      case 'GET /api/models':
+        return {
+          ok: true,
+          status: 200,
+          body: { dir: '/Users/studio/models', models: [], companions: [], warnings: [] },
+        };
+      case 'GET /api/downloads':
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            jobs: [
+              {
+                id: JOB_ID,
+                slug: 'qwen',
+                repo: 'org/qwen',
+                kind: 'install',
+                state: 'done',
+                receivedBytes: 3,
+                totalBytes: 3,
+                keptDir: '/Users/studio/models/.staging/qwen',
+              },
+            ],
+          },
+        };
+      case 'POST /api/downloads':
+        return { ok: true, status: 202, body: { id: JOB_ID, slug: 'qwen', repo: 'org/qwen', kind: 'install' } };
+      case 'POST /api/engine/start':
+        return { ok: true, status: 200, body: { requested: 'start' } };
+      case 'POST /api/engine/stop':
+        return { ok: true, status: 200, body: { requested: 'stop' } };
+      default:
+        return { ok: false, status: 404, code: 'E_NOT_FOUND', message: `No cancellable download "${call.path}"` };
+    }
+  }
+
+  async function engineHost(
+    over: {
+      state?: Supervisor;
+      /** A host that does not say why its engine is off, as Portato 0.0.32. */
+      silent?: boolean;
+      onCall?: (call: ApiCall) => ApiResponse | null;
+      air?: Partial<RemoteManagerOptions>;
+      studio?: Partial<RemoteManagerOptions>;
+    } = {},
+  ): Promise<EngineHost> {
+    const bus = createMockMdnsBus();
+    const sidecar = await createMockSidecar({ label: 'studio' });
+    let state = over.state ?? 'stopped';
+    const studio = await createPeerHarness('Mac Studio', bus, {
+      getInferenceTarget: () => (state === 'running' ? { url: sidecar.url, authToken: sidecar.authToken } : null),
+      ...(over.silent === true ? {} : { getEngineState: () => (state === 'running' ? 'starting' : state) }),
+      studioCallHandler: async (call) => over.onCall?.(call) ?? studioRuntime(call),
+      ...over.studio,
+    });
+    const air = await createPeerHarness('MacBook Air', bus, over.air);
+    const host = await startHostSharing(studio, 'inference', false);
+    await pairWithCode(studio, air, 'inference');
+    return {
+      studio,
+      air,
+      hostId: host.hostId,
+      sidecar,
+      set: (next) => {
+        state = next;
+      },
+      engineCalls: () =>
+        studio.studioCalls.filter((call) => call.path.startsWith('/api/engine/')).map((call) => call.path),
+    };
+  }
+
+  const connectTo = (hostId: string, startEngine?: true) => ({
+    action: 'connect' as const,
+    payload: { mode: 'remote-engine' as const, hostId, ...(startEngine !== undefined ? { startEngine } : {}) },
+  });
+
+  /** A server with the host's own identity on its port, in place of it. */
+  async function standIn(host: EngineHost, handler: http.RequestListener): Promise<void> {
+    const port = host.studio.manager.getState().host.boundPort!;
+    const identity = await loadOrCreateHostIdentity(host.studio.remoteDir, 'Mac Studio');
+    await host.studio.manager.dispose();
+    const server = https.createServer(createPqTlsServerOptions(identity), handler);
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, '127.0.0.1', () => resolve());
+    });
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          server.closeAllConnections();
+          server.close(() => resolve());
+        }),
+    );
+  }
+
+  /** The answers of a Portato 0.0.32 host whose engine is off. */
+  function olderHost(hostId: string): http.RequestListener {
+    return (req, res) => {
+      const send = (status: number, body: unknown): void => {
+        res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(body));
+      };
+      if (req.url === '/remote/ping') {
+        send(200, {
+          ok: true,
+          hostId,
+          name: 'Mac Studio',
+          scope: 'inference',
+          pqGroup: PQ_TLS_GROUP,
+          engineRunning: false,
+          relay: null,
+          deviceKind: 'mac',
+        });
+      } else if (req.url === '/health' || req.url?.startsWith('/v1/') === true) {
+        send(503, {
+          error: { type: 'engine_unavailable', message: 'Inference engine is not running on this host.' },
+        });
+      } else {
+        send(404, { error: { type: 'not_found', message: 'Not found.' } });
+      }
+    };
+  }
+
+  it('says why the engine of a host is off, and connects once it runs', async () => {
+    const host = await engineHost();
+    const { air, hostId } = host;
+    for (const [state, reason, message] of [
+      ['stopped', 'engine-stopped', 'The engine on Mac Studio is not running.'],
+      ['starting', 'engine-starting', 'The engine on Mac Studio is starting. Try again in a moment.'],
+      ['failed', 'engine-failed', 'The engine on Mac Studio could not start. Its Engine page shows the reason.'],
+    ] as const) {
+      host.set(state);
+      expect(await air.manager.handleAction(connectTo(hostId))).toEqual({
+        ok: false,
+        code: 'E_UNAVAILABLE',
+        status: 503,
+        message,
+        reason,
+      });
+      expect(air.manager.getState().active.mode).toBe('local');
+    }
+    expect(host.engineCalls()).toEqual([]);
+
+    host.set('running');
+    expect(await air.manager.handleAction(connectTo(hostId))).toMatchObject({ ok: true });
+    expect('engineOff' in air.manager.getState().active).toBe(false);
+  });
+
+  it('says when the host itself uses the engine of another device, and does not start one there', async () => {
+    const host = await engineHost({
+      onCall: (call) =>
+        call.path === '/api/engine/start'
+          ? {
+              ok: false,
+              status: 409,
+              code: 'E_CONFLICT',
+              message: 'Local engine cannot be started while using a remote engine. Switch to This Mac first.',
+              reason: 'remote-engine-active',
+            }
+          : null,
+    });
+    const other = await createMockSidecar({ label: 'other', authHeader: 'authorization' });
+    const added = await host.studio.manager.handleAction({
+      action: 'add-manual-host',
+      payload: { name: 'Lab', url: other.url, token: other.authToken },
+    });
+    const lab = (added as { ok: true; body: SavedRemoteHost }).body;
+    expect(await host.studio.manager.handleAction(connectTo(lab.hostId))).toMatchObject({ ok: true });
+
+    const refusal = {
+      ok: false,
+      code: 'E_UNAVAILABLE',
+      reason: 'host-uses-remote-engine',
+      message: 'Mac Studio is using the engine of another device. Switch it back to its own engine first.',
+    };
+    expect(await host.air.manager.handleAction(connectTo(host.hostId))).toMatchObject(refusal);
+    expect(await host.air.manager.handleAction(connectTo(host.hostId, true))).toMatchObject(refusal);
+    expect(
+      await host.air.manager.handleAction({
+        action: 'host-api',
+        hostId: host.hostId,
+        method: 'POST',
+        path: 'engine/start',
+      }),
+    ).toMatchObject({ ...refusal, code: 'E_CONFLICT', status: 409 });
+    expect(
+      await host.air.manager.handleAction({ action: 'host-api', hostId: host.hostId, method: 'GET', path: 'host' }),
+    ).toMatchObject({ ok: true, body: { engine: 'remote-engine' } });
+  });
+
+  it('reaches the runtime of a saved host with no connection, and brings no path back', async () => {
+    const host = await engineHost();
+    const call = (path: string, method = 'GET', body?: unknown) =>
+      host.air.manager.handleLocalRemoteApiCall({
+        method,
+        path: `/api/remote/hosts/${host.hostId}/${path}`,
+        ...(body !== undefined ? { body } : {}),
+      });
+
+    expect(host.air.manager.getState().active.mode).toBe('local');
+    expect(await call('host')).toEqual({
+      ok: true,
+      status: 200,
+      body: { totalMemBytes: 9, diskFreeBytes: 5, platform: 'darwin', engineControl: true, engine: 'stopped' },
+    });
+    expect(await call('models')).toEqual({ ok: true, status: 200, body: { models: [], companions: [], warnings: [] } });
+    const downloads = await call('downloads');
+    expect(downloads).toMatchObject({ ok: true, body: { jobs: [{ id: JOB_ID, state: 'done' }] } });
+    expect(JSON.stringify(downloads)).not.toContain('/Users');
+    expect(await call('downloads', 'POST', { slug: 'qwen' })).toEqual({
+      ok: true,
+      status: 202,
+      body: { id: JOB_ID, slug: 'qwen', repo: 'org/qwen', kind: 'install' },
+    });
+    expect(await call('engine/stop', 'POST')).toEqual({ ok: true, status: 200, body: { requested: 'stop' } });
+    // The runtime's own 404 is not an older host.
+    expect(await call(`downloads/${JOB_ID}`, 'DELETE')).toMatchObject({ ok: false, code: 'E_NOT_FOUND', status: 404 });
+
+    expect(host.studio.studioCalls).toEqual([
+      { method: 'GET', path: '/api/host' },
+      { method: 'GET', path: '/api/models' },
+      { method: 'GET', path: '/api/downloads' },
+      { method: 'POST', path: '/api/downloads', body: { slug: 'qwen' } },
+      { method: 'POST', path: '/api/engine/stop' },
+      { method: 'DELETE', path: `/api/downloads/${JOB_ID}` },
+    ]);
+  });
+
+  it('keeps each refusal of the host apart', async () => {
+    const host = await engineHost({
+      onCall: (call) =>
+        call.path === '/api/models'
+          ? {
+              ok: false,
+              status: 503,
+              code: 'E_UNAVAILABLE',
+              message: 'The models folder /Volumes/T9/models is not connected.',
+              reason: 'models-dir-unavailable',
+            }
+          : null,
+      air: { pairTimeoutMs: 1_000 },
+    });
+    const { air, studio, hostId } = host;
+    const read = { action: 'host-api', hostId, method: 'GET', path: 'models' } as const;
+    expect(await air.manager.handleAction(read)).toEqual({
+      ok: false,
+      code: 'E_UNAVAILABLE',
+      status: 503,
+      reason: 'models-dir-unavailable',
+      message: 'The models folder on Mac Studio is not available. Connect its disk, then try again.',
+    });
+
+    expect(await air.manager.handleAction({ ...read, hostId: 'nobody' })).toMatchObject({ code: 'E_NOT_FOUND' });
+    const added = await air.manager.handleAction({
+      action: 'add-manual-host',
+      payload: { name: 'Lab', url: host.sidecar.url },
+    });
+    const lab = (added as { ok: true; body: SavedRemoteHost }).body;
+    expect(await air.manager.handleAction({ ...read, hostId: lab.hostId })).toMatchObject({ code: 'E_BAD_REQUEST' });
+
+    const before = studio.studioCalls.length;
+    for (const bad of [
+      { method: 'GET', path: 'sessions' },
+      { method: 'DELETE', path: 'models/qwen' },
+      { method: 'DELETE', path: 'downloads/../models' },
+      { method: 'get', path: 'models' },
+      { method: 'POST', path: 'downloads', body: { slug: 'qwen', adopt: 'x' } },
+      { method: 'POST', path: 'engine/start', body: {} },
+    ]) {
+      expect(
+        await air.manager.handleAction({ action: 'host-api', hostId, ...bad } as unknown as typeof read),
+        `${bad.method} ${bad.path}`,
+      ).toMatchObject({ ok: false, code: 'E_BAD_REQUEST' });
+    }
+    expect(studio.studioCalls).toHaveLength(before);
+
+    const device = studio.manager.getState().host.devices[0]!;
+    await studio.manager.handleAction({ action: 'revoke-device', deviceId: device.id });
+    expect(await air.manager.handleAction(read)).toMatchObject({
+      code: 'E_FORBIDDEN',
+      reason: 'not-paired',
+      message: 'Mac Studio no longer accepts this Mac. Pair them again.',
+    });
+
+    await studio.manager.dispose();
+    expect(
+      await air.manager.handleAction({ action: 'host-api', hostId, method: 'POST', path: 'engine/start' }),
+    ).toMatchObject({ code: 'E_UNAVAILABLE', reason: 'host-unreachable' });
+  });
+
+  it("says an answer that never came may have changed the host, and says the host's Portato is not ready when nothing was sent", async () => {
+    const host = await engineHost({ onCall: () => null });
+    const start = { action: 'host-api', hostId: host.hostId, method: 'POST', path: 'engine/start' } as const;
+    await standIn(host, (req, res) => {
+      if (req.method === 'GET') {
+        res.writeHead(503, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({ error: { type: 'panel_unavailable', message: 'Portato on this host is not ready.' } }),
+        );
+        return;
+      }
+      res.destroy();
+    });
+    expect(await host.air.manager.handleAction(start)).toEqual({
+      ok: false,
+      code: 'E_TIMEOUT',
+      status: 504,
+      reason: 'outcome-unknown',
+      message: 'Mac Studio did not answer in time. The change may have been made.',
+    });
+    expect(
+      await host.air.manager.handleAction({ action: 'host-api', hostId: host.hostId, method: 'GET', path: 'models' }),
+    ).toMatchObject({ code: 'E_UNAVAILABLE', reason: 'host-not-ready' });
+  });
+
+  it('asks the runtime once and calls a change it did not answer unknown', async () => {
+    const host = await engineHost({
+      studio: {
+        openHostControlPort: async () => {
+          const [gatewayEnd, runtimeEnd] = createPairedRpcPorts();
+          runtimeEnd.listen({ onMessage: () => runtimeEnd.close(), onClose: () => {} });
+          return gatewayEnd;
+        },
+      },
+    });
+    expect(
+      await host.air.manager.handleAction({
+        action: 'host-api',
+        hostId: host.hostId,
+        method: 'POST',
+        path: 'engine/stop',
+      }),
+    ).toMatchObject({ code: 'E_TIMEOUT', reason: 'outcome-unknown' });
+
+    const noPanel = await engineHost({ studio: { openHostControlPort: async () => null } });
+    expect(
+      await noPanel.air.manager.handleAction({
+        action: 'host-api',
+        hostId: noPanel.hostId,
+        method: 'POST',
+        path: 'engine/stop',
+      }),
+    ).toMatchObject({ code: 'E_UNAVAILABLE', reason: 'host-not-ready' });
+  });
+
+  it('asks for an update of an older host that has no management, and still says its engine is stopped', async () => {
+    const host = await engineHost();
+    await standIn(host, olderHost(host.hostId));
+    const tooOld = {
+      ok: false,
+      code: 'E_UNAVAILABLE',
+      status: 503,
+      reason: 'host-too-old',
+      message: 'Update Portato on Mac Studio to manage its engine from here.',
+    };
+    for (const request of [
+      { method: 'GET', path: 'models' },
+      { method: 'POST', path: 'engine/start' },
+      { method: 'POST', path: 'downloads', body: { slug: 'qwen' } },
+      { method: 'DELETE', path: `downloads/${JOB_ID}` },
+    ] as const) {
+      expect(await host.air.manager.handleAction({ action: 'host-api', hostId: host.hostId, ...request })).toEqual(
+        tooOld,
+      );
+    }
+    expect(await host.air.manager.handleAction(connectTo(host.hostId, true))).toEqual(tooOld);
+    expect(await host.air.manager.handleAction(connectTo(host.hostId))).toMatchObject({
+      code: 'E_UNAVAILABLE',
+      reason: 'engine-stopped',
+      message: 'The engine on Mac Studio is not running.',
+    });
+  });
+
+  /** Moves the faked clock until one more ping goes out, in small steps, as calls may be on the wire. */
+  async function nextPing(): Promise<void> {
+    const sent = pings.calls.length;
+    await waitFor(
+      () => {
+        if (pings.calls.length === sent) vi.advanceTimersByTime(10);
+        return pings.calls.length > sent;
+      },
+      5_000,
+      'the next ping',
+    );
+  }
+
+  it('starts the engine of the host on request, waits until it serves, then connects', async () => {
+    const host = await engineHost({ state: 'failed' });
+    const { air, hostId } = host;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const sentBefore = pings.calls.length;
+    const asked = air.manager.handleAction(connectTo(hostId, true));
+    let settled = false;
+    void asked.then(() => {
+      settled = true;
+    });
+    const turn = async (): Promise<void> => {
+      await nextPing();
+      await settlePings();
+    };
+    await waitFor(() => host.engineCalls().length === 1, 5_000, 'the start');
+
+    // The state from before the start does not end the wait.
+    await turn();
+    expect(settled).toBe(false);
+    host.set('starting');
+    await turn();
+    await turn();
+    expect(settled).toBe(false);
+    expect(air.manager.getState().active.mode).toBe('local');
+    host.set('running');
+    await turn();
+    vi.useRealTimers();
+
+    expect(await asked).toMatchObject({ ok: true });
+    expect(air.manager.getState().active).toMatchObject({ mode: 'remote-engine', status: 'connected', hostId });
+    expect(host.engineCalls()).toEqual(['/api/engine/start']);
+    expect(pings.calls.length - sentBefore).toBeGreaterThanOrEqual(5);
+  });
+
+  it('connects at once, with no start, to a host whose engine runs', async () => {
+    const host = await engineHost({ state: 'running' });
+    expect(await host.air.manager.handleAction(connectTo(host.hostId, true))).toMatchObject({ ok: true });
+    expect(host.engineCalls()).toEqual([]);
+  });
+
+  type EngineAt = (poll: number) => RemotePingResult['engine'];
+
+  /** Answers the polls of a wait for an engine, a second apart, with `engine` until `asked` settles; counts them. */
+  async function settleWhile(
+    asked: Promise<ApiResponse>,
+    hostId: string,
+    engine: EngineAt,
+  ): Promise<{ answer: ApiResponse; polls: number }> {
+    let polls = 0;
+    pings.answer = async () => {
+      polls += 1;
+      return {
+        ok: true,
+        hostId,
+        name: 'Mac Studio',
+        scope: 'inference',
+        pqGroup: PQ_TLS_GROUP,
+        engineRunning: false,
+        engine: engine(polls),
+        path: 'direct',
+      };
+    };
+    const box: { answer: ApiResponse | null } = { answer: null };
+    void asked.then((answer) => {
+      box.answer = answer;
+    });
+    await waitFor(
+      () => {
+        // Small steps while the start itself is still on the wire.
+        if (box.answer === null) vi.advanceTimersByTime(polls === 0 ? 10 : 1_000);
+        return box.answer !== null;
+      },
+      10_000,
+      'the end of the wait',
+    );
+    pings.answer = null;
+    return { answer: box.answer!, polls };
+  }
+
+  it('gives up on an engine that fails, that stops again, or that does not serve in 90 seconds', async () => {
+    const host = await engineHost();
+    const { air, hostId } = host;
+    cleanups.push(() => {
+      pings.answer = null;
+    });
+    const run = async (engine: EngineAt) => {
+      pings.answer = async () => {
+        throw new Error('no route yet');
+      };
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+      const started = host.engineCalls().length;
+      const asked = air.manager.handleAction(connectTo(hostId, true));
+      await waitFor(() => host.engineCalls().length > started, 5_000, 'the start');
+      const out = await settleWhile(asked, hostId, engine);
+      vi.useRealTimers();
+      return out;
+    };
+
+    const failed = await run((poll) => (poll < 3 ? 'starting' : 'failed'));
+    expect(failed.answer).toMatchObject({ code: 'E_UNAVAILABLE', reason: 'engine-failed' });
+    expect(failed.polls).toBe(3);
+
+    const stopped = await run((poll) => (poll < 3 ? 'starting' : 'stopped'));
+    expect(stopped.answer).toMatchObject({ code: 'E_UNAVAILABLE', reason: 'engine-stopped' });
+
+    // Never seen starting: a `failed` counts once the start had time to be taken.
+    const stillFailed = await run(() => 'failed');
+    expect(stillFailed.answer).toMatchObject({ reason: 'engine-failed' });
+    expect(stillFailed.polls).toBe(3);
+
+    const slow = await run(() => 'starting');
+    expect(slow.answer).toMatchObject({
+      code: 'E_UNAVAILABLE',
+      reason: 'engine-starting',
+      message: 'The engine on Mac Studio is starting. Try again in a moment.',
+    });
+    expect(slow.polls).toBe(90);
+    expect(air.manager.getState().active.mode).toBe('local');
+  });
+
+  it('ends the wait for a newer connect, a forgotten host and a quit', async () => {
+    const host = await engineHost({ state: 'starting' });
+    const { air, hostId } = host;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    /** In a list, so awaiting this does not await the connect itself. */
+    const ask = async (): Promise<[Promise<ApiResponse>]> => {
+      const started = host.engineCalls().length;
+      const asked = air.manager.handleAction(connectTo(hostId, true));
+      await waitFor(() => host.engineCalls().length > started, 5_000, 'the start');
+      // A ping after the start means its answer came and the wait began.
+      await nextPing();
+      await settlePings();
+      return [asked];
+    };
+    const superseded = { ok: false, code: 'E_CONFLICT', message: 'Connection request was superseded.' };
+
+    const [first] = await ask();
+    expect((await air.manager.handleAction({ action: 'connect', payload: { mode: 'local' } })).ok).toBe(true);
+    expect(await first).toMatchObject(superseded);
+
+    const [second] = await ask();
+    await air.manager.handleAction({ action: 'forget-host', hostId });
+    expect(await second).toMatchObject(superseded);
+
+    await pairWithCode(host.studio, air, 'inference');
+    const [third] = await ask();
+    const quit = air.manager.dispose();
+    expect(await third).toMatchObject(superseded);
+    await quit;
+  });
+
+  it('sends no change for a device that was removed while the host waited for its own runtime', async () => {
+    let open: (port: RpcPort | null) => void = () => {};
+    let asked = 0;
+    const host = await engineHost({
+      state: 'running',
+      studio: {
+        openHostControlPort: () => {
+          asked += 1;
+          return new Promise((resolve) => {
+            open = resolve;
+          });
+        },
+      },
+    });
+    const { air, studio, hostId } = host;
+    const stop = air.manager.handleAction({ action: 'host-api', hostId, method: 'POST', path: 'engine/stop' });
+    await waitFor(() => asked === 1, 5_000, 'the port is asked for');
+    const device = studio.manager.getState().host.devices[0]!;
+    expect((await studio.manager.handleAction({ action: 'revoke-device', deviceId: device.id })).ok).toBe(true);
+
+    const [gatewayEnd, runtimeEnd] = createPairedRpcPorts();
+    const sent: unknown[] = [];
+    runtimeEnd.listen({ onMessage: (message) => sent.push(message), onClose: () => {} });
+    cleanups.push(() => {
+      runtimeEnd.close();
+      gatewayEnd.close();
+    });
+    open(gatewayEnd);
+    expect(await stop).toMatchObject({ ok: false, reason: 'not-paired' });
+    expect(sent).toEqual([]);
+  });
+
+  it('takes a start only with a Remote Engine connect to a Portato host', async () => {
+    const host = await engineHost();
+    const added = await host.air.manager.handleAction({
+      action: 'add-manual-host',
+      payload: { name: 'Lab', url: host.sidecar.url },
+    });
+    const lab = (added as { ok: true; body: SavedRemoteHost }).body;
+    for (const payload of [
+      { mode: 'remote-engine', hostId: lab.hostId, startEngine: true },
+      { mode: 'remote-control', hostId: host.hostId, startEngine: true },
+      { mode: 'local', startEngine: true },
+    ] as const) {
+      expect(await host.air.manager.handleAction({ action: 'connect', payload })).toMatchObject({
+        code: 'E_BAD_REQUEST',
+      });
+    }
+    expect(host.engineCalls()).toEqual([]);
+  });
+
+  it('marks a connection whose host turned its engine off, tells it from a lost host, and never starts an engine itself', async () => {
+    const host = await engineHost({ state: 'running', air: { healthIntervalMs: 1_000, probeTimeoutMs: 2_000 } });
+    const { air, hostId } = host;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    expect((await air.manager.handleAction(connectTo(hostId))).ok).toBe(true);
+    const active = () => air.manager.getState().active;
+    const poll = async (until: () => boolean, label: string): Promise<void> => {
+      await waitFor(() => vi.getTimerCount() > 0, 5_000, 'the next poll');
+      await vi.advanceTimersByTimeAsync(1_000);
+      await waitFor(until, 5_000, label);
+    };
+
+    host.set('stopped');
+    await poll(() => active().status === 'reconnecting', 'the stopped engine');
+    expect(active()).toMatchObject({
+      mode: 'remote-engine',
+      engineOff: 'engine-stopped',
+      error: 'The engine on Mac Studio is not running.',
+    });
+    expect(isRemoteState(air.manager.getState())).toBe(true);
+    host.set('starting');
+    await poll(() => active().engineOff === 'engine-starting', 'the starting engine');
+    host.set('running');
+    await poll(() => active().status === 'connected', 'the engine again');
+    expect('engineOff' in active()).toBe(false);
+
+    host.set('failed');
+    await poll(() => active().engineOff === 'engine-failed', 'the failed engine');
+    await host.studio.manager.dispose();
+    await poll(() => active().engineOff === undefined, 'the lost host');
+    expect(active().status).toBe('reconnecting');
+    expect(host.engineCalls()).toEqual([]);
+  });
+
+  it('keeps the reason through an app start that cannot resume, without starting the engine', async () => {
+    const host = await engineHost({ state: 'running' });
+    expect((await host.air.manager.handleAction(connectTo(host.hostId))).ok).toBe(true);
+    await host.air.manager.dispose();
+    host.set('stopped');
+
+    const again = await createPeerHarness('MacBook Air', createMockMdnsBus(), { remoteDir: host.air.remoteDir });
+    expect(again.manager.getState().active).toMatchObject({
+      mode: 'remote-engine',
+      status: 'error',
+      hostId: host.hostId,
+      engineOff: 'engine-stopped',
+    });
+    expect(again.manager.getRemoteEngineSnapshot()).toMatchObject({ engineOff: 'engine-stopped' });
+    expect(host.engineCalls()).toEqual([]);
+
+    expect((await again.manager.handleAction({ action: 'connect', payload: { mode: 'local' } })).ok).toBe(true);
+    expect('engineOff' in again.manager.getState().active).toBe(false);
   });
 });

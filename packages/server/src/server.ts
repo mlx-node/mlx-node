@@ -323,6 +323,8 @@ export interface ServerConfig {
   listModels?: () => PublicModelEntry[];
   /** Backs `POST /v1/models/unload`. See `HandlerOptions.unloadModels`. */
   unloadModels?: () => Promise<string[]>;
+  /** Backs `POST /v1/models/refresh`. See `HandlerOptions.refreshModels`. */
+  refreshModels?: () => Promise<void>;
 }
 
 /** Options for {@link ServerInstance.close}. */
@@ -599,6 +601,7 @@ export async function createServer(config?: ServerConfig): Promise<ServerInstanc
     modelWorkCoordinator,
     listModels: config?.listModels,
     unloadModels: config?.unloadModels,
+    ...(config?.refreshModels !== undefined ? { refreshModels: config.refreshModels } : {}),
     authToken,
     health,
     ...(weights !== null

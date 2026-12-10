@@ -27,6 +27,7 @@ import {
   type SavedRemoteHost,
   triggerRemoteDiscover,
 } from '../../lib/remote';
+import { engineOffState } from '../../lib/remote-engine';
 import { toast } from '../../lib/toast';
 import { PageSection } from '../../shell/page';
 import styles from './remote-hosts.module.css';
@@ -68,8 +69,10 @@ function savedHostLine(host: SavedRemoteHost, remote: RemoteState, nearby: boole
   if (token !== null) parts.push(token);
   if (nearby) parts.push('Nearby');
   if (remote.active.mode !== 'local' && remote.active.hostId === host.hostId) {
+    const { engineOff } = remote.active;
     const use = remote.active.mode === 'remote-control' ? 'Control' : 'Engine';
-    if (path === null) parts.push('Connected', use);
+    if (engineOff !== undefined) parts.push(`Engine ${engineOffState(engineOff)}`);
+    else if (path === null) parts.push('Connected', use);
     else parts.push(use);
   }
   return parts.join(' · ');
@@ -288,9 +291,15 @@ export function RemoteHostsSection({
                       <span className={shared.rowActions}>
                         {isActiveHost ? (
                           <LiveDot
-                            tone="success"
+                            tone={active.engineOff === undefined ? 'success' : 'warning'}
                             size={6}
-                            label={isControlActive ? 'Remote control active' : 'Remote engine active'}
+                            label={
+                              isControlActive
+                                ? 'Remote control active'
+                                : active.engineOff === undefined
+                                  ? 'Remote engine active'
+                                  : `Remote engine ${engineOffState(active.engineOff)}`
+                            }
                           />
                         ) : null}
                         {savedHost.kind === 'portato' ? (

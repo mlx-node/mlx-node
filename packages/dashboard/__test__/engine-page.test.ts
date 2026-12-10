@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it } from 'vite-plus/test';
 import { visibleColumns } from '../ui/src/components/arc-x/data-table/data-table.js';
 import { CHAT } from '../ui/src/lib/chat-strings.js';
 import { ENGINE } from '../ui/src/lib/engine-strings.js';
-import type { RuntimeLive, RuntimeSeries, SupervisorLive } from '../ui/src/lib/types.js';
+import type { LocalModel, RuntimeLive, RuntimeSeries, SupervisorLive } from '../ui/src/lib/types.js';
 import Engine from '../ui/src/pages/engine.js';
 import { loadColumnsOf, procColumnsOf } from '../ui/src/pages/engine/history-section.js';
 import { cssRules, cssValue } from './helpers/css-rules.js';
@@ -62,6 +62,19 @@ const SUPERVISOR: SupervisorLive = {
   lastNativeErrorAt: Date.now() - 30_000,
   failureReason: null,
   writtenAt: Date.now(),
+};
+
+const MODEL: LocalModel = {
+  name: 'qwen3.8-27b',
+  path: '/models/qwen3.8-27b',
+  modelType: 'qwen3_5',
+  quant: null,
+  contextWindow: 262_144,
+  sizeBytes: GIB,
+  fileCount: 3,
+  servedIds: [],
+  located: null,
+  link: false,
 };
 
 async function mountEngine(url = '/engine', routes: Record<string, unknown> = {}): Promise<RenderedPage> {
@@ -142,7 +155,9 @@ function keyValueRows(scope: HTMLElement, name: string): Map<string, string> {
 
 describe('Engine page', () => {
   it('shows one empty state when no process runs', async () => {
-    const page = await mountEngine();
+    const page = await mountEngine('/engine', {
+      '/models': { models: [MODEL], warnings: [], dir: '/models' },
+    });
     await push(live({ status: 'stopped', processes: [] }), (text) => text.includes('Inference is not running'));
     expect(page.text()).toContain('Live status appears here when the engine starts.');
     expect(page.text()).not.toContain('Turns running in this process.');

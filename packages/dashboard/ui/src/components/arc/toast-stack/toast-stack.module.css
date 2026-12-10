@@ -51,6 +51,9 @@
   .content { flex-wrap: wrap; row-gap: var(--space-2); }
   .actionSlot { order: 1; flex-basis: 100%; justify-content: flex-start; margin-top: 0; padding-left: calc(18px + var(--space-3)); }
 }
+/* A long action label does the same at any width. */
+.content[data-wide-action] { flex-wrap: wrap; row-gap: var(--space-2); }
+.content[data-wide-action] .actionSlot { order: 1; flex-basis: 100%; justify-content: flex-start; margin-top: 0; padding-left: calc(18px + var(--space-3)); }
 .srOnly { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 @keyframes spin { to { rotate: 360deg; } }

@@ -175,9 +175,13 @@ function NoticeStrip({ notice }: { notice: ComposerNotice }): ReactElement {
         title={notice.title}
       >
         <Icon className={styles.noticeIcon} size={14} strokeWidth={1.75} aria-hidden="true" />
-        <LiveLabel active={notice.working === true} className={styles.noticeText}>
-          {notice.text}
-        </LiveLabel>
+        {notice.working === true ? (
+          <LiveLabel active className={styles.noticeText}>
+            {notice.text}
+          </LiveLabel>
+        ) : (
+          <span className={styles.noticeText}>{notice.text}</span>
+        )}
         {notice.action !== undefined ? (
           <Button type="button" variant="ghost" size="sm" onClick={notice.action.onSelect}>
             {notice.action.label}

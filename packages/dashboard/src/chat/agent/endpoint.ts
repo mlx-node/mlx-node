@@ -29,6 +29,14 @@ export interface InferenceEndpoint {
 /** Reads the endpoint file; null when it is missing or fails any check. Never throws. */
 export type EndpointReader = () => Promise<InferenceEndpoint | null>;
 
+export function isDecisionModel(model: InferenceEndpoint['models'][number]): boolean {
+  return model.kind === 'decision' || model.modelType === 'clairic' || model.modelType === 'clef';
+}
+
+export function servesChatModel(endpoint: InferenceEndpoint, modelId: string): boolean {
+  return endpoint.models.some((m) => m.name === modelId && !isDecisionModel(m));
+}
+
 export interface EndpointFingerprint {
   pid: number;
   url: string;

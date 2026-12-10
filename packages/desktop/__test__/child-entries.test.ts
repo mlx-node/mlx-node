@@ -344,14 +344,10 @@ describe('MAIN never links the native addon', () => {
 
   it('reaches only the addon-free leaves of @mlx-node/server', () => {
     expect({ offenders: reachesAddon(graph.packages) }).toMatchObject({ offenders: [] });
-    // env-policy: engine env without the host. paths + model-discovery: where
-    // models live and whether any do, for the auto-start gate — both are
-    // native-free leaves (ADDON_FREE_SUBPATHS), walked into, never offenders.
+    // env-policy: engine env without the host. paths: where ~/.mlx-node is.
     // desktop-endpoint: Remote Engine proxy publishes `~/.mlx-node/desktop/inference.json`.
     expect(graph.packages.sort()).toEqual(
       [
-        '@mlx-node/lm/model-discovery',
-        '@mlx-node/rerank/families',
         '@mlx-node/server/host/desktop-endpoint',
         '@mlx-node/server/host/env-policy',
         '@mlx-node/server/host/paths',

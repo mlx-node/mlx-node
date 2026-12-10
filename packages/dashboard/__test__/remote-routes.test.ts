@@ -12,6 +12,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync 
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, parse, resolve } from 'node:path';
 
+import { catalogBuildSlug, MODEL_CATALOG } from '@mlx-node/agent/catalog';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import type { EngineAction, IngestSummary, MainApiContext } from '../src/api/context.js';
@@ -40,6 +41,7 @@ import {
   isRemoteState,
   type RemoteActionRequest,
   type RemoteConnectionStatus,
+  type RemoteHostApiRequest,
   type RemoteState,
 } from '../src/remote/types.js';
 import { createDashboardRuntime, type ApiCall, type DashboardRuntime } from '../src/runtime.js';
@@ -75,8 +77,49 @@ function sampleRemoteState(overrides: Partial<RemoteState> = {}): RemoteState {
   };
 }
 
+/** The calls about a paired host's engine and models, and what MAIN is asked for each. */
+const MANAGED_CALLS: Array<[ApiCall, RemoteHostApiRequest]> = [
+  [
+    { method: 'GET', path: '/api/remote/hosts/host-1/host' },
+    { method: 'GET', path: 'host' },
+  ],
+  [
+    { method: 'GET', path: '/api/remote/hosts/host-1/models' },
+    { method: 'GET', path: 'models' },
+  ],
+  [
+    { method: 'GET', path: '/api/remote/hosts/host-1/catalog' },
+    { method: 'GET', path: 'catalog' },
+  ],
+  [
+    { method: 'GET', path: '/api/remote/hosts/host-1/catalog/updates' },
+    { method: 'GET', path: 'catalog/updates' },
+  ],
+  [
+    { method: 'GET', path: '/api/remote/hosts/host-1/downloads' },
+    { method: 'GET', path: 'downloads' },
+  ],
+  [
+    { method: 'POST', path: '/api/remote/hosts/host-1/downloads', body: { slug: 'qwen' } },
+    { method: 'POST', path: 'downloads', body: { slug: 'qwen' } },
+  ],
+  [
+    { method: 'DELETE', path: '/api/remote/hosts/host-1/downloads/job-1' },
+    { method: 'DELETE', path: 'downloads/job-1' },
+  ],
+  [
+    { method: 'POST', path: '/api/remote/hosts/host-1/engine/start' },
+    { method: 'POST', path: 'engine/start' },
+  ],
+  [
+    { method: 'POST', path: '/api/remote/hosts/host-1/engine/stop' },
+    { method: 'POST', path: 'engine/stop' },
+  ],
+];
+
 describe('remote routes — thread ownership', () => {
   it.each<[string, string]>([
+    ...MANAGED_CALLS.map(([call]): [string, string] => [call.method, call.path]),
     ['GET', '/api/remote/state'],
     ['PUT', '/api/remote/host'],
     ['POST', '/api/remote/host/pair/start'],
@@ -112,6 +155,8 @@ describe('remote routes — thread ownership', () => {
     expect(routeThreadFor('GET', '/api/remote/pair/request')).toBe(null);
     expect(routeThreadFor('DELETE', '/api/remote/pair/request')).toBe(null);
     expect(routeThreadFor('GET', '/api/remote/host/pair/requests/req-1/approve')).toBe(null);
+    expect(routeThreadFor('DELETE', '/api/remote/hosts/host-1/models')).toBe(null);
+    expect(routeThreadFor('GET', '/api/remote/hosts/host-1/engine/start')).toBe(null);
   });
 });
 
@@ -123,6 +168,17 @@ describe('RemoteFeed & defaultUnavailableRemoteState', () => {
     expect(isRemoteState(fallback)).toBe(true);
     // Returns a fresh object on each call.
     expect(defaultUnavailableRemoteState()).not.toBe(fallback);
+  });
+
+  it('accepts each reason a remote engine is off, and no other', () => {
+    const withActive = (engineOff: unknown): unknown => {
+      const state = sampleRemoteEngineState('reconnecting');
+      return { ...state, active: { ...state.active, engineOff } };
+    };
+    for (const reason of ['engine-stopped', 'engine-starting', 'engine-failed', 'host-uses-remote-engine']) {
+      expect(isRemoteState(withActive(reason)), reason).toBe(true);
+    }
+    for (const bad of ['stopped', '', null, 7]) expect(isRemoteState(withActive(bad))).toBe(false);
   });
 
   it('accepts a Cloudflare state that waits for an account pick, and turns down a bad account list', () => {
@@ -826,6 +882,92 @@ describe('remote routes — runtime integration', () => {
     expect(received).toEqual([{ action: 'cloudflare-pick-account', accountId: 'acc2' }]);
   });
 
+  it('sends each call about a paired host to MAIN, through the runtime and through the bridge', async () => {
+    const received: RemoteActionRequest[] = [];
+    const remoteControl: RemoteControlHandler = async (request) => {
+      received.push(request);
+      return { ok: true, status: 200, body: { answered: true } };
+    };
+    const rt = start(remoteControl);
+    const ways = [
+      (call: ApiCall) => rt.call(call),
+      (call: ApiCall) => handleRemoteApiCall({ remoteFeed: createRemoteFeed(), remoteControl }, call),
+    ];
+    for (const send of ways) {
+      for (const [call, request] of MANAGED_CALLS) {
+        received.length = 0;
+        expect(await send(call), `${call.method} ${call.path}`).toEqual({
+          ok: true,
+          status: request.method === 'POST' && request.path === 'downloads' ? 202 : 200,
+          body: { answered: true },
+        });
+        expect(received).toEqual([{ action: 'host-api', hostId: 'host-1', ...request }]);
+      }
+
+      received.length = 0;
+      for (const call of [
+        { method: 'POST', path: '/api/remote/hosts/host-1/downloads' },
+        { method: 'POST', path: '/api/remote/hosts/host-1/downloads', body: { slug: '' } },
+        { method: 'POST', path: '/api/remote/hosts/host-1/downloads', body: { slug: 'q'.repeat(257) } },
+        { method: 'POST', path: '/api/remote/hosts/host-1/downloads', body: { slug: 'qwen', adopt: 'x' } },
+        { method: 'POST', path: '/api/remote/hosts/host-1/downloads', body: { slug: 'qwen', locate: 'x' } },
+        { method: 'POST', path: '/api/remote/hosts/host-1/downloads', body: { slug: 'qwen', replaceBlocker: {} } },
+        { method: 'POST', path: '/api/remote/hosts/host-1/engine/start', body: { force: true } },
+        { method: 'POST', path: '/api/remote/connect', body: { mode: 'remote-engine', hostId: 'h', startEngine: 1 } },
+        {
+          method: 'POST',
+          path: '/api/remote/connect',
+          body: { mode: 'remote-control', hostId: 'h', startEngine: true },
+        },
+      ]) {
+        expect(await send(call), JSON.stringify(call)).toMatchObject({ ok: false, code: 'E_BAD_REQUEST', status: 400 });
+      }
+      for (const [method, path] of [
+        ['GET', '/api/remote/hosts/host-1/sessions'],
+        ['DELETE', '/api/remote/hosts/host-1/models/qwen'],
+        ['POST', '/api/remote/hosts/host-1/downloads/adopt-plan'],
+      ] as const) {
+        expect((await send({ method, path })).ok, `${method} ${path}`).toBe(false);
+      }
+      expect(received).toEqual([]);
+
+      expect(
+        await send({
+          method: 'POST',
+          path: '/api/remote/connect',
+          body: { mode: 'remote-engine', hostId: 'host-1', startEngine: true },
+        }),
+      ).toMatchObject({ ok: true });
+      expect(received).toEqual([
+        { action: 'connect', payload: { mode: 'remote-engine', hostId: 'host-1', startEngine: true } },
+      ]);
+    }
+  });
+
+  it('gives the refusal of a paired host with its reason', async () => {
+    const refusal: ApiResponse = {
+      ok: false,
+      code: 'E_UNAVAILABLE',
+      status: 503,
+      message: 'Update Portato on Mac Studio to manage its engine from here.',
+      reason: 'host-too-old',
+    };
+    const rt = start(async () => refusal);
+    expect(await rt.call({ method: 'GET', path: '/api/remote/hosts/host-1/models' })).toEqual(refusal);
+  });
+
+  it('says a models folder whose disk is missing apart from other failed downloads', async () => {
+    const rt = start();
+    rmSync(join(base, 'models'), { recursive: true });
+    symlinkSync(join(base, 'no-such-disk'), join(base, 'models'));
+    const slug = catalogBuildSlug(MODEL_CATALOG[0]!.builds[0]!);
+    expect(await rt.call({ method: 'POST', path: '/api/downloads', body: { slug } })).toMatchObject({
+      ok: false,
+      code: 'E_UNAVAILABLE',
+      reason: 'models-dir-unavailable',
+    });
+  });
+
   it('returns 409 remote-engine-active for POST /api/engine/start in remote-engine mode and allows it in local mode', async () => {
     const asked: EngineAction[] = [];
     const rt = start(undefined, (action) => void asked.push(action));
@@ -974,6 +1116,21 @@ describe('createRemoteScopedRuntime', () => {
       code: 'E_FORBIDDEN',
       status: 403,
     });
+    // Nor can it reach, through this device, the engine and models of a third one.
+    for (const [call] of MANAGED_CALLS) {
+      expect(await scoped.call(call), `${call.method} ${call.path}`).toMatchObject({
+        ok: false,
+        code: 'E_FORBIDDEN',
+        status: 403,
+      });
+    }
+    expect(
+      await scoped.call({
+        method: 'POST',
+        path: '/api/remote/connect',
+        body: { mode: 'remote-engine', hostId: 'host-1', startEngine: true },
+      }),
+    ).toMatchObject({ ok: false, code: 'E_FORBIDDEN', status: 403 });
     // Normalized path traversal attempts must also be blocked.
     expect(await scoped.call({ method: 'GET', path: '/api//remote/state' })).toMatchObject({
       ok: false,

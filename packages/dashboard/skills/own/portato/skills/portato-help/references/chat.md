@@ -12,6 +12,7 @@ Sidebar in Control Panel (menu bar / tray icon > Open Control Panel…); `⌘K`/
 - Models: Install, Locate…, Delete model (in model panel).
 - Engine: start/stop, state, errors.
 - Web Search: DuckDuckGo without a key, Exa, DeepSeek, Brave, or Off; Firecrawl crawler or Off. Chat and Work share the same search provider and page reader: with DuckDuckGo and the crawler off, both read approved result pages directly; Firecrawl reads full pages in both. Provider keys stay in the system keychain.
+- Settings > Remote: share this device (Engine only: paired devices run and download models and start or stop the engine, no chats or files; or Full control), pair another one, use its engine. Then Engine starts and stops that engine, and Models has a tab for that device's models (delete and Locate… only there).
 - Settings: Appearance (theme, colors, fonts), Data (Models, Traces, Runtime), Updates; version in header.
 - `settings.json` only: `autoStartInference` (`true`/`false`), `modelsDir` (full path, no `~`, or `null`). Edit only while Portato is quit (overwritten while running; existing models do not move).
 

@@ -12,7 +12,7 @@ const PAIRING_FEATURES: Feature[] = [
     term: 'Off until you turn it on',
     href: '/docs/portato#remote',
     detail:
-      'Other Macs can connect only after you turn on sharing in Settings › Remote, as Inference only or Full control.',
+      'Other Macs can connect only after you turn on sharing in Settings › Remote, as Engine only or Full control.',
   },
   {
     term: 'Found on your network',
@@ -36,7 +36,7 @@ const PAIRING_FEATURES: Feature[] = [
     term: 'Its engine or its whole app',
     href: '/docs/portato#remote',
     detail:
-      "With Inference only, Work still edits files on your laptop while the bigger Mac runs the model. With Full control you use the bigger Mac's Portato and its folders.",
+      "With Engine only, Work still edits files on your laptop while the bigger Mac runs the model. With Full control you use the bigger Mac's Portato and its folders.",
   },
   {
     term: 'Its numbers, live',

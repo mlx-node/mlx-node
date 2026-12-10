@@ -1079,6 +1079,6 @@ describe('main/index.ts single-instance ownership and handoff invariants', () =>
     expect(relaunchBody).toContain('app.relaunch();');
 
     const exitBlockedLine = indexSource.slice(relaunchEnd, relaunchEnd + 220);
-    expect(exitBlockedLine).toContain('exitBlocked: () => preflightScanPending || pendingHandoffProbes > 0');
+    expect(exitBlockedLine).toContain('exitBlocked: () => pendingHandoffProbes > 0');
   });
 });

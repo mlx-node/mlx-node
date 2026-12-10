@@ -83,7 +83,7 @@ function rowBlocker(
     notice: { tone, text: sentence, action, secondary },
     panel: {
       title,
-      description: addition === '' ? sentence : `${sentence} ${addition}`,
+      description: addition === '' ? sentence : sentence === `${title}.` ? addition : `${sentence} ${addition}`,
       icon,
       action,
       secondary,
@@ -114,8 +114,16 @@ function blockedBy(failure: ChatFailure | null, mode: ChatMode, canInstall = tru
   }
 }
 
-/** Rows 1 to 7: the states of the transport, the agent and the engine that stop every message of a mode. */
-export function modeBlocker(connected: boolean, host: ChatHostState | null, mode: ChatMode): Blocker | null {
+/**
+ * Rows 1 to 7: the states of the transport, the agent and the engine that stop every message of a mode. `noModels`:
+ * this device has none on its disk, so starting its engine would not help.
+ */
+export function modeBlocker(
+  connected: boolean,
+  host: ChatHostState | null,
+  mode: ChatMode,
+  noModels = false,
+): Blocker | null {
   const b = CHAT.blockers;
   if (!connected) return { reason: b.reconnecting };
   if (host === null) return { reason: CHAT.startingTip };
@@ -141,7 +149,9 @@ export function modeBlocker(connected: boolean, host: ChatHostState | null, mode
   const state = host.modes[mode];
   if (state.state === 'blocked') return blockedBy(state.failure, mode, canInstall);
   if (state.state === 'failed') return rowBlocker(b['agent-failed'], 'danger', 'alert', 'restart');
-  if (host.inference === 'stopped') return rowBlocker(b['inference-stopped'], 'neutral', 'power', 'open-engine');
+  if (host.inference === 'stopped' && !noModels) {
+    return rowBlocker(b['inference-stopped'], 'neutral', 'power', 'open-engine');
+  }
   if (host.models.length === 0) return rowBlocker(b['no-models'], 'neutral', 'boxes', 'open-models');
   return null;
 }
@@ -204,6 +214,7 @@ export const BLOCKER_SENTENCES: Partial<Record<ChatFailureCode, string>> = {
   'agent-crashed': CHAT.outcomes['agent-crashed'],
   'engine-lost': CHAT.history.engineLost,
   'load-slow': CHAT.history.loadSlow,
+  'agent-busy': CHAT.history.agentBusy,
 };
 
 /** The page's own sentence for a folder the Control Panel refused, found by the server's fixed sentence. */
@@ -266,6 +277,8 @@ export function sendFailure(
       return { toast: e['conversation-busy'][0] };
     case 'folder-busy':
       return strip(e['folder-busy'], 'retry', 'warning');
+    case 'agent-busy':
+      return strip(e['agent-busy'], 'retry', 'warning');
     case 'slash-text':
       return strip(e['slash-text'], null);
     case 'keychain-unavailable':

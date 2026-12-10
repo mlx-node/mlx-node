@@ -14,6 +14,7 @@ import {
   isRemoteState,
   PQ_TLS_GROUP,
   REMOTE_CONNECT_CALL_MS,
+  REMOTE_ENGINE_START_WAIT_MS,
   type ActiveConnectionMode,
   type ActiveRemoteConnection,
   type AddManualServerRequest,
@@ -25,6 +26,15 @@ import {
   type DiscoveredPeer,
   type HostSharingMode,
   type IncomingPairRequest,
+  type ManagedCatalogBlocker,
+  type ManagedCatalogItem,
+  type ManagedCatalogResponse,
+  type ManagedCatalogUpdatesResponse,
+  type ManagedDownloadJob,
+  type ManagedDownloadsResponse,
+  type ManagedDownloadStartResponse,
+  type ManagedHostInfo,
+  type ManagedModelsResponse,
   type OutgoingPairRequest,
   type OutgoingPairStatus,
   type PairedClientDevice,
@@ -32,6 +42,7 @@ import {
   type PairingSessionInfo,
   type PairRequestStatus,
   type RemoteConnectionStatus,
+  type RemoteEngineOffReason,
   type RemoteFsEntry,
   type RemoteFsListResponse,
   type RemoteHostState,
@@ -54,6 +65,7 @@ export {
   deviceKindNoun,
   isRemoteState,
   PQ_TLS_GROUP,
+  REMOTE_ENGINE_START_WAIT_MS,
   type ActiveConnectionMode,
   type ActiveRemoteConnection,
   type AddManualServerRequest,
@@ -65,6 +77,15 @@ export {
   type DiscoveredPeer,
   type HostSharingMode,
   type IncomingPairRequest,
+  type ManagedCatalogBlocker,
+  type ManagedCatalogItem,
+  type ManagedCatalogResponse,
+  type ManagedCatalogUpdatesResponse,
+  type ManagedDownloadJob,
+  type ManagedDownloadsResponse,
+  type ManagedDownloadStartResponse,
+  type ManagedHostInfo,
+  type ManagedModelsResponse,
   type OutgoingPairRequest,
   type OutgoingPairStatus,
   type PairedClientDevice,
@@ -72,6 +93,7 @@ export {
   type PairingSessionInfo,
   type PairRequestStatus,
   type RemoteConnectionStatus,
+  type RemoteEngineOffReason,
   type RemoteFsEntry,
   type RemoteFsListResponse,
   type RemoteHostState,
@@ -125,7 +147,8 @@ function getFetchSnapshot(): GenerationState | null {
   return null;
 }
 
-function currentRemoteState(): RemoteState | null {
+/** The latest known remote state, for code outside React. */
+export function currentRemoteState(): RemoteState | null {
   if (!getTransportUp()) return null;
   const auth = getAuthoritativeSnapshot();
   if (auth !== null) return auth.state;

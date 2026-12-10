@@ -50,7 +50,7 @@ import {
 } from './agent/agent-host.js';
 import { findUserHooks } from './agent/auto.js';
 import type { EndpointReader, InferenceEndpoint } from './agent/endpoint.js';
-import { safeReader } from './agent/endpoint.js';
+import { isDecisionModel, safeReader } from './agent/endpoint.js';
 import { folderKey, NeverRules, neverNote } from './agent/never-rules.js';
 import {
   HOST_START_FAMILIES,
@@ -399,10 +399,6 @@ function reachedAgent(result: TurnResult): boolean {
     outcome !== 'agent-crashed' &&
     outcome !== 'no-model'
   );
-}
-
-function isDecisionModel(model: InferenceEndpoint['models'][number]): boolean {
-  return model.kind === 'decision' || model.modelType === 'clairic' || model.modelType === 'clef';
 }
 
 /** Where the agent binary comes from, for the host state and for each spawn. */
@@ -3200,13 +3196,9 @@ export class ChatService {
     if (host.isHot(id)) {
       await host.setModel(id, modelId);
     } else {
-      const endpoint = await this.endpoint();
+      const offered = await host.offers(modelId);
       if (this.deleting.has(id)) throw chatRouteError('conversation-busy');
-      const available =
-        host.models()?.map((m) => m.modelId) ??
-        endpoint?.models.filter((m) => !isDecisionModel(m)).map((m) => m.name) ??
-        [];
-      if (!available.includes(modelId)) throw chatRouteError('model-unavailable');
+      if (!offered) throw chatRouteError('model-unavailable');
     }
     if (modelId !== conversation.info.modelId) {
       if (!conversation.hasBase()) await this.loadBase(conversation);
@@ -3473,6 +3465,12 @@ export class ChatService {
   onRuntimeEvent(): void {
     void this.hosts.chat.checkEndpoint();
     void this.hosts.work.checkEndpoint();
+    this.scheduleState();
+  }
+
+  /** The local engine serves a new list: pages get it at once, and a model replaced on disk its new size. */
+  modelsChanged(): void {
+    this.sizes.clear();
     this.scheduleState();
   }
 

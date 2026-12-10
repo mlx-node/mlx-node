@@ -3,6 +3,7 @@ import { type ReactElement, useEffect, useState } from 'react';
 
 import { DrawnCheck } from '../components/arc-x/drawn-check/drawn-check';
 import { StageSwap } from '../components/arc-x/stage-swap/stage-swap';
+import { SwapText } from '../components/arc-x/swap-text/swap-text';
 import { Button } from '../components/arc/button/button';
 import { Dialog, DialogContent } from '../components/arc/dialog/dialog';
 import SegmentedControl, { type Segment } from '../components/arc/segmented-control/segmented-control';
@@ -26,8 +27,13 @@ const STAGE_ORDER: Record<Stage, number> = { ask: 0, pin: 1, done: 2, ended: 2 }
 
 const ACCESS_OPTIONS: Segment[] = [
   { value: 'control', label: 'Full control' },
-  { value: 'inference', label: 'Inference only' },
+  { value: 'inference', label: 'Engine only' },
 ];
+
+const ACCESS_NOTE: Record<RemoteScope, string> = {
+  control: 'Everything in this Portato: chats, files and models.',
+  inference: 'Runs and downloads models, starts and stops the engine. No chats or files.',
+};
 
 /** The done stage closes by itself after this long. */
 const DONE_CLOSE_MS = 2500;
@@ -215,6 +221,9 @@ export function PairRequestDialog(): ReactElement | null {
             )}
           </div>
         </div>
+        <p className={styles.accessNote}>
+          <SwapText text={ACCESS_NOTE[grant]} />
+        </p>
         <div className={styles.footer}>
           <Button
             type="button"

@@ -1,18 +1,23 @@
-import { useEffect, useMemo, useState, type ReactElement } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import { useSearchParams } from 'react-router-dom';
 
+import { ButtonLink } from '../components/arc-x/button-link/button-link';
 import { CompactField } from '../components/arc-x/compact-field/compact-field';
 import { Badge } from '../components/arc/badge/badge';
 import { EmptyState } from '../components/arc/empty-state/empty-state';
 import SegmentedControl from '../components/arc/segmented-control/segmented-control';
 import { Select } from '../components/arc/select/select';
+import { StartHostEngineButton } from '../components/host-engine-button';
+import { fill } from '../lib/chat-strings';
+import { ENGINE } from '../lib/engine-strings';
 import { engineSummary, governorAlertKind, HOST_WORD, pickProcess, procKeyOf, seriesStarts } from '../lib/engine-view';
 import { useHeld } from '../lib/held';
 import { useHost } from '../lib/host';
 import { useDataVersion, useRuntimeLive } from '../lib/live';
 import { useLiveHistory } from '../lib/live-history';
 import { ENGINE_RANGE_OPTIONS, engineRange, isEngineRangeKey, type EngineRangeKey } from '../lib/range';
-import { activeHostName, useRemoteSnapshot, type ActiveRemoteConnection } from '../lib/remote';
+import { activeHostName, useRemoteSnapshot, type ManagedHostInfo, type RemoteState } from '../lib/remote';
+import { errorReason, hostApiPath, useHostEngineAction, useHostEngineOff } from '../lib/remote-engine';
 import type { ModelsResponse, RuntimeSeries } from '../lib/types';
 import { LIVE_REFETCH_FAST_MS, useJson } from '../lib/use-api';
 import { Page, PageHeader } from '../shell/page';
@@ -21,6 +26,7 @@ import { useUnload } from './chat/use-unload';
 import { useEngineControl } from './engine/engine-control';
 import { FlightSection } from './engine/flight-section';
 import { HistorySection } from './engine/history-section';
+import { HostEngineControl } from './engine/host-engine-control';
 import { ModelsSection } from './engine/models-section';
 import { NowTicker, RateAndMemory } from './engine/now-section';
 import { PoolSection } from './engine/pool-section';
@@ -28,15 +34,39 @@ import { MemoryPressureAlert, StatusAlert, StatusBadge, SupervisorPanel } from '
 
 const SUMMARY_EVERY_MS = 10_000;
 
+/** What the paired host `hostId` says of itself, read again whenever the Remote Engine changes; null for no host. */
+function useManagedHost(
+  hostId: string | null,
+  remote: RemoteState | null,
+): { control: boolean; tooOld: boolean } | null {
+  // With no host to ask this is the read `useHost` shares.
+  const info = useJson<ManagedHostInfo>(hostId === null ? '/host' : hostApiPath(hostId, 'host'));
+  const state = `${remote?.active.status ?? ''}:${remote?.active.engineOff ?? ''}`;
+  const seen = useRef(state);
+  const { reload } = info;
+  useEffect(() => {
+    if (seen.current === state) return;
+    seen.current = state;
+    if (hostId !== null) reload();
+  }, [state, hostId, reload]);
+  if (hostId === null) return null;
+  return {
+    control: info.data?.engineControl === true,
+    tooOld: info.data === undefined && errorReason(info.error) === 'host-too-old',
+  };
+}
+
 function EngineContent({
-  remoteEngine,
+  remote,
   remoteHostLabel,
   remoteHostKind,
 }: {
-  remoteEngine: ActiveRemoteConnection | null;
+  /** The state of the Remote Engine in use; null on this device's own engine. */
+  remote: RemoteState | null;
   remoteHostLabel: string | null;
   remoteHostKind: 'portato' | 'mlx-serve' | null;
 }): ReactElement {
+  const remoteEngine = remote?.active ?? null;
   const [params, setSearch] = useSearchParams();
   const live = useRuntimeLive();
   const unload = useUnload(useChatHost().state);
@@ -80,8 +110,18 @@ function EngineContent({
   const process = pickProcess(live, pid);
   const choices = (live?.processes ?? []).filter((item) => item.status !== 'dead');
   const procKey = process === null ? null : procKeyOf(process);
-  const engine = useEngineControl(live, process, useHost().data?.engineControl === true);
-  const change = engine.kind === 'starting' || engine.kind === 'stopping' ? engine.kind : undefined;
+  const self = useHost();
+  const engine = useEngineControl(live, process, remote === null && self.data?.engineControl === true);
+  const managed = useManagedHost(remoteHostKind === 'portato' ? (remoteEngine?.hostId ?? null) : null, remote);
+  const hostAction = useHostEngineAction(remote);
+  const off = useHostEngineOff(remote);
+  const noModels = remote === null && locals.data?.models.length === 0;
+  const change =
+    hostAction === 'stop'
+      ? 'stopping'
+      : engine.kind === 'starting' || engine.kind === 'stopping'
+        ? engine.kind
+        : undefined;
 
   const [summary, setSummary] = useState<{ text: string; at: number; status: string | null }>({
     text: '',
@@ -126,7 +166,7 @@ function EngineContent({
       <PageHeader
         title="Engine"
         description="The inference process, live."
-        meta={<StatusBadge status={live?.status} change={change} />}
+        meta={<StatusBadge status={off?.status ?? live?.status} change={change} />}
         controls={
           choices.length >= 2 ? (
             <CompactField>
@@ -144,18 +184,49 @@ function EngineContent({
           ) : undefined
         }
         actions={
-          engine.button ??
-          (remoteHostLabel !== null ? <Badge size="sm" tone="info">{`Remote · ${remoteHostLabel}`}</Badge> : undefined)
+          remote === null || remoteHostLabel === null ? (
+            (engine.button ?? undefined)
+          ) : (
+            <>
+              <Badge size="sm" tone="info">{`Remote · ${remoteHostLabel}`}</Badge>
+              {managed?.control === true ? <HostEngineControl remote={remote} live={live} /> : null}
+            </>
+          )
         }
       />
       <p className="sr-only" aria-live="polite">
         {summary.text}
       </p>
-      <StatusAlert live={live} process={process} />
+      {off === null ? <StatusAlert live={live} process={process} /> : null}
       <MemoryPressureAlert process={process} />
-      {live !== undefined && process === null ? (
+      {remote !== null && off !== null ? (
+        <EmptyState
+          title={off.words.title}
+          description={managed?.tooOld === true ? ENGINE.host.tooOldHere : off.words.body}
+          action={
+            managed?.tooOld === true || managed?.control === true ? undefined : (
+              <StartHostEngineButton remote={remote} variant="secondary" />
+            )
+          }
+        />
+      ) : live !== undefined && process === null ? (
         remoteEngine === null || remoteHostLabel === null ? (
-          <EmptyState title="Inference is not running" description="Live status appears here when the engine starts." />
+          noModels ? (
+            <EmptyState
+              title={ENGINE.noModels.title}
+              description={ENGINE.noModels.body}
+              action={
+                <ButtonLink to="/models" size="sm">
+                  {ENGINE.noModels.open}
+                </ButtonLink>
+              }
+            />
+          ) : (
+            <EmptyState
+              title="Inference is not running"
+              description="Live status appears here when the engine starts."
+            />
+          )
         ) : live.status === 'starting' || remoteEngine.status === 'connecting' ? (
           <EmptyState title={`Connecting to ${remoteHostLabel}…`} description="Waiting for the remote engine status." />
         ) : live.status === 'unresponsive' ||
@@ -167,7 +238,7 @@ function EngineContent({
           />
         ) : (
           <EmptyState
-            title={`Inference is not running on ${remoteHostLabel}`}
+            title={fill(ENGINE.host.off['engine-stopped'].title, { host: remoteHostLabel })}
             description={`Start the engine on ${remoteHostLabel} to see live metrics here.`}
           />
         )
@@ -184,6 +255,7 @@ function EngineContent({
                 locals={locals.data?.models}
                 modelUrl={modelUrl}
                 unload={process.host === 'desktop' ? unload.control : undefined}
+                noModels={noModels}
               />
             </>
           )}
@@ -216,18 +288,19 @@ function EngineContent({
 
 export default function Engine(): ReactElement {
   const remote = useRemoteSnapshot();
-  const remoteEngine = remote?.active.mode === 'remote-engine' ? remote.active : null;
-  const remoteHostLabel = remoteEngine === null || remote === null ? null : activeHostName(remote);
+  const inUse = remote?.active.mode === 'remote-engine' ? remote : null;
+  const remoteEngine = inUse?.active ?? null;
+  const remoteHostLabel = inUse === null ? null : activeHostName(inUse);
   const remoteHostKind =
     remoteEngine === null
       ? null
-      : (remote?.savedHosts.find((host) => host.hostId === remoteEngine.hostId)?.kind ?? 'portato');
+      : (inUse?.savedHosts.find((host) => host.hostId === remoteEngine.hostId)?.kind ?? 'portato');
   const engineSourceKey = remoteEngine === null ? 'local' : `remote-engine:${remoteEngine.hostId ?? ''}`;
 
   return (
     <EngineContent
       key={engineSourceKey}
-      remoteEngine={remoteEngine}
+      remote={inUse}
       remoteHostLabel={remoteHostLabel}
       remoteHostKind={remoteHostKind}
     />

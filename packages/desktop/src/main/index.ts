@@ -23,9 +23,8 @@ import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 
 import type { RemoteActionRequest, RemoteState } from '@mlx-node/dashboard';
-import { discoverLocalChatModels } from '@mlx-node/lm/model-discovery';
 import { engineEnvFor, LAUNCHER_ENGINE_POLICY } from '@mlx-node/server/host/env-policy';
-import { resolveMlxNodeHome, resolveModelsDirAsync } from '@mlx-node/server/host/paths';
+import { resolveMlxNodeHome } from '@mlx-node/server/host/paths';
 import {
   app,
   autoUpdater,
@@ -51,6 +50,7 @@ import { GOOGLE_CLIENT_FILE, googleClientEnv, parseGoogleClientFile } from '../g
 import { INTEGRATION_VERSION_ENV } from '../onepassword/protocol.js';
 import { createPanelLedger, ledgerFileName, sweepLedger, type PanelLedger } from '../panel-ledger.js';
 import { deviceKindNoun } from '../remote/device-kind.js';
+import { engineOffOf } from '../remote/manage.js';
 import { createRemoteManager, type RemoteManager } from '../remote/manager.js';
 import { createSafeStorageSecretBox } from '../remote/store.js';
 import {
@@ -60,7 +60,6 @@ import {
   type AgentUpdateCheck,
   type AgentUpdater,
 } from './agent-updates.js';
-import { decideAutoStart } from './auto-start.js';
 import { bindMainPort, createControlPanelBroker, type ControlPanelBroker } from './broker.js';
 import { buildControlPanelEnv, onePasswordHelperEnv, sidecarEnvOverrides } from './child-env.js';
 import { electronBrokerDeps } from './control-panel-child.js';
@@ -168,13 +167,6 @@ const launchVisibility = createLaunchVisibility();
  * force-quit from.
  */
 let quitting = false;
-
-/**
- * The auto-start preflight's models-dir scan, while it has not settled. A scan of
- * a removable volume blocks inside `open()` while macOS holds a privacy prompt
- * for the app, and the quit then waits on it forever.
- */
-let preflightScanPending = false;
 
 /** Single-flight guard covering both async target validation and the handoff dialog. */
 let handoffInFlight = false;
@@ -541,7 +533,7 @@ function wire(): void {
         }
       },
       quit: () => app.quit(),
-      exitBlocked: () => preflightScanPending || pendingHandoffProbes > 0,
+      exitBlocked: () => pendingHandoffProbes > 0,
       // Children and settings are drained by now; SIGKILL is the one exit that
       // does not wait for the stuck request.
       forceExit: () => process.kill(process.pid, 'SIGKILL'),
@@ -968,6 +960,7 @@ async function bootstrap(): Promise<void> {
       }
       return { url: snap.url, authToken };
     },
+    getEngineState: () => engineOffOf(supervisor?.snapshot().state ?? 'stopped'),
     openHostControlPort: async () => {
       if (quitting || broker === null) return null;
       const port = await broker.openRemotePort();
@@ -995,9 +988,7 @@ async function bootstrap(): Promise<void> {
         await supervisor?.stop().catch(reportInferenceFailure);
         return;
       }
-      if (!quitting && !smoke && settings.autoStartInference && supervisor?.snapshot().state === 'stopped') {
-        runLocalInferenceAutoStart();
-      }
+      if (supervisor?.snapshot().state === 'stopped') autoStartInference();
     },
     onHostSharingChange: (running) => {
       setHostPowerSaveBlocked(running && !quitting);
@@ -1133,19 +1124,7 @@ async function bootstrap(): Promise<void> {
   }
   if (quitting) return;
 
-  // Auto-start is gated on there being something to serve: a fresh install
-  // has no models, and forking INFERENCE there is a guaranteed
-  // NoModelsDiscoveredError exit — see auto-start.ts. `quitting` is re-checked
-  // inside the callback: discovery can outlive a quit that started after it.
-  // When the setting is off — or when Mode 2 Remote Engine was auto-resumed —
-  // the pre-flight is skipped outright.
-  if (remoteManager.getState().active.mode === 'remote-engine') {
-    console.log('[mlx] inference auto-start skipped: Remote Engine mode is active');
-  } else if (!settings.autoStartInference) {
-    console.log(`[mlx] inference auto-start: ${decideAutoStart({ enabled: false, modelCount: null }).reason}`);
-  } else {
-    runLocalInferenceAutoStart();
-  }
+  autoStartInference();
   // Materialise defaults whenever there was no usable file. Otherwise settings
   // exist only in memory until the user happens to move the window or toggle a
   // preference, and a crash before then silently loses the recovered state.
@@ -1154,61 +1133,11 @@ async function bootstrap(): Promise<void> {
   if (loaded.source === 'missing' || loaded.source === 'corrupt') scheduleSave();
 }
 
-function runLocalInferenceAutoStart(): void {
-  if (preflightScanPending) return;
-  // All of the preflight's filesystem work is async — `resolveModelsDirAsync`
-  // rather than the sync `resolveModelsDir`, and the now-async discovery —
-  // because every sync read on MAIN is an event-loop stall. The scan is
-  // DEADLINED too: a stalled network/FUSE mount would leave readdir pending
-  // forever, so neither then nor catch would ever run and auto-start would
-  // silently stay off for the whole launch. A throw or the deadline both
-  // collapse to "couldn't look" (modelCount null), which fails open — the
-  // sidecar's own discovery is authoritative.
-  const AUTO_START_PREFLIGHT_DEADLINE_MS = 10_000;
-  const AUTO_START_TIMED_OUT = 'timed-out';
-  void Promise.resolve()
-    .then(async (): Promise<number | null> => {
-      let incomplete = false;
-      const scan = (async () => {
-        const modelsDir = await resolveModelsDirAsync(settings.modelsDir ?? undefined);
-        return discoverLocalChatModels(modelsDir, {
-          includeDecisions: true,
-          onEntryFailure: () => {
-            incomplete = true;
-          },
-        });
-      })();
-      preflightScanPending = true;
-      const settle = (): void => {
-        preflightScanPending = false;
-      };
-      void scan.then(settle, settle);
-      const models = await Promise.race([
-        scan,
-        new Promise<typeof AUTO_START_TIMED_OUT>((resolve) =>
-          setTimeout(() => resolve(AUTO_START_TIMED_OUT), AUTO_START_PREFLIGHT_DEADLINE_MS),
-        ),
-      ]);
-      if (models === AUTO_START_TIMED_OUT) return null;
-      // An incomplete scan's empty result is not "no models": report it like
-      // a discovery error so the decision fails open and the sidecar stays
-      // authoritative.
-      return models.length > 0 ? models.length : incomplete ? null : 0;
-    })
-    .then((modelCount) => {
-      const decision = decideAutoStart({ enabled: true, modelCount });
-      console.log(`[mlx] inference auto-start: ${decision.reason}`);
-      if (!decision.start || quitting || supervisor === null) return;
-      if (remoteManager?.getState().active.mode === 'remote-engine') return;
-      void supervisor.start().catch(reportInferenceFailure);
-    })
-    .catch((error: unknown) => {
-      const decision = decideAutoStart({ enabled: true, modelCount: null });
-      console.error(`[mlx] inference auto-start: ${decision.reason}:`, error);
-      if (!decision.start || quitting || supervisor === null) return;
-      if (remoteManager?.getState().active.mode === 'remote-engine') return;
-      void supervisor.start().catch(reportInferenceFailure);
-    });
+/** The engine starts with or without a model. Not in a smoke run: it proves the app starts, and maps no addon. */
+function autoStartInference(): void {
+  if (quitting || isSmokeRun() || !settings.autoStartInference || supervisor === null) return;
+  if (remoteManager?.getState().active.mode === 'remote-engine') return;
+  void supervisor.start().catch(reportInferenceFailure);
 }
 
 function setHostPowerSaveBlocked(active: boolean): void {

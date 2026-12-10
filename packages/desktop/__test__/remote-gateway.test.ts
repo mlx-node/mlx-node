@@ -15,6 +15,7 @@ import {
   isRemoteState,
   type DeviceKind,
   type HostSharingMode,
+  type RemoteHostApiRequest,
   type RemoteScope,
   type RemoteState,
   type SavedRemoteHost,
@@ -35,12 +36,14 @@ import {
   pingRemoteHost,
   pollRemotePairRequest,
   RemoteGatewayHttpError,
+  requestManagedHost,
   requestOverPqTls,
   requestRemotePairing,
   type InferenceTarget,
   type RemoteGateway,
   type RemotePairRequestTarget,
 } from '../src/remote/gateway.js';
+import type { HostControlOutcome, HostEngineOff } from '../src/remote/manage.js';
 import {
   computePairingPinProof,
   createPqTlsClientOptions,
@@ -158,6 +161,8 @@ async function createHostFixture(opts?: {
   onConnectionsChange?: (ids: ReadonlySet<string>, count: number) => void;
   getDeviceKind?: () => DeviceKind;
   getRelay?: () => RelayEndpoint | null;
+  getEngineState?: () => HostEngineOff;
+  callRuntime?: (request: RemoteHostApiRequest, stillAllowed: () => boolean) => Promise<HostControlOutcome>;
 }): Promise<{
   dir: string;
   identity: HostIdentity;
@@ -196,6 +201,8 @@ async function createHostFixture(opts?: {
     wsOptions: NO_KEEPALIVE,
     ...(opts?.getDeviceKind !== undefined ? { getDeviceKind: opts.getDeviceKind } : {}),
     ...(opts?.getRelay !== undefined ? { getRelay: opts.getRelay } : {}),
+    ...(opts?.getEngineState !== undefined ? { getEngineState: opts.getEngineState } : {}),
+    ...(opts?.callRuntime !== undefined ? { callRuntime: opts.callRuntime } : {}),
   });
 
   const { port } = await gateway.start();
@@ -3383,5 +3390,605 @@ describe("a host's device kind", () => {
     config.savedHosts[0]!.deviceKind = 'jetson';
     await writeFile(configPath, JSON.stringify(config));
     expect((await openRemoteStore({ dir, secretBox })).getSavedHost(saved.hostId)?.deviceKind).toBe('device');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// /remote/manage/*: engine start and stop, models and downloads of this host
+// ---------------------------------------------------------------------------
+
+const JOB_ID = '3f1f4c1e-8a0e-4a52-9b57-0d4f3c0f7a11';
+
+type HostFixture = Awaited<ReturnType<typeof createHostFixture>>;
+
+async function pairDevice(
+  host: HostFixture,
+  scope: RemoteScope = 'inference',
+  deviceName = 'MacBook Air',
+): Promise<{ deviceId: string; deviceToken: string }> {
+  const session = host.store.startPairing(pairingStartOptions(host, scope));
+  return await pairWithRemoteHost({
+    host: '127.0.0.1',
+    port: host.port,
+    pin: session.pin,
+    deviceName,
+    scope,
+    expectedShortCode: session.shortCode,
+  });
+}
+
+/** `path` goes out as written: Node's client neither decodes nor normalizes it. */
+async function callManage(
+  host: HostFixture,
+  token: string | null,
+  method: string,
+  path: string,
+  body?: string,
+): Promise<{ status: number; body: Record<string, unknown>; text: string }> {
+  const res = await requestOverPqTls({
+    host: '127.0.0.1',
+    port: host.port,
+    method,
+    path,
+    ...(token !== null ? { headers: { authorization: `Bearer ${token}` } } : {}),
+    ...(body !== undefined ? { body } : {}),
+    expectedFingerprint256: host.identity.certFingerprint256,
+  });
+  const text = res.body.toString('utf8');
+  return { status: res.statusCode, body: text === '' ? {} : (JSON.parse(text) as Record<string, unknown>), text };
+}
+
+/** Sends `head` byte for byte and resolves with everything the host answers until it closes. */
+async function sendRaw(host: HostFixture, head: string): Promise<string> {
+  const { socket } = await openVerifiedPqTlsSocket({
+    host: '127.0.0.1',
+    port: host.port,
+    expectedFingerprint256: host.identity.certFingerprint256,
+  });
+  cleanups.push(() => {
+    socket.destroy();
+  });
+  return await new Promise<string>((resolve) => {
+    let text = '';
+    socket.on('data', (chunk: Buffer) => {
+      text += chunk.toString('utf8');
+    });
+    socket.on('error', () => {});
+    socket.once('close', () => resolve(text));
+    socket.write(head);
+  });
+}
+
+function runtimeReply(request: RemoteHostApiRequest): unknown {
+  switch (request.path) {
+    case 'host':
+      return { totalMemBytes: 8, diskFreeBytes: 4, platform: 'darwin', engineControl: true };
+    case 'models':
+      return { dir: '/Users/ada/models', models: [], companions: [], warnings: [] };
+    case 'catalog':
+    case 'catalog/updates':
+      return { items: [] };
+    case 'engine/start':
+      return { requested: 'start' };
+    case 'engine/stop':
+      return { requested: 'stop' };
+    case 'downloads':
+      return request.method === 'GET' ? { jobs: [] } : { id: JOB_ID, slug: 'qwen', repo: 'org/repo', kind: 'install' };
+    default:
+      return { cancelled: true, id: JOB_ID };
+  }
+}
+
+function answering(calls: RemoteHostApiRequest[]): (request: RemoteHostApiRequest) => Promise<HostControlOutcome> {
+  return async (request) => {
+    calls.push(request);
+    const status = request.method === 'POST' && request.path === 'downloads' ? 202 : 200;
+    return { kind: 'answered', response: { ok: true, status, body: runtimeReply(request) } };
+  };
+}
+
+describe('Remote host management for paired devices', () => {
+  it("does not pass on the engine's own refresh route", async () => {
+    const host = await createHostFixture({ initialMode: 'control', callRuntime: answering([]) });
+    const { deviceToken } = await pairDevice(host, 'control');
+    expect((await callManage(host, deviceToken, 'POST', '/v1/models/refresh')).status).toBe(404);
+  });
+
+  it('serves the nine calls to a device of either scope', async () => {
+    for (const scope of ['inference', 'control'] as const) {
+      const calls: RemoteHostApiRequest[] = [];
+      const host = await createHostFixture({
+        initialMode: scope,
+        callRuntime: answering(calls),
+        getEngineState: () => 'stopped',
+      });
+      const { deviceToken } = await pairDevice(host, scope);
+
+      expect(await callManage(host, deviceToken, 'GET', '/remote/manage/host')).toMatchObject({
+        status: 200,
+        body: { totalMemBytes: 8, engineControl: true, engine: 'stopped' },
+      });
+      expect((await callManage(host, deviceToken, 'GET', '/remote/manage/models')).body).toEqual({
+        models: [],
+        companions: [],
+        warnings: [],
+      });
+      expect((await callManage(host, deviceToken, 'GET', '/remote/manage/catalog')).status).toBe(200);
+      expect((await callManage(host, deviceToken, 'GET', '/remote/manage/catalog/updates')).status).toBe(200);
+      expect((await callManage(host, deviceToken, 'GET', '/remote/manage/downloads')).body).toEqual({ jobs: [] });
+      expect(
+        await callManage(host, deviceToken, 'POST', '/remote/manage/downloads', JSON.stringify({ slug: 'qwen' })),
+      ).toMatchObject({ status: 202, body: { id: JOB_ID, slug: 'qwen', repo: 'org/repo', kind: 'install' } });
+      expect((await callManage(host, deviceToken, 'DELETE', `/remote/manage/downloads/${JOB_ID}`)).body).toEqual({
+        cancelled: true,
+        id: JOB_ID,
+      });
+      expect((await callManage(host, deviceToken, 'POST', '/remote/manage/engine/start')).body).toEqual({
+        requested: 'start',
+      });
+      expect((await callManage(host, deviceToken, 'POST', '/remote/manage/engine/stop')).body).toEqual({
+        requested: 'stop',
+      });
+
+      expect(calls).toEqual([
+        { method: 'GET', path: 'host' },
+        { method: 'GET', path: 'models' },
+        { method: 'GET', path: 'catalog' },
+        { method: 'GET', path: 'catalog/updates' },
+        { method: 'GET', path: 'downloads' },
+        { method: 'POST', path: 'downloads', body: { slug: 'qwen' } },
+        { method: 'DELETE', path: `downloads/${JOB_ID}` },
+        { method: 'POST', path: 'engine/start' },
+        { method: 'POST', path: 'engine/stop' },
+      ]);
+    }
+  });
+
+  it('refuses a caller without a live token and every call while sharing is off, before anything reaches the runtime', async () => {
+    const calls: RemoteHostApiRequest[] = [];
+    const host = await createHostFixture({ initialMode: 'inference', callRuntime: answering(calls) });
+    const { deviceId, deviceToken } = await pairDevice(host);
+
+    for (const token of [null, 'not-a-token']) {
+      for (const [method, path] of [
+        ['GET', '/remote/manage/models'],
+        ['POST', '/remote/manage/engine/stop'],
+        ['GET', '/remote/manage/no-such-route'],
+      ] as const) {
+        expect(await callManage(host, token, method, path)).toMatchObject({
+          status: 401,
+          body: { error: { type: 'unauthorized' } },
+        });
+      }
+    }
+
+    host.setMode('off');
+    for (const token of [deviceToken, null]) {
+      expect(await callManage(host, token, 'POST', '/remote/manage/engine/start')).toMatchObject({
+        status: 403,
+        body: { error: { type: 'sharing_disabled' } },
+      });
+    }
+    host.setMode('inference');
+
+    await host.store.revokeDevice(deviceId);
+    expect((await callManage(host, deviceToken, 'GET', '/remote/manage/host')).status).toBe(401);
+    expect(calls).toEqual([]);
+  });
+
+  it('finds nothing at a path that only a normalizer or a decoder would read as a listed one', async () => {
+    const calls: RemoteHostApiRequest[] = [];
+    const host = await createHostFixture({ initialMode: 'control', callRuntime: answering(calls) });
+    const { deviceToken } = await pairDevice(host, 'control');
+
+    for (const path of [
+      '/remote/manage/',
+      '/remote/manage',
+      '/remote/manage/host/',
+      '/remote/manage/host?x=1',
+      '/remote/manage/%68ost',
+      '/remote/manage/./host',
+      '/remote/manage/x/../host',
+      '/remote/manage/x/%2e%2e/host',
+      '/remote/manage/catalog%2Fupdates',
+      '/remote/manage//host',
+      '/remote/./manage/host',
+      '/remote/%2e/manage/host',
+      '/remote/x/../manage/host',
+      '/v1/../remote/manage/host',
+      '/Remote/manage/host',
+      '/remote%2Fmanage/host',
+      '/remote/manage\\host',
+      '/remote/manage/models/qwen',
+      '/remote/manage/sessions',
+      '/remote/manage/api/models',
+      '/remote/manage/../api/models',
+      '/remote/manage/runtime/live',
+      '/remote/manage/downloads/adopt-plan/x',
+      `/remote/manage/downloads/${JOB_ID}/events`,
+      '/remote/manage/downloads/..%2Fmodels',
+    ]) {
+      const answer = await callManage(host, deviceToken, 'GET', path);
+      expect(answer.status, path).toBe(404);
+      expect(answer.body, path).toMatchObject({ error: { type: 'not_found' } });
+    }
+
+    for (const [method, path] of [
+      ['DELETE', '/remote/manage/models'],
+      ['PUT', '/remote/manage/downloads'],
+      ['HEAD', '/remote/manage/host'],
+      ['GET', '/remote/manage/engine/start'],
+      ['POST', '/remote/manage/downloads/adopt-plan'],
+    ] as const) {
+      expect((await callManage(host, deviceToken, method, path)).status, `${method} ${path}`).toBe(405);
+    }
+
+    // Methods are case-sensitive, and the parser refuses one it does not know.
+    const lower = await sendRaw(
+      host,
+      `get /remote/manage/host HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${deviceToken}\r\n\r\n`,
+    );
+    expect(lower).not.toContain(' 200 ');
+    expect(calls).toEqual([]);
+  });
+
+  it('takes exactly { slug } for a download and no body anywhere else', async () => {
+    const calls: RemoteHostApiRequest[] = [];
+    const host = await createHostFixture({ initialMode: 'inference', callRuntime: answering(calls) });
+    const { deviceToken } = await pairDevice(host);
+    const post = (body?: string) => callManage(host, deviceToken, 'POST', '/remote/manage/downloads', body);
+
+    for (const body of [
+      undefined,
+      '',
+      'not json',
+      '[]',
+      '"qwen"',
+      '{}',
+      '{"slug":""}',
+      '{"slug":7}',
+      '{"slug":"qwen","locate":"x"}',
+      '{"slug":"qwen","replaceBlocker":{"kind":"directory"}}',
+      `{"slug":"qwen","adopt":"${'f'.repeat(64)}"}`,
+      '{"slug":"qwen","__proto__":{"adopt":"x"}}',
+    ]) {
+      expect(await post(body), String(body)).toMatchObject({
+        status: 400,
+        body: { error: { type: 'invalid_request' } },
+      });
+    }
+    expect(await post(JSON.stringify({ slug: 'q'.repeat(5_000) }))).toMatchObject({
+      status: 413,
+      body: { error: { type: 'payload_too_large' } },
+    });
+
+    for (const [method, path] of [
+      ['POST', '/remote/manage/engine/start'],
+      ['POST', '/remote/manage/engine/stop'],
+      ['DELETE', `/remote/manage/downloads/${JOB_ID}`],
+      ['GET', '/remote/manage/models'],
+    ] as const) {
+      expect((await callManage(host, deviceToken, method, path, '{}')).status, `${method} ${path}`).toBe(400);
+    }
+    const chunked = await sendRaw(
+      host,
+      `POST /remote/manage/engine/stop HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${deviceToken}\r\n` +
+        'Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n',
+    );
+    expect(chunked).toContain('HTTP/1.1 400');
+    expect(calls).toEqual([]);
+  });
+
+  it('makes no change for a device removed, or a mode switched off, while its body was on the way', async () => {
+    const calls: RemoteHostApiRequest[] = [];
+    const host = await createHostFixture({ initialMode: 'inference', callRuntime: answering(calls) });
+    const body = JSON.stringify({ slug: 'qwen' });
+
+    const startSlowly = async (token: string): Promise<{ finish: () => void; answer: Promise<string> }> => {
+      const { socket } = await openVerifiedPqTlsSocket({
+        host: '127.0.0.1',
+        port: host.port,
+        expectedFingerprint256: host.identity.certFingerprint256,
+      });
+      cleanups.push(() => {
+        socket.destroy();
+      });
+      const answer = new Promise<string>((resolve) => {
+        socket.once('data', (chunk: Buffer) => resolve(chunk.toString('utf8')));
+        socket.on('error', () => {});
+        socket.once('close', () => resolve(''));
+      });
+      const seen = vi.spyOn(host.store, 'authenticateDevice');
+      socket.write(
+        `POST /remote/manage/downloads HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${token}\r\n` +
+          `Content-Length: ${String(body.length)}\r\n\r\n${body.slice(0, 4)}`,
+      );
+      await until(() => seen.mock.calls.length > 0, 'the request headers');
+      seen.mockRestore();
+      return { finish: () => socket.write(body.slice(4)), answer };
+    };
+
+    const revoked = await pairDevice(host);
+    const first = await startSlowly(revoked.deviceToken);
+    await host.store.revokeDevice(revoked.deviceId);
+    first.finish();
+    expect(await first.answer).toContain('HTTP/1.1 401');
+
+    const kept = await pairDevice(host);
+    const second = await startSlowly(kept.deviceToken);
+    host.setMode('off');
+    second.finish();
+    expect(await second.answer).toContain('HTTP/1.1 403');
+    expect(calls).toEqual([]);
+  });
+
+  it('holds back a start that waits for the runtime once the device gave the call up', async () => {
+    let allowed: (() => boolean) | null = null;
+    const host = await createHostFixture({
+      initialMode: 'inference',
+      callRuntime: (_request, stillAllowed) => {
+        allowed = stillAllowed;
+        return new Promise(() => {});
+      },
+    });
+    const { deviceToken } = await pairDevice(host);
+    const { socket } = await openVerifiedPqTlsSocket({
+      host: '127.0.0.1',
+      port: host.port,
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    socket.on('error', () => {});
+    socket.write(
+      `POST /remote/manage/engine/start HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${deviceToken}\r\nContent-Length: 0\r\n\r\n`,
+    );
+    await until(() => allowed !== null, 'the runtime call');
+    expect(allowed!()).toBe(true);
+    socket.destroy();
+    await until(() => !allowed!(), 'the closed call');
+  });
+
+  it('keeps the answer from a device removed, or a mode switched off, while the runtime worked', async () => {
+    let release: ((outcome: HostControlOutcome) => void) | null = null;
+    const host = await createHostFixture({
+      initialMode: 'inference',
+      callRuntime: () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    });
+    const done = (): void => {
+      release?.({
+        kind: 'answered',
+        response: { ok: true, status: 200, body: { models: [], companions: [], warnings: [], dir: '/Users/ada' } },
+      });
+      release = null;
+    };
+
+    const revoked = await pairDevice(host);
+    const first = callManage(host, revoked.deviceToken, 'GET', '/remote/manage/models');
+    await until(() => release !== null, 'the runtime call');
+    await host.store.revokeDevice(revoked.deviceId);
+    done();
+    expect(await first).toMatchObject({ status: 401, body: { error: { type: 'unauthorized' } } });
+
+    const kept = await pairDevice(host);
+    const second = callManage(host, kept.deviceToken, 'GET', '/remote/manage/models');
+    await until(() => release !== null, 'the runtime call');
+    host.setMode('off');
+    done();
+    expect(await second).toMatchObject({ status: 403, body: { error: { type: 'sharing_disabled' } } });
+  });
+
+  it('says a change may have been made when the runtime does not answer, and not for a read or a call never sent', async () => {
+    let outcome: HostControlOutcome = { kind: 'no-answer' };
+    const host = await createHostFixture({ initialMode: 'inference', callRuntime: async () => outcome });
+    const { deviceToken } = await pairDevice(host);
+    const changes = [
+      ['POST', '/remote/manage/engine/start', undefined],
+      ['POST', '/remote/manage/engine/stop', undefined],
+      ['POST', '/remote/manage/downloads', '{"slug":"qwen"}'],
+      ['DELETE', `/remote/manage/downloads/${JOB_ID}`, undefined],
+    ] as const;
+
+    for (const [method, path, body] of changes) {
+      expect(await callManage(host, deviceToken, method, path, body)).toMatchObject({
+        status: 504,
+        body: { error: { type: 'outcome_unknown', reason: 'outcome-unknown' } },
+      });
+    }
+    expect(await callManage(host, deviceToken, 'GET', '/remote/manage/models')).toMatchObject({
+      status: 503,
+      body: { error: { type: 'panel_unavailable' } },
+    });
+
+    outcome = { kind: 'not-sent' };
+    for (const [method, path, body] of changes) {
+      expect(await callManage(host, deviceToken, method, path, body)).toMatchObject({
+        status: 503,
+        body: { error: { type: 'panel_unavailable' } },
+      });
+    }
+
+    const bare = await createHostFixture({ initialMode: 'inference' });
+    const other = await pairDevice(bare);
+    expect((await callManage(bare, other.deviceToken, 'GET', '/remote/manage/host')).status).toBe(503);
+  });
+
+  it("passes the runtime's refusal on with its status, code and reason, and no path", async () => {
+    let response: Extract<HostControlOutcome, { kind: 'answered' }>['response'] = {
+      ok: false,
+      status: 409,
+      code: 'E_CONFLICT',
+      message: 'Local engine cannot be started while using a remote engine.',
+      reason: 'remote-engine-active',
+    };
+    const host = await createHostFixture({
+      initialMode: 'inference',
+      callRuntime: async () => ({ kind: 'answered', response }),
+    });
+    const { deviceToken } = await pairDevice(host);
+
+    expect((await callManage(host, deviceToken, 'POST', '/remote/manage/engine/start')).body).toEqual({
+      error: {
+        type: 'panel_error',
+        code: 'E_CONFLICT',
+        message: 'Local engine cannot be started while using a remote engine.',
+        reason: 'remote-engine-active',
+      },
+    });
+
+    response = {
+      ok: false,
+      status: 503,
+      code: 'E_UNAVAILABLE',
+      message: 'The models folder /Volumes/T9/models is a link to a disk that is not connected.',
+      reason: 'models-dir-unavailable',
+    };
+    const gone = await callManage(host, deviceToken, 'GET', '/remote/manage/models');
+    expect(gone).toMatchObject({ status: 503, body: { error: { reason: 'models-dir-unavailable' } } });
+    expect(gone.text).not.toContain('Volumes');
+
+    response = { ok: false, status: 500, code: 'E_INTERNAL', message: "EACCES, open '/Users/ada/x'" };
+    const failed = await callManage(host, deviceToken, 'GET', '/remote/manage/catalog');
+    expect(failed.body).toEqual({
+      error: { type: 'panel_error', code: 'E_INTERNAL', message: 'The host could not do this.' },
+    });
+  });
+
+  it('holds one busy device to its own share, and leaves other devices and engine telemetry alone', async () => {
+    const waiting: Array<(outcome: HostControlOutcome) => void> = [];
+    const host = await createHostFixture({
+      initialMode: 'inference',
+      callRuntime: () =>
+        new Promise((resolve) => {
+          waiting.push(resolve);
+        }),
+      getEngineLive: async () => ({ now: 1, status: 'stopped', supervisor: null, processes: [] }),
+    });
+    const ping = { host: '127.0.0.1', port: host.port, certFingerprint256: host.identity.certFingerprint256 };
+    const busy = await pairDevice(host, 'inference', 'Busy');
+    const calm = await pairDevice(host, 'inference', 'Calm');
+    const models: HostControlOutcome = {
+      kind: 'answered',
+      response: { ok: true, status: 200, body: { models: [], companions: [], warnings: [] } },
+    };
+
+    const held = Array.from({ length: 8 }, () => callManage(host, busy.deviceToken, 'GET', '/remote/manage/models'));
+    await until(() => waiting.length === 8, 'eight calls');
+    expect(await callManage(host, busy.deviceToken, 'GET', '/remote/manage/models')).toMatchObject({
+      status: 429,
+      body: { error: { type: 'rate_limited' } },
+    });
+
+    const other = callManage(host, calm.deviceToken, 'GET', '/remote/manage/models');
+    await until(() => waiting.length === 9, "the other device's call");
+    waiting[8]!(models);
+    expect((await other).status).toBe(200);
+    expect((await callManage(host, busy.deviceToken, 'GET', '/remote/engine/live')).status).toBe(200);
+    expect(
+      (await pingRemoteHost({ ...ping, deviceToken: busy.deviceToken, labels: { name: 'Busy', hostId: null } })).ok,
+    ).toBe(true);
+
+    for (const release of waiting.slice(0, 8)) release(models);
+    expect((await Promise.all(held)).every((answer) => answer.status === 200)).toBe(true);
+    const again = callManage(host, busy.deviceToken, 'GET', '/remote/manage/models');
+    await until(() => waiting.length === 10, 'a free share');
+    waiting[9]!(models);
+    expect((await again).status).toBe(200);
+  });
+
+  it('gives a body that does not arrive five seconds, and holds nothing of the runtime meanwhile', async () => {
+    const calls: RemoteHostApiRequest[] = [];
+    const host = await createHostFixture({ initialMode: 'inference', callRuntime: answering(calls) });
+    const slow = await pairDevice(host);
+    const { socket } = await openVerifiedPqTlsSocket({
+      host: '127.0.0.1',
+      port: host.port,
+      expectedFingerprint256: host.identity.certFingerprint256,
+    });
+    cleanups.push(() => {
+      socket.destroy();
+    });
+    let answer = '';
+    socket.on('data', (chunk: Buffer) => {
+      answer += chunk.toString('utf8');
+    });
+    socket.on('error', () => {});
+
+    const seen = vi.spyOn(host.store, 'authenticateDevice');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    socket.write(
+      `POST /remote/manage/downloads HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${slow.deviceToken}\r\n` +
+        'Content-Length: 15\r\n\r\n{"sl',
+    );
+    await until(() => seen.mock.calls.length > 0, 'the request headers');
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(answer).toBe('');
+    await vi.advanceTimersByTimeAsync(1);
+    await until(() => answer !== '', 'the refusal');
+    expect(answer).toContain('HTTP/1.1 408');
+    expect(answer.toLowerCase()).toContain('connection: close');
+    expect(calls).toEqual([]);
+  });
+
+  it('tells a paired device why its engine is off, in the ping and in an inference refusal', async () => {
+    let state: HostEngineOff = 'stopped';
+    const host = await createHostFixture({ initialMode: 'inference', getEngineState: () => state });
+    const { deviceToken } = await pairDevice(host);
+    const target = {
+      host: '127.0.0.1',
+      port: host.port,
+      certFingerprint256: host.identity.certFingerprint256,
+      deviceToken,
+      labels: { name: 'MacBook Air', hostId: null },
+    };
+
+    for (const next of ['stopped', 'starting', 'failed', 'remote-engine'] as const) {
+      state = next;
+      expect(await pingRemoteHost(target)).toMatchObject({ engineRunning: false, engine: next });
+      expect(await callManage(host, deviceToken, 'GET', '/health')).toMatchObject({
+        status: 503,
+        body: { error: { type: 'engine_unavailable', engine: next } },
+      });
+    }
+    host.setInferenceTarget({ url: 'http://127.0.0.1:9', authToken: 'x' });
+    expect(await pingRemoteHost(target)).toMatchObject({ engineRunning: true, engine: 'running' });
+
+    // A value this build does not know is left out, not shown.
+    const newer = await startPqServer(
+      host.identity,
+      JSON.stringify({
+        ok: true,
+        hostId: host.identity.hostId,
+        name: 'Newer',
+        scope: 'inference',
+        pqGroup: PQ_TLS_GROUP,
+        engineRunning: false,
+        engine: 'hibernating',
+      }),
+    );
+    expect('engine' in (await pingRemoteHost({ ...target, port: newer }))).toBe(false);
+  });
+
+  it('reports the moment a call goes out, so a failure before it is known to have changed nothing', async () => {
+    const host = await createHostFixture({ initialMode: 'inference', callRuntime: answering([]) });
+    const { deviceToken } = await pairDevice(host);
+    const target = {
+      host: '127.0.0.1',
+      port: host.port,
+      certFingerprint256: host.identity.certFingerprint256,
+      deviceToken,
+      labels: { name: 'MacBook Air', hostId: null },
+      request: { method: 'POST', path: 'engine/start' } as const,
+      timeoutMs: 5_000,
+    };
+    const onSend = vi.fn();
+    expect((await requestManagedHost({ ...target, onSend })).statusCode).toBe(200);
+    expect(onSend).toHaveBeenCalledTimes(1);
+
+    const wrongPin = vi.fn();
+    const certFingerprint256 = `${'AB:'.repeat(31)}CD`;
+    await expect(requestManagedHost({ ...target, certFingerprint256, onSend: wrongPin })).rejects.toThrow();
+    expect(wrongPin).not.toHaveBeenCalled();
   });
 });

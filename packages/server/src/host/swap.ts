@@ -1,7 +1,7 @@
 /**
  * Single-resident lazy-load policy for an inference host.
  *
- * The host discovers every local model up-front but loads at most one into
+ * The host lists every local model but loads at most one into
  * the `ModelRegistry` at a time. Switching models (e.g. via Claude Code's
  * `/model` picker, or the desktop app's model menu) unregisters the previous
  * instance, disposing it and waiting for native resource release before loading
@@ -38,6 +38,21 @@ export interface SwapController {
    * selection stays, so the next request loads the same model again.
    */
   releaseAll?: () => Promise<void>;
+}
+
+/** The chat controller of {@link makeSwapController}. */
+export interface ChatSwapController extends SwapController {
+  bindLoadedAlias: (name: string) => boolean;
+  disposeAll: () => Promise<void>;
+  releaseAll: () => Promise<void>;
+  /** The loaded entry's name, also when {@link setModels} took it off the list. */
+  residentName: () => string | null;
+  /**
+   * Replaces the list, in one synchronous step that never waits for a load and never unloads, swaps or interrupts
+   * anything: a loaded entry that left the list keeps answering until the next swap or release. The selection stays
+   * while its entry is listed or loaded; else it is `defaultName`, else the first entry.
+   */
+  setModels: (next: readonly DiscoveredModel[], defaultName?: string) => void;
 }
 
 function identityOf(entry: DiscoveredModel): ModelIdentity {
@@ -79,15 +94,13 @@ function hasCacheToClose(model: unknown): model is CacheClosingModel {
 export function makeSwapController(
   discovered: DiscoveredModel[],
   registry: ModelRegistry,
-  loadModelFn: (path: string) => Promise<LoadableModel>,
+  loadModelFn: (path: string, entry: DiscoveredModel) => Promise<LoadableModel>,
   defaultName?: string,
   estimatedWindow?: (name: string) => number | undefined,
   loadsAlone?: (entry: DiscoveredModel) => boolean,
-): SwapController {
-  const byName = new Map<string, DiscoveredModel>();
-  for (const entry of discovered) byName.set(entry.name, entry);
-
-  const ordered = [...discovered].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+): ChatSwapController {
+  let byName = new Map<string, DiscoveredModel>();
+  let ordered: DiscoveredModel[] = [];
   const created = Math.floor(Date.now() / 1000);
 
   // Which entry unknown names (haiku subagent dispatches, etc.) fall back
@@ -95,11 +108,30 @@ export function makeSwapController(
   // caller can pin it to the user's `--model` pick so the first haiku
   // title-gen doesn't trigger a load of the alphabetically-first model
   // followed by an immediate swap to the user's real choice.
-  const fallbackEntry = (defaultName != null ? byName.get(defaultName) : undefined) ?? discovered[0];
+  let fallbackEntry: DiscoveredModel | undefined;
+  // Names that were entries and left the list: never an alias, or a request that waited for its load while the model
+  // was deleted would be answered by another model.
+  const gone = new Set<string>();
+  const list = (next: readonly DiscoveredModel[], pinned: string | undefined): void => {
+    for (const name of byName.keys()) gone.add(name);
+    for (const entry of next) gone.delete(entry.name);
+    byName = new Map(next.map((entry) => [entry.name, entry]));
+    ordered = [...next].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    fallbackEntry = (pinned != null ? byName.get(pinned) : undefined) ?? next[0];
+  };
+  list(discovered, defaultName);
 
+  // The entry itself, not its name: a refresh can take it off the list while it is loaded.
+  let resident: DiscoveredModel | null = null;
   // Selection survives eviction by another capability; it holds no model resources.
-  let selectedEntry = fallbackEntry;
-  let resident: { name: string } | null = null;
+  let selected: DiscoveredModel | undefined;
+  const selectedEntry = (): DiscoveredModel | undefined => {
+    if (selected === undefined) return fallbackEntry;
+    // A decision model is the selection only while the fallback is one too: a refresh can bring the first chat model.
+    if (isDecisionEntry(selected) && fallbackEntry !== undefined && !isDecisionEntry(fallbackEntry))
+      return fallbackEntry;
+    return byName.get(selected.name) ?? (resident?.name === selected.name ? resident : fallbackEntry);
+  };
   // Names we registered as aliases to the current resident (e.g.
   // Claude Code's hardcoded `claude-haiku-*` for subagent dispatches /
   // title generation). Tracked so we can unregister them on `/model`
@@ -159,16 +191,19 @@ export function makeSwapController(
       // through to the last successfully selected chat model, even if
       // another capability has evicted it in single-resident mode.
       //
-      // CRITICAL: this must read `selectedEntry` at RUN time, not QUEUE time.
+      // CRITICAL: this must read `selectedEntry()` at RUN time, not QUEUE time.
       // If we capture it before chaining onto `currentOp`, a swap that
       // ran ahead of us will leave us with a stale target — e.g. a haiku
       // alias request that arrived during a `/model a → b` switch would
       // capture `targetEntry = a`, then re-bind itself to `a` and undo
       // the user's switch when its turn finally comes around.
-      const knownEntry = byName.get(name);
-      const targetEntry = knownEntry ?? selectedEntry;
+      const selection = selectedEntry();
+      const targetEntry =
+        byName.get(name) ?? (gone.has(name) ? (resident?.name === name ? resident : undefined) : selection);
+      // Nothing to bind: the endpoint answers 404.
+      if (targetEntry === undefined) return;
       const targetIsDecision = isDecisionEntry(targetEntry);
-      const isAlias = targetEntry.name !== name && (!targetIsDecision || isDecisionEntry(selectedEntry));
+      const isAlias = targetEntry.name !== name && (!targetIsDecision || isDecisionEntry(selection));
 
       // Swap out any stale resident that isn't the target.
       //
@@ -234,7 +269,7 @@ export function makeSwapController(
         if (closing) await closing;
         let loaded: LoadableModel;
         try {
-          loaded = await loadModelFn(targetEntry.path);
+          loaded = await loadModelFn(targetEntry.path, targetEntry);
         } catch (err) {
           // Recovery: re-populate the controller's alias set so the next
           // resolveModel call still owns them. The alias→old-model bindings
@@ -261,12 +296,11 @@ export function makeSwapController(
               }
             }
             if (oldInstance) {
-              const oldEntry = byName.get(oldResident.name);
               registry.registerAny(oldResident.name, oldInstance, {
-                samplingDefaults: oldEntry?.preset.sampling,
-                nonThinkingSamplingDefaults: oldEntry?.preset.nonThinkingSampling,
-                maxOutputTokens: oldEntry?.preset.maxOutputTokens,
-                identity: oldEntry ? identityOf(oldEntry) : undefined,
+                samplingDefaults: oldResident.preset.sampling,
+                nonThinkingSamplingDefaults: oldResident.preset.nonThinkingSampling,
+                maxOutputTokens: oldResident.preset.maxOutputTokens,
+                identity: identityOf(oldResident),
               });
               resident = oldResident;
             }
@@ -280,15 +314,13 @@ export function makeSwapController(
           maxOutputTokens: targetEntry.preset.maxOutputTokens,
           identity: identityOf(targetEntry),
         });
-        resident = { name: targetEntry.name };
+        resident = targetEntry;
       } else if (!resident) {
-        resident = { name: targetEntry.name };
+        resident = targetEntry;
       }
-      // Preserve Chat's fallback `selectedEntry` across decision-model swaps so
+      // Preserve Chat's selection across decision-model swaps so
       // unknown Chat aliases never silently route to Clairic/CLEF.
-      if (!targetIsDecision || isDecisionEntry(selectedEntry)) {
-        selectedEntry = targetEntry;
-      }
+      if (!targetIsDecision || isDecisionEntry(selection)) selected = targetEntry;
 
       // Re-point any aliases carried across the swap onto the new
       // resident. `registry.registerAny(sameName, differentModel)` drops
@@ -328,17 +360,35 @@ export function makeSwapController(
   }
 
   function bindLoadedAlias(name: string): boolean {
-    if (pending > 0 || byName.has(name) || registry.getAny(name)) return false;
-    if (resident === null || resident.name !== selectedEntry.name) return false;
+    if (pending > 0 || byName.has(name) || gone.has(name) || registry.getAny(name)) return false;
+    const selection = selectedEntry();
+    if (resident === null || resident.name !== selection?.name) return false;
     const instance = registry.get(resident.name);
     if (instance === undefined) return false;
     registry.registerAny(name, instance, {
-      samplingDefaults: selectedEntry.preset.sampling,
-      nonThinkingSamplingDefaults: selectedEntry.preset.nonThinkingSampling,
-      maxOutputTokens: selectedEntry.preset.maxOutputTokens,
+      samplingDefaults: selection.preset.sampling,
+      nonThinkingSamplingDefaults: selection.preset.nonThinkingSampling,
+      maxOutputTokens: selection.preset.maxOutputTokens,
     });
     aliases.add(name);
     return true;
+  }
+
+  function setModels(next: readonly DiscoveredModel[], pinned?: string): void {
+    list(next, pinned);
+    // A name that was an alias of the loaded model may be an entry of its own now; while the alias stays bound,
+    // requests for the new model are answered by the old one. A resolve in progress can still bind one, so this runs
+    // behind it. The yield lets a request between its resolve and its dispatch lease take the lease first.
+    currentOp = currentOp
+      .then(async () => {
+        await new Promise<void>((resume) => setImmediate(resume));
+        for (const alias of aliases) {
+          if (!byName.has(alias)) continue;
+          aliases.delete(alias);
+          drop(alias);
+        }
+      })
+      .catch(() => undefined);
   }
 
   function listModels(): PublicModelEntry[] {
@@ -391,5 +441,7 @@ export function makeSwapController(
     listModels,
     disposeAll: () => unloadAll(false),
     releaseAll: () => unloadAll(true),
+    residentName: () => resident?.name ?? null,
+    setModels,
   };
 }

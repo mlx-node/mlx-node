@@ -65,8 +65,8 @@ except `arc-foundation` and `arc-motion-tokens`. No other file changed except th
 (this app commits no regex; the replacements are hand-written scanners in `ui/src/lib/text-scan.ts`, or a plain
 list where the pattern matched four fixed key names), the `button/button.module.css` overflow clip, the
 `number-field/number-field.tsx` draft fix in the row for line 400, the `combobox/combobox.tsx` fixes, the one
-`drawer/drawer.tsx` fix, the `select` menu width option and the `hover-card/hover-card.tsx` `clickOpens` prop in
-the last rows of the table.
+`drawer/drawer.tsx` fix, the `select` menu width option, the `hover-card/hover-card.tsx` `clickOpens` prop and the
+`toast-stack` layout for a long action label in the last rows of the table.
 
 | File | Line (here) | Upstream | Here |
 |---|---|---|---|
@@ -112,6 +112,8 @@ the last rows of the table.
 | `hover-card/hover-card.tsx` | 115 | — | `const exitNow = useRef(false);` |
 | `hover-card/hover-card.tsx` | 146 | — | first line of the trigger's `onClick`: with `clickOpens` false, clear the timers, close an open card with `exitNow.current = true`, and return |
 | `hover-card/hover-card.tsx` | 164 | `<Surface instant={state.instant} reduced={reduced} className={className}>` | the same with `exitNow={exitNow}` |
+| `toast-stack/toast-stack.tsx` | 367 | `<motion.div ref={contentRef} className={styles.content} style=…>` | the same with `data-wide-action` after `className`, set when the action's label is longer than 14 characters |
+| `toast-stack/toast-stack.module.css` | 54–56 | — | a comment line and the two rules of the narrow-toast container query again, for `.content[data-wide-action]` |
 
 The button fix: `Button` crossfades labels inside `<AnimatePresence mode="popLayout">`. Motion's `PopChild` measures
 past `position: sticky` ancestors, so when a button inside a sticky bar swaps children during a scroll-root reset, the
