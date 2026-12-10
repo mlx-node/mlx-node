@@ -1,18 +1,4 @@
-import {
-  AppWindow,
-  ArrowLeft,
-  ArrowRight,
-  ChevronDown,
-  ChevronUp,
-  Code,
-  Compass,
-  Globe,
-  Lock,
-  RotateCw,
-  Search,
-  Server,
-  X,
-} from 'lucide-react';
+import { AppWindow, ChevronDown, ChevronUp, Code, Compass, Globe, Search, Server, X } from 'lucide-react';
 import {
   type KeyboardEvent,
   memo,
@@ -30,7 +16,6 @@ import { useNavigate } from 'react-router-dom';
 
 import { CompactField } from '../components/arc-x/compact-field/compact-field';
 import { IconButton } from '../components/arc-x/icon-button/icon-button';
-import { MiddleText } from '../components/arc-x/middle-text/middle-text';
 import { NoticeLine } from '../components/arc-x/notice-line/notice-line';
 import { Button } from '../components/arc/button/button';
 import { CopyButton } from '../components/arc/copy-button/copy-button';
@@ -41,7 +26,6 @@ import { bookGeneration, subscribeBookChanged } from '../lib/book-changed';
 import { useBrowserInfo } from '../lib/browser-info';
 import { BROWSER } from '../lib/browser-strings';
 import { fill } from '../lib/chat-strings';
-import { cn } from '../lib/cn';
 import type { OnePasswordAccount } from '../lib/onepassword-types';
 import { bookUsernames } from '../lib/password-book-calls';
 import { makeOutcomeAt, makeOutcomes } from '../lib/peek-make-outcomes';
@@ -142,6 +126,7 @@ import { PeekKey } from './peek-key';
 import { PeekNotice, PeekSaveNotice } from './peek-notice';
 import { PeekSheet } from './peek-sheet';
 import peekStyles from './peek-signin.module.css';
+import { AgentAddress, PageAddress, PeekNav } from './peek-toolbar';
 import styles from './web-pane.module.css';
 
 /** What a tab uses of Electron's `<webview>`. Every method throws until `dom-ready`. */
@@ -1355,23 +1340,7 @@ function PageTabPage({
       </div>
     );
   } else if (tab.kind === 'agent') {
-    const pill = (
-      <div
-        className={styles.address}
-        role="group"
-        aria-label={WEB.address}
-        aria-disabled={locked || undefined}
-        data-locked={locked ? '' : undefined}
-      >
-        {tabKindOf(page.url) === 'local' ? (
-          <Server className={styles.addressIcon} size={14} strokeWidth={1.75} aria-hidden="true" />
-        ) : (
-          <Lock className={styles.addressIcon} size={14} strokeWidth={1.75} aria-hidden="true" />
-        )}
-        <MiddleText className={styles.addressText} text={page.url} title={locked ? undefined : page.url} />
-      </div>
-    );
-    address = locked ? <Tooltip content={BROWSER.busyTab}>{pill}</Tooltip> : pill;
+    address = <AgentAddress url={page.url} local={tabKindOf(page.url) === 'local'} locked={locked} />;
   } else if (editing) {
     address = (
       <AddressInput
@@ -1391,23 +1360,14 @@ function PageTabPage({
     );
   } else {
     address = (
-      <div className={peekStyles.addressGroup}>
-        <Tooltip content={withKeys(WEB.editAddress, WEB.keys.address, mac)}>
-          <button
-            type="button"
-            className={cn(styles.address, keyShown && peekStyles.addressWithKey)}
-            onClick={startEdit}
-          >
-            {kind === 'local' ? (
-              <Server className={styles.addressIcon} size={14} strokeWidth={1.75} aria-hidden="true" />
-            ) : (
-              <Lock className={styles.addressIcon} size={14} strokeWidth={1.75} aria-hidden="true" />
-            )}
-            <MiddleText className={styles.addressText} text={page.url} title={page.url} />
-          </button>
-        </Tooltip>
-        {keyShown && signIn.picker !== null ? (
-          <span className={peekStyles.keySlot}>
+      <PageAddress
+        url={page.url}
+        local={kind === 'local'}
+        mac={mac}
+        keyShown={keyShown}
+        onEdit={startEdit}
+        signInKey={
+          keyShown && signIn.picker !== null ? (
             <PeekKey
               model={signIn.key}
               picker={signIn.picker}
@@ -1426,14 +1386,13 @@ function PageTabPage({
               onMake={signIn.onMake}
               closeFocus={signIn.pickerCloseFocus}
             />
-          </span>
-        ) : null}
-      </div>
+          ) : null
+        }
+      />
     );
   }
 
   const local = kind === 'local';
-  const busyTip = (tip: string): string => (locked ? BROWSER.busyTab : tip);
   const live = agent;
   const [blocked, setBlocked] = useState<{ url: string | null; exact: string | null; serial: number } | null>(null);
   if (live !== undefined && live.blocked !== null && live.blocked !== blocked) setBlocked(live.blocked);
@@ -1448,41 +1407,18 @@ function PageTabPage({
   return (
     <div className={styles.pageRoot} onKeyDown={onKeyDown}>
       <div className={styles.toolbar}>
-        {isPreview ? null : (
-          <>
-            <IconButton
-              label={WEB.back}
-              tooltip={busyTip(withKeys(WEB.back, WEB.keys.back, mac))}
-              icon={<ArrowLeft size={16} strokeWidth={1.75} />}
-              disabled={locked || !page.canBack}
-              onClick={() => run('back')}
-            />
-            <IconButton
-              label={WEB.forward}
-              tooltip={busyTip(withKeys(WEB.forward, WEB.keys.forward, mac))}
-              icon={<ArrowRight size={16} strokeWidth={1.75} />}
-              disabled={locked || !page.canForward}
-              onClick={() => run('forward')}
-            />
-          </>
-        )}
-        {page.loading ? (
-          <IconButton
-            label={WEB.stop}
-            tooltip={busyTip(WEB.stop)}
-            icon={<X size={16} strokeWidth={1.75} />}
-            disabled={locked}
-            onClick={() => view()?.stop()}
-          />
-        ) : (
-          <IconButton
-            label={WEB.reload}
-            tooltip={busyTip(withKeys(WEB.reload, WEB.keys.reload, mac))}
-            icon={<RotateCw size={16} strokeWidth={1.75} />}
-            disabled={locked}
-            onClick={() => run('reload')}
-          />
-        )}
+        <PeekNav
+          mac={mac}
+          locked={locked}
+          canBack={page.canBack}
+          canForward={page.canForward}
+          loading={page.loading}
+          history={!isPreview}
+          onBack={() => run('back')}
+          onForward={() => run('forward')}
+          onReload={() => run('reload')}
+          onStop={() => view()?.stop()}
+        />
         {address}
         <IconButton
           label={WEB.find}

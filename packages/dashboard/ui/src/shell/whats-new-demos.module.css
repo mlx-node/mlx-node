@@ -30,11 +30,9 @@
   color: var(--text-secondary);
 }
 
-/* Each demo is drawn on a canvas of its own size (--w x --h, about the stage's 420 x 172 px demo box) and scaled down
-   as a whole when the box is smaller (a narrow window, the website's stage), so no word is cut and no step moves the
-   stage. tan(atan2(a, b)) is a / b as a plain number. */
+/* The stage's demo box: a canvas measures itself against it. */
 .fit {
-  container-type: size;
+  container: demo / size;
   display: flex;
   width: 100%;
   height: 100%;
@@ -42,85 +40,40 @@
   justify-content: center;
 }
 
-.cloudflare,
-.speed,
-.work {
+/* Each demo is drawn on a canvas as wide and high as the box, and scaled as a whole, so no word is cut and no step moves
+   the stage: at least --min-w wide, and --h high, where its parts show whole. tan(atan2(a, b)) is a / b as a plain
+   number. */
+.stretch {
+  --z: min(1, tan(atan2(100cqw, var(--min-w))), tan(atan2(100cqh, var(--h))));
+  --canvas: calc(100cqw / var(--z));
+
   position: relative;
   box-sizing: border-box;
   display: flex;
-  width: var(--w);
-  height: var(--h);
+  width: var(--canvas);
+  height: calc(100cqh / var(--z));
   flex: none;
-  flex-direction: column;
   overflow: hidden;
-  zoom: min(1, tan(atan2(100cqw, var(--w))), tan(atan2(100cqh, var(--h))));
+  zoom: var(--z);
   user-select: none;
 }
 
-/* Wide enough that the relay's address takes two lines beside Copy address. */
-.cloudflare {
-  --w: 456px;
-  --h: 172px;
+/* A live label springs to a width it measures on the screen, which is too narrow inside the zoom and cuts its words. */
+.stretch :is([data-state='active'], [data-state='idle']) > span[style*='width'] {
+  width: auto !important;
+}
+
+/* A small Portato window. */
+.window {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--background);
 }
 
 .press {
   display: inline-flex;
   min-width: 0;
   flex: none;
-}
-
-/* The laptop's saved host row, in a small panel over the empty foot of the host's card. */
-.laptop {
-  position: absolute;
-  right: 0;
-  bottom: 0;
-  display: flex;
-  align-items: center;
-  gap: var(--space-4);
-  padding: var(--space-1);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-panel);
-  background: var(--surface-raised);
-  box-shadow: var(--shadow-floating);
-  white-space: nowrap;
-}
-
-.laptop > :first-child {
-  flex: 1 1 auto;
-}
-
-/* A dot or a mark and its words, on the middle of the words' cap height. */
-.state {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: var(--space-1);
-  padding-right: var(--space-2);
-  color: var(--success);
-  font-size: var(--text-xs);
-  line-height: 16px;
-}
-
-.speed {
-  --w: 420px;
-  --h: 172px;
-
-  justify-content: center;
-}
-
-.version {
-  color: var(--text-muted);
-  font-size: var(--text-xs);
-  line-height: 16px;
-}
-
-.work {
-  --w: 420px;
-  --h: 196px;
-
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-inset);
-  background: var(--background);
 }
 
 /* The newest part at the bottom, as the thread follows a running answer. */
@@ -139,4 +92,365 @@
   display: grid;
   min-width: 0;
   margin-inline: calc(-1 * var(--space-2-5));
+}
+
+/* The agent's tab beside the chat. --open: how far the pane has come in, 0 to 1. --front: in a narrow box, the side in
+   front: the chat at 0, the pane at 1. */
+.agent {
+  --h: 246px;
+  --min-w: 380px;
+  --pane: 0.48;
+}
+
+/* The thread fills from the top, and keeps its newest part in sight once it is full. */
+.chat {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  isolation: isolate;
+}
+
+.chat .thread {
+  flex: 0 1 auto;
+  gap: var(--space-1);
+  padding-block: 6px;
+}
+
+/* The card's and the sheet's own spacing, closer, so each shows whole at a size one can read. */
+.ask {
+  --space-1: 2px;
+  --space-1-5: 4px;
+  --space-2: 5px;
+  --space-3: 10px;
+}
+
+.sheet [role='alertdialog'] {
+  gap: 10px;
+}
+
+.ask:empty {
+  display: none;
+}
+
+.ask [data-browser-answer='allow'],
+.sheet [role='alertdialog'] button:last-child,
+.model [data-row='action'] button {
+  scale: var(--press);
+}
+
+.pane {
+  position: relative;
+  width: calc(var(--open) * var(--pane) * 100%);
+  flex: none;
+  overflow: hidden;
+}
+
+/* At its open width (the 2px are the window's border), held on the right edge, so the column opens over it instead of
+   squeezing it. */
+.paneSurface {
+  position: absolute;
+  inset: 0 0 0 auto;
+  display: flex;
+  width: calc((var(--canvas) - 2px) * var(--pane));
+  box-sizing: border-box;
+  flex-direction: column;
+  border-left: 1px solid var(--border);
+  background: var(--surface);
+}
+
+/* The pages of the demos' invented sites. */
+.site {
+  display: flex;
+  min-height: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  background: var(--background);
+  color: var(--foreground);
+  font-size: var(--text-sm);
+}
+
+.siteHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.siteName,
+.harborName {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  font-weight: 500;
+}
+
+.siteName > svg {
+  color: var(--success);
+}
+
+.harborName {
+  font-size: var(--text-base);
+}
+
+.harborName > svg {
+  color: var(--info);
+}
+
+/* What the agent acts on, in the color of its dot. */
+.siteLink[data-hit],
+.siteField[data-hit] {
+  border-radius: var(--radius-mark);
+  background: color-mix(in oklab, var(--success) 12%, var(--background));
+  box-shadow: 0 0 0 2px color-mix(in oklab, var(--success) 45%, var(--background));
+}
+
+.siteField[data-hit] {
+  border-radius: var(--radius-inset);
+}
+
+.siteLink {
+  color: var(--accent-strong);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.siteLink[data-here] {
+  color: var(--foreground);
+  text-decoration: none;
+}
+
+.siteTitle {
+  font-size: var(--text-base);
+  font-weight: 500;
+}
+
+/* Two flat hills under a sky. */
+.hills {
+  position: relative;
+  height: 56px;
+  flex: none;
+  overflow: hidden;
+  border-radius: var(--radius-inset);
+  background: color-mix(in oklab, var(--tone-sky) 28%, var(--background));
+}
+
+.hills::before,
+.hills::after {
+  position: absolute;
+  width: 80%;
+  height: 90px;
+  border-radius: 50%;
+  content: '';
+}
+
+.hills::before {
+  top: 26px;
+  right: -18%;
+  background: color-mix(in oklab, var(--success) 38%, var(--background));
+}
+
+.hills::after {
+  top: 36px;
+  left: -14%;
+  background: color-mix(in oklab, var(--success) 62%, var(--background));
+}
+
+.siteField {
+  display: flex;
+  height: 26px;
+  box-sizing: border-box;
+  flex: none;
+  align-items: center;
+  gap: var(--space-1-5);
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-inset);
+  background: var(--surface);
+}
+
+.siteHint {
+  color: var(--text-muted);
+}
+
+.caret {
+  width: 1px;
+  height: 1.1em;
+  margin-left: calc(-1 * var(--space-1));
+  background: var(--foreground);
+}
+
+.siteRows {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.siteRow {
+  display: flex;
+  min-height: 26px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+/* Sign in with 1Password: the Peek window alone. */
+.signIn {
+  --h: 230px;
+  --min-w: 420px;
+  --space-5: 12px;
+
+  flex-direction: column;
+  background: var(--surface);
+}
+
+.harbor {
+  display: grid;
+  min-height: 0;
+  flex: 1 1 auto;
+  place-items: center;
+  background: var(--background);
+  color: var(--foreground);
+  font-size: var(--text-sm);
+}
+
+.harborForm {
+  display: grid;
+  width: 220px;
+  gap: var(--space-2);
+}
+
+.siteButton {
+  display: grid;
+  width: 100%;
+  height: 28px;
+  place-items: center;
+  border-radius: var(--radius-inset);
+  background: var(--info);
+  color: var(--background);
+  font-weight: 500;
+}
+
+.harborDone {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+/* The host's row with its engine's state, and the model's card that comes in beside it. --open: how far, 0 to 1. */
+.engine {
+  --h: 224px;
+  --min-w: 360px;
+  --space-5: 14px;
+
+  align-items: center;
+  justify-content: center;
+}
+
+.host {
+  width: calc(400px - var(--open) * 150px);
+  flex: none;
+}
+
+.offClip {
+  overflow: clip;
+}
+
+.off {
+  display: grid;
+  justify-items: end;
+  gap: var(--space-2);
+  padding-top: var(--space-2);
+}
+
+.off > :first-child {
+  width: 100%;
+}
+
+.where {
+  position: absolute;
+  top: calc(50% + 46px);
+  left: var(--space-5);
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  transition: opacity var(--duration-standard) var(--ease-enter);
+}
+
+@starting-style {
+  .where {
+    opacity: 0;
+  }
+}
+
+.models {
+  position: relative;
+  width: calc(var(--open) * (100% - 250px));
+  flex: none;
+  overflow: hidden;
+}
+
+.model {
+  width: calc(var(--canvas) - 250px);
+  box-sizing: border-box;
+  padding-left: var(--space-3);
+}
+
+/* The example model has no extras: its card does without that empty row. */
+.model [data-row='extras'] {
+  display: none;
+}
+
+.model :has(> [data-row='extras']) {
+  grid-template-rows: 1.5rem 2.5rem 3.625rem 2rem;
+}
+
+/* Where only one side fits, the two take turns: the chat or the agent's tab, the host or the model. */
+@container demo (max-width: 440px) {
+  .pane {
+    position: absolute;
+    inset: 0;
+    width: auto;
+    translate: calc((1 - var(--front)) * 100%) 0;
+  }
+
+  .paneSurface {
+    width: 100%;
+    border-left: 0;
+  }
+
+  .engine {
+    justify-content: flex-start;
+  }
+
+  .host {
+    width: 100%;
+    translate: calc(var(--open) * -100%) 0;
+  }
+
+  .models {
+    width: 100%;
+    padding-top: 20px;
+    translate: calc(var(--open) * -100%) 0;
+  }
+
+  .model {
+    width: 100%;
+    padding-left: 0;
+  }
+
+  .model :has(> [data-row='extras']) {
+    grid-template-rows: 1.5rem 1.25rem 3.625rem 2rem;
+  }
+
+  .where {
+    top: 4px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .where {
+    transition: none;
+  }
 }

@@ -675,6 +675,81 @@
   width: 48%;
 }
 
+/* The 0.0.32 demos: each on a canvas of its own size (--w x --h), scaled down as a whole when the box is smaller, so no
+   word is cut. tan(atan2(a, b)) is a / b as a plain number. */
+.canvas {
+  position: relative;
+  box-sizing: border-box;
+  display: flex;
+  width: var(--w);
+  height: var(--h);
+  flex: none;
+  flex-direction: column;
+  overflow: hidden;
+  zoom: min(1, tan(atan2(100cqw, var(--w))), tan(atan2(100cqh, var(--h))));
+  user-select: none;
+}
+
+/* Wide enough that the relay's address takes two lines beside Copy address. */
+.cloudflare {
+  --w: 456px;
+  --h: 172px;
+}
+
+/* The laptop's saved host row, in a small panel over the empty foot of the host's card. */
+.laptop {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-floating);
+  white-space: nowrap;
+}
+
+.laptop > :first-child {
+  flex: 1 1 auto;
+}
+
+/* A dot or a mark and its words, on the middle of the words' cap height. */
+.state {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-1);
+  padding-right: var(--space-2);
+  color: var(--success);
+  font-size: var(--text-xs);
+  line-height: 16px;
+}
+
+.speed {
+  --w: 420px;
+  --h: 172px;
+
+  justify-content: center;
+}
+
+.version {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  line-height: 16px;
+}
+
+.work {
+  --w: 420px;
+  --h: 196px;
+
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-inset);
+  background: var(--background);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .engineRows,
   .row,

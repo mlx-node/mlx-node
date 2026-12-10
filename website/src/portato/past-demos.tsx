@@ -1,10 +1,16 @@
+import { ChatMarkdown } from '@dashboard/components/arc-x/chat-markdown/chat-markdown';
 import { CodePanel } from '@dashboard/components/arc-x/code-panel/code-panel';
 import { LoadCard } from '@dashboard/components/arc-x/load-card/load-card';
+import { Message } from '@dashboard/components/arc-x/message/message';
 import { ModelBadge } from '@dashboard/components/arc-x/model-badge/model-badge';
 import { motionX } from '@dashboard/components/arc-x/motion/motion';
 import { useStaticMotion } from '@dashboard/components/arc-x/motion/use-static-motion';
 import { RouteLine } from '@dashboard/components/arc-x/route-line/route-line';
+import { RowLookContext } from '@dashboard/components/arc-x/row-look';
 import { ServerChips } from '@dashboard/components/arc-x/server-chip/server-chip';
+import { SourceList, type SourceItem } from '@dashboard/components/arc-x/source-list/source-list';
+import { StatTile } from '@dashboard/components/arc-x/stat-tile/stat-tile';
+import { SwapText } from '@dashboard/components/arc-x/swap-text/swap-text';
 import { Badge } from '@dashboard/components/arc/badge/badge';
 import { Button } from '@dashboard/components/arc/button/button';
 import {
@@ -12,16 +18,39 @@ import {
   type ExpandingButtonGroupItem,
 } from '@dashboard/components/arc/expanding-button-group/expanding-button-group';
 import { motionTokens } from '@dashboard/components/arc/motion-tokens';
+import { WebRow } from '@dashboard/components/chat-thread';
+import { MessageText } from '@dashboard/components/command-text';
 import { CHAT } from '@dashboard/lib/chat-strings';
 import { codeLabel } from '@dashboard/lib/code-lang';
+import { CLOUDFLARE_PATH_TEXT, cloudflareRowView, type CloudflareState } from '@dashboard/lib/remote';
 import type { LocalServer } from '@dashboard/lib/web-address';
+import { formatPageText, formatSearchText } from '@dashboard/lib/web-result-text';
 import { WEB } from '@dashboard/lib/web-strings';
+import { WEB_FETCH_TOOL, WEB_SEARCH_TOOL, webCallOf } from '@dashboard/lib/web-tools';
 import { WHATS_NEW } from '@dashboard/lib/whats-new-strings';
 import { StatusBadge } from '@dashboard/pages/engine/process-section';
+import {
+  CloudflareActionButton,
+  CloudflareSection,
+  cloudflareSectionTitle,
+} from '@dashboard/pages/settings/remote-cloudflare';
+import hostStyles from '@dashboard/shell/host-switcher.module.css';
 import { REMOTE_PAIR_POSTER, REMOTE_SWITCH_POSTER, RemotePair, RemoteSwitch } from '@dashboard/shell/remote-demo';
-import { INSTANT, pressedAt } from '@dashboard/shell/whats-new-demos';
+import { INSTANT, NOOP, type ToolEntry, pressedAt, toolAt, words } from '@dashboard/shell/whats-new-demos';
 import app from '@dashboard/shell/whats-new-demos.module.css';
-import { AppWindow, ArrowUp, Compass, Globe, Laptop, Link as LinkIcon, Mail, PanelRight, Server } from 'lucide-react';
+import {
+  AppWindow,
+  ArrowUp,
+  Compass,
+  Globe,
+  Laptop,
+  Link as LinkIcon,
+  Mail,
+  Monitor,
+  PanelRight,
+  Server,
+  ShieldCheck,
+} from 'lucide-react';
 import { AnimatePresence, animate, motion, useMotionValue, useTransform } from 'motion/react';
 import { useCallback, useEffect, useRef, type ReactElement, type ReactNode } from 'react';
 
@@ -608,6 +637,228 @@ function CodePreview({ time }: { time: number }): ReactElement {
   );
 }
 
+/** ms: Set up is pressed, the browser approval is open, the relay deploys, it is ready, and the laptop connects. */
+const CLOUDFLARE = { press: 900, browser: 1100, deploy: 2300, ready: 3600, laptop: 4700 } as const;
+
+const NOT_SET_UP: CloudflareState = {
+  status: 'not-set-up',
+  setUp: false,
+  progress: null,
+  hostName: null,
+  accountName: null,
+  auth: null,
+  oauthAvailable: true,
+  limitResetsAt: null,
+  error: null,
+  tokenTemplateUrl: '',
+  accounts: [],
+};
+
+/** The host's Cloudflare state at `time`, as the desktop reports it (progress 0.5 while it deploys). */
+function cloudflareAt(time: number): CloudflareState {
+  if (time < CLOUDFLARE.browser) return NOT_SET_UP;
+  if (time < CLOUDFLARE.deploy) return { ...NOT_SET_UP, status: 'browser' };
+  if (time < CLOUDFLARE.ready) return { ...NOT_SET_UP, status: 'deploying', progress: 0.5, auth: 'oauth' };
+  return { ...NOT_SET_UP, status: 'ready', setUp: true, hostName: DEMO.relayHost, auth: 'oauth' };
+}
+
+/**
+ * Cloudflare: the Mac Studio's Settings › Remote row goes from Set up through the browser approval and the deploy to
+ * Ready, then the laptop's saved host row says it reaches the Mac Studio through Cloudflare.
+ */
+function RemoteCloudflare({ time }: { time: number }): ReactElement {
+  const still = useStaticMotion();
+  const state = cloudflareAt(time);
+  const view = cloudflareRowView(state, 'mac');
+  return (
+    <div className={app.fit}>
+      <div className={`${styles.canvas} ${styles.cloudflare}`} inert>
+        <CloudflareSection
+          title={cloudflareSectionTitle('mac')}
+          view={view}
+          ready={state.status === 'ready'}
+          primary={
+            view.action === null ? null : (
+              <Press down={pressedAt(time, CLOUDFLARE.press)}>
+                <CloudflareActionButton action={view.action} pending={null} copy="idle" onAction={NOOP} />
+              </Press>
+            )
+          }
+          open={false}
+          detailsId="whats-new-cloudflare"
+          onToggle={NOOP}
+        />
+        <AnimatePresence initial={false}>
+          {time >= CLOUDFLARE.laptop ? (
+            <motion.div
+              key="laptop"
+              className={styles.laptop}
+              initial={{ opacity: 0, y: still ? 0 : 16 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, transition: still ? INSTANT : { duration: motionTokens.duration.fast } }}
+              transition={still ? INSTANT : motionTokens.spring.smooth}
+            >
+              <div className={hostStyles.hostRow}>
+                <Monitor size={15} strokeWidth={1.75} className={hostStyles.rowIcon} aria-hidden="true" />
+                <span className={hostStyles.rowText}>
+                  <span className={hostStyles.rowName}>{DEMO.savedHostName}</span>
+                  <span className={hostStyles.rowSub}>{CLOUDFLARE_PATH_TEXT}</span>
+                </span>
+              </div>
+              <span className={styles.state}>
+                <ShieldCheck size={12} strokeWidth={1.75} aria-hidden="true" />
+                {DEMO.encrypted}
+              </span>
+            </motion.div>
+          ) : null}
+        </AnimatePresence>
+      </div>
+    </div>
+  );
+}
+
+/** ms: the speed counts from the old release's to the new one's. */
+const SPEED = { from: 1600, to: 3200, before: 74, after: 175 } as const;
+/** The spark takes a sample every 160 ms and keeps the last 12; it stops sampling once the count ends. */
+const SPARK_STEP = 160;
+const SPARK_POINTS = 12;
+
+function speedAt(time: number): number {
+  if (time < SPEED.from) return SPEED.before;
+  if (time >= SPEED.to) return SPEED.after;
+  const p = (time - SPEED.from) / (SPEED.to - SPEED.from);
+  return Math.round(SPEED.before + (SPEED.after - SPEED.before) * (1 - (1 - p) ** 3));
+}
+
+function sparkAt(time: number): number[] {
+  const last = Math.floor(Math.min(time, SPEED.to) / SPARK_STEP);
+  const out: number[] = [];
+  for (let i = last - SPARK_POINTS + 1; i <= last; i += 1) out.push(speedAt(i * SPARK_STEP));
+  return out;
+}
+
+/** Writing speed on the Overview's tile: 74 tok/s on 0.0.31, then it counts to 175 on 0.0.32 and the spark rises. */
+function Qwen4Speed({ time }: { time: number }): ReactElement {
+  return (
+    <div className={app.fit}>
+      <div className={`${styles.canvas} ${styles.speed}`} inert>
+        <StatTile
+          label={DEMO.writingSpeed}
+          value={String(speedAt(time))}
+          unit={DEMO.speedUnit}
+          countUp={false}
+          spark={{ data: sparkAt(time), label: DEMO.speedSpark }}
+          hint={DEMO.speedModel}
+          footer={
+            <span className={styles.version}>
+              <SwapText text={time < SPEED.from ? DEMO.speedBefore : DEMO.speedAfter} />
+            </span>
+          }
+        />
+      </div>
+    </div>
+  );
+}
+
+/** ms: the search runs and ends, the page is read, the answer streams, and the turn ends with its sources. */
+const WEB_TURN = {
+  search: 900,
+  searched: 1700,
+  read: 2200,
+  readDone: 2900,
+  answer: 3400,
+  answerEnd: 4300,
+  done: 4600,
+} as const;
+const SEARCH_TEXT = formatSearchText(
+  'duckduckgo',
+  DEMO.webSources.map((source) => ({
+    title: source.title,
+    url: `https://${source.host}/`,
+    date: null,
+    snippet: source.title,
+  })),
+);
+
+/** A web call's row, as the thread draws it. */
+function WebCallRow({ entry, live }: { entry: ToolEntry; live: boolean }): ReactElement | null {
+  const web = webCallOf(entry);
+  if (web === null) return null;
+  return (
+    <WebRow
+      entry={entry}
+      call={web.call}
+      result={web.result}
+      live={live}
+      refusal={null}
+      notAllowed={false}
+      asking={false}
+    />
+  );
+}
+
+const ANSWER = words(DEMO.webAnswer);
+const WORK_LINKS = { mode: 'work' } as const;
+/** The sources row's chips; plain text, as the demo links nowhere. */
+const SOURCES: readonly SourceItem[] = DEMO.webSources.map((source) => ({
+  url: source.host,
+  host: source.host,
+  title: source.title,
+}));
+
+/** A Work thread: the agent searches the web with DuckDuckGo, reads a page, answers, and lists the pages it used. */
+function WorkWeb({ time }: { time: number }): ReactElement {
+  const search = toolAt(
+    time,
+    WEB_TURN.search,
+    WEB_TURN.searched,
+    WEB_SEARCH_TOOL,
+    { query: DEMO.webQuery },
+    SEARCH_TEXT,
+  );
+  const read = toolAt(
+    time,
+    WEB_TURN.read,
+    WEB_TURN.readDone,
+    WEB_FETCH_TOOL,
+    { url: DEMO.webPage },
+    formatPageText('direct', { url: DEMO.webPage, title: DEMO.webSources[0].title, part: null, text: DEMO.webAnswer }),
+  );
+  const shown =
+    time < WEB_TURN.answer
+      ? 0
+      : Math.min(
+          ANSWER.length,
+          Math.ceil(((time - WEB_TURN.answer) / (WEB_TURN.answerEnd - WEB_TURN.answer)) * ANSWER.length),
+        );
+  const streaming = time >= WEB_TURN.answer && time < WEB_TURN.done;
+  return (
+    <div className={app.fit}>
+      <div className={`${styles.canvas} ${styles.work}`} inert>
+        <div className={app.thread}>
+          <Message role="user" variant="chat">
+            <MessageText text={DEMO.webAsk} />
+          </Message>
+          {time >= WEB_TURN.search ? (
+            <RowLookContext.Provider value="flush">
+              <div className={app.steps}>
+                <WebCallRow entry={search} live={time < WEB_TURN.searched} />
+                {time >= WEB_TURN.read ? <WebCallRow entry={read} live={time < WEB_TURN.readDone} /> : null}
+              </div>
+            </RowLookContext.Provider>
+          ) : null}
+          {time >= WEB_TURN.answer ? (
+            <Message role="assistant" variant="chat" streaming={streaming} status={CHAT.writing}>
+              <ChatMarkdown text={ANSWER.slice(0, shown).join('')} streaming={streaming} links={WORK_LINKS} />
+            </Message>
+          ) : null}
+          {time >= WEB_TURN.done ? <SourceList sources={SOURCES} label={CHAT.sourcesFound} /> : null}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /** A past demo, as a function of the loop time. */
 export function pastDemoFor(key: PastDemoKey): (time: number) => ReactNode {
   switch (key) {
@@ -633,6 +884,12 @@ export function pastDemoFor(key: PastDemoKey): (time: number) => ReactNode {
       return (time: number) => <RemotePair time={time} />;
     case 'remote-switch':
       return (time: number) => <RemoteSwitch time={time} />;
+    case 'remote-cloudflare':
+      return (time: number) => <RemoteCloudflare time={time} />;
+    case 'qwen4-speed':
+      return (time: number) => <Qwen4Speed time={time} />;
+    case 'work-web':
+      return (time: number) => <WorkWeb time={time} />;
   }
 }
 
@@ -661,5 +918,11 @@ export function pastPosterFor(key: PastDemoKey): number {
       return REMOTE_PAIR_POSTER;
     case 'remote-switch':
       return REMOTE_SWITCH_POSTER;
+    case 'remote-cloudflare':
+      return 5600;
+    case 'qwen4-speed':
+      return 4000;
+    case 'work-web':
+      return 5800;
   }
 }

@@ -16,9 +16,8 @@ import { Dialog, DialogContent } from '../../components/arc/dialog/dialog';
 import { Input } from '../../components/arc/input/input';
 import { motionTokens } from '../../components/arc/motion-tokens';
 import { NumberField } from '../../components/arc/number-field/number-field';
+import { HostEngineProblem } from '../../components/host-engine-problem';
 import { useNow } from '../../components/wait-clock';
-import { fill } from '../../lib/chat-strings';
-import { ENGINE } from '../../lib/engine-strings';
 import { errMessage } from '../../lib/errors';
 import {
   cancelPairRequest,
@@ -752,18 +751,7 @@ export function RemotePairDialog({ target, open, remote, refresh, onClose }: Rem
               ) : null}
             </fieldset>
           ) : null}
-          {problem !== null ? (
-            <div className={styles.problem} data-starting={starting ? '' : undefined}>
-              <Alert tone={problem.tone} title={problem.title}>
-                {problem.body}
-              </Alert>
-              {starting ? (
-                <p className={styles.starting} role="status">
-                  <LiveLabel active>{fill(ENGINE.host.connecting, { host: shownName })}</LiveLabel>
-                </p>
-              ) : null}
-            </div>
-          ) : null}
+          {problem !== null ? <HostEngineProblem problem={problem} host={shownName} starting={starting} /> : null}
           <div className={styles.footer}>
             <span className={styles.footerEnd}>
               <Button type="button" variant="ghost" size="sm" disabled={connecting} onClick={close}>
