@@ -1271,30 +1271,30 @@ impl Decoder {
         } else {
             None
         };
-        let ckpt_hist = if let Some(r) = ckpt_row.filter(|_| prepared.is_some() && cuda_gdn_eligible)
-        {
-            let hist_len = c.linear_conv_kernel_dim - 1;
-            let width = qkv.shape_at(2)?;
-            let qkv_2d = qkv.reshape(&[t, width])?;
-            let hist = if r >= hist_len {
-                // Deep-copy the 3-row slice so the tiny checkpoint does not pin
-                // the full `[1, t, width]` `qkv` prefill allocation.
-                qkv_2d
-                    .slice_axis(0, (r - hist_len) as i64, r as i64)?
-                    .deep_copy()?
-            } else {
-                let need_old = hist_len - r;
-                let tail = match old_conv.as_ref() {
-                    Some(old) => old.slice_axis(0, r as i64, hist_len as i64)?,
-                    None => MxArray::zeros(&[need_old as i64, width], Some(qkv.dtype()?))?,
+        let ckpt_hist =
+            if let Some(r) = ckpt_row.filter(|_| prepared.is_some() && cuda_gdn_eligible) {
+                let hist_len = c.linear_conv_kernel_dim - 1;
+                let width = qkv.shape_at(2)?;
+                let qkv_2d = qkv.reshape(&[t, width])?;
+                let hist = if r >= hist_len {
+                    // Deep-copy the 3-row slice so the tiny checkpoint does not pin
+                    // the full `[1, t, width]` `qkv` prefill allocation.
+                    qkv_2d
+                        .slice_axis(0, (r - hist_len) as i64, r as i64)?
+                        .deep_copy()?
+                } else {
+                    let need_old = hist_len - r;
+                    let tail = match old_conv.as_ref() {
+                        Some(old) => old.slice_axis(0, r as i64, hist_len as i64)?,
+                        None => MxArray::zeros(&[need_old as i64, width], Some(qkv.dtype()?))?,
+                    };
+                    let head = qkv_2d.slice_axis(0, 0, r as i64)?;
+                    MxArray::concatenate(&tail, &head, 0)?
                 };
-                let head = qkv_2d.slice_axis(0, 0, r as i64)?;
-                MxArray::concatenate(&tail, &head, 0)?
+                Some(hist)
+            } else {
+                None
             };
-            Some(hist)
-        } else {
-            None
-        };
         let state = match &cache.recurrent {
             Some(s) => s.clone(),
             None => MxArray::zeros(&[1, nh, vd, kd], Some(DType::Float32))?,

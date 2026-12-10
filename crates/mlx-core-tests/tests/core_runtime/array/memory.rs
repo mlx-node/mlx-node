@@ -1,9 +1,11 @@
 use mlx_core::array::memory::{
     FreeReleasedSources, PAGED_PREFILL_CHUNK_SIZE_DEFAULT,
     PRIVACY_FILTER_CACHE_CLEAR_INTERVAL_DEFAULT, SoftTrimPhase, TEST_CLEAR_CACHE_CALLS,
-    TEST_SOFT_TRIM_CALLS, TEST_TRIM_CACHE_CALLS, materialize_weights,
-    metal_soft_trim_bounds_for_cap, parse_chunk_size, parse_privacy_filter_cache_clear_interval,
-    should_clear_for_privacy_filter_call, soft_trim_metal_cache, trim_cache, trim_cache_if_above,
+    TEST_SOFT_TRIM_CALLS, TEST_TRIM_CACHE_CALLS, cuda_soft_trim_bounds,
+    cuda_soft_trim_bounds_for_threshold, materialize_weights, maybe_clear_cache_for_paged_step,
+    metal_soft_trim_bounds_for_cap, paged_decode_cache_clear_interval, parse_chunk_size,
+    parse_privacy_filter_cache_clear_interval, should_clear_for_privacy_filter_call,
+    soft_trim_cuda_cache, soft_trim_metal_cache, trim_cache, trim_cache_if_above,
 };
 use mlx_core::array::{DType, MxArray};
 
@@ -384,4 +386,59 @@ fn trim_cache_and_trim_cache_if_above_exercise_fast_path_and_eviction() {
         TEST_SOFT_TRIM_CALLS.with(std::cell::Cell::get),
         checks_before + 1
     );
+}
+
+#[test]
+fn cuda_soft_trim_bounds_and_soft_trim_cuda_cache_enforce_2x_hysteresis() {
+    const MIB: u64 = 1u64 << 20;
+    const GIB: u64 = 1u64 << 30;
+
+    assert_eq!(cuda_soft_trim_bounds_for_threshold(0), (0, 0));
+    for threshold in [1, 2, 3, 7, 15, GIB, 2 * GIB, 4 * GIB, 8 * GIB] {
+        let (hi, lo) = cuda_soft_trim_bounds_for_threshold(threshold);
+        assert_eq!(hi, threshold);
+        assert_eq!(lo, threshold / 2);
+        assert!(lo <= hi);
+    }
+    assert_eq!(cuda_soft_trim_bounds_for_threshold(2 * GIB), (2 * GIB, GIB));
+    assert_eq!(cuda_soft_trim_bounds_for_threshold(GIB), (GIB, 512 * MIB));
+
+    let (hi, lo) = cuda_soft_trim_bounds();
+    assert!(
+        hi >= GIB,
+        "CUDA high-water must be at least 1 GiB, got {hi}"
+    );
+    assert_eq!(lo, hi / 2);
+
+    // `soft_trim_cuda_cache` increments the soft-trim check counter without
+    // invoking nuclear `clear_cache`.
+    let clears_before = TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get);
+    let checks_before = TEST_SOFT_TRIM_CALLS.with(std::cell::Cell::get);
+    let _ = soft_trim_cuda_cache();
+    assert_eq!(
+        TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get),
+        clears_before
+    );
+    assert_eq!(
+        TEST_SOFT_TRIM_CALLS.with(std::cell::Cell::get),
+        checks_before + 1
+    );
+
+    // On CUDA or Metal, `maybe_clear_cache_for_paged_step` at the cadence step
+    // routes through soft-trim instead of calling nuclear `clear_cache`.
+    if mlx_core::accelerator::cuda_ops_available() || mlx_core::accelerator::metal_ops_available() {
+        let step = paged_decode_cache_clear_interval() - 1;
+        let checks_before_step = TEST_SOFT_TRIM_CALLS.with(std::cell::Cell::get);
+        maybe_clear_cache_for_paged_step(step);
+        assert_eq!(
+            TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get),
+            clears_before,
+            "paged decode step cadence must not call nuclear clear_cache on GPU"
+        );
+        assert_eq!(
+            TEST_SOFT_TRIM_CALLS.with(std::cell::Cell::get),
+            checks_before_step + 1,
+            "paged decode step cadence must invoke soft-trim on GPU"
+        );
+    }
 }

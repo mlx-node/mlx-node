@@ -38,8 +38,9 @@ thread_local! {
     pub static TEST_CLEAR_CACHE_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Incremented once per [`trim_cache`] call.
     pub static TEST_TRIM_CACHE_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    /// Incremented once per [`soft_trim_metal_cache`] invocation (including
-    /// fast-path skips when cached memory is at or below the high-water mark).
+    /// Incremented once per [`soft_trim_metal_cache`] or [`soft_trim_cuda_cache`]
+    /// invocation (including fast-path skips when cached memory is at or below
+    /// the high-water mark).
     pub static TEST_SOFT_TRIM_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
@@ -148,6 +149,35 @@ pub fn soft_trim_metal_cache(phase: SoftTrimPhase) -> u64 {
     #[cfg(any(test, feature = "test-hooks"))]
     TEST_SOFT_TRIM_CALLS.with(|c| c.set(c.get() + 1));
     let (high_water, target) = metal_soft_trim_bounds(phase);
+    trim_cache_if_above(high_water, target)
+}
+
+/// Pure 2× hysteresis-bound computation for [`cuda_soft_trim_bounds`]: derives
+/// `(high_water_bytes, target_bytes)` from `threshold_bytes`.
+#[inline]
+pub fn cuda_soft_trim_bounds_for_threshold(threshold_bytes: u64) -> (u64, u64) {
+    (threshold_bytes, threshold_bytes / 2)
+}
+
+/// Derive `(high_water_bytes, target_bytes)` for CUDA soft-trimming with 2×
+/// hysteresis from [`crate::accelerator::cuda_cache_clear_threshold_bytes`].
+#[inline]
+pub fn cuda_soft_trim_bounds() -> (u64, u64) {
+    let threshold = crate::accelerator::cuda_cache_clear_threshold_bytes().max(0.0) as u64;
+    cuda_soft_trim_bounds_for_threshold(threshold)
+}
+
+/// Soft-trim the CUDA caching allocator using 2× hysteresis bounds derived
+/// from [`crate::accelerator::cuda_cache_clear_threshold_bytes`].
+///
+/// Only trims when current cache memory exceeds `high_water`, evicting oldest
+/// LRU buffers down to `target` without GPU stream synchronization or WDDM
+/// `cudaMemPoolTrimTo(0)` stalls.
+#[inline]
+pub fn soft_trim_cuda_cache() -> u64 {
+    #[cfg(any(test, feature = "test-hooks"))]
+    TEST_SOFT_TRIM_CALLS.with(|c| c.set(c.get() + 1));
+    let (high_water, target) = cuda_soft_trim_bounds();
     trim_cache_if_above(high_water, target)
 }
 
@@ -368,10 +398,7 @@ pub fn paged_decode_cache_clear_interval() -> i32 {
 pub fn maybe_clear_cache_for_paged_step(step: i32) {
     if (step + 1) % paged_decode_cache_clear_interval() == 0 {
         if crate::accelerator::cuda_ops_available() {
-            if get_cache_memory() <= crate::accelerator::cuda_cache_clear_threshold_bytes() {
-                return;
-            }
-            clear_cache();
+            soft_trim_cuda_cache();
         } else if crate::accelerator::metal_ops_available() {
             soft_trim_metal_cache(SoftTrimPhase::Decode);
         } else {
@@ -500,6 +527,8 @@ pub fn maybe_eval_clear_for_paged_prefill_layer(
         super::MxArray::eval_arrays_with_context(&[hidden_states], "paged_prefill_layer_barrier")?;
         if crate::accelerator::metal_ops_available() {
             soft_trim_metal_cache(SoftTrimPhase::Prefill);
+        } else if crate::accelerator::cuda_ops_available() {
+            soft_trim_cuda_cache();
         } else {
             clear_cache();
         }
@@ -614,7 +643,7 @@ pub fn maybe_clear_cache_for_privacy_filter_call() {
     static CALLS: AtomicI64 = AtomicI64::new(0);
     let n = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
     if should_clear_for_privacy_filter_call(n, privacy_filter_cache_clear_interval()) {
-        if crate::accelerator::metal_ops_available() {
+        if crate::accelerator::metal_ops_available() || crate::accelerator::cuda_ops_available() {
             trim_cache_if_above(256 << 20, 64 << 20);
         } else {
             clear_cache();

@@ -101,7 +101,7 @@ bool mlx_array_pack_u32_views(const uint32_t* data,
     // Pass 1: validate every view spec before allocating anything.
     size_t shape_cursor = 0;
     for (size_t i = 0; i < num_views; ++i) {
-      if (dtypes[i] != INT32 && dtypes[i] != UINT32) {
+      if (dtypes[i] != BridgeDType::INT32 && dtypes[i] != BridgeDType::UINT32) {
         return false;
       }
       const size_t nd = ndims[i];

@@ -4961,10 +4961,9 @@ impl Inner {
         } else if !crate::accelerator::host_has_metal()
             && !crate::engine::persistence::compiled_forward_backend_available()
             && super::cuda_qwen4_fast_enabled()
-            && crate::array::get_cache_memory()
-                > crate::accelerator::cuda_cache_clear_threshold_bytes()
         {
-            crate::array::clear_cache();
+            let threshold = crate::accelerator::cuda_cache_clear_threshold_bytes() as u64;
+            crate::array::trim_cache_if_above(threshold, threshold / 2);
         }
         result
     }
@@ -6109,11 +6108,8 @@ impl HybridSchedulerBackend for Inner {
                 && !crate::engine::persistence::compiled_forward_backend_available()
                 && super::cuda_qwen4_fast_enabled()
             {
-                if crate::array::get_cache_memory()
-                    > crate::accelerator::cuda_cache_clear_threshold_bytes()
-                {
-                    crate::array::clear_cache();
-                }
+                let threshold = crate::accelerator::cuda_cache_clear_threshold_bytes() as u64;
+                crate::array::trim_cache_if_above(threshold, threshold / 2);
                 set_last_prefill_slice_synchronized(self, true);
             } else if crate::accelerator::host_has_metal() {
                 // `ResumablePrefill` just ran blocking

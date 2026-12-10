@@ -645,7 +645,9 @@ pub fn ple_gate_conv_cuda_ckpt(
     if x_shape.len() < 2 {
         return Ok(None);
     }
-    let w = *x_shape.last().unwrap();
+    let Some(&w) = x_shape.last() else {
+        return Ok(None);
+    };
     if w <= 0 {
         return Ok(None);
     }
@@ -726,9 +728,11 @@ pub fn ple_gate_conv_cuda_ckpt(
     } else {
         let need_old = PLE_CONV_KEEP - ckpt_row;
         let tail = match history {
-            Some(old) => old
-                .reshape(&[PLE_CONV_KEEP as i64, w])?
-                .slice_axis(0, ckpt_row as i64, PLE_CONV_KEEP as i64)?,
+            Some(old) => old.reshape(&[PLE_CONV_KEEP as i64, w])?.slice_axis(
+                0,
+                ckpt_row as i64,
+                PLE_CONV_KEEP as i64,
+            )?,
             None => MxArray::zeros(&[need_old as i64, w], Some(DType::BFloat16))?,
         };
         let head = conv_in.slice_axis(0, 0, ckpt_row as i64)?;

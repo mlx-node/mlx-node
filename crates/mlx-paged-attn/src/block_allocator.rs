@@ -1279,6 +1279,7 @@ impl BlockAllocator {
     ///
     /// Returns the cached block if found, incrementing its ref count. It
     /// stamps nothing: a walk stamps its tip once.
+    #[cfg(test)]
     pub(crate) fn lookup_prefix(&mut self, hash: u64) -> Option<Arc<PhysicalBlock>> {
         let entry = self.prefix_cache.get(&hash)?;
         entry.block.incref();
@@ -3428,7 +3429,13 @@ mod tests {
         let mut prefix_cache_before: Vec<(u64, u32, usize)> = allocator
             .prefix_cache
             .iter()
-            .map(|(&hash, entry)| (hash, entry.block.block_id, Arc::as_ptr(&entry.block) as usize))
+            .map(|(&hash, entry)| {
+                (
+                    hash,
+                    entry.block.block_id,
+                    Arc::as_ptr(&entry.block) as usize,
+                )
+            })
             .collect();
         prefix_cache_before.sort_unstable();
         let mut identities_before: Vec<(u64, Option<PrefixCacheBlockIdentity>)> = allocator
@@ -3458,7 +3465,13 @@ mod tests {
         let mut prefix_cache_after: Vec<(u64, u32, usize)> = allocator
             .prefix_cache
             .iter()
-            .map(|(&hash, entry)| (hash, entry.block.block_id, Arc::as_ptr(&entry.block) as usize))
+            .map(|(&hash, entry)| {
+                (
+                    hash,
+                    entry.block.block_id,
+                    Arc::as_ptr(&entry.block) as usize,
+                )
+            })
             .collect();
         prefix_cache_after.sort_unstable();
         let mut identities_after: Vec<(u64, Option<PrefixCacheBlockIdentity>)> = allocator
@@ -5427,9 +5440,7 @@ mod tests {
 
         // Aligned high-bit keys (multiples of 2^32) must also spread across
         // low bucket bits thanks to the high-to-low fold.
-        let aligned_low: HashSet<u64> = (0u64..256)
-            .map(|v| hash_one_u64(v << 32) & 0xFF)
-            .collect();
+        let aligned_low: HashSet<u64> = (0u64..256).map(|v| hash_one_u64(v << 32) & 0xFF).collect();
         assert!(
             aligned_low.len() > 100,
             "aligned keys should spread across low bucket bits, got {}",

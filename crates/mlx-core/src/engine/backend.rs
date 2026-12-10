@@ -190,7 +190,7 @@ pub trait DecodeStep {
     fn maintain_cache(&mut self, step: i32) {
         if (step + 1) % 256 == 0 {
             if crate::accelerator::cuda_ops_available() {
-                crate::array::clear_cache();
+                crate::array::soft_trim_cuda_cache();
             } else {
                 crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Decode);
             }

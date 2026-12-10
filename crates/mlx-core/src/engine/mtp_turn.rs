@@ -1888,7 +1888,7 @@ pub fn run_mtp_turn<B: MtpBackend, R: rand::Rng>(
         // single-token loop's cadence in token-count units).
         if generated.len() >= last_clear_at + 256 {
             if crate::accelerator::cuda_ops_available() {
-                crate::array::synchronize_and_clear_cache();
+                crate::array::soft_trim_cuda_cache();
             } else {
                 crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Decode);
             }

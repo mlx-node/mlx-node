@@ -411,10 +411,8 @@ pub fn run_paged_turn<B: PagedBackend>(
     // recycled freelists before decode while still draining above threshold).
     if crate::accelerator::cuda_ops_available() {
         crate::array::synchronize();
-        if crate::array::get_cache_memory() > crate::accelerator::cuda_cache_clear_threshold_bytes()
-        {
-            crate::array::clear_cache();
-        }
+        let threshold = crate::accelerator::cuda_cache_clear_threshold_bytes() as u64;
+        crate::array::trim_cache_if_above(threshold, threshold / 2);
     } else if crate::accelerator::metal_ops_available() {
         crate::array::synchronize();
         let threshold = crate::accelerator::metal_cache_clear_threshold_bytes() as u64;

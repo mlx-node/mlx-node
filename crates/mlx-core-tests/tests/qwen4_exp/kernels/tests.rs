@@ -10254,9 +10254,18 @@ fn qwen4_ple_gate_conv_cuda_ckpt_parity() {
         .unwrap()
         .expect("ple_gate_conv_cuda_ckpt admitted");
 
-        assert_eq!(got_x.shape().unwrap().as_ref(), &[1, t_len as i64, W as i64]);
-        assert_eq!(got_next_h.shape().unwrap().as_ref(), &[KEEP as i64, W as i64]);
-        assert_eq!(got_ckpt_h.shape().unwrap().as_ref(), &[KEEP as i64, W as i64]);
+        assert_eq!(
+            got_x.shape().unwrap().as_ref(),
+            &[1, t_len as i64, W as i64]
+        );
+        assert_eq!(
+            got_next_h.shape().unwrap().as_ref(),
+            &[KEEP as i64, W as i64]
+        );
+        assert_eq!(
+            got_ckpt_h.shape().unwrap().as_ref(),
+            &[KEEP as i64, W as i64]
+        );
 
         // Two-pass reference: [0..ckpt_row] then [ckpt_row..t_len].
         let r = ckpt_row as i64;
@@ -10366,7 +10375,8 @@ fn qwen4_gdn_cuda_ckpt_parity() {
         arr.eval();
         arr.to_float32()
             .unwrap()
-            .into_iter()
+            .iter()
+            .copied()
             .map(f32::to_bits)
             .collect()
     };
@@ -10394,9 +10404,7 @@ fn qwen4_gdn_cuda_ckpt_parity() {
         let z: Vec<f32> = (0..t * HV * D)
             .map(|_| f32_round_bf16(rng.uniform(-1.5, 1.5)))
             .collect();
-        let state0: Vec<f32> = (0..HV * D * D)
-            .map(|_| rng.uniform(-0.15, 0.15))
-            .collect();
+        let state0: Vec<f32> = (0..HV * D * D).map(|_| rng.uniform(-0.15, 0.15)).collect();
         let w_f32: Vec<f32> = (0..D).map(|_| rng.uniform(0.7, 1.3)).collect();
 
         let qa = bf16_array(&q, &[1, t as i64, HK as i64, D as i64]);

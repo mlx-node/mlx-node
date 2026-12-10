@@ -334,7 +334,10 @@ impl Decoder {
                         // by splitting only the GDN recurrence along axis 1 (no extra
                         // projections, MoE, QSA, or PLE work).
                         let run_slice =
-                            |start: i64, end: i64, st: &MxArray| -> Result<Option<(MxArray, MxArray)>> {
+                            |start: i64,
+                             end: i64,
+                             st: &MxArray|
+                             -> Result<Option<(MxArray, MxArray)>> {
                                 let len = (end - start) as usize;
                                 let qs = q.slice_axis(1, start, end)?;
                                 let ks = k.slice_axis(1, start, end)?;

@@ -294,7 +294,10 @@ mod tests {
         let b3_id = b3.block_id;
         table.append_blocks(vec![b2, b3]);
         assert_eq!(table.physical_revision(), 2);
-        assert_eq!(table.block_ids(), [ids_first[0], ids_first[1], b2_id, b3_id]);
+        assert_eq!(
+            table.block_ids(),
+            [ids_first[0], ids_first[1], b2_id, b3_id]
+        );
 
         // Cloning from a slice bumps revision once.
         let b4 = allocator.allocate().unwrap();
