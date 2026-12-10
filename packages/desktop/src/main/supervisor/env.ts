@@ -20,20 +20,21 @@
 import { QUARANTINED_ENV, TURN_JOURNAL_ENV } from '../../inference/turn-journal.js';
 
 /**
- * `MLX_INFERENCE_TRACE_FILE` is the ONLY way a class-(b) failure is observable
- * on the eval / paged-attention paths.
+ * `MLX_NATIVE_ERROR_FILE` is the supervisor's dedicated, non-rotating channel
+ * for class-(b) swallowed C++ exceptions on the eval / paged-attention paths.
  *
- * `mlx_trace_native_error` (crates/mlx-sys/src/common/mlx_common.h) writes
- * `native_error context=... detail="..."` whenever `MLX_INFERENCE_TRACE_FILE`
- * is set — even when verbose `MLX_INFERENCE_TRACE` is unset/off. That lets the
- * supervisor detect swallowed C++ exceptions without enabling the verbose Rust
- * `[MLX_TRACE]` firehose (which stays opt-in via `MLX_INFERENCE_TRACE=1` in
- * `baseEnv` or `overrides`). With `MLX_INFERENCE_TRACE_FILE` unset,
- * `mlx_array_eval` / `mlx_synchronize` / `mlx_clear_cache` catch the C++
- * exception, write nothing, and hand back arrays whose contents are wrong while
- * `/health` reports `ok`.
+ * `mlx_trace_native_error` (crates/mlx-sys/src/common/mlx_common.h) appends
+ * `native_error context=... detail="..."` to `MLX_NATIVE_ERROR_FILE` (stopping
+ * at a 4 MiB cap rather than truncating, so the earliest errors are never
+ * erased) and mirrors the line to `MLX_INFERENCE_TRACE_FILE` when set to a
+ * distinct path — even when verbose `MLX_INFERENCE_TRACE` is unset/off.
+ * Separating `MLX_NATIVE_ERROR_FILE` from `MLX_INFERENCE_TRACE_FILE` ensures
+ * that opting into the verbose Rust `[MLX_TRACE]` firehose (`MLX_INFERENCE_TRACE=1`)
+ * and its 64 MiB trace rotation can never truncate or delay supervisor `lying`
+ * detection.
  */
 const TRACE_FILE = 'MLX_INFERENCE_TRACE_FILE';
+const NATIVE_ERROR_FILE = 'MLX_NATIVE_ERROR_FILE';
 
 export interface ChildEnvInput {
   /**
@@ -54,8 +55,14 @@ export interface ChildEnvInput {
   enginePolicyEnv: Readonly<Record<string, string>>;
   /** Supervisor-chosen settings, e.g. the models directory picked in the UI. */
   overrides?: Readonly<Record<string, string>>;
-  /** Absolute path this generation's child must write its trace to. */
+  /** Absolute path this generation's child must write its verbose trace to. */
   traceFile: string;
+  /**
+   * Absolute path this generation's child must write class-(b) `native_error`
+   * records to. Distinct from {@link traceFile} so Rust trace rotation never
+   * interferes with supervisor `lying` detection.
+   */
+  nativeErrorFile: string;
   /** This generation's turn journal directory. */
   turnJournal: string;
   /** Fingerprints the child must refuse (Splash `Quarantine.refuses`). */
@@ -69,19 +76,19 @@ export interface ChildEnvInput {
  *      semantics where a value the user already set in their shell wins;
  *   2. the inherited environment — the user's shell overrides the policy;
  *   3. supervisor overrides — chosen in the UI, so they beat the shell;
- *   4. `MLX_INFERENCE_TRACE_FILE` and the turn journal pair — FORCED, above
- *      everything: a shell value would point native-error tracing at a file the
- *      supervisor is not watching, hide the journal from MAIN, or lift a
- *      quarantine.
+ *   4. `MLX_NATIVE_ERROR_FILE`, `MLX_INFERENCE_TRACE_FILE`, and the turn
+ *      journal pair — FORCED, above everything: a shell value would point
+ *      native-error tracing at a file the supervisor is not watching, hide the
+ *      journal from MAIN, or lift a quarantine.
  *
- * `MLX_INFERENCE_TRACE_FILE` is last and unconditional because it is not a
- * preference: a user with `MLX_INFERENCE_TRACE_FILE` already exported would
- * otherwise point the child's native errors at a file the supervisor is not
- * watching, and the `lying` state would silently stop working — the failure
- * mode being that everything looks fine, which is precisely what class (b)
- * already does. Verbose `MLX_INFERENCE_TRACE` is intentionally NOT forced here
- * so `[MLX_TRACE]` stays off unless explicitly requested via `baseEnv` or
- * `overrides`.
+ * Both trace paths are last and unconditional because they are not preferences:
+ * a user with `MLX_NATIVE_ERROR_FILE` or `MLX_INFERENCE_TRACE_FILE` already
+ * exported would otherwise point the child's native errors at a file the
+ * supervisor is not watching, and the `lying` state would silently stop working
+ * — the failure mode being that everything looks fine, which is precisely what
+ * class (b) already does. Verbose `MLX_INFERENCE_TRACE` is intentionally NOT
+ * forced here so `[MLX_TRACE]` stays off unless explicitly requested via
+ * `baseEnv` or `overrides`.
  */
 export function buildChildEnv(input: ChildEnvInput): Record<string, string> {
   const env: Record<string, string> = { ...input.enginePolicyEnv };
@@ -90,6 +97,7 @@ export function buildChildEnv(input: ChildEnvInput): Record<string, string> {
   }
   Object.assign(env, input.overrides ?? {});
   env[TRACE_FILE] = input.traceFile;
+  env[NATIVE_ERROR_FILE] = input.nativeErrorFile;
   env[TURN_JOURNAL_ENV] = input.turnJournal;
   env[QUARANTINED_ENV] = [...input.quarantined].join(',');
   return env;

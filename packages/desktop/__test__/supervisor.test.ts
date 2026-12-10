@@ -764,6 +764,51 @@ describe('lying', () => {
     await supervisor.restart();
     expect(supervisor.snapshot()).toMatchObject({ state: 'running', nativeErrors: [] });
   });
+
+  // When verbose tracing rotates MLX_INFERENCE_TRACE_FILE immediately after a
+  // native_error is written (before the next watcher poll), the supervisor must
+  // still observe the error via its dedicated non-rotating MLX_NATIVE_ERROR_FILE
+  // channel without losing or double-counting it.
+  it('still flips to lying when verbose MLX_INFERENCE_TRACE_FILE rotates immediately after a native_error', async () => {
+    const { supervisor } = makeSupervisor({
+      baseEnv: { ...process.env, MLX_INFERENCE_TRACE: '1' },
+      timings: { tracePollMs: 60 },
+    });
+    await supervisor.start();
+
+    const tracePath = supervisor.snapshot().traceFile!;
+    await supervisor.request({
+      op: 'trace',
+      lines: ['native_error context=array_eval detail="survived rotation"'],
+    });
+    // Immediately simulate Rust truncating/rotating MLX_INFERENCE_TRACE_FILE
+    // before the async watcher poll fires.
+    writeFileSync(tracePath, '[MLX_TRACE] fresh_line_after_64mib_rotation=1\n');
+
+    const snapshot = await waitFor(supervisor, (s) => s.state === 'lying', 'the lying state');
+    expect(snapshot.nativeErrors).toEqual([
+      expect.objectContaining({ context: 'array_eval', detail: 'survived rotation' }),
+    ]);
+
+    // Subsequent rotations of the verbose trace file never replay the error.
+    writeFileSync(tracePath, '[MLX_TRACE] second_rotation=1\n');
+    await sleep(150);
+    expect(supervisor.snapshot().nativeErrors).toHaveLength(1);
+  });
+
+  // Generation numbers restart at 1 every app launch; a stale native-error file
+  // left from an earlier run must be wiped before watching.
+  it('ignores a stale native-error file left by an earlier app run', async () => {
+    const { supervisor, dir } = makeSupervisor();
+    mkdirSync(join(dir, 'trace'), { recursive: true });
+    writeFileSync(
+      join(dir, 'trace', 'inference-1.native-errors.log'),
+      'native_error context=stale detail="from earlier app launch"\n',
+    );
+    await supervisor.start();
+    await sleep(120);
+    expect(supervisor.snapshot()).toMatchObject({ state: 'running', nativeErrors: [] });
+  });
 });
 
 describe('fork-time environment', () => {
@@ -785,28 +830,36 @@ describe('fork-time environment', () => {
   it('hands the child its trace file and the engine policy without forcing verbose tracing', async () => {
     const cleanEnv = { ...process.env };
     delete cleanEnv.MLX_INFERENCE_TRACE;
-    const { supervisor } = makeSupervisor({ baseEnv: cleanEnv });
+    const { supervisor, dir } = makeSupervisor({ baseEnv: cleanEnv });
     await supervisor.start();
 
     const seen = await supervisor.request<Record<string, string | null>>({
       op: 'env',
-      names: ['MLX_INFERENCE_TRACE', 'MLX_INFERENCE_TRACE_FILE', 'MLX_PAGED_PREFILL_CHUNK_SIZE'],
+      names: [
+        'MLX_INFERENCE_TRACE',
+        'MLX_INFERENCE_TRACE_FILE',
+        'MLX_NATIVE_ERROR_FILE',
+        'MLX_PAGED_PREFILL_CHUNK_SIZE',
+      ],
     });
     expect(seen.MLX_INFERENCE_TRACE).toBeNull();
     expect(seen.MLX_INFERENCE_TRACE_FILE).toBe(supervisor.snapshot().traceFile);
+    expect(seen.MLX_NATIVE_ERROR_FILE).toBe(join(dir, 'trace', 'inference-1.native-errors.log'));
+    expect(seen.MLX_NATIVE_ERROR_FILE).not.toBe(seen.MLX_INFERENCE_TRACE_FILE);
     expect(seen.MLX_PAGED_PREFILL_CHUNK_SIZE).toBe('2048');
   });
 
-  it('passes explicit MLX_INFERENCE_TRACE=1 through to the child while keeping the supervised trace file', async () => {
-    const { supervisor } = makeSupervisor({ baseEnv: { ...process.env, MLX_INFERENCE_TRACE: '1' } });
+  it('passes explicit MLX_INFERENCE_TRACE=1 through to the child while keeping the supervised trace files', async () => {
+    const { supervisor, dir } = makeSupervisor({ baseEnv: { ...process.env, MLX_INFERENCE_TRACE: '1' } });
     await supervisor.start();
 
     const seen = await supervisor.request<Record<string, string | null>>({
       op: 'env',
-      names: ['MLX_INFERENCE_TRACE', 'MLX_INFERENCE_TRACE_FILE'],
+      names: ['MLX_INFERENCE_TRACE', 'MLX_INFERENCE_TRACE_FILE', 'MLX_NATIVE_ERROR_FILE'],
     });
     expect(seen.MLX_INFERENCE_TRACE).toBe('1');
     expect(seen.MLX_INFERENCE_TRACE_FILE).toBe(supervisor.snapshot().traceFile);
+    expect(seen.MLX_NATIVE_ERROR_FILE).toBe(join(dir, 'trace', 'inference-1.native-errors.log'));
   });
 
   it('never mutates the supervising process environment', async () => {

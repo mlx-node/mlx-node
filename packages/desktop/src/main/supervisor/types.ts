@@ -180,9 +180,9 @@ export type Lifecycle = 'stopped' | 'starting' | 'running' | 'restarting' | 'fai
  * A class-(b) failure — `mlx_array_eval` / `mlx_synchronize` / `mlx_clear_cache`
  * catching the C++ exception and calling `mlx_trace_native_error` — produces no
  * JS error, no HTTP error, and a `/health` that says `ok`. The output is simply
- * wrong. `MLX_INFERENCE_TRACE_FILE` is the only way that is observable at all
- * (without requiring verbose `MLX_INFERENCE_TRACE=1`), and must be set at fork
- * time.
+ * wrong. `MLX_NATIVE_ERROR_FILE` (with `MLX_INFERENCE_TRACE_FILE` as inline
+ * mirror) is the only way that is observable at all (without requiring verbose
+ * `MLX_INFERENCE_TRACE=1`), and must be set at fork time.
  */
 export type SupervisorState = Lifecycle | 'lying';
 

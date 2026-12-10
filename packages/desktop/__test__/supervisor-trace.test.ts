@@ -1,4 +1,4 @@
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -152,6 +152,39 @@ describe('watchTraceFile', () => {
     await w.poll();
     expect(seen).toEqual([]);
     appendFileSync(file, 'al detail="out of memory"\n');
+    await w.poll();
+    expect(seen).toEqual([{ channel: 'trace', context: 'array_eval', detail: 'out of memory' }]);
+  });
+
+  // If C++ writes a partial line (no newline), a poll observes it, and C++ then
+  // rolls it back via `ftruncate` and writes a longer replacement `native_error`
+  // before the next poll, `size >= offset` would fail to detect the rollback if
+  // the watcher had already advanced `offset` over the incomplete line.
+  it('recovers cleanly when a partial trailing write is rolled back and replaced by a longer error', async () => {
+    const w = start();
+    const prefix = '[MLX_TRACE] header=1\n';
+    writeFileSync(file, `${prefix}native_error context=aborted_par`);
+    await w.poll();
+    expect(seen).toEqual([]);
+
+    // Roll back the incomplete trailing write and append a longer valid record.
+    truncateSync(file, Buffer.byteLength(prefix));
+    appendFileSync(file, 'native_error context=array_eval detail="replacement after rollback"\n');
+    await w.poll();
+    expect(seen).toEqual([{ channel: 'trace', context: 'array_eval', detail: 'replacement after rollback' }]);
+  });
+
+  // A giant newline-less line (>= 1 MiB) must be discarded rather than stalling
+  // the watcher forever, and subsequent valid `native_error` lines still fire.
+  it('discards an oversized newline-less line and parses errors after it', async () => {
+    const w = start();
+    const giant = 'x'.repeat((1 << 20) + 64);
+    writeFileSync(file, giant);
+    await w.poll();
+    await w.poll();
+    expect(seen).toEqual([]);
+
+    appendFileSync(file, `\n${NATIVE_ERROR}\n`);
     await w.poll();
     expect(seen).toEqual([{ channel: 'trace', context: 'array_eval', detail: 'out of memory' }]);
   });
