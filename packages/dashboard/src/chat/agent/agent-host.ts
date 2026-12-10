@@ -7408,7 +7408,12 @@ function removeLedgerFile(path: string | null): void {
   }
 }
 
-/** Computes initial Work agent `NODE_OPTIONS` heap cap using only fresh running engine heartbeats. */
+/**
+ * Computes initial Work agent `NODE_OPTIONS` heap cap using only fresh running engine heartbeats.
+ * When no local model is resident yet (`liveEngineBytes < 1 GiB`), `computeAgentMemoryBudget`
+ * caps `nodeMaxOldSpaceMb` at `COLD_START_MAX_OLD_SPACE_MB` (32 GiB) without capping the live
+ * guard's dynamic `budgetBytes`.
+ */
 function computeInitialNodeMaxOldSpaceMb(localLive: RuntimeLive | null): number {
   const freshLocalLive =
     localLive === null

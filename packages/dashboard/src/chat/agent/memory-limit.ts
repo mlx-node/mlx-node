@@ -29,6 +29,14 @@ const SMALL_HOST_RAM_BYTES = 8 * GIB;
 export const NODE_OLD_SPACE_FRACTION = 0.75;
 /** Never set `--max-old-space-size` below 1024 MiB. */
 export const MIN_NODE_OLD_SPACE_MB = 1024;
+/**
+ * Ceiling for static `NODE_OPTIONS=--max-old-space-size` (32 GiB) when no local
+ * model is resident yet (`liveEngineBytes < COLD_START_ENGINE_THRESHOLD_BYTES`),
+ * so `mlx-agent` spawned before model preload never bakes in an ~87 GiB V8 heap.
+ */
+export const COLD_START_MAX_OLD_SPACE_MB = 32 * 1024;
+/** Minimum live local engine footprint before granting more than {@link COLD_START_MAX_OLD_SPACE_MB}. */
+export const COLD_START_ENGINE_THRESHOLD_BYTES = 1 * GIB;
 
 export interface AgentMemoryBudget {
   totalRamBytes: number;
@@ -108,6 +116,12 @@ export function nodeMaxOldSpaceMb(budgetBytes: number): number {
 /**
  * Computes the dynamic memory budget for the Work agent subtree given total
  * host RAM and the latest local inference `RuntimeLive` snapshot.
+ *
+ * `budgetBytes` always reflects the full dynamic host budget (uncapped when no
+ * model is loaded, shrinking live once a model becomes resident). In contrast,
+ * `nodeMaxOldSpaceMb` is baked statically into `NODE_OPTIONS` at agent spawn
+ * time, so when no local model is resident yet (`liveEngineBytes < 1 GiB`) it
+ * is capped at {@link COLD_START_MAX_OLD_SPACE_MB} (32 GiB).
  */
 export function computeAgentMemoryBudget(input: {
   totalRamBytes: number;
@@ -128,12 +142,17 @@ export function computeAgentMemoryBudget(input: {
   const minBudgetBytes = Math.min(MIN_CHILD_BUDGET_BYTES, Math.max(0, Math.floor(totalRamBytes * 0.5)));
   const rawAvailable = totalRamBytes - engineBytes - appReserveBytes - osWiredBytes;
   const budgetBytes = Math.max(minBudgetBytes, Math.min(rawAvailable, maxBudgetBytes));
+  const computedNodeMaxOldSpaceMb = nodeMaxOldSpaceMb(budgetBytes);
+  const cappedNodeMaxOldSpaceMb =
+    engineBytes < COLD_START_ENGINE_THRESHOLD_BYTES
+      ? Math.min(computedNodeMaxOldSpaceMb, COLD_START_MAX_OLD_SPACE_MB)
+      : computedNodeMaxOldSpaceMb;
   return {
     totalRamBytes,
     liveEngineBytes: engineBytes,
     appReserveBytes,
     osWiredReserveBytes: osWiredBytes,
     budgetBytes,
-    nodeMaxOldSpaceMb: nodeMaxOldSpaceMb(budgetBytes),
+    nodeMaxOldSpaceMb: cappedNodeMaxOldSpaceMb,
   };
 }

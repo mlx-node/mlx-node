@@ -58,8 +58,10 @@ the tensor descriptors alone: the fixed weights (the hot set less the routed
 experts, the MTP draft banks, and the vision tower when it is available), the
 routed experts (all of them, and their floor of `top-k` slots), and the
 decoded-row cache's share (the PLE and token rows a 128K-token prompt reads,
-decoded BF16, plus the read staging). The hard budget is the Metal working set
-less 15% and 1 GiB, lowered by `maxMemoryBytes` (`--max-memory`). In order:
+decoded BF16, plus the read staging). The hard budget is the device working set
+less `max(1 GiB, 2%)` on Metal and unified-memory CUDA (`Margin::Ledger`,
+matching Splash; discrete CUDA keeps 15% and 1 GiB), lowered by
+`maxMemoryBytes` (`--max-memory`). In order:
 
 1. The floors (fixed weights, reserves, the expert floor, the row staging and
    the smallest lane) must fit, or the load is refused before it reads a byte.
@@ -84,15 +86,20 @@ serves less context.
 When the plan loads the experts whole, the load gives them full direct
 residency: anonymous banks at the checkpoint's full expert count, with slot id
 equal to expert id. A host gate still admits the bank set beside the fixed
-weights, the row cache and the KV allowance; its bank allowance is physical
-RAM minus a 4 GiB margin and the host's live non-reclaimable memory (wired,
-compressor, and anonymous pages other than purgeable pages). Full direct banks
+weights, the row cache and the KV allowance (`anonymous_need`). On live macOS
+Metal, its bank allowance is physical RAM minus a 4 GiB margin and
+`anonymous_need`, without deducting other applications' RAM (macOS handles
+system pressure and compression; `liveNonReclaimableBytes` is still reported
+for diagnostics). On non-Metal / non-macOS hosts (and synthetic-host tests),
+the gate also deducts the host's live non-reclaimable memory (wired,
+compressor, and anonymous pages other than purgeable pages, less conservative
+compression credit for other processes' anonymous pages). Full direct banks
 have no misses or LRU replacement.
 
 A store this host gate refused (the plan loads the experts whole and its cap
 still holds every bank) asks the same gate again when the last open turn
-closes, with this model's own ledgered bytes (store, KV pool, stored states)
-taken out of the host's non-reclaimable number. When it admits the bank set
+closes (on hosts that deduct live non-reclaimable memory, with this model's
+own ledgered bytes—store, KV pool, stored states—taken out of that number). When it admits the bank set
 and the live host holds the move's growth (the whole banks less the partial
 ones, plus a layer's staging) before any bank drops,
 the store moves up layer by layer (a partial bank goes, its whole bank is
@@ -115,8 +122,9 @@ counts as busy), and a
 failed load then leaves nothing resident and the old model selected.
 
 Eight reader threads fill every layer's three banks from the main GGUF shard
-set through the GPU repack pipeline, in layer order, with at most 8 MiB per
-read window and four staging buffers. A cold layer-major prefill waits only for
+set through the GPU repack pipeline, in layer order, with up to 64 MiB per read
+window (16 MiB per-worker chunks on Metal, 8 MiB on CUDA) and two staging
+buffers. A cold layer-major prefill waits only for
 the layer it is about to consume. Canonically ordered split GGUFs use the same
 path, including a metadata-only first shard: aligned read windows may cross
 shard boundaries, and every shard's identity and tensor bounds are checked
@@ -128,13 +136,14 @@ slots: the plan's expert cap (less its staging) sizes and caps the slot
 capacity. A partial miss reads every missing expert of a lease in one
 fill: each expert's source range rounded out to 16 KiB pages, ranges that
 share a page in one read and no bytes between them, packed into 64 MiB
-batches. Eight reader threads and a ring of four 64 MiB staging buffers are
-made by the first slot fill and kept; a fill waits for its own repacks, and
-the GPU runs those after the work queued before them. A prefill window above
-eight rows that misses runs the experts its slots hold first, then the missing
-ones in last-use chunks of the capacity, so it reads each missing expert once
-per layer; the reads of each next chunk, up to the ring's four batches, are
-queued (victims chosen, no bank or mapping touched) before the rows of the chunk before it are submitted, and its
+batches. Eight reader threads and a ring of two 64 MiB staging buffers
+(`FILL_RING = 2`) are made by the first slot fill and kept; a fill waits for
+its own repacks, and the GPU runs those after the work queued before them. A
+prefill window above eight rows that misses runs the experts its slots hold
+first, then the missing ones in last-use chunks of the capacity, so it reads
+each missing expert once per layer; the reads of each next chunk, up to the
+ring's two batches, are queued (victims chosen, no bank or mapping touched)
+before the rows of the chunk before it are submitted, and its
 lease writes the banks only after those rows completed. Windows of up to eight
 rows and decode tokens keep their path. A partial store runs a prefill window on tentative device routes only
 while every layer holds every expert in a slot; otherwise each window reads its
@@ -307,8 +316,12 @@ SSD tier, so nothing round-trips its pages; the pool refuses host transfers of
 a token-major page.
 `contextLimits().kvFormat` names the load's format.
 
-The shared scheduler supports up to four live owners. On a whole store a decode
-step of 2-4 owners runs their rows through the verify pass's row-exact kernels
+The shared scheduler supports up to eight live owners on `>= 96 GiB` Metal hosts
+when the memory plan headroom supports it (with `--max-memory` unset or
+`>= 64 GiB`, or overridden via `MLX_QWEN4_MAX_LANES`), and up to four on
+smaller hosts or non-Metal backends. On a whole store a decode step of 2 to
+`max_lanes` owners (up to 8) runs their rows through the verify pass's
+row-exact kernels
 (each weight read once for all rows, each row the bits of that owner's one-row
 step) and waits for the GPU once, at the step's end: the rows' page writes
 chain through the pool arrays every owner shares, so no row drains its write
@@ -431,26 +444,36 @@ keeps distribution-correct verification and disables the greedy adaptive policy.
 
 ### DFlash2 draft
 
-**Attach.** The load option `draftModelPath` names an
-`incoai/Qwen3.8-Flash-Next-DFlash2` checkpoint directory. Nothing finds the
-draft on disk: `loadModel()` and the inference host attach it only from that
-option. The host has no per-model draft option; a host caller hands the option
-through its own `loadModel` and `estimateContextWindow` hooks. A load serves one
-speculation source, so a draft beside the checkpoint's MTP head is refused. The
-draft's config is checked against the target before a tensor is read. A given
-draft that does not serve the target, or does not load, fails the load (as the
-Qwen3.8-27B draft does). With the draft attached, `hasMtpWeights()` is true, and
-the memory plan prices the draft's weights and its lane (one context, the taps
-of one tapped pass and the taps kept between cycles).
+**Attach.** The load option `draftModelPath` names a DFlash2 checkpoint
+directory (such as `incoai/Qwen3.8-Flash-Next-DFlash2`); passing `""`,
+`"none"`, or `"off"`, or setting `autoLoadDraft: false`, disables draft
+attachment. When `draftModelPath` is omitted and `autoLoadDraft` is not
+`false`, the loader auto-discovers candidate DFlash2 directories in order: a
+colocated `draft/` subdirectory (in the model directory or GGUF repo root), any
+host-supplied `autoDraftModelPath`, and a matching sibling directory (such as
+`qwen3.8-flash-next-dflash2/` or `qwen4-35b-a3b-dflash2/`). Auto-discovered
+candidates are checked for target compatibility and whole-store residency
+headroom and soft-skipped (retrying target-only) if they fail or would degrade
+residency. A load serves one speculation source: when a DFlash2 draft is
+attached (explicitly or via auto-discovery), it takes precedence over a
+checkpoint's inline or auxiliary MTP head and disables the MTP head rather than
+refusing the load. The draft's config is checked against the target before a
+tensor is read; an explicit `draftModelPath` that does not serve the target, or
+does not load, fails the load (as the Qwen3.8-27B draft does). With the draft
+attached, `hasMtpWeights()` is true, and the memory plan prices the draft's
+weights and its lane (one context, the taps of one tapped pass and the taps
+kept between cycles).
 
-**When a turn drafts.** An `enableMtp` turn runs the draft's cycle only when it
-starts alone on a whole store (`residency` `direct`, every expert slot) whose
-banks are filled. Every other turn decodes plain: a turn during the direct fill,
-a turn on a partial store, a turn that starts beside another. When a turn opens
-beside a drafted one, the drafted one verifies its anchor alone from its next
-cycle. A cycle proposes the draft's block, verifies the anchor and up to three
-proposals in one row-exact pass, and commits the accepted rows; greedy text is
-the target's own, and a sampled turn keeps the target's distribution.
+**When a turn drafts.** An `enableMtp` turn runs the draft's cycle on a whole
+store (`residency` `direct`, every expert slot) whose banks are filled, up to
+the load's concurrent lane cap (`max_lanes`: up to 8 on `>= 96 GiB` Metal
+hosts, 4 on smaller hosts or non-Metal backends). Per-sequence draft contexts
+and batched propose/verify let concurrent drafted turns up to that lane cap
+keep drafting together; turns during the direct fill, on a partial store, or
+above the lane cap decode plain. A cycle proposes the draft's block, verifies
+the anchor and up to three proposals in one row-exact pass, and commits the
+accepted rows; greedy text is the target's own, and a sampled turn keeps the
+target's distribution.
 
 | request (`enableMtp` on)                                           | rows per verify                                                      |
 | ------------------------------------------------------------------ | -------------------------------------------------------------------- |

@@ -28,6 +28,10 @@ pub struct ResumablePrefill {
     pub(in super::super) started: std::time::Instant,
     running_taps: Option<(Vec<Option<MxArray>>, bool)>,
     pub(in super::super) prefill_ckpt: Option<(usize, Vec<LayerCache>)>,
+    /// Wall duration (ms) of the most recently completed GPU pacing window in
+    /// this pass, persisted across pause/resume slices so subsequent slices
+    /// predict budget overshoot before building an extra overlapping window.
+    pub(in super::super) last_window_ms: Option<f64>,
 }
 
 impl ResumablePrefill {
@@ -35,6 +39,21 @@ impl ResumablePrefill {
     /// feeding scheduler progress reporting and liveness checks.
     pub(in super::super) fn progress_rows(&self) -> u32 {
         ((self.end.saturating_sub(self.start)) * self.next_layer / self.total_layers.max(1)) as u32
+    }
+
+    /// Next layer index to execute when this paused pass resumes.
+    pub fn next_layer(&self) -> usize {
+        self.next_layer
+    }
+
+    /// Wall duration (ms) of the most recently completed GPU pacing window in this pass.
+    pub fn last_window_ms(&self) -> Option<f64> {
+        self.last_window_ms
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_last_window_ms_for_test(&mut self, ms: Option<f64>) {
+        self.last_window_ms = ms;
     }
 
     /// Whether this paused pass carries an armed in-kernel single-pass checkpoint frontier.
@@ -77,6 +96,33 @@ impl GroupLimit {
 }
 
 impl Decoder {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn seed_running_tap_and_rotary_for_test(&mut self) -> Result<()> {
+        let tap_layer = self.config.num_hidden_layers.saturating_sub(1);
+        self.set_hidden_taps_with_mode(Some(&[tap_layer]), hidden_taps::TapMode::StreamMean)?;
+        self.begin_taps();
+        let w = (self.config.hc_count * self.config.hidden_size) as i64;
+        let fake_stream = MxArray::zeros(&[1, 1, w], Some(crate::array::DType::Float32))?;
+        self.tap_layer(tap_layer, &[fake_stream])?;
+        let _ = self.rotary_tables.borrow_mut().cos_sin_tables(
+            vec![[0, 0, 0]],
+            8,
+            10_000.0,
+            [0, 0, 0],
+            false,
+            None,
+            crate::array::DType::Float32,
+        )?;
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn running_taps_and_rotary_live_for_test(&self) -> (bool, usize) {
+        let running = self.hidden_tap_bytes() > 0;
+        let rotary = self.rotary_tables.borrow().tables.len();
+        (running, rotary)
+    }
+
     /// The rows of the next prefill pass after `history`: the admitted
     /// window, halved where it would outgrow a refused gate's reservation.
     pub fn prefill_pass_window(&self) -> usize {
@@ -1346,6 +1392,7 @@ impl Decoder {
         project_logits: bool,
         budget_ms: f64,
     ) -> Result<ResumablePrefillOutcome> {
+        self.last_resumable_prefill_synced_gpu_streams = false;
         if self.verification.is_some() {
             self.clear_prefill_ckpt();
             return Err(Error::from_reason(
@@ -1438,8 +1485,37 @@ impl Decoder {
             started: std::time::Instant::now(),
             running_taps,
             prefill_ckpt,
+            last_window_ms: None,
         };
         self.step_resumable_prefill_pass(run, budget_ms)
+    }
+
+    /// Whether a `gpu_paced` yield boundary in [`Self::step_resumable_prefill_pass`]
+    /// should pause and drain the current window instead of deferring it behind
+    /// another overlapping window.
+    ///
+    /// Pausing when `elapsed_ms >= threshold_ms`, or when the previous window's
+    /// measured duration `last_window_ms` predicts that finishing the current
+    /// window (`elapsed_ms + w >= budget_ms * 0.75`) or overlapping a second
+    /// window (`elapsed_ms + 2 * w >= budget_ms`) would overshoot `budget_ms`,
+    /// avoids double-blocking Window 1 + Window 2 stalls on long-context passes.
+    #[inline]
+    pub fn gpu_window_should_pause(
+        elapsed_ms: f64,
+        last_window_ms: Option<f64>,
+        budget_ms: f64,
+        threshold_ms: f64,
+    ) -> bool {
+        if !(budget_ms > 0.0 && budget_ms.is_finite()) {
+            return false;
+        }
+        if elapsed_ms >= threshold_ms {
+            return true;
+        }
+        let Some(last_w) = last_window_ms.filter(|w| w.is_finite() && *w > 0.0) else {
+            return false;
+        };
+        elapsed_ms + last_w >= budget_ms * 0.75 || elapsed_ms + 2.0 * last_w >= budget_ms
     }
 
     /// Pacing window size (in layers) for [`Self::step_resumable_prefill_pass`].
@@ -1478,6 +1554,7 @@ impl Decoder {
         mut run: ResumablePrefill,
         budget_ms: f64,
     ) -> Result<ResumablePrefillOutcome> {
+        self.last_resumable_prefill_synced_gpu_streams = false;
         if self.verification.is_some() {
             return Err(Error::from_reason(
                 "Qwen4 resumable prefill pass cannot run during verification",
@@ -1592,8 +1669,18 @@ impl Decoder {
             // Local to this execution slice (never stored on `ResumablePrefill`
             // across pause yields; drops cleanly with `aborted = true` if paused
             // or errored).
+            enum PauseTiming {
+                SingleWindow(std::time::Instant),
+                AfterPrev {
+                    started: std::time::Instant,
+                    prev_ms: f64,
+                },
+                CombinedTwoWindows(std::time::Instant),
+            }
             let mut pending_ple: Option<ple::PendingPleBatch> = None;
             let mut prev_barrier: Option<Vec<MxArray>> = None;
+            let mut prev_window_started: Option<std::time::Instant> = None;
+            let mut window_build_started = pass_started;
             let mut completed_windows: usize = 0;
             for i in run.next_layer..layers {
                 decoder.check_cancelled()?;
@@ -1603,9 +1690,19 @@ impl Decoder {
                 } else {
                     budget_ms
                 };
+                let pre_layer_elapsed_ms = pass_started.elapsed().as_secs_f64() * 1000.0;
                 let will_yield_immediately = at_yield_boundary
                     && budget_ms > 0.0
-                    && pass_started.elapsed().as_secs_f64() * 1000.0 >= pause_threshold;
+                    && if gpu_paced && prev_barrier.is_none() {
+                        Self::gpu_window_should_pause(
+                            pre_layer_elapsed_ms,
+                            run.last_window_ms,
+                            budget_ms,
+                            pause_threshold,
+                        )
+                    } else {
+                        pre_layer_elapsed_ms >= pause_threshold
+                    };
                 if can_async_ple
                     && !will_yield_immediately
                     && decoder.ple_meta_for(i + 1).is_some()
@@ -1642,10 +1739,35 @@ impl Decoder {
 
                 if at_yield_boundary && budget_ms > 0.0 {
                     let mut extra_pause_arrays: Vec<MxArray> = Vec::new();
+                    let mut pause_timing: Option<PauseTiming> = None;
                     let should_pause = if gpu_paced {
+                        let elapsed_before = pass_started.elapsed().as_secs_f64() * 1000.0;
+                        let pre_threshold = if completed_windows >= 1 {
+                            budget_ms * 0.75
+                        } else {
+                            budget_ms
+                        };
                         if prev_barrier.is_none()
-                            && pass_started.elapsed().as_secs_f64() * 1000.0 >= budget_ms
+                            && Self::gpu_window_should_pause(
+                                elapsed_before,
+                                run.last_window_ms,
+                                budget_ms,
+                                pre_threshold,
+                            )
                         {
+                            // Predictive single-window pause: evaluate `curr` once
+                            // in the pause flush without building Window K+1.
+                            pause_timing = Some(PauseTiming::SingleWindow(window_build_started));
+                            true
+                        } else if prev_barrier.is_some() && elapsed_before >= pre_threshold {
+                            // Budget already expired before launching `curr`; drain
+                            // `prev` and `curr` together in one blocking pause eval.
+                            if let Some(prev) = prev_barrier.take() {
+                                extra_pause_arrays = prev;
+                            }
+                            pause_timing = prev_window_started
+                                .take()
+                                .map(PauseTiming::CombinedTwoWindows);
                             true
                         } else {
                             let window_start =
@@ -1685,6 +1807,7 @@ impl Decoder {
                                     "qwen4::prefill::gpu_window",
                                 )?;
                             }
+                            let submitted_at = std::time::Instant::now();
                             if had_pool_writes
                                 && let Some(adapter) = decoder.paged.as_mut()
                             {
@@ -1695,36 +1818,60 @@ impl Decoder {
                             {
                                 ssd_kv.mark_pending_gpu_writes_submitted();
                             }
-                            if let Some(prev) = prev_barrier.take()
-                                && !prev.is_empty()
-                            {
-                                let prev_refs: Vec<&MxArray> = prev.iter().collect();
-                                MxArray::eval_arrays_with_context(
-                                    &prev_refs,
-                                    "qwen4::prefill::gpu_window_wait",
-                                )?;
+                            if let Some(prev) = prev_barrier.take() {
+                                if !prev.is_empty() {
+                                    let prev_refs: Vec<&MxArray> = prev.iter().collect();
+                                    MxArray::eval_arrays_with_context(
+                                        &prev_refs,
+                                        "qwen4::prefill::gpu_window_wait",
+                                    )?;
+                                }
+                                let after_prev = std::time::Instant::now();
+                                let prev_ms = prev_window_started.take().map_or_else(
+                                    || window_build_started.elapsed().as_secs_f64() * 1000.0,
+                                    |t0| after_prev.duration_since(t0).as_secs_f64() * 1000.0,
+                                );
+                                run.last_window_ms = Some(prev_ms);
                                 completed_windows += 1;
-                            }
-                            // Only apply the 0.75 early-pause threshold once at
-                            // least one window has completed so every pass makes
-                            // forward progress; pausing here drains the already
-                            // in-flight `curr` window without launching another
-                            // overshooting 4-layer window.
-                            let next_threshold = if completed_windows >= 1 {
-                                budget_ms * 0.75
+                                // Apply the 0.75 early-pause threshold and predictive
+                                // overshoot check so pausing here drains the already
+                                // in-flight `curr` window without launching another
+                                // overshooting window.
+                                let elapsed_after =
+                                    after_prev.duration_since(pass_started).as_secs_f64() * 1000.0;
+                                if Self::gpu_window_should_pause(
+                                    elapsed_after,
+                                    run.last_window_ms,
+                                    budget_ms,
+                                    budget_ms * 0.75,
+                                ) {
+                                    extra_pause_arrays = curr;
+                                    pause_timing = Some(PauseTiming::AfterPrev {
+                                        started: after_prev,
+                                        prev_ms,
+                                    });
+                                    true
+                                } else {
+                                    prev_barrier = Some(curr);
+                                    prev_window_started = Some(after_prev);
+                                    window_build_started = after_prev;
+                                    false
+                                }
                             } else {
-                                budget_ms
-                            };
-                            if pass_started.elapsed().as_secs_f64() * 1000.0 >= next_threshold {
-                                extra_pause_arrays = curr;
-                                true
-                            } else {
+                                // First window submitted asynchronously to overlap
+                                // behind Window 1 graph build.
                                 prev_barrier = Some(curr);
+                                prev_window_started = Some(submitted_at);
+                                window_build_started = submitted_at;
                                 false
                             }
                         }
                     } else {
-                        pass_started.elapsed().as_secs_f64() * 1000.0 >= budget_ms
+                        let pause = pass_started.elapsed().as_secs_f64() * 1000.0 >= budget_ms;
+                        if !pause {
+                            window_build_started = std::time::Instant::now();
+                        }
+                        pause
                     };
                     if should_pause {
                         let pool_writes = decoder
@@ -1775,6 +1922,21 @@ impl Decoder {
                             crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
                                 "qwen4::prefill::pause::sync",
                             )?;
+                        }
+                        match pause_timing {
+                            Some(PauseTiming::SingleWindow(started)) => {
+                                run.last_window_ms =
+                                    Some(started.elapsed().as_secs_f64() * 1000.0);
+                            }
+                            Some(PauseTiming::AfterPrev { started, prev_ms }) => {
+                                run.last_window_ms =
+                                    Some(prev_ms.max(started.elapsed().as_secs_f64() * 1000.0));
+                            }
+                            Some(PauseTiming::CombinedTwoWindows(started)) => {
+                                run.last_window_ms =
+                                    Some(started.elapsed().as_secs_f64() * 1000.0 * 0.5);
+                            }
+                            None => {}
                         }
                         if let Some(adapter) = decoder.paged.as_mut() {
                             adapter.mark_pending_pool_writes_submitted();
@@ -1879,6 +2041,7 @@ impl Decoder {
                 crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_checked(
                     "qwen4::decoder::logits::sync",
                 )?;
+                decoder.last_resumable_prefill_synced_gpu_streams = true;
             }
             if bundle_deferred
                 && let Some(adapter) = decoder.paged.as_mut()

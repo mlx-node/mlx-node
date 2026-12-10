@@ -588,3 +588,107 @@ fn tiled64_direct_fill_repacks_3d_kquant_banks_and_gates_fallbacks() {
     }
     assert!(store.device_slots_ready(LAYERS));
 }
+
+#[test]
+fn direct_fill_credits_live_bytes_read_per_layer_without_double_count() {
+    if !gpu_repack_available() {
+        return;
+    }
+    let _host = mlx_core::models::qwen4_exp::memory::scoped_fixture_host();
+    let dir = TempDir::new("qwen4-step5c-direct-fill-bytes-read");
+    let path = dir.join("direct_fill_bytes_read.gguf");
+
+    const LAYERS: usize = 2;
+    const EXPERTS: usize = 6;
+    const PARTS: [(&str, usize, usize, GgufTensorType, usize); 3] = [
+        ("gate", 32, 256, GgufTensorType::Q5K, 176),
+        ("up", 32, 256, GgufTensorType::Q5K, 176),
+        ("down", 64, 256, GgufTensorType::Q6K, 210),
+    ];
+    let tensors: Vec<_> = (0..LAYERS)
+        .flat_map(|layer| {
+            PARTS.map(|(part, rows, k, ty, row_bytes)| {
+                (
+                    format!("blk.{layer}.ffn_{part}_exps.weight"),
+                    vec![k as u64, rows as u64, EXPERTS as u64],
+                    ty,
+                    EXPERTS * rows * row_bytes,
+                )
+            })
+        })
+        .collect();
+    std::fs::write(&path, lcg_experts_gguf(0x0d17_f111, EXPERTS, &tensors)).unwrap();
+
+    let mut store = Store::open_fixture(&path, Some(&dir)).unwrap();
+    store.plan_fixture_store().unwrap();
+    assert!(
+        store
+            .select_direct_residency_with(
+                EXPERTS,
+                0,
+                &mut mlx_core::models::qwen4_exp::memory::direct_gate,
+                &mut |_| Ok(()),
+            )
+            .unwrap()
+    );
+    let source_bytes: u64 = store
+        .tensors
+        .iter()
+        .filter(|(name, _)| name.contains("_exps.weight"))
+        .map(|(_, tensor)| tensor.bytes)
+        .sum();
+    assert!(source_bytes > 0);
+    assert_eq!(store.bytes_read, 0);
+    assert_eq!(store.live.bytes_read.load(Ordering::Acquire), 0);
+
+    // Start background DirectFill without polling/draining messages yet.
+    store.start_direct_fill().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if store.live.direct_filled_layers.load(Ordering::Acquire) == LAYERS as u64
+            && !store.live.direct_fill_in_progress.load(Ordering::Acquire)
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "direct fill worker did not complete all {LAYERS} layers"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    // Worker must have credited `live.bytes_read` per layer BEFORE messages are
+    // drained on Turn 1, while `store.bytes_read` catches up upon draining.
+    assert_eq!(
+        store.live.bytes_read.load(Ordering::Acquire),
+        source_bytes,
+        "DirectFill worker must credit live.bytes_read as layers finish before drain"
+    );
+    assert_eq!(
+        store.bytes_read, 0,
+        "local store.bytes_read must not advance until direct messages are drained"
+    );
+
+    // Drain messages via `poll_direct_fills`: updates local counters WITHOUT
+    // double-counting `live.bytes_read`.
+    store.poll_direct_fills();
+    assert!(store.device_slots_ready(LAYERS));
+    assert_eq!(store.bytes_read, source_bytes);
+    assert_eq!(
+        store.live.bytes_read.load(Ordering::Acquire),
+        source_bytes,
+        "draining DirectFill messages must not double-count live.bytes_read"
+    );
+    assert_eq!(store.slot_upload_bytes, store.slot_bytes);
+    assert!(!store.direct_read_windows.is_empty());
+
+    // `clone_for_test` takes `max(self.bytes_read, self.live.bytes_read)` so a
+    // live atomic counter ahead of `self.bytes_read` is never lost.
+    store.live.bytes_read.fetch_add(123, Ordering::Relaxed);
+    let cloned = store.clone_direct_for_test();
+    assert_eq!(cloned.bytes_read, source_bytes + 123);
+    assert_eq!(
+        cloned.live.bytes_read.load(Ordering::Acquire),
+        source_bytes + 123
+    );
+}

@@ -1366,10 +1366,13 @@ impl DirectFill {
                             let mut error = None;
                             match layer_result {
                                 Ok(filled) => {
-                                    stats = filled;
+                                    worker_live
+                                        .bytes_read
+                                        .fetch_add(filled.source_bytes, Ordering::Relaxed);
                                     worker_live
                                         .direct_filled_layers
                                         .fetch_add(1, Ordering::AcqRel);
+                                    stats = filled;
                                 }
                                 Err(failure) => {
                                     reader.stop();
@@ -3246,7 +3249,14 @@ impl Store {
 
     fn accept_direct_message(&mut self, message: DirectFillMessage) {
         self.direct_fill_remaining = self.direct_fill_remaining.saturating_sub(1);
-        self.account_direct_fill(&message.stats);
+        // `DirectFill::start` already credited `self.live.bytes_read` per layer
+        // as each layer completed; update only the store's local counters here
+        // so draining messages does not double-count `self.live.bytes_read`.
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.direct_read_windows
+            .extend(message.stats.windows.iter().copied());
+        self.bytes_read += message.stats.source_bytes;
+        self.slot_upload_bytes += message.stats.bank_bytes;
         if let Some(error) = message.error {
             self.direct_error = Some(error);
             return;

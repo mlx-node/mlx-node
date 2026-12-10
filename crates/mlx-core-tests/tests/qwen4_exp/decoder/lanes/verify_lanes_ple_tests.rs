@@ -421,3 +421,88 @@ fn verify_lane_ticket_deduplicates_shared_gdn_tapes_and_resolves_conv_origin_on_
         );
     }
 }
+
+#[test]
+fn verify_lanes_ticket_lazy_hidden_x_dedup_and_commit_slice() {
+    let path = mlx_core_tests::fixture("qwen4-exp");
+    let raw_cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path.join("config.json")).unwrap()).unwrap();
+    let cfg = mlx_core::models::qwen4_exp::config::Config::parse(&raw_cfg).unwrap();
+    let layers = cfg.num_hidden_layers;
+
+    let lane_lens: &[usize] = &[3, 2, 1, 4];
+    let total_rows: usize = lane_lens.iter().sum();
+    let width = 8usize;
+    let data: Vec<f32> = (0..(total_rows * width))
+        .map(|i| (i as f32) * 0.25 - 3.5)
+        .collect();
+    // Unevaluated BF16 tensor shared across all 4 lanes (`[1, total_rows, width]`).
+    let shared_hidden_x = MxArray::from_float32(&data, &[1, total_rows as i64, width as i64])
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+
+    let mut tickets = Vec::with_capacity(lane_lens.len());
+    let mut offset = 0i64;
+    for &r_l in lane_lens {
+        let tokens: Vec<u32> = (0..r_l as u32).map(|t| t + 1).collect();
+        let mut ticket = VerifyLaneTicket::new(0, tokens, layers);
+        ticket.set_hidden_x_for_test(shared_hidden_x.clone(), offset, r_l);
+        assert!(
+            ticket.hidden_rows.is_empty(),
+            "lazy hidden_x ticket must not eagerly populate hidden_rows"
+        );
+        tickets.push(ticket);
+        offset += r_l as i64;
+    }
+
+    // All 4 lanes share ONE unevaluated `hidden_x` handle (deduplicated to 1, not 10 slices).
+    let dedup_false = VerifyLaneTicket::collect_eval_arrays_dedup_for_test(&tickets, false);
+    assert_eq!(dedup_false.len(), 1);
+    let dedup_true = VerifyLaneTicket::collect_eval_arrays_dedup_for_test(&tickets, true);
+    assert_eq!(dedup_true.len(), 1);
+    MxArray::eval_arrays(&dedup_false).unwrap();
+    assert!(
+        VerifyLaneTicket::collect_eval_arrays_dedup_for_test(&tickets, false).is_empty(),
+        "already-available shared hidden_x must be skipped"
+    );
+
+    // Commit each lane with a different `keep` (including `keep = 0`, `keep = 1`, `keep = r_l`)
+    // and verify `last_chunk_hidden` matches `shared_hidden_x[:, offset + keep - 1 : +1, :]`.
+    let keeps: &[usize] = &[2, 0, 1, 4];
+    let mut lane_offset = 0i64;
+    for ((l, ticket), (&r_l, &keep)) in tickets
+        .into_iter()
+        .enumerate()
+        .zip(lane_lens.iter().zip(keeps.iter()))
+    {
+        let mut state = DecoderState::default();
+        state.caches = (0..layers).map(|_| LayerCache::default()).collect();
+        ticket.commit_into(&mut state, keep, &cfg).unwrap();
+        let committed_hidden: Vec<&MxArray> = state.arrays().collect();
+        if keep == 0 {
+            assert!(
+                committed_hidden.is_empty(),
+                "lane {l}: keep=0 must leave last_chunk_hidden unchanged"
+            );
+        } else {
+            assert_eq!(committed_hidden.len(), 1);
+            let got = committed_hidden[0];
+            assert_eq!(got.shape().unwrap().as_ref(), &[1, 1, width as i64]);
+            let row_idx = lane_offset + (keep - 1) as i64;
+            let expected = shared_hidden_x.slice_axis(1, row_idx, row_idx + 1).unwrap();
+            assert_eq!(
+                got.to_uint16_native().unwrap(),
+                expected.to_uint16_native().unwrap(),
+                "lane {l}: lazy hidden_x commit slice drifted for keep={keep}"
+            );
+        }
+        lane_offset += r_l as i64;
+    }
+
+    // Missing hidden_x and hidden_rows still rejects `keep > 0`.
+    let empty_ticket = VerifyLaneTicket::new(0, vec![1, 2], layers);
+    let mut state = DecoderState::default();
+    state.caches = (0..layers).map(|_| LayerCache::default()).collect();
+    assert!(empty_ticket.commit_into(&mut state, 1, &cfg).is_err());
+}

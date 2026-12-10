@@ -977,7 +977,6 @@ impl Decoder {
             x = next;
             next_normed = carried_normed;
         }
-        super::super::memory::maintain_freelist(self.weights.plan.physical_bytes);
         let (mixed, _) = self.hyper_rows(
             &x,
             "hyper_connection_mixer",
@@ -1855,14 +1854,23 @@ impl Decoder {
             self.linear_rows(&mixed, "lm_head.weight", "output.weight")?
                 .reshape(&[total_rows as i64, 1, -1])?
         };
+        let include_hidden_rows = tap_layers.is_empty();
         let mut offset = 0i64;
         for (lane_idx, lane) in lanes.iter_mut().enumerate() {
             let r_l = lane.tokens.len();
-            let mut hidden_rows = Vec::with_capacity(r_l);
-            for j in 0..r_l {
-                hidden_rows.push(x.slice_axis(1, offset + j as i64, offset + j as i64 + 1)?);
-            }
-            offset += r_l as i64;
+            let hidden_rows = if include_hidden_rows {
+                if total_rows == 1 {
+                    vec![x.clone()]
+                } else {
+                    let mut rows = Vec::with_capacity(r_l);
+                    for j in 0..r_l {
+                        rows.push(x.slice_axis(1, offset + j as i64, offset + j as i64 + 1)?);
+                    }
+                    rows
+                }
+            } else {
+                Vec::new()
+            };
             let taps = if !tap_layers.is_empty() {
                 let hidden = tap_buffers[lane_idx]
                     .iter_mut()
@@ -1883,9 +1891,11 @@ impl Decoder {
                 None
             };
             if let Some(ticket) = lane.ticket.as_mut() {
+                ticket.set_hidden_x(x.clone(), offset, r_l);
                 ticket.hidden_rows = hidden_rows;
                 ticket.taps = taps;
             }
+            offset += r_l as i64;
         }
         let routes = self.device_routes.take_tentative();
         let planes = self.index_planes.take().unwrap_or_default();
@@ -1901,7 +1911,6 @@ impl Decoder {
                 .as_ref()
                 .ok_or_else(|| Error::from_reason("Qwen4 verify_lanes has no paged cache"))?
                 .pending_pool_write_arrays_for_eval();
-            let include_hidden_rows = tap_layers.is_empty();
             let mut state_and_taps: Vec<&MxArray> = Vec::with_capacity(64 + lanes.len() * 96);
             let mut seen: std::collections::HashSet<usize> =
                 std::collections::HashSet::with_capacity(128 + lanes.len() * 192);
@@ -1942,7 +1951,6 @@ impl Decoder {
                 .as_ref()
                 .ok_or_else(|| Error::from_reason("Qwen4 verify_lanes has no paged cache"))?
                 .pending_pool_write_arrays_for_eval();
-            let include_hidden_rows = tap_layers.is_empty();
             let mut state_and_taps: Vec<&MxArray> = Vec::with_capacity(64 + lanes.len() * 96);
             let mut seen: std::collections::HashSet<usize> =
                 std::collections::HashSet::with_capacity(128 + lanes.len() * 192);
@@ -1992,7 +2000,7 @@ impl Decoder {
                     push_pending_cache_arrays(cache, &mut completed, &mut seen);
                 }
                 if let Some(ticket) = lane.ticket.as_ref() {
-                    ticket.push_eval_arrays(&mut completed, &mut seen, true);
+                    ticket.push_eval_arrays(&mut completed, &mut seen, include_hidden_rows);
                 }
             }
             if let Some(ref t) = tape
