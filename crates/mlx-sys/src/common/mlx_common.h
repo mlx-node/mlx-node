@@ -83,6 +83,13 @@ struct CudaGraphsEvalReadLock {
 };
 #endif
 
+// Appends one `native_error` trace line when `MLX_NATIVE_ERROR_FILE` or
+// `MLX_INFERENCE_TRACE_FILE` is set. Implemented in `mlx_native_error.cpp` so
+// platform OS headers (notably `<windows.h>`, whose `<basetsd.h>` typedefs
+// `INT32`/`UINT32` collide with `BridgeDType`) never leak into `mlx_common.h`
+// and all translation units share one process-wide lock.
+void mlx_trace_native_error(const char* context, const char* detail);
+
 }  // namespace mlx_node
 
 using mlx_node::CudaGraphsEvalReadLock;
@@ -219,34 +226,11 @@ using mlx::core::take;
 using mlx::core::transpose;
 using mlx::core::zeros;
 
-inline bool mlx_env_flag_enabled(const char* value) {
-  if (!value) return false;
-  std::string v(value);
-  std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) {
-    return static_cast<char>(std::tolower(c));
-  });
-  return v == "1" || v == "true" || v == "yes" || v == "on";
-}
-
-inline void mlx_trace_native_error(const char* context, const char* detail) {
-  if (!mlx_env_flag_enabled(std::getenv("MLX_INFERENCE_TRACE"))) return;
-  const char* path = std::getenv("MLX_INFERENCE_TRACE_FILE");
-  if (!path || !*path) return;
-  std::ofstream out(path, std::ios::app);
-  if (!out) return;
-  out << "native_error context=" << (context ? context : "unknown") << " detail=\"";
-  if (detail) {
-    for (const char* p = detail; *p; ++p) {
-      char c = *p;
-      out << ((c == '\n' || c == '\r' || c == '"') ? ' ' : c);
-    }
-  }
-  out << "\"\n";
-}
+using mlx_node::mlx_trace_native_error;
 
 inline void mlx_record_native_error(const char* context, const char* detail) {
   mlx_native_error_slot() = detail ? detail : "unknown exception";
-  mlx_trace_native_error(context, detail);
+  mlx_node::mlx_trace_native_error(context, detail);
 }
 
 // Comparison operations
@@ -391,16 +375,33 @@ int32_t from_mlx_dtype(mlx::core::Dtype dtype) {
   }
 }
 
-// Export logical row-major values. A Contiguous primitive shares already
-// contiguous storage and expands broadcast/strided views only when necessary.
-// Adding zero here used to allocate a full tensor and dispatch an arithmetic
-// kernel on every host extraction, even for completed contiguous arrays.
+// Export logical row-major values. When `arr` already has the target dtype,
+// avoid constructing `flatten` / `astype` graph nodes: evaluate/wait on the
+// existing array handle directly and only call `contiguous()` if the
+// materialized layout is not row-contiguous.
 template <typename T>
 bool copy_to_buffer_as(const array& arr, T* out, size_t len, mlx::core::Dtype dtype) {
   if (arr.size() != len) return false;
   if (len == 0) return true;
   try {
     CudaGraphsEvalReadLock graphs_eval_lock;
+    if (arr.dtype() == dtype) {
+      array host = arr;
+      if (!host.is_available()) {
+        host.eval();
+      }
+      // Check row_contiguous after evaluation: unscheduled arrays default
+      // ArrayDesc::flags to {true, true, true} until their primitive sets the
+      // actual strides/flags. Also avoids calling contiguous() unconditionally
+      // (which would copy a small contiguous slice backed by a large parent).
+      if (!host.flags().row_contiguous) {
+        host = contiguous(host);
+        host.eval();
+      }
+      const T* data = host.data<T>();
+      std::copy(data, data + len, out);
+      return true;
+    }
     auto host = astype(flatten(arr), dtype);
     host.eval();
     // Calling contiguous unconditionally would also copy a small contiguous

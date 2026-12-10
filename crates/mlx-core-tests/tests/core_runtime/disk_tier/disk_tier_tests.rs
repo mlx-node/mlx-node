@@ -107,11 +107,13 @@ mod mode_tests {
     fn writer_shape_honors_default_and_override_queue_depth() {
         let prev = TEST_WRITER.with(|cell| cell.replace(None));
         let default_shape = writer_shape(None, 4096);
-        let custom_shape = writer_shape(Some(32), 4096);
+        let custom_shape = writer_shape(Some(64), 4096);
+        let clamped_shape = writer_shape(Some(0), 4096);
         TEST_WRITER.with(|cell| cell.set(prev));
         assert_eq!(DEFAULT_QUEUE_DEPTH, 8);
-        assert_eq!(default_shape, (8, 4096));
-        assert_eq!(custom_shape, (32, 4096));
+        assert_eq!(default_shape, (32, 4096));
+        assert_eq!(custom_shape, (64, 4096));
+        assert_eq!(clamped_shape, (1, 4096));
     }
 }
 

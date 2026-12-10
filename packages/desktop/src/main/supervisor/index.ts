@@ -709,16 +709,22 @@ export function createSupervisor(opts: SupervisorOptions): Supervisor {
     // in the shipped configuration, but `nodeChildTransport` — the documented
     // escape hatch — does, on an ENOTDIR `cwd` or a NUL byte in the env.
     try {
-      // A fresh trace file per generation, so `lying` clears when the child does
-      // and a restart is not judged by the previous child's corruption.
+      // A fresh trace file and dedicated non-rotating native-error file per
+      // generation, so `lying` clears when the child does and a restart is not
+      // judged by the previous child's corruption. Watching `nativeErrorFile`
+      // (which Rust verbose tracing never writes to or rotates) ensures 64 MiB
+      // trace rotation can never erase or delay an unread `native_error`.
       mkdirSync(opts.traceDir, { recursive: true });
       traceFile = join(opts.traceDir, `inference-${generation}.trace.log`);
-      // Generation numbers restart at 1 every app launch: an earlier run's
-      // directory would read as this child's turns.
+      const nativeErrorFile = join(opts.traceDir, `inference-${generation}.native-errors.log`);
+      // Generation numbers restart at 1 every app launch: wipe any stale
+      // native-error file or turn journal left by an earlier run so it cannot
+      // falsely poison this child.
+      rmSync(nativeErrorFile, { force: true });
       journalDir = join(opts.traceDir, `inference-${generation}.turns`);
       rmSync(journalDir, { recursive: true, force: true });
       mkdirSync(journalDir, { recursive: true });
-      watcher = watchTraceFile(traceFile, {
+      watcher = watchTraceFile(nativeErrorFile, {
         intervalMs: timings.tracePollMs,
         onError: recordSwallowed,
       });
@@ -743,6 +749,7 @@ export function createSupervisor(opts: SupervisorOptions): Supervisor {
             enginePolicyEnv: opts.enginePolicyEnv ?? {},
             ...(opts.env !== undefined ? { overrides: opts.env } : {}),
             traceFile,
+            nativeErrorFile,
             turnJournal: journalDir,
             quarantined: quarantine.refused,
           }),

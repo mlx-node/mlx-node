@@ -2606,7 +2606,7 @@ impl Store {
             first.ends_with(".indexer.q_proj.weight") && second.ends_with(".indexer.k_proj.weight");
         if rows <= 8
             || wide_shared
-            || (is_indexer_qk && rows <= 16)
+            || (is_indexer_qk && rows <= 32)
             || (crate::accelerator::cuda_ops_available() && rows <= 16)
             || (super::super::cuda_qwen4_fast_enabled() && rows >= 17)
         {

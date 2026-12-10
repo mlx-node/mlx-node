@@ -17,8 +17,23 @@ use mlx_core::disk_tier::{
 };
 use mlx_paged_attn::{
     BlockAllocator, ColdCacheFingerprint, ColdCacheKey, ColdGroup, ColdStateLabel, ColdStateLayout,
-    Landed, LayerKVPool, MakeRoom, PagedAttentionConfig, StateRelabelLanded, state_object_bytes,
+    ColdStorageMode, Landed, LayerKVPool, MakeRoom, PagedAttentionConfig, StateRelabelLanded,
+    state_object_bytes,
 };
+
+struct StorageModeGuard(Option<ColdStorageMode>);
+
+impl StorageModeGuard {
+    fn set(mode: ColdStorageMode) -> Self {
+        Self(mlx_core::disk_tier::TEST_STORAGE_MODE.with(|cell| cell.replace(Some(mode))))
+    }
+}
+
+impl Drop for StorageModeGuard {
+    fn drop(&mut self) {
+        mlx_core::disk_tier::TEST_STORAGE_MODE.with(|cell| cell.set(self.0));
+    }
+}
 
 #[derive(Clone)]
 struct DummyState(u64);
@@ -310,6 +325,7 @@ fn write_unrelated_kv_block(
 /// eviction ahead of an unrelated older object B.
 #[test]
 fn persist_extending_shared_prefix_refreshes_shared_kv_lru_against_quota_eviction() {
+    let _storage_mode = StorageModeGuard::set(ColdStorageMode::PerObject);
     let block_size = 16u32;
     let (pool, _cfg) = test_kv_pool(8, block_size);
     let blk_bytes = probe_kv_block_disk_bytes(&pool, block_size);
@@ -504,6 +520,7 @@ fn persist_extending_shared_prefix_refreshes_shared_kv_lru_against_quota_evictio
 /// older unaccessed entries.
 #[test]
 fn restoring_state_refreshes_state_and_kv_chain_lru_against_quota_eviction() {
+    let _storage_mode = StorageModeGuard::set(ColdStorageMode::PerObject);
     let block_size = 16u32;
     let (pool, _cfg) = test_kv_pool(8, block_size);
     let blk_bytes = probe_kv_block_disk_bytes(&pool, block_size);
@@ -659,6 +676,7 @@ fn restoring_state_refreshes_state_and_kv_chain_lru_against_quota_eviction() {
 /// evicting `[0..2)` or `sA2`, and releases every hold once durable.
 #[test]
 fn interleaved_tight_quota_writes_cannot_evict_held_shared_prefix_or_state_blob() {
+    let _storage_mode = StorageModeGuard::set(ColdStorageMode::PerObject);
     let block_size = 16u32;
     let (pool, _cfg) = test_kv_pool(8, block_size);
     let blk_bytes = probe_kv_block_disk_bytes(&pool, block_size);
@@ -1042,6 +1060,7 @@ fn missing_kv_block_or_state_blob_refuses_landed_all_and_durable() {
 /// acquired, `persist` refuses `Durable` and drops the broken disk copy.
 #[test]
 fn interleaved_quota_evicting_write_racing_already_landed_durability_check() {
+    let _storage_mode = StorageModeGuard::set(ColdStorageMode::PerObject);
     let block_size = 16u32;
     let (pool, _cfg) = test_kv_pool(8, block_size);
     let blk_bytes = probe_kv_block_disk_bytes(&pool, block_size);
@@ -1251,11 +1270,47 @@ fn external_unlink_of_kv_block_or_state_blob_prunes_stale_index_and_refuses_dura
         .expect("insert")
         .id;
 
-    let kv_path = |key: ColdCacheKey| {
-        tier.manager
-            .root()
-            .join(format!("{}.safetensors", key.to_hex()))
-    };
+    fn unlink_kv_backing(root: &std::path::Path, key: ColdCacheKey) {
+        let per_object = root.join(format!("{}.safetensors", key.to_hex()));
+        if per_object.is_file() {
+            std::fs::remove_file(&per_object).expect("unlink KV block");
+            return;
+        }
+        let mut removed = 0usize;
+        for entry in std::fs::read_dir(root).expect("read tier root").flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(".coldseg"))
+            {
+                std::fs::remove_file(&path).expect("unlink KV segment");
+                removed += 1;
+            }
+        }
+        assert!(
+            removed >= 1,
+            "expected per-object KV file or at least one .coldseg in {}",
+            root.display()
+        );
+    }
+    fn has_kv_backing(root: &std::path::Path, key: ColdCacheKey) -> bool {
+        if root.join(format!("{}.safetensors", key.to_hex())).is_file() {
+            return true;
+        }
+        std::fs::read_dir(root)
+            .expect("read tier root")
+            .flatten()
+            .any(|entry| {
+                let path = entry.path();
+                path.is_file()
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.ends_with(".coldseg"))
+            })
+    }
     let state_path = |key: ColdCacheKey| {
         tier.manager.root().join(format!(
             "{}.{}.safetensors",
@@ -1283,7 +1338,7 @@ fn external_unlink_of_kv_block_or_state_blob_prunes_stale_index_and_refuses_dura
     persist_fresh(&mut engine, &mut store);
     let chain = chain_keys(ColdGroup::Kv, tier.kv_fingerprint, store.get(id).unwrap());
     let bytes_before = tier.manager.total_bytes();
-    std::fs::remove_file(kv_path(chain[0])).expect("unlink KV block 0");
+    unlink_kv_backing(tier.manager.root(), chain[0]);
     assert!(
         tier.manager.contains_in(&chain[0], ColdGroup::Kv),
         "raw unlink must leave ColdCacheManager index stale before verify"
@@ -1327,7 +1382,7 @@ fn external_unlink_of_kv_block_or_state_blob_prunes_stale_index_and_refuses_dura
     store.disk_mut(id).unwrap().chain_owed = true;
     engine.set_chain_cursor_for_test(id, chain.clone(), chain.len(), MakeRoom::Evict);
     let bytes_before = tier.manager.total_bytes();
-    std::fs::remove_file(kv_path(chain[1])).expect("unlink KV block 1");
+    unlink_kv_backing(tier.manager.root(), chain[1]);
     assert!(tier.manager.contains_in(&chain[1], ColdGroup::Kv));
     let step = engine.chain_step(&mut store, &empty_kv, Instant::now());
     assert!(!step.step.landed_all);
@@ -1351,7 +1406,7 @@ fn external_unlink_of_kv_block_or_state_blob_prunes_stale_index_and_refuses_dura
             allocator: Arc::clone(&alloc),
         };
         drive_persist_durable(&mut engine, &mut store, &kv, id, true);
-        std::fs::remove_file(kv_path(chain[0])).expect("unlink resident KV block 0");
+        unlink_kv_backing(tier.manager.root(), chain[0]);
         assert!(tier.manager.contains_in(&chain[0], ColdGroup::Kv));
 
         let step = engine.persist(&mut store, Some(&kv), id, true, ());
@@ -1362,7 +1417,17 @@ fn external_unlink_of_kv_block_or_state_blob_prunes_stale_index_and_refuses_dura
         );
         drive_persist_durable(&mut engine, &mut store, &kv, id, true);
         assert!(
-            kv_path(chain[0]).is_file(),
+            tier.manager.contains_in(&chain[0], ColdGroup::Kv),
+            "re-uploaded KV block 0 must be indexed again"
+        );
+        assert!(
+            tier.manager
+                .verify_live_and_touch(&[(chain[0], ColdGroup::Kv)])
+                .is_live(),
+            "re-uploaded KV block 0 must verify live on disk"
+        );
+        assert!(
+            has_kv_backing(tier.manager.root(), chain[0]),
             "re-uploaded KV block 0 must exist on disk again"
         );
     }

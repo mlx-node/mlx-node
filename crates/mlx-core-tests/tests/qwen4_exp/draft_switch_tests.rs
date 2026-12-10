@@ -330,7 +330,9 @@ fn the_switch_drafts_only_a_lone_turn_on_a_whole_store() {
         (true, true, true, 0, true),
         (true, true, true, 2, true),
         (true, true, true, 4, true),
-        (true, true, true, 5, false),
+        (true, true, true, 6, true),
+        (true, true, true, 8, true),
+        (true, true, true, 9, false),
         (false, true, true, 1, false),
         (true, false, true, 1, false),
         (true, true, false, 1, false),
@@ -343,6 +345,10 @@ fn the_switch_drafts_only_a_lone_turn_on_a_whole_store() {
             "attached {attached}, direct {direct}, filled {filled}, {open} open"
         );
     }
+    assert!(decoder::draft_turn_within(true, true, true, 4, 4));
+    assert!(!decoder::draft_turn_within(true, true, true, 5, 4));
+    assert!(decoder::draft_turn_within(true, true, true, 8, 8));
+    assert!(!decoder::draft_turn_within(true, true, true, 9, 8));
     let c = super::route_step::moe_shape_config();
     let draft = || moe_draft(c.hidden_size, c.vocab_size, c.num_hidden_layers);
     let layers = draft().config.target_layers.clone();
@@ -868,5 +874,65 @@ fn overlapping_turns_and_live_direct_fill_readiness_never_stick_direct_fill_pass
             "(d) begin_turn must latch direct_fill_pass = true even when start_direct_fill errs"
         );
         assert!(broken.decoder.weights.direct_fill_pending());
+    }
+}
+
+/// 8 concurrent drafted turns (`max_lanes = MAX_LANES = 8`, 4 verify rows per
+/// lane -> up to 32 rows/wave) run concurrently through `HybridSchedulerState`,
+/// batched DFlash2 proposals, and batched `verify_lanes` (including 2x4
+/// chunked `Qwen4GdnVerifyBatchDeferredLanes` on Metal), and every lane gives
+/// the exact text and tokens of its solo plain turn.
+#[test]
+fn eight_concurrent_drafted_turns_match_plain_alone() {
+    use mlx_core::models::qwen4_exp::MAX_LANES;
+
+    let _host = memory::scoped_fixture_host();
+    const MAX_NEW: i32 = 12;
+    let model = || chat_model(reuse_over(direct_inner()));
+    let c = super::route_step::moe_shape_config();
+    let draft = || moe_draft(c.hidden_size, c.vocab_size, c.num_hidden_layers);
+
+    let lanes: Vec<(String, Vec<u32>, Turn)> = (0..MAX_LANES)
+        .map(|j| {
+            let owner = format!("lane-{j}");
+            let (tokens, plain) = full_length(model, 28 + j * 2, MAX_NEW, 3 + j as u32 * 11);
+            (owner, tokens, plain)
+        })
+        .collect();
+
+    let mut inner = drafted(model(), draft());
+    inner.max_lanes = MAX_LANES;
+    assert_eq!(inner.scheduler_capacity(), MAX_LANES);
+
+    let mut state = HybridSchedulerState::new(inner).unwrap();
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut replies = Vec::with_capacity(MAX_LANES);
+    for (owner, tokens, _) in &lanes {
+        let (command, rx) = start(owner, tokens, MAX_NEW, true);
+        assert!(sender.send(command).is_ok());
+        replies.push(rx);
+    }
+    let results = drive_all(&mut state, &mut receiver, &mut replies);
+    let expected_cap = mlx_core::engine::hybrid_scheduler::scheduler_max_num_seqs_for(MAX_LANES);
+    assert_eq!(
+        state.max_batch_occupancy_for_test(),
+        expected_cap,
+        "all {expected_cap} concurrent drafted lanes should run together without queuing"
+    );
+    assert!(
+        state.inner.decoder.verify_lane_waves > 0,
+        "concurrent drafted lanes must exercise batched verify_lanes"
+    );
+    let starts = slot(&mut state).starts.clone();
+    assert_eq!(starts.len(), MAX_LANES);
+    assert!(
+        starts.iter().all(|&(_, started)| started),
+        "all {MAX_LANES} concurrent turns must start DFlash2 drafting: {starts:?}"
+    );
+    assert_eq!(state.inner.decoder.hidden_tap_layers(), None);
+
+    for ((owner, _, plain), result) in lanes.iter().zip(results) {
+        let got = turn_of(&state, owner, result.unwrap());
+        assert_eq!(got, *plain, "{owner} alongside 7 drafted peers");
     }
 }

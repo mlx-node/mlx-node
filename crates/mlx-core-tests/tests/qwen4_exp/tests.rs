@@ -1394,30 +1394,39 @@ fn advertised_scheduler_capacity_respects_forced_serial() {
         assert_eq!(scheduler_capacity(), expected.parse::<u32>().unwrap());
         return;
     }
+    let host_ceiling = mlx_core::models::qwen4_exp::host_lane_ceiling() as u32;
+    let unforced_8 = host_ceiling.min(8).to_string();
     // Each process reads the engine's real environment policy with a fresh
     // OnceLock, without mutating the environment of concurrent GPU tests.
-    for (serial, configured, expected) in [
-        ("1", "4", "1"),
-        (" TRUE ", "3", "1"),
-        ("yes", "4", "1"),
-        ("on", "4", "1"),
-        ("0", "3", "3"),
-        ("false", "8", "4"),
-        ("", "2", "2"),
+    for (serial, configured, qwen4_lanes, expected) in [
+        ("1", "4", "", "1"),
+        (" TRUE ", "3", "", "1"),
+        ("yes", "4", "", "1"),
+        ("on", "8", "8", "1"),
+        ("0", "3", "", "3"),
+        ("false", "8", "", unforced_8.as_str()),
+        ("false", "8", "4", "4"),
+        ("false", "16", "8", "8"),
+        ("false", "6", "8", "6"),
+        ("", "2", "", "2"),
     ] {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "tests::advertised_scheduler_capacity_respects_forced_serial",
-            ])
-            .env(CHILD, expected)
-            .env("MLX_SERVE_FORCE_SERIAL", serial)
-            .env("MLX_SCHED_MAX_NUM_SEQS", configured)
-            .output()
-            .unwrap();
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "tests::advertised_scheduler_capacity_respects_forced_serial",
+        ])
+        .env(CHILD, expected)
+        .env("MLX_SERVE_FORCE_SERIAL", serial)
+        .env("MLX_SCHED_MAX_NUM_SEQS", configured);
+        if qwen4_lanes.is_empty() {
+            cmd.env_remove("MLX_QWEN4_MAX_LANES");
+        } else {
+            cmd.env("MLX_QWEN4_MAX_LANES", qwen4_lanes);
+        }
+        let output = cmd.output().unwrap();
         assert!(
             output.status.success(),
-            "serial={serial:?}, capacity={configured}: {}\n{}",
+            "serial={serial:?}, capacity={configured}, qwen4_lanes={qwen4_lanes:?}: {}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
@@ -2728,6 +2737,7 @@ pub(super) fn inner_over(
         memory_plan: mlx_core::engine::memory_plan::MemoryPlan::with_dynamic(memory::WORKING_BYTES),
         max_context: None,
         open_turns: Default::default(),
+        active_scheduled_seqs: Default::default(),
         exclusive_turn: false,
         wired: None,
         prefix_states: prefix_state::States::new(Vec::new()),
@@ -2741,6 +2751,7 @@ pub(super) fn inner_over(
         preserve_warm_paged_on_abort: false,
         preserve_warm_ssd_on_abort: None,
         turn_explicit_max_new_tokens: None,
+        max_lanes: LANES,
     }
 }
 
@@ -9679,6 +9690,9 @@ fn prompt_over_the_plan_window_is_refused() {
 /// weight budget plus 4 GiB → red (limit 25,769,803,776).
 #[test]
 fn active_budget_follows_the_plan_ceiling() {
+    let _ple_lock = crate::support::PINNED_PLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut store = weights::Store::open_fixture(&fixture().join("bf16/paged"), None).unwrap();
     store.set_cache_limit(20 << 30);
     assert_eq!(store.active_limit(0), None);

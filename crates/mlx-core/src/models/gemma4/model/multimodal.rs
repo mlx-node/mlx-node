@@ -716,7 +716,12 @@ impl Gemma4Inner {
                 )?
             };
 
-            crate::array::synchronize_and_clear_cache();
+            if crate::accelerator::cuda_ops_available() {
+                crate::array::synchronize_and_clear_cache();
+            } else {
+                crate::array::synchronize();
+                crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
+            }
 
             let mut y = sample_next_token(&last_logits, sampling_config)?;
             y.eval();
@@ -970,7 +975,12 @@ impl Gemma4Inner {
                 )?
             };
 
-            crate::array::synchronize_and_clear_cache();
+            if crate::accelerator::cuda_ops_available() {
+                crate::array::synchronize_and_clear_cache();
+            } else {
+                crate::array::synchronize();
+                crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
+            }
 
             let mut y = sample_next_token(&last_logits, sampling_config)?;
             y.eval();

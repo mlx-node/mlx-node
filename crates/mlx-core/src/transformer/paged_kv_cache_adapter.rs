@@ -120,7 +120,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-fn record_base_gpu_stream_if_default() {
+pub(crate) fn record_base_gpu_stream_if_default() {
     if !crate::accelerator::supports_secondary_gpu_streams() {
         return;
     }
@@ -178,6 +178,29 @@ pub(crate) fn synchronize_gpu_streams_checked(context: &str) -> napi::Result<()>
         crate::array::memory::synchronize_checked(context)?;
     }
     Ok(())
+}
+
+/// Drain every relevant GPU stream (`Stream::generation()`, the base/default
+/// GPU stream, any recorded `BASE_GPU_STREAM`, and the active default stream)
+/// without short-circuiting on the first error, so recovery paths reach a
+/// completion boundary across all streams before attributing subsequent work.
+pub(crate) fn drain_gpu_streams_best_effort(context: &str) {
+    let default_dev = crate::accelerator::default_stream_device();
+    let generation = crate::stream::Stream::generation();
+    let _ = synchronize_stream_checked(generation, context);
+    let current_default = crate::stream::Stream::default(default_dev);
+    let synced_active_default = unsafe { mlx_sys::mlx_default_device() } == (default_dev as i32);
+    if current_default.inner.index != generation.inner.index {
+        BASE_GPU_STREAM.with(|slot| slot.set(Some(current_default)));
+        let _ = synchronize_stream_checked(current_default, context);
+    } else if let Some(base) = BASE_GPU_STREAM.with(std::cell::Cell::get)
+        && base.inner.index != generation.inner.index
+    {
+        let _ = synchronize_stream_checked(base, context);
+    }
+    if !synced_active_default {
+        let _ = crate::array::memory::synchronize_checked(context);
+    }
 }
 
 /// What a turn's prepare books past the prefix it reuses.
@@ -1668,6 +1691,31 @@ impl PagedKVCacheAdapter {
         self.set_extent_growth(extent);
         self.extent_growth_geometric = true;
         self.extent_growth_max_step_blocks = Some(max_step_blocks.max(extent));
+    }
+
+    /// Lower the extent-release shrink floor (`extent_runway_blocks`) to the
+    /// memory plan's minimum runway when the pool was pre-allocated above its
+    /// minimum runway (`plan.initial_blocks > plan.runway_blocks`), so memory
+    /// pressure can still shrink free extents down to `runway_blocks`.
+    #[cfg(not(feature = "test-hooks"))]
+    #[allow(dead_code)]
+    pub(crate) fn set_extent_runway_blocks(&mut self, runway_blocks: u32) {
+        self.set_extent_runway_blocks_inner(runway_blocks);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn set_extent_runway_blocks(&mut self, runway_blocks: u32) {
+        self.set_extent_runway_blocks_inner(runway_blocks);
+    }
+
+    fn set_extent_runway_blocks_inner(&mut self, runway_blocks: u32) {
+        let current = self
+            .allocator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .num_blocks();
+        self.extent_runway_blocks = runway_blocks.max(1).min(current);
     }
 
     /// Probe every later growth against the memory plan's ceiling.
@@ -4342,6 +4390,7 @@ impl PagedKVCacheAdapter {
             );
             return false;
         }
+        let had_pending_writes = !self.pending_pool_write_arrays_for_eval().is_empty();
         if let Err(e) = self.eval_pending_pool_writes() {
             self.gpu_sync_faulted = true;
             tracing::warn!(
@@ -4350,9 +4399,14 @@ impl PagedKVCacheAdapter {
             );
             return false;
         }
-        // Wait for all queued GPU work on both generation and default streams
-        // before the pool's blit reallocates the underlying GPU buffers.
-        if let Err(e) = synchronize_gpu_streams_checked("paged_kv_pool_grow_post_flush") {
+        // Wait for any GPU work submitted by `eval_pending_pool_writes` before
+        // the pool's blit reallocates the underlying GPU buffers. When no
+        // pending lazy writes existed, `eval_pending_pool_writes` submitted
+        // zero GPU work and the pre-flush synchronize above already drained
+        // both streams.
+        if had_pending_writes
+            && let Err(e) = synchronize_gpu_streams_checked("paged_kv_pool_grow_post_flush")
+        {
             self.gpu_sync_faulted = true;
             tracing::warn!(
                 target: "mlx_core::paged_kv",
@@ -4840,6 +4894,7 @@ impl PagedKVCacheAdapter {
             );
             return 0;
         }
+        let had_pending_writes = !self.pending_pool_write_arrays_for_eval().is_empty();
         if let Err(e) = self.eval_pending_pool_writes() {
             self.gpu_sync_faulted = true;
             tracing::warn!(
@@ -4848,7 +4903,9 @@ impl PagedKVCacheAdapter {
             );
             return 0;
         }
-        if let Err(e) = synchronize_gpu_streams_checked("paged_kv_pool_shrink_post_flush") {
+        if had_pending_writes
+            && let Err(e) = synchronize_gpu_streams_checked("paged_kv_pool_shrink_post_flush")
+        {
             self.gpu_sync_faulted = true;
             tracing::warn!(
                 target: "mlx_core::paged_kv",

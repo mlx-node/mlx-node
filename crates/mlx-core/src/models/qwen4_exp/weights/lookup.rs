@@ -325,6 +325,22 @@ pub struct AsyncPleLookup {
     _never: std::convert::Infallible,
 }
 
+impl AsyncPleLookup {
+    /// Returns `true` when the lookup already completed synchronously or its
+    /// background worker job has finished decoding.
+    #[inline]
+    pub fn is_done(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.handle.is_done()
+        }
+        #[cfg(not(unix))]
+        {
+            match self._never {}
+        }
+    }
+}
+
 /// One lookup window's Metal buffer, shared by the rows it imported. It is
 /// released with its last row view, so it is charged whole until then.
 pub struct WindowBank {
@@ -590,6 +606,21 @@ impl Store {
             },
             total_rows,
         )))
+    }
+
+    /// Return the host-pinned GGUF PLE table matching `table` when active and
+    /// `table.path` is still mapped (honoring `clear_mapped_files_for_test()`).
+    #[cfg(unix)]
+    #[inline]
+    fn matching_pinned_ple(
+        &self,
+        table: &super::ple_pool::TableIdentity,
+    ) -> Option<Arc<super::ple_pool::PinnedPleTable>> {
+        let pinned = self.pinned_ple.get()?;
+        if !self.mapped_files.contains_key(&table.path) || !pinned.matches(table) {
+            return None;
+        }
+        Some(pinned)
     }
 
     /// True when `name` is an `mmap`-backed safetensors PLE n-gram shard
@@ -1105,6 +1136,10 @@ impl Store {
             let Ok(Some((table, total_rows))) = self.inline_ple_descriptor(name) else {
                 return;
             };
+            if self.matching_pinned_ple(&table).is_some() {
+                // Entire raw PLE table is already pinned in host RAM; skip SSD prefetch I/O.
+                return;
+            }
             let filtered: Vec<usize>;
             let valid_rows: &[usize] = if rows.iter().all(|&r| r < total_rows) {
                 rows
@@ -1214,14 +1249,29 @@ impl Store {
                 .len()
                 .checked_mul(width)
                 .ok_or_else(|| err("Inline PLE lookup output size overflow"))?;
-            let file = self.ple_file_for(&table.path)?;
-            let pool = self.ple_pool()?;
-            let handle = pool.submit_decode(file, table, ids).map_err(err)?;
+            let (handle, is_pinned) = if let Some(pinned) = self.matching_pinned_ple(&table) {
+                let handle = if ids.len() <= super::ple_pool::PINNED_PLE_SYNC_MAX_ROWS {
+                    let out = pinned.decode_rows_sync(ids).map_err(err)?;
+                    super::ple_pool::PleDecodeHandle::ready(out)
+                } else {
+                    let pool = self.ple_pool()?;
+                    pool.submit_decode_pinned(pinned, ids).map_err(err)?
+                };
+                (handle, true)
+            } else {
+                let file = self.ple_file_for(&table.path)?;
+                let pool = self.ple_pool()?;
+                (pool.submit_decode(file, table, ids).map_err(err)?, false)
+            };
 
             self.lookup
                 .lookups
                 .fetch_add(ids.len() as u64, Ordering::Relaxed);
-            self.count_bytes_read((ids.len() as u64).saturating_mul(row_bytes as u64));
+            // Pinned lookups decode purely from RAM (sequential file bytes were
+            // already charged once when `PinnedPleTable::load_from_file` ran).
+            if !is_pinned {
+                self.count_bytes_read((ids.len() as u64).saturating_mul(row_bytes as u64));
+            }
 
             Ok(Some(AsyncPleLookup {
                 handle,
@@ -1279,6 +1329,34 @@ impl Store {
         #[cfg(any(test, feature = "test-hooks"))]
         let allow_workers = self.row_readers;
 
+        if let Some(pinned) = self.matching_pinned_ple(&table) {
+            if ids.len() > super::ple_pool::PINNED_PLE_SYNC_MAX_ROWS && allow_workers {
+                let Some(pending) = self.begin_async_ple_lookup(name, ids)? else {
+                    return Ok(None);
+                };
+                return self.finish_async_ple_lookup(pending).map(Some);
+            }
+            let shape = [ids.len() as i64, width as i64];
+            if total_elems <= 2048 {
+                let mut stack_out = [0u16; 2048];
+                let dst = &mut stack_out[..total_elems];
+                for (slot, &row_id) in ids.iter().enumerate() {
+                    pinned
+                        .decode_row_into(row_id, &mut dst[slot * width..(slot + 1) * width])
+                        .map_err(err)?;
+                }
+                self.lookup
+                    .lookups
+                    .fetch_add(ids.len() as u64, Ordering::Relaxed);
+                return MxArray::from_bfloat16(dst, &shape).map(Some);
+            }
+            let out = pinned.decode_rows_sync(ids).map_err(err)?;
+            self.lookup
+                .lookups
+                .fetch_add(ids.len() as u64, Ordering::Relaxed);
+            return MxArray::from_bfloat16(&out, &shape).map(Some);
+        }
+
         if ids.len() > 4 && allow_workers {
             let Some(pending) = self.begin_async_ple_lookup(name, ids)? else {
                 return Ok(None);
@@ -1287,7 +1365,9 @@ impl Store {
         }
 
         let file = self.ple_file_for(&table.path)?;
-        if table.width == super::ple_pool::PLE_ROW_CACHE_WIDTH && self.ple_pool.is_none() {
+        if super::ple_pool::PleRowCache::supports_width(table.width)
+            && (self.ple_pool.is_none() || (self.ple_pool_for_pinned && !self.has_pinned_ple()))
+        {
             let _ = self.ple_pool();
         }
         let pool = self.ple_pool.as_ref().cloned();

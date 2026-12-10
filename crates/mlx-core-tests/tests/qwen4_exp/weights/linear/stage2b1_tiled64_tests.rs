@@ -1056,9 +1056,15 @@ fn linear_ple_window_bf16_small_dense_zero_ulp_parity() {
         );
         store.banks.insert(name.into(), bank.clone());
 
-        for &(count, expected_dispatches) in
-            &[(1i64, 0u64), (4, 1), (8, 1), (16, 1), (17, 2), (32, 2)]
-        {
+        for &(count, expected_dispatches) in &[
+            (1i64, 0u64),
+            (4, 1),
+            (8, 1),
+            (16, 1),
+            (17, 1),
+            (32, 1),
+            (33, 2),
+        ] {
             let x_vals: Vec<f32> = (0..(count as usize * in_dim))
                 .map(|i| (((i * 29 + 5) % 83) as f32 - 41.0) * 0.02)
                 .collect();
@@ -1094,6 +1100,135 @@ fn linear_ple_window_bf16_small_dense_zero_ulp_parity() {
                 got.to_uint16_native().unwrap(),
                 want.to_uint16_native().unwrap(),
                 "{name} count={count}: linear_ple_window BF16 must be 0-ULP bit-exact with M=1 w.linear"
+            );
+        }
+    }
+}
+
+/// Regression test for `Store::linear_rows` / `Store::linear_pair_rows` at
+/// `count >= 5` (5-8 lanes decode and 17-32 multi-lane verify):
+/// - Non-64-aligned BF16 dense weights (`K = 32`, like `moe_shape_fixture`'s
+///   `ssm_out.weight`) must stay on the row-exact `M = 1` fallback instead of
+///   taking MLX `matmul` (`steel_matmul` on M1/M2 or `gemv_wide` on M3+), which
+///   differs by 1 ULP from `M = 1` `gemv`.
+/// - 64-aligned BF16 dense weights (`K = 64`) must stay batched via
+///   `small_dense_bf16` through `count = 32` (`single_row_projections == 0`)
+///   while matching `M = 1` bit-for-bit.
+#[test]
+fn linear_rows_bf16_dense_zero_ulp_parity_above_four_rows() {
+    if mlx_core::accelerator::cuda_ops_available()
+        || !mlx_core::engine::persistence::compiled_forward_backend_available()
+    {
+        return;
+    }
+    use mlx_core::utils::gguf::GgufTensorType;
+
+    let mut store = Store::open_metadata(&mlx_core_tests::fixture("qwen4-exp"), None).unwrap();
+
+    for (tag, out_dim, in_dim, expect_batched) in [
+        ("narrow_k32", 256usize, 32usize, false),
+        ("aligned_k64", 128usize, 64usize, true),
+    ] {
+        let make_bank = |seed: usize| -> Arc<Weight> {
+            let vals: Vec<f32> = (0..(out_dim * in_dim))
+                .map(|i| (((i * 31 + seed * 13 + 7) % 101) as f32 - 50.0) * 0.017)
+                .collect();
+            let w_arr = MxArray::from_float32(&vals, &[out_dim as i64, in_dim as i64])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            Arc::new(Weight {
+                values: w_arr,
+                dense_bf16: None,
+                scales: None,
+                biases: None,
+                group: 0,
+                bits: 0,
+                mode: String::new(),
+                q8_symmetric_128: false,
+                qlinear: None,
+            })
+        };
+        let a_name = format!("blk.0.{tag}_a.weight");
+        let b_name = format!("blk.0.{tag}_b.weight");
+        let bank_a = make_bank(1);
+        let bank_b = make_bank(2);
+        for (name, bank) in [(&a_name, &bank_a), (&b_name, &bank_b)] {
+            store.tensors.insert(
+                name.clone(),
+                mlx_core::models::qwen4_exp::weights::Tensor::gguf_descriptor(
+                    vec![out_dim, in_dim],
+                    GgufTensorType::BF16,
+                ),
+            );
+            store.banks.insert(name.clone(), bank.clone());
+        }
+        // Pre-populate a paired bank (as M=1 singleton decode does) to exercise
+        // `linear_pair_rows`'s paired-bank branch too.
+        let x1 = MxArray::from_float32(
+            &(0..in_dim)
+                .map(|i| (((i * 19 + 3) % 73) as f32 - 36.0) * 0.021)
+                .collect::<Vec<_>>(),
+            &[1, 1, in_dim as i64],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let _ = store.linear_pair(&x1, &a_name, &b_name).unwrap();
+        assert!(
+            store
+                .paired_banks
+                .contains_key(&(a_name.clone(), b_name.clone())),
+            "{tag}: paired bank should be cached"
+        );
+
+        for &count in &[5i64, 8, 17, 32] {
+            let x_vals: Vec<f32> = (0..(count as usize * in_dim))
+                .map(|i| (((i * 29 + 11) % 89) as f32 - 44.0) * 0.023)
+                .collect();
+            let x = MxArray::from_float32(&x_vals, &[1, count, in_dim as i64])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+
+            let ref_for = |bank: &Weight| -> MxArray {
+                let parts: Vec<MxArray> = (0..count)
+                    .map(|r| bank.linear(&x.slice_axis(1, r, r + 1).unwrap()).unwrap())
+                    .collect();
+                MxArray::concatenate_many(parts.iter().collect(), Some(1)).unwrap()
+            };
+            let want_a = ref_for(&bank_a);
+            let want_b = ref_for(&bank_b);
+
+            store.single_row_projections = 0;
+            let got_a = store.linear_rows(&a_name, &x).unwrap();
+            if expect_batched {
+                assert_eq!(
+                    store.single_row_projections, 0,
+                    "{tag} count={count}: K%64==0 BF16 linear_rows must use batched small_dense_bf16"
+                );
+            } else {
+                assert_eq!(
+                    store.single_row_projections, count as u64,
+                    "{tag} count={count}: non-64-aligned BF16 linear_rows must stay row-exact"
+                );
+            }
+            assert_eq!(
+                got_a.to_uint16_native().unwrap(),
+                want_a.to_uint16_native().unwrap(),
+                "{tag} count={count}: linear_rows must match M=1 bit-for-bit"
+            );
+
+            let (pair_a, pair_b) = store.linear_pair_rows(&x, &a_name, &b_name).unwrap();
+            assert_eq!(
+                pair_a.to_uint16_native().unwrap(),
+                want_a.to_uint16_native().unwrap(),
+                "{tag} count={count}: linear_pair_rows(a) must match M=1 bit-for-bit"
+            );
+            assert_eq!(
+                pair_b.to_uint16_native().unwrap(),
+                want_b.to_uint16_native().unwrap(),
+                "{tag} count={count}: linear_pair_rows(b) must match M=1 bit-for-bit"
             );
         }
     }

@@ -1328,6 +1328,22 @@ pub trait HybridSchedulerBackend: PagedBackend + Sized {
             block_size,
         )
     }
+    /// Whether admitting `tokens` under contention is expected to park an
+    /// asynchronous background cold-tier restore (rather than running
+    /// synchronous prefix/state preparation on the model thread).
+    ///
+    /// Used by `admission_waits` to overlap background SSD reads with a peer's
+    /// held layer-sliced prefill pass without ever stalling active lanes on
+    /// synchronous disk I/O.
+    fn will_park_async_cold_restore(
+        &self,
+        _seq_id: SeqId,
+        _tokens: &[u32],
+        _reuse_cache: bool,
+        _cache_salt: u64,
+    ) -> bool {
+        false
+    }
     /// Read-only pre-admission check for a turn carrying scheduled
     /// cached-media fallback metadata: returns `false` if the covering media
     /// prefix is no longer available under the current contention state so
@@ -4875,11 +4891,11 @@ fn synchronize_default_and_maybe_clear_cache_checked_impl(context: &str) -> Resu
         res
     } else if crate::accelerator::metal_ops_available() {
         let res = crate::array::memory::synchronize_checked(context);
-        if res.is_err()
-            || crate::array::get_cache_memory()
-                > crate::accelerator::metal_cache_clear_threshold_bytes()
-        {
+        if res.is_err() {
             crate::array::clear_cache();
+        } else {
+            let threshold = crate::accelerator::metal_cache_clear_threshold_bytes() as u64;
+            crate::array::trim_cache_if_above(threshold, threshold / 2);
         }
         res
     } else {
@@ -5137,7 +5153,9 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 inner.prompt_prerenderer()
             });
             if let Some(config) = inner.measured_prefill_cut() {
-                scheduler = scheduler.with_measured_prefill_cut(config);
+                scheduler = scheduler
+                    .with_measured_prefill_cut(config)
+                    .with_measured_chunk_rows(inner.scheduler_prefill_slice_tokens());
             }
             if let Some(governor) = inner.memory_governor() {
                 governor.register_scheduler(inner.memory_model(), scheduler.counters());
@@ -8381,33 +8399,6 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
     /// planning (never releasing it until the replacement's commit point), and
     /// tracks `stored_credit` so blocks moved into `reclaimable_blocks` by a
     /// reclaim or projection are never double-counted.
-    #[cfg(not(feature = "test-hooks"))]
-    #[allow(clippy::too_many_arguments)]
-    fn try_reserve_reclaiming_idle_for_admission(
-        &mut self,
-        seq_id: SeqId,
-        reservation_blocks: u32,
-        candidate_state_bytes: u64,
-        state_candidate_bytes: u64,
-        snapshot: SchedulerCacheSnapshot,
-        can_release_own_stale: bool,
-        stored_credit: u32,
-        prefix_probe: Option<PrefixCreditProbe<'_>>,
-        cached_media_check: Option<CachedMediaReadyCheck<'_>>,
-    ) -> Result<AdmissionReservePlan> {
-        self.try_reserve_reclaiming_idle_for_admission_impl(
-            seq_id,
-            reservation_blocks,
-            candidate_state_bytes,
-            state_candidate_bytes,
-            snapshot,
-            can_release_own_stale,
-            stored_credit,
-            prefix_probe,
-            cached_media_check,
-        )
-    }
-
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
@@ -8433,6 +8424,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             stored_credit,
             prefix_probe,
             cached_media_check,
+            None,
         )
     }
 
@@ -8448,9 +8440,10 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         stored_credit: u32,
         prefix_probe: Option<PrefixCreditProbe<'_>>,
         cached_media_check: Option<CachedMediaReadyCheck<'_>>,
+        progress: Option<&Arc<TurnProgress>>,
     ) -> Result<AdmissionReservePlan> {
         let may_wait = self.scheduler.has_live_turns();
-        self.try_reserve_with_policy_inner(
+        self.try_reserve_with_policy_core(
             seq_id,
             reservation_blocks,
             candidate_state_bytes,
@@ -8461,6 +8454,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             stored_credit,
             prefix_probe,
             cached_media_check,
+            progress,
             B::release_scheduled_cache,
         )
     }
@@ -8508,30 +8502,68 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         })
     }
 
-    /// Unified-memory admission decision against one cache snapshot.
+    fn snapshot_memory_telemetry(
+        snapshot: &SchedulerCacheSnapshot,
+    ) -> engine::scheduler::MemoryTelemetry {
+        engine::scheduler::MemoryTelemetry {
+            capacity_bytes: u64::from(snapshot.blocks.total_blocks)
+                .saturating_mul(snapshot.bytes_per_block),
+            free_bytes: u64::from(snapshot.blocks.free_blocks)
+                .saturating_mul(snapshot.bytes_per_block),
+            reclaimable_bytes: u64::from(snapshot.blocks.reclaimable_blocks)
+                .saturating_mul(snapshot.bytes_per_block),
+        }
+    }
+
+    /// Unified-memory admission decision against one cache snapshot (pure probe;
+    /// does not mutate scheduler telemetry or deferral counters).
     fn reserve_memory_decision(
-        &mut self,
+        &self,
         snapshot: &SchedulerCacheSnapshot,
         reservation_blocks: u32,
         candidate_state_bytes: u64,
     ) -> engine::scheduler::MemoryAdmission {
         let candidate_state_bytes =
             candidate_state_bytes.saturating_add(self.grown_draft_state_bytes());
-        self.scheduler.try_reserve_memory(
-            engine::scheduler::MemoryTelemetry {
-                capacity_bytes: u64::from(snapshot.blocks.total_blocks)
-                    .saturating_mul(snapshot.bytes_per_block),
-                free_bytes: u64::from(snapshot.blocks.free_blocks)
-                    .saturating_mul(snapshot.bytes_per_block),
-                reclaimable_bytes: u64::from(snapshot.blocks.reclaimable_blocks)
-                    .saturating_mul(snapshot.bytes_per_block),
-            },
+        self.scheduler.check_reserve_memory(
+            Self::snapshot_memory_telemetry(snapshot),
             reservation_blocks,
             snapshot.bytes_per_block,
             self.inner.scheduled_recurrent_bytes(),
             candidate_state_bytes,
             scheduler_watermark_fraction(),
         )
+    }
+
+    fn record_reserve_telemetry(
+        &mut self,
+        snapshot: &SchedulerCacheSnapshot,
+        decision: engine::scheduler::MemoryAdmission,
+    ) {
+        self.scheduler.record_memory_telemetry(
+            Self::snapshot_memory_telemetry(snapshot),
+            snapshot.bytes_per_block,
+            decision,
+        );
+    }
+
+    /// Record telemetry against the real unprojected `snapshot`, recomputing
+    /// the admission decision without `own_transfer` when a stale-release
+    /// projection added transfer blocks that will not be released.
+    fn record_actual_reserve_telemetry(
+        &mut self,
+        snapshot: &SchedulerCacheSnapshot,
+        reservation_blocks: u32,
+        candidate_state_bytes: u64,
+        projected_decision: engine::scheduler::MemoryAdmission,
+        has_projection_transfer: bool,
+    ) {
+        let decision = if has_projection_transfer {
+            self.reserve_memory_decision(snapshot, reservation_blocks, candidate_state_bytes)
+        } else {
+            projected_decision
+        };
+        self.record_reserve_telemetry(snapshot, decision);
     }
 
     #[cfg(all(test, not(feature = "test-hooks")))]
@@ -8676,7 +8708,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
     where
         F: FnMut(&mut B, SeqId) -> Result<()>,
     {
-        self.try_reserve_with_policy_inner(
+        self.try_reserve_with_policy_core(
             seq_id,
             reservation_blocks,
             candidate_state_bytes,
@@ -8685,6 +8717,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             may_wait,
             false,
             0,
+            None,
             None,
             None,
             release_cache,
@@ -8837,40 +8870,6 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         }
     }
 
-    #[cfg(not(feature = "test-hooks"))]
-    #[allow(clippy::too_many_arguments)]
-    fn try_reserve_with_policy_inner<F>(
-        &mut self,
-        seq_id: SeqId,
-        reservation_blocks: u32,
-        candidate_state_bytes: u64,
-        state_candidate_bytes: u64,
-        snapshot: SchedulerCacheSnapshot,
-        may_wait: bool,
-        can_release_own_stale: bool,
-        stored_credit: u32,
-        prefix_probe: Option<PrefixCreditProbe<'_>>,
-        cached_media_check: Option<CachedMediaReadyCheck<'_>>,
-        release_cache: F,
-    ) -> Result<AdmissionReservePlan>
-    where
-        F: FnMut(&mut B, SeqId) -> Result<()>,
-    {
-        self.try_reserve_with_policy_core(
-            seq_id,
-            reservation_blocks,
-            candidate_state_bytes,
-            state_candidate_bytes,
-            snapshot,
-            may_wait,
-            can_release_own_stale,
-            stored_credit,
-            prefix_probe,
-            cached_media_check,
-            release_cache,
-        )
-    }
-
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
@@ -8902,6 +8901,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             stored_credit,
             prefix_probe,
             cached_media_check,
+            None,
             release_cache,
         )
     }
@@ -8919,6 +8919,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         mut stored_credit: u32,
         prefix_probe: Option<PrefixCreditProbe<'_>>,
         cached_media_check: Option<CachedMediaReadyCheck<'_>>,
+        progress: Option<&Arc<TurnProgress>>,
         mut release_cache: F,
     ) -> Result<AdmissionReservePlan>
     where
@@ -8943,7 +8944,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                     candidate_state_bytes,
                     can_release_own_stale,
                 );
-            let decision = self.reserve_memory_decision(
+            let mut decision = self.reserve_memory_decision(
                 &effective_snapshot,
                 effective_reservation_blocks,
                 candidate_state_bytes,
@@ -8958,6 +8959,17 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             if decision.admitted && state == ScheduledStateFit::Fits {
                 let release_own_stale = used_own_stale
                     && !Self::fits_without_own_stale(&snapshot, &decision, own_transfer);
+                if release_own_stale {
+                    self.record_reserve_telemetry(&effective_snapshot, decision);
+                } else {
+                    self.record_actual_reserve_telemetry(
+                        &snapshot,
+                        reservation_blocks,
+                        candidate_state_bytes,
+                        decision,
+                        used_own_stale && own_transfer > 0,
+                    );
+                }
                 return Ok(AdmissionReservePlan {
                     outcome: MemoryReserveOutcome::Admitted,
                     release_own_stale,
@@ -8986,6 +8998,19 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                         check.contended,
                     )
                 {
+                    let latest = self
+                        .inner
+                        .scheduler_cache_snapshot()
+                        .ok()
+                        .flatten()
+                        .unwrap_or(snapshot);
+                    self.record_actual_reserve_telemetry(
+                        &latest,
+                        reservation_blocks,
+                        candidate_state_bytes,
+                        decision,
+                        true,
+                    );
                     return Ok(AdmissionReservePlan {
                         outcome: MemoryReserveOutcome::FallbackExclusive,
                         release_own_stale: false,
@@ -9024,12 +9049,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 })
             {
                 grown_before_reclaim = true;
-                if self
-                    .inner
-                    .paged_adapter_mut()
-                    .is_some_and(|adapter| adapter.try_grow_pool(needed))
-                    && let Some(grown) = self.inner.scheduler_cache_snapshot()?
-                {
+                if let Some(grown) = self.try_grow_pool(needed, progress)? {
                     snapshot = grown;
                     continue;
                 }
@@ -9087,6 +9107,13 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                             .max_total_blocks
                             .saturating_sub(snapshot.blocks.total_blocks);
                         if grow_room < min_growth {
+                            self.record_actual_reserve_telemetry(
+                                &snapshot,
+                                reservation_blocks,
+                                candidate_state_bytes,
+                                decision,
+                                used_own_stale && own_transfer > 0,
+                            );
                             return Ok(AdmissionReservePlan {
                                 outcome: MemoryReserveOutcome::Reject {
                                     total_blocks: snapshot.blocks.total_blocks,
@@ -9129,6 +9156,13 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                             if can_fit_after_idle_state {
                                 pre_evict_reclaiming_state = true;
                             } else {
+                                self.record_actual_reserve_telemetry(
+                                    &snapshot,
+                                    reservation_blocks,
+                                    candidate_state_bytes,
+                                    decision,
+                                    used_own_stale && own_transfer > 0,
+                                );
                                 return Ok(AdmissionReservePlan {
                                     outcome: MemoryReserveOutcome::Reject {
                                         total_blocks: snapshot.blocks.total_blocks,
@@ -9140,10 +9174,16 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                         } else {
                             pre_evict_grown = true;
                             let before_total = snapshot.blocks.total_blocks;
-                            if let Some(grown) = self.try_grow_pool(min_growth)? {
+                            if let Some(grown) = self.try_grow_pool(min_growth, progress)? {
                                 if grown.blocks.total_blocks
                                     < before_total.saturating_add(min_growth)
                                 {
+                                    let grown_decision = self.reserve_memory_decision(
+                                        &grown,
+                                        reservation_blocks,
+                                        candidate_state_bytes,
+                                    );
+                                    self.record_reserve_telemetry(&grown, grown_decision);
                                     return Ok(AdmissionReservePlan {
                                         outcome: MemoryReserveOutcome::Reject {
                                             total_blocks: grown.blocks.total_blocks,
@@ -9155,6 +9195,13 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                                 snapshot = grown;
                                 continue;
                             }
+                            self.record_actual_reserve_telemetry(
+                                &snapshot,
+                                reservation_blocks,
+                                candidate_state_bytes,
+                                decision,
+                                used_own_stale && own_transfer > 0,
+                            );
                             return Ok(AdmissionReservePlan {
                                 outcome: MemoryReserveOutcome::Reject {
                                     total_blocks: snapshot.blocks.total_blocks,
@@ -9175,6 +9222,13 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                     check.contended,
                 )
             {
+                self.record_actual_reserve_telemetry(
+                    &snapshot,
+                    reservation_blocks,
+                    candidate_state_bytes,
+                    decision,
+                    used_own_stale && own_transfer > 0,
+                );
                 return Ok(AdmissionReservePlan {
                     outcome: MemoryReserveOutcome::FallbackExclusive,
                     release_own_stale: false,
@@ -9183,6 +9237,13 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             }
             if !self.reclaim_one_idle_scheduled_with(seq_id, &mut release_cache)? {
                 if state == ScheduledStateFit::Never {
+                    self.record_actual_reserve_telemetry(
+                        &snapshot,
+                        reservation_blocks,
+                        candidate_state_bytes,
+                        decision,
+                        used_own_stale && own_transfer > 0,
+                    );
                     return Err(self.scheduled_state_exceeded(state_candidate_bytes));
                 }
                 if may_wait {
@@ -9196,10 +9257,26 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                         )
                     {
                         grown_for_live_turns = true;
-                        if let Some(grown) = self.try_grow_pool(needed)? {
+                        if let Some(grown) = self.try_grow_pool(needed, progress)? {
                             snapshot = grown;
                             continue;
                         }
+                    }
+                    self.record_reserve_telemetry(&effective_snapshot, decision);
+                    let effective_telemetry = Self::snapshot_memory_telemetry(&effective_snapshot);
+                    let effective_available = effective_telemetry
+                        .free_bytes
+                        .saturating_add(effective_telemetry.reclaimable_bytes);
+                    if state != ScheduledStateFit::Fits
+                        || (!decision.admitted
+                            && decision
+                                .reserved_block_bytes
+                                .saturating_add(decision.watermark_bytes)
+                                <= effective_available)
+                    {
+                        self.scheduler.record_admission_deferred_state();
+                    } else {
+                        self.scheduler.record_admission_deferred_blocks();
                     }
                     return Ok(AdmissionReservePlan {
                         outcome: MemoryReserveOutcome::Defer,
@@ -9208,6 +9285,13 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                     });
                 }
                 if state != ScheduledStateFit::Fits {
+                    self.record_actual_reserve_telemetry(
+                        &snapshot,
+                        reservation_blocks,
+                        candidate_state_bytes,
+                        decision,
+                        used_own_stale && own_transfer > 0,
+                    );
                     return Err(self.scheduled_state_exceeded(state_candidate_bytes));
                 }
                 // No live turns: one pool grow may still make the
@@ -9222,6 +9306,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                     &effective_snapshot,
                     effective_reservation_blocks,
                     candidate_state_bytes,
+                    progress,
                 )? {
                     snapshot = grown;
                     let (
@@ -9237,7 +9322,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                         candidate_state_bytes,
                         can_release_own_stale,
                     );
-                    let mut decision = self.reserve_memory_decision(
+                    decision = self.reserve_memory_decision(
                         &effective_grown,
                         effective_grown_blocks,
                         candidate_state_bytes,
@@ -9271,13 +9356,38 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                                     check.contended,
                                 )
                             {
+                                let latest = self
+                                    .inner
+                                    .scheduler_cache_snapshot()
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or(snapshot);
+                                self.record_actual_reserve_telemetry(
+                                    &latest,
+                                    reservation_blocks,
+                                    candidate_state_bytes,
+                                    decision,
+                                    true,
+                                );
                                 return Ok(AdmissionReservePlan {
                                     outcome: MemoryReserveOutcome::FallbackExclusive,
                                     release_own_stale: false,
                                     reclaimed_state,
                                 });
                             }
-                            let updated = self.inner.scheduler_cache_snapshot()?;
+                            let updated = match self.inner.scheduler_cache_snapshot() {
+                                Ok(updated) => updated,
+                                Err(err) => {
+                                    self.record_actual_reserve_telemetry(
+                                        &snapshot,
+                                        reservation_blocks,
+                                        candidate_state_bytes,
+                                        decision,
+                                        grown_own_stale && grown_transfer > 0,
+                                    );
+                                    return Err(err);
+                                }
+                            };
                             self.reconcile_stored_credit_after_reclaim(
                                 &mut reservation_blocks,
                                 &mut stored_credit,
@@ -9312,6 +9422,13 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                         }
                         if decision.admitted {
                             if post_grow_state != ScheduledStateFit::Fits {
+                                self.record_actual_reserve_telemetry(
+                                    &snapshot,
+                                    reservation_blocks,
+                                    candidate_state_bytes,
+                                    decision,
+                                    grown_own_stale && grown_transfer > 0,
+                                );
                                 return Err(self.scheduled_state_exceeded(state_candidate_bytes));
                             }
                             let release_own_stale = grown_own_stale
@@ -9320,6 +9437,17 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                                     &decision,
                                     grown_transfer,
                                 );
+                            if release_own_stale {
+                                self.record_reserve_telemetry(&effective_grown, decision);
+                            } else {
+                                self.record_actual_reserve_telemetry(
+                                    &snapshot,
+                                    reservation_blocks,
+                                    candidate_state_bytes,
+                                    decision,
+                                    grown_own_stale && grown_transfer > 0,
+                                );
+                            }
                             return Ok(AdmissionReservePlan {
                                 outcome: MemoryReserveOutcome::Admitted,
                                 release_own_stale,
@@ -9327,7 +9455,28 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                             });
                         }
                     }
+                    self.record_actual_reserve_telemetry(
+                        &snapshot,
+                        reservation_blocks,
+                        candidate_state_bytes,
+                        decision,
+                        grown_own_stale && grown_transfer > 0,
+                    );
+                    return Ok(AdmissionReservePlan {
+                        outcome: MemoryReserveOutcome::Reject {
+                            total_blocks: snapshot.blocks.total_blocks,
+                        },
+                        release_own_stale: false,
+                        reclaimed_state,
+                    });
                 }
+                self.record_actual_reserve_telemetry(
+                    &snapshot,
+                    reservation_blocks,
+                    candidate_state_bytes,
+                    decision,
+                    used_own_stale && own_transfer > 0,
+                );
                 return Ok(AdmissionReservePlan {
                     outcome: MemoryReserveOutcome::Reject {
                         total_blocks: snapshot.blocks.total_blocks,
@@ -9362,6 +9511,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         snapshot: &SchedulerCacheSnapshot,
         reservation_blocks: u32,
         candidate_state_bytes: u64,
+        progress: Option<&Arc<TurnProgress>>,
     ) -> Result<Option<SchedulerCacheSnapshot>> {
         let Some(needed) = grow_needed_blocks(
             snapshot,
@@ -9371,17 +9521,23 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         ) else {
             return Ok(None);
         };
-        self.try_grow_pool(needed)
+        self.try_grow_pool(needed, progress)
     }
 
     /// Grows the pool by `needed` blocks; the fresh snapshot, or `None`
     /// when it did not grow.
-    fn try_grow_pool(&mut self, needed: u32) -> Result<Option<SchedulerCacheSnapshot>> {
-        if self
-            .inner
-            .paged_adapter_mut()
-            .is_some_and(|adapter| adapter.try_grow_pool(needed))
-        {
+    fn try_grow_pool(
+        &mut self,
+        needed: u32,
+        progress: Option<&Arc<TurnProgress>>,
+    ) -> Result<Option<SchedulerCacheSnapshot>> {
+        let grew = if let Some(adapter) = self.inner.paged_adapter_mut() {
+            mark(progress, Waiting::Prepare);
+            adapter.try_grow_pool(needed)
+        } else {
+            false
+        };
+        if grew {
             self.inner.scheduler_cache_snapshot()
         } else {
             Ok(None)
@@ -9518,14 +9674,65 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         } else {
             0
         };
-        !self.scheduler.serves_candidate(
+        let cached = live.max(stored);
+        let prompt_tokens = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
+        let processed = cached.min(prompt_tokens.saturating_sub(1));
+        let remaining = prompt_tokens.saturating_sub(processed);
+        let first_slice_rows = if let Some(ends) =
+            self.inner
+                .scheduler_prefill_ends(prepared.seq_id, prompt_tokens, cached)
+            && ends.last() == Some(&prompt_tokens)
+            && ends.first().is_some_and(|&end| end > cached)
+            && ends.windows(2).all(|pair| pair[0] < pair[1])
+        {
+            Some(ends[0].saturating_sub(processed).max(1))
+        } else if self.scheduler.has_exact_prefill_lane(prepared.seq_id) {
+            Some(
+                remaining
+                    .min(self.inner.scheduler_prefill_slice_tokens().max(1))
+                    .max(1),
+            )
+        } else {
+            None
+        };
+        let passes = self.inner.prefill_runs_in_passes(prepared.seq_id);
+        if self.scheduler.serves_candidate_with_first_slice(
             prepared.seq_id,
-            live.max(stored),
-            u32::try_from(tokens.len()).unwrap_or(u32::MAX),
+            cached,
+            prompt_tokens,
             prepared.order,
             prepared.overtaken,
-            self.inner.prefill_runs_in_passes(prepared.seq_id),
-        )
+            passes,
+            first_slice_rows,
+        ) {
+            return false;
+        }
+        // When a peer is paused mid-pass (`started_rows.is_some()`), a turn
+        // whose stored prefix will park an asynchronous background cold-tier
+        // restore (never synchronous disk I/O on the model thread) and whose
+        // remaining suffix will be served once the peer's active pass unit
+        // finishes can start its background SSD restore immediately; live GPU
+        // execution still keeps the paused pass unit first via `leads_before`.
+        if stored > live
+            && prepared.fallback_cmd.is_none()
+            && self.inner.will_park_async_cold_restore(
+                prepared.seq_id,
+                tokens,
+                reuse,
+                prepared.admitted.params.cache_salt,
+            )
+        {
+            return !self.scheduler.serves_candidate_after_started_passes(
+                prepared.seq_id,
+                cached,
+                prompt_tokens,
+                prepared.order,
+                prepared.overtaken,
+                passes,
+                first_slice_rows,
+            );
+        }
+        true
     }
 
     /// The backend's stored-state probe of the start's prompt, taken again
@@ -10137,6 +10344,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 return AdmitPreparedOutcome::Deferred(prepared, Waiting::SlotMemory);
             }
         }
+        let progress = reply_progress(&prepared.response).cloned();
         let mut scheduled_state_bytes = 0u64;
         let mut release_own_stale = false;
         if !ledger && let Some(snapshot) = cache_snapshot {
@@ -10186,7 +10394,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                         cache_salt: prepared.admitted.params.cache_salt,
                         contended: self.scheduler.has_live_turns(),
                     });
-            let reserved = self.try_reserve_reclaiming_idle_for_admission(
+            let reserved = self.try_reserve_reclaiming_idle_for_admission_impl(
                 prepared.seq_id,
                 charge,
                 candidate_state_bytes,
@@ -10196,6 +10404,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 stored_credit,
                 prefix_probe,
                 cached_media_check,
+                progress.as_ref(),
             );
             match reserved {
                 Ok(plan) => match plan.outcome {
@@ -10241,6 +10450,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             );
             return AdmitPreparedOutcome::Finished;
         }
+        mark(progress.as_ref(), Waiting::Prepare);
         let seq_id = prepared.seq_id;
         if let Err(error) = self.inner.activate_scheduled_recurrent(seq_id) {
             self.cleanup_rejected_prepared(&mut prepared);
@@ -10289,8 +10499,6 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 .ok()
                 .flatten(),
         );
-        let progress = reply_progress(&prepared.response).cloned();
-        mark(progress.as_ref(), Waiting::Prepare);
         let installed = engine::progress::install_prepare_progress(progress);
         let reuse_cache = prepared.admitted.plan.is_delta || prepared.admitted.params.reuse_cache;
         let prompt_len = u32::try_from(prepared.admitted.tokens.len()).unwrap_or(u32::MAX);

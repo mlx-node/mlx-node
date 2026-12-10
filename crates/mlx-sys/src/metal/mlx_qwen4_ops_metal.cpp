@@ -2,6 +2,7 @@
 #include "mlx_kquant.h"
 #include "mlx_qwen4_precision.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -247,92 +248,269 @@ static const char *kQwen4RoutesSource =
 #include "metal/qwen4/routes.metal.inc"
     ;
 
-// Shared cached prebuilt pipeline lookup for Qwen4 AOT Metal kernels.
-MTL::ComputePipelineState *
-get_cached_qwen4_aot_pipe(mlx::core::metal::Device &d, const char *family,
-                          const std::string &name) {
-  thread_local const void *cached_dev = nullptr;
-  thread_local std::unordered_map<std::string, MTL::ComputePipelineState *>
-      cache;
-  const void *cur_dev = static_cast<const void *>(d.mtl_device());
-  if (cached_dev != cur_dev) {
-    cache.clear();
-    cached_dev = cur_dev;
+// Flat enum-indexed prebuilt pipeline & metallib capability cache for Qwen4 AOT
+// Metal kernels (zero per-dispatch std::string, unordered_map, mutex, or ObjC calls).
+enum class Qwen4AotKernel : uint8_t {
+  // Decode ops
+  InjectNormBf16 = 0,
+  HcDownActQ8SplitkSimd,
+  HcDownInjectTiled64Nax,
+  HcDownInjectTiled64,
+  HcDownInjectTiled64C4,
+  HcDownInjectRowmajor,
+  InjectNormHcDownInjectTiled64,
+  InjectNormHcDownInjectTiled64C4,
+  InjectNormHcDownInjectRowmajor,
+  HcInjectScaleBf16,
+  HcPrefillPrologueBf16,
+  SmallDenseBf16OutF32,
+  SmallDenseBf16OutBf16,
+  GdnAbProjF32,
+  MoeRouterProjF32,
+  MoeRouterProjF32M16,
+  MoeRouteSelectE256,
+  MoeRouteSelectE512,
+  StreamMeanBf16,
+  // LM head
+  LmHeadQ8Stage1Simd,
+  LmHeadQ8Stage1Nax,
+  LmHeadQ6kStage1Simd,
+  LmHeadQ6kStage1Nax,
+  LmHeadArgmaxStage2,
+  // Paged indexer
+  PagedIndexerScoreNax,
+  PagedIndexerScoreNaxM16,
+  PagedIndexerScoreSimd,
+  PagedIndexerSelectRadix11,
+  PagedIndexerSelectRadix11Scores,
+  PagedIndexerSelectRadix11Part,
+  PagedIndexerSelectRadix11Merge,
+  MergeSparseTreeTopk,
+  // Paged QSA split-K & reduce
+  PagedQsaSplitkD128H2Bf16,
+  PagedQsaSplitkD128H2Bf16Gated,
+  PagedQsaSplitkD128H2Q8,
+  PagedQsaSplitkD128H2Q8Gated,
+  PagedQsaSplitkH2Bf16,
+  PagedQsaSplitkH2Bf16Gated,
+  PagedQsaSplitkH2Q8,
+  PagedQsaSplitkH2Q8Gated,
+  PagedQsaSplitkH4Bf16,
+  PagedQsaSplitkH4Bf16Gated,
+  PagedQsaSplitkH4Q8,
+  PagedQsaSplitkH4Q8Gated,
+  PagedQsaReduce,
+  PagedQsaReduceGated,
+  // Paged QSA 32-SG
+  PagedQsaD128Bf16H1,
+  PagedQsaD128Bf16H1Gated,
+  PagedQsaD128Bf16H2,
+  PagedQsaD128Bf16H2Gated,
+  PagedQsaD128Int8H1,
+  PagedQsaD128Int8H1Gated,
+  PagedQsaD128Int8H2,
+  PagedQsaD128Int8H2Gated,
+  PagedQsaD256Bf16H1,
+  PagedQsaD256Bf16H1Gated,
+  PagedQsaD256Bf16H2,
+  PagedQsaD256Bf16H2Gated,
+  PagedQsaD256Int8H1,
+  PagedQsaD256Int8H1Gated,
+  PagedQsaD256Int8H2,
+  PagedQsaD256Int8H2Gated,
+  Count,
+};
+
+constexpr const char *qwen4_aot_kernel_symbol(Qwen4AotKernel k) {
+  switch (k) {
+    case Qwen4AotKernel::InjectNormBf16: return "qwen4_inject_norm_bf16";
+    case Qwen4AotKernel::HcDownActQ8SplitkSimd: return "qwen4_hc_down_act_q8_splitk_simd";
+    case Qwen4AotKernel::HcDownInjectTiled64Nax: return "qwen4_hc_down_inject_tiled64_nax";
+    case Qwen4AotKernel::HcDownInjectTiled64: return "qwen4_hc_down_inject_tiled64";
+    case Qwen4AotKernel::HcDownInjectTiled64C4: return "qwen4_hc_down_inject_tiled64_c4";
+    case Qwen4AotKernel::HcDownInjectRowmajor: return "qwen4_hc_down_inject_rowmajor";
+    case Qwen4AotKernel::InjectNormHcDownInjectTiled64: return "qwen4_inject_norm_hc_down_inject_tiled64";
+    case Qwen4AotKernel::InjectNormHcDownInjectTiled64C4: return "qwen4_inject_norm_hc_down_inject_tiled64_c4";
+    case Qwen4AotKernel::InjectNormHcDownInjectRowmajor: return "qwen4_inject_norm_hc_down_inject_rowmajor";
+    case Qwen4AotKernel::HcInjectScaleBf16: return "qwen4_hc_inject_scale_bf16";
+    case Qwen4AotKernel::HcPrefillPrologueBf16: return "qwen4_hc_prefill_prologue_bf16";
+    case Qwen4AotKernel::SmallDenseBf16OutF32: return "qwen4_small_dense_bf16_out_f32";
+    case Qwen4AotKernel::SmallDenseBf16OutBf16: return "qwen4_small_dense_bf16_out_bf16";
+    case Qwen4AotKernel::GdnAbProjF32: return "qwen4_gdn_ab_proj_f32";
+    case Qwen4AotKernel::MoeRouterProjF32: return "qwen4_moe_router_proj_f32";
+    case Qwen4AotKernel::MoeRouterProjF32M16: return "qwen4_moe_router_proj_f32_m16";
+    case Qwen4AotKernel::MoeRouteSelectE256: return "qwen4_moe_route_select_e256";
+    case Qwen4AotKernel::MoeRouteSelectE512: return "qwen4_moe_route_select_e512";
+    case Qwen4AotKernel::StreamMeanBf16: return "qwen4_stream_mean_bf16";
+    case Qwen4AotKernel::LmHeadQ8Stage1Simd: return "qwen4_lm_head_q8_argmax_stage1_simd";
+    case Qwen4AotKernel::LmHeadQ8Stage1Nax: return "qwen4_lm_head_q8_argmax_stage1_nax";
+    case Qwen4AotKernel::LmHeadQ6kStage1Simd: return "qwen4_lm_head_q6k_t64_argmax_stage1_simd";
+    case Qwen4AotKernel::LmHeadQ6kStage1Nax: return "qwen4_lm_head_q6k_t64_argmax_stage1_nax";
+    case Qwen4AotKernel::LmHeadArgmaxStage2: return "qwen4_lm_head_argmax_stage2";
+    case Qwen4AotKernel::PagedIndexerScoreNax: return "qwen4_paged_indexer_score_nax";
+    case Qwen4AotKernel::PagedIndexerScoreNaxM16: return "qwen4_paged_indexer_score_nax_m16";
+    case Qwen4AotKernel::PagedIndexerScoreSimd: return "qwen4_paged_indexer_score_simd";
+    case Qwen4AotKernel::PagedIndexerSelectRadix11: return "qwen4_paged_indexer_select_radix11";
+    case Qwen4AotKernel::PagedIndexerSelectRadix11Scores: return "qwen4_paged_indexer_select_radix11_scores";
+    case Qwen4AotKernel::PagedIndexerSelectRadix11Part: return "qwen4_paged_indexer_select_radix11_part";
+    case Qwen4AotKernel::PagedIndexerSelectRadix11Merge: return "qwen4_paged_indexer_select_radix11_merge";
+    case Qwen4AotKernel::MergeSparseTreeTopk: return "qwen4_merge_sparse_tree_topk";
+    case Qwen4AotKernel::PagedQsaSplitkD128H2Bf16: return "qwen4_paged_qsa_attn_splitk_d128_h2_bf16";
+    case Qwen4AotKernel::PagedQsaSplitkD128H2Bf16Gated: return "qwen4_paged_qsa_attn_splitk_d128_h2_bf16_gated";
+    case Qwen4AotKernel::PagedQsaSplitkD128H2Q8: return "qwen4_paged_qsa_attn_splitk_d128_h2_q8";
+    case Qwen4AotKernel::PagedQsaSplitkD128H2Q8Gated: return "qwen4_paged_qsa_attn_splitk_d128_h2_q8_gated";
+    case Qwen4AotKernel::PagedQsaSplitkH2Bf16: return "qwen4_paged_qsa_attn_splitk_h2_bf16";
+    case Qwen4AotKernel::PagedQsaSplitkH2Bf16Gated: return "qwen4_paged_qsa_attn_splitk_h2_bf16_gated";
+    case Qwen4AotKernel::PagedQsaSplitkH2Q8: return "qwen4_paged_qsa_attn_splitk_h2_q8";
+    case Qwen4AotKernel::PagedQsaSplitkH2Q8Gated: return "qwen4_paged_qsa_attn_splitk_h2_q8_gated";
+    case Qwen4AotKernel::PagedQsaSplitkH4Bf16: return "qwen4_paged_qsa_attn_splitk_h4_bf16";
+    case Qwen4AotKernel::PagedQsaSplitkH4Bf16Gated: return "qwen4_paged_qsa_attn_splitk_h4_bf16_gated";
+    case Qwen4AotKernel::PagedQsaSplitkH4Q8: return "qwen4_paged_qsa_attn_splitk_h4_q8";
+    case Qwen4AotKernel::PagedQsaSplitkH4Q8Gated: return "qwen4_paged_qsa_attn_splitk_h4_q8_gated";
+    case Qwen4AotKernel::PagedQsaReduce: return "qwen4_paged_qsa_attn_reduce";
+    case Qwen4AotKernel::PagedQsaReduceGated: return "qwen4_paged_qsa_attn_reduce_gated";
+    case Qwen4AotKernel::PagedQsaD128Bf16H1: return "qwen4_paged_qsa_attn_d128_bf16_h1";
+    case Qwen4AotKernel::PagedQsaD128Bf16H1Gated: return "qwen4_paged_qsa_attn_d128_bf16_h1_gated";
+    case Qwen4AotKernel::PagedQsaD128Bf16H2: return "qwen4_paged_qsa_attn_d128_bf16_h2";
+    case Qwen4AotKernel::PagedQsaD128Bf16H2Gated: return "qwen4_paged_qsa_attn_d128_bf16_h2_gated";
+    case Qwen4AotKernel::PagedQsaD128Int8H1: return "qwen4_paged_qsa_attn_d128_int8_h1";
+    case Qwen4AotKernel::PagedQsaD128Int8H1Gated: return "qwen4_paged_qsa_attn_d128_int8_h1_gated";
+    case Qwen4AotKernel::PagedQsaD128Int8H2: return "qwen4_paged_qsa_attn_d128_int8_h2";
+    case Qwen4AotKernel::PagedQsaD128Int8H2Gated: return "qwen4_paged_qsa_attn_d128_int8_h2_gated";
+    case Qwen4AotKernel::PagedQsaD256Bf16H1: return "qwen4_paged_qsa_attn_d256_bf16_h1";
+    case Qwen4AotKernel::PagedQsaD256Bf16H1Gated: return "qwen4_paged_qsa_attn_d256_bf16_h1_gated";
+    case Qwen4AotKernel::PagedQsaD256Bf16H2: return "qwen4_paged_qsa_attn_d256_bf16_h2";
+    case Qwen4AotKernel::PagedQsaD256Bf16H2Gated: return "qwen4_paged_qsa_attn_d256_bf16_h2_gated";
+    case Qwen4AotKernel::PagedQsaD256Int8H1: return "qwen4_paged_qsa_attn_d256_int8_h1";
+    case Qwen4AotKernel::PagedQsaD256Int8H1Gated: return "qwen4_paged_qsa_attn_d256_int8_h1_gated";
+    case Qwen4AotKernel::PagedQsaD256Int8H2: return "qwen4_paged_qsa_attn_d256_int8_h2";
+    case Qwen4AotKernel::PagedQsaD256Int8H2Gated: return "qwen4_paged_qsa_attn_d256_int8_h2_gated";
+    case Qwen4AotKernel::Count: return "";
   }
-  auto it = cache.find(name);
-  if (it != cache.end()) {
-    return it->second;
-  }
-  auto *pipe = mlx::core::fast::paged::get_prebuilt_kernel(
-      d, "qwen4_aot", family, name);
-  cache.emplace(name, pipe);
-  return pipe;
+  return "";
 }
 
-bool metallib_has_symbol(mlx::core::metal::Device &d, const char *symbol) {
-  if (!symbol) {
-    return false;
+constexpr const char *qwen4_aot_kernel_family(Qwen4AotKernel k) {
+  const uint8_t v = static_cast<uint8_t>(k);
+  if (v <= static_cast<uint8_t>(Qwen4AotKernel::StreamMeanBf16)) {
+    return "decode_ops";
   }
+  if (v <= static_cast<uint8_t>(Qwen4AotKernel::LmHeadArgmaxStage2)) {
+    return "lm_head";
+  }
+  if (v <= static_cast<uint8_t>(Qwen4AotKernel::MergeSparseTreeTopk)) {
+    return "paged_indexer";
+  }
+  return "paged_qsa";
+}
+
+struct Qwen4AotCaps {
+  static constexpr size_t kCount = static_cast<size_t>(Qwen4AotKernel::Count);
+  std::array<bool, kCount> has_kernel{};
+  bool nax_hw = false;
+  bool apple10 = false;
+
+  bool has(Qwen4AotKernel k) const {
+    return has_kernel[static_cast<size_t>(k)];
+  }
+};
+
+const Qwen4AotCaps &get_qwen4_aot_caps(mlx::core::metal::Device &d) {
+  thread_local const MTL::Library *cached_lib = nullptr;
+  thread_local const void *cached_dev = nullptr;
+  thread_local Qwen4AotCaps caps{};
   MTL::Library *lib = nullptr;
   try {
     lib = mlx::core::fast::paged::get_paged_attn_library(d);
   } catch (const std::exception &) {
-    return false;
+    lib = nullptr;
   }
-  if (!lib) {
-    return false;
+  const void *cur_dev = static_cast<const void *>(d.mtl_device());
+  if (cached_lib == lib && cached_dev == cur_dev) {
+    return caps;
   }
-  static std::mutex mu;
-  static const MTL::Library *cached_lib = nullptr;
-  static std::unordered_map<std::string, bool> cached_syms;
-  std::lock_guard<std::mutex> lock(mu);
-  if (cached_lib != lib) {
-    cached_syms.clear();
-    cached_lib = lib;
-  }
-  auto it = cached_syms.find(symbol);
-  if (it != cached_syms.end()) {
-    return it->second;
-  }
-  bool found = false;
-  if (auto *names = lib->functionNames()) {
-    for (NS::UInteger i = 0; i < names->count(); ++i) {
-      auto *name = names->object<NS::String>(i);
-      if (name && std::strcmp(name->utf8String(), symbol) == 0) {
-        found = true;
-        break;
+  caps = {};
+  caps.nax_hw = mlx::core::metal::is_nax_available() && d.get_architecture_gen() >= 17;
+  caps.apple10 = mlx::core::metal_helpers::supports_apple10_cached(d);
+  if (lib) {
+    if (auto *names = lib->functionNames()) {
+      for (NS::UInteger i = 0; i < names->count(); ++i) {
+        auto *name = names->object<NS::String>(i);
+        if (!name) continue;
+        const char *s = name->utf8String();
+        for (size_t k = 0; k < Qwen4AotCaps::kCount; ++k) {
+          if (!caps.has_kernel[k] &&
+              std::strcmp(s, qwen4_aot_kernel_symbol(static_cast<Qwen4AotKernel>(k))) == 0) {
+            caps.has_kernel[k] = true;
+            break;
+          }
+        }
       }
     }
   }
-  cached_syms.emplace(symbol, found);
-  return found;
+  cached_lib = lib;
+  cached_dev = cur_dev;
+  return caps;
 }
 
-MTL::ComputePipelineState *
-try_get_cached_qwen4_aot_pipe(mlx::core::metal::Device &d, const char *family,
-                              const std::string &name) noexcept {
+struct Qwen4AotPipeEntry {
+  MTL::ComputePipelineState *pipe = nullptr;
+  uint32_t max_tg_threads = 0u;
+  uint32_t simd_width = 0u;
+  bool initialized = false;
+};
+
+const Qwen4AotPipeEntry &get_qwen4_aot_pipe_entry(
+    mlx::core::metal::Device &d, Qwen4AotKernel k) {
+  static constexpr size_t kCount = static_cast<size_t>(Qwen4AotKernel::Count);
   thread_local const void *cached_dev = nullptr;
-  thread_local std::unordered_map<std::string, MTL::ComputePipelineState *>
-      cache;
+  thread_local std::array<Qwen4AotPipeEntry, kCount> cache{};
   const void *cur_dev = static_cast<const void *>(d.mtl_device());
   if (cached_dev != cur_dev) {
-    cache.clear();
+    cache = {};
     cached_dev = cur_dev;
   }
-  if (auto it = cache.find(name); it != cache.end()) {
-    return it->second;
+  auto &entry = cache[static_cast<size_t>(k)];
+  if (!entry.initialized) {
+    auto *pipe = mlx::core::fast::paged::get_prebuilt_kernel(
+        d, "qwen4_aot", qwen4_aot_kernel_family(k), qwen4_aot_kernel_symbol(k));
+    entry.pipe = pipe;
+    if (pipe) {
+      entry.max_tg_threads =
+          static_cast<uint32_t>(pipe->maxTotalThreadsPerThreadgroup());
+      entry.simd_width = static_cast<uint32_t>(pipe->threadExecutionWidth());
+    }
+    entry.initialized = true;
   }
-  if (!metallib_has_symbol(d, name.c_str())) {
-    cache.emplace(name, nullptr);
-    return nullptr;
+  return entry;
+}
+
+const Qwen4AotPipeEntry &try_get_qwen4_aot_pipe_entry(
+    mlx::core::metal::Device &d, Qwen4AotKernel k) noexcept {
+  static constexpr size_t kCount = static_cast<size_t>(Qwen4AotKernel::Count);
+  thread_local const void *cached_dev = nullptr;
+  thread_local std::array<Qwen4AotPipeEntry, kCount> cache{};
+  const void *cur_dev = static_cast<const void *>(d.mtl_device());
+  if (cached_dev != cur_dev) {
+    cache = {};
+    cached_dev = cur_dev;
+  }
+  auto &entry = cache[static_cast<size_t>(k)];
+  if (entry.initialized) {
+    return entry;
+  }
+  if (!get_qwen4_aot_caps(d).has(k)) {
+    entry.pipe = nullptr;
+    entry.initialized = true;
+    return entry;
   }
   try {
-    auto *pipe = get_cached_qwen4_aot_pipe(d, family, name);
-    cache.emplace(name, pipe);
-    return pipe;
+    entry = get_qwen4_aot_pipe_entry(d, k);
   } catch (const std::exception &) {
-    return nullptr;
+    entry.pipe = nullptr;
+    entry.initialized = true;
   }
+  return entry;
 }
 
 inline uint32_t floor_pow2_u32(size_t n) {
@@ -345,8 +523,7 @@ inline uint32_t floor_pow2_u32(size_t n) {
 }
 
 inline bool qwen4_nax_hw_enabled(mlx::core::metal::Device &d) {
-  return mlx::core::metal::is_nax_available() &&
-         d.get_architecture_gen() >= 17;
+  return get_qwen4_aot_caps(d).nax_hw;
 }
 
 inline bool qwen4_nax_enabled(mlx::core::metal::Device &d) {
@@ -406,7 +583,9 @@ public:
     auto &s = stream();
     auto &d = mlx::core::metal::device(s.device);
     auto &enc = mlx::core::metal::get_command_encoder(s);
-    auto bound = mlx::core::metal_helpers::ensure_aligned_contiguous(inputs, s, enc);
+    std::vector<array> scratch;
+    const auto &bound =
+        mlx::core::metal_helpers::ensure_aligned_contiguous_ref(inputs, scratch, s, enc);
     for (auto &o : outputs) {
       o.set_data(mlx::core::allocator::malloc(o.nbytes()));
     }
@@ -414,27 +593,27 @@ public:
     const uint32_t hc = 4u;
     const uint32_t hidden = static_cast<uint32_t>(bound[0].shape(2)) / hc;
     const uint32_t num_slices = (hidden + 127u) / 128u;
-    auto *pipe = get_cached_qwen4_aot_pipe(d, "decode_ops", "qwen4_inject_norm_bf16");
-    const uint32_t max_sgs =
-        std::max<uint32_t>(1u, static_cast<uint32_t>(pipe->maxTotalThreadsPerThreadgroup() / 32u));
+    const auto &pipe_entry =
+        get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::InjectNormBf16);
+    const uint32_t max_sgs = std::max<uint32_t>(1u, pipe_entry.max_tg_threads / 32u);
     const uint32_t desired_sgs =
         (rows <= 8u) ? std::min(num_slices, 20u) : std::min(num_slices, 4u);
     const uint32_t num_sgs = std::min(desired_sgs, max_sgs);
     const Qwen4InjectNormParams params{
         rows, hidden, hc, num_sgs, eps_, has_branch_ ? 1u : 0u, 0u, 0u};
     const uint32_t dummy_u32 = 0u;
-    enc.set_compute_pipeline_state(pipe);
+    enc.set_compute_pipeline_state(pipe_entry.pipe);
     enc.set_input_array(bound[0], 0);
     if (has_branch_) {
       enc.set_input_array(bound[1], 1);
       enc.set_input_array(bound[2], 2);
-      enc.set_input_array(bound[3], 3);
+      enc.set_input_array_with_budget(bound[3], 3, 0);
       enc.set_output_array(outputs[0], 4);
       enc.set_output_array(outputs[1], 5);
     } else {
       enc.set_bytes(dummy_u32, 1);
       enc.set_bytes(dummy_u32, 2);
-      enc.set_input_array(bound[1], 3);
+      enc.set_input_array_with_budget(bound[1], 3, 0);
       enc.set_bytes(dummy_u32, 4);
       enc.set_output_array(outputs[0], 5);
     }
@@ -1376,65 +1555,131 @@ inline array make_temp_array(const Shape &shape, mlx::core::Dtype dtype,
   return tmp;
 }
 
-inline array ensure_paged_qsa_contiguous(
+inline const array &ensure_paged_qsa_contiguous_ref(
     const array &input,
+    std::optional<array> &copy_slot,
     mlx::core::Stream s,
     mlx::core::metal::CommandEncoder &enc) {
   if (input.flags().row_contiguous) {
     return input;
   }
-  array copy(input.shape(), input.dtype(), nullptr, {});
+  copy_slot.emplace(input.shape(), input.dtype(), nullptr, std::vector<array>{});
   mlx::core::copy_gpu(
-      input, copy,
+      input, *copy_slot,
       input.ndim() == 0 ? mlx::core::CopyType::Scalar
                         : mlx::core::CopyType::General,
       s);
-  enc.add_temporary(copy);
-  return copy;
+  enc.add_temporary(*copy_slot);
+  return *copy_slot;
 }
 
-MTL::ComputePipelineState *
-get_cached_paged_qsa_pipe(mlx::core::metal::Device &d,
-                          const std::string &name) {
-  return get_cached_qwen4_aot_pipe(d, "paged_qsa", name);
+// Zero-copy strided gate view resolver for `Qwen4PagedQsaAttentionBatch`:
+//   - `gate_mode == 0`: interleaved `qg` (`[M, H*2*D]`, `[1, M, H*2*D]`, `[M, H, 2, D]`, `[1, M, H, 2, D]`)
+//   - `gate_mode == 1`: packed `gate` (`[M, H*D]`, `[1, M, H*D]`, `[M, H, D]`, `[1, M, H, D]`)
+//                       OR zero-copy sliced gate `qg[..., D:2*D]` (`strides(-1)==1, strides(-2)==2*D`),
+//                       mapped to shader mode `_pad1 = 2`!
+inline const array &ensure_paged_qsa_gate_ref(
+    const array &input,
+    uint32_t total_rows,
+    uint32_t num_q_heads,
+    uint32_t head_dim,
+    uint32_t req_gate_mode,
+    std::optional<array> &copy_slot,
+    mlx::core::Stream s,
+    mlx::core::metal::CommandEncoder &enc,
+    uint32_t &out_gate_stride,
+    uint32_t &out_gate_mode) {
+  const uint32_t packed_row_elems = num_q_heads * head_dim;
+  const uint32_t qg_row_elems = packed_row_elems * 2u;
+  if (req_gate_mode == 0u) {
+    uint32_t stride = qg_row_elems;
+    if (mlx::core::metal_helpers::try_row_strided_view(
+            input, total_rows, qg_row_elems, 2u, stride)) {
+      out_gate_stride = stride;
+      out_gate_mode = 0u;
+      return input;
+    }
+    out_gate_stride = 0u;
+    out_gate_mode = 0u;
+    return ensure_paged_qsa_contiguous_ref(input, copy_slot, s, enc);
+  }
+  // req_gate_mode == 1u: first check packed/row-strided `[M, H, D]` or `[M, H*D]`.
+  uint32_t stride = packed_row_elems;
+  if (mlx::core::metal_helpers::try_row_strided_view(
+          input, total_rows, packed_row_elems, 2u, stride)) {
+    out_gate_stride = stride;
+    out_gate_mode = 1u;
+    return input;
+  }
+  // Next check zero-copy sliced gate `qg[..., D:2*D]` with shape `[M, H, D]` or `[1, M, H, D]`.
+  const bool rank_ok =
+      (input.ndim() == 3 &&
+       static_cast<uint32_t>(input.shape(0)) == total_rows &&
+       static_cast<uint32_t>(input.shape(1)) == num_q_heads &&
+       static_cast<uint32_t>(input.shape(2)) == head_dim) ||
+      (input.ndim() == 4 && input.shape(0) == 1 &&
+       static_cast<uint32_t>(input.shape(1)) == total_rows &&
+       static_cast<uint32_t>(input.shape(2)) == num_q_heads &&
+       static_cast<uint32_t>(input.shape(3)) == head_dim);
+  if (rank_ok && (input.offset() % 2u) == 0u) {
+    const int d_ax = input.ndim() - 1;
+    const int h_ax = input.ndim() - 2;
+    const int r_ax = input.ndim() - 3;
+    if (input.strides(d_ax) == 1 &&
+        (num_q_heads <= 1u || input.strides(h_ax) == static_cast<int64_t>(2u * head_dim))) {
+      const int64_t rs = (total_rows <= 1u)
+          ? static_cast<int64_t>(qg_row_elems)
+          : input.strides(r_ax);
+      if (rs >= static_cast<int64_t>(qg_row_elems) &&
+          rs <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+        out_gate_stride = static_cast<uint32_t>(rs);
+        out_gate_mode = 2u;
+        return input;
+      }
+    }
+  }
+  out_gate_stride = 0u;
+  out_gate_mode = 1u;
+  return ensure_paged_qsa_contiguous_ref(input, copy_slot, s, enc);
 }
 
-MTL::ComputePipelineState *
-try_get_cached_paged_qsa_pipe(mlx::core::metal::Device &d,
-                              const std::string &name) noexcept {
-  return try_get_cached_qwen4_aot_pipe(d, "paged_qsa", name);
-}
-
-std::string paged_qsa_splitk_kernel_name(int head_dim, bool is_int8,
-                                         int heads = 2,
-                                         bool has_gate = false) {
-  std::string name;
+constexpr Qwen4AotKernel paged_qsa_splitk_kernel(int head_dim, bool is_int8,
+                                                 int heads = 2,
+                                                 bool has_gate = false) {
   if (head_dim == 128) {
-    name = is_int8 ? "qwen4_paged_qsa_attn_splitk_d128_h2_q8"
-                   : "qwen4_paged_qsa_attn_splitk_d128_h2_bf16";
-  } else if (heads == 4) {
-    name = is_int8 ? "qwen4_paged_qsa_attn_splitk_h4_q8"
-                   : "qwen4_paged_qsa_attn_splitk_h4_bf16";
-  } else {
-    name = is_int8 ? "qwen4_paged_qsa_attn_splitk_h2_q8"
-                   : "qwen4_paged_qsa_attn_splitk_h2_bf16";
+    if (is_int8) {
+      return has_gate ? Qwen4AotKernel::PagedQsaSplitkD128H2Q8Gated
+                      : Qwen4AotKernel::PagedQsaSplitkD128H2Q8;
+    }
+    return has_gate ? Qwen4AotKernel::PagedQsaSplitkD128H2Bf16Gated
+                    : Qwen4AotKernel::PagedQsaSplitkD128H2Bf16;
   }
-  if (has_gate) {
-    name += "_gated";
+  if (heads == 4) {
+    if (is_int8) {
+      return has_gate ? Qwen4AotKernel::PagedQsaSplitkH4Q8Gated
+                      : Qwen4AotKernel::PagedQsaSplitkH4Q8;
+    }
+    return has_gate ? Qwen4AotKernel::PagedQsaSplitkH4Bf16Gated
+                    : Qwen4AotKernel::PagedQsaSplitkH4Bf16;
   }
-  return name;
+  if (is_int8) {
+    return has_gate ? Qwen4AotKernel::PagedQsaSplitkH2Q8Gated
+                    : Qwen4AotKernel::PagedQsaSplitkH2Q8;
+  }
+  return has_gate ? Qwen4AotKernel::PagedQsaSplitkH2Bf16Gated
+                  : Qwen4AotKernel::PagedQsaSplitkH2Bf16;
 }
 
-std::string paged_qsa_32sg_kernel_name(int head_dim, bool is_int8, int heads,
-                                       bool has_gate = false) {
-  std::string name = "qwen4_paged_qsa_attn_d";
-  name += (head_dim == 128) ? "128_" : "256_";
-  name += is_int8 ? "int8_h" : "bf16_h";
-  name += (heads == 2) ? "2" : "1";
-  if (has_gate) {
-    name += "_gated";
-  }
-  return name;
+constexpr Qwen4AotKernel paged_qsa_32sg_kernel(int head_dim, bool is_int8,
+                                               int heads,
+                                               bool has_gate = false) {
+  const uint8_t base = static_cast<uint8_t>(Qwen4AotKernel::PagedQsaD128Bf16H1);
+  const uint8_t off =
+      (head_dim == 256 ? 8u : 0u) +
+      (is_int8 ? 4u : 0u) +
+      (heads == 2 ? 2u : 0u) +
+      (has_gate ? 1u : 0u);
+  return static_cast<Qwen4AotKernel>(base + off);
 }
 
 inline uint32_t choose_qsa_k_splits(uint32_t total_rows,
@@ -1511,47 +1756,60 @@ public:
     auto &d = mlx::core::metal::device(s.device);
     auto &enc = mlx::core::metal::get_command_encoder(s);
 
-    // Normalize all inputs (12 ungated, 13 gated with gate_buf at inputs[12])
-    // BEFORE binding pipeline/buffers.
-    std::vector<array> bound;
-    bound.reserve(inputs.size());
-    for (const auto &in : inputs) {
-      bound.push_back(ensure_paged_qsa_contiguous(in, s, enc));
+    const uint32_t num_q_heads = static_cast<uint32_t>(inputs[0].shape(1));
+    const uint32_t total_rows = static_cast<uint32_t>(inputs[0].shape(2));
+
+    // Normalize all inputs (12 ungated, 13 gated with zero-copy strided gate_buf
+    // at inputs[12]) BEFORE binding pipeline/buffers.
+    std::array<const array *, 13> bound{};
+    std::array<std::optional<array>, 13> copies{};
+    uint32_t gate_stride = 0u;
+    uint32_t eff_gate_mode = has_gate_ ? gate_mode_ : 0u;
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      if (has_gate_ && i == 12u) {
+        bound[i] = &ensure_paged_qsa_gate_ref(
+            inputs[i], total_rows, num_q_heads, static_cast<uint32_t>(head_dim_),
+            gate_mode_, copies[i], s, enc, gate_stride, eff_gate_mode);
+      } else {
+        bound[i] = &ensure_paged_qsa_contiguous_ref(inputs[i], copies[i], s, enc);
+      }
     }
 
     out.set_data(mlx::core::allocator::malloc(out.nbytes()));
 
-    const uint32_t num_q_heads = static_cast<uint32_t>(bound[0].shape(1));
-    const uint32_t total_rows = static_cast<uint32_t>(bound[0].shape(2));
-    const uint32_t pool_blocks = static_cast<uint32_t>(bound[1].shape(0));
-    const uint32_t num_kv_heads = static_cast<uint32_t>(bound[1].shape(1));
+    const uint32_t pool_blocks = static_cast<uint32_t>(bound[1]->shape(0));
+    const uint32_t num_kv_heads = static_cast<uint32_t>(bound[1]->shape(1));
     const uint32_t gqa = num_q_heads / num_kv_heads;
     uint32_t splitk_heads = 2u;
     MTL::ComputePipelineState *h4_ungated_pipe = nullptr;
     MTL::ComputePipelineState *h4_gated_pipe = nullptr;
     if (head_dim_ == 256 && gqa >= 4u && (gqa % 4u) == 0u) {
-      h4_ungated_pipe = try_get_cached_paged_qsa_pipe(
-          d, paged_qsa_splitk_kernel_name(head_dim_, is_int8_, 4, /*has_gate=*/false));
+      const auto &h4u = try_get_qwen4_aot_pipe_entry(
+          d, paged_qsa_splitk_kernel(head_dim_, is_int8_, 4, /*has_gate=*/false));
       const bool ungated_ok =
-          h4_ungated_pipe &&
-          h4_ungated_pipe->threadExecutionWidth() == kQsaSimdWidth &&
-          h4_ungated_pipe->maxTotalThreadsPerThreadgroup() >= kQsaSplitKThreads;
+          h4u.pipe && h4u.simd_width == kQsaSimdWidth &&
+          h4u.max_tg_threads >= kQsaSplitKThreads;
       bool gated_ok = true;
-      if (ungated_ok && has_gate_) {
-        h4_gated_pipe = try_get_cached_paged_qsa_pipe(
-            d, paged_qsa_splitk_kernel_name(head_dim_, is_int8_, 4, /*has_gate=*/true));
-        gated_ok =
-            h4_gated_pipe &&
-            h4_gated_pipe->threadExecutionWidth() == kQsaSimdWidth &&
-            h4_gated_pipe->maxTotalThreadsPerThreadgroup() >= kQsaSplitKThreads;
+      if (ungated_ok) {
+        h4_ungated_pipe = h4u.pipe;
+        if (has_gate_) {
+          const auto &h4g = try_get_qwen4_aot_pipe_entry(
+              d, paged_qsa_splitk_kernel(head_dim_, is_int8_, 4, /*has_gate=*/true));
+          gated_ok =
+              h4g.pipe && h4g.simd_width == kQsaSimdWidth &&
+              h4g.max_tg_threads >= kQsaSplitKThreads;
+          if (gated_ok) {
+            h4_gated_pipe = h4g.pipe;
+          }
+        }
       }
       if (ungated_ok && gated_ok) {
         splitk_heads = 4u;
       }
     }
     const uint32_t head_groups = (gqa + splitk_heads - 1u) / splitk_heads;
-    const uint32_t max_pages = static_cast<uint32_t>(bound[5].shape(1));
-    const uint32_t topk_blocks = static_cast<uint32_t>(bound[8].shape(1));
+    const uint32_t max_pages = static_cast<uint32_t>(bound[5]->shape(1));
+    const uint32_t topk_blocks = static_cast<uint32_t>(bound[8]->shape(1));
 
     const uint32_t est_active =
         (max_active_tokens_ > 0)
@@ -1580,8 +1838,8 @@ public:
         k_splits,
         has_tree_mask_ ? 1u : 0u,
         static_cast<uint32_t>(head_dim_),
-        0u,
-        has_gate_ ? gate_mode_ : 0u,
+        has_gate_ ? gate_stride : 0u,
+        has_gate_ ? eff_gate_mode : 0u,
     };
 
     // When k_splits == 1 and no tree mask is active, prefer the 1024-thread
@@ -1590,32 +1848,32 @@ public:
     // reduction parity with single-row `qwen4_qsa_attention`.
     if (k_splits == 1u && !has_tree_mask_) {
       for (int h = std::min<int>(2, static_cast<int>(gqa)); h >= 1; --h) {
-        auto *pipe32 = try_get_cached_paged_qsa_pipe(
-            d, paged_qsa_32sg_kernel_name(head_dim_, is_int8_, h, has_gate_));
-        if (pipe32 && pipe32->threadExecutionWidth() == kQsaSimdWidth &&
-            pipe32->maxTotalThreadsPerThreadgroup() >= kQsaThreads) {
+        const auto &e32 = try_get_qwen4_aot_pipe_entry(
+            d, paged_qsa_32sg_kernel(head_dim_, is_int8_, h, has_gate_));
+        if (e32.pipe && e32.simd_width == kQsaSimdWidth &&
+            e32.max_tg_threads >= kQsaThreads) {
           const uint32_t hg32 =
               (gqa + static_cast<uint32_t>(h) - 1u) / static_cast<uint32_t>(h);
           PagedQsaParams p32 = params;
           p32.head_groups = hg32;
-          enc.set_compute_pipeline_state(pipe32);
-          enc.set_input_array(bound[0], 0);
-          bind_paged_qsa_pool_plane(enc, bound[1], 1);
-          bind_paged_qsa_pool_plane(enc, bound[2], 2);
+          enc.set_compute_pipeline_state(e32.pipe);
+          enc.set_input_array(*bound[0], 0);
+          bind_paged_qsa_pool_plane(enc, *bound[1], 1);
+          bind_paged_qsa_pool_plane(enc, *bound[2], 2);
           if (is_int8_) {
-            bind_paged_qsa_pool_plane(enc, bound[3], 3);
-            bind_paged_qsa_pool_plane(enc, bound[4], 4);
+            bind_paged_qsa_pool_plane(enc, *bound[3], 3);
+            bind_paged_qsa_pool_plane(enc, *bound[4], 4);
           } else {
-            enc.set_input_array(bound[3], 3);
-            enc.set_input_array(bound[4], 4);
+            enc.set_input_array(*bound[3], 3);
+            enc.set_input_array(*bound[4], 4);
           }
           for (int i = 5; i < 10; ++i) {
-            enc.set_input_array(bound[i], i);
+            enc.set_input_array(*bound[i], i);
           }
           enc.set_output_array(out, 10);
           enc.set_bytes(p32, 11);
           if (has_gate_) {
-            enc.set_input_array(bound[12], 12);
+            enc.set_input_array(*bound[12], 12);
           }
           enc.dispatch_threadgroups(
               MTL::Size(total_rows, num_kv_heads, hg32),
@@ -1629,22 +1887,23 @@ public:
     auto *stage1_pipe =
         (splitk_heads == 4u)
             ? (stage1_gated ? h4_gated_pipe : h4_ungated_pipe)
-            : get_cached_paged_qsa_pipe(
-                  d, paged_qsa_splitk_kernel_name(
-                         head_dim_, is_int8_, 2, stage1_gated));
+            : get_qwen4_aot_pipe_entry(
+                  d, paged_qsa_splitk_kernel(
+                         head_dim_, is_int8_, 2, stage1_gated))
+                  .pipe;
     enc.set_compute_pipeline_state(stage1_pipe);
-    enc.set_input_array(bound[0], 0);
-    bind_paged_qsa_pool_plane(enc, bound[1], 1);
-    bind_paged_qsa_pool_plane(enc, bound[2], 2);
+    enc.set_input_array(*bound[0], 0);
+    bind_paged_qsa_pool_plane(enc, *bound[1], 1);
+    bind_paged_qsa_pool_plane(enc, *bound[2], 2);
     if (is_int8_) {
-      bind_paged_qsa_pool_plane(enc, bound[3], 3);
-      bind_paged_qsa_pool_plane(enc, bound[4], 4);
+      bind_paged_qsa_pool_plane(enc, *bound[3], 3);
+      bind_paged_qsa_pool_plane(enc, *bound[4], 4);
     } else {
-      enc.set_input_array(bound[3], 3);
-      enc.set_input_array(bound[4], 4);
+      enc.set_input_array(*bound[3], 3);
+      enc.set_input_array(*bound[4], 4);
     }
     for (int i = 5; i < 12; ++i) {
-      enc.set_input_array(bound[i], i);
+      enc.set_input_array(*bound[i], i);
     }
 
     if (k_splits == 1u) {
@@ -1655,7 +1914,7 @@ public:
       enc.set_input_array(dummy_ml, 14);
       enc.set_bytes(params, 15);
       if (has_gate_) {
-        enc.set_input_array(bound[12], 16);
+        enc.set_input_array(*bound[12], 16);
       }
       enc.dispatch_threadgroups(
           MTL::Size(total_rows, num_kv_heads * head_groups, 1u),
@@ -1680,16 +1939,18 @@ public:
         MTL::Size(total_rows, num_kv_heads * head_groups, k_splits),
         MTL::Size(kQsaSplitKThreads, 1u, 1u));
 
-    auto *reduce_pipe = get_cached_paged_qsa_pipe(
-        d, has_gate_ ? "qwen4_paged_qsa_attn_reduce_gated"
-                     : "qwen4_paged_qsa_attn_reduce");
+    auto *reduce_pipe =
+        get_qwen4_aot_pipe_entry(
+            d, has_gate_ ? Qwen4AotKernel::PagedQsaReduceGated
+                         : Qwen4AotKernel::PagedQsaReduce)
+            .pipe;
     enc.set_compute_pipeline_state(reduce_pipe);
     enc.set_input_array(partial_o, 0);
     enc.set_input_array(partial_ml, 1);
     enc.set_output_array(out, 2);
     enc.set_bytes(params, 3);
     if (has_gate_) {
-      enc.set_input_array(bound[12], 4);
+      enc.set_input_array(*bound[12], 4);
     }
     enc.dispatch_threadgroups(
         MTL::Size(total_rows, num_q_heads, 1u),
@@ -1816,23 +2077,23 @@ mlx_array *paged_qsa_attention_batch_impl(
 
   auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
   auto &dev = mlx::core::metal::device(stream.device);
-  auto *stage1_pipe = try_get_cached_paged_qsa_pipe(
-      dev, paged_qsa_splitk_kernel_name(head_dim, is_int8, 2, /*has_gate=*/false));
-  auto *reduce_pipe = try_get_cached_paged_qsa_pipe(
-      dev, has_gate ? "qwen4_paged_qsa_attn_reduce_gated"
-                    : "qwen4_paged_qsa_attn_reduce");
-  if (!stage1_pipe || !reduce_pipe ||
-      stage1_pipe->threadExecutionWidth() != kQsaSimdWidth ||
-      stage1_pipe->maxTotalThreadsPerThreadgroup() < kQsaSplitKThreads ||
-      reduce_pipe->maxTotalThreadsPerThreadgroup() < static_cast<size_t>(head_dim)) {
+  const auto &stage1_e = try_get_qwen4_aot_pipe_entry(
+      dev, paged_qsa_splitk_kernel(head_dim, is_int8, 2, /*has_gate=*/false));
+  const auto &reduce_e = try_get_qwen4_aot_pipe_entry(
+      dev, has_gate ? Qwen4AotKernel::PagedQsaReduceGated
+                    : Qwen4AotKernel::PagedQsaReduce);
+  if (!stage1_e.pipe || !reduce_e.pipe ||
+      stage1_e.simd_width != kQsaSimdWidth ||
+      stage1_e.max_tg_threads < kQsaSplitKThreads ||
+      reduce_e.max_tg_threads < static_cast<uint32_t>(head_dim)) {
     return nullptr;
   }
   if (has_gate) {
-    auto *stage1_gated_pipe = try_get_cached_paged_qsa_pipe(
-        dev, paged_qsa_splitk_kernel_name(head_dim, is_int8, 2, /*has_gate=*/true));
-    if (!stage1_gated_pipe ||
-        stage1_gated_pipe->threadExecutionWidth() != kQsaSimdWidth ||
-        stage1_gated_pipe->maxTotalThreadsPerThreadgroup() < kQsaSplitKThreads) {
+    const auto &stage1_gated_e = try_get_qwen4_aot_pipe_entry(
+        dev, paged_qsa_splitk_kernel(head_dim, is_int8, 2, /*has_gate=*/true));
+    if (!stage1_gated_e.pipe ||
+        stage1_gated_e.simd_width != kQsaSimdWidth ||
+        stage1_gated_e.max_tg_threads < kQsaSplitKThreads) {
       return nullptr;
     }
   }
@@ -1884,7 +2145,8 @@ public:
                           std::vector<uint32_t> inline_tiles = {},
                           uint32_t max_span_len = 0u,
                           bool emit_scores = false,
-                          bool allow_nax = !mlx::core::qwen4_precision::nax_disabled())
+                          bool allow_nax = !mlx::core::qwen4_precision::nax_disabled(),
+                          std::vector<uint32_t> row_nb = {})
       : Custom(s,
                [](std::vector<array>) -> std::vector<array> {
                  throw std::runtime_error(
@@ -1895,7 +2157,8 @@ public:
         inline_tiles_(std::move(inline_tiles)),
         max_span_len_(max_span_len),
         emit_scores_(emit_scores),
-        allow_nax_(allow_nax) {}
+        allow_nax_(allow_nax),
+        row_nb_(std::move(row_nb)) {}
 
   DEFINE_NAME(Qwen4PagedIndexerSelect)
 
@@ -1906,7 +2169,8 @@ public:
            max_span_len_ == o.max_span_len_ &&
            emit_scores_ == o.emit_scores_ &&
            allow_nax_ == o.allow_nax_ &&
-           inline_tiles_ == o.inline_tiles_;
+           inline_tiles_ == o.inline_tiles_ &&
+           row_nb_ == o.row_nb_;
   }
 
   std::vector<Shape> output_shapes(const std::vector<array> &inputs) override {
@@ -1934,7 +2198,9 @@ public:
     auto &enc = mlx::core::metal::get_command_encoder(s);
 
     // inputs: [iq_rot, plane, block_tables, row_to_lane, nb_per_row]
-    auto bound = mlx::core::metal_helpers::ensure_aligned_contiguous(inputs, s, enc);
+    std::vector<array> scratch;
+    const auto &bound =
+        mlx::core::metal_helpers::ensure_aligned_contiguous_ref(inputs, scratch, s, enc);
     for (auto &o : outputs) {
       o.set_data(mlx::core::allocator::malloc(o.nbytes()));
     }
@@ -1947,17 +2213,14 @@ public:
     const uint32_t max_pages_per_lane = static_cast<uint32_t>(bound[2].shape(1));
     const uint32_t topk = static_cast<uint32_t>(topk_);
     const uint32_t max_blocks = static_cast<uint32_t>(std::max(0, max_blocks_));
-    const uint32_t score_stride = ((std::max<uint32_t>(max_blocks, 1u) + 31u) / 32u) * 32u;
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
     const uint32_t emit_flag = emit_scores_ ? 1u : 0u;
 
-    const char *select_name = emit_scores_
-        ? "qwen4_paged_indexer_select_radix11_scores"
-        : "qwen4_paged_indexer_select_radix11";
-    auto *select_pipe = get_cached_qwen4_aot_pipe(
-        d, "paged_indexer", select_name);
-    const uint32_t tg_threads = std::min<uint32_t>(
-        1024u, floor_pow2_u32(select_pipe->maxTotalThreadsPerThreadgroup()));
+    const auto &select_entry = get_qwen4_aot_pipe_entry(
+        d, emit_scores_ ? Qwen4AotKernel::PagedIndexerSelectRadix11Scores
+                        : Qwen4AotKernel::PagedIndexerSelectRadix11);
+    const uint32_t tg_threads =
+        std::min<uint32_t>(1024u, floor_pow2_u32(select_entry.max_tg_threads));
 
     // Fast path: when !emit_scores and all rows have nb <= topk (or when
     // emit_scores and max_blocks == 0), skip scoring and emit directly.
@@ -1968,7 +2231,7 @@ public:
           total_rows, num_heads, head_dim, topk, max_blocks,
           max_pages_per_lane, index_rows_per_page, 1u, 0u,
           scale, num_pages, tg_threads, 0u, emit_flag, 0u, 0u, {}};
-      enc.set_compute_pipeline_state(select_pipe);
+      enc.set_compute_pipeline_state(select_entry.pipe);
       enc.set_input_array(dummy_scores, 0);
       enc.set_input_array(bound[4], 1);
       enc.set_output_array(outputs[0], 2);
@@ -1981,66 +2244,131 @@ public:
       return;
     }
 
-    constexpr uint32_t kMaxTileRows = 1024u;
-    constexpr uint32_t kMaxScoreFloats = 16u * 1024u * 1024u; // 64 MiB cap
-    const uint32_t budgeted_rows = (score_stride > 0u)
-        ? std::max<uint32_t>(8u, ((kMaxScoreFloats / score_stride) / 8u) * 8u)
-        : kMaxTileRows;
-    const uint32_t tile_cap = std::min(kMaxTileRows, budgeted_rows);
-    const uint32_t scratch_rows = std::min(total_rows, tile_cap);
-    auto scores = make_temp_array(
-        {static_cast<int>(scratch_rows), static_cast<int>(score_stride)},
-        mlx::core::float32, enc);
-
     const bool nax_avail = allow_nax_ && qwen4_nax_hw_enabled(d);
-    auto *score_nax_m16_pipe = nax_avail
-        ? try_get_cached_qwen4_aot_pipe(d, "paged_indexer",
-                                        "qwen4_paged_indexer_score_nax_m16")
-        : nullptr;
-    if (score_nax_m16_pipe &&
-        score_nax_m16_pipe->maxTotalThreadsPerThreadgroup() < 256u) {
-      score_nax_m16_pipe = nullptr;
-    }
-    auto *score_nax_pipe = score_nax_m16_pipe
-        ? score_nax_m16_pipe
-        : (nax_avail
-               ? try_get_cached_qwen4_aot_pipe(d, "paged_indexer",
-                                               "qwen4_paged_indexer_score_nax")
-               : nullptr);
-    if (score_nax_pipe && score_nax_pipe->maxTotalThreadsPerThreadgroup() < 256u) {
-      score_nax_pipe = nullptr;
+    const auto &nax_m16_e = nax_avail
+        ? try_get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::PagedIndexerScoreNaxM16)
+        : Qwen4AotPipeEntry{};
+    MTL::ComputePipelineState *score_nax_m16_pipe =
+        (nax_m16_e.pipe && nax_m16_e.max_tg_threads >= 256u) ? nax_m16_e.pipe : nullptr;
+    MTL::ComputePipelineState *score_nax_pipe = score_nax_m16_pipe;
+    if (!score_nax_pipe && nax_avail) {
+      const auto &nax_m8_e =
+          try_get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::PagedIndexerScoreNax);
+      if (nax_m8_e.pipe && nax_m8_e.max_tg_threads >= 256u) {
+        score_nax_pipe = nax_m8_e.pipe;
+      }
     }
     const uint32_t nax_chunk_rows = (score_nax_m16_pipe != nullptr) ? 16u : 8u;
-    auto *score_simd_pipe = get_cached_qwen4_aot_pipe(
-        d, "paged_indexer", "qwen4_paged_indexer_score_simd");
-    auto *part_pipe =
-        (max_blocks > 8192u && max_blocks >= 4u * topk && topk <= 2048u)
-            ? try_get_cached_qwen4_aot_pipe(
-                  d, "paged_indexer", "qwen4_paged_indexer_select_radix11_part")
-            : nullptr;
-    auto *merge_pipe = (part_pipe != nullptr)
-        ? try_get_cached_qwen4_aot_pipe(
-              d, "paged_indexer", "qwen4_paged_indexer_select_radix11_merge")
-        : nullptr;
-    if (part_pipe && part_pipe->maxTotalThreadsPerThreadgroup() < 32u) {
-      part_pipe = nullptr;
-    }
-    if (merge_pipe && merge_pipe->maxTotalThreadsPerThreadgroup() < 32u) {
-      merge_pipe = nullptr;
-    }
-    const bool can_2stage = (part_pipe != nullptr && merge_pipe != nullptr);
-    const uint32_t block_groups = (max_blocks + 31u) / 32u;
+    auto *score_simd_pipe =
+        get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::PagedIndexerScoreSimd).pipe;
 
-    for (uint32_t r0 = 0u; r0 < total_rows; r0 += tile_cap) {
-      const uint32_t tile_rows = std::min(tile_cap, total_rows - r0);
+    const bool want_2stage_pipes =
+        (max_blocks > 2048u && max_blocks >= 4u * topk && topk <= 2048u);
+    const auto &part_entry = want_2stage_pipes
+        ? try_get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::PagedIndexerSelectRadix11Part)
+        : Qwen4AotPipeEntry{};
+    const auto &merge_entry = (part_entry.pipe && part_entry.max_tg_threads >= 32u)
+        ? try_get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::PagedIndexerSelectRadix11Merge)
+        : Qwen4AotPipeEntry{};
+    const bool can_2stage =
+        (part_entry.pipe != nullptr && part_entry.max_tg_threads >= 32u &&
+         merge_entry.pipe != nullptr && merge_entry.max_tg_threads >= 32u);
+    const uint32_t cores =
+        static_cast<uint32_t>(std::max(1, mlx_gpu_core_count()));
+
+    // Raised score buffer budget (32M floats = 128 MiB) & lifted 1024-row cap,
+    // with per-tile ragged `tile_max_blocks` when host `nb_per_row` was captured.
+    constexpr uint32_t kMaxTileRows = 65535u;
+    constexpr uint64_t kMaxScoreFloats = 32ull * 1024ull * 1024ull; // 128 MiB cap
+    auto round_up_32 = [](uint32_t n) -> uint32_t {
+      const uint64_t r =
+          ((static_cast<uint64_t>(std::max<uint32_t>(n, 1u)) + 31ull) / 32ull) * 32ull;
+      if (r > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+        throw std::runtime_error("Qwen4PagedIndexerSelect: score_stride overflow");
+      }
+      return static_cast<uint32_t>(r);
+    };
+    struct TilePlan {
+      uint32_t r0;
+      uint32_t rows;
+      uint32_t max_blocks;
+      uint32_t score_stride;
+    };
+    std::vector<TilePlan> tiles;
+    uint64_t max_scratch_floats = 1ull;
+    const bool has_row_nb = (row_nb_.size() == static_cast<size_t>(total_rows));
+    if (has_row_nb) {
+      uint32_t r0 = 0u;
+      while (r0 < total_rows) {
+        uint32_t cur_max_nb = 0u;
+        uint32_t r_end = r0;
+        while (r_end < total_rows && (r_end - r0) < kMaxTileRows) {
+          const uint32_t cand_max_nb = std::max(cur_max_nb, row_nb_[r_end]);
+          const uint32_t cand_stride = round_up_32(cand_max_nb);
+          const uint64_t cand_floats =
+              static_cast<uint64_t>(r_end - r0 + 1u) * static_cast<uint64_t>(cand_stride);
+          if (r_end > r0 && cand_floats > kMaxScoreFloats) {
+            break;
+          }
+          cur_max_nb = cand_max_nb;
+          ++r_end;
+        }
+        uint32_t tile_rows = r_end - r0;
+        if (r_end < total_rows && tile_rows > nax_chunk_rows) {
+          tile_rows = (tile_rows / nax_chunk_rows) * nax_chunk_rows;
+          cur_max_nb = 0u;
+          for (uint32_t i = 0u; i < tile_rows; ++i) {
+            cur_max_nb = std::max(cur_max_nb, row_nb_[r0 + i]);
+          }
+        }
+        const uint32_t tile_stride = round_up_32(cur_max_nb);
+        const uint64_t tile_floats = std::max<uint64_t>(
+            1ull, static_cast<uint64_t>(tile_rows) * static_cast<uint64_t>(tile_stride));
+        max_scratch_floats = std::max(max_scratch_floats, tile_floats);
+        tiles.push_back(TilePlan{r0, tile_rows, cur_max_nb, tile_stride});
+        r0 += tile_rows;
+      }
+    } else {
+      const uint32_t score_stride = round_up_32(max_blocks);
+      const uint64_t raw_budget_rows = kMaxScoreFloats / static_cast<uint64_t>(score_stride);
+      const uint32_t budgeted_rows = (raw_budget_rows >= nax_chunk_rows)
+          ? static_cast<uint32_t>(
+                std::min<uint64_t>(
+                    kMaxTileRows, (raw_budget_rows / nax_chunk_rows) * nax_chunk_rows))
+          : static_cast<uint32_t>(std::max<uint64_t>(1ull, raw_budget_rows));
+      const uint32_t tile_cap = std::min(kMaxTileRows, budgeted_rows);
+      for (uint32_t r0 = 0u; r0 < total_rows; r0 += tile_cap) {
+        const uint32_t tile_rows = std::min(tile_cap, total_rows - r0);
+        const uint64_t tile_floats = std::max<uint64_t>(
+            1ull, static_cast<uint64_t>(tile_rows) * static_cast<uint64_t>(score_stride));
+        max_scratch_floats = std::max(max_scratch_floats, tile_floats);
+        tiles.push_back(TilePlan{r0, tile_rows, max_blocks, score_stride});
+      }
+    }
+
+    if (max_scratch_floats > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+      throw std::runtime_error(
+          "Qwen4PagedIndexerSelect: score scratch buffer exceeds int32 shape limit");
+    }
+    auto scores = make_temp_array(
+        {static_cast<int>(max_scratch_floats)}, mlx::core::float32, enc);
+
+    for (const auto &tile : tiles) {
+      const uint32_t r0 = tile.r0;
+      const uint32_t tile_rows = tile.rows;
+      const uint32_t tile_max_blocks = tile.max_blocks;
+      const uint32_t tile_score_stride = tile.score_stride;
+      const bool skip_score =
+          (!emit_scores_ && tile_max_blocks <= topk) ||
+          (emit_scores_ && tile_max_blocks == 0u);
       const bool use_inline = !inline_tiles_.empty() &&
                               tile_rows == total_rows && r0 == 0u &&
                               max_span_len_ <= nax_chunk_rows;
       const bool use_nax = (score_nax_pipe != nullptr) &&
           (use_inline ? (max_span_len_ >= 4u) : (tile_rows >= 4u));
       PagedIndexerParams params{
-          tile_rows, num_heads, head_dim, topk, max_blocks,
-          max_pages_per_lane, index_rows_per_page, score_stride, r0,
+          tile_rows, num_heads, head_dim, topk, tile_max_blocks,
+          max_pages_per_lane, index_rows_per_page, tile_score_stride, r0,
           scale, num_pages, tg_threads,
           (use_nax && use_inline) ? static_cast<uint32_t>(inline_tiles_.size()) : 0u,
           emit_flag, 0u, 0u, {}};
@@ -2050,39 +2378,67 @@ public:
         }
       }
 
-      enc.set_compute_pipeline_state(use_nax ? score_nax_pipe : score_simd_pipe);
-      enc.set_input_array(bound[0], 0);
-      enc.set_input_array_with_budget(bound[1], 1, 0); // zero-charge paged plane
-      enc.set_input_array(bound[2], 2);
-      enc.set_input_array(bound[3], 3);
-      enc.set_input_array(bound[4], 4);
-      enc.set_output_array(scores, 5);
-      enc.set_bytes(params, 6);
-      const uint32_t grid_y = use_nax
-          ? (use_inline ? static_cast<uint32_t>(inline_tiles_.size())
-                        : ((tile_rows + nax_chunk_rows - 1u) / nax_chunk_rows))
-          : tile_rows;
-      enc.dispatch_threadgroups(MTL::Size(block_groups, grid_y, 1u),
-                                MTL::Size(256u, 1u, 1u));
+      if (!skip_score) {
+        const uint32_t tile_block_groups = (tile_max_blocks + 31u) / 32u;
+        const uint32_t grid_q = use_nax
+            ? (use_inline ? static_cast<uint32_t>(inline_tiles_.size())
+                          : ((tile_rows + nax_chunk_rows - 1u) / nax_chunk_rows))
+            : tile_rows;
+        enc.set_compute_pipeline_state(use_nax ? score_nax_pipe : score_simd_pipe);
+        enc.set_input_array(bound[0], 0);
+        enc.set_input_array_with_budget(bound[1], 1, 0); // zero-charge paged plane
+        enc.set_input_array(bound[2], 2);
+        enc.set_input_array(bound[3], 3);
+        enc.set_input_array(bound[4], 4);
+        enc.set_output_array(scores, 5);
+        enc.set_bytes(params, 6);
+        // Q-in-X / K-in-Y grid shares the same K block slice across adjacent X TGs.
+        enc.dispatch_threadgroups(MTL::Size(grid_q, tile_block_groups, 1u),
+                                  MTL::Size(256u, 1u, 1u));
+      }
 
-      const bool use_2stage = can_2stage && tile_rows <= 32u;
+      // 2-stage chunked radix11 top-k:
+      //   - Decode/verify (`tile_rows <= 32`): active from > 8K ctx (> 2048 blocks),
+      //     targeting >= max(32, cores) TGs so wide GPUs are saturated.
+      //   - Prefill (`tile_rows > 32`): active past 32K ctx (> 8192 blocks) so each
+      //     partition fits in register pass1 cache (`<= 16 * tg_part`), eliminating
+      //     the 3-4x DRAM re-read cliff at 64K/128K context!
+      const bool is_decode_tile = (tile_rows <= 32u);
+      bool use_2stage = !skip_score && can_2stage &&
+                        tile_max_blocks >= 4u * topk &&
+                        (is_decode_tile ? (tile_max_blocks > 2048u)
+                                        : (tile_max_blocks > 8192u));
+      uint32_t num_parts = 1u;
+      uint32_t tg_part = 512u;
+      uint32_t tg_merge = 1024u;
       if (use_2stage) {
-        const uint32_t tg_part = std::min<uint32_t>(
-            512u, floor_pow2_u32(part_pipe->maxTotalThreadsPerThreadgroup()));
-        const uint32_t tg_merge = std::min<uint32_t>(
-            1024u, floor_pow2_u32(merge_pipe->maxTotalThreadsPerThreadgroup()));
+        tg_part = std::min<uint32_t>(512u, floor_pow2_u32(part_entry.max_tg_threads));
+        tg_merge = std::min<uint32_t>(1024u, floor_pow2_u32(merge_entry.max_tg_threads));
         const uint32_t part_cache_cap = 16u * tg_part;
+        const uint32_t merge_cache_cap = 16u * tg_merge;
         const uint32_t max_p = std::min<uint32_t>(
-            16u, std::min<uint32_t>(8192u / topk, max_blocks / topk));
-        uint32_t min_p = (max_blocks + part_cache_cap - 1u) / part_cache_cap;
-        if (tile_rows <= 4u && max_blocks >= 32768u) {
-          min_p = std::max<uint32_t>(min_p, 16u);
-        } else if (tile_rows <= 8u && max_blocks >= 16384u) {
-          min_p = std::max<uint32_t>(min_p, 8u);
+            32u, std::min<uint32_t>(merge_cache_cap / topk, tile_max_blocks / topk));
+        const uint32_t cache_p =
+            (tile_max_blocks + part_cache_cap - 1u) / part_cache_cap;
+        if (is_decode_tile) {
+          const uint32_t target_tgs = std::max<uint32_t>(32u, cores);
+          const uint32_t occ_p = (target_tgs + tile_rows - 1u) / tile_rows;
+          const uint32_t want_p = std::max<uint32_t>(2u, std::max(cache_p, occ_p));
+          num_parts = std::min(max_p, want_p);
         } else {
-          min_p = std::max<uint32_t>(min_p, 4u);
+          const uint32_t want_p = std::max<uint32_t>(2u, cache_p);
+          num_parts = std::min(max_p, want_p);
         }
-        const uint32_t num_parts = std::max<uint32_t>(1u, std::min(max_p, min_p));
+        constexpr uint64_t kMaxCandElems = 16ull * 1024ull * 1024ull; // 128 MiB cap
+        if (num_parts < 2u ||
+            static_cast<uint64_t>(tile_rows) * static_cast<uint64_t>(num_parts) *
+                    static_cast<uint64_t>(topk) >
+                kMaxCandElems) {
+          use_2stage = false;
+        }
+      }
+
+      if (use_2stage) {
         const int cand_cols = static_cast<int>(num_parts * topk);
         auto cand_ids = make_temp_array(
             {static_cast<int>(tile_rows), cand_cols}, mlx::core::int32, enc);
@@ -2092,7 +2448,7 @@ public:
         PagedIndexerParams part_params = params;
         part_params.tg_threads = tg_part;
         part_params.num_parts = num_parts;
-        enc.set_compute_pipeline_state(part_pipe);
+        enc.set_compute_pipeline_state(part_entry.pipe);
         enc.set_input_array(scores, 0);
         enc.set_input_array(bound[4], 1);
         enc.set_output_array(cand_ids, 2);
@@ -2105,7 +2461,7 @@ public:
         merge_params.tg_threads = tg_merge;
         merge_params.num_parts = num_parts;
         const float dummy_f32 = 0.0f;
-        enc.set_compute_pipeline_state(merge_pipe);
+        enc.set_compute_pipeline_state(merge_entry.pipe);
         enc.set_input_array(cand_ids, 0);
         enc.set_input_array(cand_scores, 1);
         enc.set_input_array(scores, 2);
@@ -2120,7 +2476,7 @@ public:
         enc.dispatch_threadgroups(MTL::Size(tile_rows, 1u, 1u),
                                   MTL::Size(tg_merge, 1u, 1u));
       } else {
-        enc.set_compute_pipeline_state(select_pipe);
+        enc.set_compute_pipeline_state(select_entry.pipe);
         enc.set_input_array(scores, 0);
         enc.set_input_array(bound[4], 1);
         enc.set_output_array(outputs[0], 2);
@@ -2141,6 +2497,7 @@ private:
   uint32_t max_span_len_;
   bool emit_scores_;
   bool allow_nax_;
+  std::vector<uint32_t> row_nb_;
 };
 
 // ============================================================================
@@ -2211,7 +2568,9 @@ public:
     //     [sel_old, scores_old, valid_new, init_ancestors, bmasks_new, scores_new]
     //   score_from_qk == true:
     //     [sel_old, scores_old, valid_new, init_ancestors, bmasks_new, iq_rot, new_block_keys, row_new_uid]
-    auto bound = mlx::core::metal_helpers::ensure_aligned_contiguous(inputs, s, enc);
+    std::vector<array> scratch;
+    const auto &bound =
+        mlx::core::metal_helpers::ensure_aligned_contiguous_ref(inputs, scratch, s, enc);
     for (auto &o : outputs) {
       o.set_data(mlx::core::allocator::malloc(o.nbytes()));
     }
@@ -2233,8 +2592,8 @@ public:
         idx_scale_,
         valid_is_u8_ ? 1u : 0u};
 
-    auto *pipe = get_cached_qwen4_aot_pipe(
-        d, "paged_indexer", "qwen4_merge_sparse_tree_topk");
+    auto *pipe =
+        get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::MergeSparseTreeTopk).pipe;
     enc.set_compute_pipeline_state(pipe);
     enc.set_input_array(bound[0], 0);
     enc.set_input_array(bound[1], 1);
@@ -2315,7 +2674,9 @@ public:
     auto &enc = mlx::core::metal::get_command_encoder(s);
 
     // inputs: [x, w, scales, biases, silu_table]
-    auto bound = mlx::core::metal_helpers::ensure_aligned_contiguous(inputs, s, enc);
+    std::vector<array> scratch;
+    const auto &bound =
+        mlx::core::metal_helpers::ensure_aligned_contiguous_ref(inputs, scratch, s, enc);
     out.set_data(mlx::core::allocator::malloc(out.nbytes()));
 
     const uint32_t M = static_cast<uint32_t>(bound[0].shape(1));
@@ -2323,17 +2684,17 @@ public:
     const uint32_t N = static_cast<uint32_t>(bound[1].shape(0));
     const Qwen4HcDownParams params{M, N, K, 1u, post_scale_, 0u, 0u, 0u};
 
-    // Single AOT pipeline for all M = 1..=16: bit-exact ascending 256-block
+    // Single AOT pipeline for all M = 1..=32: bit-exact ascending 256-block
     // accumulation matching `mixer_act_decode.metal.inc` and zero new pipelines
-    // across R = 2..16.
-    auto *pipe = get_cached_qwen4_aot_pipe(
-        d, "decode_ops", "qwen4_hc_down_act_q8_splitk_simd");
+    // across R = 2..32.
+    auto *pipe =
+        get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::HcDownActQ8SplitkSimd).pipe;
     enc.set_compute_pipeline_state(pipe);
     enc.set_input_array(bound[0], 0);
     enc.set_input_array_with_budget(bound[1], 1, 0);
     enc.set_input_array_with_budget(bound[2], 2, 0);
     enc.set_input_array_with_budget(bound[3], 3, 0);
-    enc.set_input_array(bound[4], 4);
+    enc.set_input_array_with_budget(bound[4], 4, 0);
     enc.set_output_array(out, 5);
     enc.set_bytes(params, 6);
     const uint32_t tile_rows = std::min<uint32_t>(M, 4u);
@@ -2373,7 +2734,7 @@ struct Qwen4InjectNormHcDownInjectParams {
   uint32_t K;
   uint32_t has_branch;
   uint32_t has_biases;
-  uint32_t _pad0;
+  uint32_t M;
   float eps;
   float post_scale;
   uint32_t _pad1;
@@ -2446,7 +2807,9 @@ public:
     auto &d = mlx::core::metal::device(s.device);
     auto &enc = mlx::core::metal::get_command_encoder(s);
 
-    auto bound = mlx::core::metal_helpers::ensure_aligned_contiguous(inputs, s, enc);
+    std::vector<array> scratch;
+    const auto &bound =
+        mlx::core::metal_helpers::ensure_aligned_contiguous_ref(inputs, scratch, s, enc);
     for (auto &o : outputs) {
       o.set_data(mlx::core::allocator::malloc(o.nbytes()));
     }
@@ -2462,9 +2825,9 @@ public:
       // inputs: [x, plane0, meta (, w_inject)]
       const uint32_t inj_tgs = has_inject_ ? n_inj_ : 0u;
       const uint32_t G = K / 32u;
-      if (allow_nax_ && qwen4_nax_hw_enabled(d) && M >= 5u && M <= 16u &&
+      if (allow_nax_ && qwen4_nax_hw_enabled(d) && M >= 5u && M <= 32u &&
           (n_down_ % 16u) == 0u && (K % 32u) == 0u && G >= 32u &&
-          d.mtl_device()->supportsFamily(MTL::GPUFamilyApple10)) {
+          get_qwen4_aot_caps(d).apple10) {
         const int raw_cores = mlx_gpu_core_count();
         const uint32_t cores =
             raw_cores > 0 ? static_cast<uint32_t>(raw_cores) : 8u;
@@ -2478,8 +2841,8 @@ public:
             {static_cast<int>(splits), static_cast<int>(M),
              static_cast<int>(n_down_)},
             mlx::core::float32, enc);
-        auto *pipe = get_cached_qwen4_aot_pipe(
-            d, "decode_ops", "qwen4_hc_down_inject_tiled64_nax");
+        auto *pipe =
+            get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::HcDownInjectTiled64Nax).pipe;
 
         // Stage 1: Apple10 NAX BN=16 split-K hc_down + fused hc_inject.
         const Qwen4HcDownInjectParams s1_params{
@@ -2521,10 +2884,10 @@ public:
       }
 
       const bool use_c4 = ((n_down_ / 8u) + inj_tgs) < 40u;
-      auto *pipe = get_cached_qwen4_aot_pipe(
-          d, "decode_ops",
-          use_c4 ? "qwen4_hc_down_inject_tiled64_c4"
-                 : "qwen4_hc_down_inject_tiled64");
+      auto *pipe = get_qwen4_aot_pipe_entry(
+                       d, use_c4 ? Qwen4AotKernel::HcDownInjectTiled64C4
+                                 : Qwen4AotKernel::HcDownInjectTiled64)
+                       .pipe;
       enc.set_compute_pipeline_state(pipe);
       enc.set_input_array(bound[0], 0);
       enc.set_input_array_with_budget(bound[1], 1, 0);
@@ -2549,8 +2912,8 @@ public:
     }
 
     // Row-major inputs: [x, w_down, scales_down (, biases_down) (, w_inject)]
-    auto *pipe = get_cached_qwen4_aot_pipe(
-        d, "decode_ops", "qwen4_hc_down_inject_rowmajor");
+    auto *pipe =
+        get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::HcDownInjectRowmajor).pipe;
     enc.set_compute_pipeline_state(pipe);
     enc.set_input_array(bound[0], 0);
     enc.set_input_array_with_budget(bound[1], 1, 0);
@@ -2652,7 +3015,9 @@ public:
     auto &s = stream();
     auto &d = mlx::core::metal::device(s.device);
     auto &enc = mlx::core::metal::get_command_encoder(s);
-    auto bound = mlx::core::metal_helpers::ensure_aligned_contiguous(inputs, s, enc);
+    std::vector<array> scratch;
+    const auto &bound =
+        mlx::core::metal_helpers::ensure_aligned_contiguous_ref(inputs, scratch, s, enc);
     for (auto &o : outputs) {
       o.set_data(mlx::core::allocator::malloc(o.nbytes()));
     }
@@ -2661,6 +3026,7 @@ public:
     //   [x, norm_w, (branch, prev_inj)?, w_down/plane0, scales/meta, (biases)?, (w_inject)?]
     // outputs layout:
     //   [normed, out_down, (stream)?, (out_inject)?]
+    const uint32_t M = static_cast<uint32_t>(bound[0].shape(1));
     const uint32_t K = static_cast<uint32_t>(bound[0].shape(2));
     const uint32_t hc = 4u;
     const uint32_t hidden = K / hc;
@@ -2674,7 +3040,7 @@ public:
         K,
         has_branch_ ? 1u : 0u,
         has_biases_ ? 1u : 0u,
-        0u,
+        M,
         eps_,
         post_scale_,
         0u,
@@ -2699,11 +3065,14 @@ public:
     array *inj_out = has_inject_ ? &outputs[out_idx++] : nullptr;
 
     if (is_tiled64_) {
-      const bool use_c4 = ((n_down_ / 8u) + inj_tgs) < 40u;
-      auto *pipe = get_cached_qwen4_aot_pipe(
-          d, "decode_ops",
-          use_c4 ? "qwen4_inject_norm_hc_down_inject_tiled64_c4"
-                 : "qwen4_inject_norm_hc_down_inject_tiled64");
+      // For M > 1, `((n_down / 8) + inj_tgs) * M` already saturates the GPU,
+      // so 8-cols/TG halves redundant per-row inject_norm work.
+      const bool use_c4 = (M == 1u) && (((n_down_ / 8u) + inj_tgs) < 40u);
+      auto *pipe =
+          get_qwen4_aot_pipe_entry(
+              d, use_c4 ? Qwen4AotKernel::InjectNormHcDownInjectTiled64C4
+                        : Qwen4AotKernel::InjectNormHcDownInjectTiled64)
+              .pipe;
       enc.set_compute_pipeline_state(pipe);
       enc.set_input_array(bound[0], 0);
       if (has_branch_) {
@@ -2713,7 +3082,7 @@ public:
         enc.set_bytes(dummy_u32, 1);
         enc.set_bytes(dummy_u32, 2);
       }
-      enc.set_input_array(bound[1], 3);
+      enc.set_input_array_with_budget(bound[1], 3, 0);
       enc.set_input_array_with_budget(w_down_arr, 4, 0);
       enc.set_input_array_with_budget(s_down_arr, 5, 0);
       if (has_inject_) {
@@ -2737,13 +3106,13 @@ public:
       enc.set_threadgroup_memory_length(static_cast<size_t>(K) * sizeof(uint16_t), 0);
       const uint32_t grid_x =
           (use_c4 ? (n_down_ / 4u) : (n_down_ / 8u)) + inj_tgs;
-      enc.dispatch_threadgroups(MTL::Size(grid_x, 1u, 1u),
+      enc.dispatch_threadgroups(MTL::Size(grid_x, M, 1u),
                                 MTL::Size(256u, 1u, 1u));
       return;
     }
 
-    auto *pipe = get_cached_qwen4_aot_pipe(
-        d, "decode_ops", "qwen4_inject_norm_hc_down_inject_rowmajor");
+    auto *pipe =
+        get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::InjectNormHcDownInjectRowmajor).pipe;
     enc.set_compute_pipeline_state(pipe);
     enc.set_input_array(bound[0], 0);
     if (has_branch_) {
@@ -2753,7 +3122,7 @@ public:
       enc.set_bytes(dummy_u32, 1);
       enc.set_bytes(dummy_u32, 2);
     }
-    enc.set_input_array(bound[1], 3);
+    enc.set_input_array_with_budget(bound[1], 3, 0);
     enc.set_input_array_with_budget(w_down_arr, 4, 0);
     enc.set_input_array_with_budget(s_down_arr, 5, 0);
     if (has_biases_) {
@@ -2782,7 +3151,7 @@ public:
     enc.set_threadgroup_memory_length(static_cast<size_t>(K) * sizeof(uint16_t), 0);
     enc.set_threadgroup_memory_length(40u * 32u * sizeof(float), 1);
     const uint32_t grid_x = n_down_ + inj_tgs;
-    enc.dispatch_threadgroups(MTL::Size(grid_x, 1u, 1u),
+    enc.dispatch_threadgroups(MTL::Size(grid_x, M, 1u),
                               MTL::Size(256u, 1u, 1u));
   }
 
@@ -2826,8 +3195,8 @@ public:
     out.set_data(mlx::core::allocator::malloc(out.nbytes()));
     const uint32_t count = static_cast<uint32_t>(x.size());
     const Qwen4HcInjectScaleParams params{count, inv_hc_, mul_scale_, 0u};
-    auto *pipe = get_cached_qwen4_aot_pipe(
-        d, "decode_ops", "qwen4_hc_inject_scale_bf16");
+    auto *pipe =
+        get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::HcInjectScaleBf16).pipe;
     enc.set_compute_pipeline_state(pipe);
     enc.set_input_array(x, 0);
     enc.set_output_array(out, 1);
@@ -2922,8 +3291,9 @@ public:
     auto &s = stream();
     auto &d = mlx::core::metal::device(s.device);
     auto &enc = mlx::core::metal::get_command_encoder(s);
-    auto bound =
-        mlx::core::metal_helpers::ensure_aligned_contiguous(inputs, s, enc);
+    std::vector<array> scratch;
+    const auto &bound =
+        mlx::core::metal_helpers::ensure_aligned_contiguous_ref(inputs, scratch, s, enc);
     for (auto &o : outputs) {
       o.set_data(mlx::core::allocator::malloc(o.nbytes()));
     }
@@ -2934,10 +3304,9 @@ public:
     const uint32_t hidden = width / hc;
     const uint32_t m_pad = has_quant_ ? (((rows + 31u) / 32u) * 32u) : rows;
 
-    auto *pipe = get_cached_qwen4_aot_pipe(d, "decode_ops",
-                                           "qwen4_hc_prefill_prologue_bf16");
-    const uint32_t max_sgs = static_cast<uint32_t>(
-        pipe->maxTotalThreadsPerThreadgroup() / 32u);
+    const auto &pipe_entry =
+        get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::HcPrefillPrologueBf16);
+    const uint32_t max_sgs = pipe_entry.max_tg_threads / 32u;
     if (max_sgs < 4u) {
       throw std::runtime_error(
           "qwen4_hc_prefill_prologue_bf16 requires >= 128 threads/TG");
@@ -2961,7 +3330,7 @@ public:
     };
 
     const uint32_t dummy_u32 = 0u;
-    enc.set_compute_pipeline_state(pipe);
+    enc.set_compute_pipeline_state(pipe_entry.pipe);
     enc.set_input_array(bound[0], 0);
     size_t in_idx = 2;
     if (has_branch_) {
@@ -2971,7 +3340,7 @@ public:
       enc.set_bytes(dummy_u32, 1);
       enc.set_bytes(dummy_u32, 2);
     }
-    enc.set_input_array(bound[1], 3);
+    enc.set_input_array_with_budget(bound[1], 3, 0);
     if (has_inject_) {
       enc.set_input_array_with_budget(bound[in_idx++], 4, 0);
     } else {
@@ -3047,7 +3416,9 @@ public:
     auto &s = stream();
     auto &d = mlx::core::metal::device(s.device);
     auto &enc = mlx::core::metal::get_command_encoder(s);
-    auto bound = mlx::core::metal_helpers::ensure_aligned_contiguous(inputs, s, enc);
+    std::vector<array> scratch;
+    const auto &bound =
+        mlx::core::metal_helpers::ensure_aligned_contiguous_ref(inputs, scratch, s, enc);
     out.set_data(mlx::core::allocator::malloc(out.nbytes()));
 
     const uint32_t K = static_cast<uint32_t>(bound[1].shape(1));
@@ -3055,13 +3426,13 @@ public:
     const uint32_t M = static_cast<uint32_t>(bound[0].size() / K);
     const Qwen4SmallDenseParams params{M, N, K, 0u};
 
-    auto *pipe = get_cached_qwen4_aot_pipe(
-        d, "decode_ops",
-        out_f32_ ? "qwen4_small_dense_bf16_out_f32"
-                 : "qwen4_small_dense_bf16_out_bf16");
+    auto *pipe = get_qwen4_aot_pipe_entry(
+                     d, out_f32_ ? Qwen4AotKernel::SmallDenseBf16OutF32
+                                 : Qwen4AotKernel::SmallDenseBf16OutBf16)
+                     .pipe;
     enc.set_compute_pipeline_state(pipe);
     enc.set_input_array(bound[0], 0);
-    enc.set_input_array(bound[1], 1);
+    enc.set_input_array_with_budget(bound[1], 1, 0);
     enc.set_output_array(out, 2);
     enc.set_bytes(params, 3);
     const uint32_t tgs_x = (N <= 128u) ? N : ((N + 3u) / 4u);
@@ -3111,7 +3482,9 @@ public:
     auto &s = stream();
     auto &d = mlx::core::metal::device(s.device);
     auto &enc = mlx::core::metal::get_command_encoder(s);
-    auto bound = mlx::core::metal_helpers::ensure_aligned_contiguous(inputs, s, enc);
+    std::vector<array> scratch;
+    const auto &bound =
+        mlx::core::metal_helpers::ensure_aligned_contiguous_ref(inputs, scratch, s, enc);
     for (auto &o : outputs) {
       o.set_data(mlx::core::allocator::malloc(o.nbytes()));
     }
@@ -3122,11 +3495,11 @@ public:
     const uint32_t M = static_cast<uint32_t>(bound[0].size() / K);
     const Qwen4SmallDenseParams params{M, N_a, K, N_b};
 
-    auto *pipe = get_cached_qwen4_aot_pipe(d, "decode_ops", "qwen4_gdn_ab_proj_f32");
+    auto *pipe = get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::GdnAbProjF32).pipe;
     enc.set_compute_pipeline_state(pipe);
     enc.set_input_array(bound[0], 0);
-    enc.set_input_array(bound[1], 1);
-    enc.set_input_array(bound[2], 2);
+    enc.set_input_array_with_budget(bound[1], 1, 0);
+    enc.set_input_array_with_budget(bound[2], 2, 0);
     enc.set_output_array(outputs[0], 3);
     enc.set_output_array(outputs[1], 4);
     enc.set_bytes(params, 5);
@@ -3195,7 +3568,9 @@ public:
     auto &d = mlx::core::metal::device(s.device);
     auto &enc = mlx::core::metal::get_command_encoder(s);
     // inputs: [x, gate_w, shared_w]
-    auto bound = mlx::core::metal_helpers::ensure_aligned_contiguous(inputs, s, enc);
+    std::vector<array> scratch;
+    const auto &bound =
+        mlx::core::metal_helpers::ensure_aligned_contiguous_ref(inputs, scratch, s, enc);
     for (auto &o : outputs) {
       o.set_data(mlx::core::allocator::malloc(o.nbytes()));
     }
@@ -3211,30 +3586,31 @@ public:
     MTL::ComputePipelineState *proj_pipe = nullptr;
     uint32_t proj_grid_y = (M + 7u) / 8u;
     if (M > 8u) {
-      auto *m16_pipe = try_get_cached_qwen4_aot_pipe(
-          d, "decode_ops", "qwen4_moe_router_proj_f32_m16");
-      if (m16_pipe && m16_pipe->maxTotalThreadsPerThreadgroup() >= 64u) {
-        proj_pipe = m16_pipe;
+      const auto &m16_entry =
+          try_get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::MoeRouterProjF32M16);
+      if (m16_entry.pipe && m16_entry.max_tg_threads >= 64u) {
+        proj_pipe = m16_entry.pipe;
         proj_grid_y = (M + 15u) / 16u;
       }
     }
     if (!proj_pipe) {
       proj_pipe =
-          get_cached_qwen4_aot_pipe(d, "decode_ops", "qwen4_moe_router_proj_f32");
+          get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::MoeRouterProjF32).pipe;
     }
     enc.set_compute_pipeline_state(proj_pipe);
     enc.set_input_array(bound[0], 0);
-    enc.set_input_array(bound[1], 1);
-    enc.set_input_array(bound[2], 2);
+    enc.set_input_array_with_budget(bound[1], 1, 0);
+    enc.set_input_array_with_budget(bound[2], 2, 0);
     enc.set_output_array(logits, 3);
     enc.set_output_array(outputs[2], 4);
     enc.set_bytes(params, 5);
     enc.dispatch_threadgroups(MTL::Size((E + 1u + 1u) / 2u, proj_grid_y, 1u),
                               MTL::Size(64u, 1u, 1u));
 
-    const char *sel_name = (E == 256u) ? "qwen4_moe_route_select_e256"
-                                       : "qwen4_moe_route_select_e512";
-    auto *sel_pipe = get_cached_qwen4_aot_pipe(d, "decode_ops", sel_name);
+    auto *sel_pipe = get_qwen4_aot_pipe_entry(
+                         d, (E == 256u) ? Qwen4AotKernel::MoeRouteSelectE256
+                                        : Qwen4AotKernel::MoeRouteSelectE512)
+                         .pipe;
     enc.set_compute_pipeline_state(sel_pipe);
     enc.set_input_array(logits, 0);
     enc.set_output_array(outputs[0], 1);
@@ -3292,7 +3668,7 @@ public:
 
     const Qwen4StreamMeanParams params{rows_, hidden_, 4u, 0u};
     auto *pipe =
-        get_cached_qwen4_aot_pipe(d, "decode_ops", "qwen4_stream_mean_bf16");
+        get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::StreamMeanBf16).pipe;
     enc.set_compute_pipeline_state(pipe);
     enc.set_input_array(x, 0);
     enc.set_output_array(out, 1);
@@ -3354,7 +3730,9 @@ public:
     auto &d = mlx::core::metal::device(s.device);
     auto &enc = mlx::core::metal::get_command_encoder(s);
     // inputs: [x, w_u32, scales_f16]
-    auto bound = mlx::core::metal_helpers::ensure_aligned_contiguous(inputs, s, enc);
+    std::vector<array> scratch;
+    const auto &bound =
+        mlx::core::metal_helpers::ensure_aligned_contiguous_ref(inputs, scratch, s, enc);
     out.set_data(mlx::core::allocator::malloc(out.nbytes()));
 
     const uint32_t V = static_cast<uint32_t>(bound[1].shape(0));
@@ -3364,14 +3742,14 @@ public:
     const uint32_t tile_n = use_nax ? 64u : 32u;
     const uint32_t num_splits = (V + tile_n - 1u) / tile_n;
 
-    auto *stage1_pipe = get_cached_qwen4_aot_pipe(
-        d, "lm_head",
-        use_nax ? "qwen4_lm_head_q8_argmax_stage1_nax"
-                : "qwen4_lm_head_q8_argmax_stage1_simd");
-    auto *stage2_pipe = get_cached_qwen4_aot_pipe(
-        d, "lm_head", "qwen4_lm_head_argmax_stage2");
+    auto *stage1_pipe =
+        get_qwen4_aot_pipe_entry(d, use_nax ? Qwen4AotKernel::LmHeadQ8Stage1Nax
+                                            : Qwen4AotKernel::LmHeadQ8Stage1Simd)
+            .pipe;
+    const auto &stage2_entry =
+        get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::LmHeadArgmaxStage2);
     const uint32_t stage2_threads = std::min<uint32_t>(
-        1024u, floor_pow2_u32(stage2_pipe->maxTotalThreadsPerThreadgroup()));
+        1024u, floor_pow2_u32(stage2_entry.max_tg_threads));
 
     const Qwen4LmHeadParams params{
         M, V, K, num_splits, round_bf16_ ? 1u : 0u, stage2_threads, 0u, 0u};
@@ -3385,18 +3763,15 @@ public:
 
     enc.set_compute_pipeline_state(stage1_pipe);
     enc.set_input_array(bound[0], 0);
-    // Normalize large lm_head weight budget by /32 so it never forces a CB split.
-    enc.set_input_array_with_budget(
-        bound[1], 1, std::max<size_t>(1, bound[1].data_size() / 32u));
-    enc.set_input_array_with_budget(
-        bound[2], 2, std::max<size_t>(1, bound[2].data_size() / 32u));
+    enc.set_input_array_with_budget(bound[1], 1, 0);
+    enc.set_input_array_with_budget(bound[2], 2, 0);
     enc.set_output_array(partial_vals, 3);
     enc.set_output_array(partial_idxs, 4);
     enc.set_bytes(params, 5);
     enc.dispatch_threadgroups(MTL::Size(num_splits, 1u, 1u),
                               MTL::Size(128u, 1u, 1u));
 
-    enc.set_compute_pipeline_state(stage2_pipe);
+    enc.set_compute_pipeline_state(stage2_entry.pipe);
     enc.set_input_array(partial_vals, 0);
     enc.set_input_array(partial_idxs, 1);
     enc.set_output_array(out, 2);
@@ -3441,7 +3816,9 @@ public:
     auto &d = mlx::core::metal::device(s.device);
     auto &enc = mlx::core::metal::get_command_encoder(s);
     // inputs: [x, w_u32, scales_i8, biases_f16]
-    auto bound = mlx::core::metal_helpers::ensure_aligned_contiguous(inputs, s, enc);
+    std::vector<array> scratch;
+    const auto &bound =
+        mlx::core::metal_helpers::ensure_aligned_contiguous_ref(inputs, scratch, s, enc);
     out.set_data(mlx::core::allocator::malloc(out.nbytes()));
 
     const uint32_t V = static_cast<uint32_t>(bound[1].shape(0));
@@ -3450,14 +3827,14 @@ public:
     const bool use_nax = allow_nax_ && qwen4_nax_hw_enabled(d) && M >= 3u;
     const uint32_t num_splits = V / 64u;
 
-    auto *stage1_pipe = get_cached_qwen4_aot_pipe(
-        d, "lm_head",
-        use_nax ? "qwen4_lm_head_q6k_t64_argmax_stage1_nax"
-                : "qwen4_lm_head_q6k_t64_argmax_stage1_simd");
-    auto *stage2_pipe = get_cached_qwen4_aot_pipe(
-        d, "lm_head", "qwen4_lm_head_argmax_stage2");
+    auto *stage1_pipe =
+        get_qwen4_aot_pipe_entry(d, use_nax ? Qwen4AotKernel::LmHeadQ6kStage1Nax
+                                            : Qwen4AotKernel::LmHeadQ6kStage1Simd)
+            .pipe;
+    const auto &stage2_entry =
+        get_qwen4_aot_pipe_entry(d, Qwen4AotKernel::LmHeadArgmaxStage2);
     const uint32_t stage2_threads = std::min<uint32_t>(
-        1024u, floor_pow2_u32(stage2_pipe->maxTotalThreadsPerThreadgroup()));
+        1024u, floor_pow2_u32(stage2_entry.max_tg_threads));
 
     const Qwen4LmHeadParams params{
         M, V, K, num_splits, round_bf16_ ? 1u : 0u, stage2_threads, 0u, 0u};
@@ -3471,20 +3848,16 @@ public:
 
     enc.set_compute_pipeline_state(stage1_pipe);
     enc.set_input_array(bound[0], 0);
-    // Normalize large lm_head weight budget by /32 so it never forces a CB split.
-    enc.set_input_array_with_budget(
-        bound[1], 1, std::max<size_t>(1, bound[1].data_size() / 32u));
-    enc.set_input_array_with_budget(
-        bound[2], 2, std::max<size_t>(1, bound[2].data_size() / 32u));
-    enc.set_input_array_with_budget(
-        bound[3], 3, std::max<size_t>(1, bound[3].data_size() / 32u));
+    enc.set_input_array_with_budget(bound[1], 1, 0);
+    enc.set_input_array_with_budget(bound[2], 2, 0);
+    enc.set_input_array_with_budget(bound[3], 3, 0);
     enc.set_output_array(partial_vals, 4);
     enc.set_output_array(partial_idxs, 5);
     enc.set_bytes(params, 6);
     enc.dispatch_threadgroups(MTL::Size(num_splits, 1u, 1u),
                               MTL::Size(use_nax ? 64u : 128u, 1u, 1u));
 
-    enc.set_compute_pipeline_state(stage2_pipe);
+    enc.set_compute_pipeline_state(stage2_entry.pipe);
     enc.set_input_array(partial_vals, 0);
     enc.set_input_array(partial_idxs, 1);
     enc.set_output_array(out, 2);
@@ -3512,7 +3885,7 @@ std::optional<mlx::core::array> qwen4_hc_down_act_aot(
       !(mlx::core::default_device() == mlx::core::Device::gpu)) {
     return std::nullopt;
   }
-  if (x.ndim() != 3 || x.shape(0) != 1 || x.shape(1) < 1 || x.shape(1) > 16 ||
+  if (x.ndim() != 3 || x.shape(0) != 1 || x.shape(1) < 1 || x.shape(1) > 32 ||
       x.shape(2) <= 0 || (x.shape(2) % 256) != 0 ||
       x.dtype() != mlx::core::bfloat16) {
     return std::nullopt;
@@ -3737,27 +4110,22 @@ static bool build_paged_indexer_select(
   }
   auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
   auto &dev = mlx::core::metal::device(stream.device);
-  const char *select_sym = emit_scores
-      ? "qwen4_paged_indexer_select_radix11_scores"
-      : "qwen4_paged_indexer_select_radix11";
-  auto *select_pipe =
-      try_get_cached_qwen4_aot_pipe(dev, "paged_indexer", select_sym);
-  auto *score_simd_pipe = try_get_cached_qwen4_aot_pipe(
-      dev, "paged_indexer", "qwen4_paged_indexer_score_simd");
-  if (!select_pipe || select_pipe->maxTotalThreadsPerThreadgroup() < 32u ||
-      !score_simd_pipe ||
-      score_simd_pipe->maxTotalThreadsPerThreadgroup() < 256u) {
+  const auto &select_entry = try_get_qwen4_aot_pipe_entry(
+      dev, emit_scores ? Qwen4AotKernel::PagedIndexerSelectRadix11Scores
+                       : Qwen4AotKernel::PagedIndexerSelectRadix11);
+  const auto &score_simd_entry =
+      try_get_qwen4_aot_pipe_entry(dev, Qwen4AotKernel::PagedIndexerScoreSimd);
+  if (!select_entry.pipe || select_entry.max_tg_threads < 32u ||
+      !score_simd_entry.pipe || score_simd_entry.max_tg_threads < 256u) {
     return false;
   }
 
   const bool allow_nax = !mlx::core::qwen4_precision::nax_disabled();
-  auto *score_nax_m16_pipe = (allow_nax && qwen4_nax_hw_enabled(dev))
-      ? try_get_cached_qwen4_aot_pipe(dev, "paged_indexer",
-                                      "qwen4_paged_indexer_score_nax_m16")
-      : nullptr;
+  const auto &score_nax_m16_entry = (allow_nax && qwen4_nax_hw_enabled(dev))
+      ? try_get_qwen4_aot_pipe_entry(dev, Qwen4AotKernel::PagedIndexerScoreNaxM16)
+      : Qwen4AotPipeEntry{};
   const int chunk_rows =
-      (score_nax_m16_pipe &&
-       score_nax_m16_pipe->maxTotalThreadsPerThreadgroup() >= 256u)
+      (score_nax_m16_entry.pipe && score_nax_m16_entry.max_tg_threads >= 256u)
           ? 16
           : 8;
 
@@ -3808,9 +4176,24 @@ static bool build_paged_indexer_select(
     }
   }
 
+  std::vector<uint32_t> row_nb;
+  if (nb.status() == array::Status::available &&
+      !nb.has_primitive() &&
+      !nb.is_tracer() &&
+      nb.flags().row_contiguous) {
+    const int32_t *nb_ptr = nb.data<int32_t>();
+    const uint32_t max_blocks_u = static_cast<uint32_t>(max_blocks);
+    row_nb.resize(static_cast<size_t>(total_rows));
+    for (int i = 0; i < total_rows; ++i) {
+      const uint32_t clamped =
+          (nb_ptr[i] > 0) ? static_cast<uint32_t>(nb_ptr[i]) : 0u;
+      row_nb[static_cast<size_t>(i)] = std::min(clamped, max_blocks_u);
+    }
+  }
+
   auto prim = std::make_shared<Qwen4PagedIndexerSelect>(
       stream, topk, max_blocks, std::move(inline_tiles), max_span_len,
-      emit_scores, allow_nax);
+      emit_scores, allow_nax, std::move(row_nb));
   if (emit_scores) {
     auto res = array::make_arrays(
         {Shape{total_rows, topk}, Shape{total_rows, topk}},
@@ -3977,9 +4360,9 @@ extern "C" bool mlx_qwen4_merge_sparse_tree_topk(
 
     auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
     auto &dev = mlx::core::metal::device(stream.device);
-    auto *pipe = try_get_cached_qwen4_aot_pipe(dev, "paged_indexer",
-                                               "qwen4_merge_sparse_tree_topk");
-    if (!pipe || pipe->maxTotalThreadsPerThreadgroup() < 256u) {
+    const auto &pipe_entry =
+        try_get_qwen4_aot_pipe_entry(dev, Qwen4AotKernel::MergeSparseTreeTopk);
+    if (!pipe_entry.pipe || pipe_entry.max_tg_threads < 256u) {
       return false;
     }
 
@@ -4293,7 +4676,7 @@ extern "C" mlx_array *mlx_qwen4_lm_head_q8_argmax(mlx_array *x,
     } else {
       return nullptr;
     }
-    if (M < 1 || M > 16) {
+    if (M < 1 || M > 32) {
       return nullptr;
     }
 
@@ -4357,7 +4740,7 @@ extern "C" mlx_array *mlx_qwen4_lm_head_q6k_argmax(mlx_array *x,
     } else {
       return nullptr;
     }
-    if (M < 1 || M > 16) {
+    if (M < 1 || M > 32) {
       return nullptr;
     }
 
@@ -4544,11 +4927,12 @@ extern "C" bool mlx_qwen4_inject_norm_hc_down_inject(
     const auto &norm_w = *reinterpret_cast<array *>(norm_w_h);
     const auto &w_down = *reinterpret_cast<array *>(w_down_h);
     const auto &s_down = *reinterpret_cast<array *>(scales_down_h);
-    if (x.ndim() != 3 || x.shape(0) != 1 || x.shape(1) != 1 ||
+    if (x.ndim() != 3 || x.shape(0) != 1 || x.shape(1) < 1 || x.shape(1) > 32 ||
         x.dtype() != mlx::core::bfloat16 ||
         norm_w.dtype() != mlx::core::float32) {
       return false;
     }
+    const int M = x.shape(1);
     const int K = x.shape(2);
     // TG SRAM holds `xn[K]` (`K * 2 B`) + scratch (`<= 512 + 256 B` tiled64,
     // `<= 5120 + 512 B` rowmajor) within Metal's 32 KiB per-TG limit.
@@ -4568,8 +4952,8 @@ extern "C" bool mlx_qwen4_inject_norm_hc_down_inject(
       const auto &prev_inj = *reinterpret_cast<array *>(prev_inj_h);
       if (branch.dtype() != mlx::core::bfloat16 ||
           prev_inj.dtype() != mlx::core::bfloat16 ||
-          branch.shape() != Shape{1, 1, hidden} ||
-          prev_inj.shape() != Shape{1, 1, 4}) {
+          branch.shape() != Shape{1, M, hidden} ||
+          prev_inj.shape() != Shape{1, M, 4}) {
         return false;
       }
       inputs.push_back(branch);
@@ -4808,9 +5192,9 @@ extern "C" bool mlx_qwen4_hc_prefill_prologue(
 
     auto gpu_stream = mlx::core::default_stream(mlx::core::Device::gpu);
     auto &dev = mlx::core::metal::device(gpu_stream.device);
-    auto *pipe = get_cached_qwen4_aot_pipe(dev, "decode_ops",
-                                           "qwen4_hc_prefill_prologue_bf16");
-    if (!pipe || pipe->maxTotalThreadsPerThreadgroup() < 128u) {
+    const auto &pipe_entry =
+        get_qwen4_aot_pipe_entry(dev, Qwen4AotKernel::HcPrefillPrologueBf16);
+    if (!pipe_entry.pipe || pipe_entry.max_tg_threads < 128u) {
       return false;
     }
 

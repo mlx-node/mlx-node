@@ -32,7 +32,7 @@ fn grouped_shared_supported(w: &super::super::weights::Weight) -> bool {
 }
 
 /// Symmetric Q8_0 NAX dense GEMM (`qwen4_q8_sym_nax_m16`, no biases buffer) for
-/// `M in 1..=16` on Metal 4 NAX hardware.
+/// `M in 1..=32` on Metal 4 NAX hardware.
 pub fn dense_sym_nax(w: &super::super::weights::Weight, x: &MxArray) -> Result<Option<MxArray>> {
     if !super::super::precision::Plan::current().allow_nax_accum()
         || !w.q8_symmetric_128
@@ -610,7 +610,12 @@ pub mod rows {
             8 => 256,
             _ => return Ok(None),
         };
-        if row_count(logits, Some(expected_e))?.is_none()
+        let shape = logits.shape()?;
+        let [1, rows, e] = &*shape else {
+            return Ok(None);
+        };
+        if !(1..=32).contains(rows)
+            || *e != expected_e
             || !matches!(logits.dtype()?, DType::BFloat16 | DType::Float32)
             || !backend()
         {

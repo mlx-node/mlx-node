@@ -315,7 +315,8 @@ describe('parseChildMessage', () => {
 
 describe('buildChildEnv', () => {
   const traceFile = '/tmp/mlx-trace.log';
-  const journal = { turnJournal: '/tmp/mlx-1.turns', quarantined: new Set<string>() };
+  const nativeErrorFile = '/tmp/mlx-native-errors.log';
+  const journal = { nativeErrorFile, turnJournal: '/tmp/mlx-1.turns', quarantined: new Set<string>() };
 
   it('never writes to the environment it was given', () => {
     const baseEnv: NodeJS.ProcessEnv = { PATH: '/usr/bin', HOME: '/Users/x' };
@@ -368,20 +369,51 @@ describe('buildChildEnv', () => {
     expect(env.MLX_NODE_MODELS_DIR).toBe('/picked-in-the-ui');
   });
 
-  // The trace pair is not a preference. A user with MLX_INFERENCE_TRACE_FILE
-  // already exported would otherwise point the child's trace at a file nobody
-  // is watching, and the `lying` state would silently stop working — which is
-  // the same invisible failure class (b) already is.
-  it('forces the trace pair above everything, including the shell and overrides', () => {
+  // MLX_NATIVE_ERROR_FILE and MLX_INFERENCE_TRACE_FILE are not preferences: a
+  // user with either already exported would otherwise point C++ native errors
+  // at a file nobody is watching, and the `lying` state would silently stop
+  // working. Verbose MLX_INFERENCE_TRACE is NOT forced so `[MLX_TRACE]` stays
+  // off by default while remaining opt-in from the user's environment.
+  it('forces trace and native-error file paths above everything without forcing verbose MLX_INFERENCE_TRACE', () => {
     const env = buildChildEnv({
-      baseEnv: { MLX_INFERENCE_TRACE: '0', MLX_INFERENCE_TRACE_FILE: '/somewhere/else.log' },
+      baseEnv: {
+        MLX_INFERENCE_TRACE: '0',
+        MLX_INFERENCE_TRACE_FILE: '/somewhere/else.log',
+        MLX_NATIVE_ERROR_FILE: '/somewhere/else.errors.log',
+      },
       enginePolicyEnv: {},
-      overrides: { MLX_INFERENCE_TRACE: 'no', MLX_INFERENCE_TRACE_FILE: '/also/wrong.log' },
+      overrides: {
+        MLX_INFERENCE_TRACE_FILE: '/also/wrong.log',
+        MLX_NATIVE_ERROR_FILE: '/also/wrong.errors.log',
+      },
       traceFile,
       ...journal,
     });
-    expect(env.MLX_INFERENCE_TRACE).toBe('1');
+    expect(env.MLX_INFERENCE_TRACE).toBe('0');
     expect(env.MLX_INFERENCE_TRACE_FILE).toBe(traceFile);
+    expect(env.MLX_NATIVE_ERROR_FILE).toBe(nativeErrorFile);
+  });
+
+  it('leaves MLX_INFERENCE_TRACE unset by default and preserves an explicit opt-in', () => {
+    const quiet = buildChildEnv({
+      baseEnv: { PATH: '/usr/bin' },
+      enginePolicyEnv: {},
+      traceFile,
+      ...journal,
+    });
+    expect('MLX_INFERENCE_TRACE' in quiet).toBe(false);
+    expect(quiet.MLX_INFERENCE_TRACE_FILE).toBe(traceFile);
+    expect(quiet.MLX_NATIVE_ERROR_FILE).toBe(nativeErrorFile);
+
+    const verbose = buildChildEnv({
+      baseEnv: { PATH: '/usr/bin', MLX_INFERENCE_TRACE: '1' },
+      enginePolicyEnv: {},
+      traceFile,
+      ...journal,
+    });
+    expect(verbose.MLX_INFERENCE_TRACE).toBe('1');
+    expect(verbose.MLX_INFERENCE_TRACE_FILE).toBe(traceFile);
+    expect(verbose.MLX_NATIVE_ERROR_FILE).toBe(nativeErrorFile);
   });
 
   // A shell value would hide the journal from MAIN or lift a quarantine.
@@ -391,6 +423,7 @@ describe('buildChildEnv', () => {
       enginePolicyEnv: {},
       overrides: { MLX_TURN_JOURNAL: '/also/elsewhere' },
       traceFile,
+      nativeErrorFile,
       turnJournal: '/tmp/mlx-2.turns',
       quarantined: new Set([fp('a'), fp('b')]),
     });

@@ -120,17 +120,28 @@ if (MODE === 'no-ready') {
         reply(Object.fromEntries(payload.names.map((name) => [name, process.env[name] ?? null])));
         break;
       case 'trace':
-        // Impersonates `mlx_trace_native_error` in crates/mlx-sys/src/mlx_common.h.
-        appendFileSync(process.env.MLX_INFERENCE_TRACE_FILE, `${payload.lines.join('\n')}\n`);
+        // Impersonates `mlx_trace_native_error` in crates/mlx-sys/src/common/mlx_common.h:
+        // writes to the dedicated non-rotating channel (`MLX_NATIVE_ERROR_FILE`)
+        // and mirrors to `MLX_INFERENCE_TRACE_FILE` when distinct.
+        appendFileSync(
+          process.env.MLX_NATIVE_ERROR_FILE ?? process.env.MLX_INFERENCE_TRACE_FILE,
+          `${payload.lines.join('\n')}\n`,
+        );
+        if (
+          process.env.MLX_INFERENCE_TRACE_FILE &&
+          process.env.MLX_INFERENCE_TRACE_FILE !== process.env.MLX_NATIVE_ERROR_FILE
+        ) {
+          appendFileSync(process.env.MLX_INFERENCE_TRACE_FILE, `${payload.lines.join('\n')}\n`);
+        }
         reply(true);
         break;
       case 'trace-split':
         // Two writes, one line: proves the watcher buffers a partial tail.
-        appendFileSync(process.env.MLX_INFERENCE_TRACE_FILE, payload.head);
+        appendFileSync(process.env.MLX_NATIVE_ERROR_FILE ?? process.env.MLX_INFERENCE_TRACE_FILE, payload.head);
         reply(true);
         break;
       case 'trace-tail':
-        appendFileSync(process.env.MLX_INFERENCE_TRACE_FILE, `${payload.tail}\n`);
+        appendFileSync(process.env.MLX_NATIVE_ERROR_FILE ?? process.env.MLX_INFERENCE_TRACE_FILE, `${payload.tail}\n`);
         reply(true);
         break;
       case 'stderr':

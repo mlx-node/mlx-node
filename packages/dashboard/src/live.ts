@@ -146,7 +146,16 @@ export interface RuntimeLiveFile {
   /** The per-turn capture limits of the disk cache; null when it is off or the engine does not say. */
   coldCapture: { blocks: number; ms: number } | null;
   health: RuntimeHealth;
-  mem: { active: number; peak: number; cache: number; wiredLimit: number; rss: number };
+  mem: {
+    active: number;
+    peak: number;
+    cache: number;
+    wiredLimit: number;
+    rss: number;
+    physFootprint?: number;
+    peakPhysFootprint?: number;
+    swapUsed?: number;
+  };
   /** Memory governor pressure and publication counters; null while inactive or from an older engine. */
   governor: RuntimeLiveGovernor | null;
   /** Lane-ms per state since the process started; cumulative, never decreasing. */
@@ -529,6 +538,11 @@ export function parseLiveFile(value: unknown): RuntimeLiveFile | null {
     const n = fin(value.mem[key]);
     if (n === null) return null;
     mem[key] = n;
+  }
+  const optionalMemKeys = ['physFootprint', 'peakPhysFootprint', 'swapUsed'] as const;
+  for (const key of optionalMemKeys) {
+    const n = nonNeg(value.mem[key]);
+    if (n !== null) mem[key] = n;
   }
   const counterKeys = ['ok', 'error', 'cancelled', 'outputTokens', 'loads', 'rejected'] as const;
   const counters = {} as RuntimeLiveFile['counters'];

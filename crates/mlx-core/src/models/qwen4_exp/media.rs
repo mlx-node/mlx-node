@@ -1265,17 +1265,19 @@ impl Inner {
                         MxArray::eval_arrays_with_context(&eval_refs, "qwen4::media::feature")?;
                         sliced_features
                     };
-                    let should_clear = force_per_layer_barrier
-                        || if crate::accelerator::cuda_ops_available() {
-                            crate::array::get_cache_memory()
-                                > crate::accelerator::cuda_cache_clear_threshold_bytes()
-                        } else if crate::accelerator::metal_ops_available() {
-                            crate::array::get_cache_memory()
-                                > crate::accelerator::metal_cache_clear_threshold_bytes()
-                        } else {
-                            true
-                        };
-                    if should_clear {
+                    if force_per_layer_barrier {
+                        crate::array::memory::clear_cache();
+                    } else if crate::accelerator::cuda_ops_available() {
+                        if crate::array::get_cache_memory()
+                            > crate::accelerator::cuda_cache_clear_threshold_bytes()
+                        {
+                            crate::array::memory::clear_cache();
+                        }
+                    } else if crate::accelerator::metal_ops_available() {
+                        let threshold =
+                            crate::accelerator::metal_cache_clear_threshold_bytes() as u64;
+                        crate::array::memory::trim_cache_if_above(threshold, threshold / 2);
+                    } else {
                         crate::array::memory::clear_cache();
                     }
                     #[cfg(any(test, feature = "test-hooks"))]

@@ -762,9 +762,11 @@ impl PoolInput<'_> {
     pub fn plan_at(&self, dynamic: u64) -> PoolPlan {
         let (lane, blocks) = plan_lane(dynamic, &self.shape, self.kv(None));
         let max_blocks = blocks.min(u64::from(u32::MAX)) as u32;
+        let runway_blocks = self.runway_blocks.min(max_blocks);
         PoolPlan {
             max_blocks,
-            runway_blocks: self.runway_blocks.min(max_blocks),
+            runway_blocks,
+            initial_blocks: runway_blocks,
             bytes_per_block: self.bytes_per_block,
             lane,
             lanes: 1,
@@ -851,7 +853,12 @@ pub struct LanePlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PoolPlan {
     pub max_blocks: u32,
+    /// Minimum KV runway and shrink floor under memory pressure.
     pub runway_blocks: u32,
+    /// Upfront initial pool allocation (equal to `runway_blocks` on small/explicit
+    /// pools, or scaled higher on high-RAM hosts to avoid serial early `pool_grow`
+    /// pauses without raising the pressure shrink floor `runway_blocks`).
+    pub initial_blocks: u32,
     pub bytes_per_block: u64,
     pub lane: LanePlan,
     /// The concurrent decode lanes whose step the lane's transient prices
@@ -1188,6 +1195,73 @@ pub fn plan_lane_extents(dynamic: u64, shape: &LaneShape<'_>) -> (LanePlan, u64)
     plan_lane(dynamic, shape, LaneKv::Extents)
 }
 
+/// Target upfront KV pool size on `>= 96 GiB` working-set hosts (128 GiB+ Macs)
+/// so hybrid models with small per-block KV footprints (few full-attention
+/// layers) preallocate enough runway to avoid repeated mid-session GPU-sync
+/// pool-grow blits.
+const HIGH_RAM_INITIAL_POOL_BYTES: u64 = 3 * GIB;
+/// Maximum block target for byte-bounded high-RAM initial KV pool scaling.
+const HIGH_RAM_INITIAL_POOL_MAX_BLOCKS: u32 = 8_192;
+/// Minimum total pool capacity (`max_blocks`) required before allowing the
+/// byte-bounded high-RAM target to use up to `max_blocks / 2` (keeping smaller
+/// and tighter dynamic budgets bounded to `max_blocks / 4`).
+const HIGH_RAM_HALF_POOL_CAP_MIN_BLOCKS: u32 = 12_288;
+
+/// Scale the initial KV pool runway up on high-RAM hosts to avoid repeated
+/// cold-start pool grows on medium/long prompts, while keeping `<= 36 GiB`
+/// hosts, explicit `paged_cache_memory_mb` caps, and tight dynamic budgets
+/// unchanged.
+///
+/// Metal `recommendedMaxWorkingSetSize` is ~75% of physical RAM (36 GiB Mac
+/// ~27–30.15 GiB, 64 GiB Mac ~48 GiB, 96 GiB Mac ~72 GiB, 128 GiB Mac ~96 GiB).
+fn scaled_initial_runway_blocks(
+    working_set_bytes: u64,
+    max_memory_bytes: Option<u64>,
+    explicit_mib: Option<u32>,
+    base_runway: u32,
+    max_blocks: u32,
+    block_bytes: u64,
+    alignment_pages: u64,
+) -> u32 {
+    let base = base_runway.min(max_blocks);
+    if explicit_mib.is_some() {
+        return base;
+    }
+    let effective_ws = max_memory_bytes.map_or(working_set_bytes, |m| m.min(working_set_bytes));
+    let (target, cap) = if effective_ws >= 96 * GIB {
+        let byte_target = HIGH_RAM_INITIAL_POOL_BYTES
+            .checked_div(block_bytes)
+            .map_or(2_048u32, |blocks| {
+                blocks.min(u64::from(HIGH_RAM_INITIAL_POOL_MAX_BLOCKS)) as u32
+            });
+        let target = 2_048u32.max(byte_target);
+        let cap = if byte_target > 2_048 && max_blocks >= HIGH_RAM_HALF_POOL_CAP_MIN_BLOCKS {
+            max_blocks / 2
+        } else {
+            max_blocks / 4
+        };
+        (target, cap)
+    } else if effective_ws >= 72 * GIB {
+        (2_048u32, max_blocks / 4)
+    } else if effective_ws >= 44 * GIB {
+        (1_024u32, max_blocks / 4)
+    } else {
+        return base;
+    };
+    if target <= base || cap <= base {
+        return base;
+    }
+    let mut scaled = target.min(cap);
+    if alignment_pages > 1 && alignment_pages <= u64::from(scaled) {
+        let align = alignment_pages as u32;
+        let aligned = (scaled / align) * align;
+        if aligned >= base {
+            scaled = aligned;
+        }
+    }
+    scaled.max(base).min(max_blocks)
+}
+
 impl MemoryPlan {
     /// Splash `evaluateEngineMemoryPlan` over the paged pool lane (every
     /// turn's, a DFlash2 turn's included); a load without a pool plans its
@@ -1230,7 +1304,21 @@ impl MemoryPlan {
         }
 
         let pool_plan = match (pool_plan, pool.as_ref()) {
-            (Some(plan), Some(input)) => Some(Self::explicit_pool(dynamic, plan, input, bound)?),
+            (Some(plan), Some(input)) => {
+                let mut plan = Self::explicit_pool(dynamic, plan, input, bound)?;
+                // Keep `plan.runway_blocks` at the minimum shrink/restore floor
+                // and only scale `plan.initial_blocks` for upfront allocation.
+                plan.initial_blocks = scaled_initial_runway_blocks(
+                    working_set,
+                    footprint.max_memory_bytes,
+                    input.explicit_mib,
+                    plan.runway_blocks,
+                    plan.max_blocks,
+                    plan.bytes_per_block,
+                    input.shape.layout.extent_alignment_pages(),
+                );
+                Some(plan)
+            }
             _ => None,
         };
         Ok(Self {
@@ -1288,9 +1376,11 @@ impl MemoryPlan {
         let (mut lane, _) = plan_lane(dynamic, &capped, input.kv(Some(requested_blocks)));
         lane.window.window = plan.lane.window.window;
         let max_blocks = requested_blocks as u32;
+        let runway_blocks = plan.runway_blocks.min(max_blocks);
         Ok(PoolPlan {
             max_blocks,
-            runway_blocks: plan.runway_blocks.min(max_blocks),
+            runway_blocks,
+            initial_blocks: plan.initial_blocks.min(max_blocks).max(runway_blocks),
             lane,
             ..plan
         })
@@ -1361,6 +1451,7 @@ impl MemoryPlan {
             pool: Some(PoolPlan {
                 max_blocks,
                 runway_blocks: max_blocks,
+                initial_blocks: max_blocks,
                 bytes_per_block,
                 lane: Self::bare_lane(resident, lane_bytes, 0),
                 lanes: 1,
@@ -1529,14 +1620,26 @@ impl MemoryPlan {
             );
         };
         if let Some(pool) = &self.pool {
-            let _ = write!(
-                out,
-                "\nKV pool: {} blocks of {} at most, {} at the start; {} decode lanes",
-                pool.max_blocks,
-                bytes_and_mib(pool.bytes_per_block),
-                pool.runway_blocks,
-                pool.lanes
-            );
+            let _ = if pool.initial_blocks > pool.runway_blocks {
+                write!(
+                    out,
+                    "\nKV pool: {} blocks of {} at most, {} at the start (floor {}); {} decode lanes",
+                    pool.max_blocks,
+                    bytes_and_mib(pool.bytes_per_block),
+                    pool.initial_blocks,
+                    pool.runway_blocks,
+                    pool.lanes
+                )
+            } else {
+                write!(
+                    out,
+                    "\nKV pool: {} blocks of {} at most, {} at the start; {} decode lanes",
+                    pool.max_blocks,
+                    bytes_and_mib(pool.bytes_per_block),
+                    pool.runway_blocks,
+                    pool.lanes
+                )
+            };
             lane(&mut out, "pool lane", &pool.lane);
         }
         out

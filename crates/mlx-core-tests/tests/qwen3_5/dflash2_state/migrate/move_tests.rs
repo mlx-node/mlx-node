@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mlx_paged_attn::{
     ColdCacheFingerprint, ColdCacheManager, ColdSourceReader, ColdStateLayout, ColdStateObject,
-    Landed, MakeRoom,
+    ColdStorageMode, DEFAULT_SEGMENT_BYTES, Landed, MakeRoom,
 };
 
 use super::move_source::hooks::{self, Act, Step};
@@ -16,7 +16,8 @@ use super::move_source::{MoveShape, Moved, move_source};
 use super::*;
 use mlx_core::disk_tier::source_hold::open_disk_tier_with_source;
 use mlx_core::disk_tier::{
-    CacheDisk, DiskTier, DiskTierOptions, TEST_WRITER, VOLUMES, Volume, open_disk_tier,
+    CacheDisk, DiskTier, DiskTierOptions, TEST_STORAGE_MODE, TEST_WRITER, VOLUMES, Volume,
+    open_disk_tier,
 };
 use mlx_core::models::qwen3_5::dflash2_state::disk::adopt_states_on;
 use mlx_core::models::qwen3_5::dflash2_state::store::{HybridStateStore, StateBytes};
@@ -56,6 +57,7 @@ impl Root {
             ))
         });
         TEST_WRITER.with(|writer| writer.set(Some((8, 0))));
+        TEST_STORAGE_MODE.with(|mode| mode.set(Some(ColdStorageMode::PerObject)));
         hooks::observe(None);
         hooks::take_conversions();
         Self(path)
@@ -79,6 +81,7 @@ impl Drop for Root {
     fn drop(&mut self) {
         hooks::observe(None);
         TEST_WRITER.with(|writer| writer.set(None));
+        TEST_STORAGE_MODE.with(|mode| mode.set(None));
         VOLUMES.with(|volumes| volumes.borrow_mut().clear());
         let _ = std::fs::remove_dir_all(&self.0);
     }
@@ -1419,4 +1422,67 @@ fn a_source_the_move_cannot_convert_stays_whole() {
     );
     assert_eq!(listing(&root.dir(SOURCE)), before);
     assert_eq!(bytes(&root.dir(OWN)), 0);
+}
+
+/// Moving a legacy per-object source store into an own tier opened in Wave
+/// 1.3's `Segmented` default writes converted KV blocks into `.coldseg`
+/// segments, removes the source directory, and adopts and restores every chat
+/// both immediately and after reopening the segmented own tier.
+#[test]
+fn move_source_into_segmented_tier_adopts_and_restores() {
+    let root = Root::new("segmented-own");
+    let layout = block_layout();
+    let chats = shared_prefix();
+    write_source(&root, &chats, &layout);
+
+    TEST_STORAGE_MODE.with(|mode| {
+        mode.set(Some(ColdStorageMode::Segmented {
+            segment_bytes: DEFAULT_SEGMENT_BYTES,
+        }))
+    });
+    let tier = open_own(&root, GIB);
+    let moved = move_source(&tier, &shape(&layout));
+    assert_eq!(
+        adopted(&tier),
+        rows_of(&chats.iter().collect::<Vec<_>>()),
+        "all three chats are taken back at their old rows"
+    );
+    assert_eq!(
+        moved,
+        Moved {
+            states: 3,
+            pages: 5,
+            fragments: 2,
+            source_removed: true,
+            ..Moved::default()
+        }
+    );
+    for chat in &chats {
+        assert!(restores(&tier, chat, &layout), "{} rows", chat.tokens.len());
+    }
+    assert!(!root.dir(SOURCE).exists());
+    assert!(tier.with_source(|_| ()).is_none());
+    assert!(
+        std::fs::read_dir(root.dir(OWN))
+            .expect("list own dir")
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().ends_with(".coldseg")),
+        "OWN tier must store migrated KV blocks in a .coldseg segment"
+    );
+    close(tier);
+
+    let reopened = open_own(&root, GIB);
+    assert_eq!(
+        adopted(&reopened),
+        rows_of(&chats.iter().collect::<Vec<_>>()),
+        "reopened segmented OWN tier must adopt all migrated chats"
+    );
+    for chat in &chats {
+        assert!(
+            restores(&reopened, chat, &layout),
+            "reopened segmented OWN tier must restore {} rows",
+            chat.tokens.len()
+        );
+    }
+    close(reopened);
 }

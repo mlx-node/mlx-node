@@ -297,7 +297,13 @@ export function ToolCallField({ label, children }: { label: string; children: Re
 }
 
 /** The head's stack of tool marks: up to four pills, then `+n`. A mark that joins a live group grows in. */
-function MarkStack({ marks }: { marks: ReadonlyArray<{ key: string; icon: ReactNode }> }): ReactElement {
+function MarkStack({
+  marks,
+  flush,
+}: {
+  marks: ReadonlyArray<{ key: string; icon: ReactNode }>;
+  flush: boolean;
+}): ReactElement {
   const staticMotion = useStaticMotion();
   const shown = marks.slice(0, STACK_MAX);
   const more = marks.length - shown.length;
@@ -310,8 +316,9 @@ function MarkStack({ marks }: { marks: ReadonlyArray<{ key: string; icon: ReactN
             className={styles.stackItem}
             style={{ zIndex: index + 1 }}
             initial={staticMotion ? { opacity: 0 } : { opacity: 0, width: 0, marginLeft: 0 }}
-            // A pill and the next one's 2 px ring cover 3 px of it: its 12 px glyph (a logo fills its box) keeps a 1 px gap.
-            animate={{ opacity: 1, width: 20, marginLeft: index === 0 ? -3 : -1 }}
+            // In flush mode, -3 px centers the 20 px pill on the 14 px icon rail; in card mode it sits flush with
+            // the toggle's inner padding. Each next pill overlaps by 1 px (its 2 px ring covers 3 px of the previous).
+            animate={{ opacity: 1, width: 20, marginLeft: index === 0 ? (flush ? -3 : 0) : -1 }}
             transition={staticMotion ? INSTANT : MARK_JOIN}
           >
             {mark.icon}
@@ -352,7 +359,7 @@ export function ToolCallGroup(props: ToolCallGroupProps): ReactElement {
   const [seen, setSeen] = useState({ failed: props.failed, asking });
   if (seen.failed !== props.failed || seen.asking !== asking) {
     setSeen({ failed: props.failed, asking });
-    if (follows && (props.failed > seen.failed || (asking && !seen.asking))) {
+    if ((follows && props.failed > seen.failed) || (asking && !seen.asking)) {
       if (!open) setOpen(true);
       if (foldDue) setFoldDue(false);
     }
@@ -445,7 +452,7 @@ export function ToolCallGroup(props: ToolCallGroupProps): ReactElement {
           }}
         >
           {marks !== null ? (
-            <MarkStack marks={marks} />
+            <MarkStack marks={marks} flush={flush} />
           ) : flush ? (
             <span className={styles.stack} aria-hidden="true" />
           ) : null}
@@ -458,10 +465,14 @@ export function ToolCallGroup(props: ToolCallGroupProps): ReactElement {
               {props.failed > 0 && total !== null ? ' · ' : null}
               {total !== null ? <span className={styles.groupTotal}>{total}</span> : null}
             </span>
-          ) : props.failed > 0 ? (
+          ) : props.failed > 0 || total !== null ? (
             <>
               {' '}
-              <span className={styles.failedCount}>{`${props.failed} failed`}</span>
+              <span className={styles.groupMeta}>
+                {props.failed > 0 ? <span className={styles.failedCount}>{`${props.failed} failed`}</span> : null}
+                {props.failed > 0 && total !== null ? ' · ' : null}
+                {total !== null ? <span className={styles.groupTotal}>{total}</span> : null}
+              </span>
             </>
           ) : null}
           {flush ? <span className={styles.groupStatus} aria-hidden="true" /> : null}

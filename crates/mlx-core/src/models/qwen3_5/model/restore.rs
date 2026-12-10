@@ -285,6 +285,43 @@ impl Qwen35Inner {
             .all(|&hash| adapter.prefix_cached(hash))
     }
 
+    /// Whether `prepare_parked_prefix` will start an async background cold-tier
+    /// KV chain restore for `(seq_id, tokens, reuse_cache, cache_salt)` rather
+    /// than falling through to synchronous prefix/state preparation.
+    pub(crate) fn will_park_async_cold_restore(
+        &self,
+        seq_id: SeqId,
+        tokens: &[u32],
+        reuse_cache: bool,
+        cache_salt: u64,
+    ) -> bool {
+        if self.is_moe()
+            || !reuse_cache
+            || self.dflash2.is_none()
+            || self.draft_lane_turn()
+            || self.dflash2_states.disk.is_none()
+        {
+            return false;
+        }
+        let Some(adapter) = self.paged_adapter.as_ref() else {
+            return false;
+        };
+        if !adapter.cold_tier().is_some_and(|cold| cold.state_only()) {
+            return false;
+        }
+        if adapter.is_live_for_continue_for(seq_id)
+            && adapter
+                .request_tokens_for(seq_id)
+                .is_some_and(|prev| tokens.starts_with(prev))
+        {
+            return false;
+        }
+        let Some(hit) = self.resume_hit(tokens, cache_salt) else {
+            return false;
+        };
+        !self.chain_hot(&hit)
+    }
+
     /// Beside other turns a landing primes hot only. A state
     /// whose chain is not hot gets one more read, else the turn primes
     /// cold.

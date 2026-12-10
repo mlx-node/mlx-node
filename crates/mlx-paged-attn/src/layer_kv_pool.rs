@@ -227,6 +227,7 @@ impl LayerPlanes {
     /// are fresh zero-filled buffers: the in-place prefill attention runs PV
     /// over a visible block's never-written V slots with probability 0, and
     /// 0 x NaN would poison the row.
+    #[cfg(test)]
     fn zero_from(&self, blit: &metal::BlitCommandEncoder, bytes: &PlaneBytes, from_blocks: u32) {
         for (plane, buffer) in self.planes() {
             let offset = bytes
@@ -241,6 +242,7 @@ impl LayerPlanes {
     }
 
     /// Zero every plane of `layers`, waiting for the blit.
+    #[cfg(test)]
     fn zero_all(
         state: &crate::metal::MetalState,
         layers: &[LayerPlanes],
@@ -1337,6 +1339,9 @@ struct PoolInner {
     layers: Vec<LayerPlanes>,
     /// Number of physical block slots the current buffers were sized for.
     num_blocks: u32,
+    /// Diagnostic breakdown from the most recent `grow_to`:
+    /// `(batches, alloc_ms, copy_ms, sync_ms, oom_retries)`.
+    last_grow_stats: (u32, f64, f64, f64, u64),
 }
 
 /// The swappable half of a CUDA [`LayerKVPool`], mirroring [`PoolInner`].
@@ -1405,16 +1410,9 @@ impl LayerKVPool {
 
     /// Diagnostic breakdown from the most recent [`Self::grow_to`]:
     /// `(batches, alloc_ms, copy_ms, sync_ms, oom_retries)`.
-    /// Returns all zeros on Metal or before any grow has executed.
+    /// Returns all zeros before any grow has executed.
     pub fn last_grow_stats(&self) -> (u32, f64, f64, f64, u64) {
-        #[cfg(not(target_os = "macos"))]
-        {
-            self.inner_read().last_grow_stats
-        }
-        #[cfg(target_os = "macos")]
-        {
-            (0, 0.0, 0.0, 0.0, 0)
-        }
+        self.inner_read().last_grow_stats
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -1511,6 +1509,22 @@ impl LayerKVPool {
             .total()
             .checked_mul(u64::from(self.config.num_layers))
             .ok_or_else(|| "LayerKVPool: block size overflows u64".to_string())
+    }
+
+    /// Returns `true` when every layer buffer in this pool is backed by
+    /// CPU-accessible `MTLStorageMode::Shared` unified memory (macOS), so a
+    /// background thread can copy pinned blocks via
+    /// [`Self::read_block_all_layers_into`] without Metal command-buffer blits.
+    pub fn is_all_shared(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            let inner = self.inner_read();
+            !inner.layers.is_empty() && inner.layers.iter().all(LayerPlanes::all_shared)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
     }
 
     /// The pool's page layout.
@@ -1986,7 +2000,11 @@ impl LayerKVPool {
                         .map_err(|error| format!("LayerKVPool::new: {error}"))?,
                 );
             }
-            LayerPlanes::zero_all(state, &layers, &bytes, "LayerKVPool::new")?;
+            // Every plane is a brand-new standalone `MTLBuffer` from
+            // `-[MTLDevice newBufferWithLength:options:]`, which Metal
+            // guarantees is zero-initialized (both Private and Shared).
+            // Skipping an eager GPU blit zero-fill avoids immediately
+            // page-faulting and writing multi-GiB of fresh DRAM on pool load.
 
             Ok(Self {
                 config,
@@ -1997,7 +2015,11 @@ impl LayerKVPool {
                 generation: AtomicU64::new(0),
                 zero_on_vmm_grow: AtomicBool::new(true),
                 restore_identity: std::sync::Arc::new(()),
-                inner: RwLock::new(PoolInner { layers, num_blocks }),
+                inner: RwLock::new(PoolInner {
+                    layers,
+                    num_blocks,
+                    last_grow_stats: (0, 0.0, 0.0, 0.0, 0),
+                }),
                 restore_staging: std::sync::Mutex::new(None),
                 residency: std::sync::OnceLock::new(),
             })
@@ -2154,7 +2176,8 @@ impl LayerKVPool {
                     .map_err(|error| format!("LayerKVPool::new_for_test: {error}"))?,
                 );
             }
-            LayerPlanes::zero_all(state, &layers, &bytes, "LayerKVPool::new_for_test")?;
+            // Fresh standalone `MTLBuffer`s from `-[MTLDevice newBufferWithLength:options:]`
+            // are already zero-initialized by Metal.
 
             Ok(Self {
                 config: cfg,
@@ -2165,7 +2188,11 @@ impl LayerKVPool {
                 generation: AtomicU64::new(0),
                 zero_on_vmm_grow: AtomicBool::new(true),
                 restore_identity: std::sync::Arc::new(()),
-                inner: RwLock::new(PoolInner { layers, num_blocks }),
+                inner: RwLock::new(PoolInner {
+                    layers,
+                    num_blocks,
+                    last_grow_stats: (0, 0.0, 0.0, 0.0, 0),
+                }),
                 restore_staging: std::sync::Mutex::new(None),
                 residency: std::sync::OnceLock::new(),
             })
@@ -2299,6 +2326,7 @@ impl LayerKVPool {
                 inner: RwLock::new(PoolInner {
                     layers: Vec::new(),
                     num_blocks,
+                    last_grow_stats: (0, 0.0, 0.0, 0.0, 0),
                 }),
                 restore_staging: std::sync::Mutex::new(None),
                 residency: std::sync::OnceLock::new(),
@@ -2331,13 +2359,14 @@ impl LayerKVPool {
     /// Execute peak-bounded Metal layer resize batches for `grow_to` / `shrink_to`.
     ///
     /// Each batch allocates its replacement planes, encodes every staged layer's
-    /// plane copies (and zero-fill of newly added slots on grow) into ONE
-    /// `MTLCommandBuffer` + ONE `MTLBlitCommandEncoder`, waits for completion,
-    /// swaps residency in one `PoolResidency::swap` call, and drops the replaced
-    /// old layers before the next batch allocates. Because `batches` is planned
-    /// against [`sequential_resize_peak_bytes`], simultaneous live + staged bytes
-    /// never exceed `new_total + 1 * old_layer` (or `initial_total + new_layer`
-    /// on shrink).
+    /// plane copies into ONE `MTLCommandBuffer` + ONE `MTLBlitCommandEncoder`
+    /// (newly added slots on grow are already zero-initialized by Metal's
+    /// `newBufferWithLength:options:` standalone buffer allocation), waits for
+    /// completion, swaps residency in one `PoolResidency::swap` call, and drops
+    /// the replaced old layers before the next batch allocates. Because `batches`
+    /// is planned against [`sequential_resize_peak_bytes`], simultaneous live +
+    /// staged bytes never exceed `new_total + 1 * old_layer` (or
+    /// `initial_total + new_layer` on shrink).
     ///
     /// If a Metal allocation fails mid-batch while earlier layers in that batch
     /// are already staged, those staged layers are blitted and swapped first
@@ -2378,7 +2407,10 @@ impl LayerKVPool {
 
         let flush_staged = |inner: &mut PoolInner,
                             staged: &mut Vec<(usize, LayerPlanes)>,
-                            swapped: &mut bool|
+                            swapped: &mut bool,
+                            batch_count: &mut u32,
+                            copy_ms: &mut f64,
+                            sync_ms: &mut f64|
          -> Result<(), String> {
             if staged.is_empty() {
                 return Ok(());
@@ -2396,11 +2428,14 @@ impl LayerKVPool {
                     log.push((existing_bytes.saturating_add(staged_bytes), staged.len()));
                 }
             });
+            let copy_started = std::time::Instant::now();
             let Some(command_buffer) = state.command_queue.try_new_command_buffer() else {
+                *copy_ms += copy_started.elapsed().as_secs_f64() * 1000.0;
                 staged.clear();
                 return Err("Metal command queue returned no command buffer".to_string());
             };
             let Some(blit) = command_buffer.try_new_blit_command_encoder() else {
+                *copy_ms += copy_started.elapsed().as_secs_f64() * 1000.0;
                 staged.clear();
                 return Err("Metal command buffer returned no blit encoder".to_string());
             };
@@ -2417,14 +2452,20 @@ impl LayerKVPool {
                         blit.copy_from_buffer(from, 0, to, 0, len);
                     }
                 }
-                if op == ResizeOp::Grow {
-                    replacement.zero_from(&blit, bytes, copy_blocks);
-                }
+                // On grow, slots `copy_blocks..new_num_blocks` do not need an
+                // explicit blit zero-fill: `LayerPlanes::allocate` creates fresh
+                // standalone `MTLBuffer`s via `-[MTLDevice newBufferWithLength:options:]`,
+                // which Metal guarantees are zero-initialized (avoiding eager
+                // GPU page-faulting and multi-GiB DRAM zero-fill writes).
             }
             blit.end_encoding();
             command_buffer.commit();
+            *copy_ms += copy_started.elapsed().as_secs_f64() * 1000.0;
+            *batch_count = batch_count.saturating_add(1);
+            let sync_started = std::time::Instant::now();
             command_buffer.wait_until_completed();
             if let Err(err) = observe(&command_buffer, op_name) {
+                *sync_ms += sync_started.elapsed().as_secs_f64() * 1000.0;
                 staged.clear();
                 return Err(err);
             }
@@ -2435,6 +2476,7 @@ impl LayerKVPool {
             let new_refs: Vec<&LayerPlanes> =
                 staged.iter().map(|(_, replacement)| replacement).collect();
             self.swap_resident_batch(&old_refs, &new_refs);
+            *sync_ms += sync_started.elapsed().as_secs_f64() * 1000.0;
             for (layer, replacement) in staged.drain(..) {
                 inner.layers[layer] = replacement;
             }
@@ -2458,6 +2500,11 @@ impl LayerKVPool {
         let mut swapped = false;
         let mut single_layer_fallback = false;
         let mut outcome: Result<(), String> = Ok(());
+        let mut batch_count: u32 = 0;
+        let mut alloc_ms: f64 = 0.0;
+        let mut copy_ms: f64 = 0.0;
+        let mut sync_ms: f64 = 0.0;
+        let mut oom_retries: u64 = 0;
 
         'outer: for batch in batches {
             let mut staged: Vec<(usize, LayerPlanes)> = Vec::with_capacity(batch.len());
@@ -2465,22 +2512,43 @@ impl LayerKVPool {
                 #[cfg(any(test, feature = "test-hooks"))]
                 if op.injected_fail_layer() == Some(layer) {
                     let err = format!("{op_name}: injected failure at layer {layer}");
-                    if let Err(copy_err) = flush_staged(inner, &mut staged, &mut swapped) {
+                    if let Err(copy_err) = flush_staged(
+                        inner,
+                        &mut staged,
+                        &mut swapped,
+                        &mut batch_count,
+                        &mut copy_ms,
+                        &mut sync_ms,
+                    ) {
                         outcome = Err(copy_err);
                     } else {
                         outcome = Err(err);
                     }
                     break 'outer;
                 }
-                let allocated = match allocate_layer(layer) {
+                let alloc_started = std::time::Instant::now();
+                let first_attempt = allocate_layer(layer);
+                alloc_ms += alloc_started.elapsed().as_secs_f64() * 1000.0;
+                let allocated = match first_attempt {
                     Ok(planes) => planes,
                     Err(_) if !staged.is_empty() => {
-                        if let Err(copy_err) = flush_staged(inner, &mut staged, &mut swapped) {
+                        oom_retries = oom_retries.saturating_add(1);
+                        if let Err(copy_err) = flush_staged(
+                            inner,
+                            &mut staged,
+                            &mut swapped,
+                            &mut batch_count,
+                            &mut copy_ms,
+                            &mut sync_ms,
+                        ) {
                             outcome = Err(copy_err);
                             break 'outer;
                         }
                         single_layer_fallback = true;
-                        match allocate_layer(layer) {
+                        let retry_started = std::time::Instant::now();
+                        let retry_attempt = allocate_layer(layer);
+                        alloc_ms += retry_started.elapsed().as_secs_f64() * 1000.0;
+                        match retry_attempt {
                             Ok(planes) => planes,
                             Err(retry_err) => {
                                 outcome = Err(format!("{op_name}: layer {layer}: {retry_err}"));
@@ -2495,13 +2563,27 @@ impl LayerKVPool {
                 };
                 staged.push((layer, allocated));
                 if single_layer_fallback
-                    && let Err(copy_err) = flush_staged(inner, &mut staged, &mut swapped)
+                    && let Err(copy_err) = flush_staged(
+                        inner,
+                        &mut staged,
+                        &mut swapped,
+                        &mut batch_count,
+                        &mut copy_ms,
+                        &mut sync_ms,
+                    )
                 {
                     outcome = Err(copy_err);
                     break 'outer;
                 }
             }
-            if let Err(copy_err) = flush_staged(inner, &mut staged, &mut swapped) {
+            if let Err(copy_err) = flush_staged(
+                inner,
+                &mut staged,
+                &mut swapped,
+                &mut batch_count,
+                &mut copy_ms,
+                &mut sync_ms,
+            ) {
                 outcome = Err(copy_err);
                 break 'outer;
             }
@@ -2510,6 +2592,9 @@ impl LayerKVPool {
         if swapped {
             self.generation.fetch_add(1, Ordering::AcqRel);
         }
+        if op == ResizeOp::Grow {
+            inner.last_grow_stats = (batch_count, alloc_ms, copy_ms, sync_ms, oom_retries);
+        }
         outcome.map(|()| swapped)
     }
 
@@ -2517,12 +2602,12 @@ impl LayerKVPool {
     /// slots, preserving every byte of the existing blocks.
     ///
     /// In peak-bounded batches planned by [`plan_resize_batches`]: allocate the
-    /// batch's larger planes, blit each plane's old bytes to offset 0 (block `i`
-    /// stays at byte offset `i * block_bytes`) and zero-fill the newly added
-    /// slots in one command buffer, wait for the copy, swap the planes in and
-    /// drop the old ones, then move to the next batch. The peak never exceeds
-    /// the new pool plus one old layer (not old plus new). [`Self::generation`]
-    /// is bumped once per call that swapped any layer.
+    /// batch's larger planes (fresh standalone `MTLBuffer`s are zero-initialized
+    /// by Metal), blit each plane's old bytes to offset 0 (block `i` stays at
+    /// byte offset `i * block_bytes`) in one command buffer, wait for the copy,
+    /// swap the planes in and drop the old ones, then move to the next batch.
+    /// The peak never exceeds the new pool plus one old layer (not old plus
+    /// new). [`Self::generation`] is bumped once per call that swapped any layer.
     ///
     /// A failure part way returns `Err`: the layers already swapped hold the
     /// old bytes at the same offsets inside a larger buffer, and
@@ -5041,10 +5126,13 @@ impl LayerKVPool {
         if !is_metal_extraction_supported() {
             return Err("Metal GPU not available".to_string());
         }
-        let (layers, num_blocks) = {
-            let inner = self.inner_read();
-            (inner.layers.clone(), inner.num_blocks)
-        };
+        // Keep the pool read lock held across validation and the shared-memory
+        // host memcpy (or private-pool blit encoding/wait) without cloning
+        // `LayerPlanes`, so no cloned `MTL::Buffer` handles can outlive a
+        // concurrent `resize_metal_layers` swap.
+        let inner = self.inner_read();
+        let layers = &inner.layers;
+        let num_blocks = inner.num_blocks;
         if layers.is_empty() {
             return Err(
                 "LayerKVPool::read_block_all_layers_into: pool has zero layers".to_string(),
@@ -5103,6 +5191,8 @@ impl LayerKVPool {
         let layer_stride = key_bytes + value_bytes;
 
         if layers.iter().all(LayerPlanes::all_shared) {
+            // Canonical lock ordering (`inner_read()` -> `restore_staging`),
+            // matching `write_blocks_all_layers` and `write_block_all_layers`.
             let _copy_guard = self
                 .restore_staging
                 .lock()
@@ -5118,8 +5208,8 @@ impl LayerKVPool {
                     };
                     let offset = bytes.blob_offset(plane) as usize;
                     let len = bytes.of(plane) as usize;
-                    // SAFETY: the shared buffers are retained, their complete
-                    // slots were checked above, `dst.len()` matches
+                    // SAFETY: `inner_read()` pins the shared buffers, their
+                    // complete slots were checked above, `dst.len()` matches
                     // `num_layers * (key_bytes + value_bytes)`, and the
                     // completed-write/pin contract plus this transfer lease
                     // excludes mutation.
@@ -5137,10 +5227,11 @@ impl LayerKVPool {
 
         let (key_staging, value_staging) = self.blit_block_all_layers_to_staging(
             "LayerKVPool::read_block_all_layers_into",
-            &layers,
+            layers,
             block_id,
             &bytes,
         )?;
+        drop(inner);
 
         // SAFETY: the shared staging buffers are CPU-accessible now that the
         // blit has completed, they stay alive for this whole loop, and each
@@ -7870,6 +7961,7 @@ mod tests {
         check_residency(&pool);
 
         let unit = pool.layer_bytes_for(1).expect("unit bytes");
+        assert_eq!(pool.last_grow_stats(), (0, 0.0, 0.0, 0.0, 0));
 
         // 1. 2x grow (4 -> 8): batches [8, 4, 2, 1, 1], peak <= (16*8 + 4) * unit.
         let old_layers = pool.inner_read().layers.clone();
@@ -7877,6 +7969,14 @@ mod tests {
         assert!(res.expect("batched grow 4->8"));
         let batch_lens: Vec<usize> = log.iter().map(|&(_, n)| n).collect();
         assert_eq!(batch_lens, vec![8, 4, 2, 1, 1]);
+        let (grow1_batches, grow1_alloc_ms, grow1_copy_ms, grow1_sync_ms, grow1_oom_retries) =
+            pool.last_grow_stats();
+        assert_eq!(grow1_batches, 5);
+        assert_eq!(grow1_oom_retries, 0);
+        assert!(
+            grow1_alloc_ms >= 0.0 && grow1_copy_ms >= 0.0 && grow1_sync_ms >= 0.0,
+            "grow1 timings must be non-negative: ({grow1_alloc_ms}, {grow1_copy_ms}, {grow1_sync_ms})"
+        );
         let max_live = log.iter().map(|&(bytes, _)| bytes).max().unwrap();
         assert!(
             max_live <= (16 * 8 + 4) * unit,
@@ -7927,6 +8027,14 @@ mod tests {
         );
         assert_eq!(pool.num_blocks(), 16);
         assert_eq!(pool.generation(), 2);
+        let (grow2_batches, grow2_alloc_ms, grow2_copy_ms, grow2_sync_ms, grow2_oom_retries) =
+            pool.last_grow_stats();
+        assert_eq!(grow2_batches, batch_lens.len() as u32);
+        assert_eq!(grow2_oom_retries, 1);
+        assert!(
+            grow2_alloc_ms >= 0.0 && grow2_copy_ms >= 0.0 && grow2_sync_ms >= 0.0,
+            "grow2 timings must be non-negative: ({grow2_alloc_ms}, {grow2_copy_ms}, {grow2_sync_ms})"
+        );
         check_residency(&pool);
         for (b, seed) in seeds.iter().enumerate() {
             assert_eq!(
@@ -7954,6 +8062,10 @@ mod tests {
         );
         assert_eq!(pool.num_blocks(), 4);
         assert_eq!(pool.generation(), 3);
+        // Shrink must not overwrite the recorded `last_grow_stats`.
+        let (post_shrink_batches, _, _, _, post_shrink_oom_retries) = pool.last_grow_stats();
+        assert_eq!(post_shrink_batches, grow2_batches);
+        assert_eq!(post_shrink_oom_retries, 1);
         check_residency(&pool);
         for (b, seed) in seeds.iter().enumerate() {
             assert_eq!(

@@ -723,17 +723,66 @@ fn remove_block_file(state: &State, tier: &TestTier, prompt: &[u32], depth: usiz
     );
     let hex = keys[index].to_hex();
     let root = tier.tier.manager.root().to_path_buf();
-    let file = std::fs::read_dir(&root)
+    let files: Vec<_> = std::fs::read_dir(&root)
         .expect("the tier's root")
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.path())
-        .find(|path| {
-            path.file_name()
+        .collect();
+    if let Some(file) = files.iter().find(|path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(&hex))
+    }) {
+        std::fs::remove_file(file).expect("remove the block's file");
+    } else {
+        let target_key = keys[index].as_bytes();
+        let mut corrupted = 0usize;
+        for path in &files {
+            if path
+                .file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(&hex))
-        })
-        .expect("the block's file");
-    std::fs::remove_file(file).expect("remove the block's file");
+                .is_some_and(|name| name.ends_with(".coldseg"))
+            {
+                // In Segmented mode the manager holds an open `Arc<File>` on
+                // `.coldseg` segments, so unlinking alone keeps the inode
+                // readable via `pread`, and truncating triggers an I/O error
+                // without pruning the stale index entry. Corrupting ONLY the
+                // matching `MLXCREC1` record header for `keys[index]` keeps
+                // blocks `0..index` intact so partial-chain rollback is still
+                // exercised while the reader rejects block `index` and prunes
+                // its stale index entry on first miss.
+                use std::io::{Read, Seek, SeekFrom, Write};
+                let mut f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)
+                    .expect("open KV segment file");
+                let mut data = Vec::new();
+                f.read_to_end(&mut data).expect("read KV segment file");
+                let mut hit = false;
+                for off in (16_384..data.len()).step_by(16_384) {
+                    if off + 48 <= data.len()
+                        && &data[off..off + 8] == b"MLXCREC1"
+                        && &data[off + 16..off + 48] == target_key
+                    {
+                        data[off] ^= 0xFF;
+                        hit = true;
+                        corrupted += 1;
+                    }
+                }
+                if hit {
+                    f.seek(SeekFrom::Start(0)).expect("seek KV segment file");
+                    f.write_all(&data).expect("write corrupted KV segment file");
+                    f.sync_all().expect("sync corrupted KV segment file");
+                }
+            }
+        }
+        assert!(
+            corrupted > 0,
+            "expected per-object block file {hex} or matching .coldseg record in {}",
+            root.display()
+        );
+    }
 }
 
 /// Block 6 of y's chain (rows 96-111) is gone from the disk though

@@ -26,9 +26,9 @@
 //!    clean rollback when dropping an uncommitted `Verified::TreeMetal`.
 
 use super::single_pass_ckpt_tests::{
-    OPEN, argmax, build_metal_single_pass_fixture, build_metal_single_pass_mm_fixture,
-    encode_solid_png, f32s, finish_turn, greedy_steps, open_direct_metal_inner,
-    open_direct_metal_mm_inner, prompt_tokens, rel_l2, run_media_prefill,
+    OPEN, argmax, build_metal_single_pass_fixture, build_metal_single_pass_fixture_layers,
+    build_metal_single_pass_mm_fixture, encode_solid_png, f32s, finish_turn, greedy_steps,
+    open_direct_metal_inner, open_direct_metal_mm_inner, prompt_tokens, rel_l2, run_media_prefill,
 };
 use super::support::{TempDir, compact_35b_config};
 use mlx_core::array::{DType, MxArray};
@@ -36,7 +36,7 @@ use mlx_core::engine::backend::{
     ChatBackend, DsparkStepper, PagedBackend, TurnOutput, WholeTurnArgs,
 };
 use mlx_core::engine::dspark_turn::accept_dspark_proposal;
-use mlx_core::engine::hybrid_scheduler::HybridSchedulerBackend;
+use mlx_core::engine::hybrid_scheduler::{HybridSchedulerBackend, ScheduledPrefillPass};
 use mlx_core::engine::memory_plan::{ContextBounds, LanePlan, MemoryPlan, PoolPlan};
 use mlx_core::engine::params::extract_chat_params;
 use mlx_core::engine::plan::{
@@ -1956,6 +1956,7 @@ fn paged_create_enables_geometric_growth_and_steps_down_under_tight_probe() {
     let plan = PoolPlan {
         max_blocks,
         runway_blocks,
+        initial_blocks: runway_blocks,
         bytes_per_block: bpb,
         lane: LanePlan {
             window: ContextBounds {
@@ -2031,6 +2032,393 @@ fn paged_create_enables_geometric_growth_and_steps_down_under_tight_probe() {
         assert_eq!(adapter.block_capacity(), runway_blocks);
         assert_eq!(*recorded.lock().unwrap(), [max_blocks, extent * 3]);
     }
+}
+
+#[test]
+fn paged_create_scales_geometric_growth_step_cap_for_high_ram_pools() {
+    if !metal_ready() {
+        return;
+    }
+
+    const GIB: u64 = 1u64 << 30;
+    let mut c = compact_35b_config();
+    c.kv_format = KvFormat::Int8;
+    let probe_pool = paged::create_with_blocks(&c, 1, 1).unwrap();
+    let bpb = probe_pool.bytes_per_block().unwrap();
+    drop(probe_pool);
+
+    let extent = runway_pool_extent_blocks(bpb);
+    assert!(extent > 0);
+    // Keep physical initial allocation tiny (4 blocks) while testing large
+    // planned `max_blocks` budgets across `< 16 GiB`, `>= 16 GiB`, and `>= 32 GiB`.
+    let runway_blocks = 4u32;
+    let make_plan = |max_blocks: u32| PoolPlan {
+        max_blocks,
+        runway_blocks,
+        initial_blocks: runway_blocks,
+        bytes_per_block: bpb,
+        lane: LanePlan {
+            window: ContextBounds {
+                window: max_blocks.saturating_mul(32),
+                resident: max_blocks.saturating_mul(32),
+            },
+            lane_bytes: 0,
+            extent_pages: u64::from(extent),
+            capacity_pages: u64::from(max_blocks),
+            kv_bytes: u64::from(max_blocks).saturating_mul(bpb),
+            transient_bytes: 0,
+            minimum_bytes: u64::from(runway_blocks).saturating_mul(bpb),
+        },
+        lanes: 1,
+    };
+
+    let under_16g = u32::try_from((16 * GIB - 1) / bpb).unwrap();
+    let at_16g = u32::try_from((16 * GIB).div_ceil(bpb)).unwrap();
+    let under_32g = u32::try_from((32 * GIB - 1) / bpb).unwrap();
+    let at_32g = u32::try_from((32 * GIB).div_ceil(bpb)).unwrap();
+    assert!(under_16g > runway_blocks);
+    assert!(u64::from(under_16g) * bpb < 16 * GIB);
+    assert!(u64::from(at_16g) * bpb >= 16 * GIB && u64::from(at_16g) * bpb < 32 * GIB);
+    assert!(u64::from(under_32g) * bpb >= 16 * GIB && u64::from(under_32g) * bpb < 32 * GIB);
+    assert!(u64::from(at_32g) * bpb >= 32 * GIB);
+
+    for (label, max_blocks, expected_mult) in [
+        ("<16 GiB boundary", under_16g, 8u32),
+        (">=16 GiB boundary", at_16g, 16u32),
+        ("<32 GiB boundary", under_32g, 16u32),
+        (">=32 GiB boundary", at_32g, 32u32),
+    ] {
+        let plan = make_plan(max_blocks);
+        let adapter = paged::create(&c, &plan, u64::MAX).unwrap();
+        assert_eq!(adapter.block_capacity(), runway_blocks, "{label}");
+        assert_eq!(adapter.extent_growth_blocks(), Some(extent), "{label}");
+        assert_eq!(
+            adapter.pre_evict_growth_limit_blocks(),
+            Some(extent.saturating_mul(expected_mult)),
+            "{label}: expected {expected_mult} * extent geometric step cap"
+        );
+    }
+
+    let fixed_plan = make_plan(runway_blocks);
+    let fixed_adapter = paged::create(&c, &fixed_plan, u64::MAX).unwrap();
+    assert_eq!(fixed_adapter.pre_evict_growth_limit_blocks(), None);
+}
+
+#[test]
+fn paged_create_uses_initial_blocks_and_preserves_runway_shrink_floor() {
+    if !metal_ready() {
+        return;
+    }
+
+    let mut c = compact_35b_config();
+    c.kv_format = KvFormat::Int8;
+    let probe_pool = paged::create_with_blocks(&c, 1, 1).unwrap();
+    let bpb = probe_pool.bytes_per_block().unwrap();
+    drop(probe_pool);
+
+    let runway_blocks = 4u32;
+    let initial_blocks = 12u32;
+    let max_blocks = 32u32;
+    let plan = PoolPlan {
+        max_blocks,
+        runway_blocks,
+        initial_blocks,
+        bytes_per_block: bpb,
+        lane: LanePlan {
+            window: ContextBounds {
+                window: max_blocks.saturating_mul(32),
+                resident: max_blocks.saturating_mul(32),
+            },
+            lane_bytes: 0,
+            extent_pages: 4,
+            capacity_pages: u64::from(max_blocks),
+            kv_bytes: u64::from(max_blocks).saturating_mul(bpb),
+            transient_bytes: 0,
+            minimum_bytes: u64::from(runway_blocks).saturating_mul(bpb),
+        },
+        lanes: 1,
+    };
+
+    let mut adapter = paged::create(&c, &plan, u64::MAX).unwrap();
+    assert_eq!(
+        adapter.block_capacity(),
+        initial_blocks,
+        "paged::create must allocate PoolPlan::initial_blocks upfront"
+    );
+    assert_eq!(
+        adapter.block_telemetry().unwrap().max_total_blocks,
+        max_blocks
+    );
+
+    // Memory pressure must still be able to shrink free extents down to the
+    // minimum `runway_blocks` floor (not get stuck at `initial_blocks`).
+    let want = u64::from(initial_blocks - runway_blocks).saturating_mul(bpb);
+    let released = adapter.try_release_pool_extents(want, true);
+    assert!(
+        released >= want,
+        "expected release >= {want} bytes down to runway_blocks={runway_blocks}, got {released}"
+    );
+    assert_eq!(
+        adapter.block_capacity(),
+        runway_blocks,
+        "extent shrink must reach plan.runway_blocks after set_extent_runway_blocks"
+    );
+}
+
+#[test]
+fn prefill_slice_already_synchronized_latch_is_truthful_on_metal() {
+    if !metal_ready() {
+        return;
+    }
+
+    let _host = memory::scoped_fixture_host();
+    let (_dir, gguf_path) = build_metal_single_pass_fixture();
+    let mut inner = open_direct_metal_inner(&gguf_path, 256);
+    let stream = mlx_core::stream::Stream::default(mlx_core::stream::DeviceType::Gpu);
+
+    // Fresh `Inner` starts unsynchronized.
+    assert!(!inner.prefill_slice_already_synchronized());
+
+    // 1. Unbudgeted `run_scheduled_prefill_pass` dispatches through
+    //    `run_scheduled_prefill_slice` -> Metal `DirectIdentity` (`async_eval`),
+    //    which must NOT set the synchronized latch.
+    let tokens_a = prompt_tokens(64, 21);
+    inner.scheduled_turn_opened(1);
+    inner.activate_paged_seq(1).unwrap();
+    let prefix_a = inner
+        .prime_prefix_state(&tokens_a, false, 32, &[], 0)
+        .unwrap();
+    let direct_out = inner
+        .run_scheduled_prefill_pass(
+            1,
+            &tokens_a,
+            &prefix_a,
+            0,
+            tokens_a.len(),
+            stream,
+            true,
+            None,
+        )
+        .unwrap();
+    assert!(matches!(direct_out, ScheduledPrefillPass::Done(Some(_))));
+    assert!(
+        !inner.prefill_slice_already_synchronized(),
+        "Metal DirectIdentity slice uses async_eval and must not claim already synchronized"
+    );
+    inner.scheduled_turn_closed(1);
+    inner.release_scheduled_cache(1).unwrap();
+    inner.release_scheduled_recurrent_for(1);
+
+    // 2. Budgeted `run_scheduled_prefill_pass` runs `ResumablePrefill`:
+    //    `Paused` keeps the latch false; a non-prefix-publishing `Done` slice
+    //    (below `BLOCK_ROWS = 32` so `cell_from_caches` does not queue post-eval
+    //    async Metal work) sets it true; `scheduled_turn_closed` clears it.
+    let tokens_b = prompt_tokens(24, 42);
+    inner.scheduled_turn_opened(2);
+    inner.activate_paged_seq(2).unwrap();
+    let prefix_b = inner
+        .prime_prefix_state(&tokens_b, false, 32, &[], 0)
+        .unwrap();
+    let first_pass = inner
+        .run_scheduled_prefill_pass(
+            2,
+            &tokens_b,
+            &prefix_b,
+            0,
+            tokens_b.len(),
+            stream,
+            true,
+            Some(0.0001),
+        )
+        .unwrap();
+    assert!(
+        matches!(first_pass, ScheduledPrefillPass::Paused),
+        "tiny budget must pause on a full-attention boundary"
+    );
+    assert!(
+        !inner.prefill_slice_already_synchronized(),
+        "Paused ResumablePrefill pass must not claim synchronized"
+    );
+    loop {
+        inner.activate_paged_seq(2).unwrap();
+        match inner
+            .run_scheduled_prefill_pass(
+                2,
+                &tokens_b,
+                &prefix_b,
+                0,
+                tokens_b.len(),
+                stream,
+                false,
+                Some(0.0001),
+            )
+            .unwrap()
+        {
+            ScheduledPrefillPass::Paused => {
+                assert!(
+                    !inner.prefill_slice_already_synchronized(),
+                    "subsequent Paused pass must keep synchronized latch false"
+                );
+            }
+            ScheduledPrefillPass::Done(Some(_)) => break,
+            ScheduledPrefillPass::Done(None) => panic!("final resumable pass must yield logits"),
+        }
+    }
+    assert!(
+        inner.prefill_slice_already_synchronized(),
+        "completed Metal ResumablePrefill without post-eval async work must claim synchronized"
+    );
+    inner.scheduled_turn_closed(2);
+    assert!(
+        !inner.prefill_slice_already_synchronized(),
+        "scheduled_turn_closed must reset synchronized latch to false"
+    );
+    inner.release_scheduled_cache(2).unwrap();
+    inner.release_scheduled_recurrent_for(2);
+
+    // 3 & 4. A Metal `ResumablePrefill` slice that publishes a prefix point
+    //    queues `cell_from_caches` async Metal work AFTER `eval_arrays_with_context`,
+    //    so it must NOT claim `prefill_slice_already_synchronized()` — both on
+    //    first publication (turn 3) and on duplicate-lineage re-publication
+    //    (turn 4, primed concurrently at cached = 0 before turn 3 published,
+    //    where `store.insert` reuses the existing RAM entry without adding a
+    //    new store entry).
+    let mut tokens_c = prompt_tokens(76, 77);
+    let open = inner.prefix_states.open.clone();
+    tokens_c[64..64 + open.len()].copy_from_slice(&open);
+    inner.scheduled_turn_opened(3);
+    inner.activate_paged_seq(3).unwrap();
+    let prefix_c = inner
+        .prime_prefix_state(&tokens_c, true, 32, &[], 0)
+        .unwrap();
+    inner.scheduled_turn_opened(4);
+    inner.activate_paged_seq(4).unwrap();
+    let prefix_d = inner
+        .prime_prefix_state(&tokens_c, true, 32, &[], 0)
+        .unwrap();
+    let before_entries = inner.prefix_states.store.entries().count();
+    loop {
+        inner.activate_paged_seq(3).unwrap();
+        match inner
+            .run_scheduled_prefill_pass(
+                3,
+                &tokens_c,
+                &prefix_c,
+                0,
+                tokens_c.len(),
+                stream,
+                true,
+                Some(0.0001),
+            )
+            .unwrap()
+        {
+            ScheduledPrefillPass::Paused => {}
+            ScheduledPrefillPass::Done(Some(_)) => break,
+            ScheduledPrefillPass::Done(None) => panic!("final resumable pass must yield logits"),
+        }
+    }
+    let after_turn3_entries = inner.prefix_states.store.entries().count();
+    assert!(
+        after_turn3_entries > before_entries,
+        "turn 3 must publish a new prefix point"
+    );
+    assert!(
+        !inner.prefill_slice_already_synchronized(),
+        "Metal ResumablePrefill that publishes a prefix point after eval must not claim synchronized"
+    );
+    inner.scheduled_turn_closed(3);
+    inner.release_scheduled_cache(3).unwrap();
+    inner.release_scheduled_recurrent_for(3);
+
+    loop {
+        inner.activate_paged_seq(4).unwrap();
+        match inner
+            .run_scheduled_prefill_pass(
+                4,
+                &tokens_c,
+                &prefix_d,
+                0,
+                tokens_c.len(),
+                stream,
+                true,
+                Some(0.0001),
+            )
+            .unwrap()
+        {
+            ScheduledPrefillPass::Paused => {}
+            ScheduledPrefillPass::Done(Some(_)) => break,
+            ScheduledPrefillPass::Done(None) => panic!("final resumable pass must yield logits"),
+        }
+    }
+    assert_eq!(
+        inner.prefix_states.store.entries().count(),
+        after_turn3_entries,
+        "turn 4 must hit the duplicate-lineage reuse path in store.insert"
+    );
+    assert!(
+        !inner.prefill_slice_already_synchronized(),
+        "duplicate-lineage Metal ResumablePrefill republishing cell_from_caches must not claim synchronized"
+    );
+    inner.scheduled_turn_closed(4);
+    inner.release_scheduled_cache(4).unwrap();
+    inner.release_scheduled_recurrent_for(4);
+
+    // 5. Non-`DirectIdentity` Metal `ResumablePrefill` paused on a tiny budget
+    //    and resumed unbudgeted (`budget_ms = None`, so `prefill.rs` skips
+    //    `synchronize_gpu_streams_checked`) on the secondary `Stream::generation()`
+    //    GPU stream still runs a checked synchronize on `prefill_stream` and
+    //    cleanly sets the synchronized latch.
+    let mut non_direct = open_direct_metal_inner(&gguf_path, 256);
+    non_direct
+        .decoder
+        .weights
+        .set_direct_error_for_test(Some("force non-DirectIdentity path".into()));
+    assert!(non_direct.decoder.weights.direct_fill_pending());
+    let dedicated_stream = mlx_core::stream::Stream::generation();
+    let tokens_e = prompt_tokens(20, 99);
+    non_direct.scheduled_turn_opened(5);
+    non_direct.activate_paged_seq(5).unwrap();
+    let prefix_e = non_direct
+        .prime_prefix_state(&tokens_e, false, 32, &[], 0)
+        .unwrap();
+    let paused_e = non_direct
+        .run_scheduled_prefill_pass(
+            5,
+            &tokens_e,
+            &prefix_e,
+            0,
+            tokens_e.len(),
+            dedicated_stream,
+            true,
+            Some(0.0001),
+        )
+        .unwrap();
+    assert!(
+        matches!(paused_e, ScheduledPrefillPass::Paused),
+        "non-DirectIdentity Metal slice must pause on tiny budget"
+    );
+    assert!(!non_direct.prefill_slice_already_synchronized());
+    non_direct.activate_paged_seq(5).unwrap();
+    let resumed_e = non_direct
+        .run_scheduled_prefill_pass(
+            5,
+            &tokens_e,
+            &prefix_e,
+            0,
+            tokens_e.len(),
+            dedicated_stream,
+            false,
+            None,
+        )
+        .unwrap();
+    assert!(matches!(resumed_e, ScheduledPrefillPass::Done(Some(_))));
+    assert!(
+        non_direct.prefill_slice_already_synchronized(),
+        "unbudgeted non-DirectIdentity resume must checked-sync prefill_stream and set latch"
+    );
+    non_direct.scheduled_turn_closed(5);
+    non_direct.release_scheduled_cache(5).unwrap();
+    non_direct.release_scheduled_recurrent_for(5);
 }
 
 // ============================================================================
@@ -2735,6 +3123,7 @@ fn open_direct_metal_int8_inner(
     memory_plan.pool = Some(PoolPlan {
         max_blocks,
         runway_blocks: initial_blocks,
+        initial_blocks,
         bytes_per_block,
         lane: LanePlan {
             window: ContextBounds {
@@ -4318,4 +4707,225 @@ fn metal_tight_memory_plan_splits_multi_image_vision_microbatches_with_feature_p
         "tight vs ample multi-image prefill logits diverged: rel_l2={rel:.5e} max_abs={max_abs:.5e}"
     );
     assert_eq!(argmax(&tight_logits), argmax(&ample_logits));
+}
+
+#[test]
+fn resumable_prefill_predictive_pause_avoids_double_window_stall() {
+    // 1. Pure decision matrix for `Decoder::gpu_window_should_pause`:
+    //    - Unmeasured first window (`None`): pauses iff `elapsed >= threshold`.
+    assert!(!decoder::Decoder::gpu_window_should_pause(
+        5.0, None, 100.0, 100.0
+    ));
+    assert!(decoder::Decoder::gpu_window_should_pause(
+        100.0, None, 100.0, 100.0
+    ));
+    //    - Heavy 200K window (`80 ms` vs `100 ms` budget): `5 + 80 >= 75` pauses
+    //      immediately at Window 0 instead of deferring and building Window 1.
+    assert!(decoder::Decoder::gpu_window_should_pause(
+        5.0,
+        Some(80.0),
+        100.0,
+        100.0
+    ));
+    //    - Borderline `60 ms` window: `5 + 2*60 = 125 >= 100` avoids launching
+    //      a second overlapping window that would overshoot the 100 ms budget.
+    assert!(decoder::Decoder::gpu_window_should_pause(
+        5.0,
+        Some(60.0),
+        100.0,
+        100.0
+    ));
+    //    - Fast `30 ms` window: `5 + 30 < 75` and `5 + 60 < 100` overlaps W0+W1,
+    //      then at `35 ms` overlaps W2 (`35 + 30 < 75` and `35 + 60 < 100`),
+    //      then at `65 ms` pauses before W3 (`65 + 30 >= 75`).
+    assert!(!decoder::Decoder::gpu_window_should_pause(
+        5.0,
+        Some(30.0),
+        100.0,
+        100.0
+    ));
+    assert!(!decoder::Decoder::gpu_window_should_pause(
+        35.0,
+        Some(30.0),
+        100.0,
+        75.0
+    ));
+    assert!(decoder::Decoder::gpu_window_should_pause(
+        65.0,
+        Some(30.0),
+        100.0,
+        75.0
+    ));
+    //    - Unbudgeted / non-finite budgets never trigger predictive pause.
+    assert!(!decoder::Decoder::gpu_window_should_pause(
+        5.0,
+        Some(80.0),
+        0.0,
+        0.0
+    ));
+    assert!(!decoder::Decoder::gpu_window_should_pause(
+        5.0,
+        Some(80.0),
+        f64::INFINITY,
+        f64::INFINITY
+    ));
+
+    if !metal_ready() {
+        return;
+    }
+
+    // 2. End-to-end 12-layer Metal `ResumablePrefill`:
+    //    With `budget_ms = 50.0`, `window_layers = 4` (yield boundaries after
+    //    layers 3 and 7). After pausing at layer 4, injecting `last_window_ms = 45.0`
+    //    forces a single-window predictive pause at layer 8 (`elapsed + 45 >= 37.5`)
+    //    even though actual wall time is far below 50 ms — avoiding building
+    //    Window 2 (layers 8..12) and avoiding any `gpu_window_wait` double-blocking!
+    let _host = memory::scoped_fixture_host();
+    let (_dir, gguf_path) = build_metal_single_pass_fixture_layers(12);
+    let tokens = prompt_tokens(24, 31);
+    let stream = mlx_core::stream::Stream::default(mlx_core::stream::DeviceType::Gpu);
+
+    // Cold unbudgeted reference on the same 12-layer fixture.
+    let ref_logits = {
+        let mut ref_inner = open_direct_metal_inner(&gguf_path, 256);
+        ref_inner.scheduled_turn_opened(1);
+        ref_inner.activate_paged_seq(1).unwrap();
+        let prefix = ref_inner
+            .prime_prefix_state(&tokens, false, 32, &[], 0)
+            .unwrap();
+        match ref_inner
+            .run_scheduled_prefill_pass(1, &tokens, &prefix, 0, tokens.len(), stream, true, None)
+            .unwrap()
+        {
+            ScheduledPrefillPass::Done(Some(logits)) => f32s(&logits),
+            _ => panic!("expected Done(Some(logits)) on unbudgeted ref"),
+        }
+    };
+
+    let mut inner = open_direct_metal_inner(&gguf_path, 256);
+    inner.scheduled_turn_opened(1);
+    inner.activate_paged_seq(1).unwrap();
+    let prefix = inner
+        .prime_prefix_state(&tokens, false, 32, &[], 0)
+        .unwrap();
+
+    // Slice 1: tiny budget pauses at layer 4 and records a measured `last_window_ms`.
+    let slice1 = inner
+        .run_scheduled_prefill_pass(
+            1,
+            &tokens,
+            &prefix,
+            0,
+            tokens.len(),
+            stream,
+            true,
+            Some(0.0001),
+        )
+        .unwrap();
+    assert!(matches!(slice1, ScheduledPrefillPass::Paused));
+    {
+        let paused = inner
+            .prefill_runs
+            .get_mut(&1)
+            .expect("paused run must be stored after slice 1");
+        assert_eq!(paused.next_layer(), 4);
+        assert!(
+            paused
+                .last_window_ms()
+                .is_some_and(|w| w >= 0.0 && w.is_finite()),
+            "single-window pause must measure and record last_window_ms"
+        );
+        // Inject a heavy prior window duration (`45 ms` against `50 ms` budget)
+        // to force a predictive single-window pause on Slice 2.
+        paused.set_last_window_ms_for_test(Some(45.0));
+    }
+
+    // Slice 2: generous `50.0 ms` budget (much larger than actual ~1-5 ms wall time),
+    // yet `last_window_ms = 45.0` predicts overshoot (`elapsed + 45 >= 37.5`), so it
+    // MUST pause immediately at layer 8 with ONE `qwen4::prefill::pause` wait and
+    // ZERO `qwen4::prefill::gpu_window_wait` waits (no double-blocking!).
+    let _ = mlx_core::array::take_waited_evals();
+    inner.activate_paged_seq(1).unwrap();
+    let slice2 = inner
+        .run_scheduled_prefill_pass(
+            1,
+            &tokens,
+            &prefix,
+            0,
+            tokens.len(),
+            stream,
+            false,
+            Some(50.0),
+        )
+        .unwrap();
+    let waited = mlx_core::array::take_waited_evals();
+    assert!(
+        matches!(slice2, ScheduledPrefillPass::Paused),
+        "predictive pause must yield at layer 8 instead of building Window 2"
+    );
+    assert!(
+        !waited
+            .iter()
+            .any(|ctx| ctx == "qwen4::prefill::gpu_window_wait"),
+        "predictive single-window pause must not double-block with gpu_window_wait: {waited:?}"
+    );
+    assert_eq!(
+        waited
+            .iter()
+            .filter(|ctx| ctx.as_str() == "qwen4::prefill::pause")
+            .count(),
+        1,
+        "predictive single-window pause must perform exactly one pause flush wait: {waited:?}"
+    );
+    {
+        let paused = inner
+            .prefill_runs
+            .get(&1)
+            .expect("paused run must be stored after slice 2");
+        assert_eq!(
+            paused.next_layer(),
+            8,
+            "predictive pause must stop after Window 1 (layer 8) without building layers 8..12"
+        );
+        let measured = paused
+            .last_window_ms()
+            .expect("slice 2 must refresh last_window_ms with measured wall time");
+        assert!(
+            measured.is_finite() && (0.0..45.0).contains(&measured),
+            "last_window_ms must adapt downward from injected 45.0 ms to actual wall time (got {measured:.2} ms)"
+        );
+    }
+
+    // Slice 3: finish remaining layers 8..12 and verify numerical parity + sync latch.
+    inner.activate_paged_seq(1).unwrap();
+    let slice3 = inner
+        .run_scheduled_prefill_pass(
+            1,
+            &tokens,
+            &prefix,
+            0,
+            tokens.len(),
+            stream,
+            false,
+            Some(50.0),
+        )
+        .unwrap();
+    let logits = match slice3 {
+        ScheduledPrefillPass::Done(Some(logits)) => f32s(&logits),
+        _ => panic!("expected Done(Some(logits)) on slice 3"),
+    };
+    assert!(
+        inner.prefill_slice_already_synchronized(),
+        "completed ResumablePrefill slice without post-eval async work must set synchronized latch"
+    );
+    let (rel, max_abs) = rel_l2(&logits, &ref_logits);
+    assert!(
+        rel < 1e-3,
+        "predictive-pause resumable prefill logits diverged from cold reference: rel={rel:.5e} max_abs={max_abs:.5e}"
+    );
+    assert_eq!(argmax(&logits), argmax(&ref_logits));
+
+    inner.scheduled_turn_closed(1);
+    inner.release_scheduled_cache(1).unwrap();
+    inner.release_scheduled_recurrent_for(1);
 }

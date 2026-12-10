@@ -8,18 +8,22 @@
 use std::collections::HashSet;
 use std::fs::FileTimes;
 use std::io::Read;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use sha2::Digest;
 
-use super::source_reader::block_bound;
+use super::aligned_io;
+use super::segment;
+use super::source_reader::{SourceKvLookup, block_bound};
 use super::{
     ColdCacheBlock, ColdCacheFingerprint, ColdCacheKey, ColdCacheLayout, ColdCacheManager,
     ColdGroup, ColdSourceReader, ColdStateLabel, ColdStateLayout, Landed, MakeRoom, ObjectRead,
-    STATE_LABEL_HEADER_CAP, TrackedBlock, WriteJob, clear_entry, decode_block, entry_gone,
-    held_keys, hex_encode, object_file_name, read_state_header, state_checksum_prefix,
+    STATE_LABEL_HEADER_CAP, TrackedBlock, WriteJob, clear_key, clear_segment, decode_block,
+    decode_segment_record, entry_gone, held_keys, hex_encode, now_tick, object_file_name,
+    open_identity, read_state_header, state_checksum_prefix,
 };
 
 /// Bytes of a state payload checked per read.
@@ -50,29 +54,78 @@ impl ColdSourceReader {
         let Some(bound) = block_bound(expected) else {
             return ColdSourceBlock::Foreign;
         };
-        let file = match self
-            .root()
-            .open_existing(&object_file_name(&key, ColdGroup::Kv))
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return ColdSourceBlock::Absent;
+        match self.lookup_kv(&key) {
+            SourceKvLookup::Segment(rec) => {
+                if rec.payload_len > bound {
+                    return ColdSourceBlock::Foreign;
+                }
+                let Ok(slot_usize) = usize::try_from(rec.slot_bytes) else {
+                    return ColdSourceBlock::Foreign;
+                };
+                let file = match self.root().open_existing(&rec.file_name) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return ColdSourceBlock::Absent;
+                    }
+                    Err(_) => return ColdSourceBlock::Foreign,
+                };
+                let Ok(mut buf) = aligned_io::AlignedIoBuf::new(slot_usize) else {
+                    return ColdSourceBlock::Foreign;
+                };
+                if let Err(err) = aligned_io::pread_exact(
+                    &file,
+                    rec.offset,
+                    &mut buf.as_mut_slice()[..slot_usize],
+                ) {
+                    return if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                        ColdSourceBlock::Damaged
+                    } else {
+                        ColdSourceBlock::Foreign
+                    };
+                }
+                match decode_segment_record(
+                    &buf.as_slice()[..slot_usize],
+                    key,
+                    fingerprint,
+                    rec.payload_len,
+                    rec.slot_bytes,
+                ) {
+                    Ok(block) if block.layout == *expected => {
+                        ColdSourceBlock::Read(Box::new(block))
+                    }
+                    Ok(_) => ColdSourceBlock::Foreign,
+                    Err(_) => ColdSourceBlock::Damaged,
+                }
             }
-            Err(_) => return ColdSourceBlock::Foreign,
-        };
-        let mut bytes = Vec::new();
-        if file
-            .take(bound.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .is_err()
-            || bytes.len() as u64 > bound
-        {
-            return ColdSourceBlock::Foreign;
-        }
-        match decode_block(&bytes, key, fingerprint) {
-            Ok(block) if block.layout == *expected => ColdSourceBlock::Read(Box::new(block)),
-            Ok(_) => ColdSourceBlock::Foreign,
-            Err(_) => ColdSourceBlock::Damaged,
+            SourceKvLookup::Absent => ColdSourceBlock::Absent,
+            SourceKvLookup::PerObject => {
+                let file = match self
+                    .root()
+                    .open_existing(&object_file_name(&key, ColdGroup::Kv))
+                {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return ColdSourceBlock::Absent;
+                    }
+                    Err(_) => return ColdSourceBlock::Foreign,
+                };
+                let mut bytes = Vec::new();
+                if file
+                    .take(bound.saturating_add(1))
+                    .read_to_end(&mut bytes)
+                    .is_err()
+                    || bytes.len() as u64 > bound
+                {
+                    return ColdSourceBlock::Foreign;
+                }
+                match decode_block(&bytes, key, fingerprint) {
+                    Ok(block) if block.layout == *expected => {
+                        ColdSourceBlock::Read(Box::new(block))
+                    }
+                    Ok(_) => ColdSourceBlock::Foreign,
+                    Err(_) => ColdSourceBlock::Damaged,
+                }
+            }
         }
     }
 
@@ -80,6 +133,11 @@ impl ColdSourceReader {
     /// reader that changes it: only for an object whose rows another store
     /// holds. True when no object of that name is left.
     pub fn remove_moved(&self, key: ColdCacheKey, group: ColdGroup) -> bool {
+        if group == ColdGroup::Kv
+            && let Some(removed) = self.remove_moved_kv(key)
+        {
+            return removed;
+        }
         entry_gone(self.root().unlink(&object_file_name(&key, group)))
     }
 }
@@ -150,6 +208,69 @@ impl ColdCacheManager {
         touch: bool,
     ) -> Option<ColdCacheBlock> {
         let bound = block_bound(expected)?;
+        let seg_lookup = self.shared.index.lock().ok().and_then(|index| {
+            let entry = index.entries.get(&key)?;
+            if entry.group != ColdGroup::Kv {
+                return None;
+            }
+            let loc = entry.segment?;
+            let seg = index.segments.segments.get(&loc.seg_id)?;
+            Some((loc, Arc::clone(&seg.file)))
+        });
+        if let Some((loc, seg_file)) = seg_lookup {
+            if loc.payload_len > bound {
+                self.shared.stats.misses.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            let Ok(slot_usize) = usize::try_from(loc.slot_bytes) else {
+                self.shared.stats.misses.fetch_add(1, Ordering::Relaxed);
+                return None;
+            };
+            let Ok(mut buf) = aligned_io::AlignedIoBuf::new(slot_usize) else {
+                self.shared.stats.misses.fetch_add(1, Ordering::Relaxed);
+                return None;
+            };
+            let read_res = aligned_io::pread_exact(
+                &seg_file,
+                loc.offset,
+                &mut buf.as_mut_slice()[..slot_usize],
+            );
+            aligned_io::fadvise_dontneed(&seg_file, loc.offset, loc.slot_bytes);
+            if read_res.is_err() {
+                self.shared.stats.misses.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            let slice = &buf.as_slice()[..slot_usize];
+            match decode_segment_record(slice, key, fingerprint, loc.payload_len, loc.slot_bytes) {
+                Ok(block) if block.layout == *expected => {
+                    if touch {
+                        let touched = now_tick();
+                        if let Ok(mut index) = self.shared.index.lock() {
+                            if let Some(entry) = index.entries.get_mut(&key)
+                                && entry.segment == Some(loc)
+                            {
+                                entry.last_access = touched;
+                            }
+                            index.segments.touch_segment(loc.seg_id, touched);
+                        }
+                    }
+                    return Some(block);
+                }
+                Ok(_) => {
+                    self.shared.stats.misses.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                Err(_) => {
+                    self.shared.stats.misses.fetch_add(1, Ordering::Relaxed);
+                    self.shared
+                        .stats
+                        .corruptions
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.prune_corrupt_segment_key(key, loc);
+                    return None;
+                }
+            }
+        }
         self.load_object_with(key, ColdGroup::Kv, touch, |file| {
             let mut bytes = Vec::new();
             if file
@@ -241,19 +362,127 @@ impl ColdCacheManager {
     /// `modified` nanoseconds since the Unix epoch: an object moved from
     /// another store keeps its place in the eviction order.
     pub fn set_modified(&self, key: &ColdCacheKey, modified: u128) -> bool {
-        let Ok(mut index) = self.shared.index.lock() else {
-            return false;
-        };
-        let Some(entry) = index.entries.get_mut(key) else {
-            return false;
-        };
         let Ok(nanos) = u64::try_from(modified) else {
             return false;
         };
-        let Ok(file) = self.shared.root.open_existing(&entry.file_name) else {
+        let when = UNIX_EPOCH + Duration::from_nanos(nanos);
+        let normalized = when
+            .duration_since(UNIX_EPOCH)
+            .map_or(modified, |duration| duration.as_nanos());
+        let is_segmented = {
+            let Ok(index) = self.shared.index.lock() else {
+                return false;
+            };
+            let Some(entry) = index.entries.get(key) else {
+                return false;
+            };
+            entry.segment.is_some()
+        };
+        if is_segmented {
+            // Canonical lock order: `seg_append_mu -> index`. Serialize with
+            // segment appends / tombstone writes before rewriting the 16 KiB
+            // record header page on disk so `set_modified` survives restart
+            // (preserving moved-object eviction order across reopens).
+            let Ok(_append_guard) = self.shared.seg_append_mu.lock() else {
+                return false;
+            };
+            let Ok(mut index) = self.shared.index.lock() else {
+                return false;
+            };
+            let Some(loc) = index.entries.get(key).and_then(|entry| entry.segment) else {
+                return false;
+            };
+            let Some((seg_file_name, seg_id_opt)) = index
+                .segments
+                .segments
+                .get(&loc.seg_id)
+                .map(|seg| (seg.file_name.clone(), open_identity(&seg.file)))
+            else {
+                return false;
+            };
+            if index.segments.is_busy_active(loc.seg_id) {
+                return false;
+            }
+            // Refuse to rewrite the on-disk record timestamp whenever a
+            // surviving tombstone for `key` has `ts >= normalized` OR any
+            // earlier surviving duplicate data record for `key` exists on disk
+            // (so skewed clocks or backdating can never resurrect an obsolete
+            // copy or let an older tombstone suppress this live key).
+            let blocked_by_tombstone = index.segments.segments.values().any(|seg| {
+                seg.tombstone_ts
+                    .get(key)
+                    .is_some_and(|&ts| ts >= normalized)
+            });
+            let blocked_by_earlier_copy = index.segments.has_earlier_data_record(key, loc.seg_id);
+            if blocked_by_tombstone || blocked_by_earlier_copy {
+                return false;
+            }
+            let Ok(rw_file) = self.shared.root.open_existing_rw(&seg_file_name) else {
+                return false;
+            };
+            if seg_id_opt.is_some() && open_identity(&rw_file) != seg_id_opt {
+                return false;
+            }
+            let Ok(mut page) = aligned_io::AlignedIoBuf::new(aligned_io::IO_ALIGN) else {
+                return false;
+            };
+            if aligned_io::pread_exact(&rw_file, loc.offset, page.as_mut_slice()).is_err() {
+                return false;
+            }
+            let valid_target = segment::parse_record_header(page.as_slice()).is_some_and(|h| {
+                !h.is_tombstone
+                    && h.key == *key
+                    && h.payload_len == loc.payload_len
+                    && h.slot_bytes == loc.slot_bytes
+            });
+            if !valid_target
+                || !segment::rewrite_record_header_last_access(page.as_mut_slice(), normalized)
+            {
+                return false;
+            }
+            if aligned_io::pwrite_all(&rw_file, loc.offset, page.as_slice()).is_err() {
+                return false;
+            }
+            aligned_io::fadvise_dontneed(&rw_file, loc.offset, aligned_io::IO_ALIGN as u64);
+            if let Some(entry) = index.entries.get_mut(key) {
+                entry.last_access = normalized;
+            }
+            let live_max = index
+                .segments
+                .segments
+                .get(&loc.seg_id)
+                .map(|seg| {
+                    let entries_max = seg
+                        .live_keys
+                        .iter()
+                        .filter_map(|k| index.entries.get(k))
+                        .map(|e| e.last_access)
+                        .max()
+                        .unwrap_or(0);
+                    let tomb_max = seg.tombstone_ts.values().copied().max().unwrap_or(0);
+                    entries_max.max(tomb_max)
+                })
+                .unwrap_or(0);
+            if let Some(seg) = index.segments.segments.get_mut(&loc.seg_id)
+                && (!seg.live_keys.is_empty() || !seg.tombstone_ts.is_empty())
+            {
+                seg.max_last_access = live_max;
+            }
+            return true;
+        }
+        let Ok(mut index) = self.shared.index.lock() else {
             return false;
         };
-        let when = UNIX_EPOCH + Duration::from_nanos(nanos);
+        let Some(file_name) = index
+            .entries
+            .get(key)
+            .and_then(|entry| entry.segment.is_none().then(|| entry.file_name.clone()))
+        else {
+            return false;
+        };
+        let Ok(file) = self.shared.root.open_existing(&file_name) else {
+            return false;
+        };
         if file.set_times(FileTimes::new().set_modified(when)).is_err() {
             return false;
         }
@@ -261,9 +490,9 @@ impl ColdCacheManager {
         // On platforms whose filesystem timestamp resolution is coarser than
         // 1 ns (e.g. Windows NTFS 100 ns FILETIME), record the exact timestamp
         // that `when` carried to disk so in-memory ordering matches reopen.
-        entry.last_access = when
-            .duration_since(UNIX_EPOCH)
-            .map_or(modified, |duration| duration.as_nanos());
+        if let Some(entry) = index.entries.get_mut(key) {
+            entry.last_access = normalized;
+        }
         true
     }
 
@@ -285,46 +514,163 @@ impl ColdCacheManager {
         if fits(index.total_bytes) {
             return true;
         }
-        let held: HashSet<ColdCacheKey> = held_keys(&self.shared).into_iter().collect();
-        let mut older: Vec<(u128, ColdCacheKey, u64)> = index
+
+        let mut unclearable: HashSet<ColdCacheKey> = held_keys(&self.shared);
+        unclearable.extend(keep.iter().copied());
+        let mut unclearable_segs: HashSet<u64> = HashSet::new();
+
+        // Eligible standalone (per-object) entries: `last_access < older_than`
+        // and not kept/held.
+        let standalone_reclaimable: u64 = index
             .entries
             .iter()
             .filter(|&(key, entry)| {
-                entry.last_access < older_than && !keep.contains(key) && !held.contains(key)
+                entry.segment.is_none()
+                    && entry.last_access < older_than
+                    && !unclearable.contains(key)
             })
-            .map(|(key, entry)| (entry.last_access, *key, entry.size))
-            .collect();
-        let reclaimable = older
-            .iter()
-            .fold(0u64, |sum, &(_, _, size)| sum.saturating_add(size));
+            .fold(0u64, |sum, (_, entry)| sum.saturating_add(entry.size));
+
+        // Eligible `.coldseg` segments: not busy, and EVERY live key inside
+        // the segment is `< older_than` and not kept/held. Compute exact
+        // acyclic reclaimable bytes via topological peeling over
+        // `tombstone_deps` so a tombstone segment covering a pinned older
+        // segment (or a mutual cycle) is never counted as reclaimable.
+        let seg_is_eligible = |index: &super::CacheIndex,
+                               unclearable: &HashSet<ColdCacheKey>,
+                               seg: &super::segment::SegmentMeta| {
+            !index.segments.is_busy_active(seg.id)
+                && seg.live_keys.iter().all(|k| {
+                    !unclearable.contains(k)
+                        && index
+                            .entries
+                            .get(k)
+                            .is_none_or(|entry| entry.last_access < older_than)
+                })
+        };
+
+        let seg_reclaimable: u64 = if index.segments.segments.is_empty() {
+            0
+        } else {
+            let mut peeled: HashSet<u64> = HashSet::new();
+            loop {
+                let mut added = false;
+                for seg in index.segments.segments.values() {
+                    if peeled.contains(&seg.id) || !seg_is_eligible(&index, &unclearable, seg) {
+                        continue;
+                    }
+                    let deps_clear = seg.tombstone_deps.iter().all(|dep| {
+                        *dep == seg.id
+                            || !index.segments.segments.contains_key(dep)
+                            || peeled.contains(dep)
+                    });
+                    if deps_clear {
+                        peeled.insert(seg.id);
+                        added = true;
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
+            peeled
+                .iter()
+                .filter_map(|id| index.segments.segments.get(id))
+                .fold(0u64, |sum, seg| sum.saturating_add(seg.write_cursor))
+        };
+
+        let reclaimable = standalone_reclaimable.saturating_add(seg_reclaimable);
         if !fits(index.total_bytes.saturating_sub(reclaimable)) {
             return false;
         }
-        older.sort_unstable_by_key(|&(used, key, _)| (used, *key.as_bytes()));
-        for (_, key, _) in older {
-            if fits(index.total_bytes) {
-                break;
-            }
-            let Some(name) = index.entries.get(&key).map(|entry| entry.file_name.clone()) else {
+
+        while !fits(index.total_bytes) {
+            // Reap eligible dead segments (0 live keys, no surviving
+            // `tombstone_deps`) first so we never evict live data unnecessarily.
+            if let Some(dead_id) = index
+                .segments
+                .segments
+                .values()
+                .find(|seg| {
+                    seg.live_keys.is_empty()
+                        && !unclearable_segs.contains(&seg.id)
+                        && !index.segments.is_busy_active(seg.id)
+                        && !seg.has_live_tombstone_deps(&index.segments.segments)
+                })
+                .map(|seg| seg.id)
+            {
+                let _ = clear_segment(
+                    &self.shared,
+                    &mut index,
+                    &mut unclearable,
+                    &mut unclearable_segs,
+                    dead_id,
+                );
                 continue;
-            };
-            let cleared = match self.shared.root.stat_identity(&name) {
-                Some((_, kind)) => clear_entry(&self.shared.root, &name, kind),
-                None => entry_gone(self.shared.root.unlink(&name)),
-            };
-            if !cleared {
-                continue;
             }
-            if let Some(entry) = index.entries.remove(&key) {
-                index.total_bytes = index.total_bytes.saturating_sub(entry.size);
-                self.shared.stats.evictions.fetch_add(1, Ordering::Relaxed);
-                if entry.group == ColdGroup::DFlash2State
-                    && let Ok(mut evicted) = self.shared.evicted.lock()
-                {
-                    evicted.push(key);
+
+            let oldest_standalone = index
+                .entries
+                .iter()
+                .filter(|&(key, entry)| {
+                    entry.segment.is_none()
+                        && entry.last_access < older_than
+                        && !unclearable.contains(key)
+                })
+                .min_by_key(|&(key, entry)| (entry.last_access, *key.as_bytes()))
+                .map(|(&key, entry)| (key, entry.last_access));
+
+            let oldest_segment = index
+                .segments
+                .segments
+                .values()
+                .filter(|seg| {
+                    !unclearable_segs.contains(&seg.id)
+                        && seg_is_eligible(&index, &unclearable, seg)
+                        && !seg.has_live_tombstone_deps(&index.segments.segments)
+                })
+                .map(|seg| {
+                    let seg_ts = seg
+                        .live_keys
+                        .iter()
+                        .filter_map(|k| index.entries.get(k))
+                        .map(|e| e.last_access)
+                        .max()
+                        .unwrap_or(seg.max_last_access);
+                    (seg.id, seg_ts)
+                })
+                .min_by_key(|&(id, ts)| (ts, id));
+
+            match (oldest_standalone, oldest_segment) {
+                (Some((key, leg_ts)), Some((seg_id, seg_ts))) => {
+                    if leg_ts <= seg_ts {
+                        let _ = clear_key(&self.shared, &mut index, &mut unclearable, key);
+                    } else {
+                        let _ = clear_segment(
+                            &self.shared,
+                            &mut index,
+                            &mut unclearable,
+                            &mut unclearable_segs,
+                            seg_id,
+                        );
+                    }
                 }
+                (Some((key, _)), None) => {
+                    let _ = clear_key(&self.shared, &mut index, &mut unclearable, key);
+                }
+                (None, Some((seg_id, _))) => {
+                    let _ = clear_segment(
+                        &self.shared,
+                        &mut index,
+                        &mut unclearable,
+                        &mut unclearable_segs,
+                        seg_id,
+                    );
+                }
+                (None, None) => break,
             }
         }
+
         fits(index.total_bytes)
     }
 

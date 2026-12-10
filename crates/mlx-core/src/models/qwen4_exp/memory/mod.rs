@@ -113,7 +113,8 @@ pub fn ignores_other_apps_host_memory() -> bool {
     cfg!(target_os = "macos") && crate::accelerator::host_has_metal()
 }
 
-/// Our own process's active + freelist MLX memory plus registered KV pools.
+/// Our own process's active + freelist MLX memory plus registered pools
+/// (KV pools and, on unified memory, host-pinned PLE buffers via `register_host_pool`).
 pub(super) fn self_mlx_memory_bytes() -> u64 {
     let active = crate::array::memory::get_active_memory().max(0.0) as u64;
     let cache = crate::array::memory::get_cache_memory().max(0.0) as u64;
@@ -121,7 +122,8 @@ pub(super) fn self_mlx_memory_bytes() -> u64 {
     active.saturating_add(cache).saturating_add(pools)
 }
 
-/// Our own process's live (non-freelist) MLX active memory plus registered KV pools.
+/// Our own process's live (non-freelist) MLX active memory plus registered pools
+/// (KV pools and, on unified memory, host-pinned PLE buffers via `register_host_pool`).
 pub(super) fn self_active_and_pool_bytes() -> u64 {
     let active = crate::array::memory::get_active_memory().max(0.0) as u64;
     let pools = crate::cache_limit::coordinator().registered_pool_bytes();
@@ -131,10 +133,25 @@ pub(super) fn self_active_and_pool_bytes() -> u64 {
 fn admit_self_budget(bytes: u64, label: &str) -> Result<()> {
     let host = host_memory()?;
     let budget = host.physical.saturating_sub(DIRECT_MARGIN);
+    // Unified-memory pinned PLE buffers are already accounted inside
+    // `coordinator().registered_pool_bytes()` via `register_host_pool`.
     let mut own = self_mlx_memory_bytes();
-    if own.saturating_add(bytes) > budget && crate::array::memory::get_cache_memory() > 0.0 {
-        crate::array::memory::clear_cache();
-        own = self_mlx_memory_bytes();
+    if own.saturating_add(bytes) > budget {
+        let cache = crate::array::memory::cache_memory_bytes();
+        if cache > 0 {
+            let shortfall = own.saturating_add(bytes).saturating_sub(budget);
+            if shortfall >= cache || crate::accelerator::cuda_ops_available() {
+                crate::array::memory::clear_cache();
+            } else {
+                crate::array::memory::trim_cache(cache.saturating_sub(shortfall));
+            }
+            own = self_mlx_memory_bytes();
+            if own.saturating_add(bytes) > budget && crate::array::memory::cache_memory_bytes() > 0
+            {
+                crate::array::memory::clear_cache();
+                own = self_mlx_memory_bytes();
+            }
+        }
     }
     if own.saturating_add(bytes) > budget {
         let headroom = budget.saturating_sub(own);
@@ -376,15 +393,27 @@ pub fn admit(bytes: u64) -> Result<()> {
     let physical = physical_memory()?;
     let ceiling = physical.saturating_mul(3) / 4;
     let reserve = system_reserve(physical);
-    if bytes <= ceiling
-        && !fits_with_headroom(bytes, available, reserve)
-        && crate::array::memory::get_cache_memory() > 0.0
-    {
-        // Unused allocator buffers must not turn an otherwise admissible SSD
-        // read into a failed turn. Reclaim only the freelist, then obtain fresh
-        // pressure/headroom evidence and apply exactly the same safety limits.
-        crate::array::memory::clear_cache();
-        available = available_memory()?;
+    if bytes <= ceiling && !fits_with_headroom(bytes, available, reserve) {
+        let cache = crate::array::memory::cache_memory_bytes();
+        if cache > 0 {
+            // Unused allocator buffers must not turn an otherwise admissible SSD
+            // read into a failed turn. Reclaim only the shortfall from the
+            // freelist first (falling back to a full clear if needed), then
+            // obtain fresh pressure/headroom evidence and apply the same limits.
+            let shortfall = bytes.saturating_add(reserve).saturating_sub(available);
+            if shortfall >= cache || crate::accelerator::cuda_ops_available() {
+                crate::array::memory::clear_cache();
+            } else {
+                crate::array::memory::trim_cache(cache.saturating_sub(shortfall));
+            }
+            available = available_memory()?;
+            if !fits_with_headroom(bytes, available, reserve)
+                && crate::array::memory::cache_memory_bytes() > 0
+            {
+                crate::array::memory::clear_cache();
+                available = available_memory()?;
+            }
+        }
     }
     if bytes > ceiling || !fits_with_headroom(bytes, available, reserve) {
         return Err(Error::from_reason(format!(
@@ -433,14 +462,13 @@ pub fn workspace_cache_bytes(physical: Option<u64>) -> u64 {
 pub(super) fn maintain_freelist(physical: Option<u64>) {
     // On CUDA, `clear_cache()` calls `cudaStreamSynchronize + cudaMemPoolTrimTo(0)`
     // (~70 ms stall per hit), while MLX's CudaAllocator already bounds its pool
-    // automatically on allocation pressure. Keep Metal's wired freelist trim untouched.
+    // automatically on allocation pressure. On Metal, soft-trim LRU buffers
+    // to 75% of the workspace limit instead of nuking the warm working set.
     if crate::accelerator::cuda_ops_available() {
         return;
     }
     let limit = workspace_cache_bytes(physical);
-    if crate::array::memory::get_cache_memory() > limit as f64 {
-        crate::array::memory::clear_cache();
-    }
+    crate::array::memory::trim_cache_if_above(limit, limit.saturating_mul(3) / 4);
 }
 
 pub fn check_growth_headroom(direct_gate: bool) -> Result<()> {

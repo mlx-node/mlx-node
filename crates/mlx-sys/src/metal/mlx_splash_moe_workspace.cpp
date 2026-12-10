@@ -63,22 +63,25 @@ void trace_workspace(Stream stream, metal::CommandEncoder &encoder,
 template <typename Retain>
 const std::vector<array> *
 acquire(Stream stream, metal::CommandEncoder &encoder, uint64_t identity,
-        const std::vector<Spec> &specs, Retain &&retain,
+        const Spec *specs, size_t spec_count, Retain &&retain,
         size_t max_bytes = size_t(8) << 20) {
   auto &entries = pool();
-  if (entries.find(stream) == entries.end()) {
+  auto existing = entries.find(stream);
+  if (existing == entries.end()) {
     // Stream indices are never reused: each first acquisition bounds stale
     // profiles left by ordinary clear_streams() before adding a new one.
     reap_destroyed(entries);
+    existing = entries.find(stream);
   }
-  auto existing = entries.find(stream);
-  if (identity == 0 || specs.empty() || specs.size() > 16 ||
+  if (identity == 0 || specs == nullptr || spec_count == 0 ||
+      spec_count > 16 ||
       (existing != entries.end() && existing->second.identity != identity)) {
     return nullptr;
   }
 
   size_t total = 0;
-  for (const auto &spec : specs) {
+  for (size_t i = 0; i < spec_count; ++i) {
+    const auto &spec = specs[i];
     const size_t itemsize = size_of(spec.dtype);
     if (!itemsize)
       return nullptr;
@@ -96,21 +99,22 @@ acquire(Stream stream, metal::CommandEncoder &encoder, uint64_t identity,
 
   if (existing != entries.end()) {
     const auto &slots = existing->second.owner.inputs();
-    if (slots.size() != specs.size())
+    if (slots.size() != spec_count)
       return nullptr;
-    for (size_t i = 0; i < specs.size(); ++i) {
+    for (size_t i = 0; i < spec_count; ++i) {
       if (slots[i].shape() != specs[i].shape ||
           slots[i].dtype() != specs[i].dtype)
         return nullptr;
     }
     retain(encoder, existing->second.owner);
-    trace_workspace(stream, encoder, identity, specs.size(), total, true);
+    trace_workspace(stream, encoder, identity, spec_count, total, true);
     return &slots;
   }
 
   std::vector<array> prepared;
-  prepared.reserve(specs.size());
-  for (const auto &spec : specs) {
+  prepared.reserve(spec_count);
+  for (size_t i = 0; i < spec_count; ++i) {
+    const auto &spec = specs[i];
     prepared.emplace_back(spec.shape, spec.dtype, nullptr,
                           std::vector<array>{});
     prepared.back().set_data(allocator::malloc(prepared.back().nbytes()));
@@ -122,7 +126,7 @@ acquire(Stream stream, metal::CommandEncoder &encoder, uint64_t identity,
   auto inserted = entries.emplace(stream, Entry(identity, std::move(owner)));
   if (!inserted.second)
     throw std::runtime_error("persistent workspace publication race");
-  trace_workspace(stream, encoder, identity, specs.size(), total, false);
+  trace_workspace(stream, encoder, identity, spec_count, total, false);
   return &inserted.first->second.owner.inputs();
 }
 
@@ -131,8 +135,9 @@ acquire(Stream stream, metal::CommandEncoder &encoder, uint64_t identity,
 const std::vector<array> *try_workspace(Stream stream,
                                         metal::CommandEncoder &encoder,
                                         uint64_t identity,
-                                        const std::vector<Spec> &specs) {
-  return acquire(stream, encoder, identity, specs,
+                                        const Spec *specs,
+                                        size_t spec_count) {
+  return acquire(stream, encoder, identity, specs, spec_count,
                  [](metal::CommandEncoder &enc, const array &owner) {
                    enc.retain_inputs(owner);
                  });
@@ -141,9 +146,10 @@ const std::vector<array> *try_workspace(Stream stream,
 const std::vector<array> *try_workspace_capped(Stream stream,
                                                metal::CommandEncoder &encoder,
                                                uint64_t identity,
-                                               const std::vector<Spec> &specs,
+                                               const Spec *specs,
+                                               size_t spec_count,
                                                size_t max_bytes) {
-  return acquire(stream, encoder, identity, specs,
+  return acquire(stream, encoder, identity, specs, spec_count,
                  [](metal::CommandEncoder &enc, const array &owner) {
                    enc.retain_inputs(owner);
                  },
@@ -175,7 +181,8 @@ const std::vector<array> *
 try_workspace_with_retention(Stream stream, metal::CommandEncoder &encoder,
                              uint64_t identity, const std::vector<Spec> &specs,
                              Retention retention) {
-  return acquire(stream, encoder, identity, specs, std::move(retention));
+  return acquire(stream, encoder, identity, specs.data(), specs.size(),
+                 std::move(retention));
 }
 
 bool has_profile(Stream stream) {

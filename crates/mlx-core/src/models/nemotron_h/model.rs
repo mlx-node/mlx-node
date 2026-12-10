@@ -1007,7 +1007,11 @@ impl NemotronHInner {
                     c.collect_arrays(&mut refs);
                 }
                 MxArray::eval_arrays(&refs)?;
-                crate::array::clear_cache();
+                if crate::accelerator::cuda_ops_available() {
+                    crate::array::clear_cache();
+                } else {
+                    crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
+                }
             }
         }
         out.ok_or_else(|| Error::from_reason("chunked_prefill_seeding_mtp produced no chunks"))

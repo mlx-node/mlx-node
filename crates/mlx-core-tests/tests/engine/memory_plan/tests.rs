@@ -1057,3 +1057,244 @@ fn int8_block_bytes_match_the_memory_plan() {
     let (_, pages) = int8_layout().capacity_of(5_051 * MIB);
     assert_eq!(pages, 4_864);
 }
+
+/// On a 64 GiB Mac (~48 GiB Metal working set) with ample pool capacity,
+/// `initial_blocks` scales up to 1,024 aligned blocks while `runway_blocks`
+/// stays at the minimum shrink floor; lowering `--max-memory` below 44 GiB
+/// keeps `initial_blocks` at the base runway.
+#[test]
+fn high_ram_64g_scales_initial_runway_unless_max_memory_caps_it() {
+    use mlx_core::models::qwen4_exp::{flash_next_config, prefill_scratch, row_state_bytes};
+    let c = flash_next_config();
+    let transient = |window: u32| prefill_scratch(&c, 1024, window as usize);
+    let make_pool = || flash_next_pool(&transient, row_state_bytes(&c), false, &|_| 0);
+    let make_footprint = |working_set: u64, max_memory: Option<u64>| MemoryFootprint {
+        staging_bytes: 0,
+        ..footprint(working_set, FLASH_NEXT_LOADED, max_memory)
+    };
+
+    // 48 GiB working set (~64 GiB Mac): Flash Next layout (32-page alignment,
+    // 96-page base runway) scales `initial_blocks` up to 1,024 while keeping
+    // `runway_blocks` (minimum shrink/restore floor) at 96.
+    let scaled = MemoryPlan::evaluate(make_footprint(48 * GIB, None), Some(make_pool()))
+        .expect("64 GiB plan")
+        .pool
+        .expect("pool");
+    assert_eq!(scaled.runway_blocks, 96);
+    assert_eq!(scaled.initial_blocks, 1_024);
+    assert_eq!(
+        u64::from(scaled.initial_blocks) % flash_next_layout().extent_alignment_pages(),
+        0
+    );
+
+    // Lowering `--max-memory` to 24 GiB drops the effective working set below
+    // 44 GiB and keeps both `runway_blocks` and `initial_blocks` at 96.
+    let capped = MemoryPlan::evaluate(make_footprint(48 * GIB, Some(24 * GIB)), Some(make_pool()))
+        .expect("capped 64 GiB plan")
+        .pool
+        .expect("pool");
+    assert_eq!(capped.runway_blocks, 96);
+    assert_eq!(capped.initial_blocks, 96);
+
+    // Threshold boundary: 44 GiB - 1 keeps base runway; 44 GiB scales `initial_blocks` to 1,024.
+    let below = qwen38_plan(footprint(44 * GIB - 1, M3_PRO_ACTIVE, None), None)
+        .expect("below 44 GiB")
+        .pool
+        .expect("pool");
+    assert_eq!(below.runway_blocks, QWEN38_RUNWAY_BLOCKS);
+    assert_eq!(below.initial_blocks, QWEN38_RUNWAY_BLOCKS);
+    let at = qwen38_plan(footprint(44 * GIB, M3_PRO_ACTIVE, None), None)
+        .expect("at 44 GiB")
+        .pool
+        .expect("pool");
+    assert_eq!(at.runway_blocks, QWEN38_RUNWAY_BLOCKS);
+    assert_eq!(at.initial_blocks, 1_024);
+}
+
+/// On a 128 GiB Mac (~96 GiB Metal working set), `initial_blocks` scales up
+/// to a byte-bounded ~3 GiB target (aligned down) while `runway_blocks` stays
+/// at the minimum shrink floor, clamps to `max_blocks / 4` (aligned down) under
+/// a tight dynamic budget, and stays at the base runway when `explicit_mib` is
+/// set.
+#[test]
+fn high_ram_128g_scales_initial_runway_with_cap_alignment_and_explicit_mib() {
+    use mlx_core::models::qwen4_exp::{flash_next_config, prefill_scratch, row_state_bytes};
+    let c = flash_next_config();
+    let transient = |window: u32| prefill_scratch(&c, 1024, window as usize);
+    let make_pool = || flash_next_pool(&transient, row_state_bytes(&c), false, &|_| 0);
+    let make_footprint = |working_set: u64, active: u64| MemoryFootprint {
+        staging_bytes: 0,
+        ..footprint(working_set, active, None)
+    };
+
+    // 96 GiB working set (~128 GiB Mac) with large max_blocks scales
+    // `initial_blocks` up to the byte-bounded ~3 GiB target for 811,008-byte
+    // Flash Next pages (3,971 -> 3,968 aligned to 32 pages) while keeping
+    // `runway_blocks` at 96.
+    let scaled = MemoryPlan::evaluate(
+        make_footprint(96 * GIB, FLASH_NEXT_LOADED),
+        Some(make_pool()),
+    )
+    .expect("128 GiB plan")
+    .pool
+    .expect("pool");
+    assert_eq!(scaled.runway_blocks, 96);
+    assert_eq!(scaled.initial_blocks, 3_968);
+    assert!(u64::from(scaled.initial_blocks) * scaled.bytes_per_block <= 3 * GIB);
+    assert_eq!(
+        u64::from(scaled.initial_blocks) % flash_next_layout().extent_alignment_pages(),
+        0
+    );
+
+    // Threshold boundary: 96 GiB - 1 keeps the 96 GiB-host 2,048 target;
+    // 72 GiB - 1 targets 1,024; 72 GiB targets 2,048.
+    let below_96 = MemoryPlan::evaluate(
+        make_footprint(96 * GIB - 1, FLASH_NEXT_LOADED),
+        Some(make_pool()),
+    )
+    .expect("below 96 GiB")
+    .pool
+    .expect("pool");
+    assert_eq!(below_96.runway_blocks, 96);
+    assert_eq!(below_96.initial_blocks, 2_048);
+
+    let below_72 = qwen38_plan(footprint(72 * GIB - 1, M3_PRO_ACTIVE, None), None)
+        .expect("below 72 GiB")
+        .pool
+        .expect("pool");
+    assert_eq!(below_72.runway_blocks, QWEN38_RUNWAY_BLOCKS);
+    assert_eq!(below_72.initial_blocks, 1_024);
+    let at_72 = qwen38_plan(footprint(72 * GIB, M3_PRO_ACTIVE, None), None)
+        .expect("at 72 GiB")
+        .pool
+        .expect("pool");
+    assert_eq!(at_72.runway_blocks, QWEN38_RUNWAY_BLOCKS);
+    assert_eq!(at_72.initial_blocks, 2_048);
+
+    // Tight dynamic budget (4,468,093,952 bytes -> max_blocks = 2,080 < 12,288,
+    // cap = max_blocks / 4 = 520, aligned down to 32-page alignment = 512).
+    let hard = hard_budget_bytes(96 * GIB, None, Margin::Unguarded);
+    let tight_dynamic = 4_468_093_952;
+    let tight_active =
+        hard - PIPELINE_RESERVE_BYTES - RUNTIME_OVERHEAD_RESERVE_BYTES - tight_dynamic;
+    let tight = MemoryPlan::evaluate(make_footprint(96 * GIB, tight_active), Some(make_pool()))
+        .expect("tight 128 GiB plan")
+        .pool
+        .expect("pool");
+    assert_eq!(tight.max_blocks, 2_080);
+    assert_eq!(tight.runway_blocks, 96);
+    assert_eq!(tight.initial_blocks, 512);
+    assert!(tight.initial_blocks <= tight.max_blocks / 4);
+    assert_eq!(
+        u64::from(tight.initial_blocks) % flash_next_layout().extent_alignment_pages(),
+        0
+    );
+
+    // Explicit `paged_cache_memory_mb` never inflates `initial_blocks`.
+    let explicit = qwen38_plan(footprint(96 * GIB, M3_PRO_ACTIVE, None), Some(16_384))
+        .expect("explicit mib on 128 GiB")
+        .pool
+        .expect("pool");
+    assert_eq!(explicit.max_blocks, 16_384);
+    assert_eq!(explicit.runway_blocks, QWEN38_RUNWAY_BLOCKS);
+    assert_eq!(explicit.initial_blocks, QWEN38_RUNWAY_BLOCKS);
+}
+
+/// On `>= 96 GiB` working sets, byte-bounded upfront pool scaling caps dense
+/// models with large `bytes_per_block` at 2,048 blocks, scales hybrid
+/// low-`bytes_per_block` models (e.g. 10 full-attention int8 layers) up to the
+/// ~3 GiB / 8,192-block target when `max_blocks >= 12,288`, and keeps tight
+/// pools (`max_blocks < 12,288`) bounded to `<= max_blocks / 4`.
+#[test]
+fn high_ram_128g_byte_bounded_scaling_for_hybrid_vs_dense_models() {
+    let zero_fn = |_: u32| 0u64;
+    let make_footprint = |working_set: u64, active: u64| MemoryFootprint {
+        staging_bytes: 0,
+        ..footprint(working_set, active, None)
+    };
+    let hard_96 = hard_budget_bytes(96 * GIB, None, Margin::Unguarded);
+
+    // 1. Dense model with large per-block KV (32 full-attention bf16 layers,
+    //    4 MiB/page) stays bounded at 2,048 blocks on 96 GiB working set.
+    let dense_layout = KvLayout::of(32, 4, 256, DType::BFloat16, KvFormat::Bf16);
+    assert_eq!(dense_layout.page_bytes(), 4 * MIB);
+    let dense_pool = PoolInput {
+        shape: LaneShape {
+            trained: 262_144,
+            lane_bytes: 0,
+            layout: dense_layout,
+            scratch_rows: SPECULATIVE_SCRATCH_TOKENS,
+            transient: &zero_fn,
+        },
+        bytes_per_block: dense_layout.page_bytes(),
+        layers: 32,
+        runway_blocks: dense_layout.runway_pages() as u32,
+        explicit_mib: None,
+        lane_in_pool: false,
+        state: &zero_fn,
+    };
+    let dense = MemoryPlan::evaluate(make_footprint(96 * GIB, 8 * GIB), Some(dense_pool))
+        .expect("dense 128 GiB plan")
+        .pool
+        .expect("pool");
+    assert!(dense.max_blocks >= 12_288);
+    assert_eq!(dense.initial_blocks, 2_048);
+
+    // 2. Hybrid low-`block_bytes` model (10 full-attention int8 layers + index,
+    //    353,280 B/page) with max_blocks = 18,008 (>= 12,288) scales up to the
+    //    8,192-block cap (~2.70 GiB <= 3 GiB), using the max_blocks / 2 ceiling.
+    let hybrid_layout = KvLayout::of(10, 2, 256, DType::BFloat16, KvFormat::Int8).with_index(128);
+    assert_eq!(hybrid_layout.page_bytes(), 353_280);
+    assert_eq!(hybrid_layout.extent_alignment_pages(), 256);
+    let make_hybrid_pool = || PoolInput {
+        shape: LaneShape {
+            trained: 262_144,
+            lane_bytes: 0,
+            layout: hybrid_layout,
+            scratch_rows: SPECULATIVE_SCRATCH_TOKENS,
+            transient: &zero_fn,
+        },
+        bytes_per_block: hybrid_layout.page_bytes(),
+        layers: 10,
+        runway_blocks: hybrid_layout.runway_pages() as u32,
+        explicit_mib: None,
+        lane_in_pool: false,
+        state: &zero_fn,
+    };
+    let dynamic_for_blocks = |blocks: u64| (blocks * hybrid_layout.page_bytes() * 11).div_ceil(10);
+    let hybrid_dynamic = dynamic_for_blocks(18_008);
+    let hybrid_active =
+        hard_96 - PIPELINE_RESERVE_BYTES - RUNTIME_OVERHEAD_RESERVE_BYTES - hybrid_dynamic;
+    let hybrid = MemoryPlan::evaluate(
+        make_footprint(96 * GIB, hybrid_active),
+        Some(make_hybrid_pool()),
+    )
+    .expect("hybrid 128 GiB plan")
+    .pool
+    .expect("pool");
+    assert_eq!(hybrid.max_blocks, 18_008);
+    assert_eq!(hybrid.runway_blocks, 256);
+    assert_eq!(hybrid.initial_blocks, 8_192);
+    assert!(u64::from(hybrid.initial_blocks) * hybrid.bytes_per_block <= 3 * GIB);
+    assert!(hybrid.initial_blocks <= hybrid.max_blocks / 2);
+    assert_eq!(
+        u64::from(hybrid.initial_blocks) % hybrid_layout.extent_alignment_pages(),
+        0
+    );
+
+    // 3. Same hybrid model on a tight dynamic budget (`max_blocks = 8,192 < 12,288`)
+    //    stays bounded to `<= max_blocks / 4` (2,048 blocks).
+    let tight_hybrid_dynamic = dynamic_for_blocks(8_192);
+    let tight_hybrid_active =
+        hard_96 - PIPELINE_RESERVE_BYTES - RUNTIME_OVERHEAD_RESERVE_BYTES - tight_hybrid_dynamic;
+    let tight_hybrid = MemoryPlan::evaluate(
+        make_footprint(96 * GIB, tight_hybrid_active),
+        Some(make_hybrid_pool()),
+    )
+    .expect("tight hybrid 128 GiB plan")
+    .pool
+    .expect("pool");
+    assert_eq!(tight_hybrid.max_blocks, 8_192);
+    assert_eq!(tight_hybrid.initial_blocks, 2_048);
+    assert!(tight_hybrid.initial_blocks <= tight_hybrid.max_blocks / 4);
+}

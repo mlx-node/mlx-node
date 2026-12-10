@@ -541,6 +541,7 @@ pub struct ExpertSlots {
     pub rows: [usize; 3],
     pub occupants: Vec<Option<u32>>,
     pub mapping: Vec<Option<usize>>,
+    pub identity_ready: bool,
     pub device_mapping: Option<MxArray>,
     pub ages: Vec<u64>,
     pub tick: u64,
@@ -600,9 +601,10 @@ impl Tensor {
 }
 
 impl ExpertSlots {
-    fn invalidate_all(&mut self) {
+    pub fn invalidate_all(&mut self) {
         self.occupants.fill(None);
         self.mapping.fill(None);
+        self.identity_ready = false;
         self.device_mapping = None;
         self.ages.fill(0);
         self.tick = 0;
@@ -614,8 +616,9 @@ impl ExpertSlots {
         self.invalidate_all();
     }
 
-    fn identity_ready(&self) -> bool {
+    fn compute_identity_ready(&self) -> bool {
         self.direct
+            && !self.occupants.is_empty()
             && self.occupants.len() == self.mapping.len()
             && self
                 .occupants
@@ -629,11 +632,28 @@ impl ExpertSlots {
                 .all(|(expert, slot)| *slot == Some(expert))
     }
 
-    fn publish_identity(&mut self) {
-        for slot in 0..self.occupants.len() {
+    fn refresh_identity_ready(&mut self) {
+        self.identity_ready = self.compute_identity_ready();
+    }
+
+    #[inline]
+    pub fn identity_ready(&self) -> bool {
+        debug_assert_eq!(
+            self.identity_ready,
+            self.compute_identity_ready(),
+            "ExpertSlots::identity_ready cache drifted from occupants/mapping"
+        );
+        self.identity_ready
+    }
+
+    pub fn publish_identity(&mut self) {
+        let len = self.occupants.len().min(self.mapping.len());
+        for slot in 0..len {
             self.occupants[slot] = Some(slot as u32);
             self.mapping[slot] = Some(slot);
         }
+        self.identity_ready =
+            self.direct && !self.occupants.is_empty() && self.occupants.len() == self.mapping.len();
         self.device_mapping = None;
         self.ages.fill(0);
         self.tick = 0;
@@ -649,6 +669,7 @@ impl ExpertSlots {
             rows: self.rows,
             occupants: self.occupants.clone(),
             mapping: self.mapping.clone(),
+            identity_ready: self.identity_ready,
             device_mapping: None,
             ages: self.ages.clone(),
             tick: self.tick,
@@ -671,6 +692,7 @@ impl ExpertSlots {
             rows: self.rows,
             occupants: self.occupants.clone(),
             mapping: self.mapping.clone(),
+            identity_ready: true,
             device_mapping: None,
             ages: vec![0; self.ages.len()],
             tick: 0,
@@ -1344,10 +1366,13 @@ impl DirectFill {
                             let mut error = None;
                             match layer_result {
                                 Ok(filled) => {
-                                    stats = filled;
+                                    worker_live
+                                        .bytes_read
+                                        .fetch_add(filled.source_bytes, Ordering::Relaxed);
                                     worker_live
                                         .direct_filled_layers
                                         .fetch_add(1, Ordering::AcqRel);
+                                    stats = filled;
                                 }
                                 Err(failure) => {
                                     reader.stop();
@@ -2996,6 +3021,7 @@ impl Store {
         slots.readers.clear();
         slots.mapping[expert as usize] = None;
         slots.occupants[slot] = None;
+        slots.identity_ready = false;
         slots.ages[slot] = 0;
         slots.device_mapping = None;
         Ok(slot)
@@ -3223,7 +3249,14 @@ impl Store {
 
     fn accept_direct_message(&mut self, message: DirectFillMessage) {
         self.direct_fill_remaining = self.direct_fill_remaining.saturating_sub(1);
-        self.account_direct_fill(&message.stats);
+        // `DirectFill::start` already credited `self.live.bytes_read` per layer
+        // as each layer completed; update only the store's local counters here
+        // so draining messages does not double-count `self.live.bytes_read`.
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.direct_read_windows
+            .extend(message.stats.windows.iter().copied());
+        self.bytes_read += message.stats.source_bytes;
+        self.slot_upload_bytes += message.stats.bank_bytes;
         if let Some(error) = message.error {
             self.direct_error = Some(error);
             return;
@@ -3801,6 +3834,7 @@ impl Store {
             rows,
             occupants: vec![None; capacity],
             mapping: vec![None; experts],
+            identity_ready: false,
             device_mapping: None,
             ages: vec![0; capacity],
             tick: 0,
@@ -3976,6 +4010,7 @@ impl Store {
                 }
                 slots.occupants[slot] = Some(expert);
                 slots.mapping[expert as usize] = Some(slot);
+                slots.refresh_identity_ready();
                 for part in 0..3 {
                     let key = (
                         slots.names[part].clone(),

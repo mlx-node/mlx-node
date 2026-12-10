@@ -1,33 +1,7 @@
-import {
-  ArrowLeft,
-  Ban,
-  BellRing,
-  Book,
-  Camera,
-  CircleHelp,
-  Cpu,
-  FilePen,
-  FileText,
-  Folder,
-  Globe,
-  Keyboard,
-  KeyRound,
-  ListChecks,
-  MailOpen,
-  MousePointerClick,
-  MoveVertical,
-  PanelRight,
-  PenLine,
-  RotateCw,
-  Search,
-  TextCursorInput,
-  Workflow,
-  Wrench,
-} from 'lucide-react';
+import { BellRing, CircleHelp, Cpu, FileText, RotateCw } from 'lucide-react';
 import {
   createContext,
   memo,
-  use,
   useContext,
   useEffect,
   useLayoutEffect,
@@ -40,9 +14,7 @@ import {
 import { Link } from 'react-router-dom';
 
 import {
-  eventsWords,
   progressOf,
-  taskLiveOf,
   transcriptOpens,
   transcriptPath,
   wakeReportOf,
@@ -61,20 +33,7 @@ import {
   subagentRows,
 } from '../lib/agents';
 import type { AppEndContext } from '../lib/app-ends';
-import { BROWSER } from '../lib/browser-strings';
-import {
-  type BrowserEntry,
-  browserCallOf,
-  browserNotAllowedCalls,
-  browserPageHost,
-  browserTitle,
-  type BrowserVerb,
-  browserVerb,
-  isBrowserDeniedNote,
-  lastBrowserCall,
-  quietText,
-  typedDetail,
-} from '../lib/browser-tools';
+import { browserCallOf, browserNotAllowedCalls, isBrowserDeniedNote, lastBrowserCall } from '../lib/browser-tools';
 import { entryShape, type ConversationState } from '../lib/chat-store';
 import { CHAT, fill } from '../lib/chat-strings';
 import {
@@ -127,90 +86,69 @@ import type {
   RecapState,
   RetryLive,
   RunView,
-  TaskLive,
   TurnOutcome,
   TurnState,
 } from '../lib/chat-types';
-import type { CodeLang } from '../lib/code-lang';
-import { commandProgram, programBrand } from '../lib/command-program';
-import { formatBytes, formatClock, formatCount, formatNumber } from '../lib/format';
+import { formatBytes, formatClock, formatCount } from '../lib/format';
 import { draftOf, gmailCallOf } from '../lib/gmail-tools';
 import { type RowWords, rowWords } from '../lib/helper-words';
-import { truncateMiddle } from '../lib/labels';
 import { type LoginLine, loginThread } from '../lib/login-tools';
 import { hostStartWords, pdfNames, pdfRunName, pdfUnread } from '../lib/pdf-run';
 import {
   type AllowedMark,
   allowedWord,
   type DeniedMark,
-  deniedWord,
   neverNoteWords,
   placeMarks,
   subagentAllowedText,
   subagentDeniedText,
 } from '../lib/permission-text';
-import { commandLanguage, outputLanguage } from '../lib/run-code';
 import { countWords, runCounts, type RunsAt, runsAt, startedPdfs } from '../lib/run-view';
 import { wakeTitle } from '../lib/sessions';
 import type { TranscriptEntry, TurnMetric } from '../lib/types';
-import { findLocalServers } from '../lib/web-address';
-import type { WebResult } from '../lib/web-result-text';
 import {
   conversationHosts,
-  errorNeedsSettings,
-  httpUrl,
   matchCitations,
-  oneLine,
   providerName,
   isWebDeniedNote,
   notAllowedCalls,
   refusedCall,
-  resultCountText,
   splitAnswerSources,
   turnSources,
   webCallOf,
-  webErrorText,
   type Refusal,
-  type WebCall,
 } from '../lib/web-tools';
-import { LINK_ACTIONS, showAgentTab, useAgentTabHost, webViewAvailable } from '../lib/web-view';
-import { visibleText, type WorkCall, workCallOf, type WorkflowForm, workflowFormOf } from '../lib/work-tools';
+import { visibleText, workCallOf, type WorkflowForm, workflowFormOf } from '../lib/work-tools';
 import { useScrollRoot } from '../shell/scroll-root';
-import { TaskEvents } from './arc-x/activity-rail/task-events';
 import { AgentControls, type AgentHandlers } from './arc-x/agent-controls/agent-controls';
 import { AgentList } from './arc-x/agent-list/agent-list';
 import { AgentRow } from './arc-x/agent-row/agent-row';
 import { AttachmentStrip, sentChips } from './arc-x/attachment-strip/attachment-strip';
-import { CommandMark, ProviderGlyph } from './arc-x/brand-mark/brand-mark';
 import { ButtonLink } from './arc-x/button-link/button-link';
 import { ChatMarkdown, type LinkRule } from './arc-x/chat-markdown/chat-markdown';
-import { CodePanel } from './arc-x/code-panel/code-panel';
-import { diffStateOf, EditDiffs, editCounts } from './arc-x/diff-view/diff-view';
 import { Disclosure } from './arc-x/disclosure/disclosure';
 import { EventRow, RuleLabel } from './arc-x/event-row/event-row';
 import { GoalRow } from './arc-x/goal-strip/goal-strip';
-import { KeyValue } from './arc-x/key-value/key-value';
 import { LoadCard } from './arc-x/load-card/load-card';
 import { MessageActions } from './arc-x/message-actions/message-actions';
 import { Message } from './arc-x/message/message';
 import { useStaticMotion } from './arc-x/motion/use-static-motion';
 import { NoticeLine, NoticeMore } from './arc-x/notice-line/notice-line';
-import { PictureScope, PictureStrip, picturesDetail } from './arc-x/picture-strip/picture-strip';
+import { PictureScope } from './arc-x/picture-strip/picture-strip';
 import { Placeholder } from './arc-x/placeholder/placeholder';
 import { PlanList } from './arc-x/plan-list/plan-list';
 import { ReasoningBlock } from './arc-x/reasoning-block/reasoning-block';
 import { RowLookContext } from './arc-x/row-look';
-import { PeekChip, ServerChips } from './arc-x/server-chip/server-chip';
 import { SourceList, type SourceItem } from './arc-x/source-list/source-list';
 import { Meter } from './arc-x/split-bar/split-bar';
-import { ToolCall, ToolCallField, ToolCallGroup, type ToolStatus } from './arc-x/tool-call/tool-call';
+import { ToolCall, ToolCallGroup } from './arc-x/tool-call/tool-call';
 import { TurnFooter } from './arc-x/turn-footer/turn-footer';
 import { WaitLine } from './arc-x/wait-line/wait-line';
 import { Alert } from './arc/alert/alert';
 import { Button } from './arc/button/button';
 import { CopyButton } from './arc/copy-button/copy-button';
 import { ExpandableText } from './arc/expandable-text/expandable-text';
-import { AllowedCard, HelperMarkLists, MarkLine } from './chat-permission-marks';
+import { HelperMarkLists, MarkLine } from './chat-permission-marks';
 import { MessageText, SENT_TEXT_STYLE } from './command-text';
 import { CompactionMark } from './compaction-mark';
 import { GithubText } from './github-text';
@@ -218,15 +156,31 @@ import { GmailActivityRow, GmailDraftCard, GmailDraftsContext, useThreadDrafts }
 import { RecapRow } from './history-mark';
 import { NoteRow } from './note-row';
 import { NoticeRow } from './notice-row';
-import { ShowMeHowButton, showSwitchGuide, useShowMeHow } from './onepassword-switch-guide';
 import { PdfUnreadRow } from './pdf-unread-row';
 import { PlanModeLine } from './plan-mode-line';
 import { RuleRow } from './rule-row';
 import { type HelperMarks, RunBlock } from './run-block';
 import { RunEndRow } from './run-end-row';
-import { freshOffset, toolStatus } from './transcript';
+import {
+  BrowserRow,
+  durationOf,
+  GenericRow,
+  groupTime,
+  LoginRow,
+  TaskLiveContext,
+  type TaskLiveSource,
+  ThreadConversationContext,
+  toolMark,
+  toolStatus,
+  WebRow,
+  WORKFLOW_MARK,
+  WorkRow,
+} from './tool-rows';
+import { freshOffset } from './transcript';
 import { UnloadButton, type UnloadControl } from './unload-button';
 import { useNow, WaitClock } from './wait-clock';
+
+export { WebRow } from './tool-rows';
 
 /** What a turn's action asks the page to do. `text` is the message to send. */
 export type TurnAction =
@@ -564,7 +518,7 @@ function ThreadRunEndRow({ entry }: { entry: Entry<'wake'> }): ReactElement | nu
 function WorkflowToolRow({ entry, form }: { entry: Entry<'tool'>; form: Exclude<WorkflowForm, { form: 'block' }> }) {
   const runsAtNow = useContext(RunsAtContext);
   const jump = useContext(JumpContext);
-  const icon = <Workflow size={14} strokeWidth={1.75} />;
+  const icon = WORKFLOW_MARK;
   if (form.kind === 'control') {
     const place = form.runId === null ? undefined : runsAtNow.runs.get(form.runId)?.place;
     return (
@@ -632,387 +586,6 @@ function isDrawn(entry: TranscriptEntry, at: number, mode: ChatMode, places: Run
   if (entry.kind === 'user' && entry.note === true && (isWebDeniedNote(entry.text) || isBrowserDeniedNote(entry.text)))
     return false;
   return !(mode === 'chat' && entry.kind === 'tool' && entry.name === 'search_tool');
-}
-
-function durationOf(entry: { ts: number; endTs?: number }): number | null {
-  return entry.endTs !== undefined && entry.ts > 0 ? entry.endTs - entry.ts : null;
-}
-
-const SEARCH_MARK = <Search size={14} strokeWidth={1.75} />;
-const PAGE_MARK = <FileText size={14} strokeWidth={1.75} />;
-const PROVIDER_GLYPHS: Readonly<Record<string, ReactElement>> = {
-  duckduckgo: <ProviderGlyph id="duckduckgo" />,
-  exa: <ProviderGlyph id="exa" />,
-  deepseek: <ProviderGlyph id="deepseek" />,
-  brave: <ProviderGlyph id="brave" />,
-  firecrawl: <ProviderGlyph id="firecrawl" />,
-};
-
-/** A web call's mark: the logo of the provider its result names, else the search or page glyph. */
-function webMark(call: WebCall, result: WebResult | null): { key: string; icon: ReactElement } {
-  const kind = call.kind === 'search' ? 'search' : 'page';
-  const glyph = result === null ? undefined : PROVIDER_GLYPHS[result.provider];
-  if (result !== null && glyph !== undefined) return { key: `web:${kind}:${result.provider}`, icon: glyph };
-  return { key: `web:${kind}`, icon: kind === 'search' ? SEARCH_MARK : PAGE_MARK };
-}
-
-function webTitle(call: WebCall): string {
-  return call.kind === 'search' ? `"${oneLine(call.query)}"` : call.host;
-}
-
-function WebBody({ result, raw }: { result: WebResult | null; raw: string | undefined }): ReactNode {
-  if (result === null)
-    return raw === undefined ? undefined : <CodePanel code={raw} label={CHAT.output} maxLines={8} wrap />;
-  if (result.kind === 'error') {
-    return (
-      <div className="grid gap-2">
-        <p className="text-body text-secondary">{webErrorText(result.code)}</p>
-        {errorNeedsSettings(result.code) ? (
-          <span>
-            <ButtonLink to="/providers" size="sm" variant="ghost">
-              {CHAT.webSettings}
-            </ButtonLink>
-          </span>
-        ) : null}
-      </div>
-    );
-  }
-  if (result.kind === 'search') {
-    const sources: SourceItem[] = [];
-    for (const item of result.results) {
-      const url = httpUrl(item.url);
-      if (url === null) continue;
-      const host = url.hostname.startsWith('www.') ? url.hostname.slice(4) : url.hostname;
-      sources.push({ url: item.url, host, title: item.title, date: item.date });
-    }
-    return (
-      <div className="grid gap-1">
-        <p className="text-caption text-secondary">
-          {fill(CHAT.resultsBy, { provider: providerName(result.provider), n: result.results.length })}
-        </p>
-        <SourceList sources={sources} layout="list" />
-      </div>
-    );
-  }
-  const url = httpUrl(result.url);
-  return (
-    <div className="grid gap-2">
-      <KeyValue
-        layout="rows"
-        items={[
-          {
-            key: 'address',
-            label: CHAT.address,
-            value:
-              url === null ? (
-                result.url
-              ) : (
-                <a
-                  {...LINK_ACTIONS}
-                  className="link"
-                  href={url.href}
-                  title={result.url}
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  {result.url}
-                </a>
-              ),
-          },
-          { key: 'title', label: CHAT.pageTitle, value: result.title },
-          { key: 'provider', label: CHAT.provider, value: providerName(result.provider) },
-        ]}
-      />
-      <CodePanel code={result.text} label={CHAT.pageTitle} maxLines={8} wrap />
-    </div>
-  );
-}
-
-/** A web call as "Searched" / "Read", for both call shapes. The What's new demo draws it with example calls. */
-export function WebRow(props: {
-  entry: Entry<'tool'>;
-  call: WebCall;
-  result: WebResult | null;
-  live: boolean;
-  /** Why the app refused this call, when it did. */
-  refusal: Refusal | null;
-  /** The user did not allow the call on its card. */
-  notAllowed: boolean;
-  /** Its card is open: nothing was sent yet. */
-  asking: boolean;
-}): ReactElement {
-  const { entry, call, result } = props;
-  const mapped = toolStatus(entry.status);
-  const search = call.kind === 'search';
-  const words = search
-    ? { running: CHAT.searching, done: CHAT.searched, failed: CHAT.searchFailed, notSent: CHAT.searchNotSent }
-    : { running: CHAT.reading, done: CHAT.read, failed: CHAT.readFailed, notSent: CHAT.pageNotOpened };
-  let icon = webMark(call, result).icon;
-  let status: ToolStatus = mapped.status;
-  let statusText: string | undefined;
-  let name: string = words.done;
-  let detail: string | undefined;
-  let body: ReactNode = undefined;
-  // A call that did not run because of a decision is never a failure: a quiet row, not a red one.
-  const notSent = props.notAllowed ? CHAT.notAllowed : props.refusal !== null ? CHAT.refusedCall[props.refusal] : null;
-  if (props.asking && (mapped.status === 'running' || mapped.status === 'pending')) {
-    status = 'pending';
-    name = CHAT.webWaiting;
-  } else if (mapped.status === 'running' || mapped.status === 'pending') {
-    name = words.running;
-  } else if (notSent !== null && result === null) {
-    status = 'other';
-    statusText = notSent;
-    name = words.notSent;
-    icon = <Ban size={14} strokeWidth={1.75} />;
-  } else if (entry.blocked !== undefined) {
-    status = 'failed';
-    name = CHAT.hook.blockedWord;
-    detail = CHAT.hook.blockedBy;
-    body = <BlockedText text={entry.blocked} />;
-  } else if (result !== null && result.kind === 'error') {
-    status = 'failed';
-    name = words.failed;
-    detail = webErrorText(result.code);
-    body = <WebBody result={result} raw={entry.output} />;
-  } else if (mapped.status === 'failed' || mapped.status === 'other') {
-    status = 'failed';
-    name = words.failed;
-    detail = CHAT.webErrors['provider-error'];
-  } else if (result === null) {
-    body = <WebBody result={null} raw={entry.output} />;
-  } else if (result.kind === 'search') {
-    detail = resultCountText(result.results.length);
-    body = <WebBody result={result} raw={entry.output} />;
-  } else if (result.kind === 'page') {
-    detail =
-      result.part !== null
-        ? fill(CHAT.pagePart, {
-            start: formatNumber(result.part.start),
-            end: formatNumber(result.part.end),
-            total: formatNumber(result.part.total),
-          })
-        : result.cut
-          ? CHAT.cut
-          : undefined;
-    body = <WebBody result={result} raw={entry.output} />;
-  }
-  return (
-    <ToolCall
-      name={name}
-      nameStyle="word"
-      icon={icon}
-      title={webTitle(call)}
-      status={status}
-      statusText={statusText}
-      detail={detail}
-      durationMs={status === 'running' || status === 'pending' ? null : durationOf(entry)}
-      ts={entry.ts}
-      body={body}
-      defaultOpen={false}
-      live={props.live && status === 'running'}
-    />
-  );
-}
-
-const BROWSER_ICONS: Readonly<Record<BrowserVerb, ReactElement>> = {
-  open: <Globe size={14} strokeWidth={1.75} />,
-  read: <FileText size={14} strokeWidth={1.75} />,
-  click: <MousePointerClick size={14} strokeWidth={1.75} />,
-  type: <TextCursorInput size={14} strokeWidth={1.75} />,
-  pick: <ListChecks size={14} strokeWidth={1.75} />,
-  press: <Keyboard size={14} strokeWidth={1.75} />,
-  scroll: <MoveVertical size={14} strokeWidth={1.75} />,
-  screenshot: <Camera size={14} strokeWidth={1.75} />,
-  back: <ArrowLeft size={14} strokeWidth={1.75} />,
-};
-
-/** The conversation the thread shows: a browser row's chip brings up its agent tab. */
-const ThreadConversationContext = createContext<string | null>(null);
-
-/** "Show github.com in Peek": on the last browser row of a turn while the conversation's agent tab lives. */
-function AgentTabChip({ fallbackHost }: { fallbackHost: string | undefined }): ReactElement | null {
-  const conv = useContext(ThreadConversationContext);
-  const tabHost = useAgentTabHost(conv);
-  if (conv === null || tabHost === null) return null;
-  const host = tabHost !== '' ? tabHost : (fallbackHost ?? '');
-  if (host === '') return null;
-  return (
-    <PeekChip
-      icon={<PanelRight size={12} strokeWidth={1.75} aria-hidden="true" />}
-      label={host}
-      name={fill(BROWSER.showInPeek, { host })}
-      onClick={() => showAgentTab(conv)}
-    />
-  );
-}
-
-/** A browser call: what the agent did on its tab, by verb. A call that did not act because of a decision is quiet. */
-function BrowserRow(props: {
-  entry: Entry<'tool'>;
-  browser: BrowserEntry;
-  live: boolean;
-  refusal: Refusal | null;
-  /** The user did not allow the call on its card. */
-  notAllowed: boolean;
-  /** Its card is open: nothing was done yet. */
-  asking: boolean;
-  allowed: AllowedMark | undefined;
-  denied: DeniedMark | undefined;
-  temp: string | null;
-  /** The last browser row of its turn: it carries the chip that shows the tab. */
-  last: boolean;
-}): ReactElement {
-  const { entry, browser } = props;
-  const verb = browserVerb(browser);
-  const [running, done, failed] = BROWSER.row[verb];
-  const mapped = toolStatus(entry.status);
-  const result = browser.result;
-  const title = browserTitle(browser);
-  let icon: ReactElement = BROWSER_ICONS[verb];
-  let status: ToolStatus = mapped.status;
-  let statusText: string | undefined;
-  let name: string = done;
-  let detail: string | undefined = verb === 'type' ? typedDetail(browser) : undefined;
-  const output = entry.output !== undefined && entry.output !== '' ? entry.output : null;
-  let body: ReactNode =
-    output === null ? undefined : (
-      <ToolCallField label={CHAT.output}>
-        <CodePanel code={output} label={CHAT.output} maxLines={12} wrap />
-      </ToolCallField>
-    );
-  const quiet = quietText(result);
-  const notSent =
-    result === null
-      ? props.notAllowed
-        ? CHAT.notAllowed
-        : props.refusal !== null
-          ? CHAT.refusedCall[props.refusal]
-          : null
-      : null;
-  if (props.asking && (mapped.status === 'running' || mapped.status === 'pending')) {
-    status = 'pending';
-    name = CHAT.webWaiting;
-  } else if (mapped.status === 'running' || mapped.status === 'pending') {
-    name = running;
-  } else if (quiet !== null || notSent !== null) {
-    status = 'other';
-    statusText = quiet ?? notSent ?? undefined;
-    name = failed;
-    icon = <Ban size={14} strokeWidth={1.75} />;
-    detail = undefined;
-  } else if (entry.blocked !== undefined) {
-    status = 'failed';
-    name = CHAT.hook.blockedWord;
-    detail = CHAT.hook.blockedBy;
-    body = <BlockedText text={entry.blocked} />;
-  } else if (result?.kind === 'error' || mapped.status === 'failed' || mapped.status === 'other') {
-    status = 'failed';
-    name = failed;
-    detail = result?.kind === 'error' ? (result.reason ?? undefined) : undefined;
-  } else if (result?.kind === 'shot' && entry.pictures !== undefined && entry.pictures.length > 0) {
-    body = <PictureStrip call={entry.id} pictures={entry.pictures} path={title ?? result.url} />;
-  }
-  const settled = status !== 'running' && status !== 'pending';
-  return (
-    <ToolCall
-      name={name}
-      nameStyle="word"
-      icon={icon}
-      title={title}
-      status={status}
-      statusText={statusText}
-      detail={allowedDetail(detail, props.allowed ?? props.denied, props.temp)}
-      durationMs={settled ? durationOf(entry) : null}
-      ts={entry.ts}
-      body={body}
-      aside={props.last ? <AgentTabChip fallbackHost={browserPageHost(browser)} /> : undefined}
-      truncated={entry.truncated}
-      defaultOpen={false}
-      live={props.live && status === 'running'}
-    />
-  );
-}
-
-const WORK_ICONS: Record<Exclude<WorkCall['kind'], 'run'>, ReactNode> = {
-  edit: <FilePen size={14} strokeWidth={1.75} />,
-  read: <FileText size={14} strokeWidth={1.75} />,
-  list: <Folder size={14} strokeWidth={1.75} />,
-  grep: <Search size={14} strokeWidth={1.75} />,
-};
-
-/** Characters of a stop reason the agent named, on a command row. */
-const SIGNAL_CHARS = 40;
-
-/** How a command ended, when it did not end with exit code 0: a timeout, a stop the agent named, or the exit code. */
-function exitLine(entry: Entry<'tool'>): string | undefined {
-  if (entry.timedOut === true) return CHAT.exitTimedOut;
-  if (entry.signal !== undefined && entry.signal !== '') {
-    return fill(CHAT.exitSignal, { signal: truncateMiddle(oneLine(entry.signal), SIGNAL_CHARS) });
-  }
-  if (entry.exitCode !== undefined) return fill(CHAT.exitCode, { code: entry.exitCode });
-  return undefined;
-}
-
-/**
- * Where the background command or monitor this call started is now, with a running monitor's event count; undefined
- * for a call that started none. A task with no end whose agent process is gone ended with it.
- */
-function taskWord(entry: Entry<'tool'>, agentLive: boolean, live: TaskLive | null): string | undefined {
-  const task = entry.task;
-  if (task === undefined) return undefined;
-  if (task.killed === true) return CHAT.task.stopped;
-  if (task.endTs !== undefined || !agentLive) return CHAT.task.ended;
-  return live !== null && live.events > 0
-    ? `${CHAT.task.inBackground} · ${eventsWords(live.events)}`
-    : CHAT.task.inBackground;
-}
-
-interface TaskState {
-  agentLive: boolean;
-  /** The live facts of the task while it runs in the running agent; null otherwise. */
-  live: TaskLive | null;
-}
-
-const NO_TASK: TaskState = { agentLive: true, live: null };
-
-/**
- * The agent's state and the live facts of the task this call started. Only a call whose task may still run reads the
- * thread's live state; any other row that read it would re-render on each live update.
- */
-function useTaskLive(entry: Entry<'tool'>): TaskState {
-  const task = entry.task;
-  if (task === undefined || task.endTs !== undefined || task.killed === true) return NO_TASK;
-  const { live, agentLive } = use(RunsContext);
-  return { agentLive, live: agentLive ? taskLiveOf(live, task.id) : null };
-}
-
-/** The events under a flush row start on its title column. */
-const FLUSH_EVENTS = { paddingInlineStart: 'calc(var(--space-2-5) + 14px + var(--space-2))' } as const;
-
-/** A tool row, with a running monitor's events under it. The row keeps its place, so it is not mounted again. */
-function withEvents(row: ReactElement, task: TaskLive | null, flush: boolean): ReactElement {
-  return (
-    <div className="grid min-w-0 gap-1">
-      {row}
-      {task !== null && task.events > 0 && task.recent.length > 0 ? (
-        <div className="min-w-0" style={flush ? FLUSH_EVENTS : undefined}>
-          <TaskEvents task={task} />
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-/** A row's detail: what a mode allowed or that the call was denied with a note, then the row's own fact. */
-function allowedDetail(
-  exit: string | undefined,
-  mark: AllowedMark | DeniedMark | undefined,
-  temp: string | null,
-): string | undefined {
-  if (mark === undefined) return exit;
-  const word = mark.kind === 'denied' ? deniedWord(mark) : allowedWord(mark, temp);
-  return exit === undefined ? word : `${word} · ${exit}`;
 }
 
 interface TaskRowView {
@@ -1187,210 +760,6 @@ function ThreadSubagentList(props: {
         },
       ]}
     />
-  );
-}
-
-/** An edit row's counts: "+4 −2", "New file · +40", or "Writes the whole file · +40" for a write before its result. */
-function editDetail(entry: Entry<'tool'>): string | undefined {
-  const edits = entry.edits;
-  if (edits === undefined || edits.length === 0) return undefined;
-  const { added, removed } = editCounts(edits);
-  const plus = fill(CHAT.diff.addedOnly, { added: formatCount(added) });
-  if (edits.every((edit) => edit.create === true)) return `${CHAT.diff.newFile} · ${plus}`;
-  if (entry.name === 'write' && entry.status !== 'completed') return `${CHAT.diff.wholeFile} · ${plus}`;
-  return fill(CHAT.diff.counts, { added: formatCount(added), removed: formatCount(removed) });
-}
-
-/** A read row's pictures: "1 picture · 412 KB", "3 of 12 pages · 1.4 MB". */
-function readDetail(entry: Entry<'tool'>): string | undefined {
-  const pictures = entry.pictures;
-  return pictures === undefined || pictures.length === 0 ? undefined : picturesDetail(pictures, entry.pdfPages);
-}
-
-/** A command's first line, whole: the hover text and the middle cut of its row. */
-function firstLineOf(command: string): string {
-  const end = command.indexOf('\n');
-  return end === -1 ? command : command.slice(0, end);
-}
-
-function WorkRow(props: {
-  entry: Entry<'tool'>;
-  call: WorkCall;
-  live: boolean;
-  /** The permission mode allowed this call: the row says so and shows the text its card would have shown. */
-  allowed?: AllowedMark;
-  /** The user denied this call with a note: the row says so. */
-  denied?: DeniedMark;
-  temp: string | null;
-  folder: string | null;
-  /** The call's request waits for the person: the row opens, so the change shows before Allow. */
-  asking: boolean;
-}): ReactElement {
-  const { entry, call } = props;
-  const { agentLive, live: taskLive } = useTaskLive(entry);
-  const flush = useContext(RowLookContext) === 'flush';
-  const mapped = toolStatus(entry.status);
-  const unfinished = !props.live && (mapped.status === 'running' || mapped.status === 'pending');
-  const status: ToolStatus = unfinished ? 'other' : mapped.status;
-  const [running, done, failed] = call.words;
-  const blocked = entry.blocked;
-  const name =
-    blocked !== undefined
-      ? CHAT.hook.blockedWord
-      : status === 'running' || status === 'pending'
-        ? running
-        : status === 'failed'
-          ? failed
-          : done;
-  const output = blocked === undefined && entry.output !== undefined && entry.output !== '' ? entry.output : null;
-  const servers = useMemo(
-    () => (call.kind === 'run' && output !== null && webViewAvailable() ? findLocalServers(output) : []),
-    [call.kind, output],
-  );
-  const parts: ReactNode[] = [];
-  const field = (key: string, label: string, code: string, maxLines?: number, language?: CodeLang): ReactNode => (
-    <ToolCallField key={key} label={label}>
-      <CodePanel code={code} label={label} language={language} maxLines={maxLines} wrap />
-    </ToolCallField>
-  );
-  const card = props.allowed?.card ?? null;
-  if (card !== null) parts.push(<AllowedCard key="card" card={card} />);
-  else if (call.command !== undefined)
-    parts.push(field('command', CHAT.command, call.command, undefined, commandLanguage(props.folder)));
-  const edits = call.kind === 'edit' && entry.edits !== undefined && entry.edits.length > 0 ? entry.edits : null;
-  if (edits !== null) {
-    parts.push(<EditDiffs key="diff" edits={edits} state={diffStateOf(entry.status)} folder={props.folder} />);
-    if (output !== null) parts.push(field('output', CHAT.output, output, 12));
-  } else {
-    // An edit shows the change as the agent wrote it; before it answers, the change its input asks for.
-    const change = call.kind === 'edit' ? (output ?? call.change) : undefined;
-    if (change !== undefined) parts.push(field('change', CHAT.change, change, 12));
-    if (output !== null && call.kind !== 'edit')
-      parts.push(field('output', CHAT.output, output, 12, call.kind === 'run' ? outputLanguage(output) : undefined));
-  }
-  if (entry.pictures !== undefined && entry.pictures.length > 0) {
-    parts.push(<PictureStrip key="pictures" call={entry.id} pictures={entry.pictures} path={call.title} />);
-  }
-  if (blocked !== undefined) parts.push(<BlockedText key="blocked" text={blocked} />);
-  const ended = status === 'done' || status === 'failed';
-  if (call.kind === 'run' && ended && output === null && blocked === undefined) {
-    parts.push(
-      <p key="output" className="m-0 text-body text-secondary">
-        {CHAT.noOutput}
-      </p>,
-    );
-  }
-  return withEvents(
-    <ToolCall
-      name={name}
-      nameStyle="word"
-      icon={call.kind === 'run' ? <CommandMark command={call.command ?? call.title} /> : WORK_ICONS[call.kind]}
-      title={call.title}
-      titleFull={call.kind === 'run' ? firstLineOf(call.command ?? call.title) : undefined}
-      titleCut={call.kind === 'run' ? 'middle' : undefined}
-      detail={
-        blocked !== undefined
-          ? CHAT.hook.blockedBy
-          : allowedDetail(
-              call.kind === 'run'
-                ? (taskWord(entry, agentLive, taskLive) ?? exitLine(entry))
-                : call.kind === 'edit'
-                  ? editDetail(entry)
-                  : readDetail(entry),
-              props.allowed ?? props.denied,
-              props.temp,
-            )
-      }
-      status={status}
-      statusText={unfinished ? 'not finished' : undefined}
-      durationMs={status === 'running' || status === 'pending' ? null : durationOf(entry)}
-      ts={entry.ts}
-      body={parts.length > 0 ? <div className="grid min-w-0 gap-2">{parts}</div> : undefined}
-      aside={servers.length > 0 ? <ServerChips servers={servers} /> : undefined}
-      truncated={entry.truncated}
-      defaultOpen={false}
-      openNow={props.asking}
-      live={props.live && status === 'running'}
-    />,
-    taskLive,
-    flush,
-  );
-}
-
-/** The agent's words on a call a hook denied: the hook's name and its reason, as plain text. */
-function BlockedText({ text }: { text: string }): ReactElement {
-  return (
-    <p className="m-0 whitespace-pre-wrap text-body text-secondary [overflow-wrap:anywhere]" data-blocked="">
-      {visibleText(text)}
-    </p>
-  );
-}
-
-/** The agent's request to leave plan mode, answered on the plan card. */
-const PLAN_TOOL = 'exit_plan_mode';
-
-function GenericRow({
-  entry,
-  live,
-  refusal,
-  allowed,
-  denied,
-  temp,
-}: {
-  entry: Entry<'tool'>;
-  live: boolean;
-  refusal: Refusal | null;
-  /** The permission mode allowed this call: the row says so and shows the text its card would have shown. */
-  allowed?: AllowedMark;
-  /** The user denied this call with a note: the row says so. */
-  denied?: DeniedMark;
-  temp: string | null;
-}): ReactElement {
-  const { agentLive, live: taskLive } = useTaskLive(entry);
-  const flush = useContext(RowLookContext) === 'flush';
-  const mapped = toolStatus(entry.status);
-  const unfinished = !live && (mapped.status === 'running' || mapped.status === 'pending');
-  const status: ToolStatus = unfinished ? 'other' : mapped.status;
-  const output =
-    refusal !== null
-      ? CHAT.refusedCall[refusal]
-      : entry.blocked !== undefined
-        ? visibleText(entry.blocked)
-        : entry.output;
-  const card = allowed?.card ?? null;
-  const body =
-    card === null ? undefined : (
-      <div className="grid min-w-0 gap-2">
-        <AllowedCard card={card} />
-        {output !== undefined && output !== '' ? (
-          <ToolCallField label={CHAT.output}>
-            <CodePanel code={output} label={CHAT.output} maxLines={12} wrap />
-          </ToolCallField>
-        ) : null}
-      </div>
-    );
-  return withEvents(
-    <ToolCall
-      name={entry.name === PLAN_TOOL ? CHAT.planReview : entry.name}
-      nameStyle={entry.name === PLAN_TOOL ? 'word' : undefined}
-      title={entry.name === PLAN_TOOL && entry.title === PLAN_TOOL ? undefined : oneLine(entry.title)}
-      status={status}
-      statusText={unfinished ? 'not finished' : mapped.statusText}
-      durationMs={durationOf(entry)}
-      ts={entry.ts}
-      detail={
-        entry.blocked !== undefined
-          ? CHAT.hook.blockedRow
-          : allowedDetail(taskWord(entry, agentLive, taskLive), allowed ?? denied, temp)
-      }
-      input={entry.input}
-      output={output}
-      body={body}
-      truncated={entry.truncated}
-      live={live && status === 'running'}
-    />,
-    taskLive,
-    flush,
   );
 }
 
@@ -1687,83 +1056,6 @@ const ToolRow = memo(function ToolRow(props: ToolRowProps): ReactElement {
 }, sameToolRow);
 
 /**
- * A sign-in call as one line: what the Password book had for the site, or how the sign-in went. The line holds the
- * site, the login's title and a reason word only: the call never saw a value. A fill refused with 1Password's SDK
- * switch off offers the guide, in the app's one dialog: the thread's keys never reach it.
- */
-function LoginRow({ entry, line, live }: { entry: Entry<'tool'>; line: LoginLine; live: boolean }): ReactElement {
-  const status: ToolStatus = line.status;
-  const howTo = useShowMeHow() && line.linkOff === true;
-  return (
-    <ToolCall
-      name={line.text}
-      nameStyle="word"
-      icon={LOGIN_MARKS[line.kind]}
-      status={status}
-      durationMs={status === 'running' ? null : durationOf(entry)}
-      ts={entry.ts}
-      defaultOpen={false}
-      live={live && status === 'running'}
-      aside={howTo ? <ShowMeHowButton onPress={() => showSwitchGuide()} /> : undefined}
-    />
-  );
-}
-
-const LOGIN_MARKS = {
-  list: <Book size={14} strokeWidth={1.75} />,
-  fill: <KeyRound size={14} strokeWidth={1.75} />,
-} as const;
-const GENERIC_MARK = <Wrench size={14} strokeWidth={1.75} />;
-const WORKFLOW_MARK = <Workflow size={14} strokeWidth={1.75} />;
-const MAIL_MARKS = {
-  search: <Search size={14} strokeWidth={1.75} />,
-  read: <MailOpen size={14} strokeWidth={1.75} />,
-  draft: <PenLine size={14} strokeWidth={1.75} />,
-} as const;
-
-/** A tool row's mark in its group's stack, from what its row draws: a command's program, a call kind, else the tool. */
-function toolMark(row: ToolRowProps): { key: string; icon: ReactNode } {
-  const { entry, mode } = row;
-  if (mode === 'work' && row.refusal === null) {
-    const form = workflowFormOf(entry, row.names);
-    if (form !== null && form.form === 'row') return { key: 'workflow', icon: WORKFLOW_MARK };
-  }
-  if (row.login !== null) return { key: `login:${row.login.kind}`, icon: LOGIN_MARKS[row.login.kind] };
-  const gmail = gmailCallOf(entry);
-  if (gmail !== null) {
-    const kind = gmail.call.kind === 'search' ? 'search' : gmail.call.kind === 'read' ? 'read' : 'draft';
-    return { key: `gmail:${kind}`, icon: MAIL_MARKS[kind] };
-  }
-  const browser = browserCallOf(entry);
-  if (browser !== null) {
-    const verb = browserVerb(browser);
-    return { key: `browser:${verb}`, icon: BROWSER_ICONS[verb] };
-  }
-  const work = mode === 'work' ? workCallOf(entry, row.folder) : null;
-  if (work !== null) {
-    if (work.kind !== 'run') return { key: work.kind, icon: WORK_ICONS[work.kind] };
-    const command = work.command ?? work.title;
-    const program = commandProgram(command);
-    const brand = program === null ? null : programBrand(program);
-    return { key: brand === null ? 'run' : `run:${brand}`, icon: <CommandMark command={command} /> };
-  }
-  const web = webCallOf(entry);
-  if (web !== null) return webMark(web.call, web.result);
-  return { key: `tool:${entry.name}`, icon: GENERIC_MARK };
-}
-
-/** The calls' recorded time, or null when one has none (it runs, or never ended). */
-function groupTime(rows: readonly ToolRowProps[]): number | null {
-  let total = 0;
-  for (const row of rows) {
-    const ms = durationOf(row.entry);
-    if (ms === null) return null;
-    total += ms;
-  }
-  return total;
-}
-
-/**
  * Two or more tool calls in a row; the group's roving focus effect runs only when one of them changes. `active`: the
  * group is the tail of the running turn. A finished group starts closed; one with a failure or an open request opens.
  */
@@ -1785,7 +1077,13 @@ const ToolRunGroup = memo(
     const marks = useMemo(() => {
       const seen = new Map<string, ReactNode>();
       for (const row of rows) {
-        const mark = toolMark(row);
+        const mark = toolMark(row.entry, {
+          mode: row.mode,
+          folder: row.folder,
+          refusal: row.refusal,
+          names: row.names,
+          login: row.login,
+        });
         if (!seen.has(mark.key)) seen.set(mark.key, mark.icon);
       }
       return [...seen].map(([key, icon]) => ({ key, icon }));
@@ -1799,7 +1097,7 @@ const ToolRunGroup = memo(
         marks={marks}
         active={active}
         asking={asking}
-        totalMs={busy > 0 ? null : groupTime(rows)}
+        totalMs={busy > 0 ? null : groupTime(rows.map((row) => row.entry))}
         defaultOpen={failed > 0 || asking || active}
         openTick={openTick}
       >
@@ -3252,6 +2550,7 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
   const live = props.live;
   const agentLive = props.agentLive ?? true;
   const requests = props.host?.requests ?? NO_RUNS.requests;
+  const taskLiveSource = useMemo<TaskLiveSource>(() => ({ live, agentLive }), [live, agentLive]);
   const threadRuns = useMemo<ThreadRuns>(
     () => ({
       runs: runs ?? NO_RUNS.runs,
@@ -3308,124 +2607,126 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
   );
 
   const thread = (
-    <RunsContext.Provider value={threadRuns}>
-      <AgentsContext.Provider value={threadAgents}>
-        <RulesContext.Provider value={threadRules}>
-          <WakeReportsContext.Provider value={wakeReports}>
-            <div ref={props.contentRef} className="grid min-w-0 gap-6">
-              {props.top}
-              {props.transcriptError !== undefined && props.transcriptError !== null ? (
-                <Alert tone="warning" title={CHAT.transcriptError}>
-                  {props.inspectHref !== undefined ? (
-                    <ButtonLink to={props.inspectHref} size="sm" variant="ghost">
-                      {CHAT.inspect}
-                    </ButtonLink>
-                  ) : null}
-                </Alert>
-              ) : null}
-              {hidden > 0 ? (
-                <span className="flex justify-center">
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => {
-                      before.current = root?.scrollHeight ?? null;
-                      setMounted((n) => n + MOUNTED_TURNS);
-                    }}
-                  >
-                    {fill(CHAT.earlier, { n: Math.min(MOUNTED_TURNS, hidden) })}
-                  </Button>
-                </span>
-              ) : null}
-              {visible.map((turn, index) => {
-                const absolute = hidden + index;
-                const isLast = absolute === lastIndex;
-                const isEnd = absolute === endIndex;
-                const seen = seenEnds.get(turn.start);
-                const outcome = isEnd
-                  ? lastOutcome
-                  : turnOutcome(turn, {
-                      last: seen !== undefined,
-                      running: false,
-                      live: seen ?? null,
-                      mode,
-                      app: app(list[absolute + 1]),
-                    });
-                return (
-                  <TurnView
-                    key={turn.start}
-                    turn={turn}
-                    mode={mode}
-                    links={links}
-                    running={isLast && liveLast}
-                    tailLive={!((pending || compaction !== null || retry !== null || hook !== null) && working)}
-                    isLast={isEnd}
-                    outcome={outcome}
-                    endOutcome={isEnd && !endLive ? props.lastEnd?.outcome : undefined}
-                    stopped={seen?.outcome === 'cancelled'}
-                    asOfMs={props.asOfMs}
-                    model={props.model ?? null}
-                    folder={props.folder ?? null}
-                    tempRoot={props.tempRoot ?? null}
-                    offscreen={absolute < list.length - ALWAYS_PAINTED}
-                    liveFrom={liveFrom}
-                    shownText={shownText}
-                    actionDisabledReason={props.actionDisabledReason}
-                    canInstallAgent={props.canInstallAgent !== false}
-                    onTurnAction={props.onTurnAction}
-                    keptFor={isEnd ? (props.keptFor ?? null) : null}
-                    unload={isEnd ? props.unload : undefined}
-                    turnMarks={turnMarks?.get(turn.start)}
-                    switches={switches.get(turn.start)}
-                    askCalls={isLast ? props.askCalls : undefined}
-                    rewind={props.rewind}
+    <TaskLiveContext.Provider value={taskLiveSource}>
+      <RunsContext.Provider value={threadRuns}>
+        <AgentsContext.Provider value={threadAgents}>
+          <RulesContext.Provider value={threadRules}>
+            <WakeReportsContext.Provider value={wakeReports}>
+              <div ref={props.contentRef} className="grid min-w-0 gap-6">
+                {props.top}
+                {props.transcriptError !== undefined && props.transcriptError !== null ? (
+                  <Alert tone="warning" title={CHAT.transcriptError}>
+                    {props.inspectHref !== undefined ? (
+                      <ButtonLink to={props.inspectHref} size="sm" variant="ghost">
+                        {CHAT.inspect}
+                      </ButtonLink>
+                    ) : null}
+                  </Alert>
+                ) : null}
+                {hidden > 0 ? (
+                  <span className="flex justify-center">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => {
+                        before.current = root?.scrollHeight ?? null;
+                        setMounted((n) => n + MOUNTED_TURNS);
+                      }}
+                    >
+                      {fill(CHAT.earlier, { n: Math.min(MOUNTED_TURNS, hidden) })}
+                    </Button>
+                  </span>
+                ) : null}
+                {visible.map((turn, index) => {
+                  const absolute = hidden + index;
+                  const isLast = absolute === lastIndex;
+                  const isEnd = absolute === endIndex;
+                  const seen = seenEnds.get(turn.start);
+                  const outcome = isEnd
+                    ? lastOutcome
+                    : turnOutcome(turn, {
+                        last: seen !== undefined,
+                        running: false,
+                        live: seen ?? null,
+                        mode,
+                        app: app(list[absolute + 1]),
+                      });
+                  return (
+                    <TurnView
+                      key={turn.start}
+                      turn={turn}
+                      mode={mode}
+                      links={links}
+                      running={isLast && liveLast}
+                      tailLive={!((pending || compaction !== null || retry !== null || hook !== null) && working)}
+                      isLast={isEnd}
+                      outcome={outcome}
+                      endOutcome={isEnd && !endLive ? props.lastEnd?.outcome : undefined}
+                      stopped={seen?.outcome === 'cancelled'}
+                      asOfMs={props.asOfMs}
+                      model={props.model ?? null}
+                      folder={props.folder ?? null}
+                      tempRoot={props.tempRoot ?? null}
+                      offscreen={absolute < list.length - ALWAYS_PAINTED}
+                      liveFrom={liveFrom}
+                      shownText={shownText}
+                      actionDisabledReason={props.actionDisabledReason}
+                      canInstallAgent={props.canInstallAgent !== false}
+                      onTurnAction={props.onTurnAction}
+                      keptFor={isEnd ? (props.keptFor ?? null) : null}
+                      unload={isEnd ? props.unload : undefined}
+                      turnMarks={turnMarks?.get(turn.start)}
+                      switches={switches.get(turn.start)}
+                      askCalls={isLast ? props.askCalls : undefined}
+                      rewind={props.rewind}
+                    />
+                  );
+                })}
+                {placed !== null && placed.end.length > 0 ? (
+                  <div className="grid min-w-0 gap-3" data-thread-end-marks="">
+                    {placed.end.map((mark, n) => (
+                      <MarkLine key={`mark-end-${n}`} mark={mark} temp={props.tempRoot ?? null} />
+                    ))}
+                  </div>
+                ) : null}
+                {props.card}
+                {compaction !== null ? (
+                  <CompactionRow
+                    compaction={compaction}
+                    requests={props.host?.requests ?? []}
+                    conversationId={conversationId}
+                    first={!shape.some((entry) => entry.kind === 'compaction')}
+                    onStatus={props.onStatus}
                   />
-                );
-              })}
-              {placed !== null && placed.end.length > 0 ? (
-                <div className="grid min-w-0 gap-3" data-thread-end-marks="">
-                  {placed.end.map((mark, n) => (
-                    <MarkLine key={`mark-end-${n}`} mark={mark} temp={props.tempRoot ?? null} />
-                  ))}
-                </div>
-              ) : null}
-              {props.card}
-              {compaction !== null ? (
-                <CompactionRow
-                  compaction={compaction}
-                  requests={props.host?.requests ?? []}
-                  conversationId={conversationId}
-                  first={!shape.some((entry) => entry.kind === 'compaction')}
-                  onStatus={props.onStatus}
-                />
-              ) : null}
-              {retry !== null ? (
-                <RetryRow entry={retry} requests={props.host?.requests ?? []} conversationId={conversationId} />
-              ) : null}
-              {hook !== null ? <HookRow key={hook.startedAt} hookRun={hook} onStatus={props.onStatus} /> : null}
-              {recapWait !== null ? <RecapWaitRow since={recapWait.startedAt} onStatus={props.onStatus} /> : null}
-              {pending ? (
-                <PendingRow
-                  creating={props.creating === true}
-                  continuing={running && continuingTurn(last, props.turn?.continues)}
-                  turn={props.turn}
-                  host={props.host}
-                  model={props.model ?? null}
-                  conversationId={conversationId}
-                  quiet={quiet}
-                  work={working}
-                  since={waitSince}
-                  pages={messagePages(last)}
-                  modelSize={props.modelSize}
-                  onStatus={props.onStatus}
-                />
-              ) : null}
-            </div>
-          </WakeReportsContext.Provider>
-        </RulesContext.Provider>
-      </AgentsContext.Provider>
-    </RunsContext.Provider>
+                ) : null}
+                {retry !== null ? (
+                  <RetryRow entry={retry} requests={props.host?.requests ?? []} conversationId={conversationId} />
+                ) : null}
+                {hook !== null ? <HookRow key={hook.startedAt} hookRun={hook} onStatus={props.onStatus} /> : null}
+                {recapWait !== null ? <RecapWaitRow since={recapWait.startedAt} onStatus={props.onStatus} /> : null}
+                {pending ? (
+                  <PendingRow
+                    creating={props.creating === true}
+                    continuing={running && continuingTurn(last, props.turn?.continues)}
+                    turn={props.turn}
+                    host={props.host}
+                    model={props.model ?? null}
+                    conversationId={conversationId}
+                    quiet={quiet}
+                    work={working}
+                    since={waitSince}
+                    pages={messagePages(last)}
+                    modelSize={props.modelSize}
+                    onStatus={props.onStatus}
+                  />
+                ) : null}
+              </div>
+            </WakeReportsContext.Provider>
+          </RulesContext.Provider>
+        </AgentsContext.Provider>
+      </RunsContext.Provider>
+    </TaskLiveContext.Provider>
   );
   return (
     <PictureScope session={conversationId}>

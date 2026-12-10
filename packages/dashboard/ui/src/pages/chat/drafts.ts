@@ -64,6 +64,10 @@ interface HostDraftBucket {
   planNoticed: Set<string>;
   /** The place the user chose for the next Work conversation, in this window. */
   workPlace: FolderPick | null;
+  /** The Work place bound to an unsent NEW_PLACE draft/attachment/failed send; cleared once NEW_PLACE is empty. */
+  draftWorkPlace: FolderPick | null;
+  /** The place of the open Work conversation currently on screen, if any. */
+  openWorkPlace: { token: symbol; pick: FolderPick } | null;
 }
 
 function createHostDraftBucket(): HostDraftBucket {
@@ -77,6 +81,8 @@ function createHostDraftBucket(): HostDraftBucket {
     plans: new Map(),
     planNoticed: new Set(),
     workPlace: null,
+    draftWorkPlace: null,
+    openWorkPlace: null,
   };
 }
 
@@ -102,11 +108,26 @@ function bucket(): HostDraftBucket {
   return bucketFor(activeHostScope);
 }
 
-function sameFolderPick(a: FolderPick | null, b: FolderPick | null): boolean {
+export function sameFolderPick(a: FolderPick | null, b: FolderPick | null): boolean {
   if (a === b) return true;
   if (a === null || b === null) return false;
   if (a.kind !== b.kind) return false;
   return a.kind === 'none' || (b.kind === 'folder' && a.path === b.path);
+}
+
+function hasNewDraftContent(b: HostDraftBucket): boolean {
+  return (
+    (b.drafts.get(NEW_PLACE) ?? '') !== '' ||
+    (b.attachments.get(NEW_PLACE)?.length ?? 0) > 0 ||
+    (b.pending.get(NEW_PLACE)?.length ?? 0) > 0 ||
+    b.failures.has(NEW_PLACE)
+  );
+}
+
+function clearEmptyDraftWorkPlace(b: HostDraftBucket, place: string): boolean {
+  if (place !== NEW_PLACE || b.draftWorkPlace === null || hasNewDraftContent(b)) return false;
+  b.draftWorkPlace = null;
+  return true;
 }
 
 /** Active host draft scope: `'local'` for This Mac, or `'remote:<hostId>'` in Remote Control mode. */
@@ -138,6 +159,7 @@ export function setDraftHostScope(scope: string): void {
       for (const item of items) item.stop.abort();
     }
     outgoing.pending.clear();
+    clearEmptyDraftWorkPlace(outgoing, NEW_PLACE);
   }
   activeHostScope = scope;
   hostSwitchGeneration += 1;
@@ -178,11 +200,15 @@ export function readDraftInScope(scope: string, place: string): string {
 }
 
 export function writeDraftInScope(scope: string, place: string, text: string): void {
-  const { drafts } = bucketFor(scope);
-  if ((drafts.get(place) ?? '') === text) return;
-  if (text === '') drafts.delete(place);
-  else drafts.set(place, text);
-  if (scope === activeHostScope) draftTextChanged();
+  const b = bucketFor(scope);
+  if ((b.drafts.get(place) ?? '') === text) return;
+  if (text === '') b.drafts.delete(place);
+  else b.drafts.set(place, text);
+  const clearedFolder = clearEmptyDraftWorkPlace(b, place);
+  if (scope === activeHostScope) {
+    draftTextChanged();
+    if (clearedFolder) changed();
+  }
 }
 
 export function readDraft(place: string): string {
@@ -227,9 +253,10 @@ export function writeAttachmentsInScope(
   forgetEpoch: number = placeForgetEpochInScope(scope, place),
 ): void {
   if (forgetEpoch !== placeForgetEpochInScope(scope, place)) return;
-  const { attachments } = bucketFor(scope);
-  if (items.length === 0) attachments.delete(place);
-  else attachments.set(place, items);
+  const b = bucketFor(scope);
+  if (items.length === 0) b.attachments.delete(place);
+  else b.attachments.set(place, items);
+  clearEmptyDraftWorkPlace(b, place);
   if (scope === activeHostScope) changed();
 }
 
@@ -240,14 +267,19 @@ export function writeAttachments(
   epoch: number = placeEpoch(place),
 ): void {
   if (epoch !== placeEpoch(place)) return;
-  const { attachments } = bucket();
-  if (items.length === 0) attachments.delete(place);
-  else attachments.set(place, items);
+  const b = bucket();
+  if (items.length === 0) b.attachments.delete(place);
+  else b.attachments.set(place, items);
+  clearEmptyDraftWorkPlace(b, place);
   changed();
 }
 
+export function readPendingInScope(scope: string, place: string): readonly PendingPdf[] {
+  return buckets.get(scope)?.pending.get(place) ?? NO_PENDING;
+}
+
 export function readPending(place: string): readonly PendingPdf[] {
-  return bucket().pending.get(place) ?? NO_PENDING;
+  return readPendingInScope(activeHostScope, place);
 }
 
 /** Adds, replaces (same id) or with `null` removes one pending PDF; dropped when the place was forgotten or host switched since `epoch`. */
@@ -266,9 +298,10 @@ export function writePending(
     if (at === -1) next.push(item);
     else next[at] = item;
   }
-  const { pending } = bucket();
-  if (next.length === 0) pending.delete(place);
-  else pending.set(place, next);
+  const b = bucket();
+  if (next.length === 0) b.pending.delete(place);
+  else b.pending.set(place, next);
+  clearEmptyDraftWorkPlace(b, place);
   changed();
 }
 
@@ -305,18 +338,20 @@ export function writeFailedInScope(
   forgetEpoch: number = placeForgetEpochInScope(scope, place),
 ): void {
   if (forgetEpoch !== placeForgetEpochInScope(scope, place)) return;
-  const { failures } = bucketFor(scope);
-  if (record === null) failures.delete(place);
-  else failures.set(place, record);
+  const b = bucketFor(scope);
+  if (record === null) b.failures.delete(place);
+  else b.failures.set(place, record);
+  clearEmptyDraftWorkPlace(b, place);
   if (scope === activeHostScope) changed();
 }
 
 /** Dropped when `forgetPlace` removed the place or the active host switched after `epoch` was taken. */
 export function writeFailed(place: string, record: FailedSend | null, epoch: number = placeEpoch(place)): void {
   if (epoch !== placeEpoch(place)) return;
-  const { failures } = bucket();
-  if (record === null) failures.delete(place);
-  else failures.set(place, record);
+  const b = bucket();
+  if (record === null) b.failures.delete(place);
+  else b.failures.set(place, record);
+  clearEmptyDraftWorkPlace(b, place);
   changed();
 }
 
@@ -351,33 +386,102 @@ export function rememberPlace(mode: ChatMode, id: string): void {
   bucket().lastPlace[mode] = id;
 }
 
-/** A conversation that was deleted or is gone is nobody's place any more. */
-export function forgetPlace(id: string): void {
-  const b = bucket();
+/** A conversation that was deleted or is gone is nobody's place any more, scoped to `scope`'s host bucket. */
+export function forgetPlaceInScope(scope: string, id: string): void {
+  const b = bucketFor(scope);
   if (b.lastPlace.chat === id) b.lastPlace.chat = null;
   if (b.lastPlace.work === id) b.lastPlace.work = null;
   const hadDraft = b.drafts.delete(id);
   b.attachments.delete(id);
-  for (const item of readPending(id)) item.stop.abort();
+  for (const item of b.pending.get(id) ?? NO_PENDING) item.stop.abort();
   b.pending.delete(id);
   b.failures.delete(id);
   b.plans.delete(id);
   b.planNoticed.delete(id);
   b.forgets.set(id, (b.forgets.get(id) ?? 0) + 1);
-  if (hadDraft) draftTextChanged();
-  changed();
+  clearEmptyDraftWorkPlace(b, id);
+  if (scope === activeHostScope) {
+    if (hadDraft) draftTextChanged();
+    changed();
+  }
+}
+
+/** A conversation that was deleted or is gone is nobody's place any more. */
+export function forgetPlace(id: string): void {
+  forgetPlaceInScope(activeHostScope, id);
+}
+
+/** Null: no pick in this window for `scope`. */
+export function chosenFolderInScope(scope: string): FolderPick | null {
+  return buckets.get(scope)?.workPlace ?? null;
 }
 
 /** Null: no pick in this window for the active host. */
 export function chosenFolder(): FolderPick | null {
-  return bucket().workPlace;
+  return chosenFolderInScope(activeHostScope);
+}
+
+/** Sets the explicit New Work folder for `scope`'s bucket only, never touching another host's bucket. */
+export function chooseFolderInScope(scope: string, pick: FolderPick | null): void {
+  const b = bucketFor(scope);
+  const samePlace = sameFolderPick(b.workPlace, pick);
+  const clearedDraft = b.draftWorkPlace !== null;
+  if (samePlace && !clearedDraft) return;
+  b.workPlace = pick;
+  b.draftWorkPlace = null;
+  if (scope === activeHostScope) changed();
 }
 
 export function chooseFolder(pick: FolderPick | null): void {
-  const b = bucket();
-  if (sameFolderPick(b.workPlace, pick)) return;
-  b.workPlace = pick;
-  changed();
+  chooseFolderInScope(activeHostScope, pick);
+}
+
+/** The Work place bound to an unsent NEW_PLACE draft in `scope`, or null. */
+export function readNewDraftFolderInScope(scope: string): FolderPick | null {
+  const b = buckets.get(scope);
+  return b !== undefined && hasNewDraftContent(b) ? b.draftWorkPlace : null;
+}
+
+/** The Work place bound to an unsent NEW_PLACE draft in the active host, or null. */
+export function readNewDraftFolder(): FolderPick | null {
+  return readNewDraftFolderInScope(activeHostScope);
+}
+
+/** Binds `pick` to the active unsent NEW_PLACE draft in `scope` when no explicit folder is chosen yet. */
+export function bindNewDraftFolderInScope(scope: string, pick: FolderPick): void {
+  const b = bucketFor(scope);
+  if (b.workPlace !== null || !hasNewDraftContent(b) || sameFolderPick(b.draftWorkPlace, pick)) return;
+  b.draftWorkPlace = pick;
+  if (scope === activeHostScope) changed();
+}
+
+/** The reusable New Work place of a Work conversation, or null for Chat or an invalid/unknown folder. */
+export function conversationPlace(item: {
+  mode: ChatMode;
+  folder: string | null;
+  noFolder?: boolean;
+  cwdProblem?: unknown;
+}): FolderPick | null {
+  if (item.mode !== 'work') return null;
+  if (item.noFolder === true) return { kind: 'none' };
+  if (item.cwdProblem !== undefined || item.folder === null || item.folder === '') return null;
+  return { kind: 'folder', path: item.folder };
+}
+
+/** Records (or clears, if owned by `token`) the open Work conversation's place for `scope`. */
+export function setOpenWorkPlaceInScope(scope: string, token: symbol, pick: FolderPick | null): void {
+  const b = buckets.get(scope);
+  if (pick === null) {
+    if (b?.openWorkPlace?.token === token) b.openWorkPlace = null;
+    return;
+  }
+  bucketFor(scope).openWorkPlace = { token, pick };
+}
+
+/** Pins the currently open Work conversation's place as the New Work folder, when one is open on the active host. */
+export function pinOpenWorkFolder(): void {
+  const open = bucket().openWorkPlace;
+  if (open !== null) chooseFolder(open.pick);
 }
 
 /** With no pick in this window: the place of the newest Work conversation, else none. */
@@ -393,6 +497,13 @@ export function defaultPick(
 /** The place of the next Work conversation: a pick, or none yet (`loading`: the Work list is on its way; `unset`: it failed). */
 export type NewPlace = FolderPick | { kind: 'loading' } | { kind: 'unset' };
 
+/** The default Work place latched for one New Work visit so a Work list reload never silently changes its folder. */
+export interface SettledPlace {
+  hostScope: string;
+  visit: string;
+  pick: FolderPick;
+}
+
 type ListedRows = ReadonlyArray<{ cwd: string | null; updatedAt: number; noFolder?: boolean }>;
 
 /**
@@ -403,6 +514,45 @@ export function newPlace(choice: FolderPick | null, list: { rows: ListedRows | u
   if (choice !== null) return choice;
   if (list.rows !== undefined) return defaultPick(list.rows);
   return list.failed ? { kind: 'unset' } : { kind: 'loading' };
+}
+
+/**
+ * The New Work screen's place, stabilized for the active visit and host once fresh Work data arrives. An explicit
+ * `choice` always wins; else a `draftChoice` bound to an unsent draft holds across remounts; otherwise the first
+ * concrete non-refreshing default (`folder` or `none`) while `active` holds across subsequent list reloads (for
+ * example deleting the last conversation in that folder) until a new visit, host switch, or explicit choice.
+ */
+export function settleNewPlace(
+  prev: SettledPlace | null,
+  input: {
+    choice: FolderPick | null;
+    draftChoice?: FolderPick | null;
+    list: { rows: ListedRows | undefined; failed: boolean; refreshing?: boolean };
+    hostScope: string;
+    visit: string;
+    active: boolean;
+  },
+): { place: NewPlace; settled: SettledPlace | null } {
+  if (input.choice !== null) return { place: input.choice, settled: null };
+  const kept = prev !== null && prev.hostScope === input.hostScope && prev.visit === input.visit ? prev : null;
+  if (input.draftChoice != null) {
+    const settled =
+      kept !== null && sameFolderPick(kept.pick, input.draftChoice)
+        ? kept
+        : { hostScope: input.hostScope, visit: input.visit, pick: input.draftChoice };
+    return { place: input.draftChoice, settled };
+  }
+  if (kept !== null) return { place: kept.pick, settled: kept };
+  const resolved = newPlace(null, input.list);
+  if (
+    input.active &&
+    input.list.refreshing !== true &&
+    !input.list.failed &&
+    (resolved.kind === 'folder' || resolved.kind === 'none')
+  ) {
+    return { place: resolved, settled: { hostScope: input.hostScope, visit: input.visit, pick: resolved } };
+  }
+  return { place: resolved, settled: null };
 }
 
 /** Why Send and a move up wait for the place; undefined once there is one. */

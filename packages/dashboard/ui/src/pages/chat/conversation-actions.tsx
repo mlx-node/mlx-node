@@ -136,10 +136,19 @@ export function RenameDialog({ target, onOpenChange, onRenamed, returnFocus }: R
   );
 }
 
+export interface DeleteTarget {
+  id: string;
+  title: string;
+  mode: ChatMode;
+  folder: string | null;
+  noFolder?: boolean;
+}
+
 /** The one delete confirmation of a conversation: at its button (ConfirmPopover) or from the palette (ConfirmDialog). */
 export function deleteContent(
-  item: { id: string; title: string; mode: ChatMode; folder: string | null; noFolder?: boolean },
-  onDeleted: (id: string) => void,
+  item: DeleteTarget,
+  onDeleted: (item: DeleteTarget) => void,
+  onBeforeDelete?: (item: DeleteTarget) => ((ok: boolean) => void) | void,
 ): ConfirmContent {
   return {
     title: CHAT.deleteTitle,
@@ -152,13 +161,16 @@ export function deleteContent(
     tone: 'danger',
     errorTitle: CHAT.deleteError,
     onConfirm: async () => {
+      const finish = onBeforeDelete?.(item);
       try {
         await mutate('DELETE', conversationPath(item.id));
       } catch (err) {
+        finish?.(false);
         if (err instanceof DashboardApiError && err.reason === 'conversation-busy') throw new Error(CHAT.deleteBusy);
         throw new Error(`${CHAT.tryAgain}.`);
       }
+      finish?.(true);
     },
-    onDone: () => onDeleted(item.id),
+    onDone: () => onDeleted(item),
   };
 }

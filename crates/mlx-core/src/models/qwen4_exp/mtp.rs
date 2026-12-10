@@ -211,6 +211,7 @@ enum PendingTarget {
     SingleStep {
         base: Box<DecoderState>,
         after: Box<DecoderState>,
+        hidden: Vec<MxArray>,
     },
     /// Zero-clone speculative verification ticket (`L = 1..=4`, `1..=4` rows/lane).
     /// Applies in-place to the lane's settled pre-wave `DecoderState` on `commit_mtp`.
@@ -220,7 +221,6 @@ enum PendingTarget {
 struct Pending {
     target: PendingTarget,
     base_pos: usize,
-    hidden: Vec<MxArray>,
     tokens: Vec<u32>,
     taps: Option<super::decoder::TappedRows>,
     logits: MxArray,
@@ -859,13 +859,13 @@ impl Inner {
         })
     }
 
-    /// Batched inline MTP proposal for `W = 2..=4` concurrent lanes at
+    /// Batched inline MTP proposal for `W = 2..=8` concurrent lanes at
     /// `depth = 1..=3`.
     ///
     /// Runs step 0 batched across all `W` lanes (ONE `blk.40` + `lm_head_greedy`
     /// pass + ONE GPU sync), applies per-lane `CopyHistory` short-circuiting
     /// capped so total verify rows stay within `VERIFY_LANE_MAX_TOTAL_ROWS`
-    /// (`16`), and runs steps `1..max_neural_steps` batched across only the
+    /// (`32`), and runs steps `1..max_neural_steps` batched across only the
     /// subset of lanes that still need further neural drafts (or solo
     /// `draft_step_greedy_window` when 1 lane remains). Falls back cleanly to
     /// per-lane [`Self::propose_mtp_owner`] for mixed/sampled/confidence waves
@@ -1363,9 +1363,9 @@ impl Inner {
                                 target: PendingTarget::SingleStep {
                                     base: Box::new(base),
                                     after: Box::new(after_state),
+                                    hidden,
                                 },
                                 base_pos,
-                                hidden,
                                 tokens: row.tokens.clone(),
                                 taps,
                                 logits: logits.clone(),
@@ -1386,8 +1386,8 @@ impl Inner {
         }
 
         // Fast path 2 (Wave 2): unified batched multi-lane & solo speculative
-        // verify (`L = 1..=4`, `total_rows <= 16`) -> ONE 48-layer `verify_lanes`
-        // pass with deferred-fold GDN (36 dispatches/wave), batched PLE (1 pre-conv),
+        // verify (`L = 1..=8`, `total_rows <= 32`) -> ONE 48-layer `verify_lanes`
+        // pass with deferred-fold GDN, batched PLE (1 pre-conv),
         // batched paged QSA (12 dispatches/wave, 0 gather copies), and zero-clone
         // `VerifyLaneTicket` (zero `DecoderState` clones!).
         if !rows.is_empty()
@@ -1441,7 +1441,6 @@ impl Inner {
                             Error::from_reason("Qwen4 verify_lanes did not produce a lane ticket")
                         })?;
                         let base_pos = ticket.base_history_len;
-                        let hidden = ticket.hidden_rows.clone();
                         let taps = ticket.taps.take();
                         self.rows.insert(lane.seq, lane.state);
                         self.mtp.pending.insert(
@@ -1449,7 +1448,6 @@ impl Inner {
                             Pending {
                                 target: PendingTarget::Ticket(ticket),
                                 base_pos,
-                                hidden,
                                 tokens: row.tokens.clone(),
                                 taps,
                                 logits: logits.clone(),
@@ -1503,7 +1501,6 @@ impl Inner {
                         Error::from_reason("Qwen4 verify_lanes did not produce a lane ticket")
                     })?;
                     let base_pos = ticket.base_history_len;
-                    let hidden = ticket.hidden_rows.clone();
                     let taps = ticket.taps.take();
                     self.rows.insert(lane.seq, lane.state);
                     self.mtp.pending.insert(
@@ -1511,7 +1508,6 @@ impl Inner {
                         Pending {
                             target: PendingTarget::Ticket(ticket),
                             base_pos,
-                            hidden,
                             tokens: row.tokens.clone(),
                             taps,
                             logits: batch_logits.clone(),
@@ -1569,6 +1565,10 @@ impl Inner {
         let mut committed_taps = Vec::new();
         let mut synced = false;
         let mut any_checkpoint_queued = false;
+        let direct_identity_ready = self
+            .decoder
+            .weights
+            .direct_identity_ready(self.decoder.config.num_hidden_layers);
         for row in rows {
             results.push((|| {
                 // Phase 1: validate pending transaction & `row.keep` BEFORE
@@ -1662,11 +1662,7 @@ impl Inner {
                         // during verify; materialize the tiny rebuilt `ple_conv` /
                         // `index_tail` slices here BEFORE mutating state or rolling
                         // back KV. Direct-mode Metal keeps them lazy (zero extra syncs!).
-                        if !self
-                            .decoder
-                            .weights
-                            .direct_identity_ready(self.decoder.config.num_hidden_layers)
-                        {
+                        if !direct_identity_ready {
                             let lazy_frontier: Vec<&MxArray> = prepared
                                 .arrays()
                                 .into_iter()
@@ -1701,16 +1697,25 @@ impl Inner {
                     Error::from_reason("Qwen4 verifier commit has no transaction")
                 })?;
                 let base_pos = pending.base_pos;
-                match (pending.target, prepared_ticket) {
-                    (PendingTarget::SingleStep { base, after }, None) => {
+                let observe_source = match (pending.target, prepared_ticket) {
+                    (
+                        PendingTarget::SingleStep {
+                            base,
+                            after,
+                            hidden,
+                        },
+                        None,
+                    ) => {
                         let state = if row.keep == 0 { *base } else { *after };
                         self.decoder.restore_state(state);
+                        (Some(hidden), None)
                     }
-                    (PendingTarget::Ticket(_), Some(prepared)) => {
+                    (PendingTarget::Ticket(ticket), Some(prepared)) => {
                         prepared.apply_to_decoder(&mut self.decoder);
+                        (None, Some(ticket))
                     }
                     _ => unreachable!("Qwen4 pending target changed during commit_mtp"),
-                }
+                };
                 self.sync_saved_history_from_decoder();
                 if let Some((boundary, cell)) = boundary_capture {
                     self.store_bf16_decode_checkpoint(row.seq_id, boundary, cell);
@@ -1742,11 +1747,32 @@ impl Inner {
                         .copy_history
                         .note_verify_result(proposed_extra, row.keep);
                 }
-                self.observe_mtp(
-                    row.seq_id,
-                    &pending.tokens[..row.keep],
-                    &pending.hidden[..row.keep],
-                )
+                match observe_source {
+                    (Some(hidden), None) => self.observe_mtp(
+                        row.seq_id,
+                        &pending.tokens[..row.keep],
+                        &hidden[..row.keep],
+                    ),
+                    (None, Some(ticket)) => {
+                        if row.keep == 0 || !self.mtp_tracking(row.seq_id) {
+                            self.observe_mtp(row.seq_id, &[], &[])
+                        } else if !ticket.hidden_rows.is_empty() {
+                            self.observe_mtp(
+                                row.seq_id,
+                                &pending.tokens[..row.keep],
+                                &ticket.hidden_rows[..row.keep],
+                            )
+                        } else {
+                            let window = ticket.hidden_window(row.keep)?;
+                            self.observe_mtp_window(
+                                row.seq_id,
+                                &pending.tokens[..row.keep],
+                                &window,
+                            )
+                        }
+                    }
+                    _ => unreachable!("Qwen4 observe_source variant mismatch"),
+                }
             })());
         }
         // Safety net: ensure no pending verify timer leaks if all rows errored

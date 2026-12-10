@@ -50,8 +50,11 @@ struct GdnVerifyBatchParams {
   uint32_t qkv_stride_t;
   uint32_t z_stride_t;
   uint32_t prev_qkv_stride_t;
+  uint32_t a_stride_t;
+  uint32_t b_stride_t;
   uint32_t _pad0;
 };
+static_assert(sizeof(GdnVerifyBatchParams) == 64, "GdnVerifyBatchParams ABI");
 
 struct GdnVerifyBatchLanesParams {
   uint32_t num_lanes;
@@ -72,9 +75,13 @@ struct GdnVerifyBatchLanesParams {
   int32_t  prev_row_offsets[4];
   uint32_t prev_masks[4];
   uint32_t conv_in_lane_idx[4];
-  uint32_t _pad0;
+  uint32_t a_stride_t;
+  uint32_t b_stride_t;
+  uint32_t conv_out_lane_offset;
+  uint32_t _pad1;
+  uint32_t _pad2;
 };
-static_assert(sizeof(GdnVerifyBatchLanesParams) == 128, "GdnVerifyBatchLanesParams ABI");
+static_assert(sizeof(GdnVerifyBatchLanesParams) == 144, "GdnVerifyBatchLanesParams ABI");
 
 struct GdnReplaySettleParams {
   uint32_t num_lanes;
@@ -99,8 +106,11 @@ struct GdnDecodeBatchParams {
   uint32_t hv;
   uint32_t qkv_stride_t;
   uint32_t z_stride_t;
+  uint32_t a_stride_t;
+  uint32_t b_stride_t;
   uint32_t _pad0;
 };
+static_assert(sizeof(GdnDecodeBatchParams) == 48, "GdnDecodeBatchParams ABI");
 
 // Matches MLX `bf16_math.h` + `precise_sigmoid.metal.inc` for T = bfloat.
 inline bfloat qwen4_precise_sigmoid_bf16(bfloat x) {
@@ -305,11 +315,13 @@ inline uint qwen4_path_row(uint mask, uint k) {
           float4(values[0], values[1], values[2], values[3]);
     }
   } else if (sg == 3u && lane == 0u) {
-    float ax = a[ulong(l) * ulong(HV) + ulong(hv)] + dt[hv];
+    const ulong a_st = ulong(params.a_stride_t != 0u ? params.a_stride_t : HV);
+    const ulong b_st = ulong(params.b_stride_t != 0u ? params.b_stride_t : HV);
+    float ax = a[ulong(l) * a_st + ulong(hv)] + dt[hv];
     float softplus =
         metal::max(ax, 0.0f) + qwen4_log1p(metal::precise::exp(-metal::abs(ax)));
     gates[0] = metal::precise::exp(softplus * scale[hv]);
-    gates[1] = qwen4_precise_sigmoid_f32(b[ulong(l) * ulong(HV) + ulong(hv)]);
+    gates[1] = qwen4_precise_sigmoid_f32(b[ulong(l) * b_st + ulong(hv)]);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -482,11 +494,13 @@ inline uint qwen4_path_row(uint mask, uint k) {
   }
 
   if (sg == 0u && lane == 0u) {
-    float ax = a[ulong(l) * ulong(HV) + ulong(hv)] + dt[hv];
+    const ulong a_st = ulong(params.a_stride_t != 0u ? params.a_stride_t : HV);
+    const ulong b_st = ulong(params.b_stride_t != 0u ? params.b_stride_t : HV);
+    float ax = a[ulong(l) * a_st + ulong(hv)] + dt[hv];
     float softplus =
         metal::max(ax, 0.0f) + qwen4_log1p(metal::precise::exp(-metal::abs(ax)));
     gates[0] = metal::precise::exp(softplus * scale[hv]);
-    gates[1] = qwen4_precise_sigmoid_f32(b[ulong(l) * ulong(HV) + ulong(hv)]);
+    gates[1] = qwen4_precise_sigmoid_f32(b[ulong(l) * b_st + ulong(hv)]);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -753,11 +767,13 @@ inline uint qwen4_path_row(uint mask, uint k) {
     }
 
     if (sg == 0u && lane == 0u) {
-      float ax = a[cur_row * ulong(HV) + ulong(hv)] + dt[hv];
+      const ulong a_st = ulong(params.a_stride_t != 0u ? params.a_stride_t : HV);
+      const ulong b_st = ulong(params.b_stride_t != 0u ? params.b_stride_t : HV);
+      float ax = a[cur_row * a_st + ulong(hv)] + dt[hv];
       float softplus =
           metal::max(ax, 0.0f) + qwen4_log1p(metal::precise::exp(-metal::abs(ax)));
       float decay = metal::precise::exp(softplus * scale[hv]);
-      float beta = qwen4_precise_sigmoid_f32(b[cur_row * ulong(HV) + ulong(hv)]);
+      float beta = qwen4_precise_sigmoid_f32(b[cur_row * b_st + ulong(hv)]);
       gates[0] = decay;
       gates[1] = beta;
       g_tape[cur_row * ulong(HV) + ulong(hv)] = decay;
@@ -1045,11 +1061,13 @@ inline uint qwen4_path_row(uint mask, uint k) {
     }
 
     if (sg == 0u && lane == 0u) {
-      float ax = a[cur_row * ulong(HV) + ulong(hv)] + dt[hv];
+      const ulong a_st = ulong(params.a_stride_t != 0u ? params.a_stride_t : HV);
+      const ulong b_st = ulong(params.b_stride_t != 0u ? params.b_stride_t : HV);
+      float ax = a[cur_row * a_st + ulong(hv)] + dt[hv];
       float softplus =
           metal::max(ax, 0.0f) + qwen4_log1p(metal::precise::exp(-metal::abs(ax)));
       float decay = metal::precise::exp(softplus * scale[hv]);
-      float beta = qwen4_precise_sigmoid_f32(b[cur_row * ulong(HV) + ulong(hv)]);
+      float beta = qwen4_precise_sigmoid_f32(b[cur_row * b_st + ulong(hv)]);
       gates[0] = decay;
       gates[1] = beta;
       if (is_primary) {
@@ -1249,7 +1267,7 @@ inline uint qwen4_path_row(uint mask, uint k) {
     const uint col0 = sg * 128u + lane * 4u;
     const uint ch0 = vec * 128u + lane * 4u;
     const ulong conv_in_base = ulong(params.conv_in_lane_idx[l]) * ulong(hist_len) * ulong(W);
-    const ulong conv_out_base = ulong(l) * ulong(hist_len) * ulong(W);
+    const ulong conv_out_base = ulong(params.conv_out_lane_offset + l) * ulong(hist_len) * ulong(W);
     const bool write_conv_out = (sg == 2u || owns_hk);
     for (uint j = 0u; j < hist_len; ++j) {
       const uint src = pk + j;
@@ -1381,11 +1399,13 @@ inline uint qwen4_path_row(uint mask, uint k) {
             bfloat4(bfloat(values[0]), bfloat(values[1]), bfloat(values[2]), bfloat(values[3]));
       }
     } else if (sg == 3u && lane == 0u) {
-      float ax = a[cur_row * ulong(HV) + ulong(hv)] + dt[hv];
+      const ulong a_st = ulong(params.a_stride_t != 0u ? params.a_stride_t : HV);
+      const ulong b_st = ulong(params.b_stride_t != 0u ? params.b_stride_t : HV);
+      float ax = a[cur_row * a_st + ulong(hv)] + dt[hv];
       float softplus =
           metal::max(ax, 0.0f) + qwen4_log1p(metal::precise::exp(-metal::abs(ax)));
       float decay = metal::precise::exp(softplus * scale[hv]);
-      float beta = qwen4_precise_sigmoid_f32(b[cur_row * ulong(HV) + ulong(hv)]);
+      float beta = qwen4_precise_sigmoid_f32(b[cur_row * b_st + ulong(hv)]);
       gates[0] = decay;
       gates[1] = beta;
       g_tape[cur_row * ulong(HV) + ulong(hv)] = decay;
@@ -1599,7 +1619,7 @@ inline uint qwen4_path_row(uint mask, uint k) {
     const uint col0 = sg * 128u + lane * 4u;
     const uint ch0 = vec * 128u + lane * 4u;
     const ulong conv_in_base = ulong(params.conv_in_lane_idx[l]) * ulong(hist_len) * ulong(W);
-    const ulong conv_out_base = ulong(l) * ulong(hist_len) * ulong(W);
+    const ulong conv_out_base = ulong(params.conv_out_lane_offset + l) * ulong(hist_len) * ulong(W);
     const bool write_conv_out = is_primary && (sg == 2u || owns_hk);
     for (uint j = 0u; j < hist_len; ++j) {
       const uint src = pk + j;
@@ -1733,11 +1753,13 @@ inline uint qwen4_path_row(uint mask, uint k) {
         }
       }
     } else if (sg == 3u && lane == 0u) {
-      float ax = a[cur_row * ulong(HV) + ulong(hv)] + dt[hv];
+      const ulong a_st = ulong(params.a_stride_t != 0u ? params.a_stride_t : HV);
+      const ulong b_st = ulong(params.b_stride_t != 0u ? params.b_stride_t : HV);
+      float ax = a[cur_row * a_st + ulong(hv)] + dt[hv];
       float softplus =
           metal::max(ax, 0.0f) + qwen4_log1p(metal::precise::exp(-metal::abs(ax)));
       float decay = metal::precise::exp(softplus * scale[hv]);
-      float beta = qwen4_precise_sigmoid_f32(b[cur_row * ulong(HV) + ulong(hv)]);
+      float beta = qwen4_precise_sigmoid_f32(b[cur_row * b_st + ulong(hv)]);
       gates[0] = decay;
       gates[1] = beta;
       if (is_primary) {
@@ -1958,12 +1980,14 @@ inline void qwen4_gdn_verify_tree_impl(
     }
   }
   if (sg == 0u && lane < T) {
+    const ulong a_st = ulong(params.a_stride_t != 0u ? params.a_stride_t : HV);
+    const ulong b_st = ulong(params.b_stride_t != 0u ? params.b_stride_t : HV);
     paths[lane] = tree_ancestors[lane];
-    float ax = a[ulong(lane) * ulong(HV) + ulong(hv)] + dt[hv];
+    float ax = a[ulong(lane) * a_st + ulong(hv)] + dt[hv];
     float softplus =
         metal::max(ax, 0.0f) + qwen4_log1p(metal::precise::exp(-metal::abs(ax)));
     float dec = metal::precise::exp(softplus * scale[hv]);
-    float bet = qwen4_precise_sigmoid_f32(b[ulong(lane) * ulong(HV) + ulong(hv)]);
+    float bet = qwen4_precise_sigmoid_f32(b[ulong(lane) * b_st + ulong(hv)]);
     decay_all[lane] = dec;
     beta_all[lane] = bet;
     if (is_primary) {
@@ -2260,12 +2284,14 @@ inline void qwen4_gdn_verify_tree_impl(
       *reinterpret_cast<device bfloat4*>(conv_out + ulong(j) * ulong(W) + ulong(ch0)) = val4;
     }
   } else if (sg == 31u && lane < T) {
+    const ulong a_st = ulong(params.a_stride_t != 0u ? params.a_stride_t : HV);
+    const ulong b_st = ulong(params.b_stride_t != 0u ? params.b_stride_t : HV);
     paths[lane] = tree_ancestors[lane];
-    float ax = a[ulong(lane) * ulong(HV) + ulong(hv)] + dt[hv];
+    float ax = a[ulong(lane) * a_st + ulong(hv)] + dt[hv];
     float softplus =
         metal::max(ax, 0.0f) + qwen4_log1p(metal::precise::exp(-metal::abs(ax)));
     float dec = metal::precise::exp(softplus * scale[hv]);
-    float bet = qwen4_precise_sigmoid_f32(b[ulong(lane) * ulong(HV) + ulong(hv)]);
+    float bet = qwen4_precise_sigmoid_f32(b[ulong(lane) * b_st + ulong(hv)]);
     decay_all[lane] = dec;
     beta_all[lane] = bet;
     g_tape[ulong(lane) * ulong(HV) + ulong(hv)] = dec;

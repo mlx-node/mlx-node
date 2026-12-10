@@ -283,3 +283,92 @@ fn direct_identity_moe_batch_keeps_grouped_moe_for_small_m_and_matches_off() {
         );
     }
 }
+
+#[test]
+fn direct_identity_prefill_skips_ple_flush_when_pinned_and_skips_cadence_when_metal_paced() {
+    let path = mlx_core_tests::fixture("qwen4-exp/model.gguf");
+    let store = weights::Store::open_fixture(&path, None).unwrap();
+    let config = gguf::config(&store).unwrap();
+    let ple_layer = config
+        .ple_layer_ids
+        .first()
+        .and_then(|&id| id.checked_sub(1))
+        .expect("fixture has at least one PLE layer");
+    assert!(ple_layer > 0 && ple_layer != 20);
+    let mut dec = Decoder::new(config, store).unwrap();
+    let mut upgraded = (*dec.config).clone();
+    upgraded.num_hidden_layers = 48;
+    dec.config = Arc::new(upgraded);
+    dec.device_routes = DeviceRouteMode::DirectIdentity;
+    dec.weights.plan.physical_bytes = Some(128 << 30);
+
+    // Unpaced + unpinned: flushes before PLE layer and at cadence=20 (i=19).
+    assert!(dec.prefill_should_submit_mlp_with_options(ple_layer - 1, false, false));
+    assert!(dec.prefill_should_submit_mlp_with_options(19, false, false));
+    assert!(!dec.prefill_should_submit_mlp_with_options(47, false, false));
+
+    // Unpaced + pinned PLE: skips pre-PLE flush (zero disk PLE I/O), keeps cadence=20.
+    assert!(!dec.prefill_should_submit_mlp_with_options(ple_layer - 1, false, true));
+    assert!(dec.prefill_should_submit_mlp_with_options(19, false, true));
+
+    // Metal-paced + unpinned PLE: keeps pre-PLE flush, skips redundant cadence=20 flush.
+    assert!(dec.prefill_should_submit_mlp_with_options(ple_layer - 1, true, false));
+    assert!(!dec.prefill_should_submit_mlp_with_options(19, true, false));
+
+    // Metal-paced + pinned PLE: skips both pre-PLE and cadence flushes.
+    assert!(!dec.prefill_should_submit_mlp_with_options(ple_layer - 1, true, true));
+    assert!(!dec.prefill_should_submit_mlp_with_options(19, true, true));
+
+    // Resumable prefill pacing window scales to 8 only for Metal-paced budgets >= 80ms,
+    // <= 48L, and outside deep-context >2K chunks (`chunk_len > 2048 && end_pos >= 32_768`).
+    assert_eq!(
+        Decoder::resumable_prefill_window_layers(true, 80.0, 48, 1024, 4096),
+        8
+    );
+    assert_eq!(
+        Decoder::resumable_prefill_window_layers(true, 120.0, 48, 1024, 4096),
+        8
+    );
+    assert_eq!(
+        Decoder::resumable_prefill_window_layers(true, 79.9, 48, 1024, 4096),
+        4
+    );
+    assert_eq!(
+        Decoder::resumable_prefill_window_layers(true, 0.0001, 48, 1024, 4096),
+        4
+    );
+    assert_eq!(
+        Decoder::resumable_prefill_window_layers(true, 0.0, 48, 1024, 4096),
+        4
+    );
+    assert_eq!(
+        Decoder::resumable_prefill_window_layers(false, 120.0, 48, 1024, 4096),
+        4
+    );
+    assert_eq!(
+        Decoder::resumable_prefill_window_layers(true, 120.0, 64, 1024, 4096),
+        4
+    );
+    // Deep-context 4K prefill chunks cap at 4 layers to avoid decode pacing overshoot,
+    // while shallow 4K chunks and deep <=2K chunks keep 8 layers.
+    assert_eq!(
+        Decoder::resumable_prefill_window_layers(true, 120.0, 48, 4096, 32_768),
+        4
+    );
+    assert_eq!(
+        Decoder::resumable_prefill_window_layers(true, 120.0, 48, 2049, 32_768),
+        4
+    );
+    assert_eq!(
+        Decoder::resumable_prefill_window_layers(true, 120.0, 48, 4096, 32_767),
+        8
+    );
+    assert_eq!(
+        Decoder::resumable_prefill_window_layers(true, 120.0, 48, 4096, 16_384),
+        8
+    );
+    assert_eq!(
+        Decoder::resumable_prefill_window_layers(true, 120.0, 48, 2048, 96_000),
+        8
+    );
+}

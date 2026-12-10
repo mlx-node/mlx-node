@@ -6,13 +6,13 @@ mod tests {
 
     use mlx_core::engine::governor::allocate::Denial;
     use mlx_core::engine::scheduler::{
-        BlockTelemetry, DEFAULT_DECODE_SHARE, JudgePolicy, MeasuredConfig, MeasuredUnit,
-        MemoryTelemetry, PREFILL_CHUNK_ROWS, PREFILL_PASS_MS, PreemptedTurn, PreemptionMode,
-        Prepared, RetryClock, RowStepResult, Scheduler, SchedulerAction, SchedulerCounterSnapshot,
-        SchedulerError, SpeculativeRowResult, StepExecutor, StepKind, StepPlan, StepResult,
-        StepRow, TurnState, TurnStatus, clamp_scheduled_output_tokens, install_preemption_replay,
-        is_paged_allocation_blocked, memory_admission_decision, scheduled_materialized_tokens,
-        select_preemption_mode,
+        BlockTelemetry, DEFAULT_DECODE_SHARE, JudgePolicy, MAX_OVERTAKES, MeasuredConfig,
+        MeasuredUnit, MemoryTelemetry, PREFILL_CHUNK_ROWS, PREFILL_PASS_MS, PreemptedTurn,
+        PreemptionMode, Prepared, RetryClock, RowStepResult, Scheduler, SchedulerAction,
+        SchedulerCounterSnapshot, SchedulerError, SpeculativeRowResult, StepExecutor, StepKind,
+        StepPlan, StepResult, StepRow, TurnState, TurnStatus, clamp_scheduled_output_tokens,
+        install_preemption_replay, is_paged_allocation_blocked, memory_admission_decision,
+        scheduled_materialized_tokens, select_preemption_mode,
     };
     use mlx_core::transformer::paged_kv_cache_adapter::SeqId;
 
@@ -2549,8 +2549,19 @@ mod tests {
         assert_eq!(running_mut(&mut scheduler, 2).prefill_unit, Some((0, 2048)));
         assert_eq!(running_mut(&mut scheduler, 2).num_computed_tokens, 0);
 
-        // A shorter non-overdue candidate must not be served ahead of paused lane 2.
+        // A shorter non-overdue candidate must not be served ahead of paused lane 2,
+        // while `serves_candidate_after_started_passes` projects lane 2 past its held
+        // 2,048-row unit (`40_000 - 2_048 = 37_952` remaining): returning `true` for
+        // a 300-row candidate, and `false` for both a 39,000-row candidate (between
+        // 37,952 and 40,000) and a 50,000-row candidate.
         assert!(!scheduler.serves_candidate(9, 0, 300, None, 0, true));
+        assert!(scheduler.serves_candidate_after_started_passes(9, 0, 300, None, 0, true, None));
+        assert!(
+            !scheduler.serves_candidate_after_started_passes(9, 0, 39_000, None, 0, true, None)
+        );
+        assert!(
+            !scheduler.serves_candidate_after_started_passes(9, 0, 50_000, None, 0, true, None)
+        );
 
         // Even once admitted as a running lane, shorter newcomer lane 3 must NOT
         // overtake paused lane 2 mid-unit.
@@ -2592,5 +2603,206 @@ mod tests {
             vec![(1, 5, 6), (3, 0, 2048)],
             "overdue lane must still take priority over non-overdue started lane"
         );
+
+        // Projection overtake fidelity:
+        // (a) An older unserved peer 1 overtake below `MAX_OVERTAKES` becomes overdue
+        //     when the younger started unit finishes, so `serves_candidate_after_started_passes`
+        //     must NOT admit a short candidate ahead of it.
+        let mut scheduler3 = measured_scheduler(262_144, 0.0);
+        push_decoder(&mut scheduler3, 1);
+        push_pass_prefill(&mut scheduler3, 2, 50_000, 0); // older peer (arrival_order 1)
+        push_pass_prefill(&mut scheduler3, 3, 40_000, 0); // younger peer (arrival_order 2)
+        running_mut(&mut scheduler3, 2).overtaken = mlx_core::engine::scheduler::MAX_OVERTAKES - 1;
+        let mut exec3 = passes(3, &[40_000], 95_000);
+        step(&mut scheduler3, &mut exec3);
+        assert_eq!(
+            running_mut(&mut scheduler3, 3).prefill_unit,
+            Some((0, 2048))
+        );
+        assert!(
+            !scheduler3.serves_candidate_after_started_passes(9, 0, 300, None, 0, true, None),
+            "older peer crossing MAX_OVERTAKES after younger held unit completes must block short newcomer"
+        );
+
+        // (b) An overdue started lane resets its `overtaken` count to 0 when its held
+        //     unit completes, so a shorter candidate leads next once the unit finishes.
+        let mut scheduler4 = measured_scheduler(262_144, 0.0);
+        push_decoder(&mut scheduler4, 1);
+        push_pass_prefill(&mut scheduler4, 2, 40_000, 0);
+        running_mut(&mut scheduler4, 2).overtaken = mlx_core::engine::scheduler::MAX_OVERTAKES;
+        let mut exec4 = passes(3, &[40_000], 95_000);
+        step(&mut scheduler4, &mut exec4);
+        assert_eq!(
+            running_mut(&mut scheduler4, 2).prefill_unit,
+            Some((0, 2048))
+        );
+        assert!(
+            scheduler4.serves_candidate_after_started_passes(9, 0, 300, None, 0, true, None),
+            "overdue started lane clears overdue once its held unit completes, letting shorter candidate lead"
+        );
+
+        // (c) With two pass units simultaneously in flight, the single-unit
+        //     projection returns `false` conservatively rather than undercounting
+        //     overtakes across multiple completions.
+        running_mut(&mut scheduler3, 2).prefill_unit = Some((0, 2048));
+        assert!(
+            !scheduler3.serves_candidate_after_started_passes(9, 0, 300, None, 0, true, None),
+            "two simultaneously held pass units must defer conservatively"
+        );
+    }
+
+    #[test]
+    fn try_reserve_memory_classifies_block_vs_state_deferrals_and_check_is_pure() {
+        let telemetry = MemoryTelemetry {
+            capacity_bytes: 100 * 4096,
+            free_bytes: 10 * 4096,
+            reclaimable_bytes: 0,
+        };
+        let mut scheduler = Scheduler::<(), (), ()>::new(4, 4).expect("scheduler");
+
+        // Pure probe leaves telemetry snapshot and deferral counters untouched.
+        let probe_blocks = scheduler.check_reserve_memory(telemetry, 12, 4096, 0, 0, 0.05);
+        assert!(!probe_blocks.admitted);
+        let probe_state = scheduler.check_reserve_memory(telemetry, 6, 4096, 0, 5 * 4096, 0.05);
+        assert!(!probe_state.admitted);
+        assert_eq!(scheduler.stats().admission_deferred_blocks, 0);
+        assert_eq!(scheduler.stats().admission_deferred_state, 0);
+        assert_eq!(scheduler.stats().memory_capacity_bytes, 0);
+
+        // Pure KV block shortfall increments `admission_deferred_blocks`.
+        let block_shortfall = scheduler.try_reserve_memory(telemetry, 12, 4096, 0, 0, 0.05);
+        assert!(!block_shortfall.admitted);
+        assert_eq!(scheduler.stats().admission_deferred_blocks, 1);
+        assert_eq!(scheduler.stats().admission_deferred_state, 0);
+        assert_eq!(scheduler.stats().block_capacity, 100);
+        assert_eq!(scheduler.stats().free_blocks, 10);
+        assert_eq!(scheduler.stats().reserved_blocks, 12);
+
+        // Blocks fit (`6 <= 10`) but state pushes total over (`11 > 10`) -> `admission_deferred_state`.
+        let state_shortfall = scheduler.try_reserve_memory(telemetry, 6, 4096, 0, 5 * 4096, 0.05);
+        assert!(!state_shortfall.admitted);
+        assert_eq!(scheduler.stats().admission_deferred_blocks, 1);
+        assert_eq!(scheduler.stats().admission_deferred_state, 1);
+    }
+
+    #[test]
+    fn measured_chunk_rows_4096_serves_two_2048_prefills_and_clears_whole_exact_slice() {
+        // Control: default 2048 chunk rows cannot join a second 2048-token prefill.
+        let mut default_sched = measured_scheduler(262_144, DEFAULT_DECODE_SHARE);
+        push_prefill(&mut default_sched, 1, 2048, 0);
+        assert!(!default_sched.serves_candidate(2, 0, 2048, None, 0, false));
+
+        // With 4096 measured chunk rows, two uncontended 2048-token prefills
+        // share one unit and `serves_candidate` admits the second turn without
+        // `SlotPrefillOrder`.
+        let mut wide_sched =
+            measured_scheduler(262_144, DEFAULT_DECODE_SHARE).with_measured_chunk_rows(4096);
+        push_prefill(&mut wide_sched, 1, 2048, 0);
+        assert!(wide_sched.serves_candidate(2, 0, 2048, None, 0, false));
+        push_prefill(&mut wide_sched, 2, 2048, 0);
+        let plan = wide_sched.build_plan_for_test(None);
+        assert_eq!(spans(&plan), vec![(1, 0, 2048), (2, 0, 2048)]);
+
+        // `admission_lanes` clears `exact_slice_rows` for a lone
+        // `whole_prompt_prefill` turn so a whole-prompt break wider than the
+        // pair-halved slice does not block a joiner from admission.
+        let mut whole_sched = measured_scheduler(4096, DEFAULT_DECODE_SHARE);
+        let mut whole_leader =
+            TurnState::new(1, vec![1; 6596], 4096, vec![6596], None, "w").expect("turn");
+        whole_leader.status = TurnStatus::Running;
+        whole_leader.set_arrival_order_for_test(whole_sched.take_order_for_test());
+        whole_leader.overtaken = MAX_OVERTAKES;
+        whole_leader.whole_prompt_prefill = true;
+        whole_sched.running_vec_mut_for_test().push(whole_leader);
+        assert!(
+            whole_sched.serves_candidate(2, 0, 1024, None, 0, false),
+            "clearing whole_prompt_prefill must also clear its whole-prompt exact_slice_rows"
+        );
+
+        // Non-whole `exact_prefill_breaks` turns keep their exact slice width
+        // in `admission_lanes` (not repinned on newcomer admission).
+        let mut exact_sched = measured_scheduler(4096, DEFAULT_DECODE_SHARE);
+        let mut exact_leader =
+            TurnState::new(1, vec![1; 6596], 4096, vec![6596], None, "e").expect("turn");
+        exact_leader.status = TurnStatus::Running;
+        exact_leader.set_arrival_order_for_test(exact_sched.take_order_for_test());
+        exact_leader.overtaken = MAX_OVERTAKES;
+        exact_leader.exact_prefill_breaks = true;
+        exact_sched.running_vec_mut_for_test().push(exact_leader);
+        assert!(
+            !exact_sched.serves_candidate(2, 0, 1024, None, 0, false),
+            "non-whole exact_prefill_breaks must preserve exact_slice_rows during admission check"
+        );
+    }
+
+    /// Regression for Codex Finding 1: with `chunk_rows = 4096` and an exact-pinned
+    /// 2,500-row leader (e.g. Qwen4), a 5,000-row candidate's actual first slice
+    /// after admission is 4,096 rows (not its 904-row tail `(5000-1)%4096+1`),
+    /// which cannot fit beside the leader (`2500 + 4096 > 4096`), so
+    /// `serves_candidate` must return `false` instead of admitting it unserved.
+    #[test]
+    fn exact_prefill_candidate_uses_first_slice_not_tail_with_chunk_rows_4096() {
+        let make_exact_leader = |sched: &mut Scheduler<&'static str, (), ()>, whole: bool| {
+            let mut leader =
+                TurnState::new(1, vec![1; 2500], 0, vec![2500], None, "leader").expect("leader");
+            leader.status = TurnStatus::Running;
+            leader.set_arrival_order_for_test(sched.take_order_for_test());
+            leader.exact_prefill_breaks = true;
+            leader.whole_prompt_prefill = whole;
+            sched.running_vec_mut_for_test().push(leader);
+        };
+
+        // Non-whole exact 2,500-row leader + 5,000-row candidate: first slice is
+        // 4,096 rows (`2500 + 4096 > 4096`), so candidate must wait in SlotPrefillOrder.
+        let mut sched =
+            measured_scheduler(262_144, DEFAULT_DECODE_SHARE).with_measured_chunk_rows(4096);
+        make_exact_leader(&mut sched, false);
+        assert!(
+            !sched.serves_candidate(2, 0, 5000, None, 0, false),
+            "exact 5,000-row candidate (4,096 first slice) must not falsely join 2,500-row leader"
+        );
+        assert!(
+            !sched.serves_candidate_with_first_slice(2, 0, 5000, None, 0, false, Some(4096)),
+            "explicit 4,096 first slice must wait behind 2,500-row leader"
+        );
+        // A 1,500-row candidate fits (`1500 + 2500 = 4000 <= 4096`) and is served.
+        assert!(
+            sched.serves_candidate(2, 0, 1500, None, 0, false),
+            "1,500-row candidate fits beside 2,500-row leader within 4,096 chunk rows"
+        );
+        // Verify post-admission `plan_unit` agrees if a 5,000-row exact turn were admitted.
+        let mut exact_joiner =
+            TurnState::new(2, vec![1; 5000], 0, vec![4096, 5000], None, "cand").expect("cand");
+        exact_joiner.status = TurnStatus::Running;
+        exact_joiner.set_arrival_order_for_test(sched.take_order_for_test());
+        exact_joiner.exact_prefill_breaks = true;
+        sched.running_vec_mut_for_test().push(exact_joiner);
+        let plan = sched.build_plan_for_test(None);
+        assert_eq!(
+            spans(&plan),
+            vec![(1, 0, 2500)],
+            "post-admission plan_unit cannot serve the 4,096-row first slice beside 2,500"
+        );
+
+        // Lone `whole_prompt_prefill && exact_prefill_breaks` 2,500-row leader also
+        // keeps exact slice semantics and rejects the 5,000-row candidate.
+        let mut whole_exact =
+            measured_scheduler(262_144, DEFAULT_DECODE_SHARE).with_measured_chunk_rows(4096);
+        make_exact_leader(&mut whole_exact, true);
+        assert!(
+            !whole_exact.serves_candidate(2, 0, 5000, None, 0, false),
+            "whole+exact 2,500-row leader must still reject 5,000-row candidate's 4,096 first slice"
+        );
+        assert!(whole_exact.serves_candidate(2, 0, 1500, None, 0, false));
+
+        // Contrast: non-exact Splash leader + non-exact 5,000-row candidate actually
+        // runs the 904-row tail `(5000-1)%4096+1` in `plan_unit`, so both agree on `true`.
+        let mut non_exact =
+            measured_scheduler(262_144, DEFAULT_DECODE_SHARE).with_measured_chunk_rows(4096);
+        push_prefill(&mut non_exact, 1, 2500, 0);
+        assert!(non_exact.serves_candidate(2, 0, 5000, None, 0, false));
+        push_prefill(&mut non_exact, 2, 5000, 0);
+        let plan = non_exact.build_plan_for_test(None);
+        assert_eq!(spans(&plan), vec![(1, 0, 2500), (2, 0, 904)]);
     }
 }

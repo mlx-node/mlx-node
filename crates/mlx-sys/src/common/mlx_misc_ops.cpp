@@ -63,6 +63,27 @@ void mlx_clear_cache() {
   }
 }
 
+// Trim the memory cache down to at most `target_bytes` by evicting
+// least-recently-used cached buffers without synchronizing GPU streams or
+// clearing external Metal/CUDA scratch arenas. Writes freed bytes through
+// `out_freed_bytes` (which may be null). Returns 0 on success, -1 on caught
+// exception.
+int32_t mlx_trim_cache(uint64_t target_bytes, uint64_t* out_freed_bytes) {
+  try {
+    size_t freed = mlx::core::trim_cache(static_cast<size_t>(target_bytes));
+    if (out_freed_bytes != nullptr) {
+      *out_freed_bytes = static_cast<uint64_t>(freed);
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    std::cerr << "[MLX] Exception in trim_cache: " << e.what() << std::endl;
+    return -1;
+  } catch (...) {
+    std::cerr << "[MLX] Unknown exception in trim_cache" << std::endl;
+    return -1;
+  }
+}
+
 // Windows requires worker streams to be destroyed before thread teardown.
 void mlx_clear_streams() {
   CudaGraphsEvalReadLock graphs_eval_lock;

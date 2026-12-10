@@ -1252,6 +1252,17 @@ pub fn compute_cache_limit(weights: u64, pool_bytes: u64, wired: u64) -> u64 {
     compute_cache_limit_with_headroom(weights, pool_bytes, wired, headroom)
 }
 
+/// Steady-state working-set ceiling for the automatic Metal free-buffer
+/// cache policy when `MLX_CACHE_LIMIT_GB` is not explicitly set.
+///
+/// Scales as `wired / 16` clamped to `[MIN_FREELIST_BYTES (1 GiB), 4 GiB]`,
+/// preventing large unified-memory Macs from retaining tens of GiB of stale
+/// recycled buffers while preserving enough warm capacity for decode/prefill
+/// reuse. Tight-fit budgets below `steady_cap` are never raised.
+pub fn metal_steady_cache_cap(wired: u64) -> u64 {
+    (wired / 16).clamp(MIN_FREELIST_BYTES, 4 * GIB)
+}
+
 /// Compute the freelist cap from total weight bytes, private pool bytes,
 /// wired limit, and user headroom, using the budget formula described at the
 /// top of this module.
@@ -1261,13 +1272,60 @@ pub fn compute_cache_limit(weights: u64, pool_bytes: u64, wired: u64) -> u64 {
 ///     `max(weights * 3/2 - pool_bytes, 1 GiB)`.
 ///   - `weights + pool_bytes + overhead + headroom >= wired` → return
 ///     [`MIN_FREELIST_BYTES`] (tight-fit floor).
-///   - otherwise → `wired - weights - pool_bytes - overhead - headroom`, clamped to
-///     at least [`MIN_FREELIST_BYTES`].
+///   - otherwise → `budget_cap = max(wired - reserved, MIN_FREELIST_BYTES)`.
+///   - On Metal hosts (`crate::accelerator::host_has_metal()`), cap
+///     `budget_cap` downward by [`metal_steady_cache_cap`]
+///     (`(wired / 16).clamp(1 GiB, 4 GiB)`). This never raises a tight-fit
+///     `budget_cap`, leaves CPU-only and CUDA hosts untouched, and is bypassed
+///     by explicit `MLX_CACHE_LIMIT_GB`.
 fn compute_cache_limit_with_headroom(
     weights: u64,
     pool_bytes: u64,
     wired: u64,
     headroom: u64,
+) -> u64 {
+    compute_cache_limit_with_headroom_for_backend(
+        weights,
+        pool_bytes,
+        wired,
+        headroom,
+        crate::accelerator::host_has_metal(),
+    )
+}
+
+#[cfg(not(feature = "test-hooks"))]
+fn compute_cache_limit_with_headroom_for_backend(
+    weights: u64,
+    pool_bytes: u64,
+    wired: u64,
+    headroom: u64,
+    is_metal: bool,
+) -> u64 {
+    compute_cache_limit_with_headroom_for_backend_inner(
+        weights, pool_bytes, wired, headroom, is_metal,
+    )
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn compute_cache_limit_with_headroom_for_backend(
+    weights: u64,
+    pool_bytes: u64,
+    wired: u64,
+    headroom: u64,
+    is_metal: bool,
+) -> u64 {
+    compute_cache_limit_with_headroom_for_backend_inner(
+        weights, pool_bytes, wired, headroom, is_metal,
+    )
+}
+
+fn compute_cache_limit_with_headroom_for_backend_inner(
+    weights: u64,
+    pool_bytes: u64,
+    wired: u64,
+    headroom: u64,
+    is_metal: bool,
 ) -> u64 {
     if wired == 0 {
         return weights
@@ -1281,10 +1339,16 @@ fn compute_cache_limit_with_headroom(
         .saturating_add(pool_bytes)
         .saturating_add(overhead)
         .saturating_add(headroom);
-    if wired <= reserved {
-        return MIN_FREELIST_BYTES;
+    let budget_cap = if wired <= reserved {
+        MIN_FREELIST_BYTES
+    } else {
+        (wired - reserved).max(MIN_FREELIST_BYTES)
+    };
+    if is_metal {
+        budget_cap.min(metal_steady_cache_cap(wired))
+    } else {
+        budget_cap
     }
-    (wired - reserved).max(MIN_FREELIST_BYTES)
 }
 
 /// Push a freshly computed cap through `set` (production: [`set_cache_limit`]).

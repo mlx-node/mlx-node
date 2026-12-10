@@ -81,7 +81,7 @@ struct Qwen4InjectNormHcDownInjectParams {
   uint32_t K;          // 4 * H
   uint32_t has_branch; // 1 = inject branch*prev_inj + norm; 0 = norm-only
   uint32_t has_biases; // 1 = affine (u8*s + b); 0 = q8_symmetric_128
-  uint32_t _pad0;
+  uint32_t M;          // live rows 1..=32 (0 defaults to 1 for compatibility)
   float    eps;
   float    post_scale; // 0.25f (1 / hc_count)
   uint32_t _pad1;
@@ -1640,8 +1640,220 @@ inline void q4_dec_hc_down_nax_bn16_s1(
     partials[(ulong(split) * ulong(M) + ulong(lr)) * ulong(N) + ulong(col0 + lc)] = total;
   }
 }
+
+// Dual-accumulator M = 17..=32 Stage 1 NAX helper: shares dequantized Tiled64
+// weight fragments across rows 0..15 and 16..M-1 (zero extra weight reads or TG mem).
+inline void q4_dec_hc_down_nax_bn16_s1_m32(
+    const device bfloat* x,
+    const device uchar* plane0,
+    const device half* meta,
+    const device bfloat* w_inject,
+    device float* partials,
+    device bfloat* out_inject,
+    constant Qwen4HcDownInjectParams& p,
+    threadgroup float (*parts)[16][16],
+    uint tgid,
+    uint sg,
+    uint lane) {
+  const uint M = p.M;
+  const uint M_hi = M - 16u;
+  const uint N = p.N_down;
+  const uint K = p.K;
+  const uint G = K >> 5u;
+  const uint splits = p._pad0;
+  const uint n_tiles = N >> 4u;
+  const uint down_tgs = n_tiles * splits;
+  if (tgid >= down_tgs + p.N_inj) {
+    return;
+  }
+  const uint tid = sg * 32u + lane;
+
+  if (tgid >= down_tgs) {
+    const uint inj_col = tgid - down_tgs;
+    const uint K8 = K >> 3u;
+    const device uint4* w_u4 =
+        reinterpret_cast<const device uint4*>(w_inject + ulong(inj_col) * ulong(K));
+    threadgroup float* sg_buf = &parts[0][0][0];
+    for (uint r0 = 0u; r0 < M; r0 += 8u) {
+      const uint nr = min(8u, M - r0);
+      float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+      if (nr == 8u) {
+        for (uint k8 = tid; k8 < K8; k8 += 256u) {
+          const uint4 wv = w_u4[k8];
+          const float4 w0 = float4(as_type<bfloat4>(wv.xy));
+          const float4 w1 = float4(as_type<bfloat4>(wv.zw));
+#pragma unroll
+          for (uint r = 0u; r < 8u; ++r) {
+            const uint4 xv =
+                reinterpret_cast<const device uint4*>(x + ulong(r0 + r) * ulong(K))[k8];
+            acc[r] += dot(w0, float4(as_type<bfloat4>(xv.xy))) +
+                dot(w1, float4(as_type<bfloat4>(xv.zw)));
+          }
+        }
+      } else {
+        for (uint k8 = tid; k8 < K8; k8 += 256u) {
+          const uint4 wv = w_u4[k8];
+          const float4 w0 = float4(as_type<bfloat4>(wv.xy));
+          const float4 w1 = float4(as_type<bfloat4>(wv.zw));
+#pragma unroll
+          for (uint r = 0u; r < 8u; ++r) {
+            if (r < nr) {
+              const uint4 xv =
+                  reinterpret_cast<const device uint4*>(x + ulong(r0 + r) * ulong(K))[k8];
+              acc[r] += dot(w0, float4(as_type<bfloat4>(xv.xy))) +
+                  dot(w1, float4(as_type<bfloat4>(xv.zw)));
+            }
+          }
+        }
+      }
+#pragma unroll
+      for (uint r = 0u; r < 8u; ++r) {
+        if (r < nr) {
+          const float s = simd_sum(acc[r]);
+          if (lane == 0u) {
+            sg_buf[r * 8u + sg] = s;
+          }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (sg == 0u && lane < nr) {
+        float sum = 0.0f;
+#pragma unroll
+        for (uint s = 0u; s < 8u; ++s) {
+          sum += sg_buf[lane * 8u + s];
+        }
+        out_inject[ulong(r0 + lane) * ulong(p.N_inj) + ulong(inj_col)] =
+            q4_dec_inject_scale_bf16(sum, p.post_scale);
+      }
+      if (r0 + 8u < M) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+    }
+    return;
+  }
+
+  const uint split = tgid / n_tiles;
+  const uint tile_x = tgid - split * n_tiles;
+  const uint col0 = tile_x * 16u;
+  const uint begin = (split * G) / splits;
+  const uint end = ((split + 1u) * G) / splits;
+
+  constexpr auto desc = matmul2d_descriptor(
+      16, 16, 16, false, true, false,
+      matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroup> op;
+  device bfloat* x_rows0 = const_cast<device bfloat*>(x);
+  device bfloat* x_rows1 = x_rows0 + 16ul * ulong(K);
+  const array<int, 2> x_strides{1, int(K)};
+  auto first = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
+  auto second = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
+  auto slice_proto = tensor(x_rows0, extents<int, 16, 16>(), x_strides);
+  auto sums0 = op.template get_destination_cooperative_tensor<
+      decltype(slice_proto), decltype(first), float>();
+  auto sums1 = op.template get_destination_cooperative_tensor<
+      decltype(slice_proto), decltype(first), float>();
+#pragma unroll
+  for (ushort e = 0; e < sums0.get_capacity(); ++e) {
+    sums0[e] = 0.0f;
+    sums1[e] = 0.0f;
+  }
+
+  const ushort2 coord = q4_dec_t64_coord(ushort(lane));
+  const ushort chunk = coord.x >> 2u;
+  const uint plane_tile = col0 >> 6u;
+  const uint plane_row = (col0 & 63u) + uint(coord.y);
+  const ulong base_rec = ulong(plane_tile) * ulong(G) * 64ul + ulong(plane_row);
+  const device uchar* c0 = plane0 + base_rec * 32ul + ulong(chunk) * 8ul;
+  const device half* cm = meta + base_rec;
+  const bool full_hi = (M_hi == 16u);
+
+  for (uint g = begin + sg; g < end; g += 8u) {
+    const device uchar* g0 = c0 + ulong(g) * 64ul * 32ul;
+    const device half* gm = cm + ulong(g) * 64ul;
+#pragma unroll
+    for (ushort j = 0; j < 2; ++j) {
+      const uint2 q =
+          *reinterpret_cast<const device uint2*>(g0 + ulong(8u * uint(j)) * 32ul);
+      const half d = gm[8u * uint(j)];
+      const half4 lo = half4(as_type<char4>(q.x)) * d;
+      const half4 hi = half4(as_type<char4>(q.y)) * d;
+#pragma unroll
+      for (ushort i = 0; i < 4; ++i) {
+        first[4u * j + i] = lo[i];
+        second[4u * j + i] = hi[i];
+      }
+    }
+    auto a0 = tensor(x_rows0 + ulong(g * 32u), extents<int, 16, 16>(), x_strides);
+    op.run(a0, first, sums0);
+    auto b0 = tensor(x_rows0 + ulong(g * 32u + 16u), extents<int, 16, 16>(), x_strides);
+    op.run(b0, second, sums0);
+    if (full_hi) {
+      auto a1 = tensor(x_rows1 + ulong(g * 32u), extents<int, 16, 16>(), x_strides);
+      op.run(a1, first, sums1);
+      auto b1 = tensor(x_rows1 + ulong(g * 32u + 16u), extents<int, 16, 16>(), x_strides);
+      op.run(b1, second, sums1);
+    } else {
+      auto a1 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+          x_rows1 + ulong(g * 32u), dextents<int, 2>{16, int(M_hi)}, x_strides);
+      op.run(a1, first, sums1);
+      auto b1 = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+          x_rows1 + ulong(g * 32u + 16u), dextents<int, 2>{16, int(M_hi)}, x_strides);
+      op.run(b1, second, sums1);
+    }
+  }
+
+#pragma unroll
+  for (ushort e = 0; e < sums0.get_capacity(); ++e) {
+    if (!sums0.is_valid_element(e)) {
+      continue;
+    }
+    const auto idx = sums0.get_multidimensional_index(e);
+    parts[sg][uint(idx[1])][uint(idx[0])] = float(sums0[e]);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint idx = tid; idx < 256u; idx += 256u) {
+    const uint lr = idx >> 4u;
+    const uint lc = idx & 15u;
+    float total = 0.0f;
+#pragma unroll
+    for (uint s = 0u; s < 8u; ++s) {
+      total += parts[s][lr][lc];
+    }
+    partials[(ulong(split) * ulong(M) + ulong(lr)) * ulong(N) + ulong(col0 + lc)] = total;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#pragma unroll
+  for (ushort e = 0; e < sums1.get_capacity(); ++e) {
+    if (!sums1.is_valid_element(e)) {
+      continue;
+    }
+    const auto idx = sums1.get_multidimensional_index(e);
+    const uint lr = uint(idx[1]);
+    if (lr < M_hi) {
+      parts[sg][lr][uint(idx[0])] = float(sums1[e]);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint idx = tid; idx < 256u; idx += 256u) {
+    const uint lr = idx >> 4u;
+    const uint lc = idx & 15u;
+    if (lr >= M_hi) {
+      continue;
+    }
+    float total = 0.0f;
+#pragma unroll
+    for (uint s = 0u; s < 8u; ++s) {
+      total += parts[s][lr][lc];
+    }
+    partials[(ulong(split) * ulong(M) + ulong(16u + lr)) * ulong(N) + ulong(col0 + lc)] = total;
+  }
+}
+
 // Apple10+ NAX split-K BN=16 Stage 1 (`p._pad1 == 0`) and Stage 2 (`p._pad1 == 1`)
-// fused Splash Tiled64 Q8_0 `hc_down` + optional BF16 `hc_inject` for batched M = 5..=16.
+// fused Splash Tiled64 Q8_0 `hc_down` + optional BF16 `hc_inject` for batched M = 5..=32.
 // Kept in its own `_nax` kernel entry point so Apple7-9 GPUs can load the SIMD
 // `qwen4_hc_down_inject_tiled64` kernel without hitting cooperative_tensor pipeline errors.
 [[kernel, max_total_threads_per_threadgroup(256)]] void
@@ -1675,8 +1887,11 @@ qwen4_hc_down_inject_tiled64_nax(
   if (p.M <= 8u) {
     q4_dec_hc_down_nax_bn16_s1<8>(
         x, plane0, meta, w_inject, partials, out_inject, p, nax_parts, group.x, sg, lane);
-  } else {
+  } else if (p.M <= 16u) {
     q4_dec_hc_down_nax_bn16_s1<16>(
+        x, plane0, meta, w_inject, partials, out_inject, p, nax_parts, group.x, sg, lane);
+  } else {
+    q4_dec_hc_down_nax_bn16_s1_m32(
         x, plane0, meta, w_inject, partials, out_inject, p, nax_parts, group.x, sg, lane);
   }
 }
@@ -2093,8 +2308,8 @@ inline float q4_dec_kquant_load_q8_8_tg(
   return sum;
 }
 
-// Single-dispatch decode (`M == 1`) fused `inject_norm` + Tiled64 Q8_0 `hc_down`
-// (8 cols/TG) + optional BF16 `hc_inject`. Grid: (N_down / 8 + N_inj, 1, 1), TG: (256, 1, 1).
+// Single-dispatch decode/verify (`M = 1..=32`) fused `inject_norm` + Tiled64 Q8_0 `hc_down`
+// (8 cols/TG) + optional BF16 `hc_inject`. Grid: (N_down / 8 + N_inj, M, 1), TG: (256, 1, 1).
 [[kernel, max_total_threads_per_threadgroup(256)]] void
 qwen4_inject_norm_hc_down_inject_tiled64(
     const device bfloat* residual [[buffer(0)]],
@@ -2110,24 +2325,36 @@ qwen4_inject_norm_hc_down_inject_tiled64(
     device bfloat* out_inject [[buffer(10)]],
     constant Qwen4InjectNormHcDownInjectParams& p [[buffer(11)]],
     threadgroup bfloat* xn [[threadgroup(0)]],
-    uint tgid [[threadgroup_position_in_grid]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float local_sums[4][32];
   threadgroup float tg_parts[8][8];
 
+  const uint tgid = tg_pos.x;
+  const uint row = tg_pos.y;
+  const uint M = (p.M != 0u) ? p.M : 1u;
   const uint tiles_down = p.N_down >> 3u;
-  if (tgid >= tiles_down + p.N_inj) {
+  if (row >= M || tgid >= tiles_down + p.N_inj) {
     return;
   }
 
+  const bool has_branch = (p.has_branch != 0u);
+  const device bfloat* residual_r = residual + ulong(row) * ulong(p.K);
+  const device bfloat* branch_r = has_branch ? (branch + ulong(row) * ulong(p.hidden)) : branch;
+  const device bfloat* prev_inj_r = has_branch ? (prev_inj + ulong(row) * ulong(p.hc)) : prev_inj;
+  device bfloat* stream_out_r = has_branch ? (stream_out + ulong(row) * ulong(p.K)) : stream_out;
+  device bfloat* normed_out_r = normed_out + ulong(row) * ulong(p.K);
+  device bfloat* out_down_r = out_down + ulong(row) * ulong(p.N_down);
+  device bfloat* out_inject_r = (p.N_inj > 0u) ? (out_inject + ulong(row) * ulong(p.N_inj)) : out_inject;
+
   q4_dec_inject_norm_to_tg(
-      residual, branch, prev_inj, norm_scale, stream_out, normed_out,
-      xn, local_sums, p.hidden, p.eps, p.has_branch != 0u, tgid == 0u, sg, lane);
+      residual_r, branch_r, prev_inj_r, norm_scale, stream_out_r, normed_out_r,
+      xn, local_sums, p.hidden, p.eps, has_branch, tgid == 0u, sg, lane);
 
   if (tgid >= tiles_down) {
     q4_dec_hc_inject_bf16_col1_tg(
-        xn, w_inject, out_inject, &tg_parts[0][0], tgid - tiles_down, p.K, p.post_scale, sg, lane);
+        xn, w_inject, out_inject_r, &tg_parts[0][0], tgid - tiles_down, p.K, p.post_scale, sg, lane);
     return;
   }
 
@@ -2177,12 +2404,12 @@ qwen4_inject_norm_hc_down_inject_tiled64(
     for (uint s = 0u; s < 8u; ++s) {
       total += tg_parts[s][lane];
     }
-    out_down[tgid * 8u + lane] = q4_dec_silu_div4_bf16(total, p.post_scale);
+    out_down_r[tgid * 8u + lane] = q4_dec_silu_div4_bf16(total, p.post_scale);
   }
 }
 
 // 4-cols/TG occupancy variant for narrower `N_down` (e.g. `N_down = 256` -> 68 TGs).
-// Grid: (N_down / 4 + N_inj, 1, 1), TG: (256, 1, 1).
+// Grid: (N_down / 4 + N_inj, M, 1), TG: (256, 1, 1).
 [[kernel, max_total_threads_per_threadgroup(256)]] void
 qwen4_inject_norm_hc_down_inject_tiled64_c4(
     const device bfloat* residual [[buffer(0)]],
@@ -2198,24 +2425,36 @@ qwen4_inject_norm_hc_down_inject_tiled64_c4(
     device bfloat* out_inject [[buffer(10)]],
     constant Qwen4InjectNormHcDownInjectParams& p [[buffer(11)]],
     threadgroup bfloat* xn [[threadgroup(0)]],
-    uint tgid [[threadgroup_position_in_grid]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float local_sums[4][32];
   threadgroup float tg_parts[8][4];
 
+  const uint tgid = tg_pos.x;
+  const uint row = tg_pos.y;
+  const uint M = (p.M != 0u) ? p.M : 1u;
   const uint tiles_down = p.N_down >> 2u;
-  if (tgid >= tiles_down + p.N_inj) {
+  if (row >= M || tgid >= tiles_down + p.N_inj) {
     return;
   }
 
+  const bool has_branch = (p.has_branch != 0u);
+  const device bfloat* residual_r = residual + ulong(row) * ulong(p.K);
+  const device bfloat* branch_r = has_branch ? (branch + ulong(row) * ulong(p.hidden)) : branch;
+  const device bfloat* prev_inj_r = has_branch ? (prev_inj + ulong(row) * ulong(p.hc)) : prev_inj;
+  device bfloat* stream_out_r = has_branch ? (stream_out + ulong(row) * ulong(p.K)) : stream_out;
+  device bfloat* normed_out_r = normed_out + ulong(row) * ulong(p.K);
+  device bfloat* out_down_r = out_down + ulong(row) * ulong(p.N_down);
+  device bfloat* out_inject_r = (p.N_inj > 0u) ? (out_inject + ulong(row) * ulong(p.N_inj)) : out_inject;
+
   q4_dec_inject_norm_to_tg(
-      residual, branch, prev_inj, norm_scale, stream_out, normed_out,
-      xn, local_sums, p.hidden, p.eps, p.has_branch != 0u, tgid == 0u, sg, lane);
+      residual_r, branch_r, prev_inj_r, norm_scale, stream_out_r, normed_out_r,
+      xn, local_sums, p.hidden, p.eps, has_branch, tgid == 0u, sg, lane);
 
   if (tgid >= tiles_down) {
     q4_dec_hc_inject_bf16_col1_tg(
-        xn, w_inject, out_inject, &tg_parts[0][0], tgid - tiles_down, p.K, p.post_scale, sg, lane);
+        xn, w_inject, out_inject_r, &tg_parts[0][0], tgid - tiles_down, p.K, p.post_scale, sg, lane);
     return;
   }
 
@@ -2266,13 +2505,13 @@ qwen4_inject_norm_hc_down_inject_tiled64_c4(
     for (uint s = 0u; s < 8u; ++s) {
       total += tg_parts[s][lane];
     }
-    out_down[tgid * 4u + lane] = q4_dec_silu_div4_bf16(total, p.post_scale);
+    out_down_r[tgid * 4u + lane] = q4_dec_silu_div4_bf16(total, p.post_scale);
   }
 }
 
-// Single-dispatch decode (`M == 1`) fused `inject_norm` + Row-Major Q8_0
+// Single-dispatch decode/verify (`M = 1..=32`) fused `inject_norm` + Row-Major Q8_0
 // (affine or q8_symmetric_128) `hc_down` + optional BF16 `hc_inject`.
-// Grid: (N_down + N_inj, 1, 1), TG: (256, 1, 1), dynamic TG mem:
+// Grid: (N_down + N_inj, M, 1), TG: (256, 1, 1), dynamic TG mem:
 //   threadgroup(0): `K * sizeof(bfloat)`
 //   threadgroup(1): `40 * 32 * sizeof(float)` (5120 B)
 [[kernel, max_total_threads_per_threadgroup(256)]] void
@@ -2292,7 +2531,7 @@ qwen4_inject_norm_hc_down_inject_rowmajor(
     constant Qwen4InjectNormHcDownInjectParams& p [[buffer(12)]],
     threadgroup bfloat* xn [[threadgroup(0)]],
     threadgroup float* terms [[threadgroup(1)]],
-    uint tgid [[threadgroup_position_in_grid]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
   constexpr uint kVP = 8u;
@@ -2302,17 +2541,29 @@ qwen4_inject_norm_hc_down_inject_rowmajor(
 
   threadgroup float local_sums[4][32];
 
-  if (tgid >= p.N_down + p.N_inj) {
+  const uint tgid = tg_pos.x;
+  const uint row = tg_pos.y;
+  const uint M = (p.M != 0u) ? p.M : 1u;
+  if (row >= M || tgid >= p.N_down + p.N_inj) {
     return;
   }
 
+  const bool has_branch = (p.has_branch != 0u);
+  const device bfloat* residual_r = residual + ulong(row) * ulong(p.K);
+  const device bfloat* branch_r = has_branch ? (branch + ulong(row) * ulong(p.hidden)) : branch;
+  const device bfloat* prev_inj_r = has_branch ? (prev_inj + ulong(row) * ulong(p.hc)) : prev_inj;
+  device bfloat* stream_out_r = has_branch ? (stream_out + ulong(row) * ulong(p.K)) : stream_out;
+  device bfloat* normed_out_r = normed_out + ulong(row) * ulong(p.K);
+  device bfloat* out_down_r = out_down + ulong(row) * ulong(p.N_down);
+  device bfloat* out_inject_r = (p.N_inj > 0u) ? (out_inject + ulong(row) * ulong(p.N_inj)) : out_inject;
+
   q4_dec_inject_norm_to_tg(
-      residual, branch, prev_inj, norm_scale, stream_out, normed_out,
-      xn, local_sums, p.hidden, p.eps, p.has_branch != 0u, tgid == 0u, sg, lane);
+      residual_r, branch_r, prev_inj_r, norm_scale, stream_out_r, normed_out_r,
+      xn, local_sums, p.hidden, p.eps, has_branch, tgid == 0u, sg, lane);
 
   if (tgid >= p.N_down) {
     q4_dec_hc_inject_bf16_col1_tg(
-        xn, w_inject, out_inject, terms, tgid - p.N_down, p.K, p.post_scale, sg, lane);
+        xn, w_inject, out_inject_r, terms, tgid - p.N_down, p.K, p.post_scale, sg, lane);
     return;
   }
 
@@ -2360,7 +2611,7 @@ qwen4_inject_norm_hc_down_inject_rowmajor(
   if (sg == 0u) {
     const float value = simd_sum(acc);
     if (lane == 0u) {
-      out_down[col_out] = q4_dec_silu_div4_bf16(value, p.post_scale);
+      out_down_r[col_out] = q4_dec_silu_div4_bf16(value, p.post_scale);
     }
   }
 }

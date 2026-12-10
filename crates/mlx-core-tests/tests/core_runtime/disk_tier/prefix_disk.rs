@@ -536,6 +536,195 @@ fn head_points_bypass_superseding_while_ordinary_replay_supersedes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn store_plan_does_not_bump_epoch_when_idle_or_waiting() {
+    let dir = std::env::temp_dir().join(format!("mlx-prefix-disk-idle-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let opts = DiskTierOptions {
+        cache_disk: CacheDisk::Bytes(64 << 20),
+        persistent: true,
+        cache_dir: Some(dir.join("cache")),
+        temp_root: Some(dir.join("tmp")),
+    };
+    let fp = ColdCacheFingerprint::from_components([b"dummy-idle-epoch-test".as_slice()]);
+    let tier = open_disk_tier(
+        &opts,
+        || {
+            Some(PersistentIdentity {
+                namespace: "22334455667788992233445566778899".into(),
+                state: fp,
+                kv: fp,
+            })
+        },
+        16,
+    )
+    .unwrap();
+    let telemetry = Arc::new(DiskTelemetry::default());
+    let mut disk = PrefixDisk::open(tier, telemetry, DummyCodec).unwrap();
+    disk.minimum = 4;
+    disk.delay = Duration::from_secs(60);
+
+    let mut store = HybridStateStore::new(4);
+    for _ in 0..5 {
+        disk.step_now(&mut store, &mut NoBlocks);
+    }
+    assert_eq!(
+        disk.plan_epoch(),
+        0,
+        "idle passes with nothing owed or due must not bump plan.epoch"
+    );
+    assert_eq!(disk.drain_runs(), 0);
+
+    let tokens = [1u32, 2, 3, 4];
+    let id = store
+        .insert(
+            Lineage {
+                tokens: &tokens,
+                extra_keys: &[],
+                salt: 0,
+            },
+            DummyState(16),
+            StateClass::Ordinary,
+        )
+        .unwrap()
+        .id;
+    disk.published(&store, 1, 4, None, Some(id));
+    disk.step_now(&mut store, &mut NoBlocks);
+    let waiting_epoch = disk.plan_epoch();
+    assert_eq!(
+        waiting_epoch, 1,
+        "new future point must advance plan.epoch once"
+    );
+
+    for _ in 0..5 {
+        disk.step_now(&mut store, &mut NoBlocks);
+    }
+    assert_eq!(
+        disk.plan_epoch(),
+        waiting_epoch,
+        "repeated passes while next_due is unchanged must not churn plan.epoch"
+    );
+    assert_eq!(disk.drain_runs(), 0);
+
+    drop(disk);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn store_plan_drains_once_without_churn_on_repeated_steps() {
+    let dir = std::env::temp_dir().join(format!("mlx-prefix-disk-drain-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let opts = DiskTierOptions {
+        cache_disk: CacheDisk::Bytes(64 << 20),
+        persistent: true,
+        cache_dir: Some(dir.join("cache")),
+        temp_root: Some(dir.join("tmp")),
+    };
+    let fp = ColdCacheFingerprint::from_components([b"dummy-drain-churn-test".as_slice()]);
+    let tier = open_disk_tier(
+        &opts,
+        || {
+            Some(PersistentIdentity {
+                namespace: "33445566778899aa33445566778899aa".into(),
+                state: fp,
+                kv: fp,
+            })
+        },
+        16,
+    )
+    .unwrap();
+    let telemetry = Arc::new(DiskTelemetry::default());
+    let mut disk = PrefixDisk::open(tier, telemetry, DummyCodec).unwrap();
+    disk.minimum = 4;
+    disk.delay = Duration::ZERO;
+    disk.hold_landings(true);
+
+    let mut store = HybridStateStore::new(4);
+    let tokens = [10u32, 11, 12, 13];
+    let extra_keys: Vec<Vec<u64>> = vec![Vec::new()];
+    let hot = [1u64];
+    let id = store
+        .insert(
+            Lineage {
+                tokens: &tokens,
+                extra_keys: &extra_keys,
+                salt: 0,
+            },
+            DummyState(16),
+            StateClass::Ordinary,
+        )
+        .unwrap()
+        .id;
+    let expected_kv = lineage_keys(
+        ColdGroup::Kv,
+        fp,
+        Lineage {
+            tokens: &tokens,
+            extra_keys: &extra_keys,
+            salt: 0,
+        },
+        DummyCodec::BLOCK_ROWS as u32,
+    );
+    assert_eq!(expected_kv.len(), 1);
+
+    let mut blocks = FixedBlocks {
+        bytes_per_block: 32,
+    };
+    disk.start(1, &tokens, &extra_keys, &hot, 0, 4);
+    disk.published(&store, 1, tokens.len(), None, Some(id));
+    disk.step_now(&mut store, &mut blocks);
+    assert!(disk.plan_owing());
+    assert_eq!(disk.owed_states(), 1);
+
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < wait_deadline
+        && (disk.drain_runs() == 0 || !disk.manager().contains(&expected_kv[0]))
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        disk.drain_runs() >= 1 && disk.manager().contains(&expected_kv[0]),
+        "parker must offer KV block and run initial drain once"
+    );
+
+    let drains_before = disk.drain_runs();
+    let epoch_before = disk.plan_epoch();
+    for _ in 0..10 {
+        disk.step_now(&mut store, &mut blocks);
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        disk.plan_epoch() <= epoch_before + 1,
+        "10 unchanged step_now calls must not churn plan.epoch (before={epoch_before}, after={})",
+        disk.plan_epoch()
+    );
+    assert_eq!(
+        disk.drain_runs(),
+        drains_before,
+        "unchanged step_now calls must not trigger redundant drain_sliced_unpinning runs"
+    );
+
+    disk.hold_landings(false);
+    let settle_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < settle_deadline && !disk.idle() {
+        disk.step_now(&mut store, &mut blocks);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(disk.idle());
+    assert!(!disk.plan_owing());
+    assert!(
+        store
+            .get(id)
+            .unwrap()
+            .disk()
+            .is_some_and(|d| d.landed && !d.chain_owed),
+        "state must settle durable once landings are released"
+    );
+
+    drop(disk);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn pool_blocks_begin_aborts_on_stream_sync_failure() {
@@ -549,12 +738,9 @@ fn pool_blocks_begin_aborts_on_stream_sync_failure() {
         num_layers: 1,
         ..mlx_paged_attn::PagedAttentionConfig::default()
     };
-    let Ok(pool) = mlx_paged_attn::LayerKVPool::new_for_validation_only(
-        cfg,
-        4,
-        1,
-        mlx_paged_attn::metal::MetalDtype::Float16,
-    ) else {
+    let Ok(pool) =
+        mlx_paged_attn::LayerKVPool::new(cfg, 4, 4, mlx_paged_attn::metal::MetalDtype::Float16)
+    else {
         return;
     };
     let allocator = Arc::new(std::sync::Mutex::new(mlx_paged_attn::BlockAllocator::new(
@@ -563,26 +749,83 @@ fn pool_blocks_begin_aborts_on_stream_sync_failure() {
     let mut adapter = PagedKVCacheAdapter::new(allocator, Arc::new(pool), 8).expect("adapter");
     let mut blocks = PoolBlocks(&mut adapter);
 
-    for ctx in [
-        "prefix_disk_pool_blocks_begin",
-        "prefix_disk_pool_blocks_begin_post_flush",
-    ] {
-        {
-            let _armed = mlx_core::array::fail_native_call_at(ctx, "synthetic gpu write failure");
-            assert!(
-                !blocks.begin(&[]),
-                "PoolBlocks::begin must return false when {ctx} fails"
-            );
-        }
+    {
+        let _armed = mlx_core::array::fail_native_call_at(
+            "prefix_disk_pool_blocks_begin",
+            "synthetic gpu write failure",
+        );
         assert!(
             !blocks.begin(&[]),
-            "PoolBlocks::begin must stay latched after {ctx} failure until cache reset"
+            "PoolBlocks::begin must return false when prefix_disk_pool_blocks_begin fails"
         );
-        blocks
-            .0
-            .release_request_and_purge_prefix_cache()
-            .expect("purge clears fault latch");
     }
+    assert!(
+        !blocks.begin(&[]),
+        "PoolBlocks::begin must stay latched after prefix_disk_pool_blocks_begin failure until cache reset"
+    );
+    blocks
+        .0
+        .release_request_and_purge_prefix_cache()
+        .expect("purge clears fault latch");
+
+    // Wave 1.3 invariant: with no pending pool writes, the redundant second
+    // post-flush GPU sync is skipped and no fault is latched.
+    assert!(blocks.0.pending_pool_write_arrays_for_eval().is_empty());
+    {
+        let _armed = mlx_core::array::fail_native_call_at(
+            "prefix_disk_pool_blocks_begin_post_flush",
+            "synthetic gpu write failure",
+        );
+        assert!(
+            blocks.begin(&[]),
+            "PoolBlocks::begin must skip post-flush sync when no pending pool writes exist"
+        );
+    }
+    assert!(
+        blocks.begin(&[]),
+        "PoolBlocks::begin must not latch a fault when post-flush sync was skipped"
+    );
+
+    // Stage lazy unevaluated pool writes so `begin()` flushes them and runs the
+    // post-flush GPU stream sync.
+    let k_shape = blocks
+        .0
+        .layer_kv_pool()
+        .key_view_shape()
+        .expect("key view shape");
+    let v_shape = blocks.0.layer_kv_pool().value_view_shape();
+    let k_base = mlx_core::array::MxArray::zeros(&k_shape, Some(mlx_core::array::DType::Float16))
+        .expect("k zeros");
+    let v_base = mlx_core::array::MxArray::zeros(&v_shape, Some(mlx_core::array::DType::Float16))
+        .expect("v zeros");
+    let lazy_k = k_base.add(&k_base).expect("lazy k");
+    let lazy_v = v_base.add(&v_base).expect("lazy v");
+    blocks
+        .0
+        .commit_native_fused_kv_planes(0, lazy_k, lazy_v)
+        .expect("stage lazy pool write");
+    assert!(
+        !blocks.0.pending_pool_write_arrays_for_eval().is_empty(),
+        "staged lazy pool write must be pending before begin()"
+    );
+    {
+        let _armed = mlx_core::array::fail_native_call_at(
+            "prefix_disk_pool_blocks_begin_post_flush",
+            "synthetic gpu write failure",
+        );
+        assert!(
+            !blocks.begin(&[]),
+            "PoolBlocks::begin must return false when prefix_disk_pool_blocks_begin_post_flush fails"
+        );
+    }
+    assert!(
+        !blocks.begin(&[]),
+        "PoolBlocks::begin must stay latched after prefix_disk_pool_blocks_begin_post_flush failure until cache reset"
+    );
+    blocks
+        .0
+        .release_request_and_purge_prefix_cache()
+        .expect("purge clears fault latch");
     assert!(
         blocks.begin(&[]),
         "PoolBlocks::begin must succeed after cache purge/reset"

@@ -27,7 +27,7 @@ struct PagedIndexerParams {
   float    scale;                // 1.0f / sqrt(float(head_dim))
   uint32_t num_pages;            // plane.shape(0) bounds guard
   uint32_t tg_threads;           // dynamic tg_threads for radix11 select (power of 2 <= 1024)
-  uint32_t num_inline_tiles;     // >0: tile_spans[group.y] encodes (r_local0 | (n_rows << 16))
+  uint32_t num_inline_tiles;     // >0: tile_spans[group.x] encodes (r_local0 | (n_rows << 16))
   uint32_t emit_scores;          // >0: score dense rows too & write out_scores [all_rows, topk]
   uint32_t num_parts;            // >0: 2-stage chunked radix11 partition count (0 for 1-stage)
   uint32_t _pad2;
@@ -46,6 +46,7 @@ struct IndexerScoreTile {
   union {
     alignas(16) bfloat q[kIdxScoreRows * kIdxHeads * kIdxDim];                // 8 KB
     alignas(16) float products[kIdxScoreRows * kIdxHeads * kIdxScoreBlocks];  // 4 KB
+    alignas(16) ulong k_row_off[kIdxScoreBlocks];                             // 256 B
   };
   alignas(16) bfloat k[kIdxScoreBlocks * kIdxDim];                            // 8 KB
 };
@@ -61,7 +62,9 @@ inline bool load_paged_index_key_ptr(
   if (lane_id < 0) {
     return false;
   }
-  const uint page_idx = blk / p.index_rows_per_page;
+  const uint rpp = p.index_rows_per_page;
+  const bool pow2 = (rpp != 0u) && ((rpp & (rpp - 1u)) == 0u);
+  const uint page_idx = pow2 ? (blk >> metal::ctz(rpp)) : (blk / rpp);
   if (page_idx >= p.max_pages_per_lane) {
     return false;
   }
@@ -70,19 +73,23 @@ inline bool load_paged_index_key_ptr(
   if (phys_page < 0 || uint(phys_page) >= p.num_pages) {
     return false;
   }
-  const uint slot = blk - page_idx * p.index_rows_per_page;
-  out_ptr = plane + (ulong(phys_page) * ulong(p.index_rows_per_page) + ulong(slot)) * ulong(kIdxDim);
+  const uint slot = pow2 ? (blk & (rpp - 1u)) : (blk - page_idx * rpp);
+  out_ptr = plane + (ulong(phys_page) * ulong(rpp) + ulong(slot)) * ulong(kIdxDim);
   return true;
 }
 
 // ============================================================================
 // 1. Apple10+ NAX Score Kernels (`qwen4_paged_indexer_score_nax` [m8] and
 //    versioned `qwen4_paged_indexer_score_nax_m16` [m16])
-//    Grid: (ceil(max_blocks / 32), ceil(tile_rows / kMaxRows), 1), TG: (256, 1, 1)
-//    16 KB TG SRAM (`tile.products` aliased onto `tile.q` -> 2 TGs fit in 32 KB!).
-//    Loads `tile.k` ONCE per TG and loops in 8-row MPP matmul2d(32, 32, 128)
-//    sub-tiles when all active rows share a lane; falls back seamlessly to
-//    coalesced SIMD inside the TG when a tile spans multiple lanes or < 4 rows.
+//    Grid: (ceil(tile_rows / kMaxRows), ceil(max_blocks / 32), 1), TG: (256, 1, 1)
+//    Q-in-X / K-in-Y grid layout shares the same K block slice across adjacent
+//    X threadgroups in L2/SLC.
+//    16 KB TG SRAM (`tile.products` & `tile.k_row_off` aliased onto `tile.q`
+//    -> 2 TGs fit in 32 KB!).
+//    Lifts page-table lookup to 32 threads ONCE before the 512-chunk K gather,
+//    then loops in 8-row MPP matmul2d(32, 32, 128) sub-tiles when all active
+//    rows share a lane; falls back seamlessly to coalesced SIMD inside the TG
+//    when a tile spans multiple lanes or < 4 rows.
 // ============================================================================
 template <uint kMaxRows>
 __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
@@ -98,17 +105,17 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
     uint tid,
     uint lane,
     uint sg) {
-  const uint block0 = group.x * kIdxScoreBlocks;
+  const uint block0 = group.y * kIdxScoreBlocks;
   if (block0 >= p.max_blocks) {
     return;
   }
   uint r_local0;
   uint n_rows;
   if (p.num_inline_tiles > 0u) {
-    if (group.y >= p.num_inline_tiles || group.y >= 16u) {
+    if (group.x >= p.num_inline_tiles || group.x >= 16u) {
       return;
     }
-    const uint span = p.tile_spans[group.y];
+    const uint span = p.tile_spans[group.x];
     r_local0 = span & 0xFFFFu;
     const uint span_len = span >> 16u;
     if (r_local0 >= p.total_rows || span_len == 0u) {
@@ -116,7 +123,7 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
     }
     n_rows = min(min(span_len, kMaxRows), p.total_rows - r_local0);
   } else {
-    r_local0 = group.y * kMaxRows;
+    r_local0 = group.x * kMaxRows;
     if (r_local0 >= p.total_rows) {
       return;
     }
@@ -143,21 +150,42 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
   }
 
   if (same_lane && n_rows >= 4u) {
+    // Lift page-table lookup out of the 512-chunk loop: 32 threads resolve the
+    // 32 block row offsets ONCE into aliased `tile.k_row_off[0..31]`.
+    constexpr ulong kInvalidRow = ~0ul;
+    if (tid < kIdxScoreBlocks) {
+      const uint blk = block0 + tid;
+      ulong row_off = kInvalidRow;
+      if (blk < max_nb && lane0 >= 0) {
+        const uint rpp = p.index_rows_per_page;
+        const bool pow2 = (rpp != 0u) && ((rpp & (rpp - 1u)) == 0u);
+        const uint page_idx = pow2 ? (blk >> metal::ctz(rpp)) : (blk / rpp);
+        if (page_idx < p.max_pages_per_lane) {
+          const int phys_page = block_tables[
+              ulong(lane0) * ulong(p.max_pages_per_lane) + ulong(page_idx)];
+          if (phys_page >= 0 && uint(phys_page) < p.num_pages) {
+            const uint slot = pow2 ? (blk & (rpp - 1u)) : (blk - page_idx * rpp);
+            row_off = (ulong(phys_page) * ulong(rpp) + ulong(slot)) * ulong(kIdxDim);
+          }
+        }
+      }
+      tile.k_row_off[tid] = row_off;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
     // Load 32 paged BF16 keys for `lane0` into tile.k ONCE per TG (zero-pad >= max_nb).
     for (uint chunk = tid; chunk < kIdxScoreBlocks * kIdxChunks;
          chunk += kIdxScoreThreads) {
-      const uint b = chunk / kIdxChunks;
-      const uint c = chunk % kIdxChunks;
-      const uint blk = block0 + b;
-      uint4 data = uint4(0u);
-      if (blk < max_nb) {
-        const device bfloat* kptr = nullptr;
-        if (load_paged_index_key_ptr(blk, lane0, plane, block_tables, p, kptr)) {
-          data = reinterpret_cast<const device uint4*>(kptr)[c];
-        }
-      }
+      const uint b = chunk >> 4u;
+      const uint c = chunk & 15u;
+      const ulong row_off = tile.k_row_off[b];
+      const uint4 data = (row_off != kInvalidRow)
+          ? reinterpret_cast<const device uint4*>(plane + row_off)[c]
+          : uint4(0u);
       reinterpret_cast<threadgroup uint4*>(tile.k)[chunk] = data;
     }
+    // Barrier before writing `tile.q`, which aliases `tile.k_row_off`.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     constexpr ushort M = kIdxScoreRows * kIdxHeads;
     constexpr ushort N = kIdxScoreBlocks;
@@ -293,7 +321,7 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
 
 // ============================================================================
 // 2. Non-NAX / Narrow-Batch SIMD Score Kernel (`qwen4_paged_indexer_score_simd`)
-//    Grid: (ceil(max_blocks / 32), tile_rows, 1), TG: (256, 1, 1)
+//    Grid: (tile_rows, ceil(max_blocks / 32), 1), TG: (256, 1, 1)
 //    Zero MPP/NAX instructions — works on M1-M5+!
 // ============================================================================
 [[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_paged_indexer_score_simd(
@@ -307,8 +335,8 @@ __attribute__((always_inline)) inline void qwen4_paged_indexer_score_nax_impl(
     uint2 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
-  const uint r_local = group.y;
-  const uint block0 = group.x * kIdxScoreBlocks;
+  const uint r_local = group.x;
+  const uint block0 = group.y * kIdxScoreBlocks;
   if (r_local >= p.total_rows || block0 >= p.max_blocks) {
     return;
   }

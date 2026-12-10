@@ -10,9 +10,29 @@ use super::*;
 use mlx_core::disk_tier::DiskTierOptions;
 use mlx_core::engine::backend::PagedBackend;
 use mlx_core::engine::hybrid_scheduler::HybridSchedulerBackend;
-use mlx_paged_attn::{ColdCacheFingerprint, ColdCacheManager, ColdGroup};
+use mlx_paged_attn::{
+    ColdCacheFingerprint, ColdCacheManager, ColdGroup, ColdSourceReader, ColdStorageMode,
+};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+struct StorageModeGuard(Option<ColdStorageMode>);
+
+impl StorageModeGuard {
+    fn set(mode: ColdStorageMode) -> Self {
+        Self(mlx_core::disk_tier::TEST_STORAGE_MODE.with(|cell| cell.replace(Some(mode))))
+    }
+}
+
+impl Drop for StorageModeGuard {
+    fn drop(&mut self) {
+        mlx_core::disk_tier::TEST_STORAGE_MODE.with(|cell| cell.set(self.0));
+    }
+}
+
+fn is_object_file(name: &str) -> bool {
+    name.ends_with(".safetensors") || name.ends_with(".coldseg")
+}
 
 /// A cache root for the tier's namespaces and a temporary root that must
 /// stay empty.
@@ -52,12 +72,7 @@ impl Root {
         self.namespaces()
             .iter()
             .flat_map(|dir| std::fs::read_dir(dir).unwrap().flatten())
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .ends_with(".safetensors")
-            })
+            .filter(|entry| is_object_file(&entry.file_name().to_string_lossy()))
             .map(|entry| entry.metadata().unwrap().len())
             .sum()
     }
@@ -277,12 +292,7 @@ fn objects(root: &Root) -> usize {
     root.namespaces()
         .iter()
         .flat_map(|dir| std::fs::read_dir(dir).unwrap().flatten())
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .ends_with(".safetensors")
-        })
+        .filter(|entry| is_object_file(&entry.file_name().to_string_lossy()))
         .count()
 }
 
@@ -312,7 +322,7 @@ fn copy_namespace(from: &Root, to: &Root) {
     std::fs::create_dir_all(&dst).unwrap();
     for entry in std::fs::read_dir(&src).unwrap().flatten() {
         let name = entry.file_name();
-        if name.to_string_lossy().ends_with(".safetensors") {
+        if is_object_file(&name.to_string_lossy()) {
             std::fs::copy(entry.path(), dst.join(&name)).unwrap();
         }
     }
@@ -489,6 +499,7 @@ fn a_turn_never_waits_for_the_writer() {
 /// refused).
 #[test]
 fn states_share_the_tier_quota() {
+    let _storage_mode = StorageModeGuard::set(ColdStorageMode::PerObject);
     let _host = memory::scoped_fixture_host();
     let without_head = || {
         let mut inner = reuse_inner();
@@ -752,6 +763,7 @@ fn the_switch_decides_the_tier() {
         assert_eq!(root.temp_is_empty(), persistent, "{case}");
         assert_eq!(root.temp_dirs().len(), usize::from(!persistent), "{case}");
         assert!(root.temp_objects(".safetensors").is_empty(), "{case}");
+        assert!(root.temp_objects(".coldseg").is_empty(), "{case}");
         assert_eq!(
             count(&inner.telemetry.disk_enabled),
             if persistent { 1 } else { 2 },
@@ -1191,6 +1203,7 @@ fn a_temporary_tier_writes_only_on_demand() {
     }
     assert!(store(&inner).drain(Duration::from_secs(20)));
     assert!(root.temp_objects(".safetensors").is_empty());
+    assert!(root.temp_objects(".coldseg").is_empty());
     assert_eq!(disk(&inner).encoded, 0);
     inner.prefix_states.counters.dropped_memory += 1;
     let a = prompt(100, 2);
@@ -1584,13 +1597,18 @@ fn close_cache_writes_waiting_points_newest_first() {
     assert_eq!(disk(&inner).landed_states, want);
     assert_eq!(files(&root, "dflash2_state").len(), 2);
     assert_eq!(count(&inner.telemetry.disk_enabled), 0);
-    let (encoded, written) = (disk(&inner).encoded, objects(&root));
+    let (encoded, written, total_bytes) = (
+        disk(&inner).encoded,
+        objects(&root),
+        store(&inner).total_bytes(),
+    );
     turn(&mut inner, 3, &prompt(100, 3));
     finish(&mut inner);
     inner.step_disk_now();
     assert_eq!(disk(&inner).encoded, encoded);
     assert_eq!(count(&inner.telemetry.owed), 0);
     assert_eq!(objects(&root), written);
+    assert_eq!(store(&inner).total_bytes(), total_bytes);
 
     let root = Root::new();
     let mut inner = on_disk(reuse_inner(), &root);
@@ -1612,11 +1630,18 @@ fn close_cache_writes_waiting_points_newest_first() {
         "closeCache reported true with its waiting state unwritten"
     );
     let namespace = root.namespace();
+    let entries = ColdSourceReader::open(&namespace)
+        .unwrap()
+        .entries()
+        .unwrap();
     for key in keys_of(&inner, &a, ColdGroup::Kv, 3) {
         assert!(
-            namespace
-                .join(format!("{}.safetensors", key.to_hex()))
-                .exists()
+            entries
+                .iter()
+                .any(|entry| entry.key == key && entry.group == ColdGroup::Kv),
+            "expected KV block {} in namespace {}",
+            key.to_hex(),
+            namespace.display()
         );
     }
 }
@@ -1879,13 +1904,9 @@ fn a_restart_adopts_states_with_whole_chains() {
         }
         settle(&mut inner);
         assert_eq!(files(&root, "dflash2_state").len(), 2);
+        let lost = keys_of(&inner, &b, ColdGroup::Kv, 3)[1];
+        assert!(store(&inner).remove(&lost));
     }
-    let lost = keys_of(&reuse_inner(), &b, ColdGroup::Kv, 3)[1];
-    std::fs::remove_file(
-        root.namespace()
-            .join(format!("{}.safetensors", lost.to_hex())),
-    )
-    .unwrap();
     let inner = on_disk(reuse_inner(), &root);
     assert_eq!(count(&inner.telemetry.adopted), 1);
     let entries: Vec<_> = inner.prefix_states.store.entries().collect();
@@ -1950,8 +1971,16 @@ fn a_half_written_state_is_never_read() {
                 0
             }
             _ => {
-                std::fs::remove_file(namespace.join(format!("{}.safetensors", kv[2].to_hex())))
-                    .unwrap();
+                let mgr = ColdCacheManager::open_at_with_mode(
+                    namespace.clone(),
+                    1 << 30,
+                    0,
+                    8,
+                    ColdStorageMode::from_env_default(),
+                )
+                .unwrap();
+                assert!(mgr.remove(&kv[2]));
+                assert!(mgr.close(Duration::from_secs(10)));
                 0
             }
         };
@@ -2064,12 +2093,14 @@ fn an_evicted_state_leaves_the_store() {
         let mut inner = on_disk(reuse_inner(), &root);
         written_state_first(&mut inner, &a);
         let kv = keys_of(&inner, &a, ColdGroup::Kv, 1)[0];
-        let block = std::fs::metadata(
-            root.namespace()
-                .join(format!("{}.safetensors", kv.to_hex())),
-        )
-        .unwrap()
-        .len();
+        let block = ColdSourceReader::open(&root.namespace())
+            .unwrap()
+            .entries()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.key == kv && entry.group == ColdGroup::Kv)
+            .unwrap()
+            .bytes;
         (store(&inner).total_bytes(), block)
     };
     for disk_only in [false, true] {
@@ -3153,11 +3184,15 @@ fn poll_landings_dispatches_queued_expedited_checkpoint_when_staging_returns() {
     // Wait until Turn 1's state + both KV blocks have finished writing to disk so
     // releasing `hold_landings` delivers Turn 1's landing cleanly.
     let kv_deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < kv_deadline && objects(&root) < 3 {
+    while Instant::now() < kv_deadline
+        && (files(&root, "dflash2_state").is_empty()
+            || store(&inner).keys_in(ColdGroup::Kv).len() < 2)
+    {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(
-        objects(&root) >= 3,
+        !files(&root, "dflash2_state").is_empty()
+            && store(&inner).keys_in(ColdGroup::Kv).len() >= 2,
         "expected Turn 1 state + 2 KV blocks on disk before releasing landing"
     );
 
@@ -3849,4 +3884,685 @@ fn entry_ssd_intact_blocks_behind_in_progress_unlink_before_deindex() {
     );
     assert_eq!(disk(&inner).intact_cache_misses(), 2);
     assert_eq!(disk(&inner).intact_cache_hits(), 1);
+}
+
+/// Optimization B regression: outside an exclusive chat barrier
+/// (`in_chat_barrier == false`), `plan_state_room_victims` evicts an idle
+/// parked row (LRU) to preserve non-durable RAM prefix states instead of
+/// dropping them (`dropped_memory == 0`), NEVER evicts sequences in
+/// `active_scheduled_seqs`, `open_turns`, or `ssd_kv_owner`, does NOT grow
+/// `evicted_barrier_seqs` outside a barrier, and `release_scheduled_recurrent_for`
+/// on a parked victim does NOT wipe `active_seq`'s live running taps or rotary
+/// tables.
+#[test]
+fn state_room_outside_barrier_evicts_idle_row_and_protects_active_lanes_and_taps() {
+    use mlx_core::models::qwen3_5::dflash2_state::store::lineage_bytes;
+    let _host = memory::scoped_fixture_host();
+    let mut inner = reuse_inner();
+    assert!(!inner.in_chat_barrier);
+    assert!(inner.disk.is_none());
+
+    // Park 3 idle peers (seqs 1, 2, 3) in LRU order 1 < 2 < 3, each publishing
+    // a non-durable RAM prefix state at depth 32.
+    for seq in 1..=3u32 {
+        turn(&mut inner, seq, &prompt(60, seq));
+        finish(&mut inner);
+    }
+    inner.activate_paged_seq(4).unwrap();
+    assert_eq!(inner.rows.len(), 3);
+    assert_eq!(inner.active_seq, Some(4));
+    assert_eq!(inner.prefix_states.store.entries().count(), 3);
+    assert_eq!(inner.prefix_states.counters.dropped_memory, 0);
+
+    let need = memory::state_bytes(&inner.decoder.config, 32, GRID as u64, inner.has_mtp)
+        + lineage_bytes(32, 1);
+    let held_prefix = inner.prefix_states.bytes();
+    let cur_room = inner.state_room();
+    let room_after_1 = inner.projected_state_room_excluding(&[1]);
+    assert!(
+        room_after_1 > cur_room,
+        "evicting idle row 1 must increase state_room"
+    );
+    let gain = room_after_1 - cur_room;
+    assert!(
+        gain >= 1,
+        "row eviction gain must cover the 1-byte shortfall"
+    );
+
+    // Tighten dynamic_budget_bytes so current `state_room()` is 1 byte too small
+    // to fit `need` without dropping a non-durable RAM prefix state, while
+    // evicting a single idle parked row fits all existing + new RAM states
+    // losslessly (`dropped_memory == 0`).
+    let target_room = held_prefix + need - 1;
+    assert!(
+        cur_room >= target_room,
+        "fixture dynamic budget must start above target_room"
+    );
+    inner.memory_plan.dynamic_budget_bytes -= cur_room - target_room;
+    assert_eq!(inner.state_room(), target_room);
+    assert!(inner.projected_state_room_excluding(&[1]) >= held_prefix + need);
+
+    // 1. Outside barrier (`in_chat_barrier == false`), planner evicts LRU idle
+    //    row 1 to keep all 3 non-durable RAM prefix states intact.
+    let (idle_victims, state_victims, _) = inner.plan_state_room_victims(4, need).unwrap();
+    assert_eq!(idle_victims, vec![1]);
+    assert!(
+        state_victims.is_empty(),
+        "evicting idle row 1 must avoid dropping any non-durable RAM prefix state"
+    );
+
+    // 2. `active_scheduled_seqs` protects seq 1 -> planner skips 1 and picks 2.
+    inner.set_active_scheduled_seqs(&[1]);
+    let (idle_victims, state_victims, _) = inner.plan_state_room_victims(4, need).unwrap();
+    assert_eq!(idle_victims, vec![2]);
+    assert!(state_victims.is_empty());
+
+    // 3. `open_turns` protects seq 2 -> planner skips 1 and 2 and picks 3.
+    inner.scheduled_turn_opened(2);
+    let (idle_victims, state_victims, _) = inner.plan_state_room_victims(4, need).unwrap();
+    assert_eq!(idle_victims, vec![3]);
+    assert!(state_victims.is_empty());
+
+    // 4. Protecting all 3 peers prevents ANY idle row eviction and falls back
+    //    to the direct lossy RAM plan.
+    inner.set_active_scheduled_seqs(&[1, 3]);
+    let (idle_victims, state_victims, _) = inner.plan_state_room_victims(4, need).unwrap();
+    assert!(
+        idle_victims.is_empty(),
+        "must never evict sequences in active_scheduled_seqs or open_turns"
+    );
+    assert!(
+        !state_victims.is_empty(),
+        "when no idle rows are evictable, must fall back to direct RAM eviction"
+    );
+
+    // 5. `scheduled_turn_closed(1)` clears seq 1 from `active_scheduled_seqs`
+    //    so seq 1 immediately becomes eligible again.
+    inner.scheduled_turn_closed(1);
+    let (idle_victims, state_victims, _) = inner.plan_state_room_victims(4, need).unwrap();
+    assert_eq!(idle_victims, vec![1]);
+    assert!(state_victims.is_empty());
+
+    // 6. `ssd_kv_owner` also protects seq 1.
+    inner.ssd_kv_owner = Some((1, 0));
+    let (idle_victims, _, _) = inner.plan_state_room_victims(4, need).unwrap();
+    assert!(
+        !idle_victims.contains(&1),
+        "must never evict active ssd_kv_owner"
+    );
+    inner.ssd_kv_owner = None;
+
+    // 7. End-to-end turn 4 publication outside barrier: actually evicts idle
+    //    row 1, keeps protected peers 2 and 3, preserves ALL 4 non-durable RAM
+    //    prefix states (`dropped_memory == 0`), and leaves `evicted_barrier_seqs`
+    //    empty outside barrier!
+    let _ = turn(&mut inner, 4, &prompt(60, 4));
+    assert!(
+        !inner.rows.contains_key(&1),
+        "idle row 1 must be evicted during turn 4 prefix publication"
+    );
+    assert!(
+        inner.rows.contains_key(&2) && inner.rows.contains_key(&3),
+        "open_turns (seq 2) and active_scheduled_seqs (seq 3) must remain intact"
+    );
+    assert_eq!(
+        inner.prefix_states.counters.dropped_memory, 0,
+        "evicting idle row 1 must prevent dropping any non-durable RAM prefix state"
+    );
+    assert_eq!(
+        inner.prefix_states.store.entries().count(),
+        4,
+        "all 4 non-durable RAM prefix states must survive"
+    );
+    assert!(
+        inner.evicted_barrier_seqs.is_empty(),
+        "evicting idle rows outside chat barrier must not push to evicted_barrier_seqs"
+    );
+
+    // 8. `release_scheduled_recurrent_for(victim)` on a parked peer (seq 2)
+    //    must NOT wipe `active_seq == Some(4)`'s live running taps or rotary tables,
+    //    while releasing `active_seq` itself (seq 4) DOES clear both.
+    assert_eq!(inner.active_seq, Some(4));
+    inner
+        .decoder
+        .seed_running_tap_and_rotary_for_test()
+        .unwrap();
+    let (taps_before, rotary_before) = inner.decoder.running_taps_and_rotary_live_for_test();
+    assert!(taps_before && rotary_before >= 1);
+    inner.release_scheduled_recurrent_for(2);
+    assert!(
+        !inner.rows.contains_key(&2),
+        "victim seq 2 must be removed from parked rows"
+    );
+    assert_eq!(
+        inner.active_seq,
+        Some(4),
+        "releasing parked victim 2 must keep seq 4 active"
+    );
+    assert_eq!(
+        inner.decoder.running_taps_and_rotary_live_for_test(),
+        (true, rotary_before),
+        "releasing parked victim 2 must NOT wipe active seq 4's live taps or rotary tables"
+    );
+    inner.release_scheduled_recurrent_for(4);
+    assert_eq!(inner.active_seq, None);
+    assert_eq!(
+        inner.decoder.running_taps_and_rotary_live_for_test(),
+        (false, 0),
+        "releasing active seq 4 itself must pause taps and clear rotary tables"
+    );
+}
+
+/// Live-headroom planning never speculatively credits un-evicted idle rows
+/// against `state_fits_live_for_store` (preventing SSD staging preflight and
+/// shared multi-lane Metal GDN buffers from over-crediting live headroom):
+/// 1. When live headroom is tight (below `need` alone, even with populated idle
+///    rows present), `plan_state_room_with_live` does NOT over-credit the idle
+///    row — it cleanly falls back to the direct RAM-only replacement plan
+///    instead of failing `refused_live` or crossing the live ceiling.
+/// 2. When live headroom covers `need` (normal headroom), `plan_state_room_with_live`
+///    picks the lossless idle-row plan (`dropped_memory == 0`).
+/// 3. When live headroom cannot cover even `need - direct_freed` (synthetic
+///    OOM), publication returns `RefusedLive` (`refused_live += 1`,
+///    `refused_room == 0`) without evicting any idle rows or RAM states.
+#[test]
+fn state_room_tight_live_headroom_falls_back_to_ram_plan_without_idle_credit() {
+    use mlx_core::models::qwen3_5::dflash2_state::store::lineage_bytes;
+    let _host = memory::scoped_fixture_host();
+    let mut inner = reuse_inner();
+    assert!(!inner.in_chat_barrier);
+    assert!(inner.disk.is_none());
+
+    // Park 3 populated idle text peers (seqs 1, 2, 3), each publishing a
+    // non-durable RAM prefix state at depth 32.
+    for seq in 1..=3u32 {
+        turn(&mut inner, seq, &prompt(60, seq));
+        finish(&mut inner);
+    }
+    inner.activate_paged_seq(4).unwrap();
+    assert_eq!(inner.rows.len(), 3);
+    assert_eq!(inner.prefix_states.store.entries().count(), 3);
+    assert!(
+        inner.rows[&1]
+            .caches
+            .iter()
+            .flat_map(mlx_core::models::qwen4_exp::decoder::LayerCache::arrays)
+            .count()
+            > 0,
+        "parked idle row 1 must be populated with live cache arrays"
+    );
+
+    let cell_bytes = memory::state_bytes(&inner.decoder.config, 32, GRID as u64, inner.has_mtp);
+    let need = cell_bytes + lineage_bytes(32, 1);
+    let held_prefix = inner.prefix_states.bytes();
+    let cur_room = inner.state_room();
+    let target_room = held_prefix + need - 1;
+    assert!(cur_room >= target_room);
+    inner.memory_plan.dynamic_budget_bytes -= cur_room - target_room;
+    assert_eq!(inner.state_room(), target_room);
+
+    // Room-only planning selects populated LRU idle row 1 with `ram_freed == 0`.
+    let (room_idle, room_states, room_freed) = inner.plan_state_room_victims(4, need).unwrap();
+    assert_eq!(room_idle, vec![1]);
+    assert!(room_states.is_empty());
+    assert_eq!(room_freed, 0);
+
+    let base_host = memory::fixture_host();
+    let floor = if inner.decoder.weights.plan.use_direct_turn_floor() {
+        memory::DIRECT_TURN_FLOOR
+    } else {
+        memory::system_reserve(base_host.physical)
+    };
+    let tight_host = memory::HostMemory {
+        free: floor + need - 1,
+        file: 0,
+        ..base_host
+    };
+
+    // 1. Tight live headroom (1 byte below `floor + need`) WITH populated idle
+    //    rows present: must NOT speculatively credit idle row 1's live bytes;
+    //    must cleanly fall back to the direct RAM-only plan (`ram_freed >= need`)
+    //    without `refused_live` and without evicting idle row 1.
+    let published_before = inner.prefix_states.counters.published;
+    {
+        let _tight = memory::scoped_test_host(tight_host);
+        mlx_core::array::clear_cache();
+        assert!(
+            !inner.state_fits_live_for_store(need, need, cell_bytes),
+            "tight_host must reject uncredited `need`"
+        );
+        assert!(
+            inner.state_fits_live_for_store(0, 0, 0),
+            "tight_host must accept zero-net RAM replacement"
+        );
+        let _ = turn(&mut inner, 4, &prompt(60, 4));
+    }
+    assert_eq!(
+        inner.prefix_states.counters.refused_live, 0,
+        "tight live headroom must fall back to the RAM-only plan instead of failing refused_live"
+    );
+    assert_eq!(inner.prefix_states.counters.refused_room, 0);
+    assert_eq!(
+        inner.prefix_states.counters.published,
+        published_before + 1,
+        "turn 4 must publish via the direct RAM-only fallback plan"
+    );
+    assert_eq!(
+        inner.prefix_states.counters.dropped_memory, 1,
+        "RAM-only fallback must drop 1 non-durable RAM state instead of over-crediting idle row 1"
+    );
+    assert!(
+        inner.rows.contains_key(&1),
+        "populated idle row 1 must NOT be evicted when falling back to the RAM-only plan"
+    );
+    assert_eq!(inner.rows.len(), 3);
+    finish(&mut inner);
+
+    // 2. Normal live headroom covering `need` (default fixture host): release
+    //    seq 4 so total live rows stay within `LANES` (4), re-tighten
+    //    `state_room`, and confirm publication picks the lossless idle-row plan
+    //    (`dropped_memory` unchanged, LRU idle row 1 evicted).
+    inner.release_scheduled_cache(4).unwrap();
+    inner.release_scheduled_recurrent_for(4);
+    inner.activate_paged_seq(5).unwrap();
+    assert_eq!(inner.rows.len(), 3);
+    let held_prefix = inner.prefix_states.bytes();
+    let cur_room = inner.state_room();
+    let target_room = held_prefix + need - 1;
+    if cur_room > target_room {
+        inner.memory_plan.dynamic_budget_bytes -= cur_room - target_room;
+    } else {
+        inner.memory_plan.dynamic_budget_bytes += target_room - cur_room;
+    }
+    assert_eq!(inner.state_room(), target_room);
+    assert!(
+        inner.state_fits_live_for_store(need, need, cell_bytes),
+        "normal fixture host must cover `need`"
+    );
+    let dropped_before = inner.prefix_states.counters.dropped_memory;
+    let entries_before = inner.prefix_states.store.entries().count();
+    let _ = turn(&mut inner, 5, &prompt(60, 5));
+    assert_eq!(inner.prefix_states.counters.refused_live, 0);
+    assert_eq!(inner.prefix_states.counters.refused_room, 0);
+    assert_eq!(
+        inner.prefix_states.counters.dropped_memory, dropped_before,
+        "normal headroom must pick the lossless idle-row plan with zero additional RAM drops"
+    );
+    assert!(
+        !inner.rows.contains_key(&1),
+        "LRU idle row 1 must be evicted under the lossless idle-row plan"
+    );
+    assert_eq!(
+        inner.prefix_states.store.entries().count(),
+        entries_before + 1,
+        "all existing plus new non-durable RAM prefix states must survive"
+    );
+    finish(&mut inner);
+
+    // 3. Synthetic OOM (`free == 0, file == 0`): live headroom cannot cover
+    //    even `need - direct_freed`, so publication must increment
+    //    `refused_live` (never `refused_room`) and leave both idle rows and RAM
+    //    states untouched.
+    inner.release_scheduled_cache(5).unwrap();
+    inner.release_scheduled_recurrent_for(5);
+    inner.activate_paged_seq(6).unwrap();
+    let held_prefix = inner.prefix_states.bytes();
+    let cur_room = inner.state_room();
+    let target_room = held_prefix + need - 1;
+    if cur_room > target_room {
+        inner.memory_plan.dynamic_budget_bytes -= cur_room - target_room;
+    } else {
+        inner.memory_plan.dynamic_budget_bytes += target_room - cur_room;
+    }
+    assert_eq!(inner.state_room(), target_room);
+    let refused_live_before = inner.prefix_states.counters.refused_live;
+    let refused_room_before = inner.prefix_states.counters.refused_room;
+    let dropped_before = inner.prefix_states.counters.dropped_memory;
+    let published_before = inner.prefix_states.counters.published;
+    let rows_before = inner.rows.len();
+    let entries_before = inner.prefix_states.store.entries().count();
+    {
+        let _oom = memory::scoped_test_host(memory::HostMemory {
+            free: 0,
+            file: 0,
+            ..base_host
+        });
+        let _ = turn(&mut inner, 6, &prompt(60, 6));
+    }
+    assert!(
+        inner.prefix_states.counters.refused_live > refused_live_before,
+        "OOM must increment refused_live"
+    );
+    assert_eq!(
+        inner.prefix_states.counters.refused_room, refused_room_before,
+        "live refusal must not be miscounted as refused_room"
+    );
+    assert_eq!(inner.prefix_states.counters.dropped_memory, dropped_before);
+    assert_eq!(inner.prefix_states.counters.published, published_before);
+    assert_eq!(inner.rows.len(), rows_before);
+    assert_eq!(inner.prefix_states.store.entries().count(), entries_before);
+}
+
+/// Opportunistic `state_room` reclaim MUST skip parked image/media rows (both
+/// Shape 1 completed parked image rows carrying `media_digests` / M-RoPE and
+/// Shape 2 parked `media_specs` sessions) so follow-up text turns never lose
+/// their live row / KV table without resending images:
+/// 1. Picks a non-media idle text peer over older LRU parked image rows.
+/// 2. Falls back to the direct RAM-only plan when only image rows are idle.
+/// 3. Declines with `RefusedRoom` when `state_room < need` and only image rows
+///    are idle, leaving parked image sessions completely intact.
+/// 4. Leaves hard owner-capacity `evict_excess_idle_rows` unchanged.
+#[test]
+fn state_room_opportunistic_reclaim_skips_parked_image_rows() {
+    use mlx_core::models::qwen3_5::dflash2_state::store::lineage_bytes;
+    let _host = memory::scoped_fixture_host();
+    let mut inner = reuse_inner();
+    assert!(!inner.in_chat_barrier);
+    assert!(inner.disk.is_none());
+
+    // Park seq 1 as a completed Shape 1 image row (`DecoderState::has_media()`,
+    // no `media_specs` entry).
+    turn(&mut inner, 1, &prompt(60, 1));
+    finish(&mut inner);
+    inner.decoder.media_digests = vec![[0x1111, 0x2222, 0x3333, 0x4444]];
+
+    // Park seq 2 and attach a Shape 2 `media_specs` entry after parking.
+    turn(&mut inner, 2, &prompt(60, 2));
+    finish(&mut inner);
+    let img = image::RgbImage::from_pixel(32, 32, image::Rgb([12, 34, 56]));
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let (_, spec) = media::plan_cached_media_prefix(&[1, 2, IMAGE_TOKEN_ID as u32, 3], &[png])
+        .expect("plan_cached_media_prefix for 32x32 PNG");
+
+    // Park seq 3 as a plain non-media text peer (newest LRU).
+    turn(&mut inner, 3, &prompt(60, 3));
+    finish(&mut inner);
+    inner.activate_paged_seq(4).unwrap();
+    inner.media_specs.insert(2, spec);
+
+    assert_eq!(inner.rows.len(), 3);
+    assert!(inner.seq_has_media(1) && !inner.media_specs.contains_key(&1));
+    assert!(inner.seq_has_media(2) && inner.media_specs.contains_key(&2));
+    assert!(!inner.seq_has_media(3));
+
+    let need = memory::state_bytes(&inner.decoder.config, 32, GRID as u64, inner.has_mtp)
+        + lineage_bytes(32, 1);
+    let held_prefix = inner.prefix_states.bytes();
+    let cur_room = inner.state_room();
+    let target_room = held_prefix + need - 1;
+    assert!(cur_room >= target_room);
+    inner.memory_plan.dynamic_budget_bytes -= cur_room - target_room;
+    assert_eq!(inner.state_room(), target_room);
+
+    // 1. Planner skips BOTH older LRU parked image rows (1 and 2) and picks
+    //    the non-media idle text peer (seq 3) losslessly.
+    let (idle_victims, state_victims, _) = inner.plan_state_room_victims(4, need).unwrap();
+    assert_eq!(
+        idle_victims,
+        vec![3],
+        "must skip parked image rows 1 (DecoderState::has_media) and 2 (media_specs) and pick text peer 3"
+    );
+    assert!(state_victims.is_empty());
+
+    // 2. Protecting text peer 3 leaves ONLY parked image rows 1 and 2 idle:
+    //    planner must NOT evict either image row, falling back to RAM-only plan.
+    inner.set_active_scheduled_seqs(&[3]);
+    let (idle_victims, state_victims, _) = inner.plan_state_room_victims(4, need).unwrap();
+    assert!(
+        idle_victims.is_empty(),
+        "must never opportunistically evict parked image rows"
+    );
+    assert!(
+        !state_victims.is_empty(),
+        "must fall back to direct RAM-only plan when only image rows are idle"
+    );
+
+    let published_before = inner.prefix_states.counters.published;
+    let _ = turn(&mut inner, 4, &prompt(60, 4));
+    assert_eq!(inner.prefix_states.counters.refused_room, 0);
+    assert_eq!(inner.prefix_states.counters.refused_live, 0);
+    assert_eq!(inner.prefix_states.counters.published, published_before + 1);
+    assert_eq!(inner.prefix_states.counters.dropped_memory, 1);
+    assert!(
+        inner.rows.contains_key(&1) && inner.rows.contains_key(&2),
+        "both parked image rows must survive opportunistic state_room reclaim"
+    );
+    assert!(
+        inner.media_specs.contains_key(&2),
+        "parked media_specs for seq 2 must survive"
+    );
+    finish(&mut inner);
+
+    // 3. Tighten `state_room` below `need` (`direct` is `None`) while only
+    //    parked image rows 1 and 2 are idle: opportunistic reclaim must refuse
+    //    with `RefusedRoom` rather than destroying a parked image row.
+    inner.release_scheduled_cache(4).unwrap();
+    inner.release_scheduled_recurrent_for(4);
+    inner.activate_paged_seq(5).unwrap();
+    let cur_room = inner.state_room();
+    let sub_need_room = need - 1;
+    assert!(cur_room >= sub_need_room);
+    inner.memory_plan.dynamic_budget_bytes -= cur_room - sub_need_room;
+    assert_eq!(inner.state_room(), sub_need_room);
+    assert!(
+        inner.projected_state_room_excluding(&[1]) >= need,
+        "evicting row 1 would make room if it were not protected as an image row"
+    );
+    assert!(
+        inner.plan_state_room_victims(5, need).is_none(),
+        "must return None (RefusedRoom) instead of evicting parked image rows"
+    );
+    let refused_room_before = inner.prefix_states.counters.refused_room;
+    let refused_live_before = inner.prefix_states.counters.refused_live;
+    let _ = turn(&mut inner, 5, &prompt(60, 5));
+    assert!(
+        inner.prefix_states.counters.refused_room > refused_room_before,
+        "must record refused_room when only parked image rows could free state_room"
+    );
+    assert_eq!(
+        inner.prefix_states.counters.refused_live,
+        refused_live_before
+    );
+    assert!(
+        inner.rows.contains_key(&1)
+            && inner.rows.contains_key(&2)
+            && inner.media_specs.contains_key(&2),
+        "parked image rows must remain intact after RefusedRoom"
+    );
+    finish(&mut inner);
+
+    // 4. Hard owner-capacity bound (`evict_excess_idle_rows`) remains unchanged
+    //    and can still evict LRU idle row 1 when live rows exceed capacity.
+    inner.activate_paged_seq(6).unwrap();
+    assert!(
+        inner.rows.len() + usize::from(inner.active_seq.is_some()) > inner.scheduler_capacity()
+    );
+    inner.evict_excess_idle_rows(6).unwrap();
+    assert!(
+        !inner.rows.contains_key(&1),
+        "evict_excess_idle_rows must still enforce hard owner-capacity bounds on LRU idle rows"
+    );
+}
+
+/// SSD restore preflight (`plan_room_for_state`) runs BEFORE `read_state()`
+/// materializes the full staged `Cell` and BEFORE `commit_staged_disk_resume()`
+/// evicts any planned RAM victims, so it MUST charge the full staged `need`
+/// against live host headroom without crediting pending RAM evictions:
+/// 1. Persist a valid prefix state `P1` to SSD and reopen so `P1` is disk-only
+///    with an intact SSD chain.
+/// 2. Publish a RAM prefix state `P2` occupying `ram_freed >= need` and tighten
+///    `state_room` so `P2` is planned as the RAM victim: a RAM replacement
+///    (`need - ram_freed == 0`) passes `tight_host` (`available = floor + need - 1`),
+///    while the full staged `need` fails `tight_host`.
+/// 3. Under `tight_host` + `scoped_ignore_other_apps_host_memory(false)`,
+///    priming a turn matching `P1` refuses with `refused_live += 1`, never runs
+///    `read_state()` (`disk_restored == 0`), does not evict `P2`, and keeps
+///    `P1`'s SSD entry intact (`disk().is_some()`, `ram().is_none()`).
+/// 4. Removing `tight_host` (normal headroom) and running the same prompt
+///    restores `P1` cleanly from SSD (`disk_restored == 1`) matching cold logits.
+#[test]
+fn ssd_restore_preflight_charges_full_staged_cell_without_ram_credit_and_preserves_disk_entry() {
+    use mlx_core::models::qwen3_5::dflash2_state::store::lineage_bytes;
+    let _host = memory::scoped_fixture_host();
+    let root = Root::new();
+
+    // 1. Persist valid prefix state P1 (depth 96) to SSD and reopen disk-only.
+    let p1_prompt = first_conversation(&root, &reuse_inner);
+    assert_eq!(files(&root, "dflash2_state").len(), 1);
+    let mut inner = on_disk(reuse_inner(), &root);
+    assert_eq!(count(&inner.telemetry.adopted), 1);
+    let p1_id = entry_at(&inner, 96).id();
+    let p1_entry = inner.prefix_states.store.get(p1_id).unwrap();
+    assert!(p1_entry.ram().is_none());
+    assert!(p1_entry.disk().is_some());
+    assert!(prefix_state::durable(p1_entry));
+    assert!(
+        disk(&inner).entry_ssd_intact(p1_entry),
+        "P1 must be intact on SSD before restore preflight"
+    );
+
+    // 2. Publish a second RAM prefix state P2 (keep it RAM-only by deferring
+    //    write-behind) and tighten `state_room` so `plan_state_room_victims`
+    //    plans a RAM replacement with `ram_freed >= need`.
+    disk_mut(&mut inner).delay = Duration::from_secs(3600);
+    let p2_prompt = prompt(100, 2);
+    let _ = turn(&mut inner, 1, &p2_prompt);
+    finish(&mut inner);
+    inner.release_scheduled_cache(1).unwrap();
+    inner.release_scheduled_recurrent_for(1);
+    assert!(inner.rows.is_empty());
+
+    inner.activate_paged_seq(2).unwrap();
+    let row = 96usize;
+    let cell_bytes = memory::state_bytes(
+        &inner.decoder.config,
+        row as u64,
+        GRID as u64,
+        inner.has_mtp,
+    );
+    let need = cell_bytes + lineage_bytes(row, row / prefix_state::BLOCK_ROWS);
+    let held_prefix = inner.prefix_states.bytes();
+    let cur_room = inner.state_room();
+    assert!(cur_room >= held_prefix);
+    inner.memory_plan.dynamic_budget_bytes -= cur_room - held_prefix;
+    assert_eq!(inner.state_room(), held_prefix);
+
+    let (idle_victims, state_victims, ram_freed) = inner
+        .plan_state_room_victims(2, need)
+        .expect("state_room must fit by evicting P2's RAM state(s)");
+    assert!(idle_victims.is_empty());
+    assert!(!state_victims.is_empty());
+    assert!(
+        ram_freed >= need,
+        "planned RAM victim eviction ({ram_freed}) must cover full staged `need` ({need})"
+    );
+
+    let base_host = memory::fixture_host();
+    let floor = if inner.decoder.weights.plan.use_direct_turn_floor() {
+        memory::DIRECT_TURN_FLOOR
+    } else {
+        memory::system_reserve(base_host.physical)
+    };
+    let tight_host = memory::HostMemory {
+        free: floor + need - 1,
+        file: 0,
+        ..base_host
+    };
+
+    // 3. Under `tight_host` (`available = floor + need - 1`), priming a turn
+    //    matching P1's prompt MUST fail `plan_room_for_state` with
+    //    `refused_live += 1`, skip `read_state()` (`disk_restored == 0`), leave
+    //    P2 un-evicted, and preserve P1's intact SSD entry.
+    let followup = fork(&p1_prompt, 98, 110, 3);
+    let refused_live_before = inner.prefix_states.counters.refused_live;
+    let refused_room_before = inner.prefix_states.counters.refused_room;
+    {
+        let _ignore = memory::scoped_ignore_other_apps_host_memory(false);
+        let _tight = memory::scoped_test_host(tight_host);
+        mlx_core::array::clear_cache();
+        assert!(
+            !inner.state_fits_live_for_store(need, need, cell_bytes),
+            "tight_host must reject full staged `need`"
+        );
+        assert!(
+            inner.state_fits_live_for_store(0, 0, 0),
+            "tight_host must accept zero-net RAM replacement (`need - ram_freed == 0`)"
+        );
+        let prefix = inner
+            .prime_prefix_state(&followup, true, 32, &[], 0)
+            .unwrap();
+        assert_eq!(
+            prefix.cached, 0,
+            "tight_host must refuse SSD restore instead of crediting P2's pending eviction"
+        );
+    }
+    assert_eq!(
+        inner.prefix_states.counters.refused_live,
+        refused_live_before + 1,
+        "plan_room_for_state must record refused_live when full staged `need` exceeds tight_host"
+    );
+    assert_eq!(
+        inner.prefix_states.counters.refused_room, refused_room_before,
+        "live refusal must not be miscounted as refused_room"
+    );
+    assert_eq!(
+        count(&inner.telemetry.disk_restored),
+        0,
+        "SSD read_state() must never run when preflight refuses live headroom"
+    );
+    let p1_after_refusal = inner
+        .prefix_states
+        .store
+        .get(p1_id)
+        .expect("P1 entry must NOT be removed on live-memory preflight refusal");
+    assert!(
+        p1_after_refusal.ram().is_none(),
+        "P1 must remain disk-only after live-memory preflight refusal"
+    );
+    assert!(
+        p1_after_refusal.disk().is_some(),
+        "P1 SSD entry must remain intact (`disk().is_some()`)"
+    );
+    assert!(
+        disk(&inner).entry_ssd_intact(p1_after_refusal),
+        "P1 SSD chain must remain intact after preflight refusal"
+    );
+    assert!(
+        state_victims.iter().all(|&id| {
+            inner
+                .prefix_states
+                .store
+                .get(id)
+                .is_some_and(|e| e.ram().is_some())
+        }),
+        "preflight refusal must not evict P2's RAM state(s)"
+    );
+    inner.release_scheduled_cache(2).unwrap();
+    inner.release_scheduled_recurrent_for(2);
+
+    // 4. Removing `tight_host` (back to normal fixture headroom) and running
+    //    the same prompt restores P1 cleanly from SSD and matches cold logits.
+    let (cached, logits) = turn(&mut inner, 3, &followup);
+    assert_eq!(cached, row);
+    assert_eq!(
+        count(&inner.telemetry.disk_restored),
+        1,
+        "normal headroom must restore P1 cleanly from SSD"
+    );
+    assert_eq!(
+        inner.prefix_states.counters.refused_live,
+        refused_live_before + 1,
+        "restore under normal headroom must not record another live refusal"
+    );
+    let p1_restored = inner
+        .prefix_states
+        .store
+        .get(p1_id)
+        .expect("P1 must stay in store after SSD restore");
+    assert!(p1_restored.ram().is_some());
+    assert!(p1_restored.disk().is_some());
+    assert_eq!(logits, cold_logits_on(reuse_inner(), &followup));
+    finish(&mut inner);
 }

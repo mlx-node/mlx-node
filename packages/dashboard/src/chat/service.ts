@@ -418,7 +418,13 @@ export interface ChatServiceOptions {
   readSession: (id: string) => Promise<SessionDetailResponse | null>;
   /** The provider settings, keys and skill folders; the providers routes use the same instance. */
   providers: ProvidersService;
-  live?: { subscribe(listener: (event: LiveEvent) => void): () => void; readNow(): Promise<RuntimeLive> };
+  live?: {
+    subscribe(listener: (event: LiveEvent) => void): () => void;
+    readNow(): Promise<RuntimeLive>;
+    readLocalNow?(): Promise<RuntimeLive>;
+  };
+  /** Local-only inference telemetry reader (never remote-engine), used for Work memory budgeting and watchdog checks. */
+  readLocalLive?: () => Promise<RuntimeLive | null>;
   clientVersion: string;
   /** How the agent starts the web tool server. Default: this Node binary and the server entry next to this file. */
   webServer?: { command: string; script: string };
@@ -775,6 +781,19 @@ export class ChatService {
         script: loginsServerScript(),
       },
     };
+    const live = options.live;
+    const readLocalLive: (() => Promise<RuntimeLive | null>) | undefined =
+      options.readLocalLive !== undefined
+        ? options.readLocalLive
+        : live !== undefined
+          ? async () => {
+              try {
+                return await (live.readLocalNow?.() ?? live.readNow());
+              } catch {
+                return null;
+              }
+            }
+          : undefined;
     this.hosts = {
       chat: new AgentHost({
         ...common,
@@ -801,6 +820,7 @@ export class ChatService {
         never: this.never,
         sessionDir: (id) => this.workSessionDir(id),
         pdfFacts: (sessionId, pdf) => this.pdfFacts(sessionId, pdf),
+        readLocalLive,
         listener: this.listenerFor('work'),
       }),
     };

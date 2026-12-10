@@ -1465,7 +1465,16 @@ export interface RuntimeProcessLive {
   /** The per-turn capture limits; null when the cache is off or the engine is older. */
   coldCapture: { blocks: number; ms: number } | null;
   health: 'ok' | 'loading' | 'degraded' | 'error';
-  mem: { active: number; peak: number; cache: number; wiredLimit: number; rss: number };
+  mem: {
+    active: number;
+    peak: number;
+    cache: number;
+    wiredLimit: number;
+    rss: number;
+    physFootprint?: number;
+    peakPhysFootprint?: number;
+    swapUsed?: number;
+  };
   /** Memory governor pressure and publication counters; null while inactive or from an older engine. */
   governor: RuntimeLiveGovernor | null;
   /** Lane-ms per state since the process started; cumulative, never decreasing. */

@@ -195,3 +195,293 @@ fn merge_sparse_tree_topk_exact_ties_evictions_and_empty_slots() {
         &[0x8000_0000 | tie_b0]
     );
 }
+
+#[test]
+fn verify_tree_direct_metal_should_submit_pinned_vs_disk_and_depths() {
+    let schedule = |num_layers: usize, ple_pinned: bool| -> Vec<usize> {
+        (0..num_layers)
+            .filter(|&i| verify_tree_direct_metal_should_submit(i, num_layers, ple_pinned))
+            .collect()
+    };
+
+    // 40-layer Qwen4: 4 overlapped GPU/CPU waves at QSA boundaries `3 | 15 | 27`,
+    // plus L0 only when PLE is disk-backed (`!ple_pinned`).
+    assert_eq!(schedule(40, false), vec![0, 3, 15, 27]);
+    assert_eq!(schedule(40, true), vec![3, 15, 27]);
+
+    // Other >= 32-layer models (e.g. 32, 48) share the same QSA wave boundaries.
+    assert_eq!(schedule(32, false), vec![0, 3, 15, 27]);
+    assert_eq!(schedule(32, true), vec![3, 15, 27]);
+    assert_eq!(schedule(48, false), vec![0, 3, 15, 27]);
+    assert_eq!(schedule(48, true), vec![3, 15, 27]);
+
+    // Mid-size models (`9..32`): L3 + midpoint `num_layers / 2` (+ L0 if unpinned).
+    assert_eq!(schedule(16, false), vec![0, 3, 8]);
+    assert_eq!(schedule(16, true), vec![3, 8]);
+    assert_eq!(schedule(12, false), vec![0, 3, 6]);
+    assert_eq!(schedule(12, true), vec![3, 6]);
+    assert_eq!(schedule(9, false), vec![0, 3, 4]);
+    assert_eq!(schedule(9, true), vec![3, 4]);
+
+    // Small models (`<= 8`): L3 only (+ L0 if unpinned).
+    assert_eq!(schedule(8, false), vec![0, 3]);
+    assert_eq!(schedule(8, true), vec![3]);
+    assert_eq!(schedule(4, false), vec![0, 3]);
+    assert_eq!(schedule(4, true), vec![3]);
+    assert_eq!(schedule(2, false), vec![0]);
+    assert!(schedule(2, true).is_empty());
+}
+
+#[test]
+fn verify_tree_flush_list_deduplicates_skips_available_and_preserves_out_order() {
+    use mlx_core::models::qwen4_exp::decoder::{
+        GdnVerifyTape, LayerCache, PleVerifyTape, TappedRows,
+    };
+    use std::collections::HashSet;
+
+    let one = MxArray::from_float32(&[1.0, 2.0, 3.0, 4.0], &[1, 4]).unwrap();
+    let make_lazy = |v: f32| -> MxArray {
+        let base = MxArray::from_float32(&[v, v, v, v], &[1, 4]).unwrap();
+        let arr = base.add(&one).unwrap();
+        assert!(!arr.is_available(), "test array must start lazy");
+        arr
+    };
+    let make_avail = |v: f32| -> MxArray {
+        let arr = make_lazy(v);
+        arr.eval();
+        assert!(arr.is_available(), "evaluated test array must be available");
+        arr
+    };
+
+    let x = make_lazy(1.0);
+    let out_arr = make_lazy(2.0);
+    let pool_write = make_lazy(3.0);
+    let cache_avail_conv = make_avail(4.0);
+    let cache_avail_rec = make_avail(5.0);
+    let cache_avail_ple = make_avail(6.0);
+    let cache_lazy_conv = make_lazy(7.0);
+    let ple_conv_in = make_lazy(8.0);
+    let gdn_settled = make_lazy(9.0);
+    let gdn_conv = make_lazy(10.0);
+    let gdn_qkv = make_lazy(11.0);
+    let gdn_k = make_lazy(12.0);
+    let gdn_v = make_lazy(13.0);
+    let gdn_g = make_lazy(14.0);
+    let gdn_beta = make_lazy(15.0);
+    let qsa_tail_avail = make_avail(16.0);
+    let qsa_ik = make_lazy(17.0);
+    let tap_lazy = make_lazy(18.0);
+    let plane_lazy = make_lazy(19.0);
+    let plane_avail = make_avail(20.0);
+
+    let mut c0 = LayerCache::default();
+    c0.set_gdn_state_for_test(
+        Some(cache_avail_conv.clone()),
+        Some(cache_avail_rec.clone()),
+    );
+    c0.ple_conv = Some(cache_avail_ple.clone());
+    let mut c1 = LayerCache::default();
+    c1.set_gdn_state_for_test(Some(cache_lazy_conv.clone()), None);
+    let caches = vec![c0, c1];
+
+    // Deliberately duplicate `cache_lazy_conv`, `pool_write`, `x`, and `out_arr`
+    // across `pool_writes`, `ticket`, and `planes`.
+    let pool_writes = vec![pool_write.clone(), pool_write.clone(), out_arr.clone()];
+    let planes = vec![
+        plane_avail.clone(),
+        plane_lazy.clone(),
+        plane_lazy.clone(),
+        pool_write.clone(),
+        out_arr.clone(),
+    ];
+    let ticket = MetalTreeVerifyTicket::new_for_test(
+        x.clone(),
+        out_arr.clone(),
+        vec![Some(PleVerifyTape {
+            pre_conv: Some(cache_avail_ple.clone()),
+            conv_in: ple_conv_in.clone(),
+        })],
+        vec![Some(GdnVerifyTape::Deferred {
+            settled_state: gdn_settled.clone(),
+            settled_conv: gdn_conv.clone(),
+            settled_conv_origin: None,
+            qkv: gdn_qkv.clone(),
+            k: gdn_k.clone(),
+            v: gdn_v.clone(),
+            g: gdn_g.clone(),
+            beta: gdn_beta.clone(),
+            shared_batch: None,
+        })],
+        vec![Some((
+            vec![qsa_tail_avail.clone(), cache_lazy_conv.clone()],
+            qsa_ik.clone(),
+        ))],
+        Some(TappedRows {
+            first: 0,
+            hidden: vec![tap_lazy.clone(), tap_lazy.clone()],
+        }),
+    );
+
+    // 1. Direct-Metal flush list: deduplicated, available handles skipped, `&out_arr` LAST.
+    let direct = collect_verify_tree_direct_flush_list_for_test(
+        &x,
+        &pool_writes,
+        &caches,
+        &ticket,
+        &planes,
+        &out_arr,
+    );
+    let direct_ptrs: Vec<usize> = direct.iter().map(|a| a.as_raw_ptr() as usize).collect();
+    let unique_direct: HashSet<usize> = direct_ptrs.iter().copied().collect();
+    assert_eq!(
+        direct_ptrs.len(),
+        unique_direct.len(),
+        "direct flush_list must contain zero duplicate handles"
+    );
+    assert_eq!(
+        direct_ptrs.first().copied(),
+        Some(x.as_raw_ptr() as usize),
+        "&x must appear first in direct flush_list"
+    );
+    assert_eq!(
+        direct_ptrs.last().copied(),
+        Some(out_arr.as_raw_ptr() as usize),
+        "&out_arr must appear unconditionally LAST in direct flush_list"
+    );
+    for avail in [
+        &cache_avail_conv,
+        &cache_avail_rec,
+        &cache_avail_ple,
+        &qsa_tail_avail,
+        &plane_avail,
+    ] {
+        assert!(
+            !unique_direct.contains(&(avail.as_raw_ptr() as usize)),
+            "already-available handle must be skipped from direct flush_list"
+        );
+    }
+    for expected in [
+        &x,
+        &pool_write,
+        &cache_lazy_conv,
+        &ple_conv_in,
+        &gdn_settled,
+        &gdn_conv,
+        &gdn_qkv,
+        &gdn_k,
+        &gdn_v,
+        &gdn_g,
+        &gdn_beta,
+        &qsa_ik,
+        &tap_lazy,
+        &plane_lazy,
+        &out_arr,
+    ] {
+        assert!(
+            unique_direct.contains(&(expected.as_raw_ptr() as usize)),
+            "expected lazy handle missing from direct flush_list"
+        );
+    }
+    assert_eq!(direct_ptrs.len(), 15);
+
+    // 2. Fallback completed list: deduplicated, available handles skipped, `&out_arr` FIRST.
+    let fallback = collect_verify_tree_fallback_completed_list_for_test(
+        &out_arr, &x, &caches, &ticket, &planes,
+    );
+    let fallback_ptrs: Vec<usize> = fallback.iter().map(|a| a.as_raw_ptr() as usize).collect();
+    let unique_fallback: HashSet<usize> = fallback_ptrs.iter().copied().collect();
+    assert_eq!(
+        fallback_ptrs.len(),
+        unique_fallback.len(),
+        "fallback completed list must contain zero duplicate handles"
+    );
+    assert_eq!(
+        fallback_ptrs.first().copied(),
+        Some(out_arr.as_raw_ptr() as usize),
+        "&out_arr must appear first in fallback completed list"
+    );
+    assert_eq!(
+        fallback_ptrs.get(1).copied(),
+        Some(x.as_raw_ptr() as usize),
+        "&x must appear second in fallback completed list"
+    );
+    // `planes` also carries `pool_write`, so fallback deduplicates to the exact same 15 unique lazy handles.
+    assert_eq!(unique_fallback, unique_direct);
+    assert_eq!(fallback_ptrs.len(), 15);
+}
+
+#[test]
+fn propose_fused_eval_list_deduplicates_and_keeps_cands_scores_last() {
+    use std::collections::HashSet;
+
+    let one = MxArray::from_float32(&[1.0, 2.0], &[2]).unwrap();
+    let make_lazy = |v: f32| -> MxArray {
+        let base = MxArray::from_float32(&[v, v], &[2]).unwrap();
+        let arr = base.add(&one).unwrap();
+        assert!(!arr.is_available());
+        arr
+    };
+    let make_avail = |v: f32| -> MxArray {
+        let arr = make_lazy(v);
+        arr.eval();
+        assert!(arr.is_available());
+        arr
+    };
+
+    let shared_plane = make_lazy(1.0);
+    let pending_ple = make_lazy(2.0);
+    let pending_avail = make_avail(3.0);
+    let pool_kv = make_lazy(4.0);
+    let ctx_lazy = make_lazy(5.0);
+    let ctx_avail = make_avail(6.0);
+    let cands = make_lazy(7.0);
+    let scores = make_lazy(8.0);
+
+    // `shared_plane` appears in BOTH `pending_commit` and `pool_writes`;
+    // `cands` and `scores` are injected early to prove they stay LAST;
+    // `pending_avail` stays included so checked deferred-commit coverage is unchanged.
+    let pending_commit = vec![
+        pending_ple.clone(),
+        shared_plane.clone(),
+        pending_avail.clone(),
+        cands.clone(),
+    ];
+    let pool_writes = vec![shared_plane.clone(), pool_kv.clone(), scores.clone()];
+    let ctx_arrays: Vec<&MxArray> = vec![&ctx_avail, &ctx_lazy, &ctx_lazy, &shared_plane, &cands];
+
+    let eval_list = collect_propose_fused_eval_list_for_test(
+        &pending_commit,
+        &pool_writes,
+        &ctx_arrays,
+        &cands,
+        &scores,
+    );
+    let ptrs: Vec<usize> = eval_list.iter().map(|a| a.as_raw_ptr() as usize).collect();
+    let unique: HashSet<usize> = ptrs.iter().copied().collect();
+    assert_eq!(
+        ptrs.len(),
+        unique.len(),
+        "propose fused eval_list must contain zero duplicate handles"
+    );
+    assert!(
+        !unique.contains(&(ctx_avail.as_raw_ptr() as usize)),
+        "already-available draft context handle must be skipped"
+    );
+    assert!(
+        unique.contains(&(pending_avail.as_raw_ptr() as usize)),
+        "deferred commit handles must not be dropped via is_available()"
+    );
+    assert_eq!(
+        ptrs,
+        vec![
+            pending_ple.as_raw_ptr() as usize,
+            shared_plane.as_raw_ptr() as usize,
+            pending_avail.as_raw_ptr() as usize,
+            pool_kv.as_raw_ptr() as usize,
+            ctx_lazy.as_raw_ptr() as usize,
+            cands.as_raw_ptr() as usize,
+            scores.as_raw_ptr() as usize,
+        ],
+        "propose fused eval_list must deduplicate in order and place [cands, scores] unconditionally LAST"
+    );
+}

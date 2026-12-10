@@ -76,23 +76,20 @@ impl Decoder {
             return Ok((cos.clone(), sin.clone()));
         }
         let dims = self.config.rope_dims();
-        let half = dims / 2;
-        if half == 0 {
+        if dims / 2 == 0 {
             let empty = MxArray::zeros(&[count as i64, 0], Some(DType::BFloat16))?;
             return Ok((empty.clone(), empty));
         }
-        // `apply_rotary_window` computes `left = a*cos - b*sin`, `right = b*cos + a*sin`,
-        // so rotating `[a = 1, b = 0]` yields exact `(cos, sin)` including M-RoPE and YaRN.
-        let ones = MxArray::ones(&[1, 1, count as i64, half as i64], Some(DType::BFloat16))?;
-        let zeros = MxArray::zeros(&[1, 1, count as i64, half as i64], Some(DType::BFloat16))?;
-        let probe = MxArray::concatenate(&ones, &zeros, 3)?;
-        let rotated = self.rope_window_positions(&probe, base..base + count)?;
-        let cos = rotated
-            .slice_axis(3, 0, half as i64)?
-            .reshape(&[count as i64, half as i64])?;
-        let sin = rotated
-            .slice_axis(3, half as i64, dims as i64)?
-            .reshape(&[count as i64, half as i64])?;
+        let (positions, sections, interleaved) = self.rotary_window_parameters(base..base + count);
+        let (cos, sin) = self.rotary_tables.borrow_mut().cos_sin_tables(
+            positions,
+            dims,
+            self.config.rope_theta(),
+            sections,
+            interleaved,
+            self.yarn.as_ref(),
+            DType::BFloat16,
+        )?;
         *self.rotary_cos_sin_cache.borrow_mut() =
             Some((base, count, media, cos.clone(), sin.clone()));
         Ok((cos, sin))
@@ -140,22 +137,33 @@ impl Decoder {
         positions: Vec<[i64; 3]>,
         any_media: bool,
     ) -> Result<(MxArray, MxArray)> {
-        let count = positions.len() as i64;
-        let dims = self.config.rope_dims();
-        let half = (dims / 2) as i64;
-        if half == 0 {
-            let empty = MxArray::zeros(&[count, 0], Some(DType::BFloat16))?;
-            return Ok((empty.clone(), empty));
-        }
-        let ones = MxArray::ones(&[1, 1, count, half], Some(DType::BFloat16))?;
-        let zeros = MxArray::zeros(&[1, 1, count, half], Some(DType::BFloat16))?;
-        let probe = MxArray::concatenate(&ones, &zeros, 3)?;
-        let rotated = self.apply_rotary_explicit(&probe, positions, any_media)?;
-        let cos = rotated.slice_axis(3, 0, half)?.reshape(&[count, half])?;
-        let sin = rotated
-            .slice_axis(3, half, dims as i64)?
-            .reshape(&[count, half])?;
-        Ok((cos, sin))
+        let v = &self.config.rope_parameters;
+        let sections = std::array::from_fn(|k| {
+            if any_media {
+                v["mrope_section"][k].as_u64().unwrap_or(0) as usize
+            } else {
+                0
+            }
+        });
+        let interleaved = v["mrope_interleaved"].as_bool().unwrap_or(true);
+        self.rotary_tables.borrow_mut().cos_sin_tables(
+            positions,
+            self.config.rope_dims(),
+            self.config.rope_theta(),
+            sections,
+            interleaved,
+            self.yarn.as_ref(),
+            DType::BFloat16,
+        )
+    }
+
+    /// Returns `Some(theta as f32)` iff `theta` is a finite, positive `f64`
+    /// that round-trips losslessly through `f32`, safe for analytical 1D RoPE
+    /// Metal kernels (`fill_rope_inv_freq`).
+    #[inline]
+    pub(super) fn exact_f32_rope_theta(theta: f64) -> Option<f32> {
+        let f = theta as f32;
+        (f.is_finite() && f > 0.0 && f64::from(f) == theta).then_some(f)
     }
 
     /// Extract 1D `i32` positions if every row has equal 3D axes (`p[0]==p[1]==p[2]`)
@@ -201,13 +209,17 @@ impl Decoder {
         )?;
         let weight_offset = if self.gguf() { 0.0 } else { 1.0 };
         let rope_dims = c.rope_dims();
+        let exact_theta = Self::exact_f32_rope_theta(c.rope_theta());
         let mut bpos_owned: Option<MxArray> = None;
         let mut cos_sin_owned: Option<(MxArray, MxArray)> = None;
         let mut base_pos = 0i32;
+        let mut rope_theta_f32 = 0.0f32;
         if rope_dims > 0 {
             if self.yarn.is_none()
+                && let Some(theta_f32) = exact_theta
                 && let Some(pos_1d) = Self::try_1d_positions_i32(block_positions)
             {
+                rope_theta_f32 = theta_f32;
                 let p0 = pos_1d[0];
                 let stride = i32::try_from(ratio).ok();
                 let contiguous = stride.is_some_and(|st| {
@@ -246,7 +258,7 @@ impl Decoder {
             ratio,
             base_pos,
             rope_dims,
-            c.rope_theta() as f32,
+            rope_theta_f32,
             c.rms_norm_eps as f32,
             weight_offset,
             true,
@@ -280,19 +292,23 @@ impl Decoder {
         )?;
         let weight_offset = if self.gguf() { 0.0 } else { 1.0 };
         let rope_dims = c.rope_dims();
+        let exact_theta = Self::exact_f32_rope_theta(c.rope_theta());
         let mut pos_owned: Option<MxArray> = None;
         let mut pos_ref: Option<&MxArray> = None;
         let mut cos_sin_owned: Option<(MxArray, MxArray)> = None;
         let mut cos_ref: Option<&MxArray> = None;
         let mut sin_ref: Option<&MxArray> = None;
         let mut base_pos = 0i32;
+        let mut rope_theta_f32 = 0.0f32;
         if rope_dims > 0 {
             if let Some((cos, sin)) = prebuilt_cos_sin {
                 cos_ref = Some(cos);
                 sin_ref = Some(sin);
             } else if self.yarn.is_none()
+                && let Some(theta_f32) = exact_theta
                 && let Some(pos_1d) = Self::try_1d_positions_i32(positions)
             {
+                rope_theta_f32 = theta_f32;
                 let p0 = pos_1d[0];
                 let contiguous = pos_1d.iter().enumerate().all(|(j, &p)| {
                     i32::try_from(j).ok().and_then(|ji| p0.checked_add(ji)) == Some(p)
@@ -324,7 +340,7 @@ impl Decoder {
             c.indexer_n_heads,
             base_pos,
             rope_dims,
-            c.rope_theta() as f32,
+            rope_theta_f32,
             c.rms_norm_eps as f32,
             weight_offset,
         )
@@ -371,13 +387,17 @@ impl Decoder {
         )?;
         let weight_offset = if self.gguf() { 0.0 } else { 1.0 };
         let rope_dims = c.rope_dims();
+        let exact_theta = Self::exact_f32_rope_theta(c.rope_theta());
         let mut pos_owned: Option<MxArray> = None;
         let mut pos_ref: Option<&MxArray> = None;
         let mut cos_sin_owned: Option<(MxArray, MxArray)> = None;
+        let mut rope_theta_f32 = 0.0f32;
         if rope_dims > 0 {
             if self.yarn.is_none()
+                && let Some(theta_f32) = exact_theta
                 && let Some(pos_1d) = Self::try_1d_positions_i32(positions)
             {
+                rope_theta_f32 = theta_f32;
                 if let Some(prebuilt) = prebuilt_pos_1d {
                     pos_ref = Some(prebuilt);
                 } else {
@@ -435,7 +455,7 @@ impl Decoder {
             is_int8.then_some(&v_scales),
             page_size,
             rope_dims,
-            c.rope_theta() as f32,
+            rope_theta_f32,
             c.rms_norm_eps as f32,
             weight_offset,
         )?
@@ -561,7 +581,13 @@ impl Decoder {
                 let media = !self.in_mtp() && self.has_media_rope();
                 if !media
                     && self.yarn.is_none()
+                    && let Some(theta_f32) = Self::exact_f32_rope_theta(c.rope_theta())
                     && let Ok(base_pos) = i32::try_from(base - tail)
+                    && (blocks - 1)
+                        .checked_mul(ratio)
+                        .and_then(|span| (base - tail).checked_add(span))
+                        .and_then(|end| i32::try_from(end).ok())
+                        .is_some()
                 {
                     let k_norm_w = self.dense(
                         &format!("{p}.indexer.k_layernorm.weight"),
@@ -581,7 +607,7 @@ impl Decoder {
                         ratio,
                         base_pos,
                         c.rope_dims(),
-                        c.rope_theta() as f32,
+                        theta_f32,
                         c.rms_norm_eps as f32,
                         weight_offset,
                         true,
@@ -695,7 +721,27 @@ impl Decoder {
             && super::super::memory::metal_tiled_qsa_native_supported(&c)
         {
             let layer = (0..i).filter(|&l| !c.linear(l)).count() as u32;
-            let (cos_tbl, sin_tbl) = self.rotary_cos_sin_window(base, t)?;
+            let media = !self.in_mtp() && self.has_media_rope();
+            let analytical_theta = (!media
+                && self.yarn.is_none()
+                && i32::try_from(base).is_ok()
+                && base
+                    .checked_add(t)
+                    .and_then(|end| i32::try_from(end).ok())
+                    .is_some())
+            .then(|| Self::exact_f32_rope_theta(c.rope_theta()))
+            .flatten();
+            let can_analytical_1d = analytical_theta.is_some();
+            let rope_theta_f32 = analytical_theta.unwrap_or(0.0);
+            let cos_sin = if can_analytical_1d {
+                None
+            } else {
+                Some(self.rotary_cos_sin_window(base, t)?)
+            };
+            let (cos_tbl, sin_tbl) = match cos_sin.as_ref() {
+                Some((cos, sin)) => (Some(cos), Some(sin)),
+                None => (None, None),
+            };
             let q_norm_w = self.dense(
                 &format!("{p}.q_norm.weight"),
                 &format!("{g}.attn_q_norm.weight"),
@@ -737,14 +783,14 @@ impl Decoder {
                     page_size,
                 )
             };
-            if let Some(prep) = crate::kernels::qwen4::metal::sparse_qsa_qkv_prep_store(
+            if let Some(prep) = crate::kernels::qwen4::metal::sparse_qsa_qkv_prep_store_v2(
                 &projections.qg,
                 &projections.k,
                 &projections.v,
                 &q_norm_w,
                 &k_norm_w,
-                &cos_tbl,
-                &sin_tbl,
+                cos_tbl,
+                sin_tbl,
                 &block_table,
                 &k_pool,
                 &v_pool,
@@ -753,6 +799,7 @@ impl Decoder {
                 base,
                 page_size,
                 c.rope_dims(),
+                rope_theta_f32,
                 c.rms_norm_eps as f32,
                 weight_offset,
             )? {
@@ -767,12 +814,12 @@ impl Decoder {
                             &projections.iq,
                             &iq_norm_w,
                             None,
-                            (rope_dims > 0).then_some(&cos_tbl),
-                            (rope_dims > 0).then_some(&sin_tbl),
+                            if rope_dims > 0 { cos_tbl } else { None },
+                            if rope_dims > 0 { sin_tbl } else { None },
                             c.indexer_n_heads,
-                            0,
+                            if can_analytical_1d { base as i32 } else { 0 },
                             rope_dims,
-                            c.rope_theta() as f32,
+                            rope_theta_f32,
                             c.rms_norm_eps as f32,
                             weight_offset,
                         )? {
@@ -1008,7 +1055,27 @@ impl Decoder {
         let g = format!("blk.{i}");
         let ratio = super::super::ssd_kv::SSD_KV_PAGE_TOKENS;
         let topk = c.indexer_budget / ratio;
-        let (cos_tbl, sin_tbl) = self.rotary_cos_sin_window(base, t)?;
+        let media = !self.in_mtp() && self.has_media_rope();
+        let analytical_theta = (!media
+            && self.yarn.is_none()
+            && i32::try_from(base).is_ok()
+            && base
+                .checked_add(t)
+                .and_then(|end| i32::try_from(end).ok())
+                .is_some())
+        .then(|| Self::exact_f32_rope_theta(c.rope_theta()))
+        .flatten();
+        let can_analytical_1d = analytical_theta.is_some();
+        let rope_theta_f32 = analytical_theta.unwrap_or(0.0);
+        let cos_sin = if can_analytical_1d {
+            None
+        } else {
+            Some(self.rotary_cos_sin_window(base, t)?)
+        };
+        let (cos_tbl, sin_tbl) = match cos_sin.as_ref() {
+            Some((cos, sin)) => (Some(cos), Some(sin)),
+            None => (None, None),
+        };
         let q_norm_w = self.dense(
             &format!("{p}.q_norm.weight"),
             &format!("{g}.attn_q_norm.weight"),
@@ -1028,14 +1095,14 @@ impl Decoder {
             let (k_pool, v_pool, k_scales, v_scales) = ssd_kv.kv_pool_arrays(layer)?;
             (write_bt, k_pool, v_pool, k_scales, v_scales)
         };
-        let Some(prep) = crate::kernels::qwen4::metal::sparse_qsa_qkv_prep_store(
+        let Some(prep) = crate::kernels::qwen4::metal::sparse_qsa_qkv_prep_store_v2(
             &projections.qg,
             &projections.k,
             &projections.v,
             &q_norm_w,
             &k_norm_w,
-            &cos_tbl,
-            &sin_tbl,
+            cos_tbl,
+            sin_tbl,
             &write_bt,
             &k_pool,
             &v_pool,
@@ -1044,6 +1111,7 @@ impl Decoder {
             base,
             ratio,
             c.rope_dims(),
+            rope_theta_f32,
             c.rms_norm_eps as f32,
             weight_offset,
         )?
@@ -1073,12 +1141,12 @@ impl Decoder {
                 &projections.iq,
                 &iq_norm_w,
                 None,
-                (rope_dims > 0).then_some(&cos_tbl),
-                (rope_dims > 0).then_some(&sin_tbl),
+                if rope_dims > 0 { cos_tbl } else { None },
+                if rope_dims > 0 { sin_tbl } else { None },
                 c.indexer_n_heads,
-                0,
+                if can_analytical_1d { base as i32 } else { 0 },
                 rope_dims,
-                c.rope_theta() as f32,
+                rope_theta_f32,
                 c.rms_norm_eps as f32,
                 weight_offset,
             )? {

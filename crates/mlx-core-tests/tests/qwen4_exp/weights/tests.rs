@@ -1743,6 +1743,11 @@ mod direct_tests {
         assert!(store.device_slots_ready(LAYERS));
         assert_eq!(store.slot_misses, 0);
         assert_eq!(store.bytes_read, source_bytes);
+        assert_eq!(
+            store.live.bytes_read.load(Ordering::Acquire),
+            source_bytes,
+            "direct fill live bytes_read must match source_bytes without double-counting"
+        );
         assert_eq!(store.slot_upload_bytes, store.slot_bytes);
         assert_eq!(store.cache_bytes, store.slot_bytes);
         assert_eq!(

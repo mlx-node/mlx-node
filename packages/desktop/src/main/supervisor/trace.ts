@@ -13,9 +13,12 @@
  * detectors:
  *
  *   A. `mlx_trace_native_error` (crates/mlx-sys/src/common/mlx_common.h) — appends one
- *      line to `MLX_INFERENCE_TRACE_FILE`, and ONLY when both that and
- *      `MLX_INFERENCE_TRACE` are set. Covers the eval paths: `array_eval`,
- *      `async_eval`, `eval`, `ensure_readable`'s scalar reads,
+ *      line to `MLX_NATIVE_ERROR_FILE` (the supervisor's dedicated non-rotating
+ *      channel, capped without truncation so verbose Rust `[MLX_TRACE]` rotation
+ *      at 64 MiB on `MLX_INFERENCE_TRACE_FILE` can never erase or delay a
+ *      record) and mirrors it to `MLX_INFERENCE_TRACE_FILE` whenever set (no
+ *      `MLX_INFERENCE_TRACE=1` flag required). Covers the eval paths:
+ *      `array_eval`, `async_eval`, `eval`, `ensure_readable`'s scalar reads,
  *      `fast_scaled_dot_product_attention`, `paged_attention_*`.
  *
  *   B. `std::cerr << "[MLX] Exception in ..."` (common/mlx_misc_ops.cpp,
@@ -129,23 +132,48 @@ const DEFAULT_MAX_BYTES_PER_SCAN = 1 << 20;
 /**
  * Follow an append-only trace file from wherever it is now.
  *
- * Polls rather than using `fs.watch`. The file is appended by two independent
- * writers in another process — Rust's `OpenOptions(append)` and C++'s
- * `std::ofstream(ios::app)`, each reopening per write — and macOS's watcher
+ * Polls rather than using `fs.watch`. The watched file is appended from
+ * another process by C++ `mlx_trace_native_error` (on `MLX_NATIVE_ERROR_FILE`,
+ * or shared with Rust's persistent buffered `OpenOptions(append)` sink when
+ * pointed directly at `MLX_INFERENCE_TRACE_FILE`), and macOS's watcher
  * coalesces events, so "did anything arrive" is answered more reliably by the
  * size than by a notification. A fixed cadence also bounds how much work this
  * can do on the main process's event loop, which must never block.
  */
 export function watchTraceFile(path: string, opts: TraceWatcherOptions): TraceWatcher {
   const maxBytes = opts.maxBytesPerScan ?? DEFAULT_MAX_BYTES_PER_SCAN;
+  const maxPendingLineBytes = Math.max(maxBytes, DEFAULT_MAX_BYTES_PER_SCAN);
   let offset = 0;
   let closed = false;
   let inFlight: Promise<void> | null = null;
-  // Whatever followed the last newline. Two writers appending independently
-  // means a scan can land mid-line; parsing the tail as if it were complete
-  // would drop the error it was in the middle of reporting.
+  // Carry state is used ONLY when a single line spans more than one scan window
+  // (more bytes are already on disk beyond `maxBytes`). An incomplete line at
+  // EOF leaves `offset` uncommitted so a rolled-back partial write (`ftruncate`)
+  // followed by a longer replacement line can never fuse stale prefix bytes
+  // onto the replacement record.
   let pending = '';
-  const decoder = new StringDecoder('utf8');
+  let pendingBytes = 0;
+  let discardingLine = false;
+  let decoder = new StringDecoder('utf8');
+
+  function resetLineState(): void {
+    pending = '';
+    pendingBytes = 0;
+    discardingLine = false;
+    decoder = new StringDecoder('utf8');
+  }
+
+  function processCompleteSlice(slice: Buffer): void {
+    // `StringDecoder`, not `toString`: a multi-window line can split a
+    // multi-byte UTF-8 sequence, and `e.what()` carries non-ASCII model paths.
+    const text = pending + decoder.write(slice) + decoder.end();
+    resetLineState();
+    for (const line of text.split('\n')) {
+      const normalized = line.endsWith('\r') ? line.slice(0, -1) : line;
+      const error = parseNativeErrorLine(normalized);
+      if (error !== null) opts.onError(error);
+    }
+  }
 
   async function scan(): Promise<void> {
     let size: number;
@@ -160,7 +188,7 @@ export function watchTraceFile(path: string, opts: TraceWatcherOptions): TraceWa
     // offset that now points into the middle of different content.
     if (size < offset) {
       offset = 0;
-      pending = '';
+      resetLineState();
     }
     if (size === offset) return;
 
@@ -173,17 +201,53 @@ export function watchTraceFile(path: string, opts: TraceWatcherOptions): TraceWa
     } finally {
       await handle.close();
     }
-    offset += read;
+    if (read === 0) return;
 
-    // `StringDecoder`, not `toString`: a read window can split a multi-byte
-    // sequence, and `e.what()` carries model paths that are not always ASCII.
-    pending += decoder.write(buffer.subarray(0, read));
-    const lines = pending.split('\n');
-    pending = lines.pop() ?? '';
-    for (const line of lines) {
-      const error = parseNativeErrorLine(line);
-      if (error !== null) opts.onError(error);
+    const hitEof = read < length || offset + read >= size;
+    let chunk = buffer.subarray(0, read);
+
+    if (discardingLine) {
+      const firstNl = chunk.indexOf(0x0a);
+      if (firstNl === -1) {
+        offset += chunk.length;
+        return;
+      }
+      offset += firstNl + 1;
+      discardingLine = false;
+      chunk = chunk.subarray(firstNl + 1);
+      if (chunk.length === 0) return;
     }
+
+    const lastNl = chunk.lastIndexOf(0x0a);
+    if (lastNl !== -1) {
+      // Commit `offset` only through the last complete newline so any trailing
+      // partial line at EOF stays uncommitted until its newline arrives.
+      processCompleteSlice(chunk.subarray(0, lastNl));
+      offset += lastNl + 1;
+      return;
+    }
+
+    // No newline in `chunk`.
+    if (pendingBytes + chunk.length >= maxPendingLineBytes) {
+      // A single line already meets/exceeds the 1 MiB hard cap without a
+      // newline; discard until the next `\n` so we never stall on it.
+      resetLineState();
+      discardingLine = true;
+      offset += chunk.length;
+      return;
+    }
+
+    if (hitEof) {
+      // Incomplete line at EOF: leave `offset` uncommitted so the next poll
+      // re-reads from the line start (safe if a partial write is rolled back
+      // with `ftruncate` and replaced by a longer record).
+      return;
+    }
+
+    // Line continues beyond this scan window with more bytes already on disk.
+    pending += decoder.write(chunk);
+    pendingBytes += chunk.length;
+    offset += chunk.length;
   }
 
   async function poll(): Promise<void> {

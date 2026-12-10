@@ -24,8 +24,64 @@ pub mod ssd_kv;
 pub mod weights;
 
 pub const MAX_PREFILL_CHUNK: usize = 1024;
-/// Sequences the continuous-batching scheduler runs at once.
+/// Default sequences the continuous-batching scheduler runs at once on
+/// `<= 64 GiB` hosts, non-Metal backends, and bounded test fixtures.
 pub const LANES: usize = 4;
+
+/// Maximum concurrent sequences supported across Qwen4 Metal kernels,
+/// `DraftSlot`, and `WaveCostModel` (unlocked on `>= 96 GiB` Metal hosts
+/// when memory headroom supports it, or via `MLX_QWEN4_MAX_LANES`).
+pub const MAX_LANES: usize = 8;
+
+/// Host physical RAM threshold (`96 GiB`) from which Metal Qwen4 loads unlock
+/// up to [`MAX_LANES`] (`8`) concurrent scheduler lanes when the memory plan
+/// headroom comfortably supports them.
+pub const HIGH_RAM_LANES_PHYSICAL_BYTES: u64 = 96 << 30;
+
+/// Optional explicit override for Qwen4's concurrent lane ceiling via
+/// `MLX_QWEN4_MAX_LANES` (positive integer, clamped to `1..=MAX_LANES`).
+pub(crate) fn env_max_lanes() -> Option<usize> {
+    std::env::var("MLX_QWEN4_MAX_LANES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .map(|v| v.clamp(1, MAX_LANES))
+}
+
+/// Pure host-tier ceiling for Qwen4 concurrent lanes:
+/// - Explicit `env_override` (`MLX_QWEN4_MAX_LANES`) clamps to `1..=MAX_LANES`
+///   on Metal (`metal_only == true`), or `1..=LANES` (`4`) on non-Metal
+///   backends (CUDA/CPU) where multi-lane `VerifyTree` and CUDA GDN cap at
+///   [`LANES`].
+/// - On Metal (`metal_only == true`) with `>= 96 GiB` physical RAM: [`MAX_LANES`] (`8`).
+/// - Otherwise (`<= 64 GiB` hosts, unreadable RAM, CUDA, CPU): [`LANES`] (`4`).
+pub fn lane_ceiling_for(
+    physical_bytes: Option<u64>,
+    metal_only: bool,
+    env_override: Option<usize>,
+) -> usize {
+    let backend_cap = if metal_only { MAX_LANES } else { LANES };
+    if let Some(explicit) = env_override.filter(|&v| v > 0) {
+        return explicit.clamp(1, backend_cap);
+    }
+    if metal_only && physical_bytes.is_some_and(|bytes| bytes >= HIGH_RAM_LANES_PHYSICAL_BYTES) {
+        MAX_LANES
+    } else {
+        LANES
+    }
+}
+
+/// Host lane ceiling for the current machine and backend before per-load
+/// memory-budget clamping (`load_plan::plan_max_lanes`).
+pub fn host_lane_ceiling() -> usize {
+    let metal_only =
+        crate::accelerator::host_has_metal() && !crate::accelerator::cuda_ops_available();
+    lane_ceiling_for(
+        crate::utils::host::physical_memory(),
+        metal_only,
+        env_max_lanes(),
+    )
+}
 
 /// Preferred prefill chunk size for checkpoint `c`: honours
 /// `MLX_QWEN4_PREFILL_CHUNK` (`256..=4096`, multiple of 32) and defaults to
@@ -399,6 +455,10 @@ pub struct Inner {
     /// after the set emptied starts a live window, every open adds its
     /// turn to the one in progress.
     pub open_turns: std::collections::HashSet<u32>,
+    /// Sequence IDs currently live in the hybrid scheduler (`Waiting`,
+    /// `Running`, `WaitingForSsd`) synced via `set_active_scheduled_seqs`,
+    /// protecting active lanes from idle row eviction on `state_room` pressure.
+    pub active_scheduled_seqs: std::collections::HashSet<u32>,
     /// A whole turn of the exclusive lane is open (its cancel flag is
     /// installed); it is one window of its own.
     pub exclusive_turn: bool,
@@ -443,6 +503,8 @@ pub struct Inner {
     /// 1:1 (migrating explicit-output-crossing turns at prime before prefill
     /// mutates a warm prefix) without forcing omitted-budget turns onto SSD KV.
     pub turn_explicit_max_new_tokens: Option<usize>,
+    /// Resolved concurrent scheduler lane capacity for this load (`1..=MAX_LANES`).
+    pub max_lanes: usize,
 }
 
 impl Drop for Inner {
@@ -561,6 +623,7 @@ impl Inner {
     /// `direct_fill_pass` and the prefill window so an overlapping turn opened
     /// after direct fill finishes never inherits a sticky `direct_fill_pass`.
     fn open_turn(&mut self) {
+        let _ = weights::maybe_release_pinned_ple_on_critical_pressure();
         if let Err(error) = self.decoder.weights.begin_turn() {
             tracing::warn!("qwen4 residency: direct fill not resumed: {error}");
         }
@@ -660,15 +723,16 @@ impl DecodeStep for Step<'_> {
         Ok(())
     }
     fn maintain_cache(&mut self, step: i32) {
+        let _ = weights::maybe_release_pinned_ple_on_critical_pressure();
         if (step + 1) % 256 == 0 {
-            let should_clear = if crate::accelerator::cuda_ops_available() {
-                crate::array::get_cache_memory()
+            if crate::accelerator::cuda_ops_available() {
+                if crate::array::get_cache_memory()
                     > crate::accelerator::cuda_cache_clear_threshold_bytes()
+                {
+                    crate::array::clear_cache();
+                }
             } else {
-                true
-            };
-            if should_clear {
-                crate::array::clear_cache();
+                crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Decode);
             }
         }
     }
@@ -729,18 +793,18 @@ impl PagedStepModel for Step<'_> {
     }
 
     fn maintain_cache(&mut self, step: i32) {
-        // The bare paged impl inherited the FLAT every-256-step
-        // `clear_cache` default — preserve that cadence on Metal, and use the
-        // CUDA threshold gate on CUDA to avoid unnecessary cache churn.
+        let _ = weights::maybe_release_pinned_ple_on_critical_pressure();
+        // Every-256-step cache maintenance: soft-trim LRU buffers on Metal
+        // (preserving warm working set), threshold-gated clear on CUDA.
         if (step + 1) % 256 == 0 {
-            let should_clear = if crate::accelerator::cuda_ops_available() {
-                crate::array::get_cache_memory()
+            if crate::accelerator::cuda_ops_available() {
+                if crate::array::get_cache_memory()
                     > crate::accelerator::cuda_cache_clear_threshold_bytes()
+                {
+                    crate::array::clear_cache();
+                }
             } else {
-                true
-            };
-            if should_clear {
-                crate::array::clear_cache();
+                crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Decode);
             }
         }
         if !cfg!(any(test, feature = "test-hooks"))
@@ -1064,6 +1128,7 @@ impl ChatBackend for Inner {
             self.rows.clear();
             self.row_last_used.clear();
             self.evicted_barrier_seqs.clear();
+            self.active_scheduled_seqs.clear();
             self.pending_turn_salt.set(None);
             self.active_seq = None;
             self.exclusive_draft_armed = false;
@@ -1542,6 +1607,8 @@ pub struct Qwen4ExpModel {
     pub state_tier: crate::disk_tier::TierHandle,
     #[napi(skip)]
     pub live_pool: Arc<crate::engine::hybrid_scheduler::LivePoolSnapshot>,
+    #[napi(skip)]
+    pub max_lanes: usize,
 }
 #[napi]
 impl Qwen4ExpModel {
@@ -1740,6 +1807,7 @@ impl Qwen4ExpModel {
                         context_limits,
                         effective_has_mtp,
                         ssd_kv_plan,
+                        planned_lanes,
                     ),
                     draft,
                 ) = load_target_with_auto_draft_fallback(
@@ -1876,9 +1944,11 @@ impl Qwen4ExpModel {
                         decoder.weights.prepare_hot()?;
                         decoder.weights.prepare_post_hot_banks()?;
                         let (pool_guard, memory_plan, pool_bytes, ssd_kv_plan) = {
-                            let _growth_guard = crate::cache_limit::pool_growth_lock()
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
+                            let mut growth_guard = Some(
+                                crate::cache_limit::pool_growth_lock()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()),
+                            );
                             let held_back = decoder.weights.held_back_bytes();
                             let vision_reserve =
                                 load_plan::vision_reserve_bytes(&config, &inventory);
@@ -1887,6 +1957,9 @@ impl Qwen4ExpModel {
                             // target `lm_head` is resident; auto-evict cleanly and disable
                             // opt-in if it shrinks `pool.lane.window` or threatens
                             // `max_context` / `store.whole`.
+                            // Note: unified-memory live/in-flight pinned PLE reservations
+                            // are already included in `live.registered_pool_bytes` via
+                            // `CacheLimitCoordinator::register_host_pool`.
                             if (crate::accelerator::metal_ops_available()
                                 || crate::accelerator::cuda_ops_available())
                                 && let Some(ref mut arc_draft) = *draft_opt
@@ -2013,6 +2086,8 @@ impl Qwen4ExpModel {
                                             "{LABEL} memory plan: the device working set is unreadable"
                                         ))
                                     })?;
+                                    // Unified-memory live/in-flight pinned PLE reservations are
+                                    // already inside `live.registered_pool_bytes`.
                                     load_plan::plan_engine_with_margin(
                                         LABEL,
                                         &config,
@@ -2054,33 +2129,183 @@ impl Qwen4ExpModel {
                                 )?;
                                 Ok((plan, ssd_kv_plan))
                             };
-                            let (plan, ssd_kv_plan) = match resolve_plan(&mut decoder.weights) {
-                                Ok(ok) => ok,
-                                Err(first_err) => {
-                                    if decoder.weights.unpin_safe_embed_tokens() {
-                                        resolve_plan(&mut decoder.weights)?
+                            let plan_needs_ple_unpin =
+                                |plan: &crate::engine::memory_plan::MemoryPlan,
+                                 ssd_kv: Option<load_plan::SsdKvPlan>| {
+                                    let Some(pool) = plan.pool.as_ref() else {
+                                        return true;
+                                    };
+                                    let Some(requested) = max_context else {
+                                        return false;
+                                    };
+                                    let effective_window = ssd_kv.map_or_else(
+                                        || pool.lane.window.maximum(),
+                                        |s| s.virtual_window_tokens.min(pool.lane.window.window),
+                                    );
+                                    effective_window < requested
+                                };
+                            let (mut plan, mut ssd_kv_plan) =
+                                match resolve_plan(&mut decoder.weights) {
+                                    Ok(ok) => ok,
+                                    Err(first_err) => {
+                                        if decoder.weights.unpin_safe_embed_tokens() {
+                                            resolve_plan(&mut decoder.weights)?
+                                        } else {
+                                            return Err(first_err);
+                                        }
+                                    }
+                                };
+                            let candidate_ple = decoder.weights.gguf_ple_pin_candidate_bytes();
+                            if candidate_ple > 0 {
+                                let is_unified = crate::accelerator::caps().is_unified_memory;
+                                let candidate_ple_unified =
+                                    if is_unified { candidate_ple } else { 0 };
+                                let plan_ceiling_unified = if is_unified {
+                                    Some(plan.ceiling_bytes())
+                                } else {
+                                    None
+                                };
+                                if decoder.weights.can_pin_gguf_ple(plan_ceiling_unified) {
+                                    let forced = weights::ple_pin_forced();
+                                    let dry_run_ok = if forced || candidate_ple_unified == 0 {
+                                        true
                                     } else {
-                                        return Err(first_err);
+                                        // Sibling unified pinned PLEs are already in
+                                        // `live_dry.registered_pool_bytes`; add only this
+                                        // store's not-yet-reserved `candidate_ple_unified`.
+                                        let dry_held_back = decoder
+                                            .weights
+                                            .held_back_bytes()
+                                            .saturating_add(vision_reserve)
+                                            .saturating_add(candidate_ple_unified);
+                                        memory::live_memory()
+                                            .and_then(|live_dry| {
+                                                load_plan::plan_engine_with_margin(
+                                                    LABEL,
+                                                    &config,
+                                                    live_dry,
+                                                    dry_held_back,
+                                                    max_memory,
+                                                    effective_has_mtp,
+                                                    disk,
+                                                    draft_price,
+                                                    decision.states,
+                                                    margin,
+                                                )
+                                                .ok()
+                                            })
+                                            .is_some_and(|dry_plan| {
+                                                let dry_ssd_kv = if use_paged {
+                                                    dry_plan.pool.as_ref().and_then(|pool_plan| {
+                                                        load_plan::SsdKvPlan::resolve(
+                                                            &config,
+                                                            pool_plan,
+                                                            effective_has_mtp,
+                                                            disk,
+                                                            max_context,
+                                                            crate::accelerator::host_has_metal(),
+                                                        )
+                                                    })
+                                                } else {
+                                                    None
+                                                };
+                                                dry_plan.pool.is_some()
+                                                    && load_plan::check_context_with_ssd_kv(
+                                                        LABEL,
+                                                        &dry_plan,
+                                                        max_context,
+                                                        dry_ssd_kv,
+                                                    )
+                                                    .is_ok()
+                                                    && !plan_needs_ple_unpin(&dry_plan, dry_ssd_kv)
+                                            })
+                                    };
+                                    if !dry_run_ok {
+                                        tracing::info!(
+                                            target: "mlx_core::qwen4_exp",
+                                            ple_mib = candidate_ple / (1 << 20),
+                                            ceiling_mib = plan.ceiling_bytes() / (1 << 20),
+                                            max_context = ?max_context,
+                                            "Host-pinned GGUF PLE skipped: memory plan or requested context needs the RAM"
+                                        );
+                                    } else if let Some(prepared) =
+                                        decoder.weights.prepare_gguf_ple_pin(plan_ceiling_unified)
+                                    {
+                                        // Release `pool_growth_lock` BEFORE allocating or reading
+                                        // the multi-GiB PLE table so sibling models can probe/grow
+                                        // concurrently while observing our reservation in
+                                        // `CacheLimitCoordinator::registered_pool_bytes()`.
+                                        drop(growth_guard.take());
+                                        let _pinned = decoder.weights.finish_gguf_ple_pin(prepared);
+                                        // Re-acquire `pool_growth_lock` and ALWAYS re-resolve the
+                                        // memory plan because a sibling model may have grown its
+                                        // KV pool while the lock was dropped.
+                                        growth_guard = Some(
+                                            crate::cache_limit::pool_growth_lock()
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner()),
+                                        );
+                                        (plan, ssd_kv_plan) = load_plan::resolve_post_pin_plan(
+                                            &mut decoder.weights,
+                                            resolve_plan,
+                                            |(p, s)| plan_needs_ple_unpin(p, *s),
+                                        )?;
                                     }
                                 }
-                            };
-                            let pool_plan = plan.pool.ok_or_else(|| {
-                                Error::from_reason(format!(
-                                    "{LABEL} memory plan: the load planned no pool"
-                                ))
-                            })?;
-                            if use_paged {
-                                let adapter =
-                                    paged::create(&config, &pool_plan, plan.ceiling_bytes())?;
-                                let pool_bytes =
-                                    adapter.pool_allocated_bytes().map_err(Error::from_reason)?;
-                                let pool_resident_bytes = adapter.pool_resident_bytes();
-                                load_plan::check_initial_pool_resident_budget(
-                                    LABEL,
-                                    &config,
-                                    &plan,
-                                    pool_resident_bytes,
-                                )?;
+                            }
+                            debug_assert!(growth_guard.is_some());
+                            let pool_plan = load_plan::fit_initial_pool_plan(LABEL, &config, &plan)
+                                .ok_or_else(|| {
+                                    Error::from_reason(format!(
+                                        "{LABEL} memory plan: the load planned no pool"
+                                    ))
+                                })?;
+                            let pool_outcome = if use_paged {
+                                let create_checked =
+                                    |candidate: &crate::engine::memory_plan::PoolPlan| -> Result<(
+                                        crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter,
+                                        u64,
+                                        u64,
+                                    )> {
+                                        let adapter = paged::create(
+                                            &config,
+                                            candidate,
+                                            plan.ceiling_bytes(),
+                                        )?;
+                                        let pool_bytes = adapter
+                                            .pool_allocated_bytes()
+                                            .map_err(Error::from_reason)?;
+                                        let pool_resident_bytes = adapter.pool_resident_bytes();
+                                        load_plan::check_initial_pool_resident_budget(
+                                            LABEL,
+                                            &config,
+                                            &plan,
+                                            pool_resident_bytes,
+                                        )?;
+                                        Ok((adapter, pool_bytes, pool_resident_bytes))
+                                    };
+                                let (used_pool_plan, (adapter, pool_bytes, pool_resident_bytes)) =
+                                    match create_checked(&pool_plan) {
+                                        Ok(ready) => (pool_plan, ready),
+                                        Err(first_err)
+                                            if pool_plan.initial_blocks
+                                                > pool_plan.runway_blocks =>
+                                        {
+                                            tracing::warn!(
+                                                "{LABEL} pool: upfront initial_blocks={} exceeded budget or allocation ({first_err}); retrying at runway_blocks={}",
+                                                pool_plan.initial_blocks,
+                                                pool_plan.runway_blocks
+                                            );
+                                            let fallback_plan =
+                                                crate::engine::memory_plan::PoolPlan {
+                                                    initial_blocks: pool_plan.runway_blocks,
+                                                    ..pool_plan
+                                                };
+                                            (fallback_plan, create_checked(&fallback_plan)?)
+                                        }
+                                        Err(first_err) => return Err(first_err),
+                                    };
+                                plan.pool = Some(used_pool_plan);
                                 tracing::info!(
                                     "{LABEL} pool: kv_format={}, {} B blocks",
                                     config.kv_format.as_str(),
@@ -2098,7 +2323,9 @@ impl Qwen4ExpModel {
                                 );
                                 decoder.paged = None;
                                 (None, plan, 0, None)
-                            }
+                            };
+                            drop(growth_guard);
+                            pool_outcome
                         };
                         if let (Some(adapter), Some(guard)) =
                             (decoder.paged.as_mut(), pool_guard.as_ref())
@@ -2149,6 +2376,30 @@ impl Qwen4ExpModel {
                         // pool planning, creation, and audit settle so transient
                         // direct-fill staging buffers do not inflate `live_memory()`.
                         decoder.weights.start_direct_fill()?;
+                        // Arm background critical-pressure auto-release for any
+                        // host-pinned GGUF PLE table only after load planning,
+                        // pool creation, and audit settle.
+                        decoder.weights.arm_pinned_ple_pressure_release();
+                        let lane_env = env_max_lanes();
+                        let lane_ceiling = lane_ceiling_for(
+                            crate::utils::host::physical_memory(),
+                            crate::accelerator::host_has_metal()
+                                && !crate::accelerator::cuda_ops_available(),
+                            lane_env,
+                        );
+                        let planned_lanes = load_plan::plan_max_lanes(
+                            &config,
+                            &memory_plan,
+                            draft_price,
+                            effective_has_mtp,
+                            lane_ceiling,
+                            lane_env.is_some(),
+                        );
+                        tracing::info!(
+                            "{LABEL} scheduler: max_lanes={} (host_ceiling={})",
+                            planned_lanes,
+                            lane_ceiling
+                        );
                         Ok(TargetLoadOutcome::Ready((
                             decoder,
                             pool_guard,
@@ -2157,6 +2408,7 @@ impl Qwen4ExpModel {
                             context_limits,
                             effective_has_mtp,
                             ssd_kv_plan,
+                            planned_lanes,
                         )))
                     },
                     |dropped| {
@@ -2194,6 +2446,7 @@ impl Qwen4ExpModel {
                     memory_plan,
                     max_context,
                     open_turns: std::collections::HashSet::new(),
+                    active_scheduled_seqs: std::collections::HashSet::new(),
                     exclusive_turn: false,
                     wired: None,
                     prefix_states: prefix_state::States::with_user_open(open, user_open),
@@ -2207,6 +2460,7 @@ impl Qwen4ExpModel {
                     preserve_warm_paged_on_abort: false,
                     preserve_warm_ssd_on_abort: None,
                     turn_explicit_max_new_tokens: None,
+                    max_lanes: planned_lanes,
                 };
                 let has_draft = draft.is_some();
                 inner.set_draft(draft)?;
@@ -2257,6 +2511,7 @@ impl Qwen4ExpModel {
                         prefix_closer,
                         state_tier,
                         live_pool,
+                        planned_lanes,
                     ),
                 ))
             },
@@ -2278,6 +2533,7 @@ impl Qwen4ExpModel {
             prefix_closer,
             state_tier,
             live_pool,
+            max_lanes,
         ) = match ready.await {
             Ok(Ok(init)) => init,
             Ok(Err(error)) => {
@@ -2331,6 +2587,7 @@ impl Qwen4ExpModel {
             prefix_closer,
             state_tier,
             live_pool,
+            max_lanes,
         })
     }
     /// Closes the stored states' SSD cache at a clean stop: on a persistent
@@ -2523,7 +2780,7 @@ impl Qwen4ExpModel {
     #[napi]
     pub fn max_concurrent_sequences(&self) -> u32 {
         if self.has_paged_cache {
-            scheduler_capacity()
+            scheduler_capacity_for(self.max_lanes)
         } else {
             1
         }
@@ -2557,10 +2814,16 @@ impl Qwen4ExpModel {
     }
 }
 
-pub fn scheduler_capacity() -> u32 {
+pub fn scheduler_capacity_for(physical_capacity: usize) -> u32 {
     if crate::engine::hybrid_scheduler::HybridSchedulerState::<Inner>::force_serial() {
         1
     } else {
-        crate::engine::hybrid_scheduler::scheduler_max_num_seqs_for(4) as u32
+        crate::engine::hybrid_scheduler::scheduler_max_num_seqs_for(
+            physical_capacity.clamp(1, MAX_LANES),
+        ) as u32
     }
+}
+
+pub fn scheduler_capacity() -> u32 {
+    scheduler_capacity_for(host_lane_ceiling())
 }

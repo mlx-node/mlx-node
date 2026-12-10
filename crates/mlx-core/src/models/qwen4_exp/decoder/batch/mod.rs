@@ -1389,26 +1389,53 @@ impl Decoder {
         i: usize,
         normed: Option<&MxArray>,
     ) -> Result<MxArray> {
-        Ok(self.mlp_matrix_for_attention_next(x, i, normed, false)?.0)
+        Ok(self
+            .mlp_matrix_for_attention_next(x, i, normed, false, false)?
+            .0)
     }
 
     /// Whether layer `i`'s prefill MLP should flush a mid-pass async graph barrier.
     ///
-    /// Always flushes right before a PLE layer (`ple_meta_for(i + 1).is_some()`,
-    /// e.g. Layer 0 before Layer 1 PLE) via non-blocking
-    /// `flush_graph_barrier_with_context` / `async_eval_arrays_with_context` so
-    /// Layer `i` executes on GPU in parallel while `PlePool` decodes Layer
-    /// `i + 1`'s PLE rows.
+    /// Flushes right before an unpinned disk-backed PLE layer
+    /// (`ple_meta_for(i + 1).is_some() && pinned_ple_bytes() == 0`, e.g. Layer 0
+    /// before Layer 1 PLE) via non-blocking `flush_graph_barrier_with_context` /
+    /// `async_eval_arrays_with_context` so Layer `i` executes on GPU in parallel
+    /// while `PlePool` decodes Layer `i + 1`'s PLE rows. When PLE is host-pinned
+    /// (`pinned_ple_bytes() > 0`), skips that pre-PLE flush (zero disk PLE I/O).
     ///
     /// - CUDA direct prefill: every 6 layers (plus before PLE layers) to bound
     ///   transient activation memory.
-    /// - Metal direct identity-ready prefill (`!direct_fill_pending`): before PLE
-    ///   layers plus relaxed memory-aware cadence (every 20 layers on >= 64 GiB
-    ///   unified memory, every 6 layers on < 64 GiB Macs), skipping the final
-    ///   layer (already flushed at the chunk barrier).
+    /// - Metal direct identity-ready prefill (`!direct_fill_pending`): before
+    ///   unpinned PLE layers plus relaxed memory-aware cadence (every 20 layers
+    ///   on >= 64 GiB unified memory, every 6 layers on < 64 GiB Macs) when not
+    ///   paced by `step_resumable_prefill_pass`, skipping the final layer
+    ///   (already flushed at the chunk barrier).
     /// - Partial-slot / `DirectFill` / non-async prefill: preserves the existing
-    ///   `i = 0, 1, 4, 7, ...` overlap schedule (plus before any PLE layer).
+    ///   `i = 0, 1, 4, 7, ...` overlap schedule (plus before any unpinned PLE layer).
     pub fn prefill_should_submit_mlp(&self, i: usize) -> bool {
+        self.prefill_should_submit_mlp_with_pacing(i, false)
+    }
+
+    /// Pacing-aware variant of [`Self::prefill_should_submit_mlp`]: when
+    /// `metal_paced` is true (`step_resumable_prefill_pass` already flushes at
+    /// every 4/8-layer paced window boundary), skips redundant direct-identity
+    /// cadence flushes (e.g. `i == 19`).
+    pub fn prefill_should_submit_mlp_with_pacing(&self, i: usize, metal_paced: bool) -> bool {
+        self.prefill_should_submit_mlp_with_options(
+            i,
+            metal_paced,
+            self.weights.pinned_ple_bytes() > 0,
+        )
+    }
+
+    /// Pure-flag variant of [`Self::prefill_should_submit_mlp_with_pacing`] for
+    /// deterministic unit tests covering pinned vs unpinned PLE.
+    pub fn prefill_should_submit_mlp_with_options(
+        &self,
+        i: usize,
+        metal_paced: bool,
+        ple_pinned: bool,
+    ) -> bool {
         if self.cuda_deferred_state() {
             return (i + 1).is_multiple_of(6) || self.ple_meta_for(i + 1).is_some();
         }
@@ -1417,8 +1444,11 @@ impl Decoder {
             if last_layer {
                 return false;
             }
-            if self.ple_meta_for(i + 1).is_some() {
+            if self.ple_meta_for(i + 1).is_some() && !ple_pinned {
                 return true;
+            }
+            if metal_paced {
+                return false;
             }
             const LARGE_RAM_BYTES: u64 = 64 << 30;
             let cadence = if self
@@ -1436,7 +1466,7 @@ impl Decoder {
         !self.async_device_prefill()
             || i == 0
             || (i >= 1 && (i - 1).is_multiple_of(3))
-            || self.ple_meta_for(i + 1).is_some()
+            || (self.ple_meta_for(i + 1).is_some() && !ple_pinned)
     }
 
     pub(super) fn mlp_matrix_for_attention_next(
@@ -1445,6 +1475,7 @@ impl Decoder {
         i: usize,
         normed: Option<&MxArray>,
         fuse_next_attn: bool,
+        metal_paced: bool,
     ) -> Result<(MxArray, Option<MxArray>)> {
         let (mixed, gate) = self.mlp_mix(x, i, normed)?;
         let branch = self.moe_batch(&mixed, i)?;
@@ -1470,7 +1501,7 @@ impl Decoder {
         } else {
             (Self::inject(x, &branch, &gate)?, None)
         };
-        if self.prefill_should_submit_mlp(i) {
+        if self.prefill_should_submit_mlp_with_pacing(i, metal_paced) {
             if let Some(ref n) = next_normed {
                 let extra = Self::carried_hc_prologue_arrays(n);
                 if extra.is_empty() {

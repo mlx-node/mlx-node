@@ -505,6 +505,15 @@ impl HybridSchedulerBackend for Qwen35Inner {
     > {
         self.prepare_parked_prefix(seq_id, tokens, reuse_cache, cache_salt, block_size)
     }
+    fn will_park_async_cold_restore(
+        &self,
+        seq_id: SeqId,
+        tokens: &[u32],
+        reuse_cache: bool,
+        cache_salt: u64,
+    ) -> bool {
+        Qwen35Inner::will_park_async_cold_restore(self, seq_id, tokens, reuse_cache, cache_salt)
+    }
     fn poll_scheduled_restore(
         &mut self,
         _seq_id: SeqId,

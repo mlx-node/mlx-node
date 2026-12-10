@@ -514,6 +514,64 @@ describe('live: watcher', () => {
     expect(parseLiveFile({ ...liveFile(31), coldCapture: { blocks: '128', ms: 250 } })?.coldCapture).toBeNull();
   });
 
+  it('preserves optional physFootprint, peakPhysFootprint, and swapUsed on mem while degrading missing or malformed values safely', () => {
+    const base = liveFile(31);
+    const withAll = parseLiveFile({
+      ...base,
+      mem: { ...base.mem, physFootprint: 24_000_000_000, peakPhysFootprint: 28_000_000_000, swapUsed: 512_000_000 },
+    });
+    expect(withAll?.mem).toEqual({
+      active: 1,
+      peak: 2,
+      cache: 3,
+      wiredLimit: 4,
+      rss: 5,
+      physFootprint: 24_000_000_000,
+      peakPhysFootprint: 28_000_000_000,
+      swapUsed: 512_000_000,
+    });
+
+    // Zero is a valid non-negative reading (e.g. zero host swap).
+    const withZero = parseLiveFile({
+      ...base,
+      mem: { ...base.mem, physFootprint: 0, peakPhysFootprint: 0, swapUsed: 0 },
+    });
+    expect(withZero?.mem).toEqual({
+      active: 1,
+      peak: 2,
+      cache: 3,
+      wiredLimit: 4,
+      rss: 5,
+      physFootprint: 0,
+      peakPhysFootprint: 0,
+      swapUsed: 0,
+    });
+
+    // Omitted fields from older engines stay absent without dropping the heartbeat.
+    const omitted = parseLiveFile(base);
+    expect(omitted).not.toBeNull();
+    expect('physFootprint' in omitted!.mem).toBe(false);
+    expect('peakPhysFootprint' in omitted!.mem).toBe(false);
+    expect('swapUsed' in omitted!.mem).toBe(false);
+
+    // Malformed values are stripped individually without dropping the heartbeat or valid sibling fields.
+    for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, null, '1024', {}]) {
+      const parsed = parseLiveFile({
+        ...base,
+        mem: {
+          ...base.mem,
+          physFootprint: bad,
+          peakPhysFootprint: 99,
+          swapUsed: bad,
+        },
+      });
+      expect(parsed).not.toBeNull();
+      expect('physFootprint' in parsed!.mem).toBe(false);
+      expect(parsed!.mem.peakPhysFootprint).toBe(99);
+      expect('swapUsed' in parsed!.mem).toBe(false);
+    }
+  });
+
   it('reads governor pressure and counters; an older engine or malformed payload degrades to null', () => {
     const valid = {
       pressure: 'warning' as const,

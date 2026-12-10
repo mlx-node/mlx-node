@@ -41,6 +41,15 @@ impl PendingPleBatch {
     pub(super) fn extend(&mut self, other: Self) {
         self.entries.extend(other.entries);
     }
+
+    /// Returns `true` if any async PLE entry for `layer` is still decoding on
+    /// background worker threads.
+    #[inline]
+    pub(super) fn has_unfinished_for_layer(&self, layer: usize) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.layer == layer && !e.handle.is_done())
+    }
 }
 
 /// Stack-backed tail of at most `ngram_size - 1` tokens (2 tokens for Qwen4) so
@@ -898,8 +907,8 @@ impl Decoder {
         if self.gguf() {
             let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
             let total = total_tokens.saturating_mul(per_tok);
-            let emb = if total <= 256 {
-                let mut stack_rows = [0usize; 256];
+            let emb = if total <= 512 {
+                let mut stack_rows = [0usize; 512];
                 let mut len = 0usize;
                 for &(history, tokens) in lanes {
                     self.emit_ple_hash_ids_after(i, history, tokens, |id| {
@@ -962,8 +971,8 @@ impl Decoder {
             let Some(i) = self.config.ple_layer_ids[idx].checked_sub(1) else {
                 continue;
             };
-            let handle = if total <= 256 {
-                let mut stack_rows = [0usize; 256];
+            let handle = if total <= 512 {
+                let mut stack_rows = [0usize; 512];
                 let mut len = 0usize;
                 for &(history, tokens) in lanes {
                     self.emit_ple_hash_ids_after(i, history, tokens, |id| {
@@ -1026,8 +1035,8 @@ impl Decoder {
             if self.ple_meta_for(layer).is_none() {
                 continue;
             }
-            let handle = if total <= 256 {
-                let mut stack_rows = [0usize; 256];
+            let handle = if total <= 512 {
+                let mut stack_rows = [0usize; 512];
                 let mut len = 0usize;
                 self.emit_ple_hash_ids_after(layer, &self.history, tokens, |id| {
                     stack_rows[len] = id as usize;
@@ -1077,8 +1086,8 @@ impl Decoder {
             let Some(i) = self.config.ple_layer_ids[idx].checked_sub(1) else {
                 continue;
             };
-            let handle = if total <= 256 {
-                let mut stack_rows = [0usize; 256];
+            let handle = if total <= 512 {
+                let mut stack_rows = [0usize; 512];
                 let mut len = 0usize;
                 self.emit_ple_hash_ids_tree(i, &self.history, tokens, parent, |id| {
                     stack_rows[len] = id as usize;

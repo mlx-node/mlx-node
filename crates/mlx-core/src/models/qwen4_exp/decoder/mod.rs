@@ -36,8 +36,8 @@ pub use device_routes::RouteGuard;
 use device_routes::{DecodeHead, DeviceRouteMode};
 #[cfg(any(test, feature = "test-hooks"))]
 pub use draft_cycle::{
-    ChosenRows, DraftRecord, DraftStepper, cuda_tree_capable, draft_turn, fail_follow_batch_once,
-    follow_history, next_verify_rows,
+    ChosenRows, DraftRecord, DraftStepper, cuda_tree_capable, draft_turn, draft_turn_within,
+    fail_follow_batch_once, follow_history, next_verify_rows,
 };
 pub use draft_cycle::{DRAFT_VERIFY_ROWS, DraftSlot, load_draft};
 pub(super) use draft_view::{draft_target_shape_of, tapped_rows, tapped_tree_rows};
@@ -527,6 +527,11 @@ pub struct Decoder {
     /// flushes `logits + state` asynchronously via `cuda_async_eval` and returns lazy
     /// `logits` so `argmax` fuses into a single GPU sync per token.
     pub cuda_ar_lazy_logits: bool,
+    /// Set to `true` by `step_resumable_prefill_pass` when its `Done` path
+    /// already ran `synchronize_gpu_streams_checked("qwen4::decoder::logits::sync")`
+    /// inside `StreamContext`, so `paged.rs::run_scheduled_prefill_pass` does not
+    /// redundantly synchronize the same GPU streams a second time.
+    pub(in super::super) last_resumable_prefill_synced_gpu_streams: bool,
     /// The target's YaRN; `None` within the native window.
     pub(super) yarn: Option<math::Yarn>,
     /// Precomputed `(inv_freq [rope_dims/2] F32, attention_mscale)` for fused
@@ -791,6 +796,7 @@ impl Decoder {
             cuda_verify_final_window: None,
             cuda_verify_final_normed: None,
             cuda_ar_lazy_logits: false,
+            last_resumable_prefill_synced_gpu_streams: false,
             config: Arc::new(config),
             precision: super::precision::Plan::current(),
             weights,
@@ -4036,7 +4042,7 @@ impl Decoder {
                     .is_some())
     }
 
-    /// Fused zero-DRAM `lm_head` + greedy argmax (`[M]` Int32) for `M in 1..=16`
+    /// Fused zero-DRAM `lm_head` + greedy argmax (`[M]` Int32) for `M in 1..=32`
     /// without materializing `[M, V]` logits.
     /// Returns `Ok(None)` when ineligible so callers can fall back to `lm_head` + `argmax`.
     pub(in super::super) fn lm_head_greedy(&mut self, mixed: &MxArray) -> Result<Option<MxArray>> {
@@ -4710,8 +4716,6 @@ impl Decoder {
                 }
             }
         }
-        // Keep reusable buffers bounded once per token instead of 48x/token.
-        super::memory::maintain_freelist(self.weights.plan.physical_bytes);
         self.finish_taps(self.history.len())?;
         self.last_chunk_hidden = vec![x.clone()];
         let (mixed, _) = self.hyper_with_norm(

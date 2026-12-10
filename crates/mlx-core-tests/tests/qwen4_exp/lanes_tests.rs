@@ -9,9 +9,9 @@ use mlx_core::engine::hybrid_scheduler::HybridSchedulerBackend;
 use mlx_core::models::qwen4_exp::live::Residency;
 
 /// Prompt lengths of the lanes: different depths positioned near 32-token
-/// page boundaries so lanes 0 and 1 (and 2 when present) allocate new pages
+/// page boundaries so lanes 0 and 1 (and peers up to 8) allocate new pages
 /// on distinct batched steps within `STEPS`.
-const DEPTHS: [usize; 4] = [29, 58, 91, 33];
+const DEPTHS: [usize; 8] = [29, 58, 91, 33, 27, 61, 89, 31];
 const STEPS: usize = 10;
 /// Steps each lane runs alone after the lane steps.
 const AFTER: usize = 4;
@@ -166,12 +166,12 @@ fn alone(seq: u32, tokens: &[u32], count: usize, state_at: usize) -> Alone {
     }
 }
 
-/// Cached lone baselines for the four `DEPTHS` prompts, shared across
+/// Cached lone baselines for the eight `DEPTHS` prompts, shared across
 /// `each_lane_gives_the_bits_it_gives_alone`,
 /// `a_lane_that_ends_or_is_cancelled_moves_no_other_lanes_bits`, and
 /// `a_failed_lane_step_releases_its_rows_and_the_model_serves_on`.
-fn cached_alone() -> &'static [Alone; 4] {
-    static ALONE: std::sync::OnceLock<[Alone; 4]> = std::sync::OnceLock::new();
+fn cached_alone() -> &'static [Alone; 8] {
+    static ALONE: std::sync::OnceLock<[Alone; 8]> = std::sync::OnceLock::new();
     ALONE.get_or_init(|| {
         std::array::from_fn(|j| {
             let tokens = prompt(DEPTHS[j], j as u32 + 1);
@@ -205,6 +205,7 @@ fn each_lane_gives_the_bits_it_gives_alone() {
         let seqs: Vec<u32> = (1..=n as u32).collect();
         let lone = &all_lone[..n];
         let mut inner = direct_inner();
+        inner.max_lanes = n.max(LANES);
         let mut last: Vec<Vec<f32>> = (0..n)
             .map(|j| prefill(&mut inner, seqs[j], &prompts[j]))
             .collect();

@@ -754,6 +754,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     browser,
     logins: agentLogins,
     live: localReadLive,
+    readLocalLive: () => localReadLive.readNow(),
     clientVersion: dashboardVersion(),
     webServer: { command: chatOpts.node?.command ?? webServerCommand(), script: webServerScript() },
     installAgent: chatOpts.installAgent,

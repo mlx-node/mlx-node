@@ -2,17 +2,20 @@ import { BellRing, Cpu, FileText, RotateCw } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactElement, type ReactNode } from 'react';
 
 import { type AgentRow as AgentRowData, agentState, runAgents, subagentRows } from '../lib/agents';
+import { browserCallOf, browserNotAllowedCalls, isBrowserDeniedNote } from '../lib/browser-tools';
 import { CHAT, fill } from '../lib/chat-strings';
 import { thoughtDuration } from '../lib/chat-turns';
 import { formatClock, formatDuration } from '../lib/format';
+import { gmailCallOf } from '../lib/gmail-tools';
 import { rowWords } from '../lib/helper-words';
 import type { LinkRule } from '../lib/link-rule';
+import { type LoginLine, type LoginThread, loginThread } from '../lib/login-tools';
 import { hostStartWords, pdfNames, pdfRunName, pdfUnread } from '../lib/pdf-run';
 import { neverNoteWords } from '../lib/permission-text';
 import { type RunsAt, runsAt, startedPdfs } from '../lib/run-view';
 import { groupTurns, turnTitle, wakeTitle, type TurnGroup } from '../lib/sessions';
 import type { TranscriptEntry, TurnMetric } from '../lib/types';
-import { isWebDeniedNote } from '../lib/web-tools';
+import { isWebDeniedNote, notAllowedCalls, webCallOf } from '../lib/web-tools';
 import { visibleText, workCallOf } from '../lib/work-tools';
 import { AgentRow } from './arc-x/agent-row/agent-row';
 import { AttachmentStrip, sentChips } from './arc-x/attachment-strip/attachment-strip';
@@ -38,6 +41,7 @@ import { SearchField } from './arc/search-field/search-field';
 import SegmentedControl, { type Segment } from './arc/segmented-control/segmented-control';
 import { Tooltip } from './arc/tooltip/tooltip';
 import { CompactionMark } from './compaction-mark';
+import { GmailActivityRow } from './gmail-thread';
 import { RecapRow } from './history-mark';
 import { NoteRow } from './note-row';
 import { NoticeRow } from './notice-row';
@@ -46,6 +50,22 @@ import { PlanModeLine } from './plan-mode-line';
 import { RuleRow } from './rule-row';
 import { RunBlock } from './run-block';
 import { RunEndRow } from './run-end-row';
+import {
+  BrowserRow,
+  durationOf,
+  GenericRow,
+  groupMarks,
+  groupTime,
+  LoginRow,
+  TaskLiveContext,
+  type TaskLiveSource,
+  toolMark,
+  toolStatus,
+  WebRow,
+  WorkRow,
+} from './tool-rows';
+
+export { toolStatus } from './tool-rows';
 
 export interface TranscriptProps {
   /** The session shown: its tool rows read their pictures from it. */
@@ -84,13 +104,7 @@ function isShow(value: string): value is Show {
   return value === 'all' || value === 'messages';
 }
 
-export function toolStatus(raw: string): { status: ToolStatus; statusText?: string } {
-  if (raw === 'completed') return { status: 'done' };
-  if (raw === 'failed') return { status: 'failed' };
-  if (raw === 'in_progress') return { status: 'running' };
-  if (raw === 'pending') return { status: 'pending' };
-  return { status: 'other', statusText: raw };
-}
+const NO_NOT_ALLOWED: ReadonlySet<TranscriptEntry> = new Set();
 
 /** An edit call's body, as the Work row draws it: the diff of each file, then the agent's words (an error) if any. */
 function EditBody({ tool }: { tool: Entry<'tool'> }): ReactElement {
@@ -249,6 +263,65 @@ interface BodyProps {
   sessionLive: boolean;
   sessionId: string | null;
   onJump: (at: number) => void;
+  /** True in AgentView: render Work/Web/Gmail/Login/Generic tool rows as in ChatThread. False in Sessions Detail inspector. */
+  formattedTools: boolean;
+  /** Work: the conversation's folder; paths inside it read relative. */
+  folder: string | null;
+  /** Web calls the user did not allow (from the hidden denial notes). */
+  notAllowed: ReadonlySet<TranscriptEntry>;
+  /** Tool call ids waiting on an open permission request in this session. */
+  askingCalls?: ReadonlySet<string>;
+  /** Sign-in calls (when formattedTools is true): their lines and merged one-time code steps. */
+  logins?: LoginThread;
+}
+
+/** Render one tool call with the same formatted Work/Web/Gmail/Login/Generic rows as the Chat thread. */
+function renderFormattedTool(
+  tool: Entry<'tool'>,
+  key: number | string,
+  live: boolean,
+  folder: string | null,
+  notAllowed: boolean,
+  asking: boolean,
+  login: LoginLine | null,
+): ReactElement {
+  if (login !== null) return <LoginRow key={key} entry={tool} line={login} live={live} />;
+  const gmail = gmailCallOf(tool);
+  if (gmail !== null)
+    return <GmailActivityRow key={key} entry={tool} call={gmail.call} result={gmail.result} live={live} />;
+  const browser = browserCallOf(tool);
+  if (browser !== null)
+    return (
+      <BrowserRow
+        key={key}
+        entry={tool}
+        browser={browser}
+        live={live}
+        refusal={null}
+        notAllowed={notAllowed}
+        asking={asking}
+        temp={null}
+        last={false}
+      />
+    );
+  const work = workCallOf(tool, folder);
+  if (work !== null)
+    return <WorkRow key={key} entry={tool} call={work} live={live} temp={null} folder={folder} asking={asking} />;
+  const web = webCallOf(tool);
+  if (web !== null)
+    return (
+      <WebRow
+        key={key}
+        entry={tool}
+        call={web.call}
+        result={web.result}
+        live={live}
+        refusal={null}
+        notAllowed={notAllowed}
+        asking={asking}
+      />
+    );
+  return <GenericRow key={key} entry={tool} live={live} refusal={null} temp={null} />;
 }
 
 /** An entry a jump lands on: it draws no box of its own. */
@@ -267,6 +340,9 @@ function Anchor({ at, children }: { at: number; children: ReactNode }): ReactEle
 function drawnHere(entry: TranscriptEntry, at: number, places: RunsAt): boolean {
   if (entry.kind === 'subagent') return entry.run === undefined || places.blocks.get(at) === entry.run;
   if (entry.kind === 'workflow') return !places.dataOnly.has(at);
+  // The note of a web or browser call the user did not allow: the call's own row shows it was not run.
+  if (entry.kind === 'user' && entry.note === true && (isWebDeniedNote(entry.text) || isBrowserDeniedNote(entry.text)))
+    return false;
   return true;
 }
 
@@ -275,7 +351,10 @@ function GroupBody(props: BodyProps): ReactElement {
   const open = trailing && group.end === null;
   const places = props.places;
   const visible = group.entries.filter(
-    (entry) => (show !== 'messages' || isMessage(entry)) && drawnHere(entry, props.indexOf.get(entry) ?? -1, places),
+    (entry) =>
+      (show !== 'messages' || isMessage(entry)) &&
+      !(props.formattedTools && entry.kind === 'tool' && props.logins?.merged.has(entry) === true) &&
+      drawnHere(entry, props.indexOf.get(entry) ?? -1, places),
   );
   const block = (at: number, runId: string): ReactElement | null => {
     const facts = places.runs.get(runId);
@@ -329,18 +408,31 @@ function GroupBody(props: BodyProps): ReactElement {
         i += 1;
       }
       const calls = run.map((tool) => {
+        const key = props.indexOf.get(tool) ?? tool.id;
+        if (props.formattedTools) {
+          return renderFormattedTool(
+            tool,
+            key,
+            open && live,
+            props.folder,
+            props.notAllowed.has(tool),
+            props.askingCalls?.has(tool.id) === true,
+            props.logins?.lines.get(tool) ?? null,
+          );
+        }
         const mapped = toolStatus(tool.status);
         const unfinished = !open && (mapped.status === 'running' || mapped.status === 'pending');
         const status: ToolStatus = unfinished ? 'other' : mapped.status;
         const statusText = unfinished ? 'not finished' : mapped.statusText;
         return (
           <ToolCall
-            key={props.indexOf.get(tool) ?? tool.id}
+            key={key}
             name={tool.name}
+            icon={toolMark(tool, { folder: props.folder }).icon}
             title={tool.title}
             status={status}
             statusText={statusText}
-            durationMs={tool.endTs !== undefined && tool.ts > 0 ? tool.endTs - tool.ts : null}
+            durationMs={durationOf(tool)}
             ts={tool.ts}
             detail={
               tool.blocked !== undefined
@@ -368,8 +460,18 @@ function GroupBody(props: BodyProps): ReactElement {
       } else {
         const failed = run.filter((tool) => tool.status === 'failed').length;
         const running = open ? run.filter((tool) => tool.status === 'in_progress').length : 0;
+        const asking = props.formattedTools && run.some((tool) => props.askingCalls?.has(tool.id) === true);
         items.push(
-          <ToolCallGroup key={`tools-${at}`} count={run.length} failed={failed} running={running} live={open && live}>
+          <ToolCallGroup
+            key={`tools-${at}`}
+            count={run.length}
+            failed={failed}
+            running={running}
+            live={open && live}
+            marks={groupMarks(run, { folder: props.folder })}
+            asking={asking}
+            totalMs={running > 0 ? null : groupTime(run)}
+          >
             {calls}
           </ToolCallGroup>,
         );
@@ -379,8 +481,6 @@ function GroupBody(props: BodyProps): ReactElement {
     i += 1;
     switch (entry.kind) {
       case 'user':
-        // The note of a web call the user did not allow: the call's own row shows it was not run.
-        if (entry.note === true && isWebDeniedNote(entry.text)) break;
         if (entry.note === true) {
           const rule = neverNoteWords(entry.text);
           items.push(
@@ -601,6 +701,10 @@ export interface TranscriptStreamProps {
   live: boolean;
   model: string | null;
   asOfMs?: number;
+  /** Work: the conversation's folder; paths inside it read relative. */
+  folder?: string | null;
+  /** Tool call ids waiting on an open permission request in this child session. */
+  askingCalls?: ReadonlySet<string>;
 }
 
 /**
@@ -619,28 +723,44 @@ export function TranscriptStream(props: TranscriptStreamProps): ReactElement {
   const places = useMemo(() => runsAt(entries), [entries]);
   const names = useMemo(() => pdfNames(entries), [entries]);
   const modelAt = useMemo(() => modelsAt(entries), [entries]);
+  const notAllowed = useMemo(() => {
+    const web = notAllowedCalls(entries);
+    const browser = browserNotAllowedCalls(entries);
+    if (browser.size === 0) return web;
+    if (web.size === 0) return browser;
+    return new Set([...web, ...browser]);
+  }, [entries]);
+  const logins = useMemo(() => loginThread(entries), [entries]);
+  const taskSource = useMemo<TaskLiveSource>(() => ({ live: undefined, agentLive: props.live }), [props.live]);
   const shownText = useRef(new Map<number, string>()).current;
   return (
     <PictureScope session={props.sessionId}>
-      <GroupBody
-        group={group}
-        trailing={props.live}
-        live={props.live}
-        asOfMs={props.asOfMs}
-        show="all"
-        model={props.model}
-        modelAt={modelAt}
-        indexOf={indexOf}
-        shownText={shownText}
-        onInspectTurn={() => undefined}
-        helpers={helpers}
-        subagents={subagents}
-        places={places}
-        pdfNames={names}
-        sessionLive={props.live}
-        sessionId={props.sessionId}
-        onJump={() => undefined}
-      />
+      <TaskLiveContext.Provider value={taskSource}>
+        <GroupBody
+          group={group}
+          trailing={props.live}
+          live={props.live}
+          asOfMs={props.asOfMs}
+          show="all"
+          model={props.model}
+          modelAt={modelAt}
+          indexOf={indexOf}
+          shownText={shownText}
+          onInspectTurn={() => undefined}
+          helpers={helpers}
+          subagents={subagents}
+          places={places}
+          pdfNames={names}
+          sessionLive={props.live}
+          sessionId={props.sessionId}
+          onJump={() => undefined}
+          formattedTools
+          folder={props.folder ?? null}
+          notAllowed={notAllowed}
+          askingCalls={props.askingCalls}
+          logins={logins}
+        />
+      </TaskLiveContext.Provider>
     </PictureScope>
   );
 }
@@ -843,6 +963,9 @@ export function Transcript(props: TranscriptProps): ReactElement {
                   sessionLive={props.sessionLive}
                   sessionId={props.sessionId ?? null}
                   onJump={jump}
+                  formattedTools={false}
+                  folder={null}
+                  notAllowed={NO_NOT_ALLOWED}
                 />
               </Disclosure>
             </div>

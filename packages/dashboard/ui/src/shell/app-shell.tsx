@@ -35,7 +35,7 @@ import { SETTINGS } from '../lib/settings-strings';
 import { toast } from '../lib/toast';
 import type { MetricsModels, ModelsResponse } from '../lib/types';
 import { reloadMountedQueries, useJson } from '../lib/use-api';
-import { storedMode } from '../pages/chat/drafts';
+import { pinOpenWorkFolder, storedMode } from '../pages/chat/drafts';
 import { chatEntryPath, chatHostSnapshot } from '../pages/chat/use-chat-host';
 import { resetFonts } from '../theme/fonts';
 import { useTheme } from '../theme/theme';
@@ -352,7 +352,17 @@ export function AppShell(): ReactElement {
         run: () =>
           void navigate(route.id === 'chat' ? chatEntryPath(chatHostSnapshot(), pathnameRef.current) : route.path),
       })),
-      { key: 'o', meta: true, shift: true, allowInInput: true, run: () => void navigate(`/chat?mode=${storedMode()}`) },
+      {
+        key: 'o',
+        meta: true,
+        shift: true,
+        allowInInput: true,
+        run: () => {
+          const target = storedMode();
+          if (target === 'work') pinOpenWorkFolder();
+          void navigate(`/chat?mode=${target}`);
+        },
+      },
       { key: 'b', meta: true, allowInInput: true, run: () => (narrow ? undefined : toggleSidebar()) },
       {
         key: ',',
