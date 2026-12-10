@@ -10476,6 +10476,90 @@ impl PagedKVCacheAdapter {
         Ok(())
     }
 
+    /// Incrementally register committed full blocks up to `upto_tokens` against
+    /// `expected_hashes` under a single `BlockAllocator` lock, verifying every
+    /// ancestor block's cached identity before registering any uncached suffix.
+    ///
+    /// When `extra_keys_per_block` is empty, registers using
+    /// `PrefixKeys::Uniform(&[])` with zero per-block heap allocation.
+    pub fn register_committed_blocks_with_chain(
+        &mut self,
+        upto_tokens: usize,
+        extra_keys_per_block: &[Vec<u64>],
+        cache_salt: u64,
+        expected_hashes: &[u64],
+    ) -> Result<bool, String> {
+        const OP: &str = "register_committed_blocks_with_chain";
+        self.bind_request_cache_salt(cache_salt, OP)?;
+        self.ensure_aux_prefix_primed(OP)?;
+        self.eval_pending_pool_writes()?;
+        let block_table = self
+            .block_table
+            .as_ref()
+            .ok_or_else(|| format!("{OP} called before reset_for_new_request"))?;
+        if self.request_tokens.len() != block_table.num_tokens() as usize {
+            return Err(format!(
+                "{OP} invariant violation: request_tokens.len() == {} but block_table.num_tokens() == {}",
+                self.request_tokens.len(),
+                block_table.num_tokens(),
+            ));
+        }
+        let block_size = self.block_size as usize;
+        if block_size == 0 {
+            return Err("block_size must be > 0".to_string());
+        }
+        let blocks = upto_tokens / block_size;
+        if blocks == 0 {
+            return Ok(true);
+        }
+        let required_tokens = blocks
+            .checked_mul(block_size)
+            .ok_or_else(|| format!("{OP}: block token count overflow"))?;
+        if required_tokens > self.request_tokens.len() {
+            return Err(format!(
+                "{OP}: upto_tokens ({upto_tokens}) requires {required_tokens} tokens, but request_tokens has {}",
+                self.request_tokens.len()
+            ));
+        }
+        if blocks > block_table.num_blocks() {
+            return Err(format!(
+                "{OP}: upto_tokens ({upto_tokens}) requires {blocks} blocks, but block_table has {}",
+                block_table.num_blocks()
+            ));
+        }
+        if expected_hashes.len() < blocks {
+            return Err(format!(
+                "{OP}: expected_hashes has {} entries for {blocks} blocks",
+                expected_hashes.len()
+            ));
+        }
+        let keys = if extra_keys_per_block.is_empty() {
+            PrefixKeys::Uniform(&[])
+        } else {
+            if extra_keys_per_block.len() < blocks {
+                return Err(format!(
+                    "{OP}: extra_keys_per_block has {} entries for {blocks} blocks",
+                    extra_keys_per_block.len()
+                ));
+            }
+            PrefixKeys::PerBlock(extra_keys_per_block)
+        };
+        let mut guard = self
+            .allocator
+            .lock()
+            .map_err(|e| format!("BlockAllocator mutex poisoned: {e}"))?;
+        guard
+            .cache_full_blocks_with_chain(
+                &self.request_tokens[..required_tokens],
+                &block_table.blocks()[..blocks],
+                self.block_size,
+                keys,
+                cache_salt,
+                &expected_hashes[..blocks],
+            )
+            .map_err(|e| format!("{OP} failed: {e}"))
+    }
+
     /// Incrementally register committed full blocks below row `upto` for
     /// `seq_id` (active or parked), continuing from `out_chain` in O(1) per
     /// newly completed block without disturbing which sequence is currently

@@ -957,12 +957,8 @@ impl QwenStepExecutor<'_> {
                     };
                     results[row.plan_index] = Some(result);
                 }
-                if crate::accelerator::cuda_ops_available() {
-                    synchronize_and_clear_cache();
-                } else {
-                    crate::array::synchronize();
-                    crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
-                }
+                crate::array::synchronize();
+                crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
                 if prefill_count != 0 {
                     let prefill_micros = Self::elapsed_micros(forward_started)
                         .div_ceil(prefill_count as u64)
@@ -1906,12 +1902,8 @@ impl Qwen3Inner {
                 // graph. Without this the lazy DAG accumulates across
                 // chunks and defeats the entire memory-bounding purpose.
                 residual.eval()?;
-                if crate::accelerator::cuda_ops_available() {
-                    synchronize_and_clear_cache();
-                } else {
-                    crate::array::synchronize();
-                    crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
-                }
+                crate::array::synchronize();
+                crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
             }
         }
         let residual = last_residual
@@ -2572,14 +2564,8 @@ impl Qwen3Inner {
                         for kv_value in ctx.1.iter().flatten() {
                             kv_value.eval();
                         }
-                        if crate::accelerator::cuda_ops_available() {
-                            synchronize_and_clear_cache();
-                        } else {
-                            crate::array::synchronize();
-                            crate::array::soft_trim_metal_cache(
-                                crate::array::SoftTrimPhase::Prefill,
-                            );
-                        }
+                        crate::array::synchronize();
+                        crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
                         Ok(fwd::ChunkBarrier::Finished)
                     },
                 )?;
@@ -2658,11 +2644,7 @@ impl Qwen3Inner {
             let _stream_ctx = StreamContext::new(generation_stream);
             token.eval();
             if step > 0 && step % DECODE_CLEANUP_INTERVAL == 0 {
-                if crate::accelerator::cuda_ops_available() {
-                    synchronize_and_clear_cache();
-                } else {
-                    crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Decode);
-                }
+                crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Decode);
             }
             let token_value = token.item_at_int32(0)? as u32;
             generated_tokens.push(token_value);
@@ -3328,12 +3310,8 @@ impl Qwen3Inner {
                     for kv_value in ctx.1.iter().flatten() {
                         kv_value.eval();
                     }
-                    if crate::accelerator::cuda_ops_available() {
-                        synchronize_and_clear_cache();
-                    } else {
-                        crate::array::synchronize();
-                        crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
-                    }
+                    crate::array::synchronize();
+                    crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
                     Ok(fwd::ChunkBarrier::Finished)
                 },
             )?;
@@ -3381,11 +3359,7 @@ impl Qwen3Inner {
             let _stream_ctx = StreamContext::new(generation_stream);
             token.eval();
             if step > 0 && step % DECODE_CLEANUP_INTERVAL == 0 {
-                if crate::accelerator::cuda_ops_available() {
-                    synchronize_and_clear_cache();
-                } else {
-                    crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Decode);
-                }
+                crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Decode);
             }
             let token_value = token.item_at_int32(0)? as u32;
             generated_tokens.push(token_value);
@@ -4507,12 +4481,8 @@ impl Qwen3Inner {
                 for kv_value in inner.turn_kv_values.iter().flatten() {
                     kv_value.eval();
                 }
-                if crate::accelerator::cuda_ops_available() {
-                    synchronize_and_clear_cache();
-                } else {
-                    crate::array::synchronize();
-                    crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
-                }
+                crate::array::synchronize();
+                crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
                 Ok(fwd::ChunkBarrier::Finished)
             },
         )?;

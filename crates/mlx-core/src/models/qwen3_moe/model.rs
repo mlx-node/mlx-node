@@ -745,12 +745,8 @@ impl Qwen3MoeInner {
                 last_residual = Some(residual);
             } else {
                 residual.eval()?;
-                if crate::accelerator::cuda_ops_available() {
-                    crate::array::memory::synchronize_and_clear_cache();
-                } else {
-                    crate::array::synchronize();
-                    crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
-                }
+                crate::array::synchronize();
+                crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
             }
         }
         let residual = last_residual.ok_or_else(|| {

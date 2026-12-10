@@ -381,12 +381,8 @@ impl Qwen35Inner {
             }
         };
         logits.eval();
-        if crate::accelerator::cuda_ops_available() {
-            crate::array::synchronize_and_clear_cache();
-        } else {
-            crate::array::synchronize();
-            crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
-        }
+        crate::array::synchronize();
+        crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
         Ok(logits)
     }
 

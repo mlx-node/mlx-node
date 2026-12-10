@@ -198,11 +198,7 @@ impl Qwen35Inner {
                 &self.vision_cache,
             ) {
                 Ok((merge, held)) => {
-                    if crate::accelerator::cuda_ops_available() {
-                        crate::array::clear_cache();
-                    } else {
-                        crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
-                    }
+                    crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
                     (Some(merge), held)
                 }
                 Err(error) => {
@@ -316,12 +312,8 @@ impl Qwen35Inner {
             y.eval();
             drop(held_images);
 
-            if crate::accelerator::cuda_ops_available() {
-                crate::array::synchronize_and_clear_cache();
-            } else {
-                crate::array::synchronize();
-                crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
-            }
+            crate::array::synchronize();
+            crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
             if report_perf {
                 first_token_instant = Some(std::time::Instant::now());
             }

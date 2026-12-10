@@ -896,6 +896,10 @@ impl Disk {
         adopted
     }
 
+    pub(super) fn read_staging_extra_bytes(&mut self, store: &mut Store) -> u64 {
+        self.0.read_staging_extra_bytes(store)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn read_state(
         &mut self,

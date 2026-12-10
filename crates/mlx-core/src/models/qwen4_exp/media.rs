@@ -1267,16 +1267,8 @@ impl Inner {
                     };
                     if force_per_layer_barrier {
                         crate::array::memory::clear_cache();
-                    } else if crate::accelerator::cuda_ops_available() {
-                        let threshold =
-                            crate::accelerator::cuda_cache_clear_threshold_bytes() as u64;
-                        crate::array::memory::trim_cache_if_above(threshold, threshold / 2);
-                    } else if crate::accelerator::metal_ops_available() {
-                        let threshold =
-                            crate::accelerator::metal_cache_clear_threshold_bytes() as u64;
-                        crate::array::memory::trim_cache_if_above(threshold, threshold / 2);
                     } else {
-                        crate::array::memory::clear_cache();
+                        crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
                     }
                     #[cfg(any(test, feature = "test-hooks"))]
                     {

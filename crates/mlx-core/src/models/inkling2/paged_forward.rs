@@ -4829,18 +4829,11 @@ impl Inkling2Inner {
                             "inkling2_prefill_chunk",
                         )?;
                     }
-                    // On CUDA, skip unconditional `cudaMemPoolTrimTo(0)` between chunks unless
-                    // cache retention exceeds the backend threshold (prevents ~500 ms WDDM trim
-                    // stalls on unified-memory hosts while keeping discrete GPUs bounded at 1 GiB).
-                    if crate::accelerator::cuda_ops_available() {
-                        if crate::array::get_cache_memory()
-                            > crate::accelerator::cuda_cache_clear_threshold_bytes()
-                        {
-                            crate::array::clear_cache();
-                        }
-                    } else {
-                        crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
-                    }
+                    // Soft-trim excess cached buffers between chunks using
+                    // backend-aware 2x hysteresis bounds (avoids WDDM trim
+                    // stalls on unified-memory CUDA and preserves warm Metal
+                    // freelists while keeping discrete GPUs bounded).
+                    crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
                 }
                 abs_sub_start = abs_sub_end;
             }
@@ -8061,17 +8054,7 @@ impl DecodeStep for Inkling2FlatDecode<'_> {
 
     fn maintain_cache(&mut self, step: i32) {
         if (step + 1) % 256 == 0 {
-            if self.model.cuda_cache.is_some() {
-                if crate::array::get_cache_memory()
-                    > crate::accelerator::cuda_cache_clear_threshold_bytes()
-                {
-                    crate::array::clear_cache();
-                }
-            } else if crate::accelerator::cuda_ops_available() {
-                crate::array::clear_cache();
-            } else {
-                crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Decode);
-            }
+            crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Decode);
         }
     }
 
@@ -9422,17 +9405,8 @@ impl ChatBackend for Inkling2Inner {
             )?;
             let y = crate::sampling::sample(&first_logits, args.params.sampling_config)?;
             y.eval();
-            if crate::accelerator::cuda_ops_available() {
-                crate::array::synchronize();
-                if crate::array::get_cache_memory()
-                    > crate::accelerator::cuda_cache_clear_threshold_bytes()
-                {
-                    crate::array::clear_cache();
-                }
-            } else {
-                crate::array::synchronize();
-                crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
-            }
+            crate::array::synchronize();
+            crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
             let mut turn_streaming = args.sink.map(|_| {
                 crate::engine::decode::TurnStreaming::new(
                     self,

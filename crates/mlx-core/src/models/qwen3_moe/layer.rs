@@ -132,11 +132,7 @@ impl LayerResidual {
                     MxArray::eval_arrays_with_context(&[h, delta], "paged_prefill_layer_barrier")?;
                 }
             }
-            if crate::accelerator::cuda_ops_available() {
-                crate::array::clear_cache();
-            } else {
-                crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
-            }
+            crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
         }
         Ok(())
     }

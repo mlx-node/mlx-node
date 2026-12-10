@@ -1688,6 +1688,110 @@ impl BlockAllocator {
         Ok(registered)
     }
 
+    /// Ancestor-verified single-lock incremental prefix registration against an
+    /// expected hash chain (`expected_hashes`).
+    ///
+    /// Walks `n` in `0..blocks.len()` under one lock acquisition:
+    /// - Fast path (zero re-hashing): when `expected_hashes[n]` is already in
+    ///   `prefix_cache` with a verified matching [`PrefixCacheBlockIdentity`],
+    ///   avoids recomputing `hash_block`; touches the cached entry if `blocks[n]`
+    ///   is a different physical block (cold-prefill replay).
+    /// - Slow path: hashes block `n`, returns `Ok(false)` immediately if the
+    ///   digest disagrees with `expected_hashes[n]`, and otherwise calls
+    ///   `register_prefix`. On a Case 2 collision (`register_prefix == false`),
+    ///   touches and continues iff the existing entry has verified matching
+    ///   identity; otherwise returns `Ok(false)` immediately without registering
+    ///   any suffix block.
+    ///
+    /// Returns `Ok(true)` iff every block in `0..blocks.len()` is present in the
+    /// prefix cache with verified identity matching `expected_hashes[..blocks.len()]`.
+    pub fn cache_full_blocks_with_chain(
+        &mut self,
+        token_ids: &[u32],
+        blocks: &[Arc<PhysicalBlock>],
+        block_size: u32,
+        keys: PrefixKeys<'_>,
+        cache_salt: u64,
+        expected_hashes: &[u64],
+    ) -> Result<bool, &'static str> {
+        if block_size == 0 {
+            return Err("block_size must be > 0");
+        }
+
+        let block_size_us = block_size as usize;
+        if blocks
+            .len()
+            .checked_mul(block_size_us)
+            .is_none_or(|n| n > token_ids.len())
+        {
+            return Err("blocks exceed token_ids length");
+        }
+        if expected_hashes.len() < blocks.len() {
+            return Err("expected_hashes shorter than blocks");
+        }
+        if let PrefixKeys::PerBlock(per_block) = keys
+            && per_block.len() < blocks.len()
+        {
+            return Err("extra_keys_per_block shorter than blocks");
+        }
+
+        let mut previous_block_hash: u64 = 0;
+        for (n, block) in blocks.iter().enumerate() {
+            let start = n * block_size_us;
+            let end = start + block_size_us;
+            let block_tokens = &token_ids[start..end];
+            let parent_hash = if n == 0 { 0 } else { previous_block_hash };
+            let extra_keys = keys.get(n).ok_or("missing per-block registration keys")?;
+            let expected_hash = expected_hashes[n];
+
+            // Fast path: already cached with verified identical block identity
+            // (zero SipHash re-hashing, while still verifying every ancestor).
+            if let Some(entry) = self.prefix_cache.get(&expected_hash)
+                && entry.identity.as_ref().is_some_and(|id| {
+                    id.matches(block_tokens, parent_hash, extra_keys, cache_salt, n)
+                })
+            {
+                let same_block = entry.block.block_id == block.block_id;
+                if !same_block {
+                    self.touch(expected_hash);
+                }
+                previous_block_hash = expected_hash;
+                continue;
+            }
+
+            let block_hash = hash_block(block_tokens, parent_hash, extra_keys, cache_salt, n);
+            if block_hash != expected_hash {
+                return Ok(false);
+            }
+            if !self.register_prefix(Arc::clone(block), block_hash) {
+                if self.prefix_identity_matches(
+                    block_hash,
+                    block_tokens,
+                    parent_hash,
+                    extra_keys,
+                    cache_salt,
+                    n,
+                ) {
+                    self.touch(block_hash);
+                } else {
+                    // Collision — abort immediately without registering any suffix.
+                    return Ok(false);
+                }
+            } else {
+                self.remember_prefix_identity(
+                    block_hash,
+                    block_tokens,
+                    parent_hash,
+                    extra_keys,
+                    cache_salt,
+                    n,
+                );
+            }
+            previous_block_hash = block_hash;
+        }
+        Ok(true)
+    }
+
     /// Incrementally register full blocks starting from `out_hashes.len()`
     /// (verifying in O(1) that the frontier block at `out_hashes.len() - 1` is
     /// still present with matching identity in `prefix_cache`), appending each
@@ -5453,5 +5557,213 @@ mod tests {
         for v in 0u32..32 {
             assert_eq!(hash_one_u32(v), hash_one_u64(u64::from(v)));
         }
+    }
+
+    #[test]
+    fn cache_full_blocks_with_chain_rejects_colliding_ancestor_even_with_matching_frontier() {
+        let mut allocator = BlockAllocator::new(16, 16, 4);
+        let tokens: Vec<u32> = (1..=12).collect();
+        let hashes = chain_hashes(&tokens, 4, &[], 0);
+        let [h0, h1, h2] = [hashes[0], hashes[1], hashes[2]];
+
+        let b0 = allocator.allocate().unwrap();
+        let b1 = allocator.allocate().unwrap();
+        let b2 = allocator.allocate().unwrap();
+
+        // Cache blocks 0..2 normally so block 1 has verified identity with parent h0.
+        assert_eq!(
+            allocator.cache_full_blocks_with_chain(
+                &tokens[..8],
+                &[Arc::clone(&b0), Arc::clone(&b1)],
+                4,
+                PrefixKeys::Uniform(&[]),
+                0,
+                &hashes[..2],
+            ),
+            Ok(true)
+        );
+        assert!(allocator.is_cached(h0));
+        assert!(allocator.is_cached(h1));
+        assert!(!allocator.is_cached(h2));
+
+        // Replace block 0's cache entry with a colliding block (different block_id,
+        // no verified identity) while leaving block 1's matching frontier intact.
+        let collider = allocator.allocate().unwrap();
+        let _ = allocator.forget(h0);
+        let _ = b0.decref();
+        assert!(allocator.register_prefix(Arc::clone(&collider), h0));
+        assert!(allocator.is_cached(h0));
+        assert!(allocator.is_cached(h1));
+        assert!(allocator.prefix_identity_matches(h1, &tokens[4..8], h0, &[], 0, 1));
+
+        // Extending to block 2 MUST detect the colliding ancestor at block 0 and
+        // refuse without registering block 2.
+        assert_eq!(
+            allocator.cache_full_blocks_with_chain(
+                &tokens,
+                &[Arc::clone(&b0), Arc::clone(&b1), Arc::clone(&b2)],
+                4,
+                PrefixKeys::Uniform(&[]),
+                0,
+                &hashes,
+            ),
+            Ok(false)
+        );
+        assert!(
+            !allocator.is_cached(h2),
+            "suffix block 2 must not be cached under colliding ancestor h0"
+        );
+        assert!(
+            !allocator.block_hashes.contains_key(&b2.block_id),
+            "suffix block 2 must not appear in block_hashes after ancestor collision"
+        );
+        assert_eq!(
+            allocator.cached_block(h0).unwrap().block_id,
+            collider.block_id
+        );
+
+        // Even if the colliding ancestor carries a non-None mismatched identity,
+        // block 0 must still fail verification and block 2 must stay uncached.
+        allocator.remember_prefix_identity(h0, &[99, 98, 97, 96], 0, &[], 0, 0);
+        assert_eq!(
+            allocator.cache_full_blocks_with_chain(
+                &tokens,
+                &[Arc::clone(&b0), Arc::clone(&b1), Arc::clone(&b2)],
+                4,
+                PrefixKeys::Uniform(&[]),
+                0,
+                &hashes,
+            ),
+            Ok(false)
+        );
+        assert!(!allocator.is_cached(h2));
+        assert!(!allocator.block_hashes.contains_key(&b2.block_id));
+    }
+
+    #[test]
+    fn cache_full_blocks_with_chain_handles_incremental_replay_and_mismatch() {
+        let mut allocator = BlockAllocator::new(16, 16, 4);
+        let tokens: Vec<u32> = (10..26).collect(); // 4 blocks
+        let hashes = chain_hashes(&tokens, 4, &[], 0);
+        let [h0, h1, h2, h3] = [hashes[0], hashes[1], hashes[2], hashes[3]];
+
+        // 1. Incremental extension: 0..2 then 0..3.
+        let b0 = allocator.allocate().unwrap();
+        let b1 = allocator.allocate().unwrap();
+        let b2 = allocator.allocate().unwrap();
+        assert_eq!(
+            allocator.cache_full_blocks_with_chain(
+                &tokens[..8],
+                &[Arc::clone(&b0), Arc::clone(&b1)],
+                4,
+                PrefixKeys::Uniform(&[]),
+                0,
+                &hashes[..2],
+            ),
+            Ok(true)
+        );
+        assert!(allocator.is_cached(h0));
+        assert!(allocator.is_cached(h1));
+        assert!(!allocator.is_cached(h2));
+
+        assert_eq!(
+            allocator.cache_full_blocks_with_chain(
+                &tokens[..12],
+                &[Arc::clone(&b0), Arc::clone(&b1), Arc::clone(&b2)],
+                4,
+                PrefixKeys::Uniform(&[]),
+                0,
+                &hashes[..3],
+            ),
+            Ok(true)
+        );
+        assert!(allocator.is_cached(h2));
+        assert_eq!(b0.get_ref_count(), 2);
+        assert_eq!(b1.get_ref_count(), 2);
+        assert_eq!(b2.get_ref_count(), 2);
+
+        // 2. Duplicate cold-prefill replay on distinct physical blocks + new suffix b3.
+        let r0 = allocator.allocate().unwrap();
+        let r1 = allocator.allocate().unwrap();
+        let r2 = allocator.allocate().unwrap();
+        let r3 = allocator.allocate().unwrap();
+        let stamp0_before = allocator.stamps[&h0];
+        let stamp1_before = allocator.stamps[&h1];
+        let stamp2_before = allocator.stamps[&h2];
+
+        assert_eq!(
+            allocator.cache_full_blocks_with_chain(
+                &tokens,
+                &[
+                    Arc::clone(&r0),
+                    Arc::clone(&r1),
+                    Arc::clone(&r2),
+                    Arc::clone(&r3),
+                ],
+                4,
+                PrefixKeys::Uniform(&[]),
+                0,
+                &hashes,
+            ),
+            Ok(true)
+        );
+        assert_eq!(allocator.cached_block(h0).unwrap().block_id, b0.block_id);
+        assert_eq!(allocator.cached_block(h1).unwrap().block_id, b1.block_id);
+        assert_eq!(allocator.cached_block(h2).unwrap().block_id, b2.block_id);
+        assert_eq!(allocator.cached_block(h3).unwrap().block_id, r3.block_id);
+        assert!(allocator.stamps[&h0] > stamp0_before);
+        assert!(allocator.stamps[&h1] > stamp1_before);
+        assert!(allocator.stamps[&h2] > stamp2_before);
+        assert_eq!(r0.get_ref_count(), 1);
+        assert_eq!(r1.get_ref_count(), 1);
+        assert_eq!(r2.get_ref_count(), 1);
+        assert_eq!(r3.get_ref_count(), 2);
+
+        // 3. Mismatched expected_hashes returns Ok(false) and does not cache bad suffix.
+        let other_tokens: Vec<u32> = (100..108).collect();
+        let other_hashes = chain_hashes(&other_tokens, 4, &[], 0);
+        let m0 = allocator.allocate().unwrap();
+        let m1 = allocator.allocate().unwrap();
+        let bad_hashes = [other_hashes[0], other_hashes[1] ^ 1];
+        assert_eq!(
+            allocator.cache_full_blocks_with_chain(
+                &other_tokens,
+                &[Arc::clone(&m0), Arc::clone(&m1)],
+                4,
+                PrefixKeys::Uniform(&[]),
+                0,
+                &bad_hashes,
+            ),
+            Ok(false)
+        );
+        assert!(!allocator.is_cached(other_hashes[1]));
+        assert!(!allocator.is_cached(bad_hashes[1]));
+        assert!(!allocator.block_hashes.contains_key(&m1.block_id));
+
+        // Validation errors.
+        assert!(
+            allocator
+                .cache_full_blocks_with_chain(
+                    &other_tokens,
+                    &[Arc::clone(&m0), Arc::clone(&m1)],
+                    4,
+                    PrefixKeys::Uniform(&[]),
+                    0,
+                    &other_hashes[..1],
+                )
+                .is_err()
+        );
+        assert!(
+            allocator
+                .cache_full_blocks_with_chain(
+                    &other_tokens,
+                    &[Arc::clone(&m0)],
+                    0,
+                    PrefixKeys::Uniform(&[]),
+                    0,
+                    &other_hashes[..1],
+                )
+                .is_err()
+        );
     }
 }

@@ -9199,7 +9199,7 @@ fn synchronize_and_maybe_clear_cache_checked_gates_metal_clear_on_threshold() {
 #[test]
 fn synchronize_and_maybe_clear_cache_checked_gates_cuda_trim_on_threshold() {
     use mlx_core::array::memory::{
-        TEST_CLEAR_CACHE_CALLS, TEST_TRIM_CACHE_CALLS, cuda_soft_trim_bounds,
+        SoftTrimPhase, TEST_CLEAR_CACHE_CALLS, TEST_TRIM_CACHE_CALLS, soft_trim_bounds,
     };
 
     if !mlx_core::accelerator::cuda_ops_available() {
@@ -9207,7 +9207,7 @@ fn synchronize_and_maybe_clear_cache_checked_gates_cuda_trim_on_threshold() {
     }
     let default_stream = Stream::default(mlx_core::accelerator::default_stream_device());
     mlx_core::array::clear_cache();
-    let (high_water, _) = cuda_soft_trim_bounds();
+    let (high_water, _) = soft_trim_bounds(SoftTrimPhase::Prefill);
     assert!(
         mlx_core::array::memory::cache_memory_bytes() <= high_water,
         "freshly cleared CUDA cache must be below soft-trim high-water mark"

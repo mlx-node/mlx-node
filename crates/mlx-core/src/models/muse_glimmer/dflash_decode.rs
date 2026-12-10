@@ -339,11 +339,7 @@ impl MuseGlimmerInner {
             last_logits = Some(logits);
             if end < tokens.len() {
                 self.eval_caches()?;
-                if crate::accelerator::cuda_ops_available() {
-                    crate::array::clear_cache();
-                } else {
-                    crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
-                }
+                crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
             }
             offset = end;
         }

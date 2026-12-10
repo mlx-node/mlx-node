@@ -3214,11 +3214,7 @@ fn run_dspark_turn_impl<B: DsparkBackend, R: rand::Rng>(
         // `cudaMemPoolTrimTo(0)`.
         if generated.len() >= last_clear_at + 256 {
             profiler.begin("dspark_cache_clear");
-            let freed = if crate::accelerator::cuda_ops_available() {
-                crate::array::soft_trim_cuda_cache()
-            } else {
-                crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Decode)
-            };
+            let freed = crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Decode);
             profiler.end();
             if freed > 0 {
                 timeline::mark(Mark::CacheClear);
@@ -3472,15 +3468,8 @@ fn run_paged_dspark_turn_inner<B: PagedDsparkBackend>(
     if report_perf {
         first_token_instant = Some(Instant::now());
     }
-    if crate::accelerator::cuda_ops_available() {
-        crate::array::synchronize();
-        crate::array::soft_trim_cuda_cache();
-    } else if crate::accelerator::metal_ops_available() {
-        crate::array::synchronize();
-        crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
-    } else {
-        crate::array::synchronize_and_clear_cache();
-    }
+    crate::array::synchronize();
+    crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
 
     let mut rng = rand::rng();
     let outcome = {

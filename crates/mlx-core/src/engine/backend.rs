@@ -189,11 +189,7 @@ pub trait DecodeStep {
     /// override to `crate::array::maybe_clear_cache_for_paged_step(step)`.
     fn maintain_cache(&mut self, step: i32) {
         if (step + 1) % 256 == 0 {
-            if crate::accelerator::cuda_ops_available() {
-                crate::array::soft_trim_cuda_cache();
-            } else {
-                crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Decode);
-            }
+            crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Decode);
         }
     }
 

@@ -725,11 +725,7 @@ impl DecodeStep for Step<'_> {
     fn maintain_cache(&mut self, step: i32) {
         let _ = weights::maybe_release_pinned_ple_on_critical_pressure();
         if (step + 1) % 256 == 0 {
-            if crate::accelerator::cuda_ops_available() {
-                crate::array::soft_trim_cuda_cache();
-            } else {
-                crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Decode);
-            }
+            crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Decode);
         }
     }
 }
@@ -793,11 +789,7 @@ impl PagedStepModel for Step<'_> {
         // Every-256-step cache maintenance: soft-trim LRU buffers with 2x
         // hysteresis on both Metal and CUDA (preserving warm working set).
         if (step + 1) % 256 == 0 {
-            if crate::accelerator::cuda_ops_available() {
-                crate::array::soft_trim_cuda_cache();
-            } else {
-                crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Decode);
-            }
+            crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Decode);
         }
         if !cfg!(any(test, feature = "test-hooks"))
             && !crate::accelerator::host_has_metal()

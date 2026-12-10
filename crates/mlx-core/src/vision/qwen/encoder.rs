@@ -521,10 +521,10 @@ impl QwenVisionEncoder {
                         "Qwen vision layer {layer_idx} materialization failed: {error}"
                     ))
                 })?;
-                if force_per_layer_barrier || crate::accelerator::cuda_ops_available() {
+                if force_per_layer_barrier {
                     crate::array::clear_cache();
                 } else {
-                    crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
+                    crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
                 }
                 tracing::debug!(
                     target: "mlx_core::inference",

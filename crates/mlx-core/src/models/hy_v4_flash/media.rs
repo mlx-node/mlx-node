@@ -672,11 +672,7 @@ impl Vision {
             .saturating_mul(cfg.projection_dim as u64)
             .saturating_mul(2);
         self.insert_cached(key, feat.clone(), bytes);
-        if crate::accelerator::cuda_ops_available() {
-            crate::array::memory::clear_cache();
-        } else {
-            crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
-        }
+        crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
         Ok(feat)
     }
 }

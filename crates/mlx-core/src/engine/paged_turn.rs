@@ -409,17 +409,8 @@ pub fn run_paged_turn<B: PagedBackend>(
     // Gate `clear_cache()` on the backend cache threshold (CUDA/WDDM avoids
     // ~150–500 ms `cudaMemPoolTrimTo(0)` stalls; Metal avoids wiping small
     // recycled freelists before decode while still draining above threshold).
-    if crate::accelerator::cuda_ops_available() {
-        crate::array::synchronize();
-        let threshold = crate::accelerator::cuda_cache_clear_threshold_bytes() as u64;
-        crate::array::trim_cache_if_above(threshold, threshold / 2);
-    } else if crate::accelerator::metal_ops_available() {
-        crate::array::synchronize();
-        let threshold = crate::accelerator::metal_cache_clear_threshold_bytes() as u64;
-        crate::array::trim_cache_if_above(threshold, threshold / 2);
-    } else {
-        crate::array::synchronize_and_clear_cache();
-    }
+    crate::array::synchronize();
+    crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
 
     // ---- decode scope: stepper holds the long &mut self borrow ----
     // The stepper (from `begin_paged_decode`) holds `&mut backend` for the

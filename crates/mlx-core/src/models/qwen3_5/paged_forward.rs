@@ -410,46 +410,22 @@ fn note_prefill_chunk_blocks(adapter: &PagedKVCacheAdapter) {
     });
 }
 
-/// Synchronize the GPU and clear the allocator cache between prefill chunks,
-/// gating `clear_cache()` on `cuda_cache_clear_threshold_bytes()` on CUDA so
-/// WDDM/unified-memory hosts do not pay `cudaMemPoolTrimTo(0)` stalls on every
-/// chunk boundary while Metal keeps its unconditional clear behavior.
+/// Synchronize the GPU and soft-trim excess allocator cache between prefill
+/// chunks using backend-aware 2× hysteresis bounds. Always drains via
+/// `clear_cache()` when synchronization fails (e.g., GPU OOM).
 fn synchronize_and_maybe_clear_cache_checked(context: &str) -> Result<()> {
-    if crate::accelerator::cuda_ops_available() {
-        let res = crate::array::memory::synchronize_checked(context);
-        if res.is_err()
-            || crate::array::get_cache_memory()
-                > crate::accelerator::cuda_cache_clear_threshold_bytes()
-        {
-            crate::array::clear_cache();
-        }
-        res
-    } else if crate::accelerator::metal_ops_available() {
-        let res = crate::array::memory::synchronize_checked(context);
-        if res.is_err() {
-            crate::array::clear_cache();
-        } else {
-            crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
-        }
-        res
+    let res = crate::array::memory::synchronize_checked(context);
+    if res.is_err() {
+        crate::array::clear_cache();
     } else {
-        crate::array::memory::synchronize_and_clear_cache_checked(context)
+        crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
     }
+    res
 }
 
 fn synchronize_and_maybe_clear_cache() {
-    if crate::accelerator::cuda_ops_available() {
-        crate::array::synchronize();
-        if crate::array::get_cache_memory() > crate::accelerator::cuda_cache_clear_threshold_bytes()
-        {
-            crate::array::clear_cache();
-        }
-    } else if crate::accelerator::metal_ops_available() {
-        crate::array::synchronize();
-        crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
-    } else {
-        crate::array::synchronize_and_clear_cache();
-    }
+    crate::array::synchronize();
+    crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
 }
 
 fn bytes_to_mib(bytes: f64) -> f64 {
@@ -927,12 +903,8 @@ pub fn run_gdn_only_prefill_materialized_with_chunk_size(
         }
         run_gdn_only_prefill(chunk, embed, layers, caches)?;
         materialize_linear_layer_caches(caches)?;
-        if crate::accelerator::cuda_ops_available() {
-            crate::array::synchronize_and_clear_cache();
-        } else {
-            crate::array::synchronize();
-            crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
-        }
+        crate::array::synchronize();
+        crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
     }
     Ok(())
 }

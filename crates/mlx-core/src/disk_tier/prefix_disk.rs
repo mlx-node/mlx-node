@@ -1174,9 +1174,8 @@ pub enum FlushPolicy {
 /// What [`PrefixDisk::read_state`] gave back.
 pub(crate) enum DiskRead<S> {
     State(S),
-    /// Kept for callers matching [`DiskRead`]; `read_state` now uses a
-    /// dedicated read staging buffer and never stalls behind an in-flight write.
-    #[allow(dead_code)]
+    /// The write lane's staging buffer was held in flight and allocating a
+    /// transient overflow read-staging buffer failed: the object stays on disk.
     Busy,
     /// A transient OS I/O error or MLX materialization/eval error occurred while
     /// reading the state or a segment: the object remained indexed on disk and
@@ -1288,15 +1287,24 @@ struct Cursor<Seg> {
 /// sessions with repeated evictions stay bounded in memory.
 const MAX_NEGATIVE_INTACT_CACHE: usize = 2048;
 
-/// The tier's one-slot state lane: the record shape, the one write staging
-/// buffer every state write goes through, and a lazily allocated dedicated
-/// read staging buffer used when `read_state` runs while a write is in flight.
+/// Fallibly allocate a zero-filled `Vec<u8>` of `bytes` without aborting the
+/// process on host OOM or capacity overflow.
+fn try_alloc_zeroed(bytes: usize) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(bytes).ok()?;
+    buf.resize(bytes, 0);
+    Some(buf)
+}
+
+/// The tier's one-slot state lane: the record shape and the one staging buffer
+/// every state write goes through (and `read_state` reuses whenever idle,
+/// falling back to a transient, budgeted, fallible overflow buffer only while
+/// a state write holds `staging` in flight).
 struct Lane {
     spans: Vec<u64>,
     geometry: String,
     bytes: usize,
     staging: Option<Vec<u8>>,
-    read_staging: Option<Vec<u8>>,
     landed_tx: Sender<Landed>,
     landed_rx: Receiver<Landed>,
     pending: Option<(EntryId, ColdCacheKey)>,
@@ -1312,7 +1320,6 @@ impl Lane {
             geometry,
             bytes,
             staging: Some(vec![0; bytes]),
-            read_staging: None,
             landed_tx,
             landed_rx,
             pending: None,
@@ -1730,7 +1737,6 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         self.cursors.clear();
         self.intact_cache.get_mut().1.clear();
         self.negative_intact_cache.get_mut().clear();
-        self.lane.read_staging = None;
         self.skip_once = true;
     }
 
@@ -3148,6 +3154,24 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         adopted
     }
 
+    /// Extra transient host staging bytes [`Self::read_state`] will need right
+    /// now: `0` when the write lane's preallocated `staging` buffer is idle (or
+    /// reclaimed via [`Self::take_landings`]), or `self.lane.bytes` while a
+    /// background state write still holds `staging` in flight.
+    pub(crate) fn read_staging_extra_bytes(
+        &mut self,
+        store: &mut HybridStateStore<C::StoreState>,
+    ) -> u64 {
+        if self.lane.staging.is_none() {
+            let _ = self.take_landings(store);
+        }
+        if self.lane.staging.is_some() {
+            0
+        } else {
+            self.lane.bytes as u64
+        }
+    }
+
     pub(crate) fn read_state(
         &mut self,
         store: &mut HybridStateStore<C::StoreState>,
@@ -3164,10 +3188,11 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         }
         let (mut staging, from_write_lane) = if let Some(buf) = self.lane.staging.take() {
             (buf, true)
-        } else if let Some(buf) = self.lane.read_staging.take() {
-            (buf, false)
         } else {
-            (vec![0; self.lane.bytes], false)
+            let Some(buf) = try_alloc_zeroed(self.lane.bytes) else {
+                return DiskRead::Busy;
+            };
+            (buf, false)
         };
         let stride = self.codec.segment_stride();
         let seg_format = self.codec.segment_format();
@@ -3256,7 +3281,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         if from_write_lane {
             self.lane.staging = Some(staging);
         } else {
-            self.lane.read_staging = Some(staging);
+            drop(staging);
         }
         match read {
             InnerRead::State(state) => DiskRead::State(state),
@@ -3298,5 +3323,16 @@ impl<C: PrefixCodec> Drop for PrefixDisk<C> {
         slot.items.clear();
         slot.item_bytes = 0;
         slot.pinned_blocks = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::try_alloc_zeroed;
+
+    #[test]
+    fn try_alloc_zeroed_handles_impossible_and_small_sizes() {
+        assert!(try_alloc_zeroed(usize::MAX).is_none());
+        assert_eq!(try_alloc_zeroed(16), Some(vec![0u8; 16]));
     }
 }

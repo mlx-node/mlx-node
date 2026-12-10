@@ -1740,11 +1740,7 @@ pub(super) fn prefill_body_gemma4(
         },
         |ctx| {
             eval_gemma4_caches(ctx.2)?;
-            if crate::accelerator::cuda_ops_available() {
-                crate::array::clear_cache();
-            } else {
-                crate::array::soft_trim_metal_cache(crate::array::SoftTrimPhase::Prefill);
-            }
+            crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
             Ok(fwd::ChunkBarrier::Finished)
         },
     )?;

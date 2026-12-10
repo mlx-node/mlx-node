@@ -32,7 +32,7 @@ use super::rows::PrefetchHandle;
 use super::scan::ExpertClass;
 use super::stats::{DeferScope, Phase, prof_end, prof_start};
 use super::weights::{AttnWeights, Dense, Ffn, LayerWeights, MoeWeights, Residual};
-use crate::accelerator::{CudaGraphsGuard, cuda_cache_clear_threshold_bytes};
+use crate::accelerator::CudaGraphsGuard;
 use crate::array::{DType, MxArray};
 use crate::kernels::hy4::{self, HcFnMode, LmHeadWeightMode, MoeWeightMode, Nvfp4PrefillMode};
 use crate::kernels::linear;
@@ -2058,10 +2058,8 @@ fn forward_trunk_cuda_inner(
 }
 
 fn maybe_clear_cuda_cache_after_prefill(kind: RowKind) {
-    if kind == RowKind::Prefill
-        && crate::array::get_cache_memory() > cuda_cache_clear_threshold_bytes()
-    {
-        crate::array::clear_cache();
+    if kind == RowKind::Prefill {
+        crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
     }
 }
 

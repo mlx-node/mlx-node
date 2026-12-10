@@ -54,10 +54,9 @@ fn ssd_kv_exclusive_headroom(physical_limit: usize) -> usize {
 }
 
 /// Incrementally register committed full KV blocks for the active sequence up
-/// to `row` using the already-cached leading prefix of `chain` (one single-lock
-/// `prefix_cached_len` scan + `register_committed_blocks_from_for`), avoiding
-/// O(N) full-prompt re-hashing of `0..cached_len` blocks on every publish or
-/// rolling decode checkpoint.
+/// to `row` against `chain` under a single `BlockAllocator` lock, verifying
+/// every ancestor block's cached identity without re-hashing already-verified
+/// leading blocks.
 fn register_committed_blocks_incremental(
     adapter: &mut PagedKVCacheAdapter,
     row: usize,
@@ -65,33 +64,9 @@ fn register_committed_blocks_incremental(
     salt: u64,
     chain: &[u64],
 ) -> bool {
-    let blocks = row / prefix_state::BLOCK_ROWS;
-    if chain.len() < blocks || (!extra_keys.is_empty() && extra_keys.len() < blocks) {
-        return false;
-    }
-    let ok = if let Some(active_seq) = adapter.active_seq_id() {
-        let mut removal_epoch = adapter.prefix_cache_removal_epoch();
-        let cached_len = adapter.prefix_cached_len(&chain[..blocks]);
-        let mut out_chain = Vec::with_capacity(blocks);
-        out_chain.extend_from_slice(&chain[..cached_len]);
-        adapter
-            .register_committed_blocks_from_for(
-                active_seq,
-                row,
-                extra_keys,
-                salt,
-                &mut out_chain,
-                &mut removal_epoch,
-            )
-            .is_ok()
-            && out_chain.len() == blocks
-            && out_chain == chain[..blocks]
-    } else {
-        adapter
-            .register_committed_blocks(row, extra_keys, salt)
-            .is_ok()
-    };
-    ok && adapter.all_prefix_cached(&chain[..blocks])
+    adapter
+        .register_committed_blocks_with_chain(row, extra_keys, salt, chain)
+        .unwrap_or(false)
 }
 
 /// Test hook: returns `true` iff `crate::cache_limit::pool_growth_lock()` is
@@ -3592,20 +3567,30 @@ impl Inner {
 
     /// Read-only room + live-memory check for a state of `row` rows. Counts
     /// refusals (`refused_room` / `refused_live`) without evicting any idle
-    /// peer row or RAM state.
-    fn plan_room_for_state(&mut self, seq: SeqId, row: usize, is_media: bool) -> Option<u64> {
+    /// peer row or RAM state. `extra_staging` is any transient host read-staging
+    /// buffer required while a background state write holds `lane.staging`.
+    fn plan_room_for_state(
+        &mut self,
+        seq: SeqId,
+        row: usize,
+        is_media: bool,
+        extra_staging: u64,
+    ) -> Option<u64> {
         use crate::models::qwen3_5::dflash2_state::store::lineage_bytes;
         let grid = self.decoder.prefill_slice_size();
         let expect_draft = self.has_mtp && !is_media;
         let cell_bytes =
             super::memory::state_bytes(&self.decoder.config, row as u64, grid as u64, expect_draft);
         let need = cell_bytes.saturating_add(lineage_bytes(row, row / prefix_state::BLOCK_ROWS));
-        // SSD staging materializes the full `Cell` in `read_state()` BEFORE
-        // `commit_staged_disk_resume()` evicts any idle row or RAM state, so
-        // preflight must fit the full staged `need` with zero credit for
-        // pending evictions.
-        match self.plan_state_room_with_live(seq, need, None, |_, _| {
-            self.state_fits_live_for_store(need, need, cell_bytes)
+        let live_need = need.saturating_add(extra_staging);
+        // SSD staging materializes the full `Cell` (plus any transient overflow
+        // read-staging buffer when a state write holds the write lane's buffer)
+        // in `read_state()` BEFORE `commit_staged_disk_resume()` evicts any
+        // idle row or RAM state, so preflight must fit `live_need` with zero
+        // credit for pending evictions. Return the retained `need` so
+        // `commit_staged_disk_resume()` only evicts victims for retained bytes.
+        match self.plan_state_room_with_live(seq, live_need, None, |_, _| {
+            self.state_fits_live_for_store(live_need, live_need, cell_bytes)
         }) {
             StateRoomPlan::Ready { .. } => Some(need),
             StateRoomPlan::RefusedRoom => {
@@ -3677,7 +3662,10 @@ impl Inner {
                     .discard(&mut self.prefix_states.store, id);
                 continue;
             };
-            let need = self.plan_room_for_state(seq, row, expected_cell_media)?;
+            let extra_staging = self.disk.as_mut().map_or(0, |d| {
+                d.read_staging_extra_bytes(&mut self.prefix_states.store)
+            });
+            let need = self.plan_room_for_state(seq, row, expected_cell_media, extra_staging)?;
             let read = self.disk.as_mut()?.read_state(
                 &mut self.prefix_states.store,
                 key,
@@ -4962,8 +4950,7 @@ impl Inner {
             && !crate::engine::persistence::compiled_forward_backend_available()
             && super::cuda_qwen4_fast_enabled()
         {
-            let threshold = crate::accelerator::cuda_cache_clear_threshold_bytes() as u64;
-            crate::array::trim_cache_if_above(threshold, threshold / 2);
+            crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
         }
         result
     }
@@ -6108,8 +6095,7 @@ impl HybridSchedulerBackend for Inner {
                 && !crate::engine::persistence::compiled_forward_backend_available()
                 && super::cuda_qwen4_fast_enabled()
             {
-                let threshold = crate::accelerator::cuda_cache_clear_threshold_bytes() as u64;
-                crate::array::trim_cache_if_above(threshold, threshold / 2);
+                crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
                 set_last_prefill_slice_synchronized(self, true);
             } else if crate::accelerator::host_has_metal() {
                 // `ResumablePrefill` just ran blocking
@@ -6197,8 +6183,7 @@ impl HybridSchedulerBackend for Inner {
                             return Err(err);
                         }
                     }
-                    let threshold = crate::accelerator::metal_cache_clear_threshold_bytes() as u64;
-                    crate::array::trim_cache_if_above(threshold, threshold / 2);
+                    crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
                     set_last_prefill_slice_synchronized(self, true);
                 }
             }
