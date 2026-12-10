@@ -746,7 +746,7 @@ fn sharded_host_fp8_ple_gather_matches_lookup_rows_concat_bit_for_bit() {
     assert_eq!(got.to_uint16_native().unwrap(), expected_bits);
 
     // 2. Non-mmap path (pread cold + cuda_raw_rows warm hit) must also be 0-ULP exact.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fast_store.mapped_files.clear();
     let got_cold = fast_store
         .lookup_sharded_rows_host(&shard_reqs, requests.len())
@@ -758,4 +758,394 @@ fn sharded_host_fp8_ple_gather_matches_lookup_rows_concat_bit_for_bit() {
         .unwrap()
         .expect("non-mmap warm sharded FP8 PLE must succeed");
     assert_eq!(got_warm.to_uint16_native().unwrap(), expected_bits);
+}
+
+fn write_safetensors_file(path: &std::path::Path, tensors: &[(&str, &str, &[usize], &[u8])]) {
+    let mut header_map = serde_json::Map::new();
+    let mut payload: Vec<u8> = Vec::new();
+    for &(name, dtype, shape, bytes) in tensors {
+        let start = payload.len();
+        payload.extend_from_slice(bytes);
+        let end = payload.len();
+        header_map.insert(
+            name.to_string(),
+            serde_json::json!({
+                "dtype": dtype,
+                "shape": shape,
+                "data_offsets": [start, end],
+            }),
+        );
+    }
+    let header_bytes = serde_json::to_vec(&header_map).unwrap();
+    let mut file_bytes = Vec::with_capacity(8 + header_bytes.len() + payload.len());
+    file_bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+    file_bytes.extend_from_slice(&header_bytes);
+    file_bytes.extend_from_slice(&payload);
+    std::fs::write(path, file_bytes).unwrap();
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn mapped_file_and_sharded_safe_ple_small_and_large_parallel_parity() {
+    use mlx_core::models::qwen4_exp::weights::MappedFile;
+
+    let dir = TempDir::new("qwen4-safe-mmap-parallel");
+
+    // 1. MappedFile::open on 0-length file, bounds checks, and advise helpers.
+    let empty = dir.join("empty.bin");
+    std::fs::write(&empty, b"").unwrap();
+    assert!(MappedFile::open(&empty).unwrap().is_none());
+
+    let small = dir.join("small.bin");
+    std::fs::write(&small, b"0123456789abcdef").unwrap();
+    {
+        let mapped = MappedFile::open(&small).unwrap().unwrap();
+        assert_eq!(mapped.len(), 16);
+        assert_eq!(mapped.slice(4, 6), Some(&b"456789"[..]));
+        assert_eq!(mapped.slice(12, 5), None);
+        assert_eq!(mapped.slice(u64::MAX, 1), None);
+        mapped.advise_random(0, 16);
+        mapped.advise_random(100, 16);
+        mapped.advise_willneed(&[(0, 4), (4, 6), (12, 100), (u64::MAX, 4), (2, 0)]);
+    }
+
+    // 2. Build a 2-file sharded SafeTensors checkpoint with 8 FP8 PLE shards (64 x 16).
+    const NUM_SHARDS: usize = 8;
+    const ROWS_PER_SHARD: usize = 64;
+    const WIDTH: usize = 16;
+    let model_dir = dir.join("model");
+    std::fs::create_dir_all(&model_dir).unwrap();
+    let pack_dir = dir.join("packs");
+
+    let scale_bytes = 0.03125f32.to_le_bytes();
+    let mut shard_names = Vec::with_capacity(NUM_SHARDS);
+    let mut shard_payloads: Vec<Vec<u8>> = Vec::with_capacity(NUM_SHARDS);
+    for s in 0..NUM_SHARDS {
+        shard_names.push(format!(
+            "layers.1.ple.ple_embedding.ngram_embedding.shard_{s}.weight"
+        ));
+        let mut buf = Vec::with_capacity(ROWS_PER_SHARD * WIDTH);
+        for row in 0..ROWS_PER_SHARD {
+            for col in 0..WIDTH {
+                buf.push(((s * 59 + row * 17 + col * 11 + 3) & 0xFF) as u8);
+            }
+        }
+        shard_payloads.push(buf);
+    }
+
+    let mut weight_map = serde_json::Map::new();
+    let mut file1_raw_names = Vec::new();
+    let mut file2_raw_names = Vec::new();
+    for s in 0..NUM_SHARDS {
+        let raw_name = format!(
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{s}.weight"
+        );
+        if s < 4 {
+            weight_map.insert(
+                raw_name.clone(),
+                serde_json::Value::String("model-00001-of-00002.safetensors".into()),
+            );
+            file1_raw_names.push((s, raw_name));
+        } else {
+            weight_map.insert(
+                raw_name.clone(),
+                serde_json::Value::String("model-00002-of-00002.safetensors".into()),
+            );
+            file2_raw_names.push((s, raw_name));
+        }
+    }
+    let scale_raw_name =
+        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale";
+    weight_map.insert(
+        scale_raw_name.into(),
+        serde_json::Value::String("model-00001-of-00002.safetensors".into()),
+    );
+
+    let mut file1_tensors: Vec<(&str, &str, &[usize], &[u8])> = file1_raw_names
+        .iter()
+        .map(|(s, raw)| {
+            (
+                raw.as_str(),
+                "F8_E4M3",
+                &[ROWS_PER_SHARD, WIDTH][..],
+                shard_payloads[*s].as_slice(),
+            )
+        })
+        .collect();
+    file1_tensors.push((scale_raw_name, "F32", &[1usize][..], &scale_bytes));
+    let file2_tensors: Vec<(&str, &str, &[usize], &[u8])> = file2_raw_names
+        .iter()
+        .map(|(s, raw)| {
+            (
+                raw.as_str(),
+                "F8_E4M3",
+                &[ROWS_PER_SHARD, WIDTH][..],
+                shard_payloads[*s].as_slice(),
+            )
+        })
+        .collect();
+
+    let shard1_path = model_dir.join("model-00001-of-00002.safetensors");
+    let shard2_path = model_dir.join("model-00002-of-00002.safetensors");
+    write_safetensors_file(&shard1_path, &file1_tensors);
+    write_safetensors_file(&shard2_path, &file2_tensors);
+    std::fs::write(
+        model_dir.join("model.safetensors.index.json"),
+        serde_json::to_vec(&serde_json::json!({ "weight_map": weight_map })).unwrap(),
+    )
+    .unwrap();
+
+    let shard1_canon = shard1_path.canonicalize().unwrap();
+    let shard2_canon = shard2_path.canonicalize().unwrap();
+
+    let mut fast_store = Store::open_fixture(&model_dir, Some(&pack_dir)).unwrap();
+    assert!(
+        fast_store.mapped_files.contains_key(&shard1_canon),
+        "safetensors PLE shard 1 must be mmap-backed"
+    );
+    assert!(
+        fast_store.mapped_files.contains_key(&shard2_canon),
+        "safetensors PLE shard 2 must be mmap-backed"
+    );
+    assert!(
+        fast_store.ple_served_inline(),
+        "mmap-backed safetensors PLE must report ple_served_inline() == true"
+    );
+    for name in &shard_names {
+        assert!(
+            fast_store.skips_row_prefetch(name),
+            "mmap-backed safetensors PLE shard {name} must skip background row prefetch"
+        );
+    }
+
+    let mut ref_store = Store::open_fixture(&model_dir, Some(&pack_dir)).unwrap();
+    let mut fallback_store = Store::open_fixture(&model_dir, Some(&pack_dir)).unwrap();
+    fallback_store.clear_mapped_files_for_test();
+    assert!(
+        !fallback_store.ple_served_inline(),
+        "clearing mapped_files must report ple_served_inline() == false"
+    );
+
+    // 3. Verify bit-for-bit parity for both small (<= 256) and large (> 256 parallel) batches.
+    for (label, total_rows) in [("small_batch", 24usize), ("large_parallel_batch", 600usize)] {
+        let requests: Vec<(usize, usize)> = (0..total_rows)
+            .map(|i| ((i * 5 + 3) % NUM_SHARDS, (i * 19 + 7) % ROWS_PER_SHARD))
+            .collect();
+        let mut by_shard: Vec<Vec<(usize, usize)>> = vec![Vec::new(); NUM_SHARDS];
+        for (out_pos, &(s, r)) in requests.iter().enumerate() {
+            by_shard[s].push((out_pos, r));
+        }
+        let shard_reqs: Vec<(&str, &[(usize, usize)])> = shard_names
+            .iter()
+            .zip(by_shard.iter())
+            .filter(|(_, pairs)| !pairs.is_empty())
+            .map(|(n, pairs)| (n.as_str(), pairs.as_slice()))
+            .collect();
+
+        // Reference via per-shard lookup_rows + concatenate_many + take.
+        let mut banks = Vec::new();
+        let mut inv = vec![0i32; requests.len()];
+        let mut off = 0i32;
+        for (s, pairs) in by_shard.iter().enumerate() {
+            if pairs.is_empty() {
+                continue;
+            }
+            let rows: Vec<usize> = pairs.iter().map(|&(_, r)| r).collect();
+            banks.push(ref_store.lookup_rows(&shard_names[s], &rows).unwrap());
+            for (local, &(pos, _)) in pairs.iter().enumerate() {
+                inv[pos] = off + local as i32;
+            }
+            off += rows.len() as i32;
+        }
+        let expected = MxArray::concatenate_many(banks.iter().collect(), Some(0))
+            .unwrap()
+            .take(&MxArray::from_int32(&inv, &[inv.len() as i64]).unwrap(), 0)
+            .unwrap();
+        let expected_bits = expected.to_uint16_native().unwrap();
+
+        let lookups_before = fast_store.lookup.lookups();
+        let bytes_before = fast_store.bytes_read;
+        let got = fast_store
+            .lookup_sharded_rows_host(&shard_reqs, requests.len())
+            .unwrap()
+            .expect("mmap sharded FP8 PLE must hit host gather");
+        assert_eq!(got.dtype().unwrap(), DType::BFloat16, "{label}");
+        assert_eq!(
+            got.shape().unwrap().as_ref(),
+            &[requests.len() as i64, WIDTH as i64],
+            "{label}"
+        );
+        assert_eq!(got.to_uint16_native().unwrap(), expected_bits, "{label}");
+        assert!(fast_store.rows.is_none(), "{label}: must not spawn Fetcher");
+        assert_eq!(
+            fast_store.lookup.lookups() - lookups_before,
+            requests.len() as u64,
+            "{label}: lookup count parity"
+        );
+        assert_eq!(
+            fast_store.bytes_read - bytes_before,
+            (requests.len() * WIDTH) as u64,
+            "{label}: bytes_read parity"
+        );
+
+        let got_fallback = fallback_store
+            .lookup_sharded_rows_host(&shard_reqs, requests.len())
+            .unwrap()
+            .expect("non-mmap sharded FP8 PLE fallback must succeed");
+        assert_eq!(
+            got_fallback.to_uint16_native().unwrap(),
+            expected_bits,
+            "{label}: non-mmap fallback parity"
+        );
+    }
+
+    // 4. Duplicate out_idx on a >256 batch must fall back cleanly to the serial loop.
+    let dup_pairs: Vec<(usize, usize)> = (0..300)
+        .map(|i| (if i == 1 { 0 } else { i }, i % ROWS_PER_SHARD))
+        .collect();
+    let dup_reqs = [(shard_names[0].as_str(), dup_pairs.as_slice())];
+    let dup_out = fast_store
+        .lookup_sharded_rows_host(&dup_reqs, 300)
+        .unwrap()
+        .expect("duplicate out_idx >256 must fall back cleanly");
+    let dup_ref = fallback_store
+        .lookup_sharded_rows_host(&dup_reqs, 300)
+        .unwrap()
+        .expect("duplicate out_idx >256 fallback must succeed");
+    assert_eq!(dup_out.shape().unwrap().as_ref(), &[300, WIDTH as i64]);
+    assert_eq!(
+        dup_out.to_uint16_native().unwrap(),
+        dup_ref.to_uint16_native().unwrap(),
+        "duplicate out_idx >256 must match serial fallback bit-for-bit"
+    );
+}
+
+#[test]
+fn safetensors_checkpoint_identity_deterministic_sensitive_and_aux_invariant() {
+    let dir = TempDir::new("qwen4-safe-identity");
+    let main_dir = dir.join("main");
+    let aux_dir = dir.join("aux");
+    let single_dir = dir.join("single");
+    let pack_dir = dir.join("packs");
+    std::fs::create_dir_all(&main_dir).unwrap();
+    std::fs::create_dir_all(&aux_dir).unwrap();
+    std::fs::create_dir_all(&single_dir).unwrap();
+
+    // 1. Sharded safetensors checkpoint (2 shards + index.json).
+    let w_a = vec![0u8; 4 * 8 * 2]; // BF16 [4, 8]
+    let w_b = vec![1u8; 4 * 8 * 2]; // BF16 [4, 8]
+    let shard_a = main_dir.join("model-00001-of-00002.safetensors");
+    let shard_b = main_dir.join("model-00002-of-00002.safetensors");
+    write_safetensors_file(
+        &shard_a,
+        &[("model.embed_tokens.weight", "BF16", &[4, 8], &w_a)],
+    );
+    write_safetensors_file(
+        &shard_b,
+        &[(
+            "model.layers.0.input_layernorm.weight",
+            "BF16",
+            &[4, 8],
+            &w_b,
+        )],
+    );
+    std::fs::write(
+        main_dir.join("model.safetensors.index.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "weight_map": {
+                "model.embed_tokens.weight": "model-00001-of-00002.safetensors",
+                "model.layers.0.input_layernorm.weight": "model-00002-of-00002.safetensors",
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Auxiliary safetensors directory with visual.* and mtp.* tensors.
+    let w_aux = vec![2u8; 4 * 8 * 2];
+    write_safetensors_file(
+        &aux_dir.join("model.safetensors"),
+        &[
+            ("visual.patch_embed.proj.weight", "BF16", &[4, 8], &w_aux),
+            ("mtp.layers.0.norm.weight", "BF16", &[4, 8], &w_aux),
+        ],
+    );
+
+    let mut store1 = Store::open_fixture(&main_dir, Some(&pack_dir)).unwrap();
+    let store2 = Store::open_fixture(&main_dir, Some(&pack_dir)).unwrap();
+    let id1 = store1
+        .checkpoint_identity()
+        .expect("safetensors Store must expose checkpoint_identity()")
+        .to_owned();
+    assert_eq!(
+        id1.len(),
+        64,
+        "checkpoint_identity must be a 64-hex SHA-256"
+    );
+    assert!(id1.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(
+        store2.checkpoint_identity(),
+        Some(id1.as_str()),
+        "safetensors checkpoint_identity must be deterministic across re-opens"
+    );
+    let cloned = store1.clone_partial_for_test(None);
+    assert_eq!(
+        cloned.checkpoint_identity(),
+        Some(id1.as_str()),
+        "clone_partial_for_test must preserve safe_identity"
+    );
+
+    // attach_auxiliary must NOT mutate checkpoint_identity().
+    let aux_store = Store::open_descriptors(&aux_dir).unwrap();
+    store1.attach_auxiliary(aux_store).unwrap();
+    assert!(
+        store1
+            .tensors
+            .contains_key("visual.patch_embed.proj.weight")
+    );
+    assert!(store1.tensors.contains_key("mtp.layers.0.norm.weight"));
+    assert_eq!(
+        store1.checkpoint_identity(),
+        Some(id1.as_str()),
+        "attach_auxiliary must not alter safetensors checkpoint_identity"
+    );
+
+    drop(cloned);
+    drop(store2);
+    drop(store1);
+
+    // 2. Modifying a shard must change checkpoint_identity().
+    let w_b_changed = vec![3u8; 6 * 8 * 2]; // different size + content
+    write_safetensors_file(
+        &shard_b,
+        &[(
+            "model.layers.0.input_layernorm.weight",
+            "BF16",
+            &[6, 8],
+            &w_b_changed,
+        )],
+    );
+    let store3 = Store::open_fixture(&main_dir, Some(&pack_dir)).unwrap();
+    let id3 = store3
+        .checkpoint_identity()
+        .expect("modified safetensors Store must still expose checkpoint_identity()")
+        .to_owned();
+    assert_ne!(
+        id1, id3,
+        "modifying a safetensors shard must change checkpoint_identity"
+    );
+    drop(store3);
+
+    // 3. Single-file model.safetensors (without index.json) also exposes deterministic identity.
+    write_safetensors_file(
+        &single_dir.join("model.safetensors"),
+        &[("model.embed_tokens.weight", "BF16", &[4, 8], &w_a)],
+    );
+    let s1 = Store::open_fixture(&single_dir, Some(&pack_dir)).unwrap();
+    let s2 = Store::open_fixture(&single_dir, Some(&pack_dir)).unwrap();
+    let sid1 = s1
+        .checkpoint_identity()
+        .expect("single-file safetensors must expose checkpoint_identity()");
+    assert_eq!(sid1.len(), 64);
+    assert_eq!(s2.checkpoint_identity(), Some(sid1));
 }

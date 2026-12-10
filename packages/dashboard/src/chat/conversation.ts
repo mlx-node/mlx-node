@@ -32,6 +32,7 @@ import type {
   ConversationNotice,
   Interaction,
   LiveActivity,
+  LoginEnd,
   QueueState,
   RecapEnd,
   RecapState,
@@ -50,6 +51,8 @@ export const CHAT_FLUSH_MS = 33;
 export const MARK_CARDS_KEPT = 200;
 /** A command's words and hint as the list shows them: one line, cut at this many characters. */
 export const COMMAND_TEXT_MAX = 80;
+/** Sign-in ends a conversation keeps; older ones go. */
+export const LOGIN_ENDS_KEPT = 50;
 
 export type ConversationSink = (event: ConversationEvent) => void;
 
@@ -162,6 +165,8 @@ export class Conversation {
   private lastEnd: TurnEnd | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   readonly notices: ConversationNotice[] = [];
+  /** The sign-in fills of this app run refused with 1Password's SDK switch off, oldest first. */
+  private loginEnds: LoginEnd[] = [];
   private closed = false;
   private marks: PermissionMark[] = [];
   /** Marks that hold card text, and the index from which the oldest of them is looked for. */
@@ -615,6 +620,14 @@ export class Conversation {
     if (changed) this.event({ type: 'rule-gone', seq: 0, ruleId });
   }
 
+  /** A sign-in fill 1Password refused with its SDK switch off: kept (the newest {@link LOGIN_ENDS_KEPT}) and sent. */
+  loginEnd(end: LoginEnd): void {
+    const kept: LoginEnd = { at: end.at, login: end.login, cause: end.cause };
+    this.loginEnds.push(kept);
+    if (this.loginEnds.length > LOGIN_ENDS_KEPT) this.loginEnds.splice(0, this.loginEnds.length - LOGIN_ENDS_KEPT);
+    this.event({ type: 'login-end', seq: 0, end: { ...kept } });
+  }
+
   /** Each notice once: the same code for the same provider is not repeated. */
   notice(notice: ConversationNotice): void {
     if (this.notices.some((n) => n.code === notice.code && n.provider === notice.provider)) return;
@@ -682,6 +695,7 @@ export class Conversation {
         this.marks.map((m) => ({ ...m })),
         needles,
       ),
+      ...(this.loginEnds.length === 0 ? {} : { loginEnds: this.loginEnds.map((end) => ({ ...end })) }),
       ...(this.lastEnd === null ? {} : { lastEnd: { ...this.lastEnd } }),
       ...(this.base === null || this.base.contextUsed === null ? {} : { contextUsed: this.base.contextUsed }),
       ...(host.compaction === null ? {} : { compaction: { ...host.compaction } }),

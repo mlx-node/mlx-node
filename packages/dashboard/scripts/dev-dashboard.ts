@@ -143,9 +143,14 @@
  * rail, else a full-height drawer. Its lines stream in over about 40 s, the prompt first. The agent stores a message
  * from the field 0.8 s after it is accepted and sends no live line of it, so the view shows it once it opens again or
  * at the agent's end. Escape closes the view and focus goes back to the row.
+ * `MLX_DEV_CLOUDFLARE=pick:<n>` (2 to 12): Settings › Remote has Host Sharing on, and the Cloudflare row's first setup
+ * waits for a pick among n accounts (from 3 on, two share Cloudflare's long default name). A pick holds 2 s, so the
+ * chosen option shows Deploying, then deploys for 4 s and reads Ready; the last account's pick fails. Cancel and Turn
+ * off go back to Set up, and Set up waits 2 s "in the browser" before the pick again. Every other remote action
+ * answers 503.
  */
 
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdir, rename } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
@@ -154,9 +159,18 @@ import { createServer } from 'vite-plus';
 
 import { HARNESS_LOAD_MS, startHarnessEngine } from '../__test__/helpers/fake-engine.js';
 import { startHarnessProviders } from '../__test__/helpers/fake-providers.js';
+import { failure, type ApiResponse } from '../src/api/errors.js';
+import type { RemoteControlHandler } from '../src/api/handlers/remote.js';
 import type { AppUpdateAction, AppUpdateState } from '../src/app-update.js';
 import { chatPaths } from '../src/chat/paths.js';
 import { takeNamespaceLock } from '../src/prefix-cache.js';
+import {
+  type CloudflareState,
+  DEFAULT_CLOUDFLARE_STATE,
+  DEFAULT_REMOTE_PORT,
+  PQ_TLS_GROUP,
+  type RemoteState,
+} from '../src/remote/types.js';
 import { createDashboardRuntime, type DashboardRuntime } from '../src/runtime.js';
 import {
   assertFixtureTree,
@@ -324,6 +338,157 @@ function fakeAppUpdate(first: AppUpdateState): {
   };
 }
 
+const CLOUDFLARE_ACCOUNT_NAMES = [
+  "alice.chen.whitfield@northwind-traders.example's Account",
+  'Studio Labs',
+  "alice.chen.whitfield@northwind-traders.example's Account",
+  'Northwind Traders',
+  'Personal',
+  'Acme Robotics',
+  'Side projects',
+  'Contoso',
+  'Fabrikam',
+  'Tailspin Toys',
+  'Wide World Importers',
+  'Proseware',
+];
+
+/** `MLX_DEV_CLOUDFLARE=pick:<n>`: how many accounts the fake Cloudflare sign-in reaches, or null. */
+function harnessCloudflarePick(value: string | undefined): number | null {
+  if (value === undefined || !value.startsWith('pick:')) return null;
+  const count = Number.parseInt(value.slice('pick:'.length), 10);
+  if (!Number.isFinite(count) || count < 2) return null;
+  return Math.min(count, CLOUDFLARE_ACCOUNT_NAMES.length);
+}
+
+/** MAIN's remote side for the Cloudflare account pick: each action logs and moves the state. */
+function fakeCloudflareRemote(count: number): {
+  control: RemoteControlHandler;
+  attach: (runtime: DashboardRuntime) => void;
+  stop: () => void;
+} {
+  const accounts = CLOUDFLARE_ACCOUNT_NAMES.slice(0, count).map((name, index) => ({
+    id: createHash('md5').update(`account-${index}`).digest('hex'),
+    name,
+  }));
+  const base: CloudflareState = { ...DEFAULT_CLOUDFLARE_STATE, oauthAvailable: true };
+  const picking: CloudflareState = { ...base, status: 'pick-account', accounts };
+  let state: RemoteState = {
+    available: true,
+    isRemoteSession: false,
+    deviceKind: 'mac',
+    host: {
+      mode: 'control',
+      running: true,
+      port: DEFAULT_REMOTE_PORT,
+      boundPort: DEFAULT_REMOTE_PORT,
+      hostName: 'Studio',
+      advertiseMdns: true,
+      hostId: 'host-studio-1',
+      addresses: ['192.168.1.20'],
+      certFingerprint256: 'AA:BB:CC:DD',
+      shortCode: 'STU1-2345',
+      pqGroup: PQ_TLS_GROUP,
+      identityAlgorithm: 'ML-DSA-65',
+      activePairing: null,
+      pairRequests: [],
+      devices: [],
+      activeConnections: 0,
+      error: null,
+    },
+    active: {
+      mode: 'local',
+      status: 'disconnected',
+      hostId: null,
+      hostName: null,
+      hostAddress: null,
+      pqGroup: null,
+      error: null,
+      localProxyUrl: null,
+    },
+    discovered: [],
+    savedHosts: [],
+    discovering: false,
+    outgoingPair: null,
+    cloudflare: picking,
+  };
+  let runtime: DashboardRuntime | null = null;
+  let generation = 0;
+  const timers = new Set<ReturnType<typeof setTimeout>>();
+  const set = (cloudflare: CloudflareState): void => {
+    state = { ...state, cloudflare };
+    runtime?.setRemoteState(state);
+  };
+  const wait = (ms: number): Promise<void> =>
+    new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        timers.delete(timer);
+        resolve();
+      }, ms);
+      timers.add(timer);
+    });
+  const ok = (): ApiResponse => ({ ok: true, status: 200, body: state });
+  const notPicking = (): ApiResponse => failure('E_BAD_REQUEST', 'There is no Cloudflare account to pick right now.');
+  return {
+    async control(request) {
+      process.stdout.write(`[harness] remote: ${request.action} (${state.cloudflare.status})\n`);
+      switch (request.action) {
+        case 'get-state':
+          return ok();
+        case 'cloudflare-pick-account': {
+          if (state.cloudflare.status !== 'pick-account') return notPicking();
+          const account = accounts.find((entry) => entry.id === request.accountId);
+          if (account === undefined) {
+            return failure('E_BAD_REQUEST', 'Pick one of the Cloudflare accounts this sign-in can reach.');
+          }
+          const gen = generation;
+          await wait(2_000);
+          if (gen !== generation || state.cloudflare.status !== 'pick-account') return notPicking();
+          if (account === accounts[accounts.length - 1]) {
+            return failure('E_BAD_REQUEST', `Cloudflare refused the relay in ${account.name}.`);
+          }
+          set({ ...base, status: 'deploying', progress: 0.5 });
+          await wait(4_000);
+          set({
+            ...base,
+            status: 'ready',
+            setUp: true,
+            hostName: 'portato-relay-1a2b3c4d5e6f7a8b.alice.workers.dev',
+            accountName: account.name,
+            auth: 'oauth',
+          });
+          return ok();
+        }
+        case 'cloudflare-set-up':
+        case 'cloudflare-sign-in': {
+          generation += 1;
+          const gen = generation;
+          set({ ...base, status: 'browser' });
+          void wait(2_000).then(() => {
+            if (gen === generation) set(picking);
+          });
+          return ok();
+        }
+        case 'cloudflare-cancel':
+        case 'cloudflare-turn-off':
+          generation += 1;
+          set(base);
+          return ok();
+        default:
+          return failure('E_UNAVAILABLE', 'The harness answers only the Cloudflare account pick.');
+      }
+    },
+    attach(target) {
+      runtime = target;
+      target.setRemoteState(state);
+    },
+    stop() {
+      for (const timer of timers) clearTimeout(timer);
+      timers.clear();
+    },
+  };
+}
+
 /** The Work folder's never-allow rules on the first start; later starts keep the rules the user changed. */
 function seedNeverRules(chatRoot: string, folder: string): void {
   const file = chatPaths(chatRoot).neverAllow;
@@ -402,6 +567,8 @@ async function main(): Promise<void> {
   const devTrash = join(dirname(paths.modelsDir), '.dev-trash');
   const firstUpdate = harnessAppUpdate(process.env.MLX_DEV_APP_UPDATE);
   const appUpdate = firstUpdate === null ? null : fakeAppUpdate(firstUpdate);
+  const cloudflareAccounts = harnessCloudflarePick(process.env.MLX_DEV_CLOUDFLARE);
+  const cloudflare = cloudflareAccounts === null ? null : fakeCloudflareRemote(cloudflareAccounts);
   const runtime = createDashboardRuntime({
     ...paths,
     codingAgents: { home, env: {} },
@@ -413,6 +580,7 @@ async function main(): Promise<void> {
       join(home, 'desktop', 'whats-new.json'),
     ),
     ...(appUpdate === null ? {} : { appUpdateControl: appUpdate.control }),
+    ...(cloudflare === null ? {} : { remoteControl: cloudflare.control }),
     exportDir: process.env.MLX_DEV_EXPORT_DIR ?? join(home, 'Downloads'),
     // The harness never reaches the real Trash: a cleanup's old entry moves into a folder beside the fixture models.
     moveToTrash: async (path) => {
@@ -423,6 +591,7 @@ async function main(): Promise<void> {
   });
 
   appUpdate?.attach(runtime);
+  cloudflare?.attach(runtime);
 
   let server: Awaited<ReturnType<typeof createServer>>;
   try {
@@ -453,6 +622,7 @@ async function main(): Promise<void> {
     stopping = true;
     clearInterval(heartbeat);
     appUpdate?.stop();
+    cloudflare?.stop();
     if (prefixLock !== null) closeSync(prefixLock);
     try {
       await server.close();

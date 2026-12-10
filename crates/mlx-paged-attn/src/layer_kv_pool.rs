@@ -303,19 +303,52 @@ impl LayerPlanes {
     }
 }
 
+fn align_up_u64(n: u64, align: u64) -> u64 {
+    if n == 0 || align <= 1 {
+        return n;
+    }
+    let rem = n % align;
+    if rem == 0 {
+        n
+    } else {
+        n.saturating_add(align - rem)
+    }
+}
+
+/// Backing storage for a single external CUDA KV plane:
+/// - `Vmm`: CUDA Virtual Memory Management plane whose virtual address range is
+///   reserved for `max_num_blocks` up front and grown/shrunk in-place with zero
+///   D2D data copy.
+/// - `Legacy`: `cudaMallocAsync`/`cudaMalloc` allocation outside MLX's
+///   allocator (used for fixed-capacity pools where
+///   `max_num_blocks == num_blocks`, or when VMM is unsupported, disabled via
+///   `MLX_CUDA_KV_VMM=0`, or `max_plane_bytes < gran_min`).
+#[cfg(not(target_os = "macos"))]
+enum CudaPlaneStorage {
+    Vmm {
+        plane: *mut mlx_sys::mlx_cuda_vmm_plane,
+        view: *mut mlx_sys::mlx_array,
+    },
+    Legacy {
+        ptr: *mut mlx_sys::mlx_array,
+    },
+}
+
 /// Owning handle to an external CUDA KV plane (`*mut mlx_sys::mlx_array`)
-/// allocated via `mlx_array_alloc_cuda_kv_plane` outside MLX's allocator.
+/// allocated outside MLX's allocator (either CUDA VMM or legacy
+/// `mlx_array_alloc_cuda_kv_plane`).
 #[cfg(not(target_os = "macos"))]
 struct CudaPlaneArray {
-    ptr: *mut mlx_sys::mlx_array,
+    storage: CudaPlaneStorage,
     nbytes: u64,
 }
 
 // SAFETY: `mlx::core::array` manages its underlying `ArrayDesc` and
-// `allocator::Data` with thread-safe `std::shared_ptr` refcounting. Each
-// `CudaPlaneArray` owns a unique heap-allocated `mlx_array*` destroyed via
-// `mlx_array_delete` on Drop. Swaps and mutations are synchronized through
-// `LayerKVPool`'s `RwLock<CudaPoolInner>` / `io_lock` and the C++ stream lock.
+// `allocator::Data` with thread-safe `std::shared_ptr` refcounting, and
+// `mlx_cuda_vmm_plane` synchronizes all internal state with a mutex. Each
+// `CudaPlaneArray` owns a unique view handle (and VMM plane handle when
+// VMM-backed) destroyed on Drop. Swaps and mutations are synchronized through
+// `LayerKVPool`'s `RwLock<CudaPoolInner>` / `io_lock` and the C++ locks.
 #[cfg(not(target_os = "macos"))]
 unsafe impl Send for CudaPlaneArray {}
 #[cfg(not(target_os = "macos"))]
@@ -323,17 +356,98 @@ unsafe impl Sync for CudaPlaneArray {}
 
 #[cfg(not(target_os = "macos"))]
 impl CudaPlaneArray {
-    fn alloc(
+    fn alloc_zero(
         shape: &[i64],
         dtype_code: i32,
         expected_nbytes: u64,
         plane: Plane,
     ) -> Result<Self, String> {
+        Self::alloc_zero_from(shape, dtype_code, expected_nbytes, 0, plane)
+    }
+
+    /// Allocate a CUDA KV plane, using CUDA VMM when supported and
+    /// `max_plane_bytes >= gran_min`, falling back cleanly to legacy
+    /// `cudaMallocAsync` otherwise.
+    fn alloc_maybe_vmm(
+        shape: &[i64],
+        dtype_code: i32,
+        expected_nbytes: u64,
+        max_plane_bytes: u64,
+        plane: Plane,
+    ) -> Result<Self, String> {
+        // SAFETY: `mlx_cuda_kv_vmm_is_supported` and `mlx_cuda_kv_vmm_granularity`
+        // are `noexcept` and handle CUDA context initialization internally.
+        let vmm_supported = unsafe { mlx_sys::mlx_cuda_kv_vmm_is_supported() };
+        if vmm_supported {
+            let gran_min = unsafe { mlx_sys::mlx_cuda_kv_vmm_granularity() } as u64;
+            if gran_min > 0
+                && max_plane_bytes >= gran_min
+                && let Ok(max_bytes_usize) = usize::try_from(max_plane_bytes)
+            {
+                let mut view: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+                // SAFETY: `shape` is a valid slice and `view` is a valid out-pointer;
+                // returns null on failure without unwinding.
+                let vmm_plane = unsafe {
+                    mlx_sys::mlx_cuda_kv_vmm_plane_create(
+                        shape.as_ptr(),
+                        shape.len(),
+                        dtype_code,
+                        max_bytes_usize,
+                        &mut view,
+                    )
+                };
+                if !vmm_plane.is_null() && !view.is_null() {
+                    // SAFETY: `view` is a valid owning `mlx_array*` just returned above.
+                    let actual_nbytes = unsafe { mlx_sys::mlx_array_nbytes(view) } as u64;
+                    if actual_nbytes != expected_nbytes {
+                        unsafe {
+                            mlx_sys::mlx_array_delete(view);
+                            mlx_sys::mlx_cuda_kv_vmm_plane_destroy(vmm_plane);
+                        }
+                        return Err(format!(
+                            "CUDA VMM allocated {actual_nbytes} bytes for {plane:?} plane, \
+                             expected {expected_nbytes}"
+                        ));
+                    }
+                    return Ok(Self {
+                        storage: CudaPlaneStorage::Vmm {
+                            plane: vmm_plane,
+                            view,
+                        },
+                        nbytes: actual_nbytes,
+                    });
+                }
+                if !view.is_null() {
+                    unsafe { mlx_sys::mlx_array_delete(view) };
+                }
+                if !vmm_plane.is_null() {
+                    unsafe { mlx_sys::mlx_cuda_kv_vmm_plane_destroy(vmm_plane) };
+                }
+            }
+        }
+        Self::alloc_zero(shape, dtype_code, expected_nbytes, plane)
+    }
+
+    fn alloc_zero_from(
+        shape: &[i64],
+        dtype_code: i32,
+        expected_nbytes: u64,
+        zero_offset_bytes: u64,
+        plane: Plane,
+    ) -> Result<Self, String> {
+        let zero_offset = usize::try_from(zero_offset_bytes).map_err(|_| {
+            format!("CUDA {plane:?} plane zero offset {zero_offset_bytes} overflows usize")
+        })?;
         // SAFETY: `shape` is a valid non-empty slice for the duration of the
-        // call; `mlx_array_alloc_cuda_kv_plane` returns null on failure without
-        // unwinding across FFI.
+        // call; `mlx_array_alloc_cuda_kv_plane_zero_from` returns null on
+        // failure without unwinding across FFI.
         let ptr = unsafe {
-            mlx_sys::mlx_array_alloc_cuda_kv_plane(shape.as_ptr(), shape.len(), dtype_code)
+            mlx_sys::mlx_array_alloc_cuda_kv_plane_zero_from(
+                shape.as_ptr(),
+                shape.len(),
+                dtype_code,
+                zero_offset,
+            )
         };
         if ptr.is_null() {
             return Err(format!(
@@ -350,24 +464,139 @@ impl CudaPlaneArray {
             ));
         }
         Ok(Self {
-            ptr,
+            storage: CudaPlaneStorage::Legacy { ptr },
             nbytes: actual_nbytes,
         })
+    }
+
+    fn is_vmm(&self) -> bool {
+        matches!(self.storage, CudaPlaneStorage::Vmm { .. })
+    }
+
+    /// Grow or shrink a VMM-backed plane in-place without copying existing
+    /// blocks, swapping in the new view and immediately dropping the old view
+    /// handle so deferred shrink unmaps run right away.
+    fn resize_vmm_in_place(
+        &mut self,
+        new_shape: &[i64],
+        dtype_code: i32,
+        expected_nbytes: u64,
+        preserved_bytes: u64,
+        plane_kind: Plane,
+    ) -> Result<u32, String> {
+        let CudaPlaneStorage::Vmm { plane, view } = &mut self.storage else {
+            return Err(format!("CUDA {plane_kind:?} plane is not VMM-backed"));
+        };
+        let preserved_usize = usize::try_from(preserved_bytes).map_err(|_| {
+            format!("CUDA VMM {plane_kind:?} preserved_bytes {preserved_bytes} overflows usize")
+        })?;
+        let mut oom_retries: u32 = 0;
+        // SAFETY: `*plane` is a valid VMM plane handle owned by `self` and
+        // `new_shape` is a valid non-empty slice for the duration of the call.
+        let new_view = unsafe {
+            mlx_sys::mlx_cuda_kv_vmm_plane_resize(
+                *plane,
+                new_shape.as_ptr(),
+                new_shape.len(),
+                dtype_code,
+                preserved_usize,
+                &mut oom_retries,
+            )
+        };
+        if new_view.is_null() {
+            return Err(format!(
+                "CUDA VMM failed to resize {plane_kind:?} plane ({expected_nbytes} bytes, \
+                 shape {new_shape:?})"
+            ));
+        }
+        // SAFETY: `new_view` is a valid owning `mlx_array*` just returned above.
+        let actual_nbytes = unsafe { mlx_sys::mlx_array_nbytes(new_view) } as u64;
+        if actual_nbytes != expected_nbytes {
+            unsafe { mlx_sys::mlx_array_delete(new_view) };
+            return Err(format!(
+                "CUDA VMM resized {plane_kind:?} plane to {actual_nbytes} bytes, \
+                 expected {expected_nbytes}"
+            ));
+        }
+        let old_view = std::mem::replace(view, new_view);
+        self.nbytes = actual_nbytes;
+        if !old_view.is_null() {
+            // SAFETY: `old_view` was uniquely owned by `self`; deleting it now
+            // triggers its deleter to immediately unmap any shrink tail chunks
+            // held only by the pool's prior view.
+            unsafe { mlx_sys::mlx_array_delete(old_view) };
+        }
+        Ok(oom_retries)
     }
 
     fn length(&self) -> u64 {
         self.nbytes
     }
 
+    /// Whether a CUDA VMM plane still holds at least one unpinned tail chunk
+    /// beyond the `gran_min`-aligned mapping for `expected_bytes` (e.g. after a
+    /// prior `cuMemUnmap` or pre-unmap alloc stream sync failed transiently).
+    fn has_reclaimable_vmm_tail(&self, expected_bytes: u64) -> bool {
+        let CudaPlaneStorage::Vmm { plane, .. } = self.storage else {
+            return false;
+        };
+        // SAFETY: `plane` is a valid VMM plane handle owned by `self`, and
+        // `mlx_cuda_kv_vmm_granularity` is a `noexcept` probe.
+        let gran = unsafe { mlx_sys::mlx_cuda_kv_vmm_granularity() as u64 };
+        if gran == 0 {
+            return false;
+        }
+        let target_mapped = align_up_u64(expected_bytes, gran);
+        // SAFETY: `plane` is a valid VMM plane handle owned by `self`.
+        let mapped = unsafe { mlx_sys::mlx_cuda_kv_vmm_plane_mapped_bytes(plane) as u64 };
+        if mapped <= target_mapped {
+            return false;
+        }
+        // SAFETY: `plane` is a valid VMM plane handle owned by `self`.
+        let cutoff =
+            unsafe { mlx_sys::mlx_cuda_kv_vmm_plane_reclaimable_cutoff_bytes(plane) as u64 };
+        cutoff > 0 && cutoff >= target_mapped
+    }
+
+    fn resident_bytes(&self) -> u64 {
+        match self.storage {
+            CudaPlaneStorage::Vmm { plane, .. } => {
+                // SAFETY: `plane` is a valid VMM plane handle owned by `self`.
+                unsafe { mlx_sys::mlx_cuda_kv_vmm_plane_mapped_bytes(plane) as u64 }
+            }
+            CudaPlaneStorage::Legacy { .. } => self.nbytes,
+        }
+    }
+
+    fn projected_grow_delta_bytes(&self, new_plane_bytes: u64, vmm_gran: u64) -> u64 {
+        match self.storage {
+            CudaPlaneStorage::Vmm { plane, .. } => {
+                // SAFETY: `plane` is a valid VMM plane handle owned by `self`.
+                let cur_mapped =
+                    unsafe { mlx_sys::mlx_cuda_kv_vmm_plane_mapped_bytes(plane) as u64 };
+                let target_mapped = if vmm_gran > 1 {
+                    align_up_u64(new_plane_bytes, vmm_gran)
+                } else {
+                    new_plane_bytes
+                };
+                target_mapped.saturating_sub(cur_mapped)
+            }
+            CudaPlaneStorage::Legacy { .. } => new_plane_bytes.saturating_sub(self.nbytes),
+        }
+    }
+
     fn as_ptr(&self) -> *mut mlx_sys::mlx_array {
-        self.ptr
+        match self.storage {
+            CudaPlaneStorage::Vmm { view, .. } => view,
+            CudaPlaneStorage::Legacy { ptr } => ptr,
+        }
     }
 
     fn clone_raw(&self, context: &str) -> Result<*mut mlx_sys::mlx_array, String> {
-        // SAFETY: `self.ptr` is a valid non-null `mlx_array*` owned by `self`.
+        // SAFETY: `self.as_ptr()` is a valid non-null `mlx_array*` owned by `self`.
         // `mlx_array_clone_handle` returns a new owning handle sharing the same
         // `ArrayDesc` / `allocator::Data` refcount (no graph node).
-        let cloned = unsafe { mlx_sys::mlx_array_clone_handle(self.ptr) };
+        let cloned = unsafe { mlx_sys::mlx_array_clone_handle(self.as_ptr()) };
         if cloned.is_null() {
             return Err(format!("{context}: mlx_array_clone_handle returned null"));
         }
@@ -378,12 +607,28 @@ impl CudaPlaneArray {
 #[cfg(not(target_os = "macos"))]
 impl Drop for CudaPlaneArray {
     fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            // SAFETY: `self.ptr` is uniquely owned by this `CudaPlaneArray`.
-            unsafe {
-                mlx_sys::mlx_array_delete(self.ptr);
+        match &mut self.storage {
+            CudaPlaneStorage::Vmm { plane, view } => {
+                // Drop the pool's view first so its deleter removes its
+                // `active_view_bytes` entry before destroying the plane handle.
+                if !view.is_null() {
+                    // SAFETY: `*view` is uniquely owned by this `CudaPlaneArray`.
+                    unsafe { mlx_sys::mlx_array_delete(*view) };
+                    *view = std::ptr::null_mut();
+                }
+                if !plane.is_null() {
+                    // SAFETY: `*plane` is uniquely owned by this `CudaPlaneArray`.
+                    unsafe { mlx_sys::mlx_cuda_kv_vmm_plane_destroy(*plane) };
+                    *plane = std::ptr::null_mut();
+                }
             }
-            self.ptr = std::ptr::null_mut();
+            CudaPlaneStorage::Legacy { ptr } => {
+                if !ptr.is_null() {
+                    // SAFETY: `*ptr` is uniquely owned by this `CudaPlaneArray`.
+                    unsafe { mlx_sys::mlx_array_delete(*ptr) };
+                    *ptr = std::ptr::null_mut();
+                }
+            }
         }
     }
 }
@@ -421,6 +666,180 @@ impl CudaLayerPlanes {
             .fold(0u64, |total, (_, arr)| total.saturating_add(arr.length()))
     }
 
+    fn resident_bytes(&self) -> u64 {
+        self.planes().fold(0u64, |total, (_, arr)| {
+            total.saturating_add(arr.resident_bytes())
+        })
+    }
+
+    fn all_vmm(&self) -> bool {
+        self.planes().all(|(_, arr)| arr.is_vmm())
+    }
+
+    fn any_vmm(&self) -> bool {
+        self.planes().any(|(_, arr)| arr.is_vmm())
+    }
+
+    fn plane_ref(&self, plane: Plane) -> Option<&CudaPlaneArray> {
+        match plane {
+            Plane::Key => Some(&self.key),
+            Plane::Value => Some(&self.value),
+            Plane::KeyScale => self.scales.as_ref().map(|(k, _)| k),
+            Plane::ValueScale => self.scales.as_ref().map(|(_, v)| v),
+            Plane::Index => self.index.as_ref(),
+        }
+    }
+
+    fn plane_mut(&mut self, plane: Plane) -> Option<&mut CudaPlaneArray> {
+        match plane {
+            Plane::Key => Some(&mut self.key),
+            Plane::Value => Some(&mut self.value),
+            Plane::KeyScale => self.scales.as_mut().map(|(k, _)| k),
+            Plane::ValueScale => self.scales.as_mut().map(|(_, v)| v),
+            Plane::Index => self.index.as_mut(),
+        }
+    }
+
+    fn present_planes(&self) -> Vec<Plane> {
+        let mut out = Vec::with_capacity(5);
+        out.push(Plane::Key);
+        if self.scales.is_some() {
+            out.push(Plane::KeyScale);
+        }
+        out.push(Plane::Value);
+        if self.scales.is_some() {
+            out.push(Plane::ValueScale);
+        }
+        if self.index.is_some() {
+            out.push(Plane::Index);
+        }
+        out
+    }
+
+    fn plane_spec(
+        config: &PagedAttentionConfig,
+        cache_dtype: MetalDtype,
+        layout: PageLayout,
+        index_dtype: MetalDtype,
+        bytes: &PlaneBytes,
+        num_blocks: u32,
+        plane: Plane,
+    ) -> Result<(Vec<i64>, i32, u64), String> {
+        let per_block = bytes.of(plane);
+        let expected_bytes = per_block
+            .checked_mul(u64::from(num_blocks))
+            .ok_or_else(|| {
+                format!("{per_block} bytes per block x {num_blocks} blocks overflows u64")
+            })?;
+        let (_, x) = LayerKVPool::cache_dtype_layout(cache_dtype)?;
+        let nb = i64::from(num_blocks);
+        let h = i64::from(config.num_kv_heads);
+        let bs = i64::from(config.block_size);
+        let d = i64::from(config.head_size);
+        match plane {
+            Plane::Key => {
+                let shape = if layout.values_token_major || layout.keys_token_major {
+                    vec![nb, h, bs, d]
+                } else {
+                    vec![nb, h, i64::from(config.head_size / x), bs, i64::from(x)]
+                };
+                Ok((shape, bridge_dtype_code(cache_dtype)?, expected_bytes))
+            }
+            Plane::Value => {
+                let shape = if layout.values_token_major {
+                    vec![nb, h, bs, d]
+                } else {
+                    vec![nb, h, d, bs]
+                };
+                Ok((shape, bridge_dtype_code(cache_dtype)?, expected_bytes))
+            }
+            Plane::KeyScale | Plane::ValueScale => {
+                // Code 0 is `BridgeDType::FLOAT32`.
+                Ok((vec![nb, h, bs], 0, expected_bytes))
+            }
+            Plane::Index => {
+                let shape = vec![
+                    nb,
+                    i64::from(layout.index_rows),
+                    i64::from(layout.index_dimension),
+                ];
+                Ok((shape, bridge_dtype_code(index_dtype)?, expected_bytes))
+            }
+        }
+    }
+
+    /// Allocate all planes for `num_blocks`.
+    ///
+    /// CUDA VMM is only enabled for growable pools (`max_num_blocks > num_blocks`),
+    /// where each plane whose max size meets `gran_min` reserves virtual address
+    /// space up to `max_num_blocks`. Fixed-capacity pools
+    /// (`max_num_blocks == num_blocks`) can never grow, so they allocate exact
+    /// logical bytes via [`CudaPlaneArray::alloc_zero`] with zero VMM
+    /// granularity rounding overhead.
+    fn allocate_for_max(
+        config: &PagedAttentionConfig,
+        cache_dtype: MetalDtype,
+        layout: PageLayout,
+        index_dtype: MetalDtype,
+        bytes: &PlaneBytes,
+        num_blocks: u32,
+        max_num_blocks: u32,
+    ) -> Result<Self, String> {
+        let max_size = |per_block: u64| {
+            per_block
+                .checked_mul(u64::from(max_num_blocks))
+                .ok_or_else(|| {
+                    format!(
+                        "{per_block} bytes per block x {max_num_blocks} max blocks overflows u64"
+                    )
+                })
+        };
+        let growable = max_num_blocks > num_blocks;
+        let alloc_plane = |plane: Plane| -> Result<CudaPlaneArray, String> {
+            let (shape, dtype_code, expected) = Self::plane_spec(
+                config,
+                cache_dtype,
+                layout,
+                index_dtype,
+                bytes,
+                num_blocks,
+                plane,
+            )?;
+            if growable {
+                CudaPlaneArray::alloc_maybe_vmm(
+                    &shape,
+                    dtype_code,
+                    expected,
+                    max_size(bytes.of(plane))?,
+                    plane,
+                )
+            } else {
+                CudaPlaneArray::alloc_zero(&shape, dtype_code, expected, plane)
+            }
+        };
+        let key = alloc_plane(Plane::Key)?;
+        let value = alloc_plane(Plane::Value)?;
+        let scales = if bytes.scale > 0 {
+            Some((
+                alloc_plane(Plane::KeyScale)?,
+                alloc_plane(Plane::ValueScale)?,
+            ))
+        } else {
+            None
+        };
+        let index = if bytes.index > 0 {
+            Some(alloc_plane(Plane::Index)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            key,
+            value,
+            scales,
+            index,
+        })
+    }
+
     fn allocate(
         config: &PagedAttentionConfig,
         cache_dtype: MetalDtype,
@@ -429,10 +848,41 @@ impl CudaLayerPlanes {
         bytes: &PlaneBytes,
         num_blocks: u32,
     ) -> Result<Self, String> {
+        Self::allocate_with_zero_prefix(
+            config,
+            cache_dtype,
+            layout,
+            index_dtype,
+            bytes,
+            num_blocks,
+            0,
+        )
+    }
+
+    /// Allocate all planes for `num_blocks`, skipping `cudaMemsetAsync` on the
+    /// prefix `[0 .. zero_prefix_blocks)` that the caller will immediately
+    /// overwrite via D2D copy before exposing the replacement layer.
+    fn allocate_with_zero_prefix(
+        config: &PagedAttentionConfig,
+        cache_dtype: MetalDtype,
+        layout: PageLayout,
+        index_dtype: MetalDtype,
+        bytes: &PlaneBytes,
+        num_blocks: u32,
+        zero_prefix_blocks: u32,
+    ) -> Result<Self, String> {
         let size = |per_block: u64| {
             per_block.checked_mul(u64::from(num_blocks)).ok_or_else(|| {
                 format!("{per_block} bytes per block x {num_blocks} blocks overflows u64")
             })
+        };
+        let zero_prefix = zero_prefix_blocks.min(num_blocks);
+        let zero_offset = |per_block: u64| {
+            per_block
+                .checked_mul(u64::from(zero_prefix))
+                .ok_or_else(|| {
+                    format!("{per_block} bytes per block x {zero_prefix} blocks overflows u64")
+                })
         };
         let (_, x) = LayerKVPool::cache_dtype_layout(cache_dtype)?;
         let cache_code = bridge_dtype_code(cache_dtype)?;
@@ -453,17 +903,41 @@ impl CudaLayerPlanes {
             vec![nb, h, d, bs]
         };
 
-        let key = CudaPlaneArray::alloc(&key_shape, cache_code, size(bytes.key)?, Plane::Key)?;
-        let value =
-            CudaPlaneArray::alloc(&value_shape, cache_code, size(bytes.value)?, Plane::Value)?;
+        let key = CudaPlaneArray::alloc_zero_from(
+            &key_shape,
+            cache_code,
+            size(bytes.key)?,
+            zero_offset(bytes.key)?,
+            Plane::Key,
+        )?;
+        let value = CudaPlaneArray::alloc_zero_from(
+            &value_shape,
+            cache_code,
+            size(bytes.value)?,
+            zero_offset(bytes.value)?,
+            Plane::Value,
+        )?;
 
         let scales = if bytes.scale > 0 {
             let scale_shape = [nb, h, bs];
             let scale_bytes = size(bytes.scale)?;
+            let scale_zero_offset = zero_offset(bytes.scale)?;
             // Code 0 is `BridgeDType::FLOAT32`.
             Some((
-                CudaPlaneArray::alloc(&scale_shape, 0, scale_bytes, Plane::KeyScale)?,
-                CudaPlaneArray::alloc(&scale_shape, 0, scale_bytes, Plane::ValueScale)?,
+                CudaPlaneArray::alloc_zero_from(
+                    &scale_shape,
+                    0,
+                    scale_bytes,
+                    scale_zero_offset,
+                    Plane::KeyScale,
+                )?,
+                CudaPlaneArray::alloc_zero_from(
+                    &scale_shape,
+                    0,
+                    scale_bytes,
+                    scale_zero_offset,
+                    Plane::ValueScale,
+                )?,
             ))
         } else {
             None
@@ -476,10 +950,11 @@ impl CudaLayerPlanes {
                 i64::from(layout.index_dimension),
             ];
             let index_code = bridge_dtype_code(index_dtype)?;
-            Some(CudaPlaneArray::alloc(
+            Some(CudaPlaneArray::alloc_zero_from(
                 &index_shape,
                 index_code,
                 size(bytes.index)?,
+                zero_offset(bytes.index)?,
                 Plane::Index,
             )?)
         } else {
@@ -602,6 +1077,12 @@ thread_local! {
     /// Layer at which `grow_to` fails on this thread, before allocating it.
     static GROW_FAIL_AT_LAYER: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
+
+    /// When true, `sync_cuda_kv_allocs` injects a failure on this thread
+    /// (simulating a failed `cudaStreamSynchronize` on `cuda_alloc_stream`).
+    #[cfg(not(target_os = "macos"))]
+    static FAIL_CUDA_ALLOC_SYNC: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 #[cfg(any(test, all(feature = "test-hooks", target_os = "macos")))]
@@ -667,10 +1148,20 @@ fn sequential_resize_peak_bytes(
 /// progress while still coalescing multiple layers per sync whenever headroom
 /// within the admitted peak allows (e.g., O(log L) batches for 2x grows and
 /// 2x shrinks, and only a few batches for large prefill jumps).
+#[cfg(any(test, target_os = "macos"))]
 fn plan_resize_batches(
     layer_bytes: &[u64],
     new_layer_bytes: u64,
     needs_replace: &[bool],
+) -> Vec<Vec<usize>> {
+    plan_resize_batches_with_cap(layer_bytes, new_layer_bytes, needs_replace, None)
+}
+
+fn plan_resize_batches_with_cap(
+    layer_bytes: &[u64],
+    new_layer_bytes: u64,
+    needs_replace: &[bool],
+    max_staged_bytes: Option<u128>,
 ) -> Vec<Vec<usize>> {
     debug_assert_eq!(layer_bytes.len(), needs_replace.len());
     let peak_budget = sequential_resize_peak_bytes(layer_bytes, new_layer_bytes, needs_replace);
@@ -685,7 +1176,9 @@ fn plan_resize_batches(
             continue;
         }
         let next_staged = staged_bytes + new_u128;
-        if !current.is_empty() && live + next_staged > peak_budget {
+        let over_peak = live + next_staged > peak_budget;
+        let over_cap = max_staged_bytes.is_some_and(|cap| next_staged > cap);
+        if !current.is_empty() && (over_peak || over_cap) {
             for &done_layer in &current {
                 live = live + new_u128 - u128::from(layer_bytes[done_layer]);
             }
@@ -699,6 +1192,51 @@ fn plan_resize_batches(
         batches.push(current);
     }
     batches
+}
+
+/// Optional per-batch staged-byte cap for CUDA KV resizes.
+///
+/// On Windows WDDM unified-memory hosts (where the local carveout is small and
+/// jumbo >64 MiB allocations trigger synchronous WDDM segment work), capping
+/// simultaneous staged bytes to 256 MiB keeps small-layer pools coalesced while
+/// ensuring large-layer grows (150-460 MiB/layer) commit and free each old
+/// layer into the warm CUDA mempool immediately rather than staging 750-1370
+/// MiB of new allocations up front.
+#[cfg(not(target_os = "macos"))]
+fn cuda_resize_batch_staged_cap() -> Option<u128> {
+    #[cfg(target_os = "windows")]
+    {
+        Some(256u128 << 20)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// RAII guard raising the default CUDA mempool's `ReleaseThreshold` for the
+/// duration of `resize_cuda_layers`, then restoring the previous threshold on
+/// drop (including early error or unwind) so idle VRAM is never hoarded.
+#[cfg(not(target_os = "macos"))]
+struct CudaResizeMempoolGuard(bool);
+
+#[cfg(not(target_os = "macos"))]
+impl CudaResizeMempoolGuard {
+    fn enter() -> Self {
+        // SAFETY: FFI helper is `noexcept` and internally synchronized.
+        Self(unsafe { mlx_sys::mlx_cuda_kv_mempool_begin_resize() })
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Drop for CudaResizeMempoolGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            self.0 = false;
+            // SAFETY: paired 1:1 with `mlx_cuda_kv_mempool_begin_resize() == true`.
+            unsafe { mlx_sys::mlx_cuda_kv_mempool_end_resize() };
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -826,6 +1364,15 @@ struct CudaPoolInner {
     layers: Vec<CudaLayerPlanes>,
     /// Number of physical block slots the current planes were sized for.
     num_blocks: u32,
+    /// True when one or more layers may hold unzeroed or unconfirmed tail
+    /// bytes above `num_blocks` (after a partial `shrink_to` failure or a
+    /// `grow_to` whose final allocation-stream sync failed), requiring any
+    /// subsequent `grow_to` to re-zero `[num_blocks .. new_num_blocks)` and
+    /// confirm the allocation sync before publishing `new_num_blocks`.
+    dirty_tail_after_shrink: bool,
+    /// Diagnostic breakdown from the most recent `grow_to`:
+    /// `(batches, alloc_ms, copy_ms, sync_ms, oom_retries)`.
+    last_grow_stats: (u32, f64, f64, f64, u64),
 }
 
 impl LayerKVPool {
@@ -847,6 +1394,20 @@ impl LayerKVPool {
         self.inner
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Diagnostic breakdown from the most recent [`Self::grow_to`]:
+    /// `(batches, alloc_ms, copy_ms, sync_ms, oom_retries)`.
+    /// Returns all zeros on Metal or before any grow has executed.
+    pub fn last_grow_stats(&self) -> (u32, f64, f64, f64, u64) {
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.inner_read().last_grow_stats
+        }
+        #[cfg(target_os = "macos")]
+        {
+            (0, 0.0, 0.0, 0.0, 0)
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -1126,6 +1687,12 @@ impl LayerKVPool {
     /// `mlx_cuda_kv_copy_d2d_batch(..., 0)` flushes `cuda_alloc_stream`).
     #[cfg(not(target_os = "macos"))]
     fn sync_cuda_kv_allocs(context: &str) -> Result<(), String> {
+        #[cfg(test)]
+        if FAIL_CUDA_ALLOC_SYNC.with(std::cell::Cell::get) {
+            return Err(format!(
+                "{context}: injected CUDA KV allocation sync failure"
+            ));
+        }
         // SAFETY: `count == 0` dereferences none of the pointer arguments and
         // synchronizes `cuda_alloc_stream` iff async KV plane zero-inits are pending.
         let ok = unsafe {
@@ -1373,13 +1940,14 @@ impl LayerKVPool {
             let mut layers = Vec::with_capacity(config.num_layers as usize);
             for _ in 0..config.num_layers {
                 layers.push(
-                    CudaLayerPlanes::allocate(
+                    CudaLayerPlanes::allocate_for_max(
                         &config,
                         cache_dtype,
                         layout,
                         index_dtype,
                         &bytes,
                         num_blocks,
+                        max_num_blocks,
                     )
                     .map_err(|error| format!("LayerKVPool::new: {error}"))?,
                 );
@@ -1393,7 +1961,12 @@ impl LayerKVPool {
                 index_dtype,
                 generation: AtomicU64::new(0),
                 restore_identity: std::sync::Arc::new(()),
-                inner: RwLock::new(CudaPoolInner { layers, num_blocks }),
+                inner: RwLock::new(CudaPoolInner {
+                    layers,
+                    num_blocks,
+                    dirty_tail_after_shrink: false,
+                    last_grow_stats: (0, 0.0, 0.0, 0.0, 0),
+                }),
                 io_lock: std::sync::Mutex::new(()),
             })
         }
@@ -1541,12 +2114,13 @@ impl LayerKVPool {
             let mut layers = Vec::with_capacity(num_layers as usize);
             for _ in 0..num_layers {
                 layers.push(
-                    CudaLayerPlanes::allocate(
+                    CudaLayerPlanes::allocate_for_max(
                         &cfg,
                         cache_dtype,
                         PageLayout::default(),
                         MetalDtype::BFloat16,
                         &bytes,
+                        num_blocks,
                         num_blocks,
                     )
                     .map_err(|error| format!("LayerKVPool::new_for_test: {error}"))?,
@@ -1561,7 +2135,12 @@ impl LayerKVPool {
                 index_dtype: MetalDtype::BFloat16,
                 generation: AtomicU64::new(0),
                 restore_identity: std::sync::Arc::new(()),
-                inner: RwLock::new(CudaPoolInner { layers, num_blocks }),
+                inner: RwLock::new(CudaPoolInner {
+                    layers,
+                    num_blocks,
+                    dirty_tail_after_shrink: false,
+                    last_grow_stats: (0, 0.0, 0.0, 0.0, 0),
+                }),
                 io_lock: std::sync::Mutex::new(()),
             })
         }
@@ -1648,6 +2227,8 @@ impl LayerKVPool {
                 inner: RwLock::new(CudaPoolInner {
                     layers: Vec::new(),
                     num_blocks,
+                    dirty_tail_after_shrink: false,
+                    last_grow_stats: (0, 0.0, 0.0, 0.0, 0),
                 }),
                 io_lock: std::sync::Mutex::new(()),
             })
@@ -1947,28 +2528,32 @@ impl LayerKVPool {
         Ok(true)
     }
 
-    /// Execute peak-bounded CUDA layer resize batches for `grow_to` / `shrink_to`.
+    /// Execute CUDA layer resizes for `grow_to` / `shrink_to`.
     ///
-    /// Each batch allocates its replacement planes asynchronously on
-    /// `cuda_alloc_stream` (zero per-plane host syncs), copies `[0..copy_blocks)`
-    /// in one `mlx_cuda_kv_copy_d2d_batch` call, and commits + drops its replaced
-    /// old layers before the next batch allocates. Because `batches` is planned
-    /// against [`sequential_resize_peak_bytes`], simultaneous live + staged bytes
-    /// never exceed the single-layer-swap peak modeled by
-    /// `pool_grow_reserved_bytes` / governor admission.
+    /// When layers are CUDA VMM-backed, resizes VMM planes in-place with zero
+    /// D2D data copy (bypassing `plan_resize_batches_with_cap`,
+    /// `CudaResizeMempoolGuard`, and `mlx_cuda_kv_copy_d2d_batch`), dropping
+    /// each old view handle immediately so shrink unmaps run right away, and
+    /// flushes all async zero-initializations in one `sync_cuda_kv_allocs`
+    /// barrier. Any small legacy planes in a mixed-plane layer (e.g. `< 2 MiB`
+    /// int8 scale planes) are copied in a single compact D2D batch without
+    /// touching the VMM planes.
     ///
-    /// If an allocation fails mid-batch due to external memory pressure while
-    /// earlier layers in that batch are already staged, those staged layers are
-    /// copied and committed first (releasing their replaced buffers), then the
-    /// failed layer is retried alone and remaining layers proceed one at a time.
+    /// When all planes are legacy `cudaMallocAsync`, runs peak-bounded batches
+    /// planned against [`sequential_resize_peak_bytes`], keeping simultaneous
+    /// live + staged bytes within `pool_grow_reserved_bytes` / governor
+    /// admission.
     #[cfg(not(target_os = "macos"))]
+    #[allow(clippy::too_many_arguments)]
     fn resize_cuda_layers(
         &self,
         inner: &mut CudaPoolInner,
         bytes: &PlaneBytes,
         new_num_blocks: u32,
         copy_blocks: u32,
-        batches: Vec<Vec<usize>>,
+        layer_bytes: &[u64],
+        new_layer_bytes: u64,
+        needs_replace: &[bool],
         op: ResizeOp,
     ) -> Result<bool, String> {
         let op_name = op.name();
@@ -1983,9 +2568,262 @@ impl LayerKVPool {
                 })
         };
 
+        // Fast path: CUDA VMM in-place zero-copy resize.
+        if inner.layers.iter().any(CudaLayerPlanes::any_vmm) {
+            let oom_before = unsafe { mlx_sys::mlx_cuda_kv_oom_retry_count() };
+            let _mempool_guard = (!inner.layers.iter().all(CudaLayerPlanes::all_vmm))
+                .then(CudaResizeMempoolGuard::enter);
+            let mut swapped = false;
+            let mut alloc_ms: f64 = 0.0;
+            let mut copy_ms: f64 = 0.0;
+            let mut vmm_oom_retries: u64 = 0;
+            let mut outcome: Result<(), String> = Ok(());
+            let mut staged_legacy: Vec<(usize, Plane, CudaPlaneArray)> = Vec::new();
+
+            let flush_legacy = |inner: &mut CudaPoolInner,
+                                staged: &mut Vec<(usize, Plane, CudaPlaneArray)>,
+                                swapped: &mut bool,
+                                copy_ms: &mut f64|
+             -> Result<(), String> {
+                if staged.is_empty() {
+                    return Ok(());
+                }
+                #[cfg(test)]
+                RESIZE_BATCH_OBSERVER.with(|obs| {
+                    if let Some(log) = obs.borrow_mut().as_mut() {
+                        let existing_bytes: u64 = inner
+                            .layers
+                            .iter()
+                            .fold(0u64, |acc, l| acc.saturating_add(l.length()));
+                        let staged_bytes: u64 = staged
+                            .iter()
+                            .fold(0u64, |acc, (_, _, arr)| acc.saturating_add(arr.length()));
+                        let mut prev_layer: Option<usize> = None;
+                        let mut distinct_layers = 0usize;
+                        for &(l, _, _) in staged.iter() {
+                            if prev_layer != Some(l) {
+                                distinct_layers += 1;
+                                prev_layer = Some(l);
+                            }
+                        }
+                        log.push((existing_bytes.saturating_add(staged_bytes), distinct_layers));
+                    }
+                });
+                let mut dsts = Vec::with_capacity(staged.len());
+                let mut dst_offsets = Vec::with_capacity(staged.len());
+                let mut srcs = Vec::with_capacity(staged.len());
+                let mut src_offsets = Vec::with_capacity(staged.len());
+                let mut nbytes = Vec::with_capacity(staged.len());
+                for &(layer, plane, ref replacement) in staged.iter() {
+                    let from = inner.layers[layer].plane_ref(plane).ok_or_else(|| {
+                        format!("{op_name}: missing legacy plane {plane:?} at layer {layer}")
+                    })?;
+                    let copy_len_u64 = copy_size(bytes.of(plane))?;
+                    let copy_len = usize::try_from(copy_len_u64).map_err(|_| {
+                        format!(
+                            "{op_name}: layer {layer} {plane:?} copy size {copy_len_u64} \
+                             overflows usize"
+                        )
+                    })?;
+                    dsts.push(replacement.as_ptr());
+                    dst_offsets.push(0);
+                    srcs.push(from.as_ptr() as *const mlx_sys::mlx_array);
+                    src_offsets.push(0);
+                    nbytes.push(copy_len);
+                }
+                let copy_started = std::time::Instant::now();
+                let ok = unsafe {
+                    mlx_sys::mlx_cuda_kv_copy_d2d_batch(
+                        dsts.as_ptr(),
+                        dst_offsets.as_ptr(),
+                        srcs.as_ptr(),
+                        src_offsets.as_ptr(),
+                        nbytes.as_ptr(),
+                        dsts.len(),
+                    )
+                };
+                *copy_ms += copy_started.elapsed().as_secs_f64() * 1000.0;
+                if !ok {
+                    staged.clear();
+                    return Err(format!("{op_name}: CUDA D2D batch copy failed"));
+                }
+                for (layer, plane, replacement) in staged.drain(..) {
+                    if let Some(slot) = inner.layers[layer].plane_mut(plane) {
+                        *slot = replacement;
+                    }
+                }
+                *swapped = true;
+                Ok(())
+            };
+
+            let dirty_tail = inner.dirty_tail_after_shrink;
+            'vmm_layers: for (layer, &replace) in needs_replace.iter().enumerate() {
+                if !replace {
+                    continue;
+                }
+                #[cfg(test)]
+                if op.injected_fail_layer() == Some(layer) {
+                    let err = format!("{op_name}: injected failure at layer {layer}");
+                    if let Err(copy_err) =
+                        flush_legacy(inner, &mut staged_legacy, &mut swapped, &mut copy_ms)
+                    {
+                        outcome = Err(copy_err);
+                    } else {
+                        outcome = Err(err);
+                    }
+                    break 'vmm_layers;
+                }
+                let planes_in_layer = inner.layers[layer].present_planes();
+                for plane in planes_in_layer {
+                    let (shape, dtype_code, expected_bytes) = match CudaLayerPlanes::plane_spec(
+                        &self.config,
+                        self.cache_dtype,
+                        self.layout,
+                        self.index_dtype,
+                        bytes,
+                        new_num_blocks,
+                        plane,
+                    ) {
+                        Ok(spec) => spec,
+                        Err(err) => {
+                            outcome = Err(format!("{op_name}: layer {layer}: {err}"));
+                            break 'vmm_layers;
+                        }
+                    };
+                    let preserved_bytes = match copy_size(bytes.of(plane)) {
+                        Ok(off) => off.min(expected_bytes),
+                        Err(err) => {
+                            outcome = Err(err);
+                            break 'vmm_layers;
+                        }
+                    };
+                    let Some(slot) = inner.layers[layer].plane_mut(plane) else {
+                        continue;
+                    };
+                    let already_ok = match op {
+                        ResizeOp::Grow => {
+                            slot.length() == expected_bytes
+                                && !(dirty_tail && slot.length() > preserved_bytes)
+                        }
+                        ResizeOp::Shrink => {
+                            slot.length() <= expected_bytes
+                                && !slot.has_reclaimable_vmm_tail(expected_bytes)
+                        }
+                    };
+                    if already_ok {
+                        continue;
+                    }
+                    let started = std::time::Instant::now();
+                    if slot.is_vmm() {
+                        let res = slot.resize_vmm_in_place(
+                            &shape,
+                            dtype_code,
+                            expected_bytes,
+                            preserved_bytes,
+                            plane,
+                        );
+                        alloc_ms += started.elapsed().as_secs_f64() * 1000.0;
+                        match res {
+                            Ok(retries) => {
+                                vmm_oom_retries =
+                                    vmm_oom_retries.saturating_add(u64::from(retries));
+                                swapped = true;
+                            }
+                            Err(err) => {
+                                let _ = flush_legacy(
+                                    inner,
+                                    &mut staged_legacy,
+                                    &mut swapped,
+                                    &mut copy_ms,
+                                );
+                                outcome = Err(format!("{op_name}: layer {layer}: {err}"));
+                                break 'vmm_layers;
+                            }
+                        }
+                    } else {
+                        let res = CudaPlaneArray::alloc_zero_from(
+                            &shape,
+                            dtype_code,
+                            expected_bytes,
+                            preserved_bytes,
+                            plane,
+                        );
+                        alloc_ms += started.elapsed().as_secs_f64() * 1000.0;
+                        match res {
+                            Ok(replacement) => staged_legacy.push((layer, plane, replacement)),
+                            Err(err) => {
+                                let _ = flush_legacy(
+                                    inner,
+                                    &mut staged_legacy,
+                                    &mut swapped,
+                                    &mut copy_ms,
+                                );
+                                outcome = Err(format!("{op_name}: layer {layer}: {err}"));
+                                break 'vmm_layers;
+                            }
+                        }
+                    }
+                }
+                // Flush any legacy planes staged for this layer before moving
+                // on to the next layer so mixed VMM+legacy pools never stage
+                // more than one layer of legacy replacements simultaneously
+                // (strictly honoring single-layer governor admission).
+                if let Err(copy_err) =
+                    flush_legacy(inner, &mut staged_legacy, &mut swapped, &mut copy_ms)
+                {
+                    outcome = Err(copy_err);
+                    break 'vmm_layers;
+                }
+            }
+
+            if outcome.is_ok()
+                && let Err(copy_err) =
+                    flush_legacy(inner, &mut staged_legacy, &mut swapped, &mut copy_ms)
+            {
+                outcome = Err(copy_err);
+            }
+
+            let sync_started = std::time::Instant::now();
+            if swapped {
+                let sync_res = Self::sync_cuda_kv_allocs(op_name);
+                self.generation.fetch_add(1, Ordering::AcqRel);
+                if sync_res.is_err() && op == ResizeOp::Grow {
+                    inner.dirty_tail_after_shrink = true;
+                }
+                if outcome.is_ok() {
+                    outcome = sync_res;
+                }
+            } else if outcome.is_err() {
+                let _ = Self::sync_cuda_kv_allocs(op_name);
+            }
+            let sync_ms = sync_started.elapsed().as_secs_f64() * 1000.0;
+            let oom_after = unsafe { mlx_sys::mlx_cuda_kv_oom_retry_count() };
+            if op == ResizeOp::Grow {
+                inner.last_grow_stats = (
+                    u32::from(swapped),
+                    alloc_ms,
+                    copy_ms,
+                    sync_ms,
+                    oom_after.saturating_sub(oom_before).max(vmm_oom_retries),
+                );
+            }
+            return outcome.map(|()| swapped);
+        }
+
+        let batches = plan_resize_batches_with_cap(
+            layer_bytes,
+            new_layer_bytes,
+            needs_replace,
+            cuda_resize_batch_staged_cap(),
+        );
+        let oom_before = unsafe { mlx_sys::mlx_cuda_kv_oom_retry_count() };
+        let mempool_guard = CudaResizeMempoolGuard::enter();
+
         let flush_staged = |inner: &mut CudaPoolInner,
                             staged: &mut Vec<(usize, CudaLayerPlanes)>,
-                            swapped: &mut bool|
+                            swapped: &mut bool,
+                            executed_batches: &mut u32,
+                            copy_ms: &mut f64|
          -> Result<(), String> {
             if staged.is_empty() {
                 return Ok(());
@@ -2026,6 +2864,7 @@ impl LayerKVPool {
                     nbytes.push(copy_len);
                 }
             }
+            let copy_started = std::time::Instant::now();
             // SAFETY: all source/destination arrays are owned and valid for the
             // duration of this synchronized D2D batch copy; `inner` write lock
             // excludes concurrent swaps.
@@ -2039,6 +2878,8 @@ impl LayerKVPool {
                     dsts.len(),
                 )
             };
+            *copy_ms += copy_started.elapsed().as_secs_f64() * 1000.0;
+            *executed_batches = executed_batches.saturating_add(1);
             if !ok {
                 staged.clear();
                 return Err(format!("{op_name}: CUDA D2D batch copy failed"));
@@ -2057,19 +2898,23 @@ impl LayerKVPool {
                 RESIZE_TRANSIENT_OOM_ONCE_AT_LAYER.with(|c| c.set(None));
                 return Err(format!("injected transient OOM at layer {layer}"));
             }
-            CudaLayerPlanes::allocate(
+            CudaLayerPlanes::allocate_with_zero_prefix(
                 &self.config,
                 self.cache_dtype,
                 self.layout,
                 self.index_dtype,
                 bytes,
                 new_num_blocks,
+                copy_blocks,
             )
         };
 
         let mut swapped = false;
         let mut single_layer_fallback = false;
         let mut outcome: Result<(), String> = Ok(());
+        let mut executed_batches: u32 = 0;
+        let mut alloc_ms: f64 = 0.0;
+        let mut copy_ms: f64 = 0.0;
 
         'outer: for batch in batches {
             let mut staged: Vec<(usize, CudaLayerPlanes)> = Vec::with_capacity(batch.len());
@@ -2077,23 +2922,41 @@ impl LayerKVPool {
                 #[cfg(test)]
                 if op.injected_fail_layer() == Some(layer) {
                     let err = format!("{op_name}: injected failure at layer {layer}");
-                    if let Err(copy_err) = flush_staged(inner, &mut staged, &mut swapped) {
+                    if let Err(copy_err) = flush_staged(
+                        inner,
+                        &mut staged,
+                        &mut swapped,
+                        &mut executed_batches,
+                        &mut copy_ms,
+                    ) {
                         outcome = Err(copy_err);
                     } else {
                         outcome = Err(err);
                     }
                     break 'outer;
                 }
-                let allocated = match allocate_layer(layer) {
+                let alloc_started = std::time::Instant::now();
+                let first_attempt = allocate_layer(layer);
+                alloc_ms += alloc_started.elapsed().as_secs_f64() * 1000.0;
+                let allocated = match first_attempt {
                     Ok(planes) => planes,
                     Err(_) if !staged.is_empty() => {
-                        if let Err(copy_err) = flush_staged(inner, &mut staged, &mut swapped) {
+                        if let Err(copy_err) = flush_staged(
+                            inner,
+                            &mut staged,
+                            &mut swapped,
+                            &mut executed_batches,
+                            &mut copy_ms,
+                        ) {
                             outcome = Err(copy_err);
                             break 'outer;
                         }
                         let _ = Self::sync_cuda_kv_allocs(op_name);
                         single_layer_fallback = true;
-                        match allocate_layer(layer) {
+                        let retry_started = std::time::Instant::now();
+                        let retry_attempt = allocate_layer(layer);
+                        alloc_ms += retry_started.elapsed().as_secs_f64() * 1000.0;
+                        match retry_attempt {
                             Ok(planes) => planes,
                             Err(retry_err) => {
                                 outcome = Err(format!("{op_name}: layer {layer}: {retry_err}"));
@@ -2108,28 +2971,60 @@ impl LayerKVPool {
                 };
                 staged.push((layer, allocated));
                 if single_layer_fallback
-                    && let Err(copy_err) = flush_staged(inner, &mut staged, &mut swapped)
+                    && let Err(copy_err) = flush_staged(
+                        inner,
+                        &mut staged,
+                        &mut swapped,
+                        &mut executed_batches,
+                        &mut copy_ms,
+                    )
                 {
                     outcome = Err(copy_err);
                     break 'outer;
                 }
             }
-            if let Err(copy_err) = flush_staged(inner, &mut staged, &mut swapped) {
+            if let Err(copy_err) = flush_staged(
+                inner,
+                &mut staged,
+                &mut swapped,
+                &mut executed_batches,
+                &mut copy_ms,
+            ) {
                 outcome = Err(copy_err);
                 break 'outer;
             }
         }
 
+        // Restore the previous `ReleaseThreshold` BEFORE the final stream sync
+        // so any trailing unused mempool blocks are cleanly released back to
+        // OS/WDDM instead of staying held while idle.
+        drop(mempool_guard);
+
+        let sync_started = std::time::Instant::now();
         if swapped {
             // Drain the final batch's `cudaFreeAsync` calls on `cuda_alloc_stream`
             // so freed VRAM is immediately visible to MLX's default GPU stream.
             let sync_res = Self::sync_cuda_kv_allocs(op_name);
             self.generation.fetch_add(1, Ordering::AcqRel);
+            if sync_res.is_err() && op == ResizeOp::Grow {
+                inner.dirty_tail_after_shrink = true;
+            }
             if outcome.is_ok() {
                 outcome = sync_res;
             }
         } else if outcome.is_err() {
             let _ = Self::sync_cuda_kv_allocs(op_name);
+        }
+        let sync_ms = sync_started.elapsed().as_secs_f64() * 1000.0;
+        let oom_after = unsafe { mlx_sys::mlx_cuda_kv_oom_retry_count() };
+        if op == ResizeOp::Grow {
+            inner.last_grow_stats = (
+                executed_batches,
+                alloc_ms,
+                copy_ms,
+                sync_ms,
+                oom_after.saturating_sub(oom_before),
+            );
         }
 
         outcome.map(|()| swapped)
@@ -2165,27 +3060,33 @@ impl LayerKVPool {
             })
         };
         let new_layer_bytes = size(bytes.total(), new_num_blocks)?;
+        let dirty_tail = inner.dirty_tail_after_shrink;
         let mut layer_bytes = Vec::with_capacity(inner.layers.len());
         let mut needs_replace = Vec::with_capacity(inner.layers.len());
         for old in &inner.layers {
             let mut at_target = true;
             for (plane, arr) in old.planes() {
-                at_target &= arr.length() == size(bytes.of(plane), new_num_blocks)?;
+                let target_bytes = size(bytes.of(plane), new_num_blocks)?;
+                let preserved = size(bytes.of(plane), old_num_blocks)?;
+                let needs_zero = dirty_tail && arr.length() > preserved;
+                at_target &= arr.length() == target_bytes && !needs_zero;
             }
             layer_bytes.push(old.length());
             needs_replace.push(!at_target);
         }
 
-        let batches = plan_resize_batches(&layer_bytes, new_layer_bytes, &needs_replace);
         self.resize_cuda_layers(
             &mut inner,
             &bytes,
             new_num_blocks,
             old_num_blocks,
-            batches,
+            &layer_bytes,
+            new_layer_bytes,
+            &needs_replace,
             ResizeOp::Grow,
         )?;
         inner.num_blocks = new_num_blocks;
+        inner.dirty_tail_after_shrink = false;
         Ok(true)
     }
 
@@ -2519,22 +3420,38 @@ impl LayerKVPool {
         for old in &inner.layers {
             let mut within = true;
             for (plane, arr) in old.planes() {
-                within &= arr.length() <= size(bytes.of(plane))?;
+                let target_bytes = size(bytes.of(plane))?;
+                within &=
+                    arr.length() <= target_bytes && !arr.has_reclaimable_vmm_tail(target_bytes);
             }
             layer_bytes.push(old.length());
             needs_replace.push(!within);
         }
         inner.num_blocks = new_num_blocks;
 
-        let batches = plan_resize_batches(&layer_bytes, new_layer_bytes, &needs_replace);
-        self.resize_cuda_layers(
+        let res = self.resize_cuda_layers(
             &mut inner,
             &bytes,
             new_num_blocks,
             new_num_blocks,
-            batches,
+            &layer_bytes,
+            new_layer_bytes,
+            &needs_replace,
             ResizeOp::Shrink,
-        )
+        );
+        if res.is_ok() {
+            inner.dirty_tail_after_shrink = false;
+        } else {
+            let blocks = u64::from(new_num_blocks);
+            if inner.layers.iter().any(|layer| {
+                layer
+                    .planes()
+                    .any(|(plane, arr)| arr.length() > bytes.of(plane).saturating_mul(blocks))
+            }) {
+                inner.dirty_tail_after_shrink = true;
+            }
+        }
+        res
     }
 
     /// Whether a layer's K or V buffer still holds more than
@@ -2548,9 +3465,14 @@ impl LayerKVPool {
         let inner = self.inner_read();
         let blocks = u64::from(inner.num_blocks);
         inner.layers.iter().any(|layer| {
-            layer
-                .planes()
-                .any(|(plane, buffer)| buffer.length() > bytes.of(plane).saturating_mul(blocks))
+            layer.planes().any(|(plane, buffer)| {
+                let expected = bytes.of(plane).saturating_mul(blocks);
+                #[cfg(not(target_os = "macos"))]
+                if buffer.has_reclaimable_vmm_tail(expected) {
+                    return true;
+                }
+                buffer.length() > expected
+            })
         })
     }
 
@@ -2569,6 +3491,35 @@ impl LayerKVPool {
     /// Hard ceiling on [`Self::num_blocks`], fixed at construction.
     pub fn max_num_blocks(&self) -> u32 {
         self.max_num_blocks
+    }
+
+    /// Whether every layer plane in this pool is backed by CUDA Virtual Memory
+    /// Management (VMM) and can grow/shrink in-place with zero transient copy
+    /// overhead. Always `false` on Metal or validation-only pools.
+    pub fn is_zero_copy_resizable(&self) -> bool {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let inner = self.inner_read();
+            !inner.layers.is_empty() && inner.layers.iter().all(CudaLayerPlanes::all_vmm)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            false
+        }
+    }
+
+    /// Whether any plane in this pool is backed by CUDA VMM (so physical
+    /// mappings round up to `mlx_cuda_kv_vmm_granularity()` per plane).
+    pub fn has_vmm_planes(&self) -> bool {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let inner = self.inner_read();
+            inner.layers.iter().any(CudaLayerPlanes::any_vmm)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            false
+        }
     }
 
     /// Monotonic counter bumped by every [`Self::grow_to`] or
@@ -2657,6 +3608,293 @@ impl LayerKVPool {
             .layers
             .iter()
             .fold(0u64, |total, layer| total.saturating_add(layer.length()))
+    }
+
+    /// Actual physically resident bytes currently mapped across all planes and
+    /// layers. For CUDA VMM planes, this returns the live `mapped_bytes`
+    /// (aligned up to `gran_min`, including any tail mappings retained by
+    /// surviving old views); for Metal and legacy CUDA planes, this equals
+    /// [`Self::total_bytes`].
+    pub fn resident_bytes(&self) -> u64 {
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.inner_read().layers.iter().fold(0u64, |total, layer| {
+                total.saturating_add(layer.resident_bytes())
+            })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.total_bytes()
+        }
+    }
+
+    /// Project the exact initial physically resident bytes for a pool of
+    /// `initial_blocks` (with VMM virtual reservation ceiling `max_blocks`)
+    /// using [`PageLayout::default()`].
+    ///
+    /// CUDA VMM is only enabled for growable pools (`max_blocks > initial_blocks`)
+    /// when CUDA VMM is supported (`mlx_cuda_kv_vmm_is_supported()`). For those
+    /// pools, each plane whose maximum size (`per_block * max_blocks`) meets
+    /// `gran_min` rounds its initial mapped size up to a multiple of `gran_min`;
+    /// fixed-capacity pools (`max_blocks == initial_blocks`), planes below
+    /// `gran_min`, and non-VMM / Metal pools contribute their exact logical
+    /// byte size.
+    pub fn projected_initial_resident_bytes(
+        config: &PagedAttentionConfig,
+        initial_blocks: u32,
+        max_blocks: u32,
+        cache_dtype: MetalDtype,
+    ) -> Result<u64, String> {
+        Self::projected_initial_resident_bytes_with_layout(
+            config,
+            initial_blocks,
+            max_blocks,
+            cache_dtype,
+            PageLayout::default(),
+        )
+    }
+
+    /// [`Self::projected_initial_resident_bytes`] with an explicit
+    /// [`PageLayout`] (including any index plane). CUDA VMM rounding applies
+    /// only to growable pools (`max_blocks > initial_blocks`).
+    pub fn projected_initial_resident_bytes_with_layout(
+        config: &PagedAttentionConfig,
+        initial_blocks: u32,
+        max_blocks: u32,
+        cache_dtype: MetalDtype,
+        layout: PageLayout,
+    ) -> Result<u64, String> {
+        #[cfg(not(target_os = "macos"))]
+        let (vmm_supported, gran_min) = {
+            // SAFETY: both FFI probes are `noexcept` and internally handle
+            // CUDA context initialization.
+            let supported = unsafe { mlx_sys::mlx_cuda_kv_vmm_is_supported() };
+            let gran = if supported {
+                unsafe { mlx_sys::mlx_cuda_kv_vmm_granularity() as u64 }
+            } else {
+                0
+            };
+            (supported, gran)
+        };
+        #[cfg(target_os = "macos")]
+        let (vmm_supported, gran_min) = (false, 0u64);
+        Self::projected_initial_resident_bytes_inner(
+            config,
+            initial_blocks,
+            max_blocks,
+            cache_dtype,
+            layout,
+            vmm_supported,
+            gran_min,
+        )
+    }
+
+    fn projected_initial_resident_bytes_inner(
+        config: &PagedAttentionConfig,
+        initial_blocks: u32,
+        max_blocks: u32,
+        cache_dtype: MetalDtype,
+        layout: PageLayout,
+        vmm_supported: bool,
+        gran_min: u64,
+    ) -> Result<u64, String> {
+        if max_blocks < initial_blocks {
+            return Err(format!(
+                "LayerKVPool::projected_initial_resident_bytes: max_blocks ({max_blocks}) \
+                 must be >= initial_blocks ({initial_blocks})"
+            ));
+        }
+        let bytes = Self::plane_bytes_for(config, cache_dtype, layout)?;
+        let plane_resident = |per_block: u64| -> Result<u64, String> {
+            if per_block == 0 {
+                return Ok(0);
+            }
+            let init_bytes = per_block
+                .checked_mul(u64::from(initial_blocks))
+                .ok_or_else(|| {
+                    format!(
+                        "LayerKVPool::projected_initial_resident_bytes: {per_block} x \
+                         {initial_blocks} overflows u64"
+                    )
+                })?;
+            let max_bytes = per_block
+                .checked_mul(u64::from(max_blocks))
+                .ok_or_else(|| {
+                    format!(
+                        "LayerKVPool::projected_initial_resident_bytes: {per_block} x \
+                         {max_blocks} overflows u64"
+                    )
+                })?;
+            if vmm_supported
+                && max_blocks > initial_blocks
+                && gran_min > 0
+                && max_bytes >= gran_min
+                && usize::try_from(max_bytes).is_ok()
+            {
+                Ok(align_up_u64(init_bytes, gran_min))
+            } else {
+                Ok(init_bytes)
+            }
+        };
+        let mut per_layer = 0u64;
+        per_layer = per_layer.saturating_add(plane_resident(bytes.key)?);
+        per_layer = per_layer.saturating_add(plane_resident(bytes.value)?);
+        if bytes.scale > 0 {
+            let scale_plane = plane_resident(bytes.scale)?;
+            per_layer = per_layer.saturating_add(scale_plane.saturating_mul(2));
+        }
+        if bytes.index > 0 {
+            per_layer = per_layer.saturating_add(plane_resident(bytes.index)?);
+        }
+        per_layer
+            .checked_mul(u64::from(config.num_layers))
+            .ok_or_else(|| {
+                format!(
+                    "LayerKVPool::projected_initial_resident_bytes: per_layer {per_layer} x {} \
+                     layers overflows u64",
+                    config.num_layers
+                )
+            })
+    }
+
+    /// Exact additional physical bytes a grow to `new_num_blocks` will map
+    /// across every plane and layer.
+    ///
+    /// For each CUDA VMM plane, this computes
+    /// `align_up(new_plane_bytes, gran_min).saturating_sub(current_mapped_bytes)`,
+    /// which charges the full physical chunk jump when crossing a `2 MiB`
+    /// mapping boundary and `0` when the target fits within existing mapped
+    /// slack or a retained old view. For non-VMM planes, this computes
+    /// `new_plane_bytes.saturating_sub(current_plane_bytes)`.
+    pub fn projected_grow_delta_bytes(&self, new_num_blocks: u32) -> Result<u64, String> {
+        let bytes = self.plane_bytes()?;
+        #[cfg(not(target_os = "macos"))]
+        {
+            let inner = self.inner_read();
+            let vmm_gran = unsafe { mlx_sys::mlx_cuda_kv_vmm_granularity() } as u64;
+            let mut total_delta = 0u64;
+            for layer in &inner.layers {
+                for (plane, arr) in layer.planes() {
+                    let new_plane_bytes = bytes
+                        .of(plane)
+                        .checked_mul(u64::from(new_num_blocks))
+                        .ok_or_else(|| {
+                            format!(
+                                "LayerKVPool::projected_grow_delta_bytes: {plane:?} size overflows \
+                                 u64 ({new_num_blocks} blocks)"
+                            )
+                        })?;
+                    total_delta = total_delta
+                        .saturating_add(arr.projected_grow_delta_bytes(new_plane_bytes, vmm_gran));
+                }
+            }
+            Ok(total_delta)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let inner = self.inner_read();
+            let mut total_delta = 0u64;
+            for layer in &inner.layers {
+                for (plane, buf) in layer.planes() {
+                    let new_plane_bytes = bytes
+                        .of(plane)
+                        .checked_mul(u64::from(new_num_blocks))
+                        .ok_or_else(|| {
+                            format!(
+                                "LayerKVPool::projected_grow_delta_bytes: {plane:?} size overflows \
+                                 u64 ({new_num_blocks} blocks)"
+                            )
+                        })?;
+                    total_delta =
+                        total_delta.saturating_add(new_plane_bytes.saturating_sub(buf.length()));
+                }
+            }
+            Ok(total_delta)
+        }
+    }
+
+    /// For a CUDA VMM pool, if shrinking to `desired_target_blocks` would not
+    /// cross any reclaimable VMM chunk boundary (and would not shrink any
+    /// legacy plane in a mixed pool), return the highest block count in
+    /// `min_legal_blocks..desired_target_blocks` that crosses at least one
+    /// unpinned VMM tail chunk boundary.
+    ///
+    /// Returns `desired_target_blocks` unchanged for non-VMM pools, when
+    /// `desired_target_blocks` already reclaims physical bytes, or when no
+    /// legal cut `>= min_legal_blocks` can cross a VMM chunk boundary.
+    pub fn vmm_reclaim_target_blocks(
+        &self,
+        desired_target_blocks: u32,
+        min_legal_blocks: u32,
+    ) -> u32 {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = min_legal_blocks;
+            desired_target_blocks
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if min_legal_blocks >= desired_target_blocks {
+                return desired_target_blocks;
+            }
+            let Ok(bytes) = self.plane_bytes() else {
+                return desired_target_blocks;
+            };
+            let inner = self.inner_read();
+            if !inner.layers.iter().any(CudaLayerPlanes::any_vmm) {
+                return desired_target_blocks;
+            }
+            let mut best_target: Option<u32> = None;
+            for layer in &inner.layers {
+                for (plane, arr) in layer.planes() {
+                    let per_block = bytes.of(plane);
+                    if per_block == 0 {
+                        continue;
+                    }
+                    let Some(desired_bytes) =
+                        per_block.checked_mul(u64::from(desired_target_blocks))
+                    else {
+                        continue;
+                    };
+                    match arr.storage {
+                        CudaPlaneStorage::Vmm {
+                            plane: vmm_plane, ..
+                        } => {
+                            // SAFETY: `vmm_plane` is a valid handle owned by `arr`
+                            // under the `inner` read lock.
+                            let cutoff_bytes = unsafe {
+                                mlx_sys::mlx_cuda_kv_vmm_plane_reclaimable_cutoff_bytes(vmm_plane)
+                                    as u64
+                            };
+                            if cutoff_bytes == 0 {
+                                continue;
+                            }
+                            if desired_bytes <= cutoff_bytes {
+                                // `desired_target_blocks` already crosses an unpinned
+                                // VMM chunk boundary.
+                                return desired_target_blocks;
+                            }
+                            let cutoff_blocks =
+                                u32::try_from(cutoff_bytes / per_block).unwrap_or(u32::MAX);
+                            if cutoff_blocks >= min_legal_blocks
+                                && cutoff_blocks < desired_target_blocks
+                            {
+                                best_target = Some(match best_target {
+                                    Some(prev) => prev.max(cutoff_blocks),
+                                    None => cutoff_blocks,
+                                });
+                            }
+                        }
+                        CudaPlaneStorage::Legacy { .. } => {
+                            if desired_bytes < arr.length() {
+                                return desired_target_blocks;
+                            }
+                        }
+                    }
+                }
+            }
+            best_target.unwrap_or(desired_target_blocks)
+        }
     }
 
     /// Bytes each layer's buffers occupy now, in layer order. Layers differ
@@ -4996,6 +6234,26 @@ impl LayerKVPool {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+impl Drop for LayerKVPool {
+    fn drop(&mut self) {
+        let had_layers = {
+            let inner = self
+                .inner
+                .get_mut()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let had = !inner.layers.is_empty();
+            // Drop every layer plane first so any legacy `cudaFreeAsync` calls
+            // are queued on `cuda_alloc_stream` before the flush barrier below.
+            inner.layers.clear();
+            had
+        };
+        if had_layers {
+            let _ = Self::sync_cuda_kv_allocs("LayerKVPool::drop");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5205,6 +6463,36 @@ mod tests {
                      observed {observed} > budget {budget}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn resize_batch_planner_staged_cap_bounds_large_layers_and_coalesces_small_ones() {
+        let cap = Some(256u128 << 20);
+        let replace_10 = [true; 10];
+
+        // Small layers (8 MiB -> 34 MiB): 7 layers fit inside the 256 MiB cap.
+        let small = [8u64 << 20; 10];
+        let small_batches = plan_resize_batches_with_cap(&small, 34u64 << 20, &replace_10, cap);
+        let small_lens: Vec<usize> = small_batches.iter().map(Vec::len).collect();
+        assert_eq!(small_lens, vec![7, 2, 1]);
+
+        // Medium layers (34 MiB -> 72 MiB): capped at 3 layers (216 MiB) per batch.
+        let med = [34u64 << 20; 10];
+        let med_batches = plan_resize_batches_with_cap(&med, 72u64 << 20, &replace_10, cap);
+        assert!(med_batches.iter().all(|b| b.len() <= 3));
+        assert_eq!(
+            med_batches.iter().flatten().copied().collect::<Vec<_>>(),
+            (0..10).collect::<Vec<_>>()
+        );
+
+        // Large layers (72 MiB -> 150 MiB, 150 -> 252 MiB, 252 -> 355 MiB):
+        // always makes progress with 1 layer per batch rather than staging 750+ MiB.
+        for (old_mib, new_mib) in [(72u64, 150u64), (150, 252), (252, 355)] {
+            let layers = [old_mib << 20; 10];
+            let batches = plan_resize_batches_with_cap(&layers, new_mib << 20, &replace_10, cap);
+            assert_eq!(batches.len(), 10);
+            assert!(batches.iter().all(|b| b.len() == 1));
         }
     }
 
@@ -9697,5 +10985,1075 @@ mod cuda_tests {
 
         unsafe { mlx_sys::mlx_clear_cache() };
         assert_eq!(unsafe { mlx_sys::mlx_cuda_kv_staging_bytes() }, 0);
+    }
+
+    #[test]
+    fn cuda_vmm_zero_copy_grow_shrink_slack_zeroing_and_partial_failure() {
+        let _serial = cuda_test_guard();
+        if !cuda() {
+            eprintln!(
+                "skipping cuda_vmm_zero_copy_grow_shrink_slack_zeroing_and_partial_failure: \
+                 CUDA unavailable"
+            );
+            return;
+        }
+        if !unsafe { mlx_sys::mlx_cuda_kv_vmm_is_supported() } {
+            eprintln!(
+                "skipping cuda_vmm_zero_copy_grow_shrink_slack_zeroing_and_partial_failure: \
+                 CUDA VMM unsupported or disabled"
+            );
+            return;
+        }
+        let gran = unsafe { mlx_sys::mlx_cuda_kv_vmm_granularity() } as u64;
+        assert!(gran > 0, "supported VMM must report positive granularity");
+
+        // 4 layers, block_size=32, num_kv_heads=4, head_size=256, BF16:
+        // 1 block per plane = 4 * 32 * 256 * 2 = 64 KiB.
+        // 16 blocks = 1 MiB/plane, 48 blocks = 3 MiB/plane, 64 blocks = 4 MiB/plane (>= 2 MiB).
+        let cfg = vllm_config(4, 32, 4, 256);
+        let max_blocks = ((gran.max(2 << 20) * 2) / (64 << 10)).max(64) as u32;
+        let pool = LayerKVPool::new(cfg, 16, max_blocks, MetalDtype::BFloat16).unwrap();
+        assert!(
+            pool.is_zero_copy_resizable(),
+            "pool with max_plane_bytes >= gran_min must activate CUDA VMM"
+        );
+        let unit = pool.layer_bytes_for(1).unwrap();
+        let (k_len, v_len) = pool.block_blob_bytes().unwrap();
+
+        // Seed blocks 0..16 with distinct patterns.
+        let seeds: Vec<_> = (0..16)
+            .map(|b| distinct_block(b, 4, k_len as usize, v_len as usize))
+            .collect();
+        let uploads: Vec<BlockUpload<'_>> = seeds
+            .iter()
+            .enumerate()
+            .map(|(b, p)| upload(b as u32, p))
+            .collect();
+        pool.write_blocks_all_layers(&uploads).unwrap();
+
+        // 1. Zero-copy grow 16 -> 48 (1 MiB -> 3 MiB per plane, crossing a 2 MiB chunk boundary).
+        let gen0 = pool.generation();
+        assert!(pool.grow_to(48).unwrap());
+        assert_eq!(pool.num_blocks(), 48);
+        assert_eq!(pool.generation(), gen0 + 1);
+        let (batches, _alloc_ms, copy_ms, _sync_ms, _oom) = pool.last_grow_stats();
+        assert_eq!(batches, 1, "VMM grow must execute in 1 batch");
+        assert_eq!(copy_ms, 0.0, "VMM grow must perform zero D2D copies");
+        for (b, seed) in seeds.iter().enumerate() {
+            assert_eq!(&pool.read_block_all_layers(b as u32).unwrap(), seed);
+        }
+        assert!(
+            all_zero_pool(&pool, 16..48),
+            "newly grown VMM blocks 16..48 (including slack) must be strictly zero"
+        );
+
+        // 2. Dirtied blocks in [16..48) (both < 2 MiB slack and >= 2 MiB chunk),
+        //    then shrink 48 -> 16 and re-grow 16 -> 48: slack AND remapped chunks
+        //    must BOTH be strictly zeroed!
+        let dirty: Vec<_> = (16..48)
+            .map(|b| distinct_block(100 + b, 4, k_len as usize, v_len as usize))
+            .collect();
+        let dirty_uploads: Vec<BlockUpload<'_>> = dirty
+            .iter()
+            .enumerate()
+            .map(|(i, p)| upload((16 + i) as u32, p))
+            .collect();
+        pool.write_blocks_all_layers(&dirty_uploads).unwrap();
+
+        assert!(pool.shrink_to(16).unwrap());
+        assert_eq!(pool.num_blocks(), 16);
+        assert_eq!(pool.generation(), gen0 + 2);
+        for (b, seed) in seeds.iter().enumerate() {
+            assert_eq!(&pool.read_block_all_layers(b as u32).unwrap(), seed);
+        }
+
+        assert!(pool.grow_to(48).unwrap());
+        assert_eq!(pool.num_blocks(), 48);
+        assert_eq!(pool.generation(), gen0 + 3);
+        for (b, seed) in seeds.iter().enumerate() {
+            assert_eq!(&pool.read_block_all_layers(b as u32).unwrap(), seed);
+        }
+        assert!(
+            all_zero_pool(&pool, 16..48),
+            "re-grown VMM blocks 16..48 must zero prior 2 MiB slack bytes too"
+        );
+
+        // 3. Partial grow failure via GROW_FAIL_AT_LAYER=2 on 48 -> 64 and clean retry.
+        GROW_FAIL_AT_LAYER.with(|c| c.set(Some(2)));
+        let failed = pool.grow_to(64);
+        GROW_FAIL_AT_LAYER.with(|c| c.set(None));
+        assert!(failed.is_err());
+        assert_eq!(pool.num_blocks(), 48);
+        assert_eq!(pool.generation(), gen0 + 4);
+        assert!(pool.shrink_pending());
+        assert_eq!(
+            pool.layer_bytes(),
+            vec![64 * unit, 64 * unit, 48 * unit, 48 * unit]
+        );
+        for (b, seed) in seeds.iter().enumerate() {
+            assert_eq!(&pool.read_block_all_layers(b as u32).unwrap(), seed);
+        }
+
+        assert!(pool.grow_to(64).unwrap());
+        assert_eq!(pool.num_blocks(), 64);
+        assert_eq!(pool.generation(), gen0 + 5);
+        assert!(!pool.shrink_pending());
+        assert!(all_zero_pool(&pool, 48..64));
+        for (b, seed) in seeds.iter().enumerate() {
+            assert_eq!(&pool.read_block_all_layers(b as u32).unwrap(), seed);
+        }
+    }
+
+    #[test]
+    fn cuda_vmm_surviving_views_pin_chunks_and_do_not_inflate_mlx_active_memory() {
+        let _serial = cuda_test_guard();
+        if !cuda() || !unsafe { mlx_sys::mlx_cuda_kv_vmm_is_supported() } {
+            eprintln!(
+                "skipping cuda_vmm_surviving_views_pin_chunks_and_do_not_inflate_mlx_active_memory: \
+                 CUDA VMM unavailable"
+            );
+            return;
+        }
+
+        let active_memory = || -> u64 {
+            let mut value = 0u64;
+            let rc = unsafe { mlx_sys::mlx_get_active_memory(&mut value) };
+            assert_eq!(rc, 0, "mlx_get_active_memory failed");
+            value
+        };
+
+        let gran = unsafe { mlx_sys::mlx_cuda_kv_vmm_granularity() } as u64;
+        let max_blocks = ((gran.max(2 << 20) * 3) / (64 << 10)).max(80) as u32;
+        let before = active_memory();
+
+        let pool = LayerKVPool::new(
+            vllm_config(2, 32, 4, 256),
+            64,
+            max_blocks,
+            MetalDtype::BFloat16,
+        )
+        .unwrap();
+        assert!(pool.is_zero_copy_resizable());
+        assert_eq!(
+            active_memory(),
+            before,
+            "VMM pool creation must not inflate mlx_get_active_memory()"
+        );
+
+        let pb = pool.plane_bytes().unwrap();
+        let (k_len, v_len) = pool.block_blob_bytes().unwrap();
+        let block0 = distinct_block(1, 2, k_len as usize, v_len as usize);
+        let block63 = distinct_block(63, 2, k_len as usize, v_len as usize);
+        pool.write_blocks_all_layers(&[upload(0, &block0), upload(63, &block63)])
+            .unwrap();
+
+        // Clone raw view at 64 blocks (4 MiB), then shrink pool to 16 blocks (1 MiB).
+        // `active_view_bytes` must keep tail chunks [2 MiB..4 MiB) mapped until `k_raw` drops.
+        let k_raw = pool.key_cache_array_raw(0).unwrap();
+        assert!(pool.shrink_to(16).unwrap());
+        assert_eq!(
+            active_memory(),
+            before,
+            "VMM shrink must not inflate mlx_get_active_memory()"
+        );
+
+        // Even after dropping the pool itself, `k_raw` must keep both block 0 and
+        // tail block 63 (in the 2..4 MiB chunk) readable without fault.
+        drop(pool);
+        assert_eq!(
+            d2h_plane_bytes(k_raw, 0, pb.key as usize),
+            &block0[0].0[..pb.key as usize]
+        );
+        assert_eq!(
+            d2h_plane_bytes(k_raw, 63 * pb.key as usize, pb.key as usize),
+            &block63[0].0[..pb.key as usize]
+        );
+
+        unsafe { mlx_sys::mlx_array_delete(k_raw) };
+        assert_eq!(
+            active_memory(),
+            before,
+            "dropping final VMM view must leave mlx_get_active_memory() unchanged"
+        );
+    }
+
+    #[test]
+    fn cuda_vmm_int8_mixed_planes_grow_and_shrink_preserve_data() {
+        let _serial = cuda_test_guard();
+        if !cuda() || !unsafe { mlx_sys::mlx_cuda_kv_vmm_is_supported() } {
+            eprintln!(
+                "skipping cuda_vmm_int8_mixed_planes_grow_and_shrink_preserve_data: \
+                 CUDA VMM unavailable"
+            );
+            return;
+        }
+
+        // Int8 pool where K/V max plane = 128 * 32 KiB = 4 MiB (VMM) while
+        // f32 scale max plane = 128 * 512 B = 64 KiB (< 2 MiB, Legacy).
+        let cfg = vllm_config(2, 32, 4, 256);
+        let pool = LayerKVPool::new(cfg, 32, 128, MetalDtype::Int8).unwrap();
+        let (k_len, v_len) = pool.block_blob_bytes().unwrap();
+        let seeds: Vec<_> = (0..4)
+            .map(|b| distinct_block(b, 2, k_len as usize, v_len as usize))
+            .collect();
+        let uploads: Vec<BlockUpload<'_>> = seeds
+            .iter()
+            .enumerate()
+            .map(|(b, p)| upload(b as u32, p))
+            .collect();
+        pool.write_blocks_all_layers(&uploads).unwrap();
+
+        // Grow 32 -> 96 (1 MiB -> 3 MiB K/V VMM, 16 KiB -> 48 KiB scales Legacy).
+        assert!(pool.grow_to(96).unwrap());
+        assert_eq!(pool.num_blocks(), 96);
+        for (b, seed) in seeds.iter().enumerate() {
+            assert_eq!(&pool.read_block_all_layers(b as u32).unwrap(), seed);
+        }
+        assert!(all_zero_pool(&pool, 32..96));
+
+        // Shrink 96 -> 16 and verify K, V, and scale planes all survive intact.
+        assert!(pool.shrink_to(16).unwrap());
+        assert_eq!(pool.num_blocks(), 16);
+        for (b, seed) in seeds.iter().enumerate() {
+            assert_eq!(&pool.read_block_all_layers(b as u32).unwrap(), seed);
+        }
+    }
+
+    #[test]
+    fn cuda_vmm_resident_bytes_and_projected_grow_delta_across_boundary() {
+        let _serial = cuda_test_guard();
+        if !cuda() || !unsafe { mlx_sys::mlx_cuda_kv_vmm_is_supported() } {
+            eprintln!(
+                "skipping cuda_vmm_resident_bytes_and_projected_grow_delta_across_boundary: \
+                 CUDA VMM unavailable"
+            );
+            return;
+        }
+        let gran = unsafe { mlx_sys::mlx_cuda_kv_vmm_granularity() } as u64;
+        assert!(gran > 0);
+
+        // 4 layers (8 planes: K+V * 4), block_size=32, num_kv_heads=4, head_size=256, BF16:
+        // 1 block per plane = 64 KiB.
+        // Pick `boundary_blocks = gran / 64 KiB` (32 blocks for 2 MiB gran) so each plane
+        // starts at EXACTLY 1 * gran physically mapped bytes.
+        let per_plane_block = 64u64 << 10;
+        assert_eq!(gran % per_plane_block, 0);
+        let boundary_blocks = (gran / per_plane_block) as u32;
+        let max_blocks = boundary_blocks * 2;
+        let cfg = vllm_config(4, 32, 4, 256);
+        let pool = LayerKVPool::new(cfg, boundary_blocks, max_blocks, MetalDtype::BFloat16)
+            .expect("vmm pool");
+        assert!(pool.is_zero_copy_resizable());
+        assert!(pool.has_vmm_planes());
+        assert_eq!(pool.total_bytes(), 8 * gran);
+        assert_eq!(pool.resident_bytes(), 8 * gran);
+
+        // Growing by 1 block crosses the `gran` boundary on all 8 planes:
+        // logical delta = 8 * 64 KiB = 512 KiB, physical delta = 8 * gran (16 MiB).
+        let logical_1blk_delta = 8 * per_plane_block;
+        let phys_1blk_delta = pool
+            .projected_grow_delta_bytes(boundary_blocks + 1)
+            .unwrap();
+        assert_eq!(phys_1blk_delta, 8 * gran);
+        assert!(phys_1blk_delta > logical_1blk_delta);
+
+        assert!(pool.grow_to(boundary_blocks + 1).unwrap());
+        assert_eq!(pool.resident_bytes(), 16 * gran);
+        assert_eq!(
+            pool.total_bytes(),
+            8 * gran + logical_1blk_delta,
+            "logical total_bytes stays exact while resident_bytes tracks mapped VMM chunks"
+        );
+
+        // Growing further within the already-mapped 2nd chunk maps 0 new physical bytes.
+        assert_eq!(
+            pool.projected_grow_delta_bytes(max_blocks).unwrap(),
+            0,
+            "grow within existing VMM chunk slack must project 0 delta"
+        );
+
+        // Hold an external raw view on layer 0's K plane at `boundary_blocks + 1`
+        // (2 * gran mapped), then shrink the pool to `boundary_blocks / 2`:
+        // 7 planes unmap down to 1 * gran, while layer 0's K stays at 2 * gran!
+        let k_raw = pool.key_cache_array_raw(0).unwrap();
+        assert!(pool.shrink_to(boundary_blocks / 2).unwrap());
+        assert_eq!(pool.resident_bytes(), 9 * gran);
+        assert_eq!(
+            pool.projected_grow_delta_bytes(boundary_blocks + 1)
+                .unwrap(),
+            7 * gran,
+            "retained old view on layer 0 K must reduce projected re-grow delta by 1 * gran"
+        );
+
+        // Drop the surviving old view: layer 0 K immediately unmaps tail chunk.
+        unsafe { mlx_sys::mlx_array_delete(k_raw) };
+        assert_eq!(pool.resident_bytes(), 8 * gran);
+        assert_eq!(
+            pool.projected_grow_delta_bytes(boundary_blocks + 1)
+                .unwrap(),
+            8 * gran
+        );
+    }
+
+    /// Regression test (Round 2 Finding 2): when a VMM `shrink_to` fails
+    /// partway (e.g. `64 -> 16` failing at layer 1, leaving `num_blocks == 16`
+    /// while layers `1..4` still hold dirty bytes in `16..64`), a subsequent
+    /// `grow_to(80)` (and `grow_to(64)` / `grow_to(32)`) MUST zero ALL stale
+    /// blocks `16..new_num_blocks` across ALL layers while preserving `0..16`.
+    #[test]
+    fn cuda_vmm_grow_after_partial_shrink_zeroes_stale_tail_bytes() {
+        let _serial = cuda_test_guard();
+        if !cuda() || !unsafe { mlx_sys::mlx_cuda_kv_vmm_is_supported() } {
+            eprintln!(
+                "skipping cuda_vmm_grow_after_partial_shrink_zeroes_stale_tail_bytes: \
+                 CUDA VMM unavailable"
+            );
+            return;
+        }
+        let gran = unsafe { mlx_sys::mlx_cuda_kv_vmm_granularity() } as u64;
+        assert!(gran > 0);
+
+        // 4 layers, block_size=32, num_kv_heads=4, head_size=256, BF16:
+        // 1 block/plane = 64 KiB, 64 blocks = 4 MiB/plane, 80 blocks = 5 MiB/plane.
+        let cfg = vllm_config(4, 32, 4, 256);
+        let max_blocks = ((gran.max(2 << 20) * 3) / (64 << 10)).max(80) as u32;
+        let pool = LayerKVPool::new(cfg, 64, max_blocks, MetalDtype::BFloat16).unwrap();
+        assert!(pool.is_zero_copy_resizable());
+        let (k_len, v_len) = pool.block_blob_bytes().unwrap();
+
+        let seeds: Vec<_> = (0..16)
+            .map(|b| distinct_block(b, 4, k_len as usize, v_len as usize))
+            .collect();
+        let seed_uploads: Vec<BlockUpload<'_>> = seeds
+            .iter()
+            .enumerate()
+            .map(|(b, p)| upload(b as u32, p))
+            .collect();
+        pool.write_blocks_all_layers(&seed_uploads).unwrap();
+
+        let dirty_tail = |pool: &LayerKVPool| {
+            let dirty: Vec<_> = (16..64)
+                .map(|b| distinct_block(200 + b, 4, k_len as usize, v_len as usize))
+                .collect();
+            let uploads: Vec<BlockUpload<'_>> = dirty
+                .iter()
+                .enumerate()
+                .map(|(i, p)| upload((16 + i) as u32, p))
+                .collect();
+            pool.write_blocks_all_layers(&uploads).unwrap();
+        };
+
+        // Case 1: partial shrink `64 -> 16` failing at layer 1, then grow `16 -> 80`.
+        dirty_tail(&pool);
+        SHRINK_FAIL_AT_LAYER.with(|c| c.set(Some(1)));
+        let failed = pool.shrink_to(16);
+        SHRINK_FAIL_AT_LAYER.with(|c| c.set(None));
+        assert!(failed.is_err());
+        assert_eq!(pool.num_blocks(), 16);
+        assert!(pool.shrink_pending());
+
+        assert!(pool.grow_to(80).unwrap());
+        assert_eq!(pool.num_blocks(), 80);
+        assert!(!pool.shrink_pending());
+        for (b, seed) in seeds.iter().enumerate() {
+            assert_eq!(&pool.read_block_all_layers(b as u32).unwrap(), seed);
+        }
+        assert!(
+            all_zero_pool(&pool, 16..80),
+            "grow_to(80) after partial shrink 64->16 must zero stale blocks 16..80 across all layers"
+        );
+
+        // Case 2: shrink to 64, dirty 16..64, fail `64 -> 16` at layer 1, then grow `16 -> 64`
+        // (same target size as untouched layers 1..3!).
+        assert!(pool.shrink_to(64).unwrap());
+        dirty_tail(&pool);
+        SHRINK_FAIL_AT_LAYER.with(|c| c.set(Some(1)));
+        assert!(pool.shrink_to(16).is_err());
+        SHRINK_FAIL_AT_LAYER.with(|c| c.set(None));
+        assert_eq!(pool.num_blocks(), 16);
+
+        assert!(pool.grow_to(64).unwrap());
+        assert_eq!(pool.num_blocks(), 64);
+        assert!(!pool.shrink_pending());
+        for (b, seed) in seeds.iter().enumerate() {
+            assert_eq!(&pool.read_block_all_layers(b as u32).unwrap(), seed);
+        }
+        assert!(
+            all_zero_pool(&pool, 16..64),
+            "grow_to(64) after partial shrink 64->16 must zero stale blocks 16..64 on untouched layers"
+        );
+
+        // Case 3: dirty 16..64, fail `64 -> 16` at layer 1, then grow `16 -> 32`
+        // (smaller than untouched layers 1..3's 64 blocks!).
+        dirty_tail(&pool);
+        SHRINK_FAIL_AT_LAYER.with(|c| c.set(Some(1)));
+        assert!(pool.shrink_to(16).is_err());
+        SHRINK_FAIL_AT_LAYER.with(|c| c.set(None));
+        assert_eq!(pool.num_blocks(), 16);
+
+        assert!(pool.grow_to(32).unwrap());
+        assert_eq!(pool.num_blocks(), 32);
+        assert!(!pool.shrink_pending());
+        for (b, seed) in seeds.iter().enumerate() {
+            assert_eq!(&pool.read_block_all_layers(b as u32).unwrap(), seed);
+        }
+        assert!(
+            all_zero_pool(&pool, 16..32),
+            "grow_to(32) after partial shrink 64->16 must zero stale blocks 16..32 on untouched layers"
+        );
+    }
+
+    /// Regression test (Round 2 Finding 3): in a mixed VMM+legacy CUDA pool
+    /// (large K/V planes >= 2 MiB on VMM + small index plane < 2 MiB on legacy
+    /// across 8 layers), growing or shrinking must flush each layer's legacy
+    /// replacement before allocating the next layer so simultaneous live+staged
+    /// bytes stay strictly within single-layer governor admission rather than
+    /// staging all 8 layers' legacy planes simultaneously.
+    #[test]
+    fn cuda_vmm_mixed_planes_grow_and_shrink_stay_within_single_layer_staging_budget() {
+        let _serial = cuda_test_guard();
+        if !cuda() || !unsafe { mlx_sys::mlx_cuda_kv_vmm_is_supported() } {
+            eprintln!(
+                "skipping cuda_vmm_mixed_planes_grow_and_shrink_stay_within_single_layer_staging_budget: \
+                 CUDA VMM unavailable"
+            );
+            return;
+        }
+
+        fn observe_resize<F: FnOnce() -> Result<bool, String>>(
+            f: F,
+        ) -> (Result<bool, String>, Vec<(u64, usize)>) {
+            RESIZE_BATCH_OBSERVER.with(|obs| *obs.borrow_mut() = Some(Vec::new()));
+            let res = f();
+            let log = RESIZE_BATCH_OBSERVER
+                .with(|obs| obs.borrow_mut().take())
+                .unwrap_or_default();
+            (res, log)
+        }
+
+        // 8 layers, block_size=32, num_kv_heads=2, head_size=256, BF16,
+        // with a 32x256 BF16 index plane:
+        //   K/V per block = 32 KiB -> max 96 blocks = 3 MiB (>= 2 MiB -> VMM)
+        //   Index per block = 16 KiB -> max 96 blocks = 1.5 MiB (< 2 MiB -> Legacy)
+        let cfg = vllm_config(8, 32, 2, 256);
+        let layout = PageLayout {
+            values_token_major: true,
+            keys_token_major: false,
+            index_rows: 32,
+            index_dimension: 256,
+        };
+        let pool = LayerKVPool::new_with_layout(cfg, 32, 96, MetalDtype::BFloat16, layout)
+            .expect("mixed VMM+legacy pool");
+        assert!(pool.has_vmm_planes(), "K/V planes must be VMM-backed");
+        assert!(
+            !pool.is_zero_copy_resizable(),
+            "small index plane (< 2 MiB) must stay legacy so pool is mixed VMM+legacy"
+        );
+
+        let old_layer_bytes = pool.layer_bytes();
+        let new_layer_bytes = pool.layer_bytes_for(96).unwrap();
+        let admitted_grow_peak =
+            sequential_resize_peak_bytes(&old_layer_bytes, new_layer_bytes, &[true; 8]) as u64;
+        // Naive all-layers legacy staging would hold 8 * (3+3 MiB VMM) + 8 * 0.5 MiB (old idx)
+        // + 8 * 1.5 MiB (staged idx) = 64.0 MiB > admitted_grow_peak (62.5 MiB)!
+        let pb = pool.plane_bytes().unwrap();
+        let naive_all_staged_peak = 8 * ((pb.key + pb.value) * 96 + pb.index * 32 + pb.index * 96);
+        assert!(
+            naive_all_staged_peak > admitted_grow_peak,
+            "test geometry must ensure all-layer staging ({naive_all_staged_peak}) exceeds single-layer admitted peak ({admitted_grow_peak})"
+        );
+
+        let (res, grow_log) = observe_resize(|| pool.grow_to(96));
+        assert!(res.unwrap());
+        assert_eq!(pool.num_blocks(), 96);
+        assert_eq!(
+            grow_log.len(),
+            8,
+            "mixed VMM+legacy grow must flush each layer's legacy plane individually (got {} flushes)",
+            grow_log.len()
+        );
+        assert!(
+            grow_log.iter().all(|&(_, layers)| layers == 1),
+            "every mixed grow flush must stage at most 1 layer of legacy planes (got {grow_log:?})"
+        );
+        let max_grow_live = grow_log.iter().map(|&(bytes, _)| bytes).max().unwrap();
+        assert!(
+            max_grow_live <= admitted_grow_peak,
+            "mixed VMM+legacy grow peak {max_grow_live} exceeded single-layer admitted peak {admitted_grow_peak}"
+        );
+
+        // Shrink 96 -> 32 must likewise flush 1 layer at a time within single-layer shrink peak.
+        let shrink_old_layers = pool.layer_bytes();
+        let shrink_new_layer = pool.layer_bytes_for(32).unwrap();
+        let admitted_shrink_peak =
+            sequential_resize_peak_bytes(&shrink_old_layers, shrink_new_layer, &[true; 8]) as u64;
+        let (res, shrink_log) = observe_resize(|| pool.shrink_to(32));
+        assert!(res.unwrap());
+        assert_eq!(pool.num_blocks(), 32);
+        assert_eq!(shrink_log.len(), 8);
+        assert!(
+            shrink_log.iter().all(|&(_, layers)| layers == 1),
+            "every mixed shrink flush must stage at most 1 layer of legacy planes (got {shrink_log:?})"
+        );
+        let max_shrink_live = shrink_log.iter().map(|&(bytes, _)| bytes).max().unwrap();
+        assert!(
+            max_shrink_live <= admitted_shrink_peak,
+            "mixed VMM+legacy shrink peak {max_shrink_live} exceeded single-layer shrink peak {admitted_shrink_peak}"
+        );
+    }
+
+    #[test]
+    fn projected_initial_resident_bytes_rounds_only_vmm_eligible_planes() {
+        let gran = 2u64 << 20; // 2 MiB
+        // 12 layers, 2 kv_heads, head_dim 256, block_size 32, BF16 + 8x128 index:
+        // K = 32 KiB/block, V = 32 KiB/block, Index = 2 KiB/block.
+        let cfg = PagedAttentionConfig {
+            block_size: 32,
+            num_kv_heads: 2,
+            head_size: 256,
+            num_layers: 12,
+            gpu_memory_mb: 256,
+            max_seq_len: Some(65_536),
+            max_batch_size: Some(4),
+        };
+        let layout = PageLayout {
+            values_token_major: true,
+            keys_token_major: false,
+            index_rows: 8,
+            index_dimension: 128,
+        };
+        let logical_96 = 12u64 * 96 * (32_768 + 32_768 + 2_048);
+
+        // Non-VMM: exact logical bytes.
+        assert_eq!(
+            LayerKVPool::projected_initial_resident_bytes_inner(
+                &cfg,
+                96,
+                2080,
+                MetalDtype::BFloat16,
+                layout,
+                false,
+                gran,
+            )
+            .unwrap(),
+            logical_96
+        );
+
+        // VMM with max_blocks=2080: K/V max = 65 MiB >= 2 MiB, Index max = 4.06 MiB >= 2 MiB.
+        // At 96 blocks: K=3 MiB->4 MiB, V=3 MiB->4 MiB, Index=192 KiB->2 MiB => 10 MiB/layer * 12 = 120 MiB.
+        assert_eq!(
+            LayerKVPool::projected_initial_resident_bytes_inner(
+                &cfg,
+                96,
+                2080,
+                MetalDtype::BFloat16,
+                layout,
+                true,
+                gran,
+            )
+            .unwrap(),
+            12 * (4 * (1 << 20) + 4 * (1 << 20) + 2 * (1 << 20))
+        );
+
+        // VMM with max_blocks=512: K/V max = 16 MiB >= 2 MiB (VMM), Index max = 1 MiB < 2 MiB (legacy!).
+        // At 96 blocks: K=4 MiB, V=4 MiB, Index=192 KiB (unrounded!).
+        assert_eq!(
+            LayerKVPool::projected_initial_resident_bytes_inner(
+                &cfg,
+                96,
+                512,
+                MetalDtype::BFloat16,
+                layout,
+                true,
+                gran,
+            )
+            .unwrap(),
+            12 * (4 * (1 << 20) + 4 * (1 << 20) + 96 * 2_048)
+        );
+
+        // Fixed-capacity pool (initial_blocks == max_blocks): CUDA VMM is skipped
+        // even when VMM is supported and plane sizes meet gran_min (K/V = 3 MiB >= 2 MiB),
+        // returning exact logical bytes with zero VMM rounding overhead.
+        assert_eq!(
+            LayerKVPool::projected_initial_resident_bytes_inner(
+                &cfg,
+                96,
+                96,
+                MetalDtype::BFloat16,
+                layout,
+                true,
+                gran,
+            )
+            .unwrap(),
+            logical_96
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn cuda_fixed_capacity_pool_skips_vmm_and_matches_logical_bytes() {
+        let _serial = cuda_test_guard();
+        if !cuda() || !unsafe { mlx_sys::mlx_cuda_kv_vmm_is_supported() } {
+            return;
+        }
+        let gran = unsafe { mlx_sys::mlx_cuda_kv_vmm_granularity() } as u64;
+        assert!(gran > 0);
+        // 2 kv_heads, head_dim 256, block_size 32, BF16 => K = V = 32 KiB/block.
+        // Pick num_blocks == max_num_blocks so K/V planes are >= gran and not
+        // aligned to gran (e.g. 96 blocks => 3 MiB when gran == 2 MiB).
+        let per_block_plane = 32u64 << 10;
+        let target_plane_bytes = gran.saturating_add((gran / 2).max(per_block_plane));
+        let num_blocks = u32::try_from(target_plane_bytes / per_block_plane).unwrap();
+        assert!(u64::from(num_blocks) * per_block_plane >= gran);
+        assert_ne!((u64::from(num_blocks) * per_block_plane) % gran, 0);
+
+        let cfg = PagedAttentionConfig {
+            block_size: 32,
+            num_kv_heads: 2,
+            head_size: 256,
+            num_layers: 4,
+            gpu_memory_mb: 256,
+            max_seq_len: Some(65_536),
+            max_batch_size: Some(4),
+        };
+        let layout = PageLayout {
+            values_token_major: true,
+            keys_token_major: false,
+            index_rows: 8,
+            index_dimension: 128,
+        };
+        let projected = LayerKVPool::projected_initial_resident_bytes_with_layout(
+            &cfg,
+            num_blocks,
+            num_blocks,
+            MetalDtype::BFloat16,
+            layout,
+        )
+        .expect("projection");
+        let pool =
+            LayerKVPool::new_with_layout(cfg, num_blocks, num_blocks, MetalDtype::BFloat16, layout)
+                .expect("live fixed-capacity pool");
+        assert_eq!(
+            pool.resident_bytes(),
+            pool.total_bytes(),
+            "fixed-capacity CUDA pool must allocate exact logical bytes without VMM rounding"
+        );
+        assert_eq!(
+            projected,
+            pool.resident_bytes(),
+            "projected initial resident bytes must match fixed-capacity pool.resident_bytes()"
+        );
+        assert!(
+            !pool
+                .inner_read()
+                .layers
+                .iter()
+                .any(CudaLayerPlanes::any_vmm),
+            "fixed-capacity CUDA pool must not use VMM-backed planes"
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn cuda_projected_initial_resident_bytes_matches_live_pool() {
+        if !unsafe { mlx_sys::mlx_cuda_kv_vmm_is_supported() } {
+            return;
+        }
+        let cfg = PagedAttentionConfig {
+            block_size: 32,
+            num_kv_heads: 2,
+            head_size: 256,
+            num_layers: 4,
+            gpu_memory_mb: 256,
+            max_seq_len: Some(65_536),
+            max_batch_size: Some(4),
+        };
+        let layout = PageLayout {
+            values_token_major: true,
+            keys_token_major: false,
+            index_rows: 8,
+            index_dimension: 128,
+        };
+        // Both K/V (max=65 MiB) and Index (max=4.06 MiB) are VMM-eligible; initial=96 is unaligned.
+        let projected = LayerKVPool::projected_initial_resident_bytes_with_layout(
+            &cfg,
+            96,
+            2080,
+            MetalDtype::BFloat16,
+            layout,
+        )
+        .expect("projection");
+        let pool = LayerKVPool::new_with_layout(cfg, 96, 2080, MetalDtype::BFloat16, layout)
+            .expect("live pool");
+        assert_eq!(
+            projected,
+            pool.resident_bytes(),
+            "projected initial resident bytes must match actual CUDA VMM pool.resident_bytes()"
+        );
+        assert!(
+            projected > pool.total_bytes(),
+            "unaligned 96-block VMM pool must exceed logical total_bytes()"
+        );
+    }
+
+    /// Regression test (Round 6 Finding 1): if `sync_cuda_kv_allocs` fails
+    /// after all VMM views resize during `grow_to`, the failure must latch so
+    /// a same-size retry cannot skip the already-sized planes and publish
+    /// unconfirmed pages without re-zeroing `[old_num_blocks .. target)` and
+    /// confirming a successful allocation-stream sync.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn cuda_vmm_failed_alloc_sync_latches_dirty_tail_until_retry_sync_succeeds() {
+        struct ResetAllocSyncFail;
+        impl Drop for ResetAllocSyncFail {
+            fn drop(&mut self) {
+                FAIL_CUDA_ALLOC_SYNC.with(|c| c.set(false));
+            }
+        }
+
+        let _serial = cuda_test_guard();
+        if !cuda() || !unsafe { mlx_sys::mlx_cuda_kv_vmm_is_supported() } {
+            eprintln!(
+                "skipping cuda_vmm_failed_alloc_sync_latches_dirty_tail_until_retry_sync_succeeds: \
+                 CUDA VMM unavailable"
+            );
+            return;
+        }
+        let gran = unsafe { mlx_sys::mlx_cuda_kv_vmm_granularity() } as u64;
+        assert!(gran > 0);
+
+        let cfg = vllm_config(4, 32, 4, 256);
+        let max_blocks = ((gran.max(2 << 20) * 2) / (64 << 10)).max(64) as u32;
+        let pool = LayerKVPool::new(cfg, 16, max_blocks, MetalDtype::BFloat16).unwrap();
+        assert!(pool.is_zero_copy_resizable());
+        let unit = pool.layer_bytes_for(1).unwrap();
+        let (k_len, v_len) = pool.block_blob_bytes().unwrap();
+
+        let seeds: Vec<_> = (0..16)
+            .map(|b| distinct_block(b, 4, k_len as usize, v_len as usize))
+            .collect();
+        let uploads: Vec<BlockUpload<'_>> = seeds
+            .iter()
+            .enumerate()
+            .map(|(b, p)| upload(b as u32, p))
+            .collect();
+        pool.write_blocks_all_layers(&uploads).unwrap();
+
+        let gen0 = pool.generation();
+        let _reset = ResetAllocSyncFail;
+
+        // 1. Fail the final allocation-stream sync after all VMM views resize 16 -> 48.
+        FAIL_CUDA_ALLOC_SYNC.with(|c| c.set(true));
+        let err1 = pool.grow_to(48);
+        assert!(
+            err1.is_err(),
+            "grow_to must fail when sync_cuda_kv_allocs fails"
+        );
+        assert_eq!(pool.num_blocks(), 16, "num_blocks must remain unchanged");
+        assert_eq!(pool.generation(), gen0 + 1);
+        assert!(pool.shrink_pending());
+        assert_eq!(
+            pool.layer_bytes(),
+            vec![48 * unit; 4],
+            "all VMM views are already resized to target shape before sync failed"
+        );
+        assert_eq!(pool.last_grow_stats().0, 1);
+
+        // 2. Retry same-size grow_to(48) while sync still fails: must NOT skip
+        //    planes or publish 48 blocks.
+        let err2 = pool.grow_to(48);
+        assert!(
+            err2.is_err(),
+            "same-size retry must still fail while sync_cuda_kv_allocs fails"
+        );
+        assert_eq!(
+            pool.num_blocks(),
+            16,
+            "same-size retry must not publish unconfirmed blocks"
+        );
+        assert_eq!(
+            pool.generation(),
+            gen0 + 2,
+            "retry must re-process and re-zero all planes instead of skipping"
+        );
+        assert_eq!(pool.last_grow_stats().0, 1);
+
+        // 3. Clear injected sync failure and retry same-size grow_to(48): must
+        //    re-zero [16..48), confirm sync, and publish 48 blocks.
+        FAIL_CUDA_ALLOC_SYNC.with(|c| c.set(false));
+        assert!(pool.grow_to(48).unwrap());
+        assert_eq!(pool.num_blocks(), 48);
+        assert_eq!(pool.generation(), gen0 + 3);
+        assert!(!pool.shrink_pending());
+        assert_eq!(pool.last_grow_stats().0, 1);
+        for (b, seed) in seeds.iter().enumerate() {
+            assert_eq!(&pool.read_block_all_layers(b as u32).unwrap(), seed);
+        }
+        assert!(
+            all_zero_pool(&pool, 16..48),
+            "tail blocks 16..48 must be strictly zero after retry succeeds"
+        );
+    }
+
+    /// Regression test (Round 7 Finding 1): failed pre-unmap alloc-stream syncs
+    /// and failed `cuMemUnmap` calls in `reclaim_tail_locked` /
+    /// `rollback_chunks_locked` must leave the chunk in `chunks` and keep
+    /// `mapped_bytes` accurate (never reporting fake reclaimed bytes or losing
+    /// chunk handles), and recover cleanly once the fault clears.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn cuda_vmm_failed_unmap_or_sync_preserves_mapped_bytes_and_recovers() {
+        struct ResetVmmFault;
+        impl Drop for ResetVmmFault {
+            fn drop(&mut self) {
+                unsafe { mlx_sys::mlx_cuda_kv_vmm_set_fault_for_test(0) };
+            }
+        }
+
+        let _serial = cuda_test_guard();
+        if !cuda() || !unsafe { mlx_sys::mlx_cuda_kv_vmm_is_supported() } {
+            eprintln!(
+                "skipping cuda_vmm_failed_unmap_or_sync_preserves_mapped_bytes_and_recovers: \
+                 CUDA VMM unavailable"
+            );
+            return;
+        }
+        let gran = unsafe { mlx_sys::mlx_cuda_kv_vmm_granularity() };
+        assert!(gran > 0);
+        assert_eq!(gran % 2, 0);
+        let _reset = ResetVmmFault;
+
+        // BF16 (`dtype_code = 3`, 2 bytes/elem): 1 chunk = `gran / 2` elements.
+        let elems_per_gran = (gran / 2) as i64;
+        let shape_1 = [elems_per_gran];
+        let shape_2 = [elems_per_gran * 2];
+        let max_bytes = gran * 3;
+
+        let mut view: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+        let plane = unsafe {
+            mlx_sys::mlx_cuda_kv_vmm_plane_create(
+                shape_1.as_ptr(),
+                shape_1.len(),
+                3,
+                max_bytes,
+                &mut view,
+            )
+        };
+        assert!(!plane.is_null() && !view.is_null());
+        assert_eq!(
+            unsafe { mlx_sys::mlx_cuda_kv_vmm_plane_mapped_bytes(plane) },
+            gran
+        );
+
+        // 1. Pre-unmap alloc-stream sync failure (`fault = 1`):
+        //    Grow 1*gran -> 2*gran (queues `cudaMemsetAsync`, setting `kv_alloc_pending = true`),
+        //    then shrink 2*gran -> 1*gran with fault = 1.
+        let mut oom_retries = 0u32;
+        let view_2 = unsafe {
+            mlx_sys::mlx_cuda_kv_vmm_plane_resize(
+                plane,
+                shape_2.as_ptr(),
+                shape_2.len(),
+                3,
+                gran,
+                &mut oom_retries,
+            )
+        };
+        assert!(!view_2.is_null());
+        unsafe { mlx_sys::mlx_array_delete(view) };
+        view = view_2;
+        assert_eq!(
+            unsafe { mlx_sys::mlx_cuda_kv_vmm_plane_mapped_bytes(plane) },
+            2 * gran
+        );
+
+        unsafe { mlx_sys::mlx_cuda_kv_vmm_set_fault_for_test(1) };
+        let view_1_sync_fail = unsafe {
+            mlx_sys::mlx_cuda_kv_vmm_plane_resize(
+                plane,
+                shape_1.as_ptr(),
+                shape_1.len(),
+                3,
+                gran,
+                &mut oom_retries,
+            )
+        };
+        assert!(!view_1_sync_fail.is_null());
+        unsafe { mlx_sys::mlx_array_delete(view) };
+        view = view_1_sync_fail;
+        assert_eq!(
+            unsafe { mlx_sys::mlx_cuda_kv_vmm_plane_mapped_bytes(plane) },
+            2 * gran,
+            "failed pre-unmap alloc stream sync must not unmap or decrement mapped_bytes"
+        );
+
+        // Clear fault and retry same-size resize -> must sync, unmap chunk 2, and drop to 1*gran.
+        unsafe { mlx_sys::mlx_cuda_kv_vmm_set_fault_for_test(0) };
+        let view_1_retry = unsafe {
+            mlx_sys::mlx_cuda_kv_vmm_plane_resize(
+                plane,
+                shape_1.as_ptr(),
+                shape_1.len(),
+                3,
+                gran,
+                &mut oom_retries,
+            )
+        };
+        assert!(!view_1_retry.is_null());
+        unsafe { mlx_sys::mlx_array_delete(view) };
+        view = view_1_retry;
+        assert_eq!(
+            unsafe { mlx_sys::mlx_cuda_kv_vmm_plane_mapped_bytes(plane) },
+            gran,
+            "clearing sync fault and retrying must reclaim the retained tail chunk"
+        );
+
+        // 2. `cuMemUnmap` failure (`fault = 2`) in `reclaim_tail_locked`:
+        let view_2b = unsafe {
+            mlx_sys::mlx_cuda_kv_vmm_plane_resize(
+                plane,
+                shape_2.as_ptr(),
+                shape_2.len(),
+                3,
+                gran,
+                &mut oom_retries,
+            )
+        };
+        assert!(!view_2b.is_null());
+        unsafe { mlx_sys::mlx_array_delete(view) };
+        view = view_2b;
+        assert_eq!(
+            unsafe { mlx_sys::mlx_cuda_kv_vmm_plane_mapped_bytes(plane) },
+            2 * gran
+        );
+
+        unsafe { mlx_sys::mlx_cuda_kv_vmm_set_fault_for_test(2) };
+        let view_1_unmap_fail = unsafe {
+            mlx_sys::mlx_cuda_kv_vmm_plane_resize(
+                plane,
+                shape_1.as_ptr(),
+                shape_1.len(),
+                3,
+                gran,
+                &mut oom_retries,
+            )
+        };
+        assert!(!view_1_unmap_fail.is_null());
+        unsafe { mlx_sys::mlx_array_delete(view) };
+        view = view_1_unmap_fail;
+        assert_eq!(
+            unsafe { mlx_sys::mlx_cuda_kv_vmm_plane_mapped_bytes(plane) },
+            2 * gran,
+            "failed cuMemUnmap must preserve chunk and mapped_bytes"
+        );
+
+        // Growing back to 2*gran while chunk 2 is still mapped must reuse the existing mapping
+        // cleanly instead of colliding with `cuMemMap` on an already-mapped VA.
+        unsafe { mlx_sys::mlx_cuda_kv_vmm_set_fault_for_test(0) };
+        let view_2_regrow = unsafe {
+            mlx_sys::mlx_cuda_kv_vmm_plane_resize(
+                plane,
+                shape_2.as_ptr(),
+                shape_2.len(),
+                3,
+                gran,
+                &mut oom_retries,
+            )
+        };
+        assert!(
+            !view_2_regrow.is_null(),
+            "regrowing after failed cuMemUnmap must reuse retained mapped chunk cleanly"
+        );
+        unsafe { mlx_sys::mlx_array_delete(view) };
+        view = view_2_regrow;
+        assert_eq!(
+            unsafe { mlx_sys::mlx_cuda_kv_vmm_plane_mapped_bytes(plane) },
+            2 * gran
+        );
+
+        // Shrink back to 1*gran with fault cleared -> unmaps cleanly.
+        let view_1_clean = unsafe {
+            mlx_sys::mlx_cuda_kv_vmm_plane_resize(
+                plane,
+                shape_1.as_ptr(),
+                shape_1.len(),
+                3,
+                gran,
+                &mut oom_retries,
+            )
+        };
+        assert!(!view_1_clean.is_null());
+        unsafe { mlx_sys::mlx_array_delete(view) };
+        view = view_1_clean;
+        assert_eq!(
+            unsafe { mlx_sys::mlx_cuda_kv_vmm_plane_mapped_bytes(plane) },
+            gran
+        );
+
+        // 3. `rollback_chunks_locked` when `cuMemSetAccess` + `cuMemUnmap` both fail (`fault = 2 | 4`):
+        //    Resize must fail (null), `mapped_bytes` must stay at 2*gran (matching real VA),
+        //    and clearing faults must allow growing to 2*gran (re-applying `cuMemSetAccess`)
+        //    and shrinking back to 1*gran cleanly.
+        unsafe { mlx_sys::mlx_cuda_kv_vmm_set_fault_for_test(2 | 4) };
+        let view_2_rollback_fail = unsafe {
+            mlx_sys::mlx_cuda_kv_vmm_plane_resize(
+                plane,
+                shape_2.as_ptr(),
+                shape_2.len(),
+                3,
+                gran,
+                &mut oom_retries,
+            )
+        };
+        assert!(
+            view_2_rollback_fail.is_null(),
+            "grow must fail when cuMemSetAccess fails"
+        );
+        assert_eq!(
+            unsafe { mlx_sys::mlx_cuda_kv_vmm_plane_mapped_bytes(plane) },
+            2 * gran,
+            "failed rollback cuMemUnmap must keep chunk and mapped_bytes matching actual VA"
+        );
+
+        unsafe { mlx_sys::mlx_cuda_kv_vmm_set_fault_for_test(0) };
+        let view_2_recovered = unsafe {
+            mlx_sys::mlx_cuda_kv_vmm_plane_resize(
+                plane,
+                shape_2.as_ptr(),
+                shape_2.len(),
+                3,
+                gran,
+                &mut oom_retries,
+            )
+        };
+        assert!(
+            !view_2_recovered.is_null(),
+            "clearing faults must re-apply cuMemSetAccess on retained rollback chunk and succeed"
+        );
+        unsafe { mlx_sys::mlx_array_delete(view) };
+        view = view_2_recovered;
+        assert_eq!(
+            unsafe { mlx_sys::mlx_cuda_kv_vmm_plane_mapped_bytes(plane) },
+            2 * gran
+        );
+
+        let view_1_final = unsafe {
+            mlx_sys::mlx_cuda_kv_vmm_plane_resize(
+                plane,
+                shape_1.as_ptr(),
+                shape_1.len(),
+                3,
+                gran,
+                &mut oom_retries,
+            )
+        };
+        assert!(!view_1_final.is_null());
+        unsafe { mlx_sys::mlx_array_delete(view) };
+        unsafe { mlx_sys::mlx_array_delete(view_1_final) };
+        assert_eq!(
+            unsafe { mlx_sys::mlx_cuda_kv_vmm_plane_mapped_bytes(plane) },
+            gran
+        );
+        unsafe { mlx_sys::mlx_cuda_kv_vmm_plane_destroy(plane) };
     }
 }

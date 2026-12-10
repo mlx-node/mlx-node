@@ -11,6 +11,7 @@
 #include "cuda/inkling2/common.h"
 
 #ifdef MLX_NODE_CUDA_ENABLED
+#include "cuda/cuda_workspace_registry.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -430,6 +431,25 @@ inline Inkling2MoePrefillWorkspace& get_prefill_workspace(
   static std::mutex map_mu;
   static auto* map =
       new std::unordered_map<uint64_t, Inkling2MoePrefillWorkspace>();
+  static const bool registered = []() {
+    mlx_cuda_register_workspace_cleaner([]() {
+      std::vector<Inkling2MoePrefillWorkspace*> entries;
+      {
+        std::lock_guard<std::mutex> lk(map_mu);
+        entries.reserve(map->size());
+        for (auto& kv : *map) {
+          entries.push_back(&kv.second);
+        }
+      }
+      for (auto* ws : entries) {
+        std::lock_guard<std::mutex> lk(ws->mu);
+        ++ws->use_gen;
+        ws->reset_locked();
+      }
+    });
+    return true;
+  }();
+  (void)registered;
   const uint64_t key =
       (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 32) |
       static_cast<uint32_t>(stream_idx);
@@ -1202,6 +1222,29 @@ class Inkling2MoeCuda final : public Primitive {
     const array& tile_end = *tend_ref;
     const array& num_tiles = *nt_ref;
     const array& down_out = *dn_ref;
+    encoder.add_temporary(logits);
+    encoder.add_temporary(expert_ids);
+    encoder.add_temporary(gamma);
+    encoder.add_temporary(sorted_pairs);
+    encoder.add_temporary(inv_perm);
+    encoder.add_temporary(tile_expert);
+    encoder.add_temporary(tile_begin);
+    encoder.add_temporary(tile_end);
+    encoder.add_temporary(num_tiles);
+    encoder.add_temporary(down_out);
+    if (mo_ref) encoder.add_temporary(*mo_ref);
+    if (m_bf16_ref) encoder.add_temporary(*m_bf16_ref);
+    if (m_qfp4_ref) { encoder.add_temporary(*m_qfp4_ref); encoder.add_temporary(*m_sfp4_ref); }
+    if (m_invg_ref) encoder.add_temporary(*m_invg_ref);
+    if (m_q8_ref) { encoder.add_temporary(*m_q8_ref); encoder.add_temporary(*m_sc32_ref); }
+    if (m_sum32_ref) encoder.add_temporary(*m_sum32_ref);
+    if (x_qfp4_ref) {
+      encoder.add_temporary(*x_qfp4_ref);
+      encoder.add_temporary(*x_sfp4_ref);
+      encoder.add_temporary(*x_invg_ref);
+    }
+    if (x_q8_ref) { encoder.add_temporary(*x_q8_ref); encoder.add_temporary(*x_sc32_ref); }
+    if (x_aux32_ref) encoder.add_temporary(*x_aux32_ref);
 
     auto mark_ws_released = [&]() {
       // Mark every touched workspace buffer as an output on the final kernel so

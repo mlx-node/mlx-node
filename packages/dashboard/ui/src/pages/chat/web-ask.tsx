@@ -35,7 +35,7 @@ const W = GMAIL.webAsk;
  * A press that allows counts only from a trusted user event, once `shown` has been on screen for {@link CARD_ARM_MS}.
  * A new `shown` (other text, the other step) starts the clock again.
  */
-function useArmedFor(shown: string): (event: MouseEvent) => boolean {
+export function useArmedFor(shown: string): (event: MouseEvent) => boolean {
   const shownAt = useRef<number | null>(null);
   useLayoutEffect(() => {
     shownAt.current = performance.now();

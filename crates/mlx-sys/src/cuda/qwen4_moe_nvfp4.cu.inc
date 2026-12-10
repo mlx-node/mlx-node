@@ -12,12 +12,12 @@ R"cuda(
 //      - q4nv_m1_gate_up_swiglu: 2-row/warp ld.cs.u4 + HW PTX FP4/FP8 cvt
 //      - q4nv_m1_down_combine:   fused down + top_w*d_outer + optional shared_out
 //                                (ld.cs.u2 = 16 FP4/lane -> 100% lane util on I=512!)
-//   2. M in 2..=16 (DFlash2 Verify Tree & Multi-Lane Decode):
+//   2. M in 2..=32 (DFlash2 Verify Tree & Multi-Lane Decode):
 //      - q4nv_plan_few:          1-CTA expert grouping (reads each unique expert ONCE!)
 //      - q4nv_few_gate_up_mma:   grouped BF16-TC m16n8k16 SwiGLU
 //      - q4nv_few_down_mma:      grouped BF16-TC m16n8k16 Down
 //      - q4nv_combine:           zero-atomic FP32 weighted sum + optional shared_out
-//   3. M > 16 (Prefill):
+//   3. M > 32 (Prefill):
 //      - q4nv_route_sort_prefill: LPT 2-bucket sort (BM=128 hot, BM=32 cold)
 //      - On Blackwell (sm_120a/sm_121a):
 //        - q4nv_quant_bf16_to_nvfp4: dynamic per-row BF16->NVFP4 (row_g=2688/amax)
@@ -601,7 +601,7 @@ __global__ __launch_bounds__(128, 8) void q4nv_m1_down_combine(
 )cuda"
 R"cuda(
 // ============================================================================
-// REGIME 2: M in 2..=16 (DFlash2 Verify Tree & Multi-Lane Decode)
+// REGIME 2: M in 2..=32 (DFlash2 Verify Tree & Multi-Lane Decode)
 //   2A. q4nv_plan_few: 1-CTA parallel 8-warp prefix-scan expert grouping
 //   2B. q4nv_few_gate_up_mma: Persistent 1D BN=64 BK=64 2-stage cp.async BF16-TC
 //   2C. q4nv_few_down_mma:    Persistent 1D BN=64 BK=64 2-stage cp.async BF16-TC
@@ -724,7 +724,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void q4nv_plan_few(
 
 )cuda"
 R"cuda(
-// Persistent 1D BN=64 BK=64 2-stage cp.async BF16-TC Gate+Up SwiGLU for M in 2..=16.
+// Persistent 1D BN=64 BK=64 2-stage cp.async BF16-TC Gate+Up SwiGLU for M in 2..=32.
 // 4 warps x 16 rows/warp (no K-split, 0 s_red SMEM, 0 K-reduce barriers, exact BF16 x).
 // Grid: dim3(nv_persistent_grid, 1, 1), Block: dim3(32, 4, 1).
 extern "C" __global__ __launch_bounds__(128, 5) void q4nv_few_gate_up_mma(
@@ -1017,7 +1017,7 @@ extern "C" __global__ __launch_bounds__(128, 5) void q4nv_few_gate_up_mma(
 
 )cuda"
 R"cuda(
-// Persistent 1D BN=64 BK=64 2-stage cp.async BF16-TC Down projection for M in 2..=16.
+// Persistent 1D BN=64 BK=64 2-stage cp.async BF16-TC Down projection for M in 2..=32.
 // Folds d_outer[e]; 4 warps x 16 rows/warp (no K-split, 0 s_red SMEM, exact BF16 mid).
 // Grid: dim3(nv_persistent_grid, 1, 1), Block: dim3(32, 4, 1).
 extern "C" __global__ __launch_bounds__(128, 6) void q4nv_few_down_mma(
@@ -1299,7 +1299,7 @@ __global__ __launch_bounds__(256, 4) void q4nv_combine(
 )cuda"
 R"cuda(
 // ============================================================================
-// REGIME 3: M > 16 (Prefill — Blackwell sm_120a/sm_121a Native m16n8k64 FP4xFP4
+// REGIME 3: M > 32 (Prefill — Blackwell sm_120a/sm_121a Native m16n8k64 FP4xFP4
 //           + Pre-Blackwell BF16-TC fallback)
 // ============================================================================
 

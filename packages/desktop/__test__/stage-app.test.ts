@@ -37,7 +37,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
 import { loadManifest, readBundleFile, readChatSkill } from '../../dashboard/src/chat/skills/manifest.js';
 import { brokenAppImports } from '../scripts/app-imports.js';
-import { APP_KEPT_PACKAGES, APP_MAX_FILES, APP_RUNTIME_FILES } from '../scripts/app-layout.js';
+import { APP_FRAME_PRELOAD, APP_KEPT_PACKAGES, APP_MAX_FILES, APP_RUNTIME_FILES } from '../scripts/app-layout.js';
 import {
   assertAppFileBudget,
   countFiles,
@@ -154,7 +154,12 @@ function seedApp(root: string): void {
       version: '0.0.7',
       productName: 'mlx-node',
       autoUpdates: true,
-      dependencies: { '@mlx-node/dashboard': '*', '@mlx-node/lm': '*', 'electron-updater': '1.0.0' },
+      dependencies: {
+        '@1password/sdk': '1.0.0',
+        '@mlx-node/dashboard': '*',
+        '@mlx-node/lm': '*',
+        'electron-updater': '1.0.0',
+      },
       devDependencies: { 'app-builder-lib': '1.0.0' },
     }),
   );
@@ -171,8 +176,14 @@ function seedApp(root: string): void {
     join(desktop, 'dist', 'inference', 'index.js'),
     "import { getRuntimeCapabilities } from '@mlx-node/core';\nimport { renderClairicDocuments } from '@mlx-node/lm';\nexport default [getRuntimeCapabilities, renderClairicDocuments];\n",
   );
+  write(
+    join(desktop, 'dist', 'onepassword', 'index.js'),
+    "export const load = async () => (await import('@1password/sdk')).default;\n",
+  );
   write(join(desktop, 'dist', 'preload', 'index.cjs'), "require('electron');\n");
   write(join(desktop, 'dist', 'preload', 'index.d.cts'), 'export {};\n');
+  write(join(desktop, 'dist', 'preload', 'frame.cjs'), "require('electron');\n");
+  write(join(desktop, 'dist', 'preload', 'frame.d.cts'), 'export {};\n');
   for (const name of ALL_BUILD_FILES) write(join(desktop, 'build', name), name);
   write(join(desktop, 'build', 'make-icons.ts'), 'export {};\n');
 
@@ -214,13 +225,19 @@ function seedApp(root: string): void {
   );
   write(
     join(dashboard, 'dist', 'chat', 'service.js'),
-    "export const serviceScripts = () => [new URL('./web/server.js', import.meta.url).href, new URL('./gmail/server.js', import.meta.url).href, new URL('./browser/server.js', import.meta.url).href];\nexport const secrets = () => import('@napi-rs/keyring');\n",
+    "export const serviceScripts = () => [new URL('./web/server.js', import.meta.url).href, new URL('./gmail/server.js', import.meta.url).href, new URL('./browser/server.js', import.meta.url).href, new URL('./logins/server.js', import.meta.url).href];\nexport const secrets = () => import('@napi-rs/keyring');\n",
   );
   write(
     join(dashboard, 'dist', 'chat', 'skills', 'manifest.js'),
     "export const skillsDir = () => new URL('../../../skills/', import.meta.url).href;\n",
   );
-  for (const file of ['worker/db-worker.js', 'chat/web/server.js', 'chat/gmail/server.js', 'chat/browser/server.js']) {
+  for (const file of [
+    'worker/db-worker.js',
+    'chat/web/server.js',
+    'chat/gmail/server.js',
+    'chat/browser/server.js',
+    'chat/logins/server.js',
+  ]) {
     write(join(dashboard, 'dist', file), 'export {};\n');
   }
   write(join(dashboard, 'skills', 'manifest.json'), '{}\n');
@@ -282,6 +299,11 @@ function seedApp(root: string): void {
   seedPkg(root, '@napi-rs/canvas-darwin-arm64');
   write(join(root, 'node_modules', '@napi-rs', 'canvas-darwin-arm64', 'skia.darwin-arm64.node'), 'skia');
 
+  // The 1Password SDK: kept whole, with its WASM core read from beside the core's own file.
+  seedPkg(root, '@1password/sdk', { dependencies: { '@1password/sdk-core': '1.0.0' } });
+  seedPkg(root, '@1password/sdk-core');
+  write(join(root, 'node_modules', '@1password', 'sdk-core', 'nodejs', 'core_bg.wasm'), 'wasm');
+
   seedPkg(root, 'pdfjs-dist', { optionalDependencies: { '@napi-rs/canvas': '1.0.0' } });
   const pdfjs = join(root, 'node_modules', 'pdfjs-dist');
   for (const file of [
@@ -333,8 +355,11 @@ describe('stageApp', () => {
 
     for (const file of APP_RUNTIME_FILES) expect(existsSync(join(stage, file)), file).toBe(true);
     expect(readdirSync(join(stage, 'dist', 'chunks')).length).toBeGreaterThan(0);
-    expect(staged.bundleFiles).toBe(filesUnder(join(stage, 'dist')).length - 1);
+    // Every file under dist is the bundle's but the two preloads, which are copied as tsc emits them.
+    expect(staged.bundleFiles).toBe(filesUnder(join(stage, 'dist')).length - 2);
     expect(existsSync(join(stage, 'dist', 'preload', 'index.d.cts'))).toBe(false);
+    expect(readFileSync(join(stage, APP_FRAME_PRELOAD), 'utf8')).toBe("require('electron');\n");
+    expect(existsSync(join(stage, 'dist', 'preload', 'frame.d.cts'))).toBe(false);
 
     // Run the staged Control Panel entry: runtime.js, chat/service.js and chat/skills/manifest.js report what their
     // `new URL(…, import.meta.url)` lookups resolve to from where the bundle put them.
@@ -363,6 +388,7 @@ describe('stageApp', () => {
       join(stage, 'dist', 'chat', 'web', 'server.js'),
       join(stage, 'dist', 'chat', 'gmail', 'server.js'),
       join(stage, 'dist', 'chat', 'browser', 'server.js'),
+      join(stage, 'dist', 'chat', 'logins', 'server.js'),
     ]);
     expect(fileURLToPath(located.skills)).toBe(join(stage, 'skills') + sep);
   });
@@ -385,6 +411,8 @@ describe('stageApp', () => {
     const modules = join(stage, 'node_modules');
 
     const kept = [
+      '@1password/sdk',
+      '@1password/sdk-core',
       '@mlx-node/core',
       '@napi-rs/canvas',
       '@napi-rs/canvas-darwin-arm64',
@@ -406,6 +434,13 @@ describe('stageApp', () => {
       'wasm/openjpeg.wasm',
     ]);
     expect(filesUnder(join(modules, '@mlx-node', 'core'))).toEqual(['index.cjs', 'package.json']);
+    // The SDK's WASM core is loaded by path from beside its own file: it ships as files, never bundled.
+    expect(filesUnder(join(modules, '@1password', 'sdk-core'))).toEqual([
+      'index.js',
+      'nodejs/core_bg.wasm',
+      'package.json',
+    ]);
+    expect(readFileSync(join(stage, 'dist', 'onepassword', 'index.js'), 'utf8')).toContain('import("@1password/sdk")');
     expect(readFileSync(join(modules, '@mlx-node', 'core', 'index.cjs'), 'utf8')).toContain(
       '(process.env.MLX_CORE_NATIVE_LIBRARY_PATH || process.env.NAPI_RS_NATIVE_LIBRARY_PATH)',
     );

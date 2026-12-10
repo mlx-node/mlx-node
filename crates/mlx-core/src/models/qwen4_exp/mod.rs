@@ -569,7 +569,7 @@ impl Inner {
             .decoder
             .paged
             .as_ref()
-            .and_then(|adapter| adapter.pool_allocated_bytes().ok())
+            .map(|adapter| adapter.pool_resident_bytes())
             .or_else(|| {
                 self.decoder
                     .ssd_kv
@@ -1520,6 +1520,8 @@ pub struct Qwen4ExpModel {
     pub prefix_closer: Option<std::sync::Weak<prefix_disk::Closer>>,
     #[napi(skip)]
     pub state_tier: crate::disk_tier::TierHandle,
+    #[napi(skip)]
+    pub live_pool: Arc<crate::engine::hybrid_scheduler::LivePoolSnapshot>,
 }
 #[napi]
 impl Qwen4ExpModel {
@@ -1980,52 +1982,68 @@ impl Qwen4ExpModel {
                                     }
                                 }
                             }
-                            let engine = |held_back: u64| {
-                                let live = memory::live_memory().ok_or_else(|| {
-                                    Error::from_reason(format!(
-                                        "{LABEL} memory plan: the device working set is unreadable"
-                                    ))
-                                })?;
-                                load_plan::plan_engine_with_margin(
-                                    LABEL,
-                                    &config,
-                                    live,
-                                    held_back.saturating_add(vision_reserve),
-                                    max_memory,
-                                    effective_has_mtp,
-                                    disk,
-                                    draft_price,
-                                    decision.states,
-                                    margin,
-                                )
-                            };
-                            let weights = &mut decoder.weights;
-                            let plan = load_plan::settle(
-                                &engine,
-                                held_back,
-                                decision.allowance,
-                                &mut |bytes| weights.lower_store_cap(bytes),
-                            )?;
-                            let ssd_kv_plan = if use_paged {
-                                plan.pool.as_ref().and_then(|pool_plan| {
-                                    load_plan::SsdKvPlan::resolve(
+                            let resolve_plan = |weights: &mut weights::Store| -> Result<(
+                                crate::engine::memory_plan::MemoryPlan,
+                                Option<load_plan::SsdKvPlan>,
+                            )> {
+                                let cur_held_back = weights.held_back_bytes();
+                                let engine = |hb: u64| {
+                                    let live = memory::live_memory().ok_or_else(|| {
+                                        Error::from_reason(format!(
+                                            "{LABEL} memory plan: the device working set is unreadable"
+                                        ))
+                                    })?;
+                                    load_plan::plan_engine_with_margin(
+                                        LABEL,
                                         &config,
-                                        pool_plan,
+                                        live,
+                                        hb.saturating_add(vision_reserve),
+                                        max_memory,
                                         effective_has_mtp,
                                         disk,
-                                        max_context,
-                                        crate::accelerator::host_has_metal(),
+                                        draft_price,
+                                        decision.states,
+                                        margin,
                                     )
-                                })
-                            } else {
-                                None
+                                };
+                                let plan = load_plan::settle(
+                                    &engine,
+                                    cur_held_back,
+                                    decision.allowance,
+                                    &mut |bytes| weights.lower_store_cap(bytes),
+                                )?;
+                                let ssd_kv_plan = if use_paged {
+                                    plan.pool.as_ref().and_then(|pool_plan| {
+                                        load_plan::SsdKvPlan::resolve(
+                                            &config,
+                                            pool_plan,
+                                            effective_has_mtp,
+                                            disk,
+                                            max_context,
+                                            crate::accelerator::host_has_metal(),
+                                        )
+                                    })
+                                } else {
+                                    None
+                                };
+                                load_plan::check_context_with_ssd_kv(
+                                    LABEL,
+                                    &plan,
+                                    max_context,
+                                    ssd_kv_plan,
+                                )?;
+                                Ok((plan, ssd_kv_plan))
                             };
-                            load_plan::check_context_with_ssd_kv(
-                                LABEL,
-                                &plan,
-                                max_context,
-                                ssd_kv_plan,
-                            )?;
+                            let (plan, ssd_kv_plan) = match resolve_plan(&mut decoder.weights) {
+                                Ok(ok) => ok,
+                                Err(first_err) => {
+                                    if decoder.weights.unpin_safe_embed_tokens() {
+                                        resolve_plan(&mut decoder.weights)?
+                                    } else {
+                                        return Err(first_err);
+                                    }
+                                }
+                            };
                             let pool_plan = plan.pool.ok_or_else(|| {
                                 Error::from_reason(format!(
                                     "{LABEL} memory plan: the load planned no pool"
@@ -2036,14 +2054,21 @@ impl Qwen4ExpModel {
                                     paged::create(&config, &pool_plan, plan.ceiling_bytes())?;
                                 let pool_bytes =
                                     adapter.pool_allocated_bytes().map_err(Error::from_reason)?;
+                                let pool_resident_bytes = adapter.pool_resident_bytes();
+                                load_plan::check_initial_pool_resident_budget(
+                                    LABEL,
+                                    &config,
+                                    &plan,
+                                    pool_resident_bytes,
+                                )?;
                                 tracing::info!(
                                     "{LABEL} pool: kv_format={}, {} B blocks",
                                     config.kv_format.as_str(),
                                     adapter.bytes_per_block().map_err(Error::from_reason)?
                                 );
                                 decoder.paged = Some(adapter);
-                                let guard =
-                                    crate::cache_limit::coordinator().register_pool(pool_bytes);
+                                let guard = crate::cache_limit::coordinator()
+                                    .register_pool(pool_resident_bytes);
                                 (Some(guard), plan, pool_bytes, ssd_kv_plan)
                             } else {
                                 tracing::info!(
@@ -2058,10 +2083,7 @@ impl Qwen4ExpModel {
                         if let (Some(adapter), Some(guard)) =
                             (decoder.paged.as_mut(), pool_guard.as_ref())
                         {
-                            let pool_id = guard.id();
-                            adapter.set_pool_growth_notifier(Some(Arc::new(move |bytes| {
-                                crate::cache_limit::coordinator().update_pool(pool_id, bytes);
-                            })));
+                            crate::engine::persistence::attach_pool_growth_notifier(adapter, guard);
                         }
                         tracing::info!("{LABEL} memory plan:\n{}", memory_plan.describe());
                         crate::models::qwen3_5::load_plan::audit_qwen35_load(
@@ -2194,8 +2216,11 @@ impl Qwen4ExpModel {
                 }
                 let wired_bytes = inner.wired_bytes();
                 inner.wired = Some(crate::stream::WiredResidency::new(move || wired_bytes));
+                let scheduler_state =
+                    crate::engine::hybrid_scheduler::HybridSchedulerState::new(inner)?;
+                let live_pool = scheduler_state.live_pool_snapshot();
                 Ok((
-                    crate::engine::hybrid_scheduler::HybridSchedulerState::new(inner)?,
+                    scheduler_state,
                     (
                         config,
                         assets,
@@ -2211,6 +2236,7 @@ impl Qwen4ExpModel {
                         telemetry,
                         prefix_closer,
                         state_tier,
+                        live_pool,
                     ),
                 ))
             },
@@ -2231,6 +2257,7 @@ impl Qwen4ExpModel {
             prefix,
             prefix_closer,
             state_tier,
+            live_pool,
         ) = match ready.await {
             Ok(Ok(init)) => init,
             Ok(Err(error)) => {
@@ -2283,6 +2310,7 @@ impl Qwen4ExpModel {
             prefix,
             prefix_closer,
             state_tier,
+            live_pool,
         })
     }
     /// Closes the stored states' SSD cache at a clean stop: on a persistent
@@ -2458,6 +2486,12 @@ impl Qwen4ExpModel {
     #[napi]
     pub fn has_block_paged_cache(&self) -> bool {
         self.has_paged_cache
+    }
+    /// Lock-free point-in-time snapshot of the paged KV pool's block counts.
+    /// Never queues a scheduler barrier or blocks on the model thread.
+    #[napi]
+    pub fn live_pool_stats(&self) -> Option<crate::engine::hybrid_scheduler::LivePoolStats> {
+        self.live_pool.read()
     }
     #[napi]
     pub fn max_concurrent_sequences(&self) -> u32 {

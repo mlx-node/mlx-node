@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vite-plus/test';
 // compile here instead of quietly weakening the assertion.
 import * as rpcProtocol from '../../dashboard/src/rpc/protocol.js';
 import { DASHBOARD_PORT_MESSAGE } from '../../dashboard/src/rpc/protocol.js';
+import { WEB_SIGNIN_MESSAGE as UI_WEB_SIGNIN_MESSAGE } from '../../dashboard/ui/src/lib/peek-types.js';
 import { FOLDER_PICKED_MESSAGE, PICK_FOLDER_MESSAGE } from '../../dashboard/ui/src/lib/pick-folder.js';
 import {
   PREVIEW_MESSAGE as UI_PREVIEW_MESSAGE,
@@ -41,6 +42,9 @@ import {
   AGENT_TAB_MESSAGE,
   AGENT_TAB_READY_CHANNEL,
   AGENT_TAB_READY_MESSAGE,
+  agentPartition,
+  applyAttachPlan,
+  attachPlan,
   BROWSER_FALLBACK_NAME,
   BROWSER_MESSAGE,
   BROWSER_REQUEST_MESSAGE,
@@ -86,11 +90,20 @@ import {
   webContextMenu,
   webShortcut,
   webviewDevTools,
+  webviewFramePreload,
   webviewPartition,
   windowBackground,
   windowChromeOptions,
 } from '../src/main/window-policy.js';
 import * as windowPolicy from '../src/main/window-policy.js';
+import {
+  PEEK_FORMS_MAX,
+  PEEK_FRAME_KEY_MAX,
+  PEEK_TITLE_MAX,
+  WEB_SIGNIN_CHANNEL,
+  WEB_SIGNIN_MESSAGE,
+} from '../src/onepassword/peek-protocol.js';
+import { HELPER_ORIGIN_MAX } from '../src/onepassword/protocol.js';
 
 const PREVIEW_ID = '0f8fad5b-d9cb-469f-a165-70867728950e';
 const OTHER_ID = '6ba7b810-9dad-41d1-80b4-00c04fd430c8';
@@ -220,6 +233,13 @@ describe('webview policy', () => {
     for (const host of ['github.com', '0.0.0.0', '192.168.1.5', 'localhost.evil.com']) {
       expect(devCertificateVerdict(host), host).toBe(-3);
     }
+  });
+
+  it('runs the frame preload in the subframes of web and local pages, never of a preview', () => {
+    expect(webviewFramePreload(WEB_PARTITION)).toBe(true);
+    expect(webviewFramePreload(DEV_PARTITION)).toBe(true);
+    expect(webviewFramePreload(PREVIEW_PARTITION)).toBe(false);
+    expect(webviewFramePreload('persist:other')).toBe(false);
   });
 
   it('opens DevTools to local pages and previews, to web pages only with MLX_DEVTOOLS', () => {
@@ -377,6 +397,19 @@ describe('webview shortcuts', () => {
     expect(webShortcut({ ...key('а', { meta: true }), code: 'KeyF' }, 'darwin')).toBe('find');
   });
 
+  // The key menu of Sign in with 1Password: ⌥⌘L types "¬" on macOS.
+  it('opens the key menu with ⌥⌘L on macOS and Ctrl+Alt+L elsewhere', () => {
+    expect(webShortcut({ ...key('¬', { meta: true, alt: true }), code: 'KeyL' }, 'darwin')).toBe('key-menu');
+    expect(webShortcut({ ...key('¬', { meta: true, alt: true, shift: true }), code: 'KeyL' }, 'darwin')).toBeNull();
+    expect(webShortcut({ ...key('¬', { alt: true }), code: 'KeyL' }, 'darwin')).toBeNull();
+    expect(webShortcut(key('l', { control: true, alt: true }), 'darwin')).toBeNull();
+    for (const platform of ['win32', 'linux'] as const) {
+      expect(webShortcut(key('l', { control: true, alt: true }), platform)).toBe('key-menu');
+      expect(webShortcut(key('L', { control: true, alt: true, shift: true }), platform)).toBeNull();
+      expect(webShortcut(key('l', { meta: true, alt: true }), platform)).toBeNull();
+    }
+  });
+
   it('maps Ctrl and Alt off macOS', () => {
     for (const platform of ['win32', 'linux'] as const) {
       expect(webShortcut(key('f', { control: true }), platform)).toBe('find');
@@ -398,7 +431,26 @@ describe('webview shortcuts', () => {
 
   // Peek's own controls read keys in the SPA, the page's keys are read in MAIN: both must agree.
   it('matches the SPA key map for every key and modifier', () => {
-    const keys = ['f', 'g', 'G', 'r', 'w', 'l', 'i', 'b', 'B', '∫', '[', ']', 'ArrowLeft', 'ArrowRight', 'F3', 'F5'];
+    const keys = [
+      'f',
+      'g',
+      'G',
+      'r',
+      'w',
+      'l',
+      'L',
+      '¬',
+      'i',
+      'b',
+      'B',
+      '∫',
+      '[',
+      ']',
+      'ArrowLeft',
+      'ArrowRight',
+      'F3',
+      'F5',
+    ];
     keys.push('Escape', 'a');
     for (const platform of ['darwin', 'win32', 'linux'] as const) {
       for (const k of keys) {
@@ -409,7 +461,12 @@ describe('webview shortcuts', () => {
             alt: (mask & 4) !== 0,
             shift: (mask & 8) !== 0,
           };
-          const input = k === '∫' ? { ...key(k, mods), code: 'KeyB' } : key(k, mods);
+          const input =
+            k === '∫'
+              ? { ...key(k, mods), code: 'KeyB' }
+              : k === '¬'
+                ? { ...key(k, mods), code: 'KeyL' }
+                : key(k, mods);
           const press = {
             key: k,
             code: input.code,
@@ -855,6 +912,20 @@ describe('the preload contract', () => {
     expect(UI_AGENT_TAB_READY_MESSAGE).toBe(AGENT_TAB_READY_MESSAGE);
   });
 
+  it('hard-codes the sign-in snapshot channel, page message and limits, and posts only a snapshot it checked', () => {
+    expect(source).toContain(`const WEB_SIGNIN_CHANNEL = '${WEB_SIGNIN_CHANNEL}';`);
+    expect(source).toContain(`const WEB_SIGNIN_MESSAGE = '${WEB_SIGNIN_MESSAGE}';`);
+    expect(source).toContain(`const PEEK_FORMS_MAX = ${PEEK_FORMS_MAX};`);
+    expect(source).toContain(`const PEEK_FRAME_KEY_MAX = ${PEEK_FRAME_KEY_MAX};`);
+    expect(source).toContain(`const PEEK_ORIGIN_MAX = ${HELPER_ORIGIN_MAX};`);
+    expect(source).toContain(`const PEEK_TITLE_MAX = ${PEEK_TITLE_MAX};`);
+    expect(source).toContain('(snapshot.flow === null || isPeekFlow(snapshot.flow)) &&');
+    expect(source).toContain('ipcRenderer.on(WEB_SIGNIN_CHANNEL, (_event: IpcRendererEvent, snapshot: unknown) => {');
+    expect(source).toContain('if (!isPeekSnapshot(snapshot)) return;');
+    expect(source).toContain(`window.postMessage({ type: WEB_SIGNIN_MESSAGE, snapshot }, '*')`);
+    expect(UI_WEB_SIGNIN_MESSAGE).toBe(WEB_SIGNIN_MESSAGE);
+  });
+
   it('passes only the request id and a fixed purpose word of a folder request to MAIN', () => {
     expect(source).toContain(`ipcRenderer.send(CONTROL_PANEL_PICK_FOLDER_CHANNEL, message.requestId, message.purpose)`);
     expect(source).toContain(
@@ -890,6 +961,58 @@ describe('the preload contract', () => {
       'AGENT_TAB_ACTION_CHANNEL',
       'AGENT_TAB_FOCUS_CHANNEL',
     ]);
+  });
+});
+
+describe('the guest sessions and the frame preload', () => {
+  const window = readFileSync(fileURLToPath(new URL('../src/main/window.ts', import.meta.url)), 'utf8');
+
+  it('registers the frame preload in the web and local sessions, and not in the preview session', () => {
+    const register = "registerPreloadScript({ type: 'frame', id: 'mlx-frame', filePath: framePreload });";
+    expect(window).toContain(`  web.${register}`);
+    expect(window).toContain(`  dev.${register}`);
+    expect(window.split('registerPreloadScript(').length - 1).toBe(2);
+    expect(window).toContain('configureWebSession(options.framePreload);');
+    expect(window).toContain('configureDevSession(options.framePreload);');
+    expect(window).toContain('function configurePreviewSession(): void {');
+  });
+
+  // Mutation: setting it before the partition is known, or from the page's own `partition` attribute.
+  it('gives a guest no preload of its own, and subframe preloads only once its session is chosen', () => {
+    const attach = window.slice(window.indexOf("'will-attach-webview'"), window.indexOf("'did-attach-webview'"));
+    expect(attach).toContain('delete prefs.preload;');
+    expect(attach).toContain('prefs.nodeIntegration = false;');
+    expect(attach).toContain('prefs.sandbox = true;');
+    expect(attach).toContain('prefs.contextIsolation = true;');
+    const off = attach.indexOf('prefs.nodeIntegrationInSubFrames = false;');
+    const refused = attach.indexOf("if (plan.kind === 'refuse') {");
+    const on = attach.indexOf('applyAttachPlan(plan, prefs, params,');
+    expect(off).toBeGreaterThan(0);
+    expect(refused).toBeGreaterThan(off);
+    expect(on).toBeGreaterThan(refused);
+    expect(attach.split('nodeIntegrationInSubFrames').length - 1).toBe(1);
+  });
+
+  it('turns subframe preloads on for the web and local sessions a src earns, never for a preview or an agent tab', () => {
+    const ticket = 'ab'.repeat(16);
+    const conv = agentPartition('c');
+    const cases: Array<[{ src: string; partition?: string }, boolean]> = [
+      [{ src: 'https://github.com/' }, true],
+      [{ src: 'http://localhost:3000/' }, true],
+      [{ src: `preview://${PREVIEW_ID}/`, partition: WEB_PARTITION }, false],
+      [{ src: 'about:blank', partition: `agent:${ticket}` }, false],
+    ];
+    for (const [params, on] of cases) {
+      const plan = attachPlan(
+        params,
+        (t) => (t === ticket ? conv : null),
+        (id) => id === PREVIEW_ID,
+      );
+      if (plan.kind === 'refuse') throw new Error(`refused ${params.src}`);
+      const prefs: { nodeIntegrationInSubFrames?: boolean } = { nodeIntegrationInSubFrames: !on };
+      applyAttachPlan(plan, prefs, { partition: params.partition }, false);
+      expect(prefs.nodeIntegrationInSubFrames, params.src).toBe(on);
+    }
   });
 });
 

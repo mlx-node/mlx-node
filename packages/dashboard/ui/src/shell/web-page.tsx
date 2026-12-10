@@ -18,11 +18,13 @@ import {
   memo,
   type ReactElement,
   type ReactNode,
+  type RefObject,
   useCallback,
   useEffect,
   useId,
   useRef,
   useState,
+  useSyncExternalStore,
 } from 'react';
 import { useNavigate } from 'react-router-dom';
 
@@ -35,10 +37,90 @@ import { CopyButton } from '../components/arc/copy-button/copy-button';
 import { EmptyState } from '../components/arc/empty-state/empty-state';
 import { SearchField } from '../components/arc/search-field/search-field';
 import { Tooltip } from '../components/arc/tooltip/tooltip';
+import { bookGeneration, subscribeBookChanged } from '../lib/book-changed';
 import { useBrowserInfo } from '../lib/browser-info';
 import { BROWSER } from '../lib/browser-strings';
 import { fill } from '../lib/chat-strings';
-import { isMacPlatform } from '../lib/platform';
+import { cn } from '../lib/cn';
+import type { OnePasswordAccount } from '../lib/onepassword-types';
+import { bookUsernames } from '../lib/password-book-calls';
+import { makeOutcomeAt, makeOutcomes } from '../lib/peek-make-outcomes';
+import { setTabGuest, useSignin } from '../lib/peek-signin';
+import {
+  onePasswordAccounts,
+  peekCancel,
+  peekClear,
+  peekClearCancelled,
+  peekFill,
+  peekMake,
+  peekMatchAgain,
+  peekNever,
+  peekNotNow,
+  peekOffer,
+  peekOpenOnePassword,
+  peekPasskeySeen,
+  peekSave,
+  peekSearch,
+  peekUpdate,
+  removeFromBook,
+} from '../lib/peek-signin-calls';
+import {
+  cancelOutFills,
+  chooseFrame,
+  chosenVault,
+  clearsCancelledFill,
+  codeForm,
+  flowKey,
+  formGone,
+  foundKey,
+  foundLogin,
+  keyButtonModel,
+  makeHeld,
+  makeTarget,
+  matchOrigins,
+  neverHold,
+  type NoticeAction,
+  noticeModel,
+  offerTakesLine,
+  type OutFill,
+  passkeyAsked,
+  passkeyKey,
+  passkeySheetModel,
+  pickerModel,
+  retryForm,
+  sameSignUpMenu,
+  type SaveAction,
+  saveAfter,
+  type SaveKind,
+  saveNoticeModel,
+  type SaveStage,
+  saveVaultChoices,
+  searchModel,
+  searchOrigin,
+  searchUsernameAsks,
+  searchWithUsernames,
+  sendOutFill,
+  settleOutFill,
+  sheetAfter,
+  sheetModel,
+  type SheetStage,
+  type SignUpMenuModel,
+  signUpMenuModel,
+} from '../lib/peek-signin-view';
+import type {
+  PeekCode,
+  PeekForm,
+  PeekLogin,
+  PeekMakeResult,
+  PeekMatch,
+  PeekOffer,
+  PeekPick,
+  PeekSaveResult,
+  PeekSearch,
+  PeekSearchResult,
+  PeekSnapshot,
+} from '../lib/peek-types';
+import { hostOs, isMacPlatform } from '../lib/platform';
 import { openPreviewInBrowser } from '../lib/preview';
 import { hostLabel, parseAddress, tabKindOf } from '../lib/web-address';
 import type { WebCommand } from '../lib/web-commands';
@@ -56,6 +138,10 @@ import {
   type WebTab,
 } from '../lib/web-view';
 import { AgentBar, AgentBlocked, agentView, focusTakeOver } from './agent-bar';
+import { PeekKey } from './peek-key';
+import { PeekNotice, PeekSaveNotice } from './peek-notice';
+import { PeekSheet } from './peek-sheet';
+import peekStyles from './peek-signin.module.css';
 import styles from './web-pane.module.css';
 
 /** What a tab uses of Electron's `<webview>`. Every method throws until `dom-ready`. */
@@ -73,6 +159,8 @@ interface WebviewElement extends HTMLElement {
   openDevTools(): void;
   closeDevTools(): void;
   isDevToolsOpened(): boolean;
+  /** The guest's `webContents` id: MAIN names a page's sign-in snapshot by it. */
+  getWebContentsId(): number;
 }
 
 /**
@@ -159,6 +247,655 @@ function markPeekNoticeSeen(): void {
   } catch {
     // Unstored, it shows again on the next plain click that peeks.
   }
+}
+
+/** The approval sheet of one tab: the login, the frame it shows, and where it is. */
+interface SheetState {
+  guest: number;
+  login: PeekLogin;
+  /** A login search found: the person's fill only, once, and it joins no book. Null: a book login. */
+  found: PeekSearchResult | null;
+  form: PeekForm | null;
+  stage: SheetStage;
+}
+
+/** The login the page filled last, for Fill code. */
+interface FilledPick {
+  guest: number;
+  pick: PeekPick;
+  otp: boolean;
+}
+
+/** The picker's search: what the person typed, the origin it asks about, and its answer (null while it runs). */
+interface SearchState {
+  query: string;
+  origin: string;
+  answer: PeekSearch | 'failed' | null;
+}
+
+/** Typing waits this long before it asks 1Password. */
+const SEARCH_PAUSE_MS = 250;
+
+/** The save line of one tab: the held login or the make it is about, its offer, and where it is. */
+interface SaveState {
+  /** The held login ({@link holdKey}) or the make this line is about. */
+  key: string;
+  guest: number;
+  /** The page's main origin when the line began: its answer goes once the page shows another. */
+  origin: string | null;
+  offer: PeekOffer | null;
+  stage: SaveStage;
+  /** The chosen vault's key; null: the first. */
+  vault: string | null;
+  /** The held login's `until`, which names it to MAIN on Save or Update; null for a make. */
+  until: number | null;
+}
+
+/** Names one held login: each submit MAIN holds has its own `until`. */
+function holdKey(s: PeekSnapshot | null): string | null {
+  const typed = s?.typed ?? null;
+  return s === null || typed === null ? null : JSON.stringify([s.guest, typed.host, typed.username, typed.until]);
+}
+
+/**
+ * Save and Make in one tab. A login MAIN holds for the page gets one offer; Save, Update, Not now and Never for this
+ * site answer it, and Make a strong password starts from the sign-up menu. The page names the vault, the held login
+ * and the frame, never a value: MAIN and the helper hold the password. The offer goes when MAIN drops the login (the
+ * page left the site, or 2 minutes), and an answer when the page shows another origin. A save waits for its answer,
+ * however long 1Password takes: once 1Password has it, it may save the login whatever the page does. A login held
+ * meanwhile keeps its offer back until the person closed that answer, so the answer and the hold on Make stay. Make's
+ * line is also kept by its form's origin and the page's main origin for the Control Panel page's life
+ * ({@link makeOutcomes}): a page of any tab at that main origin shows it, and Make for that form there is held by it.
+ */
+function usePeekSave(signin: PeekSnapshot | null, tab: number) {
+  const hold = holdKey(signin);
+  const guest = signin?.guest ?? null;
+  const mainOrigin = signin?.mainOrigin ?? null;
+  const originRef = useRef(mainOrigin);
+  originRef.current = mainOrigin;
+  const [line, setLine] = useState<SaveState | null>(null);
+  const outcomes = useSyncExternalStore(makeOutcomes.subscribe, makeOutcomes.list, makeOutcomes.list);
+  /** Make's line at this main origin, whichever page of whichever tab started it. */
+  const carried = makeOutcomeAt(outcomes, mainOrigin);
+  const [accounts, setAccounts] = useState<Array<Pick<OnePasswordAccount, 'id' | 'label'>>>([]);
+  /** Set past the held login's `until` when MAIN's hold ends. */
+  const [now, setNow] = useState(0);
+  /** Each offer, save and make: an answer to an older one is dropped. */
+  const serial = useRef(0);
+  const until = signin?.typed?.until ?? null;
+  /** The held login whose offer waits for the line ({@link offerTakesLine}); null with none. */
+  const waitingOffer = useRef<{ key: string; guest: number; until: number | null } | null>(null);
+
+  const offer = (key: string, onGuest: number, heldUntil: number | null): void => {
+    waitingOffer.current = null;
+    serial.current += 1;
+    const mine = serial.current;
+    const origin = originRef.current;
+    setLine({ key, guest: onGuest, origin, offer: null, stage: { phase: 'asking' }, vault: null, until: heldUntil });
+    onePasswordAccounts().then(setAccounts, () => {});
+    peekOffer(onGuest).then(
+      (answer) => {
+        if (serial.current === mine)
+          setLine((was) => (was === null || was.key !== key ? was : { ...was, offer: answer }));
+      },
+      () => {},
+    );
+  };
+
+  useEffect(() => {
+    waitingOffer.current = null;
+    if (hold === null || guest === null) return;
+    if (carried === null && offerTakesLine(line, guest, mainOrigin, false)) offer(hold, guest, until);
+    else waitingOffer.current = { key: hold, guest, until };
+  }, [hold, guest, until]);
+
+  useEffect(() => {
+    const waiting = waitingOffer.current;
+    if (waiting === null || waiting.guest !== guest || carried !== null) return;
+    if (offerTakesLine(line, waiting.guest, mainOrigin, true)) offer(waiting.key, waiting.guest, waiting.until);
+  }, [line, guest, mainOrigin, carried]);
+
+  useEffect(() => {
+    if (until === null) return;
+    const timer = setTimeout(() => setNow(Date.now()), Math.max(0, until - Date.now()));
+    return () => clearTimeout(timer);
+  }, [until]);
+
+  const close = (): void => {
+    if (line !== null) makeOutcomes.close(line.key);
+    setLine((was) => (was === null ? null : { ...was, stage: { phase: 'closed' } }));
+  };
+
+  const start = (
+    kind: SaveKind,
+    key: string,
+    title: string,
+    call: () => Promise<PeekSaveResult | PeekMakeResult>,
+  ): void => {
+    if (guest === null) return;
+    serial.current += 1;
+    const mine = serial.current;
+    const settle = (stage: SaveStage): void => {
+      if (serial.current !== mine) return;
+      setLine((was) => (was === null || was.key !== key ? was : { ...was, stage }));
+    };
+    setLine((was) => ({
+      key,
+      guest,
+      origin: originRef.current,
+      offer: was?.key === key ? was.offer : null,
+      stage: { phase: 'waiting', kind },
+      vault: was?.key === key ? was.vault : null,
+      until: was?.key === key ? was.until : null,
+    }));
+    // Make's line is kept by key whatever this page does meanwhile: a page started over in the tab reads it.
+    const answer = (stage: SaveStage): void => {
+      if (kind === 'make') makeOutcomes.settle(key, stage);
+      settle(stage);
+    };
+    call().then(
+      (result) => answer(saveAfter(kind, result, title)),
+      // No answer is not a failure: 1Password may have saved what MAIN sent it.
+      () => answer({ phase: 'unknown', kind }),
+    );
+  };
+
+  /** True when the line's buttons went: Not now, or a Save or Update that started. */
+  const onAction = (kind: SaveAction): boolean => {
+    if (line === null || guest === null || line.guest !== guest) return false;
+    const { offer, until: held } = line;
+    if (kind === 'not-now') {
+      if (held !== null) void peekNotNow({ guest, until: held }).catch(() => {});
+      close();
+      return true;
+    }
+    if (kind === 'save' && offer?.kind === 'save' && held !== null) {
+      const chosen = chosenVault(saveVaultChoices(offer.vaults, accounts), line.vault);
+      if (chosen === null) return false;
+      const { account, vaultId } = chosen;
+      start('save', line.key, '', () => peekSave({ guest, account, vaultId, until: held }));
+      return true;
+    }
+    if (kind === 'update' && offer?.kind === 'update' && held !== null) {
+      start('update', line.key, offer.title, () => peekUpdate({ guest, book: offer.book, until: held }));
+      return true;
+    }
+    return false;
+  };
+
+  /** Make, for the page and form the open sign-up menu named. */
+  const make = (menu: SignUpMenuModel): void => {
+    if (guest === null || menu.guest !== guest) return;
+    // One save at a time: MAIN would answer a second one busy, and the line would lose the first one's answer.
+    if (line !== null && makeHeld(line, guest, mainOrigin)) return;
+    const key = JSON.stringify(['make', tab, guest, serial.current + 1]);
+    const { form } = menu;
+    // A Make for this form and page that waits or whose answer was lost holds this one, whichever tab started it.
+    if (!makeOutcomes.begin(form.origin, originRef.current, key)) return;
+    start('make', key, '', async (): Promise<PeekMakeResult> => {
+      const accounts = await onePasswordAccounts().catch(() => null);
+      // Nothing went to MAIN, so nothing was saved.
+      if (accounts === null) return { ok: false, code: 'failed' };
+      const target = makeTarget(accounts);
+      if (target === null) return { ok: false, code: 'not-found' };
+      return peekMake({ guest, frame: form.frame, origin: form.origin, ...target });
+    });
+  };
+
+  const shown = line !== null && line.guest === guest && (line.stage.phase === 'asking' || line.origin === mainOrigin);
+  const own = shown
+    ? saveNoticeModel({
+        typed: line.key === hold ? (signin?.typed ?? null) : null,
+        offer: line.offer,
+        stage: line.stage,
+        vault: line.vault,
+        accounts,
+        now,
+      })
+    : null;
+  // With no line of its own shown, the page shows Make's line kept for its main origin.
+  const kept =
+    own !== null || carried === null
+      ? null
+      : saveNoticeModel({ typed: null, offer: null, stage: carried.stage, vault: null, accounts, now });
+  return {
+    notice: own ?? kept,
+    onAction,
+    onVault: (key: string): void => setLine((was) => (was === null ? null : { ...was, vault: key })),
+    onNever: (until: number): void => {
+      const held = neverHold(line, guest, until);
+      if (held === null) return;
+      void peekNever(held).catch(() => {});
+      close();
+    },
+    onClose: (): void => {
+      if (kept !== null && carried !== null) makeOutcomes.close(carried.key);
+      else close();
+    },
+    make,
+  };
+}
+
+/** The default browser's name, and what opens the tab's page there. */
+interface OutsideBrowser {
+  name: string;
+  open: () => void;
+}
+
+/**
+ * Sign in with 1Password in one tab: the page's snapshot from MAIN, the book logins that match it, the picker and its
+ * search, the sheet and the fill, the line under the toolbar, and the sheet for a page that asks for a passkey. The
+ * page never holds a value: a fill names the login and the frame, and MAIN does the rest. `hidden`: the key is out of
+ * sight (the address is being edited), its picker closes, and the passkey sheet waits.
+ */
+function usePeekSignin(
+  tabId: number,
+  enabled: boolean,
+  hidden: boolean,
+  page: RefObject<WebviewElement | null>,
+  outside: OutsideBrowser,
+) {
+  const snapshot = useSignin(tabId);
+  const signin = enabled ? snapshot : null;
+  const origins = signin === null ? [] : matchOrigins(signin);
+  const originsKey = origins.length === 0 ? null : JSON.stringify(origins);
+  const [matchAsk, setMatchAsk] = useState(0);
+  const [matched, setMatched] = useState<{ key: string; match: PeekMatch } | null>(null);
+  // Whether the key shows comes from the book and its settings, which change elsewhere: the match is asked again then.
+  const bookChanges = useSyncExternalStore(subscribeBookChanged, bookGeneration, bookGeneration);
+
+  useEffect(() => {
+    const onFocus = (): void => setMatchAsk((n) => n + 1);
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, []);
+
+  useEffect(() => {
+    if (originsKey === null) return;
+    let live = true;
+    const stop = new AbortController();
+    peekMatchAgain(JSON.parse(originsKey) as string[], stop.signal).then(
+      (match) => {
+        if (live) setMatched({ key: originsKey, match });
+      },
+      () => {
+        if (live) setMatched(null);
+      },
+    );
+    return () => {
+      live = false;
+      stop.abort();
+    };
+  }, [originsKey, matchAsk, bookChanges]);
+
+  const match = matched !== null && matched.key === originsKey ? matched.match : null;
+  const key = keyButtonModel(signin, match);
+  const signUp = signUpMenuModel(signin, match);
+  const save = usePeekSave(signin, tabId);
+  const keyShown = key.visible && !hidden;
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [search, setSearch] = useState<SearchState | null>(null);
+  /** The sign-up menu the key menu opened with (null: it opened as the picker); Make goes only where it named. */
+  const [menuFor, setMenuFor] = useState<SignUpMenuModel | null>(null);
+  const signUpNow = useRef(signUp);
+  signUpNow.current = signUp;
+  const menuHolds = sameSignUpMenu(menuFor, signUp);
+
+  useEffect(() => {
+    if (!keyShown) setPickerOpen(false);
+  }, [keyShown]);
+
+  // The page changed what the open menu names (another form, frame or origin): the person did not see that one.
+  useEffect(() => {
+    if (!menuHolds) setPickerOpen(false);
+  }, [menuHolds]);
+
+  const pickerShown = pickerOpen && keyShown && menuHolds;
+  const searchQuery = search?.query.trim() ?? '';
+  const searchAt = search?.origin ?? null;
+  useEffect(() => {
+    // Closing the picker ends its search: a cold book read there can ask for 1Password's approval.
+    if (!pickerShown || searchQuery === '' || searchAt === null) return;
+    let live = true;
+    const answer = (value: PeekSearch | 'failed'): void => {
+      if (!live) return;
+      setSearch((was) => (was === null || was.query.trim() !== searchQuery ? was : { ...was, answer: value }));
+    };
+    // The rows show at once; the usernames of those with none fill in as each account answers, or never on a failure.
+    const usernames = (found: PeekSearch): void => {
+      for (const ask of searchUsernameAsks(found)) {
+        bookUsernames(ask).then(
+          (read) => {
+            if (!live) return;
+            setSearch((was) =>
+              was === null || was.query.trim() !== searchQuery || was.answer === null || was.answer === 'failed'
+                ? was
+                : { ...was, answer: searchWithUsernames(was.answer, ask.account, read) },
+            );
+          },
+          () => {},
+        );
+      }
+    };
+    const timer = setTimeout(() => {
+      peekSearch(searchQuery, searchAt).then(
+        (found) => {
+          answer(found);
+          if (live) usernames(found);
+        },
+        () => answer('failed'),
+      );
+    }, SEARCH_PAUSE_MS);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [searchQuery, searchAt, pickerShown]);
+
+  /** What held the focus when the picker opened: it gets it back when the sheet closes. */
+  const returnTo = useRef<Element | null>(null);
+  const [sheet, setSheet] = useState<SheetState | null>(null);
+  const [filled, setFilled] = useState<FilledPick | null>(null);
+  const [codeRefused, setCodeRefused] = useState<{ guest: number; code: PeekCode } | null>(null);
+  /** The flow whose line the person closed. */
+  const [closed, setClosed] = useState<string | null>(null);
+  /** Each fill sent: an answer to an older one is dropped. */
+  const serial = useRef(0);
+  /** The login fills sent and not answered yet. */
+  const out = useRef<OutFill[]>([]);
+
+  const phase = signin?.flow?.phase ?? null;
+  useEffect(() => {
+    // A refused code fill is told until the page's fill moves on.
+    if (phase !== 'code' && phase !== 'refused' && phase !== 'waiting') setCodeRefused(null);
+  }, [phase]);
+
+  const openPicker = useCallback((): void => {
+    returnTo.current = document.activeElement;
+    setSearch(null);
+    setMenuFor(signUpNow.current);
+    setPickerOpen(true);
+    setMatchAsk((n) => n + 1);
+  }, []);
+
+  /** The picker closed with no sheet taking the focus: the page gets it back when the picker was opened from there. */
+  const pickerCloseFocus = (): HTMLElement | null => {
+    const back = returnTo.current;
+    returnTo.current = null;
+    return back !== null && back === page.current ? page.current : null;
+  };
+
+  /** A line's control that goes with its own press would leave the focus on nothing: the page takes it. */
+  const toPage = (): void => {
+    page.current?.focus();
+  };
+
+  const closeSheet = useCallback(
+    (focus: 'back' | 'page'): void => {
+      serial.current += 1;
+      setSheet(null);
+      const back = returnTo.current;
+      returnTo.current = null;
+      if (focus === 'back' && back instanceof HTMLElement && back.isConnected) back.focus();
+      else page.current?.focus();
+    },
+    [page],
+  );
+
+  // A page that moved on while the sheet asks: the form it names is gone, so there is nothing to approve.
+  useEffect(() => {
+    if (sheet === null || sheet.stage.phase !== 'asking' || sheet.form === null) return;
+    if (formGone(signin, sheet.form)) closeSheet('back');
+  }, [signin, sheet, closeSheet]);
+
+  const answer = (mine: number, next: SheetStage | null): void => {
+    if (serial.current !== mine) return;
+    if (next === null) closeSheet('page');
+    else setSheet((was) => (was === null ? null : { ...was, stage: next }));
+  };
+
+  const pickOf = (current: SheetState): PeekPick =>
+    current.found === null
+      ? { book: current.login.id }
+      : { account: current.found.account, vaultId: current.found.vaultId, itemId: current.found.itemId };
+
+  const send = (current: SheetState, form: PeekForm): void => {
+    serial.current += 1;
+    const mine = serial.current;
+    // The sheet waits for MAIN's answer, whatever it takes: MAIN may fill until it answers, and the route's deadline
+    // ends the fill in MAIN.
+    setSheet({ ...current, form, stage: { phase: 'waiting' } });
+    setCodeRefused(null);
+    const pick = pickOf(current);
+    const sent = sendOutFill(out.current, current.guest);
+    const settled = (): void => settleOutFill(out.current, sent);
+    peekFill({ guest: current.guest, frame: form.frame, origin: form.origin, pick, step: 'login' }).then(
+      (result) => {
+        settled();
+        if (clearsCancelledFill(sent, result)) void peekClearCancelled(sent.guest).catch(() => {});
+        if (result.ok && serial.current === mine) {
+          setFilled({ guest: current.guest, pick, otp: current.found === null && current.login.methods.otp });
+        }
+        answer(mine, sheetAfter(result));
+      },
+      () => {
+        settled();
+        answer(mine, { phase: 'error', code: 'failed' });
+      },
+    );
+  };
+
+  /** The passkey request whose sheet the person closed, or answered with a fill sheet. */
+  const [passkeyClosed, setPasskeyClosed] = useState<string | null>(null);
+
+  const open = (login: PeekLogin, found: PeekSearchResult | null): void => {
+    setPickerOpen(false);
+    if (signin === null) return;
+    // A fill sheet answers the page's passkey request: its sheet does not come back when the fill sheet closes.
+    const request = passkeyKey(signin);
+    if (request !== null) setPasskeyClosed(request);
+    const form = chooseFrame(signin, login);
+    serial.current += 1;
+    setSheet({
+      guest: signin.guest,
+      login,
+      found,
+      form,
+      stage: form === null ? { phase: 'error', code: 'no-form' } : { phase: 'asking' },
+    });
+  };
+
+  const pick = (id: string): void => {
+    const login = match?.logins.find((one) => one.id === id);
+    if (login === undefined || login.missing) return setPickerOpen(false);
+    open(login, null);
+  };
+
+  const pickFound = (found: string): void => {
+    const answered = search?.answer;
+    const result =
+      typeof answered === 'object' && answered !== null
+        ? answered.results.find((one) => foundKey(one) === found)
+        : undefined;
+    if (search === null || result === undefined || !result.matches) return;
+    open(foundLogin(result, search.origin), result);
+  };
+
+  const remove = (id: string): void => {
+    void removeFromBook(id).catch(() => {});
+  };
+
+  const primary = (): void => {
+    if (sheet === null) return;
+    if (sheet.stage.phase === 'asking') {
+      if (sheet.form !== null) send(sheet, sheet.form);
+      return;
+    }
+    if (sheet.stage.phase !== 'error') return;
+    if (sheet.stage.code === 'not-found') {
+      if (sheet.found === null) remove(sheet.login.id);
+      closeSheet('back');
+      return;
+    }
+    const next = retryForm(signin, sheet.login, sheet.form);
+    const current = signin === null ? sheet : { ...sheet, guest: signin.guest };
+    if (next.send && next.form !== null) send(current, next.form);
+    else
+      setSheet({
+        ...current,
+        form: next.form,
+        stage: next.form === null ? { phase: 'error', code: 'no-form' } : { phase: 'asking' },
+      });
+  };
+
+  const cancel = (): void => {
+    for (const guest of cancelOutFills(out.current)) void peekCancel(guest).catch(() => {});
+    closeSheet('back');
+  };
+
+  const fillCode = (): void => {
+    if (signin === null || filled === null || filled.guest !== signin.guest) return;
+    const guest = signin.guest;
+    const form = codeForm(signin);
+    setCodeRefused(null);
+    if (form === null) {
+      setCodeRefused({ guest, code: 'no-form' });
+      return;
+    }
+    peekFill({ guest, frame: form.frame, origin: form.origin, pick: filled.pick, step: 'code' }).then(
+      (result) => {
+        if (!result.ok && result.code !== 'cancelled') setCodeRefused({ guest, code: result.code });
+      },
+      () => setCodeRefused({ guest, code: 'failed' }),
+    );
+  };
+
+  const onNotice = (kind: NoticeAction): void => {
+    if (signin === null) return;
+    if (kind === 'clear') {
+      void peekClear(signin.guest).catch(() => {});
+      toPage();
+    } else if (kind === 'fill-code') {
+      fillCode();
+      toPage();
+    } else if (kind === 'try-another') openPicker();
+    else void peekOpenOnePassword().catch(() => {});
+  };
+
+  const os = hostOs();
+  // A page that asks for a passkey: the Password book learns its logins have one, once per request.
+  const asked = passkeyAsked(signin);
+  const askedKey = asked?.key ?? null;
+  const askedOrigin = asked?.origin ?? null;
+  const told = useRef<string | null>(null);
+  useEffect(() => {
+    if (askedKey === null || askedOrigin === null || told.current === askedKey) return;
+    told.current = askedKey;
+    void peekPasskeySeen(askedOrigin).catch(() => {});
+  }, [askedKey, askedOrigin]);
+  const passkey = sheet === null ? passkeySheetModel(signin, match, os, outside.name, passkeyClosed, hidden) : null;
+
+  const passkeyPrimary = (): void => {
+    if (passkey === null) return;
+    setPasskeyClosed(passkey.key);
+    if (passkey.action?.kind === 'open-browser') outside.open();
+    else if (passkey.action?.kind === 'use-password') {
+      // The fill sheet's Cancel gives the focus to the page that asked, not to whatever opened the picker last.
+      returnTo.current = null;
+      open(passkey.action.login, null);
+    }
+  };
+
+  const passkeyCancel = (): void => {
+    if (passkey === null) return;
+    setPasskeyClosed(passkey.key);
+    page.current?.focus();
+  };
+
+  const model =
+    sheet === null || signin === null
+      ? null
+      : sheetModel(
+          signin,
+          sheet.login,
+          sheet.form,
+          sheet.stage.phase,
+          sheet.stage.phase === 'error' ? sheet.stage.code : null,
+          os,
+          sheet.found !== null,
+        );
+  const guest = signin?.guest ?? null;
+  const shownFlow = flowKey(signin);
+  const notice =
+    shownFlow !== null && shownFlow === closed
+      ? null
+      : noticeModel(signin, {
+          otp: filled !== null && filled.guest === guest && filled.otp,
+          codeRefused: codeRefused !== null && codeRefused.guest === guest ? codeRefused.code : null,
+          os,
+        });
+  return {
+    key,
+    keyShown,
+    picker: signin === null || match === null ? null : pickerModel(signin, match),
+    pickerOpen: pickerShown,
+    onPickerOpenChange: (next: boolean): void => {
+      if (next) openPicker();
+      else setPickerOpen(false);
+    },
+    openPicker,
+    pick,
+    search: search === null ? null : searchModel(search.query, search.answer),
+    query: search?.query ?? '',
+    onSearchAll: (): void => {
+      const origin = signin === null ? null : searchOrigin(signin);
+      if (origin !== null) setSearch({ query: '', origin, answer: null });
+    },
+    onQuery: (query: string): void => {
+      setSearch((was) => (was === null ? null : { ...was, query, answer: null }));
+    },
+    pickFound,
+    openOnePassword: (): void => {
+      void peekOpenOnePassword().catch(() => {});
+    },
+    remove,
+    sheet: model ?? passkey?.model ?? null,
+    sheetShown:
+      sheet !== null
+        ? JSON.stringify([sheet.login.id, sheet.form?.frame ?? null, sheet.form?.origin ?? null, sheet.stage])
+        : passkey !== null
+          ? JSON.stringify(['passkey', passkey.key, passkey.model.primary])
+          : '',
+    live: sheet === null ? (passkey?.live ?? false) : signin?.flow?.phase === 'waiting',
+    sheetLinkOff: model !== null && sheet?.stage.phase === 'error' && sheet.stage.code === 'link-off',
+    primary: sheet === null ? passkeyPrimary : primary,
+    cancel: sheet === null ? passkeyCancel : cancel,
+    notice,
+    onNotice,
+    onNoticeClose: (): void => {
+      setClosed(shownFlow);
+      toPage();
+    },
+    signUp: pickerOpen ? menuFor : signUp,
+    onMake: (): void => {
+      setPickerOpen(false);
+      if (menuFor !== null && menuHolds) save.make(menuFor);
+    },
+    saveNotice: save.notice,
+    onSaveAction: (kind: SaveAction): void => {
+      if (save.onAction(kind)) toPage();
+    },
+    onVault: save.onVault,
+    onNever: (until: number): void => {
+      save.onNever(until);
+      toPage();
+    },
+    onSaveClose: (): void => {
+      save.onClose();
+      toPage();
+    },
+    pickerCloseFocus,
+  };
 }
 
 /** A tab's commands, as the pane hands them on: from a key in the pane, or from MAIN for a key inside the page. */
@@ -319,6 +1056,7 @@ function PageTabPage({
   const kind = tab.kind;
   const isPreview = kind === 'preview';
   const isAgent = kind === 'agent';
+  const signsIn = kind === 'web' || kind === 'local';
   const via = kind === 'web' || kind === 'local' ? tab.via : null;
   const src = tab.src;
   const control = isAgent ? agentView(agent, waiting) : null;
@@ -366,6 +1104,16 @@ function PageTabPage({
   const [googleDismissed, setGoogleDismissed] = useState(false);
   const [notice, setNotice] = useState(() => via === 'click' && !peekNoticeSeen());
   const [hadNotice] = useState(notice);
+  const openOutside = (): void => {
+    if (tab.kind === 'preview') openPreviewInBrowser(tab.previewId);
+    else if (tab.kind !== 'agent' || tabKindOf(page.url) !== null) openInBrowser(page.url);
+  };
+  // MAIN reads sign-in forms of web and local guests only: an agent tab's session runs no frame preload.
+  const signIn = usePeekSignin(tab.id, signsIn, editing, ref, { name: browser.name, open: openOutside });
+  const keyShown = signIn.keyShown && signIn.picker !== null;
+  const keyShownRef = useRef(keyShown);
+  keyShownRef.current = keyShown;
+  const openKeyMenu = signIn.openPicker;
 
   useEffect(() => {
     if (notice) markPeekNoticeSeen();
@@ -398,6 +1146,7 @@ function PageTabPage({
     };
     const onReady = (): void => {
       ready.current = true;
+      if (signsIn) setTabGuest(tab.id, element.getWebContentsId());
       read();
       const holder = focusHolder.current;
       focusHolder.current = null;
@@ -445,8 +1194,9 @@ function PageTabPage({
     for (const [name, listener] of events) element.addEventListener(name, listener);
     return () => {
       for (const [name, listener] of events) element.removeEventListener(name, listener);
+      setTabGuest(tab.id, null);
     };
-  }, [element, isPreview]);
+  }, [element, isPreview, signsIn, tab.id]);
 
   const crash = agent?.crash ?? 0;
   useEffect(() => {
@@ -561,9 +1311,12 @@ function PageTabPage({
           return;
         case 'toggle-pane':
           return;
+        case 'key-menu':
+          if (keyShownRef.current) openKeyMenu();
+          return;
       }
     },
-    [find.open, find.query, isPreview, kind, locked, openFind, search, startEdit, tab.id, view],
+    [find.open, find.query, isPreview, kind, locked, openFind, openKeyMenu, search, startEdit, tab.id, view],
   );
 
   useEffect(() => {
@@ -587,10 +1340,6 @@ function PageTabPage({
   };
 
   const onGoogle = kind === 'web' && hostLabel(page.url) === 'accounts.google.com';
-  const openOutside = (): void => {
-    if (tab.kind === 'preview') openPreviewInBrowser(tab.previewId);
-    else if (tab.kind !== 'agent' || tabKindOf(page.url) !== null) openInBrowser(page.url);
-  };
   const count =
     find.query === ''
       ? ''
@@ -642,16 +1391,44 @@ function PageTabPage({
     );
   } else {
     address = (
-      <Tooltip content={withKeys(WEB.editAddress, WEB.keys.address, mac)}>
-        <button type="button" className={styles.address} onClick={startEdit}>
-          {kind === 'local' ? (
-            <Server className={styles.addressIcon} size={14} strokeWidth={1.75} aria-hidden="true" />
-          ) : (
-            <Lock className={styles.addressIcon} size={14} strokeWidth={1.75} aria-hidden="true" />
-          )}
-          <MiddleText className={styles.addressText} text={page.url} title={page.url} />
-        </button>
-      </Tooltip>
+      <div className={peekStyles.addressGroup}>
+        <Tooltip content={withKeys(WEB.editAddress, WEB.keys.address, mac)}>
+          <button
+            type="button"
+            className={cn(styles.address, keyShown && peekStyles.addressWithKey)}
+            onClick={startEdit}
+          >
+            {kind === 'local' ? (
+              <Server className={styles.addressIcon} size={14} strokeWidth={1.75} aria-hidden="true" />
+            ) : (
+              <Lock className={styles.addressIcon} size={14} strokeWidth={1.75} aria-hidden="true" />
+            )}
+            <MiddleText className={styles.addressText} text={page.url} title={page.url} />
+          </button>
+        </Tooltip>
+        {keyShown && signIn.picker !== null ? (
+          <span className={peekStyles.keySlot}>
+            <PeekKey
+              model={signIn.key}
+              picker={signIn.picker}
+              open={signIn.pickerOpen}
+              onOpenChange={signIn.onPickerOpenChange}
+              onPick={signIn.pick}
+              mac={mac}
+              search={signIn.search}
+              query={signIn.query}
+              onSearchAll={signIn.onSearchAll}
+              onQuery={signIn.onQuery}
+              onPickFound={signIn.pickFound}
+              onOpenOnePassword={signIn.openOnePassword}
+              onRemove={signIn.remove}
+              signUp={signIn.signUp}
+              onMake={signIn.onMake}
+              closeFocus={signIn.pickerCloseFocus}
+            />
+          </span>
+        ) : null}
+      </div>
     );
   }
 
@@ -746,174 +1523,192 @@ function PageTabPage({
           </Button>
         </Tooltip>
       </div>
-      {isPreview || isAgent ? null : <AddressError id={errorId} shown={editing && addressError} mac={mac} />}
-      {live !== undefined && control !== null ? (
-        <AgentBar
-          view={control}
-          live={live}
-          nudge={live.nudge + pressNudge}
-          rootRef={barRef}
-          onTakeOver={() => {
-            agentTabAction(tab.id, 'take-over');
-            ref.current?.focus();
-          }}
-          onHandBack={() => agentTabAction(tab.id, 'hand-back')}
-          onStop={() => agentTabAction(tab.id, 'stop')}
+      <div className={peekStyles.below}>
+        <PeekSheet
+          model={signIn.sheet}
+          shown={signIn.sheetShown}
+          live={signIn.live}
+          linkOff={signIn.sheetLinkOff}
+          onPrimary={signIn.primary}
+          onCancel={signIn.cancel}
         />
-      ) : null}
-      {tab.kind === 'agent' && blocked !== null ? (
-        <AgentBlocked
-          url={blocked.url}
-          mode={tab.mode}
-          mac={mac}
-          open={live !== undefined && live.blocked !== null}
-          browser={blocked.exact === null ? null : openIn}
-          onOpen={() => {
-            if (blocked.exact !== null) openInBrowser(blocked.exact);
-          }}
-          onDismiss={() => dismissAgentBlocked(tab.id)}
+        {isPreview || isAgent ? null : <AddressError id={errorId} shown={editing && addressError} mac={mac} />}
+        {live !== undefined && control !== null ? (
+          <AgentBar
+            view={control}
+            live={live}
+            nudge={live.nudge + pressNudge}
+            rootRef={barRef}
+            onTakeOver={() => {
+              agentTabAction(tab.id, 'take-over');
+              ref.current?.focus();
+            }}
+            onHandBack={() => agentTabAction(tab.id, 'hand-back')}
+            onStop={() => agentTabAction(tab.id, 'stop')}
+          />
+        ) : null}
+        {tab.kind === 'agent' && blocked !== null ? (
+          <AgentBlocked
+            url={blocked.url}
+            mode={tab.mode}
+            mac={mac}
+            open={live !== undefined && live.blocked !== null}
+            browser={blocked.exact === null ? null : openIn}
+            onOpen={() => {
+              if (blocked.exact !== null) openInBrowser(blocked.exact);
+            }}
+            onDismiss={() => dismissAgentBlocked(tab.id)}
+          />
+        ) : null}
+        <PeekNotice model={signIn.notice} onAction={signIn.onNotice} onClose={signIn.onNoticeClose} />
+        <PeekSaveNotice
+          model={signIn.saveNotice}
+          onAction={signIn.onSaveAction}
+          onVault={signIn.onVault}
+          onNever={signIn.onNever}
+          onClose={signIn.onSaveClose}
         />
-      ) : null}
-      {hadNotice ? (
-        <div className={styles.foldWrap} data-open={notice ? '' : undefined}>
-          <div className={styles.foldInner} inert={!notice}>
-            <div className={styles.peekNotice}>
-              <p className={styles.peekText} role="status">
-                {WEB.peekNotice.text}{' '}
-                <span className={styles.peekHint}>
-                  {fill(mac ? WEB.peekNotice.hint.mac : WEB.peekNotice.hint.other, { browser: browser.name })}
-                </span>
-              </p>
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => {
-                  setNotice(false);
-                  void navigate('/settings');
-                }}
-              >
-                {WEB.peekNotice.settings}
-              </Button>
-              <Button variant="ghost" size="sm" onClick={() => setNotice(false)}>
-                {WEB.peekNotice.gotIt}
-              </Button>
+        {hadNotice ? (
+          <div className={styles.foldWrap} data-open={notice ? '' : undefined}>
+            <div className={styles.foldInner} inert={!notice}>
+              <div className={styles.peekNotice}>
+                <p className={styles.peekText} role="status">
+                  {WEB.peekNotice.text}{' '}
+                  <span className={styles.peekHint}>
+                    {fill(mac ? WEB.peekNotice.hint.mac : WEB.peekNotice.hint.other, { browser: browser.name })}
+                  </span>
+                </p>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setNotice(false);
+                    void navigate('/settings');
+                  }}
+                >
+                  {WEB.peekNotice.settings}
+                </Button>
+                <Button variant="ghost" size="sm" onClick={() => setNotice(false)}>
+                  {WEB.peekNotice.gotIt}
+                </Button>
+              </div>
+            </div>
+          </div>
+        ) : null}
+        <div className={styles.foldWrap} data-open={find.open ? '' : undefined}>
+          <div className={styles.foldInner} inert={!find.open}>
+            <div className={styles.find}>
+              <CompactField className={styles.findField}>
+                <SearchField
+                  ref={findRef}
+                  label={WEB.find}
+                  placeholder={WEB.find}
+                  value={find.query}
+                  onValueChange={(query) => {
+                    setFind((was) => ({ ...was, query }));
+                    search(query, true, false);
+                  }}
+                  onKeyDown={onFindKey}
+                />
+              </CompactField>
+              <span className={styles.count} aria-live="polite">
+                {count}
+              </span>
+              <IconButton
+                label={WEB.findPrevious}
+                icon={<ChevronUp size={16} strokeWidth={1.75} />}
+                disabled={find.total === 0}
+                onClick={() => search(find.query, false, true)}
+              />
+              <IconButton
+                label={WEB.findNext}
+                icon={<ChevronDown size={16} strokeWidth={1.75} />}
+                disabled={find.total === 0}
+                onClick={() => search(find.query, true, true)}
+              />
+              <IconButton label={WEB.findClose} icon={<X size={16} strokeWidth={1.75} />} onClick={closeFind} />
             </div>
           </div>
         </div>
-      ) : null}
-      <div className={styles.foldWrap} data-open={find.open ? '' : undefined}>
-        <div className={styles.foldInner} inert={!find.open}>
-          <div className={styles.find}>
-            <CompactField className={styles.findField}>
-              <SearchField
-                ref={findRef}
-                label={WEB.find}
-                placeholder={WEB.find}
-                value={find.query}
-                onValueChange={(query) => {
-                  setFind((was) => ({ ...was, query }));
-                  search(query, true, false);
-                }}
-                onKeyDown={onFindKey}
-              />
-            </CompactField>
-            <span className={styles.count} aria-live="polite">
-              {count}
-            </span>
-            <IconButton
-              label={WEB.findPrevious}
-              icon={<ChevronUp size={16} strokeWidth={1.75} />}
-              disabled={find.total === 0}
-              onClick={() => search(find.query, false, true)}
+        {onGoogle && !googleDismissed ? (
+          <div className={styles.notice}>
+            <NoticeLine
+              tone="warning"
+              text={WEB.googleSignIn}
+              onClose={{ label: WEB.dismiss, run: () => setGoogleDismissed(true) }}
             />
-            <IconButton
-              label={WEB.findNext}
-              icon={<ChevronDown size={16} strokeWidth={1.75} />}
-              disabled={find.total === 0}
-              onClick={() => search(find.query, true, true)}
-            />
-            <IconButton label={WEB.findClose} icon={<X size={16} strokeWidth={1.75} />} onClick={closeFind} />
           </div>
-        </div>
-      </div>
-      {onGoogle && !googleDismissed ? (
-        <div className={styles.notice}>
-          <NoticeLine
-            tone="warning"
-            text={WEB.googleSignIn}
-            onClose={{ label: WEB.dismiss, run: () => setGoogleDismissed(true) }}
-          />
-        </div>
-      ) : null}
-      <div className={styles.stage}>
-        <div className={styles.bar} data-loading={page.loading ? '' : undefined} aria-hidden="true" />
-        <webview
-          ref={attach}
-          className={styles.page}
-          src={src}
-          partition={partitionOf(tab)}
-          data-agent-ticket={ticket ?? undefined}
-          {...POPUPS}
-        />
-        {locked ? (
-          <div
-            className={styles.agentShield}
-            aria-hidden="true"
-            onPointerDown={(event) => {
-              event.preventDefault();
-              if (control !== 'driving') return;
-              focusTakeOver(barRef.current);
-              setPressNudge((n) => n + 1);
-            }}
-          />
         ) : null}
-        {page.crashed ? (
-          <div className={styles.failed}>
-            <EmptyState
-              icon={pageIcon}
-              title={WEB.crashedTitle}
-              description={pageText(WEB.crashed)}
-              action={
-                <div className={styles.actions}>
-                  <Button variant="secondary" size="sm" onClick={() => ref.current?.reload()}>
-                    {WEB.reloadPage}
-                  </Button>
-                  <Button variant="ghost" size="sm" onClick={() => closeTab(tab.id)}>
-                    {WEB.pane.closeTab}
-                  </Button>
-                </div>
-              }
+        <div className={styles.stage}>
+          <div className={styles.bar} data-loading={page.loading ? '' : undefined} aria-hidden="true" />
+          <webview
+            ref={attach}
+            className={styles.page}
+            src={src}
+            partition={partitionOf(tab)}
+            data-agent-ticket={ticket ?? undefined}
+            {...POPUPS}
+          />
+          {locked ? (
+            <div
+              className={styles.agentShield}
+              aria-hidden="true"
+              onPointerDown={(event) => {
+                event.preventDefault();
+                if (control !== 'driving') return;
+                focusTakeOver(barRef.current);
+                setPressNudge((n) => n + 1);
+              }}
             />
-          </div>
-        ) : page.failure !== null ? (
-          <div className={styles.failed}>
-            <EmptyState
-              icon={pageIcon}
-              title={
-                local
-                  ? fill(WEB.local.failedTitle, { host: hostLabel(page.url) })
-                  : isPreview
-                    ? WEB.preview.failedTitle
-                    : WEB.failedTitle
-              }
-              description={pageText(
-                local ? WEB.local.failed : isPreview ? WEB.preview.failed : failureText(page.failure),
-              )}
-              action={
-                <div className={styles.actions}>
-                  {locked ? null : (
-                    <Button variant="secondary" size="sm" onClick={() => run('reload')}>
-                      {WEB.retry}
+          ) : null}
+          {page.crashed ? (
+            <div className={styles.failed}>
+              <EmptyState
+                icon={pageIcon}
+                title={WEB.crashedTitle}
+                description={pageText(WEB.crashed)}
+                action={
+                  <div className={styles.actions}>
+                    <Button variant="secondary" size="sm" onClick={() => ref.current?.reload()}>
+                      {WEB.reloadPage}
                     </Button>
-                  )}
-                  <Button variant="ghost" size="sm" onClick={openOutside}>
-                    {local ? openIn : WEB.openInBrowser}
-                  </Button>
-                </div>
-              }
-            />
-          </div>
-        ) : null}
+                    <Button variant="ghost" size="sm" onClick={() => closeTab(tab.id)}>
+                      {WEB.pane.closeTab}
+                    </Button>
+                  </div>
+                }
+              />
+            </div>
+          ) : page.failure !== null ? (
+            <div className={styles.failed}>
+              <EmptyState
+                icon={pageIcon}
+                title={
+                  local
+                    ? fill(WEB.local.failedTitle, { host: hostLabel(page.url) })
+                    : isPreview
+                      ? WEB.preview.failedTitle
+                      : WEB.failedTitle
+                }
+                description={pageText(
+                  local ? WEB.local.failed : isPreview ? WEB.preview.failed : failureText(page.failure),
+                )}
+                action={
+                  <div className={styles.actions}>
+                    {locked ? null : (
+                      <Button variant="secondary" size="sm" onClick={() => run('reload')}>
+                        {WEB.retry}
+                      </Button>
+                    )}
+                    <Button variant="ghost" size="sm" onClick={openOutside}>
+                      {local ? openIn : WEB.openInBrowser}
+                    </Button>
+                  </div>
+                }
+              />
+            </div>
+          ) : null}
+        </div>
       </div>
     </div>
   );

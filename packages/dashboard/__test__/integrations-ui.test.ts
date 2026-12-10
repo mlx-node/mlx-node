@@ -1,7 +1,11 @@
-/** Pure rules of Settings, Integrations: the Gmail and GitHub rows, and which sign-ins the shell's dialog shows. */
+/**
+ * Pure rules of Settings, Integrations: the Gmail, GitHub and 1Password rows, and which sign-ins the shell's dialog
+ * shows.
+ */
 
-import { describe, expect, it } from 'vite-plus/test';
+import { describe, expect, expectTypeOf, it } from 'vite-plus/test';
 
+import * as ServerOp from '../src/onepassword/types.js';
 import { fill } from '../ui/src/lib/chat-strings.js';
 import type { GhAuthState } from '../ui/src/lib/github-types.js';
 import { GMAIL } from '../ui/src/lib/gmail-strings.js';
@@ -13,10 +17,15 @@ import {
   githubRowModel,
   gmailChecks,
   gmailRowModel,
+  onePasswordAppName,
+  onePasswordCurrent,
+  onePasswordRemoteModel,
+  onePasswordRowModel,
   PROGRESS_STARTING,
   PROGRESS_WAITING,
   signInChecks,
 } from '../ui/src/lib/integrations-view.js';
+import * as PageOp from '../ui/src/lib/onepassword-types.js';
 import { SETTINGS } from '../ui/src/lib/settings-strings.js';
 
 const DANA = 'dana.lee@gmail.com';
@@ -272,5 +281,171 @@ describe('the GitHub row', () => {
     expect(githubHead(gh({ kind: 'outdated' })).extra).toBe('get-cli');
     expect(githubHead(gh({ kind: 'error', reason: 'timeout' })).extra).toBeNull();
     expect(githubHead(gh({ kind: 'error', reason: 'unreadable' })).extra).toEqual({ command: GH.statusCommand });
+  });
+});
+
+describe('the 1Password row', () => {
+  const OP = INTEGRATIONS.onePassword;
+  const READY: PageOp.OnePasswordApp = { state: 'ready', version: '8.12.48' };
+  const PERSONAL: PageOp.OnePasswordAccount = { id: 'Personal', label: 'Personal', url: null, status: 'asks' };
+
+  function op(change: Partial<PageOp.OnePasswordState> = {}): PageOp.OnePasswordState {
+    return { available: true, app: READY, accounts: [], attempt: null, checkedAt: 1, ...change };
+  }
+
+  function attempt(phase: PageOp.OnePasswordAttemptPhase, change: Partial<PageOp.OnePasswordAttempt> = {}) {
+    return { seq: 3, account: 'Personal', label: 'Personal', url: null, phase, message: null, ...change };
+  }
+
+  it('keeps the page copy of the wire shapes equal to the host', () => {
+    expectTypeOf<PageOp.OnePasswordState>().toEqualTypeOf<ServerOp.OnePasswordState>();
+    expectTypeOf<PageOp.OnePasswordCliAccounts>().toEqualTypeOf<ServerOp.OnePasswordCliAccounts>();
+    expectTypeOf<PageOp.OnePasswordSwitch>().toEqualTypeOf<ServerOp.OnePasswordSwitch>();
+    expectTypeOf<PageOp.OnePasswordConnectInput>().toEqualTypeOf<ServerOp.OnePasswordConnectInput>();
+    expect(PageOp.ONEPASSWORD_ACCOUNTS_MAX).toBe(ServerOp.ONEPASSWORD_ACCOUNTS_MAX);
+    expect(PageOp.ONEPASSWORD_FIELD_MAX).toBe(ServerOp.ONEPASSWORD_FIELD_MAX);
+  });
+
+  it('keeps the page copy of the Password book shapes equal to the host', () => {
+    expectTypeOf<PageOp.OnePasswordHelperCode>().toEqualTypeOf<ServerOp.OnePasswordHelperCode>();
+    expectTypeOf<PageOp.PasswordBookState>().toEqualTypeOf<ServerOp.PasswordBookState>();
+    expectTypeOf<PageOp.BookLoginView>().toEqualTypeOf<ServerOp.BookLoginView>();
+    expectTypeOf<PageOp.BookLogin>().toEqualTypeOf<ServerOp.BookLogin>();
+    expectTypeOf<PageOp.BookKey>().toEqualTypeOf<ServerOp.BookKey>();
+    expectTypeOf<PageOp.BookKeyUse>().toEqualTypeOf<ServerOp.BookKeyUse>();
+    expectTypeOf<PageOp.BookKeyFields>().toEqualTypeOf<ServerOp.BookKeyFields>();
+    expectTypeOf<PageOp.BookKeyAddInput>().toEqualTypeOf<ServerOp.BookKeyAddInput>();
+    expectTypeOf<PageOp.OnePasswordHelperField>().toEqualTypeOf<ServerOp.OnePasswordHelperField>();
+    expectTypeOf<PageOp.BookCandidates>().toEqualTypeOf<ServerOp.BookCandidates>();
+    expectTypeOf<PageOp.BookAddInput>().toEqualTypeOf<ServerOp.BookAddInput>();
+    expectTypeOf<PageOp.BookSettingsInput>().toEqualTypeOf<ServerOp.BookSettingsInput>();
+    expectTypeOf<PageOp.BookUsernamesInput>().toEqualTypeOf<ServerOp.BookUsernamesInput>();
+    expectTypeOf<PageOp.BookUsernames>().toEqualTypeOf<ServerOp.BookUsernames>();
+    expect(PageOp.BOOK_LOGINS_MAX).toBe(ServerOp.BOOK_LOGINS_MAX);
+    expect(PageOp.BOOK_PICKS_MAX).toBe(ServerOp.BOOK_PICKS_MAX);
+    expect(PageOp.BOOK_USERNAMES_MAX).toBe(ServerOp.BOOK_USERNAMES_MAX);
+    expect(PageOp.BOOK_KEYS_MAX).toBe(ServerOp.BOOK_KEYS_MAX);
+    expect(PageOp.BOOK_WAIT_MS).toBe(ServerOp.BOOK_WAIT_MS);
+    expect(PageOp.BOOK_CALL_MS).toBe(ServerOp.BOOK_CALL_MS);
+  });
+
+  it('reads and offers nothing while the window controls another Mac', () => {
+    expect(onePasswordRemoteModel()).toEqual({
+      key: 'remote',
+      line: { text: 'Not available while you control another Mac.', tone: 'quiet' },
+      action: 'none',
+      progress: null,
+      details: 'none',
+      attempt: null,
+    });
+  });
+
+  it('drops a state read on another connection, so a switch shows nothing of the old host', () => {
+    const state = op({ accounts: [PERSONAL] });
+    expect(onePasswordCurrent({ generation: 4, state }, 4)).toBe(state);
+    expect(onePasswordCurrent({ generation: 4, state }, 5)).toBeUndefined();
+    expect(onePasswordCurrent(undefined, 5)).toBeUndefined();
+  });
+
+  it('checks first, and offers Try again when the state could not be read', () => {
+    expect(onePasswordRowModel(undefined, false, null, false, 'mac')).toMatchObject({
+      key: 'loading',
+      line: { text: INTEGRATIONS.checking, tone: 'live' },
+      action: 'none',
+    });
+    expect(onePasswordRowModel(undefined, true, null, false, 'mac')).toMatchObject({
+      line: { text: OP.loadError, tone: 'error' },
+      action: 'reload',
+    });
+  });
+
+  it('names the app for each system, with its version when known', () => {
+    expect(onePasswordAppName('8.12.48', 'mac')).toBe('1Password for Mac 8.12.48');
+    expect(onePasswordAppName(null, 'windows')).toBe('1Password for Windows');
+    expect(onePasswordAppName(null, 'linux')).toBe('1Password for Linux');
+  });
+
+  it('offers Set up with no app, Check again with an old one, and says when the build has no helper', () => {
+    const none = onePasswordRowModel(op({ app: { state: 'not-found', version: null } }), false, null, false, 'mac');
+    expect(none).toMatchObject({
+      action: 'setup',
+      details: 'setup',
+      line: { text: 'Sign in to websites in Peek with your 1Password logins.' },
+    });
+    // ConnectStates "Not found" and AddAccount "Connect pressed", word for word; the unlock is the system's own.
+    expect(fill(OP.waitingText, { unlock: OP.unlock.mac })).toBe(
+      '1Password shows "Allow Portato to get account access". Choose Allow. 1Password may ask for Touch ID.',
+    );
+    expect(fill(OP.waitingText, { unlock: OP.unlock.windows })).toContain('may ask for Windows Hello.');
+    const old = onePasswordRowModel(op({ app: { state: 'too-old', version: '8.9.14' } }), false, null, false, 'mac');
+    expect(old).toMatchObject({
+      action: 'check',
+      details: 'too-old',
+      line: { text: '1Password for Mac 8.9.14 is too old', tone: 'warning' },
+    });
+    expect(
+      onePasswordRowModel(op({ app: { state: 'too-old', version: null } }), false, null, true, 'mac').line,
+    ).toEqual({
+      text: OP.checking,
+      tone: 'live',
+    });
+    expect(onePasswordRowModel(op({ available: false }), false, null, false, 'mac')).toMatchObject({
+      action: 'none',
+      details: 'none',
+      line: { text: OP.unavailable },
+    });
+  });
+
+  it('shows the name field with no account, and waits with Cancel and the hairline', () => {
+    expect(onePasswordRowModel(op(), false, null, false, 'mac')).toMatchObject({
+      action: 'none',
+      details: 'form',
+      line: { text: '1Password for Mac 8.12.48 · no account yet', tone: 'quiet' },
+    });
+    const waiting = onePasswordRowModel(op({ attempt: attempt('waiting') }), false, null, false, 'mac');
+    expect(waiting).toMatchObject({
+      key: 'waiting',
+      action: 'cancel',
+      progress: PROGRESS_WAITING,
+      details: 'form',
+      line: { text: OP.waiting, tone: 'live' },
+    });
+    expect(
+      onePasswordRowModel(op({ accounts: [PERSONAL], attempt: attempt('waiting') }), false, null, false, 'mac').details,
+    ).toBe('accounts');
+  });
+
+  it('shows how a Connect ended only in the window that saw it wait', () => {
+    const cases: Array<[PageOp.OnePasswordAttemptPhase, string, string, string]> = [
+      ['wrong-name', 'No account named Personal', 'error', 'none'],
+      ['denied', OP.denied, 'warning', 'retry'],
+      ['link-off', OP.linkOff, 'warning', 'retry'],
+      ['no-answer', OP.noAnswer, 'error', 'retry'],
+      ['cancelled', OP.cancelled, 'quiet', 'none'],
+    ];
+    for (const [phase, text, tone, action] of cases) {
+      const state = op({ attempt: attempt(phase) });
+      expect(onePasswordRowModel(state, false, 3, false, 'mac')).toMatchObject({ line: { text, tone }, action });
+      expect(onePasswordRowModel(state, false, 2, false, 'mac')).toMatchObject({ key: 'no-account', action: 'none' });
+    }
+    const failed = onePasswordRowModel(op({ attempt: attempt('no-answer') }), false, 3, false, 'mac');
+    expect(failed.details).toBe('outcome');
+    expect(failed.attempt?.phase).toBe('no-answer');
+  });
+
+  it('names the accounts behind Connected, and says which one was just allowed', () => {
+    const two = op({
+      accounts: [PERSONAL, { ...PERSONAL, id: 'A1', label: 'team.1password.com', url: 'team.1password.com' }],
+    });
+    expect(onePasswordRowModel(two, false, null, false, 'mac')).toMatchObject({
+      action: 'toggle',
+      details: 'accounts',
+      line: { text: '1Password for Mac 8.12.48 · 2 accounts', tone: 'quiet' },
+    });
+    const one = op({ accounts: [{ ...PERSONAL, status: 'allowed' }], attempt: attempt('allowed') });
+    expect(onePasswordRowModel(one, false, 3, false, 'mac').line.text).toBe('Personal is allowed');
+    expect(onePasswordRowModel(one, false, null, false, 'mac').line.text).toBe('1Password for Mac 8.12.48 · 1 account');
+    const expired = op({ accounts: [PERSONAL], attempt: attempt('expired') });
+    expect(onePasswordRowModel(expired, false, 3, false, 'mac').line.text).toBe('Personal asks on next use');
   });
 });

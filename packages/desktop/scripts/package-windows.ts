@@ -37,6 +37,7 @@ import { fileURLToPath } from 'node:url';
 import { packager } from '@electron/packager';
 
 import { APP_NAME, APP_PUBLISHER } from '../src/app-name.js';
+import { bundleCloudflareClient, bundledCloudflareClientLine } from '../src/cloudflare-client.js';
 import { bundleGoogleClient, bundledGoogleClientLine } from '../src/google-client.js';
 import { PayloadError } from './payload.js';
 import { assertSemver, ReleaseVersionError, windowsInstallerFileName, windowsMsixFileName } from './release-version.js';
@@ -226,6 +227,8 @@ async function packageApp(appVersion: string, iconPath: string): Promise<string>
   // Gmail's Google client, from this build's env, before the PE files are signed and setup.exe / MSIX are built from
   // this directory. Without it the app still ships, and Gmail reads as unavailable in this build.
   console.log(bundledGoogleClientLine(bundleGoogleClient(resources, process.env)));
+  // Portato's Cloudflare OAuth client id, the same way. Without it Remote over Cloudflare asks for an API token.
+  console.log(bundledCloudflareClientLine(bundleCloudflareClient(resources, process.env)));
   return packagedPath;
 }
 

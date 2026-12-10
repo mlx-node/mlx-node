@@ -531,7 +531,7 @@ impl Decoder {
             && n.dtype()? == DType::BFloat16
         {
             if let Some(down_bank) = self.weights.resident_bank(&down_key) {
-                if rows <= 16
+                if rows <= 32
                     && let Some(w_down_bf16) = down_bank.bf16_matrix()?
                 {
                     let inj_bank = if inject {
@@ -1002,7 +1002,7 @@ impl Decoder {
         }
         let c = self.config.clone();
         if super::super::cuda_qwen4_fast_enabled()
-            && (2..=16).contains(&rows)
+            && (2..=32).contains(&rows)
             && c.hc_count == 4
             && matches!(c.hidden_size, 2048 | 2560)
             && x.dtype()? == DType::BFloat16

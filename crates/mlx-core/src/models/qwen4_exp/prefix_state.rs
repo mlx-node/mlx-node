@@ -841,6 +841,44 @@ pub struct DecodeTrack {
     pub checkpoint: Option<(EntryId, u64, usize)>,
 }
 
+/// Memoized text prompt block-hash chain built during `scheduled_prefix_probe`
+/// and reused across repeated admission probes and `prime_prefix_state_inner`.
+///
+/// Reusing `chain` is valid only while `tokens_guard` is still live (proving
+/// the `AdmittedPagedTurn`'s `Vec<u32>` buffer at `tokens_ptr` has not been
+/// dropped/reallocated), `tokens` has matching `(ptr, len)`, and the hashing
+/// policy inputs (`salt`, `grid`, `pass_invariant`, and when `!pass_invariant`,
+/// `keys`) are unchanged.
+struct CachedTextChain {
+    tokens_guard: std::sync::Weak<()>,
+    tokens_ptr: usize,
+    tokens_len: usize,
+    salt: u64,
+    grid: usize,
+    pass_invariant: bool,
+    keys: Vec<Vec<u64>>,
+    chain: Vec<u64>,
+}
+
+impl CachedTextChain {
+    fn matches(
+        &self,
+        tokens: &[u32],
+        salt: u64,
+        grid: usize,
+        pass_invariant: bool,
+        keys: &[Vec<u64>],
+    ) -> bool {
+        self.tokens_guard.strong_count() > 0
+            && self.tokens_ptr == tokens.as_ptr() as usize
+            && self.tokens_len == tokens.len()
+            && self.salt == salt
+            && self.grid == grid
+            && self.pass_invariant == pass_invariant
+            && (pass_invariant || self.keys.as_slice() == keys)
+    }
+}
+
 /// One loaded model's stored states and the running turns' points. Model
 /// thread only.
 pub struct States {
@@ -862,14 +900,27 @@ pub struct States {
     /// (`publish_prefix_point`, `reclaim_with`, `prune`, `release`, `reset`)
     /// so `HybridSchedulerState::stored_prefix` re-probes waiting turns.
     pub(super) probe_generation: u64,
-    /// Memoized `(allocator_identity, removal_epoch, store_generation, grid)`
-    /// of the last completed [`Self::prune`] sweep so repeated calls when
-    /// neither the KV prefix cache nor the state store changed exit in O(1).
+    /// Bounded cache of recently probed text prompt block-hash chains so
+    /// `scheduled_prefix_probe` and `prime_prefix_state_inner` avoid hashing
+    /// the entire 120K–220K prompt twice.
+    probed_text_chains: std::cell::RefCell<Vec<CachedTextChain>>,
+    /// Memoized `(allocator_identity, removal_epoch, ram_generation, grid)`
+    /// of the last completed [`Self::prune`] sweep:
+    /// - When `(allocator_identity, removal_epoch, grid)` match and
+    ///   `ram_generation` is unchanged, exit in O(1).
+    /// - When `(allocator_identity, removal_epoch, grid)` match and only new
+    ///   RAM entries were inserted/promoted (`ram_generation` advanced), only
+    ///   check entries with `entry.ram_generation() > checked_ram_gen` instead
+    ///   of re-scanning all historical entries.
+    /// - When `removal_epoch`, allocator, or `grid` changes, re-verify every
+    ///   RAM entry.
     last_pruned: Option<(usize, u64, u64, usize)>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub min_anchor_tokens: usize,
     #[cfg(any(test, feature = "test-hooks"))]
     pub room_override: Option<u64>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub prune_checked_entries: u64,
 }
 
 impl States {
@@ -888,11 +939,14 @@ impl States {
             interval: CHECKPOINT_INTERVAL,
             counters: Counters::default(),
             probe_generation: 0,
+            probed_text_chains: std::cell::RefCell::new(Vec::new()),
             last_pruned: None,
             #[cfg(any(test, feature = "test-hooks"))]
             min_anchor_tokens: crate::tools::inkling::MIN_STRUCTURAL_PREFIX_BREAKPOINT_TOKENS,
             #[cfg(any(test, feature = "test-hooks"))]
             room_override: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            prune_checked_entries: 0,
         }
     }
 
@@ -937,6 +991,7 @@ impl States {
     /// goes.
     pub fn reset(&mut self, keep_durable: bool) {
         self.last_pruned = None;
+        self.probed_text_chains.borrow_mut().clear();
         self.decode_tracks.clear();
         let seqs: Vec<SeqId> = self.turns.keys().copied().collect();
         for seq in seqs {
@@ -974,17 +1029,34 @@ impl States {
     /// disk only stays.
     pub fn prune(&mut self, adapter: &PagedKVCacheAdapter, grid: usize) {
         let alloc_id = adapter.allocator_identity();
-        let store_gen = self.store.generation();
+        let ram_gen = self.store.ram_generation();
+        #[cfg(any(test, feature = "test-hooks"))]
+        let mut checked_entries = 0u64;
         let (removal_epoch, stale) = adapter.with_prefix_cache_probe(|alloc| {
             let epoch = alloc.prefix_cache_removal_epoch();
-            if self.last_pruned == Some((alloc_id, epoch, store_gen, grid)) {
-                return (epoch, None);
-            }
+            let checked_ram_gen = match self.last_pruned {
+                Some((prev_alloc, prev_epoch, prev_ram_gen, prev_grid))
+                    if prev_alloc == alloc_id && prev_epoch == epoch && prev_grid == grid =>
+                {
+                    if prev_ram_gen == ram_gen {
+                        return (epoch, None);
+                    }
+                    Some(prev_ram_gen)
+                }
+                _ => None,
+            };
             let stale: Vec<(EntryId, bool)> = self
                 .store
                 .entries()
                 .filter_map(|entry| {
                     let cell = entry.ram()?;
+                    if checked_ram_gen.is_some_and(|checked| entry.ram_generation() <= checked) {
+                        return None;
+                    }
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    {
+                        checked_entries += 1;
+                    }
                     if cell.grid != grid {
                         return Some((entry.id(), false));
                     }
@@ -994,6 +1066,10 @@ impl States {
                 .collect();
             (epoch, Some(stale))
         });
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            self.prune_checked_entries = self.prune_checked_entries.saturating_add(checked_entries);
+        }
         let Some(stale) = stale else {
             return;
         };
@@ -1010,12 +1086,14 @@ impl States {
         if changed {
             self.bump_probe_generation();
         }
-        self.last_pruned = Some((alloc_id, removal_epoch, self.store.generation(), grid));
+        self.last_pruned = Some((alloc_id, removal_epoch, self.store.ram_generation(), grid));
     }
 
-    /// Like [`Self::match_ram`], reusing a precomputed block hash `chain` (from
-    /// `self.store.compute_chain`) and holding a single allocator lock across
-    /// candidate checks.
+    /// The deepest RAM-resident text state whose lineage is a strict prefix of
+    /// `tokens` under `keys` and `salt`, matching `grid`, AND whose entire KV
+    /// block chain (`0..depth/BLOCK_ROWS`) is currently hot in `adapter`,
+    /// reusing a precomputed block hash `chain` (from `self.store.compute_chain`)
+    /// and holding a single allocator lock across candidate checks.
     pub(super) fn match_ram_with_chain(
         &self,
         adapter: &PagedKVCacheAdapter,
@@ -1044,26 +1122,80 @@ impl States {
         })
     }
 
-    /// The deepest RAM-resident text state whose lineage is a strict prefix of
-    /// `tokens` under `keys` and `salt`, matching `grid`, AND whose entire KV
-    /// block chain (`0..depth/BLOCK_ROWS`) is currently hot in `adapter`.
-    /// Pure read-only probe suitable for `scheduled_prefix_probe`.
-    pub(super) fn match_ram(
+    /// Like [`Self::match_ram_with_chain`], reusing or memoizing the computed
+    /// block-hash chain in `probed_text_chains` when `tokens_identity` is live
+    /// so repeated admission probes and `prime_prefix_state_inner` avoid
+    /// hashing long text prompts multiple times.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn match_ram_cached(
         &self,
         adapter: &PagedKVCacheAdapter,
         tokens: &[u32],
+        tokens_identity: Option<&std::sync::Arc<()>>,
         keys: &[Vec<u64>],
         salt: u64,
         grid: usize,
+        pass_invariant: bool,
     ) -> Option<StoreHit> {
-        self.store.entries().next()?;
+        const MAX_CACHED_CHAINS: usize = 4;
+        {
+            let mut chains = self.probed_text_chains.borrow_mut();
+            chains.retain(|entry| entry.tokens_guard.strong_count() > 0);
+            if let Some(entry) = chains
+                .iter()
+                .find(|entry| entry.matches(tokens, salt, grid, pass_invariant, keys))
+            {
+                return self.match_ram_with_chain(adapter, tokens, keys, &entry.chain, salt, grid);
+            }
+        }
         let lineage = Lineage {
             tokens,
             extra_keys: keys,
             salt,
         };
         let chain = self.store.compute_chain(lineage);
-        self.match_ram_with_chain(adapter, tokens, keys, &chain, salt, grid)
+        let hit = self.match_ram_with_chain(adapter, tokens, keys, &chain, salt, grid);
+        if let Some(identity) = tokens_identity {
+            let mut chains = self.probed_text_chains.borrow_mut();
+            chains.retain(|entry| entry.tokens_guard.strong_count() > 0);
+            if chains.len() >= MAX_CACHED_CHAINS {
+                chains.remove(0);
+            }
+            chains.push(CachedTextChain {
+                tokens_guard: std::sync::Arc::downgrade(identity),
+                tokens_ptr: tokens.as_ptr() as usize,
+                tokens_len: tokens.len(),
+                salt,
+                grid,
+                pass_invariant,
+                keys: if pass_invariant {
+                    Vec::new()
+                } else {
+                    keys.to_vec()
+                },
+                chain,
+            });
+        }
+        hit
+    }
+
+    /// Consume a memoized text prompt block-hash chain populated by
+    /// [`Self::match_ram_cached`] if its identity guard is still live and all
+    /// hashing parameters match.
+    pub(super) fn take_probed_text_chain(
+        &self,
+        tokens: &[u32],
+        salt: u64,
+        grid: usize,
+        pass_invariant: bool,
+        keys: &[Vec<u64>],
+    ) -> Option<Vec<u64>> {
+        let mut chains = self.probed_text_chains.borrow_mut();
+        chains.retain(|entry| entry.tokens_guard.strong_count() > 0);
+        let idx = chains
+            .iter()
+            .position(|entry| entry.matches(tokens, salt, grid, pass_invariant, keys))?;
+        Some(chains.swap_remove(idx).chain)
     }
 
     /// Whether any stored state in RAM (or on disk when `include_disk`) is a
@@ -1508,22 +1640,8 @@ impl States {
             extra_keys: keys,
             salt,
         };
-        let mut out = Vec::new();
-        let _ = self
-            .store
-            .deepest_accepted_within_with_chain(lineage, chain, usize::MAX, |id| {
-                if let Some(entry) = self.store.get(id)
-                    && entry.depth() > floor
-                    && entry.ram().is_none()
-                {
-                    out.push(StoreHit {
-                        id,
-                        depth: entry.depth(),
-                    });
-                }
-                false
-            });
-        out
+        self.store
+            .collect_matching_above_with_chain(lineage, chain, floor, |entry| entry.ram().is_none())
     }
 
     /// The states of `tokens` on disk only, deeper than `floor`, the deepest
@@ -1677,4 +1795,85 @@ pub fn durable(entry: &Entry<Cell>) -> bool {
     entry
         .disk()
         .is_some_and(|copy| copy.landed && !copy.chain_owed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probed_text_chain_reuses_while_guard_live_and_invalidates_on_drop() {
+        let states = States::with_user_open(Vec::new(), Vec::new());
+        let tokens: Vec<u32> = (0..128).map(|i| 10 + i).collect();
+        let keys = bf16_text_keys(&tokens);
+        let salt = 42u64;
+        let grid = 64usize;
+        let expected_chain = states.store.compute_chain(Lineage {
+            tokens: &tokens,
+            extra_keys: &keys,
+            salt,
+        });
+
+        let guard = std::sync::Arc::new(());
+        states
+            .probed_text_chains
+            .borrow_mut()
+            .push(CachedTextChain {
+                tokens_guard: std::sync::Arc::downgrade(&guard),
+                tokens_ptr: tokens.as_ptr() as usize,
+                tokens_len: tokens.len(),
+                salt,
+                grid,
+                pass_invariant: true,
+                keys: Vec::new(),
+                chain: expected_chain.clone(),
+            });
+
+        // Mismatched salt or grid must NOT consume the cached chain.
+        assert!(
+            states
+                .take_probed_text_chain(&tokens, salt + 1, grid, true, &keys)
+                .is_none()
+        );
+        assert!(
+            states
+                .take_probed_text_chain(&tokens, salt, grid + 32, true, &keys)
+                .is_none()
+        );
+
+        // Matching probe while `guard` is live consumes the exact chain once.
+        let taken = states
+            .take_probed_text_chain(&tokens, salt, grid, true, &keys)
+            .expect("live guard with matching parameters must hit");
+        assert_eq!(taken, expected_chain);
+        assert!(
+            states
+                .take_probed_text_chain(&tokens, salt, grid, true, &keys)
+                .is_none(),
+            "second take after consumption must miss"
+        );
+
+        // Dropping the identity guard immediately invalidates any cached entry
+        // even for the exact same `(ptr, len)` (zero ABA risk).
+        states
+            .probed_text_chains
+            .borrow_mut()
+            .push(CachedTextChain {
+                tokens_guard: std::sync::Arc::downgrade(&guard),
+                tokens_ptr: tokens.as_ptr() as usize,
+                tokens_len: tokens.len(),
+                salt,
+                grid,
+                pass_invariant: true,
+                keys: Vec::new(),
+                chain: expected_chain,
+            });
+        drop(guard);
+        assert!(
+            states
+                .take_probed_text_chain(&tokens, salt, grid, true, &keys)
+                .is_none(),
+            "dropped identity guard must never match even at the same pointer and length"
+        );
+    }
 }

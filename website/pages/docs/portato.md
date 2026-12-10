@@ -79,37 +79,50 @@ A new conversation starts in Ask. Moving up a mode asks you to confirm. The mode
 
 ## Remote {#remote}
 
-Your laptop can use the engine of a bigger Mac, or its whole Portato. Both Macs must be on the same network, or reachable by address.
+Your laptop can use the engine of a bigger device, or its whole Portato. Remote works between Macs, RTX Spark and DGX Spark, in any mix. Portato names each one by its kind; any other computer shows as a device. Both devices must be on the same network, or reachable by address. Away from home, they can also meet through your own Cloudflare account.
 
-1. On the Mac that shares, open **Settings › Remote**. Under **Sharing mode**, pick **Inference only** or **Full control**.
-2. On your other Mac, open **Settings › Remote** and click **Pair** beside the Mac under **Nearby Macs**. For a Mac that is not listed, for example over Tailscale, click **Pair with an address**, type its address and port (8443 unless you changed it), and click **Send request**.
-3. On the Mac that shares, a dialog asks to pair, on any page. With Full control sharing, pick the access for the new Mac: **Full control** or **Inference only**. Click **Approve**. The dialog shows a PIN and a verification code for 2 minutes.
-4. On your other Mac, type the PIN and the verification code. Pairing starts when both are complete. If the verification code does not match the one on the Mac that shares, do not pair.
-5. Pick **Use its engine** to run models on the paired Mac, or **Control** and the Mac's name to use its whole Portato (Full control only), and click **Connect**. Later, click the host pill in the title bar and pick **Engine**, **Control**, or **This Mac** to go back.
+1. On the device that shares, open **Settings › Remote**. Under **Sharing mode**, pick **Inference only** or **Full control**.
+2. On your other device, open **Settings › Remote** and click **Pair** beside the device under **Nearby devices**. For a device that is not listed, for example over Tailscale, click **Pair with an address**, type its address and port (8443 unless you changed it), and click **Send request**.
+3. On the device that shares, a dialog asks to pair, on any page. With Full control sharing, pick the access for the new device: **Full control** or **Inference only**. Click **Approve**. The dialog shows a PIN and a verification code for 2 minutes.
+4. On your other device, type the PIN and the verification code. Pairing starts when both are complete. If the verification code does not match the one on the device that shares, do not pair.
+5. Pick **Use its engine** to run models on the paired device, or **Control** and the device's name to use its whole Portato (Full control only), and click **Connect**. Later, click the host pill in the title bar and pick **Engine**, **Control**, or **This Mac** (**This RTX Spark**, **This DGX Spark**) to go back.
 
-To pair without a request, for example when the other Mac cannot reach this one first: on the Mac that shares, click **Show a PIN instead** under **Pair a Mac**, then **Copy pairing code**. On your other Mac, click **Pair with an address**, then **Paste a pairing code**, paste it and click **Pair**. The pairing code holds the address, the access and the PIN, so send it to your other Mac only in a private way, for example with AirDrop.
+To pair without a request, for example when the other device cannot reach this one first: on the device that shares, click **Show a PIN instead** under **Pair a device**, then **Copy pairing code**. On your other device, click **Pair with an address**, then **Paste a pairing code**, paste it and click **Pair**. The pairing code holds the address, the access and the PIN, so send it to your other device only in a private way, for example with AirDrop.
 
 macOS asks once to let Portato find devices on your local network (Local Network permission). In a Remote control session the host's Remote settings and Gmail sign-in can be changed only on the host.
 
+### Away from home (Cloudflare) {#remote-cloudflare}
+
+Portato can reach the device that shares from anywhere through a small relay in your own free Cloudflare account. You need no domain and no other app.
+
+1. On the device that shares, open **Settings › Remote**. Under **Reach this Mac from anywhere** (**this RTX Spark**, **this DGX Spark**), click **Set up** beside **Cloudflare**.
+2. Your browser opens Cloudflare. Sign in, pick the account and allow access, then go back to Portato. If your sign-in reaches more than one account, the row asks which one gets the relay. The row reads **Ready** when the relay works. A new address can take a few minutes the first time.
+3. Pair your other devices as usual. Paired devices learn the relay when they next connect, and use it on their own when they are away from your network. Their saved host then reads **Connected through Cloudflare**.
+
+To pair a device that is already away, click **Copy address** on the device that shares, and send the address only in a private way: it holds the relay's access key. On the other device, click **Pair with an address**, paste it in **Address** and click **Send request**. On the device that shares, the pair request shows an address like **203.0.113.7 through Cloudflare**.
+
+On your network, paired devices connect directly and skip Cloudflare. Away from home, Cloudflare carries only the TLS 1.3 connection that Portato already encrypts end to end between the two devices, with a post-quantum key exchange, so Cloudflare cannot read it. It sees the IP addresses of both devices, when they connect and how many bytes pass. Portato runs no server. If Cloudflare's free daily limit is used up, the row says when it resets (00:00 UTC). **Details**, then **Turn off**, deletes the relay from your Cloudflare account. Paired devices can still connect on your network.
+
 ### Two modes
 
-| Mode           | What a paired Mac can do                                                                                                                                                              |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Inference only | Use this Mac's engine. Chat and Work on the paired Mac run on it, and Work edits files on the paired Mac. Its Engine and Overview pages show this Mac's live speed, turns and history |
-| Full control   | All of the above, and use this Mac's Chat, Work and Control Panel, with this Mac's folders                                                                                            |
+| Mode           | What a paired device can do                                                                                                                                                                       |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Inference only | Use this device's engine. Chat and Work on the paired device run on it, and Work edits files on the paired device. Its Engine and Overview pages show this device's live speed, turns and history |
+| Full control   | All of the above, and use this device's Chat, Work and Control Panel, with this device's folders                                                                                                  |
 
-Sharing is off until you pick a mode. The title bar pill reads **This Mac · Sharing** while this Mac shares, and **Mac Studio · Engine** or **Mac Studio · Remote** while you use a Mac named Mac Studio.
+Sharing is off until you pick a mode. The title bar pill reads **This Mac · Sharing** (**This RTX Spark · Sharing**, **This DGX Spark · Sharing**) while this device shares, and **Studio · Engine** or **Studio · Remote** while you use a device named Studio.
 
 ### Security {#remote-security}
 
-| What              | How                                                                                                                                                    |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Connection        | TLS 1.3 with the post-quantum X25519MLKEM768 key exchange on both sides. A connection that cannot use it fails and is not downgraded                   |
-| Host identity     | An ML-DSA-65 key, bound to the host's certificate. Your Mac pins that certificate (SHA-256) when you pair                                              |
-| PIN               | 6 digits. It lasts 2 minutes, works once, and locks after 5 wrong tries                                                                                |
-| Over the network  | Pairing sends a proof made from the PIN and bound to the host's certificate, not the PIN. A pairing code holds the PIN: share it only in a private way |
-| Verification code | 8 characters (`XXXX-XXXX`) shown on the host. You type it on your Mac, which checks that it paired the right host                                      |
-| Access            | Each paired Mac gets its own token. **Revoke** on the host ends it, and that Mac must pair again                                                       |
+| What              | How                                                                                                                                                                                                                                                     |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Connection        | TLS 1.3 with the post-quantum X25519MLKEM768 key exchange on both sides. A connection that cannot use it fails and is not downgraded                                                                                                                    |
+| Host identity     | An ML-DSA-65 key, bound to the host's certificate. Your device pins that certificate (SHA-256) when you pair                                                                                                                                            |
+| PIN               | 6 digits. It lasts 2 minutes, works once, and locks after 5 wrong tries                                                                                                                                                                                 |
+| Over the network  | Pairing sends a proof made from the PIN and bound to the host's certificate, not the PIN. A pairing code holds the PIN: share it only in a private way                                                                                                  |
+| Verification code | 8 characters (`XXXX-XXXX`) shown on the host. You type it on your device, which checks that it paired the right host                                                                                                                                    |
+| Access            | Each paired device gets its own token. **Revoke** on the host ends it, and that device must pair again                                                                                                                                                  |
+| Cloudflare        | Optional. The relay runs in your own Cloudflare account and passes the encrypted connection through. It turns away a connection without its access key before it reaches your device. Cloudflare sees IP addresses, timing and byte counts, not content |
 
 ### mlx serve servers
 

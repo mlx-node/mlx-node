@@ -9,8 +9,8 @@
  */
 
 /**
- * The keys each web, Gmail and browser tool reads; a text with any other key is not read. A browser tool's list holds
- * every alias its lenient reader takes (`chat/browser/args.ts`).
+ * The keys each web, Gmail, sign-in and browser tool reads; a text with any other key is not read. A browser tool's
+ * list holds every alias its lenient reader takes (`chat/browser/args.ts`).
  */
 export const WEB_INPUT_KEYS = {
   mlx_web__web_search: ['query', 'count', 'recency'],
@@ -39,9 +39,11 @@ export const WEB_INPUT_KEYS = {
   mlx_browser__browser_scroll: ['direction', 'dir'],
   mlx_browser__browser_back: [],
   mlx_browser__browser_screenshot: [],
+  mlx_logins__list_logins: ['site'],
+  mlx_logins__fill_login: ['id', 'reason'],
 } as const;
 
-/** The keys a tool name may have in a text: none for a name that is not a web, Gmail or browser tool. */
+/** The keys a tool name may have in a text: none for a name that is not a web, Gmail, sign-in or browser tool. */
 export function webInputKeys(toolName: string): readonly string[] {
   return Object.hasOwn(WEB_INPUT_KEYS, toolName) ? WEB_INPUT_KEYS[toolName as keyof typeof WEB_INPUT_KEYS] : [];
 }

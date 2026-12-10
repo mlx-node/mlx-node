@@ -1501,12 +1501,31 @@ impl Decoder {
             // across pause yields; drops cleanly with `aborted = true` if paused
             // or errored).
             let mut pending_ple: Option<ple::PendingPleBatch> = None;
+            // Contended CUDA passes (`budget_ms` positive and finite) use
+            // double-buffered 1-window overlap across 4-layer boundaries so
+            // `pass_started.elapsed()` reflects real GPU wall time without
+            // introducing mid-pass bubbles. Once at least one window has
+            // completed, pause at `elapsed >= budget_ms * 0.75` before launching
+            // another 4-layer window so the already-in-flight window drains
+            // cleanly without double-window budget overshoot. Solo/unbudgeted
+            // passes (`budget_ms <= 0` or infinite) keep zero mid-pass barriers
+            // for peak throughput.
+            let cuda_paced = super::super::cuda_qwen4_fast_enabled()
+                && budget_ms > 0.0
+                && budget_ms.is_finite();
+            let mut prev_barrier: Option<Vec<MxArray>> = None;
+            let mut completed_windows: usize = 0;
             for i in run.next_layer..layers {
                 decoder.check_cancelled()?;
                 let at_yield_boundary = (i + 1).is_multiple_of(4) && i + 1 < layers;
+                let pause_threshold = if cuda_paced && completed_windows >= 1 {
+                    budget_ms * 0.75
+                } else {
+                    budget_ms
+                };
                 let will_yield_immediately = at_yield_boundary
                     && budget_ms > 0.0
-                    && pass_started.elapsed().as_secs_f64() * 1000.0 >= budget_ms;
+                    && pass_started.elapsed().as_secs_f64() * 1000.0 >= pause_threshold;
                 if can_async_ple
                     && !will_yield_immediately
                     && decoder.ple_meta_for(i + 1).is_some()
@@ -1541,47 +1560,130 @@ impl Decoder {
                     run.next_tokens.clear();
                 }
 
-                if at_yield_boundary
-                    && budget_ms > 0.0
-                    && pass_started.elapsed().as_secs_f64() * 1000.0 >= budget_ms
-                {
-                    if let Some(adapter) = &mut decoder.paged {
-                        adapter
-                            .eval_pending_pool_writes()
-                            .map_err(Error::from_reason)?;
-                    }
-                    if let Some(ssd_kv) = &mut decoder.ssd_kv {
-                        ssd_kv.eval_pending_gpu_writes()?;
-                    }
-                    let paused_taps = decoder.pause_taps();
-                    let paused_ckpt = decoder.prefill_ckpt.take();
-                    let mut flush: Vec<&MxArray> = Vec::new();
-                    for s in &run.streams {
-                        flush.push(s);
-                    }
-                    if let Some(ref n) = run.prefill_normed {
-                        flush.push(n);
-                    }
-                    for c in &decoder.caches[..=i] {
-                        flush.extend(c.arrays());
-                    }
-                    if let Some((_, ref ckpt)) = paused_ckpt {
-                        for c in &ckpt[..=i] {
+                if at_yield_boundary && budget_ms > 0.0 {
+                    let mut extra_pause_arrays: Vec<MxArray> = Vec::new();
+                    let should_pause = if cuda_paced {
+                        if prev_barrier.is_none()
+                            && pass_started.elapsed().as_secs_f64() * 1000.0 >= budget_ms
+                        {
+                            true
+                        } else {
+                            let window_start = i.saturating_sub(3).max(run.next_layer);
+                            let mut curr: Vec<MxArray> = Vec::new();
+                            curr.extend(run.streams.iter().cloned());
+                            if let Some(ref n) = run.prefill_normed {
+                                curr.push(n.clone());
+                            }
+                            for c in &decoder.caches[window_start..=i] {
+                                curr.extend(c.arrays().cloned());
+                            }
+                            if let Some((_, ref ckpt)) = decoder.prefill_ckpt {
+                                for c in &ckpt[window_start..=i] {
+                                    curr.extend(c.arrays().cloned());
+                                }
+                            }
+                            let pool_writes = decoder
+                                .paged
+                                .as_ref()
+                                .map(crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval)
+                                .unwrap_or_default();
+                            let had_pool_writes = !pool_writes.is_empty();
+                            curr.extend(pool_writes);
+                            let ssd_writes = decoder
+                                .ssd_kv
+                                .as_ref()
+                                .map(super::super::ssd_kv::SsdKvPool::pending_gpu_write_arrays)
+                                .unwrap_or_default();
+                            let had_ssd_writes = !ssd_writes.is_empty();
+                            curr.extend(ssd_writes);
+                            if !curr.is_empty() {
+                                let curr_refs: Vec<&MxArray> = curr.iter().collect();
+                                MxArray::async_eval_arrays_with_context(
+                                    &curr_refs,
+                                    "qwen4::prefill::cuda_window",
+                                )?;
+                            }
+                            if had_pool_writes
+                                && let Some(adapter) = decoder.paged.as_mut()
+                            {
+                                adapter.mark_pending_pool_writes_submitted();
+                            }
+                            if had_ssd_writes
+                                && let Some(ssd_kv) = decoder.ssd_kv.as_mut()
+                            {
+                                ssd_kv.mark_pending_gpu_writes_submitted();
+                            }
+                            if let Some(prev) = prev_barrier.take()
+                                && !prev.is_empty()
+                            {
+                                let prev_refs: Vec<&MxArray> = prev.iter().collect();
+                                MxArray::eval_arrays_with_context(
+                                    &prev_refs,
+                                    "qwen4::prefill::cuda_window_wait",
+                                )?;
+                                completed_windows += 1;
+                            }
+                            // Only apply the 0.75 early-pause threshold once at
+                            // least one window has completed so every pass makes
+                            // forward progress; pausing here drains the already
+                            // in-flight `curr` window without launching another
+                            // overshooting 4-layer window.
+                            let next_threshold = if completed_windows >= 1 {
+                                budget_ms * 0.75
+                            } else {
+                                budget_ms
+                            };
+                            if pass_started.elapsed().as_secs_f64() * 1000.0 >= next_threshold {
+                                extra_pause_arrays = curr;
+                                true
+                            } else {
+                                prev_barrier = Some(curr);
+                                false
+                            }
+                        }
+                    } else {
+                        pass_started.elapsed().as_secs_f64() * 1000.0 >= budget_ms
+                    };
+                    if should_pause {
+                        if let Some(adapter) = &mut decoder.paged {
+                            adapter
+                                .eval_pending_pool_writes()
+                                .map_err(Error::from_reason)?;
+                        }
+                        if let Some(ssd_kv) = &mut decoder.ssd_kv {
+                            ssd_kv.eval_pending_gpu_writes()?;
+                        }
+                        let paused_taps = decoder.pause_taps();
+                        let paused_ckpt = decoder.prefill_ckpt.take();
+                        let mut flush: Vec<&MxArray> = Vec::new();
+                        flush.extend(extra_pause_arrays.iter());
+                        for s in &run.streams {
+                            flush.push(s);
+                        }
+                        if let Some(ref n) = run.prefill_normed {
+                            flush.push(n);
+                        }
+                        for c in &decoder.caches[..=i] {
                             flush.extend(c.arrays());
                         }
-                    }
-                    if let Some((ref taps, _)) = paused_taps {
-                        for t in taps.iter().flatten() {
-                            flush.push(t);
+                        if let Some((_, ref ckpt)) = paused_ckpt {
+                            for c in &ckpt[..=i] {
+                                flush.extend(c.arrays());
+                            }
                         }
+                        if let Some((ref taps, _)) = paused_taps {
+                            for t in taps.iter().flatten() {
+                                flush.push(t);
+                            }
+                        }
+                        if !flush.is_empty() {
+                            MxArray::eval_arrays_with_context(&flush, "qwen4::prefill::pause")?;
+                        }
+                        run.running_taps = paused_taps;
+                        run.prefill_ckpt = paused_ckpt;
+                        run.next_layer = i + 1;
+                        return Ok(ResumablePrefillOutcome::Paused(Box::new(run)));
                     }
-                    if !flush.is_empty() {
-                        MxArray::eval_arrays_with_context(&flush, "qwen4::prefill::pause")?;
-                    }
-                    run.running_taps = paused_taps;
-                    run.prefill_ckpt = paused_ckpt;
-                    run.next_layer = i + 1;
-                    return Ok(ResumablePrefillOutcome::Paused(Box::new(run)));
                 }
             }
             super::super::memory::maintain_freelist(decoder.weights.plan.physical_bytes);
@@ -1659,6 +1761,9 @@ impl Decoder {
             if super::super::cuda_qwen4_fast_enabled() {
                 completed.extend(decoder.pending_state_arrays());
                 completed.extend(pool_writes.iter());
+                if let Some(ref prev) = prev_barrier {
+                    completed.extend(prev.iter());
+                }
             }
             completed.extend(decoder.pending_ckpt_arrays());
             completed.extend(ssd_writes.iter());

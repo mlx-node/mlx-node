@@ -1,10 +1,11 @@
 /**
- * Words of the How it works card on Settings › Remote. `{x}` is filled by `fill()` in `chat-strings.ts`. Its first two
+ * Words of the How it works card on Settings › Remote. `{x}` is filled by `fill()` in `chat-strings.ts`; `{self}` is
+ * this device's kind (`deviceKindNoun`). Its first two
  * demos use `WHATS_NEW.demo`.
  */
 export const REMOTE_HOW = {
   title: 'How it works',
-  description: 'Use the models of a bigger Mac from this one. Work still edits the folders on this Mac.',
+  description: 'Use the models of a bigger device from this one. Work still edits the folders on this {self}.',
   hide: 'Hide',
   show: 'Show',
   dotsLabel: 'How it works steps',
@@ -14,16 +15,20 @@ export const REMOTE_HOW = {
   guideUrl: 'https://portato.si/docs/portato#remote',
   steps: {
     pair: {
-      title: 'Pair your Macs',
-      text: 'Turn on sharing on the Mac with the models. Click Pair on your other Mac, approve the request, then type the PIN and the verification code.',
+      title: 'Pair your devices',
+      text: 'Turn on sharing on the device with the models. Click Pair on your other device, approve the request, then type the PIN and the verification code.',
     },
     switch: {
       title: 'Pick it in the title bar',
-      text: "Click the pill in the title bar and pick Engine. Chat and Work on this Mac then run on that Mac's models.",
+      text: "Click the pill in the title bar and pick Engine. Chat and Work on this {self} then run on that device's models.",
     },
     models: {
       title: 'Its models, your folders',
-      text: "The model picker lists that Mac's models, each with its quantizations inside. Work still reads and edits the folders on this Mac.",
+      text: "The model picker lists that device's models, each with its quantizations inside. Work still reads and edits the folders on this {self}.",
+    },
+    away: {
+      title: 'Private on every path',
+      text: 'On your network, your devices connect directly and skip Cloudflare. Away from home, your own relay carries the connection, encrypted end to end with post-quantum TLS, so Cloudflare cannot read it.',
     },
   },
   demo: {
@@ -45,5 +50,13 @@ export const REMOTE_HOW = {
       { label: 'UD-Q6_K', size: '29 GB' },
     ],
     more: '{n} more',
+    cloud: 'Cloudflare',
+    cipher: '7f3a 9c1e 04b2',
+    cannotRead: 'Sees only encrypted data',
+    home: 'On your network',
+    direct: 'Direct',
+    away: 'Away from home',
+    relay: 'Through your relay',
+    prompt: 'Summarize this folder',
   },
 } as const;

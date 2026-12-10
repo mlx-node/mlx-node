@@ -277,6 +277,7 @@ function providersBody(
       auth: id === 'duckduckgo' ? 'none' : 'key',
       role: id === 'firecrawl' ? 'crawl' : 'search',
       configured: id === 'duckduckgo' || (id !== 'firecrawl' && keys[id] !== undefined),
+      linked: false,
       check: id === 'firecrawl' ? null : (keys[id] ?? null),
       checkedAt: null,
       selected: id === search,

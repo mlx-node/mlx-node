@@ -29,6 +29,8 @@ export interface OptionListProps {
   disabled?: boolean;
   /** Notes wrap onto more lines instead of ending in an ellipsis. */
   wrap?: boolean;
+  /** Note under the title at any width; a title too long for the row ends in an ellipsis, whole on hover. */
+  stacked?: boolean;
 }
 
 /**
@@ -42,6 +44,7 @@ export function OptionList({
   options,
   disabled = false,
   wrap = false,
+  stacked = false,
 }: OptionListProps): ReactElement {
   const rows = useRef<Array<HTMLDivElement | null>>([]);
   const staticMotion = useStaticMotion();
@@ -95,6 +98,7 @@ export function OptionList({
       aria-disabled={disabled ? true : undefined}
       className={styles.root}
       data-wrap={wrap ? '' : undefined}
+      data-stacked={stacked ? '' : undefined}
       onBlur={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget)) setFocused(null);
       }}
@@ -135,7 +139,9 @@ export function OptionList({
               )}
             </span>
             <span className={styles.text}>
-              <span className={styles.title}>{option.title}</span>
+              <span className={styles.title} title={stacked ? option.title : undefined}>
+                {option.title}
+              </span>
               {busy && option.workingLabel !== undefined ? (
                 <LiveLabel active className={styles.note}>
                   {option.workingLabel}

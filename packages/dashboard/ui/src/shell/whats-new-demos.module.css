@@ -30,218 +30,113 @@
   color: var(--text-secondary);
 }
 
-/* The Peek demos: a small window, the chat column and the pane that opens beside it. --pane is the pane's open width. */
-.panel[data-window] {
-  --pane: 46cqi;
-  flex-direction: row;
-  gap: 0;
-  padding: 0;
-  font-size: var(--text-xs);
-}
-
-.chat {
-  display: flex;
-  min-width: 0;
-  flex: 1 1 auto;
-  flex-direction: column;
-  justify-content: safe flex-end;
-  padding: var(--space-2) var(--space-2-5);
-  background: var(--background);
-}
-
-/* As wide as the column is with the pane open, and centered, so nothing wraps again while the pane opens. */
-.chatBody {
+/* Each demo is drawn on a canvas of its own size (--w x --h, about the stage's 420 x 172 px demo box) and scaled down
+   as a whole when the box is smaller (a narrow window, the website's stage), so no word is cut and no step moves the
+   stage. tan(atan2(a, b)) is a / b as a plain number. */
+.fit {
+  container-type: size;
   display: flex;
   width: 100%;
-  max-width: calc(100cqi - var(--pane) - 2 * var(--space-2-5));
-  flex-direction: column;
-  gap: var(--space-2);
-  margin-inline: auto;
-}
-
-.chatText {
-  margin: 0;
-  color: var(--foreground);
-  line-height: var(--leading-body);
-}
-
-.linkLine {
-  position: relative;
-  line-height: var(--leading-body);
-}
-
-.chatLink {
-  color: var(--accent-strong);
-  text-decoration: underline;
-  text-underline-offset: 2px;
-}
-
-/* The link bar's look: 28 px buttons in a 32 px pill, 6 px over the link and 8 px before it. */
-.linkBar {
-  position: absolute;
-  bottom: calc(100% + 6px);
-  left: -8px;
-  display: flex;
-  box-sizing: border-box;
+  height: 100%;
   align-items: center;
-  gap: var(--space-0-5);
-  padding: 1px 3px;
+  justify-content: center;
+}
+
+.cloudflare,
+.speed,
+.work {
+  position: relative;
+  box-sizing: border-box;
+  display: flex;
+  width: var(--w);
+  height: var(--h);
+  flex: none;
+  flex-direction: column;
+  overflow: hidden;
+  zoom: min(1, tan(atan2(100cqw, var(--w))), tan(atan2(100cqh, var(--h))));
+  user-select: none;
+}
+
+/* Wide enough that the relay's address takes two lines beside Copy address. */
+.cloudflare {
+  --w: 456px;
+  --h: 172px;
+}
+
+.press {
+  display: inline-flex;
+  min-width: 0;
+  flex: none;
+}
+
+/* The laptop's saved host row, in a small panel over the empty foot of the host's card. */
+.laptop {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: var(--space-1);
   border: 1px solid var(--border);
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius-panel);
   background: var(--surface-raised);
   box-shadow: var(--shadow-floating);
-  color: var(--text-secondary);
   white-space: nowrap;
 }
 
-.linkHost {
-  padding-inline: 9px 8px;
-  line-height: var(--leading-body);
+.laptop > :first-child {
+  flex: 1 1 auto;
 }
 
-.linkRule {
-  width: 1px;
-  height: 14px;
-  flex: none;
-  margin-right: var(--space-0-5);
-  background: var(--border);
-}
-
-.linkPress {
-  display: flex;
-}
-
-.linkPress > .linkGroup {
-  padding: 0;
-  border: 0;
-  background: transparent;
-}
-
-.linkPress [data-ebg-item][data-expanded] {
-  background: var(--row-hover);
-}
-
-.linkPress [data-id='peek'] {
-  scale: var(--press, 1);
-}
-
-.userBubble {
-  max-width: 85%;
-  align-self: flex-end;
-  margin: 0;
-  padding: var(--space-1) var(--space-2-5);
-  border-radius: var(--radius-control);
-  background: var(--surface-muted);
-  color: var(--foreground);
-  line-height: var(--leading-body);
-}
-
-/* The pane at its open width, held on the right edge, so the column opens over it instead of squeezing it. */
-.pane {
-  position: relative;
-  flex: none;
-  overflow: hidden;
-}
-
-.paneSurface {
-  position: absolute;
-  inset: 0 0 0 auto;
-  display: flex;
-  width: var(--pane);
-  box-sizing: border-box;
-  flex-direction: column;
-  border-left: 1px solid var(--border);
-  background: var(--surface);
-}
-
-.paneTabs {
-  display: flex;
-  flex: none;
-  align-items: center;
-  padding: var(--space-1-5);
-  border-bottom: 1px solid var(--border);
-}
-
-.paneTab {
-  display: flex;
-  min-width: 0;
-  max-width: 100%;
-  height: 24px;
-  box-sizing: border-box;
-  align-items: baseline;
-  gap: var(--space-1-5);
-  padding: 0 var(--space-2);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-inset);
-  background: var(--surface-raised);
-  box-shadow: var(--shadow-resting);
-  color: var(--foreground);
-  line-height: 22px;
-}
-
-.paneTabIcon {
+/* A dot or a mark and its words, on the middle of the words' cap height. */
+.state {
   display: inline-flex;
   flex: none;
-  align-self: center;
+  align-items: center;
+  gap: var(--space-1);
+  padding-right: var(--space-2);
+  color: var(--success);
+  font-size: var(--text-xs);
+  line-height: 16px;
 }
 
-.paneTabTitle {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.speed {
+  --w: 420px;
+  --h: 172px;
+
+  justify-content: center;
 }
 
-/* On the text's baseline, raised to the middle of the cap height. */
-.statusDot {
-  --dot-size: 6px;
-  width: var(--dot-size);
-  height: var(--dot-size);
-  flex: none;
-  border-radius: 50%;
-  background: var(--success);
-  translate: 0 calc(var(--dot-size) / 2 - 0.5cap);
+.version {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  line-height: 16px;
 }
 
-.page {
-  position: relative;
-  min-height: 0;
-  flex: 1 1 auto;
-  overflow: hidden;
+.work {
+  --w: 420px;
+  --h: 196px;
+
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-inset);
   background: var(--background);
 }
 
-/* The game's own page: dark in both themes. */
-.page[data-kind='preview'] {
-  background: var(--neutral-11);
-}
-
-.prPage {
+/* The newest part at the bottom, as the thread follows a running answer. */
+.thread {
   display: flex;
+  min-height: 0;
+  flex: 1 1 auto;
   flex-direction: column;
-  gap: var(--space-1-5);
-  padding: var(--space-3) var(--space-2-5);
+  justify-content: flex-end;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
 }
 
-.skelTitle {
-  width: 80%;
-  height: 9px;
-  margin-bottom: var(--space-1-5);
-  border-radius: var(--radius-pill);
-  background: var(--surface-muted);
-}
-
-.skelLine {
-  width: 72%;
-  height: 5px;
-  border-radius: var(--radius-pill);
-  background: var(--surface-muted);
-}
-
-.skelLine[data-width='long'] {
-  width: 92%;
-}
-
-.skelLine[data-width='short'] {
-  width: 48%;
+/* A run of step rows edge to edge, bled by the rows' inline padding as the thread's own runs are. */
+.steps {
+  display: grid;
+  min-width: 0;
+  margin-inline: calc(-1 * var(--space-2-5));
 }

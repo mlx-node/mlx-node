@@ -6,6 +6,7 @@ import { act, createElement, Fragment, type ReactElement } from 'react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, describe, expect, it } from 'vite-plus/test';
 
+import { DEFAULT_CLOUDFLARE_STATE, type CloudflareState } from '../src/remote/types.js';
 import type { ApiCall } from '../src/runtime.js';
 import { ToastStack } from '../ui/src/components/arc/toast-stack/toast-stack.js';
 import { RemoteFolderDialog } from '../ui/src/components/remote-folder-dialog.js';
@@ -18,10 +19,15 @@ import { useLiveHistory } from '../ui/src/lib/live-history.js';
 import { useDataVersion, useRuntimeLive } from '../ui/src/lib/live.js';
 import { FOLDER_PICKED_MESSAGE, PICK_FOLDER_MESSAGE, pickFolder } from '../ui/src/lib/pick-folder.js';
 import {
+  cloudflareRowView,
   connectRemoteHost,
   DEFAULT_REMOTE_PORT,
+  formatLocalClock,
+  isCloudflareAddress,
   isRemoteControlSession,
   PQ_TLS_GROUP,
+  relayHostName,
+  savedHostPathLine,
   triggerRemoteDiscover,
   useRemoteState,
   type OutgoingPairRequest,
@@ -88,6 +94,7 @@ function makeRemoteState(overrides: Partial<RemoteState> = {}): RemoteState {
   return {
     available: true,
     isRemoteSession: false,
+    deviceKind: 'mac',
     host: {
       mode: 'off',
       running: false,
@@ -121,6 +128,7 @@ function makeRemoteState(overrides: Partial<RemoteState> = {}): RemoteState {
     savedHosts: [],
     discovering: true,
     outgoingPair: null,
+    cloudflare: { ...DEFAULT_CLOUDFLARE_STATE },
     ...overrides,
   };
 }
@@ -175,7 +183,7 @@ describe('Settings -> Remote tab', () => {
     port: 8443,
     certFpPrefix: 'aabbccdd',
     capabilities: ['inference', 'control'] as ('inference' | 'control')[],
-    hardware: 'M4 Ultra',
+    deviceKind: 'mac' as const,
     pairingOpen: false,
     lastSeenAt: Date.now(),
   };
@@ -331,6 +339,7 @@ describe('TitleBar HostSwitcher', () => {
       pqVerified: true,
       lastConnectedAt: null,
       addedAt: Date.now(),
+      tokenLink: null,
     };
     const localSharing = makeRemoteState({
       host: { ...makeRemoteState().host, mode: 'inference', running: true, boundPort: 8443 },
@@ -1228,7 +1237,6 @@ describe('Engine control in Remote Engine mode', () => {
 
     const startBtn = byRole(page.container, 'button', ENGINE.control.start) as HTMLButtonElement;
     expect(startBtn.disabled).toBe(true);
-    expect(startBtn.title).toBe(ENGINE.control.startDisabledRemoteEngine);
 
     // Clicking the disabled Start button must not issue POST /api/engine/start.
     await act(async () => startBtn.click());
@@ -1346,7 +1354,6 @@ describe('Engine control in Remote Engine mode', () => {
     });
     await waitFor(() => engineRegionText().includes('Inference is not running on Mac Studio.'));
     expect(engineRegionText()).toContain('Remote · Mac Studio');
-    expect(engineRegionText()).toContain('Start it on the host Mac, or switch back to This Mac.');
     expect(engineRegionText()).not.toContain('Start it on the Engine page.');
 
     // Unreachable remote engine -> shows host error, never local start copy.
@@ -1687,5 +1694,129 @@ describe('useRemoteState stale mutation & live precedence guards', () => {
       path: '/Users/me/shared-lib',
     });
     expect('checking' in settled[0]! ? settled[0].checking : undefined).not.toBe(true);
+  });
+});
+
+describe('Cloudflare row and address helpers', () => {
+  const cf = (overrides: Partial<CloudflareState>): CloudflareState => ({
+    ...DEFAULT_CLOUDFLARE_STATE,
+    oauthAvailable: true,
+    tokenTemplateUrl: 'https://dash.cloudflare.com/?to=/:account/api-tokens',
+    ...overrides,
+  });
+  const row = (state: CloudflareState): ReturnType<typeof cloudflareRowView> => cloudflareRowView(state, 'mac');
+
+  it('gives each state its line, tone, button and hairline', () => {
+    expect(row(cf({ status: 'sharing-off' }))).toMatchObject({
+      line: { text: 'Pick a sharing mode first.', tone: 'quiet' },
+      action: { kind: 'set-up', disabled: true },
+      canTurnOff: false,
+    });
+    expect(row(cf({ status: 'not-set-up' })).action).toEqual({
+      kind: 'set-up',
+      label: 'Set up',
+      via: 'browser',
+      disabled: false,
+    });
+    expect(row(cf({ status: 'not-set-up', oauthAvailable: false })).action).toMatchObject({
+      via: 'token',
+    });
+    expect(row(cf({ status: 'browser' }))).toMatchObject({
+      line: { text: 'Finish in your browser', tone: 'live' },
+      action: { kind: 'cancel' },
+      progress: null,
+    });
+    expect(row(cf({ status: 'deploying', progress: 0.5, setUp: true }))).toMatchObject({
+      line: { text: 'Deploying the relay', tone: 'live' },
+      action: null,
+      progress: 0.5,
+      canTurnOff: false,
+    });
+    expect(row(cf({ status: 'warming', progress: 0.9, setUp: true })).line.text).toBe(
+      'Cloudflare is setting up your address. This can take a few minutes.',
+    );
+    const ready = row(
+      cf({
+        status: 'ready',
+        setUp: true,
+        hostName: 'portato-relay-1a2b3c4d5e6f7a8b.alice.workers.dev',
+        accountName: 'Alice',
+      }),
+    );
+    expect(ready).toMatchObject({
+      line: { text: 'Ready · portato-relay-1a2b3c4d5e6f7a8b.alice.workers.dev', tone: 'quiet' },
+      action: { kind: 'copy-address' },
+      canTurnOff: true,
+    });
+    expect(ready.details[0]).toBe('Runs in your Cloudflare account (Alice)');
+    const resetsAt = Date.UTC(2026, 11, 9);
+    expect(row(cf({ status: 'limit', setUp: true, limitResetsAt: resetsAt })).line).toEqual({
+      text: `Cloudflare's free daily limit is used up. It resets at ${formatLocalClock(resetsAt)}.`,
+      tone: 'warning',
+    });
+    expect(row(cf({ status: 'needs-sign-in', setUp: true, auth: 'token' })).action).toEqual({
+      kind: 'sign-in',
+      label: 'Sign in',
+      via: 'token',
+    });
+    expect(row(cf({ status: 'needs-sign-in', setUp: true })).line.text).toBe(
+      'Sign in to Cloudflare again to update the relay.',
+    );
+    const account = 'Sign in to the Cloudflare account that holds this relay (Alice).';
+    expect(row(cf({ status: 'needs-sign-in', setUp: true, error: account })).line).toEqual({
+      text: account,
+      tone: 'warning',
+    });
+    expect(row(cf({ status: 'error', setUp: true, error: 'Nope.' }))).toMatchObject({
+      line: { text: 'Nope.', tone: 'error' },
+      action: { kind: 'retry', label: 'Try again' },
+    });
+    expect(row(cf({ status: 'error', error: 'Nope.' })).action).toMatchObject({
+      kind: 'set-up',
+      label: 'Try again',
+    });
+  });
+
+  it('formats a local clock and the saved host line', () => {
+    const local = new Date(2026, 11, 9, 8, 5).getTime();
+    expect(formatLocalClock(local)).toBe('08:05');
+    const saved = makeRemoteState().savedHosts;
+    expect(saved).toEqual([]);
+    const host = {
+      hostId: 'h',
+      name: 'Studio',
+      kind: 'portato' as const,
+      host: '',
+      port: 0,
+      addresses: [],
+      scope: 'control' as const,
+      pqVerified: true,
+      lastConnectedAt: null,
+      addedAt: 1,
+      tokenLink: null,
+    };
+    expect(savedHostPathLine({ ...host, path: 'relay' })).toBe('Connected through Cloudflare');
+    expect(savedHostPathLine({ ...host, path: 'direct' })).toBeNull();
+    expect(savedHostPathLine(host)).toBeNull();
+  });
+
+  it('tells a Cloudflare address from a host name', () => {
+    const key = 'A'.repeat(43);
+    expect(isCloudflareAddress(`https://portato-relay-1a2b3c4d5e6f7a8b.alice.workers.dev/#k=${key}`)).toBe(true);
+    expect(isCloudflareAddress(`  https://portato-relay-1a2b3c4d5e6f7a8b.alice.workers.dev/#k=${key} `)).toBe(true);
+    expect(isCloudflareAddress(`https://portato-relay-1a2b3c4d5e6f7a8b.alice.workers.dev/#k=${key.slice(1)}`)).toBe(
+      false,
+    );
+    expect(isCloudflareAddress(`https://example.com/#k=${key}`)).toBe(false);
+    expect(isCloudflareAddress(`https://a.alice.workers.dev/x#k=${key}`)).toBe(false);
+    expect(isCloudflareAddress('192.168.1.20')).toBe(false);
+    expect(isCloudflareAddress('studio.local')).toBe(false);
+    expect(relayHostName(` https://portato-relay-1a2b3c4d5e6f7a8b.alice.workers.dev/#k=${key}`)).toBe(
+      'portato-relay-1a2b3c4d5e6f7a8b.alice.workers.dev',
+    );
+    expect(relayHostName('https://portato-relay-1a2b3c4d5e6f7a8b.alice.workers.dev')).toBe(
+      'portato-relay-1a2b3c4d5e6f7a8b.alice.workers.dev',
+    );
+    expect(relayHostName(`not a url #k=${key}`)).toBe('');
   });
 });

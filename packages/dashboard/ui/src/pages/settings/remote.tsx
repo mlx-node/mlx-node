@@ -5,8 +5,16 @@ import { useSearchParams } from 'react-router-dom';
 import { Placeholder } from '../../components/arc-x/placeholder/placeholder';
 import { Alert } from '../../components/arc/alert/alert';
 import { Button } from '../../components/arc/button/button';
+import { showMeHowAction, useShowMeHow } from '../../components/onepassword-switch-guide';
+import { DashboardApiError } from '../../lib/api';
 import { errMessage } from '../../lib/errors';
-import { connectRemoteHost, type DiscoveredPeer, useRemoteState } from '../../lib/remote';
+import {
+  activeHostKind,
+  connectRemoteHost,
+  deviceKindNoun,
+  type DiscoveredPeer,
+  useRemoteState,
+} from '../../lib/remote';
 import { toast } from '../../lib/toast';
 import { PageSection } from '../../shell/page';
 import { RemoteHostSection } from './remote-host';
@@ -23,12 +31,13 @@ interface PairDialogState {
   open: boolean;
 }
 
-/** Settings, Remote: Host Sharing on this Mac + LAN discovery, pairing, and switching to other Macs. */
+/** Settings, Remote: Host Sharing on this device + LAN discovery, pairing, and switching to other devices. */
 export function RemoteSection(): ReactElement {
   const { data: remote, loading, error, refresh } = useRemoteState();
   const [params, setParams] = useSearchParams();
   const [connectBusyKey, setConnectBusyKey] = useState<string | null>(null);
   const [pair, setPair] = useState<PairDialogState | null>(null);
+  const howTo = useShowMeHow();
 
   const openPair = useCallback((target: PairTarget): void => {
     setPair((current) => ({ target, key: (current?.key ?? 0) + 1, open: true }));
@@ -93,6 +102,7 @@ export function RemoteSection(): ReactElement {
   }
 
   const { active } = remote;
+  const self = deviceKindNoun(remote.deviceKind);
 
   const handleConnect = async (mode: ConnectTarget, hostId?: string): Promise<void> => {
     const key = `${mode}:${hostId ?? ''}`;
@@ -102,7 +112,11 @@ export function RemoteSection(): ReactElement {
       await connectRemoteHost(mode === 'local' ? { mode: 'local' } : { mode, hostId });
       await refresh();
     } catch (err) {
-      toast.error('Could not switch connection', { description: errMessage(err) });
+      const linkOff = howTo && err instanceof DashboardApiError && err.reason === 'link-off';
+      toast.error('Could not switch connection', {
+        description: errMessage(err),
+        ...(linkOff ? { action: showMeHowAction(() => void handleConnect(mode, hostId)) } : {}),
+      });
     } finally {
       setConnectBusyKey(null);
     }
@@ -116,9 +130,10 @@ export function RemoteSection(): ReactElement {
             <ShieldCheck size={16} strokeWidth={1.75} className={styles.noticeIcon} aria-hidden="true" />
             <div className={styles.noticeText}>
               <p className={styles.noticeTitle}>
-                You are controlling {active.hostName ?? active.hostAddress ?? 'a remote Mac'}.
+                You are controlling{' '}
+                {active.hostName ?? active.hostAddress ?? `a remote ${deviceKindNoun(activeHostKind(remote))}`}.
               </p>
-              <p className={styles.noticeBody}>Settings below manage this Mac&apos;s remote access.</p>
+              <p className={styles.noticeBody}>Settings below manage this {self}&apos;s remote access.</p>
             </div>
           </div>
           <Button
@@ -128,7 +143,7 @@ export function RemoteSection(): ReactElement {
             loading={connectBusyKey === 'local:'}
             onClick={() => void handleConnect('local')}
           >
-            Back to this Mac
+            Back to this {self}
           </Button>
         </div>
       ) : null}

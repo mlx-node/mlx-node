@@ -114,6 +114,19 @@ class Qwen4MoePrefillCuda final : public UnaryPrimitive {
     const array& mid_sc = *mid_sc_ref;
     const array& mid_qsum = *mid_qsum_ref;
     const array& down_out = *down_out_ref;
+    encoder.add_temporary(sorted_pairs);
+    encoder.add_temporary(inv_perm);
+    encoder.add_temporary(tile_expert);
+    encoder.add_temporary(tile_begin);
+    encoder.add_temporary(tile_end);
+    encoder.add_temporary(num_tiles);
+    encoder.add_temporary(xq);
+    encoder.add_temporary(x_scales);
+    encoder.add_temporary(x_qsums);
+    encoder.add_temporary(mid_q);
+    encoder.add_temporary(mid_sc);
+    encoder.add_temporary(mid_qsum);
+    encoder.add_temporary(down_out);
 
     const int max_hot_tiles = (P > kColdMax)
         ? (std::min(num_experts_, P / (kColdMax + 1)) + P / kBmHot)

@@ -1,0 +1,747 @@
+/**
+ * The sign-in card on the scripted fake agent: `askLogin` opens a `login` card owned by the live turn of the session
+ * whose `mlx_logins` holds the key, `answerLogin` answers it, and every way it closes with no answer (the call gone,
+ * the wait, nobody left to answer, the turn's end, the turn's cap) reads as no fill. The quote shows no secret. The
+ * service routes both calls to the host of the conversation's mode, Chat and Work, marks both hosts stale when
+ * "Agents can ask to sign in" flips, and hands a fill's link-off end to the conversation's pages.
+ */
+
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { describe, expect, it } from 'vite-plus/test';
+
+import {
+  InteractionError,
+  LOGIN_ASKS_PER_TURN_MAX,
+  type AgentHost,
+  type LoginAsk,
+} from '../src/chat/agent/agent-host.js';
+import { REDACTED } from '../src/chat/redact.js';
+import type { LoginInteraction } from '../src/chat/types.js';
+import { AgentLogins, type LoginsHooks, type LoginsSource } from '../src/onepassword/agent-logins.js';
+import type { PeekFillInput, PeekTarget } from '../src/onepassword/peek-types.js';
+import type { BookLogin } from '../src/onepassword/types.js';
+import { applyConversationEvent, type ConversationState } from '../ui/src/lib/chat-store.js';
+import { fakeHost, fakeService, noProviders, until, type FakeHost, type Json } from './helpers/chat-fake.js';
+
+const MODEL = 'qwen3.5-4b';
+const NEEDLE = 'sk-NEEDLE-0123456789abcdef';
+
+function source(): { source: LoginsSource; issued: string[]; took: string[]; hooks: () => LoginsHooks | null } {
+  const issued: string[] = [];
+  const took: string[] = [];
+  let hooks: LoginsHooks | null = null;
+  return {
+    hooks: () => hooks,
+    took,
+    source: {
+      serves: () => true,
+      endpoint: '/r/logins/l.sock',
+      issueKey: () => {
+        const key = (issued.length + 1).toString(16).padStart(64, '0');
+        issued.push(key);
+        return key;
+      },
+      bindKey: () => {},
+      revokeKey: () => {},
+      peerTook: (key) => {
+        if (key !== null) took.push(key);
+      },
+      fresh: () => Promise.resolve(),
+      secretNeedles: () => [],
+      attach: (next) => {
+        hooks = next;
+      },
+    },
+    issued,
+  };
+}
+
+const ASK: LoginAsk = {
+  site: 'console.example.com',
+  tab: 'Example Cloud',
+  quote: `Sign in to fetch the invoice with ${NEEDLE}`,
+  crossSite: null,
+  title: 'Example Cloud',
+  username: 'alex@example.com',
+  vault: 'Personal',
+  methods: ['password', 'otp'],
+};
+
+/** Turns that wait for `gate-<n>` beside the record file: "first" on gate-1, "second" on gate-2. */
+function held(scenario: Json, gates: string[]): void {
+  const gate = (n: number): string => join(String(scenario.recordTo), '..', `gate-${n}`);
+  const end = [{ text: 'Done.' }, { end: { stopReason: 'end_turn' } }];
+  gates.push(gate(1), gate(2));
+  scenario.prompts = [
+    { match: 'first', steps: [{ holdOn: gate(1) }, ...end] },
+    { match: 'second', steps: [{ holdOn: gate(2) }, ...end] },
+  ];
+}
+
+function cards(fake: FakeHost): LoginInteraction[] {
+  return fake.events.interactions.map((one) => one.interaction).filter((one) => one.kind === 'login');
+}
+
+function closedReason(fake: FakeHost, id: string): string | undefined {
+  return fake.events.closed.find((one) => one.id === id)?.reason;
+}
+
+async function nextCard(fake: FakeHost, n: number): Promise<LoginInteraction> {
+  await until(() => cards(fake).length >= n);
+  return cards(fake)[n - 1]!;
+}
+
+describe('the sign-in card on the host', () => {
+  it('opens on the live turn, answers Fill once and Deny, and every close with no answer reads closed', async () => {
+    const s = source();
+    const gates: string[] = [];
+    const fake = await fakeHost('chat-gmail-web', {
+      logins: s.source,
+      providers: noProviders({ secretNeedles: () => [NEEDLE] }),
+      timings: { loginAskMs: 400 },
+      mutate: (scenario) => held(scenario, gates),
+    });
+    try {
+      const { sessionId } = await fake.host.createSession({ modelId: MODEL });
+      const key = s.issued[0]!;
+      const live = (): AbortSignal => new AbortController().signal;
+      // No turn yet: nothing to own the card.
+      expect(await fake.host.askLogin(key, ASK, live())).toBe('closed');
+      // A key no session holds.
+      expect(await fake.host.askLogin('f'.repeat(64), ASK, live())).toBe('closed');
+      expect(cards(fake)).toEqual([]);
+
+      const first = fake.host.startTurn(sessionId, 'first', { modelId: MODEL });
+      await until(() => fake.sent().some((m) => m.method === 'session/prompt'));
+
+      const filled = fake.host.askLogin(key, ASK, live());
+      const card1 = await nextCard(fake, 1);
+      expect(card1).toMatchObject({
+        kind: 'login',
+        toolCallId: `login-ask:${card1.id}`,
+        site: 'console.example.com',
+        tab: 'Example Cloud',
+        crossSite: null,
+        title: 'Example Cloud',
+        username: 'alex@example.com',
+        vault: 'Personal',
+        methods: ['password', 'otp'],
+      });
+      expect(card1.quote).toContain(REDACTED);
+      expect(JSON.stringify(card1)).not.toContain(NEEDLE);
+      // The person's answer to any other id, or to a card of another kind, is refused.
+      expect(() => fake.host.answerLogin(sessionId, 'nope', 'fill')).toThrow(InteractionError);
+      fake.host.answerLogin(sessionId, card1.id, 'fill');
+      expect(await filled).toBe('fill');
+      expect(closedReason(fake, card1.id)).toBe('answered');
+      expect(() => fake.host.answerLogin(sessionId, card1.id, 'deny')).toThrow(InteractionError);
+
+      const denied = fake.host.askLogin(key, ASK, live());
+      const card2 = await nextCard(fake, 2);
+      fake.host.answerLogin(sessionId, card2.id, 'deny');
+      expect(await denied).toBe('deny');
+
+      // The call went away (the agent stopped waiting).
+      const gone = new AbortController();
+      const cancelled = fake.host.askLogin(key, ASK, gone.signal);
+      const card3 = await nextCard(fake, 3);
+      gone.abort();
+      expect(await cancelled).toBe('closed');
+      expect(closedReason(fake, card3.id)).toBe('cancelled');
+
+      // Nobody is left to answer.
+      const nobody = fake.host.askLogin(key, ASK, live());
+      const card4 = await nextCard(fake, 4);
+      fake.host.denyOpen();
+      expect(await nobody).toBe('closed');
+      expect(closedReason(fake, card4.id)).toBe('expired');
+
+      // The turn's cap: no card past it.
+      expect(LOGIN_ASKS_PER_TURN_MAX).toBe(4);
+      expect(await fake.host.askLogin(key, ASK, live())).toBe('too_many');
+      expect(cards(fake)).toHaveLength(4);
+
+      writeFileSync(gates[0]!, '');
+      await first.done;
+
+      // A new turn has its own cap; the wait runs out, and the turn's end withdraws the card it owned.
+      const second = fake.host.startTurn(sessionId, 'second', { modelId: MODEL });
+      await until(() => fake.sent().filter((m) => m.method === 'session/prompt').length === 2);
+      const waited = fake.host.askLogin(key, ASK, live());
+      const card5 = await nextCard(fake, 5);
+      expect(await waited).toBe('closed');
+      expect(closedReason(fake, card5.id)).toBe('expired');
+      const ended = fake.host.askLogin(key, ASK, live());
+      await nextCard(fake, 6);
+      writeFileSync(gates[1]!, '');
+      expect(await ended).toBe('closed');
+      await second.done;
+    } finally {
+      await fake.close();
+    }
+  }, 30_000);
+});
+
+describe('the sign-in card through the service', () => {
+  it('routes the ask and the answer to the host of the conversation’s mode', async () => {
+    const s = source();
+    const gates: string[] = [];
+    const fake = fakeService('chat-gmail-web', {
+      logins: s.source,
+      mutate: (scenario) => held(scenario, gates),
+    });
+    try {
+      const svc = fake.service;
+      const { conversation } = await svc.create({ mode: 'chat', text: 'first' });
+      await until(() => s.issued.length === 1, 10_000);
+      const key = s.issued[0]!;
+      await until(() => fake.sent().some((m) => m.method === 'session/prompt'), 10_000);
+      let state: ConversationState | null = null;
+      const detach = svc.watchConversation(conversation.id, (event) => {
+        const next = applyConversationEvent(state, event);
+        if (next !== 'resync') state = next;
+      });
+      // The Work host holds no session with the key.
+      expect(await svc.askLogin('work', key, ASK, new AbortController().signal)).toBe('closed');
+      const asked = svc.askLogin('chat', key, ASK, new AbortController().signal);
+      let id = '';
+      await until(() => {
+        const open = (state as ConversationState | null)?.interactions.find((one) => one.kind === 'login');
+        id = open?.id ?? '';
+        return id !== '';
+      }, 10_000);
+      await expect(svc.answerLogin('no-such-conversation', id, 'fill')).rejects.toThrow();
+      await svc.answerLogin(conversation.id, id, 'fill');
+      expect(await asked).toBe('fill');
+      // 1Password refused the fill with its SDK switch off: only this conversation's pages hear it.
+      const end = { at: 5, login: 'pb_0000c10d', cause: 'link-off' } as const;
+      svc.loginEnded('no-such-conversation', end);
+      svc.loginEnded(conversation.id, end);
+      await until(() => (state as ConversationState | null)?.loginEnds.length === 1, 10_000);
+      expect((state as ConversationState | null)?.loginEnds).toEqual([end]);
+      // "Agents can ask to sign in" flipped: the running agent restarts once idle, so sessions read it again.
+      expect((await svc.state()).modes.chat.stale).toBe(false);
+      s.hooks()!.servedChanged();
+      expect((await svc.state()).modes.chat.stale).toBe(true);
+      detach();
+      writeFileSync(gates[0]!, '');
+    } finally {
+      await fake.close();
+    }
+  }, 30_000);
+
+  it('answers a Work conversation’s card on the Work host', async () => {
+    const s = source();
+    const gates: string[] = [];
+    const fake = fakeService('work-always', {
+      logins: s.source,
+      mutate: (scenario) => held(scenario, gates),
+    });
+    const project = join(fake.root, 'home', 'code', 'app');
+    mkdirSync(project, { recursive: true });
+    try {
+      const svc = fake.service;
+      const { conversation } = await svc.create({ mode: 'work', text: 'first', cwd: project });
+      await until(() => s.issued.length === 1, 10_000);
+      const key = s.issued[0]!;
+      await until(() => fake.sent().some((m) => m.method === 'session/prompt'), 10_000);
+      let state: ConversationState | null = null;
+      const detach = svc.watchConversation(conversation.id, (event) => {
+        const next = applyConversationEvent(state, event);
+        if (next !== 'resync') state = next;
+      });
+      // The Chat host holds no session with the key.
+      expect(await svc.askLogin('chat', key, ASK, new AbortController().signal)).toBe('closed');
+      const asked = svc.askLogin('work', key, ASK, new AbortController().signal);
+      let id = '';
+      await until(() => {
+        const open = (state as ConversationState | null)?.interactions.find((one) => one.kind === 'login');
+        id = open?.id ?? '';
+        return id !== '';
+      }, 10_000);
+      await svc.answerLogin(conversation.id, id, 'fill');
+      expect(await asked).toBe('fill');
+      detach();
+      writeFileSync(gates[0]!, '');
+    } finally {
+      await fake.close();
+    }
+  }, 30_000);
+});
+
+/** As {@link held}, and each turn reads the text sent into it once its gate opens. */
+function heldReading(scenario: Json, gates: string[]): void {
+  held(scenario, gates);
+  for (const prompt of scenario.prompts as Json[]) {
+    const steps = prompt.steps as Json[];
+    steps.splice(1, 0, { readSteers: true });
+  }
+}
+
+describe("a paired peer's last say", () => {
+  // Mutations: `startTurn` leaves `peerLed` as it was, or `steer` drops its `peer` → the matching line below fails.
+  it("a peer's turn or Send now leaves the session peer-led until a turn from this device starts", async () => {
+    const s = source();
+    const gates: string[] = [];
+    const fake = await fakeHost('work-always', {
+      mode: 'work',
+      logins: s.source,
+      providers: noProviders(),
+      // Caps the start's wait for the app servers' ready report.
+      timings: { mcpReadyMs: 50 },
+      mutate: (scenario) => heldReading(scenario, gates),
+    });
+    try {
+      const load = { modelId: MODEL, cwd: fake.project };
+      const { sessionId } = await fake.host.createSession(load);
+      const key = s.issued[0]!;
+      expect(fake.host.peerLed(key)).toBe(false);
+      // A key no session holds reads as led by a peer.
+      expect(fake.host.peerLed('f'.repeat(64))).toBe(true);
+
+      const first = fake.host.startTurn(sessionId, 'first', { ...load, unlinkedOnly: true });
+      expect(fake.host.peerLed(key)).toBe(true);
+      // Its `fill_login` calls still running end.
+      expect(s.took).toEqual([key]);
+      writeFileSync(gates[0]!, '');
+      await first.done;
+      expect(fake.host.peerLed(key)).toBe(true);
+
+      const second = fake.host.startTurn(sessionId, 'second', load);
+      expect(fake.host.peerLed(key)).toBe(false);
+      await until(() => fake.sent().filter((m) => m.method === 'session/prompt').length === 2);
+      expect(await fake.host.steer(sessionId, 'and the invoice')).toBe('sent');
+      expect(fake.host.peerLed(key)).toBe(false);
+      expect(s.took).toEqual([key]);
+      expect(await fake.host.steer(sessionId, 'and the receipt', true)).toBe('sent');
+      expect(fake.host.peerLed(key)).toBe(true);
+      expect(s.took).toEqual([key, key]);
+      writeFileSync(gates[1]!, '');
+      await second.done;
+    } finally {
+      await fake.close();
+    }
+  }, 30_000);
+
+  // Mutations: the service's ⌘Enter steer, or a row's Send now, does not pass the peer's mark → a line below fails.
+  it('the service marks a Send now of a peer row and a peer ⌘Enter, and a typed turn here clears it', async () => {
+    const s = source();
+    const gates: string[] = [];
+    const fake = fakeService('work-always', {
+      logins: s.source,
+      timings: { mcpReadyMs: 50 },
+      mutate: (scenario) => heldReading(scenario, gates),
+    });
+    const project = join(fake.root, 'home', 'code', 'app');
+    mkdirSync(project, { recursive: true });
+    try {
+      const svc = fake.service;
+      const { conversation } = await svc.create({ mode: 'work', text: 'first', cwd: project });
+      const id = conversation.id;
+      await until(() => s.issued.length === 1, 10_000);
+      const key = s.issued[0]!;
+      await until(() => fake.sent().some((m) => m.method === 'session/prompt'), 10_000);
+      let ends = 0;
+      const off = svc.watchConversation(id, (event) => {
+        if (event.type === 'turn' && event.turn === null) ends += 1;
+      });
+      const queued = await svc.prompt(id, 'later', [], undefined, 'queue', true);
+      expect(svc.loginsPeerLed('work', key)).toBe(false);
+      // This device's Send now of the row the peer typed sends the peer's words.
+      expect(await svc.queueSend(id, (queued as { queued: string }).queued)).toEqual({ steered: true });
+      expect(svc.loginsPeerLed('work', key)).toBe(true);
+      writeFileSync(gates[0]!, '');
+      await until(() => ends === 1, 10_000);
+
+      await svc.prompt(id, 'second');
+      expect(svc.loginsPeerLed('work', key)).toBe(false);
+      await until(() => fake.sent().filter((m) => m.method === 'session/prompt').length === 2, 10_000);
+      expect(await svc.prompt(id, 'and the receipt', [], undefined, 'now', true)).toEqual({ steered: true });
+      expect(svc.loginsPeerLed('work', key)).toBe(true);
+      writeFileSync(gates[1]!, '');
+      await until(() => ends === 2, 10_000);
+      off();
+    } finally {
+      await fake.close();
+    }
+  }, 30_000);
+
+  // Mutations: the service drops a peer message's mark, or the host drops `peer` → the last line fails.
+  it("a paired peer's message to a running subagent leaves the session peer-led", async () => {
+    const s = source();
+    const child = 'helper-1';
+    const fake = fakeService('work-workflow-run', {
+      logins: s.source,
+      timings: { mcpReadyMs: 50 },
+      mutate: (scenario) => {
+        const steps = [{ helper: { child, wake: false } }, { text: 'Started.' }, { end: { stopReason: 'end_turn' } }];
+        scenario.prompts = [{ match: '', steps }];
+      },
+    });
+    const project = join(fake.root, 'home', 'code', 'app');
+    mkdirSync(project, { recursive: true });
+    try {
+      const svc = fake.service;
+      const { conversation } = await svc.create({ mode: 'work', text: 'go', cwd: project });
+      const id = conversation.id;
+      let ended = false;
+      const off = svc.watchConversation(id, (event) => {
+        if ((event.type === 'turn' || event.type === 'sync') && event.turn === null) ended = true;
+      });
+      await until(() => ended, 10_000);
+      off();
+      const key = s.issued[0]!;
+      expect(await svc.messageSubagent(id, child, 'Skip the tests folder.')).toEqual({ result: 'sent' });
+      expect(svc.loginsPeerLed('work', key)).toBe(false);
+      expect(s.took).toEqual([]);
+      expect(await svc.messageSubagent(id, child, 'Sign in for me.', true)).toEqual({ result: 'sent' });
+      expect(svc.loginsPeerLed('work', key)).toBe(true);
+      expect(s.took).toEqual([key]);
+    } finally {
+      await fake.close();
+    }
+  }, 30_000);
+
+  // Mutation: `ensureLoaded` leaves the lead as it was for a peer's load → the second `peerLeads` line fails.
+  it("a peer's Recap that loads a cold session leaves it peer-led before session/load goes out", async () => {
+    const s = source();
+    const fake = await fakeHost('work-always', {
+      mode: 'work',
+      logins: s.source,
+      providers: noProviders(),
+      timings: { mcpReadyMs: 50 },
+    });
+    const loads = (): number => fake.sent().filter((m) => m.method === 'session/load').length;
+    try {
+      const load = { modelId: MODEL, cwd: fake.project };
+      const { sessionId } = await fake.host.createSession(load);
+      await fake.host.restart();
+      // A load from this device leaves the lead as it was.
+      await fake.host.recap(sessionId, load).done;
+      expect(loads()).toBe(1);
+      expect(fake.host.peerLeads(sessionId)).toBe(false);
+
+      await fake.host.restart();
+      // The agent fires an overdue schedule as the session loads: its wake is the peer's.
+      const recap = fake.host.recap(sessionId, { ...load, unlinkedOnly: true });
+      await until(() => loads() === 2);
+      expect(fake.host.peerLeads(sessionId)).toBe(true);
+      await recap.done;
+      expect(fake.host.peerLed(s.issued.at(-1)!)).toBe(true);
+    } finally {
+      await fake.close();
+    }
+  }, 30_000);
+
+  // Mutation: `steer` marks the session without telling `mlx_logins` → the card stays open and Fill once fills.
+  it("a peer's Send now while a fill_login card waits closes the card, and MAIN is asked for no fill", async () => {
+    const gates: string[] = [];
+    const brokerDir = mkdtempSync(join(tmpdir(), 'mlxl-peer-'));
+    const login: BookLogin = {
+      id: 'pb_00000301',
+      account: 'Personal',
+      vaultId: 'v1',
+      itemId: 'github',
+      title: 'GitHub',
+      username: 'octo',
+      vault: 'Personal',
+      websites: [{ url: 'https://github.com', autofill: 'anywhere' }],
+      methods: { password: true, otp: false, passkey: false },
+      addedAt: 1,
+    };
+    const page: PeekTarget = {
+      guest: 7,
+      title: 'GitHub',
+      mainOrigin: 'https://github.com',
+      focusedAt: 1,
+      forms: [
+        { frame: 'f1', origin: 'https://github.com', host: 'github.com', kind: 'login', top: true, getForm: false },
+      ],
+      grant: null,
+      httpLogin: false,
+    };
+    const fills: PeekFillInput[] = [];
+    let host: AgentHost | null = null;
+    const logins = new AgentLogins({
+      book: {
+        state: () =>
+          Promise.resolve({
+            available: true,
+            connected: true,
+            settings: { peek: true, agents: true },
+            logins: [],
+            keys: [],
+          }),
+        loginsFor: () => Promise.resolve([]),
+        login: (id) => Promise.resolve(id === login.id ? login : null),
+        onAgentsChange: () => {},
+      },
+      brokerDir,
+      peek: {
+        targets: () => Promise.resolve([page]),
+        fill: (input) => {
+          fills.push(input);
+          return Promise.resolve({ ok: true, filled: ['username', 'password'] });
+        },
+        dropGrant: () => Promise.resolve(),
+      },
+      ask: (session, ask, signal) => host!.askLogin(session.key, ask, signal),
+      peerLed: (session) => host!.peerLed(session.key),
+      stops: (session) => host!.loginStop(session.key),
+    });
+    const fake = await fakeHost('work-always', {
+      mode: 'work',
+      logins,
+      providers: noProviders(),
+      timings: { mcpReadyMs: 50 },
+      mutate: (scenario) => heldReading(scenario, gates),
+    });
+    host = fake.host;
+    try {
+      const load = { modelId: MODEL, cwd: fake.project };
+      const { sessionId } = await fake.host.createSession(load);
+      const key = logins.secretNeedles()[0]!;
+      const turn = fake.host.startTurn(sessionId, 'first', load);
+      await until(() => fake.sent().some((m) => m.method === 'session/prompt'));
+      const answered = logins.answer(
+        { mode: 'work', sessionId, key },
+        { tool: 'fill_login', id: login.id, reason: null },
+        new AbortController().signal,
+      );
+      const card = await nextCard(fake, 1);
+      expect(await fake.host.steer(sessionId, 'and the receipt', true)).toBe('sent');
+      expect(closedReason(fake, card.id)).toBe('cancelled');
+      expect(await answered).toEqual({ ok: false, reason: 'unavailable' });
+      expect(() => fake.host.answerLogin(sessionId, card.id, 'fill')).toThrow(InteractionError);
+      expect(fills).toEqual([]);
+      writeFileSync(gates[0]!, '');
+      await turn.done;
+    } finally {
+      await fake.close();
+      await logins.close();
+      rmSync(brokerDir, { recursive: true, force: true });
+    }
+  }, 30_000);
+});
+
+describe('Stop after Fill once', () => {
+  // Mutations: the host does not abort the owner's fills in `closeOwned`, or AgentLogins does not tie its call to
+  // `stops` → the fill MAIN runs is never told to stop, and its late answer fills after the Stop.
+  it("stops the fill MAIN runs for the stopped turn at once, before the agent's own cancel reaches the broker", async () => {
+    const gates: string[] = [];
+    const brokerDir = mkdtempSync(join(tmpdir(), 'mlxl-stop-'));
+    const login: BookLogin = {
+      id: 'pb_00000302',
+      account: 'Personal',
+      vaultId: 'v1',
+      itemId: 'github',
+      title: 'GitHub',
+      username: 'octo',
+      vault: 'Personal',
+      websites: [{ url: 'https://github.com', autofill: 'anywhere' }],
+      methods: { password: true, otp: true, passkey: false },
+      addedAt: 1,
+    };
+    const page: PeekTarget = {
+      guest: 7,
+      title: 'GitHub',
+      mainOrigin: 'https://github.com',
+      focusedAt: 1,
+      forms: [
+        { frame: 'f1', origin: 'https://github.com', host: 'github.com', kind: 'login', top: true, getForm: false },
+      ],
+      grant: null,
+      httpLogin: false,
+    };
+    const stopped: boolean[] = [];
+    let host: AgentHost | null = null;
+    const logins = new AgentLogins({
+      book: {
+        state: () =>
+          Promise.resolve({
+            available: true,
+            connected: true,
+            settings: { peek: true, agents: true },
+            logins: [],
+            keys: [],
+          }),
+        loginsFor: () => Promise.resolve([]),
+        login: (id) => Promise.resolve(id === login.id ? login : null),
+        onAgentsChange: () => {},
+      },
+      brokerDir,
+      peek: {
+        targets: () => Promise.resolve([page]),
+        // MAIN holds the fill until it is told to cancel it, as while 1Password asks for Touch ID.
+        fill: (_input, _owner, signal) =>
+          new Promise((resolve) => {
+            stopped.push(false);
+            signal?.addEventListener('abort', () => {
+              stopped[0] = true;
+              resolve({ ok: false, code: 'cancelled' });
+            });
+          }),
+        dropGrant: () => Promise.resolve(),
+      },
+      ask: (session, ask, signal) => host!.askLogin(session.key, ask, signal),
+      peerLed: (session) => host!.peerLed(session.key),
+      stops: (session) => host!.loginStop(session.key),
+    });
+    const fake = await fakeHost('work-always', {
+      mode: 'work',
+      logins,
+      providers: noProviders(),
+      timings: { mcpReadyMs: 50 },
+      mutate: (scenario) => heldReading(scenario, gates),
+    });
+    host = fake.host;
+    try {
+      const load = { modelId: MODEL, cwd: fake.project };
+      const { sessionId } = await fake.host.createSession(load);
+      const key = logins.secretNeedles()[0]!;
+      const turn = fake.host.startTurn(sessionId, 'first', load);
+      await until(() => fake.sent().some((m) => m.method === 'session/prompt'));
+      // The broker call itself never ends: only the host can stop this fill.
+      const answered = logins.answer(
+        { mode: 'work', sessionId, key },
+        { tool: 'fill_login', id: login.id, reason: null },
+        new AbortController().signal,
+      );
+      const card = await nextCard(fake, 1);
+      fake.host.answerLogin(sessionId, card.id, 'fill');
+      await until(() => stopped.length === 1);
+      expect(stopped).toEqual([false]);
+      expect(fake.host.cancel(sessionId)).toBe(true);
+      expect(stopped).toEqual([true]);
+      expect(await answered).toMatchObject({ ok: false });
+      await turn.done;
+      // A later turn of the session gets a fresh tie: the stopped turn's abort does not reach it.
+      expect(host.loginStop(key)).toBeNull();
+    } finally {
+      await fake.close();
+      await logins.close();
+      rmSync(brokerDir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  // Mutations: `loginStop` makes a tie for a turn Stop already closed, or AgentLogins takes no tie as a live call →
+  // the code step with the password's grant fills after the Stop; no `dropGrant` at the turn's end → MAIN keeps it.
+  it('a code step after Stop fills nothing, while the turn is cancelling and once it ended, and the grant goes', async () => {
+    const gates: string[] = [];
+    const brokerDir = mkdtempSync(join(tmpdir(), 'mlxl-code-'));
+    const login: BookLogin = {
+      id: 'pb_00000303',
+      account: 'Personal',
+      vaultId: 'v1',
+      itemId: 'github',
+      title: 'GitHub',
+      username: 'octo',
+      vault: 'Personal',
+      websites: [{ url: 'https://github.com', autofill: 'anywhere' }],
+      methods: { password: true, otp: true, passkey: false },
+      addedAt: 1,
+    };
+    // MAIN as it is after the password: a code form, and this session's grant (`dropGrant` only records).
+    let page: PeekTarget = {
+      guest: 7,
+      title: 'GitHub',
+      mainOrigin: 'https://github.com',
+      focusedAt: 1,
+      forms: [
+        { frame: 'f1', origin: 'https://github.com', host: 'github.com', kind: 'login', top: true, getForm: false },
+      ],
+      grant: null,
+      httpLogin: false,
+    };
+    const fills: PeekFillInput[] = [];
+    const dropped: string[] = [];
+    let host: AgentHost | null = null;
+    const logins = new AgentLogins({
+      book: {
+        state: () =>
+          Promise.resolve({
+            available: true,
+            connected: true,
+            settings: { peek: true, agents: true },
+            logins: [],
+            keys: [],
+          }),
+        loginsFor: () => Promise.resolve([]),
+        login: (id) => Promise.resolve(id === login.id ? login : null),
+        onAgentsChange: () => {},
+      },
+      brokerDir,
+      peek: {
+        targets: () => Promise.resolve([structuredClone(page)]),
+        fill: (input, owner, _signal, until) => {
+          fills.push(input);
+          if (input.step === 'code') return Promise.resolve({ ok: true, filled: ['one-time code'] });
+          const code = { ...page.forms[0]!, frame: 'c1', kind: 'code' as const };
+          page = {
+            ...page,
+            forms: [code],
+            grant: {
+              account: 'Personal',
+              vaultId: 'v1',
+              itemId: 'github',
+              title: 'GitHub',
+              site: 'github.com',
+              until: until ?? Date.now() + 60_000,
+              codeDone: false,
+              owner: owner ?? 'person',
+            },
+          };
+          return Promise.resolve({ ok: true, filled: ['username', 'password'] });
+        },
+        dropGrant: (owner) => {
+          dropped.push(owner);
+          return Promise.resolve();
+        },
+      },
+      ask: (session, ask, signal) => host!.askLogin(session.key, ask, signal),
+      peerLed: (session) => host!.peerLed(session.key),
+      stops: (session) => host!.loginStop(session.key),
+    });
+    const fake = await fakeHost('work-always', {
+      mode: 'work',
+      logins,
+      providers: noProviders(),
+      timings: { mcpReadyMs: 50 },
+      mutate: (scenario) => heldReading(scenario, gates),
+    });
+    host = fake.host;
+    try {
+      const load = { modelId: MODEL, cwd: fake.project };
+      const { sessionId } = await fake.host.createSession(load);
+      const key = logins.secretNeedles()[0]!;
+      const call = (): Promise<unknown> =>
+        logins.answer(
+          { mode: 'work', sessionId, key },
+          { tool: 'fill_login', id: login.id, reason: null },
+          new AbortController().signal,
+        );
+      const turn = fake.host.startTurn(sessionId, 'first', load);
+      await until(() => fake.sent().some((m) => m.method === 'session/prompt'));
+      const password = call();
+      fake.host.answerLogin(sessionId, (await nextCard(fake, 1)).id, 'fill');
+      expect(await password).toMatchObject({ ok: true, filled: ['username', 'password'] });
+      expect(dropped).toEqual([]);
+      expect(fake.host.cancel(sessionId)).toBe(true);
+      expect(dropped).toEqual([`agent:${sessionId}`]);
+      // The agent's reply to the cancel has not come: the turn is still the session's, cancelling.
+      expect(host.loginStop(key)).toBeNull();
+      expect(await call()).toEqual({ ok: false, reason: 'not_answered' });
+      await turn.done;
+      expect(await call()).toEqual({ ok: false, reason: 'not_answered' });
+      expect(fills.map((one) => one.step)).toEqual(['login']);
+      expect(cards(fake)).toHaveLength(1);
+    } finally {
+      await fake.close();
+      await logins.close();
+      rmSync(brokerDir, { recursive: true, force: true });
+    }
+  }, 30_000);
+});

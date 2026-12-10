@@ -1,0 +1,30 @@
+.root {
+  display: inline-grid;
+  min-width: 18px;
+  height: 18px;
+  box-sizing: border-box;
+  place-items: center;
+  padding: 0 var(--space-1) 1px;
+  border: 1px solid var(--border);
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--foreground);
+  font-family: var(--font-code);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  vertical-align: -3px;
+}
+
+.keys {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-0-5);
+  vertical-align: -3px;
+}
+
+.keys > .root {
+  vertical-align: baseline;
+}

@@ -113,6 +113,42 @@ import {
   handleModels,
   handleCodingAgentModels,
 } from './handlers/models.js';
+import { handleLoginAnswer } from './handlers/onepassword-asks.js';
+import {
+  handleBookAdd,
+  handleBookCandidates,
+  handleBookFields,
+  handleBookKeyAdd,
+  handleBookKeyRemove,
+  handleBookRemove,
+  handleBookSettings,
+  handleBookState,
+  handleBookUsernames,
+} from './handlers/onepassword-book.js';
+import {
+  handlePeekCancel,
+  handlePeekClear,
+  handlePeekFill,
+  handlePeekMake,
+  handlePeekMatch,
+  handlePeekNever,
+  handlePeekNotNow,
+  handlePeekOffer,
+  handlePeekOpenOnePassword,
+  handlePeekPasskeySeen,
+  handlePeekSave,
+  handlePeekSearch,
+  handlePeekUpdate,
+} from './handlers/onepassword-peek.js';
+import {
+  handleOnePasswordCancel,
+  handleOnePasswordCheck,
+  handleOnePasswordCliAccounts,
+  handleOnePasswordConnect,
+  handleOnePasswordRemove,
+  handleOnePasswordState,
+  handleOnePasswordSwitch,
+} from './handlers/onepassword.js';
 import { handlePrefixCacheDelete, handlePrefixCacheGet } from './handlers/prefix-cache.js';
 import {
   handleProviderKeyDelete,
@@ -125,6 +161,14 @@ import {
   handleRemoteAddManualHost,
   handleRemoteCancelPairRequest,
   handleRemoteClearPairRequest,
+  handleRemoteCloudflareAddress,
+  handleRemoteCloudflareCancel,
+  handleRemoteCloudflarePickAccount,
+  handleRemoteCloudflareRetry,
+  handleRemoteCloudflareSetUp,
+  handleRemoteCloudflareSignIn,
+  handleRemoteCloudflareToken,
+  handleRemoteCloudflareTurnOff,
   handleRemoteConnect,
   handleRemoteDiscover,
   handleRemoteForgetHost,
@@ -343,6 +387,42 @@ export const ROUTES: Route[] = [
   mainRoute('GET', '/api/github/auth', handleGithubAuth),
   mainRoute('POST', '/api/github/auth/recheck', handleGithubAuthRecheck),
   mainRoute('GET', '/api/github/refs', handleGithubRefs),
+  // 1Password: file checks, `op account list`, and Connect through MAIN to the 1Password helper.
+  mainRoute('GET', '/api/onepassword', handleOnePasswordState),
+  mainRoute('POST', '/api/onepassword/check', handleOnePasswordCheck),
+  mainRoute('GET', '/api/onepassword/cli-accounts', handleOnePasswordCliAccounts),
+  mainRoute('GET', '/api/onepassword/switch', handleOnePasswordSwitch),
+  mainRoute('POST', '/api/onepassword/connect', handleOnePasswordConnect),
+  mainRoute('POST', '/api/onepassword/connect/cancel', handleOnePasswordCancel),
+  mainRoute('DELETE', '/api/onepassword/accounts/:id', handleOnePasswordRemove),
+  // The Password book: a small file, and the item list, an item's fields and Add through MAIN to the 1Password helper.
+  mainRoute('GET', '/api/onepassword/book', handleBookState),
+  mainRoute('GET', '/api/onepassword/book/candidates', handleBookCandidates),
+  mainRoute('POST', '/api/onepassword/book/usernames', handleBookUsernames),
+  mainRoute('POST', '/api/onepassword/book', handleBookAdd),
+  mainRoute('DELETE', '/api/onepassword/book/:id', handleBookRemove),
+  mainRoute('PUT', '/api/onepassword/book/settings', handleBookSettings),
+  mainRoute('GET', '/api/onepassword/book/fields', handleBookFields),
+  mainRoute('POST', '/api/onepassword/book/keys', handleBookKeyAdd),
+  mainRoute('DELETE', '/api/onepassword/book/keys/:id', handleBookKeyRemove),
+  // Peek sign-in: the book's hint for a page, search, and the fill, Cancel, Clear and Open in 1Password through MAIN.
+  mainRoute('POST', '/api/onepassword/peek/match', handlePeekMatch),
+  mainRoute('POST', '/api/onepassword/peek/fill', handlePeekFill),
+  mainRoute('POST', '/api/onepassword/peek/cancel', handlePeekCancel),
+  mainRoute('POST', '/api/onepassword/peek/clear', handlePeekClear),
+  mainRoute('GET', '/api/onepassword/peek/search', handlePeekSearch),
+  mainRoute('POST', '/api/onepassword/peek/open-1password', handlePeekOpenOnePassword),
+  // Save what the person typed into a page, or Make a strong password: the value stays in MAIN and the helper.
+  mainRoute('POST', '/api/onepassword/peek/offer', handlePeekOffer),
+  mainRoute('POST', '/api/onepassword/peek/save', handlePeekSave),
+  mainRoute('POST', '/api/onepassword/peek/update', handlePeekUpdate),
+  mainRoute('POST', '/api/onepassword/peek/make', handlePeekMake),
+  mainRoute('POST', '/api/onepassword/peek/not-now', handlePeekNotNow),
+  mainRoute('POST', '/api/onepassword/peek/never', handlePeekNever),
+  // A Peek page asked for a passkey: its book logins get the Passkey chip.
+  mainRoute('POST', '/api/onepassword/peek/passkey-seen', handlePeekPasskeySeen),
+  // An agent's sign-in card: Fill once or Deny, from a window on this device only.
+  mainRoute('POST', '/api/onepassword/asks/:conversationId/:interactionId', handleLoginAnswer),
   // System One (Clairic + CLEF) async job proxy and history live on the transport thread.
   mainRoute('GET', '/api/systemone/state', handleSystemOneState),
   mainRoute('POST', '/api/systemone/run', handleSystemOneRun, { successStatus: 202 }),
@@ -375,4 +455,12 @@ export const ROUTES: Route[] = [
   mainRoute('DELETE', '/api/remote/hosts/:id', handleRemoteForgetHost),
   mainRoute('POST', '/api/remote/connect', handleRemoteConnect),
   mainRoute('GET', '/api/remote/fs', handleRemoteFs),
+  mainRoute('POST', '/api/remote/host/cloudflare/set-up', handleRemoteCloudflareSetUp),
+  mainRoute('POST', '/api/remote/host/cloudflare/token', handleRemoteCloudflareToken),
+  mainRoute('POST', '/api/remote/host/cloudflare/sign-in', handleRemoteCloudflareSignIn),
+  mainRoute('POST', '/api/remote/host/cloudflare/retry', handleRemoteCloudflareRetry),
+  mainRoute('POST', '/api/remote/host/cloudflare/pick-account', handleRemoteCloudflarePickAccount),
+  mainRoute('POST', '/api/remote/host/cloudflare/cancel', handleRemoteCloudflareCancel),
+  mainRoute('DELETE', '/api/remote/host/cloudflare', handleRemoteCloudflareTurnOff),
+  mainRoute('GET', '/api/remote/host/cloudflare/address', handleRemoteCloudflareAddress),
 ];

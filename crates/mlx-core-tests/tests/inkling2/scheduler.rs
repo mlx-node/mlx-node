@@ -16648,7 +16648,7 @@ mod tests {
     /// the shared model thread (`rt.active_scheduled_seqs.iter().all(|&id| id == seq_id)`).
     /// - Contended turn-end (another lane `seq 10` is in `active_scheduled_seqs`, even after
     ///   `scheduled_turn_closed(seq_1)` removed `seq 1` so `active_scheduled_seqs == {10}`):
-    ///   `finalize_paged_turn` returns immediately (< 50ms) when staging is busy, allowing
+    ///   `finalize_paged_turn` returns without waiting when staging is busy, allowing
     ///   `seq 10` to advance without stalling!
     /// - Uncontended turn-end (`active_scheduled_seqs` has no other lane): `finalize_paged_turn`
     ///   waits briefly for a fast-completing write (~30ms) to release staging and publishes its
@@ -16670,7 +16670,21 @@ mod tests {
         };
         use mlx_core::models::inkling2::paged_forward::Inkling2PagedRuntime;
         use mlx_core::models::inkling2::short_conv::Inkling2ShortConvState;
-        use mlx_core::models::inkling2::state_disk::{CaptureOptions, Inkling2StateGeometry};
+        use mlx_core::models::inkling2::state_disk::{
+            CaptureOptions, Inkling2StateGeometry, STAGING_WAIT_OVERRIDE,
+        };
+
+        // The writer stays paused through part 2, so a contended turn that waited would return
+        // only at this limit; part 3's write lands far inside it however slow the disk is.
+        const STAGING_WAIT: Duration = Duration::from_secs(10);
+        struct StagingWaitGuard(Option<Duration>);
+        impl Drop for StagingWaitGuard {
+            fn drop(&mut self) {
+                STAGING_WAIT_OVERRIDE.with(|cell| cell.set(self.0));
+            }
+        }
+        let _staging_wait =
+            StagingWaitGuard(STAGING_WAIT_OVERRIDE.with(|cell| cell.replace(Some(STAGING_WAIT))));
 
         let temp_root = std::env::temp_dir().join(format!(
             "inkling2-r2-f1-finalize-wait-{}",
@@ -16787,7 +16801,7 @@ mod tests {
 
         // 2. Contended `finalize_paged_turn` for seq 1 while peer seq 10 is active
         //    (mirroring `finish_completed`, where `scheduled_turn_closed(1)` already removed 1,
-        //    leaving `active_scheduled_seqs == {10}`!): MUST return in < 50ms without waiting!
+        //    leaving `active_scheduled_seqs == {10}`!): MUST return without waiting!
         inner.set_active_scheduled_seqs(&[1, 10]);
         inner.scheduled_turn_closed(1);
         inner.activate_paged_seq(1).unwrap();
@@ -16795,8 +16809,8 @@ mod tests {
         inner.finalize_paged_turn(true, 952);
         let contended_elapsed = t_contended.elapsed();
         assert!(
-            contended_elapsed < Duration::from_millis(50),
-            "contended finalize_paged_turn must NOT wait 250ms while peer lane 10 is active (elapsed={contended_elapsed:?})"
+            contended_elapsed < STAGING_WAIT,
+            "contended finalize_paged_turn must NOT wait for staging while peer lane 10 is active (elapsed={contended_elapsed:?})"
         );
         {
             let rt = inner.paged.as_mut().unwrap();

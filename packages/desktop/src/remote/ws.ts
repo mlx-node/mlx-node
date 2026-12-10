@@ -106,13 +106,42 @@ export interface ConnectWebSocketOptions {
   timeoutMs?: number;
   verifyTlsSocket?: (socket: tls.TLSSocket) => void;
   wsOptions?: WsOptions;
+  /**
+   * An already connected stream to run the upgrade over instead of a new TCP connection. With `tls` the TLS
+   * handshake runs over it; with `tls: false` it is used as it is (for example a socket already verified by the
+   * caller). `host` and `port` then only name the Host header.
+   */
+  socket?: Duplex;
+  /**
+   * Nothing is read, and no message is emitted, until `ws.start()`: for a caller that hands the socket on, so frames
+   * that came in with the 101 answer wait for the code that handles them.
+   */
+  manualStart?: boolean;
+  /** Aborts the connection and the upgrade while they are under way. */
+  signal?: AbortSignal;
 }
 
 export interface ConnectWebSocketResult {
   ws: RemoteWebSocket;
-  socket: net.Socket | tls.TLSSocket;
+  socket: Duplex;
   headers: IncomingHttpHeaders;
 }
+
+/** The server answered the upgrade with an HTTP status other than 101. */
+export class WebSocketUpgradeError extends Error {
+  readonly statusCode: number;
+  /** The first bytes of the response body that arrived with the headers. */
+  readonly bodyStart: string;
+
+  constructor(statusCode: number, message: string, bodyStart: string) {
+    super(message);
+    this.name = 'WebSocketUpgradeError';
+    this.statusCode = statusCode;
+    this.bodyStart = bodyStart;
+  }
+}
+
+const MAX_UPGRADE_ERROR_BODY_BYTES = 1024;
 
 interface ParsedFrameHeader {
   fin: boolean;
@@ -305,7 +334,7 @@ export class RemoteWebSocket extends EventEmitter<RemoteWebSocketEventMap> {
 
     if (!manualStart) {
       void Promise.resolve().then(() => {
-        this._start();
+        this.start();
       });
     }
   }
@@ -314,8 +343,8 @@ export class RemoteWebSocket extends EventEmitter<RemoteWebSocketEventMap> {
     return this._readyState;
   }
 
-  /** @internal Start reading from the socket and drain any buffered upgrade bytes. */
-  _start(): void {
+  /** Starts reading from the socket, upgrade leftovers first. Only a socket made with a manual start needs it. */
+  start(): void {
     if (this._started || this._readyState === 'closed' || this._terminated) return;
     this._started = true;
 
@@ -1095,20 +1124,31 @@ export function connectWebSocket(opts: ConnectWebSocketOptions): Promise<Connect
       return;
     }
 
+    if (opts.signal?.aborted === true) {
+      reject(new Error('WebSocket connection aborted'));
+      return;
+    }
+
     const key = randomBytes(16).toString('base64');
     const expectedAccept = Buffer.from(computeWebSocketAccept(key), 'utf8');
 
-    const socket: net.Socket | tls.TLSSocket =
+    const given = opts.socket;
+    const socket: Duplex =
       tlsOpts !== null
-        ? tls.connect({
+        ? tls.connect(
+            given !== undefined
+              ? { ...tlsOpts, socket: given }
+              : {
+                  host: opts.host,
+                  port: opts.port,
+                  ...tlsOpts,
+                },
+          )
+        : (given ??
+          net.connect({
             host: opts.host,
             port: opts.port,
-            ...tlsOpts,
-          })
-        : net.connect({
-            host: opts.host,
-            port: opts.port,
-          });
+          }));
 
     let settled = false;
     let handshakeChunks: Buffer[] = [];
@@ -1126,6 +1166,7 @@ export function connectWebSocket(opts: ConnectWebSocketOptions): Promise<Connect
       socket.off('error', onError);
       socket.off('end', onEnd);
       socket.off('close', onClose);
+      opts.signal?.removeEventListener('abort', onAbort);
       handshakeChunks = [];
       handshakeBytes = 0;
     };
@@ -1153,6 +1194,10 @@ export function connectWebSocket(opts: ConnectWebSocketOptions): Promise<Connect
 
     const onClose = (): void => {
       fail(new Error('Socket closed before WebSocket upgrade completed'));
+    };
+
+    const onAbort = (): void => {
+      fail(new Error('WebSocket connection aborted'));
     };
 
     const onData = (chunk: Buffer): void => {
@@ -1188,7 +1233,19 @@ export function connectWebSocket(opts: ConnectWebSocketOptions): Promise<Connect
 
       if (parsed.statusCode !== 101) {
         const suffix = parsed.statusMessage.length > 0 ? ` ${parsed.statusMessage}` : '';
-        fail(new Error(`WebSocket upgrade rejected with HTTP ${String(parsed.statusCode)}${suffix}`));
+        const bodyStart = combined
+          .subarray(
+            headerEnd + HEADER_TERMINATOR.length,
+            headerEnd + HEADER_TERMINATOR.length + MAX_UPGRADE_ERROR_BODY_BYTES,
+          )
+          .toString('utf8');
+        fail(
+          new WebSocketUpgradeError(
+            parsed.statusCode,
+            `WebSocket upgrade rejected with HTTP ${String(parsed.statusCode)}${suffix}`,
+            bodyStart,
+          ),
+        );
         return;
       }
 
@@ -1215,10 +1272,11 @@ export function connectWebSocket(opts: ConnectWebSocketOptions): Promise<Connect
 
       const ws = new RemoteWebSocket(socket, true, resolvedWsOpts, leftover, true);
       resolve({ ws, socket, headers: parsed.headers });
+      if (opts.manualStart === true) return;
       // Schedule start AFTER resolving so `await connectWebSocket(...)` callers
       // can attach `ws.on('message', ...)` before leftover/incoming frames emit.
       void Promise.resolve().then(() => {
-        ws._start();
+        ws.start();
       });
     };
 
@@ -1234,8 +1292,10 @@ export function connectWebSocket(opts: ConnectWebSocketOptions): Promise<Connect
         }
       }
 
-      socket.setNoDelay(true);
-      socket.setTimeout(0);
+      if (socket instanceof net.Socket) {
+        socket.setNoDelay(true);
+        socket.setTimeout(0);
+      }
 
       const requestLines = [
         `GET ${opts.path} HTTP/1.1`,
@@ -1267,8 +1327,12 @@ export function connectWebSocket(opts: ConnectWebSocketOptions): Promise<Connect
     socket.on('error', onError);
     socket.once('end', onEnd);
     socket.once('close', onClose);
+    opts.signal?.addEventListener('abort', onAbort, { once: true });
     if (useTls) {
       socket.once('secureConnect', onConnected);
+    } else if (given !== undefined) {
+      if (given.destroyed) fail(new Error('Socket closed before WebSocket upgrade completed'));
+      else onConnected();
     } else {
       socket.once('connect', onConnected);
     }

@@ -3,11 +3,12 @@ import http from 'node:http';
 import https from 'node:https';
 import net, { type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 
 import type {
   ApiCall,
   ApiResponse,
+  CloudflareAddressResponse,
   IncomingPairRequest,
   LiveEvent,
   OutgoingPairRequest,
@@ -30,7 +31,14 @@ import { isRemoteState } from '../../dashboard/src/remote/types.js';
 import { createRpcClient } from '../../dashboard/src/rpc/client.js';
 import { serveRuntimeOverPort, type RpcRuntime } from '../../dashboard/src/rpc/host.js';
 import { createDashboardRuntime } from '../../dashboard/src/runtime.js';
-import { fetchRemoteHostInfo, PAIR_REQUEST_SECRET_HEADER, requestOverPqTls } from '../src/remote/gateway.js';
+import { CLOUDFLARE_REVOKE_ENDPOINT } from '../src/remote/cloudflare/oauth.js';
+import {
+  fetchRemoteHostInfo,
+  PAIR_REQUEST_SECRET_HEADER,
+  requestOverPqTls,
+  type PairCompletionResult,
+  type RemotePingResult,
+} from '../src/remote/gateway.js';
 import {
   createPairedRpcPorts,
   createRemoteManager,
@@ -47,28 +55,64 @@ import {
   type MdnsSocket,
 } from '../src/remote/mdns.js';
 import { createPqTlsServerOptions, loadOrCreateHostIdentity, PQ_TLS_GROUP } from '../src/remote/pq-tls.js';
-import { atomicWritePrivateFile, encodePairingCode, openRemoteStore, type SecretBox } from '../src/remote/store.js';
+import { newRelayKey, type RelayEndpoint } from '../src/remote/relay/address.js';
+import { connectRelaySocket, RelayConnectError, type RelaySocketConnector } from '../src/remote/relay/connect.js';
+import { connectDirectTcp } from '../src/remote/relay/dialer.js';
+import {
+  atomicWritePrivateFile,
+  encodePairingCode,
+  openRemoteStore,
+  parsePairingCode,
+  type SecretBox,
+} from '../src/remote/store.js';
 import type { WsOptions } from '../src/remote/ws.js';
+import { createFakeCloudflare, FAKE_ACCOUNT, FAKE_API_BASE } from './fixtures/cloudflare-api.js';
+import { startFakeRelay } from './fixtures/relay-harness.js';
 
 const NO_KEEPALIVE: WsOptions = { pingIntervalMs: 0, pongTimeoutMs: 0 };
 
 /** Every host ping the manager sends, so a test can wait for its reply to be handled. */
-const pings = vi.hoisted(() => ({ calls: [] as Array<{ port: number; settled: Promise<void> }> }));
+const pings = vi.hoisted(() => ({
+  calls: [] as Array<{ port: number; token: string; settled: Promise<void> }>,
+  /** When set, the next ping waits for it and then fails, like a ping the dropped link cut off. */
+  cutNext: null as Promise<void> | null,
+  /** When set, answers every ping in place of the host. */
+  answer: null as (() => Promise<RemotePingResult>) | null,
+}));
+
+/** When set, changes the host's pair reply before the manager reads it. */
+const pairs = vi.hoisted(() => ({
+  edit: null as ((result: PairCompletionResult) => PairCompletionResult) | null,
+}));
 
 vi.mock('../src/remote/gateway.js', async (importActual) => {
   const actual = await importActual<typeof import('../src/remote/gateway.js')>();
   return {
     ...actual,
     pingRemoteHost: (opts: Parameters<typeof actual.pingRemoteHost>[0]) => {
-      const reply = actual.pingRemoteHost(opts);
+      const cut = pings.cutNext;
+      pings.cutNext = null;
+      const reply: ReturnType<typeof actual.pingRemoteHost> =
+        pings.answer !== null
+          ? pings.answer()
+          : cut === null
+            ? actual.pingRemoteHost(opts)
+            : cut.then(() => {
+                throw new Error('The ping timed out.');
+              });
       pings.calls.push({
         port: opts.port,
+        token: opts.deviceToken,
         settled: reply.then(
           () => undefined,
           () => undefined,
         ),
       });
       return reply;
+    },
+    pairWithRemoteHost: async (opts: Parameters<typeof actual.pairWithRemoteHost>[0]) => {
+      const result = await actual.pairWithRemoteHost(opts);
+      return pairs.edit === null ? result : pairs.edit(result);
     },
   };
 });
@@ -101,6 +145,9 @@ async function makeTempDir(prefix = 'portato-remote-mgr-'): Promise<string> {
 function createTestSecretBox(keyByte = 0x5a): SecretBox {
   return {
     isAvailable(): boolean {
+      return true;
+    },
+    isOsBacked(): boolean {
       return true;
     },
     encrypt(plaintext: string): Buffer {
@@ -439,7 +486,7 @@ async function createPeerHarness(
     bindHost: '127.0.0.1',
     gatewayPortOverride: 0,
     deviceName: name,
-    hardwareLabel: `${name} Hardware`,
+    deviceKind: 'mac',
     mdnsSocketFactory: bus.createSocketFactory(),
     getLanAddresses: () => lanAddresses,
     mdnsGoodbyeDelayMs: 0,
@@ -569,7 +616,7 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
     expect(discovered.port).toBe(studioState.host.boundPort);
     expect(discovered.addresses).toEqual(['127.0.0.1']);
     expect(discovered.capabilities).toEqual(['inference', 'control']);
-    expect(discovered.hardware).toBe('Mac Studio Hardware');
+    expect(discovered.deviceKind).toBe('mac');
     expect(discovered.pairingOpen).toBe(false);
 
     // 3. Mac Studio starts pairing ('control') -> mDNS updates pairingOpen: true
@@ -663,6 +710,47 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
     });
     expect(studio.manager.getState().host.running).toBe(false);
     expect(studio.sharingEvents).toEqual([true, false]);
+  });
+
+  it("names the host's device kind: over mDNS, in the pair reply, and from a ping when the saved host has none", async () => {
+    const bus = createMockMdnsBus();
+    const spark = await createPeerHarness('Spark', bus, { deviceKind: 'rtx-spark' });
+    const air = await createPeerHarness('MacBook Air', bus);
+    expect(spark.manager.getState().deviceKind).toBe('rtx-spark');
+    expect(air.manager.getState().deviceKind).toBe('mac');
+
+    await spark.manager.handleAction({ action: 'update-host', payload: { mode: 'control', advertiseMdns: true } });
+    const sparkHostId = spark.manager.getState().host.hostId;
+    await waitFor(
+      () => air.manager.getState().discovered.some((p) => p.hostId === sparkHostId),
+      3_000,
+      'mDNS discovery of the RTX Spark',
+    );
+    expect(air.manager.getState().discovered.find((p) => p.hostId === sparkHostId)?.deviceKind).toBe('rtx-spark');
+
+    const started = await spark.manager.handleAction({ action: 'start-pairing', payload: { scope: 'control' } });
+    const { pairingCode } = (started as { ok: true; body: PairingSessionInfo }).body;
+    const paired = await air.manager.handleAction({ action: 'pair-host', payload: { pairingCode } });
+    expect(paired.ok).toBe(true);
+    expect((paired as { ok: true; body: SavedRemoteHost }).body.deviceKind).toBe('rtx-spark');
+    expect(air.manager.getState().savedHosts.find((h) => h.hostId === sparkHostId)?.deviceKind).toBe('rtx-spark');
+
+    // A host saved before it sent its kind: the next time it is nearby, the pinned ping fills the kind in.
+    await air.manager.dispose();
+    const configPath = join(air.remoteDir, 'config.json');
+    const config = JSON.parse(await readFile(configPath, 'utf8')) as { savedHosts: Array<Record<string, unknown>> };
+    for (const host of config.savedHosts) delete host.deviceKind;
+    await writeFile(configPath, JSON.stringify(config));
+    const airRestarted = await createPeerHarness('MacBook Air', bus, {
+      remoteDir: air.remoteDir,
+      secretBox: air.secretBox,
+    });
+    await waitFor(
+      () =>
+        airRestarted.manager.getState().savedHosts.find((h) => h.hostId === sparkHostId)?.deviceKind === 'rtx-spark',
+      3_000,
+      'saved host kind from the ping reply',
+    );
   });
 
   // =========================================================================
@@ -1226,7 +1314,7 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
     expect(restricted.manager.getState().host.error).toBeTruthy();
   });
 
-  it('dispatches all 15 local /api/remote/* routes accurately via dispatchLocalRemoteCall', async () => {
+  it('dispatches all 23 local /api/remote/* routes accurately via dispatchLocalRemoteCall', async () => {
     const seen: unknown[] = [];
     const fakeHandle = async (req: unknown): Promise<ApiResponse> => {
       seen.push(req);
@@ -1253,6 +1341,14 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
       { method: 'POST', path: '/api/remote/hosts/manual', body: { name: 'Lab', url: 'http://127.0.0.1:8080' } },
       { method: 'DELETE', path: '/api/remote/hosts/host%2F1' },
       { method: 'POST', path: '/api/remote/connect', body: { mode: 'local' } },
+      { method: 'POST', path: '/api/remote/host/cloudflare/set-up' },
+      { method: 'POST', path: '/api/remote/host/cloudflare/token', body: { token: 'cf-token' } },
+      { method: 'POST', path: '/api/remote/host/cloudflare/sign-in' },
+      { method: 'POST', path: '/api/remote/host/cloudflare/retry' },
+      { method: 'POST', path: '/api/remote/host/cloudflare/pick-account', body: { accountId: 'acc-2' } },
+      { method: 'POST', path: '/api/remote/host/cloudflare/cancel' },
+      { method: 'DELETE', path: '/api/remote/host/cloudflare' },
+      { method: 'GET', path: '/api/remote/host/cloudflare/address' },
     ];
 
     for (const call of calls) {
@@ -1276,6 +1372,14 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
       { action: 'add-manual-host', payload: { name: 'Lab', url: 'http://127.0.0.1:8080' } },
       { action: 'forget-host', hostId: 'host/1' },
       { action: 'connect', payload: { mode: 'local' } },
+      { action: 'cloudflare-set-up' },
+      { action: 'cloudflare-set-up-token', token: 'cf-token' },
+      { action: 'cloudflare-sign-in' },
+      { action: 'cloudflare-retry' },
+      { action: 'cloudflare-pick-account', accountId: 'acc-2' },
+      { action: 'cloudflare-cancel' },
+      { action: 'cloudflare-turn-off' },
+      { action: 'cloudflare-address' },
     ]);
 
     // Wrong method -> 405
@@ -1314,6 +1418,10 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
       { method: 'POST', path: '/api/remote/pair/request', body: { host: '192.168.1.10' } },
       { method: 'POST', path: '/api/remote/pair/request/cancel' },
       { method: 'POST', path: '/api/remote/pair/request/clear', body: { id: '' } },
+      { method: 'POST', path: '/api/remote/host/cloudflare/pick-account' },
+      { method: 'POST', path: '/api/remote/host/cloudflare/pick-account', body: { accountId: '' } },
+      { method: 'POST', path: '/api/remote/host/cloudflare/pick-account', body: { accountId: 7 } },
+      { method: 'POST', path: '/api/remote/host/cloudflare/pick-account', body: { accountId: 'a'.repeat(257) } },
     ];
     for (const call of badPairRequests) {
       const res = await dispatchLocalRemoteCall(call, fakeHandle);
@@ -1324,6 +1432,9 @@ describe('RemoteManager: Mac Studio (Host) <-> MacBook Air (Client)', () => {
       fakeHandle,
     );
     expect(getPairRequest).toMatchObject({ ok: false, status: 405 });
+    expect(
+      await dispatchLocalRemoteCall({ method: 'GET', path: '/api/remote/host/cloudflare/pick-account' }, fakeHandle),
+    ).toMatchObject({ ok: false, status: 405 });
 
     // Parse error carried in bodyError -> 400
     const badBody = await dispatchLocalRemoteCall(
@@ -4468,5 +4579,2221 @@ describe("RemoteManager: a saved host follows its host's Name", () => {
     expect(connected.ok).toBe(true);
     expect(pings.calls).toEqual([]);
     expect(savedNameOf(air, manual.hostId)).toBe('Lab MLX Serve');
+  });
+});
+
+describe('RemoteManager: through Cloudflare', () => {
+  it('reconnects the relay when sharing is turned off and on again', async () => {
+    const api = createFakeCloudflare();
+    const relay = await startFakeRelay({ hostKey: newRelayKey(), accessKey: newRelayKey() });
+    cleanups.push(() => relay.close());
+    api.onUpload = (upload) => relay.setKeyHashes(upload);
+    const studio = await createPeerHarness('Mac Studio', createMockMdnsBus(), {
+      cloudflare: { fetch: api.fetch, apiBaseUrl: FAKE_API_BASE, env: {} },
+      relayConnectSocket: (o) =>
+        connectRelaySocket({ ...o, url: relay.url, allowInsecure: true, wsOptions: NO_KEEPALIVE }),
+    });
+    await startHostSharing(studio, 'control', false);
+    expect((await studio.manager.handleAction({ action: 'cloudflare-set-up-token', token: 'cf-api-token' })).ok).toBe(
+      true,
+    );
+    await waitFor(() => studio.manager.getState().cloudflare.status === 'ready', 5_000, 'the relay to connect');
+
+    expect((await studio.manager.handleAction({ action: 'update-host', payload: { mode: 'off' } })).ok).toBe(true);
+    expect(studio.manager.getState().cloudflare.status).toBe('sharing-off');
+    await waitFor(() => relay.socketCount('host') === 0, 3_000, 'the relay connection to close');
+
+    await startHostSharing(studio, 'inference', false);
+    await waitFor(() => studio.manager.getState().cloudflare.status === 'ready', 3_000, 'the relay to reconnect');
+    expect(relay.socketCount('host')).toBe(1);
+    expect(api.uploads).toHaveLength(1);
+  });
+
+  it('asks which account when the sign-in reaches two, and deploys into the one picked', async () => {
+    const api = createFakeCloudflare();
+    api.moreAccounts = [{ id: 'acc-other', name: 'Other team' }];
+    const relay = await startFakeRelay({ hostKey: newRelayKey(), accessKey: newRelayKey() });
+    cleanups.push(() => relay.close());
+    api.onUpload = (upload) => relay.setKeyHashes(upload);
+    const studio = await createPeerHarness('Mac Studio', createMockMdnsBus(), {
+      cloudflare: { fetch: api.fetch, apiBaseUrl: FAKE_API_BASE, env: {} },
+      relayConnectSocket: (o) =>
+        connectRelaySocket({ ...o, url: relay.url, allowInsecure: true, wsOptions: NO_KEEPALIVE }),
+    });
+    await startHostSharing(studio, 'control', false);
+    expect((await studio.manager.handleAction({ action: 'cloudflare-set-up-token', token: 'cf-api-token' })).ok).toBe(
+      true,
+    );
+    expect(studio.manager.getState().cloudflare).toMatchObject({
+      status: 'pick-account',
+      accounts: [{ id: 'acc-other', name: 'Other team' }, FAKE_ACCOUNT],
+    });
+
+    const unknown = await studio.manager.handleAction({ action: 'cloudflare-pick-account', accountId: 'acc-unknown' });
+    expect(unknown).toMatchObject({ ok: false, code: 'E_BAD_REQUEST' });
+    expect(studio.manager.getState().cloudflare.status).toBe('pick-account');
+
+    const picked = await studio.manager.handleAction({ action: 'cloudflare-pick-account', accountId: FAKE_ACCOUNT.id });
+    expect(picked.ok).toBe(true);
+    expect(api.uploads).toHaveLength(1);
+    await waitFor(() => studio.manager.getState().cloudflare.status === 'ready', 5_000, 'the relay to connect');
+    expect(studio.manager.getState().cloudflare).toMatchObject({ accountName: FAKE_ACCOUNT.name, accounts: [] });
+  });
+
+  it('quits only once the revoke of a sign-in it never saved is answered', async () => {
+    const api = createFakeCloudflare();
+    api.moreAccounts = [{ id: 'acc-other', name: 'Other team' }];
+    const opened: string[] = [];
+    const studio = await createPeerHarness('Mac Studio', createMockMdnsBus(), {
+      cloudflare: { fetch: api.fetch, apiBaseUrl: FAKE_API_BASE, env: {}, loopbackPort: 0 },
+      cloudflareClientId: 'portato-client',
+      openExternal: async (url) => {
+        opened.push(url);
+      },
+    });
+    await startHostSharing(studio, 'control', false);
+    expect((await studio.manager.handleAction({ action: 'cloudflare-set-up' })).ok).toBe(true);
+    const auth = new URL(opened[0]!);
+    const state = auth.searchParams.get('state')!;
+    await (await fetch(`${auth.searchParams.get('redirect_uri')!}?code=the-code&state=${state}`)).text();
+    await waitFor(() => studio.manager.getState().cloudflare.status === 'pick-account', 3_000, 'the account picker');
+
+    const revoke = api.holdNext(`POST ${CLOUDFLARE_REVOKE_ENDPOINT}`);
+    let done = false;
+    const disposed = studio.manager.dispose().then(() => {
+      done = true;
+    });
+    await revoke.reached;
+    await waitFor(() => studio.sharingEvents.at(-1) === false, 3_000, 'sharing to stop');
+    for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+    expect(done).toBe(false);
+    revoke.release();
+    await disposed;
+    const revoked = api.calls.filter((call) => call.path === CLOUDFLARE_REVOKE_ENDPOINT);
+    expect(revoked.map((call) => call.form?.get('token'))).toEqual(['oauth-refresh-1']);
+  });
+
+  interface LanPair {
+    air: TestPeerHarness;
+    hostId: string;
+    connect: (mode: 'remote-control' | 'remote-engine') => Promise<void>;
+    /** Sets up Cloudflare on Mac Studio; resolves to the relay URL. */
+    turnOnCloudflare: () => Promise<string>;
+    turnOffCloudflare: () => Promise<void>;
+    /** Mac Studio stops sharing until the Air notices, then shares again on the same port. */
+    dropOffLanOnce: () => Promise<void>;
+    relayOfSaved: () => string | undefined;
+    /** A Control pairing code Mac Studio shows now. */
+    pairingCode: () => Promise<string>;
+    /** Pairs the Air with Mac Studio again: with a pairing code, or by a request Mac Studio approves, on the LAN or through its Cloudflare address. */
+    repair: (flow: 'code' | 'request' | 'relay') => Promise<ApiResponse>;
+    /** The relay the Air dials, as its files hold it. */
+    savedRoute: () => Promise<RelayEndpoint | null>;
+  }
+
+  /** Mac Studio shares Control on a fixed LAN port, without Cloudflare yet, and the Air pairs with it. */
+  async function pairOnLan(air: Partial<RemoteManagerOptions>, studioBox?: SecretBox): Promise<LanPair> {
+    const api = createFakeCloudflare();
+    const relay = await startFakeRelay({ hostKey: newRelayKey(), accessKey: newRelayKey() });
+    cleanups.push(() => relay.close());
+    api.onUpload = (upload) => relay.setKeyHashes(upload);
+    const viaRelay: RelaySocketConnector = (o) =>
+      connectRelaySocket({ ...o, url: relay.url, allowInsecure: true, wsOptions: NO_KEEPALIVE });
+    const probe = http.createServer();
+    const port = await new Promise<number>((resolve, reject) => {
+      probe.once('error', reject);
+      probe.listen(0, '127.0.0.1', () => {
+        const p = (probe.address() as AddressInfo).port;
+        probe.close(() => resolve(p));
+      });
+    });
+    const sidecar = await createMockSidecar();
+    const bus = createMockMdnsBus();
+    const studio = await createPeerHarness('Mac Studio', bus, {
+      gatewayPortOverride: undefined,
+      getInferenceTarget: () => ({ url: sidecar.url, authToken: sidecar.authToken }),
+      cloudflare: { fetch: api.fetch, apiBaseUrl: FAKE_API_BASE, env: {} },
+      relayConnectSocket: viaRelay,
+      ...(studioBox !== undefined ? { secretBox: studioBox } : {}),
+    });
+    const client = await createPeerHarness('MacBook Air', bus, {
+      cloudflare: { env: {} },
+      relayConnectSocket: viaRelay,
+      ...air,
+    });
+    const on = { action: 'update-host', payload: { mode: 'control', port, advertiseMdns: false } } as const;
+    expect((await studio.manager.handleAction(on)).ok).toBe(true);
+    const hostId = studio.manager.getState().host.hostId;
+    await pairWithCode(studio, client, 'control');
+    let requests = 0;
+    const pairingCode = async (): Promise<string> => {
+      const started = await studio.manager.handleAction({ action: 'start-pairing', payload: { scope: 'control' } });
+      return (started as { ok: true; body: PairingSessionInfo }).body.pairingCode;
+    };
+    return {
+      air: client,
+      hostId,
+      connect: async (mode) => {
+        expect((await client.manager.handleAction({ action: 'connect', payload: { mode, hostId } })).ok).toBe(true);
+      },
+      turnOnCloudflare: async () => {
+        const res = await studio.manager.handleAction({ action: 'cloudflare-set-up-token', token: 'cf-api-token' });
+        expect(res.ok).toBe(true);
+        await waitFor(() => studio.manager.getState().cloudflare.status === 'ready', 5_000, 'the relay to connect');
+        return `https://${studio.manager.getState().cloudflare.hostName!}`;
+      },
+      turnOffCloudflare: async () => {
+        expect((await studio.manager.handleAction({ action: 'cloudflare-turn-off' })).ok).toBe(true);
+        expect(studio.manager.getState().cloudflare).toMatchObject({ status: 'not-set-up', setUp: false });
+      },
+      dropOffLanOnce: async () => {
+        const sent = pings.calls.length;
+        expect((await studio.manager.handleAction({ action: 'update-host', payload: { mode: 'off' } })).ok).toBe(true);
+        await waitFor(() => client.manager.getState().active.status === 'reconnecting', 3_000, 'the client to lose it');
+        expect((await studio.manager.handleAction(on)).ok).toBe(true);
+        expect(pings.calls).toHaveLength(sent);
+      },
+      relayOfSaved: () => client.manager.getState().savedHosts.find((saved) => saved.hostId === hostId)?.relay?.url,
+      pairingCode,
+      repair: async (flow) => {
+        if (flow === 'code') {
+          return await client.manager.handleAction({
+            action: 'pair-host',
+            payload: { pairingCode: await pairingCode() },
+          });
+        }
+        requests += 1;
+        const id = `again-${String(requests)}`;
+        const address =
+          flow === 'relay'
+            ? (
+                (await studio.manager.handleAction({ action: 'cloudflare-address' })) as {
+                  ok: true;
+                  body: CloudflareAddressResponse;
+                }
+              ).body.address
+            : null;
+        const requested = await client.manager.handleAction({
+          action: 'request-pair',
+          payload: address !== null ? { id, host: address } : { id, host: '127.0.0.1', port },
+        });
+        expect(requested.ok).toBe(true);
+        const pending = studio.manager.getState().host.pairRequests.find((request) => request.status === 'pending');
+        const approved = await studio.manager.handleAction({
+          action: 'approve-pair-request',
+          id: pending!.id,
+          scope: 'control',
+        });
+        const { pin } = (approved as { ok: true; body: PairingSessionInfo }).body;
+        await waitFor(() => outgoingOf(client)?.status === 'approved', 3_000, 'the approval');
+        const paired = await client.manager.handleAction({
+          action: 'pair-host',
+          payload: { pin, expectedShortCode: studio.manager.getState().host.shortCode },
+        });
+        expect((await client.manager.handleAction({ action: 'clear-pair-request', id })).ok).toBe(true);
+        return paired;
+      },
+      savedRoute: async () =>
+        (await openRemoteStore({ dir: client.remoteDir, secretBox: client.secretBox })).getHostRelay(hostId),
+    };
+  }
+
+  it('learns a relay the host set up after pairing from the ping after Remote Control reconnects on its own', async () => {
+    const lan = await pairOnLan({ reconnectBaseMs: 30, reconnectMaxMs: 60 });
+    await lan.connect('remote-control');
+    await settlePings();
+    expect(lan.relayOfSaved()).toBeUndefined();
+    const relayUrl = await lan.turnOnCloudflare();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    await lan.dropOffLanOnce();
+    await vi.advanceTimersByTimeAsync(60);
+    await waitFor(() => lan.air.manager.getState().active.status === 'connected', 3_000, 'the automatic reconnect');
+    await waitFor(() => lan.relayOfSaved() === relayUrl, 3_000, 'the saved host to hold the relay');
+  });
+
+  it('learns a relay the host set up after pairing from the ping after Remote Engine recovers on its own', async () => {
+    const lan = await pairOnLan({ healthIntervalMs: 40 });
+    await lan.connect('remote-engine');
+    await settlePings();
+    expect(lan.relayOfSaved()).toBeUndefined();
+    const relayUrl = await lan.turnOnCloudflare();
+    await lan.dropOffLanOnce();
+    await waitFor(() => lan.air.manager.getState().active.status === 'connected', 3_000, 'the health poll to recover');
+    await waitFor(() => lan.relayOfSaved() === relayUrl, 3_000, 'the saved host to hold the relay');
+  });
+
+  it("keeps the saved relay while the host cannot read the relay's keys, and drops it once the host turned the relay off", async () => {
+    let locked = false;
+    const keychain = createTestSecretBox();
+    const lan = await pairOnLan(
+      {},
+      {
+        ...keychain,
+        decrypt: (ciphertext) => {
+          if (locked) throw new Error('The keychain is locked.');
+          return keychain.decrypt(ciphertext);
+        },
+      },
+    );
+    const pingOnConnect = async (): Promise<void> => {
+      const sent = pings.calls.length;
+      await lan.connect('remote-control');
+      await settlePings();
+      expect(pings.calls.length).toBeGreaterThan(sent);
+      expect((await lan.air.manager.handleAction({ action: 'connect', payload: { mode: 'local' } })).ok).toBe(true);
+    };
+    const relayUrl = await lan.turnOnCloudflare();
+    await pingOnConnect();
+    await waitFor(() => lan.relayOfSaved() === relayUrl, 3_000, 'the saved host to hold the relay');
+
+    locked = true;
+    await pingOnConnect();
+    expect(lan.relayOfSaved()).toBe(relayUrl);
+
+    locked = false;
+    await lan.turnOffCloudflare();
+    await pingOnConnect();
+    expect(lan.relayOfSaved()).toBeUndefined();
+  });
+
+  it('pings once more after a recovery that came while an older ping was in flight and then failed', async () => {
+    const lan = await pairOnLan({ healthIntervalMs: 40 });
+    const relayUrl = await lan.turnOnCloudflare();
+    let cut!: () => void;
+    pings.cutNext = new Promise<void>((resolve) => (cut = resolve));
+    await lan.connect('remote-engine');
+    const sent = pings.calls.length;
+    await lan.dropOffLanOnce();
+    await waitFor(() => lan.air.manager.getState().active.status === 'connected', 3_000, 'the health poll to recover');
+    expect(pings.calls).toHaveLength(sent);
+
+    cut();
+    await waitFor(() => lan.relayOfSaved() === relayUrl, 3_000, 'the saved host to hold the relay');
+    expect(pings.calls).toHaveLength(sent + 1);
+  });
+
+  /** Mac Studio shares Control on the port it binds, without Cloudflare yet; the Air pairs on the LAN and reaches it there until `leaveLan`. */
+  async function pairOnLanUntilLeft(air: Partial<RemoteManagerOptions>): Promise<{
+    air: TestPeerHarness;
+    studio: TestPeerHarness;
+    sidecar: MockSidecar;
+    connect: (mode: 'remote-control' | 'remote-engine') => Promise<void>;
+    turnOnCloudflare: () => Promise<string>;
+    relayOfSaved: () => string | undefined;
+    pathOfSaved: () => string | null | undefined;
+    leaveLan: () => void;
+    backOnLan: () => void;
+    /** Direct dials the Air made while on the LAN. */
+    directDials: () => number;
+    /** Ends every relay socket, as if Cloudflare dropped them. */
+    dropRelay: () => void;
+  }> {
+    const api = createFakeCloudflare();
+    const relay = await startFakeRelay({ hostKey: newRelayKey(), accessKey: newRelayKey() });
+    cleanups.push(() => relay.close());
+    api.onUpload = (upload) => relay.setKeyHashes(upload);
+    const viaRelay: RelaySocketConnector = (o) =>
+      connectRelaySocket({ ...o, url: relay.url, allowInsecure: true, wsOptions: NO_KEEPALIVE });
+    const sidecar = await createMockSidecar();
+    const bus = createMockMdnsBus();
+    const studio = await createPeerHarness('Mac Studio', bus, {
+      getInferenceTarget: () => ({ url: sidecar.url, authToken: sidecar.authToken }),
+      cloudflare: { fetch: api.fetch, apiBaseUrl: FAKE_API_BASE, env: {} },
+      relayConnectSocket: viaRelay,
+    });
+    let away = false;
+    let directDials = 0;
+    const client = await createPeerHarness('MacBook Air', bus, {
+      cloudflare: { env: {} },
+      relayConnectSocket: viaRelay,
+      connectDirect: (host, port, timeoutMs, signal) => {
+        if (away) return Promise.reject(new Error('No route to host'));
+        directDials += 1;
+        return connectDirectTcp(host, port, timeoutMs, signal);
+      },
+      ...air,
+    });
+    const { hostId } = await startHostSharing(studio, 'control', false);
+    await pairWithCode(studio, client, 'control');
+    const saved = (): SavedRemoteHost | undefined =>
+      client.manager.getState().savedHosts.find((host) => host.hostId === hostId);
+    return {
+      air: client,
+      studio,
+      sidecar,
+      connect: async (mode) => {
+        expect((await client.manager.handleAction({ action: 'connect', payload: { mode, hostId } })).ok).toBe(true);
+      },
+      turnOnCloudflare: async () => {
+        const res = await studio.manager.handleAction({ action: 'cloudflare-set-up-token', token: 'cf-api-token' });
+        expect(res.ok).toBe(true);
+        await waitFor(() => studio.manager.getState().cloudflare.status === 'ready', 5_000, 'the relay to connect');
+        return `https://${studio.manager.getState().cloudflare.hostName!}`;
+      },
+      relayOfSaved: () => saved()?.relay?.url,
+      pathOfSaved: () => saved()?.path,
+      leaveLan: () => {
+        away = true;
+      },
+      backOnLan: () => {
+        away = false;
+      },
+      directDials: () => directDials,
+      dropRelay: () => relay.dropAll(),
+    };
+  }
+
+  it('learns a relay the host set up while Remote Engine stays connected from the first health poll a minute after the last ping, and polls through it once the Air leaves the LAN', async () => {
+    const lan = await pairOnLanUntilLeft({ healthIntervalMs: 40 });
+    await lan.connect('remote-engine');
+    await settlePings();
+    const relayUrl = await lan.turnOnCloudflare();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const polls = (): number => lan.sidecar.receivedPaths.filter((path) => path === '/v1/models').length;
+    const sent = pings.calls.length;
+    const before = polls();
+    await waitFor(() => polls() >= before + 5, 5_000, 'five health polls');
+    expect(pings.calls).toHaveLength(sent);
+    expect(lan.relayOfSaved()).toBeUndefined();
+
+    vi.setSystemTime(Date.now() + 60_000);
+    const at = polls();
+    let pollsAtPing = -1;
+    await waitFor(
+      () => {
+        if (pings.calls.length > sent) pollsAtPing = polls();
+        return pollsAtPing >= 0;
+      },
+      5_000,
+      'the ping a minute later',
+    );
+    expect(pollsAtPing - at).toBeLessThanOrEqual(1);
+    await waitFor(() => lan.relayOfSaved() === relayUrl, 5_000, 'the saved host to hold the relay');
+    const afterPing = polls();
+    await waitFor(() => polls() >= afterPing + 5, 5_000, 'five more health polls');
+    expect(pings.calls).toHaveLength(sent + 1);
+    expect(lan.pathOfSaved()).toBe('direct');
+
+    lan.leaveLan();
+    await waitFor(() => lan.pathOfSaved() === 'relay', 5_000, 'a health poll through the relay');
+    const throughRelay = polls();
+    await waitFor(() => polls() >= throughRelay + 2, 5_000, 'two more health polls through the relay');
+    expect(lan.air.manager.getState().active.status).toBe('connected');
+  });
+
+  it('pings once when Remote Engine connects again a minute after the last ping, though health polls get through before the connect is done', async () => {
+    let hold: (() => Promise<void>) | null = null;
+    const lan = await pairOnLanUntilLeft({
+      healthIntervalMs: 40,
+      onRemoteEngineModeChange: (active) => (active && hold !== null ? hold() : undefined),
+    });
+    const polls = (): number => lan.sidecar.receivedPaths.filter((path) => path === '/v1/models').length;
+    await lan.connect('remote-engine');
+    await settlePings();
+    expect((await lan.air.manager.handleAction({ action: 'connect', payload: { mode: 'local' } })).ok).toBe(true);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() + 60_000);
+    const sent = pings.calls.length;
+    const probes = polls() + 1;
+    hold = () => waitFor(() => polls() >= probes + 2, 5_000, 'two health polls while the connect is not done');
+    await lan.connect('remote-engine');
+    await settlePings();
+    expect(pings.calls).toHaveLength(sent + 1);
+  });
+
+  it.each([
+    ['remote-control', 'remote-engine'],
+    ['remote-engine', 'remote-control'],
+    ['remote-engine', 'remote-engine'],
+    ['remote-control', 'remote-control'],
+  ] as const)(
+    'pings once when the Air connects %s and then %s to the same host a minute after the last ping',
+    async (from, to) => {
+      const lan = await pairOnLanUntilLeft({});
+      await lan.connect(from);
+      await settlePings();
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(Date.now() + 60_000);
+      const sent = pings.calls.length;
+      await lan.connect(to);
+      await settlePings();
+      await settlePings();
+      expect(lan.air.manager.getState().active).toMatchObject({ mode: to, status: 'connected' });
+      expect(pings.calls).toHaveLength(sent + 1);
+    },
+  );
+
+  it('learns a relay the host set up while Remote Control stays connected from a ping a minute after the last one, and reconnects through it once the Air leaves the LAN', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const lan = await pairOnLanUntilLeft({ reconnectBaseMs: 30, reconnectMaxMs: 60 });
+    await lan.connect('remote-control');
+    await settlePings();
+    const relayUrl = await lan.turnOnCloudflare();
+    const sent = pings.calls.length;
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(pings.calls).toHaveLength(sent);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(pings.calls).toHaveLength(sent + 1);
+    await waitFor(() => lan.relayOfSaved() === relayUrl, 5_000, 'the saved host to hold the relay');
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(pings.calls).toHaveLength(sent + 1);
+
+    vi.useRealTimers();
+    lan.leaveLan();
+    expect((await lan.studio.manager.handleAction({ action: 'update-host', payload: { mode: 'off' } })).ok).toBe(true);
+    await waitFor(() => lan.air.manager.getState().active.status === 'reconnecting', 3_000, 'the Air to lose it');
+    await startHostSharing(lan.studio, 'control', false);
+    await waitFor(() => lan.air.manager.getState().active.status === 'connected', 5_000, 'the reconnect');
+    expect(lan.pathOfSaved()).toBe('relay');
+  });
+
+  it('shows the path Remote Control connected through while it stays up, though a ping a minute later goes direct, and the new path once it reconnects', async () => {
+    // Relay frames go out on a short timer, so time runs on its own besides the jump to the ping.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], shouldAdvanceTime: true });
+    const lan = await pairOnLanUntilLeft({ reconnectBaseMs: 30, reconnectMaxMs: 60 });
+    const relayUrl = await lan.turnOnCloudflare();
+    await lan.connect('remote-control');
+    await settlePings();
+    await waitFor(() => lan.relayOfSaved() === relayUrl, 5_000, 'the saved host to hold the relay');
+    expect((await lan.air.manager.handleAction({ action: 'connect', payload: { mode: 'local' } })).ok).toBe(true);
+
+    lan.leaveLan();
+    await lan.connect('remote-control');
+    await settlePings();
+    expect(lan.pathOfSaved()).toBe('relay');
+
+    lan.backOnLan();
+    const sent = pings.calls.length;
+    const direct = lan.directDials();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(pings.calls).toHaveLength(sent + 1);
+    await settlePings();
+    expect(lan.directDials()).toBe(direct + 1);
+    expect(lan.air.manager.getState().active).toMatchObject({ mode: 'remote-control', status: 'connected' });
+    expect(lan.pathOfSaved()).toBe('relay');
+
+    const attached = lan.air.attachedRendererConnectors.length;
+    lan.dropRelay();
+    await waitFor(
+      () =>
+        lan.air.attachedRendererConnectors.length > attached &&
+        lan.air.manager.getState().active.status === 'connected',
+      5_000,
+      'the reconnect',
+    );
+    expect(lan.directDials()).toBeGreaterThan(direct + 1);
+    expect(lan.pathOfSaved()).toBe('direct');
+  });
+
+  interface RelayStepGate {
+    writePrivateFile: NonNullable<RemoteManagerOptions['writePrivateFile']>;
+    /** From now on a pair's own two writes (the saved host, then its token) go through and every later one fails. */
+    failRelayStep: () => void;
+    open: () => void;
+    /** Files written since the last {@link RelayStepGate.failRelayStep}, in order. */
+    files: string[];
+  }
+
+  function createRelayStepGate(): RelayStepGate {
+    let armed = false;
+    const gate: RelayStepGate = {
+      files: [],
+      failRelayStep: () => {
+        armed = true;
+        gate.files.length = 0;
+      },
+      open: () => {
+        armed = false;
+      },
+      writePrivateFile: async (filePath, content) => {
+        if (armed) {
+          gate.files.push(basename(filePath));
+          if (gate.files.length > 2) throw new Error('disk full');
+        }
+        await atomicWritePrivateFile(filePath, content);
+      },
+    };
+    return gate;
+  }
+
+  const PAIR_FLOWS = ['code', 'request'] as const;
+
+  const relayNotSaved = (message: string): ApiResponse => ({ ok: false, code: 'E_INTERNAL', status: 500, message });
+  const RELAY_NOT_UPDATED = 'Portato could not update how to reach this device through Cloudflare.';
+
+  it('keeps the route of a host paired again with the same relay, with nothing for the relay step to write', async () => {
+    const gate = createRelayStepGate();
+    let directDown = false;
+    const lan = await pairOnLan({
+      writePrivateFile: gate.writePrivateFile,
+      connectDirect: (host, port, timeoutMs, signal) =>
+        directDown ? Promise.reject(new Error('No route to host')) : connectDirectTcp(host, port, timeoutMs, signal),
+    });
+    const relayUrl = await lan.turnOnCloudflare();
+    expect((await lan.repair('code')).ok).toBe(true);
+    const route = await lan.savedRoute();
+    expect(route?.url).toBe(relayUrl);
+
+    for (const flow of PAIR_FLOWS) {
+      gate.failRelayStep();
+      expect([flow, (await lan.repair(flow)).ok]).toEqual([flow, true]);
+      expect([flow, gate.files]).toEqual([flow, ['config.json', 'secrets.json']]);
+      expect([flow, lan.relayOfSaved()]).toEqual([flow, relayUrl]);
+      expect([flow, await lan.savedRoute()]).toEqual([flow, route]);
+    }
+
+    gate.open();
+    directDown = true;
+    await lan.connect('remote-control');
+    expect(lan.air.manager.getState().savedHosts.find((saved) => saved.hostId === lan.hostId)?.path).toBe('relay');
+  });
+
+  it('keeps the old route of a host paired again with a new relay whose key cannot be written', async () => {
+    const gate = createRelayStepGate();
+    const lan = await pairOnLan({ writePrivateFile: gate.writePrivateFile });
+    const relayUrl = await lan.turnOnCloudflare();
+    expect((await lan.repair('code')).ok).toBe(true);
+    const before = await lan.savedRoute();
+    expect(before?.url).toBe(relayUrl);
+    await lan.turnOffCloudflare();
+    expect(await lan.turnOnCloudflare()).toBe(relayUrl);
+    const saved = lan.air.manager.getState().savedHosts.find((host) => host.hostId === lan.hostId);
+
+    for (const flow of [...PAIR_FLOWS, 'relay'] as const) {
+      gate.failRelayStep();
+      expect([flow, await lan.repair(flow)]).toEqual([flow, relayNotSaved(RELAY_NOT_UPDATED)]);
+      expect([flow, gate.files]).toEqual([flow, ['config.json', 'secrets.json', 'secrets.json']]);
+      expect([flow, lan.relayOfSaved()]).toEqual([flow, relayUrl]);
+      expect([flow, await lan.savedRoute()]).toEqual([flow, before]);
+      const now = lan.air.manager.getState().savedHosts.find((host) => host.hostId === lan.hostId);
+      expect([flow, now?.host, now?.port]).toEqual([flow, saved?.host, saved?.port]);
+    }
+
+    gate.open();
+    expect((await lan.repair('code')).ok).toBe(true);
+    const after = await lan.savedRoute();
+    expect(after?.url).toBe(relayUrl);
+    expect(after?.accessKey).not.toBe(before?.accessKey);
+  });
+
+  it('drops the route of a host paired again without a relay only once the removal is written', async () => {
+    const gate = createRelayStepGate();
+    const lan = await pairOnLan({ writePrivateFile: gate.writePrivateFile });
+    const relayUrl = await lan.turnOnCloudflare();
+    expect((await lan.repair('code')).ok).toBe(true);
+    const route = await lan.savedRoute();
+    expect(route?.url).toBe(relayUrl);
+    await lan.turnOffCloudflare();
+
+    for (const flow of PAIR_FLOWS) {
+      gate.failRelayStep();
+      expect([flow, await lan.repair(flow)]).toEqual([flow, relayNotSaved(RELAY_NOT_UPDATED)]);
+      expect([flow, gate.files]).toEqual([flow, ['config.json', 'secrets.json', 'config.json']]);
+      expect([flow, lan.relayOfSaved()]).toEqual([flow, relayUrl]);
+      expect([flow, await lan.savedRoute()]).toEqual([flow, route]);
+    }
+
+    gate.open();
+    expect((await lan.repair('request')).ok).toBe(true);
+    expect(lan.relayOfSaved()).toBeUndefined();
+    expect(await lan.savedRoute()).toBeNull();
+  });
+
+  it('tells the user to pair again when a pairing through the relay alone cannot write its relay key or URL, and keeps the saved host', async () => {
+    let failAt = 0;
+    const files: string[] = [];
+    const lan = await pairOnLan({
+      writePrivateFile: async (filePath, content) => {
+        if (failAt > 0) {
+          files.push(basename(filePath));
+          if (files.length === failAt) throw new Error('disk full');
+        }
+        await atomicWritePrivateFile(filePath, content);
+      },
+    });
+    await lan.turnOnCloudflare();
+    cleanups.push(() => {
+      pairs.edit = null;
+    });
+
+    const cases = [
+      ['code', 'key', 3],
+      ['code', 'url', 4],
+      ['relay', 'key', 3],
+      ['relay', 'url', 4],
+    ] as const;
+    for (const [flow, step, at] of cases) {
+      const label = [flow, step];
+      const forgot = await lan.air.manager.handleAction({ action: 'forget-host', hostId: lan.hostId });
+      expect([...label, forgot.ok]).toEqual([...label, true]);
+      const pairingCode = flow === 'code' ? await codeWith(lan, [], true) : '';
+      const token = editNextPairReply((result) => result);
+      files.length = 0;
+      failAt = at;
+      const res =
+        flow === 'code'
+          ? await lan.air.manager.handleAction({ action: 'pair-host', payload: { pairingCode } })
+          : await lan.repair('relay');
+      failAt = 0;
+
+      const again = flow === 'code' ? 'Pair again with a new code.' : 'Send a new request to pair again.';
+      expect([...label, res]).toEqual([
+        ...label,
+        relayNotSaved(`Portato could not save how to reach this device. ${again}`),
+      ]);
+      const written = ['config.json', 'secrets.json', 'secrets.json', ...(step === 'url' ? ['config.json'] : [])];
+      expect([...label, files]).toEqual([...label, written]);
+      const saved = lan.air.manager.getState().savedHosts.find((host) => host.hostId === lan.hostId);
+      expect([...label, saved?.host, saved?.port, saved?.relay]).toEqual([...label, '', 0, undefined]);
+      expect([...label, await savedOnDisk(lan)]).toEqual([
+        ...label,
+        { route: null, relay: undefined, token: await token },
+      ]);
+    }
+  });
+
+  it('tells the user to pair again when a code reached the host only through its relay and the relay cannot be written, though the code lists addresses', async () => {
+    const gate = createRelayStepGate();
+    const dead = ['192.0.2.1', '192.0.2.2'];
+    const live = '127.0.0.1';
+    const lan = await pairOnLan({
+      writePrivateFile: gate.writePrivateFile,
+      connectDirect: (host, port, timeoutMs, signal) =>
+        dead.includes(host)
+          ? Promise.reject(new Error('No route to host'))
+          : connectDirectTcp(host, port, timeoutMs, signal),
+    });
+    await lan.turnOnCloudflare();
+    const paths: string[] = [];
+    pairs.edit = (result) => {
+      paths.push(result.path);
+      return result;
+    };
+    cleanups.push(() => {
+      pairs.edit = null;
+    });
+
+    const cases = [
+      ['relay', dead, dead[0], 'Portato could not save how to reach this device. Pair again with a new code.'],
+      ['direct', [dead[0]!, live], live, RELAY_NOT_UPDATED],
+    ] as const;
+    for (const [path, addresses, host, message] of cases) {
+      const pairingCode = await codeWith(lan, [...addresses], true);
+      gate.failRelayStep();
+      const res = await lan.air.manager.handleAction({ action: 'pair-host', payload: { pairingCode } });
+      gate.open();
+      expect([path, res]).toEqual([path, relayNotSaved(message)]);
+      expect([path, paths.splice(0)]).toEqual([path, [path]]);
+      expect([path, gate.files]).toEqual([path, ['config.json', 'secrets.json', 'secrets.json']]);
+      const saved = lan.air.manager.getState().savedHosts.find((entry) => entry.hostId === lan.hostId);
+      expect([path, saved?.host, saved?.port, saved?.relay]).toEqual([
+        path,
+        host,
+        parsePairingCode(pairingCode)!.port,
+        undefined,
+      ]);
+      expect([path, await lan.savedRoute()]).toEqual([path, null]);
+    }
+  });
+
+  it("keeps the route of a host paired again while the host cannot read the relay's keys", async () => {
+    let locked = false;
+    const keychain = createTestSecretBox();
+    const lan = await pairOnLan(
+      {},
+      {
+        ...keychain,
+        decrypt: (ciphertext) => {
+          if (locked) throw new Error('The keychain is locked.');
+          return keychain.decrypt(ciphertext);
+        },
+      },
+    );
+    const relayUrl = await lan.turnOnCloudflare();
+    expect((await lan.repair('code')).ok).toBe(true);
+    const route = await lan.savedRoute();
+    expect(route?.url).toBe(relayUrl);
+
+    locked = true;
+    for (const flow of PAIR_FLOWS) {
+      expect([flow, (await lan.repair(flow)).ok]).toEqual([flow, true]);
+      expect([flow, lan.relayOfSaved()]).toEqual([flow, relayUrl]);
+      expect([flow, await lan.savedRoute()]).toEqual([flow, route]);
+    }
+  });
+
+  it('applies the replies of one host in the order its pings were sent, the Name announcement included', async () => {
+    const relayAt = (script: string): RelayEndpoint => ({
+      url: `https://${script}.studio.workers.dev`,
+      accessKey: newRelayKey(),
+    });
+    for (const stale of ['an older relay', 'no relay'] as const) {
+      const bus = createMockMdnsBus();
+      const studio = await createPeerHarness('Mac Studio', bus);
+      const air = await createPeerHarness('MacBook Air', bus);
+      const host = await startHostSharing(studio, 'control', false);
+      await pairWithCode(studio, air, 'control');
+      const relayOfSaved = (): string | undefined =>
+        air.manager.getState().savedHosts.find((saved) => saved.hostId === host.hostId)?.relay?.url;
+      const replyWith = (relay: RelayEndpoint | null): RemotePingResult => ({
+        ok: true,
+        hostId: host.hostId,
+        name: 'Mac Studio',
+        scope: 'control',
+        pqGroup: PQ_TLS_GROUP,
+        engineRunning: false,
+        relay,
+        path: 'direct',
+      });
+      const answers: Array<Promise<RemotePingResult>> = [];
+      pings.answer = () => answers.shift() ?? Promise.reject(new Error('No answer for this ping.'));
+      cleanups.push(() => {
+        pings.answer = null;
+      });
+
+      const first = relayAt('portato-relay-first');
+      answers.push(Promise.resolve(replyWith(first)));
+      await air.manager.handleAction({ action: 'connect', payload: { mode: 'remote-control', hostId: host.hostId } });
+      await waitFor(() => relayOfSaved() === first.url, 3_000, 'the first relay');
+
+      const older = stale === 'an older relay' ? relayAt('portato-relay-older') : null;
+      const newer = relayAt('portato-relay-newer');
+      let releaseOlder!: () => void;
+      answers.push(new Promise((resolve) => (releaseOlder = () => resolve(replyWith(older)))));
+      answers.push(Promise.resolve(replyWith(newer)));
+      const sent = pings.calls.length;
+      const emitted = air.states.length;
+
+      await renameHost(air, 'Ylong');
+      await waitFor(() => pings.calls.length === sent + 1, 3_000, 'the Name announcement');
+      const reconnected = await air.manager.handleAction({
+        action: 'connect',
+        payload: { mode: 'remote-control', hostId: host.hostId },
+      });
+      expect([stale, reconnected.ok]).toEqual([stale, true]);
+      await waitFor(
+        () => pings.calls.length === sent + 1 || relayOfSaved() === newer.url,
+        3_000,
+        'a ping sent after the held one to be applied',
+      );
+      releaseOlder();
+
+      const relayChanges = (): number => {
+        let last: string | undefined = first.url;
+        let changes = 0;
+        for (const state of air.states.slice(emitted)) {
+          const url = state.savedHosts.find((saved) => saved.hostId === host.hostId)?.relay?.url;
+          if (url !== last) changes += 1;
+          last = url;
+        }
+        return changes;
+      };
+      await waitFor(() => relayChanges() === 2, 3_000, 'both replies to be applied');
+      expect([stale, relayOfSaved()]).toEqual([stale, newer.url]);
+      expect([
+        stale,
+        (await openRemoteStore({ dir: air.remoteDir, secretBox: air.secretBox })).getHostRelay(host.hostId),
+      ]).toEqual([stale, newer]);
+    }
+  });
+
+  it('keeps the relay a pairing saved when a ping sent before the pairing is answered after it', async () => {
+    const lan = await pairOnLan({});
+    const relayUrl = await lan.turnOnCloudflare();
+    const relayAt = (script: string): RelayEndpoint => ({
+      url: `https://${script}.studio.workers.dev`,
+      accessKey: newRelayKey(),
+    });
+    const replyWith = (relay: RelayEndpoint | null): RemotePingResult => ({
+      ok: true,
+      hostId: lan.hostId,
+      name: 'Mac Studio',
+      scope: 'control',
+      pqGroup: PQ_TLS_GROUP,
+      engineRunning: false,
+      relay,
+      path: 'direct',
+    });
+    const answers: Array<Promise<RemotePingResult>> = [];
+    pings.answer = () => answers.shift() ?? Promise.reject(new Error('No answer for this ping.'));
+    cleanups.push(() => {
+      pings.answer = null;
+    });
+    /** Connects Remote Control until it pings, then goes back to local; resolves to what answers that ping. */
+    const holdPing = async (relay: RelayEndpoint | null): Promise<() => void> => {
+      let release!: () => void;
+      answers.push(new Promise((resolve) => (release = () => resolve(replyWith(relay)))));
+      const sent = pings.calls.length;
+      await lan.connect('remote-control');
+      await waitFor(() => pings.calls.length === sent + 1, 3_000, 'the ping');
+      expect((await lan.air.manager.handleAction({ action: 'connect', payload: { mode: 'local' } })).ok).toBe(true);
+      return release;
+    };
+
+    const older = relayAt('portato-relay-older');
+    const cases = [
+      ['code', null],
+      ['request', older],
+      ['request', null],
+      ['code', older],
+    ] as const;
+    for (const [flow, stale] of cases) {
+      const releaseStale = await holdPing(stale);
+      expect([flow, (await lan.repair(flow)).ok]).toEqual([flow, true]);
+      const paired = await lan.savedRoute();
+      expect([flow, paired?.url]).toEqual([flow, relayUrl]);
+
+      releaseStale();
+      const newer = relayAt(`portato-relay-${flow}`);
+      const releaseNewer = await holdPing(newer);
+      expect([flow, stale, lan.relayOfSaved()]).toEqual([flow, stale, relayUrl]);
+      expect([flow, stale, await lan.savedRoute()]).toEqual([flow, stale, paired]);
+
+      releaseNewer();
+      await waitFor(() => lan.relayOfSaved() === newer.url, 3_000, 'the ping sent after the pairing to be applied');
+      expect([flow, await lan.savedRoute()]).toEqual([flow, newer]);
+    }
+  });
+
+  it('keeps the relay a ping sent while a pairing is being saved answers with', async () => {
+    let configHold: { reached: () => void; released: Promise<void> } | null = null;
+    const lan = await pairOnLan({
+      writePrivateFile: async (filePath, content) => {
+        const hold = configHold;
+        if (hold !== null && basename(filePath) === 'config.json') {
+          configHold = null;
+          hold.reached();
+          await hold.released;
+        }
+        await atomicWritePrivateFile(filePath, content);
+      },
+    });
+    const relayUrl = await lan.turnOnCloudflare();
+    expect((await lan.repair('code')).ok).toBe(true);
+    expect(lan.relayOfSaved()).toBe(relayUrl);
+    const relayAt = (script: string): RelayEndpoint => ({
+      url: `https://${script}.studio.workers.dev`,
+      accessKey: newRelayKey(),
+    });
+    const replyWith = (relay: RelayEndpoint | null): RemotePingResult => ({
+      ok: true,
+      hostId: lan.hostId,
+      name: 'Mac Studio',
+      scope: 'control',
+      pqGroup: PQ_TLS_GROUP,
+      engineRunning: false,
+      relay,
+      path: 'direct',
+    });
+    const answers: Array<Promise<RemotePingResult>> = [];
+    pings.answer = () => answers.shift() ?? Promise.reject(new Error('No answer for this ping.'));
+    cleanups.push(() => {
+      pings.answer = null;
+      pairs.edit = null;
+    });
+    const local = async (): Promise<void> => {
+      expect((await lan.air.manager.handleAction({ action: 'connect', payload: { mode: 'local' } })).ok).toBe(true);
+    };
+
+    const cases = [
+      ['code', relayAt('portato-relay-code')],
+      ['request', null],
+      ['code', null],
+      ['request', relayAt('portato-relay-request')],
+    ] as const;
+    for (const [flow, newer] of cases) {
+      let releaseFirst!: () => void;
+      answers.push(new Promise((resolve) => (releaseFirst = () => resolve(replyWith(relayAt('portato-relay-old'))))));
+      const sent = pings.calls.length;
+      await lan.connect('remote-control');
+      await waitFor(() => pings.calls.length === sent + 1, 3_000, 'the first ping');
+      await local();
+      await lan.connect('remote-control');
+      await local();
+      expect([flow, pings.calls.length]).toEqual([flow, sent + 1]);
+
+      let reached!: () => void;
+      let release!: () => void;
+      const saving = new Promise<void>((resolve) => (reached = resolve));
+      const released = new Promise<void>((resolve) => (release = resolve));
+      pairs.edit = (result) => {
+        pairs.edit = null;
+        configHold = { reached, released };
+        return result;
+      };
+      const repaired = lan.repair(flow);
+      await saving;
+      answers.push(Promise.resolve(replyWith(newer)));
+      releaseFirst();
+      await waitFor(() => pings.calls.length === sent + 2, 3_000, 'the ping asked again');
+      await pings.calls.at(-1)!.settled;
+      for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+      release();
+      expect([flow, (await repaired).ok]).toEqual([flow, true]);
+
+      await waitFor(() => lan.relayOfSaved() === newer?.url, 3_000, 'the relay of the ping sent while saving');
+      expect([flow, await lan.savedRoute()]).toEqual([flow, newer]);
+    }
+  });
+
+  it('gives a host forgotten and paired again on the LAN no relay from a ping answered before, and the relay of a ping sent after', async () => {
+    let secretsHold: { reached: () => void; released: Promise<void> } | null = null;
+    const lan = await pairOnLan({
+      writePrivateFile: async (filePath, content) => {
+        const hold = secretsHold;
+        if (hold !== null && basename(filePath) === 'secrets.json') {
+          secretsHold = null;
+          hold.reached();
+          await hold.released;
+        }
+        await atomicWritePrivateFile(filePath, content);
+      },
+    });
+    const relayAt = (script: string): RelayEndpoint => ({
+      url: `https://${script}.studio.workers.dev`,
+      accessKey: newRelayKey(),
+    });
+    const replyWith = (relay: RelayEndpoint | null): RemotePingResult => ({
+      ok: true,
+      hostId: lan.hostId,
+      name: 'Mac Studio',
+      scope: 'control',
+      pqGroup: PQ_TLS_GROUP,
+      engineRunning: false,
+      relay,
+      path: 'direct',
+    });
+    const answers: Array<Promise<RemotePingResult>> = [];
+    pings.answer = () => answers.shift() ?? Promise.reject(new Error('No answer for this ping.'));
+    cleanups.push(() => {
+      pings.answer = null;
+      pairs.edit = null;
+    });
+    const local = async (): Promise<void> => {
+      expect((await lan.air.manager.handleAction({ action: 'connect', payload: { mode: 'local' } })).ok).toBe(true);
+    };
+    const isSaved = (): boolean => lan.air.manager.getState().savedHosts.some((saved) => saved.hostId === lan.hostId);
+
+    let releaseStale!: () => void;
+    answers.push(new Promise((resolve) => (releaseStale = () => resolve(replyWith(relayAt('portato-relay-old'))))));
+    const newer = relayAt('portato-relay-newer');
+    let releaseNewer!: () => void;
+    answers.push(new Promise((resolve) => (releaseNewer = () => resolve(replyWith(newer)))));
+    const sent = pings.calls.length;
+    await lan.connect('remote-control');
+    await waitFor(() => pings.calls.length === sent + 1, 3_000, 'the ping');
+    await local();
+    await lan.connect('remote-control');
+    await local();
+    expect(pings.calls).toHaveLength(sent + 1);
+
+    let release!: () => void;
+    const keyWrite = new Promise<void>((reached) => {
+      secretsHold = { reached, released: new Promise<void>((resolve) => (release = resolve)) };
+    });
+    releaseStale();
+    await keyWrite;
+    const forgotten = lan.air.manager.handleAction({ action: 'forget-host', hostId: lan.hostId });
+    await waitFor(() => !isSaved(), 3_000, 'the host to be forgotten');
+    pairs.edit = ({ relay: _left, ...result }) => result;
+    const pairingCode = await lan.pairingCode();
+    expect(parsePairingCode(pairingCode)?.relay).toBeUndefined();
+    const repaired = lan.air.manager.handleAction({ action: 'pair-host', payload: { pairingCode } });
+    await waitFor(isSaved, 3_000, 'the host to be saved again');
+    release();
+    expect((await forgotten).ok).toBe(true);
+    expect((await repaired).ok).toBe(true);
+    await waitFor(() => pings.calls.length === sent + 2, 3_000, 'the reply of the stale ping to be handled');
+    expect(lan.relayOfSaved()).toBeUndefined();
+    expect(await lan.savedRoute()).toBeNull();
+
+    releaseNewer();
+    await waitFor(() => lan.relayOfSaved() === newer.url, 3_000, 'the relay of the ping sent after the pairing');
+    expect(await lan.savedRoute()).toEqual(newer);
+  });
+
+  it('gives a host forgotten and paired again on the LAN no relay from an older pairing whose relay write was still on the way to disk', async () => {
+    let hold: { at: number; reached: (files: string[]) => void; released: Promise<void> } | null = null;
+    const written: string[] = [];
+    const lan = await pairOnLan({
+      writePrivateFile: async (filePath, content) => {
+        const held = hold;
+        written.push(basename(filePath));
+        if (held !== null && written.length === held.at) {
+          hold = null;
+          held.reached([...written]);
+          await held.released;
+        }
+        await atomicWritePrivateFile(filePath, content);
+      },
+    });
+    const relayUrl = await lan.turnOnCloudflare();
+    cleanups.push(() => {
+      pairs.edit = null;
+    });
+    const isSaved = (): boolean => lan.air.manager.getState().savedHosts.some((saved) => saved.hostId === lan.hostId);
+    const onDisk = async (): Promise<{ relay: string | undefined; route: RelayEndpoint | null }> => {
+      const reopened = await openRemoteStore({ dir: lan.air.remoteDir, secretBox: lan.air.secretBox });
+      return { relay: reopened.getSavedHost(lan.hostId)?.relay?.url, route: reopened.getHostRelay(lan.hostId) };
+    };
+
+    const pairingWrites = ['config.json', 'secrets.json', 'secrets.json', 'config.json'];
+    const cases = [
+      ['code', 'key'],
+      ['request', 'key'],
+      ['code', 'url'],
+      ['request', 'url'],
+    ] as const;
+    for (const [flow, step] of cases) {
+      let release!: () => void;
+      written.length = 0;
+      const at = step === 'key' ? 3 : 4;
+      const reached = new Promise<string[]>((resolve) => {
+        hold = { at, reached: resolve, released: new Promise<void>((done) => (release = done)) };
+      });
+      const first = lan.repair(flow);
+      expect([flow, step, await reached]).toEqual([flow, step, pairingWrites.slice(0, at)]);
+      const forgotten = lan.air.manager.handleAction({ action: 'forget-host', hostId: lan.hostId });
+      await waitFor(() => !isSaved(), 3_000, 'the host to be forgotten');
+      const replied = editNextPairReply(({ relay: _left, ...result }) => result);
+      const again = lan.air.manager.handleAction({
+        action: 'pair-host',
+        payload: { pairingCode: await codeWith(lan, ['127.0.0.1'], false) },
+      });
+      await replied;
+      await settleTurns();
+      release();
+      expect([flow, step, (await first).ok, (await forgotten).ok, (await again).ok]).toEqual([
+        flow,
+        step,
+        true,
+        true,
+        true,
+      ]);
+      pairs.edit = null;
+      expect([flow, step, lan.relayOfSaved()]).toEqual([flow, step, undefined]);
+      expect([flow, step, await onDisk()]).toEqual([flow, step, { relay: undefined, route: null }]);
+    }
+
+    for (const flow of PAIR_FLOWS) {
+      expect((await lan.air.manager.handleAction({ action: 'forget-host', hostId: lan.hostId })).ok).toBe(true);
+      expect([flow, (await lan.repair(flow)).ok]).toEqual([flow, true]);
+      expect([flow, lan.relayOfSaved()]).toEqual([flow, relayUrl]);
+      const saved = await onDisk();
+      expect([flow, saved.relay, saved.route?.url]).toEqual([flow, relayUrl, relayUrl]);
+    }
+  });
+
+  it('keeps the relay an older pairing brought while its write was on the way to disk when the host is paired again with no word on a relay', async () => {
+    let hold: { at: number; reached: (files: string[]) => void; released: Promise<void> } | null = null;
+    const written: string[] = [];
+    const lan = await pairOnLan({
+      writePrivateFile: async (filePath, content) => {
+        const held = hold;
+        written.push(basename(filePath));
+        if (held !== null && written.length === held.at) {
+          hold = null;
+          held.reached([...written]);
+          await held.released;
+        }
+        await atomicWritePrivateFile(filePath, content);
+      },
+    });
+    const relayUrl = await lan.turnOnCloudflare();
+    cleanups.push(() => {
+      pairs.edit = null;
+    });
+    const nameOfSaved = (): string | undefined =>
+      lan.air.manager.getState().savedHosts.find((saved) => saved.hostId === lan.hostId)?.name;
+    const onDisk = async (): Promise<{ relay: string | undefined; route: string | undefined }> => {
+      const reopened = await openRemoteStore({ dir: lan.air.remoteDir, secretBox: lan.air.secretBox });
+      return { relay: reopened.getSavedHost(lan.hostId)?.relay?.url, route: reopened.getHostRelay(lan.hostId)?.url };
+    };
+
+    const pairingWrites = ['config.json', 'secrets.json', 'secrets.json', 'config.json'];
+    const cases = [
+      ['code', 'code', 'key'],
+      ['code', 'code', 'url'],
+      ['request', 'code', 'key'],
+      ['code', 'request', 'url'],
+    ] as const;
+    for (const [index, [older, newer, step]] of cases.entries()) {
+      const label = [older, newer, step];
+      pairs.edit = (result) => ({ ...result, relay: null });
+      expect([...label, (await lan.repair('code')).ok, lan.relayOfSaved()]).toEqual([...label, true, undefined]);
+      pairs.edit = null;
+
+      let release!: () => void;
+      written.length = 0;
+      const at = step === 'key' ? 3 : 4;
+      const reached = new Promise<string[]>((resolve) => {
+        hold = { at, reached: resolve, released: new Promise<void>((done) => (release = done)) };
+      });
+      const first = lan.repair(older);
+      expect([...label, await reached]).toEqual([...label, pairingWrites.slice(0, at)]);
+      const name = `Mac Studio ${String(index)}`;
+      const replied = editNextPairReply(({ relay: _left, ...result }) => ({ ...result, name }));
+      const again =
+        newer === 'code'
+          ? lan.air.manager.handleAction({
+              action: 'pair-host',
+              payload: { pairingCode: await codeWith(lan, ['127.0.0.1'], false) },
+            })
+          : lan.repair('request');
+      await replied;
+      await settleTurns();
+      release();
+      expect([...label, (await first).ok, (await again).ok]).toEqual([...label, true, true]);
+      pairs.edit = null;
+      expect([...label, nameOfSaved(), lan.relayOfSaved()]).toEqual([...label, name, relayUrl]);
+      expect([...label, await onDisk()]).toEqual([...label, { relay: relayUrl, route: relayUrl }]);
+    }
+  });
+
+  interface WriteHolds {
+    writePrivateFile: NonNullable<RemoteManagerOptions['writePrivateFile']>;
+    /** Holds the next write `matches` picks until `release`; `reached` resolves to its file name once it is held. */
+    hold: (matches: (file: string, content: string) => boolean) => { reached: Promise<string>; release: () => void };
+  }
+
+  function createWriteHolds(): WriteHolds {
+    let held: {
+      matches: (file: string, content: string) => boolean;
+      reached: (file: string) => void;
+      released: Promise<void>;
+    } | null = null;
+    return {
+      writePrivateFile: async (filePath, content) => {
+        const current = held;
+        if (current !== null && current.matches(basename(filePath), content)) {
+          held = null;
+          current.reached(basename(filePath));
+          await current.released;
+        }
+        await atomicWritePrivateFile(filePath, content);
+      },
+      hold: (matches) => {
+        let release!: () => void;
+        const released = new Promise<void>((resolve) => (release = resolve));
+        const reached = new Promise<string>((resolve) => {
+          held = { matches, reached: resolve, released };
+        });
+        cleanups.push(() => release());
+        return { reached, release };
+      },
+    };
+  }
+
+  /** The older pairing's write a case holds: its saved host, or the key or URL of its relay. */
+  const OLDER_WRITE = {
+    host: { at: 1, file: 'config.json' },
+    key: { at: 3, file: 'secrets.json' },
+    url: { at: 4, file: 'config.json' },
+  };
+
+  /** Turns until a pairing past its pair reply has done what it does without waiting on a file write. */
+  async function settleTurns(): Promise<void> {
+    for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+  }
+
+  /** Pairs Mac Studio again so the saved host has no relay: the next pairing that brings one writes its key and URL. */
+  async function dropSavedRelay(lan: LanPair, label: readonly string[]): Promise<void> {
+    pairs.edit = (result) => ({ ...result, relay: null });
+    expect([...label, (await lan.repair('code')).ok, lan.relayOfSaved()]).toEqual([...label, true, undefined]);
+    pairs.edit = null;
+  }
+
+  /** Sets the pair reply of the next pairing; resolves to its device token once that reply is in. */
+  function editNextPairReply(edit: (result: PairCompletionResult) => PairCompletionResult): Promise<string> {
+    return new Promise<string>((resolve) => {
+      pairs.edit = (result) => {
+        pairs.edit = null;
+        resolve(result.deviceToken);
+        return edit(result);
+      };
+    });
+  }
+
+  /** Holds a ping, then asks again while it is in flight: the ping asked again goes once `release` answers the held one. */
+  async function holdPingAskedAgain(
+    lan: LanPair,
+    answers: Array<Promise<RemotePingResult>>,
+    reply: RemotePingResult,
+  ): Promise<{ sent: number; release: () => void }> {
+    let release!: () => void;
+    answers.push(new Promise((resolve) => (release = () => resolve(reply))));
+    const sent = pings.calls.length;
+    const local = async (): Promise<void> => {
+      expect((await lan.air.manager.handleAction({ action: 'connect', payload: { mode: 'local' } })).ok).toBe(true);
+    };
+    await lan.connect('remote-control');
+    await waitFor(() => pings.calls.length === sent + 1, 3_000, 'the held ping');
+    await local();
+    await lan.connect('remote-control');
+    await local();
+    expect(pings.calls).toHaveLength(sent + 1);
+    return { sent, release };
+  }
+
+  function pingReplyOf(lan: LanPair, relay: RelayEndpoint, name: string): RemotePingResult {
+    return {
+      ok: true,
+      hostId: lan.hostId,
+      name,
+      scope: 'control',
+      pqGroup: PQ_TLS_GROUP,
+      engineRunning: false,
+      relay,
+      path: 'direct',
+    };
+  }
+
+  function relayFor(script: string): RelayEndpoint {
+    return { url: `https://${script}.studio.workers.dev`, accessKey: newRelayKey() };
+  }
+
+  async function savedOnDisk(
+    lan: LanPair,
+  ): Promise<{ route: RelayEndpoint | null; relay: string | undefined; token: string | null }> {
+    const reopened = await openRemoteStore({ dir: lan.air.remoteDir, secretBox: lan.air.secretBox });
+    return {
+      route: reopened.getHostRelay(lan.hostId),
+      relay: reopened.getSavedHost(lan.hostId)?.relay?.url,
+      token: reopened.getHostToken(lan.hostId),
+    };
+  }
+
+  it("saves the relay a ping under the newer pairing's token answers with while an older pairing of the host is still saving", async () => {
+    const holds = createWriteHolds();
+    const lan = await pairOnLan({ writePrivateFile: holds.writePrivateFile });
+    await lan.turnOnCloudflare();
+    const answers: Array<Promise<RemotePingResult>> = [];
+    pings.answer = () => answers.shift() ?? Promise.reject(new Error('No answer for this ping.'));
+    cleanups.push(() => {
+      pings.answer = null;
+      pairs.edit = null;
+    });
+    const savedNameIn = (config: string): string | undefined =>
+      (JSON.parse(config) as { savedHosts: SavedRemoteHost[] }).savedHosts.find((saved) => saved.hostId === lan.hostId)
+        ?.name;
+
+    const cases = [
+      ['code', 'request', 'host'],
+      ['request', 'code', 'host'],
+      ['code', 'code', 'key'],
+      ['code', 'request', 'url'],
+    ] as const;
+    for (const [index, [older, newer, step]] of cases.entries()) {
+      const label = [older, newer, step];
+      await dropSavedRelay(lan, label);
+      const stale = await holdPingAskedAgain(
+        lan,
+        answers,
+        pingReplyOf(lan, relayFor('portato-relay-old'), 'Mac Studio'),
+      );
+
+      let writes = 0;
+      const olderWrite = holds.hold(() => (writes += 1) === OLDER_WRITE[step].at);
+      const first = lan.repair(older);
+      expect([...label, await olderWrite.reached]).toEqual([...label, OLDER_WRITE[step].file]);
+
+      const name = `Mac Studio ${String(index)}`;
+      const newerToken = editNextPairReply((result) => ({ ...result, name }));
+      const again = lan.repair(newer);
+      const token = await newerToken;
+      await settleTurns();
+      const newerWrite = holds.hold((file, content) => file === 'config.json' && savedNameIn(content) === name);
+      olderWrite.release();
+      expect([...label, await newerWrite.reached]).toEqual([...label, 'config.json']);
+
+      const pinged = relayFor(`portato-relay-ping-${String(index)}`);
+      answers.push(Promise.resolve(pingReplyOf(lan, pinged, name)));
+      stale.release();
+      await waitFor(() => pings.calls.length === stale.sent + 2, 3_000, 'the ping asked again');
+      expect([...label, pings.calls.at(-1)!.token]).toEqual([...label, token]);
+      await pings.calls.at(-1)!.settled;
+      await settleTurns();
+      newerWrite.release();
+      expect([...label, (await first).ok, (await again).ok]).toEqual([...label, true, true]);
+
+      await waitFor(() => lan.relayOfSaved() === pinged.url, 3_000, 'the relay of the ping under the newer token');
+      expect([...label, await savedOnDisk(lan)]).toEqual([...label, { route: pinged, relay: pinged.url, token }]);
+    }
+  });
+
+  it("writes the pairing's own relay when a ping under its token answered while it was saving could not write the ping's relay", async () => {
+    const holds = createWriteHolds();
+    let hostId = '';
+    let keyFailures = 0;
+    const writesRelayKey = (file: string, content: string): boolean =>
+      file === 'secrets.json' &&
+      (JSON.parse(content) as { relayKeys?: Record<string, unknown> }).relayKeys?.[hostId] !== undefined;
+    const lan = await pairOnLan({
+      writePrivateFile: async (filePath, content) => {
+        if (keyFailures > 0 && writesRelayKey(basename(filePath), content)) {
+          keyFailures -= 1;
+          throw new Error('disk full');
+        }
+        await holds.writePrivateFile(filePath, content);
+      },
+    });
+    hostId = lan.hostId;
+    const relayUrl = await lan.turnOnCloudflare();
+    const answers: Array<Promise<RemotePingResult>> = [];
+    pings.answer = () => answers.shift() ?? Promise.reject(new Error('No answer for this ping.'));
+    cleanups.push(() => {
+      pings.answer = null;
+      pairs.edit = null;
+    });
+
+    const cases = [
+      ['code', 'ping'],
+      ['request', 'ping'],
+      ['code', 'both'],
+      ['request', 'both'],
+      ['code', 'none'],
+    ] as const;
+    for (const [index, [flow, failing]] of cases.entries()) {
+      const label = [flow, failing];
+      await dropSavedRelay(lan, label);
+      const stale = await holdPingAskedAgain(
+        lan,
+        answers,
+        pingReplyOf(lan, relayFor('portato-relay-old'), 'Mac Studio'),
+      );
+
+      let writes = 0;
+      const upsert = holds.hold(() => (writes += 1) === 1);
+      let paired: RelayEndpoint | null | undefined;
+      const token = editNextPairReply((result) => {
+        paired = result.relay;
+        return result;
+      });
+      const repaired = lan.repair(flow);
+      expect([...label, await upsert.reached]).toEqual([...label, 'config.json']);
+
+      const pinged = relayFor(`portato-relay-ping-${String(index)}`);
+      answers.push(Promise.resolve(pingReplyOf(lan, pinged, 'Mac Studio')));
+      keyFailures = failing === 'both' ? 2 : failing === 'ping' ? 1 : 0;
+      stale.release();
+      await waitFor(() => pings.calls.length === stale.sent + 2, 3_000, 'the ping asked again');
+      expect([...label, pings.calls.at(-1)!.token]).toEqual([...label, await token]);
+      await pings.calls.at(-1)!.settled;
+      await settleTurns();
+      upsert.release();
+      const res = await repaired;
+      expect([...label, keyFailures]).toEqual([...label, 0]);
+
+      if (failing === 'both') expect([...label, res]).toEqual([...label, relayNotSaved(RELAY_NOT_UPDATED)]);
+      else expect([...label, res.ok]).toEqual([...label, true]);
+      expect([...label, paired?.url]).toEqual([...label, relayUrl]);
+      const kept = failing === 'none' ? pinged : failing === 'ping' ? paired : undefined;
+      await waitFor(() => lan.relayOfSaved() === kept?.url, 3_000, 'the saved host to hold the relay that was written');
+      expect([...label, await savedOnDisk(lan)]).toEqual([
+        ...label,
+        { route: kept ?? null, relay: kept?.url, token: await token },
+      ]);
+    }
+  });
+
+  it("saves the newer pairing's relay over a ping under the older pairing's token answered while the newer pairing waits to save", async () => {
+    const holds = createWriteHolds();
+    const lan = await pairOnLan({ writePrivateFile: holds.writePrivateFile });
+    await lan.turnOnCloudflare();
+    const answers: Array<Promise<RemotePingResult>> = [];
+    pings.answer = () => answers.shift() ?? Promise.reject(new Error('No answer for this ping.'));
+    cleanups.push(() => {
+      pings.answer = null;
+      pairs.edit = null;
+    });
+
+    const cases = [
+      ['code', 'request', 'host'],
+      ['request', 'code', 'host'],
+    ] as const;
+    for (const [index, [older, newer, step]] of cases.entries()) {
+      const label = [older, newer, step];
+      await dropSavedRelay(lan, label);
+      const stale = await holdPingAskedAgain(
+        lan,
+        answers,
+        pingReplyOf(lan, relayFor('portato-relay-old'), 'Mac Studio'),
+      );
+
+      let writes = 0;
+      const olderWrite = holds.hold(() => (writes += 1) === OLDER_WRITE[step].at);
+      const olderToken = editNextPairReply((result) => result);
+      const first = lan.repair(older);
+      expect([...label, await olderWrite.reached]).toEqual([...label, OLDER_WRITE[step].file]);
+
+      const paired = relayFor(`portato-relay-newer-${String(index)}`);
+      const newerToken = editNextPairReply((result) => ({ ...result, relay: paired }));
+      const again = lan.repair(newer);
+      const token = await newerToken;
+      await settleTurns();
+
+      answers.push(Promise.resolve(pingReplyOf(lan, relayFor(`portato-relay-ping-${String(index)}`), 'Mac Studio')));
+      stale.release();
+      await waitFor(() => pings.calls.length === stale.sent + 2, 3_000, 'the ping asked again');
+      expect([...label, pings.calls.at(-1)!.token]).toEqual([...label, await olderToken]);
+      await pings.calls.at(-1)!.settled;
+      await settleTurns();
+      olderWrite.release();
+      expect([...label, (await first).ok, (await again).ok]).toEqual([...label, true, true]);
+
+      expect([...label, lan.relayOfSaved()]).toEqual([...label, paired.url]);
+      expect([...label, await savedOnDisk(lan)]).toEqual([...label, { route: paired, relay: paired.url, token }]);
+    }
+  });
+
+  it("keeps the relay a ping under the older pairing's token answers with when the newer pairing says nothing about a relay", async () => {
+    const holds = createWriteHolds();
+    const lan = await pairOnLan({ writePrivateFile: holds.writePrivateFile });
+    await lan.turnOnCloudflare();
+    const answers: Array<Promise<RemotePingResult>> = [];
+    pings.answer = () => answers.shift() ?? Promise.reject(new Error('No answer for this ping.'));
+    cleanups.push(() => {
+      pings.answer = null;
+      pairs.edit = null;
+    });
+
+    const cases = [
+      ['code', 'request', 'after'],
+      ['request', 'code', 'after'],
+      ['code', 'request', 'before'],
+    ] as const;
+    for (const [index, [older, newer, answered]] of cases.entries()) {
+      const label = [older, newer, answered];
+      await dropSavedRelay(lan, label);
+      const stale = await holdPingAskedAgain(
+        lan,
+        answers,
+        pingReplyOf(lan, relayFor('portato-relay-old'), 'Mac Studio'),
+      );
+
+      let writes = 0;
+      const olderWrite = holds.hold(() => (writes += 1) === OLDER_WRITE.host.at);
+      const olderToken = editNextPairReply((result) => result);
+      const first = lan.repair(older);
+      expect([...label, await olderWrite.reached]).toEqual([...label, OLDER_WRITE.host.file]);
+
+      const pinged = relayFor(`portato-relay-ping-${String(index)}`);
+      const pingUnderOlder = async (): Promise<void> => {
+        answers.push(Promise.resolve(pingReplyOf(lan, pinged, 'Mac Studio')));
+        stale.release();
+        await waitFor(() => pings.calls.length === stale.sent + 2, 3_000, 'the ping asked again');
+        expect([...label, pings.calls.at(-1)!.token]).toEqual([...label, await olderToken]);
+        await pings.calls.at(-1)!.settled;
+        await settleTurns();
+      };
+      if (answered === 'before') await pingUnderOlder();
+      const newerToken = editNextPairReply(({ relay: _left, ...result }) => result);
+      const again =
+        newer === 'code'
+          ? lan.air.manager.handleAction({
+              action: 'pair-host',
+              payload: { pairingCode: await codeWith(lan, ['127.0.0.1'], false) },
+            })
+          : lan.repair('request');
+      const token = await newerToken;
+      await settleTurns();
+      if (answered === 'after') await pingUnderOlder();
+      olderWrite.release();
+      expect([...label, (await first).ok, (await again).ok]).toEqual([...label, true, true]);
+
+      await waitFor(() => lan.relayOfSaved() === pinged.url, 3_000, 'the relay of the ping under the older token');
+      expect([...label, await savedOnDisk(lan)]).toEqual([...label, { route: pinged, relay: pinged.url, token }]);
+    }
+  });
+
+  it('keeps the relay of a ping whose Name write a pairing with no word on a relay waits behind, unless that pairing brings one or the host is forgotten', async () => {
+    const holds = createWriteHolds();
+    const lan = await pairOnLan({ writePrivateFile: holds.writePrivateFile });
+    await lan.turnOnCloudflare();
+    const answers: Array<Promise<RemotePingResult>> = [];
+    pings.answer = () => answers.shift() ?? Promise.reject(new Error('No answer for this ping.'));
+    cleanups.push(() => {
+      pings.answer = null;
+      pairs.edit = null;
+    });
+    const savedNameIn = (config: string): string | undefined =>
+      (JSON.parse(config) as { savedHosts: SavedRemoteHost[] }).savedHosts.find((saved) => saved.hostId === lan.hostId)
+        ?.name;
+    const isSaved = (): boolean => lan.air.manager.getState().savedHosts.some((saved) => saved.hostId === lan.hostId);
+    const relayOfEmitted = (): string | undefined =>
+      lan.air.states.at(-1)?.savedHosts.find((saved) => saved.hostId === lan.hostId)?.relay?.url;
+
+    const cases = [
+      ['code', 'no relay'],
+      ['request', 'no relay'],
+      ['code', 'its relay'],
+      ['request', 'its relay'],
+      ['code', 'forget'],
+    ] as const;
+    for (const [index, [flow, then]] of cases.entries()) {
+      const label = [flow, then];
+      await dropSavedRelay(lan, label);
+      const name = `Mac Studio ${String(index)}`;
+      const pinged = relayFor(`portato-relay-ping-${String(index)}`);
+      let releasePing!: () => void;
+      answers.push(new Promise((resolve) => (releasePing = () => resolve(pingReplyOf(lan, pinged, name)))));
+      const sent = pings.calls.length;
+      await lan.connect('remote-control');
+      await waitFor(() => pings.calls.length === sent + 1, 3_000, 'the ping');
+      expect((await lan.air.manager.handleAction({ action: 'connect', payload: { mode: 'local' } })).ok).toBe(true);
+
+      const nameWrite = holds.hold((file, content) => file === 'config.json' && savedNameIn(content) === name);
+      releasePing();
+      expect([...label, await nameWrite.reached]).toEqual([...label, 'config.json']);
+
+      const forgotten =
+        then === 'forget' ? lan.air.manager.handleAction({ action: 'forget-host', hostId: lan.hostId }) : null;
+      if (forgotten !== null) await waitFor(() => !isSaved(), 3_000, 'the host to be forgotten');
+      const paired = then === 'its relay' ? relayFor(`portato-relay-paired-${String(index)}`) : null;
+      const newerToken = editNextPairReply(({ relay: _left, ...result }) =>
+        paired === null ? result : { ...result, relay: paired },
+      );
+      const again =
+        flow === 'code'
+          ? lan.air.manager.handleAction({
+              action: 'pair-host',
+              payload: { pairingCode: await codeWith(lan, ['127.0.0.1'], false) },
+            })
+          : lan.repair('request');
+      const token = await newerToken;
+      await settleTurns();
+      nameWrite.release();
+      expect([...label, (await again).ok, forgotten === null || (await forgotten).ok]).toEqual([...label, true, true]);
+
+      const kept = then === 'no relay' ? pinged : paired;
+      await waitFor(() => lan.relayOfSaved() === kept?.url, 3_000, `the relay after a ${flow} pairing with ${then}`);
+      await settleTurns();
+      expect([...label, lan.relayOfSaved(), relayOfEmitted()]).toEqual([...label, kept?.url, kept?.url]);
+      expect([...label, await savedOnDisk(lan)]).toEqual([...label, { route: kept, relay: kept?.url, token }]);
+    }
+  });
+
+  it('saves the relay of the pairing that saves last when two pairings of one host overlap without a ping', async () => {
+    const holds = createWriteHolds();
+    const lan = await pairOnLan({ writePrivateFile: holds.writePrivateFile });
+    await lan.turnOnCloudflare();
+    cleanups.push(() => {
+      pairs.edit = null;
+    });
+
+    const cases = [
+      ['code', 'request', 'host'],
+      ['request', 'code', 'key'],
+      ['code', 'code', 'url'],
+    ] as const;
+    for (const [index, [older, newer, step]] of cases.entries()) {
+      const label = [older, newer, step];
+      await dropSavedRelay(lan, label);
+
+      let writes = 0;
+      const olderWrite = holds.hold(() => (writes += 1) === OLDER_WRITE[step].at);
+      void editNextPairReply((result) => ({ ...result, relay: relayFor(`portato-relay-older-${String(index)}`) }));
+      const first = lan.repair(older);
+      expect([...label, await olderWrite.reached]).toEqual([...label, OLDER_WRITE[step].file]);
+
+      const paired = relayFor(`portato-relay-newer-${String(index)}`);
+      const newerToken = editNextPairReply((result) => ({ ...result, relay: paired }));
+      const again = lan.repair(newer);
+      const token = await newerToken;
+      await settleTurns();
+      olderWrite.release();
+      expect([...label, (await first).ok, (await again).ok]).toEqual([...label, true, true]);
+
+      expect([...label, lan.relayOfSaved()]).toEqual([...label, paired.url]);
+      expect([...label, await savedOnDisk(lan)]).toEqual([...label, { route: paired, relay: paired.url, token }]);
+    }
+  });
+
+  it("saves no relay from a pairing code when the host's pair reply says it has none", async () => {
+    const lan = await pairOnLan({});
+    const relayUrl = await lan.turnOnCloudflare();
+    const pairingCode = await lan.pairingCode();
+    expect(parsePairingCode(pairingCode)?.relay?.url).toBe(relayUrl);
+    await lan.turnOffCloudflare();
+
+    expect((await lan.air.manager.handleAction({ action: 'pair-host', payload: { pairingCode } })).ok).toBe(true);
+    expect(lan.relayOfSaved()).toBeUndefined();
+    expect(await lan.savedRoute()).toBeNull();
+  });
+
+  it("drops the relay a request through it paired with when the host's pair reply says it has none", async () => {
+    const lan = await pairOnLan({});
+    const relayUrl = await lan.turnOnCloudflare();
+    expect((await lan.repair('code')).ok).toBe(true);
+    expect(lan.relayOfSaved()).toBe(relayUrl);
+    pairs.edit = (result) => ({ ...result, relay: null });
+    cleanups.push(() => {
+      pairs.edit = null;
+    });
+
+    expect((await lan.repair('relay')).ok).toBe(true);
+    expect(lan.relayOfSaved()).toBeUndefined();
+    expect(await lan.savedRoute()).toBeNull();
+  });
+
+  it("saves the pairing code's relay when the host's pair reply leaves its relay out", async () => {
+    let locked = false;
+    const keychain = createTestSecretBox();
+    const lan = await pairOnLan(
+      {},
+      {
+        ...keychain,
+        decrypt: (ciphertext) => {
+          if (locked) throw new Error('The keychain is locked.');
+          return keychain.decrypt(ciphertext);
+        },
+      },
+    );
+    const relayUrl = await lan.turnOnCloudflare();
+    const pairingCode = await lan.pairingCode();
+    const codeRelay = parsePairingCode(pairingCode)?.relay;
+    expect(codeRelay?.url).toBe(relayUrl);
+    locked = true;
+
+    expect((await lan.air.manager.handleAction({ action: 'pair-host', payload: { pairingCode } })).ok).toBe(true);
+    expect(lan.relayOfSaved()).toBe(relayUrl);
+    expect(await lan.savedRoute()).toEqual(codeRelay);
+  });
+
+  it("saves the code's or request's relay over the one an earlier ping saved when the pair reply leaves its relay out, and the reply's own relay or none over both", async () => {
+    const dead = '192.0.2.1';
+    const lan = await pairOnLan({
+      connectDirect: (host, port, timeoutMs, signal) =>
+        host === dead ? Promise.reject(new Error('No route to host')) : connectDirectTcp(host, port, timeoutMs, signal),
+    });
+    await lan.turnOnCloudflare();
+    const coded = parsePairingCode(await lan.pairingCode())!.relay!;
+    const answers: Array<Promise<RemotePingResult>> = [];
+    pings.answer = () => answers.shift() ?? Promise.reject(new Error('No answer for this ping.'));
+    cleanups.push(() => {
+      pings.answer = null;
+      pairs.edit = null;
+    });
+    const relayOfEmitted = (): string | undefined =>
+      lan.air.states.at(-1)?.savedHosts.find((saved) => saved.hostId === lan.hostId)?.relay?.url;
+
+    const cases = [
+      ['code', 'by ping', 'left out'],
+      ['code', 'none', 'left out'],
+      ['code through its relay', 'by ping', 'left out'],
+      ['request through its relay', 'by ping', 'left out'],
+      ['request', 'by ping', 'left out'],
+      ['code', 'by ping', 'its own'],
+      ['code', 'by ping', 'none'],
+      ['request through its relay', 'by ping', 'none'],
+    ] as const;
+    for (const [index, [flow, saved, reply]] of cases.entries()) {
+      const label = [flow, saved, reply];
+      await dropSavedRelay(lan, label);
+      const pinged = relayFor(`portato-relay-ping-${String(index)}`);
+      if (saved === 'by ping') {
+        answers.push(Promise.resolve(pingReplyOf(lan, pinged, 'Mac Studio')));
+        const sent = pings.calls.length;
+        await lan.connect('remote-control');
+        await waitFor(() => pings.calls.length === sent + 1, 3_000, 'the ping');
+        await waitFor(() => lan.relayOfSaved() === pinged.url, 3_000, 'the relay of the ping');
+        expect((await lan.air.manager.handleAction({ action: 'connect', payload: { mode: 'local' } })).ok).toBe(true);
+      }
+
+      const paired = relayFor(`portato-relay-paired-${String(index)}`);
+      const token = editNextPairReply(({ relay: _left, ...result }) =>
+        reply === 'left out' ? result : { ...result, relay: reply === 'its own' ? paired : null },
+      );
+      const again =
+        flow === 'code' || flow === 'code through its relay'
+          ? await lan.air.manager.handleAction({
+              action: 'pair-host',
+              payload: { pairingCode: await codeWith(lan, [flow === 'code' ? '127.0.0.1' : dead], true) },
+            })
+          : await lan.repair(flow === 'request' ? 'request' : 'relay');
+      expect([...label, again.ok]).toEqual([...label, true]);
+
+      const kept = reply === 'its own' ? paired : reply === 'none' ? null : flow === 'request' ? pinged : coded;
+      expect([...label, lan.relayOfSaved(), relayOfEmitted()]).toEqual([...label, kept?.url, kept?.url]);
+      expect([...label, await savedOnDisk(lan)]).toEqual([
+        ...label,
+        { route: kept, relay: kept?.url, token: await token },
+      ]);
+    }
+  });
+
+  it("saves the pairing code's relay over the older one an earlier pairing saved when the host's pair reply leaves its relay out", async () => {
+    let locked = false;
+    let directDown = false;
+    const keychain = createTestSecretBox();
+    const lan = await pairOnLan(
+      {
+        connectDirect: (host, port, timeoutMs, signal) =>
+          directDown ? Promise.reject(new Error('No route to host')) : connectDirectTcp(host, port, timeoutMs, signal),
+      },
+      {
+        ...keychain,
+        decrypt: (ciphertext) => {
+          if (locked) throw new Error('The keychain is locked.');
+          return keychain.decrypt(ciphertext);
+        },
+      },
+    );
+    const relayUrl = await lan.turnOnCloudflare();
+    expect((await lan.repair('code')).ok).toBe(true);
+    const before = await lan.savedRoute();
+    await lan.turnOffCloudflare();
+    expect(await lan.turnOnCloudflare()).toBe(relayUrl);
+    const pairingCode = await codeWith(lan, ['127.0.0.1'], true);
+    const codeRelay = parsePairingCode(pairingCode)!.relay!;
+    expect(codeRelay.accessKey).not.toBe(before?.accessKey);
+    const replies: Array<[string, boolean]> = [];
+    pairs.edit = (result) => {
+      replies.push([result.path, 'relay' in result]);
+      return result;
+    };
+    cleanups.push(() => {
+      pairs.edit = null;
+    });
+    locked = true;
+
+    expect((await lan.air.manager.handleAction({ action: 'pair-host', payload: { pairingCode } })).ok).toBe(true);
+    expect(replies).toEqual([['direct', false]]);
+    expect(lan.relayOfSaved()).toBe(relayUrl);
+    expect(await lan.savedRoute()).toEqual(codeRelay);
+
+    directDown = true;
+    await lan.connect('remote-control');
+    expect(lan.air.manager.getState().savedHosts.find((saved) => saved.hostId === lan.hostId)?.path).toBe('relay');
+  });
+
+  /** A pairing code Mac Studio shows now, with these addresses and, when asked, its relay. */
+  async function codeWith(lan: LanPair, addresses: string[], withRelay: boolean): Promise<string> {
+    const { relay, ...shown } = parsePairingCode(await lan.pairingCode())!;
+    expect(relay).toBeDefined();
+    return encodePairingCode({ ...shown, addresses, ...(withRelay ? { relay } : {}) });
+  }
+
+  it("pairs from a code directly with the first of its addresses that answers, and through the code's relay only when none does", async () => {
+    const dead = ['192.0.2.1', '192.0.2.2'];
+    const live = '127.0.0.1';
+    const directTries: string[] = [];
+    const lan = await pairOnLan({
+      connectDirect: (host, port, timeoutMs, signal) => {
+        directTries.push(host);
+        return dead.includes(host)
+          ? Promise.reject(new Error('No route to host'))
+          : connectDirectTcp(host, port, timeoutMs, signal);
+      },
+    });
+    const relayUrl = await lan.turnOnCloudflare();
+    const paths: string[] = [];
+    pairs.edit = (result) => {
+      paths.push(result.path);
+      return result;
+    };
+    cleanups.push(() => {
+      pairs.edit = null;
+    });
+    const savedOf = (res: ApiResponse): SavedRemoteHost => (res as { ok: true; body: SavedRemoteHost }).body;
+    const take = <T>(list: T[]): T[] => list.splice(0, list.length);
+    take(directTries);
+
+    const direct = await lan.air.manager.handleAction({
+      action: 'pair-host',
+      payload: { pairingCode: await codeWith(lan, [dead[0]!, live], true) },
+    });
+    expect(direct.ok).toBe(true);
+    expect(savedOf(direct)).toMatchObject({ host: live, addresses: [live, dead[0]], relay: { url: relayUrl } });
+    expect(take(paths)).toEqual(['direct']);
+    expect(take(directTries)).toEqual([dead[0], live, live]);
+
+    const relayed = await lan.air.manager.handleAction({
+      action: 'pair-host',
+      payload: { pairingCode: await codeWith(lan, dead, true) },
+    });
+    expect(relayed.ok).toBe(true);
+    expect(savedOf(relayed)).toMatchObject({ host: dead[0], addresses: dead, relay: { url: relayUrl } });
+    expect(savedOf(relayed).port).toBeGreaterThan(0);
+    expect(take(paths)).toEqual(['relay']);
+    expect(take(directTries)).toEqual(dead);
+
+    const none = await lan.air.manager.handleAction({
+      action: 'pair-host',
+      payload: { pairingCode: await codeWith(lan, dead, false) },
+    });
+    expect(none).toEqual({ ok: false, code: 'E_UNAVAILABLE', status: 503, message: 'No route to host' });
+    expect(take(paths)).toEqual([]);
+    expect(take(directTries)).toEqual(dead);
+  });
+
+  it("leaves the code's relay its time after addresses that never answer", async () => {
+    const silent = Array.from({ length: 8 }, (_, i) => `192.0.2.${String(i + 1)}`);
+    const directWaits: number[] = [];
+    const lan = await pairOnLan({
+      connectDirect: (host, port, timeoutMs, signal) => {
+        if (!silent.includes(host)) return connectDirectTcp(host, port, timeoutMs, signal);
+        directWaits.push(timeoutMs);
+        vi.setSystemTime(Date.now() + timeoutMs);
+        return Promise.reject(new Error(`Direct connection timed out after ${String(timeoutMs)} ms`));
+      },
+    });
+    await lan.turnOnCloudflare();
+    const pairingCode = await codeWith(lan, silent, true);
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const startedAt = Date.now();
+    const res = await lan.air.manager.handleAction({ action: 'pair-host', payload: { pairingCode } });
+    const directMs = Date.now() - startedAt;
+    vi.useRealTimers();
+
+    expect(res.ok).toBe(true);
+    expect((res as { ok: true; body: SavedRemoteHost }).body.host).toBe(silent[0]);
+    expect(directWaits).toHaveLength(silent.length);
+    expect(directMs).toBeLessThanOrEqual(silent.length * 1_500);
+  });
+
+  it("goes on to the code's next address, then its relay, past an address where another TLS server answers", async () => {
+    const other = https.createServer(
+      createPqTlsServerOptions(await loadOrCreateHostIdentity(await makeTempDir('portato-other-server-'), 'Other Mac')),
+    );
+    const otherPort = await new Promise<number>((resolve, reject) => {
+      other.once('error', reject);
+      other.listen(0, '127.0.0.1', () => resolve((other.address() as AddressInfo).port));
+    });
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          other.closeAllConnections();
+          other.close(() => resolve());
+        }),
+    );
+    const notHost = '192.0.2.50';
+    const live = '127.0.0.1';
+    const lan = await pairOnLan({
+      connectDirect: (host, port, timeoutMs, signal) =>
+        host === notHost
+          ? connectDirectTcp(live, otherPort, timeoutMs, signal)
+          : connectDirectTcp(host, port, timeoutMs, signal),
+    });
+    await lan.turnOnCloudflare();
+    const paths: string[] = [];
+    pairs.edit = (result) => {
+      paths.push(result.path);
+      return result;
+    };
+    cleanups.push(() => {
+      pairs.edit = null;
+    });
+
+    const next = await lan.air.manager.handleAction({
+      action: 'pair-host',
+      payload: { pairingCode: await codeWith(lan, [notHost, live], true) },
+    });
+    expect(next).toMatchObject({ ok: true });
+    expect((next as { ok: true; body: SavedRemoteHost }).body.host).toBe(live);
+    expect(paths.splice(0, paths.length)).toEqual(['direct']);
+
+    const relayed = await lan.air.manager.handleAction({
+      action: 'pair-host',
+      payload: { pairingCode: await codeWith(lan, [notHost], true) },
+    });
+    expect(relayed).toMatchObject({ ok: true });
+    expect(paths.splice(0, paths.length)).toEqual(['relay']);
+  });
+
+  it("gives the code's addresses a direct try with the time left when its relay cannot be reached", async () => {
+    const live = '127.0.0.1';
+    const dead = '192.0.2.1';
+    const tries: Array<[string, number]> = [];
+    let slowOnce = false;
+    const lan = await pairOnLan({
+      relayConnectSocket: () => Promise.reject(new Error('getaddrinfo ENOTFOUND relay')),
+      connectDirect: (host, port, timeoutMs, signal) => {
+        if (!slowOnce) return connectDirectTcp(host, port, timeoutMs, signal);
+        tries.push([host, timeoutMs]);
+        if (host === dead) return Promise.reject(new Error('No route to host'));
+        if (tries.length === 1) {
+          return Promise.reject(new Error(`Direct connection timed out after ${String(timeoutMs)} ms`));
+        }
+        return connectDirectTcp(host, port, timeoutMs, signal);
+      },
+    });
+    await lan.turnOnCloudflare();
+    const slowCode = await codeWith(lan, [live], true);
+    const paths: string[] = [];
+    pairs.edit = (result) => {
+      paths.push(result.path);
+      return result;
+    };
+    cleanups.push(() => {
+      pairs.edit = null;
+    });
+
+    slowOnce = true;
+    const slow = await lan.air.manager.handleAction({ action: 'pair-host', payload: { pairingCode: slowCode } });
+    expect(slow).toMatchObject({ ok: true });
+    expect((slow as { ok: true; body: SavedRemoteHost }).body.host).toBe(live);
+    expect(paths).toEqual(['direct']);
+    const [probe, again] = tries.splice(0, tries.length);
+    expect(probe![1]).toBeLessThanOrEqual(1_500);
+    expect(again![1]).toBeGreaterThan(1_500);
+
+    const deadCode = await codeWith(lan, [dead], true);
+    const none = await lan.air.manager.handleAction({ action: 'pair-host', payload: { pairingCode: deadCode } });
+    expect(none).toEqual({ ok: false, code: 'E_UNAVAILABLE', status: 503, message: 'getaddrinfo ENOTFOUND relay' });
+    expect(tries.map(([host]) => host)).toEqual([dead, dead]);
+  });
+
+  it("gives each address an equal share of the time its relay left, and shows the relay's error once that time is gone", async () => {
+    const silent = ['192.0.2.1', '192.0.2.2', '192.0.2.3', '192.0.2.4'];
+    const live = '127.0.0.1';
+    const liveConnectMs = 2_000;
+    const relayError = 'Relay connection timed out after 5000 ms';
+    let timed = false;
+    let answered = false;
+    const tries: Array<[string, number]> = [];
+    const lan = await pairOnLan({
+      pairTimeoutMs: 5_000,
+      maxPairBudgetMs: 25_000,
+      relayConnectSocket: () => {
+        if (timed) vi.setSystemTime(Date.now() + 5_000);
+        return Promise.reject(new RelayConnectError('network', relayError));
+      },
+      connectDirect: (host, port, timeoutMs, signal) => {
+        if (!timed) return connectDirectTcp(host, port, timeoutMs, signal);
+        tries.push([host, timeoutMs]);
+        if (host === live && (answered || timeoutMs > liveConnectMs)) {
+          if (!answered) vi.setSystemTime(Date.now() + liveConnectMs);
+          answered = true;
+          return connectDirectTcp(host, port, timeoutMs, signal);
+        }
+        vi.setSystemTime(Date.now() + timeoutMs);
+        return Promise.reject(new Error(`Direct connection timed out after ${String(timeoutMs)} ms`));
+      },
+    });
+    await lan.turnOnCloudflare();
+    const allSilentCode = await codeWith(lan, silent, true);
+    const lastLiveCode = await codeWith(lan, [...silent.slice(0, 3), live], true);
+    const paths: string[] = [];
+    pairs.edit = (result) => {
+      paths.push(result.path);
+      return result;
+    };
+    cleanups.push(() => {
+      pairs.edit = null;
+    });
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    timed = true;
+    const paired = await lan.air.manager.handleAction({ action: 'pair-host', payload: { pairingCode: lastLiveCode } });
+    const pairedTries = tries.splice(0, tries.length);
+    const none = await lan.air.manager.handleAction({ action: 'pair-host', payload: { pairingCode: allSilentCode } });
+    timed = false;
+    vi.useRealTimers();
+
+    expect(paired).toMatchObject({ ok: true });
+    expect((paired as { ok: true; body: SavedRemoteHost }).body.host).toBe(live);
+    expect(paths).toEqual(['direct']);
+    const [s1, s2, s3, s4] = silent as [string, string, string, string];
+    // 25 s - 4 probes of 1.5 s - 5 s of relay = 14 s, a quarter each; the pair request takes what the connect left.
+    expect(pairedTries).toEqual([
+      [s1, 1_500],
+      [s2, 1_500],
+      [s3, 1_500],
+      [live, 1_500],
+      [s1, 3_500],
+      [s2, 3_500],
+      [s3, 3_500],
+      [live, 3_500],
+      [live, 1_500],
+    ]);
+    expect(none).toEqual({ ok: false, code: 'E_TIMEOUT', status: 504, message: relayError });
+    expect(tries).toEqual([
+      [s1, 1_500],
+      [s2, 1_500],
+      [s3, 1_500],
+      [s4, 1_500],
+      [s1, 3_500],
+      [s2, 3_500],
+      [s3, 3_500],
+      [s4, 3_500],
+    ]);
+  });
+
+  it('gives the time addresses that fail at once leave to a slow address when its relay cannot be reached', async () => {
+    const live = '127.0.0.1';
+    const unreachable = Array.from({ length: 7 }, (_, i) => `192.0.2.${String(i + 1)}`);
+    const liveConnectMs = 3_500;
+    let timed = false;
+    let answered = false;
+    const tries: Array<[string, number]> = [];
+    const lan = await pairOnLan({
+      pairTimeoutMs: 5_000,
+      maxPairBudgetMs: 25_000,
+      relayConnectSocket: () => Promise.reject(new Error('getaddrinfo ENOTFOUND relay')),
+      connectDirect: (host, port, timeoutMs, signal) => {
+        if (!timed) return connectDirectTcp(host, port, timeoutMs, signal);
+        tries.push([host, timeoutMs]);
+        if (host !== live) return Promise.reject(new Error('No route to host'));
+        if (answered || timeoutMs >= liveConnectMs) {
+          if (!answered) vi.setSystemTime(Date.now() + liveConnectMs);
+          answered = true;
+          return connectDirectTcp(host, port, timeoutMs, signal);
+        }
+        vi.setSystemTime(Date.now() + timeoutMs);
+        return Promise.reject(new Error(`Direct connection timed out after ${String(timeoutMs)} ms`));
+      },
+    });
+    await lan.turnOnCloudflare();
+    const pairingCode = await codeWith(lan, [live, ...unreachable], true);
+    const paths: string[] = [];
+    pairs.edit = (result) => {
+      paths.push(result.path);
+      return result;
+    };
+    cleanups.push(() => {
+      pairs.edit = null;
+    });
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    timed = true;
+    const res = await lan.air.manager.handleAction({ action: 'pair-host', payload: { pairingCode } });
+    timed = false;
+    vi.useRealTimers();
+
+    expect(res).toMatchObject({ ok: true });
+    expect((res as { ok: true; body: SavedRemoteHost }).body.host).toBe(live);
+    expect(paths).toEqual(['direct']);
+    // 25 s - the 1.5 s probe of the slow address = 23.5 s, split over the addresses still to try, quickest first.
+    expect(tries).toEqual([
+      [live, 1_500],
+      ...unreachable.map((addr): [string, number] => [addr, 1_500]),
+      ...unreachable.map((addr, i): [string, number] => [addr, Math.min(5_000, Math.ceil(23_500 / (8 - i)))]),
+      [live, 5_000],
+      [live, 1_500],
+    ]);
+  });
+
+  it('sets up the relay, pairs with a Cloudflare address, and runs both modes through it', async () => {
+    const api = createFakeCloudflare();
+    const relay = await startFakeRelay({ hostKey: newRelayKey(), accessKey: newRelayKey() });
+    cleanups.push(() => relay.close());
+    api.onUpload = (upload) => relay.setKeyHashes(upload);
+    const viaRelay: RelaySocketConnector = (o) =>
+      connectRelaySocket({ ...o, url: relay.url, allowInsecure: true, wsOptions: NO_KEEPALIVE });
+    const sidecar = await createMockSidecar({ authToken: 'studio-secret-xyz' });
+    const incoming: IncomingPairRequest[] = [];
+    // Two networks: the Air never sees the Studio over Bonjour.
+    const studio = await createPeerHarness('Mac Studio', createMockMdnsBus(), {
+      getInferenceTarget: () => ({ url: sidecar.url, authToken: sidecar.authToken }),
+      onPairRequest: (request) => incoming.push(request),
+      cloudflare: { fetch: api.fetch, apiBaseUrl: FAKE_API_BASE, env: {} },
+      relayConnectSocket: viaRelay,
+    });
+    const air = await createPeerHarness('MacBook Air', createMockMdnsBus(), {
+      cloudflare: { env: {} },
+      relayConnectSocket: viaRelay,
+    });
+    expect(studio.manager.getState().cloudflare.status).toBe('sharing-off');
+    const host = await startHostSharing(studio, 'control', false);
+    expect(studio.manager.getState().cloudflare.status).toBe('not-set-up');
+
+    expect((await studio.manager.handleAction({ action: 'cloudflare-address' })).ok).toBe(false);
+    const setUp = await studio.manager.handleAction({ action: 'cloudflare-set-up-token', token: 'cf-api-token' });
+    expect(setUp.ok).toBe(true);
+    await waitFor(() => studio.manager.getState().cloudflare.status === 'ready', 5_000, 'the relay to connect');
+    const addressRes = await studio.manager.handleAction({ action: 'cloudflare-address' });
+    const { address } = (addressRes as { ok: true; body: CloudflareAddressResponse }).body;
+    const relayUrl = address.slice(0, address.indexOf('/#'));
+    const relayHost = relayUrl.slice('https://'.length);
+    expect(studio.manager.getState().cloudflare.hostName).toBe(relayHost);
+
+    const requested = await air.manager.handleAction({
+      action: 'request-pair',
+      payload: { id: 'out-1', host: address },
+    });
+    expect(requested.ok).toBe(true);
+    expect(air.manager.getState().outgoingPair).toMatchObject({
+      hostId: host.hostId,
+      hostName: 'Mac Studio',
+      address: relayHost,
+      status: 'waiting',
+    });
+    expect(incoming[0]?.address).toBe('203.0.113.7 through Cloudflare');
+
+    const approved = await studio.manager.handleAction({
+      action: 'approve-pair-request',
+      id: incoming[0]!.id,
+      scope: 'control',
+    });
+    const session = (approved as { ok: true; body: PairingSessionInfo }).body;
+    await waitFor(() => air.manager.getState().outgoingPair?.status === 'approved', 5_000, 'the approval');
+    const paired = await air.manager.handleAction({
+      action: 'pair-host',
+      payload: { pin: session.pin, expectedShortCode: host.shortCode },
+    });
+    expect(paired.ok).toBe(true);
+    expect((paired as { ok: true; body: SavedRemoteHost }).body).toMatchObject({
+      hostId: host.hostId,
+      host: '',
+      port: 0,
+      relay: { url: relayUrl },
+    });
+
+    const control = await air.manager.handleAction({
+      action: 'connect',
+      payload: { mode: 'remote-control', hostId: host.hostId },
+    });
+    expect(control.ok).toBe(true);
+    expect(air.manager.getState().active).toMatchObject({ status: 'connected', hostAddress: relayHost });
+    expect(air.manager.getState().savedHosts[0]!.path).toBe('relay');
+    const rpc = createRpcClient(air.attachedRendererPorts.at(-1)!, { timeoutMs: 5_000 });
+    cleanups.push(() => rpc.close());
+    const hostRes = await rpc.call({ method: 'GET', path: '/api/host' });
+    expect(hostRes).toMatchObject({ ok: true, body: { host: 'Mac Studio', path: '/api/host' } });
+    await waitFor(() => studio.manager.getState().host.activeConnections === 1, 3_000, 'the control connection');
+
+    const engine = await air.manager.handleAction({
+      action: 'connect',
+      payload: { mode: 'remote-engine', hostId: host.hostId },
+    });
+    expect(engine.ok).toBe(true);
+    const snap = air.manager.getRemoteEngineSnapshot()!;
+    const models = await httpRequest(`${snap.localUrl!}/v1/models`, {
+      headers: { Authorization: `Bearer ${snap.localToken!}` },
+    });
+    expect(models.status).toBe(200);
+    expect((JSON.parse(models.body) as { data: unknown[] }).data).toHaveLength(2);
+
+    await air.manager.handleAction({ action: 'connect', payload: { mode: 'local' } });
+    const off = await studio.manager.handleAction({ action: 'cloudflare-turn-off' });
+    expect(off.ok).toBe(true);
+    expect(api.scripts.size).toBe(0);
+    expect(studio.manager.getState().cloudflare).toMatchObject({ status: 'not-set-up', setUp: false });
+  });
+});
+
+describe('RemoteManager: quit start', () => {
+  it('sends no Cloudflare delete once quit has begun, before dispose, and keeps the relay', async () => {
+    const api = createFakeCloudflare();
+    const relay = await startFakeRelay({ hostKey: newRelayKey(), accessKey: newRelayKey() });
+    cleanups.push(() => relay.close());
+    api.onUpload = (upload) => relay.setKeyHashes(upload);
+    const studio = await createPeerHarness('Mac Studio', createMockMdnsBus(), {
+      cloudflare: { fetch: api.fetch, apiBaseUrl: FAKE_API_BASE, env: {} },
+      relayConnectSocket: (o) =>
+        connectRelaySocket({ ...o, url: relay.url, allowInsecure: true, wsOptions: NO_KEEPALIVE }),
+    });
+    await startHostSharing(studio, 'control', false);
+    expect((await studio.manager.handleAction({ action: 'cloudflare-set-up-token', token: 'cf-api-token' })).ok).toBe(
+      true,
+    );
+
+    studio.manager.beginQuit();
+    expect(await studio.manager.handleAction({ action: 'cloudflare-turn-off' })).toMatchObject({ ok: false });
+    expect(api.calls.filter((call) => call.method === 'DELETE')).toEqual([]);
+    expect(api.scripts.size).toBe(1);
+    expect(studio.manager.getState().cloudflare).toMatchObject({ setUp: true });
   });
 });

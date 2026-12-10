@@ -9,6 +9,12 @@ pub struct mlx_array {
 
 #[repr(C)]
 #[derive(Debug)]
+pub struct mlx_cuda_vmm_plane {
+    _unused: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Debug)]
 pub struct mlx_qwen3_fused_plan {
     _unused: [u8; 0],
 }
@@ -5925,7 +5931,8 @@ unsafe extern "C" {
         query_ends_h: *mut mlx_array,
         lane_num_blocks_h: *mut mlx_array,
         tree_mask_h: *mut mlx_array,
-        tree_base_pos: i32,
+        lane_tree_base_pos_h: *mut mlx_array,
+        lane_tree_len_h: *mut mlx_array,
         scale: f32,
         top_k_blocks: i32,
         extra_index_keys_h: *mut mlx_array,
@@ -7338,6 +7345,25 @@ unsafe extern "C-unwind" {
         ndim: usize,
         dtype_code: i32,
     ) -> *mut mlx_array;
+    /// Like [`mlx_array_alloc_cuda_kv_plane`], zero-initializing only the
+    /// suffix `[zero_offset_bytes .. total_bytes)` (caller overwrites
+    /// `[0 .. zero_offset_bytes)` via D2D copy before exposing the plane).
+    pub fn mlx_array_alloc_cuda_kv_plane_zero_from(
+        shape: *const i64,
+        ndim: usize,
+        dtype_code: i32,
+        zero_offset_bytes: usize,
+    ) -> *mut mlx_array;
+    /// Temporarily raise the default CUDA mempool's `ReleaseThreshold` while a
+    /// batched KV resize is in flight so freed old planes stay warm for
+    /// subsequent batches to reuse without OS/WDDM unmap/remap stalls.
+    pub fn mlx_cuda_kv_mempool_begin_resize() -> bool;
+    /// Restore the default CUDA mempool's `ReleaseThreshold` saved by
+    /// [`mlx_cuda_kv_mempool_begin_resize`].
+    pub fn mlx_cuda_kv_mempool_end_resize();
+    /// Monotonic count of `cudaErrorMemoryAllocation` retries inside
+    /// `mlx_array_alloc_cuda_kv_plane_zero_from`.
+    pub fn mlx_cuda_kv_oom_retry_count() -> u64;
     /// Synchronized device-to-device byte copy between CUDA KV plane arrays.
     pub fn mlx_cuda_kv_copy_d2d(
         dst: *mut mlx_array,
@@ -7379,6 +7405,64 @@ unsafe extern "C-unwind" {
     /// Returns 0 on non-CUDA builds or after `mlx_clear_cache()` /
     /// `mlx_clear_streams()`.
     pub fn mlx_cuda_kv_staging_bytes() -> usize;
+    /// Release all process-static CUDA kernel workspaces registered via
+    /// `mlx_cuda_register_workspace_cleaner`. Call ONLY after synchronizing
+    /// GPU streams (e.g. `mlx_synchronize()` / `mlx_clear_streams()`) and
+    /// before `mlx_clear_cache()`. No-op on non-CUDA builds.
+    pub fn mlx_cuda_release_static_workspaces();
+    /// True iff the active CUDA device supports Virtual Memory Management
+    /// (`CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED`) and
+    /// `MLX_CUDA_KV_VMM` is not set to `"0"`. False on non-CUDA builds.
+    pub fn mlx_cuda_kv_vmm_is_supported() -> bool;
+    /// Minimum VMM physical allocation granularity in bytes (typically 2 MiB),
+    /// or 0 when CUDA VMM is unsupported or on non-CUDA builds.
+    pub fn mlx_cuda_kv_vmm_granularity() -> usize;
+    /// Reserve a CUDA VMM virtual address range for up to `max_bytes`, map and
+    /// zero-initialize the initial `shape`/`dtype_code` prefix, and write the
+    /// initial owning MLX array view to `*out_view`. Returns null on failure
+    /// or non-CUDA builds.
+    pub fn mlx_cuda_kv_vmm_plane_create(
+        shape: *const i64,
+        ndim: usize,
+        dtype_code: i32,
+        max_bytes: usize,
+        out_view: *mut *mut mlx_array,
+    ) -> *mut mlx_cuda_vmm_plane;
+    /// Grow or shrink a CUDA VMM plane in-place without changing its device
+    /// base pointer or copying existing blocks, returning a new owning MLX
+    /// array view. Zero-initializes `[min(old_logical, preserved_bytes) .. new_logical)`
+    /// whenever `new_logical > min(old_logical, preserved_bytes)` (covering both
+    /// fresh growth and regrowth after a partial shrink failure).
+    /// On shrink, tail chunks above `max(target_mapped, max_live_view)` are
+    /// unmapped once older views drop. Returns null on failure (leaving the
+    /// existing plane intact).
+    pub fn mlx_cuda_kv_vmm_plane_resize(
+        plane: *mut mlx_cuda_vmm_plane,
+        new_shape: *const i64,
+        ndim: usize,
+        dtype_code: i32,
+        preserved_bytes: usize,
+        out_oom_retries: *mut u32,
+    ) -> *mut mlx_array;
+    /// Current physically mapped bytes of a CUDA VMM plane (including any tail
+    /// chunks retained by surviving old views). Returns 0 if null or on
+    /// non-CUDA builds.
+    pub fn mlx_cuda_kv_vmm_plane_mapped_bytes(plane: *const mlx_cuda_vmm_plane) -> usize;
+    /// Byte offset of the start of the highest unpinned tail chunk on a CUDA
+    /// VMM plane (i.e. shrinking logical bytes to `<= cutoff` will unmap at
+    /// least one physical chunk once the pool's current view drops). Returns 0
+    /// if no tail chunk is reclaimable, if null, or on non-CUDA builds.
+    pub fn mlx_cuda_kv_vmm_plane_reclaimable_cutoff_bytes(
+        plane: *const mlx_cuda_vmm_plane,
+    ) -> usize;
+    /// TEST-ONLY: thread-local CUDA VMM fault injection bitmask
+    /// (`0` = none, `1` = fail pre-unmap alloc stream sync, `2` = fail
+    /// `cuMemUnmap`, `4` = fail `cuMemSetAccess`).
+    pub fn mlx_cuda_kv_vmm_set_fault_for_test(fault_mask: i32);
+    /// Release the pool's reference to a CUDA VMM plane handle. Any surviving
+    /// cloned MLX array views keep the underlying VMM mapping alive until they
+    /// are destroyed via `mlx_array_delete`.
+    pub fn mlx_cuda_kv_vmm_plane_destroy(plane: *mut mlx_cuda_vmm_plane);
     /// Native Metal allocation with a CPU-visible pointer and a last-array
     /// lease (`mlx_array_alloc.cpp`). Null on unsupported builds or failure;
     /// `release_fn(ctx)` is not invoked on a null return.

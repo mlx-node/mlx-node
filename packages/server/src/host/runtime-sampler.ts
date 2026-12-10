@@ -50,6 +50,7 @@ import {
   type RuntimeLiveTurn,
   type RuntimeSampleRecord,
   type RuntimeSchedRecord,
+  type RuntimeSlotReason,
 } from '../runtime-trace.js';
 import { setTurnEdgeListener, turnCounters, type LiveTurn, type TurnCounters } from '../turn-trace.js';
 import { WORK, type LoadSpan, type WorkLedger, type WorkRates, type WorkTotals } from '../work-ledger.js';
@@ -325,6 +326,13 @@ function livePhase(value: unknown): RuntimeLiveTurn['phase'] {
   return null;
 }
 
+const SLOT_REASONS: readonly RuntimeSlotReason[] = ['exclusive', 'coalesce', 'prefill_order', 'memory', 'lane'];
+
+function liveSlotReason(value: unknown): RuntimeSlotReason | null {
+  for (const reason of SLOT_REASONS) if (reason === value) return reason;
+  return null;
+}
+
 function warmupFields(report: WarmupReport): Partial<RuntimeLoadRecord> {
   return {
     warmupMs: report.ms,
@@ -404,6 +412,36 @@ function imagesOf(model: object): boolean | null {
 function liveExperts(model: object): RuntimeLiveModel['experts'] {
   const snapshot = readResidency(model);
   return snapshot === null ? null : expertsLiveOf(snapshot);
+}
+
+interface LivePoolStatsLike {
+  at?: unknown;
+  blockCapacity?: unknown;
+  allocatedBlocks?: unknown;
+  freeBlocks?: unknown;
+  reclaimableBlocks?: unknown;
+}
+
+/** Lock-free read of the model's paged KV pool counters; never queues a scheduler barrier. */
+function livePoolOf(model: object, now: number): RuntimeLiveModel['pool'] {
+  const read = (model as { livePoolStats?: () => LivePoolStatsLike | null | undefined }).livePoolStats;
+  if (typeof read !== 'function') return null;
+  try {
+    const stats = read.call(model);
+    if (!stats || typeof stats !== 'object') return null;
+    const blockCapacity = nonNegOrNull(stats.blockCapacity);
+    if (blockCapacity === null || blockCapacity <= 0) return null;
+    const observedAt = nonNegOrNull(stats.at);
+    return {
+      at: observedAt !== null && observedAt > 0 ? observedAt : now,
+      blockCapacity,
+      allocatedBlocks: nonNegOr0(stats.allocatedBlocks),
+      freeBlocks: nonNegOr0(stats.freeBlocks),
+      reclaimableBlocks: nonNegOr0(stats.reclaimableBlocks),
+    };
+  } catch {
+    return null;
+  }
 }
 
 function liveColdCapture(budget: ColdCaptureBudget | null): RuntimeLiveFile['coldCapture'] {
@@ -1032,6 +1070,10 @@ class Sampler implements RuntimeSampler {
     }
     const loaded = this.loaded.get(view.name);
     const schedState = this.sched.get(model);
+    const livePool = livePoolOf(model, now);
+    if (livePool !== null && schedState !== undefined) {
+      schedState.pool = livePool;
+    }
     return {
       name: view.name,
       modelType: identity?.modelType ?? discovered?.modelType ?? '',
@@ -1043,7 +1085,7 @@ class Sampler implements RuntimeSampler {
       inFlight: view.entry.kind === 'decision' ? view.active : view.turns.length,
       queued: view.queued,
       queueLimit: sessions.queueDepthLimit ?? null,
-      pool: schedState?.pool ?? null,
+      pool: livePool ?? schedState?.pool ?? null,
       stateNamespace: facts.stateNamespace,
       experts: facts.experts,
       images: facts.images,
@@ -1059,6 +1101,7 @@ class Sampler implements RuntimeSampler {
       const phase = livePhase(p?.phase);
       const cached = p?.cachedTokens ?? null;
       const prefillTotal = p?.prefillTotal ?? null;
+      const slotDetail = phase === 'slot' ? liveSlotReason(p?.slotReason) : null;
       return {
         traceId: turn.traceId,
         model: turn.model,
@@ -1070,7 +1113,8 @@ class Sampler implements RuntimeSampler {
         phase,
         waitMs: roundedOrNull(p?.waitMs),
         slotMs: roundedOrNull(p?.slotMs),
-        slotReason: phase === 'slot' && p?.slotReason === 'exclusive' ? 'exclusive' : null,
+        slotReason: slotDetail === 'exclusive' ? 'exclusive' : null,
+        ...(slotDetail !== null ? { slotDetail } : {}),
         prepareMs: roundedOrNull(p?.prepareMs),
         prefillElapsedMs: roundedOrNull(p?.prefillElapsedMs),
         decodeElapsedMs: roundedOrNull(p?.decodeElapsedMs),

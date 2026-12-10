@@ -788,12 +788,13 @@ function setConfigOption(id, params) {
   return reply(id, { configOptions: configOptions(session) });
 }
 
-const APP_SERVERS = ['mlx_web', 'mlx_browser', 'mlx_gmail'];
+const APP_SERVERS = ['mlx_web', 'mlx_browser', 'mlx_gmail', 'mlx_logins'];
 
 function scheduleReady(session, mcpServers) {
   const after = sess.mcpReadyAfterMs === undefined ? 70 : sess.mcpReadyAfterMs;
   if (!Array.isArray(mcpServers) || after === null) return;
-  // Every app server it was given (`mlx_web`, `mlx_browser`, `mlx_gmail`) reports ready.
+  // Every app server it was given (`mlx_web`, `mlx_browser`, `mlx_gmail` with Gmail, `mlx_logins` with sign-in) reports
+  // ready.
   const names = mcpServers.filter((s) => s && APP_SERVERS.includes(s.name)).map((s) => s.name);
   if (names.length === 0) return;
   setTimeout(() => {
@@ -993,6 +994,8 @@ async function handle(message) {
     return;
   }
   if (faults.hangOn === method) return;
+  // `errorOn`: the method answers a JSON-RPC error, as an agent that failed it.
+  if (faults.errorOn === method) return replyError(id, -32603, 'Internal error');
   const delay = faults.delayMs?.[method];
   if (delay !== undefined) await sleep(delay);
   switch (method) {

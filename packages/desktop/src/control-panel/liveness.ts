@@ -5,6 +5,16 @@
  * from the child counts as life. Electron-free: both ends and the tests import it.
  */
 
+import {
+  FRAME_ANSWER_MS,
+  readPeekRequest,
+  SAVE_WAIT_MS,
+  USERNAME_ASK_MS,
+  type PeekRequest,
+} from '../onepassword/peek-protocol.js';
+import { isHelperAccount, isHelperId, readRelayRequest, type RelayRequest } from '../onepassword/protocol.js';
+import { readRemoteTokenLink } from '../remote/token-link.js';
+
 export const PING_INTERVAL_MS = 5_000;
 /** Silent on-time ticks before a restart when the last pong listed no running turn. */
 export const IDLE_SILENT_TICKS = 6;
@@ -243,11 +253,21 @@ export type RemoteActionName =
   | 'clear-pair-request'
   | 'add-manual-host'
   | 'forget-host'
+  | 'set-token-link'
   | 'connect'
   | 'remote-engine-live'
-  | 'remote-engine-series';
+  | 'remote-engine-series'
+  | 'cloudflare-set-up'
+  | 'cloudflare-set-up-token'
+  | 'cloudflare-sign-in'
+  | 'cloudflare-retry'
+  | 'cloudflare-pick-account'
+  | 'cloudflare-cancel'
+  | 'cloudflare-turn-off'
+  | 'cloudflare-address';
 
 const REMOTE_CALL_ID_MAX_CHARS = 128;
+const CLOUDFLARE_TOKEN_MAX_CHARS = 512;
 const REMOTE_ENTITY_ID_MAX_CHARS = 256;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -358,7 +378,22 @@ function isValidRemoteActionRequest(value: unknown): value is Record<string, unk
     case 'get-state':
     case 'cancel-pairing':
     case 'discover':
+    case 'cloudflare-set-up':
+    case 'cloudflare-sign-in':
+    case 'cloudflare-retry':
+    case 'cloudflare-cancel':
+    case 'cloudflare-turn-off':
+    case 'cloudflare-address':
       return keys === 1;
+    case 'cloudflare-set-up-token':
+      return (
+        keys === 2 &&
+        typeof value.token === 'string' &&
+        value.token.length > 0 &&
+        value.token.length <= CLOUDFLARE_TOKEN_MAX_CHARS
+      );
+    case 'cloudflare-pick-account':
+      return keys === 2 && isValidRemoteEntityId(value.accountId);
     case 'cancel-pair-request':
     case 'clear-pair-request':
       return keys === 2 && isValidRemoteEntityId(value.id);
@@ -396,6 +431,8 @@ function isValidRemoteActionRequest(value: unknown): value is Record<string, unk
         value.hostId.length > 0 &&
         value.hostId.length <= REMOTE_ENTITY_ID_MAX_CHARS
       );
+    case 'set-token-link':
+      return keys === 3 && isValidRemoteEntityId(value.hostId) && readRemoteTokenLink(value.link) !== 'invalid';
     case 'update-host':
     case 'start-pairing':
     case 'pair-host':
@@ -425,4 +462,191 @@ export function readRemoteCallMessage(value: unknown): RemoteCallMessage | 'inva
     return 'invalid';
   }
   return { type: REMOTE_CALL_MESSAGE, id: value.id, request: value.request };
+}
+
+export const ONEPASSWORD_CALL_MESSAGE = 'mlx-onepassword';
+export const ONEPASSWORD_REPLY_MESSAGE = 'mlx-onepassword-reply';
+export const ONEPASSWORD_CANCEL_MESSAGE = 'mlx-onepassword-cancel';
+
+/** The panel's `{type: 'mlx-onepassword', id, request}`: one call MAIN relays to the 1Password helper. */
+export interface OnePasswordCallMessage {
+  type: typeof ONEPASSWORD_CALL_MESSAGE;
+  id: string;
+  request: RelayRequest;
+}
+
+/**
+ * `{type: 'mlx-onepassword', id, request}` with exactly those three keys, a bounded non-empty id and a relay op the
+ * Control Panel may ask for; `'invalid'` for any other message of that type (an op only MAIN may send included);
+ * `null` for a message of another type.
+ */
+export function readOnePasswordCallMessage(value: unknown): OnePasswordCallMessage | 'invalid' | null {
+  if (!isPlainRecord(value)) return null;
+  if (value.type !== ONEPASSWORD_CALL_MESSAGE) return null;
+  const request = readRelayRequest(value.request);
+  if (
+    Object.keys(value).length !== 3 ||
+    typeof value.id !== 'string' ||
+    value.id.length === 0 ||
+    value.id.length > REMOTE_CALL_ID_MAX_CHARS ||
+    request === null
+  ) {
+    return 'invalid';
+  }
+  return { type: ONEPASSWORD_CALL_MESSAGE, id: value.id, request };
+}
+
+/**
+ * The panel's `{type: 'mlx-onepassword-cancel', id}`: nobody waits for its call `id` any more. `{id}` with exactly those
+ * two keys and a bounded non-empty id; `'invalid'` for another shape of that type; `null` for a message of another type.
+ */
+export function readOnePasswordCancelMessage(value: unknown): { id: string } | 'invalid' | null {
+  if (!isPlainRecord(value)) return null;
+  if (value.type !== ONEPASSWORD_CANCEL_MESSAGE) return null;
+  if (
+    Object.keys(value).length !== 2 ||
+    typeof value.id !== 'string' ||
+    value.id.length === 0 ||
+    value.id.length > REMOTE_CALL_ID_MAX_CHARS
+  ) {
+    return 'invalid';
+  }
+  return { id: value.id };
+}
+
+/** MAIN's `{type: 'mlx-onepassword-reply', id, reply}`; the reply is checked where it is used. */
+export interface OnePasswordReplyPost {
+  id: string;
+  reply: unknown;
+}
+
+/**
+ * MAIN's `{type: 'mlx-onepassword-reply', id, reply}`: `{id, reply}`; `'invalid'` for another shape of that type;
+ * `undefined` for a message of another type.
+ */
+export function readOnePasswordReplyPost(value: unknown): OnePasswordReplyPost | 'invalid' | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  if (value.type !== ONEPASSWORD_REPLY_MESSAGE) return undefined;
+  if (
+    Object.keys(value).length !== 3 ||
+    typeof value.id !== 'string' ||
+    value.id.length === 0 ||
+    value.id.length > REMOTE_CALL_ID_MAX_CHARS ||
+    !('reply' in value)
+  ) {
+    return 'invalid';
+  }
+  return { id: value.id, reply: value.reply };
+}
+
+export const PEEK_SAVES_MESSAGE = 'mlx-peek-saves';
+/** At most this many saves MAIN keeps for the next panel; past it the oldest goes. */
+export const PEEK_SAVES_MAX = 16;
+
+/**
+ * MAIN's `{type: 'mlx-peek-saves', saves}`: Saves and Makes 1Password finished whose login no panel's Password book said
+ * it took (the panel that asked was gone, or went before its book wrote it), each `{account, saved}`, for this panel's
+ * Password book. Each one is checked where it is used.
+ */
+export interface PeekSavesPost {
+  saves: unknown[];
+}
+
+/**
+ * MAIN's `{type: 'mlx-peek-saves', saves}`: `{saves}` with 1 to {@link PEEK_SAVES_MAX} entries; `'invalid'` for another
+ * shape of that type; `undefined` for a message of another type.
+ */
+export function readPeekSavesPost(value: unknown): PeekSavesPost | 'invalid' | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  if (value.type !== PEEK_SAVES_MESSAGE) return undefined;
+  const { saves } = value;
+  if (Object.keys(value).length !== 2 || !Array.isArray(saves) || saves.length < 1 || saves.length > PEEK_SAVES_MAX) {
+    return 'invalid';
+  }
+  return { saves: [...saves] };
+}
+
+export const PEEK_KEPT_MESSAGE = 'mlx-peek-kept';
+
+/**
+ * The panel's `{type: 'mlx-peek-kept', account, vaultId, itemId}`: its Password book is done with a login MAIN said
+ * 1Password saved (a Save or Make reply, or one of MAIN's late saves), so MAIN keeps it for the next panel no longer.
+ */
+export interface PeekKeptMessage {
+  account: string;
+  vaultId: string;
+  itemId: string;
+}
+
+/** `{account, vaultId, itemId}`; `'invalid'` for another shape of that type; `null` for a message of another type. */
+export function readPeekKeptMessage(value: unknown): PeekKeptMessage | 'invalid' | null {
+  if (!isPlainRecord(value)) return null;
+  if (value.type !== PEEK_KEPT_MESSAGE) return null;
+  const { account, vaultId, itemId } = value;
+  if (Object.keys(value).length !== 4 || !isHelperAccount(account) || !isHelperId(vaultId) || !isHelperId(itemId)) {
+    return 'invalid';
+  }
+  return { account, vaultId, itemId };
+}
+
+export const PEEK_CALL_MESSAGE = 'mlx-peek';
+export const PEEK_REPLY_MESSAGE = 'mlx-peek-reply';
+
+/**
+ * How long the panel waits for MAIN's answer to one Peek call: past MAIN's longest wait, a Make (the username ask, the
+ * save, the frame's answer), so an answer that says where a login was saved always lands. It only bounds the calls in
+ * flight if MAIN never answers.
+ */
+export const PEEK_CALL_CAP_MS = USERNAME_ASK_MS + SAVE_WAIT_MS + FRAME_ANSWER_MS + 15_000;
+
+/** The panel's `{type: 'mlx-peek', id, request}`: one Peek sign-in call for MAIN's coordinator. */
+export interface PeekCallMessage {
+  type: typeof PEEK_CALL_MESSAGE;
+  id: string;
+  request: PeekRequest;
+}
+
+/**
+ * `{type: 'mlx-peek', id, request}` with exactly those three keys, a bounded non-empty id and a request MAIN's reader
+ * takes; `'invalid'` for any other message of that type; `null` for a message of another type.
+ */
+export function readPeekCallMessage(value: unknown): PeekCallMessage | 'invalid' | null {
+  if (!isPlainRecord(value)) return null;
+  if (value.type !== PEEK_CALL_MESSAGE) return null;
+  const request = readPeekRequest(value.request);
+  if (
+    Object.keys(value).length !== 3 ||
+    typeof value.id !== 'string' ||
+    value.id.length === 0 ||
+    value.id.length > REMOTE_CALL_ID_MAX_CHARS ||
+    request === null
+  ) {
+    return 'invalid';
+  }
+  return { type: PEEK_CALL_MESSAGE, id: value.id, request };
+}
+
+/** MAIN's `{type: 'mlx-peek-reply', id, reply}`; the reply is checked where it is used. */
+export interface PeekReplyPost {
+  id: string;
+  reply: unknown;
+}
+
+/**
+ * MAIN's `{type: 'mlx-peek-reply', id, reply}`: `{id, reply}`; `'invalid'` for another shape of that type; `undefined`
+ * for a message of another type.
+ */
+export function readPeekReplyPost(value: unknown): PeekReplyPost | 'invalid' | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  if (value.type !== PEEK_REPLY_MESSAGE) return undefined;
+  if (
+    Object.keys(value).length !== 3 ||
+    typeof value.id !== 'string' ||
+    value.id.length === 0 ||
+    value.id.length > REMOTE_CALL_ID_MAX_CHARS ||
+    !('reply' in value)
+  ) {
+    return 'invalid';
+  }
+  return { id: value.id, reply: value.reply };
 }

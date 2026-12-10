@@ -41,7 +41,15 @@ import {
 } from '../src/chat/route-input.js';
 import type { AgentWatchAnswer, ConversationEvent, ConversationInfo, Interaction } from '../src/chat/types.js';
 import { createDashboardRuntime, type ChatRuntimeOptions, type DashboardRuntime } from '../src/runtime.js';
-import { endpointModel, FAKE_AGENT, INFERENCE_TOKEN, readScenario, until, type Json } from './helpers/chat-fake.js';
+import {
+  endpointModel,
+  FAKE_AGENT,
+  INFERENCE_TOKEN,
+  readRecords,
+  readScenario,
+  until,
+  type Json,
+} from './helpers/chat-fake.js';
 import { startFakeEngine, UNLOAD_PATH, type FakeEngine } from './helpers/fake-engine.js';
 
 const MARKER = 'marker-KEY-12345678';
@@ -90,16 +98,9 @@ function start(
 }
 
 function sent(): Json[] {
-  try {
-    return readFileSync(recordTo, 'utf8')
-      .split('\n')
-      .filter((l) => l !== '')
-      .map((l) => JSON.parse(l) as Json)
-      .filter((r) => r.kind === 'in')
-      .map((r) => r.msg as Json);
-  } catch {
-    return [];
-  }
+  return readRecords(recordTo)
+    .filter((r) => r.kind === 'in')
+    .map((r) => r.msg as Json);
 }
 
 const call = (method: string, path: string, body?: unknown): Promise<ApiResponse> =>
@@ -1717,7 +1718,10 @@ describe('the queue routes', () => {
     expect(queuePatchInput({ text: 'new words' })).toEqual({ text: 'new words' });
     expect(queuePatchInput({ editing: true })).toEqual({ editing: true });
     expect(queuePatchInput({ editing: false })).toEqual({ editing: false });
+    // Who sent it is the request's, never the body's.
     const refused: unknown[] = [
+      { text: 'new words', unlinkedOnly: true },
+      { editing: true, unlinkedOnly: true },
       {},
       { text: 'a', editing: true },
       { editing: 'yes' },

@@ -37,6 +37,23 @@
   gap: var(--space-4);
 }
 
+/* Address over Port: a Cloudflare address folds the port away. */
+.addressFields {
+  display: grid;
+  min-width: 0;
+}
+
+/* Clips the port while it folds; the margin keeps the keyboard focus outline whole. */
+.portClip {
+  overflow: clip;
+  overflow-clip-margin: var(--space-1);
+}
+
+.portField {
+  max-width: 11rem;
+  padding-top: var(--space-3-5);
+}
+
 .timeLine {
   margin: 0;
   color: var(--text-secondary);

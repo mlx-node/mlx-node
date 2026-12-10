@@ -21,6 +21,7 @@ import { APP_NAME } from '../src/app-name.js';
 import {
   APP_ASSET_DIRS,
   APP_ENTRIES,
+  APP_FRAME_PRELOAD,
   APP_KEPT_PACKAGES,
   APP_MAIN,
   APP_MAX_FILES,
@@ -362,8 +363,8 @@ export function assertAppFileBudget(fileCount: number, max: number = APP_MAX_FIL
 /** Electron 45 runs Node 24. */
 const ELECTRON_NODE_TARGET = 'node24';
 
-/** Entries whose process never maps the native addon: MAIN, and the Control Panel process with its DB worker. */
-const ADDON_FREE_ENTRIES = ['main/index', 'control-panel/index', 'worker/db-worker'];
+/** Entries whose process never maps the native addon: MAIN, the Control Panel with its DB worker, the 1Password helper. */
+const ADDON_FREE_ENTRIES = ['main/index', 'control-panel/index', 'onepassword/index', 'worker/db-worker'];
 
 /** The one entry that may bundle a cloud-LLM provider SDK. */
 const CLI_ENTRY = 'cli';
@@ -664,6 +665,7 @@ export async function stageApp(opts: StageAppOptions): Promise<StageResult> {
 
   const bundleFiles = await bundleApp(repoRoot, stageDir);
   cpSync(join(desktopDir, APP_PRELOAD), join(stageDir, APP_PRELOAD));
+  cpSync(join(desktopDir, APP_FRAME_PRELOAD), join(stageDir, APP_FRAME_PRELOAD));
   for (const [to, from] of Object.entries(APP_ASSET_DIRS)) {
     cpSync(workspacePath(repoRoot, from), join(stageDir, to), { recursive: true, dereference: true });
   }

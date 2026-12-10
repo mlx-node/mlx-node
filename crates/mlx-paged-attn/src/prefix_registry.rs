@@ -81,17 +81,31 @@ impl<'a> PrefixKeys<'a> {
 // are verified on lookup and duplicate registration, but direct
 // `register_prefix` callers still have no token/extra-key metadata. See the
 // `block_allocator` module-level "SipHash collision limitation" docs.
+#[inline]
+fn u32_ne_bytes(slice: &[u32]) -> &[u8] {
+    // SAFETY: `u32` has no padding bytes and its in-memory layout equals
+    // `u32::to_ne_bytes()`, which is what `Hasher::write_u32` writes.
+    unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice)) }
+}
+
+#[inline]
+fn u64_ne_bytes(slice: &[u64]) -> &[u8] {
+    // SAFETY: `u64` has no padding bytes and its in-memory layout equals
+    // `u64::to_ne_bytes()`, which is what `Hasher::write_u64` writes.
+    unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice)) }
+}
+
 pub fn hash_tokens(tokens: &[u32], parent_hash: u64, extra_keys: &[u64]) -> u64 {
     use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
+    use std::hash::Hasher;
 
     let mut hasher = DefaultHasher::new();
-    parent_hash.hash(&mut hasher);
-    for &token in tokens {
-        token.hash(&mut hasher);
+    hasher.write_u64(parent_hash);
+    if !tokens.is_empty() {
+        hasher.write(u32_ne_bytes(tokens));
     }
-    for &key in extra_keys {
-        key.hash(&mut hasher);
+    if !extra_keys.is_empty() {
+        hasher.write(u64_ne_bytes(extra_keys));
     }
     hasher.finish()
 }
@@ -125,24 +139,24 @@ pub(crate) fn hash_block(
     block_index: usize,
 ) -> u64 {
     use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
+    use std::hash::Hasher;
 
     if cache_salt == 0 || block_index != 0 {
         return hash_tokens(tokens, parent_hash, extra_keys);
     }
     // First block + non-zero salt → drive the hasher directly. Bit-equal to
     // `hash_tokens(tokens, parent_hash, [extra_keys..., cache_salt])` because
-    // `hash_tokens` writes the same prefix in the same order, then iterates
-    // its `extra_keys` slice; appending `cache_salt` here matches that.
+    // `hash_tokens` writes the same prefix in the same order, then writes
+    // `extra_keys`; appending `cache_salt` here matches that.
     let mut hasher = DefaultHasher::new();
-    parent_hash.hash(&mut hasher);
-    for &token in tokens {
-        token.hash(&mut hasher);
+    hasher.write_u64(parent_hash);
+    if !tokens.is_empty() {
+        hasher.write(u32_ne_bytes(tokens));
     }
-    for &key in extra_keys {
-        key.hash(&mut hasher);
+    if !extra_keys.is_empty() {
+        hasher.write(u64_ne_bytes(extra_keys));
     }
-    cache_salt.hash(&mut hasher);
+    hasher.write_u64(cache_salt);
     hasher.finish()
 }
 
@@ -191,4 +205,59 @@ pub fn chain_hashes_per_block(
     cache_salt: u64,
 ) -> Vec<u64> {
     PrefixKeys::PerBlock(extra_keys_per_block).chain_hashes(token_ids, block_size, cache_salt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    fn reference_hash_tokens(tokens: &[u32], parent_hash: u64, extra_keys: &[u64]) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        parent_hash.hash(&mut hasher);
+        for &token in tokens {
+            token.hash(&mut hasher);
+        }
+        for &key in extra_keys {
+            key.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    #[test]
+    fn hash_tokens_and_hash_block_are_bit_exact_with_elementwise_siphash() {
+        let parent_cases = [0u64, 1, 0xDEAD_BEEF_CAFE_BABEu64, u64::MAX];
+        let len_cases = [0usize, 1, 2, 3, 4, 7, 16, 31, 32, 33, 64, 257];
+        let extra_cases: [&[u64]; 4] = [&[], &[42], &[1, 2], &[0x11, 0x22, 0x33, 0x44]];
+
+        for &parent in &parent_cases {
+            for &len in &len_cases {
+                let tokens: Vec<u32> = (0..len as u32)
+                    .map(|i| i.wrapping_mul(2654435761) ^ 0xA5A5_5A5A)
+                    .collect();
+                for &extra in &extra_cases {
+                    assert_eq!(
+                        hash_tokens(&tokens, parent, extra),
+                        reference_hash_tokens(&tokens, parent, extra),
+                        "hash_tokens mismatch for len={len}, parent={parent:#x}, extra={extra:?}"
+                    );
+                    for &(salt, block_idx) in &[(0u64, 0usize), (99, 0), (99, 1), (u64::MAX, 0)] {
+                        let expected = if salt != 0 && block_idx == 0 {
+                            let mut combined = extra.to_vec();
+                            combined.push(salt);
+                            reference_hash_tokens(&tokens, parent, &combined)
+                        } else {
+                            reference_hash_tokens(&tokens, parent, extra)
+                        };
+                        assert_eq!(
+                            hash_block(&tokens, parent, extra, salt, block_idx),
+                            expected,
+                            "hash_block mismatch for len={len}, salt={salt}, block_idx={block_idx}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

@@ -16,6 +16,9 @@ export const APP_MAIN = 'dist/main/index.js';
 /** The window preload: sandboxed CommonJS that requires only `electron`, copied as tsc emits it. */
 export const APP_PRELOAD = 'dist/preload/index.cjs';
 
+/** The frame preload of Peek's web and local sessions: the same kind of file, copied the same way. */
+export const APP_FRAME_PRELOAD = 'dist/preload/frame.cjs';
+
 /**
  * Every module the app starts by path, keyed by its path under `app/dist` without `.js`. `src/main/paths.ts` names
  * the desktop ones and the CLI.
@@ -25,6 +28,8 @@ export const APP_ENTRIES: Readonly<Record<string, WorkspaceFile>> = {
   // utilityProcess.fork from MAIN.
   'control-panel/index': { package: '@mlx-node/desktop', file: 'dist/control-panel/index.js' },
   'inference/index': { package: '@mlx-node/desktop', file: 'dist/inference/index.js' },
+  // utilityProcess.fork from MAIN with allowLoadingUnsignedLibraries: the 1Password helper.
+  'onepassword/index': { package: '@mlx-node/desktop', file: 'dist/onepassword/index.js' },
   // ~/.mlx-node/bin/mlx, `mlx agent update` from MAIN, and `mlx serve` spawned by `mlx agent` from process.argv[1].
   cli: { package: '@mlx-node/cli', file: 'dist/cli.js' },
   // Started by path from the dashboard runtime (Worker) and by the agent (MCP servers); see APP_PINNED_MODULES.
@@ -32,6 +37,7 @@ export const APP_ENTRIES: Readonly<Record<string, WorkspaceFile>> = {
   'chat/web/server': { package: '@mlx-node/dashboard', file: 'dist/chat/web/server.js' },
   'chat/gmail/server': { package: '@mlx-node/dashboard', file: 'dist/chat/gmail/server.js' },
   'chat/browser/server': { package: '@mlx-node/dashboard', file: 'dist/chat/browser/server.js' },
+  'chat/logins/server': { package: '@mlx-node/dashboard', file: 'dist/chat/logins/server.js' },
   // Imported by path by the packaged runtime probe (verify-cli.ts) to render a PDF with the shipped pdfjs and canvas.
   'clairic-pdf': { package: '@mlx-node/lm', file: 'dist/clairic-pdf.js' },
 };
@@ -40,7 +46,8 @@ export const APP_ENTRIES: Readonly<Record<string, WorkspaceFile>> = {
  * Modules that find files next to themselves with `new URL(…, import.meta.url)`. Each one gets a chunk of its own at
  * the path it has in its package, so `app/` stands where the package root stands: `runtime.js` reads
  * `../package.json` (the app manifest) and starts `./worker/db-worker.js`, `chat/service.js` hands the agent
- * `./web/server.js`, `./gmail/server.js` and `./browser/server.js`, and `chat/skills/manifest.js` reads `../../../skills/`.
+ * `./web/server.js`, `./gmail/server.js`, `./browser/server.js` and `./logins/server.js`, and `chat/skills/manifest.js`
+ * reads `../../../skills/`.
  */
 export const APP_PINNED_MODULES: Readonly<Record<string, WorkspaceFile>> = {
   runtime: { package: '@mlx-node/dashboard', file: 'dist/runtime.js' },
@@ -70,6 +77,9 @@ export const APP_KEPT_PACKAGES: Readonly<Record<string, KeptPackage>> = {
   },
   '@napi-rs/keyring': { why: 'napi loader that requires its platform .node package by name' },
   '@napi-rs/canvas': { why: 'napi loader that requires its platform .node package by name' },
+  '@1password/sdk': {
+    why: 'the 1Password helper imports it at its first Connect; its core, @1password/sdk-core, reads core_bg.wasm from beside its own file',
+  },
   'pdfjs-dist': {
     why: 'clairic-pdf requires it through createRequire with the Electron marker hidden, and passes its cmaps, fonts and wasm to pdfjs by path',
     files: ['LICENSE', 'legacy/build/pdf.mjs', 'legacy/build/pdf.worker.mjs', 'cmaps', 'standard_fonts', 'wasm'],
@@ -87,6 +97,7 @@ export const APP_RUNTIME_DIRS = [
 export const APP_RUNTIME_FILES: readonly string[] = [
   'package.json',
   APP_PRELOAD,
+  APP_FRAME_PRELOAD,
   ...Object.keys(APP_ENTRIES).map((name) => `dist/${name}.js`),
   ...Object.keys(APP_PINNED_MODULES).map((name) => `dist/${name}.js`),
   'skills/manifest.json',

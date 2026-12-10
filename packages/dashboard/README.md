@@ -16,7 +16,7 @@ Not started on its own. Portato creates the runtime, serves the built SPA
 over its `app://` scheme, and hands the page one end of a `MessageChannel`; the SPA
 calls `connectDashboardApi(port)` and every API call rides it.
 
-See [`docs/dashboard.md`](../../docs/dashboard.md) for the thirteen routes, Chat and Work, web search providers, data sources, the live channel,
+See [`docs/dashboard.md`](../../docs/dashboard.md) for the fourteen routes, Chat and Work, web search providers, data sources, the live channel,
 the design system, the dev harness, `persistPagedCache`, and the env vars.
 
 ## Design
@@ -35,7 +35,8 @@ the design system, the dev harness, `persistPagedCache`, and the env vars.
 - **`node:sqlite` + Drizzle ORM** index over metric traces and the runtime series.
 - **Live push.** A `watch` request over the port gets `live` events: heartbeat snapshots and "new data" after a
   finished turn. No page polls for live state; timers re-read the Coding Agents status every 30 s while the
-  window is visible, and the Overview's token activity at local midnight.
+  window is visible, the Overview's token activity at local midnight, the 1Password row every 1 s only while it
+  shows "Waiting for 1Password", and the 1Password switch guide every 2 s while it shows and the switch is off.
 - **Chat and Work.** `src/chat/` starts the bundled `mlx-agent` on demand, one process per mode, over ACP on stdio.
   Chat has no shell, an empty `HOME` and the app's `mlx_web` search / fetch tools; Work runs in a folder the user
   chooses, with the real `HOME` and `~/.mlx-agent`, and asks through a card in the page before a command or an edit that no saved grant allows.

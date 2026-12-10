@@ -149,6 +149,10 @@ pub struct Entry<S> {
     extra_keys: Vec<Vec<u64>>,
     chain: Vec<u64>,
     ram: Option<S>,
+    /// Store generation stamped whenever `ram` is created, promoted, or replaced
+    /// (`0` when `ram` is `None`). Enables incremental `States::prune()` when
+    /// `prefix_cache_removal_epoch` has not advanced.
+    ram_generation: u64,
     /// The state's own bytes, its lineage aside (Splash `cachedBytes`).
     cached_bytes: u64,
     lineage_bytes: u64,
@@ -190,6 +194,12 @@ impl<S> Entry<S> {
     /// The RAM copy; `None` for a state on disk only.
     pub fn ram(&self) -> Option<&S> {
         self.ram.as_ref()
+    }
+
+    /// Store generation when `ram` was last installed, promoted, or replaced
+    /// (`0` when disk-only).
+    pub(crate) fn ram_generation(&self) -> u64 {
+        self.ram_generation
     }
 
     pub fn disk(&self) -> Option<&DiskCopy> {
@@ -281,27 +291,47 @@ impl<S> Entry<S> {
         self.cached_bytes.saturating_add(self.lineage_bytes)
     }
 
-    /// The entry's lineage equals `prompt[..depth]` and `depth < |prompt|`
-    /// (a RAM copy or a disk copy: Splash `StateCache::acquireDeepest`).
-    /// A state on a part page resumes with its fragment. No chain hash
-    /// covers the part page's image keys, so they must be the keys the
-    /// prompt has for those rows of that page; one with no whole block
-    /// under it resumes nothing.
-    fn resumes(&self, prompt: &PromptKey<'_>) -> bool {
+    /// O(1) structural and tip-hash prefilter for [`Self::resumes`].
+    ///
+    /// Every entry that can resume `prompt` passes this check; callers sort
+    /// surviving candidates deepest-first and run [`Self::resumes_verify`]
+    /// lazily so only strictly deepest matching candidates incur full chain
+    /// and token slice comparisons.
+    fn resumes_fast(&self, prompt: &PromptKey<'_>) -> bool {
         let depth = self.depth();
         let blocks = self.chain.len();
-        let on_part_page = || {
-            blocks > 0
+        if !(self.ram.is_some() || self.disk.is_some())
+            || depth == 0
+            || depth >= prompt.tokens.len()
+            || self.block_size != prompt.block_size
+            || self.salt != prompt.salt
+        {
+            return false;
+        }
+        // O(1) tip-hash check: if the entry has whole blocks, its tip hash must
+        // match `prompt.chain[blocks - 1]`. Safe for empty chains (`blocks == 0`)
+        // because `last()` is `None`.
+        if let Some(&tip) = self.chain.last()
+            && prompt.chain.get(blocks - 1) != Some(&tip)
+        {
+            return false;
+        }
+        if !depth.is_multiple_of(self.block_size as usize) {
+            let on_part_page = blocks > 0
                 && part_page_image_keys(keys_at(prompt.extra_keys, blocks), PART_PAGE_ROWS)
-                    .is_some_and(|keys| keys == keys_at(&self.extra_keys, blocks))
-        };
-        (self.ram.is_some() || self.disk.is_some())
-            && depth > 0
-            && (depth.is_multiple_of(self.block_size as usize) || on_part_page())
-            && depth < prompt.tokens.len()
-            && self.block_size == prompt.block_size
-            && self.salt == prompt.salt
-            && prompt.chain.get(..blocks) == Some(&self.chain[..])
+                    .is_some_and(|keys| keys == keys_at(&self.extra_keys, blocks));
+            if !on_part_page {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Exact chain and token verification after [`Self::resumes_fast`].
+    fn resumes_verify(&self, prompt: &PromptKey<'_>) -> bool {
+        let depth = self.depth();
+        let blocks = self.chain.len();
+        prompt.chain.get(..blocks) == Some(&self.chain[..])
             && prompt.tokens[..depth] == self.tokens[..]
     }
 }
@@ -421,6 +451,11 @@ pub struct HybridStateStore<S> {
     /// Taken anew whenever an entry, or its RAM or disk copy, comes or
     /// goes.
     generation: u64,
+    /// Latest `generation` at which any entry gained or replaced a RAM copy
+    /// (`push_entry` with `ram.is_some()`, `promote`, `replace_ram`).
+    ram_generation: u64,
+    #[cfg(any(test, feature = "test-hooks"))]
+    verify_calls: AtomicU64,
 }
 
 impl<S: StateBytes> HybridStateStore<S> {
@@ -444,6 +479,9 @@ impl<S: StateBytes> HybridStateStore<S> {
             uses: HashMap::new(),
             recency: Arc::new(CacheRecency::new()),
             generation: next_generation(),
+            ram_generation: 0,
+            #[cfg(any(test, feature = "test-hooks"))]
+            verify_calls: AtomicU64::new(0),
         }
     }
 
@@ -452,6 +490,30 @@ impl<S: StateBytes> HybridStateStore<S> {
     /// copy, stand while it does.
     pub(crate) fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Latest store generation at which any entry gained or replaced a RAM
+    /// copy (`0` until the first RAM copy is added).
+    pub(crate) fn ram_generation(&self) -> u64 {
+        self.ram_generation
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn verify_calls_for_test(&self) -> u64 {
+        self.verify_calls.load(Ordering::Relaxed)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn reset_verify_calls_for_test(&self) {
+        self.verify_calls.store(0, Ordering::Relaxed);
+    }
+
+    fn verify_entry(&self, entry: &Entry<S>, key: &PromptKey<'_>) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.verify_calls.fetch_add(1, Ordering::Relaxed);
+        entry.resumes_verify(key)
     }
 
     fn changed(&mut self) {
@@ -803,6 +865,12 @@ impl<S: StateBytes> HybridStateStore<S> {
         self.next_id += 1;
         self.publications += 1;
         self.changed();
+        let ram_generation = if ram.is_some() {
+            self.ram_generation = self.generation;
+            self.generation
+        } else {
+            0
+        };
         let stamp = self.recency.next();
         self.entries.push(Entry {
             id,
@@ -812,6 +880,7 @@ impl<S: StateBytes> HybridStateStore<S> {
             extra_keys,
             chain,
             ram,
+            ram_generation,
             cached_bytes,
             lineage_bytes,
             disk,
@@ -869,11 +938,15 @@ impl<S: StateBytes> HybridStateStore<S> {
     fn entry_on(&self, key: &PromptKey<'_>) -> Option<EntryId> {
         let blocks = key.chain.len();
         let part_page = !key.tokens.len().is_multiple_of(key.block_size as usize);
+        let tip = key.chain.last();
         self.entries
             .iter()
             .find(|old| {
                 old.salt == key.salt
                     && old.block_size == key.block_size
+                    && old.chain.len() == blocks
+                    && old.chain.last() == tip
+                    && old.tokens.len() == key.tokens.len()
                     && old.chain.as_slice() == key.chain
                     && old.tokens[..] == key.tokens[..]
                     && (!part_page
@@ -999,16 +1072,7 @@ impl<S: StateBytes> HybridStateStore<S> {
     }
 
     fn lookup_inner(&self, prompt: Lineage<'_>) -> Option<StoreHit> {
-        let chain = block_chain(prompt, self.block_size);
-        let key = self.prompt_key_with_chain(prompt, &chain);
-        self.entries
-            .iter()
-            .filter(|entry| entry.resumes(&key))
-            .max_by_key(|entry| (entry.depth(), entry.last_used))
-            .map(|entry| StoreHit {
-                id: entry.id,
-                depth: entry.depth(),
-            })
+        self.lookup_within_inner(prompt, usize::MAX)
     }
 
     /// [`Self::lookup`] among states at most `depth` deep: the GDN half of a
@@ -1028,10 +1092,15 @@ impl<S: StateBytes> HybridStateStore<S> {
     fn lookup_within_inner(&self, prompt: Lineage<'_>, depth: usize) -> Option<StoreHit> {
         let chain = block_chain(prompt, self.block_size);
         let key = self.prompt_key_with_chain(prompt, &chain);
-        self.entries
+        let mut candidates: Vec<&Entry<S>> = self
+            .entries
             .iter()
-            .filter(|entry| entry.depth() <= depth && entry.resumes(&key))
-            .max_by_key(|entry| (entry.depth(), entry.last_used))
+            .filter(|entry| entry.depth() <= depth && entry.resumes_fast(&key))
+            .collect();
+        candidates.sort_by_key(|entry| std::cmp::Reverse((entry.depth(), entry.last_used)));
+        candidates
+            .into_iter()
+            .find(|entry| self.verify_entry(entry, &key))
             .map(|entry| StoreHit {
                 id: entry.id,
                 depth: entry.depth(),
@@ -1110,18 +1179,59 @@ impl<S: StateBytes> HybridStateStore<S> {
             );
         }
         let key = self.prompt_key_with_chain(prompt, chain);
-        let mut hits: Vec<&Entry<S>> = self
+        let mut candidates: Vec<&Entry<S>> = self
             .entries
             .iter()
-            .filter(|entry| entry.depth() <= depth && entry.resumes(&key))
+            .filter(|entry| entry.depth() <= depth && entry.resumes_fast(&key))
             .collect();
-        hits.sort_by_key(|entry| std::cmp::Reverse((entry.depth(), entry.last_used)));
-        hits.into_iter()
-            .find(|entry| accept(entry.id))
+        candidates.sort_by_key(|entry| std::cmp::Reverse((entry.depth(), entry.last_used)));
+        candidates
+            .into_iter()
+            .find(|entry| self.verify_entry(entry, &key) && accept(entry.id))
             .map(|entry| StoreHit {
                 id: entry.id,
                 depth: entry.depth(),
             })
+    }
+
+    /// All matching states strictly deeper than `floor` that satisfy `prefilter`,
+    /// ordered deepest-first (breaking ties by `last_used`). Runs `prefilter` and
+    /// the O(1) tip-hash check BEFORE sorting and full token verification so
+    /// non-matching entries (such as RAM entries when scanning for disk-only
+    /// states above `floor`) never incur full slice comparisons.
+    pub(crate) fn collect_matching_above_with_chain(
+        &self,
+        prompt: Lineage<'_>,
+        chain: &[u64],
+        floor: usize,
+        mut prefilter: impl FnMut(&Entry<S>) -> bool,
+    ) -> Vec<StoreHit> {
+        #[cfg(debug_assertions)]
+        {
+            let expected = block_chain(prompt, self.block_size);
+            debug_assert!(
+                chain.get(..expected.len()) == Some(expected.as_slice()),
+                "precomputed block chain must match HybridStateStore::compute_chain"
+            );
+        }
+        let key = self.prompt_key_with_chain(prompt, chain);
+        let mut candidates: Vec<&Entry<S>> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.depth() > floor && prefilter(entry) && entry.resumes_fast(&key))
+            .collect();
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        candidates.sort_by_key(|entry| std::cmp::Reverse((entry.depth(), entry.last_used)));
+        candidates
+            .into_iter()
+            .filter(|entry| self.verify_entry(entry, &key))
+            .map(|entry| StoreHit {
+                id: entry.id,
+                depth: entry.depth(),
+            })
+            .collect()
     }
 
     /// Stamps `id` newest (Splash `StateCache::release` after a restore).
@@ -1356,15 +1466,20 @@ impl<S: StateBytes> HybridStateStore<S> {
     }
 
     fn promote_inner(&mut self, id: EntryId, state: S) -> bool {
-        match self.get_mut(id) {
-            Some(entry) if entry.ram.is_none() => {
-                entry.cached_bytes = state.state_bytes();
-                entry.ram = Some(state);
-                self.changed();
-                true
-            }
-            _ => false,
-        }
+        let Some(pos) = self
+            .entries
+            .iter()
+            .position(|entry| entry.id == id && entry.ram.is_none())
+        else {
+            return false;
+        };
+        self.changed();
+        self.ram_generation = self.generation;
+        let entry = &mut self.entries[pos];
+        entry.cached_bytes = state.state_bytes();
+        entry.ram = Some(state);
+        entry.ram_generation = self.generation;
+        true
     }
 
     /// Installs or replaces `id`'s RAM copy and updates `cached_bytes`
@@ -1383,15 +1498,16 @@ impl<S: StateBytes> HybridStateStore<S> {
     }
 
     fn replace_ram_inner(&mut self, id: EntryId, state: S) -> bool {
-        match self.get_mut(id) {
-            Some(entry) => {
-                entry.cached_bytes = state.state_bytes();
-                entry.ram = Some(state);
-                self.changed();
-                true
-            }
-            None => false,
-        }
+        let Some(pos) = self.entries.iter().position(|entry| entry.id == id) else {
+            return false;
+        };
+        self.changed();
+        self.ram_generation = self.generation;
+        let entry = &mut self.entries[pos];
+        entry.cached_bytes = state.state_bytes();
+        entry.ram = Some(state);
+        entry.ram_generation = self.generation;
+        true
     }
 
     /// Mutates `id`'s resident RAM copy in place without replacing its payload
@@ -1402,7 +1518,13 @@ impl<S: StateBytes> HybridStateStore<S> {
 
     /// Drops `id`'s RAM copy (Splash `StateCache::discardRam`).
     pub fn drop_ram(&mut self, id: EntryId) -> Option<S> {
-        let dropped = self.get_mut(id).and_then(|entry| entry.ram.take());
+        let dropped = self.get_mut(id).and_then(|entry| {
+            let taken = entry.ram.take();
+            if taken.is_some() {
+                entry.ram_generation = 0;
+            }
+            taken
+        });
         if dropped.is_some() {
             self.changed();
         }
@@ -1421,6 +1543,12 @@ impl<S: StateBytes> HybridStateStore<S> {
     pub fn set_entry_chain_for_test(&mut self, index: usize, chain: Vec<u64>) {
         if let Some(entry) = self.entries.get_mut(index) {
             entry.chain = chain;
+            let has_ram = entry.ram.is_some();
+            self.changed();
+            if has_ram {
+                self.ram_generation = self.generation;
+                self.entries[index].ram_generation = self.generation;
+            }
         }
     }
 }

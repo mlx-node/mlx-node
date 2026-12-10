@@ -3070,6 +3070,11 @@ export declare class Qwen4ExpModel {
    */
   mtpAutoEnabled(): boolean;
   hasBlockPagedCache(): boolean;
+  /**
+   * Lock-free point-in-time snapshot of the paged KV pool's block counts.
+   * Never queues a scheduler barrier or blocks on the model thread.
+   */
+  livePoolStats(): LivePoolStats | null;
   maxConcurrentSequences(): number;
   contextLimits(): Qwen4ExpContextLimits;
   getConfig(): any;
@@ -3952,10 +3957,13 @@ export interface ChatStreamProgress {
    */
   phase: 'queued' | 'slot' | 'prepare' | 'prefill' | 'decode' | 'done';
   /**
-   * Why `phase` is `slot`, when it is not lane capacity or memory:
-   * `'exclusive'` while an exclusive barrier turn drains active lanes.
+   * Why `phase` is `slot`: `'exclusive'` while an exclusive barrier turn
+   * drains active lanes, `'coalesce'` when parked behind a shared-prefix
+   * leader, `'prefill_order'` when gated by measured prefill admission
+   * order, `'memory'` when deferred on KV/state capacity or preemption,
+   * or `'lane'` when waiting for a free lane or held turn.
    */
-  slotReason?: 'exclusive' | undefined;
+  slotReason?: 'exclusive' | 'coalesce' | 'prefill_order' | 'memory' | 'lane' | undefined;
   /**
    * Milliseconds from the request's creation to the model thread taking
    * it off its channel; runs until then, then frozen.
@@ -5764,6 +5772,16 @@ export interface Lfm2Config {
    * silently dropped.
    */
   routedScalingFactor?: number | undefined;
+}
+
+/** Lock-free point-in-time snapshot of a model's paged KV pool blocks. */
+export interface LivePoolStats {
+  /** Epoch milliseconds when the model thread last observed these pool counters. */
+  at: number;
+  blockCapacity: number;
+  allocatedBlocks: number;
+  freeBlocks: number;
+  reclaimableBlocks: number;
 }
 
 /**

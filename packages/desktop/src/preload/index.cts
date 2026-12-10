@@ -74,7 +74,8 @@ function isWebCommand(value: unknown): value is string {
     value === 'close' ||
     value === 'address' ||
     value === 'devtools' ||
-    value === 'toggle-pane'
+    value === 'toggle-pane' ||
+    value === 'key-menu'
   );
 }
 
@@ -291,6 +292,159 @@ const AGENT_TAB_LOAD = (() => {
 })();
 ipcRenderer.send(AGENT_TAB_LOAD_CHANNEL, AGENT_TAB_LOAD);
 
+/**
+ * MAIN's Peek sign-in snapshot of one page: frame keys, origins, hosts, form kinds, the fill's phase, where a held
+ * login was typed and the page's last passkey request, never a value. Keep in sync with `WEB_SIGNIN_CHANNEL`, `WEB_SIGNIN_MESSAGE`, `PEEK_FORMS_MAX`,
+ * `PEEK_FRAME_KEY_MAX`, `PEEK_TITLE_MAX`, `PEEK_USERNAME_MAX`, `PeekCode` and `readPeekSnapshot` in
+ * `src/onepassword/peek-protocol.ts`, and `HELPER_ORIGIN_MAX` in `src/onepassword/protocol.ts`.
+ */
+const WEB_SIGNIN_CHANNEL = 'mlx:web-signin';
+const WEB_SIGNIN_MESSAGE = 'mlx:web-signin';
+const PEEK_FORMS_MAX = 64;
+const PEEK_FRAME_KEY_MAX = 64;
+const PEEK_ORIGIN_MAX = 2048;
+const PEEK_TITLE_MAX = 256;
+const PEEK_USERNAME_MAX = 256;
+const PEEK_CODES: ReadonlySet<unknown> = new Set([
+  'link-off',
+  'channel',
+  'expired',
+  'rate-limited',
+  'refused',
+  'not-found',
+  'not-for-site',
+  'not-https',
+  'no-field',
+  'not-allowed',
+  'unchanged',
+  'busy',
+  'timed-out',
+  'failed',
+  'off',
+  'no-guest',
+  'no-frame',
+  'frame-moved',
+  'no-form',
+  'get-form',
+  'no-grant',
+  'cancelled',
+]);
+
+function isText(value: unknown, max: number): value is string {
+  return typeof value === 'string' && value.length >= 1 && value.length <= max;
+}
+
+function isPeekForm(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const form = value as {
+    frame?: unknown;
+    origin?: unknown;
+    host?: unknown;
+    kind?: unknown;
+    top?: unknown;
+    getForm?: unknown;
+  };
+  return (
+    isText(form.frame, PEEK_FRAME_KEY_MAX) &&
+    isText(form.origin, PEEK_ORIGIN_MAX) &&
+    isText(form.host, PEEK_ORIGIN_MAX) &&
+    (form.kind === 'login' || form.kind === 'code' || form.kind === 'signup') &&
+    typeof form.top === 'boolean' &&
+    (form.getForm === false || (form.getForm === true && form.kind === 'signup'))
+  );
+}
+
+function isPeekFlow(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const flow = value as {
+    phase?: unknown;
+    title?: unknown;
+    host?: unknown;
+    step?: unknown;
+    until?: unknown;
+    code?: unknown;
+    frame?: unknown;
+  };
+  if (typeof flow.title !== 'string' || flow.title.length > PEEK_TITLE_MAX || !isText(flow.host, PEEK_ORIGIN_MAX)) {
+    return false;
+  }
+  switch (flow.phase) {
+    case 'waiting':
+      return flow.step === 'login' || flow.step === 'code';
+    case 'filled':
+    case 'code-filled':
+      return typeof flow.until === 'number' && Number.isSafeInteger(flow.until) && flow.until >= 0;
+    case 'refused':
+      return PEEK_CODES.has(flow.code);
+    case 'code':
+      return isText(flow.frame, PEEK_FRAME_KEY_MAX);
+    case 'signed-in':
+    case 'failed':
+    case 'left':
+      return true;
+    default:
+      return false;
+  }
+}
+
+/** Where a held typed login was typed and its username: never its password. */
+function isPeekTyped(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value) || Object.keys(value).length !== 3) {
+    return false;
+  }
+  const typed = value as { host?: unknown; username?: unknown; until?: unknown };
+  return (
+    isText(typed.host, PEEK_ORIGIN_MAX) &&
+    (typed.username === null || isText(typed.username, PEEK_USERNAME_MAX)) &&
+    typeof typed.until === 'number' &&
+    Number.isSafeInteger(typed.until) &&
+    typed.until >= 0
+  );
+}
+
+/** Where and when the page asked for a passkey, and whether it still waits. */
+function isPeekPasskey(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value) || Object.keys(value).length !== 5) {
+    return false;
+  }
+  const passkey = value as { origin?: unknown; host?: unknown; op?: unknown; phase?: unknown; at?: unknown };
+  return (
+    isText(passkey.origin, PEEK_ORIGIN_MAX) &&
+    isText(passkey.host, PEEK_ORIGIN_MAX) &&
+    (passkey.op === 'get' || passkey.op === 'create') &&
+    (passkey.phase === 'start' || passkey.phase === 'end') &&
+    typeof passkey.at === 'number' &&
+    Number.isSafeInteger(passkey.at) &&
+    passkey.at >= 0
+  );
+}
+
+function isPeekSnapshot(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const snapshot = value as {
+    guest?: unknown;
+    mainOrigin?: unknown;
+    fillable?: unknown;
+    forms?: unknown;
+    flow?: unknown;
+    passkey?: unknown;
+    typed?: unknown;
+  };
+  return (
+    typeof snapshot.guest === 'number' &&
+    Number.isSafeInteger(snapshot.guest) &&
+    snapshot.guest >= 1 &&
+    (snapshot.mainOrigin === null || isText(snapshot.mainOrigin, PEEK_ORIGIN_MAX)) &&
+    typeof snapshot.fillable === 'boolean' &&
+    Array.isArray(snapshot.forms) &&
+    snapshot.forms.length <= PEEK_FORMS_MAX &&
+    snapshot.forms.every(isPeekForm) &&
+    (snapshot.flow === null || isPeekFlow(snapshot.flow)) &&
+    (snapshot.passkey === null || isPeekPasskey(snapshot.passkey)) &&
+    (snapshot.typed === null || isPeekTyped(snapshot.typed))
+  );
+}
+
 /** Ask MAIN for a port. Safe to call again: each request mints a fresh channel. */
 function requestPort(): void {
   ipcRenderer.send(CONTROL_PANEL_READY_CHANNEL);
@@ -436,4 +590,9 @@ ipcRenderer.on(AGENT_TAB_CHANNEL, (_event: IpcRendererEvent, message: unknown) =
   const event = readAgentTabMessage(message);
   if (event === null) return;
   window.postMessage({ type: AGENT_TAB_MESSAGE, event }, '*');
+});
+
+ipcRenderer.on(WEB_SIGNIN_CHANNEL, (_event: IpcRendererEvent, snapshot: unknown) => {
+  if (!isPeekSnapshot(snapshot)) return;
+  window.postMessage({ type: WEB_SIGNIN_MESSAGE, snapshot }, '*');
 });

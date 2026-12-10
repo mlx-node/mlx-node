@@ -594,7 +594,7 @@ impl Store {
 
     /// True when `name` is an `mmap`-backed safetensors PLE n-gram shard
     /// (FP8/BF16/F16, not in `self.banks`) served by single-buffer host gather.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn can_direct_mmap_safe_ple(&self, name: &str) -> bool {
         !self.banks.contains_key(name)
             && name.contains(".ple_embedding.ngram_embedding.")
@@ -608,7 +608,7 @@ impl Store {
             })
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     #[inline]
     fn can_direct_mmap_safe_ple(&self, _name: &str) -> bool {
         false
@@ -625,7 +625,7 @@ impl Store {
 
     /// Single-buffer host gather across multiple safetensors shards (e.g., 128
     /// FP8/BF16 PLE n-gram shards): reads every requested `(out_row_idx, local_row_id)`
-    /// directly via `mmap` (Unix) or `cuda_raw_rows` / `Fetcher` / ascending `pread`,
+    /// directly via `mmap` (Unix/Windows) or `cuda_raw_rows` / `Fetcher` / ascending `pread`,
     /// decodes FP8/BF16/F16 straight into ONE contiguous `u16` buffer in `out_row_idx`
     /// order using each shard's precomputed FP8->BF16 LUT, and returns ONE `MxArray`
     /// of shape `[total_rows, width]`.
@@ -767,47 +767,229 @@ impl Store {
 
         // `(spec_idx, out_idx, row_id)` for rows not served directly from `mmap` or `cuda_raw_rows`.
         let mut missing: Vec<(usize, usize, usize)> = Vec::new();
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let mut mmap_lookups = 0u64;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let mut mmap_bytes = 0u64;
+        #[cfg(any(unix, windows))]
+        let mut parallel_done = false;
 
-        for (spec_idx, spec) in specs.iter().enumerate() {
-            #[cfg(unix)]
-            if let Some(mapped) = self.mapped_files.get(&spec.path).cloned() {
-                for &(out_idx, row_id) in spec.pairs {
-                    let byte_off = spec.offset + (row_id as u64) * (spec.row_bytes as u64);
-                    if let Some(src) = mapped.slice(byte_off, spec.row_bytes) {
-                        let dst_off = out_idx * width;
-                        decode_row(&spec.decode, src, &mut dst[dst_off..dst_off + width]);
-                        mmap_lookups += 1;
-                        mmap_bytes = mmap_bytes.saturating_add(spec.row_bytes as u64);
-                    } else {
-                        missing.push((spec_idx, out_idx, row_id));
+        // Large prefill batches (`total_rows > 256`, e.g. T=4096 -> 65,536 rows
+        // across 128 FP8 shards): when every shard is `mmap`-backed and `out_idx`
+        // forms a disjoint bijection over `0..total_rows`, issue OS page-in hints
+        // (Windows `PrefetchVirtualMemory` / Linux `MADV_WILLNEED`, never macOS
+        // where `MADV_WILLNEED` blocks) and decode in parallel into disjoint
+        // `dst.chunks_mut(chunk_rows * width)` slices via `std::thread::scope`.
+        #[cfg(any(unix, windows))]
+        {
+            #[cfg(not(any(test, feature = "test-hooks")))]
+            let allow_workers = true;
+            #[cfg(any(test, feature = "test-hooks"))]
+            let allow_workers = self.row_readers;
+
+            if total_rows > 256 && allow_workers && specs.len() < u16::MAX as usize {
+                let mapped_per_spec: Option<Vec<Arc<super::MappedFile>>> = specs
+                    .iter()
+                    .map(|spec| self.mapped_files.get(&spec.path).cloned())
+                    .collect();
+                if let Some(mapped_per_spec) = mapped_per_spec {
+                    let mut plan: Vec<(u16, u32)> = vec![(u16::MAX, 0); total_rows];
+                    let mut total_bytes = 0u64;
+                    let mut parallel_ok = true;
+                    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+                    let mut prefetch_groups: Vec<(
+                        usize,
+                        usize,
+                        Vec<(u64, usize)>,
+                    )> = Vec::new();
+
+                    'build_plan: for (spec_idx, (spec, mapped)) in
+                        specs.iter().zip(mapped_per_spec.iter()).enumerate()
+                    {
+                        let spec_u16 = spec_idx as u16;
+                        #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+                        let group_ranges = {
+                            let ptr_key = Arc::as_ptr(mapped) as usize;
+                            let pos = if let Some(pos) =
+                                prefetch_groups.iter().position(|(p, _, _)| *p == ptr_key)
+                            {
+                                pos
+                            } else {
+                                let idx = prefetch_groups.len();
+                                prefetch_groups.push((
+                                    ptr_key,
+                                    spec_idx,
+                                    Vec::with_capacity(spec.pairs.len()),
+                                ));
+                                idx
+                            };
+                            &mut prefetch_groups[pos].2
+                        };
+                        for &(out_idx, row_id) in spec.pairs {
+                            if plan[out_idx].0 != u16::MAX {
+                                parallel_ok = false;
+                                break 'build_plan;
+                            }
+                            let Ok(row_u32) = u32::try_from(row_id) else {
+                                parallel_ok = false;
+                                break 'build_plan;
+                            };
+                            let Some(byte_off) = (row_id as u64)
+                                .checked_mul(spec.row_bytes as u64)
+                                .and_then(|rel| spec.offset.checked_add(rel))
+                            else {
+                                parallel_ok = false;
+                                break 'build_plan;
+                            };
+                            if mapped.slice(byte_off, spec.row_bytes).is_none() {
+                                parallel_ok = false;
+                                break 'build_plan;
+                            }
+                            plan[out_idx] = (spec_u16, row_u32);
+                            total_bytes = total_bytes.saturating_add(spec.row_bytes as u64);
+                            #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+                            group_ranges.push((byte_off, spec.row_bytes));
+                        }
                     }
-                }
-                continue;
-            }
-            for &(out_idx, row_id) in spec.pairs {
-                LookupStats::count(&self.lookup.lookups);
-                if let Some(entry) = raw_row_get_mut(&mut self.cuda_raw_rows, spec.name, row_id)
-                    && entry.bytes.len() == spec.row_bytes
-                {
-                    entry.referenced = true;
-                    let dst_off = out_idx * width;
-                    decode_row(
-                        &spec.decode,
-                        &entry.bytes,
-                        &mut dst[dst_off..dst_off + width],
-                    );
-                } else {
-                    LookupStats::count(&self.lookup.misses);
-                    missing.push((spec_idx, out_idx, row_id));
+
+                    if parallel_ok {
+                        #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+                        for (_, rep_spec_idx, mut ranges) in prefetch_groups {
+                            if ranges.is_empty() {
+                                continue;
+                            }
+                            ranges.sort_unstable_by_key(|&(off, _)| off);
+                            let mut merged: Vec<(u64, usize)> = Vec::with_capacity(ranges.len());
+                            for (off, len) in ranges {
+                                if let Some((prev_off, prev_len)) = merged.last_mut() {
+                                    let prev_end = prev_off.saturating_add(*prev_len as u64);
+                                    let next_end = off.saturating_add(len as u64);
+                                    if (off >> 12) <= (prev_end.saturating_sub(1) >> 12) {
+                                        let new_end = prev_end.max(next_end);
+                                        if let Ok(new_len) = usize::try_from(new_end - *prev_off) {
+                                            *prev_len = new_len;
+                                            continue;
+                                        }
+                                    }
+                                }
+                                merged.push((off, len));
+                            }
+                            mapped_per_spec[rep_spec_idx].advise_willneed(&merged);
+                        }
+
+                        let workers = std::thread::available_parallelism()
+                            .map(|n| n.get())
+                            .unwrap_or(4)
+                            .clamp(1, 8)
+                            .min(total_rows.div_ceil(64))
+                            .max(1);
+                        let chunk_rows = total_rows.div_ceil(workers);
+                        let specs_ref = &specs;
+                        let mapped_ref = &mapped_per_spec;
+                        let decode_chunk = |p_chunk: &[(u16, u32)], d_chunk: &mut [u16]| {
+                            for (i, &(spec_idx, row_id)) in p_chunk.iter().enumerate() {
+                                let spec = &specs_ref[spec_idx as usize];
+                                let mapped = &mapped_ref[spec_idx as usize];
+                                let byte_off =
+                                    spec.offset + (row_id as u64) * (spec.row_bytes as u64);
+                                if let Some(src) = mapped.slice(byte_off, spec.row_bytes) {
+                                    let dst_off = i * width;
+                                    decode_row(
+                                        &spec.decode,
+                                        src,
+                                        &mut d_chunk[dst_off..dst_off + width],
+                                    );
+                                }
+                            }
+                        };
+                        std::thread::scope(|scope| {
+                            let mut inline_chunks: Vec<(&[(u16, u32)], &mut [u16])> = Vec::new();
+                            let mut chunks_iter = plan
+                                .chunks(chunk_rows)
+                                .zip(dst.chunks_mut(chunk_rows * width));
+                            // Always run the first chunk on the caller thread so we spawn at most
+                            // `workers - 1` helper threads and recover cleanly if OS thread
+                            // creation fails.
+                            if let Some(first) = chunks_iter.next() {
+                                inline_chunks.push(first);
+                            }
+                            for (p_chunk, d_chunk) in chunks_iter {
+                                let d_ptr = d_chunk.as_mut_ptr() as usize;
+                                let d_len = d_chunk.len();
+                                let spawned =
+                                    std::thread::Builder::new().spawn_scoped(scope, move || {
+                                        // SAFETY: `d_chunk` is exclusively owned by this iteration
+                                        // of `dst.chunks_mut` and borrowed for the lifetime of
+                                        // `scope`. Reconstructing the slice only inside the
+                                        // spawned closure lets the error branch reclaim it without
+                                        // aliasing.
+                                        let slice = unsafe {
+                                            std::slice::from_raw_parts_mut(d_ptr as *mut u16, d_len)
+                                        };
+                                        decode_chunk(p_chunk, slice);
+                                    });
+                                if spawned.is_err() {
+                                    inline_chunks.push((p_chunk, d_chunk));
+                                }
+                            }
+                            for (p_chunk, d_chunk) in inline_chunks {
+                                decode_chunk(p_chunk, d_chunk);
+                            }
+                        });
+                        mmap_lookups = total_rows as u64;
+                        mmap_bytes = total_bytes;
+                        parallel_done = true;
+                    }
                 }
             }
         }
 
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
+        let run_serial = !parallel_done;
+        #[cfg(not(any(unix, windows)))]
+        let run_serial = true;
+
+        if run_serial {
+            for (spec_idx, spec) in specs.iter().enumerate() {
+                #[cfg(any(unix, windows))]
+                if let Some(mapped) = self.mapped_files.get(&spec.path) {
+                    for &(out_idx, row_id) in spec.pairs {
+                        if let Some(byte_off) = (row_id as u64)
+                            .checked_mul(spec.row_bytes as u64)
+                            .and_then(|rel| spec.offset.checked_add(rel))
+                            && let Some(src) = mapped.slice(byte_off, spec.row_bytes)
+                        {
+                            let dst_off = out_idx * width;
+                            decode_row(&spec.decode, src, &mut dst[dst_off..dst_off + width]);
+                            mmap_lookups += 1;
+                            mmap_bytes = mmap_bytes.saturating_add(spec.row_bytes as u64);
+                        } else {
+                            missing.push((spec_idx, out_idx, row_id));
+                        }
+                    }
+                    continue;
+                }
+                for &(out_idx, row_id) in spec.pairs {
+                    LookupStats::count(&self.lookup.lookups);
+                    if let Some(entry) = raw_row_get_mut(&mut self.cuda_raw_rows, spec.name, row_id)
+                        && entry.bytes.len() == spec.row_bytes
+                    {
+                        entry.referenced = true;
+                        let dst_off = out_idx * width;
+                        decode_row(
+                            &spec.decode,
+                            &entry.bytes,
+                            &mut dst[dst_off..dst_off + width],
+                        );
+                    } else {
+                        LookupStats::count(&self.lookup.misses);
+                        missing.push((spec_idx, out_idx, row_id));
+                    }
+                }
+            }
+        }
+
+        #[cfg(any(unix, windows))]
         if mmap_lookups > 0 {
             self.lookup
                 .lookups
@@ -961,7 +1143,7 @@ impl Store {
                 self.prefetch_ple_async(name, rows);
             }
         }
-        #[cfg(all(unix, not(target_os = "macos")))]
+        #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
         {
             if rows.is_empty() || self.banks.contains_key(name) {
                 return;
@@ -1001,7 +1183,7 @@ impl Store {
             }
             mapped.advise_willneed(&ranges);
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let _ = (name, rows);
     }
 

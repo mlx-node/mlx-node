@@ -30,6 +30,7 @@ import { mutate } from '../lib/api';
 import { errMessage } from '../lib/errors';
 import { FONTS } from '../lib/fonts-strings';
 import { ensureModelColors, resetModelColors } from '../lib/model-colors';
+import { deviceKindNoun } from '../lib/remote';
 import { SETTINGS } from '../lib/settings-strings';
 import { toast } from '../lib/toast';
 import type { MetricsModels, ModelsResponse } from '../lib/types';
@@ -321,10 +322,12 @@ export function AppShell(): ReactElement {
     }
   }, []);
 
+  const device = deviceKindNoun(status.remote?.deviceKind);
   const commands = useMemo(
     () =>
       globalCommands({
         navigate: (to) => void navigate(to),
+        device,
         chatPath: () => chatEntryPath(chatHostSnapshot(), pathnameRef.current),
         refresh,
         toggleSidebar: narrow ? undefined : toggleSidebar,
@@ -334,7 +337,7 @@ export function AppShell(): ReactElement {
         resetFonts: resetFontsWithToast,
         openWhatsNew,
       }),
-    [navigate, refresh, narrow, toggleSidebar, theme.preference, theme.setPreference],
+    [navigate, device, refresh, narrow, toggleSidebar, theme.preference, theme.setPreference],
   );
   const navigateTo = useCallback((to: string) => void navigate(to), [navigate]);
 

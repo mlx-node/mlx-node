@@ -16,7 +16,10 @@
   disable-library-validation
       Only required to dlopen third-party code signed by someone else. We sign
       our single .node with our own Team ID, so library validation passes. (oMLX
-      needs this for its bundled CPython .so sprawl; we have no equivalent.)
+      needs this for its bundled CPython .so sprawl; we have no equivalent.) The
+      one exception is the Plugin helper, which loads the 1Password app's library
+      for the 1Password helper: it alone is signed with
+      entitlements.plugin.mac.plist.
 
   Any Metal/GPU entitlement
       There is none to add. Shader compilation does not run in our process — it

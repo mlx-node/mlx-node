@@ -7,6 +7,10 @@ import { RouteLine } from '@dashboard/components/arc-x/route-line/route-line';
 import { ServerChips } from '@dashboard/components/arc-x/server-chip/server-chip';
 import { Badge } from '@dashboard/components/arc/badge/badge';
 import { Button } from '@dashboard/components/arc/button/button';
+import {
+  ExpandingButtonGroup,
+  type ExpandingButtonGroupItem,
+} from '@dashboard/components/arc/expanding-button-group/expanding-button-group';
 import { motionTokens } from '@dashboard/components/arc/motion-tokens';
 import { CHAT } from '@dashboard/lib/chat-strings';
 import { codeLabel } from '@dashboard/lib/code-lang';
@@ -14,11 +18,12 @@ import type { LocalServer } from '@dashboard/lib/web-address';
 import { WEB } from '@dashboard/lib/web-strings';
 import { WHATS_NEW } from '@dashboard/lib/whats-new-strings';
 import { StatusBadge } from '@dashboard/pages/engine/process-section';
-import { INSTANT, PeekWindow, pressedAt } from '@dashboard/shell/whats-new-demos';
+import { REMOTE_PAIR_POSTER, REMOTE_SWITCH_POSTER, RemotePair, RemoteSwitch } from '@dashboard/shell/remote-demo';
+import { INSTANT, pressedAt } from '@dashboard/shell/whats-new-demos';
 import app from '@dashboard/shell/whats-new-demos.module.css';
-import { AppWindow, ArrowUp, Globe, Laptop, Mail } from 'lucide-react';
-import { motion } from 'motion/react';
-import { useCallback, useRef, type ReactElement, type ReactNode } from 'react';
+import { AppWindow, ArrowUp, Compass, Globe, Laptop, Link as LinkIcon, Mail, PanelRight, Server } from 'lucide-react';
+import { AnimatePresence, animate, motion, useMotionValue, useTransform } from 'motion/react';
+import { useCallback, useEffect, useRef, type ReactElement, type ReactNode } from 'react';
 
 import type { PastDemoKey } from '../data/changelog-history';
 import { PAST_DEMO } from './past-demo-strings';
@@ -27,7 +32,8 @@ import styles from './past-demos.module.css';
 /*
  * The demos of past What's new highlights, and the two Peek demos of the landing page's `#more` section. The app ships
  * only its newest version's demos (packages/dashboard/ui/src/shell/whats-new-demos.tsx); these moved here as they
- * were, still drawn from the app's own components.
+ * were, still drawn from the app's own components. The Remote scenes stay in the app (shell/remote-demo.tsx), which
+ * Settings › Remote also plays.
  */
 
 const DEMO = PAST_DEMO;
@@ -294,6 +300,163 @@ function Press({ down, children }: { down: boolean; children: ReactNode }): Reac
   );
 }
 
+type PeekKind = 'web' | 'local' | 'preview';
+
+/** px the pane's surface travels as it comes in, as the real pane's does. */
+const SLIDE = 24;
+
+function KindIcon({ kind }: { kind: PeekKind }): ReactElement {
+  const props = { size: 12, strokeWidth: 1.75, 'aria-hidden': true } as const;
+  if (kind === 'local') return <Server {...props} />;
+  if (kind === 'preview') return <AppWindow {...props} />;
+  return <Globe {...props} />;
+}
+
+/**
+ * A small window: the chat column, and Peek beside it with one tab. The pane opens as the real one does: its width on
+ * the glide spring, its surface 24 px in and faded in on the smooth spring. Inert, so nothing in it can be reached.
+ */
+function PeekWindow({
+  open,
+  kind,
+  title,
+  chat,
+  page,
+}: {
+  open: boolean;
+  kind: PeekKind;
+  title: string;
+  chat: ReactNode;
+  page: ReactNode;
+}): ReactElement {
+  const still = useStaticMotion();
+  const reveal = useMotionValue(open ? 1 : 0);
+  const width = useTransform(reveal, (value) => `calc(var(--pane) * ${value})`);
+  useEffect(() => {
+    if (still) {
+      reveal.jump(open ? 1 : 0);
+      return;
+    }
+    const controls = open
+      ? animate(reveal, 1, motionX.spring.glide)
+      : animate(reveal, 0, { duration: motionTokens.duration.standard, ease: motionTokens.ease.standard });
+    return () => controls.stop();
+  }, [open, still, reveal]);
+  const surface = open
+    ? {
+        x: 0,
+        opacity: 1,
+        transition: still
+          ? { duration: motionTokens.duration.fast, ease: motionTokens.ease.enter }
+          : motionTokens.spring.smooth,
+      }
+    : {
+        x: still ? 0 : SLIDE,
+        opacity: 0,
+        transition: { duration: motionTokens.duration.fast, ease: motionTokens.ease.standard },
+      };
+  return (
+    <div className={PANEL} data-window="" inert>
+      <div className={styles.chat}>
+        <div className={styles.chatBody}>{chat}</div>
+      </div>
+      <motion.div className={styles.pane} style={{ width }}>
+        <motion.div className={styles.paneSurface} initial={false} animate={surface}>
+          <div className={styles.paneTabs}>
+            <span className={styles.paneTab}>
+              <span className={styles.paneTabIcon}>
+                <KindIcon kind={kind} />
+              </span>
+              <span className={styles.paneTabTitle}>{title}</span>
+              {kind === 'local' ? <span className={styles.statusDot} /> : null}
+            </span>
+          </div>
+          <div className={styles.page} data-kind={kind}>
+            {page}
+          </div>
+        </motion.div>
+      </motion.div>
+    </div>
+  );
+}
+
+const LINK_ITEMS: readonly ExpandingButtonGroupItem[] = [
+  { id: 'peek', label: WEB.peek, icon: <PanelRight /> },
+  { id: 'browser', label: WEB.browserFallback, icon: <Compass /> },
+  { id: 'copy', label: WEB.copy, icon: <LinkIcon /> },
+];
+
+/** The link bar, as it rises over a hovered link and fades once a choice is made. */
+const LINK_BAR = {
+  before: { opacity: 0, y: 4, transition: INSTANT },
+  shown: { opacity: 1, y: 0, transition: { duration: motionTokens.duration.fast, ease: motionTokens.ease.enter } },
+  after: {
+    opacity: 0,
+    y: 0,
+    transition: { duration: motionTokens.duration.instant, ease: motionTokens.ease.standard },
+  },
+} as const;
+
+/** A docs link (a GitHub link gets its hover card instead): its link bar shows, Peek is pressed, and the page opens beside the chat. */
+function PeekLinks({ time }: { time: number }): ReactElement {
+  const still = useStaticMotion();
+  const bar = time < 900 ? 'before' : time < 1900 ? 'shown' : 'after';
+  return (
+    <PeekWindow
+      open={time >= 1900}
+      kind="web"
+      title={DEMO.docsTab}
+      chat={
+        <>
+          <p className={styles.userBubble}>{DEMO.docsAsk}</p>
+          <p className={styles.chatText}>{DEMO.docsAnswer}</p>
+          <div className={styles.linkLine}>
+            <span className={styles.chatLink}>{DEMO.docsLink}</span>
+            {/* Mounted only while it shows: a still's HTML holds no hidden part (the site's mock check). */}
+            <AnimatePresence initial={false}>
+              {bar === 'shown' && (
+                <motion.div
+                  key="bar"
+                  className={styles.linkBar}
+                  initial={still ? false : LINK_BAR.before}
+                  animate={LINK_BAR.shown}
+                  exit={LINK_BAR.after}
+                >
+                  <span className={styles.linkHost}>{DEMO.docsHost}</span>
+                  <span className={styles.linkRule} aria-hidden="true" />
+                  <motion.div
+                    className={styles.linkPress}
+                    initial={false}
+                    animate={{ '--press': pressedAt(time, 1700) ? 0.97 : 1 }}
+                    transition={still ? INSTANT : motionTokens.spring.snappy}
+                  >
+                    <ExpandingButtonGroup
+                      className={styles.linkGroup}
+                      label={WEB.linkActions}
+                      size="sm"
+                      items={LINK_ITEMS}
+                      defaultExpanded="peek"
+                    />
+                  </motion.div>
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </div>
+        </>
+      }
+      page={
+        <div className={styles.prPage} aria-hidden="true">
+          <span className={styles.skelTitle} />
+          <span className={styles.skelLine} />
+          <span className={styles.skelLine} data-width="long" />
+          <span className={styles.skelLine} />
+          <span className={styles.skelLine} data-width="short" />
+        </div>
+      }
+    />
+  );
+}
+
 const DEV_SERVERS: readonly LocalServer[] = [{ url: 'http://localhost:5173/', label: 'localhost:5173' }];
 
 /** The dev server's chip opens its page; a prompt sent beside it turns the hero green on the next hot update. */
@@ -314,7 +477,7 @@ function PeekDevServer({ time }: { time: number }): ReactElement {
       title="localhost:5173"
       chat={
         <>
-          <p className={app.chatText}>{DEMO.serverUp}</p>
+          <p className={styles.chatText}>{DEMO.serverUp}</p>
           <div className={styles.toolRow}>
             <span className={styles.toolText}>
               <span className={styles.toolName}>{DEMO.ran}</span> vp dev
@@ -324,7 +487,7 @@ function PeekDevServer({ time }: { time: number }): ReactElement {
             </Press>
           </div>
           <motion.p
-            className={app.userBubble}
+            className={styles.userBubble}
             initial={false}
             animate={sent ? { opacity: 1, y: 0 } : { opacity: 0, y: rise }}
             transition={fade}
@@ -377,7 +540,7 @@ function PeekDevServer({ time }: { time: number }): ReactElement {
             animate={toast ? { opacity: 1, y: 0 } : { opacity: 0, y: rise }}
             transition={fade}
           >
-            <span className={app.statusDot} />
+            <span className={styles.statusDot} />
             {DEMO.hotUpdated}
           </motion.span>
         </div>
@@ -419,7 +582,7 @@ function CodePreview({ time }: { time: number }): ReactElement {
       title={DEMO.gameTitle}
       chat={
         <>
-          <p className={app.chatText}>{DEMO.gameAnswer}</p>
+          <p className={styles.chatText}>{DEMO.gameAnswer}</p>
           <CodePanel
             code={GAME_CODE}
             label={codeLabel('html')}
@@ -464,6 +627,12 @@ export function pastDemoFor(key: PastDemoKey): (time: number) => ReactNode {
       return (time: number) => <PeekDevServer time={time} />;
     case 'code-preview':
       return (time: number) => <CodePreview time={time} />;
+    case 'peek-links':
+      return (time: number) => <PeekLinks time={time} />;
+    case 'remote-pair':
+      return (time: number) => <RemotePair time={time} />;
+    case 'remote-switch':
+      return (time: number) => <RemoteSwitch time={time} />;
   }
 }
 
@@ -486,5 +655,11 @@ export function pastPosterFor(key: PastDemoKey): number {
       return 4600;
     case 'code-preview':
       return 3400;
+    case 'peek-links':
+      return 3600;
+    case 'remote-pair':
+      return REMOTE_PAIR_POSTER;
+    case 'remote-switch':
+      return REMOTE_SWITCH_POSTER;
   }
 }

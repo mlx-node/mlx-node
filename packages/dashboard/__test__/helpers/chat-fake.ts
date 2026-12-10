@@ -135,6 +135,8 @@ export interface FakeHostOptions {
   onWebDenied?: AgentHostListener['onWebDenied'];
   /** Gmail: the source the host asks whether a session gets `mlx_gmail` (its server then is `gmailServer`). */
   gmail?: AgentHostOptions['gmail'];
+  /** Sign-in: the source the host asks whether a session gets `mlx_logins` (its server then is `loginsServer`). */
+  logins?: AgentHostOptions['logins'];
   /** Added to the Work environment (`CDPATH`, …). */
   env?: Record<string, string>;
   loginPath?: AgentHostOptions['loginPath'];
@@ -184,6 +186,7 @@ export function noProviders(overrides: Partial<ProviderSource> = {}): ProviderSo
     markKeyCheck: () => {},
     settled: () => Promise.resolve(),
     chatSkillReady: () => Promise.resolve(true),
+    resolveLinked: () => Promise.resolve(),
     summary: () => ({ search: null, searchCheck: null, firecrawl: false, fetch: null, applyPending: false }),
     ...overrides,
   };
@@ -288,6 +291,9 @@ export async function fakeHost(name: string, options: FakeHostOptions = {}): Pro
     ...(options.gmail === undefined
       ? {}
       : { gmail: options.gmail, gmailServer: { command: process.execPath, script: join(root, 'no-gmail.js') } }),
+    ...(options.logins === undefined
+      ? {}
+      : { logins: options.logins, loginsServer: { command: process.execPath, script: join(root, 'no-logins.js') } }),
     ...(options.spawn === undefined ? {} : { spawn: options.spawn }),
     ...(options.loginPath === undefined ? {} : { loginPath: options.loginPath }),
     tempRoots: options.tempRoots ?? [],
@@ -352,16 +358,7 @@ export async function fakeHost(name: string, options: FakeHostOptions = {}): Pro
       onForkLanded: (sessionId, copyId) => events.forks.push({ sessionId, copyId }),
     },
   });
-  const records = (): Json[] => {
-    try {
-      return readFileSync(recordTo, 'utf8')
-        .split('\n')
-        .filter((l) => l !== '')
-        .map((l) => JSON.parse(l) as Json);
-    } catch {
-      return [];
-    }
-  };
+  const records = (): Json[] => readRecords(recordTo);
   return {
     host,
     root,
@@ -382,6 +379,24 @@ export async function fakeHost(name: string, options: FakeHostOptions = {}): Pro
       rmSync(root, { recursive: true, force: true });
     },
   };
+}
+
+/**
+ * The lines of a fake agent's record file. The agent appends while the test reads, so a last line with no newline yet
+ * is still being written and is left out.
+ */
+export function readRecords(path: string): Json[] {
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch {
+    return [];
+  }
+  return text
+    .slice(0, text.lastIndexOf('\n') + 1)
+    .split('\n')
+    .filter((l) => l !== '')
+    .map((l) => JSON.parse(l) as Json);
 }
 
 /** Waits until `check` holds, polling every 10 ms, at most `ms`. */
@@ -424,6 +439,8 @@ export interface FakeServiceOptions {
   gmail?: ChatServiceOptions['gmail'];
   /** The agent tabs (default: none, no session gets `mlx_browser`). */
   browser?: ChatServiceOptions['browser'];
+  /** The sign-in tools of the service (default: none, no session gets `mlx_logins`). */
+  logins?: ChatServiceOptions['logins'];
   mutate?: (scenario: Json) => void;
   /** Built over the service's own paths; default: the memory store with no key. */
   providers?: (paths: ChatPaths) => ProvidersService;
@@ -568,17 +585,9 @@ export function fakeService(name: string, options: FakeServiceOptions = {}): Fak
             browser: options.browser,
             browserServer: { command: process.execPath, script: join(root, 'no-browser.js') },
           }),
+      ...(options.logins === undefined ? {} : { logins: options.logins }),
     });
-  const records = (): Json[] => {
-    try {
-      return readFileSync(recordTo, 'utf8')
-        .split('\n')
-        .filter((l) => l !== '')
-        .map((l) => JSON.parse(l) as Json);
-    } catch {
-      return [];
-    }
-  };
+  const records = (): Json[] => readRecords(recordTo);
   const fake: FakeService = {
     service: make(),
     root,

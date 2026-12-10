@@ -1,6 +1,7 @@
 #include "cuda/qwen4/common.h"
 
 #ifdef MLX_NODE_CUDA_ENABLED
+#include "cuda/cuda_workspace_registry.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -95,7 +96,7 @@ struct Qwen4MoeNvfp4Workspace {
   int cap_m1_i = 0;
   std::optional<array> m1_mid;
 
-  // M in 2..=16 few-token buffers
+  // M in 2..=32 few-token buffers
   int cap_few_e = 0;
   int cap_few_p = 0;
   int cap_few_h = 0;
@@ -108,7 +109,7 @@ struct Qwen4MoeNvfp4Workspace {
   std::optional<array> few_mid;
   std::optional<array> few_down_out;
 
-  // M > 16 prefill buffers
+  // M > 32 prefill buffers
   int cap_pf_m = 0;
   int cap_pf_p = 0;
   int cap_pf_h = 0;
@@ -163,6 +164,24 @@ struct Qwen4MoeNvfp4Workspace {
     cap_pf_fp4 = false;
   }
 
+  void reset_all_locked() {
+    m1_mid.reset();
+    cap_m1_k = 0;
+    cap_m1_i = 0;
+    few_unique_experts.reset();
+    few_bucket_offsets.reset();
+    few_pair_indices.reset();
+    few_pair_tokens.reset();
+    few_num_unique.reset();
+    few_mid.reset();
+    few_down_out.reset();
+    cap_few_e = 0;
+    cap_few_p = 0;
+    cap_few_h = 0;
+    cap_few_i = 0;
+    reset_prefill_locked();
+  }
+
   static void retire(std::optional<array>& opt, cu::CommandEncoder& encoder) {
     if (opt) {
       encoder.add_temporary(std::move(*opt));
@@ -188,7 +207,7 @@ struct Qwen4MoeNvfp4Workspace {
       return;
     }
     const int be = std::max(E, std::max(cap_few_e, 256));
-    const int bp = std::max(P, std::max(cap_few_p, 128));
+    const int bp = std::max(P, std::max(cap_few_p, 320));
     const int bh = std::max(H, cap_few_h);
     const int bi = std::max(I, cap_few_i);
 
@@ -292,6 +311,25 @@ struct Qwen4MoeNvfp4Workspace {
 Qwen4MoeNvfp4Workspace& get_nv_workspace(int dev, int stream_idx) {
   static std::mutex mu;
   static auto* map = new std::unordered_map<uint64_t, Qwen4MoeNvfp4Workspace>();
+  static const bool registered = []() {
+    mlx_cuda_register_workspace_cleaner([]() {
+      std::vector<Qwen4MoeNvfp4Workspace*> entries;
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        entries.reserve(map->size());
+        for (auto& kv : *map) {
+          entries.push_back(&kv.second);
+        }
+      }
+      for (auto* ws : entries) {
+        std::lock_guard<std::mutex> lk(ws->mu);
+        ++ws->use_gen;
+        ws->reset_all_locked();
+      }
+    });
+    return true;
+  }();
+  (void)registered;
   uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 32) |
       static_cast<uint32_t>(stream_idx);
   std::lock_guard<std::mutex> lk(mu);
@@ -401,6 +439,7 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
         mid_ref = ws.m1_mid;
       }
       const array& mid = *mid_ref;
+      encoder.add_temporary(mid);
 
       // Launch 1: Gate+Up SwiGLU
       {
@@ -482,10 +521,10 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
     }
 
     // ========================================================================
-    // REGIME 2: M in 2..=16 (DFlash2 Verify Tree & Multi-Lane Decode)
+    // REGIME 2: M in 2..=32 (DFlash2 Verify Tree & Multi-Lane Decode)
     // ========================================================================
     const int P = M * top_k_;
-    if (M <= 16) {
+    if (M <= 32) {
       std::optional<array> ue_ref, bo_ref, pi_ref, pt_ref, nu_ref, mid_ref, dn_ref;
       {
         std::lock_guard<std::mutex> lk(ws.mu);
@@ -506,6 +545,13 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
       const array& nu = *nu_ref;
       const array& mid = *mid_ref;
       const array& dn = *dn_ref;
+      encoder.add_temporary(ue);
+      encoder.add_temporary(bo);
+      encoder.add_temporary(pi);
+      encoder.add_temporary(pt);
+      encoder.add_temporary(nu);
+      encoder.add_temporary(mid);
+      encoder.add_temporary(dn);
       const uint32_t p_max = static_cast<uint32_t>(std::min(P, E_));
 
       // Launch 1: 1-CTA parallel prefix-scan expert grouping planner
@@ -653,7 +699,7 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
     }
 
     // ========================================================================
-    // REGIME 3: M > 16 (Prefill — Blackwell sm_120a/sm_121a FP4xFP4 or BF16-TC)
+    // REGIME 3: M > 32 (Prefill — Blackwell sm_120a/sm_121a FP4xFP4 or BF16-TC)
     // ========================================================================
     const bool use_fp4 = (dev.compute_capability_major() >= 12);
     const int max_hot = std::min(E_, P / 33) + P / 128 + 1;
@@ -700,6 +746,19 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
     const array& tnd = *tnd_ref;
     const array& nt = *nt_ref;
     const array& dn = *dn_ref;
+    encoder.add_temporary(st);
+    encoder.add_temporary(p2s);
+    encoder.add_temporary(te);
+    encoder.add_temporary(tb);
+    encoder.add_temporary(tnd);
+    encoder.add_temporary(nt);
+    encoder.add_temporary(dn);
+    if (xq_ref) encoder.add_temporary(*xq_ref);
+    if (xs_ref) encoder.add_temporary(*xs_ref);
+    if (xig_ref) encoder.add_temporary(*xig_ref);
+    if (mq_ref) encoder.add_temporary(*mq_ref);
+    if (ms_ref) encoder.add_temporary(*ms_ref);
+    if (mbf_ref) encoder.add_temporary(*mbf_ref);
 
     // Launch 1: 2-bucket route sort (Hot BM=128, Cold BM=32)
     {

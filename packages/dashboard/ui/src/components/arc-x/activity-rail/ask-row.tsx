@@ -1,4 +1,4 @@
-import { CircleHelp, ClipboardCheck, FilePen, Plug, Shield, SquareTerminal } from 'lucide-react';
+import { CircleHelp, ClipboardCheck, FilePen, KeyRound, Plug, Shield, SquareTerminal } from 'lucide-react';
 import { useState, type ReactElement, type ReactNode } from 'react';
 
 import { type AskFrom, type AskRow, waitWords } from '../../../lib/activity';
@@ -15,6 +15,7 @@ function iconOf(row: AskRow): ReactNode {
   if (row.kind === 'plan') return <ClipboardCheck {...props} />;
   if (row.kind === 'question') return <CircleHelp {...props} />;
   if (row.kind === 'mcp-input') return <Plug {...props} />;
+  if (row.kind === 'login') return <KeyRound {...props} />;
   switch (row.access) {
     case 'bash':
       return <SquareTerminal {...props} />;
@@ -31,6 +32,7 @@ export function kindWord(row: AskRow): string {
   if (row.kind === 'plan') return CHAT.needs.kinds.plan;
   if (row.kind === 'question') return CHAT.needs.kinds.question;
   if (row.kind === 'mcp-input') return CHAT.needs.kinds.mcpInput;
+  if (row.kind === 'login') return CHAT.needs.kinds.login;
   return CHAT.needs.kinds[row.access ?? 'other'];
 }
 

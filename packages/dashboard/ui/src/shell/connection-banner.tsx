@@ -5,7 +5,14 @@ import { useInRouterContext, useLocation, useNavigate } from 'react-router-dom';
 import { Alert } from '../components/arc/alert/alert';
 import { Button } from '../components/arc/button/button';
 import { errMessage } from '../lib/errors';
-import { connectRemoteHost, PQ_TLS_GROUP, type RemoteState, safeRemoteLeavePath } from '../lib/remote';
+import {
+  activeHostName,
+  connectRemoteHost,
+  deviceKindNoun,
+  PQ_TLS_GROUP,
+  type RemoteState,
+  safeRemoteLeavePath,
+} from '../lib/remote';
 import { toast } from '../lib/toast';
 import shellStyles from './app-shell.module.css';
 import styles from './connection-banner.module.css';
@@ -28,6 +35,8 @@ function ConnectionBannerView({ connected, remote, pathname, search, navigate }:
 
   const active = remote?.available === true ? remote.active : null;
   const isRemoteControl = active?.mode === 'remote-control';
+  const self = deviceKindNoun(remote?.deviceKind);
+  const hostName = remote === null ? '' : activeHostName(remote);
 
   const backToLocal = async (): Promise<void> => {
     if (busyAction !== null) return;
@@ -39,7 +48,7 @@ function ConnectionBannerView({ connected, remote, pathname, search, navigate }:
         if (safe !== null) navigate(safe);
       }
     } catch (err) {
-      toast.error('Could not return to this Mac', { description: errMessage(err) });
+      toast.error(`Could not return to this ${self}`, { description: errMessage(err) });
     } finally {
       setBusyAction(null);
     }
@@ -66,7 +75,6 @@ function ConnectionBannerView({ connected, remote, pathname, search, navigate }:
   }
 
   if (active !== null && active.mode === 'remote-control') {
-    const hostName = active.hostName ?? active.hostAddress ?? 'Remote Mac';
     if (active.status === 'connected' && connected) {
       const pqGroup = active.pqGroup ?? PQ_TLS_GROUP;
       return (
@@ -85,7 +93,7 @@ function ConnectionBannerView({ connected, remote, pathname, search, navigate }:
               loading={busyAction === 'local'}
               onClick={() => void backToLocal()}
             >
-              Back to this Mac
+              Back to this {self}
             </Button>
           </div>
         </div>
@@ -107,7 +115,7 @@ function ConnectionBannerView({ connected, remote, pathname, search, navigate }:
               loading={busyAction === 'local'}
               onClick={() => void backToLocal()}
             >
-              Back to this Mac
+              Back to this {self}
             </Button>
           </div>
         </div>
@@ -142,7 +150,7 @@ function ConnectionBannerView({ connected, remote, pathname, search, navigate }:
                 loading={busyAction === 'local'}
                 onClick={() => void backToLocal()}
               >
-                Back to this Mac
+                Back to this {self}
               </Button>
             </span>
           </span>
@@ -156,7 +164,6 @@ function ConnectionBannerView({ connected, remote, pathname, search, navigate }:
     active.mode === 'remote-engine' &&
     (active.status === 'reconnecting' || active.status === 'error')
   ) {
-    const hostName = active.hostName ?? active.hostAddress ?? 'Remote Mac';
     return (
       <div className={shellStyles.banner}>
         <Alert tone="warning" title={`Remote engine unreachable (${hostName})`}>
@@ -172,7 +179,7 @@ function ConnectionBannerView({ connected, remote, pathname, search, navigate }:
                 loading={busyAction === 'local'}
                 onClick={() => void backToLocal()}
               >
-                Use this Mac
+                Use this {self}
               </Button>
             </span>
           </span>

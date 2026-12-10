@@ -3,7 +3,7 @@ import { type FormEvent, type ReactElement, useCallback, useEffect, useRef, useS
 
 import { errMessage } from '../lib/errors';
 import { type FolderPurpose, registerRemoteFolderPicker } from '../lib/pick-folder';
-import { listRemoteDirectoryApi, type RemoteFsListResponse, useRemoteState } from '../lib/remote';
+import { activeHostName, listRemoteDirectoryApi, type RemoteFsListResponse, useRemoteState } from '../lib/remote';
 import { getDraftHostScope, subscribeHostScope } from '../pages/chat/drafts';
 import { IconButton } from './arc-x/icon-button/icon-button';
 import { MorphLoader } from './arc-x/morph-loader/morph-loader';
@@ -42,12 +42,12 @@ function dialogDescription(purpose: FolderPurpose, hostName: string): string {
 }
 
 /**
- * In-app remote directory browser registered with `pickFolder()` when controlling a remote Mac.
+ * In-app remote directory browser registered with `pickFolder()` when controlling a remote host.
  * Mounted once in `AppShell`; opens automatically whenever Chat/Work/Models calls `pickFolder()`.
  */
 export function RemoteFolderDialog(): ReactElement {
   const { data: remote } = useRemoteState();
-  const hostName = remote?.active.hostName ?? remote?.active.hostAddress ?? 'Remote Mac';
+  const hostName = remote === null ? 'Remote device' : activeHostName(remote);
 
   const [request, setRequest] = useState<ActiveRequest | null>(null);
   const [listing, setListing] = useState<RemoteFsListResponse | null>(null);

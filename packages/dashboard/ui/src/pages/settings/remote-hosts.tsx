@@ -12,13 +12,18 @@ import { Button } from '../../components/arc/button/button';
 import { Dialog, DialogContent } from '../../components/arc/dialog/dialog';
 import { Input } from '../../components/arc/input/input';
 import { errMessage } from '../../lib/errors';
+import { hostTokenNote } from '../../lib/password-book-view';
 import {
   addManualRemoteHost,
+  deviceKindLabel,
+  deviceKindNoun,
   type DiscoveredPeer,
   forgetRemoteHost,
   formatHostPort,
   pairedPeerHostIds,
+  relayHostName,
   type RemoteState,
+  savedHostPathLine,
   type SavedRemoteHost,
   triggerRemoteDiscover,
 } from '../../lib/remote';
@@ -40,22 +45,32 @@ export function peerAddress(peer: DiscoveredPeer): string {
   return peer.addresses[0] !== undefined ? formatHostPort(peer.addresses[0], peer.port) : `:${peer.port}`;
 }
 
-/** hardware · address, or the address alone. */
+/** kind · address */
 export function peerLine(peer: DiscoveredPeer): string {
-  const address = peerAddress(peer);
-  return peer.hardware !== undefined && peer.hardware.length > 0 ? `${peer.hardware} · ${address}` : address;
+  return `${deviceKindLabel(peer.deviceKind)} · ${peerAddress(peer)}`;
+}
+
+function savedHostAddress(host: SavedRemoteHost): string {
+  if (host.kind === 'mlx-serve') return host.baseUrl ?? formatHostPort(host.host, host.port);
+  // A host paired by its Cloudflare address alone has no network address yet.
+  if (host.host.length === 0 && host.relay !== undefined) return relayHostName(host.relay.url);
+  return formatHostPort(host.host, host.port);
 }
 
 function savedHostLine(host: SavedRemoteHost, remote: RemoteState, nearby: boolean): string {
+  const path = savedHostPathLine(host);
   const parts = [
-    host.kind === 'mlx-serve'
-      ? (host.baseUrl ?? formatHostPort(host.host, host.port))
-      : formatHostPort(host.host, host.port),
+    ...(host.kind === 'portato' && host.deviceKind !== undefined ? [deviceKindLabel(host.deviceKind)] : []),
+    path ?? savedHostAddress(host),
   ];
   if (host.kind === 'mlx-serve') parts.push('mlx serve');
+  const token = hostTokenNote(host);
+  if (token !== null) parts.push(token);
   if (nearby) parts.push('Nearby');
   if (remote.active.mode !== 'local' && remote.active.hostId === host.hostId) {
-    parts.push('Connected', remote.active.mode === 'remote-control' ? 'Control' : 'Engine');
+    const use = remote.active.mode === 'remote-control' ? 'Control' : 'Engine';
+    if (path === null) parts.push('Connected', use);
+    else parts.push(use);
   }
   return parts.join(' · ');
 }
@@ -177,7 +192,7 @@ interface RemoteHostsSectionProps {
   onPairAddress: () => void;
 }
 
-/** Settings, Remote: the saved hosts, the Macs nearby that are not saved yet, and the ways to add one. */
+/** Settings, Remote: the saved hosts, the devices nearby that are not saved yet, and the ways to add one. */
 export function RemoteHostsSection({
   remote,
   refresh,
@@ -187,6 +202,7 @@ export function RemoteHostsSection({
   onPairAddress,
 }: RemoteHostsSectionProps): ReactElement {
   const { active } = remote;
+  const self = deviceKindNoun(remote.deviceKind);
   const [discoverBusy, setDiscoverBusy] = useState(false);
   const [manualOpen, setManualOpen] = useState(false);
   const [scanRound, setScanRound] = useState(0);
@@ -220,8 +236,8 @@ export function RemoteHostsSection({
 
   return (
     <PageSection
-      title="Connect to another Mac"
-      description="Discover Macs on your network, pair securely, or connect to an mlx serve server."
+      title="Connect to another device"
+      description="Discover devices on your network, pair securely, or connect to an mlx serve server."
       actions={
         <div className={shared.sectionActions}>
           <Button type="button" variant="secondary" size="sm" onClick={onPairAddress}>
@@ -244,7 +260,7 @@ export function RemoteHostsSection({
 
           {remote.savedHosts.length === 0 ? (
             <p className={shared.emptyCard}>
-              No saved hosts yet. Pair a Mac on this network or add an mlx serve endpoint.
+              No saved hosts yet. Pair a device on this network or add an mlx serve endpoint.
             </p>
           ) : (
             <ConnectorList label="Saved hosts">
@@ -321,7 +337,7 @@ export function RemoteHostsSection({
                         <ConfirmPopover
                           trigger={{ kind: 'button', label: 'Forget', size: 'sm', variant: 'ghost' }}
                           title={`Forget ${savedHost.name}?`}
-                          description={`Saved credentials for ${savedHost.name} will be removed from this Mac.`}
+                          description={`Saved credentials for ${savedHost.name} will be removed from this ${self}.`}
                           confirmLabel="Forget"
                           workingLabel="Forgetting…"
                           successLabel="Forgotten"
@@ -341,7 +357,7 @@ export function RemoteHostsSection({
 
         <div className={shared.subSection}>
           <div className={shared.subHead}>
-            <h3 className={shared.subTitle}>Nearby Macs</h3>
+            <h3 className={shared.subTitle}>Nearby devices</h3>
             <Button
               type="button"
               variant="ghost"
@@ -357,18 +373,18 @@ export function RemoteHostsSection({
           {nearbyPeers.length === 0 ? (
             looking ? (
               <p className={shared.emptyCard}>
-                <LiveLabel active>Looking for Macs on this network…</LiveLabel>
+                <LiveLabel active>Looking for devices on this network…</LiveLabel>
               </p>
             ) : (
               <p className={shared.emptyCard}>
-                No other Macs found. On the other Mac, open Settings › Remote and turn on sharing.{' '}
+                No other devices found. On the other device, open Settings › Remote and turn on sharing.{' '}
                 <button type="button" className={styles.inlineLink} onClick={onPairAddress}>
                   Pair with an address
                 </button>
               </p>
             )
           ) : (
-            <ul className={styles.peerList} aria-label="Nearby Macs">
+            <ul className={styles.peerList} aria-label="Nearby devices">
               {nearbyPeers.map((peer) => (
                 <li key={peer.hostId} className={styles.peerRow}>
                   <div className={styles.peerLead}>
@@ -376,7 +392,7 @@ export function RemoteHostsSection({
                     <div className={styles.peerInfo}>
                       <span className={styles.peerName}>{peer.name}</span>
                       <span className={styles.peerSub}>
-                        {clientIds.has(peer.hostId) ? `${peerLine(peer)} · Uses this Mac` : peerLine(peer)}
+                        {clientIds.has(peer.hostId) ? `${peerLine(peer)} · Uses this ${self}` : peerLine(peer)}
                       </span>
                     </div>
                   </div>

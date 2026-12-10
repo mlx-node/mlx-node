@@ -1,6 +1,6 @@
 {
   "name": "@mlx-node/desktop",
-  "version": "0.0.31",
+  "version": "0.0.32",
   "private": true,
   "description": "Portato desktop app (Electron shell: tray, control panel window, supervised inference sidecar)",
   "homepage": "https://github.com/mlx-node/mlx-node",
@@ -25,10 +25,12 @@
     "winget:manifests": "oxnode scripts/winget-manifest.ts"
   },
   "dependencies": {
+    "@1password/sdk": "0.6.0",
     "@mlx-node/dashboard": "workspace:*",
     "@mlx-node/lm": "workspace:*",
     "@mlx-node/server": "workspace:*",
-    "electron-updater": "6.8.11"
+    "electron-updater": "6.8.11",
+    "tldts": "7.6.6"
   },
   "devDependencies": {
     "@electron/packager": "20.3.1",

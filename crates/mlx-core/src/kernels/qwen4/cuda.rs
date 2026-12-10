@@ -956,31 +956,42 @@ pub fn paged_qsa_prefill_cuda(
 }
 
 /// Optional extra 4-token blocks completed along tree ancestor chains during
-/// paged QSA tree verify (`mask_mode == 1`).
+/// paged QSA tree verify (`mask_mode == 1`, solo or multi-lane `L in 1..=32`).
+///
+/// For `L > 1`, each lane's newly completed extra blocks are concatenated into
+/// `extra_index_keys [E_tot, 128]` and `extra_kv_slots [E_tot, 4]` (`1 <= E_tot <= 32`),
+/// and each row `q` in lane `l` stores its lane-offset IDs in `row_extra_ids[q, 0..4]`
+/// (padded with `-1`) and per-lane unindexed ancestor bitmask (bits `0..lane_tree_len[l]`)
+/// in `tail_mask[q]`.
 #[allow(dead_code)]
-pub(crate) struct PagedQsaTreeExtra<'a> {
-    /// `[E, 128]` BF16 compressed & RoPE'd newly completed tree blocks (`1 <= E <= 16`).
-    pub(crate) extra_index_keys: &'a MxArray,
+pub struct PagedQsaTreeExtra<'a> {
+    /// `[E, 128]` BF16 compressed & RoPE'd newly completed tree blocks (`1 <= E <= 32`).
+    pub extra_index_keys: &'a MxArray,
     /// `[E, 4]` Int32 exact physical KV pool slots (`pg * 32 + off`) for each extra block.
-    pub(crate) extra_kv_slots: &'a MxArray,
-    /// `[T, 4]` Int32 per-row extra block IDs (`0..E-1`), padded with `-1`.
-    pub(crate) row_extra_ids: &'a MxArray,
-    /// `[T]` Int32 number of extra completed blocks (`0..=4`) per tree row.
-    pub(crate) row_extra_cnt: &'a MxArray,
-    /// `[T]` UInt32 bitmask of tree ancestors remaining in the unindexed tail.
-    pub(crate) tail_mask: &'a MxArray,
+    pub extra_kv_slots: &'a MxArray,
+    /// `[T_tot, 4]` Int32 per-row lane-offset extra block IDs (`0..E-1`), padded with `-1`.
+    pub row_extra_ids: &'a MxArray,
+    /// `[T_tot]` Int32 number of extra completed blocks (`0..=4`) per tree row.
+    pub row_extra_cnt: &'a MxArray,
+    /// `[T_tot]` UInt32 per-lane bitmask (bits `0..lane_tree_len[l]`) of tree ancestors
+    /// remaining in the unindexed tail.
+    pub tail_mask: &'a MxArray,
 }
 
 /// Unified CUDA paged QSA attention for small-query decode, linear DFlash2 verify,
-/// tree DFlash2 verify (`tree_mask = Some(...)`), and multi-lane concurrent batches
-/// (`T_tot in 1..=16`, `L in 1..=4`, `D = 256`, `block_size = 32`), with optional
-/// exact 4-token tree-boundary extra blocks (`mlx_qwen4_paged_qsa_attention_batch_cuda`).
+/// solo & multi-lane tree DFlash2 verify (`tree_mask = Some(...)`,
+/// `lane_tree_base_pos = Some(Int32[L])`, `lane_tree_len = Some(Int32[L])`), and
+/// multi-lane concurrent batches (`T_tot in 1..=32`, `L in 1..=32`, `D = 256`,
+/// `block_size = 32`), with optional exact 4-token tree-boundary extra blocks
+/// (`mlx_qwen4_paged_qsa_attention_batch_cuda`).
 ///
 /// Dynamically handles mixed dense and sparse rows per lane on-GPU with zero host
-/// sync and persistent workspace reuse.
+/// sync and persistent workspace reuse. In tree mode, bit `j in 0..lane_tree_len[l]`
+/// of `tree_mask[q]` (for `l = row_to_lane[q]`) maps strictly to lane `l`'s logical
+/// KV position `lane_tree_base_pos[l] + j` through lane `l`'s block table row.
 #[inline]
 #[allow(dead_code, clippy::too_many_arguments)]
-pub(crate) fn paged_qsa_attention_batch_tree_cuda(
+pub fn paged_qsa_attention_batch_lanes_tree_cuda(
     q: &MxArray,
     iq: Option<&MxArray>,
     iw: Option<&MxArray>,
@@ -992,21 +1003,21 @@ pub(crate) fn paged_qsa_attention_batch_tree_cuda(
     query_ends: &MxArray,
     lane_num_blocks: &MxArray,
     tree_mask: Option<&MxArray>,
-    tree_base_pos: usize,
+    lane_tree_base_pos: Option<&MxArray>,
+    lane_tree_len: Option<&MxArray>,
     scale: f32,
     top_k_blocks: usize,
     tree_extra: Option<PagedQsaTreeExtra<'_>>,
 ) -> Result<Option<MxArray>> {
-    if active_backend() != ActiveBackend::CudaGpu
-        || tree_base_pos > i32::MAX as usize
-        || top_k_blocks > i32::MAX as usize
-    {
+    if active_backend() != ActiveBackend::CudaGpu || top_k_blocks > i32::MAX as usize {
         return Ok(None);
     }
     let iq_ptr = iq.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
     let iw_ptr = iw.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
     let ip_ptr = index_pool.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
     let tm_ptr = tree_mask.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let ltbase_ptr = lane_tree_base_pos.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let ltlen_ptr = lane_tree_len.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
     let (eik_ptr, eks_ptr, reid_ptr, rcnt_ptr, tlm_ptr) = match tree_extra {
         Some(ref ex) => (
             ex.extra_index_keys.as_raw_ptr(),
@@ -1036,7 +1047,8 @@ pub(crate) fn paged_qsa_attention_batch_tree_cuda(
             query_ends.as_raw_ptr(),
             lane_num_blocks.as_raw_ptr(),
             tm_ptr,
-            tree_base_pos as i32,
+            ltbase_ptr,
+            ltlen_ptr,
             scale,
             top_k_blocks as i32,
             eik_ptr,
@@ -1053,6 +1065,66 @@ pub(crate) fn paged_qsa_attention_batch_tree_cuda(
         handle,
         "qwen4_paged_qsa_attention_batch_cuda",
     )?))
+}
+
+/// Solo-lane (`L == 1`) convenience facade for [`paged_qsa_attention_batch_lanes_tree_cuda`]
+/// taking a scalar `tree_base_pos` and deriving `lane_tree_len = [T_tot]` when `tree_mask`
+/// is `Some`.
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn paged_qsa_attention_batch_tree_cuda(
+    q: &MxArray,
+    iq: Option<&MxArray>,
+    iw: Option<&MxArray>,
+    k_pool: &MxArray,
+    v_pool: &MxArray,
+    index_pool: Option<&MxArray>,
+    block_table: &MxArray,
+    row_to_lane: &MxArray,
+    query_ends: &MxArray,
+    lane_num_blocks: &MxArray,
+    tree_mask: Option<&MxArray>,
+    tree_base_pos: usize,
+    scale: f32,
+    top_k_blocks: usize,
+    tree_extra: Option<PagedQsaTreeExtra<'_>>,
+) -> Result<Option<MxArray>> {
+    if active_backend() != ActiveBackend::CudaGpu
+        || tree_base_pos > i32::MAX as usize
+        || top_k_blocks > i32::MAX as usize
+    {
+        return Ok(None);
+    }
+    let (ltbase_owned, ltlen_owned) = if tree_mask.is_some() {
+        let t_tot = q.shape_at(2)?;
+        if !(1..=32).contains(&t_tot) {
+            return Ok(None);
+        }
+        (
+            Some(MxArray::from_int32(&[tree_base_pos as i32], &[1])?),
+            Some(MxArray::from_int32(&[t_tot as i32], &[1])?),
+        )
+    } else {
+        (None, None)
+    };
+    paged_qsa_attention_batch_lanes_tree_cuda(
+        q,
+        iq,
+        iw,
+        k_pool,
+        v_pool,
+        index_pool,
+        block_table,
+        row_to_lane,
+        query_ends,
+        lane_num_blocks,
+        tree_mask,
+        ltbase_owned.as_ref(),
+        ltlen_owned.as_ref(),
+        scale,
+        top_k_blocks,
+        tree_extra,
+    )
 }
 
 /// Backward-compatible 14-argument facade for [`paged_qsa_attention_batch_tree_cuda`]

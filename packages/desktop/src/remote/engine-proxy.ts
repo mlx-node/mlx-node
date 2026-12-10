@@ -23,7 +23,6 @@ import http, {
 } from 'node:http';
 import https from 'node:https';
 import type { AddressInfo } from 'node:net';
-import tls from 'node:tls';
 
 import type { RemoteConnectionStatus, RuntimeLive, RuntimeProcessLive, RuntimeSeries } from '@mlx-node/dashboard';
 import {
@@ -33,8 +32,9 @@ import {
   type DesktopEndpointReasoningEffort,
 } from '@mlx-node/server/host/desktop-endpoint';
 
+import { dialVerifiedPqTls, hostHeaderFor, type RemoteRoute } from './dial.js';
 import { deviceAuthHeaders, type DeviceLabels } from './gateway.js';
-import { createPqTlsClientOptions, PQ_TLS_GROUP, verifyPqSocket } from './pq-tls.js';
+import { PQ_TLS_GROUP } from './pq-tls.js';
 
 export type RemoteEngineTarget =
   | {
@@ -84,6 +84,8 @@ export interface RemoteEngineProxyOptions {
   onStatus?: (update: RemoteEngineProxyStatusUpdate) => void;
   /** Read for every request to a Portato host. */
   getDeviceLabels?: () => DeviceLabels;
+  /** Read for every connection to a Portato host; without it every connection is direct. */
+  getRoute?: () => RemoteRoute | null;
 }
 
 export interface RemoteEngineProxyStartOptions {
@@ -234,11 +236,6 @@ const HOP_BY_HOP_HEADERS = new Set([
   'upgrade',
   'http2-settings',
 ]);
-
-interface VerifiedPqConnection {
-  socket: tls.TLSSocket;
-  pqGroup: string;
-}
 
 interface ActiveUpstreamHandle {
   abort: () => void;
@@ -507,6 +504,9 @@ function parseLiveTurnPayload(value: unknown): RuntimeLiveTurn | null {
     slotReason = null;
   } else if (value.slotReason === 'exclusive') {
     slotReason = 'exclusive';
+  } else if (typeof value.slotReason === 'string') {
+    // Forward-compatible with newer granular slot reasons: degrade unknown strings to null.
+    slotReason = null;
   } else {
     return null;
   }
@@ -896,7 +896,8 @@ function parseErrorMessageFromBody(body: string, fallback: string): string {
   return fallback;
 }
 
-function validateHostAndPort(host: string, port: number): void {
+function validateHostAndPort(host: string, port: number, relayOnlyAllowed = false): void {
+  if (relayOnlyAllowed && host === '' && port === 0) return;
   if (typeof host !== 'string' || host.trim().length === 0) {
     throw new Error('Target host must be a non-empty string');
   }
@@ -1172,99 +1173,6 @@ export function convertRemoteModelsPayload(payload: unknown, hostId: string): De
   return models;
 }
 
-/**
- * Open a post-quantum TLS 1.3 (`X25519MLKEM768`) socket and verify both the
- * negotiated PQ group and the pinned leaf certificate fingerprint BEFORE
- * returning the socket to any HTTP request writer.
- */
-function connectVerifiedPqSocket(
-  host: string,
-  port: number,
-  expectedFingerprint256: string,
-  timeoutMs: number,
-  signal: AbortSignal,
-): Promise<VerifiedPqConnection> {
-  return new Promise<VerifiedPqConnection>((resolve, reject) => {
-    if (signal.aborted) {
-      reject(new Error('Upstream connection aborted'));
-      return;
-    }
-
-    const bareHost = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
-    const socket = tls.connect(
-      createPqTlsClientOptions({
-        host: bareHost,
-        port,
-        expectedFingerprint256,
-      }),
-    );
-
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-
-    const cleanup = (): void => {
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      socket.off('secureConnect', onSecureConnect);
-      socket.off('error', onError);
-      socket.off('close', onClose);
-      signal.removeEventListener('abort', onAbort);
-    };
-
-    const fail = (err: Error): void => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      socket.once('error', () => {
-        // Ignore follow-up socket errors after rejection triggers destroy().
-      });
-      if (!socket.destroyed) {
-        socket.destroy();
-      }
-      reject(err);
-    };
-
-    const onError = (err: Error): void => {
-      fail(err);
-    };
-
-    const onClose = (): void => {
-      fail(new Error('PQ TLS socket closed before handshake completed'));
-    };
-
-    const onAbort = (): void => {
-      fail(new Error('PQ TLS connection aborted'));
-    };
-
-    const onSecureConnect = (): void => {
-      const verification = verifyPqSocket(socket, expectedFingerprint256);
-      if (!verification.ok) {
-        fail(new Error(verification.reason));
-        return;
-      }
-      settled = true;
-      cleanup();
-      socket.setNoDelay(true);
-      socket.setTimeout(0);
-      resolve({ socket, pqGroup: verification.pqGroup });
-    };
-
-    if (timeoutMs > 0) {
-      timer = setTimeout(() => {
-        fail(new Error(`PQ TLS handshake timed out after ${String(timeoutMs)} ms`));
-      }, timeoutMs);
-      timer.unref();
-    }
-
-    socket.once('error', onError);
-    socket.once('close', onClose);
-    socket.once('secureConnect', onSecureConnect);
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
 export function createRemoteEngineProxy(opts: RemoteEngineProxyOptions): RemoteEngineProxy {
   const publishEndpoint: DesktopEndpointPublisher =
     opts.publishEndpoint ?? ((endpoint) => publishDesktopEndpoint(endpoint));
@@ -1283,7 +1191,7 @@ export function createRemoteEngineProxy(opts: RemoteEngineProxyOptions): RemoteE
   let currentMlxBaseUrl: URL | null = null;
 
   if (opts.target.kind === 'portato') {
-    validateHostAndPort(opts.target.host, opts.target.port);
+    validateHostAndPort(opts.target.host, opts.target.port, opts.getRoute !== undefined);
     currentPortatoHost = opts.target.host;
     currentPortatoPort = opts.target.port;
   } else {
@@ -1378,13 +1286,16 @@ export function createRemoteEngineProxy(opts: RemoteEngineProxyOptions): RemoteE
     if (opts.target.kind === 'portato') {
       const targetHost = currentPortatoHost;
       const targetPort = currentPortatoPort;
-      const { socket, pqGroup: negotiatedGroup } = await connectVerifiedPqSocket(
-        targetHost,
-        targetPort,
-        opts.target.certFingerprint256,
-        params.timeoutMs,
-        params.signal,
-      );
+      const { socket, pqGroup: negotiatedGroup } = await dialVerifiedPqTls({
+        host: targetHost,
+        port: targetPort,
+        expectedFingerprint256: opts.target.certFingerprint256,
+        timeoutMs: params.timeoutMs,
+        signal: params.signal,
+        via: opts.getRoute?.() ?? null,
+      });
+      socket.setNoDelay(true);
+      socket.setTimeout(0);
 
       if (params.signal.aborted || stopped) {
         socket.destroy();
@@ -1403,7 +1314,7 @@ export function createRemoteEngineProxy(opts: RemoteEngineProxyOptions): RemoteE
 
       const filteredHeaders = filterRequestHeaders(
         params.headers,
-        formatHostHeader(targetHost, targetPort, 443),
+        hostHeaderFor(targetHost, targetPort, 443),
         deviceAuthHeaders(opts.target.deviceToken, opts.getDeviceLabels?.() ?? null),
       );
 
@@ -2323,7 +2234,7 @@ export function createRemoteEngineProxy(opts: RemoteEngineProxyOptions): RemoteE
     },
 
     updateTargetAddress(host: string, port: number): void {
-      validateHostAndPort(host, port);
+      validateHostAndPort(host, port, opts.target.kind === 'portato' && opts.getRoute !== undefined);
       if (opts.target.kind === 'portato') {
         currentPortatoHost = host;
         currentPortatoPort = port;

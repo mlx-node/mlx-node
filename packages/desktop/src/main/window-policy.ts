@@ -241,6 +241,15 @@ export function webviewPartition(src: string, knownPreview: (id: string) => bool
   }
 }
 
+/**
+ * Whether a guest's subframes run the session's frame preload (`nodeIntegrationInSubFrames`; the guest stays
+ * sandboxed, so no frame gets Node). Web and local pages only: a preview never signs in, and an agent tab's session
+ * has no frame preload.
+ */
+export function webviewFramePreload(partition: string): boolean {
+  return partition === WEB_PARTITION || partition === DEV_PARTITION;
+}
+
 /** A guest may open DevTools unless it is a web page or an agent tab; `debug` is `MLX_DEVTOOLS=1`, which opens them for every page. */
 export function webviewDevTools(partition: string, debug: boolean): boolean {
   return debug || (partition !== WEB_PARTITION && !isAgentPartition(partition));
@@ -302,15 +311,19 @@ export function attachPlan(
   return partition === null ? { kind: 'refuse' } : { kind: 'page', partition };
 }
 
-/** What `will-attach-webview` writes for a plan it keeps: the session (prefs and params both), DevTools, dialogs. */
+/**
+ * What `will-attach-webview` writes for a plan it keeps: the session (prefs and params both), the frame preload in
+ * subframes, DevTools, dialogs.
+ */
 export function applyAttachPlan(
   plan: Exclude<AttachPlan, { kind: 'refuse' }>,
-  prefs: { partition?: string; devTools?: boolean; disableDialogs?: boolean },
+  prefs: { partition?: string; nodeIntegrationInSubFrames?: boolean; devTools?: boolean; disableDialogs?: boolean },
   params: { partition?: string },
   debug: boolean,
 ): void {
   prefs.partition = plan.partition;
   params.partition = plan.partition;
+  prefs.nodeIntegrationInSubFrames = webviewFramePreload(plan.partition);
   prefs.devTools = webviewDevTools(plan.partition, debug);
   if (plan.kind === 'agent') prefs.disableDialogs = true;
 }
@@ -538,6 +551,7 @@ export const WEB_COMMANDS = [
   'address',
   'devtools',
   'toggle-pane',
+  'key-menu',
 ] as const;
 export type WebCommand = (typeof WEB_COMMANDS)[number];
 
@@ -580,6 +594,7 @@ export function webShortcut(input: KeyInput, platform: NodeJS.Platform): WebComm
     if (input.shift) return null;
     if (key === 'i') return 'devtools';
     if (key === 'b') return 'toggle-pane';
+    if (key === 'l') return 'key-menu';
     return null;
   }
   if (command) {

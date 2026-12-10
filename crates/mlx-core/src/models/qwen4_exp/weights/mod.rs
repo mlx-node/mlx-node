@@ -1052,6 +1052,202 @@ impl Drop for MappedFile {
     }
 }
 
+/// Read-only memory-mapped checkpoint shard (`PAGE_READONLY` / `FILE_MAP_READ`).
+///
+/// Unmapped automatically on drop. Safe to share across threads (`Send + Sync`)
+/// because the mapping is strictly read-only and stays live for the lifetime of
+/// its owning `Arc<MappedFile>`.
+#[cfg(windows)]
+mod win_mmap {
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+    use std::ptr::null;
+    use std::sync::OnceLock;
+
+    const PAGE_READONLY: u32 = 0x02;
+    const FILE_MAP_READ: u32 = 0x0004;
+
+    #[repr(C)]
+    struct Win32MemoryRangeEntry {
+        virtual_address: *mut c_void,
+        number_of_bytes: usize,
+    }
+
+    type PrefetchVirtualMemoryFn =
+        unsafe extern "system" fn(*mut c_void, usize, *mut Win32MemoryRangeEntry, u32) -> i32;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileMappingW(
+            hFile: *mut c_void,
+            lpFileMappingAttributes: *const c_void,
+            flProtect: u32,
+            dwMaximumSizeHigh: u32,
+            dwMaximumSizeLow: u32,
+            lpName: *const u16,
+        ) -> *mut c_void;
+        fn MapViewOfFile(
+            hFileMappingObject: *mut c_void,
+            dwDesiredAccess: u32,
+            dwFileOffsetHigh: u32,
+            dwFileOffsetLow: u32,
+            dwNumberOfBytesToMap: usize,
+        ) -> *mut c_void;
+        fn UnmapViewOfFile(lpBaseAddress: *const c_void) -> i32;
+        fn CloseHandle(hObject: *mut c_void) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetModuleHandleA(lpModuleName: *const u8) -> *mut c_void;
+        fn GetProcAddress(hModule: *mut c_void, lpProcName: *const u8) -> *const c_void;
+    }
+
+    fn prefetch_virtual_memory_fn() -> Option<PrefetchVirtualMemoryFn> {
+        static FN: OnceLock<Option<PrefetchVirtualMemoryFn>> = OnceLock::new();
+        *FN.get_or_init(|| {
+            // SAFETY: `kernel32.dll` is always loaded in Win32 processes and
+            // both string literals are NUL-terminated ASCII.
+            unsafe {
+                let hmod = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
+                if hmod.is_null() {
+                    return None;
+                }
+                let proc = GetProcAddress(hmod, c"PrefetchVirtualMemory".as_ptr().cast());
+                if proc.is_null() {
+                    return None;
+                }
+                Some(std::mem::transmute::<*const c_void, PrefetchVirtualMemoryFn>(proc))
+            }
+        })
+    }
+
+    pub struct MappedFile {
+        ptr: *const u8,
+        len: usize,
+        mapping: *mut c_void,
+    }
+
+    // SAFETY: `MappedFile` owns a read-only (`PAGE_READONLY`, `FILE_MAP_READ`)
+    // OS mapping that is never written through `ptr` and is unmapped only in `Drop`.
+    unsafe impl Send for MappedFile {}
+    unsafe impl Sync for MappedFile {}
+
+    impl MappedFile {
+        pub fn open(path: &Path) -> std::io::Result<Option<Self>> {
+            let file = File::open(path)?;
+            let len_u64 = file.metadata()?.len();
+            if len_u64 == 0 {
+                return Ok(None);
+            }
+            let Ok(len) = usize::try_from(len_u64) else {
+                return Ok(None);
+            };
+            let handle = file.as_raw_handle();
+            // SAFETY: `handle` is a valid open read-only file handle; `CreateFileMappingW`
+            // and `MapViewOfFile` map the full file read-only (`PAGE_READONLY` / `FILE_MAP_READ`).
+            let mapping =
+                unsafe { CreateFileMappingW(handle, null(), PAGE_READONLY, 0, 0, null()) };
+            if mapping.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            let ptr = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0) };
+            if ptr.is_null() {
+                let err = std::io::Error::last_os_error();
+                unsafe {
+                    let _ = CloseHandle(mapping);
+                }
+                return Err(err);
+            }
+            Ok(Some(Self {
+                ptr: ptr.cast::<u8>().cast_const(),
+                len,
+                mapping,
+            }))
+        }
+
+        #[inline]
+        #[cfg_attr(not(test), allow(dead_code))]
+        #[allow(clippy::len_without_is_empty)]
+        pub fn len(&self) -> usize {
+            self.len
+        }
+
+        /// Borrow `[offset .. offset + len)` if fully within the mapped file.
+        #[inline]
+        pub fn slice(&self, offset: u64, len: usize) -> Option<&[u8]> {
+            let start = usize::try_from(offset).ok()?;
+            let end = start.checked_add(len)?;
+            if end > self.len {
+                return None;
+            }
+            // SAFETY: `start + len <= self.len`, and `self.ptr` points to a live
+            // read-only mapping of `self.len` bytes for the lifetime of `&self`.
+            Some(unsafe { std::slice::from_raw_parts(self.ptr.add(start), len) })
+        }
+
+        /// No-op on Windows (file-mapping views do not expose `MADV_RANDOM`).
+        #[inline]
+        pub fn advise_random(&self, _offset: u64, _len: usize) {}
+
+        /// Issue non-blocking OS page-in hints via `PrefetchVirtualMemory` for
+        /// byte ranges `[offset .. offset + len)`.
+        pub fn advise_willneed(&self, ranges: &[(u64, usize)]) {
+            if ranges.is_empty() {
+                return;
+            }
+            let Some(prefetch_fn) = prefetch_virtual_memory_fn() else {
+                return;
+            };
+            let base = self.ptr as usize;
+            let mut entries: Vec<Win32MemoryRangeEntry> = Vec::with_capacity(ranges.len());
+            for &(offset, len) in ranges {
+                if len == 0 {
+                    continue;
+                }
+                let Ok(start) = usize::try_from(offset) else {
+                    continue;
+                };
+                if start >= self.len {
+                    continue;
+                }
+                let clamped = len.min(self.len - start);
+                if clamped == 0 {
+                    continue;
+                }
+                entries.push(Win32MemoryRangeEntry {
+                    virtual_address: (base + start) as *mut c_void,
+                    number_of_bytes: clamped,
+                });
+            }
+            if entries.is_empty() {
+                return;
+            }
+            // SAFETY: Every entry points inside `[self.ptr, self.ptr + self.len)` and
+            // `PrefetchVirtualMemory` is a non-mutating OS page-in hint.
+            unsafe {
+                let _ = prefetch_fn(GetCurrentProcess(), entries.len(), entries.as_mut_ptr(), 0);
+            }
+        }
+    }
+
+    impl Drop for MappedFile {
+        fn drop(&mut self) {
+            // SAFETY: `ptr` came from `MapViewOfFile` and `mapping` from `CreateFileMappingW`.
+            unsafe {
+                if !self.ptr.is_null() {
+                    let _ = UnmapViewOfFile(self.ptr.cast::<c_void>());
+                }
+                if !self.mapping.is_null() {
+                    let _ = CloseHandle(self.mapping);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use win_mmap::MappedFile;
+
 /// Bound safetensors shard descriptor retained from `index_safe` so NVFP4 bulk
 /// reads stay pinned to the exact indexed file generation.
 #[derive(Clone)]
@@ -1134,6 +1330,7 @@ pub struct Store {
     pub bytes_read: u64,
     pub peak_cache_bytes: u64,
     pub gguf_source: Option<DirectGgufSource>,
+    safe_identity: Option<String>,
     slot_fill: Option<expert_slots::SlotFill>,
     /// A slot fill whose reads run while the GPU computes the experts that
     /// hold slots; the next slot fill finishes or abandons it.
@@ -1169,12 +1366,13 @@ pub struct Store {
     /// One open descriptor per checkpoint file; row reads `pread` through it.
     files: HashMap<PathBuf, Arc<File>>,
     /// Read-only `mmap` handles for shard file(s) containing demand-fetched PLE
-    /// tables (`per_layer_token_embd.weight`) for zero-syscall row gathers.
-    #[cfg(unix)]
+    /// tables (`per_layer_token_embd.weight` on Unix, safetensors
+    /// `.ple_embedding.ngram_embedding.*` on Unix/Windows) for zero-syscall row gathers.
+    #[cfg(any(unix, windows))]
     pub mapped_files: HashMap<PathBuf, Arc<MappedFile>>,
     /// True once [`Self::map_ple_files`] has run (`Store::open` / `open_metadata`);
     /// false for descriptor-only opens (`Store::open_descriptors`).
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     ple_files_mapped: bool,
     /// Dedicated read-only file descriptors for `pread`-based PLE decode
     /// (opened with `F_RDAHEAD = 0` on macOS so random row reads never trigger
@@ -1226,12 +1424,14 @@ struct SafeDescriptor {
 }
 
 impl Store {
-    /// The digest of every GGUF shard's path, size and mtime; `None` for a
-    /// load that serves no GGUF source.
+    /// The digest of every main checkpoint shard's path, size, and metadata
+    /// (GGUF split set or safetensors shards); `None` if no checkpoint shards
+    /// were indexed.
     pub fn checkpoint_identity(&self) -> Option<&str> {
         self.gguf_source
             .as_ref()
             .map(|source| source.identity.as_str())
+            .or(self.safe_identity.as_deref())
     }
 
     /// Domain separation tag for vision execution precision so Metal BF16
@@ -1566,6 +1766,7 @@ impl Store {
             bytes_read: self.bytes_read,
             peak_cache_bytes: self.peak_cache_bytes,
             gguf_source: self.gguf_source.clone(),
+            safe_identity: self.safe_identity.clone(),
             slot_fill: None,
             pending_fill: None,
             no_fill_ahead: false,
@@ -1578,9 +1779,9 @@ impl Store {
             layer_leases: HashMap::new(),
             expert_fills: HashMap::new(),
             files: HashMap::new(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             mapped_files: self.mapped_files.clone(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             ple_files_mapped: self.ple_files_mapped,
             #[cfg(unix)]
             ple_files: self.ple_files.clone(),
@@ -1617,16 +1818,15 @@ impl Store {
     /// Auxiliary source checkpoints contribute only descriptors, so their
     /// unrelated target tensors must not participate in residency admission.
     pub fn open_metadata(path: &Path, _root: Option<&Path>) -> Result<Self> {
-        #[cfg_attr(not(unix), allow(unused_mut))]
+        #[cfg_attr(not(any(unix, windows)), allow(unused_mut))]
         let mut s = Self::open_descriptors(path)?;
+        #[cfg(any(unix, windows))]
+        s.map_ple_files();
         #[cfg(unix)]
-        {
-            s.map_ple_files();
-            if s.gguf {
-                let root =
-                    _root.map_or_else(|| super::packed_cache::cache_root(path), Path::to_path_buf);
-                super::packed_cache::sweep_old_packs(&root);
-            }
+        if s.gguf {
+            let root =
+                _root.map_or_else(|| super::packed_cache::cache_root(path), Path::to_path_buf);
+            super::packed_cache::sweep_old_packs(&root);
         }
         Ok(s)
     }
@@ -1695,7 +1895,7 @@ impl Store {
         Ok(pool)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn map_ple_files(&mut self) {
         let mut ranges: Vec<(PathBuf, u64, usize)> = Vec::new();
         let table_len = |t: &Tensor| -> usize {
@@ -1706,6 +1906,7 @@ impl Store {
                 .and_then(|b| usize::try_from(b).ok())
                 .unwrap_or(0)
         };
+        #[cfg(unix)]
         if let Some(t) = self.tensors.get("per_layer_token_embd.weight")
             && !t.path.as_os_str().is_empty()
         {
@@ -1773,16 +1974,16 @@ impl Store {
         self.ple_files_mapped = true;
     }
 
-    /// True when every PLE table in this store is served directly via Unix
-    /// `PlePool` / `mmap` (inline `IQ4_NL` / `Q8_0` `per_layer_token_embd.weight`
-    /// or `mmap`-backed FP8/BF16/F16 `.ple_embedding.ngram_embedding.*` shards)
-    /// without populating the decoded-row LRU (`self.cache`).
+    /// True when every PLE table in this store is served directly via
+    /// `PlePool` / `mmap` (inline Unix `IQ4_NL` / `Q8_0` `per_layer_token_embd.weight`
+    /// or Unix/Windows `mmap`-backed FP8/BF16/F16 `.ple_embedding.ngram_embedding.*`
+    /// shards) without populating the decoded-row LRU (`self.cache`).
     pub fn ple_served_inline(&self) -> bool {
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             false
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let file_ok = |path: &Path| -> bool {
                 if self.ple_files_mapped {
@@ -1791,6 +1992,7 @@ impl Store {
                     !path.as_os_str().is_empty()
                 }
             };
+            #[cfg(unix)]
             if let Some(d) = self.tensors.get("per_layer_token_embd.weight") {
                 let block_bytes = match d.encoding {
                     Encoding::Gguf(GgufTensorType::IQ4NL) => 18usize,
@@ -1807,9 +2009,13 @@ impl Store {
                     && row_bytes as usize == (width / 32) * block_bytes
                     && file_ok(&d.path);
             }
+            #[cfg(not(unix))]
+            if self.tensors.contains_key("per_layer_token_embd.weight") {
+                return false;
+            }
             let mut found_safe_ple = false;
             for (name, d) in &self.tensors {
-                if !name.contains(".ple_embedding.ngram_embedding.") {
+                if !name.contains(".ple_embedding.ngram_embedding.") || !name.ends_with(".weight") {
                     continue;
                 }
                 found_safe_ple = true;
@@ -1836,7 +2042,7 @@ impl Store {
         }
     }
 
-    #[cfg(all(any(test, feature = "test-hooks"), unix))]
+    #[cfg(all(any(test, feature = "test-hooks"), any(unix, windows)))]
     pub fn clear_mapped_files_for_test(&mut self) {
         self.mapped_files.clear();
     }
@@ -1931,6 +2137,7 @@ impl Store {
             bytes_read: 0,
             peak_cache_bytes: 0,
             gguf_source: None,
+            safe_identity: None,
             slot_fill: None,
             pending_fill: None,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -1952,9 +2159,9 @@ impl Store {
             #[cfg(any(test, feature = "test-hooks"))]
             expert_fills: HashMap::new(),
             files: HashMap::new(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             mapped_files: HashMap::new(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             ple_files_mapped: false,
             #[cfg(unix)]
             ple_files: HashMap::new(),
@@ -2546,6 +2753,7 @@ impl Store {
             vec![dir.join("model.safetensors")]
         };
         let mut shard_handles: Vec<Nvfp4ShardHandle> = Vec::with_capacity(files.len());
+        let mut shard_identities: Vec<(PathBuf, String)> = Vec::with_capacity(files.len());
         let mut nvfp4_builders: HashMap<usize, LayerBuilder> = HashMap::new();
         for path in files {
             let canon = path.canonicalize().map_err(err)?;
@@ -2564,6 +2772,45 @@ impl Store {
             }
             let mut buf = vec![0; length as usize];
             f.read_exact(&mut buf).map_err(err)?;
+            let data_base = 8u64
+                .checked_add(length)
+                .ok_or_else(|| err("Safetensors header length overflow"))?;
+            // Bind shard identity to actual content (header + payload head/mid/tail
+            // samples + file length) in addition to OS file identity so even a
+            // same-size in-place rewrite with preserved timestamps invalidates the
+            // persistent prefix namespace.
+            let mut shard_hasher = Sha256::new();
+            shard_hasher.update(b"qwen4-safe-shard-v2");
+            shard_hasher.update(file_len.to_le_bytes());
+            shard_hasher.update(length.to_le_bytes());
+            shard_hasher.update(&buf);
+            let payload_len = file_len.saturating_sub(data_base);
+            if payload_len > 0 {
+                const SAMPLE_BYTES: usize = 4096;
+                let mut sample = [0u8; SAMPLE_BYTES];
+                let sample_offsets = [
+                    data_base,
+                    data_base.saturating_add(payload_len / 2),
+                    file_len.saturating_sub(SAMPLE_BYTES as u64).max(data_base),
+                ];
+                for off in sample_offsets {
+                    let take = file_len.saturating_sub(off).min(SAMPLE_BYTES as u64) as usize;
+                    if take > 0 {
+                        f.read_exact_at(&mut sample[..take], off).map_err(err)?;
+                        shard_hasher.update(off.to_le_bytes());
+                        shard_hasher.update(&sample[..take]);
+                    }
+                }
+            }
+            let file_id = source_file_identity_digest(&canon, &meta);
+            shard_hasher.update((file_id.len() as u64).to_le_bytes());
+            shard_hasher.update(file_id.as_bytes());
+            let shard_digest: String = shard_hasher
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            shard_identities.push((canon.clone(), shard_digest));
             let file_idx = u16::try_from(shard_handles.len())
                 .map_err(|_| err("Too many safetensors shards"))?;
             shard_handles.push(Nvfp4ShardHandle {
@@ -2572,9 +2819,6 @@ impl Store {
                 len: file_len,
                 modified: file_modified,
             });
-            let data_base = 8u64
-                .checked_add(length)
-                .ok_or_else(|| err("Safetensors header length overflow"))?;
             let mut de = serde_json::Deserializer::from_slice(&buf);
             let visitor = HeaderVisitor {
                 store: self,
@@ -2618,6 +2862,27 @@ impl Store {
             self.nvfp4_experts = plans;
         }
         self.attach_fp8_luts()?;
+        if !shard_identities.is_empty() {
+            shard_identities.sort_by(|a, b| a.0.cmp(&b.0));
+            shard_identities.dedup_by(|a, b| a.0 == b.0);
+            let mut hasher = Sha256::new();
+            hasher.update(b"qwen4-safe-v1");
+            for (ordinal, (canon, file_id)) in shard_identities.iter().enumerate() {
+                hasher.update((ordinal as u64).to_le_bytes());
+                let path = canon.as_os_str().as_encoded_bytes();
+                hasher.update((path.len() as u64).to_le_bytes());
+                hasher.update(path);
+                hasher.update((file_id.len() as u64).to_le_bytes());
+                hasher.update(file_id.as_bytes());
+            }
+            self.safe_identity = Some(
+                hasher
+                    .finalize()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect(),
+            );
+        }
         Ok(())
     }
 

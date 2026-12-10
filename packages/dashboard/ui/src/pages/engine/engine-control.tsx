@@ -14,7 +14,7 @@ import { fill } from '../../lib/chat-strings';
 import { ENGINE } from '../../lib/engine-strings';
 import { errMessage } from '../../lib/errors';
 import { formatNumber } from '../../lib/format';
-import { useRemoteSnapshot } from '../../lib/remote';
+import { deviceKindNoun, useRemoteSnapshot } from '../../lib/remote';
 import { toast } from '../../lib/toast';
 import type { RuntimeLive, RuntimeProcessLive } from '../../lib/types';
 
@@ -78,7 +78,8 @@ export function useEngineControl(
   /** The answer count when the confirm opened; null while it is closed. */
   const [confirming, setConfirming] = useState<number | null>(null);
   const supervisor = live?.supervisor ?? null;
-  const remoteEngineActive = useRemoteSnapshot()?.active.mode === 'remote-engine';
+  const remote = useRemoteSnapshot();
+  const remoteEngineActive = remote?.active.mode === 'remote-engine';
 
   // The click is done once the state it asked for (or a new start) is on the live channel.
   useEffect(() => {
@@ -122,7 +123,11 @@ export function useEngineControl(
         variant="primary"
         size="sm"
         disabled={remoteEngineActive}
-        title={remoteEngineActive ? WORDS.startDisabledRemoteEngine : undefined}
+        title={
+          remoteEngineActive
+            ? fill(WORDS.startDisabledRemoteEngine, { device: deviceKindNoun(remote?.deviceKind) })
+            : undefined
+        }
         onClick={() => {
           if (!remoteEngineActive) run('start');
         }}

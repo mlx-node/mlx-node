@@ -6506,7 +6506,8 @@ mod tree_verify_tests {
     #[test]
     fn batched_multi_lane_sampled_rows_matches_per_lane_bit_for_bit() {
         use rand::{RngExt, SeedableRng};
-        if !mlx_core::accelerator::metal_ops_available()
+        if !(mlx_core::accelerator::metal_ops_available()
+            || mlx_core::accelerator::cuda_ops_available())
             || !unsafe { mlx_sys::mlx_dflash2_sampled_rows_supported() }
         {
             return;
@@ -6624,6 +6625,7 @@ mod tree_verify_tests {
             ("top_k_filtered", 0.85, 48, 0.92, 0.05),
             ("full_vocab_unfiltered", 1.0, 0, 1.0, 0.0),
             ("full_vocab_top_p_min_p", 0.75, 0, 0.9, 0.04),
+            ("full_vocab_min_p_only", 0.9, 0, 1.0, 0.06),
         ] {
             let params = mlx_core::engine::params::extract_chat_params(
                 &mlx_core::engine::types::ChatConfig {
@@ -6658,7 +6660,7 @@ mod tree_verify_tests {
                 },
             )
             .unwrap()
-            .expect("submit_sampled_rows_batched must take homogeneous Metal wave");
+            .expect("submit_sampled_rows_batched must take homogeneous Metal/CUDA wave");
             let dispatches_after = TEST_SAMPLED_ROWS_BATCHED_DISPATCHES.with(std::cell::Cell::get);
             assert_eq!(
                 dispatches_after,

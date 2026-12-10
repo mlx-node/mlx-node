@@ -55,7 +55,7 @@ function oldestPending(requests: readonly IncomingPairRequest[]): IncomingPairRe
   return oldest;
 }
 
-/** The approved request whose PIN this Mac shows now, with that PIN. */
+/** The approved request whose PIN this device shows now, with that PIN. */
 function boundRequest(requests: readonly IncomingPairRequest[], session: PairingSessionInfo | null): Shown | null {
   const id = session?.requestId ?? null;
   if (session === null || id === null) return null;
@@ -79,7 +79,7 @@ function sameSession(a: PairingSessionInfo | null, b: PairingSessionInfo | null)
   return a.pin === b.pin && a.expiresAt === b.expiresAt && a.shortCode === b.shortCode && a.scope === b.scope;
 }
 
-/** null: the request ended in a way that needs no word here (this Mac denied it or took its PIN back). */
+/** null: the request ended in a way that needs no word here (this device denied it or took its PIN back). */
 function stageOf(request: IncomingPairRequest): Stage | null {
   switch (request.status) {
     case 'pending':
@@ -102,8 +102,8 @@ function endedText(request: IncomingPairRequest): string {
 }
 
 /**
- * Another Mac asks to pair with this one: the question shows on every page, and after Approve the same dialog shows
- * the PIN and verification code to type on that Mac, then the outcome. Requests wait in a queue, oldest first.
+ * Another device asks to pair with this one: the question shows on every page, and after Approve the same dialog shows
+ * the PIN and verification code to type on that device, then the outcome. Requests wait in a queue, oldest first.
  */
 export function PairRequestDialog(): ReactElement | null {
   const remote = useRemoteSnapshot();

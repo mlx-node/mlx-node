@@ -15,7 +15,11 @@ import {
 } from '@mlx-node/server/host/desktop-endpoint';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
-import type { RemoteConnectionStatus, RemoteState } from '../../dashboard/src/remote/types.js';
+import {
+  DEFAULT_CLOUDFLARE_STATE,
+  type RemoteConnectionStatus,
+  type RemoteState,
+} from '../../dashboard/src/remote/types.js';
 import { createRpcClient } from '../../dashboard/src/rpc/client.js';
 import { serveRuntimeOverPort, type RpcRuntime } from '../../dashboard/src/rpc/host.js';
 import { bindEventTargetPort } from '../../dashboard/src/rpc/port.js';
@@ -138,6 +142,7 @@ function makeSampleRemoteState(overrides: Partial<RemoteState> = {}): RemoteStat
   const base: RemoteState = {
     available: true,
     isRemoteSession: true,
+    deviceKind: 'mac',
     host: {
       mode: 'off',
       running: false,
@@ -171,6 +176,7 @@ function makeSampleRemoteState(overrides: Partial<RemoteState> = {}): RemoteStat
     savedHosts: [],
     discovering: false,
     outgoingPair: null,
+    cloudflare: { ...DEFAULT_CLOUDFLARE_STATE },
   };
   return { ...base, ...overrides };
 }
@@ -1383,6 +1389,51 @@ describe('Mode 1: createRemoteControlBridge', () => {
     expect((fsRes as { ok: true; body: { path: string } }).body.path).toBe('/Users/studio/projects');
     expect(studio.receivedCalls.some((c) => c.path === '/api/remote/fs?path=%2FUsers%2Fstudio%2Fprojects')).toBe(true);
     expect(localCallsReceived.some((c) => c.path.startsWith('/api/remote/fs?'))).toBe(false);
+  });
+
+  it('refuses /api/onepassword* in place: no account id or sign-in address reaches the controlled Mac', async () => {
+    const deviceToken = 'onepassword-guard-token';
+    const studio = await createMockStudioRpcServer(deviceToken);
+    const channel = new MessageChannel();
+    cleanups.push(() => {
+      channel.port1.close();
+      channel.port2.close();
+    });
+    const localCalls: ApiCall[] = [];
+    const bridge = createRemoteControlBridge({
+      host: '127.0.0.1',
+      port: studio.port,
+      certFingerprint256: studio.identity.certFingerprint256,
+      deviceToken,
+      rendererPort: bindEventTargetPort(channel.port2),
+      handleLocalRemoteCall: async (call) => {
+        localCalls.push(call);
+        return { ok: true, status: 200, body: {} };
+      },
+      wsOptions: NO_KEEPALIVE,
+    });
+    cleanups.push(() => bridge.stop());
+    const client = createRpcClient(bindEventTargetPort(channel.port1));
+    cleanups.push(() => client.close());
+    await bridge.start();
+
+    const refused = {
+      ok: false,
+      code: 'E_FORBIDDEN',
+      status: 403,
+      message: '1Password can only be set up on the Mac you are using.',
+    };
+    for (const call of [
+      { method: 'GET', path: '/api/onepassword' },
+      { method: 'DELETE', path: '/api/onepassword/accounts/Personal' },
+      { method: 'POST', path: '/api/onepassword/connect', body: { account: 'A1', url: 'my.1password.com' } },
+      { method: 'POST', path: '/api/models/../onepassword/connect', body: { account: 'A1' } },
+    ] as const) {
+      expect(await client.call(call)).toEqual(refused);
+    }
+    expect(await client.call({ method: 'GET', path: '/api/models' })).toMatchObject({ ok: true });
+    expect(studio.receivedCalls.map((c) => c.path)).toEqual(['/api/models']);
+    expect(localCalls).toEqual([]);
   });
 
   it('suppresses remote { type: "remote" } LiveEvents and injects local pushLocalRemoteState() into watchLive', async () => {

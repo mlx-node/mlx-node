@@ -108,6 +108,7 @@ export function asksSentence(interaction: Interaction): string {
     if (interaction.ask === 'act') return BROWSER.ask.status.act;
     return interaction.ask === 'type' ? BROWSER.ask.status.type : GMAIL.webAsk.status;
   }
+  if (interaction.kind === 'login') return fill(CHAT.login.status, { site: interaction.site });
   switch (interaction.access) {
     case 'bash':
       return CHAT.status.asksRun;

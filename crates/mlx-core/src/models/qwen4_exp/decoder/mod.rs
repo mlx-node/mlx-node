@@ -46,7 +46,7 @@ pub use hidden_taps::stream_means;
 pub use hidden_taps::{TappedRows, draft_reads_next_mix};
 #[cfg(any(test, feature = "test-hooks"))]
 pub use lanes::fail_lane_start_after_record;
-pub use lanes::{LANE_ROWS, Lane, VERIFY_LANE_MAX_TOTAL_ROWS, VerifyLane};
+pub use lanes::{LANE_ROWS, Lane, VERIFY_LANE_MAX_TOTAL_ROWS, VerifyLane, VerifyTreeLane};
 pub use prefill::GroupLimit;
 #[allow(unused_imports)]
 pub(super) use prefill::{GroupPass, ResumablePrefill, ResumablePrefillOutcome};
@@ -355,9 +355,10 @@ pub struct DecoderState {
     /// Per-layer pending Metal deferred GDN updates carried across speculative
     /// verify waves so Wave `t+1` folds Wave `t`'s accepted prefix in registers.
     metal_pending_gdn: Vec<Option<MetalPendingGdn>>,
-    /// Per-layer pending CUDA deferred GDN updates preserved if `take_state`
-    /// encounters a settle failure instead of silently dropping uncommitted
-    /// GDN state.
+    /// Per-layer pending CUDA deferred GDN updates carried across speculative
+    /// verify waves and row parking (`take_state` / `restore_state`) so Wave
+    /// `t+1` folds Wave `t`'s accepted branch in registers without synchronous
+    /// `gdn::replay` flushes.
     cuda_pending_gdn: Vec<Option<CudaPendingGdn>>,
 }
 impl DecoderState {
@@ -398,6 +399,10 @@ impl DecoderState {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn set_cancelled(&mut self, cancelled: Option<Arc<AtomicBool>>) {
         self.cancelled = cancelled;
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn has_any_cuda_pending_gdn(&self) -> bool {
+        self.cuda_pending_gdn.iter().any(Option::is_some)
     }
 }
 pub struct Decoder {
@@ -587,6 +592,8 @@ pub struct Decoder {
     /// Multi-lane batched speculative verify waves that ran (`verify_lanes`).
     #[cfg(any(test, feature = "test-hooks"))]
     pub verify_lane_waves: u64,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub verify_lane_tree_waves: u64,
     /// When set, every one-token pass pushes (layer, residual stream after
     /// the layer), the tentative pass and its replay alike.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -847,6 +854,8 @@ impl Decoder {
             #[cfg(any(test, feature = "test-hooks"))]
             verify_lane_waves: 0,
             #[cfg(any(test, feature = "test-hooks"))]
+            verify_lane_tree_waves: 0,
+            #[cfg(any(test, feature = "test-hooks"))]
             layer_outputs: None,
             #[cfg(any(test, feature = "test-hooks"))]
             pass_outputs: None,
@@ -971,6 +980,11 @@ impl Decoder {
             .get(layer)
             .is_some_and(Option::is_some)
     }
+    /// Whether any layer currently holds an unsettled CUDA deferred GDN entry.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn has_any_cuda_pending_gdn(&self) -> bool {
+        self.cuda_pending_gdn.iter().any(Option::is_some)
+    }
     /// Test-only helper to arm a pending Metal GDN entry on `layer` so tests can
     /// verify `commit_mtp` failure preservation and `keep == 0` clearing.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -1062,13 +1076,13 @@ impl Decoder {
                 "failed to flush pending Metal tree commit in take_state"
             );
         }
-        if let Err(err) = self.settle_cuda_pending_gdn() {
-            tracing::warn!(
-                target: "mlx_core::qwen4_exp",
-                error = %err,
-                "failed to settle pending CUDA deferred GDN state in take_state; preserving pending updates on DecoderState"
-            );
-        }
+        // Preserve `cuda_pending_gdn` on `DecoderState` (mirroring
+        // `metal_pending_gdn`) so parking/switching multi-lane VerifyTree rows
+        // never triggers synchronous `gdn::replay` flushes; non-deferred entry
+        // points (`step`, `prefill`, `cell`, `lanes_step`, `verify_lanes`,
+        // `scheduled_*`, `finalize_paged_turn`, etc.) settle on entry while
+        // `verify_lanes_tree_deferred` and `verify_tree_deferred` fold it
+        // in-register on the next wave.
         let state = DecoderState {
             caches: std::mem::take(&mut self.caches),
             history: std::mem::take(&mut self.history),
@@ -1204,7 +1218,11 @@ impl Decoder {
             // the lazy graph without blocking the CPU or draining the GPU.
             // Disk serialization (`to_int8`/`to_uint16_native`/`to_float32`)
             // and off-Metal fallback synchronize when needed.
-            MxArray::flush_graph_barrier_with_context(&arrays, "qwen4::prefix_cell::quantize")?;
+            if super::cuda_qwen4_fast_enabled() {
+                MxArray::async_eval_arrays_with_context(&arrays, "qwen4::prefix_cell::quantize")?;
+            } else {
+                MxArray::flush_graph_barrier_with_context(&arrays, "qwen4::prefix_cell::quantize")?;
+            }
         }
         Ok(Some(cell))
     }
@@ -2895,7 +2913,7 @@ impl Decoder {
         let main = self.gguf();
         let c = self.config.clone();
         let has_nvfp4 = self.weights.nvfp4_bank(i).is_some();
-        if main || (super::cuda_qwen4_fast_enabled() && has_nvfp4 && (2..=16).contains(&rows)) {
+        if main || (super::cuda_qwen4_fast_enabled() && has_nvfp4 && (2..=32).contains(&rows)) {
             let fused_routes = if main {
                 self.metal_fused_router(x, i)?
             } else {
@@ -2909,7 +2927,7 @@ impl Decoder {
                     &format!("layers.{i}.mlp.gate.weight"),
                     &format!("blk.{i}.ffn_gate_inp.weight"),
                 )?;
-                if super::cuda_qwen4_fast_enabled() && (2..=16).contains(&rows) {
+                if super::cuda_qwen4_fast_enabled() && (2..=32).contains(&rows) {
                     let (selected, scores) =
                         if let Some(routes) =
                             crate::kernels::qwen4::router_topk_cuda(&logits, c.num_experts_per_tok)?

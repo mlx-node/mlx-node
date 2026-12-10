@@ -4716,3 +4716,79 @@ fn configure_target_contract_inherits_omitted_softcap_and_rejects_qwen_final_nor
     final_tap.config.target_layers = vec![0, 5];
     assert!(final_tap.validate_target(inkling_like).is_err());
 }
+
+#[test]
+fn propose_tree_lattice_batched_matches_solo_across_lanes() {
+    let mut model = three_layer_tiny_draft();
+    model.config.sliding_window = 64;
+    model.config.block_size = 7;
+    model.config.selector_top_k = 16;
+    model.selector.top_k = 16;
+
+    let mut embedding = Embedding::new(32, 64).unwrap();
+    embedding
+        .load_weight(&MxArray::random_normal(&[32, 64], 0.0, 0.5, Some(DType::BFloat16)).unwrap())
+        .unwrap();
+
+    let lens = [4usize, 10usize, 16usize];
+    let anchors = [3u32, 9u32, 15u32];
+    let mut batch_ctxs = Vec::with_capacity(lens.len());
+    let mut solo_ctxs = Vec::with_capacity(lens.len());
+    for (lane_i, &len) in lens.iter().enumerate() {
+        let fused =
+            MxArray::random_normal(&[1, len as i64, 64], 0.0, 1.0, Some(DType::BFloat16)).unwrap();
+        let toks: Vec<u32> = (0..len)
+            .map(|t| 1 + ((t + lane_i * 5) % 20) as u32)
+            .collect();
+        let mut c_b = super::DFlash2ContextCache::new(&model.config);
+        let mut c_s = super::DFlash2ContextCache::new(&model.config);
+        c_b.append(&model, &fused, 0, &toks).unwrap();
+        c_s.append(&model, &fused, 0, &toks).unwrap();
+        c_b.eval().unwrap();
+        c_s.eval().unwrap();
+        batch_ctxs.push(c_b);
+        solo_ctxs.push(c_s);
+    }
+
+    let mut view = super::DenseTargetView {
+        embedding: &embedding,
+        lm_head: None,
+    };
+
+    // Compare `propose_tree_lattice_batched` against per-lane solo `propose_tree_lattice_arrays_embedded`.
+    let mut ctx_refs: Vec<&mut super::DFlash2ContextCache> = batch_ctxs.iter_mut().collect();
+    let batched_lattices =
+        model.propose_tree_lattice_batched(&mut view, &mut ctx_refs, &anchors, 7);
+    assert_eq!(batched_lattices.len(), lens.len());
+
+    for (i, (batched_res, (solo_ctx, &anchor))) in batched_lattices
+        .into_iter()
+        .zip(solo_ctxs.iter_mut().zip(anchors.iter()))
+        .enumerate()
+    {
+        let got = batched_res.unwrap_or_else(|e| panic!("batched lane {i} failed: {e}"));
+        let (solo_cands, solo_scores) = model
+            .propose_tree_lattice_arrays_embedded(&mut view, solo_ctx, anchor, 7)
+            .unwrap();
+        let want = model
+            .lattice_from_arrays(&solo_cands, &solo_scores, 7)
+            .unwrap();
+        assert_eq!(got.slots, want.slots, "lane {i} lattice slots mismatch");
+        assert_eq!(got.top_k, want.top_k, "lane {i} lattice top_k mismatch");
+        assert_eq!(got.ids, want.ids, "lane {i} candidate ids mismatch");
+        assert_eq!(
+            got.top_candidate, want.top_candidate,
+            "lane {i} top_candidate path mismatch"
+        );
+        let max_prob_diff = got
+            .probs
+            .iter()
+            .zip(want.probs.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_prob_diff <= 1e-2,
+            "lane {i} lattice prob max_diff={max_prob_diff} > 1e-2"
+        );
+    }
+}

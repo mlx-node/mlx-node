@@ -1784,6 +1784,155 @@ fn qwen4_ple_gate_conv_tree_parity() {
     }
 }
 
+/// Regression test (Finding 1): calling `mlx_cuda_release_static_workspaces()`
+/// (or `synchronize_and_clear_cache()`) while PLE / static-workspace CUDA
+/// kernels are still in flight must NOT free or corrupt the workspace buffers
+/// backing those kernels, AND once all streams drain, `get_active_memory()`
+/// must drop back to 0.
+#[test]
+fn cuda_static_workspace_release_concurrent_inflight_safe_and_drains_to_zero() {
+    if !cuda_available() {
+        return;
+    }
+    const H: usize = 2560;
+    const HC: usize = 4;
+    const W: usize = H * HC;
+    const KEEP: usize = 9;
+    const T: usize = 128;
+    const EPS: f32 = 1e-6;
+
+    // Drain prior test residue so we can measure exact active memory return to 0.
+    mlx_core::array::synchronize_and_clear_cache();
+    let baseline_active = mlx_core::array::get_active_memory();
+
+    {
+        let mut rng = Rng::new(0x51A7_1C01);
+        let wk: Vec<f32> = (0..W).map(|_| rng.uniform(0.5, 1.5)).collect();
+        let wq: Vec<f32> = (0..W).map(|_| rng.uniform(0.5, 1.5)).collect();
+        let wc: Vec<f32> = (0..W).map(|_| rng.uniform(0.5, 1.5)).collect();
+        let cw: Vec<f32> = (0..W * 4).map(|_| rng.uniform(-0.4, 0.4)).collect();
+        let x_v: Vec<f32> = (0..T * W)
+            .map(|_| f32_round_bf16(rng.uniform(-1.5, 1.5)))
+            .collect();
+        let k_v: Vec<f32> = (0..T * W)
+            .map(|_| f32_round_bf16(rng.uniform(-1.5, 1.5)))
+            .collect();
+        let v_v: Vec<f32> = (0..T * H)
+            .map(|_| f32_round_bf16(rng.uniform(-1.5, 1.5)))
+            .collect();
+        let h_v: Vec<f32> = (0..KEEP * W)
+            .map(|_| f32_round_bf16(rng.uniform(-1.5, 1.5)))
+            .collect();
+
+        let wk_f32 = MxArray::from_float32(&wk, &[W as i64]).unwrap();
+        let wq_f32 = MxArray::from_float32(&wq, &[W as i64]).unwrap();
+        let wc_f32 = MxArray::from_float32(&wc, &[W as i64]).unwrap();
+        let cw_f32 = MxArray::from_float32(&cw, &[W as i64, 1, 4]).unwrap();
+        let x_arr = bf16_array(&x_v, &[1, T as i64, W as i64]);
+        let k_arr = bf16_array(&k_v, &[1, T as i64, W as i64]);
+        let v_arr = bf16_array(&v_v, &[1, T as i64, H as i64]);
+        let h_arr = bf16_array(&h_v, &[KEEP as i64, W as i64]);
+
+        // Clean reference bits before any concurrent workspace release.
+        let (ref_x, ref_h) = ple_gate_conv_cuda(
+            &x_arr,
+            &k_arr,
+            &v_arr,
+            &wk_f32,
+            &wq_f32,
+            &wc_f32,
+            &cw_f32,
+            Some(&h_arr),
+            EPS,
+            0.0,
+            true,
+        )
+        .unwrap()
+        .expect("ple reference admitted");
+        let ref_x_bits = ref_x.to_uint16_native().unwrap();
+        let ref_h_bits = ref_h.to_uint16_native().unwrap();
+        drop((ref_x, ref_h));
+
+        // Spawn a concurrent releaser thread that continuously invokes
+        // `mlx_cuda_release_static_workspaces()` while PLE kernels are queued
+        // asynchronously and immediately followed by same-size allocations
+        // (which would overwrite prematurely freed workspace slabs if
+        // `encoder.add_temporary(...)` were missing).
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = std::sync::Arc::clone(&stop);
+        let releaser = std::thread::spawn(move || {
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                unsafe {
+                    mlx_sys::mlx_cuda_release_static_workspaces();
+                }
+                std::thread::yield_now();
+            }
+        });
+
+        let mut pending = Vec::with_capacity(16);
+        let mut poison_bufs = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let (out_x, out_h) = ple_gate_conv_cuda(
+                &x_arr,
+                &k_arr,
+                &v_arr,
+                &wk_f32,
+                &wq_f32,
+                &wc_f32,
+                &cw_f32,
+                Some(&h_arr),
+                EPS,
+                0.0,
+                true,
+            )
+            .unwrap()
+            .expect("ple inflight admitted");
+            // Queue asynchronously without synchronizing.
+            MxArray::async_eval_arrays_with_context(&[&out_x, &out_h], "ple_ws_race_test").unwrap();
+            // Explicitly trigger static workspace release while GPU work is in flight,
+            // then allocate and fill a same-sized tensor to clobber any prematurely freed slab.
+            unsafe {
+                mlx_sys::mlx_cuda_release_static_workspaces();
+            }
+            let poison = MxArray::full(
+                &[T as i64, W as i64],
+                napi::Either::A(-7.5),
+                Some(DType::BFloat16),
+            )
+            .unwrap();
+            MxArray::async_eval_arrays_with_context(&[&poison], "ple_ws_poison").unwrap();
+            pending.push((out_x, out_h));
+            poison_bufs.push(poison);
+        }
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        releaser.join().unwrap();
+
+        for (idx, (out_x, out_h)) in pending.into_iter().enumerate() {
+            assert_eq!(
+                out_x.to_uint16_native().unwrap(),
+                ref_x_bits,
+                "in-flight PLE output {idx} corrupted by concurrent static workspace release"
+            );
+            assert_eq!(
+                out_h.to_uint16_native().unwrap(),
+                ref_h_bits,
+                "in-flight PLE history {idx} corrupted by concurrent static workspace release"
+            );
+        }
+        drop(poison_bufs);
+    }
+
+    // Once all arrays are dropped and streams drain via `synchronize_and_clear_cache()`,
+    // static workspaces must be released so active memory returns to baseline (0).
+    mlx_core::array::synchronize_and_clear_cache();
+    let after_active = mlx_core::array::get_active_memory();
+    assert_eq!(
+        after_active, baseline_active,
+        "active_memory must return to baseline ({baseline_active}) after drain, got {after_active}"
+    );
+}
+
 // =========================================================================
 // 6. GDN with `sigmoid_gate=true` + FP32 `norm_w` + FP32 `beta`
 //    (fused_step, deferred, tree, prefill_chain_gated, replay)
@@ -2903,9 +3052,9 @@ fn qwen4_35b_mhc_h2048_q8_and_bf16_parity() {
                 ref_inj_q8[t * HC + s] = f32_round_bf16(f32_round_bf16(sigmoid_f32(scv)) * 2.0);
             }
         }
-        // `M > 16` takes the symmetric INT8-TC `qwen4_hc_down_act_prefill` kernel
-        // (~0.6% activation-quant error), while `M <= 16` stays on exact BF16 MMA.
-        let (down_atol, down_rtol) = if m > 16 { (0.15, 2e-2) } else { (5e-2, 5e-3) };
+        // `M > 64` takes the symmetric INT8-TC `qwen4_hc_down_act_prefill` kernel
+        // (~0.6% activation-quant error), while `M <= 64` stays on exact BF16 MMA.
+        let (down_atol, down_rtol) = if m > 64 { (0.15, 2e-2) } else { (5e-2, 5e-3) };
         assert_close(
             &format!("h2048 Q8 hc_down_act(M={m}) down"),
             &read_bf16_f32(&got_down_q8),
@@ -3041,6 +3190,250 @@ fn qwen4_35b_mhc_h2048_q8_and_bf16_parity() {
             4e-2,
             4e-3,
         );
+    }
+}
+
+/// Multi-lane VerifyTree (`M in 17..=32`) parity test for `Qwen4HcDownActCuda`
+/// (BF16 + Q8_0 across inject modes) and `Qwen4HcUpMixCuda` (BF16 + Q8_0) for
+/// both geometries `(H=2048, R=256)` and `(H=2560, R=320)`, verifying non-multiple-of-16
+/// `grid_y = (M + 15) / 16` tiles (`M = 17, 24, 31, 32`) have exact parity with
+/// zero OOB reads/writes.
+#[test]
+fn qwen4_mhc_multi_lane_m17_32_parity() {
+    if !cuda_available() {
+        return;
+    }
+    const HC: usize = 4;
+    let mut rng = Rng::new(0x4D48_C173);
+
+    for (h_dim, rank) in [(2048usize, 256usize), (2560usize, 320usize)] {
+        let w_dim = h_dim * HC;
+        let (wd, sd, bd, wd_f) = build_affine_bank(&mut rng, 8, 1, rank, w_dim, false);
+        let (wi_q8, si_q8, bi_q8, wi_q8_f) = build_affine_bank(&mut rng, 8, 1, HC, w_dim, false);
+        let (wu, su, bu, wu_f) = build_affine_bank(&mut rng, 8, 1, w_dim, rank, false);
+
+        let wd_bf_vals: Vec<f32> = (0..rank * w_dim)
+            .map(|_| f32_round_bf16(rng.uniform(-0.04, 0.04)))
+            .collect();
+        let wd_bf_arr = bf16_array(&wd_bf_vals, &[rank as i64, w_dim as i64]);
+
+        let wu_bf_vals: Vec<f32> = (0..w_dim * rank)
+            .map(|_| f32_round_bf16(rng.uniform(-0.08, 0.08)))
+            .collect();
+        let wu_bf_arr = bf16_array(&wu_bf_vals, &[w_dim as i64, rank as i64]);
+
+        let wi_bf_vals: Vec<f32> = (0..HC * w_dim)
+            .map(|_| f32_round_bf16(rng.uniform(-0.05, 0.05)))
+            .collect();
+        let wi_bf_arr = bf16_array(&wi_bf_vals, &[HC as i64, w_dim as i64]);
+        let wi_f32_arr = MxArray::from_float32(&wi_bf_vals, &[HC as i64, w_dim as i64]).unwrap();
+
+        for m in [17usize, 24, 31, 32] {
+            let norm_vals: Vec<f32> = (0..m * w_dim)
+                .map(|_| f32_round_bf16(rng.uniform(-1.2, 1.2)))
+                .collect();
+            let norm_in = bf16_array(&norm_vals, &[1, m as i64, w_dim as i64]);
+
+            // 1. Q8_0 hc_down_act (Q8_0Bias + None + DenseBf16) -> MMA grid_y = 2
+            let (got_down_q8, got_inj_q8) = hc_down_act_cuda(
+                &norm_in,
+                &wd,
+                &sd,
+                &bd,
+                Qwen4HcInjectWeight::Q8_0Bias {
+                    weight: &wi_q8,
+                    scales: &si_q8,
+                    biases: &bi_q8,
+                },
+            )
+            .unwrap()
+            .expect("Q8 hc_down_act(M=17..32) admitted");
+            let (got_down_q8_none, got_inj_q8_none) =
+                hc_down_act_cuda(&norm_in, &wd, &sd, &bd, Qwen4HcInjectWeight::None)
+                    .unwrap()
+                    .expect("Q8 hc_down_act(None, M=17..32) admitted");
+            assert!(got_inj_q8_none.is_none());
+
+            let mut ref_down_q8 = vec![0.0f32; m * rank];
+            let mut ref_inj_q8 = vec![0.0f32; m * HC];
+            for t in 0..m {
+                let row = &norm_vals[t * w_dim..(t + 1) * w_dim];
+                for n in 0..rank {
+                    let mut acc = 0.0f64;
+                    let wr = &wd_f[n * w_dim..(n + 1) * w_dim];
+                    for c in 0..w_dim {
+                        acc += (row[c] as f64) * (wr[c] as f64);
+                    }
+                    let scv = f32_round_bf16(f32_round_bf16(acc as f32) * 0.25);
+                    ref_down_q8[t * rank + n] = silu_bf16(scv);
+                }
+                for s in 0..HC {
+                    let mut acc = 0.0f64;
+                    let wr = &wi_q8_f[s * w_dim..(s + 1) * w_dim];
+                    for c in 0..w_dim {
+                        acc += (row[c] as f64) * (wr[c] as f64);
+                    }
+                    let scv = f32_round_bf16(f32_round_bf16(acc as f32) * 0.25);
+                    ref_inj_q8[t * HC + s] = f32_round_bf16(f32_round_bf16(sigmoid_f32(scv)) * 2.0);
+                }
+            }
+            assert_close(
+                &format!("mhc H={h_dim} Q8 down(M={m}, Q8_0Bias)"),
+                &read_bf16_f32(&got_down_q8),
+                &ref_down_q8,
+                5e-2,
+                5e-3,
+            );
+            assert_close(
+                &format!("mhc H={h_dim} Q8 down(M={m}, None)"),
+                &read_bf16_f32(&got_down_q8_none),
+                &ref_down_q8,
+                5e-2,
+                5e-3,
+            );
+            assert_close(
+                &format!("mhc H={h_dim} Q8 inj(M={m}, Q8_0Bias)"),
+                &read_bf16_f32(got_inj_q8.as_ref().unwrap()),
+                &ref_inj_q8,
+                5e-2,
+                5e-3,
+            );
+
+            // 2. Q8_0 hc_up_mix
+            let down_in_q8 = bf16_array(&ref_down_q8, &[1, m as i64, rank as i64]);
+            let got_mix_q8 = hc_up_mix_cuda(&down_in_q8, &norm_in, &wu, &su, &bu)
+                .unwrap()
+                .expect("Q8 hc_up_mix(M=17..32) admitted");
+            let mut ref_mix_q8 = vec![0.0f32; m * h_dim];
+            for t in 0..m {
+                let drow = &ref_down_q8[t * rank..(t + 1) * rank];
+                for h in 0..h_dim {
+                    let mut sum4 = 0.0f32;
+                    for s in 0..HC {
+                        let row_idx = s * h_dim + h;
+                        let mut acc = 0.0f64;
+                        let wr = &wu_f[row_idx * rank..(row_idx + 1) * rank];
+                        for c in 0..rank {
+                            acc += (drow[c] as f64) * (wr[c] as f64);
+                        }
+                        let sig = f32_round_bf16(sigmoid_f32(f32_round_bf16(acc as f32)));
+                        sum4 += f32_round_bf16(sig * norm_vals[t * w_dim + row_idx]);
+                    }
+                    ref_mix_q8[t * h_dim + h] = f32_round_bf16(0.25 * sum4);
+                }
+            }
+            assert_close(
+                &format!("mhc H={h_dim} Q8 up_mix(M={m})"),
+                &read_bf16_f32(&got_mix_q8),
+                &ref_mix_q8,
+                5e-2,
+                5e-3,
+            );
+
+            // 3. BF16 hc_down_act (DenseBf16 + DenseFp32 + None) -> MMA grid_y = 2
+            let (got_down_bf, got_inj_bf) = hc_down_act_bf16_cuda(
+                &norm_in,
+                &wd_bf_arr,
+                Qwen4HcInjectWeight::DenseBf16(&wi_bf_arr),
+            )
+            .unwrap()
+            .expect("BF16 hc_down_act(DenseBf16, M=17..32) admitted");
+            let (got_down_bf_none, got_inj_bf_none) =
+                hc_down_act_bf16_cuda(&norm_in, &wd_bf_arr, Qwen4HcInjectWeight::None)
+                    .unwrap()
+                    .expect("BF16 hc_down_act(None, M=17..32) admitted");
+            assert!(got_inj_bf_none.is_none());
+            let (_, got_inj_bf_f32) = hc_down_act_bf16_cuda(
+                &norm_in,
+                &wd_bf_arr,
+                Qwen4HcInjectWeight::DenseFp32(&wi_f32_arr),
+            )
+            .unwrap()
+            .expect("BF16 hc_down_act(DenseFp32, M=17..32) admitted");
+
+            let mut ref_down_bf = vec![0.0f32; m * rank];
+            let mut ref_inj_bf = vec![0.0f32; m * HC];
+            for t in 0..m {
+                let row = &norm_vals[t * w_dim..(t + 1) * w_dim];
+                for n in 0..rank {
+                    let mut acc = 0.0f64;
+                    let wr = &wd_bf_vals[n * w_dim..(n + 1) * w_dim];
+                    for c in 0..w_dim {
+                        acc += (row[c] as f64) * (wr[c] as f64);
+                    }
+                    let scv = f32_round_bf16(f32_round_bf16(acc as f32) * 0.25);
+                    ref_down_bf[t * rank + n] = silu_bf16(scv);
+                }
+                for s in 0..HC {
+                    let mut acc = 0.0f64;
+                    let wr = &wi_bf_vals[s * w_dim..(s + 1) * w_dim];
+                    for c in 0..w_dim {
+                        acc += (row[c] as f64) * (wr[c] as f64);
+                    }
+                    let scv = f32_round_bf16(f32_round_bf16(acc as f32) * 0.25);
+                    ref_inj_bf[t * HC + s] = f32_round_bf16(f32_round_bf16(sigmoid_f32(scv)) * 2.0);
+                }
+            }
+            assert_close(
+                &format!("mhc H={h_dim} BF16 down(M={m}, DenseBf16)"),
+                &read_bf16_f32(&got_down_bf),
+                &ref_down_bf,
+                4e-2,
+                4e-3,
+            );
+            assert_close(
+                &format!("mhc H={h_dim} BF16 down(M={m}, None)"),
+                &read_bf16_f32(&got_down_bf_none),
+                &ref_down_bf,
+                4e-2,
+                4e-3,
+            );
+            assert_close(
+                &format!("mhc H={h_dim} BF16 inj(M={m}, DenseBf16)"),
+                &read_bf16_f32(got_inj_bf.as_ref().unwrap()),
+                &ref_inj_bf,
+                4e-2,
+                4e-3,
+            );
+            assert_close(
+                &format!("mhc H={h_dim} BF16 inj(M={m}, DenseFp32)"),
+                &read_bf16_f32(got_inj_bf_f32.as_ref().unwrap()),
+                &ref_inj_bf,
+                4e-2,
+                4e-3,
+            );
+
+            // 4. BF16 hc_up_mix -> MMA grid_y = 2
+            let down_in_bf = bf16_array(&ref_down_bf, &[1, m as i64, rank as i64]);
+            let got_mix_bf = hc_up_mix_bf16_cuda(&down_in_bf, &norm_in, &wu_bf_arr)
+                .unwrap()
+                .expect("BF16 hc_up_mix(M=17..32) admitted");
+            let mut ref_mix_bf = vec![0.0f32; m * h_dim];
+            for t in 0..m {
+                let drow = &ref_down_bf[t * rank..(t + 1) * rank];
+                for h in 0..h_dim {
+                    let mut sum4 = 0.0f32;
+                    for s in 0..HC {
+                        let row_idx = s * h_dim + h;
+                        let mut acc = 0.0f64;
+                        let wr = &wu_bf_vals[row_idx * rank..(row_idx + 1) * rank];
+                        for c in 0..rank {
+                            acc += (drow[c] as f64) * (wr[c] as f64);
+                        }
+                        let sig = f32_round_bf16(sigmoid_f32(f32_round_bf16(acc as f32)));
+                        sum4 += f32_round_bf16(sig * norm_vals[t * w_dim + row_idx]);
+                    }
+                    ref_mix_bf[t * h_dim + h] = f32_round_bf16(0.25 * sum4);
+                }
+            }
+            assert_close(
+                &format!("mhc H={h_dim} BF16 up_mix(M={m})"),
+                &read_bf16_f32(&got_mix_bf),
+                &ref_mix_bf,
+                4e-2,
+                4e-3,
+            );
+        }
     }
 }
 
@@ -5168,6 +5561,522 @@ fn qwen4_35b_q6k_moe_all_regimes_parity() {
                 0.15,
                 0.025,
             );
+        }
+    }
+}
+
+#[test]
+fn test_paged_qsa_attention_batch_lanes_tree_cuda_parity_and_isolation() {
+    if !cuda_available() {
+        eprintln!(
+            "skipping test_paged_qsa_attention_batch_lanes_tree_cuda_parity_and_isolation: no CUDA GPU"
+        );
+        return;
+    }
+    use mlx_core::kernels::qwen4::cuda::{
+        PagedQsaTreeExtra, paged_qsa_attention_batch_lanes_tree_cuda,
+    };
+
+    const HKV: usize = 2;
+    const HQ: usize = 8;
+    const D: usize = 256;
+    const PAGE: usize = 32;
+    const ID: usize = 128;
+    const IH: usize = 4;
+    let scale = (D as f32).powf(-0.5);
+
+    struct LaneSpec {
+        base: usize,
+        tree_len: usize,
+        parents: Vec<i32>,
+        pages: Vec<i32>,
+    }
+
+    let make_tree_masks = |parents: &[i32]| -> Vec<u32> {
+        let t = parents.len();
+        let mut masks = vec![0u32; t];
+        for (i, slot) in masks.iter_mut().enumerate() {
+            let mut m = 0u32;
+            let mut cur = i as i32;
+            while cur >= 0 {
+                m |= 1u32 << (cur as usize);
+                cur = parents[cur as usize];
+            }
+            *slot = m;
+        }
+        masks
+    };
+
+    let make_depths = |parents: &[i32]| -> Vec<usize> {
+        let t = parents.len();
+        let mut d = vec![0usize; t];
+        for i in 1..t {
+            d[i] = d[parents[i] as usize] + 1;
+        }
+        d
+    };
+
+    let mut rng = Rng::new(0x74EE_1A4E);
+    const POOL_PAGES: usize = 16;
+    let k_pool_vals: Vec<f32> = (0..POOL_PAGES * HKV * PAGE * D)
+        .map(|_| f32_round_bf16(rng.uniform(-0.6, 0.6)))
+        .collect();
+    let v_pool_vals: Vec<f32> = (0..POOL_PAGES * HKV * PAGE * D)
+        .map(|_| f32_round_bf16(rng.uniform(-0.6, 0.6)))
+        .collect();
+    let idx_pool_vals: Vec<f32> = (0..POOL_PAGES * 8 * ID)
+        .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+        .collect();
+    let k_pool = bf16_array(
+        &k_pool_vals,
+        &[POOL_PAGES as i64, HKV as i64, PAGE as i64, D as i64],
+    );
+    let v_pool = bf16_array(
+        &v_pool_vals,
+        &[POOL_PAGES as i64, HKV as i64, PAGE as i64, D as i64],
+    );
+    let idx_pool = bf16_array(&idx_pool_vals, &[POOL_PAGES as i64, 8, ID as i64]);
+
+    // -------------------------------------------------------------------------
+    // Case 1: 4-lane dense tree (heterogeneous [12, 10, 6, 4], T_tot = 32)
+    // Also poisons high bits >= lane_tree_len[l] in tree_mask to verify strict
+    // per-lane bounds enforcement!
+    // -------------------------------------------------------------------------
+    {
+        let lanes = [
+            LaneSpec {
+                base: 19,
+                tree_len: 12,
+                parents: vec![-1, 0, 1, 2, 0, 4, 5, 1, 7, 2, 9, 4],
+                pages: vec![0],
+            },
+            LaneSpec {
+                base: 22,
+                tree_len: 10,
+                parents: vec![-1, 0, 1, 2, 3, 0, 5, 6, 1, 8],
+                pages: vec![1],
+            },
+            LaneSpec {
+                base: 26,
+                tree_len: 6,
+                parents: vec![-1, 0, 1, 0, 3, 4],
+                pages: vec![2],
+            },
+            LaneSpec {
+                base: 11,
+                tree_len: 4,
+                parents: vec![-1, 0, 1, 0],
+                pages: vec![3],
+            },
+        ];
+        let num_lanes = lanes.len();
+        let t_tot: usize = lanes.iter().map(|l| l.tree_len).sum();
+        assert_eq!(t_tot, 32);
+
+        let q_vals: Vec<f32> = (0..HQ * t_tot * D)
+            .map(|_| f32_round_bf16(rng.uniform(-0.6, 0.6)))
+            .collect();
+        let q_all = bf16_array(&q_vals, &[1, HQ as i64, t_tot as i64, D as i64]);
+
+        let max_pages = 1usize;
+        let mut bt_flat = vec![-1i32; num_lanes * max_pages];
+        let mut r2l = Vec::with_capacity(t_tot);
+        let mut qends = Vec::with_capacity(t_tot);
+        let mut lane_nb = Vec::with_capacity(num_lanes);
+        let mut lane_tbase = Vec::with_capacity(num_lanes);
+        let mut lane_tlen = Vec::with_capacity(num_lanes);
+        let mut tmasks_poisoned = Vec::with_capacity(t_tot);
+
+        for (l, spec) in lanes.iter().enumerate() {
+            bt_flat[l] = spec.pages[0];
+            lane_nb.push((spec.base / 4) as i32);
+            lane_tbase.push(spec.base as i32);
+            lane_tlen.push(spec.tree_len as i32);
+            let poison_bits = if spec.tree_len < 32 {
+                !((1u32 << spec.tree_len) - 1u32)
+            } else {
+                0u32
+            };
+            for m in make_tree_masks(&spec.parents) {
+                r2l.push(l as i32);
+                qends.push((spec.base + spec.tree_len) as i32);
+                tmasks_poisoned.push(m | poison_bits);
+            }
+        }
+
+        let bt_arr = MxArray::from_int32(&bt_flat, &[num_lanes as i64, max_pages as i64]).unwrap();
+        let r2l_arr = MxArray::from_int32(&r2l, &[t_tot as i64]).unwrap();
+        let qends_arr = MxArray::from_int32(&qends, &[t_tot as i64]).unwrap();
+        let lnb_arr = MxArray::from_int32(&lane_nb, &[num_lanes as i64]).unwrap();
+        let tm_arr = MxArray::from_uint32(&tmasks_poisoned, &[t_tot as i64]).unwrap();
+        let ltbase_arr = MxArray::from_int32(&lane_tbase, &[num_lanes as i64]).unwrap();
+        let ltlen_arr = MxArray::from_int32(&lane_tlen, &[num_lanes as i64]).unwrap();
+
+        let got_batch = paged_qsa_attention_batch_lanes_tree_cuda(
+            &q_all,
+            None,
+            None,
+            &k_pool,
+            &v_pool,
+            None,
+            &bt_arr,
+            &r2l_arr,
+            &qends_arr,
+            &lnb_arr,
+            Some(&tm_arr),
+            Some(&ltbase_arr),
+            Some(&ltlen_arr),
+            scale,
+            16,
+            None,
+        )
+        .unwrap()
+        .expect("4-lane dense tree paged QSA must be admitted");
+
+        let mut row_off = 0i64;
+        for (l, spec) in lanes.iter().enumerate() {
+            let t = spec.tree_len as i64;
+            let q_solo = q_all.slice_axis(2, row_off, row_off + t).unwrap();
+            let bt_solo = MxArray::from_int32(&spec.pages, &[1, max_pages as i64]).unwrap();
+            let r2l_solo = MxArray::zeros(&[t], Some(DType::Int32)).unwrap();
+            let qends_solo = MxArray::from_int32(
+                &vec![(spec.base + spec.tree_len) as i32; spec.tree_len],
+                &[t],
+            )
+            .unwrap();
+            let lnb_solo = MxArray::from_int32(&[(spec.base / 4) as i32], &[1]).unwrap();
+            let tm_solo = MxArray::from_uint32(&make_tree_masks(&spec.parents), &[t]).unwrap();
+            let ltbase_solo = MxArray::from_int32(&[spec.base as i32], &[1]).unwrap();
+            let ltlen_solo = MxArray::from_int32(&[spec.tree_len as i32], &[1]).unwrap();
+            let ref_solo = paged_qsa_attention_batch_lanes_tree_cuda(
+                &q_solo,
+                None,
+                None,
+                &k_pool,
+                &v_pool,
+                None,
+                &bt_solo,
+                &r2l_solo,
+                &qends_solo,
+                &lnb_solo,
+                Some(&tm_solo),
+                Some(&ltbase_solo),
+                Some(&ltlen_solo),
+                scale,
+                16,
+                None,
+            )
+            .unwrap()
+            .expect("solo dense tree paged QSA must be admitted");
+
+            let got_lane = got_batch.slice_axis(2, row_off, row_off + t).unwrap();
+            assert_close(
+                &format!("4-lane dense tree lane {l}"),
+                &read_bf16_f32(&got_lane),
+                &read_bf16_f32(&ref_solo),
+                1e-2,
+                1e-2,
+            );
+            row_off += t;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 2: 2x16 sparse + dense mixed AND 2x16 dual-sparse with PagedQsaTreeExtra
+    // Tests both mixed (Lane 0 sparse + extra, Lane 1 dense no extra) and
+    // dual-sparse (both lanes sparse + concatenated extra blocks with lane-offset
+    // row_extra_ids) at top_k_blocks = 4!
+    // -------------------------------------------------------------------------
+    for dual_sparse in [false, true] {
+        let lane0 = LaneSpec {
+            base: 47, // 47 % 4 == 3 -> root completes extra block [44..=47], depth 4 completes another
+            tree_len: 16,
+            parents: vec![-1, 0, 1, 2, 3, 4, 5, 6, 0, 8, 9, 10, 11, 1, 13, 2],
+            pages: vec![0, 1], // 64 slots >= 47 + 16 = 63
+        };
+        let lane1 = if dual_sparse {
+            LaneSpec {
+                base: 78, // 78 % 4 == 2 -> depth 1 completes extra block [76..=79], depth 5 completes another
+                tree_len: 16,
+                parents: vec![-1, 0, 1, 2, 3, 4, 5, 6, 0, 8, 9, 10, 2, 12, 13, 4],
+                pages: vec![4, 5, 6], // 96 slots >= 78 + 16 = 94
+            }
+        } else {
+            LaneSpec {
+                base: 13, // lane_nb = 3 <= topk(4) -> dense lane in a sparse batch!
+                tree_len: 16,
+                parents: vec![-1, 0, 1, 2, 3, 4, 0, 6, 7, 8, 1, 10, 11, 2, 13, 3],
+                pages: vec![8], // 32 slots >= 13 + 16 = 29
+            }
+        };
+        let lanes = [lane0, lane1];
+        let num_lanes = 2usize;
+        let t_tot = 32usize;
+        let topk = 4usize;
+        let max_pages = lanes.iter().map(|l| l.pages.len()).max().unwrap();
+
+        let q_vals: Vec<f32> = (0..HQ * t_tot * D)
+            .map(|_| f32_round_bf16(rng.uniform(-0.6, 0.6)))
+            .collect();
+        let iq_vals: Vec<f32> = (0..IH * t_tot * ID)
+            .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+            .collect();
+        let q_all = bf16_array(&q_vals, &[1, HQ as i64, t_tot as i64, D as i64]);
+        let iq_all = bf16_array(&iq_vals, &[1, IH as i64, t_tot as i64, ID as i64]);
+
+        // Build per-lane extra blocks and also concatenate into one flat multi-lane buffer.
+        struct SoloExtra {
+            eik_vals: Vec<f32>,
+            eks: Vec<i32>,
+            reid: Vec<i32>,
+            rcnt: Vec<i32>,
+            tlm: Vec<u32>,
+            num_extra: usize,
+        }
+        let mut solo_extras: Vec<SoloExtra> = Vec::with_capacity(num_lanes);
+        let mut bt_flat = vec![-1i32; num_lanes * max_pages];
+        let mut r2l = Vec::with_capacity(t_tot);
+        let mut qends = Vec::with_capacity(t_tot);
+        let mut lane_nb = Vec::with_capacity(num_lanes);
+        let mut lane_tbase = Vec::with_capacity(num_lanes);
+        let mut lane_tlen = Vec::with_capacity(num_lanes);
+        let mut tmasks = Vec::with_capacity(t_tot);
+
+        let mut flat_eik_vals: Vec<f32> = Vec::new();
+        let mut flat_eks: Vec<i32> = Vec::new();
+        let mut flat_reid: Vec<i32> = Vec::new();
+        let mut flat_rcnt: Vec<i32> = Vec::new();
+        let mut flat_tlm: Vec<u32> = Vec::new();
+        let mut flat_extra_offset = 0i32;
+
+        for (l, spec) in lanes.iter().enumerate() {
+            for (p_i, &pg) in spec.pages.iter().enumerate() {
+                bt_flat[l * max_pages + p_i] = pg;
+            }
+            let depths = make_depths(&spec.parents);
+            let masks = make_tree_masks(&spec.parents);
+            lane_nb.push((spec.base / 4) as i32);
+            lane_tbase.push(spec.base as i32);
+            lane_tlen.push(spec.tree_len as i32);
+            for &m in &masks {
+                r2l.push(l as i32);
+                qends.push((spec.base + spec.tree_len) as i32);
+                tmasks.push(m);
+            }
+
+            let is_sparse_lane =
+                (spec.base + depths.iter().copied().max().unwrap_or(0) + 1) / 4 > topk;
+            let phys_slot = |logical_pos: usize| -> i32 {
+                let pg = spec.pages[logical_pos / PAGE];
+                pg * (PAGE as i32) + (logical_pos % PAGE) as i32
+            };
+
+            let mut node_eid: Vec<Option<i32>> = vec![None; spec.tree_len];
+            let mut l_eik_vals: Vec<f32> = Vec::new();
+            let mut l_eks: Vec<i32> = Vec::new();
+            if is_sparse_lane {
+                for u in 0..spec.tree_len {
+                    let pos_u = spec.base + depths[u];
+                    if (pos_u + 1) % 4 != 0 {
+                        continue;
+                    }
+                    let start_pos = pos_u - 3;
+                    let mut slots = [-1i32; 4];
+                    let mut cur = u as i32;
+                    while cur >= 0 {
+                        let v = cur as usize;
+                        let pos_v = spec.base + depths[v];
+                        if pos_v < start_pos {
+                            break;
+                        }
+                        slots[pos_v - start_pos] = phys_slot(spec.base + v);
+                        cur = spec.parents[v];
+                    }
+                    for (k, slot) in slots.iter_mut().enumerate() {
+                        if *slot < 0 {
+                            *slot = phys_slot(start_pos + k);
+                        }
+                    }
+                    let eid = (l_eks.len() / 4) as i32;
+                    node_eid[u] = Some(eid);
+                    l_eks.extend_from_slice(&slots);
+                    for _ in 0..ID {
+                        l_eik_vals.push(f32_round_bf16(rng.uniform(-0.5, 0.5)));
+                    }
+                }
+            }
+            let l_num_extra = l_eks.len() / 4;
+            let mut l_reid = vec![-1i32; spec.tree_len * 4];
+            let mut l_rcnt = vec![0i32; spec.tree_len];
+            let mut l_tlm = vec![0u32; spec.tree_len];
+            for q in 0..spec.tree_len {
+                let mut path = Vec::new();
+                let mut cur = q as i32;
+                while cur >= 0 {
+                    path.push(cur as usize);
+                    cur = spec.parents[cur as usize];
+                }
+                path.reverse();
+                let mut cnt = 0usize;
+                for &v in &path {
+                    if let Some(eid) = node_eid[v] {
+                        l_reid[q * 4 + cnt] = eid;
+                        cnt += 1;
+                    }
+                }
+                l_rcnt[q] = cnt as i32;
+                let tail_cut = if is_sparse_lane {
+                    ((spec.base + depths[q] + 1) / 4) * 4
+                } else {
+                    0
+                };
+                let mut tm = 0u32;
+                for &v in &path {
+                    if spec.base + depths[v] >= tail_cut {
+                        tm |= 1u32 << v;
+                    }
+                }
+                l_tlm[q] = tm;
+            }
+
+            flat_eik_vals.extend_from_slice(&l_eik_vals);
+            flat_eks.extend_from_slice(&l_eks);
+            for &eid in &l_reid {
+                flat_reid.push(if eid >= 0 {
+                    eid + flat_extra_offset
+                } else {
+                    -1
+                });
+            }
+            flat_rcnt.extend_from_slice(&l_rcnt);
+            flat_tlm.extend_from_slice(&l_tlm);
+            flat_extra_offset += l_num_extra as i32;
+
+            solo_extras.push(SoloExtra {
+                eik_vals: l_eik_vals,
+                eks: l_eks,
+                reid: l_reid,
+                rcnt: l_rcnt,
+                tlm: l_tlm,
+                num_extra: l_num_extra,
+            });
+        }
+
+        let total_extra = flat_extra_offset as usize;
+        assert!((2..=32).contains(&total_extra));
+
+        let bt_arr = MxArray::from_int32(&bt_flat, &[num_lanes as i64, max_pages as i64]).unwrap();
+        let r2l_arr = MxArray::from_int32(&r2l, &[t_tot as i64]).unwrap();
+        let qends_arr = MxArray::from_int32(&qends, &[t_tot as i64]).unwrap();
+        let lnb_arr = MxArray::from_int32(&lane_nb, &[num_lanes as i64]).unwrap();
+        let tm_arr = MxArray::from_uint32(&tmasks, &[t_tot as i64]).unwrap();
+        let ltbase_arr = MxArray::from_int32(&lane_tbase, &[num_lanes as i64]).unwrap();
+        let ltlen_arr = MxArray::from_int32(&lane_tlen, &[num_lanes as i64]).unwrap();
+        let eik_arr = bf16_array(&flat_eik_vals, &[total_extra as i64, ID as i64]);
+        let eks_arr = MxArray::from_int32(&flat_eks, &[total_extra as i64, 4]).unwrap();
+        let reid_arr = MxArray::from_int32(&flat_reid, &[t_tot as i64, 4]).unwrap();
+        let rcnt_arr = MxArray::from_int32(&flat_rcnt, &[t_tot as i64]).unwrap();
+        let tlm_arr = MxArray::from_uint32(&flat_tlm, &[t_tot as i64]).unwrap();
+
+        let got_batch = paged_qsa_attention_batch_lanes_tree_cuda(
+            &q_all,
+            Some(&iq_all),
+            None,
+            &k_pool,
+            &v_pool,
+            Some(&idx_pool),
+            &bt_arr,
+            &r2l_arr,
+            &qends_arr,
+            &lnb_arr,
+            Some(&tm_arr),
+            Some(&ltbase_arr),
+            Some(&ltlen_arr),
+            scale,
+            topk,
+            Some(PagedQsaTreeExtra {
+                extra_index_keys: &eik_arr,
+                extra_kv_slots: &eks_arr,
+                row_extra_ids: &reid_arr,
+                row_extra_cnt: &rcnt_arr,
+                tail_mask: &tlm_arr,
+            }),
+        )
+        .unwrap()
+        .expect("2x16 sparse+extra tree paged QSA must be admitted");
+
+        let mut row_off = 0i64;
+        for (l, (spec, sex)) in lanes.iter().zip(solo_extras.iter()).enumerate() {
+            let t = spec.tree_len as i64;
+            let q_solo = q_all.slice_axis(2, row_off, row_off + t).unwrap();
+            let iq_solo = iq_all.slice_axis(2, row_off, row_off + t).unwrap();
+            let bt_solo = MxArray::from_int32(&spec.pages, &[1, spec.pages.len() as i64]).unwrap();
+            let r2l_solo = MxArray::zeros(&[t], Some(DType::Int32)).unwrap();
+            let qends_solo = MxArray::from_int32(
+                &vec![(spec.base + spec.tree_len) as i32; spec.tree_len],
+                &[t],
+            )
+            .unwrap();
+            let lnb_solo = MxArray::from_int32(&[(spec.base / 4) as i32], &[1]).unwrap();
+            let tm_solo = MxArray::from_uint32(&make_tree_masks(&spec.parents), &[t]).unwrap();
+            let ltbase_solo = MxArray::from_int32(&[spec.base as i32], &[1]).unwrap();
+            let ltlen_solo = MxArray::from_int32(&[spec.tree_len as i32], &[1]).unwrap();
+
+            let (eik_s, eks_s, reid_s, rcnt_s, tlm_s) = if sex.num_extra > 0 {
+                (
+                    Some(bf16_array(
+                        &sex.eik_vals,
+                        &[sex.num_extra as i64, ID as i64],
+                    )),
+                    Some(MxArray::from_int32(&sex.eks, &[sex.num_extra as i64, 4]).unwrap()),
+                    Some(MxArray::from_int32(&sex.reid, &[t, 4]).unwrap()),
+                    Some(MxArray::from_int32(&sex.rcnt, &[t]).unwrap()),
+                    Some(MxArray::from_uint32(&sex.tlm, &[t]).unwrap()),
+                )
+            } else {
+                (None, None, None, None, None)
+            };
+            let solo_extra = match (&eik_s, &eks_s, &reid_s, &rcnt_s, &tlm_s) {
+                (Some(a), Some(b), Some(c), Some(d), Some(e)) => Some(PagedQsaTreeExtra {
+                    extra_index_keys: a,
+                    extra_kv_slots: b,
+                    row_extra_ids: c,
+                    row_extra_cnt: d,
+                    tail_mask: e,
+                }),
+                _ => None,
+            };
+
+            let ref_solo = paged_qsa_attention_batch_lanes_tree_cuda(
+                &q_solo,
+                Some(&iq_solo),
+                None,
+                &k_pool,
+                &v_pool,
+                Some(&idx_pool),
+                &bt_solo,
+                &r2l_solo,
+                &qends_solo,
+                &lnb_solo,
+                Some(&tm_solo),
+                Some(&ltbase_solo),
+                Some(&ltlen_solo),
+                scale,
+                topk,
+                solo_extra,
+            )
+            .unwrap()
+            .expect("solo sparse tree paged QSA must be admitted");
+
+            let got_lane = got_batch.slice_axis(2, row_off, row_off + t).unwrap();
+            assert_close(
+                &format!("2x16 dual_sparse={dual_sparse} lane {l}"),
+                &read_bf16_f32(&got_lane),
+                &read_bf16_f32(&ref_solo),
+                1e-2,
+                1e-2,
+            );
+            row_off += t;
         }
     }
 }

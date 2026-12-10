@@ -206,7 +206,7 @@ export interface RuntimeLiveModel {
   inFlight: number;
   queued: number;
   queueLimit: number | null;
-  /** Last idle scheduler snapshot; null for models without a scheduler or before the first one. */
+  /** Live atomic pool snapshot when available, else last idle scheduler snapshot; null without a pool. */
   pool: {
     at: number;
     blockCapacity: number;
@@ -225,6 +225,8 @@ export interface RuntimeLiveModel {
   images: boolean | null;
 }
 
+export type RuntimeSlotReason = 'exclusive' | 'coalesce' | 'prefill_order' | 'memory' | 'lane';
+
 export interface RuntimeLiveTurn {
   traceId: string;
   model: string;
@@ -238,8 +240,10 @@ export interface RuntimeLiveTurn {
   waitMs: number | null;
   /** Time the scheduler could not start the turn, rounded to ms; null before pickup or when not reported. */
   slotMs: number | null;
-  /** Why the turn is held in `slot`; `'exclusive'` while waiting for active turns to finish, else null. */
+  /** Wire-compatible slot reason (`'exclusive'` or null); older remote desktops reject other strings. */
   slotReason: 'exclusive' | null;
+  /** Granular slot wait reason while in `slot`; omitted outside `slot` or when unspecified. */
+  slotDetail?: RuntimeSlotReason | null;
   /** Time spent preparing the prompt before its prefill, rounded to ms; null before pickup or when not reported. */
   prepareMs: number | null;
   /** Prefill start to the first token (or to now), rounded to ms; null before the prefill. */

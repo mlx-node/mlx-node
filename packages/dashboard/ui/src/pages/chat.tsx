@@ -132,9 +132,11 @@ import { getTransportUp, subscribeConnection } from '../lib/connection';
 import { formatBytes, formatNumber } from '../lib/format';
 import { goalOf, goalStatusLine, goalStatusOf, openGoalAt } from '../lib/goal';
 import { useHomeDir } from '../lib/home-dir';
+import { loginAnswerPath } from '../lib/login-tools';
 import { scratchShown } from '../lib/paths';
 import { folderName, modeRank, settingsToast, tempFor } from '../lib/permission-text';
 import { pickFolder } from '../lib/pick-folder';
+import { useRemoteSnapshot } from '../lib/remote';
 import { runStripOf } from '../lib/run-strip';
 import { runsAt, shownRunNames, stopText } from '../lib/run-view';
 import { sessionUsage } from '../lib/session-usage';
@@ -232,6 +234,7 @@ import {
   type HistoryFacts,
 } from './chat/history-actions';
 import { ListPane } from './chat/list-pane';
+import { LoginAskCard, type LoginChoice } from './chat/login-ask';
 import { NewScreen } from './chat/new-screen';
 import { heldSentence, toastSteerRefusal, useQueueControls } from './chat/queue-actions';
 import { slashDraft, slashHint, slashListClosed, slashRows } from './chat/slash';
@@ -2438,8 +2441,9 @@ export default function Chat(): ReactElement {
   ]);
   useCommands(commands);
 
-  // Requests of the agent, oldest first: every kind in Work; in Chat a web call after a mail read, and a browser call.
-  // One card shows: the one the person brought to the front (a rail row, "Go to request", the palette), else the oldest.
+  // Requests of the agent, oldest first: every kind in Work; in Chat a web call after a mail read, a browser call and a
+  // sign-in. One card shows: the one the person brought to the front (a rail row, "Go to request", the palette), else
+  // the oldest.
   const [closedCards, setClosedCards] = useState<ReadonlySet<string>>(() => new Set());
   /** Conversation notices closed with ✕ in this window, by conversation. */
   const [closedNotices, setClosedNotices] = useState<{ id: string | null; keys: ReadonlySet<string> }>(() => ({
@@ -2452,7 +2456,9 @@ export default function Chat(): ReactElement {
       interactions === undefined
         ? []
         : interactions.filter(
-            (item) => !closedCards.has(item.id) && (mode === 'work' || item.kind === 'web' || item.kind === 'browser'),
+            (item) =>
+              !closedCards.has(item.id) &&
+              (mode === 'work' || item.kind === 'web' || item.kind === 'browser' || item.kind === 'login'),
           ),
     [interactions, closedCards, mode],
   );
@@ -2724,6 +2730,26 @@ export default function Chat(): ReactElement {
     },
     [conversationId, announce, undoRule],
   );
+  /** A sign-in card's answer goes to its own route, which a window that controls another computer cannot reach. */
+  const answerLogin = useCallback(
+    async (iid: string, choice: LoginChoice): Promise<void> => {
+      if (conversationId === null) return;
+      try {
+        await mutate('POST', loginAnswerPath(conversationId, iid), { choice });
+      } catch (err) {
+        if (err instanceof DashboardApiError && err.code === 'E_NOT_FOUND') {
+          setClosedCards((current) => new Set(current).add(iid));
+          toast.error(CHAT.permClosed);
+          return;
+        }
+        toast.error(CHAT.login.sendFailed);
+        throw err;
+      }
+    },
+    [conversationId],
+  );
+  const remote = useRemoteSnapshot();
+  const remoteHost = remote?.isRemoteSession === true ? remote.active.hostName : undefined;
   // The permission mode of the open Work conversation or of the New Work screen's draft: the stream decides what is
   // shown, never this page. While the first message is on its way the chip keeps the mode it showed at Send.
   const workInfo = !isNew && conv !== null && conv.conversation.mode === 'work' ? conv.conversation : null;
@@ -2967,6 +2993,15 @@ export default function Chat(): ReactElement {
             composerRef={composerRef}
             onAnswer={(answer) => answerCard(card.id, answer)}
           />
+        ) : card.kind === 'login' ? (
+          <LoginAskCard
+            key={card.id}
+            interaction={card}
+            position={position}
+            composerRef={composerRef}
+            remoteHost={remoteHost}
+            onAnswer={(choice) => answerLogin(card.id, choice)}
+          />
         ) : card.kind === 'question' ? (
           <QuestionCard
             key={card.id}
@@ -2997,7 +3032,18 @@ export default function Chat(): ReactElement {
         )}
       </InteractionPresence>
     );
-  }, [card, permissionMode, openFolder, permissionTemp, positionIndex, positionCount, answerCard, announce]);
+  }, [
+    card,
+    permissionMode,
+    openFolder,
+    permissionTemp,
+    positionIndex,
+    positionCount,
+    answerCard,
+    answerLogin,
+    remoteHost,
+    announce,
+  ]);
 
   // The other workspace waits for an answer: said once per conversation that starts waiting.
   const otherMode: ChatMode = mode === 'chat' ? 'work' : 'chat';
@@ -3373,6 +3419,7 @@ export default function Chat(): ReactElement {
         asking={turnAsks}
         askCalls={askCalls}
         marks={permissionMarks}
+        loginEnds={conv?.loginEnds}
         compaction={conv?.compaction ?? null}
         hookRun={conv?.hookRun ?? null}
         recap={recapWait}

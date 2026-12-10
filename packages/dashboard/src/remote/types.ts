@@ -19,6 +19,32 @@ export const PQ_TLS_GROUP = 'X25519MLKEM768';
 
 export const REMOTE_MDNS_SERVICE_TYPE = '_portato._tcp.local';
 
+/**
+ * What a Portato device is, as Remote names it. A token this build does not know reads as `device`; validators never
+ * reject a host or a peer for one.
+ */
+export type DeviceKind = 'mac' | 'rtx-spark' | 'dgx-spark' | 'device';
+
+/** `Mac`, `RTX Spark`, `DGX Spark`, or `Device` for any other kind. */
+export function deviceKindLabel(kind: DeviceKind | undefined): string {
+  switch (kind) {
+    case 'mac':
+      return 'Mac';
+    case 'rtx-spark':
+      return 'RTX Spark';
+    case 'dgx-spark':
+      return 'DGX Spark';
+    default:
+      return 'Device';
+  }
+}
+
+/** The label mid-sentence: `Mac`, `RTX Spark`, `DGX Spark`, or `device`. */
+export function deviceKindNoun(kind: DeviceKind | undefined): string {
+  const label = deviceKindLabel(kind);
+  return label === 'Device' ? 'device' : label;
+}
+
 export interface PairingSessionInfo {
   pin: string;
   scope: RemoteScope;
@@ -92,15 +118,45 @@ export interface DiscoveredPeer {
   port: number;
   certFpPrefix: string;
   capabilities: RemoteScope[];
-  hardware?: string;
+  /** From the peer's mDNS `hw` label, which anyone on the network can send. */
+  deviceKind: DeviceKind;
   pairingOpen?: boolean;
   lastSeenAt: number;
 }
+
+/** How this Mac last reached a saved host: on the network, or through the host's Cloudflare relay. */
+export type RemotePath = 'direct' | 'relay';
+
+/** The host's Cloudflare relay. Its access key is kept with the device token, never here. */
+export interface SavedRemoteRelay {
+  /** `https://<script>.<subdomain>.workers.dev` */
+  url: string;
+}
+
+/**
+ * Where an mlx serve server's bearer token lives in 1Password: one field of an item, by id. A null section is a built-in
+ * field. MAIN reads the value on each connect and keeps it only in memory; `config.json` holds this reference, never the
+ * token.
+ */
+export interface RemoteTokenLink {
+  account: string;
+  vaultId: string;
+  itemId: string;
+  sectionId: string | null;
+  fieldId: string;
+}
+
+/** How long a connect waits for 1Password to give a linked token (Touch ID, an approval). */
+export const REMOTE_TOKEN_LINK_WAIT_MS = 2 * 60_000;
+
+/** How long the page and the Control Panel wait for a connect: the token wait, then the server's own checks. */
+export const REMOTE_CONNECT_CALL_MS = REMOTE_TOKEN_LINK_WAIT_MS + 30_000;
 
 export interface SavedRemoteHost {
   hostId: string;
   name: string;
   kind: 'portato' | 'mlx-serve';
+  /** Empty (with `port` 0) for a host known only by its relay. */
   host: string;
   port: number;
   addresses: string[];
@@ -112,6 +168,65 @@ export interface SavedRemoteHost {
   pqVerified: boolean;
   lastConnectedAt: number | null;
   addedAt: number;
+  relay?: SavedRemoteRelay;
+  /** From the host's pair and ping replies; absent until a host that sends it answers. */
+  deviceKind?: DeviceKind;
+  /** Live only, in {@link RemoteState}; never stored. Null until a connection works, and for a host without a relay. */
+  path?: RemotePath | null;
+  /** An mlx serve server's token from 1Password, set from the Password book; null for none. */
+  tokenLink: RemoteTokenLink | null;
+}
+
+/**
+ * The host's Cloudflare relay row.
+ * - `sharing-off`: Sharing mode is off; the relay (if set up) is not connected.
+ * - `not-set-up`: no relay.
+ * - `browser`: waiting for the user to finish signing in to Cloudflare in the browser.
+ * - `deploying` (progress 0.5): uploading the relay, on setup or when an update ships a new relay.
+ * - `pick-account`: the first setup's sign-in reaches several Cloudflare accounts; it waits for one from `accounts`.
+ * - `connecting`: reaching the relay (progress 0.85 right after a deploy, else null).
+ * - `warming` (0.9): a relay deployed just now is not reachable yet (a new workers.dev name can take minutes).
+ * - `ready`: the relay is connected.
+ * - `reconnecting`: the relay is not reachable; trying again.
+ * - `limit`: Cloudflare's free daily limit is used up until `limitResetsAt`.
+ * - `needs-sign-in`: the relay needs an update and Cloudflare sign-in has expired; `error` names the relay's account
+ *   when the last sign-in could not see it.
+ * - `error`: setup failed or the relay refuses this Mac; `error` says why.
+ */
+export type CloudflareStatus =
+  | 'sharing-off'
+  | 'not-set-up'
+  | 'browser'
+  | 'deploying'
+  | 'pick-account'
+  | 'connecting'
+  | 'warming'
+  | 'ready'
+  | 'reconnecting'
+  | 'limit'
+  | 'needs-sign-in'
+  | 'error';
+
+export interface CloudflareState {
+  status: CloudflareStatus;
+  /** A relay is deployed and its keys are saved ("Turn off" applies). */
+  setUp: boolean;
+  /** 0 to 1 while setting up, else null. */
+  progress: number | null;
+  /** `<script>.<subdomain>.workers.dev` once deployed. */
+  hostName: string | null;
+  accountName: string | null;
+  /** How Portato signs in to Cloudflare for this relay. */
+  auth: 'oauth' | 'token' | null;
+  /** This build can sign in to Cloudflare in the browser (else only an API token works). */
+  oauthAvailable: boolean;
+  /** The next 00:00 UTC (ms) while `status` is `limit`. */
+  limitResetsAt: number | null;
+  error: string | null;
+  /** Opens Cloudflare's token page with the relay's permissions filled in. */
+  tokenTemplateUrl: string;
+  /** The accounts to pick from while `status` is `pick-account`, else empty. */
+  accounts: { id: string; name: string }[];
 }
 
 export interface RemoteHostState {
@@ -148,12 +263,15 @@ export interface ActiveRemoteConnection {
 export interface RemoteState {
   available: boolean;
   isRemoteSession: boolean;
+  /** This device. */
+  deviceKind: DeviceKind;
   host: RemoteHostState;
   active: ActiveRemoteConnection;
   discovered: DiscoveredPeer[];
   savedHosts: SavedRemoteHost[];
   discovering: boolean;
   outgoingPair: OutgoingPairRequest | null;
+  cloudflare: CloudflareState;
 }
 
 export interface UpdateHostConfigRequest {
@@ -224,9 +342,53 @@ export type RemoteActionRequest =
   | { action: 'clear-pair-request'; id: string }
   | { action: 'add-manual-host'; payload: AddManualServerRequest }
   | { action: 'forget-host'; hostId: string }
+  | { action: 'set-token-link'; hostId: string; link: RemoteTokenLink | null }
   | { action: 'connect'; payload: ConnectRemoteRequest }
   | { action: 'remote-engine-live'; hostId?: string }
-  | { action: 'remote-engine-series'; from: number; to: number; bucketMs: number; hostId?: string };
+  | { action: 'remote-engine-series'; from: number; to: number; bucketMs: number; hostId?: string }
+  | { action: 'cloudflare-set-up' }
+  | { action: 'cloudflare-set-up-token'; token: string }
+  | { action: 'cloudflare-sign-in' }
+  | { action: 'cloudflare-retry' }
+  | { action: 'cloudflare-pick-account'; accountId: string }
+  | { action: 'cloudflare-cancel' }
+  | { action: 'cloudflare-turn-off' }
+  | { action: 'cloudflare-address' };
+
+/** The answer to `cloudflare-address`. */
+export interface CloudflareAddressResponse {
+  /** `https://<script>.<subdomain>.workers.dev/#k=<access key>` */
+  address: string;
+}
+
+export const CLOUDFLARE_STATUSES: readonly CloudflareStatus[] = [
+  'sharing-off',
+  'not-set-up',
+  'browser',
+  'deploying',
+  'pick-account',
+  'connecting',
+  'warming',
+  'ready',
+  'reconnecting',
+  'limit',
+  'needs-sign-in',
+  'error',
+];
+
+export const DEFAULT_CLOUDFLARE_STATE: CloudflareState = {
+  status: 'not-set-up',
+  setUp: false,
+  progress: null,
+  hostName: null,
+  accountName: null,
+  auth: null,
+  oauthAvailable: false,
+  limitResetsAt: null,
+  error: null,
+  tokenTemplateUrl: '',
+  accounts: [],
+};
 
 const HOST_SHARING_MODES: readonly HostSharingMode[] = ['off', 'inference', 'control'];
 const REMOTE_SCOPES: readonly RemoteScope[] = ['inference', 'control'];
@@ -373,9 +535,62 @@ function isDiscoveredPeer(value: unknown): value is DiscoveredPeer {
     typeof value.certFpPrefix === 'string' &&
     Array.isArray(value.capabilities) &&
     value.capabilities.every(isRemoteScope) &&
-    isOptionalString(value.hardware) &&
+    typeof value.deviceKind === 'string' &&
     (value.pairingOpen === undefined || typeof value.pairingOpen === 'boolean') &&
     isFiniteNumber(value.lastSeenAt)
+  );
+}
+
+export function isCloudflareStatus(value: unknown): value is CloudflareStatus {
+  return typeof value === 'string' && CLOUDFLARE_STATUSES.includes(value as CloudflareStatus);
+}
+
+function isRemotePath(value: unknown): value is RemotePath {
+  return value === 'direct' || value === 'relay';
+}
+
+function isCloudflareAccount(value: unknown): value is { id: string; name: string } {
+  return isRecord(value) && typeof value.id === 'string' && value.id.length > 0 && typeof value.name === 'string';
+}
+
+function isCloudflareState(value: unknown): value is CloudflareState {
+  if (!isRecord(value)) return false;
+  return (
+    isCloudflareStatus(value.status) &&
+    typeof value.setUp === 'boolean' &&
+    isFiniteNumberOrNull(value.progress) &&
+    isStringOrNull(value.hostName) &&
+    isStringOrNull(value.accountName) &&
+    (value.auth === null || value.auth === 'oauth' || value.auth === 'token') &&
+    typeof value.oauthAvailable === 'boolean' &&
+    isFiniteNumberOrNull(value.limitResetsAt) &&
+    isStringOrNull(value.error) &&
+    typeof value.tokenTemplateUrl === 'string' &&
+    Array.isArray(value.accounts) &&
+    value.accounts.every(isCloudflareAccount)
+  );
+}
+
+/** 1 to 128 characters with no control character, as the 1Password helper takes an account or an id. */
+function isLinkText(value: unknown): value is string {
+  if (typeof value !== 'string' || value === '' || value.length > 128) return false;
+  for (const ch of value) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code < 0x20 || code === 0x7f) return false;
+  }
+  return true;
+}
+
+/** A token link with exactly its five fields. */
+export function isRemoteTokenLink(value: unknown): value is RemoteTokenLink {
+  return (
+    isRecord(value) &&
+    Object.keys(value).length === 5 &&
+    isLinkText(value.account) &&
+    isLinkText(value.vaultId) &&
+    isLinkText(value.itemId) &&
+    (value.sectionId === null || isLinkText(value.sectionId)) &&
+    isLinkText(value.fieldId)
   );
 }
 
@@ -395,7 +610,11 @@ function isSavedRemoteHost(value: unknown): value is SavedRemoteHost {
     isRemoteScope(value.scope) &&
     typeof value.pqVerified === 'boolean' &&
     isFiniteNumberOrNull(value.lastConnectedAt) &&
-    isFiniteNumber(value.addedAt)
+    isFiniteNumber(value.addedAt) &&
+    (value.relay === undefined || (isRecord(value.relay) && typeof value.relay.url === 'string')) &&
+    isOptionalString(value.deviceKind) &&
+    (value.path === undefined || value.path === null || isRemotePath(value.path)) &&
+    (value.tokenLink === null || isRemoteTokenLink(value.tokenLink))
   );
 }
 
@@ -451,6 +670,7 @@ export function isRemoteState(value: unknown): value is RemoteState {
   return (
     typeof value.available === 'boolean' &&
     typeof value.isRemoteSession === 'boolean' &&
+    typeof value.deviceKind === 'string' &&
     isRemoteHostState(value.host) &&
     isActiveRemoteConnection(value.active) &&
     Array.isArray(value.discovered) &&
@@ -458,6 +678,7 @@ export function isRemoteState(value: unknown): value is RemoteState {
     Array.isArray(value.savedHosts) &&
     value.savedHosts.every(isSavedRemoteHost) &&
     typeof value.discovering === 'boolean' &&
-    (value.outgoingPair === null || isOutgoingPairRequest(value.outgoingPair))
+    (value.outgoingPair === null || isOutgoingPairRequest(value.outgoingPair)) &&
+    isCloudflareState(value.cloudflare)
   );
 }

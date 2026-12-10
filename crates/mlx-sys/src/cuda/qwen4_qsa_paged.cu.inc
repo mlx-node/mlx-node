@@ -733,7 +733,8 @@ R"cuda(
 // Supports iq in [4, Q_len, 128] (iq_is_qhd == 0) or [Q_len, 4, 128] (iq_is_qhd == 1),
 // and optional iw [Q_len, 4] (BF16 or FP32; unweighted 1.0 when null).
 // Tile: BM=64, BN=64, 8 warps (256 thr), 48 KB SMEM, 2 CTAs/SM.
-// Grid: dim3((max_complete + 63) / 64, (q_cnt + 63) / 64, 1), Block: dim3(256, 1, 1)
+// Grid: dim3((q_cnt + 63) / 64, (max_complete + 63) / 64, 1), Block: dim3(256, 1, 1)
+// (blockIdx.x = q_tile varies fastest so concurrent CTAs share index_pool K-tiles in L2!)
 // ----------------------------------------------------------------------------
 __global__ __launch_bounds__(256, 2) void qwen4_qsa_paged_index_score_tc_cuda(
     const nv_bfloat16* __restrict__ iq,
@@ -755,8 +756,8 @@ __global__ __launch_bounds__(256, 2) void qwen4_qsa_paged_index_score_tc_cuda(
   constexpr int ID = 128;
   constexpr float INV_SQRT_ID = 0.08838834764831845f;
 
-  const int b_base = static_cast<int>(blockIdx.x) * BN;
-  const int q_local_base = static_cast<int>(blockIdx.y) * BM;
+  const int q_local_base = static_cast<int>(blockIdx.x) * BM;
+  const int b_base = static_cast<int>(blockIdx.y) * BN;
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -947,22 +948,51 @@ __device__ __forceinline__ void pqsa_radix_topk_row(
   for (int i = 0; i < 8; ++i) hist[tid + i * 256] = 0u;
   __syncthreads();
 
+  // ReLU indexer scores produce huge numbers of exact 0.0f entries (which all
+  // map to u == 0x80000000u, bkt1 == 1024). Accumulate exact +-0.0f in a
+  // thread-local counter to eliminate shared-memory atomic contention on
+  // hist[1024], and retain the exact zero count so spills into 0.0f emit in a
+  // single pass (staying bit-exact even if tiny positive subnormals share
+  // bkt1 == 1024).
+  constexpr unsigned int ZERO_ORD = 0x80000000u;
+  constexpr int ZERO_BKT = 1024;
+  unsigned int local_zero = 0u;
   for (int b0 = 0; b0 < complete; b0 += 1024) {
     const int b = b0 + tid * 4;
     if (b + 3 < complete) {
       const float4 fv = *reinterpret_cast<const float4*>(srow + b);
-      atomicAdd(&hist[pqsa_score_to_u32(fv.x) >> 21], 1u);
-      atomicAdd(&hist[pqsa_score_to_u32(fv.y) >> 21], 1u);
-      atomicAdd(&hist[pqsa_score_to_u32(fv.z) >> 21], 1u);
-      atomicAdd(&hist[pqsa_score_to_u32(fv.w) >> 21], 1u);
+      if (fv.x == 0.0f) local_zero++; else atomicAdd(&hist[pqsa_score_to_u32(fv.x) >> 21], 1u);
+      if (fv.y == 0.0f) local_zero++; else atomicAdd(&hist[pqsa_score_to_u32(fv.y) >> 21], 1u);
+      if (fv.z == 0.0f) local_zero++; else atomicAdd(&hist[pqsa_score_to_u32(fv.z) >> 21], 1u);
+      if (fv.w == 0.0f) local_zero++; else atomicAdd(&hist[pqsa_score_to_u32(fv.w) >> 21], 1u);
     } else if (b < complete) {
       const float4 fv = *reinterpret_cast<const float4*>(srow + b);
-      atomicAdd(&hist[pqsa_score_to_u32(fv.x) >> 21], 1u);
-      if (b + 1 < complete) atomicAdd(&hist[pqsa_score_to_u32(fv.y) >> 21], 1u);
-      if (b + 2 < complete) atomicAdd(&hist[pqsa_score_to_u32(fv.z) >> 21], 1u);
+      if (fv.x == 0.0f) local_zero++; else atomicAdd(&hist[pqsa_score_to_u32(fv.x) >> 21], 1u);
+      if (b + 1 < complete) {
+        if (fv.y == 0.0f) local_zero++; else atomicAdd(&hist[pqsa_score_to_u32(fv.y) >> 21], 1u);
+      }
+      if (b + 2 < complete) {
+        if (fv.z == 0.0f) local_zero++; else atomicAdd(&hist[pqsa_score_to_u32(fv.z) >> 21], 1u);
+      }
     }
   }
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+#pragma unroll
+  for (int d = 16; d > 0; d >>= 1) {
+    local_zero += __shfl_down_sync(0xffffffffu, local_zero, d);
+  }
+  if (lane == 0) s_warp[warp] = local_zero;
   __syncthreads();
+  if (tid == 0) {
+    unsigned int total_zero = 0u;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) total_zero += s_warp[w];
+    s_res[2] = static_cast<int>(total_zero);
+    if (total_zero > 0u) hist[ZERO_BKT] += total_zero;
+  }
+  __syncthreads();
+  const int n_zero = s_res[2];
 
   int bkt1 = 0, gt1 = 0;
   pqsa_hist_find_thr<2048>(hist, topk, s_warp, s_res, tid, bkt1, gt1);
@@ -970,6 +1000,53 @@ __device__ __forceinline__ void pqsa_radix_topk_row(
   __syncthreads();
   const int need1 = topk - gt1;
   const unsigned int b1_u = static_cast<unsigned int>(bkt1);
+
+  const int n_sub1024 = (bkt1 == ZERO_BKT) ? (n_tie1 - n_zero) : 0;
+  if (bkt1 == ZERO_BKT && need1 > n_sub1024) {
+    // Threshold is exact 0.0f (u_thr == ZERO_ORD): emit all (gt1 + n_sub1024)
+    // strictly positive scores plus the earliest (need1 - n_sub1024) exact
+    // zero-scored blocks in one pass, avoiding the 4-pass degenerate fallback.
+    const int gt_total = gt1 + n_sub1024;
+    const int need_eq = need1 - n_sub1024;
+    int cur_gt = 0;
+    int cur_eq = 0;
+    for (int b0 = 0; b0 < complete; b0 += 1024) {
+      const int b = b0 + tid * 4;
+      unsigned int u0 = 0u, u1 = 0u, u2 = 0u, u3 = 0u;
+      const bool v0 = (b + 0 < complete), v1 = (b + 1 < complete);
+      const bool v2 = (b + 2 < complete), v3 = (b + 3 < complete);
+      if (v0) {
+        const float4 fv = *reinterpret_cast<const float4*>(srow + b);
+        u0 = pqsa_score_to_u32(fv.x);
+        u1 = pqsa_score_to_u32(fv.y);
+        u2 = pqsa_score_to_u32(fv.z);
+        u3 = pqsa_score_to_u32(fv.w);
+      }
+      const bool g0 = v0 && (u0 > ZERO_ORD), g1 = v1 && (u1 > ZERO_ORD);
+      const bool g2 = v2 && (u2 > ZERO_ORD), g3 = v3 && (u3 > ZERO_ORD);
+      const bool e0 = v0 && (u0 == ZERO_ORD), e1 = v1 && (u1 == ZERO_ORD);
+      const bool e2 = v2 && (u2 == ZERO_ORD), e3 = v3 && (u3 == ZERO_ORD);
+      const unsigned int cG = (unsigned int)g0 + g1 + g2 + g3;
+      const unsigned int cE = (unsigned int)e0 + e1 + e2 + e3;
+      unsigned int tot_p = 0u;
+      const unsigned int off_p = pqsa_block_excl_scan_256(
+          (cE << 16) | cG, s_warp, tid, tot_p);
+      int gb = cur_gt + static_cast<int>(off_p & 0xffffu);
+      int eb = cur_eq + static_cast<int>(off_p >> 16);
+      if (g0) { out_ids[gb + (eb < need_eq ? eb : need_eq)] = b + 0; gb++; }
+      else if (e0) { if (eb < need_eq) out_ids[gb + eb] = b + 0; eb++; }
+      if (g1) { out_ids[gb + (eb < need_eq ? eb : need_eq)] = b + 1; gb++; }
+      else if (e1) { if (eb < need_eq) out_ids[gb + eb] = b + 1; eb++; }
+      if (g2) { out_ids[gb + (eb < need_eq ? eb : need_eq)] = b + 2; gb++; }
+      else if (e2) { if (eb < need_eq) out_ids[gb + eb] = b + 2; eb++; }
+      if (g3) { out_ids[gb + (eb < need_eq ? eb : need_eq)] = b + 3; gb++; }
+      else if (e3) { if (eb < need_eq) out_ids[gb + eb] = b + 3; eb++; }
+      cur_gt += static_cast<int>(tot_p & 0xffffu);
+      cur_eq += static_cast<int>(tot_p >> 16);
+      if (cur_gt == gt_total && cur_eq >= need_eq) break;
+    }
+    return;
+  }
 
   if (n_tie1 <= 1024) {
     int cur_A = 0;
@@ -2091,13 +2168,15 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_sdpa_prefill_indep4w_c
 )cuda"
 R"cuda(
 // ============================================================================
-// Unified Paged QSA Batched Decode / Verify / Tree / Multi-Lane (T_tot <= 16)
+// Unified Paged QSA Batched Decode / Verify / Tree / Multi-Lane (T_tot <= 32)
 // ============================================================================
 
 // ----------------------------------------------------------------------------
 // Kernel 4A: qwen4_qsa_paged_batch_index_score_cuda
 // Scores index_pool blocks (and optional extra tree-completed 4-token blocks)
 // for each sparse lane/row. Dense rows and padded trailing blocks exit early.
+// Processes up to 32 rows per lane in 16-row SMEM chunks (16 KB sQ, 1 pass
+// when nr <= 16, 2 passes when 17 <= nr <= 32).
 // Grid: dim3((max_nb + 31) / 32, num_lanes, 1), Block: dim3(256, 1, 1)
 // ----------------------------------------------------------------------------
 __global__ __launch_bounds__(256, 2) void qwen4_qsa_paged_batch_index_score_cuda(
@@ -2130,8 +2209,8 @@ __global__ __launch_bounds__(256, 2) void qwen4_qsa_paged_batch_index_score_cuda
   if (max_lane_nb <= topk || b_base >= max_lane_nb) return;
 
   const int tid = static_cast<int>(threadIdx.x);
-  __shared__ int s_rows[16];
-  __shared__ int s_rcnt[16];
+  __shared__ int s_rows[32];
+  __shared__ int s_rcnt[32];
   __shared__ int s_nrows;
   __shared__ int s_max_eff;
   __shared__ __align__(16) nv_bfloat16 sQ[16 * 4 * ID];
@@ -2141,7 +2220,7 @@ __global__ __launch_bounds__(256, 2) void qwen4_qsa_paged_batch_index_score_cuda
     int nr = 0;
     int max_eff = 0;
     for (int q = 0; q < T_tot; ++q) {
-      if (row_to_lane[q] == lane && nr < 16) {
+      if (row_to_lane[q] == lane && nr < 32) {
         const int rc = has_extra ? min(4, max(0, row_extra_cnt[q])) : 0;
         const int eff = lane_nb + rc;
         if (eff > topk) {
@@ -2160,95 +2239,53 @@ __global__ __launch_bounds__(256, 2) void qwen4_qsa_paged_batch_index_score_cuda
   const int max_eff = s_max_eff;
   if (nr == 0 || b_base >= max_eff) return;
 
-  // Stage iq and optional iw for this lane's sparse rows into SMEM
-  const int total_u4 = (nr * 4 * ID) >> 3;
-  for (int idx = tid; idx < total_u4; idx += 256) {
-    const int vec = idx >> 4; // lr * 4 + h
-    const int d8 = idx & 15;
-    const int lr = vec >> 2;
-    const int h = vec & 3;
-    const int q = s_rows[lr];
-    const size_t q_row = iq_is_qhd
-        ? ((size_t)q * 4 + h)
-        : ((size_t)h * T_tot + q);
-    reinterpret_cast<uint4*>(sQ + (size_t)vec * ID)[d8] =
-        reinterpret_cast<const uint4*>(iq + q_row * ID)[d8];
-  }
-  if (tid < nr * 4) {
-    const int lr = tid >> 2;
-    const int h = tid & 3;
-    const int q = s_rows[lr];
-    if (iw != nullptr) {
-      const size_t idx = (size_t)q * 4 + h;
-      sW[lr][h] = iw_is_f32
-          ? reinterpret_cast<const float*>(iw)[idx]
-          : __bfloat162float(reinterpret_cast<const nv_bfloat16*>(iw)[idx]);
-    } else {
-      sW[lr][h] = 1.0f;
-    }
-  }
-  __syncthreads();
-
   const int hw = tid >> 4;
   const int lane16 = tid & 15;
   const unsigned int hw_mask = (hw & 1) ? 0xffff0000u : 0x0000ffffu;
   const int* bt_row = block_table + (size_t)lane * max_pages;
 
-#pragma unroll
-  for (int step = 0; step < 2; ++step) {
-    const int b = b_base + step * 16 + hw;
-    if (b < lane_nb) {
-      const int page_idx = b >> 3;
-      const int pg = (page_idx < max_pages) ? __ldg(bt_row + page_idx) : -1;
-      float kf[8];
-      if (pg >= 0 && pg < num_pool_blocks) {
-        const uint4 kv = reinterpret_cast<const uint4*>(
-            index_pool + ((size_t)pg * 8 + (b & 7)) * ID)[lane16];
-        const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&kv);
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          const float2 f = __bfloat1622float2(kp[j]);
-          kf[2 * j] = f.x;
-          kf[2 * j + 1] = f.y;
-        }
-      } else {
-#pragma unroll
-        for (int j = 0; j < 8; ++j) kf[j] = 0.0f;
-      }
+  for (int r_base = 0; r_base < nr; r_base += 16) {
+    const int chunk_nr = min(16, nr - r_base);
 
-      for (int lr = 0; lr < nr; ++lr) {
-        float sum_relu = 0.0f;
-#pragma unroll
-        for (int h = 0; h < 4; ++h) {
-          const uint4 qv = reinterpret_cast<const uint4*>(
-              sQ + ((size_t)lr * 4 + h) * ID)[lane16];
-          const __nv_bfloat162* qp = reinterpret_cast<const __nv_bfloat162*>(&qv);
-          float dot = 0.0f;
-#pragma unroll
-          for (int j = 0; j < 4; ++j) {
-            const float2 f = __bfloat1622float2(qp[j]);
-            dot = fmaf(f.x, kf[2 * j], fmaf(f.y, kf[2 * j + 1], dot));
-          }
-          dot += __shfl_xor_sync(hw_mask, dot, 8, 16);
-          dot += __shfl_xor_sync(hw_mask, dot, 4, 16);
-          dot += __shfl_xor_sync(hw_mask, dot, 2, 16);
-          dot += __shfl_xor_sync(hw_mask, dot, 1, 16);
-          sum_relu += sW[lr][h] * fmaxf(dot, 0.0f);
-        }
-        if (lane16 == 0) {
-          scores[(size_t)s_rows[lr] * score_stride + b] = sum_relu * INV_SQRT_ID;
-        }
+    // Stage iq and optional iw for this chunk's sparse rows into SMEM (<= 16 rows)
+    const int total_u4 = (chunk_nr * 4 * ID) >> 3;
+    for (int idx = tid; idx < total_u4; idx += 256) {
+      const int vec = idx >> 4; // lr * 4 + h
+      const int d8 = idx & 15;
+      const int lr = vec >> 2;
+      const int h = vec & 3;
+      const int q = s_rows[r_base + lr];
+      const size_t q_row = iq_is_qhd
+          ? ((size_t)q * 4 + h)
+          : ((size_t)h * T_tot + q);
+      reinterpret_cast<uint4*>(sQ + (size_t)vec * ID)[d8] =
+          reinterpret_cast<const uint4*>(iq + q_row * ID)[d8];
+    }
+    if (tid < chunk_nr * 4) {
+      const int lr = tid >> 2;
+      const int h = tid & 3;
+      const int q = s_rows[r_base + lr];
+      if (iw != nullptr) {
+        const size_t idx = (size_t)q * 4 + h;
+        sW[lr][h] = iw_is_f32
+            ? reinterpret_cast<const float*>(iw)[idx]
+            : __bfloat162float(reinterpret_cast<const nv_bfloat16*>(iw)[idx]);
+      } else {
+        sW[lr][h] = 1.0f;
       }
-    } else if (has_extra && b < max_eff) {
-      const int e_idx = b - lane_nb;
-      for (int lr = 0; lr < nr; ++lr) {
-        if (e_idx >= s_rcnt[lr]) continue;
-        const int q = s_rows[lr];
-        const int eid = __ldg(row_extra_ids + q * 4 + e_idx);
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int step = 0; step < 2; ++step) {
+      const int b = b_base + step * 16 + hw;
+      if (b < lane_nb) {
+        const int page_idx = b >> 3;
+        const int pg = (page_idx < max_pages) ? __ldg(bt_row + page_idx) : -1;
         float kf[8];
-        if (eid >= 0 && eid < num_extra) {
+        if (pg >= 0 && pg < num_pool_blocks) {
           const uint4 kv = reinterpret_cast<const uint4*>(
-              extra_index_keys + (size_t)eid * ID)[lane16];
+              index_pool + ((size_t)pg * 8 + (b & 7)) * ID)[lane16];
           const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&kv);
 #pragma unroll
           for (int j = 0; j < 4; ++j) {
@@ -2260,30 +2297,107 @@ __global__ __launch_bounds__(256, 2) void qwen4_qsa_paged_batch_index_score_cuda
 #pragma unroll
           for (int j = 0; j < 8; ++j) kf[j] = 0.0f;
         }
-        float sum_relu = 0.0f;
+
+        for (int lr = 0; lr < chunk_nr; ++lr) {
+          float sum_relu = 0.0f;
 #pragma unroll
-        for (int h = 0; h < 4; ++h) {
-          const uint4 qv = reinterpret_cast<const uint4*>(
-              sQ + ((size_t)lr * 4 + h) * ID)[lane16];
-          const __nv_bfloat162* qp = reinterpret_cast<const __nv_bfloat162*>(&qv);
-          float dot = 0.0f;
+          for (int h = 0; h < 4; ++h) {
+            const uint4 qv = reinterpret_cast<const uint4*>(
+                sQ + ((size_t)lr * 4 + h) * ID)[lane16];
+            const __nv_bfloat162* qp = reinterpret_cast<const __nv_bfloat162*>(&qv);
+            float dot = 0.0f;
 #pragma unroll
-          for (int j = 0; j < 4; ++j) {
-            const float2 f = __bfloat1622float2(qp[j]);
-            dot = fmaf(f.x, kf[2 * j], fmaf(f.y, kf[2 * j + 1], dot));
+            for (int j = 0; j < 4; ++j) {
+              const float2 f = __bfloat1622float2(qp[j]);
+              dot = fmaf(f.x, kf[2 * j], fmaf(f.y, kf[2 * j + 1], dot));
+            }
+            dot += __shfl_xor_sync(hw_mask, dot, 8, 16);
+            dot += __shfl_xor_sync(hw_mask, dot, 4, 16);
+            dot += __shfl_xor_sync(hw_mask, dot, 2, 16);
+            dot += __shfl_xor_sync(hw_mask, dot, 1, 16);
+            sum_relu += sW[lr][h] * fmaxf(dot, 0.0f);
           }
-          dot += __shfl_xor_sync(hw_mask, dot, 8, 16);
-          dot += __shfl_xor_sync(hw_mask, dot, 4, 16);
-          dot += __shfl_xor_sync(hw_mask, dot, 2, 16);
-          dot += __shfl_xor_sync(hw_mask, dot, 1, 16);
-          sum_relu += sW[lr][h] * fmaxf(dot, 0.0f);
+          if (lane16 == 0) {
+            scores[(size_t)s_rows[r_base + lr] * score_stride + b] =
+                sum_relu * INV_SQRT_ID;
+          }
         }
-        if (lane16 == 0) {
-          scores[(size_t)q * score_stride + b] = sum_relu * INV_SQRT_ID;
+      } else if (has_extra && b < max_eff) {
+        const int e_idx = b - lane_nb;
+        for (int lr = 0; lr < chunk_nr; ++lr) {
+          if (e_idx >= s_rcnt[r_base + lr]) continue;
+          const int q = s_rows[r_base + lr];
+          const int eid = __ldg(row_extra_ids + q * 4 + e_idx);
+          float kf[8];
+          if (eid >= 0 && eid < num_extra) {
+            const uint4 kv = reinterpret_cast<const uint4*>(
+                extra_index_keys + (size_t)eid * ID)[lane16];
+            const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&kv);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+              const float2 f = __bfloat1622float2(kp[j]);
+              kf[2 * j] = f.x;
+              kf[2 * j + 1] = f.y;
+            }
+          } else {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) kf[j] = 0.0f;
+          }
+          float sum_relu = 0.0f;
+#pragma unroll
+          for (int h = 0; h < 4; ++h) {
+            const uint4 qv = reinterpret_cast<const uint4*>(
+                sQ + ((size_t)lr * 4 + h) * ID)[lane16];
+            const __nv_bfloat162* qp = reinterpret_cast<const __nv_bfloat162*>(&qv);
+            float dot = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+              const float2 f = __bfloat1622float2(qp[j]);
+              dot = fmaf(f.x, kf[2 * j], fmaf(f.y, kf[2 * j + 1], dot));
+            }
+            dot += __shfl_xor_sync(hw_mask, dot, 8, 16);
+            dot += __shfl_xor_sync(hw_mask, dot, 4, 16);
+            dot += __shfl_xor_sync(hw_mask, dot, 2, 16);
+            dot += __shfl_xor_sync(hw_mask, dot, 1, 16);
+            sum_relu += sW[lr][h] * fmaxf(dot, 0.0f);
+          }
+          if (lane16 == 0) {
+            scores[(size_t)q * score_stride + b] = sum_relu * INV_SQRT_ID;
+          }
         }
       }
     }
+
+    if (r_base + 16 < nr) {
+      __syncthreads();
+    }
   }
+}
+
+__device__ __forceinline__ int pqsa_batch_row_complete(
+    const int* __restrict__ row_to_lane,
+    const int* __restrict__ query_ends,
+    const int* __restrict__ lane_num_blocks,
+    const int* __restrict__ row_extra_cnt,
+    const int* __restrict__ lane_tree_base_pos,
+    int q,
+    int num_lanes,
+    int max_pages,
+    int mask_mode) {
+  const int lane = row_to_lane[q];
+  const int lane_nb = (lane >= 0 && lane < num_lanes)
+      ? min(max(0, lane_num_blocks[lane]), max_pages * 8)
+      : 0;
+  const int tbase =
+      (mask_mode == 1 && lane_tree_base_pos != nullptr && lane >= 0 && lane < num_lanes)
+          ? max(0, lane_tree_base_pos[lane])
+          : 0;
+  if (mask_mode == 1 && row_extra_cnt != nullptr) {
+    const int rc = min(4, max(0, row_extra_cnt[q]));
+    return (rc > 0) ? (lane_nb + rc) : min(tbase >> 2, lane_nb);
+  }
+  const int eff_end = (mask_mode == 1) ? tbase : query_ends[q];
+  return min(max(0, eff_end) >> 2, lane_nb);
 }
 
 // ----------------------------------------------------------------------------
@@ -2297,6 +2411,7 @@ __global__ __launch_bounds__(256, 4) void qwen4_qsa_paged_batch_topk_cuda(
     const int* __restrict__ query_ends,
     const int* __restrict__ lane_num_blocks,
     const int* __restrict__ row_extra_cnt,
+    const int* __restrict__ lane_tree_base_pos,
     int* __restrict__ block_ids,
     int* __restrict__ num_selected,
     int* __restrict__ row_is_dense,
@@ -2304,22 +2419,12 @@ __global__ __launch_bounds__(256, 4) void qwen4_qsa_paged_batch_topk_cuda(
     int max_pages,
     int score_stride,
     int topk,
-    int mask_mode,
-    int tree_base_pos) {
+    int mask_mode) {
   const int q = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
-  const int lane = row_to_lane[q];
-  const int lane_nb = (lane >= 0 && lane < num_lanes)
-      ? min(max(0, lane_num_blocks[lane]), max_pages * 8)
-      : 0;
-  int complete;
-  if (mask_mode == 1 && row_extra_cnt != nullptr) {
-    const int rc = min(4, max(0, row_extra_cnt[q]));
-    complete = lane_nb + rc;
-  } else {
-    const int eff_end = (mask_mode == 1) ? tree_base_pos : query_ends[q];
-    complete = min(max(0, eff_end) >> 2, lane_nb);
-  }
+  const int complete = pqsa_batch_row_complete(
+      row_to_lane, query_ends, lane_num_blocks, row_extra_cnt,
+      lane_tree_base_pos, q, num_lanes, max_pages, mask_mode);
   if (complete <= topk) {
     if (tid == 0) {
       row_is_dense[q] = 1;
@@ -2331,6 +2436,144 @@ __global__ __launch_bounds__(256, 4) void qwen4_qsa_paged_batch_topk_cuda(
   int* out_ids = block_ids + (size_t)q * topk;
   const float* srow = scores + (size_t)q * score_stride;
   pqsa_radix_topk_row(srow, complete, topk, out_ids, tid);
+  if (tid == 0) num_selected[q] = topk;
+}
+
+)cuda"
+R"cuda(
+// ----------------------------------------------------------------------------
+// Kernel 4B-1: qwen4_qsa_paged_batch_topk_split_stage1_cuda
+// 2-Stage Split-K Batch Top-K Stage 1: partitions [0, complete) into num_splits
+// 4-float-aligned contiguous slices and extracts each slice's exact local top-K
+// (in strictly ascending original block index order). Bit-exact with Kernel 4B!
+// Grid: dim3(num_splits, T_tot, 1), Block: dim3(256, 1, 1)
+// ----------------------------------------------------------------------------
+__global__ __launch_bounds__(256, 4) void qwen4_qsa_paged_batch_topk_split_stage1_cuda(
+    const float* __restrict__ scores,
+    const int* __restrict__ row_to_lane,
+    const int* __restrict__ query_ends,
+    const int* __restrict__ lane_num_blocks,
+    const int* __restrict__ row_extra_cnt,
+    const int* __restrict__ lane_tree_base_pos,
+    float* __restrict__ cand_scores,
+    int* __restrict__ cand_ids,
+    int num_lanes,
+    int max_pages,
+    int score_stride,
+    int cand_row_stride,
+    int topk,
+    int num_splits,
+    int mask_mode) {
+  const int split = static_cast<int>(blockIdx.x);
+  const int q = static_cast<int>(blockIdx.y);
+  const int tid = static_cast<int>(threadIdx.x);
+
+  const int complete = pqsa_batch_row_complete(
+      row_to_lane, query_ends, lane_num_blocks, row_extra_cnt,
+      lane_tree_base_pos, q, num_lanes, max_pages, mask_mode);
+  const int min_split_complete = max(2048, num_splits * topk);
+  if (complete <= min_split_complete) return;
+
+  const int chunk = (((complete + num_splits - 1) / num_splits + 3) & ~3);
+  const int start = split * chunk;
+  if (start >= complete) return;
+  const int end = min(start + chunk, complete);
+  const int len = end - start;
+
+  const float* srow = scores + (size_t)q * score_stride;
+  const size_t dst_off = (size_t)q * cand_row_stride + (size_t)split * topk;
+  float* dst_scores = cand_scores + dst_off;
+  int* dst_ids = cand_ids + dst_off;
+
+  if (len <= topk) {
+    for (int i = tid; i < len; i += 256) {
+      const int orig = start + i;
+      dst_scores[i] = srow[orig];
+      dst_ids[i] = orig;
+    }
+    return;
+  }
+
+  pqsa_radix_topk_row(srow + start, len, topk, dst_ids, tid);
+  __syncthreads();
+  for (int i = tid; i < topk; i += 256) {
+    const int orig = start + dst_ids[i];
+    dst_scores[i] = srow[orig];
+    dst_ids[i] = orig;
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4B-2: qwen4_qsa_paged_batch_topk_split_stage2_cuda
+// 2-Stage Split-K Batch Top-K Stage 2: merges Stage 1's contiguous ascending-ID
+// candidate list into the exact final top-K (preserving exact smaller-orig-ID
+// tie-breaking and strictly ascending output order). Short/dense rows in a
+// mixed multi-lane batch fall back directly to single-pass pqsa_radix_topk_row.
+// Grid: dim3(T_tot, 1, 1), Block: dim3(256, 1, 1)
+// ----------------------------------------------------------------------------
+__global__ __launch_bounds__(256, 4) void qwen4_qsa_paged_batch_topk_split_stage2_cuda(
+    const float* __restrict__ scores,
+    const float* __restrict__ cand_scores,
+    const int* __restrict__ cand_ids,
+    const int* __restrict__ row_to_lane,
+    const int* __restrict__ query_ends,
+    const int* __restrict__ lane_num_blocks,
+    const int* __restrict__ row_extra_cnt,
+    const int* __restrict__ lane_tree_base_pos,
+    int* __restrict__ block_ids,
+    int* __restrict__ num_selected,
+    int* __restrict__ row_is_dense,
+    int num_lanes,
+    int max_pages,
+    int score_stride,
+    int cand_row_stride,
+    int topk,
+    int num_splits,
+    int mask_mode) {
+  const int q = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+
+  const int complete = pqsa_batch_row_complete(
+      row_to_lane, query_ends, lane_num_blocks, row_extra_cnt,
+      lane_tree_base_pos, q, num_lanes, max_pages, mask_mode);
+  if (complete <= topk) {
+    if (tid == 0) {
+      row_is_dense[q] = 1;
+      num_selected[q] = 0;
+    }
+    return;
+  }
+  if (tid == 0) row_is_dense[q] = 0;
+  int* out_ids = block_ids + (size_t)q * topk;
+
+  const int min_split_complete = max(2048, num_splits * topk);
+  if (complete <= min_split_complete) {
+    const float* srow = scores + (size_t)q * score_stride;
+    pqsa_radix_topk_row(srow, complete, topk, out_ids, tid);
+    if (tid == 0) num_selected[q] = topk;
+    return;
+  }
+
+  const int chunk = (((complete + num_splits - 1) / num_splits + 3) & ~3);
+  const int full_splits = complete / chunk;
+  const int rem = complete - full_splits * chunk;
+  const int n_cand = full_splits * topk + min(rem, topk);
+
+  const float* c_scores = cand_scores + (size_t)q * cand_row_stride;
+  const int* c_ids = cand_ids + (size_t)q * cand_row_stride;
+  if (n_cand <= topk) {
+    for (int i = tid; i < n_cand; i += 256) {
+      out_ids[i] = c_ids[i];
+    }
+    if (tid == 0) num_selected[q] = n_cand;
+    return;
+  }
+
+  pqsa_radix_topk_row(c_scores, n_cand, topk, out_ids, tid);
+  __syncthreads();
+  for (int i = tid; i < topk; i += 256) {
+    out_ids[i] = c_ids[out_ids[i]];
+  }
   if (tid == 0) num_selected[q] = topk;
 }
 
@@ -2396,7 +2639,7 @@ R"cuda(
 // Kernel 4C: qwen4_qsa_paged_batch_sdpa_cuda<SPLIT_K, MASK_MODE, ALL_DENSE>
 // 4-warp D-split BF16 Tensor-Core Split-K Paged SDPA (41.5 KB SMEM, 2 CTAs/SM).
 // Handles AR decode (T=1), linear DFlash2 verify (T=2..4), tree DFlash2 verify
-// (T=2..16, MASK_MODE=1), and multi-lane batches (L=1..4, mixed dense/sparse)!
+// (T=2..32, MASK_MODE=1), and multi-lane batches (L=1..32, mixed dense/sparse)!
 // Grid: dim3(num_splits, T_tot, Hkv), Block: dim3(32, 4, 1)
 // ----------------------------------------------------------------------------
 __device__ __forceinline__ void pqsa_load_paged_kv256_tile(
@@ -2429,6 +2672,8 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_batch_sdpa_cuda(
     const int* __restrict__ num_selected,
     const int* __restrict__ row_is_dense,
     const unsigned int* __restrict__ tree_mask,
+    const int* __restrict__ lane_tree_base_pos,
+    const int* __restrict__ lane_tree_len,
     const int* __restrict__ extra_kv_slots,
     const int* __restrict__ row_extra_ids,
     const int* __restrict__ row_extra_cnt,
@@ -2444,7 +2689,6 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_batch_sdpa_cuda(
     int num_pool_blocks,
     int num_extra,
     int topk,
-    int tree_base_pos,
     float scale_log2,
     int num_splits) {
   constexpr int D = 256;
@@ -2467,10 +2711,22 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_batch_sdpa_cuda(
   const int q_end = lane_valid ? min(max(0, query_ends[q]), max_kv) : 0;
   const int is_dense = ALL_DENSE ? 1 : row_is_dense[q];
   const unsigned int tmask = (MASK_MODE == 1) ? tree_mask[q] : 0u;
+  const int lane_tbase =
+      (MASK_MODE == 1 && lane_valid && lane_tree_base_pos != nullptr)
+          ? max(0, lane_tree_base_pos[req_lane])
+          : 0;
+  const int lane_tlen =
+      (MASK_MODE == 1 && lane_valid && lane_tree_len != nullptr)
+          ? min(32, max(0, lane_tree_len[req_lane]))
+          : 0;
   const bool has_extra =
       (MASK_MODE == 1) && (!ALL_DENSE) && (extra_kv_slots != nullptr);
   const int extra_cnt = has_extra ? min(4, max(0, row_extra_cnt[q])) : 0;
   const unsigned int eff_tail_mask = has_extra ? tail_mask[q] : tmask;
+  const unsigned int valid_tmask =
+      (lane_tlen >= 32)
+          ? eff_tail_mask
+          : ((lane_tlen > 0) ? (eff_tail_mask & ((1u << lane_tlen) - 1u)) : 0u);
   const int lane_nb =
       lane_valid ? min(max(0, lane_num_blocks[req_lane]), max_pages * 8) : 0;
 
@@ -2489,9 +2745,9 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_batch_sdpa_cuda(
       num_blk_tiles = (prefix_len + 31) >> 5;
       total_tiles = num_blk_tiles;
     } else {
-      prefix_len = min(max(0, tree_base_pos), max_kv);
+      prefix_len = min(lane_tbase, max_kv);
       num_blk_tiles = (prefix_len + 31) >> 5;
-      total_tiles = num_blk_tiles + 1;
+      total_tiles = num_blk_tiles + (lane_tlen > 0 ? 1 : 0);
     }
   } else {
     num_sel = num_selected[q];
@@ -2503,7 +2759,7 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_batch_sdpa_cuda(
       num_comm_tail_tiles = (comm_tail_len + 31) >> 5;
       total_tiles = num_blk_tiles + num_comm_tail_tiles;
     } else {
-      prefix_len = min(max(0, tree_base_pos), max_kv);
+      prefix_len = min(lane_tbase, max_kv);
       if (has_extra && extra_cnt > 0) {
         tail_start = prefix_len;
         comm_tail_len = 0;
@@ -2513,8 +2769,8 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_batch_sdpa_cuda(
         comm_tail_len = max(0, prefix_len - tail_start);
       }
       const bool has_tail =
-          !(has_extra && comm_tail_len == 0 && eff_tail_mask == 0u);
-      fused_tree_tail = has_tail && (comm_tail_len + T_tot <= 32);
+          !(has_extra && comm_tail_len == 0 && valid_tmask == 0u);
+      fused_tree_tail = has_tail && (comm_tail_len + lane_tlen <= 32);
       num_comm_tail_tiles =
           (!has_tail || fused_tree_tail) ? 0 : ((comm_tail_len + 31) >> 5);
       total_tiles = num_blk_tiles + num_comm_tail_tiles + (has_tail ? 1 : 0);
@@ -2573,8 +2829,8 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_batch_sdpa_cuda(
           const int cand = tile_idx * 32 + tid;
           if (cand < prefix_len) kp = cand;
         } else if constexpr (MASK_MODE == 1) {
-          if (tid < T_tot && ((tmask >> tid) & 1u)) {
-            const int cand = tree_base_pos + tid;
+          if (tid < lane_tlen && ((tmask >> tid) & 1u)) {
+            const int cand = lane_tbase + tid;
             if (cand >= 0 && cand < q_end) kp = cand;
           }
         }
@@ -2620,14 +2876,14 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_batch_sdpa_cuda(
               kp = tail_start + tid;
             } else {
               const int j = tid - comm_tail_len;
-              if (j < T_tot && ((eff_tail_mask >> j) & 1u)) {
-                const int cand = tree_base_pos + j;
+              if (j < lane_tlen && ((valid_tmask >> j) & 1u)) {
+                const int cand = lane_tbase + j;
                 if (cand >= 0 && cand < q_end) kp = cand;
               }
             }
           } else {
-            if (tid < T_tot && ((eff_tail_mask >> tid) & 1u)) {
-              const int cand = tree_base_pos + tid;
+            if (tid < lane_tlen && ((valid_tmask >> tid) & 1u)) {
+              const int cand = lane_tbase + tid;
               if (cand >= 0 && cand < q_end) kp = cand;
             }
           }

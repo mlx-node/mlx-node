@@ -746,6 +746,16 @@ impl Paged {
         } else {
             max_blocks
         };
+        let pool_cfg = g.config(max_blocks, store.ctx)?;
+        let projected_initial_bytes =
+            mlx_paged_attn::LayerKVPool::projected_initial_resident_bytes_with_layout(
+                &pool_cfg,
+                initial_blocks,
+                max_blocks,
+                paged::PAGE_DTYPE,
+                g.layout(),
+            )
+            .map_err(bad)?;
         let registration = Self::model_registration(store, page);
         crate::array::memory::synchronize_and_clear_cache();
         let gov: &'static Governor = crate::engine::governor::governor();
@@ -755,10 +765,11 @@ impl Paged {
             u64::MAX
         };
         let (governor, (adapter, pool)) = start_under_growth_lock(gov, || {
-            gov.load_pool(registration, u64::from(initial_blocks) * page, || {
+            gov.load_pool(registration, projected_initial_bytes, || {
                 let mut adapter = create(&g, store.ctx, initial_blocks, max_blocks, ceiling)
                     .map_err(|e| e.reason)?;
-                let pool = coordinator().register_pool(block_bytes(&adapter));
+                let pool = coordinator().register_pool(adapter.pool_resident_bytes());
+                crate::engine::persistence::attach_pool_live_reader(&adapter, &pool);
                 if initial_blocks < max_blocks {
                     let pool_id = pool.id();
                     adapter.set_pool_growth_notifier(Some(std::sync::Arc::new(move |bytes| {

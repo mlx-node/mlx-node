@@ -822,3 +822,193 @@ fn failed_apply_promotes_next_debug_recovery_to_info() {
         "routine post-recovery Debug apply must not emit INFO: {events:?}"
     );
 }
+
+/// Regression test (Round 6 Finding 2): read-only live pool-byte queries
+/// (`registered_pool_bytes`, `registered_pool_bytes_excluding`) must NOT
+/// overwrite `entry.bytes`, or a subsequent `update_pool` after a resize sees
+/// `entry.bytes == new_bytes` and swallows both the MLX cache-limit recompute
+/// and the governor notification.
+#[test]
+fn live_pool_query_before_update_pool_does_not_swallow_recompute_or_governor_notify() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let coord = CacheLimitCoordinator::new_for_log_test();
+    let model = coord.register(4 * GIB);
+    let model_id = model.id();
+    std::mem::forget(model);
+
+    let live_bytes = Arc::new(AtomicU64::new(GIB));
+    let pool = coord.register_pool(GIB);
+    let pool_id = pool.id();
+    std::mem::forget(pool);
+    {
+        let reader_bytes = Arc::clone(&live_bytes);
+        coord.set_pool_live_reader(
+            pool_id,
+            Some(Arc::new(move || Some(reader_bytes.load(Ordering::Acquire)))),
+        );
+    }
+
+    let staging = mlx_paged_attn::RESTORE_STAGING_BYTES;
+    assert_eq!(coord.registered_pool_bytes(), GIB + staging);
+    let cap_before = coord.active_cap_bytes().expect("cap must be applied");
+    let gov_before = coord.governor_notification_count_for_test();
+
+    // 1. Advance live reader to 3 GiB (simulating pool grow before notifier runs).
+    live_bytes.store(3 * GIB, Ordering::Release);
+
+    // 2. Another model queries live pool totals before `update_pool` fires.
+    assert_eq!(coord.registered_pool_bytes(), 3 * GIB + staging);
+    assert_eq!(
+        coord.registered_pool_bytes_excluding(None),
+        3 * GIB + staging
+    );
+    assert_eq!(
+        coord.active_cap_bytes(),
+        Some(cap_before),
+        "read-only pool query must not mutate applied cap"
+    );
+    assert_eq!(
+        coord.governor_notification_count_for_test(),
+        gov_before,
+        "read-only pool query must not fire governor notification"
+    );
+
+    // 3. Grow notifier now calls `update_pool(pool_id, 3 GiB)`: MUST refresh
+    //    BOTH the MLX cache limit AND the governor notification!
+    let ((), events) = capture_cache_limit_logs(|| coord.update_pool(pool_id, 3 * GIB));
+    assert_eq!(cap_set_levels(&events), vec![tracing::Level::INFO]);
+    assert_eq!(
+        coord.active_cap_bytes(),
+        Some(cap_before - (2 * GIB) as usize),
+        "MLX cache limit must drop by the 2 GiB pool growth"
+    );
+    assert_eq!(
+        coord.governor_notification_count_for_test(),
+        gov_before + 1,
+        "governor notification must NOT be swallowed after read-only query"
+    );
+
+    // 4. Delayed shrink (e.g. surviving VMM view drop): live query drops
+    //    immediately and subsequent `update_pool` still refreshes cap + governor.
+    live_bytes.store(GIB, Ordering::Release);
+    assert_eq!(coord.registered_pool_bytes(), GIB + staging);
+    let ((), events) = capture_cache_limit_logs(|| coord.update_pool(pool_id, GIB));
+    assert_eq!(cap_set_levels(&events), vec![tracing::Level::INFO]);
+    assert_eq!(coord.active_cap_bytes(), Some(cap_before));
+    assert_eq!(coord.governor_notification_count_for_test(), gov_before + 2);
+
+    coord.unregister_pool(pool_id);
+    coord.unregister(model_id);
+}
+
+/// Regression test (Round 9): a single `recompute_locked_with` must read each
+/// live pool reader at most ONCE so `last_recomputed_pools_sum` can never
+/// diverge from the pool sum used to compute the cap. If a reader returned
+/// `[high, low]` across two reads in the same recompute, `last_recomputed_pools_sum`
+/// would record `high` while the applied cap loosened to `low`, causing a later
+/// regrow back to `high` via `update_pool` to look unchanged and leave the
+/// looser cap stuck.
+#[test]
+fn recompute_reads_live_pool_once_and_recovers_after_dip_and_regrow() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    const TEST_POLICY: Option<PolicyOverride> = Some(PolicyOverride {
+        wired: 64 * GIB,
+        headroom: 0,
+    });
+    const HIGH: u64 = 4 * GIB;
+    const LOW: u64 = GIB;
+
+    let coord = CacheLimitCoordinator::new_for_log_test();
+    let model = coord.register(4 * GIB);
+    let model_id = model.id();
+    std::mem::forget(model);
+
+    let pool = coord.register_pool(HIGH);
+    let pool_id = pool.id();
+    std::mem::forget(pool);
+
+    let cap_at_high = coord.active_cap_bytes().expect("cap at high must be set");
+    let cap_at_low = cap_at_high + (HIGH - LOW) as usize;
+
+    // Scripted reader: call 0 (from `set_pool_live_reader`) -> HIGH,
+    // call 1 (recompute #1) -> HIGH, call 2 (recompute #2) -> LOW,
+    // any subsequent call -> `live_after_script` (initially HIGH).
+    let read_count = Arc::new(AtomicUsize::new(0));
+    let live_after_script = Arc::new(AtomicU64::new(HIGH));
+    {
+        let reads = Arc::clone(&read_count);
+        let fallback = Arc::clone(&live_after_script);
+        coord.set_pool_live_reader(
+            pool_id,
+            Some(Arc::new(move || {
+                let idx = reads.fetch_add(1, Ordering::AcqRel);
+                Some(match idx {
+                    0 | 1 => HIGH,
+                    2 => LOW,
+                    _ => fallback.load(Ordering::Acquire),
+                })
+            })),
+        );
+    }
+    assert_eq!(
+        read_count.load(Ordering::Acquire),
+        1,
+        "set_pool_live_reader probes the reader once"
+    );
+
+    // 1. A single `recompute_locked_with` must read the live reader ONCE
+    //    (consuming index 1 = HIGH, NOT also consuming index 2 = LOW).
+    {
+        let mut state = coord.state_for_test().lock().unwrap();
+        recompute_locked_with(&mut state, ApplyLogLevel::Info, TEST_POLICY, |_| Ok(0.0));
+        assert_eq!(
+            read_count.load(Ordering::Acquire),
+            2,
+            "single recompute_locked_with must read each live pool reader exactly once"
+        );
+        assert_eq!(
+            state.limit.last_applied,
+            Some(cap_at_high),
+            "recompute must keep the cap matching the single HIGH snapshot"
+        );
+    }
+
+    // 2. Next recompute observes the dip to LOW (index 2 = LOW) and records
+    //    `last_recomputed_pools_sum` matching the looser cap.
+    {
+        let mut state = coord.state_for_test().lock().unwrap();
+        recompute_locked_with(&mut state, ApplyLogLevel::Info, TEST_POLICY, |_| {
+            Ok(cap_at_high as f64)
+        });
+        assert_eq!(
+            read_count.load(Ordering::Acquire),
+            3,
+            "second recompute_locked_with must also read the live reader exactly once"
+        );
+        assert_eq!(
+            state.limit.last_applied,
+            Some(cap_at_low),
+            "cap must loosen to LOW after observing the dip"
+        );
+    }
+
+    // 3. Pool regrows back to HIGH (matching the stored `entry.bytes = HIGH`)
+    //    and calls `update_pool(pool_id, HIGH)`. Because `last_recomputed_pools_sum`
+    //    faithfully recorded LOW, `update_pool` detects the stale cap and tightens
+    //    it back to `cap_at_high`.
+    live_after_script.store(HIGH, Ordering::Release);
+    let ((), events) = capture_cache_limit_logs(|| coord.update_pool(pool_id, HIGH));
+    assert_eq!(cap_set_levels(&events), vec![tracing::Level::INFO]);
+    assert_eq!(
+        coord.active_cap_bytes(),
+        Some(cap_at_high),
+        "regrow back to HIGH via update_pool must recompute cap to tighter HIGH value"
+    );
+
+    coord.unregister_pool(pool_id);
+    coord.unregister(model_id);
+}

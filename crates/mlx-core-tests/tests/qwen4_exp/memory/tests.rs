@@ -725,17 +725,19 @@ fn cuda_tiled_bf16_prefill_scratch_admits_direct_residency_on_spark_128gb() {
             with_cuda_planned_prefill_chunk(Some(4096), || {
                 let scratch_64k = prefill_scratch(&c, 4096, 65_536);
                 let scratch_256k = prefill_scratch(&c, 4096, 262_144);
-                // Real peak is ~1.05 GiB; tiled estimate stays ~1.46-1.48 GiB
+                // Real peak is ~1.05 GiB; tiled estimate caps at `kTargetScratchFloats`
+                // (64M floats = 256 MiB) by 64k and stays bounded through 256k
                 // (vs ~6.16 GiB Metal FP32 overcount).
                 assert!(
-                    scratch_64k > gib(1.1) && scratch_64k < gib(1.7),
-                    "expected tiled 4096-row scratch at 64k in 1.1..1.7 GiB, got {} MiB",
+                    scratch_64k > gib(1.1) && scratch_64k < gib(1.75),
+                    "expected tiled 4096-row scratch at 64k in 1.1..1.75 GiB, got {} MiB",
                     scratch_64k >> 20
                 );
                 assert!(
-                    scratch_256k > scratch_64k && scratch_256k < gib(1.75),
-                    "expected tiled 4096-row scratch at 256k < 1.75 GiB, got {} MiB",
-                    scratch_256k >> 20
+                    scratch_256k >= scratch_64k && scratch_256k < gib(1.75),
+                    "expected tiled 4096-row scratch at 256k in [scratch_64k, 1.75 GiB), got {} MiB (64k={} MiB)",
+                    scratch_256k >> 20,
+                    scratch_64k >> 20
                 );
 
                 // Verify RTX Spark 118.49 GiB host with 28.2 GiB live memory,

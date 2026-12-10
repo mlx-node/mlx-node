@@ -77,6 +77,25 @@ describe('desktop quit', () => {
     expect(settled.report).not.toHaveBeenCalled();
   });
 
+  it('begins the shutdown in the before-quit event itself, before the drain starts', () => {
+    const order: string[] = [];
+    const quit = createQuitHandler({
+      beginShutdown: () => order.push('begin'),
+      shutdown: () => {
+        order.push('shutdown');
+        return Promise.resolve();
+      },
+      deadlineMs: 14_000,
+      installUpdate: () => false,
+      shouldRelaunch: () => false,
+      relaunch: vi.fn(),
+      quit: vi.fn(),
+      report: vi.fn(),
+    });
+    quit({ preventDefault: () => order.push('prevent') });
+    expect(order).toEqual(['prevent', 'begin', 'shutdown']);
+  });
+
   it('an update install keeps its own quit even when a request is stuck', async () => {
     const install = vi.fn();
     const options = {

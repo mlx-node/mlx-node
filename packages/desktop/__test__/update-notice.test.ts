@@ -289,14 +289,21 @@ describe('the announced file', () => {
   it('drives the notice end to end: told once, then not again after a restart', async () => {
     const path = updateNoticeFile(dir);
     for (const expected of [1, 0]) {
+      const writes: Array<Promise<void>> = [];
       const { fake, notice, set } = harness('install', {
         load: () => readAnnounced(path),
-        save: (version) => writeAnnounced(path, version),
+        save: (version) => {
+          const write = writeAnnounced(path, version);
+          writes.push(write);
+          return write;
+        },
       });
       await notice.start();
       set('ready', '0.0.29');
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      await flush();
+      await Promise.all(writes);
       expect(fake.notices).toHaveLength(expected);
+      expect(writes).toHaveLength(expected);
     }
   });
 });

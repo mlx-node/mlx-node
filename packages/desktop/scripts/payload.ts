@@ -17,7 +17,7 @@ import {
 } from '../../core/metallib-select.js';
 import { PDFJS_WORKER, pdfjsBase } from '../../dashboard/ui/pdfjs-assets.js';
 import { brokenAppImports } from './app-imports.js';
-import { APP_RUNTIME_DIRS, APP_RUNTIME_FILES } from './app-layout.js';
+import { APP_FRAME_PRELOAD, APP_PRELOAD, APP_RUNTIME_DIRS, APP_RUNTIME_FILES } from './app-layout.js';
 
 /**
  * The three native files, which MUST end up in ONE directory together.
@@ -92,17 +92,26 @@ export function resolvePayload(repoRoot: string): PayloadSource {
   if (!existsSync(join(appDir, 'dist', 'main', 'index.js'))) {
     throw new PayloadError(`Desktop main not built: ${join(appDir, 'dist', 'main', 'index.js')}`, 'yarn build:ts');
   }
-  if (!existsSync(join(appDir, 'dist', 'preload', 'index.cjs'))) {
-    // Its own check: `.cts` is easy to drop from tsconfig `include`, since
-    // `src/**/*.ts` does NOT match `.cts`, and the symptom is a window that opens
-    // with no bridge rather than a build error.
-    throw new PayloadError(
-      `Preload not built: ${join(appDir, 'dist', 'preload', 'index.cjs')} — is "src/**/*.cts" in tsconfig include?`,
-      'yarn build:ts',
-    );
-  }
+  checkPreloads(appDir);
 
   return { native, wwwRoot, appDir };
+}
+
+/**
+ * Both sandboxed preloads tsc emits from `.cts`: the window's and the frames'. Their own check: `.cts` is easy to drop
+ * from tsconfig `include`, whose `.ts` glob does NOT match `.cts`, and the symptom is a window that opens with no
+ * bridge, or a Peek page that never reports a sign-in form, rather than a build error.
+ */
+export function checkPreloads(appDir: string): void {
+  for (const [what, file] of [
+    ['Preload', APP_PRELOAD],
+    ['Frame preload', APP_FRAME_PRELOAD],
+  ] as const) {
+    const path = join(appDir, file);
+    if (!existsSync(path)) {
+      throw new PayloadError(`${what} not built: ${path} — is "src/**/*.cts" in tsconfig include?`, 'yarn build:ts');
+    }
+  }
 }
 
 /**
@@ -189,6 +198,24 @@ export function codesignArgs(opts: {
   if (opts.entitlements !== undefined) args.push('--entitlements', opts.entitlements);
   args.push(opts.file);
   return args;
+}
+
+/**
+ * The one helper bundle Electron runs a `utilityProcess` forked with `allowLoadingUnsignedLibraries` from: the
+ * 1Password helper. `productName` is the app name, so packager names it `<app> Helper (Plugin).app`.
+ */
+export function pluginHelperBundle(appName: string): string {
+  return `${appName} Helper (Plugin).app`;
+}
+
+/**
+ * The entitlements a signed path gets: the plugin helper bundle and every file inside it get `plugin`
+ * (`build/entitlements.plugin.mac.plist`, which adds `disable-library-validation` so the 1Password helper can load the
+ * 1Password app's library); every other path gets `main`. Matched by whole path segment, so a file merely named like
+ * the bundle does not count.
+ */
+export function entitlementsFor(file: string, appName: string, plists: { main: string; plugin: string }): string {
+  return file.split('/').includes(pluginHelperBundle(appName)) ? plists.plugin : plists.main;
 }
 
 /** Bundle entries, kept packages and the macOS native addons inside a staged macOS app. */

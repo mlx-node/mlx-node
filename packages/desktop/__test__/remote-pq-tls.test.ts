@@ -7,7 +7,11 @@ import tls from 'node:tls';
 import { afterEach, describe, expect, it } from 'vite-plus/test';
 
 import {
+  DEFAULT_CLOUDFLARE_STATE,
   DEFAULT_REMOTE_PORT,
+  deviceKindLabel,
+  deviceKindNoun,
+  type DeviceKind,
   isActiveConnectionMode,
   isHostSharingMode,
   isRemoteConnectionStatus,
@@ -534,6 +538,7 @@ describe('remote dashboard types and guards', () => {
     const validState: RemoteState = {
       available: true,
       isRemoteSession: false,
+      deviceKind: 'mac',
       host: {
         mode: 'control',
         running: true,
@@ -599,7 +604,7 @@ describe('remote dashboard types and guards', () => {
           port: 8443,
           certFpPrefix: 'AABBCCDD',
           capabilities: ['inference', 'control'],
-          hardware: 'M4 Pro',
+          deviceKind: 'mac',
           pairingOpen: true,
           lastSeenAt: Date.now(),
         },
@@ -619,6 +624,7 @@ describe('remote dashboard types and guards', () => {
           pqVerified: true,
           lastConnectedAt: Date.now(),
           addedAt: Date.now(),
+          tokenLink: null,
         },
       ],
       discovering: false,
@@ -632,9 +638,44 @@ describe('remote dashboard types and guards', () => {
         error: null,
         savedHostId: null,
       },
+      cloudflare: { ...DEFAULT_CLOUDFLARE_STATE },
     };
 
     expect(isRemoteState(validState)).toBe(true);
+    const relayHost = {
+      ...validState.savedHosts[0]!,
+      host: '',
+      port: 0,
+      relay: { url: 'https://portato-relay-bbbbbbbbbbbbbbbb.alice.workers.dev' },
+      path: 'relay' as const,
+    };
+    expect(isRemoteState({ ...validState, savedHosts: [relayHost] })).toBe(true);
+    expect(isRemoteState({ ...validState, savedHosts: [{ ...relayHost, path: 'tunnel' }] })).toBe(false);
+    expect(isRemoteState({ ...validState, savedHosts: [{ ...relayHost, relay: { url: 7 } }] })).toBe(false);
+    expect(isRemoteState({ ...validState, savedHosts: [{ ...relayHost, deviceKind: 'rtx-spark' }] })).toBe(true);
+    expect(isRemoteState({ ...validState, savedHosts: [{ ...relayHost, deviceKind: 'jetson' }] })).toBe(true);
+    expect(isRemoteState({ ...validState, savedHosts: [{ ...relayHost, deviceKind: 7 }] })).toBe(false);
+    const peer = validState.discovered[0]!;
+    expect(isRemoteState({ ...validState, discovered: [{ ...peer, deviceKind: 'jetson' }] })).toBe(true);
+    const peerWithoutKind: Record<string, unknown> = { ...peer };
+    delete peerWithoutKind.deviceKind;
+    expect(isRemoteState({ ...validState, discovered: [peerWithoutKind] })).toBe(false);
+    expect(isRemoteState({ ...validState, deviceKind: 'dgx-spark' })).toBe(true);
+    const withoutKind: Record<string, unknown> = { ...validState };
+    delete withoutKind.deviceKind;
+    expect(isRemoteState(withoutKind)).toBe(false);
+    const withoutCloudflare: Record<string, unknown> = { ...validState };
+    delete withoutCloudflare.cloudflare;
+    expect(isRemoteState(withoutCloudflare)).toBe(false);
+    expect(isRemoteState({ ...validState, cloudflare: { ...DEFAULT_CLOUDFLARE_STATE, status: 'deployed' } })).toBe(
+      false,
+    );
+    expect(
+      isRemoteState({
+        ...validState,
+        cloudflare: { ...DEFAULT_CLOUDFLARE_STATE, status: 'limit', limitResetsAt: Date.UTC(2026, 11, 9) },
+      }),
+    ).toBe(true);
     expect(isRemoteState({ ...validState, outgoingPair: null })).toBe(true);
     const withoutOutgoing: Record<string, unknown> = { ...validState };
     delete withoutOutgoing.outgoingPair;
@@ -661,5 +702,26 @@ describe('remote dashboard types and guards', () => {
     expect(isRemoteState({ ...validState, host: { ...validState.host, identityAlgorithm: 'Ed25519' } })).toBe(false);
     expect(isRemoteState({ ...validState, active: { ...validState.active, mode: 'bogus' } })).toBe(false);
     expect(isRemoteState({ ...validState, savedHosts: [{ ...validState.savedHosts[0], kind: 'other' }] })).toBe(false);
+  });
+});
+
+describe('device kind labels', () => {
+  it('names each kind, and a token this build does not know as a device', () => {
+    const unknown = 'jetson' as DeviceKind;
+    expect([deviceKindLabel('mac'), deviceKindLabel('rtx-spark'), deviceKindLabel('dgx-spark')]).toEqual([
+      'Mac',
+      'RTX Spark',
+      'DGX Spark',
+    ]);
+    expect([deviceKindLabel('device'), deviceKindLabel(unknown), deviceKindLabel(undefined)]).toEqual([
+      'Device',
+      'Device',
+      'Device',
+    ]);
+    expect([deviceKindNoun('rtx-spark'), deviceKindNoun('device'), deviceKindNoun(unknown)]).toEqual([
+      'RTX Spark',
+      'device',
+      'device',
+    ]);
   });
 });

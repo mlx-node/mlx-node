@@ -29,6 +29,7 @@ import {
   type UpdateLine,
 } from '../../agent-sessions/transcript.js';
 import type { TranscriptEntry } from '../../agent-sessions/types.js';
+import type { LoginsSource } from '../../onepassword/agent-logins.js';
 import {
   ACP_TIMEOUTS,
   AcpRpcError,
@@ -128,6 +129,7 @@ import {
   type ConversationNotice,
   type Interaction,
   type LiveActivity,
+  type LoginInteraction,
   type McpFieldError,
   type McpInteraction,
   type ModelSwitch,
@@ -219,6 +221,7 @@ import {
   accessOf,
   causeOutcome,
   gmailCall,
+  loginsCall,
   shellCommand,
   showableWhole,
   shownCut,
@@ -234,6 +237,7 @@ import {
   updateReadsMail,
   workGmailAnswer,
   workInteraction,
+  workLoginsAnswer,
   type PdfFacts,
   type TurnEndCause,
 } from './permissions.js';
@@ -254,6 +258,8 @@ import {
   GMAIL_SERVER_NAME,
   type GmailServerInput,
   initializeParams,
+  LOGINS_SERVER_NAME,
+  type LoginsServerInput,
   loadSessionParams,
   NO_WEB,
   type PromptMeta,
@@ -519,6 +525,9 @@ export function launchFromProbe(probe: AgentInstallProbe): LaunchResolution {
   return { command: probe.path, args: AGENT_ARGS, source: probe.source, tag, versionVerified: true };
 }
 
+/** An agent's sign-in card waits this long for Fill once or Deny, then closes as not answered. */
+export const LOGIN_ASK_MS = 4 * 60_000;
+
 export interface HostTimings {
   idleStopMs: number;
   chatTurnMaxMs: number;
@@ -564,6 +573,8 @@ export interface HostTimings {
   loadSoftMs: number;
   /** {@link MODEL_SWITCH_MS}. */
   modelSwitchMs: number;
+  /** {@link LOGIN_ASK_MS}. */
+  loginAskMs: number;
 }
 
 const DEFAULT_TIMINGS: HostTimings = {
@@ -594,6 +605,7 @@ const DEFAULT_TIMINGS: HostTimings = {
   recapMs: RECAP_WAIT_MS,
   loadSoftMs: LOAD_SOFT_MS,
   modelSwitchMs: MODEL_SWITCH_MS,
+  loginAskMs: LOGIN_ASK_MS,
 };
 
 export interface TurnResult {
@@ -715,6 +727,10 @@ export interface AgentHostOptions {
   browserServer?: { command: string; script: string };
   /** Whether a model takes images: `browser_screenshot` is listed for a session that starts on it. */
   modelImages?: (modelId: string) => Promise<boolean>;
+  /** Sign-in: whether a session gets `mlx_logins`, its endpoint and key, and the switch read before a start. */
+  logins?: LoginsSource;
+  /** How the agent starts `mlx_logins` (the app's Node and the server script). */
+  loginsServer?: { command: string; script: string };
   extraCaCerts?: string;
   /** Work: the Control Panel's environment. */
   baseEnv?: NodeJS.ProcessEnv;
@@ -752,6 +768,12 @@ export interface AgentHostOptions {
   timings?: Partial<HostTimings>;
   listener?: AgentHostListener;
 }
+
+/** What an agent's sign-in card shows; the host adds its id, kind, call id and time. */
+export type LoginAsk = Omit<LoginInteraction, 'id' | 'kind' | 'toolCallId' | 'openedAt' | 'from'>;
+
+/** How a sign-in card ended: Fill once, Deny, closed with no answer, or not opened (the turn's cap). */
+export type LoginAskAnswer = 'fill' | 'deny' | 'closed' | 'too_many';
 
 /** An MCP card that closed: the server's own name, the request's mode, and how it ended. */
 export interface McpClosed {
@@ -845,8 +867,13 @@ interface OpRecord {
 /** A session loaded in the running process and past its guard, or the code of the guard that refused it. */
 type Loaded = { running: Running } | { refused: ChatFailureCode };
 
+/** A `createSession` from its start of the process to its guard's end: it holds the process, as a turn does. */
+interface CreateRecord {
+  readonly create: true;
+}
+
 /** What asks to start or load: on a stale process it does not count as work in flight. */
-type Caller = TurnRecord | OpRecord | RecapWait | DeleteRecord;
+type Caller = TurnRecord | OpRecord | RecapWait | DeleteRecord | CreateRecord;
 
 /** A request whose mode changed during a wait: it is decided again under the mode it has now. */
 const MOVED: unique symbol = Symbol('moved');
@@ -859,6 +886,14 @@ const PLAN_CANCELLED = { outcome: 'cancelled' };
 const QUESTION_CANCELLED = { outcome: 'cancelled' };
 /** Question calls one answer may make; the next is answered "no answer" with no card. */
 export const ASKS_PER_TURN_MAX = 3;
+/** Sign-in cards one answer, wake turn or run may open; the next is answered `too_many` with no card. */
+export const LOGIN_ASKS_PER_TURN_MAX = 4;
+const LOGIN_FILL = { login: 'fill' } as const;
+const LOGIN_DENY = { login: 'deny' } as const;
+/** Every way a sign-in card closes with no answer: Stop, the turn's end, the session going, no window, its time. */
+const LOGIN_WITHDRAWN = { login: 'closed' } as const;
+/** The model's reason on a sign-in card, in characters. */
+const LOGIN_QUOTE_MAX = 200;
 /** Opened link requests a session keeps waiting for their server's "done". */
 const LINKS_OPENED_MAX = 32;
 /** Work: single-use `mlx_web` consent grants kept in a session's gate file (`MLX_WEB_GATE`). */
@@ -988,6 +1023,18 @@ interface HostSession {
   gmail: boolean;
   /** The key of this session's `mlx_gmail`; revoked when the session goes, loads again, or the agent exits. */
   gmailKey: string | null;
+  /** The session was started or loaded with `mlx_logins`: its calls are allowed with no card. */
+  logins: boolean;
+  /** The key of this session's `mlx_logins`; revoked when the session goes, loads again, or the agent exits. */
+  loginKey: string | null;
+  /**
+   * A paired peer had the last say: it started the newest typed turn, or sent text into the running answer or to a
+   * subagent since, or its Compact, Recap, Rewind or schedule Delete loaded the session. Until a turn from this device
+   * starts, `mlx_logins` starts no 1Password read for the session ({@link peerLed}).
+   */
+  peerLed: boolean;
+  /** Per owner, what aborts its `fill_login` calls ({@link AgentHost.loginStop}); aborted and dropped as it ends. */
+  loginStops: Array<{ owner: Owner; stop: AbortController }>;
   /** Chat: Gmail search or read results are in the session's context (this run, or its entries on disk). */
   mailRead: boolean;
   /** The session was started or loaded with `mlx_browser`. */
@@ -1121,6 +1168,8 @@ export interface CreateInput {
   modelId: string;
   /** Work: the checked folder. Chat always uses its fixed workspace. */
   cwd?: string;
+  /** A paired peer started this: a web search key linked from 1Password is used only when already in memory. */
+  unlinkedOnly?: boolean;
 }
 
 export interface LoadInput {
@@ -1131,6 +1180,11 @@ export interface LoadInput {
   entries?: readonly TranscriptEntry[];
   /** The conversation's thinking level, set in the agent before a prompt; absent: the model's default. */
   thinking?: ThinkingLevel;
+  /**
+   * A paired peer started this: a web search key linked from 1Password is used only when already in memory, and a turn
+   * it starts, or a load of the session it waits for, leaves the session {@link HostSession.peerLed}.
+   */
+  unlinkedOnly?: boolean;
 }
 
 export interface CreatedSession {
@@ -1152,6 +1206,7 @@ export class AgentHost {
   private stale = false;
   /** `session/new` calls in flight: a `session_start` hook line of a session not known yet belongs to one of them. */
   private sessionsNew = 0;
+  private readonly creates = new Set<CreateRecord>();
   /** Sessions not known yet whose `session_start` batch was handed on: the batch's notes follow it. */
   private readonly startedEarly = new Set<string>();
   /**
@@ -1197,6 +1252,8 @@ export class AgentHost {
   private readonly deciding = new Map<string, { gone: boolean }>();
   /** Work: question calls of each typed turn or wake turn so far. */
   private readonly questionCalls = new WeakMap<TurnRecord | WakeRecord, number>();
+  /** Sign-in cards each typed turn, wake turn or run opened so far. */
+  private readonly loginCalls = new WeakMap<object, number>();
   /** Work: the agent's own request behind each open question card; its texts are the reply's keys. */
   private readonly questionRequests = new WeakMap<Interaction, QuestionRequest>();
   /** Chat: the call each open web card is about. */
@@ -1478,8 +1535,8 @@ export class AgentHost {
   }
 
   /**
-   * A config change (endpoint, providers, models, binary). The host restarts as soon as no turn, wake, workflow run,
-   * helper, command or monitor is live.
+   * A config change (endpoint, providers, models, binary). The host restarts as soon as no turn, create, wake, workflow
+   * run, helper, command or monitor is live.
    */
   markStale(): void {
     if (this.running === null && this.starting === null) return;
@@ -1671,8 +1728,9 @@ export class AgentHost {
    * stopping: to one that ended the agent would start a new turn of it whose result reaches no one. `gone` when it does
    * not, and for the agent's `rejected` and `channel_closed`. A process that answers the method as not found takes no
    * message again (`off`). No reply in time is `unsure`: the message may have arrived, and nothing is sent again.
+   * `peer`: a paired peer's words, so the session is {@link HostSession.peerLed} from the send, whatever the reply.
    */
-  async messageSubagent(sessionId: string, childId: string, text: string): Promise<SubagentMessage> {
+  async messageSubagent(sessionId: string, childId: string, text: string, peer = false): Promise<SubagentMessage> {
     const session = this.sessions.get(sessionId);
     const running = this.running;
     const helper = session?.tracker.agent(childId) ?? null;
@@ -1680,6 +1738,7 @@ export class AgentHost {
     if (running.messagesOff) return 'off';
     if (helper.address === null) return 'error';
     if (Buffer.byteLength(text, 'utf8') > SUBAGENT_MESSAGE_MAX_BYTES) return 'too-long';
+    if (peer) this.peerTakes(session);
     let reply: unknown;
     try {
       reply = await running.process.client.requestSoft(
@@ -1761,7 +1820,7 @@ export class AgentHost {
     this.clearIdle();
     this.activityNow(session);
     try {
-      await this.prepared();
+      await this.prepared(load);
       const ready = await this.ensureLoaded(session, load, record, () => false);
       if (ready === null) return 'failed';
       if ('refused' in ready) throw new AgentHostError(ready.refused);
@@ -1786,13 +1845,15 @@ export class AgentHost {
    * its next step. Only while a prompt of the session is open ({@link steerable}): sent with none, the agent would run
    * it as a turn the host did not start. A Stop before the model read it drops it in the agent. Accepted steers add
    * their URLs to the session address ledger unless the turn/wake was cancelled or the ledger was rebuilt since.
+   * `peer`: the text is a paired peer's, so the session is {@link HostSession.peerLed} from the send, whatever the reply.
    */
-  async steer(sessionId: string, text: string): Promise<SteerOutcome> {
+  async steer(sessionId: string, text: string, peer = false): Promise<SteerOutcome> {
     const session = this.sessions.get(sessionId);
     const running = this.running;
     if (this.mode !== 'work' || session === undefined || running === null || !steerable(session, running)) {
       return 'not-now';
     }
+    if (peer) this.peerTakes(session);
     const turn = session.turn;
     const wake = session.wake;
     const epoch = session.ledgerEpoch;
@@ -1843,10 +1904,20 @@ export class AgentHost {
       for (const runId of s.runs.keys()) void this.stopRunAs(s.id, runId, 'engine');
   }
 
-  /** The provider keys are known and, while Gmail is on for this mode, its endpoint is up and its token fresh. */
-  private async prepared(): Promise<void> {
+  /**
+   * The provider keys are known (a linked key in use waited for, bounded, unless a paired peer started `input`) and,
+   * while Gmail is on for this mode, its endpoint is up and its token fresh; the browser endpoint is up; the sign-in
+   * endpoint is up and its switch read. `stopped` aborts once the work it prepares for ended: no linked key is read
+   * from then.
+   */
+  private async prepared(input: LoadInput | CreateInput, stopped?: AbortSignal): Promise<void> {
     await this.opts.providers.settled();
+    await this.opts.providers.resolveLinked({
+      ...(input.unlinkedOnly === true ? { unlinkedOnly: true } : {}),
+      ...(stopped === undefined ? {} : { signal: stopped }),
+    });
     await Promise.all([this.opts.gmail?.fresh(), this.opts.browser?.fresh()]);
+    await this.opts.logins?.fresh();
   }
 
   /** Starts the process if needed. Resolves when the self-check passed. */
@@ -1855,8 +1926,18 @@ export class AgentHost {
   }
 
   async createSession(input: CreateInput): Promise<CreatedSession> {
-    await this.prepared();
-    const running = await this.ensureRunning(undefined, true);
+    await this.prepared(input);
+    const create: CreateRecord = { create: true };
+    this.creates.add(create);
+    try {
+      return await this.createOn(input, await this.ensureRunning(create, true));
+    } finally {
+      this.creates.delete(create);
+      this.idleStep();
+    }
+  }
+
+  private async createOn(input: CreateInput, running: Running): Promise<CreatedSession> {
     this.clearIdle();
     if (!running.models.some((m) => m.modelId === input.modelId)) throw new AgentHostError('model-unavailable');
     const cwd = await this.sessionCwd(input.cwd);
@@ -1864,6 +1945,7 @@ export class AgentHost {
     const browserImages = this.opts.browser === undefined ? false : await this.modelImages(input.modelId);
     const gmail = this.sessionGmail();
     const browser = this.sessionBrowser(browserImages);
+    const logins = this.sessionLogins();
     const ledgerFile = this.newLedgerFile();
     const gateFile = this.gateFileFor(ledgerFile);
     let reply: ReturnType<typeof readSessionReply>;
@@ -1871,7 +1953,7 @@ export class AgentHost {
     if (gateFile !== null) saveGateFile(gateFile, { mode: 'open' });
     this.sessionsNew += 1;
     try {
-      const params = this.newParams(running, cwd, input.modelId, web, ledgerFile, gateFile, gmail, browser);
+      const params = this.newParams(running, cwd, input.modelId, web, ledgerFile, gateFile, gmail, browser, logins);
       reply = readSessionReply(await this.call(running, 'session/new', params, ACP_TIMEOUTS['session/new']));
       if (reply.sessionId === null) throw new AgentHostError('agent-protocol-error');
     } catch (error) {
@@ -1879,6 +1961,7 @@ export class AgentHost {
       removeLedgerFile(gateFile);
       this.opts.gmail?.revokeKey(gmail?.key ?? null);
       this.opts.browser?.revokeKey(browser?.key ?? null);
+      this.opts.logins?.revokeKey(logins?.key ?? null);
       throw error;
     } finally {
       this.sessionsNew -= 1;
@@ -1891,6 +1974,8 @@ export class AgentHost {
     session.gmailKey = gmail?.key ?? null;
     session.browser = browser !== null;
     session.browserKey = browser?.key ?? null;
+    session.logins = logins !== null;
+    this.setLoginKey(session, logins?.key ?? null);
     session.efforts = reply.efforts;
     session.effort = reply.effort;
     session.creating = true;
@@ -1905,7 +1990,6 @@ export class AgentHost {
       this.pullCommands(running, session);
       this.opts.listener?.onSessionReady?.(session.id);
     }
-    this.scheduleIdle();
     return {
       sessionId: session.id,
       modelId: input.modelId,
@@ -1934,6 +2018,8 @@ export class AgentHost {
     if (checkCommand(this.mode, text, existing?.commands ?? null) === 'refused') throw new AgentHostError('slash-text');
     const session = existing ?? this.register(sessionId, load.cwd ?? '', load.modelId, false);
     if (!session.guarded) this.seedLedger(session, load.entries);
+    if (load.unlinkedOnly === true) this.peerTakes(session);
+    else session.peerLed = false;
     const turn: TurnRecord = {
       turnId: randomUUID(),
       phase: 'starting',
@@ -2321,6 +2407,143 @@ export class AgentHost {
     this.settleInteraction(session, interactionId, ALLOW_ONCE_ANSWER, 'answered');
   }
 
+  /**
+   * An agent's `fill_login` asks the person, in the session whose `mlx_logins` holds `key`: a card owned by the typed
+   * turn, else the wake turn, else a live run, that no agent request stands behind. It resolves `fill` or `deny` on
+   * {@link answerLogin}; `closed` when it closes with no answer (Stop, the owner's end, the session going, no window,
+   * `signal`, {@link LOGIN_ASK_MS}) or no live owner or session has the key; `too_many` past
+   * {@link LOGIN_ASKS_PER_TURN_MAX} cards of its owner, with no card.
+   */
+  async askLogin(key: string, ask: LoginAsk, signal: AbortSignal): Promise<LoginAskAnswer> {
+    const session = [...this.sessions.values()].find((s) => s.loginKey !== null && s.loginKey === key);
+    const running = this.running;
+    if (session === undefined || running === null || signal.aborted) return 'closed';
+    const owner = this.loginOwner(session);
+    if (owner === null || !this.asks(running.process, session, owner)) return 'closed';
+    const record =
+      owner.kind === 'turn' ? owner.turn : owner.kind === 'wake' ? owner.wake : session.runs.get(owner.runId)!;
+    const calls = (this.loginCalls.get(record) ?? 0) + 1;
+    this.loginCalls.set(record, calls);
+    if (calls > LOGIN_ASKS_PER_TURN_MAX) return 'too_many';
+    const id = randomUUID();
+    const needles = this.cardNeedles();
+    const interaction: LoginInteraction = {
+      id,
+      kind: 'login',
+      toolCallId: `login-ask:${id}`,
+      openedAt: this.now(),
+      site: ask.site,
+      tab: ask.tab,
+      quote: ask.quote === null ? null : shownCut(ask.quote, LOGIN_QUOTE_MAX, needles),
+      crossSite: ask.crossSite,
+      title: ask.title,
+      username: ask.username,
+      vault: ask.vault,
+      methods: [...ask.methods],
+    };
+    const answered = this.openInteraction(session, interaction, LOGIN_WITHDRAWN, owner, {
+      session: session.id,
+      id: interaction.toolCallId,
+    });
+    const timer = setTimeout(
+      () => this.settleInteraction(session, id, LOGIN_WITHDRAWN, 'expired'),
+      this.timings.loginAskMs,
+    );
+    const gone = (): void => this.settleInteraction(session, id, LOGIN_WITHDRAWN, 'cancelled');
+    signal.addEventListener('abort', gone, { once: true });
+    try {
+      const result = await answered;
+      return result === LOGIN_FILL ? 'fill' : result === LOGIN_DENY ? 'deny' : 'closed';
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', gone);
+    }
+  }
+
+  /** What a sign-in card or fill of the session runs for: the typed turn, else the wake turn, else a live run. */
+  private loginOwner(session: HostSession): Owner | null {
+    if (session.turn !== null) return { kind: 'turn', turn: session.turn };
+    if (session.wake !== null) return { kind: 'wake', wake: session.wake };
+    const run = [...session.runs].find(([, r]) => !r.stopping)?.[0];
+    return run === undefined ? null : { kind: 'run', runId: run };
+  }
+
+  /**
+   * A `fill_login` of the session whose `mlx_logins` holds `key` runs for the owner its card would have: a signal that
+   * owner's end or Stop aborts, so a fill the person's Fill once let go stops in MAIN then, not when the agent's own
+   * cancel reaches the broker. Null when no session holds the key, or nothing runs that a card could open for: no
+   * owner, or one Stop or its end already closed (a turn cancelling or recorded, a wake not running), so no tie is
+   * made for an owner {@link closeOwned} has passed.
+   */
+  loginStop(key: string): AbortSignal | null {
+    const session = [...this.sessions.values()].find((s) => s.loginKey !== null && s.loginKey === key);
+    const owner = session === undefined ? null : this.loginOwner(session);
+    const running = this.running;
+    if (session === undefined || owner === null || running === null) return null;
+    if (!this.asks(running.process, session, owner)) return null;
+    const same = (other: Owner): boolean =>
+      other.kind === 'turn'
+        ? owner.kind === 'turn' && owner.turn === other.turn
+        : other.kind === 'wake'
+          ? owner.kind === 'wake' && owner.wake === other.wake
+          : owner.kind === 'run' && owner.runId === other.runId;
+    let kept = session.loginStops.find((entry) => same(entry.owner));
+    if (kept === undefined) {
+      kept = { owner, stop: new AbortController() };
+      session.loginStops.push(kept);
+    }
+    return kept.stop.signal;
+  }
+
+  /**
+   * The session whose `mlx_logins` holds `key` is {@link HostSession.peerLed}, so its `fill_login` starts no 1Password
+   * read; true too when no session holds the key.
+   */
+  peerLed(key: string): boolean {
+    const session = [...this.sessions.values()].find((s) => s.loginKey !== null && s.loginKey === key);
+    return session === undefined || session.peerLed;
+  }
+
+  /** A paired peer leads the session now ({@link HostSession.peerLed}); false for a session the host does not hold. */
+  peerLeads(sessionId: string): boolean {
+    return this.sessions.get(sessionId)?.peerLed === true;
+  }
+
+  /**
+   * A paired peer answers the session's open card `interactionId` (a question, a plan, a permission and its note, an MCP
+   * form, a web or browser card): the session is {@link HostSession.peerLed} before the answer method runs, so before
+   * anything reaches the agent, and stays so when that method then refuses the answer.
+   */
+  peerAnswers(sessionId: string, interactionId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (session?.interactions.has(interactionId) === true) this.peerTakes(session);
+  }
+
+  /**
+   * A paired peer changes the session's permission mode: the session is {@link HostSession.peerLed} before the change
+   * takes effect, so work the change lets the host start (the PDF read after the turn) is the peer's.
+   */
+  peerSetsMode(sessionId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (session !== undefined) this.peerTakes(session);
+  }
+
+  /** A paired peer has the session's say: its `fill_login` calls still running end with no fill. */
+  private peerTakes(session: HostSession): void {
+    session.peerLed = true;
+    this.opts.logins?.peerTook(session.loginKey);
+  }
+
+  /** The person's answer to a sign-in card (Chat or Work): Fill once or Deny. */
+  answerLogin(sessionId: string, interactionId: string, choice: 'fill' | 'deny'): void {
+    const session = this.sessions.get(sessionId);
+    const open = session?.interactions.get(interactionId);
+    if (session === undefined || open === undefined || open.interaction.kind !== 'login') {
+      throw new InteractionError('not-found');
+    }
+    this.settleInteraction(session, interactionId, choice === 'fill' ? LOGIN_FILL : LOGIN_DENY, 'answered');
+  }
+
   /** The web card is answered "not allowed": the agent skips the call, reads the note and goes on. */
   private denyWeb(
     session: HostSession,
@@ -2425,7 +2648,7 @@ export class AgentHost {
   /**
    * Nobody can answer (the window is gone): every open permission request is denied, which ends a typed turn that
    * owns it as `denied`, every open web or browser card is denied with its note (the answer goes on without it), and
-   * every open plan is withdrawn.
+   * every other card is withdrawn (a sign-in card's agent reads `not_answered`).
    */
   denyOpen(): void {
     for (const session of this.sessions.values()) {
@@ -2764,7 +2987,7 @@ export class AgentHost {
     const caller: OpRecord = { kind: 'rewind', sent: false, stopping: false };
     this.clearIdle();
     try {
-      await this.prepared();
+      await this.prepared(load);
       const loaded = await this.ensureLoaded(session, load, caller, () => false);
       if (loaded === null) throw new AgentHostError('agent-crashed');
       if ('refused' in loaded) throw new AgentHostError(loaded.refused);
@@ -2814,7 +3037,7 @@ export class AgentHost {
     this.clearIdle();
     this.emitState();
     try {
-      await this.prepared();
+      await this.prepared(load);
       const running = await this.ensureRunning(op);
       const cwd = session.cwd !== '' ? session.cwd : await this.sessionCwd(this.mode === 'chat' ? undefined : '');
       const params = {
@@ -3305,9 +3528,10 @@ export class AgentHost {
     const crashed = !exit.asked || protocolError;
     if (this.running === null) this.engineLost = false;
     for (const s of this.sessions.values()) {
-      // Its `mlx_gmail` and `mlx_browser` went with the agent.
+      // Its `mlx_gmail`, `mlx_browser` and `mlx_logins` went with the agent.
       this.setGmailKey(s, null);
       this.setBrowserKey(s, null);
+      this.setLoginKey(s, null);
       this.endCompaction(s);
       this.endHookRun(s);
       if (s.recap !== null) this.endRecap(s, s.recap, 'failed');
@@ -3396,10 +3620,11 @@ export class AgentHost {
   }
 
   /**
-   * A typed turn, a history op, a recap or a schedule's Delete other than `except`, engine work, or (with `tasks`) a
-   * command or monitor is live: the process must keep running.
+   * A typed turn, a history op, a recap, a schedule's Delete or a create other than `except`, engine work, or (with
+   * `tasks`) a command or monitor is live: the process must keep running.
    */
   private hasWork(except?: Caller, tasks = true): boolean {
+    for (const create of this.creates) if (create !== except) return true;
     for (const s of this.sessions.values()) {
       if ((s.turn !== null && s.turn !== except) || engineWork(s) || (s.op !== null && s.op !== except)) return true;
       if (s.recap !== null && s.recap !== except) return true;
@@ -3415,6 +3640,7 @@ export class AgentHost {
    * not wait for them, and the timer's guard must still ask.
    */
   private holdsIdle(): boolean {
+    if (this.creates.size > 0) return true;
     for (const s of this.sessions.values()) {
       if (s.turn !== null || s.wake !== null || s.runs.size > 0 || s.op !== null || s.recap !== null) return true;
       if (s.deleting.size > 0 || processWork(s)) return true;
@@ -3552,6 +3778,10 @@ export class AgentHost {
       web: NO_WEB,
       gmail: false,
       gmailKey: null,
+      logins: false,
+      loginKey: null,
+      peerLed: false,
+      loginStops: [],
       mailRead: false,
       browser: false,
       browserKey: null,
@@ -3601,6 +3831,7 @@ export class AgentHost {
       clearRunStateTimers(session);
       this.setGmailKey(session, null);
       this.setBrowserKey(session, null);
+      this.setLoginKey(session, null);
     }
     for (const [child, parent] of this.children) if (parent === session) this.children.delete(child);
     this.watches?.dropSession(sessionId);
@@ -3803,6 +4034,22 @@ export class AgentHost {
     this.opts.browser?.ownerEnded(session.browserKey, owner);
   }
 
+  /** `mlx_logins` for a session that starts or loads now, with a new key, or null while the switch is off. */
+  private sessionLogins(): LoginsServerInput | null {
+    const logins = this.opts.logins;
+    const server = this.opts.loginsServer;
+    if (logins === undefined || server === undefined || !logins.serves() || logins.endpoint === '') return null;
+    const key = logins.issueKey(this.mode);
+    return key === null ? null : { ...server, endpoint: logins.endpoint, key };
+  }
+
+  /** The session's `mlx_logins` key now, bound to the session's id; the one it had is revoked. */
+  private setLoginKey(session: HostSession, key: string | null): void {
+    if (session.loginKey !== key) this.opts.logins?.revokeKey(session.loginKey);
+    session.loginKey = key;
+    if (key !== null) this.opts.logins?.bindKey(key, session.id);
+  }
+
   private newParams(
     running: Running,
     cwd: string,
@@ -3812,6 +4059,7 @@ export class AgentHost {
     gateFile: string | null,
     gmail: GmailServerInput | null,
     browser: BrowserServerInput | null,
+    logins: LoginsServerInput | null,
   ): Record<string, unknown> {
     this.machine ??= this.opts.machine ?? machineFacts();
     const about = aboutSession({
@@ -3841,6 +4089,7 @@ export class AgentHost {
         gmail,
         browser,
         browserSkill: pluginDirs.includes(help) ? join(help, ...BROWSER_SKILL_FILE.split('/')) : null,
+        logins,
       });
     }
     if (this.opts.chatSkills === undefined || this.opts.webServer === undefined || ledgerFile === null) {
@@ -3858,6 +4107,7 @@ export class AgentHost {
       ledgerFile,
       gmail,
       browser,
+      logins,
     });
   }
 
@@ -3975,12 +4225,15 @@ export class AgentHost {
     const browser = this.sessionBrowser(browserImages);
     session.browser = browser !== null;
     this.setBrowserKey(session, browser?.key ?? null);
+    const logins = this.sessionLogins();
+    session.logins = logins !== null;
+    this.setLoginKey(session, logins?.key ?? null);
     this.saveLedger(session);
     session.gateGrants = [];
     this.writeGate(session);
     this.syncWebGuardFlag();
     const params = loadSessionParams(
-      this.newParams(running, cwd, load.modelId, web, session.ledgerFile, session.gateFile, gmail, browser),
+      this.newParams(running, cwd, load.modelId, web, session.ledgerFile, session.gateFile, gmail, browser, logins),
       session.id,
     );
     let answer: unknown;
@@ -4093,6 +4346,8 @@ export class AgentHost {
     if (gone()) return null;
     if (session.guarded && this.sessions.has(session.id)) return { running };
     if (!this.sessions.has(session.id)) this.sessions.set(session.id, session);
+    // The agent fires an overdue schedule as the session loads: a load a peer waits for makes that wake the peer's.
+    if (load.unlinkedOnly === true) this.peerTakes(session);
     const loading = this.loadOnce(running, session, load, !turn);
     if (turn) {
       session.loadHard = true;
@@ -4134,8 +4389,13 @@ export class AgentHost {
     meta: PromptMeta | undefined,
     sendable?: () => boolean,
   ): Promise<TurnResult> {
+    // The preparation runs on after a Stop wins the race below: it reads no linked key from then.
+    const stopped = new AbortController();
     const aborted = new Promise<TurnResult>((resolve) => {
-      turn.abort = resolve;
+      turn.abort = (result) => {
+        stopped.abort();
+        resolve(result);
+      };
     });
     const unsent = (end: { outcome?: TurnOutcome; failure?: ChatFailureCode }): TurnResult => ({
       turnId: turn.turnId,
@@ -4145,7 +4405,7 @@ export class AgentHost {
     });
     const prepare = async (): Promise<Running | TurnResult> => {
       try {
-        await this.prepared();
+        await this.prepared(load, stopped.signal);
         for (let attempt = 0; ; attempt++) {
           const loaded = await this.ensureLoaded(session, load, turn, () => turn.recorded !== null);
           if (loaded === null || turn.recorded !== null) return unsent({ outcome: causeOutcome(turn.recorded!) });
@@ -4459,7 +4719,7 @@ export class AgentHost {
 
   private async runCompact(session: HostSession, op: OpRecord, load: LoadInput): Promise<CompactOutcome> {
     try {
-      await this.prepared();
+      await this.prepared(load);
       let running: Running | null = null;
       for (let attempt = 0; running === null; attempt++) {
         const loaded = await this.ensureLoaded(session, load, op, () => op.stopping);
@@ -4493,7 +4753,7 @@ export class AgentHost {
     input: RewindInput,
   ): Promise<RewindHostEnd> {
     try {
-      await this.prepared();
+      await this.prepared(load);
       const loaded = await this.ensureLoaded(session, load, op, () => false);
       if (loaded === null) return { outcome: 'stopped' };
       if ('refused' in loaded) return { outcome: 'failed', failure: loaded.refused };
@@ -4555,7 +4815,7 @@ export class AgentHost {
   private async runRecap(session: HostSession, wait: RecapWait, load: LoadInput): Promise<void> {
     const gone = (): boolean => session.recap !== wait;
     try {
-      await this.prepared();
+      await this.prepared(load);
       let running: Running | null = null;
       for (let attempt = 0; running === null; attempt++) {
         if (gone()) return;
@@ -4740,7 +5000,10 @@ export class AgentHost {
     this.closeOwned(session, () => true, reason);
   }
 
-  /** Withdraws the open requests and revokes pending Work web grants whose owner matches. */
+  /**
+   * Withdraws the open requests, stops the `fill_login` calls ({@link loginStop}) and revokes pending Work web grants
+   * whose owner matches.
+   */
   private closeOwned(session: HostSession, match: (owner: Owner) => boolean, reason: 'cancelled' | 'expired'): void {
     for (const [id, open] of session.interactions) {
       if (!match(open.owner)) continue;
@@ -4749,6 +5012,11 @@ export class AgentHost {
       this.opts.listener?.onInteractionClosed?.(session.id, id, reason);
       this.mcpClosed(session, open.interaction, open.withdrawn, reason);
     }
+    session.loginStops = session.loginStops.filter((entry) => {
+      if (!match(entry.owner)) return true;
+      entry.stop.abort();
+      return false;
+    });
     this.revokeOwnedGrants(session, match);
   }
 
@@ -5338,7 +5606,8 @@ export class AgentHost {
   }
 
   /**
-   * A session's `mlx_web` or `mlx_gmail` stopped after it was ready: the host restarts before its next use.
+   * A session's `mlx_web`, `mlx_browser`, `mlx_gmail` or `mlx_logins` stopped after it was ready: the host restarts
+   * before its next use.
    */
   private webServerLost(sessionId: string, name: string): void {
     const session = this.sessions.get(sessionId);
@@ -5781,6 +6050,8 @@ export class AgentHost {
       const refused = this.refusedSite(session, browserOwnerId(owner), req, browser.call);
       if (refused !== null) return Promise.resolve(refused);
     }
+    const logins = workLoginsAnswer(req, session.logins);
+    if (logins !== null) return Promise.resolve({ outcome: logins });
     const mailRead = session.mailRead || (this.opts.gmail?.hasReadMail?.(session.gmailKey) ?? false);
     if (mailRead && !session.mailRead) this.markMailRead(session);
     const webDecision = decideWorkWebPermission(req, {
@@ -5997,8 +6268,11 @@ export class AgentHost {
       if (mailBound(ask)) this.helperBrowserMailCards.add(card);
       if (ask.browserTab !== undefined) this.browserActCards.set(card, ask.browserTab);
     }
-    if (ask.helperWeb === true) {
+    // A sign-in call is never allowed for good: each fill is the person's Fill once on Portato's own card.
+    if (ask.helperWeb === true || loginsCall(req) !== null) {
       card.options = card.options.filter((o) => o.optionId !== ALWAYS_ALLOW_OPTION_ID);
+    }
+    if (ask.helperWeb === true) {
       const call = webCall(req);
       this.helperWebCalls.set(
         card,
@@ -6889,6 +7163,7 @@ function sessionServers(session: HostSession | undefined, mode: ChatMode = 'chat
     ...(web ? [WEB_SERVER_NAME] : []),
     ...(session?.browser === true ? [BROWSER_SERVER_NAME] : []),
     ...(session?.gmail === true ? [GMAIL_SERVER_NAME] : []),
+    ...(session?.logins === true ? [LOGINS_SERVER_NAME] : []),
   ];
 }
 

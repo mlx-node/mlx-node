@@ -962,13 +962,19 @@ describe('Work web tools', () => {
           expect(await (out2 as { late: Promise<boolean> }).late).toBe(true);
           expect(fake.host.ledger(id)?.has('https://cancelled.example/drop')).toBe(false);
           await turn2.done;
-          // The agent took the steer after the Stop and runs it as its own turn (a wake at the host), whose lines can
-          // come in a later stdout chunk than the reply: turn 3 starts once the host saw that turn end.
-          await until(() =>
-            fake.events.ends.some(
-              (e) => e.sessionId === id && e.result.turnId !== turn1.turnId && e.result.turnId !== turn2.turnId,
-            ),
+          // The interject reached the agent after the Stop, with no turn open: the agent runs the steer as its own turn
+          // (a wake at the host), whose lines can come in a later stdout chunk than the reply, and the session refuses a
+          // prompt until it ends: turn 3 starts once the host saw that turn end.
+          await until(
+            () =>
+              fake.events.ends.some(
+                (e) => e.sessionId === id && e.result.turnId !== turn1.turnId && e.result.turnId !== turn2.turnId,
+              ),
+            5_000,
           );
+          const ranAlone = fake.records().filter((r) => r.kind === 'steer-turn');
+          expect(ranAlone.map((r) => r.text)).toEqual(['Stopped https://cancelled.example/drop']);
+          expect(fake.host.isBusy(id)).toBe(false);
 
           // 3c. Rebuilt ledger (rewind) before late reply resolves -> preserves ack, does NOT pollute rewound ledger.
           const turn3 = start(fake, id, 'Turn 3');

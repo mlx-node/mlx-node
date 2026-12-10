@@ -14,14 +14,16 @@ import { dirname, join, parse, resolve } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
-import type { EngineAction, IngestSummary } from '../src/api/context.js';
-import { routeThreadFor } from '../src/api/dispatch.js';
+import type { EngineAction, IngestSummary, MainApiContext } from '../src/api/context.js';
+import { dispatchMain, routeThreadFor } from '../src/api/dispatch.js';
 import { failure, type ApiResponse } from '../src/api/errors.js';
 import { REMOTE_ENGINE_ACTIVE } from '../src/api/handlers/engine.js';
 import { handleRemoteApiCall, NO_REMOTE_CONTROL, type RemoteControlHandler } from '../src/api/handlers/remote.js';
 import type { RuntimeSeries } from '../src/api/handlers/runtime.js';
 import { MemoryGmailSecretStore } from '../src/chat/gmail-account/secrets.js';
+import { chatPaths } from '../src/chat/paths.js';
 import { MemorySecretStore } from '../src/chat/providers/secrets.js';
+import { ProvidersService } from '../src/chat/providers/service.js';
 import { NO_REVEAL } from '../src/export/types.js';
 import {
   createLiveWatcher,
@@ -33,14 +35,13 @@ import {
 } from '../src/live.js';
 import { createRemoteFeed, defaultUnavailableRemoteState } from '../src/remote/feed.js';
 import { listRemoteDirectory } from '../src/remote/fs.js';
-import { createRemoteScopedRuntime } from '../src/remote/scope.js';
+import { createRemoteScopedRuntime, type PeerRuntime } from '../src/remote/scope.js';
 import {
   isRemoteState,
   type RemoteActionRequest,
   type RemoteConnectionStatus,
   type RemoteState,
 } from '../src/remote/types.js';
-import type { RpcRuntime } from '../src/rpc/host.js';
 import { createDashboardRuntime, type ApiCall, type DashboardRuntime } from '../src/runtime.js';
 
 function sampleRemoteState(overrides: Partial<RemoteState> = {}): RemoteState {
@@ -48,6 +49,7 @@ function sampleRemoteState(overrides: Partial<RemoteState> = {}): RemoteState {
   return {
     ...base,
     available: true,
+    deviceKind: 'mac',
     host: {
       ...base.host,
       mode: 'control',
@@ -91,6 +93,14 @@ describe('remote routes — thread ownership', () => {
     ['DELETE', '/api/remote/hosts/host-1'],
     ['POST', '/api/remote/connect'],
     ['GET', '/api/remote/fs'],
+    ['POST', '/api/remote/host/cloudflare/set-up'],
+    ['POST', '/api/remote/host/cloudflare/token'],
+    ['POST', '/api/remote/host/cloudflare/sign-in'],
+    ['POST', '/api/remote/host/cloudflare/retry'],
+    ['POST', '/api/remote/host/cloudflare/pick-account'],
+    ['POST', '/api/remote/host/cloudflare/cancel'],
+    ['DELETE', '/api/remote/host/cloudflare'],
+    ['GET', '/api/remote/host/cloudflare/address'],
   ])('owns %s %s on the transport (main) thread', (method, path) => {
     expect(routeThreadFor(method, path)).toBe('main');
   });
@@ -113,6 +123,34 @@ describe('RemoteFeed & defaultUnavailableRemoteState', () => {
     expect(isRemoteState(fallback)).toBe(true);
     // Returns a fresh object on each call.
     expect(defaultUnavailableRemoteState()).not.toBe(fallback);
+  });
+
+  it('accepts a Cloudflare state that waits for an account pick, and turns down a bad account list', () => {
+    const base = defaultUnavailableRemoteState();
+    const withCloudflare = (cloudflare: Record<string, unknown>): unknown => ({
+      ...base,
+      cloudflare: { ...base.cloudflare, ...cloudflare },
+    });
+    const accounts = [
+      { id: 'acc1', name: 'Alice' },
+      { id: 'acc2', name: '' },
+    ];
+    expect(isRemoteState(withCloudflare({ status: 'pick-account', accounts }))).toBe(true);
+    expect(isRemoteState(withCloudflare({ accounts: [] }))).toBe(true);
+    const { accounts: _dropped, ...withoutAccounts } = base.cloudflare;
+    expect(isRemoteState({ ...base, cloudflare: withoutAccounts })).toBe(false);
+    for (const bad of [
+      null,
+      { id: 'acc1' },
+      [{ id: '', name: 'Alice' }],
+      [{ id: 'acc1', name: 7 }],
+      [{ id: 7, name: 'Alice' }],
+      [{ name: 'Alice' }],
+      ['acc1'],
+      [null],
+    ]) {
+      expect(isRemoteState(withCloudflare({ status: 'pick-account', accounts: bad }))).toBe(false);
+    }
   });
 
   it('validates updates, deduplicates identical JSON snapshots, and replays on subscribe', () => {
@@ -643,7 +681,7 @@ describe('remote routes — runtime integration', () => {
       ok: false,
       code: 'E_BAD_REQUEST',
       status: 400,
-      message: 'Verification code (XXXX-XXXX) shown on the host Mac is required to pair safely.',
+      message: 'Verification code (XXXX-XXXX) shown on the other device is required to pair safely.',
     });
 
     // Unhyphenated lowercase 8-hex expectedShortCode normalizes to canonical XXXX-XXXX.
@@ -659,6 +697,67 @@ describe('remote routes — runtime integration', () => {
         payload: { host: '192.168.1.2', pin: '123456', expectedShortCode: 'AB12-CD34' },
       },
     ]);
+  });
+
+  it('forwards the Cloudflare endpoints and checks the pasted token', async () => {
+    const received: RemoteActionRequest[] = [];
+    const rt = start(async (request) => {
+      received.push(request);
+      if (request.action === 'cloudflare-address') {
+        return { ok: true, status: 200, body: { address: 'https://r.alice.workers.dev/#k=key' } };
+      }
+      return { ok: true, status: 200, body: { handled: request.action } };
+    });
+
+    for (const path of ['set-up', 'sign-in', 'retry', 'cancel']) {
+      expect(await rt.call({ method: 'POST', path: `/api/remote/host/cloudflare/${path}` })).toMatchObject({
+        ok: true,
+      });
+    }
+    expect(
+      await rt.call({ method: 'POST', path: '/api/remote/host/cloudflare/token', body: { token: '  cf-Token_1  ' } }),
+    ).toMatchObject({ ok: true });
+    expect(
+      await rt.call({ method: 'POST', path: '/api/remote/host/cloudflare/pick-account', body: { accountId: 'acc2' } }),
+    ).toMatchObject({ ok: true });
+    expect(await rt.call({ method: 'DELETE', path: '/api/remote/host/cloudflare' })).toMatchObject({ ok: true });
+    expect(await rt.call({ method: 'GET', path: '/api/remote/host/cloudflare/address' })).toEqual({
+      ok: true,
+      status: 200,
+      body: { address: 'https://r.alice.workers.dev/#k=key' },
+    });
+    expect(received).toEqual([
+      { action: 'cloudflare-set-up' },
+      { action: 'cloudflare-sign-in' },
+      { action: 'cloudflare-retry' },
+      { action: 'cloudflare-cancel' },
+      { action: 'cloudflare-set-up-token', token: 'cf-Token_1' },
+      { action: 'cloudflare-pick-account', accountId: 'acc2' },
+      { action: 'cloudflare-turn-off' },
+      { action: 'cloudflare-address' },
+    ]);
+
+    received.length = 0;
+    const bad: ApiCall[] = [
+      { method: 'POST', path: '/api/remote/host/cloudflare/token' },
+      { method: 'POST', path: '/api/remote/host/cloudflare/token', body: { token: '   ' } },
+      { method: 'POST', path: '/api/remote/host/cloudflare/token', body: { token: 'two words' } },
+      { method: 'POST', path: '/api/remote/host/cloudflare/token', body: { token: 'x'.repeat(513) } },
+      { method: 'POST', path: '/api/remote/host/cloudflare/token', body: { token: 'abc', extra: 1 } },
+      { method: 'POST', path: '/api/remote/host/cloudflare/set-up', body: { extra: true } },
+      { method: 'POST', path: '/api/remote/host/cloudflare/pick-account' },
+      { method: 'POST', path: '/api/remote/host/cloudflare/pick-account', body: { accountId: '' } },
+      { method: 'POST', path: '/api/remote/host/cloudflare/pick-account', body: { accountId: 7 } },
+      { method: 'POST', path: '/api/remote/host/cloudflare/pick-account', body: { accountId: 'a'.repeat(257) } },
+      { method: 'POST', path: '/api/remote/host/cloudflare/pick-account', body: { accountId: 'acc2', extra: 1 } },
+    ];
+    for (const call of bad) {
+      expect(await rt.call(call)).toMatchObject({ ok: false, code: 'E_BAD_REQUEST', status: 400 });
+    }
+    expect(received).toEqual([]);
+    expect(
+      await rt.call({ method: 'POST', path: '/api/remote/host/cloudflare/token', body: { token: 'two words' } }),
+    ).toMatchObject({ message: 'Paste the whole Cloudflare API token.' });
   });
 
   it('pushes remote state updates to watchLive and replays current state to late watchers', () => {
@@ -713,6 +812,18 @@ describe('remote routes — runtime integration', () => {
       { method: 'DELETE', path: '/api/remote/hosts/%' },
     );
     expect(badEscape).toMatchObject({ ok: false, code: 'E_BAD_REQUEST', status: 400 });
+
+    const received: unknown[] = [];
+    const remoteControl: RemoteControlHandler = async (request) => {
+      received.push(request);
+      return { ok: true, status: 200, body: {} };
+    };
+    const pick = await handleRemoteApiCall(
+      { remoteFeed: feed, remoteControl },
+      { method: 'POST', path: '/api/remote/host/cloudflare/pick-account', body: { accountId: 'acc2' } },
+    );
+    expect(pick).toMatchObject({ ok: true, status: 200 });
+    expect(received).toEqual([{ action: 'cloudflare-pick-account', accountId: 'acc2' }]);
   });
 
   it('returns 409 remote-engine-active for POST /api/engine/start in remote-engine mode and allows it in local mode', async () => {
@@ -763,24 +874,33 @@ describe('remote routes — runtime integration', () => {
 });
 
 describe('createRemoteScopedRuntime', () => {
-  function makeStubRuntime(callImpl?: (call: ApiCall) => Promise<ApiResponse>): {
-    stub: RpcRuntime;
+  /** `callImpl` gets `peer` true for a call through the peer entry (`callPeer`), as the real runtime marks it. */
+  function makeStubRuntime(callImpl?: (call: ApiCall, peer: boolean) => Promise<ApiResponse>): {
+    stub: PeerRuntime;
     forwarded: ApiCall[];
+    peerCalls: ApiCall[];
     emitLive: (event: LiveEvent) => void;
     subCalls: string[];
     chatScopes: unknown[];
     sysOneJobs: string[];
   } {
     const forwarded: ApiCall[] = [];
+    const peerCalls: ApiCall[] = [];
     const liveListeners = new Set<(event: LiveEvent) => void>();
     const subCalls: string[] = [];
     const chatScopes: unknown[] = [];
     const sysOneJobs: string[] = [];
 
-    const stub: RpcRuntime = {
+    const stub: PeerRuntime = {
       async call(apiCall: ApiCall): Promise<ApiResponse> {
         forwarded.push(apiCall);
-        if (callImpl !== undefined) return callImpl(apiCall);
+        if (callImpl !== undefined) return callImpl(apiCall, false);
+        return { ok: true, status: 200, body: { path: apiCall.path } };
+      },
+      async callPeer(apiCall: ApiCall): Promise<ApiResponse> {
+        forwarded.push(apiCall);
+        peerCalls.push(apiCall);
+        if (callImpl !== undefined) return callImpl(apiCall, true);
         return { ok: true, status: 200, body: { path: apiCall.path } };
       },
       subscribe(jobId) {
@@ -806,6 +926,7 @@ describe('createRemoteScopedRuntime', () => {
     return {
       stub,
       forwarded,
+      peerCalls,
       emitLive(event: LiveEvent) {
         for (const listener of liveListeners) listener(event);
       },
@@ -839,6 +960,8 @@ describe('createRemoteScopedRuntime', () => {
       '/api/remote/host/pair/requests/req-1/approve',
       '/api/remote/host/pair/requests/req-1/deny',
       '/api/remote/pair/request',
+      '/api/remote/host/cloudflare/set-up',
+      '/api/remote/host/cloudflare/token',
     ]) {
       expect(await scoped.call({ method: 'POST', path, body: { scope: 'control' } })).toMatchObject({
         ok: false,
@@ -846,6 +969,11 @@ describe('createRemoteScopedRuntime', () => {
         status: 403,
       });
     }
+    expect(await scoped.call({ method: 'GET', path: '/api/remote/host/cloudflare/address' })).toMatchObject({
+      ok: false,
+      code: 'E_FORBIDDEN',
+      status: 403,
+    });
     // Normalized path traversal attempts must also be blocked.
     expect(await scoped.call({ method: 'GET', path: '/api//remote/state' })).toMatchObject({
       ok: false,
@@ -928,6 +1056,233 @@ describe('createRemoteScopedRuntime', () => {
     expect(forwarded).toHaveLength(7);
   });
 
+  it('blocks every /api/onepassword route: a peer can neither read nor press Connect on the host', async () => {
+    const { stub, forwarded } = makeStubRuntime();
+    const scoped = createRemoteScopedRuntime(stub);
+    for (const [method, path] of [
+      ['GET', '/api/onepassword'],
+      ['POST', '/api/onepassword/check'],
+      ['GET', '/api/onepassword/cli-accounts'],
+      ['GET', '/api/onepassword/switch'],
+      ['POST', '/api/onepassword/connect'],
+      ['POST', '/api/onepassword/connect/cancel'],
+      ['DELETE', '/api/onepassword/accounts/Personal'],
+      ['GET', '/api/onepassword/book'],
+      ['GET', '/api/onepassword/book/candidates?kind=logins'],
+      ['POST', '/api/onepassword/book/usernames'],
+      ['POST', '/api/onepassword/book'],
+      ['DELETE', '/api/onepassword/book/pb_0a1b2c3d'],
+      ['PUT', '/api/onepassword/book/settings'],
+      ['GET', '/api/onepassword/book/candidates?kind=keys'],
+      ['GET', '/api/onepassword/book/fields?account=Personal&vaultId=v1&itemId=exa'],
+      ['POST', '/api/onepassword/book/keys'],
+      ['DELETE', '/api/onepassword/book/keys/pb_0a1b2c3d'],
+      ['POST', '/api/onepassword/peek/match'],
+      ['POST', '/api/onepassword/peek/fill'],
+      ['POST', '/api/onepassword/peek/cancel'],
+      ['POST', '/api/onepassword/peek/clear'],
+      ['GET', '/api/onepassword/peek/search?q=git&origin=https%3A%2F%2Fgithub.com'],
+      ['POST', '/api/onepassword/peek/open-1password'],
+      ['POST', '/api/onepassword/peek/offer'],
+      ['POST', '/api/onepassword/peek/save'],
+      ['POST', '/api/onepassword/peek/update'],
+      ['POST', '/api/onepassword/peek/make'],
+      ['POST', '/api/onepassword/peek/not-now'],
+      ['POST', '/api/onepassword/peek/never'],
+      ['POST', '/api/onepassword/peek/passkey-seen'],
+      ['POST', '/api/onepassword/asks/conv-1/iid-1'],
+      ['POST', '/api/gmail/../onepassword/connect'],
+    ] as const) {
+      expect(await scoped.call({ method, path, body: { account: 'Personal' } })).toEqual({
+        ok: false,
+        code: 'E_FORBIDDEN',
+        status: 403,
+        message: '1Password can only be set up on the host Mac.',
+      });
+    }
+    expect(forwarded).toEqual([]);
+  });
+
+  it("sends every allowed call through the host's peer entry as the peer sent it, and refuses one with a body error", async () => {
+    const { stub, forwarded, peerCalls } = makeStubRuntime();
+    const scoped = createRemoteScopedRuntime(stub);
+    const calls: ApiCall[] = [
+      { method: 'POST', path: '/api/providers/exa/validate' },
+      { method: 'POST', path: '/api/providers/exa/validate', body: { unlinkedOnly: false } },
+      { method: 'POST', path: '/api/chat/conversations/conv-1/prompt', body: { text: 'hi' } },
+      { method: 'GET', path: '/api/providers' },
+    ];
+    for (const apiCall of calls) await scoped.call(apiCall);
+    expect(peerCalls).toEqual(calls);
+    expect(forwarded).toEqual(calls);
+    // A body the peer's side could not send reaches no handler: a bodyless Compact would otherwise run.
+    forwarded.length = 0;
+    for (const path of ['compact', 'recap', 'queue/release', 'prompt', 'schedules/s1/delete']) {
+      expect(
+        await scoped.call({
+          method: 'POST',
+          path: `/api/chat/conversations/conv-1/${path}`,
+          bodyError: 'Request body is not valid JSON',
+        }),
+      ).toEqual({ ok: false, code: 'E_BAD_REQUEST', status: 400, message: 'Request body is not valid JSON' });
+    }
+    expect(forwarded).toEqual([]);
+  });
+
+  it('refuses a peer Check of a linked key in the providers service, a link made after a list read included', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mlx-peer-check-'));
+    try {
+      let links = new Map<'exa', string>();
+      const asked: string[] = [];
+      const svc = new ProvidersService({
+        paths: chatPaths(join(dir, 'chat')),
+        secrets: new MemorySecretStore(),
+        fetch: () => Promise.reject(new Error('no network')),
+        links: {
+          linked: () => Promise.resolve(new Map(links)),
+          resolve: (id) => {
+            asked.push(id);
+            return Promise.resolve({ code: 'denied' });
+          },
+        },
+      });
+      const ctx = { providers: svc } as unknown as MainApiContext;
+      const host = (apiCall: ApiCall, peer = false): Promise<ApiResponse> => {
+        const url = new URL(apiCall.path, 'http://localhost');
+        return dispatchMain(ctx, {
+          method: apiCall.method,
+          pathname: url.pathname,
+          query: url.searchParams,
+          body: apiCall.body ?? null,
+          ...(peer ? { peer: true as const } : {}),
+        });
+      };
+      // The host links Exa in the Password book right after the first call the peer's Check makes inside the host.
+      let first = true;
+      const { stub } = makeStubRuntime(async (apiCall, peer) => {
+        const res = await host(apiCall, peer);
+        if (first) {
+          first = false;
+          links = new Map([['exa', 'pb_0a1b2c3d']]);
+          await svc.linksChanged('exa');
+        }
+        return res;
+      });
+      const scoped = createRemoteScopedRuntime(stub);
+      expect(await scoped.call({ method: 'POST', path: '/api/providers/exa/validate' })).toMatchObject({ ok: true });
+      expect(asked).toEqual([]);
+      expect(await scoped.call({ method: 'POST', path: '/api/providers/exa/validate' })).toEqual({
+        ok: false,
+        code: 'E_FORBIDDEN',
+        status: 403,
+        message: 'A key from 1Password can only be checked on the host Mac.',
+      });
+      expect(asked).toEqual([]);
+      // On the host Mac the same Check reads the linked key.
+      expect(await host({ method: 'POST', path: '/api/providers/exa/validate' })).toMatchObject({ status: 503 });
+      expect(asked).toEqual(['pb_0a1b2c3d']);
+      // A body names no caller: the Check takes none.
+      for (const body of [{ unlinkedOnly: true }, { unlinkedOnly: 'yes' }, { other: true }]) {
+        expect(await host({ method: 'POST', path: '/api/providers/exa/validate', body })).toMatchObject({
+          code: 'E_BAD_REQUEST',
+        });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("hands the Chat service the request's peer mark on each route that may start agent work or give it words", async () => {
+    const calls: Array<{ name: string; args: unknown[] }> = [];
+    const chat = new Proxy(
+      {},
+      {
+        get:
+          (_target, name) =>
+          (...args: unknown[]) => {
+            calls.push({ name: String(name), args });
+            return Promise.resolve({});
+          },
+      },
+    );
+    const ctx = { chat } as unknown as MainApiContext;
+    const host = (apiCall: ApiCall, peer: boolean): Promise<ApiResponse> => {
+      const url = new URL(apiCall.path, 'http://localhost');
+      return dispatchMain(ctx, {
+        method: apiCall.method,
+        pathname: url.pathname,
+        query: url.searchParams,
+        body: apiCall.body ?? null,
+        ...(peer ? { peer: true as const } : {}),
+      });
+    };
+    const { stub } = makeStubRuntime(host);
+    const scoped = createRemoteScopedRuntime(stub);
+    const c = '/api/chat/conversations/conv-1';
+    const routes: Array<[string, unknown, string, number, string?]> = [
+      ['/api/chat/conversations', { mode: 'chat', text: 'hi' }, 'create', 1],
+      [`${c}/queue/row-1`, { text: 'new words' }, 'queueEdit', 3, 'PATCH'],
+      [`${c}/queue/row-1`, { editing: true }, 'queueEdit', 3, 'PATCH'],
+      [`${c}/queue/row-1`, undefined, 'queueRemove', 2, 'DELETE'],
+      [`${c}/permission-mode`, { mode: 'bypass', up: true }, 'setPermissionMode', 4],
+      [`${c}/subagents/child-1/message`, { text: 'hi' }, 'messageSubagent', 3],
+      [`${c}/prompt`, { text: 'hi' }, 'prompt', 5],
+      [`${c}/prompt`, { text: 'hi', whenBusy: 'queue' }, 'prompt', 5],
+      [`${c}/queue/row-1/send`, { how: 'now' }, 'queueSend', 2],
+      [`${c}/queue/release`, undefined, 'queueRelease', 1],
+      [`${c}/compact`, undefined, 'compact', 1],
+      [`${c}/goal`, { action: 'resume' }, 'goal', 2],
+      [`${c}/pdf-read`, { pdf: 'k3f7a2c4-40' }, 'readPdf', 2],
+      [`${c}/recap`, undefined, 'recap', 1],
+      [`${c}/rewind/plan`, { entry: 2, ts: 5 }, 'rewindPlan', 3],
+      [`${c}/rewind`, { token: 'tok-1', mode: 'all' }, 'rewind', 2],
+      [`${c}/fork`, {}, 'fork', 2],
+      [`${c}/fork`, { entry: 2, ts: 5 }, 'fork', 2],
+      [`${c}/schedules/sched-1/delete`, undefined, 'deleteSchedule', 2],
+      [`${c}/interactions/iid-1`, { optionId: 'reject-once', note: 'not that' }, 'answer', 3],
+      [`${c}/interactions/iid-1`, { reply: 'skip' }, 'answer', 3],
+      [`${c}/interactions/iid-1`, { decision: 'rejected', feedback: 'no' }, 'answer', 3],
+    ];
+    for (const [path, body, name, at, method = 'POST'] of routes) {
+      for (const [runtime, peer] of [
+        [scoped, true],
+        [stub, false],
+      ] as const) {
+        calls.length = 0;
+        const res = await runtime.call({ method, path, ...(body === undefined ? {} : { body }) });
+        expect([path, peer, res.ok, calls.map((call) => call.name)]).toEqual([path, peer, true, [name]]);
+        expect([path, body, calls[0]!.args[at]]).toEqual([path, body, peer]);
+      }
+      // No body can say who sent it, from this Mac or a peer.
+      calls.length = 0;
+      const claimed = { ...(body as object | undefined), unlinkedOnly: true };
+      for (const runtime of [scoped, stub]) {
+        expect(await runtime.call({ method, path, body: claimed })).toMatchObject({ code: 'E_BAD_REQUEST' });
+      }
+      expect(calls).toEqual([]);
+    }
+  });
+
+  it('a peer list of the real providers service carries only the linked flag, never where the key lives', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mlx-peer-linked-'));
+    try {
+      const svc = new ProvidersService({
+        paths: chatPaths(join(dir, 'chat')),
+        secrets: new MemorySecretStore(),
+        fetch: () => Promise.reject(new Error('no network')),
+        links: {
+          linked: () => Promise.resolve(new Map([['exa', 'pb_0a1b2c3d']])),
+          resolve: () => Promise.reject(new Error('never asked')),
+        },
+      });
+      const listed = JSON.stringify(await svc.list());
+      expect(listed).toContain('"linked":true');
+      for (const word of ['pb_0a1b2c3d', 'Exa API', 'credential', 'op://', '›']) expect(listed).not.toContain(word);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('masks canReveal to false on POST /api/sessions/:id/export without affecting /export/scan or /export/check', async () => {
     const originalBody = { path: '/tmp/portato-debug-1.zip', name: 'portato-debug-1.zip', canReveal: true };
     const { stub } = makeStubRuntime(async (apiCall) => {
@@ -980,8 +1335,9 @@ describe('createRemoteScopedRuntime', () => {
     expect(sysOneJobs).toEqual(['sys-1']);
 
     // Optional methods omitted on underlying runtime stay omitted on scoped runtime.
-    const minimal: RpcRuntime = {
+    const minimal: PeerRuntime = {
       call: stub.call,
+      callPeer: stub.callPeer,
       subscribe: stub.subscribe,
       watchLive: stub.watchLive,
     };

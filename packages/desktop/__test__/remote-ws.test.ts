@@ -74,8 +74,12 @@ function derOid(oid: string): Buffer {
   return derTag(0x06, Buffer.from(out));
 }
 
+/** Minimal DER: a random serial can start with 0x00, and OpenSSL refuses a leading zero it does not need. */
 function derInt(buf: Buffer): Buffer {
-  const positive = (buf[0]! & 0x80) !== 0 ? Buffer.concat([Buffer.from([0]), buf]) : buf;
+  let start = 0;
+  while (start < buf.length - 1 && buf[start] === 0) start += 1;
+  const trimmed = buf.subarray(start);
+  const positive = (trimmed[0]! & 0x80) !== 0 ? Buffer.concat([Buffer.from([0]), trimmed]) : trimmed;
   return derTag(0x02, positive);
 }
 

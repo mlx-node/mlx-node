@@ -3,16 +3,21 @@
  *
  * Remote clients may operate the host's dashboard and browse host folders (`/api/remote/fs`), but cannot mutate
  * or inspect the host's own remote-access configuration, open Finder on the host, initiate interactive Gmail OAuth
- * on the host, or receive the host's private `{ type: 'remote' }` live state (such as active pairing PINs).
+ * on the host, reach the host's 1Password at all (not by a Check of a web search key linked from 1Password, nor by Chat
+ * work they start or send words into, which uses such a key only when the host already read it and fills no login), or
+ * receive the host's private `{ type: 'remote' }` live state (such as active pairing PINs).
  */
 
 import { splitSegments } from '../api/dispatch.js';
 import { failure, type ApiResponse } from '../api/errors.js';
 import { NO_REVEAL } from '../export/types.js';
 import type { RpcRuntime } from '../rpc/host.js';
-import type { ApiCall } from '../runtime.js';
+import type { ApiCall, DashboardRuntime } from '../runtime.js';
 
-export function createRemoteScopedRuntime(runtime: RpcRuntime): RpcRuntime {
+/** The host runtime a peer reaches: its peer entry marks each call as a peer's (`ApiRequest.peer`). */
+export type PeerRuntime = RpcRuntime & Pick<DashboardRuntime, 'callPeer'>;
+
+export function createRemoteScopedRuntime(runtime: PeerRuntime): RpcRuntime {
   const scoped: RpcRuntime = {
     async call(apiCall: ApiCall, signal?: AbortSignal): Promise<ApiResponse> {
       let url: URL;
@@ -30,8 +35,13 @@ export function createRemoteScopedRuntime(runtime: RpcRuntime): RpcRuntime {
       if (segments[0] === 'api' && segments[1] === 'remote') {
         const isRemoteFs = segments.length === 3 && segments[2] === 'fs';
         if (!isRemoteFs) {
-          return failure('E_FORBIDDEN', 'Remote access settings can only be changed on the host Mac.');
+          return failure('E_FORBIDDEN', 'Remote access settings can only be changed on the host device.');
         }
+      }
+
+      // 1Password asks for approval on the host's screen and answers for the host's accounts: never from a peer.
+      if (segments[0] === 'api' && segments[1] === 'onepassword') {
+        return failure('E_FORBIDDEN', '1Password can only be set up on the host Mac.');
       }
 
       // Reveal in Finder operates on the host desktop and is unavailable remotely.
@@ -50,8 +60,13 @@ export function createRemoteScopedRuntime(runtime: RpcRuntime): RpcRuntime {
         return failure('E_FORBIDDEN', 'Gmail sign-in must be completed directly on the host Mac.');
       }
 
-      const invoke = runtime.callLocal ?? runtime.call;
-      const res = await invoke.call(runtime, apiCall, signal);
+      // A body the peer's side could not send is refused here, before any handler runs: a handler with no body to
+      // read would otherwise act on the call.
+      if (apiCall.bodyError !== undefined) return failure('E_BAD_REQUEST', apiCall.bodyError);
+
+      // Every call goes through the peer entry, which every handler sees as `ApiRequest.peer`: Chat work a peer starts
+      // or gives words to asks 1Password nothing, and a peer's Check of a linked key is refused.
+      const res = await runtime.callPeer(apiCall, signal);
 
       // Mask `canReveal` on POST /api/sessions/:id/export (leaving /export/scan and /export/check/* untouched).
       if (

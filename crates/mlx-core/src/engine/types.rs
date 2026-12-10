@@ -465,9 +465,12 @@ pub struct ChatStreamProgress {
     /// `prefill`.
     #[napi(ts_type = "'queued' | 'slot' | 'prepare' | 'prefill' | 'decode' | 'done'")]
     pub phase: String,
-    /// Why `phase` is `slot`, when it is not lane capacity or memory:
-    /// `'exclusive'` while an exclusive barrier turn drains active lanes.
-    #[napi(ts_type = "'exclusive' | undefined")]
+    /// Why `phase` is `slot`: `'exclusive'` while an exclusive barrier turn
+    /// drains active lanes, `'coalesce'` when parked behind a shared-prefix
+    /// leader, `'prefill_order'` when gated by measured prefill admission
+    /// order, `'memory'` when deferred on KV/state capacity or preemption,
+    /// or `'lane'` when waiting for a free lane or held turn.
+    #[napi(ts_type = "'exclusive' | 'coalesce' | 'prefill_order' | 'memory' | 'lane' | undefined")]
     pub slot_reason: Option<String>,
     /// Milliseconds from the request's creation to the model thread taking
     /// it off its channel; runs until then, then frozen.

@@ -478,7 +478,7 @@ pub async fn load_model_with_options(
                 for gid in 0..coordinator.groups().len() {
                     let initial_bytes = coordinator
                         .adapter(gid)
-                        .and_then(|a| a.pool_allocated_bytes())
+                        .map(|a| a.pool_resident_bytes())
                         .unwrap_or(0);
                     let pool_guard = if let Ok(adapter) = coordinator.adapter_mut(gid) {
                         register_dynamic_pool(adapter, initial_bytes)

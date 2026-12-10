@@ -98,30 +98,24 @@ R"cuda(
 //   with QK^T+softmax and next K fetch with PV MMA (only 2 __syncthreads()/tile).
 // - ex2.approx.ftz.f32 softmax in log2 space, normalized BF16 partial_O output.
 // - MASK_MODE: 0=causal, 1=unmasked, 2=bool mask [B_m,1,Q_m,K_len],
-//              3=tree bitmask uint32[Q_len] + cache_len.
+//              3=tree bitmask uint32[Q_len] + cache_len,
+//              4=batched per-lane optional bool mask (nullptr => unmasked).
 // - Grid: (num_splits, Hkv, B * num_q_tiles), Block: (32, NUM_WARPS).
 template <int D, int NUM_WARPS, int MASK_MODE, int Q_HI_MODE>
-__global__ __launch_bounds__(NUM_WARPS * 32, (NUM_WARPS <= 3) ? 2 : 1)
-void mlx_node_sdpa_tc_split(
-    const nv_bfloat16* __restrict__ Q,
-    const nv_bfloat16* __restrict__ K,
-    const nv_bfloat16* __restrict__ V,
+__device__ __forceinline__ void sdpa_tc_split_impl(
+    const nv_bfloat16* __restrict__ Q_base,
+    const nv_bfloat16* __restrict__ K_base,
+    const nv_bfloat16* __restrict__ V_base,
     const void* __restrict__ mask_ptr,
     nv_bfloat16* __restrict__ partial_O,
     float* __restrict__ partial_m,
     float* __restrict__ partial_l,
     int Hkv, int gqa, int Q_len, int K_len, int cache_len,
-    long long k_sb, long long k_sh, long long k_ss,
-    long long v_sb, long long v_sh, long long v_ss,
-    float scale_log2, int num_splits, int num_q_tiles,
-    long long mask_sb, long long mask_sq) {
+    long long k_ss, long long v_ss,
+    float scale_log2, int my_splits, int partial_splits, int num_q_tiles,
+    long long mask_sq, int b, int hkv, int split, int qtile) {
   constexpr int BN = 32;
   constexpr int D_TILES = D / 8;
-  const int split = blockIdx.x;
-  const int hkv = blockIdx.y;
-  const int bz = blockIdx.z;
-  const int b = (num_q_tiles == 2) ? (bz >> 1) : bz;
-  const int qtile = (num_q_tiles == 2) ? (bz & 1) : 0;
   const int q_tile_offset = qtile * 8;
   const int q_tile_len = (num_q_tiles == 2)
       ? ((qtile == 0) ? 8 : (Q_len - 8))
@@ -133,7 +127,7 @@ void mlx_node_sdpa_tc_split(
   const int M_tile = gqa * q_tile_len;
 
   const int total_tiles = (K_len + BN - 1) / BN;
-  const int tiles_per_split = (total_tiles + num_splits - 1) / num_splits;
+  const int tiles_per_split = (total_tiles + my_splits - 1) / my_splits;
   const int tile_start = split * tiles_per_split;
   const int tile_end = (tile_start + tiles_per_split < total_tiles)
       ? (tile_start + tiles_per_split) : total_tiles;
@@ -160,7 +154,6 @@ void mlx_node_sdpa_tc_split(
   const int global_row0 = head0 * Q_len + q_pos0;
   const int global_row1 = head1 * Q_len + q_pos1;
 
-  const nv_bfloat16* Q_base = Q + ((long long)b * Hkv + hkv) * (long long)M_total * D;
   const nv_bfloat16* q_ptr0 = (row0 < M_tile) ? (Q_base + (long long)global_row0 * D) : nullptr;
   const nv_bfloat16* q_ptr1 = (row1 < M_tile) ? (Q_base + (long long)global_row1 * D) : nullptr;
 
@@ -200,9 +193,6 @@ void mlx_node_sdpa_tc_split(
   float l_row0 = 0.0f;
   float l_row1 = 0.0f;
 
-  const nv_bfloat16* K_base = K + (long long)b * k_sb + (long long)hkv * k_sh;
-  const nv_bfloat16* V_base = V + (long long)b * v_sb + (long long)hkv * v_sh;
-
   int unmasked_k_limit = K_len;
   if constexpr (MASK_MODE == 0) {
     unmasked_k_limit = K_len - Q_len;
@@ -210,6 +200,8 @@ void mlx_node_sdpa_tc_split(
     unmasked_k_limit = 0;
   } else if constexpr (MASK_MODE == 3) {
     unmasked_k_limit = cache_len;
+  } else if constexpr (MASK_MODE == 4) {
+    unmasked_k_limit = (mask_ptr == nullptr) ? K_len : 0;
   }
   const int num_full_tiles = (unmasked_k_limit > 0) ? (unmasked_k_limit / BN) : 0;
 
@@ -239,8 +231,11 @@ void mlx_node_sdpa_tc_split(
 R"cuda(
   for (int tile = tile_start; tile < tile_end; ++tile) {
     const int k_start = tile * BN;
-    const bool is_full =
-        (MASK_MODE == 2) ? false : ((tile < num_full_tiles) && (k_start + BN <= K_len));
+    const bool is_full = (MASK_MODE == 2)
+        ? false
+        : ((MASK_MODE == 4 && mask_ptr != nullptr)
+               ? false
+               : ((tile < num_full_tiles) && (k_start + BN <= K_len)));
 
     sdpa_few_cp_wait0();
     __syncthreads();
@@ -343,32 +338,47 @@ R"cuda(
         local_max1 = fmaxf(local_max1, fmaxf(s_acc[nt][2], s_acc[nt][3]));
       }
     } else {
-      if constexpr (MASK_MODE == 2) {
-        const int col_base = k_start + 2 * tid_in_grp;
-        const unsigned char* bmask =
-            reinterpret_cast<const unsigned char*>(mask_ptr) +
-            (long long)b * mask_sb;
-        const unsigned char* b0 = bmask + (long long)q_pos0 * mask_sq + col_base;
+      if constexpr (MASK_MODE == 2 || MASK_MODE == 4) {
+        if (MASK_MODE == 2 || mask_ptr != nullptr) {
+          const int col_base = k_start + 2 * tid_in_grp;
+          const unsigned char* bmask =
+              reinterpret_cast<const unsigned char*>(mask_ptr);
+          const unsigned char* b0 = bmask + (long long)q_pos0 * mask_sq + col_base;
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-          const int c0 = col_base + nt * 8;
-          const int c1 = c0 + 1;
-          const bool v00 = (c0 < K_len) && __ldg(b0 + nt * 8);
-          const bool v01 = (c1 < K_len) && __ldg(b0 + nt * 8 + 1);
-          s_acc[nt][0] = v00 ? (s_acc[nt][0] * scale_log2) : -1e30f;
-          s_acc[nt][1] = v01 ? (s_acc[nt][1] * scale_log2) : -1e30f;
-          local_max0 = fmaxf(local_max0, fmaxf(s_acc[nt][0], s_acc[nt][1]));
-        }
-        const unsigned char* b1 = bmask + (long long)q_pos1 * mask_sq + col_base;
+          for (int nt = 0; nt < 4; ++nt) {
+            const int c0 = col_base + nt * 8;
+            const int c1 = c0 + 1;
+            const bool v00 = (c0 < K_len) && __ldg(b0 + nt * 8);
+            const bool v01 = (c1 < K_len) && __ldg(b0 + nt * 8 + 1);
+            s_acc[nt][0] = v00 ? (s_acc[nt][0] * scale_log2) : -1e30f;
+            s_acc[nt][1] = v01 ? (s_acc[nt][1] * scale_log2) : -1e30f;
+            local_max0 = fmaxf(local_max0, fmaxf(s_acc[nt][0], s_acc[nt][1]));
+          }
+          const unsigned char* b1 = bmask + (long long)q_pos1 * mask_sq + col_base;
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-          const int c0 = col_base + nt * 8;
-          const int c1 = c0 + 1;
-          const bool v10 = (c0 < K_len) && __ldg(b1 + nt * 8);
-          const bool v11 = (c1 < K_len) && __ldg(b1 + nt * 8 + 1);
-          s_acc[nt][2] = v10 ? (s_acc[nt][2] * scale_log2) : -1e30f;
-          s_acc[nt][3] = v11 ? (s_acc[nt][3] * scale_log2) : -1e30f;
-          local_max1 = fmaxf(local_max1, fmaxf(s_acc[nt][2], s_acc[nt][3]));
+          for (int nt = 0; nt < 4; ++nt) {
+            const int c0 = col_base + nt * 8;
+            const int c1 = c0 + 1;
+            const bool v10 = (c0 < K_len) && __ldg(b1 + nt * 8);
+            const bool v11 = (c1 < K_len) && __ldg(b1 + nt * 8 + 1);
+            s_acc[nt][2] = v10 ? (s_acc[nt][2] * scale_log2) : -1e30f;
+            s_acc[nt][3] = v11 ? (s_acc[nt][3] * scale_log2) : -1e30f;
+            local_max1 = fmaxf(local_max1, fmaxf(s_acc[nt][2], s_acc[nt][3]));
+          }
+        } else {
+#pragma unroll
+          for (int nt = 0; nt < 4; ++nt) {
+            const int c0 = k_start + nt * 8 + 2 * tid_in_grp;
+            const int c1 = c0 + 1;
+            const bool v00 = (c0 < K_len);
+            const bool v01 = (c1 < K_len);
+            s_acc[nt][0] = v00 ? (s_acc[nt][0] * scale_log2) : -1e30f;
+            s_acc[nt][1] = v01 ? (s_acc[nt][1] * scale_log2) : -1e30f;
+            s_acc[nt][2] = v00 ? (s_acc[nt][2] * scale_log2) : -1e30f;
+            s_acc[nt][3] = v01 ? (s_acc[nt][3] * scale_log2) : -1e30f;
+            local_max0 = fmaxf(local_max0, fmaxf(s_acc[nt][0], s_acc[nt][1]));
+            local_max1 = fmaxf(local_max1, fmaxf(s_acc[nt][2], s_acc[nt][3]));
+          }
         }
       } else {
 #pragma unroll
@@ -503,14 +513,9 @@ R"cuda(
     }
   }
 
-  const int ep_split = blockIdx.x;
-  const int ep_hkv = blockIdx.y;
-  const int ep_bz = blockIdx.z;
-  const int ep_b = (num_q_tiles == 2) ? (ep_bz >> 1) : ep_bz;
-  const int ep_qtile = (num_q_tiles == 2) ? (ep_bz & 1) : 0;
-  const int ep_q_off = ep_qtile * 8;
+  const int ep_q_off = qtile * 8;
   const int ep_q_len = (num_q_tiles == 2)
-      ? ((ep_qtile == 0) ? 8 : (Q_len - 8))
+      ? ((qtile == 0) ? 8 : (Q_len - 8))
       : Q_len;
   const int ep_M_total = gqa * Q_len;
   const int ep_M_tile = gqa * ep_q_len;
@@ -518,7 +523,7 @@ R"cuda(
   const int ep_row1 = ep_row0 + 8;
   const int ep_tid_in_grp = threadIdx.x & 3;
   const long long base_split =
-      (((long long)ep_b * Hkv + ep_hkv) * num_splits + ep_split) * ep_M_total;
+      (((long long)b * Hkv + hkv) * partial_splits + split) * ep_M_total;
   if (ep_row0 < ep_M_tile) {
     const int ep_gr0 = (ep_row0 / ep_q_len) * Q_len + ep_q_off + (ep_row0 % ep_q_len);
     if (ep_tid_in_grp == 0) {
@@ -547,6 +552,87 @@ R"cuda(
           sdpa_pack_bf16x2(accO[nt][2] * inv1, accO[nt][3] * inv1);
     }
   }
+}
+)cuda"
+R"cuda(
+struct SdpaFewBatchedParams {
+  const nv_bfloat16* K[8];
+  const nv_bfloat16* V[8];
+  const unsigned char* M[8];
+  long long k_sh[8];
+  long long k_ss[8];
+  long long v_sh[8];
+  long long v_ss[8];
+  long long m_sq[8];
+  int k_len[8];
+  int lane_splits[8];
+};
+
+struct SdpaFewLaneSplits {
+  int splits[8];
+};
+
+template <int D, int NUM_WARPS, int MASK_MODE, int Q_HI_MODE>
+__global__ __launch_bounds__(NUM_WARPS * 32, (NUM_WARPS <= 3) ? 2 : 1)
+void mlx_node_sdpa_tc_split(
+    const nv_bfloat16* __restrict__ Q,
+    const nv_bfloat16* __restrict__ K,
+    const nv_bfloat16* __restrict__ V,
+    const void* __restrict__ mask_ptr,
+    nv_bfloat16* __restrict__ partial_O,
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_l,
+    int Hkv, int gqa, int Q_len, int K_len, int cache_len,
+    long long k_sb, long long k_sh, long long k_ss,
+    long long v_sb, long long v_sh, long long v_ss,
+    float scale_log2, int num_splits, int num_q_tiles,
+    long long mask_sb, long long mask_sq) {
+  const int split = blockIdx.x;
+  const int hkv = blockIdx.y;
+  const int bz = blockIdx.z;
+  const int b = (num_q_tiles == 2) ? (bz >> 1) : bz;
+  const int qtile = (num_q_tiles == 2) ? (bz & 1) : 0;
+  const int M_total = gqa * Q_len;
+  const nv_bfloat16* Q_base = Q + ((long long)b * Hkv + hkv) * (long long)M_total * D;
+  const nv_bfloat16* K_base = K + (long long)b * k_sb + (long long)hkv * k_sh;
+  const nv_bfloat16* V_base = V + (long long)b * v_sb + (long long)hkv * v_sh;
+  const void* lane_mask = (MASK_MODE == 2)
+      ? static_cast<const void*>(
+            reinterpret_cast<const unsigned char*>(mask_ptr) + (long long)b * mask_sb)
+      : mask_ptr;
+  sdpa_tc_split_impl<D, NUM_WARPS, MASK_MODE, Q_HI_MODE>(
+      Q_base, K_base, V_base, lane_mask, partial_O, partial_m, partial_l,
+      Hkv, gqa, Q_len, K_len, cache_len, k_ss, v_ss, scale_log2,
+      num_splits, num_splits, num_q_tiles, mask_sq, b, hkv, split, qtile);
+}
+
+template <int D, int NUM_WARPS, int MASK_MODE, int Q_HI_MODE>
+__global__ __launch_bounds__(NUM_WARPS * 32, (NUM_WARPS <= 3) ? 2 : 1)
+void mlx_node_sdpa_tc_split_batched(
+    const nv_bfloat16* __restrict__ Q,
+    SdpaFewBatchedParams params,
+    nv_bfloat16* __restrict__ partial_O,
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_l,
+    int num_lanes, int Hkv, int gqa, int Q_len,
+    float scale_log2, int max_splits, int num_q_tiles) {
+  const int split = blockIdx.x;
+  const int hkv = blockIdx.y;
+  const int bz = blockIdx.z;
+  const int b = (num_q_tiles == 2) ? (bz >> 1) : bz;
+  const int qtile = (num_q_tiles == 2) ? (bz & 1) : 0;
+  if (b < 0 || b >= num_lanes) return;
+  const int my_splits = params.lane_splits[b];
+  if (split >= my_splits) return;
+  const int M_total = gqa * Q_len;
+  const nv_bfloat16* Q_base = Q + ((long long)b * Hkv + hkv) * (long long)M_total * D;
+  const nv_bfloat16* K_base = params.K[b] + (long long)hkv * params.k_sh[b];
+  const nv_bfloat16* V_base = params.V[b] + (long long)hkv * params.v_sh[b];
+  sdpa_tc_split_impl<D, NUM_WARPS, MASK_MODE, Q_HI_MODE>(
+      Q_base, K_base, V_base, params.M[b], partial_O, partial_m, partial_l,
+      Hkv, gqa, Q_len, params.k_len[b], 0, params.k_ss[b], params.v_ss[b],
+      scale_log2, my_splits, max_splits, num_q_tiles, params.m_sq[b],
+      b, hkv, split, qtile);
 }
 )cuda"
 R"cuda(
@@ -618,6 +704,89 @@ __global__ void mlx_node_sdpa_tc_reduce(
     (void)Q_len;
     out_row_idx = bh * M + row;
   }
+  nv_bfloat16* dst = out + out_row_idx * D + lane * ELEMS;
+  if constexpr (ELEMS == 8) {
+    uint4 packed;
+    unsigned int* u = reinterpret_cast<unsigned int*>(&packed);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      u[i] = sdpa_pack_bf16x2(o_sum[2 * i] * inv, o_sum[2 * i + 1] * inv);
+    }
+    *reinterpret_cast<uint4*>(dst) = packed;
+  } else {
+    uint2 packed;
+    unsigned int* u = reinterpret_cast<unsigned int*>(&packed);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      u[i] = sdpa_pack_bf16x2(o_sum[2 * i] * inv, o_sum[2 * i + 1] * inv);
+    }
+    *reinterpret_cast<uint2*>(dst) = packed;
+  }
+}
+
+// Batched BTHD partial_O reduction with per-lane `lane_splits.splits[b]`
+// inside a `max_splits`-strided partial buffer.
+// Grid: (M, Hkv, N), Block: (32, 1, 1).
+template <int D>
+__global__ void mlx_node_sdpa_tc_reduce_batched(
+    const nv_bfloat16* __restrict__ partial_O,
+    const float* __restrict__ partial_m,
+    const float* __restrict__ partial_l,
+    nv_bfloat16* __restrict__ out,
+    SdpaFewLaneSplits lane_splits,
+    int Hkv, int M, int max_splits, int gqa, int Q_len) {
+  const int row = blockIdx.x;
+  const int hkv = blockIdx.y;
+  const int b = blockIdx.z;
+  const int lane = threadIdx.x;
+  const int my_splits = lane_splits.splits[b];
+  const long long bh = (long long)b * Hkv + hkv;
+
+  float m_max = -1e30f;
+  for (int s = 0; s < my_splits; ++s) {
+    m_max = fmaxf(m_max, partial_m[(bh * max_splits + s) * M + row]);
+  }
+  constexpr int ELEMS = D / 32;
+  float o_sum[ELEMS];
+#pragma unroll
+  for (int i = 0; i < ELEMS; ++i) {
+    o_sum[i] = 0.0f;
+  }
+  float l_sum = 0.0f;
+  for (int s = 0; s < my_splits; ++s) {
+    const long long idx = (bh * max_splits + s) * M + row;
+    const float ms = partial_m[idx];
+    const float ls = partial_l[idx];
+    if (ls > 0.0f) {
+      const float wl = ls * sdpa_few_exp2f(ms - m_max);
+      l_sum += wl;
+      const nv_bfloat16* p = partial_O + idx * D + lane * ELEMS;
+      if constexpr (ELEMS == 8) {
+        const uint4 v = *reinterpret_cast<const uint4*>(p);
+        const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&v);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          o_sum[2 * i] += __low2float(v2[i]) * wl;
+          o_sum[2 * i + 1] += __high2float(v2[i]) * wl;
+        }
+      } else {
+        const uint2 v = *reinterpret_cast<const uint2*>(p);
+        const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&v);
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          o_sum[2 * i] += __low2float(v2[i]) * wl;
+          o_sum[2 * i + 1] += __high2float(v2[i]) * wl;
+        }
+      }
+    }
+  }
+  const float inv = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+  const int gqa_head = row / Q_len;
+  const int q_pos = row - gqa_head * Q_len;
+  const int hq = hkv * gqa + gqa_head;
+  const int Hq = Hkv * gqa;
+  const long long out_row_idx =
+      ((long long)b * Q_len + q_pos) * (long long)Hq + hq;
   nv_bfloat16* dst = out + out_row_idx * D + lane * ELEMS;
   if constexpr (ELEMS == 8) {
     uint4 packed;

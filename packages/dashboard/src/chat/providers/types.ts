@@ -20,8 +20,10 @@ export interface ProviderState {
   role: 'search' | 'crawl';
   /** Whether this provider needs a Keychain secret. */
   auth: 'key' | 'none';
-  /** A key is in the Keychain, or the provider is keyless. */
+  /** A key is in the Keychain or linked from 1Password, or the provider is keyless. */
   configured: boolean;
+  /** The key comes from 1Password (the Password book); where it lives there is not said here. */
+  linked: boolean;
   check: KeyCheck | null;
   /** Epoch ms. */
   checkedAt: number | null;

@@ -201,6 +201,7 @@ pub struct JinjaTurnEntry {
     clean_split: Vec<bool>,
     approx_bytes: usize,
     access_seq: u64,
+    inserted_gen: u64,
 }
 
 /// Completed Inkling2 turn stored for subsequent assistant-block matching.
@@ -210,6 +211,7 @@ struct Inkling2TurnEntry {
     tokens: Vec<u32>,
     approx_bytes: usize,
     access_seq: u64,
+    inserted_gen: u64,
 }
 
 /// Lazily-decoded Jinja token sequence adopted from a persistent SSD anchor.
@@ -225,6 +227,24 @@ struct SeededAdoptedJinjaEntry {
     header_hash: Option<u64>,
     tokens: Arc<[u32]>,
     approx_bytes: usize,
+    inserted_gen: u64,
+}
+
+/// Scoped snapshot of [`TurnTokenHistory`] taken before off-thread prerendering
+/// so admission can verify freshness without unrelated concurrent sessions
+/// invalidating each other's prerendered prompts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TurnHistorySnapshot {
+    pub clear_gen: u64,
+    pub history_gen: u64,
+    pub salt_gen: u64,
+    pub salt_evict_gen: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SaltGenState {
+    last_mut_gen: u64,
+    last_evict_gen: u64,
 }
 
 /// Result of a successful Jinja splice before stashing into `pending_prompts`.
@@ -252,6 +272,10 @@ pub struct TurnTokenHistory {
     next_seed_id: u64,
     clear_gen: u64,
     history_gen: u64,
+    /// Per-`cache_salt` latest `history_gen` at which an entry for that salt
+    /// was inserted, seeded, or evicted (bounded to avoid unbounded growth
+    /// across short-lived salts).
+    salt_gens: HashMap<u64, SaltGenState>,
     #[cfg(any(test, feature = "test-hooks"))]
     max_history_bytes_override: Option<usize>,
 }
@@ -275,6 +299,45 @@ impl TurnTokenHistory {
         self.next_seed_id
     }
 
+    fn ensure_salt_gens_capacity(&mut self, cache_salt: u64) {
+        const MAX_SALT_GENS: usize = 512;
+        if self.salt_gens.len() >= MAX_SALT_GENS && !self.salt_gens.contains_key(&cache_salt) {
+            let mut live_salts = std::collections::HashSet::new();
+            for entry in &self.jinja_entries {
+                live_salts.insert(entry.cache_salt);
+            }
+            for entry in &self.inkling2_entries {
+                live_salts.insert(entry.cache_salt);
+            }
+            for entry in &self.seeded_jinja_entries {
+                live_salts.insert(entry.cache_salt);
+            }
+            for key in self.active_prompts.keys() {
+                live_salts.insert(key.1);
+            }
+            let before = self.salt_gens.len();
+            self.salt_gens.retain(|salt, _| live_salts.contains(salt));
+            if self.salt_gens.len() < before {
+                // Pruning dropped per-salt generation history; bump `clear_gen`
+                // so no in-flight prerender can misread a pruned salt as unchanged.
+                self.clear_gen = self.clear_gen.wrapping_add(1);
+            }
+        }
+    }
+
+    fn bump_salt_gen(&mut self, cache_salt: u64) {
+        self.ensure_salt_gens_capacity(cache_salt);
+        let state = self.salt_gens.entry(cache_salt).or_default();
+        state.last_mut_gen = self.history_gen;
+    }
+
+    fn bump_salt_evict_gen(&mut self, cache_salt: u64) {
+        self.ensure_salt_gens_capacity(cache_salt);
+        let state = self.salt_gens.entry(cache_salt).or_default();
+        state.last_mut_gen = self.history_gen;
+        state.last_evict_gen = self.history_gen;
+    }
+
     pub(crate) fn clear(&mut self) {
         self.pending_prompts.clear();
         self.active_prompts.clear();
@@ -287,9 +350,10 @@ impl TurnTokenHistory {
         self.seeded_jinja_bytes = 0;
         self.clear_gen = self.clear_gen.wrapping_add(1);
         self.history_gen = self.history_gen.wrapping_add(1);
+        self.salt_gens.clear();
     }
 
-    fn evict_history_to_budget(&mut self, incoming_bytes: usize) {
+    fn evict_history_to_budget(&mut self, incoming_bytes: usize, evicted_salts: &mut Vec<u64>) {
         let max_history_bytes = self.max_history_bytes();
         while self.history_bytes.saturating_add(incoming_bytes) > max_history_bytes {
             let j_seq = self.jinja_entries.front().map(|e| e.access_seq);
@@ -299,16 +363,19 @@ impl TurnTokenHistory {
                 (Some(js), Some(is)) if js <= is => {
                     if let Some(old) = self.jinja_entries.pop_front() {
                         self.history_bytes = self.history_bytes.saturating_sub(old.approx_bytes);
+                        evicted_salts.push(old.cache_salt);
                     }
                 }
                 (Some(_), Some(_)) | (None, Some(_)) => {
                     if let Some(old) = self.inkling2_entries.pop_front() {
                         self.history_bytes = self.history_bytes.saturating_sub(old.approx_bytes);
+                        evicted_salts.push(old.cache_salt);
                     }
                 }
                 (Some(_), None) => {
                     if let Some(old) = self.jinja_entries.pop_front() {
                         self.history_bytes = self.history_bytes.saturating_sub(old.approx_bytes);
+                        evicted_salts.push(old.cache_salt);
                     }
                 }
                 (None, None) => break,
@@ -470,6 +537,7 @@ impl TurnTokenHistory {
         if entry.approx_bytes > self.max_history_bytes() {
             return Arc::new(entry);
         }
+        let mut evicted_salts = Vec::new();
         if let Some(pos) = self.jinja_entries.iter().position(|e| {
             e.cache_salt == entry.cache_salt
                 && e.full_text == entry.full_text
@@ -477,18 +545,28 @@ impl TurnTokenHistory {
         }) && let Some(old) = self.jinja_entries.remove(pos)
         {
             self.history_bytes = self.history_bytes.saturating_sub(old.approx_bytes);
+            if old.first_gen_byte != entry.first_gen_byte {
+                evicted_salts.push(old.cache_salt);
+            }
         }
         while self.jinja_entries.len() >= MAX_JINJA_ENTRIES {
             if let Some(old) = self.jinja_entries.pop_front() {
                 self.history_bytes = self.history_bytes.saturating_sub(old.approx_bytes);
+                evicted_salts.push(old.cache_salt);
             }
         }
-        self.evict_history_to_budget(entry.approx_bytes);
+        self.evict_history_to_budget(entry.approx_bytes, &mut evicted_salts);
+        let salt = entry.cache_salt;
         entry.access_seq = self.next_access_seq();
+        self.history_gen = self.history_gen.wrapping_add(1);
+        entry.inserted_gen = self.history_gen;
         self.history_bytes = self.history_bytes.saturating_add(entry.approx_bytes);
         let arc = Arc::new(entry);
         self.jinja_entries.push_back(Arc::clone(&arc));
-        self.history_gen = self.history_gen.wrapping_add(1);
+        for evicted_salt in evicted_salts {
+            self.bump_salt_evict_gen(evicted_salt);
+        }
+        self.bump_salt_gen(salt);
         arc
     }
 
@@ -504,16 +582,24 @@ impl TurnTokenHistory {
         {
             self.history_bytes = self.history_bytes.saturating_sub(old.approx_bytes);
         }
+        let mut evicted_salts = Vec::new();
         while self.inkling2_entries.len() >= MAX_INKLING2_ENTRIES {
             if let Some(old) = self.inkling2_entries.pop_front() {
                 self.history_bytes = self.history_bytes.saturating_sub(old.approx_bytes);
+                evicted_salts.push(old.cache_salt);
             }
         }
-        self.evict_history_to_budget(entry.approx_bytes);
+        self.evict_history_to_budget(entry.approx_bytes, &mut evicted_salts);
+        let salt = entry.cache_salt;
         entry.access_seq = self.next_access_seq();
+        self.history_gen = self.history_gen.wrapping_add(1);
+        entry.inserted_gen = self.history_gen;
         self.history_bytes = self.history_bytes.saturating_add(entry.approx_bytes);
         self.inkling2_entries.push_back(Arc::new(entry));
-        self.history_gen = self.history_gen.wrapping_add(1);
+        for evicted_salt in evicted_salts {
+            self.bump_salt_evict_gen(evicted_salt);
+        }
+        self.bump_salt_gen(salt);
     }
 
     fn insert_seeded_jinja(&mut self, mut entry: SeededAdoptedJinjaEntry) {
@@ -528,6 +614,7 @@ impl TurnTokenHistory {
         {
             self.seeded_jinja_bytes = self.seeded_jinja_bytes.saturating_sub(old.approx_bytes);
         }
+        let mut evicted_salts = Vec::new();
         while self.seeded_jinja_entries.len() >= MAX_SEEDED_JINJA_ENTRIES
             || self.seeded_jinja_bytes.saturating_add(entry.approx_bytes) > MAX_SEEDED_JINJA_BYTES
         {
@@ -535,11 +622,18 @@ impl TurnTokenHistory {
                 break;
             };
             self.seeded_jinja_bytes = self.seeded_jinja_bytes.saturating_sub(old.approx_bytes);
+            evicted_salts.push(old.cache_salt);
         }
+        let salt = entry.cache_salt;
         entry.seed_id = self.next_seed_id();
+        self.history_gen = self.history_gen.wrapping_add(1);
+        entry.inserted_gen = self.history_gen;
         self.seeded_jinja_bytes = self.seeded_jinja_bytes.saturating_add(entry.approx_bytes);
         self.seeded_jinja_entries.push_back(entry);
-        self.history_gen = self.history_gen.wrapping_add(1);
+        for evicted_salt in evicted_salts {
+            self.bump_salt_evict_gen(evicted_salt);
+        }
+        self.bump_salt_gen(salt);
     }
 
     /// Non-destructively snapshot all lazy seeded Jinja entries matching
@@ -574,6 +668,8 @@ impl TurnTokenHistory {
             && let Some(old) = self.seeded_jinja_entries.remove(pos)
         {
             self.seeded_jinja_bytes = self.seeded_jinja_bytes.saturating_sub(old.approx_bytes);
+            self.history_gen = self.history_gen.wrapping_add(1);
+            self.bump_salt_evict_gen(old.cache_salt);
         }
     }
 
@@ -1730,24 +1826,118 @@ pub fn score_seed_prefix_bytes(
 impl Qwen3Tokenizer {
     /// Snapshot the monotonic generation bumped whenever recorded or seeded
     /// turn token histories change (record, seed, or clear).
-    #[cfg(not(feature = "test-hooks"))]
-    pub(crate) fn turn_history_generation(&self) -> u64 {
-        self.turn_history_generation_inner()
-    }
-
-    /// Snapshot the monotonic generation bumped whenever recorded or seeded
-    /// turn token histories change (record, seed, or clear).
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn turn_history_generation(&self) -> u64 {
-        self.turn_history_generation_inner()
-    }
-
-    fn turn_history_generation_inner(&self) -> u64 {
         self.turn_history
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .history_gen
+    }
+
+    /// Snapshot scoped `TurnTokenHistory` generations for `cache_salt` before
+    /// off-thread prompt rendering.
+    pub(crate) fn turn_history_snapshot(&self, cache_salt: u64) -> TurnHistorySnapshot {
+        let guard = self.turn_history.lock().unwrap_or_else(|e| e.into_inner());
+        let salt_state = guard
+            .salt_gens
+            .get(&cache_salt)
+            .copied()
+            .unwrap_or_default();
+        TurnHistorySnapshot {
+            clear_gen: guard.clear_gen,
+            history_gen: guard.history_gen,
+            salt_gen: salt_state.last_mut_gen,
+            salt_evict_gen: salt_state.last_evict_gen,
+        }
+    }
+
+    /// Returns `true` when no `TurnTokenHistory` mutation since `snapshot`
+    /// could alter how this prerendered prompt would be encoded inline.
+    ///
+    /// - Any `clear()` (`clear_gen` change) invalidates all prerenders.
+    /// - Any eviction/removal of an entry for `cache_salt` (`salt_evict_gen`
+    ///   change, including cross-salt shared-budget evictions) invalidates
+    ///   prerenders for that salt.
+    /// - Insertions on other `cache_salt` values that do not evict `cache_salt`
+    ///   never affect this salt (O(1)).
+    /// - Insertions on the same `cache_salt` (e.g. concurrent `c=4` lanes all
+    ///   using default `cache_salt == 0`) without eviction only invalidate when
+    ///   a newly inserted entry for this dialect could actually match this
+    ///   prompt's prefix.
+    pub(crate) fn is_prerender_history_fresh(
+        &self,
+        cache_salt: u64,
+        is_inkling2: bool,
+        snapshot: TurnHistorySnapshot,
+        pending_pin: Option<&PendingPromptPin>,
+    ) -> bool {
+        let guard = self.turn_history.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.clear_gen != snapshot.clear_gen {
+            return false;
+        }
+        let salt_state = guard
+            .salt_gens
+            .get(&cache_salt)
+            .copied()
+            .unwrap_or_default();
+        if salt_state.last_evict_gen != snapshot.salt_evict_gen {
+            return false;
+        }
+        if salt_state.last_mut_gen == snapshot.salt_gen {
+            return true;
+        }
+        if is_inkling2 {
+            return !guard
+                .inkling2_entries
+                .iter()
+                .any(|e| e.cache_salt == cache_salt && e.inserted_gen > snapshot.history_gen);
+        }
+        let rendered_text: Option<&str> = pending_pin
+            .filter(|pin| Arc::ptr_eq(&pin.history, &self.turn_history))
+            .and_then(|pin| guard.active_prompts.get(&pin.key))
+            .map(|slot| slot.entry.text.as_str());
+        let query_header = rendered_text.and_then(|text| {
+            (text.len() >= HEADER_HASH_BYTES)
+                .then(|| hash_bytes(&text.as_bytes()[..HEADER_HASH_BYTES]))
+        });
+
+        for seeded in &guard.seeded_jinja_entries {
+            if seeded.cache_salt != cache_salt || seeded.inserted_gen <= snapshot.history_gen {
+                continue;
+            }
+            let header_could_match = match (seeded.header_hash, query_header) {
+                (Some(eh), Some(qh)) => eh == qh,
+                _ => true,
+            };
+            if header_could_match {
+                return false;
+            }
+        }
+
+        for entry in &guard.jinja_entries {
+            if entry.cache_salt != cache_salt || entry.inserted_gen <= snapshot.history_gen {
+                continue;
+            }
+            let Some(full_text) = rendered_text else {
+                return false;
+            };
+            if full_text.len() <= entry.first_gen_byte {
+                continue;
+            }
+            if let Some(entry_header) = entry.header_hash
+                && let Some(qh) = query_header
+                && qh != entry_header
+            {
+                continue;
+            }
+            if longest_common_utf8_prefix_bytes(full_text, &entry.full_text) > entry.first_gen_byte
+            {
+                return false;
+            }
+        }
+
+        true
     }
 
     /// Clear this thread's stashed prompt hash slot so pooled worker threads
@@ -1886,6 +2076,7 @@ impl Qwen3Tokenizer {
                     tokens: tokens.to_vec(),
                     approx_bytes,
                     access_seq: 0,
+                    inserted_gen: 0,
                 });
             return;
         }
@@ -1903,6 +2094,7 @@ impl Qwen3Tokenizer {
                 header_hash,
                 tokens: Arc::from(tokens),
                 approx_bytes,
+                inserted_gen: 0,
             });
     }
 
@@ -2118,6 +2310,7 @@ impl Qwen3Tokenizer {
                             clean_split,
                             approx_bytes,
                             access_seq: 0,
+                            inserted_gen: 0,
                         },
                         lcp_bytes,
                     ));
@@ -2748,6 +2941,7 @@ impl Qwen3Tokenizer {
                     tokens,
                     approx_bytes,
                     access_seq: 0,
+                    inserted_gen: 0,
                 });
             return;
         }
@@ -2862,6 +3056,7 @@ impl Qwen3Tokenizer {
             clean_split,
             approx_bytes,
             access_seq: 0,
+            inserted_gen: 0,
         };
         let mut guard = self.turn_history.lock().unwrap_or_else(|e| e.into_inner());
         let _ = guard.insert_jinja(entry);

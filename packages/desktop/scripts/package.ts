@@ -23,12 +23,14 @@ import { packager } from '@electron/packager';
 
 import { APP_NAME } from '../src/app-name.js';
 import { APP_ID } from '../src/app-name.js';
+import { bundleCloudflareClient, bundledCloudflareClientLine } from '../src/cloudflare-client.js';
 import { bundleGoogleClient, bundledGoogleClientLine } from '../src/google-client.js';
 import { maxOsVersion, parseMinOs } from './min-os.js';
 import {
   assertDarwinAppRuntimeAssets,
   bundledAddonPath,
   codesignArgs,
+  entitlementsFor,
   findStagedNativeAddons,
   NATIVE_FILES,
   needsDylibIdRewrite,
@@ -222,6 +224,8 @@ rmSync(join(resources, 'web'), { recursive: true, force: true });
 // Gmail's Google client, from this build's env. Never printed. Without it the app still ships, and Gmail reads as
 // unavailable in this build. Written before signing, so the signature covers it.
 console.log(bundledGoogleClientLine(bundleGoogleClient(resources, process.env)));
+// Portato's Cloudflare OAuth client id, the same way. Without it Remote over Cloudflare asks for an API token.
+console.log(bundledCloudflareClientLine(bundleCloudflareClient(resources, process.env)));
 
 console.log(`addon will load from: ${bundledAddonPath(resources)}`);
 
@@ -291,7 +295,12 @@ run('plutil', [
 
 if (sign) {
   const identity = process.env.SIGN_IDENTITY ?? findIdentity();
-  const entitlements = join(APP_DIR, 'build', 'entitlements.mac.plist');
+  // The plugin helper alone may load a library another team signed: the 1Password app's, for the 1Password helper.
+  const plists = {
+    main: join(APP_DIR, 'build', 'entitlements.mac.plist'),
+    plugin: join(APP_DIR, 'build', 'entitlements.plugin.mac.plist'),
+  };
+  const entitlements = (file: string): string => entitlementsFor(file, APP_NAME, plists);
 
   // Signed explicitly rather than with @electron/osx-sign. That library decides
   // what to sign by SNIFFING FILE CONTENT (isBinaryFile), and with `asar: false`
@@ -320,7 +329,7 @@ if (sign) {
     // The addon carries `Identifier=libmlx_core.dylib`, a build-artifact name that
     // would otherwise become this app's identity for its largest binary.
     const identifier = file.endsWith(NATIVE_FILES[0]) ? `${BUNDLE_ID}.mlx-core` : undefined;
-    run('codesign', codesignArgs({ file, identity, entitlements, identifier }));
+    run('codesign', codesignArgs({ file, identity, entitlements: entitlements(file), identifier }));
   }
 
   // Nested .app bundles (the Electron helpers) then the outer bundle, same order.
@@ -334,9 +343,9 @@ if (sign) {
     .filter(Boolean)
     .filter((bundle) => bundle !== appPath);
   for (const bundle of bundles.sort(byDepth)) {
-    run('codesign', codesignArgs({ file: bundle, identity, entitlements }));
+    run('codesign', codesignArgs({ file: bundle, identity, entitlements: entitlements(bundle) }));
   }
-  run('codesign', codesignArgs({ file: appPath, identity, entitlements }));
+  run('codesign', codesignArgs({ file: appPath, identity, entitlements: plists.main }));
 
   console.log(`signed ${machO.length} Mach-O + ${bundles.length + 1} bundles.`);
 } else {

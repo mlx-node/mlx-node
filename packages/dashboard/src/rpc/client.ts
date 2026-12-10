@@ -43,6 +43,11 @@ export interface RpcClientOptions {
   onDown?(reason: string): void;
 }
 
+export interface RpcCallOptions {
+  /** This call's deadline in place of {@link RpcClientOptions.timeoutMs}, for a route that may wait longer. */
+  timeoutMs?: number;
+}
+
 /** The failure of a call that got no reply of any kind within the deadline and its grace. */
 export function timeoutFailure(method: string, seconds: number): ApiResponse {
   const base = `The app did not answer in ${String(seconds)} s.`;
@@ -51,7 +56,7 @@ export function timeoutFailure(method: string, seconds: number): ApiResponse {
 
 export interface RpcClient {
   /** Answer one API call. Never rejects for an API failure — see {@link ApiResponse}. */
-  call(call: ApiCall): Promise<ApiResponse>;
+  call(call: ApiCall, options?: RpcCallOptions): Promise<ApiResponse>;
   /** Subscribe to a download job's progress events; returns the unsubscribe. */
   subscribe(jobId: string, listener: (event: DownloadEvent) => void): () => void;
   /** Subscribe to live engine state and data-change events; returns the unsubscribe. */
@@ -71,13 +76,14 @@ export interface RpcClient {
 export function createRpcClient(port: RpcPort, opts: RpcClientOptions = {}): RpcClient {
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const cancellationGraceMs = opts.cancellationGraceMs ?? DEFAULT_CANCELLATION_GRACE_MS;
-  const timeoutSeconds = Math.round((timeoutMs + cancellationGraceMs) / 1000);
 
   const pending = new Map<
     number,
     {
       settle: (response: ApiResponse) => void;
       method: string;
+      /** The call's deadline and grace, for its timeout text. */
+      seconds: number;
       timer: ReturnType<typeof setTimeout>;
       cancellationRequested: boolean;
     }
@@ -175,12 +181,15 @@ export function createRpcClient(port: RpcPort, opts: RpcClientOptions = {}): Rpc
     port.postMessage(request);
   };
 
-  const expire = (id: number, entry: { settle: (response: ApiResponse) => void; method: string }): void => {
+  const expire = (
+    id: number,
+    entry: { settle: (response: ApiResponse) => void; method: string; seconds: number },
+  ): void => {
     // No reply of any kind for the whole deadline and grace. Only THIS call fails: whether the peer is alive is
     // MAIN's to judge, never one slow reply's. A late reply finds no entry and is dropped.
     if (pending.get(id) !== entry) return;
     pending.delete(id);
-    entry.settle(timeoutFailure(entry.method, timeoutSeconds));
+    entry.settle(timeoutFailure(entry.method, entry.seconds));
     finishClose();
   };
 
@@ -189,6 +198,7 @@ export function createRpcClient(port: RpcPort, opts: RpcClientOptions = {}): Rpc
     entry: {
       settle: (response: ApiResponse) => void;
       method: string;
+      seconds: number;
       timer: ReturnType<typeof setTimeout>;
       cancellationRequested: boolean;
     },
@@ -239,17 +249,24 @@ export function createRpcClient(port: RpcPort, opts: RpcClientOptions = {}): Rpc
   };
 
   return {
-    call(apiCall: ApiCall): Promise<ApiResponse> {
+    call(apiCall: ApiCall, options: RpcCallOptions = {}): Promise<ApiResponse> {
       if (down !== null) {
         return Promise.resolve(failure('E_UNAVAILABLE', `Dashboard runtime is unavailable: ${down}`));
       }
       const id = nextId++;
+      const deadlineMs = options.timeoutMs ?? timeoutMs;
       return new Promise<ApiResponse>((resolve) => {
         const timer = setTimeout(() => {
           const entry = pending.get(id);
           if (entry !== undefined) requestCancellation(id, entry);
-        }, timeoutMs);
-        pending.set(id, { settle: resolve, method: apiCall.method, timer, cancellationRequested: false });
+        }, deadlineMs);
+        pending.set(id, {
+          settle: resolve,
+          method: apiCall.method,
+          seconds: Math.round((deadlineMs + cancellationGraceMs) / 1000),
+          timer,
+          cancellationRequested: false,
+        });
         try {
           post({ kind: 'call', id, call: apiCall });
         } catch (err) {

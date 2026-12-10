@@ -159,6 +159,69 @@ export {
 } from './chat/browser/main-wire.js';
 export type { CodingAgentsState, CodingAgentRow, CodingAgentId } from './coding-agents.js';
 export {
+  readHelperReply,
+  readKeyReply,
+  type BookCandidates,
+  type BookKey,
+  type BookKeyAddInput,
+  type BookKeyFields,
+  type BookKeyUse,
+  type BookLogin,
+  type OnePasswordKeyReply,
+  type PasswordBookState,
+  type OnePasswordHelperAutofill,
+  type OnePasswordHelperCategory,
+  type OnePasswordHelperCode,
+  type OnePasswordHelperField,
+  type OnePasswordHelperItem,
+  type OnePasswordHelperItemInfo,
+  type OnePasswordHelperReply,
+  type OnePasswordHelperRequest,
+  type OnePasswordHelperVault,
+  type OnePasswordHelperWebsite,
+  type OnePasswordSdkErrorName,
+} from './onepassword/types.js';
+export { fillableOrigin as hintFillableOrigin, siteVerdict as hintSiteVerdict } from './onepassword/site-match.js';
+export { PasswordBookService, type PasswordBookDeps } from './onepassword/book-service.js';
+export { neverSaveSite, PeekService, type PeekServiceDeps } from './onepassword/peek-service.js';
+export { AgentLogins, type AgentLoginsDeps, type LoginAsker } from './onepassword/agent-logins.js';
+export type { LoginAsk, LoginAskAnswer } from './chat/agent/agent-host.js';
+export { LoginsTools, readLoginsConfig } from './chat/logins/tools.js';
+export type {
+  FilledPart as PeekFilledPart,
+  PeekCode,
+  PeekFillInput,
+  PeekFillResult,
+  PeekForm,
+  PeekGrant,
+  PeekHeld,
+  PeekKept,
+  PeekLogin,
+  PeekMakeInput,
+  PeekMakeResult,
+  PeekMatch,
+  PeekOffer,
+  PeekOwner,
+  PeekPasskeySeenInput,
+  PeekPick,
+  PeekReply,
+  PeekRequest,
+  PeekSaved,
+  PeekSaveInput,
+  PeekSaveResult,
+  PeekSaveVault,
+  PeekSearch,
+  PeekSearchResult,
+  PeekStep,
+  PeekTarget,
+  PeekUpdateInput,
+} from './onepassword/peek-types.js';
+export {
+  PASSWORD_UPDATE_ENABLED as PEEK_PASSWORD_UPDATE_ENABLED,
+  PEEK_APPROVAL_MS,
+  PEEK_NEVER_SAVE_MAX,
+} from './onepassword/peek-types.js';
+export {
   handleRemoteApiCall,
   NO_REMOTE_CONTROL,
   type RemoteApiContext,
@@ -166,22 +229,34 @@ export {
 } from './api/handlers/remote.js';
 export { createRemoteFeed, defaultUnavailableRemoteState, type RemoteFeed } from './remote/feed.js';
 export { listRemoteDirectory } from './remote/fs.js';
-export { createRemoteScopedRuntime } from './remote/scope.js';
+export { createRemoteScopedRuntime, type PeerRuntime } from './remote/scope.js';
 export {
+  CLOUDFLARE_STATUSES,
+  DEFAULT_CLOUDFLARE_STATE,
   DEFAULT_REMOTE_PORT,
+  deviceKindLabel,
+  deviceKindNoun,
   isActiveConnectionMode,
+  isCloudflareStatus,
   isHostSharingMode,
   isOutgoingPairStatus,
   isPairRequestStatus,
   isRemoteConnectionStatus,
   isRemoteScope,
   isRemoteState,
+  isRemoteTokenLink,
   PQ_TLS_GROUP,
+  REMOTE_CONNECT_CALL_MS,
   REMOTE_MDNS_SERVICE_TYPE,
+  REMOTE_TOKEN_LINK_WAIT_MS,
   type ActiveConnectionMode,
   type ActiveRemoteConnection,
   type AddManualServerRequest,
+  type CloudflareAddressResponse,
+  type CloudflareState,
+  type CloudflareStatus,
   type ConnectRemoteRequest,
+  type DeviceKind,
   type DiscoveredPeer,
   type HostSharingMode,
   type IncomingPairRequest,
@@ -196,10 +271,13 @@ export {
   type RemoteFsEntry,
   type RemoteFsListResponse,
   type RemoteHostState,
+  type RemotePath,
   type RemoteScope,
   type RemoteState,
+  type RemoteTokenLink,
   type RequestPairRequest,
   type SavedRemoteHost,
+  type SavedRemoteRelay,
   type StartPairingRequest,
   type UpdateHostConfigRequest,
 } from './remote/types.js';

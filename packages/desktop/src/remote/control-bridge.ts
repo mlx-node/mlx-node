@@ -12,7 +12,8 @@
  *    answered locally via `handleLocalRemoteCall` — NEVER sent to Mac Studio —
  *    so the host switcher and "Back to This Mac" work even when offline.
  * 2. `/api/remote/fs` IS forwarded to Mac Studio so the client can browse the
- *    remote host's filesystem.
+ *    remote host's filesystem. `/api/onepassword*` is refused here with 403 and
+ *    never forwarded: its calls carry this Mac's 1Password account ids.
  * 3. Inbound `{ kind: 'live', event: { type: 'remote', ... } }` events from
  *    Mac Studio are suppressed; local `RemoteState` updates are injected into
  *    every active renderer `watch` (`topic: 'live'`) stream via
@@ -35,8 +36,8 @@ import type {
   RpcRequest,
 } from '@mlx-node/dashboard';
 
+import { dialVerifiedPqTls, hostHeaderFor, type RemoteRoute } from './dial.js';
 import { deviceAuthHeaders, type DeviceLabels } from './gateway.js';
-import { createPqTlsClientOptions, verifyPqSocket } from './pq-tls.js';
 import { connectWebSocket, createWsRpcPort, type RemoteWebSocket, type WsOptions } from './ws.js';
 
 export interface RemoteControlBridgeStatusUpdate {
@@ -64,6 +65,8 @@ export interface RemoteControlBridgeOptions {
   onReconnected?: () => void;
   /** Read for every connect and reconnect. */
   getDeviceLabels?: () => DeviceLabels;
+  /** Read for every connect and reconnect; without it every connection is direct. */
+  getRoute?: () => RemoteRoute | null;
 }
 
 export interface RemoteControlBridge {
@@ -139,7 +142,10 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-function validateHostAndPort(host: string, port: number): void {
+const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
+
+function validateHostAndPort(host: string, port: number, relayOnlyAllowed: boolean): void {
+  if (relayOnlyAllowed && host === '' && port === 0) return;
   if (typeof host !== 'string' || host.trim().length === 0) {
     throw new Error('Remote host must be a non-empty string');
   }
@@ -160,6 +166,25 @@ function isLocalRemotePath(callPath: string): boolean {
   if (pathname === '/api/remote/fs' || pathname === '/api/remote/fs/') return false;
   return true;
 }
+
+/** `/api/onepassword*`, split as the host's remote scope splits it. */
+function isOnePasswordPath(callPath: string): boolean {
+  let pathname: string;
+  try {
+    pathname = new URL(callPath, 'http://localhost').pathname;
+  } catch {
+    return false;
+  }
+  const segments = pathname.split('/').filter((segment) => segment.length > 0);
+  return segments[0] === 'api' && segments[1] === 'onepassword';
+}
+
+const ONEPASSWORD_REFUSED: ApiResponse = {
+  ok: false,
+  code: 'E_FORBIDDEN',
+  status: 403,
+  message: '1Password can only be set up on the Mac you are using.',
+};
 
 /** Local structural validator matching `@mlx-node/dashboard`'s `isRpcRequest` (keeps MAIN addon-free). */
 function isRpcRequestMessage(value: unknown): value is RpcRequest {
@@ -250,7 +275,7 @@ function makeInternalFailure(err: unknown): ApiResponse {
 }
 
 export function createRemoteControlBridge(opts: RemoteControlBridgeOptions): RemoteControlBridge {
-  validateHostAndPort(opts.host, opts.port);
+  validateHostAndPort(opts.host, opts.port, opts.getRoute !== undefined);
   const reconnectBaseMs = opts.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS;
   const reconnectMaxMs = opts.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS;
   if (!Number.isFinite(reconnectBaseMs) || reconnectBaseMs < 0) {
@@ -438,6 +463,10 @@ export function createRemoteControlBridge(opts: RemoteControlBridgeOptions): Rem
     switch (raw.kind) {
       case 'call': {
         const localId = raw.id;
+        if (isOnePasswordPath(raw.call.path)) {
+          safePost(portState.port, { kind: 'response', id: localId, response: ONEPASSWORD_REFUSED });
+          return;
+        }
         if (isLocalRemotePath(raw.call.path)) {
           const targetPort = portState.port;
           portState.localCalls.add(localId);
@@ -687,24 +716,29 @@ export function createRemoteControlBridge(opts: RemoteControlBridgeOptions): Rem
 
     let ws: RemoteWebSocket;
     try {
-      const connected = await connectWebSocket({
+      const startedAt = Date.now();
+      const timeoutMs = opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+      const dialed = await dialVerifiedPqTls({
         host,
         port,
+        expectedFingerprint256: opts.certFingerprint256,
+        timeoutMs,
+        via: opts.getRoute?.() ?? null,
+      });
+      verifiedPqGroup = dialed.pqGroup;
+      if (stopped || attemptId !== connectAttemptId) {
+        dialed.socket.destroy();
+        return;
+      }
+      const hostHeader = hostHeaderFor(host, port, 443);
+      const connected = await connectWebSocket({
+        host: hostHeader,
+        port: port === 0 ? 443 : port,
         path: REMOTE_RPC_PATH,
-        tls: createPqTlsClientOptions({
-          host,
-          port,
-          expectedFingerprint256: opts.certFingerprint256,
-        }),
-        headers: deviceAuthHeaders(opts.deviceToken, opts.getDeviceLabels?.() ?? null),
-        timeoutMs: opts.connectTimeoutMs,
-        verifyTlsSocket: (socket) => {
-          const check = verifyPqSocket(socket, opts.certFingerprint256);
-          if (!check.ok) {
-            throw new Error(check.reason);
-          }
-          verifiedPqGroup = check.pqGroup;
-        },
+        tls: false,
+        socket: dialed.socket,
+        headers: { Host: hostHeader, ...deviceAuthHeaders(opts.deviceToken, opts.getDeviceLabels?.() ?? null) },
+        timeoutMs: timeoutMs > 0 ? Math.max(1, timeoutMs - (Date.now() - startedAt)) : 0,
         wsOptions: opts.wsOptions,
       });
       ws = connected.ws;
@@ -827,7 +861,7 @@ export function createRemoteControlBridge(opts: RemoteControlBridgeOptions): Rem
     },
 
     updateAddress(host: string, port: number): void {
-      validateHostAndPort(host, port);
+      validateHostAndPort(host, port, opts.getRoute !== undefined);
       currentHost = host;
       currentPort = port;
       // If we are currently waiting on a reconnect backoff timer, retry immediately

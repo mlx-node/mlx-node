@@ -12,11 +12,12 @@ mod speculative;
 pub mod speculative;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use napi::bindgen_prelude::{Error, Result};
+use napi_derive::napi;
 
 use crate::array::MxArray;
 use crate::decode_profiler::DecodeProfiler;
@@ -136,6 +137,109 @@ pub struct SchedulerCacheSnapshot {
     pub blocks: BlockTelemetry,
     pub max_total_blocks: u32,
     pub bytes_per_block: u64,
+}
+
+/// Lock-free seqlock snapshot of the paged KV pool's block counts, updated on
+/// the model thread during [`HybridSchedulerState::drive_pass`] so telemetry
+/// readers never queue a scheduler barrier and never observe torn counters.
+#[derive(Debug, Default)]
+pub struct LivePoolSnapshot {
+    /// Seqlock generation: `0` = unset, odd = writer active, even `>= 2` = coherent snapshot.
+    seq: std::sync::atomic::AtomicU64,
+    observed_at_ms: std::sync::atomic::AtomicU64,
+    block_capacity: AtomicU32,
+    allocated_blocks: AtomicU32,
+    free_blocks: AtomicU32,
+    reclaimable_blocks: AtomicU32,
+}
+
+/// Lock-free point-in-time snapshot of a model's paged KV pool blocks.
+#[napi(object)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LivePoolStats {
+    /// Epoch milliseconds when the model thread last observed these pool counters.
+    pub at: f64,
+    pub block_capacity: u32,
+    pub allocated_blocks: u32,
+    pub free_blocks: u32,
+    pub reclaimable_blocks: u32,
+}
+
+impl LivePoolSnapshot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn update(&self, blocks: BlockTelemetry) {
+        if blocks.total_blocks == 0 {
+            self.seq.store(0, Ordering::Release);
+            return;
+        }
+        let cur = self.seq.load(Ordering::Relaxed);
+        let unchanged = cur >= 2
+            && (cur & 1) == 0
+            && self.block_capacity.load(Ordering::Relaxed) == blocks.total_blocks
+            && self.allocated_blocks.load(Ordering::Relaxed) == blocks.allocated_blocks
+            && self.free_blocks.load(Ordering::Relaxed) == blocks.free_blocks
+            && self.reclaimable_blocks.load(Ordering::Relaxed) == blocks.reclaimable_blocks;
+        if unchanged {
+            return;
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        // Transition to an odd generation before mutating any payload atomic.
+        let writing = if cur < 2 {
+            1
+        } else {
+            (cur & !1).wrapping_add(1)
+        };
+        let done = writing.wrapping_add(1).max(2);
+        self.seq.store(writing, Ordering::Release);
+        std::sync::atomic::fence(Ordering::Release);
+        self.block_capacity
+            .store(blocks.total_blocks, Ordering::Relaxed);
+        self.allocated_blocks
+            .store(blocks.allocated_blocks, Ordering::Relaxed);
+        self.free_blocks
+            .store(blocks.free_blocks, Ordering::Relaxed);
+        self.reclaimable_blocks
+            .store(blocks.reclaimable_blocks, Ordering::Relaxed);
+        self.observed_at_ms.store(now_ms, Ordering::Relaxed);
+        self.seq.store(done, Ordering::Release);
+    }
+
+    pub fn read(&self) -> Option<LivePoolStats> {
+        for _ in 0..64 {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 == 0 {
+                return None;
+            }
+            if (s1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let block_capacity = self.block_capacity.load(Ordering::Relaxed);
+            let allocated_blocks = self.allocated_blocks.load(Ordering::Relaxed);
+            let free_blocks = self.free_blocks.load(Ordering::Relaxed);
+            let reclaimable_blocks = self.reclaimable_blocks.load(Ordering::Relaxed);
+            let at = self.observed_at_ms.load(Ordering::Relaxed) as f64;
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Acquire);
+            if s1 == s2 {
+                return Some(LivePoolStats {
+                    at,
+                    block_capacity,
+                    allocated_blocks,
+                    free_blocks,
+                    reclaimable_blocks,
+                });
+            }
+            std::hint::spin_loop();
+        }
+        None
+    }
 }
 
 /// Per-sequence state a family keeps outside the paged pool (recurrent rows,
@@ -278,6 +382,29 @@ pub struct ScheduledSoloTreeVerifyRequest<'a> {
     pub suppressed_open_token: Option<u32>,
     pub stop_tokens: &'a [u32],
     pub rng: &'a mut dyn rand::Rng,
+}
+
+/// Per-lane request inside [`HybridSchedulerBackend::try_verify_scheduled_multi_lane_tree`].
+pub struct ScheduledMultiLaneTreeLaneRequest<'a> {
+    pub seq_id: SeqId,
+    pub anchor: u32,
+    pub first_position: u32,
+    pub max_nodes: usize,
+    pub max_depth: usize,
+    pub speculative: bool,
+    pub token_history: &'a [u32],
+    pub params: &'a engine::params::ChatParams,
+    pub suppressed_open_token: Option<u32>,
+    pub stop_tokens: &'a [u32],
+    pub rng: Option<&'a mut dyn rand::Rng>,
+}
+
+/// Per-lane commit payload for [`HybridSchedulerBackend::commit_scheduled_multi_lane_verify_tree`].
+pub struct ScheduledMultiLaneTreeCommit<'a> {
+    pub seq_id: SeqId,
+    pub keep_nodes: &'a [usize],
+    pub is_contiguous_prefix: bool,
+    pub emitted_tokens: &'a [u32],
 }
 
 /// Output of [`HybridSchedulerBackend::try_verify_scheduled_solo_tree`].
@@ -796,6 +923,19 @@ pub trait HybridSchedulerBackend: PagedBackend + Sized {
     fn scheduled_prefix_probe_for(&self, _seq_id: SeqId, tokens: &[u32], cache_salt: u64) -> u32 {
         self.scheduled_prefix_probe(tokens, cache_salt)
     }
+    /// Variant of [`Self::scheduled_prefix_probe_for`] that also passes the
+    /// live `tokens_identity` guard paired with `tokens` so backends can safely
+    /// memoize the prompt block-hash chain across admission probe and
+    /// `prime_prefix_state` without cloning `tokens` or risking ABA staleness.
+    fn scheduled_prefix_probe_with_identity(
+        &self,
+        seq_id: SeqId,
+        tokens: &[u32],
+        _tokens_identity: Option<&Arc<()>>,
+        cache_salt: u64,
+    ) -> u32 {
+        self.scheduled_prefix_probe_for(seq_id, tokens, cache_salt)
+    }
     /// Unchanged between two reads only when
     /// [`Self::scheduled_prefix_probe`]'s answers are.
     fn scheduled_prefix_probe_generation(&self) -> u64 {
@@ -1009,6 +1149,33 @@ pub trait HybridSchedulerBackend: PagedBackend + Sized {
     /// Abort and retract an uncommitted solo verify-tree cycle opened by
     /// [`Self::try_verify_scheduled_solo_tree`].
     fn abort_scheduled_solo_verify_tree(&mut self, _seq_id: SeqId) {}
+    /// Attempt a multi-lane (`L in 2..=4`, `total_rows <= 32`) verify-tree step
+    /// across concurrent speculative and/or AR lanes in ONE batched forward pass
+    /// and ONE GPU acceptance sync.
+    ///
+    /// Returning `Ok(None)` falls back seamlessly to the existing 1D speculative
+    /// wave without consuming any lane's RNG or mutating KV/GDN state.
+    /// Per-lane walk errors (such as an empty sampled root row) are returned in
+    /// that lane's `Err` slot after rolling back only that lane, while whole-wave
+    /// `Err` is reserved for shared forward / GPU evaluation failures.
+    fn try_verify_scheduled_multi_lane_tree(
+        &mut self,
+        _lanes: &mut [ScheduledMultiLaneTreeLaneRequest<'_>],
+    ) -> Result<Option<Vec<Result<ScheduledSoloTreeVerifyResult>>>> {
+        Ok(None)
+    }
+    /// Commit the clamped accepted paths from
+    /// [`Self::try_verify_scheduled_multi_lane_tree`].
+    fn commit_scheduled_multi_lane_verify_tree(
+        &mut self,
+        _commits: &[ScheduledMultiLaneTreeCommit<'_>],
+    ) -> Result<Vec<Result<()>>> {
+        Err(Error::from_reason(
+            "scheduled multi-lane verify tree is unavailable",
+        ))
+    }
+    /// Abort and retract uncommitted multi-lane verify-tree cycles for `seq_ids`.
+    fn abort_scheduled_multi_lane_verify_tree(&mut self, _seq_ids: &[SeqId]) {}
     fn release_scheduled_speculation(&mut self, _seq_id: SeqId) {}
 
     fn replace_cached_token_history(&mut self, history: Vec<u32>);
@@ -2851,7 +3018,7 @@ impl PrepareOutcome {
 enum AdmitPreparedOutcome<B: HybridSchedulerBackend> {
     Admitted(Box<TurnState<ScheduledTurn<B::PrefixState>>>),
     Finished,
-    Deferred(Box<PreparedTurn>),
+    Deferred(Box<PreparedTurn>, Waiting),
     FallbackExclusive(Queued<B::FamilyCommand>),
 }
 
@@ -4442,6 +4609,8 @@ pub struct HybridSchedulerState<B: HybridSchedulerBackend> {
     #[doc(hidden)]
     pub scratch: bool,
     scratch_steps: Vec<ScratchStep>,
+    /// Lock-free paged-pool block telemetry published during `drive_pass`.
+    live_pool: Arc<LivePoolSnapshot>,
 }
 
 mod scratch_vis {
@@ -4940,11 +5109,29 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         (self.inner, self.next_seq_id)
     }
 
+    /// Shared handle to this scheduler's lock-free live paged-pool snapshot.
+    pub fn live_pool_snapshot(&self) -> Arc<LivePoolSnapshot> {
+        Arc::clone(&self.live_pool)
+    }
+
+    /// Attach an externally created [`LivePoolSnapshot`] to this scheduler,
+    /// seeding it immediately when a paged pool is available.
+    pub fn with_live_pool_snapshot(mut self, snapshot: Arc<LivePoolSnapshot>) -> Self {
+        if !self.scratch
+            && let Ok(Some(cache)) = self.inner.scheduler_cache_snapshot()
+        {
+            snapshot.update(cache.blocks);
+        }
+        self.live_pool = snapshot;
+        self
+    }
+
     fn build(inner: B, scratch: bool) -> Result<Self> {
         let enabled = inner.scheduler_cache_available();
         let max_num_seqs = configured_scheduler_capacity(inner.scheduler_capacity());
         let mut scheduler =
             Scheduler::new(max_num_seqs, PREFILL_CHUNK_ROWS).map_err(Error::from_reason)?;
+        let live_pool = Arc::new(LivePoolSnapshot::new());
         if !scratch {
             crate::model_thread::register_current_thread_prerenderer_with(|| {
                 inner.prompt_prerenderer()
@@ -4954,6 +5141,9 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             }
             if let Some(governor) = inner.memory_governor() {
                 governor.register_scheduler(inner.memory_model(), scheduler.counters());
+            }
+            if let Ok(Some(snapshot)) = inner.scheduler_cache_snapshot() {
+                live_pool.update(snapshot.blocks);
             }
         }
         Ok(Self {
@@ -5001,6 +5191,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             next_seq_id: 1,
             scratch,
             scratch_steps: Vec::new(),
+            live_pool,
         })
     }
 
@@ -8811,14 +9002,14 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 );
                 continue;
             }
-            // An on-demand family's pool starts at a runway: ask for at most
-            // ONE extent grow before an idle owner's cache is given up, as
-            // Splash takes a single KV extent before reclaiming. Multi-extent
-            // shortfalls (`needed > extent`) reclaim unrelated idle owners
-            // first so the pool never jumps +1 GiB while an idle peer holds
-            // thousands of blocks. A refused grow frees nothing: the idle
-            // owner's in-pool blocks go first, and parked state beside the
-            // pool only once none is left.
+            // An on-demand family's pool starts at a runway: allow growth up to
+            // the adapter's pre-evict limit (one linear extent, or one
+            // authorized geometric step for geometric-growth pools) before an
+            // idle owner's cache is given up. Shortfalls above that limit
+            // reclaim unrelated idle owners first so the pool never overshoots
+            // while an idle peer holds thousands of blocks. A refused grow
+            // frees nothing: the idle owner's in-pool blocks go first, and
+            // parked state beside the pool only once none is left.
             if self.inner.scheduler_books_on_demand()
                 && !grown_before_reclaim
                 && state == ScheduledStateFit::Fits
@@ -8829,7 +9020,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                     scheduler_watermark_fraction(),
                 )
                 && self.inner.paged_adapter().is_none_or(|adapter| {
-                    needed <= adapter.extent_growth_blocks().unwrap_or(needed)
+                    needed <= adapter.pre_evict_growth_limit_blocks().unwrap_or(needed)
                 })
             {
                 grown_before_reclaim = true;
@@ -9359,9 +9550,10 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         {
             return probed.tokens;
         }
-        let tokens = self.inner.scheduled_prefix_probe_for(
+        let tokens = self.inner.scheduled_prefix_probe_with_identity(
             prepared.seq_id,
             &prepared.admitted.tokens,
+            prepared.admitted.tokens_identity.as_ref(),
             prepared.admitted.params.cache_salt,
         );
         prepared
@@ -9810,7 +10002,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         match self.admit_prepared_inner(prepared) {
             AdmitPreparedOutcome::Admitted(turn) => Ok(Some(*turn)),
             AdmitPreparedOutcome::Finished => Ok(None),
-            AdmitPreparedOutcome::Deferred(prepared) => Err(prepared),
+            AdmitPreparedOutcome::Deferred(prepared, _) => Err(prepared),
             AdmitPreparedOutcome::FallbackExclusive(queued) => {
                 self.pending.push_front(queued);
                 Ok(None)
@@ -9841,7 +10033,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             if prepared.order.is_none() {
                 prepared.order = Some(self.scheduler.reserve_order());
             }
-            return AdmitPreparedOutcome::Deferred(prepared);
+            return AdmitPreparedOutcome::Deferred(prepared, Waiting::SlotCoalesce);
         }
         // Splash `Scheduler::prefillAdmissionOrder`: it takes no memory
         // until the unit it would join serves it.
@@ -9851,7 +10043,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             if prepared.order.is_none() {
                 prepared.order = Some(self.scheduler.reserve_order());
             }
-            return AdmitPreparedOutcome::Deferred(prepared);
+            return AdmitPreparedOutcome::Deferred(prepared, Waiting::SlotPrefillOrder);
         }
         // Pre-eviction cached-media readiness check: if the covering media
         // prefix vanished (or needs blocking SSD I/O under contention), fall
@@ -9917,13 +10109,15 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         if !turn_preemptible && self.scheduler.has_non_preemptible_live_turn() {
             prepared.held = true;
             self.defer_admission(&mut prepared);
-            return AdmitPreparedOutcome::Deferred(prepared);
+            return AdmitPreparedOutcome::Deferred(prepared, Waiting::SlotLane);
         }
         let mut cell = None;
         if ledger {
             match self.admit_claimed(&mut prepared) {
                 Admitted::Granted(reservation) => cell = reservation,
-                Admitted::Wait => return AdmitPreparedOutcome::Deferred(prepared),
+                Admitted::Wait => {
+                    return AdmitPreparedOutcome::Deferred(prepared, Waiting::SlotMemory);
+                }
                 Admitted::Fail(error) => {
                     self.cleanup_rejected_prepared(&mut prepared);
                     prepared
@@ -9937,10 +10131,10 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             // booking taken now can keep the victim from ever fitting again,
             // while the victim blocks the later turn from running.
             if self.inner.scheduler_books_on_demand() && self.scheduler.has_preempted() {
-                return AdmitPreparedOutcome::Deferred(prepared);
+                return AdmitPreparedOutcome::Deferred(prepared, Waiting::SlotMemory);
             }
             if !self.ensure_recurrent_slot(prepared.seq_id) {
-                return AdmitPreparedOutcome::Deferred(prepared);
+                return AdmitPreparedOutcome::Deferred(prepared, Waiting::SlotMemory);
             }
         }
         let mut scheduled_state_bytes = 0u64;
@@ -10012,7 +10206,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                         if plan.reclaimed_state {
                             prepared.stored_prefix.set(None);
                         }
-                        return AdmitPreparedOutcome::Deferred(prepared);
+                        return AdmitPreparedOutcome::Deferred(prepared, Waiting::SlotMemory);
                     }
                     MemoryReserveOutcome::FallbackExclusive => {
                         return self.fallback_prepared_exclusive(prepared);
@@ -10202,11 +10396,13 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                     Some(reason) => Error::from_reason(reason),
                     None => match self.prefix_refused(seq_id, &mut prepared.resource_wait, false) {
                         Some(Err(failed)) => failed,
-                        Some(Ok(())) => return AdmitPreparedOutcome::Deferred(prepared),
+                        Some(Ok(())) => {
+                            return AdmitPreparedOutcome::Deferred(prepared, Waiting::SlotMemory);
+                        }
                         None if is_paged_allocation_blocked(&error.reason)
                             && self.scheduler.has_live_turns() =>
                         {
-                            return AdmitPreparedOutcome::Deferred(prepared);
+                            return AdmitPreparedOutcome::Deferred(prepared, Waiting::SlotMemory);
                         }
                         None => error,
                     },
@@ -11562,13 +11758,13 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 StartPreparedOutcome::Started
             }
             AdmitPreparedOutcome::Finished => StartPreparedOutcome::Started,
-            AdmitPreparedOutcome::Deferred(prepared) if prepared.held => {
-                mark(reply_progress(&prepared.response), Waiting::Slot);
+            AdmitPreparedOutcome::Deferred(prepared, wait) if prepared.held => {
+                mark(reply_progress(&prepared.response), wait);
                 self.held.push_back(prepared);
                 StartPreparedOutcome::Started
             }
-            AdmitPreparedOutcome::Deferred(prepared) => {
-                mark(reply_progress(&prepared.response), Waiting::Slot);
+            AdmitPreparedOutcome::Deferred(prepared, wait) => {
+                mark(reply_progress(&prepared.response), wait);
                 self.prepared_waiting = Some(prepared);
                 StartPreparedOutcome::Deferred
             }
@@ -12225,6 +12421,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
 
         match self.inner.scheduler_cache_snapshot() {
             Ok(Some(snapshot)) => {
+                self.live_pool.update(snapshot.blocks);
                 self.scheduler.observe_hybrid_memory(
                     snapshot.blocks,
                     snapshot.bytes_per_block,
@@ -12274,10 +12471,10 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         let pending_wait = self.admit_pending(&mut deferred, wired.as_mut());
 
         let waiting = if deferred {
-            Waiting::Slot
+            Waiting::SlotMemory
         } else {
             match pending_wait {
-                PendingWait::LanesOrHeld => Waiting::Slot,
+                PendingWait::LanesOrHeld => Waiting::SlotLane,
                 PendingWait::Drain => Waiting::Drain,
                 PendingWait::None => Waiting::Queued,
             }
@@ -12332,6 +12529,14 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             self.try_resume_preempted();
         }
         self.publish_gauges();
+        if !self.scheduler.has_work()
+            && self.pending.is_empty()
+            && self.prepared_waiting.is_none()
+            && self.held.is_empty()
+            && let Ok(Some(snapshot)) = self.inner.scheduler_cache_snapshot()
+        {
+            self.live_pool.update(snapshot.blocks);
+        }
         if scheduler_idle
             && (self.scheduler.has_work()
                 || self.prepared_waiting.is_some()
@@ -12808,7 +13013,7 @@ pub fn admitted_paged_turn_for_test(
         thinking,
         template_thinking_enabled,
         tokens,
-        tokens_identity: None,
+        tokens_identity: Some(Arc::new(())),
         prefix_breakpoints,
         images,
         audio,

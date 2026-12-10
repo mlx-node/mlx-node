@@ -17,7 +17,7 @@ use crate::models::qwen3_5::dflash2::{
     DFlash2Model, DRAFT_RING_GUARD_SLOTS, SelectorPath, load_dflash2, read_dflash2_config,
 };
 use crate::models::qwen3_5::verify_tree::{
-    LookupAcceptance, LookupIndex, TreeCostModel, VerifyBudget,
+    LookupAcceptance, LookupAgreement, LookupIndex, TreeCostModel, VerifyBudget,
 };
 use crate::sampling::{SparseDistribution, is_greedy_temperature};
 use crate::transformer::paged_kv_cache_adapter::SeqId;
@@ -55,7 +55,18 @@ const CONFIDENCE_WEIGHT: f64 = 0.25;
 /// again once entropy drops.
 pub const AR_RECOVERY_STREAK: usize = 8;
 /// Upward blend weight toward [`KEPT_PRIOR`] when an AR recovery probe fires.
-const AR_RECOVERY_BLEND: f64 = 0.45;
+pub(super) const AR_RECOVERY_BLEND: f64 = 0.45;
+/// Minimum SAM suffix match length to unconditionally emit SAM on a greedy
+/// `c>=2` lane (and skip `propose_with_batched` when all active lanes qualify).
+const SAM_BATCH_GREEDY_STRONG_MATCH: usize = 12;
+/// Minimum SAM suffix match length on a greedy `c>=2` lane to override DFlash2
+/// when SAM's first continuation token agrees with DFlash2's first draft token.
+const SAM_BATCH_GREEDY_AGREE_MATCH: usize = 6;
+/// Minimum SAM suffix match length for exact point-mass SAM on a sampled
+/// (`!greedy`) `c>=2` lane (`candidate_ids = [t_sam], candidate_probs = [1.0]`).
+const SAM_BATCH_SAMPLED_STRONG_MATCH: usize = 16;
+/// Minimum continuation tokens strictly after a SAM match to propose via SAM.
+const SAM_BATCH_MIN_AVAILABLE: usize = 2;
 
 /// What a drafted cycle offered after `anchor`.
 #[derive(Clone, Debug, PartialEq)]
@@ -1591,7 +1602,7 @@ pub type ChosenRows = (
     usize,
 );
 
-fn seq_history_ref<'a>(
+pub(super) fn seq_history_ref<'a>(
     active_seq: Option<SeqId>,
     decoder_history: &'a [u32],
     rows: &'a std::collections::HashMap<SeqId, DecoderState>,
@@ -1664,7 +1675,7 @@ impl DraftLane {
         Ok(())
     }
 
-    fn push_taps(&mut self, passes: Vec<TappedRows>, keep: usize) {
+    pub(super) fn push_taps(&mut self, passes: Vec<TappedRows>, keep: usize) {
         push_bounded_taps(&mut self.pending_taps, passes, keep);
     }
 
@@ -1691,6 +1702,136 @@ fn empty_proposal() -> DsparkProposal {
         draft_sparse_dists: Vec::new(),
         keep_probabilities: None,
     }
+}
+
+/// Per-lane suffix-automaton (SAM) prompt-lookup hit for `c>=2` `propose_draft_batch`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SamBatchHit {
+    match_len: usize,
+    tokens: Vec<u32>,
+    /// True when this lane qualifies to emit SAM directly without DFlash2:
+    /// - Greedy: `match_len >= 12 && available_after_match >= 2`
+    /// - Sampled: `match_len >= 16 && available_after_match >= 2`
+    direct_override: bool,
+    /// True when a greedy lane has `match_len >= 6 && available_after_match >= 2`
+    /// and can substitute SAM after DFlash2 if `sam[0] == dflash[0]`.
+    greedy_agree_candidate: bool,
+}
+
+fn query_sam_batch_hit(
+    lookup_index: &LookupIndex,
+    cap: usize,
+    greedy: bool,
+    vocab_size: usize,
+) -> Option<SamBatchHit> {
+    let cap = cap.min(DRAFT_VERIFY_ROWS - 1);
+    if cap < SAM_BATCH_MIN_AVAILABLE || vocab_size == 0 {
+        return None;
+    }
+    let info = lookup_index.match_info();
+    if info.available_after_match < SAM_BATCH_MIN_AVAILABLE {
+        return None;
+    }
+    let direct_override = if greedy {
+        info.match_len >= SAM_BATCH_GREEDY_STRONG_MATCH
+    } else {
+        info.match_len >= SAM_BATCH_SAMPLED_STRONG_MATCH
+    };
+    let greedy_agree_candidate = greedy && info.match_len >= SAM_BATCH_GREEDY_AGREE_MATCH;
+    if !direct_override && !greedy_agree_candidate {
+        return None;
+    }
+    let slice = lookup_index.proposal_slice(cap);
+    if slice.len() < SAM_BATCH_MIN_AVAILABLE
+        || !slice
+            .iter()
+            .all(|&tok| (tok as usize) < vocab_size && i32::try_from(tok).is_ok())
+    {
+        return None;
+    }
+    Some(SamBatchHit {
+        match_len: info.match_len,
+        tokens: slice.to_vec(),
+        direct_override,
+        greedy_agree_candidate,
+    })
+}
+
+fn sam_should_override_after_dflash(
+    hit: &SamBatchHit,
+    greedy: bool,
+    dflash_first: Option<u32>,
+) -> Option<LookupAgreement> {
+    if greedy {
+        let agrees = dflash_first.is_some() && dflash_first == hit.tokens.first().copied();
+        if hit.direct_override || (hit.greedy_agree_candidate && agrees) {
+            Some(if agrees {
+                LookupAgreement::Top
+            } else {
+                LookupAgreement::Unknown
+            })
+        } else {
+            None
+        }
+    } else if hit.direct_override {
+        Some(LookupAgreement::Unknown)
+    } else {
+        None
+    }
+}
+
+fn sam_kept_rates(
+    acceptance: &LookupAcceptance,
+    samples: bool,
+    match_len: usize,
+    agreement: LookupAgreement,
+    sam_len: usize,
+) -> [f64; DRAFT_VERIFY_ROWS - 1] {
+    let mut kept = [0.0f64; DRAFT_VERIFY_ROWS - 1];
+    let len = sam_len.min(DRAFT_VERIFY_ROWS - 1);
+    for (depth, slot) in kept.iter_mut().take(len).enumerate() {
+        *slot = f64::from(acceptance.rate(samples, match_len, depth, agreement)).clamp(0.0, 1.0);
+    }
+    kept
+}
+
+fn build_sam_sparse_dists(tokens: &[u32], vocab_size: usize) -> Result<Vec<SparseDistribution>> {
+    let mut dists = Vec::with_capacity(tokens.len());
+    for &tok in tokens {
+        dists.push(SparseDistribution::from_parts(
+            vec![tok as i32],
+            vec![1.0],
+            vocab_size,
+        )?);
+    }
+    Ok(dists)
+}
+
+fn build_sam_proposal(
+    tokens: &[u32],
+    eff_cap: usize,
+    greedy: bool,
+    vocab_size: usize,
+) -> Result<DsparkProposal> {
+    let take = eff_cap.min(tokens.len());
+    if take == 0 {
+        return Ok(empty_proposal());
+    }
+    let slice = &tokens[..take];
+    let draft_ids: Vec<i32> = slice.iter().map(|&tok| tok as i32).collect();
+    let draft_sparse_dists = if greedy {
+        Vec::new()
+    } else {
+        build_sam_sparse_dists(slice, vocab_size)?
+    };
+    Ok(DsparkProposal {
+        draft_ids,
+        device_draft_ids: None,
+        device_draft_sparse: None,
+        draft_dists: Vec::new(),
+        draft_sparse_dists,
+        keep_probabilities: None,
+    })
 }
 
 /// The draft beside the model's sequences: the model and per-`SeqId` contexts
@@ -1721,6 +1862,8 @@ pub struct DraftSlot {
     verify_budget: VerifyBudget,
     /// Open uncommitted scheduled solo CUDA VerifyTree cycle (if any).
     pub(in super::super) pending_solo_tree: Option<tree_cuda::PendingScheduledSoloTree>,
+    /// Open uncommitted scheduled multi-lane CUDA VerifyTree wave (if any).
+    pub(in super::super) pending_multi_lane_tree: Option<tree_cuda::PendingScheduledMultiLaneTree>,
     /// Per-turn scheduled solo CUDA VerifyTree phase timings & acceptance stats.
     pub(in super::super) solo_tree_stats: tree_cuda::SoloTreeStats,
     /// Latest periodic Design B BF16 decode checkpoint captured during an
@@ -1773,6 +1916,10 @@ pub struct DraftSlot {
     /// Number of batched multi-lane `propose_with_batched` waves executed.
     #[cfg(any(test, feature = "test-hooks"))]
     pub batched_propose_waves: u64,
+    /// One-shot test fault injection: fail `submit_sampled_tree_rows` for this
+    /// sequence during Step 7 of a scheduled multi-lane CUDA VerifyTree wave.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fail_sampled_tree_submit_seq: Option<SeqId>,
 }
 
 impl DraftSlot {
@@ -1785,14 +1932,20 @@ impl DraftSlot {
     }
 
     /// Record the start of an actual executed verify wave (`verify_mtp`) with
-    /// its true lane count (including anchor-only peers) and total verified rows.
+    /// its true lane count (including anchor-only peers), total verified rows,
+    /// and maximum lane context length (`max_ctx_len`).
     pub(in super::super) fn note_verify_wave_start(
         &mut self,
         actual_lanes: usize,
         actual_total_rows: usize,
+        max_ctx_len: usize,
     ) {
-        self.cost_model
-            .start_verify_wave(actual_lanes, actual_total_rows, Instant::now());
+        self.cost_model.start_verify_wave_ctx(
+            actual_lanes,
+            actual_total_rows,
+            max_ctx_len,
+            Instant::now(),
+        );
     }
 
     /// Record completion of the in-flight verify wave at the `commit_mtp` host
@@ -1810,6 +1963,17 @@ impl DraftSlot {
     /// Clear any pending lazy proposal timer on eval failure, retry, or release.
     pub(in super::super) fn clear_pending_propose(&mut self) {
         self.cost_model.clear_pending_propose();
+    }
+
+    /// Clear any pending verify and proposal timers (e.g. on verify failure or invalid commit).
+    pub(in super::super) fn clear_pending_verify(&mut self) {
+        self.cost_model.clear_pending_verify();
+    }
+
+    /// Mark that `commit_mtp` queued async checkpoint GPU work so the next
+    /// proposal timing sample skips updating `propose_ms[L]`.
+    pub(in super::super) fn mark_skip_next_propose_timing(&mut self) {
+        self.cost_model.mark_skip_next_propose_timing();
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -1857,6 +2021,7 @@ impl super::super::Inner {
             lookup_acceptance: LookupAcceptance::new(),
             verify_budget: VerifyBudget::new(),
             pending_solo_tree: None,
+            pending_multi_lane_tree: None,
             solo_tree_stats: tree_cuda::SoloTreeStats::default(),
             exclusive_decode_checkpoint: None,
             tree_enabled: tree_cuda::env_flag_default("MLX_QWEN4_TREE", true),
@@ -1888,6 +2053,8 @@ impl super::super::Inner {
             fail_at: None,
             #[cfg(any(test, feature = "test-hooks"))]
             batched_propose_waves: 0,
+            #[cfg(any(test, feature = "test-hooks"))]
+            fail_sampled_tree_submit_seq: None,
         });
         Ok(())
     }
@@ -2117,6 +2284,15 @@ impl super::super::Inner {
             .and_then(|s| s.pending_solo_tree.as_ref().map(|p| p.seq_id))
         {
             self.abort_scheduled_solo_verify_tree_impl(pending_seq);
+        }
+        let open_multi_seqs: Vec<SeqId> = self
+            .draft
+            .as_ref()
+            .and_then(|s| s.pending_multi_lane_tree.as_ref())
+            .map(|p| p.seq_ids())
+            .unwrap_or_default();
+        if !open_multi_seqs.is_empty() {
+            self.abort_scheduled_multi_lane_verify_tree_impl(&open_multi_seqs);
         }
         let open_metal_seqs: Vec<SeqId> = self
             .draft
@@ -2430,14 +2606,16 @@ impl super::super::Inner {
     }
 
     /// Record the start of an actual executed verify wave (`verify_mtp`) with
-    /// its true lane count (including anchor-only peers) and total verified rows.
+    /// its true lane count (including anchor-only peers), total verified rows,
+    /// and maximum lane context length (`max_ctx_len`).
     pub(in super::super) fn note_verify_wave_start(
         &mut self,
         actual_lanes: usize,
         actual_total_rows: usize,
+        max_ctx_len: usize,
     ) {
         if let Some(slot) = self.draft.as_mut() {
-            slot.note_verify_wave_start(actual_lanes, actual_total_rows);
+            slot.note_verify_wave_start(actual_lanes, actual_total_rows, max_ctx_len);
         }
     }
 
@@ -2461,6 +2639,21 @@ impl super::super::Inner {
     pub(in super::super) fn clear_pending_propose(&mut self) {
         if let Some(slot) = self.draft.as_mut() {
             slot.clear_pending_propose();
+        }
+    }
+
+    /// Clear any pending verify and proposal timers on failed verify launch or empty commit.
+    pub(in super::super) fn clear_pending_verify(&mut self) {
+        if let Some(slot) = self.draft.as_mut() {
+            slot.clear_pending_verify();
+        }
+    }
+
+    /// Mark that `commit_mtp` queued async Design-B checkpoint GPU work so the
+    /// next proposal eval skips `observe_propose`.
+    pub(in super::super) fn mark_skip_next_propose_timing(&mut self) {
+        if let Some(slot) = self.draft.as_mut() {
+            slot.mark_skip_next_propose_timing();
         }
     }
 
@@ -2556,6 +2749,7 @@ impl super::super::Inner {
         #[cfg(not(any(test, feature = "test-hooks")))]
         let keep_device_sparse = true;
         let limit = (cap > 0 && cap < DFLASH2_DRAFT_PROPOSALS).then_some(cap);
+        let propose_started = Instant::now();
         let (block, captured_ctx) = self
             .draft_stepper(cap + 1)
             .and_then(|stepper| {
@@ -2576,14 +2770,47 @@ impl super::super::Inner {
                 Ok((block, snap))
             })
             .map_err(failed)?;
+        let propose_elapsed_ms = propose_started.elapsed().as_secs_f64() * 1e3;
         let slot = self
             .draft
             .as_mut()
             .ok_or_else(|| failed(Error::from_reason("the draft went away")))?;
-        let lane = slot
-            .lanes
-            .get_mut(&seq)
-            .ok_or_else(|| failed(Error::from_reason("the draft lane went away")))?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        let use_static_rule = slot.forced.is_some();
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let use_static_rule = false;
+        if !use_static_rule {
+            slot.cost_model.observe_propose(1, propose_elapsed_ms);
+        }
+        let (rows, block, lane_kept) = {
+            #[cfg(any(test, feature = "test-hooks"))]
+            let block = match slot.confidence.clone() {
+                Some(confidence) => Proposed {
+                    confidence: Some(confidence),
+                    ..block
+                },
+                None => block,
+            };
+            let lane = slot
+                .lanes
+                .get(&seq)
+                .ok_or_else(|| failed(Error::from_reason("the draft lane went away")))?;
+            let rows = if rule {
+                if use_static_rule {
+                    next_verify_rows(block.confidence.as_deref(), &lane.record, cap + 1)
+                } else {
+                    slot.cost_model.next_verify_rows_for_ctx(
+                        block.confidence.as_deref(),
+                        &lane.record,
+                        cap + 1,
+                        row,
+                    )
+                }
+            } else {
+                cap + 1
+            };
+            (rows, block, lane.record.kept)
+        };
         #[cfg(any(test, feature = "test-hooks"))]
         if let Some(ctx) = captured_ctx {
             slot.captured_contexts.push(ctx);
@@ -2591,27 +2818,16 @@ impl super::super::Inner {
         #[cfg(not(any(test, feature = "test-hooks")))]
         let () = captured_ctx;
         #[cfg(any(test, feature = "test-hooks"))]
-        let block = match slot.confidence.clone() {
-            Some(confidence) => Proposed {
-                confidence: Some(confidence),
-                ..block
-            },
-            None => block,
-        };
-        let rows = if rule {
-            let rows = next_verify_rows(block.confidence.as_deref(), &lane.record, cap + 1);
-            #[cfg(any(test, feature = "test-hooks"))]
-            slot.chosen.push((
-                seq,
-                block.confidence.clone(),
-                lane.record.kept,
-                cap + 1,
-                rows,
-            ));
-            rows
-        } else {
-            cap + 1
-        };
+        if rule {
+            slot.chosen
+                .push((seq, block.confidence.clone(), lane_kept, cap + 1, rows));
+        }
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let _ = lane_kept;
+        let lane = slot
+            .lanes
+            .get_mut(&seq)
+            .ok_or_else(|| failed(Error::from_reason("the draft lane went away")))?;
         let temp = params
             .sampling_config
             .unwrap_or_default()
@@ -2788,7 +3004,7 @@ impl super::super::Inner {
 
         // Batch contiguous per-lane tap appends through ONE `append_batched`
         // K/V projection + ONE async flush barrier (or fused into `propose_with_batched`
-        // on Metal) across all ready lanes.
+        // on Metal and CUDA fast path) across all ready lanes.
         // Keep each lane's `pending_taps` intact until its append + flush
         // succeeds so any `append_batched` or `follow_batch` failure recovers
         // healthy peers cleanly via solo follow + propose.
@@ -2796,8 +3012,9 @@ impl super::super::Inner {
         let mut batch_append_ids: std::collections::HashSet<SeqId> =
             std::collections::HashSet::new();
         let mut follow_batch_failed = false;
-        let defer_follow_flush = crate::accelerator::metal_ops_available()
-            && crate::accelerator::supports_async_overlap();
+        let defer_follow_flush = (crate::accelerator::metal_ops_available()
+            && crate::accelerator::supports_async_overlap())
+            || super::super::cuda_qwen4_fast_enabled();
         if candidates.len() >= 2
             && let Some(slot) = self.draft.as_mut()
         {
@@ -2822,7 +3039,6 @@ impl super::super::Inner {
                     && lane.pending_taps[0].rows().ok() == Some(history.len() - base)
                     && lane.pending_taps[0].hidden.len() == expected_taps
                     && expected_taps > 0
-                    && !lane.context.will_overwrite_live_slots(history.len() - base)
                     && model
                         .validate_context_for_append(&lane.context, history.len() - base)
                         .is_ok()
@@ -2972,6 +3188,7 @@ impl super::super::Inner {
                 .collect();
         }
 
+        let lookup_enabled = self.draft.as_ref().is_some_and(|s| s.lookup_enabled);
         let mut eligible_meta: Vec<(usize, SeqId, usize, usize, bool, bool)> = Vec::new();
         for (idx, seq, hist_len, cap, rule, greedy) in candidates {
             if results[idx].is_some() {
@@ -3005,6 +3222,10 @@ impl super::super::Inner {
                     }
                 }
                 lane.record.observe(history, anchor);
+                if lookup_enabled {
+                    // `history` is the committed target history (excluding `anchor`).
+                    lane.lookup_index.sync_history_with_anchor(history, anchor);
+                }
                 Ok(())
             })();
             if let Err(err) = catchup {
@@ -3085,11 +3306,247 @@ impl super::super::Inner {
                     }
                 }
             }
+            let vocab_size = self.decoder.config.vocab_size;
+            let sam_hits: Vec<Option<SamBatchHit>> = extracted
+                .iter()
+                .map(|(_, _, _, cap, _, greedy, lane)| {
+                    if lookup_enabled {
+                        query_sam_batch_hit(&lane.lookup_index, *cap, *greedy, vocab_size)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            // All-SAM fast path: when EVERY active lane in this wave has a
+            // direct SAM hit (greedy `match_len >= 12` or sampled `match_len >= 16`,
+            // `available_after_match >= 2`), skip `propose_with_batched` entirely
+            // and emit exact SAM host proposals (point-mass sparse for sampled).
+            if !extracted.is_empty()
+                && sam_hits
+                    .iter()
+                    .all(|h| h.as_ref().is_some_and(|hit| hit.direct_override))
+            {
+                let direct_hits: Vec<SamBatchHit> = sam_hits.into_iter().flatten().collect();
+                let mut deferred_flush_failed = false;
+                if follow_batch_deferred {
+                    let mut arrays = Vec::new();
+                    for (_, seq, _, _, _, _, lane) in &extracted {
+                        if batch_append_ids.contains(seq) {
+                            lane.context.collect_arrays(&mut arrays);
+                        }
+                    }
+                    if !arrays.is_empty() {
+                        let flush_res = if !crate::accelerator::host_has_metal()
+                            && crate::accelerator::cuda_ops_available()
+                        {
+                            MxArray::async_eval_arrays_with_context(
+                                &arrays,
+                                "qwen4::draft::follow_batch",
+                            )
+                        } else {
+                            MxArray::flush_graph_barrier_with_context(
+                                &arrays,
+                                "qwen4::draft::follow_batch",
+                            )
+                        };
+                        if flush_res.is_err() {
+                            deferred_flush_failed = true;
+                        }
+                    }
+                }
+                let max_ctx_len = extracted
+                    .iter()
+                    .map(|(_, _, pos, ..)| *pos)
+                    .max()
+                    .unwrap_or(0);
+                let sam_rows: Vec<usize> = {
+                    let specs: Vec<WaveLaneSpec<'_>> = extracted
+                        .iter()
+                        .zip(&direct_hits)
+                        .map(|((_, _, _, cap, rule, greedy, lane), hit)| WaveLaneSpec {
+                            kept: sam_kept_rates(
+                                &lane.lookup_acceptance,
+                                !*greedy,
+                                hit.match_len,
+                                LookupAgreement::Unknown,
+                                hit.tokens.len(),
+                            ),
+                            confidence: None,
+                            cap: (*cap).min(hit.tokens.len()),
+                            adaptive: *rule,
+                        })
+                        .collect();
+                    self.draft
+                        .as_ref()
+                        .map(|slot| {
+                            slot.cost_model
+                                .select_wave_rows_sunk_for_ctx(&specs, max_ctx_len)
+                        })
+                        .unwrap_or_else(|| vec![1; specs.len()])
+                };
+                if deferred_flush_failed {
+                    let mut retry_lanes = Vec::with_capacity(extracted.len());
+                    for (((idx, seq, pos, cap, rule, greedy, mut lane), hit), rows) in
+                        extracted.into_iter().zip(direct_hits).zip(sam_rows)
+                    {
+                        if batch_append_ids.contains(&seq)
+                            && let Err(rb_err) = lane.restore_rollback()
+                        {
+                            tracing::warn!(
+                                "Qwen4Exp draft: SAM skip gate rollback failed for seq {seq}: {rb_err}; failing lane"
+                            );
+                            lane.active_turn = false;
+                            if let Some(slot) = self.draft.as_mut() {
+                                slot.lanes.insert(seq, lane);
+                            }
+                            results[idx] = Some(Err(Error::from_reason(format!(
+                                "qwen4_exp DFlash2 draft: the proposal failed, so the turn fails: {}",
+                                rb_err.reason
+                            ))));
+                            continue;
+                        }
+                        if let Some(slot) = self.draft.as_mut() {
+                            slot.lanes.insert(seq, lane);
+                        }
+                        retry_lanes.push((idx, seq, pos, cap, rule, greedy, hit, rows));
+                    }
+                    for (idx, seq, pos, cap, rule, greedy, hit, selected_rows) in retry_lanes {
+                        let anchor = requests[idx].anchor;
+                        let solo_res = (|| -> Result<DsparkProposal> {
+                            let active_seq = self.active_seq;
+                            let decoder_history = self.decoder.history.as_slice();
+                            let rows = &self.rows;
+                            let history = seq_history_ref(active_seq, decoder_history, rows, seq)
+                                .ok_or_else(|| {
+                                Error::from_reason(format!(
+                                    "Qwen4 draft proposal: unknown sequence {seq}"
+                                ))
+                            })?;
+                            let slot = self
+                                .draft
+                                .as_mut()
+                                .ok_or_else(|| Error::from_reason("Qwen4 draft missing"))?;
+                            let model = Arc::clone(&slot.model);
+                            let lane = slot
+                                .lanes
+                                .get_mut(&seq)
+                                .ok_or_else(|| Error::from_reason("Qwen4 draft lane missing"))?;
+                            let passes = std::mem::take(&mut lane.pending_taps);
+                            if !passes.is_empty()
+                                || usize::try_from(lane.context.logical_len()).ok()
+                                    != Some(history.len())
+                            {
+                                follow_history(&model, &mut lane.context, &passes, history)?;
+                            }
+                            lane.pre_propose_rollback = None;
+                            lane.context.clear_pre_propose_handles();
+                            let eff_cap = selected_rows
+                                .saturating_sub(1)
+                                .min(cap)
+                                .min(hit.tokens.len());
+                            let prop =
+                                build_sam_proposal(&hit.tokens, eff_cap, greedy, vocab_size)?;
+                            let len = prop.draft_ids.len();
+                            #[cfg(any(test, feature = "test-hooks"))]
+                            if rule {
+                                slot.chosen
+                                    .push((seq, None, lane.record.kept, cap + 1, len + 1));
+                            }
+                            #[cfg(not(any(test, feature = "test-hooks")))]
+                            let _ = rule;
+                            if greedy && len > 0 {
+                                lane.record.offer(pos, anchor, &hit.tokens);
+                            } else {
+                                lane.record.offer_count(pos, anchor, len);
+                            }
+                            #[cfg(any(test, feature = "test-hooks"))]
+                            slot.offered.push((seq, pos, len));
+                            Ok(prop)
+                        })();
+                        match solo_res {
+                            Ok(prop) => {
+                                if prop.draft_ids.is_empty() {
+                                    self.decoder
+                                        .weights
+                                        .live
+                                        .draft_one_row_cycles
+                                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                                }
+                                results[idx] = Some(Ok(prop));
+                            }
+                            Err(err) => {
+                                results[idx] = Some(Err(Error::from_reason(format!(
+                                    "qwen4_exp DFlash2 draft: the proposal failed, so the turn fails: {}",
+                                    err.reason
+                                ))));
+                            }
+                        }
+                    }
+                    return results
+                        .into_iter()
+                        .map(|r| r.unwrap_or_else(|| Ok(empty_proposal())))
+                        .collect();
+                }
+                for (((idx, seq, pos, cap, rule, greedy, mut lane), hit), selected_rows) in
+                    extracted.into_iter().zip(direct_hits).zip(sam_rows)
+                {
+                    let anchor = requests[idx].anchor;
+                    lane.pre_propose_rollback = None;
+                    lane.context.clear_pre_propose_handles();
+                    let eff_cap = selected_rows
+                        .saturating_sub(1)
+                        .min(cap)
+                        .min(hit.tokens.len());
+                    let res = build_sam_proposal(&hit.tokens, eff_cap, greedy, vocab_size)
+                        .inspect(|prop| {
+                            let len = prop.draft_ids.len();
+                            #[cfg(any(test, feature = "test-hooks"))]
+                            if rule && let Some(slot) = self.draft.as_mut() {
+                                slot.chosen.push((seq, None, lane.record.kept, cap + 1, len + 1));
+                            }
+                            #[cfg(not(any(test, feature = "test-hooks")))]
+                            let _ = rule;
+                            if greedy && len > 0 {
+                                lane.record.offer(pos, anchor, &hit.tokens);
+                            } else {
+                                lane.record.offer_count(pos, anchor, len);
+                            }
+                            if len == 0 {
+                                self.decoder
+                                    .weights
+                                    .live
+                                    .draft_one_row_cycles
+                                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                            }
+                            #[cfg(any(test, feature = "test-hooks"))]
+                            if let Some(slot) = self.draft.as_mut() {
+                                slot.offered.push((seq, pos, len));
+                            }
+                        })
+                        .map_err(|err| {
+                            Error::from_reason(format!(
+                                "qwen4_exp DFlash2 draft: the proposal failed, so the turn fails: {}",
+                                err.reason
+                            ))
+                        });
+                    if let Some(slot) = self.draft.as_mut() {
+                        slot.lanes.insert(seq, lane);
+                    }
+                    results[idx] = Some(res);
+                }
+                return results
+                    .into_iter()
+                    .map(|r| r.unwrap_or_else(|| Ok(empty_proposal())))
+                    .collect();
+            }
+
             // Pre-propose `[1; n]` gate: when no lane in this wave uses
             // per-step draft confidence (e.g., all sampled lanes or host-walk
-            // lanes), run `select_wave_rows` from `lane.record.kept` BEFORE
-            // launching `propose_with_batched`. If every lane selects 1 row
-            // (0 drafts), skip `propose_with_batched` completely!
+            // lanes), run `select_wave_rows` from `lane.record.kept` (or SAM
+            // rates for direct-override lanes) BEFORE launching
+            // `propose_with_batched`. If every lane selects 1 row (0 drafts),
+            // skip `propose_with_batched` completely and track AR skip recovery!
             let any_lane_adaptive = extracted.iter().any(|(_, _, _, _, rule, _, _)| *rule);
             let any_lane_uses_confidence =
                 extracted.iter().any(|(idx, _, _, _, rule, greedy, _)| {
@@ -3101,27 +3558,65 @@ impl super::super::Inner {
                         && p.presence_penalty == 0.0
                         && p.frequency_penalty == 0.0
                 });
-            let pre_rows: Option<Vec<usize>> = if any_lane_adaptive && !any_lane_uses_confidence {
-                let specs: Vec<WaveLaneSpec<'_>> = extracted
-                    .iter()
-                    .map(|(_, _, _, cap, rule, _, lane)| WaveLaneSpec {
-                        kept: lane.record.kept,
-                        confidence: None,
-                        cap: *cap,
-                        adaptive: *rule,
-                    })
-                    .collect();
-                self.draft
-                    .as_ref()
-                    .map(|slot| slot.cost_model.select_wave_rows(&specs))
-            } else {
-                None
-            };
+            let (pre_rows, sunk_pre_rows): (Option<Vec<usize>>, Option<Vec<usize>>) =
+                if any_lane_adaptive && !any_lane_uses_confidence {
+                    let max_ctx_len = extracted
+                        .iter()
+                        .map(|(_, _, pos, ..)| *pos)
+                        .max()
+                        .unwrap_or(0);
+                    let specs: Vec<WaveLaneSpec<'_>> = extracted
+                        .iter()
+                        .zip(&sam_hits)
+                        .map(|((_, _, _, cap, rule, greedy, lane), hit)| {
+                            if let Some(hit) = hit.as_ref().filter(|h| h.direct_override) {
+                                WaveLaneSpec {
+                                    kept: sam_kept_rates(
+                                        &lane.lookup_acceptance,
+                                        !*greedy,
+                                        hit.match_len,
+                                        LookupAgreement::Unknown,
+                                        hit.tokens.len(),
+                                    ),
+                                    confidence: None,
+                                    cap: (*cap).min(hit.tokens.len()),
+                                    adaptive: *rule,
+                                }
+                            } else {
+                                WaveLaneSpec {
+                                    kept: lane.record.kept,
+                                    confidence: None,
+                                    cap: *cap,
+                                    adaptive: *rule,
+                                }
+                            }
+                        })
+                        .collect();
+                    let pre = self.draft.as_ref().map(|slot| {
+                        slot.cost_model
+                            .select_wave_rows_for_ctx(&specs, max_ctx_len)
+                    });
+                    let sunk = if pre
+                        .as_ref()
+                        .is_some_and(|rows| !rows.is_empty() && rows.iter().all(|&r| r <= 1))
+                    {
+                        None
+                    } else {
+                        self.draft.as_ref().map(|slot| {
+                            slot.cost_model
+                                .select_wave_rows_sunk_for_ctx(&specs, max_ctx_len)
+                        })
+                    };
+                    (pre, sunk)
+                } else {
+                    (None, None)
+                };
             if pre_rows
                 .as_ref()
                 .is_some_and(|rows| !rows.is_empty() && rows.iter().all(|&r| r <= 1))
             {
-                // Flush any Metal-deferred `append_batched` context arrays before
+                let ar_wave_lanes = extracted.len();
+                // Flush any deferred `append_batched` context arrays before
                 // exiting early without entering `propose_with_batched`.
                 let mut deferred_flush_failed = false;
                 if follow_batch_deferred {
@@ -3131,14 +3626,23 @@ impl super::super::Inner {
                             lane.context.collect_arrays(&mut arrays);
                         }
                     }
-                    if !arrays.is_empty()
-                        && MxArray::flush_graph_barrier_with_context(
-                            &arrays,
-                            "qwen4::draft::follow_batch",
-                        )
-                        .is_err()
-                    {
-                        deferred_flush_failed = true;
+                    if !arrays.is_empty() {
+                        let flush_res = if !crate::accelerator::host_has_metal()
+                            && crate::accelerator::cuda_ops_available()
+                        {
+                            MxArray::async_eval_arrays_with_context(
+                                &arrays,
+                                "qwen4::draft::follow_batch",
+                            )
+                        } else {
+                            MxArray::flush_graph_barrier_with_context(
+                                &arrays,
+                                "qwen4::draft::follow_batch",
+                            )
+                        };
+                        if flush_res.is_err() {
+                            deferred_flush_failed = true;
+                        }
                     }
                 }
                 if deferred_flush_failed {
@@ -3223,6 +3727,9 @@ impl super::super::Inner {
                             }
                         }
                     }
+                    if let Some(slot) = self.draft.as_mut() {
+                        slot.cost_model.note_ar_skip_wave(ar_wave_lanes);
+                    }
                     return results
                         .into_iter()
                         .map(|r| r.unwrap_or_else(|| Ok(empty_proposal())))
@@ -3252,6 +3759,9 @@ impl super::super::Inner {
                         slot.lanes.insert(seq, lane);
                     }
                     results[idx] = Some(Ok(empty_proposal()));
+                }
+                if let Some(slot) = self.draft.as_mut() {
+                    slot.cost_model.note_ar_skip_wave(ar_wave_lanes);
                 }
                 return results
                     .into_iter()
@@ -3284,10 +3794,13 @@ impl super::super::Inner {
                     batch_rngs.push(req.rng);
                 }
             }
-            let eff_max_cap = pre_rows
+            // Size the LM-head projection limit using `sunk_pre_rows` (not `pre_rows`)
+            // so `propose_with_batched` never under-generates relative to post-propose
+            // sunk-cost wave selection.
+            let eff_max_cap = sunk_pre_rows
                 .as_ref()
                 .and_then(|rows| rows.iter().map(|&r| r.saturating_sub(1)).max())
-                .map_or(max_cap, |pre_max| pre_max.min(max_cap));
+                .map_or(max_cap, |sunk_max| sunk_max.min(max_cap));
             let limit =
                 (eff_max_cap > 0 && eff_max_cap < DFLASH2_DRAFT_PROPOSALS).then_some(eff_max_cap);
             let propose_started = Instant::now();
@@ -3333,44 +3846,91 @@ impl super::super::Inner {
                 let wave_lanes = extracted.len();
                 let mut any_device_output = false;
                 let mut any_ok_host = false;
+                let sam_overrides: Vec<Option<LookupAgreement>> = extracted
+                    .iter()
+                    .zip(&raw_results)
+                    .zip(&sam_hits)
+                    .map(|(((_, _, _, _, _, greedy, _), raw), hit)| {
+                        let Ok((path, _, _)) = raw else {
+                            return None;
+                        };
+                        let hit = hit.as_ref()?;
+                        let dflash_first = match path {
+                            SelectorPath::Host(ids) => ids.first().map(|&id| id as u32),
+                            _ => None,
+                        };
+                        sam_should_override_after_dflash(hit, *greedy, dflash_first)
+                    })
+                    .collect();
                 let any_adaptive = extracted
                     .iter()
                     .zip(&raw_results)
                     .any(|((_, _, _, _, rule, _, _), raw)| *rule && raw.is_ok());
+                // `propose_with_batched` has already executed, so ALWAYS run
+                // sunk-cost wave selection (`propose_ms = 0.0`) rather than
+                // reusing `pre_rows` (which would double-charge `propose_ms[L]`).
                 let joint_rows: Option<Vec<usize>> = if any_adaptive {
-                    if raw_results.iter().all(Result::is_ok)
-                        && let Some(rows) = pre_rows
-                    {
-                        Some(rows)
-                    } else {
-                        let specs: Vec<WaveLaneSpec<'_>> = extracted
-                            .iter()
-                            .zip(&raw_results)
-                            .filter_map(|((_, _, _, cap, rule, _, lane), raw)| {
-                                raw.is_ok().then_some(WaveLaneSpec {
+                    let max_ctx_len = extracted
+                        .iter()
+                        .zip(&raw_results)
+                        .filter(|(_, raw)| raw.is_ok())
+                        .map(|((_, _, pos, ..), _)| *pos)
+                        .max()
+                        .unwrap_or(0);
+                    let specs: Vec<WaveLaneSpec<'_>> = extracted
+                        .iter()
+                        .zip(&raw_results)
+                        .zip(sam_hits.iter().zip(&sam_overrides))
+                        .filter(|((_, raw), _)| raw.is_ok())
+                        .map(|(((_, _, _, cap, rule, greedy, lane), _), (hit, ov))| {
+                            if let (Some(hit), Some(agreement)) = (hit.as_ref(), *ov) {
+                                WaveLaneSpec {
+                                    kept: sam_kept_rates(
+                                        &lane.lookup_acceptance,
+                                        !*greedy,
+                                        hit.match_len,
+                                        agreement,
+                                        hit.tokens.len(),
+                                    ),
+                                    confidence: None,
+                                    cap: (*cap).min(hit.tokens.len()),
+                                    adaptive: *rule,
+                                }
+                            } else {
+                                WaveLaneSpec {
                                     kept: lane.record.kept,
                                     confidence: None,
                                     cap: *cap,
                                     adaptive: *rule,
-                                })
-                            })
-                            .collect();
-                        self.draft
-                            .as_ref()
-                            .map(|slot| slot.cost_model.select_wave_rows_sunk(&specs))
-                    }
+                                }
+                            }
+                        })
+                        .collect();
+                    self.draft.as_ref().map(|slot| {
+                        slot.cost_model
+                            .select_wave_rows_sunk_for_ctx(&specs, max_ctx_len)
+                    })
                 } else {
-                    // Enforce total wave rows <= VERIFY_LANE_MAX_TOTAL_ROWS (16) even when
-                    // multiple fixed-depth lanes have `cap > 3` (e.g. 4 lanes at M=8 -> [4,4,4,4]).
+                    // Enforce total wave rows <= `verify_lane_max_total_rows()`
+                    // (`32` on CUDA, `16` on Metal) even when multiple fixed-depth
+                    // lanes have `cap > 3`.
+                    let max_wave_rows = super::lanes::verify_lane_max_total_rows();
                     let mut fixed_rows: Vec<usize> = extracted
                         .iter()
                         .zip(&raw_results)
-                        .filter_map(|((_, _, _, cap, _, _, _), raw)| {
-                            raw.is_ok().then_some(*cap + 1)
+                        .zip(sam_hits.iter().zip(&sam_overrides))
+                        .filter(|((_, raw), _)| raw.is_ok())
+                        .map(|(((_, _, _, cap, _, _, _), _), (hit, ov))| {
+                            let eff = if let (Some(hit), Some(_)) = (hit.as_ref(), *ov) {
+                                (*cap).min(hit.tokens.len())
+                            } else {
+                                *cap
+                            };
+                            eff + 1
                         })
                         .collect();
                     let mut total: usize = fixed_rows.iter().sum();
-                    while total > super::VERIFY_LANE_MAX_TOTAL_ROWS {
+                    while total > max_wave_rows {
                         if let Some((idx, _)) = fixed_rows
                             .iter()
                             .enumerate()
@@ -3386,8 +3946,13 @@ impl super::super::Inner {
                     Some(fixed_rows)
                 };
                 let mut ok_cursor = 0usize;
-                for (((idx, seq, pos, cap, rule, greedy, mut lane), raw), anchor) in
-                    extracted.into_iter().zip(raw_results).zip(anchors)
+                for (((((idx, seq, pos, cap, rule, greedy, mut lane), raw), anchor), hit), ov) in
+                    extracted
+                        .into_iter()
+                        .zip(raw_results)
+                        .zip(anchors)
+                        .zip(sam_hits)
+                        .zip(sam_overrides)
                 {
                     let res = match raw {
                         Ok((path, sparse_host, _conf_arr)) => {
@@ -3397,179 +3962,270 @@ impl super::super::Inner {
                             ok_cursor += 1;
                             let eff_cap =
                                 selected_rows.map_or(cap, |r| r.saturating_sub(1).min(cap));
-                            let (proposal, draft_len) = match path {
-                                SelectorPath::Device(ids) => {
-                                    #[cfg(any(test, feature = "test-hooks"))]
-                                    if rule && let Some(slot) = self.draft.as_mut() {
-                                        slot.chosen.push((
-                                            seq,
-                                            None,
-                                            lane.record.kept,
-                                            cap + 1,
-                                            eff_cap + 1,
-                                        ));
-                                    }
-                                    if eff_cap == 0 {
-                                        lane.context.restore_pre_propose_handles();
-                                        if follow_batch_deferred && batch_append_ids.contains(&seq)
-                                        {
-                                            if let Err(flush_err) = flush_draft_context(
-                                                &lane.context,
-                                                "qwen4::draft::follow_batch",
-                                            ) {
-                                                if let Err(rb_err) = lane.restore_rollback() {
-                                                    tracing::warn!(
-                                                        "Qwen4Exp draft: rollback restore failed for seq {seq}: {rb_err}; clearing lane"
-                                                    );
-                                                    lane.active_turn = false;
-                                                }
-                                                if let Some(slot) = self.draft.as_mut() {
-                                                    slot.lanes.insert(seq, lane);
-                                                }
-                                                results[idx] = Some(Err(Error::from_reason(
-                                                    format!(
-                                                        "qwen4_exp DFlash2 draft: the proposal failed, so the turn fails: {}",
-                                                        flush_err.reason
-                                                    ),
-                                                )));
-                                                continue;
-                                            }
-                                            lane.pre_propose_rollback = None;
-                                        }
-                                        lane.record.offer_count(pos, anchor, 0);
-                                        (empty_proposal(), 0)
-                                    } else {
-                                        any_device_output = true;
-                                        let mut prop = DsparkProposal {
-                                            draft_ids: Vec::new(),
-                                            device_draft_ids: Some(ids),
-                                            device_draft_sparse: None,
-                                            draft_dists: Vec::new(),
-                                            draft_sparse_dists: Vec::new(),
-                                            keep_probabilities: None,
-                                        };
-                                        prop.truncate(eff_cap);
-                                        let len = prop.draft_len().unwrap_or(0);
-                                        lane.record.offer_count(pos, anchor, len);
-                                        (prop, len)
-                                    }
-                                }
-                                SelectorPath::Sampled { ids, rows } => {
-                                    #[cfg(any(test, feature = "test-hooks"))]
-                                    if rule && let Some(slot) = self.draft.as_mut() {
-                                        slot.chosen.push((
-                                            seq,
-                                            None,
-                                            lane.record.kept,
-                                            cap + 1,
-                                            eff_cap + 1,
-                                        ));
-                                    }
-                                    if eff_cap == 0 {
-                                        lane.context.restore_pre_propose_handles();
-                                        if follow_batch_deferred && batch_append_ids.contains(&seq)
-                                        {
-                                            if let Err(flush_err) = flush_draft_context(
-                                                &lane.context,
-                                                "qwen4::draft::follow_batch",
-                                            ) {
-                                                if let Err(rb_err) = lane.restore_rollback() {
-                                                    tracing::warn!(
-                                                        "Qwen4Exp draft: rollback restore failed for seq {seq}: {rb_err}; clearing lane"
-                                                    );
-                                                    lane.active_turn = false;
-                                                }
-                                                if let Some(slot) = self.draft.as_mut() {
-                                                    slot.lanes.insert(seq, lane);
-                                                }
-                                                results[idx] = Some(Err(Error::from_reason(
-                                                    format!(
-                                                        "qwen4_exp DFlash2 draft: the proposal failed, so the turn fails: {}",
-                                                        flush_err.reason
-                                                    ),
-                                                )));
-                                                continue;
-                                            }
-                                            lane.pre_propose_rollback = None;
-                                        }
-                                        lane.record.offer_count(pos, anchor, 0);
-                                        (empty_proposal(), 0)
-                                    } else {
-                                        any_device_output = true;
-                                        let mut prop = DsparkProposal {
-                                            draft_ids: Vec::new(),
-                                            device_draft_ids: Some(ids),
-                                            device_draft_sparse: if greedy {
-                                                None
-                                            } else {
-                                                Some(rows)
-                                            },
-                                            draft_dists: Vec::new(),
-                                            draft_sparse_dists: Vec::new(),
-                                            keep_probabilities: None,
-                                        };
-                                        prop.truncate(eff_cap);
-                                        let len = prop.draft_len().unwrap_or(0);
-                                        lane.record.offer_count(pos, anchor, len);
-                                        (prop, len)
-                                    }
-                                }
-                                SelectorPath::Host(ids) => {
+                            if let (Some(hit), Some(_)) = (hit.as_ref(), ov) {
+                                let is_device_path = matches!(
+                                    path,
+                                    SelectorPath::Device(_) | SelectorPath::Sampled { .. }
+                                );
+                                if !is_device_path {
                                     any_ok_host = true;
-                                    let ids_u32: Vec<u32> =
-                                        ids.iter().map(|&id| id as u32).collect();
-                                    let rows = if rule {
-                                        let rows = selected_rows.unwrap_or_else(|| {
-                                            next_verify_rows(None, &lane.record, cap + 1)
-                                        });
+                                } else {
+                                    lane.context.restore_pre_propose_handles();
+                                    if follow_batch_deferred && batch_append_ids.contains(&seq) {
+                                        if let Err(flush_err) = flush_draft_context(
+                                            &lane.context,
+                                            "qwen4::draft::follow_batch",
+                                        ) {
+                                            if let Err(rb_err) = lane.restore_rollback() {
+                                                tracing::warn!(
+                                                    "Qwen4Exp draft: rollback restore failed for seq {seq}: {rb_err}; clearing lane"
+                                                );
+                                                lane.active_turn = false;
+                                            }
+                                            if let Some(slot) = self.draft.as_mut() {
+                                                slot.lanes.insert(seq, lane);
+                                            }
+                                            results[idx] = Some(Err(Error::from_reason(format!(
+                                                "qwen4_exp DFlash2 draft: the proposal failed, so the turn fails: {}",
+                                                flush_err.reason
+                                            ))));
+                                            continue;
+                                        }
+                                        lane.pre_propose_rollback = None;
+                                    }
+                                }
+                                let sam_cap = eff_cap.min(hit.tokens.len());
+                                #[cfg(any(test, feature = "test-hooks"))]
+                                if rule && let Some(slot) = self.draft.as_mut() {
+                                    slot.chosen.push((
+                                        seq,
+                                        None,
+                                        lane.record.kept,
+                                        cap + 1,
+                                        sam_cap + 1,
+                                    ));
+                                }
+                                let sam_res =
+                                    build_sam_proposal(&hit.tokens, sam_cap, greedy, vocab_size);
+                                match sam_res {
+                                    Ok(proposal) => {
+                                        let draft_len = proposal.draft_ids.len();
+                                        if greedy && draft_len > 0 {
+                                            lane.record.offer(pos, anchor, &hit.tokens);
+                                        } else {
+                                            lane.record.offer_count(pos, anchor, draft_len);
+                                        }
+                                        if draft_len == 0 {
+                                            self.decoder
+                                                .weights
+                                                .live
+                                                .draft_one_row_cycles
+                                                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                                        }
                                         #[cfg(any(test, feature = "test-hooks"))]
                                         if let Some(slot) = self.draft.as_mut() {
+                                            slot.offered.push((seq, pos, draft_len));
+                                        }
+                                        Ok(proposal)
+                                    }
+                                    Err(err) => Err(Error::from_reason(format!(
+                                        "qwen4_exp DFlash2 draft: the proposal failed, so the turn fails: {}",
+                                        err.reason
+                                    ))),
+                                }
+                            } else {
+                                let (proposal, draft_len) = match path {
+                                    SelectorPath::Device(ids) => {
+                                        #[cfg(any(test, feature = "test-hooks"))]
+                                        if rule && let Some(slot) = self.draft.as_mut() {
                                             slot.chosen.push((
                                                 seq,
                                                 None,
                                                 lane.record.kept,
                                                 cap + 1,
-                                                rows,
+                                                eff_cap + 1,
                                             ));
                                         }
-                                        rows
-                                    } else {
-                                        eff_cap + 1
-                                    };
-                                    let mut prop = DsparkProposal {
-                                        draft_ids: ids,
-                                        device_draft_ids: None,
-                                        device_draft_sparse: None,
-                                        draft_dists: Vec::new(),
-                                        draft_sparse_dists: if greedy {
-                                            Vec::new()
+                                        if eff_cap == 0 {
+                                            lane.context.restore_pre_propose_handles();
+                                            if follow_batch_deferred
+                                                && batch_append_ids.contains(&seq)
+                                            {
+                                                if let Err(flush_err) = flush_draft_context(
+                                                    &lane.context,
+                                                    "qwen4::draft::follow_batch",
+                                                ) {
+                                                    if let Err(rb_err) = lane.restore_rollback() {
+                                                        tracing::warn!(
+                                                            "Qwen4Exp draft: rollback restore failed for seq {seq}: {rb_err}; clearing lane"
+                                                        );
+                                                        lane.active_turn = false;
+                                                    }
+                                                    if let Some(slot) = self.draft.as_mut() {
+                                                        slot.lanes.insert(seq, lane);
+                                                    }
+                                                    results[idx] = Some(Err(Error::from_reason(
+                                                        format!(
+                                                            "qwen4_exp DFlash2 draft: the proposal failed, so the turn fails: {}",
+                                                            flush_err.reason
+                                                        ),
+                                                    )));
+                                                    continue;
+                                                }
+                                                lane.pre_propose_rollback = None;
+                                            }
+                                            lane.record.offer_count(pos, anchor, 0);
+                                            (empty_proposal(), 0)
                                         } else {
-                                            sparse_host
-                                        },
-                                        keep_probabilities: None,
-                                    };
-                                    prop.truncate(rows - 1);
-                                    let len = prop.draft_ids.len();
-                                    if greedy {
-                                        lane.record.offer(pos, anchor, &ids_u32);
-                                    } else {
-                                        lane.record.offer_count(pos, anchor, len);
+                                            any_device_output = true;
+                                            let mut prop = DsparkProposal {
+                                                draft_ids: Vec::new(),
+                                                device_draft_ids: Some(ids),
+                                                device_draft_sparse: None,
+                                                draft_dists: Vec::new(),
+                                                draft_sparse_dists: Vec::new(),
+                                                keep_probabilities: None,
+                                            };
+                                            prop.truncate(eff_cap);
+                                            let len = prop.draft_len().unwrap_or(0);
+                                            lane.record.offer_count(pos, anchor, len);
+                                            (prop, len)
+                                        }
                                     }
-                                    (prop, len)
+                                    SelectorPath::Sampled { ids, rows } => {
+                                        #[cfg(any(test, feature = "test-hooks"))]
+                                        if rule && let Some(slot) = self.draft.as_mut() {
+                                            slot.chosen.push((
+                                                seq,
+                                                None,
+                                                lane.record.kept,
+                                                cap + 1,
+                                                eff_cap + 1,
+                                            ));
+                                        }
+                                        if eff_cap == 0 {
+                                            lane.context.restore_pre_propose_handles();
+                                            if follow_batch_deferred
+                                                && batch_append_ids.contains(&seq)
+                                            {
+                                                if let Err(flush_err) = flush_draft_context(
+                                                    &lane.context,
+                                                    "qwen4::draft::follow_batch",
+                                                ) {
+                                                    if let Err(rb_err) = lane.restore_rollback() {
+                                                        tracing::warn!(
+                                                            "Qwen4Exp draft: rollback restore failed for seq {seq}: {rb_err}; clearing lane"
+                                                        );
+                                                        lane.active_turn = false;
+                                                    }
+                                                    if let Some(slot) = self.draft.as_mut() {
+                                                        slot.lanes.insert(seq, lane);
+                                                    }
+                                                    results[idx] = Some(Err(Error::from_reason(
+                                                        format!(
+                                                            "qwen4_exp DFlash2 draft: the proposal failed, so the turn fails: {}",
+                                                            flush_err.reason
+                                                        ),
+                                                    )));
+                                                    continue;
+                                                }
+                                                lane.pre_propose_rollback = None;
+                                            }
+                                            lane.record.offer_count(pos, anchor, 0);
+                                            (empty_proposal(), 0)
+                                        } else {
+                                            any_device_output = true;
+                                            let mut prop = DsparkProposal {
+                                                draft_ids: Vec::new(),
+                                                device_draft_ids: Some(ids),
+                                                device_draft_sparse: if greedy {
+                                                    None
+                                                } else {
+                                                    Some(rows)
+                                                },
+                                                draft_dists: Vec::new(),
+                                                draft_sparse_dists: Vec::new(),
+                                                keep_probabilities: None,
+                                            };
+                                            prop.truncate(eff_cap);
+                                            let len = prop.draft_len().unwrap_or(0);
+                                            lane.record.offer_count(pos, anchor, len);
+                                            (prop, len)
+                                        }
+                                    }
+                                    SelectorPath::Host(ids) => {
+                                        any_ok_host = true;
+                                        let ids_u32: Vec<u32> =
+                                            ids.iter().map(|&id| id as u32).collect();
+                                        let rows = if rule {
+                                            let rows = selected_rows.unwrap_or_else(|| {
+                                                self.draft.as_ref().map_or_else(
+                                                    || {
+                                                        next_verify_rows(
+                                                            None,
+                                                            &lane.record,
+                                                            cap + 1,
+                                                        )
+                                                    },
+                                                    |slot| {
+                                                        slot.cost_model.next_verify_rows_for_ctx(
+                                                            None,
+                                                            &lane.record,
+                                                            cap + 1,
+                                                            pos,
+                                                        )
+                                                    },
+                                                )
+                                            });
+                                            #[cfg(any(test, feature = "test-hooks"))]
+                                            if let Some(slot) = self.draft.as_mut() {
+                                                slot.chosen.push((
+                                                    seq,
+                                                    None,
+                                                    lane.record.kept,
+                                                    cap + 1,
+                                                    rows,
+                                                ));
+                                            }
+                                            rows
+                                        } else {
+                                            eff_cap + 1
+                                        };
+                                        let mut prop = DsparkProposal {
+                                            draft_ids: ids,
+                                            device_draft_ids: None,
+                                            device_draft_sparse: None,
+                                            draft_dists: Vec::new(),
+                                            draft_sparse_dists: if greedy {
+                                                Vec::new()
+                                            } else {
+                                                sparse_host
+                                            },
+                                            keep_probabilities: None,
+                                        };
+                                        prop.truncate(rows - 1);
+                                        let len = prop.draft_ids.len();
+                                        if greedy {
+                                            lane.record.offer(pos, anchor, &ids_u32);
+                                        } else {
+                                            lane.record.offer_count(pos, anchor, len);
+                                        }
+                                        (prop, len)
+                                    }
+                                };
+                                if draft_len == 0 {
+                                    self.decoder
+                                        .weights
+                                        .live
+                                        .draft_one_row_cycles
+                                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                                 }
-                            };
-                            if draft_len == 0 {
-                                self.decoder
-                                    .weights
-                                    .live
-                                    .draft_one_row_cycles
-                                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                                #[cfg(any(test, feature = "test-hooks"))]
+                                if let Some(slot) = self.draft.as_mut() {
+                                    slot.offered.push((seq, pos, draft_len));
+                                }
+                                Ok(proposal)
                             }
-                            #[cfg(any(test, feature = "test-hooks"))]
-                            if let Some(slot) = self.draft.as_mut() {
-                                slot.offered.push((seq, pos, draft_len));
-                            }
-                            Ok(proposal)
                         }
                         Err(error) => {
                             if let Err(rb_err) = lane.restore_rollback() {
@@ -3671,7 +4327,17 @@ impl super::super::Inner {
                             Ok((SelectorPath::Host(ids), sparse_host, None)) => {
                                 let ids_u32: Vec<u32> = ids.iter().map(|&id| id as u32).collect();
                                 let rows = if rule {
-                                    let rows = next_verify_rows(None, &lane.record, cap + 1);
+                                    let rows = self.draft.as_ref().map_or_else(
+                                        || next_verify_rows(None, &lane.record, cap + 1),
+                                        |slot| {
+                                            slot.cost_model.next_verify_rows_for_ctx(
+                                                None,
+                                                &lane.record,
+                                                cap + 1,
+                                                pos,
+                                            )
+                                        },
+                                    );
                                     #[cfg(any(test, feature = "test-hooks"))]
                                     if let Some(slot) = self.draft.as_mut() {
                                         slot.chosen.push((
@@ -3799,13 +4465,18 @@ impl super::super::Inner {
                         anchor: u32,
                         lane: DraftLane,
                         payload: DecodedPayload,
+                        sam_kept: Option<([f64; DRAFT_VERIFY_ROWS - 1], usize)>,
                     }
 
                     let mut decoded_ok: Vec<DecodedLane> = Vec::with_capacity(extracted.len());
-                    for (((idx, seq, pos, cap, rule, greedy, mut lane), raw), anchor) in
-                        extracted.into_iter().zip(raw_results).zip(anchors)
+                    for ((((idx, seq, pos, cap, rule, greedy, mut lane), raw), anchor), sam_hit) in
+                        extracted
+                            .into_iter()
+                            .zip(raw_results)
+                            .zip(anchors)
+                            .zip(sam_hits)
                     {
-                        let decoded = (|| -> Result<DecodedPayload> {
+                        let decoded = (|| -> Result<(DecodedPayload, Option<([f64; DRAFT_VERIFY_ROWS - 1], usize)>)> {
                             let (path, sparse_host, conf_arr) = raw?;
                             if rule {
                                 let (ids, sparse, device_sparse) = match path {
@@ -3823,16 +4494,84 @@ impl super::super::Inner {
                                         if greedy { None } else { Some(rows) },
                                     ),
                                 };
+                                if let Some(hit) = sam_hit.as_ref()
+                                    && let Some(agreement) = sam_should_override_after_dflash(
+                                        hit,
+                                        greedy,
+                                        ids.first().copied(),
+                                    )
+                                {
+                                    let sam_kept = sam_kept_rates(
+                                        &lane.lookup_acceptance,
+                                        !greedy,
+                                        hit.match_len,
+                                        agreement,
+                                        hit.tokens.len(),
+                                    );
+                                    let sam_sparse = if greedy {
+                                        Vec::new()
+                                    } else {
+                                        build_sam_sparse_dists(&hit.tokens, vocab_size)?
+                                    };
+                                    return Ok((
+                                        DecodedPayload::Adaptive {
+                                            ids: hit.tokens.clone(),
+                                            sparse: sam_sparse,
+                                            device_sparse: None,
+                                            confidence: None,
+                                        },
+                                        Some((sam_kept, hit.tokens.len())),
+                                    ));
+                                }
                                 let confidence = conf_arr
                                     .map(|v| v.to_float32().map(|s| s.to_vec()))
                                     .transpose()?;
-                                Ok(DecodedPayload::Adaptive {
-                                    ids,
-                                    sparse,
-                                    device_sparse,
-                                    confidence,
-                                })
+                                Ok((
+                                    DecodedPayload::Adaptive {
+                                        ids,
+                                        sparse,
+                                        device_sparse,
+                                        confidence,
+                                    },
+                                    None,
+                                ))
                             } else {
+                                if let Some(hit) = sam_hit.as_ref() {
+                                    let dflash_first = if greedy && !hit.direct_override && hit.greedy_agree_candidate {
+                                        match &path {
+                                            SelectorPath::Device(ids)
+                                            | SelectorPath::Sampled { ids, .. } => {
+                                                ids.to_uint32().ok().and_then(|s| s.first().copied())
+                                            }
+                                            SelectorPath::Host(ids) => ids.first().map(|&id| id as u32),
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(agreement) =
+                                        sam_should_override_after_dflash(hit, greedy, dflash_first)
+                                    {
+                                        let sam_kept = sam_kept_rates(
+                                            &lane.lookup_acceptance,
+                                            !greedy,
+                                            hit.match_len,
+                                            agreement,
+                                            hit.tokens.len(),
+                                        );
+                                        let sam_cap = cap.min(hit.tokens.len());
+                                        let proposal = build_sam_proposal(
+                                            &hit.tokens,
+                                            sam_cap,
+                                            greedy,
+                                            vocab_size,
+                                        )?;
+                                        let host_ids = greedy.then(|| hit.tokens.clone());
+                                        return Ok((
+                                            DecodedPayload::Fixed { proposal, host_ids },
+                                            Some((sam_kept, hit.tokens.len())),
+                                        ));
+                                    }
+                                }
                                 let (mut prop, host_ids) = match path {
                                     SelectorPath::Device(ids) => (
                                         DsparkProposal {
@@ -3881,14 +4620,17 @@ impl super::super::Inner {
                                     }
                                 };
                                 prop.truncate(cap);
-                                Ok(DecodedPayload::Fixed {
-                                    proposal: prop,
-                                    host_ids,
-                                })
+                                Ok((
+                                    DecodedPayload::Fixed {
+                                        proposal: prop,
+                                        host_ids,
+                                    },
+                                    None,
+                                ))
                             }
                         })();
                         match decoded {
-                            Ok(payload) => {
+                            Ok((payload, sam_kept)) => {
                                 decoded_ok.push(DecodedLane {
                                     idx,
                                     seq,
@@ -3899,6 +4641,7 @@ impl super::super::Inner {
                                     anchor,
                                     lane,
                                     payload,
+                                    sam_kept,
                                 });
                             }
                             Err(error) => {
@@ -3920,18 +4663,30 @@ impl super::super::Inner {
                     }
 
                     let chosen_rows: Vec<usize> = {
+                        let max_ctx_len = decoded_ok.iter().map(|item| item.pos).max().unwrap_or(0);
                         let specs: Vec<WaveLaneSpec<'_>> = decoded_ok
                             .iter()
-                            .map(|item| WaveLaneSpec {
-                                kept: item.lane.record.kept,
-                                confidence: match &item.payload {
-                                    DecodedPayload::Adaptive { confidence, .. } => {
-                                        confidence.as_deref()
+                            .map(|item| {
+                                if let Some((sam_kept, sam_len)) = item.sam_kept {
+                                    WaveLaneSpec {
+                                        kept: sam_kept,
+                                        confidence: None,
+                                        cap: item.cap.min(sam_len),
+                                        adaptive: item.rule,
                                     }
-                                    DecodedPayload::Fixed { .. } => None,
-                                },
-                                cap: item.cap,
-                                adaptive: item.rule,
+                                } else {
+                                    WaveLaneSpec {
+                                        kept: item.lane.record.kept,
+                                        confidence: match &item.payload {
+                                            DecodedPayload::Adaptive { confidence, .. } => {
+                                                confidence.as_deref()
+                                            }
+                                            DecodedPayload::Fixed { .. } => None,
+                                        },
+                                        cap: item.cap,
+                                        adaptive: item.rule,
+                                    }
+                                }
                             })
                             .collect();
                         // `propose_with_batched` has already executed, so treat
@@ -3939,7 +4694,10 @@ impl super::super::Inner {
                         // comparing `rows > 1` against `[1; n]`.
                         self.draft
                             .as_ref()
-                            .map(|slot| slot.cost_model.select_wave_rows_sunk(&specs))
+                            .map(|slot| {
+                                slot.cost_model
+                                    .select_wave_rows_sunk_for_ctx(&specs, max_ctx_len)
+                            })
                             .unwrap_or_else(|| vec![1; specs.len()])
                     };
 
@@ -4009,6 +4767,7 @@ impl super::super::Inner {
                         if let Some(slot) = self.draft.as_mut() {
                             slot.offered.push((item.seq, item.pos, draft_len));
                         }
+                        item.lane.pre_propose_rollback = None;
                         if let Some(slot) = self.draft.as_mut() {
                             slot.lanes.insert(item.seq, item.lane);
                         }
@@ -4253,5 +5012,176 @@ impl crate::engine::backend::DsparkBackend for super::super::Inner {
         self.draft_stepper(rows)?.ok_or_else(|| {
             Error::from_reason("qwen4_exp flat DFlash2 turn requires an attached draft")
         })
+    }
+}
+
+#[cfg(test)]
+mod sam_batch_tests {
+    use super::*;
+
+    /// Build `(history, anchor)` whose trailing `match_len` tokens (`history` + `anchor`)
+    /// repeat an earlier span in `history` followed by `continuation` tokens.
+    fn make_matching_history(match_len: usize, continuation: &[u32]) -> (Vec<u32>, u32) {
+        let pattern: Vec<u32> = (100u32..(100 + match_len as u32)).collect();
+        let mut full = Vec::new();
+        // Prefix + pattern + continuation + separator + pattern (ending at `anchor`).
+        full.extend_from_slice(&[1, 2, 3, 4, 5]);
+        full.extend_from_slice(&pattern);
+        full.extend_from_slice(continuation);
+        full.extend_from_slice(&[900, 901, 902, 903]);
+        full.extend_from_slice(&pattern);
+        let anchor = full.pop().expect("non-empty pattern");
+        (full, anchor)
+    }
+
+    #[test]
+    fn greedy_sam_thresholds_direct_agree_and_reject_short() {
+        let vocab = 10_000;
+        let cont = [501u32, 502, 503, 504, 505, 506, 507];
+
+        // 1. match_len = 12, avail >= 2 -> direct_override = true (all-SAM skip eligible).
+        let (hist12, anchor12) = make_matching_history(12, &cont);
+        let mut idx12 = LookupIndex::new();
+        idx12.sync_history_with_anchor(&hist12, anchor12);
+        let hit12 = query_sam_batch_hit(&idx12, 7, true, vocab).expect("match_len=12 greedy hit");
+        assert!(hit12.direct_override);
+        assert!(hit12.greedy_agree_candidate);
+        assert_eq!(hit12.match_len, 12);
+        assert_eq!(hit12.tokens, cont);
+        assert_eq!(
+            sam_should_override_after_dflash(&hit12, true, Some(999)),
+            Some(LookupAgreement::Unknown)
+        );
+        assert_eq!(
+            sam_should_override_after_dflash(&hit12, true, Some(501)),
+            Some(LookupAgreement::Top)
+        );
+        let prop12 = build_sam_proposal(&hit12.tokens, 7, true, vocab).unwrap();
+        assert!(prop12.device_draft_ids.is_none());
+        assert!(prop12.device_draft_sparse.is_none());
+        assert!(prop12.draft_sparse_dists.is_empty());
+        assert_eq!(prop12.draft_ids, vec![501, 502, 503, 504, 505, 506, 507]);
+
+        // 2. match_len = 8 (in 6..12) -> NOT direct_override, overrides ONLY when sam[0] == dflash[0].
+        let (hist8, anchor8) = make_matching_history(8, &cont);
+        let mut idx8 = LookupIndex::new();
+        idx8.sync_history_with_anchor(&hist8, anchor8);
+        let hit8 =
+            query_sam_batch_hit(&idx8, 7, true, vocab).expect("match_len=8 greedy candidate");
+        assert!(!hit8.direct_override);
+        assert!(hit8.greedy_agree_candidate);
+        assert_eq!(sam_should_override_after_dflash(&hit8, true, None), None);
+        assert_eq!(
+            sam_should_override_after_dflash(&hit8, true, Some(999)),
+            None
+        );
+        assert_eq!(
+            sam_should_override_after_dflash(&hit8, true, Some(501)),
+            Some(LookupAgreement::Top)
+        );
+
+        // 3. match_len = 5 (< 6) -> no hit.
+        let (hist5, anchor5) = make_matching_history(5, &cont);
+        let mut idx5 = LookupIndex::new();
+        idx5.sync_history_with_anchor(&hist5, anchor5);
+        assert!(query_sam_batch_hit(&idx5, 7, true, vocab).is_none());
+
+        // 4. Only 1 token available after match (< 2) -> no hit.
+        let mut idx_short = LookupIndex::new();
+        let pattern: Vec<u32> = (100..112).collect();
+        let mut h = Vec::new();
+        h.extend_from_slice(&pattern);
+        h.push(777); // only 1 token after match before repeating pattern!
+        let mut h2 = h.clone();
+        h2.extend_from_slice(&pattern);
+        let anchor_short = h2.pop().unwrap();
+        idx_short.sync_history_with_anchor(&h2, anchor_short);
+        // Note: `available_after_match` includes the repeated pattern tokens following `777`
+        // unless the match occurs at the end, so explicitly test cap=1 (< 2) refusal too:
+        assert!(query_sam_batch_hit(&idx12, 1, true, vocab).is_none());
+    }
+
+    #[test]
+    fn sampled_sam_requires_match_len_16_and_emits_exact_point_mass_sparse() {
+        let vocab = 10_000;
+        let cont = [601u32, 602, 603, 604, 605];
+
+        // match_len = 15 (< 16) on sampled lane leaves DFlash2's 16-candidate distribution untouched!
+        let (hist15, anchor15) = make_matching_history(15, &cont);
+        let mut idx15 = LookupIndex::new();
+        idx15.sync_history_with_anchor(&hist15, anchor15);
+        assert!(
+            query_sam_batch_hit(&idx15, 7, false, vocab).is_none(),
+            "sampled lanes must leave DFlash2 untouched for match_len < 16"
+        );
+
+        // match_len = 16 on sampled lane emits exact point-mass sparse distributions.
+        let (hist16, anchor16) = make_matching_history(16, &cont);
+        let mut idx16 = LookupIndex::new();
+        idx16.sync_history_with_anchor(&hist16, anchor16);
+        let hit16 = query_sam_batch_hit(&idx16, 7, false, vocab).expect("match_len=16 sampled hit");
+        assert!(hit16.direct_override);
+        assert_eq!(
+            sam_should_override_after_dflash(&hit16, false, None),
+            Some(LookupAgreement::Unknown)
+        );
+        let prop = build_sam_proposal(&hit16.tokens, 5, false, vocab).unwrap();
+        assert!(prop.device_draft_ids.is_none());
+        assert!(prop.device_draft_sparse.is_none());
+        assert_eq!(prop.draft_ids, vec![601, 602, 603, 604, 605]);
+        assert_eq!(prop.draft_sparse_dists.len(), 5);
+        for (&tok, dist) in prop.draft_ids.iter().zip(&prop.draft_sparse_dists) {
+            let (cids, cprobs) = dist.candidates();
+            assert_eq!(cids, &[tok]);
+            assert_eq!(cprobs, &[1.0f64]);
+        }
+    }
+
+    #[test]
+    fn sam_kept_rates_boost_wave_cost_model_to_full_cap_rows_despite_depressed_dflash_record() {
+        let model = WaveCostModel::with_moe_cuda(256, 8);
+        let acceptance = LookupAcceptance::new();
+
+        // Depressed DFlash2 acceptance record would normally drop lane 0 to 1 row.
+        let dead_dflash = [0.15, 0.10, 0.05, 0.05, 0.05, 0.05, 0.05];
+        let sam_rates = sam_kept_rates(&acceptance, false, 16, LookupAgreement::Top, 7);
+
+        let depressed_wave = vec![
+            WaveLaneSpec {
+                kept: dead_dflash,
+                confidence: None,
+                cap: 7,
+                adaptive: true,
+            },
+            WaveLaneSpec {
+                kept: dead_dflash,
+                confidence: None,
+                cap: 7,
+                adaptive: true,
+            },
+        ];
+        assert_eq!(model.select_wave_rows_sunk(&depressed_wave), vec![1, 1]);
+
+        // Feeding SAM's empirical survival probabilities into WaveCostModel gives
+        // the SAM lane full `cap + 1 = 8` rows instead of getting truncated!
+        let sam_wave = vec![
+            WaveLaneSpec {
+                kept: sam_rates,
+                confidence: None,
+                cap: 7,
+                adaptive: true,
+            },
+            WaveLaneSpec {
+                kept: dead_dflash,
+                confidence: None,
+                cap: 7,
+                adaptive: true,
+            },
+        ];
+        let chosen = model.select_wave_rows_sunk(&sam_wave);
+        assert_eq!(
+            chosen[0], 8,
+            "SAM lane must receive full cap+1=8 rows via sam_kept_rates, got {chosen:?}"
+        );
     }
 }

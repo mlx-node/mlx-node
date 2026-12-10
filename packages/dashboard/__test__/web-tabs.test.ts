@@ -1,5 +1,7 @@
 /** Peek's tab store (`ui/src/lib/web-view.ts`): kinds, dedupe, the cap, closing, the address field's Enter. */
 
+import { readFileSync } from 'node:fs';
+
 import { afterEach, describe, expect, it } from 'vite-plus/test';
 
 import {
@@ -99,6 +101,26 @@ describe('web pane tabs', () => {
     expect(webPaneSnapshot().active).toBe(a);
     closeTab(a!);
     expect(webPaneSnapshot()).toMatchObject({ tabs: [], active: null, shown: false });
+  });
+
+  // Mutation: the pane draws the pages of its held tabs while it slides away → this fails.
+  it('is wired so: a closed tab’s page goes at once, the last one too, while the pane slides away with its tab row', () => {
+    openWebView('https://a.example/');
+    const held = webPaneSnapshot();
+    closeTab(held.tabs[0]!.id);
+    // The live pane has no tab once the last one closed; only the row it held is drawn while it goes.
+    expect(webPaneSnapshot().tabs).toEqual([]);
+    const pane = readFileSync(new URL('../ui/src/shell/web-pane.tsx', import.meta.url), 'utf8');
+    expect(pane).toContain('const view = pane.tabs.length > 0 ? pane : held;');
+    expect(pane).toContain('<TabStrip pane={view} mac={mac} waiting={waiting} />');
+    expect(pane).toContain('{pane.tabs.map((tab) => (');
+    expect(pane).toContain('active={tab.id === pane.active}');
+    expect(pane).not.toContain('view.tabs.map');
+    expect(pane.split('<TabPage')).toHaveLength(2);
+    // The focus the page held goes to the composer, as it did while the page stayed for the slide.
+    expect(pane).toContain('closedLast.current = pane.tabs.length === 0 && held.tabs.length > 0;');
+    expect(pane).toContain('const dropped = closedLast.current && document.activeElement === document.body;');
+    expect(pane).toContain('if (dropped || aside.current?.contains(document.activeElement) === true) focusMain();');
   });
 
   it('keeps tabs alive while the pane hides', () => {
