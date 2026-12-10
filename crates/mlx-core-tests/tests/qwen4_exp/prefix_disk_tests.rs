@@ -3596,3 +3596,257 @@ fn kd32_prefix_state_int8_ram_ssd_parity_and_fp32_opt_out() {
         );
     }
 }
+
+#[test]
+fn entry_ssd_intact_caches_on_same_epoch_and_invalidates_on_removal_or_draft_change() {
+    let _host = memory::scoped_fixture_host();
+    let a = prompt(100, 1);
+
+    let padded_keys =
+        |entry: &mlx_core::disk_tier::store::Entry<prefix_state::Cell>| -> Vec<Vec<u64>> {
+            let blocks = entry.depth() / prefix_state::BLOCK_ROWS;
+            (0..blocks)
+                .map(|i| entry.extra_keys().get(i).cloned().unwrap_or_default())
+                .collect()
+        };
+
+    // 1. Same-epoch cache hit, expect_draft (None -> Some(GRID)) isolation,
+    //    and immediate invalidation on HybridDraft segment removal.
+    {
+        let root = Root::new();
+        let mut inner = on_disk(reuse_inner(), &root);
+        let (_, begun, _) = speculative_turn(&mut inner, &a);
+        assert!(begun);
+        finish(&mut inner);
+        inner.release_scheduled_speculation(1);
+        settle(&mut inner);
+
+        let entry = entry_at(&inner, 96);
+        let copy = entry.disk().expect("settled state must have disk copy");
+        assert!(copy.landed && !copy.chain_owed);
+
+        let keys = padded_keys(entry);
+        let draft_keys = disk(&inner)
+            .chain_whole(
+                entry.tokens(),
+                &keys,
+                entry.salt(),
+                entry.depth(),
+                inner.decoder.paged.as_ref().unwrap(),
+                Some(GRID),
+            )
+            .expect("settled speculative turn must have intact draft segments");
+        assert_eq!(draft_keys.len(), 2);
+
+        // First call populates the intact cache; second call at the same epoch hits.
+        assert!(disk(&inner).entry_ssd_intact(entry));
+        assert_eq!(disk(&inner).intact_cache_misses(), 1);
+        assert_eq!(disk(&inner).intact_cache_hits(), 0);
+
+        assert!(disk(&inner).entry_ssd_intact(entry));
+        assert_eq!(disk(&inner).intact_cache_misses(), 1);
+        assert_eq!(disk(&inner).intact_cache_hits(), 1);
+
+        // Remove one HybridDraft segment -> advances ColdCacheManager::removal_epoch.
+        let epoch_before = store(&inner)
+            .removal_epoch()
+            .expect("cold-cache index lock must not be poisoned");
+        assert!(store(&inner).remove(&draft_keys[0]));
+        assert!(
+            store(&inner)
+                .removal_epoch()
+                .is_some_and(|e| e > epoch_before)
+        );
+
+        // Checking with `draft_window = None` (expect_draft == false) still succeeds
+        // and caches `(copy.key, 96, None)` at the new epoch.
+        assert!(disk(&inner).chain_ssd_intact(
+            copy.key,
+            entry.tokens(),
+            entry.extra_keys(),
+            entry.salt(),
+            entry.depth(),
+            None,
+        ));
+        assert_eq!(disk(&inner).intact_cache_misses(), 2);
+        assert_eq!(disk(&inner).intact_cache_hits(), 1);
+
+        assert!(disk(&inner).chain_ssd_intact(
+            copy.key,
+            entry.tokens(),
+            entry.extra_keys(),
+            entry.salt(),
+            entry.depth(),
+            None,
+        ));
+        assert_eq!(disk(&inner).intact_cache_misses(), 2);
+        assert_eq!(disk(&inner).intact_cache_hits(), 2);
+
+        // Transitioning expect_draft false -> true at the SAME epoch must NOT hit
+        // the `None` cache entry and must report `false` because draft_keys[0] is gone.
+        assert!(
+            !disk(&inner).entry_ssd_intact(entry),
+            "expect_draft=true must miss the expect_draft=false cache entry and detect missing draft segment"
+        );
+        assert_eq!(disk(&inner).intact_cache_misses(), 3);
+        assert_eq!(disk(&inner).intact_cache_hits(), 2);
+    }
+
+    // 2. Removing a single KV block immediately invalidates the cached intact verdict.
+    {
+        let root = Root::new();
+        let mut inner = on_disk(reuse_inner(), &root);
+        let (_, begun, _) = speculative_turn(&mut inner, &a);
+        assert!(begun);
+        finish(&mut inner);
+        inner.release_scheduled_speculation(1);
+        settle(&mut inner);
+
+        let entry = entry_at(&inner, 96);
+        let keys = padded_keys(entry);
+        let kv_keys = prefix_disk::chain(
+            ColdGroup::Kv,
+            disk(&inner).fingerprint(),
+            entry.tokens(),
+            &keys,
+            entry.salt(),
+            3,
+        );
+        assert_eq!(kv_keys.len(), 3);
+
+        assert!(disk(&inner).entry_ssd_intact(entry));
+        assert!(disk(&inner).entry_ssd_intact(entry));
+        assert_eq!(disk(&inner).intact_cache_misses(), 1);
+        assert_eq!(disk(&inner).intact_cache_hits(), 1);
+
+        assert!(store(&inner).remove(&kv_keys[1]));
+        assert!(
+            !disk(&inner).entry_ssd_intact(entry),
+            "evicting a KV block must invalidate intact_cache immediately"
+        );
+        assert_eq!(disk(&inner).intact_cache_misses(), 2);
+        assert_eq!(disk(&inner).intact_cache_hits(), 1);
+    }
+
+    // 3. Removing the DFlash2State object immediately invalidates the cached intact verdict.
+    {
+        let root = Root::new();
+        let mut inner = on_disk(reuse_inner(), &root);
+        let (_, begun, _) = speculative_turn(&mut inner, &a);
+        assert!(begun);
+        finish(&mut inner);
+        inner.release_scheduled_speculation(1);
+        settle(&mut inner);
+
+        let entry = entry_at(&inner, 96);
+        let state_key = entry.disk().unwrap().key;
+
+        assert!(disk(&inner).entry_ssd_intact(entry));
+        assert!(disk(&inner).entry_ssd_intact(entry));
+        assert_eq!(disk(&inner).intact_cache_misses(), 1);
+        assert_eq!(disk(&inner).intact_cache_hits(), 1);
+
+        assert!(store(&inner).remove(&state_key));
+        assert!(
+            !disk(&inner).entry_ssd_intact(entry),
+            "evicting the state object must invalidate intact_cache immediately"
+        );
+        assert_eq!(disk(&inner).intact_cache_misses(), 2);
+        assert_eq!(disk(&inner).intact_cache_hits(), 1);
+    }
+}
+
+/// Regression test: while a background removal/eviction has ALREADY unlinked a
+/// KV block on disk and has NOT yet de-indexed it / released `index.lock()`,
+/// `entry_ssd_intact` MUST NOT return a stale cached `true` — it must block
+/// behind the index lock until de-indexing finishes, observe the bumped
+/// `removal_epoch`, and return `false`.
+#[test]
+fn entry_ssd_intact_blocks_behind_in_progress_unlink_before_deindex() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+
+    let _host = memory::scoped_fixture_host();
+    let a = prompt(100, 1);
+    let root = Root::new();
+    let mut inner = on_disk(reuse_inner(), &root);
+    let (_, begun, _) = speculative_turn(&mut inner, &a);
+    assert!(begun);
+    finish(&mut inner);
+    inner.release_scheduled_speculation(1);
+    settle(&mut inner);
+
+    let entry = entry_at(&inner, 96);
+    let blocks = entry.depth() / prefix_state::BLOCK_ROWS;
+    let keys: Vec<Vec<u64>> = (0..blocks)
+        .map(|i| entry.extra_keys().get(i).cloned().unwrap_or_default())
+        .collect();
+    let kv_keys = prefix_disk::chain(
+        ColdGroup::Kv,
+        disk(&inner).fingerprint(),
+        entry.tokens(),
+        &keys,
+        entry.salt(),
+        blocks,
+    );
+    assert_eq!(kv_keys.len(), 3);
+
+    // Warm `intact_cache` and prove a same-epoch cache hit.
+    assert!(disk(&inner).entry_ssd_intact(entry));
+    assert!(disk(&inner).entry_ssd_intact(entry));
+    assert_eq!(disk(&inner).intact_cache_misses(), 1);
+    assert_eq!(disk(&inner).intact_cache_hits(), 1);
+
+    let mgr = store(&inner);
+    let victim_key = kv_keys[1];
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+    let release_rx = std::sync::Mutex::new(Some(release_rx));
+    mgr.set_after_unlink_before_deindex_hook_for_test(Some(Box::new(move || {
+        if let Some(tx) = entered_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = release_rx.lock().unwrap().take() {
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
+    })));
+
+    let remover_mgr = Arc::clone(&mgr);
+    let remover = std::thread::spawn(move || remover_mgr.remove(&victim_key));
+
+    // Wait until the victim KV block is ALREADY unlinked on disk while `remove`
+    // still holds `shared.index.lock()` before de-indexing.
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("background remove must reach after-unlink-before-deindex hook");
+
+    let released = Arc::new(AtomicBool::new(false));
+    let released_for_timer = Arc::clone(&released);
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(40));
+        released_for_timer.store(true, Ordering::Release);
+        let _ = release_tx.send(());
+    });
+
+    // Must block until `releaser` unblocks `remover` and de-indexing bumps
+    // `removal_epoch`, then return `false` instead of a stale cached `true`.
+    let intact = disk(&inner).entry_ssd_intact(entry);
+    let saw_release = released.load(Ordering::Acquire);
+
+    let removed = remover.join().expect("remover thread must not panic");
+    releaser.join().expect("releaser thread must not panic");
+    mgr.set_after_unlink_before_deindex_hook_for_test(None);
+
+    assert!(removed, "background remove must succeed");
+    assert!(
+        saw_release,
+        "entry_ssd_intact must block behind in-progress unlink rather than returning a stale cached verdict before de-index"
+    );
+    assert!(
+        !intact,
+        "entry_ssd_intact must return false after the in-progress unlink finishes"
+    );
+    assert_eq!(disk(&inner).intact_cache_misses(), 2);
+    assert_eq!(disk(&inner).intact_cache_hits(), 1);
+}

@@ -45,6 +45,21 @@ const void* mlx_array_data_ptr(mlx_array* handle) {
   }
 }
 
+// Return the opaque allocator buffer identity without calling `data<void>()`
+// (so CUDA device buffers are never migrated to host/managed memory).
+const void* mlx_array_buffer_ptr(mlx_array* handle) {
+  try {
+    if (handle == nullptr) return nullptr;
+    auto* arr = reinterpret_cast<array*>(handle);
+    const bool settled = arr->status() == array::Status::available ||
+        (arr->status() == array::Status::evaluated && !arr->event().valid());
+    if (!settled || arr->data_shared_ptr() == nullptr) return nullptr;
+    return arr->buffer().ptr();
+  } catch (...) {
+    return nullptr;
+  }
+}
+
 // A row-contiguous array of `shape` / `dtype` over a fresh, uninitialized
 // allocator buffer; `*out_data` receives its CPU-visible storage pointer.
 // Null (and `*out_data` null) on a bad shape or dtype, or when the allocator

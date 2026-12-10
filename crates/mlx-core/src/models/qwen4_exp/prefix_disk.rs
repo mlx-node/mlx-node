@@ -806,29 +806,19 @@ impl Disk {
         let Some(copy) = entry.disk().filter(|copy| copy.landed && !copy.chain_owed) else {
             return false;
         };
-        if !self
-            .0
-            .manager
-            .contains_in(&copy.key, ColdGroup::DFlash2State)
-        {
-            return false;
-        }
         let is_media = entry.ram().map_or_else(
             || super::prefix_state::is_media_extra_keys(entry.extra_keys()),
             Cell::is_media,
         );
         let expect_draft = self.0.codec.has_mtp && !is_media;
-        self.0
-            .chain_whole(
-                entry.tokens(),
-                entry.extra_keys(),
-                entry.salt(),
-                entry.depth(),
-                true,
-                &|_| false,
-                expect_draft.then_some(self.0.codec.grid),
-            )
-            .is_some()
+        self.0.chain_ssd_intact(
+            copy.key,
+            entry.tokens(),
+            entry.extra_keys(),
+            entry.salt(),
+            entry.depth(),
+            expect_draft.then_some(self.0.codec.grid),
+        )
     }
 
     pub(super) fn note_restored(&self) {

@@ -1829,29 +1829,30 @@ pub fn gdn_verify_batch_direct_cuda(
 }
 
 /// Outputs of [`gdn_verify_batch_deferred_lanes_cuda`] returning per-lane
-/// `[1, 48, 128, 128]` FP32 recurrent states with zero concatenation copies.
+/// `[1, Hv, 128, 128]` FP32 recurrent states with zero concatenation copies.
 #[allow(dead_code)]
-pub(crate) struct GdnVerifyBatchLanesOutputs {
-    pub(crate) out: MxArray,
-    pub(crate) state_outs: Vec<MxArray>,
-    pub(crate) conv_out: MxArray,
-    pub(crate) k_tape: MxArray,
-    pub(crate) v_tape: MxArray,
-    pub(crate) g_tape: MxArray,
-    pub(crate) beta_tape: MxArray,
+pub struct GdnVerifyBatchLanesOutputs {
+    pub out: MxArray,
+    pub state_outs: Vec<MxArray>,
+    pub conv_out: MxArray,
+    pub k_tape: MxArray,
+    pub v_tape: MxArray,
+    pub g_tape: MxArray,
+    pub beta_tape: MxArray,
 }
 
 /// Zero-copy per-lane multi-pointer deferred-fold CUDA GDN verify kernel
 /// (`mlx_qwen4_gdn_verify_batch_lanes_cuda`, `1 <= state_ins.len() <= 4`).
 ///
-/// Each lane `l` reads its own `[1, 48, 128, 128]` FP32 `state_ins[l]` directly
-/// without `concatenate_many`. Bit `l` of `active_prev_mask` must be set iff
-/// `prev_keep[l] > 0`; inactive lanes alias `state_ins[l]` read-only with zero
-/// state allocation or write, while active lanes allocate a fresh output buffer
-/// so `state_ins[l]` (pre-wave rollback state) is never overwritten.
+/// Borrowed entrypoint: strictly non-mutating. Each lane `l` reads its own
+/// `[1, Hv, 128, 128]` FP32 `state_ins[l]` directly without `concatenate_many`.
+/// Bit `l` of `active_prev_mask` must be set iff `prev_keep[l] > 0`; inactive
+/// lanes alias `state_ins[l]` read-only with zero state allocation or write,
+/// while active lanes always allocate a fresh output buffer so borrowed
+/// `state_ins[l]` remain preserved for rollback or later consumers.
 #[inline]
 #[allow(dead_code, clippy::too_many_arguments)]
-pub(crate) fn gdn_verify_batch_deferred_lanes_cuda(
+pub fn gdn_verify_batch_deferred_lanes_cuda(
     qkv: &MxArray,
     z: &MxArray,
     a: &MxArray,
@@ -1937,15 +1938,35 @@ pub(crate) fn gdn_verify_batch_deferred_lanes_cuda(
     }))
 }
 
+/// Outcome of [`gdn_verify_batch_direct_lanes_cuda`].
+///
+/// Consuming owned `state_ins` lets the direct step donate uniquely owned lane
+/// buffers in-place and release the input handles before returning lazy
+/// outputs, preventing callers from attaching post-construction lazy consumers
+/// to a donated state. When unsupported, the untouched `state_ins` are returned.
+#[allow(dead_code)]
+pub enum GdnDirectLanesOutcome {
+    Ready {
+        out: MxArray,
+        next_states: Vec<MxArray>,
+        next_convs: MxArray,
+    },
+    Unsupported(Vec<MxArray>),
+}
+
 /// Zero-copy per-lane multi-pointer direct (non-deferred) CUDA GDN step
 /// (`mlx_qwen4_gdn_verify_batch_direct_lanes_cuda`, `1 <= state_ins.len() <= 4`).
 ///
-/// Mutates each donatable contiguous `[1, 48, 128, 128]` FP32 lane state in-place
-/// with zero allocation and zero concatenation copy, returning
-/// `(out [1, T_tot, 6144], next_states Vec<[1, 48, 128, 128]>, next_conv_states [L, hist_len, 10240])`.
+/// Consumes owned `state_ins`. Each lane whose input state is uniquely owned in
+/// Rust (`Arc::strong_count == 1`), already evaluated (`mlx_array_is_available`),
+/// and uniquely owned in native MLX (no views or pending lazy consumers,
+/// contiguous, 16-byte aligned, buffer-disjoint) mutates in-place with zero
+/// allocation and zero concatenation copy; all input handles are dropped before
+/// lazy outputs are returned so no later lazy consumer can alias a donated
+/// buffer. Shared or unevaluated lanes allocate fresh output buffers.
 #[inline]
 #[allow(dead_code, clippy::too_many_arguments)]
-pub(crate) fn gdn_verify_batch_direct_lanes_cuda(
+pub fn gdn_verify_batch_direct_lanes_cuda(
     qkv: &MxArray,
     z: &MxArray,
     a: &MxArray,
@@ -1954,20 +1975,28 @@ pub(crate) fn gdn_verify_batch_direct_lanes_cuda(
     scale: &MxArray,
     dt: &MxArray,
     norm_w: &MxArray,
-    state_ins: &[&MxArray],
+    state_ins: Vec<MxArray>,
     conv_in: &MxArray,
     row_offsets: &MxArray,
     eps: f64,
     tiled_heads: bool,
-) -> Result<Option<(MxArray, Vec<MxArray>, MxArray)>> {
+) -> Result<GdnDirectLanesOutcome> {
     let num_lanes = state_ins.len();
     if active_backend() != ActiveBackend::CudaGpu || num_lanes == 0 || num_lanes > 4 {
-        return Ok(None);
+        return Ok(GdnDirectLanesOutcome::Unsupported(state_ins));
     }
+    let mut inplace_state_mask = 0u32;
     let mut state_ptrs: [*const sys::mlx_array; 4] = [std::ptr::null(); 4];
-    for (i, s) in state_ins.iter().enumerate() {
-        state_ptrs[i] = s.as_raw_ptr() as *const sys::mlx_array;
+    for (l, s) in state_ins.iter().enumerate() {
+        state_ptrs[l] = s.as_raw_ptr() as *const sys::mlx_array;
+        if l < 32
+            && std::sync::Arc::strong_count(&s.handle) == 1
+            && unsafe { sys::mlx_array_is_available(s.as_raw_ptr()) }
+        {
+            inplace_state_mask |= 1u32 << l;
+        }
     }
+    let n_out = 2 + num_lanes;
     let mut raw = [std::ptr::null_mut(); 6];
     let ok = unsafe {
         sys::mlx_qwen4_gdn_verify_batch_direct_lanes_cuda(
@@ -1983,27 +2012,43 @@ pub(crate) fn gdn_verify_batch_direct_lanes_cuda(
             num_lanes as i32,
             conv_in.as_raw_ptr(),
             row_offsets.as_raw_ptr(),
+            inplace_state_mask,
             eps,
             tiled_heads,
             raw.as_mut_ptr(),
         )
     };
-    if !ok {
-        return Ok(None);
+    if !ok || raw[..n_out].iter().any(|p| p.is_null()) {
+        unsafe {
+            for &p in &raw[..n_out] {
+                if !p.is_null() {
+                    sys::mlx_array_delete(p);
+                }
+            }
+        }
+        return Ok(GdnDirectLanesOutcome::Unsupported(state_ins));
     }
     let out = MxArray::from_handle(raw[0], "qwen4_gdn_verify_batch_direct_lanes_cuda:out")?;
-    let conv_out = MxArray::from_handle(
+    let next_convs = MxArray::from_handle(
         raw[1],
         "qwen4_gdn_verify_batch_direct_lanes_cuda:next_conv_states",
     )?;
-    let mut state_outs = Vec::with_capacity(num_lanes);
-    for l in 0..num_lanes {
-        state_outs.push(MxArray::from_handle(
-            raw[2 + l],
+    let mut next_states = Vec::with_capacity(num_lanes);
+    for &ptr in &raw[2..2 + num_lanes] {
+        next_states.push(MxArray::from_handle(
+            ptr,
             "qwen4_gdn_verify_batch_direct_lanes_cuda:next_state",
         )?);
     }
-    Ok(Some((out, state_outs, conv_out)))
+    // Release consumed input handles BEFORE returning lazy outputs so donated
+    // buffers have no surviving caller-owned handle that could attach a later
+    // lazy consumer before evaluation.
+    drop(state_ins);
+    Ok(GdnDirectLanesOutcome::Ready {
+        out,
+        next_states,
+        next_convs,
+    })
 }
 
 /// Batched multi-lane CUDA GDN deferred replay settle (`mlx_qwen4_gdn_replay_settle_cuda`):

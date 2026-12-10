@@ -1399,6 +1399,32 @@ struct CacheIndex {
     entries: HashMap<ColdCacheKey, IndexEntry>,
     total_bytes: u64,
     segments: segment::SegmentTable,
+    removal_epoch: u64,
+}
+
+impl CacheIndex {
+    fn bump_removal_epoch(&mut self) {
+        self.removal_epoch = self.removal_epoch.wrapping_add(1);
+    }
+
+    fn remove_entry(&mut self, key: &ColdCacheKey) -> Option<IndexEntry> {
+        let removed = self.entries.remove(key);
+        if removed.is_some() {
+            self.bump_removal_epoch();
+        }
+        removed
+    }
+
+    fn insert_entry(&mut self, key: ColdCacheKey, entry: IndexEntry) -> Option<IndexEntry> {
+        let new_group = entry.group;
+        let old = self.entries.insert(key, entry);
+        if let Some(ref prev) = old
+            && prev.group != new_group
+        {
+            self.bump_removal_epoch();
+        }
+        old
+    }
 }
 
 /// Handle to the cache root directory. On unix it owns the directory file
@@ -2405,6 +2431,12 @@ struct Shared {
     /// file replacement into that exact window.
     #[cfg(any(test, feature = "test-hooks"))]
     relabel_before_commit_hook: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// Invoked during `remove` / `clear_key` / `clear_segment` immediately
+    /// after an on-disk unlink succeeds and BEFORE `index.remove_entry` /
+    /// unlock runs, so tests can pause eviction right in that window and
+    /// verify `removal_epoch()` blocks until de-indexing finishes.
+    #[cfg(any(test, feature = "test-hooks"))]
+    after_unlink_before_deindex_hook: Mutex<Option<Box<dyn Fn() + Send>>>,
     /// Injects transient open/read/metadata I/O errors during `load_object_with`,
     /// `load_state`, `state_label`, and `load_object_bounded`.
     #[cfg(test)]
@@ -2502,6 +2534,15 @@ impl Shared {
             return hook();
         }
         self.root.sync()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn run_after_unlink_before_deindex_hook(&self) {
+        if let Ok(hook) = self.after_unlink_before_deindex_hook.lock()
+            && let Some(hook) = hook.as_ref()
+        {
+            hook();
+        }
     }
 
     #[cfg(test)]
@@ -2704,7 +2745,8 @@ impl ColdCacheManager {
             },
         };
         root.set_root_permissions()?;
-        let index = rebuild_index(&root)?;
+        let mut index = rebuild_index(&root)?;
+        index.removal_epoch = 0;
         let shared = Arc::new(Shared {
             root,
             quota_bytes,
@@ -2721,6 +2763,8 @@ impl ColdCacheManager {
             relabel_after_open_hook: Mutex::new(None),
             #[cfg(any(test, feature = "test-hooks"))]
             relabel_before_commit_hook: Mutex::new(None),
+            #[cfg(any(test, feature = "test-hooks"))]
+            after_unlink_before_deindex_hook: Mutex::new(None),
             #[cfg(test)]
             load_fault_hook: Mutex::new(None),
             #[cfg(test)]
@@ -2825,6 +2869,42 @@ impl ColdCacheManager {
                     .is_some_and(|entry| entry.group == group)
             })
             .unwrap_or(false)
+    }
+
+    /// Monotonic counter incremented whenever any entry is removed from the
+    /// in-memory index (or replaced under a different [`ColdGroup`]).
+    ///
+    /// Acquires `self.shared.index` so callers serialize behind any in-progress
+    /// unlink/eviction holding the index lock (never observing a pre-unlink
+    /// epoch after the file has already been unlinked on disk). Returns `None`
+    /// if the index lock is poisoned.
+    pub fn removal_epoch(&self) -> Option<u64> {
+        self.shared
+            .index
+            .lock()
+            .ok()
+            .map(|index| index.removal_epoch)
+    }
+
+    /// Single-lock batch equivalent of calling [`Self::contains_in`] on every
+    /// `(group, keys)` pair, returning `Some((all_present, removal_epoch))`
+    /// observed atomically under the same index lock acquisition, or `None` if
+    /// the index lock is poisoned.
+    pub fn contains_all_groups(
+        &self,
+        groups: &[(ColdGroup, &[ColdCacheKey])],
+    ) -> Option<(bool, u64)> {
+        self.shared.index.lock().ok().map(|index| {
+            let all_present = groups.iter().all(|&(group, keys)| {
+                keys.iter().all(|key| {
+                    index
+                        .entries
+                        .get(key)
+                        .is_some_and(|entry| entry.group == group)
+                })
+            });
+            (all_present, index.removal_epoch)
+        })
     }
 
     /// Capture one pinned physical block from Metal, then enqueue only the
@@ -3364,6 +3444,20 @@ impl ColdCacheManager {
         }
     }
 
+    /// Test-only: invoke `hook` inside `remove` / `clear_key` / `clear_segment`
+    /// immediately after unlinking the on-disk file and before
+    /// `index.remove_entry` runs (while `shared.index` is still held).
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn set_after_unlink_before_deindex_hook_for_test(
+        &self,
+        hook: Option<Box<dyn Fn() + Send>>,
+    ) {
+        if let Ok(mut slot) = self.shared.after_unlink_before_deindex_hook.lock() {
+            *slot = hook;
+        }
+    }
+
     /// Drops `key`'s object from the index and the disk (Splash
     /// `StateCache::discardDisk` with its slot). False when it is not indexed
     /// or its name/tombstone could not be persisted within quota and reserve.
@@ -3392,7 +3486,9 @@ impl ColdCacheManager {
                 if !cleared {
                     return false;
                 }
-                if let Some(entry) = index.entries.remove(key) {
+                #[cfg(any(test, feature = "test-hooks"))]
+                self.shared.run_after_unlink_before_deindex_hook();
+                if let Some(entry) = index.remove_entry(key) {
                     index.total_bytes = index.total_bytes.saturating_sub(entry.size);
                 }
                 return true;
@@ -3439,13 +3535,15 @@ impl ColdCacheManager {
                         if !cleared {
                             return RemoveDecision::Done(false);
                         }
-                        if let Some(entry) = index.entries.remove(key) {
+                        #[cfg(any(test, feature = "test-hooks"))]
+                        self.shared.run_after_unlink_before_deindex_hook();
+                        if let Some(entry) = index.remove_entry(key) {
                             index.total_bytes = index.total_bytes.saturating_sub(entry.size);
                         }
                         RemoveDecision::Done(true)
                     }
                     Some((_, Some(_), _)) => {
-                        index.entries.remove(key);
+                        index.remove_entry(key);
                         RemoveDecision::Done(true)
                     }
                 };
@@ -3484,7 +3582,9 @@ impl ColdCacheManager {
                             try_unlink_verified_segment(Some(&self.shared), &self.shared.root, seg)
                         })
                 {
-                    index.entries.remove(key);
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    self.shared.run_after_unlink_before_deindex_hook();
+                    index.remove_entry(key);
                     if let Some(removed_seg) = index.segments.segments.remove(&loc.seg_id) {
                         if index.segments.active_seg_id == Some(loc.seg_id) {
                             index.segments.active_seg_id = None;
@@ -3608,14 +3708,16 @@ impl ColdCacheManager {
                         None => entry_gone(self.shared.root.unlink(&name)),
                     };
                     if cleared {
-                        index.entries.remove(key);
+                        #[cfg(any(test, feature = "test-hooks"))]
+                        self.shared.run_after_unlink_before_deindex_hook();
+                        index.remove_entry(key);
                         index.total_bytes = index.total_bytes.saturating_sub(size);
                     } else {
                         removed_ok = false;
                     }
                 }
                 Some((_, Some(cur_loc), _)) => {
-                    index.entries.remove(key);
+                    index.remove_entry(key);
                     if let Some(seg) = index.segments.segments.get_mut(&cur_loc.seg_id) {
                         seg.live_keys.remove(key);
                     }
@@ -3804,7 +3906,7 @@ impl ColdCacheManager {
         match self.shared.root.stat_identity_result(&name) {
             Ok((cur, EntryKind::Regular)) if cur == expected => {
                 if entry_gone(self.shared.root.unlink(&name)) {
-                    if let Some(entry) = index.entries.remove(key) {
+                    if let Some(entry) = index.remove_entry(key) {
                         index.total_bytes = index.total_bytes.saturating_sub(entry.size);
                     }
                     RemoveIdentityOutcome::Removed
@@ -3814,7 +3916,7 @@ impl ColdCacheManager {
             }
             Ok(_) => RemoveIdentityOutcome::AlreadyGoneOrReplaced,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(entry) = index.entries.remove(key) {
+                if let Some(entry) = index.remove_entry(key) {
                     index.total_bytes = index.total_bytes.saturating_sub(entry.size);
                 }
                 RemoveIdentityOutcome::AlreadyGoneOrReplaced
@@ -4304,7 +4406,7 @@ impl ColdCacheManager {
                 .get(&key)
                 .is_some_and(|entry| entry.segment == Some(loc))
         {
-            index.entries.remove(&key);
+            index.remove_entry(&key);
             let reclaimed = index
                 .segments
                 .remove_live_key_and_reap_dead(loc.seg_id, &key, |seg| {
@@ -5871,7 +5973,7 @@ fn persist_with_checked(
                             .entries
                             .get(&key)
                             .is_some_and(|entry| entry.file_name == destination)
-                        && let Some(entry) = index.entries.remove(&key)
+                        && let Some(entry) = index.remove_entry(&key)
                     {
                         index.total_bytes = index.total_bytes.saturating_sub(entry.size);
                     }
@@ -5885,7 +5987,7 @@ fn persist_with_checked(
                         .entries
                         .get(&key)
                         .is_some_and(|entry| entry.file_name == destination)
-                        && let Some(entry) = index.entries.remove(&key)
+                        && let Some(entry) = index.remove_entry(&key)
                     {
                         index.total_bytes = index.total_bytes.saturating_sub(entry.size);
                     }
@@ -5919,7 +6021,7 @@ fn persist_with_checked(
         if let Ok(mut log) = shared.commit_log.lock() {
             log.push(key);
         }
-        if let Some(old) = index.entries.insert(
+        if let Some(old) = index.insert_entry(
             key,
             IndexEntry {
                 group,
@@ -6643,7 +6745,7 @@ fn commit_synced_temp(
     if let Ok(mut log) = shared.commit_log.lock() {
         log.push(key);
     }
-    if let Some(old) = index.entries.insert(
+    if let Some(old) = index.insert_entry(
         key,
         IndexEntry {
             group,
@@ -7311,7 +7413,7 @@ fn abandon_unlinked_active_segment(index: &mut CacheIndex, seg_id: u64) {
                 .get(key)
                 .is_some_and(|e| e.segment.is_some_and(|loc| loc.seg_id == seg_id))
             {
-                index.entries.remove(key);
+                index.remove_entry(key);
             }
         }
         index.segments.on_segment_removed(seg_id);
@@ -7861,7 +7963,7 @@ fn reclaim_segment_cycle(
                         .get(key)
                         .is_some_and(|e| e.segment.is_some_and(|loc| loc.seg_id == member.id))
                     {
-                        index.entries.remove(key);
+                        index.remove_entry(key);
                         removed_live += 1;
                     }
                 }
@@ -8365,7 +8467,7 @@ fn persist_segment_batch(
                 payload_len: rec.payload_len,
                 slot_bytes: rec.slot_bytes,
             };
-            let old = index.entries.insert(
+            let old = index.insert_entry(
                 rec.key,
                 IndexEntry {
                     group: ColdGroup::Kv,
@@ -9327,7 +9429,9 @@ fn clear_key(
         unclearable.insert(key);
         return false;
     }
-    let removed = index.entries.remove(&key);
+    #[cfg(any(test, feature = "test-hooks"))]
+    shared.run_after_unlink_before_deindex_hook();
+    let removed = index.remove_entry(&key);
     if let Some(entry) = &removed {
         index.total_bytes = index.total_bytes.saturating_sub(entry.size);
     }
@@ -9440,6 +9544,8 @@ fn clear_segment(
         unclearable_segs.insert(seg_id);
         return false;
     }
+    #[cfg(any(test, feature = "test-hooks"))]
+    shared.run_after_unlink_before_deindex_hook();
     let removed_seg = index.segments.segments.remove(&seg_id);
     if index.segments.active_seg_id == Some(seg_id) {
         index.segments.active_seg_id = None;
@@ -9455,7 +9561,7 @@ fn clear_segment(
                 .get(key)
                 .is_some_and(|e| e.segment.is_some_and(|loc| loc.seg_id == seg_id))
             {
-                index.entries.remove(key);
+                index.remove_entry(key);
                 removed_live += 1;
             }
         }
@@ -9719,7 +9825,7 @@ fn prune_failed_load_outcome(
             .entries
             .get(&key)
             .is_some_and(|entry| entry.file_name == name)
-        && let Some(entry) = index.entries.remove(&key)
+        && let Some(entry) = index.remove_entry(&key)
     {
         index.total_bytes = index.total_bytes.saturating_sub(entry.size);
     }
@@ -11390,7 +11496,7 @@ mod write_decomposition_bench {
                 .root
                 .rename(&temp, &destination)
                 .map_err(|e| format!("commit cold-cache file: {e}"))?;
-            if let Some(old) = index.entries.insert(
+            if let Some(old) = index.insert_entry(
                 key,
                 IndexEntry {
                     group,
@@ -13475,6 +13581,150 @@ mod tests {
         let stats = manager.stats();
         assert_eq!(stats.hits, 0, "contains must not count as a hit");
         assert_eq!(stats.misses, 0, "contains must not count as a miss");
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn removal_epoch_starts_at_zero_ignores_inserts_and_bumps_on_remove_and_evict() {
+        let root = temp_root("removal-epoch");
+        let manager = ColdCacheManager::open_at(root.clone(), GIB, 0, 4).unwrap();
+        let fp = fingerprint();
+        let k1 = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &[1, 2, 3, 4], &[], 0, 0);
+        let k2 = ColdCacheKey::chain(ColdGroup::Kv, fp, Some(k1), &[5, 6, 7, 8], &[], 0, 1);
+
+        assert_eq!(manager.removal_epoch(), Some(0));
+        assert!(manager.enqueue(block(k1)).unwrap());
+        assert!(manager.enqueue(block(k2)).unwrap());
+        assert!(manager.drain(Duration::from_secs(5)));
+        assert_eq!(
+            manager.removal_epoch(),
+            Some(0),
+            "pure inserts of new keys must not advance removal_epoch"
+        );
+
+        assert!(manager.remove(&k1));
+        assert_eq!(
+            manager.removal_epoch(),
+            Some(1),
+            "removing an indexed key must advance removal_epoch"
+        );
+        assert!(!manager.remove(&k1));
+        assert_eq!(
+            manager.removal_epoch(),
+            Some(1),
+            "removing an absent key must not advance removal_epoch"
+        );
+
+        let one_block_bytes = manager.total_bytes();
+        assert!(one_block_bytes > 0);
+        drop(manager);
+        let _ = fs::remove_dir_all(&root);
+
+        // Tight quota: inserting a second block evicts the first and bumps removal_epoch.
+        let evict_root = temp_root("removal-epoch-evict");
+        let evict_mgr =
+            ColdCacheManager::open_at(evict_root.clone(), one_block_bytes, 0, 4).unwrap();
+        assert_eq!(evict_mgr.removal_epoch(), Some(0));
+        assert!(evict_mgr.enqueue(block(k1)).unwrap());
+        assert!(evict_mgr.drain(Duration::from_secs(5)));
+        assert!(evict_mgr.contains(&k1));
+        assert_eq!(evict_mgr.removal_epoch(), Some(0));
+
+        assert!(evict_mgr.enqueue(block(k2)).unwrap());
+        assert!(evict_mgr.drain(Duration::from_secs(5)));
+        assert!(!evict_mgr.contains(&k1));
+        assert!(evict_mgr.contains(&k2));
+        assert!(
+            evict_mgr.removal_epoch().is_some_and(|e| e >= 1),
+            "quota eviction must advance removal_epoch"
+        );
+        drop(evict_mgr);
+        let _ = fs::remove_dir_all(evict_root);
+    }
+
+    #[test]
+    fn contains_all_groups_checks_every_group_and_tracks_removal_epoch() {
+        let root = temp_root("contains-all-groups");
+        let manager = ColdCacheManager::open_at(root.clone(), GIB, 0, 4).unwrap();
+        let fp = fingerprint();
+        let state_key =
+            ColdCacheKey::chain(ColdGroup::DFlash2State, fp, None, &[1, 2, 3, 4], &[], 0, 0);
+        let kv1 = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &[1, 2, 3, 4], &[], 0, 0);
+        let kv2 = ColdCacheKey::chain(ColdGroup::Kv, fp, Some(kv1), &[5, 6, 7, 8], &[], 0, 1);
+        let draft_key =
+            ColdCacheKey::chain(ColdGroup::HybridDraft, fp, None, &[1, 2, 3, 4], &[], 0, 0);
+        let missing_key =
+            ColdCacheKey::chain(ColdGroup::Kv, fp, Some(kv2), &[9, 10, 11, 12], &[], 0, 2);
+
+        let (tx, rx) = mpsc::channel();
+        manager
+            .enqueue_state(state_object(state_key, vec![16]), MakeRoom::Evict, tx)
+            .unwrap();
+        assert!(matches!(
+            landed(&rx),
+            Landed::State { key, ok: true, .. } if key == state_key
+        ));
+        assert!(manager.enqueue(block(kv1)).unwrap());
+        assert!(manager.enqueue(block(kv2)).unwrap());
+        assert!(
+            manager
+                .enqueue_sidecar(sidecar(draft_key, ColdGroup::HybridDraft))
+                .unwrap()
+        );
+        assert!(manager.drain(Duration::from_secs(5)));
+
+        assert_eq!(
+            manager.contains_all_groups(&[
+                (ColdGroup::DFlash2State, &[state_key][..]),
+                (ColdGroup::Kv, &[kv1, kv2][..]),
+                (ColdGroup::HybridDraft, &[draft_key][..]),
+            ]),
+            Some((true, 0))
+        );
+        assert_eq!(
+            manager.contains_all_groups(&[
+                (ColdGroup::DFlash2State, &[state_key][..]),
+                (ColdGroup::Kv, &[kv1, kv2][..]),
+                (ColdGroup::HybridDraft, &[][..]),
+            ]),
+            Some((true, 0))
+        );
+        // Wrong group must fail even though the key exists in another group.
+        assert_eq!(
+            manager.contains_all_groups(&[
+                (ColdGroup::DFlash2State, &[state_key][..]),
+                (ColdGroup::Kv, &[draft_key][..]),
+            ]),
+            Some((false, 0))
+        );
+        assert_eq!(
+            manager.contains_all_groups(&[
+                (ColdGroup::DFlash2State, &[state_key][..]),
+                (ColdGroup::Kv, &[kv1, kv2, missing_key][..]),
+            ]),
+            Some((false, 0))
+        );
+
+        assert!(manager.remove(&kv2));
+        assert_eq!(manager.removal_epoch(), Some(1));
+        assert_eq!(
+            manager.contains_all_groups(&[
+                (ColdGroup::DFlash2State, &[state_key][..]),
+                (ColdGroup::Kv, &[kv1, kv2][..]),
+                (ColdGroup::HybridDraft, &[draft_key][..]),
+            ]),
+            Some((false, 1))
+        );
+        assert_eq!(
+            manager.contains_all_groups(&[
+                (ColdGroup::DFlash2State, &[state_key][..]),
+                (ColdGroup::Kv, &[kv1][..]),
+                (ColdGroup::HybridDraft, &[draft_key][..]),
+            ]),
+            Some((true, 1))
+        );
+
         drop(manager);
         let _ = fs::remove_dir_all(root);
     }
