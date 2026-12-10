@@ -1118,7 +1118,7 @@ describe('assertMetallibIntegrity', () => {
     expect(() => assertMetallibIntegrity(prevPin, { path: 'x', minBytes: 1 })).toThrow(
       /missing expected kernel\(s\) sdpa_split_reduce/,
     );
-    // Even with the new base marker added, missing the new NAX pin markers fails.
+    // Even with the new base markers added, missing the new NAX pin markers fails.
     const prevNax = metallibWith([
       ...BASE_KERNEL_MARKERS,
       'affine_qmv_wide',
@@ -1130,7 +1130,47 @@ describe('assertMetallibIntegrity', () => {
       'steel_attention_dsplit_',
     ]);
     expect(() => assertMetallibIntegrity(prevNax, { path: 'x', minBytes: 1 })).toThrow(
-      /missing NAX kernel\(s\) affine_qmv_nax, affine_qmm_t_int_nax/,
+      /missing NAX kernel\(s\) affine_qmv_nax, affine_qmm_t_int_nax, nvfp4_qmv_nax_bfloat16_t_gs_16_b_4_hgs_1_wk_8_bn_32/,
+    );
+  });
+
+  it('rejects the previous 58072fb83 pin inventory', () => {
+    const prev580 = metallibWith([
+      'steel_attention',
+      'sdpa_vector',
+      'sdpa_blocked_scale_copy',
+      'seq_gated_delta',
+      'sdpa_split_reduce',
+      'affine_qmv_wide',
+      'steel_gemm_segmented_nax',
+      'steel_attention_dsplit',
+      'steel_gemm_thin_nax',
+      'affine_qmv_nax',
+      'affine_qmm_t_int_nax',
+      'steel_gemm_fused_nax_',
+      'affine_qmm_t_nax_',
+      'steel_attention_dsplit_',
+      'affine_qmv_nax_',
+    ]);
+    expect(() => assertMetallibIntegrity(prev580, { path: 'x', minBytes: 1 })).toThrow(
+      /missing expected kernel\(s\) gemv_wide_float32_nv2_kl16, sdpa_vjp_reduce_add_float_float16_t, affine_qmv_wide_bfloat16_t_gs_64_b_4_hgs_0_nv_2_kl_8_batch_0/,
+    );
+    // Even with the new base markers added, missing the 91b1276ea _hgs_1 NAX marker fails.
+    const prev580Nax = metallibWith([
+      ...BASE_KERNEL_MARKERS,
+      'affine_qmv_wide',
+      'steel_gemm_segmented_nax',
+      'steel_attention_dsplit',
+      'steel_gemm_thin_nax',
+      'affine_qmv_nax',
+      'affine_qmm_t_int_nax',
+      'steel_gemm_fused_nax_',
+      'affine_qmm_t_nax_',
+      'steel_attention_dsplit_',
+      'affine_qmv_nax_',
+    ]);
+    expect(() => assertMetallibIntegrity(prev580Nax, { path: 'x', minBytes: 1 })).toThrow(
+      /missing NAX kernel\(s\) nvfp4_qmv_nax_bfloat16_t_gs_16_b_4_hgs_1_wk_8_bn_32/,
     );
   });
 
