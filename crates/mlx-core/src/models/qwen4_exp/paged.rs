@@ -5027,6 +5027,7 @@ impl HybridSchedulerBackend for Inner {
         self.decoder.supports_lm_head_greedy()
     }
     fn run_scheduled_decode_greedy(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
+        let _ = super::weights::maybe_release_pinned_ple_on_critical_pressure();
         let tokens = self.in_decode_pass(|inner| inner.decode_step_rows_greedy(rows))?;
         if !cfg!(any(test, feature = "test-hooks"))
             && crate::accelerator::host_has_metal()
@@ -6285,6 +6286,7 @@ impl HybridSchedulerBackend for Inner {
         }
     }
     fn run_paged_decode_step_batched(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
+        let _ = super::weights::maybe_release_pinned_ple_on_critical_pressure();
         let logits = self.in_decode_pass(|inner| inner.decode_step_rows(rows))?;
         // On live Metal and CUDA fast mode while a turn is open, skip
         // synchronous `top_up_disk` (which triggers `PoolBlocks::begin` GPU
@@ -6424,6 +6426,7 @@ impl HybridSchedulerBackend for Inner {
         );
     }
     fn step_executor(&mut self) -> Self::StepExecutor<'_> {
+        let _ = super::weights::maybe_release_pinned_ple_on_critical_pressure();
         HybridStepExecutor::new(self)
     }
 }

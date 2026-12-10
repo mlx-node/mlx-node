@@ -67,6 +67,84 @@ pub fn ple_pin_forced() -> bool {
     }
 }
 
+/// Throttled critical host-memory-pressure check that auto-releases any
+/// releasable host-pinned GGUF PLE tables (`0` on non-Unix or when unpinned).
+#[inline]
+pub fn maybe_release_pinned_ple_on_critical_pressure() -> u64 {
+    #[cfg(unix)]
+    {
+        ple_pool::maybe_release_pinned_ple_on_critical_pressure()
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+/// Monotonic residency transition epoch for host-pinned GGUF PLE reservations
+/// (`0` on non-Unix).
+#[inline]
+pub fn pinned_ple_residency_epoch() -> u64 {
+    #[cfg(unix)]
+    {
+        ple_pool::pinned_ple_residency_epoch()
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+/// Monotonic accounting release epoch bumped only after a host-pinned GGUF PLE
+/// reservation finishes unregistering from `CacheLimitCoordinator` and
+/// decrementing `total_pinned_ple_bytes()` (`0` on non-Unix).
+#[inline]
+pub fn pinned_ple_reclamation_epoch() -> u64 {
+    #[cfg(unix)]
+    {
+        ple_pool::pinned_ple_reclamation_epoch()
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+/// Number of cleared host-pinned GGUF PLE slots across the process whose final
+/// `Arc<PinnedPleTable>` has not yet finished dropping and unregistering its
+/// reservation (`0` on non-Unix).
+#[inline]
+pub fn pending_ple_reclamations() -> usize {
+    #[cfg(unix)]
+    {
+        ple_pool::pending_ple_reclamations()
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+/// Wait up to `timeout` for [`pinned_ple_reclamation_epoch()`] to advance past
+/// `since_epoch` while at least one host-pinned GGUF PLE reclamation is
+/// pending across the process.
+///
+/// Returns `since_epoch` immediately on non-Unix, or the latest reclamation
+/// epoch as soon as any pending reclamation completes, no reclamations remain
+/// pending, or `timeout` elapses.
+#[inline]
+pub fn wait_for_ple_reclamation_advance(since_epoch: u64, timeout: std::time::Duration) -> u64 {
+    #[cfg(unix)]
+    {
+        ple_pool::wait_for_ple_reclamation_advance(since_epoch, timeout)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = timeout;
+        since_epoch
+    }
+}
+
 /// Pre-admitted, pre-reserved host-RAM GGUF PLE pin handle returned by
 /// [`Store::prepare_gguf_ple_pin`] and consumed by
 /// [`Store::finish_gguf_ple_pin`].
@@ -93,6 +171,8 @@ pub struct PreparedGgufPlePin {
     file: Arc<File>,
     #[cfg(unix)]
     reservation: ple_pool::PinnedPleReservation,
+    #[cfg(unix)]
+    releasable: bool,
     #[cfg(unix)]
     started: std::time::Instant,
     #[cfg(not(unix))]
@@ -1460,11 +1540,17 @@ pub struct Store {
     /// Persistent parallel `pread` + NEON worker pool for async PLE decoding.
     #[cfg(unix)]
     ple_pool: Option<Arc<ple_pool::PlePool>>,
-    /// Host-pinned contiguous raw quantized GGUF PLE table (`per_layer_token_embd.weight`)
-    /// when enabled by host RAM headroom (`>= 96 GiB` + `>= 24 GiB` safety margin)
-    /// or `MLX_QWEN4_PLE_PIN=1`.
+    /// True when `self.ple_pool` was constructed with a `0 MiB` `PleRowCache`
+    /// while a pinned PLE table was active; triggers lazy rebuild with
+    /// `default_ple_cache_mb()` if `self.pinned_ple` is later auto-released
+    /// under critical host memory pressure.
     #[cfg(unix)]
-    pub(super) pinned_ple: Option<Arc<ple_pool::PinnedPleTable>>,
+    ple_pool_for_pinned: bool,
+    /// Shared slot holding the host-pinned contiguous raw quantized GGUF PLE
+    /// table (`per_layer_token_embd.weight`) when enabled by host RAM headroom
+    /// (`>= 96 GiB` + `>= 24 GiB` safety margin) or `MLX_QWEN4_PLE_PIN=1`.
+    #[cfg(unix)]
+    pub(super) pinned_ple: Arc<ple_pool::PinnedPleSlot>,
     /// Monotonic generation tag for replaceable background PLE prefetch jobs.
     #[cfg(unix)]
     ple_prefetch_gen: u64,
@@ -1704,7 +1790,10 @@ impl Store {
         #[cfg(unix)]
         {
             let pinned_bytes = self.pinned_ple_unified_bytes();
-            if pinned_bytes > 0 && ple_pool::ple_pin_env_override() != Some(true) {
+            if pinned_bytes > 0
+                && self.pinned_ple.is_releasable()
+                && ple_pool::ple_pin_env_override() != Some(true)
+            {
                 let pools = crate::cache_limit::coordinator().registered_pool_bytes();
                 // On unified memory, `self_active_and_pool_bytes()` already
                 // includes every live/in-flight pinned PLE reservation via
@@ -1897,7 +1986,9 @@ impl Store {
             #[cfg(unix)]
             ple_pool: None,
             #[cfg(unix)]
-            pinned_ple: self.pinned_ple.clone(),
+            ple_pool_for_pinned: false,
+            #[cfg(unix)]
+            pinned_ple: Arc::clone(&self.pinned_ple),
             #[cfg(unix)]
             ple_prefetch_gen: 0,
             rows: None,
@@ -1973,12 +2064,18 @@ impl Store {
         Ok(file)
     }
 
+    #[cfg(unix)]
+    #[inline]
+    pub(super) fn has_pinned_ple(&self) -> bool {
+        self.pinned_ple.is_pinned()
+    }
+
     /// Total host RAM bytes occupied by a pinned raw quantized GGUF PLE table
     /// (`0` when PLE is served via `PlePool` / `pread` or on non-Unix).
     pub fn pinned_ple_bytes(&self) -> usize {
         #[cfg(unix)]
         {
-            self.pinned_ple.as_ref().map_or(0, |p| p.bytes())
+            self.pinned_ple.bytes()
         }
         #[cfg(not(unix))]
         {
@@ -1999,12 +2096,11 @@ impl Store {
 
     #[cfg(unix)]
     fn clear_pinned_ple(&mut self) -> Option<usize> {
-        let pinned = self.pinned_ple.take()?;
-        let bytes = pinned.bytes();
-        drop(pinned);
+        let bytes = self.pinned_ple.clear()?;
         // Reset `ple_pool` so any 0-MiB pool created while pinned is lazily
         // rebuilt with `default_ple_cache_mb()` on the next `pread` lookup.
         self.ple_pool = None;
+        self.ple_pool_for_pinned = false;
         Some(bytes)
     }
 
@@ -2014,7 +2110,9 @@ impl Store {
     pub fn has_releasable_pinned_ple(&self) -> bool {
         #[cfg(unix)]
         {
-            self.pinned_ple_unified_bytes() > 0 && ple_pool::ple_pin_env_override() != Some(true)
+            self.pinned_ple_unified_bytes() > 0
+                && self.pinned_ple.is_releasable()
+                && ple_pool::ple_pin_env_override() != Some(true)
         }
         #[cfg(not(unix))]
         {
@@ -2037,6 +2135,31 @@ impl Store {
                 return true;
             }
             false
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    /// Block until any in-flight clear or critical-pressure release on this
+    /// store's pinned PLE slot has finished dropping its `PinnedPleTable` and
+    /// unregistering its `CacheLimitCoordinator` reservation.
+    #[inline]
+    pub fn wait_for_pending_ple_release(&self) {
+        #[cfg(unix)]
+        {
+            self.pinned_ple.wait_for_pending_release();
+        }
+    }
+
+    /// Arm background and turn-path critical memory pressure auto-release for
+    /// this store's releasable host-pinned GGUF PLE slot, running one immediate
+    /// pressure check so an already-critical host releases right after load.
+    pub fn arm_pinned_ple_pressure_release(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.pinned_ple.arm_pressure_release()
         }
         #[cfg(not(unix))]
         {
@@ -2086,7 +2209,7 @@ impl Store {
     pub fn gguf_ple_pin_candidate_bytes(&self) -> u64 {
         #[cfg(unix)]
         {
-            if self.pinned_ple.is_some() || ple_pool::ple_pin_env_override() == Some(false) {
+            if self.has_pinned_ple() || ple_pool::ple_pin_env_override() == Some(false) {
                 return 0;
             }
             let Some((_, _, _, _, row_bytes, total_rows)) = self.gguf_ple_pin_descriptor() else {
@@ -2108,7 +2231,7 @@ impl Store {
     pub fn can_pin_gguf_ple(&self, ceiling_override_unified: Option<u64>) -> bool {
         #[cfg(unix)]
         {
-            if self.pinned_ple.is_some() {
+            if self.has_pinned_ple() {
                 return false;
             }
             let env_override = ple_pool::ple_pin_env_override();
@@ -2247,6 +2370,7 @@ impl Store {
                     return None;
                 }
             };
+            let releasable = ple_pool::ple_pin_env_override() != Some(true);
             let reservation = ple_pool::reserve_pinned_ple(ple_bytes);
             Some(PreparedGgufPlePin {
                 path,
@@ -2257,6 +2381,7 @@ impl Store {
                 total_rows,
                 file,
                 reservation,
+                releasable,
                 started,
             })
         }
@@ -2269,13 +2394,16 @@ impl Store {
 
     /// Allocate and sequentially read the raw quantized GGUF PLE table for a
     /// pre-reserved [`PreparedGgufPlePin`] handle, then re-verify
-    /// `FileIdentityGuard` and install `self.pinned_ple`. Safe to invoke
+    /// `FileIdentityGuard` and install `self.pinned_ple` **unarmed** (not yet
+    /// registered for asynchronous critical-pressure auto-release so callers
+    /// such as `Qwen4ExpModel::load` can settle post-pin memory planning before
+    /// invoking [`Self::arm_pinned_ple_pressure_release`]). Safe to invoke
     /// OUTSIDE `pool_growth_lock()`. On any error, `prepared` drops and
     /// releases its reservation cleanly.
     pub fn finish_gguf_ple_pin(&mut self, prepared: PreparedGgufPlePin) -> bool {
         #[cfg(unix)]
         {
-            if self.pinned_ple.is_some() {
+            if self.has_pinned_ple() {
                 return false;
             }
             let PreparedGgufPlePin {
@@ -2287,6 +2415,7 @@ impl Store {
                 total_rows,
                 file,
                 reservation,
+                releasable,
                 started,
             } = prepared;
             let ple_bytes = reservation.bytes();
@@ -2315,10 +2444,12 @@ impl Store {
                     }
                     let bytes = pinned.bytes();
                     self.count_bytes_read(bytes as u64);
-                    self.pinned_ple = Some(Arc::new(pinned));
+                    self.pinned_ple
+                        .install_unarmed(Arc::new(pinned), releasable);
                     // Drop any pre-existing `PleRowCache`-backed pool so a
                     // subsequent >64-row pinned batch builds a 0-MiB worker pool.
                     self.ple_pool = None;
+                    self.ple_pool_for_pinned = false;
                     tracing::info!(
                         target: "mlx_core::qwen4_exp",
                         pinned_mib = bytes / (1 << 20),
@@ -2350,14 +2481,20 @@ impl Store {
     }
 
     /// Check host RAM / ceiling headroom (via [`Self::can_pin_gguf_ple`]) and,
-    /// if admitted, sequentially load and pin the raw quantized GGUF PLE table
-    /// in host RAM. Returns `true` if a table was newly pinned.
+    /// if admitted, sequentially load, pin, and arm critical-pressure
+    /// auto-release for the raw quantized GGUF PLE table in host RAM. Returns
+    /// `true` if the table remains pinned afterwards.
     pub fn maybe_pin_gguf_ple_with_ceiling(
         &mut self,
         ceiling_override_unified: Option<u64>,
     ) -> bool {
-        self.prepare_gguf_ple_pin(ceiling_override_unified)
-            .is_some_and(|prepared| self.finish_gguf_ple_pin(prepared))
+        let pinned = self
+            .prepare_gguf_ple_pin(ceiling_override_unified)
+            .is_some_and(|prepared| self.finish_gguf_ple_pin(prepared));
+        if pinned {
+            self.arm_pinned_ple_pressure_release();
+        }
+        pinned && self.pinned_ple_bytes() > 0
     }
 
     /// Unconditionally host-pin `per_layer_token_embd.weight` for unit tests
@@ -2365,6 +2502,13 @@ impl Store {
     /// `Ok(false)` if this store has no eligible mapped inline GGUF PLE table.
     #[cfg(all(unix, any(test, feature = "test-hooks")))]
     pub fn pin_gguf_ple_for_test(&mut self) -> Result<bool> {
+        self.pin_gguf_ple_with_releasable_for_test(ple_pool::ple_pin_env_override() != Some(true))
+    }
+
+    /// Unconditionally host-pin `per_layer_token_embd.weight` for unit tests
+    /// with an explicit `releasable` flag (`false` simulates `MLX_QWEN4_PLE_PIN=1`).
+    #[cfg(all(unix, any(test, feature = "test-hooks")))]
+    pub fn pin_gguf_ple_with_releasable_for_test(&mut self, releasable: bool) -> Result<bool> {
         let Some((path, table_offset, format, width, row_bytes, total_rows)) =
             self.gguf_ple_pin_descriptor()
         else {
@@ -2383,7 +2527,9 @@ impl Store {
         .map_err(err)?;
         self.ple_file_for(&path)?;
         self.count_bytes_read(pinned.bytes() as u64);
-        self.pinned_ple = Some(Arc::new(pinned));
+        self.pinned_ple.install(Arc::new(pinned), releasable);
+        self.ple_pool = None;
+        self.ple_pool_for_pinned = false;
         Ok(true)
     }
 
@@ -2394,8 +2540,30 @@ impl Store {
         let _ = self.maybe_pin_gguf_ple_with_ceiling(None);
     }
 
+    /// Test helper: inspect this store's `PlePool` row-cache capacity in rows
+    /// (lazily creating or rebuilding `ple_pool()` as needed).
+    #[cfg(all(unix, any(test, feature = "test-hooks")))]
+    pub fn ple_pool_row_cache_capacity_for_test(&mut self) -> Result<usize> {
+        Ok(self.ple_pool()?.row_cache_capacity_rows())
+    }
+
+    /// Test helper: clone the store's currently pinned [`ple_pool::PinnedPleTable`]
+    /// to simulate an in-flight reader during critical-pressure auto-release.
+    #[cfg(all(unix, any(test, feature = "test-hooks")))]
+    pub fn pinned_ple_table_for_test(&self) -> Option<Arc<ple_pool::PinnedPleTable>> {
+        self.pinned_ple.get()
+    }
+
     #[cfg(unix)]
-    fn ple_pool(&mut self) -> Result<Arc<ple_pool::PlePool>> {
+    pub(super) fn ple_pool(&mut self) -> Result<Arc<ple_pool::PlePool>> {
+        let pinned_now = self.has_pinned_ple();
+        if self.ple_pool.is_some() && self.ple_pool_for_pinned && !pinned_now {
+            // `PinnedPleSlot` was auto-released under critical memory pressure:
+            // drop the 0-MiB pinned-mode pool so it rebuilds below with
+            // `default_ple_cache_mb()` instead of staying stuck with no row cache.
+            self.ple_pool = None;
+            self.ple_pool_for_pinned = false;
+        }
         if let Some(pool) = &self.ple_pool {
             return Ok(Arc::clone(pool));
         }
@@ -2408,7 +2576,7 @@ impl Store {
         } else {
             0
         };
-        let cache_mb = if self.pinned_ple.is_some() {
+        let cache_mb = if pinned_now {
             0
         } else {
             ple_pool::default_ple_cache_mb()
@@ -2427,6 +2595,7 @@ impl Store {
             Err(spawn_err) => return Err(err(spawn_err)),
         };
         self.ple_pool = Some(Arc::clone(&pool));
+        self.ple_pool_for_pinned = pinned_now;
         Ok(pool)
     }
 
@@ -2705,7 +2874,9 @@ impl Store {
             #[cfg(unix)]
             ple_pool: None,
             #[cfg(unix)]
-            pinned_ple: None,
+            ple_pool_for_pinned: false,
+            #[cfg(unix)]
+            pinned_ple: ple_pool::PinnedPleSlot::new_empty(),
             #[cfg(unix)]
             ple_prefetch_gen: 0,
             rows: None,

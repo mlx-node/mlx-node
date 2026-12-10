@@ -9,7 +9,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, unlinkSync } from 'node:fs';
 import { realpath, rm } from 'node:fs/promises';
-import { homedir, userInfo } from 'node:os';
+import { homedir, totalmem, userInfo } from 'node:os';
 import { basename, join } from 'node:path';
 
 import { compareReleaseTags, MLX_AGENT_MIN_RELEASE, type AgentInstallProbe } from '@mlx-node/agent/binary';
@@ -29,6 +29,7 @@ import {
   type UpdateLine,
 } from '../../agent-sessions/transcript.js';
 import type { TranscriptEntry } from '../../agent-sessions/types.js';
+import type { RuntimeLive } from '../../live.js';
 import type { LoginsSource } from '../../onepassword/agent-logins.js';
 import {
   ACP_TIMEOUTS,
@@ -192,6 +193,13 @@ import {
 import { chatAgentEnv, workAgentEnv } from './env.js';
 import { checkSession, selfCheck, type GuardResult } from './guard.js';
 import { liveFilter } from './live-filter.js';
+import {
+  AgentMemoryGuard,
+  isFreshHeartbeat,
+  readLocalLiveWithTimeout,
+  type AgentMemoryGuardOptions,
+} from './memory-guard.js';
+import { computeAgentMemoryBudget } from './memory-limit.js';
 import {
   match as neverMatch,
   NEVER_PER_TURN_MAX,
@@ -771,6 +779,13 @@ export interface AgentHostOptions {
   login?: string;
   /** Work: real paths of the folders the Work folder rule refuses (app and agent data). */
   refused?: readonly string[];
+  /** Work: reads local-only inference telemetry (never remote-engine) for memory budgeting and watchdog checks. */
+  readLocalLive?: () => Promise<RuntimeLive | null>;
+  /**
+   * Work: subprocess memory watchdog (enabled by default in Work mode when `proc.pid` is present). Pass `false` to
+   * disable or a factory function to inject a custom instance in tests.
+   */
+  memoryGuard?: boolean | ((options: AgentMemoryGuardOptions) => AgentMemoryGuard);
   username?: string;
   now?: () => number;
   spawn?: SpawnAgent;
@@ -1184,6 +1199,8 @@ interface Running {
    * serve later ({@link AgentHost.servedSince}): never the token or the url.
    */
   catalog: ReadonlyMap<string, ModelFacts>;
+  /** Work: subprocess memory watchdog attached to this process; null for Chat or when disabled/no pid. */
+  memoryGuard: AgentMemoryGuard | null;
 }
 
 export interface CreateInput {
@@ -1840,6 +1857,7 @@ export class AgentHost {
     const record: DeleteRecord = { phase: loaded ? 'removing' : 'opening' };
     session.deleting.set(scheduleId, record);
     this.clearIdle();
+    this.syncMemoryGuardActive();
     this.activityNow(session);
     try {
       await this.prepared(load);
@@ -1951,6 +1969,7 @@ export class AgentHost {
     await this.prepared(input);
     const create: CreateRecord = { create: true };
     this.creates.add(create);
+    this.syncMemoryGuardActive();
     try {
       return await this.createOn(input, await this.ensureRunning(create, true, input.modelId));
     } finally {
@@ -2072,6 +2091,7 @@ export class AgentHost {
     // The agent drops a recap it is writing when a typed prompt comes.
     if (session.recap !== null) this.endRecap(session, session.recap, 'cancelled');
     this.clearIdle();
+    this.syncMemoryGuardActive();
     this.emitTurn(session);
     this.emitState();
     const meta: PromptMeta | undefined =
@@ -2966,6 +2986,7 @@ export class AgentHost {
     const op: OpRecord = { kind: 'compact', sent: false, stopping: false };
     session.op = op;
     this.clearIdle();
+    this.syncMemoryGuardActive();
     session.compaction = {
       phase: 'running',
       startedAt: this.now(),
@@ -3006,6 +3027,7 @@ export class AgentHost {
     const op: OpRecord = { kind: 'rewind', sent: false, stopping: false };
     session.op = op;
     this.clearIdle();
+    this.syncMemoryGuardActive();
     this.emitState();
     const done = this.runRewind(session, op, load, input).then((end) => {
       if (session.op === op) session.op = null;
@@ -3082,6 +3104,7 @@ export class AgentHost {
     const op: OpRecord = { kind: 'fork', sent: false, stopping: false };
     session.op = op;
     this.clearIdle();
+    this.syncMemoryGuardActive();
     this.emitState();
     try {
       await this.prepared(load);
@@ -3146,6 +3169,7 @@ export class AgentHost {
     const wait: RecapWait = { startedAt: this.now(), timer: null, settle };
     session.recap = wait;
     this.clearIdle();
+    this.syncMemoryGuardActive();
     this.opts.listener?.onRecap?.(session.id, { startedAt: wait.startedAt });
     void this.runRecap(session, wait, load);
     return { done };
@@ -3364,6 +3388,8 @@ export class AgentHost {
   /** Control Panel exit: cancel every turn, then the stop ladder. The host takes no more work. */
   async close(): Promise<void> {
     this.closed = true;
+    this.running?.memoryGuard?.stop();
+    this.retiring?.memoryGuard?.stop();
     this.syncWebGuardFlag();
     this.clearIdle();
     this.watches?.clear();
@@ -3438,10 +3464,13 @@ export class AgentHost {
         running = await this.spawnOnce(attempt);
       }
       if (generation !== this.generation) {
+        running.memoryGuard?.stop();
         await running.process.stop(this.timings.stopEofMs, this.timings.stopTermMs);
         throw new AgentHostError('agent-crashed');
       }
       this.running = running;
+      running.memoryGuard?.setActive(this.isMemoryGuardActive());
+      running.memoryGuard?.start();
       this.state = 'ready';
       this.emitState();
       return running;
@@ -3477,6 +3506,8 @@ export class AgentHost {
       const appPaths = await appReadPdfPaths(this.opts.agentHome).catch(() => []);
       this.appWorkflow = appPaths.length === 0 ? null : { name: READ_PDF_WORKFLOW, paths: appPaths };
     }
+    const localLive = this.mode === 'work' ? await readLocalLiveWithTimeout(this.opts.readLocalLive) : null;
+    const nodeMaxOldSpaceMb = this.mode === 'work' ? computeInitialNodeMaxOldSpaceMb(localLive) : undefined;
     const env =
       this.mode === 'chat'
         ? chatAgentEnv({
@@ -3490,6 +3521,7 @@ export class AgentHost {
             agentHome: this.opts.agentHome,
             loginPath,
             claudeCode: this.opts.claudeCode?.() ?? true,
+            nodeMaxOldSpaceMb,
           });
     if (launch.env !== undefined) Object.assign(env, launch.env);
     // Never `$HOME`: the agent reads its process cwd as a project (its `.mcp.json` and its `.claude`, `.agents` and
@@ -3533,7 +3565,7 @@ export class AgentHost {
         throw new AgentHostError(endpoint.models.every(isDecisionModel) ? 'no-models' : 'inference-failed');
       }
       initialized = true;
-      return {
+      const running: Running = {
         process: proc,
         fingerprint,
         agentVersion: check.agentVersion,
@@ -3546,7 +3578,10 @@ export class AgentHost {
         catalog: new Map(
           endpoint.models.map((m) => [m.name, { format: m.format, variant: m.variant, path: m.path }] as const),
         ),
+        memoryGuard: null,
       };
+      running.memoryGuard = this.createMemoryGuard(running);
+      return running;
     } finally {
       if (this.launchingProcess === proc) this.launchingProcess = null;
     }
@@ -3574,9 +3609,15 @@ export class AgentHost {
   private onExit(proc: AgentProcess, exit: AgentExit): void {
     const protocolError = exit.protocolError;
     for (const waiter of this.exitWaiters) waiter(exit);
-    if (this.running?.process === proc) this.running = null;
-    else if (this.retiring?.process === proc) this.retiring = null;
-    else return;
+    let exited: Running | null = null;
+    if (this.running?.process === proc) {
+      exited = this.running;
+      this.running = null;
+    } else if (this.retiring?.process === proc) {
+      exited = this.retiring;
+      this.retiring = null;
+    } else return;
+    exited.memoryGuard?.stop();
     for (const folder of this.folders.values()) {
       folder.busy.clear();
       folder.gen += 1;
@@ -3659,9 +3700,11 @@ export class AgentHost {
   private async stopProcess(except?: Caller): Promise<void> {
     const running = this.running;
     if (running === null) {
+      this.retiring?.memoryGuard?.stop();
       if (this.retiring !== null) await this.retiring.process.exited;
       return;
     }
+    running.memoryGuard?.stop();
     this.running = null;
     this.retiring = running;
     for (const s of this.sessions.values()) {
@@ -3670,6 +3713,49 @@ export class AgentHost {
       this.closeInteractions(s, 'cancelled');
     }
     await running.process.stop(this.timings.stopEofMs, this.timings.stopTermMs);
+  }
+
+  private createMemoryGuard(running: Running): AgentMemoryGuard | null {
+    if (this.mode !== 'work' || this.opts.memoryGuard === false) return null;
+    const pid = running.process.pid;
+    if (pid === undefined || !Number.isInteger(pid) || pid <= 1) return null;
+    const options: AgentMemoryGuardOptions = {
+      rootPid: pid,
+      readLocalLive: this.opts.readLocalLive,
+      onAgentLimitExceeded: () => {
+        void this.killForMemoryLimit(running);
+      },
+    };
+    return typeof this.opts.memoryGuard === 'function' ? this.opts.memoryGuard(options) : new AgentMemoryGuard(options);
+  }
+
+  /** Stops a Work agent process whose own memory leaked past its budget, detaching it before SIGTERM/SIGKILL. */
+  private async killForMemoryLimit(running: Running): Promise<void> {
+    if (this.running !== running || this.closed) return;
+    running.memoryGuard?.stop();
+    this.running = null;
+    this.retiring = running;
+    for (const s of this.sessions.values()) {
+      if (s.turn !== null) s.turn.cancelled = true;
+      if (s.wake !== null) s.wake.cancelled = true;
+      this.closeInteractions(s, 'cancelled');
+    }
+    await running.process.kill(this.timings.stopTermMs);
+  }
+
+  private hasActiveHook(): boolean {
+    for (const s of this.sessions.values()) {
+      if (s.hookRun !== null) return true;
+    }
+    return false;
+  }
+
+  private isMemoryGuardActive(): boolean {
+    return this.hasWork() || this.hasActiveHook();
+  }
+
+  private syncMemoryGuardActive(): void {
+    this.running?.memoryGuard?.setActive(this.isMemoryGuardActive());
   }
 
   /** Stops the process of a launch in flight and waits until that launch settled. */
@@ -3725,6 +3811,7 @@ export class AgentHost {
 
   /** After a turn, a wake, a run, a helper, a command or a schedule ended: the stale restart, else the idle timer. */
   private idleStep(): void {
+    this.syncMemoryGuardActive();
     if (this.stale) this.restartIfIdle();
     else this.scheduleIdle();
   }
@@ -4775,6 +4862,7 @@ export class AgentHost {
   private endHookRun(session: HostSession): void {
     if (session.hookRun === null) return;
     session.hookRun = null;
+    this.syncMemoryGuardActive();
     this.opts.listener?.onHookRun?.(session.id, null);
   }
 
@@ -5143,6 +5231,7 @@ export class AgentHost {
         toolVerb: null,
       });
       this.clearIdle();
+      this.syncMemoryGuardActive();
       this.emitRuns(session);
       this.emitState();
       return;
@@ -5316,6 +5405,7 @@ export class AgentHost {
     if (run !== null) session.runWake = null;
     else if (session.runWake !== null) session.runWake.behind = false;
     this.clearIdle();
+    this.syncMemoryGuardActive();
     if (session.turn === null) this.emitTurn(session);
     this.emitState();
     // The report names the row by its `ts`: it reaches the page before the row, so the row never shows another title.
@@ -5555,6 +5645,7 @@ export class AgentHost {
         promptId: hookLine.promptId,
         agentMs: typeof agentMs === 'number' ? agentMs : null,
       };
+      this.syncMemoryGuardActive();
       this.opts.listener?.onHookRun?.(session.id, { ...session.hookRun.state });
       return;
     }
@@ -7315,4 +7406,16 @@ function removeLedgerFile(path: string | null): void {
   } catch {
     // Gone already, or the next start's sweep removes it.
   }
+}
+
+/** Computes initial Work agent `NODE_OPTIONS` heap cap using only fresh running engine heartbeats. */
+function computeInitialNodeMaxOldSpaceMb(localLive: RuntimeLive | null): number {
+  const freshLocalLive =
+    localLive === null
+      ? null
+      : {
+          ...localLive,
+          processes: localLive.processes.filter((proc) => isFreshHeartbeat(proc)),
+        };
+  return computeAgentMemoryBudget({ totalRamBytes: totalmem(), localLive: freshLocalLive }).nodeMaxOldSpaceMb;
 }

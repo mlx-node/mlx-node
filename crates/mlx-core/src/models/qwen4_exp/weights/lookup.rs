@@ -616,13 +616,11 @@ impl Store {
         &self,
         table: &super::ple_pool::TableIdentity,
     ) -> Option<Arc<super::ple_pool::PinnedPleTable>> {
-        if !self.mapped_files.contains_key(&table.path) {
+        let pinned = self.pinned_ple.get()?;
+        if !self.mapped_files.contains_key(&table.path) || !pinned.matches(table) {
             return None;
         }
-        self.pinned_ple
-            .as_ref()
-            .filter(|pinned| pinned.matches(table))
-            .cloned()
+        Some(pinned)
     }
 
     /// True when `name` is an `mmap`-backed safetensors PLE n-gram shard
@@ -1367,7 +1365,9 @@ impl Store {
         }
 
         let file = self.ple_file_for(&table.path)?;
-        if super::ple_pool::PleRowCache::supports_width(table.width) && self.ple_pool.is_none() {
+        if super::ple_pool::PleRowCache::supports_width(table.width)
+            && (self.ple_pool.is_none() || (self.ple_pool_for_pinned && !self.has_pinned_ple()))
+        {
             let _ = self.ple_pool();
         }
         let pool = self.ple_pool.as_ref().cloned();

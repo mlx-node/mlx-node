@@ -166,6 +166,11 @@ export interface WorkEnvInput {
   loginPath?: string | null;
   /** The user's Claude Code setup loads (on when absent); off sets {@link CLAUDE_CODE_OFF_ENV}. */
   claudeCode?: boolean;
+  /**
+   * Optional Node heap cap (in MiB) injected as `NODE_OPTIONS=--max-old-space-size=<N>` after stripping any
+   * inherited `NODE_OPTIONS` from the Control Panel. Omitted leaves `NODE_OPTIONS` unset.
+   */
+  nodeMaxOldSpaceMb?: number;
   platform?: NodeJS.Platform;
 }
 
@@ -247,5 +252,12 @@ export function workAgentEnv(input: WorkEnvInput): Record<string, string> {
   env.GROK_CONFIG = workOverlay(env.GROK_CONFIG);
   env.GROK_HOME = input.agentHome;
   if (input.claudeCode === false) Object.assign(env, CLAUDE_CODE_OFF_ENV);
+  if (
+    typeof input.nodeMaxOldSpaceMb === 'number' &&
+    Number.isInteger(input.nodeMaxOldSpaceMb) &&
+    input.nodeMaxOldSpaceMb > 0
+  ) {
+    env.NODE_OPTIONS = `--max-old-space-size=${input.nodeMaxOldSpaceMb}`;
+  }
   return env;
 }

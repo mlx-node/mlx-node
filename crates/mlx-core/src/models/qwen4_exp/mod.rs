@@ -619,6 +619,7 @@ impl Inner {
     /// `direct_fill_pass` and the prefill window so an overlapping turn opened
     /// after direct fill finishes never inherits a sticky `direct_fill_pass`.
     fn open_turn(&mut self) {
+        let _ = weights::maybe_release_pinned_ple_on_critical_pressure();
         if let Err(error) = self.decoder.weights.begin_turn() {
             tracing::warn!("qwen4 residency: direct fill not resumed: {error}");
         }
@@ -718,6 +719,7 @@ impl DecodeStep for Step<'_> {
         Ok(())
     }
     fn maintain_cache(&mut self, step: i32) {
+        let _ = weights::maybe_release_pinned_ple_on_critical_pressure();
         if (step + 1) % 256 == 0 {
             if crate::accelerator::cuda_ops_available() {
                 if crate::array::get_cache_memory()
@@ -787,6 +789,7 @@ impl PagedStepModel for Step<'_> {
     }
 
     fn maintain_cache(&mut self, step: i32) {
+        let _ = weights::maybe_release_pinned_ple_on_critical_pressure();
         // Every-256-step cache maintenance: soft-trim LRU buffers on Metal
         // (preserving warm working set), threshold-gated clear on CUDA.
         if (step + 1) % 256 == 0 {
@@ -2237,66 +2240,11 @@ impl Qwen4ExpModel {
                                                 .lock()
                                                 .unwrap_or_else(|e| e.into_inner()),
                                         );
-                                        match resolve_plan(&mut decoder.weights) {
-                                            Ok((new_plan, new_ssd_kv)) => {
-                                                if decoder.weights.has_releasable_pinned_ple()
-                                                    && plan_needs_ple_unpin(&new_plan, new_ssd_kv)
-                                                    && decoder.weights.unpin_gguf_ple()
-                                                {
-                                                    match resolve_plan(&mut decoder.weights) {
-                                                        Ok((restored_plan, restored_ssd_kv)) => {
-                                                            plan = restored_plan;
-                                                            ssd_kv_plan = restored_ssd_kv;
-                                                        }
-                                                        Err(second_err) => {
-                                                            if decoder
-                                                                .weights
-                                                                .unpin_safe_embed_tokens()
-                                                            {
-                                                                (plan, ssd_kv_plan) = resolve_plan(
-                                                                    &mut decoder.weights,
-                                                                )?;
-                                                            } else {
-                                                                return Err(second_err);
-                                                            }
-                                                        }
-                                                    }
-                                                } else {
-                                                    plan = new_plan;
-                                                    ssd_kv_plan = new_ssd_kv;
-                                                }
-                                            }
-                                            Err(pin_err) => {
-                                                if decoder.weights.has_releasable_pinned_ple()
-                                                    && decoder.weights.unpin_gguf_ple()
-                                                {
-                                                    match resolve_plan(&mut decoder.weights) {
-                                                        Ok((restored_plan, restored_ssd_kv)) => {
-                                                            plan = restored_plan;
-                                                            ssd_kv_plan = restored_ssd_kv;
-                                                        }
-                                                        Err(second_err) => {
-                                                            if decoder
-                                                                .weights
-                                                                .unpin_safe_embed_tokens()
-                                                            {
-                                                                (plan, ssd_kv_plan) = resolve_plan(
-                                                                    &mut decoder.weights,
-                                                                )?;
-                                                            } else {
-                                                                return Err(second_err);
-                                                            }
-                                                        }
-                                                    }
-                                                } else if decoder.weights.unpin_safe_embed_tokens()
-                                                {
-                                                    (plan, ssd_kv_plan) =
-                                                        resolve_plan(&mut decoder.weights)?;
-                                                } else {
-                                                    return Err(pin_err);
-                                                }
-                                            }
-                                        }
+                                        (plan, ssd_kv_plan) = load_plan::resolve_post_pin_plan(
+                                            &mut decoder.weights,
+                                            resolve_plan,
+                                            |(p, s)| plan_needs_ple_unpin(p, *s),
+                                        )?;
                                     }
                                 }
                             }
@@ -2423,6 +2371,10 @@ impl Qwen4ExpModel {
                         // pool planning, creation, and audit settle so transient
                         // direct-fill staging buffers do not inflate `live_memory()`.
                         decoder.weights.start_direct_fill()?;
+                        // Arm background critical-pressure auto-release for any
+                        // host-pinned GGUF PLE table only after load planning,
+                        // pool creation, and audit settle.
+                        decoder.weights.arm_pinned_ple_pressure_release();
                         let lane_env = env_max_lanes();
                         let lane_ceiling = lane_ceiling_for(
                             crate::utils::host::physical_memory(),

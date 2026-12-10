@@ -163,6 +163,18 @@ describe('workAgentEnv', () => {
     expect(env.GROK_HOME).toBe(AGENT_HOME);
   });
 
+  it('sets NODE_OPTIONS=--max-old-space-size when nodeMaxOldSpaceMb is provided while still stripping inherited NODE_OPTIONS', () => {
+    const capped = workAgentEnv({ base, endpoint, agentHome: AGENT_HOME, nodeMaxOldSpaceMb: 6144 });
+    expect(capped.NODE_OPTIONS).toBe('--max-old-space-size=6144');
+    expect(capped.NODE_OPTIONS).not.toContain('--inspect');
+
+    // Invalid or non-positive values do not set NODE_OPTIONS and still strip inherited flags.
+    for (const invalid of [0, -1024, 1024.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const env = workAgentEnv({ base, endpoint, agentHome: AGENT_HOME, nodeMaxOldSpaceMb: invalid });
+      expect(env).not.toHaveProperty('NODE_OPTIONS');
+    }
+  });
+
   // Mutation: `??=` → a parent env with the flag off keeps the rail's Message dead (the agent answers method not found).
   it('turns subagent messages on, also over an inherited value (the Chat env above has none)', () => {
     const env = workAgentEnv({
