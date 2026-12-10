@@ -63,10 +63,10 @@ fn register_committed_blocks_incremental(
     extra_keys: &[Vec<u64>],
     salt: u64,
     chain: &[u64],
-) -> mlx_paged_attn::ChainRegistration {
+) -> bool {
     adapter
         .register_committed_blocks_with_chain(row, extra_keys, salt, chain)
-        .unwrap_or(mlx_paged_attn::ChainRegistration::Rejected)
+        .is_ok_and(|reg| reg.is_registered())
 }
 
 /// Test hook: returns `true` iff `crate::cache_limit::pool_growth_lock()` is
@@ -3531,6 +3531,24 @@ impl Inner {
         host_net: u64,
         cell_net: u64,
     ) -> bool {
+        self.state_fits_live_for_store_with_host_extra(active_need, host_net, cell_net, 0)
+    }
+
+    /// Variant of [`Self::state_fits_live_for_store`] that separates a
+    /// host-only allocation (`host_only_extra`, such as a transient `Vec<u8>`
+    /// SSD read-staging buffer) from `host_net`.
+    ///
+    /// On CUDA (`!host_has_metal()`), `host_only_extra` cannot reuse MLX's
+    /// allocator cache (`cache_memory_bytes()`), so it is deducted from raw
+    /// `host.available()` before applying the CUDA cache credit and must not
+    /// cross `state_live_floor`.
+    pub fn state_fits_live_for_store_with_host_extra(
+        &self,
+        active_need: u64,
+        host_net: u64,
+        cell_net: u64,
+        host_only_extra: u64,
+    ) -> bool {
         const CUDA_LIVE_MIN_FREE: u64 = 1 << 30;
 
         let active = crate::array::memory::anonymous_active_memory();
@@ -3548,21 +3566,28 @@ impl Inner {
             return false;
         };
         let direct_gate = self.decoder.weights.plan.use_direct_turn_floor();
-        if super::memory::state_fits_live(&host, active, limit, host_net, direct_gate) {
+        let total_host_net = host_net.saturating_add(host_only_extra);
+        if super::memory::state_fits_live(&host, active, limit, total_host_net, direct_gate) {
             return true;
         }
         if crate::accelerator::host_has_metal() {
             return false;
         }
-        if cell_net == 0 {
-            return host.available() >= CUDA_LIVE_MIN_FREE.saturating_add(host_net);
-        }
-        if host.available() < CUDA_LIVE_MIN_FREE {
+        let Some(avail_after_extra) = host.available().checked_sub(host_only_extra) else {
+            return false;
+        };
+        let floor = super::memory::state_live_floor(&host, direct_gate);
+        if host_only_extra > 0 && avail_after_extra < floor {
             return false;
         }
-        let floor = super::memory::state_live_floor(&host, direct_gate);
+        if cell_net == 0 {
+            return avail_after_extra >= CUDA_LIVE_MIN_FREE.saturating_add(host_net);
+        }
+        if avail_after_extra < CUDA_LIVE_MIN_FREE {
+            return false;
+        }
         let cache_bytes = crate::array::memory::cache_memory_bytes();
-        host.available().saturating_add(cache_bytes) >= floor.saturating_add(host_net)
+        avail_after_extra.saturating_add(cache_bytes) >= floor.saturating_add(host_net)
     }
 
     /// Read-only room + live-memory check for a state of `row` rows. When
@@ -3592,7 +3617,12 @@ impl Inner {
         // credit for pending evictions. Return the retained `need` so
         // `commit_staged_disk_resume()` only evicts victims for retained bytes.
         match self.plan_state_room_with_live(seq, live_need, None, |_, _| {
-            self.state_fits_live_for_store(live_need, live_need, cell_bytes)
+            self.state_fits_live_for_store_with_host_extra(
+                live_need,
+                need,
+                cell_bytes,
+                extra_staging,
+            )
         }) {
             StateRoomPlan::Ready { .. } => Some(need),
             StateRoomPlan::RefusedRoom => {
@@ -4021,7 +4051,7 @@ impl Inner {
         } else {
             None
         };
-        let all_owned = {
+        {
             let Some(adapter) = self.decoder.paged.as_mut() else {
                 return false;
             };
@@ -4029,21 +4059,18 @@ impl Inner {
             let Some(turn) = states.turns.get_mut(&seq) else {
                 return false;
             };
-            match register_committed_blocks_incremental(
+            if !register_committed_blocks_incremental(
                 adapter,
                 row,
                 &turn.keys[..blocks],
                 turn.salt,
                 &turn.chain[..blocks],
             ) {
-                mlx_paged_attn::ChainRegistration::Registered { all_owned } => all_owned,
-                mlx_paged_attn::ChainRegistration::Rejected => {
-                    states.counters.refused_register += 1;
-                    turn.canonical = false;
-                    return false;
-                }
+                states.counters.refused_register += 1;
+                turn.canonical = false;
+                return false;
             }
-        };
+        }
         // Commit point: room, live headroom, draft/media capture, and KV block
         // registration all succeeded, so evict only the planned minimal idle
         // rows and RAM states now.
@@ -4051,12 +4078,6 @@ impl Inner {
         for id in victims {
             self.prefix_states.release(id);
         }
-        // Only defer `disk.top_up` when the active turn owns every canonical
-        // physical block in `0..blocks` (`all_owned`). On a duplicate cold
-        // prefill hitting another request's canonical blocks (`!all_owned`),
-        // run `disk.top_up` immediately so cache-only canonical pages cannot
-        // be evicted before queuing.
-        let defer_top_up = self.defer_active_disk_top_up() && all_owned;
         let states = &mut self.prefix_states;
         let Some(turn) = states.turns.get_mut(&seq) else {
             return false;
@@ -4207,7 +4228,7 @@ impl Inner {
                 // completion, so `PoolBlocks::begin` must run one checked stream sync
                 // whenever an uncached block is newly pinned.
                 disk.top_up_shared(seq, adapter, false);
-            } else if !defer_top_up {
+            } else {
                 disk.top_up(seq, adapter);
             }
         }
@@ -4225,20 +4246,6 @@ impl Inner {
             "published a stored state"
         );
         submitted_cell_gpu
-    }
-
-    /// Whether live Metal / CUDA fast mode should defer synchronous
-    /// `disk.top_up` D2H KV block copies out of `publish_prefix_point`
-    /// (`prefillMs`) until turn close (`close_prefix_turn_with_final`), idle
-    /// (`tick_state_disk`), or shutdown (`flush_points` / `dispose`).
-    fn defer_active_disk_top_up(&self) -> bool {
-        #[cfg(any(test, feature = "test-hooks"))]
-        if let Some(defer) = self.prefix_states.defer_top_up_override {
-            return defer && (!self.open_turns.is_empty() || self.exclusive_turn);
-        }
-        !cfg!(any(test, feature = "test-hooks"))
-            && (crate::accelerator::host_has_metal() || super::cuda_qwen4_fast_enabled())
-            && (!self.open_turns.is_empty() || self.exclusive_turn)
     }
 
     /// Whether Design B (pass-invariant BF16 block keys + rolling decode
@@ -4500,7 +4507,6 @@ impl Inner {
             }
             let registered = self.decoder.paged.as_mut().is_some_and(|adapter| {
                 register_committed_blocks_incremental(adapter, depth, &keys, track.salt, &chain)
-                    .is_registered()
             });
             if !registered {
                 self.prefix_states.counters.refused_register += 1;
@@ -4553,8 +4559,7 @@ impl Inner {
                 return;
             };
             let registered =
-                register_committed_blocks_incremental(adapter, depth, &keys, track.salt, &chain)
-                    .is_registered();
+                register_committed_blocks_incremental(adapter, depth, &keys, track.salt, &chain);
             if !registered {
                 self.prefix_states.counters.refused_register += 1;
                 return;
@@ -4804,7 +4809,6 @@ impl Inner {
         };
         let registered = self.decoder.paged.as_mut().is_some_and(|adapter| {
             register_committed_blocks_incremental(adapter, depth, &extra_keys, salt, &chain)
-                .is_registered()
         });
         if !registered {
             self.retire_rolling_decode_checkpoint(cp_id, cp_pub);

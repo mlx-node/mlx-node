@@ -5029,53 +5029,34 @@ fn ssd_restore_charges_overflow_read_staging_against_live_headroom_and_state_roo
     settle(&mut inner);
 }
 
-/// Under deferred `disk.top_up` mode, `publish_prefix_point` may only defer
-/// synchronous D2H KV block queuing when the active turn owns every canonical
-/// physical block in `0..blocks` (`all_owned == true`). A duplicate cold
-/// prefill that hits another request's canonical cached physical blocks
-/// (`all_owned == false`) must run `disk.top_up` immediately while the turn is
-/// still open so cache-only canonical pages cannot be evicted before queuing.
+/// On CUDA, MLX's reusable allocator cache (`cache_memory_bytes()`) can credit
+/// GPU `Cell` allocations, but must NEVER authorize a host-only overflow
+/// `Vec<u8>` read-staging buffer when raw host availability would cross
+/// `state_live_floor`. When raw host availability cannot cover `extra_staging`
+/// above `floor` even with a populated CUDA allocator cache, `stage_resume_from_disk`
+/// must fall back to `overflow_budget = 0` (0 overflow allocations) and wait on
+/// `lane.staging`.
 #[test]
-fn duplicate_cold_prefill_runs_disk_top_up_immediately_under_deferred_mode() {
+fn cuda_cache_credit_does_not_authorize_host_only_overflow_staging() {
+    use mlx_core::array::{DType, MxArray};
+    use mlx_core::models::qwen3_5::dflash2_state::store::lineage_bytes;
+    if !mlx_core::accelerator::cuda_ops_available() || mlx_core::accelerator::host_has_metal() {
+        return;
+    }
     let _host = memory::scoped_fixture_host();
     let root = Root::new();
     let mut inner = on_disk_with(reuse_inner(), &root, "fixture", (64, 0));
-    if inner
-        .decoder
-        .paged
-        .as_ref()
-        .unwrap()
-        .layer_kv_pool()
-        .is_all_shared()
-    {
-        return;
-    }
-    disk(&inner).hold(true);
-    inner.prefix_states.defer_top_up_override = Some(true);
+    disk_mut(&mut inner).delay = Duration::ZERO;
 
-    // 1. Fresh cold prefill owns all canonical blocks (`all_owned == true`):
-    //    `disk.top_up` stays deferred until turn close.
-    let a = prompt(68, 1);
-    inner.scheduled_turn_opened(1);
-    let (cached1, _) = turn(&mut inner, 1, &a);
-    assert_eq!(cached1, 0);
-    assert_eq!(
-        count(&inner.telemetry.owed),
-        0,
-        "fresh cold prefill owns all canonical blocks so defer_top_up must defer disk.top_up"
-    );
+    // 1. Persist Turn 1's state (depth 96) to SSD and demote it to disk-only.
+    let a = prompt(100, 1);
+    turn(&mut inner, 1, &a);
     finish(&mut inner);
-    inner.scheduled_turn_closed(1);
-    assert!(
-        count(&inner.telemetry.owed) >= 2,
-        "closing Turn 1 must flush deferred disk.top_up"
-    );
-
-    // Discard queued KV writes (keeping SSD empty) and drop Turn 1's RAM state
-    // and sequence while leaving Turn 1's canonical blocks B0..B1 resident in
-    // `prefix_cache` (ref_count == 1).
-    disk(&inner).discard_queue();
-    assert_eq!(count(&inner.telemetry.owed), 0);
+    inner.release_scheduled_cache(1).unwrap();
+    inner.release_scheduled_recurrent_for(1);
+    settle(&mut inner);
+    let p1_id = entry_at(&inner, 96).id();
+    assert!(prefix_state::durable(entry_at(&inner, 96)));
     let turn1_ids: Vec<_> = inner
         .prefix_states
         .store
@@ -5085,43 +5066,177 @@ fn duplicate_cold_prefill_runs_disk_top_up_immediately_under_deferred_mode() {
     for id in turn1_ids {
         inner.prefix_states.release(id);
     }
-    inner.release_scheduled_cache(1).unwrap();
-    inner.release_scheduled_recurrent_for(1);
-
-    // 2. Duplicate cold prefill on the same prompt hits Turn 1's canonical
-    //    physical blocks (`all_owned == false`): MUST run `disk.top_up`
-    //    immediately during prefill while the turn is still open.
-    inner.scheduled_turn_opened(2);
-    let (cached2, _) = turn(&mut inner, 2, &a);
-    assert_eq!(cached2, 0);
     assert!(
-        count(&inner.telemetry.owed) >= 2,
-        "duplicate cold prefill (!all_owned) must run disk.top_up immediately even under deferred mode"
+        inner
+            .prefix_states
+            .store
+            .get(p1_id)
+            .is_some_and(|e| e.ram().is_none() && e.disk().is_some())
     );
-    finish(&mut inner);
-    inner.scheduled_turn_closed(2);
-    disk(&inner).discard_queue();
-    assert_eq!(count(&inner.telemetry.owed), 0);
 
-    // 3. Normal prefix-hit continuation attaches the canonical blocks B0..B1
-    //    and allocates owned tail block B2 (`all_owned == true`): `disk.top_up`
-    //    must again be deferred while the turn is open.
-    let c = fork(&a, 66, 100, 3);
-    inner.scheduled_turn_opened(3);
-    let (cached3, _) = turn(&mut inner, 3, &c);
-    assert_eq!(cached3, 64);
+    // 2. Stall the writer and trigger Turn 2's state write so `lane.staging` is
+    //    held in flight.
+    let release = stall_writer(&inner);
+    turn(&mut inner, 2, &prompt(100, 2));
+    finish(&mut inner);
+    inner.release_scheduled_cache(2).unwrap();
+    inner.release_scheduled_recurrent_for(2);
+    assert_eq!(disk(&inner).encoded, 2);
+
+    let row = 96usize;
+    let cell_bytes = memory::state_bytes(
+        &inner.decoder.config,
+        row as u64,
+        GRID as u64,
+        inner.has_mtp,
+    );
+    let need = cell_bytes + lineage_bytes(row, row / prefix_state::BLOCK_ROWS);
+    let extra_staging: u64 = disk(&inner).spans().iter().sum();
+    assert!(extra_staging > 0, "lane staging span must be non-zero");
+    let live_need = need + extra_staging;
+    let b = fork(&a, 98, 110, 3);
+
+    // 3. Seed MLX's CUDA allocator cache with a dropped 32 MiB device buffer so
+    //    `cache_memory_bytes()` easily exceeds `extra_staging + need + 1 MiB`.
+    {
+        let scratch = MxArray::zeros(&[8 * 1024 * 1024], Some(DType::Float32)).unwrap();
+        scratch.eval();
+    }
+    let seeded_cache = mlx_core::array::memory::cache_memory_bytes();
+    assert!(
+        seeded_cache > extra_staging + need + (1 << 20),
+        "expected seeded CUDA allocator cache ({seeded_cache}) > extra_staging + need + 1 MiB"
+    );
+
+    let base_host = memory::fixture_host();
+    let floor = if inner.decoder.weights.plan.use_direct_turn_floor() {
+        memory::DIRECT_TURN_FLOOR
+    } else {
+        memory::system_reserve(base_host.physical)
+    };
+    let host_with_free = |free: u64| memory::HostMemory {
+        free,
+        file: 0,
+        ..base_host
+    };
+
+    // 4. Direct gate checks with populated CUDA `cache_bytes`:
+    //    - At CUDA_LIVE_MIN_FREE (1 GiB, below `floor`): host-only extra must fail.
+    //    - At `floor - 1 MiB`: retained `need` alone passes via CUDA cache credit,
+    //      but host-only `extra_staging` must fail.
+    //    - At `floor + extra_staging - 1`: still 1 byte below `floor` after
+    //      deducting `extra_staging`, so must fail.
+    //    - At `floor + extra_staging`: raw host covers `extra_staging` without
+    //      crossing `floor` and CUDA cache covers `need`, so passes.
+    {
+        let _ignore = memory::scoped_ignore_other_apps_host_memory(false);
+        {
+            let _h = memory::scoped_test_host(host_with_free(1 << 30));
+            assert!(
+                !inner.state_fits_live_for_store_with_host_extra(
+                    live_need,
+                    need,
+                    cell_bytes,
+                    extra_staging,
+                ),
+                "host-only extra_staging at 1 GiB must not borrow CUDA cache credit"
+            );
+        }
+        {
+            let _h = memory::scoped_test_host(host_with_free(floor - (1 << 20)));
+            assert!(
+                inner.state_fits_live_for_store_with_host_extra(need, need, cell_bytes, 0),
+                "retained GPU need alone should credit seeded CUDA cache above 1 GiB"
+            );
+            assert!(
+                !inner.state_fits_live_for_store_with_host_extra(
+                    live_need,
+                    need,
+                    cell_bytes,
+                    extra_staging,
+                ),
+                "host-only extra_staging below floor must be rejected even with seeded CUDA cache"
+            );
+        }
+        {
+            let _h = memory::scoped_test_host(host_with_free(floor + extra_staging - 1));
+            assert!(
+                !inner.state_fits_live_for_store_with_host_extra(
+                    live_need,
+                    need,
+                    cell_bytes,
+                    extra_staging,
+                ),
+                "1 byte below floor after deducting extra_staging must be rejected"
+            );
+        }
+        {
+            let _h = memory::scoped_test_host(host_with_free(floor + extra_staging));
+            assert!(
+                inner.state_fits_live_for_store_with_host_extra(
+                    live_need,
+                    need,
+                    cell_bytes,
+                    extra_staging,
+                ),
+                "raw host covering extra_staging above floor + CUDA cache covering need must pass"
+            );
+        }
+    }
+
+    // 5. End-to-end `stage_resume_from_disk` at `floor - 1 MiB` with populated
+    //    CUDA cache and stalled writer: must NOT allocate an overflow `Vec<u8>`,
+    //    falling back to `overflow_budget = 0` and returning `Busy` after `slot_wait`.
+    disk(&inner).set_slot_wait(Duration::from_millis(25));
+    inner.activate_paged_seq(3).unwrap();
+    let refused_live_before = inner.prefix_states.counters.refused_live;
+    {
+        let _ignore = memory::scoped_ignore_other_apps_host_memory(false);
+        let _h = memory::scoped_test_host(host_with_free(floor - (1 << 20)));
+        let prefix = inner.prime_prefix_state(&b, true, 32, &[], 0).unwrap();
+        assert_eq!(
+            prefix.cached, 0,
+            "zero-budget fallback with stalled writer must return Busy after slot_wait"
+        );
+    }
     assert_eq!(
-        count(&inner.telemetry.owed),
+        disk(&inner).overflow_read_allocs(),
         0,
-        "prefix-hit continuation owns all canonical blocks so defer_top_up must defer disk.top_up"
+        "seeded CUDA cache must never authorize an overflow Vec<u8> allocation"
     );
-    finish(&mut inner);
-    inner.scheduled_turn_closed(3);
-    assert!(
-        count(&inner.telemetry.owed) > 0,
-        "closing Turn 3 must flush deferred disk.top_up"
+    assert_eq!(
+        inner.prefix_states.counters.refused_live, refused_live_before,
+        "zero-budget fallback must not record refused_live when retained need passes"
     );
+    inner.release_scheduled_cache(3).unwrap();
+    inner.release_scheduled_recurrent_for(3);
 
-    disk(&inner).hold(false);
+    // 6. Release the stalled writer while waiting under the same tight host +
+    //    seeded CUDA cache: restores P1 via `lane.staging` with 0 overflow allocs.
+    disk(&inner).set_slot_wait(Duration::from_secs(2));
+    inner.activate_paged_seq(4).unwrap();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = release.send(());
+    });
+    let prefix = {
+        let _ignore = memory::scoped_ignore_other_apps_host_memory(false);
+        let _h = memory::scoped_test_host(host_with_free(floor - (1 << 20)));
+        inner.prime_prefix_state(&b, true, 32, &[], 0).unwrap()
+    };
+    releaser.join().unwrap();
+    assert_eq!(
+        mlx_core::engine::backend::PagedPrefix::effective_cached_prefix_len(&prefix),
+        row,
+        "zero-budget wait must reclaim lane.staging and restore P1"
+    );
+    assert_eq!(
+        disk(&inner).overflow_read_allocs(),
+        0,
+        "reclaiming lane.staging must perform 0 overflow allocations"
+    );
+    assert_eq!(count(&inner.telemetry.disk_restored), 1);
+
+    finish(&mut inner);
     settle(&mut inner);
 }

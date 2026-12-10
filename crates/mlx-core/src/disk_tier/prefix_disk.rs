@@ -2067,7 +2067,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                 TOP_UP_PROBE_BATCH.min(remaining)
             };
             let start = cursor.blocks;
-            let Some(present) = self
+            let Some((present, batch_epoch)) = self
                 .manager
                 .contains_many_in(ColdGroup::Kv, &cursor.cold[start..start + batch_len])
             else {
@@ -2081,7 +2081,8 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                 self.top_up_probe_batches
                     .set(self.top_up_probe_batches.get() + 1);
             }
-            for &is_present in &present {
+            let batch_end = present.len();
+            for (offset, &is_present) in present.iter().enumerate() {
                 if bytes >= queue_bytes {
                     break 'blocks;
                 }
@@ -2126,6 +2127,16 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                     pinned += 1;
                     items.push(item);
                     cursor.blocks += 1;
+                    if offset + 1 < batch_end && bytes < queue_bytes {
+                        match self.manager.removal_epoch() {
+                            Some(epoch) if epoch == batch_epoch => {}
+                            Some(_) => break,
+                            None => {
+                                index_poisoned = true;
+                                break 'blocks;
+                            }
+                        }
+                    }
                     continue;
                 }
                 let Some(layers) = source.block(i, cursor.hot[i]) else {
@@ -2146,6 +2157,16 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                 bytes += parker_item_bytes(&item);
                 items.push(item);
                 cursor.blocks += 1;
+                if offset + 1 < batch_end && bytes < queue_bytes {
+                    match self.manager.removal_epoch() {
+                        Some(epoch) if epoch == batch_epoch => {}
+                        Some(_) => break,
+                        None => {
+                            index_poisoned = true;
+                            break 'blocks;
+                        }
+                    }
+                }
             }
         }
         let stride = cursor.segment_stride;
@@ -3416,7 +3437,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use mlx_paged_attn::{
-        ColdCacheBlock, ColdCacheFingerprint, ColdCacheLayout, ColdLayerBlock, ColdObject,
+        ColdCacheBlock, ColdCacheFingerprint, ColdCacheKey, ColdCacheLayout, ColdCacheManager,
+        ColdGroup, ColdLayerBlock, ColdObject,
     };
     use napi::Result;
 
@@ -3864,6 +3886,148 @@ mod tests {
         }
 
         disk.parker.lock().hold = false;
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn top_up_inner_reprobes_batch_remainder_after_concurrent_eviction() {
+        struct EvictingBlocks {
+            manager: Arc<ColdCacheManager>,
+            evict_on_block: Option<(usize, ColdCacheKey)>,
+            copied: Vec<usize>,
+        }
+
+        impl Blocks for EvictingBlocks {
+            fn begin(&mut self, _: &[u32]) -> bool {
+                true
+            }
+
+            fn block(&mut self, i: usize, _: u64) -> Option<Vec<ColdLayerBlock>> {
+                if let Some((trigger, key)) = self.evict_on_block
+                    && trigger == i
+                {
+                    assert!(
+                        self.manager.remove(&key),
+                        "expected pre-landed later key to be evicted during blocking copy"
+                    );
+                    self.evict_on_block = None;
+                }
+                self.copied.push(i);
+                Some(vec![ColdLayerBlock {
+                    keys: vec![(i as u8).wrapping_add(1); 16],
+                    values: Vec::new(),
+                }])
+            }
+
+            fn layout(&self, layers: &[ColdLayerBlock]) -> Option<ColdCacheLayout> {
+                let first = layers.first()?;
+                Some(ColdCacheLayout {
+                    block_size: DummyCodec::BLOCK_ROWS as u32,
+                    num_layers: layers.len() as u32,
+                    num_kv_heads: 1,
+                    head_size: 4,
+                    cache_dtype: "Float16".to_string(),
+                    key_bytes_per_layer: first.keys.len(),
+                    value_bytes_per_layer: first.values.len(),
+                })
+            }
+        }
+
+        let dir = temp_dir("top-up-reprobe-eviction");
+        let mut disk = open_unit_disk(&dir, "11223344556677889900aabbccddeeff");
+        disk.parker.lock().hold = true;
+
+        let total_blocks = 6;
+        let tokens: Vec<u32> = (0..(total_blocks * DummyCodec::BLOCK_ROWS) as u32).collect();
+        let extra_keys: Vec<Vec<u64>> = vec![Vec::new(); total_blocks];
+        let hot: Vec<u64> = (1..=total_blocks as u64).collect();
+        let store = HybridStateStore::new(DummyCodec::BLOCK_ROWS as u32);
+
+        disk.start_inner(1, &tokens, &extra_keys, &hot, 0, DummyCodec::BLOCK_ROWS);
+        disk.published_with_head_inner(&store, 1, tokens.len(), None, None, false);
+
+        // Pre-land blocks 2..6 onto SSD while leaving blocks 0 and 1 missing,
+        // all within a single `TOP_UP_PROBE_BATCH` (6 < 256).
+        let layout = ColdCacheLayout {
+            block_size: DummyCodec::BLOCK_ROWS as u32,
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_size: 4,
+            cache_dtype: "Float16".to_string(),
+            key_bytes_per_layer: 16,
+            value_bytes_per_layer: 0,
+        };
+        let keys = disk.cursors.get(&1).unwrap().cold.clone();
+        for (i, &key) in keys.iter().enumerate().skip(2) {
+            let block = ColdObject::Block(ColdCacheBlock {
+                key,
+                fingerprint: disk.fingerprint,
+                tokens: tokens[i * DummyCodec::BLOCK_ROWS..(i + 1) * DummyCodec::BLOCK_ROWS]
+                    .to_vec(),
+                layout: layout.clone(),
+                layers: vec![ColdLayerBlock {
+                    keys: vec![(i as u8).wrapping_add(1); 16],
+                    values: Vec::new(),
+                }],
+            });
+            assert!(
+                disk.manager
+                    .offer(block, Instant::now() + Duration::from_secs(5))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(disk.manager.drain(Duration::from_secs(5)));
+
+        // Copying block 0 evicts block 4 (which was `true` in the initial batch
+        // snapshot). `top_up_inner` must notice `removal_epoch` advanced, break
+        // out of the stale batch, re-probe 1..6, and copy block 4 instead of
+        // skipping past it.
+        let mut source = EvictingBlocks {
+            manager: Arc::clone(&disk.manager),
+            evict_on_block: Some((0, keys[4])),
+            copied: Vec::new(),
+        };
+        disk.top_up_probe_keys.set(0);
+        disk.top_up_probe_batches.set(0);
+        disk.top_up_inner(1, &mut source, false, false);
+
+        assert_eq!(
+            source.copied,
+            vec![0, 1, 4],
+            "top_up_inner must re-probe after concurrent eviction and copy evicted block 4"
+        );
+        assert_eq!(
+            disk.cursors.get(&1).unwrap().blocks,
+            total_blocks,
+            "cursor must advance across all 6 blocks after re-probing"
+        );
+        assert_eq!(
+            disk.top_up_probe_batches.get(),
+            2,
+            "must run 1 initial probe batch plus 1 re-probe batch after eviction"
+        );
+
+        // Release parker hold and drain to confirm all 6 blocks (including
+        // re-copied block 4) land cleanly on SSD.
+        {
+            let mut slot = disk.parker.lock();
+            slot.hold = false;
+            disk.parker.wake.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && disk.parker.lock().item_bytes > 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(disk.manager.drain(Duration::from_secs(5)));
+        let (present, _) = disk.manager.contains_many_in(ColdGroup::Kv, &keys).unwrap();
+        assert_eq!(
+            present,
+            vec![true; total_blocks],
+            "all 6 blocks including concurrently-evicted block 4 must be present on SSD"
+        );
+
         drop(disk);
         let _ = std::fs::remove_dir_all(&dir);
     }

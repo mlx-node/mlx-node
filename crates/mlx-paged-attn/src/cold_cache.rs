@@ -3048,18 +3048,25 @@ impl ColdCacheManager {
     }
 
     /// Single-lock batch equivalent of calling [`Self::contains_in`] on every
-    /// key in `keys` under `group`, returning `None` if the index lock is
-    /// poisoned.
-    pub fn contains_many_in(&self, group: ColdGroup, keys: &[ColdCacheKey]) -> Option<Vec<bool>> {
+    /// key in `keys` under `group`, returning `Some((present, removal_epoch))`
+    /// observed atomically under the same index lock acquisition, or `None` if
+    /// the index lock is poisoned.
+    pub fn contains_many_in(
+        &self,
+        group: ColdGroup,
+        keys: &[ColdCacheKey],
+    ) -> Option<(Vec<bool>, u64)> {
         self.shared.index.lock().ok().map(|index| {
-            keys.iter()
+            let present = keys
+                .iter()
                 .map(|key| {
                     index
                         .entries
                         .get(key)
                         .is_some_and(|entry| entry.group == group)
                 })
-                .collect()
+                .collect();
+            (present, index.removal_epoch)
         })
     }
 
@@ -14783,16 +14790,20 @@ mod tests {
             Some((Some((ColdGroup::Kv, missing_kv)), 0))
         );
 
-        // `contains_many_in` returns per-key booleans respecting group isolation.
+        // `contains_many_in` returns per-key booleans respecting group isolation
+        // alongside the index `removal_epoch` observed under the same lock.
         assert_eq!(
             manager.contains_many_in(ColdGroup::Kv, &[kv1, missing_kv, kv2, draft_key]),
-            Some(vec![true, false, true, false])
+            Some((vec![true, false, true, false], 0))
         );
         assert_eq!(
             manager.contains_many_in(ColdGroup::HybridDraft, &[draft_key, kv1]),
-            Some(vec![true, false])
+            Some((vec![true, false], 0))
         );
-        assert_eq!(manager.contains_many_in(ColdGroup::Kv, &[]), Some(vec![]));
+        assert_eq!(
+            manager.contains_many_in(ColdGroup::Kv, &[]),
+            Some((vec![], 0))
+        );
 
         // Removal advances removal_epoch and surfaces removed key as witness.
         assert!(manager.remove(&kv2));
@@ -14806,7 +14817,7 @@ mod tests {
         );
         assert_eq!(
             manager.contains_many_in(ColdGroup::Kv, &[kv1, kv2]),
-            Some(vec![true, false])
+            Some((vec![true, false], 1))
         );
 
         drop(manager);
