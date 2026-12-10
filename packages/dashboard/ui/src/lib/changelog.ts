@@ -8,7 +8,7 @@ import { compareAppVersions } from '../../../src/app-version.js';
 export type ChangeType = 'new' | 'improved' | 'fixed';
 
 /** A highlight's mini demo in the app dialog, drawn from the app's own components with example data. */
-export type DemoKey = 'remote-cloudflare' | 'qwen4-speed' | 'work-web';
+export type DemoKey = 'agent-browser' | 'onepassword-fill' | 'remote-engine';
 
 /** `D`: the demo keys it may name; the website's history names the demos it keeps. */
 export interface ChangelogHighlight<D extends string = DemoKey> {
@@ -38,90 +38,90 @@ export const CHANGE_TYPE_LABEL: Record<ChangeType, string> = { new: 'New', impro
 /** One entry: the newest version. */
 export const CHANGELOG: readonly ChangelogEntry[] = [
   {
-    version: '0.0.32',
-    date: '2026-12-09',
+    version: '0.0.33',
+    date: null,
     highlights: [
       {
-        title: 'Reach your device from anywhere',
-        text: 'Click Set up in Settings › Remote and approve Portato in your free Cloudflare account. Away from home, your paired devices then reach this one through your own relay, encrypted end to end so Cloudflare cannot read it.',
-        demo: 'remote-cloudflare',
+        title: 'The agent can use a browser',
+        text: 'In Chat and Work, the agent opens a page in Peek and clicks, types and reads while you watch. It asks before its first click or typing on a site, unless Work is set to Bypass, and you can take over or stop it at any time.',
+        demo: 'agent-browser',
       },
       {
-        title: 'Qwen4 writes twice as fast',
-        text: 'On an M5 Max, Qwen4-35B-A3B with its MTP weights now writes about 175 tokens a second, up from 74. Its first answer about 12 images comes almost 3 times sooner.',
-        demo: 'qwen4-speed',
+        title: 'Sign in with 1Password',
+        text: 'Connect the 1Password app in Settings › Integrations, and Peek fills your logins and one-time codes after you approve. Your passwords stay in 1Password, and the model never sees them.',
+        demo: 'onepassword-fill',
       },
       {
-        title: 'Web search in Work',
-        text: 'Work now searches and reads the web with the provider you set up for Chat. The pages it used show as sources in the thread.',
-        demo: 'work-web',
+        title: "Start a paired device's engine",
+        text: 'When the engine of your other device is off, Portato says why and starts it with one click. You can also download models to that device from your Models page.',
+        demo: 'remote-engine',
       },
     ],
     changes: [
       {
         type: 'new',
-        text: 'Remote names each device by its kind: Mac, RTX Spark or DGX Spark. Nearby devices and saved hosts show the kind beside the address.',
-        pr: 529,
-      },
-      {
-        type: 'improved',
-        text: 'On your network, a paired device connects directly and skips Cloudflare. It uses the relay only away from home, and the relay passes on only data that Portato encrypts end to end.',
-        pr: 529,
+        text: 'In Peek, 1Password can also save a new login, or make a strong password for you when you sign up.',
+        pr: 533,
       },
       {
         type: 'new',
-        text: "Copy address in Settings › Remote gives an address that holds the relay's key, so you can pair a device that is already away from home.",
-        pr: 529,
+        text: '"Agents can ask to sign in" in Settings › Integrations lets the agent ask for a saved login. It is off until you turn it on, and you approve each fill on this device.',
+        pr: 533,
       },
       {
         type: 'new',
-        text: 'Turn off in the Cloudflare row deletes the relay from your Cloudflare account. Paired devices still connect on your network.',
-        pr: 529,
+        text: "A web search API key or a remote server's token can come from 1Password. Portato reads it only when it needs it.",
+        pr: 533,
       },
       {
         type: 'new',
-        text: 'If your Cloudflare sign-in reaches more than one account, the Cloudflare row asks which account gets the relay.',
-        pr: 529,
-      },
-      {
-        type: 'new',
-        text: 'Settings › Remote has a How it works card: pair your devices, pick one in the title bar, use its models, and see how your data stays private away from home.',
-        pr: 528,
+        text: 'On Mac and Linux, Portato stops a Work command that uses too much memory, so your conversation can go on.',
+        pr: 537,
       },
       {
         type: 'improved',
-        text: "With another Mac's engine, the model picker groups each model's quantizations under one row, the same as on that Mac.",
-        pr: 528,
+        text: 'Work now keeps the sign-ins of your MCP servers in an encrypted store locked by your keychain. Sign in to each server again after this update.',
+        pr: 535,
       },
       {
         type: 'improved',
-        text: 'Qwen4 reads a long chat with images 2.3 to 2.5 times faster past 180K tokens.',
-        pr: 524,
+        text: 'The engine now starts without a model, and a model you download answers without an engine restart.',
+        pr: 536,
       },
       {
         type: 'improved',
-        text: 'When one answer is read slowly, the other answers on the same model keep their speed.',
-        pr: 522,
+        text: 'In Settings › Remote, "Inference only" is now "Engine only". Devices you already paired this way can also download models to this device, and start or stop its engine.',
+        pr: 536,
       },
       {
         type: 'improved',
-        text: 'On RTX Spark and DGX Spark, Hy4-flash runs up to 4 answers at once, keeps its cache between turns, and drafts with the Hy4-flash-DFly2-B6 model.',
-        pr: 527,
+        text: 'On RTX Spark, Qwen4 reads prompts about 48% faster in a long agent session.',
+        pr: 538,
       },
       {
         type: 'improved',
-        text: 'On RTX Spark, Qwen4-35B-A3B NVFP4 reads a long prompt up to 82% faster, writes 4 answers at once about 4 times faster, and keeps its cache when you restart Portato.',
-        pr: 530,
+        text: 'On RTX Spark, Qwen4 writes 13 to 18% faster when 2 to 4 answers run at once.',
+        pr: 532,
+      },
+      {
+        type: 'improved',
+        text: 'On RTX Spark, the cache of a long Qwen4 chat takes less than a third of the memory it took before.',
+        pr: 534,
+      },
+      {
+        type: 'improved',
+        text: "In Work, a subagent's view shows its steps with the same icons and rows as the main thread.",
+        pr: 537,
       },
       {
         type: 'fixed',
-        text: 'The title bar pill no longer cuts the bottom of letters such as the g in Engine.',
-        pr: 528,
+        text: 'On RTX Spark, unloading Qwen4 gives its memory back.',
+        pr: 532,
       },
       {
         type: 'fixed',
-        text: 'Send now with files or folders now says that the message runs as its own turn.',
-        pr: 528,
+        text: 'A new Work chat keeps its folder after you delete the last conversation of that project.',
+        pr: 537,
       },
     ],
   },
