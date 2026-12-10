@@ -132,7 +132,7 @@ impl Inkling2PagedConfig {
 pub fn kv_format_to_spec_dtype(kv_format: KvFormat) -> KVCacheDType {
     match kv_format {
         KvFormat::Int8 => KVCacheDType::Int8,
-        KvFormat::Bf16 => KVCacheDType::BFloat16,
+        KvFormat::Bf16 | KvFormat::Nvfp4 => KVCacheDType::BFloat16,
     }
 }
 
@@ -147,7 +147,7 @@ pub fn kv_format_metal_layout(kv_format: KvFormat) -> (MetalDtype, PageLayout, I
             },
             Inkling2KvDtype::Int8,
         ),
-        KvFormat::Bf16 => (
+        KvFormat::Bf16 | KvFormat::Nvfp4 => (
             MetalDtype::BFloat16,
             PageLayout::default(),
             Inkling2KvDtype::Bf16,

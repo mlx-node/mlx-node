@@ -500,17 +500,24 @@ mod rollback_tests {
                 "{stream_label}: snapshot_for_append_lazy must not trigger any blocking eval"
             );
 
-            // 2. One shared `materialize_append_rollbacks` performs EXACTLY ONE waited eval.
+            // 2. One shared `materialize_append_rollbacks`: on CUDA, submits
+            //    asynchronously (0 host waits, serialized by CUDA's FIFO default
+            //    stream); on Metal/CPU, performs EXACTLY ONE waited eval.
             let rb_refs: Vec<&DFlash2AppendRollback> = rollbacks.iter().collect();
             DFlash2ContextCache::materialize_append_rollbacks(
                 &rb_refs,
                 "dflash2::snapshot_for_append_batch",
             )
             .unwrap();
+            let expected_waits = if mlx_core::accelerator::cuda_ops_available() {
+                Vec::new()
+            } else {
+                vec!["dflash2::snapshot_for_append_batch".to_string()]
+            };
             assert_eq!(
                 mlx_core::array::take_waited_evals(),
-                vec!["dflash2::snapshot_for_append_batch".to_string()],
-                "{stream_label}: 4 wrapped lanes must materialize in ONE shared eval, not 4"
+                expected_waits,
+                "{stream_label}: 4 wrapped lanes must use 0 host waits on CUDA or ONE shared eval on Metal/CPU"
             );
 
             // 3. Evaluate `append_batched` across all 4 lanes so GPU storage is
@@ -709,10 +716,15 @@ mod rollback_tests {
             "dflash2::snapshot_for_append_batch",
         )
         .unwrap();
+        let expected_big_waits = if mlx_core::accelerator::cuda_ops_available() {
+            Vec::new()
+        } else {
+            vec!["dflash2::snapshot_for_append_batch".to_string()]
+        };
         assert_eq!(
             mlx_core::array::take_waited_evals(),
-            vec!["dflash2::snapshot_for_append_batch".to_string()],
-            "oversized append must materialize saved live segments in one barrier"
+            expected_big_waits,
+            "oversized append must use 0 host waits on CUDA or one sync barrier on Metal/CPU"
         );
 
         let base = cache.logical_len();

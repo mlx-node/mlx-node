@@ -3051,6 +3051,12 @@ export declare class Qwen4ExpModel {
    * for a temporary cache, and after `closeCache` or `dispose`.
    */
   stateTierNamespace(): string | null;
+  /**
+   * Snapshot of this model's per-model SSD cold-cache counters while its
+   * state tier is open; returns the disabled all-zero default when off or
+   * closed.
+   */
+  coldCacheStats(): ColdCacheStats;
   /** Whether the validated checkpoint has a supported image tower. */
   supportsImages(): boolean;
   /** Plan the expanded prompt using the same processor and limits as prefill. */

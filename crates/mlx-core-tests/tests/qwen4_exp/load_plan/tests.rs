@@ -3112,3 +3112,176 @@ fn ssd_kv_admission_enforces_full_native_query_tile_hot_slot_floor() {
         .expect("16-head config must admit hot_slots=2052");
     assert_eq!(resolved_16.hot_slots_per_layer, 2_052);
 }
+
+#[test]
+fn nvfp4_kv_format_host_policy_and_projected_bytes() {
+    use mlx_core::models::qwen4_exp::cuda_sm_supports_nvfp4_kv;
+
+    // SM compute capability policy: Blackwell (sm >= 12.0) only.
+    assert!(cuda_sm_supports_nvfp4_kv(Some((12, 0))));
+    assert!(cuda_sm_supports_nvfp4_kv(Some((12, 1))));
+    assert!(cuda_sm_supports_nvfp4_kv(Some((13, 0))));
+    assert!(!cuda_sm_supports_nvfp4_kv(Some((9, 0))));
+    assert!(!cuda_sm_supports_nvfp4_kv(Some((8, 9))));
+    assert!(!cuda_sm_supports_nvfp4_kv(Some((8, 0))));
+    assert!(!cuda_sm_supports_nvfp4_kv(None));
+
+    let mut c = flash_next_config();
+
+    // Blackwell CUDA paged -> defaults to Nvfp4; explicit bf16 still allowed; int8 rejected.
+    assert_eq!(
+        resolve_kv_format_for_host("Q", None, &c, false, true).unwrap(),
+        KvFormat::Nvfp4
+    );
+    assert_eq!(
+        resolve_kv_format_for_host("Q", Some("nvfp4"), &c, false, true).unwrap(),
+        KvFormat::Nvfp4
+    );
+    assert_eq!(
+        resolve_kv_format_for_host("Q", Some("bf16"), &c, false, true).unwrap(),
+        KvFormat::Bf16
+    );
+    assert!(resolve_kv_format_for_host("Q", Some("int8"), &c, false, true).is_err());
+
+    // Non-Blackwell CUDA / CPU -> defaults to Bf16; explicit nvfp4 rejected with clear error.
+    assert_eq!(
+        resolve_kv_format_for_host("Q", None, &c, false, false).unwrap(),
+        KvFormat::Bf16
+    );
+    let err_non_bw = resolve_kv_format_for_host("Q", Some("nvfp4"), &c, false, false).unwrap_err();
+    assert!(
+        err_non_bw.reason.contains("Blackwell") && err_non_bw.reason.contains("bf16"),
+        "{err_non_bw}"
+    );
+
+    // Metal -> defaults to Int8; explicit nvfp4 rejected.
+    assert_eq!(
+        resolve_kv_format_for_host("Q", None, &c, true, false).unwrap(),
+        KvFormat::Int8
+    );
+    assert!(resolve_kv_format_for_host("Q", Some("nvfp4"), &c, true, false).is_err());
+    assert!(resolve_kv_format_for_host("Q", Some("nvfp4"), &c, true, true).is_err());
+
+    // Incompatible geometry (e.g. non-BF16 activations or head_dim != 256) falls back to Bf16.
+    c.head_dim = 128;
+    assert_eq!(
+        resolve_kv_format_for_host("Q", None, &c, false, true).unwrap(),
+        KvFormat::Bf16
+    );
+    assert!(resolve_kv_format_for_host("Q", Some("nvfp4"), &c, false, true).is_err());
+
+    // Exact NVFP4+FP8 page geometry & projected resident bytes parity vs live LayerKVPool.
+    let mut nv_cfg = flash_next_config();
+    nv_cfg.kv_format = KvFormat::Nvfp4;
+    let layout = flash_next_layout(&nv_cfg);
+    // 12 full-attention layers × (2 × (8192 + 1024) + 1024) = 12 × 19,456 = 233,472 B/page.
+    assert_eq!(layout.page_bytes(), 12 * 19_456);
+    let bf16_cfg = flash_next_config();
+    let bf16_layout = flash_next_layout(&bf16_cfg);
+    assert_eq!(bf16_layout.page_bytes(), 811_008);
+
+    let initial_blocks = 16u32;
+    let max_blocks = 64u32;
+    let projected = projected_initial_pool_resident_bytes(&nv_cfg, initial_blocks, max_blocks);
+    assert!(projected >= u64::from(initial_blocks) * layout.page_bytes());
+
+    if mlx_core::accelerator::cuda_ops_available() {
+        let live_adapter = mlx_core::models::qwen4_exp::paged::create_with_blocks(
+            &nv_cfg,
+            initial_blocks,
+            max_blocks,
+        )
+        .unwrap();
+        assert_eq!(
+            projected,
+            live_adapter.layer_kv_pool().resident_bytes(),
+            "projected_initial_pool_resident_bytes for Nvfp4 must match live LayerKVPool::resident_bytes()"
+        );
+    }
+}
+
+#[test]
+fn nvfp4_kv_format_respects_exact_and_strict_precision_plans() {
+    use mlx_core::models::qwen4_exp::precision::{Plan, with_plan};
+    use mlx_core::models::qwen4_exp::with_cuda_qwen4_fast;
+
+    let c = flash_next_config();
+
+    // Normal Blackwell paged fast plan -> defaults to Nvfp4; explicit nvfp4 accepted.
+    with_plan(Plan::DEFAULT_FAST, || {
+        assert_eq!(
+            resolve_kv_format_for_host("Q", None, &c, false, true).unwrap(),
+            KvFormat::Nvfp4
+        );
+        assert_eq!(
+            resolve_kv_format_for_host("Q", Some("nvfp4"), &c, false, true).unwrap(),
+            KvFormat::Nvfp4
+        );
+        assert_eq!(
+            resolve_kv_format_for_host("Q", Some("bf16"), &c, false, true).unwrap(),
+            KvFormat::Bf16
+        );
+    });
+
+    // `exact` plan -> implicit Blackwell selection stays Bf16; explicit nvfp4 cleanly rejected.
+    with_plan(Plan::EXACT, || {
+        assert_eq!(
+            resolve_kv_format_for_host("Q", None, &c, false, true).unwrap(),
+            KvFormat::Bf16
+        );
+        assert_eq!(
+            resolve_kv_format_for_host("Q", Some("bf16"), &c, false, true).unwrap(),
+            KvFormat::Bf16
+        );
+        let err = resolve_kv_format_for_host("Q", Some("nvfp4"), &c, false, true).unwrap_err();
+        assert!(
+            err.reason.contains("exact/strict") && err.reason.contains("bf16"),
+            "{err}"
+        );
+        // Metal default remains Int8 unaffected by CUDA fast plan.
+        assert_eq!(
+            resolve_kv_format_for_host("Q", None, &c, true, false).unwrap(),
+            KvFormat::Int8
+        );
+        if !mlx_core::accelerator::host_has_metal() {
+            assert_eq!(resolve_kv_format("Q", None, &c).unwrap(), KvFormat::Bf16);
+            assert!(resolve_kv_format("Q", Some("nvfp4"), &c).is_err());
+        }
+    });
+
+    // `strict` plan -> implicit Blackwell selection stays Bf16; explicit nvfp4 cleanly rejected.
+    with_plan(Plan::STRICT_REFERENCE, || {
+        assert_eq!(
+            resolve_kv_format_for_host("Q", None, &c, false, true).unwrap(),
+            KvFormat::Bf16
+        );
+        let err = resolve_kv_format_for_host("Q", Some("nvfp4"), &c, false, true).unwrap_err();
+        assert!(
+            err.reason.contains("exact/strict") && err.reason.contains("bf16"),
+            "{err}"
+        );
+        if !mlx_core::accelerator::host_has_metal() {
+            assert_eq!(resolve_kv_format("Q", None, &c).unwrap(), KvFormat::Bf16);
+            assert!(resolve_kv_format("Q", Some("nvfp4"), &c).is_err());
+        }
+    });
+
+    // `MLX_QWEN4_CUDA_FAST=0` (fast-path disabled) -> stays Bf16; explicit nvfp4 rejected.
+    with_plan(Plan::DEFAULT_FAST, || {
+        with_cuda_qwen4_fast(false, || {
+            assert_eq!(
+                resolve_kv_format_for_host("Q", None, &c, false, true).unwrap(),
+                KvFormat::Bf16
+            );
+            let err = resolve_kv_format_for_host("Q", Some("nvfp4"), &c, false, true).unwrap_err();
+            assert!(
+                err.reason.contains("MLX_QWEN4_CUDA_FAST=0") && err.reason.contains("bf16"),
+                "{err}"
+            );
+            if !mlx_core::accelerator::host_has_metal() {
+                assert_eq!(resolve_kv_format("Q", None, &c).unwrap(), KvFormat::Bf16);
+                assert!(resolve_kv_format("Q", Some("nvfp4"), &c).is_err());
+            }
+        });
+    });
+}

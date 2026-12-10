@@ -13584,7 +13584,7 @@ mod gpu_paged_parity_tests {
             MetalDtype::Float16 => 2.5e-3,
             MetalDtype::BFloat16 => 4.0e-3,
             MetalDtype::Int8 => 8.0e-3,
-            MetalDtype::Float32 => unreachable!(),
+            MetalDtype::Float32 | MetalDtype::Nvfp4 | MetalDtype::Fp8E4M3 => unreachable!(),
         };
         assert_close(label, &got, &expected, tol);
         if dtype == MetalDtype::Int8 {
@@ -15267,12 +15267,14 @@ mod gpu_paged_parity_tests {
 
         // 4 layers (8 planes), block_size=32, num_kv_heads=4, head_size=256, BF16:
         // 1 block/plane = 64 KiB. Start at 1 gran per plane (32 blocks for 2 MiB gran)
-        // and grow geometrically by 8 * gran (16 MiB = one full VMM chunk) in one step
-        // so chunk 0 = [0..gran] and chunk 1 = [gran..9*gran] (288 blocks total).
+        // and grow geometrically by one full VMM chunk (`vmm_max_chunk_bytes()`) in one
+        // step so chunk 0 = [0..gran] and chunk 1 = [gran..gran+max_chunk].
         let per_plane_block = 64u64 << 10;
         assert_eq!(gran % per_plane_block, 0);
         let boundary_blocks = (gran / per_plane_block) as u32;
-        let chunk_blocks = ((16u64 << 20).max(gran) / gran) as u32 * boundary_blocks;
+        let max_chunk = mlx_paged_attn::LayerKVPool::vmm_max_chunk_bytes();
+        assert!(max_chunk > 0, "CUDA VMM max chunk size must be positive");
+        let chunk_blocks = (max_chunk.max(gran) / gran) as u32 * boundary_blocks;
         assert!(
             chunk_blocks >= boundary_blocks * 2,
             "geometric chunk must span multiple extents"
@@ -15284,7 +15286,7 @@ mod gpu_paged_parity_tests {
             num_kv_heads: 4,
             head_size: 256,
             num_layers: 4,
-            gpu_memory_mb: 512,
+            gpu_memory_mb: 1024,
             max_seq_len: Some(grown_blocks * 32),
             max_batch_size: Some(2),
         };

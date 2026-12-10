@@ -2109,19 +2109,19 @@ impl super::super::super::Inner {
                 }
             }
 
-            // 5. Materialize final per-lane VerifyTree / SampledVerifyTree and
-            //    TreeDeviceViews (consuming RNG only now that admission is final!).
-            let (final_trees, sampled_trees, views, total_rows) = match (|| -> Result<_> {
+            // 5. Materialize final per-lane VerifyTree / SampledVerifyTree
+            //    (consuming RNG only now that admission is final!). Skip
+            //    per-lane `to_device_views()` because `verify_lanes_tree_deferred`
+            //    packs all wave metadata into one shared pinned buffer.
+            let (final_trees, sampled_trees, total_rows) = match (|| -> Result<_> {
                 let mut final_trees: Vec<VerifyTree> = Vec::with_capacity(num_lanes);
                 let mut sampled_trees: Vec<Option<SampledVerifyTree>> =
                     (0..num_lanes).map(|_| None).collect();
-                let mut views: Vec<TreeDeviceViews> = Vec::with_capacity(num_lanes);
                 for (idx, req) in lanes.iter_mut().enumerate() {
                     if !lane_speculative[idx] {
                         let tree = greedy_trees[idx].take().ok_or_else(|| {
                             Error::from_reason("Qwen4 scheduled multi-lane tree missing AR tree")
                         })?;
-                        let v = tree.to_device_views()?;
                         if !per_lane_greedy[idx] {
                             sampled_trees[idx] = Some(SampledVerifyTree {
                                 tree: tree.clone(),
@@ -2132,16 +2132,13 @@ impl super::super::super::Inner {
                             });
                         }
                         final_trees.push(tree);
-                        views.push(v);
                     } else if per_lane_greedy[idx] {
                         let tree = greedy_trees[idx].take().ok_or_else(|| {
                             Error::from_reason(
                                 "Qwen4 scheduled multi-lane tree missing greedy tree",
                             )
                         })?;
-                        let v = tree.to_device_views()?;
                         final_trees.push(tree);
-                        views.push(v);
                     } else {
                         let lattice = lattices[idx].as_ref().ok_or_else(|| {
                             Error::from_reason("Qwen4 scheduled multi-lane tree missing lattice")
@@ -2175,10 +2172,8 @@ impl super::super::super::Inner {
                                 rng,
                             )
                         };
-                        let v = sampled.tree.to_device_views()?;
                         final_trees.push(sampled.tree.clone());
                         sampled_trees[idx] = Some(sampled);
-                        views.push(v);
                     }
                 }
                 let total_rows: usize = final_trees.iter().map(VerifyTree::len).sum();
@@ -2187,7 +2182,7 @@ impl super::super::super::Inner {
                         "Qwen4 scheduled multi-lane tree total_rows={total_rows} exceeds {max_total_rows}"
                     )));
                 }
-                Ok((final_trees, sampled_trees, views, total_rows))
+                Ok((final_trees, sampled_trees, total_rows))
             })() {
                 Ok(v) => v,
                 Err(err) => {
@@ -2212,7 +2207,7 @@ impl super::super::super::Inner {
                     vlanes.push(VerifyTreeLane {
                         seq: req.seq_id,
                         tree: &final_trees[idx],
-                        views: &views[idx],
+                        views: None,
                         state,
                         ticket: None,
                         taps: None,
@@ -2554,7 +2549,7 @@ impl super::super::super::Inner {
         }
         let mut results: Vec<Result<()>> = Vec::with_capacity(commits.len());
         let mut committed_seqs: Vec<SeqId> = Vec::with_capacity(commits.len());
-        let mut tap_flush_arrays: Vec<MxArray> = Vec::new();
+        let mut tap_flush_by_seq: Vec<(SeqId, Vec<MxArray>)> = Vec::with_capacity(commits.len());
         let mut any_war_eval = false;
 
         self.in_decode_pass(|inner| {
@@ -2669,7 +2664,7 @@ impl super::super::super::Inner {
                     any_war_eval |= needs_war_eval;
                     inner.sync_saved_history_from_decoder();
                     if let Some(rows) = compacted_rows {
-                        tap_flush_arrays.extend(rows.iter().cloned());
+                        tap_flush_by_seq.push((seq_id, rows.clone()));
                         if let Some(slot) = inner.draft.as_mut()
                             && let Some(lane) = slot.lanes.get_mut(&seq_id).filter(|l| l.active_turn)
                         {
@@ -2713,19 +2708,70 @@ impl super::super::super::Inner {
                 slot.pending_multi_lane_tree = None;
             }
             if !committed_seqs.is_empty() {
-                let flush_res = (|| -> Result<()> {
+                // Determine which committed lanes qualify for Stage A eager
+                // DFlash2 context append before submitting the target batch so
+                // their raw taps can be held in `eager_tap_fallback` instead of
+                // being flushed redundantly with target state.
+                let mut eager_ready: Vec<(SeqId, Vec<u32>)> = Vec::new();
+                if let Some(slot) = inner.draft.as_ref() {
+                    let expected_taps = slot.model.config.target_layers.len();
+                    let active_seq = inner.active_seq;
+                    let decoder_history = inner.decoder.history.as_slice();
+                    let rows_map = &inner.rows;
+                    for &seq_id in &committed_seqs {
+                        let Some(history) = super::seq_history_ref(
+                            active_seq,
+                            decoder_history,
+                            rows_map,
+                            seq_id,
+                        ) else {
+                            continue;
+                        };
+                        let Some(lane) = slot.lanes.get(&seq_id).filter(|l| l.active_turn) else {
+                            continue;
+                        };
+                        let ctx_len = usize::try_from(lane.context.logical_len()).ok();
+                        if lane.pending_taps.len() == 1
+                            && let Some(base) = ctx_len
+                            && base < history.len()
+                            && lane.context.token_history() == &history[..base]
+                            && lane.pending_taps[0].first == base
+                            && lane.pending_taps[0].rows().ok() == Some(history.len() - base)
+                            && lane.pending_taps[0].hidden.len() == expected_taps
+                            && expected_taps > 0
+                            && slot
+                                .model
+                                .validate_context_for_append(&lane.context, history.len() - base)
+                                .is_ok()
+                        {
+                            eager_ready.push((seq_id, history[base..].to_vec()));
+                        }
+                    }
+                }
+
+                let (eager_tap_fallback, non_eager_taps): (
+                    Vec<(SeqId, Vec<MxArray>)>,
+                    Vec<(SeqId, Vec<MxArray>)>,
+                ) = tap_flush_by_seq
+                    .into_iter()
+                    .partition(|(seq_id, _)| eager_ready.iter().any(|(s, _)| s == seq_id));
+
+                // 1. Submit committed target state (KV writes, caches, pending
+                //    GDN, and non-eager taps) FIRST so a later draft-only
+                //    submission failure can never fail already-committed turns.
+                let target_flush_res = (|| -> Result<()> {
                     let pool_writes = inner
                         .decoder
                         .paged
                         .as_ref()
                         .map(|a| a.pending_pool_write_arrays_for_eval())
                         .unwrap_or_default();
-                    let mut to_flush: Vec<&MxArray> = Vec::new();
+                    let mut target_flush: Vec<&MxArray> = Vec::new();
                     for &seq_id in &committed_seqs {
                         if inner.active_seq == Some(seq_id) {
-                            to_flush
+                            target_flush
                                 .extend(inner.decoder.caches.iter().flat_map(LayerCache::arrays));
-                            to_flush.extend(
+                            target_flush.extend(
                                 inner
                                     .decoder
                                     .cuda_pending_gdn
@@ -2734,23 +2780,28 @@ impl super::super::super::Inner {
                                     .flat_map(super::super::CudaPendingGdn::arrays),
                             );
                         } else if let Some(st) = inner.rows.get(&seq_id) {
-                            to_flush.extend(st.arrays());
+                            target_flush.extend(st.arrays());
                         }
                     }
-                    to_flush.extend(tap_flush_arrays.iter());
-                    to_flush.extend(pool_writes.iter());
-                    if !to_flush.is_empty() {
-                        if any_war_eval {
-                            // Hoisted WAR sync: drain all lanes' in-place KV
-                            // compactions ONCE after all lanes commit instead
-                            // of blocking per lane inside the commit loop.
+                    for (_, rows) in &non_eager_taps {
+                        target_flush.extend(rows.iter());
+                    }
+                    target_flush.extend(pool_writes.iter());
+                    if !target_flush.is_empty() {
+                        if any_war_eval && !crate::accelerator::cuda_ops_available() {
+                            // Non-CUDA fallback: drain in-place KV compactions synchronously.
                             MxArray::eval_arrays_with_context(
-                                &to_flush,
+                                &target_flush,
                                 "qwen4::draft::commit_multi_lane_tree_war",
                             )?;
                         } else {
+                            // On CUDA, every cross-stream op (`mlx_cuda_kv_copy_{d2d,d2h,h2d}_batch`,
+                            // `try_grow_pool`, `shrink_to`) unconditionally synchronizes
+                            // `default_stream(Device::gpu)` before touching recycled blocks, and
+                            // same-stream next-wave writes execute strictly after compaction on
+                            // CUDA's FIFO default stream.
                             MxArray::async_eval_arrays_with_context(
-                                &to_flush,
+                                &target_flush,
                                 "qwen4::draft::commit_multi_lane_tree",
                             )?;
                         }
@@ -2760,12 +2811,129 @@ impl super::super::super::Inner {
                     }
                     Ok(())
                 })();
-                if let Err(err) = flush_res {
+                if let Err(err) = target_flush_res {
                     crate::array::synchronize();
                     if let Some(adapter) = inner.decoder.paged.as_mut() {
                         adapter.discard_pending_pool_writes();
                     }
                     return Err(err);
+                }
+
+                // 2. Stage A eager DFlash2 context append: fuse + project +
+                //    write accepted target taps into each ready draft lane's
+                //    ring KV cache and submit its draft ring arrays in an
+                //    isolated async eval batch. Keep `DFlash2AppendRollback`
+                //    and `pending_taps` intact until the draft submission
+                //    succeeds; any draft error rolls back cleanly, flushes
+                //    `eager_tap_fallback` best-effort, logs a warning, and
+                //    NEVER fails the already-committed target turns.
+                let mut fallback_tap_seqs: Vec<SeqId> = Vec::new();
+                if !eager_ready.is_empty()
+                    && let Some(slot) = inner.draft.as_mut()
+                {
+                    let model = std::sync::Arc::clone(&slot.model);
+                    let mut extracted: Vec<(
+                        SeqId,
+                        super::DraftLane,
+                        Vec<u32>,
+                        DFlash2AppendRollback,
+                    )> = Vec::with_capacity(eager_ready.len());
+                    for (seq, kept_tokens) in eager_ready {
+                        if let Some(lane) = slot.lanes.remove(&seq) {
+                            match lane.context.snapshot_for_append_lazy(kept_tokens.len()) {
+                                Ok(rb) => extracted.push((seq, lane, kept_tokens, rb)),
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "Qwen4Exp draft: eager commit snapshot failed for seq {seq} ({err}); deferring to next wave"
+                                    );
+                                    slot.lanes.insert(seq, lane);
+                                    fallback_tap_seqs.push(seq);
+                                }
+                            }
+                        }
+                    }
+                    if !extracted.is_empty() {
+                        let rb_refs: Vec<&DFlash2AppendRollback> =
+                            extracted.iter().map(|(_, _, _, rb)| rb).collect();
+                        if let Err(err) = DFlash2ContextCache::materialize_append_rollbacks(
+                            &rb_refs,
+                            "dflash2::snapshot_for_commit_eager_append",
+                        ) {
+                            tracing::warn!(
+                                "Qwen4Exp draft: eager commit rollback materialization failed ({err}); deferring to next wave"
+                            );
+                            for (seq, lane, ..) in extracted {
+                                slot.lanes.insert(seq, lane);
+                                fallback_tap_seqs.push(seq);
+                            }
+                        } else {
+                            let fused_all = {
+                                let lane_taps: Vec<&[MxArray]> = extracted
+                                    .iter()
+                                    .map(|(_, lane, _, _)| lane.pending_taps[0].hidden.as_slice())
+                                    .collect();
+                                model.fuse_context_batched(&lane_taps)
+                            };
+                            let batch_res = fused_all.and_then(|fused| {
+                                let mut refs: Vec<(&mut DFlash2ContextCache, &[u32])> = extracted
+                                    .iter_mut()
+                                    .map(|(_, lane, toks, _)| (&mut lane.context, toks.as_slice()))
+                                    .collect();
+                                DFlash2ContextCache::append_batched(&model, &fused, &mut refs)
+                            });
+                            let draft_res = batch_res.and_then(|()| {
+                                let mut draft_flush: Vec<&MxArray> = Vec::new();
+                                for (_, lane, _, _) in &extracted {
+                                    lane.context.collect_arrays(&mut draft_flush);
+                                }
+                                if let Err(err) = submit_eager_draft_flush(&draft_flush) {
+                                    crate::array::synchronize();
+                                    return Err(err);
+                                }
+                                Ok(())
+                            });
+                            match draft_res {
+                                Ok(()) => {
+                                    for (seq, mut lane, _, _) in extracted {
+                                        lane.pending_taps.clear();
+                                        lane.pre_propose_rollback = None;
+                                        lane.context.clear_pre_propose_handles();
+                                        slot.lanes.insert(seq, lane);
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "Qwen4Exp draft: eager commit append_batched failed ({err}); restoring draft rollbacks and keeping pending_taps"
+                                    );
+                                    for (seq, mut lane, _, rb) in extracted {
+                                        if let Err(rb_err) = lane.context.restore_append_rollback(rb)
+                                        {
+                                            tracing::warn!(
+                                                "Qwen4Exp draft: eager commit rollback failed for seq {seq} ({rb_err}); resetting draft context"
+                                            );
+                                            lane.context.reset();
+                                        }
+                                        slot.lanes.insert(seq, lane);
+                                        fallback_tap_seqs.push(seq);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !fallback_tap_seqs.is_empty() {
+                    let mut fallback_flush: Vec<&MxArray> = Vec::new();
+                    for (seq_id, rows) in &eager_tap_fallback {
+                        if fallback_tap_seqs.contains(seq_id) {
+                            fallback_flush.extend(rows.iter());
+                        }
+                    }
+                    if !fallback_flush.is_empty() {
+                        let _ = MxArray::async_eval_arrays_with_context(
+                            &fallback_flush,
+                            "qwen4::draft::eager_append_tap_fallback",
+                        );
+                    }
                 }
             }
             Ok(results)
@@ -2798,4 +2966,38 @@ impl super::super::super::Inner {
             }
         }
     }
+
+    /// Arm a one-shot fault injection that fails the eager DFlash2 draft
+    /// `async_eval` submission inside `commit_scheduled_multi_lane_verify_tree`
+    /// after target commit and target submission have succeeded.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn with_fail_next_eager_draft_async_eval<T>(f: impl FnOnce() -> T) -> T {
+        struct Guard(bool);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                FAIL_NEXT_EAGER_DRAFT_ASYNC_EVAL.with(|c| c.set(self.0));
+            }
+        }
+        let prev = FAIL_NEXT_EAGER_DRAFT_ASYNC_EVAL.with(|c| c.replace(true));
+        let _guard = Guard(prev);
+        f()
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+std::thread_local! {
+    static FAIL_NEXT_EAGER_DRAFT_ASYNC_EVAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn submit_eager_draft_flush(draft_flush: &[&MxArray]) -> Result<()> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if FAIL_NEXT_EAGER_DRAFT_ASYNC_EVAL.with(|c| c.replace(false)) {
+        return Err(Error::from_reason(
+            "injected eager DFlash2 async_eval failure for test",
+        ));
+    }
+    if !draft_flush.is_empty() {
+        MxArray::async_eval_arrays_with_context(draft_flush, "qwen4::draft::eager_append_batched")?;
+    }
+    Ok(())
 }

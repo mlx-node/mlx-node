@@ -962,6 +962,20 @@ impl TierHandle {
         self.mode_inner()
     }
 
+    /// Snapshot of this tier's cold-cache counters while open (or still
+    /// mounted after a write error, with `enabled: false`); returns the
+    /// all-zero disabled default when absent, closed, or dropped.
+    pub fn cold_cache_stats(&self) -> crate::cold_tier::ColdCacheStatsJs {
+        match self.0.as_ref().and_then(std::sync::Weak::upgrade) {
+            Some(tier) if !tier.is_closed() => {
+                let mut stats = crate::cold_tier::cold_cache_stats_from_manager(&tier.manager);
+                stats.enabled = tier.is_open();
+                stats
+            }
+            _ => crate::cold_tier::ColdCacheStatsJs::default(),
+        }
+    }
+
     fn mode_inner(&self) -> &'static str {
         match self.0.as_ref().and_then(std::sync::Weak::upgrade) {
             Some(tier) if tier.is_open() => {

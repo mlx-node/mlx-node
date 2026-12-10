@@ -42,6 +42,12 @@ struct TreeSparseBlockPlan {
 
 struct PagedTreeSparsePlan {
     blocks: Vec<TreeSparseBlockPlan>,
+    /// `[E, 4]` Int32 source indices (`>= 0`: row in `ik_rows`, `< 0`: tail slot `-(s+1)`).
+    src_indices: MxArray,
+    /// `[E]` Int32 exact RoPE positions per extra block.
+    block_positions: MxArray,
+    /// Tail row indices (`0..3`) needed from `pre_index_tail`.
+    tail_slot_indices: Vec<usize>,
     extra_kv_slots: MxArray,
     row_extra_ids: MxArray,
     row_extra_cnt: MxArray,
@@ -49,8 +55,15 @@ struct PagedTreeSparsePlan {
 }
 
 struct PagedMultiLaneTreeSparsePlan {
-    /// `(lane_idx, block_plan)` for each extra 4-token block across all lanes (`len <= 32`).
+    /// `(lane_idx, block_plan)` for each extra 4-token block across all lanes (`len <= 32`;
+    /// empty when this is a fixed-topology `E = 1` dummy plan for `any_sparse_row && E == 0`).
     blocks: Vec<(usize, TreeSparseBlockPlan)>,
+    /// `[E, 4]` Int32 source indices (`>= 0`: row in `ik_all`, `< 0`: tail slot `-(s+1)`).
+    src_indices: MxArray,
+    /// `[E]` Int32 exact RoPE positions per extra block.
+    block_positions: MxArray,
+    /// `(lane_idx, tail_idx)` for each committed tail slot `0..num_tail_slots` (`<= 12`).
+    tail_slot_sources: Vec<(usize, usize)>,
     extra_kv_slots: MxArray,
     row_extra_ids: MxArray,
     row_extra_cnt: MxArray,
@@ -77,11 +90,84 @@ pub(in super::super) struct PagedTreeQsaPlan {
     sparse: Option<PagedTreeSparsePlan>,
 }
 
+struct PendingPagedMultiLaneTreeSparsePlan {
+    blocks: Vec<(usize, TreeSparseBlockPlan)>,
+    src_indices_slot: crate::array::PackedU32Slot,
+    block_positions_slot: crate::array::PackedU32Slot,
+    tail_slot_sources: Vec<(usize, usize)>,
+    extra_kv_slots_slot: crate::array::PackedU32Slot,
+    row_extra_ids_slot: crate::array::PackedU32Slot,
+    row_extra_cnt_slot: crate::array::PackedU32Slot,
+    tail_mask_slot: Option<crate::array::PackedU32Slot>,
+}
+
+/// Deferred slot handles for [`PagedMultiLaneTreeQsaPlan`] queued into a shared
+/// wave-level [`crate::array::PackedU32Builder`].
+pub(in super::super) struct PendingPagedMultiLaneTreeQsaPlan {
+    total_rows: usize,
+    lane_row_offsets: Vec<usize>,
+    lane_bases: Vec<usize>,
+    expected_index_blocks: Vec<usize>,
+    lane_any_sparse: Vec<bool>,
+    need_indexer: bool,
+    lane_tree_slots: Vec<Vec<i32>>,
+    all_positions_3d: Vec<[i64; 3]>,
+    slot_slot: crate::array::PackedU32Slot,
+    pos_slot: crate::array::PackedU32Slot,
+    bt: MxArray,
+    r2l_slot: crate::array::PackedU32Slot,
+    qends_slot: crate::array::PackedU32Slot,
+    lane_nb_slot: crate::array::PackedU32Slot,
+    tree_mask_slot: crate::array::PackedU32Slot,
+    lane_tree_base_pos_slot: crate::array::PackedU32Slot,
+    lane_tree_len_slot: crate::array::PackedU32Slot,
+    sparse: Option<PendingPagedMultiLaneTreeSparsePlan>,
+}
+
+impl PendingPagedMultiLaneTreeQsaPlan {
+    pub(in super::super) fn finish(self, packed: &[MxArray]) -> PagedMultiLaneTreeQsaPlan {
+        let tree_mask = packed[self.tree_mask_slot.index()].clone();
+        let sparse = self.sparse.map(|sp| PagedMultiLaneTreeSparsePlan {
+            blocks: sp.blocks,
+            src_indices: packed[sp.src_indices_slot.index()].clone(),
+            block_positions: packed[sp.block_positions_slot.index()].clone(),
+            tail_slot_sources: sp.tail_slot_sources,
+            extra_kv_slots: packed[sp.extra_kv_slots_slot.index()].clone(),
+            row_extra_ids: packed[sp.row_extra_ids_slot.index()].clone(),
+            row_extra_cnt: packed[sp.row_extra_cnt_slot.index()].clone(),
+            tail_mask: sp
+                .tail_mask_slot
+                .map_or_else(|| tree_mask.clone(), |s| packed[s.index()].clone()),
+        });
+        PagedMultiLaneTreeQsaPlan {
+            total_rows: self.total_rows,
+            lane_row_offsets: self.lane_row_offsets,
+            lane_bases: self.lane_bases,
+            expected_index_blocks: self.expected_index_blocks,
+            lane_any_sparse: self.lane_any_sparse,
+            need_indexer: self.need_indexer,
+            lane_tree_slots: self.lane_tree_slots,
+            all_positions_3d: self.all_positions_3d,
+            slot_arr: packed[self.slot_slot.index()].clone(),
+            pos_arr: packed[self.pos_slot.index()].clone(),
+            bt: self.bt,
+            r2l: packed[self.r2l_slot.index()].clone(),
+            qends: packed[self.qends_slot.index()].clone(),
+            lane_nb: packed[self.lane_nb_slot.index()].clone(),
+            tree_mask,
+            lane_tree_base_pos: packed[self.lane_tree_base_pos_slot.index()].clone(),
+            lane_tree_len: packed[self.lane_tree_len_slot.index()].clone(),
+            sparse,
+        }
+    }
+}
+
 /// Layer-invariant paged BF16 CUDA multi-lane tree QSA metadata built ONCE per
 /// `verify_lanes_tree_deferred` pass (`L in 1..=4`, `T_tot <= 32`) and shared
 /// across all 12 QSA layers.
 pub(in super::super) struct PagedMultiLaneTreeQsaPlan {
     total_rows: usize,
+    lane_row_offsets: Vec<usize>,
     lane_bases: Vec<usize>,
     expected_index_blocks: Vec<usize>,
     lane_any_sparse: Vec<bool>,
@@ -172,6 +258,57 @@ impl Decoder {
             weight_offset,
             start_pos,
             c.indexer_compress_ratio,
+        )
+    }
+
+    /// Batched single-launch CUDA gather + indexer K-pool compression across
+    /// `E` extra tree blocks (eliminates 40-120 per-block slice/concat/compress
+    /// launches per wave with 0-ULP parity vs `cuda_compress_index_blocks`).
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn cuda_compress_index_blocks_gather(
+        &mut self,
+        ik_all: &MxArray,
+        tail_rows: &[&MxArray],
+        src_indices: &MxArray,
+        block_positions: &MxArray,
+        i: usize,
+    ) -> Result<Option<MxArray>> {
+        let c = self.config.clone();
+        if !super::super::super::cuda_qwen4_fast_enabled()
+            || c.indexer_compress_ratio != 4
+            || self.has_media_rope()
+            || ik_all.dtype()? != DType::BFloat16
+            || tail_rows.len() > 12
+        {
+            return Ok(None);
+        }
+        let p = format!("layers.{i}.self_attn");
+        let g = format!("blk.{i}");
+        let w = self.dense(
+            &format!("{p}.indexer.k_layernorm.weight"),
+            &format!("{g}.indexer.k_norm.weight"),
+        )?;
+        if !matches!(w.dtype()?, DType::Float32 | DType::BFloat16) {
+            return Ok(None);
+        }
+        let weight_offset = if self.gguf() { 0.0f32 } else { 1.0f32 };
+        let (inv_freq, mscale) = match &self.cuda_yarn_params {
+            Some((arr, ms)) => (Some(arr), *ms),
+            None if self.yarn.is_some() => return Ok(None),
+            None => (None, 1.0f32),
+        };
+        crate::kernels::qwen4::index_kpool_compress_gather_cuda(
+            ik_all,
+            tail_rows,
+            src_indices,
+            block_positions,
+            &w,
+            inv_freq,
+            c.rope_dims(),
+            c.rope_theta() as f32,
+            mscale,
+            c.rms_norm_eps as f32,
+            weight_offset,
         )
     }
 
@@ -492,14 +629,17 @@ impl Decoder {
         Ok(Some(gated))
     }
 
-    /// Whether the native CUDA BF16 paged QSA kernels (`paged_qk_norm_rope_kv_write_cuda`,
+    /// Whether the native CUDA BF16/NVFP4 paged QSA kernels (`paged_qk_norm_rope_kv_write_cuda`,
     /// `paged_qsa_prefill_cuda`, `paged_qsa_attention_batch_cuda`) can serve this decoder.
     pub fn can_use_cuda_paged_qsa(&self, dtype: DType) -> bool {
         let c = &self.config;
         self.paged.is_some()
             && super::super::super::cuda_paged_qsa_sm_supported()
             && super::super::super::cuda_qwen4_fast_enabled()
-            && c.kv_format == crate::transformer::KvFormat::Bf16
+            && matches!(
+                c.kv_format,
+                crate::transformer::KvFormat::Bf16 | crate::transformer::KvFormat::Nvfp4
+            )
             && c.head_dim == 256
             && c.num_key_value_heads > 0
             && c.num_attention_heads.is_multiple_of(c.num_key_value_heads)
@@ -546,7 +686,7 @@ impl Decoder {
             return Ok(None);
         }
         let layer = self.pool_layer(i);
-        let (slot_mapping, pos_arr, bt, k_pool, v_pool, k_scale, v_scale) = {
+        let (slot_mapping, pos_arr, bt, k_pool, v_pool, k_scale, v_scale, kv_mode) = {
             let Some(adapter) = self.paged.as_mut() else {
                 return Ok(None);
             };
@@ -610,7 +750,7 @@ impl Decoder {
             let (kp, vp, ks, vs, kv_mode) = adapter
                 .native_fused_write_pool_arrays(layer)
                 .map_err(Error::from_reason)?;
-            if kv_mode != 2 {
+            if !matches!(kv_mode, 2 | 5) {
                 return Ok(None);
             }
             (
@@ -621,6 +761,7 @@ impl Decoder {
                 vp,
                 ks,
                 vs,
+                kv_mode,
             )
         };
 
@@ -641,7 +782,7 @@ impl Decoder {
             Some((inv, ms)) => (Some(inv), ms),
             None => (None, 1.0f32),
         };
-        let Some((q, k_pool_out, v_pool_out)) =
+        let Some((q, k_pool_out, v_pool_out, k_scale_out, v_scale_out)) =
             crate::kernels::qwen4::paged_qk_norm_rope_kv_write_cuda(
                 qg,
                 &k_in,
@@ -650,6 +791,8 @@ impl Decoder {
                 &kw,
                 &k_pool,
                 &v_pool,
+                (kv_mode == 5).then_some(&k_scale),
+                (kv_mode == 5).then_some(&v_scale),
                 &slot_mapping,
                 &pos_arr,
                 inv_freq.as_ref(),
@@ -670,8 +813,8 @@ impl Decoder {
                     layer,
                     k_pool_out.clone(),
                     v_pool_out.clone(),
-                    k_scale,
-                    v_scale,
+                    k_scale_out.clone().unwrap_or(k_scale),
+                    v_scale_out.clone().unwrap_or(v_scale),
                 )
                 .map_err(Error::from_reason)?;
         }
@@ -746,6 +889,8 @@ impl Decoder {
             None,
             &k_pool_out,
             &v_pool_out,
+            k_scale_out.as_ref(),
+            v_scale_out.as_ref(),
             index_pool.as_ref(),
             &bt,
             base,
@@ -784,7 +929,7 @@ impl Decoder {
         let c = self.config.clone();
         let topk = c.indexer_budget / c.indexer_compress_ratio;
         let layer = self.pool_layer(i);
-        let (slot_i32, bt, max_pages, k_pool, v_pool, k_scale, v_scale) = {
+        let (slot_i32, bt, max_pages, k_pool, v_pool, k_scale, v_scale, kv_mode) = {
             let Some(adapter) = self.paged.as_mut() else {
                 return Ok(None);
             };
@@ -812,10 +957,10 @@ impl Decoder {
             let (kp, vp, ks, vs, kv_mode) = adapter
                 .native_fused_write_pool_arrays(layer)
                 .map_err(Error::from_reason)?;
-            if kv_mode != 2 {
+            if !matches!(kv_mode, 2 | 5) {
                 return Ok(None);
             }
-            (slot_i32, bt, max_pages, kp, vp, ks, vs)
+            (slot_i32, bt, max_pages, kp, vp, ks, vs, kv_mode)
         };
         let need_indexer = max_pages * 8 > topk;
         if need_indexer
@@ -881,7 +1026,7 @@ impl Decoder {
             Some((inv, ms)) => (Some(inv), ms),
             None => (None, 1.0f32),
         };
-        let Some((q, k_pool_out, v_pool_out)) =
+        let Some((q, k_pool_out, v_pool_out, k_scale_out, v_scale_out)) =
             crate::kernels::qwen4::paged_qk_norm_rope_kv_write_cuda(
                 qg,
                 &k_in,
@@ -890,6 +1035,8 @@ impl Decoder {
                 &kw,
                 &k_pool,
                 &v_pool,
+                (kv_mode == 5).then_some(&k_scale),
+                (kv_mode == 5).then_some(&v_scale),
                 &slot_mapping,
                 &pos_arr,
                 inv_freq.as_ref(),
@@ -910,8 +1057,8 @@ impl Decoder {
                     layer,
                     k_pool_out.clone(),
                     v_pool_out.clone(),
-                    k_scale,
-                    v_scale,
+                    k_scale_out.clone().unwrap_or(k_scale),
+                    v_scale_out.clone().unwrap_or(v_scale),
                 )
                 .map_err(Error::from_reason)?;
         }
@@ -979,6 +1126,8 @@ impl Decoder {
             None,
             &k_pool_out,
             &v_pool_out,
+            k_scale_out.as_ref(),
+            v_scale_out.as_ref(),
             index_pool.as_ref(),
             &bt,
             &r2l,
@@ -1028,7 +1177,7 @@ impl Decoder {
         let base = self.history.len();
         let topk = c.indexer_budget / c.indexer_compress_ratio;
         let layer = self.pool_layer(i);
-        let (slot_mapping, bt, max_pages, k_pool, v_pool, k_scale, v_scale) = {
+        let (slot_mapping, bt, max_pages, k_pool, v_pool, k_scale, v_scale, kv_mode) = {
             let Some(adapter) = self.paged.as_mut() else {
                 return Ok(None);
             };
@@ -1061,11 +1210,11 @@ impl Decoder {
             let (kp, vp, ks, vs, kv_mode) = adapter
                 .native_fused_write_pool_arrays(layer)
                 .map_err(Error::from_reason)?;
-            if kv_mode != 2 {
+            if !matches!(kv_mode, 2 | 5) {
                 return Ok(None);
             }
             let slot_arr = MxArray::from_int32(&slots, &[rows as i64])?;
-            (slot_arr, bt, max_pages, kp, vp, ks, vs)
+            (slot_arr, bt, max_pages, kp, vp, ks, vs, kv_mode)
         };
         let need_indexer = max_pages * 8 > topk;
         if need_indexer
@@ -1101,7 +1250,7 @@ impl Decoder {
             Some((inv, ms)) => (Some(inv), ms),
             None => (None, 1.0f32),
         };
-        let Some((q_all, k_pool_out, v_pool_out)) =
+        let Some((q_all, k_pool_out, v_pool_out, k_scale_out, v_scale_out)) =
             crate::kernels::qwen4::paged_qk_norm_rope_kv_write_cuda(
                 &qg_all,
                 &k_in,
@@ -1110,6 +1259,8 @@ impl Decoder {
                 &kw,
                 &k_pool,
                 &v_pool,
+                (kv_mode == 5).then_some(&k_scale),
+                (kv_mode == 5).then_some(&v_scale),
                 &slot_mapping,
                 &pos_arr,
                 inv_freq.as_ref(),
@@ -1130,8 +1281,8 @@ impl Decoder {
                     layer,
                     k_pool_out.clone(),
                     v_pool_out.clone(),
-                    k_scale,
-                    v_scale,
+                    k_scale_out.clone().unwrap_or(k_scale),
+                    v_scale_out.clone().unwrap_or(v_scale),
                 )
                 .map_err(Error::from_reason)?;
         }
@@ -1216,6 +1367,8 @@ impl Decoder {
             None,
             &k_pool_out,
             &v_pool_out,
+            k_scale_out.as_ref(),
+            v_scale_out.as_ref(),
             index_pool.as_ref(),
             &bt,
             &r2l,
@@ -1409,6 +1562,24 @@ impl Decoder {
             }
             let num_extra = blocks.len();
             if num_extra > 0 {
+                let tail_len = base - tail_base;
+                let tail_slot_indices: Vec<usize> = (0..tail_len).collect();
+                let mut src_indices_host = Vec::with_capacity(num_extra * 4);
+                let mut block_positions_host = Vec::with_capacity(num_extra);
+                for blk in &blocks {
+                    block_positions_host.push(blk.start_pos as i32);
+                    for src in blk.sources {
+                        match src {
+                            TreeBlockSource::TreeNode(v) => src_indices_host.push(v as i32),
+                            TreeBlockSource::CommittedTail(ti) => {
+                                src_indices_host.push(-(ti as i32 + 1))
+                            }
+                        }
+                    }
+                }
+                let src_indices = MxArray::from_int32(&src_indices_host, &[num_extra as i64, 4])?;
+                let block_positions =
+                    MxArray::from_int32(&block_positions_host, &[num_extra as i64])?;
                 let extra_kv_slots =
                     MxArray::from_int32(&extra_kv_slots_host, &[num_extra as i64, 4])?;
                 let mut row_extra_ids_host = vec![-1i32; t * 4];
@@ -1451,13 +1622,34 @@ impl Decoder {
                 let tail_mask = MxArray::from_uint32(&tail_mask_host, &[t as i64])?;
                 Some(PagedTreeSparsePlan {
                     blocks,
+                    src_indices,
+                    block_positions,
+                    tail_slot_indices,
                     extra_kv_slots,
                     row_extra_ids,
                     row_extra_cnt,
                     tail_mask,
                 })
             } else {
-                None
+                // Fixed-topology invariant: when `any_sparse_row == true` and `E == 0`,
+                // emit a 1-block dummy plan (`row_extra_cnt == 0`, `tail_mask == tree_mask`)
+                // so every sparse wave emits the exact same compress node + `has_tree_extra = true`.
+                let src_indices = MxArray::from_int32(&[0, 0, 0, 0], &[1, 4])?;
+                let block_positions = MxArray::from_int32(&[0], &[1])?;
+                let extra_kv_slots = MxArray::from_int32(&[-1, -1, -1, -1], &[1, 4])?;
+                let row_extra_ids = MxArray::from_int32(&vec![-1i32; t * 4], &[t as i64, 4])?;
+                let row_extra_cnt = MxArray::from_int32(&vec![0i32; t], &[t as i64])?;
+                let tail_mask = MxArray::from_uint32(&tree.ancestors_mask, &[t as i64])?;
+                Some(PagedTreeSparsePlan {
+                    blocks,
+                    src_indices,
+                    block_positions,
+                    tail_slot_indices: Vec::new(),
+                    extra_kv_slots,
+                    row_extra_ids,
+                    row_extra_cnt,
+                    tail_mask,
+                })
             }
         } else {
             None
@@ -1481,12 +1673,14 @@ impl Decoder {
         })
     }
 
-    /// Build layer-invariant paged BF16 CUDA multi-lane tree QSA metadata ONCE
-    /// per `verify_lanes_tree_deferred` pass (`L in 1..=4`, `T_tot <= 32`).
-    pub(in super::super) fn build_paged_multi_lane_tree_qsa_plan(
+    /// Queue layer-invariant paged BF16 CUDA multi-lane tree QSA metadata ONCE
+    /// per `verify_lanes_tree_deferred` pass (`L in 1..=4`, `T_tot <= 32`) into
+    /// the wave's shared [`crate::array::PackedU32Builder`].
+    pub(in super::super) fn prepare_paged_multi_lane_tree_qsa_plan(
         &self,
         lanes: &[VerifyTreeLane<'_>],
-    ) -> Result<PagedMultiLaneTreeQsaPlan> {
+        pack: &mut crate::array::PackedU32Builder,
+    ) -> Result<PendingPagedMultiLaneTreeQsaPlan> {
         let num_lanes = lanes.len();
         let total_rows: usize = lanes.iter().map(|l| l.tree.len()).sum();
         if num_lanes == 0
@@ -1528,6 +1722,7 @@ impl Decoder {
             )));
         }
 
+        let mut lane_row_offsets = Vec::with_capacity(num_lanes);
         let mut lane_bases = Vec::with_capacity(num_lanes);
         let mut expected_index_blocks = Vec::with_capacity(num_lanes);
         let mut expected_nb_i32 = Vec::with_capacity(num_lanes);
@@ -1554,6 +1749,7 @@ impl Decoder {
 
         let mut row_off = 0usize;
         for (l_idx, lane) in lanes.iter().enumerate() {
+            lane_row_offsets.push(row_off);
             let tree = lane.tree;
             let t_l = tree.len();
             if !(1..=crate::models::qwen3_5::verify_tree::MAX_TREE_NODES).contains(&t_l) {
@@ -1765,50 +1961,102 @@ impl Decoder {
             ));
         }
         let need_indexer = max_pages * 8 > topk || any_sparse_row;
-        let slot_arr = MxArray::from_int32(&all_slots, &[total_rows as i64])?;
-        let pos_arr = MxArray::from_int32(&all_positions_1d, &[total_rows as i64])?;
-        let r2l = MxArray::from_int32(&r2l_host, &[total_rows as i64])?;
-        let qends = MxArray::from_int32(&qends_host, &[total_rows as i64])?;
-        let lane_nb = MxArray::from_int32(&expected_nb_i32, &[num_lanes as i64])?;
-        let tree_mask = MxArray::from_uint32(&tree_mask_host, &[total_rows as i64])?;
-        let lane_tree_base_pos =
-            MxArray::from_int32(&lane_tree_base_pos_host, &[num_lanes as i64])?;
-        let lane_tree_len = MxArray::from_int32(&lane_tree_len_host, &[num_lanes as i64])?;
+        let slot_slot = pack.push_i32(&all_slots, &[total_rows as i64])?;
+        let pos_slot = pack.push_i32(&all_positions_1d, &[total_rows as i64])?;
+        let r2l_slot = pack.push_i32(&r2l_host, &[total_rows as i64])?;
+        let qends_slot = pack.push_i32(&qends_host, &[total_rows as i64])?;
+        let lane_nb_slot = pack.push_i32(&expected_nb_i32, &[num_lanes as i64])?;
+        let tree_mask_slot = pack.push_u32(&tree_mask_host, &[total_rows as i64])?;
+        let lane_tree_base_pos_slot =
+            pack.push_i32(&lane_tree_base_pos_host, &[num_lanes as i64])?;
+        let lane_tree_len_slot = pack.push_i32(&lane_tree_len_host, &[num_lanes as i64])?;
 
         let sparse = if !blocks.is_empty() {
             let num_extra = blocks.len();
-            let extra_kv_slots = MxArray::from_int32(&extra_kv_slots_host, &[num_extra as i64, 4])?;
-            let row_extra_ids = MxArray::from_int32(&row_extra_ids_host, &[total_rows as i64, 4])?;
-            let row_extra_cnt = MxArray::from_int32(&row_extra_cnt_host, &[total_rows as i64])?;
-            let tail_mask = MxArray::from_uint32(&tail_mask_host, &[total_rows as i64])?;
-            Some(PagedMultiLaneTreeSparsePlan {
+            let mut tail_slot_sources: Vec<(usize, usize)> = Vec::new();
+            let mut lane_tail_base_slot = [0usize; LANE_ROWS];
+            for l_idx in 0..num_lanes {
+                if lane_any_sparse[l_idx] {
+                    lane_tail_base_slot[l_idx] = tail_slot_sources.len();
+                    let tail_len = lane_bases[l_idx] % ratio;
+                    for ti in 0..tail_len {
+                        tail_slot_sources.push((l_idx, ti));
+                    }
+                }
+            }
+            let mut src_indices_host = Vec::with_capacity(num_extra * 4);
+            let mut block_positions_host = Vec::with_capacity(num_extra);
+            for &(l_idx, ref blk) in &blocks {
+                block_positions_host.push(blk.start_pos as i32);
+                let l_off = lane_row_offsets[l_idx];
+                let t_base = lane_tail_base_slot[l_idx];
+                for src in blk.sources {
+                    match src {
+                        TreeBlockSource::TreeNode(v) => src_indices_host.push((l_off + v) as i32),
+                        TreeBlockSource::CommittedTail(ti) => {
+                            src_indices_host.push(-((t_base + ti) as i32 + 1))
+                        }
+                    }
+                }
+            }
+            let src_indices_slot = pack.push_i32(&src_indices_host, &[num_extra as i64, 4])?;
+            let block_positions_slot = pack.push_i32(&block_positions_host, &[num_extra as i64])?;
+            let extra_kv_slots_slot =
+                pack.push_i32(&extra_kv_slots_host, &[num_extra as i64, 4])?;
+            let row_extra_ids_slot = pack.push_i32(&row_extra_ids_host, &[total_rows as i64, 4])?;
+            let row_extra_cnt_slot = pack.push_i32(&row_extra_cnt_host, &[total_rows as i64])?;
+            let tail_mask_slot = Some(pack.push_u32(&tail_mask_host, &[total_rows as i64])?);
+            Some(PendingPagedMultiLaneTreeSparsePlan {
                 blocks,
-                extra_kv_slots,
-                row_extra_ids,
-                row_extra_cnt,
-                tail_mask,
+                src_indices_slot,
+                block_positions_slot,
+                tail_slot_sources,
+                extra_kv_slots_slot,
+                row_extra_ids_slot,
+                row_extra_cnt_slot,
+                tail_mask_slot,
+            })
+        } else if any_sparse_row {
+            // Fixed-topology invariant: when `any_sparse_row == true` and `E == 0`,
+            // emit a 1-block dummy plan (`row_extra_cnt == 0`, `tail_mask == tree_mask`)
+            // so every sparse wave emits the exact same 1 compress node + `has_tree_extra = true`.
+            let src_indices_slot = pack.push_i32(&[0, 0, 0, 0], &[1, 4])?;
+            let block_positions_slot = pack.push_i32(&[0], &[1])?;
+            let extra_kv_slots_slot = pack.push_i32(&[-1, -1, -1, -1], &[1, 4])?;
+            let row_extra_ids_slot = pack.push_i32(&row_extra_ids_host, &[total_rows as i64, 4])?;
+            let row_extra_cnt_slot = pack.push_i32(&row_extra_cnt_host, &[total_rows as i64])?;
+            Some(PendingPagedMultiLaneTreeSparsePlan {
+                blocks,
+                src_indices_slot,
+                block_positions_slot,
+                tail_slot_sources: Vec::new(),
+                extra_kv_slots_slot,
+                row_extra_ids_slot,
+                row_extra_cnt_slot,
+                tail_mask_slot: None,
             })
         } else {
             None
         };
 
-        Ok(PagedMultiLaneTreeQsaPlan {
+        Ok(PendingPagedMultiLaneTreeQsaPlan {
             total_rows,
+            lane_row_offsets,
             lane_bases,
             expected_index_blocks,
             lane_any_sparse,
             need_indexer,
             lane_tree_slots,
             all_positions_3d,
-            slot_arr,
-            pos_arr,
+            slot_slot,
+            pos_slot,
             bt,
-            r2l,
-            qends,
-            lane_nb,
-            tree_mask,
-            lane_tree_base_pos,
-            lane_tree_len,
+            r2l_slot,
+            qends_slot,
+            lane_nb_slot,
+            tree_mask_slot,
+            lane_tree_base_pos_slot,
+            lane_tree_len_slot,
             sparse,
         })
     }
@@ -1834,14 +2082,17 @@ impl Decoder {
         let c = self.config.clone();
         if !super::super::super::cuda_qwen4_fast_enabled()
             || self.paged.is_none()
-            || c.kv_format != crate::transformer::KvFormat::Bf16
+            || !matches!(
+                c.kv_format,
+                crate::transformer::KvFormat::Bf16 | crate::transformer::KvFormat::Nvfp4
+            )
             || c.head_dim != 256
             || (self.yarn.is_some() && self.cuda_yarn_params.is_none())
             || x.dtype()? != DType::BFloat16
             || !(1..=VERIFY_LANE_MAX_TOTAL_ROWS).contains(&total_rows)
         {
             return Err(Error::from_reason(
-                "Qwen4 multi-lane tree attention verify requires paged BF16 CUDA (T_tot in 1..=32)",
+                "Qwen4 multi-lane tree attention verify requires paged BF16/NVFP4 CUDA (T_tot in 1..=32)",
             ));
         }
         let ratio = c.indexer_compress_ratio;
@@ -1880,50 +2131,75 @@ impl Decoder {
         }
 
         let layer = self.pool_layer(i);
-        let (k_pool, v_pool, k_scale, v_scale, index_pool) = {
+        let (k_pool, v_pool, k_scale, v_scale, kv_mode, index_pool) = {
             let adapter = self.paged.as_mut().ok_or_else(|| {
                 Error::from_reason("Qwen4 multi-lane paged tree attention lost paged cache")
             })?;
             let (kp, vp, ks, vs, kv_mode) = adapter
                 .native_fused_write_pool_arrays(layer)
                 .map_err(Error::from_reason)?;
-            if kv_mode != 2
-                || kp.dtype()? != DType::BFloat16
-                || vp.dtype()? != DType::BFloat16
-                || kp.ndim()? != 4
-                || vp.ndim()? != 4
-                || kp.shape_at(0)? < 1
-                || kp.shape_at(1)? != kh
-                || kp.shape_at(2)? != 32
-                || kp.shape_at(3)? != 256
-                || vp.shape_at(0)? != kp.shape_at(0)?
-                || vp.shape_at(1)? != kh
-                || vp.shape_at(2)? != 32
-                || vp.shape_at(3)? != 256
-            {
+            let bf16_ok = kv_mode == 2
+                && kp.dtype()? == DType::BFloat16
+                && vp.dtype()? == DType::BFloat16
+                && kp.ndim()? == 4
+                && vp.ndim()? == 4
+                && kp.shape_at(0)? >= 1
+                && kp.shape_at(1)? == kh
+                && kp.shape_at(2)? == 32
+                && kp.shape_at(3)? == 256
+                && vp.shape_at(0)? == kp.shape_at(0)?
+                && vp.shape_at(1)? == kh
+                && vp.shape_at(2)? == 32
+                && vp.shape_at(3)? == 256;
+            let nvfp4_ok = kv_mode == 5
+                && kp.dtype()? == DType::Uint8
+                && vp.dtype()? == DType::Uint8
+                && kp.ndim()? == 4
+                && vp.ndim()? == 4
+                && kp.shape_at(0)? >= 1
+                && kp.shape_at(1)? == kh
+                && kp.shape_at(2)? == 32
+                && kp.shape_at(3)? == 128
+                && vp.shape_at(0)? == kp.shape_at(0)?
+                && vp.shape_at(1)? == kh
+                && vp.shape_at(2)? == 32
+                && vp.shape_at(3)? == 128
+                && ks.dtype()? == DType::Uint8
+                && vs.dtype()? == DType::Uint8
+                && ks.ndim()? == 4
+                && vs.ndim()? == 4
+                && ks.shape_at(0)? == kp.shape_at(0)?
+                && ks.shape_at(1)? == kh
+                && ks.shape_at(2)? == 32
+                && ks.shape_at(3)? == 16
+                && vs.shape_at(0)? == kp.shape_at(0)?
+                && vs.shape_at(1)? == kh
+                && vs.shape_at(2)? == 32
+                && vs.shape_at(3)? == 16;
+            if !(bf16_ok || nvfp4_ok) {
                 return Err(Error::from_reason(format!(
-                    "Qwen4 multi-lane paged CUDA tree attention requires [B, Hkv, 32, 256] BF16 pool (kv_mode={kv_mode})"
+                    "Qwen4 multi-lane paged CUDA tree attention requires BF16 (kv_mode=2) or NVFP4 (kv_mode=5) pool (kv_mode={kv_mode})"
                 )));
             }
             let index_pool = if plan.need_indexer {
                 let ip = adapter
                     .index_pool_array(layer)
                     .map_err(Error::from_reason)?;
-                if ip.dtype()? != DType::BFloat16
+                if !matches!(ip.dtype()?, DType::BFloat16 | DType::Uint8)
                     || ip.ndim()? != 3
                     || ip.shape_at(0)? != kp.shape_at(0)?
                     || ip.shape_at(1)? != 8
                     || ip.shape_at(2)? != 128
                 {
                     return Err(Error::from_reason(
-                        "Qwen4 multi-lane paged CUDA sparse tree QSA requires [B, 8, 128] BF16 index pool",
+                        "Qwen4 multi-lane paged CUDA sparse tree QSA requires [B, 8, 128] BF16/FP8 index pool",
                     ));
                 }
                 Some(ip)
             } else {
                 None
             };
-            (kp, vp, ks, vs, index_pool)
+            (kp, vp, ks, vs, kv_mode, index_pool)
         };
 
         let p = format!("layers.{i}.self_attn");
@@ -1945,7 +2221,7 @@ impl Decoder {
             Some((inv, ms)) => (Some(inv), ms),
             None => (None, 1.0f32),
         };
-        let (q_all, k_pool_out, v_pool_out) =
+        let (q_all, k_pool_out, v_pool_out, k_scale_out, v_scale_out) =
             crate::kernels::qwen4::paged_qk_norm_rope_kv_write_cuda(
                 &qg_all,
                 &k_in,
@@ -1954,6 +2230,8 @@ impl Decoder {
                 &kw,
                 &k_pool,
                 &v_pool,
+                (kv_mode == 5).then_some(&k_scale),
+                (kv_mode == 5).then_some(&v_scale),
                 &plan.slot_arr,
                 &plan.pos_arr,
                 inv_freq.as_ref(),
@@ -1976,25 +2254,17 @@ impl Decoder {
                     layer,
                     k_pool_out.clone(),
                     v_pool_out.clone(),
-                    k_scale,
-                    v_scale,
+                    k_scale_out.clone().unwrap_or(k_scale),
+                    v_scale_out.clone().unwrap_or(v_scale),
                 )
                 .map_err(Error::from_reason)?;
         }
 
-        let mut lane_ik_rows: Vec<MxArray> = Vec::with_capacity(num_lanes);
-        let mut lane_pre_tails: Vec<Vec<MxArray>> = Vec::with_capacity(num_lanes);
-        let mut offset = 0i64;
-        for lane in lanes.iter() {
-            let t_l = lane.tree.len() as i64;
-            let ik_rows = projections
-                .ik
-                .slice_axis(1, offset, offset + t_l)?
-                .reshape(&[t_l, id])?;
-            lane_ik_rows.push(ik_rows);
-            lane_pre_tails.push(lane.state.caches[i].index_tail.clone());
-            offset += t_l;
-        }
+        let ik_all = projections.ik.reshape(&[total_rows as i64, id])?;
+        let lane_pre_tails: Vec<Vec<MxArray>> = lanes
+            .iter()
+            .map(|lane| lane.state.caches[i].index_tail.clone())
+            .collect();
 
         let iq_rot = if plan.need_indexer {
             let iq_4d = projections
@@ -2014,61 +2284,80 @@ impl Decoder {
         };
 
         let extra_index_keys_owned = if let Some(sp) = plan.sparse.as_ref() {
-            let mut extra_keys_rows: Vec<MxArray> = Vec::with_capacity(sp.blocks.len());
-            for &(l_idx, ref blk) in &sp.blocks {
-                let mut raw_parts: Vec<MxArray> = Vec::with_capacity(4);
-                for src in blk.sources {
-                    match src {
-                        TreeBlockSource::TreeNode(v) => {
-                            raw_parts.push(lane_ik_rows[l_idx].slice_axis(
-                                0,
-                                v as i64,
-                                v as i64 + 1,
-                            )?);
-                        }
-                        TreeBlockSource::CommittedTail(tail_idx) => {
-                            let row = lane_pre_tails[l_idx].get(tail_idx).ok_or_else(|| {
-                                Error::from_reason(
-                                    "Qwen4 multi-lane paged CUDA sparse tree missing committed tail row",
-                                )
-                            })?;
-                            raw_parts.push(row.clone());
+            let mut tail_refs: Vec<&MxArray> = Vec::with_capacity(sp.tail_slot_sources.len());
+            for &(l_idx, tail_idx) in &sp.tail_slot_sources {
+                let row = lane_pre_tails[l_idx].get(tail_idx).ok_or_else(|| {
+                    Error::from_reason(
+                        "Qwen4 multi-lane paged CUDA sparse tree missing committed tail row",
+                    )
+                })?;
+                tail_refs.push(row);
+            }
+            if let Some(batched) = self.cuda_compress_index_blocks_gather(
+                &ik_all,
+                &tail_refs,
+                &sp.src_indices,
+                &sp.block_positions,
+                i,
+            )? {
+                Some(batched)
+            } else if sp.blocks.is_empty() {
+                None
+            } else {
+                let mut extra_keys_rows: Vec<MxArray> = Vec::with_capacity(sp.blocks.len());
+                for &(l_idx, ref blk) in &sp.blocks {
+                    let l_off = plan.lane_row_offsets[l_idx];
+                    let mut raw_parts: Vec<MxArray> = Vec::with_capacity(4);
+                    for src in blk.sources {
+                        match src {
+                            TreeBlockSource::TreeNode(v) => {
+                                let row_idx = (l_off + v) as i64;
+                                raw_parts.push(ik_all.slice_axis(0, row_idx, row_idx + 1)?);
+                            }
+                            TreeBlockSource::CommittedTail(tail_idx) => {
+                                let row = lane_pre_tails[l_idx].get(tail_idx).ok_or_else(|| {
+                                    Error::from_reason(
+                                        "Qwen4 multi-lane paged CUDA sparse tree missing committed tail row",
+                                    )
+                                })?;
+                                raw_parts.push(row.clone());
+                            }
                         }
                     }
+                    let raw_rows = MxArray::concatenate_many(raw_parts.iter().collect(), Some(0))?;
+                    let key_row = if let Some(fused) =
+                        self.cuda_compress_index_blocks(&raw_rows, i, blk.start_pos)?
+                    {
+                        fused
+                    } else {
+                        let raw = raw_rows
+                            .astype(DType::Float32)?
+                            .mean(Some(&[0]), Some(true))?
+                            .astype(DType::BFloat16)?;
+                        let raw = self.norm(
+                            &raw,
+                            &format!("{p}.indexer.k_layernorm.weight"),
+                            &format!("{g}.indexer.k_norm.weight"),
+                            c.indexer_head_dim,
+                            true,
+                        )?;
+                        self.apply_rotary_explicit(
+                            &raw.reshape(&[1, 1, 1, id])?,
+                            vec![[blk.start_pos as i64; 3]],
+                            false,
+                        )?
+                        .reshape(&[1, id])?
+                    };
+                    extra_keys_rows.push(key_row);
                 }
-                let raw_rows = MxArray::concatenate_many(raw_parts.iter().collect(), Some(0))?;
-                let key_row = if let Some(fused) =
-                    self.cuda_compress_index_blocks(&raw_rows, i, blk.start_pos)?
-                {
-                    fused
+                if extra_keys_rows.len() == 1 {
+                    Some(extra_keys_rows.remove(0))
                 } else {
-                    let raw = raw_rows
-                        .astype(DType::Float32)?
-                        .mean(Some(&[0]), Some(true))?
-                        .astype(DType::BFloat16)?;
-                    let raw = self.norm(
-                        &raw,
-                        &format!("{p}.indexer.k_layernorm.weight"),
-                        &format!("{g}.indexer.k_norm.weight"),
-                        c.indexer_head_dim,
-                        true,
-                    )?;
-                    self.apply_rotary_explicit(
-                        &raw.reshape(&[1, 1, 1, id])?,
-                        vec![[blk.start_pos as i64; 3]],
-                        false,
-                    )?
-                    .reshape(&[1, id])?
-                };
-                extra_keys_rows.push(key_row);
-            }
-            if extra_keys_rows.len() == 1 {
-                Some(extra_keys_rows.remove(0))
-            } else {
-                Some(MxArray::concatenate_many(
-                    extra_keys_rows.iter().collect(),
-                    Some(0),
-                )?)
+                    Some(MxArray::concatenate_many(
+                        extra_keys_rows.iter().collect(),
+                        Some(0),
+                    )?)
+                }
             }
         } else {
             None
@@ -2107,6 +2396,8 @@ impl Decoder {
             None,
             &k_pool_out,
             &v_pool_out,
+            k_scale_out.as_ref(),
+            v_scale_out.as_ref(),
             index_pool.as_ref(),
             &plan.bt,
             &plan.r2l,
@@ -2125,16 +2416,14 @@ impl Decoder {
             )
         })?;
         let branch = math::attention_output(&out, &qg_all)?;
-        for (l_idx, (lane, (ik_rows, pre_index_tail))) in lanes
-            .iter_mut()
-            .zip(lane_ik_rows.into_iter().zip(lane_pre_tails))
-            .enumerate()
-        {
+        for (l_idx, (lane, pre_index_tail)) in lanes.iter_mut().zip(lane_pre_tails).enumerate() {
             if let Some(ticket) = lane.ticket.as_mut() {
                 ticket.attn_tapes[i] = Some(VerifyAttnLayerTape {
                     pre_kv_len: plan.lane_bases[l_idx],
                     pre_index_tail,
-                    ik_rows,
+                    ik_rows: ik_all.clone(),
+                    ik_row_offset: plan.lane_row_offsets[l_idx],
+                    ik_row_len: lane.tree.len(),
                     tree_slots: plan.lane_tree_slots[l_idx].clone(),
                 });
             }
@@ -2156,7 +2445,11 @@ impl Decoder {
         let t = tree.len();
         let c = self.config.clone();
         if !super::super::super::cuda_qwen4_fast_enabled()
-            || (self.paged.is_some() && c.kv_format != crate::transformer::KvFormat::Bf16)
+            || (self.paged.is_some()
+                && !matches!(
+                    c.kv_format,
+                    crate::transformer::KvFormat::Bf16 | crate::transformer::KvFormat::Nvfp4
+                ))
             || cache.draft_rows.is_some()
             || self.has_media_rope()
             || (self.yarn.is_some() && self.cuda_yarn_params.is_none())
@@ -2228,56 +2521,81 @@ impl Decoder {
                 ));
             }
             let layer = self.pool_layer(i);
-            let (k_pool, v_pool, k_scale, v_scale, index_pool) = {
+            let (k_pool, v_pool, k_scale, v_scale, kv_mode, index_pool) = {
                 let adapter = self.paged.as_mut().ok_or_else(|| {
                     Error::from_reason("Qwen4 paged tree attention lost paged cache")
                 })?;
                 let (kp, vp, ks, vs, kv_mode) = adapter
                     .native_fused_write_pool_arrays(layer)
                     .map_err(Error::from_reason)?;
-                if kv_mode != 2
-                    || kp.dtype()? != DType::BFloat16
-                    || vp.dtype()? != DType::BFloat16
-                    || kp.ndim()? != 4
-                    || vp.ndim()? != 4
-                    || kp.shape_at(0)? < 1
-                    || kp.shape_at(1)? != kh
-                    || kp.shape_at(2)? != 32
-                    || kp.shape_at(3)? != 256
-                    || vp.shape_at(0)? != kp.shape_at(0)?
-                    || vp.shape_at(1)? != kh
-                    || vp.shape_at(2)? != 32
-                    || vp.shape_at(3)? != 256
-                {
+                let bf16_ok = kv_mode == 2
+                    && kp.dtype()? == DType::BFloat16
+                    && vp.dtype()? == DType::BFloat16
+                    && kp.ndim()? == 4
+                    && vp.ndim()? == 4
+                    && kp.shape_at(0)? >= 1
+                    && kp.shape_at(1)? == kh
+                    && kp.shape_at(2)? == 32
+                    && kp.shape_at(3)? == 256
+                    && vp.shape_at(0)? == kp.shape_at(0)?
+                    && vp.shape_at(1)? == kh
+                    && vp.shape_at(2)? == 32
+                    && vp.shape_at(3)? == 256;
+                let nvfp4_ok = kv_mode == 5
+                    && kp.dtype()? == DType::Uint8
+                    && vp.dtype()? == DType::Uint8
+                    && kp.ndim()? == 4
+                    && vp.ndim()? == 4
+                    && kp.shape_at(0)? >= 1
+                    && kp.shape_at(1)? == kh
+                    && kp.shape_at(2)? == 32
+                    && kp.shape_at(3)? == 128
+                    && vp.shape_at(0)? == kp.shape_at(0)?
+                    && vp.shape_at(1)? == kh
+                    && vp.shape_at(2)? == 32
+                    && vp.shape_at(3)? == 128
+                    && ks.dtype()? == DType::Uint8
+                    && vs.dtype()? == DType::Uint8
+                    && ks.ndim()? == 4
+                    && vs.ndim()? == 4
+                    && ks.shape_at(0)? == kp.shape_at(0)?
+                    && ks.shape_at(1)? == kh
+                    && ks.shape_at(2)? == 32
+                    && ks.shape_at(3)? == 16
+                    && vs.shape_at(0)? == kp.shape_at(0)?
+                    && vs.shape_at(1)? == kh
+                    && vs.shape_at(2)? == 32
+                    && vs.shape_at(3)? == 16;
+                if !(bf16_ok || nvfp4_ok) {
                     return Err(Error::from_reason(format!(
-                        "Qwen4 paged CUDA tree attention requires [B, Hkv, 32, 256] BF16 pool (kv_mode={kv_mode})"
+                        "Qwen4 paged CUDA tree attention requires BF16 (kv_mode=2) or NVFP4 (kv_mode=5) pool (kv_mode={kv_mode})"
                     )));
                 }
                 let index_pool = if plan.need_indexer {
                     let ip = adapter
                         .index_pool_array(layer)
                         .map_err(Error::from_reason)?;
-                    if ip.dtype()? != DType::BFloat16
+                    if !matches!(ip.dtype()?, DType::BFloat16 | DType::Uint8)
                         || ip.ndim()? != 3
                         || ip.shape_at(0)? != kp.shape_at(0)?
                         || ip.shape_at(1)? != 8
                         || ip.shape_at(2)? != 128
                     {
                         return Err(Error::from_reason(
-                            "Qwen4 paged CUDA sparse tree QSA requires [B, 8, 128] BF16 index pool",
+                            "Qwen4 paged CUDA sparse tree QSA requires [B, 8, 128] BF16/FP8 index pool",
                         ));
                     }
                     Some(ip)
                 } else {
                     None
                 };
-                (kp, vp, ks, vs, index_pool)
+                (kp, vp, ks, vs, kv_mode, index_pool)
             };
             let (inv_freq, mscale) = match self.cuda_yarn_params.clone() {
                 Some((inv, ms)) => (Some(inv), ms),
                 None => (None, 1.0f32),
             };
-            let (q, k_pool_out, v_pool_out) =
+            let (q, k_pool_out, v_pool_out, k_scale_out, v_scale_out) =
                 crate::kernels::qwen4::paged_qk_norm_rope_kv_write_cuda(
                     &qg,
                     &k_in,
@@ -2286,6 +2604,8 @@ impl Decoder {
                     &kw,
                     &k_pool,
                     &v_pool,
+                    (kv_mode == 5).then_some(&k_scale),
+                    (kv_mode == 5).then_some(&v_scale),
                     &plan.slot_arr,
                     &plan.pos_arr,
                     inv_freq.as_ref(),
@@ -2306,8 +2626,8 @@ impl Decoder {
                         layer,
                         k_pool_out.clone(),
                         v_pool_out.clone(),
-                        k_scale,
-                        v_scale,
+                        k_scale_out.clone().unwrap_or(k_scale),
+                        v_scale_out.clone().unwrap_or(v_scale),
                     )
                     .map_err(Error::from_reason)?;
             }
@@ -2322,52 +2642,78 @@ impl Decoder {
                 None
             };
             let extra_index_keys_owned = if let Some(sp) = plan.sparse.as_ref() {
-                let mut extra_keys_rows: Vec<MxArray> = Vec::with_capacity(sp.blocks.len());
-                for blk in &sp.blocks {
-                    let mut raw_parts: Vec<MxArray> = Vec::with_capacity(4);
-                    for src in blk.sources {
-                        match src {
-                            TreeBlockSource::TreeNode(v) => {
-                                raw_parts.push(ik_rows.slice_axis(0, v as i64, v as i64 + 1)?);
-                            }
-                            TreeBlockSource::CommittedTail(tail_idx) => {
-                                let row = pre_index_tail.get(tail_idx).ok_or_else(|| {
-                                    Error::from_reason(
-                                        "Qwen4 paged CUDA sparse tree missing committed tail row",
-                                    )
-                                })?;
-                                raw_parts.push(row.clone());
+                let mut tail_refs: Vec<&MxArray> = Vec::with_capacity(sp.tail_slot_indices.len());
+                for &tail_idx in &sp.tail_slot_indices {
+                    let row = pre_index_tail.get(tail_idx).ok_or_else(|| {
+                        Error::from_reason(
+                            "Qwen4 paged CUDA sparse tree missing committed tail row",
+                        )
+                    })?;
+                    tail_refs.push(row);
+                }
+                if let Some(batched) = self.cuda_compress_index_blocks_gather(
+                    &ik_rows,
+                    &tail_refs,
+                    &sp.src_indices,
+                    &sp.block_positions,
+                    i,
+                )? {
+                    Some(batched)
+                } else if sp.blocks.is_empty() {
+                    None
+                } else {
+                    let mut extra_keys_rows: Vec<MxArray> = Vec::with_capacity(sp.blocks.len());
+                    for blk in &sp.blocks {
+                        let mut raw_parts: Vec<MxArray> = Vec::with_capacity(4);
+                        for src in blk.sources {
+                            match src {
+                                TreeBlockSource::TreeNode(v) => {
+                                    raw_parts.push(ik_rows.slice_axis(
+                                        0,
+                                        v as i64,
+                                        v as i64 + 1,
+                                    )?);
+                                }
+                                TreeBlockSource::CommittedTail(tail_idx) => {
+                                    let row = pre_index_tail.get(tail_idx).ok_or_else(|| {
+                                        Error::from_reason(
+                                            "Qwen4 paged CUDA sparse tree missing committed tail row",
+                                        )
+                                    })?;
+                                    raw_parts.push(row.clone());
+                                }
                             }
                         }
+                        let raw_rows =
+                            MxArray::concatenate_many(raw_parts.iter().collect(), Some(0))?;
+                        let key_row = if let Some(fused) =
+                            self.cuda_compress_index_blocks(&raw_rows, i, blk.start_pos)?
+                        {
+                            fused
+                        } else {
+                            let raw = raw_rows
+                                .astype(DType::Float32)?
+                                .mean(Some(&[0]), Some(true))?
+                                .astype(DType::BFloat16)?;
+                            let raw = self.norm(
+                                &raw,
+                                &format!("{p}.indexer.k_layernorm.weight"),
+                                &format!("{g}.indexer.k_norm.weight"),
+                                c.indexer_head_dim,
+                                true,
+                            )?;
+                            self.rope(&raw, blk.start_pos)?
+                        };
+                        extra_keys_rows.push(key_row);
                     }
-                    let raw_rows = MxArray::concatenate_many(raw_parts.iter().collect(), Some(0))?;
-                    let key_row = if let Some(fused) =
-                        self.cuda_compress_index_blocks(&raw_rows, i, blk.start_pos)?
-                    {
-                        fused
+                    if extra_keys_rows.len() == 1 {
+                        Some(extra_keys_rows.remove(0))
                     } else {
-                        let raw = raw_rows
-                            .astype(DType::Float32)?
-                            .mean(Some(&[0]), Some(true))?
-                            .astype(DType::BFloat16)?;
-                        let raw = self.norm(
-                            &raw,
-                            &format!("{p}.indexer.k_layernorm.weight"),
-                            &format!("{g}.indexer.k_norm.weight"),
-                            c.indexer_head_dim,
-                            true,
-                        )?;
-                        self.rope(&raw, blk.start_pos)?
-                    };
-                    extra_keys_rows.push(key_row);
-                }
-                if extra_keys_rows.len() == 1 {
-                    Some(extra_keys_rows.remove(0))
-                } else {
-                    Some(MxArray::concatenate_many(
-                        extra_keys_rows.iter().collect(),
-                        Some(0),
-                    )?)
+                        Some(MxArray::concatenate_many(
+                            extra_keys_rows.iter().collect(),
+                            Some(0),
+                        )?)
+                    }
                 }
             } else {
                 None
@@ -2397,6 +2743,8 @@ impl Decoder {
                 None,
                 &k_pool_out,
                 &v_pool_out,
+                k_scale_out.as_ref(),
+                v_scale_out.as_ref(),
                 index_pool.as_ref(),
                 &plan.bt,
                 &plan.r2l,
@@ -2421,6 +2769,8 @@ impl Decoder {
                     pre_kv_len: base,
                     pre_index_tail,
                     ik_rows,
+                    ik_row_offset: 0,
+                    ik_row_len: t,
                     tree_slots: plan.tree_slots.clone(),
                 },
             ));
@@ -2546,6 +2896,8 @@ impl Decoder {
                 pre_kv_len,
                 pre_index_tail,
                 ik_rows,
+                ik_row_offset: 0,
+                ik_row_len: t,
                 tree_slots: Vec::new(),
             },
         ))
@@ -2566,14 +2918,26 @@ impl Decoder {
         keep: usize,
         is_contiguous_prefix: bool,
         accepted_i32: Option<&MxArray>,
+        shifted_ik_idx: Option<&MxArray>,
+        hoisted_compact_slots: Option<(&MxArray, &MxArray)>,
     ) -> Result<()> {
         if !tape.tree_slots.is_empty() {
             if !is_contiguous_prefix {
                 let layer = self.pool_layer(i);
-                let src: Vec<i32> = accepted_nodes.iter().map(|&n| tape.tree_slots[n]).collect();
-                let dst: Vec<i32> = tape.tree_slots[..keep].to_vec();
-                let src_arr = MxArray::from_int32(&src, &[keep as i64])?;
-                let dst_arr = MxArray::from_int32(&dst, &[keep as i64])?;
+                let owned_pair;
+                let (src_arr, dst_arr) = match hoisted_compact_slots {
+                    Some(pair) => pair,
+                    None => {
+                        let src: Vec<i32> =
+                            accepted_nodes.iter().map(|&n| tape.tree_slots[n]).collect();
+                        let dst: Vec<i32> = tape.tree_slots[..keep].to_vec();
+                        owned_pair = (
+                            MxArray::from_int32(&src, &[keep as i64])?,
+                            MxArray::from_int32(&dst, &[keep as i64])?,
+                        );
+                        (&owned_pair.0, &owned_pair.1)
+                    }
+                };
                 let (k_pool, v_pool, k_scale, v_scale, kv_mode) = {
                     let adapter = self.paged.as_mut().ok_or_else(|| {
                         Error::from_reason("Qwen4 paged tree commit lost paged cache")
@@ -2582,20 +2946,33 @@ impl Decoder {
                         .native_fused_write_pool_arrays(layer)
                         .map_err(Error::from_reason)?
                 };
-                if kv_mode != 2 {
+                if !matches!(kv_mode, 2 | 5) {
                     return Err(Error::from_reason(format!(
-                        "Qwen4 paged tree compact requires BF16 pool (kv_mode=2), got {kv_mode}"
+                        "Qwen4 paged tree compact requires BF16 (kv_mode=2) or NVFP4 (kv_mode=5) pool, got {kv_mode}"
                     )));
                 }
-                let (new_k, new_v) = crate::kernels::qwen4::paged_kv_compact_rows_cuda(
-                    &k_pool, &v_pool, &src_arr, &dst_arr, keep,
-                )?
-                .ok_or_else(|| {
-                    Error::from_reason("Qwen4 CUDA paged_kv_compact_rows_cuda failed")
-                })?;
+                let (new_k, new_v, new_ks, new_vs) =
+                    crate::kernels::qwen4::paged_kv_compact_rows_cuda(
+                        &k_pool,
+                        &v_pool,
+                        (kv_mode == 5).then_some(&k_scale),
+                        (kv_mode == 5).then_some(&v_scale),
+                        src_arr,
+                        dst_arr,
+                        keep,
+                    )?
+                    .ok_or_else(|| {
+                        Error::from_reason("Qwen4 CUDA paged_kv_compact_rows_cuda failed")
+                    })?;
                 if let Some(adapter) = self.paged.as_mut() {
                     adapter
-                        .commit_native_fused_write(layer, new_k, new_v, k_scale, v_scale)
+                        .commit_native_fused_write(
+                            layer,
+                            new_k,
+                            new_v,
+                            new_ks.unwrap_or(k_scale),
+                            new_vs.unwrap_or(v_scale),
+                        )
                         .map_err(Error::from_reason)?;
                 }
             }
@@ -2622,12 +2999,28 @@ impl Decoder {
         let ratio = c.indexer_compress_ratio;
         let id = c.indexer_head_dim as i64;
         let kept_ik = if is_contiguous_prefix {
-            tape.ik_rows.slice_axis(0, 0, keep as i64)?
-        } else {
+            tape.ik_rows.slice_axis(
+                0,
+                tape.ik_row_offset as i64,
+                (tape.ik_row_offset + keep) as i64,
+            )?
+        } else if let Some(shifted) = shifted_ik_idx {
+            tape.ik_rows.take(shifted, 0)?
+        } else if tape.ik_row_offset == 0 {
             let idx = accepted_i32.ok_or_else(|| {
                 Error::from_reason("Qwen4 non-contiguous tree commit missing accepted_i32")
             })?;
             tape.ik_rows.take(idx, 0)?
+        } else {
+            let lane_ik = tape.ik_rows.slice_axis(
+                0,
+                tape.ik_row_offset as i64,
+                (tape.ik_row_offset + tape.ik_row_len) as i64,
+            )?;
+            let idx = accepted_i32.ok_or_else(|| {
+                Error::from_reason("Qwen4 non-contiguous tree commit missing accepted_i32")
+            })?;
+            lane_ik.take(idx, 0)?
         };
         let tail = tape.pre_index_tail.len();
         let total_new_blocks = (tail + keep) / ratio;

@@ -2485,7 +2485,10 @@ impl Decoder {
             && (c.head_dim == 256 || c.head_dim == 128);
         let cuda_ok = super::super::cuda_paged_qsa_sm_supported()
             && super::super::cuda_qwen4_fast_enabled()
-            && c.kv_format == crate::transformer::KvFormat::Bf16
+            && matches!(
+                c.kv_format,
+                crate::transformer::KvFormat::Bf16 | crate::transformer::KvFormat::Nvfp4
+            )
             && c.head_dim == 256
             && c.indexer_compress_ratio == 4
             && (1..=512).contains(&(c.indexer_budget / c.indexer_compress_ratio))
@@ -2710,7 +2713,10 @@ impl Decoder {
                 && layout.max_pages >= 1
                 && (1..=16).contains(&num_lanes)
                 && (1..=VERIFY_LANE_MAX_TOTAL_ROWS).contains(&total_rows)
-                && c.kv_format == crate::transformer::KvFormat::Bf16
+                && matches!(
+                    c.kv_format,
+                    crate::transformer::KvFormat::Bf16 | crate::transformer::KvFormat::Nvfp4
+                )
                 && c.head_dim == 256
                 && ratio == 4
                 && (1..=16).contains(&gqa)
@@ -2734,7 +2740,7 @@ impl Decoder {
                     let (kp, vp, ks, vs, kv_mode) = adapter
                         .native_fused_write_pool_arrays(layer)
                         .map_err(Error::from_reason)?;
-                    let kv_ok = kv_mode == 2
+                    let bf16_ok = kv_mode == 2
                         && kp.dtype()? == DType::BFloat16
                         && vp.dtype()? == DType::BFloat16
                         && kp.ndim()? == 4
@@ -2747,12 +2753,38 @@ impl Decoder {
                         && vp.shape_at(1)? == kh
                         && vp.shape_at(2)? == 32
                         && vp.shape_at(3)? == 256;
+                    let nvfp4_ok = kv_mode == 5
+                        && kp.dtype()? == DType::Uint8
+                        && vp.dtype()? == DType::Uint8
+                        && kp.ndim()? == 4
+                        && vp.ndim()? == 4
+                        && kp.shape_at(0)? >= 1
+                        && kp.shape_at(1)? == kh
+                        && kp.shape_at(2)? == 32
+                        && kp.shape_at(3)? == 128
+                        && vp.shape_at(0)? == kp.shape_at(0)?
+                        && vp.shape_at(1)? == kh
+                        && vp.shape_at(2)? == 32
+                        && vp.shape_at(3)? == 128
+                        && ks.dtype()? == DType::Uint8
+                        && vs.dtype()? == DType::Uint8
+                        && ks.ndim()? == 4
+                        && vs.ndim()? == 4
+                        && ks.shape_at(0)? == kp.shape_at(0)?
+                        && ks.shape_at(1)? == kh
+                        && ks.shape_at(2)? == 32
+                        && ks.shape_at(3)? == 16
+                        && vs.shape_at(0)? == kp.shape_at(0)?
+                        && vs.shape_at(1)? == kh
+                        && vs.shape_at(2)? == 32
+                        && vs.shape_at(3)? == 16;
+                    let kv_ok = bf16_ok || nvfp4_ok;
                     let index_ok = if !kv_ok {
                         false
                     } else if need_indexer {
                         match adapter.index_pool_array(layer) {
                             Ok(ip) => {
-                                ip.dtype()? == DType::BFloat16
+                                matches!(ip.dtype()?, DType::BFloat16 | DType::Uint8)
                                     && ip.ndim()? == 3
                                     && ip.shape_at(0)? == kp.shape_at(0)?
                                     && ip.shape_at(1)? == 8
@@ -2763,9 +2795,9 @@ impl Decoder {
                     } else {
                         true
                     };
-                    (kv_ok && index_ok).then_some((kp, vp, ks, vs))
+                    (kv_ok && index_ok).then_some((kp, vp, ks, vs, kv_mode))
                 };
-                if let Some((k_pool, v_pool, k_scale, v_scale)) = pool_arrays {
+                if let Some((k_pool, v_pool, k_scale, v_scale, kv_mode)) = pool_arrays {
                     let qg_all = projections
                         .qg
                         .reshape(&[1, total_rows as i64, nh, 2 * hd])?;
@@ -2783,7 +2815,7 @@ impl Decoder {
                         Some((inv, ms)) => (Some(inv), ms),
                         None => (None, 1.0f32),
                     };
-                    if let Some((q_all, k_pool_out, v_pool_out)) =
+                    if let Some((q_all, k_pool_out, v_pool_out, k_scale_out, v_scale_out)) =
                         crate::kernels::qwen4::paged_qk_norm_rope_kv_write_cuda(
                             &qg_all,
                             &k_in,
@@ -2792,6 +2824,8 @@ impl Decoder {
                             &kw,
                             &k_pool,
                             &v_pool,
+                            (kv_mode == 5).then_some(&k_scale),
+                            (kv_mode == 5).then_some(&v_scale),
                             slot_mapping,
                             positions_1d,
                             inv_freq.as_ref(),
@@ -2810,8 +2844,8 @@ impl Decoder {
                                     layer,
                                     k_pool_out.clone(),
                                     v_pool_out.clone(),
-                                    k_scale,
-                                    v_scale,
+                                    k_scale_out.clone().unwrap_or(k_scale),
+                                    v_scale_out.clone().unwrap_or(v_scale),
                                 )
                                 .map_err(Error::from_reason)?;
                         }
@@ -2927,6 +2961,8 @@ impl Decoder {
                             None,
                             &k_pool_out,
                             &v_pool_out,
+                            k_scale_out.as_ref(),
+                            v_scale_out.as_ref(),
                             index_pool.as_ref(),
                             &layout.block_tables,
                             &layout.row_to_lane,
@@ -3595,7 +3631,10 @@ impl Decoder {
                 || layout.page_size != 32
                 || layout.max_pages == 0
                 || !(1..=16).contains(&num_lanes)
-                || c.kv_format != crate::transformer::KvFormat::Bf16
+                || !matches!(
+                    c.kv_format,
+                    crate::transformer::KvFormat::Bf16 | crate::transformer::KvFormat::Nvfp4
+                )
                 || c.head_dim != 256
                 || ratio != 4
                 || !(1..=16).contains(&gqa)
@@ -3623,7 +3662,7 @@ impl Decoder {
                 let (kp, vp, ks, vs, kv_mode) = adapter
                     .native_fused_write_pool_arrays(layer)
                     .map_err(Error::from_reason)?;
-                let kv_ok = kv_mode == 2
+                let bf16_ok = kv_mode == 2
                     && kp.dtype()? == DType::BFloat16
                     && vp.dtype()? == DType::BFloat16
                     && kp.ndim()? == 4
@@ -3636,12 +3675,38 @@ impl Decoder {
                     && vp.shape_at(1)? == kh
                     && vp.shape_at(2)? == 32
                     && vp.shape_at(3)? == 256;
+                let nvfp4_ok = kv_mode == 5
+                    && kp.dtype()? == DType::Uint8
+                    && vp.dtype()? == DType::Uint8
+                    && kp.ndim()? == 4
+                    && vp.ndim()? == 4
+                    && kp.shape_at(0)? >= 1
+                    && kp.shape_at(1)? == kh
+                    && kp.shape_at(2)? == 32
+                    && kp.shape_at(3)? == 128
+                    && vp.shape_at(0)? == kp.shape_at(0)?
+                    && vp.shape_at(1)? == kh
+                    && vp.shape_at(2)? == 32
+                    && vp.shape_at(3)? == 128
+                    && ks.dtype()? == DType::Uint8
+                    && vs.dtype()? == DType::Uint8
+                    && ks.ndim()? == 4
+                    && vs.ndim()? == 4
+                    && ks.shape_at(0)? == kp.shape_at(0)?
+                    && ks.shape_at(1)? == kh
+                    && ks.shape_at(2)? == 32
+                    && ks.shape_at(3)? == 16
+                    && vs.shape_at(0)? == kp.shape_at(0)?
+                    && vs.shape_at(1)? == kh
+                    && vs.shape_at(2)? == 32
+                    && vs.shape_at(3)? == 16;
+                let kv_ok = bf16_ok || nvfp4_ok;
                 let index_ok = if !kv_ok {
                     false
                 } else if need_indexer {
                     match adapter.index_pool_array(layer) {
                         Ok(ip) => {
-                            ip.dtype()? == DType::BFloat16
+                            matches!(ip.dtype()?, DType::BFloat16 | DType::Uint8)
                                 && ip.ndim()? == 3
                                 && ip.shape_at(0)? == kp.shape_at(0)?
                                 && ip.shape_at(1)? == 8
@@ -3652,9 +3717,9 @@ impl Decoder {
                 } else {
                     true
                 };
-                (kv_ok && index_ok).then_some((kp, vp, ks, vs))
+                (kv_ok && index_ok).then_some((kp, vp, ks, vs, kv_mode))
             };
-            let Some((k_pool, v_pool, k_scale, v_scale)) = pool_arrays else {
+            let Some((k_pool, v_pool, k_scale, v_scale, kv_mode)) = pool_arrays else {
                 return Ok(None);
             };
             let qg_all = projections.qg.reshape(&[1, num_lanes as i64, nh, 2 * hd])?;
@@ -3672,7 +3737,7 @@ impl Decoder {
                 Some((inv, ms)) => (Some(inv), ms),
                 None => (None, 1.0f32),
             };
-            let Some((q_all, k_pool_out, v_pool_out)) =
+            let Some((q_all, k_pool_out, v_pool_out, k_scale_out, v_scale_out)) =
                 crate::kernels::qwen4::paged_qk_norm_rope_kv_write_cuda(
                     &qg_all,
                     &k_in,
@@ -3681,6 +3746,8 @@ impl Decoder {
                     &kw,
                     &k_pool,
                     &v_pool,
+                    (kv_mode == 5).then_some(&k_scale),
+                    (kv_mode == 5).then_some(&v_scale),
                     slot_mapping,
                     positions_1d,
                     inv_freq.as_ref(),
@@ -3701,8 +3768,8 @@ impl Decoder {
                         layer,
                         k_pool_out.clone(),
                         v_pool_out.clone(),
-                        k_scale,
-                        v_scale,
+                        k_scale_out.clone().unwrap_or(k_scale),
+                        v_scale_out.clone().unwrap_or(v_scale),
                     )
                     .map_err(Error::from_reason)?;
             }
@@ -3795,6 +3862,8 @@ impl Decoder {
                 None,
                 &k_pool_out,
                 &v_pool_out,
+                k_scale_out.as_ref(),
+                v_scale_out.as_ref(),
                 index_pool.as_ref(),
                 &layout.block_tables,
                 &layout.row_to_lane,

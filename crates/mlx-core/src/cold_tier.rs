@@ -1713,6 +1713,40 @@ pub struct ColdCacheStatsJs {
     pub restore_declines: f64,
 }
 
+/// Convert one [`ColdCacheManager`]'s counters into [`ColdCacheStatsJs`].
+///
+/// The source snapshot is DESTRUCTURED rather than field-accessed, so a
+/// counter added to `ColdCacheStats` and forgotten here fails to compile.
+pub(crate) fn cold_cache_stats_from_manager(manager: &ColdCacheManager) -> ColdCacheStatsJs {
+    let mlx_paged_attn::ColdCacheStats {
+        hits,
+        misses,
+        enqueued,
+        queue_drops,
+        bytes_written,
+        bytes_restored,
+        evictions,
+        corruptions,
+        write_errors,
+        restore_declines,
+    } = manager.stats();
+    ColdCacheStatsJs {
+        enabled: true,
+        root: manager.root().display().to_string(),
+        quota_bytes: manager.quota_bytes() as f64,
+        hits: hits as f64,
+        misses: misses as f64,
+        enqueued: enqueued as f64,
+        queue_drops: queue_drops as f64,
+        bytes_written: bytes_written as f64,
+        bytes_restored: bytes_restored as f64,
+        evictions: evictions as f64,
+        corruptions: corruptions as f64,
+        write_errors: write_errors as f64,
+        restore_declines: restore_declines as f64,
+    }
+}
+
 /// Return a snapshot of the process-wide cold tier. Read-only: never opens
 /// the tier itself, so it reports `enabled: false` until inference first
 /// initializes the tier.
@@ -1726,35 +1760,7 @@ pub struct ColdCacheStatsJs {
 #[napi]
 pub fn cold_cache_stats() -> ColdCacheStatsJs {
     match GLOBAL.get().and_then(|slot| slot.clone()) {
-        Some(manager) => {
-            let mlx_paged_attn::ColdCacheStats {
-                hits,
-                misses,
-                enqueued,
-                queue_drops,
-                bytes_written,
-                bytes_restored,
-                evictions,
-                corruptions,
-                write_errors,
-                restore_declines,
-            } = manager.stats();
-            ColdCacheStatsJs {
-                enabled: true,
-                root: manager.root().display().to_string(),
-                quota_bytes: manager.quota_bytes() as f64,
-                hits: hits as f64,
-                misses: misses as f64,
-                enqueued: enqueued as f64,
-                queue_drops: queue_drops as f64,
-                bytes_written: bytes_written as f64,
-                bytes_restored: bytes_restored as f64,
-                evictions: evictions as f64,
-                corruptions: corruptions as f64,
-                write_errors: write_errors as f64,
-                restore_declines: restore_declines as f64,
-            }
-        }
+        Some(manager) => cold_cache_stats_from_manager(&manager),
         None => ColdCacheStatsJs::default(),
     }
 }

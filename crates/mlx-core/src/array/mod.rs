@@ -5,6 +5,7 @@ pub mod banded_attention;
 mod handle;
 pub mod kv_int8;
 pub mod mask;
+mod packed_u32;
 pub mod padding;
 pub mod purgeable;
 pub mod state_codec;
@@ -28,6 +29,11 @@ pub(crate) use handle::MxHandle;
 #[doc(hidden)]
 pub use handle::MxHandle;
 pub(crate) use handle::check_handle;
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use packed_u32::{PackedU32Builder, PackedU32Slot};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use packed_u32::{PackedU32Builder, PackedU32Slot};
 pub use padding::{PaddedSequences, pad_float_sequences, pad_sequences};
 
 #[cfg(unix)]

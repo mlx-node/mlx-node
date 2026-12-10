@@ -1289,52 +1289,13 @@ impl Decoder {
         )
     }
 
-    /// Resume at the row `cell` was taken at: copies of its arrays become the
-    /// caches and `history` the tokens before that row. The cancel flag of
-    /// the running turn stays.
-    pub(super) fn restore_cell(
-        &mut self,
-        cell: &super::prefix_state::Cell,
-        history: &[u32],
-    ) -> Result<()> {
-        if cell.layers.len() != self.config.num_hidden_layers {
-            return Err(Error::from_reason(format!(
-                "Qwen4 stored state holds {} layers for {}",
-                cell.layers.len(),
-                self.config.num_hidden_layers
-            )));
-        }
-        self.reset();
-        let copy = |array: &Option<MxArray>| array.as_ref().map(MxArray::deep_copy).transpose();
-        for (cache, layer) in self.caches.iter_mut().zip(&cell.layers) {
-            cache.conv = copy(&layer.conv)?;
-            cache.recurrent = match &layer.recurrent {
-                Some(super::prefix_state::RecurrentCell::Int8 { codes, scales }) => Some(
-                    crate::array::state_codec::dequantize_f32_block32(codes, scales)?,
-                ),
-                Some(super::prefix_state::RecurrentCell::F32(arr)) => Some(arr.deep_copy()?),
-                None => None,
-            };
-            cache.ple_conv = copy(&layer.ple_conv)?;
-            cache.index_blocks = layer.index_blocks;
-        }
-        self.history = history.to_vec();
-        self.rope_delta = cell.rope_delta;
-        self.media_digests = cell.media_digests.clone();
-        self.media_prompt_len = cell.media_prompt_len;
-        let arrays: Vec<&MxArray> = self.caches.iter().flat_map(LayerCache::arrays).collect();
-        if !arrays.is_empty() {
-            MxArray::eval_arrays_with_context(&arrays, "qwen4::prefix_cell::dequantize")?;
-        }
-        Ok(())
-    }
-
-    /// Zero-copy variant of [`Self::restore_cell`] for freshly SSD-decoded
-    /// cells promoted into `prefix_states.store`: shares the immutable `Arc`
-    /// handles without a second 115 MiB `deep_copy` + blocking `eval_arrays`.
-    /// Safe because `gdn_mix` only aliases `state_dst` when
-    /// `Arc::strong_count == 1`, so step 1 allocates out-of-place while the
-    /// RAM store holds its reference intact.
+    /// Zero-copy prefix restore for both RAM and SSD-promoted cells in
+    /// `prefix_states.store`: shares the immutable `Arc` handles without a
+    /// `deep_copy`, and dequantizes int8 recurrent states lazily (async-eval on
+    /// CUDA, blocking eval on Metal/CPU).
+    /// Safe because every in-place mutation (`gdn_mix` / `cuda_deferred`) only
+    /// aliases `state_dst` when `Arc::strong_count == 1`, so step 1 allocates
+    /// out-of-place while the RAM store holds its reference intact.
     pub(super) fn restore_cell_shared(
         &mut self,
         cell: &super::prefix_state::Cell,
@@ -1371,7 +1332,14 @@ impl Decoder {
             .filter(|a| !a.is_available())
             .collect();
         if !pending.is_empty() {
-            MxArray::eval_arrays(&pending)?;
+            if super::cuda_qwen4_fast_enabled() {
+                MxArray::async_eval_arrays_with_context(
+                    &pending,
+                    "qwen4::prefix_cell::dequantize",
+                )?;
+            } else {
+                MxArray::eval_arrays_with_context(&pending, "qwen4::prefix_cell::dequantize")?;
+            }
         }
         Ok(())
     }

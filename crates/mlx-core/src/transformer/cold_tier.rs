@@ -553,6 +553,152 @@ impl ColdTierWalk<'_> {
             sidecar = Some(state);
         }
 
+        // State-backed restores (`ColdBacking::State`) know their exact target
+        // block count up front and are all-or-nothing, so run them through the
+        // batched reader + multi-block H2D upload pipeline instead of one
+        // `restore_block` (and one `cudaStreamSynchronize`) per block.
+        if state_blocks.is_some() && limit > base {
+            let restore_started = Instant::now();
+            let count = limit - base;
+            let mut keys = Vec::with_capacity(count);
+            let mut identities = Vec::with_capacity(count);
+            for index in base..limit {
+                let Some(extra_keys) = extra_keys_for(index) else {
+                    self.record_decline(
+                        "state_chain_incomplete",
+                        base,
+                        index,
+                        limit,
+                        bs,
+                        lookup_tokens.len(),
+                    );
+                    return ColdRestore::miss();
+                };
+                let toks = &lookup_tokens[index * bs..(index + 1) * bs];
+                let key = mlx_paged_attn::ColdCacheKey::chain(
+                    mlx_paged_attn::ColdGroup::Kv,
+                    self.cold.fingerprint,
+                    parent_key,
+                    toks,
+                    extra_keys,
+                    cache_salt,
+                    index,
+                );
+                keys.push(key);
+                identities.push(mlx_paged_attn::RestorePrefixIdentity {
+                    hot_hash: hot[index],
+                    tokens: toks.to_vec(),
+                    parent_hot_hash: if index == 0 { 0 } else { hot[index - 1] },
+                    extra_keys: extra_keys.to_vec(),
+                    cache_salt,
+                    block_index: index,
+                });
+                parent_key = Some(key);
+            }
+            let _hold = self.cold.manager.hold_keys(keys.clone());
+            if let Some(missing) = keys.iter().position(|key| !self.cold.manager.contains(key)) {
+                self.record_decline(
+                    "state_chain_incomplete",
+                    base,
+                    base + missing,
+                    limit,
+                    bs,
+                    lookup_tokens.len(),
+                );
+                return ColdRestore::miss();
+            }
+            // Bounded decode-before-reserve chunking: check total pool capacity
+            // read-only first (zero evictions), then decode & validate up to
+            // `STATE_RESTORE_CHUNK` blocks from disk BEFORE calling
+            // `allocator.reserve` for that chunk. A missing or corrupt block in
+            // chunk 0 therefore reserves ZERO blocks and evicts ZERO unrelated
+            // hot prefixes.
+            const STATE_RESTORE_CHUNK: usize = 32;
+            let fits_pool = u32::try_from(keys.len()).ok().is_some_and(|need| {
+                self.allocator
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .can_reserve(need, self.held)
+            });
+            if !fits_pool {
+                self.record_decline(
+                    "state_chain_incomplete",
+                    base,
+                    base,
+                    limit,
+                    bs,
+                    lookup_tokens.len(),
+                );
+                return ColdRestore::miss();
+            }
+            #[cfg(any(test, feature = "test-hooks"))]
+            SYNC_RESTORE_BLOCKS.with(|total| total.set(total.get() + keys.len() as u64));
+            let mut job = match self.cold.manager.begin_restore_batch_chunked(
+                self.pool,
+                keys,
+                self.cold.fingerprint,
+                STATE_RESTORE_CHUNK,
+            ) {
+                Ok(job) => job,
+                Err(_) => {
+                    self.record_decline(
+                        "state_chain_incomplete",
+                        base,
+                        base,
+                        limit,
+                        bs,
+                        lookup_tokens.len(),
+                    );
+                    return ColdRestore::miss();
+                }
+            };
+            let (batch, reserved) =
+                job.wait_reserve_upload(self.pool, self.allocator, self.held, &identities);
+            let wait = job.elapsed();
+            let uploaded = job.stats().uploaded_blocks;
+            let committed = self.cold.manager.commit_restore_batch(
+                self.pool,
+                self.allocator,
+                batch,
+                reserved,
+                &identities,
+                wait,
+            );
+            if inference_trace_enabled() {
+                let elapsed_ms = restore_started.elapsed().as_secs_f64() * 1000.0;
+                let blocks_done = committed.as_ref().map_or(0, |c| c.blocks.len());
+                write_inference_trace(format_args!(
+                    "[MLX_TRACE] paged cold_restore_walk blocks={} base={} limit={} elapsed_ms={:.3} per_block_ms={:.3}",
+                    blocks_done,
+                    base,
+                    limit,
+                    elapsed_ms,
+                    if blocks_done == 0 {
+                        0.0
+                    } else {
+                        elapsed_ms / blocks_done as f64
+                    },
+                ));
+            }
+            return match committed {
+                Some(commit) => ColdRestore {
+                    blocks: commit.blocks,
+                    sidecar: None,
+                },
+                None => {
+                    self.record_decline(
+                        "state_chain_incomplete",
+                        base,
+                        base + uploaded,
+                        limit,
+                        bs,
+                        lookup_tokens.len(),
+                    );
+                    ColdRestore::miss()
+                }
+            };
+        }
+
         // The restore loop has no budget and deliberately gets none: capping it
         // would cap REUSE, which is the whole feature. It is timed instead,
         // because the per-block restore cost is what decides whether reuse pays

@@ -6358,7 +6358,7 @@ impl PagedKVCacheAdapter {
     /// The K and V scale planes of `layer_idx` as fresh f32 views, or the
     /// unit `[1]` array for a pool without scale planes.
     fn raw_scale_arrays(&self, layer_idx: u32) -> Result<(MxArray, MxArray), String> {
-        if self.layer_kv_pool.cache_dtype().scale_bytes() == 0 {
+        if !self.layer_kv_pool.cache_dtype().has_scales() {
             return Ok((
                 self.unit_kv_scale_array.clone(),
                 self.unit_kv_scale_array.clone(),
@@ -6487,7 +6487,7 @@ impl PagedKVCacheAdapter {
         let value = value.map_err(|e| format!("paged_kv_write v_pool output: {e}"))?;
         let k_scale = k_scale.map_err(|e| format!("paged_kv_write k_scale output: {e}"))?;
         let v_scale = v_scale.map_err(|e| format!("paged_kv_write v_scale output: {e}"))?;
-        let (k_scale, v_scale) = if self.layer_kv_pool.cache_dtype().scale_bytes() == 0 {
+        let (k_scale, v_scale) = if !self.layer_kv_pool.cache_dtype().has_scales() {
             (
                 self.unit_kv_scale_array.clone(),
                 self.unit_kv_scale_array.clone(),
@@ -6838,9 +6838,8 @@ impl PagedKVCacheAdapter {
             mlx_paged_attn::metal::MetalDtype::Float16 => Ok(0),
             mlx_paged_attn::metal::MetalDtype::BFloat16 => Ok(1),
             mlx_paged_attn::metal::MetalDtype::Int8 => Ok(3),
-            mlx_paged_attn::metal::MetalDtype::Float32 => {
-                Err("Float32 KV cache is unsupported".to_string())
-            }
+            mlx_paged_attn::metal::MetalDtype::Nvfp4 => Ok(4),
+            other => Err(format!("{other:?} KV cache is unsupported")),
         }
     }
 
@@ -7552,6 +7551,14 @@ impl PagedKVCacheAdapter {
                     1u32
                 }
             }
+            mlx_paged_attn::metal::MetalDtype::Nvfp4 => {
+                if !self.layer_kv_pool.layout().values_token_major {
+                    return Err(
+                        "native_fused_write_pool_arrays: NVFP4 pool requires VT layout".to_string(),
+                    );
+                }
+                5u32
+            }
             other => {
                 return Err(format!(
                     "native_fused_write_pool_arrays: unsupported cache dtype {other:?}"
@@ -7568,6 +7575,7 @@ impl PagedKVCacheAdapter {
     /// - `2`: BF16 VT (`K/V [nb, Hkv, bs, D]`)
     /// - `3`: INT8 vLLM (`K [nb, Hkv, D/16, bs, 16]`, `V [nb, Hkv, D, bs]`)
     /// - `4`: INT8 VT (`K/V [nb, Hkv, bs, D]`)
+    /// - `5`: NVFP4 VT (`K/V [nb, Hkv, bs, D/2] u8`, `K/V scales [nb, Hkv, bs, D/16] u8`)
     #[cfg(not(target_os = "macos"))]
     pub(crate) fn native_cuda_fused_write_pool_arrays(
         &mut self,
@@ -7592,6 +7600,15 @@ impl PagedKVCacheAdapter {
                     1u32
                 }
             }
+            mlx_paged_attn::metal::MetalDtype::Nvfp4 => {
+                if !layout.values_token_major {
+                    return Err(
+                        "native_cuda_fused_write_pool_arrays: NVFP4 pool requires VT layout"
+                            .to_string(),
+                    );
+                }
+                5u32
+            }
             other => {
                 return Err(format!(
                     "native_cuda_fused_write_pool_arrays: unsupported cache dtype {other:?}"
@@ -7608,6 +7625,7 @@ impl PagedKVCacheAdapter {
     /// - `1`: BF16 vLLM (`K [nb, Hkv, D/8, bs, 8]`, `V [nb, Hkv, D, bs]`)
     /// - `2`: BF16 VT (`K/V [nb, Hkv, bs, D]`)
     /// - `4`: INT8 VT (`K/V [nb, Hkv, bs, D]`, `qwen4_exp` INT8 layout)
+    /// - `5`: NVFP4 VT (`K/V [nb, Hkv, bs, D/2] u8`, `K/V scales [nb, Hkv, bs, D/16] u8`)
     #[cfg(not(feature = "test-hooks"))]
     fn native_path_commit_pool_arrays(
         &mut self,
@@ -7650,6 +7668,14 @@ impl PagedKVCacheAdapter {
                 } else {
                     1u32
                 }
+            }
+            mlx_paged_attn::metal::MetalDtype::Nvfp4 => {
+                if !layout.values_token_major {
+                    return Err(
+                        "native_path_commit_pool_arrays: NVFP4 pool requires VT layout".to_string(),
+                    );
+                }
+                5u32
             }
             other => {
                 return Err(format!(
@@ -7694,7 +7720,7 @@ impl PagedKVCacheAdapter {
         k_scale: MxArray,
         v_scale: MxArray,
     ) -> Result<(), String> {
-        let (k_scale, v_scale) = if self.layer_kv_pool.cache_dtype().scale_bytes() == 0 {
+        let (k_scale, v_scale) = if !self.layer_kv_pool.cache_dtype().has_scales() {
             (
                 self.unit_kv_scale_array.clone(),
                 self.unit_kv_scale_array.clone(),
@@ -7742,7 +7768,7 @@ impl PagedKVCacheAdapter {
         k_pool: MxArray,
         v_pool: MxArray,
     ) -> Result<(), String> {
-        if self.layer_kv_pool.cache_dtype().scale_bytes() != 0 {
+        if self.layer_kv_pool.cache_dtype().has_scales() {
             return Err("commit_native_fused_kv_planes requires an unscaled KV pool".to_string());
         }
         let unit = self.unit_kv_scale_array.clone();
@@ -11545,7 +11571,9 @@ impl PagedKVCacheAdapter {
             mlx_paged_attn::metal::MetalDtype::Float16 => Some(DType::Float16),
             mlx_paged_attn::metal::MetalDtype::BFloat16 => Some(DType::BFloat16),
             mlx_paged_attn::metal::MetalDtype::Float32 => Some(DType::Float32),
-            mlx_paged_attn::metal::MetalDtype::Int8 => None,
+            mlx_paged_attn::metal::MetalDtype::Int8
+            | mlx_paged_attn::metal::MetalDtype::Nvfp4
+            | mlx_paged_attn::metal::MetalDtype::Fp8E4M3 => None,
         }
     }
 
@@ -11802,7 +11830,7 @@ impl PagedKVCacheAdapter {
     /// pool generation matches, else fresh views; the unit `[1]` array for a
     /// pool without scale planes.
     pub fn scale_pool_arrays(&self, layer_idx: u32) -> Result<(MxArray, MxArray), String> {
-        if self.layer_kv_pool.cache_dtype().scale_bytes() != 0
+        if self.layer_kv_pool.cache_dtype().has_scales()
             && let Some(Some(state)) = self.native_pool_arrays.get(layer_idx as usize)
             && state.generation == self.layer_kv_pool.generation()
         {
@@ -11929,7 +11957,7 @@ impl PagedKVCacheAdapter {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let ids = MxArray::from_int32(&ids, &[i64::from(pages)]).map_err(|e| e.to_string())?;
-        plane
+        let gathered = plane
             .take(&ids, 0)
             .and_then(|rows| {
                 rows.reshape(&[
@@ -11938,7 +11966,20 @@ impl PagedKVCacheAdapter {
                 ])
             })
             .and_then(|rows| rows.slice_axis(0, 0, i64::from(blocks)))
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if self.layer_kv_pool.index_dtype() == mlx_paged_attn::metal::MetalDtype::Fp8E4M3 {
+            // SAFETY: `gathered` is a valid owning `MxArray` of dtype `uint8`;
+            // returns null on non-CUDA builds or error.
+            let raw = unsafe { mlx_sys::mlx_paged_index_dequant_fp8_cuda(gathered.as_raw_ptr()) };
+            if raw.is_null() {
+                return Err(format!(
+                    "index_rows: FP8 E4M3 dequantization failed (layer {layer_idx})"
+                ));
+            }
+            return MxArray::from_handle(raw, "paged_index_dequant_fp8_cuda")
+                .map_err(|e| e.to_string());
+        }
+        Ok(gathered)
     }
 
     #[cfg(all(any(test, feature = "test-hooks"), target_os = "macos"))]
@@ -11967,7 +12008,7 @@ impl PagedKVCacheAdapter {
     /// Any other pool: the shared `[1]` fp32 `1.0`, a no-op for the kernel
     /// templates.
     pub fn k_scale_array(&mut self, layer_idx: u32) -> Result<MxArray, String> {
-        if self.layer_kv_pool.cache_dtype().scale_bytes() == 0 {
+        if !self.layer_kv_pool.cache_dtype().has_scales() {
             return Ok(self.unit_kv_scale_array.clone());
         }
         Ok(self.native_pool_arrays_for_layer(layer_idx)?.k_scale)
@@ -11975,7 +12016,7 @@ impl PagedKVCacheAdapter {
 
     /// The V twin of [`Self::k_scale_array`].
     pub fn v_scale_array(&mut self, layer_idx: u32) -> Result<MxArray, String> {
-        if self.layer_kv_pool.cache_dtype().scale_bytes() == 0 {
+        if !self.layer_kv_pool.cache_dtype().has_scales() {
             return Ok(self.unit_kv_scale_array.clone());
         }
         Ok(self.native_pool_arrays_for_layer(layer_idx)?.v_scale)

@@ -51,7 +51,7 @@ impl Inkling2CudaKvFormat {
         }
         match requested {
             Some(KvFormat::Int8) => Self::Int8,
-            Some(KvFormat::Bf16) | None => Self::Bf16,
+            Some(KvFormat::Bf16 | KvFormat::Nvfp4) | None => Self::Bf16,
         }
     }
 
