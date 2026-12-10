@@ -136,6 +136,7 @@ describe('the page copies of the runtime series types', () => {
     // `branded`: the worker's delta is an intersection; compare the resolved shape.
     expectTypeOf<Page.RuntimeSeries['sched']>().branded.toEqualTypeOf<Worker.RuntimeSeries['sched']>();
     expectTypeOf<Page.RuntimeLiveGovernor>().toEqualTypeOf<Live.RuntimeLiveGovernor>();
+    expectTypeOf<Page.RuntimeProcessLive['mem']>().toEqualTypeOf<Live.RuntimeProcessLive['mem']>();
     expectTypeOf<Page.RuntimeProcessLive['governor']>().toEqualTypeOf<Live.RuntimeProcessLive['governor']>();
     expectTypeOf<Page.RuntimeProcessLive['turns'][number]>().toEqualTypeOf<Live.RuntimeLiveTurn>();
   });

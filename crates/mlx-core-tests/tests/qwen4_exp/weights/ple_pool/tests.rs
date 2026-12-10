@@ -2156,3 +2156,2364 @@ fn host_gated_concurrent_ple_pin_charges_in_flight_above_other_apps_non_reclaima
     assert_eq!(total_pinned_ple_bytes(), 0);
     assert_eq!(in_flight_pinned_ple_bytes(), 0);
 }
+
+#[test]
+fn critical_pressure_auto_releases_store_pinned_ple_and_rebuilds_row_cache() {
+    use mlx_core::engine::governor::host::Pressure;
+    use mlx_core::models::qwen4_exp::weights::Store;
+    use mlx_core::utils::gguf::GgufTensorType;
+
+    if ple_pin_env_override() == Some(true) {
+        return;
+    }
+
+    let _pin_lock = crate::support::PINNED_PLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert_eq!(total_pinned_ple_bytes(), 0);
+
+    const ROWS: usize = 96;
+    const WIDTH: usize = 160;
+    const NAME: &str = "per_layer_token_embd.weight";
+
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-ple-critical-release-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+
+    let gguf_path = dir.join("critical_release_q8_0.gguf");
+    let (raw_table, row_bytes) = build_synthetic_table(InlinePleFormat::Q8_0, ROWS, WIDTH, 0);
+    let expected_pin_bytes = ROWS * row_bytes;
+    let expected_unified_pin = if mlx_core::accelerator::caps().is_unified_memory {
+        expected_pin_bytes as u64
+    } else {
+        0
+    };
+    let mut b = Vec::new();
+    let push_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend((s.len() as u64).to_le_bytes());
+        buf.extend(s.as_bytes());
+    };
+    b.extend(b"GGUF");
+    b.extend(3u32.to_le_bytes());
+    b.extend(1u64.to_le_bytes());
+    b.extend(1u64.to_le_bytes());
+    push_str(&mut b, "general.architecture");
+    b.extend(8u32.to_le_bytes());
+    push_str(&mut b, "qwen4exp");
+    push_str(&mut b, NAME);
+    b.extend(2u32.to_le_bytes());
+    b.extend((WIDTH as u64).to_le_bytes());
+    b.extend((ROWS as u64).to_le_bytes());
+    b.extend((GgufTensorType::Q8_0 as u32).to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    let pad = (32 - (b.len() % 32)) % 32;
+    b.resize(b.len() + pad, 0);
+    b.extend(&raw_table);
+    std::fs::write(&gguf_path, &b).unwrap();
+
+    let registered_base = mlx_core::cache_limit::coordinator().registered_pool_bytes();
+    let mut reference_store = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
+    let mut store = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
+    assert!(store.pin_gguf_ple_with_releasable_for_test(true).unwrap());
+    assert_eq!(store.pinned_ple_bytes(), expected_pin_bytes);
+    assert_eq!(total_pinned_ple_bytes(), expected_pin_bytes as u64);
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base + expected_unified_pin
+    );
+
+    // Clone shares the same `Arc<PinnedPleSlot>`, so releasing on critical pressure
+    // releases both handles simultaneously.
+    let shared_clone = store.clone_partial_for_test(None);
+    assert_eq!(shared_clone.pinned_ple_bytes(), expected_pin_bytes);
+
+    // Trigger creation of `store.ple_pool()` while pinned (`> 64`-row batch):
+    // the pool must be built with `0 MiB` `PleRowCache` while pinned.
+    let large_ids: Vec<usize> = (0..80).map(|i| (i * 11 + 3) % ROWS).collect();
+    let expected_large = reference_store
+        .lookup_rows(NAME, &large_ids)
+        .unwrap()
+        .to_uint16_native()
+        .unwrap();
+    let pinned_large = store
+        .lookup_rows(NAME, &large_ids)
+        .unwrap()
+        .to_uint16_native()
+        .unwrap();
+    assert_eq!(pinned_large, expected_large);
+    assert_eq!(
+        store.ple_pool_row_cache_capacity_for_test().unwrap(),
+        0,
+        "PlePool built while PLE is pinned must start with 0-MiB PleRowCache"
+    );
+
+    // Normal, Warning, and None must NOT release `PinnedPleSlot`.
+    for level in [None, Some(Pressure::Normal), Some(Pressure::Warning)] {
+        assert_eq!(release_pinned_ple_if_critical(level), 0);
+        assert_eq!(store.pinned_ple_bytes(), expected_pin_bytes);
+        assert_eq!(shared_clone.pinned_ple_bytes(), expected_pin_bytes);
+        assert_eq!(total_pinned_ple_bytes(), expected_pin_bytes as u64);
+    }
+
+    // Also install a separate non-releasable store (`MLX_QWEN4_PLE_PIN=1` behavior)
+    // alongside the releasable store and verify only the releasable one drops.
+    let mut forced_store = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
+    assert!(
+        forced_store
+            .pin_gguf_ple_with_releasable_for_test(false)
+            .unwrap()
+    );
+    assert!(!forced_store.has_releasable_pinned_ple());
+    assert_eq!(total_pinned_ple_bytes(), (expected_pin_bytes * 2) as u64);
+
+    // Hold an in-flight cloned `Arc<PinnedPleTable>` from `store` across the
+    // critical-pressure auto-release.
+    let inflight = store
+        .pinned_ple_table_for_test()
+        .expect("releasable store must expose active PinnedPleTable before release");
+    let small_ids = [0usize, 13, 47, 95];
+    let expected_small = reference_store
+        .lookup_rows(NAME, &small_ids)
+        .unwrap()
+        .to_uint16_native()
+        .unwrap();
+    let epoch_before = pinned_ple_residency_epoch();
+
+    // Critical pressure drops ONLY the releasable store (and its shared clone),
+    // bumps `pinned_ple_residency_epoch()` immediately, and leaves `forced_store` intact.
+    let released = release_pinned_ple_if_critical(Some(Pressure::Critical));
+    assert_eq!(released, expected_pin_bytes as u64);
+    assert_eq!(store.pinned_ple_bytes(), 0);
+    assert_eq!(shared_clone.pinned_ple_bytes(), 0);
+    assert_eq!(forced_store.pinned_ple_bytes(), expected_pin_bytes);
+    assert!(
+        pinned_ple_residency_epoch() > epoch_before,
+        "critical-pressure auto-release must bump pinned_ple_residency_epoch immediately"
+    );
+
+    // In-flight reader still decodes cleanly until dropped.
+    assert_eq!(
+        inflight.decode_rows_sync(&small_ids).unwrap(),
+        expected_small
+    );
+    assert_eq!(total_pinned_ple_bytes(), (expected_pin_bytes * 2) as u64);
+
+    // Dropping the in-flight reader frees the releasable table's bytes and
+    // unregisters its `CacheLimitCoordinator` host pool guard.
+    drop(inflight);
+    assert_eq!(total_pinned_ple_bytes(), expected_pin_bytes as u64);
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base + expected_unified_pin
+    );
+
+    // Subsequent small (`<= 4` rows) and large (`> 64` rows) lookups on `store`
+    // fall back cleanly to `PlePool` pread AND rebuild `PlePool` with the normal
+    // non-zero `default_ple_cache_mb()` `PleRowCache` (instead of staying at 0 MiB).
+    let fallback_small = store
+        .lookup_rows(NAME, &small_ids)
+        .unwrap()
+        .to_uint16_native()
+        .unwrap();
+    assert_eq!(fallback_small, expected_small);
+    let expected_cache_rows = reference_store
+        .ple_pool_row_cache_capacity_for_test()
+        .unwrap();
+    let rebuilt_cache_rows = store.ple_pool_row_cache_capacity_for_test().unwrap();
+    assert_eq!(
+        rebuilt_cache_rows, expected_cache_rows,
+        "Store::ple_pool() must rebuild with default_ple_cache_mb() after critical-pressure auto-release"
+    );
+    if default_ple_cache_mb() > 0 {
+        assert!(
+            rebuilt_cache_rows > 0,
+            "default_ple_cache_mb() > 0 must yield non-zero PleRowCache capacity"
+        );
+    }
+    let fallback_large = store
+        .lookup_rows(NAME, &large_ids)
+        .unwrap()
+        .to_uint16_native()
+        .unwrap();
+    assert_eq!(fallback_large, expected_large);
+
+    // Dropping `forced_store` releases the remaining non-releasable pin cleanly.
+    drop(forced_store);
+    drop(shared_clone);
+    drop(store);
+    assert_eq!(total_pinned_ple_bytes(), 0);
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base
+    );
+}
+
+#[test]
+fn post_pin_load_plan_retries_when_critical_pressure_clears_slot_after_failed_sample() {
+    use mlx_core::engine::governor::host::Pressure;
+    use mlx_core::models::qwen4_exp::load_plan::resolve_post_pin_plan;
+    use mlx_core::models::qwen4_exp::weights::Store;
+    use mlx_core::utils::gguf::GgufTensorType;
+
+    if ple_pin_env_override() == Some(true) {
+        return;
+    }
+
+    let _pin_lock = crate::support::PINNED_PLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert_eq!(total_pinned_ple_bytes(), 0);
+
+    const ROWS: usize = 64;
+    const WIDTH: usize = 128;
+    const NAME: &str = "per_layer_token_embd.weight";
+
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-ple-post-pin-retry-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+
+    let gguf_path = dir.join("post_pin_retry_q8_0.gguf");
+    let (raw_table, row_bytes) = build_synthetic_table(InlinePleFormat::Q8_0, ROWS, WIDTH, 0);
+    let expected_pin_bytes = ROWS * row_bytes;
+    let is_unified = mlx_core::accelerator::caps().is_unified_memory;
+    let expected_unified_pin = if is_unified {
+        expected_pin_bytes as u64
+    } else {
+        0
+    };
+    let mut b = Vec::new();
+    let push_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend((s.len() as u64).to_le_bytes());
+        buf.extend(s.as_bytes());
+    };
+    b.extend(b"GGUF");
+    b.extend(3u32.to_le_bytes());
+    b.extend(1u64.to_le_bytes());
+    b.extend(1u64.to_le_bytes());
+    push_str(&mut b, "general.architecture");
+    b.extend(8u32.to_le_bytes());
+    push_str(&mut b, "qwen4exp");
+    push_str(&mut b, NAME);
+    b.extend(2u32.to_le_bytes());
+    b.extend((WIDTH as u64).to_le_bytes());
+    b.extend((ROWS as u64).to_le_bytes());
+    b.extend((GgufTensorType::Q8_0 as u32).to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    let pad = (32 - (b.len() % 32)) % 32;
+    b.resize(b.len() + pad, 0);
+    b.extend(&raw_table);
+    std::fs::write(&gguf_path, &b).unwrap();
+
+    let registered_base = mlx_core::cache_limit::coordinator().registered_pool_bytes();
+    let mut store = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
+
+    // Case 1: Post-pin `resolve_plan` fails while PLE is still charged, and
+    // critical pressure clears the slot *between* the failed sample and the
+    // retry decision. `resolve_post_pin_plan` must detect the residency change,
+    // verify the reservation is unregistered, retry, and succeed.
+    assert!(store.pin_gguf_ple_with_releasable_for_test(true).unwrap());
+    assert_eq!(total_pinned_ple_bytes(), expected_pin_bytes as u64);
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base + expected_unified_pin
+    );
+
+    let mut attempts = 0usize;
+    let outcome = resolve_post_pin_plan(
+        &mut store,
+        |weights| {
+            attempts += 1;
+            if attempts == 1 {
+                assert_eq!(weights.pinned_ple_bytes(), expected_pin_bytes);
+                assert_eq!(
+                    mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+                    registered_base + expected_unified_pin
+                );
+                // Simulate the pressure watcher clearing the slot after the
+                // failed plan sample and before the error branch runs.
+                assert_eq!(
+                    release_pinned_ple_if_critical(Some(Pressure::Critical)),
+                    expected_pin_bytes as u64
+                );
+                assert!(!weights.has_releasable_pinned_ple());
+                assert_eq!(weights.pinned_ple_bytes(), 0);
+                Err(napi::Error::from_reason(
+                    "plan failed while PLE reservation was still charged",
+                ))
+            } else {
+                assert_eq!(weights.pinned_ple_bytes(), 0);
+                assert_eq!(total_pinned_ple_bytes(), 0);
+                assert_eq!(
+                    mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+                    registered_base
+                );
+                Ok("recovered_after_auto_unpin")
+            }
+        },
+        |_| false,
+    )
+    .expect("resolve_post_pin_plan must retry after concurrent pressure release");
+    assert_eq!(outcome, "recovered_after_auto_unpin");
+    assert_eq!(attempts, 2);
+
+    // Case 2: Post-pin `resolve_plan` returns `Ok(needs_unpin = true)` sampled
+    // while PLE was charged, and critical pressure clears the slot before the
+    // rollback branch runs. Must still retry and adopt the post-release plan.
+    assert!(store.pin_gguf_ple_with_releasable_for_test(true).unwrap());
+    let mut attempts = 0usize;
+    let (needs_unpin, label) = resolve_post_pin_plan(
+        &mut store,
+        |weights| {
+            attempts += 1;
+            if attempts == 1 {
+                assert_eq!(
+                    mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+                    registered_base + expected_unified_pin
+                );
+                assert_eq!(
+                    release_pinned_ple_if_critical(Some(Pressure::Critical)),
+                    expected_pin_bytes as u64
+                );
+                Ok((true, "shrunk_with_ple"))
+            } else {
+                assert_eq!(weights.pinned_ple_bytes(), 0);
+                assert_eq!(total_pinned_ple_bytes(), 0);
+                assert_eq!(
+                    mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+                    registered_base
+                );
+                Ok((false, "restored_full_window"))
+            }
+        },
+        |(needs_unpin, _)| *needs_unpin,
+    )
+    .expect("resolve_post_pin_plan must retry needs-unpin plan after concurrent release");
+    assert!(!needs_unpin);
+    assert_eq!(label, "restored_full_window");
+    assert_eq!(attempts, 2);
+
+    // Case 3 (unified memory): Even when attempt 1 returns `Ok(needs_unpin = false)`,
+    // a concurrent release of this store's releasable PLE invalidates the stale
+    // plan and retries once the reservation is unregistered.
+    if is_unified {
+        assert!(store.pin_gguf_ple_with_releasable_for_test(true).unwrap());
+        let mut attempts = 0usize;
+        let label = resolve_post_pin_plan(
+            &mut store,
+            |weights| {
+                attempts += 1;
+                if attempts == 1 {
+                    assert_eq!(
+                        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+                        registered_base + expected_unified_pin
+                    );
+                    assert_eq!(
+                        release_pinned_ple_if_critical(Some(Pressure::Critical)),
+                        expected_pin_bytes as u64
+                    );
+                    Ok("stale_ok_with_ple")
+                } else {
+                    assert_eq!(weights.pinned_ple_bytes(), 0);
+                    assert_eq!(total_pinned_ple_bytes(), 0);
+                    assert_eq!(
+                        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+                        registered_base
+                    );
+                    Ok("fresh_ok_without_ple")
+                }
+            },
+            |_| false,
+        )
+        .expect("resolve_post_pin_plan must invalidate stale Ok plan on own PLE release");
+        assert_eq!(label, "fresh_ok_without_ple");
+        assert_eq!(attempts, 2);
+    }
+
+    // Case 4: Even when this store has a non-releasable (forced) pin, a
+    // sibling store's critical-pressure release mid-sample bumps
+    // `pinned_ple_residency_epoch()` and triggers a retry on `Err` while
+    // keeping this store's forced pin intact.
+    let mut sibling = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
+    assert!(store.pin_gguf_ple_with_releasable_for_test(false).unwrap());
+    assert!(sibling.pin_gguf_ple_with_releasable_for_test(true).unwrap());
+    assert_eq!(total_pinned_ple_bytes(), (expected_pin_bytes * 2) as u64);
+
+    let mut attempts = 0usize;
+    let label = resolve_post_pin_plan(
+        &mut store,
+        |weights| {
+            attempts += 1;
+            if attempts == 1 {
+                assert_eq!(
+                    release_pinned_ple_if_critical(Some(Pressure::Critical)),
+                    expected_pin_bytes as u64
+                );
+                Err(napi::Error::from_reason(
+                    "plan failed while sibling PLE reservation was charged",
+                ))
+            } else {
+                assert_eq!(weights.pinned_ple_bytes(), expected_pin_bytes);
+                assert_eq!(total_pinned_ple_bytes(), expected_pin_bytes as u64);
+                assert_eq!(
+                    mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+                    registered_base + expected_unified_pin
+                );
+                Ok("recovered_after_sibling_release")
+            }
+        },
+        |_| false,
+    )
+    .expect("resolve_post_pin_plan must retry on sibling PLE residency change");
+    assert_eq!(label, "recovered_after_sibling_release");
+    assert_eq!(attempts, 2);
+    assert_eq!(sibling.pinned_ple_bytes(), 0);
+    assert_eq!(store.pinned_ple_bytes(), expected_pin_bytes);
+
+    drop(sibling);
+    drop(store);
+    assert_eq!(total_pinned_ple_bytes(), 0);
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base
+    );
+}
+
+#[test]
+fn post_pin_load_plan_waits_for_sibling_reader_reclamation_before_retrying() {
+    use mlx_core::engine::governor::host::Pressure;
+    use mlx_core::models::qwen4_exp::load_plan::resolve_post_pin_plan;
+    use mlx_core::models::qwen4_exp::weights::Store;
+    use mlx_core::utils::gguf::GgufTensorType;
+    use std::sync::{Condvar, Mutex};
+
+    if ple_pin_env_override() == Some(true) {
+        return;
+    }
+
+    let _pin_lock = crate::support::PINNED_PLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert_eq!(total_pinned_ple_bytes(), 0);
+    assert_eq!(pending_ple_reclamations(), 0);
+
+    const ROWS: usize = 64;
+    const WIDTH: usize = 128;
+    const NAME: &str = "per_layer_token_embd.weight";
+
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-ple-sibling-reclaim-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+
+    let gguf_path = dir.join("sibling_reclaim_q8_0.gguf");
+    let (raw_table, row_bytes) = build_synthetic_table(InlinePleFormat::Q8_0, ROWS, WIDTH, 0);
+    let expected_pin_bytes = ROWS * row_bytes;
+    let is_unified = mlx_core::accelerator::caps().is_unified_memory;
+    let expected_unified_pin = if is_unified {
+        expected_pin_bytes as u64
+    } else {
+        0
+    };
+    let mut b = Vec::new();
+    let push_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend((s.len() as u64).to_le_bytes());
+        buf.extend(s.as_bytes());
+    };
+    b.extend(b"GGUF");
+    b.extend(3u32.to_le_bytes());
+    b.extend(1u64.to_le_bytes());
+    b.extend(1u64.to_le_bytes());
+    push_str(&mut b, "general.architecture");
+    b.extend(8u32.to_le_bytes());
+    push_str(&mut b, "qwen4exp");
+    push_str(&mut b, NAME);
+    b.extend(2u32.to_le_bytes());
+    b.extend((WIDTH as u64).to_le_bytes());
+    b.extend((ROWS as u64).to_le_bytes());
+    b.extend((GgufTensorType::Q8_0 as u32).to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    let pad = (32 - (b.len() % 32)) % 32;
+    b.resize(b.len() + pad, 0);
+    b.extend(&raw_table);
+    std::fs::write(&gguf_path, &b).unwrap();
+
+    let registered_base = mlx_core::cache_limit::coordinator().registered_pool_bytes();
+    let mut store = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
+    let mut sibling = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
+    assert!(store.pin_gguf_ple_with_releasable_for_test(false).unwrap());
+
+    // Case 1: Armed sibling's slot clears DURING attempt 1 while a decode
+    // reader still holds its `Arc<PinnedPleTable>` for ~30 ms. Even though
+    // `pinned_ple_residency_epoch()` advances immediately on slot clear,
+    // `resolve_post_pin_plan` must wait for the sibling reader's final
+    // `PinnedPleReservation::drop()` to unregister its host-pool charge before
+    // retrying.
+    assert!(sibling.pin_gguf_ple_with_releasable_for_test(true).unwrap());
+    let sibling_reader = sibling
+        .pinned_ple_table_for_test()
+        .expect("sibling must expose PinnedPleTable before slot clear");
+    let trigger = Arc::new((Mutex::new(false), Condvar::new()));
+    let trigger_bg = Arc::clone(&trigger);
+    let reader_thread = thread::spawn(move || {
+        let (mu, cv) = &*trigger_bg;
+        let mut go = mu.lock().unwrap_or_else(|e| e.into_inner());
+        while !*go {
+            go = cv.wait(go).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(go);
+        thread::sleep(Duration::from_millis(30));
+        drop(sibling_reader);
+    });
+
+    let residency_before = pinned_ple_residency_epoch();
+    let reclamation_before = pinned_ple_reclamation_epoch();
+    let mut attempts = 0usize;
+    let outcome = resolve_post_pin_plan(
+        &mut store,
+        |weights| {
+            attempts += 1;
+            if attempts == 1 {
+                assert_eq!(
+                    release_pinned_ple_if_critical(Some(Pressure::Critical)),
+                    expected_pin_bytes as u64
+                );
+                assert_eq!(sibling.pinned_ple_bytes(), 0);
+                assert!(
+                    pinned_ple_residency_epoch() > residency_before,
+                    "slot clear must advance residency epoch immediately"
+                );
+                assert_eq!(
+                    pinned_ple_reclamation_epoch(),
+                    reclamation_before,
+                    "reclamation epoch must not advance while sibling reader holds Arc"
+                );
+                assert_eq!(pending_ple_reclamations(), 1);
+                assert_eq!(total_pinned_ple_bytes(), (expected_pin_bytes * 2) as u64);
+                assert_eq!(
+                    mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+                    registered_base + 2 * expected_unified_pin
+                );
+                {
+                    let (mu, cv) = &*trigger;
+                    let mut go = mu.lock().unwrap_or_else(|e| e.into_inner());
+                    *go = true;
+                    cv.notify_all();
+                }
+                Err(napi::Error::from_reason(
+                    "plan failed while sibling reader still holds host-pool reservation",
+                ))
+            } else {
+                assert_eq!(
+                    pending_ple_reclamations(),
+                    0,
+                    "retry must run only after sibling reader finishes unregistering"
+                );
+                assert!(pinned_ple_reclamation_epoch() > reclamation_before);
+                assert_eq!(weights.pinned_ple_bytes(), expected_pin_bytes);
+                assert_eq!(total_pinned_ple_bytes(), expected_pin_bytes as u64);
+                assert_eq!(
+                    mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+                    registered_base + expected_unified_pin
+                );
+                Ok("recovered_after_sibling_reader_drop")
+            }
+        },
+        |_| false,
+    )
+    .expect("resolve_post_pin_plan must wait for sibling reader drop and succeed on retry");
+    reader_thread.join().expect("reader thread must not panic");
+    assert_eq!(outcome, "recovered_after_sibling_reader_drop");
+    assert_eq!(attempts, 2);
+    assert_eq!(pending_ple_reclamations(), 0);
+
+    // Case 2: Sibling slot was ALREADY cleared BEFORE `resolve_post_pin_plan`
+    // started, with its reader still holding the `Arc<PinnedPleTable>` across
+    // attempt 1 and dropping ~30 ms later.
+    assert!(sibling.pin_gguf_ple_with_releasable_for_test(true).unwrap());
+    let sibling_reader2 = sibling
+        .pinned_ple_table_for_test()
+        .expect("sibling must expose PinnedPleTable before pre-clear");
+    let reclamation_before2 = pinned_ple_reclamation_epoch();
+    assert_eq!(
+        release_pinned_ple_if_critical(Some(Pressure::Critical)),
+        expected_pin_bytes as u64
+    );
+    assert_eq!(sibling.pinned_ple_bytes(), 0);
+    assert_eq!(pending_ple_reclamations(), 1);
+    assert_eq!(pinned_ple_reclamation_epoch(), reclamation_before2);
+    assert_eq!(total_pinned_ple_bytes(), (expected_pin_bytes * 2) as u64);
+
+    let trigger2 = Arc::new((Mutex::new(false), Condvar::new()));
+    let trigger2_bg = Arc::clone(&trigger2);
+    let reader_thread2 = thread::spawn(move || {
+        let (mu, cv) = &*trigger2_bg;
+        let mut go = mu.lock().unwrap_or_else(|e| e.into_inner());
+        while !*go {
+            go = cv.wait(go).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(go);
+        thread::sleep(Duration::from_millis(30));
+        drop(sibling_reader2);
+    });
+
+    let mut attempts2 = 0usize;
+    let outcome2 = resolve_post_pin_plan(
+        &mut store,
+        |weights| {
+            attempts2 += 1;
+            if total_pinned_ple_bytes() > expected_pin_bytes as u64 {
+                {
+                    let (mu, cv) = &*trigger2;
+                    let mut go = mu.lock().unwrap_or_else(|e| e.into_inner());
+                    *go = true;
+                    cv.notify_all();
+                }
+                Err(napi::Error::from_reason(
+                    "sibling reservation still charged during pre-cleared attempt",
+                ))
+            } else {
+                assert_eq!(pending_ple_reclamations(), 0);
+                assert!(pinned_ple_reclamation_epoch() > reclamation_before2);
+                assert_eq!(weights.pinned_ple_bytes(), expected_pin_bytes);
+                assert_eq!(
+                    mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+                    registered_base + expected_unified_pin
+                );
+                Ok("recovered_after_pre_cleared_sibling")
+            }
+        },
+        |_| false,
+    )
+    .expect("resolve_post_pin_plan must wait on pre-existing pending sibling reclamation");
+    reader_thread2
+        .join()
+        .expect("reader thread 2 must not panic");
+    assert_eq!(outcome2, "recovered_after_pre_cleared_sibling");
+    assert_eq!(attempts2, 2);
+    assert_eq!(pending_ple_reclamations(), 0);
+
+    // Case 3: Bounded wait & no-progress guard — when a sibling reader stays
+    // held past the bounded wait timeout without freeing its reservation,
+    // `resolve_post_pin_plan` must not deadlock and must not waste a retry
+    // without accounting progress.
+    assert!(sibling.pin_gguf_ple_with_releasable_for_test(true).unwrap());
+    let held_reader = sibling
+        .pinned_ple_table_for_test()
+        .expect("sibling must expose PinnedPleTable before timeout check");
+    assert_eq!(
+        release_pinned_ple_if_critical(Some(Pressure::Critical)),
+        expected_pin_bytes as u64
+    );
+    assert_eq!(pending_ple_reclamations(), 1);
+
+    let mut timeout_attempts = 0usize;
+    let timeout_res: napi::Result<()> = resolve_post_pin_plan(
+        &mut store,
+        |_weights| {
+            timeout_attempts += 1;
+            Err(napi::Error::from_reason(
+                "sibling reader remained held past wait budget",
+            ))
+        },
+        |_| false,
+    );
+    assert!(
+        timeout_res.is_err(),
+        "stalled sibling reader past wait budget must return Err cleanly"
+    );
+    assert_eq!(
+        timeout_attempts, 1,
+        "must not retry when no accounting progress occurred before wait timeout"
+    );
+    drop(held_reader);
+    assert_eq!(pending_ple_reclamations(), 0);
+    assert_eq!(total_pinned_ple_bytes(), expected_pin_bytes as u64);
+
+    // Case 4: Loading store has its OWN releasable pin, and attempt 1 returns
+    // `Ok(needs_unpin = true)` while a cleared sibling still has a reader
+    // dropping ~30 ms later. Waiting for the sibling reclamation first allows
+    // the retry to succeed while keeping the loading store's own pin intact.
+    assert!(store.unpin_gguf_ple());
+    assert!(store.pin_gguf_ple_with_releasable_for_test(true).unwrap());
+    assert!(sibling.pin_gguf_ple_with_releasable_for_test(true).unwrap());
+    let sibling_reader4 = sibling
+        .pinned_ple_table_for_test()
+        .expect("sibling must expose PinnedPleTable before explicit unpin");
+    assert!(sibling.unpin_gguf_ple());
+    assert_eq!(pending_ple_reclamations(), 1);
+    assert_eq!(store.pinned_ple_bytes(), expected_pin_bytes);
+
+    let trigger4 = Arc::new((Mutex::new(false), Condvar::new()));
+    let trigger4_bg = Arc::clone(&trigger4);
+    let reader_thread4 = thread::spawn(move || {
+        let (mu, cv) = &*trigger4_bg;
+        let mut go = mu.lock().unwrap_or_else(|e| e.into_inner());
+        while !*go {
+            go = cv.wait(go).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(go);
+        thread::sleep(Duration::from_millis(30));
+        drop(sibling_reader4);
+    });
+
+    let mut attempts4 = 0usize;
+    let (needs_unpin4, label4) = resolve_post_pin_plan(
+        &mut store,
+        |weights| {
+            attempts4 += 1;
+            if total_pinned_ple_bytes() > expected_pin_bytes as u64 {
+                {
+                    let (mu, cv) = &*trigger4;
+                    let mut go = mu.lock().unwrap_or_else(|e| e.into_inner());
+                    *go = true;
+                    cv.notify_all();
+                }
+                Ok((true, "shrunk_while_sibling_reclaiming"))
+            } else {
+                assert_eq!(pending_ple_reclamations(), 0);
+                assert_eq!(weights.pinned_ple_bytes(), expected_pin_bytes);
+                Ok((false, "full_window_kept_own_pin"))
+            }
+        },
+        |(needs_unpin, _)| *needs_unpin,
+    )
+    .expect("resolve_post_pin_plan must wait for sibling reclamation before sacrificing own pin");
+    reader_thread4
+        .join()
+        .expect("reader thread 4 must not panic");
+    assert!(!needs_unpin4);
+    assert_eq!(label4, "full_window_kept_own_pin");
+    assert_eq!(attempts4, 2);
+    assert_eq!(store.pinned_ple_bytes(), expected_pin_bytes);
+
+    drop(sibling);
+    drop(store);
+    assert_eq!(total_pinned_ple_bytes(), 0);
+    assert_eq!(pending_ple_reclamations(), 0);
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base
+    );
+}
+
+#[test]
+fn finish_gguf_ple_pin_stays_unarmed_until_arm_pinned_ple_pressure_release() {
+    use mlx_core::engine::governor::host::Pressure;
+    use mlx_core::models::qwen4_exp::memory::{
+        HostMemory, scoped_ignore_other_apps_host_memory, scoped_test_host,
+    };
+    use mlx_core::models::qwen4_exp::weights::Store;
+    use mlx_core::utils::gguf::GgufTensorType;
+
+    if ple_pin_env_override().is_some() {
+        return;
+    }
+
+    let _pin_lock = crate::support::PINNED_PLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert_eq!(total_pinned_ple_bytes(), 0);
+
+    const GIB: u64 = 1u64 << 30;
+    const ROWS: usize = 64;
+    const WIDTH: usize = 128;
+    const NAME: &str = "per_layer_token_embd.weight";
+
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-ple-arm-pressure-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+
+    let gguf_path = dir.join("arm_pressure_q8_0.gguf");
+    let (raw_table, row_bytes) = build_synthetic_table(InlinePleFormat::Q8_0, ROWS, WIDTH, 0);
+    let expected_pin_bytes = ROWS * row_bytes;
+    let expected_unified_pin = if mlx_core::accelerator::caps().is_unified_memory {
+        expected_pin_bytes as u64
+    } else {
+        0
+    };
+    let mut b = Vec::new();
+    let push_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend((s.len() as u64).to_le_bytes());
+        buf.extend(s.as_bytes());
+    };
+    b.extend(b"GGUF");
+    b.extend(3u32.to_le_bytes());
+    b.extend(1u64.to_le_bytes());
+    b.extend(1u64.to_le_bytes());
+    push_str(&mut b, "general.architecture");
+    b.extend(8u32.to_le_bytes());
+    push_str(&mut b, "qwen4exp");
+    push_str(&mut b, NAME);
+    b.extend(2u32.to_le_bytes());
+    b.extend((WIDTH as u64).to_le_bytes());
+    b.extend((ROWS as u64).to_le_bytes());
+    b.extend((GgufTensorType::Q8_0 as u32).to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    let pad = (32 - (b.len() % 32)) % 32;
+    b.resize(b.len() + pad, 0);
+    b.extend(&raw_table);
+    std::fs::write(&gguf_path, &b).unwrap();
+
+    let host_128g = HostMemory {
+        physical: 128 * GIB,
+        free: 96 * GIB,
+        file: 0,
+        anonymous: 0,
+        wired: 0,
+        ..HostMemory::default()
+    };
+    let _host = scoped_test_host(host_128g);
+    let _ignore = scoped_ignore_other_apps_host_memory(true);
+    let registered_base = mlx_core::cache_limit::coordinator().registered_pool_bytes();
+
+    // 1. Two-phase `prepare_gguf_ple_pin` + `finish_gguf_ple_pin` installs the
+    // slot UNARMED so critical pressure cannot race with load's post-pin plan.
+    let mut store = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
+    let prepared = store
+        .prepare_gguf_ple_pin(None)
+        .expect("128 GiB host must admit prepare_gguf_ple_pin");
+    assert!(store.finish_gguf_ple_pin(prepared));
+    assert_eq!(store.pinned_ple_bytes(), expected_pin_bytes);
+    assert_eq!(total_pinned_ple_bytes(), expected_pin_bytes as u64);
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base + expected_unified_pin
+    );
+
+    assert_eq!(
+        release_pinned_ple_if_critical(Some(Pressure::Critical)),
+        0,
+        "unarmed slot must survive critical pressure until arm_pinned_ple_pressure_release()"
+    );
+    assert_eq!(store.pinned_ple_bytes(), expected_pin_bytes);
+
+    // 2. Arming under Normal pressure registers the slot without dropping it;
+    // subsequent Critical pressure then releases it cleanly.
+    {
+        let _normal = scoped_test_pressure(Some(Pressure::Normal));
+        assert!(store.arm_pinned_ple_pressure_release());
+    }
+    assert_eq!(store.pinned_ple_bytes(), expected_pin_bytes);
+    assert_eq!(
+        release_pinned_ple_if_critical(Some(Pressure::Critical)),
+        expected_pin_bytes as u64
+    );
+    assert_eq!(store.pinned_ple_bytes(), 0);
+    assert_eq!(total_pinned_ple_bytes(), 0);
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base
+    );
+
+    // 3. Arming while host pressure is ALREADY Critical releases immediately
+    // inside `arm_pinned_ple_pressure_release()` even if the 500 ms poll
+    // throttle was just primed.
+    let mut store2 = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
+    let prepared2 = store2
+        .prepare_gguf_ple_pin(None)
+        .expect("128 GiB host must admit second prepare_gguf_ple_pin");
+    assert!(store2.finish_gguf_ple_pin(prepared2));
+    {
+        let _normal = scoped_test_pressure(Some(Pressure::Normal));
+        assert_eq!(maybe_release_pinned_ple_on_critical_pressure(), 0);
+    }
+    assert_eq!(store2.pinned_ple_bytes(), expected_pin_bytes);
+    {
+        let _critical = scoped_test_pressure(Some(Pressure::Critical));
+        assert!(store2.arm_pinned_ple_pressure_release());
+    }
+    assert_eq!(
+        store2.pinned_ple_bytes(),
+        0,
+        "arm_pinned_ple_pressure_release must release immediately when host is already Critical"
+    );
+    assert_eq!(total_pinned_ple_bytes(), 0);
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base
+    );
+
+    drop(store2);
+    drop(store);
+}
+
+#[test]
+fn post_pin_load_plan_retries_on_first_sibling_reclamation_while_second_reader_stays_held() {
+    use mlx_core::engine::governor::host::Pressure;
+    use mlx_core::models::qwen4_exp::load_plan::resolve_post_pin_plan;
+    use mlx_core::models::qwen4_exp::weights::Store;
+    use mlx_core::utils::gguf::GgufTensorType;
+    use std::sync::{Condvar, Mutex};
+
+    if ple_pin_env_override() == Some(true) {
+        return;
+    }
+
+    let _pin_lock = crate::support::PINNED_PLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert_eq!(total_pinned_ple_bytes(), 0);
+    assert_eq!(pending_ple_reclamations(), 0);
+
+    const ROWS: usize = 64;
+    const WIDTH: usize = 128;
+    const NAME: &str = "per_layer_token_embd.weight";
+
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-ple-first-sibling-reclaim-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+
+    let gguf_path = dir.join("first_sibling_reclaim_q8_0.gguf");
+    let (raw_table, row_bytes) = build_synthetic_table(InlinePleFormat::Q8_0, ROWS, WIDTH, 0);
+    let expected_pin_bytes = ROWS * row_bytes;
+    let is_unified = mlx_core::accelerator::caps().is_unified_memory;
+    let expected_unified_pin = if is_unified {
+        expected_pin_bytes as u64
+    } else {
+        0
+    };
+    let mut b = Vec::new();
+    let push_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend((s.len() as u64).to_le_bytes());
+        buf.extend(s.as_bytes());
+    };
+    b.extend(b"GGUF");
+    b.extend(3u32.to_le_bytes());
+    b.extend(1u64.to_le_bytes());
+    b.extend(1u64.to_le_bytes());
+    push_str(&mut b, "general.architecture");
+    b.extend(8u32.to_le_bytes());
+    push_str(&mut b, "qwen4exp");
+    push_str(&mut b, NAME);
+    b.extend(2u32.to_le_bytes());
+    b.extend((WIDTH as u64).to_le_bytes());
+    b.extend((ROWS as u64).to_le_bytes());
+    b.extend((GgufTensorType::Q8_0 as u32).to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    let pad = (32 - (b.len() % 32)) % 32;
+    b.resize(b.len() + pad, 0);
+    b.extend(&raw_table);
+    std::fs::write(&gguf_path, &b).unwrap();
+
+    let registered_base = mlx_core::cache_limit::coordinator().registered_pool_bytes();
+    let mut store = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
+    let mut sibling1 = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
+    let mut sibling2 = Store::open_fixture(&gguf_path, Some(&dir)).unwrap();
+
+    // Case 1: Clear TWO armed sibling stores while BOTH hold in-flight
+    // `Arc<PinnedPleTable>` readers (`pending_ple_reclamations() == 2`).
+    // Sibling #1 drops after 20 ms (freeing enough memory for `resolve_plan`),
+    // while sibling #2's reader remains held on the main thread until AFTER
+    // `resolve_post_pin_plan` returns. Planning must wake immediately after
+    // sibling #1's reclamation without stalling for the 500 ms wait budget.
+    assert!(store.pin_gguf_ple_with_releasable_for_test(false).unwrap());
+    assert!(
+        sibling1
+            .pin_gguf_ple_with_releasable_for_test(true)
+            .unwrap()
+    );
+    assert!(
+        sibling2
+            .pin_gguf_ple_with_releasable_for_test(true)
+            .unwrap()
+    );
+    let sibling1_reader = sibling1
+        .pinned_ple_table_for_test()
+        .expect("sibling1 must expose PinnedPleTable before critical clear");
+    let sibling2_reader = sibling2
+        .pinned_ple_table_for_test()
+        .expect("sibling2 must expose PinnedPleTable before critical clear");
+    assert_eq!(total_pinned_ple_bytes(), (expected_pin_bytes * 3) as u64);
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base + 3 * expected_unified_pin
+    );
+
+    assert_eq!(
+        release_pinned_ple_if_critical(Some(Pressure::Critical)),
+        (expected_pin_bytes * 2) as u64
+    );
+    assert_eq!(sibling1.pinned_ple_bytes(), 0);
+    assert_eq!(sibling2.pinned_ple_bytes(), 0);
+    assert_eq!(store.pinned_ple_bytes(), expected_pin_bytes);
+    assert_eq!(pending_ple_reclamations(), 2);
+    assert_eq!(total_pinned_ple_bytes(), (expected_pin_bytes * 3) as u64);
+
+    let trigger1 = Arc::new((Mutex::new(false), Condvar::new()));
+    let trigger1_bg = Arc::clone(&trigger1);
+    let reader1_thread = thread::spawn(move || {
+        let (mu, cv) = &*trigger1_bg;
+        let mut go = mu.lock().unwrap_or_else(|e| e.into_inner());
+        while !*go {
+            go = cv.wait(go).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(go);
+        thread::sleep(Duration::from_millis(20));
+        drop(sibling1_reader);
+    });
+
+    let reclamation_before = pinned_ple_reclamation_epoch();
+    let started = Instant::now();
+    let mut attempts = 0usize;
+    let outcome = resolve_post_pin_plan(
+        &mut store,
+        |weights| {
+            attempts += 1;
+            if total_pinned_ple_bytes() > (expected_pin_bytes * 2) as u64 {
+                {
+                    let (mu, cv) = &*trigger1;
+                    let mut go = mu.lock().unwrap_or_else(|e| e.into_inner());
+                    *go = true;
+                    cv.notify_all();
+                }
+                Err(napi::Error::from_reason(
+                    "both sibling reservations still charged during attempt 1",
+                ))
+            } else {
+                assert_eq!(
+                    pending_ple_reclamations(),
+                    1,
+                    "sibling2 reader must still be held when retry runs after sibling1 drop"
+                );
+                assert!(pinned_ple_reclamation_epoch() > reclamation_before);
+                assert_eq!(weights.pinned_ple_bytes(), expected_pin_bytes);
+                assert_eq!(total_pinned_ple_bytes(), (expected_pin_bytes * 2) as u64);
+                assert_eq!(
+                    mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+                    registered_base + 2 * expected_unified_pin
+                );
+                Ok("recovered_after_first_sibling_drop")
+            }
+        },
+        |_| false,
+    )
+    .expect("resolve_post_pin_plan must wake after sibling1 drops without waiting for sibling2");
+    let elapsed = started.elapsed();
+
+    reader1_thread
+        .join()
+        .expect("reader1 thread must not panic");
+    assert_eq!(outcome, "recovered_after_first_sibling_drop");
+    assert_eq!(attempts, 2);
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "resolve_post_pin_plan stalled instead of retrying on sibling1 reclamation (elapsed: {elapsed:?})"
+    );
+    assert_eq!(
+        pending_ple_reclamations(),
+        1,
+        "sibling2 reader must still be pending after resolve_post_pin_plan returns"
+    );
+
+    drop(sibling2_reader);
+    assert_eq!(pending_ple_reclamations(), 0);
+    assert_eq!(total_pinned_ple_bytes(), expected_pin_bytes as u64);
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base + expected_unified_pin
+    );
+
+    // Case 2: Sibling #1 finishes reclaiming DURING attempt 1 (epoch already
+    // advanced before `resolve_plan` returns `Ok(needs_unpin = true)`), while
+    // sibling #2's reader stays held (`pending_ple_reclamations() == 1`).
+    // `resolve_post_pin_plan` must retry immediately (0 ms wait) and keep this
+    // store's own releasable pin intact.
+    assert!(store.unpin_gguf_ple());
+    assert!(store.pin_gguf_ple_with_releasable_for_test(true).unwrap());
+    assert!(
+        sibling1
+            .pin_gguf_ple_with_releasable_for_test(true)
+            .unwrap()
+    );
+    assert!(
+        sibling2
+            .pin_gguf_ple_with_releasable_for_test(true)
+            .unwrap()
+    );
+    let sibling2_reader2 = sibling2
+        .pinned_ple_table_for_test()
+        .expect("sibling2 must expose PinnedPleTable before case 2");
+
+    let started2 = Instant::now();
+    let mut attempts2 = 0usize;
+    let (needs_unpin2, label2) = resolve_post_pin_plan(
+        &mut store,
+        |weights| {
+            attempts2 += 1;
+            if attempts2 == 1 {
+                assert!(sibling2.unpin_gguf_ple());
+                assert!(sibling1.unpin_gguf_ple());
+                assert_eq!(pending_ple_reclamations(), 1);
+                Ok((true, "shrunk_before_sibling1_reclaimed"))
+            } else {
+                assert_eq!(pending_ple_reclamations(), 1);
+                assert_eq!(weights.pinned_ple_bytes(), expected_pin_bytes);
+                assert_eq!(total_pinned_ple_bytes(), (expected_pin_bytes * 2) as u64);
+                Ok((false, "immediate_retry_kept_own_pin"))
+            }
+        },
+        |(needs_unpin, _)| *needs_unpin,
+    )
+    .expect("resolve_post_pin_plan must retry immediately when epoch already advanced");
+    let elapsed2 = started2.elapsed();
+
+    assert!(!needs_unpin2);
+    assert_eq!(label2, "immediate_retry_kept_own_pin");
+    assert_eq!(attempts2, 2);
+    assert!(
+        elapsed2 < Duration::from_millis(100),
+        "already-advanced epoch must retry immediately without sleeping on sibling2 (elapsed: {elapsed2:?})"
+    );
+    assert_eq!(pending_ple_reclamations(), 1);
+    assert_eq!(store.pinned_ple_bytes(), expected_pin_bytes);
+
+    drop(sibling2_reader2);
+    assert_eq!(pending_ple_reclamations(), 0);
+    drop(sibling2);
+    drop(sibling1);
+    drop(store);
+    assert_eq!(total_pinned_ple_bytes(), 0);
+    assert_eq!(pending_ple_reclamations(), 0);
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base
+    );
+}
+
+#[test]
+fn post_pin_load_plan_waits_for_second_sibling_in_same_critical_pass_when_first_drop_is_insufficient()
+ {
+    use mlx_core::engine::governor::host::Pressure;
+    use mlx_core::models::qwen4_exp::load_plan::resolve_post_pin_plan;
+    use mlx_core::models::qwen4_exp::memory::{
+        HostMemory, scoped_ignore_other_apps_host_memory, scoped_test_host,
+    };
+    use mlx_core::models::qwen4_exp::weights::Store;
+    use mlx_core::utils::gguf::GgufTensorType;
+    use std::sync::{Condvar, Mutex};
+
+    if ple_pin_env_override().is_some() {
+        return;
+    }
+
+    let _pin_lock = crate::support::PINNED_PLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert_eq!(total_pinned_ple_bytes(), 0);
+    assert_eq!(pending_ple_reclamations(), 0);
+
+    const GIB: u64 = 1u64 << 30;
+    const WIDTH: usize = 128;
+    const STORE_ROWS: usize = 64;
+    const SMALL_SIBLING_ROWS: usize = 16;
+    const LARGE_SIBLING_ROWS: usize = 128;
+    const NAME: &str = "per_layer_token_embd.weight";
+
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-ple-two-phase-critical-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+
+    let write_gguf = |file_name: &str, rows: usize| -> (PathBuf, usize) {
+        let gguf_path = dir.join(file_name);
+        let (raw_table, row_bytes) = build_synthetic_table(InlinePleFormat::Q8_0, rows, WIDTH, 0);
+        let mut b = Vec::new();
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend((s.len() as u64).to_le_bytes());
+            buf.extend(s.as_bytes());
+        };
+        b.extend(b"GGUF");
+        b.extend(3u32.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        push_str(&mut b, "general.architecture");
+        b.extend(8u32.to_le_bytes());
+        push_str(&mut b, "qwen4exp");
+        push_str(&mut b, NAME);
+        b.extend(2u32.to_le_bytes());
+        b.extend((WIDTH as u64).to_le_bytes());
+        b.extend((rows as u64).to_le_bytes());
+        b.extend((GgufTensorType::Q8_0 as u32).to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        let pad = (32 - (b.len() % 32)) % 32;
+        b.resize(b.len() + pad, 0);
+        b.extend(&raw_table);
+        std::fs::write(&gguf_path, &b).unwrap();
+        (gguf_path, rows * row_bytes)
+    };
+
+    let (store_gguf, store_bytes) = write_gguf("store_q8_0.gguf", STORE_ROWS);
+    let (small_gguf, small_bytes) = write_gguf("sibling_small_q8_0.gguf", SMALL_SIBLING_ROWS);
+    let (large_gguf, large_bytes) = write_gguf("sibling_large_q8_0.gguf", LARGE_SIBLING_ROWS);
+    assert!(small_bytes < large_bytes);
+
+    let is_unified = mlx_core::accelerator::caps().is_unified_memory;
+    let unified = |bytes: usize| if is_unified { bytes as u64 } else { 0 };
+    let registered_base = mlx_core::cache_limit::coordinator().registered_pool_bytes();
+
+    struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let (mu, cv) = &*self.0;
+            let mut go = mu.lock().unwrap_or_else(|e| e.into_inner());
+            *go = true;
+            cv.notify_all();
+        }
+    }
+
+    let wait_entered = |entered: &Arc<(Mutex<bool>, Condvar)>| {
+        let (mu, cv) = &**entered;
+        let mut reached = mu.lock().unwrap_or_else(|e| e.into_inner());
+        while !*reached {
+            let (guard, timeout) = cv
+                .wait_timeout(reached, Duration::from_secs(5))
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !timeout.timed_out(),
+                "timed out waiting for critical-pressure release drop barrier"
+            );
+            reached = guard;
+        }
+    };
+
+    let host_128g = HostMemory {
+        physical: 128 * GIB,
+        free: 96 * GIB,
+        file: 0,
+        anonymous: 0,
+        wired: 0,
+        ..HostMemory::default()
+    };
+    let _host = scoped_test_host(host_128g);
+    let _ignore = scoped_ignore_other_apps_host_memory(true);
+
+    let mut store = Store::open_fixture(&store_gguf, Some(&dir)).unwrap();
+    let mut sibling1 = Store::open_fixture(&small_gguf, Some(&dir)).unwrap();
+    let mut sibling2 = Store::open_fixture(&large_gguf, Some(&dir)).unwrap();
+
+    // Case 1: Loading store has an UNARMED releasable pin (exact production
+    // load path before `arm_pinned_ple_pressure_release`). Two armed sibling
+    // stores (`sibling1` small, `sibling2` larger) have NO external readers.
+    // Critical pressure drops `sibling1` immediately and pauses right before
+    // dropping `sibling2`:
+    // - Attempt 1 sees `store + S1 + S2` -> `Ok(needs_unpin = true)`.
+    // - Attempt 2 sees `S1` dropped (`epoch_0 + 1`), `S2` STILL charged
+    //   (insufficient drop!), AND `pending_ple_reclamations() == 1` because
+    //   Phase 1 published `S2` before `S1` dropped.
+    // - `resolve_post_pin_plan` waits for `S2` to drop instead of discarding
+    //   the loading store's own pin, and Attempt 3 succeeds with `store`'s pin
+    //   intact!
+    let prepared = store
+        .prepare_gguf_ple_pin(None)
+        .expect("128 GiB host must admit unarmed store PLE pin");
+    assert!(store.finish_gguf_ple_pin(prepared));
+    assert!(
+        sibling1
+            .pin_gguf_ple_with_releasable_for_test(true)
+            .unwrap()
+    );
+    assert!(
+        sibling2
+            .pin_gguf_ple_with_releasable_for_test(true)
+            .unwrap()
+    );
+    assert_eq!(
+        total_pinned_ple_bytes(),
+        (store_bytes + small_bytes + large_bytes) as u64
+    );
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base + unified(store_bytes + small_bytes + large_bytes)
+    );
+
+    let entered1 = Arc::new((Mutex::new(false), Condvar::new()));
+    let release1 = Arc::new((Mutex::new(false), Condvar::new()));
+    let _release_guard1 = ReleaseOnDrop(Arc::clone(&release1));
+    let mut pressure_thread1: Option<thread::JoinHandle<u64>> = None;
+    let mut unblocker_thread1: Option<thread::JoinHandle<()>> = None;
+    let epoch_before1 = pinned_ple_reclamation_epoch();
+    let mut attempts1 = 0usize;
+
+    let (needs_unpin1, label1) = resolve_post_pin_plan(
+        &mut store,
+        |weights| {
+            attempts1 += 1;
+            match attempts1 {
+                1 => {
+                    assert_eq!(weights.pinned_ple_bytes(), store_bytes);
+                    assert_eq!(
+                        total_pinned_ple_bytes(),
+                        (store_bytes + small_bytes + large_bytes) as u64
+                    );
+                    let entered_bg = Arc::clone(&entered1);
+                    let release_bg = Arc::clone(&release1);
+                    pressure_thread1 = Some(thread::spawn(move || {
+                        let _barrier = scoped_ple_release_drop_barrier(entered_bg, release_bg);
+                        release_pinned_ple_if_critical(Some(Pressure::Critical))
+                    }));
+                    wait_entered(&entered1);
+                    // Right after S1 dropped and before S2 drops:
+                    assert_eq!(sibling1.pinned_ple_bytes(), 0);
+                    assert_eq!(sibling2.pinned_ple_bytes(), 0);
+                    assert_eq!(weights.pinned_ple_bytes(), store_bytes);
+                    assert_eq!(pinned_ple_reclamation_epoch(), epoch_before1 + 1);
+                    assert_eq!(
+                        total_pinned_ple_bytes(),
+                        (store_bytes + large_bytes) as u64
+                    );
+                    assert_eq!(pending_ple_reclamations(), 1);
+                    Ok((true, "needs_unpin_with_both_siblings"))
+                }
+                2 => {
+                    // First drop (S1) was insufficient; S2 is still charged,
+                    // own pin is STILL intact, and pending == 1 forces the wait
+                    // for S2 instead of sacrificing own pin.
+                    assert_eq!(weights.pinned_ple_bytes(), store_bytes);
+                    assert_eq!(pinned_ple_reclamation_epoch(), epoch_before1 + 1);
+                    assert_eq!(
+                        total_pinned_ple_bytes(),
+                        (store_bytes + large_bytes) as u64
+                    );
+                    assert_eq!(
+                        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+                        registered_base + unified(store_bytes + large_bytes)
+                    );
+                    assert_eq!(
+                        pending_ple_reclamations(),
+                        1,
+                        "second sibling must remain published as pending after insufficient first drop"
+                    );
+                    let release_bg = Arc::clone(&release1);
+                    unblocker_thread1 = Some(thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(25));
+                        let (mu, cv) = &*release_bg;
+                        let mut go = mu.lock().unwrap_or_else(|e| e.into_inner());
+                        *go = true;
+                        cv.notify_all();
+                    }));
+                    Ok((true, "needs_unpin_after_insufficient_first_drop"))
+                }
+                3 => {
+                    assert_eq!(weights.pinned_ple_bytes(), store_bytes);
+                    assert_eq!(pinned_ple_reclamation_epoch(), epoch_before1 + 2);
+                    assert_eq!(pending_ple_reclamations(), 0);
+                    assert_eq!(total_pinned_ple_bytes(), store_bytes as u64);
+                    assert_eq!(
+                        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+                        registered_base + unified(store_bytes)
+                    );
+                    Ok((false, "fit_after_second_drop_kept_own_pin"))
+                }
+                other => panic!("unexpected resolve_post_pin_plan attempt {other}"),
+            }
+        },
+        |(needs_unpin, _)| *needs_unpin,
+    )
+    .expect("resolve_post_pin_plan must wait for second drop and keep loading store's pin");
+
+    unblocker_thread1
+        .expect("unblocker thread 1 must have spawned")
+        .join()
+        .expect("unblocker thread 1 must not panic");
+    let released1 = pressure_thread1
+        .expect("pressure thread 1 must have spawned")
+        .join()
+        .expect("pressure thread 1 must not panic");
+    assert_eq!(released1, (small_bytes + large_bytes) as u64);
+    assert!(!needs_unpin1);
+    assert_eq!(label1, "fit_after_second_drop_kept_own_pin");
+    assert_eq!(attempts1, 3);
+    assert_eq!(store.pinned_ple_bytes(), store_bytes);
+    assert_eq!(pending_ple_reclamations(), 0);
+
+    // Case 2: Loading store has a non-releasable (forced) pin and attempts 1
+    // and 2 return `Err` (no own-unpin fallback). Missing `sibling2`'s pending
+    // reclamation after `sibling1`'s insufficient drop would reject the load
+    // outright; publishing `sibling2` in Phase 1 ensures Attempt 3 admits it.
+    assert!(store.unpin_gguf_ple());
+    assert!(store.pin_gguf_ple_with_releasable_for_test(false).unwrap());
+    assert!(
+        sibling1
+            .pin_gguf_ple_with_releasable_for_test(true)
+            .unwrap()
+    );
+    assert!(
+        sibling2
+            .pin_gguf_ple_with_releasable_for_test(true)
+            .unwrap()
+    );
+    assert_eq!(
+        total_pinned_ple_bytes(),
+        (store_bytes + small_bytes + large_bytes) as u64
+    );
+
+    let entered2 = Arc::new((Mutex::new(false), Condvar::new()));
+    let release2 = Arc::new((Mutex::new(false), Condvar::new()));
+    let _release_guard2 = ReleaseOnDrop(Arc::clone(&release2));
+    let mut pressure_thread2: Option<thread::JoinHandle<u64>> = None;
+    let mut unblocker_thread2: Option<thread::JoinHandle<()>> = None;
+    let epoch_before2 = pinned_ple_reclamation_epoch();
+    let mut attempts2 = 0usize;
+
+    let outcome2 = resolve_post_pin_plan(
+        &mut store,
+        |weights| {
+            attempts2 += 1;
+            match attempts2 {
+                1 => {
+                    let entered_bg = Arc::clone(&entered2);
+                    let release_bg = Arc::clone(&release2);
+                    pressure_thread2 = Some(thread::spawn(move || {
+                        let _barrier = scoped_ple_release_drop_barrier(entered_bg, release_bg);
+                        release_pinned_ple_if_critical(Some(Pressure::Critical))
+                    }));
+                    wait_entered(&entered2);
+                    assert_eq!(pinned_ple_reclamation_epoch(), epoch_before2 + 1);
+                    assert_eq!(
+                        total_pinned_ple_bytes(),
+                        (store_bytes + large_bytes) as u64
+                    );
+                    assert_eq!(pending_ple_reclamations(), 1);
+                    Err(napi::Error::from_reason(
+                        "attempt 1 failed with both sibling PLE tables charged",
+                    ))
+                }
+                2 => {
+                    assert_eq!(weights.pinned_ple_bytes(), store_bytes);
+                    assert_eq!(pinned_ple_reclamation_epoch(), epoch_before2 + 1);
+                    assert_eq!(
+                        total_pinned_ple_bytes(),
+                        (store_bytes + large_bytes) as u64
+                    );
+                    assert_eq!(pending_ple_reclamations(), 1);
+                    let release_bg = Arc::clone(&release2);
+                    unblocker_thread2 = Some(thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(25));
+                        let (mu, cv) = &*release_bg;
+                        let mut go = mu.lock().unwrap_or_else(|e| e.into_inner());
+                        *go = true;
+                        cv.notify_all();
+                    }));
+                    Err(napi::Error::from_reason(
+                        "attempt 2 failed: small first drop insufficient while large second sibling still charged",
+                    ))
+                }
+                3 => {
+                    assert_eq!(weights.pinned_ple_bytes(), store_bytes);
+                    assert_eq!(pinned_ple_reclamation_epoch(), epoch_before2 + 2);
+                    assert_eq!(pending_ple_reclamations(), 0);
+                    assert_eq!(total_pinned_ple_bytes(), store_bytes as u64);
+                    assert_eq!(
+                        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+                        registered_base + unified(store_bytes)
+                    );
+                    Ok("admitted_after_second_drop")
+                }
+                other => panic!("unexpected resolve_post_pin_plan attempt {other}"),
+            }
+        },
+        |_| false,
+    )
+    .expect("resolve_post_pin_plan must wait for second drop and admit load on attempt 3");
+
+    unblocker_thread2
+        .expect("unblocker thread 2 must have spawned")
+        .join()
+        .expect("unblocker thread 2 must not panic");
+    let released2 = pressure_thread2
+        .expect("pressure thread 2 must have spawned")
+        .join()
+        .expect("pressure thread 2 must not panic");
+    assert_eq!(released2, (small_bytes + large_bytes) as u64);
+    assert_eq!(outcome2, "admitted_after_second_drop");
+    assert_eq!(attempts2, 3);
+    assert_eq!(store.pinned_ple_bytes(), store_bytes);
+
+    drop(sibling2);
+    drop(sibling1);
+    drop(store);
+    assert_eq!(total_pinned_ple_bytes(), 0);
+    assert_eq!(pending_ple_reclamations(), 0);
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base
+    );
+}
+
+#[test]
+fn post_pin_load_plan_waits_past_two_insufficient_sibling_drops_for_third_release() {
+    use mlx_core::engine::governor::host::Pressure;
+    use mlx_core::models::qwen4_exp::load_plan::resolve_post_pin_plan;
+    use mlx_core::models::qwen4_exp::memory::{
+        HostMemory, scoped_ignore_other_apps_host_memory, scoped_test_host,
+    };
+    use mlx_core::models::qwen4_exp::weights::Store;
+    use mlx_core::utils::gguf::GgufTensorType;
+    use std::sync::{Condvar, Mutex};
+
+    if ple_pin_env_override().is_some() {
+        return;
+    }
+
+    let _pin_lock = crate::support::PINNED_PLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert_eq!(total_pinned_ple_bytes(), 0);
+    assert_eq!(pending_ple_reclamations(), 0);
+
+    const GIB: u64 = 1u64 << 30;
+    const WIDTH: usize = 128;
+    const STORE_ROWS: usize = 64;
+    const SMALL1_ROWS: usize = 16;
+    const SMALL2_ROWS: usize = 24;
+    const LARGE_ROWS: usize = 128;
+    const NAME: &str = "per_layer_token_embd.weight";
+
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-ple-three-sibling-critical-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+
+    let write_gguf = |file_name: &str, rows: usize| -> (PathBuf, usize) {
+        let gguf_path = dir.join(file_name);
+        let (raw_table, row_bytes) = build_synthetic_table(InlinePleFormat::Q8_0, rows, WIDTH, 0);
+        let mut b = Vec::new();
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend((s.len() as u64).to_le_bytes());
+            buf.extend(s.as_bytes());
+        };
+        b.extend(b"GGUF");
+        b.extend(3u32.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        push_str(&mut b, "general.architecture");
+        b.extend(8u32.to_le_bytes());
+        push_str(&mut b, "qwen4exp");
+        push_str(&mut b, NAME);
+        b.extend(2u32.to_le_bytes());
+        b.extend((WIDTH as u64).to_le_bytes());
+        b.extend((rows as u64).to_le_bytes());
+        b.extend((GgufTensorType::Q8_0 as u32).to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        let pad = (32 - (b.len() % 32)) % 32;
+        b.resize(b.len() + pad, 0);
+        b.extend(&raw_table);
+        std::fs::write(&gguf_path, &b).unwrap();
+        (gguf_path, rows * row_bytes)
+    };
+
+    let (store_gguf, store_bytes) = write_gguf("store_q8_0.gguf", STORE_ROWS);
+    let (s1_gguf, s1_bytes) = write_gguf("sibling1_small_q8_0.gguf", SMALL1_ROWS);
+    let (s2_gguf, s2_bytes) = write_gguf("sibling2_small_q8_0.gguf", SMALL2_ROWS);
+    let (s3_gguf, s3_bytes) = write_gguf("sibling3_large_q8_0.gguf", LARGE_ROWS);
+    assert!(s1_bytes < s2_bytes && s2_bytes < s3_bytes);
+
+    let is_unified = mlx_core::accelerator::caps().is_unified_memory;
+    let unified = |bytes: usize| if is_unified { bytes as u64 } else { 0 };
+    let registered_base = mlx_core::cache_limit::coordinator().registered_pool_bytes();
+
+    struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let (mu, cv) = &*self.0;
+            let mut go = mu.lock().unwrap_or_else(|e| e.into_inner());
+            *go = true;
+            cv.notify_all();
+        }
+    }
+
+    let wait_entered = |entered: &Arc<(Mutex<bool>, Condvar)>| {
+        let (mu, cv) = &**entered;
+        let mut reached = mu.lock().unwrap_or_else(|e| e.into_inner());
+        while !*reached {
+            let (guard, timeout) = cv
+                .wait_timeout(reached, Duration::from_secs(5))
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !timeout.timed_out(),
+                "timed out waiting for critical-pressure release drop barrier"
+            );
+            reached = guard;
+        }
+    };
+
+    let host_128g = HostMemory {
+        physical: 128 * GIB,
+        free: 96 * GIB,
+        file: 0,
+        anonymous: 0,
+        wired: 0,
+        ..HostMemory::default()
+    };
+    let _host = scoped_test_host(host_128g);
+    let _ignore = scoped_ignore_other_apps_host_memory(true);
+
+    let mut store = Store::open_fixture(&store_gguf, Some(&dir)).unwrap();
+    let mut sibling1 = Store::open_fixture(&s1_gguf, Some(&dir)).unwrap();
+    let mut sibling2 = Store::open_fixture(&s2_gguf, Some(&dir)).unwrap();
+    let mut sibling3 = Store::open_fixture(&s3_gguf, Some(&dir)).unwrap();
+
+    // Case 1: Loading store has an UNARMED releasable pin, and THREE armed
+    // sibling stores (`sibling1`, `sibling2`, `sibling3`) release in a single
+    // critical-pressure pass. Both S1 and S2 are insufficient; only S3 frees
+    // enough memory to fit. `resolve_post_pin_plan` must retry across all three
+    // releases (`attempts == 4`) within the 500 ms wait budget without
+    // discarding the loading store's own pin.
+    let prepared = store
+        .prepare_gguf_ple_pin(None)
+        .expect("128 GiB host must admit unarmed store PLE pin");
+    assert!(store.finish_gguf_ple_pin(prepared));
+    assert!(
+        sibling1
+            .pin_gguf_ple_with_releasable_for_test(true)
+            .unwrap()
+    );
+    assert!(
+        sibling2
+            .pin_gguf_ple_with_releasable_for_test(true)
+            .unwrap()
+    );
+    assert!(
+        sibling3
+            .pin_gguf_ple_with_releasable_for_test(true)
+            .unwrap()
+    );
+    assert_eq!(
+        total_pinned_ple_bytes(),
+        (store_bytes + s1_bytes + s2_bytes + s3_bytes) as u64
+    );
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base + unified(store_bytes + s1_bytes + s2_bytes + s3_bytes)
+    );
+
+    let entered1_s1 = Arc::new((Mutex::new(false), Condvar::new()));
+    let release1_s2 = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered1_s2 = Arc::new((Mutex::new(false), Condvar::new()));
+    let release1_s3 = Arc::new((Mutex::new(false), Condvar::new()));
+    let _release_guard1_s2 = ReleaseOnDrop(Arc::clone(&release1_s2));
+    let _release_guard1_s3 = ReleaseOnDrop(Arc::clone(&release1_s3));
+    let mut pressure_thread1: Option<thread::JoinHandle<u64>> = None;
+    let mut unblocker1_s2: Option<thread::JoinHandle<()>> = None;
+    let mut unblocker1_s3: Option<thread::JoinHandle<()>> = None;
+    let epoch_before1 = pinned_ple_reclamation_epoch();
+    let mut attempts1 = 0usize;
+
+    let (needs_unpin1, label1) = resolve_post_pin_plan(
+        &mut store,
+        |weights| {
+            attempts1 += 1;
+            match attempts1 {
+                1 => {
+                    assert_eq!(weights.pinned_ple_bytes(), store_bytes);
+                    assert_eq!(
+                        total_pinned_ple_bytes(),
+                        (store_bytes + s1_bytes + s2_bytes + s3_bytes) as u64
+                    );
+                    let e1 = Arc::clone(&entered1_s1);
+                    let r2 = Arc::clone(&release1_s2);
+                    let e2 = Arc::clone(&entered1_s2);
+                    let r3 = Arc::clone(&release1_s3);
+                    pressure_thread1 = Some(thread::spawn(move || {
+                        let _barriers = scoped_ple_release_drop_barriers([(e1, r2), (e2, r3)]);
+                        release_pinned_ple_if_critical(Some(Pressure::Critical))
+                    }));
+                    wait_entered(&entered1_s1);
+                    assert_eq!(sibling1.pinned_ple_bytes(), 0);
+                    assert_eq!(sibling2.pinned_ple_bytes(), 0);
+                    assert_eq!(sibling3.pinned_ple_bytes(), 0);
+                    assert_eq!(weights.pinned_ple_bytes(), store_bytes);
+                    assert_eq!(pinned_ple_reclamation_epoch(), epoch_before1 + 1);
+                    assert_eq!(
+                        total_pinned_ple_bytes(),
+                        (store_bytes + s2_bytes + s3_bytes) as u64
+                    );
+                    assert_eq!(pending_ple_reclamations(), 2);
+                    Ok((true, "needs_unpin_with_three_siblings"))
+                }
+                2 => {
+                    assert_eq!(weights.pinned_ple_bytes(), store_bytes);
+                    assert_eq!(pinned_ple_reclamation_epoch(), epoch_before1 + 1);
+                    assert_eq!(
+                        total_pinned_ple_bytes(),
+                        (store_bytes + s2_bytes + s3_bytes) as u64
+                    );
+                    assert_eq!(
+                        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+                        registered_base + unified(store_bytes + s2_bytes + s3_bytes)
+                    );
+                    assert_eq!(pending_ple_reclamations(), 2);
+                    let release_bg = Arc::clone(&release1_s2);
+                    unblocker1_s2 = Some(thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(20));
+                        let (mu, cv) = &*release_bg;
+                        let mut go = mu.lock().unwrap_or_else(|e| e.into_inner());
+                        *go = true;
+                        cv.notify_all();
+                    }));
+                    Ok((true, "needs_unpin_after_first_insufficient_drop"))
+                }
+                3 => {
+                    wait_entered(&entered1_s2);
+                    assert_eq!(weights.pinned_ple_bytes(), store_bytes);
+                    assert_eq!(pinned_ple_reclamation_epoch(), epoch_before1 + 2);
+                    assert_eq!(total_pinned_ple_bytes(), (store_bytes + s3_bytes) as u64);
+                    assert_eq!(
+                        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+                        registered_base + unified(store_bytes + s3_bytes)
+                    );
+                    assert_eq!(pending_ple_reclamations(), 1);
+                    let release_bg = Arc::clone(&release1_s3);
+                    unblocker1_s3 = Some(thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(20));
+                        let (mu, cv) = &*release_bg;
+                        let mut go = mu.lock().unwrap_or_else(|e| e.into_inner());
+                        *go = true;
+                        cv.notify_all();
+                    }));
+                    Ok((true, "needs_unpin_after_second_insufficient_drop"))
+                }
+                4 => {
+                    assert_eq!(weights.pinned_ple_bytes(), store_bytes);
+                    assert_eq!(pinned_ple_reclamation_epoch(), epoch_before1 + 3);
+                    assert_eq!(pending_ple_reclamations(), 0);
+                    assert_eq!(total_pinned_ple_bytes(), store_bytes as u64);
+                    assert_eq!(
+                        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+                        registered_base + unified(store_bytes)
+                    );
+                    Ok((false, "fit_after_third_drop_kept_own_pin"))
+                }
+                other => panic!("unexpected resolve_post_pin_plan attempt {other}"),
+            }
+        },
+        |(needs_unpin, _)| *needs_unpin,
+    )
+    .expect("resolve_post_pin_plan must wait for third drop and keep loading store's pin");
+
+    unblocker1_s2
+        .expect("unblocker1_s2 must have spawned")
+        .join()
+        .expect("unblocker1_s2 must not panic");
+    unblocker1_s3
+        .expect("unblocker1_s3 must have spawned")
+        .join()
+        .expect("unblocker1_s3 must not panic");
+    let released1 = pressure_thread1
+        .expect("pressure thread 1 must have spawned")
+        .join()
+        .expect("pressure thread 1 must not panic");
+    assert_eq!(released1, (s1_bytes + s2_bytes + s3_bytes) as u64);
+    assert!(!needs_unpin1);
+    assert_eq!(label1, "fit_after_third_drop_kept_own_pin");
+    assert_eq!(attempts1, 4);
+    assert_eq!(store.pinned_ple_bytes(), store_bytes);
+    assert_eq!(pending_ple_reclamations(), 0);
+
+    // Case 2: Loading store has a non-releasable (forced) pin and attempts
+    // 1..=3 all return `Err`. `resolve_post_pin_plan` must continue waiting
+    // past two insufficient drops and admit the load on Attempt 4 after S3 drops.
+    assert!(store.unpin_gguf_ple());
+    assert!(store.pin_gguf_ple_with_releasable_for_test(false).unwrap());
+    assert!(
+        sibling1
+            .pin_gguf_ple_with_releasable_for_test(true)
+            .unwrap()
+    );
+    assert!(
+        sibling2
+            .pin_gguf_ple_with_releasable_for_test(true)
+            .unwrap()
+    );
+    assert!(
+        sibling3
+            .pin_gguf_ple_with_releasable_for_test(true)
+            .unwrap()
+    );
+    assert_eq!(
+        total_pinned_ple_bytes(),
+        (store_bytes + s1_bytes + s2_bytes + s3_bytes) as u64
+    );
+
+    let entered2_s1 = Arc::new((Mutex::new(false), Condvar::new()));
+    let release2_s2 = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered2_s2 = Arc::new((Mutex::new(false), Condvar::new()));
+    let release2_s3 = Arc::new((Mutex::new(false), Condvar::new()));
+    let _release_guard2_s2 = ReleaseOnDrop(Arc::clone(&release2_s2));
+    let _release_guard2_s3 = ReleaseOnDrop(Arc::clone(&release2_s3));
+    let mut pressure_thread2: Option<thread::JoinHandle<u64>> = None;
+    let mut unblocker2_s2: Option<thread::JoinHandle<()>> = None;
+    let mut unblocker2_s3: Option<thread::JoinHandle<()>> = None;
+    let epoch_before2 = pinned_ple_reclamation_epoch();
+    let mut attempts2 = 0usize;
+
+    let outcome2 = resolve_post_pin_plan(
+        &mut store,
+        |weights| {
+            attempts2 += 1;
+            match attempts2 {
+                1 => {
+                    let e1 = Arc::clone(&entered2_s1);
+                    let r2 = Arc::clone(&release2_s2);
+                    let e2 = Arc::clone(&entered2_s2);
+                    let r3 = Arc::clone(&release2_s3);
+                    pressure_thread2 = Some(thread::spawn(move || {
+                        let _barriers = scoped_ple_release_drop_barriers([(e1, r2), (e2, r3)]);
+                        release_pinned_ple_if_critical(Some(Pressure::Critical))
+                    }));
+                    wait_entered(&entered2_s1);
+                    assert_eq!(pinned_ple_reclamation_epoch(), epoch_before2 + 1);
+                    assert_eq!(
+                        total_pinned_ple_bytes(),
+                        (store_bytes + s2_bytes + s3_bytes) as u64
+                    );
+                    assert_eq!(pending_ple_reclamations(), 2);
+                    Err(napi::Error::from_reason(
+                        "attempt 1 failed with all three sibling PLE tables charged",
+                    ))
+                }
+                2 => {
+                    assert_eq!(weights.pinned_ple_bytes(), store_bytes);
+                    assert_eq!(pinned_ple_reclamation_epoch(), epoch_before2 + 1);
+                    assert_eq!(
+                        total_pinned_ple_bytes(),
+                        (store_bytes + s2_bytes + s3_bytes) as u64
+                    );
+                    assert_eq!(pending_ple_reclamations(), 2);
+                    let release_bg = Arc::clone(&release2_s2);
+                    unblocker2_s2 = Some(thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(20));
+                        let (mu, cv) = &*release_bg;
+                        let mut go = mu.lock().unwrap_or_else(|e| e.into_inner());
+                        *go = true;
+                        cv.notify_all();
+                    }));
+                    Err(napi::Error::from_reason(
+                        "attempt 2 failed: S1 drop insufficient while S2 + S3 still charged",
+                    ))
+                }
+                3 => {
+                    wait_entered(&entered2_s2);
+                    assert_eq!(weights.pinned_ple_bytes(), store_bytes);
+                    assert_eq!(pinned_ple_reclamation_epoch(), epoch_before2 + 2);
+                    assert_eq!(total_pinned_ple_bytes(), (store_bytes + s3_bytes) as u64);
+                    assert_eq!(pending_ple_reclamations(), 1);
+                    let release_bg = Arc::clone(&release2_s3);
+                    unblocker2_s3 = Some(thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(20));
+                        let (mu, cv) = &*release_bg;
+                        let mut go = mu.lock().unwrap_or_else(|e| e.into_inner());
+                        *go = true;
+                        cv.notify_all();
+                    }));
+                    Err(napi::Error::from_reason(
+                        "attempt 3 failed: S1 + S2 drops insufficient while S3 still charged",
+                    ))
+                }
+                4 => {
+                    assert_eq!(weights.pinned_ple_bytes(), store_bytes);
+                    assert_eq!(pinned_ple_reclamation_epoch(), epoch_before2 + 3);
+                    assert_eq!(pending_ple_reclamations(), 0);
+                    assert_eq!(total_pinned_ple_bytes(), store_bytes as u64);
+                    assert_eq!(
+                        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+                        registered_base + unified(store_bytes)
+                    );
+                    Ok("admitted_after_third_drop")
+                }
+                other => panic!("unexpected resolve_post_pin_plan attempt {other}"),
+            }
+        },
+        |_| false,
+    )
+    .expect("resolve_post_pin_plan must wait for third drop and admit load on attempt 4");
+
+    unblocker2_s2
+        .expect("unblocker2_s2 must have spawned")
+        .join()
+        .expect("unblocker2_s2 must not panic");
+    unblocker2_s3
+        .expect("unblocker2_s3 must have spawned")
+        .join()
+        .expect("unblocker2_s3 must not panic");
+    let released2 = pressure_thread2
+        .expect("pressure thread 2 must have spawned")
+        .join()
+        .expect("pressure thread 2 must not panic");
+    assert_eq!(released2, (s1_bytes + s2_bytes + s3_bytes) as u64);
+    assert_eq!(outcome2, "admitted_after_third_drop");
+    assert_eq!(attempts2, 4);
+    assert_eq!(store.pinned_ple_bytes(), store_bytes);
+
+    // Case 3: Fast return (no wait) when `pending_ple_reclamations() == 0` and
+    // epoch has not advanced:
+    // (a) Non-releasable store returns `Err` immediately on attempt 1.
+    let fast_err_started = Instant::now();
+    let mut fast_err_attempts = 0usize;
+    let fast_err: napi::Result<()> = resolve_post_pin_plan(
+        &mut store,
+        |_weights| {
+            fast_err_attempts += 1;
+            Err(napi::Error::from_reason("no pending reclamations"))
+        },
+        |_| false,
+    );
+    let fast_err_elapsed = fast_err_started.elapsed();
+    assert!(fast_err.is_err());
+    assert_eq!(fast_err_attempts, 1);
+    assert!(
+        fast_err_elapsed < Duration::from_millis(100),
+        "must return immediately when no reclamation is pending (elapsed: {fast_err_elapsed:?})"
+    );
+
+    // (b) Releasable store falls back to unpinning its own PLE immediately without waiting.
+    assert!(store.unpin_gguf_ple());
+    let prepared3 = store
+        .prepare_gguf_ple_pin(None)
+        .expect("128 GiB host must admit unarmed store PLE pin for fast fallback");
+    assert!(store.finish_gguf_ple_pin(prepared3));
+    let fast_unpin_started = Instant::now();
+    let mut fast_unpin_attempts = 0usize;
+    let (needs_unpin3, label3) = resolve_post_pin_plan(
+        &mut store,
+        |weights| {
+            fast_unpin_attempts += 1;
+            if fast_unpin_attempts == 1 {
+                assert_eq!(weights.pinned_ple_bytes(), store_bytes);
+                Ok((true, "needs_own_unpin_no_pending_siblings"))
+            } else {
+                assert_eq!(weights.pinned_ple_bytes(), 0);
+                Ok((false, "fitted_after_own_unpin"))
+            }
+        },
+        |(needs_unpin, _)| *needs_unpin,
+    )
+    .expect("must fall back to own-PLE unpin immediately when no sibling reclamation is pending");
+    let fast_unpin_elapsed = fast_unpin_started.elapsed();
+    assert!(!needs_unpin3);
+    assert_eq!(label3, "fitted_after_own_unpin");
+    assert_eq!(fast_unpin_attempts, 2);
+    assert_eq!(store.pinned_ple_bytes(), 0);
+    assert!(
+        fast_unpin_elapsed < Duration::from_millis(100),
+        "own-PLE fallback must not wait when no reclamation is pending (elapsed: {fast_unpin_elapsed:?})"
+    );
+
+    drop(sibling3);
+    drop(sibling2);
+    drop(sibling1);
+    drop(store);
+    assert_eq!(total_pinned_ple_bytes(), 0);
+    assert_eq!(pending_ple_reclamations(), 0);
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base
+    );
+}
+
+#[test]
+fn post_pin_load_plan_waits_for_critical_pressure_pass_before_first_slot_take() {
+    use mlx_core::engine::governor::host::Pressure;
+    use mlx_core::models::qwen4_exp::load_plan::resolve_post_pin_plan;
+    use mlx_core::models::qwen4_exp::memory::{
+        HostMemory, scoped_ignore_other_apps_host_memory, scoped_test_host,
+    };
+    use mlx_core::models::qwen4_exp::weights::Store;
+    use mlx_core::utils::gguf::GgufTensorType;
+    use std::sync::{Condvar, Mutex};
+
+    if ple_pin_env_override().is_some() {
+        return;
+    }
+
+    let _pin_lock = crate::support::PINNED_PLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert_eq!(total_pinned_ple_bytes(), 0);
+    assert_eq!(pending_ple_reclamations(), 0);
+
+    const GIB: u64 = 1u64 << 30;
+    const WIDTH: usize = 128;
+    const STORE_ROWS: usize = 64;
+    const SIBLING_ROWS: usize = 128;
+    const NAME: &str = "per_layer_token_embd.weight";
+
+    let dir = std::env::temp_dir().join(format!(
+        "mlx-qwen4-ple-pre-take-critical-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+
+    let write_gguf = |file_name: &str, rows: usize| -> (PathBuf, usize) {
+        let gguf_path = dir.join(file_name);
+        let (raw_table, row_bytes) = build_synthetic_table(InlinePleFormat::Q8_0, rows, WIDTH, 0);
+        let mut b = Vec::new();
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend((s.len() as u64).to_le_bytes());
+            buf.extend(s.as_bytes());
+        };
+        b.extend(b"GGUF");
+        b.extend(3u32.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        push_str(&mut b, "general.architecture");
+        b.extend(8u32.to_le_bytes());
+        push_str(&mut b, "qwen4exp");
+        push_str(&mut b, NAME);
+        b.extend(2u32.to_le_bytes());
+        b.extend((WIDTH as u64).to_le_bytes());
+        b.extend((rows as u64).to_le_bytes());
+        b.extend((GgufTensorType::Q8_0 as u32).to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        let pad = (32 - (b.len() % 32)) % 32;
+        b.resize(b.len() + pad, 0);
+        b.extend(&raw_table);
+        std::fs::write(&gguf_path, &b).unwrap();
+        (gguf_path, rows * row_bytes)
+    };
+
+    let (store_gguf, store_bytes) = write_gguf("store_q8_0.gguf", STORE_ROWS);
+    let (sibling_gguf, sibling_bytes) = write_gguf("sibling_q8_0.gguf", SIBLING_ROWS);
+
+    let is_unified = mlx_core::accelerator::caps().is_unified_memory;
+    let unified = |bytes: usize| if is_unified { bytes as u64 } else { 0 };
+    let registered_base = mlx_core::cache_limit::coordinator().registered_pool_bytes();
+
+    struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let (mu, cv) = &*self.0;
+            let mut go = mu.lock().unwrap_or_else(|e| e.into_inner());
+            *go = true;
+            cv.notify_all();
+        }
+    }
+
+    let wait_entered = |entered: &Arc<(Mutex<bool>, Condvar)>| {
+        let (mu, cv) = &**entered;
+        let mut reached = mu.lock().unwrap_or_else(|e| e.into_inner());
+        while !*reached {
+            let (guard, timeout) = cv
+                .wait_timeout(reached, Duration::from_secs(5))
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !timeout.timed_out(),
+                "timed out waiting for critical-pressure pre-take barrier"
+            );
+            reached = guard;
+        }
+    };
+
+    let host_128g = HostMemory {
+        physical: 128 * GIB,
+        free: 96 * GIB,
+        file: 0,
+        anonymous: 0,
+        wired: 0,
+        ..HostMemory::default()
+    };
+    let _host = scoped_test_host(host_128g);
+    let _ignore = scoped_ignore_other_apps_host_memory(true);
+
+    let mut store = Store::open_fixture(&store_gguf, Some(&dir)).unwrap();
+    let mut sibling = Store::open_fixture(&sibling_gguf, Some(&dir)).unwrap();
+
+    // Case 1: Loading store has an UNARMED releasable pin, and an armed sibling
+    // is drained by a critical-pressure pass that pauses BEFORE Phase 1 calls
+    // `take_if_releasable()` on its first slot. `PendingReclamationPassGuard`
+    // must keep `pending_ple_reclamations() >= 1` throughout this window so
+    // `resolve_post_pin_plan` waits for the pass to complete, retries, and
+    // succeeds without discarding the loading store's own pin.
+    let prepared = store
+        .prepare_gguf_ple_pin(None)
+        .expect("128 GiB host must admit unarmed store PLE pin");
+    assert!(store.finish_gguf_ple_pin(prepared));
+    assert!(sibling.pin_gguf_ple_with_releasable_for_test(true).unwrap());
+    assert_eq!(
+        total_pinned_ple_bytes(),
+        (store_bytes + sibling_bytes) as u64
+    );
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base + unified(store_bytes + sibling_bytes)
+    );
+
+    let entered1 = Arc::new((Mutex::new(false), Condvar::new()));
+    let release1 = Arc::new((Mutex::new(false), Condvar::new()));
+    let _release_guard1 = ReleaseOnDrop(Arc::clone(&release1));
+    let mut pressure_thread1: Option<thread::JoinHandle<u64>> = None;
+    let mut unblocker_thread1: Option<thread::JoinHandle<()>> = None;
+    let epoch_before1 = pinned_ple_reclamation_epoch();
+    let mut attempts1 = 0usize;
+
+    let (needs_unpin1, label1) = resolve_post_pin_plan(
+        &mut store,
+        |weights| {
+            attempts1 += 1;
+            match attempts1 {
+                1 => {
+                    let entered_bg = Arc::clone(&entered1);
+                    let release_bg = Arc::clone(&release1);
+                    pressure_thread1 = Some(thread::spawn(move || {
+                        let _barrier = scoped_ple_release_pre_take_barrier(entered_bg, release_bg);
+                        release_pinned_ple_if_critical(Some(Pressure::Critical))
+                    }));
+                    wait_entered(&entered1);
+                    // Paused right after draining `PINNED_PLE_SLOTS` and BEFORE
+                    // Phase 1 marks or clears the sibling slot:
+                    assert_eq!(sibling.pinned_ple_bytes(), sibling_bytes);
+                    assert_eq!(weights.pinned_ple_bytes(), store_bytes);
+                    assert_eq!(pinned_ple_reclamation_epoch(), epoch_before1);
+                    assert_eq!(
+                        total_pinned_ple_bytes(),
+                        (store_bytes + sibling_bytes) as u64
+                    );
+                    assert_eq!(
+                        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+                        registered_base + unified(store_bytes + sibling_bytes)
+                    );
+                    assert!(
+                        pending_ple_reclamations() >= 1,
+                        "in-progress critical-pressure pass must publish pending reclamation before first slot take"
+                    );
+                    let release_bg = Arc::clone(&release1);
+                    unblocker_thread1 = Some(thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(25));
+                        let (mu, cv) = &*release_bg;
+                        let mut go = mu.lock().unwrap_or_else(|e| e.into_inner());
+                        *go = true;
+                        cv.notify_all();
+                    }));
+                    Ok((true, "needs_unpin_before_first_slot_take"))
+                }
+                2 => {
+                    assert_eq!(weights.pinned_ple_bytes(), store_bytes);
+                    assert_eq!(sibling.pinned_ple_bytes(), 0);
+                    assert_eq!(pinned_ple_reclamation_epoch(), epoch_before1 + 1);
+                    assert_eq!(pending_ple_reclamations(), 0);
+                    assert_eq!(total_pinned_ple_bytes(), store_bytes as u64);
+                    assert_eq!(
+                        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+                        registered_base + unified(store_bytes)
+                    );
+                    Ok((false, "fit_after_pre_take_pass_kept_own_pin"))
+                }
+                other => panic!("unexpected resolve_post_pin_plan attempt {other}"),
+            }
+        },
+        |(needs_unpin, _)| *needs_unpin,
+    )
+    .expect("resolve_post_pin_plan must wait through pre-take window and keep loading store's pin");
+
+    unblocker_thread1
+        .expect("unblocker thread 1 must have spawned")
+        .join()
+        .expect("unblocker thread 1 must not panic");
+    let released1 = pressure_thread1
+        .expect("pressure thread 1 must have spawned")
+        .join()
+        .expect("pressure thread 1 must not panic");
+    assert_eq!(released1, sibling_bytes as u64);
+    assert!(!needs_unpin1);
+    assert_eq!(label1, "fit_after_pre_take_pass_kept_own_pin");
+    assert_eq!(attempts1, 2);
+    assert_eq!(store.pinned_ple_bytes(), store_bytes);
+    assert_eq!(pending_ple_reclamations(), 0);
+
+    // Case 2: Non-releasable (forced) pin on loading store where attempt 1
+    // returns `Err` while the critical-pressure pass is paused before its first
+    // `take_if_releasable()`. Must wait for the pass to complete and admit on
+    // attempt 2 instead of rejecting the load immediately.
+    assert!(store.unpin_gguf_ple());
+    assert!(store.pin_gguf_ple_with_releasable_for_test(false).unwrap());
+    assert!(sibling.pin_gguf_ple_with_releasable_for_test(true).unwrap());
+
+    let entered2 = Arc::new((Mutex::new(false), Condvar::new()));
+    let release2 = Arc::new((Mutex::new(false), Condvar::new()));
+    let _release_guard2 = ReleaseOnDrop(Arc::clone(&release2));
+    let mut pressure_thread2: Option<thread::JoinHandle<u64>> = None;
+    let mut unblocker_thread2: Option<thread::JoinHandle<()>> = None;
+    let epoch_before2 = pinned_ple_reclamation_epoch();
+    let mut attempts2 = 0usize;
+
+    let outcome2 = resolve_post_pin_plan(
+        &mut store,
+        |weights| {
+            attempts2 += 1;
+            match attempts2 {
+                1 => {
+                    let entered_bg = Arc::clone(&entered2);
+                    let release_bg = Arc::clone(&release2);
+                    pressure_thread2 = Some(thread::spawn(move || {
+                        let _barrier = scoped_ple_release_pre_take_barrier(entered_bg, release_bg);
+                        release_pinned_ple_if_critical(Some(Pressure::Critical))
+                    }));
+                    wait_entered(&entered2);
+                    assert_eq!(sibling.pinned_ple_bytes(), sibling_bytes);
+                    assert_eq!(pinned_ple_reclamation_epoch(), epoch_before2);
+                    assert!(pending_ple_reclamations() >= 1);
+                    let release_bg = Arc::clone(&release2);
+                    unblocker_thread2 = Some(thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(25));
+                        let (mu, cv) = &*release_bg;
+                        let mut go = mu.lock().unwrap_or_else(|e| e.into_inner());
+                        *go = true;
+                        cv.notify_all();
+                    }));
+                    Err(napi::Error::from_reason(
+                        "attempt 1 failed before critical-pressure pass cleared sibling",
+                    ))
+                }
+                2 => {
+                    assert_eq!(weights.pinned_ple_bytes(), store_bytes);
+                    assert_eq!(sibling.pinned_ple_bytes(), 0);
+                    assert_eq!(pinned_ple_reclamation_epoch(), epoch_before2 + 1);
+                    assert_eq!(pending_ple_reclamations(), 0);
+                    assert_eq!(total_pinned_ple_bytes(), store_bytes as u64);
+                    assert_eq!(
+                        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+                        registered_base + unified(store_bytes)
+                    );
+                    Ok("admitted_after_pre_take_pass")
+                }
+                other => panic!("unexpected resolve_post_pin_plan attempt {other}"),
+            }
+        },
+        |_| false,
+    )
+    .expect("resolve_post_pin_plan must wait through pre-take window and admit on attempt 2");
+
+    unblocker_thread2
+        .expect("unblocker thread 2 must have spawned")
+        .join()
+        .expect("unblocker thread 2 must not panic");
+    let released2 = pressure_thread2
+        .expect("pressure thread 2 must have spawned")
+        .join()
+        .expect("pressure thread 2 must not panic");
+    assert_eq!(released2, sibling_bytes as u64);
+    assert_eq!(outcome2, "admitted_after_pre_take_pass");
+    assert_eq!(attempts2, 2);
+    assert_eq!(store.pinned_ple_bytes(), store_bytes);
+
+    // Case 3: When Phase 1 takes 0 tables (drained slot was already cleared
+    // before `take_if_releasable()`), dropping `PendingReclamationPassGuard`
+    // must decrement back to 0 and notify waiters immediately without waiting
+    // out the timeout budget.
+    assert!(sibling.pin_gguf_ple_with_releasable_for_test(true).unwrap());
+    let entered3 = Arc::new((Mutex::new(false), Condvar::new()));
+    let release3 = Arc::new((Mutex::new(false), Condvar::new()));
+    let _release_guard3 = ReleaseOnDrop(Arc::clone(&release3));
+    let entered3_bg = Arc::clone(&entered3);
+    let release3_bg = Arc::clone(&release3);
+    let pressure_thread3 = thread::spawn(move || {
+        let _barrier = scoped_ple_release_pre_take_barrier(entered3_bg, release3_bg);
+        release_pinned_ple_if_critical(Some(Pressure::Critical))
+    });
+    wait_entered(&entered3);
+    assert_eq!(pending_ple_reclamations(), 1);
+    assert!(sibling.unpin_gguf_ple());
+    assert_eq!(pending_ple_reclamations(), 1);
+
+    let epoch_before3 = pinned_ple_reclamation_epoch();
+    let release3_unblocker = Arc::clone(&release3);
+    let unblocker_thread3 = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(20));
+        let (mu, cv) = &*release3_unblocker;
+        let mut go = mu.lock().unwrap_or_else(|e| e.into_inner());
+        *go = true;
+        cv.notify_all();
+    });
+    let wait_started3 = Instant::now();
+    let epoch_after3 = wait_for_ple_reclamation_advance(epoch_before3, Duration::from_millis(500));
+    let wait_elapsed3 = wait_started3.elapsed();
+    unblocker_thread3
+        .join()
+        .expect("unblocker thread 3 must not panic");
+    let released3 = pressure_thread3
+        .join()
+        .expect("pressure thread 3 must not panic");
+    assert_eq!(released3, 0);
+    assert_eq!(epoch_after3, epoch_before3);
+    assert_eq!(pending_ple_reclamations(), 0);
+    assert!(
+        wait_elapsed3 < Duration::from_millis(250),
+        "0-taken pass must wake waiter immediately on pass guard drop (elapsed: {wait_elapsed3:?})"
+    );
+
+    drop(sibling);
+    drop(store);
+    assert_eq!(total_pinned_ple_bytes(), 0);
+    assert_eq!(pending_ple_reclamations(), 0);
+    assert_eq!(
+        mlx_core::cache_limit::coordinator().registered_pool_bytes(),
+        registered_base
+    );
+}

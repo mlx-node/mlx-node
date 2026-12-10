@@ -155,6 +155,8 @@ export interface FakeHostOptions {
   startEngine?: () => Promise<FakeEngine>;
   /** The `mlx_web` server (default: a script that does not exist, which the fake agent never starts). */
   webServer?: AgentHostOptions['webServer'];
+  readLocalLive?: AgentHostOptions['readLocalLive'];
+  memoryGuard?: AgentHostOptions['memoryGuard'];
 }
 
 export interface FakeHost {
@@ -303,6 +305,8 @@ export async function fakeHost(name: string, options: FakeHostOptions = {}): Pro
     ...(options.login === undefined ? {} : { login: options.login }),
     ...(options.now === undefined ? {} : { now: options.now }),
     ...(options.sessionDir === undefined ? {} : { sessionDir: options.sessionDir }),
+    ...(options.readLocalLive === undefined ? {} : { readLocalLive: options.readLocalLive }),
+    ...(options.memoryGuard === undefined ? {} : { memoryGuard: options.memoryGuard }),
     listener: {
       onSessionReady: (sessionId) => events.ready.push(sessionId),
       ...(options.onModeAllowed === undefined ? {} : { onModeAllowed: options.onModeAllowed }),

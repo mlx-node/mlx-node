@@ -1257,6 +1257,144 @@ pub fn settle(
     engine(held_back - shortfall)
 }
 
+/// Bounded wait budget per [`resolve_post_pin_plan`] call for cleared PLE
+/// tables whose in-flight readers are finishing before final
+/// `PinnedPleReservation` drop unregisters `CacheLimitCoordinator`.
+const POST_PIN_RECLAMATION_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Re-resolve the memory plan after `Store::finish_gguf_ple_pin`, rolling back
+/// or invalidating and retrying whenever a releasable GGUF PLE pin fails
+/// planning, reduces the requested context window, or is auto-released
+/// concurrently (including waiting for in-flight sibling PLE reclamations to
+/// unregister their `CacheLimitCoordinator` reservations while pending
+/// reclamations remain within the wait budget).
+pub fn resolve_post_pin_plan<T, FResolve, FNeedsUnpin>(
+    weights: &mut super::weights::Store,
+    mut resolve_plan: FResolve,
+    plan_needs_ple_unpin: FNeedsUnpin,
+) -> Result<T>
+where
+    FResolve: FnMut(&mut super::weights::Store) -> Result<T>,
+    FNeedsUnpin: Fn(&T) -> bool,
+{
+    // Wait for any already-started synchronous clear on this store's PLE slot
+    // so the initial plan sample never observes an already-cleared slot whose
+    // `CacheLimitCoordinator` reservation has not finished unregistering.
+    weights.wait_for_pending_ple_release();
+
+    // Shared wait deadline initialized lazily on the first reclamation advance
+    // or pending wait so sibling retries can span any number of sequential
+    // releases within the 500 ms budget (every retry requires a strict
+    // `pinned_ple_reclamation_epoch()` increment) without blocking when no
+    // reclamation is pending.
+    let mut wait_deadline: Option<std::time::Instant> = None;
+    let mut wait_for_reclamation_advance = |weights: &super::weights::Store,
+                                            since_epoch: u64,
+                                            allow_after_deadline: bool|
+     -> bool {
+        weights.wait_for_pending_ple_release();
+        let now = std::time::Instant::now();
+        let already_advanced = if super::weights::pinned_ple_reclamation_epoch() != since_epoch {
+            true
+        } else if super::weights::pending_ple_reclamations() == 0 {
+            if super::weights::pinned_ple_reclamation_epoch() != since_epoch {
+                true
+            } else {
+                return false;
+            }
+        } else {
+            false
+        };
+        if already_advanced {
+            if allow_after_deadline {
+                return true;
+            }
+            let deadline =
+                *wait_deadline.get_or_insert_with(|| now + POST_PIN_RECLAMATION_WAIT_BUDGET);
+            return now < deadline;
+        }
+        let deadline = *wait_deadline.get_or_insert_with(|| now + POST_PIN_RECLAMATION_WAIT_BUDGET);
+        let Some(remaining) = deadline.checked_duration_since(now) else {
+            return false;
+        };
+        if remaining.is_zero() {
+            return false;
+        }
+        let after = super::weights::wait_for_ple_reclamation_advance(since_epoch, remaining);
+        after != since_epoch
+    };
+
+    let mut own_unpin_retried = false;
+
+    loop {
+        let had_releasable_ple = weights.has_releasable_pinned_ple();
+        let reclamation_epoch_before = super::weights::pinned_ple_reclamation_epoch();
+
+        match resolve_plan(weights) {
+            Ok(new_plan) => {
+                let own_ple_released = had_releasable_ple && !weights.has_releasable_pinned_ple();
+                let needs_unpin = plan_needs_ple_unpin(&new_plan);
+
+                if !needs_unpin && !own_ple_released {
+                    return Ok(new_plan);
+                }
+
+                if own_ple_released {
+                    let _ = weights.unpin_gguf_ple();
+                    if !own_unpin_retried
+                        && wait_for_reclamation_advance(weights, reclamation_epoch_before, true)
+                    {
+                        own_unpin_retried = true;
+                        continue;
+                    }
+                    return Ok(new_plan);
+                }
+
+                // `needs_unpin` is true and our own slot was not concurrently released.
+                if wait_for_reclamation_advance(weights, reclamation_epoch_before, false) {
+                    continue;
+                }
+                if !own_unpin_retried && weights.has_releasable_pinned_ple() {
+                    let _ = weights.unpin_gguf_ple();
+                    if wait_for_reclamation_advance(weights, reclamation_epoch_before, true) {
+                        own_unpin_retried = true;
+                        continue;
+                    }
+                }
+                return Ok(new_plan);
+            }
+            Err(pin_err) => {
+                let own_ple_released = had_releasable_ple && !weights.has_releasable_pinned_ple();
+                if own_ple_released {
+                    let _ = weights.unpin_gguf_ple();
+                    if !own_unpin_retried
+                        && wait_for_reclamation_advance(weights, reclamation_epoch_before, true)
+                    {
+                        own_unpin_retried = true;
+                        continue;
+                    }
+                } else {
+                    if wait_for_reclamation_advance(weights, reclamation_epoch_before, false) {
+                        continue;
+                    }
+                    if !own_unpin_retried && weights.has_releasable_pinned_ple() {
+                        let _ = weights.unpin_gguf_ple();
+                        if wait_for_reclamation_advance(weights, reclamation_epoch_before, true) {
+                            own_unpin_retried = true;
+                            continue;
+                        }
+                    }
+                }
+                return if weights.unpin_safe_embed_tokens() {
+                    resolve_plan(weights)
+                } else {
+                    Err(pin_err)
+                };
+            }
+        }
+    }
+}
+
 /// The checkpoint's config: the GGUF's metadata, or `config.json` beside
 /// the safetensors.
 pub(super) fn checkpoint_config(weights: &super::weights::Store, path: &Path) -> Result<Config> {
