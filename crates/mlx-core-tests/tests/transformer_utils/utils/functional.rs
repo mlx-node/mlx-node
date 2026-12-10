@@ -263,6 +263,23 @@ mod chunked_lm_head_tests {
         unsafe { mlx_sys::mlx_seed(0xF0E9_3D02u64) };
     }
 
+    /// Force true IEEE f32 on the test thread so chunked-vs-full parity stays
+    /// exact (`1e-5`) on NAX GPUs: starting with upstream MLX #4977, Metal
+    /// routes small-M f32 matmuls (`M <= 12`, e.g. small chunks) through
+    /// true-f32 `gemv_wide` while larger `M` (the full batch) uses TF32
+    /// `steel_gemm` (~8e-4 10-bit mantissa drift).
+    struct ResetTf32;
+    impl Drop for ResetTf32 {
+        fn drop(&mut self) {
+            mlx_core::array::set_thread_tf32(None);
+        }
+    }
+
+    fn disable_tf32() -> ResetTf32 {
+        mlx_core::array::set_thread_tf32(Some(false));
+        ResetTf32
+    }
+
     /// Helper to check if two arrays are close within tolerance
     fn arrays_close(a: &[f32], b: &[f32], atol: f32, rtol: f32) -> bool {
         if a.len() != b.len() {
@@ -297,6 +314,7 @@ mod chunked_lm_head_tests {
 
     #[test]
     fn test_chunked_matches_full_small() {
+        let _tf32 = disable_tf32();
         pin_mlx_rng();
         // Small test case for debugging
         let batch = 4;
@@ -337,6 +355,7 @@ mod chunked_lm_head_tests {
 
     #[test]
     fn test_chunked_matches_full_various_chunk_sizes() {
+        let _tf32 = disable_tf32();
         pin_mlx_rng();
         let batch = 8;
         let seq = 4;
@@ -381,6 +400,7 @@ mod chunked_lm_head_tests {
 
     #[test]
     fn test_chunked_with_non_tied_embeddings() {
+        let _tf32 = disable_tf32();
         pin_mlx_rng();
         let batch = 6;
         let seq = 4;
@@ -419,6 +439,7 @@ mod chunked_lm_head_tests {
 
     #[test]
     fn test_chunked_batch_smaller_than_chunk_size() {
+        let _tf32 = disable_tf32();
         pin_mlx_rng();
         // When batch_size <= chunk_size, should skip chunking
         let batch = 2;
