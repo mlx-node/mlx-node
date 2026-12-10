@@ -3674,6 +3674,7 @@ impl Inner {
                 &segments,
                 (self.decoder.caches.len(), grid, self.has_mtp),
                 need.saturating_mul(2).saturating_add(1 << 20),
+                extra_staging,
             );
             let cell = match read {
                 super::prefix_disk::Read::Cell(cell) => cell,

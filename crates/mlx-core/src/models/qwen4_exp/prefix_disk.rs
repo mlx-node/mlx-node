@@ -910,16 +910,22 @@ impl Disk {
         segment_keys: &[ColdCacheKey],
         (layers, grid, draft): (usize, usize, bool),
         bound: u64,
+        overflow_staging_budget: u64,
     ) -> Read {
         if (layers, grid, draft) != (self.0.codec.layers, self.0.codec.grid, self.0.codec.has_mtp) {
             self.0.remove_object(&key);
             DiskTelemetry::bump(&self.0.telemetry.dropped_chain);
             return Read::Failed;
         }
-        match self
-            .0
-            .read_state(store, key, row, extra_keys, segment_keys, bound)
-        {
+        match self.0.read_state(
+            store,
+            key,
+            row,
+            extra_keys,
+            segment_keys,
+            bound,
+            overflow_staging_budget,
+        ) {
             DiskRead::State(cell) => Read::Cell(cell),
             DiskRead::Busy | DiskRead::Io => Read::Busy,
             DiskRead::Failed => Read::Failed,
