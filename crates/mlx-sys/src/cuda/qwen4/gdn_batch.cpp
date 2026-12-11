@@ -327,6 +327,8 @@ class Qwen4GdnVerifyBatchCuda final : public Primitive {
 
 static constexpr uint32_t kGdnLanesFlagConvIdxMap = 1u << 4;
 static constexpr uint32_t kGdnLanesFlagSharedPrevOffs = 1u << 5;
+static constexpr uint32_t kGdnLanesInplaceStateShift = 8u;
+static constexpr uint32_t kGdnLanesInplaceStateMask = 0x0F00u;
 
 struct LaneStatePtrs {
   CUdeviceptr in[4];
@@ -443,7 +445,7 @@ class Qwen4GdnVerifyBatchLanesCuda final : public Primitive {
     }
 
     bool distinct_buf[4] = {true, true, true, true};
-    if (!deferred_) {
+    if (!deferred_ || inplace_state_mask_ != 0u) {
       const size_t total_inputs = inputs.size();
       for (int l = 0; l < num_lanes_; ++l) {
         const size_t self_idx = static_cast<size_t>(state_in_base + l);
@@ -467,6 +469,52 @@ class Qwen4GdnVerifyBatchLanesCuda final : public Primitive {
       }
     }
 
+    auto can_donate_lane =
+        [&](int l, const array& raw, const array& dst, bool allow_mlx_fallback) {
+          const auto* cbuf =
+              raw.data_shared_ptr() != nullptr
+                  ? static_cast<const cu::CudaBuffer*>(raw.buffer().ptr())
+                  : nullptr;
+          // Require device-resident memory on the encoder's GPU so a host-pinned
+          // buffer (`device == -1` without concurrent managed access) promotes to
+          // VRAM via `cu::malloc_async` instead of sticking in host memory. On
+          // devices with `concurrent_managed_access()`, `cu::malloc_async` shares
+          // its pool with managed (`device == -1`) buffers, which are GPU-resident
+          // and eligible for in-place donation.
+          const bool device_resident =
+              cbuf != nullptr &&
+              (cbuf->device == encoder.device().cuda_device() ||
+               (cbuf->device == -1 &&
+                encoder.device().concurrent_managed_access()));
+          const bool dense_aligned =
+              raw.flags().row_contiguous &&
+              raw.dtype() == float32 &&
+              raw.shape() == dst.shape() &&
+              raw.offset() == 0 &&
+              device_resident &&
+              !raw.is_tracer() &&
+              (reinterpret_cast<uintptr_t>(gpu_ptr<void>(raw)) & 15) == 0;
+          // Multi-output `array::make_arrays` copies `inputs` into every sibling
+          // output, so `mlx::core::is_donatable(raw, dst)` is always false here.
+          // Instead, `run_gdn_verify_batch_lanes_cuda` verified `is_donatable()`
+          // (unique `array_desc_` + unique owned `Data`, no lazy consumers or
+          // views, offset == 0) before `make_arrays`, the Rust owned wrapper
+          // consumed and dropped owned `state_ins` before returning lazy outputs,
+          // and here we re-verify native buffer ownership & size on `raw` before
+          // donating.
+          const bool native_unique_buf =
+              raw.data_shared_ptr() != nullptr &&
+              raw.data_shared_ptr().use_count() == 1 &&
+              raw.data_shared_ptr()->is_owned() &&
+              raw.buffer_size() <= dst.nbytes() + 16384;
+          const bool allow_inplace =
+              (l < 32) && ((inplace_state_mask_ & (1u << l)) != 0u) &&
+              native_unique_buf;
+          return dense_aligned && distinct_buf[l] &&
+              (allow_inplace ||
+               (allow_mlx_fallback && mlx::core::is_donatable(raw, dst)));
+        };
+
     LaneStatePtrs state_ptrs{};
     std::vector<array> lane_state_ins;
     lane_state_ins.reserve(num_lanes_);
@@ -474,49 +522,7 @@ class Qwen4GdnVerifyBatchLanesCuda final : public Primitive {
       const array& raw = inputs[state_in_base + l];
       array& dst = outputs[state_out_base + l];
       if (!deferred_) {
-        const auto* cbuf =
-            raw.data_shared_ptr() != nullptr
-                ? static_cast<const cu::CudaBuffer*>(raw.buffer().ptr())
-                : nullptr;
-        // Require device-resident memory on the encoder's GPU so a host-pinned
-        // buffer (`device == -1` without concurrent managed access) promotes to
-        // VRAM via `cu::malloc_async` instead of sticking in host memory. On
-        // devices with `concurrent_managed_access()`, `cu::malloc_async` shares
-        // its pool with managed (`device == -1`) buffers, which are GPU-resident
-        // and eligible for in-place donation.
-        const bool device_resident =
-            cbuf != nullptr &&
-            (cbuf->device == encoder.device().cuda_device() ||
-             (cbuf->device == -1 &&
-              encoder.device().concurrent_managed_access()));
-        const bool dense_aligned =
-            raw.flags().row_contiguous &&
-            raw.dtype() == float32 &&
-            raw.shape() == dst.shape() &&
-            raw.offset() == 0 &&
-            device_resident &&
-            !raw.is_tracer() &&
-            (reinterpret_cast<uintptr_t>(gpu_ptr<void>(raw)) & 15) == 0;
-        // Multi-output `array::make_arrays` copies `inputs` into every sibling
-        // output, so `mlx::core::is_donatable(raw, dst)` is always false here.
-        // Instead, `run_gdn_verify_batch_lanes_cuda` verified `is_donatable()`
-        // (unique `array_desc_` + unique owned `Data`, no lazy consumers or
-        // views, offset == 0) before `make_arrays`, the Rust direct wrapper
-        // consumed and dropped owned `state_ins` before returning lazy outputs,
-        // and here we re-verify native buffer ownership & size on `raw` before
-        // donating.
-        const bool native_unique_buf =
-            raw.data_shared_ptr() != nullptr &&
-            raw.data_shared_ptr().use_count() == 1 &&
-            raw.data_shared_ptr()->is_owned() &&
-            raw.buffer_size() <= dst.nbytes() + 16384;
-        const bool allow_inplace =
-            (l < 32) && ((inplace_state_mask_ & (1u << l)) != 0u) &&
-            native_unique_buf;
-        const bool can_donate =
-            dense_aligned && distinct_buf[l] &&
-            (allow_inplace || mlx::core::is_donatable(raw, dst));
-        if (can_donate) {
+        if (can_donate_lane(l, raw, dst, /*allow_mlx_fallback=*/true)) {
           // 100% in-place mutation: zero allocation, zero copy, zero graph split.
           dst.copy_shared_buffer(raw);
           lane_state_ins.push_back(raw);
@@ -543,9 +549,19 @@ class Qwen4GdnVerifyBatchLanesCuda final : public Primitive {
           state_ptrs.in[l] = reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(s_in));
           state_ptrs.out[l] = 0;
           lane_state_ins.push_back(std::move(s_in));
+        } else if (can_donate_lane(l, raw, dst, /*allow_mlx_fallback=*/false)) {
+          // 100% in-place deferred fold for owned donated state_in[l]: folds
+          // already-committed `0..prev_keep[l]` into `state_in[l]` in-place
+          // (zero allocation, zero copy, zero sm_121 graph split).
+          dst.copy_shared_buffer(raw);
+          lane_state_ins.push_back(raw);
+          const CUdeviceptr p =
+              reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(raw));
+          state_ptrs.in[l] = p;
+          state_ptrs.out[l] = p;
         } else {
-          // Deferred entrypoint borrows `state_ins` and is strictly non-mutating:
-          // allocate a fresh buffer so pre-wave rollback state_in[l] is preserved.
+          // Borrowed entrypoint (`inplace_state_mask_ == 0`) or shared/unowned
+          // lane: allocate a fresh buffer so `state_in[l]` is preserved.
           array s_in =
               cu::ensure_row_contiguous_aligned<16>(raw, stream(), encoder);
           dst.set_data(cu::malloc_async(dst.nbytes(), encoder));
@@ -1642,7 +1658,10 @@ bool run_gdn_verify_batch_lanes_cuda(
       if (s_ref.dtype() != float32 || s_ref.shape() != Shape{1, Hv, 128, 128}) {
         return false;
       }
-      if (!deferred && l < 32 && ((inplace_state_mask & (1u << l)) != 0u)) {
+      const bool lane_wants_inplace =
+          l < 32 && ((inplace_state_mask & (1u << l)) != 0u) &&
+          (!deferred || ((active_prev_mask & (1u << l)) != 0u));
+      if (lane_wants_inplace) {
         bool dup_lane = false;
         for (int k = 0; k < num_lanes; ++k) {
           if (k != l &&
@@ -1795,11 +1814,17 @@ extern "C" bool mlx_qwen4_gdn_verify_batch_lanes_cuda(
     double eps,
     bool tiled_heads,
     mlx_array** outputs) {
+  using namespace mlx::core::qwen4_ops;
+  const uint32_t inplace_state_mask =
+      (active_prev_mask & kGdnLanesInplaceStateMask) >>
+      kGdnLanesInplaceStateShift;
+  const uint32_t clean_active_mask =
+      active_prev_mask & ~kGdnLanesInplaceStateMask;
   return run_gdn_verify_batch_lanes_cuda(
       qkv_h, z_h, a_h, b_h, conv_w_h, scale_h, dt_h, norm_w_h,
       state_ins_h, num_lanes, conv_in_h, prev_qkv_h, prev_k_h, prev_v_h,
       prev_g_h, prev_beta_h, row_offsets_h, prev_row_offsets_h, prev_keep_h,
-      active_prev_mask, /*inplace_state_mask=*/0u, eps, tiled_heads,
+      clean_active_mask, inplace_state_mask, eps, tiled_heads,
       /*deferred=*/true, outputs, "mlx_qwen4_gdn_verify_batch_lanes_cuda");
 }
 

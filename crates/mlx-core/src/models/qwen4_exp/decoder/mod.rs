@@ -392,6 +392,12 @@ impl DecoderState {
     pub fn history(&self) -> &[u32] {
         &self.history
     }
+    pub(super) fn pending_gdn_count(&self) -> usize {
+        self.metal_pending_gdn
+            .iter()
+            .filter(|s| s.is_some())
+            .count()
+    }
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn caches(&self) -> &[LayerCache] {
         &self.caches

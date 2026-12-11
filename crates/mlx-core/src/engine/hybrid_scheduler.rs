@@ -1123,6 +1123,11 @@ pub trait HybridSchedulerBackend: PagedBackend + Sized {
             "scheduled verification commit is unavailable",
         ))
     }
+    /// Record that the in-flight scheduled verify wave failed GPU readback /
+    /// completion before [`Self::commit_scheduled_verify`] runs so backends
+    /// that mutated recurrent state in-place can quarantine affected lanes
+    /// before rolling back KV pages.
+    fn note_scheduled_verify_failed(&mut self, _seq_ids: &[SeqId], _reason: &str) {}
     /// Attempt a single-cycle solo verify-tree step (up to `max_nodes <= 16` nodes)
     /// when only one speculative decode row is active in the current scheduler step.
     ///

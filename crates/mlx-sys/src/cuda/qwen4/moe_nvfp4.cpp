@@ -20,6 +20,9 @@ using namespace mlx_node::qwen4_cuda;
 
 constexpr int kNvMaxExperts = 512;
 constexpr int kNvMaxTopK = 16;
+constexpr int kRegime2BaseMaxM = 32;
+constexpr int kRegime2SparseMaxM = 64; // Sparse short prefill (P <= 2*E -> avg <= 2 tok/expert)
+constexpr int kPrefillHotThresh = 32;  // Hot bucket: cnt > 32 (BM=128), Cold: 1..32 (BM=32)
 constexpr size_t kNvIdleResidentBytes = 32ULL << 20;
 
 static const char qwen4_moe_nvfp4_source[] =
@@ -96,7 +99,7 @@ struct Qwen4MoeNvfp4Workspace {
   int cap_m1_i = 0;
   std::optional<array> m1_mid;
 
-  // M in 2..=32 few-token buffers
+  // M in 2..=32 (or 33..=64 when P <= 2*E) few-token buffers
   int cap_few_e = 0;
   int cap_few_p = 0;
   int cap_few_h = 0;
@@ -213,7 +216,7 @@ struct Qwen4MoeNvfp4Workspace {
       return;
     }
     const int be = std::max(E, std::max(cap_few_e, 256));
-    const int bp = std::max(P, std::max(cap_few_p, 320));
+    const int bp = std::max(P, std::max(cap_few_p, 512));
     const int bh = std::max(H, cap_few_h);
     const int bi = std::max(I, cap_few_i);
 
@@ -535,10 +538,15 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
     }
 
     // ========================================================================
-    // REGIME 2: M in 2..=32 (DFlash2 Verify Tree & Multi-Lane Decode)
+    // REGIME 2: M in 2..=32, or sparse short prefill M in 33..=64 with P <= 2*E
+    // (DFlash2 Verify Tree, Multi-Lane Decode, and low-density short prefill:
+    //  4 launches/layer, zero hot-expert launches, zero quant/zero_accum!)
     // ========================================================================
     const int P = M * top_k_;
-    if (M <= 32) {
+    const bool use_regime2 =
+        (M <= kRegime2BaseMaxM) ||
+        (M <= kRegime2SparseMaxM && P <= 2 * E_);
+    if (use_regime2) {
       std::optional<array> ue_ref, bo_ref, pi_ref, pt_ref, nu_ref, mid_ref, dn_ref;
       {
         std::lock_guard<std::mutex> lk(ws.mu);
@@ -629,7 +637,6 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
         args.append(mid);
         args.append<int32_t>(H_);
         args.append<int32_t>(I_);
-        args.append<int32_t>(E_);
         encoder.add_kernel_node_raw(
             fn, dim3(grid_x, 1, 1), dim3(32, 4, 1), {}, 0, args.args());
       }
@@ -713,11 +720,14 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
     }
 
     // ========================================================================
-    // REGIME 3: M > 32 (Prefill — Blackwell sm_120a/sm_121a FP4xFP4 or BF16-TC)
+    // REGIME 3: Prefill (Blackwell sm_120a/sm_121a FP4xFP4 or BF16-TC)
     // ========================================================================
     const bool use_fp4 =
         (dev.compute_capability_major() >= 12) && ((H_ & 127) == 0);
-    const int max_hot = (P >= 33) ? (std::min(E_, P / 33) + P / 128 + 1) : 0;
+    // Skip hot BM=128 launches completely when P <= kPrefillHotThresh (num_hot == 0 guaranteed).
+    const int max_hot = (P > kPrefillHotThresh)
+        ? (std::min(E_, P / (kPrefillHotThresh + 1)) + P / 128 + 1)
+        : 0;
     const int max_cold = std::min(E_, P) + 1;
     const int max_tiles = max_hot + max_cold;
 

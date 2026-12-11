@@ -148,8 +148,9 @@ use napi_derive::napi;
 use tracing::{debug, info, warn};
 
 use crate::array::memory::{
-    SetCacheLimitError, get_active_memory, get_cache_memory, get_peak_memory, set_cache_limit,
-    synchronize_and_clear_cache,
+    SetCacheLimitError, WIN_WDDM_CUDA_WORKING_CAP_BYTES,
+    configure_win_wddm_cuda_mempool_release_threshold, get_active_memory, get_cache_memory,
+    get_peak_memory, set_cache_limit, synchronize_and_clear_cache,
 };
 use crate::stream::WiredLimitContext;
 
@@ -1036,17 +1037,25 @@ pub(crate) fn pool_growth_lock() -> &'static Mutex<()> {
 }
 
 fn recompute_locked(state: &mut CoordState, log_level: ApplyLogLevel) {
-    recompute_locked_with(state, log_level, None, set_cache_limit);
+    let (summed_weights, summed_pools, policy_limit) =
+        recompute_locked_with_inner(state, log_level, None, set_cache_limit);
+    if cfg!(target_os = "windows") && crate::accelerator::host_has_cuda() {
+        configure_win_wddm_cuda_mempool_release_threshold(
+            summed_weights,
+            summed_pools,
+            policy_limit.map(|b| b as u64),
+        );
+    }
 }
 
-#[cfg(not(feature = "test-hooks"))]
+#[cfg(all(test, not(feature = "test-hooks")))]
 fn recompute_locked_with(
     state: &mut CoordState,
     log_level: ApplyLogLevel,
     policy_override: Option<PolicyOverride>,
     set: impl FnOnce(f64) -> Result<f64, SetCacheLimitError>,
 ) {
-    recompute_locked_with_inner(state, log_level, policy_override, set);
+    let _ = recompute_locked_with_inner(state, log_level, policy_override, set);
 }
 
 #[cfg(feature = "test-hooks")]
@@ -1057,7 +1066,7 @@ pub fn recompute_locked_with(
     policy_override: Option<PolicyOverride>,
     set: impl FnOnce(f64) -> Result<f64, SetCacheLimitError>,
 ) {
-    recompute_locked_with_inner(state, log_level, policy_override, set);
+    let _ = recompute_locked_with_inner(state, log_level, policy_override, set);
 }
 
 fn recompute_locked_with_inner(
@@ -1065,7 +1074,11 @@ fn recompute_locked_with_inner(
     log_level: ApplyLogLevel,
     policy_override: Option<PolicyOverride>,
     set: impl FnOnce(f64) -> Result<f64, SetCacheLimitError>,
-) {
+) -> (u64, u64, Option<usize>) {
+    let summed_weights = state
+        .profiles
+        .values()
+        .fold(0u64, |sum, p| sum.saturating_add(p.weight_bytes));
     let summed_pools = state.sum_pools();
     state.last_recomputed_pools_sum = Some(summed_pools);
     let policy = cache_policy_with_pools_sum(state, policy_override, summed_pools);
@@ -1086,6 +1099,7 @@ fn recompute_locked_with_inner(
     state.limit.update(policy.limit, ceiling, |bytes| {
         apply_limit_with(bytes, &source, effective_level, set)
     });
+    (summed_weights, summed_pools, policy.limit)
 }
 
 #[cfg(all(test, not(feature = "test-hooks")))]
@@ -1166,29 +1180,51 @@ fn cache_policy_with_pools_sum(
         };
         PolicyOverride { wired, headroom }
     });
-    let limit = compute_cache_limit_with_headroom(
+    let raw_limit = compute_cache_limit_with_headroom(
         summed_weights,
         summed_pools,
         budget.wired,
         budget.headroom,
     );
+    // On Windows WDDM CUDA, clamp the automatic `mlx_set_cache_limit` ceiling
+    // to `WIN_WDDM_CUDA_WORKING_CAP_BYTES` (4 GiB) instead of overwriting
+    // `CudaAllocator`'s 8 GiB Windows cap with tens of GiB of unified RAM.
+    // This lets `CudaAllocator::free()` evict stale prefill buckets
+    // incrementally around 4 GiB into the warm CUDA mempool instead of letting
+    // `BufferCache` drift above 4 GiB and triggering synchronous multi-GiB
+    // cliff trims. Explicit `MLX_CACHE_LIMIT_GB` overrides bypass this above.
+    let limit = if cfg!(target_os = "windows") && crate::accelerator::host_has_cuda() {
+        raw_limit.min(WIN_WDDM_CUDA_WORKING_CAP_BYTES)
+    } else {
+        raw_limit
+    };
+    let wddm_note = if limit < raw_limit {
+        format!(
+            ", wddm_cap={:.1}GB",
+            WIN_WDDM_CUDA_WORKING_CAP_BYTES as f64 / ONE_GIB
+        )
+    } else {
+        String::new()
+    };
     let source = if budget.wired == 0 {
         format!(
-            "auto (weights={:.1}GB, pools={:.1}GB, wired=0 → fallback cap={:.1}GB, live_guards={})",
+            "auto (weights={:.1}GB, pools={:.1}GB, wired=0 → fallback cap={:.1}GB{}, live_guards={})",
             summed_weights as f64 / ONE_GIB,
             summed_pools as f64 / ONE_GIB,
             limit as f64 / ONE_GIB,
+            wddm_note,
             state.profiles.len(),
         )
     } else {
         format!(
-            "auto (weights={:.1}GB, pools={:.1}GB, overhead={:.1}GB, headroom={:.1}GB, wired={:.1}GB → cap={:.1}GB, live_guards={})",
+            "auto (weights={:.1}GB, pools={:.1}GB, overhead={:.1}GB, headroom={:.1}GB, wired={:.1}GB → cap={:.1}GB{}, live_guards={})",
             summed_weights as f64 / ONE_GIB,
             summed_pools as f64 / ONE_GIB,
             estimate_metal_overhead(budget.wired) as f64 / ONE_GIB,
             budget.headroom as f64 / ONE_GIB,
             budget.wired as f64 / ONE_GIB,
             limit as f64 / ONE_GIB,
+            wddm_note,
             state.profiles.len(),
         )
     };

@@ -2141,7 +2141,9 @@ pub fn gdn_verify_batch_deferred_lanes_cuda(
             row_offsets.as_raw_ptr(),
             prev_row_offsets.as_raw_ptr(),
             prev_keep.as_raw_ptr(),
-            active_prev_mask,
+            // Borrowed entrypoint is strictly non-mutating: mask out bits 8..11
+            // (`kGdnLanesInplaceStateMask`).
+            active_prev_mask & !0x0F00u32,
             eps,
             tiled_heads,
             raw.as_mut_ptr(),
@@ -2164,6 +2166,137 @@ pub fn gdn_verify_batch_deferred_lanes_cuda(
         )?);
     }
     Ok(Some(GdnVerifyBatchLanesOutputs {
+        out,
+        state_outs,
+        conv_out,
+        k_tape,
+        v_tape,
+        g_tape,
+        beta_tape,
+    }))
+}
+
+/// Outcome of [`gdn_verify_batch_deferred_lanes_owned_cuda`].
+///
+/// Consuming owned `state_ins` lets the deferred-fold verify kernel donate
+/// uniquely owned active-lane state buffers in-place (`S_pre -> S_settled`) and
+/// drop all caller handles before returning lazy outputs. When unsupported,
+/// the untouched `state_ins` are returned.
+#[allow(dead_code)]
+pub enum GdnDeferredLanesOutcome {
+    Ready(GdnVerifyBatchLanesOutputs),
+    Unsupported(Vec<MxArray>),
+}
+
+/// Owned zero-copy per-lane multi-pointer deferred-fold CUDA GDN verify kernel
+/// (`mlx_qwen4_gdn_verify_batch_lanes_cuda`, `1 <= state_ins.len() <= 4`).
+///
+/// Consumes owned `state_ins`. Active lanes (`(active_prev_mask & (1 << l)) != 0`)
+/// whose input state is uniquely owned in Rust (`Arc::strong_count == 1`),
+/// already evaluated (`mlx_array_is_available`), and uniquely owned in native
+/// MLX (`is_donatable()`, contiguous, 16-byte aligned, buffer-disjoint) fold
+/// `0..prev_keep[l]` in-place with zero `cu::malloc_async` and zero sm_121
+/// graph splits; inactive lanes alias read-only with zero writes; shared or
+/// unevaluated active lanes fall back to allocating a fresh output buffer.
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn gdn_verify_batch_deferred_lanes_owned_cuda(
+    qkv: &MxArray,
+    z: &MxArray,
+    a: &MxArray,
+    b: &MxArray,
+    conv_w: &MxArray,
+    scale: &MxArray,
+    dt: &MxArray,
+    norm_w: &MxArray,
+    state_ins: Vec<MxArray>,
+    conv_in: &MxArray,
+    prev_qkv: &MxArray,
+    prev_k: &MxArray,
+    prev_v: &MxArray,
+    prev_g: &MxArray,
+    prev_beta: &MxArray,
+    row_offsets: &MxArray,
+    prev_row_offsets: &MxArray,
+    prev_keep: &MxArray,
+    active_prev_mask: u32,
+    eps: f64,
+    tiled_heads: bool,
+) -> Result<GdnDeferredLanesOutcome> {
+    let num_lanes = state_ins.len();
+    if active_backend() != ActiveBackend::CudaGpu || num_lanes == 0 || num_lanes > 4 {
+        return Ok(GdnDeferredLanesOutcome::Unsupported(state_ins));
+    }
+    let mut inplace_state_mask = 0u32;
+    let mut state_ptrs: [*const sys::mlx_array; 4] = [std::ptr::null(); 4];
+    for (l, s) in state_ins.iter().enumerate() {
+        state_ptrs[l] = s.as_raw_ptr() as *const sys::mlx_array;
+        if l < 4
+            && (active_prev_mask & (1u32 << l)) != 0
+            && std::sync::Arc::strong_count(&s.handle) == 1
+            && unsafe { sys::mlx_array_is_available(s.as_raw_ptr()) }
+        {
+            inplace_state_mask |= 1u32 << l;
+        }
+    }
+    let packed_mask = (active_prev_mask & !0x0F00u32) | ((inplace_state_mask & 0xFu32) << 8);
+    let n_out = 6 + num_lanes;
+    let mut raw = [std::ptr::null_mut(); 10];
+    let ok = unsafe {
+        sys::mlx_qwen4_gdn_verify_batch_lanes_cuda(
+            qkv.as_raw_ptr(),
+            z.as_raw_ptr(),
+            a.as_raw_ptr(),
+            b.as_raw_ptr(),
+            conv_w.as_raw_ptr(),
+            scale.as_raw_ptr(),
+            dt.as_raw_ptr(),
+            norm_w.as_raw_ptr(),
+            state_ptrs.as_ptr(),
+            num_lanes as i32,
+            conv_in.as_raw_ptr(),
+            prev_qkv.as_raw_ptr(),
+            prev_k.as_raw_ptr(),
+            prev_v.as_raw_ptr(),
+            prev_g.as_raw_ptr(),
+            prev_beta.as_raw_ptr(),
+            row_offsets.as_raw_ptr(),
+            prev_row_offsets.as_raw_ptr(),
+            prev_keep.as_raw_ptr(),
+            packed_mask,
+            eps,
+            tiled_heads,
+            raw.as_mut_ptr(),
+        )
+    };
+    if !ok || raw[..n_out].iter().any(|p| p.is_null()) {
+        unsafe {
+            for &p in &raw[..n_out] {
+                if !p.is_null() {
+                    sys::mlx_array_delete(p);
+                }
+            }
+        }
+        return Ok(GdnDeferredLanesOutcome::Unsupported(state_ins));
+    }
+    let out = MxArray::from_handle(raw[0], "qwen4_gdn_verify_batch_lanes_cuda:out")?;
+    let conv_out = MxArray::from_handle(raw[1], "qwen4_gdn_verify_batch_lanes_cuda:conv_out")?;
+    let k_tape = MxArray::from_handle(raw[2], "qwen4_gdn_verify_batch_lanes_cuda:k_tape")?;
+    let v_tape = MxArray::from_handle(raw[3], "qwen4_gdn_verify_batch_lanes_cuda:v_tape")?;
+    let g_tape = MxArray::from_handle(raw[4], "qwen4_gdn_verify_batch_lanes_cuda:g_tape")?;
+    let beta_tape = MxArray::from_handle(raw[5], "qwen4_gdn_verify_batch_lanes_cuda:beta_tape")?;
+    let mut state_outs = Vec::with_capacity(num_lanes);
+    for &ptr in &raw[6..6 + num_lanes] {
+        state_outs.push(MxArray::from_handle(
+            ptr,
+            "qwen4_gdn_verify_batch_lanes_cuda:state_out",
+        )?);
+    }
+    // Release consumed input handles BEFORE returning lazy outputs so donated
+    // buffers have no surviving caller-owned handle that could attach a later
+    // lazy consumer before evaluation.
+    drop(state_ins);
+    Ok(GdnDeferredLanesOutcome::Ready(GdnVerifyBatchLanesOutputs {
         out,
         state_outs,
         conv_out,

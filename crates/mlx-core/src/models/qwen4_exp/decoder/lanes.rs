@@ -53,26 +53,21 @@ fn push_unique_unevaluated<'a>(
 }
 
 /// Push any unevaluated pre-wave cache arrays from `cache` into `out`, skipping
-/// already-materialized handles and skipping lazy per-lane `conv` views whose
-/// shared `conv_origin` batch buffer is already evaluated (reused directly via
-/// coalesced `conv_in_lane_idx` on the next wave).
+/// already-materialized handles and pushing any `conv_origin` shared batch
+/// buffer once instead of evaluating per-lane lazy `conv` slice+reshape views.
 fn push_pending_cache_arrays<'a>(
     cache: &'a LayerCache,
     out: &mut Vec<&'a MxArray>,
     seen: &mut std::collections::HashSet<usize>,
 ) {
     if let Some(conv) = &cache.conv {
-        let backed_by_available_origin =
-            cache
-                .conv_origin
-                .as_ref()
-                .is_some_and(|(weak_h, shared_buf, _)| {
-                    weak_h
-                        .upgrade()
-                        .is_some_and(|h| std::sync::Arc::ptr_eq(&h, &conv.handle))
-                        && unsafe { mlx_sys::mlx_array_is_available(shared_buf.as_raw_ptr()) }
-                });
-        if !backed_by_available_origin {
+        if let Some((weak_h, shared_buf, _)) = &cache.conv_origin
+            && weak_h
+                .upgrade()
+                .is_some_and(|h| std::sync::Arc::ptr_eq(&h, &conv.handle))
+        {
+            push_unique_unevaluated(shared_buf, out, seen);
+        } else {
             push_unique_unevaluated(conv, out, seen);
         }
     }
@@ -622,6 +617,16 @@ impl Decoder {
     /// DRAM writes), and batched paged QSA (12 dispatches/wave, zero
     /// `gather_window` intermediate copies), returning a zero-clone
     /// [`VerifyLaneTicket`] per lane.
+    pub(in super::super) fn clear_active_gdn_caches(&mut self) {
+        for cache in &mut self.caches {
+            cache.recurrent = None;
+            cache.conv = None;
+            cache.conv_origin = None;
+        }
+        self.metal_pending_gdn.fill(None);
+        self.cuda_pending_gdn.fill(None);
+    }
+
     pub fn verify_lanes(
         &mut self,
         lanes: &mut [VerifyLane],
@@ -1610,6 +1615,16 @@ impl Decoder {
         self.index_planes = Some(Vec::new());
         let pass = std::mem::replace(&mut self.decode_pass, true);
         let mut recorded: Vec<(SeqId, usize)> = Vec::with_capacity(lanes.len());
+        let initial_pending_gdn_counts: Vec<usize> = lanes
+            .iter()
+            .map(|l| {
+                l.state
+                    .metal_pending_gdn
+                    .iter()
+                    .filter(|s| s.is_some())
+                    .count()
+            })
+            .collect();
         let result = (|| {
             self.check_verify_forward_headroom()?;
             self.verify_lanes_pass(
@@ -1634,6 +1649,35 @@ impl Decoder {
                 }
             }
         } else {
+            // Any lane whose GDN state was mutated in-place by this failed wave
+            // (clearing its replay tape before the wave completed) cannot be
+            // safely retried because an intermediate CUDA graph commit may have
+            // failed after detaching its replacement handles. Drop all replaced
+            // GDN cache handles and quarantine only those mutated lanes BEFORE
+            // synchronizing and rolling back paged KV writes, while leaving
+            // untouched peer lanes (and any inherited lazy caches) intact.
+            let reason = match &result {
+                Err(err) => format!("verify_lanes failed after in-place GDN mutation: {}", err.reason),
+                Ok(_) => unreachable!(),
+            };
+            for (lane, init_pending_cnt) in lanes.iter_mut().zip(initial_pending_gdn_counts) {
+                let cur_pending_cnt = lane
+                    .state
+                    .metal_pending_gdn
+                    .iter()
+                    .filter(|s| s.is_some())
+                    .count();
+                if cur_pending_cnt < init_pending_cnt {
+                    for cache in &mut lane.state.caches {
+                        cache.recurrent = None;
+                        cache.conv = None;
+                        cache.conv_origin = None;
+                    }
+                    lane.state.metal_pending_gdn.fill(None);
+                    lane.state.cuda_pending_gdn.fill(None);
+                    self.mark_tree_commit_failed(lane.seq, reason.clone());
+                }
+            }
             crate::array::synchronize();
             if let Some(adapter) = &mut self.paged {
                 adapter.discard_pending_pool_writes();

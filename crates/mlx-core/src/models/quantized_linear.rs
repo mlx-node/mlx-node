@@ -3219,7 +3219,7 @@ fn cuda_mxfp8_prefill_mode() -> crate::kernels::linear::Mxfp8PrefillMode {
     })
 }
 
-/// Parses `MLX_MXFP8_CUBLAS_MIN_M` (default `512`, clamped to `>= 33`), matching
+/// Parses `MLX_MXFP8_CUBLAS_MIN_M` (default `128`, clamped to `>= 33`), matching
 /// `mxfp8_cublas_min_m()` in `mlx_mxfp8_dense_cuda.cpp`.
 fn cuda_mxfp8_cublas_min_m() -> i64 {
     static MIN_M: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
@@ -3227,7 +3227,7 @@ fn cuda_mxfp8_cublas_min_m() -> i64 {
         std::env::var("MLX_MXFP8_CUBLAS_MIN_M")
             .ok()
             .and_then(|raw| raw.trim().parse::<i64>().ok())
-            .unwrap_or(512)
+            .unwrap_or(128)
             .max(33)
     })
 }

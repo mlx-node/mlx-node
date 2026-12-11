@@ -482,6 +482,7 @@ mod cuda_graphs_guard {
         /// Disable MLX CUDA Graph capture for dynamic-topology batches (e.g.
         /// multi-lane speculative commit) whose combinatorial graph keys would
         /// otherwise thrash MLX's CUDA graph cache.
+        #[allow(dead_code)]
         pub fn disable_for_dynamic_batch() -> Self {
             Self::disable_for_prefill()
         }

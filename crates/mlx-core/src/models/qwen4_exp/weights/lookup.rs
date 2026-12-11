@@ -26,6 +26,44 @@ const ROW_READERS: usize = 32;
 /// gather tree so extreme warm-cache fragmentation never builds a wide concat.
 const MAX_CONCAT_FANIN: usize = 32;
 
+/// Upload a contiguous `u16` (`BFloat16` or `Float16`) PLE buffer into an
+/// [`MxArray`]. On CUDA prefill (`> 8 KiB`, where `CudaAllocator`'s
+/// `next_power_of_2` rounding reaches `>= 16 KiB` and `MxArray::from_bfloat16`
+/// / `from_float16` would trigger `move_to_device_memory` ->
+/// `encoder.synchronize()`), copies synchronously into a pooled pinned staging
+/// buffer and enqueues an async H2D transfer on the GPU stream so `data` can
+/// be recycled immediately with zero mid-prefill stream synchronization.
+fn upload_ple_u16(data: &[u16], shape: &[i64], is_f16: bool) -> Result<MxArray> {
+    if crate::accelerator::cuda_ops_available()
+        && data.len().saturating_mul(std::mem::size_of::<u16>()) > 8192
+    {
+        let expected = shape
+            .iter()
+            .try_fold(1usize, |acc, &d| usize::try_from(d).ok()?.checked_mul(acc));
+        if expected == Some(data.len()) {
+            // SAFETY: `data` has exact length matching `shape`, and
+            // `mlx_array_from_u16_cuda_async` completes its host-side copy
+            // before returning so `data` may be dropped or recycled right away.
+            let handle = unsafe {
+                mlx_sys::mlx_array_from_u16_cuda_async(
+                    data.as_ptr(),
+                    shape.as_ptr(),
+                    shape.len(),
+                    is_f16,
+                )
+            };
+            if !handle.is_null() {
+                return MxArray::from_handle(handle, "array_from_u16_cuda_async");
+            }
+        }
+    }
+    if is_f16 {
+        MxArray::from_float16(data, shape)
+    } else {
+        MxArray::from_bfloat16(data, shape)
+    }
+}
+
 /// GGML 16-entry non-linear codebook for `IQ4_NL` (matches `kIQ4NLValues` in
 /// `crates/mlx-sys/src/metal/kquant/kquant.h` and `mlx_kquant.cpp`).
 #[cfg(unix)]
@@ -1554,11 +1592,7 @@ impl Store {
                 .fetch_add(total_rows as u64, Ordering::Relaxed);
             self.count_bytes_read(total_bytes);
             let shape = [total_rows as i64, width as i64];
-            let res = if out_is_f16 {
-                MxArray::from_float16(&out, &shape).map(Some)
-            } else {
-                MxArray::from_bfloat16(&out, &shape).map(Some)
-            };
+            let res = upload_ple_u16(&out, &shape, out_is_f16).map(Some);
             pool.recycle_buf(out);
             return res;
         }
@@ -1792,11 +1826,7 @@ impl Store {
         }
 
         let shape = [total_rows as i64, width as i64];
-        if out_is_f16 {
-            MxArray::from_float16(dst, &shape).map(Some)
-        } else {
-            MxArray::from_bfloat16(dst, &shape).map(Some)
-        }
+        upload_ple_u16(dst, &shape, out_is_f16).map(Some)
     }
 
     /// Submit a non-blocking replaceable background PLE prefetch to [`PlePool`].
@@ -1973,7 +2003,7 @@ impl Store {
             #[cfg(unix)]
             AsyncPleLookupInner::Gguf(handle) => {
                 let out = handle.join().map_err(err)?;
-                MxArray::from_bfloat16(&out, &shape)
+                upload_ple_u16(&out, &shape, false)
             }
             #[cfg(any(unix, windows))]
             AsyncPleLookupInner::SafeMmap(handle) => {
@@ -1982,11 +2012,7 @@ impl Store {
                     .lookups
                     .fetch_add(pending.rows as u64, Ordering::Relaxed);
                 self.count_bytes_read(pending.bytes_read);
-                let res = if pending.out_is_f16 {
-                    MxArray::from_float16(&out, &shape)
-                } else {
-                    MxArray::from_bfloat16(&out, &shape)
-                };
+                let res = upload_ple_u16(&out, &shape, pending.out_is_f16);
                 if let Some(pool) = &self.safe_ple_pool {
                     pool.recycle_buf(out);
                 }

@@ -501,7 +501,7 @@ impl Decoder {
         Activations::sigmoid(&w.div_scalar(hc_count as f64)?)?.mul_scalar(2.0)
     }
 
-    /// Fused L2-tiled CUDA BF16 Hyper-Connections prefill (`M > 64`): runs
+    /// Fused L2-tiled CUDA BF16 Hyper-Connections prefill (`M > 32`): runs
     /// `inject_norm` (optional `branch_gate`) + BF16 `hc_down_act` + BF16
     /// `hc_up_mix` (and optional dense `hc_inject`) in a single primitive
     /// without materializing `[1, M, 4*H]` `normed` to DRAM.
@@ -525,7 +525,7 @@ impl Decoder {
         }
         let rows = x.shape_at(1)?;
         let width = c.hc_count * c.hidden_size;
-        if !(65..=65535).contains(&rows) || x.shape_at(2)? != width as i64 {
+        if !(33..=65535).contains(&rows) || x.shape_at(2)? != width as i64 {
             return Ok(None);
         }
         if let Some((branch, prev_gate)) = branch_gate

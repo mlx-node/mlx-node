@@ -662,6 +662,10 @@ public:
         static_cast<size_t>(B) * static_cast<size_t>(hv) * static_cast<size_t>(W);
     const size_t bhc = static_cast<size_t>(B) * static_cast<size_t>(hv) *
         static_cast<size_t>(num_chunks);
+    // Keep FLA64 at W >= 64: `Decoder::cuda_gdn_batch` (batch/cuda.rs) and
+    // checkpoint parity tests expect bit-exact FP32 recurrence for W < 64
+    // (e.g. r=32, t=48), whereas `use_split64` below is bit-for-bit identical
+    // to the 128-row recurrence while saturating all 48 SMs for W = 16..63.
     const bool use_fla64 =
         (W >= 64) &&
         (encoder.device().compute_capability_major() >= 8) &&
@@ -919,7 +923,7 @@ public:
 
     const int sm_count = gdn_device_sm_count(encoder.device().cuda_device());
     const bool use_split64 =
-        (W >= 64) && (sm_count > 0) &&
+        (W >= 16) && (sm_count > 0) &&
         (static_cast<int64_t>(hv) * static_cast<int64_t>(B) < sm_count);
 
     if (use_split64) {

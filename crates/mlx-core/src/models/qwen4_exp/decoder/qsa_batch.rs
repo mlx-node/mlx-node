@@ -795,6 +795,15 @@ impl WaveGdnLayout {
     }
 }
 
+/// Cached batched CUDA index-block gather/store metadata across all QSA layers
+/// in a 1D wave (`verify_lanes` or `lanes_step`).
+struct CudaIndexBatchCacheEntry {
+    src_indices: Vec<i32>,
+    block_positions: Vec<i32>,
+    plane_slots: Vec<i32>,
+    arrays: (MxArray, MxArray, MxArray),
+}
+
 /// Wave-invariant QSA page-table & routing metadata built ONCE per wave (after
 /// `record_tokens` allocates physical pages for every lane) and shared across
 /// all QSA layers in that wave — eliminating 12x redundant CPU->GPU copies.
@@ -837,6 +846,9 @@ pub(super) struct WaveQsaLayout {
             MxArray,
         )>,
     >,
+    /// Cached batched CUDA index-block gather/store metadata across all QSA
+    /// layers in a wave.
+    cuda_index_batch_cache: std::cell::RefCell<Option<CudaIndexBatchCacheEntry>>,
 }
 
 impl WaveQsaLayout {
@@ -988,6 +1000,7 @@ impl WaveQsaLayout {
             dense_mode_cache: std::cell::RefCell::new(None),
             dense_selected_zeros_cache: std::cell::RefCell::new(None),
             index_write_slots_cache: std::cell::RefCell::new(Vec::new()),
+            cuda_index_batch_cache: std::cell::RefCell::new(None),
         })
     }
 
@@ -1111,6 +1124,51 @@ impl WaveQsaLayout {
             .borrow_mut()
             .push((key, arr.clone()));
         Ok(Some(arr))
+    }
+
+    /// Return cached `(src_indices [E, 4], block_positions [E], plane_slots [E])`
+    /// Int32 metadata arrays for batched CUDA index-block gather-compress +
+    /// single-store across all QSA layers in a wave (1 pinned upload on the
+    /// first QSA layer, 0 uploads on the remaining QSA layers).
+    pub(super) fn cuda_index_batch_arrays(
+        &self,
+        src_indices: &[i32],
+        block_positions: &[i32],
+        plane_slots: &[i32],
+    ) -> Result<(MxArray, MxArray, MxArray)> {
+        let mut guard = self.cuda_index_batch_cache.borrow_mut();
+        if let Some(entry) = guard.as_ref()
+            && entry.src_indices.as_slice() == src_indices
+            && entry.block_positions.as_slice() == block_positions
+            && entry.plane_slots.as_slice() == plane_slots
+        {
+            return Ok((
+                entry.arrays.0.clone(),
+                entry.arrays.1.clone(),
+                entry.arrays.2.clone(),
+            ));
+        }
+        let e = block_positions.len() as i64;
+        let mut pack = crate::array::PackedU32Builder::with_capacity(
+            plane_slots.len() + src_indices.len() + block_positions.len(),
+            3,
+        );
+        // Push `plane_slots` first so it has `offset == 0` for zero-copy
+        // `mlx_paged_index_store` (`require_zero_offset = true`).
+        let s_slots = pack.push_i32(plane_slots, &[e])?;
+        let s_src = pack.push_i32(src_indices, &[e, 4])?;
+        let s_pos = pack.push_i32(block_positions, &[e])?;
+        let packed = pack.finish()?;
+        let a_slots = packed[s_slots.index()].clone();
+        let a_src = packed[s_src.index()].clone();
+        let a_pos = packed[s_pos.index()].clone();
+        *guard = Some(CudaIndexBatchCacheEntry {
+            src_indices: src_indices.to_vec(),
+            block_positions: block_positions.to_vec(),
+            plane_slots: plane_slots.to_vec(),
+            arrays: (a_src.clone(), a_pos.clone(), a_slots.clone()),
+        });
+        Ok((a_src, a_pos, a_slots))
     }
 
     pub(super) fn from_verify_lanes(
@@ -1789,7 +1847,6 @@ impl Decoder {
                 let num_lanes = lanes.len();
                 let hist_len = (c.linear_conv_kernel_dim - 1) as i64;
                 let width = 2 * kh * kd + nh * vd;
-                let mut states_in = Vec::with_capacity(num_lanes);
                 let mut row_offsets = Vec::with_capacity(num_lanes + 1);
                 let mut prev_masks: Vec<u32> = Vec::with_capacity(num_lanes);
                 let mut prev_keeps_i32: Vec<i32> = Vec::with_capacity(num_lanes);
@@ -1800,11 +1857,6 @@ impl Decoder {
                 for (l, lane) in lanes.iter().enumerate() {
                     row_cursor += lane.tokens.len() as i32;
                     row_offsets.push(row_cursor);
-                    let s_in = match &lane.state.caches[i].recurrent {
-                        Some(s) => s.clone(),
-                        None => MxArray::zeros(&[1, nh, vd, kd], Some(DType::Float32))?,
-                    };
-                    states_in.push(s_in);
                     if let Some(pend) = lane.state.metal_pending_gdn.get(i).and_then(Option::as_ref)
                         && pend.path_mask != 0
                     {
@@ -2034,8 +2086,7 @@ impl Decoder {
                         )
                     };
 
-                    let state_refs: Vec<&MxArray> = states_in.iter().collect();
-                    let lanes_out = if is_cuda {
+                    if is_cuda {
                         let owned_roff;
                         let roff_arr = match wave_gdn_layout {
                             Some(wg) => &wg.roff_arr,
@@ -2116,12 +2167,61 @@ impl Decoder {
                         if prev_is_coalesced {
                             packed_active_mask |= 1u32 << 5;
                         }
-                        // `lane.state.caches[i].recurrent` and `metal_pending_gdn[i]`
-                        // intentionally remain live until `commit_mtp` so a mid-wave
-                        // failure or dropped ticket can retry cleanly without double-
-                        // folding `prev_*`; the borrowed deferred entrypoint is
-                        // strictly non-mutating.
-                        crate::kernels::qwen4::gdn_verify_batch_deferred_lanes_cuda(
+                        // Perform all fallible prep BEFORE taking active lanes'
+                        // `recurrent` so unique `Arc::strong_count == 1` states
+                        // can be donated in-place (`S_pre -> S_settled`, folding
+                        // already-committed `0..prev_keep[l]` with zero
+                        // `cu::malloc_async` and zero sm_121 graph splits) while
+                        // inactive or shared lanes stay untouched.
+                        let qkv_2d = projections.qkv.reshape(&[row_cursor as i64, width])?;
+                        let mut fallback_zeros: Vec<Option<MxArray>> =
+                            Vec::with_capacity(num_lanes);
+                        for lane in lanes.iter() {
+                            if lane.state.caches[i].recurrent.is_some() {
+                                fallback_zeros.push(None);
+                            } else {
+                                fallback_zeros.push(Some(MxArray::zeros(
+                                    &[1, nh, vd, kd],
+                                    Some(DType::Float32),
+                                )?));
+                            }
+                        }
+                        let mut took_active_recurrent = Vec::with_capacity(num_lanes);
+                        let mut owned_states_in = Vec::with_capacity(num_lanes);
+                        for (l, (lane, zero)) in lanes.iter_mut().zip(fallback_zeros).enumerate() {
+                            let is_active = (active_prev_mask & (1u32 << l)) != 0;
+                            if is_active {
+                                match lane.state.caches[i].recurrent.take() {
+                                    Some(s) => {
+                                        took_active_recurrent.push(true);
+                                        owned_states_in.push(s);
+                                    }
+                                    None => {
+                                        took_active_recurrent.push(false);
+                                        let z = zero.ok_or_else(|| {
+                                            Error::from_reason(
+                                                "Qwen4 deferred GDN missing preallocated zero state",
+                                            )
+                                        })?;
+                                        owned_states_in.push(z);
+                                    }
+                                }
+                            } else {
+                                took_active_recurrent.push(false);
+                                match &lane.state.caches[i].recurrent {
+                                    Some(s) => owned_states_in.push(s.clone()),
+                                    None => {
+                                        let z = zero.ok_or_else(|| {
+                                            Error::from_reason(
+                                                "Qwen4 deferred GDN missing preallocated zero state",
+                                            )
+                                        })?;
+                                        owned_states_in.push(z);
+                                    }
+                                }
+                            }
+                        }
+                        match crate::kernels::qwen4::gdn_verify_batch_deferred_lanes_owned_cuda(
                             &projections.qkv,
                             &projections.z,
                             &projections.a,
@@ -2130,7 +2230,7 @@ impl Decoder {
                             &scale,
                             &dt,
                             &norm_w,
-                            &state_refs,
+                            owned_states_in,
                             &conv_in_for_lanes,
                             &pqkv_b,
                             &pk_b,
@@ -2143,97 +2243,187 @@ impl Decoder {
                             packed_active_mask,
                             c.rms_norm_eps,
                             self.gguf(),
-                        )?
-                        .map(|r| {
-                            (
-                                r.out,
-                                r.state_outs,
-                                r.conv_out,
-                                r.k_tape,
-                                r.v_tape,
-                                r.g_tape,
-                                r.beta_tape,
-                            )
-                        })
-                    } else {
-                        crate::kernels::qwen4::metal::gdn_verify_batch_deferred_lanes(
-                            &projections.qkv,
-                            &projections.z,
-                            &projections.a,
-                            &projections.b,
-                            &conv_w,
-                            &scale,
-                            &dt,
-                            &norm_w,
-                            &state_refs,
-                            &conv_in_for_lanes,
-                            &pqkv_b,
-                            &pk_b,
-                            &pv_b,
-                            &pg_b,
-                            &pb_b,
-                            &row_offsets,
-                            &lanes_proffs,
-                            &prev_masks,
-                            &conv_in_idx,
-                            c.rms_norm_eps,
-                            self.gguf(),
-                        )?
-                        .map(|r| {
-                            (
-                                r.out,
-                                r.state_outs,
-                                r.conv_out,
-                                r.k_tape,
-                                r.v_tape,
-                                r.g_tape,
-                                r.beta_tape,
-                            )
-                        })
-                    };
-                    if let Some((out, state_outs, conv_out, k_tape, v_tape, g_tape, beta_tape)) =
-                        lanes_out
-                    {
-                        let qkv_2d = projections.qkv.reshape(&[row_cursor as i64, width])?;
-                        let conv_out_arc = std::sync::Arc::new(conv_out.clone());
-                        let shared_tape = std::sync::Arc::new(SharedGdnBatchTape {
-                            qkv: qkv_2d.clone(),
-                            k: k_tape.clone(),
-                            v: v_tape.clone(),
-                            g: g_tape.clone(),
-                            beta: beta_tape.clone(),
-                        });
-                        let mut updates = Vec::with_capacity(num_lanes);
-                        for (l, s_l) in state_outs.into_iter().enumerate() {
-                            let conv_origin =
-                                Some((std::sync::Arc::clone(&conv_out_arc), l as u32));
-                            let shared_batch =
-                                Some((std::sync::Arc::clone(&shared_tape), row_offsets[l]));
-                            updates.push(GdnVerifyTape::Deferred {
-                                settled_state: s_l,
-                                settled_conv: conv_out.clone(),
-                                settled_conv_origin: conv_origin,
-                                qkv: qkv_2d.clone(),
-                                k: k_tape.clone(),
-                                v: v_tape.clone(),
-                                g: g_tape.clone(),
-                                beta: beta_tape.clone(),
-                                shared_batch,
-                            });
-                        }
-                        // Stage on `lane.ticket` only; leave `lane.state.caches[i]`
-                        // and `lane.state.metal_pending_gdn[i]` untouched until
-                        // `commit_mtp` so a mid-wave failure preserves the exact
-                        // original evaluated state and replay tape for clean retry.
-                        for (lane, tape) in lanes.iter_mut().zip(updates) {
-                            if let Some(ticket) = lane.ticket.as_mut() {
-                                ticket.gdn_tapes[i] = Some(tape);
+                        )? {
+                            crate::kernels::qwen4::GdnDeferredLanesOutcome::Ready(r) => {
+                                let crate::kernels::qwen4::GdnVerifyBatchLanesOutputs {
+                                    out,
+                                    state_outs,
+                                    conv_out,
+                                    k_tape,
+                                    v_tape,
+                                    g_tape,
+                                    beta_tape,
+                                } = r;
+                                let conv_out_arc = std::sync::Arc::new(conv_out.clone());
+                                let shared_tape = std::sync::Arc::new(SharedGdnBatchTape {
+                                    qkv: qkv_2d.clone(),
+                                    k: k_tape.clone(),
+                                    v: v_tape.clone(),
+                                    g: g_tape.clone(),
+                                    beta: beta_tape.clone(),
+                                });
+                                // Immediately install settled `recurrent` and clear
+                                // `metal_pending_gdn[i]` on active lanes (so an
+                                // in-place donated lane can never double-fold
+                                // `prev_*` on retry or ticket drop) while leaving
+                                // inactive lanes' caches completely untouched.
+                                let mut ticket_states: Vec<MxArray> =
+                                    Vec::with_capacity(num_lanes);
+                                for (l, (lane, s_l)) in
+                                    lanes.iter_mut().zip(state_outs).enumerate()
+                                {
+                                    if (active_prev_mask & (1u32 << l)) != 0 {
+                                        lane.state.caches[i].recurrent = Some(s_l.clone());
+                                        if let Some(slot) = lane.state.metal_pending_gdn.get_mut(i)
+                                        {
+                                            *slot = None;
+                                        }
+                                        ticket_states.push(s_l);
+                                    } else if let Some(orig) = &lane.state.caches[i].recurrent {
+                                        ticket_states.push(orig.clone());
+                                    } else {
+                                        ticket_states.push(s_l);
+                                    }
+                                }
+                                // Keep active lanes' `conv` + `conv_origin` in sync
+                                // with their settled `recurrent` (lazy views backed
+                                // by `conv_out_arc`; `push_pending_cache_arrays`
+                                // evaluates `conv_out_arc` once across all lanes).
+                                for (l, lane) in lanes.iter_mut().enumerate() {
+                                    if (active_prev_mask & (1u32 << l)) != 0 {
+                                        let l_i64 = l as i64;
+                                        let c_l = if num_lanes == 1 {
+                                            conv_out_arc.reshape(&[hist_len, width])?
+                                        } else {
+                                            conv_out_arc
+                                                .slice_axis(0, l_i64, l_i64 + 1)?
+                                                .reshape(&[hist_len, width])?
+                                        };
+                                        let origin = (
+                                            std::sync::Arc::downgrade(&c_l.handle),
+                                            std::sync::Arc::clone(&conv_out_arc),
+                                            l as u32,
+                                        );
+                                        lane.state.caches[i].conv = Some(c_l);
+                                        lane.state.caches[i].conv_origin = Some(origin);
+                                    }
+                                }
+                                for (l, (lane, s_l)) in
+                                    lanes.iter_mut().zip(ticket_states).enumerate()
+                                {
+                                    if let Some(ticket) = lane.ticket.as_mut() {
+                                        ticket.gdn_tapes[i] = Some(GdnVerifyTape::Deferred {
+                                            settled_state: s_l,
+                                            settled_conv: conv_out.clone(),
+                                            settled_conv_origin: Some((
+                                                std::sync::Arc::clone(&conv_out_arc),
+                                                l as u32,
+                                            )),
+                                            qkv: qkv_2d.clone(),
+                                            k: k_tape.clone(),
+                                            v: v_tape.clone(),
+                                            g: g_tape.clone(),
+                                            beta: beta_tape.clone(),
+                                            shared_batch: Some((
+                                                std::sync::Arc::clone(&shared_tape),
+                                                row_offsets[l],
+                                            )),
+                                        });
+                                    }
+                                }
+                                return Ok(out);
+                            }
+                            crate::kernels::qwen4::GdnDeferredLanesOutcome::Unsupported(
+                                returned_states,
+                            ) => {
+                                for ((lane, &took), s) in lanes
+                                    .iter_mut()
+                                    .zip(&took_active_recurrent)
+                                    .zip(returned_states)
+                                {
+                                    if took {
+                                        lane.state.caches[i].recurrent = Some(s);
+                                    }
+                                }
                             }
                         }
-                        return Ok(out);
+                    } else {
+                        let mut states_in = Vec::with_capacity(num_lanes);
+                        for lane in lanes.iter() {
+                            let s_in = match &lane.state.caches[i].recurrent {
+                                Some(s) => s.clone(),
+                                None => MxArray::zeros(&[1, nh, vd, kd], Some(DType::Float32))?,
+                            };
+                            states_in.push(s_in);
+                        }
+                        let state_refs: Vec<&MxArray> = states_in.iter().collect();
+                        if let Some(r) =
+                            crate::kernels::qwen4::metal::gdn_verify_batch_deferred_lanes(
+                                &projections.qkv,
+                                &projections.z,
+                                &projections.a,
+                                &projections.b,
+                                &conv_w,
+                                &scale,
+                                &dt,
+                                &norm_w,
+                                &state_refs,
+                                &conv_in_for_lanes,
+                                &pqkv_b,
+                                &pk_b,
+                                &pv_b,
+                                &pg_b,
+                                &pb_b,
+                                &row_offsets,
+                                &lanes_proffs,
+                                &prev_masks,
+                                &conv_in_idx,
+                                c.rms_norm_eps,
+                                self.gguf(),
+                            )?
+                        {
+                            let qkv_2d = projections.qkv.reshape(&[row_cursor as i64, width])?;
+                            let conv_out_arc = std::sync::Arc::new(r.conv_out.clone());
+                            let shared_tape = std::sync::Arc::new(SharedGdnBatchTape {
+                                qkv: qkv_2d.clone(),
+                                k: r.k_tape.clone(),
+                                v: r.v_tape.clone(),
+                                g: r.g_tape.clone(),
+                                beta: r.beta_tape.clone(),
+                            });
+                            let mut updates = Vec::with_capacity(num_lanes);
+                            for (l, s_l) in r.state_outs.into_iter().enumerate() {
+                                let conv_origin =
+                                    Some((std::sync::Arc::clone(&conv_out_arc), l as u32));
+                                let shared_batch =
+                                    Some((std::sync::Arc::clone(&shared_tape), row_offsets[l]));
+                                updates.push(GdnVerifyTape::Deferred {
+                                    settled_state: s_l,
+                                    settled_conv: r.conv_out.clone(),
+                                    settled_conv_origin: conv_origin,
+                                    qkv: qkv_2d.clone(),
+                                    k: r.k_tape.clone(),
+                                    v: r.v_tape.clone(),
+                                    g: r.g_tape.clone(),
+                                    beta: r.beta_tape.clone(),
+                                    shared_batch,
+                                });
+                            }
+                            // Stage on `lane.ticket` only; leave `lane.state.caches[i]`
+                            // and `lane.state.metal_pending_gdn[i]` untouched until
+                            // `commit_mtp` so a mid-wave failure preserves the exact
+                            // original evaluated state and replay tape for clean retry.
+                            for (lane, tape) in lanes.iter_mut().zip(updates) {
+                                if let Some(ticket) = lane.ticket.as_mut() {
+                                    ticket.gdn_tapes[i] = Some(tape);
+                                }
+                            }
+                            return Ok(r.out);
+                        }
                     }
                 }
 
+                let mut states_in = Vec::with_capacity(num_lanes);
                 let mut convs_in = Vec::with_capacity(num_lanes);
                 let mut prev_row_offsets = Vec::with_capacity(num_lanes + 1);
                 let mut pqkvs = Vec::new();
@@ -2244,6 +2434,11 @@ impl Decoder {
                 prev_row_offsets.push(0i32);
                 let mut prev_cursor = 0i32;
                 for lane in lanes.iter() {
+                    let s_in = match &lane.state.caches[i].recurrent {
+                        Some(s) => s.clone(),
+                        None => MxArray::zeros(&[1, nh, vd, kd], Some(DType::Float32))?,
+                    };
+                    states_in.push(s_in);
                     let c_in = match &lane.state.caches[i].conv {
                         Some(h) => h.reshape(&[1, hist_len, width])?,
                         None => MxArray::zeros(&[1, hist_len, width], Some(DType::BFloat16))?,
@@ -3114,6 +3309,123 @@ impl Decoder {
         Ok(None)
     }
 
+    /// Batched single-launch CUDA indexer K-pool gather + compression + single
+    /// `mlx_paged_index_store` across all completed 4-token blocks in a 1D wave
+    /// (`verify_lanes` or `lanes_step`), reusing cached wave-level metadata in
+    /// `WaveQsaLayout` across all 12 QSA layers.
+    #[allow(clippy::too_many_arguments)]
+    fn cuda_batch_compress_store_index_blocks(
+        &mut self,
+        i: usize,
+        layer: u32,
+        id: i64,
+        ratio: usize,
+        layout: &WaveQsaLayout,
+        ik_all: &MxArray,
+        tail_refs: &[&MxArray],
+        src_indices_flat: &[i32],
+        block_positions_vals: &[i32],
+        target_seq_blocks: &[(crate::transformer::paged_kv_cache_adapter::SeqId, usize)],
+    ) -> Result<Option<MxArray>> {
+        let num_blocks = target_seq_blocks.len();
+        if num_blocks == 0
+            || ratio != 4
+            || tail_refs.len() > 12
+            || block_positions_vals.len() != num_blocks
+            || src_indices_flat.len() != num_blocks * 4
+        {
+            return Ok(None);
+        }
+        let plane_meta = {
+            let Some(adapter) = self.paged.as_ref() else {
+                return Ok(None);
+            };
+            let Ok(plane) = adapter.index_pool_array(layer) else {
+                return Ok(None);
+            };
+            if plane.ndim()? != 3
+                || !matches!(plane.dtype()?, DType::BFloat16 | DType::Uint8)
+                || plane.shape_at(2)? != id
+            {
+                return Ok(None);
+            }
+            let Ok(index_rows) = u32::try_from(plane.shape_at(1)?) else {
+                return Ok(None);
+            };
+            let page_size = adapter.block_size();
+            if index_rows == 0
+                || !page_size.is_multiple_of(index_rows)
+                || (page_size / index_rows) as usize != ratio
+            {
+                return Ok(None);
+            }
+            let ratio_u32 = page_size / index_rows;
+            let mut plane_slots = Vec::with_capacity(num_blocks);
+            for &(seq, target_block) in target_seq_blocks {
+                let Some(table) = adapter.block_table_for(seq) else {
+                    return Ok(None);
+                };
+                let Ok(block_u32) = u32::try_from(target_block) else {
+                    return Ok(None);
+                };
+                let Some(token) = block_u32.checked_mul(ratio_u32) else {
+                    return Ok(None);
+                };
+                let Some(slot) = table.absolute_slot_index(token) else {
+                    return Ok(None);
+                };
+                let page = slot / i64::from(page_size);
+                let Ok(plane_row) =
+                    i32::try_from(page * i64::from(index_rows) + i64::from(block_u32 % index_rows))
+                else {
+                    return Ok(None);
+                };
+                plane_slots.push(plane_row);
+            }
+            (plane, plane_slots)
+        };
+        let (plane, plane_slots) = plane_meta;
+        let (src_indices_arr, block_positions_arr, plane_slots_arr) =
+            layout.cuda_index_batch_arrays(src_indices_flat, block_positions_vals, &plane_slots)?;
+        let Some(compressed_all) = self.cuda_compress_index_blocks_gather(
+            ik_all,
+            tail_refs,
+            &src_indices_arr,
+            &block_positions_arr,
+            i,
+        )?
+        else {
+            return Ok(None);
+        };
+        let mut out = std::ptr::null_mut();
+        // SAFETY: `plane`, `compressed_all`, and `plane_slots_arr` are live
+        // owning `MxArray` handles matching the CUDA BF16/FP8 `mlx_paged_index_store`
+        // contract; `out` is written only on success and adopted via `MxArray::from_handle`.
+        let ok = unsafe {
+            mlx_sys::mlx_paged_index_store(
+                plane.as_raw_ptr(),
+                compressed_all.as_raw_ptr(),
+                plane_slots_arr.as_raw_ptr(),
+                &mut out,
+            )
+        };
+        if !ok || out.is_null() {
+            if !out.is_null() {
+                unsafe { mlx_sys::mlx_array_delete(out) };
+            }
+            return Ok(None);
+        }
+        let written = MxArray::from_handle(out, "paged_index_store")?;
+        let adapter = self
+            .paged
+            .as_mut()
+            .ok_or_else(|| Error::from_reason("Qwen4 batched QSA lost paged cache"))?;
+        adapter
+            .commit_native_index_write(layer, written.clone())
+            .map_err(Error::from_reason)?;
+        Ok(Some(written))
+    }
+
     /// Batched paged QSA for `verify_lanes` (`L ∈ 1..=4`, `T_tot ∈ 1..=32`):
     /// - 1 batched `q_norm` + `k_norm` + multi-lane RoPE across all `T_tot` rows
     /// - `L` per-lane `paged::write_rows` + indexer compression & scoring
@@ -3332,66 +3644,66 @@ impl Decoder {
                                 )
                                 .map_err(Error::from_reason)?;
                         }
+                        let ik_all = projections.ik.reshape(&[total_rows as i64, id])?;
                         let mut lane_num_blocks: Vec<i32> = Vec::with_capacity(num_lanes);
                         let mut pending_planes: Vec<MxArray> = Vec::new();
                         let mut pending_qsa_tapes: Vec<QsaVerifyTape> =
                             Vec::with_capacity(num_lanes);
+                        let mut src_indices_flat: Vec<i32> = Vec::new();
+                        let mut block_positions_vals: Vec<i32> = Vec::new();
+                        let mut tail_slot_sources: Vec<(usize, usize)> = Vec::new();
+                        let mut target_seq_blocks: Vec<(
+                            crate::transformer::paged_kv_cache_adapter::SeqId,
+                            usize,
+                        )> = Vec::new();
+                        let mut any_completed = false;
+                        let mut can_batch_index = true;
                         let mut offset = 0usize;
-                        for lane in lanes.iter_mut() {
+                        for (l_idx, lane) in lanes.iter().enumerate() {
                             let r_l = lane.tokens.len();
                             let base = lane.state.history.len();
                             let lo = offset as i64;
                             let hi = (offset + r_l) as i64;
-                            let ik_rows = projections
-                                .ik
-                                .slice_axis(1, lo, hi)?
-                                .reshape(&[r_l as i64, id])?;
+                            let ik_rows = if num_lanes == 1 {
+                                ik_all.clone()
+                            } else {
+                                ik_all.slice_axis(0, lo, hi)?
+                            };
                             let pre_index_blocks = lane.state.caches[i].index_blocks;
                             let pre_index_tail = lane.state.caches[i].index_tail.clone();
-                            let mut cur_tail = pre_index_tail.clone();
-                            let mut cur_blocks = pre_index_blocks;
-                            for j in 0..r_l {
-                                let pos = base + j;
-                                cur_tail.push(ik_rows.slice_axis(0, j as i64, j as i64 + 1)?);
-                                if cur_tail.len() == ratio {
-                                    let raw_rows = MxArray::concatenate_many(
-                                        cur_tail.iter().collect(),
-                                        Some(0),
-                                    )?;
-                                    let start_pos = pos + 1 - ratio;
-                                    let block = if let Some(fused) =
-                                        self.cuda_compress_index_blocks(&raw_rows, i, start_pos)?
-                                    {
-                                        fused
-                                    } else {
-                                        let raw = raw_rows
-                                            .astype(DType::Float32)?
-                                            .mean(Some(&[0]), Some(true))?
-                                            .astype(dtype)?;
-                                        let raw = self.norm(
-                                            &raw,
-                                            &format!("{p}.indexer.k_layernorm.weight"),
-                                            &format!("{g}.indexer.k_norm.weight"),
-                                            c.indexer_head_dim,
-                                            true,
-                                        )?;
-                                        self.as_seq_state(lane.seq, &mut lane.state, false, |d| {
-                                            d.rope(&raw, start_pos)
-                                        })?
-                                    };
-                                    let adapter = self.paged.as_mut().ok_or_else(|| {
-                                        Error::from_reason("Qwen4 batched QSA lost paged cache")
-                                    })?;
-                                    adapter
-                                        .activate_request(lane.seq)
-                                        .map_err(Error::from_reason)?;
-                                    let plane = adapter
-                                        .store_index_rows(layer, &block, cur_blocks as u32)
-                                        .map_err(Error::from_reason)?;
-                                    pending_planes.push(plane.clone());
-                                    self.submit_state(&[&plane], "qwen4::decoder::block")?;
-                                    cur_blocks += 1;
-                                    cur_tail.clear();
+                            let pre_tail_len = pre_index_tail.len();
+                            let completed_l = (pre_tail_len + r_l) / ratio;
+                            let cur_blocks = pre_index_blocks + completed_l;
+                            if completed_l > 0 {
+                                any_completed = true;
+                                if pre_tail_len >= ratio {
+                                    can_batch_index = false;
+                                } else if can_batch_index {
+                                    for b in 0..completed_l {
+                                        let Some(start_pos) =
+                                            (base + b * ratio).checked_sub(pre_tail_len)
+                                        else {
+                                            can_batch_index = false;
+                                            break;
+                                        };
+                                        let Ok(start_pos_i32) = i32::try_from(start_pos) else {
+                                            can_batch_index = false;
+                                            break;
+                                        };
+                                        for k in 0..4 {
+                                            let v_idx = b * 4 + k;
+                                            if v_idx < pre_tail_len {
+                                                let slot_idx = tail_slot_sources.len() as i32;
+                                                tail_slot_sources.push((l_idx, v_idx));
+                                                src_indices_flat.push(-(slot_idx + 1));
+                                            } else {
+                                                src_indices_flat
+                                                    .push((offset + (v_idx - pre_tail_len)) as i32);
+                                            }
+                                        }
+                                        block_positions_vals.push(start_pos_i32);
+                                        target_seq_blocks.push((lane.seq, pre_index_blocks + b));
+                                    }
                                 }
                             }
                             lane_num_blocks.push(cur_blocks as i32);
@@ -3402,6 +3714,98 @@ impl Decoder {
                                 flat_fallback: None,
                             });
                             offset += r_l;
+                        }
+                        if any_completed {
+                            let mut batched_stored = false;
+                            if can_batch_index
+                                && !target_seq_blocks.is_empty()
+                                && tail_slot_sources.len() <= 12
+                            {
+                                let tail_refs: Vec<&MxArray> = tail_slot_sources
+                                    .iter()
+                                    .map(|&(l_idx, t_idx)| {
+                                        &pending_qsa_tapes[l_idx].pre_index_tail[t_idx]
+                                    })
+                                    .collect();
+                                if let Some(plane) = self.cuda_batch_compress_store_index_blocks(
+                                    i,
+                                    layer,
+                                    id,
+                                    ratio,
+                                    layout,
+                                    &ik_all,
+                                    &tail_refs,
+                                    &src_indices_flat,
+                                    &block_positions_vals,
+                                    &target_seq_blocks,
+                                )? {
+                                    pending_planes.push(plane.clone());
+                                    self.submit_state(&[&plane], "qwen4::decoder::block")?;
+                                    batched_stored = true;
+                                }
+                            }
+                            if !batched_stored {
+                                for (lane, tape) in lanes.iter_mut().zip(pending_qsa_tapes.iter()) {
+                                    let r_l = lane.tokens.len();
+                                    let base = lane.state.history.len();
+                                    let mut cur_tail = tape.pre_index_tail.clone();
+                                    let mut cur_blocks = tape.pre_index_blocks;
+                                    for j in 0..r_l {
+                                        let pos = base + j;
+                                        cur_tail.push(tape.ik_rows.slice_axis(
+                                            0,
+                                            j as i64,
+                                            j as i64 + 1,
+                                        )?);
+                                        if cur_tail.len() == ratio {
+                                            let raw_rows = MxArray::concatenate_many(
+                                                cur_tail.iter().collect(),
+                                                Some(0),
+                                            )?;
+                                            let start_pos = pos + 1 - ratio;
+                                            let block = if let Some(fused) = self
+                                                .cuda_compress_index_blocks(
+                                                    &raw_rows, i, start_pos,
+                                                )? {
+                                                fused
+                                            } else {
+                                                let raw = raw_rows
+                                                    .astype(DType::Float32)?
+                                                    .mean(Some(&[0]), Some(true))?
+                                                    .astype(dtype)?;
+                                                let raw = self.norm(
+                                                    &raw,
+                                                    &format!("{p}.indexer.k_layernorm.weight"),
+                                                    &format!("{g}.indexer.k_norm.weight"),
+                                                    c.indexer_head_dim,
+                                                    true,
+                                                )?;
+                                                self.as_seq_state(
+                                                    lane.seq,
+                                                    &mut lane.state,
+                                                    false,
+                                                    |d| d.rope(&raw, start_pos),
+                                                )?
+                                            };
+                                            let adapter = self.paged.as_mut().ok_or_else(|| {
+                                                Error::from_reason(
+                                                    "Qwen4 batched QSA lost paged cache",
+                                                )
+                                            })?;
+                                            adapter
+                                                .activate_request(lane.seq)
+                                                .map_err(Error::from_reason)?;
+                                            let plane = adapter
+                                                .store_index_rows(layer, &block, cur_blocks as u32)
+                                                .map_err(Error::from_reason)?;
+                                            pending_planes.push(plane.clone());
+                                            self.submit_state(&[&plane], "qwen4::decoder::block")?;
+                                            cur_blocks += 1;
+                                            cur_tail.clear();
+                                        }
+                                    }
+                                }
+                            }
                         }
                         let iq_rot = if need_indexer {
                             let iq_4d = projections
@@ -4279,56 +4683,124 @@ impl Decoder {
                     )
                     .map_err(Error::from_reason)?;
             }
+            let ik_all = projections.ik.reshape(&[num_lanes as i64, id])?;
             let mut lane_num_blocks: Vec<i32> = Vec::with_capacity(num_lanes);
             let mut next_index_states: Vec<(usize, Vec<MxArray>)> = Vec::with_capacity(num_lanes);
             let mut pending_planes: Vec<MxArray> = Vec::new();
-            for (l_idx, lane) in lanes.iter_mut().enumerate() {
+            let mut src_indices_flat: Vec<i32> = Vec::new();
+            let mut block_positions_vals: Vec<i32> = Vec::new();
+            let mut tail_slot_sources: Vec<(usize, usize)> = Vec::new();
+            let mut target_seq_blocks: Vec<(
+                crate::transformer::paged_kv_cache_adapter::SeqId,
+                usize,
+            )> = Vec::new();
+            let mut completing_lanes: Vec<usize> = Vec::new();
+            let mut can_batch_index = true;
+            for (l_idx, lane) in lanes.iter().enumerate() {
                 let pos = lane.state.history.len();
-                let lo = l_idx as i64;
-                let hi = lo + 1;
-                let ik = projections.ik.slice_axis(1, lo, hi)?.reshape(&[1, id])?;
-                let mut cur_blocks = lane.state.caches[i].index_blocks;
-                let mut cur_tail = lane.state.caches[i].index_tail.clone();
-                cur_tail.push(ik);
-                if cur_tail.len() == ratio {
-                    let raw_rows = MxArray::concatenate_many(cur_tail.iter().collect(), Some(0))?;
-                    let start_pos = pos + 1 - ratio;
-                    let block = if let Some(fused) =
-                        self.cuda_compress_index_blocks(&raw_rows, i, start_pos)?
-                    {
-                        fused
-                    } else {
-                        let raw = raw_rows
-                            .astype(DType::Float32)?
-                            .mean(Some(&[0]), Some(true))?
-                            .astype(dtype)?;
-                        let raw = self.norm(
-                            &raw,
-                            &format!("{p}.indexer.k_layernorm.weight"),
-                            &format!("{g}.indexer.k_norm.weight"),
-                            c.indexer_head_dim,
-                            true,
-                        )?;
-                        self.as_seq_state(lane.seq, &mut lane.state, false, |d| {
-                            d.rope(&raw, start_pos)
-                        })?
-                    };
-                    let adapter = self.paged.as_mut().ok_or_else(|| {
-                        Error::from_reason("Qwen4 lanes_step QSA lost paged cache")
-                    })?;
-                    adapter
-                        .activate_request(lane.seq)
-                        .map_err(Error::from_reason)?;
-                    let plane = adapter
-                        .store_index_rows(layer, &block, cur_blocks as u32)
-                        .map_err(Error::from_reason)?;
-                    cur_blocks += 1;
-                    pending_planes.push(plane.clone());
-                    self.submit_state(&[&plane], "qwen4::decoder::block")?;
-                    cur_tail.clear();
+                let pre_blocks = lane.state.caches[i].index_blocks;
+                let pre_tail_len = lane.state.caches[i].index_tail.len();
+                if pre_tail_len + 1 == ratio {
+                    completing_lanes.push(l_idx);
+                    if can_batch_index {
+                        if let Some(start_pos) = (pos + 1).checked_sub(ratio)
+                            && let Ok(start_pos_i32) = i32::try_from(start_pos)
+                        {
+                            for t_idx in 0..pre_tail_len {
+                                let slot_idx = tail_slot_sources.len() as i32;
+                                tail_slot_sources.push((l_idx, t_idx));
+                                src_indices_flat.push(-(slot_idx + 1));
+                            }
+                            src_indices_flat.push(l_idx as i32);
+                            block_positions_vals.push(start_pos_i32);
+                            target_seq_blocks.push((lane.seq, pre_blocks));
+                        } else {
+                            can_batch_index = false;
+                        }
+                    }
+                    lane_num_blocks.push((pre_blocks + 1) as i32);
+                    next_index_states.push((pre_blocks + 1, Vec::new()));
+                } else {
+                    let lo = l_idx as i64;
+                    let ik = ik_all.slice_axis(0, lo, lo + 1)?;
+                    let mut cur_tail = lane.state.caches[i].index_tail.clone();
+                    cur_tail.push(ik);
+                    lane_num_blocks.push(pre_blocks as i32);
+                    next_index_states.push((pre_blocks, cur_tail));
                 }
-                lane_num_blocks.push(cur_blocks as i32);
-                next_index_states.push((cur_blocks, cur_tail));
+            }
+            if !completing_lanes.is_empty() {
+                let mut batched_stored = false;
+                if can_batch_index
+                    && !target_seq_blocks.is_empty()
+                    && tail_slot_sources.len() <= 12
+                {
+                    let tail_refs: Vec<&MxArray> = tail_slot_sources
+                        .iter()
+                        .map(|&(l_idx, t_idx)| &lanes[l_idx].state.caches[i].index_tail[t_idx])
+                        .collect();
+                    if let Some(plane) = self.cuda_batch_compress_store_index_blocks(
+                        i,
+                        layer,
+                        id,
+                        ratio,
+                        layout,
+                        &ik_all,
+                        &tail_refs,
+                        &src_indices_flat,
+                        &block_positions_vals,
+                        &target_seq_blocks,
+                    )? {
+                        pending_planes.push(plane.clone());
+                        self.submit_state(&[&plane], "qwen4::decoder::block")?;
+                        batched_stored = true;
+                    }
+                }
+                if !batched_stored {
+                    for l_idx in completing_lanes {
+                        let lane = &mut lanes[l_idx];
+                        let pos = lane.state.history.len();
+                        let lo = l_idx as i64;
+                        let ik = ik_all.slice_axis(0, lo, lo + 1)?;
+                        let cur_blocks = lane.state.caches[i].index_blocks;
+                        let mut cur_tail = lane.state.caches[i].index_tail.clone();
+                        cur_tail.push(ik);
+                        let raw_rows =
+                            MxArray::concatenate_many(cur_tail.iter().collect(), Some(0))?;
+                        let start_pos = pos + 1 - ratio;
+                        let block = if let Some(fused) =
+                            self.cuda_compress_index_blocks(&raw_rows, i, start_pos)?
+                        {
+                            fused
+                        } else {
+                            let raw = raw_rows
+                                .astype(DType::Float32)?
+                                .mean(Some(&[0]), Some(true))?
+                                .astype(dtype)?;
+                            let raw = self.norm(
+                                &raw,
+                                &format!("{p}.indexer.k_layernorm.weight"),
+                                &format!("{g}.indexer.k_norm.weight"),
+                                c.indexer_head_dim,
+                                true,
+                            )?;
+                            self.as_seq_state(lane.seq, &mut lane.state, false, |d| {
+                                d.rope(&raw, start_pos)
+                            })?
+                        };
+                        let adapter = self.paged.as_mut().ok_or_else(|| {
+                            Error::from_reason("Qwen4 lanes_step QSA lost paged cache")
+                        })?;
+                        adapter
+                            .activate_request(lane.seq)
+                            .map_err(Error::from_reason)?;
+                        let plane = adapter
+                            .store_index_rows(layer, &block, cur_blocks as u32)
+                            .map_err(Error::from_reason)?;
+                        pending_planes.push(plane.clone());
+                        self.submit_state(&[&plane], "qwen4::decoder::block")?;
+                    }
+                }
             }
             let iq_rot = if need_indexer {
                 let iq_4d = projections

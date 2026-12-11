@@ -5000,7 +5000,23 @@ impl Inner {
             && !crate::engine::persistence::compiled_forward_backend_available()
             && super::cuda_qwen4_fast_enabled()
         {
-            crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
+            // On Windows WDDM CUDA, when `CacheLimitCoordinator` already caps
+            // MLX's `BufferCache` to the steady working ceiling (<= 4 GiB),
+            // `CudaAllocator::free()` evicts stale entries incrementally into
+            // the warm CUDA mempool; skip intermediate mid-prefill trims and
+            // run the safety-backstop trim at the final prefill slice.
+            let skip_mid_prefill_wddm_trim = cfg!(target_os = "windows")
+                && !project_final
+                && crate::cache_limit::coordinator()
+                    .active_cap_bytes()
+                    .is_some_and(|cap| {
+                        cap > 0
+                            && (cap as u64)
+                                <= crate::array::memory::WIN_WDDM_CUDA_WORKING_CAP_BYTES
+                    });
+            if !skip_mid_prefill_wddm_trim {
+                crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
+            }
         }
         result
     }
@@ -5416,6 +5432,9 @@ impl HybridSchedulerBackend for Inner {
         rows: &[crate::engine::hybrid_scheduler::ScheduledVerifyCommit],
     ) -> Result<Vec<Result<()>>> {
         self.in_decode_pass(|inner| inner.commit_mtp(rows))
+    }
+    fn note_scheduled_verify_failed(&mut self, seq_ids: &[SeqId], reason: &str) {
+        self.in_decode_pass(|inner| inner.note_mtp_verify_failed(seq_ids, reason));
     }
     fn try_verify_scheduled_solo_tree(
         &mut self,
@@ -6145,7 +6164,19 @@ impl HybridSchedulerBackend for Inner {
                 && !crate::engine::persistence::compiled_forward_backend_available()
                 && super::cuda_qwen4_fast_enabled()
             {
-                crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
+                let is_final_slice = matches!(outcome, Ok(ScheduledPrefillPass::Done(Some(_))));
+                let skip_mid_prefill_wddm_trim = cfg!(target_os = "windows")
+                    && !is_final_slice
+                    && crate::cache_limit::coordinator()
+                        .active_cap_bytes()
+                        .is_some_and(|cap| {
+                            cap > 0
+                                && (cap as u64)
+                                    <= crate::array::memory::WIN_WDDM_CUDA_WORKING_CAP_BYTES
+                        });
+                if !skip_mid_prefill_wddm_trim {
+                    crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);
+                }
                 set_last_prefill_slice_synchronized(self, true);
             } else if crate::accelerator::host_has_metal() {
                 // `ResumablePrefill` just ran blocking

@@ -2430,6 +2430,114 @@ void mlx_cuda_kv_mempool_end_resize() noexcept {
 #endif
 }
 
+// Configure the steady-state `cudaMemPoolAttrReleaseThreshold` on the active
+// GPU's default CUDA mempool.
+//
+// If one or more `LayerKVPool` resizes are currently holding the threshold at
+// `UINT64_MAX` on the same device (`s.resize_mempool_depth > 0`), update the
+// saved restore value instead of clobbering `UINT64_MAX`, so
+// `mlx_cuda_kv_mempool_end_resize()` restores this threshold when the resize
+// finishes.
+//
+// Returns true on success; false on non-CUDA builds, devices without memory
+// pool support, or CUDA API errors.
+bool mlx_cuda_set_default_mempool_release_threshold(
+    uint64_t threshold_bytes) noexcept {
+#ifdef MLX_NODE_CUDA_ENABLED
+  try {
+    if (!mlx::core::cu::is_available()) {
+      return false;
+    }
+    const int dev_idx =
+        mlx::core::default_stream(mlx::core::Device::gpu).device.index;
+    if (!mlx::core::cu::device(dev_idx).memory_pools()) {
+      return false;
+    }
+    auto& s = cuda_alloc_stream();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (s.resize_mempool_depth > 0 && s.resize_mempool_dev == dev_idx) {
+      s.resize_mempool_prev_threshold = threshold_bytes;
+      s.resize_mempool_saved = true;
+      return true;
+    }
+    mlx::core::cu::device(dev_idx).make_current();
+    cudaMemPool_t pool = nullptr;
+    if (cudaDeviceGetDefaultMemPool(&pool, dev_idx) != cudaSuccess ||
+        pool == nullptr) {
+      cudaGetLastError();
+      return false;
+    }
+    uint64_t val = threshold_bytes;
+    if (cudaMemPoolSetAttribute(
+            pool, cudaMemPoolAttrReleaseThreshold, &val) != cudaSuccess) {
+      cudaGetLastError();
+      return false;
+    }
+    return true;
+  } catch (...) {
+    return false;
+  }
+#else
+  (void)threshold_bytes;
+  return false;
+#endif
+}
+
+// Explicitly trim the active GPU's default CUDA mempool down to at most
+// `min_bytes_to_keep` reserved bytes (ignoring `ReleaseThreshold`), returning
+// unused segments to the OS/WDDM. Called after `mlx_clear_cache()` on explicit
+// drains (model unload, idle release, OOM recovery) so raising
+// `ReleaseThreshold` never prevents OS memory reclamation.
+//
+// Returns true on success; false on non-CUDA builds, devices without memory
+// pool support, or CUDA API errors.
+bool mlx_cuda_trim_default_mempool(uint64_t min_bytes_to_keep) noexcept {
+#ifdef MLX_NODE_CUDA_ENABLED
+  try {
+    if (!mlx::core::cu::is_available()) {
+      return false;
+    }
+    const int dev_idx =
+        mlx::core::default_stream(mlx::core::Device::gpu).device.index;
+    if (!mlx::core::cu::device(dev_idx).memory_pools()) {
+      return false;
+    }
+    {
+      auto& s = cuda_alloc_stream();
+      std::lock_guard<std::mutex> lock(s.mu);
+      if (s.stream != nullptr && s.dev == dev_idx && s.kv_alloc_pending) {
+        mlx::core::cu::device(dev_idx).make_current();
+        if (cudaStreamSynchronize(s.stream) != cudaSuccess) {
+          cudaGetLastError();
+          return false;
+        }
+        s.kv_alloc_pending = false;
+      }
+    }
+    mlx::core::cu::device(dev_idx).make_current();
+    cudaMemPool_t pool = nullptr;
+    if (cudaDeviceGetDefaultMemPool(&pool, dev_idx) != cudaSuccess ||
+        pool == nullptr) {
+      cudaGetLastError();
+      return false;
+    }
+    const size_t keep = static_cast<size_t>(std::min<uint64_t>(
+        min_bytes_to_keep,
+        static_cast<uint64_t>(std::numeric_limits<size_t>::max())));
+    if (cudaMemPoolTrimTo(pool, keep) != cudaSuccess) {
+      cudaGetLastError();
+      return false;
+    }
+    return true;
+  } catch (...) {
+    return false;
+  }
+#else
+  (void)min_bytes_to_keep;
+  return false;
+#endif
+}
+
 // Monotonic count of `cudaErrorMemoryAllocation` retries observed inside
 // `mlx_array_alloc_cuda_kv_plane_zero_from`.
 uint64_t mlx_cuda_kv_oom_retry_count() noexcept {

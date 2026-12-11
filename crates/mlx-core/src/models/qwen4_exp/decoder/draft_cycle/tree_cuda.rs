@@ -2899,8 +2899,11 @@ impl super::super::super::Inner {
                 .as_ref()
                 .and_then(|s| s.pending_multi_lane_tree.as_ref())
                 .map(|p| p.wave_lanes);
-            let _cuda_graphs_guard = super::super::super::cuda_qwen4_fast_enabled()
-                .then(crate::accelerator::CudaGraphsGuard::disable_for_dynamic_batch);
+            // Do NOT toggle `CudaGraphsGuard` here: `mlx::core::cu::set_use_cuda_graphs`
+            // runs an unconditional `mlx::core::synchronize(default_stream)` on both entry
+            // and drop, forcing 2x `cudaStreamSynchronize()` stalls per cycle and defeating
+            // the async target-commit + eager DFlash2 context-append flushes below. All
+            // commit ops are CUDA-graph-safe (matching `commit_scheduled_solo_verify_tree_impl`).
             for commit in commits {
                 let seq_id = commit.seq_id;
                 let pool_snapshot = inner
@@ -3284,7 +3287,6 @@ impl super::super::super::Inner {
                     }
                 }
             }
-            drop(_cuda_graphs_guard);
             if committed_lane_count > 0
                 && let Some(lanes) = wave_lanes
                 && let Some(slot) = inner.draft.as_mut()

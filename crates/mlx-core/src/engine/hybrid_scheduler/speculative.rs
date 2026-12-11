@@ -1586,21 +1586,34 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                             for row in &verify_rows {
                                 timeline::lane_mark(row.seq_id, Mark::VerifyWait);
                             }
-                            tokens.to_int32().and_then(|arr| {
-                                let slice = arr.as_ref();
-                                if slice.len() != total_rows {
-                                    Err(Error::from_reason(format!(
-                                        "scheduled greedy verify token count {} != expected {total_rows}",
-                                        slice.len()
-                                    )))
-                                } else {
-                                    Ok(slice.to_vec())
+                            match tokens.to_int32() {
+                                Ok(arr) => {
+                                    let slice = arr.as_ref();
+                                    if slice.len() != total_rows {
+                                        Err(Error::from_reason(format!(
+                                            "scheduled greedy verify token count {} != expected {total_rows}",
+                                            slice.len()
+                                        )))
+                                    } else {
+                                        Ok(slice.to_vec())
+                                    }
                                 }
-                            })
+                                Err(err) => {
+                                    let failed_seqs: Vec<SeqId> =
+                                        verify_rows.iter().map(|r| r.seq_id).collect();
+                                    self.inner
+                                        .note_scheduled_verify_failed(&failed_seqs, &err.reason);
+                                    Err(err)
+                                }
+                            }
                         }
                         Err(err) => {
                             // Drain any in-flight async verify GPU work before commit rollback.
                             crate::array::synchronize();
+                            let failed_seqs: Vec<SeqId> =
+                                verify_rows.iter().map(|r| r.seq_id).collect();
+                            self.inner
+                                .note_scheduled_verify_failed(&failed_seqs, &err.reason);
                             Err(err)
                         }
                     }
@@ -1608,6 +1621,9 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                 Err(err) => {
                     // Drain any in-flight async verify GPU work before commit rollback.
                     crate::array::synchronize();
+                    let failed_seqs: Vec<SeqId> = verify_rows.iter().map(|r| r.seq_id).collect();
+                    self.inner
+                        .note_scheduled_verify_failed(&failed_seqs, &err.reason);
                     Err(err)
                 }
             };
@@ -1798,8 +1814,16 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             // GPU work before commit rolls back KV blocks.
             if eval_refs.is_empty() {
                 crate::array::synchronize();
+                let failed_seqs: Vec<SeqId> = verify_rows.iter().map(|r| r.seq_id).collect();
+                self.inner.note_scheduled_verify_failed(
+                    &failed_seqs,
+                    "scheduled verify accept graph build failed before eval",
+                );
             } else if let Err(error) = eval_scheduled_verify_arrays(&eval_refs, eval_context) {
                 crate::array::synchronize();
+                let failed_seqs: Vec<SeqId> = verify_rows.iter().map(|r| r.seq_id).collect();
+                self.inner
+                    .note_scheduled_verify_failed(&failed_seqs, &error.reason);
                 for slot in &mut prepared {
                     *slot = Err(Error::from_reason(error.reason.clone()));
                 }
