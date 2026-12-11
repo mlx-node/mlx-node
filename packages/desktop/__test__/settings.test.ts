@@ -14,9 +14,12 @@ import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 import {
   clampBoundsToDisplays,
   DEFAULT_SETTINGS,
+  effectiveShowInDock,
   loadSettings,
   normalizeSettings,
   saveSettings,
+  shouldHideOnClose,
+  shouldQuitAfterDisablingStatusIcon,
   type DesktopSettings,
 } from '../src/main/settings.js';
 
@@ -45,6 +48,8 @@ describe('normalizeSettings', () => {
   it('applies the default for a key the file does not have', () => {
     const { settings } = normalizeSettings({ showInDock: true });
     expect(settings.showInDock).toBe(true);
+    expect(settings.showStatusIcon).toBe(DEFAULT_SETTINGS.showStatusIcon);
+    expect(settings.showStatusIcon).toBe(true);
     expect(settings.autoStartInference).toBe(DEFAULT_SETTINGS.autoStartInference);
     expect(settings.modelsDir).toBeNull();
     expect(settings.controlPanelWindow).toEqual(DEFAULT_SETTINGS.controlPanelWindow);
@@ -54,12 +59,14 @@ describe('normalizeSettings', () => {
     const { settings, repaired } = normalizeSettings({
       autoStartInference: false,
       showInDock: true,
+      showStatusIcon: false,
       modelsDir: '/Volumes/models',
       controlPanelWindow: { width: 900, height: 700, x: 12, y: 34 },
     });
     expect(settings).toEqual({
       autoStartInference: false,
       showInDock: true,
+      showStatusIcon: false,
       modelsDir: '/Volumes/models',
       controlPanelWindow: { width: 900, height: 700, x: 12, y: 34 },
     });
@@ -71,18 +78,36 @@ describe('normalizeSettings', () => {
     const { settings, repaired } = normalizeSettings({
       autoStartInference: 'yes',
       showInDock: true,
+      showStatusIcon: 'off',
       modelsDir: 42,
     });
     expect(settings.autoStartInference).toBe(DEFAULT_SETTINGS.autoStartInference);
     expect(settings.showInDock).toBe(true);
+    expect(settings.showStatusIcon).toBe(DEFAULT_SETTINGS.showStatusIcon);
     expect(settings.modelsDir).toBeNull();
-    expect(repaired).toEqual(['autoStartInference', 'modelsDir']);
+    expect(repaired).toEqual(['autoStartInference', 'showStatusIcon', 'modelsDir']);
   });
 
   it('treats an empty or blank models directory as unset', () => {
     expect(normalizeSettings({ modelsDir: '   ' }).settings.modelsDir).toBeNull();
     // An explicit null is the documented "use the default", not a repair.
     expect(normalizeSettings({ modelsDir: null }).repaired).toEqual([]);
+  });
+
+  it('repairs non-boolean showStatusIcon values to true and keeps explicit booleans', () => {
+    expect(normalizeSettings({ showStatusIcon: true })).toMatchObject({
+      settings: { showStatusIcon: true },
+      repaired: [],
+    });
+    expect(normalizeSettings({ showStatusIcon: false })).toMatchObject({
+      settings: { showStatusIcon: false },
+      repaired: [],
+    });
+    for (const value of [null, 0, 1, 'true', {}]) {
+      const result = normalizeSettings({ showStatusIcon: value });
+      expect(result.settings.showStatusIcon, JSON.stringify(value)).toBe(true);
+      expect(result.repaired, JSON.stringify(value)).toEqual(['showStatusIcon']);
+    }
   });
 
   it('drops a key it does not know', () => {
@@ -203,6 +228,7 @@ describe('saveSettings', () => {
     const settings: DesktopSettings = {
       autoStartInference: false,
       showInDock: true,
+      showStatusIcon: false,
       modelsDir: '/Volumes/models',
       controlPanelWindow: { width: 1000, height: 620, x: 40, y: 60 },
     };
@@ -272,5 +298,58 @@ describe('clampBoundsToDisplays', () => {
   it('leaves an unpositioned window alone', () => {
     const bounds = { width: 900, height: 700, x: null, y: null };
     expect(clampBoundsToDisplays(bounds, [])).toEqual(bounds);
+  });
+});
+
+describe('effectiveShowInDock', () => {
+  it('follows showInDock while the status icon is enabled', () => {
+    expect(effectiveShowInDock({ showInDock: false, showStatusIcon: true })).toBe(false);
+    expect(effectiveShowInDock({ showInDock: true, showStatusIcon: true })).toBe(true);
+  });
+
+  it('forces the Dock icon on whenever the status icon is disabled', () => {
+    expect(effectiveShowInDock({ showInDock: false, showStatusIcon: false })).toBe(true);
+    expect(effectiveShowInDock({ showInDock: true, showStatusIcon: false })).toBe(true);
+  });
+});
+
+describe('shouldHideOnClose', () => {
+  it('always hides on macOS regardless of status icon visibility', () => {
+    expect(shouldHideOnClose('darwin', true)).toBe(true);
+    expect(shouldHideOnClose('darwin', false)).toBe(true);
+  });
+
+  it('only hides on Windows and Linux while the status icon is enabled', () => {
+    for (const platform of ['win32', 'linux'] as const) {
+      expect(shouldHideOnClose(platform, true), platform).toBe(true);
+      expect(shouldHideOnClose(platform, false), platform).toBe(false);
+    }
+  });
+});
+
+describe('shouldQuitAfterDisablingStatusIcon', () => {
+  it('never quits on macOS because disabling the status icon forces the Dock icon on', () => {
+    for (const showStatusIcon of [true, false]) {
+      for (const hiddenByClose of [true, false]) {
+        expect(
+          shouldQuitAfterDisablingStatusIcon('darwin', showStatusIcon, hiddenByClose),
+          `darwin showStatusIcon=${showStatusIcon} hiddenByClose=${hiddenByClose}`,
+        ).toBe(false);
+      }
+    }
+  });
+
+  it('quits on Windows and Linux only when the status icon is disabled and the window was hidden by close', () => {
+    for (const platform of ['win32', 'linux'] as const) {
+      // Status icon enabled: tray keeps the app reachable regardless of window state.
+      expect(shouldQuitAfterDisablingStatusIcon(platform, true, false), `${platform} on+not-hidden`).toBe(false);
+      expect(shouldQuitAfterDisablingStatusIcon(platform, true, true), `${platform} on+hidden-by-close`).toBe(false);
+      // Status icon disabled with window visible, minimized to taskbar, or destroyed: do not quit.
+      expect(shouldQuitAfterDisablingStatusIcon(platform, false, false), `${platform} off+visible-or-minimized`).toBe(
+        false,
+      );
+      // Status icon disabled after a close-to-tray hide raced ahead of the IPC: quit cleanly.
+      expect(shouldQuitAfterDisablingStatusIcon(platform, false, true), `${platform} off+hidden-by-close`).toBe(true);
+    }
   });
 });

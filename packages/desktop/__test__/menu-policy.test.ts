@@ -1,6 +1,17 @@
 import { describe, expect, it } from 'vite-plus/test';
 
-import { viewMenuTemplate } from '../src/main/menu-policy.js';
+import { fileMenuTemplate, viewMenuTemplate } from '../src/main/menu-policy.js';
+
+describe('fileMenuTemplate', () => {
+  it('exposes File -> Close Window without Electron fileMenu quit expansion', () => {
+    const menu = fileMenuTemplate();
+    expect(menu).toEqual({
+      label: 'File',
+      submenu: [{ role: 'close' }],
+    });
+    expect(menu.submenu.map((item) => item.role)).not.toContain('quit');
+  });
+});
 
 describe('viewMenuTemplate', () => {
   it('gates the developer trio behind dev access', () => {

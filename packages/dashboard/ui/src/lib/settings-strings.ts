@@ -29,6 +29,21 @@ export const SETTINGS = {
       other: '⇧-click always peeks. Ctrl-click always opens {browser}.',
     },
   },
+  statusIcon: {
+    title: 'Status icon',
+    label: {
+      mac: 'Show menu bar icon',
+      other: 'Show system tray icon',
+    },
+    on: {
+      mac: 'Show Portato in the menu bar.',
+      other: 'Show Portato in the system tray.',
+    },
+    off: {
+      mac: 'Hidden from the menu bar. Portato stays in the Dock while this is off.',
+      other: 'Hidden from the system tray. Closing the window quits Portato.',
+    },
+  },
   github: {
     title: 'GitHub',
     description:

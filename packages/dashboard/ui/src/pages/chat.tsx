@@ -255,6 +255,7 @@ import { LoginAskCard, type LoginChoice } from './chat/login-ask';
 import { NewScreen } from './chat/new-screen';
 import { heldSentence, toastSteerRefusal, useQueueControls } from './chat/queue-actions';
 import { slashDraft, slashHint, slashListClosed, slashRows } from './chat/slash';
+import { useTabToComposer } from './chat/tab-focus';
 import { ActivityToggle, ModeSwitch, NewButton, ThreadBar, ThreadMenu } from './chat/thread-bar';
 import { type ListBody, useListedRows } from './chat/unlisted';
 import { useChatHost } from './chat/use-chat-host';
@@ -2434,6 +2435,7 @@ export default function Chat(): ReactElement {
     },
   ];
   useHotkeys(hotkeys);
+  useTabToComposer(composerRef, present);
 
   // Palette commands of this page.
   // The palette's commands keep their list while an answer streams: Copy all reads the entries when it runs.

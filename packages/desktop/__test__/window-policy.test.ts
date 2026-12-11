@@ -16,6 +16,11 @@ import {
   PREVIEW_OPEN_MESSAGE as UI_PREVIEW_OPEN_MESSAGE,
   PREVIEW_REQUEST_MESSAGE as UI_PREVIEW_REQUEST_MESSAGE,
 } from '../../dashboard/ui/src/lib/preview.js';
+import {
+  STATUS_ICON_GET_MESSAGE as UI_STATUS_ICON_GET_MESSAGE,
+  STATUS_ICON_MESSAGE as UI_STATUS_ICON_MESSAGE,
+  STATUS_ICON_SET_MESSAGE as UI_STATUS_ICON_SET_MESSAGE,
+} from '../../dashboard/ui/src/lib/status-icon.js';
 import { isLoopbackHost as uiIsLoopbackHost } from '../../dashboard/ui/src/lib/web-address.js';
 import {
   BROWSER_MESSAGE as UI_BROWSER_MESSAGE,
@@ -58,11 +63,17 @@ import {
   CONTROL_PANEL_PREVIEW_OPEN_CHANNEL,
   CONTROL_PANEL_PREVIEW_REQUEST_CHANNEL,
   CONTROL_PANEL_READY_CHANNEL,
+  CONTROL_PANEL_STATUS_ICON_CHANNEL,
+  CONTROL_PANEL_STATUS_ICON_GET_CHANNEL,
+  CONTROL_PANEL_STATUS_ICON_SET_CHANNEL,
   CONTROL_PANEL_URL,
   DEV_PARTITION,
   PREVIEW_MESSAGE,
   PREVIEW_OPEN_MESSAGE,
   PREVIEW_REQUEST_MESSAGE,
+  STATUS_ICON_GET_MESSAGE,
+  STATUS_ICON_MESSAGE,
+  STATUS_ICON_SET_MESSAGE,
   TRAFFIC_LIGHT_POSITION,
   WEB_COMMAND_CHANNEL,
   WEB_COMMAND_MESSAGE,
@@ -73,10 +84,13 @@ import {
   classifyLocalNavigation,
   classifyNavigation,
   classifyPreviewNavigation,
+  closeWindowAction,
   createBrowserAnswer,
   createFolderPicker,
   createPreviewAnswer,
   createPreviewOpener,
+  createStatusIconGet,
+  createStatusIconSet,
   devCertificateVerdict,
   FOLDER_DIALOG_OPTIONS,
   isLoopbackHost,
@@ -719,6 +733,108 @@ describe('the browser answer', () => {
   });
 });
 
+describe('the status icon handlers', () => {
+  interface Sent {
+    channel: string;
+    args: unknown[];
+  }
+
+  function setup(initial = true) {
+    const sent: Sent[] = [];
+    const contents = { send: (channel: string, ...args: unknown[]) => sent.push({ channel, args }) };
+    let current: typeof contents | null = contents;
+    let shown = initial;
+    const setCalls: boolean[] = [];
+    const deps = {
+      contents: () => current,
+      get: () => shown,
+      set: (next: boolean) => {
+        setCalls.push(next);
+        shown = next;
+      },
+    };
+    return {
+      sent,
+      contents,
+      setCalls,
+      get: createStatusIconGet<typeof contents>(deps),
+      set: createStatusIconSet<typeof contents>(deps),
+      noWindow: () => {
+        current = null;
+      },
+    };
+  }
+
+  it('reads and updates the setting for our window and replies with the resulting state', () => {
+    const t = setup(true);
+    t.get({ sender: t.contents }, 'req-1');
+    t.set({ sender: t.contents }, 'req-2', false);
+    t.get({ sender: t.contents }, 'req-3');
+    t.set({ sender: t.contents }, 'req-4', true);
+    expect(t.setCalls).toEqual([false, true]);
+    expect(t.sent).toEqual([
+      { channel: CONTROL_PANEL_STATUS_ICON_CHANNEL, args: ['req-1', true] },
+      { channel: CONTROL_PANEL_STATUS_ICON_CHANNEL, args: ['req-2', false] },
+      { channel: CONTROL_PANEL_STATUS_ICON_CHANNEL, args: ['req-3', false] },
+      { channel: CONTROL_PANEL_STATUS_ICON_CHANNEL, args: ['req-4', true] },
+    ]);
+  });
+
+  it('answers with deps.get() even when deps.set ignores the change', () => {
+    const sent: Sent[] = [];
+    const contents = { send: (channel: string, ...args: unknown[]) => sent.push({ channel, args }) };
+    const set = createStatusIconSet<typeof contents>({
+      contents: () => contents,
+      get: () => true,
+      set: () => {},
+    });
+    set({ sender: contents }, 'req-1', false);
+    expect(sent).toEqual([{ channel: CONTROL_PANEL_STATUS_ICON_CHANNEL, args: ['req-1', true] }]);
+  });
+
+  it('ignores another sender, a bad request id, a non-boolean value, and requests with no window', () => {
+    const t = setup(true);
+    const other: Sent[] = [];
+    const stranger = { send: (channel: string, ...args: unknown[]) => other.push({ channel, args }) };
+    t.get({ sender: stranger }, 'x');
+    t.set({ sender: stranger }, 'x', false);
+    for (const id of ['', 'x'.repeat(65), 42, null, undefined]) {
+      t.get({ sender: t.contents }, id);
+      t.set({ sender: t.contents }, id, false);
+    }
+    for (const show of ['false', 'true', 0, 1, null, undefined, {}]) {
+      t.set({ sender: t.contents }, 'req-bad', show);
+    }
+    t.noWindow();
+    t.get({ sender: t.contents }, 'y');
+    t.set({ sender: t.contents }, 'y', false);
+    expect(t.setCalls).toEqual([]);
+    expect(t.sent).toEqual([]);
+    expect(other).toEqual([]);
+  });
+
+  it('does not throw if the window disappears before the reply can be sent', () => {
+    let shown = true;
+    const contents = {
+      send: () => {
+        throw new Error('Object has been destroyed');
+      },
+    };
+    const deps = {
+      contents: () => contents,
+      get: () => shown,
+      set: (next: boolean) => {
+        shown = next;
+      },
+    };
+    const get = createStatusIconGet<typeof contents>(deps);
+    const set = createStatusIconSet<typeof contents>(deps);
+    expect(() => get({ sender: contents }, 'req-1')).not.toThrow();
+    expect(() => set({ sender: contents }, 'req-2', false)).not.toThrow();
+    expect(shown).toBe(false);
+  });
+});
+
 describe('classifyNavigation', () => {
   it('allows the SPA to route within itself', () => {
     for (const url of [CONTROL_PANEL_URL, 'app://mlx/models', 'app://mlx/models/abc-123?tab=metrics']) {
@@ -935,12 +1051,38 @@ describe('the preload contract', () => {
     expect(source).toContain(`window.postMessage({ type: FOLDER_PICKED_MESSAGE, requestId, path: folder }, '*')`);
   });
 
+  it('hard-codes the status icon channels and page messages, and checks each value before it crosses', () => {
+    expect(source).toContain(
+      `const CONTROL_PANEL_STATUS_ICON_GET_CHANNEL = '${CONTROL_PANEL_STATUS_ICON_GET_CHANNEL}';`,
+    );
+    expect(source).toContain(
+      `const CONTROL_PANEL_STATUS_ICON_SET_CHANNEL = '${CONTROL_PANEL_STATUS_ICON_SET_CHANNEL}';`,
+    );
+    expect(source).toContain(`const CONTROL_PANEL_STATUS_ICON_CHANNEL = '${CONTROL_PANEL_STATUS_ICON_CHANNEL}';`);
+    expect(source).toContain(`const STATUS_ICON_GET_MESSAGE = '${STATUS_ICON_GET_MESSAGE}';`);
+    expect(source).toContain(`const STATUS_ICON_SET_MESSAGE = '${STATUS_ICON_SET_MESSAGE}';`);
+    expect(source).toContain(`const STATUS_ICON_MESSAGE = '${STATUS_ICON_MESSAGE}';`);
+    expect(source).toContain(`type === STATUS_ICON_GET_MESSAGE && isRequestId(message.requestId)`);
+    expect(source).toContain(`ipcRenderer.send(CONTROL_PANEL_STATUS_ICON_GET_CHANNEL, message.requestId)`);
+    expect(source).toContain(
+      `type === STATUS_ICON_SET_MESSAGE && isRequestId(message.requestId) && typeof message.show === 'boolean'`,
+    );
+    expect(source).toContain(
+      `ipcRenderer.send(CONTROL_PANEL_STATUS_ICON_SET_CHANNEL, message.requestId, message.show)`,
+    );
+    expect(source).toContain(`if (!isRequestId(requestId) || typeof show !== 'boolean') return;`);
+    expect(source).toContain(`window.postMessage({ type: STATUS_ICON_MESSAGE, requestId, show }, '*')`);
+    expect(UI_STATUS_ICON_GET_MESSAGE).toBe(STATUS_ICON_GET_MESSAGE);
+    expect(UI_STATUS_ICON_SET_MESSAGE).toBe(STATUS_ICON_SET_MESSAGE);
+    expect(UI_STATUS_ICON_MESSAGE).toBe(STATUS_ICON_MESSAGE);
+  });
+
   /*
    * No page message can stop or restart the Control Panel: only MAIN's broker
-   * judges whether it is alive. The preload forwards exactly seven page requests,
-   * and none carries that power.
+   * judges whether it is alive. The preload forwards only the pinned page
+   * requests below, and none carries that power.
    */
-  it('forwards only the port, folder, browser, two preview and four agent tab messages to MAIN', () => {
+  it('forwards only the port, folder, browser, two preview, four agent tab and two status icon messages to MAIN', () => {
     const sends: string[] = [];
     let at = source.indexOf('ipcRenderer.send(');
     while (at >= 0) {
@@ -960,6 +1102,8 @@ describe('the preload contract', () => {
       'AGENT_TAB_READY_CHANNEL',
       'AGENT_TAB_ACTION_CHANNEL',
       'AGENT_TAB_FOCUS_CHANNEL',
+      'CONTROL_PANEL_STATUS_ICON_GET_CHANNEL',
+      'CONTROL_PANEL_STATUS_ICON_SET_CHANNEL',
     ]);
   });
 });
@@ -1061,6 +1205,21 @@ describe('window chrome', () => {
     });
     expect(windowChromeOptions('win32')).toEqual({ autoHideMenuBar: true });
     expect(windowChromeOptions('linux')).toEqual({ autoHideMenuBar: true });
+  });
+});
+
+describe('closeWindowAction', () => {
+  it('allows the close whenever the app is quitting or the window manager is disposed', () => {
+    for (const hideOnClose of [true, false]) {
+      expect(closeWindowAction({ isQuitting: true, disposed: false, hideOnClose })).toBe('allow');
+      expect(closeWindowAction({ isQuitting: false, disposed: true, hideOnClose })).toBe('allow');
+      expect(closeWindowAction({ isQuitting: true, disposed: true, hideOnClose })).toBe('allow');
+    }
+  });
+
+  it('hides when hideOnClose is true and quits when hideOnClose is false during normal operation', () => {
+    expect(closeWindowAction({ isQuitting: false, disposed: false, hideOnClose: true })).toBe('hide');
+    expect(closeWindowAction({ isQuitting: false, disposed: false, hideOnClose: false })).toBe('quit');
   });
 });
 

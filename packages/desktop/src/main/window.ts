@@ -65,16 +65,21 @@ import {
   CONTROL_PANEL_PREVIEW_OPEN_CHANNEL,
   CONTROL_PANEL_PREVIEW_REQUEST_CHANNEL,
   CONTROL_PANEL_READY_CHANNEL,
+  CONTROL_PANEL_STATUS_ICON_GET_CHANNEL,
+  CONTROL_PANEL_STATUS_ICON_SET_CHANNEL,
   CONTROL_PANEL_URL,
   classifyAgentNavigation,
   classifyGuestNavigation,
   classifyLocalNavigation,
   classifyNavigation,
   classifyPreviewNavigation,
+  closeWindowAction,
   createBrowserAnswer,
   createFolderPicker,
   createPreviewAnswer,
   createPreviewOpener,
+  createStatusIconGet,
+  createStatusIconSet,
   DEV_PARTITION,
   devCertificateVerdict,
   type GuestKind,
@@ -561,6 +566,23 @@ export interface ControlPanelWindowOptions {
    * — which is exactly the bug that traps a user in an app that will not exit.
    */
   isQuitting(): boolean;
+  /**
+   * Whether closing the window should hide it rather than close/destroy it.
+   * Defaults to `true` when omitted. Read on every `close`, never captured, so
+   * toggling the status icon updates close behaviour immediately.
+   */
+  hideOnClose?(): boolean;
+  /**
+   * Called on an intentional window close when `hideOnClose()` is false (Windows/Linux
+   * with the status icon disabled) so MAIN can quit cleanly without tying quit to
+   * `window-all-closed` (which would also fire on `render-process-gone` destruction).
+   */
+  onCloseWithoutTray?(): void;
+  /** Get/set the status icon (menu bar / tray icon) visibility setting in MAIN. */
+  statusIcon?: {
+    get(): boolean;
+    set(show: boolean): void;
+  };
   /** Called with the window's normal bounds, already debounced. */
   onBounds(bounds: WindowBounds): void;
   /**
@@ -583,6 +605,11 @@ export interface ControlPanelWindowManager {
   show(): void;
   /** The live window, or `null`. */
   current(): BrowserWindow | null;
+  /**
+   * Whether the live window was hidden by a close-to-tray action (as opposed to
+   * being visible, minimized to the taskbar, or destroyed).
+   */
+  isHiddenByClose(): boolean;
   /** Release the IPC listener and destroy the window. Idempotent. */
   dispose(): void;
   /** The agent tabs the Control Panel drives in this window's Peek. */
@@ -596,6 +623,7 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
   let boundsTimer: NodeJS.Timeout | null = null;
   let disposed = false;
   let external = false;
+  let hiddenByClose = false;
 
   const peek = createPeekLink(
     (message) => {
@@ -615,6 +643,7 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
   const agentMode = (partition: string): 'chat' | 'work' | null => agentTabs.modeOf(partition);
 
   function reveal(target: BrowserWindow): void {
+    hiddenByClose = false;
     if (target.isMinimized()) target.restore();
     target.show();
     target.focus();
@@ -649,6 +678,15 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
     store: previews,
     open: openPreviewOutside,
   });
+  const statusIconDeps = {
+    contents: () => (win === null || win.isDestroyed() ? null : win.webContents),
+    get: () => options.statusIcon?.get() ?? true,
+    set: (show: boolean) => {
+      options.statusIcon?.set(show);
+    },
+  };
+  const onStatusIconGet = createStatusIconGet<WebContents>(statusIconDeps);
+  const onStatusIconSet = createStatusIconSet<WebContents>(statusIconDeps);
   const onAgentTabAction = (event: IpcMainEvent, ticket: unknown, action: unknown): void => {
     if (win === null || win.isDestroyed() || event.sender !== win.webContents) return;
     if (isAgentTicket(ticket) && isUserAction(action)) agentTabs.userAction(ticket, action);
@@ -675,6 +713,8 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
   ipcMain.on(CONTROL_PANEL_BROWSER_REQUEST_CHANNEL, onBrowserRequest);
   ipcMain.on(CONTROL_PANEL_PREVIEW_REQUEST_CHANNEL, onPreviewRequest);
   ipcMain.on(CONTROL_PANEL_PREVIEW_OPEN_CHANNEL, onPreviewOpen);
+  ipcMain.on(CONTROL_PANEL_STATUS_ICON_GET_CHANNEL, onStatusIconGet);
+  ipcMain.on(CONTROL_PANEL_STATUS_ICON_SET_CHANNEL, onStatusIconSet);
   configureWebSession(options.framePreload);
   configureDevSession(options.framePreload);
   configurePreviewSession();
@@ -700,6 +740,7 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
   }
 
   function create(): BrowserWindow {
+    hiddenByClose = false;
     const bounds = clampBoundsToDisplays(options.bounds(), options.workAreas());
     const created = new BrowserWindow({
       width: bounds.width,
@@ -806,19 +847,38 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
 
     created.on('resize', persistBounds);
     created.on('move', persistBounds);
+    created.on('show', () => {
+      if (win === created) hiddenByClose = false;
+    });
+    created.on('restore', () => {
+      if (win === created) hiddenByClose = false;
+    });
 
     created.on('close', (event) => {
-      // A menubar app's window closes to the tray. Actually destroying it would
-      // throw away a loaded SPA and its MessagePort for something the user
-      // meant as "get this off my screen".
-      if (options.isQuitting() || disposed) return;
-      event.preventDefault();
-      created.hide();
+      // A menubar app's window closes to the tray (or stays alive in the Dock
+      // on macOS). Actually destroying it would throw away a loaded SPA and its
+      // MessagePort for something the user meant as "get this off my screen".
+      // On Windows/Linux with the status icon disabled, end the app cleanly on
+      // an intentional close rather than leaving an unreachable process behind.
+      const action = closeWindowAction({
+        isQuitting: options.isQuitting(),
+        disposed,
+        hideOnClose: options.hideOnClose?.() ?? true,
+      });
+      if (action === 'allow') return;
+      if (action === 'hide') {
+        event.preventDefault();
+        if (win === created) hiddenByClose = true;
+        created.hide();
+        return;
+      }
+      options.onCloseWithoutTray?.();
     });
 
     created.on('closed', () => {
       if (win !== created) return;
       win = null;
+      hiddenByClose = false;
       // Its documents went with it, the one whose preload has not named itself too: an agent tab open waiting for its
       // `<webview>` ends now.
       peek.closed();
@@ -867,6 +927,9 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
     current(): BrowserWindow | null {
       return win !== null && !win.isDestroyed() ? win : null;
     },
+    isHiddenByClose(): boolean {
+      return hiddenByClose && win !== null && !win.isDestroyed();
+    },
     dispose(): void {
       if (disposed) return;
       disposed = true;
@@ -879,6 +942,8 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
       ipcMain.removeListener(CONTROL_PANEL_BROWSER_REQUEST_CHANNEL, onBrowserRequest);
       ipcMain.removeListener(CONTROL_PANEL_PREVIEW_REQUEST_CHANNEL, onPreviewRequest);
       ipcMain.removeListener(CONTROL_PANEL_PREVIEW_OPEN_CHANNEL, onPreviewOpen);
+      ipcMain.removeListener(CONTROL_PANEL_STATUS_ICON_GET_CHANNEL, onStatusIconGet);
+      ipcMain.removeListener(CONTROL_PANEL_STATUS_ICON_SET_CHANNEL, onStatusIconSet);
       nativeTheme.removeListener('updated', onThemeUpdated);
       if (boundsTimer !== null) {
         clearTimeout(boundsTimer);
@@ -886,6 +951,7 @@ export function createControlPanelWindowManager(options: ControlPanelWindowOptio
       }
       if (win !== null && !win.isDestroyed()) win.destroy();
       win = null;
+      hiddenByClose = false;
     },
     agentTabs,
     setExternalRenderer(on: boolean): void {
