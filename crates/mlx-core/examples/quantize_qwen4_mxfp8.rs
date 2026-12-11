@@ -595,6 +595,66 @@ fn process_shard(
     })
 }
 
+fn ensure_safe_dst_subdir(dst_sub: &Path, dst_canon: &Path) -> Result<(), String> {
+    let meta = match fs::symlink_metadata(dst_sub) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("inspect '{}': {e}", dst_sub.display())),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing to write through symlink directory '{}'",
+            dst_sub.display()
+        ));
+    }
+    if !meta.file_type().is_dir() {
+        return Err(format!(
+            "destination path '{}' exists and is not a directory",
+            dst_sub.display()
+        ));
+    }
+    let sub_canon = fs::canonicalize(dst_sub)
+        .map_err(|e| format!("canonicalize '{}': {e}", dst_sub.display()))?;
+    if !sub_canon.starts_with(dst_canon) || sub_canon == dst_canon {
+        return Err(format!(
+            "destination directory '{}' resolves outside destination root '{}'",
+            dst_sub.display(),
+            dst_canon.display()
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_safe_dst_file(dst: &Path, dst_canon: &Path) -> Result<(), String> {
+    let meta = match fs::symlink_metadata(dst) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("inspect '{}': {e}", dst.display())),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing to write through symlink '{}'",
+            dst.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "destination path '{}' exists and is not a regular file",
+            dst.display()
+        ));
+    }
+    let file_canon = fs::canonicalize(dst)
+        .map_err(|e| format!("canonicalize '{}': {e}", dst.display()))?;
+    if !file_canon.starts_with(dst_canon) {
+        return Err(format!(
+            "destination file '{}' resolves outside destination root '{}'",
+            dst.display(),
+            dst_canon.display()
+        ));
+    }
+    Ok(())
+}
+
 fn run(args: CliArgs) -> Result<(), String> {
     let t0 = Instant::now();
     if !args.src_dir.is_dir() {
@@ -625,6 +685,9 @@ fn run(args: CliArgs) -> Result<(), String> {
             src_canon.display()
         ));
     }
+    // Preflight `tokenizer-compat` before writing any weight shards so a
+    // pre-existing symlink or Windows junction redirect fails fast.
+    ensure_safe_dst_subdir(&args.dst_dir.join("tokenizer-compat"), &dst_canon)?;
 
     let index_path = args.src_dir.join("model.safetensors.index.json");
     let has_index = index_path.is_file();
@@ -723,7 +786,9 @@ fn run(args: CliArgs) -> Result<(), String> {
         }
         let formatted = serde_json::to_string_pretty(idx_val)
             .map_err(|e| format!("serialize updated index JSON: {e}"))?;
-        fs::write(args.dst_dir.join("model.safetensors.index.json"), formatted)
+        let dst_index = args.dst_dir.join("model.safetensors.index.json");
+        ensure_safe_dst_file(&dst_index, &dst_canon)?;
+        fs::write(&dst_index, formatted)
             .map_err(|e| format!("write model.safetensors.index.json: {e}"))?;
     }
 
@@ -745,22 +810,48 @@ fn run(args: CliArgs) -> Result<(), String> {
         }
         let formatted = serde_json::to_string_pretty(&cfg)
             .map_err(|e| format!("serialize config.json: {e}"))?;
-        fs::write(args.dst_dir.join("config.json"), formatted)
-            .map_err(|e| format!("write config.json: {e}"))?;
+        let dst_config = args.dst_dir.join("config.json");
+        ensure_safe_dst_file(&dst_config, &dst_canon)?;
+        fs::write(&dst_config, formatted).map_err(|e| format!("write config.json: {e}"))?;
     }
 
-    // Copy all remaining non-safetensors metadata / tokenizer files.
+    // Copy all remaining non-safetensors metadata / tokenizer files and `tokenizer-compat/`.
     let entries = fs::read_dir(&args.src_dir)
         .map_err(|e| format!("read_dir '{}': {e}", args.src_dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("dir entry: {e}"))?;
         let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        if path.is_dir() && name == "tokenizer-compat" {
+            let dst_sub = args.dst_dir.join(name);
+            ensure_safe_dst_subdir(&dst_sub, &dst_canon)?;
+            fs::create_dir_all(&dst_sub)
+                .map_err(|e| format!("create_dir_all '{}': {e}", dst_sub.display()))?;
+            ensure_safe_dst_subdir(&dst_sub, &dst_canon)?;
+            let sub_entries = fs::read_dir(&path)
+                .map_err(|e| format!("read_dir '{}': {e}", path.display()))?;
+            for sub in sub_entries {
+                let sub = sub.map_err(|e| format!("dir entry: {e}"))?;
+                let sub_path = sub.path();
+                if !sub_path.is_file() {
+                    continue;
+                }
+                let Some(sub_name) = sub_path.file_name() else {
+                    continue;
+                };
+                let sub_dst = dst_sub.join(sub_name);
+                ensure_safe_dst_file(&sub_dst, &dst_canon)?;
+                fs::copy(&sub_path, &sub_dst).map_err(|e| {
+                    format!("copy '{}' -> '{}': {e}", sub_path.display(), sub_dst.display())
+                })?;
+            }
+            continue;
+        }
+        if !path.is_file() {
+            continue;
+        }
         if name.ends_with(".safetensors")
             || name == "model.safetensors.index.json"
             || name == "config.json"
@@ -768,6 +859,7 @@ fn run(args: CliArgs) -> Result<(), String> {
             continue;
         }
         let dst = args.dst_dir.join(name);
+        ensure_safe_dst_file(&dst, &dst_canon)?;
         fs::copy(&path, &dst)
             .map_err(|e| format!("copy '{}' -> '{}': {e}", path.display(), dst.display()))?;
     }

@@ -1737,10 +1737,20 @@ impl Store {
 
         let mut pending: Vec<(String, Weight, Vec<Arc<Weight>>)> = Vec::new();
         let mut pending_bytes = 0u64;
+        let mut installed_mxfp8: Vec<String> = Vec::new();
+
+        let is_mxfp8_preswizzle_target = |name: &str, bank: &Weight| -> bool {
+            bank.mode == crate::models::quantized_linear::MXFP8_MODE
+                && name != "output.weight"
+                && !name.ends_with("lm_head.weight")
+                && !name.ends_with("token_embd.weight")
+                && !name.ends_with("embed_tokens.weight")
+        };
 
         let flush = |store: &mut Self,
                      pending: &mut Vec<(String, Weight, Vec<Arc<Weight>>)>,
-                     pending_bytes: &mut u64|
+                     pending_bytes: &mut u64,
+                     installed_mxfp8: &mut Vec<String>|
          -> Result<()> {
             if pending.is_empty() {
                 return Ok(());
@@ -1787,6 +1797,9 @@ impl Store {
                 }
                 if promoted || (bank.scales.is_some() && bank.qlinear.is_none()) {
                     bank = bank.with_cached_qlinear();
+                }
+                if is_mxfp8_preswizzle_target(&name, &bank) {
+                    installed_mxfp8.push(name.clone());
                 }
                 store.install_bank(name, bank)?;
                 drop(chunks);
@@ -1875,10 +1888,41 @@ impl Store {
             pending.push((name, bank, chunks));
             pending_bytes = pending_bytes.saturating_add(bank_bytes);
             if pending.len() >= FALLBACK_BATCH_COUNT || pending_bytes >= FALLBACK_BATCH_BYTES {
-                flush(self, &mut pending, &mut pending_bytes)?;
+                flush(self, &mut pending, &mut pending_bytes, &mut installed_mxfp8)?;
             }
         }
-        flush(self, &mut pending, &mut pending_bytes)?;
+        flush(self, &mut pending, &mut pending_bytes, &mut installed_mxfp8)?;
+        // Batch pre-swizzle all resident MXFP8 linear projection scales in ONE
+        // GPU eval so the first large-M prefill does not pay ~170 serial
+        // `sw.eval()` barriers.
+        if !installed_mxfp8.is_empty() {
+            let mut to_swizzle: Vec<(
+                Arc<crate::models::quantized_linear::QuantizedLinear>,
+                MxArray,
+            )> = Vec::with_capacity(installed_mxfp8.len());
+            for name in &installed_mxfp8 {
+                if let Some(bank) = self.banks.get(name)
+                    && let Some(ql) = &bank.qlinear
+                    && let Some(sw) = ql.prepare_mxfp8_swizzled_scale_lazy()
+                {
+                    to_swizzle.push((Arc::clone(ql), sw));
+                }
+            }
+            if !to_swizzle.is_empty() {
+                let refs: Vec<&MxArray> = to_swizzle.iter().map(|(_, sw)| sw).collect();
+                if let Err(err) =
+                    MxArray::eval_arrays_with_context(&refs, "Qwen4 pre-swizzle MXFP8 scales")
+                {
+                    tracing::warn!(
+                        "Qwen4 optional MXFP8 scale pre-swizzle failed ({err}); keeping original scales"
+                    );
+                } else {
+                    for (ql, sw) in to_swizzle {
+                        ql.set_mxfp8_swizzled_scale(sw);
+                    }
+                }
+            }
+        }
         Ok(true)
     }
 }
@@ -2645,6 +2689,9 @@ impl Store {
                     let joined = Arc::new(
                         Weight::concatenate_rows(&[a.clone(), b.clone()])?.with_cached_qlinear(),
                     );
+                    let joined_mxfp8_sw = joined
+                        .qlinear()
+                        .and_then(|ql| ql.prepare_mxfp8_swizzled_scale_lazy());
                     let arrays: Vec<_> = if let Some(t64) = joined.tiled64_q8()? {
                         vec![t64.plane0, t64.meta, &joined.values]
                     } else {
@@ -2653,6 +2700,7 @@ impl Store {
                             joined.dense_bf16.as_ref(),
                             joined.scales.as_ref(),
                             joined.biases.as_ref(),
+                            joined_mxfp8_sw.as_ref(),
                         ]
                         .into_iter()
                         .flatten()
@@ -2662,6 +2710,9 @@ impl Store {
                         &arrays,
                         "Qwen4 paired projection preparation",
                     )?;
+                    if let (Some(ql), Some(sw)) = (joined.qlinear(), joined_mxfp8_sw) {
+                        ql.set_mxfp8_swizzled_scale(sw);
+                    }
                     let n = a.values.shape()?[0] as usize;
                     self.banks.insert(
                         first.into(),

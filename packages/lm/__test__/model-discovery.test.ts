@@ -2211,11 +2211,13 @@ describe('discoverLocalChatModels — per-checkpoint Qwen3.5/3.6 vs Qwen3.8 reas
   );
 
   it('accepts ModelOpt NVFP4 (+ FP8 PLE) qwen4_exp safetensors and reads tokenizer-compat chat templates while rejecting dense FP8 ModelOpt', async () => {
-    const safetensorsWithTensors = (tensors: Record<string, { dtype: string; byteLen: number }>): Buffer => {
+    const safetensorsWithTensors = (
+      tensors: Record<string, { dtype: string; byteLen: number; shape?: number[] }>,
+    ): Buffer => {
       let offset = 0;
       const entries: Record<string, { dtype: string; shape: number[]; data_offsets: [number, number] }> = {};
-      for (const [name, { dtype, byteLen }] of Object.entries(tensors)) {
-        entries[name] = { dtype, shape: [1, byteLen], data_offsets: [offset, offset + byteLen] };
+      for (const [name, { dtype, byteLen, shape }] of Object.entries(tensors)) {
+        entries[name] = { dtype, shape: shape ?? [1, byteLen], data_offsets: [offset, offset + byteLen] };
         offset += byteLen;
       }
       const header = Buffer.from(JSON.stringify(entries), 'utf8');
@@ -2342,6 +2344,32 @@ describe('discoverLocalChatModels — per-checkpoint Qwen3.5/3.6 vs Qwen3.8 reas
         'model.language_model.layers.0.self_attn.q_proj.weight': { dtype: 'U8', byteLen: 8 },
         'model.language_model.layers.0.self_attn.q_proj.weight_scale': { dtype: 'F8_E4M3', byteLen: 4 },
       }),
+
+      // 7. ModelOpt NVFP4 + MXFP8 dense projections (`U32` `.weight` + `U8` `.scales`) -> accepted.
+      'qwen4-35b-a3b-nvfp4-mxfp8/config.json': JSON.stringify({
+        ...qwen4MoeBase,
+        quantization_config: radixArkQuantConfig,
+        mxfp8_dense: { bits: 8, group_size: 32 },
+      }),
+      'qwen4-35b-a3b-nvfp4-mxfp8/tokenizer-compat/chat_template.jinja': qwen4FourLevelTemplate,
+      'qwen4-35b-a3b-nvfp4-mxfp8/model.safetensors': safetensorsWithTensors({
+        'model.language_model.layers.0.mlp.experts.0.down_proj.weight': { dtype: 'U8', byteLen: 8 },
+        'model.language_model.layers.0.mlp.experts.0.down_proj.weight_scale': { dtype: 'F8_E4M3', byteLen: 4 },
+        'model.language_model.layers.0.self_attn.q_proj.weight': { dtype: 'U32', shape: [1, 8], byteLen: 32 },
+        'model.language_model.layers.0.self_attn.q_proj.scales': { dtype: 'U8', shape: [1, 1], byteLen: 1 },
+        'lm_head.weight': { dtype: 'U32', shape: [1, 8], byteLen: 32 },
+        'lm_head.scales': { dtype: 'U8', shape: [1, 1], byteLen: 1 },
+      }),
+
+      // 8. Bogus `U8` `.scales` paired with a `BF16` `.weight` -> rejected.
+      'qwen4-35b-a3b-bad-mxfp8-scales/config.json': JSON.stringify({
+        ...qwen4MoeBase,
+        quantization_config: radixArkQuantConfig,
+      }),
+      'qwen4-35b-a3b-bad-mxfp8-scales/model.safetensors': safetensorsWithTensors({
+        'model.language_model.layers.0.self_attn.q_proj.weight': { dtype: 'BF16', byteLen: 32 },
+        'model.language_model.layers.0.self_attn.q_proj.scales': { dtype: 'U8', byteLen: 1 },
+      }),
     });
 
     const failures: string[] = [];
@@ -2349,6 +2377,7 @@ describe('discoverLocalChatModels — per-checkpoint Qwen3.5/3.6 vs Qwen3.8 reas
     expect(failures).toEqual([]);
     expect(found.map((m) => [m.name, m.modelType, m.format, m.variant, m.supportsImages])).toEqual([
       ['qwen4-35b-a3b-nvfp4', 'qwen4_exp', 'mlx', 'NVFP4', true],
+      ['qwen4-35b-a3b-nvfp4-mxfp8', 'qwen4_exp', 'mlx', 'MXFP8', true],
       ['qwen4-35b-a3b-pure-nvfp4', 'qwen4_exp', 'mlx', 'NVFP4', true],
     ]);
 
@@ -2378,5 +2407,163 @@ describe('discoverLocalChatModels — per-checkpoint Qwen3.5/3.6 vs Qwen3.8 reas
     writeFileSync(join(nvfp4Dir, 'tokenizer.json'), '{}');
     expect(await readDirectoryChatTemplate(nvfp4Dir)).toBe('top-level-jinja');
     expect(readDirectoryChatTemplateSync(nvfp4Dir)).toBe('top-level-jinja');
+  });
+
+  it('validates MXFP8 pairing across shards, keeps traditional MLX affine checkpoints, and does not suppress sibling GGUFs on broken MXFP8', async () => {
+    const safetensorsWithShapedTensors = (
+      tensors: Record<string, { dtype: string; shape: number[]; byteLen: number }>,
+    ): Buffer => {
+      let offset = 0;
+      const entries: Record<string, { dtype: string; shape: number[]; data_offsets: [number, number] }> = {};
+      for (const [name, { dtype, shape, byteLen }] of Object.entries(tensors)) {
+        entries[name] = { dtype, shape, data_offsets: [offset, offset + byteLen] };
+        offset += byteLen;
+      }
+      const header = Buffer.from(JSON.stringify(entries), 'utf8');
+      const len = Buffer.alloc(8);
+      len.writeBigUInt64LE(BigInt(header.length));
+      return Buffer.concat([len, header, Buffer.alloc(offset)]);
+    };
+
+    const qwen4MoeBase = {
+      architectures: ['Qwen4MoeForConditionalGeneration'],
+      model_type: 'qwen4_moe',
+      text_config: { model_type: 'qwen4_moe_text', max_position_embeddings: 1_048_576 },
+    };
+
+    const dir = modelsDir('qwen4-mxfp8-pairing-and-affine', {
+      // 1. Valid same-shard MXFP8 (`U32 [1, 8]` byteLen=32 + `U8 [1, 1]` byteLen=1) -> accepted.
+      'mxfp8-same-shard/config.json': JSON.stringify({
+        ...qwen4MoeBase,
+        mxfp8_dense: { bits: 8, group_size: 32 },
+      }),
+      'mxfp8-same-shard/model.safetensors': safetensorsWithShapedTensors({
+        'model.language_model.layers.0.self_attn.q_proj.weight': { dtype: 'U32', shape: [1, 8], byteLen: 32 },
+        'model.language_model.layers.0.self_attn.q_proj.scales': { dtype: 'U8', shape: [1, 1], byteLen: 1 },
+      }),
+
+      // 2. Valid cross-shard MXFP8 (`U32` `.weight` in shard 1, `U8` `.scales` in shard 2) -> accepted.
+      'mxfp8-cross-shard/config.json': JSON.stringify({
+        ...qwen4MoeBase,
+        mxfp8_dense: { bits: 8, group_size: 32 },
+      }),
+      'mxfp8-cross-shard/model.safetensors.index.json': JSON.stringify({
+        weight_map: {
+          'model.language_model.layers.0.self_attn.q_proj.weight': 'model-00001-of-00002.safetensors',
+          'model.language_model.layers.0.self_attn.q_proj.scales': 'model-00002-of-00002.safetensors',
+        },
+      }),
+      'mxfp8-cross-shard/model-00001-of-00002.safetensors': safetensorsWithShapedTensors({
+        'model.language_model.layers.0.self_attn.q_proj.weight': { dtype: 'U32', shape: [2, 16], byteLen: 128 },
+      }),
+      'mxfp8-cross-shard/model-00002-of-00002.safetensors': safetensorsWithShapedTensors({
+        'model.language_model.layers.0.self_attn.q_proj.scales': { dtype: 'U8', shape: [2, 2], byteLen: 4 },
+      }),
+
+      // 3. Orphan `U8` `.scales` (no matching `U32` `.weight`) -> rejected AND does NOT suppress sibling GGUF!
+      'mxfp8-orphan-scales-with-gguf/config.json': JSON.stringify(qwen4MoeBase),
+      'mxfp8-orphan-scales-with-gguf/model.safetensors': safetensorsWithShapedTensors({
+        'model.language_model.layers.0.self_attn.q_proj.scales': { dtype: 'U8', shape: [1, 1], byteLen: 1 },
+      }),
+      'mxfp8-orphan-scales-with-gguf/Qwen4-Orphan-UD-Q4_K_XL.gguf': minimalGguf('qwen4exp'),
+
+      // 3b. Config-less orphan `U8` `.scales` in a variant folder -> does NOT suppress sibling GGUF!
+      'mxfp8-configless-orphan/UD-Q4_K_XL/model.safetensors': safetensorsWithShapedTensors({
+        'model.language_model.layers.0.self_attn.q_proj.scales': { dtype: 'U8', shape: [1, 1], byteLen: 1 },
+      }),
+      'mxfp8-configless-orphan/UD-Q4_K_XL/Qwen4-ConfiglessOrphan-UD-Q4_K_XL.gguf': minimalGguf('qwen4exp'),
+
+      // 4. Shape-mismatched `U32` `.weight` + `U8` `.scales` -> rejected.
+      'mxfp8-shape-mismatch/config.json': JSON.stringify(qwen4MoeBase),
+      'mxfp8-shape-mismatch/model.safetensors': safetensorsWithShapedTensors({
+        'model.language_model.layers.0.self_attn.q_proj.weight': { dtype: 'U32', shape: [1, 8], byteLen: 32 },
+        'model.language_model.layers.0.self_attn.q_proj.scales': { dtype: 'U8', shape: [1, 2], byteLen: 2 },
+      }),
+
+      // 4b. Logical K not divisible by 32 (`K_u32 = 4` -> `K = 16`) -> rejected.
+      'mxfp8-bad-k-width/config.json': JSON.stringify(qwen4MoeBase),
+      'mxfp8-bad-k-width/model.safetensors': safetensorsWithShapedTensors({
+        'model.language_model.layers.0.self_attn.q_proj.weight': { dtype: 'U32', shape: [1, 4], byteLen: 16 },
+        'model.language_model.layers.0.self_attn.q_proj.scales': { dtype: 'U8', shape: [1, 1], byteLen: 1 },
+      }),
+
+      // 5. Byte-length-mismatched `U8` `.scales` -> rejected.
+      'mxfp8-scales-bytelen-mismatch/config.json': JSON.stringify(qwen4MoeBase),
+      'mxfp8-scales-bytelen-mismatch/model.safetensors': safetensorsWithShapedTensors({
+        'model.language_model.layers.0.self_attn.q_proj.weight': { dtype: 'U32', shape: [1, 8], byteLen: 32 },
+        'model.language_model.layers.0.self_attn.q_proj.scales': { dtype: 'U8', shape: [1, 1], byteLen: 2 },
+      }),
+
+      // 5b. Byte-length-mismatched `U32` `.weight` -> rejected.
+      'mxfp8-weight-bytelen-mismatch/config.json': JSON.stringify(qwen4MoeBase),
+      'mxfp8-weight-bytelen-mismatch/model.safetensors': safetensorsWithShapedTensors({
+        'model.language_model.layers.0.self_attn.q_proj.weight': { dtype: 'U32', shape: [1, 8], byteLen: 16 },
+        'model.language_model.layers.0.self_attn.q_proj.scales': { dtype: 'U8', shape: [1, 1], byteLen: 1 },
+      }),
+
+      // 5c. Unpaired `U32` `.weight` (no `.scales` in any shard, non-affine config) -> rejected.
+      'mxfp8-unpaired-u32-weight/config.json': JSON.stringify(qwen4MoeBase),
+      'mxfp8-unpaired-u32-weight/model.safetensors': safetensorsWithShapedTensors({
+        'model.language_model.layers.0.self_attn.q_proj.weight': { dtype: 'U32', shape: [1, 8], byteLen: 32 },
+      }),
+
+      // 5d. Duplicate `U8` `.scales` across shards -> rejected.
+      'mxfp8-duplicate-scales/config.json': JSON.stringify(qwen4MoeBase),
+      'mxfp8-duplicate-scales/model.safetensors.index.json': JSON.stringify({
+        weight_map: {
+          'model.language_model.layers.0.self_attn.q_proj.weight': 'model-00001-of-00002.safetensors',
+          'model.language_model.layers.0.self_attn.q_proj.scales': 'model-00001-of-00002.safetensors',
+          'layers.0.self_attn.q_proj.scales': 'model-00002-of-00002.safetensors',
+        },
+      }),
+      'mxfp8-duplicate-scales/model-00001-of-00002.safetensors': safetensorsWithShapedTensors({
+        'model.language_model.layers.0.self_attn.q_proj.weight': { dtype: 'U32', shape: [1, 8], byteLen: 32 },
+        'model.language_model.layers.0.self_attn.q_proj.scales': { dtype: 'U8', shape: [1, 1], byteLen: 1 },
+      }),
+      'mxfp8-duplicate-scales/model-00002-of-00002.safetensors': safetensorsWithShapedTensors({
+        'layers.0.self_attn.q_proj.scales': { dtype: 'U8', shape: [1, 1], byteLen: 1 },
+      }),
+
+      // 6. Traditional MLX affine quantized Qwen4 (`U32` `.weight` + `BF16` `.scales` + `BF16` `.biases`) -> accepted.
+      'qwen4-mlx-affine-full/config.json': JSON.stringify({
+        ...qwen4MoeBase,
+        quantization: { bits: 4, group_size: 64, mode: 'affine' },
+      }),
+      'qwen4-mlx-affine-full/model.safetensors': safetensorsWithShapedTensors({
+        'model.language_model.layers.0.self_attn.q_proj.weight': { dtype: 'U32', shape: [4, 8], byteLen: 128 },
+        'model.language_model.layers.0.self_attn.q_proj.scales': { dtype: 'BF16', shape: [4, 1], byteLen: 8 },
+        'model.language_model.layers.0.self_attn.q_proj.biases': { dtype: 'BF16', shape: [4, 1], byteLen: 8 },
+      }),
+
+      // 6b. Traditional MLX affine quantized Qwen4 even without explicit `quantization` config -> accepted via `BF16` `.scales`.
+      'qwen4-mlx-affine-no-config-block/config.json': JSON.stringify(qwen4MoeBase),
+      'qwen4-mlx-affine-no-config-block/model.safetensors': safetensorsWithShapedTensors({
+        'model.language_model.layers.0.self_attn.q_proj.weight': { dtype: 'U32', shape: [4, 8], byteLen: 128 },
+        'model.language_model.layers.0.self_attn.q_proj.scales': { dtype: 'BF16', shape: [4, 1], byteLen: 8 },
+        'model.language_model.layers.0.self_attn.q_proj.biases': { dtype: 'BF16', shape: [4, 1], byteLen: 8 },
+      }),
+    });
+
+    const failures: string[] = [];
+    const found = await discoverLocalChatModels(dir, { onEntryFailure: (_e, path) => failures.push(path) });
+    expect(failures).toEqual([]);
+    expect(found.map((m) => [m.name, m.modelType, m.format, relative(dir, m.path)])).toEqual([
+      [
+        'Qwen4-ConfiglessOrphan-UD-Q4_K_XL',
+        'qwen4_exp',
+        'gguf',
+        join('mxfp8-configless-orphan', 'UD-Q4_K_XL', 'Qwen4-ConfiglessOrphan-UD-Q4_K_XL.gguf'),
+      ],
+      [
+        'Qwen4-Orphan-UD-Q4_K_XL',
+        'qwen4_exp',
+        'gguf',
+        join('mxfp8-orphan-scales-with-gguf', 'Qwen4-Orphan-UD-Q4_K_XL.gguf'),
+      ],
+      ['mxfp8-cross-shard', 'qwen4_exp', 'mlx', 'mxfp8-cross-shard'],
+      ['mxfp8-same-shard', 'qwen4_exp', 'mlx', 'mxfp8-same-shard'],
+      ['qwen4-mlx-affine-full', 'qwen4_exp', 'mlx', 'qwen4-mlx-affine-full'],
+      ['qwen4-mlx-affine-no-config-block', 'qwen4_exp', 'mlx', 'qwen4-mlx-affine-no-config-block'],
+    ]);
   });
 });
