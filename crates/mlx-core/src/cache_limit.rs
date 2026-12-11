@@ -190,6 +190,9 @@ const MIN_FREELIST_BYTES: u64 = GIB;
 #[doc(hidden)]
 pub const MIN_FREELIST_BYTES: u64 = GIB;
 
+/// Minimum steady-state Metal freelist cap on small-RAM hosts (`wired < 16 GiB`).
+const SMALL_METAL_MIN_FREELIST_BYTES: u64 = 128 << 20;
+
 /// Live physical-bytes reader attached to a registered paged pool entry.
 ///
 /// Returns `Some(resident_bytes)` while the backing pool is alive, or `None`
@@ -1255,12 +1258,19 @@ pub fn compute_cache_limit(weights: u64, pool_bytes: u64, wired: u64) -> u64 {
 /// Steady-state working-set ceiling for the automatic Metal free-buffer
 /// cache policy when `MLX_CACHE_LIMIT_GB` is not explicitly set.
 ///
-/// Scales as `wired / 16` clamped to `[MIN_FREELIST_BYTES (1 GiB), 4 GiB]`,
-/// preventing large unified-memory Macs from retaining tens of GiB of stale
+/// - `wired == 0` → [`MIN_FREELIST_BYTES`] (1 GiB).
+/// - `wired > 0` → `(wired / 16).clamp(128 MiB, 4 GiB)`.
+///
+/// For `wired >= 16 GiB` (24–512 GB Macs) this evaluates to the `[1 GiB, 4 GiB]`
+/// band, preventing large unified-memory Macs from retaining tens of GiB of stale
 /// recycled buffers while preserving enough warm capacity for decode/prefill
-/// reuse. Tight-fit budgets below `steady_cap` are never raised.
+/// reuse. Below `16 GiB` (7–16 GB small-RAM Metal hosts) it scales down smoothly
+/// to 128 MiB. Tight-fit budgets below `steady_cap` are never raised.
 pub fn metal_steady_cache_cap(wired: u64) -> u64 {
-    (wired / 16).clamp(MIN_FREELIST_BYTES, 4 * GIB)
+    if wired == 0 {
+        return MIN_FREELIST_BYTES;
+    }
+    (wired / 16).clamp(SMALL_METAL_MIN_FREELIST_BYTES, 4 * GIB)
 }
 
 /// Compute the freelist cap from total weight bytes, private pool bytes,
@@ -1270,14 +1280,17 @@ pub fn metal_steady_cache_cap(wired: u64) -> u64 {
 /// Contract:
 ///   - `wired == 0` → assume non-Metal or failed query, fall back to
 ///     `max(weights * 3/2 - pool_bytes, 1 GiB)`.
-///   - `weights + pool_bytes + overhead + headroom >= wired` → return
-///     [`MIN_FREELIST_BYTES`] (tight-fit floor).
+///   - `weights + pool_bytes + overhead + headroom >= wired` → `budget_cap`
+///     hits [`MIN_FREELIST_BYTES`] (1 GiB tight-fit floor).
 ///   - otherwise → `budget_cap = max(wired - reserved, MIN_FREELIST_BYTES)`.
 ///   - On Metal hosts (`crate::accelerator::host_has_metal()`), cap
-///     `budget_cap` downward by [`metal_steady_cache_cap`]
-///     (`(wired / 16).clamp(1 GiB, 4 GiB)`). This never raises a tight-fit
-///     `budget_cap`, leaves CPU-only and CUDA hosts untouched, and is bypassed
-///     by explicit `MLX_CACHE_LIMIT_GB`.
+///     `budget_cap` downward by [`metal_steady_cache_cap`] (`wired == 0` →
+///     `1 GiB`, `wired > 0` → `(wired / 16).clamp(128 MiB, 4 GiB)`). For
+///     `wired >= 16 GiB` this stays in `[1 GiB, 4 GiB]`; on small-RAM Metal
+///     hosts (`wired < 16 GiB`) it caps tight-fit budgets smoothly below
+///     `1 GiB` down to `128 MiB`. It never raises a tight-fit `budget_cap`,
+///     leaves CPU-only and CUDA hosts untouched, and is bypassed by explicit
+///     `MLX_CACHE_LIMIT_GB`.
 fn compute_cache_limit_with_headroom(
     weights: u64,
     pool_bytes: u64,

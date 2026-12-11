@@ -11450,6 +11450,10 @@ impl PagedKVCacheAdapter {
         Ok(self.layer_kv_pool.total_bytes())
     }
 
+    pub(crate) fn prefault_metal_planes(&self) -> Result<(), String> {
+        self.layer_kv_pool.prefault_metal_planes()
+    }
+
     /// Actual physically resident bytes currently mapped across the pool's
     /// planes (equals `pool_allocated_bytes()` for non-VMM pools; reflects
     /// live `gran_min`-rounded VMM physical mappings for CUDA VMM pools).
