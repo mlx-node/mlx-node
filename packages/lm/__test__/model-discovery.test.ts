@@ -2377,7 +2377,7 @@ describe('discoverLocalChatModels — per-checkpoint Qwen3.5/3.6 vs Qwen3.8 reas
     expect(failures).toEqual([]);
     expect(found.map((m) => [m.name, m.modelType, m.format, m.variant, m.supportsImages])).toEqual([
       ['qwen4-35b-a3b-nvfp4', 'qwen4_exp', 'mlx', 'NVFP4', true],
-      ['qwen4-35b-a3b-nvfp4-mxfp8', 'qwen4_exp', 'mlx', 'MXFP8', true],
+      ['qwen4-35b-a3b-nvfp4-mxfp8', 'qwen4_exp', 'mlx', 'NVFP4-MXFP8', true],
       ['qwen4-35b-a3b-pure-nvfp4', 'qwen4_exp', 'mlx', 'NVFP4', true],
     ]);
 

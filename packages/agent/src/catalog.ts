@@ -231,17 +231,18 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
         minGpuMemoryGb: 32,
       },
       {
-        // Windows/Linux CUDA (ModelOpt NVFP4): NVFP4 routed experts, BF16 dense
-        // projections/vision/MTP, and FP8 PLE Engram shards streamed from SSD.
-        // The default filter takes every safetensors, json, and jinja file
-        // (including `tokenizer-compat/tokenizer.json` and `chat_template.jinja`).
-        // Promoted to the default build on unified-memory CUDA (DGX Spark / RTX Spark).
-        id: 'NVFP4',
-        hfRepo: 'RadixArk/Qwen4-35B-A3B-NVFP4',
-        sizeGb: 46.9,
-        source: 'RadixArk ModelOpt NVFP4',
+        // Windows/Linux CUDA (MXFP8 dense + ModelOpt NVFP4): NVFP4 routed
+        // experts, MXFP8 dense projections, BF16 vision/MTP, and FP8 PLE Engram
+        // shards streamed from SSD. The default filter takes every safetensors,
+        // json, and jinja file (including `tokenizer-compat/tokenizer.json` and
+        // `chat_template.jinja`). Promoted to the default build on
+        // unified-memory CUDA (DGX Spark / RTX Spark).
+        id: 'NVFP4-MXFP8',
+        hfRepo: 'Brooooooklyn/Qwen4-35B-A3B-NVFP4-MXFP8',
+        sizeGb: 45.1,
+        source: 'Brooooooklyn MXFP8 + ModelOpt NVFP4',
         note: 'Recommended on Spark',
-        included: 'Vision and MTP included · FP8 Engram streams from SSD',
+        included: 'MXFP8 dense + NVFP4 experts · Vision and MTP included · FP8 Engram streams from SSD',
         platforms: ['win32', 'linux'],
         minGpuMemoryGb: 32,
         preferOnUnifiedCuda: true,

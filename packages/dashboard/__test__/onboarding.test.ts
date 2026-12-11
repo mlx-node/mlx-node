@@ -184,7 +184,7 @@ describe('first model onboarding', () => {
     ['linux', 128],
     ['win32', 102],
   ] as const)(
-    'offers Qwen4-35B-A3B as default (NVFP4 on Spark, UD-Q6_K at >=64 GiB / UD-Q4_K_XL at 32-63 GiB on discrete CUDA) and promotes Inkling-2-Mini on CPU-only %s (%i GiB CUDA) hosts during onboarding',
+    'offers Qwen4-35B-A3B as default (NVFP4-MXFP8 on Spark, UD-Q6_K at >=64 GiB / UD-Q4_K_XL at 32-63 GiB on discrete CUDA) and promotes Inkling-2-Mini on CPU-only %s (%i GiB CUDA) hosts during onboarding',
     async (platform, gpuGib) => {
       const spark = routes(`/test/spark-${platform}`);
       const platformItems = catalogItemsFor(platform);
@@ -205,8 +205,8 @@ describe('first model onboarding', () => {
       const sparkChecked = page.container.querySelector<HTMLInputElement>('input:checked');
       expect(sparkChecked?.value).toBe('Qwen4-35B-A3B');
       expect(sparkChecked?.closest('label')?.textContent).toContain('Recommended');
-      expect(page.text()).toContain('Build NVFP4. More builds are on the Models page.');
-      expect(page.text()).toContain('About 46.9 GB to download.');
+      expect(page.text()).toContain('Build NVFP4-MXFP8. More builds are on the Models page.');
+      expect(page.text()).toContain('About 45.1 GB to download.');
 
       page.unmount();
       page = undefined;
