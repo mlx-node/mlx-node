@@ -9,6 +9,8 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(any(unix, windows))]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use napi::{Error, Result};
@@ -1146,7 +1148,6 @@ impl MappedFile {
     }
 
     #[inline]
-    #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.len
@@ -1265,6 +1266,7 @@ mod win_mmap {
 
     const PAGE_READONLY: u32 = 0x02;
     const FILE_MAP_READ: u32 = 0x0004;
+    const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
 
     #[repr(C)]
     struct Win32MemoryRangeEntry {
@@ -1295,8 +1297,22 @@ mod win_mmap {
         fn UnmapViewOfFile(lpBaseAddress: *const c_void) -> i32;
         fn CloseHandle(hObject: *mut c_void) -> i32;
         fn GetCurrentProcess() -> *mut c_void;
+        fn GetCurrentThread() -> *mut c_void;
+        fn SetThreadPriority(hThread: *mut c_void, nPriority: i32) -> i32;
         fn GetModuleHandleA(lpModuleName: *const u8) -> *mut c_void;
         fn GetProcAddress(hModule: *mut c_void, lpProcName: *const u8) -> *const c_void;
+    }
+
+    /// Lower the current thread's CPU, I/O, and memory priority to Win32
+    /// background mode (`THREAD_MODE_BACKGROUND_BEGIN`) so speculative
+    /// background pre-warm yields to foreground demand page faults.
+    pub(super) fn enter_background_io_priority() {
+        // SAFETY: `GetCurrentThread` returns a valid pseudo-handle and
+        // `SetThreadPriority` with `THREAD_MODE_BACKGROUND_BEGIN` is safe on
+        // the calling thread; failure is non-fatal and ignored.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+        }
     }
 
     fn prefetch_virtual_memory_fn() -> Option<PrefetchVirtualMemoryFn> {
@@ -1363,7 +1379,6 @@ mod win_mmap {
         }
 
         #[inline]
-        #[cfg_attr(not(test), allow(dead_code))]
         #[allow(clippy::len_without_is_empty)]
         pub fn len(&self) -> usize {
             self.len
@@ -1444,6 +1459,181 @@ mod win_mmap {
 
 #[cfg(windows)]
 pub use win_mmap::MappedFile;
+
+/// Minimum total `mmap`-backed safetensors PLE byte size (`64 MiB`) before
+/// spawning a background sequential pre-warm thread (skips tiny unit-test
+/// fixtures unless explicitly tested via helper functions).
+pub const SAFE_PLE_WARM_MIN_BYTES: u64 = 64 << 20;
+
+/// Sequential chunk size issued per `advise_willneed` call by the background
+/// safetensors PLE pre-warmer: `64 MiB` on Windows (`PrefetchVirtualMemory`
+/// prefetches the full range) and `128 KiB` on Unix/Linux (stays within
+/// Linux's default `read_ahead_kb` / `bdi->io_pages` cap so pages inside each
+/// stride are not silently skipped by `MADV_WILLNEED`).
+#[cfg(windows)]
+pub const SAFE_PLE_WARM_CHUNK_BYTES: usize = 64 << 20;
+#[cfg(not(windows))]
+pub const SAFE_PLE_WARM_CHUNK_BYTES: usize = 128 << 10;
+
+/// Minimum host physical RAM (`96 GiB`) required for automatic background
+/// sequential pre-warm of `mmap`-backed safetensors PLE shards.
+pub const SAFE_PLE_WARM_MIN_PHYSICAL_BYTES: u64 = 96u64 << 30;
+
+/// Minimum available RAM headroom (`24 GiB`) that must remain *above* the
+/// safetensors PLE bytes before automatic background pre-warm activates.
+pub const SAFE_PLE_WARM_SAFETY_MARGIN_BYTES: u64 = 24u64 << 30;
+
+/// Parse an optional `MLX_QWEN4_PLE_WARM` value:
+/// - `"1" | "true" | "yes" | "on"` (ASCII case-insensitive) -> `Some(true)`
+/// - `"0" | "false" | "no" | "off"` (ASCII case-insensitive) -> `Some(false)`
+/// - `None` / empty / `"auto"` / unrecognized -> `None` (automatic policy)
+#[inline]
+pub fn parse_ple_warm_env(value: Option<&str>) -> Option<bool> {
+    let raw = value?.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    if raw == "1"
+        || raw.eq_ignore_ascii_case("true")
+        || raw.eq_ignore_ascii_case("yes")
+        || raw.eq_ignore_ascii_case("on")
+    {
+        Some(true)
+    } else if raw == "0"
+        || raw.eq_ignore_ascii_case("false")
+        || raw.eq_ignore_ascii_case("no")
+        || raw.eq_ignore_ascii_case("off")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Resolve explicit background safetensors PLE pre-warm override from
+/// `MLX_QWEN4_PLE_WARM`.
+pub fn safe_ple_warm_env_override() -> Option<bool> {
+    let val = std::env::var("MLX_QWEN4_PLE_WARM").ok();
+    parse_ple_warm_env(val.as_deref())
+}
+
+/// Decide whether to spawn background sequential pre-warm for `mmap`-backed
+/// safetensors PLE shards totaling `ple_total_bytes`:
+/// - `ple_total_bytes < 64 MiB`: always `false` (tiny fixtures never spawn).
+/// - `Some(false)`: disabled by user (`MLX_QWEN4_PLE_WARM=0`).
+/// - `Some(true)`: forced by user (`MLX_QWEN4_PLE_WARM=1`).
+/// - `None` (auto): enabled only on `>= 96 GiB` hosts with `>= ple_total_bytes + 24 GiB`
+///   available RAM.
+#[inline]
+pub const fn should_prewarm_safe_ple(
+    env_override: Option<bool>,
+    phys_bytes: u64,
+    avail_bytes: u64,
+    ple_total_bytes: u64,
+) -> bool {
+    if ple_total_bytes < SAFE_PLE_WARM_MIN_BYTES {
+        return false;
+    }
+    match env_override {
+        Some(false) => false,
+        Some(true) => true,
+        None => {
+            phys_bytes >= SAFE_PLE_WARM_MIN_PHYSICAL_BYTES
+                && avail_bytes
+                    >= ple_total_bytes.saturating_add(SAFE_PLE_WARM_SAFETY_MARGIN_BYTES)
+        }
+    }
+}
+
+/// Coalesce overlapping or byte-contiguous `[start, end)` spans in ascending order.
+pub fn coalesce_byte_spans(mut spans: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    spans.retain(|&(start, end)| start < end);
+    if spans.is_empty() {
+        return spans;
+    }
+    spans.sort_unstable_by_key(|&(start, end)| (start, end));
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        if let Some((_, prev_end)) = merged.last_mut()
+            && start <= *prev_end
+        {
+            *prev_end = (*prev_end).max(end);
+            continue;
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+/// Step through coalesced `(mapped, start, end)` spans in sequential
+/// `chunk_bytes` chunks, invoking `advise` on each chunk and aborting
+/// immediately once `cancel` is set. Returns `(warmed_bytes, cancelled)`.
+#[cfg(any(unix, windows))]
+pub fn run_safe_ple_prewarm_with(
+    spans: Vec<(Arc<MappedFile>, u64, u64)>,
+    chunk_bytes: usize,
+    cancel: &AtomicBool,
+    mut advise: impl FnMut(&MappedFile, u64, usize),
+) -> (u64, bool) {
+    let chunk_bytes = chunk_bytes.max(1) as u64;
+    let mut warmed_bytes = 0u64;
+    for (mapped, start, end) in spans {
+        let mut off = start;
+        while off < end {
+            if cancel.load(Ordering::Acquire) {
+                return (warmed_bytes, true);
+            }
+            let len = (end - off).min(chunk_bytes) as usize;
+            advise(&mapped, off, len);
+            warmed_bytes = warmed_bytes.saturating_add(len as u64);
+            off = off.saturating_add(len as u64);
+        }
+    }
+    (warmed_bytes, false)
+}
+
+/// Step through coalesced `(mapped, start, end)` spans in sequential
+/// `chunk_bytes` chunks calling `MappedFile::advise_willneed`, aborting
+/// immediately once `cancel` is set. Never compiled on macOS where
+/// `MADV_WILLNEED` blocks synchronously.
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+pub fn run_safe_ple_prewarm(
+    spans: Vec<(Arc<MappedFile>, u64, u64)>,
+    chunk_bytes: usize,
+    cancel: &AtomicBool,
+) -> (u64, bool) {
+    run_safe_ple_prewarm_with(spans, chunk_bytes, cancel, |mapped, off, len| {
+        mapped.advise_willneed(&[(off, len)]);
+    })
+}
+
+/// RAII cancellation flag embedded in [`Store`] so dropping the store stops any
+/// in-flight background safetensors PLE pre-warm thread before its next chunk
+/// without blocking `Drop` or preventing partial field moves out of [`Store`].
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+struct PleWarmCancelGuard(Arc<AtomicBool>);
+
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+impl PleWarmCancelGuard {
+    fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    fn token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.0)
+    }
+
+    fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+impl Drop for PleWarmCancelGuard {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
 
 /// Bound safetensors shard descriptor retained from `index_safe` so NVFP4 bulk
 /// reads stay pinned to the exact indexed file generation.
@@ -1562,6 +1752,10 @@ pub struct Store {
     pub expert_fills: HashMap<(usize, u32), u32>,
     /// One open descriptor per checkpoint file; row reads `pread` through it.
     files: HashMap<PathBuf, Arc<File>>,
+    /// Cancellation guard for any background safetensors PLE sequential pre-warm
+    /// thread; declared before `mapped_files` so drop cancels pre-warming first.
+    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+    ple_warm_cancel: PleWarmCancelGuard,
     /// Read-only `mmap` handles for shard file(s) containing demand-fetched PLE
     /// tables (`per_layer_token_embd.weight` on Unix, safetensors
     /// `.ple_embedding.ngram_embedding.*` on Unix/Windows) for zero-syscall row gathers.
@@ -2040,6 +2234,8 @@ impl Store {
             layer_leases: HashMap::new(),
             expert_fills: HashMap::new(),
             files: HashMap::new(),
+            #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+            ple_warm_cancel: PleWarmCancelGuard::new(),
             #[cfg(any(unix, windows))]
             mapped_files: self.mapped_files.clone(),
             #[cfg(any(unix, windows))]
@@ -2745,6 +2941,143 @@ impl Store {
         self.ple_files_mapped = true;
     }
 
+    /// Collect and coalesce contiguous `[start, end)` byte spans per physical
+    /// `mmap`-backed safetensors file for all demand-fetched PLE n-gram weight
+    /// tensors (`*.ple_embedding.ngram_embedding.*.weight`), excluding non-PLE
+    /// tensors and scalar scales. Returns `(coalesced_spans, total_bytes)`.
+    #[cfg(any(unix, windows))]
+    pub fn safe_ple_prewarm_spans(&self) -> (Vec<(Arc<MappedFile>, u64, u64)>, u64) {
+        let mut by_path: std::collections::BTreeMap<&Path, Vec<(u64, u64)>> =
+            std::collections::BTreeMap::new();
+        for (name, tensor) in &self.tensors {
+            if !name.contains(".ple_embedding.ngram_embedding.")
+                || !name.ends_with(".weight")
+                || self.banks.contains_key(name)
+                || tensor.path.as_os_str().is_empty()
+            {
+                continue;
+            }
+            let is_safe_ple_encoding = matches!(tensor.encoding, Encoding::SafeFp8E4M3(_))
+                || matches!(
+                    &tensor.encoding,
+                    Encoding::Safe(dt) if matches!(dt.as_str(), "F8_E4M3" | "BF16" | "F16")
+                );
+            if !is_safe_ple_encoding {
+                continue;
+            }
+            let Some(mapped) = self.mapped_files.get(&tensor.path) else {
+                continue;
+            };
+            let len = tensor
+                .rows()
+                .ok()
+                .zip(tensor.row_bytes().ok())
+                .and_then(|(r, rb)| (r as u64).checked_mul(rb))
+                .unwrap_or(0);
+            if len == 0 {
+                continue;
+            }
+            let max_end = mapped.len() as u64;
+            let start = tensor.offset.min(max_end);
+            let end = tensor.offset.saturating_add(len).min(max_end);
+            if start < end {
+                by_path
+                    .entry(tensor.path.as_path())
+                    .or_default()
+                    .push((start, end));
+            }
+        }
+        let mut out: Vec<(Arc<MappedFile>, u64, u64)> = Vec::new();
+        let mut total_bytes = 0u64;
+        for (path, spans) in by_path {
+            let Some(mapped) = self.mapped_files.get(path) else {
+                continue;
+            };
+            for (start, end) in coalesce_byte_spans(spans) {
+                total_bytes = total_bytes.saturating_add(end - start);
+                out.push((Arc::clone(mapped), start, end));
+            }
+        }
+        (out, total_bytes)
+    }
+
+    /// Spawn a cancelable background thread to sequentially pre-warm
+    /// `mmap`-backed safetensors PLE shards in [`SAFE_PLE_WARM_CHUNK_BYTES`]
+    /// chunks into clean OS page-cache / Standby RAM on high-RAM hosts
+    /// (`>= 96 GiB` physical and `>= ple_total_bytes + 24 GiB` available, or
+    /// `MLX_QWEN4_PLE_WARM=1`). Called after load admission, weight loading,
+    /// and KV pool setup succeed so rejected loads submit zero I/O and warmup
+    /// never competes with initial weight loading.
+    pub(super) fn maybe_start_safe_ple_prewarm(&self) {
+        #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
+        {
+            return;
+        }
+        #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+        {
+            if self.gguf {
+                return;
+            }
+            let (spans, total_bytes) = self.safe_ple_prewarm_spans();
+            if total_bytes < SAFE_PLE_WARM_MIN_BYTES || spans.is_empty() {
+                return;
+            }
+            let env_override = safe_ple_warm_env_override();
+            let (phys_bytes, avail_bytes) = match super::memory::host_memory() {
+                Ok(hm) => (hm.physical, hm.available()),
+                Err(error) => {
+                    if env_override.is_none() {
+                        tracing::debug!(
+                            target: "mlx_core::qwen4_exp",
+                            error = %error.reason,
+                            "Skipping automatic safetensors PLE pre-warm: post-admission host_memory() failed"
+                        );
+                    }
+                    (0, 0)
+                }
+            };
+            if !should_prewarm_safe_ple(env_override, phys_bytes, avail_bytes, total_bytes) {
+                return;
+            }
+            let cancel = self.ple_warm_cancel.token();
+            let total_gib = total_bytes as f64 / (1u64 << 30) as f64;
+            let span_count = spans.len();
+            tracing::debug!(
+                target: "mlx_core::qwen4_exp",
+                spans = span_count,
+                total_gib = format_args!("{total_gib:.2}"),
+                phys_gib = format_args!("{:.2}", phys_bytes as f64 / (1u64 << 30) as f64),
+                avail_gib = format_args!("{:.2}", avail_bytes as f64 / (1u64 << 30) as f64),
+                "Starting background sequential pre-warm of mmap safetensors PLE shards"
+            );
+            let spawned = std::thread::Builder::new()
+                .name("qwen4-ple-warm".to_string())
+                .spawn(move || {
+                    #[cfg(windows)]
+                    win_mmap::enter_background_io_priority();
+                    let started = std::time::Instant::now();
+                    let (requested_bytes, cancelled) =
+                        run_safe_ple_prewarm(spans, SAFE_PLE_WARM_CHUNK_BYTES, &cancel);
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    let requested_gib = requested_bytes as f64 / (1u64 << 30) as f64;
+                    tracing::debug!(
+                        target: "mlx_core::qwen4_exp",
+                        elapsed_ms,
+                        requested_gib = format_args!("{requested_gib:.2}"),
+                        cancelled,
+                        "Background sequential pre-warm of mmap safetensors PLE shards finished"
+                    );
+                });
+            if let Err(error) = spawned {
+                tracing::debug!(
+                    target: "mlx_core::qwen4_exp",
+                    %error,
+                    "Failed to spawn qwen4-ple-warm background thread"
+                );
+            }
+        }
+    }
+
     /// True when every PLE table in this store is served directly via
     /// `PlePool` / `mmap` (inline Unix `IQ4_NL` / `Q8_0` `per_layer_token_embd.weight`
     /// or Unix/Windows `mmap`-backed FP8/BF16/F16 `.ple_embedding.ngram_embedding.*`
@@ -2815,6 +3148,8 @@ impl Store {
 
     #[cfg(all(any(test, feature = "test-hooks"), any(unix, windows)))]
     pub fn clear_mapped_files_for_test(&mut self) {
+        #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+        self.ple_warm_cancel.cancel();
         self.mapped_files.clear();
     }
 
@@ -2930,6 +3265,8 @@ impl Store {
             #[cfg(any(test, feature = "test-hooks"))]
             expert_fills: HashMap::new(),
             files: HashMap::new(),
+            #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+            ple_warm_cancel: PleWarmCancelGuard::new(),
             #[cfg(any(unix, windows))]
             mapped_files: HashMap::new(),
             #[cfg(any(unix, windows))]

@@ -383,6 +383,8 @@ struct SafeShardPlan {
 struct SafePleJob {
     shards: Vec<SafeShardPlan>,
     plan: Vec<(u16, u32)>,
+    #[cfg(windows)]
+    prefetch_claimed: AtomicBool,
     width: usize,
     chunk_rows: usize,
     total_chunks: usize,
@@ -439,6 +441,97 @@ impl Drop for SafeChunkDoneGuard<'_> {
             drop(done);
             self.job.done_cv.notify_all();
         }
+    }
+}
+
+/// Minimum row count in a [`SafePleJob`] before issuing batched Windows
+/// `PrefetchVirtualMemory` hints (avoids syscall overhead on tiny batches).
+#[cfg(windows)]
+const SAFE_PLE_WINDOWS_PREFETCH_MIN_ROWS: usize = 256;
+
+/// Sort `(offset, len)` byte ranges ascending and merge overlapping,
+/// byte-adjacent, or same/adjacent-4KiB-page ranges into minimal
+/// `PrefetchVirtualMemory` spans without pulling in unrequested 4 KiB pages.
+#[cfg(any(windows, test, feature = "test-hooks"))]
+pub fn coalesce_4k_page_ranges(mut ranges: Vec<(u64, usize)>) -> Vec<(u64, usize)> {
+    ranges.retain(|&(_, len)| len > 0);
+    if ranges.is_empty() {
+        return ranges;
+    }
+    ranges.sort_unstable_by_key(|&(off, _)| off);
+    let mut merged: Vec<(u64, usize)> = Vec::with_capacity(ranges.len());
+    for (off, len) in ranges {
+        if let Some((prev_off, prev_len)) = merged.last_mut() {
+            let prev_end = prev_off.saturating_add(*prev_len as u64);
+            let next_end = off.saturating_add(len as u64);
+            let prev_last_page = prev_end.saturating_sub(1) >> 12;
+            let next_first_page = off >> 12;
+            if next_first_page <= prev_last_page.saturating_add(1) {
+                let new_end = prev_end.max(next_end);
+                if let Ok(new_len) = usize::try_from(new_end - *prev_off) {
+                    *prev_len = new_len;
+                    continue;
+                }
+            }
+        }
+        merged.push((off, len));
+    }
+    merged
+}
+
+#[cfg(windows)]
+#[inline]
+fn safe_ple_prefetch_should_stop(job: &SafePleJob) -> bool {
+    job.aborted.load(Ordering::Acquire)
+        || job.next_chunk.load(Ordering::Relaxed) >= job.total_chunks
+}
+
+/// Issue one batched Win32 `PrefetchVirtualMemory` call per unique physical
+/// mapped safetensors file inside the claiming worker thread so the model
+/// thread never stalls preparing prefetch groups before Layer 0 launches.
+#[cfg(windows)]
+fn prefetch_safe_ple_job_windows(job: &SafePleJob) {
+    if safe_ple_prefetch_should_stop(job) {
+        return;
+    }
+    let mut file_ptrs: Vec<(usize, usize)> = Vec::new();
+    let mut shard_to_file: Vec<u16> = Vec::with_capacity(job.shards.len());
+    for (s_idx, shard) in job.shards.iter().enumerate() {
+        let ptr = Arc::as_ptr(&shard.mapped) as usize;
+        let f_idx = if let Some(pos) = file_ptrs.iter().position(|&(p, _)| p == ptr) {
+            pos
+        } else {
+            let pos = file_ptrs.len();
+            file_ptrs.push((ptr, s_idx));
+            pos
+        };
+        shard_to_file.push(f_idx as u16);
+    }
+    if file_ptrs.is_empty() || safe_ple_prefetch_should_stop(job) {
+        return;
+    }
+    let avg_per_file = job.plan.len().div_ceil(file_ptrs.len());
+    let mut groups: Vec<Vec<(u64, usize)>> = (0..file_ptrs.len())
+        .map(|_| Vec::with_capacity(avg_per_file))
+        .collect();
+    for &(shard_idx, row_id) in &job.plan {
+        let s_idx = shard_idx as usize;
+        let shard = &job.shards[s_idx];
+        let byte_off = shard.offset + (row_id as u64) * (shard.row_bytes as u64);
+        groups[shard_to_file[s_idx] as usize].push((byte_off, shard.row_bytes));
+    }
+    for ((_, rep_shard_idx), ranges) in file_ptrs.into_iter().zip(groups) {
+        if safe_ple_prefetch_should_stop(job) {
+            break;
+        }
+        if ranges.is_empty() {
+            continue;
+        }
+        let merged = coalesce_4k_page_ranges(ranges);
+        if safe_ple_prefetch_should_stop(job) {
+            break;
+        }
+        job.shards[rep_shard_idx].mapped.advise_willneed(&merged);
     }
 }
 
@@ -696,6 +789,12 @@ fn safe_ple_worker_loop(shared: Arc<SafePoolShared>) {
                 state = shared.cv.wait(state).unwrap_or_else(|e| e.into_inner());
             }
         };
+        #[cfg(windows)]
+        if job.plan.len() >= SAFE_PLE_WINDOWS_PREFETCH_MIN_ROWS
+            && !job.prefetch_claimed.swap(true, Ordering::AcqRel)
+        {
+            prefetch_safe_ple_job_windows(&job);
+        }
         run_safe_ple_job(&job);
     }
 }
@@ -1093,6 +1192,8 @@ impl Store {
         let job = Arc::new(SafePleJob {
             shards: shard_plans,
             plan,
+            #[cfg(windows)]
+            prefetch_claimed: AtomicBool::new(false),
             width,
             chunk_rows,
             total_chunks,

@@ -2364,6 +2364,11 @@ impl Qwen4ExpModel {
                         // host-pinned GGUF PLE table only after load planning,
                         // pool creation, and audit settle.
                         decoder.weights.arm_pinned_ple_pressure_release();
+                        // Start optional background sequential pre-warm of
+                        // mmap-backed safetensors PLE shards on high-RAM hosts
+                        // only after admission, weight loading, and KV pool
+                        // creation succeed.
+                        decoder.weights.maybe_start_safe_ple_prewarm();
                         let lane_env = env_max_lanes();
                         let lane_ceiling = lane_ceiling_for(
                             crate::utils::host::physical_memory(),
