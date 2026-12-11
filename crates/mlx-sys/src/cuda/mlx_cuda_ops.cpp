@@ -2,6 +2,7 @@
 
 #ifdef MLX_NODE_CUDA_ENABLED
 #include <cstddef>
+#include <cstdlib>
 #include <deque>
 #include <functional>
 #include <string>
@@ -9,7 +10,38 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace mlx::core::cu {
+
+namespace {
+
+bool cuda_disk_cache_enabled() {
+  static const bool enabled = []() {
+#if defined(_WIN32)
+    wchar_t buf[16] = {};
+    DWORD len = GetEnvironmentVariableW(L"MLX_CUDA_DISK_CACHE", buf, 16);
+    if (len == 1 && buf[0] == L'0') {
+      return false;
+    }
+    return true;
+#else
+    const char* v = std::getenv("MLX_CUDA_DISK_CACHE");
+    return !(v && v[0] == '0' && v[1] == '\0');
+#endif
+  }();
+  return enabled;
+}
+
+} // namespace
 
 CUfunction jit_kernel(
     Device& device, std::string_view source, std::string_view entry) {
@@ -62,13 +94,23 @@ CUfunction jit_kernel(
         break;
     }
   }
-  const auto module_name = safe_entry + "_" + std::to_string(source_hash) +
-      "_" + std::to_string(device.compute_capability_major()) + "_" +
-      std::to_string(device.compute_capability_minor());
-  auto& module = get_jit_module(device, module_name, [&] {
-    return std::make_tuple(
-        false, std::string(source), std::vector<std::string>{std::string(entry)});
-  });
+  const bool use_disk_cache = cuda_disk_cache_enabled();
+  const auto module_name = use_disk_cache
+      ? (safe_entry + "_" + std::to_string(source_hash) + "_" +
+         jit_cache_signature(device))
+      : (safe_entry + "_" + std::to_string(source_hash) + "_" +
+         std::to_string(device.compute_capability_major()) + "_" +
+         std::to_string(device.compute_capability_minor()));
+  auto& module = get_jit_module(
+      device,
+      module_name,
+      [&] {
+        return std::make_tuple(
+            false,
+            std::string(source),
+            std::vector<std::string>{std::string(entry)});
+      },
+      /*use_disk_cache=*/use_disk_cache);
   CUfunction fn = module.get_kernel(std::string(entry));
   cache.entry_storage.emplace_back(entry);
   const Key stored{

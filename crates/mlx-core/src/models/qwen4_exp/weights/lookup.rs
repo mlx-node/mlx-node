@@ -6,9 +6,17 @@ use super::super::row_fetch::{Fetcher, Job};
 use super::{LookupStats, MAX_READ_BYTES, Store, Weight, array_bytes, err};
 use crate::array::MxArray;
 use napi::Result;
+#[cfg(any(unix, windows))]
+use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
+#[cfg(any(unix, windows))]
+use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+#[cfg(any(unix, windows))]
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+#[cfg(any(unix, windows))]
+use std::sync::{Condvar, Mutex, Weak};
 
 /// Reader threads for token/PLE rows: 17 random 90 B-2.7 KB reads per token.
 /// Direct expert fills yield while these rows are pending.
@@ -311,18 +319,351 @@ pub fn decode_q8_0_row_bf16(src: &[u8], dst: &mut [u16]) {
     }
 }
 
-/// Handle to an in-flight async PLE row lookup started before Layer 0 and
-/// joined at Layer 1 via [`Store::finish_async_ple_lookup`].
-#[cfg(unix)]
-pub struct AsyncPleLookup {
-    handle: super::ple_pool::PleDecodeHandle,
-    rows: usize,
-    width: usize,
+#[derive(Clone)]
+enum SafeRowDecode {
+    Fp8(Arc<[u16; 256]>),
+    Bf16,
+    F16,
 }
 
-#[cfg(not(unix))]
+#[inline]
+fn decode_safe_row(decode: &SafeRowDecode, src: &[u8], dst: &mut [u16]) {
+    match decode {
+        SafeRowDecode::Fp8(lut) => {
+            for (d, &b) in dst.iter_mut().zip(src.iter()) {
+                *d = lut[b as usize];
+            }
+        }
+        SafeRowDecode::Bf16 | SafeRowDecode::F16 => {
+            for (d, chunk) in dst.iter_mut().zip(src.as_chunks::<2>().0.iter()) {
+                *d = u16::from_le_bytes(*chunk);
+            }
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+struct SafeShardPlan {
+    mapped: Arc<super::MappedFile>,
+    offset: u64,
+    row_bytes: usize,
+    decode: SafeRowDecode,
+}
+
+#[cfg(any(unix, windows))]
+struct SafePleJob {
+    shards: Vec<SafeShardPlan>,
+    plan: Vec<(u16, u32)>,
+    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+    prefetch_groups: Mutex<Vec<(usize, Vec<(u64, usize)>)>>,
+    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+    prefetch_claimed: AtomicBool,
+    width: usize,
+    chunk_rows: usize,
+    total_chunks: usize,
+    out_ptr: *mut u16,
+    out_len: usize,
+    out_cap: usize,
+    out_taken: AtomicBool,
+    next_chunk: AtomicUsize,
+    remaining_chunks: AtomicUsize,
+    aborted: AtomicBool,
+    done_mu: Mutex<bool>,
+    done_cv: Condvar,
+}
+
+// SAFETY: `SafePleJob` only shares `out_ptr` across worker threads via disjoint
+// chunk ranges claimed atomically through `next_chunk`; ownership of the buffer
+// is reclaimed either in `SafePleDecodeHandle::join` (after `remaining_chunks == 0`
+// with Acquire ordering) or in `SafePleJob::drop` (when the last `Arc` drops).
+// All other fields (`Arc<MappedFile>`, `Arc<[u16; 256]>`, atomics, `Mutex`, `Condvar`)
+// are `Send + Sync`.
+#[cfg(any(unix, windows))]
+unsafe impl Send for SafePleJob {}
+#[cfg(any(unix, windows))]
+unsafe impl Sync for SafePleJob {}
+
+#[cfg(any(unix, windows))]
+impl Drop for SafePleJob {
+    fn drop(&mut self) {
+        if !self.out_taken.swap(true, Ordering::AcqRel) && !self.out_ptr.is_null() {
+            // SAFETY: Dropping the final `Arc<SafePleJob>` guarantees no worker
+            // or handle retains access to `out_ptr`.
+            unsafe {
+                drop(Vec::from_raw_parts(
+                    self.out_ptr,
+                    self.out_len,
+                    self.out_cap,
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+struct SafeChunkDoneGuard<'a> {
+    job: &'a SafePleJob,
+}
+
+#[cfg(any(unix, windows))]
+impl Drop for SafeChunkDoneGuard<'_> {
+    fn drop(&mut self) {
+        if self.job.remaining_chunks.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let mut done = self.job.done_mu.lock().unwrap_or_else(|e| e.into_inner());
+            *done = true;
+            drop(done);
+            self.job.done_cv.notify_all();
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn run_safe_ple_job(job: &SafePleJob) {
+    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+    if !job.prefetch_claimed.swap(true, Ordering::AcqRel) {
+        let groups = std::mem::take(
+            &mut *job
+                .prefetch_groups
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        for (rep_shard_idx, mut ranges) in groups {
+            if ranges.is_empty() {
+                continue;
+            }
+            ranges.sort_unstable_by_key(|&(off, _)| off);
+            let mut merged: Vec<(u64, usize)> = Vec::with_capacity(ranges.len());
+            for (off, len) in ranges {
+                if let Some((prev_off, prev_len)) = merged.last_mut() {
+                    let prev_end = prev_off.saturating_add(*prev_len as u64);
+                    let next_end = off.saturating_add(len as u64);
+                    if (off >> 12) <= (prev_end.saturating_sub(1) >> 12) {
+                        let new_end = prev_end.max(next_end);
+                        if let Ok(new_len) = usize::try_from(new_end - *prev_off) {
+                            *prev_len = new_len;
+                            continue;
+                        }
+                    }
+                }
+                merged.push((off, len));
+            }
+            job.shards[rep_shard_idx].mapped.advise_willneed(&merged);
+        }
+    }
+
+    let width = job.width;
+    let total_rows = job.plan.len();
+    loop {
+        if job.aborted.load(Ordering::Acquire) {
+            break;
+        }
+        let chunk_idx = job.next_chunk.fetch_add(1, Ordering::Relaxed);
+        if chunk_idx >= job.total_chunks {
+            break;
+        }
+        let _guard = SafeChunkDoneGuard { job };
+        let start_row = chunk_idx * job.chunk_rows;
+        let end_row = (start_row + job.chunk_rows).min(total_rows);
+        // SAFETY: `chunk_idx` is uniquely claimed by this thread via atomic
+        // `fetch_add(1)`, so `[start_row * width .. end_row * width]` is
+        // disjoint from every other chunk's output slice inside `job.out_ptr`.
+        let d_chunk = unsafe {
+            std::slice::from_raw_parts_mut(
+                job.out_ptr.add(start_row * width),
+                (end_row - start_row) * width,
+            )
+        };
+        for (i, &(shard_idx, row_id)) in job.plan[start_row..end_row].iter().enumerate() {
+            let shard = &job.shards[shard_idx as usize];
+            let byte_off = shard.offset + (row_id as u64) * (shard.row_bytes as u64);
+            if let Some(src) = shard.mapped.slice(byte_off, shard.row_bytes) {
+                let dst_off = i * width;
+                decode_safe_row(&shard.decode, src, &mut d_chunk[dst_off..dst_off + width]);
+            }
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+struct SafePleDecodeHandle {
+    job: Option<Arc<SafePleJob>>,
+}
+
+#[cfg(any(unix, windows))]
+impl SafePleDecodeHandle {
+    #[inline]
+    fn is_done(&self) -> bool {
+        self.job
+            .as_ref()
+            .is_none_or(|j| j.remaining_chunks.load(Ordering::Acquire) == 0)
+    }
+
+    fn join(mut self) -> Vec<u16> {
+        let Some(job) = self.job.take() else {
+            return Vec::new();
+        };
+        // Steal any remaining unclaimed chunks on the caller thread so 0-worker
+        // fallback or busy pools never stall waiting on workers.
+        run_safe_ple_job(&job);
+        if job.remaining_chunks.load(Ordering::Acquire) > 0 {
+            let mut done = job.done_mu.lock().unwrap_or_else(|e| e.into_inner());
+            while !*done {
+                done = job.done_cv.wait(done).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        if !job.out_taken.swap(true, Ordering::AcqRel) && !job.out_ptr.is_null() {
+            // SAFETY: `remaining_chunks == 0` with Acquire ordering guarantees
+            // all worker writes have completed and no worker will touch `out_ptr`.
+            unsafe { Vec::from_raw_parts(job.out_ptr, job.out_len, job.out_cap) }
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+impl Drop for SafePleDecodeHandle {
+    fn drop(&mut self) {
+        if let Some(job) = self.job.take() {
+            job.aborted.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+struct SafePoolState {
+    stop: bool,
+    queue: VecDeque<Weak<SafePleJob>>,
+}
+
+#[cfg(any(unix, windows))]
+struct SafePoolShared {
+    state: Mutex<SafePoolState>,
+    cv: Condvar,
+}
+
+/// Persistent worker pool serving parallel `mmap`-backed safetensors PLE
+/// gather/decode across prefills without spawning fresh OS threads per turn.
+#[cfg(any(unix, windows))]
+pub(super) struct SafePlePool {
+    shared: Arc<SafePoolShared>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(any(unix, windows))]
+impl SafePlePool {
+    fn new() -> Self {
+        let worker_count = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8);
+        let shared = Arc::new(SafePoolShared {
+            state: Mutex::new(SafePoolState {
+                stop: false,
+                queue: VecDeque::new(),
+            }),
+            cv: Condvar::new(),
+        });
+        let mut pool = Self {
+            shared: Arc::clone(&shared),
+            workers: Vec::with_capacity(worker_count),
+        };
+        for idx in 0..worker_count {
+            let shared = Arc::clone(&shared);
+            match std::thread::Builder::new()
+                .name(format!("qwen4-safe-ple-{idx}"))
+                .spawn(move || safe_ple_worker_loop(shared))
+            {
+                Ok(handle) => pool.workers.push(handle),
+                Err(_) => break,
+            }
+        }
+        pool
+    }
+
+    #[inline]
+    fn worker_count(&self) -> usize {
+        self.workers.len()
+    }
+
+    fn submit(&self, job: Arc<SafePleJob>) -> SafePleDecodeHandle {
+        if !self.workers.is_empty() {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.stop {
+                state.queue.push_back(Arc::downgrade(&job));
+                drop(state);
+                self.shared.cv.notify_all();
+            }
+        }
+        SafePleDecodeHandle { job: Some(job) }
+    }
+}
+
+#[cfg(any(unix, windows))]
+impl Drop for SafePlePool {
+    fn drop(&mut self) {
+        {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.stop = true;
+            state.queue.clear();
+        }
+        self.shared.cv.notify_all();
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn safe_ple_worker_loop(shared: Arc<SafePoolShared>) {
+    loop {
+        let job = {
+            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if state.stop {
+                    return;
+                }
+                let mut next = None;
+                while let Some(front) = state.queue.front() {
+                    let Some(job) = front.upgrade() else {
+                        state.queue.pop_front();
+                        continue;
+                    };
+                    if job.aborted.load(Ordering::Acquire)
+                        || job.next_chunk.load(Ordering::Relaxed) >= job.total_chunks
+                    {
+                        state.queue.pop_front();
+                    } else {
+                        next = Some(job);
+                        break;
+                    }
+                }
+                if let Some(job) = next {
+                    break job;
+                }
+                state = shared.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        run_safe_ple_job(&job);
+    }
+}
+
+enum AsyncPleLookupInner {
+    #[cfg(unix)]
+    Gguf(super::ple_pool::PleDecodeHandle),
+    #[cfg(any(unix, windows))]
+    SafeMmap(SafePleDecodeHandle),
+    #[cfg(not(any(unix, windows)))]
+    _Never(std::convert::Infallible),
+}
+
+/// Handle to an in-flight async PLE row lookup started before Layer 0 and
+/// joined at Layer 1 via [`Store::finish_async_ple_lookup`].
 pub struct AsyncPleLookup {
-    _never: std::convert::Infallible,
+    inner: AsyncPleLookupInner,
+    rows: usize,
+    width: usize,
+    out_is_f16: bool,
 }
 
 impl AsyncPleLookup {
@@ -330,13 +671,13 @@ impl AsyncPleLookup {
     /// background worker job has finished decoding.
     #[inline]
     pub fn is_done(&self) -> bool {
-        #[cfg(unix)]
-        {
-            self.handle.is_done()
-        }
-        #[cfg(not(unix))]
-        {
-            match self._never {}
+        match &self.inner {
+            #[cfg(unix)]
+            AsyncPleLookupInner::Gguf(handle) => handle.is_done(),
+            #[cfg(any(unix, windows))]
+            AsyncPleLookupInner::SafeMmap(handle) => handle.is_done(),
+            #[cfg(not(any(unix, windows)))]
+            AsyncPleLookupInner::_Never(never) => match *never {},
         }
     }
 }
@@ -623,10 +964,34 @@ impl Store {
         Some(pinned)
     }
 
+    /// True when parallel PLE worker threads are permitted (always `true` in
+    /// production; respects `self.row_readers` in 0-worker unit tests).
+    #[inline]
+    pub(in super::super) fn allows_ple_workers(&self) -> bool {
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        {
+            true
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            self.row_readers
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    fn safe_ple_pool(&mut self) -> Arc<SafePlePool> {
+        if let Some(pool) = &self.safe_ple_pool {
+            return Arc::clone(pool);
+        }
+        let pool = Arc::new(SafePlePool::new());
+        self.safe_ple_pool = Some(Arc::clone(&pool));
+        pool
+    }
+
     /// True when `name` is an `mmap`-backed safetensors PLE n-gram shard
     /// (FP8/BF16/F16, not in `self.banks`) served by single-buffer host gather.
     #[cfg(any(unix, windows))]
-    fn can_direct_mmap_safe_ple(&self, name: &str) -> bool {
+    pub(in super::super) fn can_direct_mmap_safe_ple(&self, name: &str) -> bool {
         !self.banks.contains_key(name)
             && name.contains(".ple_embedding.ngram_embedding.")
             && self.tensors.get(name).is_some_and(|d| {
@@ -641,8 +1006,226 @@ impl Store {
 
     #[cfg(not(any(unix, windows)))]
     #[inline]
-    fn can_direct_mmap_safe_ple(&self, _name: &str) -> bool {
+    pub(in super::super) fn can_direct_mmap_safe_ple(&self, _name: &str) -> bool {
         false
+    }
+
+    #[cfg(any(unix, windows))]
+    #[allow(clippy::type_complexity)]
+    fn prepare_safe_mmap_ple_job(
+        &mut self,
+        shards: &[(&str, &[(usize, usize)])],
+        total_rows: usize,
+    ) -> Result<Option<(Arc<SafePlePool>, Arc<SafePleJob>, u64, usize, bool)>> {
+        if total_rows == 0
+            || shards.is_empty()
+            || !self.allows_ple_workers()
+            || shards.len() >= u16::MAX as usize
+        {
+            return Ok(None);
+        }
+
+        let mut width: Option<usize> = None;
+        let mut out_is_f16: Option<bool> = None;
+        let mut assigned_rows = 0usize;
+        let mut total_bytes = 0u64;
+        let mut shard_plans: Vec<SafeShardPlan> = Vec::with_capacity(shards.len());
+        let mut plan: Vec<(u16, u32)> = vec![(u16::MAX, 0); total_rows];
+        #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+        let mut prefetch_groups: Vec<(usize, usize, Vec<(u64, usize)>)> = Vec::new();
+
+        for &(name, pairs) in shards {
+            if pairs.is_empty() {
+                continue;
+            }
+            if self.banks.contains_key(name) {
+                return Ok(None);
+            }
+            let d = self.descriptor(name)?;
+            if d.path.as_os_str().is_empty() {
+                return Ok(None);
+            }
+            let Some(mapped) = self.mapped_files.get(&d.path).cloned() else {
+                return Ok(None);
+            };
+            let (decode, is_f16, elem_bytes) = match &d.encoding {
+                super::Encoding::SafeFp8E4M3(lut) => {
+                    (SafeRowDecode::Fp8(Arc::clone(lut)), false, 1usize)
+                }
+                super::Encoding::Safe(dt) if dt == "F8_E4M3" => (
+                    SafeRowDecode::Fp8(Arc::clone(super::default_fp8_bf16_lut())),
+                    false,
+                    1usize,
+                ),
+                super::Encoding::Safe(dt) if dt == "BF16" => (SafeRowDecode::Bf16, false, 2usize),
+                super::Encoding::Safe(dt) if dt == "F16" => (SafeRowDecode::F16, true, 2usize),
+                _ => return Ok(None),
+            };
+            let w = d.width()?;
+            let shard_rows = d.rows()?;
+            let row_bytes = d.row_bytes()? as usize;
+            if row_bytes == 0 || row_bytes != w.saturating_mul(elem_bytes) {
+                return Ok(None);
+            }
+            if let Some(prev_w) = width {
+                if prev_w != w {
+                    return Ok(None);
+                }
+            } else {
+                width = Some(w);
+            }
+            if let Some(prev_f16) = out_is_f16 {
+                if prev_f16 != is_f16 {
+                    return Ok(None);
+                }
+            } else {
+                out_is_f16 = Some(is_f16);
+            }
+            for &(out_idx, row_id) in pairs {
+                if out_idx >= total_rows || row_id >= shard_rows {
+                    return Err(err("Lookup window exceeds tensor or staging bounds"));
+                }
+            }
+            assigned_rows = assigned_rows
+                .checked_add(pairs.len())
+                .ok_or_else(|| err("Sharded PLE lookup row count overflow"))?;
+
+            let shard_idx = shard_plans.len();
+            let shard_u16 = shard_idx as u16;
+            #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+            let group_ranges = {
+                let ptr_key = Arc::as_ptr(&mapped) as usize;
+                let pos =
+                    if let Some(pos) = prefetch_groups.iter().position(|(p, _, _)| *p == ptr_key) {
+                        pos
+                    } else {
+                        let idx = prefetch_groups.len();
+                        prefetch_groups.push((ptr_key, shard_idx, Vec::with_capacity(pairs.len())));
+                        idx
+                    };
+                &mut prefetch_groups[pos].2
+            };
+
+            let offset = d.offset;
+            for &(out_idx, row_id) in pairs {
+                if plan[out_idx].0 != u16::MAX {
+                    return Ok(None);
+                }
+                let Ok(row_u32) = u32::try_from(row_id) else {
+                    return Ok(None);
+                };
+                let Some(byte_off) = (row_id as u64)
+                    .checked_mul(row_bytes as u64)
+                    .and_then(|rel| offset.checked_add(rel))
+                else {
+                    return Ok(None);
+                };
+                if mapped.slice(byte_off, row_bytes).is_none() {
+                    return Ok(None);
+                }
+                plan[out_idx] = (shard_u16, row_u32);
+                total_bytes = total_bytes.saturating_add(row_bytes as u64);
+                #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+                group_ranges.push((byte_off, row_bytes));
+            }
+
+            shard_plans.push(SafeShardPlan {
+                mapped,
+                offset,
+                row_bytes,
+                decode,
+            });
+        }
+
+        let (Some(width), Some(out_is_f16)) = (width, out_is_f16) else {
+            return Ok(None);
+        };
+        if assigned_rows != total_rows {
+            return Ok(None);
+        }
+        let total_elems = total_rows
+            .checked_mul(width)
+            .ok_or_else(|| err("Sharded PLE lookup output size overflow"))?;
+
+        let pool = self.safe_ple_pool();
+        let workers = pool
+            .worker_count()
+            .max(1)
+            .min(total_rows.div_ceil(64))
+            .max(1);
+        let chunk_rows = total_rows.div_ceil(workers).max(1);
+        let total_chunks = total_rows.div_ceil(chunk_rows);
+
+        let mut out_vec = ManuallyDrop::new(vec![0u16; total_elems]);
+        let (out_ptr, out_len, out_cap) = (out_vec.as_mut_ptr(), out_vec.len(), out_vec.capacity());
+
+        #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+        let prefetch_groups: Vec<(usize, Vec<(u64, usize)>)> = prefetch_groups
+            .into_iter()
+            .map(|(_, rep_idx, ranges)| (rep_idx, ranges))
+            .collect();
+
+        let job = Arc::new(SafePleJob {
+            shards: shard_plans,
+            plan,
+            #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+            prefetch_groups: Mutex::new(prefetch_groups),
+            #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+            prefetch_claimed: AtomicBool::new(false),
+            width,
+            chunk_rows,
+            total_chunks,
+            out_ptr,
+            out_len,
+            out_cap,
+            out_taken: AtomicBool::new(false),
+            next_chunk: AtomicUsize::new(0),
+            remaining_chunks: AtomicUsize::new(total_chunks),
+            aborted: AtomicBool::new(false),
+            done_mu: Mutex::new(false),
+            done_cv: Condvar::new(),
+        });
+
+        Ok(Some((pool, job, total_bytes, width, out_is_f16)))
+    }
+
+    /// Start an async parallel `mmap` gather + FP8/BF16/F16 decode across
+    /// safetensors PLE shards on [`SafePlePool`], returning `Ok(None)` when
+    /// ineligible (GPU-resident, unmapped, unsupported encoding, 0-worker mode,
+    /// or non-Unix/Windows).
+    ///
+    /// Runs pure host CPU mmap reads + LUT decode into `Vec<u16>` on background
+    /// worker threads (zero MLX/GPU calls until [`Self::finish_async_ple_lookup`]
+    /// runs on the model thread).
+    pub fn begin_async_sharded_ple_lookup(
+        &mut self,
+        shards: &[(&str, &[(usize, usize)])],
+        total_rows: usize,
+    ) -> Result<Option<AsyncPleLookup>> {
+        #[cfg(any(unix, windows))]
+        {
+            let Some((pool, job, total_bytes, width, out_is_f16)) =
+                self.prepare_safe_mmap_ple_job(shards, total_rows)?
+            else {
+                return Ok(None);
+            };
+            let handle = pool.submit(job);
+            self.lookup
+                .lookups
+                .fetch_add(total_rows as u64, Ordering::Relaxed);
+            self.count_bytes_read(total_bytes);
+            Ok(Some(AsyncPleLookup {
+                inner: AsyncPleLookupInner::SafeMmap(handle),
+                rows: total_rows,
+                width,
+                out_is_f16,
+            }))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (shards, total_rows);
+            Ok(None)
+        }
     }
 
     /// True when background `Fetcher` row prefetch is unnecessary for `name`
@@ -671,29 +1254,6 @@ impl Store {
     ) -> Result<Option<MxArray>> {
         use crate::utils::gguf_read::ReadAt;
 
-        #[derive(Clone)]
-        enum SafeRowDecode {
-            Fp8(Arc<[u16; 256]>),
-            Bf16,
-            F16,
-        }
-
-        #[inline]
-        fn decode_row(decode: &SafeRowDecode, src: &[u8], dst: &mut [u16]) {
-            match decode {
-                SafeRowDecode::Fp8(lut) => {
-                    for (d, &b) in dst.iter_mut().zip(src.iter()) {
-                        *d = lut[b as usize];
-                    }
-                }
-                SafeRowDecode::Bf16 | SafeRowDecode::F16 => {
-                    for (d, chunk) in dst.iter_mut().zip(src.as_chunks::<2>().0.iter()) {
-                        *d = u16::from_le_bytes(*chunk);
-                    }
-                }
-            }
-        }
-
         struct ShardSpec<'a> {
             name: &'a str,
             pairs: &'a [(usize, usize)],
@@ -705,6 +1265,30 @@ impl Store {
 
         if total_rows == 0 || shards.is_empty() {
             return Ok(None);
+        }
+
+        // Large prefill batches (`total_rows > 256`, e.g. T=4096 -> 65,536 rows
+        // across 128 FP8 shards): when every shard is `mmap`-backed and `out_idx`
+        // forms a disjoint bijection over `0..total_rows`, issue OS page-in hints
+        // (Windows `PrefetchVirtualMemory` / Linux `MADV_WILLNEED`, never macOS
+        // where `MADV_WILLNEED` blocks) and decode in parallel on the persistent
+        // `SafePlePool` with zero per-turn OS thread spawns.
+        #[cfg(any(unix, windows))]
+        if total_rows > 256
+            && let Some((pool, job, total_bytes, width, out_is_f16)) =
+                self.prepare_safe_mmap_ple_job(shards, total_rows)?
+        {
+            let out = pool.submit(job).join();
+            self.lookup
+                .lookups
+                .fetch_add(total_rows as u64, Ordering::Relaxed);
+            self.count_bytes_read(total_bytes);
+            let shape = [total_rows as i64, width as i64];
+            return if out_is_f16 {
+                MxArray::from_float16(&out, &shape).map(Some)
+            } else {
+                MxArray::from_bfloat16(&out, &shape).map(Some)
+            };
         }
 
         let mut width: Option<usize> = None;
@@ -802,220 +1386,41 @@ impl Store {
         let mut mmap_lookups = 0u64;
         #[cfg(any(unix, windows))]
         let mut mmap_bytes = 0u64;
-        #[cfg(any(unix, windows))]
-        let mut parallel_done = false;
 
-        // Large prefill batches (`total_rows > 256`, e.g. T=4096 -> 65,536 rows
-        // across 128 FP8 shards): when every shard is `mmap`-backed and `out_idx`
-        // forms a disjoint bijection over `0..total_rows`, issue OS page-in hints
-        // (Windows `PrefetchVirtualMemory` / Linux `MADV_WILLNEED`, never macOS
-        // where `MADV_WILLNEED` blocks) and decode in parallel into disjoint
-        // `dst.chunks_mut(chunk_rows * width)` slices via `std::thread::scope`.
-        #[cfg(any(unix, windows))]
-        {
-            #[cfg(not(any(test, feature = "test-hooks")))]
-            let allow_workers = true;
-            #[cfg(any(test, feature = "test-hooks"))]
-            let allow_workers = self.row_readers;
-
-            if total_rows > 256 && allow_workers && specs.len() < u16::MAX as usize {
-                let mapped_per_spec: Option<Vec<Arc<super::MappedFile>>> = specs
-                    .iter()
-                    .map(|spec| self.mapped_files.get(&spec.path).cloned())
-                    .collect();
-                if let Some(mapped_per_spec) = mapped_per_spec {
-                    let mut plan: Vec<(u16, u32)> = vec![(u16::MAX, 0); total_rows];
-                    let mut total_bytes = 0u64;
-                    let mut parallel_ok = true;
-                    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
-                    let mut prefetch_groups: Vec<(
-                        usize,
-                        usize,
-                        Vec<(u64, usize)>,
-                    )> = Vec::new();
-
-                    'build_plan: for (spec_idx, (spec, mapped)) in
-                        specs.iter().zip(mapped_per_spec.iter()).enumerate()
-                    {
-                        let spec_u16 = spec_idx as u16;
-                        #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
-                        let group_ranges = {
-                            let ptr_key = Arc::as_ptr(mapped) as usize;
-                            let pos = if let Some(pos) =
-                                prefetch_groups.iter().position(|(p, _, _)| *p == ptr_key)
-                            {
-                                pos
-                            } else {
-                                let idx = prefetch_groups.len();
-                                prefetch_groups.push((
-                                    ptr_key,
-                                    spec_idx,
-                                    Vec::with_capacity(spec.pairs.len()),
-                                ));
-                                idx
-                            };
-                            &mut prefetch_groups[pos].2
-                        };
-                        for &(out_idx, row_id) in spec.pairs {
-                            if plan[out_idx].0 != u16::MAX {
-                                parallel_ok = false;
-                                break 'build_plan;
-                            }
-                            let Ok(row_u32) = u32::try_from(row_id) else {
-                                parallel_ok = false;
-                                break 'build_plan;
-                            };
-                            let Some(byte_off) = (row_id as u64)
-                                .checked_mul(spec.row_bytes as u64)
-                                .and_then(|rel| spec.offset.checked_add(rel))
-                            else {
-                                parallel_ok = false;
-                                break 'build_plan;
-                            };
-                            if mapped.slice(byte_off, spec.row_bytes).is_none() {
-                                parallel_ok = false;
-                                break 'build_plan;
-                            }
-                            plan[out_idx] = (spec_u16, row_u32);
-                            total_bytes = total_bytes.saturating_add(spec.row_bytes as u64);
-                            #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
-                            group_ranges.push((byte_off, spec.row_bytes));
-                        }
-                    }
-
-                    if parallel_ok {
-                        #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
-                        for (_, rep_spec_idx, mut ranges) in prefetch_groups {
-                            if ranges.is_empty() {
-                                continue;
-                            }
-                            ranges.sort_unstable_by_key(|&(off, _)| off);
-                            let mut merged: Vec<(u64, usize)> = Vec::with_capacity(ranges.len());
-                            for (off, len) in ranges {
-                                if let Some((prev_off, prev_len)) = merged.last_mut() {
-                                    let prev_end = prev_off.saturating_add(*prev_len as u64);
-                                    let next_end = off.saturating_add(len as u64);
-                                    if (off >> 12) <= (prev_end.saturating_sub(1) >> 12) {
-                                        let new_end = prev_end.max(next_end);
-                                        if let Ok(new_len) = usize::try_from(new_end - *prev_off) {
-                                            *prev_len = new_len;
-                                            continue;
-                                        }
-                                    }
-                                }
-                                merged.push((off, len));
-                            }
-                            mapped_per_spec[rep_spec_idx].advise_willneed(&merged);
-                        }
-
-                        let workers = std::thread::available_parallelism()
-                            .map(|n| n.get())
-                            .unwrap_or(4)
-                            .clamp(1, 8)
-                            .min(total_rows.div_ceil(64))
-                            .max(1);
-                        let chunk_rows = total_rows.div_ceil(workers);
-                        let specs_ref = &specs;
-                        let mapped_ref = &mapped_per_spec;
-                        let decode_chunk = |p_chunk: &[(u16, u32)], d_chunk: &mut [u16]| {
-                            for (i, &(spec_idx, row_id)) in p_chunk.iter().enumerate() {
-                                let spec = &specs_ref[spec_idx as usize];
-                                let mapped = &mapped_ref[spec_idx as usize];
-                                let byte_off =
-                                    spec.offset + (row_id as u64) * (spec.row_bytes as u64);
-                                if let Some(src) = mapped.slice(byte_off, spec.row_bytes) {
-                                    let dst_off = i * width;
-                                    decode_row(
-                                        &spec.decode,
-                                        src,
-                                        &mut d_chunk[dst_off..dst_off + width],
-                                    );
-                                }
-                            }
-                        };
-                        std::thread::scope(|scope| {
-                            let mut inline_chunks: Vec<(&[(u16, u32)], &mut [u16])> = Vec::new();
-                            let mut chunks_iter = plan
-                                .chunks(chunk_rows)
-                                .zip(dst.chunks_mut(chunk_rows * width));
-                            // Always run the first chunk on the caller thread so we spawn at most
-                            // `workers - 1` helper threads and recover cleanly if OS thread
-                            // creation fails.
-                            if let Some(first) = chunks_iter.next() {
-                                inline_chunks.push(first);
-                            }
-                            for (p_chunk, d_chunk) in chunks_iter {
-                                let d_ptr = d_chunk.as_mut_ptr() as usize;
-                                let d_len = d_chunk.len();
-                                let spawned =
-                                    std::thread::Builder::new().spawn_scoped(scope, move || {
-                                        // SAFETY: `d_chunk` is exclusively owned by this iteration
-                                        // of `dst.chunks_mut` and borrowed for the lifetime of
-                                        // `scope`. Reconstructing the slice only inside the
-                                        // spawned closure lets the error branch reclaim it without
-                                        // aliasing.
-                                        let slice = unsafe {
-                                            std::slice::from_raw_parts_mut(d_ptr as *mut u16, d_len)
-                                        };
-                                        decode_chunk(p_chunk, slice);
-                                    });
-                                if spawned.is_err() {
-                                    inline_chunks.push((p_chunk, d_chunk));
-                                }
-                            }
-                            for (p_chunk, d_chunk) in inline_chunks {
-                                decode_chunk(p_chunk, d_chunk);
-                            }
-                        });
-                        mmap_lookups = total_rows as u64;
-                        mmap_bytes = total_bytes;
-                        parallel_done = true;
-                    }
-                }
-            }
-        }
-
-        #[cfg(any(unix, windows))]
-        let run_serial = !parallel_done;
-        #[cfg(not(any(unix, windows)))]
-        let run_serial = true;
-
-        if run_serial {
-            for (spec_idx, spec) in specs.iter().enumerate() {
-                #[cfg(any(unix, windows))]
-                if let Some(mapped) = self.mapped_files.get(&spec.path) {
-                    for &(out_idx, row_id) in spec.pairs {
-                        if let Some(byte_off) = (row_id as u64)
-                            .checked_mul(spec.row_bytes as u64)
-                            .and_then(|rel| spec.offset.checked_add(rel))
-                            && let Some(src) = mapped.slice(byte_off, spec.row_bytes)
-                        {
-                            let dst_off = out_idx * width;
-                            decode_row(&spec.decode, src, &mut dst[dst_off..dst_off + width]);
-                            mmap_lookups += 1;
-                            mmap_bytes = mmap_bytes.saturating_add(spec.row_bytes as u64);
-                        } else {
-                            missing.push((spec_idx, out_idx, row_id));
-                        }
-                    }
-                    continue;
-                }
+        for (spec_idx, spec) in specs.iter().enumerate() {
+            #[cfg(any(unix, windows))]
+            if let Some(mapped) = self.mapped_files.get(&spec.path) {
                 for &(out_idx, row_id) in spec.pairs {
-                    LookupStats::count(&self.lookup.lookups);
-                    if let Some(entry) = raw_row_get_mut(&mut self.cuda_raw_rows, spec.name, row_id)
-                        && entry.bytes.len() == spec.row_bytes
+                    if let Some(byte_off) = (row_id as u64)
+                        .checked_mul(spec.row_bytes as u64)
+                        .and_then(|rel| spec.offset.checked_add(rel))
+                        && let Some(src) = mapped.slice(byte_off, spec.row_bytes)
                     {
-                        entry.referenced = true;
                         let dst_off = out_idx * width;
-                        decode_row(
-                            &spec.decode,
-                            &entry.bytes,
-                            &mut dst[dst_off..dst_off + width],
-                        );
+                        decode_safe_row(&spec.decode, src, &mut dst[dst_off..dst_off + width]);
+                        mmap_lookups += 1;
+                        mmap_bytes = mmap_bytes.saturating_add(spec.row_bytes as u64);
                     } else {
-                        LookupStats::count(&self.lookup.misses);
                         missing.push((spec_idx, out_idx, row_id));
                     }
+                }
+                continue;
+            }
+            for &(out_idx, row_id) in spec.pairs {
+                LookupStats::count(&self.lookup.lookups);
+                if let Some(entry) = raw_row_get_mut(&mut self.cuda_raw_rows, spec.name, row_id)
+                    && entry.bytes.len() == spec.row_bytes
+                {
+                    entry.referenced = true;
+                    let dst_off = out_idx * width;
+                    decode_safe_row(
+                        &spec.decode,
+                        &entry.bytes,
+                        &mut dst[dst_off..dst_off + width],
+                    );
+                } else {
+                    LookupStats::count(&self.lookup.misses);
+                    missing.push((spec_idx, out_idx, row_id));
                 }
             }
         }
@@ -1063,7 +1468,7 @@ impl Store {
                             });
                             for &out_idx in out_indices {
                                 let dst_off = out_idx * width;
-                                decode_row(
+                                decode_safe_row(
                                     &spec.decode,
                                     &bytes,
                                     &mut dst[dst_off..dst_off + width],
@@ -1106,7 +1511,7 @@ impl Store {
                     total_read_bytes = total_read_bytes.saturating_add(spec.row_bytes as u64);
                     for &out_idx in out_indices {
                         let dst_off = out_idx * width;
-                        decode_row(&spec.decode, &buf, &mut dst[dst_off..dst_off + width]);
+                        decode_safe_row(&spec.decode, &buf, &mut dst[dst_off..dst_off + width]);
                     }
                     self.insert_cuda_raw_row(spec.name, row_id, buf, raw_limit);
                 }
@@ -1274,9 +1679,10 @@ impl Store {
             }
 
             Ok(Some(AsyncPleLookup {
-                handle,
+                inner: AsyncPleLookupInner::Gguf(handle),
                 rows: ids.len(),
                 width,
+                out_is_f16: false,
             }))
         }
         #[cfg(not(unix))]
@@ -1287,16 +1693,26 @@ impl Store {
     }
 
     /// Join an in-flight [`AsyncPleLookup`] and materialize the contiguous
-    /// `[rows, width]` `BFloat16` [`MxArray`].
+    /// `[rows, width]` `BFloat16` (or `Float16` for F16 safetensors PLE) [`MxArray`].
     pub fn finish_async_ple_lookup(&mut self, pending: AsyncPleLookup) -> Result<MxArray> {
-        #[cfg(unix)]
-        {
-            let out = pending.handle.join().map_err(err)?;
-            MxArray::from_bfloat16(&out, &[pending.rows as i64, pending.width as i64])
-        }
-        #[cfg(not(unix))]
-        {
-            match pending._never {}
+        let shape = [pending.rows as i64, pending.width as i64];
+        match pending.inner {
+            #[cfg(unix)]
+            AsyncPleLookupInner::Gguf(handle) => {
+                let out = handle.join().map_err(err)?;
+                MxArray::from_bfloat16(&out, &shape)
+            }
+            #[cfg(any(unix, windows))]
+            AsyncPleLookupInner::SafeMmap(handle) => {
+                let out = handle.join();
+                if pending.out_is_f16 {
+                    MxArray::from_float16(&out, &shape)
+                } else {
+                    MxArray::from_bfloat16(&out, &shape)
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
+            AsyncPleLookupInner::_Never(never) => match never {},
         }
     }
 

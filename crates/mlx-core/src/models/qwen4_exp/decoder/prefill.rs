@@ -705,6 +705,7 @@ impl Decoder {
             }
             return Ok(());
         }
+        let cuda_deferred = self.cuda_deferred_state();
         let Some(adapter) = &mut self.paged else {
             return Ok(());
         };
@@ -738,6 +739,7 @@ impl Decoder {
         }
         let layers = self.config.num_hidden_layers;
         if self.verification.is_none()
+            && !cuda_deferred
             && ((rows > 1 && !async_window)
                 || (i + 1).is_multiple_of(submit_span)
                 || i + 1 == layers)
@@ -1010,8 +1012,8 @@ impl Decoder {
         let can_async_ple = !group
             && carry
             && !self.in_mtp()
-            && self.gguf()
-            && self.weights.can_direct_inline(ple::GGUF_PLE_KEY);
+            && ((self.gguf() && self.weights.can_direct_inline(ple::GGUF_PLE_KEY))
+                || (!self.gguf() && self.can_async_safe_ple()));
         let embedding_key = self.embed_key();
         let token_rows: Vec<usize> = if embeddings.is_none() && (tokens.len() > 1 || can_async_ple)
         {
@@ -1443,8 +1445,9 @@ impl Decoder {
         }
         let embedding_key = self.embed_key();
         let token_rows: Vec<usize> = tokens.iter().map(|&t| t as usize).collect();
-        let can_async_ple =
-            !self.in_mtp() && self.gguf() && self.weights.can_direct_inline(ple::GGUF_PLE_KEY);
+        let can_async_ple = !self.in_mtp()
+            && ((self.gguf() && self.weights.can_direct_inline(ple::GGUF_PLE_KEY))
+                || (!self.gguf() && self.can_async_safe_ple()));
         if !can_async_ple {
             // Prefetch ONLY the current chunk here; `next` is dispatched in
             // `step_resumable_prefill_pass` after the last PLE layer finishes
@@ -1656,8 +1659,8 @@ impl Decoder {
             let tokens_slice: Vec<u32> = run.tokens.clone();
             let windows: [&[u32]; 1] = [&tokens_slice];
             let can_async_ple = !decoder.in_mtp()
-                && decoder.gguf()
-                && decoder.weights.can_direct_inline(ple::GGUF_PLE_KEY);
+                && ((decoder.gguf() && decoder.weights.can_direct_inline(ple::GGUF_PLE_KEY))
+                    || (!decoder.gguf() && decoder.can_async_safe_ple()));
             let prefetch_next_after = decoder
                 .config
                 .ple_layer_ids

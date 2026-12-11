@@ -321,6 +321,7 @@ class Qwen4HcDownActCuda final : public Primitive {
         };
         auto fn = cu::jit_kernel(
             encoder.device(), qwen4_mhc_source, kBf16Prefill[g_idx][mode_slot]);
+        ensure_mhc_smem_carveout(fn, 100);
         const uint32_t grid_x = static_cast<uint32_t>((M + 63) / 64);
         encoder.add_kernel_node_raw(
             fn, dim3(grid_x, 1, 1), dim3(256, 1, 1), {}, 0, args.args());

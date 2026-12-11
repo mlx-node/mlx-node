@@ -13,18 +13,19 @@ use crate::models::qwen3_5::verify_tree::cuda::{
     TreeLookupSource, finalize_tree_greedy_walk, prepare_tree_lookup, select_tree_gpu,
 };
 use crate::models::qwen3_5::verify_tree::sampled::{
-    SAMPLED_TREE_MAX_CHILDREN, SampledVerifyTree, build_sampled_verify_tree_with_budget,
-    finalize_sampled_tree_walk, finalize_sampled_tree_walk_deferred, plan_sampled_verify_tree_size,
-    sampled_tree_params_supported, submit_sampled_tree_rows,
+    SAMPLED_TREE_MAX_BATCH_ROWS, SAMPLED_TREE_MAX_CHILDREN, SampledVerifyTree,
+    build_sampled_verify_tree_with_budget, finalize_sampled_tree_walk,
+    finalize_sampled_tree_walk_deferred, plan_sampled_verify_tree_size,
+    sampled_tree_params_supported, submit_sampled_tree_rows, submit_sampled_tree_rows_batched,
 };
 use crate::models::qwen3_5::verify_tree::{
     DraftLattice, LookupAgreement, MAX_TREE_NODES, TreeCostModel, TreeDeviceViews, VerifyTree,
     build_verify_tree, build_verify_tree_cost_aware,
 };
-use crate::sampling::is_greedy_temperature;
+use crate::sampling::{SamplingConfig, is_greedy_temperature};
 use crate::transformer::paged_kv_cache_adapter::SeqId;
 use napi::{Error, Result};
-use rand::SeedableRng;
+use rand::{RngExt, SeedableRng};
 
 /// Open uncommitted scheduled solo CUDA VerifyTree cycle held on [`super::DraftSlot`].
 pub(in super::super::super) struct PendingScheduledSoloTree {
@@ -37,6 +38,7 @@ pub(in super::super::super) struct PendingScheduledSoloTree {
 
 /// Open uncommitted scheduled multi-lane CUDA VerifyTree wave held on [`super::DraftSlot`].
 pub(in super::super::super) struct PendingScheduledMultiLaneTree {
+    pub(in super::super::super) wave_lanes: usize,
     pub(in super::super::super) lanes: std::collections::HashMap<SeqId, PendingScheduledSoloTree>,
 }
 
@@ -120,62 +122,149 @@ impl SoloTreeStats {
     }
 }
 
-pub(super) fn env_qwen4_tree_cost_model(decoder: &super::super::Decoder) -> TreeCostModel {
-    let mut model = if !cfg!(any(test, feature = "test-hooks"))
-        && !crate::accelerator::host_has_metal()
-        && super::super::super::cuda_qwen4_fast_enabled()
-    {
-        let c = &decoder.config;
-        if c.hidden_size <= 2048 && c.num_hidden_layers <= 40 && c.num_experts <= 256 {
-            if decoder.weights.has_any_nvfp4_experts() {
-                // Qwen4-35B-A3B ModelOpt NVFP4 (grouped BF16-TC MMA) calibrated on RTX Spark N1X
-                TreeCostModel {
-                    base_ms: 26.0,
-                    slope_ms: 1.7,
-                    min_nodes: 8,
-                    bucketed: true,
+#[derive(Clone, Copy)]
+struct MultiTreeLaneStats {
+    waves: usize,
+    total_nodes_sum: usize,
+    accepted_sum: usize,
+    committed_lanes: usize,
+    noncontig_commits: usize,
+    propose_ms: f64,
+    verify_ms: f64,
+    commit_ms: f64,
+    last_cost: TreeCostModel,
+}
+
+impl Default for MultiTreeLaneStats {
+    fn default() -> Self {
+        Self {
+            waves: 0,
+            total_nodes_sum: 0,
+            accepted_sum: 0,
+            committed_lanes: 0,
+            noncontig_commits: 0,
+            propose_ms: 0.0,
+            verify_ms: 0.0,
+            commit_ms: 0.0,
+            last_cost: TreeCostModel::QWEN4_MOE_DEFAULT,
+        }
+    }
+}
+
+/// Per-lane-count scheduled multi-lane VerifyTree phase timing & acceptance
+/// stats, printed on `end_draft_turn` when `MLX_QWEN4_TREE_STATS=1`.
+pub(in super::super::super) struct MultiTreeStats {
+    by_lanes: [MultiTreeLaneStats; super::cost_model::MAX_LANES + 1],
+}
+
+impl Default for MultiTreeStats {
+    fn default() -> Self {
+        Self {
+            by_lanes: [MultiTreeLaneStats::default(); super::cost_model::MAX_LANES + 1],
+        }
+    }
+}
+
+impl MultiTreeStats {
+    pub(super) fn record_verify(
+        &mut self,
+        lanes: usize,
+        total_nodes: usize,
+        propose_ms: f64,
+        verify_ms: f64,
+        cost: TreeCostModel,
+    ) {
+        if let Some(entry) = self.by_lanes.get_mut(lanes) {
+            entry.waves += 1;
+            entry.total_nodes_sum += total_nodes;
+            entry.propose_ms += propose_ms;
+            entry.verify_ms += verify_ms;
+            entry.last_cost = cost;
+        }
+    }
+
+    pub(super) fn record_commit(
+        &mut self,
+        lanes: usize,
+        accepted_sum: usize,
+        committed_lanes: usize,
+        noncontig_commits: usize,
+        commit_ms: f64,
+    ) {
+        if let Some(entry) = self.by_lanes.get_mut(lanes) {
+            entry.accepted_sum += accepted_sum;
+            entry.committed_lanes += committed_lanes;
+            entry.noncontig_commits += noncontig_commits;
+            entry.commit_ms += commit_ms;
+        }
+    }
+
+    pub(super) fn print_and_reset(&mut self, fixed: Option<usize>) {
+        let enabled = env_flag_default("MLX_QWEN4_TREE_STATS", false);
+        for (l, entry) in self.by_lanes.iter_mut().enumerate().skip(2) {
+            if entry.waves > 0 {
+                if enabled {
+                    let w = entry.waves as f64;
+                    let mean_wave_t = entry.total_nodes_sum as f64 / w;
+                    let mean_t = mean_wave_t / (l as f64);
+                    let mean_acc = if entry.committed_lanes > 0 {
+                        entry.accepted_sum as f64 / (entry.committed_lanes as f64)
+                    } else {
+                        0.0
+                    };
+                    eprintln!(
+                        "[qwen4-multi-tree-stats] L={l} waves={} mean_T={:.2} mean_wave_T={:.2} mean_acc={:.2} noncontig={} propose_ms={:.2} verify_ms={:.2} commit_ms={:.2} cost=({:.1}+{:.2}*T) fixed={:?}",
+                        entry.waves,
+                        mean_t,
+                        mean_wave_t,
+                        mean_acc,
+                        entry.noncontig_commits,
+                        entry.propose_ms / w,
+                        entry.verify_ms / w,
+                        entry.commit_ms / w,
+                        entry.last_cost.base_ms,
+                        entry.last_cost.slope_ms,
+                        fixed,
+                    );
                 }
-            } else {
-                // Qwen4-35B-A3B GGUF UD-Q4_K_XL calibrated on RTX Spark N1X
-                TreeCostModel {
-                    base_ms: 24.0,
-                    slope_ms: 2.0,
-                    min_nodes: 8,
-                    bucketed: true,
-                }
-            }
-        } else {
-            TreeCostModel {
-                base_ms: 46.0,
-                slope_ms: 1.7,
-                min_nodes: 6,
-                bucketed: true,
+                *entry = MultiTreeLaneStats::default();
             }
         }
+    }
+}
+
+/// Observe solo CUDA VerifyTree propose wall time and compute
+/// `(fallback_cost_model, primary_cost_model, primary_cap)` with lightweight
+/// early-width probing mirroring Metal's `plan_metal_tree_cost`.
+fn plan_cuda_solo_tree_cost(
+    wave_cost_model: &mut super::cost_model::WaveCostModel,
+    propose_ms: f64,
+    anchor_pos: usize,
+    effective_cap: usize,
+    fixed_max_nodes: Option<usize>,
+) -> (TreeCostModel, TreeCostModel, usize) {
+    wave_cost_model.observe_cuda_tree_propose(1, propose_ms);
+    let tree_cost_model = wave_cost_model.tree_cost_model_for_lanes_ctx(1, anchor_pos);
+    let explore_hint = if fixed_max_nodes.is_none()
+        && !super::cost_model::WaveCostModel::tree_cost_model_has_env_override()
+    {
+        wave_cost_model.tree_explore_hint_for_ctx(effective_cap, anchor_pos)
     } else {
-        TreeCostModel::QWEN4_MOE_DEFAULT
+        super::cost_model::TreeExploreHint::None
     };
-    if let Ok(v) = std::env::var("MLX_QWEN4_TREE_COST_BASE")
-        && let Ok(parsed) = v.trim().parse::<f64>()
-        && parsed.is_finite()
-        && parsed >= 0.0
-    {
-        model.base_ms = parsed;
-    }
-    if let Ok(v) = std::env::var("MLX_QWEN4_TREE_COST_SLOPE")
-        && let Ok(parsed) = v.trim().parse::<f64>()
-        && parsed.is_finite()
-        && parsed > 0.0
-    {
-        model.slope_ms = parsed;
-    }
-    if let Ok(v) = std::env::var("MLX_QWEN4_TREE_MIN_NODES")
-        && let Ok(parsed) = v.trim().parse::<usize>()
-    {
-        model.min_nodes = parsed.clamp(1, MAX_TREE_NODES);
-    }
-    model.bucketed = env_flag_default("MLX_QWEN4_TREE_BUCKETED", model.bucketed);
-    model
+    let mut primary_cost_model = tree_cost_model;
+    let primary_cap = match explore_hint {
+        super::cost_model::TreeExploreHint::None => effective_cap,
+        super::cost_model::TreeExploreHint::AtLeast(target) => {
+            primary_cost_model.min_nodes =
+                primary_cost_model.min_nodes.max(target.min(effective_cap));
+            effective_cap
+        }
+        super::cost_model::TreeExploreHint::AtMost(target) => {
+            effective_cap.min(target.max(primary_cost_model.min_nodes))
+        }
+    };
+    (tree_cost_model, primary_cost_model, primary_cap)
 }
 
 pub(super) fn env_qwen4_tree_fixed_max_nodes() -> Option<usize> {
@@ -250,14 +339,31 @@ impl DraftStepper<'_> {
         let lattice = self
             .draft
             .lattice_from_arrays(&candidates, &scores, draft_slots)?;
+        let lattice_propose_ms = t_propose.elapsed().as_secs_f64() * 1e3;
         let lookup = prepare_tree_lookup(&self.lookup_index, self.lookup_enabled, max_depth);
 
         let temperature = ctx.sampling.temperature.unwrap_or(1.0) as f32;
         let max_cap = max_nodes.clamp(1, MAX_TREE_NODES).min(avail_window);
-        let (effective_cap, cost_opt) = match self.tree_fixed_max_nodes {
-            Some(fixed) => (max_cap.min(fixed).max(1), None),
-            None => (max_cap, Some(&self.tree_cost_model)),
+        let effective_cap = match self.tree_fixed_max_nodes {
+            Some(fixed) => max_cap.min(fixed).max(1),
+            None => max_cap,
         };
+        let (tree_cost_model, primary_cost_model, primary_cap) = plan_cuda_solo_tree_cost(
+            &mut self.wave_cost_model,
+            lattice_propose_ms,
+            position,
+            effective_cap,
+            self.tree_fixed_max_nodes,
+        );
+        self.tree_cost_model = tree_cost_model;
+        let primary_cost_opt = self
+            .tree_fixed_max_nodes
+            .is_none()
+            .then_some(&primary_cost_model);
+        let cost_opt = self
+            .tree_fixed_max_nodes
+            .is_none()
+            .then_some(&tree_cost_model);
 
         // Plan tree width deterministically BEFORE seeding/touching RNG so no
         // branch size depends on RNG draws under tight context caps.
@@ -265,11 +371,11 @@ impl DraftStepper<'_> {
             anchor,
             &lattice,
             &lookup,
-            effective_cap,
+            primary_cap,
             temperature,
             &self.verify_budget,
             &self.lookup_acceptance,
-            cost_opt,
+            primary_cost_opt,
         );
         if self.decoder.paged.is_some() {
             let mut reserved = false;
@@ -353,6 +459,15 @@ impl DraftStepper<'_> {
             }
         };
         let verify_us = t_verify.elapsed().as_micros() as u64;
+        self.wave_cost_model.observe_cuda_tree_verify(
+            1,
+            tree_nodes,
+            verify_us as f64 / 1000.0,
+            position,
+        );
+        self.tree_cost_model = self
+            .wave_cost_model
+            .tree_cost_model_for_lanes_ctx(1, position);
 
         let (walk, lookup_accepted) = match finalize_sampled_tree_walk(
             &sampled_tree.tree,
@@ -518,6 +633,15 @@ impl DraftStepper<'_> {
             let lattice = self
                 .draft
                 .lattice_from_arrays(&candidates, &scores, draft_slots)?;
+            let lattice_propose_ms = t_propose.elapsed().as_secs_f64() * 1e3;
+            let (tree_cost_model, primary_cost_model, primary_cap) = plan_cuda_solo_tree_cost(
+                &mut self.wave_cost_model,
+                lattice_propose_ms,
+                position,
+                max_cap,
+                self.tree_fixed_max_nodes,
+            );
+            self.tree_cost_model = tree_cost_model;
             let tree = if let Some(fixed) = self.tree_fixed_max_nodes {
                 build_verify_tree(
                     anchor,
@@ -536,18 +660,25 @@ impl DraftStepper<'_> {
                     &lattice,
                     &lookup.proposals,
                     lookup.match_len,
-                    max_cap,
+                    primary_cap,
                     Some(lookup.eff_max_depth),
                     false,
                     &self.verify_budget,
                     &self.lookup_acceptance,
-                    &self.tree_cost_model,
+                    &primary_cost_model,
                 )
             };
             let views = tree.to_device_views()?;
             (tree, views, TreeLookupBacking::Lattice(lattice))
         };
         let propose_us = t_propose.elapsed().as_micros() as u64;
+        if self.tree_fixed_max_nodes.is_some()
+            && self.gpu_tree_enabled
+            && crate::accelerator::cuda_ops_available()
+        {
+            self.wave_cost_model
+                .observe_cuda_tree_propose(1, propose_us as f64 / 1000.0);
+        }
 
         let (tree, views) = if self.decoder.paged.is_some() {
             let want = tree.len();
@@ -647,6 +778,15 @@ impl DraftStepper<'_> {
             }
         };
         let verify_us = t_verify.elapsed().as_micros() as u64;
+        self.wave_cost_model.observe_cuda_tree_verify(
+            1,
+            tree.len(),
+            verify_us as f64 / 1000.0,
+            position,
+        );
+        self.tree_cost_model = self
+            .wave_cost_model
+            .tree_cost_model_for_lanes_ctx(1, position);
 
         let lookup_source = match &lookup_backing {
             TreeLookupBacking::Lattice(lattice) => TreeLookupSource::Lattice(lattice),
@@ -912,7 +1052,7 @@ impl super::super::super::Inner {
         self.in_decode_pass(|inner| {
             inner.activate_paged_seq(seq_id)?;
             inner.drain_active_taps_to_lane(seq_id);
-            let (draft_model, tree_fixed_max_nodes, lookup_enabled, tree_cost_model) = {
+            let (draft_model, tree_fixed_max_nodes, lookup_enabled) = {
                 let slot = inner.draft.as_mut().ok_or_else(|| {
                     Error::from_reason("Qwen4 scheduled solo tree missing draft slot")
                 })?;
@@ -943,7 +1083,6 @@ impl super::super::super::Inner {
                     slot.model.clone(),
                     slot.tree_fixed_max_nodes,
                     slot.lookup_enabled,
-                    slot.tree_cost_model,
                 )
             };
 
@@ -964,6 +1103,7 @@ impl super::super::super::Inner {
                 )?
             };
             let lattice = draft_model.lattice_from_arrays(&candidates, &scores, draft_slots)?;
+            let lattice_propose_ms = propose_started.elapsed().as_secs_f64() * 1e3;
 
             let avail_window = inner.decoder.context_window.saturating_sub(position);
             // Bound `cap` by `max_depth + 1` so `tree.len() <= remaining` ALWAYS holds.
@@ -971,10 +1111,26 @@ impl super::super::super::Inner {
                 .min(max_depth.saturating_add(1))
                 .min(avail_window)
                 .clamp(1, MAX_TREE_NODES);
-            let (effective_cap, cost_opt) = match tree_fixed_max_nodes {
-                Some(fixed) => (max_cap.min(fixed).max(1), None),
-                None => (max_cap, Some(&tree_cost_model)),
+            let effective_cap = match tree_fixed_max_nodes {
+                Some(fixed) => max_cap.min(fixed).max(1),
+                None => max_cap,
             };
+            let (tree_cost_model, primary_cost_model, primary_cap) = {
+                let slot = inner.draft.as_mut().ok_or_else(|| {
+                    Error::from_reason("Qwen4 scheduled solo tree missing draft slot")
+                })?;
+                let planned = plan_cuda_solo_tree_cost(
+                    &mut slot.cost_model,
+                    lattice_propose_ms,
+                    position,
+                    effective_cap,
+                    tree_fixed_max_nodes,
+                );
+                slot.tree_cost_model = planned.0;
+                planned
+            };
+            let primary_cost_opt = tree_fixed_max_nodes.is_none().then_some(&primary_cost_model);
+            let cost_opt = tree_fixed_max_nodes.is_none().then_some(&tree_cost_model);
             let lookup = {
                 let slot = inner.draft.as_ref().ok_or_else(|| {
                     Error::from_reason("Qwen4 scheduled solo tree missing draft slot")
@@ -1008,12 +1164,12 @@ impl super::super::super::Inner {
                             &lattice,
                             &lookup.proposals,
                             lookup.match_len,
-                            max_cap,
+                            primary_cap,
                             Some(lookup.eff_max_depth.min(max_depth)),
                             false,
                             &slot.verify_budget,
                             &slot.lookup_acceptance,
-                            &tree_cost_model,
+                            &primary_cost_model,
                         )
                     }
                 };
@@ -1117,6 +1273,11 @@ impl super::super::super::Inner {
                         &mut slot.lookup_acceptance,
                     );
                     let verify_ms = verify_started.elapsed().as_secs_f64() * 1e3;
+                    slot.cost_model
+                        .observe_cuda_tree_verify(1, tree_nodes, verify_ms, position);
+                    slot.tree_cost_model = slot
+                        .cost_model
+                        .tree_cost_model_for_lanes_ctx(1, position);
                     slot.solo_tree_stats
                         .record_verify(tree_nodes, propose_ms, verify_ms);
                     slot.pending_solo_tree = Some(PendingScheduledSoloTree {
@@ -1150,11 +1311,11 @@ impl super::super::super::Inner {
                         anchor,
                         &lattice,
                         &lookup,
-                        effective_cap,
+                        primary_cap,
                         temperature,
                         &slot.verify_budget,
                         &slot.lookup_acceptance,
-                        cost_opt,
+                        primary_cost_opt,
                     )
                 };
                 let mut reserved = inner
@@ -1285,6 +1446,11 @@ impl super::super::super::Inner {
                 let accepted_draft_count = walk.accepted_nodes.len().saturating_sub(1);
                 if let Some(slot) = inner.draft.as_mut() {
                     let verify_ms = verify_started.elapsed().as_secs_f64() * 1e3;
+                    slot.cost_model
+                        .observe_cuda_tree_verify(1, tree_nodes, verify_ms, position);
+                    slot.tree_cost_model = slot
+                        .cost_model
+                        .tree_cost_model_for_lanes_ctx(1, position);
                     slot.solo_tree_stats
                         .record_verify(tree_nodes, propose_ms, verify_ms);
                     slot.pending_solo_tree = Some(PendingScheduledSoloTree {
@@ -1623,6 +1789,11 @@ impl super::super::super::Inner {
         };
         let num_lanes = lanes.len();
         let max_total_rows = super::super::lanes::verify_lane_max_total_rows();
+        let max_ctx_len = lanes
+            .iter()
+            .map(|r| r.first_position as usize)
+            .max()
+            .unwrap_or(0);
 
         self.in_decode_pass(|inner| {
             // 1. Drain active hidden taps into each speculative lane and sync
@@ -1634,7 +1805,7 @@ impl super::super::super::Inner {
                     inner.drain_active_taps_to_lane(req.seq_id);
                 }
             }
-            let (draft_model, tree_fixed_max_nodes, lookup_enabled, tree_cost_model) = {
+            let (draft_model, tree_fixed_max_nodes, lookup_enabled) = {
                 let slot = inner.draft.as_mut().ok_or_else(|| {
                     Error::from_reason("Qwen4 scheduled multi-lane tree missing draft slot")
                 })?;
@@ -1779,11 +1950,11 @@ impl super::super::super::Inner {
                     model,
                     slot.tree_fixed_max_nodes,
                     slot.lookup_enabled,
-                    slot.tree_cost_model,
                 )
             };
 
             // 2. ONE batched DFlash2 lattice proposal across all speculative lanes!
+            let propose_started = std::time::Instant::now();
             let draft_slots = draft_model.config.block_size;
             let spec_indices: Vec<usize> = lanes
                 .iter()
@@ -1854,6 +2025,7 @@ impl super::super::super::Inner {
             if !lane_speculative.iter().any(|&s| s) {
                 return Ok(None);
             }
+            let propose_ms = propose_started.elapsed().as_secs_f64() * 1e3;
 
             // 3. Prepare SAM lookup & plan per-lane tree sizes deterministically
             //    BEFORE reserving KV or touching ANY lane's RNG!
@@ -1879,17 +2051,14 @@ impl super::super::super::Inner {
                 out
             };
 
-            let lane_cost_model = if num_lanes >= 2 {
-                let mut m = tree_cost_model;
-                if std::env::var_os("MLX_QWEN4_TREE_COST_BASE").is_none() {
-                    m.base_ms = (m.base_ms / (num_lanes as f64)).max(1.0);
-                }
-                if std::env::var_os("MLX_QWEN4_TREE_MIN_NODES").is_none() {
-                    m.min_nodes = m.min_nodes.min(4);
-                }
-                m
-            } else {
-                tree_cost_model
+            let lane_cost_model = {
+                let slot = inner.draft.as_mut().ok_or_else(|| {
+                    Error::from_reason("Qwen4 scheduled multi-lane tree missing draft slot")
+                })?;
+                slot.cost_model
+                    .observe_cuda_tree_propose(spec_indices.len(), propose_ms);
+                slot.cost_model
+                    .tree_cost_model_for_lanes_ctx(num_lanes, max_ctx_len)
             };
             let mut greedy_trees: Vec<Option<VerifyTree>> = (0..num_lanes).map(|_| None).collect();
             let mut planned_nodes: Vec<usize> = Vec::with_capacity(num_lanes);
@@ -2222,6 +2391,7 @@ impl super::super::super::Inner {
                 rollback_reservations(inner);
                 return Err(err);
             }
+            let verify_started = std::time::Instant::now();
             let forward_res = inner.decoder.verify_lanes_tree_deferred(
                 &mut vlanes,
                 capture_taps,
@@ -2308,93 +2478,188 @@ impl super::super::super::Inner {
                     }
                     Ok(out_vecs)
                 } else {
-                    let mut lazy_per_lane: Vec<(usize, MxArray)> = Vec::with_capacity(num_lanes);
-                    let mut lane_outcomes: Vec<Option<Result<Vec<i32>>>> =
-                        (0..num_lanes).map(|_| None).collect();
-                    let mut fallback_rng = rand::rng();
-                    let mut off = 0i64;
-                    for (idx, req) in lanes.iter_mut().enumerate() {
-                        let t_l = final_trees[idx].len() as i64;
-                        let lane_off = off;
-                        off += t_l;
-                        let submit_res = (|| -> Result<MxArray> {
-                            let lane_logits = out.slice_axis(0, lane_off, lane_off + t_l)?;
-                            let masked_logits = if let Some(open_id) = req.suppressed_open_token {
-                                mask_suppressed_token(&lane_logits, open_id)?
-                            } else {
-                                lane_logits
-                            };
-                            if per_lane_greedy[idx] {
-                                masked_logits
-                                    .argmax(-1, None)?
-                                    .astype(crate::array::DType::Int32)
-                            } else {
-                                #[cfg(any(test, feature = "test-hooks"))]
-                                if inner
-                                    .draft
-                                    .as_mut()
-                                    .is_some_and(|s| s.fail_sampled_tree_submit_seq == Some(req.seq_id))
-                                {
-                                    if let Some(s) = inner.draft.as_mut() {
-                                        s.fail_sampled_tree_submit_seq = None;
-                                    }
-                                    return Err(Error::from_reason(format!(
-                                        "Qwen4 scheduled multi-lane tree injected sampled submit error for seq {}",
-                                        req.seq_id
-                                    )));
-                                }
-                                let st = sampled_trees[idx].as_ref().ok_or_else(|| {
+                    let sampling_key = |cfg: SamplingConfig| -> (u32, i32, u32, u32) {
+                        (
+                            (cfg.temperature.unwrap_or(1.0) as f32).to_bits(),
+                            cfg.top_k.unwrap_or(0),
+                            (cfg.top_p.unwrap_or(1.0) as f32).to_bits(),
+                            (cfg.min_p.unwrap_or(0.0) as f32).to_bits(),
+                        )
+                    };
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    let has_injected_submit_fail = inner.draft.as_ref().is_some_and(|s| {
+                        s.fail_sampled_tree_submit_seq
+                            .is_some_and(|bad_seq| lanes.iter().any(|req| req.seq_id == bad_seq))
+                    });
+                    #[cfg(not(any(test, feature = "test-hooks")))]
+                    let has_injected_submit_fail = false;
+
+                    let shared_cfg = lanes
+                        .first()
+                        .map(|req| req.params.sampling_config.unwrap_or_default())
+                        .unwrap_or_default();
+                    let shared_key = sampling_key(shared_cfg);
+                    let shared_suppressed_open_token =
+                        lanes.first().and_then(|req| req.suppressed_open_token);
+                    let out_dtype = out.dtype()?;
+                    let batched_sampled_eligible = num_lanes >= 2
+                        && total_rows <= SAMPLED_TREE_MAX_BATCH_ROWS
+                        && !per_lane_greedy.iter().any(|&g| g)
+                        && !has_injected_submit_fail
+                        && matches!(
+                            out_dtype,
+                            crate::array::DType::Float32 | crate::array::DType::BFloat16
+                        )
+                        && sampled_trees.iter().all(Option::is_some)
+                        && lanes.iter().all(|req| {
+                            sampling_key(req.params.sampling_config.unwrap_or_default())
+                                == shared_key
+                                && req.suppressed_open_token == shared_suppressed_open_token
+                        });
+
+                    if batched_sampled_eligible {
+                        let batched_logits = if let Some(open_id) = shared_suppressed_open_token {
+                            mask_suppressed_token(&out, open_id)?
+                        } else {
+                            out
+                        };
+                        let st_refs: Vec<&SampledVerifyTree> = sampled_trees
+                            .iter()
+                            .map(|st| {
+                                st.as_ref().ok_or_else(|| {
                                     Error::from_reason(
                                         "Qwen4 scheduled multi-lane tree missing sampled tree",
                                     )
-                                })?;
-                                let sampling_cfg = req.params.sampling_config.unwrap_or_default();
-                                let rng: &mut dyn rand::Rng = match req.rng.as_deref_mut() {
+                                })
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        let mut fallback_rng = rand::rng();
+                        let drawn = submit_sampled_tree_rows_batched(
+                            &batched_logits,
+                            &st_refs,
+                            shared_cfg,
+                            |idx, t_l| {
+                                let rng: &mut dyn rand::Rng = match lanes[idx].rng.as_deref_mut() {
                                     Some(r) => r,
                                     None => &mut fallback_rng,
                                 };
-                                submit_sampled_tree_rows(&masked_logits, st, sampling_cfg, rng)
-                            }
-                        })();
-                        match submit_res {
-                            Ok(arr) => lazy_per_lane.push((idx, arr)),
-                            Err(err) => lane_outcomes[idx] = Some(Err(err)),
-                        }
-                    }
-                    if !lazy_per_lane.is_empty() {
-                        let eval_refs: Vec<&MxArray> =
-                            lazy_per_lane.iter().map(|(_, arr)| arr).collect();
+                                let child_uniforms: Vec<f32> = (0..t_l * SAMPLED_TREE_MAX_CHILDREN)
+                                    .map(|_| rng.random::<f32>())
+                                    .collect();
+                                let residual_uniforms: Vec<f32> =
+                                    (0..t_l).map(|_| rng.random::<f32>()).collect();
+                                Ok((child_uniforms, residual_uniforms))
+                            },
+                        )?;
                         MxArray::eval_arrays_with_context(
-                            &eval_refs,
+                            &[&drawn],
                             "qwen4::scheduled_multi_lane_tree_accept",
                         )?;
-                        for (idx, arr) in lazy_per_lane {
-                            let t_l = final_trees[idx].len();
-                            let draw_res = (|| -> Result<Vec<i32>> {
-                                let raw = arr.to_int32()?;
-                                if raw.len() != t_l {
-                                    return Err(Error::from_reason(format!(
-                                        "Qwen4 scheduled multi-lane tree lane {idx} drawn len {} != tree len {t_l}",
-                                        raw.len()
-                                    )));
-                                }
-                                Ok(raw.as_ref().to_vec())
-                            })();
-                            lane_outcomes[idx] = Some(draw_res);
+                        let raw = drawn.to_int32()?;
+                        if raw.len() != total_rows {
+                            return Err(Error::from_reason(format!(
+                                "Qwen4 scheduled multi-lane tree batched sampled len {} != total_rows {total_rows}",
+                                raw.len()
+                            )));
                         }
-                    }
-                    let out_vecs: Vec<Result<Vec<i32>>> = lane_outcomes
-                        .into_iter()
-                        .enumerate()
-                        .map(|(idx, outcome)| {
-                            outcome.unwrap_or_else(|| {
-                                Err(Error::from_reason(format!(
-                                    "Qwen4 scheduled multi-lane tree lane {idx} missing eval outcome"
-                                )))
+                        let slice = raw.as_ref();
+                        let mut out_vecs = Vec::with_capacity(num_lanes);
+                        let mut off = 0usize;
+                        for tree in &final_trees {
+                            let t_l = tree.len();
+                            out_vecs.push(Ok(slice[off..off + t_l].to_vec()));
+                            off += t_l;
+                        }
+                        Ok(out_vecs)
+                    } else {
+                        let mut lazy_per_lane: Vec<(usize, MxArray)> = Vec::with_capacity(num_lanes);
+                        let mut lane_outcomes: Vec<Option<Result<Vec<i32>>>> =
+                            (0..num_lanes).map(|_| None).collect();
+                        let mut fallback_rng = rand::rng();
+                        let mut off = 0i64;
+                        for (idx, req) in lanes.iter_mut().enumerate() {
+                            let t_l = final_trees[idx].len() as i64;
+                            let lane_off = off;
+                            off += t_l;
+                            let submit_res = (|| -> Result<MxArray> {
+                                let lane_logits = out.slice_axis(0, lane_off, lane_off + t_l)?;
+                                let masked_logits =
+                                    if let Some(open_id) = req.suppressed_open_token {
+                                        mask_suppressed_token(&lane_logits, open_id)?
+                                    } else {
+                                        lane_logits
+                                    };
+                                if per_lane_greedy[idx] {
+                                    masked_logits
+                                        .argmax(-1, None)?
+                                        .astype(crate::array::DType::Int32)
+                                } else {
+                                    #[cfg(any(test, feature = "test-hooks"))]
+                                    if inner.draft.as_mut().is_some_and(|s| {
+                                        s.fail_sampled_tree_submit_seq == Some(req.seq_id)
+                                    }) {
+                                        if let Some(s) = inner.draft.as_mut() {
+                                            s.fail_sampled_tree_submit_seq = None;
+                                        }
+                                        return Err(Error::from_reason(format!(
+                                            "Qwen4 scheduled multi-lane tree injected sampled submit error for seq {}",
+                                            req.seq_id
+                                        )));
+                                    }
+                                    let st = sampled_trees[idx].as_ref().ok_or_else(|| {
+                                        Error::from_reason(
+                                            "Qwen4 scheduled multi-lane tree missing sampled tree",
+                                        )
+                                    })?;
+                                    let sampling_cfg =
+                                        req.params.sampling_config.unwrap_or_default();
+                                    let rng: &mut dyn rand::Rng = match req.rng.as_deref_mut() {
+                                        Some(r) => r,
+                                        None => &mut fallback_rng,
+                                    };
+                                    submit_sampled_tree_rows(&masked_logits, st, sampling_cfg, rng)
+                                }
+                            })();
+                            match submit_res {
+                                Ok(arr) => lazy_per_lane.push((idx, arr)),
+                                Err(err) => lane_outcomes[idx] = Some(Err(err)),
+                            }
+                        }
+                        if !lazy_per_lane.is_empty() {
+                            let eval_refs: Vec<&MxArray> =
+                                lazy_per_lane.iter().map(|(_, arr)| arr).collect();
+                            MxArray::eval_arrays_with_context(
+                                &eval_refs,
+                                "qwen4::scheduled_multi_lane_tree_accept",
+                            )?;
+                            for (idx, arr) in lazy_per_lane {
+                                let t_l = final_trees[idx].len();
+                                let draw_res = (|| -> Result<Vec<i32>> {
+                                    let raw = arr.to_int32()?;
+                                    if raw.len() != t_l {
+                                        return Err(Error::from_reason(format!(
+                                            "Qwen4 scheduled multi-lane tree lane {idx} drawn len {} != tree len {t_l}",
+                                            raw.len()
+                                        )));
+                                    }
+                                    Ok(raw.as_ref().to_vec())
+                                })();
+                                lane_outcomes[idx] = Some(draw_res);
+                            }
+                        }
+                        let out_vecs: Vec<Result<Vec<i32>>> = lane_outcomes
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, outcome)| {
+                                outcome.unwrap_or_else(|| {
+                                    Err(Error::from_reason(format!(
+                                        "Qwen4 scheduled multi-lane tree lane {idx} missing eval outcome"
+                                    )))
+                                })
                             })
-                        })
-                        .collect();
-                    Ok(out_vecs)
+                            .collect();
+                        Ok(out_vecs)
+                    }
                 }
             })() {
                 Ok(v) => v,
@@ -2403,6 +2668,25 @@ impl super::super::super::Inner {
                     return Err(err);
                 }
             };
+            let verify_ms = verify_started.elapsed().as_secs_f64() * 1e3;
+            if let Some(slot) = inner.draft.as_mut() {
+                slot.cost_model.observe_cuda_tree_verify(
+                    num_lanes,
+                    total_rows,
+                    verify_ms,
+                    max_ctx_len,
+                );
+                let calibrated_cost = slot
+                    .cost_model
+                    .tree_cost_model_for_lanes_ctx(num_lanes, max_ctx_len);
+                slot.multi_tree_stats.record_verify(
+                    num_lanes,
+                    total_rows,
+                    propose_ms,
+                    verify_ms,
+                    calibrated_cost,
+                );
+            }
 
             // 8. Walk each lane's tree on CPU and record pending commits.
             //    Per-lane submission or walk errors (e.g. `submit_sampled_tree_rows`
@@ -2529,8 +2813,10 @@ impl super::super::super::Inner {
             if !pending_map.is_empty()
                 && let Some(slot) = inner.draft.as_mut()
             {
-                slot.pending_multi_lane_tree =
-                    Some(PendingScheduledMultiLaneTree { lanes: pending_map });
+                slot.pending_multi_lane_tree = Some(PendingScheduledMultiLaneTree {
+                    wave_lanes: num_lanes,
+                    lanes: pending_map,
+                });
             }
             Ok(Some(results_vec))
         })
@@ -2547,10 +2833,14 @@ impl super::super::super::Inner {
         if commits.is_empty() {
             return Ok(Vec::new());
         }
+        let commit_started = std::time::Instant::now();
         let mut results: Vec<Result<()>> = Vec::with_capacity(commits.len());
         let mut committed_seqs: Vec<SeqId> = Vec::with_capacity(commits.len());
         let mut tap_flush_by_seq: Vec<(SeqId, Vec<MxArray>)> = Vec::with_capacity(commits.len());
         let mut any_war_eval = false;
+        let mut committed_keep_sum = 0usize;
+        let mut committed_lane_count = 0usize;
+        let mut noncontig_count = 0usize;
 
         self.in_decode_pass(|inner| {
             let keep_window = inner
@@ -2558,6 +2848,11 @@ impl super::super::super::Inner {
                 .as_ref()
                 .map(|s| super::ring_rows(&s.model))
                 .unwrap_or(0);
+            let wave_lanes = inner
+                .draft
+                .as_ref()
+                .and_then(|s| s.pending_multi_lane_tree.as_ref())
+                .map(|p| p.wave_lanes);
             for commit in commits {
                 let seq_id = commit.seq_id;
                 let pool_snapshot = inner
@@ -2685,6 +2980,11 @@ impl super::super::super::Inner {
                         inner.maybe_capture_bf16_decode_checkpoint(seq_id);
                     }
                     committed_seqs.push(seq_id);
+                    committed_keep_sum += keep;
+                    committed_lane_count += 1;
+                    if !commit.is_contiguous_prefix {
+                        noncontig_count += 1;
+                    }
                     Ok(())
                 })();
                 if res.is_err()
@@ -2935,6 +3235,19 @@ impl super::super::super::Inner {
                         );
                     }
                 }
+            }
+            if committed_lane_count > 0
+                && let Some(lanes) = wave_lanes
+                && let Some(slot) = inner.draft.as_mut()
+            {
+                let commit_ms = commit_started.elapsed().as_secs_f64() * 1e3;
+                slot.multi_tree_stats.record_commit(
+                    lanes,
+                    committed_keep_sum,
+                    committed_lane_count,
+                    noncontig_count,
+                    commit_ms,
+                );
             }
             Ok(results)
         })

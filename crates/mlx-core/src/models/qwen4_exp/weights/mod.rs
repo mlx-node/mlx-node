@@ -1528,6 +1528,10 @@ pub struct Store {
     /// false for descriptor-only opens (`Store::open_descriptors`).
     #[cfg(any(unix, windows))]
     ple_files_mapped: bool,
+    /// Persistent parallel worker pool for `mmap`-backed safetensors PLE
+    /// gather/decode (reused across prefills so zero OS threads are spawned per turn).
+    #[cfg(any(unix, windows))]
+    safe_ple_pool: Option<Arc<lookup::SafePlePool>>,
     /// Dedicated read-only file descriptors for `pread`-based PLE decode
     /// (opened with `F_RDAHEAD = 0` on macOS so random row reads never trigger
     /// speculative sequential readahead).
@@ -1982,6 +1986,8 @@ impl Store {
             mapped_files: self.mapped_files.clone(),
             #[cfg(any(unix, windows))]
             ple_files_mapped: self.ple_files_mapped,
+            #[cfg(any(unix, windows))]
+            safe_ple_pool: None,
             #[cfg(unix)]
             ple_files: self.ple_files.clone(),
             #[cfg(unix)]
@@ -2870,6 +2876,8 @@ impl Store {
             mapped_files: HashMap::new(),
             #[cfg(any(unix, windows))]
             ple_files_mapped: false,
+            #[cfg(any(unix, windows))]
+            safe_ple_pool: None,
             #[cfg(unix)]
             ple_files: HashMap::new(),
             #[cfg(unix)]

@@ -3437,6 +3437,96 @@ fn qwen4_mhc_multi_lane_m17_32_parity() {
     }
 }
 
+/// Prefill (`M > 32`) parity test for `hc_down_act_bf16_cuda` covering both
+/// `qwen4_hc_down_act_bf16_mma_cuda` (`M = 33, 64`) and
+/// `qwen4_hc_down_act_bf16_prefill_cuda` (`M = 130, 512`) across both
+/// geometries `(H=2048, R=256)` and `(H=2560, R=320)` and all dense inject
+/// modes (`None`, `DenseBf16`, `DenseFp16`, `DenseFp32`).
+#[test]
+fn qwen4_hc_down_act_bf16_prefill_parity() {
+    if !cuda_available() {
+        return;
+    }
+    const HC: usize = 4;
+    let mut rng = Rng::new(0x4D48_BF64);
+
+    for (h_dim, rank) in [(2048usize, 256usize), (2560usize, 320usize)] {
+        let w_dim = h_dim * HC;
+        let wd_vals: Vec<f32> = (0..rank * w_dim)
+            .map(|_| f32_round_bf16(rng.uniform(-0.04, 0.04)))
+            .collect();
+        let wd_bf16 = bf16_array(&wd_vals, &[rank as i64, w_dim as i64]);
+        let wd_t = wd_bf16.transpose(Some(&[1, 0])).unwrap();
+
+        let wi_vals: Vec<f32> = (0..HC * w_dim)
+            .map(|_| f32_round_bf16(rng.uniform(-0.05, 0.05)))
+            .collect();
+        let wi_bf16 = bf16_array(&wi_vals, &[HC as i64, w_dim as i64]);
+        let wi_f32 = MxArray::from_float32(&wi_vals, &[HC as i64, w_dim as i64]).unwrap();
+        let wi_f16 = wi_f32.astype(DType::Float16).unwrap();
+        let wi_t = wi_bf16.transpose(Some(&[1, 0])).unwrap();
+
+        for m in [33usize, 64, 130, 512] {
+            let norm_vals: Vec<f32> = (0..m * w_dim)
+                .map(|_| f32_round_bf16(rng.uniform(-1.2, 1.2)))
+                .collect();
+            let norm_in = bf16_array(&norm_vals, &[1, m as i64, w_dim as i64]);
+            let norm_2d = norm_in.reshape(&[m as i64, w_dim as i64]).unwrap();
+
+            let ref_down_raw = read_bf16_f32(&norm_2d.matmul(&wd_t).unwrap());
+            let ref_down: Vec<f32> = ref_down_raw
+                .iter()
+                .map(|&v| silu_bf16(f32_round_bf16(v * 0.25)))
+                .collect();
+            let ref_inj_raw = read_bf16_f32(&norm_2d.matmul(&wi_t).unwrap());
+            let ref_inj: Vec<f32> = ref_inj_raw
+                .iter()
+                .map(|&v| {
+                    let sc = f32_round_bf16(v * 0.25);
+                    f32_round_bf16(f32_round_bf16(sigmoid_f32(sc)) * 2.0)
+                })
+                .collect();
+
+            let (got_down_none, got_inj_none) =
+                hc_down_act_bf16_cuda(&norm_in, &wd_bf16, Qwen4HcInjectWeight::None)
+                    .unwrap()
+                    .expect("BF16 hc_down_act prefill (None) admitted");
+            assert!(got_inj_none.is_none());
+            assert_close(
+                &format!("hc_down_act_bf16 H={h_dim} M={m} (None) down"),
+                &read_bf16_f32(&got_down_none),
+                &ref_down,
+                4e-2,
+                4e-3,
+            );
+
+            for (tag, inj_w) in [
+                ("DenseBf16", Qwen4HcInjectWeight::DenseBf16(&wi_bf16)),
+                ("DenseFp16", Qwen4HcInjectWeight::DenseFp16(&wi_f16)),
+                ("DenseFp32", Qwen4HcInjectWeight::DenseFp32(&wi_f32)),
+            ] {
+                let (got_down, got_inj) = hc_down_act_bf16_cuda(&norm_in, &wd_bf16, inj_w)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("BF16 hc_down_act prefill ({tag}, M={m}) admitted"));
+                assert_close(
+                    &format!("hc_down_act_bf16 H={h_dim} M={m} ({tag}) down"),
+                    &read_bf16_f32(&got_down),
+                    &ref_down,
+                    4e-2,
+                    4e-3,
+                );
+                assert_close(
+                    &format!("hc_down_act_bf16 H={h_dim} M={m} ({tag}) inj"),
+                    &read_bf16_f32(got_inj.as_ref().expect("fused inject output")),
+                    &ref_inj,
+                    4e-2,
+                    4e-3,
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn qwen4_35b_ple_h2048_and_workspace_switch_parity() {
     if !cuda_available() {
@@ -3998,6 +4088,199 @@ fn qwen4_moe_nvfp4_all_regimes_parity() {
             );
         }
     }
+}
+
+/// Multi-wave persistent `q4nv_fp4_down` parity test (`total_units > gridDim.x`):
+/// forces each CTA to iterate multiple `(n_block, tile)` units and exercises
+/// the `sh.st` / `sh.s_out` union `__syncthreads()` boundary across both hot
+/// (`BM=128`) and cold (`BM=32`) buckets.
+#[test]
+fn qwen4_moe_nvfp4_persistent_down_multi_wave_parity() {
+    if !cuda_available() {
+        return;
+    }
+    const E: usize = 96;
+    const H: usize = 512;
+    const I: usize = 128;
+    const K: usize = 4;
+    const M: usize = 64;
+    let mut rng = Rng::new(0x5045_5253);
+
+    let (wg, sg, go, _go_v, wg_deq) = build_nvfp4_bank(&mut rng, E, I, H, 0.05, 0.20);
+    let (wu, su, uo, _uo_v, wu_deq) = build_nvfp4_bank(&mut rng, E, I, H, 0.05, 0.20);
+    let (wd, sd, d_o, _do_v, wd_deq) = build_nvfp4_bank(&mut rng, E, H, I, 0.05, 0.20);
+
+    let x_vals: Vec<f32> = (0..M * H)
+        .map(|_| f32_round_bf16(rng.uniform(-1.0, 1.0)))
+        .collect();
+    let mut ids = vec![0u32; M * K];
+    let mut ws = vec![0.0f32; M * K];
+    for t in 0..M {
+        // Expert 0 is hot (64 hits -> BM=128); experts 1..E are cold (1..3 hits -> BM=32).
+        let e0 = 0u32;
+        let e1 = (1 + (t % (E - 1))) as u32;
+        let e2 = (1 + ((t + 31) % (E - 1))) as u32;
+        let e3 = (1 + ((t + 62) % (E - 1))) as u32;
+        let chosen = [e0, e1, e2, e3];
+        let raw = [0.40f32, 0.30, 0.20, 0.10];
+        for k in 0..K {
+            ids[t * K + k] = chosen[k];
+            ws[t * K + k] = raw[k];
+        }
+    }
+
+    let x_arr = bf16_array(&x_vals, &[M as i64, H as i64]);
+    let ids_arr = MxArray::from_uint32(&ids, &[M as i64, K as i64]).unwrap();
+    let w_arr = MxArray::from_float32(&ws, &[M as i64, K as i64]).unwrap();
+
+    let f32_to_ue4m3_rn = |val: f32| -> u8 {
+        if val.is_nan() || val <= 0.0 {
+            return 0;
+        }
+        if val >= 448.0 {
+            return 0x7E;
+        }
+        let u = val.to_bits();
+        let exp32 = ((u >> 23) & 0xFF) as i32;
+        let mant32 = u & 0x7F_FFFF;
+        let mut e8 = exp32 - 120;
+        if e8 > 0 {
+            let mut m3 = mant32 >> 20;
+            let rem = mant32 & 0xF_FFFF;
+            if rem > 0x8_0000 || (rem == 0x8_0000 && (m3 & 1) != 0) {
+                m3 += 1;
+                if m3 == 8 {
+                    m3 = 0;
+                    e8 += 1;
+                }
+            }
+            return (((e8 as u32) << 3) | m3).min(0x7E) as u8;
+        }
+        (val * 512.0).round_ties_even().clamp(0.0, 8.0) as u8
+    };
+    let ue4m3_to_f32 = |b: u8| -> f32 {
+        let b7 = b & 0x7F;
+        let e = (b7 >> 3) & 0xF;
+        let m = b7 & 0x7;
+        if e == 0 {
+            (m as f32) * (1.0 / 512.0)
+        } else {
+            (1.0 + (m as f32) * 0.125) * 2.0f32.powi(i32::from(e) - 7)
+        }
+    };
+    let f32_to_e2m1_deq = |val: f32| -> f32 {
+        let a = val.abs();
+        let mag = if a <= 0.25 {
+            0.0
+        } else if a < 0.75 {
+            0.5
+        } else if a <= 1.25 {
+            1.0
+        } else if a < 1.75 {
+            1.5
+        } else if a <= 2.5 {
+            2.0
+        } else if a < 3.5 {
+            3.0
+        } else if a <= 5.0 {
+            4.0
+        } else {
+            6.0
+        };
+        if val.is_sign_negative() { -mag } else { mag }
+    };
+    let quant_deq_row = |row: &[f32], dynamic_row_scale: bool| -> Vec<f32> {
+        let k_len = row.len();
+        let (valid, g_row, inv_g) = if dynamic_row_scale {
+            let am = row.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            if am > 0.0 && am.is_finite() {
+                (true, 2688.0 / am, am * (1.0 / 2688.0))
+            } else {
+                (false, 1.0, 0.0)
+            }
+        } else {
+            (true, 1.0, 1.0)
+        };
+        let mut out = vec![0.0f32; k_len];
+        for blk in 0..(k_len / 16) {
+            let s = &row[blk * 16..(blk + 1) * 16];
+            let bam = s.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let sf8 = if valid {
+                f32_to_ue4m3_rn(g_row * bam * (1.0 / 6.0))
+            } else {
+                0
+            };
+            let sf = ue4m3_to_f32(sf8);
+            let inv_sf = if sf > 0.0 { g_row / sf } else { 0.0 };
+            for j in 0..16 {
+                out[blk * 16 + j] = f32_to_e2m1_deq(s[j] * inv_sf) * sf * inv_g;
+            }
+        }
+        out
+    };
+
+    let mut ref_fp4 = vec![0.0f32; M * H];
+    for t in 0..M {
+        let xr_q = quant_deq_row(&x_vals[t * H..(t + 1) * H], true);
+        let mut y_q = vec![0.0f64; H];
+        for k in 0..K {
+            let e = ids[t * K + k] as usize;
+            let wk = ws[t * K + k] as f64;
+            let mut mid_pre = vec![0.0f32; I];
+            for i in 0..I {
+                let g_row = &wg_deq[(e * I + i) * H..(e * I + i + 1) * H];
+                let u_row = &wu_deq[(e * I + i) * H..(e * I + i + 1) * H];
+                let mut gq = 0.0f64;
+                let mut uq = 0.0f64;
+                for h in 0..H {
+                    let xv = xr_q[h] as f64;
+                    gq += xv * (g_row[h] as f64);
+                    uq += xv * (u_row[h] as f64);
+                }
+                mid_pre[i] = ((gq / (1.0 + (-gq).exp())) * uq) as f32;
+            }
+            let mid_q = quant_deq_row(&mid_pre, false);
+            for h in 0..H {
+                let d_row = &wd_deq[(e * H + h) * I..(e * H + h + 1) * I];
+                let mut dq = 0.0f64;
+                for i in 0..I {
+                    dq += (mid_q[i] as f64) * (d_row[i] as f64);
+                }
+                y_q[h] += wk * dq;
+            }
+        }
+        for h in 0..H {
+            ref_fp4[t * H + h] = y_q[h] as f32;
+        }
+    }
+
+    let got = moe_nvfp4_cuda(
+        &x_arr,
+        &ids_arr,
+        &w_arr,
+        None,
+        None,
+        &wg,
+        &sg,
+        Some(&go),
+        &wu,
+        &su,
+        Some(&uo),
+        &wd,
+        &sd,
+        Some(&d_o),
+        K as i32,
+    )
+    .unwrap()
+    .expect("moe_nvfp4_cuda(E=96, H=512, M=64) must be admitted");
+
+    assert_close(
+        "moe_nvfp4_persistent_down_multi_wave(exact-fp4-ref)",
+        &read_bf16_f32(&got),
+        &ref_fp4,
+        0.15,
+        0.015,
+    );
 }
 
 #[test]

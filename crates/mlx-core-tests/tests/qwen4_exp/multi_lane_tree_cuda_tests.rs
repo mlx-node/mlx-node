@@ -10,6 +10,7 @@ use mlx_core::engine::hybrid_scheduler::{
 };
 use mlx_core::engine::types::ChatConfig;
 use mlx_core::models::qwen3_5::verify_tree::VerifyTree;
+use mlx_core::models::qwen3_5::verify_tree::sampled::TEST_SAMPLED_TREE_BATCHED_DISPATCHES;
 use mlx_core::stream::{DeviceType, Stream};
 use rand::{RngExt, SeedableRng};
 
@@ -269,6 +270,7 @@ fn cuda_multi_lane_tree_c2_and_c4_greedy_and_sampled_exact_match() {
 
         let greedy_params = make_chat_params(0.0, None, full_depth);
         let waves_before = inner.decoder.verify_lane_tree_waves;
+        let greedy_batched_before = TEST_SAMPLED_TREE_BATCHED_DISPATCHES.with(std::cell::Cell::get);
         for _wave in 0..6 {
             let first_positions: Vec<u32> = (0..num_lanes)
                 .map(|l| (histories[l].len() - 1) as u32)
@@ -328,6 +330,11 @@ fn cuda_multi_lane_tree_c2_and_c4_greedy_and_sampled_exact_match() {
             inner.decoder.verify_lane_tree_waves - waves_before,
             6,
             "c={num_lanes} greedy must execute 6 multi-lane VerifyTree waves"
+        );
+        assert_eq!(
+            TEST_SAMPLED_TREE_BATCHED_DISPATCHES.with(std::cell::Cell::get) - greedy_batched_before,
+            0,
+            "c={num_lanes} greedy must not increment sampled batched dispatch counter"
         );
 
         // Compare EVERY emitted token of EVERY lane against independent AR!
@@ -436,6 +443,7 @@ fn cuda_multi_lane_tree_c2_and_c4_greedy_and_sampled_exact_match() {
         }
         let sampled_params = make_chat_params(0.7, Some(32), full_depth_s);
         let s_waves_before = inner_s.decoder.verify_lane_tree_waves;
+        let s_batched_before = TEST_SAMPLED_TREE_BATCHED_DISPATCHES.with(std::cell::Cell::get);
         for _wave in 0..4 {
             let first_positions: Vec<u32> = (0..num_lanes)
                 .map(|l| (s_histories[l].len() - 1) as u32)
@@ -492,6 +500,11 @@ fn cuda_multi_lane_tree_c2_and_c4_greedy_and_sampled_exact_match() {
             inner_s.decoder.verify_lane_tree_waves - s_waves_before,
             4,
             "c={num_lanes} sampled must execute 4 multi-lane VerifyTree waves"
+        );
+        assert_eq!(
+            TEST_SAMPLED_TREE_BATCHED_DISPATCHES.with(std::cell::Cell::get) - s_batched_before,
+            4,
+            "c={num_lanes} homogeneous sampled waves must take the batched acceptance path"
         );
         // Verify zero post-wave state drift on EVERY sampled lane by taking one
         // scalar AR step on `inner_s` vs a fresh AR replay of the exact committed history!
@@ -2145,15 +2158,43 @@ fn cuda_multi_lane_tree_lane_local_draft_failure_downgrades_only_bad_lane() {
     }
 
     // Verify EVERY lane (healthy spec lane 1, downgraded+healed lane 2, and AR
-    // peer lane 3) matches independent standalone greedy AR bit-for-bit!
+    // peer lane 3) matches independent standalone greedy AR (allowing the same
+    // sub-0.05 synthetic BF16 tie margin as `c2_and_c4_greedy_and_sampled` when
+    // wide multi-lane waves cross `M = 16 -> 17` into `cuda_moe_prefill`).
     for l in 0..3 {
         let want = run_greedy_ar_reference(&gguf_path, Some(16), &prompts[l], emitted_all[l].len());
-        assert_eq!(
-            emitted_all[l],
-            want,
-            "lane {} must match standalone greedy AR reference bit-for-bit",
-            l + 1
-        );
+        if emitted_all[l] != want {
+            let div = emitted_all[l]
+                .iter()
+                .zip(&want)
+                .position(|(a, b)| a != b)
+                .unwrap_or(0);
+            let store = weights::Store::open_fixture(&gguf_path, None).unwrap();
+            let mut c = gguf::config(&store).unwrap();
+            c.indexer_budget = 16;
+            let vision = media::Vision::metadata(&serde_json::Value::Null, &store, &c).unwrap();
+            let mut ref_dec = decoder::Decoder::new(c.clone(), store).unwrap();
+            go_live(&mut ref_dec, 0);
+            ref_dec.paged = Some(paged::create_with_blocks(&c, 64, 64).unwrap());
+            ref_dec.register_cache_limit();
+            ref_dec.weights.publish_live();
+            ref_dec.residency_changed();
+            let mut ref_inner = inner_over(ref_dec, vision, false);
+            ref_inner.scheduled_turn_opened(1);
+            let mut seq_toks = prompts[l].clone();
+            seq_toks.extend_from_slice(&want[..div]);
+            let lrow = prefill_seq(&mut ref_inner, 1, &seq_toks);
+            let got_tok = emitted_all[l][div] as usize;
+            let want_tok = want[div] as usize;
+            let gap = (lrow[want_tok] - lrow[got_tok]).abs();
+            assert!(
+                gap <= 0.05,
+                "lane {} diverged at {div} beyond BF16 tie margin: got={got_tok} ({:.5}) want={want_tok} ({:.5}) gap={gap:.5}",
+                l + 1,
+                lrow[got_tok],
+                lrow[want_tok]
+            );
+        }
     }
 
     // Case B: All speculative lanes fail draft proposal (1 corrupted spec lane +
@@ -3978,6 +4019,416 @@ fn cuda_nvfp4_fp8_end_to_end_prefill_multi_lane_tree_and_compaction_parity() {
         assert!(
             cos_ar > 0.99,
             "post-wave AR lane {l} cosine={cos_ar:.6} <= 0.99"
+        );
+    }
+}
+
+/// Verify batched sampled tree acceptance fast path and all fallback guards in
+/// `try_verify_scheduled_multi_lane_tree`:
+/// 1. Homogeneous sampled lanes (including shared `suppressed_open_token` and
+///    mixed speculative + sampled AR peer) hit `TEST_SAMPLED_TREE_BATCHED_DISPATCHES`.
+/// 2. Heterogeneous sampling configs (different temp/top_k/top_p/suppressed_open_token)
+///    fall back cleanly to the per-lane loop without incrementing the batched counter.
+/// 3. Mixed greedy + sampled falls back cleanly without incrementing the batched counter.
+/// 4. Homogeneous all-sampled wave with `fail_sampled_tree_submit_seq` falls back cleanly
+///    so ONLY the fault-injected lane fails and rolls back while healthy peers commit,
+///    and the next wave resumes the batched path!
+#[test]
+fn cuda_multi_lane_tree_batched_sampled_fallbacks_and_fault_isolation() {
+    if !mlx_core::accelerator::cuda_ops_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+
+    let (_gguf_dir, _gguf_path, _draft_dir, mut inner, full_depth) =
+        build_multi_lane_tree_fixture(Some(16), 96);
+    let vocab = inner.decoder.config.vocab_size;
+
+    let prompts: Vec<Vec<u32>> = (0..3)
+        .map(|l| {
+            let len = 12 + l * 3;
+            (0..len)
+                .map(|i| ((i * (3 + l * 2) + l * 7 + 1) % vocab) as u32)
+                .collect()
+        })
+        .collect();
+
+    let mut histories = prompts.clone();
+    let mut anchors = Vec::with_capacity(3);
+    for l in 0..3 {
+        let seq = (l + 1) as u32;
+        inner.scheduled_turn_opened(seq);
+        if l < 2 {
+            assert!(inner.begin_scheduled_speculation(seq, 0).unwrap());
+        }
+        let logits = prefill_seq(&mut inner, seq, &prompts[l]);
+        let first = argmax_f32(&logits);
+        anchors.push(first);
+        histories[l].push(first);
+    }
+
+    let greedy_params = make_chat_params(0.0, None, full_depth);
+    let sampled_a = make_chat_params(0.7, Some(32), full_depth);
+    let sampled_b = make_chat_params(0.9, Some(16), full_depth);
+    let mut rngs: Vec<rand::rngs::StdRng> = (0..3)
+        .map(|l| rand::rngs::StdRng::seed_from_u64(0xBA7C_1000 + l as u64))
+        .collect();
+
+    // 1. Homogeneous sampled c=3 (2 speculative + 1 AR sampled peer) with shared
+    //    suppressed_open_token -> MUST use batched fast path (counter += 1) and
+    //    never emit the suppressed token!
+    let suppressed_tok = 5u32;
+    let b0 = TEST_SAMPLED_TREE_BATCHED_DISPATCHES.with(std::cell::Cell::get);
+    {
+        let first_positions: Vec<u32> = (0..3).map(|l| (histories[l].len() - 1) as u32).collect();
+        let mut reqs: Vec<ScheduledMultiLaneTreeLaneRequest<'_>> = rngs
+            .iter_mut()
+            .enumerate()
+            .map(|(l, rng)| ScheduledMultiLaneTreeLaneRequest {
+                seq_id: (l + 1) as u32,
+                anchor: anchors[l],
+                first_position: first_positions[l],
+                max_nodes: if l < 2 { 8 } else { 1 },
+                max_depth: if l < 2 { 7 } else { 0 },
+                speculative: l < 2,
+                token_history: &histories[l],
+                params: &sampled_a,
+                suppressed_open_token: Some(suppressed_tok),
+                stop_tokens: &[],
+                rng: Some(rng),
+            })
+            .collect();
+        let outs: Vec<_> = inner
+            .try_verify_scheduled_multi_lane_tree(&mut reqs)
+            .unwrap()
+            .expect("homogeneous sampled + AR wave must be admitted")
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            TEST_SAMPLED_TREE_BATCHED_DISPATCHES.with(std::cell::Cell::get) - b0,
+            1,
+            "homogeneous sampled + AR wave with shared suppressed_open_token must batch"
+        );
+        let commits: Vec<ScheduledMultiLaneTreeCommit<'_>> = (0..3)
+            .map(|l| {
+                let t = &outs[l].tree;
+                assert!(!t.emitted_tokens.is_empty());
+                assert!(
+                    !t.emitted_tokens.contains(&suppressed_tok),
+                    "lane {l} emitted suppressed token {suppressed_tok}"
+                );
+                ScheduledMultiLaneTreeCommit {
+                    seq_id: (l + 1) as u32,
+                    keep_nodes: &t.accepted_nodes,
+                    is_contiguous_prefix: t.is_contiguous_prefix,
+                    emitted_tokens: &t.emitted_tokens,
+                }
+            })
+            .collect();
+        assert!(
+            inner
+                .commit_scheduled_multi_lane_verify_tree(&commits)
+                .unwrap()
+                .iter()
+                .all(Result::is_ok)
+        );
+        for l in 0..3 {
+            let emitted = &outs[l].tree.emitted_tokens;
+            histories[l].extend_from_slice(emitted);
+            anchors[l] = *emitted.last().unwrap();
+        }
+    }
+
+    // 2. Heterogeneous sampling config (sampled_a vs sampled_b) -> MUST fall back cleanly.
+    let b1 = TEST_SAMPLED_TREE_BATCHED_DISPATCHES.with(std::cell::Cell::get);
+    {
+        let first_positions = [
+            (histories[0].len() - 1) as u32,
+            (histories[1].len() - 1) as u32,
+        ];
+        let (r0_slice, r1_slice) = rngs.split_at_mut(1);
+        let mut reqs = vec![
+            ScheduledMultiLaneTreeLaneRequest {
+                seq_id: 1,
+                anchor: anchors[0],
+                first_position: first_positions[0],
+                max_nodes: 8,
+                max_depth: 7,
+                speculative: true,
+                token_history: &histories[0],
+                params: &sampled_a,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: Some(&mut r0_slice[0]),
+            },
+            ScheduledMultiLaneTreeLaneRequest {
+                seq_id: 2,
+                anchor: anchors[1],
+                first_position: first_positions[1],
+                max_nodes: 8,
+                max_depth: 7,
+                speculative: true,
+                token_history: &histories[1],
+                params: &sampled_b,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: Some(&mut r1_slice[0]),
+            },
+        ];
+        let outs: Vec<_> = inner
+            .try_verify_scheduled_multi_lane_tree(&mut reqs)
+            .unwrap()
+            .expect("heterogeneous sampled wave must be admitted")
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            TEST_SAMPLED_TREE_BATCHED_DISPATCHES.with(std::cell::Cell::get) - b1,
+            0,
+            "heterogeneous sampling configs must fall back to per-lane submission"
+        );
+        let commits: Vec<ScheduledMultiLaneTreeCommit<'_>> = (0..2)
+            .map(|l| ScheduledMultiLaneTreeCommit {
+                seq_id: (l + 1) as u32,
+                keep_nodes: &outs[l].tree.accepted_nodes,
+                is_contiguous_prefix: outs[l].tree.is_contiguous_prefix,
+                emitted_tokens: &outs[l].tree.emitted_tokens,
+            })
+            .collect();
+        assert!(
+            inner
+                .commit_scheduled_multi_lane_verify_tree(&commits)
+                .unwrap()
+                .iter()
+                .all(Result::is_ok)
+        );
+        for l in 0..2 {
+            let emitted = &outs[l].tree.emitted_tokens;
+            histories[l].extend_from_slice(emitted);
+            anchors[l] = *emitted.last().unwrap();
+        }
+    }
+
+    // 3. Mixed greedy + sampled -> MUST fall back cleanly.
+    let b2 = TEST_SAMPLED_TREE_BATCHED_DISPATCHES.with(std::cell::Cell::get);
+    {
+        let first_positions = [
+            (histories[0].len() - 1) as u32,
+            (histories[1].len() - 1) as u32,
+        ];
+        let (r0_slice, r1_slice) = rngs.split_at_mut(1);
+        let mut reqs = vec![
+            ScheduledMultiLaneTreeLaneRequest {
+                seq_id: 1,
+                anchor: anchors[0],
+                first_position: first_positions[0],
+                max_nodes: 8,
+                max_depth: 7,
+                speculative: true,
+                token_history: &histories[0],
+                params: &greedy_params,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: Some(&mut r0_slice[0]),
+            },
+            ScheduledMultiLaneTreeLaneRequest {
+                seq_id: 2,
+                anchor: anchors[1],
+                first_position: first_positions[1],
+                max_nodes: 8,
+                max_depth: 7,
+                speculative: true,
+                token_history: &histories[1],
+                params: &sampled_a,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: Some(&mut r1_slice[0]),
+            },
+        ];
+        let outs: Vec<_> = inner
+            .try_verify_scheduled_multi_lane_tree(&mut reqs)
+            .unwrap()
+            .expect("mixed greedy+sampled wave must be admitted")
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            TEST_SAMPLED_TREE_BATCHED_DISPATCHES.with(std::cell::Cell::get) - b2,
+            0,
+            "mixed greedy+sampled wave must not take the batched sampled fast path"
+        );
+        let commits: Vec<ScheduledMultiLaneTreeCommit<'_>> = (0..2)
+            .map(|l| ScheduledMultiLaneTreeCommit {
+                seq_id: (l + 1) as u32,
+                keep_nodes: &outs[l].tree.accepted_nodes,
+                is_contiguous_prefix: outs[l].tree.is_contiguous_prefix,
+                emitted_tokens: &outs[l].tree.emitted_tokens,
+            })
+            .collect();
+        assert!(
+            inner
+                .commit_scheduled_multi_lane_verify_tree(&commits)
+                .unwrap()
+                .iter()
+                .all(Result::is_ok)
+        );
+        for l in 0..2 {
+            let emitted = &outs[l].tree.emitted_tokens;
+            histories[l].extend_from_slice(emitted);
+            anchors[l] = *emitted.last().unwrap();
+        }
+    }
+
+    // 4. Homogeneous all-sampled wave with `fail_sampled_tree_submit_seq = Some(1)`:
+    //    ONLY the fault-injection hook disqualifies batching -> lane 1 fails and
+    //    rolls back cleanly while lane 2 commits, then the next wave batches again!
+    let lane1_len_before = inner
+        .decoder
+        .paged
+        .as_ref()
+        .unwrap()
+        .request_tokens_for(1)
+        .unwrap()
+        .len();
+    inner.draft.as_mut().unwrap().fail_sampled_tree_submit_seq = Some(1);
+    let b3 = TEST_SAMPLED_TREE_BATCHED_DISPATCHES.with(std::cell::Cell::get);
+    {
+        let first_positions = [
+            (histories[0].len() - 1) as u32,
+            (histories[1].len() - 1) as u32,
+        ];
+        let (r0_slice, r1_slice) = rngs.split_at_mut(1);
+        let mut reqs = vec![
+            ScheduledMultiLaneTreeLaneRequest {
+                seq_id: 1,
+                anchor: anchors[0],
+                first_position: first_positions[0],
+                max_nodes: 8,
+                max_depth: 7,
+                speculative: true,
+                token_history: &histories[0],
+                params: &sampled_a,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: Some(&mut r0_slice[0]),
+            },
+            ScheduledMultiLaneTreeLaneRequest {
+                seq_id: 2,
+                anchor: anchors[1],
+                first_position: first_positions[1],
+                max_nodes: 8,
+                max_depth: 7,
+                speculative: true,
+                token_history: &histories[1],
+                params: &sampled_a,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: Some(&mut r1_slice[0]),
+            },
+        ];
+        let outs = inner
+            .try_verify_scheduled_multi_lane_tree(&mut reqs)
+            .expect("fault-injected homogeneous sampled wave must isolate per-lane Err")
+            .expect("wave must remain admitted");
+        assert_eq!(
+            TEST_SAMPLED_TREE_BATCHED_DISPATCHES.with(std::cell::Cell::get) - b3,
+            0,
+            "fail_sampled_tree_submit_seq must bypass batched path for per-lane isolation"
+        );
+        assert!(outs[0].is_err(), "seq 1 must fail via fault injection");
+        let lane2_out = outs[1].as_ref().expect("healthy peer seq 2 must succeed");
+        let commits = [ScheduledMultiLaneTreeCommit {
+            seq_id: 2,
+            keep_nodes: &lane2_out.tree.accepted_nodes,
+            is_contiguous_prefix: lane2_out.tree.is_contiguous_prefix,
+            emitted_tokens: &lane2_out.tree.emitted_tokens,
+        }];
+        assert!(
+            inner
+                .commit_scheduled_multi_lane_verify_tree(&commits)
+                .unwrap()
+                .iter()
+                .all(Result::is_ok)
+        );
+        assert_eq!(
+            inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .request_tokens_for(1)
+                .unwrap()
+                .len(),
+            lane1_len_before,
+            "failed seq 1 must roll back its uncommitted KV tokens"
+        );
+        histories[1].extend_from_slice(&lane2_out.tree.emitted_tokens);
+        anchors[1] = *lane2_out.tree.emitted_tokens.last().unwrap();
+    }
+
+    // Next homogeneous wave recovers and takes the batched fast path again!
+    let b4 = TEST_SAMPLED_TREE_BATCHED_DISPATCHES.with(std::cell::Cell::get);
+    {
+        let first_positions = [
+            (histories[0].len() - 1) as u32,
+            (histories[1].len() - 1) as u32,
+        ];
+        let (r0_slice, r1_slice) = rngs.split_at_mut(1);
+        let mut reqs = vec![
+            ScheduledMultiLaneTreeLaneRequest {
+                seq_id: 1,
+                anchor: anchors[0],
+                first_position: first_positions[0],
+                max_nodes: 8,
+                max_depth: 7,
+                speculative: true,
+                token_history: &histories[0],
+                params: &sampled_a,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: Some(&mut r0_slice[0]),
+            },
+            ScheduledMultiLaneTreeLaneRequest {
+                seq_id: 2,
+                anchor: anchors[1],
+                first_position: first_positions[1],
+                max_nodes: 8,
+                max_depth: 7,
+                speculative: true,
+                token_history: &histories[1],
+                params: &sampled_a,
+                suppressed_open_token: None,
+                stop_tokens: &[],
+                rng: Some(&mut r1_slice[0]),
+            },
+        ];
+        let outs: Vec<_> = inner
+            .try_verify_scheduled_multi_lane_tree(&mut reqs)
+            .unwrap()
+            .expect("recovery homogeneous sampled wave must be admitted")
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            TEST_SAMPLED_TREE_BATCHED_DISPATCHES.with(std::cell::Cell::get) - b4,
+            1,
+            "recovery wave after one-shot fault injection must resume batched acceptance"
+        );
+        let commits: Vec<ScheduledMultiLaneTreeCommit<'_>> = (0..2)
+            .map(|l| ScheduledMultiLaneTreeCommit {
+                seq_id: (l + 1) as u32,
+                keep_nodes: &outs[l].tree.accepted_nodes,
+                is_contiguous_prefix: outs[l].tree.is_contiguous_prefix,
+                emitted_tokens: &outs[l].tree.emitted_tokens,
+            })
+            .collect();
+        assert!(
+            inner
+                .commit_scheduled_multi_lane_verify_tree(&commits)
+                .unwrap()
+                .iter()
+                .all(Result::is_ok)
         );
     }
 }

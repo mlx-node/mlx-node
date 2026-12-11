@@ -66,8 +66,8 @@ mlx_array* mlx_array_from_uint32(const uint32_t* data,
 }
 
 // Allocate ONE evaluated uint32 backing buffer for `data[0..total_words]` and
-// carve `num_views` already-available int32/uint32 sub-views sharing that
-// buffer (zero Slice primitives, zero graph nodes). On any validation or
+// carve `num_views` already-available int32/uint32/float32 sub-views sharing
+// that buffer (zero Slice primitives, zero graph nodes). On any validation or
 // runtime error, zeroes every entry of `out_views` and returns false.
 bool mlx_array_pack_u32_views(const uint32_t* data,
                               size_t total_words,
@@ -101,7 +101,8 @@ bool mlx_array_pack_u32_views(const uint32_t* data,
     // Pass 1: validate every view spec before allocating anything.
     size_t shape_cursor = 0;
     for (size_t i = 0; i < num_views; ++i) {
-      if (dtypes[i] != BridgeDType::INT32 && dtypes[i] != BridgeDType::UINT32) {
+      if (dtypes[i] != BridgeDType::INT32 && dtypes[i] != BridgeDType::UINT32 &&
+          dtypes[i] != BridgeDType::FLOAT32) {
         return false;
       }
       const size_t nd = ndims[i];

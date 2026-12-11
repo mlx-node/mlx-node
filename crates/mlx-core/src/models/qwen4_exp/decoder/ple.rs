@@ -421,6 +421,32 @@ impl Decoder {
         Ok(ids)
     }
 
+    /// True when every safetensors PLE shard is `mmap`-backed (FP8/BF16/F16,
+    /// not GPU-resident) and worker threads are allowed, so Layer `p`'s PLE
+    /// gather + decode can overlap asynchronously with Layer `p - 1` on GPU.
+    pub(super) fn can_async_safe_ple(&self) -> bool {
+        if self.gguf()
+            || self.in_mtp()
+            || self.config.ple_layer_ids.is_empty()
+            || !self.weights.allows_ple_workers()
+        {
+            return false;
+        }
+        self.config.ple_layer_ids.iter().all(|&layer| {
+            layer
+                .checked_sub(1)
+                .and_then(|i| self.ple_meta.get(i))
+                .and_then(Option::as_ref)
+                .and_then(|meta| meta.shards.as_deref())
+                .is_some_and(|shards| {
+                    !shards.is_empty()
+                        && shards
+                            .iter()
+                            .all(|(name, _)| self.weights.can_direct_mmap_safe_ple(name))
+                })
+        })
+    }
+
     /// True when every safetensors PLE shard skips background row prefetch
     /// (e.g. mmap-backed FP8/BF16 PLE shards on Unix/Windows or GPU-resident banks).
     fn skips_safe_ple_prefetch(&self) -> bool {
@@ -1003,26 +1029,29 @@ impl Decoder {
         Ok((!entries.is_empty()).then_some(PendingPleBatch { entries }))
     }
 
-    /// Start async parallel `pread` + NEON PLE decoding for the given 0-based
-    /// `ple_layers` over single-window prefill `tokens` continuing
-    /// `&self.history`, so I/O + decoding overlaps with the preceding layer's
-    /// GPU prefill compute and joins via [`Self::ple_embeddings_or_pending`]
-    /// or [`Self::finish_async_ple`].
+    /// Start async parallel PLE decoding for the given 0-based `ple_layers`
+    /// over single-window prefill `tokens` continuing `&self.history`, so host
+    /// I/O + decoding overlaps with the preceding layer's GPU prefill compute
+    /// and joins via [`Self::ple_embeddings_or_pending`] or
+    /// [`Self::finish_async_ple`].
     ///
+    /// Supports both inline GGUF PLE (`PlePool` on Unix) and `mmap`-backed
+    /// safetensors FP8/BF16/F16 PLE (`SafePlePool` on Unix/Windows).
     /// Callers should arm only the next upcoming PLE layer (typically `&[1]`
     /// before Layer 0, or `&[p]` before Layer `p - 1`) so peak RAM stays
-    /// bounded to one PLE batch at a time. Returns `Ok(None)` for safetensors,
-    /// non-GGUF, F32/BF16 tables, resident banks, or non-Unix builds.
+    /// bounded to one PLE batch at a time.
     pub fn begin_async_ple_prefill(
         &mut self,
         ple_layers: &[usize],
         tokens: &[u32],
     ) -> Result<Option<PendingPleBatch>> {
-        if ple_layers.is_empty()
-            || tokens.is_empty()
-            || !self.gguf()
-            || !self.weights.can_direct_inline(GGUF_PLE_KEY)
-        {
+        if ple_layers.is_empty() || tokens.is_empty() {
+            return Ok(None);
+        }
+        if !self.gguf() {
+            return self.begin_async_safe_ple_prefill(ple_layers, tokens);
+        }
+        if !self.weights.can_direct_inline(GGUF_PLE_KEY) {
             return Ok(None);
         }
         let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
@@ -1052,6 +1081,68 @@ impl Decoder {
                 self.weights.begin_async_ple_lookup(GGUF_PLE_KEY, &rows)?
             };
             if let Some(handle) = handle {
+                entries.push(PendingPleEntry {
+                    layer,
+                    window: 0,
+                    total_tokens: tokens.len(),
+                    handle,
+                });
+            }
+        }
+        Ok((!entries.is_empty()).then_some(PendingPleBatch { entries }))
+    }
+
+    fn begin_async_safe_ple_prefill(
+        &mut self,
+        ple_layers: &[usize],
+        tokens: &[u32],
+    ) -> Result<Option<PendingPleBatch>> {
+        if !self.can_async_safe_ple() {
+            return Ok(None);
+        }
+        let mut entries = Vec::with_capacity(ple_layers.len());
+        for &layer in ple_layers {
+            if self.ple_meta_for(layer).is_none() {
+                continue;
+            }
+            let ids = self.ple_hash_ids(layer, tokens)?;
+            if ids.is_empty() {
+                continue;
+            }
+            let Some(shards) = self
+                .ple_meta
+                .get(layer)
+                .and_then(Option::as_ref)
+                .and_then(|meta| meta.shards.as_deref())
+            else {
+                continue;
+            };
+            let mut by_shard: Vec<Vec<(usize, usize)>> = vec![Vec::new(); shards.len()];
+            for (position, &id) in ids.iter().enumerate() {
+                let mut local = id as usize;
+                let mut found = false;
+                for (shard_idx, (_, count)) in shards.iter().enumerate() {
+                    if local < *count {
+                        by_shard[shard_idx].push((position, local));
+                        found = true;
+                        break;
+                    }
+                    local -= *count;
+                }
+                if !found {
+                    return Err(Error::from_reason("PLE row outside checkpoint vocabulary"));
+                }
+            }
+            let shard_reqs: Vec<(&str, &[(usize, usize)])> = shards
+                .iter()
+                .zip(by_shard.iter())
+                .filter(|(_, pairs)| !pairs.is_empty())
+                .map(|((name, _), pairs)| (name.as_str(), pairs.as_slice()))
+                .collect();
+            if let Some(handle) = self
+                .weights
+                .begin_async_sharded_ple_lookup(&shard_reqs, ids.len())?
+            {
                 entries.push(PendingPleEntry {
                     layer,
                     window: 0,

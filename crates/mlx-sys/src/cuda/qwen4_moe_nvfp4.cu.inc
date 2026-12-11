@@ -1749,9 +1749,11 @@ void q4nv_fp4_gate_up_swiglu(
 
 )cuda"
 R"cuda(
-// 3D. Blackwell Native sm_120a/sm_121a 2D-Grid BN=128 FP4xFP4 Down Projection
-//     Folds d_outer[e] and writes coalesced BF16 down_out[sorted_idx, H].
-//     Grid: dim3(H / 128, max_tiles, 1), Block: dim3(BM == 128 ? 256 : 128, 1, 1).
+// 3D. Blackwell Native sm_120a/sm_121a Persistent N-Block-Major BN=128 FP4xFP4
+//     Down Projection. Folds d_outer[e] and writes coalesced BF16 down_out[sorted_idx, H].
+//     Hot:  BM=128, 8 warps (256 thr), 2 CTAs/SM.
+//     Cold: BM=32,  4 warps (128 thr), 4 CTAs/SM.
+//     Grid: dim3(nv_persistent_grid, 1, 1), Block: dim3(BM == 128 ? 256 : 128, 1, 1).
 template <int BM, bool IS_COLD>
 __global__ __launch_bounds__(BM == 128 ? 256 : 128, BM == 128 ? 2 : 4)
 void q4nv_fp4_down(
@@ -1773,23 +1775,16 @@ void q4nv_fp4_down(
   constexpr int M_ITERS = (BM == 128) ? 4 : 2;
   constexpr int BLOCK_SZ = (BM == 128) ? 256 : 128;
 
-  const int n_block = static_cast<int>(blockIdx.x);
-  const int local_tile = static_cast<int>(blockIdx.y);
+  const int n_blocks = H >> 7; // H / 128
   const int base_tile = IS_COLD ? __ldg(num_tiles + 1) : 0;
-  const int n_tiles = IS_COLD ? (__ldg(num_tiles) - base_tile) : __ldg(num_tiles + 1);
-  if (local_tile >= n_tiles) return;
-
-  const int tile_idx = base_tile + local_tile;
-  const int expert = __ldg(tile_expert + tile_idx);
-  const int begin = __ldg(tile_begin + tile_idx);
-  const int cnt = __ldg(tile_end + tile_idx) - begin;
-  if (cnt <= 0) return;
+  const int tile_cnt = IS_COLD ? (__ldg(num_tiles) - base_tile) : __ldg(num_tiles + 1);
+  const int total_units = tile_cnt * n_blocks;
+  if (tile_cnt <= 0 || static_cast<int>(blockIdx.x) >= total_units) return;
 
   const int k_steps = I >> 6; // I / 64
   const int i_u4 = I >> 5;    // I / 32
   const int i_su32 = I >> 6;  // I / 64
   const int h_u4 = H >> 3;    // H / 8 (BF16 uint4 stride)
-  const float d_o = q4nv_load_outer(d_outer, expert, d_outer_stride);
 
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
@@ -1823,48 +1818,6 @@ void q4nv_fp4_down(
   const int bc = tid & 1;
   const int bcs = bc ^ ((br >> 2) & 1);
 
-  const int col0 = n_block * 128;
-  bool a_valid = false;
-  const uint4* a_src = mq_u4;
-  const unsigned int* sa_src = ms_u32;
-  if (BM == 128 || tid < 64) {
-    a_valid = (arow < cnt);
-    const size_t srow = a_valid ? static_cast<size_t>(begin + arow) : 0u;
-    a_src = mq_u4 + srow * i_u4 + ahalf;
-    sa_src = ms_u32 + srow * i_su32;
-  }
-
-  const size_t exp_base = static_cast<size_t>(expert) * H + col0;
-  const uint4* b_src = w_u4 + (exp_base + br) * i_u4 + bc;
-  [[maybe_unused]] const uint4* b1_src = (BM == 32) ? (w_u4 + (exp_base + br + 64) * i_u4 + bc) : w_u4;
-  const unsigned int* sb_src = (BM == 32 || tid < 128) ? (ws_u32 + (exp_base + tid) * i_su32) : ws_u32;
-
-  auto load_stage = [&](int s_idx, int step) {
-    Fp4DnStage& p = sh.st[s_idx];
-    if constexpr (BM == 128) {
-      q4nv_cp_async16_ca_zfill(&p.a[arow][acs], a_src + step * 2, a_valid);
-      if (!ahalf) q4nv_cp_async4_ca_zfill(&p.sa[arow], sa_src + step, a_valid);
-      ptx_cp_async16_cg(&p.b[br][bcs], b_src + step * 2);
-      if (tid < 128) ptx_cp_async4_ca(&p.sb[tid], sb_src + step);
-    } else {
-      if (tid < 64) {
-        q4nv_cp_async16_ca_zfill(&p.a[arow][acs], a_src + step * 2, a_valid);
-        if (!ahalf) q4nv_cp_async4_ca_zfill(&p.sa[arow], sa_src + step, a_valid);
-      }
-      ptx_cp_async16_cg(&p.b[br][bcs], b_src + step * 2);
-      ptx_cp_async16_cg(&p.b[br + 64][bcs], b1_src + step * 2);
-      ptx_cp_async4_ca(&p.sb[tid], sb_src + step);
-    }
-  };
-
-#pragma unroll
-  for (int s = 0; s < PSTAGES - 1; ++s) {
-    if (s < k_steps) {
-      load_stage(s, s);
-    }
-    ptx_cp_commit();
-  }
-
   const int la_row_off = (lane & 15);
   const int la_chk = lane >> 4;
   const int lb_row_base = wn * 32 + ((lane >> 4) << 3) + (lane & 7);
@@ -1872,80 +1825,139 @@ void q4nv_fp4_down(
   const int lb_cb0 = lb_chk ^ ((lb_row_base >> 2) & 1);
   const int c_sc0 = wn * 32 + g;
 
-  float acc[M_ITERS][4][4];
-#pragma unroll
-  for (int mi = 0; mi < M_ITERS; ++mi) {
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      acc[mi][j][0] = acc[mi][j][1] = acc[mi][j][2] = acc[mi][j][3] = 0.0f;
+  for (int unit = static_cast<int>(blockIdx.x);
+       unit < total_units;
+       unit += static_cast<int>(gridDim.x)) {
+    const int n_block = unit / tile_cnt;
+    const int local_tile = unit - n_block * tile_cnt;
+    const int tile_idx = base_tile + local_tile;
+    const int expert = __ldg(tile_expert + tile_idx);
+    const int begin = __ldg(tile_begin + tile_idx);
+    const int cnt = __ldg(tile_end + tile_idx) - begin;
+    if (cnt <= 0) continue;
+
+    const float d_o = q4nv_load_outer(d_outer, expert, d_outer_stride);
+    const int col0 = n_block * 128;
+    bool a_valid = false;
+    const uint4* a_src = mq_u4;
+    const unsigned int* sa_src = ms_u32;
+    if (BM == 128 || tid < 64) {
+      a_valid = (arow < cnt);
+      const size_t srow = a_valid ? static_cast<size_t>(begin + arow) : 0u;
+      a_src = mq_u4 + srow * i_u4 + ahalf;
+      sa_src = ms_u32 + srow * i_su32;
     }
-  }
+
+    const size_t exp_base = static_cast<size_t>(expert) * H + col0;
+    const uint4* b_src = w_u4 + (exp_base + br) * i_u4 + bc;
+    [[maybe_unused]] const uint4* b1_src =
+        (BM == 32) ? (w_u4 + (exp_base + br + 64) * i_u4 + bc) : w_u4;
+    const unsigned int* sb_src =
+        (BM == 32 || tid < 128) ? (ws_u32 + (exp_base + tid) * i_su32) : ws_u32;
+
+    auto load_stage = [&](int s_idx, int step) {
+      Fp4DnStage& p = sh.st[s_idx];
+      if constexpr (BM == 128) {
+        q4nv_cp_async16_ca_zfill(&p.a[arow][acs], a_src + step * 2, a_valid);
+        if (!ahalf) q4nv_cp_async4_ca_zfill(&p.sa[arow], sa_src + step, a_valid);
+        ptx_cp_async16_cg(&p.b[br][bcs], b_src + step * 2);
+        if (tid < 128) ptx_cp_async4_ca(&p.sb[tid], sb_src + step);
+      } else {
+        if (tid < 64) {
+          q4nv_cp_async16_ca_zfill(&p.a[arow][acs], a_src + step * 2, a_valid);
+          if (!ahalf) q4nv_cp_async4_ca_zfill(&p.sa[arow], sa_src + step, a_valid);
+        }
+        ptx_cp_async16_cg(&p.b[br][bcs], b_src + step * 2);
+        ptx_cp_async16_cg(&p.b[br + 64][bcs], b1_src + step * 2);
+        ptx_cp_async4_ca(&p.sb[tid], sb_src + step);
+      }
+    };
+
+#pragma unroll
+    for (int s = 0; s < PSTAGES - 1; ++s) {
+      if (s < k_steps) {
+        load_stage(s, s);
+      }
+      ptx_cp_commit();
+    }
+
+    float acc[M_ITERS][4][4];
+#pragma unroll
+    for (int mi = 0; mi < M_ITERS; ++mi) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        acc[mi][j][0] = acc[mi][j][1] = acc[mi][j][2] = acc[mi][j][3] = 0.0f;
+      }
+    }
 
 #pragma unroll 1
-  for (int step = 0; step < k_steps; ++step) {
-    ptx_cp_wait<PSTAGES - 2>();
-    __syncthreads();
-    if (step + PSTAGES - 1 < k_steps) {
-      load_stage((step + PSTAGES - 1) % PSTAGES, step + PSTAGES - 1);
-    }
-    ptx_cp_commit();
+    for (int step = 0; step < k_steps; ++step) {
+      ptx_cp_wait<PSTAGES - 2>();
+      __syncthreads();
+      if (step + PSTAGES - 1 < k_steps) {
+        load_stage((step + PSTAGES - 1) % PSTAGES, step + PSTAGES - 1);
+      }
+      ptx_cp_commit();
 
-    const Fp4DnStage& p = sh.st[step % PSTAGES];
-    unsigned int b0, b1, b2, b3, b4, b5, b6, b7;
-    ptx_ldmatrix_x4(b0, b1, b2, b3, &p.b[lb_row_base][lb_cb0]);
-    ptx_ldmatrix_x4(b4, b5, b6, b7, &p.b[lb_row_base + 16][lb_cb0]);
-    const unsigned int sb0 = p.sb[c_sc0];
-    const unsigned int sb1 = p.sb[c_sc0 + 8];
-    const unsigned int sb2 = p.sb[c_sc0 + 16];
-    const unsigned int sb3 = p.sb[c_sc0 + 24];
+      const Fp4DnStage& p = sh.st[step % PSTAGES];
+      unsigned int b0, b1, b2, b3, b4, b5, b6, b7;
+      ptx_ldmatrix_x4(b0, b1, b2, b3, &p.b[lb_row_base][lb_cb0]);
+      ptx_ldmatrix_x4(b4, b5, b6, b7, &p.b[lb_row_base + 16][lb_cb0]);
+      const unsigned int sb0 = p.sb[c_sc0];
+      const unsigned int sb1 = p.sb[c_sc0 + 8];
+      const unsigned int sb2 = p.sb[c_sc0 + 16];
+      const unsigned int sb3 = p.sb[c_sc0 + 24];
+
+#pragma unroll
+      for (int mi = 0; mi < M_ITERS; ++mi) {
+        const int r0 = wm * 64 + mi * 16;
+        if (r0 >= cnt) break;
+        const int ra = r0 + la_row_off;
+        unsigned int a[4];
+        ptx_ldmatrix_x4(a[0], a[1], a[2], a[3], &p.a[ra][la_chk ^ ((ra >> 2) & 1)]);
+        const unsigned int sa = p.sa[r0 + g + (t & 1) * 8];
+        q4nv_mma_fp4(acc[mi][0], a, b0, b1, sa, sb0);
+        q4nv_mma_fp4(acc[mi][1], a, b2, b3, sa, sb1);
+        q4nv_mma_fp4(acc[mi][2], a, b4, b5, sa, sb2);
+        q4nv_mma_fp4(acc[mi][3], a, b6, b7, sa, sb3);
+      }
+    }
+
+    ptx_cp_wait<0>();
+    __syncthreads();
 
 #pragma unroll
     for (int mi = 0; mi < M_ITERS; ++mi) {
       const int r0 = wm * 64 + mi * 16;
       if (r0 >= cnt) break;
-      const int ra = r0 + la_row_off;
-      unsigned int a[4];
-      ptx_ldmatrix_x4(a[0], a[1], a[2], a[3], &p.a[ra][la_chk ^ ((ra >> 2) & 1)]);
-      const unsigned int sa = p.sa[r0 + g + (t & 1) * 8];
-      q4nv_mma_fp4(acc[mi][0], a, b0, b1, sa, sb0);
-      q4nv_mma_fp4(acc[mi][1], a, b2, b3, sa, sb1);
-      q4nv_mma_fp4(acc[mi][2], a, b4, b5, sa, sb2);
-      q4nv_mma_fp4(acc[mi][3], a, b6, b7, sa, sb3);
-    }
-  }
-
-  ptx_cp_wait<0>();
-  __syncthreads();
-
 #pragma unroll
-  for (int mi = 0; mi < M_ITERS; ++mi) {
-    const int r0 = wm * 64 + mi * 16;
-    if (r0 >= cnt) break;
+      for (int h = 0; h < 2; ++h) {
+        const int r = r0 + g + h * 8;
+        if (r < cnt) {
+          const int d0 = h * 2;
+          const int d1 = d0 + 1;
 #pragma unroll
-    for (int h = 0; h < 2; ++h) {
-      const int r = r0 + g + h * 8;
-      if (r < cnt) {
-        const int d0 = h * 2;
-        const int d1 = d0 + 1;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          const int c_u4 = (wn * 4 + j) ^ (r & 7);
-          reinterpret_cast<__nv_bfloat162*>(&sh.s_out[r][c_u4])[t] =
-              __floats2bfloat162_rn(acc[mi][j][d0] * d_o, acc[mi][j][d1] * d_o);
+          for (int j = 0; j < 4; ++j) {
+            const int c_u4 = (wn * 4 + j) ^ (r & 7);
+            reinterpret_cast<__nv_bfloat162*>(&sh.s_out[r][c_u4])[t] =
+                __floats2bfloat162_rn(acc[mi][j][d0] * d_o, acc[mi][j][d1] * d_o);
+          }
         }
       }
     }
-  }
-  __syncthreads();
+    __syncthreads();
 
-  const int total_u4 = cnt * 16;
-  uint4* dn_u4 = reinterpret_cast<uint4*>(down_out) +
-      static_cast<size_t>(begin) * h_u4 + n_block * 16;
-  for (int idx = tid; idx < total_u4; idx += BLOCK_SZ) {
-    const int r = idx >> 4;
-    const int c = idx & 15;
-    ptx_st_cs_u4(dn_u4 + static_cast<size_t>(r) * h_u4 + c,
-                 sh.s_out[r][c ^ (r & 7)]);
+    const int total_u4 = cnt * 16;
+    uint4* dn_u4 = reinterpret_cast<uint4*>(down_out) +
+        static_cast<size_t>(begin) * h_u4 + n_block * 16;
+    for (int idx = tid; idx < total_u4; idx += BLOCK_SZ) {
+      const int r = idx >> 4;
+      const int c = idx & 15;
+      ptx_st_cs_u4(dn_u4 + static_cast<size_t>(r) * h_u4 + c,
+                   sh.s_out[r][c ^ (r & 7)]);
+    }
+    // Synchronize before the next persistent unit overwrites unioned `sh.st`.
+    __syncthreads();
   }
 #endif
 }

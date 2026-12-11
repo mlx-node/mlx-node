@@ -28,7 +28,7 @@ use std::collections::BinaryHeap;
 use napi::bindgen_prelude::{Error, Result};
 use rand::RngExt;
 
-use crate::array::{DType, MxArray};
+use crate::array::{DType, MxArray, PackedU32Builder};
 use crate::engine::params::ChatParams;
 use crate::models::qwen3_5::verify_tree::{
     DraftLattice, LookupAcceptance, LookupAgreement, LookupIndex, MAX_LOOKUP_CHAIN, MAX_TREE_NODES,
@@ -44,6 +44,8 @@ pub const SAMPLED_TREE_NO_DRAW: i32 = -1;
 pub const SAMPLED_TREE_MAX_TOP_K: i32 = 256;
 /// Maximum candidate width (`DFLASH2_ROWS_MAX_CANDIDATES`).
 pub const SAMPLED_TREE_MAX_CANDIDATES: usize = 64;
+/// Maximum total rows across a batched multi-lane dispatch (`kMaximumRows`).
+pub const SAMPLED_TREE_MAX_BATCH_ROWS: usize = 64;
 /// Maximum vocabulary size supported by `dflash2_rows_tree_*`.
 const SAMPLED_TREE_MAX_VOCAB: i64 = 1 << 24;
 
@@ -63,6 +65,10 @@ thread_local! {
     /// parallel unit tests never race on process-global environment variables.
     pub static TEST_SAMPLED_TREE_OVERRIDE: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+    /// Batched multi-lane `submit_sampled_tree_rows_batched` dispatches on this thread.
+    #[doc(hidden)]
+    pub static TEST_SAMPLED_TREE_BATCHED_DISPATCHES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// Whether `MLX_INKLING2_SAMPLED_TREE` allows exact sampled multi-child verify
@@ -1231,6 +1237,64 @@ pub fn build_sampled_verify_tree(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn dispatch_sampled_tree_rows_packed(
+    logits_arg: &MxArray,
+    rows: usize,
+    cand_width: usize,
+    candidate_ids: &[i32],
+    candidate_probs: &[f32],
+    child_draws: &[i32],
+    child_uniforms: &[f32],
+    residual_uniforms: &[f32],
+    temperature: f32,
+    top_k: i32,
+    top_p: f32,
+    min_p: f32,
+    handle_label: &'static str,
+    err_prefix: &'static str,
+) -> Result<MxArray> {
+    // Pack all 5 host metadata/uniform buffers into ONE pinned uint32 upload
+    // (16-byte aligned views, zero Slice primitives, zero graph nodes).
+    let est_words = rows * (2 * cand_width + 2 * SAMPLED_TREE_MAX_CHILDREN + 1) + 20;
+    let mut builder = PackedU32Builder::with_capacity(est_words, 5);
+    let cand_ids_slot = builder.push_i32(candidate_ids, &[rows as i64, cand_width as i64])?;
+    let cand_probs_slot = builder.push_f32(candidate_probs, &[rows as i64, cand_width as i64])?;
+    let child_draws_slot = builder.push_i32(
+        child_draws,
+        &[rows as i64, SAMPLED_TREE_MAX_CHILDREN as i64],
+    )?;
+    let child_uniforms_slot = builder.push_f32(
+        child_uniforms,
+        &[rows as i64, SAMPLED_TREE_MAX_CHILDREN as i64],
+    )?;
+    let residual_uniforms_slot = builder.push_f32(residual_uniforms, &[rows as i64])?;
+    let views = builder.finish()?;
+
+    let mut output = std::ptr::null_mut();
+    let taken = unsafe {
+        mlx_sys::mlx_dflash2_sampled_tree_rows(
+            logits_arg.handle.0,
+            views[cand_ids_slot.index()].handle.0,
+            views[cand_probs_slot.index()].handle.0,
+            views[child_draws_slot.index()].handle.0,
+            views[child_uniforms_slot.index()].handle.0,
+            views[residual_uniforms_slot.index()].handle.0,
+            temperature,
+            top_k,
+            top_p,
+            min_p,
+            &mut output,
+        )
+    };
+    if taken != 1 {
+        return Err(Error::from_reason(format!(
+            "{err_prefix} kernel refused checked dispatch (status={taken})"
+        )));
+    }
+    MxArray::from_handle(output, handle_label)
+}
+
 /// Queue exact GPU multi-child rejection sampling without replacement over a
 /// [`SampledVerifyTree`]'s target `logits` (`[T, V]` FP32/BF16), returning a
 /// lazy `[T]` `Int32` array of drawn vocabulary token IDs (`-1` on empty row).
@@ -1249,6 +1313,14 @@ pub fn submit_sampled_tree_rows(
     {
         return Err(Error::from_reason(format!(
             "sampled tree rows invalid dimensions: rows={rows} cand_width={cand_width}"
+        )));
+    }
+    if sampled_tree.candidate_ids.len() != rows * cand_width
+        || sampled_tree.candidate_probs.len() != rows * cand_width
+        || sampled_tree.child_draws.len() != rows * SAMPLED_TREE_MAX_CHILDREN
+    {
+        return Err(Error::from_reason(format!(
+            "sampled tree rows buffer length mismatch: rows={rows} cand_width={cand_width}"
         )));
     }
     let ndim = logits.ndim()?;
@@ -1279,61 +1351,227 @@ pub fn submit_sampled_tree_rows(
             "sampled tree rows top_k={top_k} outside 0..={SAMPLED_TREE_MAX_TOP_K}"
         )));
     }
+    if !top_p.is_finite() || !min_p.is_finite() {
+        return Err(Error::from_reason(format!(
+            "sampled tree rows require finite top_p/min_p, got top_p={top_p}, min_p={min_p}"
+        )));
+    }
+    if !sampled_tree_kernel_supported() {
+        return Err(Error::from_reason(
+            "sampled tree rows kernel is not supported on this device",
+        ));
+    }
+
+    let logits_2d = logits.reshape(&[rows as i64, vocab])?;
+    let logits_dtype = logits_2d.dtype()?;
+    let logits_arg = if logits_dtype == DType::Float32
+        || ((crate::accelerator::metal_ops_available() || crate::accelerator::cuda_ops_available())
+            && logits_dtype == DType::BFloat16)
+    {
+        logits_2d
+    } else {
+        logits_2d.astype(DType::Float32)?
+    };
 
     let child_uniforms_host: Vec<f32> = (0..rows * SAMPLED_TREE_MAX_CHILDREN)
         .map(|_| rng.random::<f32>())
         .collect();
     let residual_uniforms_host: Vec<f32> = (0..rows).map(|_| rng.random::<f32>()).collect();
 
-    let logits_2d = logits.reshape(&[rows as i64, vocab])?;
-    let logits_arg = if (crate::accelerator::metal_ops_available()
-        || crate::accelerator::cuda_ops_available())
-        && logits_2d.dtype()? == DType::BFloat16
+    dispatch_sampled_tree_rows_packed(
+        &logits_arg,
+        rows,
+        cand_width,
+        &sampled_tree.candidate_ids,
+        &sampled_tree.candidate_probs,
+        &sampled_tree.child_draws,
+        &child_uniforms_host,
+        &residual_uniforms_host,
+        temperature,
+        top_k,
+        top_p,
+        min_p,
+        "dflash2_sampled_tree_rows",
+        "sampled tree rows",
+    )
+}
+
+/// Queue ONE batched GPU multi-child rejection sampling dispatch across `L >= 2`
+/// [`SampledVerifyTree`] lanes sharing identical `config` over concatenated
+/// target `logits` (`[sum(T_l), V]` FP32/BF16), returning a lazy `[sum(T_l)]`
+/// `Int32` array of drawn vocabulary token IDs (`-1` on empty row).
+///
+/// Validates ALL inputs before invoking `draw_lane_uniforms`, so every lane's
+/// RNG state remains untouched on validation error. Calls
+/// `draw_lane_uniforms(lane_idx, lane_rows)` strictly in `0..sampled_trees.len()`
+/// order, expecting `(child_uniforms[lane_rows * 4], residual_uniforms[lane_rows])`.
+pub fn submit_sampled_tree_rows_batched(
+    logits: &MxArray,
+    sampled_trees: &[&SampledVerifyTree],
+    config: SamplingConfig,
+    mut draw_lane_uniforms: impl FnMut(usize, usize) -> Result<(Vec<f32>, Vec<f32>)>,
+) -> Result<MxArray> {
+    if sampled_trees.len() < 2 {
+        return Err(Error::from_reason(format!(
+            "batched sampled tree rows requires at least 2 lanes, got {}",
+            sampled_trees.len()
+        )));
+    }
+
+    let mut total_rows = 0usize;
+    let mut max_c = 0usize;
+    for (idx, st) in sampled_trees.iter().enumerate() {
+        let rows = st.tree.len();
+        let cw = st.candidates_width;
+        if rows == 0 || rows > MAX_TREE_NODES || cw == 0 || cw > SAMPLED_TREE_MAX_CANDIDATES {
+            return Err(Error::from_reason(format!(
+                "batched sampled tree rows lane {idx} invalid dimensions: rows={rows} cand_width={cw}"
+            )));
+        }
+        if st.candidate_ids.len() != rows * cw
+            || st.candidate_probs.len() != rows * cw
+            || st.child_draws.len() != rows * SAMPLED_TREE_MAX_CHILDREN
+        {
+            return Err(Error::from_reason(format!(
+                "batched sampled tree rows lane {idx} buffer length mismatch: rows={rows} cand_width={cw}"
+            )));
+        }
+        total_rows = total_rows.saturating_add(rows);
+        max_c = max_c.max(cw);
+    }
+    if total_rows == 0 || total_rows > SAMPLED_TREE_MAX_BATCH_ROWS {
+        return Err(Error::from_reason(format!(
+            "batched sampled tree rows total_rows={total_rows} outside 1..={SAMPLED_TREE_MAX_BATCH_ROWS}"
+        )));
+    }
+
+    let ndim = logits.ndim()?;
+    if ndim < 2 {
+        return Err(Error::from_reason(format!(
+            "batched sampled tree rows expected >= 2D logits, got {ndim}D"
+        )));
+    }
+    let vocab = logits.shape_at(ndim - 1)?;
+    if vocab <= 0
+        || vocab > SAMPLED_TREE_MAX_VOCAB
+        || logits.size()? != total_rows as u64 * vocab as u64
+    {
+        return Err(Error::from_reason(format!(
+            "batched sampled tree rows logits shape mismatch: total_rows={total_rows}, vocab={vocab}"
+        )));
+    }
+    let logits_dtype = logits.dtype()?;
+    if logits_dtype != DType::Float32 && logits_dtype != DType::BFloat16 {
+        return Err(Error::from_reason(format!(
+            "batched sampled tree rows expected Float32 or BFloat16 logits, got {logits_dtype:?}"
+        )));
+    }
+
+    let temperature = config.temperature.unwrap_or(1.0) as f32;
+    let top_k = config.top_k.unwrap_or(0);
+    let top_p = config.top_p.unwrap_or(1.0) as f32;
+    let min_p = config.min_p.unwrap_or(0.0) as f32;
+    if !temperature.is_finite() || is_greedy_temperature(f64::from(temperature)) {
+        return Err(Error::from_reason(format!(
+            "batched sampled tree rows require positive non-greedy temperature, got {temperature}"
+        )));
+    }
+    if !(0..=SAMPLED_TREE_MAX_TOP_K).contains(&top_k) {
+        return Err(Error::from_reason(format!(
+            "batched sampled tree rows top_k={top_k} outside 0..={SAMPLED_TREE_MAX_TOP_K}"
+        )));
+    }
+    if !top_p.is_finite() || !min_p.is_finite() {
+        return Err(Error::from_reason(format!(
+            "batched sampled tree rows require finite top_p/min_p, got top_p={top_p}, min_p={min_p}"
+        )));
+    }
+    if !sampled_tree_kernel_supported() {
+        return Err(Error::from_reason(
+            "batched sampled tree rows kernel is not supported on this device",
+        ));
+    }
+
+    let logits_2d = logits.reshape(&[total_rows as i64, vocab])?;
+    let logits_arg = if logits_dtype == DType::Float32
+        || ((crate::accelerator::metal_ops_available() || crate::accelerator::cuda_ops_available())
+            && logits_dtype == DType::BFloat16)
     {
         logits_2d
     } else {
         logits_2d.astype(DType::Float32)?
     };
-    let cand_ids_arr = MxArray::from_int32(
-        &sampled_tree.candidate_ids,
-        &[rows as i64, cand_width as i64],
-    )?;
-    let cand_probs_arr = MxArray::from_float32(
-        &sampled_tree.candidate_probs,
-        &[rows as i64, cand_width as i64],
-    )?;
-    let child_draws_arr = MxArray::from_int32(
-        &sampled_tree.child_draws,
-        &[rows as i64, SAMPLED_TREE_MAX_CHILDREN as i64],
-    )?;
-    let child_uniforms_arr = MxArray::from_float32(
-        &child_uniforms_host,
-        &[rows as i64, SAMPLED_TREE_MAX_CHILDREN as i64],
-    )?;
-    let residual_uniforms_arr = MxArray::from_float32(&residual_uniforms_host, &[rows as i64])?;
 
-    let mut output = std::ptr::null_mut();
-    let taken = unsafe {
-        mlx_sys::mlx_dflash2_sampled_tree_rows(
-            logits_arg.handle.0,
-            cand_ids_arr.handle.0,
-            cand_probs_arr.handle.0,
-            child_draws_arr.handle.0,
-            child_uniforms_arr.handle.0,
-            residual_uniforms_arr.handle.0,
-            temperature,
-            top_k,
-            top_p,
-            min_p,
-            &mut output,
-        )
-    };
-    if taken != 1 {
-        return Err(Error::from_reason(format!(
-            "sampled tree rows kernel refused checked dispatch (status={taken})"
-        )));
+    // Concatenate per-lane candidate & child-draw tables, padding narrower lanes
+    // up to `max_c` with sentinel `(-1, 0.0)` matching kernel skipping rules.
+    let mut cand_ids_all = Vec::with_capacity(total_rows * max_c);
+    let mut cand_probs_all = Vec::with_capacity(total_rows * max_c);
+    let mut child_draws_all = Vec::with_capacity(total_rows * SAMPLED_TREE_MAX_CHILDREN);
+    for st in sampled_trees {
+        let rows = st.tree.len();
+        let cw = st.candidates_width;
+        if cw == max_c {
+            cand_ids_all.extend_from_slice(&st.candidate_ids);
+            cand_probs_all.extend_from_slice(&st.candidate_probs);
+            child_draws_all.extend_from_slice(&st.child_draws);
+        } else {
+            let pad = max_c - cw;
+            for r in 0..rows {
+                cand_ids_all.extend_from_slice(&st.candidate_ids[r * cw..(r + 1) * cw]);
+                cand_ids_all.extend(std::iter::repeat_n(-1i32, pad));
+                cand_probs_all.extend_from_slice(&st.candidate_probs[r * cw..(r + 1) * cw]);
+                cand_probs_all.extend(std::iter::repeat_n(0.0f32, pad));
+            }
+            // Sanitize any out-of-range child draw index (`>= cw`) to `SAMPLED_TREE_NO_DRAW`
+            // so widening `candidates_width` to `max_c` stays bit-exact with solo dispatch.
+            child_draws_all.extend(st.child_draws.iter().map(|&d| {
+                if d >= 0 && (d as usize) < cw {
+                    d
+                } else {
+                    SAMPLED_TREE_NO_DRAW
+                }
+            }));
+        }
     }
-    MxArray::from_handle(output, "dflash2_sampled_tree_rows")
+
+    // Draw per-lane uniforms strictly in `0..sampled_trees.len()` order only
+    // after all validation and tensor assembly succeeded.
+    let mut child_uniforms_all = Vec::with_capacity(total_rows * SAMPLED_TREE_MAX_CHILDREN);
+    let mut residual_uniforms_all = Vec::with_capacity(total_rows);
+    for (idx, st) in sampled_trees.iter().enumerate() {
+        let t_l = st.tree.len();
+        let (cu, ru) = draw_lane_uniforms(idx, t_l)?;
+        let expected_cu = t_l * SAMPLED_TREE_MAX_CHILDREN;
+        if cu.len() != expected_cu || ru.len() != t_l {
+            return Err(Error::from_reason(format!(
+                "batched sampled tree rows lane {idx} uniform length mismatch: child={} (expected {expected_cu}), residual={} (expected {t_l})",
+                cu.len(),
+                ru.len()
+            )));
+        }
+        child_uniforms_all.extend_from_slice(&cu);
+        residual_uniforms_all.extend_from_slice(&ru);
+    }
+
+    let drawn = dispatch_sampled_tree_rows_packed(
+        &logits_arg,
+        total_rows,
+        max_c,
+        &cand_ids_all,
+        &cand_probs_all,
+        &child_draws_all,
+        &child_uniforms_all,
+        &residual_uniforms_all,
+        temperature,
+        top_k,
+        top_p,
+        min_p,
+        "dflash2_sampled_tree_rows_batched",
+        "batched sampled tree rows",
+    )?;
+    #[cfg(any(test, feature = "test-hooks"))]
+    TEST_SAMPLED_TREE_BATCHED_DISPATCHES.with(|c| c.set(c.get() + 1));
+    Ok(drawn)
 }
 
 /// Outcome of [`walk_sampled_tree`]: the valid accepted prefix (`emitted_tokens.len() >= 1`,

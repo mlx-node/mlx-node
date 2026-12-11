@@ -702,7 +702,7 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
     // REGIME 3: M > 32 (Prefill — Blackwell sm_120a/sm_121a FP4xFP4 or BF16-TC)
     // ========================================================================
     const bool use_fp4 = (dev.compute_capability_major() >= 12);
-    const int max_hot = std::min(E_, P / 33) + P / 128 + 1;
+    const int max_hot = (P >= 33) ? (std::min(E_, P / 33) + P / 128 + 1) : 0;
     const int max_cold = std::min(E_, P) + 1;
     const int max_tiles = max_hot + max_cold;
 
@@ -866,11 +866,11 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
             fn, dim3(grid_x, 1, 1), dim3(static_cast<uint32_t>(threads), 1, 1),
             {}, 0, args.args());
       };
-      launch_fp4_gu(/*is_cold=*/false, max_hot);
+      if (max_hot > 0) launch_fp4_gu(/*is_cold=*/false, max_hot);
       launch_fp4_gu(/*is_cold=*/true, max_cold);
 
-      // Launch 4A & 4B: 2D-Grid BN=128 FP4xFP4 Down Projection
-      const uint32_t n_blocks_dn = static_cast<uint32_t>(H_ / 128);
+      // Launch 4A & 4B: Persistent N-block-major BN=128 FP4xFP4 Down Projection
+      const int n_blocks_dn = H_ / 128;
       auto launch_fp4_dn = [&](bool is_cold, int max_t) {
         const char* entry = is_cold
             ? "q4nv_fp4_down<32, true>"
@@ -878,6 +878,8 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
         const int threads = is_cold ? 128 : 256;
         auto fn = cu::jit_kernel(dev, qwen4_moe_nvfp4_source, entry);
         ensure_smem_carveout(fn, 100);
+        const uint32_t grid_x =
+            nv_persistent_grid(fn, cuda_dev, threads, max_t * n_blocks_dn);
 
         encoder.set_input_array(wd);
         encoder.set_input_array(sd);
@@ -905,10 +907,10 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
         args.append<int32_t>(H_);
         args.append<int32_t>(I_);
         encoder.add_kernel_node_raw(
-            fn, dim3(n_blocks_dn, static_cast<uint32_t>(max_t), 1),
+            fn, dim3(grid_x, 1, 1),
             dim3(static_cast<uint32_t>(threads), 1, 1), {}, 0, args.args());
       };
-      launch_fp4_dn(/*is_cold=*/false, max_hot);
+      if (max_hot > 0) launch_fp4_dn(/*is_cold=*/false, max_hot);
       launch_fp4_dn(/*is_cold=*/true, max_cold);
     } else {
       const array& mbf = *mbf_ref;

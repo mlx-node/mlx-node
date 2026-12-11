@@ -1515,6 +1515,33 @@ impl Decoder {
             || (self.ple_meta_for(i + 1).is_some() && !ple_pinned)
     }
 
+    /// Submit batched MLP frontier `arrays`, bundling any pending CUDA paged KV
+    /// pool writes into the same `async_eval` wave when `cuda_deferred_state()`
+    /// is active so QSA layers do not trigger separate per-layer pool-write waves.
+    fn submit_mlp_with_cuda_pool_writes(&mut self, arrays: &[&MxArray]) -> Result<()> {
+        let cuda_pool_writes = if self.cuda_deferred_state() {
+            self.paged
+                .as_ref()
+                .map(crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::pending_pool_write_arrays_for_eval)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if cuda_pool_writes.is_empty() {
+            self.submit(arrays, "qwen4::batch::mlp")
+        } else {
+            let mut submit_refs: Vec<&MxArray> =
+                Vec::with_capacity(arrays.len() + cuda_pool_writes.len());
+            submit_refs.extend_from_slice(arrays);
+            submit_refs.extend(cuda_pool_writes.iter());
+            self.submit(&submit_refs, "qwen4::batch::mlp")?;
+            if let Some(adapter) = self.paged.as_mut() {
+                adapter.mark_pending_pool_writes_submitted();
+            }
+            Ok(())
+        }
+    }
+
     pub(super) fn mlp_matrix_for_attention_next(
         &mut self,
         x: &MxArray,
@@ -1551,16 +1578,16 @@ impl Decoder {
             if let Some(ref n) = next_normed {
                 let extra = Self::carried_hc_prologue_arrays(n);
                 if extra.is_empty() {
-                    self.submit(&[&out, n], "qwen4::batch::mlp")?;
+                    self.submit_mlp_with_cuda_pool_writes(&[&out, n])?;
                 } else {
                     let mut submit_refs: Vec<&MxArray> = Vec::with_capacity(2 + extra.len());
                     submit_refs.push(&out);
                     submit_refs.push(n);
                     submit_refs.extend(extra.iter());
-                    self.submit(&submit_refs, "qwen4::batch::mlp")?;
+                    self.submit_mlp_with_cuda_pool_writes(&submit_refs)?;
                 }
             } else {
-                self.submit(&[&out], "qwen4::batch::mlp")?;
+                self.submit_mlp_with_cuda_pool_writes(&[&out])?;
             }
         }
         Ok((out, next_normed))
@@ -1599,7 +1626,7 @@ impl Decoder {
         // Submit Layer 0 immediately so GPU overlaps with Layer 1 PLE, then
         // groups of three.
         if self.prefill_should_submit_mlp(i) {
-            self.submit(&[&out], "qwen4::batch::mlp")?;
+            self.submit_mlp_with_cuda_pool_writes(&[&out])?;
         }
 
         Ok(out)

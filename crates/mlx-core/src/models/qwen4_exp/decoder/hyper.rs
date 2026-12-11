@@ -540,9 +540,7 @@ impl Decoder {
             && n.dtype()? == DType::BFloat16
         {
             if let Some(down_bank) = self.weights.resident_bank(&down_key) {
-                if rows <= 32
-                    && let Some(w_down_bf16) = down_bank.bf16_matrix()?
-                {
+                if let Some(w_down_bf16) = down_bank.bf16_matrix()? {
                     let inj_bank = if inject {
                         self.weights.resident_bank(&inj_key)
                     } else {
