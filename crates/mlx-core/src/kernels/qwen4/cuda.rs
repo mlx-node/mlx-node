@@ -436,6 +436,114 @@ pub fn hc_up_mix_cuda(
     }
 }
 
+/// Fused L2-tiled + 2-stream ping-pong CUDA Hyper-Connections prefill primitive
+/// (`inject_norm` + BF16 `hc_down_act` + BF16 `hc_up_mix` in a single `eval_gpu` call).
+///
+/// Supports `(H=2048, W=8192, R=256)` and `(H=2560, W=10240, R=320)` across `M in 1..=65535`.
+/// Keeps per-slice `normed` and `down_act` buffers L2-resident so `[M, 4*H]` `normed` is
+/// never materialized to DRAM.
+///
+/// Returns `Ok(Some((out_x, out_mixed, out_next_gate)))` where `out_x` is the updated
+/// residual stream (or a zero-copy alias of `x` when `inject` is `None`), `out_mixed` is
+/// `[.., H]` BF16, and `out_next_gate` is `Some([.., 4] BF16)` when `inject_w` is dense
+/// BF16/FP16/FP32.
+#[inline]
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn fused_hc_prefill_cuda(
+    x: &MxArray,
+    inject: Option<(&MxArray, &MxArray)>,
+    norm_w: &MxArray,
+    w_down: &MxArray,
+    w_up: &MxArray,
+    inject_w: Qwen4HcInjectWeight<'_>,
+    eps: f32,
+    weight_offset: f32,
+) -> Result<Option<(MxArray, MxArray, Option<MxArray>)>> {
+    if active_backend() != ActiveBackend::CudaGpu {
+        return Ok(None);
+    }
+    let (branch_ptr, prev_gate_ptr) = match inject {
+        Some((branch, prev_gate)) => (branch.as_raw_ptr(), prev_gate.as_raw_ptr()),
+        None => (std::ptr::null_mut(), std::ptr::null_mut()),
+    };
+    let (w_inj_ptr, inj_mode) = match inject_w {
+        Qwen4HcInjectWeight::None => (std::ptr::null_mut(), 0),
+        Qwen4HcInjectWeight::Q8_0Bias { .. } => return Ok(None),
+        Qwen4HcInjectWeight::DenseBf16(w) => (w.as_raw_ptr(), 2),
+        Qwen4HcInjectWeight::DenseFp16(w) => (w.as_raw_ptr(), 3),
+        Qwen4HcInjectWeight::DenseFp32(w) => (w.as_raw_ptr(), 4),
+    };
+    let mut out_x: *mut sys::mlx_array = std::ptr::null_mut();
+    let mut out_mixed: *mut sys::mlx_array = std::ptr::null_mut();
+    let mut out_next_gate: *mut sys::mlx_array = std::ptr::null_mut();
+    let out_next_gate_ptr = if inj_mode != 0 {
+        &mut out_next_gate as *mut *mut sys::mlx_array
+    } else {
+        std::ptr::null_mut()
+    };
+    let ok = unsafe {
+        sys::mlx_qwen4_fused_hc_prefill_cuda(
+            x.as_raw_ptr(),
+            branch_ptr,
+            prev_gate_ptr,
+            norm_w.as_raw_ptr(),
+            w_down.as_raw_ptr(),
+            w_up.as_raw_ptr(),
+            w_inj_ptr,
+            inj_mode,
+            eps,
+            weight_offset,
+            &mut out_x,
+            &mut out_mixed,
+            out_next_gate_ptr,
+        )
+    };
+    if !ok || out_x.is_null() || out_mixed.is_null() || (inj_mode != 0 && out_next_gate.is_null()) {
+        unsafe {
+            if !out_x.is_null() {
+                sys::mlx_array_delete(out_x);
+            }
+            if !out_mixed.is_null() {
+                sys::mlx_array_delete(out_mixed);
+            }
+            if !out_next_gate.is_null() {
+                sys::mlx_array_delete(out_next_gate);
+            }
+        }
+        return Ok(None);
+    }
+    let x_arr = match MxArray::from_handle(out_x, "qwen4_fused_hc_prefill_cuda:x") {
+        Ok(arr) => arr,
+        Err(err) => {
+            unsafe {
+                sys::mlx_array_delete(out_mixed);
+                if !out_next_gate.is_null() {
+                    sys::mlx_array_delete(out_next_gate);
+                }
+            }
+            return Err(err);
+        }
+    };
+    let mixed_arr = match MxArray::from_handle(out_mixed, "qwen4_fused_hc_prefill_cuda:mixed") {
+        Ok(arr) => arr,
+        Err(err) => {
+            if !out_next_gate.is_null() {
+                unsafe { sys::mlx_array_delete(out_next_gate) };
+            }
+            return Err(err);
+        }
+    };
+    let next_gate_arr = if inj_mode != 0 {
+        Some(MxArray::from_handle(
+            out_next_gate,
+            "qwen4_fused_hc_prefill_cuda:next_gate",
+        )?)
+    } else {
+        None
+    };
+    Ok(Some((x_arr, mixed_arr, next_gate_arr)))
+}
+
 /// Fused prefill mHC mix (`sigmoid(up) * normed` + 4-stream `mean(-2)`, `W=10240 -> H=2560`).
 #[inline]
 #[allow(dead_code)]
@@ -1233,6 +1341,7 @@ pub fn paged_qsa_prefill_cuda(
     num_index_blocks: Option<usize>,
     scale: f32,
     top_k_blocks: usize,
+    qg: Option<&MxArray>,
 ) -> Result<Option<MxArray>> {
     if active_backend() != ActiveBackend::CudaGpu
         || base_pos > i32::MAX as usize
@@ -1254,6 +1363,7 @@ pub fn paged_qsa_prefill_cuda(
     let ks_ptr = k_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
     let vs_ptr = v_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
     let ip_ptr = index_pool.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let qg_ptr = qg.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
     let handle = unsafe {
         sys::mlx_qwen4_paged_qsa_prefill_cuda(
             q.as_raw_ptr(),
@@ -1269,6 +1379,7 @@ pub fn paged_qsa_prefill_cuda(
             num_idx,
             scale,
             top_k_blocks as i32,
+            qg_ptr,
         )
     };
     if handle.is_null() {

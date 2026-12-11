@@ -1012,9 +1012,9 @@ impl Decoder {
         i: usize,
         cache: &mut LayerCache,
         normalize: bool,
-        attn_normed: Option<&MxArray>,
+        attn_carried: Option<hyper::CarriedHc>,
         pending_ple: Option<&mut ple::PendingPleBatch>,
-    ) -> Result<(MxArray, Option<MxArray>, Option<MxArray>)> {
+    ) -> Result<(MxArray, Option<hyper::CarriedHc>, Option<MxArray>)> {
         let base = self.history.len();
         let has_ple = self.config.ple_layer_ids.contains(&(i + 1));
         let x = if has_ple {
@@ -1023,12 +1023,12 @@ impl Decoder {
             x.clone()
         };
 
-        let (mixed, gate) = self.hyper_with_norm(
+        let (mixed, gate) = self.hyper_with_carried(
             &x,
             &format!("layers.{i}.attn_hyper_connection"),
             &format!("blk.{i}.hc_attn"),
             true,
-            if has_ple { None } else { attn_normed },
+            if has_ple { None } else { attn_carried },
         )?;
         let tapped_mix = self.needs_next_mix_tap(i).then(|| mixed.clone());
 
@@ -1082,12 +1082,24 @@ impl Decoder {
         let gate = gate.ok_or_else(|| {
             Error::from_reason("Qwen4 batched attention is missing its injection gate")
         })?;
-        let (out, normed) = self.inject_for_mlp(&x, &branch, &gate, i, normalize)?;
+        let (out, carried) = self.inject_for_mlp_carried(&x, &branch, &gate, i, normalize)?;
         if !self.async_device_prefill() && !self.cuda_deferred_state() {
-            self.submit(&[&out], "qwen4::batch::attention")?;
+            if let Some(hyper::CarriedHc::Fused {
+                ref mixed,
+                ref gate,
+            }) = carried
+            {
+                let mut refs = vec![&out, mixed];
+                if let Some(g) = gate {
+                    refs.push(g);
+                }
+                self.submit(&refs, "qwen4::batch::attention")?;
+            } else {
+                self.submit(&[&out], "qwen4::batch::attention")?;
+            }
         }
 
-        Ok((out, normed, tapped_mix))
+        Ok((out, carried, tapped_mix))
     }
 
     fn gdn_batch(&mut self, x: &MxArray, i: usize, cache: &mut LayerCache) -> Result<MxArray> {
@@ -1445,10 +1457,10 @@ impl Decoder {
         &mut self,
         x: &MxArray,
         i: usize,
-        normed: Option<&MxArray>,
+        carried: Option<hyper::CarriedHc>,
     ) -> Result<MxArray> {
         Ok(self
-            .mlp_matrix_for_attention_next(x, i, normed, false, false)?
+            .mlp_matrix_for_attention_next(x, i, carried, false, false)?
             .0)
     }
 
@@ -1582,11 +1594,11 @@ impl Decoder {
         &mut self,
         x: &MxArray,
         i: usize,
-        normed: Option<&MxArray>,
+        carried: Option<hyper::CarriedHc>,
         fuse_next_attn: bool,
         metal_paced: bool,
-    ) -> Result<(MxArray, Option<MxArray>)> {
-        let (mixed, gate) = self.mlp_mix(x, i, normed)?;
+    ) -> Result<(MxArray, Option<hyper::CarriedHc>)> {
+        let (mixed, gate) = self.mlp_mix(x, i, carried)?;
         let branch = self.moe_batch(&mixed, i)?;
         let gate = gate
             .ok_or_else(|| Error::from_reason("Qwen4 batched MLP is missing its injection gate"))?;
@@ -1597,8 +1609,8 @@ impl Decoder {
                     && crate::engine::persistence::compiled_forward_backend_available()))
             && next_layer < self.config.num_hidden_layers
             && !self.config.ple_layer_ids.contains(&(next_layer + 1));
-        let (out, next_normed) = if can_fuse_next {
-            self.inject_for_hc_prologue(
+        let (out, next_carried) = if can_fuse_next {
+            self.inject_for_hc_prologue_carried(
                 x,
                 &branch,
                 &gate,
@@ -1611,22 +1623,18 @@ impl Decoder {
             (Self::inject(x, &branch, &gate)?, None)
         };
         if self.prefill_should_submit_mlp_with_pacing(i, metal_paced) {
-            if let Some(ref n) = next_normed {
-                let extra = Self::carried_hc_prologue_arrays(n);
-                if extra.is_empty() {
-                    self.submit_mlp_with_cuda_pool_writes(&[&out, n])?;
-                } else {
-                    let mut submit_refs: Vec<&MxArray> = Vec::with_capacity(2 + extra.len());
-                    submit_refs.push(&out);
-                    submit_refs.push(n);
-                    submit_refs.extend(extra.iter());
-                    self.submit_mlp_with_cuda_pool_writes(&submit_refs)?;
-                }
+            if let Some(ref next) = next_carried {
+                let extra = next.extra_eval_arrays();
+                let mut submit_refs: Vec<&MxArray> = Vec::with_capacity(3 + extra.len());
+                submit_refs.push(&out);
+                next.push_eval_roots(&mut submit_refs);
+                submit_refs.extend(extra.iter());
+                self.submit_mlp_with_cuda_pool_writes(&submit_refs)?;
             } else {
                 self.submit_mlp_with_cuda_pool_writes(&[&out])?;
             }
         }
-        Ok((out, next_normed))
+        Ok((out, next_carried))
     }
 
     /// Layer `i`'s MLP input from the residual stream `x` (the hyper mix)
@@ -1635,14 +1643,14 @@ impl Decoder {
         &mut self,
         x: &MxArray,
         i: usize,
-        normed: Option<&MxArray>,
+        carried: Option<hyper::CarriedHc>,
     ) -> Result<(MxArray, Option<MxArray>)> {
-        self.hyper_with_norm(
+        self.hyper_with_carried(
             x,
             &format!("layers.{i}.mlp_hyper_connection"),
             &format!("blk.{i}.hc_ffn"),
             true,
-            normed,
+            carried,
         )
     }
 

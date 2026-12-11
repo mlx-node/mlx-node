@@ -476,6 +476,9 @@ pub struct Decoder {
     /// Precomputed per-layer PLE constants, safetensors shard ranges, and
     /// formatted weight keys (populated once in `Decoder::new`).
     ple_meta: Vec<Option<ple::PleLayerMeta>>,
+    /// Cross-chunk prefetched async PLE batch for Chunk `N+1` decoded on
+    /// `SafePlePool` while Chunk `N` executes its remaining GPU layers.
+    next_chunk_ple: Option<ple::PrefetchedChunkPle>,
     /// Cached linear-chain parent index arrays `[-1, 0, ..., r - 2]` (`[r]` Int32)
     /// for `r in 1..=8`, reused by Metal fused PLE in `verify_lanes`.
     pub ple_chain_parents: [Option<MxArray>; 8],
@@ -785,6 +788,7 @@ impl Decoder {
             prefill_ckpt: None,
             cuda_gdn_scale_dt: Default::default(),
             ple_meta: Vec::new(),
+            next_chunk_ple: None,
             ple_chain_parents: [const { None }; 8],
             metal_gdn_weights_f32: None,
             pending_tree_commit_flush: Vec::new(),
@@ -986,6 +990,11 @@ impl Decoder {
             .get(layer)
             .is_some_and(Option::is_some)
     }
+    /// Whether a cross-chunk prefetched async PLE batch is currently armed.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn has_next_chunk_ple(&self) -> bool {
+        self.next_chunk_ple.is_some()
+    }
     /// Whether any layer currently holds an unsettled CUDA deferred GDN entry.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn has_any_cuda_pending_gdn(&self) -> bool {
@@ -1129,6 +1138,7 @@ impl Decoder {
         *self.sparse_qsa_meta_cache.borrow_mut() = None;
         self.clear_cuda_deferred_gdn();
         self.prefill_ckpt = None;
+        self.next_chunk_ple = None;
         self.caches = state.caches;
         self.history = state.history;
         self.positions = state.positions;
@@ -1569,6 +1579,7 @@ impl Decoder {
         *self.sparse_qsa_meta_cache.borrow_mut() = None;
         self.clear_cuda_deferred_gdn();
         self.prefill_ckpt = None;
+        self.next_chunk_ple = None;
         self.cuda_pending_gdn = vec![None; self.config.num_hidden_layers];
         self.metal_pending_gdn = vec![None; self.config.num_hidden_layers];
         self.verification = None;

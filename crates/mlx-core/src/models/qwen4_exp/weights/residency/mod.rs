@@ -2742,6 +2742,202 @@ impl Store {
         Ok((self.linear(first, x)?, self.linear(second, x)?))
     }
 
+    /// Share one packed 3-way projection on CUDA (e.g. QSA `q_proj + k_proj + v_proj`
+    /// -> `[N_q + N_k + N_v, K]`) into a single MXFP8/Q8_0/BF16 GEMM when all three
+    /// resident banks have compatible storage layouts. Original bank entries become
+    /// zero-copy slices into the joined allocation so persistent VRAM does not grow.
+    pub fn linear_triple_cuda(
+        &mut self,
+        x: &MxArray,
+        first: &str,
+        second: &str,
+        third: &str,
+    ) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+        if !crate::accelerator::cuda_ops_available() {
+            return Ok(None);
+        }
+        let key = (first.to_owned(), format!("{second}\0{third}"));
+        if !self.paired_banks.contains_key(&key)
+            && let (Some(a), Some(b), Some(c)) = (
+                self.banks.get(first).cloned(),
+                self.banks.get(second).cloned(),
+                self.banks.get(third).cloned(),
+            )
+        {
+            let storage_compatible = match (&a.scales, &b.scales, &c.scales) {
+                (Some(sa), Some(sb), Some(sc)) => {
+                    sa.dtype()? == sb.dtype()? && sa.dtype()? == sc.dtype()?
+                }
+                (None, None, None) => {
+                    a.bf16_matrix()?.is_some()
+                        && b.bf16_matrix()?.is_some()
+                        && c.bf16_matrix()?.is_some()
+                }
+                _ => false,
+            };
+            let shapes_2d = a.values.ndim()? == 2
+                && b.values.ndim()? == 2
+                && c.values.ndim()? == 2;
+            let compatible = storage_compatible
+                && shapes_2d
+                && a.mode == b.mode
+                && a.mode == c.mode
+                && a.bits == b.bits
+                && a.bits == c.bits
+                && a.group == b.group
+                && a.group == c.group
+                && a.values.shape_at(1)? == b.values.shape_at(1)?
+                && a.values.shape_at(1)? == c.values.shape_at(1)?
+                && a.values.dtype()? == b.values.dtype()?
+                && a.values.dtype()? == c.values.dtype()?
+                && a.biases.is_some() == b.biases.is_some()
+                && a.biases.is_some() == c.biases.is_some()
+                && a.q8_symmetric_128 == b.q8_symmetric_128
+                && a.q8_symmetric_128 == c.q8_symmetric_128;
+            let (na, nb, nc) = if compatible {
+                (
+                    a.values.shape_at(0)? as usize,
+                    b.values.shape_at(0)? as usize,
+                    c.values.shape_at(0)? as usize,
+                )
+            } else {
+                (0, 0, 0)
+            };
+            let mxfp8_ok = if compatible
+                && na > 0
+                && nb > 0
+                && nc > 0
+                && a.mode == crate::models::quantized_linear::MXFP8_MODE
+            {
+                let n_total = na.saturating_add(nb).saturating_add(nc);
+                let val_cols = a.values.shape_at(1)? as usize;
+                let val_aligned = (na * val_cols * 4).is_multiple_of(16)
+                    && ((na + nb) * val_cols * 4).is_multiple_of(16);
+                let sc_aligned = a.scales.as_ref().is_some_and(|s| {
+                    s.ndim().ok() == Some(2)
+                        && s.shape_at(1).ok().is_some_and(|sc_cols| {
+                            let sc_cols = sc_cols as usize;
+                            (na * sc_cols).is_multiple_of(16)
+                                && ((na + nb) * sc_cols).is_multiple_of(16)
+                        })
+                });
+                n_total.is_multiple_of(128) && val_aligned && sc_aligned
+            } else {
+                na > 0 && nb > 0 && nc > 0
+            };
+            let bytes = a.bytes()? + b.bytes()? + c.bytes()?;
+            if compatible && mxfp8_ok && bytes <= MAX_READ_BYTES * 3 {
+                let admitted = if self.plan.direct || self.slot_bank_budget.is_some() {
+                    super::super::memory::admit_direct(bytes)
+                } else {
+                    super::super::memory::admit(bytes)
+                };
+                if admitted.is_err() {
+                    return Ok(None);
+                }
+                let joined = match Weight::concatenate_rows(&[a, b, c]) {
+                    Ok(w) => Arc::new(w.with_cached_qlinear()),
+                    Err(err) => {
+                        tracing::warn!(
+                            "Qwen4 optional CUDA triple projection concat failed ({err}); falling back to resident projections"
+                        );
+                        return Ok(None);
+                    }
+                };
+                let joined_mxfp8_sw = joined
+                    .qlinear()
+                    .and_then(|ql| ql.prepare_mxfp8_swizzled_scale_lazy());
+                let base_arrays: Vec<_> = if let Some(t64) = joined.tiled64_q8()? {
+                    vec![t64.plane0, t64.meta, &joined.values]
+                } else {
+                    [
+                        Some(&joined.values),
+                        joined.dense_bf16.as_ref(),
+                        joined.scales.as_ref(),
+                        joined.biases.as_ref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect()
+                };
+                let mut sw_ready = false;
+                let eval_ok = if let Some(sw) = joined_mxfp8_sw.as_ref() {
+                    let mut all = base_arrays.clone();
+                    all.push(sw);
+                    if MxArray::eval_arrays_with_context(
+                        &all,
+                        "Qwen4 CUDA triple projection preparation",
+                    )
+                    .is_ok()
+                    {
+                        sw_ready = true;
+                        true
+                    } else {
+                        MxArray::eval_arrays_with_context(
+                            &base_arrays,
+                            "Qwen4 CUDA triple projection preparation",
+                        )
+                        .is_ok()
+                    }
+                } else {
+                    MxArray::eval_arrays_with_context(
+                        &base_arrays,
+                        "Qwen4 CUDA triple projection preparation",
+                    )
+                    .is_ok()
+                };
+                if !eval_ok {
+                    tracing::warn!(
+                        "Qwen4 optional CUDA triple projection eval failed; falling back to resident projections"
+                    );
+                    return Ok(None);
+                }
+                if sw_ready && let (Some(ql), Some(sw)) = (joined.qlinear(), joined_mxfp8_sw) {
+                    ql.set_mxfp8_swizzled_scale(sw);
+                }
+                // Stage all sliced replacement views before mutating `self.banks` / `self.paired_banks`.
+                let slice_a = match joined.slice_rows(0, na) {
+                    Ok(w) => Arc::new(w.with_cached_qlinear()),
+                    Err(_) => return Ok(None),
+                };
+                let slice_b = match joined.slice_rows(na, nb) {
+                    Ok(w) => Arc::new(w.with_cached_qlinear()),
+                    Err(_) => return Ok(None),
+                };
+                let slice_c = match joined.slice_rows(na + nb, nc) {
+                    Ok(w) => Arc::new(w.with_cached_qlinear()),
+                    Err(_) => return Ok(None),
+                };
+                // Always publish `(second, third)` as a zero-copy slice of `joined`
+                // so a subsequent decode/verify `linear_pair(k, v)` never
+                // re-materializes a second resident copy of K+V.
+                let pair_bc_key = (second.to_owned(), third.to_owned());
+                let slice_bc = match joined.slice_rows(na, nb + nc) {
+                    Ok(w) => Arc::new(w.with_cached_qlinear()),
+                    Err(_) => return Ok(None),
+                };
+                self.banks.insert(first.into(), slice_a);
+                self.banks.insert(second.into(), slice_b);
+                self.banks.insert(third.into(), slice_c);
+                self.paired_banks.insert(pair_bc_key, slice_bc);
+                self.paired_banks.insert(key.clone(), joined);
+            }
+        }
+        if let Some(bank) = self.paired_banks.get(&key) {
+            let output = bank.linear(x)?;
+            let n0 = self.descriptor(first)?.rows()? as i64;
+            let n1 = self.descriptor(second)?.rows()? as i64;
+            let axis = output.ndim()? as usize - 1;
+            let total = output.shape()?[axis];
+            return Ok(Some((
+                output.slice_axis(axis, 0, n0)?,
+                output.slice_axis(axis, n0, n0 + n1)?,
+                output.slice_axis(axis, n0 + n1, total)?,
+            )));
+        }
+        Ok(None)
+    }
+
     /// Prepare or fetch a 3-way fused Splash Tiled64 Q8_0 bank (e.g. QSA
     /// `attn_q` + `attn_k` + `attn_v` -> `[N_q + N_k + N_v, H]`). Original
     /// bank entries become zero-copy 64-row-aligned slices into the joined

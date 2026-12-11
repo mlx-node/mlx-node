@@ -22,7 +22,7 @@ pub struct ResumablePrefill {
     pub(in super::super) tokens: Vec<u32>,
     next_tokens: Vec<u32>,
     pub(in super::super) streams: Vec<MxArray>,
-    pub(in super::super) prefill_normed: Option<MxArray>,
+    pub(in super::super) prefill_normed: Option<hyper::CarriedHc>,
     pub(in super::super) project_logits: bool,
     pub(in super::super) pass_cfg: GroupPass,
     pub(in super::super) started: std::time::Instant,
@@ -248,6 +248,7 @@ impl Decoder {
         *self.sparse_qsa_meta_cache.borrow_mut() = None;
         if let Err(ref error) = result {
             self.clear_prefill_ckpt();
+            self.next_chunk_ple = None;
             if !crate::engine::scheduler::is_paged_allocation_blocked(&error.reason) {
                 if let Some(adapter) = &mut self.paged {
                     super::super::paged::drain_paged_writes_before_release(adapter);
@@ -513,6 +514,7 @@ impl Decoder {
             Ok(logits) => logits,
             Err(error) => {
                 self.clear_prefill_ckpt();
+                self.next_chunk_ple = None;
                 self.group_streams.clear();
                 if !crate::engine::scheduler::is_paged_allocation_blocked(&error.reason) {
                     if let Some(adapter) = &mut self.paged {
@@ -779,7 +781,7 @@ impl Decoder {
         cache: &mut LayerCache,
         windows: &[&[u32]],
         streams: &mut Vec<MxArray>,
-        prefill_normed: &mut Option<MxArray>,
+        prefill_normed: &mut Option<hyper::CarriedHc>,
         pass: GroupPass,
         mut pending_ple: Option<&mut ple::PendingPleBatch>,
     ) -> Result<()> {
@@ -823,13 +825,13 @@ impl Decoder {
             } else {
                 None
             };
-            let (stream, normed, mixed_tap) = self.attention_matrix_for_mlp_with_norm(
+            let (stream, carried_mlp, mixed_tap) = self.attention_matrix_for_mlp_with_norm(
                 &input,
                 tokens_w,
                 i,
                 cache,
                 true,
-                carried_in.as_ref(),
+                carried_in,
                 if w == 0 {
                     pending_ple.as_deref_mut()
                 } else {
@@ -843,7 +845,7 @@ impl Decoder {
                 let (next_stream, next_norm) = self.mlp_matrix_for_attention_next(
                     &stream,
                     i,
-                    normed.as_ref(),
+                    carried_mlp,
                     carry_next_norm,
                     pass.metal_paced,
                 )?;
@@ -851,17 +853,18 @@ impl Decoder {
                 if carry_next_norm {
                     *prefill_normed = next_norm;
                 }
+            } else {
+                let first = self.paged_chunk_start;
+                self.write_window_kv(i, cache, tokens_w.len(), first, pass)?;
+                let (mixed, gate) = self.mlp_mix(&stream, i, carried_mlp)?;
+                let (selected, scores) = self.route_window(&mixed, i)?;
+                let ids = selected.to_uint32()?.to_vec();
+                routed.push((stream, gate, selected));
+                inputs.push((mixed, ids, scores));
+                continue;
             }
             let first = self.paged_chunk_start;
             self.write_window_kv(i, cache, tokens_w.len(), first, pass)?;
-            if !union {
-                continue;
-            }
-            let (mixed, gate) = self.mlp_mix(&stream, i, normed.as_ref())?;
-            let (selected, scores) = self.route_window(&mixed, i)?;
-            let ids = selected.to_uint32()?.to_vec();
-            routed.push((stream, gate, selected));
-            inputs.push((mixed, ids, scores));
         }
         if !mix_taps.is_empty() {
             let concat_mix = if mix_taps.len() == 1 {
@@ -1112,7 +1115,7 @@ impl Decoder {
         } else {
             self.begin_taps_for_range(base, base + total);
         }
-        let mut prefill_normed: Option<MxArray> = None;
+        let mut prefill_normed: Option<hyper::CarriedHc> = None;
         let mut verify_normed: Option<MxArray> = None;
         let prefetch_next_after = self
             .config
@@ -1127,7 +1130,7 @@ impl Decoder {
             self.check_cancelled()?;
             if can_async_ple
                 && self.ple_meta_for(i + 1).is_some()
-                && let Some(batch) = self.begin_async_ple_prefill(&[i + 1], tokens)?
+                && let Some(batch) = self.take_or_begin_async_ple_prefill(&[i + 1], tokens)?
             {
                 match pending_ple.as_mut() {
                     Some(existing) => existing.extend(batch),
@@ -1216,6 +1219,14 @@ impl Decoder {
             self.caches[i] = cache;
             if !group && !next.is_empty() && i == prefetch_next_after {
                 self.prefetch_next_window_rows(tokens, next, embeddings.is_none())?;
+                if can_async_ple
+                    && !self.gguf()
+                    && let Err(err) = self.arm_next_chunk_safe_ple(tokens, next)
+                {
+                    tracing::warn!(
+                        "Qwen4 speculative next-chunk PLE prefetch failed ({err}); continuing without prefetch"
+                    );
+                }
             }
             if group {
                 #[cfg(any(test, feature = "test-hooks"))]
@@ -1398,6 +1409,7 @@ impl Decoder {
         self.last_resumable_prefill_synced_gpu_streams = false;
         if self.verification.is_some() {
             self.clear_prefill_ckpt();
+            self.next_chunk_ple = None;
             return Err(Error::from_reason(
                 "Qwen4 resumable prefill pass cannot run during verification",
             ));
@@ -1710,7 +1722,8 @@ impl Decoder {
                 if can_async_ple
                     && !will_yield_immediately
                     && decoder.ple_meta_for(i + 1).is_some()
-                    && let Some(batch) = decoder.begin_async_ple_prefill(&[i + 1], &tokens_slice)?
+                    && let Some(batch) =
+                        decoder.take_or_begin_async_ple_prefill(&[i + 1], &tokens_slice)?
                 {
                     match pending_ple.as_mut() {
                         Some(existing) => existing.extend(batch),
@@ -1738,6 +1751,15 @@ impl Decoder {
                 decoder.caches[i] = cache;
                 if !run.next_tokens.is_empty() && i == prefetch_next_after {
                     decoder.prefetch_next_window_rows(&run.tokens, &run.next_tokens, true)?;
+                    if can_async_ple
+                        && !decoder.gguf()
+                        && let Err(err) =
+                            decoder.arm_next_chunk_safe_ple(&run.tokens, &run.next_tokens)
+                    {
+                        tracing::warn!(
+                            "Qwen4 speculative next-chunk PLE prefetch failed ({err}); continuing without prefetch"
+                        );
+                    }
                     run.next_tokens.clear();
                 }
 
@@ -1778,9 +1800,8 @@ impl Decoder {
                                 i.saturating_sub(window_layers - 1).max(run.next_layer);
                             let mut curr: Vec<MxArray> = Vec::new();
                             curr.extend(run.streams.iter().cloned());
-                            if let Some(ref n) = run.prefill_normed {
-                                curr.push(n.clone());
-                                curr.extend(Self::carried_hc_prologue_arrays(n));
+                            if let Some(ref carried) = run.prefill_normed {
+                                carried.push_owned_eval_arrays(&mut curr);
                             }
                             for c in &decoder.caches[window_start..=i] {
                                 curr.extend(c.arrays().cloned());
@@ -1891,7 +1912,7 @@ impl Decoder {
                         let carried_hc = run
                             .prefill_normed
                             .as_ref()
-                            .map(Self::carried_hc_prologue_arrays)
+                            .map(hyper::CarriedHc::extra_eval_arrays)
                             .unwrap_or_default();
                         let paused_taps = decoder.pause_taps();
                         let paused_ckpt = decoder.prefill_ckpt.take();
@@ -1902,8 +1923,8 @@ impl Decoder {
                         for s in &run.streams {
                             flush.push(s);
                         }
-                        if let Some(ref n) = run.prefill_normed {
-                            flush.push(n);
+                        if let Some(ref carried) = run.prefill_normed {
+                            carried.push_eval_roots(&mut flush);
                         }
                         flush.extend(carried_hc.iter());
                         for c in &decoder.caches[..=i] {
@@ -2070,6 +2091,7 @@ impl Decoder {
         }
         if result.is_err() {
             self.clear_prefill_ckpt();
+            self.next_chunk_ple = None;
             if let Some(adapter) = &mut self.paged {
                 super::super::paged::drain_paged_writes_before_release(adapter);
             } else {

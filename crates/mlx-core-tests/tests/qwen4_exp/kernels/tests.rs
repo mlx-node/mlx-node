@@ -4457,6 +4457,340 @@ fn qwen4_moe_nvfp4_fused_shared_logits_parity() {
     }
 }
 
+/// Prefill parity covering Blackwell-specific fast paths:
+/// 1) `I=512, E=64, M=256`: `preload_sd8` in `q4nv_fp4_down<128, false>`,
+///    16B `sb_blk` in `q4nv_fp4_gate_up_swiglu<128, false>`, LPT descending-cnt
+///    multi-tile hot experts (`cnt = 256, 160, 96, 48`) + cold experts + fused
+///    v2.f32 atomic scatter into slab-major `accum_f32` + reverse-slab finalize.
+/// 2) `H=2560, I=256, M=40`: `H > 2048` 2-pass quantizer + `use_sb16 && !preload_sd8`.
+/// 3) `M=64` OOB `top_ids` after valid calls: exact zero output in Regime 3.
+#[test]
+fn qwen4_moe_nvfp4_prefill_i512_lpt_and_oob_parity() {
+    if !cuda_available() {
+        return;
+    }
+    let f32_to_ue4m3_rn = |val: f32| -> u8 {
+        if val.is_nan() || val <= 0.0 {
+            return 0;
+        }
+        if val >= 448.0 {
+            return 0x7E;
+        }
+        let u = val.to_bits();
+        let exp32 = ((u >> 23) & 0xFF) as i32;
+        let mant32 = u & 0x7F_FFFF;
+        let mut e8 = exp32 - 120;
+        if e8 > 0 {
+            let mut m3 = mant32 >> 20;
+            let rem = mant32 & 0xF_FFFF;
+            if rem > 0x8_0000 || (rem == 0x8_0000 && (m3 & 1) != 0) {
+                m3 += 1;
+                if m3 == 8 {
+                    m3 = 0;
+                    e8 += 1;
+                }
+            }
+            return (((e8 as u32) << 3) | m3).min(0x7E) as u8;
+        }
+        (val * 512.0).round_ties_even().clamp(0.0, 8.0) as u8
+    };
+    let ue4m3_to_f32 = |b: u8| -> f32 {
+        let b7 = b & 0x7F;
+        let e = (b7 >> 3) & 0xF;
+        let m = b7 & 0x7;
+        if e == 0 {
+            (m as f32) * (1.0 / 512.0)
+        } else {
+            (1.0 + (m as f32) * 0.125) * 2.0f32.powi(i32::from(e) - 7)
+        }
+    };
+    let f32_to_e2m1_deq = |val: f32| -> f32 {
+        let a = val.abs();
+        let mag = if a <= 0.25 {
+            0.0
+        } else if a < 0.75 {
+            0.5
+        } else if a <= 1.25 {
+            1.0
+        } else if a < 1.75 {
+            1.5
+        } else if a <= 2.5 {
+            2.0
+        } else if a < 3.5 {
+            3.0
+        } else if a <= 5.0 {
+            4.0
+        } else {
+            6.0
+        };
+        if val.is_sign_negative() { -mag } else { mag }
+    };
+    let quant_deq_row = |row: &[f32], dynamic_row_scale: bool| -> Vec<f32> {
+        let k_len = row.len();
+        let (valid, g_row, inv_g) = if dynamic_row_scale {
+            let am = row.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            if am > 0.0 && am.is_finite() {
+                (true, 2688.0 / am, am * (1.0 / 2688.0))
+            } else {
+                (false, 1.0, 0.0)
+            }
+        } else {
+            (true, 1.0, 1.0)
+        };
+        let mut out = vec![0.0f32; k_len];
+        for blk in 0..(k_len / 16) {
+            let s = &row[blk * 16..(blk + 1) * 16];
+            let bam = s.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let sf8 = if valid {
+                f32_to_ue4m3_rn(g_row * bam * (1.0 / 6.0))
+            } else {
+                0
+            };
+            let sf = ue4m3_to_f32(sf8);
+            let inv_sf = if sf > 0.0 { g_row / sf } else { 0.0 };
+            for j in 0..16 {
+                out[blk * 16 + j] = f32_to_e2m1_deq(s[j] * inv_sf) * sf * inv_g;
+            }
+        }
+        out
+    };
+
+    // Case 1: M=256, E=64, H=256, I=512, K=4 (preload_sd8 + LPT multi-tile hot + cold)
+    {
+        const E: usize = 64;
+        const H: usize = 256;
+        const I: usize = 512;
+        const K: usize = 4;
+        const M: usize = 256;
+        let mut rng = Rng::new(0x1512_0256);
+
+        let (wg, sg, go, _go_v, wg_deq) = build_nvfp4_bank(&mut rng, E, I, H, 0.04, 0.15);
+        let (wu, su, uo, _uo_v, wu_deq) = build_nvfp4_bank(&mut rng, E, I, H, 0.04, 0.15);
+        let (wd, sd, d_o, _do_v, wd_deq) = build_nvfp4_bank(&mut rng, E, H, I, 0.04, 0.15);
+
+        let x_vals: Vec<f32> = (0..M * H)
+            .map(|_| f32_round_bf16(rng.uniform(-1.0, 1.0)))
+            .collect();
+        let mut ids = vec![0u32; M * K];
+        let mut ws = vec![0.0f32; M * K];
+        for t in 0..M {
+            // Deliberate non-monotonic expert IDs for LPT descending sort:
+            // expert 50 gets 256 hits (2 BM=128 tiles),
+            // expert 10 gets 160 hits (2 BM=128 tiles),
+            // expert 30 gets 96 hits (1 BM=128 tile),
+            // expert 5 gets 48 hits (1 BM=128 tile),
+            // remaining experts are cold (1..16 hits -> BM=32).
+            let e0 = 50u32;
+            let e1 = if t < 160 { 10u32 } else { 30u32 };
+            let e2 = if t < 48 {
+                5u32
+            } else {
+                (12 + (t % 16)) as u32
+            };
+            let e3 = (32 + (t % 18)) as u32;
+            let chosen = [e0, e1, e2, e3];
+            let raw = [0.40f32, 0.30, 0.20, 0.10];
+            for k in 0..K {
+                ids[t * K + k] = chosen[k];
+                ws[t * K + k] = raw[k];
+            }
+        }
+
+        let x_arr = bf16_array(&x_vals, &[M as i64, H as i64]);
+        let ids_arr = MxArray::from_uint32(&ids, &[M as i64, K as i64]).unwrap();
+        let w_arr = MxArray::from_float32(&ws, &[M as i64, K as i64]).unwrap();
+
+        let mut ref_fp4 = vec![0.0f32; M * H];
+        for t in 0..M {
+            let xr_q = quant_deq_row(&x_vals[t * H..(t + 1) * H], true);
+            let mut y_q = vec![0.0f64; H];
+            for k in 0..K {
+                let e = ids[t * K + k] as usize;
+                let wk = ws[t * K + k] as f64;
+                let mut mid_pre = vec![0.0f32; I];
+                for i in 0..I {
+                    let g_row = &wg_deq[(e * I + i) * H..(e * I + i + 1) * H];
+                    let u_row = &wu_deq[(e * I + i) * H..(e * I + i + 1) * H];
+                    let mut gq = 0.0f64;
+                    let mut uq = 0.0f64;
+                    for h in 0..H {
+                        let xv = xr_q[h] as f64;
+                        gq += xv * (g_row[h] as f64);
+                        uq += xv * (u_row[h] as f64);
+                    }
+                    mid_pre[i] = ((gq / (1.0 + (-gq).exp())) * uq) as f32;
+                }
+                let mid_q = quant_deq_row(&mid_pre, false);
+                for h in 0..H {
+                    let d_row = &wd_deq[(e * H + h) * I..(e * H + h + 1) * I];
+                    let mut dq = 0.0f64;
+                    for i in 0..I {
+                        dq += (mid_q[i] as f64) * (d_row[i] as f64);
+                    }
+                    y_q[h] += wk * dq;
+                }
+            }
+            for h in 0..H {
+                ref_fp4[t * H + h] = y_q[h] as f32;
+            }
+        }
+
+        let got = moe_nvfp4_cuda(
+            &x_arr,
+            &ids_arr,
+            &w_arr,
+            None,
+            None,
+            &wg,
+            &sg,
+            Some(&go),
+            &wu,
+            &su,
+            Some(&uo),
+            &wd,
+            &sd,
+            Some(&d_o),
+            K as i32,
+        )
+        .unwrap()
+        .expect("moe_nvfp4_cuda(M=256, E=64, I=512) must be admitted");
+
+        assert_close(
+            "moe_nvfp4_prefill_i512_lpt(exact-fp4-ref)",
+            &read_bf16_f32(&got),
+            &ref_fp4,
+            0.25,
+            0.02,
+        );
+
+        // Case 3 (reusing workspace after valid call): OOB top_ids at M=64 (Regime 3)
+        let m_oob = 64usize;
+        let x_oob = bf16_array(&vec![0.5f32; m_oob * H], &[m_oob as i64, H as i64]);
+        let mut oob_ids = vec![0u32; m_oob * K];
+        for p in 0..m_oob * K {
+            oob_ids[p] = if p % 2 == 0 { E as u32 } else { u32::MAX };
+        }
+        let ids_oob = MxArray::from_uint32(&oob_ids, &[m_oob as i64, K as i64]).unwrap();
+        let w_oob = MxArray::from_float32(&vec![1.0f32; m_oob * K], &[m_oob as i64, K as i64]).unwrap();
+        let out_oob = moe_nvfp4_cuda(
+            &x_oob,
+            &ids_oob,
+            &w_oob,
+            None,
+            None,
+            &wg,
+            &sg,
+            Some(&go),
+            &wu,
+            &su,
+            Some(&uo),
+            &wd,
+            &sd,
+            Some(&d_o),
+            K as i32,
+        )
+        .unwrap()
+        .expect("moe_nvfp4_cuda(OOB, M=64) must admit");
+        let out_oob_f = read_bf16_f32(&out_oob);
+        assert!(
+            out_oob_f.iter().all(|&v| v == 0.0),
+            "moe_nvfp4_cuda(OOB, M=64) must output zeros"
+        );
+    }
+
+    // Case 2: H=2560 (> 2048 -> 2-pass quantizer), I=256 (use_sb16 && !preload_sd8), M=40
+    {
+        const E: usize = 8;
+        const H: usize = 2560;
+        const I: usize = 256;
+        const K: usize = 2;
+        const M: usize = 40;
+        let mut rng = Rng::new(0x2560_0256);
+
+        let (wg, sg, go, _go_v, wg_deq) = build_nvfp4_bank(&mut rng, E, I, H, 0.02, 0.08);
+        let (wu, su, uo, _uo_v, wu_deq) = build_nvfp4_bank(&mut rng, E, I, H, 0.02, 0.08);
+        let (wd, sd, d_o, _do_v, wd_deq) = build_nvfp4_bank(&mut rng, E, H, I, 0.02, 0.08);
+
+        let x_vals: Vec<f32> = (0..M * H)
+            .map(|_| f32_round_bf16(rng.uniform(-1.0, 1.0)))
+            .collect();
+        let mut ids = vec![0u32; M * K];
+        let mut ws = vec![0.0f32; M * K];
+        for t in 0..M {
+            ids[t * K] = 0; // hot (40 hits > 32)
+            ids[t * K + 1] = (1 + (t % (E - 1))) as u32; // cold
+            ws[t * K] = 0.6;
+            ws[t * K + 1] = 0.4;
+        }
+        let x_arr = bf16_array(&x_vals, &[M as i64, H as i64]);
+        let ids_arr = MxArray::from_uint32(&ids, &[M as i64, K as i64]).unwrap();
+        let w_arr = MxArray::from_float32(&ws, &[M as i64, K as i64]).unwrap();
+
+        let mut ref_fp4 = vec![0.0f32; M * H];
+        for t in 0..M {
+            let xr_q = quant_deq_row(&x_vals[t * H..(t + 1) * H], true);
+            let mut y_q = vec![0.0f64; H];
+            for k in 0..K {
+                let e = ids[t * K + k] as usize;
+                let wk = ws[t * K + k] as f64;
+                let mut mid_pre = vec![0.0f32; I];
+                for i in 0..I {
+                    let g_row = &wg_deq[(e * I + i) * H..(e * I + i + 1) * H];
+                    let u_row = &wu_deq[(e * I + i) * H..(e * I + i + 1) * H];
+                    let mut gq = 0.0f64;
+                    let mut uq = 0.0f64;
+                    for h in 0..H {
+                        let xv = xr_q[h] as f64;
+                        gq += xv * (g_row[h] as f64);
+                        uq += xv * (u_row[h] as f64);
+                    }
+                    mid_pre[i] = ((gq / (1.0 + (-gq).exp())) * uq) as f32;
+                }
+                let mid_q = quant_deq_row(&mid_pre, false);
+                for h in 0..H {
+                    let d_row = &wd_deq[(e * H + h) * I..(e * H + h + 1) * I];
+                    let mut dq = 0.0f64;
+                    for i in 0..I {
+                        dq += (mid_q[i] as f64) * (d_row[i] as f64);
+                    }
+                    y_q[h] += wk * dq;
+                }
+            }
+            for h in 0..H {
+                ref_fp4[t * H + h] = y_q[h] as f32;
+            }
+        }
+
+        let got = moe_nvfp4_cuda(
+            &x_arr,
+            &ids_arr,
+            &w_arr,
+            None,
+            None,
+            &wg,
+            &sg,
+            Some(&go),
+            &wu,
+            &su,
+            Some(&uo),
+            &wd,
+            &sd,
+            Some(&d_o),
+            K as i32,
+        )
+        .unwrap()
+        .expect("moe_nvfp4_cuda(H=2560, I=256, M=40) must be admitted");
+
+        assert_close(
+            "moe_nvfp4_prefill_h2560_i256(exact-fp4-ref)",
+            &read_bf16_f32(&got),
+            &ref_fp4,
+            0.35,
+            0.025,
+        );
+    }
+}
+
 #[test]
 fn qwen4_q6k_lm_head_greedy_argmax_parity() {
     if !cuda_available() {
@@ -5572,6 +5906,7 @@ fn qwen4_35b_qsa_paged_qtiled_gqa8_parity() {
         Some(NUM_IDX_BLOCKS),
         scale,
         TOP_K_BLOCKS,
+        None,
     )
     .unwrap()
     .expect("paged_qsa_prefill_cuda gqa=8 qtiled<8,8> must be admitted");
@@ -8225,6 +8560,7 @@ fn nvfp4_paged_dense_prefill_d256_ulp_parity() {
             Some(k_len / 4),
             scale,
             64, // dense: k_len <= 256
+            None,
         )
         .unwrap()
         .expect("NVFP4 dense prefill admitted");
@@ -8243,6 +8579,7 @@ fn nvfp4_paged_dense_prefill_d256_ulp_parity() {
             Some(k_len / 4),
             scale,
             64,
+            None,
         )
         .unwrap()
         .expect("BF16 dense prefill admitted");
@@ -8270,6 +8607,7 @@ fn nvfp4_paged_dense_prefill_d256_ulp_parity() {
                 Some(k_len / 4),
                 scale,
                 64,
+                None,
             )
             .unwrap()
             .is_none(),
@@ -8290,6 +8628,7 @@ fn nvfp4_paged_dense_prefill_d256_ulp_parity() {
                 Some(k_len / 4),
                 scale,
                 64,
+                None,
             )
             .unwrap()
             .is_none(),
@@ -8484,6 +8823,7 @@ fn nvfp4_fp8_paged_sparse_prefill_qtiled_and_indep4w_ulp_parity() {
             Some(NUM_IDX_BLOCKS),
             scale,
             TOP_K_BLOCKS,
+            None,
         )
         .unwrap()
         .expect("NVFP4+FP8 sparse prefill admitted");
@@ -8502,6 +8842,7 @@ fn nvfp4_fp8_paged_sparse_prefill_qtiled_and_indep4w_ulp_parity() {
             Some(NUM_IDX_BLOCKS),
             scale,
             TOP_K_BLOCKS,
+            None,
         )
         .unwrap()
         .expect("BF16 dequant sparse prefill admitted");
@@ -10831,6 +11172,489 @@ fn qwen4_gdn_cuda_ckpt_parity() {
                 &ref_s.to_float32().unwrap(),
                 2e-2,
                 5e-3,
+            );
+        }
+    }
+}
+
+#[test]
+fn qwen4_fused_hc_prefill_cuda_parity() {
+    if !cuda_available() {
+        return;
+    }
+    const HC: usize = 4;
+    const EPS: f32 = 1e-6;
+    let mut rng = Rng::new(0xF05E_4C64);
+
+    for (h_dim, rank) in [(2048usize, 256usize), (2560usize, 320usize)] {
+        let w_dim = h_dim * HC;
+        let nw_vals: Vec<f32> = (0..w_dim)
+            .map(|_| f32_round_bf16(rng.uniform(0.5, 1.5)))
+            .collect();
+        let nw_f32 = MxArray::from_float32(&nw_vals, &[w_dim as i64]).unwrap();
+        let nw_bf16 = bf16_array(&nw_vals, &[w_dim as i64]);
+
+        let wd_vals: Vec<f32> = (0..rank * w_dim)
+            .map(|_| f32_round_bf16(rng.uniform(-0.04, 0.04)))
+            .collect();
+        let wd_bf16 = bf16_array(&wd_vals, &[rank as i64, w_dim as i64]);
+
+        let wu_vals: Vec<f32> = (0..w_dim * rank)
+            .map(|_| f32_round_bf16(rng.uniform(-0.05, 0.05)))
+            .collect();
+        let wu_bf16 = bf16_array(&wu_vals, &[w_dim as i64, rank as i64]);
+
+        let wi_vals: Vec<f32> = (0..HC * w_dim)
+            .map(|_| f32_round_bf16(rng.uniform(-0.05, 0.05)))
+            .collect();
+        let wi_bf16 = bf16_array(&wi_vals, &[HC as i64, w_dim as i64]);
+        let wi_f32 = MxArray::from_float32(&wi_vals, &[HC as i64, w_dim as i64]).unwrap();
+        let wi_f16 = wi_f32.astype(DType::Float16).unwrap();
+
+        for &m in &[65usize, 256, 513, 1024] {
+            let x_vals: Vec<f32> = (0..m * w_dim)
+                .map(|_| f32_round_bf16(rng.uniform(-1.5, 1.5)))
+                .collect();
+            let b_vals: Vec<f32> = (0..m * h_dim)
+                .map(|_| f32_round_bf16(rng.uniform(-1.0, 1.0)))
+                .collect();
+            let g_vals: Vec<f32> = (0..m * HC)
+                .map(|_| f32_round_bf16(rng.uniform(0.1, 1.9)))
+                .collect();
+
+            let x_arr = bf16_array(&x_vals, &[1, m as i64, w_dim as i64]);
+            let b_arr = bf16_array(&b_vals, &[1, m as i64, h_dim as i64]);
+            let g_arr = bf16_array(&g_vals, &[1, m as i64, HC as i64]);
+
+            for &(has_inject, w_fp32, weight_offset) in &[
+                (false, false, 1.0f32),
+                (false, true, 0.0f32),
+                (true, false, 1.0f32),
+                (true, true, 0.0f32),
+            ] {
+                let norm_w = if w_fp32 { &nw_f32 } else { &nw_bf16 };
+                let inject_pair = if has_inject {
+                    Some((&b_arr, &g_arr))
+                } else {
+                    None
+                };
+
+                // Reference 3-kernel pipeline
+                let (ref_x, ref_normed) =
+                    inject_norm_cuda(&x_arr, inject_pair, norm_w, EPS, weight_offset)
+                        .unwrap()
+                        .expect("ref inject_norm_cuda admitted");
+                let ref_x_bits = {
+                    ref_x.eval();
+                    ref_x.to_uint16_native().unwrap()
+                };
+
+                let inj_cases: &[(&str, Qwen4HcInjectWeight<'_>)] = if m == 513 {
+                    // Cover all 4 dense inject modes (0, 2, 3, 4) on multi-slice + tail
+                    &[
+                        ("none", Qwen4HcInjectWeight::None),
+                        ("bf16", Qwen4HcInjectWeight::DenseBf16(&wi_bf16)),
+                        ("fp16", Qwen4HcInjectWeight::DenseFp16(&wi_f16)),
+                        ("fp32", Qwen4HcInjectWeight::DenseFp32(&wi_f32)),
+                    ]
+                } else {
+                    &[
+                        ("none", Qwen4HcInjectWeight::None),
+                        ("bf16", Qwen4HcInjectWeight::DenseBf16(&wi_bf16)),
+                    ]
+                };
+
+                for &(inj_tag, ref inj_w) in inj_cases {
+                    let inj_ref = match inj_w {
+                        Qwen4HcInjectWeight::None => Qwen4HcInjectWeight::None,
+                        Qwen4HcInjectWeight::DenseBf16(w) => Qwen4HcInjectWeight::DenseBf16(w),
+                        Qwen4HcInjectWeight::DenseFp16(w) => Qwen4HcInjectWeight::DenseFp16(w),
+                        Qwen4HcInjectWeight::DenseFp32(w) => Qwen4HcInjectWeight::DenseFp32(w),
+                        Qwen4HcInjectWeight::Q8_0Bias { .. } => unreachable!(),
+                    };
+                    let inj_got = match inj_w {
+                        Qwen4HcInjectWeight::None => Qwen4HcInjectWeight::None,
+                        Qwen4HcInjectWeight::DenseBf16(w) => Qwen4HcInjectWeight::DenseBf16(w),
+                        Qwen4HcInjectWeight::DenseFp16(w) => Qwen4HcInjectWeight::DenseFp16(w),
+                        Qwen4HcInjectWeight::DenseFp32(w) => Qwen4HcInjectWeight::DenseFp32(w),
+                        Qwen4HcInjectWeight::Q8_0Bias { .. } => unreachable!(),
+                    };
+
+                    let (ref_down, ref_next_gate) =
+                        hc_down_act_bf16_cuda(&ref_normed, &wd_bf16, inj_ref)
+                            .unwrap()
+                            .expect("ref hc_down_act_bf16_cuda admitted");
+                    let ref_mixed = hc_up_mix_bf16_cuda(&ref_down, &ref_normed, &wu_bf16)
+                        .unwrap()
+                        .expect("ref hc_up_mix_bf16_cuda admitted");
+
+                    let (got_x, got_mixed, got_next_gate) = fused_hc_prefill_cuda(
+                        &x_arr,
+                        inject_pair,
+                        norm_w,
+                        &wd_bf16,
+                        &wu_bf16,
+                        inj_got,
+                        EPS,
+                        weight_offset,
+                    )
+                    .unwrap()
+                    .expect("fused_hc_prefill_cuda admitted");
+
+                    let tag = format!(
+                        "fused_hc_prefill(H={h_dim},M={m},inj={has_inject},wf32={w_fp32},gate={inj_tag})"
+                    );
+                    got_x.eval();
+                    assert_eq!(
+                        got_x.to_uint16_native().unwrap(),
+                        ref_x_bits,
+                        "{tag}: out_x bit mismatch"
+                    );
+                    assert_close(
+                        &format!("{tag} mixed"),
+                        &read_bf16_f32(&got_mixed),
+                        &read_bf16_f32(&ref_mixed),
+                        2e-2,
+                        2e-3,
+                    );
+                    match (got_next_gate, ref_next_gate) {
+                        (Some(gg), Some(rg)) => {
+                            assert_close(
+                                &format!("{tag} next_gate"),
+                                &read_bf16_f32(&gg),
+                                &read_bf16_f32(&rg),
+                                2e-2,
+                                2e-3,
+                            );
+                        }
+                        (None, None) => {}
+                        _ => panic!("{tag}: next_gate presence mismatch"),
+                    }
+                }
+            }
+        }
+    }
+
+    // Back-to-back chained calls in one eval graph to verify workspace serialization
+    // and CUDA Graph child-graph update across consecutive fused HC layers.
+    let (h_dim, rank, m) = (2048usize, 256usize, 512usize);
+    let w_dim = h_dim * HC;
+    let nw_bf16 = bf16_array(
+        &(0..w_dim).map(|_| rng.uniform(0.7, 1.3)).collect::<Vec<_>>(),
+        &[w_dim as i64],
+    );
+    let wd_bf16 = bf16_array(
+        &(0..rank * w_dim)
+            .map(|_| rng.uniform(-0.04, 0.04))
+            .collect::<Vec<_>>(),
+        &[rank as i64, w_dim as i64],
+    );
+    let wu_bf16 = bf16_array(
+        &(0..w_dim * rank)
+            .map(|_| rng.uniform(-0.05, 0.05))
+            .collect::<Vec<_>>(),
+        &[w_dim as i64, rank as i64],
+    );
+    let wi_bf16 = bf16_array(
+        &(0..HC * w_dim)
+            .map(|_| rng.uniform(-0.05, 0.05))
+            .collect::<Vec<_>>(),
+        &[HC as i64, w_dim as i64],
+    );
+    let x0 = bf16_array(
+        &(0..m * w_dim)
+            .map(|_| rng.uniform(-1.0, 1.0))
+            .collect::<Vec<_>>(),
+        &[1, m as i64, w_dim as i64],
+    );
+    let (x1, mix1, g1) = fused_hc_prefill_cuda(
+        &x0,
+        None,
+        &nw_bf16,
+        &wd_bf16,
+        &wu_bf16,
+        Qwen4HcInjectWeight::DenseBf16(&wi_bf16),
+        EPS,
+        1.0,
+    )
+    .unwrap()
+    .expect("chained call 1 admitted");
+    let g1 = g1.expect("chained gate 1");
+    let (x2, mix2, g2) = fused_hc_prefill_cuda(
+        &x1,
+        Some((&mix1, &g1)),
+        &nw_bf16,
+        &wd_bf16,
+        &wu_bf16,
+        Qwen4HcInjectWeight::DenseBf16(&wi_bf16),
+        EPS,
+        1.0,
+    )
+    .unwrap()
+    .expect("chained call 2 admitted");
+    let g2 = g2.expect("chained gate 2");
+
+    let (rx1, rn1) = inject_norm_cuda(&x0, None, &nw_bf16, EPS, 1.0)
+        .unwrap()
+        .unwrap();
+    let (rd1, rg1) =
+        hc_down_act_bf16_cuda(&rn1, &wd_bf16, Qwen4HcInjectWeight::DenseBf16(&wi_bf16))
+            .unwrap()
+            .unwrap();
+    let rmix1 = hc_up_mix_bf16_cuda(&rd1, &rn1, &wu_bf16).unwrap().unwrap();
+    let rg1 = rg1.unwrap();
+    let (rx2, rn2) = inject_norm_cuda(&rx1, Some((&rmix1, &rg1)), &nw_bf16, EPS, 1.0)
+        .unwrap()
+        .unwrap();
+    let (rd2, rg2) =
+        hc_down_act_bf16_cuda(&rn2, &wd_bf16, Qwen4HcInjectWeight::DenseBf16(&wi_bf16))
+            .unwrap()
+            .unwrap();
+    let rmix2 = hc_up_mix_bf16_cuda(&rd2, &rn2, &wu_bf16).unwrap().unwrap();
+    let rg2 = rg2.unwrap();
+
+    assert_close(
+        "chained_2layer x2",
+        &read_bf16_f32(&x2),
+        &read_bf16_f32(&rx2),
+        3e-2,
+        3e-3,
+    );
+    assert_close(
+        "chained_2layer mix2",
+        &read_bf16_f32(&mix2),
+        &read_bf16_f32(&rmix2),
+        3e-2,
+        3e-3,
+    );
+    assert_close(
+        "chained_2layer g2",
+        &read_bf16_f32(&g2),
+        &read_bf16_f32(&rg2),
+        3e-2,
+        3e-3,
+    );
+}
+
+#[test]
+fn qsa_paged_prefill_fused_gate_zero_ulp_parity() {
+    if !cuda_available() {
+        return;
+    }
+    const HKV: usize = 2;
+    const D: usize = 256;
+    const ID: usize = 128;
+    const PAGE: usize = 32;
+    let scale = (D as f32).powf(-0.5);
+
+    // Covers all 3 prefill kernel families:
+    //  - dense (`qwen4_paged_dense_prefill_d256_cuda`) with gqa=8
+    //  - sparse qtiled<8, 8> (`gqa=8`, Qwen4-35B)
+    //  - sparse qtiled<12, 5> (`gqa=12`)
+    //  - sparse indep4w (`gqa=4`, non-qtiled path)
+    let cases: &[(&str, usize, usize, usize, usize)] = &[
+        ("dense_gqa8", 16, 73, 19, 64),
+        ("sparse_qtiled_gqa8", 16, 45, 195, 16),
+        ("sparse_qtiled_gqa12", 24, 37, 195, 16),
+        ("sparse_indep4w_gqa4", 8, 37, 195, 16),
+    ];
+
+    let mut rng = Rng::new(0x515A_6A7E_0001);
+    for &(label, hq, q_len, base_pos, top_k_blocks) in cases {
+        let k_len = base_pos + q_len;
+        let num_pages = k_len.div_ceil(PAGE) + 2;
+        let num_idx_blocks = k_len / 4;
+        let mut phys_pages: Vec<i32> = (0..num_pages as i32).collect();
+        for i in (1..phys_pages.len()).rev() {
+            let j = (rng.next_u32() as usize) % (i + 1);
+            phys_pages.swap(i, j);
+        }
+        let needed_pages = k_len.div_ceil(PAGE);
+        let bt_arr = MxArray::from_int32(&phys_pages[..needed_pages], &[needed_pages as i64])
+            .unwrap();
+
+        let q_vals: Vec<f32> = (0..hq * q_len * D)
+            .map(|_| f32_round_bf16(rng.uniform(-0.75, 0.75)))
+            .collect();
+        let q_arr = bf16_array(&q_vals, &[1, hq as i64, q_len as i64, D as i64]);
+
+        let kp_vals: Vec<f32> = (0..num_pages * HKV * PAGE * D)
+            .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+            .collect();
+        let vp_vals: Vec<f32> = (0..num_pages * HKV * PAGE * D)
+            .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+            .collect();
+        let kp_arr = bf16_array(
+            &kp_vals,
+            &[num_pages as i64, HKV as i64, PAGE as i64, D as i64],
+        );
+        let vp_arr = bf16_array(
+            &vp_vals,
+            &[num_pages as i64, HKV as i64, PAGE as i64, D as i64],
+        );
+
+        let is_sparse = k_len > top_k_blocks * 4 && num_idx_blocks > top_k_blocks;
+        let iq_arr = if is_sparse {
+            let iq_vals: Vec<f32> = (0..4 * q_len * ID)
+                .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+                .collect();
+            Some(bf16_array(&iq_vals, &[1, 4, q_len as i64, ID as i64]))
+        } else {
+            None
+        };
+        let ip_arr = if is_sparse {
+            let ip_vals: Vec<f32> = (0..num_pages * 8 * ID)
+                .map(|_| f32_round_bf16(rng.uniform(-0.5, 0.5)))
+                .collect();
+            Some(bf16_array(&ip_vals, &[num_pages as i64, 8, ID as i64]))
+        } else {
+            None
+        };
+
+        // Build a fused `[1, Q_len, hq * 512 + 2 * HKV * 256]` tensor and slice `qg`
+        // out of it (exact zero-copy strided layout from fused Q+K+V GEMM!).
+        let qg_cols = hq * 512;
+        let kv_cols = 2 * HKV * D;
+        let total_cols = qg_cols + kv_cols;
+        let qkv_vals: Vec<f32> = (0..q_len * total_cols)
+            .map(|_| f32_round_bf16(rng.uniform(-4.0, 4.0)))
+            .collect();
+        let qkv_arr = bf16_array(&qkv_vals, &[1, q_len as i64, total_cols as i64]);
+        let qg_strided = qkv_arr
+            .slice_axis(2, 0, qg_cols as i64)
+            .unwrap()
+            .reshape(&[1, q_len as i64, hq as i64, 512])
+            .unwrap();
+
+        let unfused = paged_qsa_prefill_cuda(
+            &q_arr,
+            iq_arr.as_ref(),
+            None,
+            &kp_arr,
+            &vp_arr,
+            None,
+            None,
+            ip_arr.as_ref(),
+            &bt_arr,
+            base_pos,
+            Some(num_idx_blocks),
+            scale,
+            top_k_blocks,
+            None,
+        )
+        .unwrap()
+        .expect("unfused paged_qsa_prefill_cuda admitted");
+        let expected = mlx_core::models::qwen4_exp::math::attention_output(&unfused, &qg_strided)
+            .unwrap();
+
+        let fused_strided = paged_qsa_prefill_cuda(
+            &q_arr,
+            iq_arr.as_ref(),
+            None,
+            &kp_arr,
+            &vp_arr,
+            None,
+            None,
+            ip_arr.as_ref(),
+            &bt_arr,
+            base_pos,
+            Some(num_idx_blocks),
+            scale,
+            top_k_blocks,
+            Some(&qg_strided),
+        )
+        .unwrap()
+        .expect("fused-gate strided paged_qsa_prefill_cuda admitted");
+
+        assert_eq!(
+            fused_strided.shape().unwrap().as_ref(),
+            &[1, q_len as i64, (hq * D) as i64],
+            "{label}: fused output shape mismatch"
+        );
+        assert_bf16_ulp_close(
+            &format!("{label} fused_strided vs unfused+attention_output"),
+            &fused_strided,
+            &expected,
+            0,
+        );
+
+        // Also test contiguous `qg` on the dense path + invalid `qg` rejections.
+        if !is_sparse {
+            let mut qg_contig_vals = Vec::with_capacity(q_len * qg_cols);
+            for t in 0..q_len {
+                let row_off = t * total_cols;
+                qg_contig_vals.extend_from_slice(&qkv_vals[row_off..row_off + qg_cols]);
+            }
+            let qg_contig = bf16_array(&qg_contig_vals, &[1, q_len as i64, hq as i64, 512]);
+            let fused_contig = paged_qsa_prefill_cuda(
+                &q_arr,
+                None,
+                None,
+                &kp_arr,
+                &vp_arr,
+                None,
+                None,
+                None,
+                &bt_arr,
+                base_pos,
+                Some(num_idx_blocks),
+                scale,
+                top_k_blocks,
+                Some(&qg_contig),
+            )
+            .unwrap()
+            .expect("fused-gate contiguous paged_qsa_prefill_cuda admitted");
+            assert_bf16_ulp_close(
+                &format!("{label} fused_contig vs unfused+attention_output"),
+                &fused_contig,
+                &expected,
+                0,
+            );
+
+            // Wrong dtype (FP32) and wrong last dim (256) must be cleanly rejected.
+            let qg_f32 = qg_contig.astype(DType::Float32).unwrap();
+            assert!(
+                paged_qsa_prefill_cuda(
+                    &q_arr,
+                    None,
+                    None,
+                    &kp_arr,
+                    &vp_arr,
+                    None,
+                    None,
+                    None,
+                    &bt_arr,
+                    base_pos,
+                    Some(num_idx_blocks),
+                    scale,
+                    top_k_blocks,
+                    Some(&qg_f32),
+                )
+                .unwrap()
+                .is_none(),
+                "FP32 qg must be rejected"
+            );
+            let qg_bad_d = qg_contig.slice_axis(3, 0, 256).unwrap();
+            assert!(
+                paged_qsa_prefill_cuda(
+                    &q_arr,
+                    None,
+                    None,
+                    &kp_arr,
+                    &vp_arr,
+                    None,
+                    None,
+                    None,
+                    &bt_arr,
+                    base_pos,
+                    Some(num_idx_blocks),
+                    scale,
+                    top_k_blocks,
+                    Some(&qg_bad_d),
+                )
+                .unwrap()
+                .is_none(),
+                "qg with last dim != 512 must be rejected"
             );
         }
     }

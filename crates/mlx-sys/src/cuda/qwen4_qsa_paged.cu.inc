@@ -57,6 +57,24 @@ __device__ __forceinline__ unsigned int pqsa_pack_bf16x2(float lo, float hi) {
   return *reinterpret_cast<const unsigned int*>(&v);
 }
 
+// Bit-exact match to mlx_sigmoid_mul_cuda_kernel<nv_bfloat16>:
+// out = bf16(f32(bf16(a)) * f32(bf16(sigmoid_f32(f32(g)))))
+__device__ __forceinline__ unsigned int pqsa_gate_pack_bf16x2(
+    float a0, float a1, const nv_bfloat16* __restrict__ g_ptr) {
+  const __nv_bfloat162 gv = *reinterpret_cast<const __nv_bfloat162*>(g_ptr);
+  const float2 gf = __bfloat1622float2(gv);
+  const float y0 = 1.0f / (1.0f + expf(fabsf(gf.x)));
+  const float y1 = 1.0f / (1.0f + expf(fabsf(gf.y)));
+  const __nv_bfloat162 sig = __floats2bfloat162_rn(
+      gf.x < 0.0f ? y0 : (1.0f - y0),
+      gf.y < 0.0f ? y1 : (1.0f - y1));
+  const __nv_bfloat162 av = __floats2bfloat162_rn(a0, a1);
+  const float2 af = __bfloat1622float2(av);
+  const float2 sf = __bfloat1622float2(sig);
+  const __nv_bfloat162 out = __floats2bfloat162_rn(af.x * sf.x, af.y * sf.y);
+  return *reinterpret_cast<const unsigned int*>(&out);
+}
+
 // Monotonic order-preserving IEEE-754 float -> uint32 (handles negative, +-0,
 // positive, +-inf; NaN maps to 0u).
 __device__ __forceinline__ unsigned int pqsa_score_to_u32(float v) {
@@ -537,7 +555,7 @@ __device__ __forceinline__ void pqsa_load_page_kv256_nvfp4_checked(
   }
 }
 
-template <bool IS_NVFP4>
+template <bool IS_NVFP4, bool FUSED_GATE>
 __global__ __launch_bounds__(128, 2) void qwen4_paged_dense_prefill_d256_cuda(
     const nv_bfloat16* __restrict__ Q,
     const void* __restrict__ k_pool,
@@ -545,6 +563,7 @@ __global__ __launch_bounds__(128, 2) void qwen4_paged_dense_prefill_d256_cuda(
     const unsigned char* __restrict__ k_scales,
     const unsigned char* __restrict__ v_scales,
     const int* __restrict__ block_table,
+    const nv_bfloat16* __restrict__ qg,
     nv_bfloat16* __restrict__ O,
     int Hkv,
     int gqa,
@@ -552,7 +571,9 @@ __global__ __launch_bounds__(128, 2) void qwen4_paged_dense_prefill_d256_cuda(
     int base_pos,
     int max_pages,
     int num_pool_blocks,
-    float scale_log2) {
+    float scale_log2,
+    long long qg_st,
+    long long qg_sh) {
   constexpr int BR = 64;
   constexpr int BC = 32;
   constexpr int D = 256;
@@ -863,21 +884,47 @@ R"cuda(
 
   const float inv0 = (l_row0 > 0.0f) ? (1.0f / l_row0) : 0.0f;
   const float inv1 = (l_row1 > 0.0f) ? (1.0f / l_row1) : 0.0f;
-  nv_bfloat16* O_base = O + (long long)hq * q_head_stride;
-  if (row0_abs < Q_len) {
-    nv_bfloat16* dst0 = O_base + (long long)row0_abs * D;
+  if constexpr (FUSED_GATE) {
+    const long long total_hq = (long long)Hkv * gqa;
+    if (row0_abs < Q_len) {
+      nv_bfloat16* dst0 = O + ((long long)row0_abs * total_hq + hq) * D;
+      const nv_bfloat16* g0 =
+          qg + (long long)row0_abs * qg_st + (long long)hq * qg_sh + 256;
 #pragma unroll
-    for (int t = 0; t < 32; ++t) {
-      *reinterpret_cast<unsigned int*>(&dst0[t * 8 + 2 * tid_in_grp]) =
-          pqsa_pack_bf16x2(accO[t][0] * inv0, accO[t][1] * inv0);
+      for (int t = 0; t < 32; ++t) {
+        const int col = t * 8 + 2 * tid_in_grp;
+        *reinterpret_cast<unsigned int*>(&dst0[col]) =
+            pqsa_gate_pack_bf16x2(accO[t][0] * inv0, accO[t][1] * inv0, g0 + col);
+      }
     }
-  }
-  if (row1_abs < Q_len) {
-    nv_bfloat16* dst1 = O_base + (long long)row1_abs * D;
+    if (row1_abs < Q_len) {
+      nv_bfloat16* dst1 = O + ((long long)row1_abs * total_hq + hq) * D;
+      const nv_bfloat16* g1 =
+          qg + (long long)row1_abs * qg_st + (long long)hq * qg_sh + 256;
 #pragma unroll
-    for (int t = 0; t < 32; ++t) {
-      *reinterpret_cast<unsigned int*>(&dst1[t * 8 + 2 * tid_in_grp]) =
-          pqsa_pack_bf16x2(accO[t][2] * inv1, accO[t][3] * inv1);
+      for (int t = 0; t < 32; ++t) {
+        const int col = t * 8 + 2 * tid_in_grp;
+        *reinterpret_cast<unsigned int*>(&dst1[col]) =
+            pqsa_gate_pack_bf16x2(accO[t][2] * inv1, accO[t][3] * inv1, g1 + col);
+      }
+    }
+  } else {
+    nv_bfloat16* O_base = O + (long long)hq * q_head_stride;
+    if (row0_abs < Q_len) {
+      nv_bfloat16* dst0 = O_base + (long long)row0_abs * D;
+#pragma unroll
+      for (int t = 0; t < 32; ++t) {
+        *reinterpret_cast<unsigned int*>(&dst0[t * 8 + 2 * tid_in_grp]) =
+            pqsa_pack_bf16x2(accO[t][0] * inv0, accO[t][1] * inv0);
+      }
+    }
+    if (row1_abs < Q_len) {
+      nv_bfloat16* dst1 = O_base + (long long)row1_abs * D;
+#pragma unroll
+      for (int t = 0; t < 32; ++t) {
+        *reinterpret_cast<unsigned int*>(&dst1[t * 8 + 2 * tid_in_grp]) =
+            pqsa_pack_bf16x2(accO[t][2] * inv1, accO[t][3] * inv1);
+      }
     }
   }
 }
@@ -1618,7 +1665,7 @@ R"cuda(
 // Supports both base_pos == 0 and base_pos > 0.
 // Grid: dim3((Q_len + BQ - 1) / BQ, Hkv, 1), Block: dim3(128, 1, 1)
 // ----------------------------------------------------------------------------
-template <int GQA, int BQ, bool IS_NVFP4>
+template <int GQA, int BQ, bool IS_NVFP4, bool FUSED_GATE>
 __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_sdpa_prefill_qtiled_cuda(
     const nv_bfloat16* __restrict__ Q,
     const void* __restrict__ k_pool,
@@ -1629,6 +1676,7 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_sdpa_prefill_qtiled_cu
     const int* __restrict__ tile_blks,
     const unsigned int* __restrict__ tile_cmask,
     const int* __restrict__ tile_counts,
+    const nv_bfloat16* __restrict__ qg,
     nv_bfloat16* __restrict__ O,
     int Hkv,
     int Q_len,
@@ -1638,7 +1686,9 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_sdpa_prefill_qtiled_cu
     int max_tiles,
     int max_pages,
     int num_pool_blocks,
-    float scale_log2) {
+    float scale_log2,
+    long long qg_st,
+    long long qg_sh) {
   constexpr int BR = GQA * BQ;
   constexpr int BN = 32;
   constexpr int D = 256;
@@ -1792,7 +1842,8 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_sdpa_prefill_qtiled_cu
   const int k_ld_c8_base = (lane >> 3) & 1;
   const int v_ld_r0 = lane & 15;
   const int v_ld_c8_base = (lane >> 4) & 1;
-
+)cuda"
+R"cuda(
   for (int tile = 0; tile < num_blk_tiles; ++tile) {
     const int cur = tile & 1;
     const int nxt = cur ^ 1;
@@ -2115,25 +2166,61 @@ R"cuda(
 
   const float inv0 = (l_row0 > 0.0f) ? (1.0f / l_row0) : 0.0f;
   const float inv1 = (l_row1 > 0.0f) ? (1.0f / l_row1) : 0.0f;
-  nv_bfloat16* O_hkv = O + (long long)hkv * GQA * q_head_stride;
-  if (ql0 < valid_bq) {
-    const int gh0 = row0_idx - ql0 * GQA;
-    nv_bfloat16* dst0 =
-        O_hkv + (long long)gh0 * q_head_stride + (long long)(q_base + ql0) * D;
+  const int e_tid = static_cast<int>(threadIdx.x);
+  const int e_row0 = (e_tid >> 5) * 16 + ((e_tid & 31) >> 2);
+  const int e_row1 = e_row0 + 8;
+  const int e_tig = e_tid & 3;
+  if constexpr (FUSED_GATE) {
+    const long long total_hq = (long long)Hkv * GQA;
+    if (ql0 < valid_bq) {
+      const int gh0 = e_row0 - ql0 * GQA;
+      const int hq0 = hkv * GQA + gh0;
+      const int t_pos0 = q_base + ql0;
+      nv_bfloat16* dst0 = O + ((long long)t_pos0 * total_hq + hq0) * D;
+      const nv_bfloat16* g0 =
+          qg + (long long)t_pos0 * qg_st + (long long)hq0 * qg_sh + 256;
 #pragma unroll
-    for (int t = 0; t < 32; ++t) {
-      *reinterpret_cast<unsigned int*>(&dst0[t * 8 + 2 * tid_in_grp]) =
-          pqsa_pack_bf16x2(accO[t][0] * inv0, accO[t][1] * inv0);
+      for (int t = 0; t < 32; ++t) {
+        const int col = t * 8 + 2 * e_tig;
+        *reinterpret_cast<unsigned int*>(&dst0[col]) =
+            pqsa_gate_pack_bf16x2(accO[t][0] * inv0, accO[t][1] * inv0, g0 + col);
+      }
     }
-  }
-  if (ql1 < valid_bq) {
-    const int gh1 = row1_idx - ql1 * GQA;
-    nv_bfloat16* dst1 =
-        O_hkv + (long long)gh1 * q_head_stride + (long long)(q_base + ql1) * D;
+    if (ql1 < valid_bq) {
+      const int gh1 = e_row1 - ql1 * GQA;
+      const int hq1 = hkv * GQA + gh1;
+      const int t_pos1 = q_base + ql1;
+      nv_bfloat16* dst1 = O + ((long long)t_pos1 * total_hq + hq1) * D;
+      const nv_bfloat16* g1 =
+          qg + (long long)t_pos1 * qg_st + (long long)hq1 * qg_sh + 256;
 #pragma unroll
-    for (int t = 0; t < 32; ++t) {
-      *reinterpret_cast<unsigned int*>(&dst1[t * 8 + 2 * tid_in_grp]) =
-          pqsa_pack_bf16x2(accO[t][2] * inv1, accO[t][3] * inv1);
+      for (int t = 0; t < 32; ++t) {
+        const int col = t * 8 + 2 * e_tig;
+        *reinterpret_cast<unsigned int*>(&dst1[col]) =
+            pqsa_gate_pack_bf16x2(accO[t][2] * inv1, accO[t][3] * inv1, g1 + col);
+      }
+    }
+  } else {
+    nv_bfloat16* O_hkv = O + (long long)hkv * GQA * q_head_stride;
+    if (ql0 < valid_bq) {
+      const int gh0 = e_row0 - ql0 * GQA;
+      nv_bfloat16* dst0 =
+          O_hkv + (long long)gh0 * q_head_stride + (long long)(q_base + ql0) * D;
+#pragma unroll
+      for (int t = 0; t < 32; ++t) {
+        *reinterpret_cast<unsigned int*>(&dst0[t * 8 + 2 * e_tig]) =
+            pqsa_pack_bf16x2(accO[t][0] * inv0, accO[t][1] * inv0);
+      }
+    }
+    if (ql1 < valid_bq) {
+      const int gh1 = e_row1 - ql1 * GQA;
+      nv_bfloat16* dst1 =
+          O_hkv + (long long)gh1 * q_head_stride + (long long)(q_base + ql1) * D;
+#pragma unroll
+      for (int t = 0; t < 32; ++t) {
+        *reinterpret_cast<unsigned int*>(&dst1[t * 8 + 2 * e_tig]) =
+            pqsa_pack_bf16x2(accO[t][2] * inv1, accO[t][3] * inv1);
+      }
     }
   }
 }
@@ -2146,7 +2233,7 @@ R"cuda(
 // <4, 12>: 44 KB SMEM (2 CTAs/SM) for gqa <= 12; <3, 16>: 36 KB for gqa <= 16.
 // Grid: dim3((Q_len + BQ - 1) / BQ, Hkv, 1), Block: dim3(BQ * 32, 1, 1)
 // ----------------------------------------------------------------------------
-template <int BQ, int MAX_GQA, bool IS_NVFP4>
+template <int BQ, int MAX_GQA, bool IS_NVFP4, bool FUSED_GATE>
 __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_sdpa_prefill_indep4w_cuda(
     const nv_bfloat16* __restrict__ Q,
     const void* __restrict__ k_pool,
@@ -2157,6 +2244,7 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_sdpa_prefill_indep4w_c
     const int* __restrict__ block_ids,
     const int* __restrict__ num_selected,
     const int* __restrict__ tile_counts,
+    const nv_bfloat16* __restrict__ qg,
     nv_bfloat16* __restrict__ O,
     int Hkv,
     int gqa,
@@ -2168,7 +2256,9 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_sdpa_prefill_indep4w_c
     int max_pages,
     int num_pool_blocks,
     float scale_log2,
-    int qt_bq) {
+    int qt_bq,
+    long long qg_st,
+    long long qg_sh) {
   constexpr int BN = 16;
   constexpr int D = 256;
 
@@ -2239,7 +2329,8 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_sdpa_prefill_indep4w_c
   const int k_ld_c8_base = (lane >> 3) & 1;
   const int v_ld_r0 = lane & 15;
   const int v_ld_c8_base = (lane >> 4) & 1;
-
+)cuda"
+R"cuda(
   for (int tile = 0; tile < total_tiles; ++tile) {
     int my_pg = -1;
     int my_off = 0;
@@ -2447,22 +2538,50 @@ __global__ __launch_bounds__(128, 2) void qwen4_qsa_paged_sdpa_prefill_indep4w_c
 
   const float inv0 = (l_row0 > 0.0f) ? (1.0f / l_row0) : 0.0f;
   const float inv1 = (l_row1 > 0.0f) ? (1.0f / l_row1) : 0.0f;
-  nv_bfloat16* O_hkv = O + (long long)hkv * gqa * q_head_stride + (long long)q * D;
   const int gh0 = group_id, gh1 = group_id + 8;
-  if (gh0 < gqa) {
-    nv_bfloat16* dst0 = O_hkv + (long long)gh0 * q_head_stride;
+  if constexpr (FUSED_GATE) {
+    const long long total_hq = (long long)Hkv * gqa;
+    if (gh0 < gqa) {
+      const int hq0 = hkv * gqa + gh0;
+      nv_bfloat16* dst0 = O + ((long long)q * total_hq + hq0) * D;
+      const nv_bfloat16* g0 =
+          qg + (long long)q * qg_st + (long long)hq0 * qg_sh + 256;
 #pragma unroll
-    for (int t = 0; t < 32; ++t) {
-      *reinterpret_cast<unsigned int*>(&dst0[t * 8 + 2 * tid_in_grp]) =
-          pqsa_pack_bf16x2(accO[t][0] * inv0, accO[t][1] * inv0);
+      for (int t = 0; t < 32; ++t) {
+        const int col = t * 8 + 2 * tid_in_grp;
+        *reinterpret_cast<unsigned int*>(&dst0[col]) =
+            pqsa_gate_pack_bf16x2(accO[t][0] * inv0, accO[t][1] * inv0, g0 + col);
+      }
     }
-  }
-  if (gh1 < gqa) {
-    nv_bfloat16* dst1 = O_hkv + (long long)gh1 * q_head_stride;
+    if (gh1 < gqa) {
+      const int hq1 = hkv * gqa + gh1;
+      nv_bfloat16* dst1 = O + ((long long)q * total_hq + hq1) * D;
+      const nv_bfloat16* g1 =
+          qg + (long long)q * qg_st + (long long)hq1 * qg_sh + 256;
 #pragma unroll
-    for (int t = 0; t < 32; ++t) {
-      *reinterpret_cast<unsigned int*>(&dst1[t * 8 + 2 * tid_in_grp]) =
-          pqsa_pack_bf16x2(accO[t][2] * inv1, accO[t][3] * inv1);
+      for (int t = 0; t < 32; ++t) {
+        const int col = t * 8 + 2 * tid_in_grp;
+        *reinterpret_cast<unsigned int*>(&dst1[col]) =
+            pqsa_gate_pack_bf16x2(accO[t][2] * inv1, accO[t][3] * inv1, g1 + col);
+      }
+    }
+  } else {
+    nv_bfloat16* O_hkv = O + (long long)hkv * gqa * q_head_stride + (long long)q * D;
+    if (gh0 < gqa) {
+      nv_bfloat16* dst0 = O_hkv + (long long)gh0 * q_head_stride;
+#pragma unroll
+      for (int t = 0; t < 32; ++t) {
+        *reinterpret_cast<unsigned int*>(&dst0[t * 8 + 2 * tid_in_grp]) =
+            pqsa_pack_bf16x2(accO[t][0] * inv0, accO[t][1] * inv0);
+      }
+    }
+    if (gh1 < gqa) {
+      nv_bfloat16* dst1 = O_hkv + (long long)gh1 * q_head_stride;
+#pragma unroll
+      for (int t = 0; t < 32; ++t) {
+        *reinterpret_cast<unsigned int*>(&dst1[t * 8 + 2 * tid_in_grp]) =
+            pqsa_pack_bf16x2(accO[t][2] * inv1, accO[t][3] * inv1);
+      }
     }
   }
 }

@@ -330,13 +330,42 @@ enum SafeRowDecode {
 fn decode_safe_row(decode: &SafeRowDecode, src: &[u8], dst: &mut [u16]) {
     match decode {
         SafeRowDecode::Fp8(lut) => {
-            for (d, &b) in dst.iter_mut().zip(src.iter()) {
+            let lut: &[u16; 256] = lut;
+            let (dst_chunks, dst_rem) = dst.as_chunks_mut::<8>();
+            let (src_chunks, src_rem) = src.as_chunks::<8>();
+            for (d, s) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
+                d[0] = lut[s[0] as usize];
+                d[1] = lut[s[1] as usize];
+                d[2] = lut[s[2] as usize];
+                d[3] = lut[s[3] as usize];
+                d[4] = lut[s[4] as usize];
+                d[5] = lut[s[5] as usize];
+                d[6] = lut[s[6] as usize];
+                d[7] = lut[s[7] as usize];
+            }
+            for (d, &b) in dst_rem.iter_mut().zip(src_rem.iter()) {
                 *d = lut[b as usize];
             }
         }
         SafeRowDecode::Bf16 | SafeRowDecode::F16 => {
-            for (d, chunk) in dst.iter_mut().zip(src.as_chunks::<2>().0.iter()) {
-                *d = u16::from_le_bytes(*chunk);
+            #[cfg(target_endian = "little")]
+            {
+                let elems = dst.len().min(src.len() / 2);
+                // SAFETY: `u16` has no invalid bit patterns and on little-endian
+                // `copy_nonoverlapping` matches `u16::from_le_bytes` identically.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.as_ptr(),
+                        dst.as_mut_ptr().cast::<u8>(),
+                        elems * 2,
+                    );
+                }
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                for (d, chunk) in dst.iter_mut().zip(src.as_chunks::<2>().0.iter()) {
+                    *d = u16::from_le_bytes(*chunk);
+                }
             }
         }
     }
@@ -354,10 +383,6 @@ struct SafeShardPlan {
 struct SafePleJob {
     shards: Vec<SafeShardPlan>,
     plan: Vec<(u16, u32)>,
-    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
-    prefetch_groups: Mutex<Vec<(usize, Vec<(u64, usize)>)>>,
-    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
-    prefetch_claimed: AtomicBool,
     width: usize,
     chunk_rows: usize,
     total_chunks: usize,
@@ -419,38 +444,6 @@ impl Drop for SafeChunkDoneGuard<'_> {
 
 #[cfg(any(unix, windows))]
 fn run_safe_ple_job(job: &SafePleJob) {
-    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
-    if !job.prefetch_claimed.swap(true, Ordering::AcqRel) {
-        let groups = std::mem::take(
-            &mut *job
-                .prefetch_groups
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-        );
-        for (rep_shard_idx, mut ranges) in groups {
-            if ranges.is_empty() {
-                continue;
-            }
-            ranges.sort_unstable_by_key(|&(off, _)| off);
-            let mut merged: Vec<(u64, usize)> = Vec::with_capacity(ranges.len());
-            for (off, len) in ranges {
-                if let Some((prev_off, prev_len)) = merged.last_mut() {
-                    let prev_end = prev_off.saturating_add(*prev_len as u64);
-                    let next_end = off.saturating_add(len as u64);
-                    if (off >> 12) <= (prev_end.saturating_sub(1) >> 12) {
-                        let new_end = prev_end.max(next_end);
-                        if let Ok(new_len) = usize::try_from(new_end - *prev_off) {
-                            *prev_len = new_len;
-                            continue;
-                        }
-                    }
-                }
-                merged.push((off, len));
-            }
-            job.shards[rep_shard_idx].mapped.advise_willneed(&merged);
-        }
-    }
-
     let width = job.width;
     let total_rows = job.plan.len();
     loop {
@@ -473,12 +466,31 @@ fn run_safe_ple_job(job: &SafePleJob) {
                 (end_row - start_row) * width,
             )
         };
-        for (i, &(shard_idx, row_id)) in job.plan[start_row..end_row].iter().enumerate() {
+        let plan_slice = &job.plan[start_row..end_row];
+        for (i, &(shard_idx, row_id)) in plan_slice.iter().enumerate() {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(&(pf_shard_idx, pf_row_id)) = plan_slice.get(i + 6) {
+                let pf_shard = &job.shards[pf_shard_idx as usize];
+                let pf_off = pf_shard.offset + (pf_row_id as u64) * (pf_shard.row_bytes as u64);
+                if let Some(pf_src) = pf_shard.mapped.slice(pf_off, pf_shard.row_bytes) {
+                    // SAFETY: `pf_src` points inside a live read-only mapping and
+                    // `_mm_prefetch` is a non-faulting hint.
+                    unsafe {
+                        std::arch::x86_64::_mm_prefetch(
+                            pf_src.as_ptr().cast::<i8>(),
+                            std::arch::x86_64::_MM_HINT_T0,
+                        );
+                    }
+                }
+            }
             let shard = &job.shards[shard_idx as usize];
             let byte_off = shard.offset + (row_id as u64) * (shard.row_bytes as u64);
+            let dst_off = i * width;
             if let Some(src) = shard.mapped.slice(byte_off, shard.row_bytes) {
-                let dst_off = i * width;
                 decode_safe_row(&shard.decode, src, &mut d_chunk[dst_off..dst_off + width]);
+            } else {
+                // Defensive zero-fill so recycled buffers can never leak stale data.
+                d_chunk[dst_off..dst_off + width].fill(0);
             }
         }
     }
@@ -542,12 +554,21 @@ struct SafePoolShared {
     cv: Condvar,
 }
 
+/// Maximum recycled `Vec<u16>` output buffers retained by [`SafePlePool`].
+#[cfg(any(unix, windows))]
+const SAFE_PLE_MAX_RECYCLED_BUFS: usize = 2;
+
+/// Maximum per-buffer element capacity retained in the recycle pool (64 MiB).
+#[cfg(any(unix, windows))]
+const SAFE_PLE_MAX_RECYCLED_ELEMS: usize = 32 * 1024 * 1024;
+
 /// Persistent worker pool serving parallel `mmap`-backed safetensors PLE
 /// gather/decode across prefills without spawning fresh OS threads per turn.
 #[cfg(any(unix, windows))]
 pub(super) struct SafePlePool {
     shared: Arc<SafePoolShared>,
     workers: Vec<std::thread::JoinHandle<()>>,
+    recycled: Mutex<Vec<Vec<u16>>>,
 }
 
 #[cfg(any(unix, windows))]
@@ -556,7 +577,7 @@ impl SafePlePool {
         let worker_count = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .clamp(1, 8);
+            .clamp(4, 16);
         let shared = Arc::new(SafePoolShared {
             state: Mutex::new(SafePoolState {
                 stop: false,
@@ -567,6 +588,7 @@ impl SafePlePool {
         let mut pool = Self {
             shared: Arc::clone(&shared),
             workers: Vec::with_capacity(worker_count),
+            recycled: Mutex::new(Vec::with_capacity(SAFE_PLE_MAX_RECYCLED_BUFS)),
         };
         for idx in 0..worker_count {
             let shared = Arc::clone(&shared);
@@ -584,6 +606,36 @@ impl SafePlePool {
     #[inline]
     fn worker_count(&self) -> usize {
         self.workers.len()
+    }
+
+    fn take_buf(&self, total_elems: usize) -> Vec<u16> {
+        let mut recycled = self.recycled.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = recycled
+            .iter()
+            .position(|b| b.len() >= total_elems)
+            .or_else(|| recycled.iter().position(|b| b.capacity() >= total_elems))
+        {
+            let mut buf = recycled.swap_remove(pos);
+            drop(recycled);
+            if buf.len() >= total_elems {
+                buf.truncate(total_elems);
+            } else {
+                buf.resize(total_elems, 0);
+            }
+            return buf;
+        }
+        drop(recycled);
+        vec![0u16; total_elems]
+    }
+
+    fn recycle_buf(&self, buf: Vec<u16>) {
+        if buf.capacity() == 0 || buf.capacity() > SAFE_PLE_MAX_RECYCLED_ELEMS {
+            return;
+        }
+        let mut recycled = self.recycled.lock().unwrap_or_else(|e| e.into_inner());
+        if recycled.len() < SAFE_PLE_MAX_RECYCLED_BUFS {
+            recycled.push(buf);
+        }
     }
 
     fn submit(&self, job: Arc<SafePleJob>) -> SafePleDecodeHandle {
@@ -664,6 +716,7 @@ pub struct AsyncPleLookup {
     rows: usize,
     width: usize,
     out_is_f16: bool,
+    bytes_read: u64,
 }
 
 impl AsyncPleLookup {
@@ -1011,12 +1064,60 @@ impl Store {
     }
 
     #[cfg(any(unix, windows))]
+    fn submit_safe_ple_plan(
+        &mut self,
+        shard_plans: Vec<SafeShardPlan>,
+        plan: Vec<(u16, u32)>,
+        width: usize,
+    ) -> Result<(Arc<SafePlePool>, SafePleDecodeHandle)> {
+        let total_rows = plan.len();
+        let total_elems = total_rows
+            .checked_mul(width)
+            .ok_or_else(|| err("Sharded PLE lookup output size overflow"))?;
+
+        let pool = self.safe_ple_pool();
+        let workers = pool
+            .worker_count()
+            .max(1)
+            .min(total_rows.div_ceil(64))
+            .max(1);
+        let chunk_rows = (total_rows / (workers * 8))
+            .clamp(64, 512)
+            .min(total_rows)
+            .max(1);
+        let total_chunks = total_rows.div_ceil(chunk_rows);
+
+        let mut out_vec = ManuallyDrop::new(pool.take_buf(total_elems));
+        let (out_ptr, out_len, out_cap) = (out_vec.as_mut_ptr(), out_vec.len(), out_vec.capacity());
+
+        let job = Arc::new(SafePleJob {
+            shards: shard_plans,
+            plan,
+            width,
+            chunk_rows,
+            total_chunks,
+            out_ptr,
+            out_len,
+            out_cap,
+            out_taken: AtomicBool::new(false),
+            next_chunk: AtomicUsize::new(0),
+            remaining_chunks: AtomicUsize::new(total_chunks),
+            aborted: AtomicBool::new(false),
+            done_mu: Mutex::new(false),
+            done_cv: Condvar::new(),
+        });
+
+        let handle = pool.submit(job);
+        Ok((pool, handle))
+    }
+
+    #[cfg(any(unix, windows))]
     #[allow(clippy::type_complexity)]
-    fn prepare_safe_mmap_ple_job(
+    fn begin_safe_mmap_ple_pairs(
         &mut self,
         shards: &[(&str, &[(usize, usize)])],
         total_rows: usize,
-    ) -> Result<Option<(Arc<SafePlePool>, Arc<SafePleJob>, u64, usize, bool)>> {
+    ) -> Result<Option<(Arc<SafePlePool>, SafePleDecodeHandle, u64, usize, bool)>> {
         if total_rows == 0
             || shards.is_empty()
             || !self.allows_ple_workers()
@@ -1031,8 +1132,6 @@ impl Store {
         let mut total_bytes = 0u64;
         let mut shard_plans: Vec<SafeShardPlan> = Vec::with_capacity(shards.len());
         let mut plan: Vec<(u16, u32)> = vec![(u16::MAX, 0); total_rows];
-        #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
-        let mut prefetch_groups: Vec<(usize, usize, Vec<(u64, usize)>)> = Vec::new();
 
         for &(name, pairs) in shards {
             if pairs.is_empty() {
@@ -1092,21 +1191,11 @@ impl Store {
 
             let shard_idx = shard_plans.len();
             let shard_u16 = shard_idx as u16;
-            #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
-            let group_ranges = {
-                let ptr_key = Arc::as_ptr(&mapped) as usize;
-                let pos =
-                    if let Some(pos) = prefetch_groups.iter().position(|(p, _, _)| *p == ptr_key) {
-                        pos
-                    } else {
-                        let idx = prefetch_groups.len();
-                        prefetch_groups.push((ptr_key, shard_idx, Vec::with_capacity(pairs.len())));
-                        idx
-                    };
-                &mut prefetch_groups[pos].2
-            };
-
             let offset = d.offset;
+            let shard_bounds_ok = (shard_rows as u64)
+                .checked_mul(row_bytes as u64)
+                .and_then(|bytes| usize::try_from(bytes).ok())
+                .is_some_and(|bytes| mapped.slice(offset, bytes).is_some());
             for &(out_idx, row_id) in pairs {
                 if plan[out_idx].0 != u16::MAX {
                     return Ok(None);
@@ -1114,19 +1203,19 @@ impl Store {
                 let Ok(row_u32) = u32::try_from(row_id) else {
                     return Ok(None);
                 };
-                let Some(byte_off) = (row_id as u64)
-                    .checked_mul(row_bytes as u64)
-                    .and_then(|rel| offset.checked_add(rel))
-                else {
-                    return Ok(None);
-                };
-                if mapped.slice(byte_off, row_bytes).is_none() {
-                    return Ok(None);
+                if !shard_bounds_ok {
+                    let Some(byte_off) = (row_id as u64)
+                        .checked_mul(row_bytes as u64)
+                        .and_then(|rel| offset.checked_add(rel))
+                    else {
+                        return Ok(None);
+                    };
+                    if mapped.slice(byte_off, row_bytes).is_none() {
+                        return Ok(None);
+                    }
                 }
                 plan[out_idx] = (shard_u16, row_u32);
                 total_bytes = total_bytes.saturating_add(row_bytes as u64);
-                #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
-                group_ranges.push((byte_off, row_bytes));
             }
 
             shard_plans.push(SafeShardPlan {
@@ -1143,50 +1232,136 @@ impl Store {
         if assigned_rows != total_rows {
             return Ok(None);
         }
-        let total_elems = total_rows
-            .checked_mul(width)
-            .ok_or_else(|| err("Sharded PLE lookup output size overflow"))?;
 
-        let pool = self.safe_ple_pool();
-        let workers = pool
-            .worker_count()
-            .max(1)
-            .min(total_rows.div_ceil(64))
-            .max(1);
-        let chunk_rows = total_rows.div_ceil(workers).max(1);
-        let total_chunks = total_rows.div_ceil(chunk_rows);
+        let (pool, handle) = self.submit_safe_ple_plan(shard_plans, plan, width)?;
+        Ok(Some((pool, handle, total_bytes, width, out_is_f16)))
+    }
 
-        let mut out_vec = ManuallyDrop::new(vec![0u16; total_elems]);
-        let (out_ptr, out_len, out_cap) = (out_vec.as_mut_ptr(), out_vec.len(), out_vec.capacity());
+    /// Start an async parallel `mmap` gather + FP8/BF16/F16 decode from a
+    /// pre-built output-order `plan: Vec<(shard_idx, local_row_id)>`, avoiding
+    /// intermediate `by_shard` grouping and double scatter on the hot prefill path.
+    pub(in super::super) fn begin_async_safe_ple_plan(
+        &mut self,
+        shard_names: &[&str],
+        plan: Vec<(u16, u32)>,
+    ) -> Result<Option<AsyncPleLookup>> {
+        #[cfg(any(unix, windows))]
+        {
+            let total_rows = plan.len();
+            if total_rows == 0
+                || shard_names.is_empty()
+                || !self.allows_ple_workers()
+                || shard_names.len() >= u16::MAX as usize
+            {
+                return Ok(None);
+            }
 
-        #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
-        let prefetch_groups: Vec<(usize, Vec<(u64, usize)>)> = prefetch_groups
-            .into_iter()
-            .map(|(_, rep_idx, ranges)| (rep_idx, ranges))
-            .collect();
+            let mut width: Option<usize> = None;
+            let mut out_is_f16: Option<bool> = None;
+            let mut shared_row_bytes: Option<usize> = None;
+            let mut shard_plans: Vec<SafeShardPlan> = Vec::with_capacity(shard_names.len());
+            let mut shard_rows_table: Vec<usize> = Vec::with_capacity(shard_names.len());
 
-        let job = Arc::new(SafePleJob {
-            shards: shard_plans,
-            plan,
-            #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
-            prefetch_groups: Mutex::new(prefetch_groups),
-            #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
-            prefetch_claimed: AtomicBool::new(false),
-            width,
-            chunk_rows,
-            total_chunks,
-            out_ptr,
-            out_len,
-            out_cap,
-            out_taken: AtomicBool::new(false),
-            next_chunk: AtomicUsize::new(0),
-            remaining_chunks: AtomicUsize::new(total_chunks),
-            aborted: AtomicBool::new(false),
-            done_mu: Mutex::new(false),
-            done_cv: Condvar::new(),
-        });
+            for &name in shard_names {
+                if self.banks.contains_key(name) {
+                    return Ok(None);
+                }
+                let d = self.descriptor(name)?;
+                if d.path.as_os_str().is_empty() {
+                    return Ok(None);
+                }
+                let Some(mapped) = self.mapped_files.get(&d.path).cloned() else {
+                    return Ok(None);
+                };
+                let (decode, is_f16, elem_bytes) = match &d.encoding {
+                    super::Encoding::SafeFp8E4M3(lut) => {
+                        (SafeRowDecode::Fp8(Arc::clone(lut)), false, 1usize)
+                    }
+                    super::Encoding::Safe(dt) if dt == "F8_E4M3" => (
+                        SafeRowDecode::Fp8(Arc::clone(super::default_fp8_bf16_lut())),
+                        false,
+                        1usize,
+                    ),
+                    super::Encoding::Safe(dt) if dt == "BF16" => {
+                        (SafeRowDecode::Bf16, false, 2usize)
+                    }
+                    super::Encoding::Safe(dt) if dt == "F16" => (SafeRowDecode::F16, true, 2usize),
+                    _ => return Ok(None),
+                };
+                let w = d.width()?;
+                let shard_rows = d.rows()?;
+                let row_bytes = d.row_bytes()? as usize;
+                if row_bytes == 0 || row_bytes != w.saturating_mul(elem_bytes) {
+                    return Ok(None);
+                }
+                if let Some(prev_w) = width {
+                    if prev_w != w {
+                        return Ok(None);
+                    }
+                } else {
+                    width = Some(w);
+                }
+                if let Some(prev_f16) = out_is_f16 {
+                    if prev_f16 != is_f16 {
+                        return Ok(None);
+                    }
+                } else {
+                    out_is_f16 = Some(is_f16);
+                }
+                if let Some(prev_rb) = shared_row_bytes {
+                    if prev_rb != row_bytes {
+                        return Ok(None);
+                    }
+                } else {
+                    shared_row_bytes = Some(row_bytes);
+                }
+                let Some(shard_total_bytes) = (shard_rows as u64)
+                    .checked_mul(row_bytes as u64)
+                    .and_then(|bytes| usize::try_from(bytes).ok())
+                else {
+                    return Ok(None);
+                };
+                if mapped.slice(d.offset, shard_total_bytes).is_none() {
+                    return Ok(None);
+                }
+                shard_rows_table.push(shard_rows);
+                shard_plans.push(SafeShardPlan {
+                    mapped,
+                    offset: d.offset,
+                    row_bytes,
+                    decode,
+                });
+            }
 
-        Ok(Some((pool, job, total_bytes, width, out_is_f16)))
+            let (Some(width), Some(out_is_f16), Some(row_bytes)) =
+                (width, out_is_f16, shared_row_bytes)
+            else {
+                return Ok(None);
+            };
+            for &(s, r) in &plan {
+                let Some(&sr) = shard_rows_table.get(s as usize) else {
+                    return Err(err("Lookup window exceeds tensor or staging bounds"));
+                };
+                if (r as usize) >= sr {
+                    return Err(err("Lookup window exceeds tensor or staging bounds"));
+                }
+            }
+
+            let total_bytes = (total_rows as u64).saturating_mul(row_bytes as u64);
+            let (_pool, handle) = self.submit_safe_ple_plan(shard_plans, plan, width)?;
+            Ok(Some(AsyncPleLookup {
+                inner: AsyncPleLookupInner::SafeMmap(handle),
+                rows: total_rows,
+                width,
+                out_is_f16,
+                bytes_read: total_bytes,
+            }))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (shard_names, plan);
+            Ok(None)
+        }
     }
 
     /// Start an async parallel `mmap` gather + FP8/BF16/F16 decode across
@@ -1204,21 +1379,17 @@ impl Store {
     ) -> Result<Option<AsyncPleLookup>> {
         #[cfg(any(unix, windows))]
         {
-            let Some((pool, job, total_bytes, width, out_is_f16)) =
-                self.prepare_safe_mmap_ple_job(shards, total_rows)?
+            let Some((_pool, handle, total_bytes, width, out_is_f16)) =
+                self.begin_safe_mmap_ple_pairs(shards, total_rows)?
             else {
                 return Ok(None);
             };
-            let handle = pool.submit(job);
-            self.lookup
-                .lookups
-                .fetch_add(total_rows as u64, Ordering::Relaxed);
-            self.count_bytes_read(total_bytes);
             Ok(Some(AsyncPleLookup {
                 inner: AsyncPleLookupInner::SafeMmap(handle),
                 rows: total_rows,
                 width,
                 out_is_f16,
+                bytes_read: total_bytes,
             }))
         }
         #[cfg(not(any(unix, windows)))]
@@ -1269,26 +1440,26 @@ impl Store {
 
         // Large prefill batches (`total_rows > 256`, e.g. T=4096 -> 65,536 rows
         // across 128 FP8 shards): when every shard is `mmap`-backed and `out_idx`
-        // forms a disjoint bijection over `0..total_rows`, issue OS page-in hints
-        // (Windows `PrefetchVirtualMemory` / Linux `MADV_WILLNEED`, never macOS
-        // where `MADV_WILLNEED` blocks) and decode in parallel on the persistent
-        // `SafePlePool` with zero per-turn OS thread spawns.
+        // forms a disjoint bijection over `0..total_rows`, decode in parallel on
+        // the persistent `SafePlePool` with work-stealing chunks and buffer reuse.
         #[cfg(any(unix, windows))]
         if total_rows > 256
-            && let Some((pool, job, total_bytes, width, out_is_f16)) =
-                self.prepare_safe_mmap_ple_job(shards, total_rows)?
+            && let Some((pool, handle, total_bytes, width, out_is_f16)) =
+                self.begin_safe_mmap_ple_pairs(shards, total_rows)?
         {
-            let out = pool.submit(job).join();
+            let out = handle.join();
             self.lookup
                 .lookups
                 .fetch_add(total_rows as u64, Ordering::Relaxed);
             self.count_bytes_read(total_bytes);
             let shape = [total_rows as i64, width as i64];
-            return if out_is_f16 {
+            let res = if out_is_f16 {
                 MxArray::from_float16(&out, &shape).map(Some)
             } else {
                 MxArray::from_bfloat16(&out, &shape).map(Some)
             };
+            pool.recycle_buf(out);
+            return res;
         }
 
         let mut width: Option<usize> = None;
@@ -1683,6 +1854,7 @@ impl Store {
                 rows: ids.len(),
                 width,
                 out_is_f16: false,
+                bytes_read: 0,
             }))
         }
         #[cfg(not(unix))]
@@ -1705,11 +1877,19 @@ impl Store {
             #[cfg(any(unix, windows))]
             AsyncPleLookupInner::SafeMmap(handle) => {
                 let out = handle.join();
-                if pending.out_is_f16 {
+                self.lookup
+                    .lookups
+                    .fetch_add(pending.rows as u64, Ordering::Relaxed);
+                self.count_bytes_read(pending.bytes_read);
+                let res = if pending.out_is_f16 {
                     MxArray::from_float16(&out, &shape)
                 } else {
                     MxArray::from_bfloat16(&out, &shape)
+                };
+                if let Some(pool) = &self.safe_ple_pool {
+                    pool.recycle_buf(out);
                 }
+                res
             }
             #[cfg(not(any(unix, windows)))]
             AsyncPleLookupInner::_Never(never) => match never {},

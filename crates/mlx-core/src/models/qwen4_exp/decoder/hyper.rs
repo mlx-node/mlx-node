@@ -1,6 +1,64 @@
 use super::*;
 use std::sync::{LazyLock, Mutex, Weak};
 
+/// Carried output from the end of one sublayer's residual injection into the
+/// next sublayer's hyper-connection mixer.
+pub(in super::super) enum CarriedHc {
+    /// Existing path (Metal, decode/verify `M <= 64`, Q8/quantized HC):
+    /// pre-normalized `[1, M, 4*H]` tensor (possibly paired with Metal
+    /// `CARRIED_HC_PROLOGUE` side-outputs keyed by `Weak<MxHandle>`).
+    Normed(MxArray),
+    /// CUDA fused L2-tiled BF16 prefill (`M > 64`): already computed
+    /// `(mixed [1, M, H], next_gate)` without materializing `[1, M, 4*H]` `normed`.
+    Fused {
+        mixed: MxArray,
+        gate: Option<MxArray>,
+    },
+}
+
+impl CarriedHc {
+    /// Append borrowed eval-root references (`normed`, or `mixed` + `gate`) for
+    /// blocking/async eval barriers. Callers must also include
+    /// [`Self::extra_eval_arrays`] for Metal carried prologue side-outputs.
+    pub(super) fn push_eval_roots<'a>(&'a self, out: &mut Vec<&'a MxArray>) {
+        match self {
+            Self::Normed(n) => out.push(n),
+            Self::Fused { mixed, gate } => {
+                out.push(mixed);
+                if let Some(g) = gate {
+                    out.push(g);
+                }
+            }
+        }
+    }
+
+    /// Return any owned side-output arrays (Metal `CARRIED_HC_PROLOGUE`)
+    /// that must be rooted alongside [`Self::push_eval_roots`].
+    pub(super) fn extra_eval_arrays(&self) -> Vec<MxArray> {
+        match self {
+            Self::Normed(n) => Decoder::carried_hc_prologue_arrays(n),
+            Self::Fused { .. } => Vec::new(),
+        }
+    }
+
+    /// Push owned clones of every array that must be rooted at a mid-pass eval
+    /// barrier (`normed` + Metal prologue outputs, or `mixed` + `gate`).
+    pub(super) fn push_owned_eval_arrays(&self, out: &mut Vec<MxArray>) {
+        match self {
+            Self::Normed(n) => {
+                out.push(n.clone());
+                out.extend(Decoder::carried_hc_prologue_arrays(n));
+            }
+            Self::Fused { mixed, gate } => {
+                out.push(mixed.clone());
+                if let Some(g) = gate {
+                    out.push(g.clone());
+                }
+            }
+        }
+    }
+}
+
 /// Precomputed INT8 `(xq, x_sa)` and/or scaled BF16 `hc_inject` gate emitted
 /// alongside `normed` by [`math::rows::hc_prefill_prologue`] at the end of a
 /// sublayer and consumed immediately by the next [`Decoder::hyper_with_norm`].
@@ -443,6 +501,96 @@ impl Decoder {
         Activations::sigmoid(&w.div_scalar(hc_count as f64)?)?.mul_scalar(2.0)
     }
 
+    /// Fused L2-tiled CUDA BF16 Hyper-Connections prefill (`M > 64`): runs
+    /// `inject_norm` (optional `branch_gate`) + BF16 `hc_down_act` + BF16
+    /// `hc_up_mix` (and optional dense `hc_inject`) in a single primitive
+    /// without materializing `[1, M, 4*H]` `normed` to DRAM.
+    fn try_cuda_fused_hc_prefill(
+        &mut self,
+        x: &MxArray,
+        branch_gate: Option<(&MxArray, &MxArray)>,
+        hc_hf: &str,
+        hc_gg: &str,
+        next_inject: bool,
+    ) -> Result<Option<(MxArray, MxArray, Option<MxArray>)>> {
+        let c = self.config.clone();
+        if !super::super::cuda_qwen4_fast_enabled()
+            || c.hc_count != 4
+            || !matches!((c.hidden_size, c.hc_lowrank), (2048, 256) | (2560, 320))
+            || x.ndim()? != 3
+            || x.shape_at(0)? != 1
+            || x.dtype()? != DType::BFloat16
+        {
+            return Ok(None);
+        }
+        let rows = x.shape_at(1)?;
+        let width = c.hc_count * c.hidden_size;
+        if !(65..=65535).contains(&rows) || x.shape_at(2)? != width as i64 {
+            return Ok(None);
+        }
+        if let Some((branch, prev_gate)) = branch_gate
+            && (branch.dtype()? != DType::BFloat16 || prev_gate.dtype()? != DType::BFloat16)
+        {
+            return Ok(None);
+        }
+        let down_key = self.key(
+            &format!("{hc_hf}.input_mix_weight_down.weight"),
+            &format!("{hc_gg}_down.weight"),
+        );
+        let up_key = self.key(
+            &format!("{hc_hf}.input_mix_weight_up.weight"),
+            &format!("{hc_gg}_up.weight"),
+        );
+        let (Some(down_bank), Some(up_bank)) = (
+            self.weights.resident_bank(&down_key),
+            self.weights.resident_bank(&up_key),
+        ) else {
+            return Ok(None);
+        };
+        let (Some(w_down_bf16), Some(w_up_bf16)) =
+            (down_bank.bf16_matrix()?, up_bank.bf16_matrix()?)
+        else {
+            return Ok(None);
+        };
+        let inj_bank = if next_inject {
+            let inj_key = self.key(
+                &format!("{hc_hf}.block_inject_weight.weight"),
+                &format!("{hc_gg}_inject.weight"),
+            );
+            let Some(bank) = self.weights.resident_bank(&inj_key) else {
+                return Ok(None);
+            };
+            Some(bank)
+        } else {
+            None
+        };
+        let inj_w = if let Some(ref bank) = inj_bank {
+            match Self::cuda_hc_inject_weight(bank) {
+                Some(w @ crate::kernels::qwen4::Qwen4HcInjectWeight::DenseBf16(_))
+                | Some(w @ crate::kernels::qwen4::Qwen4HcInjectWeight::DenseFp16(_))
+                | Some(w @ crate::kernels::qwen4::Qwen4HcInjectWeight::DenseFp32(_)) => w,
+                _ => return Ok(None),
+            }
+        } else {
+            crate::kernels::qwen4::Qwen4HcInjectWeight::None
+        };
+        let norm_w = self.dense(
+            &format!("{hc_hf}.hc_norm.weight"),
+            &format!("{hc_gg}_norm.weight"),
+        )?;
+        let weight_offset = if self.gguf() { 0.0 } else { 1.0 };
+        crate::kernels::qwen4::fused_hc_prefill_cuda(
+            x,
+            branch_gate,
+            &norm_w,
+            w_down_bf16,
+            w_up_bf16,
+            inj_w,
+            c.rms_norm_eps as f32,
+            weight_offset,
+        )
+    }
+
     pub fn hyper_with_norm(
         &mut self,
         x: &MxArray,
@@ -451,6 +599,36 @@ impl Decoder {
         inject: bool,
         normed: Option<&MxArray>,
     ) -> Result<(MxArray, Option<MxArray>)> {
+        self.hyper_with_carried(x, hf, gg, inject, normed.cloned().map(CarriedHc::Normed))
+    }
+
+    pub(super) fn hyper_with_carried(
+        &mut self,
+        x: &MxArray,
+        hf: &str,
+        gg: &str,
+        inject: bool,
+        carried: Option<CarriedHc>,
+    ) -> Result<(MxArray, Option<MxArray>)> {
+        let normed = match carried {
+            Some(CarriedHc::Fused { mixed, gate }) => {
+                if inject && gate.is_none() {
+                    return Err(Error::from_reason(
+                        "Qwen4 fused carried hyper-connection is missing its injection gate",
+                    ));
+                }
+                return Ok((mixed, if inject { gate } else { None }));
+            }
+            Some(CarriedHc::Normed(n)) => Some(n),
+            None => {
+                if let Some((_, mixed, gate)) =
+                    self.try_cuda_fused_hc_prefill(x, None, hf, gg, inject)?
+                {
+                    return Ok((mixed, gate));
+                }
+                None
+            }
+        };
         let c = self.config.clone();
         let rows = x.shape_at(1)?;
         let down_key = self.key(
@@ -470,7 +648,7 @@ impl Decoder {
                 && c.hc_count == 4
                 && !crate::accelerator::cuda_ops_available()
                 && crate::engine::persistence::compiled_forward_backend_available()
-                && let Some(carried) = take_carried_hc_prologue(normed, &down_key)
+                && let Some(carried) = take_carried_hc_prologue(&normed, &down_key)
             {
                 pre_quant = carried.quant;
                 pre_down = carried.down_out;
@@ -478,7 +656,7 @@ impl Decoder {
                     pre_inject = carried.inject_out;
                 }
             }
-            normed.clone()
+            normed
         } else if (1..=32).contains(&rows)
             && let Some((fused, _, matched_inj_key)) =
                 self.try_metal_hc_decode_prologue(x, None, hf, gg, inject)?
@@ -855,6 +1033,68 @@ impl Decoder {
         )
     }
 
+    pub(super) fn inject_for_mlp_carried(
+        &mut self,
+        x: &MxArray,
+        branch: &MxArray,
+        gate: &MxArray,
+        layer: usize,
+        normalize: bool,
+    ) -> Result<(MxArray, Option<CarriedHc>)> {
+        self.inject_for_hc_prologue_carried(
+            x,
+            branch,
+            gate,
+            &format!("layers.{layer}.mlp_hyper_connection"),
+            &format!("blk.{layer}.hc_ffn"),
+            true,
+            normalize,
+        )
+    }
+
+    /// Prefill-oriented variant of [`Self::inject_for_hc_prologue`] that fuses
+    /// `inject_norm + hc_down_act + hc_up_mix` into [`CarriedHc::Fused`] on CUDA
+    /// BF16 prefill (`M > 64`), skipping `[1, M, 4*H]` `normed` DRAM materialization.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn inject_for_hc_prologue_carried(
+        &mut self,
+        x: &MxArray,
+        branch: &MxArray,
+        gate: &MxArray,
+        hc_hf: &str,
+        hc_gg: &str,
+        next_inject: bool,
+        normalize: bool,
+    ) -> Result<(MxArray, Option<CarriedHc>)> {
+        if normalize
+            && let Some((stream, mixed, next_gate)) = self.try_cuda_fused_hc_prefill(
+                x,
+                Some((branch, gate)),
+                hc_hf,
+                hc_gg,
+                next_inject,
+            )?
+        {
+            return Ok((
+                stream,
+                Some(CarriedHc::Fused {
+                    mixed,
+                    gate: next_gate,
+                }),
+            ));
+        }
+        let (stream, normed) = self.inject_for_hc_prologue(
+            x,
+            branch,
+            gate,
+            hc_hf,
+            hc_gg,
+            next_inject,
+            normalize,
+        )?;
+        Ok((stream, normed.map(CarriedHc::Normed)))
+    }
+
     /// Fuses residual injection with the next hyper-connection's Metal
     /// prologue: decode/verify (`M = 1..=32`, `inject_norm + hc_down +
     /// hc_inject`) or prefill (`M >= 33`, `inject_norm` + BF16 `hc_inject +
@@ -1164,5 +1404,259 @@ impl Decoder {
             MxArray::concatenate_many(mixed.iter().collect(), Some(1))?,
             gate,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::qwen4_exp::{cuda_qwen4_fast_enabled, gguf, weights};
+
+    fn bf16_bank(seed: u64, rows: usize, cols: usize, scale: f32) -> weights::Weight {
+        let vals: Vec<f32> = (0..(rows * cols))
+            .map(|idx| {
+                let v = ((idx.wrapping_mul(29).wrapping_add(seed as usize) % 73) as f32) - 36.0;
+                v * scale
+            })
+            .collect();
+        let arr = MxArray::from_float32(&vals, &[rows as i64, cols as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        weights::Weight {
+            values: arr.clone(),
+            dense_bf16: Some(arr),
+            scales: None,
+            biases: None,
+            group: 0,
+            bits: 0,
+            mode: String::new(),
+            q8_symmetric_128: false,
+            qlinear: None,
+        }
+    }
+
+    fn max_abs_diff_bf16(a: &MxArray, b: &MxArray) -> f32 {
+        let av = a.astype(DType::Float32).unwrap().to_float32().unwrap();
+        let bv = b.astype(DType::Float32).unwrap().to_float32().unwrap();
+        assert_eq!(av.len(), bv.len());
+        av.iter()
+            .zip(bv.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    #[test]
+    fn cuda_fused_hc_prefill_carried_wiring_and_parity() {
+        if !cuda_qwen4_fast_enabled() {
+            return;
+        }
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/qwen4-exp/model.gguf");
+        let store = weights::Store::open_fixture(&path, None).unwrap();
+        let orig_config = gguf::config(&store).unwrap();
+
+        for (h, lowrank) in [(2048usize, 256usize), (2560usize, 320usize)] {
+            let width = 4 * h;
+            let mut config = orig_config.clone();
+            config.hidden_size = h;
+            config.hc_count = 4;
+            config.hc_lowrank = lowrank;
+
+            let store_run = weights::Store::open_fixture(&path, None).unwrap();
+            let mut dec = Decoder::new(orig_config.clone(), store_run).unwrap();
+            dec.config = Arc::new(config.clone());
+
+            let w_down = bf16_bank(0x11, lowrank, width, 0.001);
+            let w_up = bf16_bank(0x22, width, lowrank, 0.0015);
+            let w_inj = bf16_bank(0x33, 4, width, 0.0015);
+            let norm_w_vals: Vec<f32> = (0..width)
+                .map(|idx| 0.85 + ((idx % 19) as f32) * 0.015)
+                .collect();
+            let norm_w = MxArray::from_float32(&norm_w_vals, &[width as i64]).unwrap();
+
+            dec.weights
+                .install_test_bank("blk.0.hc_ffn_down.weight", vec![lowrank, width], w_down);
+            dec.weights
+                .install_test_bank("blk.0.hc_ffn_up.weight", vec![width, lowrank], w_up);
+            dec.weights
+                .install_test_bank("blk.0.hc_ffn_inject.weight", vec![4, width], w_inj);
+            dec.weights.install_test_bank(
+                "blk.0.hc_ffn_norm.weight",
+                vec![width],
+                weights::Weight {
+                    values: norm_w.reshape(&[1, width as i64]).unwrap(),
+                    dense_bf16: None,
+                    scales: None,
+                    biases: None,
+                    group: 0,
+                    bits: 0,
+                    mode: String::new(),
+                    q8_symmetric_128: false,
+                    qlinear: None,
+                },
+            );
+
+            // 1. M = 64 (<= 64) must stay on CarriedHc::Normed (decode/verify/short prompt path).
+            let m_small = 64i64;
+            let x_small = MxArray::from_float32(
+                &(0..(m_small as usize * width))
+                    .map(|i| (((i * 13 + 5) % 41) as f32 - 20.0) * 0.03)
+                    .collect::<Vec<_>>(),
+                &[1, m_small, width as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let b_small = MxArray::from_float32(
+                &(0..(m_small as usize * h))
+                    .map(|i| (((i * 7 + 3) % 37) as f32 - 18.0) * 0.02)
+                    .collect::<Vec<_>>(),
+                &[1, m_small, h as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let g_small = MxArray::from_float32(
+                &(0..(m_small as usize * 4))
+                    .map(|i| 0.5 + (((i * 5 + 1) % 19) as f32 - 9.0) * 0.03)
+                    .collect::<Vec<_>>(),
+                &[1, m_small, 4],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let (_, carried_small) = dec
+                .inject_for_mlp_carried(&x_small, &b_small, &g_small, 0, true)
+                .unwrap();
+            assert!(
+                matches!(carried_small, Some(CarriedHc::Normed(_))),
+                "H={h}: M=64 must remain on CarriedHc::Normed"
+            );
+
+            // 2. M = 128 (> 64) with BF16 HC weights must produce CarriedHc::Fused and match
+            //    the unfused `inject_for_mlp` -> `hyper_with_norm` path.
+            let m = 128i64;
+            let x = MxArray::from_float32(
+                &(0..(m as usize * width))
+                    .map(|i| (((i * 23 + 7) % 89) as f32 - 44.0) * 0.02)
+                    .collect::<Vec<_>>(),
+                &[1, m, width as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let branch = MxArray::from_float32(
+                &(0..(m as usize * h))
+                    .map(|i| (((i * 17 + 11) % 71) as f32 - 35.0) * 0.02)
+                    .collect::<Vec<_>>(),
+                &[1, m, h as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let prev_gate = MxArray::from_float32(
+                &(0..(m as usize * 4))
+                    .map(|i| 0.6 + (((i * 11 + 3) % 29) as f32 - 14.0) * 0.03)
+                    .collect::<Vec<_>>(),
+                &[1, m, 4],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+
+            let (fused_stream, carried) = dec
+                .inject_for_mlp_carried(&x, &branch, &prev_gate, 0, true)
+                .unwrap();
+            let carried = carried.expect("M=128 must carry CarriedHc");
+            assert!(
+                matches!(carried, CarriedHc::Fused { gate: Some(_), .. }),
+                "H={h}: M=128 BF16 HC must use CarriedHc::Fused"
+            );
+            let mut roots = Vec::new();
+            carried.push_eval_roots(&mut roots);
+            assert_eq!(roots.len(), 2, "CarriedHc::Fused roots mixed + gate");
+            assert!(carried.extra_eval_arrays().is_empty());
+
+            let (got_mixed, got_gate) = dec
+                .hyper_with_carried(
+                    &fused_stream,
+                    "layers.0.mlp_hyper_connection",
+                    "blk.0.hc_ffn",
+                    true,
+                    Some(carried),
+                )
+                .unwrap();
+            let got_gate = got_gate.expect("fused gate present");
+
+            let (ref_stream, ref_normed) = dec
+                .inject_for_mlp(&x, &branch, &prev_gate, 0, true)
+                .unwrap();
+            let ref_normed = ref_normed.expect("ref inject_for_mlp carries normed");
+            let (ref_mixed, ref_gate) = dec
+                .hyper_with_norm(
+                    &ref_stream,
+                    "layers.0.mlp_hyper_connection",
+                    "blk.0.hc_ffn",
+                    true,
+                    Some(&ref_normed),
+                )
+                .unwrap();
+            let ref_gate = ref_gate.expect("ref gate present");
+
+            assert_eq!(
+                max_abs_diff_bf16(&fused_stream, &ref_stream),
+                0.0,
+                "H={h}: fused stream must be bit-exact with inject_norm"
+            );
+            let mix_diff = max_abs_diff_bf16(&got_mixed, &ref_mixed);
+            let gate_diff = max_abs_diff_bf16(&got_gate, &ref_gate);
+            assert!(mix_diff < 2e-2, "H={h}: carried fused mix_diff={mix_diff}");
+            assert!(
+                gate_diff < 2e-2,
+                "H={h}: carried fused gate_diff={gate_diff}"
+            );
+
+            // 3. Layer-0 / post-PLE entry (`carried = None`, `has_inject = false`) at M=128.
+            let (entry_mixed, entry_gate) = dec
+                .hyper_with_carried(
+                    &x,
+                    "layers.0.mlp_hyper_connection",
+                    "blk.0.hc_ffn",
+                    true,
+                    None,
+                )
+                .unwrap();
+            let entry_gate = entry_gate.expect("entry gate present");
+            let (_, ref_entry_norm) = crate::kernels::qwen4::inject_norm_cuda(
+                &x,
+                None,
+                &norm_w,
+                config.rms_norm_eps as f32,
+                0.0,
+            )
+            .unwrap()
+            .expect("ref inject_norm_cuda");
+            let (ref_entry_mixed, ref_entry_gate) = dec
+                .hyper_with_norm(
+                    &x,
+                    "layers.0.mlp_hyper_connection",
+                    "blk.0.hc_ffn",
+                    true,
+                    Some(&ref_entry_norm),
+                )
+                .unwrap();
+            let ref_entry_gate = ref_entry_gate.expect("ref entry gate present");
+            let entry_mix_diff = max_abs_diff_bf16(&entry_mixed, &ref_entry_mixed);
+            let entry_gate_diff = max_abs_diff_bf16(&entry_gate, &ref_entry_gate);
+            assert!(
+                entry_mix_diff < 2e-2,
+                "H={h}: entry fused mix_diff={entry_mix_diff}"
+            );
+            assert!(
+                entry_gate_diff < 2e-2,
+                "H={h}: entry fused gate_diff={entry_gate_diff}"
+            );
+        }
     }
 }

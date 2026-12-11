@@ -75,17 +75,18 @@ struct GdnFlaWorkspace {
 
   size_t cap_bhw = 0;
   size_t cap_bhc = 0;
-  std::optional<array> w_buf;          // [cap_bhw, 128] float16
-  std::optional<array> w_scale;        // [cap_bhw]      float32
-  std::optional<array> u_buf;          // [cap_bhw, 128] float16
-  std::optional<array> u_scale;        // [cap_bhw, 4]   float32
-  std::optional<array> o_inter_buf;    // [cap_bhw, 128] float16
-  std::optional<array> o_inter_scale;  // [cap_bhw, 4]   float32
-  std::optional<array> g_cum;          // [cap_bhw]      float32
-  std::optional<array> log_g;          // [cap_bhw]      float32
-  std::optional<array> chunk_zmask;    // [cap_bhc]      uint64
-  std::optional<array> chunk_flags;    // [cap_bhc]      uint8
-  std::optional<array> chunk_k_scale;  // [cap_bhc]      float32
+  std::optional<array> w_buf;          // [cap_bhc, 64, 128]    float16 (chunk-major)
+  std::optional<array> w_scale;        // [cap_bhw]             float32
+  std::optional<array> u_buf;          // [cap_bhc, 4, 64, 32]  float16 (v-tile-major)
+  std::optional<array> u_scale;        // [cap_bhw, 4]          float32 (Stage 1->2 row scale)
+  std::optional<array> u_col_scale;    // [cap_bhc, 4, 32]      float32 (Stage 2->3 col scale)
+  std::optional<array> o_inter_buf;    // [cap_bhc, 4, 64, 32]  float16 (v-tile-major)
+  std::optional<array> o_inter_scale;  // [cap_bhw, 4]          float32
+  std::optional<array> g_cum;          // [cap_bhw]             float32
+  std::optional<array> log_g;          // [cap_bhw]             float32
+  std::optional<array> chunk_zmask;    // [cap_bhc]             uint64
+  std::optional<array> chunk_flags;    // [cap_bhc]             uint8
+  std::optional<array> chunk_k_scale;  // [cap_bhc]             float32
 
   static size_t opt_bytes(const std::optional<array>& a) {
     return a ? a->nbytes() : 0;
@@ -93,7 +94,7 @@ struct GdnFlaWorkspace {
 
   size_t total_bytes_locked() const {
     return opt_bytes(w_buf) + opt_bytes(w_scale) + opt_bytes(u_buf) +
-        opt_bytes(u_scale) + opt_bytes(o_inter_buf) +
+        opt_bytes(u_scale) + opt_bytes(u_col_scale) + opt_bytes(o_inter_buf) +
         opt_bytes(o_inter_scale) + opt_bytes(g_cum) + opt_bytes(log_g) +
         opt_bytes(chunk_zmask) + opt_bytes(chunk_flags) +
         opt_bytes(chunk_k_scale);
@@ -104,6 +105,7 @@ struct GdnFlaWorkspace {
     w_scale.reset();
     u_buf.reset();
     u_scale.reset();
+    u_col_scale.reset();
     o_inter_buf.reset();
     o_inter_scale.reset();
     g_cum.reset();
@@ -128,27 +130,24 @@ struct GdnFlaWorkspace {
   }
 
   void ensure_locked(size_t need_bhw, size_t need_bhc, cu::CommandEncoder& encoder) {
-    const bool alloc_bhw = !w_buf || need_bhw > cap_bhw;
-    const bool alloc_bhc = !chunk_zmask || need_bhc > cap_bhc;
+    const bool alloc_bhw = !w_scale || need_bhw > cap_bhw;
+    const bool alloc_bhc = !w_buf || need_bhc > cap_bhc;
     if (!alloc_bhw && !alloc_bhc) {
       return;
     }
 
     size_t new_bhw = cap_bhw;
     size_t new_bhc = cap_bhc;
-    std::optional<array> n_wb, n_ws, n_ub, n_us, n_ob, n_os, n_gc, n_lg;
-    std::optional<array> n_zm, n_fl, n_ks;
+    std::optional<array> n_ws, n_us, n_os, n_gc, n_lg;
+    std::optional<array> n_wb, n_ub, n_ucs, n_ob, n_zm, n_fl, n_ks;
 
     if (alloc_bhw) {
       new_bhw = std::min(
           static_cast<size_t>(INT32_MAX),
           bucket_size(std::max(need_bhw, cap_bhw), 16384, 16384));
       const int nb = static_cast<int>(new_bhw);
-      n_wb.emplace(gdn_alloc_persistent({nb, 128}, float16, encoder));
       n_ws.emplace(gdn_alloc_persistent({nb}, float32, encoder));
-      n_ub.emplace(gdn_alloc_persistent({nb, 128}, float16, encoder));
       n_us.emplace(gdn_alloc_persistent({nb, 4}, float32, encoder));
-      n_ob.emplace(gdn_alloc_persistent({nb, 128}, float16, encoder));
       n_os.emplace(gdn_alloc_persistent({nb, 4}, float32, encoder));
       n_gc.emplace(gdn_alloc_persistent({nb}, float32, encoder));
       n_lg.emplace(gdn_alloc_persistent({nb}, float32, encoder));
@@ -158,34 +157,40 @@ struct GdnFlaWorkspace {
           static_cast<size_t>(INT32_MAX),
           bucket_size(std::max(need_bhc, cap_bhc), 256, 256));
       const int nc = static_cast<int>(new_bhc);
+      n_wb.emplace(gdn_alloc_persistent({nc, 64, 128}, float16, encoder));
+      n_ub.emplace(gdn_alloc_persistent({nc, 4, 64, 32}, float16, encoder));
+      n_ucs.emplace(gdn_alloc_persistent({nc, 4, 32}, float32, encoder));
+      n_ob.emplace(gdn_alloc_persistent({nc, 4, 64, 32}, float16, encoder));
       n_zm.emplace(gdn_alloc_persistent({nc}, uint64, encoder));
       n_fl.emplace(gdn_alloc_persistent({nc}, uint8, encoder));
       n_ks.emplace(gdn_alloc_persistent({nc}, float32, encoder));
     }
 
     if (alloc_bhw) {
-      retire(w_buf, encoder);
       retire(w_scale, encoder);
-      retire(u_buf, encoder);
       retire(u_scale, encoder);
-      retire(o_inter_buf, encoder);
       retire(o_inter_scale, encoder);
       retire(g_cum, encoder);
       retire(log_g, encoder);
-      w_buf = std::move(n_wb);
       w_scale = std::move(n_ws);
-      u_buf = std::move(n_ub);
       u_scale = std::move(n_us);
-      o_inter_buf = std::move(n_ob);
       o_inter_scale = std::move(n_os);
       g_cum = std::move(n_gc);
       log_g = std::move(n_lg);
       cap_bhw = new_bhw;
     }
     if (alloc_bhc) {
+      retire(w_buf, encoder);
+      retire(u_buf, encoder);
+      retire(u_col_scale, encoder);
+      retire(o_inter_buf, encoder);
       retire(chunk_zmask, encoder);
       retire(chunk_flags, encoder);
       retire(chunk_k_scale, encoder);
+      w_buf = std::move(n_wb);
+      u_buf = std::move(n_ub);
+      u_col_scale = std::move(n_ucs);
+      o_inter_buf = std::move(n_ob);
       chunk_zmask = std::move(n_zm);
       chunk_flags = std::move(n_fl);
       chunk_k_scale = std::move(n_ks);
@@ -232,6 +237,7 @@ static const char gdn_prepare_source[] =
     ;
 
 static const char gdn_prefill_chain_source[] =
+#include "cuda/ptx_helpers.cu.inc"
 #include "cuda/gdn_prefill_chain.cu.inc"
     ;
 
@@ -604,8 +610,8 @@ public:
 
   void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override {
     auto& encoder = cu::get_command_encoder(stream());
-    array q = cu::ensure_row_contiguous_aligned<8>(inputs[0], stream(), encoder);
-    array k = cu::ensure_row_contiguous_aligned<8>(inputs[1], stream(), encoder);
+    array q = cu::ensure_row_contiguous_aligned<16>(inputs[0], stream(), encoder);
+    array k = cu::ensure_row_contiguous_aligned<16>(inputs[1], stream(), encoder);
     array v = cu::ensure_row_contiguous_aligned<16>(inputs[2], stream(), encoder);
     array g = cu::ensure_row_contiguous_aligned<4>(inputs[3], stream(), encoder);
     array beta = inputs[4].dtype() == bfloat16
@@ -671,7 +677,7 @@ public:
       auto& ws = get_gdn_fla_workspace(dev.cuda_device(), stream().index);
       uint64_t my_gen = 0;
       size_t ws_bytes = 0;
-      std::optional<array> wb_ref, ws_ref, ub_ref, us_ref, ob_ref, os_ref;
+      std::optional<array> wb_ref, ws_ref, ub_ref, us_ref, ucs_ref, ob_ref, os_ref;
       std::optional<array> gc_ref, lg_ref, zm_ref, fl_ref, ks_ref;
       {
         std::lock_guard<std::mutex> lk(ws.mu);
@@ -682,6 +688,7 @@ public:
         ws_ref = ws.w_scale;
         ub_ref = ws.u_buf;
         us_ref = ws.u_scale;
+        ucs_ref = ws.u_col_scale;
         ob_ref = ws.o_inter_buf;
         os_ref = ws.o_inter_scale;
         gc_ref = ws.g_cum;
@@ -704,6 +711,7 @@ public:
       const array& w_scale = *ws_ref;
       const array& u_buf = *ub_ref;
       const array& u_scale = *us_ref;
+      const array& u_col_scale = *ucs_ref;
       const array& o_inter_buf = *ob_ref;
       const array& o_inter_scale = *os_ref;
       const array& g_cum = *gc_ref;
@@ -715,6 +723,7 @@ public:
       encoder.add_temporary(w_scale);
       encoder.add_temporary(u_buf);
       encoder.add_temporary(u_scale);
+      encoder.add_temporary(u_col_scale);
       encoder.add_temporary(o_inter_buf);
       encoder.add_temporary(o_inter_scale);
       encoder.add_temporary(g_cum);
@@ -785,7 +794,7 @@ public:
         encoder.set_input_array(chunk_flags);
         encoder.set_input_array(chunk_k_scale);
         encoder.set_output_array(u_buf);
-        encoder.set_output_array(u_scale);
+        encoder.set_output_array(u_col_scale);
         encoder.set_output_array(o_inter_buf);
         encoder.set_output_array(o_inter_scale);
         encoder.set_output_array(state_out);
@@ -806,6 +815,7 @@ public:
         args.append(w_scale);
         args.append(u_buf);
         args.append(u_scale);
+        args.append(u_col_scale);
         args.append(o_inter_buf);
         args.append(o_inter_scale);
         args.append(g_cum);
@@ -836,7 +846,7 @@ public:
         encoder.set_input_array(q);
         encoder.set_input_array(k);
         encoder.set_input_array(u_buf);
-        encoder.set_input_array(u_scale);
+        encoder.set_input_array(u_col_scale);
         encoder.set_input_array(o_inter_buf);
         encoder.set_input_array(o_inter_scale);
         encoder.set_input_array(g_cum);
@@ -854,6 +864,7 @@ public:
         encoder.set_output_array(w_scale);
         encoder.set_output_array(u_buf);
         encoder.set_output_array(u_scale);
+        encoder.set_output_array(u_col_scale);
         encoder.set_output_array(o_inter_buf);
         encoder.set_output_array(o_inter_scale);
         encoder.set_output_array(g_cum);
@@ -873,7 +884,7 @@ public:
         args.append(q);
         args.append(k);
         args.append(u_buf);
-        args.append(u_scale);
+        args.append(u_col_scale);
         args.append(o_inter_buf);
         args.append(o_inter_scale);
         args.append(g_cum);

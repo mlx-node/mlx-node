@@ -10,12 +10,71 @@ pub(super) struct PleLayerMeta {
     pub(super) offsets: Vec<u64>,
     /// `None` for GGUF (`GGUF_PLE_KEY`); `Some` for safetensors `(shard_key, rows)`.
     pub(super) shards: Option<Vec<(String, usize)>>,
+    /// Cumulative row end offsets (`shard_ends[s] = sum_{k<=s} shards[k].1`) for
+    /// O(log S) `partition_point` lookup when shard row counts vary.
+    pub(super) shard_ends: Vec<u64>,
+    /// When every shard before the last has the exact same row count `R > 0`
+    /// and the last shard has `<= R` rows, `Some(R)` enables O(1) div/rem lookup.
+    pub(super) uniform_shard_rows: Option<u64>,
     pub(super) key_proj: String,
     pub(super) value_proj: String,
     pub(super) norm_key: String,
     pub(super) norm_query: String,
     pub(super) norm_conv: String,
     pub(super) conv1d: String,
+}
+
+fn compute_shard_bounds(shards: &[(String, usize)]) -> (Vec<u64>, Option<u64>) {
+    let mut shard_ends = Vec::with_capacity(shards.len());
+    let mut acc = 0u64;
+    for &(_, count) in shards {
+        acc = acc.saturating_add(count as u64);
+        shard_ends.push(acc);
+    }
+    let uniform = shards.first().and_then(|&(_, first)| {
+        let r0 = first as u64;
+        if r0 == 0 {
+            return None;
+        }
+        let prefix_uniform = shards[..shards.len().saturating_sub(1)]
+            .iter()
+            .all(|&(_, c)| c as u64 == r0);
+        let last_ok = shards.last().is_some_and(|&(_, c)| (c as u64) <= r0);
+        (prefix_uniform && last_ok).then_some(r0)
+    });
+    (shard_ends, uniform)
+}
+
+#[inline]
+fn resolve_shard_id(
+    shard_ends: &[u64],
+    uniform_shard_rows: Option<u64>,
+    id: u64,
+) -> Option<(usize, usize)> {
+    let total = *shard_ends.last()?;
+    if id >= total {
+        return None;
+    }
+    if let Some(r0) = uniform_shard_rows {
+        return Some(((id / r0) as usize, (id % r0) as usize));
+    }
+    let shard_idx = shard_ends.partition_point(|&end| end <= id);
+    if shard_idx >= shard_ends.len() {
+        return None;
+    }
+    let prev_end = if shard_idx == 0 {
+        0
+    } else {
+        shard_ends[shard_idx - 1]
+    };
+    Some((shard_idx, (id - prev_end) as usize))
+}
+
+impl PleLayerMeta {
+    #[inline]
+    pub(super) fn resolve_shard(&self, id: u64) -> Option<(usize, usize)> {
+        resolve_shard_id(&self.shard_ends, self.uniform_shard_rows, id)
+    }
 }
 
 struct PendingPleEntry {
@@ -32,6 +91,15 @@ pub struct PendingPleBatch {
     entries: Vec<PendingPleEntry>,
 }
 
+/// Cross-chunk prefetched async PLE batch armed during Chunk `N` (while Chunk `N`
+/// runs its remaining GPU layers) and consumed in O(1) at Chunk `N+1` when
+/// `(history_tail, tokens)` match.
+pub(super) struct PrefetchedChunkPle {
+    history_tail: HistoryTail,
+    tokens: Vec<u32>,
+    batch: PendingPleBatch,
+}
+
 impl PendingPleBatch {
     #[inline]
     pub fn is_empty(&self) -> bool {
@@ -40,6 +108,24 @@ impl PendingPleBatch {
 
     pub(super) fn extend(&mut self, other: Self) {
         self.entries.extend(other.entries);
+    }
+
+    #[inline]
+    pub(super) fn has_layer(&self, layer: usize) -> bool {
+        self.entries.iter().any(|e| e.layer == layer && e.window == 0)
+    }
+
+    pub(super) fn take_layers(self, ple_layers: &[usize]) -> (Self, Self) {
+        let mut taken = Vec::with_capacity(ple_layers.len());
+        let mut remaining = Vec::new();
+        for entry in self.entries {
+            if entry.window == 0 && ple_layers.contains(&entry.layer) {
+                taken.push(entry);
+            } else {
+                remaining.push(entry);
+            }
+        }
+        (Self { entries: taken }, Self { entries: remaining })
     }
 
     /// Returns `true` if any async PLE entry for `layer` is still decoding on
@@ -194,8 +280,8 @@ impl Decoder {
             let [multipliers, sizes, offsets] = self.load_ple_constants(i)?;
             let p = format!("layers.{i}.ple");
             let g = format!("blk.{i}");
-            let shards = if self.gguf() {
-                None
+            let (shards, shard_ends, uniform_shard_rows) = if self.gguf() {
+                (None, Vec::new(), None)
             } else {
                 let s = (0..self.config.split_ngram_parts)
                     .map(|shard| {
@@ -204,13 +290,16 @@ impl Decoder {
                         Ok((key, count))
                     })
                     .collect::<Result<Vec<_>>>()?;
-                Some(s)
+                let (ends, uniform) = compute_shard_bounds(&s);
+                (Some(s), ends, uniform)
             };
             meta[i] = Some(PleLayerMeta {
                 multipliers,
                 sizes,
                 offsets,
                 shards,
+                shard_ends,
+                uniform_shard_rows,
                 key_proj: self.key(
                     &format!("{p}.key_proj.weight"),
                     &format!("{g}.ple_key.weight"),
@@ -568,31 +657,30 @@ impl Decoder {
                 .collect());
         }
         let loaded_shards;
-        let shards: &[(String, usize)] = if let Some(meta) = self.ple_meta_for(i)
-            && let Some(shards) = meta.shards.as_deref()
-        {
-            shards
-        } else {
-            let p = format!("layers.{i}.ple");
-            loaded_shards = (0..self.config.split_ngram_parts)
-                .map(|shard| {
-                    let key = format!("{p}.ple_embedding.ngram_embedding.shard_{shard}.weight");
-                    let count = self.weights.descriptor(&key)?.rows()?;
-                    Ok((key, count))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            &loaded_shards
-        };
+        let loaded_ends;
+        let (shards, shard_ends, uniform_shard_rows): (&[(String, usize)], &[u64], Option<u64>) =
+            if let Some(meta) = self.ple_meta_for(i)
+                && let Some(shards) = meta.shards.as_deref()
+            {
+                (shards, &meta.shard_ends, meta.uniform_shard_rows)
+            } else {
+                let p = format!("layers.{i}.ple");
+                loaded_shards = (0..self.config.split_ngram_parts)
+                    .map(|shard| {
+                        let key = format!("{p}.ple_embedding.ngram_embedding.shard_{shard}.weight");
+                        let count = self.weights.descriptor(&key)?.rows()?;
+                        Ok((key, count))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let (ends, uniform) = compute_shard_bounds(&loaded_shards);
+                loaded_ends = ends;
+                (&loaded_shards, &loaded_ends, uniform)
+            };
         ids.iter()
             .map(|&id| {
-                let mut local = id as usize;
-                for (key, count) in shards {
-                    if local < *count {
-                        return Ok((key.clone(), local));
-                    }
-                    local -= count;
-                }
-                Err(Error::from_reason("PLE row outside checkpoint vocabulary"))
+                let (shard_idx, local) = resolve_shard_id(shard_ends, uniform_shard_rows, id)
+                    .ok_or_else(|| Error::from_reason("PLE row outside checkpoint vocabulary"))?;
+                Ok((shards[shard_idx].0.clone(), local))
             })
             .collect()
     }
@@ -1045,11 +1133,26 @@ impl Decoder {
         ple_layers: &[usize],
         tokens: &[u32],
     ) -> Result<Option<PendingPleBatch>> {
+        let need = self.config.ngram_size.saturating_sub(1);
+        let tail = HistoryTail::from_slice(&self.history, need);
+        self.begin_async_ple_prefill_after(ple_layers, tail.as_slice(), tokens)
+    }
+
+    /// Start async parallel PLE decoding for `ple_layers` over `tokens`
+    /// continuing `history_tail` (the last `ngram_size - 1` tokens preceding
+    /// `tokens`). Shared by [`Self::begin_async_ple_prefill`] and cross-chunk
+    /// prefetching ([`Self::arm_next_chunk_safe_ple`]).
+    pub(super) fn begin_async_ple_prefill_after(
+        &mut self,
+        ple_layers: &[usize],
+        history_tail: &[u32],
+        tokens: &[u32],
+    ) -> Result<Option<PendingPleBatch>> {
         if ple_layers.is_empty() || tokens.is_empty() {
             return Ok(None);
         }
         if !self.gguf() {
-            return self.begin_async_safe_ple_prefill(ple_layers, tokens);
+            return self.begin_async_safe_ple_prefill_after(ple_layers, history_tail, tokens);
         }
         if !self.weights.can_direct_inline(GGUF_PLE_KEY) {
             return Ok(None);
@@ -1067,7 +1170,7 @@ impl Decoder {
             let handle = if total <= 512 {
                 let mut stack_rows = [0usize; 512];
                 let mut len = 0usize;
-                self.emit_ple_hash_ids_after(layer, &self.history, tokens, |id| {
+                self.emit_ple_hash_ids_after(layer, history_tail, tokens, |id| {
                     stack_rows[len] = id as usize;
                     len += 1;
                 })?;
@@ -1075,7 +1178,7 @@ impl Decoder {
                     .begin_async_ple_lookup(GGUF_PLE_KEY, &stack_rows[..len])?
             } else {
                 let mut rows = Vec::with_capacity(total);
-                self.emit_ple_hash_ids_after(layer, &self.history, tokens, |id| {
+                self.emit_ple_hash_ids_after(layer, history_tail, tokens, |id| {
                     rows.push(id as usize);
                 })?;
                 self.weights.begin_async_ple_lookup(GGUF_PLE_KEY, &rows)?
@@ -1092,57 +1195,153 @@ impl Decoder {
         Ok((!entries.is_empty()).then_some(PendingPleBatch { entries }))
     }
 
-    fn begin_async_safe_ple_prefill(
+    /// Consume a cross-chunk prefetched [`PrefetchedChunkPle`] in O(1) when its
+    /// `(history_tail, tokens)` match the current sequence frontier and cover
+    /// `ple_layers`; otherwise drop any stale prefetched batch cleanly and fall
+    /// through to [`Self::begin_async_ple_prefill_after`].
+    pub(super) fn take_or_begin_async_ple_prefill(
         &mut self,
         ple_layers: &[usize],
+        tokens: &[u32],
+    ) -> Result<Option<PendingPleBatch>> {
+        if ple_layers.is_empty() || tokens.is_empty() {
+            return Ok(None);
+        }
+        let need = self.config.ngram_size.saturating_sub(1);
+        let tail = HistoryTail::from_slice(&self.history, need);
+        if let Some(prefetched) = self.next_chunk_ple.take() {
+            let matches_context = prefetched.history_tail.as_slice() == tail.as_slice()
+                && prefetched.tokens.as_slice() == tokens;
+            let covers_all = matches_context
+                && ple_layers
+                    .iter()
+                    .all(|&layer| prefetched.batch.has_layer(layer));
+            if covers_all {
+                let (taken, remaining) = prefetched.batch.take_layers(ple_layers);
+                if !remaining.is_empty() {
+                    self.next_chunk_ple = Some(PrefetchedChunkPle {
+                        history_tail: prefetched.history_tail,
+                        tokens: prefetched.tokens,
+                        batch: remaining,
+                    });
+                }
+                return Ok(Some(taken));
+            }
+            // Stale entry is dropped here, aborting its in-flight handle cleanly.
+        }
+        self.begin_async_ple_prefill_after(ple_layers, tail.as_slice(), tokens)
+    }
+
+    /// Arm cross-chunk background `SafePlePool` decoding for `next` (following
+    /// `self.history ++ current_tokens`) so Chunk `N+1` decodes on CPU while
+    /// Chunk `N` executes its remaining GPU layers.
+    pub(super) fn arm_next_chunk_safe_ple(
+        &mut self,
+        current_tokens: &[u32],
+        next: &[u32],
+    ) -> Result<()> {
+        // Single-token chunks route to `decode_token` and never consume `next_chunk_ple`.
+        if next.len() <= 1 || self.gguf() || !self.can_async_safe_ple() {
+            return Ok(());
+        }
+        let layers = self.config.num_hidden_layers;
+        let mut ple_layers: Vec<usize> = self
+            .config
+            .ple_layer_ids
+            .iter()
+            .filter_map(|&l| l.checked_sub(1))
+            .filter(|&l| l > 0 && l < layers && self.ple_meta_for(l).is_some())
+            .collect();
+        if ple_layers.is_empty() {
+            return Ok(());
+        }
+        ple_layers.sort_unstable();
+        ple_layers.dedup();
+        // Cap speculative cross-chunk PLE output buffers to 64 MiB (covers
+        // single-PLE models like Qwen4-35B at 4K tokens ~16-20 MiB completely,
+        // while keeping multi-PLE checkpoints bounded within prefill scratch).
+        const MAX_NEXT_CHUNK_SAFE_PLE_BYTES: usize = 64 * 1024 * 1024;
+        let layer_bytes = next
+            .len()
+            .saturating_mul(self.config.ple_embed_dim)
+            .saturating_mul(std::mem::size_of::<u16>());
+        let max_layers = MAX_NEXT_CHUNK_SAFE_PLE_BYTES
+            .checked_div(layer_bytes)
+            .unwrap_or(0);
+        ple_layers.truncate(max_layers);
+        if ple_layers.is_empty() {
+            return Ok(());
+        }
+        let need = self.config.ngram_size.saturating_sub(1);
+        let next_tail = HistoryTail::from_concat(&self.history, current_tokens, need);
+        self.next_chunk_ple = None;
+        if let Some(batch) =
+            self.begin_async_ple_prefill_after(&ple_layers, next_tail.as_slice(), next)?
+        {
+            self.next_chunk_ple = Some(PrefetchedChunkPle {
+                history_tail: next_tail,
+                tokens: next.to_vec(),
+                batch,
+            });
+        }
+        Ok(())
+    }
+
+    fn begin_async_safe_ple_prefill_after(
+        &mut self,
+        ple_layers: &[usize],
+        history_tail: &[u32],
         tokens: &[u32],
     ) -> Result<Option<PendingPleBatch>> {
         if !self.can_async_safe_ple() {
             return Ok(None);
         }
+        let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
+        let total_rows = tokens.len().saturating_mul(per_tok);
+        if total_rows == 0 {
+            return Ok(None);
+        }
         let mut entries = Vec::with_capacity(ple_layers.len());
         for &layer in ple_layers {
-            if self.ple_meta_for(layer).is_none() {
+            let Some(meta) = self.ple_meta_for(layer) else {
+                continue;
+            };
+            if meta.shards.as_deref().is_none_or(<[_]>::is_empty) {
                 continue;
             }
-            let ids = self.ple_hash_ids(layer, tokens)?;
-            if ids.is_empty() {
+            let mut plan: Vec<(u16, u32)> = Vec::with_capacity(total_rows);
+            let mut out_of_vocab = false;
+            let mut plan_overflow = false;
+            self.emit_ple_hash_ids_after(layer, history_tail, tokens, |id| {
+                if out_of_vocab || plan_overflow {
+                    return;
+                }
+                if let Some((shard_idx, local)) = meta.resolve_shard(id) {
+                    if let (Ok(s), Ok(r)) = (u16::try_from(shard_idx), u32::try_from(local)) {
+                        plan.push((s, r));
+                    } else {
+                        plan_overflow = true;
+                    }
+                } else {
+                    out_of_vocab = true;
+                }
+            })?;
+            if out_of_vocab {
+                return Err(Error::from_reason("PLE row outside checkpoint vocabulary"));
+            }
+            if plan_overflow || plan.is_empty() {
                 continue;
             }
             let Some(shards) = self
                 .ple_meta
                 .get(layer)
                 .and_then(Option::as_ref)
-                .and_then(|meta| meta.shards.as_deref())
+                .and_then(|m| m.shards.as_deref())
             else {
                 continue;
             };
-            let mut by_shard: Vec<Vec<(usize, usize)>> = vec![Vec::new(); shards.len()];
-            for (position, &id) in ids.iter().enumerate() {
-                let mut local = id as usize;
-                let mut found = false;
-                for (shard_idx, (_, count)) in shards.iter().enumerate() {
-                    if local < *count {
-                        by_shard[shard_idx].push((position, local));
-                        found = true;
-                        break;
-                    }
-                    local -= *count;
-                }
-                if !found {
-                    return Err(Error::from_reason("PLE row outside checkpoint vocabulary"));
-                }
-            }
-            let shard_reqs: Vec<(&str, &[(usize, usize)])> = shards
-                .iter()
-                .zip(by_shard.iter())
-                .filter(|(_, pairs)| !pairs.is_empty())
-                .map(|((name, _), pairs)| (name.as_str(), pairs.as_slice()))
-                .collect();
-            if let Some(handle) = self
-                .weights
-                .begin_async_sharded_ple_lookup(&shard_reqs, ids.len())?
-            {
+            let shard_names: Vec<&str> = shards.iter().map(|(name, _)| name.as_str()).collect();
+            if let Some(handle) = self.weights.begin_async_safe_ple_plan(&shard_names, plan)? {
                 entries.push(PendingPleEntry {
                     layer,
                     window: 0,
@@ -1340,37 +1539,31 @@ impl Decoder {
         }
         let in_mtp = self.in_mtp();
         let loaded_shards;
-        let shards: &[(String, usize)] = if !in_mtp
-            && let Some(Some(meta)) = self.ple_meta.get(i)
-            && let Some(s) = meta.shards.as_deref()
-        {
-            s
-        } else {
-            let p = format!("layers.{i}.ple");
-            loaded_shards = (0..self.config.split_ngram_parts)
-                .map(|shard| {
-                    let key = format!("{p}.ple_embedding.ngram_embedding.shard_{shard}.weight");
-                    let count = self.weights.descriptor(&key)?.rows()?;
-                    Ok((key, count))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            &loaded_shards
-        };
+        let loaded_ends;
+        let (shards, shard_ends, uniform_shard_rows): (&[(String, usize)], &[u64], Option<u64>) =
+            if !in_mtp
+                && let Some(Some(meta)) = self.ple_meta.get(i)
+                && let Some(s) = meta.shards.as_deref()
+            {
+                (s, &meta.shard_ends, meta.uniform_shard_rows)
+            } else {
+                let p = format!("layers.{i}.ple");
+                loaded_shards = (0..self.config.split_ngram_parts)
+                    .map(|shard| {
+                        let key = format!("{p}.ple_embedding.ngram_embedding.shard_{shard}.weight");
+                        let count = self.weights.descriptor(&key)?.rows()?;
+                        Ok((key, count))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let (ends, uniform) = compute_shard_bounds(&loaded_shards);
+                loaded_ends = ends;
+                (&loaded_shards, &loaded_ends, uniform)
+            };
         let mut by_shard: Vec<Vec<(usize, usize)>> = vec![Vec::new(); shards.len()];
         for (position, &id) in ids.iter().enumerate() {
-            let mut local = id as usize;
-            let mut found = false;
-            for (shard_idx, (_, count)) in shards.iter().enumerate() {
-                if local < *count {
-                    by_shard[shard_idx].push((position, local));
-                    found = true;
-                    break;
-                }
-                local -= *count;
-            }
-            if !found {
-                return Err(Error::from_reason("PLE row outside checkpoint vocabulary"));
-            }
+            let (shard_idx, local) = resolve_shard_id(shard_ends, uniform_shard_rows, id)
+                .ok_or_else(|| Error::from_reason("PLE row outside checkpoint vocabulary"))?;
+            by_shard[shard_idx].push((position, local));
         }
         let shard_reqs: Vec<(&str, &[(usize, usize)])> = shards
             .iter()

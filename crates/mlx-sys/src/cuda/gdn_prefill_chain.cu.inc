@@ -624,9 +624,31 @@ struct alignas(16) Tile16 {
     *reinterpret_cast<__half2*>(data + index(r, c)) = __float22half2_rn(x);
   }
 
+  // Store 2 consecutive __half elements (pre-packed __half2) at (r, c), c % 2 == 0.
+  __device__ __forceinline__ void store2_h2(int r, int c, __half2 x) {
+    *reinterpret_cast<__half2*>(data + index(r, c)) = x;
+  }
+
+  // Load 2 consecutive __half elements at (r, c) where c % 2 == 0.
+  __device__ __forceinline__ __half2 load2_h2(int r, int c) const {
+    return *reinterpret_cast<const __half2*>(data + index(r, c));
+  }
+
   // Store 4 consecutive 16-bit elements at (r, c) where c % 4 == 0.
   __device__ __forceinline__ void store4(int r, int c, uint2 x) {
     *reinterpret_cast<uint2*>(data + index(r, c)) = x;
+  }
+
+  // Store 8 consecutive 16-bit elements at (r, c) where c % 8 == 0.
+  // swizzle_pair operates at 16-byte granularity, so index(r, c) is 16B-aligned
+  // and contiguous for all 8 elements.
+  __device__ __forceinline__ void store8(int r, int c, uint4 x) {
+    *reinterpret_cast<uint4*>(data + index(r, c)) = x;
+  }
+
+  // Load 8 consecutive 16-bit elements at (r, c) where c % 8 == 0.
+  __device__ __forceinline__ uint4 load8(int r, int c) const {
+    return *reinterpret_cast<const uint4*>(data + index(r, c));
   }
 };
 
@@ -826,7 +848,11 @@ __device__ __forceinline__ void product_f16(
 }
 
 struct alignas(128) SharedStage1 {
-  Tile16<nv_bfloat16, BT, D> kv;     // 16,384 B (holds K, then V)
+  union {
+    Tile16<nv_bfloat16, BT, D> kv;     // 16,384 B (holds K, then V)
+    Tile16<__half, BT, D> w_tile;      // 16,384 B (staged W for coalesced uint4 flush)
+    Tile16<__half, BT, V> u_tiles[4];  // 16,384 B (staged v-tile-major U for uint4 flush)
+  } buf;                               // 16,384 B
   union {
     float lower[BT * BT];            // 16,384 B (strictly lower A in FP32)
     MatrixHiLo<BT, BT> m_hilo;       // 16,384 B (M^W, then M^U in bf16 hi+lo)
@@ -842,15 +868,19 @@ struct alignas(128) SharedStage1 {
 static_assert(sizeof(SharedStage1) <= 48 * 1024, "Stage 1 SMEM <= 48 KB");
 
 struct alignas(128) SharedStage2 {
-  Tile16<__half, D, V> s_S;          //  8,192 B
+  union {
+    Tile16<__half, D, V> s_S;        //  8,192 B (quantized state S)
+    Tile16<__half, BT, V> o_stage;   //  4,096 B (staged o_inter after Q @ S)
+  } sv;                              //  8,192 B
   Tile16<__half, BT, D> x_tile;      // 16,384 B (W, then Q, then K_suf)
-  Tile16<__half, BT, V> s_u_corr;    //  4,096 B
+  Tile16<__half, BT, V> s_u_corr;    //  4,096 B (U loaded via cp.async, then col-scaled u_corr)
   float s_max[8][V];                 //  1,024 B
   float pref[BT];                    //    256 B
   float log_g[BT];                   //    256 B
   float w_scale[BT];                 //    256 B (W row scale, then Q row scale)
   float u_scale[BT];                 //    256 B
   float s_col_scale[V];              //    128 B
+  float s_col_inv_scale[V];          //    128 B
   float uc_col_scale[V];             //    128 B
   unsigned long long zmask;          //      8 B
   int extreme;                       //      4 B
@@ -875,7 +905,6 @@ struct alignas(128) SharedStage3 {
   float p_scale[BT];                 //    256 B
   float p_half_max[2][BT];           //    512 B
   float u_col_scale[D];              //    512 B
-  float u_row_scale[4][BT];          //  1,024 B
   float o_row_scale[4][BT];          //  1,024 B
   float ws[D];                       //    512 B
   unsigned long long zmask;          //      8 B
@@ -909,6 +938,9 @@ __global__ __launch_bounds__(256, 2) void mlx_gdn_fla_prep_wu_cuda_kernel(
 
   const int lane = threadIdx.x;
   const int warp = threadIdx.y;
+  const int tid = warp * 32 + lane;
+  const int half_w = lane >> 4;
+  const int c8 = lane & 15;
   const int cidx = static_cast<int>(blockIdx.x);
   const int head = static_cast<int>(blockIdx.y);
   const int b = static_cast<int>(blockIdx.z);
@@ -922,34 +954,38 @@ __global__ __launch_bounds__(256, 2) void mlx_gdn_fla_prep_wu_cuda_kernel(
   const size_t gb_off = static_cast<size_t>(b) * W * hv;
   const float* g_b = g + gb_off;
 
-  __half* w_head = w_buf + bh * W * D;
+  const size_t meta_idx = bh * num_chunks + cidx;
+  __half* w_chunk = w_buf + meta_idx * (BT * D);
   float* wsc_head = w_scale + bh * W;
-  __half* u_head = u_buf + bh * W * D;
+  __half* u_chunk = u_buf + meta_idx * (BT * D);
   float* usc_head = u_scale + bh * 4 * W;
   float* gcum_head = g_cum_out + bh * W;
   float* lgg_head = log_g_out + bh * W;
-  const size_t meta_idx = bh * num_chunks + cidx;
 
-  // 1A. Load K[t0..t0+valid, 0..127] into s.kv and compute per-row max(|K|).
+  // 1A. Load K[t0..t0+valid, 0..127] via 16B uint4 into s.buf.kv and compute per-row max(|K|).
 #pragma unroll
-  for (int j = 0; j < BT / WARPS; ++j) {
-    const int r = warp + j * WARPS;
-    uint2 k4 = make_uint2(0u, 0u);
+  for (int j = 0; j < 4; ++j) {
+    const int r = (warp * 2 + half_w) + j * 16;
+    uint4 k8 = make_uint4(0u, 0u, 0u, 0u);
     float rm = 0.0f;
     if (r < valid) {
       const size_t off =
-          (static_cast<size_t>(t0 + r) * hk + key_head) * D + 4 * lane;
-      k4 = *reinterpret_cast<const uint2*>(k_b + off);
-      const float4 kf = gdn_pf::widen_bf16x4(k4);
-      rm = fmaxf(fmaxf(fabsf(kf.x), fabsf(kf.y)),
-                 fmaxf(fabsf(kf.z), fabsf(kf.w)));
+          (static_cast<size_t>(t0 + r) * hk + key_head) * D + 8 * c8;
+      k8 = *reinterpret_cast<const uint4*>(k_b + off);
+      const float4 kf0 = gdn_pf::widen_bf16x4(make_uint2(k8.x, k8.y));
+      const float4 kf1 = gdn_pf::widen_bf16x4(make_uint2(k8.z, k8.w));
+      const float rm0 = fmaxf(fmaxf(fabsf(kf0.x), fabsf(kf0.y)),
+                              fmaxf(fabsf(kf0.z), fabsf(kf0.w)));
+      const float rm1 = fmaxf(fmaxf(fabsf(kf1.x), fabsf(kf1.y)),
+                              fmaxf(fabsf(kf1.z), fabsf(kf1.w)));
+      rm = fmaxf(rm0, rm1);
     }
-    s.kv.store4(r, 4 * lane, k4);
+    s.buf.kv.store8(r, 8 * c8, k8);
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
+    for (int off = 8; off > 0; off >>= 1) {
       rm = fmaxf(rm, __shfl_xor_sync(0xffffffffu, rm, off));
     }
-    if (lane == 0) {
+    if (c8 == 0) {
       s.k_row_max[r] = rm;
     }
   }
@@ -1063,7 +1099,7 @@ __global__ __launch_bounds__(256, 2) void mlx_gdn_fla_prep_wu_cuda_kernel(
   for (int j = 0; j < 4; ++j) {
     const int c = c0_64 + j * 8;
     Acc acc = {};
-    product_bf16<D, false, false>(acc, s.kv, s.kv, r0, c);
+    product_bf16<D, false, false>(acc, s.buf.kv, s.buf.kv, r0, c);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const int rr = r0 + acc_row(i);
@@ -1111,7 +1147,7 @@ __global__ __launch_bounds__(256, 2) void mlx_gdn_fla_prep_wu_cuda_kernel(
   }
   __syncthreads();
 
-  // 1G. W = M^W @ K (64x64 @ 64x128) -> row-scaled f16 in w_buf + w_scale.
+  // 1G. W = M^W @ K (64x64 @ 64x128) -> stage in dead s.buf.w_tile, flush coalesced uint4 to w_chunk.
   const int c0_128 = ch * 64;
   const int row_lo = r0 + acc_row(0);
   const int row_hi = r0 + acc_row(2);
@@ -1122,7 +1158,7 @@ __global__ __launch_bounds__(256, 2) void mlx_gdn_fla_prep_wu_cuda_kernel(
   for (int j = 0; j < 8; ++j) {
     w_acc[j] = {};
     product_hilo_bf16<BT, false, true>(
-        w_acc[j], s.mat.m_hilo, s.kv, r0, c0_128 + j * 8);
+        w_acc[j], s.mat.m_hilo, s.buf.kv, r0, c0_128 + j * 8);
     rmax0 = fmaxf(rmax0, fmaxf(fabsf(w_acc[j].x[0]), fabsf(w_acc[j].x[1])));
     rmax1 = fmaxf(rmax1, fmaxf(fabsf(w_acc[j].x[2]), fabsf(w_acc[j].x[3])));
   }
@@ -1145,38 +1181,49 @@ __global__ __launch_bounds__(256, 2) void mlx_gdn_fla_prep_wu_cuda_kernel(
       if (row_hi < valid) wsc_head[t0 + row_hi] = sc1;
     }
     const int ac0 = acc_col(0);
+    const __half2 zero2 = __float2half2_rn(0.0f);
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
       const int col = c0_128 + j * 8 + ac0;
-      if (row_lo < valid) {
-        *reinterpret_cast<__half2*>(
-            w_head + static_cast<size_t>(t0 + row_lo) * D + col) =
-            __float22half2_rn(make_float2(
-                clamp_f16_range(w_acc[j].x[0] * inv0),
-                clamp_f16_range(w_acc[j].x[1] * inv0)));
-      }
-      if (row_hi < valid) {
-        *reinterpret_cast<__half2*>(
-            w_head + static_cast<size_t>(t0 + row_hi) * D + col) =
-            __float22half2_rn(make_float2(
-                clamp_f16_range(w_acc[j].x[2] * inv1),
-                clamp_f16_range(w_acc[j].x[3] * inv1)));
-      }
+      s.buf.w_tile.store2_h2(
+          row_lo, col,
+          (row_lo < valid) ? __float22half2_rn(make_float2(
+                                 clamp_f16_range(w_acc[j].x[0] * inv0),
+                                 clamp_f16_range(w_acc[j].x[1] * inv0)))
+                           : zero2);
+      s.buf.w_tile.store2_h2(
+          row_hi, col,
+          (row_hi < valid) ? __float22half2_rn(make_float2(
+                                 clamp_f16_range(w_acc[j].x[2] * inv1),
+                                 clamp_f16_range(w_acc[j].x[3] * inv1)))
+                           : zero2);
     }
   }
+  __syncthreads();
 
-  // 1H. Load V into s.kv and materialize M^U = M * diag(beta) in bf16 hi+lo.
 #pragma unroll
-  for (int j = 0; j < BT / WARPS; ++j) {
-    const int r = warp + j * WARPS;
-    uint2 v4 = make_uint2(0u, 0u);
-    if (r < valid) {
-      const size_t off =
-          (static_cast<size_t>(t0 + r) * hv + head) * D + 4 * lane;
-      v4 = *reinterpret_cast<const uint2*>(v_b + off);
-    }
-    s.kv.store4(r, 4 * lane, v4);
+  for (int it = 0; it < 4; ++it) {
+    const int idx = tid + it * 256;
+    const int r = idx >> 4;
+    const int c8_w = idx & 15;
+    reinterpret_cast<uint4*>(w_chunk)[idx] = s.buf.w_tile.load8(r, 8 * c8_w);
   }
+  __syncthreads();
+
+  // 1H. cp.async V into s.buf.kv overlapped with materializing M^U = M * diag(beta).
+#pragma unroll
+  for (int it = 0; it < 4; ++it) {
+    const int idx = tid + it * 256;
+    const int r = idx >> 4;
+    const int c8_v = idx & 15;
+    const bool in_bounds = (r < valid);
+    const size_t off =
+        (static_cast<size_t>(t0 + (in_bounds ? r : 0)) * hv + head) * D + 8 * c8_v;
+    ptx_cp_async16_cg_zfill(
+        &s.buf.kv.data[Tile16<nv_bfloat16, BT, D>::index(r, 8 * c8_v)],
+        v_b + off, in_bounds);
+  }
+  ptx_cp_commit();
   const float gu0 = (col0 < valid) ? s.beta[col0] : 0.0f;
   const float gu1 = (col1 < valid) ? s.beta[col1] : 0.0f;
 #pragma unroll
@@ -1185,10 +1232,15 @@ __global__ __launch_bounds__(256, 2) void mlx_gdn_fla_prep_wu_cuda_kernel(
     s.mat.m_hilo.store(row, col0, (row < valid && col0 <= row) ? (m0[r] * gu0) : 0.0f);
     s.mat.m_hilo.store(row, col1, (row < valid && col1 <= row) ? (m1[r] * gu1) : 0.0f);
   }
+  ptx_cp_wait<0>();
   __syncthreads();
 
-  // 1I. U = M^U @ V (64x64 @ 64x128) -> per-V-tile row-scaled f16 (warp-local!).
+  // 1I. U = M^U @ V (64x64 @ 64x128) -> stage all 4 v-tiles in dead s.buf.u_tiles,
+  //     flush coalesced uint4 to v-tile-major u_chunk.
   const int ac0 = acc_col(0);
+  const __half2 zero2 = __float2half2_rn(0.0f);
+  __half2 u_lo_q[2][4];
+  __half2 u_hi_q[2][4];
 #pragma unroll
   for (int vt_loc = 0; vt_loc < 2; ++vt_loc) {
     const int v_tile = ch * 2 + vt_loc;
@@ -1200,7 +1252,7 @@ __global__ __launch_bounds__(256, 2) void mlx_gdn_fla_prep_wu_cuda_kernel(
     for (int j = 0; j < 4; ++j) {
       u_acc[j] = {};
       product_hilo_bf16<BT, false, true>(
-          u_acc[j], s.mat.m_hilo, s.kv, r0, vc0 + j * 8);
+          u_acc[j], s.mat.m_hilo, s.buf.kv, r0, vc0 + j * 8);
       um0 = fmaxf(um0, fmaxf(fabsf(u_acc[j].x[0]), fabsf(u_acc[j].x[1])));
       um1 = fmaxf(um1, fmaxf(fabsf(u_acc[j].x[2]), fabsf(u_acc[j].x[3])));
     }
@@ -1217,21 +1269,40 @@ __global__ __launch_bounds__(256, 2) void mlx_gdn_fla_prep_wu_cuda_kernel(
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const int col = vc0 + j * 8 + ac0;
-      if (row_lo < valid) {
-        *reinterpret_cast<__half2*>(
-            u_head + static_cast<size_t>(t0 + row_lo) * D + col) =
-            __float22half2_rn(make_float2(
+      u_lo_q[vt_loc][j] = (row_lo < valid)
+          ? __float22half2_rn(make_float2(
                 clamp_f16_range(u_acc[j].x[0] * inv0),
-                clamp_f16_range(u_acc[j].x[1] * inv0)));
-      }
-      if (row_hi < valid) {
-        *reinterpret_cast<__half2*>(
-            u_head + static_cast<size_t>(t0 + row_hi) * D + col) =
-            __float22half2_rn(make_float2(
+                clamp_f16_range(u_acc[j].x[1] * inv0)))
+          : zero2;
+      u_hi_q[vt_loc][j] = (row_hi < valid)
+          ? __float22half2_rn(make_float2(
                 clamp_f16_range(u_acc[j].x[2] * inv1),
-                clamp_f16_range(u_acc[j].x[3] * inv1)));
-      }
+                clamp_f16_range(u_acc[j].x[3] * inv1)))
+          : zero2;
+    }
+  }
+  __syncthreads();
+
+#pragma unroll
+  for (int vt_loc = 0; vt_loc < 2; ++vt_loc) {
+    const int v_tile = ch * 2 + vt_loc;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int vc = j * 8 + ac0;
+      s.buf.u_tiles[v_tile].store2_h2(row_lo, vc, u_lo_q[vt_loc][j]);
+      s.buf.u_tiles[v_tile].store2_h2(row_hi, vc, u_hi_q[vt_loc][j]);
+    }
+  }
+  __syncthreads();
+
+  {
+    const int r = tid >> 2;
+    const int c8_u = tid & 3;
+#pragma unroll
+    for (int vt = 0; vt < 4; ++vt) {
+      reinterpret_cast<uint4*>(
+          u_chunk + static_cast<size_t>(vt) * (BT * V))[tid] =
+          s.buf.u_tiles[vt].load8(r, 8 * c8_u);
     }
   }
 }
@@ -1249,7 +1320,8 @@ __global__ __launch_bounds__(256, 3) void mlx_gdn_fla_state_scan_cuda_kernel(
     const __half* __restrict__ w_buf,
     const float* __restrict__ w_scale,
     __half* __restrict__ u_buf,
-    float* __restrict__ u_scale,
+    const float* __restrict__ u_scale,
+    float* __restrict__ u_col_scale,
     __half* __restrict__ o_inter_buf,
     float* __restrict__ o_inter_scale,
     const float* __restrict__ g_cum,
@@ -1266,6 +1338,8 @@ __global__ __launch_bounds__(256, 3) void mlx_gdn_fla_state_scan_cuda_kernel(
   const int lane = threadIdx.x;
   const int warp = threadIdx.y;
   const int tid = warp * 32 + lane;
+  const int half_w = lane >> 4;
+  const int c8 = lane & 15;
   const int v_tile = static_cast<int>(blockIdx.x);
   const int v0 = v_tile * V;
   const int head = static_cast<int>(blockIdx.y);
@@ -1276,11 +1350,8 @@ __global__ __launch_bounds__(256, 3) void mlx_gdn_fla_state_scan_cuda_kernel(
   const nv_bfloat16* q_b = q + static_cast<size_t>(b) * W * hk * D;
   const nv_bfloat16* k_b = k + static_cast<size_t>(b) * W * hk * D;
   const size_t soff = bh * D * D;
-  const __half* w_head = w_buf + bh * W * D;
   const float* wsc_head = w_scale + bh * W;
-  __half* u_head = u_buf + bh * W * D;
-  float* usc_vt = u_scale + (bh * 4 + v_tile) * W;
-  __half* oi_head = o_inter_buf + bh * W * D;
+  const float* usc_vt = u_scale + (bh * 4 + v_tile) * W;
   float* oisc_vt = o_inter_scale + (bh * 4 + v_tile) * W;
   const float* gcum_head = g_cum + bh * W;
   const float* lgg_head = log_g + bh * W;
@@ -1346,44 +1417,59 @@ __global__ __launch_bounds__(256, 3) void mlx_gdn_fla_state_scan_cuda_kernel(
     const int t0 = cidx * BT;
     const int valid = min(BT, W - t0);
     const size_t meta_idx = meta_base + cidx;
+    const __half* w_chunk = w_buf + meta_idx * (BT * D);
+    __half* u_vt = u_buf + meta_idx * (BT * D) + static_cast<size_t>(v_tile) * (BT * V);
+    __half* oi_vt = o_inter_buf + meta_idx * (BT * D) + static_cast<size_t>(v_tile) * (BT * V);
+    float* ucs_vt = u_col_scale + meta_idx * D + v_tile * V;
 
-    // Phase 1 Prep: quantize S_reg -> s_S (per-column FP16), load W -> x_tile, load meta.
+    // Phase 1 Prep: issue 16B cp.async for W (16 KiB -> x_tile) and v-tile U (4 KiB -> s_u_corr)
+    // overlapped with warp-0 scale compute, S_reg -> s_S quantization, and metadata loads.
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+      const int idx = tid + it * 256;
+      const int r = idx >> 4;
+      const int c8_w = idx & 15;
+      ptx_cp_async16_cg(
+          &s.x_tile.data[Tile16<__half, BT, D>::index(r, 8 * c8_w)],
+          reinterpret_cast<const uint4*>(w_chunk) + idx);
+    }
+    {
+      const int r = tid >> 2;
+      const int c8_u = tid & 3;
+      ptx_cp_async16_cg(
+          &s.s_u_corr.data[Tile16<__half, BT, V>::index(r, 8 * c8_u)],
+          reinterpret_cast<const uint4*>(u_vt) + tid);
+    }
+    ptx_cp_commit();
+
+    if (warp == 0) {
+      float cm = 0.0f;
+#pragma unroll
+      for (int k_w = 0; k_w < 8; ++k_w) {
+        cm = fmaxf(cm, s.s_max[k_w][lane]);
+      }
+      float sc, inv;
+      make_f16_scale(cm, sc, inv);
+      s.s_col_scale[lane] = sc;
+      s.s_col_inv_scale[lane] = inv;
+    }
+    __syncthreads();
+
     {
       const int dk_lo = dk_r0 + acc_row(0);
       const int dk_hi = dk_r0 + acc_row(2);
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const int col = j * 8 + ac0;
-        float cm0 = 0.0f, cm1 = 0.0f;
-#pragma unroll
-        for (int k_w = 0; k_w < 8; ++k_w) {
-          cm0 = fmaxf(cm0, s.s_max[k_w][col]);
-          cm1 = fmaxf(cm1, s.s_max[k_w][col + 1]);
-        }
-        float sc0, inv0, sc1, inv1;
-        make_f16_scale(cm0, sc0, inv0);
-        make_f16_scale(cm1, sc1, inv1);
-        if (warp == 0 && lane < 4) {
-          s.s_col_scale[col] = sc0;
-          s.s_col_scale[col + 1] = sc1;
-        }
-        s.s_S.store2_f2(dk_lo, col, make_float2(
+        const float inv0 = s.s_col_inv_scale[col];
+        const float inv1 = s.s_col_inv_scale[col + 1];
+        s.sv.s_S.store2_f2(dk_lo, col, make_float2(
             clamp_f16_range(s_reg[j].x[0] * inv0),
             clamp_f16_range(s_reg[j].x[1] * inv1)));
-        s.s_S.store2_f2(dk_hi, col, make_float2(
+        s.sv.s_S.store2_f2(dk_hi, col, make_float2(
             clamp_f16_range(s_reg[j].x[2] * inv0),
             clamp_f16_range(s_reg[j].x[3] * inv1)));
       }
-    }
-#pragma unroll
-    for (int j = 0; j < BT / WARPS; ++j) {
-      const int r = warp + j * WARPS;
-      uint2 w4 = make_uint2(0u, 0u);
-      if (r < valid) {
-        w4 = *reinterpret_cast<const uint2*>(
-            w_head + static_cast<size_t>(t0 + r) * D + 4 * lane);
-      }
-      s.x_tile.store4(r, 4 * lane, w4);
     }
     if (tid < BT) {
       s.pref[tid] = (tid < valid) ? gcum_head[t0 + tid] : 0.0f;
@@ -1396,11 +1482,11 @@ __global__ __launch_bounds__(256, 3) void mlx_gdn_fla_state_scan_cuda_kernel(
       s.extreme = static_cast<int>(chunk_flags[meta_idx]);
       s.k_suf_scale = chunk_k_scale[meta_idx];
     }
+    ptx_cp_wait<0>();
     __syncthreads();
 
-    // Phase 1 Compute: u_corr = U - W @ S.
+    // Phase 1 Compute: u_corr = U (from SMEM s_u_corr) - W @ S; column-max only.
     Acc uc[2];
-    float rm0 = 0.0f, rm1 = 0.0f;
     const float wsc_lo = s.w_scale[row_lo];
     const float wsc_hi = s.w_scale[row_hi];
     const float usc_lo = s.u_scale[row_lo];
@@ -1410,12 +1496,11 @@ __global__ __launch_bounds__(256, 3) void mlx_gdn_fla_state_scan_cuda_kernel(
       const int c = c0 + j * 8;
       const int col = c + ac0;
       Acc ws = {};
-      product_f16<D, false, true>(ws, s.x_tile, s.s_S, r0, c);
+      product_f16<D, false, true>(ws, s.x_tile, s.sv.s_S, r0, c);
       const float sc0 = s.s_col_scale[col];
       const float sc1 = s.s_col_scale[col + 1];
       if (row_lo < valid) {
-        const float2 uf = __half22float2(*reinterpret_cast<const __half2*>(
-            u_head + static_cast<size_t>(t0 + row_lo) * D + v0 + col));
+        const float2 uf = __half22float2(s.s_u_corr.load2_h2(row_lo, col));
         uc[j].x[0] = uf.x * usc_lo - ws.x[0] * wsc_lo * sc0;
         uc[j].x[1] = uf.y * usc_lo - ws.x[1] * wsc_lo * sc1;
       } else {
@@ -1423,16 +1508,13 @@ __global__ __launch_bounds__(256, 3) void mlx_gdn_fla_state_scan_cuda_kernel(
         uc[j].x[1] = 0.0f;
       }
       if (row_hi < valid) {
-        const float2 uf = __half22float2(*reinterpret_cast<const __half2*>(
-            u_head + static_cast<size_t>(t0 + row_hi) * D + v0 + col));
+        const float2 uf = __half22float2(s.s_u_corr.load2_h2(row_hi, col));
         uc[j].x[2] = uf.x * usc_hi - ws.x[2] * wsc_hi * sc0;
         uc[j].x[3] = uf.y * usc_hi - ws.x[3] * wsc_hi * sc1;
       } else {
         uc[j].x[2] = 0.0f;
         uc[j].x[3] = 0.0f;
       }
-      rm0 = fmaxf(rm0, fmaxf(fabsf(uc[j].x[0]), fabsf(uc[j].x[1])));
-      rm1 = fmaxf(rm1, fmaxf(fabsf(uc[j].x[2]), fabsf(uc[j].x[3])));
       float cm0 = fmaxf(fabsf(uc[j].x[0]), fabsf(uc[j].x[2]));
       float cm1 = fmaxf(fabsf(uc[j].x[1]), fabsf(uc[j].x[3]));
       cm0 = fmaxf(cm0, __shfl_xor_sync(0xffffffffu, cm0, 4));
@@ -1442,55 +1524,22 @@ __global__ __launch_bounds__(256, 3) void mlx_gdn_fla_state_scan_cuda_kernel(
       cm1 = fmaxf(cm1, __shfl_xor_sync(0xffffffffu, cm1, 8));
       cm1 = fmaxf(cm1, __shfl_xor_sync(0xffffffffu, cm1, 16));
       if (lane < 4) {
-        s.s_max[4 + rb][col] = cm0;
-        s.s_max[4 + rb][col + 1] = cm1;
+        s.s_max[rb][col] = cm0;
+        s.s_max[rb][col + 1] = cm1;
       }
-    }
-    rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 1));
-    rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 2));
-    rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 1));
-    rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 2));
-    if ((lane & 3) == 0) {
-      s.s_max[ch * 2 + (row_lo >> 5)][row_lo & 31] = rm0;
-      s.s_max[ch * 2 + (row_hi >> 5)][row_hi & 31] = rm1;
     }
     __syncthreads();
 )cuda"
 R"cuda(
-    // Phase 2 Prep: store u_corr globally + into s_u_corr, and load Q -> x_tile.
+    // Phase 2 Prep: write col-scaled u_corr into s_u_corr, and load Q via 16B uint4 -> x_tile.
     {
-      float rsc0, rinv0, rsc1, rinv1;
-      make_f16_scale(fmaxf(s.s_max[row_lo >> 5][row_lo & 31],
-                           s.s_max[2 + (row_lo >> 5)][row_lo & 31]),
-                     rsc0, rinv0);
-      make_f16_scale(fmaxf(s.s_max[row_hi >> 5][row_hi & 31],
-                           s.s_max[2 + (row_hi >> 5)][row_hi & 31]),
-                     rsc1, rinv1);
-      if (ch == 0 && (lane & 3) == 0) {
-        if (row_lo < valid) usc_vt[t0 + row_lo] = rsc0;
-        if (row_hi < valid) usc_vt[t0 + row_hi] = rsc1;
-      }
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
         const int col = c0 + j * 8 + ac0;
-        if (row_lo < valid) {
-          *reinterpret_cast<__half2*>(
-              u_head + static_cast<size_t>(t0 + row_lo) * D + v0 + col) =
-              __float22half2_rn(make_float2(
-                  clamp_f16_range(uc[j].x[0] * rinv0),
-                  clamp_f16_range(uc[j].x[1] * rinv0)));
-        }
-        if (row_hi < valid) {
-          *reinterpret_cast<__half2*>(
-              u_head + static_cast<size_t>(t0 + row_hi) * D + v0 + col) =
-              __float22half2_rn(make_float2(
-                  clamp_f16_range(uc[j].x[2] * rinv1),
-                  clamp_f16_range(uc[j].x[3] * rinv1)));
-        }
-        float cm0 = fmaxf(fmaxf(s.s_max[4][col], s.s_max[5][col]),
-                          fmaxf(s.s_max[6][col], s.s_max[7][col]));
-        float cm1 = fmaxf(fmaxf(s.s_max[4][col + 1], s.s_max[5][col + 1]),
-                          fmaxf(s.s_max[6][col + 1], s.s_max[7][col + 1]));
+        const float cm0 = fmaxf(fmaxf(s.s_max[0][col], s.s_max[1][col]),
+                                fmaxf(s.s_max[2][col], s.s_max[3][col]));
+        const float cm1 = fmaxf(fmaxf(s.s_max[0][col + 1], s.s_max[1][col + 1]),
+                                fmaxf(s.s_max[2][col + 1], s.s_max[3][col + 1]));
         float csc0, cinv0, csc1, cinv1;
         make_f16_scale(cm0, csc0, cinv0);
         make_f16_scale(cm1, csc1, cinv1);
@@ -1498,45 +1547,67 @@ R"cuda(
           s.uc_col_scale[col] = csc0;
           s.uc_col_scale[col + 1] = csc1;
         }
-        s.s_u_corr.store2_f2(row_lo, col, make_float2(
+        s.s_u_corr.store2_f2(row_lo, col, (row_lo < valid) ? make_float2(
             clamp_f16_range(uc[j].x[0] * cinv0),
-            clamp_f16_range(uc[j].x[1] * cinv1)));
-        s.s_u_corr.store2_f2(row_hi, col, make_float2(
+            clamp_f16_range(uc[j].x[1] * cinv1)) : make_float2(0.0f, 0.0f));
+        s.s_u_corr.store2_f2(row_hi, col, (row_hi < valid) ? make_float2(
             clamp_f16_range(uc[j].x[2] * cinv0),
-            clamp_f16_range(uc[j].x[3] * cinv1)));
+            clamp_f16_range(uc[j].x[3] * cinv1)) : make_float2(0.0f, 0.0f));
       }
     }
 #pragma unroll
-    for (int j = 0; j < BT / WARPS; ++j) {
-      const int r = warp + j * WARPS;
-      float4 qf = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int j = 0; j < 4; ++j) {
+      const int r = (warp * 2 + half_w) + j * 16;
+      float4 qf0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 qf1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
       float rm = 0.0f;
       if (r < valid) {
         const size_t off =
-            (static_cast<size_t>(t0 + r) * hk + key_head) * D + 4 * lane;
-        qf = gdn_pf::widen_bf16x4(*reinterpret_cast<const uint2*>(q_b + off));
-        rm = fmaxf(fmaxf(fabsf(qf.x), fabsf(qf.y)),
-                   fmaxf(fabsf(qf.z), fabsf(qf.w)));
+            (static_cast<size_t>(t0 + r) * hk + key_head) * D + 8 * c8;
+        const uint4 q8 = *reinterpret_cast<const uint4*>(q_b + off);
+        qf0 = gdn_pf::widen_bf16x4(make_uint2(q8.x, q8.y));
+        qf1 = gdn_pf::widen_bf16x4(make_uint2(q8.z, q8.w));
+        const float rm0 = fmaxf(fmaxf(fabsf(qf0.x), fabsf(qf0.y)),
+                                fmaxf(fabsf(qf0.z), fabsf(qf0.w)));
+        const float rm1 = fmaxf(fmaxf(fabsf(qf1.x), fabsf(qf1.y)),
+                                fmaxf(fabsf(qf1.z), fabsf(qf1.w)));
+        rm = fmaxf(rm0, rm1);
       }
 #pragma unroll
-      for (int off = 16; off > 0; off >>= 1) {
+      for (int off = 8; off > 0; off >>= 1) {
         rm = fmaxf(rm, __shfl_xor_sync(0xffffffffu, rm, off));
       }
       float qsc, qinv;
       make_f16_scale(rm, qsc, qinv);
-      if (lane == 0) {
+      if (c8 == 0) {
         s.w_scale[r] = qsc;
       }
       __half2 h0 = __float22half2_rn(make_float2(
-          clamp_f16_range(qf.x * qinv), clamp_f16_range(qf.y * qinv)));
+          clamp_f16_range(qf0.x * qinv), clamp_f16_range(qf0.y * qinv)));
       __half2 h1 = __float22half2_rn(make_float2(
-          clamp_f16_range(qf.z * qinv), clamp_f16_range(qf.w * qinv)));
-      uint2 packed;
+          clamp_f16_range(qf0.z * qinv), clamp_f16_range(qf0.w * qinv)));
+      __half2 h2 = __float22half2_rn(make_float2(
+          clamp_f16_range(qf1.x * qinv), clamp_f16_range(qf1.y * qinv)));
+      __half2 h3 = __float22half2_rn(make_float2(
+          clamp_f16_range(qf1.z * qinv), clamp_f16_range(qf1.w * qinv)));
+      uint4 packed;
       packed.x = *reinterpret_cast<unsigned int*>(&h0);
       packed.y = *reinterpret_cast<unsigned int*>(&h1);
-      s.x_tile.store4(r, 4 * lane, packed);
+      packed.z = *reinterpret_cast<unsigned int*>(&h2);
+      packed.w = *reinterpret_cast<unsigned int*>(&h3);
+      s.x_tile.store8(r, 8 * c8, packed);
     }
     __syncthreads();
+
+    // Flush col-scaled u_corr (4 KiB) to v-tile-major u_buf (1 uint4/thr) + u_col_scale (0 extra barriers).
+    {
+      const int r = tid >> 2;
+      const int c8_u = tid & 3;
+      reinterpret_cast<uint4*>(u_vt)[tid] = s.s_u_corr.load8(r, 8 * c8_u);
+    }
+    if (warp == 0) {
+      ucs_vt[lane] = s.uc_col_scale[lane];
+    }
 
     // Phase 2 Compute: o_inter = diag(gamma_pref) * (Q @ S).
     Acc oi[2];
@@ -1550,7 +1621,7 @@ R"cuda(
       const int c = c0 + j * 8;
       const int col = c + ac0;
       Acc qs = {};
-      product_f16<D, false, true>(qs, s.x_tile, s.s_S, r0, c);
+      product_f16<D, false, true>(qs, s.x_tile, s.sv.s_S, r0, c);
       const float sc0 = s.s_col_scale[col];
       const float sc1 = s.s_col_scale[col + 1];
       oi[j].x[0] = qs.x[0] * qg_lo * sc0;
@@ -1570,7 +1641,7 @@ R"cuda(
     }
     __syncthreads();
 
-    // Phase 3 Prep: write o_inter globally and load K_suf -> x_tile.
+    // Phase 3 Prep: stage o_inter (4 KiB) into dead s.sv.o_stage and load K_suf via 16B uint4 -> x_tile.
     {
       float osc0, oinv0, osc1, oinv1;
       make_f16_scale(fmaxf(s.s_max[row_lo >> 5][row_lo & 31],
@@ -1586,44 +1657,50 @@ R"cuda(
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
         const int col = c0 + j * 8 + ac0;
-        if (row_lo < valid) {
-          *reinterpret_cast<__half2*>(
-              oi_head + static_cast<size_t>(t0 + row_lo) * D + v0 + col) =
-              __float22half2_rn(make_float2(
-                  clamp_f16_range(oi[j].x[0] * oinv0),
-                  clamp_f16_range(oi[j].x[1] * oinv0)));
-        }
-        if (row_hi < valid) {
-          *reinterpret_cast<__half2*>(
-              oi_head + static_cast<size_t>(t0 + row_hi) * D + v0 + col) =
-              __float22half2_rn(make_float2(
-                  clamp_f16_range(oi[j].x[2] * oinv1),
-                  clamp_f16_range(oi[j].x[3] * oinv1)));
-        }
+        s.sv.o_stage.store2_f2(row_lo, col, (row_lo < valid) ? make_float2(
+            clamp_f16_range(oi[j].x[0] * oinv0),
+            clamp_f16_range(oi[j].x[1] * oinv0)) : make_float2(0.0f, 0.0f));
+        s.sv.o_stage.store2_f2(row_hi, col, (row_hi < valid) ? make_float2(
+            clamp_f16_range(oi[j].x[2] * oinv1),
+            clamp_f16_range(oi[j].x[3] * oinv1)) : make_float2(0.0f, 0.0f));
       }
     }
     const float k_sc = s.k_suf_scale;
     const float inv_k_sc = (k_sc > 0.0f) ? (1.0f / k_sc) : 0.0f;
 #pragma unroll
-    for (int j = 0; j < BT / WARPS; ++j) {
-      const int r = warp + j * WARPS;
-      uint2 packed = make_uint2(0u, 0u);
+    for (int j = 0; j < 4; ++j) {
+      const int r = (warp * 2 + half_w) + j * 16;
+      uint4 packed = make_uint4(0u, 0u, 0u, 0u);
       if (r < valid && inv_k_sc > 0.0f) {
         const size_t off =
-            (static_cast<size_t>(t0 + r) * hk + key_head) * D + 4 * lane;
-        const float4 kf = gdn_pf::widen_bf16x4(
-            *reinterpret_cast<const uint2*>(k_b + off));
+            (static_cast<size_t>(t0 + r) * hk + key_head) * D + 8 * c8;
+        const uint4 k8 = *reinterpret_cast<const uint4*>(k_b + off);
+        const float4 kf0 = gdn_pf::widen_bf16x4(make_uint2(k8.x, k8.y));
+        const float4 kf1 = gdn_pf::widen_bf16x4(make_uint2(k8.z, k8.w));
         const float mul = decay_prod(s, r + 1, valid - 1) * inv_k_sc;
         __half2 h0 = __float22half2_rn(make_float2(
-            clamp_f16_range(kf.x * mul), clamp_f16_range(kf.y * mul)));
+            clamp_f16_range(kf0.x * mul), clamp_f16_range(kf0.y * mul)));
         __half2 h1 = __float22half2_rn(make_float2(
-            clamp_f16_range(kf.z * mul), clamp_f16_range(kf.w * mul)));
+            clamp_f16_range(kf0.z * mul), clamp_f16_range(kf0.w * mul)));
+        __half2 h2 = __float22half2_rn(make_float2(
+            clamp_f16_range(kf1.x * mul), clamp_f16_range(kf1.y * mul)));
+        __half2 h3 = __float22half2_rn(make_float2(
+            clamp_f16_range(kf1.z * mul), clamp_f16_range(kf1.w * mul)));
         packed.x = *reinterpret_cast<unsigned int*>(&h0);
         packed.y = *reinterpret_cast<unsigned int*>(&h1);
+        packed.z = *reinterpret_cast<unsigned int*>(&h2);
+        packed.w = *reinterpret_cast<unsigned int*>(&h3);
       }
-      s.x_tile.store4(r, 4 * lane, packed);
+      s.x_tile.store8(r, 8 * c8, packed);
     }
     __syncthreads();
+
+    // Flush staged o_inter (4 KiB) to v-tile-major o_inter_buf (1 uint4/thr, 0 extra barriers).
+    {
+      const int r = tid >> 2;
+      const int c8_o = tid & 3;
+      reinterpret_cast<uint4*>(oi_vt)[tid] = s.sv.o_stage.load8(r, 8 * c8_o);
+    }
 
     // Phase 3 Compute: S_reg = chunk_decay * S_reg + K_suf^T @ u_corr.
     const float chunk_decay = decay_prod(s, 0, valid - 1);
@@ -1663,7 +1740,7 @@ __global__ __launch_bounds__(256, 2) void mlx_gdn_fla_intra_out_cuda_kernel(
     const nv_bfloat16* __restrict__ q,
     const nv_bfloat16* __restrict__ k,
     const __half* __restrict__ u_buf,
-    const float* __restrict__ u_scale,
+    const float* __restrict__ u_col_scale,
     const __half* __restrict__ o_inter_buf,
     const float* __restrict__ o_inter_scale,
     const float* __restrict__ g_cum,
@@ -1691,37 +1768,37 @@ __global__ __launch_bounds__(256, 2) void mlx_gdn_fla_intra_out_cuda_kernel(
   const size_t bh = static_cast<size_t>(b) * hv + head;
   const nv_bfloat16* q_b = q + static_cast<size_t>(b) * W * hk * D;
   const nv_bfloat16* k_b = k + static_cast<size_t>(b) * W * hk * D;
-  const __half* u_head = u_buf + bh * W * D;
-  const float* usc_head = u_scale + bh * 4 * W;
-  const __half* oi_head = o_inter_buf + bh * W * D;
+  const size_t meta_idx = bh * num_chunks + cidx;
+  const __half* u_chunk = u_buf + meta_idx * (BT * D);
+  const float* ucs_chunk = u_col_scale + meta_idx * D;
+  const __half* oi_chunk = o_inter_buf + meta_idx * (BT * D);
   const float* oisc_head = o_inter_scale + bh * 4 * W;
   const float* gcum_head = g_cum + bh * W;
   const float* lgg_head = log_g + bh * W;
-  const size_t meta_idx = bh * num_chunks + cidx;
   nv_bfloat16* y_b = y_out + static_cast<size_t>(b) * W * hv * D;
 
-  // 3A. Load Q, K, chunk decay metadata, u_scale, o_inter_scale, and norm_weight.
+  // 3A. cp.async Q and K (16B) into swizzled s.buf.qk overlapped with metadata loads.
 #pragma unroll
-  for (int j = 0; j < BT / WARPS; ++j) {
-    const int r = warp + j * WARPS;
-    uint2 q4 = make_uint2(0u, 0u);
-    uint2 k4 = make_uint2(0u, 0u);
-    if (r < valid) {
-      const size_t off =
-          (static_cast<size_t>(t0 + r) * hk + key_head) * D + 4 * lane;
-      q4 = *reinterpret_cast<const uint2*>(q_b + off);
-      k4 = *reinterpret_cast<const uint2*>(k_b + off);
-    }
-    s.buf.qk.q.store4(r, 4 * lane, q4);
-    s.buf.qk.k.store4(r, 4 * lane, k4);
+  for (int it = 0; it < 4; ++it) {
+    const int idx = tid + it * 256;
+    const int r = idx >> 4;
+    const int c8 = idx & 15;
+    const bool in_bounds = (r < valid);
+    const size_t off =
+        (static_cast<size_t>(t0 + (in_bounds ? r : 0)) * hk + key_head) * D + 8 * c8;
+    const int smem_idx = Tile16<nv_bfloat16, BT, D>::index(r, 8 * c8);
+    ptx_cp_async16_cg_zfill(&s.buf.qk.q.data[smem_idx], q_b + off, in_bounds);
+    ptx_cp_async16_cg_zfill(&s.buf.qk.k.data[smem_idx], k_b + off, in_bounds);
   }
+  ptx_cp_commit();
   {
     const int vt = tid >> 6;
     const int r = tid & 63;
-    s.u_row_scale[vt][r] = (r < valid)
-        ? usc_head[static_cast<size_t>(vt) * W + t0 + r] : 0.0f;
     s.o_row_scale[vt][r] = (r < valid)
         ? oisc_head[static_cast<size_t>(vt) * W + t0 + r] : 0.0f;
+  }
+  if (tid < D) {
+    s.u_col_scale[tid] = ucs_chunk[tid];
   }
   if (tid < BT) {
     s.pref[tid] = (tid < valid) ? gcum_head[t0 + tid] : 0.0f;
@@ -1739,6 +1816,7 @@ __global__ __launch_bounds__(256, 2) void mlx_gdn_fla_intra_out_cuda_kernel(
                 reinterpret_cast<const nv_bfloat16*>(norm_weight)[tid]);
     }
   }
+  ptx_cp_wait<0>();
   __syncthreads();
 
   // 3B. Compute P = causal(Q @ K^T) * decay (exact BF16 inputs -> 1 MMA/k).
@@ -1778,7 +1856,20 @@ __global__ __launch_bounds__(256, 2) void mlx_gdn_fla_intra_out_cuda_kernel(
   }
   __syncthreads();
 
-  // 3C. Quantize P -> s.buf.pu.p (row-scaled f16) and u_corr -> s.buf.pu.u (col-scaled f16).
+  // 3C. cp.async pre-col-scaled u_corr (16 KiB) from v-tile-major u_chunk into swizzled
+  //     s.buf.pu.u overlapped with P quantization into s.buf.pu.p.
+  {
+    const int r = tid >> 2;
+    const int c8_u = tid & 3;
+#pragma unroll
+    for (int vt = 0; vt < 4; ++vt) {
+      ptx_cp_async16_cg(
+          &s.buf.pu.u.data[Tile16<__half, BT, D>::index(r, vt * V + 8 * c8_u)],
+          reinterpret_cast<const uint4*>(
+              u_chunk + static_cast<size_t>(vt) * (BT * V)) + tid);
+    }
+    ptx_cp_commit();
+  }
   {
     float psc0, pinv0, psc1, pinv1;
     make_f16_scale(fmaxf(s.p_half_max[0][row_lo], s.p_half_max[1][row_lo]),
@@ -1800,53 +1891,10 @@ __global__ __launch_bounds__(256, 2) void mlx_gdn_fla_intra_out_cuda_kernel(
           clamp_f16_range(p_acc[j].x[3] * pinv1)));
     }
   }
-  {
-    const int col = warp * 16 + (lane & 15);
-    const int vt = warp >> 1;
-    const int r_half = lane >> 4;
-    const int r_base = r_half * 32;
-    __half2 raw[16];
-    float cmax = 0.0f;
-#pragma unroll
-    for (int m = 0; m < 16; ++m) {
-      const int r0_m = r_base + 2 * m;
-      const int r1_m = r0_m + 1;
-      const __half h0 = (r0_m < valid)
-          ? u_head[static_cast<size_t>(t0 + r0_m) * D + col]
-          : __float2half_rn(0.0f);
-      const __half h1 = (r1_m < valid)
-          ? u_head[static_cast<size_t>(t0 + r1_m) * D + col]
-          : __float2half_rn(0.0f);
-      raw[m] = __halves2half2(h0, h1);
-      if (r0_m < valid) {
-        cmax = fmaxf(cmax, fabsf(__half2float(h0) * s.u_row_scale[vt][r0_m]));
-      }
-      if (r1_m < valid) {
-        cmax = fmaxf(cmax, fabsf(__half2float(h1) * s.u_row_scale[vt][r1_m]));
-      }
-    }
-    cmax = fmaxf(cmax, __shfl_xor_sync(0xffffffffu, cmax, 16));
-    float usc, uinv;
-    make_f16_scale(cmax, usc, uinv);
-    if (r_half == 0) {
-      s.u_col_scale[col] = usc;
-    }
-#pragma unroll
-    for (int m = 0; m < 16; ++m) {
-      const int r0_m = r_base + 2 * m;
-      const int r1_m = r0_m + 1;
-      const float2 rf = __half22float2(raw[m]);
-      const float v0_f = (r0_m < valid)
-          ? clamp_f16_range(rf.x * s.u_row_scale[vt][r0_m] * uinv) : 0.0f;
-      const float v1_f = (r1_m < valid)
-          ? clamp_f16_range(rf.y * s.u_row_scale[vt][r1_m] * uinv) : 0.0f;
-      s.buf.pu.u.store(r0_m, col, __float2half_rn(v0_f));
-      s.buf.pu.u.store(r1_m, col, __float2half_rn(v1_f));
-    }
-  }
+  ptx_cp_wait<0>();
   __syncthreads();
 
-  // 3D. Compute O_intra = P @ u_corr, add o_inter, and emit output (or stage for norm).
+  // 3D. Compute O_intra = P @ u_corr, add o_inter (v-tile-major), and emit output (or stage for norm).
   const int c0_128 = ch * 64;
   const float psc_lo = s.p_scale[row_lo];
   const float psc_hi = s.p_scale[row_hi];
@@ -1857,13 +1905,15 @@ __global__ __launch_bounds__(256, 2) void mlx_gdn_fla_intra_out_cuda_kernel(
       const int c = c0_128 + j * 8;
       const int col = c + ac0;
       const int vt = col >> 5;
+      const int vc = col & 31;
+      const __half* oi_vt = oi_chunk + static_cast<size_t>(vt) * (BT * V);
       Acc o_acc = {};
       product_f16<BT, false, true>(o_acc, s.buf.pu.p, s.buf.pu.u, r0, c);
       const float uc0 = s.u_col_scale[col];
       const float uc1 = s.u_col_scale[col + 1];
       if (row_lo < valid) {
         const float2 oif = __half22float2(*reinterpret_cast<const __half2*>(
-            oi_head + static_cast<size_t>(t0 + row_lo) * D + col));
+            oi_vt + row_lo * V + vc));
         const float osc = s.o_row_scale[vt][row_lo];
         *reinterpret_cast<nv_bfloat162*>(
             y_b + (static_cast<size_t>(t0 + row_lo) * hv + head) * D + col) =
@@ -1873,7 +1923,7 @@ __global__ __launch_bounds__(256, 2) void mlx_gdn_fla_intra_out_cuda_kernel(
       }
       if (row_hi < valid) {
         const float2 oif = __half22float2(*reinterpret_cast<const __half2*>(
-            oi_head + static_cast<size_t>(t0 + row_hi) * D + col));
+            oi_vt + row_hi * V + vc));
         const float osc = s.o_row_scale[vt][row_hi];
         *reinterpret_cast<nv_bfloat162*>(
             y_b + (static_cast<size_t>(t0 + row_hi) * hv + head) * D + col) =
@@ -1890,13 +1940,15 @@ __global__ __launch_bounds__(256, 2) void mlx_gdn_fla_intra_out_cuda_kernel(
       const int c = c0_128 + j * 8;
       const int col = c + ac0;
       const int vt = col >> 5;
+      const int vc = col & 31;
+      const __half* oi_vt = oi_chunk + static_cast<size_t>(vt) * (BT * V);
       Acc o_acc = {};
       product_f16<BT, false, true>(o_acc, s.buf.pu.p, s.buf.pu.u, r0, c);
       const float uc0 = s.u_col_scale[col];
       const float uc1 = s.u_col_scale[col + 1];
       if (row_lo < valid) {
         const float2 oif = __half22float2(*reinterpret_cast<const __half2*>(
-            oi_head + static_cast<size_t>(t0 + row_lo) * D + col));
+            oi_vt + row_lo * V + vc));
         const float osc = s.o_row_scale[vt][row_lo];
         y_lo[j] = __float22bfloat162_rn(make_float2(
             oif.x * osc + o_acc.x[0] * psc_lo * uc0,
@@ -1904,7 +1956,7 @@ __global__ __launch_bounds__(256, 2) void mlx_gdn_fla_intra_out_cuda_kernel(
       }
       if (row_hi < valid) {
         const float2 oif = __half22float2(*reinterpret_cast<const __half2*>(
-            oi_head + static_cast<size_t>(t0 + row_hi) * D + col));
+            oi_vt + row_hi * V + vc));
         const float osc = s.o_row_scale[vt][row_hi];
         y_hi[j] = __float22bfloat162_rn(make_float2(
             oif.x * osc + o_acc.x[2] * psc_hi * uc0,

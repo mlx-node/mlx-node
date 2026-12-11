@@ -401,3 +401,170 @@ fn begin_async_ple_prefill_matches_sync_ple_embeddings_bit_for_bit() {
         }
     }
 }
+
+#[cfg(any(unix, windows))]
+#[test]
+fn safe_ple_cross_chunk_prefetch_parity_and_invalidation() {
+    let path = mlx_core_tests::fixture("qwen4-exp/bf16");
+    let raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
+    let config = Config::parse(&raw).unwrap();
+    let vocab = config.vocab_size as u32;
+    let per_tok = config.ngram_size.saturating_sub(1) * config.heads_per_ngram;
+    let ple_layer_count = config
+        .ple_layer_ids
+        .iter()
+        .filter_map(|&l| l.checked_sub(1))
+        .filter(|&l| l > 0 && l < config.num_hidden_layers)
+        .count();
+    assert!(ple_layer_count > 0, "bf16 fixture must have a PLE layer > 0");
+
+    let open = |readers: bool, clear_mmap: bool| -> Decoder {
+        let mut store = Store::open_fixture(&path, None).unwrap();
+        store.row_readers = readers;
+        if clear_mmap {
+            store.clear_mapped_files_for_test();
+        }
+        Decoder::new(config.clone(), store).unwrap()
+    };
+
+    let c0: Vec<u32> = (0..12).map(|k| (k * 7 + 3) % vocab).collect();
+    let c1: Vec<u32> = (0..10).map(|k| (k * 11 + 5) % vocab).collect();
+    let c2: Vec<u32> = (0..8).map(|k| (k * 13 + 9) % vocab).collect();
+    let alt_c1: Vec<u32> = (0..10).map(|k| (k * 17 + 1) % vocab).collect();
+
+    // 1. Multi-chunk prefill_chunk_ahead: Chunk 0 arms next_chunk_ple for Chunk 1,
+    //    Chunk 1 consumes it and arms Chunk 2, Chunk 2 consumes it and leaves none.
+    let mut async_dec = open(true, false);
+    let mut ref_dec = open(false, true);
+
+    let want0 = ref_dec
+        .prefill_chunk(&c0, None, true)
+        .unwrap()
+        .to_float32()
+        .unwrap();
+    let lookups_before_0 = async_dec.weights.lookup.lookups();
+    let got0 = async_dec
+        .prefill_chunk_ahead(&c0, &c1, None, true)
+        .unwrap()
+        .to_float32()
+        .unwrap();
+    assert_eq!(&*got0, &*want0, "chunk 0 logits must match reference");
+    assert!(
+        async_dec.has_next_chunk_ple(),
+        "chunk 0 with non-empty next must arm next_chunk_ple"
+    );
+    // Speculative Chunk 1 lookups must NOT be charged until Chunk 1 consumes them.
+    let ple_rows_0 = (c0.len() * per_tok * ple_layer_count) as u64;
+    let delta_lookups_0 = async_dec.weights.lookup.lookups() - lookups_before_0;
+    assert!(
+        delta_lookups_0 >= ple_rows_0
+            && delta_lookups_0 <= ple_rows_0 + c0.len() as u64,
+        "chunk 0 lookups ({delta_lookups_0}) must not include unconsumed chunk 1 PLE rows"
+    );
+
+    let want1 = ref_dec
+        .prefill_chunk(&c1, None, true)
+        .unwrap()
+        .to_float32()
+        .unwrap();
+    let got1 = async_dec
+        .prefill_chunk_ahead(&c1, &c2, None, true)
+        .unwrap()
+        .to_float32()
+        .unwrap();
+    assert_eq!(&*got1, &*want1, "chunk 1 logits must match reference");
+    assert!(
+        async_dec.has_next_chunk_ple(),
+        "chunk 1 with next=c2 must arm next_chunk_ple"
+    );
+
+    let want2 = ref_dec
+        .prefill_chunk(&c2, None, true)
+        .unwrap()
+        .to_float32()
+        .unwrap();
+    let got2 = async_dec
+        .prefill_chunk_ahead(&c2, &[], None, true)
+        .unwrap()
+        .to_float32()
+        .unwrap();
+    assert_eq!(&*got2, &*want2, "chunk 2 logits must match reference");
+    assert!(
+        !async_dec.has_next_chunk_ple(),
+        "final chunk with empty next must leave next_chunk_ple empty"
+    );
+
+    // 2. Stale next_chunk_ple mismatch: arm for c1, then pass alt_c1 instead;
+    //    stale handle must be aborted cleanly without corrupting logits.
+    let mut mismatch_dec = open(true, false);
+    let mut mismatch_ref = open(false, true);
+    let _ = mismatch_ref.prefill_chunk(&c0, None, false).unwrap();
+    let _ = mismatch_dec.prefill_chunk_ahead(&c0, &c1, None, false).unwrap();
+    assert!(mismatch_dec.has_next_chunk_ple());
+    let want_alt = mismatch_ref
+        .prefill_chunk(&alt_c1, None, true)
+        .unwrap()
+        .to_float32()
+        .unwrap();
+    let got_alt = mismatch_dec
+        .prefill_chunk(&alt_c1, None, true)
+        .unwrap()
+        .to_float32()
+        .unwrap();
+    assert_eq!(
+        &*got_alt, &*want_alt,
+        "mismatched tokens must discard stale next_chunk_ple and match reference"
+    );
+    assert!(!mismatch_dec.has_next_chunk_ple());
+
+    // 3. reset() and restore_state() must clear any armed next_chunk_ple.
+    let _ = mismatch_dec.prefill_chunk_ahead(&c0, &c1, None, false).unwrap();
+    assert!(mismatch_dec.has_next_chunk_ple());
+    let snap = mismatch_dec.snapshot();
+    mismatch_dec.reset();
+    assert!(!mismatch_dec.has_next_chunk_ple());
+    let _ = mismatch_dec.prefill_chunk_ahead(&c0, &c1, None, false).unwrap();
+    assert!(mismatch_dec.has_next_chunk_ple());
+    mismatch_dec.restore_state(snap);
+    assert!(!mismatch_dec.has_next_chunk_ple());
+
+    // 4. Resumable prefill pass arms and consumes next_chunk_ple identically.
+    let mut res_dec = open(true, false);
+    let mut res_ref = open(false, true);
+    let out0 = res_dec
+        .begin_resumable_prefill_pass(&c0, &c1, true, 0.0)
+        .unwrap();
+    let got_res0 = match out0 {
+        prefill::ResumablePrefillOutcome::Done(arr) => arr.to_float32().unwrap(),
+        prefill::ResumablePrefillOutcome::Paused(_) => panic!("budget_ms=0.0 must not pause"),
+    };
+    assert!(
+        res_dec.has_next_chunk_ple(),
+        "resumable chunk 0 must arm next_chunk_ple"
+    );
+    let want_res0 = res_ref
+        .prefill_chunk(&c0, None, true)
+        .unwrap()
+        .to_float32()
+        .unwrap();
+    assert_eq!(&*got_res0, &*want_res0, "resumable chunk 0 parity");
+
+    let out1 = res_dec
+        .begin_resumable_prefill_pass(&c1, &[], true, 0.0)
+        .unwrap();
+    let got_res1 = match out1 {
+        prefill::ResumablePrefillOutcome::Done(arr) => arr.to_float32().unwrap(),
+        prefill::ResumablePrefillOutcome::Paused(_) => panic!("budget_ms=0.0 must not pause"),
+    };
+    assert!(
+        !res_dec.has_next_chunk_ple(),
+        "resumable chunk 1 must consume next_chunk_ple"
+    );
+    let want_res1 = res_ref
+        .prefill_chunk(&c1, None, true)
+        .unwrap()
+        .to_float32()
+        .unwrap();
+    assert_eq!(&*got_res1, &*want_res1, "resumable chunk 1 parity");
+}

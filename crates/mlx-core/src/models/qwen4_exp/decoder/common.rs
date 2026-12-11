@@ -485,6 +485,16 @@ impl Decoder {
         c: (&str, &str),
     ) -> Result<(MxArray, MxArray, MxArray)> {
         if self.verification.is_none() {
+            if super::super::cuda_qwen4_fast_enabled()
+                && let Some(out) = self.weights.linear_triple_cuda(
+                    x,
+                    &self.key(a.0, a.1),
+                    &self.key(b.0, b.1),
+                    &self.key(c.0, c.1),
+                )?
+            {
+                return Ok(out);
+            }
             if !crate::accelerator::cuda_ops_available()
                 && let Some(out) = self.weights.try_tiled64_triple(
                     x,

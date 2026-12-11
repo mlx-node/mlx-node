@@ -5821,6 +5821,22 @@ unsafe extern "C" {
         b_up: *mut mlx_array,
     ) -> *mut mlx_array;
 
+    pub fn mlx_qwen4_fused_hc_prefill_cuda(
+        x: *mut mlx_array,
+        branch: *mut mlx_array,
+        prev_gate: *mut mlx_array,
+        norm_w: *mut mlx_array,
+        w_down: *mut mlx_array,
+        w_up: *mut mlx_array,
+        w_inj: *mut mlx_array,
+        inj_mode: i32,
+        eps: f32,
+        weight_offset: f32,
+        out_x: *mut *mut mlx_array,
+        out_mixed: *mut *mut mlx_array,
+        out_next_gate: *mut *mut mlx_array,
+    ) -> bool;
+
     pub fn mlx_qwen4_router_topk_cuda(
         logits: *mut mlx_array,
         top_k: i32,
@@ -5979,6 +5995,7 @@ unsafe extern "C" {
         num_index_blocks: i32,
         scale: f32,
         top_k_blocks: i32,
+        qg_h: *mut mlx_array,
     ) -> *mut mlx_array;
 
     pub fn mlx_qwen4_paged_qsa_attention_batch_cuda(

@@ -117,6 +117,7 @@ struct Qwen4MoeNvfp4Workspace {
   int cap_pf_tiles = 0;
   bool cap_pf_fp4 = false;
   std::optional<array> pf_sorted_tokens;
+  std::optional<array> pf_sorted_weights;
   std::optional<array> pf_pair_to_sorted;
   std::optional<array> pf_tile_expert;
   std::optional<array> pf_tile_begin;
@@ -127,6 +128,7 @@ struct Qwen4MoeNvfp4Workspace {
   std::optional<array> pf_x_inv_g;
   std::optional<array> pf_mid_q;
   std::optional<array> pf_mid_s;
+  std::optional<array> pf_accum_f32;
   std::optional<array> pf_mid_bf16;
   std::optional<array> pf_down_out;
 
@@ -135,15 +137,18 @@ struct Qwen4MoeNvfp4Workspace {
   }
 
   size_t prefill_bytes_locked() const {
-    return opt_bytes(pf_sorted_tokens) + opt_bytes(pf_pair_to_sorted) +
-        opt_bytes(pf_tile_expert) + opt_bytes(pf_tile_begin) +
-        opt_bytes(pf_tile_end) + opt_bytes(pf_num_tiles) + opt_bytes(pf_xq) +
-        opt_bytes(pf_xs) + opt_bytes(pf_x_inv_g) + opt_bytes(pf_mid_q) +
-        opt_bytes(pf_mid_s) + opt_bytes(pf_mid_bf16) + opt_bytes(pf_down_out);
+    return opt_bytes(pf_sorted_tokens) + opt_bytes(pf_sorted_weights) +
+        opt_bytes(pf_pair_to_sorted) + opt_bytes(pf_tile_expert) +
+        opt_bytes(pf_tile_begin) + opt_bytes(pf_tile_end) +
+        opt_bytes(pf_num_tiles) + opt_bytes(pf_xq) + opt_bytes(pf_xs) +
+        opt_bytes(pf_x_inv_g) + opt_bytes(pf_mid_q) + opt_bytes(pf_mid_s) +
+        opt_bytes(pf_accum_f32) + opt_bytes(pf_mid_bf16) +
+        opt_bytes(pf_down_out);
   }
 
   void reset_prefill_locked() {
     pf_sorted_tokens.reset();
+    pf_sorted_weights.reset();
     pf_pair_to_sorted.reset();
     pf_tile_expert.reset();
     pf_tile_begin.reset();
@@ -154,6 +159,7 @@ struct Qwen4MoeNvfp4Workspace {
     pf_x_inv_g.reset();
     pf_mid_q.reset();
     pf_mid_s.reset();
+    pf_accum_f32.reset();
     pf_mid_bf16.reset();
     pf_down_out.reset();
     cap_pf_m = 0;
@@ -243,7 +249,9 @@ struct Qwen4MoeNvfp4Workspace {
   void ensure_prefill_locked(
       int M, int P, int H, int I, int max_tiles, bool use_fp4,
       cu::CommandEncoder& encoder) {
-    const bool fits = pf_down_out && M <= cap_pf_m && P <= cap_pf_p &&
+    const bool has_out_buf =
+        use_fp4 ? pf_accum_f32.has_value() : pf_down_out.has_value();
+    const bool fits = has_out_buf && M <= cap_pf_m && P <= cap_pf_p &&
         H == cap_pf_h && I == cap_pf_i && max_tiles <= cap_pf_tiles &&
         use_fp4 == cap_pf_fp4;
     if (fits) return;
@@ -253,25 +261,28 @@ struct Qwen4MoeNvfp4Workspace {
     const int bt = std::max(max_tiles, 512);
 
     auto st = alloc_persistent({bp}, int32, encoder);
-    auto p2s = alloc_persistent({bp}, int32, encoder);
     auto te = alloc_persistent({bt}, int32, encoder);
     auto tb = alloc_persistent({bt}, int32, encoder);
     auto tnd = alloc_persistent({bt}, int32, encoder);
     auto nt = alloc_persistent({2}, int32, encoder);
-    auto dn = alloc_persistent({bp, H}, bfloat16, encoder);
 
-    std::optional<array> xq, xs, xig, mq, ms, mbf;
+    std::optional<array> sw, p2s, xq, xs, xig, mq, ms, acc, mbf, dn;
     if (use_fp4) {
+      sw.emplace(alloc_persistent({bp}, float32, encoder));
       xq.emplace(alloc_persistent({bm, H / 8}, uint32, encoder));
       xs.emplace(alloc_persistent({bm, H / 16}, uint8, encoder));
       xig.emplace(alloc_persistent({bm}, float32, encoder));
       mq.emplace(alloc_persistent({bp, I / 8}, uint32, encoder));
       ms.emplace(alloc_persistent({bp, I / 16}, uint8, encoder));
+      acc.emplace(alloc_persistent({H / 128, bm, 128}, float32, encoder));
     } else {
+      p2s.emplace(alloc_persistent({bp}, int32, encoder));
       mbf.emplace(alloc_persistent({bp, I}, bfloat16, encoder));
+      dn.emplace(alloc_persistent({bp, H}, bfloat16, encoder));
     }
 
     retire(pf_sorted_tokens, encoder);
+    retire(pf_sorted_weights, encoder);
     retire(pf_pair_to_sorted, encoder);
     retire(pf_tile_expert, encoder);
     retire(pf_tile_begin, encoder);
@@ -282,10 +293,12 @@ struct Qwen4MoeNvfp4Workspace {
     retire(pf_x_inv_g, encoder);
     retire(pf_mid_q, encoder);
     retire(pf_mid_s, encoder);
+    retire(pf_accum_f32, encoder);
     retire(pf_mid_bf16, encoder);
     retire(pf_down_out, encoder);
 
     pf_sorted_tokens = std::move(st);
+    pf_sorted_weights = std::move(sw);
     pf_pair_to_sorted = std::move(p2s);
     pf_tile_expert = std::move(te);
     pf_tile_begin = std::move(tb);
@@ -296,6 +309,7 @@ struct Qwen4MoeNvfp4Workspace {
     pf_x_inv_g = std::move(xig);
     pf_mid_q = std::move(mq);
     pf_mid_s = std::move(ms);
+    pf_accum_f32 = std::move(acc);
     pf_mid_bf16 = std::move(mbf);
     pf_down_out = std::move(dn);
 
@@ -701,33 +715,37 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
     // ========================================================================
     // REGIME 3: M > 32 (Prefill — Blackwell sm_120a/sm_121a FP4xFP4 or BF16-TC)
     // ========================================================================
-    const bool use_fp4 = (dev.compute_capability_major() >= 12);
+    const bool use_fp4 =
+        (dev.compute_capability_major() >= 12) && ((H_ & 127) == 0);
     const int max_hot = (P >= 33) ? (std::min(E_, P / 33) + P / 128 + 1) : 0;
     const int max_cold = std::min(E_, P) + 1;
     const int max_tiles = max_hot + max_cold;
 
     uint64_t my_gen = 0;
     size_t pf_bytes = 0;
-    std::optional<array> st_ref, p2s_ref, te_ref, tb_ref, tnd_ref, nt_ref, dn_ref;
-    std::optional<array> xq_ref, xs_ref, xig_ref, mq_ref, ms_ref, mbf_ref;
+    std::optional<array> st_ref, sw_ref, p2s_ref, te_ref, tb_ref, tnd_ref, nt_ref;
+    std::optional<array> xq_ref, xs_ref, xig_ref, mq_ref, ms_ref, acc_ref;
+    std::optional<array> mbf_ref, dn_ref;
     {
       std::lock_guard<std::mutex> lk(ws.mu);
       ws.ensure_prefill_locked(M, P, H_, I_, max_tiles, use_fp4, encoder);
       my_gen = ++ws.use_gen;
       pf_bytes = ws.prefill_bytes_locked();
       st_ref = ws.pf_sorted_tokens;
+      sw_ref = ws.pf_sorted_weights;
       p2s_ref = ws.pf_pair_to_sorted;
       te_ref = ws.pf_tile_expert;
       tb_ref = ws.pf_tile_begin;
       tnd_ref = ws.pf_tile_end;
       nt_ref = ws.pf_num_tiles;
-      dn_ref = ws.pf_down_out;
       xq_ref = ws.pf_xq;
       xs_ref = ws.pf_xs;
       xig_ref = ws.pf_x_inv_g;
       mq_ref = ws.pf_mid_q;
       ms_ref = ws.pf_mid_s;
+      acc_ref = ws.pf_accum_f32;
       mbf_ref = ws.pf_mid_bf16;
+      dn_ref = ws.pf_down_out;
     }
     if (pf_bytes > kNvIdleResidentBytes) {
       encoder.add_completed_handler([&ws, my_gen]() {
@@ -740,31 +758,37 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
     }
 
     const array& st = *st_ref;
-    const array& p2s = *p2s_ref;
     const array& te = *te_ref;
     const array& tb = *tb_ref;
     const array& tnd = *tnd_ref;
     const array& nt = *nt_ref;
-    const array& dn = *dn_ref;
     encoder.add_temporary(st);
-    encoder.add_temporary(p2s);
     encoder.add_temporary(te);
     encoder.add_temporary(tb);
     encoder.add_temporary(tnd);
     encoder.add_temporary(nt);
-    encoder.add_temporary(dn);
+    if (sw_ref) encoder.add_temporary(*sw_ref);
+    if (p2s_ref) encoder.add_temporary(*p2s_ref);
     if (xq_ref) encoder.add_temporary(*xq_ref);
     if (xs_ref) encoder.add_temporary(*xs_ref);
     if (xig_ref) encoder.add_temporary(*xig_ref);
     if (mq_ref) encoder.add_temporary(*mq_ref);
     if (ms_ref) encoder.add_temporary(*ms_ref);
+    if (acc_ref) encoder.add_temporary(*acc_ref);
     if (mbf_ref) encoder.add_temporary(*mbf_ref);
+    if (dn_ref) encoder.add_temporary(*dn_ref);
 
-    // Launch 1: 2-bucket route sort (Hot BM=128, Cold BM=32)
+    // Launch 1: LPT descending-cnt 2-bucket route sort (Hot BM=128, Cold BM=32)
     {
+      const CUdeviceptr sw_ptr = sw_ref
+          ? reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*sw_ref)) : 0;
+      const CUdeviceptr p2s_ptr = p2s_ref
+          ? reinterpret_cast<CUdeviceptr>(gpu_ptr<void>(*p2s_ref)) : 0;
       encoder.set_input_array(top_ids);
+      encoder.set_input_array(top_w);
       encoder.set_output_array(st);
-      encoder.set_output_array(p2s);
+      if (sw_ref) encoder.set_output_array(*sw_ref);
+      if (p2s_ref) encoder.set_output_array(*p2s_ref);
       encoder.set_output_array(te);
       encoder.set_output_array(tb);
       encoder.set_output_array(tnd);
@@ -773,8 +797,10 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
           dev, qwen4_moe_nvfp4_source, "q4nv_route_sort_prefill");
       cu::KernelArgs args;
       args.append(top_ids);
+      args.append(top_w);
       args.append(st);
-      args.append(p2s);
+      args.append<CUdeviceptr>(sw_ptr);
+      args.append<CUdeviceptr>(p2s_ptr);
       args.append(te);
       args.append(tb);
       args.append(tnd);
@@ -787,20 +813,26 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
     }
 
     if (use_fp4) {
+      const array& sw = *sw_ref;
       const array& xq = *xq_ref;
       const array& xs = *xs_ref;
       const array& xig = *xig_ref;
       const array& mq = *mq_ref;
       const array& ms = *ms_ref;
+      const array& acc = *acc_ref;
 
       // Launch 2: Dynamic per-row BF16 -> NVFP4 quantization of x
+      // Single-pass 128-thread kernel when H <= 2048 (no 2nd DRAM read of x).
       {
         encoder.set_input_array(x);
         encoder.set_output_array(xq);
         encoder.set_output_array(xs);
         encoder.set_output_array(xig);
+        const bool single_pass = (H_ <= 2048);
         auto fn = cu::jit_kernel(
-            dev, qwen4_moe_nvfp4_source, "q4nv_quant_bf16_to_nvfp4");
+            dev, qwen4_moe_nvfp4_source,
+            single_pass ? "q4nv_quant_bf16_to_nvfp4_1pass"
+                        : "q4nv_quant_bf16_to_nvfp4");
         cu::KernelArgs args;
         args.append(x);
         args.append(xq);
@@ -809,10 +841,10 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
         args.append<int32_t>(H_);
         encoder.add_kernel_node_raw(
             fn, dim3(static_cast<uint32_t>(M), 1, 1),
-            dim3(256, 1, 1), {}, 0, args.args());
+            dim3(single_pass ? 128u : 256u, 1, 1), {}, 0, args.args());
       }
 
-      // Launch 3A & 3B: Persistent N-block-major FP4xFP4 Gate+Up + SwiGLU + Mid Quant
+      // Launch 3A & 3B: Persistent Tile-major FP4xFP4 Gate+Up + SwiGLU + Mid Quant
       const int n_blocks_gu = I_ / 64;
       auto launch_fp4_gu = [&](bool is_cold, int max_t) {
         const char* entry = is_cold
@@ -869,8 +901,25 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
       if (max_hot > 0) launch_fp4_gu(/*is_cold=*/false, max_hot);
       launch_fp4_gu(/*is_cold=*/true, max_cold);
 
-      // Launch 4A & 4B: Persistent N-block-major BN=128 FP4xFP4 Down Projection
+      // Launch 4: Reverse-slab compute zeroing of accum_f32[H/128, M, 128]
+      // Ordered after Gate+Up (via mq dependency) so n_block = 0..7 stays L2-warm for Down!
       const int n_blocks_dn = H_ / 128;
+      {
+        encoder.set_input_array(mq);
+        encoder.set_output_array(acc);
+        auto fn = cu::jit_kernel(
+            dev, qwen4_moe_nvfp4_source, "q4nv_zero_accum_f32");
+        cu::KernelArgs args;
+        args.append(acc);
+        args.append<int32_t>(M);
+        args.append<int32_t>(H_);
+        const uint32_t gx = static_cast<uint32_t>(((M * 32) + 255) / 256);
+        encoder.add_kernel_node_raw(
+            fn, dim3(gx, static_cast<uint32_t>(n_blocks_dn), 1),
+            dim3(256, 1, 1), {}, 0, args.args());
+      }
+
+      // Launch 5A & 5B: Persistent N-block-major BN=128 FP4xFP4 Down + Fused Atomic Scatter
       auto launch_fp4_dn = [&](bool is_cold, int max_t) {
         const char* entry = is_cold
             ? "q4nv_fp4_down<32, true>"
@@ -886,11 +935,14 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
         if (d_outer) encoder.set_input_array(*d_outer);
         encoder.set_input_array(mq);
         encoder.set_input_array(ms);
+        encoder.set_input_array(st);
+        encoder.set_input_array(sw);
         encoder.set_input_array(te);
         encoder.set_input_array(tb);
         encoder.set_input_array(tnd);
         encoder.set_input_array(nt);
-        encoder.set_output_array(dn);
+        encoder.set_input_array(acc);
+        encoder.set_output_array(acc);
 
         cu::KernelArgs args;
         args.append(wd);
@@ -899,11 +951,14 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
         args.append<int32_t>(d_outer_stride_);
         args.append(mq);
         args.append(ms);
+        args.append(st);
+        args.append(sw);
         args.append(te);
         args.append(tb);
         args.append(tnd);
         args.append(nt);
-        args.append(dn);
+        args.append(acc);
+        args.append<int32_t>(M);
         args.append<int32_t>(H_);
         args.append<int32_t>(I_);
         encoder.add_kernel_node_raw(
@@ -912,8 +967,55 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
       };
       if (max_hot > 0) launch_fp4_dn(/*is_cold=*/false, max_hot);
       launch_fp4_dn(/*is_cold=*/true, max_cold);
-    } else {
-      const array& mbf = *mbf_ref;
+
+      // Launch 6: Reverse-slab FP32->BF16 Finalize (+ optional sigmoid(shared_logits)*shared_out)
+      {
+        encoder.set_input_array(acc);
+        if (shared_out) encoder.set_input_array(*shared_out);
+        if (shared_logits) encoder.set_input_array(*shared_logits);
+        encoder.set_output_array(out);
+        // Workspace CUDA Graph dependency barriers on all reused persistent arrays
+        encoder.set_output_array(st);
+        encoder.set_output_array(sw);
+        encoder.set_output_array(te);
+        encoder.set_output_array(tb);
+        encoder.set_output_array(tnd);
+        encoder.set_output_array(nt);
+        encoder.set_output_array(xq);
+        encoder.set_output_array(xs);
+        encoder.set_output_array(xig);
+        encoder.set_output_array(mq);
+        encoder.set_output_array(ms);
+        encoder.set_output_array(acc);
+
+        static constexpr const char* kPfFinalizeEntries[4] = {
+            "q4nv_finalize_shared<0>",
+            "q4nv_finalize_shared<1>",
+            "q4nv_finalize_shared<2>",
+            "q4nv_finalize_shared<3>",
+        };
+        auto fn = cu::jit_kernel(
+            dev, qwen4_moe_nvfp4_source, kPfFinalizeEntries[shared_mode]);
+        cu::KernelArgs args;
+        args.append(acc);
+        args.append<CUdeviceptr>(sh_ptr);
+        args.append<CUdeviceptr>(sl_ptr);
+        args.append(out);
+        args.append<int32_t>(M);
+        args.append<int32_t>(H_);
+        const uint32_t gx = static_cast<uint32_t>((M + 15) / 16);
+        encoder.add_kernel_node_raw(
+            fn, dim3(gx, static_cast<uint32_t>(n_blocks_dn), 1),
+            dim3(256, 1, 1), {}, 0, args.args());
+      }
+      return;
+    }
+
+    // Pre-Blackwell (!use_fp4) fallback: BF16-TC Gate+Up, Down, and q4nv_combine
+    const array& p2s = *p2s_ref;
+    const array& mbf = *mbf_ref;
+    const array& dn = *dn_ref;
+    {
       // Pre-Blackwell BF16-TC Gate+Up SwiGLU
       {
         encoder.set_input_array(x);
@@ -987,7 +1089,7 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
       }
     }
 
-    // Final Launch: Zero-atomic Combine (+ optional sigmoid(shared_logits)*shared_out)
+    // Final Launch (!use_fp4): Zero-atomic Combine (+ optional sigmoid(shared_logits)*shared_out)
     {
       encoder.set_input_array(dn);
       encoder.set_input_array(top_w);
@@ -1003,12 +1105,7 @@ class Qwen4MoeNvfp4Cuda final : public UnaryPrimitive {
       encoder.set_output_array(tnd);
       encoder.set_output_array(nt);
       encoder.set_output_array(dn);
-      if (xq_ref) encoder.set_output_array(*xq_ref);
-      if (xs_ref) encoder.set_output_array(*xs_ref);
-      if (xig_ref) encoder.set_output_array(*xig_ref);
-      if (mq_ref) encoder.set_output_array(*mq_ref);
-      if (ms_ref) encoder.set_output_array(*ms_ref);
-      if (mbf_ref) encoder.set_output_array(*mbf_ref);
+      encoder.set_output_array(mbf);
 
       static constexpr const char* kPfCombineEntries[4] = {
           "q4nv_combine<0, true>",

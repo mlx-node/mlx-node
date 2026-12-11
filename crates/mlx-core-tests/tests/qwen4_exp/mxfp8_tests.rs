@@ -699,3 +699,111 @@ fn mxfp8_safe_loader_rejects_orphan_and_missing_scales() {
         err.reason
     );
 }
+
+#[test]
+fn mxfp8_linear_triple_cuda_parity() {
+    if !cuda_ops_available() {
+        return;
+    }
+    let dir = TempDir::new("qwen4-mxfp8-linear-triple");
+    let k = 256usize;
+    let n_q = 256usize;
+    let n_k = 128usize;
+    let n_v = 128usize; // n_q + n_k + n_v = 512 = 4 * 128
+
+    let (q_bf16, q_raw) = make_bf16_matrix(n_q, k, 7101, 0.35);
+    let (k_bf16, k_raw) = make_bf16_matrix(n_k, k, 7202, 0.35);
+    let (v_bf16, v_raw) = make_bf16_matrix(n_v, k, 7303, 0.35);
+
+    let (q_words, q_scales) = encode_bf16_rows_mxfp8(&q_raw, k).unwrap();
+    let (k_words, k_scales) = encode_bf16_rows_mxfp8(&k_raw, k).unwrap();
+    let (v_words, v_scales) = encode_bf16_rows_mxfp8(&v_raw, k).unwrap();
+
+    let q_w_bytes = u32s_to_le_bytes(&q_words);
+    let k_w_bytes = u32s_to_le_bytes(&k_words);
+    let v_w_bytes = u32s_to_le_bytes(&v_words);
+
+    let q_name = "layers.0.self_attn.q_proj.weight";
+    let k_name = "layers.0.self_attn.k_proj.weight";
+    let v_name = "layers.0.self_attn.v_proj.weight";
+
+    write_safetensors_file(
+        &dir.join("model.safetensors"),
+        &[
+            (q_name, "U32", &[n_q, k / 4], &q_w_bytes),
+            (
+                "layers.0.self_attn.q_proj.scales",
+                "U8",
+                &[n_q, k / 32],
+                &q_scales,
+            ),
+            (k_name, "U32", &[n_k, k / 4], &k_w_bytes),
+            (
+                "layers.0.self_attn.k_proj.scales",
+                "U8",
+                &[n_k, k / 32],
+                &k_scales,
+            ),
+            (v_name, "U32", &[n_v, k / 4], &v_w_bytes),
+            (
+                "layers.0.self_attn.v_proj.scales",
+                "U8",
+                &[n_v, k / 32],
+                &v_scales,
+            ),
+        ],
+    );
+
+    let mut store = Store::open_fixture(dir.path(), None).unwrap();
+    store.prepare_fixture_hot().unwrap();
+
+    let (q_ref_w, q_ref_s) = quantize_mxfp8(&q_bf16, "q_triple_ref").unwrap();
+    let (k_ref_w, k_ref_s) = quantize_mxfp8(&k_bf16, "k_triple_ref").unwrap();
+    let (v_ref_w, v_ref_s) = quantize_mxfp8(&v_bf16, "v_triple_ref").unwrap();
+
+    // Test decode (M=1), small batch (M=4), and prefill (M=64) through `linear_triple_cuda`.
+    for &m in &[1usize, 4, 64] {
+        let (x, _) = make_bf16_matrix(m, k, 8000 + m as u64, 0.5);
+        let x3d = x.reshape(&[1, m as i64, k as i64]).unwrap();
+        let (yq, yk, yv) = store
+            .linear_triple_cuda(&x3d, q_name, k_name, v_name)
+            .unwrap()
+            .expect("linear_triple_cuda must fuse compatible MXFP8 Q+K+V banks");
+
+        assert_eq!(yq.shape().unwrap().as_ref(), &[1, m as i64, n_q as i64]);
+        assert_eq!(yk.shape().unwrap().as_ref(), &[1, m as i64, n_k as i64]);
+        assert_eq!(yv.shape().unwrap().as_ref(), &[1, m as i64, n_v as i64]);
+
+        for (tag, got_arr, rw, rs) in [
+            ("q", &yq, &q_ref_w, &q_ref_s),
+            ("k", &yk, &k_ref_w, &k_ref_s),
+            ("v", &yv, &v_ref_w, &v_ref_s),
+        ] {
+            let want = reference_mxfp8_matmul_bf16(&x, rw, rs);
+            let got = to_f32_vec(got_arr);
+            let (max_abs, max_ref, rel_l2) = max_abs_and_rel_l2(&got, &want);
+            let tol = (4.0 * bf16_ulp(max_ref)).max(0.05);
+            assert!(
+                max_abs <= tol && rel_l2 < 1e-2,
+                "linear_triple_cuda {tag} mismatch at M={m}: max_abs={max_abs}, rel_l2={rel_l2}"
+            );
+        }
+    }
+
+    // Verify individual `store.linear(...)` still works via the zero-copy `slice_rows` views.
+    let (x_solo, _) = make_bf16_matrix(4, k, 9999, 0.5);
+    for (tag, name, rw, rs) in [
+        ("q", q_name, &q_ref_w, &q_ref_s),
+        ("k", k_name, &k_ref_w, &k_ref_s),
+        ("v", v_name, &v_ref_w, &v_ref_s),
+    ] {
+        let want = reference_mxfp8_matmul_bf16(&x_solo, rw, rs);
+        let got = to_f32_vec(&store.linear(name, &x_solo).unwrap());
+        let (max_abs, max_ref, rel_l2) = max_abs_and_rel_l2(&got, &want);
+        let tol = (4.0 * bf16_ulp(max_ref)).max(0.05);
+        assert!(
+            max_abs <= tol && rel_l2 < 1e-2,
+            "sliced resident bank {tag} mismatch: max_abs={max_abs}, rel_l2={rel_l2}"
+        );
+    }
+}
