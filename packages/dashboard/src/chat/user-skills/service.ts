@@ -9,7 +9,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { type Stats } from 'node:fs';
 import { chmod, lstat, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 
 import { ApiError } from '../../api/errors.js';
 import { below } from '../agent/roots.js';
@@ -101,6 +101,7 @@ import {
 export const DEFAULT_PLAN_TTL_MS = 10 * 60 * 1000;
 export const MAX_CONCURRENT_REMOTE_FETCHES = 4;
 const MAX_ACTIVE_PLANS = 8;
+const MAX_SKILL_PATH_CHARS = 4_096;
 
 export interface UserSkillsServiceOptions {
   paths: ChatPaths;
@@ -148,7 +149,7 @@ type CachedPlanPolicyCheck =
   | null
   | { kind: 'git'; url: string; requestedRef: string | undefined }
   | { kind: 'marketplace-git'; url: string | null; requestedRef: string | undefined }
-  | { kind: 'marketplace-local' };
+  | { kind: 'marketplace-local'; managedSettingsPath?: string };
 
 interface StagedSourceOutcome {
   sourceLabel: string;
@@ -1664,6 +1665,48 @@ export class UserSkillsService {
     };
   }
 
+  private async loadLocalMarketplacePolicy(
+    inspectCwd: string,
+    signal?: AbortSignal,
+    mDepsInput?: MarketplaceDeps,
+    fallbackManagedSettingsPath?: string,
+  ): Promise<{ policy: RemotePolicy; managedSettingsPath?: string }> {
+    if (signal?.aborted) {
+      throw abortedError();
+    }
+    const mDeps = mDepsInput ?? (await this.marketplaceDeps());
+    if (signal?.aborted) {
+      throw abortedError();
+    }
+    const localInspect = await runInspect(inspectCwd, mDeps, signal);
+    if (signal?.aborted) {
+      throw abortedError();
+    }
+    const managedSettingsPath = localInspect?.permissions.managedSettingsPath ?? fallbackManagedSettingsPath;
+    const localPolicyLayers = await readLocalPolicyLayers(
+      mDeps,
+      managedSettingsPath === undefined ? {} : { managedSettingsPath },
+    );
+    if (signal?.aborted) {
+      throw abortedError();
+    }
+    const lockdownSources = [
+      ...new Set([
+        ...(localInspect?.permissions.marketplaceLockdownSources ?? []),
+        ...localPolicyLayers.lockdownSources,
+      ]),
+    ];
+    return {
+      policy: {
+        lockdownSources,
+        allowlist: localInspect?.permissions.marketplaceAllowlist ?? [],
+        allowlistLayers: localPolicyLayers.allowlistLayers,
+        requireSha: false,
+      },
+      ...(managedSettingsPath === undefined ? {} : { managedSettingsPath }),
+    };
+  }
+
   /** Lists skills for User or Project scope, merging `mlx-agent inspect --json`, disk scan, and registry provenance. */
   async list(scope: SkillScope, projectPath?: string, signal?: AbortSignal): Promise<SkillsListResponse> {
     await this.ensureStartupReap();
@@ -1874,12 +1917,22 @@ export class UserSkillsService {
     name: string,
     dirName?: string,
     signal?: AbortSignal,
+    skillPath?: string,
   ): Promise<SkillDetailResponse> {
     await this.ensureStartupReap();
     await this.recoverFromJournalIfPresent().catch(() => {});
     const trimmed = name.trim();
     if (trimmed === '' || trimmed.includes('/') || trimmed.includes('\\') || trimmed === '.' || trimmed === '..') {
       throw new ApiError('E_BAD_REQUEST', 'Invalid skill name.', SKILL_REFUSAL_REASONS.invalidSkill);
+    }
+    if (
+      skillPath !== undefined &&
+      (skillPath.trim() === '' ||
+        skillPath.length > MAX_SKILL_PATH_CHARS ||
+        skillPath.includes('\0') ||
+        !isAbsolute(skillPath))
+    ) {
+      throw new ApiError('E_BAD_REQUEST', 'Invalid skill path.', SKILL_REFUSAL_REASONS.invalidSkill);
     }
     const target = await this.resolveTarget(scope, projectPath);
 
@@ -1926,6 +1979,9 @@ export class UserSkillsService {
         listSkillDirFiles(targetPath, this.platform),
       ]);
       const normTargetPath = realFolder(targetPath);
+      if (skillPath !== undefined && normTargetPath !== skillPath) {
+        throw ApiError.notFound(`Skill "${trimmed}" was not found.`);
+      }
       const skill =
         listed.skills.find((s) => s.dirName === dirName && s.name === trimmed) ??
         listed.skills.find((s) => s.path === normTargetPath);
@@ -1945,7 +2001,11 @@ export class UserSkillsService {
     const listed = await this.list(scope, projectPath, signal);
     const matching = listed.skills.filter((s) => s.name === trimmed);
     const skill =
-      matching.find((s) => s.canRemove && s.dirName === trimmed) ?? matching.find((s) => s.canRemove) ?? matching[0];
+      skillPath !== undefined
+        ? matching.find((s) => s.path === skillPath)
+        : (matching.find((s) => s.canRemove && s.dirName === trimmed) ??
+          matching.find((s) => s.canRemove) ??
+          matching[0]);
     if (skill === undefined) {
       throw ApiError.notFound(`Skill "${trimmed}" was not found.`);
     }
@@ -2318,36 +2378,13 @@ export class UserSkillsService {
 
     // Local-folder marketplace (`sourceInfo.kind === 'local'`): works even if `mlx-agent inspect` is unavailable,
     // still respects lockdown from `inspect` or local policy layers, and never claims a catalog `entry.sourceSha`.
-    const localInspect = await runInspect(inspectCwd, mDeps, signal);
-    if (signal?.aborted) {
-      throw abortedError();
-    }
-    const localPolicyLayers = await readLocalPolicyLayers(
+    const { policy: localPolicy, managedSettingsPath } = await this.loadLocalMarketplacePolicy(
+      inspectCwd,
+      signal,
       mDeps,
-      localInspect?.permissions.managedSettingsPath === undefined
-        ? {}
-        : { managedSettingsPath: localInspect.permissions.managedSettingsPath },
     );
-    if (signal?.aborted) {
-      throw abortedError();
-    }
-    const localLockdowns = [
-      ...new Set([
-        ...(localInspect?.permissions.marketplaceLockdownSources ?? []),
-        ...localPolicyLayers.lockdownSources,
-      ]),
-    ];
-    if (localLockdowns.length > 0) {
-      checkRemotePolicy(
-        {
-          lockdownSources: localLockdowns,
-          allowlist: localInspect?.permissions.marketplaceAllowlist ?? [],
-          allowlistLayers: localPolicyLayers.allowlistLayers,
-          requireSha: false,
-        },
-        null,
-        undefined,
-      );
+    if (localPolicy.lockdownSources.length > 0) {
+      checkRemotePolicy(localPolicy, null, undefined);
     }
     if (cacheDir === undefined) {
       throw new ApiError(
@@ -2386,7 +2423,10 @@ export class UserSkillsService {
         ...marketplaceIdentity,
         ...(entry.sourceSubdir === undefined || entry.sourceSubdir === '' ? {} : { subdir: entry.sourceSubdir }),
       },
-      policyCheck: { kind: 'marketplace-local' },
+      policyCheck: {
+        kind: 'marketplace-local',
+        ...(managedSettingsPath === undefined ? {} : { managedSettingsPath }),
+      },
       skills,
       skippedHooksOrMcp: staged.skippedHooksOrMcp,
       warnings: buildWarnings(staged.skippedHooksOrMcp, skills),
@@ -2692,7 +2732,17 @@ export class UserSkillsService {
           const fetchAbort = this.createLinkedFetchAbort(signal);
           let policy: RemotePolicy;
           try {
-            policy = await this.loadRemotePolicy(plan.inspectCwd, fetchAbort.controller.signal);
+            policy =
+              plan.policyCheck.kind === 'marketplace-local'
+                ? (
+                    await this.loadLocalMarketplacePolicy(
+                      plan.inspectCwd,
+                      fetchAbort.controller.signal,
+                      undefined,
+                      plan.policyCheck.managedSettingsPath,
+                    )
+                  ).policy
+                : await this.loadRemotePolicy(plan.inspectCwd, fetchAbort.controller.signal);
           } catch (error) {
             if (this.disposed && signal?.aborted !== true) {
               throw ApiError.unavailable('Skills service is shutting down.');

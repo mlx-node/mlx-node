@@ -791,9 +791,14 @@ describe('Settings → Coding Skills', () => {
         return drawer !== null && (drawer.textContent ?? '').includes('scripts/run.sh');
       });
 
-      expect(calls.some((c) => c.method === 'GET' && c.path === '/api/skills/detail?scope=user&name=gh-skill')).toBe(
-        true,
-      );
+      expect(
+        calls.some(
+          (c) =>
+            c.method === 'GET' &&
+            c.path ===
+              `/api/skills/detail?${new URLSearchParams({ scope: 'user', name: 'gh-skill', path: skillPath }).toString()}`,
+        ),
+      ).toBe(true);
 
       const drawer = dialogContaining('/gh-skill')!;
 
@@ -1065,6 +1070,107 @@ describe('Settings → Coding Skills', () => {
         name: 'proj-alias',
         dirName: 'proj-folder-v2',
       });
+    });
+
+    it('sends path (not dirName) for an external compat skill sharing a name with a native skill and keeps drawer read-only', async () => {
+      const nativePath = `${USER_TARGET}/dup`;
+      const externalPath = `${HOME}/.agents/skills/dup`;
+      const nativeSkill = makeSkill({
+        name: 'dup',
+        dirName: 'dup',
+        description: 'Native managed dup',
+        origin: 'github',
+        path: nativePath,
+        managed: true,
+        canRemove: true,
+      });
+      const externalSkill = makeSkill({
+        name: 'dup',
+        dirName: undefined,
+        description: 'Agents compat dup',
+        origin: 'agents',
+        path: externalPath,
+        managed: false,
+        canRemove: false,
+      });
+
+      const { page: shown, calls } = await mountCoding({
+        userSkills: () => makeListResponse({ skills: [nativeSkill, externalSkill] }),
+        extra: (method, pathname, query) => {
+          if (method === 'GET' && pathname === '/skills/detail') {
+            const dirName = query.get('dirName');
+            const skillPath = query.get('path');
+            if (dirName === null && skillPath === externalPath) {
+              return ok({
+                skill: externalSkill,
+                markdown: '# dup\n\nExternal agents markdown body.',
+                truncated: false,
+                files: [{ path: 'SKILL.md', bytes: 64, isScript: false }],
+                provenance: null,
+                canReveal: false,
+              } satisfies SkillDetailResponse);
+            }
+            if (dirName === 'dup' && skillPath === null) {
+              return ok({
+                skill: nativeSkill,
+                markdown: '# dup\n\nNative managed markdown body.',
+                truncated: false,
+                files: [{ path: 'SKILL.md', bytes: 64, isScript: false }],
+                provenance: null,
+                canReveal: false,
+              } satisfies SkillDetailResponse);
+            }
+            return failure('E_NOT_FOUND', 'unexpected skill detail query');
+          }
+          return null;
+        },
+        until: (text) => text.includes('Native managed dup') && text.includes('Agents compat dup'),
+      });
+
+      const skillsSection = byRole(shown.container, 'region', SKILLS.section.title)!;
+      const rows = [...skillsSection.querySelectorAll<HTMLLIElement>('ul > li')];
+      expect(rows).toHaveLength(2);
+      const nativeRow = rows.find((li) => (li.textContent ?? '').includes('Native managed dup'))!;
+      const externalRow = rows.find((li) => (li.textContent ?? '').includes('Agents compat dup'))!;
+
+      // Click external row: requests detail with `path` and without `dirName`, renders external body/path + read-only notice, no Remove/Update.
+      await click(byRole(externalRow, 'button', 'View details for /dup'));
+      await waitFor(() => {
+        const d = dialogContaining('External agents markdown body.');
+        return d !== null;
+      });
+
+      const detailCalls = calls.filter((c) => c.method === 'GET' && c.path.startsWith('/api/skills/detail?'));
+      expect(detailCalls).toHaveLength(1);
+      const extQuery = splitPath(detailCalls[0]!.path).query;
+      expect(extQuery.get('scope')).toBe('user');
+      expect(extQuery.get('name')).toBe('dup');
+      expect(extQuery.get('path')).toBe(externalPath);
+      expect(extQuery.get('dirName')).toBeNull();
+
+      const externalDrawer = dialogContaining('External agents markdown body.')!;
+      expect(externalDrawer.querySelector(`[title="${externalPath}"]`)).not.toBeNull();
+      expect(externalDrawer.textContent).toContain('~/.agents/skills/dup');
+      expect(externalDrawer.textContent).toContain(SKILLS.drawer.readOnlyNote);
+      expect(byRole(externalDrawer, 'button', SKILLS.list.updateButton)).toBeNull();
+      expect(byRole(externalDrawer, 'button', SKILLS.list.removeButton)).toBeNull();
+
+      // Close and open native row to verify native row still sends dirName (and not path) and shows controls.
+      await click(buttonNamed(externalDrawer, 'Close drawer'));
+      await waitFor(() => dialogContaining('External agents markdown body.') === null);
+
+      await click(byRole(nativeRow, 'button', 'View details for /dup'));
+      await waitFor(() => dialogContaining('Native managed markdown body.') !== null);
+
+      const allDetailCalls = calls.filter((c) => c.method === 'GET' && c.path.startsWith('/api/skills/detail?'));
+      expect(allDetailCalls).toHaveLength(2);
+      const nativeQuery = splitPath(allDetailCalls[1]!.path).query;
+      expect(nativeQuery.get('dirName')).toBe('dup');
+      expect(nativeQuery.get('path')).toBeNull();
+
+      const nativeDrawer = dialogContaining('Native managed markdown body.')!;
+      expect(byRole(nativeDrawer, 'button', SKILLS.list.updateButton)).not.toBeNull();
+      expect(byRole(nativeDrawer, 'button', SKILLS.list.removeButton)).not.toBeNull();
     });
   });
 

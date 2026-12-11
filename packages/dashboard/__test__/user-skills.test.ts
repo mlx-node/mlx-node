@@ -6087,4 +6087,328 @@ describe('UserSkillsService — end-to-end', () => {
     expect(huge).toMatchObject({ name: 'huge-skill', description: 'Huge body', argumentHint: '[arg]' });
     expect(normal).toMatchObject({ name: 'normal-skill', description: 'Normal skill' });
   });
+
+  it('disambiguates duplicate native and external skills by canonical skillPath without falling back or reading arbitrary paths', async () => {
+    const h = createServiceHarness();
+    const nativeDir = join(h.agentHome, 'skills', 'dup');
+    const agentsDir = join(h.homeDir, '.agents', 'skills', 'dup');
+    const claudeDir = join(h.homeDir, '.claude', 'skills', 'dup');
+    const agentsOnlyDir = join(h.homeDir, '.agents', 'skills', 'ext-only');
+    const claudeOnlyDir = join(h.homeDir, '.claude', 'skills', 'ext-only');
+    const projectAgentsDir = join(h.projectDir, '.agents', 'skills', 'dup');
+    const outsideDir = join(base, 'outside-arbitrary', 'dup');
+
+    writeFiles(nativeDir, { 'SKILL.md': '---\nname: dup\ndescription: Native dup\n---\nNative dup body.' });
+    writeFiles(agentsDir, { 'SKILL.md': '---\nname: dup\ndescription: Agents dup\n---\nAgents external dup body.' });
+    writeFiles(claudeDir, { 'SKILL.md': '---\nname: dup\ndescription: Claude dup\n---\nClaude external dup body.' });
+    writeFiles(agentsOnlyDir, {
+      'SKILL.md': '---\nname: ext-only\ndescription: Agents only\n---\nAgents ext-only body.',
+    });
+    writeFiles(claudeOnlyDir, {
+      'SKILL.md': '---\nname: ext-only\ndescription: Claude only\n---\nClaude ext-only body.',
+    });
+    writeFiles(projectAgentsDir, {
+      'SKILL.md': '---\nname: dup\ndescription: Project dup\n---\nProject agents dup body.',
+    });
+    writeFiles(outsideDir, {
+      'SKILL.md': '---\nname: dup\ndescription: Arbitrary secret\n---\nArbitrary secret body.',
+    });
+
+    const listed = await h.service.list('user');
+    const nativeItem = listed.skills.find((s) => s.path === realpathSync(nativeDir));
+    const agentsItem = listed.skills.find((s) => s.path === realpathSync(agentsDir));
+    const claudeItem = listed.skills.find((s) => s.path === realpathSync(claudeDir));
+    expect(nativeItem).toMatchObject({ name: 'dup', dirName: 'dup', canRemove: true });
+    expect(agentsItem).toMatchObject({ name: 'dup', origin: 'agents', canRemove: false });
+    expect(agentsItem?.dirName).toBeUndefined();
+    expect(claudeItem).toMatchObject({ name: 'dup', origin: 'claude', canRemove: false });
+    expect(claudeItem?.dirName).toBeUndefined();
+
+    // 1. Selecting external path returns the external entry even when a native copy shares the name.
+    const agentsDetail = await h.service.detail('user', undefined, 'dup', undefined, undefined, agentsItem!.path);
+    expect(agentsDetail.skill.path).toBe(agentsItem!.path);
+    expect(agentsDetail.skill.canRemove).toBe(false);
+    expect(agentsDetail.skill.dirName).toBeUndefined();
+    expect(agentsDetail.skill.origin).toBe('agents');
+    expect(agentsDetail.markdown).toContain('Agents external dup body.');
+
+    // 2. Selecting dirName returns the native copy.
+    const nativeDetail = await h.service.detail('user', undefined, 'dup', 'dup');
+    expect(nativeDetail.skill.path).toBe(nativeItem!.path);
+    expect(nativeDetail.skill.canRemove).toBe(true);
+    expect(nativeDetail.skill.dirName).toBe('dup');
+    expect(nativeDetail.markdown).toContain('Native dup body.');
+
+    // 3. Duplicate name across two external roots returns each exact entry and body.
+    const extOnlyAgents = await h.service.detail(
+      'user',
+      undefined,
+      'ext-only',
+      undefined,
+      undefined,
+      realpathSync(agentsOnlyDir),
+    );
+    expect(extOnlyAgents.skill.origin).toBe('agents');
+    expect(extOnlyAgents.skill.canRemove).toBe(false);
+    expect(extOnlyAgents.markdown).toContain('Agents ext-only body.');
+
+    const extOnlyClaude = await h.service.detail(
+      'user',
+      undefined,
+      'ext-only',
+      undefined,
+      undefined,
+      realpathSync(claudeOnlyDir),
+    );
+    expect(extOnlyClaude.skill.origin).toBe('claude');
+    expect(extOnlyClaude.skill.canRemove).toBe(false);
+    expect(extOnlyClaude.markdown).toContain('Claude ext-only body.');
+
+    // 4. Contradictory dirName + path returns 404 instead of silently returning the wrong skill.
+    await expect(h.service.detail('user', undefined, 'dup', 'dup', undefined, agentsItem!.path)).rejects.toMatchObject({
+      status: 404,
+      code: 'E_NOT_FOUND',
+    });
+
+    // 5. Arbitrary out-of-scope filesystem path containing a valid SKILL.md returns 404 (never read from disk).
+    await expect(
+      h.service.detail('user', undefined, 'dup', undefined, undefined, realpathSync(outsideDir)),
+    ).rejects.toMatchObject({ status: 404, code: 'E_NOT_FOUND' });
+
+    // 6. Cross-scope path (project external skill requested under user scope) returns 404.
+    const projectAgentsReal = realpathSync(projectAgentsDir);
+    const projectDetail = await h.service.detail(
+      'project',
+      h.projectDir,
+      'dup',
+      undefined,
+      undefined,
+      projectAgentsReal,
+    );
+    expect(projectDetail.skill.scope).toBe('project');
+    expect(projectDetail.markdown).toContain('Project agents dup body.');
+    await expect(
+      h.service.detail('user', undefined, 'dup', undefined, undefined, projectAgentsReal),
+    ).rejects.toMatchObject({ status: 404, code: 'E_NOT_FOUND' });
+
+    // 7. Stale/deleted external path while native copy still exists returns 404 (never falls back to native).
+    rmSync(agentsDir, { recursive: true, force: true });
+    await expect(
+      h.service.detail('user', undefined, 'dup', undefined, undefined, agentsItem!.path),
+    ).rejects.toMatchObject({ status: 404, code: 'E_NOT_FOUND' });
+
+    // 8. POSIX folder names containing `\t` (discovered with `dirName: undefined`) work via `skillPath`.
+    if (process.platform !== 'win32') {
+      const tabDir = join(h.homeDir, '.agents', 'skills', 'Tab\tSeparated');
+      writeFiles(tabDir, {
+        'SKILL.md': '---\nname: tab-separated\ndescription: Tab separated\n---\nTab separated service body.',
+      });
+      const tabPath = realpathSync(tabDir);
+      const tabListed = (await h.service.list('user')).skills.find((s) => s.path === tabPath);
+      expect(tabListed).toMatchObject({ name: 'tab-separated', path: tabPath, canRemove: false });
+      expect(tabListed?.dirName).toBeUndefined();
+      const tabDetail = await h.service.detail('user', undefined, 'tab-separated', undefined, undefined, tabPath);
+      expect(tabDetail.skill.path).toBe(tabPath);
+      expect(tabDetail.markdown).toContain('Tab separated service body.');
+    }
+
+    // 9. Defense-in-depth validation on invalid skillPath values.
+    for (const badPath of ['', '   ', 'relative/path', '..', '/tmp/bad\0path', `/${'a'.repeat(4096)}`]) {
+      await expect(h.service.detail('user', undefined, 'dup', undefined, undefined, badPath)).rejects.toMatchObject({
+        status: 400,
+        code: 'E_BAD_REQUEST',
+        reason: SKILL_REFUSAL_REASONS.invalidSkill,
+      });
+    }
+  });
+
+  it('retains local-marketplace policy fallback during install() while enforcing lockdown and keeping remote installs fail-closed', async () => {
+    const localMarketDir = join(base, 'local-fallback-market');
+    writeFiles(localMarketDir, {
+      '.grok-plugin/marketplace.json': JSON.stringify({
+        name: 'local-fallback',
+        plugins: [{ name: 'local-pack', description: 'Local pack', source: './packs/local-pack' }],
+      }),
+      'packs/local-pack/skills/local-mkt-skill/SKILL.md':
+        '---\nname: local-mkt-skill\ndescription: Local marketplace skill\n---\nInstalled from local marketplace.',
+    });
+
+    const remoteRepo = createGitFixture('remote-fail-closed-install');
+    remoteRepo.commit(
+      { 'skills/remote-git-skill/SKILL.md': '---\nname: remote-git-skill\ndescription: Remote\n---\nRemote body.' },
+      'initial',
+    );
+    const gitMarketUrl = 'https://github.com/acme/git-fail-closed-market.git';
+
+    let inspectMode: 'ok' | 'fail' | 'malformed' | 'lockdown' = 'fail';
+    let inspectManagedSettingsPath: string | undefined;
+    const h = createServiceHarness({
+      allowFileProtocol: true,
+      runAgent: async (args) => {
+        if (args[0] === 'inspect') {
+          if (inspectMode === 'fail') {
+            return { ended: 'exit', code: 1, stdout: '', stderr: 'inspect unavailable' };
+          }
+          if (inspectMode === 'malformed') {
+            return okRun('{malformed-json');
+          }
+          return okRun(
+            JSON.stringify({
+              projectTrusted: true,
+              skills: [],
+              permissions: {
+                marketplaceAllowlist: [],
+                marketplaceLockdownSources: inspectMode === 'lockdown' ? ['/etc/grok/requirements.toml'] : [],
+                managedMarketplaces: [],
+                ...(inspectManagedSettingsPath === undefined
+                  ? {}
+                  : { managedSettingsPath: inspectManagedSettingsPath }),
+              },
+            }),
+          );
+        }
+        if (args[0] === 'plugin' && args[1] === 'marketplace' && args[2] === 'list') {
+          return okRun(
+            JSON.stringify([
+              { name: 'local-fallback', kind: 'local', source: { path: localMarketDir } },
+              { name: 'git-market', kind: 'git', source: { url: gitMarketUrl, branch: 'main' } },
+            ]),
+          );
+        }
+        if (args[0] === 'plugin' && args[1] === 'list') {
+          return okRun(JSON.stringify([]));
+        }
+        return okRun('');
+      },
+    });
+
+    // Populate git-backed marketplace cache for the fail-closed check below.
+    const gitCacheDir = join(h.agentHome, 'marketplace-cache', 'git-market');
+    mkdirSync(gitCacheDir, { recursive: true });
+    gitSync(['init', gitCacheDir], gitCacheDir);
+    gitSync(['remote', 'add', 'origin', gitMarketUrl], gitCacheDir);
+    writeFiles(gitCacheDir, {
+      '.grok-plugin/marketplace.json': JSON.stringify({
+        name: 'git-market',
+        plugins: [{ name: 'vendored-pack', description: 'Vendored git plugin', source: './packs/vendored' }],
+      }),
+      'packs/vendored/skills/vendored-git-skill/SKILL.md':
+        '---\nname: vendored-git-skill\ndescription: Vendored\n---\nVendored git body.',
+    });
+    gitSync(['add', '-A'], gitCacheDir);
+    gitSync(['commit', '--quiet', '-m', 'git market v1'], gitCacheDir);
+
+    // 1. Local-folder marketplace plan() + install() succeeds when `mlx-agent inspect` exits non-zero.
+    inspectMode = 'fail';
+    const planFail = await h.service.plan({
+      source: { kind: 'marketplace', marketplace: 'local-fallback', plugin: 'local-pack' },
+      target: { scope: 'user' },
+    });
+    const resFail = await h.service.install({ planId: planFail.planId, selectedNames: ['local-mkt-skill'] });
+    expect(resFail).toEqual({ installed: ['local-mkt-skill'] });
+    expect(existsSync(join(h.agentHome, 'skills', 'local-mkt-skill', 'SKILL.md'))).toBe(true);
+    await h.service.remove({ scope: 'user', name: 'local-mkt-skill' });
+
+    // 2. Local-folder marketplace plan() + install() succeeds when `mlx-agent inspect` returns malformed JSON.
+    inspectMode = 'malformed';
+    const planMalformed = await h.service.plan({
+      source: { kind: 'marketplace', marketplace: 'local-fallback', plugin: 'local-pack' },
+      target: { scope: 'user' },
+    });
+    const resMalformed = await h.service.install({
+      planId: planMalformed.planId,
+      selectedNames: ['local-mkt-skill'],
+    });
+    expect(resMalformed).toEqual({ installed: ['local-mkt-skill'] });
+    await h.service.remove({ scope: 'user', name: 'local-mkt-skill' });
+
+    // 3. Adding a local policy lockdown file between plan() and install() blocks with 403 E_FORBIDDEN (policy-blocked) even when inspect fails.
+    inspectMode = 'fail';
+    const planPolicyLockdown = await h.service.plan({
+      source: { kind: 'marketplace', marketplace: 'local-fallback', plugin: 'local-pack' },
+      target: { scope: 'user' },
+    });
+    const reqToml = join(h.agentHome, 'requirements.toml');
+    writeFileSync(reqToml, 'strict_known_marketplaces = []\n');
+    await expect(
+      h.service.install({ planId: planPolicyLockdown.planId, selectedNames: ['local-mkt-skill'] }),
+    ).rejects.toMatchObject({
+      status: 403,
+      code: 'E_FORBIDDEN',
+      reason: SKILL_REFUSAL_REASONS.policyBlocked,
+    });
+    expect(existsSync(join(h.agentHome, 'skills', 'local-mkt-skill'))).toBe(false);
+
+    // 3b. Malformed local policy TOML added between plan() and install() also fails closed with 403 E_FORBIDDEN.
+    writeFileSync(reqToml, 'not valid = [toml\n');
+    await expect(
+      h.service.install({ planId: planPolicyLockdown.planId, selectedNames: ['local-mkt-skill'] }),
+    ).rejects.toMatchObject({
+      status: 403,
+      code: 'E_FORBIDDEN',
+      reason: SKILL_REFUSAL_REASONS.policyBlocked,
+    });
+    rmSync(reqToml, { force: true });
+
+    // 4. Inspect succeeding with lockdown between plan() and install() blocks local-folder marketplace with 403 E_FORBIDDEN.
+    inspectMode = 'lockdown';
+    await expect(
+      h.service.install({ planId: planPolicyLockdown.planId, selectedNames: ['local-mkt-skill'] }),
+    ).rejects.toMatchObject({
+      status: 403,
+      code: 'E_FORBIDDEN',
+      reason: SKILL_REFUSAL_REASONS.policyBlocked,
+    });
+    await h.service.cancelPlan(planPolicyLockdown.planId);
+
+    // 4b. Non-default managedSettingsPath reported by inspect during plan() is retained and enforced during install() even if inspect fails later.
+    const customManagedPath = join(base, 'custom-enterprise', 'managed-settings.json');
+    mkdirSync(join(base, 'custom-enterprise'), { recursive: true });
+    inspectManagedSettingsPath = customManagedPath;
+    inspectMode = 'ok';
+    const planCustomManaged = await h.service.plan({
+      source: { kind: 'marketplace', marketplace: 'local-fallback', plugin: 'local-pack' },
+      target: { scope: 'user' },
+    });
+    writeFileSync(customManagedPath, JSON.stringify({ strictKnownMarketplaces: [] }));
+    inspectMode = 'fail';
+    await expect(
+      h.service.install({ planId: planCustomManaged.planId, selectedNames: ['local-mkt-skill'] }),
+    ).rejects.toMatchObject({
+      status: 403,
+      code: 'E_FORBIDDEN',
+      reason: SKILL_REFUSAL_REASONS.policyBlocked,
+    });
+    expect(existsSync(join(h.agentHome, 'skills', 'local-mkt-skill'))).toBe(false);
+    inspectManagedSettingsPath = undefined;
+    await h.service.cancelPlan(planCustomManaged.planId);
+
+    // 5. Remote git (`kind: 'git'`) and git-backed marketplace (`kind: 'marketplace-git'`) STILL fail closed with 503 E_UNAVAILABLE when inspect fails between plan() and install().
+    inspectMode = 'ok';
+    const remotePlan = await h.service.plan({
+      source: { kind: 'git', input: remoteRepo.bareUrl },
+      target: { scope: 'user' },
+    });
+    const gitMarketPlan = await h.service.plan({
+      source: { kind: 'marketplace', marketplace: 'git-market', plugin: 'vendored-pack' },
+      target: { scope: 'user' },
+    });
+    inspectMode = 'fail';
+    await expect(
+      h.service.install({ planId: remotePlan.planId, selectedNames: ['remote-git-skill'] }),
+    ).rejects.toMatchObject({
+      status: 503,
+      code: 'E_UNAVAILABLE',
+      reason: SKILL_REFUSAL_REASONS.policyBlocked,
+    });
+    await expect(
+      h.service.install({ planId: gitMarketPlan.planId, selectedNames: ['vendored-git-skill'] }),
+    ).rejects.toMatchObject({
+      status: 503,
+      code: 'E_UNAVAILABLE',
+      reason: SKILL_REFUSAL_REASONS.policyBlocked,
+    });
+    expect(existsSync(join(h.agentHome, 'skills', 'remote-git-skill'))).toBe(false);
+    expect(existsSync(join(h.agentHome, 'skills', 'vendored-git-skill'))).toBe(false);
+  });
 });

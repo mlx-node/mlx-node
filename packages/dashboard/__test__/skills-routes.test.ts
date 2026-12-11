@@ -340,6 +340,13 @@ describe('skills routes — input validation', () => {
       { method: 'GET', path: '/api/skills/detail?name=foo&dirName=.hidden' },
       { method: 'GET', path: '/api/skills/detail?name=foo&dirName=a%2Fb' },
       { method: 'GET', path: `/api/skills/detail?name=foo&dirName=${'a'.repeat(101)}` },
+      { method: 'GET', path: '/api/skills/detail?name=foo&path=' },
+      { method: 'GET', path: '/api/skills/detail?name=foo&path=%20%20%20' },
+      { method: 'GET', path: '/api/skills/detail?name=foo&path=relative%2Fdir' },
+      { method: 'GET', path: '/api/skills/detail?name=foo&path=..' },
+      { method: 'GET', path: '/api/skills/detail?name=foo&path=%2Ftmp%2Fbad%00path' },
+      { method: 'GET', path: `/api/skills/detail?name=foo&path=/${'a'.repeat(4096)}` },
+      { method: 'GET', path: '/api/skills/detail?name=foo&path=%2Fa&path=%2Fb' },
       { method: 'GET', path: '/api/skills/detail?name=foo&extra=1' },
       { method: 'GET', path: '/api/skills/detail?name=foo', body: { bad: 1 } },
       // POST /api/skills/plan
@@ -825,6 +832,93 @@ describe('skills routes — full lifecycle', () => {
     expect(readFileSync(join(agentHome, 'skills', 'beta', 'SKILL.md'), 'utf8')).toContain(
       'Beta local edits MUST survive.',
     );
+  });
+
+  it('forwards valid path on GET /api/skills/detail to return an exact external duplicate skill', async () => {
+    let externalSkillPath = '';
+    const { rt, homeDir, agentHome } = startRuntime({
+      runAgent: async (args) => {
+        if (args[0] === 'inspect') {
+          return {
+            ended: 'exit',
+            code: 0,
+            stdout: JSON.stringify({
+              projectTrusted: true,
+              skills: [
+                {
+                  name: 'dup',
+                  description: 'External agents duplicate',
+                  source: { type: 'user', path: join(externalSkillPath, 'SKILL.md') },
+                  userInvocable: true,
+                  disabled: false,
+                },
+              ],
+              permissions: { marketplaceAllowlist: [], marketplaceLockdownSources: [], managedMarketplaces: [] },
+            }),
+            stderr: '',
+          };
+        }
+        return { ended: 'exit', code: 0, stdout: '[]', stderr: '' };
+      },
+    });
+
+    const nativeDir = join(agentHome, 'skills', 'dup');
+    const agentsDir = join(homeDir, '.agents', 'skills', 'dup');
+    writeFiles(nativeDir, { 'SKILL.md': '---\nname: dup\ndescription: Native dup\n---\nNative route body.' });
+    writeFiles(agentsDir, {
+      'SKILL.md': '---\nname: dup\ndescription: External agents dup\n---\nExternal route body.',
+    });
+    externalSkillPath = realpathSync(agentsDir);
+
+    const extDetail = await expectOkBody<SkillDetailResponse>(
+      rt.call({
+        method: 'GET',
+        path: `/api/skills/detail?${new URLSearchParams({ scope: 'user', name: 'dup', path: externalSkillPath }).toString()}`,
+      }),
+    );
+    expect(extDetail.skill.name).toBe('dup');
+    expect(extDetail.skill.path).toBe(externalSkillPath);
+    expect(extDetail.skill.canRemove).toBe(false);
+    expect(extDetail.skill.dirName).toBeUndefined();
+    expect(extDetail.skill.origin).toBe('agents');
+    expect(extDetail.markdown).toContain('External route body.');
+
+    // Native dirName returns native copy; contradictory dirName + external path returns 404.
+    const nativeDetail = await expectOkBody<SkillDetailResponse>(
+      rt.call({ method: 'GET', path: '/api/skills/detail?scope=user&name=dup&dirName=dup' }),
+    );
+    expect(nativeDetail.skill.canRemove).toBe(true);
+    expect(nativeDetail.skill.dirName).toBe('dup');
+    expect(nativeDetail.markdown).toContain('Native route body.');
+
+    const contradictory = await rt.call({
+      method: 'GET',
+      path: `/api/skills/detail?${new URLSearchParams({ scope: 'user', name: 'dup', dirName: 'dup', path: externalSkillPath }).toString()}`,
+    });
+    expect(contradictory).toMatchObject({ ok: false, status: 404, code: 'E_NOT_FOUND' });
+
+    // POSIX folder names containing a tab character (`Tab\tSeparated`) are accepted via URL-encoded `path`.
+    if (process.platform !== 'win32') {
+      await rt.close();
+      const fallback = startRuntime({
+        runAgent: async () => ({ ended: 'exit', code: 1, stdout: '', stderr: 'inspect unavailable' }),
+      });
+      const fallbackTabDir = join(fallback.homeDir, '.agents', 'skills', 'Tab\tSeparated');
+      writeFiles(fallbackTabDir, {
+        'SKILL.md': '---\nname: tab-separated\ndescription: Tab folder\n---\nTab separated route body.',
+      });
+      const fallbackTabRealPath = realpathSync(fallbackTabDir);
+      const tabDetail = await expectOkBody<SkillDetailResponse>(
+        fallback.rt.call({
+          method: 'GET',
+          path: `/api/skills/detail?${new URLSearchParams({ scope: 'user', name: 'tab-separated', path: fallbackTabRealPath }).toString()}`,
+        }),
+      );
+      expect(tabDetail.skill.name).toBe('tab-separated');
+      expect(tabDetail.skill.path).toBe(fallbackTabRealPath);
+      expect(tabDetail.skill.dirName).toBeUndefined();
+      expect(tabDetail.markdown).toContain('Tab separated route body.');
+    }
   });
 
   it('blocks POST /api/skills/plan with 403/503 policy-blocked on agent-shaped lockdown or malformed schema without invoking git', async () => {

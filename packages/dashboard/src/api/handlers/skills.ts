@@ -5,6 +5,8 @@
  * `git` / `mlx-agent` subprocesses when an RPC call aborts or times out; never leaks raw stderr or paths.
  */
 
+import { isAbsolute } from 'node:path';
+
 import { noBody } from '../../chat/route-input.js';
 import { isSafeFolderName, isValidSkillName, MAX_SKILLS_PER_PLAN } from '../../chat/user-skills/scanner.js';
 import type { UserSkillsService } from '../../chat/user-skills/service.js';
@@ -142,6 +144,17 @@ function parseOptionalDirName(value: unknown, sourceLabel: 'Field' | 'Query'): s
   }
   if (!isSafeFolderName(value)) {
     throw new ApiError('E_BAD_REQUEST', 'Invalid skill folder name.', SKILL_REFUSAL_REASONS.invalidSkill);
+  }
+  return value;
+}
+
+function parseOptionalSkillPath(value: unknown, sourceLabel: 'Field' | 'Query'): string | undefined {
+  if (value === undefined || (sourceLabel === 'Query' && value === null)) return undefined;
+  if (typeof value !== 'string') {
+    throw ApiError.badRequest(`${sourceLabel} "path" must be a string.`);
+  }
+  if (value.trim() === '' || value.length > MAX_PATH_CHARS || value.includes('\0') || !isAbsolute(value)) {
+    throw new ApiError('E_BAD_REQUEST', 'Invalid skill path.', SKILL_REFUSAL_REASONS.invalidSkill);
   }
   return value;
 }
@@ -392,17 +405,18 @@ export function handleSkillsList(ctx: MainApiContext, req: ApiRequest): Promise<
   });
 }
 
-/** `GET /api/skills/detail?scope=user|project&project=<path>&name=<name>[&dirName=<folder>]` */
+/** `GET /api/skills/detail?scope=user|project&project=<path>&name=<name>[&dirName=<folder>][&path=<skillPath>]` */
 export function handleSkillDetail(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {
   return guardSkills(() => {
     const svc = service(ctx);
     noBody(requireBody(req));
-    assertAllowedQueryKeys(req.query, ['scope', 'project', 'name', 'dirName']);
+    assertAllowedQueryKeys(req.query, ['scope', 'project', 'name', 'dirName', 'path']);
     const scope = parseScope(req.query.get('scope'), false, 'Query');
     const project = parseOptionalProject(req.query.get('project'), 'Query');
     const name = parseSkillName(req.query.get('name'), 'Query');
     const dirName = parseOptionalDirName(req.query.get('dirName'), 'Query');
-    return svc.detail(scope, project, name, dirName, req.signal);
+    const skillPath = parseOptionalSkillPath(req.query.get('path'), 'Query');
+    return svc.detail(scope, project, name, dirName, req.signal, skillPath);
   });
 }
 

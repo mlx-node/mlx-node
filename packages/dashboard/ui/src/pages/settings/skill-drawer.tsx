@@ -154,10 +154,12 @@ function SkillDrawerBody(
   const effectiveDirName = props.dirName ?? skill.dirName;
   const params = new URLSearchParams({ scope, name: skill.name });
   if (scope === 'project' && project !== undefined) params.set('project', project);
-  const detailPath =
-    effectiveDirName !== undefined && effectiveDirName !== ''
-      ? `/skills/detail?${params.toString()}&dirName=${encodeURIComponent(effectiveDirName)}`
-      : `/skills/detail?${params.toString()}`;
+  if (effectiveDirName !== undefined && effectiveDirName !== '') {
+    params.set('dirName', effectiveDirName);
+  } else if (skill.path !== '') {
+    params.set('path', skill.path);
+  }
+  const detailPath = `/skills/detail?${params.toString()}`;
   const detail = useJson<SkillDetailResponse>(detailPath);
 
   const [updating, setUpdating] = useState(false);
