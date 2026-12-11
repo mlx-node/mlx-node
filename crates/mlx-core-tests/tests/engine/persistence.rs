@@ -1012,3 +1012,89 @@ mod checkpoint_tests {
         fs::remove_dir_all(&work).ok();
     }
 }
+
+mod small_metal_prefault_tests {
+    use mlx_core::engine::persistence::should_prefault_small_metal_pool_for;
+
+    const MIB: u64 = 1u64 << 20;
+    const GIB: u64 = 1u64 << 30;
+    const CI_VM_WORKING_SET: u64 = 5_010_305_024; // ~4.67 GiB
+    const QWEN3_UNCAPPED_POOL: u64 = 1_921_997_824; // ~1.79 GiB
+
+    #[test]
+    fn non_metal_never_prefaults() {
+        assert!(!should_prefault_small_metal_pool_for(
+            false,
+            Some(CI_VM_WORKING_SET),
+            QWEN3_UNCAPPED_POOL,
+        ));
+        assert!(!should_prefault_small_metal_pool_for(
+            false,
+            Some(8 * GIB),
+            GIB,
+        ));
+    }
+
+    #[test]
+    fn working_set_bounds_gate_prefault() {
+        assert!(!should_prefault_small_metal_pool_for(
+            true,
+            None,
+            QWEN3_UNCAPPED_POOL,
+        ));
+        assert!(!should_prefault_small_metal_pool_for(
+            true,
+            Some(0),
+            QWEN3_UNCAPPED_POOL,
+        ));
+        assert!(should_prefault_small_metal_pool_for(
+            true,
+            Some(CI_VM_WORKING_SET),
+            QWEN3_UNCAPPED_POOL,
+        ));
+        assert!(should_prefault_small_metal_pool_for(
+            true,
+            Some(16 * GIB - 1),
+            GIB,
+        ));
+        assert!(!should_prefault_small_metal_pool_for(
+            true,
+            Some(16 * GIB),
+            QWEN3_UNCAPPED_POOL,
+        ));
+        assert!(!should_prefault_small_metal_pool_for(
+            true,
+            Some(48 * GIB),
+            QWEN3_UNCAPPED_POOL,
+        ));
+    }
+
+    #[test]
+    fn pool_size_threshold_keeps_small_pools_lazy() {
+        assert!(!should_prefault_small_metal_pool_for(
+            true,
+            Some(CI_VM_WORKING_SET),
+            256 * MIB,
+        ));
+        assert!(!should_prefault_small_metal_pool_for(
+            true,
+            Some(CI_VM_WORKING_SET),
+            741 * MIB,
+        ));
+        assert!(!should_prefault_small_metal_pool_for(
+            true,
+            Some(CI_VM_WORKING_SET),
+            GIB - 1,
+        ));
+        assert!(should_prefault_small_metal_pool_for(
+            true,
+            Some(CI_VM_WORKING_SET),
+            GIB,
+        ));
+        assert!(should_prefault_small_metal_pool_for(
+            true,
+            Some(CI_VM_WORKING_SET),
+            QWEN3_UNCAPPED_POOL,
+        ));
+    }
+}

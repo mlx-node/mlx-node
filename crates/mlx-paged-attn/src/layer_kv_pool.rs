@@ -227,7 +227,6 @@ impl LayerPlanes {
     /// are fresh zero-filled buffers: the in-place prefill attention runs PV
     /// over a visible block's never-written V slots with probability 0, and
     /// 0 x NaN would poison the row.
-    #[cfg(test)]
     fn zero_from(&self, blit: &metal::BlitCommandEncoder, bytes: &PlaneBytes, from_blocks: u32) {
         for (plane, buffer) in self.planes() {
             let offset = bytes
@@ -242,7 +241,6 @@ impl LayerPlanes {
     }
 
     /// Zero every plane of `layers`, waiting for the blit.
-    #[cfg(test)]
     fn zero_all(
         state: &crate::metal::MetalState,
         layers: &[LayerPlanes],
@@ -2070,6 +2068,36 @@ impl LayerKVPool {
                 }),
                 io_lock: std::sync::Mutex::new(()),
             })
+        }
+    }
+
+    /// Eagerly zero-fill every Metal plane in the pool and wait for the blit
+    /// to complete so backing pages are faulted in before inference begins.
+    ///
+    /// No-op on non-macOS backends.
+    pub fn prefault_metal_planes(&self) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            use crate::metal::MetalState;
+
+            let state = MetalState::get()?;
+            let bytes = Self::plane_bytes_for(
+                &self.config,
+                self.cache_dtype,
+                self.layout,
+                self.index_dtype,
+            )?;
+            let inner = self.inner_read();
+            LayerPlanes::zero_all(
+                state,
+                &inner.layers,
+                &bytes,
+                "LayerKVPool::prefault_metal_planes",
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(())
         }
     }
 
@@ -9748,6 +9776,34 @@ mod zero_fill_tests {
             LayerPlanes::zero_all(state, &pool.inner_read().layers, &bytes, "zero_fill_tests")
                 .unwrap();
             assert_eq!(nonzero(&pool, &ids), 0, "{dtype:?}: filled planes");
+        }
+    }
+
+    #[test]
+    fn prefault_metal_planes_zeroes_dirty_planes() {
+        if MetalState::get().is_err() {
+            return;
+        }
+        for dtype in [MetalDtype::BFloat16, MetalDtype::Int8] {
+            let pool = LayerKVPool::new(config(), 4, 4, dtype).unwrap();
+            let (key_blob, value_blob) = pool.block_blob_bytes().unwrap();
+            let ids: Vec<u32> = (0..4).collect();
+            for layer in 0..2 {
+                pool.write_blocks_from_host(
+                    layer,
+                    &ids,
+                    &vec![0xab; 4 * key_blob as usize],
+                    &vec![0xcd; 4 * value_blob as usize],
+                )
+                .unwrap();
+            }
+            assert!(nonzero(&pool, &ids) > 0, "{dtype:?}: dirty planes");
+            pool.prefault_metal_planes().unwrap();
+            assert_eq!(
+                nonzero(&pool, &ids),
+                0,
+                "{dtype:?}: prefault_metal_planes must zero all planes"
+            );
         }
     }
 }

@@ -806,6 +806,73 @@ mod tests {
         }
     }
 
+    /// When `paged_cache_memory_mb` is `None`, `Qwen3Inner::new` must defer
+    /// `paged_adapter` construction until `size_paged_pool_after_weight_load`
+    /// so dense checkpoint loading does not allocate a throwaway 2 GiB pool
+    /// before weights materialize. An explicit `Some(256)` cap still builds
+    /// the adapter immediately.
+    #[test]
+    fn test_qwen3_inner_defers_paged_adapter_when_memory_mb_is_none() {
+        let mut deferred_cfg = paged_tiny_config(Some(true));
+        deferred_cfg.paged_cache_memory_mb = None;
+        let deferred = Qwen3Inner::new(deferred_cfg)
+            .expect("Qwen3Inner::new must defer paged_adapter when paged_cache_memory_mb is None");
+        assert!(
+            deferred.paged_adapter.is_none(),
+            "paged_adapter must be None when paged_cache_memory_mb is None"
+        );
+
+        if !mlx_core::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        let explicit_cfg = paged_tiny_config(Some(true));
+        assert_eq!(explicit_cfg.paged_cache_memory_mb, Some(256));
+        match Qwen3Inner::new(explicit_cfg) {
+            Ok(inner) => {
+                assert!(
+                    inner.paged_adapter.is_some(),
+                    "paged_adapter must be Some when paged_cache_memory_mb is Some(256)"
+                );
+            }
+            Err(err) => {
+                let msg = err.reason.to_string();
+                if msg.contains("No Metal device found") {
+                    eprintln!("skipping explicit-cap check (no Metal device): {msg}");
+                    return;
+                }
+                panic!("unexpected Qwen3Inner::new failure: {msg}");
+            }
+        }
+    }
+
+    /// Even when `paged_cache_memory_mb` is `None` (deferring pool allocation
+    /// to `size_paged_pool_after_weight_load`), `Qwen3Inner::new` must still
+    /// validate paged block geometry up front so invalid `paged_block_size`
+    /// values (such as `0`) return an `Err` immediately instead of passing
+    /// construction or panicking later in `div_ceil(0)`.
+    #[test]
+    fn test_qwen3_inner_rejects_invalid_paged_block_size_when_deferred() {
+        if !mlx_core::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        for bad_block_size in [0, 64] {
+            let mut cfg = paged_tiny_config(Some(true));
+            cfg.paged_cache_memory_mb = None;
+            cfg.paged_block_size = Some(bad_block_size);
+            let err = match Qwen3Inner::new(cfg) {
+                Ok(_) => panic!(
+                    "Qwen3Inner::new must reject paged_block_size={bad_block_size} even when deferred"
+                ),
+                Err(err) => err,
+            };
+            assert!(
+                err.reason.contains("block_size"),
+                "expected block_size error for paged_block_size={bad_block_size}, got: {}",
+                err.reason
+            );
+        }
+    }
+
     /// **Smoke test for `paged_turn_sync_core`**. Without real weights /
     /// tokenizer we cannot drive the full chat path, but we CAN drive the
     /// underlying `run_paged_prefill_chunk` + `run_paged_decode_step`

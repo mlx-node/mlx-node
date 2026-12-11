@@ -1319,6 +1319,52 @@ where
     })
 }
 
+/// Threshold below which a Metal host's recommended working set is treated
+/// as memory-constrained (e.g. 8–16 GB Macs and the 7 GB CI runner).
+const SMALL_METAL_WORKING_SET_THRESHOLD_BYTES: u64 = 16 * (1u64 << 30);
+
+/// Only pre-fault pools at or above 1 GiB so small capped pools (e.g.
+/// 256 MiB tests or 741 MiB LFM2) keep fast lazy allocation.
+const SMALL_METAL_PREFAULT_MIN_POOL_BYTES: u64 = 1u64 << 30;
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) fn should_prefault_small_metal_pool_for(
+    is_metal: bool,
+    working_set_bytes: Option<u64>,
+    pool_bytes: u64,
+) -> bool {
+    should_prefault_small_metal_pool_for_inner(is_metal, working_set_bytes, pool_bytes)
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn should_prefault_small_metal_pool_for(
+    is_metal: bool,
+    working_set_bytes: Option<u64>,
+    pool_bytes: u64,
+) -> bool {
+    should_prefault_small_metal_pool_for_inner(is_metal, working_set_bytes, pool_bytes)
+}
+
+fn should_prefault_small_metal_pool_for_inner(
+    is_metal: bool,
+    working_set_bytes: Option<u64>,
+    pool_bytes: u64,
+) -> bool {
+    is_metal
+        && pool_bytes >= SMALL_METAL_PREFAULT_MIN_POOL_BYTES
+        && working_set_bytes
+            .is_some_and(|ws| ws > 0 && ws < SMALL_METAL_WORKING_SET_THRESHOLD_BYTES)
+}
+
+pub(crate) fn should_prefault_small_metal_pool(pool_bytes: u64) -> bool {
+    should_prefault_small_metal_pool_for(
+        crate::accelerator::host_has_metal(),
+        crate::engine::memory_plan::recommended_working_set(),
+        pool_bytes,
+    )
+}
+
 /// Construct a fixed-capacity [`PagedKVCacheAdapter`] backed by a
 /// [`mlx_paged_attn::BlockAllocator`] and [`mlx_paged_attn::LayerKVPool`].
 pub(crate) fn build_paged_kv_adapter(

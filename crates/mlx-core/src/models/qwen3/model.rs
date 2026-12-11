@@ -1231,6 +1231,11 @@ pub fn verify_cache_prefix_pure(
 
 impl Qwen3Inner {
     /// Create a new Qwen3Inner with the given configuration.
+    ///
+    /// When paged attention is enabled without an explicit
+    /// `paged_cache_memory_mb` override, defers `paged_adapter` construction so
+    /// [`Self::size_paged_pool_after_weight_load`] allocates the final pool
+    /// once after weights materialize (matching [`Self::from_loaded_inference`]).
     pub fn new(config: Qwen3Config) -> Result<Self> {
         let embedding = Embedding::new(config.vocab_size as u32, config.hidden_size as u32)?;
 
@@ -1274,60 +1279,57 @@ impl Qwen3Inner {
         // Default to ON on Metal and CUDA GPU backends; on CPU-only builds
         // leave the adapter None so `paged_adapter.is_some()` falls through to
         // the flat path. Callers can still opt out with
-        // `use_block_paged_cache: Some(false)`.
+        // `use_block_paged_cache: Some(false)`. When `paged_cache_memory_mb`
+        // is unset, defer construction until `size_paged_pool_after_weight_load`
+        // so the dense load path does not allocate a throwaway pool before
+        // weights materialize.
         let paged_adapter = if config.use_block_paged_cache.unwrap_or(true)
             && crate::engine::persistence::paged_kv_backend_available()
         {
             let block_size = config.paged_block_size.unwrap_or(16);
-            let gpu_memory_mb = config.paged_cache_memory_mb.unwrap_or(2048);
             let pa_config = mlx_paged_attn::PagedAttentionConfig {
                 block_size,
-                gpu_memory_mb,
-                head_size: config.head_dim as u32,
-                num_kv_heads: config.num_kv_heads as u32,
-                num_layers: config.num_layers as u32,
-                max_seq_len: Some(config.max_position_embeddings as u32),
+                gpu_memory_mb: config
+                    .paged_cache_memory_mb
+                    .unwrap_or(mlx_paged_attn::MIN_GPU_MEMORY_MB),
+                head_size: u32::try_from(config.head_dim).unwrap_or(0),
+                num_kv_heads: u32::try_from(config.num_kv_heads).unwrap_or(0),
+                num_layers: u32::try_from(config.num_layers).unwrap_or(0),
+                max_seq_len: u32::try_from(config.max_position_embeddings).ok(),
                 max_batch_size: Some(scheduler_max_num_seqs_for(32) as u32),
             };
+            pa_config
+                .validate()
+                .map_err(|e| Error::from_reason(format!("Invalid Qwen3 paged KV config: {e}")))?;
 
-            let cache_dtype = mlx_paged_attn::metal::MetalDtype::BFloat16;
-            let num_blocks = pa_config.calculate_num_blocks(cache_dtype);
-            if num_blocks == 0 {
-                return Err(napi::Error::from_reason(format!(
-                    "Block-paged adapter: gpu_memory_mb={gpu_memory_mb} too small to hold any \
-                     blocks (head_size={}, num_kv_heads={}, block_size={}, num_layers={})",
-                    pa_config.head_size,
-                    pa_config.num_kv_heads,
-                    pa_config.block_size,
-                    pa_config.num_layers,
-                )));
+            if let Some(gpu_memory_mb) = config.paged_cache_memory_mb {
+                let cache_dtype = mlx_paged_attn::metal::MetalDtype::BFloat16;
+                let num_blocks = pa_config.calculate_num_blocks(cache_dtype);
+                if num_blocks == 0 {
+                    return Err(Error::from_reason(format!(
+                        "Block-paged adapter: gpu_memory_mb={gpu_memory_mb} too small to hold any \
+                         blocks (head_size={}, num_kv_heads={}, block_size={}, num_layers={})",
+                        pa_config.head_size,
+                        pa_config.num_kv_heads,
+                        pa_config.block_size,
+                        pa_config.num_layers,
+                    )));
+                }
+                let adapter = crate::engine::persistence::build_paged_kv_adapter(
+                    pa_config,
+                    num_blocks,
+                    block_size,
+                    cache_dtype,
+                    "Qwen3",
+                )?;
+                info!(
+                    "Block-paged adapter enabled: num_blocks={num_blocks}, block_size={block_size}, \
+                     gpu_memory_mb={gpu_memory_mb}, cache_dtype=BFloat16"
+                );
+                Some(adapter)
+            } else {
+                None
             }
-
-            let allocator = Arc::new(std::sync::Mutex::new(mlx_paged_attn::BlockAllocator::new(
-                num_blocks, num_blocks, block_size,
-            )));
-
-            // BFloat16 = Qwen3 production dtype.
-            let pool =
-                mlx_paged_attn::LayerKVPool::new(pa_config, num_blocks, num_blocks, cache_dtype)
-                    .map_err(|e| {
-                        napi::Error::from_reason(format!(
-                            "Failed to construct LayerKVPool for block-paged adapter: {e}"
-                        ))
-                    })?;
-
-            let adapter =
-                PagedKVCacheAdapter::new(allocator, Arc::new(pool), block_size).map_err(|e| {
-                    napi::Error::from_reason(format!(
-                        "Failed to construct PagedKVCacheAdapter: {e}"
-                    ))
-                })?;
-
-            info!(
-                "Block-paged adapter enabled: num_blocks={num_blocks}, block_size={block_size}, \
-                 gpu_memory_mb={gpu_memory_mb}, cache_dtype=BFloat16"
-            );
-            Some(adapter)
         } else {
             None
         };
@@ -1560,7 +1562,7 @@ impl Qwen3Inner {
         self.project_logits(&h)
     }
 
-    /// Rebuild the provisional constructor-time pool after weights are
+    /// Size and allocate the uncapped paged KV pool after weights are
     /// materialized, using the scheduler policy and live Metal budget. The
     /// load-time probe can now see the model weights, so the selected pool is
     /// capped against the real working set instead of double-budgeting them.
@@ -1573,13 +1575,18 @@ impl Qwen3Inner {
         if self.paged_adapter.is_some() && self.config.paged_cache_memory_mb.is_some() {
             return Ok(());
         }
-        // Drop the provisional pool before sizing/allocating its replacement.
-        // It is still empty here: production calls this immediately after
-        // weight materialization and before cold-tier attachment or inference.
+        // Drop any pre-existing pool before sizing/allocating its replacement.
+        // Both `new` and `from_loaded_inference` defer pool construction when
+        // `paged_cache_memory_mb` is unset, so this is normally already `None`.
         self.paged_adapter = None;
         self.pool_cache_limit_guard = None;
 
         let block_size = self.config.paged_block_size.unwrap_or(16);
+        if ![8, 16, 32].contains(&block_size) {
+            return Err(Error::from_reason(format!(
+                "Invalid Qwen3 paged_block_size: {block_size}. Must be 8, 16, or 32."
+            )));
+        }
         let trained_context = u32::try_from(self.config.max_position_embeddings)
             .unwrap_or(1)
             .max(1);
@@ -1626,6 +1633,13 @@ impl Qwen3Inner {
             },
         )?;
         let mut pool = sized.pool;
+        if crate::engine::persistence::should_prefault_small_metal_pool(sized.selected_bytes)
+            && let Err(error) = pool.prefault_metal_planes()
+        {
+            tracing::warn!(
+                "Qwen3 KV pool prefault failed (retaining lazy zero-initialized Metal buffers): {error}"
+            );
+        }
         pool.set_activations(self.activations);
         self.paged_adapter = Some(pool);
         self.pool_cache_limit_guard = Some(sized.guard);

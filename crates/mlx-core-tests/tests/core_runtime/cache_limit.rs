@@ -333,7 +333,14 @@ fn non_metal_backend_keeps_full_budget_cap_without_steady_clamp() {
 
 #[test]
 fn metal_steady_cache_cap_scales_and_clamps_1_to_4_gib() {
+    const MIB: u64 = 1u64 << 20;
+    const CI_VM_WIRED: u64 = 5_010_305_024; // ~4.67 GiB on 7 GB CI runner
+
     assert_eq!(metal_steady_cache_cap(0), GB);
+    assert_eq!(metal_steady_cache_cap(GB), 128 * MIB);
+    assert_eq!(metal_steady_cache_cap(2 * GB), 128 * MIB);
+    assert_eq!(metal_steady_cache_cap(CI_VM_WIRED), CI_VM_WIRED / 16);
+    assert_eq!(metal_steady_cache_cap(8 * GB), 512 * MIB);
     assert_eq!(metal_steady_cache_cap(16 * GB), GB);
     assert_eq!(metal_steady_cache_cap(24 * GB), (24 * GB) / 16);
     assert_eq!(metal_steady_cache_cap(32 * GB), 2 * GB);
@@ -341,6 +348,32 @@ fn metal_steady_cache_cap_scales_and_clamps_1_to_4_gib() {
     assert_eq!(metal_steady_cache_cap(64 * GB), 4 * GB);
     assert_eq!(metal_steady_cache_cap(96 * GB), 4 * GB);
     assert_eq!(metal_steady_cache_cap(192 * GB), 4 * GB);
+}
+
+#[test]
+fn small_ram_metal_tight_fit_caps_below_one_gib_while_non_metal_keeps_floor() {
+    const CI_VM_WIRED: u64 = 5_010_305_024; // ~4.67 GiB
+    let weights = (1.11 * ONE_GIB) as u64;
+    let pool_bytes = (1.79 * ONE_GIB) as u64;
+    let headroom = 4 * GB;
+
+    let metal_cap = compute_cache_limit_with_headroom_for_backend(
+        weights,
+        pool_bytes,
+        CI_VM_WIRED,
+        headroom,
+        true,
+    );
+    let non_metal_cap = compute_cache_limit_with_headroom_for_backend(
+        weights,
+        pool_bytes,
+        CI_VM_WIRED,
+        headroom,
+        false,
+    );
+
+    assert_eq!(metal_cap, CI_VM_WIRED / 16);
+    assert_eq!(non_metal_cap, MIN_FREELIST_BYTES);
 }
 
 #[test]
