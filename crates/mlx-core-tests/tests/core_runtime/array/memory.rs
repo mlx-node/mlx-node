@@ -1,7 +1,7 @@
 use mlx_core::array::memory::{
     FreeReleasedSources, PAGED_PREFILL_CHUNK_SIZE_DEFAULT,
     PRIVACY_FILTER_CACHE_CLEAR_INTERVAL_DEFAULT, SoftTrimPhase, TEST_CLEAR_CACHE_CALLS,
-    TEST_SOFT_TRIM_CALLS, TEST_TRIM_CACHE_CALLS, materialize_weights,
+    TEST_SOFT_TRIM_CALLS, TEST_TRIM_CACHE_CALLS, cuda_soft_trim_effective_cap, materialize_weights,
     maybe_clear_cache_for_paged_step, paged_decode_cache_clear_interval, parse_chunk_size,
     parse_privacy_filter_cache_clear_interval, should_clear_for_privacy_filter_call,
     soft_trim_bounds, soft_trim_bounds_for_cuda, soft_trim_bounds_for_metal_cap, soft_trim_cache,
@@ -437,6 +437,30 @@ fn soft_trim_bounds_and_soft_trim_cache_enforce_2x_hysteresis() {
     assert_eq!(
         soft_trim_bounds_for_cuda(SoftTrimPhase::Decode, 10 * GIB, Some(128 * GIB)),
         (2 * GIB, GIB)
+    );
+
+    // Windows WDDM clamps even large coordinator active_cap_bytes (e.g. 102 GiB on
+    // 128 GiB Spark N1X) to the 8 GiB WDDM pool ceiling so Prefill trims 4 GiB -> 2 GiB
+    // instead of climbing past 8 GiB into WDDM thrash; tighter coordinator caps stay intact.
+    assert_eq!(
+        cuda_soft_trim_effective_cap(Some(102 * GIB), 128 * GIB, true),
+        Some(8 * GIB)
+    );
+    assert_eq!(
+        soft_trim_bounds_for_cuda(
+            SoftTrimPhase::Prefill,
+            8 * GIB,
+            cuda_soft_trim_effective_cap(Some(102 * GIB), 128 * GIB, true)
+        ),
+        (4 * GIB, 2 * GIB)
+    );
+    assert_eq!(
+        cuda_soft_trim_effective_cap(Some(2 * GIB), 128 * GIB, true),
+        Some(2 * GIB)
+    );
+    assert_eq!(
+        cuda_soft_trim_effective_cap(Some(102 * GIB), 128 * GIB, false),
+        Some(102 * GIB)
     );
 
     for phase in [SoftTrimPhase::Decode, SoftTrimPhase::Prefill] {
