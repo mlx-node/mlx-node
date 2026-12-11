@@ -652,27 +652,20 @@ impl ThreadHealth {
         }
     }
 
-    fn mark_panicked(&self, reason: String) {
+    fn store_panic_reason(&self, reason: String) {
         {
             let mut slot = self
                 .failure_reason
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if slot.is_none() {
+            if slot.is_none() || !self.panicked.load(Ordering::Acquire) {
                 *slot = Some(reason);
             }
         }
         self.panicked.store(true, Ordering::Release);
-        self.healthy.store(false, Ordering::Release);
-        self.in_handler.store(false, Ordering::SeqCst);
-        let _guard = self
-            .handler_settled_mu
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        self.handler_settled_cv.notify_all();
     }
 
-    fn mark_exited(&self, reason: Option<String>) {
+    fn store_exit_reason(&self, reason: Option<String>) {
         if let Some(reason) = reason {
             let mut slot = self
                 .failure_reason
@@ -682,13 +675,60 @@ impl ThreadHealth {
                 *slot = Some(reason);
             }
         }
-        self.healthy.store(false, Ordering::Release);
+    }
+
+    fn settle_handler(&self) {
         self.in_handler.store(false, Ordering::SeqCst);
         let _guard = self
             .handler_settled_mu
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         self.handler_settled_cv.notify_all();
+    }
+
+    /// Publish panic diagnostics, close the command receiver so neither
+    /// `ModelThread::send` nor a retained raw `cmd_sender()` can accept work
+    /// after unhealthy status becomes visible, then mark unhealthy and settle.
+    fn close_and_settle_panicked<Cmd>(
+        &self,
+        reason: String,
+        cmd_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Cmd>,
+    ) {
+        self.store_panic_reason(reason);
+        let close_panic = close_cmd_rx_safely(cmd_rx, self);
+        self.healthy.store(false, Ordering::Release);
+        self.settle_handler();
+        if let Some(close_reason) = close_panic {
+            tracing::error!("{close_reason}");
+        }
+    }
+
+    /// Publish optional exit diagnostics, close the command receiver, then
+    /// mark unhealthy and settle.
+    fn close_and_settle_exited<Cmd>(
+        &self,
+        reason: Option<String>,
+        cmd_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Cmd>,
+    ) {
+        self.store_exit_reason(reason);
+        let close_panic = close_cmd_rx_safely(cmd_rx, self);
+        self.healthy.store(false, Ordering::Release);
+        self.settle_handler();
+        if let Some(close_reason) = close_panic {
+            tracing::error!("{close_reason}");
+        }
+    }
+
+    fn mark_panicked(&self, reason: String) {
+        self.store_panic_reason(reason);
+        self.healthy.store(false, Ordering::Release);
+        self.settle_handler();
+    }
+
+    fn mark_exited(&self, reason: Option<String>) {
+        self.store_exit_reason(reason);
+        self.healthy.store(false, Ordering::Release);
+        self.settle_handler();
     }
 
     fn reason(&self) -> Option<String> {
@@ -777,6 +817,41 @@ fn clear_streams_before_thread_exit() {
 
 fn clear_streams_safely() {
     let _ = catch_unwind(AssertUnwindSafe(clear_streams_before_thread_exit));
+}
+
+fn close_cmd_rx_safely<Cmd>(
+    cmd_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Cmd>,
+    health: &ThreadHealth,
+) -> Option<String> {
+    // `UnboundedReceiver::close()` marks the channel closed and then
+    // synchronously invokes any wakers registered via `Sender::closed()`.
+    // Catch unwinds from custom wakers so unhealthy publication, handler
+    // settlement, and init error delivery always complete.
+    match catch_unwind(AssertUnwindSafe(|| cmd_rx.close())) {
+        Ok(()) => None,
+        Err(payload) => {
+            let reason = format!(
+                "Model thread panicked during shutdown: {}",
+                panic_payload_message(payload)
+            );
+            health.store_panic_reason(reason.clone());
+            Some(reason)
+        }
+    }
+}
+
+fn drop_cmd_rx_safely<Cmd>(
+    cmd_rx: tokio::sync::mpsc::UnboundedReceiver<Cmd>,
+    health: &ThreadHealth,
+) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(cmd_rx))) {
+        let reason = format!(
+            "Model thread panicked during shutdown: {}",
+            panic_payload_message(payload)
+        );
+        tracing::error!("{reason}");
+        health.mark_panicked(reason);
+    }
 }
 
 thread_local! {
@@ -970,9 +1045,10 @@ impl<Cmd: Send + 'static> ModelThread<Cmd> {
                         state
                     }
                     Ok(Err(error)) => {
-                        thread_health.mark_exited(Some(error.reason.clone()));
+                        thread_health
+                            .close_and_settle_exited(Some(error.reason.clone()), &mut cmd_rx);
                         send_init_result(&thread_init_tx, Err(error));
-                        drop(cmd_rx);
+                        drop_cmd_rx_safely(cmd_rx, &thread_health);
                         clear_streams_safely();
                         return;
                     }
@@ -981,16 +1057,19 @@ impl<Cmd: Send + 'static> ModelThread<Cmd> {
                             "Model thread panicked during init: {}",
                             panic_payload_message(payload)
                         );
+                        thread_health.close_and_settle_panicked(reason.clone(), &mut cmd_rx);
+                        send_init_result(
+                            &thread_init_tx,
+                            Err(napi::Error::from_reason(reason.clone())),
+                        );
                         tracing::error!("{reason}");
-                        thread_health.mark_panicked(reason.clone());
-                        send_init_result(&thread_init_tx, Err(napi::Error::from_reason(reason)));
-                        drop(cmd_rx);
+                        drop_cmd_rx_safely(cmd_rx, &thread_health);
                         clear_streams_safely();
                         return;
                     }
                 };
 
-                let mut panicked = false;
+                let mut panic_reason: Option<String> = None;
                 loop {
                     thread_health.enter_handler();
                     match catch_unwind(AssertUnwindSafe(|| loop_body(&mut state, &mut cmd_rx))) {
@@ -998,25 +1077,32 @@ impl<Cmd: Send + 'static> ModelThread<Cmd> {
                             thread_health.leave_handler();
                         }
                         Ok(LoopControl::Break) => {
-                            thread_health.leave_handler();
                             break;
                         }
                         Err(payload) => {
-                            let reason = format!(
+                            panic_reason = Some(format!(
                                 "Model thread panicked: {}",
                                 panic_payload_message(payload)
-                            );
-                            tracing::error!("{reason}");
-                            thread_health.mark_panicked(reason);
-                            panicked = true;
+                            ));
                             break;
                         }
                     }
                 }
-                // Close the command channel BEFORE dropping GPU/model state so
-                // queued and subsequent callers wake up immediately instead of
-                // blocking behind multi-gigabyte teardown.
-                drop(cmd_rx);
+                // Store the failure reason, close the command receiver, then
+                // mark unhealthy and settle BEFORE logging or dropping queued
+                // commands and GPU/model state so neither `send()` nor raw
+                // `cmd_sender()` can accept work after unhealthy status is
+                // visible and `wait_handler_settled()` never blocks behind
+                // slow I/O or destructors.
+                if let Some(reason) = panic_reason {
+                    thread_health.close_and_settle_panicked(reason.clone(), &mut cmd_rx);
+                    tracing::error!("{reason}");
+                } else {
+                    let reason = (!thread_health.shutdown_requested.load(Ordering::Acquire))
+                        .then(|| "Model thread exited unexpectedly".to_string());
+                    thread_health.close_and_settle_exited(reason, &mut cmd_rx);
+                }
+                drop_cmd_rx_safely(cmd_rx, &thread_health);
                 if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(state))) {
                     let reason = format!(
                         "Model thread panicked during shutdown: {}",
@@ -1024,12 +1110,6 @@ impl<Cmd: Send + 'static> ModelThread<Cmd> {
                     );
                     tracing::error!("{reason}");
                     thread_health.mark_panicked(reason);
-                    panicked = true;
-                }
-                if !panicked {
-                    let reason = (!thread_health.shutdown_requested.load(Ordering::Acquire))
-                        .then(|| "Model thread exited unexpectedly".to_string());
-                    thread_health.mark_exited(reason);
                 }
                 clear_streams_safely();
             }) {
@@ -1091,9 +1171,9 @@ impl<Cmd: Send + 'static> ModelThread<Cmd> {
                         state
                     }
                     Ok(Err(e)) => {
-                        thread_health.mark_exited(Some(e.reason.clone()));
+                        thread_health.close_and_settle_exited(Some(e.reason.clone()), &mut cmd_rx);
                         send_init_result(&thread_init_tx, Err(e));
-                        drop(cmd_rx);
+                        drop_cmd_rx_safely(cmd_rx, &thread_health);
                         clear_streams_safely();
                         return;
                     }
@@ -1102,31 +1182,47 @@ impl<Cmd: Send + 'static> ModelThread<Cmd> {
                             "Model thread panicked during init: {}",
                             panic_payload_message(payload)
                         );
+                        thread_health.close_and_settle_panicked(reason.clone(), &mut cmd_rx);
+                        send_init_result(
+                            &thread_init_tx,
+                            Err(napi::Error::from_reason(reason.clone())),
+                        );
                         tracing::error!("{reason}");
-                        thread_health.mark_panicked(reason.clone());
-                        send_init_result(&thread_init_tx, Err(napi::Error::from_reason(reason)));
-                        drop(cmd_rx);
+                        drop_cmd_rx_safely(cmd_rx, &thread_health);
                         clear_streams_safely();
                         return;
                     }
                 };
 
-                let mut panicked = false;
+                let mut panic_reason: Option<String> = None;
                 while let Some(cmd) = cmd_rx.blocking_recv() {
                     thread_health.enter_handler();
                     if let Err(payload) =
                         catch_unwind(AssertUnwindSafe(|| handler(&mut state, cmd)))
                     {
-                        let reason =
-                            format!("Model thread panicked: {}", panic_payload_message(payload));
-                        tracing::error!("{reason}");
-                        thread_health.mark_panicked(reason);
-                        panicked = true;
+                        panic_reason = Some(format!(
+                            "Model thread panicked: {}",
+                            panic_payload_message(payload)
+                        ));
                         break;
                     }
                     thread_health.leave_handler();
                 }
-                drop(cmd_rx);
+                // Store the failure reason, close the command receiver, then
+                // mark unhealthy and settle BEFORE logging or dropping queued
+                // commands and GPU/model state so neither `send()` nor raw
+                // `cmd_sender()` can accept work after unhealthy status is
+                // visible and `wait_handler_settled()` never blocks behind
+                // slow I/O or destructors.
+                if let Some(reason) = panic_reason {
+                    thread_health.close_and_settle_panicked(reason.clone(), &mut cmd_rx);
+                    tracing::error!("{reason}");
+                } else {
+                    let reason = (!thread_health.shutdown_requested.load(Ordering::Acquire))
+                        .then(|| "Model thread exited unexpectedly".to_string());
+                    thread_health.close_and_settle_exited(reason, &mut cmd_rx);
+                }
+                drop_cmd_rx_safely(cmd_rx, &thread_health);
                 if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(state))) {
                     let reason = format!(
                         "Model thread panicked during shutdown: {}",
@@ -1134,12 +1230,6 @@ impl<Cmd: Send + 'static> ModelThread<Cmd> {
                     );
                     tracing::error!("{reason}");
                     thread_health.mark_panicked(reason);
-                    panicked = true;
-                }
-                if !panicked {
-                    let reason = (!thread_health.shutdown_requested.load(Ordering::Acquire))
-                        .then(|| "Model thread exited unexpectedly".to_string());
-                    thread_health.mark_exited(reason);
                 }
                 clear_streams_safely();
             }) {
@@ -1168,6 +1258,7 @@ impl<Cmd: Send + 'static> ModelThread<Cmd> {
     ///
     /// Returns an error if the channel is closed (thread has exited or panicked).
     pub fn send(&self, cmd: impl Into<Cmd>) -> napi::Result<()> {
+        self.ensure_healthy()?;
         let send_result = {
             let parts = self.parts();
             let Some(cmd_tx) = parts.cmd_tx.as_ref() else {

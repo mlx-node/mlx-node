@@ -448,3 +448,830 @@ fn catch_unwind_covers_init_panic_and_handler_panic_and_unexpected_exit() {
     assert!(!break_thread.is_panicked());
     assert!(break_thread.panic_reason().is_some());
 }
+
+#[test]
+fn scheduler_handler_panic_closes_channel_before_send_and_await_returns() {
+    enum Cmd {
+        Boom(ResponseTx<i32>),
+        Ping(ResponseTx<i32>),
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("failed to build current-thread runtime");
+
+    for iteration in 0..50 {
+        let (thread, init_rx) = ModelThread::<Cmd>::spawn_with_scheduler(
+            || Ok(((), ())),
+            |_, rx| match rx.blocking_recv() {
+                Some(Cmd::Boom(_reply)) => panic!("simulated GPU panic"),
+                Some(Cmd::Ping(reply)) => {
+                    let _ = reply.send(Ok(1));
+                    LoopControl::Continue
+                }
+                None => LoopControl::Break,
+            },
+        );
+        init_rx.blocking_recv().unwrap().unwrap();
+        let cmd_sender = thread.cmd_sender().expect("model sender missing");
+
+        let err = rt
+            .block_on(send_and_await(&thread, Cmd::Boom))
+            .expect_err("panicking command must fail caller");
+        assert!(
+            err.reason.contains("simulated GPU panic"),
+            "iteration {iteration}: unexpected panic error: {}",
+            err.reason
+        );
+
+        assert!(
+            !thread.is_healthy(),
+            "iteration {iteration}: thread must already be unhealthy"
+        );
+        assert!(
+            thread.is_panicked(),
+            "iteration {iteration}: thread must already be marked panicked"
+        );
+
+        let (tx1, _rx1) = tokio::sync::oneshot::channel();
+        let send_err = thread
+            .send(Cmd::Ping(tx1))
+            .expect_err("thread.send immediately after panic must fail fast");
+        assert!(
+            send_err.reason.contains("simulated GPU panic"),
+            "iteration {iteration}: unexpected send error: {}",
+            send_err.reason
+        );
+
+        let (tx2, _rx2) = tokio::sync::oneshot::channel();
+        assert!(
+            cmd_sender.send(Cmd::Ping(tx2)).is_err(),
+            "iteration {iteration}: raw cmd_sender must observe closed channel immediately"
+        );
+
+        drop(cmd_sender);
+        let join_err = thread
+            .shutdown_and_join()
+            .expect_err("shutdown of panicked thread must report panic");
+        assert!(
+            join_err.contains("simulated GPU panic"),
+            "iteration {iteration}: unexpected join error: {join_err}"
+        );
+    }
+}
+
+#[test]
+fn spawn_with_init_panic_and_init_failures_close_channel_before_resolving() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("failed to build current-thread runtime");
+
+    for iteration in 0..30 {
+        // 1. spawn_with_init handler panic closes channel before send_and_await resolves.
+        let (thread, init_rx) = ModelThread::<ResponseTx<()>>::spawn_with_init(
+            || Ok(((), ())),
+            |_, _reply| panic!("boom in init-loop handler"),
+        );
+        init_rx.blocking_recv().unwrap().unwrap();
+        let cmd_sender = thread.cmd_sender().expect("model sender missing");
+
+        let err = rt
+            .block_on(send_and_await(&thread, |reply| reply))
+            .expect_err("handler panic must reject send_and_await");
+        assert!(
+            err.reason.contains("boom in init-loop handler"),
+            "iteration {iteration}: unexpected handler panic error: {}",
+            err.reason
+        );
+        assert!(!thread.is_healthy());
+        assert!(thread.is_panicked());
+
+        let (tx1, _rx1) = tokio::sync::oneshot::channel();
+        let send_err = thread
+            .send(tx1)
+            .expect_err("thread.send immediately after handler panic must fail fast");
+        assert!(send_err.reason.contains("boom in init-loop handler"));
+
+        let (tx2, _rx2) = tokio::sync::oneshot::channel();
+        assert!(
+            cmd_sender.send(tx2).is_err(),
+            "iteration {iteration}: raw cmd_sender must observe closed channel immediately"
+        );
+        drop(cmd_sender);
+        let join_err = thread
+            .shutdown_and_join()
+            .expect_err("shutdown must report handler panic");
+        assert!(join_err.contains("boom in init-loop handler"));
+
+        // 2. spawn_with_init init panic closes channel before init_rx resolves.
+        let (thread, init_rx) = ModelThread::<()>::spawn_with_init::<(), _, (), _>(
+            || panic!("boom during spawn_with_init"),
+            |_, _| {},
+        );
+        let cmd_sender = thread.cmd_sender().expect("model sender missing");
+        let init_err = init_rx
+            .blocking_recv()
+            .expect("init channel stayed open")
+            .expect_err("init panic must return Err");
+        assert!(init_err.reason.contains("boom during spawn_with_init"));
+        assert!(!thread.is_healthy());
+        assert!(thread.is_panicked());
+
+        let send_err = thread
+            .send(())
+            .expect_err("thread.send immediately after init panic must fail fast");
+        assert!(send_err.reason.contains("boom during spawn_with_init"));
+        assert!(
+            cmd_sender.send(()).is_err(),
+            "iteration {iteration}: raw cmd_sender must observe closed channel after init panic"
+        );
+        drop(cmd_sender);
+        let join_err = thread
+            .shutdown_and_join()
+            .expect_err("shutdown must report init panic");
+        assert!(join_err.contains("boom during spawn_with_init"));
+
+        // 3. spawn_with_init init error closes channel before init_rx resolves.
+        let (thread, init_rx) = ModelThread::<()>::spawn_with_init::<(), _, (), _>(
+            || Err(napi::Error::from_reason("init failed cleanly")),
+            |_, _| {},
+        );
+        let cmd_sender = thread.cmd_sender().expect("model sender missing");
+        let init_err = init_rx
+            .blocking_recv()
+            .expect("init channel stayed open")
+            .expect_err("init error must return Err");
+        assert_eq!(init_err.reason, "init failed cleanly");
+        assert!(!thread.is_healthy());
+        assert!(!thread.is_panicked());
+
+        let send_err = thread
+            .send(())
+            .expect_err("thread.send immediately after init error must fail fast");
+        assert_eq!(send_err.reason, "init failed cleanly");
+        assert!(
+            cmd_sender.send(()).is_err(),
+            "iteration {iteration}: raw cmd_sender must observe closed channel after init error"
+        );
+        drop(cmd_sender);
+        thread
+            .shutdown_and_join()
+            .expect("shutdown after non-panic init error should succeed");
+
+        // 4. spawn_with_scheduler init panic & init error close channel before init_rx resolves.
+        let (thread, init_rx) = ModelThread::<()>::spawn_with_scheduler::<(), _, (), _>(
+            || panic!("boom during scheduler init"),
+            |_, _| LoopControl::Break,
+        );
+        let cmd_sender = thread.cmd_sender().expect("model sender missing");
+        let init_err = init_rx
+            .blocking_recv()
+            .expect("init channel stayed open")
+            .expect_err("scheduler init panic must return Err");
+        assert!(init_err.reason.contains("boom during scheduler init"));
+        assert!(!thread.is_healthy());
+        assert!(thread.is_panicked());
+        assert!(
+            thread
+                .send(())
+                .expect_err("thread.send after scheduler init panic must fail fast")
+                .reason
+                .contains("boom during scheduler init")
+        );
+        assert!(
+            cmd_sender.send(()).is_err(),
+            "iteration {iteration}: raw cmd_sender must observe closed channel after scheduler init panic"
+        );
+        drop(cmd_sender);
+        let join_err = thread
+            .shutdown_and_join()
+            .expect_err("shutdown must report scheduler init panic");
+        assert!(join_err.contains("boom during scheduler init"));
+
+        let (thread, init_rx) = ModelThread::<()>::spawn_with_scheduler::<(), _, (), _>(
+            || Err(napi::Error::from_reason("scheduler init failed")),
+            |_, _| LoopControl::Break,
+        );
+        let cmd_sender = thread.cmd_sender().expect("model sender missing");
+        let init_err = init_rx
+            .blocking_recv()
+            .expect("init channel stayed open")
+            .expect_err("scheduler init error must return Err");
+        assert_eq!(init_err.reason, "scheduler init failed");
+        assert!(!thread.is_healthy());
+        assert!(!thread.is_panicked());
+        assert_eq!(
+            thread
+                .send(())
+                .expect_err("thread.send after scheduler init error must fail fast")
+                .reason,
+            "scheduler init failed"
+        );
+        assert!(
+            cmd_sender.send(()).is_err(),
+            "iteration {iteration}: raw cmd_sender must observe closed channel after scheduler init error"
+        );
+        drop(cmd_sender);
+        thread
+            .shutdown_and_join()
+            .expect("shutdown after non-panic scheduler init error should succeed");
+    }
+}
+
+#[test]
+fn unexpected_loop_break_followed_by_state_drop_panic_surfaces_shutdown_panic() {
+    struct GatedPanicOnDrop(std::sync::mpsc::Receiver<()>);
+    impl Drop for GatedPanicOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.recv();
+            panic!("state teardown exploded");
+        }
+    }
+
+    let (allow_drop_tx, allow_drop_rx) = std::sync::mpsc::channel();
+    let (thread, init_rx) = ModelThread::<ResponseTx<()>>::spawn_with_scheduler(
+        move || Ok((GatedPanicOnDrop(allow_drop_rx), ())),
+        |_, rx| {
+            let _cmd = rx.blocking_recv();
+            LoopControl::Break
+        },
+    );
+    init_rx.blocking_recv().unwrap().unwrap();
+    let cmd_sender = thread.cmd_sender().expect("model sender missing");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("failed to build current-thread runtime");
+    // Channel closes and handler settles BEFORE slow drop(state) completes.
+    let err = rt
+        .block_on(send_and_await(&thread, |reply| reply))
+        .expect_err("unexpected LoopControl::Break must fail caller");
+    assert_eq!(err.reason, "Model thread exited unexpectedly");
+    assert!(!thread.is_healthy());
+    assert!(!thread.is_panicked());
+    assert_eq!(
+        thread.panic_reason().as_deref(),
+        Some("Model thread exited unexpectedly")
+    );
+
+    let (tx1, _rx1) = tokio::sync::oneshot::channel();
+    let send_err = thread
+        .send(tx1)
+        .expect_err("thread.send after unexpected break must fail fast");
+    assert_eq!(send_err.reason, "Model thread exited unexpectedly");
+
+    let (tx2, _rx2) = tokio::sync::oneshot::channel();
+    assert!(
+        cmd_sender.send(tx2).is_err(),
+        "raw cmd_sender must observe closed channel before drop(state) finishes"
+    );
+    drop(cmd_sender);
+
+    // Release drop(state), which panics and upgrades the non-panic exit reason.
+    allow_drop_tx
+        .send(())
+        .expect("model thread dropped gate before receiving release");
+    let join_err = thread
+        .shutdown_and_join()
+        .expect_err("shutdown_and_join must surface drop(state) panic");
+    assert!(
+        join_err.contains("Model thread panicked during shutdown"),
+        "unexpected join error: {join_err}"
+    );
+    assert!(
+        join_err.contains("state teardown exploded"),
+        "unexpected join error: {join_err}"
+    );
+    assert!(!thread.is_healthy());
+    assert!(thread.is_panicked());
+    assert_eq!(thread.panic_reason().as_deref(), Some(join_err.as_str()));
+
+    let (tx3, _rx3) = tokio::sync::oneshot::channel();
+    let post_panic_send_err = thread
+        .send(tx3)
+        .expect_err("thread.send after shutdown panic must fail fast");
+    assert_eq!(post_panic_send_err.reason, join_err);
+}
+
+struct GatedDrop {
+    entered: Option<std::sync::mpsc::Sender<()>>,
+    release: std::sync::mpsc::Receiver<()>,
+    completed: Arc<AtomicBool>,
+}
+
+impl GatedDrop {
+    fn new() -> (
+        Self,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+        Arc<AtomicBool>,
+    ) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let completed = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                entered: Some(entered_tx),
+                release: release_rx,
+                completed: Arc::clone(&completed),
+            },
+            entered_rx,
+            release_tx,
+            completed,
+        )
+    }
+}
+
+impl Drop for GatedDrop {
+    fn drop(&mut self) {
+        if let Some(entered) = self.entered.take() {
+            let _ = entered.send(());
+        }
+        let _ = self.release.recv();
+        self.completed.store(true, Ordering::SeqCst);
+    }
+}
+
+enum InitGateCmd {
+    Gated { _guard: GatedDrop },
+    Ping,
+}
+
+fn assert_init_failure_does_not_block_on_queued_drop(
+    thread: ModelThread<InitGateCmd>,
+    init_rx: tokio::sync::oneshot::Receiver<napi::Result<()>>,
+    init_entered_rx: std::sync::mpsc::Receiver<()>,
+    allow_init_fail_tx: std::sync::mpsc::Sender<()>,
+    expect_panic: bool,
+    expected_reason: &str,
+) {
+    init_entered_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("init_fn did not start");
+    let cmd_sender = thread.cmd_sender().expect("model sender missing");
+
+    let (gated, drop_entered_rx, allow_drop_tx, drop_completed) = GatedDrop::new();
+    thread
+        .send(InitGateCmd::Gated { _guard: gated })
+        .expect("enqueue gated command before init fails");
+
+    allow_init_fail_tx
+        .send(())
+        .expect("model thread dropped init gate prematurely");
+
+    // `init_rx` must resolve BEFORE the queued command's `Drop` is released
+    // (no circular deadlock if a command's `Drop` waits on caller cleanup).
+    let (init_done_tx, init_done_rx) = std::sync::mpsc::channel();
+    let init_waiter = std::thread::spawn(move || {
+        let _ = init_done_tx.send(init_rx.blocking_recv());
+    });
+    let init_err = init_done_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("init_rx deadlocked waiting for queued command Drop")
+        .expect("init channel stayed open")
+        .expect_err("init failure must return Err");
+    init_waiter.join().expect("init waiter panicked");
+
+    assert!(
+        init_err.reason.contains(expected_reason),
+        "unexpected init error: {}",
+        init_err.reason
+    );
+    assert!(!thread.is_healthy());
+    assert_eq!(thread.is_panicked(), expect_panic);
+    assert!(
+        !drop_completed.load(Ordering::SeqCst),
+        "queued command Drop must still be gated when init_rx resolves"
+    );
+
+    // Both `thread.send()` and raw `cmd_sender.send()` must fail immediately
+    // BEFORE the queued command's `Drop` is released.
+    let send_err = thread
+        .send(InitGateCmd::Ping)
+        .expect_err("thread.send after init failure must fail fast");
+    assert!(
+        send_err.reason.contains(expected_reason),
+        "unexpected send error: {}",
+        send_err.reason
+    );
+    assert!(
+        cmd_sender.send(InitGateCmd::Ping).is_err(),
+        "raw cmd_sender must observe closed channel before queued Drop finishes"
+    );
+
+    // Confirm the worker thread actually entered and is blocked inside Drop.
+    drop_entered_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("queued command Drop did not start");
+    assert!(
+        !drop_completed.load(Ordering::SeqCst),
+        "queued command Drop completed before gate release"
+    );
+
+    drop(cmd_sender);
+    allow_drop_tx
+        .send(())
+        .expect("model thread dropped gate before receiving release");
+    if expect_panic {
+        let join_err = thread
+            .shutdown_and_join()
+            .expect_err("shutdown after init panic must report panic");
+        assert!(
+            join_err.contains(expected_reason),
+            "unexpected join error: {join_err}"
+        );
+    } else {
+        thread
+            .shutdown_and_join()
+            .expect("shutdown after non-panic init error should succeed");
+    }
+    assert!(
+        drop_completed.load(Ordering::SeqCst),
+        "queued command Drop must complete before thread exits"
+    );
+}
+
+#[test]
+fn init_failure_resolves_and_closes_channel_before_queued_command_drop_completes() {
+    // 1. spawn_with_init returning Err
+    {
+        let (init_entered_tx, init_entered_rx) = std::sync::mpsc::channel();
+        let (allow_fail_tx, allow_fail_rx) = std::sync::mpsc::channel();
+        let (thread, init_rx) = ModelThread::<InitGateCmd>::spawn_with_init::<(), _, (), _>(
+            move || {
+                let _ = init_entered_tx.send(());
+                let _ = allow_fail_rx.recv();
+                Err(napi::Error::from_reason("gated init error"))
+            },
+            |_, _| {},
+        );
+        assert_init_failure_does_not_block_on_queued_drop(
+            thread,
+            init_rx,
+            init_entered_rx,
+            allow_fail_tx,
+            false,
+            "gated init error",
+        );
+    }
+
+    // 2. spawn_with_init panicking
+    {
+        let (init_entered_tx, init_entered_rx) = std::sync::mpsc::channel();
+        let (allow_fail_tx, allow_fail_rx) = std::sync::mpsc::channel();
+        let (thread, init_rx) = ModelThread::<InitGateCmd>::spawn_with_init::<(), _, (), _>(
+            move || {
+                let _ = init_entered_tx.send(());
+                let _ = allow_fail_rx.recv();
+                panic!("gated init panic");
+            },
+            |_, _| {},
+        );
+        assert_init_failure_does_not_block_on_queued_drop(
+            thread,
+            init_rx,
+            init_entered_rx,
+            allow_fail_tx,
+            true,
+            "gated init panic",
+        );
+    }
+
+    // 3. spawn_with_scheduler returning Err
+    {
+        let (init_entered_tx, init_entered_rx) = std::sync::mpsc::channel();
+        let (allow_fail_tx, allow_fail_rx) = std::sync::mpsc::channel();
+        let (thread, init_rx) = ModelThread::<InitGateCmd>::spawn_with_scheduler::<(), _, (), _>(
+            move || {
+                let _ = init_entered_tx.send(());
+                let _ = allow_fail_rx.recv();
+                Err(napi::Error::from_reason("gated scheduler init error"))
+            },
+            |_, _| LoopControl::Break,
+        );
+        assert_init_failure_does_not_block_on_queued_drop(
+            thread,
+            init_rx,
+            init_entered_rx,
+            allow_fail_tx,
+            false,
+            "gated scheduler init error",
+        );
+    }
+
+    // 4. spawn_with_scheduler panicking
+    {
+        let (init_entered_tx, init_entered_rx) = std::sync::mpsc::channel();
+        let (allow_fail_tx, allow_fail_rx) = std::sync::mpsc::channel();
+        let (thread, init_rx) = ModelThread::<InitGateCmd>::spawn_with_scheduler::<(), _, (), _>(
+            move || {
+                let _ = init_entered_tx.send(());
+                let _ = allow_fail_rx.recv();
+                panic!("gated scheduler init panic");
+            },
+            |_, _| LoopControl::Break,
+        );
+        assert_init_failure_does_not_block_on_queued_drop(
+            thread,
+            init_rx,
+            init_entered_rx,
+            allow_fail_tx,
+            true,
+            "gated scheduler init panic",
+        );
+    }
+}
+
+enum HandlerGateCmd {
+    BlockThenPanic {
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+        _reply: ResponseTx<()>,
+    },
+    Gated {
+        _guard: GatedDrop,
+    },
+    Ping(ResponseTx<()>),
+}
+
+fn assert_handler_panic_does_not_block_on_queued_drop(
+    thread: ModelThread<HandlerGateCmd>,
+    init_rx: tokio::sync::oneshot::Receiver<napi::Result<()>>,
+    expected_panic: &str,
+) {
+    init_rx.blocking_recv().unwrap().unwrap();
+    let cmd_sender = thread.cmd_sender().expect("model sender missing");
+
+    let (handler_entered_tx, handler_entered_rx) = std::sync::mpsc::channel();
+    let (release_panic_tx, release_panic_rx) = std::sync::mpsc::channel();
+    let (gated, drop_entered_rx, allow_drop_tx, drop_completed) = GatedDrop::new();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("failed to build current-thread runtime");
+
+    rt.block_on(async {
+        let boom_fut = send_and_await(&thread, |reply| HandlerGateCmd::BlockThenPanic {
+            entered: handler_entered_tx,
+            release: release_panic_rx,
+            _reply: reply,
+        });
+        futures::pin_mut!(boom_fut);
+        assert!(
+            futures::poll!(boom_fut.as_mut()).is_pending(),
+            "panicking command resolved before handler ran"
+        );
+
+        handler_entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("handler did not start");
+
+        // Queue a command whose Drop is gated while the handler is still running.
+        thread
+            .send(HandlerGateCmd::Gated { _guard: gated })
+            .expect("enqueue gated command behind active handler");
+
+        // Trigger the handler panic, then wait until the worker thread is
+        // actively blocked inside the queued command's Drop.
+        release_panic_tx
+            .send(())
+            .expect("handler dropped release gate prematurely");
+        drop_entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("queued command Drop did not start after handler panic");
+        assert!(
+            !drop_completed.load(Ordering::SeqCst),
+            "queued command Drop completed before gate release"
+        );
+
+        // `send_and_await` must resolve immediately without waiting in
+        // `wait_handler_settled()` behind the gated Drop.
+        let started = std::time::Instant::now();
+        let err = match futures::poll!(boom_fut.as_mut()) {
+            std::task::Poll::Ready(Err(err)) => err,
+            std::task::Poll::Ready(Ok(())) => {
+                panic!("panicking command unexpectedly succeeded")
+            }
+            std::task::Poll::Pending => {
+                panic!("send_and_await stayed pending after handler panic")
+            }
+        };
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(150),
+            "send_and_await blocked behind queued command Drop ({:?})",
+            started.elapsed()
+        );
+        assert!(
+            err.reason.contains(expected_panic),
+            "unexpected panic error: {}",
+            err.reason
+        );
+        assert!(!thread.is_healthy());
+        assert!(thread.is_panicked());
+
+        // Both `thread.send()` and raw `cmd_sender.send()` must fail
+        // immediately BEFORE the gated Drop is released.
+        let (tx1, _rx1) = tokio::sync::oneshot::channel();
+        let send_err = thread
+            .send(HandlerGateCmd::Ping(tx1))
+            .expect_err("thread.send after handler panic must fail fast");
+        assert!(
+            send_err.reason.contains(expected_panic),
+            "unexpected send error: {}",
+            send_err.reason
+        );
+
+        let (tx2, _rx2) = tokio::sync::oneshot::channel();
+        assert!(
+            cmd_sender.send(HandlerGateCmd::Ping(tx2)).is_err(),
+            "raw cmd_sender must observe closed channel before queued Drop finishes"
+        );
+        assert!(
+            !drop_completed.load(Ordering::SeqCst),
+            "queued command Drop must still be gated"
+        );
+    });
+
+    drop(cmd_sender);
+    allow_drop_tx
+        .send(())
+        .expect("model thread dropped gate before receiving release");
+    let join_err = thread
+        .shutdown_and_join()
+        .expect_err("shutdown after handler panic must report panic");
+    assert!(
+        join_err.contains(expected_panic),
+        "unexpected join error: {join_err}"
+    );
+    assert!(
+        drop_completed.load(Ordering::SeqCst),
+        "queued command Drop must run once gate is released"
+    );
+}
+
+#[test]
+fn handler_panic_settles_and_closes_channel_before_queued_command_drop_completes() {
+    // 1. spawn_with_init handler panic
+    let (init_thread, init_rx) = ModelThread::<HandlerGateCmd>::spawn_with_init(
+        || Ok(((), ())),
+        |_, cmd| match cmd {
+            HandlerGateCmd::BlockThenPanic {
+                entered,
+                release,
+                _reply,
+            } => {
+                let _ = entered.send(());
+                let _ = release.recv();
+                panic!("boom in init handler with gated queue");
+            }
+            HandlerGateCmd::Gated { .. } => {}
+            HandlerGateCmd::Ping(reply) => {
+                let _ = reply.send(Ok(()));
+            }
+        },
+    );
+    assert_handler_panic_does_not_block_on_queued_drop(
+        init_thread,
+        init_rx,
+        "boom in init handler with gated queue",
+    );
+
+    // 2. spawn_with_scheduler handler panic
+    let (sched_thread, init_rx) = ModelThread::<HandlerGateCmd>::spawn_with_scheduler(
+        || Ok(((), ())),
+        |_, rx| match rx.blocking_recv() {
+            Some(HandlerGateCmd::BlockThenPanic {
+                entered,
+                release,
+                _reply,
+            }) => {
+                let _ = entered.send(());
+                let _ = release.recv();
+                panic!("boom in scheduler handler with gated queue");
+            }
+            Some(HandlerGateCmd::Gated { .. }) => LoopControl::Continue,
+            Some(HandlerGateCmd::Ping(reply)) => {
+                let _ = reply.send(Ok(()));
+                LoopControl::Continue
+            }
+            None => LoopControl::Break,
+        },
+    );
+    assert_handler_panic_does_not_block_on_queued_drop(
+        sched_thread,
+        init_rx,
+        "boom in scheduler handler with gated queue",
+    );
+}
+
+/// Regression test: a panicking `Sender::closed()` waker invoked synchronously
+/// by `cmd_rx.close()` must not bypass unhealthy publication, handler
+/// settlement, or init-error delivery, nor overwrite the original handler panic.
+#[test]
+fn panicking_closed_waker_still_publishes_health_and_init_error() {
+    use std::future::Future;
+    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+    fn panicking_waker() -> Waker {
+        unsafe fn clone(_: *const ()) -> RawWaker {
+            RawWaker::new(std::ptr::null(), &VTABLE)
+        }
+        unsafe fn wake(_: *const ()) {
+            panic!("closed() waker exploded");
+        }
+        unsafe fn wake_by_ref(_: *const ()) {
+            panic!("closed() waker exploded");
+        }
+        unsafe fn drop(_: *const ()) {}
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop);
+        // SAFETY: VTABLE functions never dereference the null data pointer.
+        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+    }
+
+    // 1. Init error with a registered panicking `closed()` waker.
+    let (init_started_tx, init_started_rx) = std::sync::mpsc::channel();
+    let (init_release_tx, init_release_rx) = std::sync::mpsc::channel();
+    let (init_thread, init_rx) = ModelThread::<()>::spawn_with_init::<(), _, (), _>(
+        move || {
+            let _ = init_started_tx.send(());
+            let _ = init_release_rx.recv();
+            Err(napi::Error::from_reason("simulated init failure"))
+        },
+        |_, _| {},
+    );
+    init_started_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("init thread started");
+    {
+        let raw_tx = init_thread.cmd_sender().expect("raw sender");
+        let closed_fut = raw_tx.closed();
+        tokio::pin!(closed_fut);
+        let waker = panicking_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(
+            matches!(closed_fut.as_mut().poll(&mut cx), Poll::Pending),
+            "closed() must register the panicking waker before init fails"
+        );
+        let _ = init_release_tx.send(());
+
+        let init_err = init_rx
+            .blocking_recv()
+            .expect("init_rx must still deliver the error even when closed() waker panics")
+            .expect_err("init failure must return Err");
+        assert_eq!(init_err.reason, "simulated init failure");
+        assert!(!init_thread.is_healthy());
+        assert!(init_thread.is_panicked());
+        assert!(init_thread.send(()).is_err());
+        assert!(raw_tx.send(()).is_err());
+    }
+    let join_err = init_thread
+        .shutdown_and_join()
+        .expect_err("shutdown reports waker panic");
+    assert!(join_err.contains("closed() waker exploded"));
+
+    // 2. Handler panic with a registered panicking `closed()` waker.
+    let (handler_thread, init_rx) = ModelThread::<ResponseTx<()>>::spawn_with_scheduler(
+        || Ok(((), ())),
+        |_, rx| match rx.blocking_recv() {
+            Some(_reply) => panic!("original handler panic"),
+            None => LoopControl::Break,
+        },
+    );
+    init_rx.blocking_recv().unwrap().unwrap();
+    {
+        let raw_tx = handler_thread.cmd_sender().expect("raw sender");
+        let closed_fut = raw_tx.closed();
+        tokio::pin!(closed_fut);
+        let waker = panicking_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(closed_fut.as_mut().poll(&mut cx), Poll::Pending));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let err = rt
+            .block_on(send_and_await(&handler_thread, |reply| reply))
+            .expect_err("handler panic must still settle send_and_await");
+        assert!(
+            err.reason.contains("original handler panic"),
+            "original handler panic must be preserved: {}",
+            err.reason
+        );
+        assert!(!handler_thread.is_healthy());
+        assert!(handler_thread.is_panicked());
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        assert!(
+            handler_thread
+                .send(tx)
+                .expect_err("send after panic must fail")
+                .reason
+                .contains("original handler panic")
+        );
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        assert!(raw_tx.send(tx).is_err());
+    }
+    let join_err = handler_thread
+        .shutdown_and_join()
+        .expect_err("shutdown reports original panic");
+    assert!(join_err.contains("original handler panic"));
+}
