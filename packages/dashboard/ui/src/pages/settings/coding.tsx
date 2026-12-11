@@ -3,12 +3,16 @@ import {
   type MouseEvent,
   type ReactElement,
   type ReactNode,
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from 'react';
+import { useSearchParams } from 'react-router-dom';
 
 import { motionX } from '../../components/arc-x/motion/motion';
 import { useStaticMotion } from '../../components/arc-x/motion/use-static-motion';
@@ -20,17 +24,23 @@ import SegmentedControl, { type Segment } from '../../components/arc/segmented-c
 import { Switch } from '../../components/arc/switch/switch';
 import { DashboardApiError, mutate } from '../../lib/api';
 import { CHAT, fill } from '../../lib/chat-strings';
-import type { PermissionMode } from '../../lib/chat-types';
+import type { ConversationRow, PermissionMode } from '../../lib/chat-types';
+import { getConnectionGeneration, subscribeConnection } from '../../lib/connection';
 import { modeRank } from '../../lib/permission-text';
 import { SETTINGS } from '../../lib/settings-strings';
+import type { MarketplacesResponse, SkillPolicyInfo, SkillScope } from '../../lib/skills-types';
 import { toast } from '../../lib/toast';
 import { useJson } from '../../lib/use-api';
 import { PageSection } from '../../shell/page';
+import { recentFolders } from '../chat/drafts';
 import { useChatHost } from '../chat/use-chat-host';
 import { CARD_ARM_MS } from '../chat/work/permission';
 import { ICONS, modeNote } from '../chat/work/permission-mode';
 import modeStyles from '../chat/work/permission-mode.module.css';
+import { InstallSkillDialog, type InstallSourceTab } from './install-skill-dialog';
+import { MarketplacesSection } from './marketplaces-section';
 import styles from './settings.module.css';
+import { SkillsSection } from './skills-section';
 
 const WORK = SETTINGS.work;
 
@@ -181,7 +191,7 @@ function DefaultModePanel(props: { mode: PermissionMode; temp: string | null }):
   );
 }
 
-function WorkSection(): ReactElement {
+function WorkSection(props: { onClaudeCodeChange?: () => void }): ReactElement {
   const titleId = useId();
   const noteId = useId();
   const defaultTitleId = useId();
@@ -220,10 +230,16 @@ function WorkSection(): ReactElement {
   const saveClaudeCode = (claudeCode: boolean): void => {
     const before = shown;
     if (shown !== null) setSaved({ ...shown, claudeCode });
-    mutate<WorkSettings>('PUT', PUT_PATH, { claudeCode }).then(setSaved, () => {
-      setSaved(before);
-      toast.error(WORK.saveFailed);
-    });
+    mutate<WorkSettings>('PUT', PUT_PATH, { claudeCode }).then(
+      (next) => {
+        setSaved(next);
+        props.onClaudeCodeChange?.();
+      },
+      () => {
+        setSaved(before);
+        toast.error(WORK.saveFailed);
+      },
+    );
   };
 
   const pick = (target: PermissionMode): void => {
@@ -398,11 +414,183 @@ function WorkSection(): ReactElement {
   );
 }
 
-/** Settings, Coding: Claude Code in Work and Work's default mode. The GitHub CLI sign-in is in Integrations. */
+const DEFAULT_POLICY: SkillPolicyInfo = { lockedDown: false, requireSha: false, allowlistCount: 0 };
+
+/** Settings, Coding: Work settings, standalone Skills (User & Project), and Marketplaces. The GitHub CLI sign-in is in Integrations. */
 export function CodingTab(): ReactElement {
+  const [params, setSearchParams] = useSearchParams();
+  const connection = useSyncExternalStore(subscribeConnection, getConnectionGeneration, getConnectionGeneration);
+  const workConversations = useJson<{ conversations: ConversationRow[] }>('/chat/conversations?mode=work');
+  const marketplacesQuery = useJson<MarketplacesResponse>('/skills/marketplaces');
+  const [marketplacesOverride, setMarketplacesOverride] = useState<{
+    connection: number;
+    data: MarketplacesResponse;
+  } | null>(null);
+
+  const [scope, setScope] = useState<SkillScope>('user');
+  const [selectedProject, setSelectedProject] = useState<string | null>(null);
+  const [pickedProjects, setPickedProjects] = useState<string[]>([]);
+  const [claudeCodeVersion, setClaudeCodeVersion] = useState(0);
+  const [skillsRefreshVersion, setSkillsRefreshVersion] = useState(0);
+  const [skillsMeta, setSkillsMeta] = useState<{ gitAvailable: boolean; policy: SkillPolicyInfo }>({
+    gitAvailable: true,
+    policy: DEFAULT_POLICY,
+  });
+
+  const [installOpen, setInstallOpen] = useState(false);
+  const [installTab, setInstallTab] = useState<InstallSourceTab>('git');
+  const [installMarketplace, setInstallMarketplace] = useState<string | undefined>(undefined);
+  const [addMarketplaceOpen, setAddMarketplaceOpen] = useState(false);
+
+  // Reset host-specific skills/marketplace selection and dialogs immediately on Remote Control host switch or reconnect.
+  const [seenConnection, setSeenConnection] = useState(connection);
+  if (seenConnection !== connection) {
+    setSeenConnection(connection);
+    setMarketplacesOverride(null);
+    setSelectedProject(null);
+    setPickedProjects([]);
+    setSkillsMeta({ gitAvailable: true, policy: DEFAULT_POLICY });
+    setInstallOpen(false);
+    setInstallTab('git');
+    setInstallMarketplace(undefined);
+    setAddMarketplaceOpen(false);
+  }
+
+  // Support `?section=coding&install=skill` deep link.
+  const installParam = params.get('install');
+  useEffect(() => {
+    if (installParam !== 'skill') return;
+    setInstallTab('git');
+    setInstallMarketplace(undefined);
+    setInstallOpen(true);
+    setSearchParams(
+      (current) => {
+        const next = new URLSearchParams(current);
+        next.delete('install');
+        return next;
+      },
+      { replace: true },
+    );
+  }, [installParam, setSearchParams]);
+
+  const recentProjects = useMemo(() => {
+    const fromWork = recentFolders(workConversations.data?.conversations ?? []);
+    const merged: string[] = [];
+    for (const folder of pickedProjects) {
+      if (!merged.includes(folder)) merged.push(folder);
+    }
+    for (const folder of fromWork) {
+      if (!merged.includes(folder)) merged.push(folder);
+    }
+    return merged;
+  }, [pickedProjects, workConversations.data]);
+
+  const effectiveProject = selectedProject ?? recentProjects[0] ?? null;
+  const activeOverride =
+    marketplacesOverride !== null && marketplacesOverride.connection === connection ? marketplacesOverride.data : null;
+  const marketplacesData = activeOverride ?? marketplacesQuery.data;
+
+  const rememberProject = useCallback((folder: string): void => {
+    setPickedProjects((current) => (current.includes(folder) ? current : [folder, ...current]));
+  }, []);
+
+  const handleProjectChange = useCallback(
+    (folder: string): void => {
+      rememberProject(folder);
+      setSelectedProject(folder);
+    },
+    [rememberProject],
+  );
+
+  const handleMetaChange = useCallback((next: { gitAvailable: boolean; policy: SkillPolicyInfo }): void => {
+    setSkillsMeta((current) =>
+      current.gitAvailable === next.gitAvailable &&
+      current.policy.lockedDown === next.policy.lockedDown &&
+      current.policy.requireSha === next.policy.requireSha &&
+      current.policy.allowlistCount === next.policy.allowlistCount
+        ? current
+        : next,
+    );
+  }, []);
+
+  const handleOpenInstall = useCallback((): void => {
+    setInstallTab('git');
+    setInstallMarketplace(undefined);
+    setInstallOpen(true);
+  }, []);
+
+  const handleBrowseMarketplace = useCallback((name: string): void => {
+    setInstallTab('marketplace');
+    setInstallMarketplace(name);
+    setInstallOpen(true);
+  }, []);
+
+  const handleInstalled = useCallback(
+    (installedScope: SkillScope, installedProject: string | null): void => {
+      setScope(installedScope);
+      if (installedScope === 'project' && installedProject !== null) {
+        rememberProject(installedProject);
+        setSelectedProject(installedProject);
+      }
+      setSkillsRefreshVersion((value) => value + 1);
+    },
+    [rememberProject],
+  );
+
+  const handleMarketplaceDataChange = useCallback(
+    (next: MarketplacesResponse): void => {
+      setMarketplacesOverride({ connection, data: next });
+    },
+    [connection],
+  );
+
+  const handleMarketplaceReload = useCallback((): void => {
+    setMarketplacesOverride(null);
+    marketplacesQuery.reload();
+  }, [marketplacesQuery]);
+
   return (
     <div className={styles.body}>
-      <WorkSection />
+      <WorkSection onClaudeCodeChange={() => setClaudeCodeVersion((value) => value + 1)} />
+      <SkillsSection
+        key={`skills-${connection}`}
+        scope={scope}
+        onScopeChange={setScope}
+        selectedProject={effectiveProject}
+        onProjectChange={handleProjectChange}
+        recentProjects={recentProjects}
+        claudeCodeVersion={claudeCodeVersion}
+        refreshVersion={skillsRefreshVersion}
+        onOpenInstall={handleOpenInstall}
+        onMetaChange={handleMetaChange}
+      />
+      <MarketplacesSection
+        key={`marketplaces-${connection}`}
+        data={marketplacesData}
+        error={activeOverride === null ? marketplacesQuery.error : undefined}
+        loading={activeOverride === null && marketplacesQuery.loading}
+        onReload={handleMarketplaceReload}
+        onDataChange={handleMarketplaceDataChange}
+        onBrowse={handleBrowseMarketplace}
+        addDialogOpen={addMarketplaceOpen}
+        onAddDialogOpenChange={setAddMarketplaceOpen}
+      />
+      <InstallSkillDialog
+        key={`install-${connection}`}
+        open={installOpen}
+        onOpenChange={setInstallOpen}
+        initialScope={scope}
+        initialProject={effectiveProject}
+        recentProjects={recentProjects}
+        initialTab={installTab}
+        initialMarketplace={installMarketplace}
+        marketplaces={marketplacesData}
+        policy={skillsMeta.policy}
+        gitAvailable={skillsMeta.gitAvailable}
+        onOpenAddMarketplace={() => setAddMarketplaceOpen(true)}
+        onRememberProject={rememberProject}
+        onInstalled={handleInstalled}
+      />
     </div>
   );
 }

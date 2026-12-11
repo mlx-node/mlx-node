@@ -31,6 +31,7 @@ import {
   parseRefs,
   readRepo,
   resolveGit,
+  runBin,
   switchBranch,
   type GitDeps,
   type GitRead,
@@ -641,6 +642,52 @@ describe.runIf(POSIX)('deadlines (fake git)', () => {
     expect(Date.now() - began).toBeLessThan(5_000);
     expect(fake.sleepers().length).toBe(1);
     await until(() => !alive(fake.sleepers()[0]!), 3_000);
+  });
+
+  // Mutation: settle immediately on parent exit during abort and cancel the SIGKILL escalation timer, leaving a
+  // grandchild that traps SIGTERM alive.
+  it('aborting runBin keeps SIGKILL escalation alive until lingering grandchildren are killed', async () => {
+    const pidFile = join(base, 'grandchild.pid');
+    const abort = new AbortController();
+    const pending = runBin(
+      '/bin/sh',
+      [
+        '-c',
+        `sh -c 'trap "" TERM; printf "%s\\n" "$$" > "$1.tmp"; mv "$1.tmp" "$1"; printf "%s\\n" "$$"; exec sleep 30' _ "$1" & exec sleep 30`,
+        '_',
+        pidFile,
+      ],
+      { PATH: SHELL_PATH },
+      { timeoutMs: 10_000, termGraceMs: 100, signal: abort.signal },
+      process.platform,
+    );
+
+    await until(() => existsSync(pidFile), 5_000);
+    const grandchildPid = Number(readFileSync(pidFile, 'utf8').trim());
+    expect(Number.isInteger(grandchildPid) && grandchildPid > 0).toBe(true);
+    expect(alive(grandchildPid)).toBe(true);
+
+    try {
+      const abortedAt = Date.now();
+      abort.abort();
+      const result = await pending;
+      expect(result.ended).toBe('aborted');
+      expect(Date.now() - abortedAt).toBeGreaterThanOrEqual(80);
+      await until(() => !alive(grandchildPid), 3_000);
+      let killErrCode: string | undefined;
+      try {
+        process.kill(grandchildPid, 0);
+      } catch (err) {
+        killErrCode = (err as NodeJS.ErrnoException).code;
+      }
+      expect(killErrCode).toBe('ESRCH');
+    } finally {
+      try {
+        process.kill(grandchildPid, 'SIGKILL');
+      } catch {
+        // Already dead.
+      }
+    }
   });
 });
 

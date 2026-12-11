@@ -61,6 +61,7 @@ import { redactDeep, redactEntry } from './chat/redact.js';
 import { noBody } from './chat/route-input.js';
 import { ChatService, webServerScript, type AgentResolution } from './chat/service.js';
 import type { AppEnd, ChatHostEvent, ConversationEvent } from './chat/types.js';
+import { UserSkillsService, type UserSkillsServiceOptions } from './chat/user-skills/service.js';
 import type { GitDeps } from './chat/work-git.js';
 import { CodingAgentsService } from './coding-agents.js';
 import type { CodingAgentsOptions } from './coding-agents.js';
@@ -280,6 +281,21 @@ export interface DashboardRuntimeOptions {
   peekKept?: (place: PeekKept) => void;
   /** Tests: the 1Password detection, `op`, the clock and the waits. */
   onePassword?: Partial<Omit<OnePasswordDeps, 'storePath' | 'control' | 'onRemove'>>;
+  /** Tests: overrides for the user & project skills installer service (`runAgent`, `allowFileProtocol`, clock, TTL). */
+  userSkills?: Partial<
+    Pick<
+      UserSkillsServiceOptions,
+      | 'runAgent'
+      | 'allowFileProtocol'
+      | 'gitDeps'
+      | 'now'
+      | 'planTtlMs'
+      | 'platform'
+      | 'resolveAgent'
+      | 'systemConfigDir'
+      | 'claudeManagedSettingsPath'
+    >
+  >;
 }
 
 /** One API call, addressed the way `fetch` would address it. */
@@ -773,6 +789,27 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     onBusyChange: chatOpts.onBusyChange,
     gitDeps: chatOpts.gitDeps,
   });
+  const userSkills = new UserSkillsService({
+    paths,
+    agentHome,
+    homeDir: workHome,
+    baseEnv: workBase,
+    loginPath: workLoginPath,
+    resolveAgent: () => resolveAgent(chatOpts.agentCommand),
+    workFolderRules: {
+      home: workHome,
+      refused: [
+        paths.root,
+        join(workHome, '.mlx-node'),
+        agentHome,
+        join(workHome, '.mlx-agent'),
+        join(workHome, 'Library', 'Keychains'),
+      ],
+    },
+    workSettings: () => chat.getWorkSettings(),
+    gitDeps: chatOpts.gitDeps,
+    ...opts.userSkills,
+  });
   const engineRefresh = new EngineRefresh({
     readEndpoint,
     remoteEngine: isRemoteEngineActive,
@@ -803,6 +840,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     codingAgents,
     live,
     chat,
+    userSkills,
     providers,
     gmail,
     systemone,
@@ -877,7 +915,13 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
       // (SIGINT/SIGTERM → `process.exit`) can't kill the process mid-write and
       // orphan a partial, potentially multi-GB `.staging` tree, nor let a
       // background job publish a model after the runtime is considered closed.
-      await Promise.all([downloads.shutdown(), codingAgents.close(), chat.close(), systemone.close()]);
+      await Promise.all([
+        downloads.shutdown(),
+        codingAgents.close(),
+        chat.close(),
+        systemone.close(),
+        userSkills.dispose(),
+      ]);
       // After the agents: the token file, the browser socket and the sign-in socket go with the app, and no provider step
       // (the skill sync) is left writing.
       await Promise.all([gmail.close(), providers.close(), browser?.close(), agentLogins.close()]);

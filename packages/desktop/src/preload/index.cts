@@ -39,8 +39,8 @@ function isRequestId(value: unknown): value is string {
 }
 
 /** Keep in sync with `isFolderPurpose` in `src/main/window-policy.ts`. */
-function isFolderPurpose(value: unknown): value is 'work' | 'model' | 'attach' {
-  return value === 'work' || value === 'model' || value === 'attach';
+function isFolderPurpose(value: unknown): value is 'work' | 'model' | 'attach' | 'skill' {
+  return value === 'work' || value === 'model' || value === 'attach' || value === 'skill';
 }
 
 /**

@@ -204,6 +204,20 @@ import {
   handleSessionTimeline,
 } from './handlers/sessions.js';
 import {
+  handleSkillDetail,
+  handleSkillsCancelPlan,
+  handleSkillsCheckUpdates,
+  handleSkillsInstall,
+  handleSkillsList,
+  handleSkillsMarketplaceAdd,
+  handleSkillsMarketplaceRefresh,
+  handleSkillsMarketplaceRemove,
+  handleSkillsMarketplacesList,
+  handleSkillsPlan,
+  handleSkillsRemove,
+  handleSkillsUpdate,
+} from './handlers/skills.js';
+import {
   handleSystemOneHistoryDelete,
   handleSystemOneJobCancel,
   handleSystemOneJobGet,
@@ -374,6 +388,19 @@ export const ROUTES: Route[] = [
   mainRoute('DELETE', '/api/chat/conversations/:id', handleChatDelete),
   mainRoute('POST', '/api/chat/agent', handleChatAgent),
   mainRoute('POST', '/api/chat/engine/unload', handleChatEngineUnload),
+  // User and project skills installer, updater, and marketplace manager.
+  mainRoute('GET', '/api/skills', handleSkillsList),
+  mainRoute('DELETE', '/api/skills', handleSkillsRemove),
+  mainRoute('GET', '/api/skills/detail', handleSkillDetail),
+  mainRoute('POST', '/api/skills/plan', handleSkillsPlan),
+  mainRoute('POST', '/api/skills/install', handleSkillsInstall),
+  mainRoute('POST', '/api/skills/check-updates', handleSkillsCheckUpdates),
+  mainRoute('POST', '/api/skills/update', handleSkillsUpdate),
+  mainRoute('GET', '/api/skills/marketplaces', handleSkillsMarketplacesList),
+  mainRoute('POST', '/api/skills/marketplaces', handleSkillsMarketplaceAdd),
+  mainRoute('DELETE', '/api/skills/plan/:id', handleSkillsCancelPlan),
+  mainRoute('DELETE', '/api/skills/marketplaces/:name', handleSkillsMarketplaceRemove),
+  mainRoute('POST', '/api/skills/marketplaces/:name/refresh', handleSkillsMarketplaceRefresh),
   // Provider routes call the Keychain and the provider APIs and hold the provider lock, with the Chat service.
   mainRoute('GET', '/api/providers', handleProvidersList),
   mainRoute('PUT', '/api/providers/selection', handleProviderSelection),

@@ -22,6 +22,7 @@ import type { GmailService } from '../chat/gmail-account/service.js';
 import type { WorkIndex } from '../chat/index-file.js';
 import type { ProvidersService } from '../chat/providers/service.js';
 import type { ChatService } from '../chat/service.js';
+import type { UserSkillsService } from '../chat/user-skills/service.js';
 import type { CodingAgentsService } from '../coding-agents.js';
 import type { DashboardDb } from '../db/open.js';
 import type { DownloadManager } from '../download.js';
@@ -101,6 +102,8 @@ export interface MainApiContext extends ApiPaths {
   codingAgents?: CodingAgentsService;
   /** Chat and Work conversations and their agent processes. */
   chat?: ChatService;
+  /** User and project skills installer, updater, and marketplace manager. */
+  userSkills?: UserSkillsService;
   /** Web search providers: selection, keys, skill folders. */
   providers?: ProvidersService;
   /** Gmail: the sign-in, the switches, Send. */
