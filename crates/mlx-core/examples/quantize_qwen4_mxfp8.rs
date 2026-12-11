@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -423,24 +423,51 @@ fn process_shard(
     header_bytes.resize(header_bytes.len() + pad, b' ');
     let header_len = header_bytes.len() as u64;
 
-    // Stream output shard into a fresh temp file in the destination directory
-    // before replacing `dst_path`, so re-running against a destination containing
-    // hard-linked shards can never truncate the source shard's shared inode.
-    let tmp_name = dst_path
+    // Stream output shard into an exclusively created unique temp file in the
+    // destination directory, then atomically replace `dst_path` with `fs::rename`
+    // (which uses `MOVEFILE_REPLACE_EXISTING` on Windows and `rename(2)` on Unix),
+    // preserving both any hard-linked source inode and any previous destination
+    // shard if writing or replacement fails.
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let base_name = dst_path
         .file_name()
         .and_then(|n| n.to_str())
-        .map(|n| format!(".{n}.mxfp8.tmp"))
-        .unwrap_or_else(|| ".shard.mxfp8.tmp".to_string());
-    let tmp_path = dst_path.with_file_name(&tmp_name);
-    if tmp_path.exists() {
-        fs::remove_file(&tmp_path)
-            .map_err(|e| format!("remove stale temp '{}': {e}", tmp_path.display()))?;
+        .unwrap_or("shard");
+    let mut tmp_path = dst_path.with_file_name(format!(".{base_name}.{pid}.{nanos}.tmp"));
+    let mut dst_file = None;
+    for attempt in 0u32..64 {
+        let candidate = if attempt == 0 {
+            tmp_path.clone()
+        } else {
+            dst_path.with_file_name(format!(".{base_name}.{pid}.{nanos}.{attempt}.tmp"))
+        };
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp_path = candidate;
+                dst_file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create '{}': {e}", candidate.display())),
+        }
     }
+    let dst_file = dst_file.ok_or_else(|| {
+        format!(
+            "failed to allocate unique temp file for '{}'",
+            dst_path.display()
+        )
+    })?;
     let write_result: Result<(), String> = (|| {
         let mut src_file =
             File::open(src_path).map_err(|e| format!("open '{}': {e}", src_path.display()))?;
-        let dst_file =
-            File::create(&tmp_path).map_err(|e| format!("create '{}': {e}", tmp_path.display()))?;
         let mut writer = BufWriter::with_capacity(COPY_BUF_BYTES, dst_file);
 
         writer
@@ -550,17 +577,14 @@ fn process_shard(
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
-    if dst_path.exists() {
-        fs::remove_file(dst_path)
-            .map_err(|e| format!("remove existing dst '{}': {e}", dst_path.display()))?;
-    }
-    fs::rename(&tmp_path, dst_path).map_err(|e| {
-        format!(
+    if let Err(e) = fs::rename(&tmp_path, dst_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
             "rename '{}' -> '{}': {e}",
             tmp_path.display(),
             dst_path.display()
-        )
-    })?;
+        ));
+    }
 
     Ok(ShardSummary {
         quantized_tensors,
