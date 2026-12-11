@@ -287,6 +287,8 @@ export interface ChatThreadProps {
   onRemoveRule?: (ruleId: string, words: string) => Promise<void>;
   /** False skips the fallback "This answer did not finish." outcome on turns without a stored `turn-end`. Default true. */
   reportUnfinished?: boolean;
+  /** True renders Gmail draft calls as read-only tool rows instead of interactive Send/Discard cards (e.g. copied retries). */
+  readOnlyDrafts?: boolean;
 }
 
 /**
@@ -811,6 +813,7 @@ interface TurnViewProps {
   /** Work: the calls of this turn whose request is open now. */
   askCalls: ReadonlySet<string> | undefined;
   rewind: MessageRewind | undefined;
+  readOnlyDrafts: boolean;
 }
 
 /**
@@ -1485,7 +1488,7 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
       pushBlock(at, launchRun, entry);
       continue;
     }
-    const draft = entry.kind === 'tool' ? draftOf(entry) : null;
+    const draft = !props.readOnlyDrafts && entry.kind === 'tool' ? draftOf(entry) : null;
     if (entry.kind === 'tool' && draft !== null) {
       i += 1;
       push(
@@ -2589,7 +2592,11 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
     () => ({ names: pdfNamesKept, started: pdfStarted, running: pdfRunning, session: pdfSession, onRead: onReadPdf }),
     [pdfNamesKept, pdfStarted, pdfRunning, pdfSession, onReadPdf],
   );
-  const hasDraft = useMemo(() => shape.some((entry) => entry.kind === 'tool' && draftOf(entry) !== null), [shape]);
+  const readOnlyDrafts = props.readOnlyDrafts === true;
+  const hasDraft = useMemo(
+    () => !readOnlyDrafts && shape.some((entry) => entry.kind === 'tool' && draftOf(entry) !== null),
+    [readOnlyDrafts, shape],
+  );
   const threadDrafts = useThreadDrafts(pdfSession, hasDraft);
   const agentHandlers = props.agentHandlers;
   const openAgent = props.openAgent ?? null;
@@ -2692,6 +2699,7 @@ export const ChatThread = memo(function ChatThread(props: ChatThreadProps): Reac
                       switches={switches.get(turn.start)}
                       askCalls={isLast ? props.askCalls : undefined}
                       rewind={props.rewind}
+                      readOnlyDrafts={readOnlyDrafts}
                     />
                   );
                 })}

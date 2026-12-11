@@ -519,6 +519,7 @@ export function AgentView(props: AgentViewProps): ReactElement {
                       folder={props.folder ?? null}
                       agentLive={false}
                       reportUnfinished={false}
+                      readOnlyDrafts
                     />
                   </div>
                 </Disclosure>

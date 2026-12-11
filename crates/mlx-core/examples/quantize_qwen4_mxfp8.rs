@@ -549,8 +549,28 @@ fn run(args: CliArgs) -> Result<(), String> {
             args.src_dir.display()
         ));
     }
+    let src_canon = fs::canonicalize(&args.src_dir)
+        .map_err(|e| format!("canonicalize src '{}': {e}", args.src_dir.display()))?;
+    if args.dst_dir.exists() {
+        let dst_canon = fs::canonicalize(&args.dst_dir)
+            .map_err(|e| format!("canonicalize dst '{}': {e}", args.dst_dir.display()))?;
+        if src_canon == dst_canon {
+            return Err(format!(
+                "source and destination directories resolve to the same path: '{}'",
+                src_canon.display()
+            ));
+        }
+    }
     fs::create_dir_all(&args.dst_dir)
         .map_err(|e| format!("create dst '{}': {e}", args.dst_dir.display()))?;
+    let dst_canon = fs::canonicalize(&args.dst_dir)
+        .map_err(|e| format!("canonicalize dst '{}': {e}", args.dst_dir.display()))?;
+    if src_canon == dst_canon {
+        return Err(format!(
+            "source and destination directories resolve to the same path: '{}'",
+            src_canon.display()
+        ));
+    }
 
     let index_path = args.src_dir.join("model.safetensors.index.json");
     let has_index = index_path.is_file();
@@ -593,6 +613,18 @@ fn run(args: CliArgs) -> Result<(), String> {
     for (idx, shard_name) in shard_names.iter().enumerate() {
         let src_shard = args.src_dir.join(shard_name);
         let dst_shard = args.dst_dir.join(shard_name);
+        if dst_shard.exists() {
+            let s_c = fs::canonicalize(&src_shard)
+                .map_err(|e| format!("canonicalize src shard '{}': {e}", src_shard.display()))?;
+            let d_c = fs::canonicalize(&dst_shard)
+                .map_err(|e| format!("canonicalize dst shard '{}': {e}", dst_shard.display()))?;
+            if s_c == d_c {
+                return Err(format!(
+                    "source and destination shard resolve to the same file: '{}'",
+                    s_c.display()
+                ));
+            }
+        }
         let summary = process_shard(&src_shard, &dst_shard, &args, &mut copy_buf)?;
         total_quantized += summary.quantized_tensors;
         if summary.rewritten {

@@ -910,18 +910,13 @@ impl Store {
                     && (w.biases.is_some() || w.q8_symmetric_128)
                     && width >= 32
                     && width % 32 == 0)
-                    || (w.mode == crate::models::quantized_linear::MXFP8_MODE
-                        && w.bits == crate::models::quantized_linear::MXFP8_BITS
-                        && w.group == crate::models::quantized_linear::MXFP8_GROUP_SIZE
-                        && w.scales.is_some()
-                        && w.biases.is_none()
-                        && width >= 32
-                        && width % 32 == 0)
                     || w.cuda_bf16_few_eligible(x.dtype()?, width)?)
             {
                 // Chunk in steps of 32 rows so CUDA stays on `mlx_affine_q8_few_cuda` /
-                // `mlx_mxfp8_few_cuda` / `mlx_bf16_gemm_few_cuda` (32x fewer weight reads
-                // than M=1 while matching singleton row rounding bit-for-bit).
+                // `mlx_bf16_gemm_few_cuda` (32x fewer weight reads than M=1 while matching
+                // singleton row rounding bit-for-bit). MXFP8 stays on the singleton path so
+                // `linear_vector_window` preserves exact singleton equivalence across all
+                // `MLX_MXFP8_PREFILL_MODE` settings.
                 const CUDA_FEW_STEP: i64 = 32;
                 let mut cuda_parts =
                     Vec::with_capacity(((count + CUDA_FEW_STEP - 1) / CUDA_FEW_STEP) as usize);

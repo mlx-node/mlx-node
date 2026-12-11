@@ -878,6 +878,29 @@ describe('TranscriptStream & AgentView: formatted tool rows and icons', () => {
       renderView(
         [
           { kind: 'user', ts: T0 - 5_000, text: 'First try prompt', promptIndex: 0, copied: true },
+          {
+            kind: 'tool',
+            ts: T0 - 4_500,
+            id: 'copied-draft-1',
+            name: 'use_tool',
+            title: 'mlx_gmail__gmail_draft',
+            status: 'completed',
+            input: JSON.stringify({
+              variant: 'UseTool',
+              tool_name: 'mlx_gmail__gmail_draft',
+              tool_input: { to: ['alice@example.com'], subject: 'Copied status', body: 'Already sent earlier.' },
+            }),
+            output: JSON.stringify({
+              kind: 'draft',
+              to: ['alice@example.com'],
+              cc: [],
+              bcc: [],
+              subject: 'Copied status',
+              body: 'Already sent earlier.',
+            }),
+            endTs: T0 - 4_400,
+            copied: true,
+          },
           { kind: 'assistant', ts: T0 - 4_000, text: 'First try answer', copied: true },
           { kind: 'user', ts: T0, text: 'Run checks', promptIndex: 0 },
           { kind: 'assistant', ts: T0 + 1_000, text: 'Part 1 done.' },
@@ -904,6 +927,9 @@ describe('TranscriptStream & AgentView: formatted tool rows and icons', () => {
     expect(stream.textContent).toContain('First try prompt');
     expect(stream.textContent).toContain('First try answer');
     expect(stream.textContent).not.toContain(CHAT.outcomes.unfinished);
+    // Copied Gmail drafts stay read-only and never render an interactive Send/Discard card under the retry attempt.
+    expect(byRole(stream, 'button', GMAIL.send)).toBeNull();
+    expect(byRole(stream, 'button', GMAIL.discard)).toBeNull();
   });
 
   it('Transcript (Sessions Detail) renders tool icons and group marks while keeping raw inspector names and inputs', () => {
