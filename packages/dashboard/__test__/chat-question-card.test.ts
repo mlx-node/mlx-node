@@ -21,6 +21,7 @@ import {
   previewOf,
   QuestionCard,
 } from '../ui/src/pages/chat/work/question.js';
+import { cssRules, cssValue } from './helpers/css-rules.js';
 import { accessibleName } from './render.js';
 
 let mounted: { root: Root; container: HTMLElement } | undefined;
@@ -546,5 +547,12 @@ describe('QuestionCard', () => {
     expect(root.querySelector('b, i, u')).toBeNull();
     expect(root.textContent).toContain('<b>bold?</b>');
     expect(root.textContent).toContain('<i>x</i>');
+  });
+
+  it('bare Steps disables inline-size containment so flex siblings do not overlap the dots', () => {
+    const rules = cssRules('components/arc-x/steps/steps.module.css');
+    expect(cssValue(rules, '.root', 'container-type')).toBe('inline-size');
+    expect(cssValue(rules, '.root[data-bare]', 'container-type')).toBe('normal');
+    expect(cssValue(rules, '.root[data-bare]', 'flex')).toBe('none');
   });
 });
