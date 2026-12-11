@@ -123,6 +123,17 @@ const PREVIEW_MESSAGE = 'mlx:preview';
 const PREVIEW_OPEN_MESSAGE = 'mlx:preview-open';
 
 /**
+ * The page's status icon get/set requests and MAIN's answer (whether the menu bar / tray status icon is shown). Keep
+ * in sync with the status icon constants in `src/main/window-policy.ts` and `ui/src/lib/status-icon.ts`.
+ */
+const CONTROL_PANEL_STATUS_ICON_GET_CHANNEL = 'mlx:control-panel-status-icon-get';
+const CONTROL_PANEL_STATUS_ICON_SET_CHANNEL = 'mlx:control-panel-status-icon-set';
+const CONTROL_PANEL_STATUS_ICON_CHANNEL = 'mlx:control-panel-status-icon';
+const STATUS_ICON_GET_MESSAGE = 'mlx:status-icon-get';
+const STATUS_ICON_SET_MESSAGE = 'mlx:status-icon-set';
+const STATUS_ICON_MESSAGE = 'mlx:status-icon';
+
+/**
  * MAIN refuses code over 4 MiB of UTF-8. A string never has more UTF-16 units than UTF-8 bytes, so this drops no code
  * MAIN would keep.
  */
@@ -497,6 +508,7 @@ window.addEventListener('message', (event: MessageEvent) => {
     action?: unknown;
     id?: unknown;
     ok?: unknown;
+    show?: unknown;
   };
   const type = message.type;
   if (type === CONTROL_PANEL_READY_CHANNEL) requestPort();
@@ -535,6 +547,14 @@ window.addEventListener('message', (event: MessageEvent) => {
     typeof message.ok === 'boolean'
   ) {
     ipcRenderer.send(AGENT_TAB_FOCUS_CHANNEL, message.ticket, message.id, message.ok);
+  }
+  // Only a request id crosses; MAIN answers with the current status icon preference.
+  if (type === STATUS_ICON_GET_MESSAGE && isRequestId(message.requestId)) {
+    ipcRenderer.send(CONTROL_PANEL_STATUS_ICON_GET_CHANNEL, message.requestId);
+  }
+  // Only a request id and a boolean cross; MAIN applies the preference and answers with the resulting value.
+  if (type === STATUS_ICON_SET_MESSAGE && isRequestId(message.requestId) && typeof message.show === 'boolean') {
+    ipcRenderer.send(CONTROL_PANEL_STATUS_ICON_SET_CHANNEL, message.requestId, message.show);
   }
 });
 
@@ -595,4 +615,9 @@ ipcRenderer.on(AGENT_TAB_CHANNEL, (_event: IpcRendererEvent, message: unknown) =
 ipcRenderer.on(WEB_SIGNIN_CHANNEL, (_event: IpcRendererEvent, snapshot: unknown) => {
   if (!isPeekSnapshot(snapshot)) return;
   window.postMessage({ type: WEB_SIGNIN_MESSAGE, snapshot }, '*');
+});
+
+ipcRenderer.on(CONTROL_PANEL_STATUS_ICON_CHANNEL, (_event: IpcRendererEvent, requestId: unknown, show: unknown) => {
+  if (!isRequestId(requestId) || typeof show !== 'boolean') return;
+  window.postMessage({ type: STATUS_ICON_MESSAGE, requestId, show }, '*');
 });

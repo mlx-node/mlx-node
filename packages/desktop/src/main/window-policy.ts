@@ -910,6 +910,70 @@ export function createPreviewOpener<Sender>(
   };
 }
 
+/**
+ * Renderer → MAIN: read or change whether the desktop status icon (menu bar / tray icon) is shown. MAIN answers on
+ * {@link CONTROL_PANEL_STATUS_ICON_CHANNEL} with `(requestId, show)`. Duplicated as literals in the preload, pinned by
+ * `window-policy.test.ts`.
+ */
+export const CONTROL_PANEL_STATUS_ICON_GET_CHANNEL = 'mlx:control-panel-status-icon-get';
+export const CONTROL_PANEL_STATUS_ICON_SET_CHANNEL = 'mlx:control-panel-status-icon-set';
+export const CONTROL_PANEL_STATUS_ICON_CHANNEL = 'mlx:control-panel-status-icon';
+
+/**
+ * The page's status icon get/set requests and MAIN's answer, as window messages. Keep in sync with
+ * `ui/src/lib/status-icon.ts`.
+ */
+export const STATUS_ICON_GET_MESSAGE = 'mlx:status-icon-get';
+export const STATUS_ICON_SET_MESSAGE = 'mlx:status-icon-set';
+export const STATUS_ICON_MESSAGE = 'mlx:status-icon';
+
+/** What the status icon handlers need from MAIN: the window allowed to ask, and the persisted setting. */
+export interface StatusIconDeps<Sender> {
+  /** Our window's `webContents`, or null while there is none. */
+  contents(): Sender | null;
+  get(): boolean;
+  set(show: boolean): void;
+}
+
+/**
+ * The `ipcMain` handler for {@link CONTROL_PANEL_STATUS_ICON_GET_CHANNEL}: only our window may ask, and the answer
+ * goes back to it alone.
+ */
+export function createStatusIconGet<Sender extends { send(channel: string, ...args: unknown[]): void }>(
+  deps: StatusIconDeps<Sender>,
+): (event: { sender: Sender }, requestId: unknown) => void {
+  return (event, requestId) => {
+    const contents = deps.contents();
+    if (contents === null || event.sender !== contents || !isFolderRequestId(requestId)) return;
+    try {
+      event.sender.send(CONTROL_PANEL_STATUS_ICON_CHANNEL, requestId, deps.get());
+    } catch {
+      // The window went away.
+    }
+  };
+}
+
+/**
+ * The `ipcMain` handler for {@link CONTROL_PANEL_STATUS_ICON_SET_CHANNEL}: only our window may ask, `show` must be a
+ * boolean, and the answer carries the resulting state from `deps.get()`.
+ */
+export function createStatusIconSet<Sender extends { send(channel: string, ...args: unknown[]): void }>(
+  deps: StatusIconDeps<Sender>,
+): (event: { sender: Sender }, requestId: unknown, show: unknown) => void {
+  return (event, requestId, show) => {
+    const contents = deps.contents();
+    if (contents === null || event.sender !== contents || !isFolderRequestId(requestId) || typeof show !== 'boolean') {
+      return;
+    }
+    deps.set(show);
+    try {
+      event.sender.send(CONTROL_PANEL_STATUS_ICON_CHANNEL, requestId, deps.get());
+    } catch {
+      // The window went away.
+    }
+  };
+}
+
 export type LinkMenuAction = 'peek' | 'open-link' | 'copy-link';
 
 export type LinkMenuItem = { action: LinkMenuAction; label: string } | 'separator';
@@ -969,4 +1033,22 @@ export function windowChromeOptions(platform: NodeJS.Platform): WindowChromeOpti
     return { titleBarStyle: 'hiddenInset', trafficLightPosition: TRAFFIC_LIGHT_POSITION };
   }
   return { autoHideMenuBar: true };
+}
+
+export type WindowCloseAction = 'allow' | 'hide' | 'quit';
+
+/**
+ * What the Control Panel's `close` handler should do:
+ * - `'allow'`: already quitting or disposed; let Electron close the window.
+ * - `'hide'`: keep the live SPA and hide the window (macOS, or Windows/Linux with tray enabled).
+ * - `'quit'`: intentional close on Windows/Linux with the status icon disabled; end the app cleanly
+ *   (unlike `render-process-gone` destroying the window, which must not shut down active inference).
+ */
+export function closeWindowAction(state: {
+  isQuitting: boolean;
+  disposed: boolean;
+  hideOnClose: boolean;
+}): WindowCloseAction {
+  if (state.isQuitting || state.disposed) return 'allow';
+  return state.hideOnClose ? 'hide' : 'quit';
 }

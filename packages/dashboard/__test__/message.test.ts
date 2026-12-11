@@ -6,6 +6,7 @@ import { createElement } from 'react';
 import { afterEach, describe, expect, it } from 'vite-plus/test';
 
 import { Message } from '../ui/src/components/arc-x/message/message.js';
+import { formatClock } from '../ui/src/lib/format.js';
 import { cssRules, cssValue } from './helpers/css-rules.js';
 import { mount, unmountAll } from './helpers/mount.js';
 
@@ -48,5 +49,50 @@ describe('Message caption', () => {
     expect(cssValue(rules, '.caption', 'text-align')).toBe('right');
     expect(cssValue(rules, '.footer', 'opacity')).toBe('0');
     expect(cssValue(rules, '.root:hover > .footer', 'opacity')).toBe('1');
+  });
+});
+
+describe('Message timestamp tooltip', () => {
+  const ts = 1700000000000;
+
+  it('chat bubbles have no hover title attribute while keeping aria-label with time', () => {
+    const clock = formatClock(ts);
+    for (const [role, word] of [
+      ['user', 'You'],
+      ['assistant', 'Assistant'],
+    ] as const) {
+      const container = mount(
+        createElement(Message, {
+          role,
+          variant: 'chat',
+          ts,
+          children: 'hello',
+        }),
+      );
+      const article = container.querySelector('article')!;
+      expect(article.hasAttribute('title')).toBe(false);
+      expect(article.getAttribute('aria-label')).toBe(`${word}, ${clock}`);
+    }
+  });
+
+  it('transcript variant keeps its <time title> and has no title on <article>', () => {
+    const clock = formatClock(ts);
+    const iso = new Date(ts).toISOString();
+    const container = mount(
+      createElement(Message, {
+        role: 'assistant',
+        variant: 'transcript',
+        label: 'Assistant',
+        ts,
+        children: 'hello',
+      }),
+    );
+    const article = container.querySelector('article')!;
+    const time = container.querySelector('time')!;
+    expect(article.hasAttribute('title')).toBe(false);
+    expect(article.getAttribute('aria-label')).toBe(`Assistant, ${clock}`);
+    expect(time.getAttribute('dateTime')).toBe(iso);
+    expect(time.getAttribute('title')).toBe(iso);
+    expect(time.textContent).toBe(clock);
   });
 });

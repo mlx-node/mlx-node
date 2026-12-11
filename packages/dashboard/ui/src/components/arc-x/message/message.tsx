@@ -70,7 +70,6 @@ export function Message(props: MessageProps): ReactElement {
       data-enter={props.enter === true ? '' : undefined}
       aria-label={clock !== null ? `${roleWord}, ${clock}` : roleWord}
       aria-busy={chat && streaming ? true : undefined}
-      title={chat && clock !== null && props.ts !== undefined ? new Date(props.ts).toISOString() : undefined}
     >
       {header}
       <div className={styles.body}>{props.children}</div>

@@ -45,6 +45,12 @@ export interface DesktopSettings {
    * icon the user did not ask for is not.
    */
   showInDock: boolean;
+  /**
+   * Show the status icon in the menu bar (macOS) or system tray
+   * (Windows/Linux). Default on; turning it off on macOS forces the Dock icon
+   * on via {@link effectiveShowInDock} without overwriting `showInDock`.
+   */
+  showStatusIcon: boolean;
   /** Overrides the shared `$HOME/.mlx-node/models` discovery root. `null` = use the default. */
   modelsDir: string | null;
   controlPanelWindow: WindowBounds;
@@ -61,6 +67,7 @@ const MIN_HEIGHT = 480;
 export const DEFAULT_SETTINGS: DesktopSettings = Object.freeze({
   autoStartInference: true,
   showInDock: false,
+  showStatusIcon: true,
   modelsDir: null,
   controlPanelWindow: Object.freeze({ width: 1180, height: 800, x: null, y: null }),
 });
@@ -144,6 +151,7 @@ export function normalizeSettings(raw: unknown): NormalizedSettings {
         repaired,
       ),
       showInDock: bool(source.showInDock, DEFAULT_SETTINGS.showInDock, 'showInDock', repaired),
+      showStatusIcon: bool(source.showStatusIcon, DEFAULT_SETTINGS.showStatusIcon, 'showStatusIcon', repaired),
       modelsDir: optionalString(source.modelsDir, 'modelsDir', repaired),
       controlPanelWindow: normalizeBounds(source.controlPanelWindow, repaired),
     },
@@ -279,4 +287,43 @@ export function clampBoundsToDisplays(bounds: WindowBounds, workAreas: readonly 
     return overlapX >= MIN_VISIBLE_WIDTH && overlapY >= MIN_VISIBLE_HEIGHT;
   });
   return visible ? bounds : { ...bounds, x: null, y: null };
+}
+
+/**
+ * Whether the macOS Dock icon should be shown right now.
+ *
+ * Turning off the status icon forces the Dock icon on so the app stays
+ * reachable without overwriting the user's saved `showInDock` preference;
+ * turning the status icon back on restores their Dock preference.
+ */
+export function effectiveShowInDock(settings: Pick<DesktopSettings, 'showInDock' | 'showStatusIcon'>): boolean {
+  return settings.showInDock || !settings.showStatusIcon;
+}
+
+/**
+ * Whether closing the Control Panel window should hide it instead of closing
+ * (and exiting on Windows/Linux).
+ *
+ * On macOS, closing the window always hides it because the status icon or Dock
+ * keeps the app reachable; on Windows and Linux, closing only hides to tray
+ * while the status icon is enabled, otherwise closes cleanly so the process
+ * cannot linger unreachably in the background.
+ */
+export function shouldHideOnClose(platform: NodeJS.Platform, showStatusIcon: boolean): boolean {
+  return platform === 'darwin' || showStatusIcon;
+}
+
+/**
+ * On Windows/Linux, a native window close can arrive and hide the window
+ * just before an async disable-tray request reaches MAIN. Quit cleanly
+ * rather than leaving the app running with neither a tray icon nor a
+ * reachable window. A visible or minimized window is not hidden-by-close
+ * and must not quit the app.
+ */
+export function shouldQuitAfterDisablingStatusIcon(
+  platform: NodeJS.Platform,
+  showStatusIcon: boolean,
+  hiddenByClose: boolean,
+): boolean {
+  return !shouldHideOnClose(platform, showStatusIcon) && hiddenByClose;
 }

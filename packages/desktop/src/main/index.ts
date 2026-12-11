@@ -63,8 +63,9 @@ import {
 import { bindMainPort, createControlPanelBroker, type ControlPanelBroker } from './broker.js';
 import { buildControlPanelEnv, onePasswordHelperEnv, sidecarEnvOverrides } from './child-env.js';
 import { electronBrokerDeps } from './control-panel-child.js';
+import { createDockPolicyController, type DockPolicyController } from './dock-policy.js';
 import { createLaunchVisibility } from './launch-visibility.js';
-import { viewMenuTemplate } from './menu-policy.js';
+import { fileMenuTemplate, viewMenuTemplate } from './menu-policy.js';
 import { electronOnePasswordSpawn } from './onepassword-child.js';
 import { createOnePasswordHost, type OnePasswordHost } from './onepassword-host.js';
 import { createSwitchProbe, runLaunchctl } from './onepassword-switch.js';
@@ -75,8 +76,11 @@ import { installAppProtocol, registerSchemes } from './protocol.js';
 import { createQuitHandler } from './quit.js';
 import {
   DEFAULT_SETTINGS,
+  effectiveShowInDock,
   loadSettings,
   saveSettings,
+  shouldHideOnClose,
+  shouldQuitAfterDisablingStatusIcon,
   type DesktopSettings,
   type Rect,
   type WindowBounds,
@@ -144,6 +148,8 @@ let saveInFlight: Promise<void> = Promise.resolve();
 let supervisor: Supervisor | null = null;
 let supervisorStateWriter: ReturnType<typeof createSupervisorStateWriter> | null = null;
 let tray: TrayController | null = null;
+let buildTray: (() => TrayController) | null = null;
+let dockPolicy: DockPolicyController | null = null;
 let controlPanel: ControlPanelWindowManager | null = null;
 let broker: ControlPanelBroker<WebContents> | null = null;
 let remoteManager: RemoteManager | null = null;
@@ -491,10 +497,13 @@ function wire(): void {
 
   // This handler must exist and must NOT quit. Electron's default, when nothing
   // is subscribed, is to quit once the last window closes — which for a menubar
-  // app means closing the Control Panel window kills the tray and the sidecar with it.
-  // The spike's `app.on('window-all-closed', () => app.quit())` was spike-only.
+  // app means closing the Control Panel window kills the tray and the sidecar with
+  // it, and on Windows/Linux with the status icon disabled would also let a renderer
+  // crash (`render-process-gone` -> `created.destroy()`) shut down active inference
+  // or remote host sharing. Intentional closes without a tray quit via
+  // `onCloseWithoutTray`.
   app.on('window-all-closed', () => {
-    // Deliberately empty: the tray is the app.
+    // Deliberately empty: intentional closes without a tray quit via `onCloseWithoutTray`.
   });
 
   app.on('activate', () => {
@@ -631,6 +640,7 @@ async function bootstrap(): Promise<void> {
         label: app.name,
         submenu: appSubmenu,
       },
+      fileMenuTemplate(),
       { role: 'editMenu' },
       // Dev access is gated (menu-policy.ts): an unpackaged run or
       // `MLX_DEVTOOLS=1` adds Reload / Toggle Developer Tools to the View menu.
@@ -652,7 +662,33 @@ async function bootstrap(): Promise<void> {
     console.warn(`[mlx] settings reset to defaults for: ${loaded.repaired.join(', ')}`);
   }
 
-  applyDockPolicy(settings.showInDock);
+  if (isDarwin && app.dock !== undefined) {
+    const dock = app.dock;
+    let keepFrontOnHide = false;
+    dockPolicy = createDockPolicyController({
+      isVisible: () => dock.isVisible(),
+      show: () => dock.show(),
+      hide: () => {
+        const win = controlPanel?.current() ?? null;
+        keepFrontOnHide = win !== null && win.isVisible() && win.isFocused();
+        dock.hide();
+      },
+      onHidden: () => {
+        // Hiding the Dock icon on macOS can drop activation and bury the active
+        // Settings window behind other apps; keep it in front when it was focused.
+        if (keepFrontOnHide && !quitting) controlPanel?.show();
+        keepFrontOnHide = false;
+      },
+      now: () => performance.now(),
+      schedule: (fn, ms) => {
+        const timer = setTimeout(fn, ms);
+        // Must never be the reason the process is still alive during quit.
+        timer.unref();
+        return () => clearTimeout(timer);
+      },
+    });
+  }
+  applyDockPolicy(effectiveShowInDock(settings));
 
   // Packaging stamps this flag before signing. app.isPackaged alone also
   // accepts local unsigned bundles, which Squirrel cannot safely update.
@@ -1026,6 +1062,12 @@ async function bootstrap(): Promise<void> {
     bounds: () => settings.controlPanelWindow,
     workAreas: () => screen.getAllDisplays().map((display): Rect => display.workArea),
     isQuitting: () => quitting,
+    hideOnClose: () => shouldHideOnClose(process.platform, settings.showStatusIcon),
+    onCloseWithoutTray: () => app.quit(),
+    statusIcon: {
+      get: () => settings.showStatusIcon,
+      set: setShowStatusIcon,
+    },
     onBounds: (bounds: WindowBounds) => {
       settings = { ...settings, controlPanelWindow: bounds };
       scheduleSave();
@@ -1082,34 +1124,36 @@ async function bootstrap(): Promise<void> {
     });
   };
 
-  tray = createTray({
-    iconPath: paths.trayIcon,
-    showInDock: () => settings.showInDock,
-    appUpdate: windowsStore
-      ? () => null
-      : () => presentUpdate(updates?.status() ?? 'disabled', updates?.progress(), updates?.availableVersion()),
-    agentUpdate: windowsStore
-      ? () => null
-      : () => presentAgentUpdate(agentUpdates?.status() ?? 'idle', agentUpdates?.latest() ?? null),
-    remoteStatus: () => (remoteManager === null ? null : formatRemoteTrayStatus(remoteManager.getState())),
-    actions: {
-      openControlPanel: () => controlPanel?.show(),
-      copyClaudeConnectCommand: () => copyClientCommand(claudeConnectCommand),
-      copyCodexConnectCommand: () => copyClientCommand(codexConnectCommand),
-      setShowInDock: (next: boolean) => {
-        settings = { ...settings, showInDock: next };
-        applyDockPolicy(next);
-        scheduleSave();
-        refreshTray();
+  const trayIcon = paths.trayIcon;
+  buildTray = () =>
+    createTray({
+      iconPath: trayIcon,
+      showInDock: () => settings.showInDock,
+      appUpdate: windowsStore
+        ? () => null
+        : () => presentUpdate(updates?.status() ?? 'disabled', updates?.progress(), updates?.availableVersion()),
+      agentUpdate: windowsStore
+        ? () => null
+        : () => presentAgentUpdate(agentUpdates?.status() ?? 'idle', agentUpdates?.latest() ?? null),
+      remoteStatus: () => (remoteManager === null ? null : formatRemoteTrayStatus(remoteManager.getState())),
+      actions: {
+        openControlPanel: () => controlPanel?.show(),
+        copyClaudeConnectCommand: () => copyClientCommand(claudeConnectCommand),
+        copyCodexConnectCommand: () => copyClientCommand(codexConnectCommand),
+        setShowInDock: (next: boolean) => {
+          settings = { ...settings, showInDock: next };
+          applyDockPolicy(effectiveShowInDock(settings));
+          scheduleSave();
+          refreshTray();
+        },
+        quit: () => {
+          app.quit();
+        },
+        updateApp,
+        updateAgent,
       },
-      quit: () => {
-        app.quit();
-      },
-      updateApp,
-      updateAgent,
-    },
-  });
-  refreshTray();
+    });
+  applyStatusIconPolicy(settings.showStatusIcon);
   if (!smoke) {
     updates.start();
     agentUpdates?.start();
@@ -1252,13 +1296,37 @@ function reportInferenceFailure(error: unknown): void {
   console.error('[mlx] inference:', error);
 }
 
+function applyStatusIconPolicy(show: boolean): void {
+  if (show) {
+    if (tray === null && buildTray !== null) {
+      tray = buildTray();
+      refreshTray();
+    }
+    return;
+  }
+  if (tray !== null) {
+    tray.dispose();
+    tray = null;
+  }
+}
+
+function setShowStatusIcon(next: boolean): void {
+  if (quitting || settings.showStatusIcon === next) return;
+  settings = { ...settings, showStatusIcon: next };
+  applyStatusIconPolicy(next);
+  applyDockPolicy(effectiveShowInDock(settings));
+  scheduleSave();
+  if (shouldQuitAfterDisablingStatusIcon(process.platform, next, controlPanel?.isHiddenByClose() === true)) {
+    app.quit();
+  }
+}
+
 function applyDockPolicy(show: boolean): void {
   // Menubar-only by default. The Dock icon is opt-in because the app's whole
   // resting state is a supervisor and an icon — there is no document to return
   // to, and `app.dock.show()` makes the choice reversible without a relaunch,
   // which `LSUIElement` alone does not.
-  if (show) void app.dock?.show();
-  else app.dock?.hide();
+  dockPolicy?.apply(show);
 }
 
 function scheduleSave(): void {
@@ -1310,10 +1378,14 @@ async function shutdown(): Promise<void> {
     clearTimeout(saveTimer);
     saveTimer = null;
   }
+  dockPolicy?.dispose();
+  dockPolicy = null;
   await flushSettings();
   setHostPowerSaveBlocked(false);
   controlPanel?.dispose();
+  buildTray = null;
   tray?.dispose();
+  tray = null;
   onePassword?.dispose();
   // All awaited, and in parallel: CONTROL PANEL's shutdown drains in-flight downloads
   // so a partial multi-GB `.staging` tree is not orphaned, INFERENCE's frees its temp
