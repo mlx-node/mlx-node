@@ -37,6 +37,8 @@ export interface AgentFeed {
   live: boolean;
   /** Child sessions of the attempts of its row, oldest first. */
   attempts: string[];
+  /** Client time (epoch ms) when the newest watch answer or stream event arrived. */
+  asOfMs?: number;
 }
 
 type AgentEntriesEvent = Extract<ConversationEvent, { type: 'agent-entries' }>;
@@ -54,13 +56,21 @@ export function feedStart(previous: AgentFeed | null, childId: string, request: 
     entries: same ? previous.entries : [],
     live: false,
     attempts: same ? previous.attempts : [childId],
+    ...(same && previous.asOfMs !== undefined ? { asOfMs: previous.asOfMs } : {}),
   };
 }
 
 /** The answer of watch `request`: its list, and whether its later lines come. */
-export function feedAnswer(feed: AgentFeed, request: number, answer: AgentWatchAnswer): AgentFeed {
+export function feedAnswer(feed: AgentFeed, request: number, answer: AgentWatchAnswer, now = Date.now()): AgentFeed {
   if (request !== feed.request || answer.childId !== feed.childId) return feed;
-  return { ...feed, status: 'ready', entries: answer.entries, live: answer.live, attempts: answer.attempts };
+  return {
+    ...feed,
+    status: 'ready',
+    entries: answer.entries,
+    live: answer.live,
+    attempts: answer.attempts,
+    asOfMs: now,
+  };
 }
 
 /** Watch `request` failed: the list stays as it was. */
@@ -72,11 +82,11 @@ export function feedFailed(feed: AgentFeed, request: number): AgentFeed {
  * An `agent-entries` event: this window's, of the attempt shown, while its watch is live. The stored list at the
  * agent's end takes the list's place, and nothing more comes for it.
  */
-export function feedEvent(feed: AgentFeed, event: AgentEntriesEvent, window: string): AgentFeed {
+export function feedEvent(feed: AgentFeed, event: AgentEntriesEvent, window: string, now = Date.now()): AgentFeed {
   if (event.window !== window || event.childId !== feed.childId || !feed.live) return feed;
-  if (event.stored !== undefined) return { ...feed, entries: event.stored, live: false };
+  if (event.stored !== undefined) return { ...feed, entries: event.stored, live: false, asOfMs: now };
   if (event.ops.length === 0) return feed;
-  return { ...feed, entries: applyEntryOps(feed.entries, event.ops) };
+  return { ...feed, entries: applyEntryOps(feed.entries, event.ops), asOfMs: now };
 }
 
 /** What stands where a Task subagent's message field goes. */

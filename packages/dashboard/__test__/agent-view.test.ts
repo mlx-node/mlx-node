@@ -25,6 +25,7 @@ import {
 } from '../ui/src/lib/agent-view.js';
 import type { AgentRow } from '../ui/src/lib/agents.js';
 import { CHAT, fill } from '../ui/src/lib/chat-strings.js';
+import { splitTurns, turnOutcome } from '../ui/src/lib/chat-turns.js';
 import {
   type ConversationEvent,
   type HelperProgress,
@@ -147,6 +148,35 @@ describe('the feed', () => {
     const second = feedStart(feedStart(null, 'c1', 1), 'c1', 2);
     expect(feedFailed(second, 1)).toBe(second);
     expect(feedFailed(second, 2).status).toBe('failed');
+  });
+
+  // Mutation: dropping `asOfMs: now` in `feedAnswer` or `feedEvent` breaks the live thinking clock and quiet timer.
+  it('tracks asOfMs across watch answers, stream ops, stored swaps, and restarts', () => {
+    const start = feedStart(null, 'c1', 1);
+    expect(start.asOfMs).toBeUndefined();
+    const answered = feedAnswer(start, 1, { childId: 'c1', attempts: ['c1'], entries: [text('a')], live: true }, 1_000);
+    expect(answered.asOfMs).toBe(1_000);
+    const noop = feedEvent(answered, event({ ops: [] }), WINDOW, 1_500);
+    expect(noop).toBe(answered);
+    const stepped = feedEvent(answered, event({ ops: [push(text('b'))] }), WINDOW, 2_000);
+    expect(stepped.asOfMs).toBe(2_000);
+    const sameRestart = feedStart(stepped, 'c1', 2);
+    expect(sameRestart.asOfMs).toBe(2_000);
+    const otherStart = feedStart(stepped, 'c2', 3);
+    expect(otherStart.asOfMs).toBeUndefined();
+    const stored = feedEvent(stepped, event({ stored: [text('done')] }), WINDOW, 3_000);
+    expect(stored.asOfMs).toBe(3_000);
+  });
+
+  // Mutation: ignoring `reportUnfinished: false` prints "This answer did not finish." on completed subagent turns without `turn-end`.
+  it('suppresses fallback unfinished outcome when reportUnfinished is false', () => {
+    const [turn] = splitTurns([user('Follow up'), text('Done')], []);
+    expect(turnOutcome(turn!, { last: true, running: false, live: null, mode: 'work' })?.text).toBe(
+      CHAT.outcomes.unfinished,
+    );
+    expect(
+      turnOutcome(turn!, { last: true, running: false, live: null, mode: 'work', reportUnfinished: false }),
+    ).toBeNull();
   });
 });
 

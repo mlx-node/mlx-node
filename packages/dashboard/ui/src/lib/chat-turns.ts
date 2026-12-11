@@ -301,6 +301,8 @@ export interface TurnEndState {
   mode: ChatMode;
   /** How earlier Control Panel lives ended, for this conversation: see `app-ends.ts`. */
   app?: AppEndContext;
+  /** False skips the fallback "This answer did not finish." outcome on turns without a stored `turn-end`. Default true. */
+  reportUnfinished?: boolean;
 }
 
 /** The time of a turn's prompt or wake, or null. */
@@ -328,7 +330,7 @@ export function turnOutcome(turn: ThreadTurn, state: TurnEndState): OutcomeLine 
     const line = storedOutcome(turn.end);
     return isLengthEnd(turn.end) && continuedWithoutTool(turn) ? twice(line) : line;
   }
-  if (turn.entries.some(startsTurn))
+  if (state.reportUnfinished !== false && turn.entries.some(startsTurn))
     return {
       tone: 'neutral',
       glyph: 'alert',

@@ -26,12 +26,13 @@ import {
   stoppedByYou,
 } from '../lib/agents';
 import { CHAT, fill } from '../lib/chat-strings';
-import type { AgentLive, HelperProgress, LiveActivity } from '../lib/chat-types';
+import type { AgentLive, HelperProgress, LiveActivity, TurnState } from '../lib/chat-types';
 import { type RowWords, rowWords } from '../lib/helper-words';
 import { retryTitleOf } from '../lib/sessions';
 import { useStickToBottom } from '../lib/stick-to-bottom';
 import { toast } from '../lib/toast';
-import type { TranscriptEntry } from '../lib/types';
+import type { TranscriptEntry, TurnMetric } from '../lib/types';
+import { ScrollRootContext } from '../shell/scroll-root';
 import styles from './agent-view.module.css';
 import { AgentControls, type AgentHandlers } from './arc-x/agent-controls/agent-controls';
 import { AgentGlyph } from './arc-x/agent-row/agent-row';
@@ -45,8 +46,11 @@ import { Button } from './arc/button/button';
 import { ExpandableText } from './arc/expandable-text/expandable-text';
 import { motionTokens } from './arc/motion-tokens';
 import SegmentedControl from './arc/segmented-control/segmented-control';
-import { TranscriptStream } from './transcript';
+import { ChatThread } from './chat-thread';
 import { useNow } from './wait-clock';
+
+const EMPTY_ENTRIES: readonly TranscriptEntry[] = [];
+const EMPTY_TURNS: readonly TurnMetric[] = [];
 
 /** A message on its way to an agent. */
 export interface PendingMessage {
@@ -360,11 +364,23 @@ export function AgentView(props: AgentViewProps): ReactElement {
   useEffect(() => {
     if (titleTick > 0 && place === 'column') title.current?.focus({ preventScroll: true });
   }, [titleTick, place]);
-  const entries = feed?.entries ?? [];
-  const { copied, own } = splitCopied(entries);
-  const promptAt = own.findIndex((entry) => entry.kind === 'user');
-  const prompt = promptAt === -1 ? null : (own[promptAt] as Extract<TranscriptEntry, { kind: 'user' }>);
-  const rest = promptAt === -1 ? own : own.filter((_entry, n) => n !== promptAt);
+  const entries = feed?.entries ?? EMPTY_ENTRIES;
+  const { copied, own } = useMemo(() => splitCopied(entries), [entries]);
+  const { prompt, rest } = useMemo(() => {
+    const promptAt = own.findIndex((entry) => entry.kind === 'user');
+    return promptAt === -1
+      ? { prompt: null, rest: own }
+      : {
+          prompt: own[promptAt] as Extract<TranscriptEntry, { kind: 'user' }>,
+          rest: own.filter((_entry, n) => n !== promptAt),
+        };
+  }, [own]);
+  const liveStartedAt =
+    prompt !== null && prompt.ts > 0 ? prompt.ts : row.entry !== undefined && row.entry.ts > 0 ? row.entry.ts : 0;
+  const liveTurn = useMemo<TurnState>(
+    () => ({ turnId: props.attempt, phase: 'running', startedAt: liveStartedAt, wait: null }),
+    [props.attempt, liveStartedAt],
+  );
   const askingCalls = useMemo(() => {
     const ids = new Set<string>();
     for (const ask of props.asks) {
@@ -481,45 +497,65 @@ export function AgentView(props: AgentViewProps): ReactElement {
         ) : null}
       </header>
       <div className={styles.body}>
-        <div
-          ref={setScroller}
-          className={styles.scroll}
-          aria-busy={feed === null || feed.status === 'loading' ? true : undefined}
-        >
-          <div ref={stick.contentRef} className={styles.stream} data-agent-stream="">
-            {copied.length > 0 ? (
-              <Disclosure title={fill(v.copied, { n: Math.max(1, attemptAt) })} className={styles.copied}>
-                <TranscriptStream
-                  sessionId={props.attempt}
-                  entries={copied}
-                  live={false}
+        <ScrollRootContext.Provider value={scroller}>
+          <div
+            ref={setScroller}
+            className={styles.scroll}
+            aria-busy={feed === null || feed.status === 'loading' ? true : undefined}
+          >
+            <div ref={stick.contentRef} className={styles.stream} data-agent-stream="">
+              {copied.length > 0 ? (
+                <Disclosure title={fill(v.copied, { n: Math.max(1, attemptAt) })} className={styles.copied}>
+                  <div className={styles.copiedBody}>
+                    <ChatThread
+                      key={`copied:${props.attempt}`}
+                      conversationId={props.attempt}
+                      mode="work"
+                      entries={copied}
+                      turns={EMPTY_TURNS}
+                      turn={null}
+                      lastEnd={null}
+                      model={model}
+                      folder={props.folder ?? null}
+                      agentLive={false}
+                      reportUnfinished={false}
+                    />
+                  </div>
+                </Disclosure>
+              ) : null}
+              {prompt !== null ? <PromptRow entry={prompt} /> : null}
+              {rest.length > 0 || feed?.live === true ? (
+                <ChatThread
+                  key={props.attempt}
+                  conversationId={props.attempt}
+                  mode="work"
+                  entries={rest}
+                  turns={EMPTY_TURNS}
+                  turn={feed?.live === true ? liveTurn : null}
+                  lastEnd={null}
+                  asOfMs={feed?.asOfMs}
                   model={model}
-                  folder={props.folder}
+                  folder={props.folder ?? null}
+                  agentLive={feed?.live === true}
+                  askCalls={askingCalls}
+                  asking={askingCalls !== undefined}
+                  reportUnfinished={false}
                 />
-              </Disclosure>
-            ) : null}
-            {prompt !== null ? <PromptRow entry={prompt} /> : null}
-            {rest.length > 0 ? (
-              <TranscriptStream
-                sessionId={props.attempt}
-                entries={rest}
-                live={feed?.live === true}
-                model={model}
-                folder={props.folder}
-                askingCalls={askingCalls}
-              />
-            ) : null}
-            {feed?.status === 'ready' && entries.length === 0 ? <p className={styles.empty}>{v.empty}</p> : null}
-            {feed?.status === 'failed' ? (
-              <div className={styles.failed} role="alert">
-                <span>{v.failed}</span>
-                <Button type="button" variant="secondary" size="sm" onClick={props.onRetry}>
-                  {v.tryAgain}
-                </Button>
-              </div>
-            ) : null}
+              ) : null}
+              {feed?.status === 'ready' && !feed.live && entries.length === 0 ? (
+                <p className={styles.empty}>{v.empty}</p>
+              ) : null}
+              {feed?.status === 'failed' ? (
+                <div className={styles.failed} role="alert">
+                  <span>{v.failed}</span>
+                  <Button type="button" variant="secondary" size="sm" onClick={props.onRetry}>
+                    {v.tryAgain}
+                  </Button>
+                </div>
+              ) : null}
+            </div>
           </div>
-        </div>
+        </ScrollRootContext.Provider>
         {stick.showJump ? (
           <div className={styles.jump}>
             <JumpButton onJump={() => stick.jump()} fresh={stick.fresh} />

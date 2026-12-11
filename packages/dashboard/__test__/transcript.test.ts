@@ -706,7 +706,7 @@ describe('TranscriptStream & AgentView: formatted tool rows and icons', () => {
     expect(container.querySelector('.lucide-ban')).not.toBeNull();
   });
 
-  it('AgentView passes folder through to TranscriptStream for relative paths and formatted web rows', () => {
+  it('AgentView renders ChatThread with collapsed finished tool group, relative paths, and formatted web rows', () => {
     const row: AgentRow = {
       childId: 'researcher-2',
       label: 'researcher-2',
@@ -734,7 +734,13 @@ describe('TranscriptStream & AgentView: formatted tool rows and icons', () => {
             status: 'ready',
             live: false,
             attempts: ['researcher-2'],
-            entries: [{ kind: 'user', ts: T0, text: 'Research MLX', promptIndex: 0 }, ...sampleEntries().slice(0, 4)],
+            entries: [
+              { kind: 'user', ts: T0, text: 'Research MLX', promptIndex: 0 },
+              { kind: 'thinking', ts: T0 + 20, endTs: T0 + 80, text: 'Checking docs first.', timed: true },
+              ...sampleEntries().slice(0, 4),
+              { kind: 'assistant', ts: T0 + 1600, endTs: T0 + 1800, text: 'Found the guide.' },
+              { kind: 'turn-end', ts: T0 + 1800, stopReason: 'end_turn', elapsedMs: 1800 },
+            ],
           },
           onRetry: () => undefined,
           onAttempt: () => undefined,
@@ -763,12 +769,141 @@ describe('TranscriptStream & AgentView: formatted tool rows and icons', () => {
         }),
       ),
     );
-    const text = container.textContent ?? '';
+    const stream = container.querySelector('[data-agent-stream]')!;
+    // Initial prompt stays in PromptRow; ChatThread renders flush step rows, chat-variant assistant message, and TurnFooter.
+    expect(stream.querySelector('[data-agent-prompt]')?.textContent).toContain('Research MLX');
+    expect(stream.querySelector('[data-look="flush"]')).not.toBeNull();
+    expect(stream.textContent).toContain(CHAT.thought);
+    const answerMsg = stream.querySelector('article[data-role="assistant"][data-variant="chat"]');
+    expect(answerMsg?.textContent).toContain('Found the guide.');
+    expect(byRole(stream, 'button', CHAT.copyAnswer)).not.toBeNull();
+
+    // Finished ToolCallGroup starts collapsed, matching ChatThread's UX, then expands to show formatted rows.
+    const groupToggle = stream.querySelector('[data-tool-group] > div > button[aria-expanded]') as HTMLButtonElement;
+    expect(groupToggle).not.toBeNull();
+    expect(groupToggle.getAttribute('aria-expanded')).toBe('false');
+    act(() => groupToggle.click());
+    expect(groupToggle.getAttribute('aria-expanded')).toBe('true');
+
+    const text = stream.textContent ?? '';
     expect(text).toContain(CHAT.searched);
     expect(text).toContain('"mlx node guide"');
     expect(text).toContain('src/app.ts');
     expect(text).not.toContain('/work/mlx-node/src/app.ts');
     expect(text).not.toContain('use_tool');
+  });
+
+  it('AgentView renders live WaitLine and Thinking timer from asOfMs, and hides spurious unfinished chrome', () => {
+    const childRow: AgentRow = {
+      childId: 'worker-2',
+      label: 'worker-2',
+      run: null,
+      phase: null,
+      attempts: ['worker-1', 'worker-2'],
+      at: [0, 1],
+      roster: null,
+      rosterTs: null,
+      continues: null,
+      tokens: null,
+      durationMs: 0,
+      earlier: { turns: 0, toolCalls: 0, durationMs: 0 },
+    };
+    const renderView = (entries: TranscriptEntry[], live: boolean, asOfMs?: number): ReactElement =>
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(AgentView, {
+          row: childRow,
+          attempt: 'worker-2',
+          feed: {
+            childId: 'worker-2',
+            request: 1,
+            status: 'ready',
+            live,
+            attempts: ['worker-1', 'worker-2'],
+            entries,
+            ...(asOfMs === undefined ? {} : { asOfMs }),
+          },
+          onRetry: () => undefined,
+          onAttempt: () => undefined,
+          place: 'column',
+          runName: null,
+          folder: '/work/mlx-node',
+          agentLive: live,
+          live: undefined,
+          asks: [],
+          needs: 0,
+          marks: { allowed: 0, denied: 0 },
+          opens: false,
+          handlers: { onStop: () => undefined, onReview: () => undefined },
+          messaging: {
+            drafts: new Map(),
+            pending: new Map(),
+            onSend: async () => ({ kind: 'close' as const, clear: true }),
+          },
+          fieldTick: 0,
+          titleTick: 0,
+          onBack: () => undefined,
+          onClose: () => undefined,
+          onShowInThread: null,
+          onShowMarks: null,
+          onStep: () => undefined,
+        }),
+      );
+
+    // 1. Live right after prompt (no rest entries yet) -> WaitLine shows Thinking…
+    const container = mount(
+      renderView([{ kind: 'user', ts: T0, text: 'Run checks', promptIndex: 0 }], true, T0 + 2_000),
+    );
+    const stream = container.querySelector('[data-agent-stream]')!;
+    expect(stream.querySelector('[data-wait-line="think"]')?.textContent).toContain(CHAT.pendingThinking);
+
+    // 2. Live thinking block with asOfMs -> shows live Thinking label and elapsed clock (0:05).
+    rerender(
+      renderView(
+        [
+          { kind: 'user', ts: T0, text: 'Run checks', promptIndex: 0 },
+          { kind: 'thinking', ts: T0 + 1_000, text: 'Inspecting files' },
+        ],
+        true,
+        T0 + 6_000,
+      ),
+    );
+    expect(stream.textContent).toContain(CHAT.thinking);
+    expect(stream.textContent).toContain('0:05');
+
+    // 3. Completed subagent with copied entries and a follow-up user message without turn-end ->
+    //    renders chat-variant messages and Copy answer, with NO spurious "This answer did not finish." / "Send again".
+    rerender(
+      renderView(
+        [
+          { kind: 'user', ts: T0 - 5_000, text: 'First try prompt', promptIndex: 0, copied: true },
+          { kind: 'assistant', ts: T0 - 4_000, text: 'First try answer', copied: true },
+          { kind: 'user', ts: T0, text: 'Run checks', promptIndex: 0 },
+          { kind: 'assistant', ts: T0 + 1_000, text: 'Part 1 done.' },
+          { kind: 'user', ts: T0 + 2_000, text: 'Now check lint too', promptIndex: 1 },
+          { kind: 'assistant', ts: T0 + 3_000, text: 'All checks passed.' },
+        ],
+        false,
+        T0 + 3_000,
+      ),
+    );
+    expect(stream.querySelector('[data-wait-line]')).toBeNull();
+    expect(stream.querySelector('article[data-role="user"][data-variant="chat"]')?.textContent).toContain(
+      'Now check lint too',
+    );
+    expect(stream.textContent).toContain('All checks passed.');
+    expect(stream.textContent).not.toContain(CHAT.outcomes.unfinished);
+    expect(byRole(stream, 'button', CHAT.sendAgain)).toBeNull();
+    expect(byRole(stream, 'button', CHAT.copyAnswer)).not.toBeNull();
+
+    // Opening "Copied from attempt 1" renders copied messages in ChatThread without spurious unfinished chrome.
+    const copiedToggle = byRole(stream, 'button', fill(CHAT.agent.view.copied, { n: 1 })) as HTMLButtonElement;
+    expect(copiedToggle).not.toBeNull();
+    act(() => copiedToggle.click());
+    expect(stream.textContent).toContain('First try prompt');
+    expect(stream.textContent).toContain('First try answer');
+    expect(stream.textContent).not.toContain(CHAT.outcomes.unfinished);
   });
 
   it('Transcript (Sessions Detail) renders tool icons and group marks while keeping raw inspector names and inputs', () => {
