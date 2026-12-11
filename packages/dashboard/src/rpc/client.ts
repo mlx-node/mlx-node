@@ -46,6 +46,8 @@ export interface RpcClientOptions {
 export interface RpcCallOptions {
   /** This call's deadline in place of {@link RpcClientOptions.timeoutMs}, for a route that may wait longer. */
   timeoutMs?: number;
+  /** Cancels this call via acknowledged RPC cancellation when aborted. */
+  signal?: AbortSignal;
 }
 
 /** The failure of a call that got no reply of any kind within the deadline and its grace. */
@@ -86,6 +88,7 @@ export function createRpcClient(port: RpcPort, opts: RpcClientOptions = {}): Rpc
       seconds: number;
       timer: ReturnType<typeof setTimeout>;
       cancellationRequested: boolean;
+      cleanup?: () => void;
     }
   >();
   const listeners = new Map<number, (event: DownloadEvent) => void>();
@@ -134,6 +137,7 @@ export function createRpcClient(port: RpcPort, opts: RpcClientOptions = {}): Rpc
     systemOneListeners.clear();
     for (const entry of waiting) {
       clearTimeout(entry.timer);
+      entry.cleanup?.();
       entry.settle(failure('E_UNAVAILABLE', `Dashboard runtime is unavailable: ${down}`));
     }
     finishClose();
@@ -167,6 +171,7 @@ export function createRpcClient(port: RpcPort, opts: RpcClientOptions = {}): Rpc
       if (entry === undefined) return;
       pending.delete(data.id);
       clearTimeout(entry.timer);
+      entry.cleanup?.();
       entry.settle(data.response);
       finishClose();
     },
@@ -183,12 +188,13 @@ export function createRpcClient(port: RpcPort, opts: RpcClientOptions = {}): Rpc
 
   const expire = (
     id: number,
-    entry: { settle: (response: ApiResponse) => void; method: string; seconds: number },
+    entry: { settle: (response: ApiResponse) => void; method: string; seconds: number; cleanup?: () => void },
   ): void => {
     // No reply of any kind for the whole deadline and grace. Only THIS call fails: whether the peer is alive is
     // MAIN's to judge, never one slow reply's. A late reply finds no entry and is dropped.
     if (pending.get(id) !== entry) return;
     pending.delete(id);
+    entry.cleanup?.();
     entry.settle(timeoutFailure(entry.method, entry.seconds));
     finishClose();
   };
@@ -253,6 +259,9 @@ export function createRpcClient(port: RpcPort, opts: RpcClientOptions = {}): Rpc
       if (down !== null) {
         return Promise.resolve(failure('E_UNAVAILABLE', `Dashboard runtime is unavailable: ${down}`));
       }
+      if (options.signal?.aborted === true) {
+        return Promise.resolve(failure('E_BAD_REQUEST', 'Request was cancelled.', 'aborted'));
+      }
       const id = nextId++;
       const deadlineMs = options.timeoutMs ?? timeoutMs;
       return new Promise<ApiResponse>((resolve) => {
@@ -260,12 +269,27 @@ export function createRpcClient(port: RpcPort, opts: RpcClientOptions = {}): Rpc
           const entry = pending.get(id);
           if (entry !== undefined) requestCancellation(id, entry);
         }, deadlineMs);
+        const onAbort = (): void => {
+          const entry = pending.get(id);
+          if (entry !== undefined) requestCancellation(id, entry);
+        };
+        const signal = options.signal;
+        if (signal !== undefined) {
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+        const cleanup =
+          signal === undefined
+            ? undefined
+            : (): void => {
+                signal.removeEventListener('abort', onAbort);
+              };
         pending.set(id, {
           settle: resolve,
           method: apiCall.method,
           seconds: Math.round((deadlineMs + cancellationGraceMs) / 1000),
           timer,
           cancellationRequested: false,
+          ...(cleanup === undefined ? {} : { cleanup }),
         });
         try {
           post({ kind: 'call', id, call: apiCall });
@@ -275,6 +299,7 @@ export function createRpcClient(port: RpcPort, opts: RpcClientOptions = {}): Rpc
           // waiting out a deadline for a request that was never delivered.
           pending.delete(id);
           clearTimeout(timer);
+          cleanup?.();
           resolve(
             failure(
               'E_BAD_REQUEST',

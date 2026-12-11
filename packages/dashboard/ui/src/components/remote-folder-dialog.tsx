@@ -27,6 +27,8 @@ function dialogTitle(purpose: FolderPurpose, hostName: string): string {
       return `Locate model files on ${hostName}`;
     case 'attach':
       return `Add folder from ${hostName}`;
+    case 'skill':
+      return `Choose a skill folder on ${hostName}`;
   }
 }
 
@@ -38,6 +40,8 @@ function dialogDescription(purpose: FolderPurpose, hostName: string): string {
       return `Choose the folder on ${hostName} that holds the model files.`;
     case 'attach':
       return `Work reads this folder on ${hostName} in place. Nothing is copied.`;
+    case 'skill':
+      return 'Choose a folder with a SKILL.md file, or a folder containing skills.';
   }
 }
 
@@ -99,7 +103,7 @@ export function RemoteFolderDialog(): ReactElement {
       return new Promise<string | null>((resolve) => {
         const startScope = getDraftHostScope();
         const next: ActiveRequest = { purpose, resolve };
-        const initialHidden = purpose === 'model';
+        const initialHidden = purpose === 'model' || purpose === 'skill';
         lastPurposeRef.current = purpose;
         requestRef.current = next;
         scopeUnsubRef.current?.();

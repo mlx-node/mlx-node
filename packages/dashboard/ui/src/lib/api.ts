@@ -102,14 +102,22 @@ function requireClient(): RpcClient {
   return client;
 }
 
-async function callApi<T>(method: string, path: string, body?: unknown, timeoutMs?: number): Promise<T> {
+async function callApi<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  options: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<T> {
   const response = await requireClient().call(
     {
       method,
       path: apiPath(path),
       ...(body === undefined ? {} : { body }),
     },
-    timeoutMs === undefined ? {} : { timeoutMs },
+    {
+      ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    },
   );
   if (!response.ok) throw new DashboardApiError(response.status, response.code, response.message, response.reason);
   return response.body as T;
@@ -148,11 +156,15 @@ export interface GetOptions {
   after?: number;
   /** The call's deadline, for a route that may wait longer than the client's. */
   timeoutMs?: number;
+  /** Cancels this call via RPC cancellation when aborted. Bypasses in-flight sharing. */
+  signal?: AbortSignal;
 }
 
 export interface MutateOptions {
   /** The call's deadline, for a route that may wait longer than the client's. */
   timeoutMs?: number;
+  /** Cancels this call via RPC cancellation when aborted. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -162,14 +174,16 @@ export interface MutateOptions {
  */
 export function getJson<T>(path: string, options: GetOptions = {}): Promise<T> {
   const owner = client;
-  if (owner === null) return callApi<T>('GET', path, undefined, options.timeoutMs);
+  if (owner === null || options.signal !== undefined) {
+    return callApi<T>('GET', path, undefined, { timeoutMs: options.timeoutMs, signal: options.signal });
+  }
   const key = apiPath(path);
   const epoch = cacheEpoch();
   const shared = inFlight.get(key);
   if (shared !== undefined && shared.owner === owner && shared.epoch === epoch && shared.seq > (options.after ?? 0)) {
     return shared.body as Promise<T>;
   }
-  const body = callApi<T>('GET', path, undefined, options.timeoutMs);
+  const body = callApi<T>('GET', path, undefined, { timeoutMs: options.timeoutMs });
   const entry: SharedGet = { seq: ++lastGetSeq, owner, epoch, body };
   inFlight.set(key, entry);
   const release = (): void => {
@@ -196,7 +210,7 @@ export async function mutate<T>(
 ): Promise<T> {
   endSharedGets();
   try {
-    return await callApi<T>(method, path, body, options.timeoutMs);
+    return await callApi<T>(method, path, body, { timeoutMs: options.timeoutMs, signal: options.signal });
   } finally {
     clearCache();
   }

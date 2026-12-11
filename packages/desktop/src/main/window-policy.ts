@@ -63,11 +63,11 @@ export function isFolderRequestId(value: unknown): value is string {
   return typeof value === 'string' && value.length >= 1 && value.length <= 64;
 }
 
-/** What the folder is for: a Work folder, the model files Locate uses, or a folder a Work message attaches. */
-export type FolderPurpose = 'work' | 'model' | 'attach';
+/** What the folder is for: a Work folder, the model files Locate uses, a folder a Work message attaches, or a skill folder. */
+export type FolderPurpose = 'work' | 'model' | 'attach' | 'skill';
 
 export function isFolderPurpose(value: unknown): value is FolderPurpose {
-  return value === 'work' || value === 'model' || value === 'attach';
+  return value === 'work' || value === 'model' || value === 'attach' || value === 'skill';
 }
 
 /**
@@ -92,6 +92,12 @@ export const FOLDER_DIALOG_OPTIONS = {
     message: 'Work reads this folder where it is. Nothing is copied.',
     buttonLabel: 'Add',
     properties: ['openDirectory'],
+  },
+  skill: {
+    title: 'Choose a skill folder',
+    message: 'Choose a folder with a SKILL.md file, or a folder containing skills.',
+    buttonLabel: 'Choose',
+    properties: ['openDirectory', 'showHiddenFiles'],
   },
 } as const;
 

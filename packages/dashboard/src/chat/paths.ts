@@ -86,6 +86,12 @@ export interface ChatPaths {
   passwordBook: string;
   /** The 0700 folder of the local socket `mlx_logins` asks (`onepassword/login-broker.ts`); no value. */
   loginsBroker: string;
+  /** User skills provenance registry (`user-skills/registry.ts`): source, commit sha, and file hashes, mode 0600. */
+  skillsRegistry: string;
+  /** Transaction journal for atomic skill install/update/remove crash recovery (`user-skills/journal.ts`), mode 0600. */
+  skillsJournal: string;
+  /** Temporary staged checkouts/folders while the user reviews a skill install plan (`user-skills/service.ts`), mode 0700. */
+  skillsStage: string;
 }
 
 export function chatPaths(root: string = defaultChatRoot()): ChatPaths {
@@ -121,6 +127,9 @@ export function chatPaths(root: string = defaultChatRoot()): ChatPaths {
     onePassword: join(root, 'onepassword.json'),
     passwordBook: join(root, 'password-book.json'),
     loginsBroker: join(root, 'logins'),
+    skillsRegistry: join(root, 'skills-registry.json'),
+    skillsJournal: join(root, 'skills-journal.json'),
+    skillsStage: join(root, 'skills-stage'),
   };
 }
 
@@ -139,6 +148,7 @@ export async function ensureChatDirs(paths: ChatPaths): Promise<void> {
     paths.plugins,
     paths.tmp,
     paths.webLedger,
+    paths.skillsStage,
   ]) {
     await mkdir(dir, { recursive: true, mode: 0o700 });
     await chmod(dir, 0o700);

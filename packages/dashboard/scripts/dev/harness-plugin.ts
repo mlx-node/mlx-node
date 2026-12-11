@@ -87,9 +87,10 @@ export interface HarnessFolders {
   work: string | null;
   model: string | null;
   attach: string | null;
+  skill?: string | null;
 }
 
-const NO_FOLDERS: HarnessFolders = { work: null, model: null, attach: null };
+const NO_FOLDERS: HarnessFolders = { work: null, model: null, attach: null, skill: null };
 
 /** The scripted stand-in for `mlx-agent`; Chat in the harness runs only on it. */
 export const FAKE_AGENT_FILE = resolve(import.meta.dirname, '../../__test__/helpers/fake-agent.mjs');
@@ -470,7 +471,9 @@ export function attachHarness(
           ? folders.model
           : purpose === 'attach'
             ? folders.attach
-            : null;
+            : purpose === 'skill'
+              ? (folders.skill ?? null)
+              : null;
     client.send(DEV_FOLDER, { requestId, path });
   };
 

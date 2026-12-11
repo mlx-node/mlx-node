@@ -61,16 +61,20 @@ const HEADS = 'refs/heads/';
 const GIT_SETTINGS = ['-c', 'core.fsmonitor=false', '-c', 'color.ui=false', '-c', 'core.quotePath=false'];
 
 export interface GitRun {
-  ended: 'exit' | 'timeout' | 'error';
+  ended: 'exit' | 'timeout' | 'error' | 'aborted';
   code: number | null;
   stdout: string;
   stderr: string;
 }
 
-interface RunOptions {
+export interface RunOptions {
   timeoutMs: number;
   /** SIGTERM first, SIGKILL this much later. Absent: SIGKILL at once. */
   termGraceMs?: number;
+  /** Working directory of the child process. */
+  cwd?: string;
+  /** Aborting kills the process group and settles with `ended: 'aborted'`. */
+  signal?: AbortSignal;
 }
 
 function killGroup(child: ChildProcess, signal: NodeJS.Signals, platform: NodeJS.Platform): void {
@@ -80,6 +84,16 @@ function killGroup(child: ChildProcess, signal: NodeJS.Signals, platform: NodeJS
     else process.kill(-child.pid, signal);
   } catch {
     // The group is gone already.
+  }
+}
+
+function isGroupAlive(child: ChildProcess, platform: NodeJS.Platform): boolean {
+  if (platform === 'win32' || child.pid === undefined) return false;
+  try {
+    process.kill(-child.pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== 'ESRCH';
   }
 }
 
@@ -105,9 +119,14 @@ export function runBin(
   platform: NodeJS.Platform = process.platform,
 ): Promise<GitRun> {
   return new Promise((resolve) => {
+    if (options.signal?.aborted) {
+      resolve({ ended: 'aborted', code: null, stdout: '', stderr: '' });
+      return;
+    }
     let child: ChildProcess;
     try {
       child = spawn(bin, args, {
+        ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
         env: { ...env },
         stdio: ['ignore', 'pipe', 'pipe'],
         detached: platform !== 'win32',
@@ -121,35 +140,55 @@ export function runBin(
     const err = collect(child.stderr, STDERR_CAP);
     let settled = false;
     let timedOut = false;
+    let aborted = false;
     let exited = false;
     let killed = false;
     const timers: Array<ReturnType<typeof setTimeout>> = [];
+    const onAbort = (): void => {
+      if (settled || aborted || timedOut) return;
+      aborted = true;
+      if (options.termGraceMs === undefined) {
+        killGroup(child, 'SIGKILL', platform);
+        endKill('aborted');
+        return;
+      }
+      killGroup(child, 'SIGTERM', platform);
+      timers.push(
+        setTimeout(() => {
+          killGroup(child, 'SIGKILL', platform);
+          endKill('aborted');
+        }, options.termGraceMs),
+      );
+    };
     const settle = (run: GitRun): void => {
       if (settled) return;
       settled = true;
       for (const timer of timers) clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onAbort);
       resolve(run);
     };
-    const endTimeout = (): void => {
+    const endKill = (reason: 'timeout' | 'aborted'): void => {
       killed = true;
       // A grandchild that left the group may hold the pipes open; the reply does not wait for it.
       child.stdout?.destroy();
       child.stderr?.destroy();
-      if (exited) settle({ ended: 'timeout', code: null, stdout: out(), stderr: err() });
+      if (exited) settle({ ended: reason, code: null, stdout: out(), stderr: err() });
     };
+    options.signal?.addEventListener('abort', onAbort, { once: true });
     timers.push(
       setTimeout(() => {
+        if (aborted) return;
         timedOut = true;
         if (options.termGraceMs === undefined) {
           killGroup(child, 'SIGKILL', platform);
-          endTimeout();
+          endKill('timeout');
           return;
         }
         killGroup(child, 'SIGTERM', platform);
         timers.push(
           setTimeout(() => {
             killGroup(child, 'SIGKILL', platform);
-            endTimeout();
+            endKill('timeout');
           }, options.termGraceMs),
         );
       }, options.timeoutMs),
@@ -157,9 +196,25 @@ export function runBin(
     child.on('error', () => settle({ ended: 'error', code: null, stdout: '', stderr: '' }));
     child.on('exit', () => {
       exited = true;
+      if (aborted) {
+        if (killed || !isGroupAlive(child, platform)) {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          settle({ ended: 'aborted', code: null, stdout: out(), stderr: err() });
+        }
+        return;
+      }
       if (timedOut && killed) settle({ ended: 'timeout', code: null, stdout: out(), stderr: err() });
     });
     child.on('close', (code) => {
+      if (aborted) {
+        if (killed || !isGroupAlive(child, platform)) {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          settle({ ended: 'aborted', code: null, stdout: out(), stderr: err() });
+        }
+        return;
+      }
       if (timedOut) {
         if (killed) settle({ ended: 'timeout', code: null, stdout: out(), stderr: err() });
         return;

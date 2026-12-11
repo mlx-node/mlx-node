@@ -125,8 +125,8 @@ export const SETTINGS = {
   },
   goToCoding: {
     label: 'Coding settings',
-    description: 'Claude Code in Work',
-    keywords: ['settings', 'claude code', 'work', 'plugins', 'hooks', 'skills', 'mcp'],
+    description: 'Claude Code, skills and marketplaces',
+    keywords: ['settings', 'claude code', 'work', 'plugins', 'hooks', 'skills', 'marketplaces', 'mcp'],
   },
   goToRemote: {
     label: 'Remote Access settings',

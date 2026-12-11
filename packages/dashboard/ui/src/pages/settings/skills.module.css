@@ -1,0 +1,656 @@
+/* Settings → Coding → Skills & Marketplaces. Strictly CSS tokens only so light & dark themes stay exact. */
+
+.headActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.scopeBar {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-3-5) var(--space-5);
+}
+
+.projectPicker {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 16rem;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.projectSelect {
+  min-width: 11rem;
+  flex: 1 1 12rem;
+  max-width: 20rem;
+}
+
+.targetLine {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0 var(--space-5) var(--space-3);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.notices {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-2-5);
+  padding: 0 var(--space-5) var(--space-3-5);
+}
+
+.policyNote {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: var(--leading-body);
+}
+
+.searchBar {
+  border-top: 1px solid var(--border-subtle);
+  padding: var(--space-3) var(--space-5);
+}
+
+.searchField {
+  max-width: 24rem;
+}
+
+.pad {
+  padding: var(--space-4) var(--space-5);
+}
+
+.errorBody {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-2-5);
+}
+
+.list {
+  display: grid;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--border-subtle);
+  list-style: none;
+}
+
+.listFlush {
+  display: grid;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.skillRow {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-2);
+  padding-inline-end: var(--space-4);
+  border-top: 1px solid var(--border-subtle);
+  transition: background-color var(--duration-fast) var(--ease-standard);
+}
+
+.skillRow:first-child {
+  border-top: 0;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .skillRow:hover {
+    background: var(--row-hover);
+  }
+}
+
+.skillTrigger {
+  display: grid;
+  min-width: 0;
+  flex: 1 1 auto;
+  gap: var(--space-1);
+  border: 0;
+  padding: var(--space-3) var(--space-3) var(--space-3) var(--space-5);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.skillHeader {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1-5);
+}
+
+.skillName {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--foreground);
+  font-family: var(--font-code);
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+
+.skillDesc {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+}
+
+.rowActions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-1-5);
+}
+
+.chevron {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.loadingRow {
+  display: flex;
+  min-height: var(--row-height-two-line);
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  padding: var(--space-3) var(--space-5);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.loadingRow:first-child {
+  border-top: 0;
+}
+
+.loadingLines {
+  display: grid;
+  min-width: 0;
+  flex: 1 1 auto;
+  gap: var(--space-1-5);
+}
+
+/* Marketplaces rows */
+.marketRow {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-4);
+  padding: var(--space-3-5) var(--space-5);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.marketRow:first-child {
+  border-top: 0;
+}
+
+.marketInfo {
+  display: grid;
+  min-width: 0;
+  flex: 1 1 16rem;
+  gap: var(--space-1);
+}
+
+.marketTitleLine {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2);
+}
+
+.marketName {
+  color: var(--foreground);
+  font-size: var(--text-base);
+  font-weight: 500;
+  line-height: var(--leading-body);
+}
+
+.metaText {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.marketSource {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1-5);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
+/* Skill detail drawer */
+.drawerBody {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-5);
+}
+
+.badgeRow {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1-5);
+}
+
+.drawerSection {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-2-5);
+}
+
+.drawerHeading {
+  margin: 0;
+  color: var(--foreground);
+  font-size: var(--text-base);
+  font-weight: 500;
+  line-height: var(--leading-body);
+}
+
+.fileList {
+  display: grid;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-panel);
+  list-style: none;
+  overflow: hidden;
+}
+
+.fileRow {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-top: 1px solid var(--border-subtle);
+  font-size: var(--text-xs);
+}
+
+.fileRow:first-child {
+  border-top: 0;
+}
+
+.fileLeft {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.filePath {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--foreground);
+  font-family: var(--font-code);
+  font-size: var(--text-code);
+}
+
+.fileBytes {
+  flex: none;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.drawerNote {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: var(--leading-body);
+}
+
+.drawerFooter {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+/* Install & Add Marketplace dialogs */
+.dialog.dialog {
+  width: min(calc(100vw - var(--space-8)), 560px);
+}
+
+.dialogBody {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-4);
+}
+
+.targetBox {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-2-5);
+  padding-bottom: var(--space-3);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.targetRow {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+}
+
+.fieldLabel {
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+
+.tabPanel {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-3-5);
+  padding-top: var(--space-3);
+}
+
+.localBox {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-2-5);
+}
+
+.localPathRow {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2-5) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface-muted);
+}
+
+.catalogToolbar {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.catalogFilter {
+  width: 12rem;
+  flex: none;
+}
+
+.catalogSearch {
+  min-width: 0;
+  flex: 1 1 12rem;
+}
+
+.catalogList {
+  display: grid;
+  min-width: 0;
+  max-height: 17rem;
+  overflow-y: auto;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  list-style: none;
+}
+
+.catalogRow {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2-5) var(--space-3-5);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.catalogRow:first-child {
+  border-top: 0;
+}
+
+.catalogInfo {
+  display: grid;
+  min-width: 0;
+  flex: 1 1 auto;
+  gap: var(--space-0-5);
+}
+
+.catalogTitleRow {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1-5);
+}
+
+.catalogName {
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+
+.catalogDesc {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: var(--leading-body);
+}
+
+.planningBar {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-3-5);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface-muted);
+}
+
+.planningStatus {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-2-5);
+  color: var(--foreground);
+  font-size: var(--text-sm);
+}
+
+/* Step 2 snapshot review */
+.planSummary {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-1-5);
+  padding: var(--space-3) var(--space-3-5);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface-muted);
+}
+
+.planSourceRow {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.planSource {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--foreground);
+  font-family: var(--font-code);
+  font-size: var(--text-xs);
+  font-weight: 500;
+}
+
+.planDest {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.selectBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.previewList {
+  display: grid;
+  min-width: 0;
+  max-height: 19rem;
+  overflow-y: auto;
+  gap: var(--space-2-5);
+}
+
+.previewCard {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-3-5);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface);
+}
+
+.checkLabel {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: var(--space-2-5);
+  cursor: pointer;
+}
+
+.checkbox {
+  flex: none;
+  width: 1rem;
+  height: 1rem;
+  margin-top: 2px;
+  accent-color: var(--control-on);
+  cursor: pointer;
+}
+
+.previewInfo {
+  display: grid;
+  min-width: 0;
+  flex: 1 1 auto;
+  gap: var(--space-1);
+}
+
+.previewDesc {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: var(--leading-body);
+}
+
+.dialogFooter {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-top: var(--space-1);
+}
+
+.footerEnd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  margin-inline-start: auto;
+}
+
+.inputActionRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.confirmPath {
+  display: block;
+  margin-top: var(--space-1);
+}
+
+@container page (max-width: 559px) {
+  .scopeBar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .projectPicker {
+    flex-basis: auto;
+  }
+
+  .projectSelect {
+    max-width: none;
+  }
+
+  .searchField {
+    max-width: none;
+  }
+
+  .skillRow {
+    flex-wrap: wrap;
+    padding-inline-end: var(--space-4);
+  }
+
+  .skillTrigger {
+    padding-inline-end: var(--space-4);
+  }
+
+  .rowActions {
+    margin-inline-start: auto;
+    padding-bottom: var(--space-2-5);
+  }
+
+  .catalogFilter {
+    width: auto;
+    flex: 1 1 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skillRow {
+    transition: none;
+  }
+}

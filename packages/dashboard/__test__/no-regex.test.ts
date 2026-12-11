@@ -29,6 +29,8 @@ const NO_REGEX_ROOTS: readonly string[] = [
   join(PACKAGE, 'src/chat/browser'),
   join(PACKAGE, 'src/chat/browser-host'),
   join(PACKAGE, 'src/chat/logins'),
+  join(PACKAGE, 'src/chat/user-skills'),
+  join(PACKAGE, 'src/api/handlers/skills.ts'),
   join(PACKAGE, 'scripts'),
   join(PACKAGE, '__test__'),
 ];
