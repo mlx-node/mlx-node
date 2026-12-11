@@ -21,6 +21,7 @@ import {
   threadHead,
 } from '../ui/src/lib/gmail-result-text.js';
 import { GMAIL } from '../ui/src/lib/gmail-strings.js';
+import { draftOf } from '../ui/src/lib/gmail-tools.js';
 import { FILL_LOGIN_TOOL, LIST_LOGINS_TOOL } from '../ui/src/lib/login-tools.js';
 import { LIVE_FRESH_MS, useFreshness, WAKE_ENDED } from '../ui/src/lib/sessions.js';
 import type { TranscriptEntry, TurnMetric } from '../ui/src/lib/types.js';
@@ -872,35 +873,37 @@ describe('TranscriptStream & AgentView: formatted tool rows and icons', () => {
     expect(stream.textContent).toContain(CHAT.thinking);
     expect(stream.textContent).toContain('0:05');
 
-    // 3. Completed subagent with copied entries and a follow-up user message without turn-end ->
-    //    renders chat-variant messages and Copy answer, with NO spurious "This answer did not finish." / "Send again".
+    // 3. Completed subagent with copied entries (including a valid Gmail draft) and a follow-up user message
+    //    without turn-end -> renders chat-variant messages and Copy answer, with NO spurious unfinished chrome
+    //    and copied Gmail drafts rendered read-only (no infinite loop, no Send/Discard buttons).
+    const copiedDraft: Extract<TranscriptEntry, { kind: 'tool' }> = {
+      kind: 'tool',
+      ts: T0 - 4_500,
+      id: 'copied-draft-1',
+      name: 'use_tool',
+      title: 'mlx_gmail__gmail_draft',
+      status: 'completed',
+      input: JSON.stringify({
+        variant: 'UseTool',
+        tool_name: 'mlx_gmail__gmail_draft',
+        tool_input: { to: 'alice@example.com', subject: 'Copied status', body: 'Already sent earlier.' },
+      }),
+      output: JSON.stringify({
+        kind: 'draft',
+        from: 'me@example.com',
+        to: 'alice@example.com',
+        subject: 'Copied status',
+        body: 'Already sent earlier.',
+      }),
+      endTs: T0 - 4_400,
+      copied: true,
+    };
+    expect(draftOf(copiedDraft)).not.toBeNull();
     rerender(
       renderView(
         [
           { kind: 'user', ts: T0 - 5_000, text: 'First try prompt', promptIndex: 0, copied: true },
-          {
-            kind: 'tool',
-            ts: T0 - 4_500,
-            id: 'copied-draft-1',
-            name: 'use_tool',
-            title: 'mlx_gmail__gmail_draft',
-            status: 'completed',
-            input: JSON.stringify({
-              variant: 'UseTool',
-              tool_name: 'mlx_gmail__gmail_draft',
-              tool_input: { to: ['alice@example.com'], subject: 'Copied status', body: 'Already sent earlier.' },
-            }),
-            output: JSON.stringify({
-              kind: 'draft',
-              to: ['alice@example.com'],
-              cc: [],
-              bcc: [],
-              subject: 'Copied status',
-              body: 'Already sent earlier.',
-            }),
-            endTs: T0 - 4_400,
-            copied: true,
-          },
+          copiedDraft,
           { kind: 'assistant', ts: T0 - 4_000, text: 'First try answer', copied: true },
           { kind: 'user', ts: T0, text: 'Run checks', promptIndex: 0 },
           { kind: 'assistant', ts: T0 + 1_000, text: 'Part 1 done.' },

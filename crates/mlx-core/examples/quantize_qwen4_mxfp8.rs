@@ -423,114 +423,144 @@ fn process_shard(
     header_bytes.resize(header_bytes.len() + pad, b' ');
     let header_len = header_bytes.len() as u64;
 
-    // Stream output shard in a single sequential pass.
-    let mut src_file =
-        File::open(src_path).map_err(|e| format!("open '{}': {e}", src_path.display()))?;
-    let dst_file =
-        File::create(dst_path).map_err(|e| format!("create '{}': {e}", dst_path.display()))?;
-    let mut writer = BufWriter::with_capacity(COPY_BUF_BYTES, dst_file);
+    // Stream output shard into a fresh temp file in the destination directory
+    // before replacing `dst_path`, so re-running against a destination containing
+    // hard-linked shards can never truncate the source shard's shared inode.
+    let tmp_name = dst_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| format!(".{n}.mxfp8.tmp"))
+        .unwrap_or_else(|| ".shard.mxfp8.tmp".to_string());
+    let tmp_path = dst_path.with_file_name(&tmp_name);
+    if tmp_path.exists() {
+        fs::remove_file(&tmp_path)
+            .map_err(|e| format!("remove stale temp '{}': {e}", tmp_path.display()))?;
+    }
+    let write_result: Result<(), String> = (|| {
+        let mut src_file =
+            File::open(src_path).map_err(|e| format!("open '{}': {e}", src_path.display()))?;
+        let dst_file =
+            File::create(&tmp_path).map_err(|e| format!("create '{}': {e}", tmp_path.display()))?;
+        let mut writer = BufWriter::with_capacity(COPY_BUF_BYTES, dst_file);
 
-    writer
-        .write_all(&header_len.to_le_bytes())
-        .map_err(|e| format!("write header len: {e}"))?;
-    writer
-        .write_all(&header_bytes)
-        .map_err(|e| format!("write header: {e}"))?;
+        writer
+            .write_all(&header_len.to_le_bytes())
+            .map_err(|e| format!("write header len: {e}"))?;
+        writer
+            .write_all(&header_bytes)
+            .map_err(|e| format!("write header: {e}"))?;
 
-    let mut pending_scales: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut written_data = 0u64;
+        let mut pending_scales: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut written_data = 0u64;
 
-    for item in &out_items {
-        match item {
-            OutItem::Verbatim {
-                name,
-                src_offset,
-                bytes,
-                ..
-            } => {
-                src_file
-                    .seek(SeekFrom::Start(data_base + *src_offset))
-                    .map_err(|e| format!("seek '{name}': {e}"))?;
-                let mut rem = *bytes;
-                while rem > 0 {
-                    let take = rem.min(copy_buf.len() as u64) as usize;
+        for item in &out_items {
+            match item {
+                OutItem::Verbatim {
+                    name,
+                    src_offset,
+                    bytes,
+                    ..
+                } => {
                     src_file
-                        .read_exact(&mut copy_buf[..take])
+                        .seek(SeekFrom::Start(data_base + *src_offset))
+                        .map_err(|e| format!("seek '{name}': {e}"))?;
+                    let mut rem = *bytes;
+                    while rem > 0 {
+                        let take = rem.min(copy_buf.len() as u64) as usize;
+                        src_file
+                            .read_exact(&mut copy_buf[..take])
+                            .map_err(|e| format!("read '{name}': {e}"))?;
+                        writer
+                            .write_all(&copy_buf[..take])
+                            .map_err(|e| format!("write '{name}': {e}"))?;
+                        rem -= take as u64;
+                    }
+                    written_data += *bytes;
+                }
+                OutItem::QuantWeight {
+                    name,
+                    scales_name,
+                    src_offset,
+                    src_bytes,
+                    k,
+                    bytes,
+                    ..
+                } => {
+                    src_file
+                        .seek(SeekFrom::Start(data_base + *src_offset))
+                        .map_err(|e| format!("seek '{name}': {e}"))?;
+                    let mut raw = vec![0u8; *src_bytes as usize];
+                    src_file
+                        .read_exact(&mut raw)
                         .map_err(|e| format!("read '{name}': {e}"))?;
+                    let (packed, scales) = encode_bf16_rows_mxfp8(&raw, *k)
+                        .map_err(|e| format!("encode '{name}': {}", e.reason))?;
+                    drop(raw);
+                    let packed_len_bytes = (packed.len() as u64) * 4;
+                    if packed_len_bytes != *bytes {
+                        return Err(format!(
+                            "encoded '{name}' byte length {packed_len_bytes} != expected {bytes}"
+                        ));
+                    }
+                    for word in &packed {
+                        writer
+                            .write_all(&word.to_le_bytes())
+                            .map_err(|e| format!("write '{name}': {e}"))?;
+                    }
+                    pending_scales.insert(scales_name.clone(), scales);
+                    written_data += *bytes;
+                }
+                OutItem::QuantScales { name, bytes, .. } => {
+                    let scales = pending_scales.remove(name).ok_or_else(|| {
+                        format!("internal error: missing encoded scales '{name}'")
+                    })?;
+                    if scales.len() as u64 != *bytes {
+                        return Err(format!(
+                            "encoded scales '{name}' byte length {} != expected {bytes}",
+                            scales.len()
+                        ));
+                    }
                     writer
-                        .write_all(&copy_buf[..take])
+                        .write_all(&scales)
                         .map_err(|e| format!("write '{name}': {e}"))?;
-                    rem -= take as u64;
+                    written_data += *bytes;
                 }
-                written_data += *bytes;
-            }
-            OutItem::QuantWeight {
-                name,
-                scales_name,
-                src_offset,
-                src_bytes,
-                k,
-                bytes,
-                ..
-            } => {
-                src_file
-                    .seek(SeekFrom::Start(data_base + *src_offset))
-                    .map_err(|e| format!("seek '{name}': {e}"))?;
-                let mut raw = vec![0u8; *src_bytes as usize];
-                src_file
-                    .read_exact(&mut raw)
-                    .map_err(|e| format!("read '{name}': {e}"))?;
-                let (packed, scales) = encode_bf16_rows_mxfp8(&raw, *k)
-                    .map_err(|e| format!("encode '{name}': {}", e.reason))?;
-                drop(raw);
-                let packed_len_bytes = (packed.len() as u64) * 4;
-                if packed_len_bytes != *bytes {
-                    return Err(format!(
-                        "encoded '{name}' byte length {packed_len_bytes} != expected {bytes}"
-                    ));
-                }
-                for word in &packed {
-                    writer
-                        .write_all(&word.to_le_bytes())
-                        .map_err(|e| format!("write '{name}': {e}"))?;
-                }
-                pending_scales.insert(scales_name.clone(), scales);
-                written_data += *bytes;
-            }
-            OutItem::QuantScales { name, bytes, .. } => {
-                let scales = pending_scales
-                    .remove(name)
-                    .ok_or_else(|| format!("internal error: missing encoded scales '{name}'"))?;
-                if scales.len() as u64 != *bytes {
-                    return Err(format!(
-                        "encoded scales '{name}' byte length {} != expected {bytes}",
-                        scales.len()
-                    ));
-                }
-                writer
-                    .write_all(&scales)
-                    .map_err(|e| format!("write '{name}': {e}"))?;
-                written_data += *bytes;
             }
         }
-    }
 
-    if !pending_scales.is_empty() {
-        return Err(format!(
-            "internal error: {} unwritten MXFP8 scale tensors in '{}'",
-            pending_scales.len(),
-            dst_path.display()
-        ));
+        if !pending_scales.is_empty() {
+            return Err(format!(
+                "internal error: {} unwritten MXFP8 scale tensors in '{}'",
+                pending_scales.len(),
+                dst_path.display()
+            ));
+        }
+        if written_data != dst_data_bytes {
+            return Err(format!(
+                "written data {written_data} != planned {dst_data_bytes} in '{}'",
+                dst_path.display()
+            ));
+        }
+        writer
+            .flush()
+            .map_err(|e| format!("flush '{}': {e}", tmp_path.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
-    if written_data != dst_data_bytes {
-        return Err(format!(
-            "written data {written_data} != planned {dst_data_bytes} in '{}'",
-            dst_path.display()
-        ));
+    if dst_path.exists() {
+        fs::remove_file(dst_path)
+            .map_err(|e| format!("remove existing dst '{}': {e}", dst_path.display()))?;
     }
-    writer
-        .flush()
-        .map_err(|e| format!("flush '{}': {e}", dst_path.display()))?;
+    fs::rename(&tmp_path, dst_path).map_err(|e| {
+        format!(
+            "rename '{}' -> '{}': {e}",
+            tmp_path.display(),
+            dst_path.display()
+        )
+    })?;
 
     Ok(ShardSummary {
         quantized_tensors,

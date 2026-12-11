@@ -1521,7 +1521,7 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
         if (
           next.entry.kind !== 'tool' ||
           next.entry.ask !== undefined ||
-          draftOf(next.entry) !== null ||
+          (!props.readOnlyDrafts && draftOf(next.entry) !== null) ||
           (rows.length > 0 && before?.has(next.at) === true) ||
           (mode === 'work' && launchBlock(next.entry, next.at) !== undefined)
         )
