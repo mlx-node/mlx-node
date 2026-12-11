@@ -69,6 +69,34 @@ thread_local! {
     #[doc(hidden)]
     pub static TEST_SAMPLED_TREE_BATCHED_DISPATCHES: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    /// Batched multi-lane `submit_sampled_tree_rows_batched` attempts that reached
+    /// post-draw submission on this thread (incremented even when fault-injected).
+    #[doc(hidden)]
+    pub static TEST_SAMPLED_TREE_BATCHED_POST_DRAW_ATTEMPTS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// One-shot test hook: fail the next `submit_sampled_tree_rows_batched` call
+    /// AFTER `draw_lane_uniforms` completes and BEFORE `dispatch_sampled_tree_rows_packed`.
+    #[doc(hidden)]
+    pub static TEST_FAIL_NEXT_SAMPLED_TREE_BATCHED_SUBMIT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Arm a one-shot fault injection that fails the next
+/// [`submit_sampled_tree_rows_batched`] call right AFTER `draw_lane_uniforms`
+/// finishes and right BEFORE `dispatch_sampled_tree_rows_packed` (simulating a
+/// packed-buffer or native kernel refusal after per-lane RNG draws).
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn with_fail_next_sampled_tree_batched_submit<T>(f: impl FnOnce() -> T) -> T {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_FAIL_NEXT_SAMPLED_TREE_BATCHED_SUBMIT.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_FAIL_NEXT_SAMPLED_TREE_BATCHED_SUBMIT.with(|c| c.replace(true));
+    let _guard = Guard(prev);
+    f()
 }
 
 /// Whether `MLX_INKLING2_SAMPLED_TREE` allows exact sampled multi-child verify
@@ -1295,15 +1323,11 @@ fn dispatch_sampled_tree_rows_packed(
     MxArray::from_handle(output, handle_label)
 }
 
-/// Queue exact GPU multi-child rejection sampling without replacement over a
-/// [`SampledVerifyTree`]'s target `logits` (`[T, V]` FP32/BF16), returning a
-/// lazy `[T]` `Int32` array of drawn vocabulary token IDs (`-1` on empty row).
-pub fn submit_sampled_tree_rows(
+fn prepare_sampled_tree_rows_inputs(
     logits: &MxArray,
     sampled_tree: &SampledVerifyTree,
     config: SamplingConfig,
-    rng: &mut dyn rand::Rng,
-) -> Result<MxArray> {
+) -> Result<(MxArray, usize, usize, f32, i32, f32, f32)> {
     let rows = sampled_tree.tree.len();
     let cand_width = sampled_tree.candidates_width;
     if rows == 0
@@ -1372,6 +1396,67 @@ pub fn submit_sampled_tree_rows(
     } else {
         logits_2d.astype(DType::Float32)?
     };
+    Ok((
+        logits_arg,
+        rows,
+        cand_width,
+        temperature,
+        top_k,
+        top_p,
+        min_p,
+    ))
+}
+
+/// Queue exact GPU multi-child rejection sampling without replacement over a
+/// [`SampledVerifyTree`]'s target `logits` (`[T, V]` FP32/BF16) using
+/// caller-supplied uniforms `(child_uniforms[T * 4], residual_uniforms[T])`,
+/// returning a lazy `[T]` `Int32` array of drawn vocabulary token IDs (`-1` on empty row).
+pub fn submit_sampled_tree_rows_with_uniforms(
+    logits: &MxArray,
+    sampled_tree: &SampledVerifyTree,
+    config: SamplingConfig,
+    child_uniforms: &[f32],
+    residual_uniforms: &[f32],
+) -> Result<MxArray> {
+    let (logits_arg, rows, cand_width, temperature, top_k, top_p, min_p) =
+        prepare_sampled_tree_rows_inputs(logits, sampled_tree, config)?;
+    let expected_cu = rows * SAMPLED_TREE_MAX_CHILDREN;
+    if child_uniforms.len() != expected_cu || residual_uniforms.len() != rows {
+        return Err(Error::from_reason(format!(
+            "sampled tree rows uniform length mismatch: child={} (expected {expected_cu}), residual={} (expected {rows})",
+            child_uniforms.len(),
+            residual_uniforms.len()
+        )));
+    }
+    dispatch_sampled_tree_rows_packed(
+        &logits_arg,
+        rows,
+        cand_width,
+        &sampled_tree.candidate_ids,
+        &sampled_tree.candidate_probs,
+        &sampled_tree.child_draws,
+        child_uniforms,
+        residual_uniforms,
+        temperature,
+        top_k,
+        top_p,
+        min_p,
+        "dflash2_sampled_tree_rows",
+        "sampled tree rows",
+    )
+}
+
+/// Queue exact GPU multi-child rejection sampling without replacement over a
+/// [`SampledVerifyTree`]'s target `logits` (`[T, V]` FP32/BF16), returning a
+/// lazy `[T]` `Int32` array of drawn vocabulary token IDs (`-1` on empty row).
+pub fn submit_sampled_tree_rows(
+    logits: &MxArray,
+    sampled_tree: &SampledVerifyTree,
+    config: SamplingConfig,
+    rng: &mut dyn rand::Rng,
+) -> Result<MxArray> {
+    let (logits_arg, rows, cand_width, temperature, top_k, top_p, min_p) =
+        prepare_sampled_tree_rows_inputs(logits, sampled_tree, config)?;
 
     let child_uniforms_host: Vec<f32> = (0..rows * SAMPLED_TREE_MAX_CHILDREN)
         .map(|_| rng.random::<f32>())
@@ -1551,6 +1636,16 @@ pub fn submit_sampled_tree_rows_batched(
         }
         child_uniforms_all.extend_from_slice(&cu);
         residual_uniforms_all.extend_from_slice(&ru);
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    {
+        TEST_SAMPLED_TREE_BATCHED_POST_DRAW_ATTEMPTS.with(|c| c.set(c.get() + 1));
+        if TEST_FAIL_NEXT_SAMPLED_TREE_BATCHED_SUBMIT.with(|c| c.replace(false)) {
+            return Err(Error::from_reason(
+                "injected batched sampled tree rows post-draw submit failure for test",
+            ));
+        }
     }
 
     let drawn = dispatch_sampled_tree_rows_packed(

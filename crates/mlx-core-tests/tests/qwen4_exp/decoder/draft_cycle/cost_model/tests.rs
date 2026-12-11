@@ -2259,3 +2259,59 @@ fn cuda_verify_tree_env_override_pinning_disables_online_updates() {
         },
     );
 }
+
+#[test]
+fn cuda_verify_tree_mixed_wave_uses_propose_lanes_separately_from_verify_lanes() {
+    let mut model = WaveCostModel::with_moe_cuda(256, 8);
+    let ctx = 4_096;
+
+    // Distinct measured proposal costs: L=1 is 3.0 ms, L=4 is 25.0 ms.
+    // (25.0 ms < PROPOSE_FIRST_CLAMP_RATIO * prior(4) = 3 * 8.4 = 25.2 ms, so unclamped.)
+    for _ in 0..32 {
+        model.observe_cuda_tree_propose(1, 3.0);
+        model.observe_cuda_tree_propose(4, 25.0);
+    }
+
+    // Distinct verification curves for L=1 (`verify(1, T) = 23.5 + 2.0 * T`)
+    // vs L=4 (`verify(4, T_tot) = 54.0 + 3.0 * T_tot`, i.e. 102 @ 16, 126 @ 24).
+    for _ in 0..4 {
+        model.observe_cuda_tree_verify(1, 4, 31.5, ctx);
+        model.observe_cuda_tree_verify(1, 12, 47.5, ctx);
+        model.observe_cuda_tree_verify(4, 16, 102.0, ctx);
+        model.observe_cuda_tree_verify(4, 24, 126.0, ctx);
+    }
+
+    // Homogeneous L=4 wave (`verify_lanes = 4, propose_lanes = 4`):
+    // wave_base = 54.0 + 25.0 = 79.0 -> base_eff = 79.0 / 4 = 19.75 ms, slope = 3.0 ms/row.
+    let homo_l4 = model.fit_tree_cost_model_for_lanes_ctx(4, ctx);
+    assert!(
+        (homo_l4.base_ms - 19.75).abs() < 0.25 && (homo_l4.slope_ms - 3.0).abs() < 0.05,
+        "homogeneous L=4 must use L=4 verify (54.0, 3.0) + L=4 propose (~25.0): got {homo_l4:?}"
+    );
+
+    // Mixed wave (`verify_lanes = 4, propose_lanes = 1`, e.g. 1 speculative + 3 AR lanes):
+    // MUST use the L=4 verification curve (verify_base = 54.0, slope = 3.0) AND
+    // the L=1 proposal cost (3.0 ms), NOT L=4's 25.0 ms!
+    // wave_base = 54.0 + 3.0 = 57.0 -> base_eff = 57.0 / 4 = 14.25 ms, slope = 3.0 ms/row.
+    let mixed = model.fit_tree_cost_model_for_wave_ctx(4, 1, ctx);
+    assert!(
+        (mixed.base_ms - 14.25).abs() < 0.15 && (mixed.slope_ms - 3.0).abs() < 0.05,
+        "mixed (verify=4, propose=1) must use L=4 verify (54.0, 3.0) + L=1 propose (3.0) -> (14.25, 3.0), got {mixed:?}"
+    );
+    assert!(
+        (homo_l4.base_ms - mixed.base_ms - (25.0 - 3.0) / 4.0).abs() < 0.25,
+        "mixed vs homogeneous base_eff delta must reflect (propose[4] - propose[1]) / 4 = 5.5ms: homo={homo_l4:?}, mixed={mixed:?}"
+    );
+
+    // `tree_cost_model_for_wave_ctx` matches `fit_tree_cost_model_for_wave_ctx`
+    // without env overrides, and respects env overrides when pinned.
+    let via_tree_api = model.tree_cost_model_for_wave_ctx(4, 1, ctx);
+    assert!((via_tree_api.base_ms - mixed.base_ms).abs() < 1e-9);
+    assert!((via_tree_api.slope_ms - mixed.slope_ms).abs() < 1e-9);
+
+    with_tree_cost_env_for_test(&[("MLX_QWEN4_TREE_COST_BASE", "11.5")], || {
+        let overridden = model.tree_cost_model_for_wave_ctx(4, 1, ctx);
+        assert!((overridden.base_ms - 11.5).abs() < 1e-9);
+        assert!((overridden.slope_ms - mixed.slope_ms).abs() < 1e-9);
+    });
+}

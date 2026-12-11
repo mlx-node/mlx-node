@@ -672,6 +672,16 @@ impl WaveCostModel {
         }
     }
 
+    #[inline]
+    fn propose_ms_for_tree(&self, propose_lanes: usize) -> f64 {
+        let p = propose_lanes.clamp(1, MAX_LANES);
+        if p == 1 && self.lane1_propose_count > 0 {
+            self.lane1_propose_ema_ms
+        } else {
+            self.propose_ms[p]
+        }
+    }
+
     pub fn fit_tree_cost_model(&self) -> crate::models::qwen3_5::verify_tree::TreeCostModel {
         self.fit_tree_cost_model_for_ctx(0)
     }
@@ -682,11 +692,7 @@ impl WaveCostModel {
     ) -> crate::models::qwen3_5::verify_tree::TreeCostModel {
         let bucket_idx = tree_ctx_bucket(ctx_len);
         let bucket = &self.tree_ctx_buckets[bucket_idx];
-        let p1 = if self.lane1_propose_count > 0 {
-            self.lane1_propose_ema_ms
-        } else {
-            self.propose_ms[1]
-        };
+        let p1 = self.propose_ms_for_tree(1);
         let prior_ratio = self.tree_slope_prior_ratio_for_bucket(bucket_idx);
 
         let mut min_t = usize::MAX;
@@ -774,29 +780,33 @@ impl WaveCostModel {
         }
     }
 
-    /// Fit a per-lane `TreeCostModel` for a VerifyTree wave of `lanes` active
-    /// lanes (`1..=MAX_LANES`) at context length `ctx_len`.
+    /// Fit a per-lane `TreeCostModel` for a VerifyTree wave of `verify_lanes`
+    /// active verified lanes (`1..=MAX_LANES`) and `propose_lanes` speculative
+    /// draft-proposed lanes (`1..=MAX_LANES`, clamped) at context length `ctx_len`.
     ///
-    /// - At `lanes <= 1`, delegates to [`Self::fit_tree_cost_model_for_ctx`].
-    /// - At `lanes >= 2`, fits the live wave curve
-    ///   `WaveMs(L, T_tot) = (verify_base_L + propose_ms[L]) + slope_L * T_tot`
+    /// - At `verify_lanes <= 1`, delegates to [`Self::fit_tree_cost_model_for_ctx`].
+    /// - At `verify_lanes >= 2`, fits the live verify curve for `verify_lanes`
     ///   from `wave_ctx_buckets[wave_ctx_bucket(ctx_len)]` (weighted OLS once
     ///   observed widths span `>= MIN_WAVE_SLOPE_SPAN`, or load-ratio-scaled
-    ///   cold prior before that) and maps it to the symmetric-lane aggregate
-    ///   throughput optimum:
-    ///   `base_eff = (verify_base_L + propose_ms[L]) / L`, `slope_eff = slope_L`.
-    pub fn fit_tree_cost_model_for_lanes_ctx(
+    ///   cold prior before that), adds the proposal cost estimate for
+    ///   `propose_lanes` (so mixed speculative + AR waves use `propose_ms` for
+    ///   `spec_indices.len()` rather than `num_lanes`), and maps it to the
+    ///   per-lane throughput optimum:
+    ///   `base_eff = (verify_base + propose_ms(propose_lanes)) / verify_lanes`,
+    ///   `slope_eff = slope`.
+    pub fn fit_tree_cost_model_for_wave_ctx(
         &self,
-        lanes: usize,
+        verify_lanes: usize,
+        propose_lanes: usize,
         ctx_len: usize,
     ) -> crate::models::qwen3_5::verify_tree::TreeCostModel {
-        if lanes <= 1 {
+        if verify_lanes <= 1 {
             return self.fit_tree_cost_model_for_ctx(ctx_len);
         }
-        let l = lanes.min(MAX_LANES);
+        let l = verify_lanes.min(MAX_LANES);
         let bucket_idx = wave_ctx_bucket(ctx_len);
         let max_rows = Self::storage_max_rows_for_lanes(l);
-        let propose_l = self.propose_ms[l];
+        let propose_p = self.propose_ms_for_tree(propose_lanes);
 
         let (verify_base, slope) = if let Some((obs_base, fitted_slope, ..)) =
             self.fit_wave_line_for_bucket(bucket_idx, l, max_rows)
@@ -837,7 +847,7 @@ impl WaveCostModel {
             )
         };
 
-        let wave_base = verify_base + propose_l;
+        let wave_base = verify_base + propose_p;
         let base_eff = (wave_base / (l as f64)).max(1.0);
         let slope_eff = slope.max(0.05);
         let min_nodes =
@@ -848,6 +858,17 @@ impl WaveCostModel {
             min_nodes,
             bucketed: self.cuda,
         }
+    }
+
+    /// Fit a per-lane `TreeCostModel` for a homogeneous VerifyTree wave of
+    /// `lanes` active lanes (`verify_lanes == propose_lanes == lanes`) at
+    /// context length `ctx_len`.
+    pub fn fit_tree_cost_model_for_lanes_ctx(
+        &self,
+        lanes: usize,
+        ctx_len: usize,
+    ) -> crate::models::qwen3_5::verify_tree::TreeCostModel {
+        self.fit_tree_cost_model_for_wave_ctx(lanes, lanes, ctx_len)
     }
 
     /// Whether the caller explicitly pinned `MLX_QWEN4_TREE_COST_BASE` or
@@ -961,15 +982,17 @@ impl WaveCostModel {
     }
 
     /// Build a live-calibrated per-lane `TreeCostModel` for a VerifyTree wave
-    /// of `lanes` active lanes (`1..=MAX_LANES`) at context length `ctx_len`,
-    /// applying any explicit `MLX_QWEN4_TREE_COST_*` / `MLX_QWEN4_TREE_MIN_NODES`
-    /// / `MLX_QWEN4_TREE_BUCKETED` env overrides.
-    pub fn tree_cost_model_for_lanes_ctx(
+    /// of `verify_lanes` active verified lanes and `propose_lanes` speculative
+    /// draft-proposed lanes at context length `ctx_len`, applying any explicit
+    /// `MLX_QWEN4_TREE_COST_*` / `MLX_QWEN4_TREE_MIN_NODES` /
+    /// `MLX_QWEN4_TREE_BUCKETED` env overrides.
+    pub fn tree_cost_model_for_wave_ctx(
         &self,
-        lanes: usize,
+        verify_lanes: usize,
+        propose_lanes: usize,
         ctx_len: usize,
     ) -> crate::models::qwen3_5::verify_tree::TreeCostModel {
-        let mut model = self.fit_tree_cost_model_for_lanes_ctx(lanes, ctx_len);
+        let mut model = self.fit_tree_cost_model_for_wave_ctx(verify_lanes, propose_lanes, ctx_len);
         let env = TreeCostEnvOverrides::get();
         if let Some(base_ms) = env.base_ms {
             model.base_ms = base_ms;
@@ -984,6 +1007,18 @@ impl WaveCostModel {
             model.bucketed = bucketed;
         }
         model
+    }
+
+    /// Build a live-calibrated per-lane `TreeCostModel` for a homogeneous
+    /// VerifyTree wave of `lanes` active lanes at context length `ctx_len`,
+    /// applying any explicit `MLX_QWEN4_TREE_COST_*` / `MLX_QWEN4_TREE_MIN_NODES`
+    /// / `MLX_QWEN4_TREE_BUCKETED` env overrides.
+    pub fn tree_cost_model_for_lanes_ctx(
+        &self,
+        lanes: usize,
+        ctx_len: usize,
+    ) -> crate::models::qwen3_5::verify_tree::TreeCostModel {
+        self.tree_cost_model_for_wave_ctx(lanes, lanes, ctx_len)
     }
 
     #[cfg(any(test, feature = "test-hooks"))]

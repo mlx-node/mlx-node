@@ -17,6 +17,7 @@ use crate::models::qwen3_5::verify_tree::sampled::{
     build_sampled_verify_tree_with_budget, finalize_sampled_tree_walk,
     finalize_sampled_tree_walk_deferred, plan_sampled_verify_tree_size,
     sampled_tree_params_supported, submit_sampled_tree_rows, submit_sampled_tree_rows_batched,
+    submit_sampled_tree_rows_with_uniforms,
 };
 use crate::models::qwen3_5::verify_tree::{
     DraftLattice, LookupAgreement, MAX_TREE_NODES, TreeCostModel, TreeDeviceViews, VerifyTree,
@@ -2057,8 +2058,11 @@ impl super::super::super::Inner {
                 })?;
                 slot.cost_model
                     .observe_cuda_tree_propose(spec_indices.len(), propose_ms);
-                slot.cost_model
-                    .tree_cost_model_for_lanes_ctx(num_lanes, max_ctx_len)
+                slot.cost_model.tree_cost_model_for_wave_ctx(
+                    num_lanes,
+                    spec_indices.len(),
+                    max_ctx_len,
+                )
             };
             let mut greedy_trees: Vec<Option<VerifyTree>> = (0..num_lanes).map(|_| None).collect();
             let mut planned_nodes: Vec<usize> = Vec::with_capacity(num_lanes);
@@ -2501,14 +2505,14 @@ impl super::super::super::Inner {
                     let shared_key = sampling_key(shared_cfg);
                     let shared_suppressed_open_token =
                         lanes.first().and_then(|req| req.suppressed_open_token);
-                    let out_dtype = out.dtype()?;
+                    let out_dtype = out.dtype().ok();
                     let batched_sampled_eligible = num_lanes >= 2
                         && total_rows <= SAMPLED_TREE_MAX_BATCH_ROWS
                         && !per_lane_greedy.iter().any(|&g| g)
                         && !has_injected_submit_fail
                         && matches!(
                             out_dtype,
-                            crate::array::DType::Float32 | crate::array::DType::BFloat16
+                            Some(crate::array::DType::Float32 | crate::array::DType::BFloat16)
                         )
                         && sampled_trees.iter().all(Option::is_some)
                         && lanes.iter().all(|req| {
@@ -2517,40 +2521,65 @@ impl super::super::super::Inner {
                                 && req.suppressed_open_token == shared_suppressed_open_token
                         });
 
-                    if batched_sampled_eligible {
-                        let batched_logits = if let Some(open_id) = shared_suppressed_open_token {
-                            mask_suppressed_token(&out, open_id)?
-                        } else {
-                            out
-                        };
-                        let st_refs: Vec<&SampledVerifyTree> = sampled_trees
-                            .iter()
-                            .map(|st| {
-                                st.as_ref().ok_or_else(|| {
-                                    Error::from_reason(
-                                        "Qwen4 scheduled multi-lane tree missing sampled tree",
-                                    )
-                                })
-                            })
-                            .collect::<Result<Vec<_>>>()?;
+                    let mut saved_uniforms: Vec<Option<(Vec<f32>, Vec<f32>)>> =
+                        (0..num_lanes).map(|_| None).collect();
+                    let batched_drawn: Option<MxArray> = if batched_sampled_eligible {
                         let mut fallback_rng = rand::rng();
-                        let drawn = submit_sampled_tree_rows_batched(
-                            &batched_logits,
-                            &st_refs,
-                            shared_cfg,
-                            |idx, t_l| {
-                                let rng: &mut dyn rand::Rng = match lanes[idx].rng.as_deref_mut() {
-                                    Some(r) => r,
-                                    None => &mut fallback_rng,
+                        let batched_res: Result<MxArray> = (|| {
+                            let masked_batched_logits;
+                            let batched_logits =
+                                if let Some(open_id) = shared_suppressed_open_token {
+                                    masked_batched_logits = mask_suppressed_token(&out, open_id)?;
+                                    &masked_batched_logits
+                                } else {
+                                    &out
                                 };
-                                let child_uniforms: Vec<f32> = (0..t_l * SAMPLED_TREE_MAX_CHILDREN)
-                                    .map(|_| rng.random::<f32>())
-                                    .collect();
-                                let residual_uniforms: Vec<f32> =
-                                    (0..t_l).map(|_| rng.random::<f32>()).collect();
-                                Ok((child_uniforms, residual_uniforms))
-                            },
-                        )?;
+                            let st_refs: Vec<&SampledVerifyTree> = sampled_trees
+                                .iter()
+                                .map(|st| {
+                                    st.as_ref().ok_or_else(|| {
+                                        Error::from_reason(
+                                            "Qwen4 scheduled multi-lane tree missing sampled tree",
+                                        )
+                                    })
+                                })
+                                .collect::<Result<Vec<_>>>()?;
+                            submit_sampled_tree_rows_batched(
+                                batched_logits,
+                                &st_refs,
+                                shared_cfg,
+                                |idx, t_l| {
+                                    let rng: &mut dyn rand::Rng =
+                                        match lanes[idx].rng.as_deref_mut() {
+                                            Some(r) => r,
+                                            None => &mut fallback_rng,
+                                        };
+                                    let child_uniforms: Vec<f32> = (0..t_l
+                                        * SAMPLED_TREE_MAX_CHILDREN)
+                                        .map(|_| rng.random::<f32>())
+                                        .collect();
+                                    let residual_uniforms: Vec<f32> =
+                                        (0..t_l).map(|_| rng.random::<f32>()).collect();
+                                    saved_uniforms[idx] =
+                                        Some((child_uniforms.clone(), residual_uniforms.clone()));
+                                    Ok((child_uniforms, residual_uniforms))
+                                },
+                            )
+                        })();
+                        match batched_res {
+                            Ok(drawn) => Some(drawn),
+                            Err(err) => {
+                                tracing::warn!(
+                                    "Qwen4Exp scheduled multi-lane tree batched sampled submit failed ({err}); falling back to per-lane submission"
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
+                    if let Some(drawn) = batched_drawn {
                         MxArray::eval_arrays_with_context(
                             &[&drawn],
                             "qwen4::scheduled_multi_lane_tree_accept",
@@ -2613,11 +2642,26 @@ impl super::super::super::Inner {
                                     })?;
                                     let sampling_cfg =
                                         req.params.sampling_config.unwrap_or_default();
-                                    let rng: &mut dyn rand::Rng = match req.rng.as_deref_mut() {
-                                        Some(r) => r,
-                                        None => &mut fallback_rng,
-                                    };
-                                    submit_sampled_tree_rows(&masked_logits, st, sampling_cfg, rng)
+                                    if let Some((cu, ru)) = saved_uniforms[idx].take() {
+                                        submit_sampled_tree_rows_with_uniforms(
+                                            &masked_logits,
+                                            st,
+                                            sampling_cfg,
+                                            &cu,
+                                            &ru,
+                                        )
+                                    } else {
+                                        let rng: &mut dyn rand::Rng = match req.rng.as_deref_mut() {
+                                            Some(r) => r,
+                                            None => &mut fallback_rng,
+                                        };
+                                        submit_sampled_tree_rows(
+                                            &masked_logits,
+                                            st,
+                                            sampling_cfg,
+                                            rng,
+                                        )
+                                    }
                                 }
                             })();
                             match submit_res {
@@ -2676,9 +2720,11 @@ impl super::super::super::Inner {
                     verify_ms,
                     max_ctx_len,
                 );
-                let calibrated_cost = slot
-                    .cost_model
-                    .tree_cost_model_for_lanes_ctx(num_lanes, max_ctx_len);
+                let calibrated_cost = slot.cost_model.tree_cost_model_for_wave_ctx(
+                    num_lanes,
+                    spec_indices.len(),
+                    max_ctx_len,
+                );
                 slot.multi_tree_stats.record_verify(
                     num_lanes,
                     total_rows,

@@ -10,7 +10,10 @@ use mlx_core::engine::hybrid_scheduler::{
 };
 use mlx_core::engine::types::ChatConfig;
 use mlx_core::models::qwen3_5::verify_tree::VerifyTree;
-use mlx_core::models::qwen3_5::verify_tree::sampled::TEST_SAMPLED_TREE_BATCHED_DISPATCHES;
+use mlx_core::models::qwen3_5::verify_tree::sampled::{
+    TEST_SAMPLED_TREE_BATCHED_DISPATCHES, TEST_SAMPLED_TREE_BATCHED_POST_DRAW_ATTEMPTS,
+    with_fail_next_sampled_tree_batched_submit,
+};
 use mlx_core::stream::{DeviceType, Stream};
 use rand::{RngExt, SeedableRng};
 
@@ -4431,4 +4434,244 @@ fn cuda_multi_lane_tree_batched_sampled_fallbacks_and_fault_isolation() {
                 .all(Result::is_ok)
         );
     }
+}
+
+/// Regression test (Round 7 Finding 1):
+/// If `submit_sampled_tree_rows_batched` fails AFTER `draw_lane_uniforms`
+/// finishes (e.g. packed-buffer or native kernel refusal), `tree_cuda.rs` MUST:
+/// - NOT abort healthy peers or fail the wave,
+/// - fall back cleanly to per-lane `submit_sampled_tree_rows_with_uniforms`
+///   reusing the exact uniforms already drawn for each lane (zero RNG double-draw),
+/// - commit every lane with **bit-exact parity** (tokens, accepted nodes, AND
+///   post-wave RNG state) against an un-faulted batched reference run, and
+/// - resume batched acceptance on the following wave!
+#[test]
+fn cuda_multi_lane_tree_batched_sampled_post_draw_failure_falls_back_bit_exact() {
+    if !mlx_core::accelerator::cuda_ops_available()
+        || !mlx_core::models::qwen3_5::verify_tree::sampled::sampled_tree_active()
+    {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+
+    let (_gguf_dir, gguf_path, draft_dir_guard, mut ref_inner, full_depth) =
+        build_multi_lane_tree_fixture(Some(16), 128);
+    let draft_dir = draft_dir_guard.0.join("draft_2l");
+    let mut fault_inner = {
+        let store = weights::Store::open_fixture(&gguf_path, None).unwrap();
+        let mut c = gguf::config(&store).unwrap();
+        c.indexer_budget = 16;
+        let vision = media::Vision::metadata(&serde_json::Value::Null, &store, &c).unwrap();
+        let mut dec = decoder::Decoder::new(c.clone(), store).unwrap();
+        go_live(&mut dec, 0);
+        while !dec.weights.refresh_direct_fill_ready() {
+            std::thread::yield_now();
+        }
+        assert!(dec.weights.plan.direct);
+        dec.paged = Some(paged::create_with_blocks(&c, 128, 128).unwrap());
+        dec.register_cache_limit();
+        dec.weights.publish_live();
+        dec.residency_changed();
+        let mut inner = inner_over(dec, vision, false);
+        let draft = decoder::load_draft(&draft_dir, &c).unwrap();
+        inner.set_draft(Some(draft)).unwrap();
+        inner
+    };
+
+    let vocab = ref_inner.decoder.config.vocab_size;
+    let prompts: Vec<Vec<u32>> = (0..4)
+        .map(|l| {
+            let len = 12 + l * 3;
+            (0..len)
+                .map(|i| ((i * (3 + l * 2) + l * 11 + 1) % vocab) as u32)
+                .collect()
+        })
+        .collect();
+
+    let setup_lanes = |inner: &mut Inner| -> (Vec<Vec<u32>>, Vec<u32>) {
+        let mut histories = prompts.clone();
+        let mut anchors = Vec::with_capacity(4);
+        for (l, prompt) in prompts.iter().enumerate() {
+            let seq = (l + 1) as u32;
+            inner.scheduled_turn_opened(seq);
+            assert!(inner.begin_scheduled_speculation(seq, 0).unwrap());
+            let logits = prefill_seq(inner, seq, prompt);
+            let first = argmax_f32(&logits);
+            anchors.push(first);
+            histories[l].push(first);
+        }
+        (histories, anchors)
+    };
+
+    let (mut ref_histories, mut ref_anchors) = setup_lanes(&mut ref_inner);
+    let (mut fault_histories, mut fault_anchors) = setup_lanes(&mut fault_inner);
+
+    let sampled_params = make_chat_params(0.8, Some(32), full_depth);
+    let suppressed_tok = (vocab / 2) as u32;
+    let mut ref_rngs: Vec<rand::rngs::StdRng> = (0..4)
+        .map(|l| rand::rngs::StdRng::seed_from_u64(0xF701 + l as u64))
+        .collect();
+    let mut fault_rngs: Vec<rand::rngs::StdRng> = (0..4)
+        .map(|l| rand::rngs::StdRng::seed_from_u64(0xF701 + l as u64))
+        .collect();
+
+    // Pin cost curve so wall-clock timing differences between the two runs
+    // cannot alter deterministic tree sizing.
+    decoder::draft_cycle::cost_model::with_tree_cost_env_for_test(
+        &[
+            ("MLX_QWEN4_TREE_COST_BASE", "16.0"),
+            ("MLX_QWEN4_TREE_COST_SLOPE", "1.7"),
+        ],
+        || {
+            let run_wave = |inner: &mut Inner,
+                            histories: &mut [Vec<u32>],
+                            anchors: &mut [u32],
+                            rngs: &mut [rand::rngs::StdRng],
+                            suppressed: Option<u32>,
+                            inject_fault: bool|
+             -> (Vec<Vec<u32>>, Vec<Vec<usize>>, usize, usize) {
+                let attempts_before =
+                    TEST_SAMPLED_TREE_BATCHED_POST_DRAW_ATTEMPTS.with(std::cell::Cell::get);
+                let dispatches_before =
+                    TEST_SAMPLED_TREE_BATCHED_DISPATCHES.with(std::cell::Cell::get);
+                let first_positions: Vec<u32> =
+                    histories.iter().map(|h| (h.len() - 1) as u32).collect();
+                let mut reqs: Vec<ScheduledMultiLaneTreeLaneRequest<'_>> = (0..4)
+                    .zip(rngs.iter_mut())
+                    .map(|(l, rng)| ScheduledMultiLaneTreeLaneRequest {
+                        seq_id: (l + 1) as u32,
+                        anchor: anchors[l],
+                        first_position: first_positions[l],
+                        max_nodes: 8,
+                        max_depth: 7,
+                        speculative: true,
+                        token_history: &histories[l],
+                        params: &sampled_params,
+                        suppressed_open_token: suppressed,
+                        stop_tokens: &[],
+                        rng: Some(rng),
+                    })
+                    .collect();
+                let outs_res = if inject_fault {
+                    with_fail_next_sampled_tree_batched_submit(|| {
+                        inner.try_verify_scheduled_multi_lane_tree(&mut reqs)
+                    })
+                } else {
+                    inner.try_verify_scheduled_multi_lane_tree(&mut reqs)
+                };
+                let outs: Vec<_> = outs_res
+                    .expect("wave must not fail when batched sampled submit falls back")
+                    .expect("homogeneous c=4 sampled wave must be admitted")
+                    .into_iter()
+                    .map(Result::unwrap)
+                    .collect();
+                let attempts_delta = TEST_SAMPLED_TREE_BATCHED_POST_DRAW_ATTEMPTS
+                    .with(std::cell::Cell::get)
+                    - attempts_before;
+                let dispatches_delta = TEST_SAMPLED_TREE_BATCHED_DISPATCHES
+                    .with(std::cell::Cell::get)
+                    - dispatches_before;
+
+                let commits: Vec<ScheduledMultiLaneTreeCommit<'_>> = (0..4)
+                    .map(|l| ScheduledMultiLaneTreeCommit {
+                        seq_id: (l + 1) as u32,
+                        keep_nodes: &outs[l].tree.accepted_nodes,
+                        is_contiguous_prefix: outs[l].tree.is_contiguous_prefix,
+                        emitted_tokens: &outs[l].tree.emitted_tokens,
+                    })
+                    .collect();
+                assert!(
+                    inner
+                        .commit_scheduled_multi_lane_verify_tree(&commits)
+                        .unwrap()
+                        .iter()
+                        .all(Result::is_ok),
+                    "all 4 lanes must commit cleanly"
+                );
+                let mut emitted_all = Vec::with_capacity(4);
+                let mut accepted_all = Vec::with_capacity(4);
+                for l in 0..4 {
+                    let emitted = outs[l].tree.emitted_tokens.clone();
+                    assert!(!emitted.is_empty());
+                    if let Some(sup) = suppressed {
+                        assert!(!emitted.contains(&sup));
+                    }
+                    histories[l].extend_from_slice(&emitted);
+                    anchors[l] = *emitted.last().unwrap();
+                    emitted_all.push(emitted);
+                    accepted_all.push(outs[l].tree.accepted_nodes.clone());
+                }
+                (emitted_all, accepted_all, attempts_delta, dispatches_delta)
+            };
+
+            // Wave 1: Reference takes batched fast path; faulted run fails AFTER
+            // drawing uniforms and falls back per-lane using retained uniforms.
+            let (ref_emitted_1, ref_acc_1, ref_att_1, ref_disp_1) = run_wave(
+                &mut ref_inner,
+                &mut ref_histories,
+                &mut ref_anchors,
+                &mut ref_rngs,
+                Some(suppressed_tok),
+                false,
+            );
+            let (fault_emitted_1, fault_acc_1, fault_att_1, fault_disp_1) = run_wave(
+                &mut fault_inner,
+                &mut fault_histories,
+                &mut fault_anchors,
+                &mut fault_rngs,
+                Some(suppressed_tok),
+                true,
+            );
+
+            assert_eq!(ref_att_1, 1);
+            assert_eq!(ref_disp_1, 1);
+            assert_eq!(
+                fault_att_1, 1,
+                "faulted wave must have attempted batched submit and reached post-draw hook"
+            );
+            assert_eq!(
+                fault_disp_1, 0,
+                "faulted wave must fall back to per-lane submit rather than completing batched dispatch"
+            );
+            assert_eq!(
+                fault_emitted_1, ref_emitted_1,
+                "post-draw batched fallback must emit bit-exact tokens on all 4 lanes"
+            );
+            assert_eq!(
+                fault_acc_1, ref_acc_1,
+                "post-draw batched fallback must accept bit-exact tree nodes on all 4 lanes"
+            );
+
+            // Verify every lane's RNG state matches bit-for-bit (proving zero double-draw!).
+            for l in 0..4 {
+                assert_eq!(
+                    fault_rngs[l].random::<u64>(),
+                    ref_rngs[l].random::<u64>(),
+                    "lane {l} RNG state must match reference bit-for-bit after post-draw fallback"
+                );
+            }
+
+            // Wave 2: Recovery wave without fault resumes batched dispatch and stays bit-exact!
+            let (ref_emitted_2, ref_acc_2, ref_att_2, ref_disp_2) = run_wave(
+                &mut ref_inner,
+                &mut ref_histories,
+                &mut ref_anchors,
+                &mut ref_rngs,
+                None,
+                false,
+            );
+            let (fault_emitted_2, fault_acc_2, fault_att_2, fault_disp_2) = run_wave(
+                &mut fault_inner,
+                &mut fault_histories,
+                &mut fault_anchors,
+                &mut fault_rngs,
+                None,
+                false,
+            );
+            assert_eq!((ref_att_2, ref_disp_2), (1, 1));
+            assert_eq!((fault_att_2, fault_disp_2), (1, 1));
+            assert_eq!(fault_emitted_2, ref_emitted_2);
+            assert_eq!(fault_acc_2, ref_acc_2);
+        },
+    );
 }
