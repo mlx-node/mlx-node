@@ -31,6 +31,7 @@ pub enum LmHeadWeightMode {
     Nvfp4 = 0,
     SymQ8 = 1,
     Bf16 = 2,
+    Mxfp8 = 3,
 }
 
 /// Weight format selector for Hy4 MoE kernels (`NVFP4` trunk, `SymQ8` MTP).

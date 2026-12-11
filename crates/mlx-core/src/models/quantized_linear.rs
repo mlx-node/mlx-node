@@ -3190,6 +3190,33 @@ fn cuda_nvfp4_prefill_mode() -> crate::kernels::hy4::Nvfp4PrefillMode {
     }
 }
 
+/// Parses `MLX_MXFP8_PREFILL_MODE` (`"auto"` -> `Auto`, `"bf16"` -> `Bf16Tc`,
+/// `"cublas"` -> `CublasMxfp8`) for CUDA `QuantizedLinear` MXFP8 prefill dispatch.
+fn cuda_mxfp8_prefill_mode() -> crate::kernels::linear::Mxfp8PrefillMode {
+    use crate::kernels::linear::Mxfp8PrefillMode;
+    match std::env::var("MLX_MXFP8_PREFILL_MODE") {
+        Ok(raw) => {
+            let v = raw.trim();
+            if v.eq_ignore_ascii_case("bf16")
+                || v.eq_ignore_ascii_case("bf16tc")
+                || v.eq_ignore_ascii_case("bf16_tc")
+            {
+                Mxfp8PrefillMode::Bf16Tc
+            } else if v.eq_ignore_ascii_case("cublas")
+                || v.eq_ignore_ascii_case("cublasmxfp8")
+                || v.eq_ignore_ascii_case("cublas_mxfp8")
+                || v.eq_ignore_ascii_case("mxfp8")
+                || v.eq_ignore_ascii_case("fp8")
+            {
+                Mxfp8PrefillMode::CublasMxfp8
+            } else {
+                Mxfp8PrefillMode::Auto
+            }
+        }
+        Err(_) => Mxfp8PrefillMode::Auto,
+    }
+}
+
 impl QuantizedLinear {
     pub fn new(
         weight: MxArray,
@@ -5592,6 +5619,88 @@ impl QuantizedLinear {
             }
         }
 
+        // Native CUDA MXFP8 (`bits=8, group_size=32`, BF16 activations):
+        // - M in 1..=32: packed warp / TC MMA kernel (`linear::mxfp8_few`), unless
+        //   `MLX_MXFP8_PREFILL_MODE=cublas` explicitly requests Blackwell `CublasQQMM`
+        //   at small M (`M >= 2`, `K >= 128 && K % 128 == 0`, `N >= 16 && N % 16 == 0`).
+        // - M >= 33: Blackwell MXFP8×MXFP8 `CublasQQMM` (`linear::mxfp8_prefill` with
+        //   lazily cached pre-swizzled 128×4 scales) or exact BF16 TC MMA fallback
+        //   inside C++, honoring `MLX_MXFP8_PREFILL_MODE`.
+        if crate::accelerator::cuda_ops_available()
+            && self.mode == MXFP8_MODE
+            && self.bits == MXFP8_BITS
+            && self.group_size == MXFP8_GROUP_SIZE
+            && self.hadamard.is_none()
+            && self.input_amax.is_none()
+            && x.dtype()? == crate::array::DType::BFloat16
+            && self.weight.ndim()? == 2
+        {
+            let ndim = x.ndim()?;
+            if ndim >= 2 {
+                let k = x.shape_at(ndim - 1)?;
+                let rows = if k > 0 { x.size()? as i64 / k } else { 0 };
+                let n = self.weight.shape_at(0)?;
+                if rows >= 1
+                    && n >= 1
+                    && k >= 32
+                    && k % 32 == 0
+                    && self.weight.dtype()? == crate::array::DType::Uint32
+                    && self.scales.dtype()? == crate::array::DType::Uint8
+                    && self.scales.ndim()? == 2
+                    && self.weight.shape_at(1)? == k / 4
+                    && self.scales.shape_at(0)? == n
+                    && self.scales.shape_at(1)? == k / 32
+                {
+                    let prefill_mode = cuda_mxfp8_prefill_mode();
+                    let force_cublas_small = prefill_mode
+                        == crate::kernels::linear::Mxfp8PrefillMode::CublasMxfp8
+                        && rows >= 2
+                        && k >= 128
+                        && k % 128 == 0
+                        && n >= 16
+                        && n % 16 == 0;
+                    let raw = if (1..=32).contains(&rows) && !force_cublas_small {
+                        crate::kernels::linear::mxfp8_few(x, &self.weight, &self.scales)?
+                    } else {
+                        let swizzled =
+                            self.mxfp8_swizzled_scales_for_prefill(rows, n, k, prefill_mode);
+                        crate::kernels::linear::mxfp8_prefill(
+                            x,
+                            &self.weight,
+                            &self.scales,
+                            swizzled,
+                            prefill_mode,
+                        )?
+                    };
+                    if let Some(mut result) = raw {
+                        if round_affine_to_act {
+                            if let Some(outer_bf16) = self.nvfp4_outer_scale_bf16()? {
+                                result = result.mul(&outer_bf16)?;
+                            }
+                            if let Some(bias_bf16) = self.nvfp4_bias_bf16()? {
+                                result = result.add(&bias_bf16)?;
+                            }
+                        } else {
+                            if let Some(ref outer) = self.outer_scale {
+                                let outer_f32 = if outer.dtype()? == crate::array::DType::Float32 {
+                                    outer.clone()
+                                } else {
+                                    outer.astype(crate::array::DType::Float32)?
+                                };
+                                result = result
+                                    .astype(crate::array::DType::Float32)?
+                                    .mul(&outer_f32)?;
+                            }
+                            if let Some(ref b) = self.bias {
+                                result = result.add(b)?;
+                            }
+                        }
+                        return Ok(result);
+                    }
+                }
+            }
+        }
+
         let mode_owned;
         let mode_ptr = match intern_quant_mode(self.mode.as_str()) {
             Some(cstr) => cstr.as_ptr(),
@@ -6042,7 +6151,7 @@ impl QuantizedLinear {
     }
 
     fn new_nvfp4_cuda_cache_inner(mode: &str) -> Option<Nvfp4CudaCache> {
-        (mode == NVFP4_MODE).then(Nvfp4CudaCache::new)
+        (mode == NVFP4_MODE || mode == MXFP8_MODE).then(Nvfp4CudaCache::new)
     }
 
     fn new_cuda_cache_slot(mode: &str) -> Option<Box<CudaLinearCache>> {
@@ -6085,6 +6194,43 @@ impl QuantizedLinear {
                 Nvfp4PrefillMode::Auto => rows >= 64 && n >= 128 && n % 128 == 0,
                 Nvfp4PrefillMode::CublasFp4 => rows >= 2 && n >= 16 && n % 16 == 0,
                 Nvfp4PrefillMode::Bf16Tc => false,
+            };
+        if !needs_swizzle {
+            return None;
+        }
+        let cache = self.nvfp4_cuda_cache()?;
+        cache
+            .swizzled_scales
+            .get_or_init(|| {
+                let mut sw = crate::kernels::hy4::nvfp4_swizzle_scales(&self.scales)
+                    .ok()
+                    .flatten()?;
+                sw.eval();
+                let _ = sw.promote_cuda_device();
+                Some(sw)
+            })
+            .as_ref()
+    }
+
+    fn mxfp8_swizzled_scales_for_prefill(
+        &self,
+        rows: i64,
+        n: i64,
+        k: i64,
+        mode: crate::kernels::linear::Mxfp8PrefillMode,
+    ) -> Option<&MxArray> {
+        use crate::kernels::linear::Mxfp8PrefillMode;
+        let sm_major = crate::accelerator::caps().cuda_sm.map_or(0, |(maj, _)| maj);
+        let needs_swizzle = sm_major >= 10
+            && k >= 128
+            && k % 128 == 0
+            && self.scales.ndim().ok() == Some(2)
+            && self.scales.dtype().ok() == Some(crate::array::DType::Uint8)
+            && !self.scales.is_settled_cuda_host()
+            && match mode {
+                Mxfp8PrefillMode::Auto => rows >= 33 && n >= 128 && n % 128 == 0,
+                Mxfp8PrefillMode::CublasMxfp8 => rows >= 2 && n >= 16 && n % 16 == 0,
+                Mxfp8PrefillMode::Bf16Tc => false,
             };
         if !needs_swizzle {
             return None;

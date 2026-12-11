@@ -6531,6 +6531,20 @@ unsafe extern "C" {
         mode: i32,
     ) -> *mut mlx_array;
 
+    pub fn mlx_mxfp8_few_cuda(
+        x: *mut mlx_array,
+        w: *mut mlx_array,
+        scales: *mut mlx_array,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_mxfp8_prefill_cuda(
+        x: *mut mlx_array,
+        w: *mut mlx_array,
+        scales: *mut mlx_array,
+        swizzled_scales_opt: *mut mlx_array,
+        mode: i32,
+    ) -> *mut mlx_array;
+
     pub fn mlx_hy4_lm_head_cuda(
         x: *mut mlx_array,
         w: *mut mlx_array,

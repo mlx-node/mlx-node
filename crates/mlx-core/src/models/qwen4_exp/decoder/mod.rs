@@ -4023,7 +4023,20 @@ impl Decoder {
             {
                 return true;
             }
-            // 3. Dense BF16 (`RadixArk/Qwen4-35B-A3B-NVFP4` `lm_head.weight`)
+            // 3. MXFP8 (`mode="mxfp8"`, `bits=8`, `group=32`, `values=Uint32`, `scales=Uint8`)
+            if bank.mode == crate::models::quantized_linear::MXFP8_MODE
+                && bank.bits == crate::models::quantized_linear::MXFP8_BITS
+                && bank.group == crate::models::quantized_linear::MXFP8_GROUP_SIZE
+                && bank.biases.is_none()
+                && bank.values.ndim().ok() == Some(2)
+                && bank.values.dtype().ok() == Some(DType::Uint32)
+                && bank.scales.as_ref().is_some_and(|s| {
+                    s.ndim().ok() == Some(2) && s.dtype().ok() == Some(DType::Uint8)
+                })
+            {
+                return true;
+            }
+            // 4. Dense BF16 (`RadixArk/Qwen4-35B-A3B-NVFP4` `lm_head.weight`)
             return bank.bf16_matrix().ok().flatten().is_some();
         }
         crate::engine::persistence::compiled_forward_backend_available()
@@ -4078,6 +4091,20 @@ impl Decoder {
                     &bank.values,
                     Some(scales),
                     crate::kernels::hy4::LmHeadWeightMode::SymQ8,
+                )?
+                .map(|(ids, _)| ids));
+            }
+            if bank.mode == crate::models::quantized_linear::MXFP8_MODE
+                && bank.bits == crate::models::quantized_linear::MXFP8_BITS
+                && bank.group == crate::models::quantized_linear::MXFP8_GROUP_SIZE
+                && bank.biases.is_none()
+                && let Some(scales) = &bank.scales
+            {
+                return Ok(crate::kernels::hy4::lm_head_greedy_argmax_bf16(
+                    mixed,
+                    &bank.values,
+                    Some(scales),
+                    crate::kernels::hy4::LmHeadWeightMode::Mxfp8,
                 )?
                 .map(|(ids, _)| ids));
             }

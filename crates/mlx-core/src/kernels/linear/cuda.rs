@@ -440,3 +440,39 @@ pub(super) fn q8_prefill_cuda(
         Ok(Some(MxArray::from_handle(handle, "qwen4_q8_prefill_cuda")?))
     }
 }
+
+#[inline]
+pub(super) fn mxfp8_few(x: &MxArray, w: &MxArray, scales: &MxArray) -> Result<Option<MxArray>> {
+    let handle =
+        unsafe { sys::mlx_mxfp8_few_cuda(x.as_raw_ptr(), w.as_raw_ptr(), scales.as_raw_ptr()) };
+    if handle.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(MxArray::from_handle(handle, "mxfp8_few_cuda")?))
+    }
+}
+
+#[inline]
+pub(super) fn mxfp8_prefill(
+    x: &MxArray,
+    w: &MxArray,
+    scales: &MxArray,
+    swizzled_scales: Option<&MxArray>,
+    mode: super::Mxfp8PrefillMode,
+) -> Result<Option<MxArray>> {
+    let sw_ptr = swizzled_scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let handle = unsafe {
+        sys::mlx_mxfp8_prefill_cuda(
+            x.as_raw_ptr(),
+            w.as_raw_ptr(),
+            scales.as_raw_ptr(),
+            sw_ptr,
+            mode as i32,
+        )
+    };
+    if handle.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(MxArray::from_handle(handle, "mxfp8_prefill_cuda")?))
+    }
+}

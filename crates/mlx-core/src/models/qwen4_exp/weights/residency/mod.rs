@@ -256,9 +256,10 @@ impl Tensor {
             .try_fold(1u64, |n, &d| n.checked_mul(d as u64))
             .ok_or_else(|| err("Hot tensor size overflow"))?;
         // Includes symmetric affine minima reconstructed by the importer.
-        let (num, den) = match self.encoding {
+        let (num, den) = match &self.encoding {
             Encoding::Safe(_) => return Ok(self.bytes),
             Encoding::SafeFp8E4M3(_) => return Ok(self.bytes.saturating_mul(2)),
+            Encoding::SafeMxfp8(sc) => return Ok(self.bytes.saturating_add(sc.bytes)),
             Encoding::Gguf(t) => match t {
                 GgufTensorType::F32 => (4, 1),
                 GgufTensorType::F16 | GgufTensorType::BF16 => (2, 1),

@@ -75,6 +75,7 @@ mod memory {
 mod mtp {
     mod mtp_window_tests;
 }
+mod mxfp8_tests;
 #[cfg(unix)]
 mod packed_cache {
     mod tests;

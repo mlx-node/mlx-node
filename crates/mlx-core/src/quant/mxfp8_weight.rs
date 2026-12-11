@@ -35,7 +35,7 @@
 //! `quantize_mxfp8_mlx_rounded` keeps the old round-to-nearest rule wired up
 //! as the baseline the ceiling was measured against.
 
-use napi::bindgen_prelude::Result;
+use napi::bindgen_prelude::{Error, Result};
 
 use crate::array::MxArray;
 /// Only [`block_scale_byte_mlx_rounded`] still needs the round-to-nearest rule.
@@ -198,6 +198,100 @@ fn encode_rows_with(
 /// [`encode_rows_with`] under the shipping ceiling rule.
 fn encode_rows(values: &[f32], packed: &mut Vec<u32>, scales: &mut Vec<u8>) {
     encode_rows_with(values, packed, scales, block_scale_byte);
+}
+
+#[inline]
+fn encode_bf16_chunk_mxfp8(bf16_bytes: &[u8], packed_out: &mut [u32], scales_out: &mut [u8]) {
+    const BLOCK_ELEMS: usize = MXFP8_GROUP_SIZE as usize;
+    const BLOCK_BYTES: usize = BLOCK_ELEMS * 2;
+    const WORDS_PER_BLOCK: usize = (MXFP8_GROUP_SIZE / VALUES_PER_WORD) as usize;
+
+    let raw_blocks = bf16_bytes.as_chunks::<BLOCK_BYTES>().0;
+    let packed_blocks = packed_out.as_chunks_mut::<WORDS_PER_BLOCK>().0;
+    for (raw_block, (dst_words, dst_scale)) in raw_blocks
+        .iter()
+        .zip(packed_blocks.iter_mut().zip(scales_out.iter_mut()))
+    {
+        let mut f32_block = [0.0f32; BLOCK_ELEMS];
+        for (dst, pair) in f32_block.iter_mut().zip(raw_block.as_chunks::<2>().0) {
+            let bits = u16::from_le_bytes(*pair);
+            *dst = f32::from_bits((bits as u32) << 16);
+        }
+        let byte = block_scale_byte(&f32_block);
+        *dst_scale = byte;
+        let scale = e8m0_decode(byte);
+        for (dst_w, f32_word) in dst_words
+            .iter_mut()
+            .zip(f32_block.as_chunks::<{ VALUES_PER_WORD as usize }>().0)
+        {
+            let mut packed_word = 0u32;
+            for (lane, &value) in f32_word.iter().enumerate() {
+                packed_word |= (e4m3_code(scaled(value, scale)) as u32) << (8 * lane);
+            }
+            *dst_w = packed_word;
+        }
+    }
+}
+
+/// Pure-Rust MXFP8 encoder over raw little-endian BF16 row bytes `[rows, k]`.
+///
+/// Bit-identical to [`quantize_mxfp8`] on a BF16 `[rows, k]` array, without
+/// allocating MLX arrays or touching the GPU. Parallelized across row chunks
+/// with `std::thread::scope`.
+pub fn encode_bf16_rows_mxfp8(bf16_le_bytes: &[u8], k: usize) -> Result<(Vec<u32>, Vec<u8>)> {
+    let group = MXFP8_GROUP_SIZE as usize;
+    if k == 0 || !k.is_multiple_of(group) {
+        return Err(Error::from_reason(format!(
+            "encode_bf16_rows_mxfp8: k={k} must be a positive multiple of {group}"
+        )));
+    }
+    let row_bytes = k
+        .checked_mul(2)
+        .ok_or_else(|| Error::from_reason("encode_bf16_rows_mxfp8: row byte size overflow"))?;
+    if !bf16_le_bytes.len().is_multiple_of(row_bytes) {
+        return Err(Error::from_reason(format!(
+            "encode_bf16_rows_mxfp8: input length {} is not a multiple of row_bytes={row_bytes}",
+            bf16_le_bytes.len()
+        )));
+    }
+    let rows = bf16_le_bytes.len() / row_bytes;
+    let words_per_row = k / (VALUES_PER_WORD as usize);
+    let scales_per_row = k / group;
+    let total_words = rows
+        .checked_mul(words_per_row)
+        .ok_or_else(|| Error::from_reason("encode_bf16_rows_mxfp8: packed length overflow"))?;
+    let total_scales = rows
+        .checked_mul(scales_per_row)
+        .ok_or_else(|| Error::from_reason("encode_bf16_rows_mxfp8: scales length overflow"))?;
+
+    let mut packed = vec![0u32; total_words];
+    let mut scales = vec![0u8; total_scales];
+    if rows == 0 {
+        return Ok((packed, scales));
+    }
+
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(rows)
+        .max(1);
+    if threads == 1 || bf16_le_bytes.len() < 64 * 1024 {
+        encode_bf16_chunk_mxfp8(bf16_le_bytes, &mut packed, &mut scales);
+        return Ok((packed, scales));
+    }
+
+    let chunk_rows = rows.div_ceil(threads);
+    std::thread::scope(|scope| {
+        for ((in_chunk, out_w), out_s) in bf16_le_bytes
+            .chunks(chunk_rows * row_bytes)
+            .zip(packed.chunks_mut(chunk_rows * words_per_row))
+            .zip(scales.chunks_mut(chunk_rows * scales_per_row))
+        {
+            scope.spawn(move || {
+                encode_bf16_chunk_mxfp8(in_chunk, out_w, out_s);
+            });
+        }
+    });
+    Ok((packed, scales))
 }
 
 /// Quantize a 2-D dense or 3-D expert-stack weight to MXFP8 checkpoint storage.

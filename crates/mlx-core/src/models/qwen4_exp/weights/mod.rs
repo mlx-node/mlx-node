@@ -339,10 +339,19 @@ impl Nvfp4ExpertLayerPlan {
     }
 }
 
+/// File-backed byte span for a safetensors MXFP8 `U8 [N, K/32]` scales tensor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SafeMxfp8Scales {
+    pub path: PathBuf,
+    pub offset: u64,
+    pub bytes: u64,
+}
+
 #[derive(Clone)]
 pub enum Encoding {
     Safe(String),
     SafeFp8E4M3(Arc<[u16; 256]>),
+    SafeMxfp8(SafeMxfp8Scales),
     Gguf(GgufTensorType),
 }
 #[derive(Clone)]
@@ -400,7 +409,7 @@ impl Tensor {
     pub(in crate::models::qwen4_exp) fn gguf_type(&self) -> Option<GgufTensorType> {
         match self.encoding {
             Encoding::Gguf(ty) => Some(ty),
-            Encoding::Safe(_) | Encoding::SafeFp8E4M3(_) => None,
+            Encoding::Safe(_) | Encoding::SafeFp8E4M3(_) | Encoding::SafeMxfp8(_) => None,
         }
     }
     pub(super) fn is_gguf_quantized(&self) -> bool {
@@ -452,6 +461,40 @@ impl Tensor {
             ));
         }
         Ok((self.offset + self.row_bytes()? * start as u64, bytes))
+    }
+
+    pub(super) fn mxfp8_scales_range(
+        &self,
+        sc: &SafeMxfp8Scales,
+        start: usize,
+        rows: usize,
+    ) -> Result<(u64, u64)> {
+        let total_rows = self.rows()?;
+        let width = self.width()?;
+        if rows == 0
+            || start.checked_add(rows).is_none_or(|end| end > total_rows)
+            || !width.is_multiple_of(32)
+        {
+            return Err(err("SSD MXFP8 scales row range is outside the descriptor"));
+        }
+        let scale_row_bytes = (width / 32) as u64;
+        let bytes = scale_row_bytes
+            .checked_mul(rows as u64)
+            .ok_or_else(|| err("SSD MXFP8 scales read size overflow"))?;
+        let rel_offset = scale_row_bytes
+            .checked_mul(start as u64)
+            .ok_or_else(|| err("SSD MXFP8 scales offset overflow"))?;
+        if rel_offset
+            .checked_add(bytes)
+            .is_none_or(|end| end > sc.bytes)
+        {
+            return Err(err("SSD MXFP8 scales read exceeds scales descriptor"));
+        }
+        let offset = sc
+            .offset
+            .checked_add(rel_offset)
+            .ok_or_else(|| err("SSD MXFP8 scales file offset overflow"))?;
+        Ok((offset, bytes))
     }
 }
 
@@ -1671,8 +1714,18 @@ impl Store {
 
         let mut paths: Vec<&Path> = visual
             .iter()
-            .map(|(_, t)| t.path.as_path())
-            .filter(|p| !p.as_os_str().is_empty())
+            .flat_map(|(_, t)| {
+                let extra = match &t.encoding {
+                    Encoding::SafeMxfp8(sc) if !sc.path.as_os_str().is_empty() => {
+                        Some(sc.path.as_path())
+                    }
+                    _ => None,
+                };
+                (!t.path.as_os_str().is_empty())
+                    .then_some(t.path.as_path())
+                    .into_iter()
+                    .chain(extra)
+            })
             .collect();
         paths.sort_unstable();
         paths.dedup();
@@ -1739,6 +1792,11 @@ impl Store {
                     hasher.update([0u8]);
                     hasher.update((7u64).to_le_bytes());
                     hasher.update(b"F8_E4M3");
+                }
+                Encoding::SafeMxfp8(sc) => {
+                    hasher.update([2u8]);
+                    hasher.update(sc.offset.to_le_bytes());
+                    hasher.update(sc.bytes.to_le_bytes());
                 }
                 Encoding::Gguf(ty) => {
                     hasher.update([1u8]);
@@ -3243,6 +3301,7 @@ impl Store {
             file_len: u64,
             data_base: u64,
             nvfp4: &'a mut HashMap<usize, LayerBuilder>,
+            mxfp8_scales: &'a mut HashMap<String, (SafeMxfp8Scales, [usize; 2])>,
             error: Option<Error>,
         }
 
@@ -3282,7 +3341,7 @@ impl Store {
                 let size: u64 = match d.dtype.as_str() {
                     "U8" | "F8_E4M3" => 1,
                     "BF16" | "F16" => 2,
-                    "F32" => 4,
+                    "F32" | "U32" => 4,
                     "I64" => 8,
                     other => {
                         return Err(err(format!("Unsupported SSD safetensors dtype {other}")));
@@ -3409,9 +3468,33 @@ impl Store {
                     }
                 }
 
+                if d.dtype == "U8"
+                    && let Some(stem) = stripped.strip_suffix(".scales")
+                {
+                    if d.shape.len() != 2 || d.shape[0] == 0 || d.shape[1] == 0 {
+                        return Err(err(format!(
+                            "Invalid MXFP8 scales shape {:?} for {stripped}",
+                            d.shape
+                        )));
+                    }
+                    let weight_key = format!("{stem}.weight");
+                    let sc = SafeMxfp8Scales {
+                        path: self.canon.clone(),
+                        offset,
+                        bytes,
+                    };
+                    if self
+                        .mxfp8_scales
+                        .insert(weight_key, (sc, [d.shape[0], d.shape[1]]))
+                        .is_some()
+                    {
+                        return Err(err(format!("Duplicate MXFP8 scales tensor {stripped}")));
+                    }
+                    return Ok(());
+                }
                 if d.dtype == "U8" {
                     return Err(err(format!(
-                        "Unsupported U8 safetensors weight {stripped}; only per-expert NVFP4 weights are supported"
+                        "Unsupported U8 safetensors weight {stripped}; only per-expert NVFP4 weights and MXFP8 scales are supported"
                     )));
                 }
                 // Allow 0-D scalar scale tensors (e.g. `*.weight_scale` / `*.input_scale`)
@@ -3475,6 +3558,7 @@ impl Store {
         let mut shard_handles: Vec<Nvfp4ShardHandle> = Vec::with_capacity(files.len());
         let mut shard_identities: Vec<(PathBuf, String)> = Vec::with_capacity(files.len());
         let mut nvfp4_builders: HashMap<usize, LayerBuilder> = HashMap::new();
+        let mut mxfp8_scales: HashMap<String, (SafeMxfp8Scales, [usize; 2])> = HashMap::new();
         for path in files {
             let canon = path.canonicalize().map_err(err)?;
             if !canon.starts_with(&root) {
@@ -3547,6 +3631,7 @@ impl Store {
                 file_len,
                 data_base,
                 nvfp4: &mut nvfp4_builders,
+                mxfp8_scales: &mut mxfp8_scales,
                 error: None,
             };
             serde::Deserializer::deserialize_map(&mut de, visitor).map_err(err)?;
@@ -3582,6 +3667,7 @@ impl Store {
             self.nvfp4_experts = plans;
         }
         self.attach_fp8_luts()?;
+        self.attach_mxfp8_scales(mxfp8_scales)?;
         if !shard_identities.is_empty() {
             shard_identities.sort_by(|a, b| a.0.cmp(&b.0));
             shard_identities.dedup_by(|a, b| a.0 == b.0);
@@ -3664,6 +3750,91 @@ impl Store {
             if let Some(tensor) = self.tensors.get_mut(&name) {
                 tensor.encoding = Encoding::SafeFp8E4M3(lut);
             }
+        }
+        Ok(())
+    }
+
+    /// Pair every safetensors `U32 [N, K/4]` packed MXFP8 weight with its
+    /// companion `U8 [N, K/32]` `.scales` tensor (same shard or cross-shard),
+    /// rewriting the descriptor to logical `[N, K]` under `Encoding::SafeMxfp8`.
+    /// Fails closed on any unpaired `U32` weight or orphan `.scales` entry.
+    fn attach_mxfp8_scales(
+        &mut self,
+        mut mxfp8_scales: HashMap<String, (SafeMxfp8Scales, [usize; 2])>,
+    ) -> Result<()> {
+        let mut u32_keys: Vec<String> = self
+            .tensors
+            .iter()
+            .filter(|(_, t)| matches!(&t.encoding, Encoding::Safe(dt) if dt == "U32"))
+            .map(|(k, _)| k.clone())
+            .collect();
+        u32_keys.sort();
+        for name in u32_keys {
+            if !name.ends_with(".weight") {
+                return Err(err(format!(
+                    "Unsupported U32 safetensors tensor {name}; MXFP8 packed weights must end with .weight"
+                )));
+            }
+            let Some((sc, sc_shape)) = mxfp8_scales.remove(&name) else {
+                return Err(err(format!(
+                    "Missing MXFP8 companion .scales tensor for U32 weight {name}"
+                )));
+            };
+            let tensor = self
+                .tensors
+                .get_mut(&name)
+                .ok_or_else(|| err(format!("Missing MXFP8 weight descriptor {name}")))?;
+            if tensor.shape.len() != 2 || tensor.shape[0] == 0 || tensor.shape[1] == 0 {
+                return Err(err(format!(
+                    "Invalid MXFP8 weight shape {:?} for {name}; expected 2-D [N, K/4]",
+                    tensor.shape
+                )));
+            }
+            let n = tensor.shape[0];
+            let k_u32 = tensor.shape[1];
+            let k = k_u32
+                .checked_mul(4)
+                .ok_or_else(|| err(format!("MXFP8 width overflow for {name}")))?;
+            if !k.is_multiple_of(32) {
+                return Err(err(format!(
+                    "Invalid MXFP8 logical width {k} for {name}; must be divisible by 32"
+                )));
+            }
+            let expected_weight_bytes = (n as u64)
+                .checked_mul(k as u64)
+                .ok_or_else(|| err(format!("MXFP8 weight byte size overflow for {name}")))?;
+            if tensor.bytes != expected_weight_bytes {
+                return Err(err(format!(
+                    "Invalid MXFP8 weight byte size {} for {name} (expected {expected_weight_bytes})",
+                    tensor.bytes
+                )));
+            }
+            let expected_sc_shape = [n, k / 32];
+            if sc_shape != expected_sc_shape {
+                return Err(err(format!(
+                    "MXFP8 scales shape {sc_shape:?} does not match weight {name} logical shape [{n}, {k}] (expected {expected_sc_shape:?})"
+                )));
+            }
+            let expected_sc_bytes = (n as u64)
+                .checked_mul((k / 32) as u64)
+                .ok_or_else(|| err(format!("MXFP8 scales byte size overflow for {name}")))?;
+            if sc.bytes != expected_sc_bytes {
+                return Err(err(format!(
+                    "Invalid MXFP8 scales byte size {} for {name} (expected {expected_sc_bytes})",
+                    sc.bytes
+                )));
+            }
+            tensor.shape = vec![n, k];
+            tensor.encoding = Encoding::SafeMxfp8(sc);
+        }
+        if !mxfp8_scales.is_empty() {
+            let mut orphans: Vec<String> = mxfp8_scales.into_keys().collect();
+            orphans.sort();
+            let orphan_stem = orphans[0].strip_suffix(".weight").unwrap_or(&orphans[0]);
+            return Err(err(format!(
+                "Orphan MXFP8 scales tensor {orphan_stem}.scales without matching U32 weight {}",
+                orphans[0]
+            )));
         }
         Ok(())
     }
@@ -4162,6 +4333,11 @@ impl Store {
     /// dropped, never returned: it may be older than this lookup, and only the
     /// read done now says whether the row is readable.
     fn import_rows(&mut self, d: &Tensor, name: &str, start: usize, rows: usize) -> Result<Weight> {
+        if let Encoding::SafeMxfp8(sc) = &d.encoding {
+            let weight_file = self.file(&d.path)?;
+            let scale_file = self.file(&sc.path)?;
+            return d.read_mxfp8_rows(&weight_file, &scale_file, sc, start, rows, true);
+        }
         let fetched = if rows == 1 {
             self.rows
                 .as_ref()
@@ -4211,7 +4387,13 @@ impl Store {
         growth_check: impl FnOnce() -> Result<()>,
     ) -> Result<Weight> {
         let d = self.descriptor(name)?.clone();
-        let (_, bytes) = d.range(start, rows)?;
+        let (_, weight_bytes) = d.range(start, rows)?;
+        let bytes = if let Encoding::SafeMxfp8(sc) = &d.encoding {
+            let (_, scale_bytes) = d.mxfp8_scales_range(sc, start, rows)?;
+            weight_bytes.saturating_add(scale_bytes)
+        } else {
+            weight_bytes
+        };
         let cache_limit = self.cache_limit;
         // Refuse before allocation, also accounting for other models in this
         // process. A freelist spike is transient, so reclaim it and re-poll
@@ -4353,7 +4535,56 @@ impl Tensor {
     /// or accounting is touched; the arrays are lazy.
     pub fn import_rows(&self, start: usize, rows: usize) -> Result<Weight> {
         let file = File::open(&self.path).map_err(err)?;
+        if let Encoding::SafeMxfp8(sc) = &self.encoding {
+            if sc.path == self.path {
+                return self.read_mxfp8_rows(&file, &file, sc, start, rows, true);
+            }
+            let scale_file = File::open(&sc.path).map_err(err)?;
+            return self.read_mxfp8_rows(&file, &scale_file, sc, start, rows, true);
+        }
         self.import_bytes(&self.read_rows(&file, start, rows)?, rows)
+    }
+
+    pub(super) fn read_mxfp8_rows(
+        &self,
+        weight_file: &File,
+        scale_file: &File,
+        sc: &SafeMxfp8Scales,
+        start: usize,
+        rows: usize,
+        cache_qlinear: bool,
+    ) -> Result<Weight> {
+        let width = self.width()?;
+        if !width.is_multiple_of(32) {
+            return Err(err("SSD MXFP8 tensor width must be divisible by 32"));
+        }
+        let w_buf = self.read_rows(weight_file, start, rows)?;
+        let (sc_off, sc_bytes) = self.mxfp8_scales_range(sc, start, rows)?;
+        let mut s_buf = vec![0u8; sc_bytes as usize];
+        scale_file.read_exact_at(&mut s_buf, sc_off).map_err(err)?;
+        let (chunks, rem) = w_buf.as_chunks::<4>();
+        if !rem.is_empty() {
+            return Err(err("SSD MXFP8 packed weight payload is not 4-byte aligned"));
+        }
+        let words: Vec<u32> = chunks.iter().map(|b| u32::from_le_bytes(*b)).collect();
+        let values = MxArray::from_uint32(&words, &[rows as i64, (width / 4) as i64])?;
+        let scales = MxArray::from_uint8(&s_buf, &[rows as i64, (width / 32) as i64])?;
+        let w = Weight {
+            dense_bf16: None,
+            values,
+            scales: Some(scales),
+            biases: None,
+            group: crate::models::quantized_linear::MXFP8_GROUP_SIZE,
+            bits: crate::models::quantized_linear::MXFP8_BITS,
+            mode: crate::models::quantized_linear::MXFP8_MODE.into(),
+            q8_symmetric_128: false,
+            qlinear: None,
+        };
+        Ok(if cache_qlinear {
+            w.with_cached_qlinear()
+        } else {
+            w
+        })
     }
 
     /// The checkpoint bytes of `rows` rows from `start`, through an open
@@ -4381,6 +4612,11 @@ impl Tensor {
         }
         let shape = [rows as i64, self.width()? as i64];
         Ok(match &self.encoding {
+            Encoding::SafeMxfp8(_) => {
+                return Err(err(
+                    "SafeMxfp8 tensor requires companion scales; use import_rows instead of import_bytes",
+                ));
+            }
             Encoding::SafeFp8E4M3(lut) => {
                 let mut out = vec![0u16; buf.len()];
                 for (dst, &src) in out.iter_mut().zip(buf.iter()) {
@@ -4438,7 +4674,11 @@ impl Tensor {
                             .collect::<Vec<_>>(),
                         &shape,
                     )?,
-                    _ => unreachable!(),
+                    other => {
+                        return Err(err(format!(
+                            "Unsupported SSD safetensors dtype {other} in import_bytes"
+                        )));
+                    }
                 };
                 Weight {
                     dense_bf16: None,
@@ -4544,7 +4784,7 @@ impl Store {
         match &d.encoding {
             Encoding::Gguf(ty) => !matches!(ty, GgufTensorType::F32 | GgufTensorType::F16),
             Encoding::Safe(dt) => dt == "BF16",
-            Encoding::SafeFp8E4M3(_) => true,
+            Encoding::SafeFp8E4M3(_) | Encoding::SafeMxfp8(_) => true,
         }
     }
 
