@@ -402,9 +402,10 @@ impl Decoder {
         }
     }
 
-    /// RAII guard that disables MLX CUDA Graph capture during large prefill
-    /// passes (`M > 16`) so prefill avoids graph-capture/update stalls while
-    /// preserving CUDA Graph capture for low-latency decode (`M <= 16`).
+    /// RAII guard that disables MLX CUDA Graph capture during multi-token
+    /// prefill passes (`M > 1`) so prefill avoids graph-capture/update stalls
+    /// while preserving CUDA Graph capture for decode (`M == 1`) and
+    /// verification passes.
     fn cuda_prefill_graphs_guard(active: bool) -> CudaGraphsGuard {
         CudaGraphsGuard::disable_if(active && super::super::cuda_qwen4_fast_enabled())
     }
@@ -414,7 +415,7 @@ impl Decoder {
     /// the next window's rows requested while this one runs. The admitted
     /// window is read before every pass.
     pub fn prefill_prompt(&mut self, tokens: &[u32]) -> Result<MxArray> {
-        let _cuda_graphs_guard = Self::cuda_prefill_graphs_guard(tokens.len() > 16);
+        let _cuda_graphs_guard = Self::cuda_prefill_graphs_guard(tokens.len() > 1);
         self.pre_reserve_flat_kv_for_prefill(tokens.len())?;
         let prev_capture = self.set_capture_chunk_hidden(ChunkHiddenCapture::Off);
         let result = (|| -> Result<MxArray> {
@@ -939,7 +940,7 @@ impl Decoder {
         let started = std::time::Instant::now();
         let total: usize = windows.iter().map(|w| w.len()).sum();
         let _cuda_graphs_guard =
-            Self::cuda_prefill_graphs_guard(self.verification.is_none() && total > 16);
+            Self::cuda_prefill_graphs_guard(self.verification.is_none() && total > 1);
         let rows = (self.weights.lookup.prefetched(), self.weights.lookup.late());
         let fills = self.fill_records();
         let group = windows.len() > 1;
@@ -1589,7 +1590,7 @@ impl Decoder {
             )));
         }
         let pass_started = std::time::Instant::now();
-        let _cuda_graphs_guard = Self::cuda_prefill_graphs_guard(run.tokens.len() > 16);
+        let _cuda_graphs_guard = Self::cuda_prefill_graphs_guard(run.tokens.len() > 1);
         if run.next_layer == 0 {
             self.rotary_tables.get_mut().clear();
             *self.rotary_cos_sin_cache.borrow_mut() = None;

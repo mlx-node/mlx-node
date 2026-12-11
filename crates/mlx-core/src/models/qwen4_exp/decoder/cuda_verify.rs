@@ -1119,7 +1119,11 @@ impl Decoder {
         };
         let refs: Vec<&MxArray> = cell.arrays().collect();
         if !refs.is_empty() {
-            MxArray::eval_arrays_with_context(&refs, "qwen4::prefix::tree_checkpoint")?;
+            if super::super::cuda_qwen4_fast_enabled() {
+                MxArray::async_eval_arrays_with_context(&refs, "qwen4::prefix::tree_checkpoint")?;
+            } else {
+                MxArray::eval_arrays_with_context(&refs, "qwen4::prefix::tree_checkpoint")?;
+            }
         }
         Ok(Some(cell))
     }

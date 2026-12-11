@@ -63,6 +63,18 @@ pub fn prefill_moe_fused_enabled() -> bool {
     )
 }
 
+/// Mid-pass `async_eval` layer cadence for CUDA direct prefill:
+/// every 20 layers on `>= 64 GiB` GPU/unified memory, every 6 layers on
+/// `< 64 GiB` discrete GPUs to bound transient activation memory.
+pub fn prefill_cuda_submit_cadence(total_device_bytes: u64) -> usize {
+    const LARGE_DEVICE_BYTES: u64 = 64 << 30;
+    if total_device_bytes >= LARGE_DEVICE_BYTES {
+        20
+    } else {
+        6
+    }
+}
+
 /// Map a quantized `Weight` to its `Qwen4PrefillMoe` format ID.
 ///
 /// Prefers `PREFILL_MOE_FMT_AFFINE_Q8_G32` whenever `biases` are present so
@@ -1449,8 +1461,10 @@ impl Decoder {
     /// while `PlePool` decodes Layer `i + 1`'s PLE rows. When PLE is host-pinned
     /// (`pinned_ple_bytes() > 0`), skips that pre-PLE flush (zero disk PLE I/O).
     ///
-    /// - CUDA direct prefill: every 6 layers (plus before PLE layers) to bound
-    ///   transient activation memory.
+    /// - CUDA direct prefill: before unpinned PLE layers plus memory-aware
+    ///   cadence (every 20 layers on `>= 64 GiB` GPU/unified memory, every 6
+    ///   layers on `< 64 GiB` GPUs), skipping the final layer (already flushed
+    ///   with final logits + pending pool writes at the chunk barrier).
     /// - Metal direct identity-ready prefill (`!direct_fill_pending`): before
     ///   unpinned PLE layers plus relaxed memory-aware cadence (every 20 layers
     ///   on >= 64 GiB unified memory, every 6 layers on < 64 GiB Macs) when not
@@ -1474,6 +1488,24 @@ impl Decoder {
         )
     }
 
+    /// Pure-parameter CUDA branch of [`Self::prefill_should_submit_mlp_with_options`]
+    /// for deterministic unit tests across device memory sizes and PLE pinning.
+    pub fn prefill_should_submit_mlp_cuda_with_options(
+        &self,
+        i: usize,
+        ple_pinned: bool,
+        total_device_bytes: u64,
+    ) -> bool {
+        if i + 1 >= self.config.num_hidden_layers {
+            return false;
+        }
+        if self.ple_meta_for(i + 1).is_some() && !ple_pinned {
+            return true;
+        }
+        let cadence = prefill_cuda_submit_cadence(total_device_bytes);
+        (i + 1).is_multiple_of(cadence)
+    }
+
     /// Pure-flag variant of [`Self::prefill_should_submit_mlp_with_pacing`] for
     /// deterministic unit tests covering pinned vs unpinned PLE.
     pub fn prefill_should_submit_mlp_with_options(
@@ -1483,7 +1515,11 @@ impl Decoder {
         ple_pinned: bool,
     ) -> bool {
         if self.cuda_deferred_state() {
-            return (i + 1).is_multiple_of(6) || self.ple_meta_for(i + 1).is_some();
+            return self.prefill_should_submit_mlp_cuda_with_options(
+                i,
+                ple_pinned,
+                crate::accelerator::caps().total_device_bytes,
+            );
         }
         if self.device_routes.is_direct_identity() && !self.weights.direct_fill_pending() {
             let last_layer = i + 1 >= self.config.num_hidden_layers;

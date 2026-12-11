@@ -4906,7 +4906,7 @@ impl Inner {
         };
         let prev_capture = self.decoder.set_capture_chunk_hidden(capture_mode);
         let result = {
-            let _cuda_graphs_guard = (tokens.len() > 16 && super::cuda_qwen4_fast_enabled())
+            let _cuda_graphs_guard = (tokens.len() > 1 && super::cuda_qwen4_fast_enabled())
                 .then(crate::accelerator::CudaGraphsGuard::disable_for_prefill);
             let _context = crate::stream::StreamContext::new(stream);
             (|| -> Result<Option<MxArray>> {
@@ -6036,7 +6036,7 @@ impl HybridSchedulerBackend for Inner {
         };
         let mut post_eval_async_work = false;
         let outcome = {
-            let _cuda_graphs_guard = (end.saturating_sub(start) > 16
+            let _cuda_graphs_guard = (end.saturating_sub(start) > 1
                 && super::cuda_qwen4_fast_enabled())
             .then(crate::accelerator::CudaGraphsGuard::disable_for_prefill);
             let _context = crate::stream::StreamContext::new(stream);
