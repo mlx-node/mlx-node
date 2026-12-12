@@ -4582,11 +4582,7 @@ fn qwen4_moe_nvfp4_prefill_i512_lpt_and_oob_parity() {
             // remaining experts are cold (1..16 hits -> BM=32).
             let e0 = 50u32;
             let e1 = if t < 160 { 10u32 } else { 30u32 };
-            let e2 = if t < 48 {
-                5u32
-            } else {
-                (12 + (t % 16)) as u32
-            };
+            let e2 = if t < 48 { 5u32 } else { (12 + (t % 16)) as u32 };
             let e3 = (32 + (t % 18)) as u32;
             let chosen = [e0, e1, e2, e3];
             let raw = [0.40f32, 0.30, 0.20, 0.10];
@@ -4671,7 +4667,8 @@ fn qwen4_moe_nvfp4_prefill_i512_lpt_and_oob_parity() {
             oob_ids[p] = if p % 2 == 0 { E as u32 } else { u32::MAX };
         }
         let ids_oob = MxArray::from_uint32(&oob_ids, &[m_oob as i64, K as i64]).unwrap();
-        let w_oob = MxArray::from_float32(&vec![1.0f32; m_oob * K], &[m_oob as i64, K as i64]).unwrap();
+        let w_oob =
+            MxArray::from_float32(&vec![1.0f32; m_oob * K], &[m_oob as i64, K as i64]).unwrap();
         let out_oob = moe_nvfp4_cuda(
             &x_oob,
             &ids_oob,
@@ -11340,7 +11337,9 @@ fn qwen4_fused_hc_prefill_cuda_parity() {
     let (h_dim, rank, m) = (2048usize, 256usize, 512usize);
     let w_dim = h_dim * HC;
     let nw_bf16 = bf16_array(
-        &(0..w_dim).map(|_| rng.uniform(0.7, 1.3)).collect::<Vec<_>>(),
+        &(0..w_dim)
+            .map(|_| rng.uniform(0.7, 1.3))
+            .collect::<Vec<_>>(),
         &[w_dim as i64],
     );
     let wd_bf16 = bf16_array(
@@ -11470,8 +11469,8 @@ fn qsa_paged_prefill_fused_gate_zero_ulp_parity() {
             phys_pages.swap(i, j);
         }
         let needed_pages = k_len.div_ceil(PAGE);
-        let bt_arr = MxArray::from_int32(&phys_pages[..needed_pages], &[needed_pages as i64])
-            .unwrap();
+        let bt_arr =
+            MxArray::from_int32(&phys_pages[..needed_pages], &[needed_pages as i64]).unwrap();
 
         let q_vals: Vec<f32> = (0..hq * q_len * D)
             .map(|_| f32_round_bf16(rng.uniform(-0.75, 0.75)))
@@ -11544,8 +11543,8 @@ fn qsa_paged_prefill_fused_gate_zero_ulp_parity() {
         )
         .unwrap()
         .expect("unfused paged_qsa_prefill_cuda admitted");
-        let expected = mlx_core::models::qwen4_exp::math::attention_output(&unfused, &qg_strided)
-            .unwrap();
+        let expected =
+            mlx_core::models::qwen4_exp::math::attention_output(&unfused, &qg_strided).unwrap();
 
         let fused_strided = paged_qsa_prefill_cuda(
             &q_arr,

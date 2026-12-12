@@ -1657,7 +1657,10 @@ impl Decoder {
             // synchronizing and rolling back paged KV writes, while leaving
             // untouched peer lanes (and any inherited lazy caches) intact.
             let reason = match &result {
-                Err(err) => format!("verify_lanes failed after in-place GDN mutation: {}", err.reason),
+                Err(err) => format!(
+                    "verify_lanes failed after in-place GDN mutation: {}",
+                    err.reason
+                ),
                 Ok(_) => unreachable!(),
             };
             for (lane, init_pending_cnt) in lanes.iter_mut().zip(initial_pending_gdn_counts) {

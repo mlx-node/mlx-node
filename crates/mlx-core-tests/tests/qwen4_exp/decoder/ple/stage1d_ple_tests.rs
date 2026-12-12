@@ -417,7 +417,10 @@ fn safe_ple_cross_chunk_prefetch_parity_and_invalidation() {
         .filter_map(|&l| l.checked_sub(1))
         .filter(|&l| l > 0 && l < config.num_hidden_layers)
         .count();
-    assert!(ple_layer_count > 0, "bf16 fixture must have a PLE layer > 0");
+    assert!(
+        ple_layer_count > 0,
+        "bf16 fixture must have a PLE layer > 0"
+    );
 
     let open = |readers: bool, clear_mmap: bool| -> Decoder {
         let mut store = Store::open_fixture(&path, None).unwrap();
@@ -458,8 +461,7 @@ fn safe_ple_cross_chunk_prefetch_parity_and_invalidation() {
     let ple_rows_0 = (c0.len() * per_tok * ple_layer_count) as u64;
     let delta_lookups_0 = async_dec.weights.lookup.lookups() - lookups_before_0;
     assert!(
-        delta_lookups_0 >= ple_rows_0
-            && delta_lookups_0 <= ple_rows_0 + c0.len() as u64,
+        delta_lookups_0 >= ple_rows_0 && delta_lookups_0 <= ple_rows_0 + c0.len() as u64,
         "chunk 0 lookups ({delta_lookups_0}) must not include unconsumed chunk 1 PLE rows"
     );
 
@@ -500,7 +502,9 @@ fn safe_ple_cross_chunk_prefetch_parity_and_invalidation() {
     let mut mismatch_dec = open(true, false);
     let mut mismatch_ref = open(false, true);
     let _ = mismatch_ref.prefill_chunk(&c0, None, false).unwrap();
-    let _ = mismatch_dec.prefill_chunk_ahead(&c0, &c1, None, false).unwrap();
+    let _ = mismatch_dec
+        .prefill_chunk_ahead(&c0, &c1, None, false)
+        .unwrap();
     assert!(mismatch_dec.has_next_chunk_ple());
     let want_alt = mismatch_ref
         .prefill_chunk(&alt_c1, None, true)
@@ -519,12 +523,16 @@ fn safe_ple_cross_chunk_prefetch_parity_and_invalidation() {
     assert!(!mismatch_dec.has_next_chunk_ple());
 
     // 3. reset() and restore_state() must clear any armed next_chunk_ple.
-    let _ = mismatch_dec.prefill_chunk_ahead(&c0, &c1, None, false).unwrap();
+    let _ = mismatch_dec
+        .prefill_chunk_ahead(&c0, &c1, None, false)
+        .unwrap();
     assert!(mismatch_dec.has_next_chunk_ple());
     let snap = mismatch_dec.snapshot();
     mismatch_dec.reset();
     assert!(!mismatch_dec.has_next_chunk_ple());
-    let _ = mismatch_dec.prefill_chunk_ahead(&c0, &c1, None, false).unwrap();
+    let _ = mismatch_dec
+        .prefill_chunk_ahead(&c0, &c1, None, false)
+        .unwrap();
     assert!(mismatch_dec.has_next_chunk_ple());
     mismatch_dec.restore_state(snap);
     assert!(!mismatch_dec.has_next_chunk_ple());

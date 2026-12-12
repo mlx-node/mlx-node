@@ -1067,13 +1067,8 @@ impl Decoder {
         normalize: bool,
     ) -> Result<(MxArray, Option<CarriedHc>)> {
         if normalize
-            && let Some((stream, mixed, next_gate)) = self.try_cuda_fused_hc_prefill(
-                x,
-                Some((branch, gate)),
-                hc_hf,
-                hc_gg,
-                next_inject,
-            )?
+            && let Some((stream, mixed, next_gate)) =
+                self.try_cuda_fused_hc_prefill(x, Some((branch, gate)), hc_hf, hc_gg, next_inject)?
         {
             return Ok((
                 stream,
@@ -1083,15 +1078,8 @@ impl Decoder {
                 }),
             ));
         }
-        let (stream, normed) = self.inject_for_hc_prologue(
-            x,
-            branch,
-            gate,
-            hc_hf,
-            hc_gg,
-            next_inject,
-            normalize,
-        )?;
+        let (stream, normed) =
+            self.inject_for_hc_prologue(x, branch, gate, hc_hf, hc_gg, next_inject, normalize)?;
         Ok((stream, normed.map(CarriedHc::Normed)))
     }
 

@@ -239,8 +239,7 @@ pub fn soft_trim_bounds(phase: SoftTrimPhase) -> (u64, u64) {
 /// Positive integers pin the exact threshold in MiB. Unset / invalid values
 /// use the automatic budget computed by
 /// [`compute_win_wddm_mempool_release_threshold`].
-pub const CUDA_MEMPOOL_RELEASE_THRESHOLD_MB_ENV: &str =
-    "MLX_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB";
+pub const CUDA_MEMPOOL_RELEASE_THRESHOLD_MB_ENV: &str = "MLX_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB";
 
 /// Default steady-state working-set cap for MLX's `BufferCache` on Windows
 /// WDDM CUDA (4 GiB).

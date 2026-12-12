@@ -2775,9 +2775,7 @@ impl Store {
                 }
                 _ => false,
             };
-            let shapes_2d = a.values.ndim()? == 2
-                && b.values.ndim()? == 2
-                && c.values.ndim()? == 2;
+            let shapes_2d = a.values.ndim()? == 2 && b.values.ndim()? == 2 && c.values.ndim()? == 2;
             let compatible = storage_compatible
                 && shapes_2d
                 && a.mode == b.mode

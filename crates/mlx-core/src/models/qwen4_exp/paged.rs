@@ -5011,8 +5011,7 @@ impl Inner {
                     .active_cap_bytes()
                     .is_some_and(|cap| {
                         cap > 0
-                            && (cap as u64)
-                                <= crate::array::memory::WIN_WDDM_CUDA_WORKING_CAP_BYTES
+                            && (cap as u64) <= crate::array::memory::WIN_WDDM_CUDA_WORKING_CAP_BYTES
                     });
             if !skip_mid_prefill_wddm_trim {
                 crate::array::soft_trim_cache(crate::array::SoftTrimPhase::Prefill);

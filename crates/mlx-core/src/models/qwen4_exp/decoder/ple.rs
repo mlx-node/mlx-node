@@ -112,7 +112,9 @@ impl PendingPleBatch {
 
     #[inline]
     pub(super) fn has_layer(&self, layer: usize) -> bool {
-        self.entries.iter().any(|e| e.layer == layer && e.window == 0)
+        self.entries
+            .iter()
+            .any(|e| e.layer == layer && e.window == 0)
     }
 
     pub(super) fn take_layers(self, ple_layers: &[usize]) -> (Self, Self) {

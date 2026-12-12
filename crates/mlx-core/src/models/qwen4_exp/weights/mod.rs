@@ -1539,8 +1539,7 @@ pub const fn should_prewarm_safe_ple(
         Some(true) => true,
         None => {
             phys_bytes >= SAFE_PLE_WARM_MIN_PHYSICAL_BYTES
-                && avail_bytes
-                    >= ple_total_bytes.saturating_add(SAFE_PLE_WARM_SAFETY_MARGIN_BYTES)
+                && avail_bytes >= ple_total_bytes.saturating_add(SAFE_PLE_WARM_SAFETY_MARGIN_BYTES)
         }
     }
 }

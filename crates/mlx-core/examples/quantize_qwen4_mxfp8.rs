@@ -643,8 +643,8 @@ fn ensure_safe_dst_file(dst: &Path, dst_canon: &Path) -> Result<(), String> {
             dst.display()
         ));
     }
-    let file_canon = fs::canonicalize(dst)
-        .map_err(|e| format!("canonicalize '{}': {e}", dst.display()))?;
+    let file_canon =
+        fs::canonicalize(dst).map_err(|e| format!("canonicalize '{}': {e}", dst.display()))?;
     if !file_canon.starts_with(dst_canon) {
         return Err(format!(
             "destination file '{}' resolves outside destination root '{}'",
@@ -830,8 +830,8 @@ fn run(args: CliArgs) -> Result<(), String> {
             fs::create_dir_all(&dst_sub)
                 .map_err(|e| format!("create_dir_all '{}': {e}", dst_sub.display()))?;
             ensure_safe_dst_subdir(&dst_sub, &dst_canon)?;
-            let sub_entries = fs::read_dir(&path)
-                .map_err(|e| format!("read_dir '{}': {e}", path.display()))?;
+            let sub_entries =
+                fs::read_dir(&path).map_err(|e| format!("read_dir '{}': {e}", path.display()))?;
             for sub in sub_entries {
                 let sub = sub.map_err(|e| format!("dir entry: {e}"))?;
                 let sub_path = sub.path();
@@ -844,7 +844,11 @@ fn run(args: CliArgs) -> Result<(), String> {
                 let sub_dst = dst_sub.join(sub_name);
                 ensure_safe_dst_file(&sub_dst, &dst_canon)?;
                 fs::copy(&sub_path, &sub_dst).map_err(|e| {
-                    format!("copy '{}' -> '{}': {e}", sub_path.display(), sub_dst.display())
+                    format!(
+                        "copy '{}' -> '{}': {e}",
+                        sub_path.display(),
+                        sub_dst.display()
+                    )
                 })?;
             }
             continue;

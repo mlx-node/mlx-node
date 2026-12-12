@@ -1438,10 +1438,8 @@ impl Inner {
                 }
                 return Err(error);
             }
-            let init_pending_gdn_counts: Vec<usize> = vlanes
-                .iter()
-                .map(|l| l.state.pending_gdn_count())
-                .collect();
+            let init_pending_gdn_counts: Vec<usize> =
+                vlanes.iter().map(|l| l.state.pending_gdn_count()).collect();
             let result = if greedy_argmax {
                 self.decoder.verify_lanes_greedy(&mut vlanes, capture_taps)
             } else {
@@ -1621,20 +1619,18 @@ impl Inner {
                 })?
             })
         {
-            let check_res =
-                if !unsafe { mlx_sys::mlx_array_is_available(logits_arr.as_raw_ptr()) } {
-                    MxArray::eval_arrays_with_context(
-                        &[&logits_arr],
-                        "qwen4::mtp::commit_zero_keep_eval",
-                    )
-                    .and_then(|()| {
-                        crate::array::memory::synchronize_checked(
-                            "qwen4::mtp::commit_zero_keep_sync",
-                        )
-                    })
-                } else {
+            let check_res = if !unsafe { mlx_sys::mlx_array_is_available(logits_arr.as_raw_ptr()) }
+            {
+                MxArray::eval_arrays_with_context(
+                    &[&logits_arr],
+                    "qwen4::mtp::commit_zero_keep_eval",
+                )
+                .and_then(|()| {
                     crate::array::memory::synchronize_checked("qwen4::mtp::commit_zero_keep_sync")
-                };
+                })
+            } else {
+                crate::array::memory::synchronize_checked("qwen4::mtp::commit_zero_keep_sync")
+            };
             synced = true;
             if let Err(err) = check_res {
                 wave_completion_err = Some(err.reason);

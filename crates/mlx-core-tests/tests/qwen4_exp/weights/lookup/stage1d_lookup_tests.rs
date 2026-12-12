@@ -1333,12 +1333,10 @@ fn safe_ple_prewarm_coalescing_policy_and_cancel_behave_deterministically() {
     // 4. Deterministic chunking + immediate cancellation behavior.
     let cancel_false = AtomicBool::new(false);
     let mut visited = Vec::new();
-    let (warmed, cancelled) = run_safe_ple_prewarm_with(
-        spans.clone(),
-        1024,
-        &cancel_false,
-        |_mapped, off, len| visited.push((off, len)),
-    );
+    let (warmed, cancelled) =
+        run_safe_ple_prewarm_with(spans.clone(), 1024, &cancel_false, |_mapped, off, len| {
+            visited.push((off, len))
+        });
     assert!(!cancelled);
     assert_eq!(warmed, total_bytes);
     assert_eq!(

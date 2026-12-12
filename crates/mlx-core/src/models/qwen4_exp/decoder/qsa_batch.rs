@@ -2267,10 +2267,8 @@ impl Decoder {
                                 // in-place donated lane can never double-fold
                                 // `prev_*` on retry or ticket drop) while leaving
                                 // inactive lanes' caches completely untouched.
-                                let mut ticket_states: Vec<MxArray> =
-                                    Vec::with_capacity(num_lanes);
-                                for (l, (lane, s_l)) in
-                                    lanes.iter_mut().zip(state_outs).enumerate()
+                                let mut ticket_states: Vec<MxArray> = Vec::with_capacity(num_lanes);
+                                for (l, (lane, s_l)) in lanes.iter_mut().zip(state_outs).enumerate()
                                 {
                                     if (active_prev_mask & (1u32 << l)) != 0 {
                                         lane.state.caches[i].recurrent = Some(s_l.clone());
@@ -4731,9 +4729,7 @@ impl Decoder {
             }
             if !completing_lanes.is_empty() {
                 let mut batched_stored = false;
-                if can_batch_index
-                    && !target_seq_blocks.is_empty()
-                    && tail_slot_sources.len() <= 12
+                if can_batch_index && !target_seq_blocks.is_empty() && tail_slot_sources.len() <= 12
                 {
                     let tail_refs: Vec<&MxArray> = tail_slot_sources
                         .iter()
