@@ -2060,4 +2060,219 @@ pub(crate) mod tests {
         drop(segment);
         assert_eq!(calls, [(0, 2), (2, 5)]);
     }
+
+    /// Masked Metal `gated_delta_kernel` (`HAS_MASK=1`) must zero masked `y`
+    /// timesteps rather than leaving recycled Metal pool memory (e.g. NaN)
+    /// untouched, match unmasked per-row runs on all valid timesteps and final
+    /// states, and reject mismatched mask shapes or dtypes.
+    #[test]
+    fn metal_masked_gated_delta_zeroes_masked_y_and_validates_mask() {
+        if !unsafe { sys::mlx_metal_is_available() } {
+            return;
+        }
+        let (b, hk, hv, dk, dv, t) = (3i64, 2i64, 4i64, 32i64, 32i64, 8i64);
+        let (tape, state0) = tape_and_state(b, hk, hv, dk, dv, t);
+        MxArray::eval_arrays(&[&tape.q, &tape.k, &tape.v, &tape.g, &tape.beta, &state0]).unwrap();
+
+        // Row 0: full-length (8 valid); Row 1: partially masked (3 valid);
+        // Row 2: all-masked (0 valid).
+        let valid_lens = [8usize, 3, 0];
+        let mut mask_vals = vec![0i32; (b * t) as usize];
+        for (row, &len) in valid_lens.iter().enumerate() {
+            for step in 0..len {
+                mask_vals[row * t as usize + step] = 1;
+            }
+        }
+        let mask = MxArray::from_int32(&mask_vals, &[b, t])
+            .unwrap()
+            .greater(&MxArray::scalar_int(0).unwrap())
+            .unwrap();
+        mask.eval();
+
+        // Poison the Metal allocator pool with evaluated NaN-filled BF16
+        // arrays matching `y`'s exact `[B, T, Hv, Dv]` shape before launching
+        // the masked kernel.
+        {
+            let nan_poison: Vec<MxArray> = (0..8)
+                .map(|_| {
+                    MxArray::full(&[b, t, hv, dv], Either::A(f64::NAN), Some(DType::BFloat16))
+                        .unwrap()
+                })
+                .collect();
+            let refs: Vec<&MxArray> = nan_poison.iter().collect();
+            MxArray::eval_arrays(&refs).unwrap();
+            let sample = nan_poison[0]
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap();
+            assert!(sample[0].is_nan(), "NaN poison buffer must hold NaN");
+        }
+
+        let (y, final_state) = gated_delta_kernel(
+            &tape.q,
+            &tape.k,
+            &tape.v,
+            &tape.g,
+            &tape.beta,
+            &state0,
+            Some(&mask),
+        )
+        .unwrap();
+        MxArray::eval_arrays(&[&y, &final_state]).unwrap();
+        assert_eq!(y.dtype().unwrap(), DType::BFloat16);
+        assert_eq!(final_state.dtype().unwrap(), DType::Float32);
+
+        let y_f32 = y.astype(DType::Float32).unwrap().to_float32().unwrap();
+        let stride_t = (hv * dv) as usize;
+        let stride_b = (t as usize) * stride_t;
+        for (row, &len) in valid_lens.iter().enumerate() {
+            for step in 0..(t as usize) {
+                let base = row * stride_b + step * stride_t;
+                for off in 0..stride_t {
+                    let val = y_f32[base + off];
+                    assert!(
+                        val.is_finite(),
+                        "non-finite y at row={row} t={step} off={off}: {val}"
+                    );
+                    if step >= len {
+                        assert_eq!(
+                            val, 0.0,
+                            "masked y at row={row} t={step} off={off} must be 0.0, got {val}"
+                        );
+                    }
+                }
+            }
+        }
+
+        for (row, &len) in valid_lens.iter().enumerate() {
+            let r = row as i64;
+            let s0_row = state0.slice_axis(0, r, r + 1).unwrap();
+            let s_got = final_state.slice_axis(0, r, r + 1).unwrap();
+            if len == 0 {
+                assert_eq!(
+                    max_ulps(&s0_row, &s_got),
+                    0,
+                    "all-masked row {row} state must remain identical to state0"
+                );
+                continue;
+            }
+            let len_i64 = len as i64;
+            let q_row = tape
+                .q
+                .slice_axis(0, r, r + 1)
+                .unwrap()
+                .slice_axis(1, 0, len_i64)
+                .unwrap();
+            let k_row = tape
+                .k
+                .slice_axis(0, r, r + 1)
+                .unwrap()
+                .slice_axis(1, 0, len_i64)
+                .unwrap();
+            let v_row = tape
+                .v
+                .slice_axis(0, r, r + 1)
+                .unwrap()
+                .slice_axis(1, 0, len_i64)
+                .unwrap();
+            let g_row = tape
+                .g
+                .slice_axis(0, r, r + 1)
+                .unwrap()
+                .slice_axis(1, 0, len_i64)
+                .unwrap();
+            let beta_row = tape
+                .beta
+                .slice_axis(0, r, r + 1)
+                .unwrap()
+                .slice_axis(1, 0, len_i64)
+                .unwrap();
+            let (y_ref, s_ref) =
+                gated_delta_kernel(&q_row, &k_row, &v_row, &g_row, &beta_row, &s0_row, None)
+                    .unwrap();
+            let y_got = y
+                .slice_axis(0, r, r + 1)
+                .unwrap()
+                .slice_axis(1, 0, len_i64)
+                .unwrap();
+            MxArray::eval_arrays(&[&y_ref, &s_ref, &y_got]).unwrap();
+            assert_eq!(
+                max_ulps(&y_ref, &y_got),
+                0,
+                "row {row} valid y timesteps diverged from unmasked reference"
+            );
+            assert_eq!(
+                max_ulps(&s_ref, &s_got),
+                0,
+                "row {row} final state diverged from unmasked reference"
+            );
+        }
+
+        let bad_batch_mask = MxArray::ones(&[1, t], Some(DType::Int32))
+            .unwrap()
+            .greater(&MxArray::scalar_int(0).unwrap())
+            .unwrap();
+        assert!(
+            gated_delta_kernel(
+                &tape.q,
+                &tape.k,
+                &tape.v,
+                &tape.g,
+                &tape.beta,
+                &state0,
+                Some(&bad_batch_mask),
+            )
+            .is_err(),
+            "mask with batch dim 1 != B must be rejected"
+        );
+        let bad_time_mask = MxArray::ones(&[b, t - 1], Some(DType::Int32))
+            .unwrap()
+            .greater(&MxArray::scalar_int(0).unwrap())
+            .unwrap();
+        assert!(
+            gated_delta_kernel(
+                &tape.q,
+                &tape.k,
+                &tape.v,
+                &tape.g,
+                &tape.beta,
+                &state0,
+                Some(&bad_time_mask),
+            )
+            .is_err(),
+            "mask with time dim T-1 != T must be rejected"
+        );
+        let bad_rank_mask = MxArray::ones(&[b * t], Some(DType::Int32))
+            .unwrap()
+            .greater(&MxArray::scalar_int(0).unwrap())
+            .unwrap();
+        assert!(
+            gated_delta_kernel(
+                &tape.q,
+                &tape.k,
+                &tape.v,
+                &tape.g,
+                &tape.beta,
+                &state0,
+                Some(&bad_rank_mask),
+            )
+            .is_err(),
+            "1D mask must be rejected"
+        );
+        let bad_dtype_mask = MxArray::ones(&[b, t], Some(DType::Int32)).unwrap();
+        assert!(
+            gated_delta_kernel(
+                &tape.q,
+                &tape.k,
+                &tape.v,
+                &tape.g,
+                &tape.beta,
+                &state0,
+                Some(&bad_dtype_mask),
+            )
+            .is_err(),
+            "non-bool mask must be rejected"
+        );
+    }
 }

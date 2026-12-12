@@ -10,8 +10,8 @@ use mlx_core::accelerator;
 use mlx_core::array::{DType, MxArray, fail_native_call_at};
 use mlx_core::models::clairic::ar_engine::{
     ArGenTask, BatchCacheState, ClairicEngine, EngineOptions, FinishReason, arm_gdn_inplace_state,
-    async_eval_decode_state, batch_cost, cuda_async_kick_decode, disarm_gdn_inplace_state,
-    shares_array_handle,
+    async_eval_decode_state, batch_cost, check_selected_token_finite, cuda_async_kick_decode,
+    disarm_gdn_inplace_state, shares_array_handle,
 };
 use mlx_core::models::clairic::head::{self, ClairicHead, ClairicHeadConfig};
 use mlx_core::models::quantized_linear::MLPVariant;
@@ -22,6 +22,7 @@ use mlx_core::models::qwen3_5::decoder_layer::{AttentionType, MLPType};
 use mlx_core::models::qwen3_5::layer_cache::Qwen3_5LayerCache;
 use mlx_core::models::qwen3_5::model::Qwen35Inner;
 use mlx_core::tokenizer::Qwen3Tokenizer;
+use napi::bindgen_prelude::Either;
 use napi::{Error, Result};
 use serde_json::{Value, json};
 
@@ -49,6 +50,15 @@ mod tests {
     fn det_arr(seed: u64, shape: &[i64], scale: f32) -> MxArray {
         let n: usize = shape.iter().map(|&d| d as usize).product::<usize>().max(1);
         MxArray::from_float32(&det_vec(seed, n, scale), shape).unwrap()
+    }
+
+    fn det_arr_dtype(seed: u64, shape: &[i64], scale: f32, dtype: DType) -> MxArray {
+        let arr = det_arr(seed, shape, scale);
+        if dtype == DType::Float32 {
+            arr
+        } else {
+            arr.astype(dtype).unwrap()
+        }
     }
 
     fn synthetic_clairic_head(hidden_size: i64, bins: i64) -> ClairicHead {
@@ -257,6 +267,14 @@ mod tests {
     /// attention, `hidden=64`, real `GrammarEngine` & `Qwen3Tokenizer` from the
     /// CLEF fixture, synthetic `ClairicHead`, `RopeMode::Temporal`).
     fn synthetic_clairic_inner() -> (Qwen35Inner, u32, u32) {
+        synthetic_clairic_inner_with(16, 16, DType::Float32)
+    }
+
+    fn synthetic_clairic_inner_with(
+        linear_key_head_dim: i32,
+        linear_value_head_dim: i32,
+        weight_dtype: DType,
+    ) -> (Qwen35Inner, u32, u32) {
         let tok_path = clef_tokenizer_path();
         let tokenizer = Arc::new(
             Qwen3Tokenizer::load_from_file_sync(tok_path.to_str().unwrap())
@@ -303,8 +321,8 @@ mod tests {
             bos_token_id: 0,
             linear_num_value_heads: 4,
             linear_num_key_heads: 2,
-            linear_key_head_dim: 16,
-            linear_value_head_dim: 16,
+            linear_key_head_dim,
+            linear_value_head_dim,
             linear_conv_kernel_dim: 4,
             full_attention_interval: 2,
             partial_rotary_factor: 0.5,
@@ -322,17 +340,18 @@ mod tests {
         let v = config.vocab_size as i64;
         inner
             .embedding
-            .set_weight(&det_arr(11, &[v, h], 0.15))
+            .set_weight(&det_arr_dtype(11, &[v, h], 0.15, weight_dtype))
             .unwrap();
         inner
             .final_norm
-            .set_weight(&MxArray::ones(&[h], Some(DType::Float32)).unwrap())
+            .set_weight(&MxArray::ones(&[h], Some(weight_dtype)).unwrap())
             .unwrap();
 
         let key_dim = config.linear_key_dim() as i64;
         let val_dim = config.linear_value_dim() as i64;
         let conv_dim = config.linear_conv_dim() as i64;
         let hv = config.linear_num_value_heads as i64;
+        let dv = config.linear_value_head_dim as i64;
         let nh = config.num_heads as i64;
         let nkv = config.num_kv_heads as i64;
         let hd = config.head_dim as i64;
@@ -340,38 +359,85 @@ mod tests {
 
         for (i, layer) in inner.layers.iter_mut().enumerate() {
             let s = (i as u64 + 1) * 31;
+            if weight_dtype != DType::Float32 {
+                let ones_h = MxArray::ones(&[h], Some(weight_dtype)).unwrap();
+                layer
+                    .set_input_layernorm_weight(&ones_h, weight_dtype)
+                    .unwrap();
+                layer
+                    .set_post_attention_layernorm_weight(&ones_h, weight_dtype)
+                    .unwrap();
+            }
             match &mut layer.attn {
                 AttentionType::Linear(gdn) => {
-                    gdn.set_in_proj_qkvz_weight(&det_arr(
+                    gdn.set_in_proj_qkvz_weight(&det_arr_dtype(
                         s + 1,
                         &[2 * key_dim + 2 * val_dim, h],
                         0.1,
+                        weight_dtype,
                     ))
                     .unwrap();
-                    gdn.set_in_proj_ba_weight(&det_arr(s + 2, &[2 * hv, h], 0.1))
+                    gdn.set_in_proj_ba_weight(&det_arr_dtype(
+                        s + 2,
+                        &[2 * hv, h],
+                        0.1,
+                        weight_dtype,
+                    ))
+                    .unwrap();
+                    gdn.set_conv1d_weight(&det_arr(s + 3, &[conv_dim, 4, 1], 0.15), weight_dtype)
                         .unwrap();
-                    gdn.set_conv1d_weight(&det_arr(s + 3, &[conv_dim, 4, 1], 0.15), DType::Float32)
+                    if weight_dtype != DType::Float32 {
+                        gdn.set_norm_weight(
+                            &MxArray::ones(&[dv], Some(weight_dtype)).unwrap(),
+                            weight_dtype,
+                        )
                         .unwrap();
-                    gdn.set_out_proj_weight(&det_arr(s + 4, &[h, val_dim], 0.1))
-                        .unwrap();
+                    }
+                    gdn.set_out_proj_weight(&det_arr_dtype(
+                        s + 4,
+                        &[h, val_dim],
+                        0.1,
+                        weight_dtype,
+                    ))
+                    .unwrap();
                 }
                 AttentionType::Full(attn) => {
-                    attn.set_q_proj_weight(&det_arr(s + 5, &[2 * nh * hd, h], 0.1))
-                        .unwrap();
-                    attn.set_k_proj_weight(&det_arr(s + 6, &[nkv * hd, h], 0.1))
-                        .unwrap();
-                    attn.set_v_proj_weight(&det_arr(s + 7, &[nkv * hd, h], 0.1))
-                        .unwrap();
-                    attn.set_o_proj_weight(&det_arr(s + 8, &[h, nh * hd], 0.1))
+                    attn.set_q_proj_weight(&det_arr_dtype(
+                        s + 5,
+                        &[2 * nh * hd, h],
+                        0.1,
+                        weight_dtype,
+                    ))
+                    .unwrap();
+                    attn.set_k_proj_weight(&det_arr_dtype(
+                        s + 6,
+                        &[nkv * hd, h],
+                        0.1,
+                        weight_dtype,
+                    ))
+                    .unwrap();
+                    attn.set_v_proj_weight(&det_arr_dtype(
+                        s + 7,
+                        &[nkv * hd, h],
+                        0.1,
+                        weight_dtype,
+                    ))
+                    .unwrap();
+                    if weight_dtype != DType::Float32 {
+                        let ones_hd = MxArray::ones(&[hd], Some(weight_dtype)).unwrap();
+                        attn.set_q_norm_weight(&ones_hd, weight_dtype).unwrap();
+                        attn.set_k_norm_weight(&ones_hd, weight_dtype).unwrap();
+                    }
+                    attn.set_o_proj_weight(&det_arr_dtype(s + 8, &[h, nh * hd], 0.1, weight_dtype))
                         .unwrap();
                 }
             }
             if let MLPType::Dense(MLPVariant::Standard(mlp)) = &mut layer.mlp {
-                mlp.set_gate_proj_weight(&det_arr(s + 9, &[inter, h], 0.08))
+                mlp.set_gate_proj_weight(&det_arr_dtype(s + 9, &[inter, h], 0.08, weight_dtype))
                     .unwrap();
-                mlp.set_up_proj_weight(&det_arr(s + 10, &[inter, h], 0.08))
+                mlp.set_up_proj_weight(&det_arr_dtype(s + 10, &[inter, h], 0.08, weight_dtype))
                     .unwrap();
-                mlp.set_down_proj_weight(&det_arr(s + 11, &[h, inter], 0.08))
+                mlp.set_down_proj_weight(&det_arr_dtype(s + 11, &[h, inter], 0.08, weight_dtype))
                     .unwrap();
             }
         }
@@ -1134,5 +1200,195 @@ mod tests {
             assert_eq!(rec.finish_reason, FinishReason::Stop(eos_id));
             assert_eq!(rec.finish_reason, base.finish_reason);
         }
+    }
+
+    /// Regression test for the Metal right-padded NaN bug: with BF16 weights,
+    /// `linear_key_head_dim = linear_value_head_dim = 32` (hitting the custom
+    /// Metal `gated_delta_step.metal.inc` `HAS_MASK=1` kernel), and differing
+    /// prompt lengths with `max_len > 8` (also hitting Metal SDPA `q_len > 8`),
+    /// priming the allocator pool with `NaN`-filled `[B, T, Hv, Dv]` BF16
+    /// buffers must not corrupt the shorter right-padded row.
+    #[test]
+    fn ar_engine_right_padded_bf16_gdn32_matches_single() {
+        let (mut inner, eos_id, _) = synthetic_clairic_inner_with(32, 32, DType::BFloat16);
+        let score_ids = vec![eos_id];
+
+        let tasks = vec![
+            ArGenTask {
+                id: "ar-short-bool".to_string(),
+                input_ids: vec![10, 11, 12, 13, 14], // len 5 (right-padded to 12)
+                media: None,
+                media_key: None,
+                grammar: GrammarSpec::JsonSchema(json!({ "type": "boolean" })),
+                max_new_tokens: 8,
+                stop_token_ids: vec![eos_id],
+            },
+            ArGenTask {
+                id: "ar-long-num".to_string(),
+                input_ids: vec![20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31], // len 12 (> 8)
+                media: None,
+                media_key: None,
+                grammar: GrammarSpec::JsonSchema(json!({ "type": "number" })),
+                max_new_tokens: 8,
+                stop_token_ids: vec![eos_id],
+            },
+        ];
+
+        // Prime the Metal allocator free pool with evaluated NaN-filled BF16
+        // tensors of exact GDN `y` shape `[B=2, T=12, Hv=4, Dv=32]`.
+        {
+            let nan_poison: Vec<MxArray> = (0..8)
+                .map(|_| {
+                    MxArray::full(&[2, 12, 4, 32], Either::A(f64::NAN), Some(DType::BFloat16))
+                        .unwrap()
+                })
+                .collect();
+            let refs: Vec<&MxArray> = nan_poison.iter().collect();
+            MxArray::eval_arrays(&refs).unwrap();
+        }
+
+        let batched = {
+            let mut engine = ClairicEngine::with_defaults(&mut inner);
+            engine
+                .generate_batch(&tasks, &score_ids, None)
+                .expect("right-padded BF16 B=2 generate_batch must succeed")
+        };
+        assert_eq!(batched.len(), 2);
+
+        for (i, task) in tasks.iter().enumerate() {
+            let single = {
+                let mut engine = ClairicEngine::with_defaults(&mut inner);
+                engine
+                    .generate_batch(std::slice::from_ref(task), &score_ids, None)
+                    .expect("single BF16 B=1 generate_batch")
+            };
+            assert_eq!(
+                batched[i].output_ids, single[0].output_ids,
+                "row {i} ({}) output_ids diverged between B=2 and B=1",
+                task.id
+            );
+            assert_eq!(batched[i].text, single[0].text);
+            assert_eq!(batched[i].finish_reason, single[0].finish_reason);
+            assert_eq!(
+                batched[i].output_token_logprobs.len(),
+                batched[i].output_ids.len()
+            );
+            for ((blp, btok), (slp, stok)) in batched[i]
+                .output_token_logprobs
+                .iter()
+                .zip(single[0].output_token_logprobs.iter())
+            {
+                assert_eq!(btok, stok);
+                assert!(blp.is_finite(), "non-finite logprob for row {i}");
+                assert!(
+                    (blp - slp).abs() < 2e-2,
+                    "row {i} BF16 logprob diff too large: {blp} vs {slp}"
+                );
+            }
+        }
+    }
+
+    /// When model logits are non-finite (e.g. `NaN`), `ClairicEngine::generate_batch`
+    /// must fail explicitly with `"No grammar-allowed token had a finite logit"`
+    /// rather than passing sentinel token `0` to grammar acceptance or silently
+    /// emitting token `0` when token `0` is accepted/stopped.
+    #[test]
+    fn ar_engine_nan_logits_fail_loudly_instead_of_sentinel_token_zero() {
+        let (mut inner, eos_id, _) = synthetic_clairic_inner();
+        let h = inner.config.hidden_size as i64;
+        inner
+            .final_norm
+            .set_weight(&MxArray::full(&[h], Either::A(f64::NAN), Some(DType::Float32)).unwrap())
+            .unwrap();
+
+        // 1. Constrained grammar (token 0 disallowed): must NOT blame grammar rejection.
+        let constrained_task = ArGenTask {
+            id: "nan-bool".to_string(),
+            input_ids: vec![10, 11, 12, 13],
+            media: None,
+            media_key: None,
+            grammar: GrammarSpec::JsonSchema(json!({ "type": "boolean" })),
+            max_new_tokens: 4,
+            stop_token_ids: vec![eos_id],
+        };
+        let err = {
+            let mut engine = ClairicEngine::with_defaults(&mut inner);
+            engine
+                .generate_batch(&[constrained_task], &[], None)
+                .expect_err("NaN logits must fail loudly for constrained grammar")
+        };
+        assert!(
+            err.reason
+                .contains("No grammar-allowed token had a finite logit")
+                && err.reason.contains("\"nan-bool\""),
+            "unexpected error for constrained NaN logits: {}",
+            err.reason
+        );
+        assert!(
+            !err.reason.contains("rejected by grammar"),
+            "NaN logits must not report sentinel token 0 grammar rejection: {}",
+            err.reason
+        );
+
+        // 2. Permissive grammar + stop_token_ids containing 0: must still fail
+        //    loudly and never silently emit sentinel token 0.
+        let permissive_task = ArGenTask {
+            id: "nan-free".to_string(),
+            input_ids: vec![10, 11, 12, 13],
+            media: None,
+            media_key: None,
+            grammar: GrammarSpec::Lark(r"start: /[\s\S]*/".to_string()),
+            max_new_tokens: 4,
+            stop_token_ids: vec![0, eos_id],
+        };
+        let err = {
+            let mut engine = ClairicEngine::with_defaults(&mut inner);
+            engine
+                .generate_batch(&[permissive_task], &[], None)
+                .expect_err("NaN logits must fail loudly even when token 0 is a stop token")
+        };
+        assert!(
+            err.reason
+                .contains("No grammar-allowed token had a finite logit")
+                && err.reason.contains("\"nan-free\""),
+            "unexpected error for permissive NaN logits: {}",
+            err.reason
+        );
+
+        // 3. Direct edge-case checks on `check_selected_token_finite`:
+        //    empty mask and trailing out-of-vocab bits report empty mask.
+        let err = check_selected_token_finite(f32::NEG_INFINITY, &[0, 0], 50, 2, "empty-mask")
+            .expect_err("empty bitmask must fail");
+        assert!(
+            err.reason
+                .contains("Grammar produced an empty allowed-token mask")
+                && err.reason.contains("step 2")
+                && err.reason.contains("\"empty-mask\""),
+            "unexpected empty-mask error: {}",
+            err.reason
+        );
+
+        // vocab_size = 33 -> word 1 only has bit 0 in range; bit 1 is trailing garbage.
+        let err = check_selected_token_finite(f32::NEG_INFINITY, &[0, 0b10], 33, 0, "tail-bits")
+            .expect_err("trailing out-of-vocab bits must count as empty mask");
+        assert!(
+            err.reason
+                .contains("Grammar produced an empty allowed-token mask"),
+            "trailing out-of-vocab bits should report empty mask: {}",
+            err.reason
+        );
+
+        // Bit 0 of word 1 is token 32 (< 33), so mask is non-empty -> non-finite logit error.
+        let err = check_selected_token_finite(f32::NEG_INFINITY, &[0, 0b01], 33, 1, "last-tok")
+            .expect_err("non-empty bitmask with -inf logprob must fail");
+        assert!(
+            err.reason
+                .contains("No grammar-allowed token had a finite logit"),
+            "expected non-finite logit error: {}",
+            err.reason
+        );
+
+        check_selected_token_finite(-0.25, &[0, 0b01], 33, 0, "ok-task")
+            .expect("finite choice_lp must succeed");
     }
 }
